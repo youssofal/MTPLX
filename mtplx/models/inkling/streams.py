@@ -35,8 +35,10 @@ from dataclasses import dataclass, field
 from threading import Lock
 import time
 
+from mtplx.attention_context import attention_phase
+
 from .generation import (PROGRAM_REQUESTS, Boundary, CommitRequest, RoundRequest, VerifyRequest,
-                         set_round_company, stream_body)
+                         _scoped_env_overrides, set_round_company, stream_body)
 
 _lock = Lock()
 _counts: Counter = Counter()
@@ -423,8 +425,12 @@ def _shared_rounds(rt, group, record, wait=True):
     round reads state and writes nothing) and is served alone, counted."""
     from .fast import shared_round
 
+    shared_env = getattr(group[0][1], "_env_overrides", None)
+    if any(getattr(request, "_env_overrides", None) != shared_env for _, request in group):
+        return None
     try:
-        rounds = shared_round.serve(rt, [request for _stream, request in group], wait=wait)
+        with _scoped_env_overrides(shared_env), attention_phase("decode_verify"):
+            rounds = shared_round.serve(rt, [request for _stream, request in group], wait=wait)
     except Exception as exc:  # noqa: BLE001 - the shared work failed: every stream's round alone, counted
         _count(f"fallback.shared_error.{type(exc).__name__}")
         return None
@@ -547,7 +553,8 @@ def _commit_together(commits):
     from .fast import shared_commit
 
     try:
-        written, _alone = shared_commit.write_together([message for _stream, message in commits])
+        with attention_phase("decode_verify"):
+            written, _alone = shared_commit.write_together([message for _stream, message in commits])
     except Exception as exc:  # noqa: BLE001 - refused before any write: every stream commits alone, counted
         _count(f"fallback.shared_commit_error.{type(exc).__name__}")
         written = []

@@ -1892,6 +1892,22 @@ def _step_batch_dflash2_round(
     projection across all active slots, while preserving 100% lossless per-slot tree
     verification and zero cross-slot contamination.
     """
+    with attention_phase("decode_verify"):
+        return _step_batch_dflash2_round_body(
+            rt,
+            active,
+            batch_cache,
+            isolate_slot_errors=isolate_slot_errors,
+        )
+
+
+def _step_batch_dflash2_round_body(
+    rt: Any,
+    active: list[_BatchSlot],
+    batch_cache: list[Any],
+    *,
+    isolate_slot_errors: bool = False,
+) -> tuple[list[_BatchSlot], list[_BatchSlot]]:
     round_started = time.perf_counter()
     B = len(active)
     for slot in active:
@@ -2350,6 +2366,24 @@ def _step_batch_round(
             batch_cache,
             isolate_slot_errors=isolate_slot_errors,
         )
+    with attention_phase("decode_verify"):
+        return _step_batch_round_body(
+            rt,
+            active,
+            batch_cache,
+            effective_depth=effective_depth,
+            isolate_slot_errors=isolate_slot_errors,
+        )
+
+
+def _step_batch_round_body(
+    rt: Any,
+    active: list[_BatchSlot],
+    batch_cache: list[Any],
+    *,
+    effective_depth: int,
+    isolate_slot_errors: bool = False,
+) -> tuple[list[_BatchSlot], list[_BatchSlot]]:
     if any(slot.dflash2_rounds_run or slot.dflash_history.get("decline") == "missing_batch_taps"
            for slot in active):
         # Earlier rounds ran on DFlash2 without updating bundled DSpark caches;

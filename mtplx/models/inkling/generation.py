@@ -354,30 +354,47 @@ def v3_toggles(
     bit-parity by default). Also enforces ``short_conv_8row_guard(8)`` on M5 hardware so
     W8's documented 8-row short-conv M5 regression stays blocked unless explicitly overridden.
     """
-    requested = {
-        "bfloat_mma": bfloat_mma,
-        "cached_residual_mix": cached_residual_mix,
-        "exp_21row_attend": exp_21row_attend,
-        "exp_draft_ring_split_wrap": exp_draft_ring_split_wrap,
-    }
+    overrides = _resolve_stream_v3_env_overrides(
+        bfloat_mma=bfloat_mma,
+        cached_residual_mix=cached_residual_mix,
+        exp_21row_attend=exp_21row_attend,
+        exp_draft_ring_split_wrap=exp_draft_ring_split_wrap,
+        guard_short_conv_8row_m5=guard_short_conv_8row_m5,
+    )
+    with _scoped_env_overrides(overrides):
+        yield v3_toggle_state()
+
+
+def _resolve_stream_v3_env_overrides(
+    *,
+    guard_short_conv_8row_m5: bool = True,
+    **toggles: bool | None,
+) -> dict[str, str]:
+    """Compute per-stream process-env overrides without holding them open across yields."""
+    overrides = {_V3_TOGGLE_ENVS[k]: "1" if v else "0" for k, v in toggles.items() if v is not None}
+    if guard_short_conv_8row_m5:
+        allowed, _reason = short_conv_8row_guard(
+            SHORT_CONV_8ROW_M5_REGRESSION_ROWS, record=True
+        )
+        if not allowed:
+            raw_sc = os.environ.get(_PROMPT_SHORT_CONV_ENV, "").strip().lower()
+            if raw_sc in ("1", "on", "true", "yes"):
+                overrides[_PROMPT_SHORT_CONV_ENV] = "0"
+    return overrides
+
+
+@contextmanager
+def _scoped_env_overrides(overrides: Mapping[str, str] | None):
+    """Temporarily apply ``overrides`` to ``os.environ`` and always restore prior values."""
+    if not overrides:
+        yield
+        return
     saved: dict[str, str | None] = {}
     try:
-        for key, value in requested.items():
-            if value is None:
-                continue
-            env_name = _V3_TOGGLE_ENVS[key]
+        for env_name, value in overrides.items():
             saved[env_name] = os.environ.get(env_name)
-            os.environ[env_name] = "1" if value else "0"
-        if guard_short_conv_8row_m5:
-            allowed, _reason = short_conv_8row_guard(
-                SHORT_CONV_8ROW_M5_REGRESSION_ROWS, record=True
-            )
-            if not allowed:
-                raw_sc = os.environ.get(_PROMPT_SHORT_CONV_ENV, "").strip().lower()
-                if raw_sc in ("1", "on", "true", "yes"):
-                    saved[_PROMPT_SHORT_CONV_ENV] = os.environ.get(_PROMPT_SHORT_CONV_ENV)
-                    os.environ[_PROMPT_SHORT_CONV_ENV] = "0"
-        yield v3_toggle_state()
+            os.environ[env_name] = value
+        yield
     finally:
         for env_name, prior in saved.items():
             if prior is None:
@@ -561,11 +578,11 @@ class RoundRequest:
 
     __slots__ = ("rt", "anchor", "cache", "proposals", "position", "seed", "temperature", "draft_temperature",
                  "commit", "stops", "remaining", "flexible", "rate", "asked",
-                 "filters", "draft_filters", "rewind_possible")
+                 "filters", "draft_filters", "rewind_possible", "_env_overrides")
 
     def __init__(self, rt, anchor, cache, proposals, *, position, seed, temperature, draft_temperature, commit,
                  stops, remaining, flexible=False, rate=None, filters=None, draft_filters=None,
-                 rewind_possible=True):
+                 rewind_possible=True, env_overrides=None):
         self.rt, self.anchor, self.cache, self.proposals = rt, anchor, cache, proposals
         self.position, self.seed = position, seed
         self.temperature, self.draft_temperature = temperature, draft_temperature
@@ -576,19 +593,21 @@ class RoundRequest:
         # ``rate`` is the stream's measured acceptance (its depth controller's), ``asked`` its own choice.
         self.flexible, self.rate, self.asked = flexible, rate, proposals
         self.filters, self.draft_filters, self.rewind_possible = filters, draft_filters, bool(rewind_possible)
+        self._env_overrides = env_overrides
 
     def serve(self):
-        return round_program.serve(
-            self.rt, self.anchor, self.cache, self.proposals, position=self.position,
-            seed=self.seed, temperature=self.temperature,
-            draft_temperature=self.draft_temperature,
-            filters=self.filters, draft_filters=self.draft_filters,
-            **(
-                {"stops": self.stops, "remaining": self.remaining, "rewind_possible": self.rewind_possible}
-                if self.commit
-                else {}
-            ),
-        )
+        with _scoped_env_overrides(self._env_overrides), attention_phase("decode_verify"):
+            return round_program.serve(
+                self.rt, self.anchor, self.cache, self.proposals, position=self.position,
+                seed=self.seed, temperature=self.temperature,
+                draft_temperature=self.draft_temperature,
+                filters=self.filters, draft_filters=self.draft_filters,
+                **(
+                    {"stops": self.stops, "remaining": self.remaining, "rewind_possible": self.rewind_possible}
+                    if self.commit
+                    else {}
+                ),
+            )
 
 
 class VerifyRequest:
@@ -598,15 +617,17 @@ class VerifyRequest:
     a shared step beside the other streams' rows, the stream getting the ``(rows, features, pending)`` its own verify
     would have returned (the body then decides and commits the round as it always does)."""
 
-    __slots__ = ("rt", "block", "cache", "proposals", "asked", "flexible", "rate", "commit")
+    __slots__ = ("rt", "block", "cache", "proposals", "asked", "flexible", "rate", "commit", "_env_overrides")
 
-    def __init__(self, rt, block, cache):
+    def __init__(self, rt, block, cache, *, env_overrides=None):
         self.rt, self.block, self.cache = rt, block, cache
         self.proposals = self.asked = len(block) - 1
         self.flexible, self.rate, self.commit = False, None, False
+        self._env_overrides = env_overrides
 
     def serve(self):
-        return self.rt.verify(self.block, self.cache)
+        with _scoped_env_overrides(self._env_overrides), attention_phase("decode_verify"):
+            return self.rt.verify(self.block, self.cache)
 
 
 class CommitRequest:
@@ -617,21 +638,24 @@ class CommitRequest:
     each stream's ``finish`` in that stream's own context (its counters, its drafter's observe)."""
 
     __slots__ = ("rt", "cache", "features", "pending", "kept", "total", "proposals", "asked", "flexible", "rate",
-                 "commit")
+                 "commit", "_env_overrides")
 
-    def __init__(self, rt, cache, features, pending, kept, total):
+    def __init__(self, rt, cache, features, pending, kept, total, *, env_overrides=None):
         self.rt, self.cache, self.features, self.pending = rt, cache, features, pending
         self.kept, self.total = kept, total
         # No verify rows: the drivers' row counts (proposals + 1) add nothing for it.
         self.proposals = self.asked = -1
         self.flexible, self.rate, self.commit = False, None, False
+        self._env_overrides = env_overrides
 
     def serve(self):
-        return self.rt.commit(self.cache, self.features, self.pending, self.kept, self.total)
+        with _scoped_env_overrides(self._env_overrides), attention_phase("decode_verify"):
+            return self.rt.commit(self.cache, self.features, self.pending, self.kept, self.total)
 
     def finish(self):
         """What ``FastDecoder.commit`` does after the trunk's writes, once the driver wrote them."""
-        return self.rt.fast.finish_commit(self.cache, self.features, self.pending, self.kept)
+        with _scoped_env_overrides(self._env_overrides), attention_phase("decode_verify"):
+            return self.rt.fast.finish_commit(self.cache, self.features, self.pending, self.kept)
 
 
 def shared_commit_enabled():
@@ -802,41 +826,68 @@ def stream_body(
     round in company may take fewer proposals than its own choice (same output law, other tokens: class B).
     ``bfloat_mma`` / ``cached_residual_mix`` expose W2-4 proven toggleable wins without altering W8 B1
     defaults when left as ``None``."""
-    with v3_toggles(
+    overrides = _resolve_stream_v3_env_overrides(
         bfloat_mma=bfloat_mma,
         cached_residual_mix=cached_residual_mix,
-    ):
-        return (yield from _stream_body(
-            rt,
-            prompt_ids,
-            max_tokens=max_tokens,
-            sampler=sampler,
-            depth=depth,
-            seed=seed,
-            stop_token_ids=stop_token_ids,
-            token_callback=token_callback,
-            prefill_callback=prefill_callback,
-            session_bank=session_bank,
-            session_id=session_id,
-            session_restore_mode=session_restore_mode,
-            session_template_hash=session_template_hash,
-            session_draft_head_identity=session_draft_head_identity,
-            session_policy_fingerprint=session_policy_fingerprint,
-            capture_final_state=capture_final_state,
-            commit_prompt_state_to_bank=commit_prompt_state_to_bank,
-            vision_splice=vision_splice,
-            constraint=constraint,
-            abort_check=abort_check,
-            first_token_logprobs_top_k=first_token_logprobs_top_k,
-            store_prefix_snapshot=store_prefix_snapshot,
-            draft_sampler=draft_sampler,
-            repetition_stop=repetition_stop,
-            verify_strategy=verify_strategy,
-            thinking_guard=thinking_guard,
-            seed_explicit=seed_explicit,
-            v3_spec_verify=v3_spec_verify,
-            warmup=warmup,
-        ))
+    )
+    body = _stream_body(
+        rt,
+        prompt_ids,
+        max_tokens=max_tokens,
+        sampler=sampler,
+        depth=depth,
+        seed=seed,
+        stop_token_ids=stop_token_ids,
+        token_callback=token_callback,
+        prefill_callback=prefill_callback,
+        session_bank=session_bank,
+        session_id=session_id,
+        session_restore_mode=session_restore_mode,
+        session_template_hash=session_template_hash,
+        session_draft_head_identity=session_draft_head_identity,
+        session_policy_fingerprint=session_policy_fingerprint,
+        capture_final_state=capture_final_state,
+        commit_prompt_state_to_bank=commit_prompt_state_to_bank,
+        vision_splice=vision_splice,
+        constraint=constraint,
+        abort_check=abort_check,
+        first_token_logprobs_top_k=first_token_logprobs_top_k,
+        store_prefix_snapshot=store_prefix_snapshot,
+        draft_sampler=draft_sampler,
+        repetition_stop=repetition_stop,
+        verify_strategy=verify_strategy,
+        thinking_guard=thinking_guard,
+        seed_explicit=seed_explicit,
+        v3_spec_verify=v3_spec_verify,
+        warmup=warmup,
+        _env_overrides=overrides or None,
+    )
+    if not overrides:
+        return (yield from body)
+    reply, error = None, None
+    closed = False
+    try:
+        while True:
+            with _scoped_env_overrides(overrides):
+                try:
+                    message = body.throw(error) if error is not None else body.send(reply)
+                except StopIteration as done:
+                    closed = True
+                    return done.value
+                except BaseException:
+                    closed = True
+                    raise
+            reply, error = None, None
+            try:
+                reply = yield message
+            except GeneratorExit:
+                raise
+            except BaseException as exc:
+                error = exc
+    finally:
+        if not closed:
+            with _scoped_env_overrides(overrides):
+                body.close()
 
 
 def _stream_body(
@@ -870,6 +921,7 @@ def _stream_body(
     seed_explicit=True,
     v3_spec_verify=None,
     warmup=False,
+    _env_overrides=None,
 ):
     dflash2 = getattr(rt, "dflash2", None)
     if rt.drafter is None and dflash2 is None:
@@ -1295,65 +1347,65 @@ def _stream_body(
     dflash2_verify_acc = _empty_dflash2_counter_acc()
     spec_hook = _SPECULATION_HOOK.get()
     last_spec_mode: str | None = None
-    with attention_phase("decode_verify"):
-        if use_dflash2:
-            while (
-                pending
-                and (repetition is None or repetition.result is None)
-                and len(tokens) < max_tokens
-                and tokens[-1] not in stop
-            ):
-                yield boundary
-                if abort_check and abort_check():
+    if use_dflash2:
+        while (
+            pending
+            and (repetition is None or repetition.result is None)
+            and len(tokens) < max_tokens
+            and tokens[-1] not in stop
+        ):
+            yield boundary
+            if abort_check and abort_check():
+                break
+            if service is not None:
+                _yield_inkling_owner(owner)
+                if request.cancel_requested():
+                    capture_final_state = False
                     break
-                if service is not None:
-                    _yield_inkling_owner(owner)
-                    if request.cancel_requested():
-                        capture_final_state = False
-                        break
-                    peer = service._late_peer(len(prompt_ids) + len(tokens)) if can_join else None
-                    if peer is not None:
-                        # The last emitted token is the pending anchor in both
-                        # decoders. Move all other state without replaying it.
-                        slot = _BatchSlot(request, stop_tokens=stop, verify_rows=copy_verify_rows,
-                                          prompt_indexes=None, prompt_copy=copy)
-                        slot.adopt_prompt(prompt)
-                        slot.prompt_commit = prompt_commit
-                        slot.prefill_chunk_size, slot.prefill_steps = _prefill_chunk_size(), prefill_steps
-                        slot.created_s, slot.decode_started_s = start, decode_start
-                        slot.tokens, slot.token_times, slot.counts = tokens, solo_times, counts
-                        slot.rng, slot.guard, slot.controls = rng, guard, controls
-                        slot.repetition = repetition
-                        if repetition is not None:
-                            repetition.callback = request.token_callback
-                        slot.dflash_ctx, slot.dflash_history = dflash_ctx, history
-                        slot.live_speculation_mode = last_spec_mode
-                        # Before this turn's first tree, the bridge only knows earlier turns.
-                        slot.dflash_calib = deepcopy(dflash2.calib) if rounds else TreeCalib()
-                        if capture_final_state and isinstance(session_bank, DraftPromptBank):
-                            slot.reply_bank = session_bank
-                            slot.prompt_boundary_logits = prompt.logits
-                            slot.prompt_boundaries = reply_boundaries
-                        slot.rounds = slot.dflash2_rounds_run = rounds
-                        slot.drafted, slot.accepted, slot.rejects = drafted, accepted, rejects
-                        slot.draft_s, slot.verify_s, slot.verify_forward_s = draft_s, verify_s, verify_forward_s
-                        metrics, _, _ = _dflash2_stage_metrics_from_delta(
-                            {}, dflash2_draft_acc, {}, dflash2_verify_acc, fallback_rounds=rounds,
-                        )
-                        slot.dflash2_draft_native = slot.dflash_native_widths[1] = metrics["draft_native_rounds"]
-                        slot.dflash2_verify_native = slot.dflash_native_verify_widths[1] = metrics["verify_native_rounds"]
-                        slot.dflash2_draft_total = slot.dflash_widths[1] = metrics["draft_total_rounds"]
-                        slot.dflash2_verify_total = slot.dflash_verify_widths[1] = metrics["verify_total_rounds"]
-                        slot.dflash2_decline_counters = metrics["decline_counters"]
-                        raise _JoinBatch(slot, peer)
-                anchor = tokens[-1]
-                round_started = perf_counter()
-                remaining = max_tokens - len(tokens)
-                steer_active = guard is not None and guard.steering_active
-                if steer_active:
-                    if spec_hook is not None and last_spec_mode != "off":
-                        last_spec_mode = "off"
-                        spec_hook("off")
+                peer = service._late_peer(len(prompt_ids) + len(tokens)) if can_join else None
+                if peer is not None:
+                    # The last emitted token is the pending anchor in both
+                    # decoders. Move all other state without replaying it.
+                    slot = _BatchSlot(request, stop_tokens=stop, verify_rows=copy_verify_rows,
+                                      prompt_indexes=None, prompt_copy=copy)
+                    slot.adopt_prompt(prompt)
+                    slot.prompt_commit = prompt_commit
+                    slot.prefill_chunk_size, slot.prefill_steps = _prefill_chunk_size(), prefill_steps
+                    slot.created_s, slot.decode_started_s = start, decode_start
+                    slot.tokens, slot.token_times, slot.counts = tokens, solo_times, counts
+                    slot.rng, slot.guard, slot.controls = rng, guard, controls
+                    slot.repetition = repetition
+                    if repetition is not None:
+                        repetition.callback = request.token_callback
+                    slot.dflash_ctx, slot.dflash_history = dflash_ctx, history
+                    slot.live_speculation_mode = last_spec_mode
+                    # Before this turn's first tree, the bridge only knows earlier turns.
+                    slot.dflash_calib = deepcopy(dflash2.calib) if rounds else TreeCalib()
+                    if capture_final_state and isinstance(session_bank, DraftPromptBank):
+                        slot.reply_bank = session_bank
+                        slot.prompt_boundary_logits = prompt.logits
+                        slot.prompt_boundaries = reply_boundaries
+                    slot.rounds = slot.dflash2_rounds_run = rounds
+                    slot.drafted, slot.accepted, slot.rejects = drafted, accepted, rejects
+                    slot.draft_s, slot.verify_s, slot.verify_forward_s = draft_s, verify_s, verify_forward_s
+                    metrics, _, _ = _dflash2_stage_metrics_from_delta(
+                        {}, dflash2_draft_acc, {}, dflash2_verify_acc, fallback_rounds=rounds,
+                    )
+                    slot.dflash2_draft_native = slot.dflash_native_widths[1] = metrics["draft_native_rounds"]
+                    slot.dflash2_verify_native = slot.dflash_native_verify_widths[1] = metrics["verify_native_rounds"]
+                    slot.dflash2_draft_total = slot.dflash_widths[1] = metrics["draft_total_rounds"]
+                    slot.dflash2_verify_total = slot.dflash_verify_widths[1] = metrics["verify_total_rounds"]
+                    slot.dflash2_decline_counters = metrics["decline_counters"]
+                    raise _JoinBatch(slot, peer)
+            anchor = tokens[-1]
+            round_started = perf_counter()
+            remaining = max_tokens - len(tokens)
+            steer_active = guard is not None and guard.steering_active
+            if steer_active:
+                if spec_hook is not None and last_spec_mode != "off":
+                    last_spec_mode = "off"
+                    spec_hook("off")
+                with attention_phase("decode_verify"):
                     with observe_dflash2_prefill(dflash_ctx):
                         result = rt.forward_ar(
                             mx.array([[anchor]]),
@@ -1374,14 +1426,15 @@ def _stream_body(
                         break
                     last_row = logits.reshape(-1, logits.shape[-1])[-1]
                     token = draw(last_row, tokens)
-                    tokens.append(token)
-                    guard.observe(tokens)
-                    pending = True
-                    cost = perf_counter() - round_started
-                    copy.observe(0, 0, len(tokens), cost)
-                    stream([token])
-                    continue
+                tokens.append(token)
+                guard.observe(tokens)
+                pending = True
+                cost = perf_counter() - round_started
+                copy.observe(0, 0, len(tokens), cost)
+                stream([token])
+                continue
 
+            with attention_phase("decode_verify"):
                 copied = copy.propose(tokens, remaining, None)
                 step_draft_before = (
                     _snapshot_dflash2_counter_dict(dflash2_drafter.draft_replay_stats())
@@ -1483,68 +1536,69 @@ def _stream_body(
                 pending = bool(emitted)
                 if not pending and capture_final_state and out.kept_captures:
                     hidden = mx.concatenate([tap[:, -1:] for tap in out.kept_captures], axis=-1)
-                round_s = perf_counter() - round_started
-                if emitted:
-                    stream(emitted)
-                    copy.observe_tree(
-                        out.copy_credit if copied else None, out.tree_width, len(tokens), round_s,
-                        streamed=token_callback is not None and repetition is None,
-                    )
-                if tape.enabled:
-                    tape.emit("route", "round", rounds - 1, {
-                        "complete": True,
-                        "verify_route": "inkling_dflash2_tree_verify",
-                        "verify_core": f"FastTreeVerifier.{dflash2_verifier.last_route}",
-                        "commit_core": "compact_tree_kv_conv_into_state",
-                        "proposal_source": "dflash2_copy" if out.copy_spliced else "dflash2",
-                        "draft_core": "DFlash2Bridge.step",
-                        "verify_width": int(out.tree_width),
-                        "accepted_depths": int(out.accepted_drafts),
-                        "committed_rows": int(out.kept_rows),
-                        "target_draws": len(emitted),
-                        "copy_spliced": bool(out.copy_spliced),
-                        "timing_s": {
-                            "proposal": float(out.draft_s),
-                            "verify_forward": float(out.verify_forward_s),
-                            "verify_total": float(out.verify_s),
-                        },
-                    })
-        while (
-            not use_dflash2
-            and pending
-            and (repetition is None or repetition.result is None)
-            and len(tokens) < max_tokens
-            and tokens[-1] not in stop
-            and not (constraint and constraint.stopped)
-        ):
-            # The round boundary: a driver of several streams runs the others' rounds here.
-            yield boundary
-            if abort_check and abort_check():
+            round_s = perf_counter() - round_started
+            if emitted:
+                stream(emitted)
+                copy.observe_tree(
+                    out.copy_credit if copied else None, out.tree_width, len(tokens), round_s,
+                    streamed=token_callback is not None and repetition is None,
+                )
+            if tape.enabled:
+                tape.emit("route", "round", rounds - 1, {
+                    "complete": True,
+                    "verify_route": "inkling_dflash2_tree_verify",
+                    "verify_core": f"FastTreeVerifier.{dflash2_verifier.last_route}",
+                    "commit_core": "compact_tree_kv_conv_into_state",
+                    "proposal_source": "dflash2_copy" if out.copy_spliced else "dflash2",
+                    "draft_core": "DFlash2Bridge.step",
+                    "verify_width": int(out.tree_width),
+                    "accepted_depths": int(out.accepted_drafts),
+                    "committed_rows": int(out.kept_rows),
+                    "target_draws": len(emitted),
+                    "copy_spliced": bool(out.copy_spliced),
+                    "timing_s": {
+                        "proposal": float(out.draft_s),
+                        "verify_forward": float(out.verify_forward_s),
+                        "verify_total": float(out.verify_s),
+                    },
+                })
+    while (
+        not use_dflash2
+        and pending
+        and (repetition is None or repetition.result is None)
+        and len(tokens) < max_tokens
+        and tokens[-1] not in stop
+        and not (constraint and constraint.stopped)
+    ):
+        # The round boundary: a driver of several streams runs the others' rounds here.
+        yield boundary
+        if abort_check and abort_check():
+            break
+        # A declined block draft still owns the pump until this request ends.
+        if service is not None:
+            _yield_inkling_owner(owner)
+            if request.cancel_requested():
+                capture_final_state = False
                 break
-            # A declined block draft still owns the pump until this request ends.
-            if service is not None:
-                _yield_inkling_owner(owner)
-                if request.cancel_requested():
-                    capture_final_state = False
-                    break
-            anchor = tokens[-1]
-            round_started = perf_counter()
-            # This round's routes only: a copy, host or program round must not carry the last call's.
-            engine_site.reset_route()
-            round_program.reset_route()
-            remaining = max_tokens - len(tokens)
-            steer_active = guard is not None and guard.steering_active
-            use_device = device_ok and not steer_active
-            copied = None if steer_active else copy.propose(tokens, remaining, constraint)
-            selected_depth = (
-                depth_control.choose(remaining, context_tokens=len(prompt_ids) + len(tokens))
-                if depth_control is not None
-                else depth
-            )
-            if copied is None and selected_depth == 0:
-                if spec_hook is not None and last_spec_mode != "off":
-                    last_spec_mode = "off"
-                    spec_hook("off")
+        anchor = tokens[-1]
+        round_started = perf_counter()
+        # This round's routes only: a copy, host or program round must not carry the last call's.
+        engine_site.reset_route()
+        round_program.reset_route()
+        remaining = max_tokens - len(tokens)
+        steer_active = guard is not None and guard.steering_active
+        use_device = device_ok and not steer_active
+        copied = None if steer_active else copy.propose(tokens, remaining, constraint)
+        selected_depth = (
+            depth_control.choose(remaining, context_tokens=len(prompt_ids) + len(tokens))
+            if depth_control is not None
+            else depth
+        )
+        if copied is None and selected_depth == 0:
+            if spec_hook is not None and last_spec_mode != "off":
+                last_spec_mode = "off"
+                spec_hook("off")
+            with attention_phase("decode_verify"):
                 result = rt.forward_ar(mx.array([[anchor]]), cache=cache, logits_keep=1,
                                        return_hidden=capture_final_state)
                 if capture_final_state:
@@ -1559,49 +1613,51 @@ def _stream_body(
                 last_row = logits.reshape(-1, logits.shape[-1])[-1]
                 token = (device_draw(last_row, len(prompt_ids) + len(tokens)) if use_device
                          else draw(last_row, tokens))
-                tokens.append(token)
-                if guard is not None:
-                    guard.observe(tokens)
-                pending = True
-                cost = perf_counter() - round_started
-                copy.observe(0, 0, len(tokens), cost)
-                if depth_control is not None:
-                    depth_control.observe(0, 0, [token])
-                stream([token])
-                continue
-            position = len(prompt_ids) + len(tokens)
-            law = served = None
-            if copied is None and use_device and round_program_on and program_decline:
-                count(f"round.decline.{program_decline}")
-            elif copied is None and use_device and round_program_on:
-                # The whole round (proposals, verify and decision) as one native program where one
-                # is live (lane L7); otherwise the same round from the pieces below, same law.
-                served = yield RoundRequest(
-                    rt,
-                    anchor,
-                    cache,
-                    min(selected_depth, remaining),
-                    position=position,
-                    seed=round_seed,
-                    temperature=target_temperature,
-                    draft_temperature=draft_temperature,
-                    commit=round_commit_on,
-                    stops=stop,
-                    remaining=remaining,
-                    flexible=flexible_kind,
-                    rate=depth_control.rate() if depth_control is not None else None,
-                    filters=filters,
-                    draft_filters=draft_filters,
-                    rewind_possible=bool(
-                        abort_check is not None or guard is not None or repetition is not None
-                    ),
-                )
-            if served is not None:
-                block = proposed = served.block
-                device_proposal_rounds += 1
-            elif copied is None and use_device:
-                # Proposals drawn on the GPU from the drafter's soft-capped law at the draft
-                # temperature; the law comes back for the acceptance test.
+            tokens.append(token)
+            if guard is not None:
+                guard.observe(tokens)
+            pending = True
+            cost = perf_counter() - round_started
+            copy.observe(0, 0, len(tokens), cost)
+            if depth_control is not None:
+                depth_control.observe(0, 0, [token])
+            stream([token])
+            continue
+        position = len(prompt_ids) + len(tokens)
+        law = served = None
+        if copied is None and use_device and round_program_on and program_decline:
+            count(f"round.decline.{program_decline}")
+        elif copied is None and use_device and round_program_on:
+            # The whole round (proposals, verify and decision) as one native program where one
+            # is live (lane L7); otherwise the same round from the pieces below, same law.
+            served = yield RoundRequest(
+                rt,
+                anchor,
+                cache,
+                min(selected_depth, remaining),
+                position=position,
+                seed=round_seed,
+                temperature=target_temperature,
+                draft_temperature=draft_temperature,
+                commit=round_commit_on,
+                stops=stop,
+                remaining=remaining,
+                flexible=flexible_kind,
+                rate=depth_control.rate() if depth_control is not None else None,
+                filters=filters,
+                draft_filters=draft_filters,
+                rewind_possible=bool(
+                    abort_check is not None or guard is not None or repetition is not None
+                ),
+                env_overrides=_env_overrides,
+            )
+        if served is not None:
+            block = proposed = served.block
+            device_proposal_rounds += 1
+        elif copied is None and use_device:
+            # Proposals drawn on the GPU from the drafter's soft-capped law at the draft
+            # temperature; the law comes back for the acceptance test.
+            with attention_phase("decode_verify"):
                 proposed, law = fast_draft.propose(
                     rt.drafter, rt.model, anchor, cache[rt.trunk_entries :], min(selected_depth, remaining),
                     position=position, seed=round_seed, temperature=draft_temperature,
@@ -1612,8 +1668,9 @@ def _stream_body(
                 )
                 block = mx.concatenate((mx.array([anchor], mx.int32), proposed))
                 mx.async_eval(block)
-                device_proposal_rounds += 1
-            elif copied is None:
+            device_proposal_rounds += 1
+        elif copied is None:
+            with attention_phase("decode_verify"):
                 proposed = rt.drafter.propose(
                     rt.model, anchor, cache[rt.trunk_entries :], min(selected_depth, remaining),
                     **proposals.options(counts),
@@ -1621,34 +1678,38 @@ def _stream_body(
                 block = mx.concatenate((mx.array([anchor]), proposed.astype(mx.int32)))
                 # Verification can build its graph while the GPU finishes the proposals.
                 mx.async_eval(block)
-                device_proposal_rounds += 1
-            else:
-                block = [anchor, *copied]
-                proposed = mx.array(copied, mx.int32)
-            drafted += len(block) - 1
-            if spec_hook is not None:
-                round_mode = "mtp" if len(block) > 1 else "off"
-                if round_mode != last_spec_mode:
-                    last_spec_mode = round_mode
-                    spec_hook(round_mode)
-            t_after_propose = perf_counter()
-            verify_started = t_after_propose
-            verify_forward_done = t_after_propose
-            verify_sync = False
-            if served is not None:
-                rows, features, tapes = served.rows, served.features, served.pending
-            elif copied is not None and copy_rounds_shared():
-                proposal_s = max(0.0, t_after_propose - round_started)
-                # A copy round's verify: the driver serves it (alone: this very call; in company: maybe inside a
-                # shared step, the same rows).
-                rows, features, tapes = yield VerifyRequest(rt, block, cache)
-                verify_forward_done = perf_counter()
-                verify_sync = engine_site.last_route().get("route") in ("native", "recording", "verifying")
-            else:
-                proposal_s = max(0.0, t_after_propose - round_started)
+            device_proposal_rounds += 1
+        else:
+            block = [anchor, *copied]
+            proposed = mx.array(copied, mx.int32)
+        drafted += len(block) - 1
+        if spec_hook is not None:
+            round_mode = "mtp" if len(block) > 1 else "off"
+            if round_mode != last_spec_mode:
+                last_spec_mode = round_mode
+                spec_hook(round_mode)
+        t_after_propose = perf_counter()
+        verify_started = t_after_propose
+        verify_forward_done = t_after_propose
+        verify_sync = False
+        if served is not None:
+            rows, features, tapes = served.rows, served.features, served.pending
+        elif copied is not None and copy_rounds_shared():
+            proposal_s = max(0.0, t_after_propose - round_started)
+            # A copy round's verify: the driver serves it (alone: this very call; in company: maybe inside a
+            # shared step, the same rows).
+            rows, features, tapes = yield VerifyRequest(
+                rt, block, cache, env_overrides=_env_overrides
+            )
+            verify_forward_done = perf_counter()
+            verify_sync = engine_site.last_route().get("route") in ("native", "recording", "verifying")
+        else:
+            proposal_s = max(0.0, t_after_propose - round_started)
+            with attention_phase("decode_verify"):
                 rows, features, tapes = rt.verify(block, cache)
-                verify_forward_done = perf_counter()
-                verify_sync = engine_site.last_route().get("route") in ("native", "recording", "verifying")
+            verify_forward_done = perf_counter()
+            verify_sync = engine_site.last_route().get("route") in ("native", "recording", "verifying")
+        with attention_phase("decode_verify"):
             verified_rows = rows
             decision = None
             width = len(block) if isinstance(block, list) else int(block.shape[0])
@@ -1881,38 +1942,46 @@ def _stream_body(
                 served.rewind(kept)
             by_driver = (not committed_in_round and getattr(tapes, "panel", None) is not None
                          and shared_commit_enabled())
-            if by_driver:
-                # Verified inside a shared step: the driver commits every such stream's rows together (alone, it
-                # serves this very call).
-                yield CommitRequest(rt, cache, features, tapes, kept, len(block))
-            commit(cache, features, tapes, kept, len(block), done=committed_in_round or by_driver)
-            logits = verified_rows[kept - 1][None, None]
-            if capture_final_state and not pending:
-                hidden = mx.concatenate([h[:, kept - 1 : kept] for h in features], axis=-1)
-            tokens.extend(emitted)
-            round_s = perf_counter() - round_started
-            copy.observe(len(copied) if copied is not None else 0, kept - 1, len(tokens), round_s)
-            if depth_control is not None:
-                if copied is None:
-                    depth_control.observe(len(block) - 1, kept - 1, emitted)
-                    # The table's price for this round against what it took (DepthTableCheck).
-                    table_check = getattr(rt, "depth_table_check", None)
-                    # A round in company (shared, or served in turn beside other streams) carries the other streams'
-                    # rows or turns in its wall time: it prices no depth of this one.
-                    if (table_check is not None and getattr(served, "route", None) != "shared"
-                            and not _IN_COMPANY.get() and not warmup):
-                        table_check.observe(len(block) - 1, round_s)
-                else:
-                    depth_control.observe(0, 0, emitted)  # copy rounds only move the channel
-            stream(emitted)
-            round_end = perf_counter()
-            draft_s += proposal_s
-            verify_forward_s += round_verify_forward_s
-            if served is not None:
-                verify_s += max(0.0, (eval_done - round_started) - proposal_s) + max(0.0, round_end - eval_done)
-                fused_rounds += 1
+            if not by_driver:
+                commit(cache, features, tapes, kept, len(block), done=committed_in_round)
+                logits = verified_rows[kept - 1][None, None]
+                if capture_final_state and not pending:
+                    hidden = mx.concatenate([h[:, kept - 1 : kept] for h in features], axis=-1)
+        if by_driver:
+            # Verified inside a shared step: the driver commits every such stream's rows together (alone, it
+            # serves this very call).
+            yield CommitRequest(
+                rt, cache, features, tapes, kept, len(block), env_overrides=_env_overrides
+            )
+            with attention_phase("decode_verify"):
+                commit(cache, features, tapes, kept, len(block), done=True)
+                logits = verified_rows[kept - 1][None, None]
+                if capture_final_state and not pending:
+                    hidden = mx.concatenate([h[:, kept - 1 : kept] for h in features], axis=-1)
+        tokens.extend(emitted)
+        round_s = perf_counter() - round_started
+        copy.observe(len(copied) if copied is not None else 0, kept - 1, len(tokens), round_s)
+        if depth_control is not None:
+            if copied is None:
+                depth_control.observe(len(block) - 1, kept - 1, emitted)
+                # The table's price for this round against what it took (DepthTableCheck).
+                table_check = getattr(rt, "depth_table_check", None)
+                # A round in company (shared, or served in turn beside other streams) carries the other streams'
+                # rows or turns in its wall time: it prices no depth of this one.
+                if (table_check is not None and getattr(served, "route", None) != "shared"
+                        and not _IN_COMPANY.get() and not warmup):
+                    table_check.observe(len(block) - 1, round_s)
             else:
-                verify_s += max(0.0, round_end - verify_started)
+                depth_control.observe(0, 0, emitted)  # copy rounds only move the channel
+        stream(emitted)
+        round_end = perf_counter()
+        draft_s += proposal_s
+        verify_forward_s += round_verify_forward_s
+        if served is not None:
+            verify_s += max(0.0, (eval_done - round_started) - proposal_s) + max(0.0, round_end - eval_done)
+            fused_rounds += 1
+        else:
+            verify_s += max(0.0, round_end - verify_started)
     if repetition is not None:
         repetition.stream(tokens, flush=True)
         if guard is not None:
