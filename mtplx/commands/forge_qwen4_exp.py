@@ -29,6 +29,7 @@ Vision graft, MTP sidecar validation, verify and stamping are the ordinary
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
@@ -179,6 +180,94 @@ def _log(message: str) -> None:
     import sys
 
     print(f"[forge] {message}", file=sys.stderr, flush=True)
+
+
+def _is_external_volume(source: Path | str) -> bool:
+    """Return True when ``source`` resolves to an external macOS volume."""
+    resolved = os.path.realpath(os.fspath(source))
+    if not resolved.startswith("/Volumes/"):
+        return False
+    parts = Path(resolved).parts
+    if len(parts) < 3:
+        return False
+    mount_root = Path(parts[0], parts[1], parts[2])
+    try:
+        root_devs = {os.stat("/").st_dev}
+        if os.path.exists("/System/Volumes/Data"):
+            root_devs.add(os.stat("/System/Volumes/Data").st_dev)
+        target = resolved if os.path.exists(resolved) else str(mount_root)
+        if os.path.exists(target):
+            return os.stat(target).st_dev not in root_devs
+    except OSError:
+        pass
+    return True
+
+
+def _cpu_forge_body_reason(source: Path | str) -> str | None:
+    """Return the reason to run body/MTP forge ops on CPU, or None for default device."""
+    raw = str(os.environ.get("MTPLX_FORGE_CPU_BODY", "")).strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return f"MTPLX_FORGE_CPU_BODY={raw}"
+    if raw in ("0", "false", "no", "off"):
+        return None
+    if _is_external_volume(source):
+        resolved = os.path.realpath(os.fspath(source))
+        return f"external volume source ({resolved})"
+    return None
+
+
+def _use_cpu_forge_body(source: Path | str) -> bool:
+    """Return True when body/MTP conversion should run on ``mx.cpu``."""
+    return _cpu_forge_body_reason(source) is not None
+
+
+@contextlib.contextmanager
+def _forge_device_guard(source: Path | str, *, stage: str = "body"):
+    """Temporarily switch MLX to ``mx.cpu`` when external storage or env requests it.
+
+    Restores the previous MLX default device unconditionally on exit.
+    """
+    reason = _cpu_forge_body_reason(source)
+    if reason is None:
+        yield False
+        return
+    import mlx.core as mx
+
+    prev = mx.default_device()
+    _log(f"{stage}: using CPU device ({reason}) to avoid Metal watchdog timeout")
+    mx.set_default_device(mx.cpu)
+    try:
+        yield True
+    finally:
+        mx.set_default_device(prev)
+
+
+def _cast_body_weights(
+    weights: dict[str, Any],
+    *,
+    target_dtype: Any,
+    cast_predicate: Callable[[str], bool],
+) -> dict[str, Any]:
+    """Cast floating body weights to ``target_dtype``, leaving no BF16 on FP16 builds.
+
+    ``Model.cast_predicate`` returns ``False`` for ``linear_attn.A_log`` so F32
+    decay logs stay F32 during BF16 conversion. On FP16 builds, a source
+    checkpoint whose ``A_log`` is stored as BF16 still casts to float16 so zero
+    BF16 tensors remain (matching ``forge_fp16`` and the GDN kernel contract).
+    """
+    import mlx.core as mx
+
+    out: dict[str, Any] = {}
+    for key, value in weights.items():
+        if not mx.issubdtype(value.dtype, mx.floating):
+            out[key] = value
+        elif cast_predicate(key):
+            out[key] = value.astype(target_dtype)
+        elif target_dtype == mx.float16 and value.dtype == mx.bfloat16:
+            out[key] = value.astype(target_dtype)
+        else:
+            out[key] = value
+    return out
 
 
 def read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
@@ -686,98 +775,99 @@ def convert_body(
     if ngram_layer(config) is not None:
         config.setdefault("text_config", {})["ngram_sidecar"] = True
     config.pop("model_file", None)
-    model = Model(ModelArgs.from_dict(config))
 
-    weight_map = _source_weight_map(source)
-    weights: dict[str, Any] = {}
-    for filename in sorted(set(weight_map.values())):
-        # Exclude sidecars before sanitize: concatenating the 41B-51B BF16
-        # table even lazily is unnecessary and retains the source graph.
-        weights.update({k: v for k, v in mx.load(str(source / filename)).items()
-                        if ".ngram_embedding.shard_" not in k
-                        and not k.endswith(".ngram_embedding.weight")
-                        and not k.startswith(("mtp.", "model.visual.", "vision_tower."))})
-    weights = model.sanitize(weights)
-    if is_fp16:
-        dtype_name = "float16"
-    else:
-        dtype_name = config.get("torch_dtype") or _text_config(config).get("dtype")
-    if dtype_name in ("float16", "bfloat16", "float32"):
-        dtype = getattr(mx, dtype_name)
-        cast_ok = getattr(model, "cast_predicate", lambda _: True)
-        weights = {
-            k: (v.astype(dtype) if cast_ok(k) and mx.issubdtype(v.dtype, mx.floating) else v)
-            for k, v in weights.items()
-        }
-    model.load_weights(list(weights.items()), strict=True)
-    del weights
+    with _forge_device_guard(source, stage="body"):
+        model = Model(ModelArgs.from_dict(config))
 
-    progress("convert", 0.35, "quantize_body", False)
-    rule = body_rule(model, recipe)
-    lut4_modules = 0
-    if resolved_mode == "hadamard":
-        lut4_targets = _collect_lut4_targets(
-            model, rule, body_bits=body_bits, body_group=body_group
-        )
-        model, config = quantize_model(
-            model,
-            config,
-            body_group,
-            body_bits,
-            mode="affine",
-            quant_predicate=lambda path, mod: False if path in lut4_targets else rule(path, mod),
-        )
-        lut4_modules = _apply_lut4_routed_experts(model, config, lut4_targets)
-        if lut4_modules:
-            _log(
-                f"body routed experts quantized with Hadamard lut4_lm H32_in "
-                f"({lut4_modules} projections, 4b/g{body_group})"
-            )
+        weight_map = _source_weight_map(source)
+        weights: dict[str, Any] = {}
+        for filename in sorted(set(weight_map.values())):
+            # Exclude sidecars before sanitize: concatenating the 41B-51B BF16
+            # table even lazily is unnecessary and retains the source graph.
+            weights.update({k: v for k, v in mx.load(str(source / filename)).items()
+                            if ".ngram_embedding.shard_" not in k
+                            and not k.endswith(".ngram_embedding.weight")
+                            and not k.startswith(("mtp.", "model.visual.", "vision_tower."))})
+        weights = model.sanitize(weights)
+        if is_fp16:
+            dtype_name = "float16"
         else:
-            _log("no routed switch_mlp experts in this trunk; dense projections kept affine")
-    else:
-        model, config = quantize_model(
-            model, config, body_group, body_bits, mode="affine", quant_predicate=rule
-        )
-    if is_fp16:
-        _patch_config_fp16(config)
-    params = tree_flatten(model.parameters())
-    model.update(tree_map(lambda _: mx.array([]), model.parameters()))
-    del model
-    total_parameters = sum(int(v.size) for _, v in params)
+            dtype_name = config.get("torch_dtype") or _text_config(config).get("dtype")
+        if dtype_name in ("float16", "bfloat16", "float32"):
+            dtype = getattr(mx, dtype_name)
+            cast_ok = getattr(model, "cast_predicate", lambda _: True)
+            weights = _cast_body_weights(
+                weights, target_dtype=dtype, cast_predicate=cast_ok
+            )
+        model.load_weights(list(weights.items()), strict=True)
+        del weights
 
-    shards: list[dict[str, Any]] = []
-    current: dict[str, Any] = {}
-    current_bytes = 0
-    for key, value in params:
-        if current and current_bytes + value.nbytes > shard_bytes:
+        progress("convert", 0.35, "quantize_body", False)
+        rule = body_rule(model, recipe)
+        lut4_modules = 0
+        if resolved_mode == "hadamard":
+            lut4_targets = _collect_lut4_targets(
+                model, rule, body_bits=body_bits, body_group=body_group
+            )
+            model, config = quantize_model(
+                model,
+                config,
+                body_group,
+                body_bits,
+                mode="affine",
+                quant_predicate=lambda path, mod: False if path in lut4_targets else rule(path, mod),
+            )
+            lut4_modules = _apply_lut4_routed_experts(model, config, lut4_targets)
+            if lut4_modules:
+                _log(
+                    f"body routed experts quantized with Hadamard lut4_lm H32_in "
+                    f"({lut4_modules} projections, 4b/g{body_group})"
+                )
+            else:
+                _log("no routed switch_mlp experts in this trunk; dense projections kept affine")
+        else:
+            model, config = quantize_model(
+                model, config, body_group, body_bits, mode="affine", quant_predicate=rule
+            )
+        if is_fp16:
+            _patch_config_fp16(config)
+        params = tree_flatten(model.parameters())
+        model.update(tree_map(lambda _: mx.array([]), model.parameters()))
+        del model
+        total_parameters = sum(int(v.size) for _, v in params)
+
+        shards: list[dict[str, Any]] = []
+        current: dict[str, Any] = {}
+        current_bytes = 0
+        for key, value in params:
+            if current and current_bytes + value.nbytes > shard_bytes:
+                shards.append(current)
+                current, current_bytes = {}, 0
+            current[key] = value
+            current_bytes += value.nbytes
+        if current:
             shards.append(current)
-            current, current_bytes = {}, 0
-        current[key] = value
-        current_bytes += value.nbytes
-    if current:
-        shards.append(current)
-    del params
+        del params
 
-    destination.mkdir(parents=True, exist_ok=True)
-    count = len(shards)
-    weight_index: dict[str, str] = {}
-    total_size = 0
-    started = time.monotonic()
-    for i in range(count):
-        shard = shards[i]
-        shards[i] = None
-        for value in shard.values():
-            mx.eval(value)  # one tensor per command buffer: bounded memory, no watchdog
-        name = f"model-{i + 1:05d}-of-{count:05d}.safetensors" if count > 1 else "model.safetensors"
-        mx.save_safetensors(str(destination / name), shard, metadata={"format": "mlx"})
-        total_size += sum(int(v.nbytes) for v in shard.values())
-        for key in shard:
-            weight_index[key] = name
-        del shard
-        mx.clear_cache()
-        progress("convert", 0.35 + 0.60 * (i + 1) / count, "to_mlx", False)
-        _log(f"body shard {i + 1}/{count} ({total_size / 2**30:.1f} GiB, {time.monotonic() - started:.0f}s)")
+        destination.mkdir(parents=True, exist_ok=True)
+        count = len(shards)
+        weight_index: dict[str, str] = {}
+        total_size = 0
+        started = time.monotonic()
+        for i in range(count):
+            shard = shards[i]
+            shards[i] = None
+            for value in shard.values():
+                mx.eval(value)  # one tensor per command buffer: bounded memory, no watchdog
+            name = f"model-{i + 1:05d}-of-{count:05d}.safetensors" if count > 1 else "model.safetensors"
+            mx.save_safetensors(str(destination / name), shard, metadata={"format": "mlx"})
+            total_size += sum(int(v.nbytes) for v in shard.values())
+            for key in shard:
+                weight_index[key] = name
+            del shard
+            mx.clear_cache()
+            progress("convert", 0.35 + 0.60 * (i + 1) / count, "to_mlx", False)
+            _log(f"body shard {i + 1}/{count} ({total_size / 2**30:.1f} GiB, {time.monotonic() - started:.0f}s)")
     index = {
         "metadata": {"total_size": total_size, "total_parameters": total_parameters},
         "weight_map": {k: weight_index[k] for k in sorted(weight_index)},
@@ -888,35 +978,36 @@ def write_mtp_sidecar(
             by_file.setdefault(filename, []).append(key)
     if not by_file:
         return {"written": False}
-    raw: dict[str, Any] = {}
-    for filename, keys in by_file.items():
-        loaded = mx.load(str(source / filename))
-        for key in keys:
-            raw[key[len("mtp."):]] = loaded[key]
-    tensors: dict[str, Any] = {}
-    for key, value in split_fused_experts(raw, hidden_size=hidden).items():
-        if value.ndim == 1 and any(key.endswith(s) for s in MTP_NORM_SHIFT_SUFFIXES):
-            value = (value.astype(mx.float32) + 1.0).astype(value.dtype)
-        tensors[key] = value
-    packed: dict[str, Any] = {}
-    modules: dict[str, str] = {}
-    for key, value in tensors.items():
-        rule = mtp_module_rule(key, mtp_bits=mtp_bits, mtp_group=mtp_group, qsa_8bit=qsa_8bit, overrides=overrides)
-        if rule is None or value.ndim < 2:
-            if is_fp16:
-                packed["mtp." + key] = value.astype(mx_float) if value.dtype in (mx.bfloat16, mx.float32) else value
-            else:
-                packed["mtp." + key] = value.astype(mx.bfloat16) if value.dtype == mx.float32 else value
-            modules[key] = float_label
-            continue
-        bits, group = rule
-        q, s, b = mx.quantize(value.astype(mx_float), group_size=group, bits=bits)
-        base = "mtp." + key[: -len(".weight")]
-        packed[f"{base}.weight"], packed[f"{base}.scales"], packed[f"{base}.biases"] = q, s, b
-        modules[key] = f"{bits}b/g{group}"
-    mx.eval(list(packed.values()))
-    destination.mkdir(parents=True, exist_ok=True)
-    mx.save_safetensors(str(destination / MTP_FILE), packed, metadata={"format": "mlx"})
+    with _forge_device_guard(source, stage="mtp"):
+        raw: dict[str, Any] = {}
+        for filename, keys in by_file.items():
+            loaded = mx.load(str(source / filename))
+            for key in keys:
+                raw[key[len("mtp."):]] = loaded[key]
+        tensors: dict[str, Any] = {}
+        for key, value in split_fused_experts(raw, hidden_size=hidden).items():
+            if value.ndim == 1 and any(key.endswith(s) for s in MTP_NORM_SHIFT_SUFFIXES):
+                value = (value.astype(mx.float32) + 1.0).astype(value.dtype)
+            tensors[key] = value
+        packed: dict[str, Any] = {}
+        modules: dict[str, str] = {}
+        for key, value in tensors.items():
+            rule = mtp_module_rule(key, mtp_bits=mtp_bits, mtp_group=mtp_group, qsa_8bit=qsa_8bit, overrides=overrides)
+            if rule is None or value.ndim < 2:
+                if is_fp16:
+                    packed["mtp." + key] = value.astype(mx_float) if value.dtype in (mx.bfloat16, mx.float32) else value
+                else:
+                    packed["mtp." + key] = value.astype(mx.bfloat16) if value.dtype == mx.float32 else value
+                modules[key] = float_label
+                continue
+            bits, group = rule
+            q, s, b = mx.quantize(value.astype(mx_float), group_size=group, bits=bits)
+            base = "mtp." + key[: -len(".weight")]
+            packed[f"{base}.weight"], packed[f"{base}.scales"], packed[f"{base}.biases"] = q, s, b
+            modules[key] = f"{bits}b/g{group}"
+        mx.eval(list(packed.values()))
+        destination.mkdir(parents=True, exist_ok=True)
+        mx.save_safetensors(str(destination / MTP_FILE), packed, metadata={"format": "mlx"})
     size = (destination / MTP_FILE).stat().st_size
     _log(f"MTP sidecar written ({size / 2**30:.2f} GiB, {len(packed)} tensors, {float_label})")
     return {"written": True, "bytes": size, "modules": modules, "dtype": float_label}
