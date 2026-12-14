@@ -12,21 +12,61 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// anything read from disk.
     public static func supportsVision(model: String, liveVision: Bool? = nil) -> Bool {
         if let liveVision { return liveVision }
-        let explicitPath = NSString(string: model).expandingTildeInPath
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let explicitPath = NSString(string: trimmed).expandingTildeInPath
         let path = FileManager.default.fileExists(atPath: explicitPath)
-            ? explicitPath : (MTPLXModelOption.option(matching: model)?.installedLocalPath ?? model)
+            ? explicitPath : (MTPLXModelOption.option(matching: trimmed)?.installedLocalPath ?? trimmed)
         let directory = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
-        func object(_ name: String) -> [String: Any]? {
-            guard let data = try? Data(contentsOf: directory.appendingPathComponent(name)) else { return nil }
-            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        }
-        guard object("config.json")?["vision_config"] is [String: Any] else { return false }
-        if let weights = object("model.safetensors.index.json")?["weight_map"] as? [String: String] {
-            return weights.keys.contains(where: Self.isVisionTensorName)
+        let isPair = Self.pathEntryExists(at: directory.appendingPathComponent("mtplx_pair.json"))
+        let resolved: (URL, [String: Any])? = isPair
+            ? Self.resolvedPairLayout(at: directory).map { ($0.target, $0.targetConfig) }
+            : Self.validJSONObject(at: directory.appendingPathComponent("config.json")).map { (directory, $0) }
+        guard let (weightDir, config) = resolved,
+              let visionConfig = config["vision_config"] as? [String: Any] else { return false }
+        let requireTowerAndProjector = isPair
+            || (config["model_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "gemma4"
+            || (visionConfig["model_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "gemma4_vision"
+        let indexURL = weightDir.appendingPathComponent("model.safetensors.index.json")
+        if Self.pathEntryExists(at: indexURL) {
+            guard let weights = Self.validJSONObject(at: indexURL)?["weight_map"] as? [String: String] else { return false }
+            var hasTower = false, hasProjector = false
+            return requireTowerAndProjector
+                ? Self.hasTowerAndProjector(weights.keys, hasTower: &hasTower, hasProjector: &hasProjector)
+                : weights.keys.contains(where: Self.isVisionTensorName)
         }
         // No index: a single-file pack. The engine finds the tower in the
         // safetensors header (artifacts._VISION_TENSOR_PREFIXES); so does this.
-        return Self.singleFileWeightsDeclareVision(in: directory)
+        return Self.singleFileWeightsDeclareVision(in: weightDir, requireTowerAndProjector: requireTowerAndProjector)
+    }
+
+    private static func pathEntryExists(at url: URL) -> Bool { (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil }
+    private static func validJSONObject(at url: URL) -> [String: Any]? { Self.isNonEmptyRegularFile(at: url) ? Self.readJSONObject(at: url.path) : nil }
+
+    /// Resolve a pair bundle (`mtplx_pair.json`) to contained `target`/`assistant` dirs with parsed configs.
+    private static func resolvedPairLayout(at root: URL) -> (target: URL, assistant: URL, targetConfig: [String: Any])? {
+        guard let metadata = Self.validJSONObject(at: root.appendingPathComponent("mtplx_pair.json")),
+              metadata["layout"] == nil || metadata["layout"] is [String: Any] else { return nil }
+        let layout = metadata["layout"] as? [String: Any] ?? [:]
+        let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+        func subdir(_ key: String) -> (url: URL, canonical: String)? {
+            guard layout[key] == nil || layout[key] is String else { return nil }
+            let rel = ((layout[key] as? String) ?? key).trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = rel.split(separator: "/")
+            guard !rel.isEmpty, !rel.hasPrefix("/"), !rel.hasPrefix("~"), !rel.contains("\0"),
+                  !parts.isEmpty, !parts.contains("."), !parts.contains("..") else { return nil }
+            let candidate = root.appendingPathComponent(rel, isDirectory: true)
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue else { return nil }
+            let canonical = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+            guard canonical.hasPrefix(prefix), canonical.count > prefix.count else { return nil }
+            return (candidate, canonical)
+        }
+        guard let target = subdir("target"), let assistant = subdir("assistant"), target.canonical != assistant.canonical,
+              let targetConfig = Self.validJSONObject(at: target.url.appendingPathComponent("config.json")),
+              Self.validJSONObject(at: assistant.url.appendingPathComponent("config.json")) != nil else { return nil }
+        return (target.url, assistant.url, targetConfig)
     }
 
     /// Engine twin: artifacts._VISION_TENSOR_PREFIXES.
@@ -37,6 +77,15 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             || name.hasPrefix("model.embed_vision.")
             || name.hasPrefix("model.visual.")
             || name.hasPrefix("visual.")
+    }
+
+    private static func hasTowerAndProjector<S: Sequence>(_ keys: S, hasTower: inout Bool, hasProjector: inout Bool) -> Bool where S.Element == String {
+        for key in keys {
+            hasTower = hasTower || key.hasPrefix("vision_tower.") || key.hasPrefix("model.vision_tower.")
+            hasProjector = hasProjector || key.hasPrefix("embed_vision.") || key.hasPrefix("model.embed_vision.")
+            if hasTower && hasProjector { return true }
+        }
+        return false
     }
 
     /// Largest safetensors header this probe will read. A 27B pack's header
@@ -64,15 +113,19 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
     /// `model.safetensors` when present, else the folder's other
     /// `.safetensors` files, header only.
-    private static func singleFileWeightsDeclareVision(in directory: URL) -> Bool {
+    private static func singleFileWeightsDeclareVision(in directory: URL, requireTowerAndProjector: Bool) -> Bool {
         let fm = FileManager.default
         var candidates = [directory.appendingPathComponent("model.safetensors")]
         let others = ((try? fm.contentsOfDirectory(atPath: directory.path)) ?? [])
             .filter { $0.lowercased().hasSuffix(".safetensors") && $0 != "model.safetensors" }
             .sorted()
         candidates.append(contentsOf: others.map { directory.appendingPathComponent($0) })
+        var hasTower = false, hasProjector = false
         return candidates.contains { url in
-            safetensorsTensorNames(at: url)?.contains(where: isVisionTensorName) ?? false
+            guard let names = safetensorsTensorNames(at: url) else { return false }
+            return requireTowerAndProjector
+                ? hasTowerAndProjector(names, hasTower: &hasTower, hasProjector: &hasProjector)
+                : names.contains(where: isVisionTensorName)
         }
     }
 
@@ -936,15 +989,10 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             return false
         }
 
-        let pairURL = url.appendingPathComponent("mtplx_pair.json")
-        if fm.fileExists(atPath: pairURL.path) {
-            guard Self.readJSONObject(at: pairURL.path) != nil else {
-                return false
-            }
-            let target = url.appendingPathComponent("target", isDirectory: true)
-            let assistant = url.appendingPathComponent("assistant", isDirectory: true)
-            return Self.hasCompleteModelDirectory(at: target)
-                && Self.hasCompleteModelDirectory(at: assistant)
+        if Self.pathEntryExists(at: url.appendingPathComponent("mtplx_pair.json")) {
+            guard let pair = Self.resolvedPairLayout(at: url) else { return false }
+            return Self.hasCompleteModelDirectory(at: pair.target)
+                && Self.hasCompleteModelDirectory(at: pair.assistant)
         }
         if expectedOfficial?.id == "gemma4-optimized-speed" {
             return false

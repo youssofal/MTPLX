@@ -396,6 +396,82 @@ final class PackAndClientParityTests: XCTestCase {
         XCTAssertTrue(MTPLXModelOption.supportsVision(model: plain.path, liveVision: true))
     }
 
+    // MARK: - Vision on Gemma 4 assistant-pair bundles (mtplx_pair.json)
+
+    private func makeGemma4Pair(
+        _ name: String, target: String = "target", assistant: String = "assistant", pairJSON: String? = nil,
+        targetConfig: String = #"{"model_type":"gemma4","vision_config":{"model_type":"gemma4_vision"}}"#,
+        targetKeys: [String] = ["language_model.embed_tokens.weight", "vision_tower.patch.weight", "embed_vision.proj.weight"],
+        assistantConfig: String? = #"{"model_type":"gemma4_assistant"}"#, assistantKeys: [String] = ["model.embed_tokens.weight"]
+    ) throws -> URL {
+        let pair = scratch.appendingPathComponent(name, isDirectory: true)
+        try write(pairJSON ?? #"{"format_version":1,"layout":{"target":"\#(target)","assistant":"\#(assistant)"}}"#, to: pair.appendingPathComponent("mtplx_pair.json"))
+        for (sub, cfg, keys) in [(target, targetConfig as String?, targetKeys), (assistant, assistantConfig, assistantKeys)] {
+            let dir = pair.appendingPathComponent(sub, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let cfg { try write(cfg, to: dir.appendingPathComponent("config.json")) }
+            try write("{}", to: dir.appendingPathComponent("tokenizer.json"))
+            let map = Dictionary(uniqueKeysWithValues: keys.map { ($0, "model.safetensors") })
+            try JSONSerialization.data(withJSONObject: ["weight_map": map]).write(to: dir.appendingPathComponent("model.safetensors.index.json"))
+            try Data([1]).write(to: dir.appendingPathComponent("model.safetensors"))
+        }
+        return pair
+    }
+
+    func testGemma4PairVisionRequiresTargetConfigTowerProjectorAndSafeLayout() throws {
+        let fm = FileManager.default
+        let fullCfg = #"{"model_type":"gemma4","vision_config":{"model_type":"gemma4_vision"}}"#
+        let fullKeys = ["vision_tower.a.weight", "embed_vision.b.weight"]
+        let std = try makeGemma4Pair("gemma4-std")
+        let custom = try makeGemma4Pair("gemma4-custom", target: "verifier", assistant: "draft",
+                                        targetKeys: ["model.vision_tower.patch.weight", "model.embed_vision.proj.weight"])
+        for dir in [std, custom] {
+            XCTAssertTrue(MTPLXModelOption.hasCompleteInstall(at: dir.path) && MTPLXModelOption.supportsVision(model: dir.path), dir.lastPathComponent)
+        }
+        XCTAssertTrue(MTPLXModelOption.supportsVision(model: std.appendingPathComponent("target").path))
+        XCTAssertFalse(MTPLXModelOption.supportsVision(model: std.path, liveVision: false))
+
+        // HF-style symlinked files (unindexed header probe) succeed; dangling index symlink fails closed.
+        let blobs = scratch.appendingPathComponent("hf-blobs", isDirectory: true)
+        let linked = scratch.appendingPathComponent("gemma4-hf-links", isDirectory: true)
+        for (f, body) in [("pair", #"{"format_version":1,"layout":{"target":"target","assistant":"assistant"}}"#), ("tcfg", fullCfg), ("acfg", #"{"model_type":"gemma4_assistant"}"#)] { try write(body, to: blobs.appendingPathComponent(f)) }
+        try writeSafetensors(tensorNames: fullKeys, to: blobs.appendingPathComponent("weights"))
+        for sub in ["target", "assistant"] { try fm.createDirectory(at: linked.appendingPathComponent(sub), withIntermediateDirectories: true) }
+        for (dst, src) in [("mtplx_pair.json", "pair"), ("target/config.json", "tcfg"), ("assistant/config.json", "acfg"), ("target/model.safetensors", "weights")] { try fm.createSymbolicLink(at: linked.appendingPathComponent(dst), withDestinationURL: blobs.appendingPathComponent(src)) }
+        XCTAssertTrue(MTPLXModelOption.supportsVision(model: linked.path))
+        try fm.createSymbolicLink(at: linked.appendingPathComponent("target/model.safetensors.index.json"), withDestinationURL: scratch.appendingPathComponent("missing"))
+        XCTAssertFalse(MTPLXModelOption.supportsVision(model: linked.path))
+
+        // Missing tower/projector, wrong prefix, bad vision_config, and assistant-only/split weights fail closed.
+        let towerOnly = try makeGemma4Pair("gemma4-tower-only", targetKeys: ["vision_tower.a.weight"])
+        XCTAssertFalse(MTPLXModelOption.supportsVision(model: towerOnly.appendingPathComponent("target").path))
+        XCTAssertTrue(MTPLXModelOption.supportsVision(model: towerOnly.path, liveVision: true))
+        for bad in [
+            towerOnly, try makeGemma4Pair("gemma4-proj-only", targetKeys: ["embed_vision.b.weight"]),
+            try makeGemma4Pair("gemma4-wrong-prefix", targetKeys: ["model.visual.a.weight"]),
+            try makeGemma4Pair("gemma4-no-vcfg", targetConfig: #"{"model_type":"gemma4","vision_config":null}"#),
+            try makeGemma4Pair("gemma4-asst-only", targetKeys: ["language_model.a.weight"], assistantConfig: fullCfg, assistantKeys: fullKeys),
+            try makeGemma4Pair("gemma4-split", targetKeys: ["vision_tower.a.weight"], assistantConfig: fullCfg, assistantKeys: fullKeys),
+        ] { XCTAssertFalse(MTPLXModelOption.supportsVision(model: bad.path), bad.lastPathComponent) }
+
+        // Escaping, malformed, aliased, broken-config, and dangling pair layouts fail closed for both APIs.
+        let outside = try makeGemma4Pair("outside-vision").appendingPathComponent("target", isDirectory: true)
+        for bad in [
+            try makeGemma4Pair("gemma4-dotdot", pairJSON: #"{"layout":{"target":"../outside-vision/target","assistant":"assistant"}}"#),
+            try makeGemma4Pair("gemma4-abs", pairJSON: #"{"layout":{"target":"\#(outside.path)","assistant":"assistant"}}"#),
+            try makeGemma4Pair("gemma4-alias", pairJSON: #"{"layout":{"target":"target","assistant":"target"}}"#),
+            try makeGemma4Pair("gemma4-bad-layout", pairJSON: #"{"layout":"target"}"#),
+            try makeGemma4Pair("gemma4-no-asst", assistantConfig: nil),
+            try makeGemma4Pair("gemma4-bad-asst", assistantConfig: "{broken"),
+        ] { XCTAssertFalse(MTPLXModelOption.supportsVision(model: bad.path) || MTPLXModelOption.hasCompleteInstall(at: bad.path), bad.lastPathComponent) }
+        for (name, dest) in [("gemma4-symlink-escape", outside), ("gemma4-dangling-dir", scratch.appendingPathComponent("missing-dir"))] {
+            let bad = try makeGemma4Pair(name)
+            try fm.removeItem(at: bad.appendingPathComponent("target"))
+            try fm.createSymbolicLink(at: bad.appendingPathComponent("target"), withDestinationURL: dest)
+            XCTAssertFalse(MTPLXModelOption.supportsVision(model: bad.path) || MTPLXModelOption.hasCompleteInstall(at: bad.path), name)
+        }
+    }
+
     /// The live answer reaches the files Pi and OpenCode read.
     func testPiAndOpenCodeTakeImageInputFromTheRunningDaemon() throws {
         let plain = scratch.appendingPathComponent("served-pack", isDirectory: true)
