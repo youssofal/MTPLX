@@ -21,6 +21,11 @@ from mtplx.profiles import (
 )
 from mtplx.ui import onboarding
 
+QWEN4_35B_OPTIMIZED_SPEED_HF_MODEL_ID = "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+QWEN4_35B_OPTIMIZED_SPEED_FP16_HF_MODEL_ID = (
+    "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16"
+)
+
 
 @pytest.fixture(autouse=True)
 def _no_installed_qwen38(monkeypatch):
@@ -112,7 +117,7 @@ def test_normalize_state_states_a_moved_default_once(monkeypatch):
 
     refreshed = onboarding._normalize_quickstart_state(last)
 
-    assert refreshed["model"] == "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
+    assert refreshed["model"] == QWEN4_35B_OPTIMIZED_SPEED_HF_MODEL_ID
     assert refreshed["previous_default_model"] == (
         "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed-V2"
     )
@@ -123,7 +128,7 @@ def test_normalize_state_states_a_moved_default_once(monkeypatch):
 
     # Next run: the saved model already is the default -> no note, key dropped.
     again = onboarding._normalize_quickstart_state(refreshed)
-    assert again["model"] == "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
+    assert again["model"] == QWEN4_35B_OPTIMIZED_SPEED_HF_MODEL_ID
     assert "previous_default_model" not in again
     assert onboarding._default_moved_note(again) is None
 
@@ -273,12 +278,13 @@ def test_run_onboarding_screens_uses_fp16_default_when_policy_selects_it(monkeyp
 
     state = onboarding.run_onboarding_screens()
 
-    # The fp16 lane resolves the Qwen 3.8 Optimized Speed FP16 sibling
-    # (2026-08-15); the 3.6 FP16 build stays reachable through its own repo.
-    assert state["model"] == QWEN38_OPTIMIZED_SPEED_FP16_HF_MODEL_ID
+    # On 64 GiB Macs, the fp16 lane resolves the Qwen 4 35B-A3B Optimized Speed
+    # FP16 sibling; older FP16 builds stay reachable through their own repos.
+    assert state["model"] == QWEN4_35B_OPTIMIZED_SPEED_FP16_HF_MODEL_ID
     assert state["model"] != DEFAULT_FP16_HF_MODEL_ID
+    assert state["model"] != QWEN38_OPTIMIZED_SPEED_FP16_HF_MODEL_ID
     assert state["model_selection"]["variant"] == "fp16"
-    assert state["model_selection"]["precision"].startswith(QWEN38_FP16_SUFFIX)
+    assert QWEN38_FP16_SUFFIX in state["model_selection"]["precision"]
 
 
 def test_run_onboarding_sustained_max_sets_max_flag_when_thermal_available(monkeypatch):
@@ -598,7 +604,7 @@ def test_run_quickstart_flow_refreshes_saved_verified_default(tmp_path, monkeypa
     state = onboarding.run_quickstart_flow(fresh=False)
 
     assert state is not None
-    assert state["model"] == QWEN38_OPTIMIZED_SPEED_FP16_HF_MODEL_ID
+    assert state["model"] == QWEN4_35B_OPTIMIZED_SPEED_FP16_HF_MODEL_ID
     assert state["model_selection"]["variant"] == "fp16"
 
 
@@ -707,7 +713,7 @@ def test_screen_model_picks_hardware_default_when_configured_offered(monkeypatch
 
     chosen = onboarding.screen_model(configured=configured)
 
-    assert chosen == QWEN38_OPTIMIZED_SPEED_FP16_HF_MODEL_ID
+    assert chosen == QWEN4_35B_OPTIMIZED_SPEED_FP16_HF_MODEL_ID
 
 
 def test_screen_model_no_configured_uses_default_first(monkeypatch):
@@ -1393,7 +1399,9 @@ def test_screen_model_offers_qwen38_line_up_without_installed(monkeypatch):
 
 
 def test_screen_model_offers_fp16_line_up_on_legacy_silicon(monkeypatch, capsys):
-    # M1/M2 with enough memory: the same three picks as FP16 siblings.
+    # M1/M2 with 64 GiB: Qwen 4 35B-A3B FP16 leads as verified default,
+    # followed by the stable Inkling 2 Mini FP16 trio, the Qwen 3.8 FP16 trio,
+    # and the single Qwen 3.5 4B V2 FP16 legacy counterpart.
     from mtplx import default_models
 
     monkeypatch.setattr(
@@ -1409,8 +1417,17 @@ def test_screen_model_offers_fp16_line_up_on_legacy_silicon(monkeypatch, capsys)
 
     captured = capsys.readouterr().out
     assert chosen == "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Quality-FP16"
-    assert "Qwen 3.8 27B Optimized Speed FP16  ·  verified default" in captured
+    assert "Qwen 4 35B-A3B Optimized Speed FP16  ·  verified default" in captured
+    assert "Qwen 4 35B-A3B Bare Speed FP16" in captured
+    assert "Qwen 4 35B-A3B Optimized Quality FP16" in captured
+    assert "Inkling 2 Mini Bare Speed FP16" in captured
+    assert "Inkling 2 Mini Optimized Speed FP16" in captured
+    assert "Inkling 2 Mini Optimized Quality FP16" in captured
+    assert "Inkling 2 Mini V2" not in captured
+    assert "Qwen 3.8 27B Optimized Speed FP16" in captured
     assert "Qwen 3.8 27B Bare Speed FP16" in captured
+    assert "Qwen 3.5 4B Optimized Speed V2 FP16" in captured
+    assert "Qwen 3.5 4B Optimized Quality FP16" not in captured
     assert QWEN38_FP16_SUFFIX in captured
 
 

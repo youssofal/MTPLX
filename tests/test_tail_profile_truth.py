@@ -45,6 +45,21 @@ def _minimal_mtp_config() -> dict:
     }
 
 
+def _minimal_unrecognized_mtp_config() -> dict:
+    return {
+        "architectures": ["CustomMtpForCausalLM"],
+        "model_type": "custom_mtp",
+        "text_config": {
+            "model_type": "custom_mtp_text",
+            "mtp_num_hidden_layers": 1,
+            "hidden_size": 16,
+            "num_hidden_layers": 2,
+            "vocab_size": 128,
+        },
+        "mlx_lm_extra_tensors": {"mtp_file": "mtp.safetensors"},
+    }
+
+
 def _speed_win_rows() -> list[dict]:
     return [
         {
@@ -169,11 +184,21 @@ def test_forge_stamps_turbo_for_flagship_identified_artifact(tmp_path):
 
 
 def test_forge_keeps_default_profile_stamp_for_unrecognized_artifact(tmp_path):
-    model_path = tmp_path / "Fixture-MTPLX-Neutral"
-    _write_json(model_path / "config.json", _minimal_mtp_config())
+    neutral_path = tmp_path / "Fixture-MTPLX-Neutral"
+    _write_json(neutral_path / "config.json", _minimal_unrecognized_mtp_config())
     rows = forge._annotate_verify_rows(_speed_win_rows())
-    runtime = _stamp(model_path, rows)
+    runtime = _stamp(neutral_path, rows)
     assert runtime["recommended_profile"] == DEFAULT_PROFILE_NAME
+
+    # V3 native-engine verify families (e.g. Qwen 3.5) stamp turbo even under a
+    # local branded name so freshly forged packs never fall back to eager MLX,
+    # and launch resolution agrees once mtplx_runtime.json is written.
+    v3_path = tmp_path / "Fixture-MTPLX-Qwen35"
+    _write_json(v3_path / "config.json", _minimal_mtp_config())
+    v3_runtime = _stamp(v3_path, rows)
+    assert v3_runtime["recommended_profile"] == "turbo"
+    _write_json(v3_path / "mtplx_runtime.json", v3_runtime)
+    assert resolved_default_profile_name_for_ref(v3_path) == "turbo"
 
 
 def test_forge_keeps_stable_stamp_without_mtp_win(tmp_path):
@@ -197,8 +222,7 @@ def test_forge_existing_stamp_survives(tmp_path):
     model_path = tmp_path / "Qwen3.8-27B-MTPLX-Optimized-Speed"
     _write_json(model_path / "config.json", _minimal_mtp_config())
     rows = forge._annotate_verify_rows(_speed_win_rows())
-    runtime = forge._stamp_runtime_metadata(
-        model_path,
+    base_kwargs = dict(
         branded_name=model_path.name,
         source_repo="owner/source",
         source_sha="abc123",
@@ -214,11 +238,36 @@ def test_forge_existing_stamp_survives(tmp_path):
             "hidden_variant": "post_norm",
             "concat_order": "embedding_hidden",
         },
+    )
+    # Non-stale existing stamps survive re-stamping via setdefault.
+    kept_stable = forge._stamp_runtime_metadata(
+        model_path, **base_kwargs, existing={"recommended_profile": "stable"}
+    )
+    assert kept_stable["recommended_profile"] == "stable"
+
+    # A stale "sustained" stamp on a flagship / V3-native pack with an MTP win
+    # upgrades to "turbo" so legacy stamps never disable the native verify lane.
+    upgraded = forge._stamp_runtime_metadata(
+        model_path, **base_kwargs, existing={"recommended_profile": "sustained"}
+    )
+    assert upgraded["recommended_profile"] == "turbo"
+
+    # An unrecognized (non-V3-native) artifact keeps an existing "sustained" stamp.
+    neutral_path = tmp_path / "Fixture-MTPLX-Neutral"
+    _write_json(neutral_path / "config.json", _minimal_unrecognized_mtp_config())
+    neutral_runtime = forge._stamp_runtime_metadata(
+        neutral_path,
+        **{
+            **base_kwargs,
+            "branded_name": neutral_path.name,
+            "forge_inputs": {
+                "trunk_path": str(neutral_path),
+                "mtp_source_path": str(neutral_path),
+            },
+        },
         existing={"recommended_profile": "sustained"},
     )
-    # setdefault semantics are deliberate: an existing artifact stamp is
-    # prior evidence and is never rewritten by a re-stamp.
-    assert runtime["recommended_profile"] == "sustained"
+    assert neutral_runtime["recommended_profile"] == "sustained"
 
 
 # ---------------------------------------------------------------------------

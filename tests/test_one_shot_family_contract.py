@@ -54,14 +54,21 @@ def test_one_shot_run_resolves_the_serve_contract_for_flash_next(tmp_path, monke
         SimpleNamespace(runtime_env_overrides=pack), None))
 
     args = SimpleNamespace(verify_strategy="batched")
-    resolved = public._in_process_runtime_env_overrides(args, model, generation_mode="mtp")
-
-    expected = openai._server_runtime_env_overrides(
-        SimpleNamespace(model=model, generation_mode="mtp", verify_strategy="batched"), pack)
-    assert resolved == expected
-    assert resolved["MTPLX_FAMILY_CAPTURE_COMMIT"] == "1"
-    assert resolved["MTPLX_SKIP_VERIFY_SNAPSHOT"] == "0"
-    assert resolved["MTPLX_QSA_GATHER_MAX_ROWS"] == "24"
+    serve_args = openai.parse_args(
+        ["--model", model, "--generation-mode", "mtp", "--verify-strategy", "batched"]
+    )
+    for ram_gib, expected_ple_gpu in ((128, "0"), (256, "auto")):
+        monkeypatch.setattr(
+            "mtplx.memory_plan.detect_total_ram_bytes",
+            lambda gib=ram_gib: gib * 1024**3,
+        )
+        resolved = public._in_process_runtime_env_overrides(args, model, generation_mode="mtp")
+        expected = openai._server_runtime_env_overrides(serve_args, pack)
+        assert resolved == expected
+        assert resolved["MTPLX_FAMILY_CAPTURE_COMMIT"] == "1"
+        assert resolved["MTPLX_SKIP_VERIFY_SNAPSHOT"] == "0"
+        assert resolved["MTPLX_QSA_GATHER_MAX_ROWS"] == "24"
+        assert resolved["MTPLX_PLE_GPU"] == expected_ple_gpu
 
 
 def test_one_shot_run_keeps_a_dense_pack_on_its_profile(tmp_path, monkeypatch):

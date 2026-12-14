@@ -69,15 +69,36 @@ def test_the_two_shipped_packings_are_served():
 
 
 def test_optimized_speeds_sources_and_names_are_the_shipped_ones():
-    # The group-32 / 8-bit sources are the shipped text: only the group-size
-    # line or the 4-bit decode differs in the other packings.
-    assert glu_kernel.header(32) == glu_kernel._HEADER
-    assert down_kernel.header(32) == down_kernel._HEADER
+    # The group-32 / 8-bit sources are the shipped text plus the stream-load
+    # helper snippet; only the group-size line or the 4-bit decode differs in
+    # the other packings.
+    from mtplx.kernels.moe_persistent_m27 import (
+        stream_load_metal_header,
+        stream_weight_hint_enabled,
+    )
+
+    def _with_stream_helper(raw_header: str, enabled: bool) -> str:
+        return raw_header.replace(
+            "    using namespace metal;\n",
+            "    using namespace metal;\n" + stream_load_metal_header(enabled),
+            1,
+        )
+
+    default_hint = stream_weight_hint_enabled()
+    assert glu_kernel.header(32) == _with_stream_helper(glu_kernel._HEADER, default_hint)
+    assert down_kernel.header(32) == _with_stream_helper(down_kernel._HEADER, default_hint)
     assert route_kernel.logits_body(8) == route_kernel._LOGITS_SOURCE
     assert glu_kernel.kernel_name(32) == "mtplx_qwen4_m4_paired_routed_glu"
     assert route_kernel.logits_kernel_name(8) == "mtplx_qwen4_m4_route_logits"
-    g64 = glu_kernel.header(64)
-    assert g64.replace("GROUP_SIZE = 64;", "GROUP_SIZE = 32;") == glu_kernel._HEADER
+    for hint in (False, True):
+        glu32 = glu_kernel.header(32, stream_hint=hint)
+        down32 = down_kernel.header(32, stream_hint=hint)
+        assert glu32 == _with_stream_helper(glu_kernel._HEADER, hint)
+        assert down32 == _with_stream_helper(down_kernel._HEADER, hint)
+        g64 = glu_kernel.header(64, stream_hint=hint)
+        assert g64.replace("GROUP_SIZE = 64;", "GROUP_SIZE = 32;") == glu32
+        d64 = down_kernel.header(64, stream_hint=hint)
+        assert d64.replace("GROUP_SIZE = 64;", "GROUP_SIZE = 32;") == down32
     with pytest.raises(ValueError):
         glu_kernel.header(128)
     with pytest.raises(ValueError):

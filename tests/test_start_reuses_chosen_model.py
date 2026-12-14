@@ -37,19 +37,31 @@ from mtplx.profiles import (
 )
 from mtplx.ui import onboarding
 
-DEFAULT_PACK = "Qwen3.8-27B-MTPLX-Optimized-Speed"
+DEFAULT_PACK = "Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+DEFAULT_PACK_HF_MODEL_ID = f"Youssofal/{DEFAULT_PACK}"
+BIG_DEFAULT_PACK = "Qwen4-35B-A3B-MTPLX-Optimized-Quality"
+_MINIMAL_SAFETENSORS = b"\x08\x00\x00\x00\x00\x00\x00\x00{}"
 
 
 def _model_folder(path: Path) -> Path:
     """A folder the picker, the default resolver and the scan accept."""
 
     path.mkdir(parents=True)
-    (path / "config.json").write_text(
-        json.dumps({"architectures": ["Qwen3_5ForConditionalGeneration"]}),
-        encoding="utf-8",
-    )
-    (path / "model.safetensors").write_bytes(b"weights")
-    (path / "mtp.safetensors").write_bytes(b"head")
+    if "Qwen4-35B" in path.name:
+        config = {
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "ngram_sidecar": True,
+            },
+        }
+        (path / "ngram-table.safetensors").write_bytes(_MINIMAL_SAFETENSORS)
+    else:
+        config = {"architectures": ["Qwen3_5ForConditionalGeneration"]}
+    (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (path / "model.safetensors").write_bytes(_MINIMAL_SAFETENSORS)
+    (path / "mtp.safetensors").write_bytes(_MINIMAL_SAFETENSORS)
     return path
 
 
@@ -145,6 +157,12 @@ def start(monkeypatch):
         return 0
 
     monkeypatch.setattr(hf_loader, "pull_model", pull_model)
+    monkeypatch.setattr(hf_loader, "pull_optional_component", pull_model)
+    monkeypatch.setattr(
+        public,
+        "_maybe_auto_fetch_optional_drafter",
+        lambda *a, **k: {"attempted": False, "installed": False},
+    )
     monkeypatch.setattr(
         public,
         "inspect_model",
@@ -234,21 +252,19 @@ def test_taking_the_verified_default_still_follows_the_default_when_it_moves(
     ) == 0
     assert onboarding.load_state()["model_selection"]["model"] == str(installed)
 
-    # A Mac in the 256 GB tier gets Flash-Next as its default: a stand-in for
-    # the catalog moving the default this user took.
+    # A Mac in the 256 GB tier gets Qwen 4 35B-A3B Optimized Quality as its
+    # default: a stand-in for the catalog moving the default this user took.
     mac.memory_gib = 256.0
-    flash_next = _model_folder(
-        mac.library / "Youssofal--Qwen3.8-Flash-Next-MTPLX-Optimized-Speed"
-    )
+    moved_default = _model_folder(mac.library / f"Youssofal--{BIG_DEFAULT_PACK}")
     capsys.readouterr()
     assert start.run("Y") == 0
 
     out = capsys.readouterr().out
     assert f"moved here from ~/.mtplx/models/Youssofal--{DEFAULT_PACK}" in out
-    assert start.launched == [str(installed), str(flash_next)]
+    assert start.launched == [str(installed), str(moved_default)]
     assert start.downloads == []
     saved = onboarding.load_state()
-    assert saved["model"] == saved["model_selection"]["model"] == str(flash_next)
+    assert saved["model"] == saved["model_selection"]["model"] == str(moved_default)
 
 
 def test_a_local_folder_pick_of_the_defaults_own_copy_keeps_that_copy(mac, start):
@@ -262,7 +278,7 @@ def test_a_local_folder_pick_of_the_defaults_own_copy_keeps_that_copy(mac, start
     assert onboarding.load_state()["model_selection"] is None
 
     mac.memory_gib = 256.0
-    _model_folder(mac.library / "Youssofal--Qwen3.8-Flash-Next-MTPLX-Optimized-Speed")
+    _model_folder(mac.library / f"Youssofal--{BIG_DEFAULT_PACK}")
     assert start.run("Y") == 0
 
     assert start.launched == [str(chosen)] * 2
@@ -296,12 +312,12 @@ def test_accepting_the_default_repo_id_as_a_custom_repo_is_a_pick(mac, monkeypat
     # Enter at the repo prompt accepts the suggested id, this Mac's default.
     _answer(monkeypatch, "row:Custom Hugging Face repo", "", "row:Auto", "row:CLI")
     first = onboarding.run_quickstart_flow(fresh=True)
-    assert first["model"] == QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID
+    assert first["model"] == DEFAULT_PACK_HF_MODEL_ID
     assert first["model_selection"] is None
 
-    mac.memory_gib = 256.0  # the default moves to Flash-Next
+    mac.memory_gib = 256.0  # the default moves to Qwen 4 35B-A3B Optimized Quality
     _answer(monkeypatch, "Y")
-    assert onboarding.run_quickstart_flow()["model"] == QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID
+    assert onboarding.run_quickstart_flow()["model"] == DEFAULT_PACK_HF_MODEL_ID
 
 
 @pytest.mark.parametrize(
@@ -309,9 +325,9 @@ def test_accepting_the_default_repo_id_as_a_custom_repo_is_a_pick(mac, monkeypat
     [
         # Bare Speed was briefly the 3.8 default; picking it now is a choice.
         (64.0, "Qwen 3.8 27B Bare Speed", "Youssofal--Qwen3.8-27B-MTPLX-Bare-Speed", None),
-        # 256 GB Macs default to Flash-Next; the 27B is the user's pick.
+        # 256 GB Macs default to Qwen 4 35B-A3B Optimized Quality; the 27B is the user's pick.
         (256.0, "Qwen 3.8 27B Optimized Speed", None, QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID),
-        # Bonsai is the 16-31 GB default; on 64 GB it is the user's pick.
+        # Bonsai is a smaller-Mac catalog pack; on 64 GB it is the user's pick.
         (64.0, "Bonsai 2 27B Optimized Speed", None, BONSAI_OPTIMIZED_SPEED_HF_MODEL_ID),
     ],
 )
@@ -332,7 +348,7 @@ def test_a_catalog_pick_that_is_not_this_macs_default_is_kept(
 
 
 def test_same_as_the_app_keeps_the_apps_model(mac, monkeypatch, tmp_path):
-    mac.memory_gib = 256.0  # default: Flash-Next
+    mac.memory_gib = 256.0  # default: Qwen 4 35B-A3B Optimized Quality
     app_settings = tmp_path / "app-settings.json"
     app_settings.write_text(
         json.dumps({"model": QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID}), encoding="utf-8"
@@ -399,7 +415,8 @@ def test_a_folder_is_never_taken_for_the_default_by_its_name(mac):
 
     for folder in (
         own_copy,
-        # A former default's folder, still installed or long gone.
+        # Former defaults' folders, still installed or long gone.
+        mac.library / "Qwen3.8-27B-MTPLX-Optimized-Speed",
         mac.library / "Qwen3.8-27B-MTPLX-Bare-Speed",
         mac.home / "AI" / "models" / "Youssofal" / DEFAULT_PACK,
         Path("/Volumes/T7") / f"Youssofal--{DEFAULT_PACK}",
