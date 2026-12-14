@@ -47,6 +47,7 @@ BLESSED = {
     "Youssofal/Qwen3.8-27B-MTPLX-Bare-Speed-FP16": "2.7.0",
     "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Quality-FP16": "2.7.0",
     "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed": "2.0.1",
+    "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed-V2": "2.5.1",
     "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Quality": "2.0.1",
     "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed-FP16": "2.0.1",
     "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Quality-FP16": "2.0.1",
@@ -56,7 +57,8 @@ BLESSED = {
     "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2": "3.0.1",
     "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed": "1.0.0",
     "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Quality": "1.0.0",
-    "Youssofal/Gemma4-MTPLX-Optimized-Speed": "2.2.0",
+    # Gemma's target image encoder requires the 3.0 image loader.
+    "Youssofal/Gemma4-MTPLX-Optimized-Speed": "3.0.0",
 }
 
 QWEN38_NOTE_DEFAULT = (
