@@ -39,7 +39,11 @@ def _cpu_device():
         mx.set_default_device(prev)
 
 
-def _tiny_with_bundled_drafter(tmp_path):
+_PROMPT_IDS = tuple(i % 89 for i in range(95))
+
+
+@pytest.fixture
+def tiny_rt(tmp_path):
     model, cfg = _make_tiny_inkling_model()
     draft, _, _ = _make_tiny_dflash2_drafter(cfg["text_config"], sliding_window=80)
     bundled = _tiny_drafter(tmp_path, model)
@@ -79,6 +83,49 @@ def _generate(rt, ids, bank=None, *, session="ink-fix-one", **changes):
     )
     kwargs.update(changes)
     return generation.generate(rt, ids, **kwargs)
+
+
+def _collect_array_ids(items) -> set[int]:
+    ids: set[int] = set()
+    stack = list(items)
+    while stack:
+        item = stack.pop()
+        if isinstance(item, mx.array):
+            ids.add(id(item))
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return ids
+
+
+def _spy_array_ids(monkeypatch, target, attr: str) -> list[set[int]]:
+    calls: list[set[int]] = []
+    orig = getattr(target, attr)
+
+    def _wrapped(*args, **kwargs):
+        calls.append(_collect_array_ids(args))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(target, attr, _wrapped)
+    return calls
+
+
+def _commit_leased_answer(bank, rt, prompt_ids, final_state, tokens, *, session_id="ink-fix-one"):
+    answer = list(prompt_ids) + list(tokens)
+    values = _generation_final_bank_values(
+        SimpleNamespace(runtime=rt),
+        final_state,
+        prompt_ids=prompt_ids,
+        final_token_ids=answer,
+    )
+    bank.put(
+        runtime=rt,
+        keep_live_ref=True,
+        session_id=session_id,
+        hidden_variant="post_norm",
+        mtp_history_policy="cycle",
+        snapshot_epoch=len(answer),
+        **values,
+    )
 
 
 def _libmlx_heap_counts() -> dict[str, int] | None:
@@ -131,44 +178,15 @@ def test_cache_arrays_collects_backing_buffers_without_lazy_state_slices():
 
 
 def test_solo_dflash2_submits_bundled_draft_with_ctx_and_settles_final_cache(
-    tmp_path, monkeypatch
+    tiny_rt, monkeypatch
 ):
-    rt = _tiny_with_bundled_drafter(tmp_path)
     bank = _bank()
-    ids = [i % 89 for i in range(95)]
+    ids = list(_PROMPT_IDS)
 
-    async_calls: list[set[int]] = []
-    orig_async = mx.async_eval
-
-    def _spy_async(*args, **kwargs):
-        ids_set: set[int] = set()
-        stack = list(args)
-        while stack:
-            item = stack.pop()
-            if isinstance(item, mx.array):
-                ids_set.add(id(item))
-            elif isinstance(item, (list, tuple)):
-                stack.extend(item)
-        async_calls.append(ids_set)
-        return orig_async(*args, **kwargs)
-
-    settled_calls: list[set[int]] = []
-    orig_settle = generation.settle_owner_work
-
-    def _spy_settle(*args, **kwargs):
-        ids_set: set[int] = set()
-        stack = list(args)
-        while stack:
-            item = stack.pop()
-            if isinstance(item, mx.array):
-                ids_set.add(id(item))
-            elif isinstance(item, (list, tuple)):
-                stack.extend(item)
-        settled_calls.append(ids_set)
-        return orig_settle(*args, **kwargs)
-
+    async_calls = _spy_array_ids(monkeypatch, mx, "async_eval")
+    settled_calls = _spy_array_ids(monkeypatch, generation, "settle_owner_work")
     round_bundled_ids: list[set[int]] = []
-    orig_step = rt.dflash2.step
+    orig_step = tiny_rt.dflash2.step
 
     def _spy_step(*args, **kwargs):
         before = len(async_calls)
@@ -178,69 +196,49 @@ def test_solo_dflash2_submits_bundled_draft_with_ctx_and_settles_final_cache(
         round_bundled_ids.append(async_calls[-1])
         return out
 
-    monkeypatch.setattr(mx, "async_eval", _spy_async)
-    monkeypatch.setattr(generation, "settle_owner_work", _spy_settle)
-    monkeypatch.setattr(rt.dflash2, "step", _spy_step)
+    monkeypatch.setattr(tiny_rt.dflash2, "step", _spy_step)
 
-    res = _generate(rt, ids, bank, max_tokens=6)
+    res = _generate(tiny_rt, ids, bank, max_tokens=6)
     assert res.stats.verify_calls >= 1
     assert len(round_bundled_ids) == res.stats.verify_calls
 
-    final_cache = res.final_state.final_trunk_cache
-    final_ids = {id(a) for a in cache_arrays(final_cache)}
+    final_ids = {id(a) for a in cache_arrays(res.final_state.final_trunk_cache)}
     assert final_ids
     assert settled_calls and final_ids <= settled_calls[-1]
 
     # Also verify batch._InklingReply.finish_inkling_reply(peers=False) settles cache arrays.
-    batch_settled: list[set[int]] = []
-    orig_batch_settle = batch.settle_owner_work
-
-    def _spy_batch_settle(*args, **kwargs):
-        ids_set: set[int] = set()
-        stack = list(args)
-        while stack:
-            item = stack.pop()
-            if isinstance(item, mx.array):
-                ids_set.add(id(item))
-            elif isinstance(item, (list, tuple)):
-                stack.extend(item)
-        batch_settled.append(ids_set)
-        return orig_batch_settle(*args, **kwargs)
-
-    monkeypatch.setattr(batch, "settle_owner_work", _spy_batch_settle)
+    batch_settled = _spy_array_ids(monkeypatch, batch, "settle_owner_work")
     req = batch.InklingBatchRequest(
         "r0",
-        tuple(ids),
+        _PROMPT_IDS,
         5,
         SamplerConfig(temperature=0),
         session_id="batch-s",
         session_bank=_bank(),
         stop_token_ids=frozenset(),
     )
-    out_batch = batch.generate_batch(rt, [req])[0]
+    out_batch = batch.generate_batch(tiny_rt, [req])[0]
     assert out_batch.final_state is not None
     batch_final_ids = {id(a) for a in cache_arrays(out_batch.final_state.final_trunk_cache)}
     assert batch_final_ids and any(batch_final_ids <= s for s in batch_settled)
 
 
 def test_repeated_block_prefix_reference_lease_has_bounded_mlx_graph_and_dspark_parity(
-    tmp_path, monkeypatch
+    tiny_rt, monkeypatch
 ):
     # Force entry.prefix_len - matched > max_gap so retries hit block_prefix_reference_lease.
     monkeypatch.setenv("MTPLX_SESSION_NEAR_PREFIX_MAX_TOKEN_GAP", "2")
     monkeypatch.setenv("MTPLX_SESSION_PREFIX_BLOCK_SIZE", "32")
     monkeypatch.setenv("MTPLX_SESSION_BLOCK_PREFIX_MIN_MATCH_TOKENS", "64")
 
-    rt = _tiny_with_bundled_drafter(tmp_path)
     bank = _bank()
-    ids = [i % 89 for i in range(95)]
-    state = SimpleNamespace(runtime=rt)
+    ids = list(_PROMPT_IDS)
     expected_tokens = None
     snap_early = None
     snap_late = None
 
     for req_i in range(1, 13):
-        res = _generate(rt, ids, bank, max_tokens=8)
+        res = _generate(tiny_rt, ids, bank, max_tokens=8)
         if expected_tokens is None:
             expected_tokens = list(res.tokens)
             assert res.stats.session_restore_mode == "cold"
@@ -248,20 +246,8 @@ def test_repeated_block_prefix_reference_lease_has_bounded_mlx_graph_and_dspark_
             assert res.stats.session_restore_mode == "block_prefix_reference_lease"
             assert res.stats.cached_tokens == len(ids)
             assert list(res.tokens) == expected_tokens
-        answer = ids + res.tokens
-        values = _generation_final_bank_values(
-            state, res.final_state, prompt_ids=ids, final_token_ids=answer
-        )
-        bank.put(
-            runtime=rt,
-            keep_live_ref=True,
-            session_id="ink-fix-one",
-            hidden_variant="post_norm",
-            mtp_history_policy="cycle",
-            snapshot_epoch=len(answer),
-            **values,
-        )
-        del res, values
+        _commit_leased_answer(bank, tiny_rt, ids, res.final_state, res.tokens)
+        del res
         if req_i == 2:
             snap_early = _libmlx_heap_counts()
         elif req_i == 12:
@@ -277,55 +263,42 @@ def test_repeated_block_prefix_reference_lease_has_bounded_mlx_graph_and_dspark_
 
     # Follow-up DSpark turn on the same leased session must match cold DSpark bit-for-bit.
     warm_dspark = _generate(
-        rt, ids, bank, max_tokens=6, verify_strategy="target_prefix"
+        tiny_rt, ids, bank, max_tokens=6, verify_strategy="target_prefix"
     )
     cold_dspark = _generate(
-        rt, ids, None, max_tokens=6, verify_strategy="target_prefix", capture_final_state=False
+        tiny_rt, ids, None, max_tokens=6, verify_strategy="target_prefix", capture_final_state=False
     )
     assert warm_dspark.stats.cached_tokens == len(ids)
     assert warm_dspark.tokens == cold_dspark.tokens
 
 
 def test_cancelled_solo_dflash2_reference_lease_leaves_no_unbounded_lazy_chain(
-    tmp_path, monkeypatch
+    tiny_rt, monkeypatch
 ):
-    rt = _tiny_with_bundled_drafter(tmp_path)
     bank = _bank()
-    ids = [i % 89 for i in range(95)]
-    state = SimpleNamespace(runtime=rt)
+    ids = list(_PROMPT_IDS)
 
-    cold = _generate(rt, ids, bank, max_tokens=8)
-    answer = ids + cold.tokens
-    values = _generation_final_bank_values(
-        state, cold.final_state, prompt_ids=ids, final_token_ids=answer
-    )
-    bank.put(
-        runtime=rt,
-        keep_live_ref=True,
-        session_id="ink-fix-one",
-        hidden_variant="post_norm",
-        mtp_history_policy="cycle",
-        snapshot_epoch=len(answer),
-        **values,
-    )
-    del cold, values
+    cold = _generate(tiny_rt, ids, bank, max_tokens=8)
+    _commit_leased_answer(bank, tiny_rt, ids, cold.final_state, cold.tokens)
+    del cold
 
     snap_early = None
     snap_late = None
-    orig_step = rt.dflash2.step
+    orig_step = tiny_rt.dflash2.step
+    calls = 0
+
+    def _counting_step(**kwargs):
+        nonlocal calls
+        out = orig_step(**kwargs)
+        calls += 1
+        return out
+
+    monkeypatch.setattr(tiny_rt.dflash2, "step", _counting_step)
 
     for req_i in range(1, 11):
         calls = 0
-
-        def _abort_on_round_2(**kwargs):
-            nonlocal calls
-            out = orig_step(**kwargs)
-            calls += 1
-            return out
-
-        monkeypatch.setattr(rt.dflash2, "step", _abort_on_round_2)
         res = _generate(
-            rt,
+            tiny_rt,
             ids,
             bank,
             max_tokens=8,
@@ -378,22 +351,7 @@ def test_fast_decoder_forward_one_async_submits_commit_and_bundled_draft(monkeyp
         [SimpleNamespace(arrays=lambda: [])],
     )
 
-    submitted: list[set[int]] = []
-    orig_async = mx.async_eval
-
-    def _spy_async(*args, **kwargs):
-        ids_set: set[int] = set()
-        stack = list(args)
-        while stack:
-            item = stack.pop()
-            if isinstance(item, mx.array):
-                ids_set.add(id(item))
-            elif isinstance(item, (list, tuple)):
-                stack.extend(item)
-        submitted.append(ids_set)
-        return orig_async(*args, **kwargs)
-
-    monkeypatch.setattr(mx, "async_eval", _spy_async)
+    submitted = _spy_array_ids(monkeypatch, mx, "async_eval")
     monkeypatch.setattr(fast_decoder, "commit_async", lambda: True)
 
     out = dec.forward_one(mx.array([[1]], dtype=mx.int32), [None, draft_kv], True, True, None)

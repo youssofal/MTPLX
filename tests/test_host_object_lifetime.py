@@ -15,7 +15,6 @@ from types import SimpleNamespace
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
-import mlx.core as mx
 import pytest
 
 from mtplx.cache_bank import SessionBankColdTier
@@ -29,41 +28,50 @@ from mtplx.server import request_spans
 from mtplx.session_bank import SessionBank, _shared_len_memo, shared_prefix_len
 from mtplx.token_ids import TokenTuple
 
+_RUNTIME = SimpleNamespace(model_path=Path("models/example"), mtp_enabled=False)
 
-class _TinyCache:
-    def __init__(self, offset: int) -> None:
-        self.keys = mx.zeros((1, 1, 4, 2), dtype=mx.float32)
-        self.values = mx.zeros((1, 1, 4, 2), dtype=mx.float32)
-        self.offset = int(offset)
 
-    @property
-    def nbytes(self) -> int:
-        return int(self.keys.nbytes + self.values.nbytes)
+def _make_manager(
+    *,
+    max_entries: int = 4,
+    idle_ttl_s: float = 3600.0,
+    cold_tier=None,
+) -> tuple[SessionBank, EngineSessionManager]:
+    bank = SessionBank(
+        max_entries=max_entries,
+        max_bytes=64 * 1024 * 1024,
+        per_session_max_bytes=16 * 1024 * 1024,
+        idle_ttl_s=idle_ttl_s,
+        cold_tier=cold_tier,
+    )
+    return bank, EngineSessionManager(bank=bank, idle_ttl_s=idle_ttl_s)
+
+
+def _commit_session(
+    manager: EngineSessionManager,
+    sid: str,
+    prompt_ids: tuple[int, ...],
+    generated_ids: tuple[int, ...],
+):
+    sess = manager.get_or_create(sid)
+    sess.commit(prompt_ids=prompt_ids, generated_ids=generated_ids, finish_reason="stop")
+    return sess
 
 
 def test_prunes_bankless_anon_while_preserving_banked_busy_pending_and_named():
-    bank = SessionBank(
-        max_entries=4,
-        max_bytes=64 * 1024 * 1024,
-        per_session_max_bytes=16 * 1024 * 1024,
-        idle_ttl_s=3600.0,
-        cold_tier=None,
-    )
-    manager = EngineSessionManager(bank=bank, idle_ttl_s=3600.0)
-    runtime = SimpleNamespace(model_path=Path("models/example"), mtp_enabled=False)
+    bank, manager = _make_manager(max_entries=4)
 
     # 4 RAM-bank-backed anonymous sessions.
     backed_ids: list[str] = []
     for i in range(4):
         sid = f"anon-backed-{i:04d}"
         backed_ids.append(sid)
-        sess = manager.get_or_create(sid)
         toks = (1000 + i, 2000 + i, 3000 + i)
-        sess.commit(prompt_ids=toks[:2], generated_ids=toks[2:], finish_reason="stop")
+        _commit_session(manager, sid, toks[:2], toks[2:])
         entry = bank.put(
-            runtime=runtime,
+            runtime=_RUNTIME,
             token_ids=toks,
-            cache=[_TinyCache(len(toks))],
+            cache=[],
             logits=None,
             hidden=None,
             session_id=sid,
@@ -85,23 +93,18 @@ def test_prunes_bankless_anon_while_preserving_banked_busy_pending_and_named():
         bank._persistence_active_refs[id(fake_persist_entry)] = fake_persist_entry
 
     # 40 named sessions with NO RAM bank entries (never evicted by anon pruning).
-    named_sessions = {}
-    for i in range(40):
-        nsid = f"client-named-{i:03d}"
-        ns = manager.get_or_create(nsid)
-        ns.commit(prompt_ids=(500 + i, 501 + i), generated_ids=(502 + i,), finish_reason="stop")
-        named_sessions[nsid] = ns
+    named_sessions = {
+        f"client-named-{i:03d}": _commit_session(
+            manager, f"client-named-{i:03d}", (500 + i, 501 + i), (502 + i,)
+        )
+        for i in range(40)
+    }
 
     try:
         # Churn 120 bankless anonymous sessions with bank diagnostic metadata.
         for i in range(120):
             sid = f"anon-oneshot-{i:04d}"
-            s = manager.get_or_create(sid)
-            s.commit(
-                prompt_ids=(10_000 + i, 20_000 + i),
-                generated_ids=(30_000 + i,),
-                finish_reason="stop",
-            )
+            _commit_session(manager, sid, (10_000 + i, 20_000 + i), (30_000 + i,))
             bank._session_hits[sid] = 1
             bank._record_oversized_skip(sid, (10_000 + i, 20_000 + i), nbytes=999_999_999)
             bank.warn_oversized_snapshot_skip(sid, needed_nbytes=999_999_999)
@@ -135,31 +138,18 @@ def test_prunes_bankless_anon_while_preserving_banked_busy_pending_and_named():
 def test_pruning_bankless_anon_preserves_ssd_restores_for_anon_and_named(tmp_path):
     cold = SessionBankColdTier(base_dir=tmp_path / "ssd", mode="on", min_prefix_tokens=4)
     try:
-        bank = SessionBank(
-            max_entries=2,
-            max_bytes=64 * 1024 * 1024,
-            per_session_max_bytes=16 * 1024 * 1024,
-            idle_ttl_s=3600.0,
-            cold_tier=cold,
-        )
-        manager = EngineSessionManager(bank=bank, idle_ttl_s=3600.0)
-        runtime = SimpleNamespace(model_path=Path("models/example"), mtp_enabled=False)
-
+        bank, manager = _make_manager(max_entries=2, cold_tier=cold)
         anon_tokens = tuple(range(100, 140))
         named_tokens = tuple(range(200, 240))
 
-        anon_sess = manager.get_or_create("anon-ssd-origin")
-        anon_sess.commit(
-            prompt_ids=anon_tokens[:-4], generated_ids=anon_tokens[-4:], finish_reason="stop"
-        )
-        named_sess = manager.get_or_create("named-ssd-origin")
-        named_sess.commit(
-            prompt_ids=named_tokens[:-4], generated_ids=named_tokens[-4:], finish_reason="stop"
+        _commit_session(manager, "anon-ssd-origin", anon_tokens[:-4], anon_tokens[-4:])
+        named_sess = _commit_session(
+            manager, "named-ssd-origin", named_tokens[:-4], named_tokens[-4:]
         )
 
         for sid, toks in (("anon-ssd-origin", anon_tokens), ("named-ssd-origin", named_tokens)):
             entry = bank.put_snapshot(
-                runtime=runtime,
+                runtime=_RUNTIME,
                 token_ids=list(toks),
                 cache_snapshot=CacheSnapshot(states=(), meta_states=()),
                 logits=None,
@@ -179,23 +169,23 @@ def test_pruning_bankless_anon_preserves_ssd_restores_for_anon_and_named(tmp_pat
         # Churn 40 newer bankless anonymous sessions so anon-ssd-origin's Python
         # record is pruned while named-ssd-origin survives.
         for i in range(40):
-            s = manager.get_or_create(f"anon-churn-{i:03d}")
-            s.commit(prompt_ids=(5000 + i, 5001 + i), generated_ids=(5002 + i,), finish_reason="stop")
+            _commit_session(manager, f"anon-churn-{i:03d}", (5000 + i, 5001 + i), (5002 + i,))
 
         assert manager.peek("anon-ssd-origin") is None
         assert manager.peek("named-ssd-origin") is named_sess
         assert len(manager._sessions) <= _MAX_BANKLESS_ANON_SESSIONS + 2
 
-        # Both SSD entries remain fully restorable from cold tier!
+        # Both SSD entries remain fully restorable from cold tier.
+        model_path = str(_RUNTIME.model_path)
         assert cold.session_stream(
-            "anon-ssd-origin", model_path=str(runtime.model_path), prompt=anon_tokens + (999,)
+            "anon-ssd-origin", model_path=model_path, prompt=anon_tokens + (999,)
         ) == anon_tokens
         assert bank.session_stream(
-            "named-ssd-origin", model_path=str(runtime.model_path), prompt=named_tokens + (999,)
+            "named-ssd-origin", model_path=model_path, prompt=named_tokens + (999,)
         ) == named_tokens
         shared = bank.shared_streams(
             anon_tokens + (999,),
-            model_path=str(runtime.model_path),
+            model_path=model_path,
             min_shared=16,
         )
         assert anon_tokens in shared
@@ -204,14 +194,7 @@ def test_pruning_bankless_anon_preserves_ssd_restores_for_anon_and_named(tmp_pat
 
 
 def test_generation_slot_guards_evicted_and_racing_get_or_create_ownership():
-    bank = SessionBank(
-        max_entries=4,
-        max_bytes=64 * 1024 * 1024,
-        per_session_max_bytes=16 * 1024 * 1024,
-        idle_ttl_s=3600.0,
-        cold_tier=None,
-    )
-    manager = EngineSessionManager(bank=bank, idle_ttl_s=3600.0)
+    _, manager = _make_manager(max_entries=4)
 
     # Case 1: session evicted between get_or_create() and generation_slot() with no replacer.
     stale_ref = manager.get_or_create("anon-evicted-before-slot")
@@ -245,14 +228,7 @@ def test_generation_slot_guards_evicted_and_racing_get_or_create_ownership():
 
 
 def test_concurrent_get_or_create_and_generation_slot_never_orphans_owner():
-    bank = SessionBank(
-        max_entries=8,
-        max_bytes=64 * 1024 * 1024,
-        per_session_max_bytes=16 * 1024 * 1024,
-        idle_ttl_s=3600.0,
-        cold_tier=None,
-    )
-    manager = EngineSessionManager(bank=bank, idle_ttl_s=3600.0)
+    _, manager = _make_manager(max_entries=8)
     n_threads = 28
     barrier = threading.Barrier(n_threads)
     errors: list[BaseException] = []
@@ -260,8 +236,7 @@ def test_concurrent_get_or_create_and_generation_slot_never_orphans_owner():
 
     def worker(idx: int) -> None:
         try:
-            sid = f"anon-race-{idx:03d}"
-            sess = manager.get_or_create(sid)
+            sess = manager.get_or_create(f"anon-race-{idx:03d}")
             barrier.wait(timeout=5.0)
             with manager.generation_slot(sess, source="new") as held:
                 assert manager.peek(held.session_id) is held
@@ -313,26 +288,24 @@ def test_request_spans_closes_clocks_across_nonstream_stream_and_errors():
     app = FastAPI()
     app.add_middleware(request_spans.RequestArrivalClock)
 
-    @app.get("/nonstream")
-    async def nonstream(raw_request: Request):
-        clk = request_spans.open_clock(
-            "req-nonstream",
+    def _open(req_id: str, raw_request: Request):
+        return request_spans.open_clock(
+            req_id,
             arrival=request_spans.arrival_s(raw_request),
             handler_start=time.perf_counter(),
             raw_request=raw_request,
         )
+
+    @app.get("/nonstream")
+    async def nonstream(raw_request: Request):
+        clk = _open("req-nonstream", raw_request)
         assert request_spans.clock_for("req-nonstream") is clk
         request_spans.publish(clk, {})
         return {"ok": True}
 
     @app.get("/stream")
     async def stream(raw_request: Request):
-        clk = request_spans.open_clock(
-            "req-stream",
-            arrival=request_spans.arrival_s(raw_request),
-            handler_start=time.perf_counter(),
-            raw_request=raw_request,
-        )
+        clk = _open("req-stream", raw_request)
 
         async def body():
             assert request_spans.clock_for("req-stream") is clk
@@ -344,12 +317,7 @@ def test_request_spans_closes_clocks_across_nonstream_stream_and_errors():
 
     @app.get("/fail")
     async def fail(raw_request: Request):
-        request_spans.open_clock(
-            "req-fail",
-            arrival=request_spans.arrival_s(raw_request),
-            handler_start=time.perf_counter(),
-            raw_request=raw_request,
-        )
+        _open("req-fail", raw_request)
         raise RuntimeError("boom")
 
     try:
@@ -370,7 +338,7 @@ def test_request_spans_closes_clocks_across_nonstream_stream_and_errors():
 
 
 def test_session_bank_clear_flushes_metadata_and_shared_prefix_memo():
-    bank = SessionBank(max_entries=4, max_bytes=1024 * 1024, per_session_max_bytes=512 * 1024)
+    bank, _ = _make_manager(max_entries=4)
     a = TokenTuple((1, 2, 3, 4))
     b = TokenTuple((1, 2, 3, 9))
     assert shared_prefix_len(a, b) == 3

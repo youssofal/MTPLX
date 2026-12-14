@@ -463,6 +463,10 @@ def test_disjoint_turn_rotation_drops_prior_active_buffers_before_merge(monkeypa
 
     monkeypatch.setattr(driver, "_retain_cohort", spy_retain)
     with mx.stream(mx.cpu):
+        # Capture unrelated process-wide active MLX memory before constructing this fixture.
+        gc.collect()
+        baseline_active = mx.get_active_memory()
+
         for sid, rows in ((1, 6352), (2, 8190)):
             driver._live_slots[sid] = SimpleNamespace(reserved_tokens=8192, verify_width=4, metadata={})
             driver._slot_single_caches[sid] = bank(rows)
@@ -476,7 +480,8 @@ def test_disjoint_turn_rotation_drops_prior_active_buffers_before_merge(monkeypa
         driver._live_slots[2].reserved_tokens = 12_288
         ref_1 = weakref.ref(driver._active_cache[0])
         driver._sync_active_cohort((2,))
-        assert ref_1() is None and snapshots[-1][:2] == ((), True)
+        assert ref_1() is None
+        assert snapshots[-1][:2] == ((), True)
         driver._materialize_cache_leaves(driver._active_cache, driver._active_mtp_cache)
         for layer in driver._active_cache[:-1]:
             layer.offsets, layer.pooled_lens = [12_288], [3_072]
@@ -492,27 +497,106 @@ def test_disjoint_turn_rotation_drops_prior_active_buffers_before_merge(monkeypa
         ref_2 = weakref.ref(driver._active_cache[0])
         ref_2_mtp = weakref.ref(driver._active_mtp_cache[0]) if with_mtp else None
         driver._sync_active_cohort((1,))
-        assert ref_2() is None and (ref_2_mtp is None or ref_2_mtp() is None)
+        assert ref_2() is None
+        assert ref_2_mtp is None or ref_2_mtp() is None
         driver._materialize_cache_leaves(driver._active_cache, driver._active_mtp_cache)
         # Right after _retain_cohort((), park=True), active memory holds only the two parked caches (<= 20480 rows).
         assert snapshots[-1][:2] == ((), True)
-        assert snapshots[-1][2] <= 20_544 * row_bytes
+        assert snapshots[-1][2] - baseline_active <= 20_544 * row_bytes
         # Full two-phase peak stays within detach_peak (32768 rows), far below the double-counted 40960-row sum.
-        assert mx.get_peak_memory() <= 33_000 * row_bytes
+        assert mx.get_peak_memory() - baseline_active <= 33_000 * row_bytes
 
 
-def _flash_8192_sched(live_limit_box, merged_ids_box):
-    row_bytes, fixed_bytes, budget = 32_604, 239_222_784, 10_143_059_749
-    clock = VirtualClock()
-    hooks_cls = type("_MergedHooks", (DeterministicV3Hooks,), {"merged_slot_ids": property(lambda self: merged_ids_box[0])})
-    hooks = hooks_cls(clock=clock, tokens_per_decode_step=1)
+_FLASH_ROW_BYTES = 32_604
+_FLASH_FIXED_BYTES = 239_222_784
+_FLASH_BUDGET_BYTES = 10_143_059_749
+_FLASH_MAX_CONTEXT = 262_144
+
+
+class _TrackingV3Hooks(DeterministicV3Hooks):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.active_ids: set[int] = set()
+
+    @property
+    def merged_slot_ids(self) -> tuple[int, ...]:
+        return tuple(sorted(self.active_ids))
+
+    def decode_microbatch(self, microbatch, *, contexts):
+        self.active_ids = {s.slot_id for s in microbatch.slots}
+        return super().decode_microbatch(microbatch, contexts=contexts)
+
+    def release_slot(self, slot_id: int) -> None:
+        self.active_ids.discard(int(slot_id))
+
+
+def _unit_qwen4_config(*, max_lanes: int = 2, budget: int = 100_000, **overrides) -> V3SchedulerConfig:
+    return V3SchedulerConfig(
+        max_lanes=max_lanes,
+        total_kv_budget_bytes=budget,
+        kv_bytes_per_token=1,
+        enable_cow_prefix=False,
+        enable_prefix_coalescing=False,
+        **overrides,
+    )
+
+
+def _unit_qwen4_scheduler(
+    *,
+    max_lanes: int = 2,
+    budget: int = 100_000,
+    max_context: int = 65_536,
+    guard=None,
+    hooks=None,
+    clock=None,
+    state=None,
+    release_slot_fn=None,
+    **cfg_overrides,
+) -> tuple[V3ContinuousScheduler, DeterministicV3Hooks]:
+    cfg = _unit_qwen4_config(max_lanes=max_lanes, budget=budget, **cfg_overrides)
+    if hooks is None:
+        hooks = DeterministicV3Hooks(clock=clock, tokens_per_decode_step=4)
+    if state is not None:
+        hooks.state = state
+    sched_kwargs = {"config": cfg, "hooks": hooks}
+    if clock is not None:
+        sched_kwargs["clock"] = clock
+    if release_slot_fn is not None:
+        sched_kwargs["release_slot_fn"] = release_slot_fn
+    sched = V3ContinuousScheduler(**sched_kwargs)
+    sched.qwen4_capacity = Qwen4BatchCapacity(1, 0, budget, max_context, guard)
+    return sched, hooks
+
+
+def _flash_qwen4_scheduler(guard, *, hooks=None, clock=None, **cfg_overrides):
+    clock = clock or VirtualClock()
+    hooks = hooks or DeterministicV3Hooks(clock=clock, tokens_per_decode_step=4)
     cfg = V3SchedulerConfig(
-        max_lanes=7, total_kv_budget_bytes=budget, kv_bytes_per_token=row_bytes, fixed_slot_bytes=fixed_bytes,
-        enable_cow_prefix=False, enable_prefix_coalescing=False,
-        prefill_chunk_tokens=16_384, active_decode_prefill_chunk_tokens=16_384,
+        max_lanes=7,
+        total_kv_budget_bytes=_FLASH_BUDGET_BYTES,
+        kv_bytes_per_token=_FLASH_ROW_BYTES,
+        fixed_slot_bytes=_FLASH_FIXED_BYTES,
+        enable_cow_prefix=False,
+        enable_prefix_coalescing=False,
+        **cfg_overrides,
     )
     sched = V3ContinuousScheduler(config=cfg, hooks=hooks, clock=clock)
-    sched.qwen4_capacity = Qwen4BatchCapacity(row_bytes, fixed_bytes, budget, 262_144, lambda peak, _s: peak <= live_limit_box[0])
+    sched.qwen4_capacity = Qwen4BatchCapacity(
+        _FLASH_ROW_BYTES, _FLASH_FIXED_BYTES, _FLASH_BUDGET_BYTES, _FLASH_MAX_CONTEXT, guard,
+    )
+    return sched, hooks
+
+
+def _flash_8192_sched(live_limit_box):
+    clock = VirtualClock()
+    hooks = _TrackingV3Hooks(clock=clock, tokens_per_decode_step=1)
+    sched, _ = _flash_qwen4_scheduler(
+        lambda peak, _s: peak <= live_limit_box[0],
+        hooks=hooks,
+        clock=clock,
+        prefill_chunk_tokens=16_384,
+        active_decode_prefill_chunk_tokens=16_384,
+    )
     funded = sched.submit(V3RequestSpec(request_id="funded", prompt_ids=[1] * 6203, max_tokens=1200, verify_width=4))
     growing = sched.submit(V3RequestSpec(request_id="growing", prompt_ids=[2] * 8041, max_tokens=380, verify_width=4))
     assert sched._admit_waiting()
@@ -523,29 +607,27 @@ def _flash_8192_sched(live_limit_box, merged_ids_box):
     for _ in range(37):
         assert sched._run_decode_round()
     assert funded.tokens_generated == 149 and not funded.needs_growth and growing.needs_growth
-    merged_ids_box[0] = (funded.slot_id, growing.slot_id)
-    return sched, hooks, funded, growing, budget
+    return sched, hooks, funded, growing
 
 
 @pytest.mark.parametrize("clear_at", [10, None])
 def test_flash_drain_rejoin_and_bounded_rotation(clear_at):
     from mtplx.batching.v3_scheduler import _QWEN4_DRAIN_TURN_ROUNDS
 
-    budget = 10_143_059_749
-    live_limit_box, merged_ids_box = [budget], [()]
-    sched, hooks, funded, growing, _ = _flash_8192_sched(live_limit_box, merged_ids_box)
+    live_limit_box = [_FLASH_BUDGET_BYTES]
+    sched, hooks, funded, growing = _flash_8192_sched(live_limit_box)
     live_limit_box[0] = 1_750_000_000
     waiter = sched.submit(V3RequestSpec(request_id="waiter", prompt_ids=[3] * 9188, max_tokens=52, verify_width=4))
 
     rounds = {"funded": [], "growing": [], "waiter": []}
-    step_num = b2_rounds = 0
+    step_num = 0
+    b2_rounds = 0
 
     def on_decode(mb, _ctx):
         nonlocal step_num, b2_rounds
         step_num += 1
         if clear_at is not None and step_num == clear_at:
-            live_limit_box[0] = budget
-        merged_ids_box[0] = tuple(s.slot_id for s in mb.slots)
+            live_limit_box[0] = _FLASH_BUDGET_BYTES
         b2_rounds += int(len(mb.slots) >= 2)
         for s in mb.slots:
             assert s.total_context_tokens + s.verify_width <= s.reserved_tokens
@@ -554,19 +636,22 @@ def test_flash_drain_rejoin_and_bounded_rotation(clear_at):
     hooks.on_decode_hook = on_decode
     if clear_at is not None:
         sched.run_until_idle()
-        assert rounds["growing"][0] <= _QWEN4_DRAIN_TURN_ROUNDS + 2 and b2_rounds >= 50
+        assert rounds["growing"][0] <= _QWEN4_DRAIN_TURN_ROUNDS + 2
+        assert b2_rounds >= 50
     else:
         for _ in range(400):
             assert sched.step()
             if growing.phase == RequestPhase.FINISHED:
                 break
-        assert growing.phase == RequestPhase.FINISHED and funded.tokens_generated < 600 and waiter.admitted_s is None
+        assert growing.phase == RequestPhase.FINISHED
+        assert funded.tokens_generated < 600 and waiter.admitted_s is None
         for key in ("funded", "growing"):
             assert max(b - a for a, b in zip(rounds[key], rounds[key][1:])) <= _QWEN4_DRAIN_TURN_ROUNDS + 1
-        live_limit_box[0] = budget
+        live_limit_box[0] = _FLASH_BUDGET_BYTES
         sched.run_until_idle()
     assert funded.tokens_generated == 1200 and growing.tokens_generated == 380 and waiter.tokens_generated == 52
-    assert sched.stats.refused == 0 and sched.stats.failed == 0 and sched.remaining_budget_bytes() == budget
+    assert sched.stats.refused == 0 and sched.stats.failed == 0
+    assert sched.remaining_budget_bytes() == _FLASH_BUDGET_BYTES
 
 
 def test_drain_permanent_tight_pressure_backoff_and_hard_refusal():
@@ -576,17 +661,16 @@ def test_drain_permanent_tight_pressure_backoff_and_hard_refusal():
     limit = 100_000
     guard_calls: list[tuple[str, int]] = []
     abort_ev = threading.Event()
-    cfg = V3SchedulerConfig(
-        max_lanes=3, total_kv_budget_bytes=100_000, kv_bytes_per_token=1,
-        enable_cow_prefix=False, enable_prefix_coalescing=False,
-    )
+
+    def check_guard(peak, slot):
+        guard_calls.append((slot.request_id, peak))
+        return peak <= limit
 
     def make_sched():
-        hooks = DeterministicV3Hooks(tokens_per_decode_step=4)
-        hooks.state = SimpleNamespace(pressure_abort_event=abort_ev)
-        sched = V3ContinuousScheduler(config=cfg, hooks=hooks)
-        sched.qwen4_capacity = Qwen4BatchCapacity(
-            1, 0, 100_000, 65_536, lambda peak, s: (guard_calls.append((s.request_id, peak)), peak <= limit)[1]
+        sched, _ = _unit_qwen4_scheduler(
+            max_lanes=3,
+            state=SimpleNamespace(pressure_abort_event=abort_ev),
+            guard=check_guard,
         )
         return sched
 
@@ -623,74 +707,65 @@ def test_drain_permanent_tight_pressure_backoff_and_hard_refusal():
     limit = 100_000
     sched.run_until_idle()
     sched2.run_until_idle()
-    assert big1.tokens_generated == big2.tokens_generated == 16 and s1.tokens_generated == s2.tokens_generated == 200
+    assert big1.tokens_generated == big2.tokens_generated == 16
+    assert s1.tokens_generated == s2.tokens_generated == 200
 
 
 def test_drain_unguarded_rotation_and_no_proactive_prefill_promotion():
     from mtplx.batching.v3_scheduler import _QWEN4_DRAIN_TURN_ROUNDS
 
     # (a) Unguarded drain rotates ready decoders while keeping full-answer budget funding.
-    cfg_u = V3SchedulerConfig(max_lanes=2, total_kv_budget_bytes=36_000, kv_bytes_per_token=1,
-                              enable_cow_prefix=False, enable_prefix_coalescing=False)
-    sched_u = V3ContinuousScheduler(config=cfg_u, hooks=DeterministicV3Hooks(tokens_per_decode_step=4))
-    sched_u.qwen4_capacity = Qwen4BatchCapacity(1, 0, 36_000, 16_384)
+    sched_u, _ = _unit_qwen4_scheduler(budget=36_000, max_context=16_384)
     a = sched_u.submit(V3RequestSpec(request_id="a", prompt_ids=[1] * 8185, max_tokens=200, verify_width=4))
     b = sched_u.submit(V3RequestSpec(request_id="b", prompt_ids=[2] * 128, max_tokens=200, verify_width=4))
     _start_merged_decode(sched_u)
     assert sched_u.step() and sched_u._draining is a
     for _ in range(_QWEN4_DRAIN_TURN_ROUNDS):
         assert sched_u.step()
-    assert sched_u._draining is b and b.reserved_tokens >= b.prompt_len + b.max_tokens + b.verify_width
+    assert sched_u._draining is b
+    assert b.reserved_tokens >= b.prompt_len + b.max_tokens + b.verify_width
     sched_u.run_until_idle()
-    assert a.tokens_generated == b.tokens_generated == 200 and sched_u.remaining_budget_bytes() == 36_000
+    assert a.tokens_generated == b.tokens_generated == 200
+    assert sched_u.remaining_budget_bytes() == 36_000
 
     # (b) Guarded drain never hands off from a funded decoder to a partial prefill.
     limit = 100_000
-    cfg_g = V3SchedulerConfig(
-        max_lanes=2, total_kv_budget_bytes=100_000, kv_bytes_per_token=1,
-        enable_cow_prefix=False, enable_prefix_coalescing=False,
-        prefill_chunk_tokens=512, active_decode_prefill_chunk_tokens=512,
+    sched_g, _ = _unit_qwen4_scheduler(
+        guard=lambda peak, _s: peak <= limit,
+        prefill_chunk_tokens=512,
+        active_decode_prefill_chunk_tokens=512,
     )
-    sched_g = V3ContinuousScheduler(config=cfg_g, hooks=DeterministicV3Hooks(tokens_per_decode_step=4))
-    sched_g.qwen4_capacity = Qwen4BatchCapacity(1, 0, 100_000, 65_536, lambda peak, _s: peak <= limit)
     dec = sched_g.submit(V3RequestSpec(request_id="dec", prompt_ids=[1] * 8185, max_tokens=200, verify_width=4))
     _start_merged_decode(sched_g)
     pref = sched_g.submit(V3RequestSpec(request_id="pref", prompt_ids=[2] * 2048, max_tokens=16, verify_width=4))
-    assert sched_g._admit_waiting() and sched_g._run_one_prefill_chunk() and pref.phase == RequestPhase.PREFILLING
+    assert sched_g._admit_waiting() and sched_g._run_one_prefill_chunk()
+    assert pref.phase == RequestPhase.PREFILLING
     limit = 34_000
     assert sched_g.step() and sched_g._draining is dec
     for _ in range(_QWEN4_DRAIN_TURN_ROUNDS + 2):
-        assert sched_g.step() and sched_g._draining is dec and "memory_stop" not in dec.metadata
+        assert sched_g.step() and sched_g._draining is dec
+        assert "memory_stop" not in dec.metadata
     limit = 28_000  # below detach: funded dec still advances without memory_stop
     before = dec.tokens_generated
-    assert sched_g.step() and dec.tokens_generated == before + 4 and "memory_stop" not in dec.metadata
+    assert sched_g.step() and dec.tokens_generated == before + 4
+    assert "memory_stop" not in dec.metadata
     limit = 100_000
     sched_g.run_until_idle()
     assert dec.tokens_generated == 200 and pref.tokens_generated == 16
 
 
 def test_drain_and_admission_defer_until_pending_slot_releases_finish():
-    active_ids: set[int] = set()
+    hooks = _TrackingV3Hooks(tokens_per_decode_step=4)
     quotes: list[tuple[str, tuple[int, ...]]] = []
+    limit: int | None = 100_000
 
-    class _DriverHooks(DeterministicV3Hooks):
-        @property
-        def merged_slot_ids(self) -> tuple[int, ...]:
-            return tuple(sorted(active_ids))
-
-        def decode_microbatch(self, mb, *, contexts):
-            active_ids.clear()
-            active_ids.update(s.slot_id for s in mb.slots)
-            return super().decode_microbatch(mb, contexts=contexts)
-
-        def release_slot(self, slot_id: int) -> None:
-            active_ids.discard(int(slot_id))
-
-    cfg = V3SchedulerConfig(max_lanes=2, total_kv_budget_bytes=100_000, kv_bytes_per_token=1,
-                            enable_cow_prefix=False, enable_prefix_coalescing=False)
+    def record_guard(peak, slot):
+        quotes.append((slot.request_id, hooks.merged_slot_ids))
+        return limit is None or peak <= limit
 
     def inject_mid_step_cancel(sched, req_id):
-        orig, fired = sched._wake_prefix_followers, False
+        orig = sched._wake_prefix_followers
+        fired = False
 
         def hook():
             nonlocal fired
@@ -702,60 +777,51 @@ def test_drain_and_admission_defer_until_pending_slot_releases_finish():
         sched._wake_prefix_followers = hook
 
     # (a) Raced cancel of draining owner defers rejoin probe until driver releases slot.
-    limit, hooks = 100_000, _DriverHooks(tokens_per_decode_step=4)
-    sched = V3ContinuousScheduler(config=cfg, hooks=hooks, release_slot_fn=hooks.release_slot)
-    sched.qwen4_capacity = Qwen4BatchCapacity(
-        1, 0, 100_000, 65_536, lambda peak, s: (quotes.append((s.request_id, tuple(sorted(active_ids)))), peak <= limit)[1]
-    )
+    sched, _ = _unit_qwen4_scheduler(hooks=hooks, release_slot_fn=hooks.release_slot, guard=record_guard)
     a = sched.submit(V3RequestSpec(request_id="a", prompt_ids=[1] * 128, max_tokens=200, verify_width=4))
     b = sched.submit(V3RequestSpec(request_id="b", prompt_ids=[2] * 8185, max_tokens=200, verify_width=4))
     _start_merged_decode(sched)
     limit = 34_000
-    assert sched.step() and sched._draining is a and active_ids == {a.slot_id}
+    assert sched.step() and sched._draining is a and hooks.active_ids == {a.slot_id}
     inject_mid_step_cancel(sched, "a")
     quotes.clear()
     limit = 100_000
-    assert sched.step() and a.slot_id not in active_ids and quotes == []
+    assert sched.step() and a.slot_id not in hooks.active_ids and quotes == []
     sched.run_until_idle()
-    assert b.tokens_generated == 200 and quotes and all(a.slot_id not in ids for _, ids in quotes)
+    assert b.tokens_generated == 200
+    assert quotes and all(a.slot_id not in ids for _, ids in quotes)
 
     # (b) Raced cancel of active solo defers waiter admission probe until driver releases slot.
-    active_ids.clear()
+    hooks.active_ids.clear()
     quotes.clear()
-    sched_w = V3ContinuousScheduler(config=cfg, hooks=hooks, release_slot_fn=hooks.release_slot)
-    sched_w.qwen4_capacity = Qwen4BatchCapacity(
-        1, 0, 100_000, 65_536, lambda peak, s: (quotes.append((s.request_id, tuple(sorted(active_ids)))), True)[1]
-    )
+    limit = None
+    sched_w, _ = _unit_qwen4_scheduler(hooks=hooks, release_slot_fn=hooks.release_slot, guard=record_guard)
     solo = sched_w.submit(V3RequestSpec(request_id="solo", prompt_ids=[1] * 128, max_tokens=16, verify_width=4))
     _start_merged_decode(sched_w)
     queued = sched_w.submit(V3RequestSpec(request_id="queued", prompt_ids=[2] * 128, max_tokens=8, verify_width=4))
     inject_mid_step_cancel(sched_w, "solo")
     quotes.clear()
-    assert sched_w.step() and solo.slot_id not in active_ids and quotes == []
+    assert sched_w.step() and solo.slot_id not in hooks.active_ids and quotes == []
     sched_w.run_until_idle()
-    assert queued.tokens_generated == 8 and quotes and all(solo.slot_id not in ids for _, ids in quotes)
+    assert queued.tokens_generated == 8
+    assert quotes and all(solo.slot_id not in ids for _, ids in quotes)
 
 
 def test_tied_pressure_stops_growing_peer_and_prefers_funded_handoff():
-    budget = 10_143_059_749
-    live_limit_box, merged_ids_box = [budget], [()]
-    sched, hooks, funded, growing, _ = _flash_8192_sched(live_limit_box, merged_ids_box)
+    live_limit_box = [_FLASH_BUDGET_BYTES]
+    sched, _, funded, growing = _flash_8192_sched(live_limit_box)
     live_limit_box[0] = 1_200_000_000
     waiter = sched.submit(V3RequestSpec(request_id="waiter", prompt_ids=[3] * 9188, max_tokens=52, verify_width=4))
-    hooks.on_decode_hook = lambda mb, _ctx: merged_ids_box.__setitem__(0, tuple(s.slot_id for s in mb.slots))
     sched.run_until_idle()
-    assert growing.metadata.get("memory_stop", {}).get("reason") == "qwen4_cache_growth_refused" and growing.tokens_generated == 149
-    assert "memory_stop" not in funded.metadata and funded.tokens_generated == 1200 and waiter.tokens_generated == 52
-    assert sched.stats.refused == 0 and sched.remaining_budget_bytes() == budget
+    assert growing.metadata.get("memory_stop", {}).get("reason") == "qwen4_cache_growth_refused"
+    assert growing.tokens_generated == 149
+    assert "memory_stop" not in funded.metadata
+    assert funded.tokens_generated == 1200 and waiter.tokens_generated == 52
+    assert sched.stats.refused == 0 and sched.remaining_budget_bytes() == _FLASH_BUDGET_BYTES
 
     # Drain-owner handoff on reserved_tokens tie prefers funded peer over growing peer.
     limit = 100_000
-    sched2 = V3ContinuousScheduler(
-        config=V3SchedulerConfig(max_lanes=3, total_kv_budget_bytes=100_000, kv_bytes_per_token=1,
-                                 enable_cow_prefix=False, enable_prefix_coalescing=False),
-        hooks=DeterministicV3Hooks(tokens_per_decode_step=4),
-    )
-    sched2.qwen4_capacity = Qwen4BatchCapacity(1, 0, 100_000, 65_536, lambda peak, _s: peak <= limit)
+    sched2, _ = _unit_qwen4_scheduler(max_lanes=3, guard=lambda peak, _s: peak <= limit)
     owner = sched2.submit(V3RequestSpec(request_id="owner", prompt_ids=[1] * 128, max_tokens=12, verify_width=4))
     g_peer = sched2.submit(V3RequestSpec(request_id="g_peer", prompt_ids=[2] * 8185, max_tokens=16, verify_width=4))
     f_peer = sched2.submit(V3RequestSpec(request_id="f_peer", prompt_ids=[3] * 6000, max_tokens=16, verify_width=4))
@@ -776,33 +842,26 @@ def test_empty_machine_soft_pressure_recovery_backoff_and_hard_refusals():
     from types import SimpleNamespace
 
     # (a) Flash-Next exact -56.5 MB transient shortage parks without 507 and recovers cleanly.
-    row_bytes, fixed_bytes, budget = 32_604, 239_222_784, 10_143_059_749
-    live_limit = 2 * 12_288 * row_bytes + fixed_bytes - 56_487_217
-    clock = VirtualClock()
-    sched = V3ContinuousScheduler(
-        config=V3SchedulerConfig(max_lanes=7, total_kv_budget_bytes=budget, kv_bytes_per_token=row_bytes,
-                                 fixed_slot_bytes=fixed_bytes, enable_cow_prefix=False, enable_prefix_coalescing=False),
-        hooks=DeterministicV3Hooks(clock=clock, tokens_per_decode_step=4), clock=clock,
-    )
-    sched.qwen4_capacity = Qwen4BatchCapacity(row_bytes, fixed_bytes, budget, 262_144, lambda peak, _s: peak <= live_limit)
+    live_limit = 2 * 12_288 * _FLASH_ROW_BYTES + _FLASH_FIXED_BYTES - 56_487_217
+    sched, _ = _flash_qwen4_scheduler(lambda peak, _s: peak <= live_limit)
     solo = sched.submit(V3RequestSpec(request_id="solo", prompt_ids=[9] * 9188, max_tokens=52, verify_width=4))
-    assert not sched.step() and solo.phase == RequestPhase.QUEUED and sched.stats.pressure_admission_waits == 1
-    live_limit = budget
+    assert not sched.step() and solo.phase == RequestPhase.QUEUED
+    assert sched.stats.pressure_admission_waits == 1
+    live_limit = _FLASH_BUDGET_BYTES
     sched.run_until_idle()
     assert solo.tokens_generated == 52 and solo.metadata["v3_pressure_waits"] == 1
     assert sched.stats.refused == 0 and sched.stats.pressure_admission_recoveries == 1
 
     # (b) Shared deadline (zero stacking), independent per-peer probes, and serial-peer window reset.
-    clock2, probed, allow = VirtualClock(), [], {"p1": False, "p2": False, "p3": False}
-    hooks2 = DeterministicV3Hooks(clock=clock2, tokens_per_decode_step=4)
-    sched2 = V3ContinuousScheduler(
-        config=V3SchedulerConfig(max_lanes=2, total_kv_budget_bytes=100_000, kv_bytes_per_token=1,
-                                 enable_cow_prefix=False, enable_prefix_coalescing=False, pressure_handoff_timeout_s=1.0),
-        hooks=hooks2, clock=clock2,
-    )
-    sched2.qwen4_capacity = Qwen4BatchCapacity(
-        1, 0, 100_000, 65_536, lambda _p, s: (probed.append((round(clock2(), 4), s.request_id)), allow[s.request_id])[1]
-    )
+    clock2 = VirtualClock()
+    probed: list[tuple[float, str]] = []
+    allow = {"p1": False, "p2": False, "p3": False}
+
+    def record_probe(_peak, slot):
+        probed.append((round(clock2(), 4), slot.request_id))
+        return allow[slot.request_id]
+
+    sched2, hooks2 = _unit_qwen4_scheduler(clock=clock2, pressure_handoff_timeout_s=1.0, guard=record_probe)
     p1 = sched2.submit(V3RequestSpec(request_id="p1", prompt_ids=[1] * 4000, max_tokens=8, verify_width=4))
     assert not sched2.step() and probed == [(0.0, "p1")]
     clock2.advance(0.01)
@@ -816,7 +875,8 @@ def test_empty_machine_soft_pressure_recovery_backoff_and_hard_refusals():
 
     p3 = sched2.submit(V3RequestSpec(request_id="p3", prompt_ids=[3] * 4000, max_tokens=8, verify_width=4))
     assert not sched2.step()
-    hooks2.suspended_solo, hooks2.suspended_solo_rows = True, 4096
+    hooks2.suspended_solo = True
+    hooks2.suspended_solo_rows = 4096
     clock2.advance(2.5)
     sched2.step()
     hooks2.suspended_solo = False
@@ -829,73 +889,57 @@ def test_empty_machine_soft_pressure_recovery_backoff_and_hard_refusals():
     # (c) Hard / static / zero-timeout refusals never wait.
     ev = threading.Event()
     ev.set()
+    degraded_state = SimpleNamespace(
+        dashboard=SimpleNamespace(
+            memory_guard_health={"degraded": {"qwen4_batch_growth": {"error": "e"}}}
+        )
+    )
     cases = [
         (1.0, None, lambda _p, _s: True, {"remaining_budget_override": 10}, "exceeds_total_budget"),
         (1.0, SimpleNamespace(pressure_abort_event=ev), lambda _p, _s: False, {}, "live_memory_pressure"),
-        (1.0, SimpleNamespace(dashboard=SimpleNamespace(memory_guard_health={"degraded": {"qwen4_batch_growth": {"error": "e"}}})),
-         lambda _p, _s: False, {}, "live_memory_pressure"),
+        (1.0, degraded_state, lambda _p, _s: False, {}, "live_memory_pressure"),
         (0.0, None, lambda _p, _s: False, {}, "live_memory_pressure"),
     ]
     for timeout_s, state, guard, extra, expected in cases:
-        h = DeterministicV3Hooks(tokens_per_decode_step=4)
-        if state is not None:
-            h.state = state
-        s = V3ContinuousScheduler(
-            config=V3SchedulerConfig(max_lanes=2, total_kv_budget_bytes=100_000, kv_bytes_per_token=1,
-                                     enable_cow_prefix=False, enable_prefix_coalescing=False, pressure_handoff_timeout_s=timeout_s),
-            hooks=h,
-        )
-        s.qwen4_capacity = Qwen4BatchCapacity(1, 0, 100_000, 65_536, guard)
+        s, _ = _unit_qwen4_scheduler(state=state, pressure_handoff_timeout_s=timeout_s, guard=guard)
         r = s.submit(V3RequestSpec(request_id="r", prompt_ids=[1] * 100, max_tokens=8, **extra))
-        assert s.step() and r.phase == RequestPhase.FAILED and r.refusal.reason == expected and r.admission_waits == 0
+        assert s.step() and r.phase == RequestPhase.FAILED
+        assert r.refusal.reason == expected and r.admission_waits == 0
 
 
 def test_adapter_owner_pump_pressure_timer_recovery_cancel_and_timeout():
-    import queue
     import threading
     import time
     from mtplx.batching.v3_scheduler import V3AdmissionRefusalError, V3ServerSchedulerAdapter
+    from mtplx.model_scheduler import ModelWorkScheduler
 
-    class _Owner:
-        def __init__(self):
-            self.q, self.submissions = queue.Queue(), 0
-            self.t = threading.Thread(target=self._run, daemon=True)
-            self.t.start()
+    owner = ModelWorkScheduler(name="test-qwen4-pressure-timer", idle_grace_s=0.0)
+    allow = threading.Event()
+    probed = threading.Event()
 
-        def _run(self):
-            while (fn := self.q.get()) is not None:
-                fn()
+    def guard(_peak, _slot):
+        probed.set()
+        return allow.is_set()
 
-        def submit_foreground(self, fn, batch_key=None):
-            self.submissions += 1
-            self.q.put(fn)
+    def fire_later(delay, fn):
+        t = threading.Timer(delay, fn)
+        t.daemon = True
+        t.start()
 
-        foreground_pending = lambda self: self.q.qsize()
-        is_owner_thread = lambda self: threading.current_thread() is self.t
+    adapter = V3ServerSchedulerAdapter(
+        config=_unit_qwen4_config(pressure_handoff_timeout_s=0.25),
+        hooks=DeterministicV3Hooks(tokens_per_decode_step=4),
+        model_scheduler=owner,
+    )
+    adapter.scheduler.qwen4_capacity = Qwen4BatchCapacity(1, 0, 100_000, 65_536, guard)
 
-        def close(self):
-            self.q.put(None)
-            self.t.join(timeout=2.0)
-
-    owner, allow, probed = _Owner(), threading.Event(), threading.Event()
     try:
-        cfg = V3SchedulerConfig(
-            max_lanes=2, total_kv_budget_bytes=100_000, kv_bytes_per_token=1,
-            enable_cow_prefix=False, enable_prefix_coalescing=False, pressure_handoff_timeout_s=0.25,
-        )
-        adapter = V3ServerSchedulerAdapter(config=cfg, hooks=DeterministicV3Hooks(tokens_per_decode_step=4), model_scheduler=owner)
-        adapter.scheduler.qwen4_capacity = Qwen4BatchCapacity(1, 0, 100_000, 65_536, lambda _p, _s: (probed.set(), allow.is_set())[1])
-
         # (a) Recovery via owner timer without busy-spinning.
-        def fire_later(delay, fn):
-            t = threading.Timer(delay, fn)
-            t.daemon = True
-            t.start()
-
         fut = adapter.submit_request(V3RequestSpec(request_id="ok", prompt_ids=[1] * 100, max_tokens=8))
         assert probed.wait(timeout=1.0)
         fire_later(0.04, allow.set)
-        assert fut.result(timeout=2.0).tokens_generated == 8 and owner.submissions < 10
+        assert fut.result(timeout=2.0).tokens_generated == 8
+        assert owner.stats()["started_by_batch_key"].get("v3.scheduler", 0) < 10
 
         # (b) Cancel one peer keeps survivor alive; cancel last parked clears timer.
         allow.clear()
@@ -924,7 +968,8 @@ def test_adapter_owner_pump_pressure_timer_recovery_cancel_and_timeout():
         ff = adapter.submit_request(V3RequestSpec(request_id="fm", prompt_ids=[3] * 100, max_tokens=8))
         with pytest.raises(V3AdmissionRefusalError, match="live_memory_pressure"):
             ff.result(timeout=2.0)
-        assert adapter.scheduler.stats.pressure_admission_refusals == 1 and adapter._pressure_deadline_timer is None
-        adapter.shutdown()
+        assert adapter.scheduler.stats.pressure_admission_refusals == 1
+        assert adapter._pressure_deadline_timer is None
     finally:
-        owner.close()
+        adapter.shutdown()
+        owner.shutdown(wait=True)
