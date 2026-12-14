@@ -1584,6 +1584,33 @@ def test_pull_model_records_provenance_marker_and_pins_commit(
     assert "engine_version" in marker and "pulled_at" in marker
 
 
+@pytest.mark.parametrize("old", [None, b"old!"])
+def test_markerless_pair_pull_refreshes_the_image_shard(tmp_path, monkeypatch, old):
+    repo = "Youssofal/Gemma4-MTPLX-Optimized-Speed"
+    root = tmp_path / safe_model_name(repo)
+    _write_complete_single(root / "target")
+    _write_complete_single(root / "assistant")
+    (root / "mtplx_pair.json").write_text('{"layout":{"target":"target","assistant":"assistant"}}')
+    image = root / "target/model-vision.safetensors"
+    if old:
+        image.write_bytes(old)
+    assert cached_model_is_complete(root)
+
+    def download(**kwargs):
+        image.write_bytes(b"new!")
+        return str(root)
+
+    _install_sha_hub(
+        monkeypatch,
+        sha="a" * 40,
+        snapshot_writer=download,
+        files={"target/model-vision.safetensors": (4, hashlib.sha1(b"blob 4\0new!").hexdigest())},
+    )
+    assert not pull_model(repo, cache_dir=tmp_path)["reused_existing"]
+    assert image.read_bytes() == b"new!"
+    assert pull_model(repo, cache_dir=tmp_path)["reused_existing"]
+
+
 def test_pull_model_marker_sha_stale_triggers_sync(tmp_path: Path, monkeypatch):
     pack = _write_complete_pack(tmp_path)
     (pack / ".mtplx-source.json").write_text(

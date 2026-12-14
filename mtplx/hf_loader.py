@@ -4871,6 +4871,15 @@ def pull_model(
             _resolve_remote_snapshot()
             if remote_sha is None:
                 return _offline_revision_verified(path, path_marker)
+        # An explicit sync of a legacy install has no revision to compare.
+        # Gemma has no root index, and a precision repair can leave Qwen's
+        # index byte-identical. Check the published image shard directly.
+        if repo_id.casefold().startswith("youssofal/"):
+            _resolve_remote_snapshot()
+            for shard in _repo_files_from_snapshot(remote_files):
+                if shard.path in {"model-vision.safetensors", "target/model-vision.safetensors"}:
+                    if not _landed_file_matches_repo_file(path / shard.path, shard, recorded=None):
+                        return False
         return _local_matches_remote_index(path, repo_id, revision)
 
     def _try_reuse(candidate: Path, path_marker: dict[str, Any] | None, *, writable: bool) -> dict[str, Any] | None:
