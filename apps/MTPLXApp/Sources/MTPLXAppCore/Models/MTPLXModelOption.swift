@@ -396,19 +396,15 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         public var source: String
         public var recipe: String
         public var precisionVariant: String?
-        public var calibrated: Bool = false
-        public var rotationBits: Int? = nil
-        public var rotationGroupSize: Int? = nil
     }
 
     /// A folder that carries an Inkling pack's name is taken for that pack only when its
     /// mtplx-pack.json says it is that build: the source, the recipe, and the FP16 siblings'
-    /// precision variant (plus calibrated V2 metadata for V2 packs so uncalibrated, superseded,
-    /// and rejected same-recipe builds never match). The Mac the packs were built on kept two
-    /// research builds under the published repository names (20 November), and a name alone
-    /// served them as the catalog pack. The upstream revision is not pinned: a pack rebuilt from
-    /// new weights moves it, and an older app would then refuse the new download. Mirrors
-    /// `PACK_IDENTITIES` in mtplx/model_catalog.py.
+    /// precision variant. The Mac the packs were built on kept two research builds under the
+    /// published repository names (20 November), and a name alone served them as the catalog
+    /// pack. The upstream revision is not pinned: a pack rebuilt from new weights moves it, and an
+    /// older app would then refuse the new download. Mirrors `PACK_IDENTITIES` in
+    /// mtplx/model_catalog.py.
     static let packIdentities: [String: PackIdentity] = {
         let source = "thinkingmachines/Inkling-2-Mini"
         return [
@@ -418,53 +414,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             "inkling2-mini-bare-speed-fp16": PackIdentity(source: source, recipe: "bare-speed", precisionVariant: "fp16"),
             "inkling2-mini-optimized-speed-fp16": PackIdentity(source: source, recipe: "speed", precisionVariant: "fp16"),
             "inkling2-mini-optimized-quality-fp16": PackIdentity(source: source, recipe: "quality", precisionVariant: "fp16"),
-            "inkling2-mini-bare-speed-v2": PackIdentity(
-                source: source,
-                recipe: "bare-speed-v2",
-                calibrated: true,
-                rotationBits: 4,
-                rotationGroupSize: 64
-            ),
-            "inkling2-mini-optimized-speed-v2": PackIdentity(
-                source: source,
-                recipe: "speed-v2",
-                calibrated: true,
-                rotationBits: 8,
-                rotationGroupSize: 128
-            ),
         ]
     }()
-
-    private static let inklingV2ExperimentalKeys = [
-        "calibrated_affine_sha256",
-        "calibrated_experts_sha256",
-    ]
-
-    private static func isLowercaseHex64(_ value: String?) -> Bool {
-        guard let value, value.utf8.count == 64 else { return false }
-        return value.utf8.allSatisfy { byte in
-            (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x66)
-        }
-    }
-
-    private static func jsonValuesEqual(_ lhs: Any?, _ rhs: Any?) -> Bool {
-        switch (lhs, rhs) {
-        case let (a as [String: Any], b as [String: Any]):
-            guard a.count == b.count else { return false }
-            return a.allSatisfy { key, val in b[key] != nil && jsonValuesEqual(val, b[key]) }
-        case let (a as [Any], b as [Any]):
-            guard a.count == b.count else { return false }
-            return zip(a, b).allSatisfy { jsonValuesEqual($0, $1) }
-        case let (a as String, b as String):
-            return a == b
-        case let (a as NSNumber, b as NSNumber):
-            return CFGetTypeID(a) == CFGetTypeID(b) && a == b
-        case (is NSNull, is NSNull):
-            return true
-        default:
-            return false
-        }
-    }
 
     static let qwen35FourBSpeedV2CatalogID = "qwen35-4b-optimized-speed-v2"
     private static let qwen35FourBSpeedV2ExpectedBodyBits = 6
@@ -547,46 +498,11 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             recipe: text("recipe") ?? "",
             precisionVariant: text("precision_variant")
         )
-        let baseExpected = PackIdentity(
-            source: expected.source,
-            recipe: expected.recipe,
-            precisionVariant: expected.precisionVariant
-        )
-        if found != baseExpected {
-            let built = text("display_name")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let precision = found.precisionVariant.map { ", \($0)" } ?? ""
-            let recipe = found.recipe.isEmpty ? "missing" : found.recipe
-            return "its mtplx-pack.json says it is \(built.isEmpty ? "another build" : built) (recipe \(recipe)\(precision)), not \(displayName)"
-        }
-        guard expected.calibrated else { return nil }
-        if Self.inklingV2ExperimentalKeys.contains(where: { stamp[$0] != nil }) {
-            return "its mtplx-pack.json carries experimental calibration markers, not \(displayName)"
-        }
-        guard let cal = stamp["mtplx_inkling_calibration"] as? [String: Any],
-              Self.jsonInteger(cal["version"]) == 1,
-              Self.isLowercaseHex64(cal["moments_sha256"] as? String)
-        else {
-            return "its mtplx-pack.json has no valid calibration record, so it cannot be shown to be \(displayName)"
-        }
-        guard let rot = stamp["mtplx_inkling_rotation"] as? [String: Any],
-              Self.jsonInteger(rot["version"]) == 1,
-              (rot["type"] as? String) == "signed-sylvester",
-              let expectedBits = expected.rotationBits,
-              let expectedGroup = expected.rotationGroupSize,
-              Self.jsonInteger(rot["bits"]) == expectedBits,
-              Self.jsonInteger(rot["group_size"]) == expectedGroup
-        else {
-            return "its mtplx-pack.json rotation layout does not match \(displayName)"
-        }
-        let configURL = URL(fileURLWithPath: Self.expand(path), isDirectory: true)
-            .appendingPathComponent("config.json")
-        guard let config = Self.readJSONObject(at: configURL.path),
-              Self.jsonValuesEqual(config["mtplx_inkling_calibration"], cal),
-              Self.jsonValuesEqual(config["mtplx_inkling_rotation"], rot)
-        else {
-            return "its config.json calibration or rotation metadata disagrees with mtplx-pack.json for \(displayName)"
-        }
-        return nil
+        if found == expected { return nil }
+        let built = text("display_name")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let precision = found.precisionVariant.map { ", \($0)" } ?? ""
+        let recipe = found.recipe.isEmpty ? "missing" : found.recipe
+        return "its mtplx-pack.json says it is \(built.isEmpty ? "another build" : built) (recipe \(recipe)\(precision)), not \(displayName)"
     }
 
     public var isInstalled: Bool {
@@ -949,7 +865,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 }
                 if let official = Self.officialCatalog.first(where: {
                     $0.nameMatches(candidate)
-                        && (!$0.hasPinnedPackIdentity || $0.packIdentityProblem(at: directory) == nil)
+                        && ($0.id != Self.qwen35FourBSpeedV2CatalogID || $0.packIdentityProblem(at: directory) == nil)
                 }) {
                     return official.hfModelID
                 }
@@ -958,14 +874,14 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                let recipe = Self.stringValue(stamp["recipe"])
             {
                 let precision = Self.stringValue(stamp["precision_variant"])
-                let normalizedPrecision = precision?.isEmpty == true ? nil : precision
-                if let official = Self.officialCatalog.first(where: { option in
-                    guard let expected = Self.packIdentities[option.id] else { return false }
-                    return expected.source == source
-                        && expected.recipe == recipe
-                        && expected.precisionVariant == normalizedPrecision
-                        && option.packIdentityProblem(at: directory) == nil
-                }) {
+                let found = PackIdentity(
+                    source: source,
+                    recipe: recipe,
+                    precisionVariant: precision?.isEmpty == true ? nil : precision
+                )
+                if let matchID = Self.packIdentities.first(where: { $0.value == found })?.key,
+                   let official = Self.officialCatalog.first(where: { $0.id == matchID })
+                {
                     return official.hfModelID
                 }
             }
@@ -1002,7 +918,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 }
                 if let official = Self.officialCatalog.first(where: {
                     $0.nameMatches(candidate)
-                        && (!$0.hasPinnedPackIdentity || $0.packIdentityProblem(at: directory) == nil)
+                        && ($0.id != Self.qwen35FourBSpeedV2CatalogID || $0.packIdentityProblem(at: directory) == nil)
                 }) {
                     return official.hfModelID
                 }
@@ -1825,16 +1741,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let pathString = Self.canonicalFolderPath(trimmed) ?? expanded
         let pathExists = FileManager.default.fileExists(atPath: pathString)
         let matchesOfficialForLocalDirectory: (MTPLXModelOption, Bool) -> Bool = { option, requireRecipe in
-            let isCalibratedInklingV2 = Self.packIdentities[option.id]?.calibrated == true
-            guard option.id == Self.qwen35FourBSpeedV2CatalogID || isCalibratedInklingV2 else { return true }
+            guard option.id == Self.qwen35FourBSpeedV2CatalogID else { return true }
             guard pathExists else { return true }
             if requireRecipe {
                 return option.packIdentityProblem(at: pathString) == nil
             }
-            if option.id == Self.qwen35FourBSpeedV2CatalogID {
-                return !Self.declaresConflictingQwen35FourBV2Bits(at: pathString)
-            }
-            return true
+            return !Self.declaresConflictingQwen35FourBV2Bits(at: pathString)
         }
         let normalizedPath = Self.normalized(pathString)
         let canonicalPath = Self.normalized(ModelLibrary.canonicalURL(for: pathString).path)
@@ -1898,14 +1810,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                let recipe = Self.stringValue(stamp["recipe"])
             {
                 let precision = Self.stringValue(stamp["precision_variant"])
-                let normalizedPrecision = precision?.isEmpty == true ? nil : precision
-                if officialCatalog.contains(where: { option in
-                    guard let expected = Self.packIdentities[option.id] else { return false }
-                    return expected.source == source
-                        && expected.recipe == recipe
-                        && expected.precisionVariant == normalizedPrecision
-                        && (!expected.calibrated || option.packIdentityProblem(at: pathString) == nil)
-                }) {
+                let found = PackIdentity(
+                    source: source,
+                    recipe: recipe,
+                    precisionVariant: precision?.isEmpty == true ? nil : precision
+                )
+                if packIdentities.values.contains(found) {
                     return true
                 }
             }
@@ -2950,43 +2860,6 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             sizeBytes: 20_191_606_379,
             peakMemoryGiB: 23.52,
             recommendedFor: [.legacyApple]
-        ),
-        // Opt-in calibrated BF16 V2 Inkling packs (folded relative basis + offline
-        // activation calibration). Separate from V1 so defaults and V1/FP16 stay
-        // unchanged; sizes match the publication manifests including .gitattributes.
-        MTPLXModelOption(
-            id: "inkling2-mini-bare-speed-v2",
-            displayName: "Inkling 2 Mini Bare Speed V2",
-            shortName: "Inkling 2 Mini Bare Speed V2",
-            localizedDetailKey: "Calibrated V2: 4-bit attention and output, with vision and speculative decoding.",
-            hfModelID: "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed-V2",
-            localCandidates: [
-                "~/.mtplx/models/MTPLX-Inkling-2-Mini-Bare-Speed-V2",
-                "~/.mtplx/models/Youssofal--MTPLX-Inkling-2-Mini-Bare-Speed-V2",
-                "~/.mtplx/models/Youssofal--Inkling-2-Mini-MTPLX-Bare-Speed-V2",
-                "~/.mtplx/models/Inkling-2-Mini-MTPLX-Bare-Speed-V2",
-            ],
-            aliases: ["mtplx-inkling-2-mini-bare-speed-v2", "Inkling 2 Mini Bare Speed V2", "MTPLX-Inkling-2-Mini-Bare-Speed-V2", "Inkling-2-Mini-MTPLX-Bare-Speed-V2"],
-            sizeBytes: 16_023_207_373,
-            peakMemoryGiB: 18.21,
-            recommendedFor: [.modernApple]
-        ),
-        MTPLXModelOption(
-            id: "inkling2-mini-optimized-speed-v2",
-            displayName: "Inkling 2 Mini Optimized Speed V2",
-            shortName: "Inkling 2 Mini Optimized Speed V2",
-            localizedDetailKey: "Calibrated V2: 8-bit attention, with vision and speculative decoding.",
-            hfModelID: "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed-V2",
-            localCandidates: [
-                "~/.mtplx/models/MTPLX-Inkling-2-Mini-Optimized-Speed-V2",
-                "~/.mtplx/models/Youssofal--MTPLX-Inkling-2-Mini-Optimized-Speed-V2",
-                "~/.mtplx/models/Youssofal--Inkling-2-Mini-MTPLX-Optimized-Speed-V2",
-                "~/.mtplx/models/Inkling-2-Mini-MTPLX-Optimized-Speed-V2",
-            ],
-            aliases: ["mtplx-inkling-2-mini-optimized-speed-v2", "Inkling 2 Mini Optimized Speed V2", "MTPLX-Inkling-2-Mini-Optimized-Speed-V2", "Inkling-2-Mini-MTPLX-Optimized-Speed-V2"],
-            sizeBytes: 17_237_091_714,
-            peakMemoryGiB: 19.92,
-            recommendedFor: [.modernApple]
         ),
     ]
 

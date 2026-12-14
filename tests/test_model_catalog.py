@@ -45,10 +45,10 @@ def _no_installed_qwen38(monkeypatch):
     monkeypatch.setattr(default_models_module, "_QWEN38_OPTIMIZED_SPEED_FP16_LOCAL_CANDIDATES", ())
 
 
-def test_catalog_has_forty_one_unique_entries():
+def test_catalog_has_thirty_nine_unique_entries():
     ids = [model.id for model in OFFICIAL_CATALOG]
-    assert len(ids) == len(set(ids)) == 41
-    assert len({model.hf_model_id for model in OFFICIAL_CATALOG}) == 41
+    assert len(ids) == len(set(ids)) == 39
+    assert len({model.hf_model_id for model in OFFICIAL_CATALOG}) == 39
 
 
 def test_inkling_trio_follows_each_tiers_first_pick_where_the_plan_admits_it():
@@ -793,8 +793,7 @@ def test_every_inkling_folder_serves_one_id():
 
     for model_id in ("inkling2-mini-bare-speed", "inkling2-mini-optimized-speed", "inkling2-mini-optimized-quality",
                      "inkling2-mini-bare-speed-fp16", "inkling2-mini-optimized-speed-fp16",
-                     "inkling2-mini-optimized-quality-fp16",
-                     "inkling2-mini-bare-speed-v2", "inkling2-mini-optimized-speed-v2"):
+                     "inkling2-mini-optimized-quality-fp16"):
         model = catalog_model_with_id(model_id)
         served = model.aliases[0]
         repo = model.hf_model_id.split("/")[1]
@@ -804,11 +803,8 @@ def test_every_inkling_folder_serves_one_id():
                     f"/Users/u/.mtplx/models/{repo}", f"/Users/u/Models/mtplx/{built}"):
             assert public_model_id_for_ref(ref) == served, ref
             assert catalog_model_matching(ref) is model, ref
-    for derivative in ("/x/Inkling-2-Mini-MTPLX-Native-Experts-Quality",
-                       "/x/MTPLX-Inkling-2-Mini-Bare-Speed-V2-Response",
-                       "/x/MTPLX-Inkling-2-Mini-Bare-Speed-V2-FP16"):
+    for derivative in ("/x/Inkling-2-Mini-MTPLX-Native-Experts-Quality", "/x/MTPLX-Inkling-2-Mini-Bare-Speed-V2"):
         assert public_model_id_for_ref(derivative) not in {"mtplx-inkling-2-mini-bare-speed",
-                                                            "mtplx-inkling-2-mini-bare-speed-v2",
                                                             "mtplx-inkling-2-mini-optimized-quality"}, derivative
         assert catalog_model_matching(derivative) is None
 

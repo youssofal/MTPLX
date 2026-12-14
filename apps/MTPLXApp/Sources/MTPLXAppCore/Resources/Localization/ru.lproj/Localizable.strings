@@ -1811,8 +1811,6 @@
 "Fastest Inkling 2 Mini: 4-bit attention and output, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "Самый быстрый Inkling 2 Mini: 4-битные слои внимания и вывода, поддержка изображений и спекулятивного декодирования. Сборка FP16 для Mac с M1 и M2.";
 "Closer to the original weights: 8-bit attention, with vision and speculative decoding." = "Ближе к исходным весам: 8-битный слой внимания, поддержка изображений и спекулятивного декодирования.";
 "Closer to the original weights: 8-bit attention, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "Ближе к исходным весам: 8-битный слой внимания, поддержка изображений и спекулятивного декодирования. Сборка FP16 для Mac с M1 и M2.";
-"Calibrated V2: 4-bit attention and output, with vision and speculative decoding." = "Калиброванный V2: 4-битные слои внимания и вывода, поддержка изображений и спекулятивного декодирования.";
-"Calibrated V2: 8-bit attention, with vision and speculative decoding." = "Калиброванный V2: 8-битный слой внимания, поддержка изображений и спекулятивного декодирования.";
 
 /* The one-time GitHub star prompt after the third model load. */
 "Is everything working well?" = "Всё работает хорошо?";

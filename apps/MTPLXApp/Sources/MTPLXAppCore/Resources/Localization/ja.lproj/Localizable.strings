@@ -1811,8 +1811,6 @@
 "Fastest Inkling 2 Mini: 4-bit attention and output, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "最速の Inkling 2 Mini。アテンションと出力層は 4 ビット。画像入力と投機的デコーディングに対応。M1およびM2 Mac向けのFP16ビルド。";
 "Closer to the original weights: 8-bit attention, with vision and speculative decoding." = "元の重みにより近い。アテンションは 8 ビット。画像入力と投機的デコーディングに対応。";
 "Closer to the original weights: 8-bit attention, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "元の重みにより近い。アテンションは 8 ビット。画像入力と投機的デコーディングに対応。M1およびM2 Mac向けのFP16ビルド。";
-"Calibrated V2: 4-bit attention and output, with vision and speculative decoding." = "キャリブレーション済み V2。アテンションと出力層は 4 ビット。画像入力と投機的デコーディングに対応。";
-"Calibrated V2: 8-bit attention, with vision and speculative decoding." = "キャリブレーション済み V2。アテンションは 8 ビット。画像入力と投機的デコーディングに対応。";
 
 /* The one-time GitHub star prompt after the third model load. */
 "Is everything working well?" = "問題なく動いていますか？";

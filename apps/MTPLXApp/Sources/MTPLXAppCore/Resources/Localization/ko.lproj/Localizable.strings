@@ -1811,8 +1811,6 @@
 "Fastest Inkling 2 Mini: 4-bit attention and output, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "가장 빠른 Inkling 2 Mini: 4비트 어텐션과 출력 레이어, 이미지 입력과 추측 디코딩을 지원합니다. M1 및 M2 Mac용 FP16 빌드.";
 "Closer to the original weights: 8-bit attention, with vision and speculative decoding." = "원본 가중치에 더 가까움: 8비트 어텐션, 이미지 입력과 추측 디코딩을 지원합니다.";
 "Closer to the original weights: 8-bit attention, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "원본 가중치에 더 가까움: 8비트 어텐션, 이미지 입력과 추측 디코딩을 지원합니다. M1 및 M2 Mac용 FP16 빌드.";
-"Calibrated V2: 4-bit attention and output, with vision and speculative decoding." = "보정된 V2: 4비트 어텐션과 출력 레이어, 이미지 입력과 추측 디코딩을 지원합니다.";
-"Calibrated V2: 8-bit attention, with vision and speculative decoding." = "보정된 V2: 8비트 어텐션, 이미지 입력과 추측 디코딩을 지원합니다.";
 
 /* The one-time GitHub star prompt after the third model load. */
 "Is everything working well?" = "모든 것이 잘 작동하나요?";

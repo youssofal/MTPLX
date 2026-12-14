@@ -20,8 +20,6 @@ final class InklingLaunchContractTests: XCTestCase {
         "inkling2-mini-bare-speed-fp16",
         "inkling2-mini-optimized-speed-fp16",
         "inkling2-mini-optimized-quality-fp16",
-        "inkling2-mini-bare-speed-v2",
-        "inkling2-mini-optimized-speed-v2",
     ]
     private let engineOwnedFlags: Set<String> = [
         "--temperature", "--top-p", "--top-k",

@@ -630,8 +630,6 @@ _INKLING_CATALOG_IDS = (
     "inkling2-mini-bare-speed-fp16",
     "inkling2-mini-optimized-speed-fp16",
     "inkling2-mini-optimized-quality-fp16",
-    "inkling2-mini-bare-speed-v2",
-    "inkling2-mini-optimized-speed-v2",
 )
 
 
