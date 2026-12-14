@@ -162,17 +162,25 @@ def test_gpu_moe_4launch_indirect_bit_exact(monkeypatch, mode, dtype, rows):
     conv_w = mx.array(rng.standard_normal((4, h)).astype(np.float32) * 0.1, dtype)
     mx.eval(q13_c, q13_s, q2_c, q2_s, block.router, block.bias, norm_w, src, partial, tail, conv_w)
 
+    # Legacy 6-launch PANEL is the Class-A 32-lane reference that 4-launch indirect collapse
+    # (PANEL_GU_SWIGLU + PANEL_DN_QUANT) matches bit-for-bit; default-ON PANEL_V2 uses a
+    # 16-lane FMA reduction (Class B on MXFP8, verified in test_inkling_fast_experts.py).
+    monkeypatch.setenv("MTPLX_INKLING_EXPERT_PANEL_V2", "0")
     monkeypatch.setenv("MTPLX_INKLING_MOE_INDIRECT", "0")
     monkeypatch.setenv("MTPLX_INKLING_MOE_FUSED_SWIGLU", "0")
+    v2_before = experts.route_counts().get("panel_v2_nvfp4" if fp4 else "panel_v2_mxfp8", 0)
     ref_out, ref_rows = experts.expert_visit_parts(
         block, norm_w, conv_w, src, partial, tail, eps=1e-6, dtype=dtype
     )
+    assert experts.route_counts().get("panel_v2_nvfp4" if fp4 else "panel_v2_mxfp8", 0) == v2_before
 
     monkeypatch.setenv("MTPLX_INKLING_MOE_INDIRECT", "1")
     monkeypatch.setenv("MTPLX_INKLING_MOE_FUSED_SWIGLU", "1")
+    ind_before = experts.route_counts().get("panel.4launch_indirect", 0)
     got_out, got_rows = experts.expert_visit_parts(
         block, norm_w, conv_w, src, partial, tail, eps=1e-6, dtype=dtype
     )
+    assert experts.route_counts().get("panel.4launch_indirect", 0) == ind_before + 1
     assert _bits_equal(got_out, ref_out)
     assert _bits_equal(got_rows, ref_rows)
 
