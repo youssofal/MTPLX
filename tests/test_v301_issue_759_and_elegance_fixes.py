@@ -24,9 +24,10 @@ def _write_qwen4_fixture_dir(
 ) -> None:
     """Build a minimal real Qwen4-shaped tokenizer directory without model weights."""
 
-    from tokenizers import AddedToken, Tokenizer
+    from tokenizers import AddedToken, Regex, Tokenizer
+    from tokenizers.decoders import Fuse
     from tokenizers.models import WordLevel
-    from tokenizers.pre_tokenizers import Whitespace
+    from tokenizers.pre_tokenizers import Split
 
     model_dir.mkdir(parents=True, exist_ok=True)
     vocab = {
@@ -51,9 +52,12 @@ def _write_qwen4_fixture_dir(
         "hello": 18,
         "<": 19,
         "|im_end|>": 20,
+        " ": 21,
     }
     tok = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
-    tok.pre_tokenizer = Whitespace()
+    # Preserve the template's line breaks and spaces in the standalone fixture.
+    tok.pre_tokenizer = Split(Regex(r"\s"), behavior="isolated")
+    tok.decoder = Fuse()
     specials = [
         "<|im_start|>",
         "<|im_end|>",
