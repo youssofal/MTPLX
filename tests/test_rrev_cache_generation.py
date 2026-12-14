@@ -673,8 +673,11 @@ def test_p1_cold_tier_incremental_reuse_preserves_zlib_metadata_and_roundtrips(
         blob_compression="zlib",
     )
     try:
+        caps = ("ar_insert", "mtp_full")
+
         def _make_entry(tokens: tuple[int, ...], k_tensor: mx.array) -> SimpleNamespace:
             logits = mx.arange(8, dtype=mx.float32).reshape(1, 8)
+            hidden = mx.full((1, 8), float(len(tokens)), dtype=mx.float32)
             return SimpleNamespace(
                 token_ids=tokens,
                 model_path="models/test-zlib-inc",
@@ -692,12 +695,31 @@ def test_p1_cold_tier_incremental_reuse_preserves_zlib_metadata_and_roundtrips(
                     meta_states=({"offset": len(tokens)},),
                 ),
                 logits=logits,
-                hidden=None,
+                hidden=hidden,
                 mtp_history_snapshot=None,
                 gdn_boundaries=(),
                 has_recurrent=False,
-                nbytes=int(k_tensor.nbytes + logits.nbytes),
+                nbytes=int(k_tensor.nbytes + logits.nbytes + hidden.nbytes),
             )
+
+        def _assert_byte_exact(
+            rec: Any,
+            expected_k: np.ndarray,
+            expected_logits: np.ndarray,
+            expected_hidden: np.ndarray,
+        ) -> None:
+            assert rec is not None
+            got_k = np.array(rec.cache_snapshot.states[0][0])
+            assert np.array_equal(got_k, expected_k)
+            assert got_k.dtype == expected_k.dtype and got_k.tobytes() == expected_k.tobytes()
+            assert rec.logits is not None
+            got_logits = np.array(rec.logits)
+            assert got_logits.dtype == expected_logits.dtype
+            assert got_logits.tobytes() == expected_logits.tobytes()
+            assert rec.hidden is not None
+            got_hidden = np.array(rec.hidden)
+            assert got_hidden.dtype == expected_hidden.dtype
+            assert got_hidden.tobytes() == expected_hidden.tobytes()
 
         # Turn 1: 32 tokens = two 16-token blocks of 4,096 bytes each (hits _encode_tensor_blocks).
         # Each zero-filled 4,096-byte block compresses to ~41 bytes under zlib level=1.
@@ -705,8 +727,12 @@ def test_p1_cold_tier_incremental_reuse_preserves_zlib_metadata_and_roundtrips(
         block_b = mx.ones((1, 4, 16, 16), dtype=mx.float32)
         assert int(block_a.nbytes) == 4096
         k_t1 = mx.concatenate([block_a, block_b], axis=2)
+        k_t1_expected = np.array(k_t1).copy()
         t1_tokens = tuple(range(1, 33))
-        assert tier.put_entry(_make_entry(t1_tokens, k_t1)) is True
+        e1 = _make_entry(t1_tokens, k_t1)
+        e1_logits_expected = np.array(e1.logits).copy()
+        e1_hidden_expected = np.array(e1.hidden).copy()
+        assert tier.put_entry(e1, capabilities=caps) is True
         assert tier.flush(timeout_s=10.0) is True
         memo_after_t1 = tier._block_memo("sess-zlib")
         assert memo_after_t1
@@ -715,12 +741,28 @@ def test_p1_cold_tier_incremental_reuse_preserves_zlib_metadata_and_roundtrips(
         assert zlib_descs[0]["nbytes"] == 4096
         assert int(zlib_descs[0]["stored_nbytes"]) < 128
 
+        # Restore turn 1 from SSD: decompresses the initial zlib blocks byte-identically.
+        rec1 = tier.lookup(
+            t1_tokens + (98,),
+            model_path="models/test-zlib-inc",
+            mtp_enabled=True,
+            hidden_variant="post_norm",
+            template_hash="t-z",
+            mtp_history_policy="cycle",
+            draft_head_identity="dh-z",
+            policy_fingerprint="template=t-z",
+        )
+        _assert_byte_exact(rec1, k_t1_expected, e1_logits_expected, e1_hidden_expected)
+
         # Turn 2: extends prefix with a third block; first two 4,096-byte blocks are reused via memo.
         tail_block = mx.full((1, 4, 16, 16), 2.25, dtype=mx.float32)
         k_t2 = mx.concatenate([k_t1, tail_block], axis=2)
         k_t2_expected = np.array(k_t2).copy()
         t2_tokens = tuple(range(1, 49))
-        assert tier.put_entry(_make_entry(t2_tokens, k_t2)) is True
+        e2 = _make_entry(t2_tokens, k_t2)
+        e2_logits_expected = np.array(e2.logits).copy()
+        e2_hidden_expected = np.array(e2.hidden).copy()
+        assert tier.put_entry(e2, capabilities=caps) is True
         assert tier.flush(timeout_s=10.0) is True
         assert tier.stats()["incremental_reused_blobs"] >= 2
 
@@ -748,16 +790,30 @@ def test_p1_cold_tier_incremental_reuse_preserves_zlib_metadata_and_roundtrips(
             draft_head_identity="dh-z",
             policy_fingerprint="template=t-z",
         )
-        assert rec2 is not None
-        assert np.array_equal(np.array(rec2.cache_snapshot.states[0][0]), k_t2_expected)
+        _assert_byte_exact(rec2, k_t2_expected, e2_logits_expected, e2_hidden_expected)
 
         # Turn 3: chained incremental reuse must ALSO keep encoding=zlib intact.
         tail3 = mx.full((1, 4, 16, 16), -1.5, dtype=mx.float32)
         k_t3 = mx.concatenate([k_t2, tail3], axis=2)
         k_t3_expected = np.array(k_t3).copy()
         t3_tokens = tuple(range(1, 65))
-        assert tier.put_entry(_make_entry(t3_tokens, k_t3)) is True
+        e3 = _make_entry(t3_tokens, k_t3)
+        e3_logits_expected = np.array(e3.logits).copy()
+        e3_hidden_expected = np.array(e3.hidden).copy()
+        assert tier.put_entry(e3, capabilities=caps) is True
         assert tier.flush(timeout_s=10.0) is True
+        assert tier.stats()["incremental_reused_blobs"] >= 5
+        payload_files_t3 = sorted((tmp_path / "cold-zlib-inc" / "entries").rglob("payload.json"))
+        assert len(payload_files_t3) >= 3
+        for pf in payload_files_t3:
+            payload = json.loads(pf.read_text(encoding="utf-8"))
+            blobs_4k = [
+                b for b in payload["tensor_blobs"].values() if int(b["nbytes"]) == 4096
+            ]
+            assert blobs_4k
+            for b in blobs_4k:
+                assert b.get("encoding") == "zlib"
+                assert int(b.get("stored_nbytes", 0)) < 128
         rec3 = tier.lookup(
             t3_tokens + (100,),
             model_path="models/test-zlib-inc",
@@ -768,8 +824,7 @@ def test_p1_cold_tier_incremental_reuse_preserves_zlib_metadata_and_roundtrips(
             draft_head_identity="dh-z",
             policy_fingerprint="template=t-z",
         )
-        assert rec3 is not None
-        assert np.array_equal(np.array(rec3.cache_snapshot.states[0][0]), k_t3_expected)
+        _assert_byte_exact(rec3, k_t3_expected, e3_logits_expected, e3_hidden_expected)
 
         # _store_block_memo also preserves arbitrary extra descriptor fields (e.g. checksum).
         pending = PendingWrite(
