@@ -21,6 +21,15 @@ final class InklingV2CatalogTests: XCTestCase {
         let peakGiB: Double
         let detail: String
         let v1ID: String
+
+        var repoTail: String { String(repo.split(separator: "/")[1]) }
+    }
+
+    private struct PackOptions {
+        var calibrated = true
+        var extraStamp: [String: Any] = [:]
+        var dropConfigCalibration = false
+        var wrongRotationBits = false
     }
 
     private let specs: [V2Spec] = [
@@ -61,6 +70,7 @@ final class InklingV2CatalogTests: XCTestCase {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("mtplx-inkling-v2-\(label)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         return url
     }
 
@@ -70,6 +80,10 @@ final class InklingV2CatalogTests: XCTestCase {
             appleSiliconGeneration: generation,
             unifiedMemoryBytes: Int64(gib * 1_073_741_824)
         )
+    }
+
+    private func writeJSON(_ object: Any, to url: URL) throws {
+        try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]).write(to: url)
     }
 
     private func writeSafetensors(at url: URL, keys: [String]) throws {
@@ -91,26 +105,23 @@ final class InklingV2CatalogTests: XCTestCase {
     private func writeInklingV2Pack(
         at folder: URL,
         spec: V2Spec,
-        calibrated: Bool = true,
-        extraStamp: [String: Any] = [:],
-        overrideConfigCalibration: Bool = false,
-        configCalibration: [String: Any]? = nil,
-        overrideRotationBits: Int? = nil
+        options: PackOptions = PackOptions()
     ) throws {
         try? FileManager.default.removeItem(at: folder)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let cal: [String: Any]? = calibrated
+        let cal: [String: Any]? = options.calibrated
             ? ["version": 1, "moments_sha256": momentsSHA]
             : nil
+        let bits = options.wrongRotationBits ? (spec.bits == 4 ? 8 : 4) : spec.bits
         let rot: [String: Any] = [
             "version": 1,
             "type": "signed-sylvester",
             "seed": 20261212,
-            "bits": overrideRotationBits ?? spec.bits,
+            "bits": bits,
             "group_size": spec.groupSize,
         ]
         var stamp: [String: Any] = [
-            "display_name": calibrated ? "\(spec.displayName) Calibrated" : spec.displayName,
+            "display_name": options.calibrated ? "\(spec.displayName) Calibrated" : spec.displayName,
             "recipe": spec.recipe,
             "source": source,
             "mtplx_inkling_rotation": rot,
@@ -119,7 +130,7 @@ final class InklingV2CatalogTests: XCTestCase {
         if let cal {
             stamp["mtplx_inkling_calibration"] = cal
         }
-        for (key, value) in extraStamp {
+        for (key, value) in options.extraStamp {
             stamp[key] = value
         }
         var config: [String: Any] = [
@@ -128,28 +139,21 @@ final class InklingV2CatalogTests: XCTestCase {
             "mtp_config": ["num_hidden_layers": 2],
             "mtplx_inkling_rotation": rot,
         ]
-        let effectiveConfigCal = overrideConfigCalibration ? configCalibration : cal
-        if let effectiveConfigCal {
-            config["mtplx_inkling_calibration"] = effectiveConfigCal
+        if let cal, !options.dropConfigCalibration {
+            config["mtplx_inkling_calibration"] = cal
         }
-        try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
-            .write(to: folder.appendingPathComponent("config.json"))
-        try JSONSerialization.data(withJSONObject: stamp, options: [.sortedKeys])
-            .write(to: folder.appendingPathComponent("mtplx-pack.json"))
-        try "{}".write(to: folder.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
-        try "{}".write(to: folder.appendingPathComponent("processor_config.json"), atomically: true, encoding: .utf8)
-        try writeSafetensors(
-            at: folder.appendingPathComponent("model-00001-of-00001.safetensors"),
-            keys: ["model.llm.embed.weight", "model.visual.patch_embed.weight"]
+        try writeJSON(config, to: folder.appendingPathComponent("config.json"))
+        try writeJSON(stamp, to: folder.appendingPathComponent("mtplx-pack.json"))
+        for file in ["tokenizer.json", "processor_config.json"] {
+            try "{}".write(to: folder.appendingPathComponent(file), atomically: true, encoding: .utf8)
+        }
+        let shard = "model-00001-of-00001.safetensors"
+        let shardKeys = ["model.llm.embed.weight", "model.visual.patch_embed.weight"]
+        try writeSafetensors(at: folder.appendingPathComponent(shard), keys: shardKeys)
+        try writeJSON(
+            ["weight_map": Dictionary(uniqueKeysWithValues: shardKeys.map { ($0, shard) })],
+            to: folder.appendingPathComponent("model.safetensors.index.json")
         )
-        let index: [String: Any] = [
-            "weight_map": [
-                "model.llm.embed.weight": "model-00001-of-00001.safetensors",
-                "model.visual.patch_embed.weight": "model-00001-of-00001.safetensors",
-            ]
-        ]
-        try JSONSerialization.data(withJSONObject: index, options: [.sortedKeys])
-            .write(to: folder.appendingPathComponent("model.safetensors.index.json"))
         try writeSafetensors(at: folder.appendingPathComponent("mtp.safetensors"), keys: ["norm.weight"])
     }
 
@@ -184,6 +188,15 @@ final class InklingV2CatalogTests: XCTestCase {
                     XCTAssertNotEqual(translated, spec.detail, "\(spec.id) \(language.code)")
                 }
             }
+            L10n.activate(.english)
+
+            // When explicitly selected as currentModel, an opt-in V2 row appears in the official picker list.
+            let rows = MTPLXModelOption.hardwareAwareOfficialCatalog(
+                hardware: mac("m5", gib: 64),
+                currentModel: spec.repo,
+                includeInstalledOverrides: false
+            )
+            XCTAssertTrue(rows.contains { $0.id == spec.id }, spec.id)
         }
 
         // Opt-in only: excluded from every RAM/chip recommendation list; old defaults unchanged.
@@ -203,32 +216,29 @@ final class InklingV2CatalogTests: XCTestCase {
             MTPLXModelOption.option(matching: MTPLXAppConfiguration.defaultLocalModelPath(for: mac("m2", gib: 32)))?.id,
             "inkling2-mini-bare-speed-fp16"
         )
-
-        // When explicitly selected as currentModel, an opt-in V2 row appears in the official picker list.
-        for spec in specs {
-            let rows = MTPLXModelOption.hardwareAwareOfficialCatalog(
-                hardware: mac("m5", gib: 64),
-                currentModel: spec.repo,
-                includeInstalledOverrides: false
-            )
-            XCTAssertTrue(rows.contains { $0.id == spec.id }, spec.id)
-        }
     }
 
     func testCalibratedIdentityRejectsPlainSupersededAndRejectedBuilds() throws {
         let root = try temporaryDirectory("identity")
-        defer { try? FileManager.default.removeItem(at: root) }
+        let hex: (String) -> String = { String(repeating: $0, count: 64) }
+        let badCases: [(String, PackOptions)] = [
+            ("cov-uncal", PackOptions(calibrated: false, extraStamp: ["calibrated_affine_sha256": hex("a")])),
+            ("response", PackOptions(calibrated: false, extraStamp: ["calibrated_affine_sha256": hex("a"), "calibrated_experts_sha256": hex("b")])),
+            ("speed-cov-leak", PackOptions(extraStamp: ["calibrated_affine_sha256": hex("c")])),
+            ("cfg-missing-cal", PackOptions(dropConfigCalibration: true)),
+            ("fp16-stamp", PackOptions(extraStamp: ["precision_variant": "fp16"])),
+            ("wrong-bits", PackOptions(wrongRotationBits: true)),
+        ]
 
         for spec in specs {
             let option = try XCTUnwrap(MTPLXModelOption.option(matching: spec.id))
             let v1 = try XCTUnwrap(MTPLXModelOption.option(matching: spec.v1ID))
             let v1FP16 = try XCTUnwrap(MTPLXModelOption.option(matching: "\(spec.v1ID)-fp16"))
-            let tail = String(spec.repo.split(separator: "/")[1])
 
             // Plain uncalibrated V2 sharing the exact official basename must be excluded.
             let expRoot = root.appendingPathComponent("exp-\(spec.recipe)", isDirectory: true)
-            let plainDir = expRoot.appendingPathComponent(tail, isDirectory: true)
-            try writeInklingV2Pack(at: plainDir, spec: spec, calibrated: false)
+            let plainDir = expRoot.appendingPathComponent(spec.repoTail, isDirectory: true)
+            try writeInklingV2Pack(at: plainDir, spec: spec, options: PackOptions(calibrated: false))
 
             XCTAssertNotNil(option.packIdentityProblem(at: plainDir.path))
             XCTAssertFalse(option.matches(plainDir.path))
@@ -240,40 +250,9 @@ final class InklingV2CatalogTests: XCTestCase {
             XCTAssertFalse(MTPLXModelOption.verifyPackIntegrity(at: plainDir.path, expectedRepoID: spec.repo).isValid)
 
             // Superseded & rejected experimental builds must fail packIdentityProblem.
-            let badCases: [(String, () throws -> URL)] = [
-                ("cov-uncal", {
-                    let d = root.appendingPathComponent("bad-\(spec.recipe)-cov", isDirectory: true)
-                    try self.writeInklingV2Pack(at: d, spec: spec, calibrated: false, extraStamp: ["calibrated_affine_sha256": String(repeating: "a", count: 64)])
-                    return d
-                }),
-                ("response", {
-                    let d = root.appendingPathComponent("bad-\(spec.recipe)-resp", isDirectory: true)
-                    try self.writeInklingV2Pack(at: d, spec: spec, calibrated: false, extraStamp: ["calibrated_affine_sha256": String(repeating: "a", count: 64), "calibrated_experts_sha256": String(repeating: "b", count: 64)])
-                    return d
-                }),
-                ("speed-cov-leak", {
-                    let d = root.appendingPathComponent("bad-\(spec.recipe)-scov", isDirectory: true)
-                    try self.writeInklingV2Pack(at: d, spec: spec, calibrated: true, extraStamp: ["calibrated_affine_sha256": String(repeating: "c", count: 64)])
-                    return d
-                }),
-                ("cfg-missing-cal", {
-                    let d = root.appendingPathComponent("bad-\(spec.recipe)-cfg", isDirectory: true)
-                    try self.writeInklingV2Pack(at: d, spec: spec, calibrated: true, overrideConfigCalibration: true, configCalibration: nil)
-                    return d
-                }),
-                ("fp16-stamp", {
-                    let d = root.appendingPathComponent("bad-\(spec.recipe)-fp16", isDirectory: true)
-                    try self.writeInklingV2Pack(at: d, spec: spec, calibrated: true, extraStamp: ["precision_variant": "fp16"])
-                    return d
-                }),
-                ("wrong-bits", {
-                    let d = root.appendingPathComponent("bad-\(spec.recipe)-bits", isDirectory: true)
-                    try self.writeInklingV2Pack(at: d, spec: spec, calibrated: true, overrideRotationBits: spec.bits == 4 ? 8 : 4)
-                    return d
-                }),
-            ]
-            for (label, build) in badCases {
-                let badDir = try build()
+            for (label, options) in badCases {
+                let badDir = root.appendingPathComponent("bad-\(spec.recipe)-\(label)", isDirectory: true)
+                try writeInklingV2Pack(at: badDir, spec: spec, options: options)
                 XCTAssertNotNil(option.packIdentityProblem(at: badDir.path), "\(spec.id) \(label)")
                 XCTAssertFalse(MTPLXModelOption.hasCompleteInstall(at: badDir.path, expectedRepoID: spec.repo), "\(spec.id) \(label)")
                 XCTAssertNil(MTPLXModelOption.inferredRepoID(at: badDir.path), "\(spec.id) \(label)")
@@ -281,8 +260,8 @@ final class InklingV2CatalogTests: XCTestCase {
 
             // Picker keeps uncalibrated local folder separate and attaches genuine calibrated pull to official V2 row.
             let primary = root.appendingPathComponent("primary-\(spec.recipe)", isDirectory: true)
-            let officialPull = primary.appendingPathComponent("Youssofal--\(tail)", isDirectory: true)
-            try writeInklingV2Pack(at: officialPull, spec: spec, calibrated: true)
+            let officialPull = primary.appendingPathComponent("Youssofal--\(spec.repoTail)", isDirectory: true)
+            try writeInklingV2Pack(at: officialPull, spec: spec)
 
             XCTAssertNil(option.packIdentityProblem(at: officialPull.path))
             XCTAssertNotNil(v1.packIdentityProblem(at: officialPull.path))
@@ -320,8 +299,8 @@ final class InklingV2CatalogTests: XCTestCase {
             XCTAssertEqual(PiIntegration.modelID(for: spec.repo), spec.servedID)
             XCTAssertTrue(HermesIntegration.launchCommand(for: spec.repo).contains(spec.servedID))
             XCTAssertNotEqual(OpenCodeIntegration.modelID(for: plainDir.path), spec.servedID)
-            XCTAssertNil(MTPLXModelOption.option(matching: "alice/\(tail)"))
-            XCTAssertFalse(MTPLXModelOption.representsOfficialCatalogPack("alice/\(tail)"))
+            XCTAssertNil(MTPLXModelOption.option(matching: "alice/\(spec.repoTail)"))
+            XCTAssertFalse(MTPLXModelOption.representsOfficialCatalogPack("alice/\(spec.repoTail)"))
             XCTAssertNil(MTPLXModelOption.option(matching: "\(spec.repo)-FP16"))
         }
     }
