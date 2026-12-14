@@ -10,6 +10,7 @@ twin: apps/MTPLXApp/Tests/MTPLXAppCoreTests/ReleaseGateTests.swift.
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
@@ -128,26 +129,11 @@ def test_the_clients_listing_names_none_of_them(monkeypatch):
                                   ["clients", "--help"], ["integrate", "--help"], ["help", "commands"]))
 def test_the_help_names_none_of_them(argv, monkeypatch):
     monkeypatch.setattr(release_gates, "V3_AGENT_CLIENTS", False)
-    # PUBLIC_COMMAND_GROUPS / PUBLIC_COMMANDS evaluate v3_text() at import time; mirror gate-off values.
-    groups_off = tuple(
-        (
-            group,
-            tuple(
-                (
-                    name,
-                    desc.replace("/Claude Code/Codex", "").replace(", Codex", ""),
-                )
-                for name, desc in entries
-            ),
-        )
-        for group, entries in cli.PUBLIC_COMMAND_GROUPS
-    )
-    monkeypatch.setattr(cli, "PUBLIC_COMMAND_GROUPS", groups_off)
-    monkeypatch.setattr(
-        cli,
-        "PUBLIC_COMMANDS",
-        tuple(entry for _group_title, rows in groups_off for entry in rows),
-    )
+    # Build both help tables under the actual gate without changing the shared module.
+    gated_cli = importlib.util.module_from_spec(cli.__spec__)
+    cli.__spec__.loader.exec_module(gated_cli)
+    monkeypatch.setattr(cli, "PUBLIC_COMMAND_GROUPS", gated_cli.PUBLIC_COMMAND_GROUPS)
+    monkeypatch.setattr(cli, "PUBLIC_COMMANDS", gated_cli.PUBLIC_COMMANDS)
     code, out = _run(argv)
     lowered = out.lower()
     for word in ("codex", "deepseek", "dsh"):
