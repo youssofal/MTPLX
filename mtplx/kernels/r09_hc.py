@@ -1,4 +1,4 @@
-"""R09: width-1 hyper read as three lean kernels.
+"""R09: width-1 hyper read as four lean kernels.
 
 Default: on for Apple M1/M2 when MTPLX_R09_HC is unset, off on M3 and newer.
 MTPLX_R09_HC=0 disables it.
@@ -6,22 +6,19 @@ MTPLX_R09_HC=0 disables it.
 The v3 read (hyper_connection_v3) is two dispatches. Its R1 computes the
 grouped-rms scales again in each of its 33 threadgroups (8 threadgroup
 barriers each) and computes x * w_norm * rms again for each of the 260 rows.
-R09 moves that work to one small kernel:
+R09 (``r09_read2``) moves that work to two small kernels with no barrier:
 
-  N: one threadgroup. Optional residual write (hyper + block_out * inject,
-     half arithmetic, same as the eager write), the grouped-rms scales (same
-     code as v3 R1), and normed = x * w_norm * rms as float32 [K].
-  D: the folded down + inject GEMV of v3 R1 on ``normed`` (no barrier).
-  U: the up GEMV of v3 R2 on ``normed``.
+  S:  optional residual write (hyper + block_out * inject, half arithmetic,
+      same as the eager write) and the per-stream partial sums of squares.
+  N2: the grouped-rms scales and normed = x * w_norm * rms as float32 [K].
+  D:  the folded down + inject GEMV of v3 R1 on ``normed`` (no barrier).
+  U:  the up GEMV of v3 R2 on ``normed``.
 
-Same 8-bit pack, same lane ownership and the same sum order as v3. So the
-float32 values and the outputs are intended to be bit-equal to v3.
-
-The model uses the v2 path (``r09_read2``). Its RMS reduction uses the
-reduction order of hyper_connection_v3: per stream, 32 virtual simdgroups sum
-at stride 1024 (NORM_PASSES = 1024 / TG passes of a TG = 256 threadgroup), and
-one full 32-lane simd_sum adds the 32 partials. The v1 path (``r09_norm`` and
-``r09_read``) is not used by the model and keeps a stride-256 order.
+The RMS reduction uses the reduction order of hyper_connection_v3: per
+stream, 32 virtual simdgroups sum at stride 1024 (NORM_PASSES = 1024 / TG
+passes of a TG = 256 threadgroup), and one full 32-lane simd_sum adds the 32
+partials. Same 8-bit pack, same lane ownership and the same sum order as v3.
+So the float32 values and the outputs are intended to be bit-equal to v3.
 """
 
 from __future__ import annotations
@@ -34,61 +31,6 @@ _QGS = 64
 _HEADER = """
 #include <metal_stdlib>
 using namespace metal;
-"""
-
-
-def _src_norm(hc: int, hidden: int, tg: int, write: bool) -> str:
-    part_init = ", ".join(["0.0f"] * hc)
-    if write:
-        load = """
-        const T p = bo[i % GROUP] * inj[i / GROUP];
-        const T xh = h[i] + p;
-        xw[i] = xh;
-        const float xv = (float)xh;"""
-    else:
-        load = """
-        const float xv = (float)x[i];"""
-    return f"""
-    constexpr int HC = {hc};
-    constexpr int GROUP = {hidden};
-    constexpr int K = HC * GROUP;
-    constexpr int TG = {tg};
-    constexpr int NSG = TG / 32;
-    constexpr int PER = (K + TG - 1) / TG;
-
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint sg = tid / 32;
-    const uint lane = tid % 32;
-
-    threadgroup float tg_sums[HC];
-    threadgroup float tg_partial[NSG];
-
-    float xl[PER];
-    float part[HC] = {{{part_init}}};
-    int c = 0;
-    for (int i = tid; i < K; i += TG) {{{load}
-        xl[c++] = xv;
-        part[i / GROUP] += xv * xv;
-    }}
-    for (int g = 0; g < HC; ++g) {{
-        float v = simd_sum(part[g]);
-        if (lane == 0) tg_partial[sg] = v;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {{
-            float acc = ((int)lane < NSG) ? tg_partial[lane] : 0.0f;
-            acc = simd_sum(acc);
-            if (lane == 0) tg_sums[g] = acc;
-        }}
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }}
-    float rms[HC];
-    for (int g = 0; g < HC; ++g) {{
-        rms[g] = metal::rsqrt(tg_sums[g] / (float)GROUP + 1e-6f);
-    }}
-    c = 0;
-    for (int i = tid; i < K; i += TG) {{
-        nx[i] = xl[c++] * (float)wn[i] * rms[i / GROUP];
-    }}
 """
 
 
@@ -196,17 +138,6 @@ def _src_up(hc: int, hidden: int, lowrank: int, tg: int) -> str:
 
 
 @lru_cache(maxsize=16)
-def _k_norm(hc: int, hidden: int, tg: int, write: bool):
-    return mx.fast.metal_kernel(
-        name=f"mtplx_r09_norm_hc{hc}_d{hidden}_tg{tg}_w{int(write)}",
-        input_names=["h", "bo", "inj", "wn"] if write else ["x", "wn"],
-        output_names=["xw", "nx"] if write else ["nx"],
-        header=_HEADER,
-        source=_src_norm(hc, hidden, tg, write),
-    )
-
-
-@lru_cache(maxsize=16)
 def _k_down(hc: int, hidden: int, lowrank: int, tg: int):
     return mx.fast.metal_kernel(
         name=f"mtplx_r09_down_hc{hc}_d{hidden}_r{lowrank}_tg{tg}",
@@ -235,25 +166,6 @@ def _capped_tg(tg: int) -> int:
     return max(32, (min(int(tg), cap) // 32) * 32)
 
 
-def r09_norm(x, wn, hc: int, hidden: int, pending=None, tg: int = 256):
-    """x flat [K]. Returns (written [K] (= x when pending is None), normed float32 [K])."""
-    tg = _capped_tg(tg)
-    k = hc * hidden
-    if pending is None:
-        (nx,) = _k_norm(hc, hidden, tg, False)(
-            inputs=[x, wn], template=[("T", x.dtype)], grid=(tg, 1, 1),
-            threadgroup=(tg, 1, 1), output_shapes=[(k,)], output_dtypes=[mx.float32],
-        )
-        return x, nx
-    bo, inj = pending
-    xw, nx = _k_norm(hc, hidden, tg, True)(
-        inputs=[x, bo, inj, wn], template=[("T", x.dtype)], grid=(tg, 1, 1),
-        threadgroup=(tg, 1, 1), output_shapes=[(k,), (k,)],
-        output_dtypes=[x.dtype, mx.float32],
-    )
-    return xw, nx
-
-
 def r09_down(nx, pack, hc: int, hidden: int, lowrank: int, dtype, tg: int = 256):
     tg = _capped_tg(tg)
     nsg = tg // 32
@@ -277,19 +189,8 @@ def r09_up(nx, mix, pack, hc: int, hidden: int, lowrank: int, dtype, tg: int = 2
     return y
 
 
-def r09_read(x, wn, pack, hc: int, hidden: int, lowrank: int, pending=None, tg: int = 256):
-    """Width-1 read. x flat [K], pending = (block_out [hidden], inject [hc]) or None.
-
-    Returns (mixed [hidden], inject [hc], written [K]).
-    """
-    xw, nx = r09_norm(x, wn, hc, hidden, pending, tg)
-    mix, inject = r09_down(nx, pack, hc, hidden, lowrank, x.dtype, tg)
-    mixed = r09_up(nx, mix, pack, hc, hidden, lowrank, x.dtype, tg)
-    return mixed, inject, xw
-
-
-# ---- v2: the norm stage with no threadgroup barrier -------------------------------------------
-# v1 r09_norm (one threadgroup, 8 barriers) costs about 35 us of GPU latency. v2 splits it:
+# ---- the norm stage with no threadgroup barrier -----------------------------------------------
+# A one-threadgroup norm stage (8 barriers) costs about 35 us of GPU latency. R09 splits it:
 #   S : per stream, 8 threadgroups of one simdgroup. Each runs NORM_PASSES passes of v3 R1 (a
 #       virtual TG = 256 threadgroup) and writes 4 of the 32 v3 partial sums, with the same lanes
 #       and the same order as v3. With ``pending`` it also does the residual write.
