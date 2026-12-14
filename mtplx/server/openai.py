@@ -43735,6 +43735,33 @@ def _partial_snapshot_on_history_mismatch(
     }
 
 
+def _prompt_boundary_bank_token_ids(
+    prompt_ids: Sequence[int],
+    *,
+    messages: Sequence[Any],
+    compatibility: Mapping[str, Any],
+    prompt_vision_splice: Any,
+) -> tuple[list[int] | None, str | None]:
+    """Content-keyed prompt ids for a prompt-boundary put; fail closed on unkeyable images."""
+    raw = [int(token) for token in prompt_ids]
+    if prompt_vision_splice is not _PROMPT_SPLICE_UNKNOWN:
+        if prompt_vision_splice is None:
+            return raw, None
+        if not _vision_session_cache_enabled():
+            return None, "vision_session_cache_disabled"
+        from mtplx.vision.splice import vision_bank_key_ids
+
+        keyed = vision_bank_key_ids(raw, prompt_vision_splice)
+        return (keyed, None) if keyed is not None and len(keyed) == len(raw) else (None, "vision_prompt_bank_key_unavailable")
+    has_images = _messages_contain_vision_images(messages)
+    if has_images and not _vision_session_cache_enabled():
+        return None, "vision_session_cache_disabled"
+    compat_ids = compatibility.get("token_ids")
+    if compat_ids and len(compat_ids) >= len(raw):
+        return [int(token) for token in compat_ids[: len(raw)]], None
+    return (None, "vision_prompt_bank_key_unavailable") if has_images else (raw, None)
+
+
 def _store_generation_final_history_snapshot(
     state: ServerState,
     *,
@@ -43813,6 +43840,15 @@ def _store_generation_final_history_snapshot(
             )
         if kept is not None:
             compatibility = kept
+    prompt_boundary_ids: list[int] | None = None
+    if prompt_boundary_safe:
+        prompt_boundary_ids, fail_reason = _prompt_boundary_bank_token_ids(
+            prompt_ids, messages=messages, compatibility=compatibility,
+            prompt_vision_splice=prompt_vision_splice,
+        )
+        if prompt_boundary_ids is None:
+            prompt_boundary_safe = False
+            compatibility = {**compatibility, "safe": False, "mode": "unsafe", "reason": fail_reason}
     if not bool(compatibility.get("safe")) and not prompt_boundary_safe:
         outcome = {
             "stored": False,
@@ -43837,7 +43873,9 @@ def _store_generation_final_history_snapshot(
         # was refused every time.
         _flight(state).pc(session_id, {"action": "generation_final", **outcome})
         return outcome
-    bank_token_ids = compatibility.get("token_ids") or prompt_ids
+    bank_token_ids = (
+        prompt_boundary_ids if prompt_boundary_ids is not None else (compatibility.get("token_ids") or prompt_ids)
+    )
     finish_reply = (
         getattr(final_state, "finish_inkling_reply", None)
         if _bank_backend_id(state) == "inkling2_loop" else None

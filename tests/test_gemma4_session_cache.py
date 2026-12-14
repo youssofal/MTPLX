@@ -319,3 +319,255 @@ def test_gemma4_two_turn_memory_rewrite_restores_common_prefix_with_cold_parity(
         tuple(second_prompt),
         tuple(second_prompt[common - 1 :]),
     ]
+
+
+class _SnapshotableTokenCache(_TokenCache):
+    @property
+    def state(self):
+        return (list(self.token_ids),)
+
+    @state.setter
+    def state(self, value) -> None:
+        self.token_ids = list(value[0]) if value else []
+        self.offset = len(self.token_ids)
+
+
+class _SnapshotableGemmaRuntime(_GemmaRuntime):
+    def make_cache(self):
+        return [_SnapshotableTokenCache()]
+
+
+def test_gemma4_vision_prompt_boundary_replays_red_after_blue_when_unsafe_history(
+    monkeypatch,
+):
+    from mtplx.vision.splice import VisionSplice, vision_bank_key_ids
+
+    pad_id = 90001
+    prompt_ids = [10, 11, 12, pad_id, pad_id, pad_id, pad_id, 20, 21]
+    red_splice = VisionSplice(
+        image_pad_token_id=pad_id,
+        embeddings=None,
+        image_digests=(0x1111222233334444,),
+        pad_counts=(4,),
+    )
+    blue_splice = VisionSplice(
+        image_pad_token_id=pad_id,
+        embeddings=None,
+        image_digests=(0x9999AAAABBBBCCCC,),
+        pad_counts=(4,),
+    )
+    red_keyed = vision_bank_key_ids(prompt_ids, red_splice)
+    blue_keyed = vision_bank_key_ids(prompt_ids, blue_splice)
+    assert red_keyed is not None and blue_keyed is not None
+    assert red_keyed != prompt_ids and blue_keyed != prompt_ids and red_keyed != blue_keyed
+
+    runtime = _SnapshotableGemmaRuntime()
+    bank = SessionBank(max_entries=8, max_bytes=1024 * 1024, per_session_max_bytes=512 * 1024)
+    state = _postcommit_state(_GemmaTokenizer(), bank)
+    state.runtime = runtime
+    messages = [
+        openai.ChatMessage(
+            role="user",
+            content=[
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "text", "text": "Name the color."},
+            ],
+        )
+    ]
+
+    prefill_calls: list[tuple[int, ...]] = []
+
+    def fake_prefill(_runtime, tokens, *, cache, phase, abort_check=None, vision_splice=None, **_kw):
+        assert phase == "prefill"
+        prefill_calls.append(tuple(tokens))
+        cache[0].token_ids.extend(int(t) for t in tokens)
+        cache[0].offset = len(cache[0].token_ids)
+        color = "red" if vision_splice is red_splice else "blue"
+        return (
+            SimpleNamespace(
+                logits=_SliceValue("logits", (color,)),
+                hidden=_SliceValue("hidden", (color,)),
+                shared_kv_states={"color": color},
+                cache_offset=len(cache[0].token_ids),
+            ),
+            0.01,
+        )
+
+    monkeypatch.setattr(gemma4, "_gemma4_prefill_prompt", fake_prefill)
+
+    def _run_turn(session_id: str, splice: VisionSplice, color: str):
+        restored = gemma4._restore_or_prefill_gemma4_prompt(
+            runtime,
+            prompt_ids,
+            session_bank=bank,
+            session_restore_mode="reference_lease",
+            session_template_hash="gemma4-template",
+            session_draft_head_identity="gemma4-assistant-head",
+            session_policy_fingerprint="gemma4-policy",
+            require_shared_kv=True,
+            vision_splice=splice,
+        )
+        generated = {
+            "tokens": [30, 31],
+            "_final_state": SimpleNamespace(
+                final_trunk_cache=restored.cache,
+                final_logits=restored.logits,
+                final_hidden=restored.hidden,
+                final_committed_mtp_cache=None,
+                generated_token_ids=(30, 31),
+                safe_to_commit=False,
+                finish_reason="stop",
+                extra_state={
+                    "gemma4_shared_kv_states": dict(restored.shared_kv_states),
+                    "gemma4_kv_offset": len(prompt_ids) + 2,
+                    "gemma4_session_state_policy": "assistant_shared_kv",
+                },
+                prompt_boundary_cache=[_SnapshotableTokenCache(prompt_ids)],
+                prompt_boundary_logits=restored.logits,
+                prompt_boundary_hidden=restored.hidden,
+                prompt_boundary_extra_state={
+                    "gemma4_shared_kv_states": dict(restored.shared_kv_states),
+                    "gemma4_kv_offset": len(prompt_ids),
+                    "gemma4_session_state_policy": "assistant_shared_kv",
+                },
+            ),
+        }
+        stored = openai._store_generation_final_history_snapshot(
+            state,
+            session_id=session_id,
+            prompt_ids=prompt_ids,
+            generated=generated,
+            messages=messages,
+            assistant_content=color,
+            thinking_enabled=True,
+            policy_fingerprint="gemma4-policy",
+            prompt_vision_splice=splice,
+        )
+        return restored, stored
+
+    # Turn 1: cold red with safe_to_commit=False (unsafe history) banks content-keyed red.
+    t1_prompt, t1_store = _run_turn("gemma4-red", red_splice, "red")
+    assert t1_prompt.cache_hit is False
+    assert t1_store["stored"] is True
+    assert t1_store["reason"] == "prompt_boundary_before_unsafe_history"
+    assert len(bank._entries) == 1
+    assert tuple(red_keyed) in bank._entries
+    assert tuple(prompt_ids) not in bank._entries
+
+    # Turn 2: blue with safe_to_commit=False must never reuse red's image rows and must keep red intact.
+    t2_prompt, t2_store = _run_turn("gemma4-blue", blue_splice, "blue")
+    assert t2_prompt.cached_tokens < prompt_ids.index(pad_id)
+    assert t2_store["stored"] is True
+    assert len(bank._entries) == 2
+    assert tuple(red_keyed) in bank._entries and tuple(blue_keyed) in bank._entries
+
+    # Turn 3: exact replay of red after blue must hit RAM and update in place (still 2 entries).
+    t3_prompt, t3_store = _run_turn("gemma4-red", red_splice, "red")
+    assert t3_prompt.cache_hit is True
+    assert t3_prompt.cached_tokens == len(prompt_ids)
+    assert t3_prompt.suffix_tokens == 0
+    assert t3_prompt.shared_kv_states == {"color": "red"}
+    assert t3_store["stored"] is True
+    assert len(bank._entries) == 2
+    assert bank._entries[tuple(red_keyed)].hits >= 1
+    assert tuple(prompt_ids) not in bank._entries
+
+    # Turn 4: exact replay of blue must also hit RAM without cross-image aliasing.
+    t4_prompt, _t4_store = _run_turn("gemma4-blue", blue_splice, "blue")
+    assert t4_prompt.cache_hit is True
+    assert t4_prompt.cached_tokens == len(prompt_ids)
+    assert t4_prompt.suffix_tokens == 0
+    assert t4_prompt.shared_kv_states == {"color": "blue"}
+    assert len(prefill_calls) == 2
+
+
+def test_gemma4_vision_prompt_boundary_fails_closed_on_unkeyable_or_disabled_cache(
+    monkeypatch,
+):
+    from mtplx.vision.splice import VisionSplice
+
+    pad_id = 90001
+    prompt_ids = [10, 11, pad_id, pad_id, 20]
+    bank = _RecordingBank()
+    state = _postcommit_state(_GemmaTokenizer(), bank)
+    messages = [
+        openai.ChatMessage(
+            role="user",
+            content=[
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "text", "text": "Name the color."},
+            ],
+        )
+    ]
+    generated = {
+        "tokens": [30],
+        "_final_state": SimpleNamespace(
+            final_trunk_cache=["c"],
+            final_logits="l",
+            final_hidden="h",
+            final_committed_mtp_cache=None,
+            generated_token_ids=(30,),
+            safe_to_commit=False,
+            finish_reason="stop",
+            extra_state={"gemma4_shared_kv_states": {"k": "v"}, "gemma4_kv_offset": 6},
+            prompt_boundary_cache=["pc"],
+            prompt_boundary_logits="pl",
+            prompt_boundary_hidden="ph",
+            prompt_boundary_extra_state={"gemma4_shared_kv_states": {"k": "v"}, "gemma4_kv_offset": 5},
+        ),
+    }
+
+    # Unkeyable splice (no image_digests): must refuse rather than store raw pad ids.
+    unkeyable = VisionSplice(image_pad_token_id=pad_id, embeddings=None)
+    res1 = openai._store_generation_final_history_snapshot(
+        state,
+        session_id="gemma4-red",
+        prompt_ids=prompt_ids,
+        generated=generated,
+        messages=messages,
+        assistant_content="red",
+        thinking_enabled=True,
+        policy_fingerprint="gemma4-policy",
+        prompt_vision_splice=unkeyable,
+    )
+    assert res1["stored"] is False
+    assert res1["reason"] == "vision_prompt_bank_key_unavailable"
+    assert bank.puts == []
+
+    # Unknown splice with vision messages: must refuse rather than store raw pad ids.
+    res2 = openai._store_generation_final_history_snapshot(
+        state,
+        session_id="gemma4-red",
+        prompt_ids=prompt_ids,
+        generated=generated,
+        messages=messages,
+        assistant_content="red",
+        thinking_enabled=True,
+        policy_fingerprint="gemma4-policy",
+    )
+    assert res2["stored"] is False
+    assert res2["reason"] == "vision_prompt_bank_key_unavailable"
+    assert bank.puts == []
+
+    # Valid splice when MTPLX_VISION_SESSION_CACHE=0: must fail closed.
+    monkeypatch.setenv("MTPLX_VISION_SESSION_CACHE", "0")
+    valid = VisionSplice(
+        image_pad_token_id=pad_id,
+        embeddings=None,
+        image_digests=(0x1111222233334444,),
+        pad_counts=(2,),
+    )
+    res3 = openai._store_generation_final_history_snapshot(
+        state,
+        session_id="gemma4-red",
+        prompt_ids=prompt_ids,
+        generated=generated,
+        messages=messages,
+        assistant_content="red",
+        thinking_enabled=True,
+        policy_fingerprint="gemma4-policy",
+        prompt_vision_splice=valid,
+    )
+    assert res3["stored"] is False
+    assert res3["reason"] == "vision_session_cache_disabled"
+    assert bank.puts == []
