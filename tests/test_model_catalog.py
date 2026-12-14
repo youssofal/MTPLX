@@ -827,10 +827,10 @@ def test_catalog_model_matching_bare_local_qwen4_pack_and_strict_owner_checks():
 
 def test_qwen4_35b_v6_promoted_pack_sizes_and_monotone_order():
     expected_totals = {
-        "qwen4-35b-a3b-bare-speed": 35_721_227_723,
-        "qwen4-35b-a3b-bare-speed-fp16": 35_721_228_063,
-        "qwen4-35b-a3b-optimized-speed": 38_316_662_660,
-        "qwen4-35b-a3b-optimized-speed-fp16": 38_316_662_133,
+        "qwen4-35b-a3b-bare-speed": 35_721_227_803,
+        "qwen4-35b-a3b-bare-speed-fp16": 35_721_228_165,
+        "qwen4-35b-a3b-optimized-speed": 38_316_662_762,
+        "qwen4-35b-a3b-optimized-speed-fp16": 38_316_662_310,
     }
     for model_id, expected_bytes in expected_totals.items():
         model = catalog_model_with_id(model_id)

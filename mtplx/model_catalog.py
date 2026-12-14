@@ -382,7 +382,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
         # Promoted v6 Bare-Speed (+3dn8) exact staged HF repo bytes (2026-12-10).
-        size_bytes=35_721_227_723,
+        size_bytes=35_721_227_803,
         peak_memory_gib=36.0,
         ssd_resident_memory_gib=24.0,
         gpu_pinned_memory_gib=36.0,
@@ -404,7 +404,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
         # Promoted v6 Optimized-Speed exact staged HF repo bytes (2026-12-10).
-        size_bytes=38_316_662_660,
+        size_bytes=38_316_662_762,
         peak_memory_gib=48.0,
         ssd_resident_memory_gib=26.0,
         gpu_pinned_memory_gib=38.0,
@@ -425,7 +425,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "8-bit dynamic quant. Good coding speeds, closest to the original weights."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality",
-        size_bytes=52_224_670_754,
+        size_bytes=52_224_670_870,
         peak_memory_gib=64.0,
         # Measured M5 Max serving peak with SSD n-gram streaming + Lossless DFlash2: 43.0 GiB.
         ssd_resident_memory_gib=43.0,
@@ -452,7 +452,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed-FP16",
         # Promoted v6 Bare-Speed (+3dn8) FP16 exact staged HF repo bytes (2026-12-10).
-        size_bytes=35_721_228_063,
+        size_bytes=35_721_228_165,
         peak_memory_gib=36.0,
         ssd_resident_memory_gib=24.0,
         gpu_pinned_memory_gib=36.0,
@@ -475,7 +475,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16",
         # Promoted v6 Optimized-Speed FP16 exact staged HF repo bytes (2026-12-10).
-        size_bytes=38_316_662_133,
+        size_bytes=38_316_662_310,
         peak_memory_gib=48.0,
         ssd_resident_memory_gib=26.0,
         gpu_pinned_memory_gib=38.0,
@@ -497,7 +497,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "FP16 build for M1 and M2 Macs."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16",
-        size_bytes=52_224_677_072,
+        size_bytes=52_224_677_192,
         peak_memory_gib=64.0,
         ssd_resident_memory_gib=43.0,
         gpu_pinned_memory_gib=55.0,
