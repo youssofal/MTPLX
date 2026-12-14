@@ -75,11 +75,11 @@ mtplx start
 
 or `python3 -m pip install mtplx` if you prefer pip. All releases are listed at [mtplx.com/releases](https://mtplx.com/releases/).
 
-MTPLX requires Apple silicon and macOS 14 or later. On M3, M4 and M5 Macs
-below 16 GB, the app and CLI recommend Qwen 3.5 4B Optimized Speed V2 when it
-fits comfortably. V2 includes vision and downloads separately. The original
-4-bit pack remains available, including on 8 GB M1 and M2 Macs. MTPLX keeps
-your existing selection.
+MTPLX requires Apple silicon and macOS 14 or later. On a 12 GB Mac, the app
+and CLI recommend Qwen 3.5 4B Optimized Speed V2 with full vision. M1 and M2
+Macs get the FP16 build. M3 and newer Macs get BF16. On an 8 GB Mac the
+original 4-bit pack is the default, with V2 available as a tighter fit.
+MTPLX keeps your existing selection.
 
 [MTPLX 3.1.0 release notes](docs/releases/v3.1.0.md) and [GitHub release v3.1.0](https://github.com/youssofal/MTPLX/releases/tag/v3.1.0) cover simultaneous agents, responsive scheduling, memory recovery, connected Harness reasoning, restored vision packs, in-place Inkling speed pack updates and Qwen 3.5 4B Optimized Speed V2.
 
@@ -196,6 +196,7 @@ The catalog lists MTPLX packs under [Youssofal](https://huggingface.co/Youssofal
 | `Qwen4-35B-A3B-MTPLX-Optimized-Quality` | 96 GB and up (tight fit on 64 GB), peaks at 64.0 GiB (~43 GiB SSD-streamed) | 8-bit dynamic quant with full vision (0.0213 12K KL, 0.009 KL on 40 real coding chats). Closest to BF16. | Lossless DFlash2 (M=4 on M1-M4, Adaptive 4-8 on M5+) |
 | `Qwen4-35B-A3B-MTPLX-{Bare-Speed,Optimized-Speed,Optimized-Quality}-FP16` | 36 / 48 / 64 GB and up on M1 and M2 | Matching FP16 siblings for M1 and M2 Macs, selected automatically. | Lossless DFlash2 (M=4) |
 | `Qwen3.5-4B-MTPLX-Optimized-Speed-V2` | M3 and later, peaks at 5.46 GiB | [Optimized Speed V2](https://huggingface.co/Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2) with full BF16 vision. 4.52 GB download. | Sustained, depth 3 |
+| `Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16` | M1 and M2, 12 GB recommended, estimated usage peaks at 5.46 GiB | [Optimized Speed V2 FP16](https://huggingface.co/Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16) with full FP16 vision. 4.52 GB download. | Turbo, depth 3 |
 | `Qwen3.5-4B-MTPLX-Optimized-Speed` | 8 GB and up, peaks at 2.9 GiB | Original 4-bit pack for smaller memory budgets. | Sustained, depth 3 |
 | `Qwen3.5-4B-MTPLX-Optimized-Quality` | 8 GB and up, peaks at 4.8 GiB | 8-bit. The highest-fidelity 4B. | Sustained, depth 3 |
 | `Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed` | 16 GB and up (8K window on 16 GB), peaks at 11.80 GiB | Prism ML's ternary 27B with vision and MTP, in half the memory of the 4-bit 27B. | MTP, depth 1, reasoning medium |
