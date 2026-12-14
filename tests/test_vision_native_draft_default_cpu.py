@@ -48,6 +48,11 @@ def _scoped_cpu_env(monkeypatch):
     monkeypatch.setenv("MTPLX_THERMALFORGE_FORBID_LIVE", "1")
     monkeypatch.setenv("MTPLX_OVERDRIVE_FORBID_LIVE", "1")
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+    def _forbid_metal_gate():
+        raise AssertionError("CPU draft tests must not invoke Metal gate kernel")
+
+    monkeypatch.setattr(draft_step, "_gate", _forbid_metal_gate)
     try:
         yield mx
     finally:

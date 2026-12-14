@@ -127,8 +127,15 @@ def _gate():
     )
 
 
-def gate(attended, query_and_gate, table):
+def gate(attended, query_and_gate, table, *, on_gpu: bool):
     d, heads = attended.shape[-1], attended.shape[1]
+    if not on_gpu:
+        gate_part = query_and_gate.reshape(1, 1, heads, 2, d)[..., 1, :].reshape(1, 1, heads * d)
+        factor = table[gate_part.view(mx.uint16).astype(mx.uint32)]
+        return (
+            attended.transpose(0, 2, 1, 3).reshape(1, 1, heads * d).astype(mx.float32)
+            * factor.astype(mx.float32)
+        ).astype(attended.dtype)
     (out,) = _gate()(
         inputs=[attended, query_and_gate, table], template=[("T", attended.dtype), ("D", d)],
         grid=(heads * d, 1, 1), threadgroup=(min(heads * d, 256), 1, 1),
@@ -143,9 +150,10 @@ def program(text, hidden, token, keys, values, offset, rotary, *, extent, order,
     mtp = text.mtp
     layer = mtp.layers[0]
     attn = layer.self_attn
+    on_gpu = launch_cuts.on_gpu()
     if prepared_inputs is None:
         embedding = token_embedding.lookup(text.model.embed_tokens, token)
-        join = draft_input_norms.joined if launch_cuts.requested(draft_input_norms.CUT) else draft_input_norms.stock
+        join = draft_input_norms.joined if (on_gpu and launch_cuts.requested(draft_input_norms.CUT)) else draft_input_norms.stock
         joined = join(mtp, embedding, hidden, order)
     else:
         embedding, joined = prepared_inputs
@@ -153,10 +161,10 @@ def program(text, hidden, token, keys, values, offset, rotary, *, extent, order,
     normalized = layer.input_layernorm(x)
     q_gate, key, value = attn.q_proj(normalized), attn.k_proj(normalized), attn.v_proj(normalized)
     rotated = (attention_verify._fused_rotation(attn, q_gate, key, rotary)
-               if launch_cuts.requested(attention_verify.ROTARY) else None)
+               if (on_gpu and launch_cuts.requested(attention_verify.ROTARY)) else None)
     query, key = rotated if rotated is not None else attention_verify.rotate(attn, q_gate, key, rotary)
     value = value.reshape(1, 1, attn.num_key_value_heads, -1).transpose(0, 2, 1, 3)
-    write = history_rows.writer(attn, keys, values, key, value, offset)
+    write = history_rows.writer(attn, keys, values, key, value, offset) if on_gpu else None
     if write is None:
         keys = mx.slice_update(keys, key, offset, axes=(2,))
         values = mx.slice_update(values, value, offset, axes=(2,))
@@ -165,13 +173,13 @@ def program(text, hidden, token, keys, values, offset, rotary, *, extent, order,
     attended = mx.fast.scaled_dot_product_attention(
         query, keys[..., :extent, :], values[..., :extent, :], scale=attn.scale, mask=mx.arange(extent) <= offset
     )
-    projected = attn.o_proj(gate(attended, q_gate, table))
+    projected = attn.o_proj(gate(attended, q_gate, table, on_gpu=on_gpu))
     dense = getattr(layer, "_mtplx_dense_mlp", None)
     if dense is not None:
         residual, normed = dense.post_norm(layer.post_attention_layernorm, x, projected, draft=True)
         pre = dense.output(layer.mlp, residual, normed, draft=True)
     else:
-        if launch_cuts.requested(residual_norm.CUT) and min(1024, int(x.shape[-1]) // 4) <= int(device_threadgroup_cap()):
+        if on_gpu and launch_cuts.requested(residual_norm.CUT) and min(1024, int(x.shape[-1]) // 4) <= int(device_threadgroup_cap()):
             residual, normed = residual_norm.add_rows(layer.post_attention_layernorm, x, projected, draft=True)
         else:
             residual, normed = residual_norm.stock(layer.post_attention_layernorm, x, projected)
