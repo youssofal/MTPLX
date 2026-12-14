@@ -238,3 +238,98 @@ def test_a_request_growing_past_64k_in_the_older_fp16_cell_hands_over_to_the_shi
         assert kv and all(type(entry) is KVCache for entry in kv)
         # Every written row stays: 65,534 + 4 after the handoff, 4 more after the next round.
         assert all(entry.offset == 65534 + 4 * calls for entry in kv)
+
+
+def test_speculative_prewarm_probes_do_not_demote_before_64k_or_capacity_edges(tmp_path, monkeypatch):
+    from mlx_lm.models.cache import KVCache
+
+    from mtplx import graphbank
+    from mtplx.attention_split import configure_split_full_attention
+    from mtplx.mtp_patch import MTPContract
+    from mtplx.runtime import MTPLXRuntime
+    from tests.a3b_tiny_synth import tiny_model_with_draft_head
+    from tests.test_dense_mrope_generation import _Tokenizer
+
+    monkeypatch.setattr(graphbank, "_PREWARM_DONE", False)
+    monkeypatch.setattr(graphbank, "_PREWARM_DONE_TOKEN", None)
+    monkeypatch.setattr(graphbank, "_PREWARMED_BUCKETS", set())
+    monkeypatch.delenv("MTPLX_COMPILED_VERIFY_PREWARM", raising=False)
+    monkeypatch.setenv("MTPLX_CCOPY_BANK_PREWARM", "1")
+    monkeypatch.setenv(launch_cuts.ENV, "a")
+
+    model = tiny_model_with_draft_head(tmp_path, dense=True)
+    model.set_dtype(mx.bfloat16)
+    configure_split_full_attention(model, enabled=False)
+    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract(), dense_verify_default=True)
+    monkeypatch.setattr(lane, "older_fp16_long", lambda heads, kv_heads, dim, dtype, rows: rows >= lane.LONG_ROWS)
+    bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=256)
+    cache = model.make_cache()
+    mx.eval(model(mx.array([[2, 3, 4]], dtype=mx.int32), cache=cache), [entry.state for entry in cache])
+    for entry in cache:
+        if hasattr(entry, "keys"):
+            shape = (*entry.keys.shape[:2], 65792, entry.keys.shape[-1])
+            entry.keys = mx.random.normal(shape, key=mx.random.key(73)).astype(mx.bfloat16)
+            entry.values = mx.random.normal(shape, key=mx.random.key(74)).astype(mx.bfloat16)
+            entry.offset = 65530
+
+    # Direct prewarm probes at 65,530 (m=9, 13 >= 65,536) must skip without promoting or demoting.
+    pre = bank.prewarm_extended_lengths(cache, [9, 13])
+    assert pre["lengths"] == []
+    assert pre["skipped"] == ["m9:older_fp16_long", "m13:older_fp16_long"]
+    assert bank._older_fp16_long is False
+    assert bank.stats.get("older_fp16_long_handoffs", 0) == 0
+    assert bank.stats["promoted"] == 0
+    assert all(type(entry) is KVCache for entry in cache if hasattr(entry, "keys"))
+
+    # Startup prewarm with MTPLX_CCOPY_BANK_PREWARM=1 still keeps the live 65,530+4 call compiled.
+    ids = mx.array([[4, 5, 6, 7]], dtype=mx.int32)
+    mx.eval(bank.forward_ar_capture(ids, cache=cache)[:2])
+    assert bank.stats["compiled_calls"] == 1 and bank.stats["fallback_calls"] == 0
+    assert bank._older_fp16_long is False
+    assert bank.stats["prewarm"]["copy_windows"]["skipped"] == ["m9:older_fp16_long", "m13:older_fp16_long"]
+    assert any(isinstance(entry, graphbank.TensorOffsetKVCache) for entry in cache)
+
+    # Dry-run probes after promotion at 65,534 (including prewarm_ladder at 65,534+4 >= 65,536) keep the cache intact.
+    assert bank.prewarm_extended_lengths(cache, [9, 13])["skipped"] == ["m9:older_fp16_long", "m13:older_fp16_long"]
+    assert bank.prewarm_ladder(cache, ids)["skipped"] == ["older_fp16_long"]
+    assert bank._older_fp16_long is False
+    assert bank.stats.get("older_fp16_long_handoffs", 0) == 0
+    assert all(isinstance(entry, graphbank.TensorOffsetKVCache) for entry in cache if hasattr(entry, "keys"))
+
+    # The real live call at 65,534 + 4 still performs the single handoff to stock containers.
+    mx.eval(bank.forward_ar_capture(ids, cache=cache)[:2])
+    assert bank._older_fp16_long is True
+    assert bank.stats["older_fp16_long_handoffs"] == 1
+    assert bank.stats["fallback_reasons"] == {lane.OLDER_FP16_LONG: 1}
+    kv = [entry for entry in cache if hasattr(entry, "keys")]
+    assert kv and all(type(entry) is KVCache and entry.offset == 65538 for entry in kv)
+
+    # Sibling capacity-edge dry-run probes (unstepped grant + stepped dense leaf) never demote or grow.
+    tight = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=16)
+    tight.dense_capacity_step = 0
+    adapter = graphbank.TensorOffsetKVCache(
+        mx.zeros((1, 1, 8, 4), dtype=mx.bfloat16),
+        mx.zeros((1, 1, 8, 4), dtype=mx.bfloat16),
+        6,
+        step=8,
+    )
+    adapter._granted = True
+    tight_cache = [adapter]
+    assert tight._fallback_reason(mx.zeros((1, 9), dtype=mx.int32), tight_cache, True, consume_post_restore=False, extended_window=True, dry_run=True) == "block_window_capacity"
+    assert tight._fallback_reason(mx.zeros((1, 4), dtype=mx.int32), tight_cache, True, consume_post_restore=False, dry_run=True) == "growth_budget_exhausted"
+    assert tight._growth_demoted is False and tight.stats.get("growth_demotions", 0) == 0
+    assert tight_cache[0] is adapter and int(adapter.keys.shape[2]) == 8
+
+    stepped = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=16)
+    stepped.dense_capacity_step = 16
+    step_adapter = graphbank.TensorOffsetKVCache(
+        mx.zeros((1, 1, 16, 4), dtype=mx.bfloat16),
+        mx.zeros((1, 1, 16, 4), dtype=mx.bfloat16),
+        12,
+        step=16,
+    )
+    step_adapter.capacity_step = 16
+    step_adapter._granted = True
+    step_cache = [step_adapter]
+    assert stepped._fallback_reason(mx.zeros((1, 9), dtype=mx.int32), step_cache, True, consume_post_restore=False, extended_window=True, dry_run=True) == "block_window_capacity"
+    assert int(step_adapter.keys.shape[2]) == 16 and stepped.stats["dense_capacity_steps"] == 0
