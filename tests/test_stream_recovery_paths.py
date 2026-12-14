@@ -209,9 +209,15 @@ def test_final_stats_account_for_every_pass(monkeypatch):
 
 
 def test_single_pass_envelope_has_no_attempt_totals(monkeypatch):
-    _prompts, batch_keys, stats = _run_chain(monkeypatch, [ANSWER])
+    # Close the pre-opened Qwen3 thinking block so the streaming lane truly
+    # finishes in one pass instead of triggering a repair pass whose IndexError
+    # would be swallowed by maybe_repair_reasoning_only_completion.
+    _prompts, batch_keys, stats = _run_chain(monkeypatch, [f"</think>\n\n{ANSWER}"])
 
     assert batch_keys == ["first"]
+    assert stats.get("attempts") == 1
+    assert "retry_path" not in stats
+    assert stats.get("discarded_attempt_wall_s") == 0.0
     assert not any(key.startswith("stream_attempts") for key in stats)
 
 
