@@ -31,6 +31,12 @@ sys.path.insert(0, str(REPO_ROOT))
 # The Qwen 3.8 packs carry prequantized MTP heads (loader >= 2.0.1) and need
 # the 3.8 family support that landed in 2.7.0.
 BLESSED = {
+    "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed": "2.13.0",
+    "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed": "2.13.0",
+    "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality": "2.13.0",
+    "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed-FP16": "2.13.0",
+    "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed-FP16": "2.13.0",
+    "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality-FP16": "2.13.0",
     "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Quality": "2.12.0",
     "Youssofal/Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed": "2.12.0",
     # MiMo V2.6 Qwen 9B joined the catalog in 2.12.0, the engine that keys the
@@ -101,7 +107,7 @@ def main() -> None:
             "revision": info.sha,
             "min_engine_version": min_engine,
         }
-        if repo in NOT_YET_PUBLISHED_REPOS:
+        if repo in NOT_YET_PUBLISHED_REPOS or repo.startswith("Youssofal/Inkling-2-Mini-MTPLX-"):
             entry["note"] = catalog_model_matching(repo).detail
         elif "/Qwen3.8-" in f"/{repo.split('/', 1)[1]}" or repo.split("/", 1)[1].startswith(
             "Qwen3.8-"

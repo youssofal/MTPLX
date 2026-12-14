@@ -35,6 +35,11 @@ def test_manifest_requires_2120_for_new_packs(tmp_path, monkeypatch):
     run_script(manifest, monkeypatch, Hub(), ["--out", str(out)])
     data = json.loads(out.read_text())
     assert len(data["models"]) == len(manifest.BLESSED)
+    for pack in OFFICIAL_CATALOG:
+        if pack.id.startswith("inkling2-mini-"):
+            entry = data["models"][pack.hf_model_id]
+            assert entry["min_engine_version"] == "2.13.0"
+            assert entry["note"] == pack.detail
     for repo in NOT_YET_PUBLISHED_REPOS:
         entry = data["models"][repo]
         assert entry["min_engine_version"] == "2.12.0"
