@@ -517,6 +517,10 @@ def _pin_engine(monkeypatch, *, active_gib: float, cache_gib: float) -> None:
         },
     )
     monkeypatch.setattr(srv, "_record_guard_event", lambda state, payload: None)
+    # Isolate admission tests from leftover native-engine Metal pool bytes
+    # allocated by earlier tests in the same pytest process.
+    monkeypatch.setattr(srv, "_engine_idle_temporaries_bytes", lambda _state: 0)
+    monkeypatch.setattr(srv, "_release_engine_idle_temporaries", lambda _state: 0)
 
 
 PROMPT = list(range(129_050))
@@ -532,6 +536,32 @@ class TestAdmission:
         assert srv._prefill_admission_shed(
             _state(), prompt_ids=PROMPT, session_bank=bank, session_id="pi"
         ) is None
+        assert bank.shrink_calls == []
+
+    def test_a_quiet_desktop_reports_reclaimed_engine_idle_temporaries_untouched_bank(
+        self, monkeypatch
+    ):
+        _pin_engine(monkeypatch, active_gib=78, cache_gib=0)
+        _install(monkeypatch, 40)
+        released: list[int] = []
+        monkeypatch.setattr(srv, "_engine_idle_temporaries_bytes", lambda _state: 4_795_084)
+
+        def _release(_state):
+            released.append(4_795_084)
+            return 4_795_084
+
+        monkeypatch.setattr(srv, "_release_engine_idle_temporaries", _release)
+        bank = _Bank(7 * GIB)
+        receipt = srv._prefill_admission_shed(
+            _state(), prompt_ids=PROMPT, session_bank=bank, session_id="pi"
+        )
+        assert released == [4_795_084]
+        assert receipt is not None
+        assert receipt["action"] == "prefill_admission_idle_temporaries"
+        assert receipt["prompt_tokens"] == len(PROMPT)
+        assert receipt["reclamation_steps"] == ["engine_idle_temporaries"]
+        assert receipt["idle_temporaries_released_bytes"] == 4_795_084
+        assert receipt.get("refused") is not True
         assert bank.shrink_calls == []
 
     def test_an_unreadable_machine_changes_nothing(self, monkeypatch):
@@ -716,6 +746,11 @@ def _run_loop(state, monkeypatch, *, seconds: float):
     import asyncio
 
     monkeypatch.setattr(srv, "_memory_pressure_level", lambda: 1)
+    monkeypatch.setattr(
+        srv,
+        "_mlx_memory_stats_live",
+        lambda: {"ok": True, "active_memory_bytes": 0, "cache_memory_bytes": 0},
+    )
 
     async def run():
         task = asyncio.ensure_future(srv._memory_pressure_loop(state, interval_s=3600))

@@ -44166,40 +44166,61 @@ class _StreamRows:
     """
 
     _DEFAULT_MAX_FINALIZED = 4096
+    # Ordered stream-recovery passes that re-enter generation under the same
+    # request_id with server_attempts reset to 1 (see _run_stream_recovery_chain).
+    _RECOVERY_STAGE_KEYS = (
+        "inspection_empty_retry_attempted",
+        "tool_fed_empty_retry_attempted",
+        "reasoning_completion_repair_attempted",
+        "read_only_force_answer_retry_attempted",
+    )
 
     def __init__(self, *, max_finalized: int = _DEFAULT_MAX_FINALIZED) -> None:
         self._lock = threading.Lock()
         self._rows: dict[str, tuple[dict[str, Any], str | None] | None] = {}
         self._max_finalized = max(1, int(max_finalized))
-        self._finalized: OrderedDict[str, tuple[int, bool]] = OrderedDict()
+        self._finalized: OrderedDict[str, tuple[int, int, bool]] = OrderedDict()
 
-    @staticmethod
-    def _row_meta(row: Mapping[str, Any]) -> tuple[int, bool]:
+    @classmethod
+    def _row_meta(cls, row: Mapping[str, Any]) -> tuple[int, int, bool]:
+        stage = 0
+        for idx, key in enumerate(cls._RECOVERY_STAGE_KEYS, start=1):
+            if row.get(key):
+                stage = idx
         raw_attempt = row.get("server_attempts")
         try:
             attempt = int(raw_attempt) if raw_attempt is not None else 0
         except (TypeError, ValueError):
             attempt = 0
         is_abort = bool(row.get("stream_error") or row.get("request_cancelled"))
-        return max(0, attempt), is_abort
+        return stage, max(0, attempt), is_abort
 
     @staticmethod
     def _is_separate_retry(
+        prev_stage: int,
         prev_attempt: int,
         prev_abort: bool,
+        new_stage: int,
         new_attempt: int,
         new_abort: bool,
     ) -> bool:
-        return (not prev_abort) and (not new_abort) and prev_attempt > 0 and new_attempt > prev_attempt
+        if prev_abort or new_abort or prev_attempt <= 0 or new_attempt <= 0:
+            return False
+        return (new_stage, new_attempt) > (prev_stage, prev_attempt)
 
     def _mark_finalized_locked(
         self,
         key: str,
         *,
+        stage: int = 0,
         attempt: int = 0,
         is_abort: bool = True,
     ) -> None:
-        self._finalized[key] = (max(0, int(attempt)), bool(is_abort))
+        self._finalized[key] = (
+            max(0, int(stage)),
+            max(0, int(attempt)),
+            bool(is_abort),
+        )
         self._finalized.move_to_end(key)
         while len(self._finalized) > self._max_finalized:
             self._finalized.popitem(last=False)
@@ -44236,15 +44257,19 @@ class _StreamRows:
         key = str(request_id)
         if not key:
             return False
-        new_attempt, new_abort = self._row_meta(row)
+        new_stage, new_attempt, new_abort = self._row_meta(row)
         with self._lock:
             prev = self._finalized.get(key)
             if prev is not None:
-                return not self._is_separate_retry(prev[0], prev[1], new_attempt, new_abort)
+                return not self._is_separate_retry(
+                    prev[0], prev[1], prev[2], new_stage, new_attempt, new_abort
+                )
             existing = self._rows.get(key)
             if existing is not None:
-                prev_attempt, prev_abort = self._row_meta(existing[0])
-                return not self._is_separate_retry(prev_attempt, prev_abort, new_attempt, new_abort)
+                prev_stage, prev_attempt, prev_abort = self._row_meta(existing[0])
+                return not self._is_separate_retry(
+                    prev_stage, prev_attempt, prev_abort, new_stage, new_attempt, new_abort
+                )
             return False
 
     def mark_finalized(self, request_id: Any) -> None:
@@ -44263,8 +44288,9 @@ class _StreamRows:
 
         Returns ``(held, superseded, dropped)``. Overlapping error/cancel and
         worker completion rows for the same attempt never emit two rows; only a
-        genuinely newer non-abort retry attempt (``server_attempts`` strictly
-        greater than the prior non-abort attempt) may emit a separate row.
+        genuinely newer non-abort retry attempt (higher recovery stage or
+        ``server_attempts`` strictly greater than the prior non-abort attempt)
+        may emit a separate row.
         """
         request_id = row.get("request_id")
         if request_id is None:
@@ -44272,12 +44298,16 @@ class _StreamRows:
         key = str(request_id)
         if not key:
             return False, None, False
-        new_attempt, new_abort = self._row_meta(row)
+        new_stage, new_attempt, new_abort = self._row_meta(row)
         with self._lock:
             prev = self._finalized.get(key)
             if prev is not None:
-                if self._is_separate_retry(prev[0], prev[1], new_attempt, new_abort):
-                    self._mark_finalized_locked(key, attempt=new_attempt, is_abort=new_abort)
+                if self._is_separate_retry(
+                    prev[0], prev[1], prev[2], new_stage, new_attempt, new_abort
+                ):
+                    self._mark_finalized_locked(
+                        key, stage=new_stage, attempt=new_attempt, is_abort=new_abort
+                    )
                     return False, None, False
                 return False, None, True
             if key in self._rows:
@@ -44285,12 +44315,16 @@ class _StreamRows:
                 if existing is None:
                     self._rows[key] = (row, path)
                     return True, None, False
-                prev_attempt, prev_abort = self._row_meta(existing[0])
-                if self._is_separate_retry(prev_attempt, prev_abort, new_attempt, new_abort):
+                prev_stage, prev_attempt, prev_abort = self._row_meta(existing[0])
+                if self._is_separate_retry(
+                    prev_stage, prev_attempt, prev_abort, new_stage, new_attempt, new_abort
+                ):
                     self._rows[key] = (row, path)
                     return True, existing, False
                 return False, None, True
-            self._mark_finalized_locked(key, attempt=new_attempt, is_abort=new_abort)
+            self._mark_finalized_locked(
+                key, stage=new_stage, attempt=new_attempt, is_abort=new_abort
+            )
             return False, None, False
 
     def _hold_if_active(
@@ -44317,8 +44351,10 @@ class _StreamRows:
         with self._lock:
             held = self._rows.pop(key, None)
             if held is not None:
-                attempt, is_abort = self._row_meta(held[0])
-                self._mark_finalized_locked(key, attempt=attempt, is_abort=is_abort)
+                stage, attempt, is_abort = self._row_meta(held[0])
+                self._mark_finalized_locked(
+                    key, stage=stage, attempt=attempt, is_abort=is_abort
+                )
             return held
 
 

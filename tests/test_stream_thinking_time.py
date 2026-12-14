@@ -189,7 +189,8 @@ def test_a_held_row_is_written_once_whatever_order_things_end_in(tmp_path):
     # A stream's row waits; a second attempt's row supersedes the first,
     # which its recorder writes at once.
     rows.open("s1")
-    first, second = {"request_id": "s1", "attempt": 1}, {"request_id": "s1", "attempt": 2}
+    first = {"request_id": "s1", "server_attempts": 1}
+    second = {"request_id": "s1", "server_attempts": 2}
     assert rows.hold(first, str(log)) == (True, None)
     held, superseded = rows.hold(second, str(log))
     assert held and superseded == (first, str(log))
@@ -199,3 +200,60 @@ def test_a_held_row_is_written_once_whatever_order_things_end_in(tmp_path):
     rows.open("s2")
     assert rows.release("s2") is None
     assert rows.hold({"request_id": "s2"}, str(log)) == (False, None)
+
+
+def test_held_row_deduplicates_overlaps_and_keeps_recovery_passes(tmp_path):
+    rows = openai._StreamRows()
+    log = str(tmp_path / "log.jsonl")
+    # Recovery passes re-enter generation with server_attempts=1 under the same
+    # request_id; each later stage supersedes the previous held row while
+    # same-stage duplicates and overlapping aborts are dropped.
+    rows.open("r1")
+    pass1 = {"request_id": "r1", "server_attempts": 1}
+    dup1 = {"request_id": "r1", "server_attempts": 1}
+    abort = {"request_id": "r1", "stream_error": True}
+    pass2 = {
+        "request_id": "r1",
+        "server_attempts": 1,
+        "tool_fed_empty_retry_attempted": True,
+    }
+    pass3 = {
+        "request_id": "r1",
+        "server_attempts": 1,
+        "reasoning_completion_repair_attempted": True,
+    }
+    assert rows.claim_terminal(pass1, log) == (True, None, False)
+    assert rows.would_drop(dup1) is True
+    assert rows.claim_terminal(dup1, log) == (False, None, True)
+    assert rows.claim_terminal(abort, log) == (False, None, True)
+    assert rows.would_drop(pass2) is False
+    assert rows.claim_terminal(pass2, log) == (True, (pass1, log), False)
+    assert rows.claim_terminal(pass3, log) == (True, (pass2, log), False)
+    assert rows.release("r1") == (pass3, log)
+    assert rows.release("r1") is None
+    # After release, late duplicate or abort is dropped.
+    assert rows.claim_terminal(pass3, log) == (False, None, True)
+    assert rows.claim_terminal(abort, log) == (False, None, True)
+    # Abort-first ordering: a later recovery pass cannot emit after an abort.
+    rows.open("r2")
+    abort2 = {"request_id": "r2", "request_cancelled": True}
+    late_recovery = {
+        "request_id": "r2",
+        "server_attempts": 1,
+        "tool_fed_empty_retry_attempted": True,
+    }
+    assert rows.claim_terminal(abort2, log) == (True, None, False)
+    assert rows.would_drop(late_recovery) is True
+    assert rows.claim_terminal(late_recovery, log) == (False, None, True)
+    assert rows.release("r2") == (abort2, log)
+    # Non-stream / already-released ordering: recovery pass still records once
+    # and its duplicate is dropped.
+    ns1 = {"request_id": "ns1", "server_attempts": 1}
+    ns2 = {
+        "request_id": "ns1",
+        "server_attempts": 1,
+        "reasoning_completion_repair_attempted": True,
+    }
+    assert rows.claim_terminal(ns1, log) == (False, None, False)
+    assert rows.claim_terminal(ns2, log) == (False, None, False)
+    assert rows.claim_terminal(ns2, log) == (False, None, True)
