@@ -366,6 +366,9 @@ if [[ -f "$THERMALFORGE_SOURCE" ]]; then
     "$THERMALFORGE_SOURCE" \
     "$BUNDLE_DIR/Contents/Resources/ThermalForge/thermalforge"
   /bin/chmod 755 "$BUNDLE_DIR/Contents/Resources/ThermalForge/thermalforge"
+  if [[ "$PUBLIC_RELEASE" == "1" ]]; then
+    "$ROOT/script/strip_build_rpaths.sh" "$BUNDLE_DIR/Contents/Resources/ThermalForge/thermalforge"
+  fi
 elif [[ "$REQUIRE_THERMALFORGE_RESOURCE" == "1" ]]; then
   echo "error: ThermalForge resource missing at $THERMALFORGE_SOURCE" >&2
   echo "set MTPLX_THERMALFORGE_BINARY or run mtplx max --install before building the release app" >&2
