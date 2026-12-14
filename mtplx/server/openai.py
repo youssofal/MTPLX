@@ -38838,6 +38838,7 @@ def _active_v3_routes_for_state(
             pass
 
     cfg = _loaded_model_config_for_state(state)
+    include_process_sites = True
     if isinstance(cfg, Mapping):
         try:
             from mtplx.backends import fences
@@ -38851,6 +38852,9 @@ def _active_v3_routes_for_state(
             if plan is not None:
                 for kernel_name in plan.served_kernels:
                     _add(kernel_name)
+            elif cfg.get("model_type"):
+                # Replay sites can outlive the model that registered them.
+                include_process_sites = False
         except Exception:
             pass
 
@@ -38873,7 +38877,7 @@ def _active_v3_routes_for_state(
         if bool(getattr(runtime, "dense_verify_default", False)):
             _add("dense_verify")
 
-    if isinstance(native_health, Mapping):
+    if include_process_sites and isinstance(native_health, Mapping):
         sites = native_health.get("sites")
         if isinstance(sites, Mapping):
             for site_name in sorted(sites.keys()):

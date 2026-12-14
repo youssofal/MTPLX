@@ -916,6 +916,9 @@ def test_loud_engine_off_and_shadow_gate_v3_badge_on_health_and_cli(
     health_unsupported = unsupported_client.get("/health").json()
     assert health_unsupported["active_v3_routes"] == []
     assert health_unsupported["native_engine"]["serves"] == []
+    assert srv._active_v3_routes_for_state(
+        unsupported, native_health={"sites": {"qwen4.batch.round": {"calls": 1}}}
+    ) == []
 
     resp_on = client.post(
         "/v1/chat/completions",
