@@ -13,6 +13,7 @@ import numpy as np
 
 from mtplx.attention_context import attention_phase
 from mtplx.context_copy import JoinedTokens
+from mtplx.decode_timing import decode_rate
 from mtplx.engine import runtime as _native_engine
 from mtplx.generation import (
     ClientControlledDraw,
@@ -2051,7 +2052,7 @@ def _stream_body(
         elapsed_s=elapsed,
         tok_s=len(tokens) / max(elapsed, 1e-9),
         decode_elapsed_s=decode_s,
-        decode_tok_s=len(tokens) / max(decode_s, 1e-9),
+        decode_tok_s=decode_rate(len(tokens), decode_s, initial_tokens=0) or 0.0,
         end_to_end_tok_s=len(tokens) / max(elapsed, 1e-9),
         runtime_mtp_enabled=True,
         draft_head_installed=True,

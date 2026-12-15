@@ -103,14 +103,14 @@ def member_steps(lane, request):
     config = _repetition_stop_config(True) if request.repetition_stop else None
     long_cycle = _long_cycle_stop(config) if config else None
 
-    def emit(token):
+    def emit(token: int) -> None:
         nonlocal stop
         if request.cancelled():
             stop = "cancelled"
             return
         tokens.append(token)
         counts[token] += 1
-        if request.on_token:
+        if request.on_tokens is None and request.on_token:
             request.on_token(token)
         if request.cancelled():
             stop = "cancelled"
@@ -119,10 +119,18 @@ def member_steps(lane, request):
         elif len(tokens) >= request.max_tokens:
             stop = "length"
 
+    def publish_cycle(start: int) -> None:
+        nonlocal stop
+        if request.on_tokens is not None and len(tokens) > start:
+            request.on_tokens(tokens[start:])
+            if request.cancelled():
+                stop = "cancelled"
+
     while stop is None:
         if request.cancelled():
             stop = "cancelled"
             break
+        cycle_start = len(tokens)
         primary = pending
         if primary is None:
             primary, _ = _sample_from_logits(logits[0], request.sampler, rng, token_counts=counts)
@@ -133,6 +141,7 @@ def member_steps(lane, request):
             # The target already chose this terminal token. Final-state publication advances it once.
             if fresh_primary:
                 emit(primary)
+                publish_cycle(cycle_start)
             break
         round_depth = min(depth, remaining)
         draft_hidden, token = hidden, primary
@@ -214,6 +223,7 @@ def member_steps(lane, request):
             else:
                 pending, _ = _sample_from_logits(verify_logits[0, round_depth], request.sampler, rng, token_counts=counts)
             emit(pending)
+        publish_cycle(cycle_start)
         accepted_total += accepted
         keep = 1 + accepted
         _advance(cache, keep, rewind=accepted != round_depth)

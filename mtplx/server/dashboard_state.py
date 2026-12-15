@@ -302,7 +302,7 @@ class RollingMetrics:
         """Record a completed request's decode TPS. Returns True iff this
         sample set a new sticky-all-time max."""
 
-        if tok_s is None or tok_s <= 0:
+        if tok_s is None or not math.isfinite(tok_s) or tok_s <= 0:
             return False
         is_new_max = False
         now = time.time()
@@ -333,7 +333,7 @@ class RollingMetrics:
         firing "new speed record" toasts from a transient early burst.
         """
 
-        if tok_s is None or tok_s <= 0:
+        if tok_s is None or not math.isfinite(tok_s) or tok_s <= 0:
             return False
         now = time.time()
         with self._lock:

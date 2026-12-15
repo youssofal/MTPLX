@@ -468,6 +468,21 @@ def test_generate_batch_sampled_ragged_and_early_stop(tmp_path):
     assert all(0 <= t < 64 for r in results for t in r.tokens)
 
 
+def test_single_token_batch_has_no_decode_rate(tmp_path: Path) -> None:
+    rt = _tiny_runtime(tmp_path, sliding_window_size=6, width=4, seed=43)
+    requests = [
+        InklingBatchRequest(
+            request_id=f"one-{i}", prompt_ids=(1, 2, 3), max_tokens=1,
+            sampler=SamplerConfig(temperature=0.0), stop_token_ids=frozenset(),
+        )
+        for i in range(2)
+    ]
+    for result in generate_batch(rt, requests):
+        assert len(result.tokens) == 1
+        assert result.stats.decode_tok_s == 0.0
+        assert result.stats.end_to_end_tok_s > 0.0
+
+
 def test_generate_batch_ar_fallback_when_drafter_none(tmp_path):
     """Batched decode also works cleanly when `rt.drafter is None` (`--no-mtp`)."""
     rt = _tiny_runtime(tmp_path, sliding_window_size=6, width=4, seed=43)

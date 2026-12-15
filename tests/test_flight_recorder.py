@@ -49,7 +49,8 @@ def test_lifecycle_events_and_sampling(tmp_path):
         "chatcmpl-t1",
         {"tokens_done": 90, "tokens_total": 100, "cached_tokens": 60, "elapsed_s": 0.4},
     )
-    recorder.on_tokens("chatcmpl-t1", 4, t0)  # immediate first sample
+    recorder.on_tokens("chatcmpl-t1", 1, t0)  # immediate first sample
+    recorder.on_tokens("chatcmpl-t1", 3, t0)  # same producer timestamp
     recorder.on_tokens("chatcmpl-t1", 4, t0 + 0.5)  # inside interval: no sample
     recorder.on_tokens("chatcmpl-t1", 4, t0 + 1.4)  # second sample
     sink = recorder.live_depth_sink("chatcmpl-t1")
@@ -79,7 +80,9 @@ def test_lifecycle_events_and_sampling(tmp_path):
     begin, prefill, s1, _s2, s3, end = events
     assert begin["session_id"] == "ses_a" and begin["prompt_tokens"] == 100
     assert prefill["cached_tokens"] == 60
-    assert s1["gen"] == 4 and "acc" not in s1
+    assert s1["gen"] == 1 and "acc" not in s1
+    # The first four tokens set the baseline. Eight more arrived in 1.4 s.
+    assert _s2["tps"] == _s2["tps_avg"] == 5.71
     assert s3["acc"] == [3, 2, 1] and s3["ctx"] == 100 + 16
     assert end["cancelled"] is True and end["gen"] == 16
     # Cancelled request persists its generated text (the class the client

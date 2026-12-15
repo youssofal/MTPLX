@@ -226,6 +226,8 @@ class A3BMTPBatchRequest:
     prepare_prompt: Callable[..., Any] | None = None
     capture_final_state: bool = False
     vision_splice: Any = None
+    # Prefer one callback per verification cycle when the consumer supports it.
+    on_tokens: Callable[[list[int]], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -3328,12 +3330,13 @@ def generate_a3b_mtp_batch(
                 finish[row] = "cancelled"
                 pending[row] = None
                 continue
+            cycle_start = len(tokens[row])
             for token in cycle_tokens[row]:
                 if request.cancelled():
                     finish[row] = "cancelled"
                     break
                 tokens[row].append(int(token))
-                if request.on_token is not None:
+                if request.on_tokens is None and request.on_token is not None:
                     request.on_token(int(token))
                 if request.cancelled():
                     finish[row] = "cancelled"
@@ -3344,6 +3347,10 @@ def generate_a3b_mtp_batch(
                 if len(tokens[row]) >= int(request.max_tokens):
                     finish[row] = "length"
                     break
+            if request.on_tokens is not None and len(tokens[row]) > cycle_start:
+                request.on_tokens(tokens[row][cycle_start:])
+                if request.cancelled():
+                    finish[row] = "cancelled"
             # Once per cycle, not per token: an MTP cycle commits 1-3 tokens,
             # so the fire point may sit up to 2 tokens past the serial one —
             # the trim is a suffix delete, so the surviving text is identical.
