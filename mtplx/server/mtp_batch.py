@@ -28,6 +28,7 @@ from mtplx.a3b_mtp_batch import (
     A3BMTPBatchResult,
     generate_a3b_mtp_batch,
 )
+from mtplx.decode_timing import decode_rate
 from mtplx.sampling import SamplerConfig
 
 
@@ -130,19 +131,22 @@ class MTPBatchJob:
         return self.cancel_event.is_set()
 
     def emit_token(self, token: int) -> None:
-        if self.cancel_requested():
+        self.emit_tokens([int(token)])
+
+    def emit_tokens(self, tokens: list[int]) -> None:
+        if not tokens or self.cancel_requested():
             return
-        value = int(token)
-        self.tokens.append(value)
-        if value not in self.stop_token_ids and self.token_callback is not None:
+        self.tokens.extend(tokens)
+        self.token_times.extend([time.perf_counter()] * len(tokens))
+        visible = [token for token in tokens if token not in self.stop_token_ids]
+        if visible and self.token_callback is not None:
             try:
-                self.token_callback([value])
+                self.token_callback(visible)
             except Exception as exc:
                 self.callback_error = exc
                 self.cancel_event.set()
                 if not self.future.done():
                     self.future.set_exception(exc)
-        self.token_times.append(time.perf_counter())
 
     def emit_prefill(self, payload: dict[str, Any]) -> None:
         if self.prefill_callback is None:
@@ -501,6 +505,7 @@ class MTPBatchGenerationService:
             stop_token_ids=frozenset(job.stop_token_ids),
             omit_speculative_bonus=job.omit_speculative_bonus,
             on_token=job.emit_token,
+            on_tokens=job.emit_tokens,
             on_decode_start=job.mark_decode_started,
             on_terminal=(
                 lambda finish_reason, _cycles, job=job: self._close_terminal_job(
@@ -988,9 +993,7 @@ class MTPBatchGenerationService:
         prefill_elapsed_s = max(0.0, decode_started_s - cohort_started_s)
         generation_elapsed_s = max(0.0, completed_s - cohort_started_s)
         completion_tokens = len(job.tokens)
-        decode_tok_s = (
-            completion_tokens / decode_elapsed_s if decode_elapsed_s > 0 else 0.0
-        )
+        decode_tok_s = decode_rate(completion_tokens, decode_elapsed_s, initial_tokens=0) or 0.0
         end_to_end_tok_s = (
             completion_tokens / request_elapsed_s if request_elapsed_s > 0 else 0.0
         )

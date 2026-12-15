@@ -505,6 +505,21 @@ def test_attach_chat_session_streams_and_keeps_history():
     assert requests[1]["body"]["messages"][2] == {"role": "user", "content": "again"}
 
 
+def test_attach_chat_hides_unavailable_decode_rate(capsys: pytest.CaptureFixture[str]) -> None:
+    from mtplx.ui.chat_printer import ChatPrinter
+
+    printer = ChatPrinter()
+    stats = {"completion_tokens": 1, "decode_tok_s": None, "tok_s": 0.0, "ttft_s": 0.459}
+    printer.print_stats(**daemon_client._stats_line_fields(stats))
+    line = capsys.readouterr().out
+    assert "459ms" in line
+    assert "tok/s" not in line
+
+
+def test_attach_chat_keeps_legacy_rate_when_decode_field_is_absent() -> None:
+    assert daemon_client._stats_line_fields({"tok_s": 42.0})["tok_s"] == 42.0
+
+
 def test_run_attach_chat_one_shot_prompt():
     with _stub_daemon({"model": "mtplx-test-model", "pid": 1}) as server:
         daemon = fetch_daemon_health("127.0.0.1", server.server_address[1])

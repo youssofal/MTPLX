@@ -42,6 +42,7 @@ from ..attention_context import (
 )
 from ..cache_state import snapshot_untrimmable_cache_lazy
 from ..compile_state import compiled_step_body
+from ..decode_timing import decode_rate
 from ..engine import runtime as _engine_runtime
 from ..engine import sites as _engine_sites
 from ..engine import sites_qwen4 as _sites_qwen4
@@ -10345,12 +10346,8 @@ def generate_block_draft(
         resolved_depth_candidates = [4, 8]
     else:
         resolved_depth_candidates = [int(spec.block_size)]
-    decode_tokens = max(0, generated - 1)
-    tps = (
-        float(decode_tokens) / decode_s
-        if decode_s > 0 and decode_tokens > 0
-        else (float(generated) / total_s if total_s > 0 else 0.0)
-    )
+    # The first token came from the last prefill logits, before decode_started.
+    tps = decode_rate(generated, decode_s, initial_tokens=1) or 0.0
 
     smode_receipt = (
         smode_session.receipt()

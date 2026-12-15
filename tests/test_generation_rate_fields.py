@@ -10,6 +10,14 @@ was being charged into decode_elapsed_s. `non_decode_extra_s` carries it.
 from mtplx.generation import _generation_rate_fields
 
 
+def test_a_single_token_keeps_end_to_end_speed_only() -> None:
+    fields = _generation_rate_fields(
+        generated_tokens=1, elapsed_s=0.5, prompt_eval_time_s=0.499
+    )
+    assert fields["tok_s"] == fields["decode_tok_s"] == 0.0
+    assert fields["end_to_end_tok_s"] == 2.0
+
+
 def test_restore_overhead_excluded_from_decode():
     # Turn-4 replay: 18.48 s wall, 0.43 s measured prefill+restore,
     # 10.7 s unattributed restore machinery, 384 tokens.

@@ -904,6 +904,10 @@ def test_block_draft_stats_expose_honest_stage_counters_and_warn(
         )
     assert out is not None
     st = out.stats
+    # The prefill produced the first of the two tokens before the 20 ms decode.
+    assert st.generated_tokens == 2
+    assert st.tok_s == st.decode_tok_s == 50.0
+    assert st.end_to_end_tok_s == pytest.approx(2 / 0.03)
     assert st.draft_native_rounds == 2
     assert st.draft_total_rounds == 4
     assert st.draft_native_pct == 50.0

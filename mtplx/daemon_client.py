@@ -1429,7 +1429,7 @@ def _stats_line_fields(stats: Mapping[str, Any]) -> dict[str, Any]:
 
     depth = stats.get("mtp_depth")
     return {
-        "tok_s": _float("decode_tok_s") or _float("tok_s"),
+        "tok_s": _float("decode_tok_s" if "decode_tok_s" in stats else "tok_s"),
         "accept_rate": _float("accept_rate"),
         "depth": int(depth) if isinstance(depth, int) else None,
         "time_to_first_token_s": _float("ttft_s"),

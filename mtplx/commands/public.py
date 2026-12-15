@@ -45,6 +45,7 @@ from mtplx.benchmarks.validators.basic import (
     validate_python_syntax,
 )
 from mtplx.constants import DEFAULT_RUNTIME_MODEL_DIR
+from mtplx.decode_timing import decode_timing, finite_number, token_span_rate
 from mtplx.default_models import (
     DefaultModelUnavailable,
     is_verified_default_model_ref,
@@ -15324,44 +15325,6 @@ def _quickstart_resolve_model(
     }
 
 
-def _quickstart_number(value: Any) -> float | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    return None
-
-
-def _quickstart_decode_timing(
-    stats: dict[str, Any],
-) -> tuple[float | None, float | None]:
-    generated_tokens = int(stats.get("generated_tokens") or 0)
-    elapsed_s = _quickstart_number(stats.get("elapsed_s")) or 0.0
-    prompt_eval_time_s = _quickstart_number(stats.get("prompt_eval_time_s"))
-    if prompt_eval_time_s is None:
-        target_forward_time_s = (
-            _quickstart_number(stats.get("target_forward_time_s")) or 0.0
-        )
-        verify_time_s = _quickstart_number(stats.get("verify_time_s")) or 0.0
-        repair_time_s = _quickstart_number(stats.get("repair_time_s")) or 0.0
-        prompt_eval_time_s = max(
-            0.0, target_forward_time_s - verify_time_s - repair_time_s
-        )
-    decode_elapsed_s = max(0.0, elapsed_s - prompt_eval_time_s)
-    if generated_tokens <= 0 or decode_elapsed_s <= 0.0:
-        return None, decode_elapsed_s
-    return generated_tokens / decode_elapsed_s, decode_elapsed_s
-
-
-def _quickstart_token_window_rate(token_times: list[float]) -> float | None:
-    if len(token_times) < 2:
-        return None
-    elapsed_s = float(token_times[-1]) - float(token_times[0])
-    if elapsed_s <= 0.0:
-        return None
-    return (len(token_times) - 1) / elapsed_s
-
-
 class _QuickstartIncrementalTokenDecoder:
     def __init__(self, tokenizer: Any) -> None:
         self._tokenizer = tokenizer
@@ -15506,37 +15469,39 @@ class _QuickstartTerminalStreamer:
 def _quickstart_stats_line(payload: dict[str, Any]) -> str:
     stats = payload.get("stats") or {}
     generated_tokens = int(stats.get("generated_tokens") or 0)
-    stream_tok_s = _quickstart_number(stats.get("stream_tok_s"))
-    total_tok_s = _quickstart_number(stats.get("end_to_end_tok_s", stats.get("tok_s")))
-    decode_tok_s = _quickstart_number(stats.get("decode_tok_s"))
-    decode_elapsed_s = _quickstart_number(stats.get("decode_elapsed_s"))
-    if decode_tok_s is None:
-        decode_tok_s, decode_elapsed_s = _quickstart_decode_timing(stats)
+    stream_tok_s = finite_number(stats.get("stream_tok_s"))
+    total_tok_s = finite_number(stats.get("end_to_end_tok_s", stats.get("tok_s")))
+    if "decode_tok_s" in stats:
+        decode_tok_s = finite_number(stats["decode_tok_s"])
+        decode_elapsed_s = finite_number(stats.get("decode_elapsed_s"))
+    else:
+        # Legacy payloads have no normalized decode fields.
+        decode_tok_s, decode_elapsed_s = decode_timing(
+            stats, initial_tokens=stats.get("decode_initial_tokens", 0)
+        )
     verify_ms = stats.get("verify_ms_per_call")
     verify_text = (
         f"{verify_ms:.1f} ms/verify"
         if isinstance(verify_ms, (int, float))
         else "verify n/a"
     )
-    if decode_tok_s is not None:
+    elapsed_text = f"{generated_tokens} tokens"
+    if decode_tok_s is not None and decode_tok_s > 0:
+        if decode_elapsed_s is not None and decode_elapsed_s > 0:
+            elapsed_text += f" in {decode_elapsed_s:.2f}s decode"
         speed_text = f"{decode_tok_s:.2f} tok/s"
         if stream_tok_s is not None and abs(decode_tok_s - stream_tok_s) >= 0.1:
             speed_text = f"{speed_text} | live_window={stream_tok_s:.2f}"
         if total_tok_s is not None and abs(decode_tok_s - total_tok_s) >= 0.1:
             speed_text = f"{speed_text} | total={total_tok_s:.2f}"
     elif stream_tok_s is not None:
-        speed_text = f"{stream_tok_s:.2f} tok/s"
+        speed_text = f"{stream_tok_s:.2f} live window tok/s"
         if total_tok_s is not None and abs(stream_tok_s - total_tok_s) >= 0.1:
             speed_text = f"{speed_text} | total={total_tok_s:.2f}"
     elif total_tok_s is not None:
         speed_text = f"{total_tok_s:.2f} total tok/s"
     else:
         speed_text = "TPS n/a"
-    elapsed_text = (
-        f"{generated_tokens} tokens in {decode_elapsed_s:.2f}s decode"
-        if decode_elapsed_s is not None and decode_elapsed_s > 0.0
-        else f"{generated_tokens} tokens"
-    )
     detail_parts = []
     generation_mode = str(stats.get("generation_mode") or "").lower()
     if generation_mode in GENERATION_MODES:
@@ -15554,7 +15519,7 @@ def _quickstart_stats_line(payload: dict[str, Any]) -> str:
     corrections = stats.get("correction_tokens")
     if isinstance(corrections, int) and corrections:
         detail_parts.append(f"corr={corrections}")
-    ttft_s = _quickstart_number(stats.get("ttft_s"))
+    ttft_s = finite_number(stats.get("ttft_s"))
     if ttft_s is not None:
         detail_parts.append(f"ttft={ttft_s:.2f}s")
     return (
@@ -15726,9 +15691,6 @@ def _quickstart_generate(
             if generation_mode == GENERATION_MODE_AR
             else dict(getattr(out.stats, "long_context_mtp_depth_policy", {}) or {})
         ),
-        "tok_s": getattr(out.stats, "decode_tok_s", out.stats.tok_s),
-        "decode_tok_s": getattr(out.stats, "decode_tok_s", out.stats.tok_s),
-        "decode_elapsed_s": getattr(out.stats, "decode_elapsed_s", None),
         "end_to_end_tok_s": getattr(out.stats, "end_to_end_tok_s", out.stats.tok_s),
         "elapsed_s": out.stats.elapsed_s,
         "prompt_eval_time_s": out.stats.prompt_eval_time_s,
@@ -15755,7 +15717,7 @@ def _quickstart_generate(
         ),
         "correction_tokens": out.stats.correction_tokens,
         "bonus_tokens": out.stats.bonus_tokens,
-        "stream_tok_s": _quickstart_token_window_rate(token_times),
+        "stream_tok_s": token_span_rate(token_times),
         "ttft_s": (token_times[0] - request_started_s) if token_times else None,
         "verify_ms_per_call": (
             None
@@ -15765,9 +15727,10 @@ def _quickstart_generate(
             else None
         ),
     }
-    decode_tok_s, decode_elapsed_s = _quickstart_decode_timing(stats)
-    stats["decode_tok_s"] = decode_tok_s
-    stats["decode_elapsed_s"] = decode_elapsed_s
+    stats["decode_tok_s"], stats["decode_elapsed_s"] = decode_timing(
+        vars(out.stats), initial_tokens=getattr(out.stats, "decode_initial_tokens", 0)
+    )
+    stats["tok_s"] = stats["decode_tok_s"] or 0.0
     return {
         "text": out.text,
         "model": _compact_model_summary(inspection),
