@@ -1195,6 +1195,20 @@ def _artifact_runtime_metadata(inspection: dict[str, Any]) -> dict[str, Any]:
         return {}
 
 
+def _pack_declares_depth_default(inspection: dict[str, Any]) -> bool:
+    """True when the pack states a depth default (not just a ``mtp_depth_max``)."""
+    contract = _model_runtime_contract(inspection)
+    sources = (
+        contract if isinstance(contract, dict) else {},
+        _artifact_runtime_metadata(inspection),
+    )
+    return any(
+        source.get(key) is not None
+        for source in sources
+        for key in ("mtp_depth_default", "recommended_mtp_depth")
+    )
+
+
 def _model_contract_depth(
     inspection: dict[str, Any],
     *,
@@ -1850,6 +1864,7 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
         "depth" not in cli_flags
         and draft_semantics.request_field == "depth"
         and getattr(args, "depth", None) in (None, 3)
+        and not _pack_declares_depth_default(inspection)
     ):
         args.depth = draft_semantics.default
     # Injected-default provenance (same contract as
