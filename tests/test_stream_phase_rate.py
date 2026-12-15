@@ -60,7 +60,8 @@ def test_slow_reasoning_then_fast_answer_reports_the_answer_rate():
         phase_meter=meter,
     )
     # Cumulative stays the receipt figure; the gauge gets the answer's rate.
-    assert payload["decode_tok_s"] == pytest.approx(701 / 30.0)
+    assert payload["completion_tokens"] == 701
+    assert payload["decode_tok_s"] == pytest.approx(700 / 30.0)
     assert payload["decode_phase"] == DECODE_PHASE_ANSWER
     assert payload["phase_tok_s"] == pytest.approx(50.0)
     # The answer's rate shows within a second, not after the whole answer.
@@ -91,6 +92,8 @@ def test_phase_start_never_spikes_or_divides_by_zero():
 
 
 def test_no_rate_before_a_minimum_span_and_first_batch_is_not_counted():
+    from mtplx.server import openai
+
     meter = PhaseRateMeter(window_s=5.0, min_span_s=1.0)
     # The first batch arrives after a long prefill: its 4 tokens were made
     # before any timestamp we have, so they must never inflate a rate.
@@ -99,6 +102,11 @@ def test_no_rate_before_a_minimum_span_and_first_batch_is_not_counted():
     assert meter.rate(100.0) is None
     meter.observe(2, 100.5)
     assert meter.rate(100.5) is None
+    frame = openai._stream_progress_payload(
+        completion_tokens=6, decode_started_s=100.0, now_s=100.5, phase_meter=meter
+    )
+    assert frame["completion_tokens"] == 6
+    assert frame["decode_tok_s"] == 4.0
     meter.observe(2, 101.0)
     assert meter.rate(101.0) == pytest.approx(4.0)
 
@@ -162,6 +170,36 @@ def test_meter_memory_stays_bounded_over_a_long_answer():
         meter.rate(t)
     assert len(meter._points) <= 5.0 / 0.05 + 2
     assert meter.rate(t) == pytest.approx(60.0)
+
+
+def test_token_windows_exclude_every_token_at_the_start_timestamp() -> None:
+    from mtplx.server import openai
+
+    times = [10.0] * 30 + [10.5] * 5 + [11.0] * 32
+    envelope = openai._metrics_envelope(
+        stats={}, prompt_tokens=1, completion_tokens=len(times),
+        request_elapsed_s=2.0, token_times=times, request_started_s=9.0,
+        lock_wait_time_s=0.0, session_id=None, session_cache_hit=False,
+        cache_miss_reason=None, session_restore_mode="cold",
+        mtp_depth=0, generation_limits={},
+    )
+    assert envelope["sliding_decode_tok_s_first_32"] == 4.0
+    assert envelope["sliding_decode_tok_s_last_32"] is None
+    assert envelope["sliding_decode_tok_s_first_64"] == 34.0
+    assert envelope["sliding_decode_tok_s_last_64"] == 37.0
+
+
+def test_split_callbacks_at_the_first_timestamp_share_one_baseline() -> None:
+    from mtplx.server import openai
+
+    meter = PhaseRateMeter()
+    meter.observe(4, 200.0)
+    meter.observe(4, 200.0)
+    meter.observe(3, 201.0)
+    frame = openai._stream_progress_payload(
+        completion_tokens=11, decode_started_s=200.0, now_s=201.0, phase_meter=meter
+    )
+    assert frame["phase_tok_s"] == frame["decode_tok_s"] == 3.0
 
 
 def test_live_history_records_the_phase_rate_not_the_whole_answer_average():

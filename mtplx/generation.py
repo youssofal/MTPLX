@@ -62,6 +62,7 @@ from .checkpoint_anchors import (
     user_turn_start,
 )
 from . import draft_replay
+from .decode_timing import decode_rate
 from .demotions import mark as _demotion_mark, note as _note_demotion, since as _demotions_since
 from .deepseek_v4_adaptive_width import (
     validate_installed_deepseek_v4_adaptive_width_policy,
@@ -1739,9 +1740,7 @@ def _generation_rate_fields(
         max(0.0, elapsed_s),
     )
     decode_elapsed_s = max(0.0, elapsed_s - non_decode_elapsed_s)
-    decode_tok_s = (
-        generated_tokens / decode_elapsed_s if decode_elapsed_s > 0.0 else 0.0
-    )
+    decode_tok_s = decode_rate(generated_tokens, decode_elapsed_s, initial_tokens=0) or 0.0
     return {
         "tok_s": decode_tok_s,
         "decode_elapsed_s": decode_elapsed_s,
@@ -6095,6 +6094,8 @@ class GenerationStats:
     tok_s: float
     decode_elapsed_s: float = 0.0
     decode_tok_s: float = 0.0
+    # Tokens already available when the producer started its decode timer.
+    decode_initial_tokens: int = field(default=0, kw_only=True)
     end_to_end_tok_s: float = 0.0
     benchmark_mode: str | None = None
     load_mtp: bool | None = None
@@ -16334,9 +16335,8 @@ def _maybe_generate_block_draft(
             )
         except Exception:
             pass
-    decode_s = max(float(bd.decode_s), 1e-9)
     total_s = max(float(bd.total_s), 1e-9)
-    decode_tok_s = float(bd.generated_tokens) / decode_s if bd.generated_tokens > 0 else 0.0
+    decode_tok_s = decode_rate(bd.generated_tokens, bd.decode_s, initial_tokens=1) or 0.0
     e2e_tok_s = float(bd.generated_tokens) / total_s if bd.generated_tokens > 0 else 0.0
     _bd_pf_skip = _bd_extra.get("prefill_capture_skip")
     _bd_pf_chunks = (
@@ -16481,6 +16481,7 @@ def _maybe_generate_block_draft(
         elapsed_s=float(bd.total_s),
         tok_s=decode_tok_s,
         decode_elapsed_s=float(bd.decode_s),
+        decode_initial_tokens=1,
         decode_tok_s=decode_tok_s,
         end_to_end_tok_s=e2e_tok_s,
         prefill_chunks=_bd_pf_total,

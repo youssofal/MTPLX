@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .decode_timing import decode_timing, finite_number
 from .hardware import inspect_hardware
 from .profiles import DEFAULT_PROFILE_NAME, apply_profile_env, get_profile
 
@@ -658,7 +659,17 @@ def _row_from_output(
     generated = int(_stats_value(stats, "generated_tokens", len(output.tokens)))
     prompt_eval = float(_stats_value(stats, "prompt_eval_time_s", 0.0) or 0.0)
     elapsed = float(_stats_value(stats, "elapsed_s", 0.0) or 0.0)
-    decode_elapsed = max(0.0, elapsed - prompt_eval)
+    fields = stats if isinstance(stats, dict) else vars(stats)
+    decode_tok_s, decode_elapsed = decode_timing(
+        fields, initial_tokens=fields.get("decode_initial_tokens", 0), completion_tokens=generated
+    )
+    if decode_tok_s is not None and "decode_tok_s" in fields:
+        # Older producers can report a rate without the initial token count.
+        reported = finite_number(fields["decode_tok_s"])
+        if reported is None or reported <= 0:
+            decode_tok_s = None
+        elif "decode_initial_tokens" not in fields:
+            decode_tok_s = reported
     owned = _stats_value(stats, "owned_attn_kv", {}) or {}
     prompt_tps = float(_stats_value(stats, "prompt_tps", 0.0) or 0.0)
     if prompt_tps <= 0 and prompt_eval > 0:
@@ -672,7 +683,7 @@ def _row_from_output(
             if first_token_s is not None
             else None
         ),
-        "decode_tok_s": generated / decode_elapsed if decode_elapsed > 0 else 0.0,
+        "decode_tok_s": decode_tok_s or 0.0,
         "generated_tokens": generated,
         "speculative_depth": int(_stats_value(stats, "speculative_depth", 0) or 0),
         "requested_speculative_depth": int(

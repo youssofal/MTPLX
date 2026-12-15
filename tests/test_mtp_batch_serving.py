@@ -983,6 +983,8 @@ def test_per_row_stream_truth_reaches_the_envelope():
 
     for row, result in enumerate(results):
         stats = result["stats"]
+        assert stats["decode_tok_s"] == 0.0
+        assert stats["end_to_end_tok_s"] > 0.0
         assert stats["verify_calls"] == row + 1
         assert stats["target_verify_cycles"] == row + 1
         assert stats["row_accepted_drafts"] == row

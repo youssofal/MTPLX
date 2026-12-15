@@ -244,6 +244,7 @@ from mtplx.reasoning_codecs import (
 )
 from mtplx.server.dashboard_state import DashboardState, InFlightHandle
 from mtplx.server.flight_recorder import FlightRecorder, resolve_flight_recorder
+from mtplx.decode_timing import decode_rate, decode_timing, initial_batch_size, token_span_rate
 from mtplx.server.stream_rate import PhaseRateMeter, decode_phase_for_fields
 from mtplx import thermal_pressure as _thermal_pressure
 from mtplx import overdrive as _overdrive
@@ -6986,9 +6987,9 @@ class _BatchedARJob:
     def emit_token(self, token: int) -> None:
         token = int(token)
         self.tokens.append(token)
+        self.token_times.append(time.perf_counter())
         if token not in self.stop_token_ids and self.token_callback is not None:
             self.token_callback([token])
-        self.token_times.append(time.perf_counter())
 
 
 class _BatchedARGenerationService:
@@ -7598,10 +7599,13 @@ class _BatchedARGenerationService:
             else 0.0
         )
         completion_tokens = len(job.tokens)
-        decode_elapsed_s = max(0.0, elapsed_s - prompt_eval_time_s)
-        decode_tok_s = (
-            completion_tokens / decode_elapsed_s if decode_elapsed_s > 0 else 0.0
+        # Queue wait and the final cache commit belong to the request only.
+        decode_elapsed_s = (
+            max(0.0, job.token_times[-1] - job.prefill_done_s)
+            if job.prefill_done_s is not None and job.token_times
+            else 0.0
         )
+        decode_tok_s = decode_rate(completion_tokens, decode_elapsed_s, initial_tokens=0) or 0.0
         stripped_tokens = _strip_terminal_stop(job.tokens, job.stop_token_ids)
         text = self.state.runtime.tokenizer.decode(stripped_tokens)
         stats: dict[str, Any] = {
@@ -21224,7 +21228,9 @@ def _is_block_drafter_stats(stats: Mapping[str, Any] | None) -> bool:
     bd_adm = cva.get("block_drafter") if isinstance(cva, Mapping) else None
     if isinstance(bd_adm, Mapping) and bool(bd_adm.get("active")):
         return True
-    return str(stats.get("generation_mode") or "").strip().lower() == "block-drafter"
+    return stats.get("mode") == "block-drafter" or (
+        str(stats.get("generation_mode") or "").strip().lower() == "block-drafter"
+    )
 
 
 def _extract_block_draft_width_info(
@@ -22706,30 +22712,6 @@ def _coalesce_stream_fields(
     return merged
 
 
-def _token_window_rate(token_times: list[float], window: int) -> float | None:
-    if len(token_times) < 2:
-        return None
-    subset = token_times[-window:]
-    if len(subset) < 2:
-        return None
-    elapsed = subset[-1] - subset[0]
-    if elapsed <= 0:
-        return None
-    return (len(subset) - 1) / elapsed
-
-
-def _token_window_rate_first(token_times: list[float], window: int) -> float | None:
-    if len(token_times) < 2:
-        return None
-    subset = token_times[:window]
-    if len(subset) < 2:
-        return None
-    elapsed = subset[-1] - subset[0]
-    if elapsed <= 0:
-        return None
-    return (len(subset) - 1) / elapsed
-
-
 MAINTENANCE_TIMING_STATS_KEYS = (
     "mtp_history_materialize_every",
     "mtp_history_materialize_events",
@@ -23184,15 +23166,7 @@ def _metrics_envelope(
     generation_limits: dict[str, Any],
     state: Any | None = None,
 ) -> dict[str, Any]:
-    decode_tok_s, decode_elapsed_s = _decode_timing(stats)
-    sliding_decode_tok_s_first_32 = _token_window_rate_first(token_times, 32)
-    sliding_decode_tok_s_first_64 = _token_window_rate_first(token_times, 64)
-    sliding_decode_tok_s_first_128 = _token_window_rate_first(token_times, 128)
-    sliding_decode_tok_s_first_256 = _token_window_rate_first(token_times, 256)
-    sliding_decode_tok_s_last_32 = _token_window_rate(token_times, 32)
-    sliding_decode_tok_s_last_64 = _token_window_rate(token_times, 64)
-    sliding_decode_tok_s_last_128 = _token_window_rate(token_times, 128)
-    sliding_decode_tok_s_last_256 = _token_window_rate(token_times, 256)
+    decode_tok_s, decode_elapsed_s = _decode_timing(stats, completion_tokens=completion_tokens)
     # Keep this legacy field equal to the completed-request generation TPS.
     # The sliding-window rates below remain available for diagnostics, but
     # consumer UI must not present a token-window burst as "TPS".
@@ -23239,16 +23213,18 @@ def _metrics_envelope(
         "request_tok_s": completion_tokens / request_elapsed_s
         if request_elapsed_s > 0
         else 0.0,
+        # Older clients require a numeric value for this decode-rate alias.
+        "tok_s": decode_tok_s or 0.0,
         "decode_tok_s": decode_tok_s,
         "display_decode_tok_s": display_decode_tok_s,
-        "sliding_decode_tok_s_first_32": sliding_decode_tok_s_first_32,
-        "sliding_decode_tok_s_first_64": sliding_decode_tok_s_first_64,
-        "sliding_decode_tok_s_first_128": sliding_decode_tok_s_first_128,
-        "sliding_decode_tok_s_first_256": sliding_decode_tok_s_first_256,
-        "sliding_decode_tok_s_last_32": sliding_decode_tok_s_last_32,
-        "sliding_decode_tok_s_last_64": sliding_decode_tok_s_last_64,
-        "sliding_decode_tok_s_last_128": sliding_decode_tok_s_last_128,
-        "sliding_decode_tok_s_last_256": sliding_decode_tok_s_last_256,
+        "sliding_decode_tok_s_first_32": token_span_rate(token_times[:32]),
+        "sliding_decode_tok_s_first_64": token_span_rate(token_times[:64]),
+        "sliding_decode_tok_s_first_128": token_span_rate(token_times[:128]),
+        "sliding_decode_tok_s_first_256": token_span_rate(token_times[:256]),
+        "sliding_decode_tok_s_last_32": token_span_rate(token_times[-32:]),
+        "sliding_decode_tok_s_last_64": token_span_rate(token_times[-64:]),
+        "sliding_decode_tok_s_last_128": token_span_rate(token_times[-128:]),
+        "sliding_decode_tok_s_last_256": token_span_rate(token_times[-256:]),
         **producer_census,
         "mtp_depth": int(mtp_depth),
         "verify_calls": int(stats.get("verify_calls") or 0),
@@ -23490,17 +23466,11 @@ def _repair_streamed_generation_stats(
     repaired = dict(stats)
     raw_generated = int(repaired.get("generated_tokens") or 0)
     if completion_tokens > raw_generated:
-        prompt_eval_time_s = float(repaired.get("prompt_eval_time_s") or 0.0)
-        decode_elapsed_s = max(0.0, elapsed_s - prompt_eval_time_s)
-        decode_tok_s = (
-            float(completion_tokens) / decode_elapsed_s
-            if decode_elapsed_s > 0.0
-            else 0.0
-        )
         repaired["generated_tokens_raw"] = raw_generated
         repaired["generated_tokens_recovered_from_stream"] = True
         repaired["generated_tokens"] = int(completion_tokens)
-        repaired["tok_s"] = decode_tok_s
+        decode_tok_s, decode_elapsed_s = _decode_timing({**repaired, "elapsed_s": elapsed_s})
+        repaired["tok_s"] = decode_tok_s or 0.0
         repaired["decode_tok_s"] = decode_tok_s
         repaired["decode_elapsed_s"] = decode_elapsed_s
         repaired["end_to_end_tok_s"] = (
@@ -23748,7 +23718,13 @@ def _dashboard_record_completion(
             cached_tokens=cached_tokens,
         )
         is_new_max = False
-        if isinstance(decode_tok_s, (int, float)) and decode_tok_s > 0:
+        # A legacy receipt can include a positive rate for a prefill-only turn.
+        if (
+            completion_tokens > 1
+            and isinstance(decode_tok_s, (int, float))
+            and not isinstance(decode_tok_s, bool)
+            and decode_tok_s > 0
+        ):
             is_new_max = dashboard.rolling.append(float(decode_tok_s), session_id)
         prefill_row = {
             "t": time.time(),
@@ -32187,10 +32163,9 @@ def _stream_progress_payload(
         if decode_started_s is not None
         else 0.0
     )
-    decode_tok_s = (
-        float(completion_tokens) / decode_elapsed_s
-        if completion_tokens > 0 and decode_elapsed_s > 0.0
-        else None
+    decode_tok_s = decode_rate(
+        completion_tokens, decode_elapsed_s,
+        initial_tokens=phase_meter.initial_tokens if phase_meter is not None else 1,
     )
     payload: dict[str, Any] = {
         "completion_tokens": int(completion_tokens),
@@ -40737,6 +40712,37 @@ def _merge_partial_metric_layer(
         envelope[key] = val
 
 
+def _attach_partial_decode_timing(
+    envelope: dict[str, Any],
+    token_times: list[float] | None,
+    progress: _DashboardDecodeProgress | None,
+    stream_started_s: float,
+    request_observability: Mapping[str, Any],
+) -> None:
+    """Use the same producer interval for partial rates and their duration."""
+    times: Sequence[float] = token_times or ()
+    rate: float | None = None
+    if token_times:
+        envelope.update(_producer_gap_census(token_times))
+        envelope["sliding_decode_tok_s_first_32"] = token_span_rate(token_times[:32])
+        envelope["sliding_decode_tok_s_last_32"] = token_span_rate(token_times[-32:])
+        rate = token_span_rate(token_times)
+    elif progress is not None and progress.completion_tokens == envelope["completion_tokens"]:
+        # The producer may be ahead of the cancelled stream. Only use matching counts.
+        times = progress.token_span_times()
+        if times:
+            rate = decode_rate(
+                progress.completion_tokens, times[-1] - times[0],
+                initial_tokens=progress.phase_meter.initial_tokens,
+            )
+    if times:
+        received_s = request_observability.get("request_received_monotonic_s")
+        origin_s = float(received_s) if isinstance(received_s, (int, float)) else stream_started_s
+        envelope["ttft_s"] = max(0.0, times[0] - origin_s)
+    envelope["decode_elapsed_s"] = max(0.0, times[-1] - times[0]) if times else 0.0
+    envelope["decode_tok_s"] = envelope["partial_decode_tok_s"] = rate
+
+
 def _record_stream_cancellation_metric(
     state: ServerState,
     *,
@@ -40750,6 +40756,7 @@ def _record_stream_cancellation_metric(
     client_disconnected: bool,
     mlx_finalize_scope: str | None = None,
     token_times: list[float] | None = None,
+    progress: _DashboardDecodeProgress | None = None,
 ) -> None:
     elapsed_s = max(0.0, time.perf_counter() - stream_started_s)
     streamed_tokens = int(streamed_completion_tokens)
@@ -40764,17 +40771,14 @@ def _record_stream_cancellation_metric(
         "request_elapsed_s": elapsed_s,
         "elapsed_s": elapsed_s,
         "server_elapsed_s": elapsed_s,
-        "decode_elapsed_s": elapsed_s,
         "cancellation_elapsed_s": elapsed_s,
         "request_cancelled": True,
         "cancellation_reason": reason,
         "stream_cancelled_by_client": bool(client_disconnected),
         "streamed_completion_tokens": streamed_tokens,
-        "decode_tok_s": partial_tok_s,
         "request_tok_s": partial_tok_s,
         "tok_s": partial_tok_s,
         "server_tok_s": partial_tok_s,
-        "partial_decode_tok_s": partial_tok_s,
         "partial_request_tok_s": partial_tok_s,
         # Unknown until the prefill completes: None, not a miss.
         "session_cache_hit": None,
@@ -40789,23 +40793,9 @@ def _record_stream_cancellation_metric(
     outcome = outcomes.pop(response_id) if outcomes is not None else None
     if outcome is not None and not unadmitted_v3:
         envelope.update(outcome)
-    if token_times:
-        # As in _metrics_envelope: from the request's arrival to its first token.
-        received_s = request_observability.get("request_received_monotonic_s")
-        first_token_origin_s = (
-            float(received_s) if isinstance(received_s, (int, float)) else stream_started_s
-        )
-        envelope["ttft_s"] = max(0.0, token_times[0] - first_token_origin_s)
-        envelope.update(_producer_gap_census(token_times))
-        envelope["sliding_decode_tok_s_first_32"] = _token_window_rate_first(
-            token_times, 32
-        )
-        envelope["sliding_decode_tok_s_last_32"] = _token_window_rate(token_times, 32)
-        if len(token_times) >= 2:
-            span_s = token_times[-1] - token_times[0]
-            if span_s > 0.0 and streamed_tokens > 1:
-                envelope["decode_tok_s"] = (streamed_tokens - 1) / span_s
-                envelope["partial_decode_tok_s"] = envelope["decode_tok_s"]
+    _attach_partial_decode_timing(
+        envelope, token_times, progress, stream_started_s, request_observability
+    )
     if mlx_finalize_scope is not None:
         envelope["mlx_finalize_scope"] = str(mlx_finalize_scope)
     else:
@@ -40938,6 +40928,7 @@ def _record_stream_error_metric(
     request_observability: dict[str, Any],
     client_disconnected: bool = False,
     token_times: list[float] | None = None,
+    progress: _DashboardDecodeProgress | None = None,
     mode: str = "stream",
 ) -> None:
     """Honest receipt for a request the ENGINE failed or refused (#415).
@@ -40964,7 +40955,6 @@ def _record_stream_error_metric(
         "request_elapsed_s": elapsed_s,
         "elapsed_s": elapsed_s,
         "server_elapsed_s": elapsed_s,
-        "decode_elapsed_s": elapsed_s,
         "request_cancelled": False,
         "stream_cancelled_by_client": bool(client_disconnected),
         "stream_error": True,
@@ -40973,11 +40963,9 @@ def _record_stream_error_metric(
         "error_detail": _stream_error_detail(error),
         "memory_refusal": error_kind == "memory_refusal",
         "streamed_completion_tokens": streamed_tokens,
-        "decode_tok_s": partial_tok_s,
         "request_tok_s": partial_tok_s,
         "tok_s": partial_tok_s,
         "server_tok_s": partial_tok_s,
-        "partial_decode_tok_s": partial_tok_s,
         "partial_request_tok_s": partial_tok_s,
         "session_cache_hit": False,
         "cache_miss_reason": None,
@@ -40994,8 +40982,9 @@ def _record_stream_error_metric(
         for key in ("refusal_reason", "retry_when", "retry_can_succeed"):
             if memory.get(key) is not None:
                 envelope[key] = memory[key]
-    if token_times:
-        envelope.update(_producer_gap_census(token_times))
+    _attach_partial_decode_timing(
+        envelope, token_times, progress, stream_started_s, request_observability
+    )
     # Allocator truth at failure time: for memory refusals this is the
     # diagnosis, not decoration.
     envelope.update(_mlx_allocator_public_stats())
@@ -44370,11 +44359,12 @@ def _record_synthesized_completion_if_unrecorded(
     *,
     response_id: str,
     session_id: str | None,
-    generated: Mapping[str, Any],
+    generated: dict[str, Any],
     prompt_tokens: int,
     stream_started_s: float,
     request_observability: Mapping[str, Any] | None,
     token_times: Sequence[float] | None = None,
+    initial_tokens: int = 1,
     mode: str = "stream",
 ) -> bool:
     """Ensure completed turns whose worker bypassed ``_record_request_metrics``
@@ -44383,7 +44373,7 @@ def _record_synthesized_completion_if_unrecorded(
     falling through to ``sweep("orphaned")``."""
     if _STREAM_ROWS.has_terminal(response_id) or _metric_for_request(state, response_id) is not None:
         return False
-    stats = dict(generated.get("stats") or {})
+    stats: dict[str, Any] = generated.setdefault("stats", {})
     completion_tokens = int(
         generated.get("completion_tokens")
         or stats.get("completion_tokens")
@@ -44419,23 +44409,19 @@ def _record_synthesized_completion_if_unrecorded(
     envelope.setdefault("request_tok_s", end_to_end_tok_s)
     envelope.setdefault("tok_s", end_to_end_tok_s)
     if token_times:
-        if "ttft_s" not in envelope:
-            envelope["ttft_s"] = max(0.0, float(token_times[0]) - stream_started_s)
-        if envelope.get("decode_tok_s") is None and len(token_times) >= 2:
-            span_s = float(token_times[-1]) - float(token_times[0])
-            if span_s > 0.0 and completion_tokens > 1:
-                envelope["decode_tok_s"] = (completion_tokens - 1) / span_s
-                envelope.setdefault("decode_elapsed_s", span_s)
-    if envelope.get("decode_tok_s") is None:
-        measured_decode_s = stats.get("decode_elapsed_s")
-        if (
-            isinstance(measured_decode_s, (int, float))
-            and not isinstance(measured_decode_s, bool)
-            and float(measured_decode_s) > 0.0
-            and completion_tokens > 0
-        ):
-            envelope["decode_tok_s"] = completion_tokens / float(measured_decode_s)
-    envelope.setdefault("decode_tok_s", None)
+        envelope.setdefault("ttft_s", max(0.0, float(token_times[0]) - stream_started_s))
+        if stats.get("decode_tok_s") is None and stats.get("decode_elapsed_s") is None:
+            # The response and the request log must use the same observation.
+            if len(token_times) == completion_tokens:
+                initial_tokens = initial_batch_size(token_times)
+            stats["decode_initial_tokens"] = initial_tokens
+            stats["decode_elapsed_s"] = max(0.0, token_times[-1] - token_times[0])
+    if stats.get("decode_tok_s") is None and stats.get("decode_elapsed_s") is not None:
+        stats["decode_tok_s"], stats["decode_elapsed_s"] = _decode_timing(
+            stats, completion_tokens=completion_tokens
+        )
+        envelope["decode_elapsed_s"] = stats["decode_elapsed_s"]
+    envelope["decode_tok_s"] = stats.get("decode_tok_s")
     recorded = _record_request_metrics(state, envelope)
     if recorded is not False:
         if not bool(envelope.get("warmup")):
@@ -45772,7 +45758,7 @@ def _finalize_inkling_mtp_batch_generation(
         _dashboard_record_completion(state, envelope=envelope, stats=stats)
     generated["stats"] = _json_safe(stats)
     generated["completion_tokens"] = completion_tokens
-    generated["tok_s"] = stats.get("decode_tok_s") or generated.get("tok_s") or 0.0
+    generated["tok_s"] = stats["tok_s"]
     generated["end_to_end_tok_s"] = stats["server_tok_s"]
     return generated
 
@@ -46268,7 +46254,7 @@ def _finalize_batched_ar_generation(
         _dashboard_record_completion(state, envelope=envelope, stats=stats)
     generated["stats"] = _json_safe(stats)
     generated["completion_tokens"] = completion_tokens
-    generated["tok_s"] = stats.get("decode_tok_s") or generated.get("tok_s") or 0.0
+    generated["tok_s"] = stats["tok_s"]
     generated["end_to_end_tok_s"] = stats["server_tok_s"]
     if not bool(
         (request_observability or {}).get("warmup")
@@ -46481,7 +46467,7 @@ def _finalize_mtp_batch_generation(
         _dashboard_record_completion(state, envelope=envelope, stats=stats)
     generated["stats"] = _json_safe(stats)
     generated["completion_tokens"] = completion_tokens
-    generated["tok_s"] = stats.get("decode_tok_s") or generated.get("tok_s") or 0.0
+    generated["tok_s"] = stats["tok_s"]
     generated["end_to_end_tok_s"] = stats["server_tok_s"]
     if not bool(
         (request_observability or {}).get("warmup")
@@ -48603,6 +48589,9 @@ def _run_v3_scheduler_generation_dispatched(
         "server_seed": int(generation_seed),
         **v3_slot_stats,
     }
+    if first_token_s is not None and finished_s is not None:
+        # The scheduler timestamps the end of the first emission.
+        raw_stats["decode_initial_tokens"] = initial_batch_size(token_times) or 1
     if "qwen4_drafted_tokens" in slot.metadata:
         drafted = slot.metadata["qwen4_drafted_tokens"]
         raw_stats["drafted_tokens"] = drafted
@@ -50476,7 +50465,7 @@ def _run_generation_steps(
             "prompt_tokens": len(prompt_ids),
             "completion_tokens": completion_tokens,
             "elapsed_s": elapsed_s,
-            "tok_s": stats.get("decode_tok_s") or server_tok_s,
+            "tok_s": stats["tok_s"],
             "end_to_end_tok_s": server_tok_s,
             "_final_state": final_state,
             "finish_reason": stats["finish_reason"],
@@ -51391,32 +51380,15 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
     return status
 
 
-def _decode_timing(stats: dict[str, Any]) -> tuple[float, float]:
-    generated_tokens = int(stats.get("generated_tokens") or 0)
-    # Native generators already separate restore, prompt-state construction
-    # and verifier setup. Recomputing from prefill compute alone charged that
-    # setup to decode a second time (11 s in the Hermes incident replay).
-    measured_decode_s = stats.get("decode_elapsed_s")
-    if measured_decode_s is not None and float(measured_decode_s) > 0.0:
-        return generated_tokens / float(measured_decode_s), float(measured_decode_s)
-    elapsed_s = float(stats.get("elapsed_s") or 0.0)
-    if "prompt_eval_time_s" in stats:
-        prompt_eval_time_s = float(stats.get("prompt_eval_time_s") or 0.0)
-    else:
-        target_forward_time_s = float(stats.get("target_forward_time_s") or 0.0)
-        verify_time_s = float(stats.get("verify_time_s") or 0.0)
-        repair_time_s = float(stats.get("repair_time_s") or 0.0)
-        prompt_eval_time_s = max(
-            0.0, target_forward_time_s - verify_time_s - repair_time_s
-        )
-    cache_restore_time_s = max(
-        float(stats.get("cache_restore_time_s") or 0.0),
-        float(stats.get("ssd_restore_s") or 0.0),
-    )
-    decode_elapsed_s = max(0.0, elapsed_s - prompt_eval_time_s - cache_restore_time_s)
-    if decode_elapsed_s <= 0.0:
-        return 0.0, 0.0
-    return generated_tokens / decode_elapsed_s, decode_elapsed_s
+def _decode_timing(
+    stats: Mapping[str, Any], *, completion_tokens: int | None = None
+) -> tuple[float | None, float]:
+    # Legacy block drafters sampled the first token before starting the timer.
+    # Inkling includes that draw and reports an explicit zero.
+    initial_tokens = stats.get("decode_initial_tokens")
+    if initial_tokens is None:
+        initial_tokens = 1 if _is_block_drafter_stats(stats) else 0
+    return decode_timing(stats, initial_tokens=initial_tokens, completion_tokens=completion_tokens)
 
 
 _MTPLX_FOOTER_UI_HINTS = {
@@ -51472,8 +51444,10 @@ def _stats_footer_text(state: ServerState, generated: dict[str, Any]) -> str:
         # response_format promised machine-parseable output; a prose footer
         # appended to the content would corrupt it for every JSON client.
         return ""
-    tok_s, decode_elapsed_s = _decode_timing(stats)
     completion_tokens = int(generated.get("completion_tokens") or 0)
+    tok_s, decode_elapsed_s = _decode_timing(stats, completion_tokens=completion_tokens)
+    if tok_s is None:
+        return f"{STATS_FOOTER_MARKER} Decode rate unavailable"
     footer = f"**{tok_s:.1f} tok/s** · {completion_tokens} tokens · {decode_elapsed_s:.2f}s decode"
     return f"{STATS_FOOTER_MARKER} {footer}"
 
@@ -51521,16 +51495,8 @@ def _build_timings(generated: dict[str, Any]) -> dict[str, Any]:
         repair_time_s = float(stats.get("repair_time_s") or 0.0)
         prompt_s = max(0.0, target_forward_time_s - verify_time_s - repair_time_s)
 
-    # Decode (predict) timing – total elapsed minus prefill minus cache restore
-    elapsed_s = float(stats.get("elapsed_s") or 0.0)
-    cache_restore_time_s = max(
-        float(stats.get("cache_restore_time_s") or 0.0),
-        float(stats.get("ssd_restore_s") or 0.0),
-    )
-    decode_s = max(0.0, elapsed_s - prompt_s - cache_restore_time_s)
-
+    predicted_per_second, decode_s = _decode_timing(stats, completion_tokens=predicted_n)
     prompt_per_second = prompt_n / prompt_s if prompt_s > 0 else 0.0
-    predicted_per_second = predicted_n / decode_s if decode_s > 0 else 0.0
 
     draft_n = int(stats.get("drafted_tokens") or 0)
     draft_n_accepted = int(stats.get("accepted_drafts") or 0)
@@ -51541,7 +51507,7 @@ def _build_timings(generated: dict[str, Any]) -> dict[str, Any]:
         "prompt_ms": round(prompt_s * 1000, 3),
         "predicted_ms": round(decode_s * 1000, 3),
         "prompt_per_second": round(prompt_per_second, 3),
-        "predicted_per_second": round(predicted_per_second, 3),
+        "predicted_per_second": round(predicted_per_second or 0.0, 3),
         "draft_n": draft_n,
         "draft_n_accepted": draft_n_accepted,
     }
@@ -54790,51 +54756,41 @@ def _chat_ui_html(
     function renderStats(statsEl, stats) {
       if (!stats) return;
       const verifyMs = stats.verify_calls ? (1000 * Number(stats.verify_time_s || 0) / Number(stats.verify_calls)) : null;
-      const tps = Number(stats.decode_tok_s ?? stats.request_tok_s);
+      const tps = stats.decode_tok_s;
       const generationMode = String(stats.generation_mode || "").toLowerCase();
       const mtpDepth = Number(stats.mtp_depth ?? stats.speculative_depth);
       const parts = [];
       if (generationMode === "ar") parts.push("AR");
       else if (generationMode === "mtp") parts.push("MTP depth " + (Number.isFinite(mtpDepth) ? mtpDepth : "?"));
-      if (Number.isFinite(tps)) parts.push('<span class="stat-tps">' + tps.toFixed(1) + ' tok/s</span>');
-      if (Number.isFinite(Number(stats.completion_tokens))) parts.push(Number(stats.completion_tokens) + ' tokens');
+      if (Number.isFinite(tps) && tps > 0) parts.push('<span class="stat-tps">' + tps.toFixed(1) + ' tok/s</span>');
+      if (Number.isFinite(stats.completion_tokens)) parts.push(stats.completion_tokens + (stats.completion_tokens === 1 ? ' token' : ' tokens'));
       if (Number.isFinite(Number(stats.reasoning_tokens)) && Number(stats.reasoning_tokens) > 0) parts.push(Number(stats.reasoning_tokens) + ' thinking');
-      if (Number.isFinite(Number(stats.ttft_s))) parts.push('<span class="stat-ttft">ttft ' + Number(stats.ttft_s).toFixed(2) + 's</span>');
+      if (Number.isFinite(stats.ttft_s)) parts.push('<span class="stat-ttft">ttft ' + stats.ttft_s.toFixed(2) + 's</span>');
       if (Number.isFinite(verifyMs)) parts.push(verifyMs.toFixed(1) + ' ms/verify');
       if (Number.isFinite(Number(stats.verify_calls))) parts.push(Number(stats.verify_calls) + ' verifies');
       statsEl.innerHTML = parts.join(' <span style="color:var(--muted-2)">·</span> ');
       statsEl.hidden = parts.length === 0;
     }
     function renderLiveStats(state) {
-      const explicitTps = Number(state.tps);
-      const tps = Number.isFinite(explicitTps)
-        ? explicitTps
-        : (state.tokens > 0 && state.elapsed > 0 ? (state.tokens / state.elapsed) : null);
+      const tps = state.tps;
       const parts = [];
-      if (tps !== null) parts.push('<span class="tps">' + tps.toFixed(1) + ' tok/s</span>');
-      if (state.tokens > 0) parts.push(state.tokens + ' tokens');
+      if (Number.isFinite(tps) && tps > 0) parts.push('<span class="tps">' + tps.toFixed(1) + ' tok/s</span>');
+      if (state.tokens > 0) parts.push(state.tokens + (state.tokens === 1 ? ' token' : ' tokens'));
       liveStatsEl.innerHTML = parts.length ? '· ' + parts.join(' · ') : '';
     }
     function applyProgressToLiveState(liveState, progress) {
       if (!progress) return;
       const tokens = Number(progress.completion_tokens ?? progress.generated_tokens);
-      const elapsed = Number(progress.decode_elapsed_s ?? progress.elapsed_s);
-      const tps = Number(progress.phase_tok_s ?? progress.decode_tok_s ?? progress.tok_s);
+      const tps = progress.phase_tok_s ?? progress.decode_tok_s;
       if (Number.isFinite(tokens) && tokens >= 0) liveState.tokens = tokens;
-      if (Number.isFinite(elapsed) && elapsed >= 0) liveState.elapsed = elapsed;
       if (Number.isFinite(tps) && tps >= 0) liveState.tps = tps;
-      liveState.hasServerProgress = true;
       renderLiveStats(liveState);
     }
     function applyFinalStatsToLiveState(liveState, stats) {
       if (!stats) return;
       const tokens = Number(stats.completion_tokens ?? stats.generated_tokens);
-      const elapsed = Number(stats.decode_elapsed_s ?? stats.request_elapsed_s ?? stats.elapsed_s);
-      const tps = Number(stats.decode_tok_s ?? stats.request_tok_s ?? stats.tok_s);
       if (Number.isFinite(tokens) && tokens >= 0) liveState.tokens = tokens;
-      if (Number.isFinite(elapsed) && elapsed >= 0) liveState.elapsed = elapsed;
-      if (Number.isFinite(tps) && tps >= 0) liveState.tps = tps;
-      liveState.hasServerProgress = true;
+      liveState.tps = stats.decode_tok_s;
       renderLiveStats(liveState);
     }
 
@@ -54906,9 +54862,8 @@ def _chat_ui_html(
       let assistantText = "";
       let reasoningText = "";
       let finalStats = null;
-      let firstTokenAt = null;
-      const startedAt = performance.now();
-      const liveState = {tokens: 0, elapsed: 0, tps: null, hasServerProgress: false};
+      const liveState = {tokens: 0, tps: null};
+      renderLiveStats(liveState);
       // Transport watchdog: normal long generations should receive server
       // heartbeat/progress frames. Abort only when the stream itself goes
       // quiet, not when the model is still actively working.
@@ -55016,15 +54971,8 @@ def _chat_ui_html(
               setStatus("Thinking", "streaming");
             }
             if (answerPiece) {
-              if (firstTokenAt === null) firstTokenAt = performance.now();
               assistantText += answerPiece;
               turn.answerBody.textContent = assistantText;
-              if (!liveState.hasServerProgress) {
-                liveState.tokens += 1;
-                liveState.elapsed = (performance.now() - startedAt) / 1000;
-                liveState.tps = null;
-                renderLiveStats(liveState);
-              }
               setStatus("Streaming", "streaming");
               // Auto-collapse the reasoning block once the answer starts (still expandable).
               if (!turn.reasoningBlock.hidden) {
@@ -55205,7 +55153,7 @@ def _chat_ui_html(
       pinnedToBottom = true;
       forceAutoScroll = false;
       setStatus("Ready", "ready");
-      renderLiveStats({tokens: 0, elapsed: 0});
+      renderLiveStats({tokens: 0, tps: null});
       promptEl.focus();
       autoResizePrompt();
       scheduleScrollToBottom({force: true});
@@ -63543,6 +63491,7 @@ def create_app(state: ServerState) -> FastAPI:
                 stream_started_s=nonstream_started_s,
                 request_observability=request_observability,
                 token_times=nonstream_progress.token_span_times(),
+                initial_tokens=nonstream_progress.phase_meter.initial_tokens,
                 mode="nonstream",
             )
             _merge_final_bridge_stats_into_latest_metrics(
@@ -63585,6 +63534,7 @@ def create_app(state: ServerState) -> FastAPI:
                 reason=nonstream_cancel_reason,
                 request_observability=request_observability,
                 client_disconnected=nonstream_client_disconnected,
+                progress=nonstream_progress,
                 mlx_finalize_scope=_claim_mtp_batch_cancellation_finalize(
                     route_selected=defer_mtp_batch_mlx_finalize,
                     ownership=mtp_batch_finalize_ownership,
@@ -63614,6 +63564,7 @@ def create_app(state: ServerState) -> FastAPI:
                     error=exc,
                     request_observability=request_observability,
                     client_disconnected=nonstream_client_disconnected,
+                    progress=nonstream_progress,
                     mode="nonstream",
                 )
             raise
@@ -64745,6 +64696,7 @@ def create_app(state: ServerState) -> FastAPI:
                                 error=stream_error_item,
                                 request_observability=request_observability,
                                 client_disconnected=completion_client_disconnected,
+                                progress=stream_progress,
                             )
                             stream_error_metric_recorded = True
                     elif cancelled:
@@ -64759,6 +64711,7 @@ def create_app(state: ServerState) -> FastAPI:
                             reason=cancel_reason,
                             request_observability=request_observability,
                             client_disconnected=completion_client_disconnected,
+                            progress=stream_progress,
                         )
                     elif generated is not None:
                         _record_synthesized_completion_if_unrecorded(
@@ -64770,6 +64723,7 @@ def create_app(state: ServerState) -> FastAPI:
                             stream_started_s=stream_started_s,
                             request_observability=request_observability,
                             token_times=stream_progress.token_span_times(),
+                            initial_tokens=stream_progress.phase_meter.initial_tokens,
                             mode="stream",
                         )
                     state.dashboard.in_flight.deregister(response_id)
@@ -64796,6 +64750,7 @@ def create_app(state: ServerState) -> FastAPI:
                             error=missing_err,
                             request_observability=request_observability,
                             client_disconnected=completion_client_disconnected,
+                            progress=stream_progress,
                         )
                         stream_error_metric_recorded = True
                     yield error_chunk(missing_err)
@@ -64951,6 +64906,7 @@ def create_app(state: ServerState) -> FastAPI:
                 stream_started_s=nonstream_started_s,
                 request_observability=request_observability,
                 token_times=nonstream_progress.token_span_times(),
+                initial_tokens=nonstream_progress.phase_meter.initial_tokens,
                 mode="nonstream",
             )
         except _StreamCancelled as exc:
@@ -64975,6 +64931,7 @@ def create_app(state: ServerState) -> FastAPI:
                 reason=cancel_reason,
                 request_observability=request_observability,
                 client_disconnected=nonstream_client_disconnected,
+                progress=nonstream_progress,
             )
             return JSONResponse(
                 status_code=499,
