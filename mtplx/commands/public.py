@@ -1195,6 +1195,32 @@ def _artifact_runtime_metadata(inspection: dict[str, Any]) -> dict[str, Any]:
         return {}
 
 
+def _declared_depth_default(*sources: Any) -> Any:
+    """First depth default a pack states; ``recommended_mtp_depth`` is the
+    historical spelling of ``mtp_depth_default``."""
+    return next(
+        (
+            source.get(key)
+            for source in sources
+            if isinstance(source, dict)
+            for key in ("mtp_depth_default", "recommended_mtp_depth")
+            if source.get(key) is not None
+        ),
+        None,
+    )
+
+
+def _pack_declares_depth_default(inspection: dict[str, Any]) -> bool:
+    """True when the pack states a depth default (not just a ``mtp_depth_max``)."""
+    return (
+        _declared_depth_default(
+            _model_runtime_contract(inspection),
+            _artifact_runtime_metadata(inspection),
+        )
+        is not None
+    )
+
+
 def _model_contract_depth(
     inspection: dict[str, Any],
     *,
@@ -1250,15 +1276,7 @@ def _model_contract_depth(
         contract.get("public_model_id") or metadata.get("public_model_id") or ""
     ).strip()
     measured_default = _MODEL_CONTRACT_DEPTH_DEFAULTS.get(public_id)
-    declared_default = next(
-        (
-            source.get(key)
-            for source in (contract, metadata)
-            for key in ("mtp_depth_default", "recommended_mtp_depth")
-            if source.get(key) is not None
-        ),
-        None,
-    )
+    declared_default = _declared_depth_default(contract, metadata)
     try:
         depth = int(
             declared_default
@@ -1850,6 +1868,7 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
         "depth" not in cli_flags
         and draft_semantics.request_field == "depth"
         and getattr(args, "depth", None) in (None, 3)
+        and not _pack_declares_depth_default(inspection)
     ):
         args.depth = draft_semantics.default
     # Injected-default provenance (same contract as
@@ -14416,12 +14435,15 @@ def _generate_one_shot_public(
             },
             [],
         )
-    _apply_backend_serve_defaults(args, inspection)
     # Per-model default, same rule as serve: turbo for the quantized
     # flagships unless --profile was given. The raw sustained fallback here
     # made `mtplx run` silently benchmark the slow profile (2026-08-16
     # redp314 board investigation).
     profile = get_profile(_resolved_default_profile_name(args))
+    # Same depth order as serve: the pack's declared depth default first, then
+    # the backend family defaults (which skip packs that declare one).
+    _apply_model_contract_depth_default(args, inspection, profile)
+    _apply_backend_serve_defaults(args, inspection)
     generation_mode = _generation_mode_from_args(args)
     # The same runtime contract serve and tune resolve (#463): the pack's env
     # overrides plus the family lanes, with serve's precedence over the
