@@ -48724,6 +48724,19 @@ def _run_generation_dispatched(
         finally:
             if qwen4_gate is not None:
                 qwen4_gate.leave_v3()
+    if (
+        effective_mode != "ar"
+        and kwargs.get("client_controls")
+        and getattr(getattr(state, "runtime", None), "backend_id", None) != "inkling2_loop"
+    ):
+        # logit_bias / min_p / repetition_penalty: the MTP loop of generate_mtpk
+        # never reads them, and the block drafter declines them and falls back
+        # to that loop. SamplerConfig (sampling.py) requires such a request to
+        # go to a path that applies them: generate_ar (ClientControlledDraw).
+        # Inkling applies them in its own MTP loop, so it keeps MTP.
+        effective_mode = "ar"
+        kwargs["generation_mode"] = "ar"
+        request_observability_for_lane["mtp_disabled_reason"] = "client_controls"
     _ttft_clock = request_spans.clock_from_observability(request_observability_for_lane)
     if _ttft_clock is not None:
         if _ttft_clock.has_mark("dispatch"):
