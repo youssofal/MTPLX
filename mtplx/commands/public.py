@@ -1195,17 +1195,29 @@ def _artifact_runtime_metadata(inspection: dict[str, Any]) -> dict[str, Any]:
         return {}
 
 
+def _declared_depth_default(*sources: Any) -> Any:
+    """First depth default a pack states; ``recommended_mtp_depth`` is the
+    historical spelling of ``mtp_depth_default``."""
+    return next(
+        (
+            source.get(key)
+            for source in sources
+            if isinstance(source, dict)
+            for key in ("mtp_depth_default", "recommended_mtp_depth")
+            if source.get(key) is not None
+        ),
+        None,
+    )
+
+
 def _pack_declares_depth_default(inspection: dict[str, Any]) -> bool:
     """True when the pack states a depth default (not just a ``mtp_depth_max``)."""
-    contract = _model_runtime_contract(inspection)
-    sources = (
-        contract if isinstance(contract, dict) else {},
-        _artifact_runtime_metadata(inspection),
-    )
-    return any(
-        source.get(key) is not None
-        for source in sources
-        for key in ("mtp_depth_default", "recommended_mtp_depth")
+    return (
+        _declared_depth_default(
+            _model_runtime_contract(inspection),
+            _artifact_runtime_metadata(inspection),
+        )
+        is not None
     )
 
 
@@ -1264,15 +1276,7 @@ def _model_contract_depth(
         contract.get("public_model_id") or metadata.get("public_model_id") or ""
     ).strip()
     measured_default = _MODEL_CONTRACT_DEPTH_DEFAULTS.get(public_id)
-    declared_default = next(
-        (
-            source.get(key)
-            for source in (contract, metadata)
-            for key in ("mtp_depth_default", "recommended_mtp_depth")
-            if source.get(key) is not None
-        ),
-        None,
-    )
+    declared_default = _declared_depth_default(contract, metadata)
     try:
         depth = int(
             declared_default
