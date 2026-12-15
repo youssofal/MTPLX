@@ -25514,6 +25514,12 @@ def generate_mtpk(
                 if _skip_verify_snapshot() and not family_capture_commit_active:
                     event["snapshot"] = "skipped_capture_commit_required"
                 else:
+                    # Flush any pending deferred GDN commit first, as the block
+                    # round does, so the snapshot holds the true committed GDN
+                    # state. Else an eager short-window commit replays GDN from a
+                    # snapshot that lacks the deferred rows.
+                    if compiled_verify_bank is not None:
+                        compiled_verify_bank.flush_deferred_gdn(cache)
                     started = time.perf_counter()
                     # The family capture lane only rebinds cache slots (never
                     # setitem-mutates), so zero-copy lazy views are COW-safe and
