@@ -14435,12 +14435,15 @@ def _generate_one_shot_public(
             },
             [],
         )
-    _apply_backend_serve_defaults(args, inspection)
     # Per-model default, same rule as serve: turbo for the quantized
     # flagships unless --profile was given. The raw sustained fallback here
     # made `mtplx run` silently benchmark the slow profile (2026-08-16
     # redp314 board investigation).
     profile = get_profile(_resolved_default_profile_name(args))
+    # Same depth order as serve: the pack's declared depth default first, then
+    # the backend family defaults (which skip packs that declare one).
+    _apply_model_contract_depth_default(args, inspection, profile)
+    _apply_backend_serve_defaults(args, inspection)
     generation_mode = _generation_mode_from_args(args)
     # The same runtime contract serve and tune resolve (#463): the pack's env
     # overrides plus the family lanes, with serve's precedence over the
