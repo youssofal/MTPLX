@@ -308,6 +308,7 @@ export type DashboardSnapshot = {
   in_flight: InFlightSnapshot[];
   latest: MetricsLatest | null;
   recent: MetricsLatest[];
+  rows_unchanged?: boolean;
   rolling: RollingMetricsSnapshot;
   lifetime: LifetimeSnapshot;
   sessions: SessionsPayload;
