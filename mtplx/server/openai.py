@@ -26344,11 +26344,13 @@ def _resource_count_failure_http_exception(
     )
 
 
-def _critical_prefill_pressure_exception(state: "ServerState") -> HTTPException:
+def _critical_prefill_pressure_exception(
+    state: "ServerState", *, phase: str = "prefill"
+) -> HTTPException:
     desktop_short = getattr(state.dashboard, "last_memory_pressure_source", None) == "system_available"
-    detail = ("the Mac ran out of free memory during prefill (other apps hold the rest); "
+    detail = (f"the Mac ran out of free memory during {phase} (other apps hold the rest); "
               "aborted before the desktop started to swap" if desktop_short else
-              "sustained critical memory pressure during prefill; aborted before the allocator wall")
+              f"sustained critical memory pressure during {phase}; aborted before the allocator wall")
     return _allocation_failure_http_exception(state, RuntimeError(detail))
 
 
@@ -27687,15 +27689,21 @@ def _prefill_after_forward_plan(
 
 
 def _prefill_system_abort_exception(
-    state: "ServerState", tripped: Mapping[str, Any]
+    state: "ServerState",
+    tripped: Mapping[str, Any],
+    *,
+    phase: str = "prefill",
 ) -> HTTPException:
-    """The 507 for a prefill the per-chunk supply check stopped."""
+    """The 507 for a request the per-chunk/decode supply check stopped."""
 
+    tripped_payload = dict(tripped)
+    if phase != "prefill":
+        tripped_payload.setdefault("phase", phase)
     _shed_after_allocation_failure(state)
-    _record_guard_event(state, dict(tripped))
+    _record_guard_event(state, dict(tripped_payload))
     try:
         print(
-            "[mtplx] memory guard " + json.dumps(dict(tripped), default=str),
+            "[mtplx] memory guard " + json.dumps(dict(tripped_payload), default=str),
             flush=True,
         )
     except Exception:
@@ -27705,22 +27713,36 @@ def _prefill_system_abort_exception(
     floor = int(tripped.get("abort_floor_bytes") or 0)
     reserve = int(tripped.get("chunk_reserve_bytes") or 0)
     reason = tripped.get("reason")
+    is_decode = phase == "decode"
     if reason == "engine_limit":
-        cause = (
-            f"the engine held {_gib_text(tripped.get('engine_bytes'))} and its "
-            f"next prefill chunk needs {_gib_text(reserve)}, past its "
-            f"{_gib_text(tripped.get('limit_bytes'))} limit"
-        )
+        if is_decode:
+            cause = (
+                f"the engine held {_gib_text(tripped.get('engine_bytes'))} and "
+                f"decode needs {_gib_text(reserve)}, past its "
+                f"{_gib_text(tripped.get('limit_bytes'))} limit"
+            )
+        else:
+            cause = (
+                f"the engine held {_gib_text(tripped.get('engine_bytes'))} and its "
+                f"next prefill chunk needs {_gib_text(reserve)}, past its "
+                f"{_gib_text(tripped.get('limit_bytes'))} limit"
+            )
     elif reason == "compressor_runaway":
         current = tripped.get("system_memory") or {}
         before = tripped.get("previous_system_memory") or {}
         grown = int(current.get("compressor_bytes") or 0) - int(
             before.get("compressor_bytes") or 0
         )
-        cause = (
-            f"macOS compressed {_gib_text(grown)} more of other apps' memory "
-            f"over the last {tripped.get('interval_s')} s of prefills"
-        )
+        if is_decode:
+            cause = (
+                f"macOS compressed {_gib_text(grown)} more of other apps' memory "
+                f"over the last {tripped.get('interval_s')} s"
+            )
+        else:
+            cause = (
+                f"macOS compressed {_gib_text(grown)} more of other apps' memory "
+                f"over the last {tripped.get('interval_s')} s of prefills"
+            )
     elif reason == "compressor_full":
         current = tripped.get("system_memory") or {}
         cause = (
@@ -27754,11 +27776,17 @@ def _prefill_system_abort_exception(
             + f" in {tripped.get('interval_s')} s"
         )
     else:
-        cause = (
-            f"{_gib_text(available + pool)} was left free and reclaimable and "
-            f"the next prefill chunk needs {_gib_text(reserve)}, which would "
-            f"leave less than the {_gib_text(floor)} floor"
-        )
+        if is_decode:
+            cause = (
+                f"{_gib_text(available + pool)} was left free and reclaimable "
+                f"during decode, which would leave less than the {_gib_text(floor)} floor"
+            )
+        else:
+            cause = (
+                f"{_gib_text(available + pool)} was left free and reclaimable and "
+                f"the next prefill chunk needs {_gib_text(reserve)}, which would "
+                f"leave less than the {_gib_text(floor)} floor"
+            )
     if reason == "engine_limit":
         # Say what was given back, from the shed's own receipt: the old text
         # claimed half the session cache went while 0 bytes did (2026-10-01).
@@ -27771,21 +27799,35 @@ def _prefill_system_abort_exception(
             if released > 0
             else "after finding nothing else it could give back"
         )
+        stop_phrase = (
+            "Generation stopped during decode"
+            if is_decode
+            else "The prefill stopped before that chunk"
+        )
         message = (
             "insufficient memory: this request needs more memory than the "
-            f"engine may use ({cause}). The prefill stopped before that chunk, "
+            f"engine may use ({cause}). {stop_phrase}, "
             f"{gave_back}. The engine is still running. A retry is priced again "
             "before it starts, so it either fits or is refused at once; a new "
             "chat or a shorter prompt needs less."
         )
     else:
-        message = (
-            "insufficient memory: the Mac ran out of memory it can hand out "
-            f"without compressing during this prefill ({cause}). The prefill "
-            "stopped before its next chunk; the engine shed its caches and "
-            "stays up. A retry can succeed once other apps give memory back: "
-            "close some apps and try again, or shorten the prompt."
-        )
+        if is_decode:
+            message = (
+                "insufficient memory: the Mac ran out of memory it can hand out "
+                f"without compressing during decode ({cause}). Generation "
+                "stopped; the engine shed its caches and stays up. A retry can "
+                "succeed once other apps give memory back: close some apps and "
+                "try again, or shorten the prompt."
+            )
+        else:
+            message = (
+                "insufficient memory: the Mac ran out of memory it can hand out "
+                f"without compressing during this prefill ({cause}). The prefill "
+                "stopped before its next chunk; the engine shed its caches and "
+                "stays up. A retry can succeed once other apps give memory back: "
+                "close some apps and try again, or shorten the prompt."
+            )
     return HTTPException(
         status_code=507,
         detail={
@@ -27793,7 +27835,7 @@ def _prefill_system_abort_exception(
             "code": "insufficient_memory",
             "memory": _json_safe(
                 {
-                    **dict(tripped),
+                    **tripped_payload,
                     # The engine already gave back what it could before this
                     # refusal: its own line clears only as its queued writes
                     # and other requests finish; the Mac's as other apps do.
@@ -50019,6 +50061,46 @@ def _run_generation_steps(
                             _ink_spec_ctx = speculation_mode_hook(_ink_spec_cb)
                         with _ink_spec_ctx:
                             out = generate_mtpk(state.runtime, prompt_ids, **mtpk_kwargs)
+            _out_finish_reason = (
+                out.final_state.finish_reason
+                if out.final_state is not None
+                else getattr(out, "finish_reason", None)
+            )
+            if _out_finish_reason == "cancelled":
+                # Decode loops (e.g. block-drafter) return finish_reason="cancelled"
+                # without raising PostcommitAbort when abort_check() trips mid-decode.
+                # Mirror the prefill abort path so engine-health refusals surface as
+                # a structured 507 / insufficient_memory error instead of a silent
+                # HTTP 200 "cancelled" completion (#784).
+                client_cancelled = cancel_event is not None and cancel_event.is_set()
+                if not client_cancelled:
+                    _abort_phase = (
+                        "decode"
+                        if (
+                            token_times
+                            or getattr(out, "tokens", None)
+                            or getattr(prefill_system_guard, "prefill_done_by", None)
+                            is not None
+                        )
+                        else "prefill"
+                    )
+                    if prefill_system_guard.tripped is not None:
+                        out = None
+                        if request_observability is not None:
+                            _tripped_obs = dict(prefill_system_guard.tripped)
+                            if _abort_phase != "prefill":
+                                _tripped_obs.setdefault("phase", _abort_phase)
+                            request_observability["prefill_system_abort"] = _tripped_obs
+                        raise _prefill_system_abort_exception(
+                            state,
+                            prefill_system_guard.tripped,
+                            phase=_abort_phase,
+                        )
+                    if _pressure_abort_requested(state):
+                        out = None
+                        raise _critical_prefill_pressure_exception(
+                            state, phase=_abort_phase
+                        )
         except PostcommitAbort as _prefill_abort:
             # abort_check tripped inside the prefill. Three arms share it: a
             # client disconnect reuses the exact cancellation path decode
