@@ -68,6 +68,15 @@ def test_claude_code_keeps_mcp_tools_behind_its_tool_search():
     assert settings["env"]["ENABLE_TOOL_SEARCH"] == "true"
 
 
+def test_claude_code_enables_gateway_hint_headers():
+    # Enables x-claude-code-request-class so auxiliary classifier calls and
+    # mid-session model/effort switches are classified explicitly by the client.
+    plan = _plan("claude-code")
+    assert plan["env"]["CLAUDE_CODE_GATEWAY_HINT_HEADERS"] == "1"
+    settings = json.loads(next(iter(plan["files"].values())))
+    assert settings["env"]["CLAUDE_CODE_GATEWAY_HINT_HEADERS"] == "1"
+
+
 def test_claude_code_tool_search_stays_off_where_the_server_cannot_write_a_loaded_tool():
     # /health says anthropic_tool_search false when the served template does
     # not list tools the way a loaded one is written (Gemma 4, for one):

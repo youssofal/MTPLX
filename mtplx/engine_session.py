@@ -15,6 +15,7 @@ import secrets
 import subprocess
 import sys
 import time
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -515,10 +516,13 @@ IMPLICIT_SESSION_SOURCES = frozenset(
 )
 
 # Claude Code stamps its parent session id on every request, including the
-# side requests it runs next to the main turn. A busy session named this way
-# forks like an inferred one instead of answering 409, unless its holder was
-# cancelled (then it is the same conversation coming back, and it waits).
-FORK_WHEN_BUSY_SESSION_SOURCES = frozenset({"header.x-claude-code-session-id"})
+# side requests it runs next to the main turn, and large auxiliary calls pool
+# onto `<sid>::aux`. A busy session named this way forks like an inferred one
+# instead of answering 409, unless its holder was cancelled (then it is the
+# same conversation coming back, and it waits).
+FORK_WHEN_BUSY_SESSION_SOURCES = frozenset(
+    {"header.x-claude-code-session-id", "claude_code_auxiliary"}
+)
 
 
 # x-claude-code-request-class values that are the conversation itself (see
@@ -565,6 +569,16 @@ def _claude_code_session_id(session_id: str, lowered_headers: Mapping[str, Any])
 _COMMON_PREFIX_REUSE_MIN_TOKENS = 4096
 _COMMON_PREFIX_REUSE_MIN_FRACTION = 0.25
 _COMMON_PREFIX_PROBE_TOKENS = 64
+# Shifted-preamble recovery and large auxiliary pooling for Claude Code:
+# - When a continuing main conversation shifts early preamble tokens (e.g. a
+#   mid-session model/effort switch) without x-claude-code-request-class,
+#   >= 50% shift-invariant 16-token chunk overlap against committed[:4096]
+#   keeps it on the named session so it supersedes in-place.
+# - Large (>= 4096-token) toolless or explicit auxiliary side calls pool onto
+#   one deterministic `<sid>::aux` slot instead of minting per-call anon clones.
+_CLAUDE_CODE_PREAMBLE_SHIFT_CHUNK_TOKENS = 16
+_CLAUDE_CODE_PREAMBLE_SHIFT_MIN_OVERLAP = 0.50
+_CLAUDE_CODE_AUX_POOL_MIN_TOKENS = _COMMON_PREFIX_REUSE_MIN_TOKENS
 # Turn-boundary reuse (#446): a live session's committed stream carries the
 # reasoning it streamed, and clients resend the history without it, so a
 # resent conversation's raw common prefix always ends where one of the
@@ -2323,14 +2337,19 @@ class EngineSessionManager:
     def resolve_session_id(
         self,
         *,
-        headers: Mapping[str, str] | None = None,
+        headers: Mapping[str, Any] | None = None,
         metadata: Mapping[str, Any] | None = None,
         user: str | None = None,
         chat_id: str | None = None,
         conversation_id: str | None = None,
         prompt_ids: list[int] | tuple[int, ...] | None = None,
         diagnostic_out: dict[str, Any] | None = None,
+        tools_active: bool | None = None,
+        stream: bool | None = None,
+        max_tokens: int | None = None,
+        thinking_enabled: bool | None = None,
     ) -> tuple[str, str]:
+        del max_tokens, thinking_enabled
         # The caller owns its evidence even while another request resolves
         # during a postcommit wait. The last value is only for health.
         self.last_prefix_diagnostic = None
@@ -2371,14 +2390,32 @@ class EngineSessionManager:
                 if key == "x-claude-code-session-id":
                     session_id = _claude_code_session_id(session_id, lowered_headers)
                     side_reason = self._claude_code_side_request(
-                        session_id, prompt_ids, lowered_headers
+                        session_id,
+                        prompt_ids,
+                        lowered_headers,
+                        tools_active=tools_active,
+                        stream=stream,
                     )
                     if side_reason is not None:
+                        prompt_len = len(prompt_ids) if prompt_ids is not None else 0
+                        pooled_aux = (
+                            prompt_len >= _CLAUDE_CODE_AUX_POOL_MIN_TOKENS
+                            and (
+                                tools_active is False
+                                or side_reason == "request_class_auxiliary"
+                            )
+                        )
+                        side_diag: dict[str, Any] = {
+                            "named_session_id": session_id,
+                            "reason": side_reason,
+                            "ephemeral": prompt_len < _CLAUDE_CODE_AUX_POOL_MIN_TOKENS,
+                        }
+                        if pooled_aux:
+                            side_diag["pooled_auxiliary"] = True
                         if diagnostic_out is not None:
-                            diagnostic_out["claude_code_side_request"] = {
-                                "named_session_id": session_id,
-                                "reason": side_reason,
-                            }
+                            diagnostic_out["claude_code_side_request"] = side_diag
+                        if pooled_aux:
+                            return f"{session_id}::aux", "claude_code_auxiliary"
                         continue
                 elif _is_opencode_request(lowered_headers):
                     side_reason = self._opencode_side_request(
@@ -2671,6 +2708,9 @@ class EngineSessionManager:
         session_id: str,
         prompt_ids: list[int] | tuple[int, ...] | None,
         lowered_headers: Mapping[str, Any],
+        *,
+        tools_active: bool | None = None,
+        stream: bool | None = None,
     ) -> str | None:
         """Why a request named into a Claude Code conversation is not that
         conversation, or None when it is.
@@ -2689,10 +2729,12 @@ class EngineSessionManager:
         ``compaction`` belong to the conversation. Without the header, a
         request that does not share the conversation's first
         _COMMON_PREFIX_REUSE_MIN_TOKENS tokens (its system prompt and tool
-        contract) is resolved by its own prompt, as it was before the header
-        was read. A compacted or rewound conversation keeps those tokens, so
-        it keeps its session; a session shorter than that has nothing to
-        protect and is taken as before.
+        contract) is resolved by its own prompt, unless a streaming tool-bearing
+        turn still shares >= 50% shift-invariant 16-token chunk overlap over
+        that preamble (mid-session model or effort switch). A compacted or
+        rewound conversation keeps those tokens, so it keeps its session; a
+        session shorter than that has nothing to protect and is taken as
+        before.
         """
         request_class = (
             str(lowered_headers.get("x-claude-code-request-class") or "")
@@ -2708,7 +2750,16 @@ class EngineSessionManager:
         session = self.peek(session_id)
         if session is None:
             return None
-        return self._outside_conversation_prefix(session, prompt_ids)
+        side_reason = self._outside_conversation_prefix(session, prompt_ids)
+        if side_reason is None:
+            return None
+        if (
+            tools_active is True
+            and stream is not False
+            and self._shifted_conversation_preamble(session, prompt_ids)
+        ):
+            return None
+        return side_reason
 
     @staticmethod
     def _outside_conversation_prefix(
@@ -2726,6 +2777,51 @@ class EngineSessionManager:
         if tuple(int(token) for token in prompt_ids[:span]) == committed[:span]:
             return None
         return "prompt_does_not_share_the_conversation_prefix"
+
+    @staticmethod
+    def _shifted_conversation_preamble(
+        session: "EngineSession",
+        prompt_ids: list[int] | tuple[int, ...],
+    ) -> bool:
+        """True when ``prompt_ids[:span]`` matches ``session``'s committed
+        preamble across a small leading token shift (for example a mid-session
+        model or effort switch).
+
+        Checks non-overlapping 16-token chunks of ``prompt_ids[:span]`` against
+        sliding 16-token windows of ``session.committed_token_ids[:span]``,
+        advancing past each matched window so repeated delimiters cannot spoof
+        overlap while staying O(span) and shift-invariant.
+        """
+        span = _COMMON_PREFIX_REUSE_MIN_TOKENS
+        chunk = _CLAUDE_CODE_PREAMBLE_SHIFT_CHUNK_TOKENS
+        committed = session.committed_token_ids
+        if len(committed) < span or len(prompt_ids) < span:
+            return False
+        prompt_head = as_token_tuple(prompt_ids[:span])
+        committed_head = committed[:span]
+        query_counts = Counter(
+            prompt_head[i : i + chunk]
+            for i in range(0, span - chunk + 1, chunk)
+        )
+        total_chunks = (span - chunk) // chunk + 1
+        if total_chunks <= 0:
+            return False
+        needed = math.ceil(total_chunks * _CLAUDE_CODE_PREAMBLE_SHIFT_MIN_OVERLAP)
+        matched = 0
+        i = 0
+        limit = len(committed_head) - chunk + 1
+        while i < limit:
+            shingle = committed_head[i : i + chunk]
+            remaining = query_counts.get(shingle, 0)
+            if remaining > 0:
+                query_counts[shingle] = remaining - 1
+                matched += 1
+                if matched >= needed:
+                    return True
+                i += chunk
+            else:
+                i += 1
+        return False
 
     def _opencode_side_request(
         self,

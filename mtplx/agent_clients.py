@@ -167,6 +167,7 @@ def claude_code_env(
         "CLAUDE_CODE_SUBAGENT_MODEL": model_id,
         "API_TIMEOUT_MS": CLAUDE_CODE_API_TIMEOUT_MS,
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_GATEWAY_HINT_HEADERS": "1",
         "ENABLE_TOOL_SEARCH": CLAUDE_CODE_TOOL_SEARCH if tool_search else "false",
     }
     if context_window and int(context_window) > 0:
