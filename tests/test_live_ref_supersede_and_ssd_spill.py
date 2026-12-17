@@ -1510,3 +1510,65 @@ def test_ragged_multilayer_draft_lease_fails_closed_on_spill():
     assert bank.run_live_ref_spill(entry.token_ids, entry.snapshot_epoch) is False
     assert spilled == []
     assert bank.eviction_log[-1]["reason"] == "ssd_spill_lease_advanced"
+
+
+def test_stock_kvcache_empty_string_meta_state_rewinds_and_ragged_target_fails_closed():
+    """Astra R3 #3 & #4:
+    - Stock MLX KVCache uses '' (empty string) for empty meta_state; advancing
+      its draft cache from 39 -> 40 rows must rewind cleanly and spill.
+    - A 40-token lease with ragged target attention layers (40 and 39 rows)
+      must fail _kv_lease_advance_strict and refuse to spill."""
+    bank = SessionBank(max_bytes=1 << 30, per_session_max_bytes=1 << 30)
+    spilled: list[object] = []
+    bank.cold_tier = SimpleNamespace(spill_entry=lambda view, **kw: spilled.append(view) or True)
+
+    # 1) Stock KVCache empty-string meta_state on advanced draft cache (39 -> 40 rows).
+    trunk = [_RealBlockKV(seq_len=40, heads=2, dim=16, seed=10, one_copy=True)]
+    draft = _RealBlockKV(seq_len=39, heads=2, dim=16, seed=11, one_copy=True)
+    draft.meta_state = ""  # stock mlx_lm.models.cache.KVCache empty meta_state!
+    entry = bank.put(
+        runtime=RUNTIME,
+        token_ids=list(range(40)),
+        cache=trunk,
+        logits=mx.zeros((1, 16), dtype=mx.float32),
+        hidden=mx.zeros((1, 8), dtype=mx.bfloat16),
+        keep_live_ref=True,
+        session_id="stock-kv-empty-str-meta",
+        mtp_history_cache_ref=[draft],
+        snapshot_epoch=40,
+        mtp_snapshot_epoch=40,
+    )
+    assert entry is not None
+    # Advance draft cache by 1 row (39 -> 40).
+    extra = mx.zeros((1, 2, 1, 16), dtype=mx.bfloat16)
+    draft.state = [
+        mx.concatenate([draft.state[0], extra], axis=2),
+        mx.concatenate([draft.state[1], extra], axis=2),
+    ]
+    draft.offset = 40
+    mx.eval(*draft.state)
+    assert bank.run_live_ref_spill(entry.token_ids, entry.snapshot_epoch) is True
+    assert len(spilled) == 1
+    assert spilled[0].mtp_history_snapshot.states[0][0].shape[2] == 39
+    assert spilled[0].mtp_history_snapshot.meta_states[0] == ""
+
+    # 2) Ragged target attention layers (layer 0 = 40, layer 1 = 39) fail closed.
+    spilled.clear()
+    tgt0 = _RealBlockKV(seq_len=40, heads=2, dim=16, seed=20, one_copy=True)
+    tgt1 = _RealBlockKV(seq_len=40, heads=2, dim=16, seed=21, one_copy=True)
+    entry2 = bank.put(
+        runtime=RUNTIME,
+        token_ids=list(range(100, 140)),
+        cache=[tgt0, tgt1],
+        logits=mx.zeros((1, 16), dtype=mx.float32),
+        hidden=mx.zeros((1, 8), dtype=mx.bfloat16),
+        keep_live_ref=True,
+        session_id="ragged-target-kv",
+        snapshot_epoch=40,
+    )
+    assert entry2 is not None
+    tgt1.offset = 39
+    assert sb._kv_lease_advance_strict(entry2) is None
+    assert bank.run_live_ref_spill(entry2.token_ids, entry2.snapshot_epoch) is False
+    assert spilled == []
+    assert bank.eviction_log[-1]["reason"] == "ssd_spill_lease_advanced"

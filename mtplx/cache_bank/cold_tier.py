@@ -1078,6 +1078,15 @@ class SessionBankColdTier:
         budget) and must use :meth:`spill_entry`'s streaming path."""
         return int(self._backlog_budget_bytes)
 
+    def remaining_hourly_write_budget_bytes(self) -> int:
+        """Bytes left in the rolling 1-hour SSD write budget."""
+        now = time.time()
+        with self._stats_lock:
+            while self._written_window and self._written_window[0][0] < now - 3600:
+                self._written_window.popleft()
+            written_last_hour = sum(nbytes for _, nbytes in self._written_window)
+            return max(0, int(self._write_budget_per_hour_bytes) - int(written_last_hour))
+
     def _admit_hourly(self, estimated_nbytes: int) -> bool:
         """The hourly-write-budget half of _admit_write, for writes that
         never stage bytes in the queue (spill_entry)."""

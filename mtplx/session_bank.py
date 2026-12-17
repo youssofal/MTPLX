@@ -1439,6 +1439,47 @@ def _mtp_lease_advance(entry: Any) -> int:
     return max(0, current - int(recorded))
 
 
+def _kv_lease_advance_strict(entry: Any) -> int | None:
+    """Rows a leased target cache ran past its entry, or None if invalid/shrunk.
+
+    Checks EVERY trimmable layer so a ragged target cache (e.g. layers at 40
+    and 39 rows for a 40-row lease) fails closed instead of relying on layer 0.
+    """
+
+    cache = getattr(entry, "cache_ref", None)
+    if cache is None:
+        return None
+    trimmable = [
+        layer
+        for layer in (cache or ())
+        if layer is not None and _is_trimmable(layer) and hasattr(layer, "offset")
+    ]
+    recorded = getattr(entry, "lease_kv_offset", None)
+    if recorded is None:
+        return _lease_advance(entry)
+    if not trimmable:
+        return _lease_advance(entry)
+    recorded_int = int(recorded)
+    is_tensor = bool(getattr(entry, "lease_kv_offset_is_tensor", False))
+    max_offset: int | None = None
+    for layer in trimmable:
+        if is_tensor:
+            offset = _concrete_cache_entry_offset(layer)
+        else:
+            raw_off = getattr(layer, "offset", None)
+            offset = (
+                int(raw_off)
+                if isinstance(raw_off, (int, np.integer)) and not isinstance(raw_off, bool)
+                else _concrete_cache_entry_offset(layer)
+            )
+        if offset is None or offset < recorded_int:
+            return None
+        if max_offset is None or offset > max_offset:
+            max_offset = offset
+    assert max_offset is not None
+    return max_offset - recorded_int
+
+
 def _mtp_lease_advance_strict(entry: Any) -> int | None:
     """Rows a leased draft history ran past its entry, or None if invalid/shrunk.
 
@@ -1532,7 +1573,7 @@ def _lazy_rewind_trimmable_layer(layer: Any, target_offset: int) -> tuple[bool, 
     if current_offset is not None and current_offset == target_offset:
         return True, _lazy_state_view(raw_state), _clone_tree(raw_meta)
 
-    if raw_meta is None or raw_meta == () or raw_meta == [] or raw_meta == {}:
+    if raw_meta is None or raw_meta == "" or raw_meta == () or raw_meta == [] or raw_meta == {}:
         rewound_meta = _clone_tree(raw_meta)
     elif isinstance(raw_meta, dict) and set(raw_meta.keys()) == {"offset"}:
         rewound_meta = {"offset": target_offset}
@@ -6475,7 +6516,7 @@ class SessionBank:
         cache = entry.cache_ref
         if cache is None:
             return None
-        advance = _lease_advance(entry)
+        advance = _kv_lease_advance_strict(entry)
         if advance is None:
             return None
         if entry.mtp_history_snapshot is not None:

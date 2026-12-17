@@ -2869,11 +2869,12 @@ class EngineSessionManager:
         ):
             return False
         if len(committed) >= span + chunk * _CLAUDE_CODE_PREAMBLE_BODY_MIN_MATCHES:
-            # Sample strictly from the tail of the committed conversation
-            # (the last <= 2,048 tokens past `span`), never from leading
-            # tool-definition schemas (which can exceed 8K-32K tokens and
-            # are shared verbatim by subagents with disjoint messages).
-            tail_window = 2048
+            # Sample strictly from the final 512 tokens of the committed
+            # conversation (the most recent user/assistant exchange), requiring
+            # >= 50% overlap so even an 8K-32K shared tool schema followed by
+            # 512 unrelated message tokens cannot let a subagent hijack its
+            # parent's named session ID.
+            tail_window = 512
             tail_start = max(span, len(committed) - tail_window)
             committed_body = committed[tail_start:]
             prompt_body = prompt_ids[span:]
@@ -2898,7 +2899,7 @@ class EngineSessionManager:
             )
             needed_body = max(
                 _CLAUDE_CODE_PREAMBLE_BODY_MIN_MATCHES,
-                math.ceil(n_probes * _CLAUDE_CODE_PREAMBLE_BODY_MIN_FRACTION),
+                math.ceil(n_probes * 0.50),
             )
             first_tokens = {shingle[0] for shingle in probe_counts}
             matched_body = 0

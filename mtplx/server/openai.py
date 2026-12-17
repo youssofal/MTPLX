@@ -30316,8 +30316,33 @@ def _run_prefill_admission(
         cold_enabled = bool(
             cold_tier is not None and getattr(cold_tier, "enabled", False)
         )
-        write_out = cold_enabled and _should_write_out_before_release(
-            state, reading=now["system"], urgent=False
+        cold_budget_ok = True
+        if cold_enabled:
+            rem_fn = getattr(cold_tier, "remaining_hourly_write_budget_bytes", None)
+            if callable(rem_fn):
+                bank_entries = getattr(session_bank, "_entries", None)
+                max_named_bytes = 0
+                if isinstance(bank_entries, Mapping):
+                    for entry in list(bank_entries.values()):
+                        esid = getattr(entry, "session_id", None)
+                        if esid and not str(esid).startswith("anon-"):
+                            eb = int(
+                                getattr(entry, "held_nbytes", 0)
+                                or getattr(entry, "nbytes", 0)
+                                or 0
+                            )
+                            if eb > max_named_bytes:
+                                max_named_bytes = eb
+                try:
+                    cold_budget_ok = int(rem_fn()) >= max(int(excess), max_named_bytes)
+                except Exception:  # noqa: BLE001
+                    cold_budget_ok = False
+        write_out = (
+            cold_enabled
+            and cold_budget_ok
+            and _should_write_out_before_release(
+                state, reading=now["system"], urgent=False
+            )
         )
         # Proactive trim at 85% must never evict a recently active named
         # session (emergency admission shed handles genuine OOM), and when

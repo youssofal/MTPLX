@@ -541,3 +541,22 @@ def test_subagent_with_8192_shared_tool_schema_and_disjoint_messages_rejected():
     assert cont_sid == "cc-parent-8k-tools"
     assert cont_src == "header.x-claude-code-session-id"
     assert "claude_code_side_request" not in cont_diag
+
+    # Astra R3 #1: Even with ONLY 512 unrelated message tokens after an 8,192-token
+    # shared tool schema, a subagent must NOT hijack its parent's named session ID.
+    short_parent_msgs = list(range(60_000, 60_512))
+    manager.get_or_create("cc-parent-8k-short").committed_token_ids = tuple(
+        preamble + shared_tools + short_parent_msgs
+    )
+    sub_short_msgs = list(range(70_000, 70_512))
+    diag_short: dict = {}
+    sub_sid2, sub_src2 = manager.resolve_session_id(
+        headers={"x-claude-code-session-id": "cc-parent-8k-short"},
+        prompt_ids=subagent_preamble + shared_tools + sub_short_msgs,
+        diagnostic_out=diag_short,
+        tools_active=True,
+        stream=True,
+    )
+    assert sub_sid2 != "cc-parent-8k-short"
+    assert sub_src2 != "header.x-claude-code-session-id"
+    assert diag_short["claude_code_side_request"]["reason"] == "prompt_does_not_share_the_conversation_prefix"

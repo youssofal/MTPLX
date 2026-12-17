@@ -1185,6 +1185,35 @@ def test_proactive_bank_trim_protects_named_parents_on_tiny_prompts_and_tight_me
     assert stale_anon4.token_ids not in manager.bank._entries
     assert older_parent3.token_ids in manager.bank._entries
 
+    # Case 5 (Astra R3 #2): With SSD enabled but hourly write quota exhausted,
+    # proactive trim must set write_out_before_release=False and anon_only=True,
+    # sparing an idle 100K named chat instead of dropping its sole RAM copy.
+    manager.bank.cold_tier = SimpleNamespace(
+        enabled=True,
+        remaining_hourly_write_budget_bytes=lambda: 0,
+    )
+    stale_anon5 = _put(
+        manager.bank,
+        range(540_000, 540_000 + 200_000),
+        session_id="anon-stale-side-5",
+        row_bytes=FN_ROW,
+        live_cache=True,
+    )
+    machine.base = int((75.0 - manager.bank.total_nbytes / GIB) * GIB)
+    machine.cache = 1 * GIB
+    receipt5 = oa._prefill_admission_shed(
+        state,
+        prompt_ids=list(range(2_000)),
+        session_bank=manager.bank,
+        session_id="other-large-session-quota-out",
+    )
+    assert receipt5 is not None
+    assert receipt5["action"] == "prefill_proactive_bank_trim"
+    assert receipt5["proactive_bank_trim"]["write_out_before_release"] is False
+    assert receipt5["proactive_bank_trim"]["anon_only"] is True
+    assert stale_anon5.token_ids not in manager.bank._entries
+    assert older_parent3.token_ids in manager.bank._entries
+
 
 def test_batched_ar_skips_ephemeral_prefix_and_keeps_normal_streamed_final_rows(
     monkeypatch,
