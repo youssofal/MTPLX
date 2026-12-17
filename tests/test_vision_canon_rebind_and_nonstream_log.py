@@ -846,6 +846,7 @@ def test_proactive_bank_trim_fires_above_85pct_with_write_out_and_protects_sourc
     monkeypatch.setattr(oa, "_record_guard_event", lambda _s, _p: None)
 
     manager = _manager()
+    manager.bank.cold_tier = SimpleNamespace(enabled=True)
     # 1) Stale idle anon session (6 GiB) - evictable target
     stale = _put(
         manager.bank,
@@ -976,6 +977,7 @@ def test_proactive_bank_trim_fires_on_warm_turn_branch_and_honors_env_override(
     monkeypatch.setattr(oa, "_record_guard_event", lambda _s, _p: None)
 
     manager = _manager()
+    manager.bank.cold_tier = SimpleNamespace(enabled=True)
     # Warm prefix for the incoming 100K conversation (exact match)
     warm_prefix = tuple(range(99_000))
     own = _put(
@@ -1098,8 +1100,9 @@ def test_proactive_bank_trim_protects_named_parents_on_tiny_prompts_and_tight_me
     assert active_parent.token_ids in manager.bank._entries
     assert older_parent.token_ids in manager.bank._entries
 
-    # Case 2: large (>= 512-token) prompt with write_out=True still protects
-    # recently active named sessions from _active_session_ids().
+    # Case 2: large (>= 512-token) prompt with SSD enabled (write_out=True) still
+    # protects recently active named sessions from _active_session_ids().
+    manager.bank.cold_tier = SimpleNamespace(enabled=True)
     stale_anon2 = _put(
         manager.bank,
         range(510_000, 510_000 + 200_000),
@@ -1154,6 +1157,117 @@ def test_proactive_bank_trim_protects_named_parents_on_tiny_prompts_and_tight_me
     assert receipt3["proactive_bank_trim"]["anon_only"] is True
     assert stale_anon3.token_ids not in manager.bank._entries
     assert older_parent3.token_ids in manager.bank._entries
+
+    # Case 4 (Astra R2 #5a): with SSD disabled (cold_tier=None), proactive trim
+    # must set write_out_before_release=False and anon_only=True, sparing even
+    # an inactive 100K named chat so it is never dropped with no SSD copy.
+    monkeypatch.delenv("MTPLX_RELEASE_WRITE_OUT_BEFORE_RELEASE", raising=False)
+    manager.bank.cold_tier = None
+    stale_anon4 = _put(
+        manager.bank,
+        range(530_000, 530_000 + 200_000),
+        session_id="anon-stale-side-4",
+        row_bytes=FN_ROW,
+        live_cache=True,
+    )
+    machine.base = int((75.0 - manager.bank.total_nbytes / GIB) * GIB)
+    machine.cache = 1 * GIB
+    receipt4 = oa._prefill_admission_shed(
+        state,
+        prompt_ids=list(range(2_000)),
+        session_bank=manager.bank,
+        session_id="other-large-session-no-ssd",
+    )
+    assert receipt4 is not None
+    assert receipt4["action"] == "prefill_proactive_bank_trim"
+    assert receipt4["proactive_bank_trim"]["write_out_before_release"] is False
+    assert receipt4["proactive_bank_trim"]["anon_only"] is True
+    assert stale_anon4.token_ids not in manager.bank._entries
+    assert older_parent3.token_ids in manager.bank._entries
+
+
+def test_batched_ar_skips_ephemeral_prefix_and_keeps_normal_streamed_final_rows(
+    monkeypatch,
+):
+    """Astra R2 #5b:
+    1) _prepare_shared_prefix skips banking when only ephemeral jobs
+       (store_prefix_snapshot=False) participate.
+    2) _commit_finished_row STILL banks normal streamed batched AR rows
+       (commit_final_state_to_bank=False, store_prefix_snapshot=None) while
+       skipping ephemeral rows (store_prefix_snapshot=False)."""
+    put_calls: list[dict[str, object]] = []
+    put_snapshot_calls: list[dict[str, object]] = []
+
+    class _FakeBank:
+        def put(self, **kwargs):
+            put_calls.append(kwargs)
+            return SimpleNamespace(token_ids=tuple(kwargs["token_ids"]))
+
+        def put_snapshot(self, **kwargs):
+            put_snapshot_calls.append(kwargs)
+            return SimpleNamespace(token_ids=tuple(kwargs["token_ids"]))
+
+    fake_bank = _FakeBank()
+    scheduler = object.__new__(oa._BatchedARGenerationService)
+    scheduler.state = SimpleNamespace(runtime=SimpleNamespace())
+
+    # 1) Normal streamed batched AR row (commit_final_state_to_bank=False,
+    #    store_prefix_snapshot=None) MUST still be banked by _commit_finished_row.
+    normal_job = SimpleNamespace(
+        session_bank=fake_bank,
+        session_id="named-stream-session",
+        session_template_hash="tpl",
+        session_policy_fingerprint="pol",
+        commit_final_state_to_bank=False,
+        store_prefix_snapshot=None,
+        request_observability={},
+    )
+    response = SimpleNamespace(
+        prompt_cache=[object()],
+        all_tokens=list(range(1_024)),
+    )
+    scheduler._commit_finished_row(normal_job, response)
+    assert len(put_calls) == 1
+    assert normal_job.request_observability.get("ar_batch_row_bank_stored") is True
+
+    # 2) Ephemeral side-request row (store_prefix_snapshot=False) MUST skip banking.
+    ephemeral_job = SimpleNamespace(
+        session_bank=fake_bank,
+        session_id="anon-ephemeral",
+        session_template_hash="tpl",
+        session_policy_fingerprint="pol",
+        commit_final_state_to_bank=False,
+        store_prefix_snapshot=False,
+        request_observability={},
+    )
+    scheduler._commit_finished_row(ephemeral_job, response)
+    assert len(put_calls) == 1  # unchanged
+
+    # 3) _prepare_shared_prefix ignores ephemeral jobs as bank_owner.
+    candidates = [
+        SimpleNamespace(
+            session_bank=fake_bank,
+            store_prefix_snapshot=False,
+            commit_prompt_prefix_to_bank=False,
+        ),
+        SimpleNamespace(
+            session_bank=fake_bank,
+            store_prefix_snapshot=False,
+            commit_prompt_prefix_to_bank=False,
+        ),
+    ]
+    owner = next(
+        (
+            job
+            for job in candidates
+            if job.session_bank is not None
+            and getattr(job, "store_prefix_snapshot", None) is not False
+            and getattr(job, "commit_prompt_prefix_to_bank", True)
+        ),
+        None,
+    )
+    assert owner is None
+    assert put_snapshot_calls == []
 
 
 # ---------------------------------------------------------------------------

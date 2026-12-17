@@ -244,10 +244,16 @@ class _Walk:
     # -- manifest -----------------------------------------------------------
 
     def read_manifest(self) -> None:
+        # Sample generation BEFORE reading the manifest so any commit that lands
+        # during the scan leaves generation_seen stale and forces a refresh.
+        gen = (
+            int(self.manifest_generation())
+            if self.manifest_generation is not None
+            else None
+        )
         self.entry_dirs, self.blob_hashes = manifest_sets(self.base_dir)
         self.report.entries = len(self.entry_dirs)
-        if self.manifest_generation is not None:
-            self.generation_seen = int(self.manifest_generation())
+        self.generation_seen = gen
 
     def refresh_manifest_if_changed(self) -> None:
         if self.manifest_generation is None:

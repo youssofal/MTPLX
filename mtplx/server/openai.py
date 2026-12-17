@@ -7334,7 +7334,13 @@ class _BatchedARGenerationService:
         bank_stored = False
         bank_error: str | None = None
         bank_owner = next(
-            (job for job in candidates if job.session_bank is not None),
+            (
+                job
+                for job in candidates
+                if job.session_bank is not None
+                and getattr(job, "store_prefix_snapshot", None) is not False
+                and getattr(job, "commit_prompt_prefix_to_bank", True)
+            ),
             None,
         )
         if bank_owner is not None and not is_inkling:
@@ -7560,7 +7566,7 @@ class _BatchedARGenerationService:
         A commit failure must never break generation: errors are recorded and
         swallowed."""
         bank = getattr(job, "session_bank", None)
-        if bank is None or not getattr(job, "commit_final_state_to_bank", True):
+        if bank is None or getattr(job, "store_prefix_snapshot", None) is False:
             return
         row_cache = getattr(response, "prompt_cache", None)
         all_tokens = list(getattr(response, "all_tokens", None) or [])
@@ -30306,7 +30312,11 @@ def _run_prefill_admission(
                         keep_ids.add(sid_str)
             except Exception:  # noqa: BLE001
                 pass
-        write_out = _should_write_out_before_release(
+        cold_tier = getattr(session_bank, "cold_tier", None)
+        cold_enabled = bool(
+            cold_tier is not None and getattr(cold_tier, "enabled", False)
+        )
+        write_out = cold_enabled and _should_write_out_before_release(
             state, reading=now["system"], urgent=False
         )
         # Proactive trim at 85% must never evict a recently active named

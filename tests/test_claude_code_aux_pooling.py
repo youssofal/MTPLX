@@ -487,3 +487,57 @@ def test_busy_pooled_aux_slot_forks_for_parallel_calls_and_waits_when_cancelled(
             pass
     finally:
         aux.end_generation()
+
+
+def test_subagent_with_8192_shared_tool_schema_and_disjoint_messages_rejected():
+    """Astra R2 #4: An 8,192-token shared tool schema extending past token 4,096
+    must NOT count as conversation history and allow a subagent with disjoint
+    messages to hijack its parent's named session ID."""
+    manager = EngineSessionManager()
+    headers = {"x-claude-code-session-id": "cc-parent-8k-tools"}
+
+    # Parent: 512 preamble + 8,192 shared tool schema + 2,500 parent messages.
+    preamble = list(range(10_000, 10_512))
+    shared_tools = list(range(20_000, 28_192))
+    parent_messages = list(range(50_000, 52_500))
+    parent_prompt = preamble + shared_tools + parent_messages
+
+    sid, src = manager.resolve_session_id(
+        headers=headers,
+        prompt_ids=parent_prompt,
+        tools_active=True,
+        stream=True,
+    )
+    assert sid == "cc-parent-8k-tools"
+    assert src == "header.x-claude-code-session-id"
+    manager.get_or_create(sid).committed_token_ids = tuple(parent_prompt)
+
+    # Subagent: 1-token preamble tweak + SAME 8,192 tool schema + DISJOINT messages.
+    subagent_preamble = preamble[:9] + [999_991] + preamble[10:]
+    subagent_messages = list(range(80_000, 82_500))
+    subagent_prompt = subagent_preamble + shared_tools + subagent_messages
+    diag: dict = {}
+    sub_sid, sub_src = manager.resolve_session_id(
+        headers=headers,
+        prompt_ids=subagent_prompt,
+        diagnostic_out=diag,
+        tools_active=True,
+        stream=True,
+    )
+    assert sub_sid != "cc-parent-8k-tools"
+    assert sub_src != "header.x-claude-code-session-id"
+    assert diag["claude_code_side_request"]["reason"] == "prompt_does_not_share_the_conversation_prefix"
+
+    # Real continuing parent after token-9 preamble shift (keeps parent tail messages).
+    shifted_parent = subagent_preamble + shared_tools + parent_messages + list(range(90_000, 90_200))
+    cont_diag: dict = {}
+    cont_sid, cont_src = manager.resolve_session_id(
+        headers=headers,
+        prompt_ids=shifted_parent,
+        diagnostic_out=cont_diag,
+        tools_active=True,
+        stream=True,
+    )
+    assert cont_sid == "cc-parent-8k-tools"
+    assert cont_src == "header.x-claude-code-session-id"
+    assert "claude_code_side_request" not in cont_diag

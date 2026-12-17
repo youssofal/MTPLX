@@ -747,7 +747,7 @@ class SessionBankColdTier:
         self._block_spill_cache: OrderedDict[
             tuple[Any, ...], dict[str, Any]
         ] = OrderedDict()
-        self._block_spill_cache_max = 32_768
+        self._block_spill_cache_max = 131_072
         # entry_id -> (token_hash, parsed token ids) for manifest rows. A row's
         # token list is immutable, so a prefix lookup parses each one once
         # instead of on every request; bounded by total cached tokens.
@@ -1443,6 +1443,14 @@ class SessionBankColdTier:
             prefix_sha = block_prefix_hashes.get(int(end))
             if prefix_sha is None:
                 return None
+            if section == "mtp_history_snapshot":
+                # Row `end - 1` of the draft history consumes `(hidden[end - 1],
+                # token_ids[end])`, so token_ids[end] must be part of the key.
+                if int(end) >= n_tokens:
+                    return None
+                prefix_sha = hashlib.sha256(
+                    f"{prefix_sha}:{int(token_ids[int(end)])}".encode("ascii")
+                ).hexdigest()
             return (
                 entry_identity_tuple,
                 prefix_sha,

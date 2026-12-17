@@ -2868,8 +2868,14 @@ class EngineSessionManager:
             min_overlap=_CLAUDE_CODE_PREAMBLE_SHIFT_MIN_OVERLAP,
         ):
             return False
-        if len(committed) >= span * 2:
-            committed_body = committed[span:]
+        if len(committed) >= span + chunk * _CLAUDE_CODE_PREAMBLE_BODY_MIN_MATCHES:
+            # Sample strictly from the tail of the committed conversation
+            # (the last <= 2,048 tokens past `span`), never from leading
+            # tool-definition schemas (which can exceed 8K-32K tokens and
+            # are shared verbatim by subagents with disjoint messages).
+            tail_window = 2048
+            tail_start = max(span, len(committed) - tail_window)
+            committed_body = committed[tail_start:]
             prompt_body = prompt_ids[span:]
             if len(prompt_body) < chunk:
                 return False

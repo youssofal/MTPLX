@@ -1337,3 +1337,176 @@ def test_dead_model_path_stats_each_unique_model_path_once(tmp_path, monkeypatch
         assert len(exists_calls) == 2
     finally:
         tier.close()
+
+
+# --------------------------------------------------------------------------
+# Astra R2 regressions: MTP next-token 513 key, cache sizing, reconcile race,
+# and ragged multi-layer draft lease rejection
+# --------------------------------------------------------------------------
+
+
+def test_mtp_block_spill_cache_includes_next_token_at_block_end(tmp_path: Path):
+    """Astra R2 #1: Changing only token 513 (index 512) changes row 511 of
+    mtp_history_snapshot; the block spill cache MUST NOT reuse prompt 1's final
+    draft block for prompt 2. Also verifies _block_spill_cache_max >= 131_072."""
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "cold-mtp-513",
+        mode="on",
+        max_bytes=1 << 30,
+        min_prefix_tokens=512,
+        block_size=256,
+    )
+    try:
+        assert cold._block_spill_cache_max >= 131_072
+        bank = SessionBank(max_bytes=1 << 30, per_session_max_bytes=1 << 30, cold_tier=cold)
+
+        prompt1 = list(range(100, 612)) + [777_001]  # len=513; token 513 = 777_001
+        prompt2 = list(range(100, 612)) + [888_002]  # len=513; ONLY token 513 changed!
+
+        kv1 = _RealBlockKV(seq_len=513, heads=2, dim=16, seed=11, one_copy=True)
+        mtp1 = _RealBlockKV(seq_len=512, heads=2, dim=16, seed=21, one_copy=True)
+        entry1 = bank.put(
+            runtime=RUNTIME,
+            token_ids=prompt1,
+            cache=[kv1],
+            logits=mx.zeros((1, 16), dtype=mx.float32),
+            hidden=mx.zeros((1, 8), dtype=mx.bfloat16),
+            keep_live_ref=True,
+            session_id="mtp-513-a",
+            template_hash="tpl-m",
+            policy_fingerprint="pol-m",
+            mtp_history_cache_ref=[mtp1],
+            snapshot_epoch=513,
+            mtp_snapshot_epoch=513,
+        )
+        assert entry1 is not None
+        view1 = sb.replace(
+            entry1,
+            cache_snapshot=sb.snapshot_cache_lazy_hybrid(entry1.cache_ref),
+            mtp_history_snapshot=sb.snapshot_cache_lazy_hybrid(entry1.mtp_history_cache_ref),
+            nbytes=entry1.held_nbytes,
+            live_ref_only=False,
+            cache_ref=None,
+            mtp_history_cache_ref=None,
+            created_at_s=1000.0,
+        )
+        assert cold.spill_entry(view1, capabilities=["ar_insert"], raise_on_yield=True) is True
+
+        # Prompt 2 has DIFFERENT MTP values in block [256:512] because token 513 changed.
+        kv2 = _RealBlockKV(seq_len=513, heads=2, dim=16, seed=11, one_copy=True)
+        mtp2 = _RealBlockKV(seq_len=512, heads=2, dim=16, seed=99, one_copy=True)
+        # Keep block [0:256] identical, mutate block [256:512] (row 511 depends on token 513).
+        mtp2_k = mx.concatenate([mtp1.state[0][:, :, :256, :], mtp2.state[0][:, :, 256:512, :]], axis=2)
+        mtp2_v = mx.concatenate([mtp1.state[1][:, :, :256, :], mtp2.state[1][:, :, 256:512, :]], axis=2)
+        mx.eval(mtp2_k, mtp2_v)
+        mtp2.state = [mtp2_k, mtp2_v]
+
+        entry2 = bank.put(
+            runtime=RUNTIME,
+            token_ids=prompt2,
+            cache=[kv2],
+            logits=mx.zeros((1, 16), dtype=mx.float32),
+            hidden=mx.zeros((1, 8), dtype=mx.bfloat16),
+            keep_live_ref=True,
+            session_id="mtp-513-b",
+            template_hash="tpl-m",
+            policy_fingerprint="pol-m",
+            mtp_history_cache_ref=[mtp2],
+            snapshot_epoch=513,
+            mtp_snapshot_epoch=513,
+        )
+        assert entry2 is not None
+        view2 = sb.replace(
+            entry2,
+            cache_snapshot=sb.snapshot_cache_lazy_hybrid(entry2.cache_ref),
+            mtp_history_snapshot=sb.snapshot_cache_lazy_hybrid(entry2.mtp_history_cache_ref),
+            nbytes=entry2.held_nbytes,
+            live_ref_only=False,
+            cache_ref=None,
+            mtp_history_cache_ref=None,
+            created_at_s=2000.0,
+        )
+        assert cold.spill_entry(view2, capabilities=["ar_insert"], raise_on_yield=True) is True
+
+        rec2 = cold.lookup(
+            prompt2,
+            model_path=str(RUNTIME.model_path),
+            mtp_enabled=True,
+            template_hash="tpl-m",
+            policy_fingerprint="pol-m",
+        )
+        assert rec2 is not None and rec2.mtp_history_snapshot is not None
+        mk2, mv2 = rec2.mtp_history_snapshot.states[0]
+        assert _bits_equal(mk2, mtp2_k)
+        assert _bits_equal(mv2, mtp2_v)
+        assert not _bits_equal(mk2[:, :, 256:512, :], mtp1.state[0][:, :, 256:512, :])
+    finally:
+        cold.close()
+
+
+def test_reconcile_read_manifest_samples_generation_before_scan(tmp_path: Path, monkeypatch):
+    """Astra R2 #2: A writer committing mid-manifest scan must leave generation_seen
+    at the pre-scan generation so refresh_manifest_if_changed() re-reads before deletion."""
+    import threading
+    from mtplx.cache_bank import reconcile as rec_mod
+
+    gen = [1]
+    manifest_reads = [0]
+
+    def fake_manifest_sets(_base_dir):
+        manifest_reads[0] += 1
+        if manifest_reads[0] == 1:
+            # Simulate a concurrent writer committing a new blob while scan runs.
+            gen[0] = 2
+            return set(), set()
+        return {"entry-new"}, {"blob-new"}
+
+    monkeypatch.setattr(rec_mod, "manifest_sets", fake_manifest_sets)
+    ctx = rec_mod._Walk(
+        base_dir=tmp_path,
+        dry_run=False,
+        lock=threading.RLock(),
+        protected=None,
+        manifest_generation=lambda: gen[0],
+        on_yield=None,
+        should_stop=None,
+        yield_every=1000,
+        now=1000.0,
+    )
+    ctx.read_manifest()
+    assert ctx.generation_seen == 1  # pre-scan generation, NOT 2!
+    assert "blob-new" not in ctx.blob_hashes
+    ctx.refresh_manifest_if_changed()
+    assert ctx.generation_seen == 2
+    assert "blob-new" in ctx.blob_hashes
+
+
+def test_ragged_multilayer_draft_lease_fails_closed_on_spill():
+    """Astra R2 #3: A 39-row draft lease with layer 0 at 39 rows and layer 1 at 38
+    rows must fail _mtp_lease_advance_strict and refuse to spill mismatched lengths."""
+    bank = SessionBank(max_bytes=1 << 30, per_session_max_bytes=1 << 30)
+    spilled: list[object] = []
+    bank.cold_tier = SimpleNamespace(spill_entry=lambda view, **kw: spilled.append(view) or True)
+
+    trunk = [_RealBlockKV(seq_len=40, heads=2, dim=16, seed=1, one_copy=True)]
+    mtp_l0 = _RealBlockKV(seq_len=39, heads=2, dim=16, seed=2, one_copy=True)
+    mtp_l1 = _RealBlockKV(seq_len=39, heads=2, dim=16, seed=3, one_copy=True)
+    entry = bank.put(
+        runtime=RUNTIME,
+        token_ids=list(range(40)),
+        cache=trunk,
+        logits=mx.zeros((1, 16), dtype=mx.float32),
+        hidden=mx.zeros((1, 8), dtype=mx.bfloat16),
+        keep_live_ref=True,
+        session_id="ragged-draft",
+        mtp_history_cache_ref=[mtp_l0, mtp_l1],
+        snapshot_epoch=40,
+        mtp_snapshot_epoch=40,
+    )
+    assert entry is not None
+    # Corrupt layer 1 to 38 rows while layer 0 stays at 39 rows.
+    mtp_l1.offset = 38
+    assert sb._mtp_lease_advance_strict(entry) is None
+    assert bank.run_live_ref_spill(entry.token_ids, entry.snapshot_epoch) is False
+    assert spilled == []
+    assert bank.eviction_log[-1]["reason"] == "ssd_spill_lease_advanced"
