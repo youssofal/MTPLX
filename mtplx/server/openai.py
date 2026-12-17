@@ -8612,6 +8612,30 @@ _VISION_LINEAGE_OVERRIDE_SOURCES = frozenset(
     {"new", "longest_prefix", "pending_postcommit_near_prefix", "common_prefix_reuse"}
 )
 
+_RESOLVE_SESSION_HINT_KEYS = frozenset(
+    {"tools_active", "stream", "max_tokens", "thinking_enabled"}
+)
+
+
+def _call_resolve_session_id(
+    sessions: Any,
+    **kwargs: Any,
+) -> tuple[str, str]:
+    """Call ``sessions.resolve_session_id`` passing optional shape hints only
+    when accepted by the target callable."""
+    resolve = sessions.resolve_session_id
+    try:
+        params = inspect.signature(resolve).parameters
+    except (TypeError, ValueError):
+        return resolve(**kwargs)
+    if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        kwargs = {
+            key: value
+            for key, value in kwargs.items()
+            if key not in _RESOLVE_SESSION_HINT_KEYS or key in params
+        }
+    return resolve(**kwargs)
+
 
 def _image_prompt_view(splice: Any) -> Callable[[Sequence[int]], list[int] | None] | None:
     """The view the committed-token repair compares an image request in.
@@ -18710,13 +18734,18 @@ def _maybe_canonicalize_committed_reasoning(
         return None  # inert: nothing to canonicalize against, no receipt
     try:
         if session_id is None:
-            session_id, session_source = sessions.resolve_session_id(
+            session_id, session_source = _call_resolve_session_id(
+                sessions,
                 headers=headers,
                 metadata=metadata,
                 user=_request_extra(request, "user"),
                 chat_id=_request_extra(request, "chat_id"),
                 conversation_id=_request_extra(request, "conversation_id"),
                 prompt_ids=prompt_ids,
+                tools_active=bool(tools),
+                stream=bool(getattr(request, "stream", True)),
+                max_tokens=_request_max_tokens(request),
+                thinking_enabled=bool(thinking_enabled),
             )
         session = sessions.peek(session_id)
     except Exception:
@@ -23821,10 +23850,11 @@ def _prefill_cache_outcome(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     new_prefill_tokens = payload.get("new_prefill_tokens")
     if new_prefill_tokens is None:
         new_prefill_tokens = prompt_tokens - cached_tokens
+    new_prefill_tokens = max(0, int(new_prefill_tokens))
     outcome: dict[str, Any] = {
         "session_cache_hit": hit,
         "cached_tokens": cached_tokens,
-        "new_prefill_tokens": max(0, int(new_prefill_tokens)),
+        "new_prefill_tokens": new_prefill_tokens,
         "cache_source": str(payload.get("cache_source") or ("ram" if hit else "none")),
         "cache_miss_reason": None if hit else payload.get("cache_miss_reason"),
         "ssd_cache_hit": bool(payload.get("ssd_cache_hit") or False),
@@ -23832,8 +23862,27 @@ def _prefill_cache_outcome(payload: Mapping[str, Any]) -> dict[str, Any] | None:
         "ssd_restore_s": float(payload.get("ssd_restore_s") or 0.0),
         "ssd_suffix_tokens": int(payload.get("ssd_suffix_tokens") or 0),
     }
-    if isinstance(payload.get("prompt_eval_time_s"), (int, float)):
-        outcome["prompt_eval_time_s"] = float(payload["prompt_eval_time_s"])
+    raw_prompt_eval_s = payload.get("prompt_eval_time_s")
+    if not isinstance(raw_prompt_eval_s, (int, float)) or isinstance(
+        raw_prompt_eval_s, bool
+    ):
+        raw_prompt_eval_s = payload.get("elapsed_s")
+    if isinstance(raw_prompt_eval_s, (int, float)) and not isinstance(
+        raw_prompt_eval_s, bool
+    ):
+        outcome["prompt_eval_time_s"] = max(0.0, float(raw_prompt_eval_s))
+    for rate_key in ("prefill_tok_s", "prefill_compute_tok_s", "prefill_wall_tok_s"):
+        val = payload.get(rate_key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            outcome[rate_key] = float(val)
+    if (
+        "prefill_tok_s" not in outcome
+        and outcome.get("prompt_eval_time_s", 0.0) > 0.0
+        and new_prefill_tokens > 0
+    ):
+        outcome["prefill_tok_s"] = new_prefill_tokens / float(
+            outcome["prompt_eval_time_s"]
+        )
     served = payload.get("session_restore_served")
     if isinstance(served, Mapping) and served:
         outcome["session_restore_served"] = dict(served)
@@ -27983,6 +28032,20 @@ def _prefill_admission_chain_shed_enabled() -> bool:
 # Same line as _allocator_pressure_level's WARNING edge. This is an early
 # allocation-budget signal, not proof that the operating system is swapping.
 _PREFILL_ADMISSION_PRESSURE_FRACTION = 0.97
+_PROACTIVE_BANK_TRIM_DEFAULT_FRACTION = 0.85
+
+
+def _proactive_bank_trim_fraction() -> float:
+    raw = os.environ.get("MTPLX_PROACTIVE_BANK_TRIM_FRACTION")
+    if raw is None or not str(raw).strip():
+        return _PROACTIVE_BANK_TRIM_DEFAULT_FRACTION
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return _PROACTIVE_BANK_TRIM_DEFAULT_FRACTION
+    if value <= 0.0:
+        return 0.0
+    return min(1.0, value)
 
 
 def _block_restorable_prefix_tokens(matched_tokens: int) -> int:
@@ -30173,6 +30236,79 @@ def _run_prefill_admission(
             system_short(snapshot, g, "abort"),
         )
 
+    identity = dict(restore_identity or {})
+    if (
+        identity.get("require_block_draft_ring")
+        and "has_runtime_block_draft_ring" not in identity
+    ):
+        _ring_store = getattr(runtime, "_mtplx_block_draft_ring_cache", None)
+        identity["has_runtime_block_draft_ring"] = bool(
+            isinstance(_ring_store, Mapping)
+            and _ring_store.get((len(probe_ids), hash(probe_ids))) is not None
+        )
+
+    def maybe_proactive_bank_trim() -> dict[str, Any] | None:
+        nonlocal now
+        proactive_frac = _proactive_bank_trim_fraction()
+        if proactive_frac <= 0.0:
+            return None
+        footprint_before = now["fields"].get("phys_footprint_bytes")
+        if not isinstance(footprint_before, int) or footprint_before <= 0:
+            return None
+        target_footprint = int(limit * proactive_frac)
+        excess = int(footprint_before) - target_footprint
+        if excess <= 0:
+            return None
+        if session_bank is None or int(getattr(session_bank, "total_nbytes", 0) or 0) <= 0:
+            return None
+        sessions_mgr = getattr(state, "sessions", None)
+        release_idle = getattr(sessions_mgr, "release_idle_sessions", None)
+        if not callable(release_idle):
+            return None
+        keep_ids = set(_in_flight_session_ids(state))
+        if session_id:
+            keep_ids.add(str(session_id))
+        write_out = _should_write_out_before_release(
+            state, reading=now["system"], urgent=False
+        )
+        try:
+            trimmed = release_idle(
+                excess,
+                keep_session_ids=keep_ids,
+                protect_tokens=probe_ids,
+                restore_identity=identity,
+                reason="prefill_proactive_bank_trim",
+                write_out_before_release=write_out,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _note_guard_health(state, where="prefill_proactive_bank_trim", error=exc)
+            return None
+        _note_guard_health(state, where="prefill_proactive_bank_trim", error=None)
+        if not isinstance(trimmed, dict) or int(trimmed.get("entries") or 0) <= 0:
+            return None
+        try:
+            _release_allocator_pool()
+        except Exception:
+            pass
+        now = measure()
+        trim_receipt = {
+            "reason": "prefill_proactive_bank_trim",
+            "proactive_trim_fraction": float(proactive_frac),
+            "proactive_trim_target_bytes": int(target_footprint),
+            "phys_footprint_bytes_before": int(footprint_before),
+            "phys_footprint_bytes_after": now["fields"].get("phys_footprint_bytes"),
+            "write_out_before_release": bool(write_out),
+            "release": trimmed,
+        }
+        _record_guard_event(
+            state,
+            {
+                "action": "prefill_proactive_bank_trim",
+                **trim_receipt,
+            },
+        )
+        return trim_receipt
+
     # Cheap worst case first: nothing reused, the whole prompt new, a copy
     # banked, at the request's own width. It bounds every split of this
     # prompt, so when it clears both lines the request is admitted without
@@ -30194,27 +30330,39 @@ def _run_prefill_admission(
             now = measure()
     if shed_deficit(now, cheap) <= 0:
         settle(cheap)
-        if early_temps_reclaimed > 0:
+        proactive_trim = maybe_proactive_bank_trim()
+        if early_temps_reclaimed > 0 or proactive_trim is not None:
+            steps0 = ["engine_idle_temporaries"] if early_temps_reclaimed > 0 else []
+            if proactive_trim is not None:
+                steps0.append("proactive_bank_trim")
             return {
-                "action": "prefill_admission_idle_temporaries",
+                "action": (
+                    "prefill_proactive_bank_trim"
+                    if proactive_trim is not None
+                    else "prefill_admission_idle_temporaries"
+                ),
+                **(
+                    {"reason": "prefill_proactive_bank_trim"}
+                    if proactive_trim is not None
+                    else {}
+                ),
                 "prompt_tokens": int(prompt_tokens),
                 "prefill_chunk_requested": widths[0],
                 "prefill_chunk_tokens": widths[0],
-                "reclamation_steps": ["engine_idle_temporaries"],
-                "idle_temporaries_released_bytes": early_temps_reclaimed,
+                "reclamation_steps": steps0,
+                **(
+                    {"idle_temporaries_released_bytes": early_temps_reclaimed}
+                    if early_temps_reclaimed > 0
+                    else {}
+                ),
+                **(
+                    {"proactive_bank_trim": proactive_trim}
+                    if proactive_trim is not None
+                    else {}
+                ),
             }
         return None
 
-    identity = dict(restore_identity or {})
-    if (
-        identity.get("require_block_draft_ring")
-        and "has_runtime_block_draft_ring" not in identity
-    ):
-        _ring_store = getattr(runtime, "_mtplx_block_draft_ring_cache", None)
-        identity["has_runtime_block_draft_ring"] = bool(
-            isinstance(_ring_store, Mapping)
-            and _ring_store.get((len(probe_ids), hash(probe_ids))) is not None
-        )
     plan_fn = getattr(session_bank, "restore_plan", None)
 
     def plan_restore() -> dict[str, Any]:
@@ -30532,7 +30680,14 @@ def _run_prefill_admission(
             idle_moved = None
     if chosen is not _ADMISSION_NO_FIT and chosen == widths[0]:
         settle(models[chosen])
-        if early_temps_reclaimed > 0 or early_pool_clear is not None or own_moved is not None or idle_moved is not None:
+        proactive_trim = maybe_proactive_bank_trim()
+        if (
+            early_temps_reclaimed > 0
+            or early_pool_clear is not None
+            or own_moved is not None
+            or idle_moved is not None
+            or proactive_trim is not None
+        ):
             steps0 = ["engine_idle_temporaries"] if early_temps_reclaimed > 0 else []
             if early_pool_clear is not None:
                 steps0.append("allocator_pool")
@@ -30540,6 +30695,8 @@ def _run_prefill_admission(
                 steps0.append("own_session_to_ssd")
             if idle_moved is not None:
                 steps0.append("idle_sessions_to_ssd")
+            if proactive_trim is not None:
+                steps0.append("proactive_bank_trim")
             return {
                 "action": (
                     "prefill_admission_pool_clear"
@@ -30550,9 +30707,18 @@ def _run_prefill_admission(
                         else (
                             "prefill_admission_idle_on_ssd"
                             if idle_moved is not None
-                            else "prefill_admission_idle_temporaries"
+                            else (
+                                "prefill_proactive_bank_trim"
+                                if proactive_trim is not None
+                                else "prefill_admission_idle_temporaries"
+                            )
                         )
                     )
+                ),
+                **(
+                    {"reason": "prefill_proactive_bank_trim"}
+                    if proactive_trim is not None
+                    else {}
                 ),
                 "prompt_tokens": int(prompt_tokens),
                 "prefill_chunk_requested": widths[0],
@@ -30572,6 +30738,11 @@ def _run_prefill_admission(
                 **(
                     {"idle_sessions_moved_to_ssd": idle_moved}
                     if idle_moved is not None
+                    else {}
+                ),
+                **(
+                    {"proactive_bank_trim": proactive_trim}
+                    if proactive_trim is not None
                     else {}
                 ),
             }
@@ -39171,7 +39342,7 @@ def _session_keep_live_refs_for_request(
     source = str(session_source or "")
     if source.startswith("header.") or source.startswith("metadata."):
         return True
-    if source in {"user", "chat_id", "conversation_id"}:
+    if source in {"user", "chat_id", "conversation_id", "claude_code_auxiliary"}:
         return True
     if _anonymous_coding_agent_tool_request(tool_names):
         return True
@@ -44400,6 +44571,18 @@ def _record_synthesized_completion_if_unrecorded(
     if request_observability:
         envelope.update(request_observability)
     envelope.update(stats)
+    # Hydrate prefill/cache outcome before _record_request_metrics pops and
+    # discards dashboard.prefill_outcomes (fixes stop-sequence nonstream and
+    # stream completions logging None/0 for cached_tokens, new_prefill_tokens,
+    # cache_source, prompt_eval_time_s, and /v1/mtplx/prefill_history).
+    outcomes = getattr(getattr(state, "dashboard", None), "prefill_outcomes", None)
+    prefill_outcome = (
+        outcomes.pop(response_id) if outcomes is not None and response_id else None
+    )
+    if isinstance(prefill_outcome, Mapping):
+        for key, value in prefill_outcome.items():
+            if envelope.get(key) is None:
+                envelope[key] = value
     envelope["mode"] = mode
     envelope["request_id"] = response_id
     if session_id is not None:
@@ -44407,6 +44590,34 @@ def _record_synthesized_completion_if_unrecorded(
     envelope.setdefault("prompt_tokens", int(prompt_tokens))
     envelope["completion_tokens"] = completion_tokens
     envelope.setdefault("generated_tokens", completion_tokens)
+    envelope.setdefault("context_len", int(prompt_tokens) + int(completion_tokens))
+    if envelope.get("cached_tokens") is not None and envelope.get("new_prefill_tokens") is None:
+        envelope["new_prefill_tokens"] = max(
+            0, int(prompt_tokens) - int(envelope["cached_tokens"])
+        )
+    if envelope.get("prefill_tok_s") is None:
+        _eval_s = envelope.get("prompt_eval_time_s")
+        _new_pf = envelope.get("new_prefill_tokens")
+        if (
+            isinstance(_eval_s, (int, float))
+            and not isinstance(_eval_s, bool)
+            and float(_eval_s) > 0.0
+            and isinstance(_new_pf, (int, float))
+            and not isinstance(_new_pf, bool)
+            and int(_new_pf) > 0
+        ):
+            envelope["prefill_tok_s"] = int(_new_pf) / float(_eval_s)
+    if envelope.get("prefill_tok_s") is not None:
+        envelope.setdefault("prefill_compute_tok_s", envelope["prefill_tok_s"])
+        envelope.setdefault("prompt_tps", envelope["prefill_tok_s"])
+    if envelope.get("ssd_restore_s") is not None:
+        envelope.setdefault("cache_restore_time_s", float(envelope["ssd_restore_s"]))
+    for mem_key, mem_val in _mlx_allocator_public_stats().items():
+        if envelope.get(mem_key) is None or (
+            mem_key in ("active_memory_bytes", "peak_memory_bytes")
+            and not envelope.get(mem_key)
+        ):
+            envelope[mem_key] = mem_val
     envelope["finish_reason"] = str(
         generated.get("finish_reason") or stats.get("finish_reason") or "stop"
     )
@@ -44436,6 +44647,39 @@ def _record_synthesized_completion_if_unrecorded(
         ):
             envelope["decode_tok_s"] = completion_tokens / float(measured_decode_s)
     envelope.setdefault("decode_tok_s", None)
+    gen_stats = generated.get("stats") if isinstance(generated, dict) else None
+    for sync_key in (
+        "session_cache_hit",
+        "cached_tokens",
+        "new_prefill_tokens",
+        "cache_source",
+        "cache_miss_reason",
+        "ssd_cache_hit",
+        "ssd_cached_tokens",
+        "ssd_restore_s",
+        "ssd_suffix_tokens",
+        "session_restore_served",
+        "prompt_eval_time_s",
+        "cache_restore_time_s",
+        "prefill_tok_s",
+        "prefill_compute_tok_s",
+        "prefill_wall_tok_s",
+        "prompt_tps",
+        "context_len",
+        "active_memory_bytes",
+        "peak_memory_bytes",
+        "cache_memory_bytes",
+    ):
+        if sync_key in envelope and envelope[sync_key] is not None:
+            stats.setdefault(sync_key, envelope[sync_key])
+            if isinstance(gen_stats, dict) and (
+                gen_stats.get(sync_key) is None
+                or (
+                    sync_key in ("active_memory_bytes", "peak_memory_bytes")
+                    and not gen_stats.get(sync_key)
+                )
+            ):
+                gen_stats[sync_key] = envelope[sync_key]
     recorded = _record_request_metrics(state, envelope)
     if recorded is not False:
         if not bool(envelope.get("warmup")):
@@ -58589,6 +58833,20 @@ def create_app(state: ServerState) -> FastAPI:
         resolved_session_id: str | None = None
         resolved_session_source: str | None = None
         resolved_session_diagnostic: dict[str, Any] = {}
+        _session_shape_hints: dict[str, Any] = {
+            "tools_active": bool(tools_active or prompt_tool_specs),
+            "stream": bool(getattr(request, "stream", True)),
+            "max_tokens": _request_max_tokens(request),
+            "thinking_enabled": bool(thinking_enabled),
+        }
+
+        def _side_request_diag_snapshot() -> dict[str, Any]:
+            return {
+                key: resolved_session_diagnostic[key]
+                for key in ("claude_code_side_request", "opencode_side_request")
+                if key in resolved_session_diagnostic
+            }
+
         early_postcommit_handled = False
         early_postcommit_wait: dict[str, Any] | None = None
         early_response_tail_wait: dict[str, Any] | None = None
@@ -58633,7 +58891,8 @@ def create_app(state: ServerState) -> FastAPI:
             # which is the same stream the canonical encode extends.
             try:
                 resolved_session_id, resolved_session_source = (
-                    state.sessions.resolve_session_id(
+                    _call_resolve_session_id(
+                        state.sessions,
                         headers=headers,
                         metadata=metadata,
                         user=_request_extra(request, "user"),
@@ -58641,6 +58900,7 @@ def create_app(state: ServerState) -> FastAPI:
                         conversation_id=_request_extra(request, "conversation_id"),
                         prompt_ids=prompt_ids,
                         diagnostic_out=resolved_session_diagnostic,
+                        **_session_shape_hints,
                     )
                 )
             except Exception:
@@ -58751,6 +59011,7 @@ def create_app(state: ServerState) -> FastAPI:
                     # Resolve the writer before any owner-specific reasoning repair.
                     # The preliminary text prompt contains only placeholder pads.
                     inferred_vision = True
+                    _saved_side = _side_request_diag_snapshot()
                     owner_id = _vision_bank_session_id(
                         state.sessions.bank, raw_expanded_ids, vision_splice,
                         keys=raw_keyed, sessions=state.sessions,
@@ -58758,12 +59019,19 @@ def create_app(state: ServerState) -> FastAPI:
                     if owner_id:
                         resolved_session_id, resolved_session_source = owner_id, "vision_bank_prefix"
                         resolved_session_diagnostic.clear()
+                        resolved_session_diagnostic.update(_saved_side)
                     else:
                         # A shorter text preamble can match exactly before
                         # expansion. Recheck the keyed registry after eviction.
-                        resolved_session_id, resolved_session_source = state.sessions.resolve_session_id(
-                            prompt_ids=raw_keyed, diagnostic_out=resolved_session_diagnostic
+                        resolved_session_id, resolved_session_source = _call_resolve_session_id(
+                            state.sessions,
+                            prompt_ids=raw_keyed,
+                            diagnostic_out=resolved_session_diagnostic,
+                            **_session_shape_hints,
                         )
+                        if _saved_side:
+                            for _sk, _sv in _saved_side.items():
+                                resolved_session_diagnostic.setdefault(_sk, _sv)
             _canonicalized = None
             _compared_stream: list[tuple[int, ...]] = []
             if vision_session_restore is None or prompt_view is not None:
@@ -58813,10 +59081,89 @@ def create_app(state: ServerState) -> FastAPI:
                     vision_session_restore["refused"] = "image_keying_failed"
                 if _served is not None:
                     messages_for_generation, prompt_ids, vision_splice = _served
+                    # Post-canonicalization session re-binding: if raw_keyed diverged
+                    # before an earlier screenshot (tripping unmatched_image_history
+                    # and minting a fresh anon-*), re-check ownership on the
+                    # canonicalized keyed IDs so restore takes zero-copy
+                    # reference_lease instead of cloning the full KV every turn.
+                    if (
+                        not _session_named_by_client(resolved_session_source)
+                        and (
+                            resolved_session_source in _VISION_LINEAGE_OVERRIDE_SOURCES
+                            or resolved_session_source == "new"
+                            or str(resolved_session_id or "").startswith("anon-")
+                        )
+                    ):
+                        canon_keyed = list(map(int, _canonicalized[1]))
+                        _saved_side = _side_request_diag_snapshot()
+                        _rebound_owner_id = (
+                            _vision_bank_session_id(
+                                state.sessions.bank,
+                                prompt_ids,
+                                vision_splice,
+                                keys=canon_keyed,
+                                sessions=state.sessions,
+                            )
+                            if getattr(state.sessions, "bank", None) is not None
+                            else None
+                        )
+                        if _rebound_owner_id:
+                            if _rebound_owner_id != resolved_session_id:
+                                early_postcommit_handled = False
+                            resolved_session_id, resolved_session_source = (
+                                _rebound_owner_id,
+                                "vision_bank_prefix",
+                            )
+                            resolved_session_diagnostic.clear()
+                            resolved_session_diagnostic.update(_saved_side)
+                        else:
+                            _rebind_diag: dict[str, Any] = {}
+                            _rebound_id, _rebound_source = _call_resolve_session_id(
+                                state.sessions,
+                                prompt_ids=canon_keyed,
+                                diagnostic_out=_rebind_diag,
+                                **_session_shape_hints,
+                            )
+                            if _rebound_source != "new":
+                                if _rebound_id != resolved_session_id:
+                                    early_postcommit_handled = False
+                                resolved_session_id, resolved_session_source = (
+                                    _rebound_id,
+                                    _rebound_source,
+                                )
+                                resolved_session_diagnostic.clear()
+                                resolved_session_diagnostic.update(_saved_side)
+                                resolved_session_diagnostic.update(_rebind_diag)
                 else:
                     prompt_ids = raw_expanded_ids
             elif _canonicalized is not None:
                 messages_for_generation, prompt_ids = _canonicalized
+                if (
+                    not _session_named_by_client(resolved_session_source)
+                    and (
+                        resolved_session_source in _VISION_LINEAGE_OVERRIDE_SOURCES
+                        or resolved_session_source == "new"
+                        or str(resolved_session_id or "").startswith("anon-")
+                    )
+                ):
+                    _saved_side = _side_request_diag_snapshot()
+                    _rebind_diag = {}
+                    _rebound_id, _rebound_source = _call_resolve_session_id(
+                        state.sessions,
+                        prompt_ids=prompt_ids,
+                        diagnostic_out=_rebind_diag,
+                        **_session_shape_hints,
+                    )
+                    if _rebound_source != "new":
+                        if _rebound_id != resolved_session_id:
+                            early_postcommit_handled = False
+                        resolved_session_id, resolved_session_source = (
+                            _rebound_id,
+                            _rebound_source,
+                        )
+                        resolved_session_diagnostic.clear()
+                        resolved_session_diagnostic.update(_saved_side)
+                        resolved_session_diagnostic.update(_rebind_diag)
             ttft_clock.mark("canonicalize")
         if vision_images and vision_splice is None:
             # Off the event loop (#487): the tower forwards for every image
@@ -59112,7 +59459,8 @@ def create_app(state: ServerState) -> FastAPI:
                     resolved_session_source,
                 )
             else:
-                session_id, session_source = state.sessions.resolve_session_id(
+                session_id, session_source = _call_resolve_session_id(
+                    state.sessions,
                     headers=headers,
                     metadata=metadata,
                     user=_request_extra(request, "user"),
@@ -59120,18 +59468,21 @@ def create_app(state: ServerState) -> FastAPI:
                     conversation_id=_request_extra(request, "conversation_id"),
                     prompt_ids=prompt_ids,
                     diagnostic_out=resolved_session_diagnostic,
+                    **_session_shape_hints,
                 )
             if (
                 vision_cache_keying
                 and session_source in _VISION_LINEAGE_OVERRIDE_SOURCES
                 and not (vision_session_restore and vision_session_restore["enabled"])
             ):
+                _saved_side = _side_request_diag_snapshot()
                 bank_session_id = _vision_bank_session_id(
                     state.sessions.bank, prompt_ids, vision_splice, sessions=state.sessions
                 )
                 if bank_session_id:
                     session_id, session_source = bank_session_id, "vision_bank_prefix"
                     resolved_session_diagnostic.clear()
+                    resolved_session_diagnostic.update(_saved_side)
             session = state.sessions.get_or_create(session_id)
             session.last_cache_miss_reason = cache_miss_reason
             session.last_restore_mode = session_restore_mode
@@ -59205,6 +59556,16 @@ def create_app(state: ServerState) -> FastAPI:
                 request_observability["request_session_keep_live_ref_reason"] = (
                     "opencode_tool_snapshot_only"
                 )
+        _claude_side_diag = resolved_session_diagnostic.get("claude_code_side_request")
+        ephemeral_claude_side_request = bool(
+            isinstance(_claude_side_diag, Mapping)
+            and _claude_side_diag.get("ephemeral") is True
+        )
+        if ephemeral_claude_side_request:
+            session_keep_live_ref = False
+            request_observability["request_session_keep_live_ref_reason"] = (
+                "claude_code_ephemeral_side_request"
+            )
         request_observability["request_session_keep_live_ref"] = bool(
             session_keep_live_ref
         )
@@ -59251,10 +59612,18 @@ def create_app(state: ServerState) -> FastAPI:
                 and getattr(vision_splice, "dense_mrope", None) is not None
             ),
         )
+        if session_source == "claude_code_auxiliary" and not read_only_force_answer_contract_active:
+            # Recurring large auxiliary calls reuse one pooled slot via
+            # reference_lease; keep prompt-prefix banking on for that slot.
+            commit_prompt_prefix = True
         if read_only_force_answer_contract_active:
             # The forced-answer contract is a transient generation aid. OpenCode
             # will not echo it on the next turn, so caching it as a session
             # prefix turns a real follow-up into a low-boundary cache hit.
+            commit_prompt_prefix = False
+        if ephemeral_claude_side_request:
+            # Throwaway <4K side requests (titles, command-prefix checks) must
+            # not pollute session_bank or pin live RAM leases.
             commit_prompt_prefix = False
         request_observability["request_commit_prompt_prefix"] = bool(
             commit_prompt_prefix
@@ -59719,6 +60088,7 @@ def create_app(state: ServerState) -> FastAPI:
                     session_draft_head_identity=state.draft_head_identity,
                     session_policy_fingerprint=session_restore_policy_fingerprint,
                     background_request=background,
+                    commit_final_state_to_bank=not ephemeral_claude_side_request,
                     commit_prompt_prefix_to_bank=commit_prompt_prefix,
                     session_keep_live_ref=session_keep_live_ref,
                     vision_splice=vision_splice,
@@ -59771,6 +60141,7 @@ def create_app(state: ServerState) -> FastAPI:
                     session_template_hash=state.template_hash,
                     session_draft_head_identity=state.draft_head_identity,
                     session_policy_fingerprint=session_restore_policy_fingerprint,
+                    commit_final_state_to_bank=not ephemeral_claude_side_request,
                     commit_prompt_prefix_to_bank=commit_prompt_prefix,
                     session_keep_live_ref=session_keep_live_ref,
                     vision_splice=vision_splice,
@@ -59819,6 +60190,12 @@ def create_app(state: ServerState) -> FastAPI:
             stream_response: bool = False,
         ) -> None:
             if session is None:
+                return
+            if ephemeral_claude_side_request:
+                generated.setdefault("stats", {})["session_postcommit_snapshot"] = {
+                    "stored": False,
+                    "reason": "claude_code_ephemeral_side_request",
+                }
                 return
             if vision_splice is not None and not _vision_session_cache_enabled():
                 # Legacy bypass: without content keying a stored vision
@@ -61067,6 +61444,7 @@ def create_app(state: ServerState) -> FastAPI:
                                 session_draft_head_identity=state.draft_head_identity,
                                 session_policy_fingerprint=session_restore_policy_fingerprint,
                                 background_request=background,
+                                commit_final_state_to_bank=not ephemeral_claude_side_request,
                                 commit_prompt_prefix_to_bank=commit_prompt_prefix,
                                 session_keep_live_ref=session_keep_live_ref,
                                 vision_splice=vision_splice,
@@ -61131,6 +61509,18 @@ def create_app(state: ServerState) -> FastAPI:
                                 queue.put(("done", generated))
                                 commit_event.wait()
                                 if commit_state["commit"]:
+                                    if ephemeral_claude_side_request:
+                                        postcommit = {
+                                            "stored": False,
+                                            "reason": "claude_code_ephemeral_side_request",
+                                        }
+                                        generated["stats"][
+                                            "session_postcommit_snapshot"
+                                        ] = postcommit
+                                        hand_off_commit(
+                                            "committed", generated, postcommit
+                                        )
+                                        return
                                     assistant_history_content = str(
                                         commit_state.get("assistant_history_content")
                                         or ""
@@ -64895,6 +65285,14 @@ def create_app(state: ServerState) -> FastAPI:
                 on_disconnect=mark_nonstream_client_disconnected,
             )
         )
+        def nonstream_on_prefill(progress: dict[str, Any]) -> None:
+            _dashboard_publish_prefill(
+                state,
+                request_id=response_id,
+                session_id=None,
+                payload=progress,
+            )
+
         nonstream_started_s = time.perf_counter()
         try:
             generated = await asyncio.to_thread(
@@ -64917,6 +65315,7 @@ def create_app(state: ServerState) -> FastAPI:
                     resolved_mtp_depth=effective_request_depth,
                     request_observability=request_observability,
                     token_callback=nonstream_on_tokens,
+                    prefill_callback=nonstream_on_prefill,
                     first_token_logprobs_top_k=requested_logprobs,
                     cancel_event=cancel_event,
                     # Pre-change equivalence: the callback (and so the
