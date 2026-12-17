@@ -1,0 +1,846 @@
+"""Regression tests for Lane C fixes:
+1. Live-reference leases participate in prefix superseding (including across
+   anon-* session IDs) and per-session entry retention.
+2. Shorter active-pin TTL (60s default) for anon-* sessions, shrink_to_bytes
+   deprioritization and over-budget fallback for anon-* entries, and Metal
+   cache clearing after >= 256 MiB live-ref eviction.
+3. Accurate held_nbytes accounting in run_live_ref_spill, fast block-level
+   resume after ColdEncodeInterrupted, and fresh generation-final spill
+   scheduling after ssd_spill_lease_advanced.
+4. SSD eviction prioritizes dead-model-path foreign entries, then zero-hit
+   foreign entries, then used foreign entries, before active-model entries,
+   statting each unique model_path at most once.
+"""
+
+from __future__ import annotations
+
+import gc
+import hashlib
+import json
+import time
+import weakref
+from pathlib import Path
+from types import SimpleNamespace
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+import mtplx.session_bank as sb
+from mtplx.cache_bank.codec import ColdEncodeInterrupted
+from mtplx.cache_bank.cold_tier import ServerIdentity, SessionBankColdTier
+from mtplx.cache_state import CacheSnapshot
+from mtplx.session_bank import (
+    DEFAULT_ACTIVE_SESSION_PIN_TTL_S,
+    DEFAULT_ANON_ACTIVE_SESSION_PIN_TTL_S,
+    EVICT_LIVE_REF_CLEAR_CACHE_MIN_BYTES,
+    SessionBank,
+)
+
+GIB = 1 << 30
+MIB = 1 << 20
+DAY_S = 86400.0
+
+
+class _LiveKV:
+    """Minimal trimmable live KV cache double with explicit byte accounting."""
+
+    def __init__(self, nbytes: int, offset: int = 0, *, one_copy: bool = False) -> None:
+        self._nbytes = int(nbytes)
+        self.offset = int(offset)
+        self.one_copy_store = bool(one_copy)
+
+    @property
+    def nbytes(self) -> int:
+        return self._nbytes
+
+    @property
+    def state(self):
+        raise RuntimeError("Paged KV cache attempted to materialize active K/V arrays")
+
+    def is_trimmable(self) -> bool:
+        return True
+
+    def trim(self, n: int) -> int:
+        self.offset -= int(n)
+        return int(n)
+
+
+class _RecurrentLayer:
+    state = ()
+
+    def is_trimmable(self) -> bool:
+        return False
+
+
+class _RealBlockKV:
+    """Real MLX 4D KV cache leaf with axis-2 blocks for SSD spill tests."""
+
+    def __init__(
+        self,
+        *,
+        seq_len: int = 1024,
+        heads: int = 2,
+        dim: int = 16,
+        seed: int = 1,
+        one_copy: bool = True,
+    ) -> None:
+        rng = np.random.default_rng(seed)
+        k = mx.array(rng.standard_normal((1, heads, seq_len, dim)).astype(np.float32)).astype(
+            mx.bfloat16
+        )
+        v = mx.array(rng.standard_normal((1, heads, seq_len, dim)).astype(np.float32)).astype(
+            mx.bfloat16
+        )
+        mx.eval(k, v)
+        self.state = (k, v)
+        self.meta_state = {"offset": int(seq_len)}
+        self.offset = int(seq_len)
+        self.one_copy_store = bool(one_copy)
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.state[0].nbytes + self.state[1].nbytes)
+
+    def is_trimmable(self) -> bool:
+        return True
+
+    def trim(self, n: int) -> int:
+        self.offset -= int(n)
+        return int(n)
+
+
+class _Runtime:
+    model_path = Path("models/example")
+    mtp_enabled = True
+
+    def make_cache(self):
+        return [_LiveKV(0)]
+
+    def make_mtp_cache(self):
+        return [_LiveKV(0)]
+
+
+RUNTIME = _Runtime()
+
+
+def _released(ref: "weakref.ReferenceType") -> bool:
+    gc.collect()
+    return ref() is None
+
+
+def _bits_equal(a: mx.array, b: mx.array) -> bool:
+    if a.dtype != b.dtype or a.shape != b.shape:
+        return False
+    view = {2: mx.uint16, 4: mx.uint32}[a.dtype.size]
+    return bool(mx.array_equal(a.view(view), b.view(view)).item())
+
+
+def _put_lease(
+    bank: SessionBank,
+    tokens,
+    *,
+    session_id: str,
+    nbytes: int = 7 * GIB,
+    recurrent: bool = False,
+    policy_fingerprint: str | None = "thinking=1;effort=high",
+    template_hash: str | None = "tpl-a",
+    mtp_cache=None,
+    gdn_boundaries=None,
+):
+    cache = [_LiveKV(nbytes, offset=len(tokens))]
+    if recurrent:
+        cache.append(_RecurrentLayer())
+    entry = bank.put(
+        runtime=RUNTIME,
+        token_ids=list(tokens),
+        cache=cache,
+        logits=None,
+        hidden=None,
+        keep_live_ref=True,
+        session_id=session_id,
+        template_hash=template_hash,
+        policy_fingerprint=policy_fingerprint,
+        mtp_history_cache_ref=mtp_cache,
+        snapshot_epoch=len(tokens),
+        gdn_boundaries=gdn_boundaries,
+        nbytes_override=nbytes,
+    )
+    assert entry is not None and entry.live_ref_only is True
+    return entry, cache
+
+
+# --------------------------------------------------------------------------
+# Fix 1: live_ref_only superseding & per-session retention
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("recurrent", [False, True], ids=["attention", "hybrid_gdn"])
+def test_live_ref_supersedes_shorter_cross_anon_leases_and_releases_refs(recurrent: bool):
+    bank = SessionBank(max_entries=16, max_bytes=64 * GIB, per_session_max_bytes=2 * GIB)
+    b1 = [(10, CacheSnapshot((), ()), None)] if recurrent else None
+    b2 = [(12, CacheSnapshot((), ()), None)] if recurrent else None
+    b3 = [(16, CacheSnapshot((), ()), None)] if recurrent else None
+
+    mtp1 = [_LiveKV(64 * MIB, offset=20)]
+    e1, c1 = _put_lease(
+        bank,
+        range(20),
+        session_id="anon-f6a3",
+        recurrent=recurrent,
+        mtp_cache=mtp1,
+        gdn_boundaries=b1,
+    )
+    ref_c1 = weakref.ref(c1[0])
+    ref_mtp1 = weakref.ref(mtp1[0])
+    del c1, mtp1
+
+    mtp2 = [_LiveKV(64 * MIB, offset=24)]
+    e2, c2 = _put_lease(
+        bank,
+        range(24),
+        session_id="anon-4108",
+        recurrent=recurrent,
+        mtp_cache=mtp2,
+        gdn_boundaries=b2,
+    )
+    ref_c2 = weakref.ref(c2[0])
+    ref_mtp2 = weakref.ref(mtp2[0])
+    del c2, mtp2
+
+    assert len(bank) == 1
+    assert set(bank._entries) == {e2.token_ids}
+    assert e1.cache_ref is None and e1.mtp_history_cache_ref is None
+    assert _released(ref_c1) and _released(ref_mtp1)
+    assert bank.eviction_log[-1]["reason"] == "superseded_by_longer_prefix"
+    assert bank.eviction_log[-1]["session_id"] == "anon-f6a3"
+
+    e3, _c3 = _put_lease(
+        bank,
+        range(30),
+        session_id="anon-3b27",
+        recurrent=recurrent,
+        gdn_boundaries=b3,
+    )
+    assert len(bank) == 1
+    assert set(bank._entries) == {e3.token_ids}
+    assert e2.cache_ref is None and e2.mtp_history_cache_ref is None
+    assert _released(ref_c2) and _released(ref_mtp2)
+    assert bank.total_nbytes == e3.held_nbytes
+
+
+def test_live_ref_supersede_keeps_policy_mismatched_and_divergent_leases():
+    bank = SessionBank(max_entries=16, max_bytes=64 * GIB, per_session_max_bytes=2 * GIB)
+    sidecar, _ = _put_lease(
+        bank,
+        range(10),
+        session_id="anon-side",
+        nbytes=3 * GIB,
+        policy_fingerprint="thinking=0;effort=off",
+    )
+    divergent, _ = _put_lease(
+        bank,
+        [1, 2, 3, 999],
+        session_id="anon-div",
+        nbytes=3 * GIB,
+        policy_fingerprint="thinking=1;effort=high",
+    )
+    main, _ = _put_lease(
+        bank,
+        range(20),
+        session_id="anon-main",
+        nbytes=7 * GIB,
+        policy_fingerprint="thinking=1;effort=high",
+    )
+
+    assert set(bank._entries) == {sidecar.token_ids, divergent.token_ids, main.token_ids}
+
+
+def test_live_ref_supersede_does_not_erase_durable_snapshots():
+    bank = SessionBank(max_entries=16, max_bytes=64 * GIB, per_session_max_bytes=2 * GIB)
+    durable = bank.put(
+        runtime=RUNTIME,
+        token_ids=list(range(10)),
+        cache=[],
+        logits=None,
+        hidden=None,
+        session_id="named-1",
+        template_hash="tpl-a",
+        policy_fingerprint="thinking=1;effort=high",
+        nbytes_override=128,
+    )
+    assert durable is not None and durable.live_ref_only is False
+
+    lease, _ = _put_lease(bank, range(16), session_id="anon-ext", nbytes=3 * GIB)
+    assert set(bank._entries) == {durable.token_ids, lease.token_ids}
+
+
+def test_per_session_entry_retention_caps_live_ref_entries():
+    bank = SessionBank(max_entries=16, max_bytes=64 * GIB, per_session_max_bytes=2 * GIB)
+    bank.per_session_max_entries = 2
+
+    # Populate three live_ref_only leases under one session_id and verify
+    # _enforce_session_entry_retention bounds them while protecting protected_tokens.
+    leases = []
+    refs = []
+    for idx in range(3):
+        cache = [_LiveKV(GIB, offset=10)]
+        refs.append(weakref.ref(cache[0]))
+        entry = sb.SessionBankEntry(
+            token_ids=(100 + idx, 1, 2),
+            token_hash=f"h-{idx}",
+            model_path=str(RUNTIME.model_path),
+            mtp_enabled=True,
+            hidden_variant=None,
+            cache_snapshot=CacheSnapshot(states=(), meta_states=()),
+            logits=None,
+            hidden=None,
+            cache_ref=cache,
+            live_ref_only=True,
+            lease_pinned_nbytes=GIB,
+            session_id="sess-cap",
+            last_access_s=float(idx + 1),
+            created_at_s=float(idx + 1),
+        )
+        bank._entries[entry.token_ids] = entry
+        leases.append(entry)
+        del cache
+
+    bank._enforce_session_entry_retention(
+        "sess-cap", protected_tokens=leases[0].token_ids
+    )
+    assert len(bank) == 2
+    assert leases[0].token_ids in bank._entries  # protected_tokens kept even though oldest
+    assert leases[2].token_ids in bank._entries  # newest kept
+    assert leases[1].token_ids not in bank._entries
+    assert leases[1].cache_ref is None
+    assert _released(refs[1])
+    assert bank.eviction_log[-1]["reason"] == "session_entry_retention"
+
+
+# --------------------------------------------------------------------------
+# Fix 2: anon-* 60s active pin TTL, shrink_to_bytes fallback & clear_cache
+# --------------------------------------------------------------------------
+
+
+def test_anon_active_pin_ttl_defaults_to_60s_and_env_override(monkeypatch):
+    monkeypatch.delenv("MTPLX_ANON_ACTIVE_SESSION_PIN_TTL_S", raising=False)
+    monkeypatch.delenv("MTPLX_SESSION_BANK_ACTIVE_PIN_TTL_S", raising=False)
+    bank = SessionBank(max_entries=8, max_bytes=16 * GIB, per_session_max_bytes=8 * GIB)
+    assert bank.active_pin_ttl_s == DEFAULT_ACTIVE_SESSION_PIN_TTL_S == 600.0
+    assert bank.anon_active_pin_ttl_s == DEFAULT_ANON_ACTIVE_SESSION_PIN_TTL_S == 60.0
+    assert bank.to_dict()["anon_active_pin_ttl_s"] == 60.0
+
+    bank._touch_session("named-sess")
+    bank._touch_session("anon-ephemeral")
+    assert {"named-sess", "anon-ephemeral"} <= bank._active_session_ids()
+
+    # After 65 s, anon-* expires while named stays pinned for 600 s.
+    bank._session_last_active["named-sess"] -= 65.0
+    bank._session_last_active["anon-ephemeral"] -= 65.0
+    active = bank._active_session_ids()
+    assert "named-sess" in active
+    assert "anon-ephemeral" not in active
+
+    monkeypatch.setenv("MTPLX_ANON_ACTIVE_SESSION_PIN_TTL_S", "15")
+    custom = SessionBank(max_entries=8, max_bytes=16 * GIB, per_session_max_bytes=8 * GIB)
+    assert custom.anon_active_pin_ttl_s == 15.0
+    custom._touch_session("anon-short")
+    custom._session_last_active["anon-short"] -= 20.0
+    assert "anon-short" not in custom._active_session_ids()
+
+
+def test_shrink_to_bytes_deprioritizes_anon_and_unsticks_protect_active():
+    bank = SessionBank(max_entries=16, max_bytes=64 * GIB, per_session_max_bytes=2 * GIB)
+    named, _ = _put_lease(bank, [1, 1, 1], session_id="named-main", nbytes=3 * GIB)
+    anon_old, c_old = _put_lease(bank, [2, 2, 2], session_id="anon-old", nbytes=3 * GIB)
+    anon_new, _ = _put_lease(bank, [3, 3, 3], session_id="anon-new", nbytes=3 * GIB)
+    anon_keep, _ = _put_lease(bank, [4, 4, 4], session_id="anon-keep", nbytes=3 * GIB)
+    ref_old = weakref.ref(c_old[0])
+    del c_old
+
+    # Make named the oldest by last_access_s: anon-* must still go first.
+    named.last_access_s = 1.0
+    anon_old.last_access_s = 10.0
+    anon_new.last_access_s = 20.0
+    anon_keep.last_access_s = 5.0
+
+    # protect_active=True with all sessions active: must fall back to oldest
+    # non-protected anon-* entries instead of stalling with 12 GiB stuck in RAM.
+    evicted = bank.shrink_to_bytes(
+        6 * GIB,
+        reason="dynamic_ceiling",
+        protect_active=True,
+        protect_session_ids={"anon-keep"},
+    )
+    assert evicted == 2
+    assert {e.session_id for e in bank._entries.values()} == {"named-main", "anon-keep"}
+    assert _released(ref_old)
+
+    # With only named-main and keep_sessions remaining, protect_active=True
+    # refuses to touch named-main.
+    assert (
+        bank.shrink_to_bytes(
+            0,
+            reason="dynamic_ceiling",
+            protect_active=True,
+            protect_session_ids={"anon-keep"},
+        )
+        == 0
+    )
+    assert {e.session_id for e in bank._entries.values()} == {"named-main", "anon-keep"}
+
+    # Under non-protect_active real pressure, active anon-* still evicts ahead
+    # of an older active named session.
+    evicted2 = bank.shrink_to_bytes(3 * GIB, reason="memory_pressure", protect_active=False)
+    assert evicted2 == 1
+    assert {e.session_id for e in bank._entries.values()} == {"named-main"}
+
+
+def test_shrink_to_bytes_prefill_admission_preserves_active_anon_for_write_out():
+    bank = SessionBank(max_entries=16, max_bytes=64 * GIB, per_session_max_bytes=2 * GIB)
+    _put_lease(bank, [5, 5, 5], session_id="anon-active", nbytes=3 * GIB)
+    assert (
+        bank.shrink_to_bytes(0, reason="prefill_admission", protect_active=True) == 0
+    )
+    assert len(bank) == 1
+
+
+def test_live_ref_eviction_calls_mlx_clear_cache_above_threshold(monkeypatch):
+    calls: list[int] = []
+    cache_mem = {"bytes": 512 * MIB}
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: cache_mem["bytes"])
+    monkeypatch.setattr(mx, "clear_cache", lambda: calls.append(1))
+    metal = getattr(mx, "metal", None)
+    if metal is not None and hasattr(metal, "is_available"):
+        monkeypatch.setattr(metal, "is_available", lambda: True)
+
+    # Below 256 MiB threshold -> no clear_cache call.
+    bank_small = SessionBank(
+        max_entries=8, max_bytes=4 * GIB, per_session_max_bytes=64 * MIB
+    )
+    _put_lease(
+        bank_small,
+        [1, 2, 3],
+        session_id="anon-small",
+        nbytes=EVICT_LIVE_REF_CLEAR_CACHE_MIN_BYTES - MIB,
+    )
+    assert bank_small.shrink_to_bytes(0) == 1
+    assert calls == []
+
+    # >= 256 MiB but MLX cache_memory == 0 (CPU/mock test) -> skipped cleanly.
+    cache_mem["bytes"] = 0
+    bank_zero = SessionBank(
+        max_entries=8, max_bytes=8 * GIB, per_session_max_bytes=64 * MIB
+    )
+    _put_lease(bank_zero, [1, 2, 3], session_id="anon-big", nbytes=512 * MIB)
+    assert bank_zero.shrink_to_bytes(0) == 1
+    assert calls == []
+
+    # >= 256 MiB with active MLX cache_memory > 0 -> called for shrink_to_bytes,
+    # _evict_if_needed, and _supersede_contained_prefixes.
+    cache_mem["bytes"] = 512 * MIB
+    bank = SessionBank(
+        max_entries=8, max_bytes=1 * GIB, per_session_max_bytes=64 * MIB
+    )
+    _put_lease(bank, [1, 2, 3], session_id="anon-a", nbytes=512 * MIB)
+    assert bank.shrink_to_bytes(0) == 1
+    assert len(calls) == 1
+
+    # _supersede_contained_prefixes freeing >= 256 MiB live-ref lease:
+    _put_lease(bank, [10, 11, 12], session_id="anon-s1", nbytes=512 * MIB)
+    _put_lease(bank, [10, 11, 12, 13], session_id="anon-s2", nbytes=512 * MIB)
+    assert len(calls) == 2
+
+    # _evict_if_needed freeing >= 256 MiB live-ref lease:
+    _put_lease(bank, [20, 21, 22], session_id="anon-b1", nbytes=768 * MIB)
+    assert len(calls) == 3
+
+
+# --------------------------------------------------------------------------
+# Fix 3: held_nbytes quota check, interrupted spill resume, lease_advanced
+# --------------------------------------------------------------------------
+
+
+def test_run_live_ref_spill_uses_held_nbytes_for_one_copy_quota_checks(
+    tmp_path, monkeypatch
+):
+    # Hourly write budget smaller than the one-copy lease's held_nbytes:
+    # previously nbytes=0 bypassed _admit_hourly completely!
+    kv = _RealBlockKV(seq_len=512, heads=2, dim=16, seed=11, one_copy=True)
+    assert kv.nbytes > 1024
+    monkeypatch.setenv("MTPLX_SSD_WRITE_BUDGET_PER_HOUR", "128")
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "quota", mode="on", min_prefix_tokens=2, block_size=256
+    )
+    try:
+        seen_nbytes: list[int] = []
+        orig_spill = cold.spill_entry
+
+        def spy_spill(entry, **kwargs):
+            seen_nbytes.append(int(getattr(entry, "nbytes", -1)))
+            return orig_spill(entry, **kwargs)
+
+        cold.spill_entry = spy_spill  # type: ignore[assignment]
+        jobs = []
+        bank = SessionBank(
+            max_bytes=64 * MIB, per_session_max_bytes=32 * MIB, cold_tier=cold
+        )
+        bank.cold_enqueue_dispatch = jobs.append
+
+        entry = bank.put(
+            runtime=RUNTIME,
+            token_ids=list(range(512)),
+            cache=[kv],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            keep_live_ref=True,
+            session_id="s-quota",
+            snapshot_epoch=512,
+        )
+        assert entry is not None and entry.live_ref_only is True
+        assert entry.oversized_nbytes == 0
+        assert entry.held_nbytes >= kv.nbytes
+        assert len(jobs) == 1
+
+        assert jobs[0]() is False
+        assert seen_nbytes == [entry.held_nbytes]
+        assert cold.stats()["skipped_write_budget"] == 1
+        assert cold.stats().get("spill_writes_completed", 0) == 0
+    finally:
+        cold.close()
+
+
+def test_interrupted_spill_fast_resumes_existing_blobs_and_recovers_missing_blob(
+    tmp_path,
+):
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "resume", mode="on", min_prefix_tokens=2, block_size=256
+    )
+    try:
+        kv = _RealBlockKV(seq_len=1024, heads=2, dim=16, seed=42, one_copy=True)
+        logits = mx.arange(16, dtype=mx.float32).reshape(1, 16)
+        hidden = mx.ones((1, 8), dtype=mx.bfloat16)
+        bank = SessionBank(max_bytes=64 * MIB, per_session_max_bytes=32 * MIB)
+        entry = bank.put(
+            runtime=RUNTIME,
+            token_ids=list(range(1024)),
+            cache=[kv],
+            logits=logits,
+            hidden=hidden,
+            keep_live_ref=True,
+            session_id="s-resume",
+            template_hash="tpl-r",
+            policy_fingerprint="pol-r",
+            snapshot_epoch=1024,
+        )
+        assert entry is not None and entry.live_ref_only is True
+        from mtplx.cache_state import snapshot_cache_lazy_hybrid
+
+        view = sb.replace(
+            entry,
+            cache_snapshot=snapshot_cache_lazy_hybrid(entry.cache_ref),
+            nbytes=entry.held_nbytes,
+            live_ref_only=False,
+            cache_ref=None,
+            mtp_history_cache_ref=None,
+        )
+
+        # Attempt 1: interrupt after 3 blobs hit disk.
+        written_attempt1: list[str] = []
+        orig_write_blob = cold._write_blob
+
+        def write_spy_1(digest: str, raw: bytes) -> bool:
+            res = orig_write_blob(digest, raw)
+            written_attempt1.append(digest)
+            return res
+
+        cold._write_blob = write_spy_1  # type: ignore[assignment]
+        cold.foreground_busy = lambda: len(written_attempt1) >= 3
+        with pytest.raises(ColdEncodeInterrupted):
+            cold.spill_entry(view, capabilities=["ar_insert"], raise_on_yield=True)
+        assert len(written_attempt1) == 3
+        assert cold.stats()["encode_yields_foreground"] == 1
+        assert cold.stats().get("spill_writes_completed", 0) == 0
+        assert (
+            cold.lookup(
+                list(range(1024)),
+                model_path=str(RUNTIME.model_path),
+                mtp_enabled=True,
+                template_hash="tpl-r",
+                policy_fingerprint="pol-r",
+            )
+            is None
+        )
+
+        # Delete 1 of the 3 blobs to also verify self-healing if orphan cleanup
+        # removed a blob between preemption and retry; the other 2 must fast-resume.
+        deleted_digest = written_attempt1[0]
+        resumed_expected = set(written_attempt1[1:])
+        cold._blob_path(deleted_digest).unlink()
+
+        # Attempt 2: foreground clears; already-flushed blobs are NOT rewritten!
+        written_attempt2: list[str] = []
+
+        def write_spy_2(digest: str, raw: bytes) -> bool:
+            written_attempt2.append(digest)
+            return orig_write_blob(digest, raw)
+
+        cold._write_blob = write_spy_2  # type: ignore[assignment]
+        cold.foreground_busy = lambda: False
+        assert cold.spill_entry(view, capabilities=["ar_insert"], raise_on_yield=True) is True
+
+        # The 2 surviving blobs were skipped without calling _write_blob; the
+        # deleted blob was cleanly re-materialized and written.
+        assert resumed_expected.isdisjoint(set(written_attempt2))
+        assert deleted_digest in written_attempt2
+
+        stats = cold.stats()
+        assert stats["spill_writes_completed"] == 1
+        assert stats["spill_resumed_blobs"] == 2
+        assert stats["spill_resumed_bytes"] > 0
+
+        # Restored tensors are bit-identical to the original KV/logits/hidden.
+        record = cold.lookup(
+            list(range(1024)),
+            model_path=str(RUNTIME.model_path),
+            mtp_enabled=True,
+            template_hash="tpl-r",
+            policy_fingerprint="pol-r",
+        )
+        assert record is not None
+        (rk, rv) = record.cache_snapshot.states[0]
+        assert _bits_equal(rk, kv.state[0])
+        assert _bits_equal(rv, kv.state[1])
+        assert _bits_equal(record.logits, logits)
+        assert _bits_equal(record.hidden, hidden)
+    finally:
+        cold.close()
+
+
+def test_prompt_spill_lease_advanced_then_generation_final_spills_fresh(tmp_path):
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "advance", mode="on", min_prefix_tokens=2, block_size=256
+    )
+    try:
+        jobs = []
+        bank = SessionBank(
+            max_bytes=64 * MIB, per_session_max_bytes=32 * MIB, cold_tier=cold
+        )
+        bank.cold_enqueue_dispatch = jobs.append
+
+        kv = _RealBlockKV(seq_len=16, heads=1, dim=8, seed=7, one_copy=True)
+        kv.offset = 12
+        # Step 1: pre-decode prompt-prefix put schedules gen=1.
+        prompt_entry = bank.put(
+            runtime=RUNTIME,
+            token_ids=list(range(12)),
+            cache=[kv],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=None,
+            keep_live_ref=True,
+            session_id="sess-adv",
+            template_hash="tpl-a",
+            policy_fingerprint="pol-a",
+            snapshot_epoch=12,
+        )
+        assert prompt_entry is not None and prompt_entry.live_ref_only is True
+        assert len(jobs) == 1
+        gen_after_prompt = bank.persistence_generation("ssd_cold:sess-adv")
+        assert gen_after_prompt == 1
+
+        # Step 2: decode advances the live cache in place (+4 tokens).
+        kv.offset = 16
+        assert jobs[0]() is False
+        assert bank.eviction_log[-1]["reason"] == "ssd_spill_lease_advanced"
+        assert cold.stats().get("spill_writes_completed", 0) == 0
+
+        # Step 3: generation-final commit schedules a fresh spill with bumped gen.
+        final_entry = bank.put(
+            runtime=RUNTIME,
+            token_ids=list(range(16)),
+            cache=[kv],
+            logits=mx.full((1, 8), 2.0, dtype=mx.float16),
+            hidden=None,
+            keep_live_ref=True,
+            session_id="sess-adv",
+            template_hash="tpl-a",
+            policy_fingerprint="pol-a",
+            snapshot_epoch=16,
+        )
+        assert final_entry is not None and final_entry.live_ref_only is True
+        assert len(jobs) == 2
+        assert bank.persistence_generation("ssd_cold:sess-adv") == gen_after_prompt + 1
+
+        assert jobs[1]() is True
+        assert final_entry.cold_encode_completed_at is not None
+        assert cold.stats()["spill_writes_completed"] == 1
+        assert cold.is_published(final_entry)
+    finally:
+        cold.close()
+
+
+# --------------------------------------------------------------------------
+# Fix 4: Dead-model-path & foreign hits==0 SSD eviction priority
+# --------------------------------------------------------------------------
+
+
+def _seed_cold_entry(
+    tier: SessionBankColdTier,
+    name: str,
+    *,
+    model_path: str,
+    age_days: float,
+    hits: int = 0,
+) -> None:
+    raw = f"{name}-payload".encode() * 128
+    digest = hashlib.sha256(raw).hexdigest()
+    entry = SimpleNamespace(
+        token_ids=(1, 2, 3),
+        nbytes=len(raw),
+        model_path=model_path,
+        mtp_enabled=False,
+        draft_head_identity="draft-a",
+        policy_fingerprint="template=tpl-a;draft_head=draft-a",
+        snapshot_epoch=0,
+        session_id=name,
+    )
+    metadata = tier._metadata_for_entry(entry, capabilities=(), payload_nbytes=len(raw))
+    metadata["entry_id"] = name
+    metadata["entry_dir"] = f"entries/{name[:2]}/{name}"
+    directory = tier.base_dir / metadata["entry_dir"]
+    directory.mkdir(parents=True)
+    tier._write_blob(digest, raw)
+    (directory / "payload.json").write_text(
+        json.dumps({"tensor_blobs": {digest: {"sha256": digest}}}), encoding="utf-8"
+    )
+    tier._insert_manifest(metadata)
+    with tier._connect() as conn:
+        conn.execute(
+            "UPDATE entries SET last_access_s = ?, hits = ? WHERE entry_id = ?",
+            (time.time() - age_days * DAY_S, int(hits), name),
+        )
+    tier._invalidate_disk_usage_cache()
+
+
+def _cold_entry_ids(tier: SessionBankColdTier) -> set[str]:
+    with tier._connect() as conn:
+        return {str(r[0]) for r in conn.execute("SELECT entry_id FROM entries")}
+
+
+def _cold_entry_bytes(tier: SessionBankColdTier, name: str) -> int:
+    with tier._connect() as conn:
+        row = conn.execute(
+            "SELECT physical_nbytes FROM entries WHERE entry_id = ?", (name,)
+        ).fetchone()
+    return int(row[0])
+
+
+def test_ssd_eviction_order_dead_model_path_then_zero_hit_foreign_then_used_foreign_then_own(
+    tmp_path,
+):
+    own_dir = tmp_path / "models" / "active-model"
+    other_zero_dir = tmp_path / "models" / "other-zero"
+    other_used_dir = tmp_path / "models" / "other-used"
+    dead_dir = tmp_path / "outputs" / "deleted-exp" / "Bare-v6"
+    for d in (own_dir, other_zero_dir, other_used_dir):
+        d.mkdir(parents=True)
+    assert not dead_dir.exists()
+
+    identity = ServerIdentity(
+        model_path=str(own_dir),
+        draft_head_identity="draft-a",
+        fingerprint_components={"template": "tpl-a", "draft_head": "draft-a"},
+    )
+    tier = SessionBankColdTier(
+        base_dir=tmp_path / "ssd-prio",
+        mode="on",
+        server_identity=lambda: identity,
+    )
+    try:
+        # Deliberately make higher-priority victims NEWER than lower-priority ones.
+        _seed_cold_entry(tier, "own-old", model_path=str(own_dir), age_days=10, hits=0)
+        _seed_cold_entry(tier, "frn-used", model_path=str(other_used_dir), age_days=5, hits=3)
+        _seed_cold_entry(tier, "frn-zero", model_path=str(other_zero_dir), age_days=2, hits=0)
+        _seed_cold_entry(tier, "dead-path", model_path=str(dead_dir), age_days=0.1, hits=5)
+        _seed_cold_entry(tier, "own-new", model_path=str(own_dir), age_days=0.05, hits=1)
+
+        # 1st eviction must take dead-path first despite being newest with hits=5.
+        cap = tier._current_bytes() - _cold_entry_bytes(tier, "dead-path")
+        assert tier._evict_until_room(0, cap_bytes=cap) is True
+        assert _cold_entry_ids(tier) == {"own-old", "frn-used", "frn-zero", "own-new"}
+
+        # 2nd eviction must take foreign hits==0 before foreign hits>0 and own-old.
+        cap = tier._current_bytes() - _cold_entry_bytes(tier, "frn-zero")
+        assert tier._evict_until_room(0, cap_bytes=cap) is True
+        assert _cold_entry_ids(tier) == {"own-old", "frn-used", "own-new"}
+
+        # 3rd eviction must take used foreign before own-old.
+        cap = tier._current_bytes() - _cold_entry_bytes(tier, "frn-used")
+        assert tier._evict_until_room(0, cap_bytes=cap) is True
+        assert _cold_entry_ids(tier) == {"own-old", "own-new"}
+
+        # 4th eviction takes oldest own entry, leaving own-new.
+        cap = _cold_entry_bytes(tier, "own-new")
+        assert tier._evict_until_room(0, cap_bytes=cap) is True
+        assert _cold_entry_ids(tier) == {"own-new"}
+
+        stats = tier.stats()
+        assert stats["dead_model_path_entries_evicted"] == 1
+        assert stats["foreign_entries_evicted"] == 3
+        assert stats["entries_evicted"] == 4
+    finally:
+        tier.close()
+
+
+def test_dead_model_path_stats_each_unique_model_path_once(tmp_path, monkeypatch):
+    own_dir = tmp_path / "models" / "active"
+    alive_foreign = tmp_path / "models" / "alive-foreign"
+    dead_foreign = tmp_path / "models" / "deleted-foreign"
+    own_dir.mkdir(parents=True)
+    alive_foreign.mkdir(parents=True)
+
+    identity = ServerIdentity(
+        model_path=str(own_dir),
+        draft_head_identity="draft-a",
+        fingerprint_components={"template": "tpl-a", "draft_head": "draft-a"},
+    )
+    tier = SessionBankColdTier(
+        base_dir=tmp_path / "ssd-stat",
+        mode="on",
+        server_identity=lambda: identity,
+    )
+    try:
+        for idx in range(5):
+            _seed_cold_entry(
+                tier, f"dead-{idx}", model_path=str(dead_foreign), age_days=1 + idx
+            )
+            _seed_cold_entry(
+                tier, f"alive-{idx}", model_path=str(alive_foreign), age_days=1 + idx
+            )
+        with tier._connect() as conn:
+            rows = list(
+                conn.execute(
+                    "SELECT entry_id, model_path, draft_head_identity, policy_fingerprint "
+                    "FROM entries"
+                ).fetchall()
+            )
+        foreign_ids = tier._foreign_entry_ids(rows, identity)
+        assert len(foreign_ids) == 10
+
+        exists_calls: list[Path] = []
+        orig_exists = Path.exists
+
+        def counting_exists(self_path: Path) -> bool:
+            exists_calls.append(self_path)
+            return orig_exists(self_path)
+
+        monkeypatch.setattr(Path, "exists", counting_exists)
+        dead_ids = tier._dead_model_path_entry_ids(
+            rows, foreign_ids=foreign_ids, identity=identity
+        )
+        assert dead_ids == {f"dead-{idx}" for idx in range(5)}
+        # Must stat only the 2 unique foreign model_paths, not 10 rows or blobs.
+        assert len(exists_calls) == 2
+    finally:
+        tier.close()

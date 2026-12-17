@@ -637,7 +637,9 @@ DEFAULT_IDLE_TTL_S = 60 * 60
 DEFAULT_PREFIX_BLOCK_SIZE = 256
 DEFAULT_BLOCK_PREFIX_MIN_MATCH_TOKENS = 512
 DEFAULT_ACTIVE_SESSION_PIN_TTL_S = 600.0
+DEFAULT_ANON_ACTIVE_SESSION_PIN_TTL_S = 60.0
 DEFAULT_PER_SESSION_MAX_ENTRIES = 3
+EVICT_LIVE_REF_CLEAR_CACHE_MIN_BYTES = 256 * 1024 * 1024
 # The memory guard's release may write an idle session's unwritten entry to the
 # SSD cache before letting it go (release_sessions, write_out_before_release)
 # when memory is not urgently low. Bounded tightly to 2.0 s so a slow or busy
@@ -696,6 +698,53 @@ def _active_session_pin_ttl_s() -> float:
         return max(0.0, float(str(raw).strip()))
     except (TypeError, ValueError):
         return DEFAULT_ACTIVE_SESSION_PIN_TTL_S
+
+
+def _anon_active_session_pin_ttl_s() -> float:
+    """Shorter activity-TTL for anonymous ``anon-*`` sessions (default 60 s).
+
+    Anonymous sessions can proliferate rapidly during side requests or prefix
+    forks; keeping them pinned for 600 s blocked budget reclamation and left
+    tens of GB of stale anonymous leases stuck in RAM. 0 disables active
+    pinning for ``anon-*`` sessions.
+    """
+    raw = os.environ.get("MTPLX_ANON_ACTIVE_SESSION_PIN_TTL_S")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_ANON_ACTIVE_SESSION_PIN_TTL_S
+    try:
+        return max(0.0, float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return DEFAULT_ANON_ACTIVE_SESSION_PIN_TTL_S
+
+
+def _is_anon_session_id(session_id: str | None) -> bool:
+    return bool(session_id) and str(session_id).startswith("anon-")
+
+
+def _clear_mlx_cache_after_lease_eviction(released_bytes: int) -> bool:
+    """Return freed Metal buffers to macOS after evicting >= 256 MiB of live-ref leases.
+
+    Skips when Metal is unavailable or the MLX allocator holds no cached
+    buffers (e.g. CPU-only or mock-KV unit tests) so tests remain fast and
+    deterministic.
+    """
+    if int(released_bytes) < EVICT_LIVE_REF_CLEAR_CACHE_MIN_BYTES:
+        return False
+    try:
+        metal = getattr(mx, "metal", None)
+        if metal is not None and callable(getattr(metal, "is_available", None)):
+            if not metal.is_available():
+                return False
+        get_cache_mem = getattr(mx, "get_cache_memory", None)
+        if callable(get_cache_mem) and int(get_cache_mem() or 0) <= 0:
+            return False
+        clear_cache = getattr(mx, "clear_cache", None)
+        if callable(clear_cache):
+            clear_cache()
+            return True
+    except Exception:
+        return False
+    return False
 
 
 class CacheMissReason(str, Enum):
@@ -2256,6 +2305,7 @@ class SessionBank:
         self.lease_handoffs: int = 0
         self._session_hits: dict[str, int] = {}
         self.active_pin_ttl_s = _active_session_pin_ttl_s()
+        self.anon_active_pin_ttl_s = _anon_active_session_pin_ttl_s()
         self._session_last_active: dict[str, float] = {}
         self.per_session_max_entries = _per_session_max_entries()
         self._maintenance = threading.local()
@@ -2667,22 +2717,34 @@ class SessionBank:
         now = time.monotonic()
         self._session_last_active[str(session_id)] = now
         if len(self._session_last_active) > 512:
-            cutoff = now - self.active_pin_ttl_s
+            named_cutoff = now - self.active_pin_ttl_s
+            anon_ttl = float(self.anon_active_pin_ttl_s)
+            anon_cutoff = now - anon_ttl if anon_ttl > 0 else None
             self._session_last_active = {
                 sid: ts
                 for sid, ts in self._session_last_active.items()
-                if ts >= cutoff
+                if (
+                    (anon_cutoff is not None and ts >= anon_cutoff)
+                    if _is_anon_session_id(sid)
+                    else ts >= named_cutoff
+                )
             }
 
     def _active_session_ids(self) -> set[str]:
         if self.active_pin_ttl_s <= 0 or not self._session_last_active:
             return set()
-        cutoff = time.monotonic() - self.active_pin_ttl_s
-        return {
-            sid
-            for sid, ts in list(self._session_last_active.items())
-            if ts >= cutoff
-        }
+        now = time.monotonic()
+        named_cutoff = now - self.active_pin_ttl_s
+        anon_ttl = float(self.anon_active_pin_ttl_s)
+        anon_cutoff = now - anon_ttl if anon_ttl > 0 else None
+        active: set[str] = set()
+        for sid, ts in list(self._session_last_active.items()):
+            if _is_anon_session_id(sid):
+                if anon_cutoff is not None and ts >= anon_cutoff:
+                    active.add(sid)
+            elif ts >= named_cutoff:
+                active.add(sid)
+        return active
 
     def warn_oversized_snapshot_skip(
         self, session_id: str | None, *, needed_nbytes: int
@@ -5796,6 +5858,7 @@ class SessionBank:
             "last_ssd_restore_s": self.last_ssd_restore_s,
             "last_prefix_diagnostic": self.last_prefix_diagnostic,
             "active_pin_ttl_s": self.active_pin_ttl_s,
+            "anon_active_pin_ttl_s": self.anon_active_pin_ttl_s,
             "active_sessions": sorted(self._active_session_ids()),
             "recent_evictions": list(self.eviction_log)[-8:],
             "cold_tier": (
@@ -6267,7 +6330,7 @@ class SessionBank:
                 entry,
                 cache_snapshot=snapshot,
                 mtp_history_snapshot=mtp_snapshot,
-                nbytes=int(entry.oversized_nbytes or 0),
+                nbytes=int(entry.held_nbytes or entry.oversized_nbytes or 0),
                 live_ref_only=False,
                 cache_ref=None,
                 mtp_history_cache_ref=None,
@@ -6927,14 +6990,17 @@ class SessionBank:
         if container is None:
             return
         if container.live_ref_only:
-            # A live-reference lease is consumed by its first restore; it
-            # cannot stand in for durable snapshot entries.
-            return
-        if container.has_recurrent and not (
+            # A consumed live-reference shell cannot stand in for any entry;
+            # an active live-reference lease supersedes strictly shorter
+            # live-reference leases (including across anon-* session IDs)
+            # without erasing reusable durable snapshots.
+            if container.cache_ref is None:
+                return
+        elif container.has_recurrent and not (
             container.gdn_boundaries or container.gdn_boundary_loader is not None
         ):
-            # Without recurrent boundaries the container cannot serve
-            # sub-prefix restores, so contained entries still add coverage.
+            # Without recurrent boundaries a durable container cannot serve
+            # sub-prefix restores, so contained durable entries still add coverage.
             return
         victims = [
             entry
@@ -6942,7 +7008,11 @@ class SessionBank:
             if key != tokens
             and entry.prefix_len < len(tokens)
             and tokens[: entry.prefix_len] == entry.token_ids
-            and entry.cache_ref is None
+            and (
+                (entry.live_ref_only and not getattr(entry, "pinned_preamble", False))
+                if container.live_ref_only
+                else (entry.live_ref_only or entry.cache_ref is None)
+            )
             and entry.model_path == container.model_path
             and entry.template_hash == container.template_hash
             and entry.policy_fingerprint == container.policy_fingerprint
@@ -6955,11 +7025,17 @@ class SessionBank:
             and entry.draft_head_identity == container.draft_head_identity
             and entry.hidden_variant == container.hidden_variant
         ]
+        freed_live_ref_bytes = 0
         for entry in victims:
             entry_pinned = set(getattr(entry, "pinned_boundary_positions", None) or ())
             if getattr(entry, "pinned_preamble", False):
                 entry_pinned.add(entry.prefix_len)
-            if container.has_recurrent:
+            victim_is_ephemeral_lease = entry.live_ref_only and (
+                not entry.session_id
+                or _is_anon_session_id(entry.session_id)
+                or entry.session_id == container.session_id
+            )
+            if container.has_recurrent and not victim_is_ephemeral_lease:
                 # Token containment alone is not state coverage. A recurrent
                 # container with only a 2K checkpoint cannot replace an exact
                 # 16K entry or a pinned system+tools boundary; keep the smaller
@@ -6980,8 +7056,13 @@ class SessionBank:
                 # Never supersede a standalone pinned preamble without carrying
                 # its pinned offset protection onto the container.
                 for p in entry_pinned:
-                    if 0 < int(p) <= container.prefix_len and _restorable_boundary(
-                        container.token_ids, int(p)
+                    if (
+                        0 < int(p) <= container.prefix_len
+                        and _restorable_boundary(container.token_ids, int(p))
+                        and (
+                            not container.has_recurrent
+                            or any(int(r[0]) == int(p) for r in container.gdn_boundaries)
+                        )
                     ):
                         container.pinned_boundary_positions.add(int(p))
                         container._pinned_prefix_digests[int(p)] = token_prefix_hash(
@@ -6989,7 +7070,11 @@ class SessionBank:
                         )
             entry_aux = getattr(entry, "boundary_aux_state", None)
             if isinstance(entry_aux, dict):
-                donor_freed = 0 if entry.live_ref_only else int(entry.nbytes)
+                donor_freed = (
+                    int(entry.lease_aux_nbytes)
+                    if entry.live_ref_only and entry.cache_ref is container.cache_ref
+                    else int(entry.held_nbytes)
+                )
                 max_bytes = self.effective_max_bytes()
                 for raw_pos, aux_val in entry_aux.items():
                     pos = int(raw_pos)
@@ -7023,7 +7108,14 @@ class SessionBank:
                             container.nbytes = max(0, int(container.nbytes) + delta)
             if entry.session_id == container.session_id:
                 self._inherit_entry_hits(container, entry)
+            if (
+                entry.live_ref_only
+                and entry.cache_ref is not None
+                and entry.cache_ref is not container.cache_ref
+            ):
+                freed_live_ref_bytes += int(entry.held_nbytes)
             self._evict_entry(entry, reason="superseded_by_longer_prefix")
+        _clear_mlx_cache_after_lease_eviction(freed_live_ref_bytes)
 
     def _insert_entry(
         self, entry: SessionBankEntry, *, supersede: bool = True
@@ -7033,43 +7125,50 @@ class SessionBank:
         self._seed_entry_hits_on_insert(tokens, entry)
         self._entries[tokens] = entry
         self._release_stale_session_leases(entry)
-        if not entry.live_ref_only:
-            if supersede:
-                self._supersede_contained_prefixes(tokens)
-            self._enforce_session_entry_retention(
-                entry.session_id, protected_tokens=tokens
-            )
+        if supersede:
+            self._supersede_contained_prefixes(tokens)
+        self._enforce_session_entry_retention(
+            entry.session_id, protected_tokens=tokens
+        )
         self._evict_if_needed(protected_tokens=tokens)
 
     def _enforce_session_entry_retention(
         self, session_id: str | None, *, protected_tokens: tuple[int, ...]
     ) -> None:
-        """Keep only the newest-K RAM entries for a session (see
-        _per_session_max_entries). Live-reference leases are exempt: they are
-        consumed by their first restore and carry no snapshot bytes to shed.
+        """Keep only the newest-K RAM entries per session (see
+        _per_session_max_entries). Enforces the cap across durable snapshots
+        and across live-reference leases independently so a single live lease
+        can still coexist with durable checkpoints while neither bucket can
+        accumulate unbounded entries.
         """
         cap = self.per_session_max_entries
         if not session_id or cap <= 0:
             return
-        entries = [
-            entry
-            for entry in self._entries.values()
-            if entry.session_id == session_id and not entry.live_ref_only
-        ]
-        if len(entries) <= cap:
-            return
-        refcounts = _pinned_boundary_refcounts(list(self._entries.values()))
-        entries.sort(
-            key=lambda entry: (
-                entry.token_ids == protected_tokens,
-                *_entry_pinned_priority(entry, refcounts),
-                entry.last_access_s,
-                entry.created_at_s,
-            ),
-            reverse=True,
-        )
-        for entry in entries[cap:]:
-            self._evict_entry(entry, reason="session_entry_retention")
+        freed_live_ref_bytes = 0
+        for is_live_ref in (False, True):
+            entries = [
+                entry
+                for entry in self._entries.values()
+                if entry.session_id == session_id
+                and bool(entry.live_ref_only) is is_live_ref
+            ]
+            if len(entries) <= cap:
+                continue
+            refcounts = _pinned_boundary_refcounts(list(self._entries.values()))
+            entries.sort(
+                key=lambda entry: (
+                    entry.token_ids == protected_tokens,
+                    *_entry_pinned_priority(entry, refcounts),
+                    entry.last_access_s,
+                    entry.created_at_s,
+                ),
+                reverse=True,
+            )
+            for entry in entries[cap:]:
+                if entry.live_ref_only and entry.cache_ref is not None:
+                    freed_live_ref_bytes += int(entry.held_nbytes)
+                self._evict_entry(entry, reason="session_entry_retention")
+        _clear_mlx_cache_after_lease_eviction(freed_live_ref_bytes)
 
     def _shed_boundaries_to_fit(
         self,
@@ -7148,83 +7247,80 @@ class SessionBank:
         return None
 
     def _evict_if_needed(self, *, protected_tokens: tuple[int, ...] | None = None) -> None:
-        while True:
-            if not self._entries:
-                return
-            session_over_budget = {
-                entry.session_id
-                for entry in self._entries.values()
-                if self._session_over_budget(entry.session_id)
-            }
-            reason: str | None = None
-            over_budget_only = False
-            candidates = list(self._entries.values())
-            if len(self._entries) > self.max_entries:
-                reason = CacheMissReason.EVICTED.value
-            elif self.total_nbytes > self.effective_max_bytes():
-                reason = CacheMissReason.EVICTED.value
-            elif session_over_budget:
-                reason = CacheMissReason.EVICTED.value
-                over_budget_only = True
-                candidates = [
-                    entry
-                    for entry in candidates
-                    if entry.session_id in session_over_budget
-                ]
-            else:
-                return
-
-            unprotected = [
-                entry
-                for entry in candidates
-                if protected_tokens is None or entry.token_ids != protected_tokens
-            ]
-            if unprotected:
-                candidates = unprotected
-            elif len(candidates) == 1:
-                entry = candidates[0]
-                if (
-                    entry.nbytes > self.per_session_max_bytes
-                    or entry.nbytes > self.max_bytes
-                ):
-                    self._evict_entry(entry, reason=reason or CacheMissReason.EVICTED.value)
-                    continue
-                return
-            if not over_budget_only:
-                # Cross-session pressure prefers idle victims: a session that
-                # touched the bank within the active-pin TTL is mid-run, and
-                # evicting it forces a full re-prefill on its very next turn
-                # (the 2026-07-31 85.6k live incident). A session over its own
-                # per-session budget still self-evicts oldest-first above.
-                active = self._active_session_ids()
-                if active:
-                    idle = [
+        freed_live_ref_bytes = 0
+        try:
+            while True:
+                if not self._entries:
+                    return
+                session_over_budget = {
+                    entry.session_id
+                    for entry in self._entries.values()
+                    if self._session_over_budget(entry.session_id)
+                }
+                reason: str | None = None
+                over_budget_only = False
+                candidates = list(self._entries.values())
+                if len(self._entries) > self.max_entries:
+                    reason = CacheMissReason.EVICTED.value
+                elif self.total_nbytes > self.effective_max_bytes():
+                    reason = CacheMissReason.EVICTED.value
+                elif session_over_budget:
+                    reason = CacheMissReason.EVICTED.value
+                    over_budget_only = True
+                    candidates = [
                         entry
                         for entry in candidates
-                        if entry.session_id not in active
+                        if entry.session_id in session_over_budget
                     ]
-                    if idle:
-                        candidates = idle
-            refcounts = _pinned_boundary_refcounts(list(self._entries.values()))
-            victim = min(
-                candidates,
-                key=lambda entry: (
-                    *_entry_pinned_priority(entry, refcounts),
-                    entry.last_access_s,
-                    -entry.held_nbytes,
-                    entry.created_at_s,
-                ),
-            )
-            terminal = self._newest_extending_entry(protected_tokens)
-            if terminal is not None and victim is terminal and len(candidates) > 1:
-                # Protected-terminal rule (see _protected_terminal_enabled):
-                # the shorter fallback being published must not be what evicts
-                # the newest terminal extending it. Order only -- if the
-                # terminal is the LAST candidate standing it is still evicted,
-                # because the budget has to be met and refusing here would
-                # spin this loop forever.
-                self.protected_rejections += 1
-                candidates = [entry for entry in candidates if entry is not terminal]
+                else:
+                    return
+
+                unprotected = [
+                    entry
+                    for entry in candidates
+                    if protected_tokens is None or entry.token_ids != protected_tokens
+                ]
+                if unprotected:
+                    candidates = unprotected
+                elif len(candidates) == 1:
+                    entry = candidates[0]
+                    if (
+                        entry.nbytes > self.per_session_max_bytes
+                        or entry.nbytes > self.max_bytes
+                    ):
+                        if entry.live_ref_only and entry.cache_ref is not None:
+                            freed_live_ref_bytes += int(entry.held_nbytes)
+                        self._evict_entry(
+                            entry, reason=reason or CacheMissReason.EVICTED.value
+                        )
+                        continue
+                    return
+                if not over_budget_only:
+                    # Cross-session pressure prefers idle victims: a session that
+                    # touched the bank within the active-pin TTL is mid-run, and
+                    # evicting it forces a full re-prefill on its very next turn
+                    # (the 2026-07-31 85.6k live incident). When every remaining
+                    # session is active, prefer anonymous anon-* sessions ahead
+                    # of named sessions. A session over its own per-session budget
+                    # still self-evicts oldest-first above.
+                    active = self._active_session_ids()
+                    if active:
+                        idle = [
+                            entry
+                            for entry in candidates
+                            if entry.session_id not in active
+                        ]
+                        if idle:
+                            candidates = idle
+                        else:
+                            anon_active = [
+                                entry
+                                for entry in candidates
+                                if _is_anon_session_id(entry.session_id)
+                            ]
+                            if anon_active:
+                                candidates = anon_active
+                refcounts = _pinned_boundary_refcounts(list(self._entries.values()))
                 victim = min(
                     candidates,
                     key=lambda entry: (
@@ -7234,7 +7330,30 @@ class SessionBank:
                         entry.created_at_s,
                     ),
                 )
-            self._evict_entry(victim, reason=reason)
+                terminal = self._newest_extending_entry(protected_tokens)
+                if terminal is not None and victim is terminal and len(candidates) > 1:
+                    # Protected-terminal rule (see _protected_terminal_enabled):
+                    # the shorter fallback being published must not be what evicts
+                    # the newest terminal extending it. Order only -- if the
+                    # terminal is the LAST candidate standing it is still evicted,
+                    # because the budget has to be met and refusing here would
+                    # spin this loop forever.
+                    self.protected_rejections += 1
+                    candidates = [entry for entry in candidates if entry is not terminal]
+                    victim = min(
+                        candidates,
+                        key=lambda entry: (
+                            *_entry_pinned_priority(entry, refcounts),
+                            entry.last_access_s,
+                            -entry.held_nbytes,
+                            entry.created_at_s,
+                        ),
+                    )
+                if victim.live_ref_only and victim.cache_ref is not None:
+                    freed_live_ref_bytes += int(victim.held_nbytes)
+                self._evict_entry(victim, reason=reason)
+        finally:
+            _clear_mlx_cache_after_lease_eviction(freed_live_ref_bytes)
 
     def shrink_to_bytes(
         self,
@@ -7252,15 +7371,18 @@ class SessionBank:
         pressure (issue #144: a 64 GB Mac swapping 60 GB while the bank sat
         on its full budget). Returns the number of entries evicted.
 
-        ``protect_active=True`` (the dynamic-ceiling caller) never evicts an
-        active session's entries — the bank may stay above the target. The
-        ceiling subtracts an instantaneous working-set reading, so a deep
-        prefill's transient spike reads as a standing commitment; evicting
-        the live session's own prefix chain to absorb it trades a
-        seconds-long spike for a 50+ second re-prefill on the very next turn
-        (2026-08-28 receipt: a 93k OpenCode session's bank was walked to 0
-        bytes mid-request, TTFT 54-57 s after). Real macOS pressure keeps
-        take-anything semantics — active sessions merely sort last there.
+        ``protect_active=True`` (the dynamic-ceiling caller) protects active
+        named sessions — the bank may stay above the target rather than
+        evicting a named session mid-run (2026-08-28 receipt: a 93k session's
+        bank was walked to 0 bytes mid-request, TTFT 54-57 s after). When
+        filtering out active sessions leaves zero victims while over budget,
+        it falls back to evicting oldest ``anon-*`` entries (outside
+        ``protect_keys``/``protect_session_ids``) so stale anonymous leases
+        cannot trap tens of GB in RAM; ``reason="prefill_admission"`` keeps
+        active ``anon-*`` entries for its subsequent write-out release step.
+        Real macOS pressure keeps take-anything semantics — inactive entries
+        go first, active ``anon-*`` entries next, and active named sessions
+        last.
 
         ``protect_keys`` (entries a prompt is about to restore from, whatever
         session owns them) and ``protect_session_ids`` (sessions generating
@@ -7277,62 +7399,84 @@ class SessionBank:
         """
 
         evicted = 0
+        freed_live_ref_bytes = 0
         cancel_failure: QueuedPersistenceCancelError | None = None
         target = max(0, int(target_bytes))
         active = self._active_session_ids()
         keep_keys = {tuple(key) for key in (protect_keys or ())}
         keep_sessions = {str(sid) for sid in (protect_session_ids or ()) if sid}
-        while self._entries and self.total_nbytes > target:
-            candidates = self._entries.values()
-            if keep_keys or keep_sessions:
-                candidates = [
+        try:
+            while self._entries and self.total_nbytes > target:
+                eligible = [
                     entry
                     for key, entry in self._entries.items()
                     if key not in keep_keys
                     and not (entry.session_id and entry.session_id in keep_sessions)
                 ]
-            if protect_active and active:
-                candidates = [
-                    entry
-                    for entry in candidates
-                    if entry.session_id not in active
-                ]
-            if not candidates:
-                break
-            refcounts = _pinned_boundary_refcounts(list(self._entries.values()))
-            victim = min(
-                candidates,
-                # Real memory pressure may take anything, but active sessions
-                # and pinned system+tools boundaries go last while unpinned
-                # entries are available.
-                key=lambda entry: (
-                    entry.session_id in active,
-                    *_entry_pinned_priority(entry, refcounts),
-                    entry.last_access_s,
-                    -entry.held_nbytes,
-                    entry.created_at_s,
-                ),
-            )
-            before = len(self._entries)
-            try:
-                self._evict_entry(
-                    victim,
-                    reason=reason,
-                    cancel_queued_persistence=cancel_queued_persistence,
+                candidates = eligible
+                if protect_active and active:
+                    candidates = [
+                        entry
+                        for entry in eligible
+                        if entry.session_id not in active
+                    ]
+                    if not candidates and reason != "prefill_admission":
+                        candidates = [
+                            entry
+                            for entry in eligible
+                            if _is_anon_session_id(entry.session_id)
+                        ]
+                if not candidates:
+                    break
+                refcounts = _pinned_boundary_refcounts(list(self._entries.values()))
+                victim = min(
+                    candidates,
+                    # Real memory pressure may take anything: inactive sessions
+                    # go first, active anon-* sessions next, named active
+                    # sessions and pinned system+tools boundaries last.
+                    key=lambda entry: (
+                        bool(
+                            entry.session_id in active
+                            and not _is_anon_session_id(entry.session_id)
+                        ),
+                        bool(
+                            entry.session_id in active
+                            and _is_anon_session_id(entry.session_id)
+                        ),
+                        *_entry_pinned_priority(entry, refcounts),
+                        entry.last_access_s,
+                        -entry.held_nbytes,
+                        entry.created_at_s,
+                    ),
                 )
-            except QueuedPersistenceCancelError as exc:
-                # The entry left RAM; its queued job did not. Keep giving
-                # memory back, then report the failure.
-                cancel_failure = cancel_failure or exc
-            if len(self._entries) >= before:
-                # Defensive: an entry whose dict key drifted from its
-                # token_ids would make this loop spin forever while
-                # total_nbytes never shrinks (allocating an eviction-log
-                # record per iteration). Should be unreachable — put() keys
-                # strictly by token_ids — but an infinite allocator loop is
-                # never an acceptable failure mode for a pressure responder.
-                break
-            evicted += 1
+                before = len(self._entries)
+                victim_live_ref_bytes = (
+                    int(victim.held_nbytes)
+                    if victim.live_ref_only and victim.cache_ref is not None
+                    else 0
+                )
+                try:
+                    self._evict_entry(
+                        victim,
+                        reason=reason,
+                        cancel_queued_persistence=cancel_queued_persistence,
+                    )
+                except QueuedPersistenceCancelError as exc:
+                    # The entry left RAM; its queued job did not. Keep giving
+                    # memory back, then report the failure.
+                    cancel_failure = cancel_failure or exc
+                if len(self._entries) >= before:
+                    # Defensive: an entry whose dict key drifted from its
+                    # token_ids would make this loop spin forever while
+                    # total_nbytes never shrinks (allocating an eviction-log
+                    # record per iteration). Should be unreachable — put() keys
+                    # strictly by token_ids — but an infinite allocator loop is
+                    # never an acceptable failure mode for a pressure responder.
+                    break
+                freed_live_ref_bytes += victim_live_ref_bytes
+                evicted += 1
+        finally:
+            _clear_mlx_cache_after_lease_eviction(freed_live_ref_bytes)
         if cancel_failure is not None:
             cancel_failure.receipt = evicted
             raise cancel_failure
@@ -8029,7 +8173,7 @@ class SessionBank:
                     entry,
                     cache_snapshot=snapshot,
                     mtp_history_snapshot=mtp_snapshot,
-                    nbytes=int(entry.oversized_nbytes or entry.held_nbytes or 0),
+                    nbytes=int(entry.held_nbytes or entry.oversized_nbytes or 0),
                     live_ref_only=False,
                     cache_ref=None,
                     mtp_history_cache_ref=None,

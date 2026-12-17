@@ -31,6 +31,7 @@ from .codec import (
     ColdEncodeInterrupted,
     StagedPayload,
     TreeCodec,
+    _dtype_name,
     build_payload_spec,
     decode_gdn_boundaries,
     decode_payload,
@@ -694,6 +695,16 @@ class SessionBankColdTier:
         self._block_memos: OrderedDict[str, dict[tuple, dict[str, Any]]] = OrderedDict()
         self._block_memos_lock = threading.Lock()
         self._block_memos_max = 16
+        # Bounded in-memory progress checkpoints for interrupted streaming
+        # spills: maps (entry_id, created_at_s, boundary_positions, block_size)
+        # to {tensor_name: {dtype, shape, start, end, sha256, nbytes, was_new}}
+        # so a retry after ColdEncodeInterrupted verifies and skips already-
+        # flushed content-addressed blobs instead of re-encoding from block 0.
+        self._spill_checkpoints: OrderedDict[
+            tuple[Any, ...], dict[str, dict[str, Any]]
+        ] = OrderedDict()
+        self._spill_checkpoints_lock = threading.Lock()
+        self._spill_checkpoints_max = 8
         # entry_id -> (token_hash, parsed token ids) for manifest rows. A row's
         # token list is immutable, so a prefix lookup parses each one once
         # instead of on every request; bounded by total cached tokens.
@@ -754,6 +765,8 @@ class SessionBankColdTier:
             # restore (ServerIdentity): taken first when room is needed, and
             # foreign entries unused past foreign_max_age_days are expired.
             "corrupt_entries_evicted": 0,
+            "dead_model_path_entries_evicted": 0,
+            "dead_model_path_bytes_evicted": 0,
             "foreign_entries_evicted": 0,
             "foreign_bytes_evicted": 0,
             "foreign_entries_expired": 0,
@@ -802,6 +815,8 @@ class SessionBankColdTier:
             "staged_encodes_aborted": 0,
             "compressed_blobs_written": 0,
             "compression_bytes_saved": 0,
+            "spill_resumed_blobs": 0,
+            "spill_resumed_bytes": 0,
         }
         self._ensure_store()
         self._writer = threading.Thread(
@@ -1136,6 +1151,8 @@ class SessionBankColdTier:
 
         estimated = int(getattr(entry, "nbytes", 0) or 0)
         if estimated <= 0:
+            estimated = int(getattr(entry, "held_nbytes", 0) or 0)
+        if estimated <= 0:
             estimated = int(getattr(entry, "oversized_nbytes", 0) or 0)
         if not self._admit_hourly(estimated):
             return False
@@ -1239,6 +1256,31 @@ class SessionBankColdTier:
                 else:
                     self._inflight_blob_hashes[digest] -= 1
 
+    def _get_spill_checkpoint(
+        self, key: tuple[Any, ...]
+    ) -> dict[str, dict[str, Any]]:
+        with self._spill_checkpoints_lock:
+            saved = self._spill_checkpoints.get(key)
+            if saved is None:
+                return {}
+            self._spill_checkpoints.move_to_end(key)
+            return dict(saved)
+
+    def _store_spill_checkpoint(
+        self, key: tuple[Any, ...], progress: dict[str, dict[str, Any]]
+    ) -> None:
+        if not progress:
+            return
+        with self._spill_checkpoints_lock:
+            self._spill_checkpoints[key] = dict(progress)
+            self._spill_checkpoints.move_to_end(key)
+            while len(self._spill_checkpoints) > self._spill_checkpoints_max:
+                self._spill_checkpoints.popitem(last=False)
+
+    def _drop_spill_checkpoint(self, key: tuple[Any, ...]) -> None:
+        with self._spill_checkpoints_lock:
+            self._spill_checkpoints.pop(key, None)
+
     def _spill_entry_admitted(
         self,
         entry: Any,
@@ -1253,8 +1295,89 @@ class SessionBankColdTier:
         should_abort: Callable[[], bool] | None,
     ) -> bool:
         tensor_blobs: dict[str, dict[str, Any]] = {}
-        written_state = {"logical": 0, "physical": 0, "deduped_hits": 0}
+        written_was_new: dict[str, bool] = {}
+        written_state = {
+            "logical": 0,
+            "physical": 0,
+            "deduped_hits": 0,
+            "resumed_blobs": 0,
+            "resumed_bytes": 0,
+        }
         tier = self
+        boundaries = tuple(
+            (int(r[0]), r[1], r[2] if len(r) > 2 else None)
+            for r in (getattr(entry, "gdn_boundaries", None) or [])
+        )
+        checkpoint_key = (
+            entry_id,
+            getattr(entry, "created_at_s", None),
+            tuple(int(r[0]) for r in boundaries),
+            tuple(sorted(int(k) for k in (getattr(entry, "boundary_aux_state", None) or {}))),
+            int(self.block_size),
+        )
+        prior_checkpoint = self._get_spill_checkpoint(checkpoint_key)
+        current_checkpoint: dict[str, dict[str, Any]] = {}
+
+        def _try_resume_blob(
+            name: str,
+            dtype: str,
+            shape: tuple[int, ...],
+            start: int | None,
+            end: int | None,
+        ) -> dict[str, Any] | None:
+            rec = prior_checkpoint.get(name)
+            if rec is None:
+                return None
+            if (
+                rec.get("dtype") != dtype
+                or rec.get("shape") != shape
+                or rec.get("start") != start
+                or rec.get("end") != end
+            ):
+                return None
+            digest = str(rec["sha256"])
+            nbytes = int(rec["nbytes"])
+            # Claim before statting so background orphan cleanup cannot unlink
+            # this blob between the existence check and manifest installation.
+            if digest not in claimed_digests:
+                claimed_digests.add(digest)
+                tier._claim_inflight(digests={digest})
+            try:
+                st = tier._blob_path(digest).stat()
+            except OSError:
+                return None
+            if int(st.st_size) != nbytes:
+                return None
+            tensor_blobs[name] = {"sha256": digest, "nbytes": nbytes}
+            current_checkpoint[name] = rec
+            written_state["logical"] += nbytes
+            if bool(rec.get("was_new", False)):
+                written_state["physical"] += nbytes
+            else:
+                written_state["deduped_hits"] += 1
+            written_state["resumed_blobs"] += 1
+            written_state["resumed_bytes"] += nbytes
+            return rec
+
+        def _record_written_blob(
+            name: str,
+            dtype: str,
+            shape: tuple[int, ...],
+            start: int | None,
+            end: int | None,
+        ) -> None:
+            blob_meta = tensor_blobs.get(name)
+            if blob_meta is None:
+                return
+            current_checkpoint[name] = {
+                "dtype": dtype,
+                "shape": shape,
+                "start": start,
+                "end": end,
+                "sha256": str(blob_meta["sha256"]),
+                "nbytes": int(blob_meta["nbytes"]),
+                "was_new": bool(written_was_new.get(name, True)),
+            }
 
         class _WriteThroughTensors(dict):
             """TreeCodec sink: each tensor's bytes go straight to a blob
@@ -1293,21 +1416,117 @@ class SessionBankColdTier:
                 if digest not in claimed_digests:
                     claimed_digests.add(digest)
                     tier._claim_inflight(digests={digest})
-                if tier._write_blob(digest, raw):
+                was_new = tier._write_blob(digest, raw)
+                written_was_new[name] = bool(was_new)
+                if was_new:
                     written_state["physical"] += len(raw)
                 else:
                     written_state["deduped_hits"] += 1
 
-        codec = TreeCodec(
+        class _ResumableSpillCodec(TreeCodec):
+            """TreeCodec subclass that skips already-flushed blobs on retry."""
+
+            def _encode_tensor(self, value: Any) -> dict[str, Any]:
+                self._check_abort()
+                dtype = _dtype_name(value.dtype)
+                shape = [int(dim) for dim in value.shape]
+                if len(shape) >= 3 and shape[2] >= self.block_size * 2:
+                    return self._encode_tensor_blocks(value, dtype=dtype, shape=shape)
+                name = f"tensor_{self._next_tensor_id:08d}"
+                self._next_tensor_id += 1
+                shape_key = tuple(shape)
+                resumed = _try_resume_blob(name, dtype, shape_key, None, None)
+                if resumed is not None:
+                    return {
+                        "kind": "tensor",
+                        "name": name,
+                        "dtype": dtype,
+                        "shape": shape,
+                        "nbytes": int(resumed["nbytes"]),
+                    }
+                raw = self._tensor_bytes(value, shape)
+                self.tensors[name] = raw
+                _record_written_blob(name, dtype, shape_key, None, None)
+                return {
+                    "kind": "tensor",
+                    "name": name,
+                    "dtype": dtype,
+                    "shape": shape,
+                    "nbytes": len(raw),
+                }
+
+            def _encode_tensor_blocks(
+                self,
+                value: Any,
+                *,
+                dtype: str,
+                shape: list[int],
+            ) -> dict[str, Any]:
+                axis = 2
+                blocks: list[dict[str, Any]] = []
+                total = 0
+                resumed_since_check = 0
+                for start in range(0, shape[axis], self.block_size):
+                    end = min(shape[axis], start + self.block_size)
+                    chunk_shape = [*shape[:axis], end - start, *shape[axis + 1 :]]
+                    name = f"tensor_{self._next_tensor_id:08d}"
+                    self._next_tensor_id += 1
+                    shape_key = tuple(chunk_shape)
+                    resumed = _try_resume_blob(
+                        name, dtype, shape_key, int(start), int(end)
+                    )
+                    if resumed is not None:
+                        resumed_since_check += 1
+                        if resumed_since_check >= 64:
+                            self._check_abort()
+                            resumed_since_check = 0
+                        nbytes = int(resumed["nbytes"])
+                        total += nbytes
+                        blocks.append(
+                            {
+                                "name": name,
+                                "start": int(start),
+                                "end": int(end),
+                                "shape": chunk_shape,
+                                "nbytes": nbytes,
+                            }
+                        )
+                        continue
+                    resumed_since_check = 0
+                    slices = [slice(None)] * len(shape)
+                    slices[axis] = slice(start, end)
+                    chunk = value[tuple(slices)]
+                    raw = self._materialize("block", chunk)
+                    self.tensors[name] = raw
+                    _record_written_blob(
+                        name, dtype, shape_key, int(start), int(end)
+                    )
+                    total += len(raw)
+                    blocks.append(
+                        {
+                            "name": name,
+                            "start": int(start),
+                            "end": int(end),
+                            "shape": [int(dim) for dim in chunk.shape],
+                            "nbytes": len(raw),
+                        }
+                    )
+                return {
+                    "kind": "tensor_blocks",
+                    "dtype": dtype,
+                    "shape": shape,
+                    "axis": axis,
+                    "block_size": self.block_size,
+                    "blocks": blocks,
+                    "nbytes": total,
+                }
+
+        codec = _ResumableSpillCodec(
             block_size=self.block_size,
             should_abort=should_abort,
             on_unit=self._observe_encode_unit,
         )
         codec.tensors = _WriteThroughTensors()
-        boundaries = tuple(
-            (int(r[0]), r[1], r[2] if len(r) > 2 else None)
-            for r in (getattr(entry, "gdn_boundaries", None) or [])
-        )
         try:
             payload_spec = build_payload_spec(
                 codec,
@@ -1322,17 +1541,23 @@ class SessionBankColdTier:
                 boundary_aux_state=getattr(entry, "boundary_aux_state", None),
             )
         except ColdEncodeInterrupted:
+            if prior_checkpoint or current_checkpoint:
+                merged = dict(prior_checkpoint)
+                merged.update(current_checkpoint)
+                self._store_spill_checkpoint(checkpoint_key, merged)
             self._inc("encode_yields_foreground")
             if raise_on_yield:
                 raise
             return False
         except OSError as exc:
+            self._drop_spill_checkpoint(checkpoint_key)
             # A blob write the disk refused (ENOSPC, EIO). Nothing of this
             # entry is restorable yet; its blobs are orphans for the
             # cleanup, and the copy it was replacing is untouched.
             self._record_write_failure(entry_id, len(token_ids), exc)
             return False
         except Exception as exc:
+            self._drop_spill_checkpoint(checkpoint_key)
             self._inc("skipped_serialize_error")
             logger.warning(
                 "SessionBank SSD spill skipped: %s: %s", type(exc).__name__, exc
@@ -1371,12 +1596,16 @@ class SessionBankColdTier:
             metadata=metadata,
             prefix_len=len(token_ids),
         )
+        self._drop_spill_checkpoint(checkpoint_key)
         if outcome == _INSTALL_FAILED:
             return False
         if outcome == _INSTALL_PRESENT:
             return True
         self._inc("writes_completed")
         self._inc("spill_writes_completed")
+        if written_state["resumed_blobs"] > 0:
+            self._inc("spill_resumed_blobs", int(written_state["resumed_blobs"]))
+            self._inc("spill_resumed_bytes", int(written_state["resumed_bytes"]))
         with self._stats_lock:
             self._stats["last_write_s"] = time.time()
             self._written_window.append(
@@ -2348,6 +2577,8 @@ class SessionBankColdTier:
                 self._queue.task_done()
         else:
             self.cancel_pending()
+        with self._spill_checkpoints_lock:
+            self._spill_checkpoints.clear()
 
     @staticmethod
     def _entry_identity(entry: Any) -> dict[str, Any]:
@@ -2934,8 +3165,11 @@ class SessionBankColdTier:
         Eviction order (each tier least-recently-used first):
         1. Unrestorable/corrupt entries (wrong format version, mismatched MTP
            epoch, missing/invalid payload.json, or missing referenced blob).
-        2. Foreign entries this server can never restore (see ServerIdentity).
-        3. Healthy own entries (oldest first, so >7-day-unused stale entries
+        2. Foreign entries whose recorded model_path no longer exists on disk
+           (deleted experiment/model directories).
+        3. Foreign entries with zero restore hits (hits == 0).
+        4. Other foreign entries this server can never restore (see ServerIdentity).
+        5. Healthy own entries (oldest first, so >7-day-unused stale entries
            always go before healthy recent sessions).
 
         Called WITHOUT _base_lock. The writer can wait out a foreground
@@ -2957,12 +3191,16 @@ class SessionBankColdTier:
                 conn.execute(
                     "SELECT entry_id, entry_dir, physical_nbytes, nbytes, last_access_s, "
                     "model_path, draft_head_identity, policy_fingerprint, "
-                    "format_version, snapshot_epoch, mtp_snapshot_epoch "
+                    "format_version, snapshot_epoch, mtp_snapshot_epoch, hits "
                     "FROM entries ORDER BY last_access_s ASC"
                 ).fetchall()
             )
+        identity = self._current_server_identity()
         corrupt_ids = self._corrupt_entry_ids(rows, protect=protect)
-        foreign_ids = self._foreign_entry_ids(rows)
+        foreign_ids = self._foreign_entry_ids(rows, identity)
+        dead_model_ids = self._dead_model_path_entry_ids(
+            rows, foreign_ids=foreign_ids, identity=identity
+        )
         if corrupt_ids or foreign_ids:
             # Stable sort: last_access_s ASC holds within each tier, so
             # >7-day-unused stale own entries naturally sort ahead of recent
@@ -2971,9 +3209,11 @@ class SessionBankColdTier:
                 entry_id = str(row["entry_id"])
                 if entry_id in corrupt_ids:
                     return 0
-                if entry_id in foreign_ids:
+                if entry_id in dead_model_ids:
                     return 1
-                return 2
+                if entry_id in foreign_ids:
+                    return 2 if int(row["hits"] or 0) <= 0 else 3
+                return 4
 
             rows.sort(key=_eviction_tier)
         garbage: set[str] = set()
@@ -3001,6 +3241,9 @@ class SessionBankColdTier:
                     elif entry_id in foreign_ids:
                         self._inc("foreign_entries_evicted")
                         self._inc("foreign_bytes_evicted", row_bytes)
+                        if entry_id in dead_model_ids:
+                            self._inc("dead_model_path_entries_evicted")
+                            self._inc("dead_model_path_bytes_evicted", row_bytes)
                 if current + required <= cap:
                     break
             self._delete_unreferenced_blobs(garbage, on_yield=yield_work)
@@ -3326,6 +3569,46 @@ class SessionBankColdTier:
             if verdict:
                 foreign.add(str(row["entry_id"]))
         return foreign
+
+    def _dead_model_path_entry_ids(
+        self,
+        rows: list[sqlite3.Row],
+        *,
+        foreign_ids: set[str],
+        identity: ServerIdentity | None = None,
+    ) -> set[str]:
+        """Ids of foreign rows whose recorded filesystem model_path no longer exists.
+
+        Stats each distinct foreign model_path at most once (never touching
+        blobs). Only filesystem-anchored paths (absolute or ``~``-prefixed) are
+        statted so relative logical names are not misclassified, and the active
+        server's own model_path is never considered dead.
+        """
+        if not foreign_ids:
+            return set()
+        own_model = identity.model_path if identity is not None else None
+        path_dead: dict[str, bool] = {}
+        dead: set[str] = set()
+        for row in rows:
+            entry_id = str(row["entry_id"])
+            if entry_id not in foreign_ids:
+                continue
+            raw_mp = str(row["model_path"] or "").strip()
+            if not raw_mp or (own_model and raw_mp == own_model):
+                continue
+            is_dead = path_dead.get(raw_mp)
+            if is_dead is None:
+                if raw_mp.startswith("~") or os.path.isabs(raw_mp):
+                    try:
+                        is_dead = not Path(raw_mp).expanduser().exists()
+                    except OSError:
+                        is_dead = False
+                else:
+                    is_dead = False
+                path_dead[raw_mp] = is_dead
+            if is_dead:
+                dead.add(entry_id)
+        return dead
 
     def _expire_foreign_entries(
         self,
