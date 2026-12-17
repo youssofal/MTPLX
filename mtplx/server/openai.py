@@ -6919,6 +6919,9 @@ class _BatchedARJob:
         session_draft_head_identity: str | None = None,
         session_policy_fingerprint: str | None = None,
         seed_is_explicit: bool = False,
+        commit_prompt_prefix_to_bank: bool = True,
+        commit_final_state_to_bank: bool = True,
+        store_prefix_snapshot: bool | None = None,
     ) -> None:
         self.request_id = request_id
         self.prompt_ids = [int(token) for token in prompt_ids]
@@ -6939,6 +6942,9 @@ class _BatchedARJob:
         self.session_template_hash = session_template_hash
         self.session_draft_head_identity = session_draft_head_identity
         self.session_policy_fingerprint = session_policy_fingerprint
+        self.commit_prompt_prefix_to_bank = bool(commit_prompt_prefix_to_bank)
+        self.commit_final_state_to_bank = bool(commit_final_state_to_bank)
+        self.store_prefix_snapshot = store_prefix_snapshot
         self.future: Future = Future()
         self.tokens: list[int] = []
         # Completion-token histogram maintained by the sampler closure itself
@@ -7494,8 +7500,13 @@ class _BatchedARGenerationService:
         (live receipt 2026-08-09: 10 entries banked, every app worker round
         ssd_prefix_miss). Same fail-safe contract as the finish commit."""
         bank = getattr(job, "session_bank", None)
-        if bank is None or job.session_cache_hit:
-            return  # a restored row's prompt state is already banked
+        if (
+            bank is None
+            or job.session_cache_hit
+            or not getattr(job, "commit_prompt_prefix_to_bank", True)
+            or getattr(job, "store_prefix_snapshot", None) is False
+        ):
+            return  # a restored row's prompt state is already banked (or banking disabled)
         prompt_ids = [int(token) for token in job.prompt_ids]
         if len(prompt_ids) < 512:
             return
@@ -7549,7 +7560,7 @@ class _BatchedARGenerationService:
         A commit failure must never break generation: errors are recorded and
         swallowed."""
         bank = getattr(job, "session_bank", None)
-        if bank is None:
+        if bank is None or not getattr(job, "commit_final_state_to_bank", True):
             return
         row_cache = getattr(response, "prompt_cache", None)
         all_tokens = list(getattr(response, "all_tokens", None) or [])
@@ -30286,9 +30297,39 @@ def _run_prefill_admission(
         keep_ids = set(_in_flight_session_ids(state))
         if session_id:
             keep_ids.add(str(session_id))
+        active_ids_fn = getattr(session_bank, "_active_session_ids", None)
+        if callable(active_ids_fn):
+            try:
+                for active_sid in active_ids_fn():
+                    sid_str = str(active_sid)
+                    if sid_str and not sid_str.startswith("anon-"):
+                        keep_ids.add(sid_str)
+            except Exception:  # noqa: BLE001
+                pass
         write_out = _should_write_out_before_release(
             state, reading=now["system"], urgent=False
         )
+        # Proactive trim at 85% must never evict a recently active named
+        # session (emergency admission shed handles genuine OOM), and when
+        # write-out is off or the incoming prompt is tiny (< 512 tokens),
+        # restrict proactive trim strictly to anonymous (`anon-*`) sessions so
+        # a 3-token side call can never drop a named parent chat without SSD.
+        anon_only = (not write_out) or len(prompt_ids) < 512
+        if anon_only:
+            bank_entries = getattr(session_bank, "_entries", None)
+            if isinstance(bank_entries, Mapping):
+                for entry in list(bank_entries.values()):
+                    entry_sid = getattr(entry, "session_id", None)
+                    if entry_sid:
+                        sid_str = str(entry_sid)
+                        if not sid_str.startswith("anon-"):
+                            keep_ids.add(sid_str)
+            mgr_sessions = getattr(sessions_mgr, "_sessions", None)
+            if isinstance(mgr_sessions, Mapping):
+                for mgr_sid in list(mgr_sessions.keys()):
+                    sid_str = str(mgr_sid)
+                    if sid_str and not sid_str.startswith("anon-"):
+                        keep_ids.add(sid_str)
         try:
             trimmed = release_idle(
                 excess,
@@ -30316,6 +30357,7 @@ def _run_prefill_admission(
             "phys_footprint_bytes_before": int(footprint_before),
             "phys_footprint_bytes_after": now["fields"].get("phys_footprint_bytes"),
             "write_out_before_release": bool(write_out),
+            "anon_only": bool(anon_only),
             "release": trimmed,
         }
         _record_guard_event(
@@ -37055,8 +37097,11 @@ class _Qwen4BatchedExecutionDriver:
                 slot_state.extra["commit_final_state"] = bool(
                     gen_kw.get("commit_final_state_to_bank", True)
                 )
-                slot_state.extra["capture_final_state"] = bool(
-                    gen_kw.get("capture_final_state", bank is not None)
+                _gen_capture_final = gen_kw.get("capture_final_state")
+                slot_state.extra["capture_final_state"] = (
+                    (bank is not None)
+                    if _gen_capture_final is None
+                    else (bool(_gen_capture_final) and bank is not None)
                 )
                 runtime = getattr(self.state, "runtime", None)
                 if (
@@ -47139,12 +47184,17 @@ def _native_cohort_prefill(state, lane, job, kwargs, prompt, *, abort_check, vis
         guard.note_prefill_progress(event)
         prefill_callback(event)
 
+    _req_store_prefix = kwargs.get("store_prefix_snapshot")
     with prefill_chunk_size_override(chunk):
         return lane.prefill_request(
             prompt, abort_check=should_abort, vision_splice=vision_splice, prefill_callback=progress,
             session_bank=bank, session_id=job.session_id, restore_mode=restore_mode, template_hash=identity["template_hash"],
             draft_head_identity=state.draft_head_identity, policy_fingerprint=identity["policy_fingerprint"],
-            store_prefix_snapshot=False if (shed or {}).get("prompt_publish_skipped") else None,
+            store_prefix_snapshot=(
+                False
+                if ((shed or {}).get("prompt_publish_skipped") or _req_store_prefix is False)
+                else _req_store_prefix
+            ),
             observability=job.request_observability,
         )
 
@@ -47215,6 +47265,11 @@ def _run_mtp_batch_generation_dispatched(
             lane=lane,
             request_observability=request_observability,
         )
+        if (
+            kwargs.get("store_prefix_snapshot") is False
+            and not bool(kwargs.get("commit_prompt_prefix_to_bank", True))
+        ):
+            session_commit_hook = None
     request_observability.update(
         {
             "scheduler_lane": (
@@ -47258,7 +47313,11 @@ def _run_mtp_batch_generation_dispatched(
         compatibility_key=(lane.config_fingerprint if native
                            else _mtp_batch_compatibility_key(lane, omit_bonus, sampler, draft_sampler)),
         generation_limits=generation_limits,
-        capture_final_state=native and kwargs.get("session_bank") is not None,
+        capture_final_state=(
+            native
+            and kwargs.get("session_bank") is not None
+            and kwargs.get("capture_final_state") is not False
+        ),
         solo_runner=lambda member: _run_generation(
             state, prompt_ids, **{**solo_kwargs, "request_observability": member.request_observability}
         ),
@@ -49193,6 +49252,13 @@ def _run_generation_dispatched(
             session_draft_head_identity=kwargs.get("session_draft_head_identity"),
             session_policy_fingerprint=kwargs.get("session_policy_fingerprint"),
             seed_is_explicit=seed_is_explicit,
+            commit_prompt_prefix_to_bank=bool(
+                kwargs.get("commit_prompt_prefix_to_bank", True)
+            ),
+            commit_final_state_to_bank=bool(
+                kwargs.get("commit_final_state_to_bank", True)
+            ),
+            store_prefix_snapshot=kwargs.get("store_prefix_snapshot"),
         )
         ar_request_id = response_id or job.request_id
         _note_in_flight_speculation(state, ar_request_id, "off")
@@ -49593,6 +49659,8 @@ def _run_generation_steps(
     commit_final_state_to_bank: bool = True,
     commit_prompt_prefix_to_bank: bool = False,
     session_keep_live_ref: bool = True,
+    store_prefix_snapshot: bool | None = None,
+    capture_final_state: bool | None = None,
     request_observability: dict[str, Any] | None = None,
     prefill_callback: Callable[[dict[str, Any]], None] | None = None,
     cancel_event: Event | None = None,
@@ -49938,7 +50006,16 @@ def _run_generation_steps(
                 admission_shed is not None
                 and admission_shed.get("prompt_publish_skipped")
             )
-            store_prefix_snapshot = False if prompt_publish_skipped else None
+            effective_store_prefix_snapshot = (
+                False
+                if (prompt_publish_skipped or store_prefix_snapshot is False)
+                else store_prefix_snapshot
+            )
+            effective_capture_final_state = (
+                (session_bank is not None)
+                if capture_final_state is None
+                else (bool(capture_final_state) and session_bank is not None)
+            )
             # The whole answer, priced before the prefill: the one refusal
             # comes here, never mid-stream; when only a shorter answer fits,
             # the request runs with that limit and says so if it reaches it.
@@ -50167,9 +50244,9 @@ def _run_generation_steps(
                         session_template_hash=session_template_hash,
                         session_draft_head_identity=session_draft_head_identity,
                         session_policy_fingerprint=session_policy_fingerprint,
-                        capture_final_state=session_bank is not None,
+                        capture_final_state=effective_capture_final_state,
                         abort_check=_prefill_abort_check,
-                        store_prefix_snapshot=store_prefix_snapshot,
+                        store_prefix_snapshot=effective_store_prefix_snapshot,
                         # The same prompt-prefix commit the MTP branch makes:
                         # without it a follow-up that differs where the answer
                         # starts resumed at the last 1,024-token prefill.
@@ -50215,7 +50292,7 @@ def _run_generation_steps(
                         session_template_hash=session_template_hash,
                         session_draft_head_identity=session_draft_head_identity,
                         session_policy_fingerprint=session_policy_fingerprint,
-                        capture_final_state=session_bank is not None,
+                        capture_final_state=effective_capture_final_state,
                         commit_prompt_state_to_bank=(
                             commit_prompt_prefix_to_bank
                             and session_bank is not None
@@ -50263,7 +50340,7 @@ def _run_generation_steps(
                         online_hidden_corrector_key=str(
                             state.args.online_hidden_corrector_key
                         ),
-                        store_prefix_snapshot=store_prefix_snapshot,
+                        store_prefix_snapshot=effective_store_prefix_snapshot,
                         compute_mode=getattr(state, "compute_mode", None),
                         speculation_mode=getattr(state.args, "speculation", None),
                     )
@@ -59606,6 +59683,10 @@ def create_app(state: ServerState) -> FastAPI:
         )
         if ephemeral_claude_side_request:
             session_keep_live_ref = False
+            if session_restore_mode == "reference_lease":
+                session_restore_mode = "clone"
+                if session is not None:
+                    session.last_restore_mode = session_restore_mode
             request_observability["request_session_keep_live_ref_reason"] = (
                 "claude_code_ephemeral_side_request"
             )
@@ -59668,6 +59749,12 @@ def create_app(state: ServerState) -> FastAPI:
             # Throwaway <4K side requests (titles, command-prefix checks) must
             # not pollute session_bank or pin live RAM leases.
             commit_prompt_prefix = False
+        store_prefix_snapshot_override: bool | None = (
+            False if ephemeral_claude_side_request else None
+        )
+        capture_final_state_override: bool | None = (
+            False if ephemeral_claude_side_request else None
+        )
         request_observability["request_commit_prompt_prefix"] = bool(
             commit_prompt_prefix
         )
@@ -59968,6 +60055,8 @@ def create_app(state: ServerState) -> FastAPI:
                 commit_final_state_to_bank=False,
                 commit_prompt_prefix_to_bank=False,
                 session_keep_live_ref=session_keep_live_ref,
+                store_prefix_snapshot=store_prefix_snapshot_override,
+                capture_final_state=capture_final_state_override,
                 vision_splice=vision_splice,
                 request_observability=retry_observability,
                 prefill_callback=prefill_callback,
@@ -60134,6 +60223,8 @@ def create_app(state: ServerState) -> FastAPI:
                     commit_final_state_to_bank=not ephemeral_claude_side_request,
                     commit_prompt_prefix_to_bank=commit_prompt_prefix,
                     session_keep_live_ref=session_keep_live_ref,
+                    store_prefix_snapshot=store_prefix_snapshot_override,
+                    capture_final_state=capture_final_state_override,
                     vision_splice=vision_splice,
                     request_observability=request_observability,
                     token_callback=_nonstream_on_tokens,
@@ -60187,6 +60278,8 @@ def create_app(state: ServerState) -> FastAPI:
                     commit_final_state_to_bank=not ephemeral_claude_side_request,
                     commit_prompt_prefix_to_bank=commit_prompt_prefix,
                     session_keep_live_ref=session_keep_live_ref,
+                    store_prefix_snapshot=store_prefix_snapshot_override,
+                    capture_final_state=capture_final_state_override,
                     vision_splice=vision_splice,
                     request_observability=request_observability,
                     token_callback=_nonstream_on_tokens,
@@ -60895,6 +60988,8 @@ def create_app(state: ServerState) -> FastAPI:
                         commit_final_state_to_bank=False,
                         commit_prompt_prefix_to_bank=commit_prompt_prefix,
                         session_keep_live_ref=session_keep_live_ref,
+                        store_prefix_snapshot=store_prefix_snapshot_override,
+                        capture_final_state=capture_final_state_override,
                         vision_splice=vision_splice,
                         request_observability=retry_observability,
                         prefill_callback=on_prefill,
@@ -61025,6 +61120,8 @@ def create_app(state: ServerState) -> FastAPI:
                         commit_final_state_to_bank=False,
                         commit_prompt_prefix_to_bank=commit_prompt_prefix,
                         session_keep_live_ref=session_keep_live_ref,
+                        store_prefix_snapshot=store_prefix_snapshot_override,
+                        capture_final_state=capture_final_state_override,
                         vision_splice=vision_splice,
                         request_observability=retry_observability,
                         prefill_callback=on_prefill,
@@ -61182,6 +61279,8 @@ def create_app(state: ServerState) -> FastAPI:
                         commit_final_state_to_bank=False,
                         commit_prompt_prefix_to_bank=commit_prompt_prefix,
                         session_keep_live_ref=session_keep_live_ref,
+                        store_prefix_snapshot=store_prefix_snapshot_override,
+                        capture_final_state=capture_final_state_override,
                         vision_splice=vision_splice,
                         request_observability=retry_observability,
                         prefill_callback=on_prefill,
@@ -61490,6 +61589,8 @@ def create_app(state: ServerState) -> FastAPI:
                                 commit_final_state_to_bank=not ephemeral_claude_side_request,
                                 commit_prompt_prefix_to_bank=commit_prompt_prefix,
                                 session_keep_live_ref=session_keep_live_ref,
+                                store_prefix_snapshot=store_prefix_snapshot_override,
+                                capture_final_state=capture_final_state_override,
                                 vision_splice=vision_splice,
                                 request_observability=request_observability,
                                 prefill_callback=on_prefill,
@@ -61538,6 +61639,8 @@ def create_app(state: ServerState) -> FastAPI:
                                     commit_final_state_to_bank=False,
                                     commit_prompt_prefix_to_bank=commit_prompt_prefix,
                                     session_keep_live_ref=session_keep_live_ref,
+                                    store_prefix_snapshot=store_prefix_snapshot_override,
+                                    capture_final_state=capture_final_state_override,
                                     vision_splice=vision_splice,
                                     request_observability=request_observability,
                                     prefill_callback=on_prefill,

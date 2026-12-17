@@ -580,10 +580,179 @@ def test_ephemeral_claude_code_side_request_skips_prompt_commit_and_live_ref(
     assert kw["commit_prompt_prefix_to_bank"] is False
     assert kw["commit_final_state_to_bank"] is False
     assert kw["session_keep_live_ref"] is False
+    assert kw["store_prefix_snapshot"] is False
+    assert kw["capture_final_state"] is False
+    assert kw["session_restore_mode"] == "clone"
     obs = kw["request_observability"]
     assert obs["request_commit_prompt_prefix"] is False
     assert obs["request_session_keep_live_ref"] is False
     assert obs["request_session_keep_live_ref_reason"] == "claude_code_ephemeral_side_request"
+
+
+def test_ephemeral_2048_token_side_request_leaves_zero_entries_through_block_draft(
+    monkeypatch,
+):
+    """Astra #4 regression: a 2,048-token ephemeral Claude Code side request
+    (< 4096 tokens, ephemeral=True) routed through _run_generation ->
+    generate_mtpk -> _maybe_generate_block_draft (generation.py:15860) must
+    pass store_prefix_snapshot=False and capture_final_state=False so
+    want_prompt_storage is False and 0 new entries/leases land in session_bank."""
+    import mtplx.block_draft as block_draft_pkg
+    import mtplx.generation as gen_mod
+    from mtplx.block_draft.serve_loop import BlockDraftGenerationResult
+
+    monkeypatch.setenv("MTPLX_SESSION_STORE_ON_PREFILL", "1")
+    monkeypatch.setenv("MTPLX_SESSION_STORE_ON_PREFILL_MIN_SUFFIX", "512")
+
+    state = _fake_streaming_session_state()
+    state.context_window = 131_072
+    state.requests_completed = 0
+    state.args.speculation = "block-drafter"
+    state.runtime.mtp_enabled = True
+    state.runtime.model_path = Path("/fake/qwen4-model")
+    state.runtime.contract = SimpleNamespace(base_hidden_variant="post_norm")
+    state.runtime.tokenizer = SimpleNamespace(
+        eos_token_id=2,
+        decode=lambda ids, **_k: "ok",
+        encode=lambda text, **_k: [10],
+    )
+    bank = SessionBank(
+        max_entries=16, max_bytes=1 << 30, per_session_max_bytes=1 << 30
+    )
+    state.sessions = EngineSessionManager(bank=bank)
+    parent_entry = _put(
+        bank,
+        range(500_000, 504_096),
+        session_id="cc-main",
+        row_bytes=FN_ROW,
+        live_cache=True,
+    )
+    monkeypatch.setattr(oa, "one_copy_store", lambda _rt: True)
+    monkeypatch.setattr(gen_mod, "one_copy_store", lambda _rt: True)
+    monkeypatch.setattr(oa, "_prefill_admission_shed", lambda *_a, **_k: None)
+    monkeypatch.setattr(oa, "_answer_room", lambda *_a, **_k: None)
+    monkeypatch.setattr(oa, "_encode_messages", lambda *_a, **_k: list(range(2_048)))
+    monkeypatch.setattr(
+        block_draft_pkg, "resolve_block_drafter_path", lambda _p: Path("/fake/drafter")
+    )
+    monkeypatch.setattr(
+        block_draft_pkg,
+        "load_or_cached_block_drafter",
+        lambda _rt, _path: SimpleNamespace(spec=None),
+    )
+
+    def _ephemeral_resolve(*, diagnostic_out=None, **_kwargs):
+        if diagnostic_out is not None:
+            diagnostic_out.clear()
+            diagnostic_out["claude_code_side_request"] = {
+                "named_session_id": "cc-main",
+                "reason": "prompt_does_not_share_the_conversation_prefix",
+                "ephemeral": True,
+            }
+        return "anon-ephemeral2k", "new"
+
+    monkeypatch.setattr(state.sessions, "resolve_session_id", _ephemeral_resolve)
+
+    bd_calls: list[dict[str, object]] = []
+
+    def _fake_generate_block_draft(rt, prompt_ids, **kwargs):
+        bd_calls.append(
+            {
+                "prompt_len": len(prompt_ids),
+                "capture_final_state": kwargs.get("capture_final_state"),
+                "on_prompt_prefilled": kwargs.get("on_prompt_prefilled"),
+                "on_prompt_ring_ready": kwargs.get("on_prompt_ring_ready"),
+            }
+        )
+        # If the bug regresses and on_prompt_prefilled is armed, invoke it so
+        # the bank pollution surfaces immediately.
+        hook = kwargs.get("on_prompt_prefilled")
+        if callable(hook):
+            hook([], None)
+        return BlockDraftGenerationResult(
+            tokens=[10],
+            text="ok",
+            finish_reason="stop",
+            prompt_tokens=len(prompt_ids),
+            generated_tokens=1,
+            ttft_s=0.01,
+            prefill_s=0.005,
+            decode_s=0.005,
+            total_s=0.01,
+            tokens_per_second=100.0,
+            rounds=1,
+            accepted_drafts=0,
+            accepted_per_round=0.0,
+            tokens_per_round=1.0,
+            accepted_histogram=[1],
+            propose_ms_per_round=1.0,
+            verify_ms_per_round=1.0,
+            commit_ms_per_round=0.1,
+            propose_s=0.001,
+            verify_s=0.001,
+            commit_s=0.0001,
+            native_propose_rounds=1,
+            compiled_propose_rounds=0,
+            eager_propose_rounds=0,
+            native_verify_rounds=1,
+            compiled_verify_rounds=0,
+            eager_verify_rounds=0,
+            exactness_class="A",
+            block_size=4,
+            head="dflash2",
+        )
+
+    monkeypatch.setattr(block_draft_pkg, "generate_block_draft", _fake_generate_block_draft)
+
+    client = TestClient(create_app(state))
+    resp = client.post(
+        "/v1/messages",
+        headers={"x-claude-code-session-id": "cc-main"},
+        json={
+            "model": "test-model",
+            "max_tokens": 16,
+            "stream": False,
+            "messages": [{"role": "user", "content": "Short side check"}],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert len(bd_calls) == 1
+    assert bd_calls[0]["prompt_len"] == 2_048
+    assert bd_calls[0]["capture_final_state"] is False
+    assert bd_calls[0]["on_prompt_prefilled"] is None
+    assert bd_calls[0]["on_prompt_ring_ready"] is None
+    # Session bank holds ONLY the pre-existing parent entry: zero new entries or leases!
+    assert list(bank._entries.keys()) == [parent_entry.token_ids]
+    assert bank.total_nbytes == parent_entry.held_nbytes
+
+    # Control: calling _maybe_generate_block_draft with the pre-fix flags
+    # (commit_prompt_state_to_bank=False, capture_final_state=True, store_prefix_snapshot=None)
+    # WOULD have armed on_prompt_prefilled at generation.py:15860.
+    bd_calls.clear()
+    gen_mod._maybe_generate_block_draft(
+        state.runtime,
+        list(range(2_048)),
+        mode="mtp",
+        max_tokens=16,
+        sampler=oa.SamplerConfig(temperature=0.0),
+        seed=0,
+        stop_token_ids=set(),
+        token_callback=None,
+        prefill_callback=None,
+        vision_splice=None,
+        smode_session=None,
+        constraint=None,
+        first_token_logprobs_top_k=None,
+        session_bank=bank,
+        session_id="anon-control2k",
+        session_restore_mode="clone",
+        capture_final_state=True,
+        commit_prompt_state_to_bank=False,
+        store_prefix_snapshot=None,
+        speculation_mode="block-drafter",
+    )
+    assert len(bd_calls) == 1
+    assert bd_calls[0]["on_prompt_prefilled"] is not None
 
 
 def test_pooled_claude_code_auxiliary_keeps_prompt_commit_and_live_ref(monkeypatch):
@@ -859,6 +1028,134 @@ def test_proactive_bank_trim_fires_on_warm_turn_branch_and_honors_env_override(
     assert machine.cache == 0
 
 
+def test_proactive_bank_trim_protects_named_parents_on_tiny_prompts_and_tight_memory(
+    monkeypatch,
+):
+    """Astra #1 regression (Issue #766):
+    1. Above 85% phys_footprint, a tiny 3-token request must NEVER evict any
+       named parent session (recently active OR older, with or without SSD),
+       while still trimming stale anon-* entries.
+    2. Above 85% phys_footprint, even a large (>= 512-token) request must NEVER
+       evict a recently active named session from _active_session_ids(), and
+       when write_out is False (tight system memory) must restrict proactive
+       trim to anon-* sessions only."""
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL_LAYOUT", "auto")
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "auto")
+    monkeypatch.delenv("MTPLX_PROACTIVE_BANK_TRIM_FRACTION", raising=False)
+    monkeypatch.delenv("MTPLX_RELEASE_WRITE_OUT_BEFORE_RELEASE", raising=False)
+    monkeypatch.setattr(sm, "_reader", _healthy_system_memory)
+    monkeypatch.setattr(oa, "_record_guard_event", lambda _s, _p: None)
+
+    # Case 1: 3-token side request with write_out=True and NO SSD copy.
+    manager = _manager()
+    stale_anon = _put(
+        manager.bank,
+        range(500_000, 500_000 + 200_000),
+        session_id="anon-stale-side",
+        row_bytes=FN_ROW,
+        live_cache=True,
+    )
+    active_parent = _put(
+        manager.bank,
+        range(700_000, 700_000 + 100_000),
+        session_id="cc-parent-active",
+        row_bytes=FN_ROW,
+        live_cache=True,
+    )
+    older_parent = _put(
+        manager.bank,
+        range(850_000, 850_000 + 100_000),
+        session_id="cc-parent-older",
+        row_bytes=FN_ROW,
+        live_cache=True,
+    )
+    manager.bank._touch_session("cc-parent-active")
+    # Expire cc-parent-older from _active_session_ids() to prove len(prompt_ids)<512
+    # protects ALL named sessions (not only recently active ones).
+    manager.bank._session_last_active.pop("cc-parent-older", None)
+
+    bank_gib = manager.bank.total_nbytes / GIB
+    machine = _Machine(
+        manager.bank,
+        base_gib=75.0 - bank_gib,
+        cache_gib=1.0,
+        host_gib=6.0,
+    )
+    _install(monkeypatch, machine)
+    state = _flash_next_state(manager, limit_gib=90)
+
+    receipt = oa._prefill_admission_shed(
+        state,
+        prompt_ids=[1, 2, 3],
+        session_bank=manager.bank,
+        session_id="anon-tiny-3tok",
+    )
+    assert receipt is not None
+    assert receipt["action"] == "prefill_proactive_bank_trim"
+    assert receipt["proactive_bank_trim"]["anon_only"] is True
+    assert stale_anon.token_ids not in manager.bank._entries
+    assert active_parent.token_ids in manager.bank._entries
+    assert older_parent.token_ids in manager.bank._entries
+
+    # Case 2: large (>= 512-token) prompt with write_out=True still protects
+    # recently active named sessions from _active_session_ids().
+    stale_anon2 = _put(
+        manager.bank,
+        range(510_000, 510_000 + 200_000),
+        session_id="anon-stale-side-2",
+        row_bytes=FN_ROW,
+        live_cache=True,
+    )
+    manager.bank._touch_session("cc-parent-active")
+    machine.base = int((75.0 - manager.bank.total_nbytes / GIB) * GIB)
+    machine.cache = 1 * GIB
+    receipt2 = oa._prefill_admission_shed(
+        state,
+        prompt_ids=list(range(2_000)),
+        session_bank=manager.bank,
+        session_id="other-large-session",
+    )
+    assert receipt2 is not None
+    assert receipt2["action"] == "prefill_proactive_bank_trim"
+    assert receipt2["proactive_bank_trim"]["anon_only"] is False
+    assert stale_anon2.token_ids not in manager.bank._entries
+    assert active_parent.token_ids in manager.bank._entries
+
+    # Case 3: large (>= 512-token) prompt when write_out=False (tight memory)
+    # restricts proactive trim to anon-* only, sparing even inactive named parents.
+    monkeypatch.setenv("MTPLX_RELEASE_WRITE_OUT_BEFORE_RELEASE", "0")
+    older_parent3 = _put(
+        manager.bank,
+        range(860_000, 860_000 + 100_000),
+        session_id="cc-parent-inactive-tight",
+        row_bytes=FN_ROW,
+        live_cache=True,
+    )
+    manager.bank._session_last_active.pop("cc-parent-inactive-tight", None)
+    stale_anon3 = _put(
+        manager.bank,
+        range(520_000, 520_000 + 200_000),
+        session_id="anon-stale-side-3",
+        row_bytes=FN_ROW,
+        live_cache=True,
+    )
+    machine.base = int((75.0 - manager.bank.total_nbytes / GIB) * GIB)
+    machine.cache = 1 * GIB
+    receipt3 = oa._prefill_admission_shed(
+        state,
+        prompt_ids=list(range(2_000)),
+        session_bank=manager.bank,
+        session_id="other-large-session-tight",
+    )
+    assert receipt3 is not None
+    assert receipt3["action"] == "prefill_proactive_bank_trim"
+    assert receipt3["proactive_bank_trim"]["write_out_before_release"] is False
+    assert receipt3["proactive_bank_trim"]["anon_only"] is True
+    assert stale_anon3.token_ids not in manager.bank._entries
+    assert older_parent3.token_ids in manager.bank._entries
+
+
 # ---------------------------------------------------------------------------
 # 5. Non-streaming /v1/messages & /v1/chat/completions stop-sequence telemetry
 # ---------------------------------------------------------------------------
@@ -1037,3 +1334,82 @@ def test_nonstream_chat_stop_sequence_cold_prefill_uses_elapsed_fallback(
     assert pf["prompt_eval_time_s"] == pytest.approx(2.5)
     assert pf["prefill_tok_s"] == pytest.approx(2000.0)
     assert pf["context_len"] > 5_000
+
+
+def test_nonstream_pooled_aux_stop_sequence_releases_session_and_preserves_ssd_spill(
+    monkeypatch,
+):
+    """Astra #5 OpenAI-half check: when a pooled claude_code_auxiliary
+    classifier hits a client stop sequence (_StopSequenceHit), the session slot
+    and in-flight registry are released cleanly on unwind and nothing cancels
+    the prompt-prefix lease's queued SSD spill job."""
+    state = _fake_streaming_session_state()
+    state.context_window = 131_072
+    state.runtime.tokenizer = SimpleNamespace(
+        decode=lambda ids, **_k: "".join(chr(int(t)) for t in ids),
+        encode=lambda text, **_k: [ord(ch) for ch in str(text)],
+    )
+    queued_spills: list[object] = []
+    cancelled_spills: list[object] = []
+    state.sessions.bank.cold_enqueue_dispatch = lambda job: queued_spills.append(job)
+    state.sessions.bank.cold_enqueue_cancel = lambda key: cancelled_spills.append(key)
+
+    def _aux_resolve(*, diagnostic_out=None, **_kwargs):
+        if diagnostic_out is not None:
+            diagnostic_out.clear()
+            diagnostic_out["claude_code_side_request"] = {
+                "named_session_id": "cc-main",
+                "reason": "request_class_auxiliary",
+                "ephemeral": False,
+                "pooled_auxiliary": True,
+            }
+        return "cc-main::aux", "claude_code_auxiliary"
+
+    monkeypatch.setattr(state.sessions, "resolve_session_id", _aux_resolve)
+    monkeypatch.setattr(oa, "_encode_messages", lambda *_a, **_k: list(range(8_192)))
+
+    spill_ran: list[bool] = []
+
+    def _gen_aux_stop(_state, _prompt_ids, **kw):
+        assert kw["session_id"] == "cc-main::aux"
+        assert kw["commit_prompt_prefix_to_bank"] is True
+        # Simulate prompt-prefix lease scheduling its idle SSD spill right after prefill.
+        kw["session_bank"].cold_enqueue_dispatch(lambda: spill_ran.append(True))
+        kw["prefill_callback"](
+            {
+                "phase": "completed",
+                "tokens_total": 8_192,
+                "cached_tokens": 0,
+                "new_prefill_tokens": 8_192,
+                "elapsed_s": 0.4,
+                "cache_hit": False,
+                "cache_source": "none",
+            }
+        )
+        for ch in "<verdict>allow</verdict>":
+            kw["token_callback"]([ord(ch)])
+        raise AssertionError("stop monitor should have raised _StopSequenceHit")
+
+    monkeypatch.setattr(oa, "_run_generation", _gen_aux_stop)
+    client = TestClient(create_app(state))
+    resp = client.post(
+        "/v1/messages",
+        headers={"x-claude-code-session-id": "cc-main"},
+        json={
+            "model": "test-model",
+            "max_tokens": 32,
+            "stream": False,
+            "thinking": {"type": "disabled"},
+            "stop_sequences": ["</verdict>"],
+            "messages": [{"role": "user", "content": "classify command"}],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["content"][0]["text"] == "<verdict>allow"
+    # Session slot and in-flight tracking are fully released; queued SSD spill intact.
+    assert state.sessions.in_flight_session_ids() == set()
+    assert oa._in_flight_session_ids(state) == set()
+    assert cancelled_spills == []
+    assert len(queued_spills) == 1
+    queued_spills[0]()
+    assert spill_ran == [True]

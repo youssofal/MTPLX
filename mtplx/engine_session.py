@@ -572,12 +572,20 @@ _COMMON_PREFIX_PROBE_TOKENS = 64
 # Shifted-preamble recovery and large auxiliary pooling for Claude Code:
 # - When a continuing main conversation shifts early preamble tokens (e.g. a
 #   mid-session model/effort switch) without x-claude-code-request-class,
-#   >= 50% shift-invariant 16-token chunk overlap against committed[:4096]
-#   keeps it on the named session so it supersedes in-place.
+#   shift-invariant 16-token chunk overlap over both the opening 512-token
+#   instruction head (>= 50%) and committed[:4096] (>= 75%), plus post-preamble
+#   conversation-body continuity (>= 25%, min 4 of 64 sampled chunks past token
+#   4096) once committed >= 8192, keeps it on the named session in-place while
+#   blocking unheadered subagents that only share the tool-schema tail.
 # - Large (>= 4096-token) toolless or explicit auxiliary side calls pool onto
 #   one deterministic `<sid>::aux` slot instead of minting per-call anon clones.
 _CLAUDE_CODE_PREAMBLE_SHIFT_CHUNK_TOKENS = 16
-_CLAUDE_CODE_PREAMBLE_SHIFT_MIN_OVERLAP = 0.50
+_CLAUDE_CODE_PREAMBLE_SHIFT_MIN_OVERLAP = 0.75
+_CLAUDE_CODE_PREAMBLE_HEAD_TOKENS = 512
+_CLAUDE_CODE_PREAMBLE_HEAD_MIN_OVERLAP = 0.50
+_CLAUDE_CODE_PREAMBLE_BODY_PROBES = 64
+_CLAUDE_CODE_PREAMBLE_BODY_MIN_FRACTION = 0.25
+_CLAUDE_CODE_PREAMBLE_BODY_MIN_MATCHES = 4
 _CLAUDE_CODE_AUX_POOL_MIN_TOKENS = _COMMON_PREFIX_REUSE_MIN_TOKENS
 # Turn-boundary reuse (#446): a live session's committed stream carries the
 # reasoning it streamed, and clients resend the history without it, so a
@@ -2730,8 +2738,9 @@ class EngineSessionManager:
         request that does not share the conversation's first
         _COMMON_PREFIX_REUSE_MIN_TOKENS tokens (its system prompt and tool
         contract) is resolved by its own prompt, unless a streaming tool-bearing
-        turn still shares >= 50% shift-invariant 16-token chunk overlap over
-        that preamble (mid-session model or effort switch). A compacted or
+        turn still satisfies shifted-preamble recovery (>= 50% overlap on the
+        leading 512-token instruction head, >= 75% over committed[:4096], and
+        post-preamble conversation-body continuity when committed >= 8192). A compacted or
         rewound conversation keeps those tokens, so it keeps its session; a
         session shorter than that has nothing to protect and is taken as
         before.
@@ -2779,39 +2788,32 @@ class EngineSessionManager:
         return "prompt_does_not_share_the_conversation_prefix"
 
     @staticmethod
-    def _shifted_conversation_preamble(
-        session: "EngineSession",
-        prompt_ids: list[int] | tuple[int, ...],
+    def _shift_invariant_chunk_overlap(
+        reference: tuple[int, ...],
+        query: tuple[int, ...],
+        *,
+        chunk: int,
+        min_overlap: float,
     ) -> bool:
-        """True when ``prompt_ids[:span]`` matches ``session``'s committed
-        preamble across a small leading token shift (for example a mid-session
-        model or effort switch).
-
-        Checks non-overlapping 16-token chunks of ``prompt_ids[:span]`` against
-        sliding 16-token windows of ``session.committed_token_ids[:span]``,
-        advancing past each matched window so repeated delimiters cannot spoof
-        overlap while staying O(span) and shift-invariant.
-        """
-        span = _COMMON_PREFIX_REUSE_MIN_TOKENS
-        chunk = _CLAUDE_CODE_PREAMBLE_SHIFT_CHUNK_TOKENS
-        committed = session.committed_token_ids
-        if len(committed) < span or len(prompt_ids) < span:
+        """True when non-overlapping ``chunk``-token slices of ``query`` hit at
+        least ``min_overlap`` against sliding ``chunk``-token windows of
+        ``reference``, advancing past each matched window so repeated
+        delimiters cannot spoof overlap."""
+        if len(reference) < chunk or len(query) < chunk:
             return False
-        prompt_head = as_token_tuple(prompt_ids[:span])
-        committed_head = committed[:span]
         query_counts = Counter(
-            prompt_head[i : i + chunk]
-            for i in range(0, span - chunk + 1, chunk)
+            query[i : i + chunk]
+            for i in range(0, len(query) - chunk + 1, chunk)
         )
-        total_chunks = (span - chunk) // chunk + 1
+        total_chunks = (len(query) - chunk) // chunk + 1
         if total_chunks <= 0:
             return False
-        needed = math.ceil(total_chunks * _CLAUDE_CODE_PREAMBLE_SHIFT_MIN_OVERLAP)
+        needed = math.ceil(total_chunks * min_overlap)
         matched = 0
         i = 0
-        limit = len(committed_head) - chunk + 1
+        limit = len(reference) - chunk + 1
         while i < limit:
-            shingle = committed_head[i : i + chunk]
+            shingle = reference[i : i + chunk]
             remaining = query_counts.get(shingle, 0)
             if remaining > 0:
                 query_counts[shingle] = remaining - 1
@@ -2822,6 +2824,94 @@ class EngineSessionManager:
             else:
                 i += 1
         return False
+
+    @classmethod
+    def _shifted_conversation_preamble(
+        cls,
+        session: "EngineSession",
+        prompt_ids: list[int] | tuple[int, ...],
+    ) -> bool:
+        """True when ``prompt_ids`` continues ``session`` across a small
+        leading preamble shift (for example a mid-session model or effort
+        switch or ``<system-reminder>`` reorganization).
+
+        Requires all of:
+        1. Leading instruction-head continuity (``[:512]``, >= 50% 16-token
+           shift-invariant chunk overlap) so a subagent starting with a
+           different role/system prompt fails immediately.
+        2. Full preamble continuity (``[:4096]``, >= 75% 16-token
+           shift-invariant chunk overlap) so sharing only the tool-schema tail
+           cannot spoof a match.
+        3. When ``len(committed) >= 8192`` (a real multi-turn conversation),
+           post-preamble conversation-body continuity: sample up to 64
+           evenly-spaced 16-token chunks from ``committed[4096:]`` and verify
+           at least 25% (minimum 4 chunks) appear in ``prompt_ids[4096:]`` in
+           a single O(len) sliding scan.
+        """
+        span = _COMMON_PREFIX_REUSE_MIN_TOKENS
+        chunk = _CLAUDE_CODE_PREAMBLE_SHIFT_CHUNK_TOKENS
+        committed = session.committed_token_ids
+        if len(committed) < span or len(prompt_ids) < span:
+            return False
+        head_span = min(span, _CLAUDE_CODE_PREAMBLE_HEAD_TOKENS)
+        if not cls._shift_invariant_chunk_overlap(
+            committed[:head_span],
+            as_token_tuple(prompt_ids[:head_span]),
+            chunk=chunk,
+            min_overlap=_CLAUDE_CODE_PREAMBLE_HEAD_MIN_OVERLAP,
+        ):
+            return False
+        if not cls._shift_invariant_chunk_overlap(
+            committed[:span],
+            as_token_tuple(prompt_ids[:span]),
+            chunk=chunk,
+            min_overlap=_CLAUDE_CODE_PREAMBLE_SHIFT_MIN_OVERLAP,
+        ):
+            return False
+        if len(committed) >= span * 2:
+            committed_body = committed[span:]
+            prompt_body = prompt_ids[span:]
+            if len(prompt_body) < chunk:
+                return False
+            n_probes = min(
+                _CLAUDE_CODE_PREAMBLE_BODY_PROBES,
+                len(committed_body) // chunk,
+            )
+            if n_probes < _CLAUDE_CODE_PREAMBLE_BODY_MIN_MATCHES:
+                return False
+            body_max_start = len(committed_body) - chunk
+            if n_probes == 1:
+                probe_starts = (0,)
+            else:
+                probe_starts = tuple(
+                    (k * body_max_start) // (n_probes - 1)
+                    for k in range(n_probes)
+                )
+            probe_counts = Counter(
+                committed_body[pos : pos + chunk] for pos in probe_starts
+            )
+            needed_body = max(
+                _CLAUDE_CODE_PREAMBLE_BODY_MIN_MATCHES,
+                math.ceil(n_probes * _CLAUDE_CODE_PREAMBLE_BODY_MIN_FRACTION),
+            )
+            first_tokens = {shingle[0] for shingle in probe_counts}
+            matched_body = 0
+            i = 0
+            body_limit = len(prompt_body) - chunk + 1
+            while i < body_limit:
+                if prompt_body[i] in first_tokens:
+                    shingle = as_token_tuple(prompt_body[i : i + chunk])
+                    remaining = probe_counts.get(shingle, 0)
+                    if remaining > 0:
+                        probe_counts[shingle] = remaining - 1
+                        matched_body += 1
+                        if matched_body >= needed_body:
+                            return True
+                        i += chunk
+                        continue
+                i += 1
+            return False
+        return True
 
     def _opencode_side_request(
         self,

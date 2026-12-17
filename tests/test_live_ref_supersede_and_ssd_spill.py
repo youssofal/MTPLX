@@ -275,6 +275,61 @@ def test_live_ref_supersede_does_not_erase_durable_snapshots():
     assert set(bank._entries) == {durable.token_ids, lease.token_ids}
 
 
+@pytest.mark.parametrize("recurrent", [False, True], ids=["attention", "hybrid_gdn"])
+@pytest.mark.parametrize("fork_sid", ["fork-1", "anon-fork"], ids=["named_fork", "anon_fork"])
+def test_live_ref_fork_does_not_supersede_named_parent_below_budget(
+    recurrent: bool, fork_sid: str
+):
+    bank = SessionBank(max_entries=16, max_bytes=64 * GIB, per_session_max_bytes=16 * GIB)
+    b_parent = [(10, CacheSnapshot((), ()), None)] if recurrent else None
+    b_fork = [(10, CacheSnapshot((), ()), None), (20, CacheSnapshot((), ()), None)] if recurrent else None
+
+    parent, _c_parent = _put_lease(
+        bank,
+        range(20),
+        session_id="named-parent",
+        nbytes=3 * GIB,
+        recurrent=recurrent,
+        gdn_boundaries=b_parent,
+    )
+    fork, _c_fork = _put_lease(
+        bank,
+        range(30),
+        session_id=fork_sid,
+        nbytes=3 * GIB,
+        recurrent=recurrent,
+        gdn_boundaries=b_fork,
+    )
+    # A fork's longer live-ref lease must never clobber a different named
+    # parent's lease below budget.
+    assert set(bank._entries) == {parent.token_ids, fork.token_ids}
+    assert parent.cache_ref is not None
+
+    # Same-session extension of named-parent still supersedes its own prefix.
+    b_ext = [(10, CacheSnapshot((), ()), None), (25, CacheSnapshot((), ()), None)] if recurrent else None
+    ext, _c_ext = _put_lease(
+        bank,
+        range(25),
+        session_id="named-parent",
+        nbytes=3 * GIB,
+        recurrent=recurrent,
+        gdn_boundaries=b_ext,
+    )
+    assert set(bank._entries) == {ext.token_ids, fork.token_ids}
+    assert parent.cache_ref is None
+
+    # Cross-anon-* clone chains still supersede cleanly.
+    anon1, _ = _put_lease(
+        bank, range(100, 110), session_id="anon-chain-1", nbytes=2 * GIB, recurrent=recurrent
+    )
+    anon2, _ = _put_lease(
+        bank, range(100, 115), session_id="anon-chain-2", nbytes=2 * GIB, recurrent=recurrent
+    )
+    assert anon1.token_ids not in bank._entries
+    assert anon1.cache_ref is None
+    assert anon2.token_ids in bank._entries
+
+
 def test_per_session_entry_retention_caps_live_ref_entries():
     bank = SessionBank(max_entries=16, max_bytes=64 * GIB, per_session_max_bytes=2 * GIB)
     bank.per_session_max_entries = 2
@@ -631,11 +686,12 @@ def test_prompt_spill_lease_advanced_then_generation_final_spills_fresh(tmp_path
 
         kv = _RealBlockKV(seq_len=16, heads=1, dim=8, seed=7, one_copy=True)
         kv.offset = 12
-        # Step 1: pre-decode prompt-prefix put schedules gen=1.
+        # Step 1: pre-decode prompt-prefix put on a hybrid cache WITHOUT a
+        # prompt-end recurrent anchor schedules gen=1.
         prompt_entry = bank.put(
             runtime=RUNTIME,
             token_ids=list(range(12)),
-            cache=[kv],
+            cache=[kv, _RecurrentLayer()],
             logits=mx.ones((1, 8), dtype=mx.float16),
             hidden=None,
             keep_live_ref=True,
@@ -649,7 +705,8 @@ def test_prompt_spill_lease_advanced_then_generation_final_spills_fresh(tmp_path
         gen_after_prompt = bank.persistence_generation("ssd_cold:sess-adv")
         assert gen_after_prompt == 1
 
-        # Step 2: decode advances the live cache in place (+4 tokens).
+        # Step 2: decode advances the live cache in place (+4 tokens) without
+        # a prompt-end recurrent anchor -> fails closed with ssd_spill_lease_advanced.
         kv.offset = 16
         assert jobs[0]() is False
         assert bank.eviction_log[-1]["reason"] == "ssd_spill_lease_advanced"
@@ -659,7 +716,7 @@ def test_prompt_spill_lease_advanced_then_generation_final_spills_fresh(tmp_path
         final_entry = bank.put(
             runtime=RUNTIME,
             token_ids=list(range(16)),
-            cache=[kv],
+            cache=[kv, _RecurrentLayer()],
             logits=mx.full((1, 8), 2.0, dtype=mx.float16),
             hidden=None,
             keep_live_ref=True,
@@ -676,6 +733,442 @@ def test_prompt_spill_lease_advanced_then_generation_final_spills_fresh(tmp_path
         assert final_entry.cold_encode_completed_at is not None
         assert cold.stats()["spill_writes_completed"] == 1
         assert cold.is_published(final_entry)
+    finally:
+        cold.close()
+
+
+def test_advanced_prompt_lease_rewinds_lazily_and_spills_without_mutating_live_cache(
+    tmp_path,
+):
+    from mlx_lm.models.cache import ArraysCache
+
+    from mtplx.cache_state import snapshot_untrimmable_cache
+    from mtplx.models.qwen4_exp import QSACache
+
+    # --- Case 1: Attention-only prompt lease advanced by 7 tokens (e.g. _StopSequenceHit) ---
+    cold_attn = SessionBankColdTier(
+        base_dir=tmp_path / "adv-attn", mode="on", min_prefix_tokens=2, block_size=256
+    )
+    try:
+        jobs = []
+        bank = SessionBank(
+            max_bytes=64 * MIB, per_session_max_bytes=32 * MIB, cold_tier=cold_attn
+        )
+        bank.cold_enqueue_dispatch = jobs.append
+
+        kv = _RealBlockKV(seq_len=39, heads=2, dim=16, seed=21, one_copy=True)
+        full_k_before = mx.array(kv.state[0])
+        full_v_before = mx.array(kv.state[1])
+        prompt_k_expected = mx.array(kv.state[0][:, :, :32, :])
+        prompt_v_expected = mx.array(kv.state[1][:, :, :32, :])
+        mx.eval(full_k_before, full_v_before, prompt_k_expected, prompt_v_expected)
+
+        kv.offset = 32
+        kv.meta_state = {"offset": 32}
+        prompt_entry = bank.put(
+            runtime=RUNTIME,
+            token_ids=list(range(32)),
+            cache=[kv],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            keep_live_ref=True,
+            session_id="sess-stop-attn",
+            template_hash="tpl-s",
+            policy_fingerprint="pol-s",
+            snapshot_epoch=32,
+        )
+        assert prompt_entry is not None and prompt_entry.live_ref_only is True
+        assert prompt_entry.lease_kv_offset == 32
+        assert len(jobs) == 1
+
+        # Decode 7 tokens into live cache, then exit via _StopSequenceHit (no final put).
+        kv.offset = 39
+        kv.meta_state = {"offset": 39}
+
+        assert jobs[0]() is True
+        assert prompt_entry.cold_encode_completed_at is not None
+        assert cold_attn.is_published(prompt_entry)
+        # Live cache must NOT be mutated in place.
+        assert kv.offset == 39
+        assert kv.meta_state == {"offset": 39}
+        assert _bits_equal(kv.state[0], full_k_before)
+        assert _bits_equal(kv.state[1], full_v_before)
+
+        # SSD restore yields the exact 32-token prompt prefix state.
+        record = cold_attn.lookup(
+            list(range(32)),
+            model_path=str(RUNTIME.model_path),
+            mtp_enabled=True,
+            template_hash="tpl-s",
+            policy_fingerprint="pol-s",
+        )
+        assert record is not None
+        rk, rv = record.cache_snapshot.states[0]
+        assert tuple(rk.shape) == (1, 2, 32, 16)
+        assert tuple(rv.shape) == (1, 2, 32, 16)
+        assert _bits_equal(rk, prompt_k_expected)
+        assert _bits_equal(rv, prompt_v_expected)
+        assert record.cache_snapshot.meta_states[0] == {"offset": 32}
+    finally:
+        cold_attn.close()
+
+    # --- Case 2: Hybrid recurrent (GDN + QSA) prompt lease + MTP history advanced by 7 tokens ---
+    cold_hybrid = SessionBankColdTier(
+        base_dir=tmp_path / "adv-hybrid", mode="on", min_prefix_tokens=2, block_size=256
+    )
+    try:
+        def _make_qsa(offset: int, cap: int, seed: int) -> QSACache:
+            mx.random.seed(seed)
+            q = QSACache(4)
+            q.kv.keys = mx.random.normal((1, 2, cap, 16)).astype(mx.bfloat16)
+            q.kv.values = mx.random.normal((1, 2, cap, 16)).astype(mx.bfloat16)
+            q.kv.offset = offset
+            q.raw_keys = mx.random.normal((1, cap, 8)).astype(mx.bfloat16)
+            q.pooled = mx.random.normal((1, cap // 4, 8)).astype(mx.bfloat16)
+            q.pooled_len = offset // 4
+            mx.eval(q.kv.keys, q.kv.values, q.raw_keys, q.pooled)
+            return q
+
+        def _make_rec(seed: int) -> ArraysCache:
+            mx.random.seed(seed)
+            rec = ArraysCache(size=2)
+            rec[0] = mx.random.normal((1, 3, 8)).astype(mx.bfloat16)
+            rec[1] = mx.random.normal((1, 2, 4, 4)).astype(mx.float32)
+            mx.eval(*rec.cache)
+            return rec
+
+        trunk = [_make_rec(101), _make_qsa(32, 64, 102)]
+        mtp = [_make_qsa(31, 64, 103)]
+        prompt_anchor_snap = snapshot_untrimmable_cache(trunk)
+        prompt_hidden = mx.ones((1, 1, 8), dtype=mx.bfloat16)
+        # Capture exact expected state at prompt end (32 / 31 tokens).
+        exp_rec0 = mx.array(trunk[0][0])
+        exp_rec1 = mx.array(trunk[0][1])
+        exp_k, exp_v, exp_raw, exp_pooled = [mx.array(x) for x in trunk[1].state]
+        exp_mk, exp_mv, exp_mraw, exp_mpooled = [mx.array(x) for x in mtp[0].state]
+        mx.eval(
+            exp_rec0, exp_rec1, exp_k, exp_v, exp_raw, exp_pooled,
+            exp_mk, exp_mv, exp_mraw, exp_mpooled,
+        )
+
+        hybrid_rt = SimpleNamespace(
+            model_path=Path("models/hybrid-example"),
+            mtp_enabled=True,
+            make_cache=lambda: [ArraysCache(size=2), QSACache(4)],
+            make_mtp_cache=lambda: [QSACache(4)],
+        )
+        jobs = []
+        bank = SessionBank(
+            max_bytes=64 * MIB, per_session_max_bytes=32 * MIB, cold_tier=cold_hybrid
+        )
+        bank.cold_enqueue_dispatch = jobs.append
+
+        prompt_entry = bank.put(
+            runtime=hybrid_rt,
+            token_ids=list(range(32)),
+            cache=trunk,
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=prompt_hidden,
+            keep_live_ref=True,
+            session_id="sess-stop-hybrid",
+            template_hash="tpl-h",
+            policy_fingerprint="pol-h",
+            mtp_history_policy="committed",
+            mtp_history_cache_ref=mtp,
+            gdn_boundaries=[(32, prompt_anchor_snap, prompt_hidden)],
+            snapshot_epoch=32,
+            mtp_snapshot_epoch=32,
+        )
+        assert prompt_entry is not None and prompt_entry.live_ref_only is True
+        assert prompt_entry.lease_kv_offset == 32
+        assert prompt_entry.lease_mtp_offset == 31
+        assert len(jobs) == 1
+
+        # Advance trunk (+7 -> 39) and MTP (+7 -> 38) and mutate live recurrent state.
+        mx.random.seed(202)
+        new_rows = mx.random.normal((1, 2, 7, 16)).astype(mx.bfloat16)
+        trunk[1].kv.update_and_fetch(new_rows, new_rows)
+        trunk[1].raw_keys[:, 32:39, :] = mx.full((1, 7, 8), 3.0, dtype=mx.bfloat16)
+        trunk[1].pooled[:, 8:9, :] = mx.full((1, 1, 8), 4.0, dtype=mx.bfloat16)
+        trunk[1].pooled_len = 9
+        trunk[0][0] = mx.full((1, 3, 8), 9.0, dtype=mx.bfloat16)
+        trunk[0][1] = mx.full((1, 2, 4, 4), 9.0, dtype=mx.float32)
+        mtp[0].kv.update_and_fetch(new_rows, new_rows)
+        mtp[0].raw_keys[:, 31:38, :] = mx.full((1, 7, 8), 5.0, dtype=mx.bfloat16)
+        mtp[0].pooled[:, 7:9, :] = mx.full((1, 2, 8), 6.0, dtype=mx.bfloat16)
+        mtp[0].pooled_len = 9
+        mx.eval(
+            trunk[0][0], trunk[0][1], trunk[1].kv.keys, trunk[1].kv.values,
+            trunk[1].raw_keys, trunk[1].pooled, mtp[0].kv.keys, mtp[0].kv.values,
+            mtp[0].raw_keys, mtp[0].pooled,
+        )
+        post_rec0 = mx.array(trunk[0][0])
+        mx.eval(post_rec0)
+
+        assert jobs[0]() is True
+        assert cold_hybrid.is_published(prompt_entry)
+        # Live caches must stay completely unmutated.
+        assert trunk[1].offset == 39
+        assert mtp[0].offset == 38
+        assert _bits_equal(trunk[0][0], post_rec0)
+
+        # Evict RAM and restore cleanly from SSD into fresh runtime caches.
+        bank.clear()
+        restored = bank.restore(
+            hybrid_rt,
+            list(range(32)),
+            mode="clone",
+            session_id="sess-stop-hybrid",
+            template_hash="tpl-h",
+            policy_fingerprint="pol-h",
+            mtp_history_policy="committed",
+        )
+        assert restored is not None
+        assert restored.ssd_cache_hit is True
+        assert _bits_equal(restored.cache[0][0], exp_rec0)
+        assert _bits_equal(restored.cache[0][1], exp_rec1)
+        assert restored.cache[1].offset == 32
+        rk, rv, rraw, rpooled = restored.cache[1].state
+        assert _bits_equal(rk, exp_k)
+        assert _bits_equal(rv, exp_v)
+        assert _bits_equal(rraw, exp_raw)
+        assert _bits_equal(rpooled, exp_pooled)
+        assert restored.mtp_history_cache is not None
+        assert restored.mtp_history_cache[0].offset == 31
+        rmk, rmv, rmraw, rmpooled = restored.mtp_history_cache[0].state
+        assert _bits_equal(rmk, exp_mk)
+        assert _bits_equal(rmv, exp_mv)
+        assert _bits_equal(rmraw, exp_mraw)
+        assert _bits_equal(rmpooled, exp_mpooled)
+    finally:
+        cold_hybrid.close()
+
+
+def test_write_out_before_release_spills_advanced_prompt_lease(tmp_path):
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "release-adv", mode="on", min_prefix_tokens=2, block_size=256
+    )
+    # Idle lane is blocked by foreground traffic; only write_out_before_release can save it.
+    cold.foreground_busy = lambda: True
+    try:
+        pending: dict[str, object] = {}
+        bank = SessionBank(
+            max_bytes=64 * MIB, per_session_max_bytes=32 * MIB, cold_tier=cold
+        )
+        bank.cold_enqueue_dispatch = lambda job: pending.__setitem__(job.coalesce_key, job)
+        bank.cold_enqueue_cancel = lambda key: 1 if pending.pop(key, None) is not None else 0
+
+        kv = _RealBlockKV(seq_len=39, heads=2, dim=16, seed=33, one_copy=True)
+        expected_k = mx.array(kv.state[0][:, :, :32, :])
+        expected_v = mx.array(kv.state[1][:, :, :32, :])
+        mx.eval(expected_k, expected_v)
+        kv.offset = 32
+        kv.meta_state = {"offset": 32}
+
+        entry = bank.put(
+            runtime=RUNTIME,
+            token_ids=list(range(32)),
+            cache=[kv],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            keep_live_ref=True,
+            session_id="sess-classifier",
+            template_hash="tpl-c",
+            policy_fingerprint="pol-c",
+            snapshot_epoch=32,
+        )
+        assert entry is not None and entry.live_ref_only is True
+        assert "ssd_cold:sess-classifier" in pending
+        # Simulate 7-token stop-string decode advancing the live cache.
+        kv.offset = 39
+        kv.meta_state = {"offset": 39}
+
+        receipt = bank.release_sessions(
+            None, keep_session_ids={"incoming"}, write_out_before_release=True
+        )
+        assert receipt["written_out_entries"] == 1
+        assert not bank.has_session_entries("sess-classifier")
+        assert cold.is_published(entry)
+        assert kv.offset == 39
+
+        record = cold.lookup(
+            list(range(32)),
+            model_path=str(RUNTIME.model_path),
+            mtp_enabled=True,
+            template_hash="tpl-c",
+            policy_fingerprint="pol-c",
+        )
+        assert record is not None
+        rk, rv = record.cache_snapshot.states[0]
+        assert tuple(rk.shape) == (1, 2, 32, 16)
+        assert _bits_equal(rk, expected_k)
+        assert _bits_equal(rv, expected_v)
+    finally:
+        cold.close()
+
+
+def test_cross_turn_extending_session_resumes_shared_prefix_blocks_after_interrupt(
+    tmp_path,
+):
+    from mtplx.cache_state import snapshot_cache_lazy_hybrid
+
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "cross-turn", mode="on", min_prefix_tokens=2, block_size=256
+    )
+    try:
+        # Build a 1536-token KV sequence; Turn 1 holds [0:1024], Turn 2 extends to [0:1536].
+        full_kv = _RealBlockKV(seq_len=1536, heads=2, dim=16, seed=77, one_copy=True)
+        full_k, full_v = full_kv.state
+
+        kv_t1 = _RealBlockKV(seq_len=1024, heads=2, dim=16, seed=1, one_copy=True)
+        kv_t1.state = (mx.array(full_k[:, :, :1024, :]), mx.array(full_v[:, :, :1024, :]))
+        kv_t1.offset = 1024
+        kv_t1.meta_state = {"offset": 1024}
+        mx.eval(kv_t1.state[0], kv_t1.state[1])
+
+        bank = SessionBank(max_bytes=64 * MIB, per_session_max_bytes=32 * MIB)
+        t1_tokens = list(range(1024))
+        t1_boundary = [(512, CacheSnapshot(states=(None,), meta_states=(None,)), None)]
+        entry_t1 = bank.put(
+            runtime=RUNTIME,
+            token_ids=t1_tokens,
+            cache=[kv_t1],
+            logits=mx.ones((1, 16), dtype=mx.float32),
+            hidden=mx.ones((1, 8), dtype=mx.bfloat16),
+            keep_live_ref=True,
+            session_id="sess-coding",
+            template_hash="tpl-x",
+            policy_fingerprint="pol-x",
+            gdn_boundaries=t1_boundary,
+            snapshot_epoch=1024,
+        )
+        assert entry_t1 is not None
+        view_t1 = sb.replace(
+            entry_t1,
+            cache_snapshot=snapshot_cache_lazy_hybrid(entry_t1.cache_ref),
+            nbytes=entry_t1.held_nbytes,
+            live_ref_only=False,
+            cache_ref=None,
+            mtp_history_cache_ref=None,
+            created_at_s=1000.0,
+        )
+
+        # Turn 1 writes 3 prefix blocks to disk before foreground interrupts it.
+        written_t1: list[str] = []
+        orig_write_blob = cold._write_blob
+
+        def spy_write_1(digest: str, raw: bytes) -> bool:
+            res = orig_write_blob(digest, raw)
+            written_t1.append(digest)
+            return res
+
+        cold._write_blob = spy_write_1  # type: ignore[assignment]
+        cold.foreground_busy = lambda: len(written_t1) >= 3
+        with pytest.raises(ColdEncodeInterrupted):
+            cold.spill_entry(view_t1, capabilities=["ar_insert"], raise_on_yield=True)
+        assert len(written_t1) == 3
+        assert cold.stats().get("spill_writes_completed", 0) == 0
+
+        # Turn 2 extends Turn 1 to 1536 tokens -> new entry_id, new created_at_s,
+        # new boundaries list!
+        t2_tokens = list(range(1536))
+        t2_boundaries = [
+            (512, CacheSnapshot(states=(None,), meta_states=(None,)), None),
+            (1280, CacheSnapshot(states=(None,), meta_states=(None,)), None),
+        ]
+        entry_t2 = bank.put(
+            runtime=RUNTIME,
+            token_ids=t2_tokens,
+            cache=[full_kv],
+            logits=mx.full((1, 16), 2.0, dtype=mx.float32),
+            hidden=mx.full((1, 8), 2.0, dtype=mx.bfloat16),
+            keep_live_ref=True,
+            session_id="sess-coding",
+            template_hash="tpl-x",
+            policy_fingerprint="pol-x",
+            gdn_boundaries=t2_boundaries,
+            snapshot_epoch=1536,
+        )
+        assert entry_t2 is not None
+        assert cold.entry_id_for(entry_t2) != cold.entry_id_for(entry_t1)
+        view_t2 = sb.replace(
+            entry_t2,
+            cache_snapshot=snapshot_cache_lazy_hybrid(entry_t2.cache_ref),
+            nbytes=entry_t2.held_nbytes,
+            live_ref_only=False,
+            cache_ref=None,
+            mtp_history_cache_ref=None,
+            created_at_s=2000.0,
+        )
+
+        written_t2: list[str] = []
+
+        def spy_write_2(digest: str, raw: bytes) -> bool:
+            written_t2.append(digest)
+            return orig_write_blob(digest, raw)
+
+        cold._write_blob = spy_write_2  # type: ignore[assignment]
+        cold.foreground_busy = lambda: False
+        assert cold.spill_entry(view_t2, capabilities=["ar_insert"], raise_on_yield=True) is True
+
+        # The 3 shared prefix blocks from Turn 1 were resumed without re-writing!
+        assert set(written_t1).isdisjoint(set(written_t2))
+        stats = cold.stats()
+        assert stats["spill_writes_completed"] == 1
+        assert stats["spill_resumed_blobs"] == 3
+        assert stats["spill_resumed_bytes"] > 0
+
+        # Restored Turn 2 entry is valid and bit-identical across all 1536 tokens.
+        record = cold.lookup(
+            t2_tokens,
+            model_path=str(RUNTIME.model_path),
+            mtp_enabled=True,
+            template_hash="tpl-x",
+            policy_fingerprint="pol-x",
+        )
+        assert record is not None
+        rk, rv = record.cache_snapshot.states[0]
+        assert _bits_equal(rk, full_k)
+        assert _bits_equal(rv, full_v)
+
+        # Divergent prefix (mutated token 0) must NEVER falsely reuse cached blocks.
+        div_kv = _RealBlockKV(seq_len=1536, heads=2, dim=16, seed=99, one_copy=True)
+        div_tokens = [999_999, *t2_tokens[1:]]
+        entry_div = bank.put(
+            runtime=RUNTIME,
+            token_ids=div_tokens,
+            cache=[div_kv],
+            logits=mx.full((1, 16), 3.0, dtype=mx.float32),
+            hidden=mx.full((1, 8), 3.0, dtype=mx.bfloat16),
+            keep_live_ref=True,
+            session_id="sess-divergent",
+            template_hash="tpl-x",
+            policy_fingerprint="pol-x",
+            snapshot_epoch=1536,
+        )
+        assert entry_div is not None
+        view_div = sb.replace(
+            entry_div,
+            cache_snapshot=snapshot_cache_lazy_hybrid(entry_div.cache_ref),
+            nbytes=entry_div.held_nbytes,
+            live_ref_only=False,
+            cache_ref=None,
+            mtp_history_cache_ref=None,
+            created_at_s=3000.0,
+        )
+        assert cold.spill_entry(view_div, capabilities=["ar_insert"], raise_on_yield=True) is True
+        assert cold.stats()["spill_resumed_blobs"] == 3  # zero false resumes
+        div_record = cold.lookup(
+            div_tokens,
+            model_path=str(RUNTIME.model_path),
+            mtp_enabled=True,
+            template_hash="tpl-x",
+            policy_fingerprint="pol-x",
+        )
+        assert div_record is not None
+        drk, drv = div_record.cache_snapshot.states[0]
+        assert _bits_equal(drk, div_kv.state[0])
+        assert _bits_equal(drv, div_kv.state[1])
     finally:
         cold.close()
 

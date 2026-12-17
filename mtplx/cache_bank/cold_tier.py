@@ -564,6 +564,40 @@ def chain_block_hashes(
     return hashes
 
 
+def _rolling_block_prefix_hashes(
+    token_ids: tuple[int, ...], block_size: int
+) -> dict[int, str]:
+    """Rolling SHA-256 of ``token_ids[:end]`` at every block boundary in O(N)."""
+    n = len(token_ids)
+    if n <= 0 or block_size <= 0:
+        return {}
+    data = memoryview(token_id_bytes(token_ids))
+    if len(data) != n * 8:
+        return {}
+    targets = set(range(block_size, n + 1, block_size))
+    targets.add(n)
+    if n > 1:
+        targets.add(n - 1)
+    hasher = hashlib.sha256()
+    out: dict[int, str] = {}
+    pos = 0
+    for end in sorted(targets):
+        if end > pos:
+            hasher.update(data[pos * 8 : end * 8])
+            pos = end
+        out[end] = hasher.hexdigest()
+    return out
+
+
+def _is_rotating_layer_meta(meta: Any) -> bool:
+    """True for sliding-window / rotating KV layer metadata ``(keep, max_size, offset, idx)``."""
+    return (
+        isinstance(meta, (tuple, list))
+        and len(meta) == 4
+        and all(isinstance(v, (str, int)) for v in meta)
+    )
+
+
 class SessionBankColdTier:
     """Async SSD persistence for committed SessionBank snapshots.
 
@@ -705,6 +739,15 @@ class SessionBankColdTier:
         ] = OrderedDict()
         self._spill_checkpoints_lock = threading.Lock()
         self._spill_checkpoints_max = 8
+        # Bounded cross-turn LRU for block-chunked attention KV blobs: maps
+        # (entry_identity_tuple, block_prefix_token_sha256, structural_path,
+        #  dtype, shape, start, end) -> {"sha256", "nbytes"}
+        # so an extending turn (new entry_id / created_at_s / boundaries) skips
+        # re-encoding shared prefix blocks already written to disk.
+        self._block_spill_cache: OrderedDict[
+            tuple[Any, ...], dict[str, Any]
+        ] = OrderedDict()
+        self._block_spill_cache_max = 32_768
         # entry_id -> (token_hash, parsed token ids) for manifest rows. A row's
         # token list is immutable, so a prefix lookup parses each one once
         # instead of on every request; bounded by total cached tokens.
@@ -1281,6 +1324,29 @@ class SessionBankColdTier:
         with self._spill_checkpoints_lock:
             self._spill_checkpoints.pop(key, None)
 
+    def _get_block_spill_entry(
+        self, key: tuple[Any, ...]
+    ) -> dict[str, Any] | None:
+        with self._spill_checkpoints_lock:
+            saved = self._block_spill_cache.get(key)
+            if saved is None:
+                return None
+            self._block_spill_cache.move_to_end(key)
+            return dict(saved)
+
+    def _store_block_spill_entry(
+        self, key: tuple[Any, ...], record: dict[str, Any]
+    ) -> None:
+        with self._spill_checkpoints_lock:
+            self._block_spill_cache[key] = dict(record)
+            self._block_spill_cache.move_to_end(key)
+            while len(self._block_spill_cache) > self._block_spill_cache_max:
+                self._block_spill_cache.popitem(last=False)
+
+    def _drop_block_spill_entry(self, key: tuple[Any, ...]) -> None:
+        with self._spill_checkpoints_lock:
+            self._block_spill_cache.pop(key, None)
+
     def _spill_entry_admitted(
         self,
         entry: Any,
@@ -1304,6 +1370,8 @@ class SessionBankColdTier:
             "resumed_bytes": 0,
         }
         tier = self
+        cache_snapshot = getattr(entry, "cache_snapshot")
+        mtp_history_snapshot = getattr(entry, "mtp_history_snapshot", None)
         boundaries = tuple(
             (int(r[0]), r[1], r[2] if len(r) > 2 else None)
             for r in (getattr(entry, "gdn_boundaries", None) or [])
@@ -1315,26 +1383,83 @@ class SessionBankColdTier:
             tuple(sorted(int(k) for k in (getattr(entry, "boundary_aux_state", None) or {}))),
             int(self.block_size),
         )
+        policy_fp = getattr(entry, "policy_fingerprint", None)
+        entry_identity_tuple = (
+            str(getattr(entry, "model_path", "")),
+            getattr(entry, "template_hash", None),
+            policy_fp,
+            getattr(entry, "trunk_fingerprint", None) or _derive_trunk_fp(policy_fp),
+            getattr(entry, "bank_schema_version", None),
+            getattr(entry, "execution_profile_digest", None),
+            getattr(entry, "kv_layout", None),
+            getattr(entry, "compute_mode", None),
+            getattr(entry, "mtp_history_policy", None),
+            getattr(entry, "draft_head_identity", None),
+            getattr(entry, "hidden_variant", None),
+            bool(getattr(entry, "mtp_enabled", False)),
+            int(self.block_size),
+        )
+        block_prefix_hashes = _rolling_block_prefix_hashes(token_ids, int(self.block_size))
         prior_checkpoint = self._get_spill_checkpoint(checkpoint_key)
         current_checkpoint: dict[str, dict[str, Any]] = {}
 
-        def _try_resume_blob(
-            name: str,
+        def _make_block_cache_key(
+            structural_path: tuple[Any, ...],
+            full_shape: list[int],
             dtype: str,
-            shape: tuple[int, ...],
-            start: int | None,
-            end: int | None,
-        ) -> dict[str, Any] | None:
-            rec = prior_checkpoint.get(name)
-            if rec is None:
+            chunk_shape: tuple[int, ...],
+            start: int,
+            end: int,
+        ) -> tuple[Any, ...] | None:
+            if len(structural_path) < 2:
                 return None
+            section = structural_path[0]
+            if section not in ("cache_snapshot", "mtp_history_snapshot"):
+                return None
+            if len(full_shape) != 4:
+                return None
+            full_seq_len = int(full_shape[2])
+            n_tokens = len(token_ids)
+            if section == "cache_snapshot":
+                if full_seq_len not in (n_tokens, n_tokens - 1):
+                    return None
+                meta_states = getattr(cache_snapshot, "meta_states", None)
+            else:
+                if full_seq_len != n_tokens - 1:
+                    return None
+                meta_states = (
+                    getattr(mtp_history_snapshot, "meta_states", None)
+                    if mtp_history_snapshot is not None
+                    else None
+                )
+            layer_idx = structural_path[1]
             if (
-                rec.get("dtype") != dtype
-                or rec.get("shape") != shape
-                or rec.get("start") != start
-                or rec.get("end") != end
+                isinstance(layer_idx, int)
+                and isinstance(meta_states, (tuple, list))
+                and 0 <= layer_idx < len(meta_states)
+                and _is_rotating_layer_meta(meta_states[layer_idx])
             ):
                 return None
+            prefix_sha = block_prefix_hashes.get(int(end))
+            if prefix_sha is None:
+                return None
+            return (
+                entry_identity_tuple,
+                prefix_sha,
+                structural_path,
+                dtype,
+                chunk_shape,
+                int(start),
+                int(end),
+            )
+
+        def _verify_resume_record(
+            name: str,
+            rec: dict[str, Any],
+            *,
+            from_block_cache: bool,
+            block_cache_key: tuple[Any, ...] | None,
+        ) -> dict[str, Any] | None:
             digest = str(rec["sha256"])
             nbytes = int(rec["nbytes"])
             # Claim before statting so background orphan cleanup cannot unlink
@@ -1345,19 +1470,82 @@ class SessionBankColdTier:
             try:
                 st = tier._blob_path(digest).stat()
             except OSError:
+                if from_block_cache and block_cache_key is not None:
+                    tier._drop_block_spill_entry(block_cache_key)
                 return None
             if int(st.st_size) != nbytes:
+                if from_block_cache and block_cache_key is not None:
+                    tier._drop_block_spill_entry(block_cache_key)
                 return None
             tensor_blobs[name] = {"sha256": digest, "nbytes": nbytes}
-            current_checkpoint[name] = rec
+            was_new = False if from_block_cache else bool(rec.get("was_new", False))
+            checkpoint_rec = {
+                "dtype": str(rec["dtype"]),
+                "shape": tuple(rec["shape"]),
+                "start": rec.get("start"),
+                "end": rec.get("end"),
+                "sha256": digest,
+                "nbytes": nbytes,
+                "was_new": was_new,
+            }
+            current_checkpoint[name] = checkpoint_rec
+            if not from_block_cache and block_cache_key is not None:
+                tier._store_block_spill_entry(
+                    block_cache_key, {"sha256": digest, "nbytes": nbytes}
+                )
             written_state["logical"] += nbytes
-            if bool(rec.get("was_new", False)):
+            if was_new:
                 written_state["physical"] += nbytes
             else:
                 written_state["deduped_hits"] += 1
             written_state["resumed_blobs"] += 1
             written_state["resumed_bytes"] += nbytes
-            return rec
+            return checkpoint_rec
+
+        def _try_resume_blob(
+            name: str,
+            dtype: str,
+            shape: tuple[int, ...],
+            start: int | None,
+            end: int | None,
+            *,
+            block_cache_key: tuple[Any, ...] | None = None,
+        ) -> dict[str, Any] | None:
+            failed_digest: str | None = None
+            rec = prior_checkpoint.get(name)
+            if (
+                rec is not None
+                and rec.get("dtype") == dtype
+                and rec.get("shape") == shape
+                and rec.get("start") == start
+                and rec.get("end") == end
+            ):
+                verified = _verify_resume_record(
+                    name, rec, from_block_cache=False, block_cache_key=block_cache_key
+                )
+                if verified is not None:
+                    return verified
+                failed_digest = str(rec["sha256"])
+            if start is not None and end is not None and block_cache_key is not None:
+                cached = tier._get_block_spill_entry(block_cache_key)
+                if cached is not None:
+                    if failed_digest is not None and str(cached["sha256"]) == failed_digest:
+                        tier._drop_block_spill_entry(block_cache_key)
+                        return None
+                    return _verify_resume_record(
+                        name,
+                        {
+                            "dtype": dtype,
+                            "shape": shape,
+                            "start": start,
+                            "end": end,
+                            "sha256": cached["sha256"],
+                            "nbytes": cached["nbytes"],
+                        },
+                        from_block_cache=True,
+                        block_cache_key=block_cache_key,
+                    )
+            return None
 
         def _record_written_blob(
             name: str,
@@ -1365,19 +1553,27 @@ class SessionBankColdTier:
             shape: tuple[int, ...],
             start: int | None,
             end: int | None,
+            *,
+            block_cache_key: tuple[Any, ...] | None = None,
         ) -> None:
             blob_meta = tensor_blobs.get(name)
             if blob_meta is None:
                 return
+            digest = str(blob_meta["sha256"])
+            nbytes = int(blob_meta["nbytes"])
             current_checkpoint[name] = {
                 "dtype": dtype,
                 "shape": shape,
                 "start": start,
                 "end": end,
-                "sha256": str(blob_meta["sha256"]),
-                "nbytes": int(blob_meta["nbytes"]),
+                "sha256": digest,
+                "nbytes": nbytes,
                 "was_new": bool(written_was_new.get(name, True)),
             }
+            if start is not None and end is not None and block_cache_key is not None:
+                tier._store_block_spill_entry(
+                    block_cache_key, {"sha256": digest, "nbytes": nbytes}
+                )
 
         class _WriteThroughTensors(dict):
             """TreeCodec sink: each tensor's bytes go straight to a blob
@@ -1424,7 +1620,72 @@ class SessionBankColdTier:
                     written_state["deduped_hits"] += 1
 
         class _ResumableSpillCodec(TreeCodec):
-            """TreeCodec subclass that skips already-flushed blobs on retry."""
+            """TreeCodec subclass that skips already-flushed blobs on retry and
+            across extending turns of the same conversation."""
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self._path: list[Any] = []
+                self._top_call_index = 0
+
+            def encode(self, value: Any) -> Any:
+                is_root = not self._path
+                if is_root:
+                    call_idx = self._top_call_index
+                    self._top_call_index += 1
+                    if call_idx == 0 and value is cache_snapshot.states:
+                        root_tag: str | None = "cache_snapshot"
+                    elif (
+                        call_idx == 4
+                        and mtp_history_snapshot is not None
+                        and value is mtp_history_snapshot.states
+                    ):
+                        root_tag = "mtp_history_snapshot"
+                    else:
+                        root_tag = None
+                    self._path.append(root_tag)
+                try:
+                    if isinstance(value, tuple):
+                        items = []
+                        for idx, item in enumerate(value):
+                            self._path.append(idx)
+                            try:
+                                items.append(self.encode(item))
+                            finally:
+                                self._path.pop()
+                        return {"kind": "tuple", "items": items}
+                    if isinstance(value, list):
+                        items = []
+                        for idx, item in enumerate(value):
+                            self._path.append(idx)
+                            try:
+                                items.append(self.encode(item))
+                            finally:
+                                self._path.pop()
+                        return {"kind": "list", "items": items}
+                    if isinstance(value, dict):
+                        items = []
+                        for key, item in value.items():
+                            if not isinstance(key, (str, int, float, bool)):
+                                raise TypeError(
+                                    f"unsupported dict key in SessionBank snapshot: {type(key)!r}"
+                                )
+                            self._path.append(("k", key))
+                            try:
+                                enc_key = self.encode(key)
+                            finally:
+                                self._path.pop()
+                            self._path.append(("v", key))
+                            try:
+                                enc_val = self.encode(item)
+                            finally:
+                                self._path.pop()
+                            items.append([enc_key, enc_val])
+                        return {"kind": "dict", "items": items}
+                    return super().encode(value)
+                finally:
+                    if is_root:
+                        self._path.pop()
 
             def _encode_tensor(self, value: Any) -> dict[str, Any]:
                 self._check_abort()
@@ -1466,14 +1727,28 @@ class SessionBankColdTier:
                 blocks: list[dict[str, Any]] = []
                 total = 0
                 resumed_since_check = 0
+                structural_path = tuple(self._path)
                 for start in range(0, shape[axis], self.block_size):
                     end = min(shape[axis], start + self.block_size)
                     chunk_shape = [*shape[:axis], end - start, *shape[axis + 1 :]]
                     name = f"tensor_{self._next_tensor_id:08d}"
                     self._next_tensor_id += 1
                     shape_key = tuple(chunk_shape)
+                    block_cache_key = _make_block_cache_key(
+                        structural_path,
+                        shape,
+                        dtype,
+                        shape_key,
+                        int(start),
+                        int(end),
+                    )
                     resumed = _try_resume_blob(
-                        name, dtype, shape_key, int(start), int(end)
+                        name,
+                        dtype,
+                        shape_key,
+                        int(start),
+                        int(end),
+                        block_cache_key=block_cache_key,
                     )
                     if resumed is not None:
                         resumed_since_check += 1
@@ -1499,7 +1774,12 @@ class SessionBankColdTier:
                     raw = self._materialize("block", chunk)
                     self.tensors[name] = raw
                     _record_written_blob(
-                        name, dtype, shape_key, int(start), int(end)
+                        name,
+                        dtype,
+                        shape_key,
+                        int(start),
+                        int(end),
+                        block_cache_key=block_cache_key,
                     )
                     total += len(raw)
                     blocks.append(
@@ -1530,10 +1810,10 @@ class SessionBankColdTier:
         try:
             payload_spec = build_payload_spec(
                 codec,
-                cache_snapshot=getattr(entry, "cache_snapshot"),
+                cache_snapshot=cache_snapshot,
                 logits=getattr(entry, "logits"),
                 hidden=getattr(entry, "hidden"),
-                mtp_history_snapshot=getattr(entry, "mtp_history_snapshot", None),
+                mtp_history_snapshot=mtp_history_snapshot,
                 gdn_boundaries=boundaries,
                 has_recurrent=bool(getattr(entry, "has_recurrent", False)),
                 pinned_boundary_positions=getattr(entry, "pinned_boundary_positions", None),
@@ -2537,6 +2817,9 @@ class SessionBankColdTier:
                 source.rename(candidate)
                 archive_path = candidate
             self._ensure_store()
+        with self._spill_checkpoints_lock:
+            self._spill_checkpoints.clear()
+            self._block_spill_cache.clear()
         with self._stats_lock:
             self._stats["last_archive_path"] = str(archive_path)
         logger.info("SessionBank SSD cache archived to %s", archive_path)
@@ -2579,6 +2862,7 @@ class SessionBankColdTier:
             self.cancel_pending()
         with self._spill_checkpoints_lock:
             self._spill_checkpoints.clear()
+            self._block_spill_cache.clear()
 
     @staticmethod
     def _entry_identity(entry: Any) -> dict[str, Any]:

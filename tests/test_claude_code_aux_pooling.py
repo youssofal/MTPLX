@@ -187,12 +187,127 @@ def test_unheadered_subagent_with_different_system_prompt_stays_off_main_and_aux
     assert sid2 == sid
     assert src2 == "longest_prefix"
 
-    # Partial 30% overlap (< 50% threshold) also stays off the parent session.
+    # Partial 30% overlap (< 75% threshold) also stays off the parent session.
     partial = [*range(90_000, 90_000 + 2_900), *CONVERSATION[2_900:]]
     sid_partial, _ = manager.resolve_session_id(
         headers=HEADERS, prompt_ids=partial, tools_active=True, stream=True
     )
     assert sid_partial not in {CLAUDE_CODE_SESSION, AUX_SESSION}
+
+
+def test_subagent_sharing_3072_tool_tokens_with_different_instructions_is_rejected():
+    """Astra #3 regression: an unheadered Claude Code subagent sharing 3,072
+    identical tool-schema tokens inside [:4096] (75% of the preamble span) but
+    opening with different system instructions and carrying different history
+    must NEVER hijack the parent's named session ID."""
+    shared_tools = list(range(20_000, 20_000 + 3_072))
+    parent_system = list(range(10_000, 10_000 + 1_024))
+    subagent_system = list(range(30_000, 30_000 + 1_024))
+
+    for parent_history in (
+        list(range(40_000, 40_000 + 1_904)),  # 6,000 total (< 8,192)
+        list(range(40_000, 40_000 + 6_000)),  # 10,096 total (>= 8,192 multi-turn)
+    ):
+        manager = EngineSessionManager()
+        parent_prompt = [*parent_system, *shared_tools, *parent_history]
+        assert _commit_turn(
+            manager, HEADERS, parent_prompt, [7, 8, 9], tools_active=True, stream=True
+        ) == (CLAUDE_CODE_SESSION, SOURCE)
+        parent_stream_before = manager.peek(CLAUDE_CODE_SESSION).committed_token_ids
+
+        subagent_prompt = [
+            *subagent_system,
+            *shared_tools,
+            *range(55_000, 55_000 + 2_000),
+        ]
+        diag: dict = {}
+        sid, src = manager.resolve_session_id(
+            headers=HEADERS,
+            prompt_ids=subagent_prompt,
+            diagnostic_out=diag,
+            tools_active=True,
+            stream=True,
+        )
+        assert sid not in {CLAUDE_CODE_SESSION, AUX_SESSION}
+        assert src == "new"
+        assert diag["claude_code_side_request"] == {
+            "named_session_id": CLAUDE_CODE_SESSION,
+            "reason": "prompt_does_not_share_the_conversation_prefix",
+            "ephemeral": False,
+        }
+        assert manager.peek(CLAUDE_CODE_SESSION).committed_token_ids == parent_stream_before
+
+
+def test_subagent_sharing_head_and_tools_but_disjoint_history_rejected_on_multiturn_parent():
+    """Even if a subagent shares both the opening 512 instruction tokens AND
+    3,072 preamble tokens (>= 75%) of a multi-turn (>= 8,192-token) parent,
+    disjoint post-preamble conversation history fails body continuity."""
+    shared_head = list(range(10_000, 10_000 + 512))
+    parent_mid = list(range(15_000, 15_000 + 512))
+    subagent_mid = list(range(35_000, 35_000 + 512))
+    shared_tools = list(range(20_000, 20_000 + 3_072))
+    parent_body = list(range(40_000, 40_000 + 8_000))  # total 12,096 >= 8,192
+    subagent_body = list(range(80_000, 80_000 + 4_000))
+
+    manager = EngineSessionManager()
+    parent_prompt = [*shared_head, *parent_mid, *shared_tools, *parent_body]
+    assert _commit_turn(
+        manager, HEADERS, parent_prompt, [7, 8, 9], tools_active=True, stream=True
+    ) == (CLAUDE_CODE_SESSION, SOURCE)
+
+    subagent_prompt = [*shared_head, *subagent_mid, *shared_tools, *subagent_body]
+    diag: dict = {}
+    sid, src = manager.resolve_session_id(
+        headers=HEADERS,
+        prompt_ids=subagent_prompt,
+        diagnostic_out=diag,
+        tools_active=True,
+        stream=True,
+    )
+    assert sid not in {CLAUDE_CODE_SESSION, AUX_SESSION}
+    assert src == "new"
+    assert diag["claude_code_side_request"]["reason"] == (
+        "prompt_does_not_share_the_conversation_prefix"
+    )
+
+
+def test_multiturn_conversation_recovers_named_session_after_effort_switch_and_system_reminder():
+    """A real multi-turn conversation (>= 8,192 tokens) after a token-9
+    model/effort switch plus a <system-reminder> insertion inside the preamble
+    still passes head, preamble, and body continuity checks and recovers
+    header.x-claude-code-session-id."""
+    manager = EngineSessionManager()
+    multiturn = list(range(1_000, 1_000 + 12_000))
+    assert _commit_turn(
+        manager, HEADERS, multiturn, [7, 8, 9], tools_active=True, stream=True
+    ) == (CLAUDE_CODE_SESSION, SOURCE)
+
+    # Token-9 effort switch + 160-token <system-reminder> reorganized at offset 120
+    # + new user turn appended at the end of the conversation body.
+    reminder = list(range(900_000, 900_160))
+    resumed = [
+        *multiturn[:9],
+        999_001,
+        *multiturn[10:120],
+        *reminder,
+        *multiturn[120:],
+        7,
+        8,
+        9,
+        *range(950_000, 950_200),
+    ]
+    diag: dict = {}
+    sid, src = manager.resolve_session_id(
+        headers=HEADERS,
+        prompt_ids=resumed,
+        diagnostic_out=diag,
+        tools_active=True,
+        stream=True,
+        max_tokens=16_384,
+        thinking_enabled=True,
+    )
+    assert (sid, src) == (CLAUDE_CODE_SESSION, SOURCE)
+    assert "claude_code_side_request" not in diag
 
 
 def test_repeated_delimiter_padding_cannot_spoof_shifted_preamble_overlap():

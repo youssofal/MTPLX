@@ -29,6 +29,7 @@ from .cache_state import (
     CacheSnapshot,
     _clone_tree,
     _is_trimmable,
+    _lazy_state_view,
     restore_boundary_aux_state,
     restore_cache,
     snapshot_boundary_aux_state,
@@ -1436,6 +1437,152 @@ def _mtp_lease_advance(entry: Any) -> int:
     if current is None:
         return 0
     return max(0, current - int(recorded))
+
+
+def _mtp_lease_advance_strict(entry: Any) -> int | None:
+    """Rows a leased draft history ran past its entry, or None if invalid/shrunk."""
+
+    cache = getattr(entry, "mtp_history_cache_ref", None)
+    if cache is None:
+        return 0
+    recorded = getattr(entry, "lease_mtp_offset", None)
+    if recorded is None:
+        if any(
+            layer is not None and _is_trimmable(layer) and hasattr(layer, "offset")
+            for layer in (cache or ())
+        ):
+            return None
+        return 0
+    current = (
+        _concrete_cache_kv_offset(cache)
+        if bool(getattr(entry, "lease_mtp_offset_is_tensor", False))
+        else _cache_kv_offset(cache)
+    )
+    if current is None or current < int(recorded):
+        return None
+    return current - int(recorded)
+
+
+def _slice_kv_leaf_lazy(leaf: Any, axis: int, target_len: int) -> tuple[bool, Any]:
+    """Non-mutating lazy slice along ``axis`` to ``:target_len`` for KV leaves."""
+
+    if isinstance(leaf, mx.array):
+        if leaf.ndim <= axis or int(leaf.shape[axis]) < target_len:
+            return False, None
+        slices = [slice(None)] * leaf.ndim
+        slices[axis] = slice(0, target_len)
+        return True, leaf[tuple(slices)]
+    if isinstance(leaf, tuple) and leaf and all(isinstance(x, mx.array) for x in leaf):
+        sliced: list[Any] = []
+        for item in leaf:
+            if item.ndim <= axis or int(item.shape[axis]) < target_len:
+                return False, None
+            slices = [slice(None)] * item.ndim
+            slices[axis] = slice(0, target_len)
+            sliced.append(item[tuple(slices)])
+        return True, tuple(sliced)
+    return False, None
+
+
+def _lazy_rewind_trimmable_layer(layer: Any, target_offset: int) -> tuple[bool, Any, Any]:
+    """Build a non-mutating lazy (state, meta_state) snapshot rewound to ``target_offset``.
+
+    Never mutates ``layer`` in place. Returns ``(False, None, None)`` for any
+    layer shape or metadata that cannot be safely rewound by prefix slicing
+    (e.g., rotating ring buffers, active speculative bookmarks, tensor-offset
+    adapters, or unrecognized metadata layouts).
+    """
+
+    target_offset = int(target_offset)
+    if target_offset < 0:
+        return False, None, None
+    raw_offset = getattr(layer, "offset", None)
+    if isinstance(raw_offset, mx.array):
+        return False, None, None
+    if bool(getattr(layer, "_spec_stack", None)):
+        return False, None, None
+    if hasattr(layer, "max_size") or callable(getattr(layer, "restore_floor_tokens", None)):
+        return False, None, None
+    current_offset: int | None = None
+    if raw_offset is not None:
+        if not isinstance(raw_offset, (int, np.integer)):
+            return False, None, None
+        current_offset = int(raw_offset)
+        if current_offset < target_offset:
+            return False, None, None
+    raw_state = getattr(layer, "state", None)
+    raw_meta = getattr(layer, "meta_state", None)
+    if current_offset is not None and current_offset == target_offset:
+        return True, _lazy_state_view(raw_state), _clone_tree(raw_meta)
+
+    if raw_meta is None or raw_meta == () or raw_meta == [] or raw_meta == {}:
+        rewound_meta = _clone_tree(raw_meta)
+    elif isinstance(raw_meta, dict) and set(raw_meta.keys()) == {"offset"}:
+        rewound_meta = {"offset": target_offset}
+    elif isinstance(raw_meta, tuple) and len(raw_meta) == 3:
+        if hasattr(layer, "group_size") and hasattr(layer, "bits"):
+            rewound_meta = (str(target_offset), str(raw_meta[1]), str(raw_meta[2]))
+        elif hasattr(layer, "step") and hasattr(layer, "mode"):
+            rewound_meta = (str(raw_meta[0]), str(target_offset), str(raw_meta[2]))
+        elif hasattr(layer, "block_size") and hasattr(layer, "num_blocks"):
+            rewound_meta = (str(raw_meta[0]), str(raw_meta[1]), str(target_offset))
+        else:
+            return False, None, None
+    else:
+        return False, None, None
+
+    if raw_state is None:
+        return (True, None, rewound_meta) if target_offset == 0 else (False, None, None)
+
+    if isinstance(raw_state, (tuple, list)) and len(raw_state) == 2:
+        k, v = raw_state
+        if k is None and v is None:
+            if target_offset != 0:
+                return False, None, None
+            empty_pair: Any = (None, None) if isinstance(raw_state, tuple) else [None, None]
+            return True, empty_pair, rewound_meta
+        ok_k, new_k = _slice_kv_leaf_lazy(k, 2, target_offset)
+        ok_v, new_v = _slice_kv_leaf_lazy(v, 2, target_offset)
+        if not (ok_k and ok_v):
+            return False, None, None
+        rewound_state: Any = (
+            (new_k, new_v) if isinstance(raw_state, tuple) else [new_k, new_v]
+        )
+        return True, rewound_state, rewound_meta
+
+    if (
+        isinstance(raw_state, tuple)
+        and len(raw_state) == 4
+        and hasattr(layer, "ratio")
+        and hasattr(layer, "raw_keys")
+    ):
+        k, v, raw_k, pooled = raw_state
+        if k is None and v is None:
+            if target_offset != 0:
+                return False, None, None
+            return True, (None, None, None, None), rewound_meta
+        ok_k, new_k = _slice_kv_leaf_lazy(k, 2, target_offset)
+        ok_v, new_v = _slice_kv_leaf_lazy(v, 2, target_offset)
+        if not (ok_k and ok_v):
+            return False, None, None
+        if raw_k is None:
+            new_raw = None
+        else:
+            ok_raw, new_raw = _slice_kv_leaf_lazy(raw_k, 1, target_offset)
+            if not ok_raw:
+                return False, None, None
+        ratio = max(1, int(getattr(layer, "ratio", 4) or 4))
+        target_nb = target_offset // ratio
+        if pooled is None or target_nb <= 0:
+            new_pooled = None
+        else:
+            if not isinstance(pooled, mx.array) or pooled.ndim < 2:
+                return False, None, None
+            keep_nb = min(int(pooled.shape[1]), target_nb)
+            new_pooled = None if keep_nb <= 0 else pooled[:, :keep_nb, :]
+        return True, (new_k, new_v, new_raw, new_pooled), rewound_meta
+
+    return False, None, None
 
 
 def _lease_mtp_rows(entry: Any) -> int:
@@ -6256,6 +6403,166 @@ class SessionBank:
                 }
             )
 
+    def _live_ref_can_spill(self, entry: SessionBankEntry) -> bool:
+        """Whether a live-ref lease can be snapshotted (directly or via lazy rewind)."""
+
+        cache = entry.cache_ref
+        if cache is None:
+            return False
+        advance = _lease_advance(entry)
+        if advance is None:
+            return False
+        if entry.mtp_history_snapshot is None and entry.mtp_history_cache_ref is not None:
+            mtp_advance = _mtp_lease_advance_strict(entry)
+            if mtp_advance is None:
+                return False
+            if mtp_advance > 0 and (
+                getattr(entry, "lease_mtp_offset", None) is None
+                or any(
+                    layer is not None and not _is_trimmable(layer)
+                    for layer in entry.mtp_history_cache_ref
+                )
+            ):
+                return False
+        if advance > 0:
+            if getattr(entry, "lease_kv_offset", None) is None:
+                return False
+            has_recurrent = bool(getattr(entry, "has_recurrent", False)) or any(
+                layer is not None and not _is_trimmable(layer) for layer in cache
+            )
+            if has_recurrent:
+                anchor = entry.recurrent_boundary_at_or_below(entry.prefix_len)
+                if anchor is None or int(anchor[0]) != int(entry.prefix_len):
+                    if entry.gdn_boundary_loader is None:
+                        return False
+        return True
+
+    def _snapshot_live_ref_for_spill(
+        self,
+        entry: SessionBankEntry,
+        *,
+        hydrate_boundaries: Callable[[], None] | None = None,
+    ) -> tuple[CacheSnapshot, CacheSnapshot | None] | None:
+        """Build a non-mutating lazy ``(cache_snapshot, mtp_snapshot)`` for spilling.
+
+        Unadvanced leases take zero-copy views directly. Prompt-prefix leases
+        whose live cache ran ahead (e.g. a stop-string request that skipped
+        generation-final postcommit) lazily slice attention KV layers to
+        ``lease_kv_offset`` without mutating ``cache_ref``, splice the exact
+        recorded recurrent anchor at ``entry.prefix_len`` when recurrent layers
+        exist, and lazily slice ``mtp_history_cache_ref`` to ``lease_mtp_offset``
+        (or reuse ``entry.mtp_history_snapshot`` if present). Returns ``None``
+        whenever the lease cannot be safely rewound without mutation.
+        """
+
+        cache = entry.cache_ref
+        if cache is None:
+            return None
+        advance = _lease_advance(entry)
+        if advance is None:
+            return None
+        if entry.mtp_history_snapshot is not None:
+            mtp_mode = "existing"
+            mtp_advance: int | None = 0
+        elif entry.mtp_history_cache_ref is not None:
+            mtp_mode = "live"
+            mtp_advance = _mtp_lease_advance_strict(entry)
+            if mtp_advance is None:
+                return None
+        else:
+            mtp_mode = "none"
+            mtp_advance = 0
+
+        if advance == 0 and mtp_advance == 0:
+            snapshot = snapshot_cache_lazy_hybrid(cache)
+            if mtp_mode == "existing":
+                mtp_snapshot = entry.mtp_history_snapshot
+            elif mtp_mode == "live":
+                mtp_snapshot = snapshot_cache_lazy_hybrid(entry.mtp_history_cache_ref)
+            else:
+                mtp_snapshot = None
+            if hydrate_boundaries is not None:
+                hydrate_boundaries()
+            return snapshot, mtp_snapshot
+
+        if hydrate_boundaries is not None:
+            hydrate_boundaries()
+
+        if advance == 0:
+            snapshot = snapshot_cache_lazy_hybrid(cache)
+        else:
+            target_offset = getattr(entry, "lease_kv_offset", None)
+            if target_offset is None or int(target_offset) < 0:
+                return None
+            target_offset = int(target_offset)
+            has_recurrent = bool(getattr(entry, "has_recurrent", False)) or any(
+                layer is not None and not _is_trimmable(layer) for layer in cache
+            )
+            anchor_snap: CacheSnapshot | None = None
+            if has_recurrent:
+                anchor = entry.recurrent_boundary_at_or_below(entry.prefix_len)
+                if anchor is None or int(anchor[0]) != int(entry.prefix_len):
+                    return None
+                anchor_snap = anchor[1]
+                if not _snapshot_structurally_valid(anchor_snap, cache):
+                    return None
+            states: list[Any] = []
+            meta_states: list[Any] = []
+            for idx, layer in enumerate(cache):
+                if layer is None:
+                    states.append(None)
+                    meta_states.append(None)
+                elif not _is_trimmable(layer):
+                    if anchor_snap is None or anchor_snap.states[idx] is None:
+                        return None
+                    states.append(anchor_snap.states[idx])
+                    meta_states.append(anchor_snap.meta_states[idx])
+                else:
+                    ok, rewound_state, rewound_meta = _lazy_rewind_trimmable_layer(
+                        layer, target_offset
+                    )
+                    if not ok:
+                        return None
+                    states.append(rewound_state)
+                    meta_states.append(rewound_meta)
+            snapshot = CacheSnapshot(
+                states=tuple(states), meta_states=tuple(meta_states)
+            )
+
+        if mtp_mode == "existing":
+            mtp_snapshot = entry.mtp_history_snapshot
+        elif mtp_mode == "none":
+            mtp_snapshot = None
+        elif mtp_advance == 0:
+            mtp_snapshot = snapshot_cache_lazy_hybrid(entry.mtp_history_cache_ref)
+        else:
+            mtp_cache = entry.mtp_history_cache_ref
+            mtp_target = getattr(entry, "lease_mtp_offset", None)
+            if mtp_cache is None or mtp_target is None or int(mtp_target) < 0:
+                return None
+            mtp_target = int(mtp_target)
+            mtp_states: list[Any] = []
+            mtp_meta_states: list[Any] = []
+            for layer in mtp_cache:
+                if layer is None:
+                    mtp_states.append(None)
+                    mtp_meta_states.append(None)
+                elif not _is_trimmable(layer):
+                    return None
+                else:
+                    ok, rewound_state, rewound_meta = _lazy_rewind_trimmable_layer(
+                        layer, mtp_target
+                    )
+                    if not ok:
+                        return None
+                    mtp_states.append(rewound_state)
+                    mtp_meta_states.append(rewound_meta)
+            mtp_snapshot = CacheSnapshot(
+                states=tuple(mtp_states), meta_states=tuple(mtp_meta_states)
+            )
+
+        return snapshot, mtp_snapshot
+
     def run_live_ref_spill(
         self,
         token_ids: tuple[int, ...],
@@ -6281,49 +6588,48 @@ class SessionBank:
         if int(entry.snapshot_epoch) != int(snapshot_epoch):
             # Superseded: the newer commit scheduled its own (coalesced) job.
             return False
-        if _lease_advance(entry) != 0 or _mtp_lease_advance(entry) != 0:
-            # A prompt lease whose answer decoded into the cache: the live
-            # state is no longer this entry's, and encoding it under these
-            # tokens would persist the wrong state. The generation-final
-            # commit spills the conversation instead.
-            self.eviction_log.append(
-                {
-                    "reason": "ssd_spill_lease_advanced",
-                    "session_id": entry.session_id,
-                    "prefix_len": entry.prefix_len,
-                    "token_hash": entry.token_hash,
-                }
-            )
-            return False
         cold = self.cold_tier
         spill = getattr(cold, "spill_entry", None) if cold is not None else None
         if not callable(spill):
             return False
         try:
-            snapshot = snapshot_cache_lazy_hybrid(entry.cache_ref)
-            # Either form of the draft history goes to disk: without it a
-            # committed-policy restore refuses the record (#499).
-            mtp_snapshot = (
-                snapshot_cache_lazy_hybrid(entry.mtp_history_cache_ref)
-                if entry.mtp_history_cache_ref is not None
-                else entry.mtp_history_snapshot
-            )
-        except RuntimeError as exc:
-            # e.g. the paged long-context guard refuses to materialize
-            # active K/V arrays; recorded so trace can show why this
-            # session stays restart-volatile.
-            self.eviction_log.append(
-                {
-                    "reason": "ssd_spill_snapshot_unavailable",
-                    "session_id": entry.session_id,
-                    "prefix_len": entry.prefix_len,
-                    "token_hash": entry.token_hash,
-                    "error": str(exc),
-                }
-            )
-            return False
-        try:
-            self._hydrate_boundaries_for_persistence(entry)
+            try:
+                rewound = self._snapshot_live_ref_for_spill(
+                    entry,
+                    hydrate_boundaries=lambda: self._hydrate_boundaries_for_persistence(
+                        entry
+                    ),
+                )
+            except ColdEncodeInterrupted:
+                raise
+            except RuntimeError as exc:
+                # e.g. the paged long-context guard refuses to materialize
+                # active K/V arrays; recorded so trace can show why this
+                # session stays restart-volatile.
+                self.eviction_log.append(
+                    {
+                        "reason": "ssd_spill_snapshot_unavailable",
+                        "session_id": entry.session_id,
+                        "prefix_len": entry.prefix_len,
+                        "token_hash": entry.token_hash,
+                        "error": str(exc),
+                    }
+                )
+                return False
+            if rewound is None:
+                # Lease offset is invalid/shrunk/tensor-offset, missing a
+                # required prompt-end recurrent anchor, or cannot be lazily
+                # rewound without mutating the live cache.
+                self.eviction_log.append(
+                    {
+                        "reason": "ssd_spill_lease_advanced",
+                        "session_id": entry.session_id,
+                        "prefix_len": entry.prefix_len,
+                        "token_hash": entry.token_hash,
+                    }
+                )
+                return False
+            snapshot, mtp_snapshot = rewound
             if not self._persistence_generation_current(key, generation):
                 return False
             view = replace(
@@ -7009,7 +7315,16 @@ class SessionBank:
             and entry.prefix_len < len(tokens)
             and tokens[: entry.prefix_len] == entry.token_ids
             and (
-                (entry.live_ref_only and not getattr(entry, "pinned_preamble", False))
+                (
+                    entry.live_ref_only
+                    and entry.cache_ref is not container.cache_ref
+                    and not getattr(entry, "pinned_preamble", False)
+                    and (
+                        not entry.session_id
+                        or _is_anon_session_id(entry.session_id)
+                        or entry.session_id == container.session_id
+                    )
+                )
                 if container.live_ref_only
                 else (entry.live_ref_only or entry.cache_ref is None)
             )
@@ -8115,11 +8430,7 @@ class SessionBank:
             return False
         if not entry.live_ref_only:
             return True
-        return (
-            entry.cache_ref is not None
-            and _lease_advance(entry) == 0
-            and _mtp_lease_advance(entry) == 0
-        )
+        return self._live_ref_can_spill(entry)
 
     def _write_out_before_release(
         self, entry: SessionBankEntry, *, give_up_at_s: float, reason: str
@@ -8156,19 +8467,15 @@ class SessionBank:
         try:
             target = entry
             if entry.live_ref_only:
-                if (
-                    entry.cache_ref is None
-                    or _lease_advance(entry) != 0
-                    or _mtp_lease_advance(entry) != 0
-                ):
-                    return False
-                snapshot = snapshot_cache_lazy_hybrid(entry.cache_ref)
-                mtp_snapshot = (
-                    snapshot_cache_lazy_hybrid(entry.mtp_history_cache_ref)
-                    if entry.mtp_history_cache_ref is not None
-                    else entry.mtp_history_snapshot
+                rewound = self._snapshot_live_ref_for_spill(
+                    entry,
+                    hydrate_boundaries=lambda: entry._ensure_boundaries_loaded(
+                        should_abort=should_abort
+                    ),
                 )
-                entry._ensure_boundaries_loaded(should_abort=should_abort)
+                if rewound is None:
+                    return False
+                snapshot, mtp_snapshot = rewound
                 target = replace(
                     entry,
                     cache_snapshot=snapshot,
