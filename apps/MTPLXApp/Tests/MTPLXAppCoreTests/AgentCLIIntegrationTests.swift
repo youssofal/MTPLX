@@ -150,7 +150,8 @@ final class AgentCLIIntegrationTests: XCTestCase {
             baseURL: "http://127.0.0.1:8000",
             apiKey: nil,
             userData: "<user-data>",
-            modelDisplayName: "Qwen 4 35B-A3B Bare Speed"
+            modelDisplayName: "Qwen 4 35B-A3B Bare Speed",
+            contextWindow: 1_048_576
         )
         let configText = try XCTUnwrap(
             named.files["<user-data>-3p/configLibrary/\(ClaudeDesktopIntegration.configID).json"]
@@ -160,7 +161,8 @@ final class AgentCLIIntegrationTests: XCTestCase {
         )
         let models = try XCTUnwrap(parsed["inferenceModels"] as? [[String: Any]])
         XCTAssertEqual(models.count, 1)
-        XCTAssertEqual(models[0]["name"] as? String, ClaudeDesktopIntegration.modelAlias)
+        XCTAssertEqual(models[0]["name"] as? String, "claude-opus-5-5")
+        XCTAssertEqual(ClaudeDesktopIntegration.modelAlias(contextWindow: 262_144), "claude-sonnet-4-5")
         XCTAssertEqual(models[0]["labelOverride"] as? String, "Qwen 4 35B-A3B Bare Speed")
         XCTAssertEqual(models[0]["anthropicFamilyTier"] as? String, "opus")
         XCTAssertEqual(models[0]["isFamilyDefault"] as? Bool, true)

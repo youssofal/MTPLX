@@ -18400,6 +18400,7 @@ def _quickstart_agent_client_payload(
                 base_url=server_url,
                 api_key=getattr(args, "api_key", None),
                 model_display_name=claude_display,
+                context_window=window,
             )
         desktop = {
             "app": desktop_app,
@@ -20717,6 +20718,7 @@ def _connect_claude_desktop(
     server_url: str,
     tool_search: bool = True,
     model_display_name: str | None = None,
+    context_window: int | None = None,
 ) -> int:
     """``mtplx connect claude-code --desktop``: experimental, not yet run on a model.
     ``tool_search``: the server's ``anthropic_tool_search`` (see
@@ -20752,6 +20754,7 @@ def _connect_claude_desktop(
         api_key=os.environ.get(args.api_key_env) or None,
         tool_search=tool_search,
         model_display_name=model_display_name,
+        context_window=context_window,
     )
     for folder in plan["folders"]:
         Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -21043,6 +21046,7 @@ def cmd_integrate_public(args: Any) -> int:
                 server_url=server_url,
                 tool_search=live.get("anthropic_tool_search", True),
                 model_display_name=claude_display_name,
+                context_window=context_window,
             )
         # The credential is the server's key from the named variable, else
         # MTPLX's local placeholder: Claude Code must always carry a gateway

@@ -6820,7 +6820,8 @@ public final class MTPLXBackendStore: ObservableObject {
                     baseURL: baseURL,
                     apiKey: activeAPIKey,
                     toolSearch: health?.servesAnthropicToolSearch ?? true,
-                    modelDisplayName: activeModelDisplayName
+                    modelDisplayName: activeModelDisplayName,
+                    contextWindow: health?.executionWindow?.tokens
                 )
                 await supervisor.logs.append(
                     "Claude desktop handoff \(desktop.action.rawValue): \(desktop.detail); command: \(desktop.command)",

@@ -333,6 +333,7 @@ def test_claude_code_opens_mtplxs_claude_app_copy_only_when_picked(monkeypatch, 
             "app": app,
             "tool_search": True,
             "model_display_name": "m",
+            "context_window": 65536,
         }
     ]
     out = capsys.readouterr().out
