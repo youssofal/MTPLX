@@ -15,7 +15,6 @@ import MTPLXAppCore
 struct GaugeView: View {
     let mode: GaugeMode
     let stickyMax: Double
-    let ceiling: Double
     let motionEnabled: Bool
     var borderTint: Color? = nil
     var diameter: CGFloat = 280
@@ -158,11 +157,17 @@ struct GaugeView: View {
                         .animation(nil, value: mode)
                 }
             }
-            // Out of the timeline (it does not move with it); it sits on
-            // the ring, clear of the number, so drawing it last changes
-            // nothing on screen. It glides to a new all-time max.
-            stickyMaxTick(lineWidth: lineWidth)
-                .animation(motionEnabled ? .smooth(duration: 0.55) : nil, value: stickyMax)
+            // Fade the marker in place when the dial switches scales.
+            if let fraction = mode.stickyMaxFraction(stickyMax) {
+                Circle()
+                    .fill(Brand.typeHi)
+                    .frame(width: lineWidth * 0.45, height: lineWidth * 0.45)
+                    .offset(x: (diameter - lineWidth) / 2)
+                    .rotationEffect(.degrees(135 + 270 * fraction))
+                    .opacity(0.9)
+                    .animation(motionEnabled ? .smooth(duration: 0.55) : nil, value: fraction)
+                    .transition(.opacity)
+            }
         }
         .frame(width: diameter, height: diameter)
         // S-Mode: a crimson rim outside the arc, swept on like a rev needle,
@@ -223,8 +228,8 @@ struct GaugeView: View {
         // and an animation on each would put the needle, which the
         // timeline draws, back under SwiftUI's animation at full rate.
         .animation(motionEnabled ? .smooth(duration: 0.55) : nil, value: ModeFamily(mode))
-        .onChange(of: stickyMaxKey) { _, _ in
-            guard motionEnabled else { return }
+        .onChange(of: stickyMax) { old, new in
+            guard motionEnabled, case .tps = mode, new > old else { return }
             newMaxPulse &+= 1
         }
         .onChange(of: windowVisible) { _, visible in
@@ -387,26 +392,6 @@ struct GaugeView: View {
         // chrome - distinguished only by warmth, never by hue.
         if mode.isWarm     { return Brand.accentWarm }
         return Brand.accentChrome
-    }
-
-    // MARK: - Sticky max tick
-
-    private func stickyMaxTick(lineWidth: CGFloat) -> some View {
-        GeometryReader { proxy in
-            let r = min(proxy.size.width, proxy.size.height) / 2 - lineWidth / 2
-            let center = CGPoint(x: proxy.size.width / 2, y: proxy.size.height / 2)
-            let fraction = (stickyMax > 0 && ceiling > 0) ? min(1, stickyMax / ceiling) : -1
-            let degrees = 135.0 + 270.0 * max(0, fraction)
-            let angle = degrees * .pi / 180.0
-            let cosA = CGFloat(cos(angle))
-            let sinA = CGFloat(sin(angle))
-            let pos = CGPoint(x: center.x + r * cosA, y: center.y + r * sinA)
-            Circle()
-                .fill(Brand.typeHi)
-                .frame(width: lineWidth * 0.45, height: lineWidth * 0.45)
-                .position(pos)
-                .opacity(fraction >= 0 && !mode.isDim ? 0.9 : 0)
-        }
     }
 
     // MARK: - Center label
@@ -829,8 +814,6 @@ struct GaugeView: View {
 
     // MARK: - Helpers
 
-    private var stickyMaxKey: Int { Int((stickyMax * 100).rounded()) }
-
     private var accessibilityValue: String {
         switch mode {
         case let .tps(decode, _):
@@ -838,7 +821,7 @@ struct GaugeView: View {
         case let .prefill(progress, livePrefillTPS, eta, _):
             var parts = [tr("Prefilling %lld percent", Int((progress * 100).rounded()))]
             if let live = livePrefillTPS { parts.append(tr("%@ TPS", Format.tps(live))) }
-            if let eta { parts.append(tr("ETA %@", Format.duration(eta))) }
+            if let eta { parts.append(tr("ETA %@", L10n.prefillETA(eta))) }
             return parts.joined(separator: ", ")
         case .dim:                  return tr("MTPLX stopped, tap to start")
         case .loading(let phase):   return phase.label.lowercased()

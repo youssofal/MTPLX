@@ -89,6 +89,12 @@ struct AcceptanceSection: View {
     /// beat rather than three independent reveals.
     static let liftStaggerIndex: Int = 5
 
+    // Keep the page height constant as counters disappear or change depth.
+    private static let rowHeight: CGFloat = 47
+    private static let rowSpacing: CGFloat = 10
+    private static let visibleRows = 3
+    private static let chartHeight = CGFloat(visibleRows) * rowHeight + CGFloat(visibleRows - 1) * rowSpacing
+
     private var motionEnabled: Bool {
         !backend.configuration.performanceLock && !themeStore.reduceMotionPreference
     }
@@ -114,26 +120,25 @@ struct AcceptanceSection: View {
 
         VStack(alignment: .leading, spacing: 12) {
             header(meanAcceptance: resolved.meanAcceptance, hasRows: !rows.isEmpty)
+                .lineLimit(1)
 
             if backend.observedCompletionCount > 0, !rows.isEmpty {
-                VStack(spacing: 10) {
-                    ForEach(rows) { row in
-                        bar(
-                            label: row.label,
-                            rate: row.rate,
-                            accepted: row.accepted,
-                            drafted: row.drafted,
-                            meanProbability: row.meanProbability
-                        )
-                    }
+                if rows.count > Self.visibleRows {
+                    ScrollView { bars(rows) }
+                        .frame(height: Self.chartHeight)
+                } else {
+                    bars(rows)
+                        .frame(height: Self.chartHeight, alignment: .top)
                 }
-            } else if let hint = Self.emptyStateText(
-                blockDrafter: changes.value.drafterLane?.isBlockDrafter == true
-                    || (changes.value.drafterLane == nil && Brand.isSModeActive && changes.value.blockDrafterSupported),
-                arMode: isARMode,
-                awaitingFirstResponse: backend.observedCompletionCount == 0
-            ) {
-                emptyState(hint)
+            } else {
+                let hint = Self.emptyStateText(
+                    blockDrafter: changes.value.drafterLane?.isBlockDrafter == true
+                        || (changes.value.drafterLane == nil && Brand.isSModeActive && changes.value.blockDrafterSupported),
+                    arMode: isARMode,
+                    awaitingFirstResponse: backend.observedCompletionCount == 0
+                )
+                emptyState(hint ?? "—")
+                    .frame(height: Self.chartHeight)
             }
         }
         .padding(Brand.Spacing.s4)
@@ -180,6 +185,15 @@ struct AcceptanceSection: View {
         }
     }
 
+    private func bars(_ rows: [AcceptanceRow]) -> some View {
+        VStack(spacing: Self.rowSpacing) {
+            ForEach(rows) { row in
+                bar(label: row.label, rate: row.rate, accepted: row.accepted,
+                    drafted: row.drafted, meanProbability: row.meanProbability)
+            }
+        }
+    }
+
     @ViewBuilder
     private func bar(label: String, rate: Double, accepted: Int, drafted: Int, meanProbability: Double?) -> some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -216,7 +230,7 @@ struct AcceptanceSection: View {
                 .frame(height: 11, alignment: .leading)
                 .contentTransition(.numericText())
         }
-        .frame(minHeight: 47, alignment: .top)
+        .frame(minHeight: Self.rowHeight, alignment: .top)
     }
 
     /// Acceptance bar palette - tonal chrome instead of the V0 "blue

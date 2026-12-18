@@ -16,6 +16,58 @@ import MTPLXAppCore
 // originals on purpose - keeping the old files unmutated makes the
 // merge trivially revertible if we ever want to split them again.
 
+/// Reserve space across short gaps between requests. Only a decrease in
+/// height waits. The current rows and their Cancel buttons update immediately.
+struct InFlightHeight: ViewModifier {
+    struct Reservation {
+        private(set) var height: CGFloat = 0
+        private var lastShrink: ContinuousClock.Instant?
+        private var lastRebound: ContinuousClock.Instant?
+        private var reboundDelay: Duration = .seconds(2)
+
+        /// Lose one second per ten seconds without a rebound. Evaluate only
+        /// when the height changes so an idle panel needs no timer.
+        func delay(at now: ContinuousClock.Instant) -> Duration {
+            guard let lastRebound else { return .seconds(2) }
+            let steps = (now - lastRebound).components.seconds / 10
+            return max(.seconds(2), reboundDelay - .seconds(steps))
+        }
+
+        mutating func commit(_ newHeight: CGFloat, at now: ContinuousClock.Instant) {
+            if newHeight < height {
+                lastShrink = now
+            } else if newHeight > height {
+                if let lastShrink, now - lastShrink <= .seconds(2) {
+                    reboundDelay = min(.seconds(10), delay(at: now) * 2)
+                    lastRebound = now
+                }
+                lastShrink = nil
+            }
+            height = newHeight
+        }
+    }
+
+    @State private var reservation = Reservation()
+
+    func body(content: Content) -> some View {
+        content
+            .fixedSize(horizontal: false, vertical: true)
+            .background {
+                GeometryReader { proxy in
+                    let height = proxy.size.height
+                    Color.clear.task(id: height) {
+                        if height < reservation.height {
+                            try? await Task.sleep(for: reservation.delay(at: .now))
+                        }
+                        guard !Task.isCancelled else { return }
+                        reservation.commit(height, at: .now)
+                    }
+                }
+            }
+            .frame(minHeight: reservation.height, alignment: .topLeading)
+    }
+}
+
 struct ActivityTab: View {
     @EnvironmentObject private var backend: MTPLXBackendStore
 
@@ -195,20 +247,19 @@ struct ActivityTab: View {
                 PillBadge(text: lane.label, systemImage: "bolt.fill", tint: Brand.accentChrome)
             }
         } content: {
-            if requests.isEmpty {
-                // One line, not an 80 pt box: an idle engine is the common
-                // case and the card held the top of the tab empty.
-                Text(tr("Live requests will show up here. Hit Cancel to stop one."))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                VStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
+                if requests.isEmpty {
+                    Text(tr("Live requests will show up here. Hit Cancel to stop one."))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
                     ForEach(requests) { request in
                         inFlightRow(request)
                     }
                 }
             }
+            .modifier(InFlightHeight())
         }
     }
 
@@ -410,9 +461,26 @@ struct ActivityTab: View {
         return "--"
     }
 
+    /// Both cards reserve room for the header and seven two-line rows.
+    /// Longer values scroll below the header without moving the next card.
+    static func turnCard<Badge: View, Content: View>(
+        _ title: String, subtitle: String,
+        @ViewBuilder badge: () -> Badge,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        Card(title, subtitle: subtitle, trailing: badge) {
+            ScrollView {
+                content()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(height: 344)
+    }
+
     @ViewBuilder
     private func speedTruthCard(latest: MetricsLatest?, lane: DrafterLaneReadout?) -> some View {
-        Card(tr("Speed"), subtitle: tr("Where the last agent turn spent time.")) {
+        Self.turnCard(tr("Speed"), subtitle: tr("Where the last agent turn spent time.")) {
             if let latest {
                 PillBadge(
                     text: speedVerdict(latest).label,
@@ -429,14 +497,7 @@ struct ActivityTab: View {
                     systemImage: "speedometer",
                     tint: speedVerdict(latest).tint
                 )
-                if let thinking = latest.flatMap(TurnThinking.init) {
-                    truthRow(
-                        tr("Thinking"),
-                        thinking.summary,
-                        systemImage: "brain.head.profile",
-                        tint: Brand.accentChrome
-                    )
-                }
+                thinkingRow(for: latest)
                 truthRow(
                     tr("Agent lane"),
                     agentLaneText(latest, lane: lane),
@@ -469,6 +530,17 @@ struct ActivityTab: View {
                 )
             }
         }
+    }
+
+    func thinkingRow(for latest: MetricsLatest?) -> some View {
+        let thinking = latest.flatMap(TurnThinking.init)
+        return truthRow(
+            tr("Thinking"),
+            thinking?.summary ?? "—",
+            systemImage: "brain.head.profile",
+            tint: thinking == nil ? .secondary : Brand.accentChrome
+        )
+        .lineLimit(3...)
     }
 
     private func userSpeedText(_ latest: MetricsLatest?) -> String {
@@ -704,7 +776,7 @@ struct ActivityTab: View {
 
     @ViewBuilder
     private func cacheTruthCard(latest: MetricsLatest?, lane: DrafterLaneReadout?) -> some View {
-        Card(tr("Cache"), subtitle: tr("Why the last agent turn was fast or slow.")) {
+        Self.turnCard(tr("Cache"), subtitle: tr("Why the last agent turn was fast or slow.")) {
             if let label = frontierBadgeText(latest) {
                 PillBadge(
                     text: label,

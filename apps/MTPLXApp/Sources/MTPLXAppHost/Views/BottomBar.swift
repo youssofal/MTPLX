@@ -22,15 +22,12 @@ struct NewMaxToast: View {
     }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Color.clear
+        Color.clear.overlay(alignment: .topTrailing) {
             if let current {
                 toastView(info: current)
                     .padding(.top, 56)
                     .padding(.trailing, 18)
-                    .transition(
-                        .move(edge: .top).combined(with: .opacity)
-                    )
+                    .transition(.opacity)
             }
         }
         .allowsHitTesting(false)
@@ -90,7 +87,7 @@ struct NewMaxToast: View {
         let info = ToastInfo(value: value, timestamp: Date())
         let motionEnabled = !backend.configuration.performanceLock && !themeStore.reduceMotionPreference
         if motionEnabled {
-            withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+            withAnimation(.easeOut(duration: 0.25)) {
                 current = info
             }
         } else {

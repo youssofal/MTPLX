@@ -56,6 +56,15 @@ final class LiveQAPolishTests: XCTestCase {
         XCTAssertEqual(GaugeMode.tps(decode: 150, max: 345).axisMax, 400)
     }
 
+    func testDecodeRecordHasNoPositionDuringPrefill() {
+        let decode = GaugeMode.tps(decode: 30, max: 75)
+        let prefill = GaugeMode.prefill(progress: 0.4, livePrefillTPS: 800, eta: nil, requestId: nil)
+        let position = GaugeMode.tps(decode: 75, max: 75).scaledValue
+        XCTAssertEqual([decode, prefill, decode].map { $0.stickyMaxFraction(75) }, [position, nil, position])
+        XCTAssertNil(decode.stickyMaxFraction(0))
+        XCTAssertNil(GaugeMode.loading(phase: .starting).stickyMaxFraction(75))
+    }
+
     func testDecodeNeedleSweepsAndNeverRestsOnTheEndStop() {
         var last = 0.0
         for speed in stride(from: 10.0, through: 790, by: 5) {
