@@ -56,7 +56,7 @@ final class CacheExplanationTests: XCTestCase {
         )
         XCTAssertEqual(
             line(restore),
-            "Restored 500 tokens from the SSD cache · Reading 30 new tokens, about 1s"
+            "Restored 500 tokens from the SSD cache · Reading 30 new tokens, about 0.4s"
         )
     }
 
