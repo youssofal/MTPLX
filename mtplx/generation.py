@@ -6771,6 +6771,85 @@ def _check_postcommit_abort(abort_check: Callable[[], bool] | None) -> None:
 
 
 @dataclass
+class PreStopBoundaryState:
+    """Exact state at the pre-stop boundary ``len(prompt) + len(tokens) - 1``.
+
+    Captured ONLY on the terminal-stop path right before the trailing stop
+    token is forwarded into ``final_trunk_cache`` (zero full-history KV copy).
+    Carries only the fixed-size untrimmable (recurrent/PLE) snapshot, aligned
+    pre-stop ring/draft/logit state, exact content-keyed token IDs, and
+    verified physical offset so a stripped-stop repair can rewind
+    ``final_trunk_cache`` by 1 token losslessly without leaving recurrent
+    state 1 token ahead.
+    """
+
+    content_token_ids: tuple[int, ...]
+    physical_offset: int
+    stop_token_id: int
+    has_recurrent: bool
+    recurrent_snapshot: Any | None = None
+    logits: Any | None = None
+    hidden: Any | None = None
+    block_draft_ring: dict[str, Any] | None = None
+    ring_evicted_oldest: dict[str, Any] | None = None
+    committed_mtp_offset: int | None = None
+    committed_mtp_recurrent_snapshot: Any | None = None
+    vision_pad_count: int = 0
+
+
+@dataclass(frozen=True)
+class LiveStateHandoverCheck:
+    """Read-only compatibility verdict for reusing a captured ``GenerationFinalState``."""
+
+    compatible: bool
+    mode: str  # "final_exact" | "pre_stop_rewind" | "incompatible"
+    reason: str
+    reused_tokens: int = 0
+    captured_content_token_ids: tuple[int, ...] = ()
+    captured_physical_offset: int | None = None
+    has_recurrent: bool = False
+    has_logits: bool = False
+    has_block_draft_ring: bool = False
+    has_committed_mtp_cache: bool = False
+    vision_pad_count: int = 0
+
+
+@dataclass
+class LiveStateHandover:
+    """Verified live cache handover for exact-prefix continuation (e.g. reasoning repair).
+
+    Constructed ONLY by :func:`prepare_live_state_handover` after proving
+    token-for-token content-keyed equality and physical cache-offset alignment.
+    """
+
+    trunk_cache: list[Any]
+    content_token_ids: tuple[int, ...]
+    physical_offset: int
+    logits: Any | None = None
+    hidden: Any | None = None
+    committed_mtp_cache: Any | None = None
+    mtp_history_policy: str = "cycle"
+    mtp_history_window_tokens: int = 0
+    mtp_history_position_base: int = 0
+    extra_state: dict[str, Any] | None = None
+    block_draft_ring: Any | None = None
+    prompt_gdn_boundaries: tuple[Any, ...] = ()
+    handover_mode: str = "final_exact"
+    vision_pad_count: int = 0
+
+
+@dataclass(frozen=True)
+class ExactPrefixSelection:
+    """Comparison of usable RAM vs complete SSD exact prefixes BEFORE consuming a lease."""
+
+    ram_exact_len: int
+    cold_exact_len: int
+    best_exact_len: int
+    best_exact_on_ssd: bool
+    best_cold_policy: str | None = None
+
+
+@dataclass
 class GenerationFinalState:
     final_trunk_cache: list[Any]
     final_logits: Any
@@ -6797,6 +6876,1062 @@ class GenerationFinalState:
     reply_fold_snapshot: Any | None = None
     final_block_draft_ring: dict[str, Any] | None = None
     prompt_block_draft_ring: dict[str, Any] | None = None
+    # Exact content-keyed token sequence and verified physical cache offset
+    # covered by ``final_trunk_cache``, plus optional pre-stop state captured
+    # ONLY on the terminal-stop path (zero full-history copy on ordinary turns).
+    captured_content_token_ids: tuple[int, ...] | None = None
+    captured_physical_offset: int | None = None
+    terminal_stop_token_id: int | None = None
+    pre_stop_state: PreStopBoundaryState | None = None
+    vision_pad_count: int = 0
+
+
+def _content_keyed_token_ids(
+    prompt_ids: Sequence[int],
+    vision_splice: Any | None = None,
+) -> tuple[tuple[int, ...] | None, int]:
+    """Return ``(content_keyed_tuple, vision_pad_count)`` for ``prompt_ids``.
+
+    For text prompts this is ``(tuple(prompt_ids), 0)``. For image prompts this
+    computes the pixel-keyed sequence via ``vision_bank_key_ids`` and counts
+    image-pad positions so compatibility checks never alias distinct images.
+    """
+    if vision_splice is None:
+        return tuple(int(t) for t in prompt_ids), 0
+    from .vision.splice import is_image_key, vision_bank_key_ids
+
+    keyed = vision_bank_key_ids(list(prompt_ids), vision_splice)
+    if keyed is None:
+        return None, 0
+    key_tuple = tuple(int(t) for t in keyed)
+    pad_count = sum(1 for t in key_tuple if is_image_key(t))
+    return key_tuple, pad_count
+
+
+def _count_content_image_pads(
+    content_ids: Sequence[int],
+    upto: int | None = None,
+) -> int:
+    from .vision.splice import is_image_key
+
+    limit = len(content_ids) if upto is None else max(0, min(int(upto), len(content_ids)))
+    return sum(1 for idx in range(limit) if is_image_key(content_ids[idx]))
+
+
+def _has_undemoted_fixed_bank_adapter(cache: Any) -> bool:
+    if not isinstance(cache, (list, tuple)):
+        return False
+    for layer in cache:
+        if callable(getattr(layer, "demote", None)):
+            return True
+    return False
+
+
+def _eval_snapshot_leaves(snapshot: Any) -> None:
+    if snapshot is None:
+        return
+    leaves: list[mx.array] = []
+
+    def _collect(val: Any) -> None:
+        if isinstance(val, mx.array):
+            leaves.append(val)
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                _collect(item)
+        elif isinstance(val, dict):
+            for item in val.values():
+                _collect(item)
+
+    for state in getattr(snapshot, "states", ()) or ():
+        if state is not None:
+            _collect(state)
+    if leaves:
+        mx.eval(*leaves)
+
+
+def _capture_pre_stop_boundary_from_cache(
+    cache: list[Any],
+    *,
+    content_prompt_ids: Sequence[int] | None,
+    generated_tokens: Sequence[int],
+    stop_token_id: int,
+    logits: Any | None = None,
+    hidden: Any | None = None,
+    committed_mtp_cache: Any | None = None,
+) -> PreStopBoundaryState | None:
+    """Capture a zero-KV-copy pre-stop boundary right before forwarding ``stop_token_id``."""
+    if content_prompt_ids is None or not generated_tokens:
+        return None
+    pre_content = tuple(int(t) for t in content_prompt_ids) + tuple(
+        int(t) for t in generated_tokens[:-1]
+    )
+    pre_len = len(pre_content)
+    if pre_len <= 0:
+        return None
+    offsets_ok, phys_offset = _physical_trimmable_cache_offset(cache)
+    if not offsets_ok:
+        return None
+    if phys_offset is not None and int(phys_offset) != pre_len:
+        return None
+    has_rec = _cache_has_recurrent_entries(cache)
+    rec_snap = None
+    if has_rec:
+        rec_snap = snapshot_untrimmable_cache(cache)
+        _eval_snapshot_leaves(rec_snap)
+    mtp_off: int | None = None
+    mtp_rec_snap = None
+    if committed_mtp_cache is not None:
+        mtp_ok, raw_mtp_off = _physical_trimmable_cache_offset(committed_mtp_cache)
+        if mtp_ok and raw_mtp_off is not None:
+            mtp_off = int(raw_mtp_off)
+            if _cache_has_recurrent_entries(committed_mtp_cache):
+                mtp_rec_snap = snapshot_untrimmable_cache(committed_mtp_cache)
+                _eval_snapshot_leaves(mtp_rec_snap)
+    return PreStopBoundaryState(
+        content_token_ids=pre_content,
+        physical_offset=pre_len,
+        stop_token_id=int(stop_token_id),
+        has_recurrent=bool(has_rec),
+        recurrent_snapshot=rec_snap,
+        logits=logits,
+        hidden=hidden,
+        committed_mtp_offset=mtp_off,
+        committed_mtp_recurrent_snapshot=mtp_rec_snap,
+        vision_pad_count=_count_content_image_pads(pre_content),
+    )
+
+
+def _resolve_pre_stop_ring_snapshot(
+    final_state: GenerationFinalState,
+    pre_stop: PreStopBoundaryState,
+    *,
+    drafter_rt: Any | None = None,
+) -> dict[str, Any] | None:
+    from .block_draft.serve_loop import (
+        _checked_ring_span,
+        _packed_ring_covers_length,
+        derive_pre_stop_ring_snapshot,
+    )
+
+    cand = pre_stop.block_draft_ring
+    if cand is None and final_state.final_block_draft_ring is not None:
+        cand = derive_pre_stop_ring_snapshot(
+            final_state.final_block_draft_ring,
+            pre_stop_len=int(pre_stop.physical_offset),
+            evicted_oldest=pre_stop.ring_evicted_oldest,
+        )
+    if cand is None or not _packed_ring_covers_length(cand, int(pre_stop.physical_offset)):
+        return None
+    if int(cand.get("end", -1)) != int(pre_stop.physical_offset):
+        return None
+    if drafter_rt is not None and _checked_ring_span(cand, drafter_rt) is None:
+        return None
+    return cand
+
+
+def _can_trim_trimmable_layers_to(cache: Any, target_offset: int) -> bool:
+    from .cache_state import _is_trimmable
+
+    target = max(0, int(target_offset))
+    if not isinstance(cache, (list, tuple)) or not cache:
+        return target == 0
+    for entry in cache:
+        if not _is_trimmable(entry):
+            continue
+        if not hasattr(entry, "offset"):
+            continue
+        current = _concrete_cache_entry_offset(entry)
+        if current is None or current < target:
+            return False
+        delta = current - target
+        if delta <= 0:
+            continue
+        if not callable(getattr(entry, "trim", None)):
+            return False
+        max_rollback = getattr(entry, "max_rollback", None)
+        if max_rollback is not None and delta > int(max_rollback):
+            return False
+    return True
+
+
+def _rewind_cache_to_pre_stop_state(
+    trunk_cache: list[Any],
+    pre_stop: PreStopBoundaryState,
+    *,
+    committed_mtp_cache: Any | None = None,
+) -> bool:
+    """In-place 1-token rewind of ``trunk_cache`` to ``pre_stop`` (zero KV copy).
+
+    Validates every precondition BEFORE mutating any layer so a failed check
+    never leaves the cache half-rewound.
+    """
+    from .cache_state import _is_trimmable, validate_cache_snapshot_for_restore
+
+    target = int(pre_stop.physical_offset)
+    if not _can_trim_trimmable_layers_to(trunk_cache, target):
+        return False
+    has_rec = _cache_has_recurrent_entries(trunk_cache)
+    if has_rec:
+        if pre_stop.recurrent_snapshot is None:
+            return False
+        try:
+            validate_cache_snapshot_for_restore(trunk_cache, pre_stop.recurrent_snapshot)
+        except Exception:
+            return False
+    if committed_mtp_cache is not None and pre_stop.committed_mtp_offset is not None:
+        if not _can_trim_trimmable_layers_to(
+            committed_mtp_cache, int(pre_stop.committed_mtp_offset)
+        ):
+            return False
+        if _cache_has_recurrent_entries(committed_mtp_cache):
+            if pre_stop.committed_mtp_recurrent_snapshot is None:
+                return False
+            try:
+                validate_cache_snapshot_for_restore(
+                    committed_mtp_cache, pre_stop.committed_mtp_recurrent_snapshot
+                )
+            except Exception:
+                return False
+
+    # All checks passed: trim trimmable layers in place (O(1), zero KV copy)
+    # and restore fixed-size untrimmable (recurrent/PLE) layers.
+    for entry in trunk_cache:
+        if not _is_trimmable(entry) or not hasattr(entry, "offset"):
+            continue
+        current = _concrete_cache_entry_offset(entry)
+        if current is None:
+            return False
+        delta = current - target
+        if delta > 0:
+            trimmed = int(entry.trim(delta))
+            if trimmed != delta:
+                return False
+    if has_rec and pre_stop.recurrent_snapshot is not None:
+        restore_cache(trunk_cache, pre_stop.recurrent_snapshot)
+    offsets_ok, phys_after = _physical_trimmable_cache_offset(trunk_cache)
+    if not offsets_ok or (phys_after is not None and int(phys_after) != target):
+        return False
+
+    if committed_mtp_cache is not None and pre_stop.committed_mtp_offset is not None:
+        mtp_target = int(pre_stop.committed_mtp_offset)
+        for entry in committed_mtp_cache:
+            if not _is_trimmable(entry) or not hasattr(entry, "offset"):
+                continue
+            current = _concrete_cache_entry_offset(entry)
+            if current is None:
+                return False
+            delta = current - mtp_target
+            if delta > 0:
+                trimmed = int(entry.trim(delta))
+                if trimmed != delta:
+                    return False
+        if (
+            _cache_has_recurrent_entries(committed_mtp_cache)
+            and pre_stop.committed_mtp_recurrent_snapshot is not None
+        ):
+            restore_cache(
+                committed_mtp_cache, pre_stop.committed_mtp_recurrent_snapshot
+            )
+        mtp_ok, mtp_after = _physical_trimmable_cache_offset(committed_mtp_cache)
+        if not mtp_ok or (mtp_after is not None and int(mtp_after) != mtp_target):
+            return False
+    return True
+
+
+def check_live_state_handover_compatibility(
+    final_state: GenerationFinalState | None,
+    target_prompt_ids: Sequence[int],
+    *,
+    target_content_ids: Sequence[int] | None = None,
+    vision_splice: Any | None = None,
+    require_logits: bool = False,
+    require_block_draft_ring: bool = False,
+    require_committed_mtp_cache: bool = False,
+    drafter_rt: Any | None = None,
+) -> LiveStateHandoverCheck:
+    """Read-only exact compatibility verification for handing over ``final_state``.
+
+    Compares the captured content-keyed token IDs and live physical cache
+    offsets against ``target_prompt_ids`` (never length alone!). Returns:
+    - ``mode="final_exact"`` ONLY on exact content-keyed token equality through
+      the full captured length;
+    - ``mode="pre_stop_rewind"`` ONLY when a trailing stop token was stripped
+      and ``final_state.pre_stop_state`` matches token-for-token with valid
+      untrimmable recurrent state and trimmable offsets;
+    - ``mode="incompatible"`` otherwise (fail closed, zero mutation).
+    """
+    if final_state is None:
+        return LiveStateHandoverCheck(False, "incompatible", "missing_final_state")
+    if not bool(getattr(final_state, "safe_to_commit", False)):
+        return LiveStateHandoverCheck(False, "incompatible", "final_state_unsafe")
+    trunk_cache = getattr(final_state, "final_trunk_cache", None)
+    if not isinstance(trunk_cache, list) or not trunk_cache:
+        return LiveStateHandoverCheck(False, "incompatible", "missing_trunk_cache")
+    if _has_undemoted_fixed_bank_adapter(trunk_cache):
+        return LiveStateHandoverCheck(
+            False, "incompatible", "undemoted_fixed_bank_cache"
+        )
+    if target_content_ids is not None:
+        if len(target_content_ids) != len(target_prompt_ids):
+            return LiveStateHandoverCheck(
+                False, "incompatible", "target_content_ids_length_mismatch"
+            )
+        target_keys = tuple(int(t) for t in target_content_ids)
+    else:
+        target_keys, _ = _content_keyed_token_ids(target_prompt_ids, vision_splice)
+        if target_keys is None:
+            return LiveStateHandoverCheck(
+                False, "incompatible", "vision_bank_key_unavailable"
+            )
+    if not target_keys:
+        return LiveStateHandoverCheck(False, "incompatible", "empty_target_prompt")
+
+    captured_ids_raw = getattr(final_state, "captured_content_token_ids", None)
+    if not captured_ids_raw:
+        return LiveStateHandoverCheck(
+            False, "incompatible", "missing_captured_content_token_ids"
+        )
+    captured_ids = tuple(int(t) for t in captured_ids_raw)
+    final_len = len(captured_ids)
+
+    offsets_ok, live_phys = _physical_trimmable_cache_offset(trunk_cache)
+    if not offsets_ok:
+        return LiveStateHandoverCheck(
+            False, "incompatible", "inconsistent_physical_offsets"
+        )
+    recorded_phys = getattr(final_state, "captured_physical_offset", None)
+    if (
+        recorded_phys is not None
+        and live_phys is not None
+        and int(live_phys) != int(recorded_phys)
+    ):
+        return LiveStateHandoverCheck(
+            False, "incompatible", "physical_offset_drifted",
+            captured_physical_offset=int(live_phys),
+        )
+    if live_phys is not None and int(live_phys) != final_len:
+        return LiveStateHandoverCheck(
+            False, "incompatible", "physical_offset_token_len_mismatch",
+            captured_physical_offset=int(live_phys),
+        )
+    eff_phys = int(live_phys) if live_phys is not None else final_len
+    has_rec = _cache_has_recurrent_entries(trunk_cache)
+    committed_mtp = getattr(final_state, "final_committed_mtp_cache", None)
+    if require_committed_mtp_cache and committed_mtp is None:
+        return LiveStateHandoverCheck(
+            False, "incompatible", "missing_committed_mtp_cache",
+            captured_physical_offset=eff_phys,
+            has_recurrent=has_rec,
+        )
+    if committed_mtp is not None:
+        mtp_ok, _ = _physical_trimmable_cache_offset(committed_mtp)
+        if not mtp_ok:
+            return LiveStateHandoverCheck(
+                False, "incompatible", "inconsistent_committed_mtp_offsets",
+                captured_physical_offset=eff_phys,
+                has_recurrent=has_rec,
+            )
+
+    def _boundary_inside_image(pos: int) -> bool:
+        if pos >= len(target_keys):
+            return False
+        from .vision.splice import inside_image
+
+        return bool(inside_image(target_keys, pos))
+
+    # Case 1: Exact full-state content-keyed token equality.
+    if final_len <= len(target_keys) and target_keys[:final_len] == captured_ids:
+        if _boundary_inside_image(final_len):
+            return LiveStateHandoverCheck(
+                False, "incompatible", "inside_image_boundary",
+                captured_content_token_ids=captured_ids,
+                captured_physical_offset=eff_phys,
+                has_recurrent=has_rec,
+            )
+        has_logits = final_state.final_logits is not None
+        if (require_logits or final_len == len(target_keys)) and not has_logits:
+            return LiveStateHandoverCheck(
+                False, "incompatible", "missing_final_logits",
+                captured_content_token_ids=captured_ids,
+                captured_physical_offset=eff_phys,
+                has_recurrent=has_rec,
+            )
+        ring_snap = getattr(final_state, "final_block_draft_ring", None)
+        ring_ok = False
+        if ring_snap is not None:
+            from .block_draft.serve_loop import (
+                _checked_ring_span,
+                _packed_ring_covers_length,
+            )
+
+            ring_ok = _packed_ring_covers_length(ring_snap, final_len) and (
+                drafter_rt is None or _checked_ring_span(ring_snap, drafter_rt) is not None
+            )
+        if require_block_draft_ring and not ring_ok:
+            return LiveStateHandoverCheck(
+                False, "incompatible", "missing_or_invalid_final_ring",
+                captured_content_token_ids=captured_ids,
+                captured_physical_offset=eff_phys,
+                has_recurrent=has_rec,
+                has_logits=has_logits,
+            )
+        return LiveStateHandoverCheck(
+            compatible=True,
+            mode="final_exact",
+            reason="ok_final_exact",
+            reused_tokens=final_len,
+            captured_content_token_ids=captured_ids,
+            captured_physical_offset=eff_phys,
+            has_recurrent=has_rec,
+            has_logits=has_logits,
+            has_block_draft_ring=ring_ok,
+            has_committed_mtp_cache=committed_mtp is not None,
+            vision_pad_count=_count_content_image_pads(captured_ids),
+        )
+
+    # Case 2: Trailing stop token was stripped; verify pre-stop boundary!
+    pre_stop = getattr(final_state, "pre_stop_state", None)
+    if pre_stop is not None:
+        pre_ids = tuple(int(t) for t in pre_stop.content_token_ids)
+        pre_len = len(pre_ids)
+        if (
+            0 < pre_len <= len(target_keys)
+            and pre_len == final_len - 1
+            and int(pre_stop.physical_offset) == pre_len
+            and captured_ids[:pre_len] == pre_ids
+            and int(captured_ids[-1]) == int(pre_stop.stop_token_id)
+            and target_keys[:pre_len] == pre_ids
+        ):
+            if _boundary_inside_image(pre_len):
+                return LiveStateHandoverCheck(
+                    False, "incompatible", "inside_image_boundary",
+                    captured_content_token_ids=pre_ids,
+                    captured_physical_offset=pre_len,
+                    has_recurrent=has_rec,
+                )
+            if not _can_trim_trimmable_layers_to(trunk_cache, pre_len):
+                return LiveStateHandoverCheck(
+                    False, "incompatible", "trunk_cache_not_trimmable_to_pre_stop",
+                    captured_content_token_ids=pre_ids,
+                    captured_physical_offset=eff_phys,
+                    has_recurrent=has_rec,
+                )
+            if has_rec:
+                if pre_stop.recurrent_snapshot is None:
+                    return LiveStateHandoverCheck(
+                        False, "incompatible", "missing_pre_stop_recurrent_snapshot",
+                        captured_content_token_ids=pre_ids,
+                        captured_physical_offset=eff_phys,
+                        has_recurrent=True,
+                    )
+                from .cache_state import validate_cache_snapshot_for_restore
+
+                try:
+                    validate_cache_snapshot_for_restore(
+                        trunk_cache, pre_stop.recurrent_snapshot
+                    )
+                except Exception:
+                    return LiveStateHandoverCheck(
+                        False, "incompatible", "invalid_pre_stop_recurrent_snapshot",
+                        captured_content_token_ids=pre_ids,
+                        captured_physical_offset=eff_phys,
+                        has_recurrent=True,
+                    )
+            if committed_mtp is not None:
+                if pre_stop.committed_mtp_offset is None or not _can_trim_trimmable_layers_to(
+                    committed_mtp, int(pre_stop.committed_mtp_offset)
+                ):
+                    return LiveStateHandoverCheck(
+                        False, "incompatible", "committed_mtp_not_rewindable_to_pre_stop",
+                        captured_content_token_ids=pre_ids,
+                        captured_physical_offset=eff_phys,
+                        has_recurrent=has_rec,
+                    )
+            has_logits = pre_stop.logits is not None
+            if (require_logits or pre_len == len(target_keys)) and not has_logits:
+                return LiveStateHandoverCheck(
+                    False, "incompatible", "missing_pre_stop_logits",
+                    captured_content_token_ids=pre_ids,
+                    captured_physical_offset=pre_len,
+                    has_recurrent=has_rec,
+                )
+            pre_ring = _resolve_pre_stop_ring_snapshot(
+                final_state, pre_stop, drafter_rt=drafter_rt
+            )
+            ring_ok = pre_ring is not None
+            if require_block_draft_ring and not ring_ok:
+                return LiveStateHandoverCheck(
+                    False, "incompatible", "missing_or_invalid_pre_stop_ring",
+                    captured_content_token_ids=pre_ids,
+                    captured_physical_offset=pre_len,
+                    has_recurrent=has_rec,
+                    has_logits=has_logits,
+                )
+            return LiveStateHandoverCheck(
+                compatible=True,
+                mode="pre_stop_rewind",
+                reason="ok_pre_stop_rewind",
+                reused_tokens=pre_len,
+                captured_content_token_ids=pre_ids,
+                captured_physical_offset=pre_len,
+                has_recurrent=has_rec,
+                has_logits=has_logits,
+                has_block_draft_ring=ring_ok,
+                has_committed_mtp_cache=committed_mtp is not None,
+                vision_pad_count=_count_content_image_pads(pre_ids),
+            )
+
+    # Explain exact mismatch reason (e.g., stripped stop without pre-stop capture).
+    if (
+        final_len >= 2
+        and final_len - 1 <= len(target_keys)
+        and target_keys[: final_len - 1] == captured_ids[:-1]
+        and getattr(final_state, "terminal_stop_token_id", None) is not None
+        and int(captured_ids[-1]) == int(final_state.terminal_stop_token_id)
+    ):
+        return LiveStateHandoverCheck(
+            False, "incompatible", "terminal_stop_stripped_without_pre_stop_state",
+            captured_content_token_ids=captured_ids,
+            captured_physical_offset=eff_phys,
+            has_recurrent=has_rec,
+        )
+    return LiveStateHandoverCheck(
+        False, "incompatible", "token_mismatch",
+        captured_content_token_ids=captured_ids,
+        captured_physical_offset=eff_phys,
+        has_recurrent=has_rec,
+    )
+
+
+def prepare_live_state_handover(
+    final_state: GenerationFinalState | None,
+    target_prompt_ids: Sequence[int],
+    *,
+    target_content_ids: Sequence[int] | None = None,
+    vision_splice: Any | None = None,
+    require_logits: bool = False,
+    require_block_draft_ring: bool = False,
+    require_committed_mtp_cache: bool = False,
+    drafter_rt: Any | None = None,
+    consume_final_state: bool = True,
+) -> tuple[LiveStateHandover | None, str]:
+    """Validate and prepare a stop-token-safe live cache handover for continuation.
+
+    - Checks exact content-keyed token equality and physical offsets FIRST
+      (zero mutation on mismatch).
+    - On ``final_exact`` (e.g. no-stop turn), hands over ``final_trunk_cache``
+      directly.
+    - On ``pre_stop_rewind`` (terminal stop stripped), rewinds trimmable KV
+      layers in place by 1 token (zero full-history copy) and restores the
+      captured pre-stop untrimmable recurrent snapshot + aligned draft ring.
+    - When ``consume_final_state=True``, marks ``final_state.safe_to_commit =
+      False`` so Pass 1's stale metadata can NEVER be banked if Pass 2 mutates
+      the cache and later fails or cancels (leaving the session bank's prior
+      valid prompt lease cleanly recoverable).
+    """
+    verdict = check_live_state_handover_compatibility(
+        final_state,
+        target_prompt_ids,
+        target_content_ids=target_content_ids,
+        vision_splice=vision_splice,
+        require_logits=require_logits,
+        require_block_draft_ring=require_block_draft_ring,
+        require_committed_mtp_cache=require_committed_mtp_cache,
+        drafter_rt=drafter_rt,
+    )
+    if not verdict.compatible or final_state is None:
+        return None, verdict.reason
+
+    trunk_cache = final_state.final_trunk_cache
+    committed_mtp = final_state.final_committed_mtp_cache
+    inherited_bounds = tuple(
+        r
+        for r in (getattr(final_state, "prompt_gdn_boundaries", ()) or ())
+        if r and 0 < int(r[0]) <= int(verdict.reused_tokens)
+    )
+    if verdict.mode == "final_exact":
+        if consume_final_state:
+            final_state.safe_to_commit = False
+        return (
+            LiveStateHandover(
+                trunk_cache=trunk_cache,
+                content_token_ids=verdict.captured_content_token_ids,
+                physical_offset=int(verdict.reused_tokens),
+                logits=final_state.final_logits,
+                hidden=final_state.final_hidden,
+                committed_mtp_cache=committed_mtp,
+                mtp_history_policy=str(final_state.mtp_history_policy or "cycle"),
+                mtp_history_window_tokens=int(final_state.mtp_history_window_tokens or 0),
+                mtp_history_position_base=int(final_state.mtp_history_position_base or 0),
+                extra_state=final_state.extra_state,
+                block_draft_ring=final_state.final_block_draft_ring,
+                prompt_gdn_boundaries=inherited_bounds,
+                handover_mode="final_exact",
+                vision_pad_count=int(verdict.vision_pad_count),
+            ),
+            verdict.reason,
+        )
+
+    pre_stop = final_state.pre_stop_state
+    if pre_stop is None:
+        return None, "missing_pre_stop_state"
+    pre_ring = _resolve_pre_stop_ring_snapshot(
+        final_state, pre_stop, drafter_rt=drafter_rt
+    )
+    if require_block_draft_ring and pre_ring is None:
+        return None, "missing_or_invalid_pre_stop_ring"
+    if not _rewind_cache_to_pre_stop_state(
+        trunk_cache, pre_stop, committed_mtp_cache=committed_mtp
+    ):
+        return None, "pre_stop_rewind_failed"
+    if consume_final_state:
+        final_state.safe_to_commit = False
+    return (
+        LiveStateHandover(
+            trunk_cache=trunk_cache,
+            content_token_ids=verdict.captured_content_token_ids,
+            physical_offset=int(pre_stop.physical_offset),
+            logits=pre_stop.logits,
+            hidden=pre_stop.hidden,
+            committed_mtp_cache=committed_mtp,
+            mtp_history_policy=str(final_state.mtp_history_policy or "cycle"),
+            mtp_history_window_tokens=int(final_state.mtp_history_window_tokens or 0),
+            mtp_history_position_base=int(final_state.mtp_history_position_base or 0),
+            extra_state=final_state.extra_state,
+            block_draft_ring=pre_ring,
+            prompt_gdn_boundaries=inherited_bounds,
+            handover_mode="pre_stop_rewind",
+            vision_pad_count=int(verdict.vision_pad_count),
+        ),
+        verdict.reason,
+    )
+
+
+def _validate_live_handover_for_prompt(
+    live_handover: LiveStateHandover | None,
+    prompt_ids: Sequence[int],
+    bank_match_ids: Sequence[int] | None,
+    *,
+    vision_splice: Any | None = None,
+    inside_image: Callable[[Sequence[int], int], bool] | None = None,
+    require_block_draft_ring: bool = False,
+    require_committed_mtp_cache: bool = False,
+    drafter_rt: Any | None = None,
+) -> bool:
+    """Re-verify a prepared ``LiveStateHandover`` at generation entry (fail closed)."""
+    if live_handover is None or bank_match_ids is None:
+        return False
+    trunk_cache = getattr(live_handover, "trunk_cache", None)
+    if not isinstance(trunk_cache, list) or not trunk_cache:
+        return False
+    if _has_undemoted_fixed_bank_adapter(trunk_cache):
+        return False
+    reused = int(getattr(live_handover, "physical_offset", 0) or 0)
+    content_ids = tuple(int(t) for t in (getattr(live_handover, "content_token_ids", ()) or ()))
+    if reused <= 0 or reused != len(content_ids) or reused > len(prompt_ids):
+        return False
+    if len(bank_match_ids) != len(prompt_ids):
+        return False
+    if tuple(int(t) for t in bank_match_ids[:reused]) != content_ids:
+        return False
+    offsets_ok, phys_offset = _physical_trimmable_cache_offset(trunk_cache)
+    if not offsets_ok or (phys_offset is not None and int(phys_offset) != reused):
+        return False
+    if vision_splice is not None:
+        if reused < len(prompt_ids):
+            if inside_image is None:
+                from .vision.splice import inside_image as _inside_image_fn
+
+                inside_image = _inside_image_fn
+            if inside_image(bank_match_ids, reused):
+                return False
+        if _count_content_image_pads(bank_match_ids, reused) != int(
+            getattr(live_handover, "vision_pad_count", 0) or 0
+        ):
+            return False
+    if reused == len(prompt_ids) and live_handover.logits is None:
+        return False
+    if require_block_draft_ring and reused == len(prompt_ids):
+        ring_obj = live_handover.block_draft_ring
+        if ring_obj is None:
+            return False
+        if isinstance(ring_obj, Mapping):
+            from .block_draft.serve_loop import (
+                _checked_ring_span,
+                _packed_ring_covers_length,
+            )
+
+            if not _packed_ring_covers_length(ring_obj, reused):
+                return False
+            if drafter_rt is not None and _checked_ring_span(ring_obj, drafter_rt) is None:
+                return False
+    if require_committed_mtp_cache:
+        mtp_cache = live_handover.committed_mtp_cache
+        if mtp_cache is None:
+            return False
+        mtp_ok, _ = _physical_trimmable_cache_offset(mtp_cache)
+        if not mtp_ok:
+            return False
+    return True
+
+
+def select_exact_prefix_source(
+    rt: MTPLXRuntime,
+    bank_match_ids: tuple[int, ...],
+    *,
+    session_bank: Any,
+    base_hidden_variant: str | None,
+    template_hash: str | None,
+    policies_to_try: Sequence[str],
+    draft_head_identity: str | None,
+    policy_fingerprint: str | None,
+    require_mtp_history: bool | None = None,
+    require_block_draft_ring: bool = False,
+    vision_splice: Any | None = None,
+    inside_image: Callable[[Sequence[int], int], bool] | None = None,
+) -> ExactPrefixSelection:
+    """Compare usable RAM and complete SSD exact prefixes BEFORE consuming any lease.
+
+    Probes ``cold_exact_prefix_len`` whenever ``ram_exact_len < len(bank_match_ids)``
+    (NOT only when ``ram_exact_len == 0``!) so a longer complete SSD prefix
+    (e.g. 314.9K / 229K) beats a shorter RAM match without consuming a RAM lease
+    or falling back to partial SSD decode that drops full recurrent state.
+    """
+    prompt_len = len(bank_match_ids)
+    ram_exact_len = 0
+    planner = getattr(session_bank, "prompt_planning_bank", session_bank)
+    if isinstance(planner, _SessionBankClass):
+        for pol in policies_to_try:
+            try:
+                _plan_kwargs: dict[str, Any] = {
+                    "model_path": str(getattr(rt, "model_path", "")),
+                    "mtp_enabled": bool(getattr(rt, "mtp_enabled", True)),
+                    "hidden_variant": base_hidden_variant,
+                    "template_hash": template_hash,
+                    "mtp_history_policy": pol,
+                    "draft_head_identity": draft_head_identity,
+                    "policy_fingerprint": policy_fingerprint,
+                    "near_prefix": False,
+                    "require_mtp_history": require_mtp_history,
+                }
+                if require_block_draft_ring:
+                    _plan_kwargs["require_block_draft_ring"] = True
+                    _plan_kwargs["runtime"] = rt
+                _ram_plan = planner.restore_plan(bank_match_ids, **_plan_kwargs)
+                ram_exact_len = max(
+                    ram_exact_len, int(_ram_plan.get("reuse_tokens") or 0)
+                )
+            except Exception:
+                pass
+    else:
+        longest_prefix = getattr(session_bank, "longest_prefix", None)
+        if callable(longest_prefix):
+            try:
+                exact_entry = longest_prefix(bank_match_ids)
+                if exact_entry is not None:
+                    ram_exact_len = int(getattr(exact_entry, "prefix_len", 0) or 0)
+            except Exception:
+                ram_exact_len = 0
+
+    cold_exact_len = 0
+    best_cold_policy: str | None = None
+    if ram_exact_len < prompt_len:
+        _cold_probe = getattr(session_bank, "cold_exact_prefix_len", None)
+        if callable(_cold_probe):
+            if vision_splice is not None and inside_image is None:
+                from .vision.splice import inside_image as _inside_image_fn
+
+                inside_image = _inside_image_fn
+            _cold_accepts_req_mtp = (
+                require_mtp_history is not None
+                and _accepts_keyword(_cold_probe, "require_mtp_history")
+            )
+            _eff_cold_fp = policy_fingerprint
+            _resolve_v3 = getattr(session_bank, "_resolve_v3_identity", None)
+            if callable(_resolve_v3):
+                try:
+                    _eff_cold_fp = _resolve_v3(
+                        policy_fingerprint=policy_fingerprint,
+                        for_write=False,
+                    )[4]
+                except Exception:
+                    _eff_cold_fp = policy_fingerprint
+            for pol in policies_to_try:
+                try:
+                    _cold_kwargs: dict[str, Any] = {}
+                    if _cold_accepts_req_mtp:
+                        _cold_kwargs["require_mtp_history"] = bool(require_mtp_history)
+                    _cand_cold = int(
+                        _cold_probe(
+                            bank_match_ids,
+                            model_path=str(getattr(rt, "model_path", "")),
+                            mtp_enabled=bool(getattr(rt, "mtp_enabled", True)),
+                            hidden_variant=base_hidden_variant,
+                            template_hash=template_hash,
+                            mtp_history_policy=pol,
+                            draft_head_identity=draft_head_identity,
+                            policy_fingerprint=_eff_cold_fp,
+                            **_cold_kwargs,
+                        )
+                        or 0
+                    )
+                    if (
+                        0 < _cand_cold <= prompt_len
+                        and (
+                            vision_splice is None
+                            or inside_image is None
+                            or _cand_cold >= prompt_len
+                            or not inside_image(bank_match_ids, _cand_cold)
+                        )
+                        and _cand_cold > cold_exact_len
+                    ):
+                        cold_exact_len = _cand_cold
+                        best_cold_policy = pol
+                except Exception:
+                    pass
+
+    best_exact_len = max(ram_exact_len, cold_exact_len)
+    return ExactPrefixSelection(
+        ram_exact_len=ram_exact_len,
+        cold_exact_len=cold_exact_len,
+        best_exact_len=best_exact_len,
+        best_exact_on_ssd=cold_exact_len > ram_exact_len,
+        best_cold_policy=best_cold_policy,
+    )
+
+
+def _recurrent_entries_uninitialized(cache: Any) -> bool:
+    """True when ``cache`` has recurrent layers whose states are all empty/None."""
+    from .cache_state import _is_trimmable
+
+    if not isinstance(cache, (list, tuple)):
+        return False
+    saw_recurrent = False
+    for entry in cache:
+        if _is_trimmable(entry):
+            continue
+        saw_recurrent = True
+        state = getattr(entry, "state", None)
+        if state is None:
+            continue
+        if isinstance(state, (list, tuple)):
+            if any(item is not None for item in state):
+                return False
+        else:
+            return False
+    return saw_recurrent
+
+
+def _bank_supports_direct_cold_restore(session_bank: Any) -> bool:
+    """True when ``session_bank`` exposes direct full SSD restore (bypassing shorter RAM)."""
+    if session_bank is None:
+        return False
+    if callable(getattr(session_bank, "restore_cold", None)):
+        return True
+    return isinstance(session_bank, _SessionBankClass) and callable(
+        getattr(session_bank, "_restore_cold", None)
+    )
+
+
+def restore_exact_cold_prefix(
+    rt: MTPLXRuntime,
+    bank_match_ids: tuple[int, ...],
+    *,
+    session_bank: Any,
+    session_id: str | None = None,
+    hidden_variant: str | None = None,
+    template_hash: str | None = None,
+    mtp_history_policy: str | None = None,
+    draft_head_identity: str | None = None,
+    policy_fingerprint: str | None = None,
+    cache_factory: Callable[[], Any] | None = None,
+    mtp_cache_factory: Callable[[], Any] | None = None,
+    require_mtp_history: bool | None = None,
+    require_block_draft_ring: bool = False,
+    min_prefix_len: int = 0,
+    vision_splice: Any | None = None,
+    inside_image: Callable[[Sequence[int], int], bool] | None = None,
+) -> Any | None:
+    """Restore a winning complete SSD prefix via validated FULL decode (never partial).
+
+    Preserves profile/identity, image-boundary, suffix, seed-logits, committed
+    MTP history, and block-draft ring eligibility. Rejects partial, truncated,
+    mismatched, or shorter-than-``min_prefix_len`` payloads cleanly so callers
+    can fall back to shorter RAM matches without losing RAM leases.
+    """
+    if session_bank is None or not bank_match_ids:
+        return None
+    prompt_len = len(bank_match_ids)
+    public_cold = getattr(session_bank, "restore_cold", None)
+    cand = None
+    if callable(public_cold):
+        ckwargs: dict[str, Any] = {
+            "session_id": session_id,
+            "hidden_variant": hidden_variant,
+            "template_hash": template_hash,
+            "mtp_history_policy": mtp_history_policy,
+            "draft_head_identity": draft_head_identity,
+            "policy_fingerprint": policy_fingerprint,
+            "cache_factory": cache_factory,
+        }
+        if mtp_cache_factory is not None and _accepts_keyword(public_cold, "mtp_cache_factory"):
+            ckwargs["mtp_cache_factory"] = mtp_cache_factory
+        if require_mtp_history is not None and _accepts_keyword(public_cold, "require_mtp_history"):
+            ckwargs["require_mtp_history"] = bool(require_mtp_history)
+        if require_block_draft_ring and _accepts_keyword(public_cold, "require_block_draft_ring"):
+            ckwargs["require_block_draft_ring"] = True
+        if min_prefix_len > 0 and _accepts_keyword(public_cold, "min_prefix_len"):
+            ckwargs["min_prefix_len"] = int(min_prefix_len)
+        try:
+            cand = public_cold(rt, bank_match_ids, **ckwargs)
+        except Exception:
+            cand = None
+    elif isinstance(session_bank, _SessionBankClass) and callable(
+        getattr(session_bank, "_restore_cold", None)
+    ):
+        try:
+            (
+                eff_schema_ver,
+                eff_profile_digest,
+                eff_kv_layout,
+                eff_compute_mode,
+                eff_policy_fp,
+                strict_v3,
+            ) = session_bank._resolve_v3_identity(
+                policy_fingerprint=policy_fingerprint,
+                for_write=False,
+            )
+            # Manifest pre-gate BEFORE _restore_cold: on a real ColdTier that
+            # supports exact_prefix_len, reject non-beating or image-unsafe
+            # candidates before decoding tensors or releasing stale RAM leases.
+            _cold_tier_obj = getattr(session_bank, "cold_tier", None)
+            if callable(getattr(_cold_tier_obj, "exact_prefix_len", None)) and callable(
+                getattr(session_bank, "cold_exact_prefix_len", None)
+            ):
+                _pre_kwargs: dict[str, Any] = {}
+                if require_mtp_history is not None and _accepts_keyword(
+                    session_bank.cold_exact_prefix_len, "require_mtp_history"
+                ):
+                    _pre_kwargs["require_mtp_history"] = bool(require_mtp_history)
+                _pre_cold_len = int(
+                    session_bank.cold_exact_prefix_len(
+                        bank_match_ids,
+                        model_path=str(getattr(rt, "model_path", "")),
+                        mtp_enabled=bool(getattr(rt, "mtp_enabled", True)),
+                        hidden_variant=hidden_variant,
+                        template_hash=template_hash,
+                        mtp_history_policy=mtp_history_policy,
+                        draft_head_identity=draft_head_identity,
+                        policy_fingerprint=eff_policy_fp,
+                        **_pre_kwargs,
+                    )
+                    or 0
+                )
+                if _pre_cold_len <= int(min_prefix_len) or not (0 < _pre_cold_len <= prompt_len):
+                    return None
+                if vision_splice is not None and _pre_cold_len < prompt_len:
+                    if inside_image is None:
+                        from .vision.splice import inside_image as _inside_image_fn
+
+                        inside_image = _inside_image_fn
+                    if inside_image(bank_match_ids, _pre_cold_len):
+                        return None
+            session_bank._remember_runtime_validator(rt)
+            session_bank._purge_expired()
+            session_bank._touch_session(session_id)
+            cold_kwargs: dict[str, Any] = {
+                "session_id": session_id,
+                "hidden_variant": hidden_variant,
+                "template_hash": template_hash,
+                "mtp_history_policy": mtp_history_policy,
+                "draft_head_identity": draft_head_identity,
+                "policy_fingerprint": eff_policy_fp,
+                "bank_schema_version": eff_schema_ver,
+                "execution_profile_digest": eff_profile_digest,
+                "kv_layout": eff_kv_layout,
+                "compute_mode": eff_compute_mode,
+                "strict_v3": strict_v3,
+                "cache_factory": cache_factory,
+                "mtp_cache_factory": mtp_cache_factory,
+                "require_mtp_history": require_mtp_history,
+                "require_block_draft_ring": bool(require_block_draft_ring),
+            }
+            if min_prefix_len > 0 and _accepts_keyword(
+                session_bank._restore_cold, "min_prefix_len"
+            ):
+                cold_kwargs["min_prefix_len"] = int(min_prefix_len)
+            cand = session_bank._restore_cold(rt, bank_match_ids, **cold_kwargs)
+        except Exception:
+            cand = None
+    else:
+        return None
+
+    if cand is None or getattr(cand, "cache", None) is None:
+        return None
+    entry = getattr(cand, "entry", None)
+    if entry is None:
+        return None
+    cand_len = int(getattr(entry, "prefix_len", 0) or 0)
+    if cand_len <= int(min_prefix_len) or not (0 < cand_len <= prompt_len):
+        return None
+    entry_tokens = getattr(entry, "token_ids", None)
+    if (
+        entry_tokens is None
+        or len(entry_tokens) != cand_len
+        or tuple(int(t) for t in entry_tokens) != tuple(int(t) for t in bank_match_ids[:cand_len])
+    ):
+        return None
+    if vision_splice is not None and cand_len < prompt_len:
+        if inside_image is None:
+            from .vision.splice import inside_image as _inside_image_fn
+
+            inside_image = _inside_image_fn
+        if inside_image(bank_match_ids, cand_len):
+            return None
+    # Reject partial / truncated payloads: complete SSD restore MUST hold full
+    # state through ``cand_len`` (never silently downgrade to an older boundary).
+    snap_prefix_len = getattr(entry, "cache_snapshot_prefix_len", None)
+    if snap_prefix_len is not None and int(snap_prefix_len) != cand_len:
+        return None
+    offsets_ok, phys_offset = _physical_trimmable_cache_offset(cand.cache)
+    if not offsets_ok or (phys_offset is not None and int(phys_offset) != cand_len):
+        return None
+    if bool(getattr(entry, "has_recurrent", False)) and _recurrent_entries_uninitialized(
+        cand.cache
+    ):
+        return None
+    if not _entry_matches_restore_lookup(
+        entry,
+        rt,
+        hidden_variant=hidden_variant,
+        template_hash=template_hash,
+        mtp_history_policy=mtp_history_policy,
+        draft_head_identity=draft_head_identity,
+        policy_fingerprint=policy_fingerprint,
+        session_bank=session_bank,
+    ):
+        return None
+    committed_required = (
+        _mtp_history_uses_committed_cache(mtp_history_policy or "cycle")
+        if require_mtp_history is None
+        else bool(require_mtp_history)
+    )
+    if committed_required and getattr(cand, "mtp_history_cache", None) is None:
+        return None
+    if cand_len == prompt_len:
+        if getattr(cand, "logits", None) is None:
+            return None
+        if require_block_draft_ring:
+            from .block_draft.serve_loop import extract_ring_snapshot_from_entry
+
+            ring_store = _get_block_draft_ring_cache(rt)
+            ring_key = (cand_len, hash(tuple(bank_match_ids[:cand_len])))
+            has_ring = (
+                ring_store is not None and ring_key in ring_store
+            ) or (extract_ring_snapshot_from_entry(entry, cand_len) is not None)
+            if not has_ring:
+                return None
+    return cand
 
 
 def _finish_reason_from_tokens(
@@ -10063,6 +11198,7 @@ def restore_or_prefill_prompt_state(
     stable_prefix_len: int | None = None,
     capture_hidden: bool | None = None,
     require_mtp_history: bool | None = None,
+    live_handover: LiveStateHandover | None = None,
 ) -> PromptState:
     """Build the initial prompt state used by MTP-k decode.
 
@@ -10410,204 +11546,224 @@ def restore_or_prefill_prompt_state(
         return state
 
     _check_postcommit_abort(abort_check)
-    if session_bank is not None and _env_truthy("MTPLX_DEBUG_PREFIX_DIVERGENCE"):
-        _debug_prefix_divergence(rt, prompt_ids, session_bank)
-    if session_bank is not None:
-        restore_cache_factory = _session_restore_cache_factory(rt)
-        normalized_restore_mode = str(restore_mode).replace("-", "_")
-        allow_live_frontier_reference = (
-            normalized_restore_mode in {"reference", "reference_lease"}
-            and _session_live_frontier_reference_restore_enabled()
-        )
-        effective_restore_mode = (
-            "clone"
-            if restore_cache_factory is not None
-            and normalized_restore_mode in {"reference", "reference_lease"}
-            and not allow_live_frontier_reference
-            else restore_mode
-        )
-        # The bank only ever sees the content-keyed view of a vision prompt;
-        # for text prompts the two views are the same list.
-        bank_match_ids = (
-            as_token_tuple(bank_key_ids) if bank_key_ids is not None else prompt_tuple
-        )
-        exact_prefix_len = 0
-        try:
-            planner = getattr(session_bank, "prompt_planning_bank", session_bank)
-            if isinstance(planner, _SessionBankClass):
-                _exact_plan = planner.restore_plan(
-                    bank_match_ids,
-                    model_path=str(rt.model_path),
-                    mtp_enabled=bool(rt.mtp_enabled),
-                    hidden_variant=base_hidden_variant,
-                    template_hash=template_hash,
-                    mtp_history_policy=mtp_history_policy,
-                    draft_head_identity=draft_head_identity,
-                    policy_fingerprint=policy_fingerprint,
-                    near_prefix=False,
-                    require_mtp_history=require_mtp_history,
-                )
-                exact_prefix_len = int(_exact_plan.get("reuse_tokens") or 0)
-            else:
-                longest_prefix = getattr(session_bank, "longest_prefix", None)
-                if callable(longest_prefix):
-                    exact_entry = longest_prefix(bank_match_ids)
-                    if exact_entry is not None:
-                        exact_prefix_len = int(
-                            getattr(exact_entry, "prefix_len", 0) or 0
-                        )
-        except Exception:
-            exact_prefix_len = 0
-        # With no exact prefix in RAM, an SSD entry that is a whole prefix of
-        # the prompt (a session the bank spilled) is the exact lane's to
-        # serve: session_bank.restore() reads it back (ssd_clone). The near
-        # lane cannot serve it (it needs matched < prefix_len), so it is the
-        # floor that lane must beat. Without it the near lane hydrated the
-        # spilled entry, refused it, and served a RAM neighbour that shares
-        # only the system prompt: 2026-10-09, a 58,529-token turn restored
-        # 4,019 tokens and re-read the rest (143 s) while its own 57,989
-        # tokens sat on disk, and held the hydrated copy (5.4 GB) through
-        # that prefill. A candidate in RAM that reaches the same point is
-        # served ahead of the SSD read (``floor_on_ssd``).
-        near_restore_floor = exact_prefix_len
-        if exact_prefix_len == 0:
-            try:
-                cold_exact_prefix_len = getattr(
-                    session_bank, "cold_exact_prefix_len", None
-                )
-                if callable(cold_exact_prefix_len):
-                    _cold_exact_kwargs: dict[str, Any] = {}
-                    if require_mtp_history is not None and _accepts_keyword(
-                        cold_exact_prefix_len, "require_mtp_history"
-                    ):
-                        _cold_exact_kwargs["require_mtp_history"] = bool(
-                            require_mtp_history
-                        )
-                    near_restore_floor = int(
-                        cold_exact_prefix_len(
-                            bank_match_ids,
-                            model_path=str(rt.model_path),
-                            mtp_enabled=bool(rt.mtp_enabled),
-                            hidden_variant=base_hidden_variant,
-                            template_hash=template_hash,
-                            mtp_history_policy=mtp_history_policy,
-                            draft_head_identity=draft_head_identity,
-                            policy_fingerprint=policy_fingerprint,
-                            **_cold_exact_kwargs,
-                        )
-                        or 0
-                    )
-            except Exception:
-                near_restore_floor = 0
+    # Verified live handover (e.g. stop-token-safe reasoning_completion_repair):
+    # re-verify exact content-keyed token equality & physical offsets BEFORE
+    # touching the session bank, then reuse the single restored-prefix flow below.
+    _live_handover_restored: Any | None = None
+    if live_handover is not None and prompt_ids:
+        _ho_match_ids: tuple[int, ...] | None
+        if bank_key_ids is not None:
+            _ho_match_ids = as_token_tuple(bank_key_ids)
+        elif vision_splice is not None:
+            _ho_match_ids, _ = _content_keyed_token_ids(prompt_ids, vision_splice)
+        else:
+            _ho_match_ids = prompt_tuple
+        if _validate_live_handover_for_prompt(
+            live_handover,
+            prompt_ids,
+            _ho_match_ids,
+            vision_splice=vision_splice,
+            require_committed_mtp_cache=committed_history_required,
+        ):
+            _ho_len = int(live_handover.physical_offset)
+            _ho_source = f"live_handover_{live_handover.handover_mode}"
+            _live_handover_restored = SimpleNamespace(
+                entry=SimpleNamespace(
+                    prefix_len=_ho_len,
+                    token_ids=live_handover.content_token_ids,
+                    gdn_boundaries=list(live_handover.prompt_gdn_boundaries or ()),
+                    has_recurrent=_cache_has_recurrent_entries(live_handover.trunk_cache),
+                    token_hash="",
+                    lazy_kv=False,
+                ),
+                cache=live_handover.trunk_cache,
+                logits=live_handover.logits,
+                hidden=live_handover.hidden,
+                mtp_history_cache=live_handover.committed_mtp_cache,
+                restore_mode=_ho_source,
+                cache_source=_ho_source,
+                ssd_cache_hit=False,
+                ssd_cached_tokens=0,
+                ssd_restore_s=0.0,
+            )
 
-        tried_larger_near_prefix = False
-        # Image prompts take the near/block-prefix lanes in their content-keyed
-        # view (bank_key_ids, passed as match_ids; the model still reads the
-        # real ids): a divergent screenshot turn resumes at the newest
-        # checkpoint under the divergence instead of re-reading the whole
-        # conversation (2026-09-29: 123K-138K tokens cold on every such turn).
-        # Fires on RAM exact-miss too (exact_prefix_len == 0): supersede
-        # removes short same-lineage RAM entries as turns extend, so a
-        # divergent agent turn often has rich near-prefix candidates in RAM
-        # but NO RAM exact match — gating this lane on an exact hit sent
-        # those turns to session_bank.restore(), whose SSD fallback served a
-        # stale short clean-prefix entry instead (#121, turns 6+ in the
-        # 2026-07-16 replay: ssd_clone at 2361 while RAM candidates matched
-        # 2770+ with boundaries).
-        if exact_prefix_len < len(prompt_ids):
-            # A short exact-prefix entry must not shadow a longer entry that
-            # shares a bigger prompt prefix. Pre-v2 the block-prefix lane was
-            # OpenCode-compact-only because broad block reuse could restore KV
-            # to `matched` while recurrent state stayed at the stored end,
-            # visibly degrading answers. kvcache-v2's boundary-true restore
-            # closed that class fail-safe (hybrid entries without a stored
-            # recurrent boundary at/below the match point are skipped), so the
-            # lane is safe for every client. Without it, agent harnesses whose
-            # transcripts diverge >8 tokens before the stored end (Pi,
-            # little-coder, Hermes, ...) froze on the oldest exact prefix and
-            # re-prefilled a growing suffix every turn (issue #138).
-            #   - OpenCode-compact keeps its unconditional True (unchanged).
-            #   - Other clients: env-decided default (block restore on, the
-            #     MTPLX_SESSION_BLOCK_PREFIX_RESTORE=0 kill-switch honored)
-            #     while boundary-true restore is enabled; tiny-gap-only when
-            #     the boundary-true off-switch restores pre-v2 semantics.
+    if session_bank is not None and _live_handover_restored is None and _env_truthy("MTPLX_DEBUG_PREFIX_DIVERGENCE"):
+        _debug_prefix_divergence(rt, prompt_ids, session_bank)
+    if session_bank is not None or _live_handover_restored is not None:
+        restored = _live_handover_restored
+        restore_elapsed_s = 0.0
+        if restored is None and session_bank is not None:
+            restore_cache_factory = _session_restore_cache_factory(rt)
+            normalized_restore_mode = str(restore_mode).replace("-", "_")
+            allow_live_frontier_reference = (
+                normalized_restore_mode in {"reference", "reference_lease"}
+                and _session_live_frontier_reference_restore_enabled()
+            )
+            effective_restore_mode = (
+                "clone"
+                if restore_cache_factory is not None
+                and normalized_restore_mode in {"reference", "reference_lease"}
+                and not allow_live_frontier_reference
+                else restore_mode
+            )
+            # The bank only ever sees the content-keyed view of a vision prompt;
+            # for text prompts the two views are the same list.
+            bank_match_ids = (
+                as_token_tuple(bank_key_ids) if bank_key_ids is not None else prompt_tuple
+            )
+            # Compare usable RAM exact vs complete SSD exact BEFORE consuming any
+            # RAM lease: probe cold_exact_prefix_len whenever RAM exact is shorter
+            # than the prompt (not only when RAM exact == 0!) so a longer complete
+            # SSD prefix (e.g. 314.9K / 229K) beats a shorter RAM match and routes
+            # through validated full restore rather than partial decode or a shorter
+            # RAM hit.
+            _rp_inside_image = None
+            if vision_splice is not None:
+                from mtplx.vision.splice import inside_image as _rp_inside_image
+
+            _exact_sel = select_exact_prefix_source(
+                rt,
+                bank_match_ids,
+                session_bank=session_bank,
+                base_hidden_variant=base_hidden_variant,
+                template_hash=template_hash,
+                policies_to_try=(mtp_history_policy,),
+                draft_head_identity=draft_head_identity,
+                policy_fingerprint=policy_fingerprint,
+                require_mtp_history=require_mtp_history,
+                require_block_draft_ring=False,
+                vision_splice=vision_splice,
+                inside_image=_rp_inside_image,
+            )
+            exact_prefix_len = _exact_sel.ram_exact_len
+            near_restore_floor = _exact_sel.best_exact_len
+            near_floor_on_ssd = _exact_sel.best_exact_on_ssd
+
             if _opencode_compact_tool_history_policy(policy_fingerprint):
                 allow_block_prefix: bool | None = True
             elif _boundary_true_restore_enabled():
                 allow_block_prefix = None
             else:
                 allow_block_prefix = False
-            tried_larger_near_prefix = True
-            near_prompt_state = _restore_near_prefix_prompt_state(
-                rt,
-                prompt_tuple,
-                base_hidden_variant=base_hidden_variant,
-                mtp_hidden_variant=mtp_hidden_variant,
-                mtp_history_policy=mtp_history_policy,
-                mtp_history_window_tokens=mtp_history_window_tokens,
-                mtp_position_mode=mtp_position_mode,
-                session_bank=session_bank,
-                template_hash=template_hash,
-                draft_head_identity=draft_head_identity,
-                policy_fingerprint=policy_fingerprint,
-                min_restore_tokens=near_restore_floor,
-                floor_on_ssd=exact_prefix_len == 0 and near_restore_floor > 0,
-                allow_block_prefix=allow_block_prefix,
-                abort_check=abort_check,
-                chunk_callback=prefill_callback,
-                chunk_started_s=prefill_started_s,
-                match_ids=bank_key_ids,
-                checkpoint_image_spans=checkpoint_image_spans,
-                vision_splice=vision_splice,
-                session_id=session_id,
-                cache_factory=restore_cache_factory,
-                # Tool-round prefix stability (defect A): the suffix prefill
-                # behind this lane must treat the pre-nudge stable edge as a
-                # mandatory chunk boundary so a recurrent snapshot exists
-                # exactly where the next request's history diverges from the
-                # committed stream. Lane 2 below has always forwarded this;
-                # omitting it here left the hottest tool-round path
-                # block-rounding down ~one 256-token block per round.
-                stable_prefix_len=stable_prefix_len,
-                reread=_reread,
-                require_mtp_history=require_mtp_history,
-            )
-            if near_prompt_state is not None:
-                return _emit_prefill_complete(near_prompt_state)
-
-        restore_started = time.perf_counter()
-        _exact_restore_kwargs: dict[str, Any] = {}
-        if require_mtp_history is not None and _accepts_keyword(
-            session_bank.restore, "require_mtp_history"
-        ):
-            _exact_restore_kwargs["require_mtp_history"] = bool(require_mtp_history)
-        restored = session_bank.restore(
-            rt,
-            bank_match_ids,
-            mode=effective_restore_mode,
-            session_id=session_id,
-            hidden_variant=base_hidden_variant,
-            template_hash=template_hash,
-            mtp_history_policy=mtp_history_policy,
-            draft_head_identity=draft_head_identity,
-            policy_fingerprint=policy_fingerprint,
-            cache_factory=restore_cache_factory,
-            **_exact_restore_kwargs,
-        )
-        restore_elapsed_s = time.perf_counter() - restore_started
-        if (
-            restored is not None
-            and restored.mtp_history_cache is None
-            and committed_history_required
-        ):
-            # The entry matched but holds no draft history to resume from, so
-            # this turn prefills cold: report that, not the server's default
-            # new_session (2.12.2 hid #591 behind that label).
-            session_bank.last_miss_reason = "no_snapshot_coverage"
-            if isinstance(getattr(session_bank, "last_prefix_diagnostic", None), dict):
-                session_bank.last_prefix_diagnostic["miss_reason"] = (
-                    "missing_committed_mtp_history"
+            if exact_prefix_len < len(prompt_ids):
+                near_prompt_state = _restore_near_prefix_prompt_state(
+                    rt,
+                    prompt_tuple,
+                    base_hidden_variant=base_hidden_variant,
+                    mtp_hidden_variant=mtp_hidden_variant,
+                    mtp_history_policy=mtp_history_policy,
+                    mtp_history_window_tokens=mtp_history_window_tokens,
+                    mtp_position_mode=mtp_position_mode,
+                    session_bank=session_bank,
+                    template_hash=template_hash,
+                    draft_head_identity=draft_head_identity,
+                    policy_fingerprint=policy_fingerprint,
+                    min_restore_tokens=near_restore_floor,
+                    floor_on_ssd=near_floor_on_ssd,
+                    allow_block_prefix=allow_block_prefix,
+                    abort_check=abort_check,
+                    chunk_callback=prefill_callback,
+                    chunk_started_s=prefill_started_s,
+                    match_ids=bank_key_ids,
+                    checkpoint_image_spans=checkpoint_image_spans,
+                    vision_splice=vision_splice,
+                    session_id=session_id,
+                    cache_factory=restore_cache_factory,
+                    stable_prefix_len=stable_prefix_len,
+                    reread=_reread,
+                    require_mtp_history=require_mtp_history,
                 )
+                if near_prompt_state is not None:
+                    return _emit_prefill_complete(near_prompt_state)
+
+            restore_started = time.perf_counter()
+            if _exact_sel.best_exact_on_ssd and _bank_supports_direct_cold_restore(session_bank):
+                # Winning complete SSD prefix: route through validated FULL restore
+                # BEFORE consuming any shorter RAM lease. Rejects invalid/partial
+                # payloads cleanly.
+                restored = restore_exact_cold_prefix(
+                    rt,
+                    bank_match_ids,
+                    session_bank=session_bank,
+                    session_id=session_id,
+                    hidden_variant=base_hidden_variant,
+                    template_hash=template_hash,
+                    mtp_history_policy=mtp_history_policy,
+                    draft_head_identity=draft_head_identity,
+                    policy_fingerprint=policy_fingerprint,
+                    cache_factory=restore_cache_factory,
+                    require_mtp_history=require_mtp_history,
+                    require_block_draft_ring=False,
+                    min_prefix_len=exact_prefix_len,
+                    vision_splice=vision_splice,
+                    inside_image=_rp_inside_image,
+                )
+                if restored is None and exact_prefix_len < len(prompt_ids):
+                    # Winning SSD exact payload was invalid/rejected: re-probe RAM
+                    # near-prefix above the shorter RAM exact floor BEFORE consuming
+                    # that shorter RAM lease!
+                    fallback_near_state = _restore_near_prefix_prompt_state(
+                        rt,
+                        prompt_tuple,
+                        base_hidden_variant=base_hidden_variant,
+                        mtp_hidden_variant=mtp_hidden_variant,
+                        mtp_history_policy=mtp_history_policy,
+                        mtp_history_window_tokens=mtp_history_window_tokens,
+                        mtp_position_mode=mtp_position_mode,
+                        session_bank=session_bank,
+                        template_hash=template_hash,
+                        draft_head_identity=draft_head_identity,
+                        policy_fingerprint=policy_fingerprint,
+                        min_restore_tokens=exact_prefix_len,
+                        floor_on_ssd=False,
+                        allow_block_prefix=allow_block_prefix,
+                        abort_check=abort_check,
+                        chunk_callback=prefill_callback,
+                        chunk_started_s=prefill_started_s,
+                        match_ids=bank_key_ids,
+                        checkpoint_image_spans=checkpoint_image_spans,
+                        vision_splice=vision_splice,
+                        session_id=session_id,
+                        cache_factory=restore_cache_factory,
+                        stable_prefix_len=stable_prefix_len,
+                        reread=_reread,
+                        require_mtp_history=require_mtp_history,
+                    )
+                    if fallback_near_state is not None:
+                        return _emit_prefill_complete(fallback_near_state)
+            if restored is None:
+                _exact_restore_kwargs: dict[str, Any] = {}
+                if require_mtp_history is not None and _accepts_keyword(
+                    session_bank.restore, "require_mtp_history"
+                ):
+                    _exact_restore_kwargs["require_mtp_history"] = bool(require_mtp_history)
+                restored = session_bank.restore(
+                    rt,
+                    bank_match_ids,
+                    mode=effective_restore_mode,
+                    session_id=session_id,
+                    hidden_variant=base_hidden_variant,
+                    template_hash=template_hash,
+                    mtp_history_policy=mtp_history_policy,
+                    draft_head_identity=draft_head_identity,
+                    policy_fingerprint=policy_fingerprint,
+                    cache_factory=restore_cache_factory,
+                    **_exact_restore_kwargs,
+                )
+            restore_elapsed_s = time.perf_counter() - restore_started
+            if (
+                restored is not None
+                and restored.mtp_history_cache is None
+                and committed_history_required
+            ):
+                # The entry matched but holds no draft history to resume from, so
+                # this turn prefills cold: report that, not the server's default
+                # new_session (2.12.2 hid #591 behind that label).
+                session_bank.last_miss_reason = "no_snapshot_coverage"
+                if isinstance(getattr(session_bank, "last_prefix_diagnostic", None), dict):
+                    session_bank.last_prefix_diagnostic["miss_reason"] = (
+                        "missing_committed_mtp_history"
+                    )
         if restored is not None and (
             not committed_history_required
             or restored.mtp_history_cache is not None
@@ -10632,7 +11788,7 @@ def restore_or_prefill_prompt_state(
                     source=restored.entry,
                     boundaries=inherited_boundaries,
                 )
-                if suffix
+                if (suffix and session_bank is not None and _live_handover_restored is None)
                 else None
             )
             try:
@@ -10870,33 +12026,34 @@ def restore_or_prefill_prompt_state(
                 lease_point=lease_back.anchor if lease_back is not None else None,
             ))
 
-        near_prompt_state = _restore_near_prefix_prompt_state(
-            rt,
-            prompt_ids,
-            base_hidden_variant=base_hidden_variant,
-            mtp_hidden_variant=mtp_hidden_variant,
-            mtp_history_policy=mtp_history_policy,
-            mtp_history_window_tokens=mtp_history_window_tokens,
-            mtp_position_mode=mtp_position_mode,
-            session_bank=session_bank,
-            template_hash=template_hash,
-            draft_head_identity=draft_head_identity,
-            policy_fingerprint=policy_fingerprint,
-            min_restore_tokens=0,
-            abort_check=abort_check,
-            chunk_callback=prefill_callback,
-            chunk_started_s=prefill_started_s,
-            cache_factory=restore_cache_factory,
-            stable_prefix_len=stable_prefix_len,
-            match_ids=bank_key_ids,
-            checkpoint_image_spans=checkpoint_image_spans,
-            vision_splice=vision_splice,
-            session_id=session_id,
-            reread=_reread,
-            require_mtp_history=require_mtp_history,
-        )
-        if near_prompt_state is not None:
-            return _emit_prefill_complete(near_prompt_state)
+        if session_bank is not None:
+            near_prompt_state = _restore_near_prefix_prompt_state(
+                rt,
+                prompt_ids,
+                base_hidden_variant=base_hidden_variant,
+                mtp_hidden_variant=mtp_hidden_variant,
+                mtp_history_policy=mtp_history_policy,
+                mtp_history_window_tokens=mtp_history_window_tokens,
+                mtp_position_mode=mtp_position_mode,
+                session_bank=session_bank,
+                template_hash=template_hash,
+                draft_head_identity=draft_head_identity,
+                policy_fingerprint=policy_fingerprint,
+                min_restore_tokens=0,
+                abort_check=abort_check,
+                chunk_callback=prefill_callback,
+                chunk_started_s=prefill_started_s,
+                cache_factory=restore_cache_factory,
+                stable_prefix_len=stable_prefix_len,
+                match_ids=bank_key_ids,
+                checkpoint_image_spans=checkpoint_image_spans,
+                vision_splice=vision_splice,
+                session_id=session_id,
+                reread=_reread,
+                require_mtp_history=require_mtp_history,
+            )
+            if near_prompt_state is not None:
+                return _emit_prefill_complete(near_prompt_state)
 
     if prefill_callback is not None:
         # Nothing restorable: say why before the full read starts.
@@ -14905,14 +16062,11 @@ def _restore_block_draft_near_prefix(
             )
             entry_floor = floor - 1 if (floor_on_ssd and not entry_is_ssd) else floor
             entry_len = int(getattr(entry, "prefix_len", 0) or 0)
-            # A retry can end at the prompt boundary inside a longer answer.
-            # A missing seed or missing draft context still needs a suffix.
             if (
                 matched <= entry_floor
                 or matched < 2
                 or matched > entry_len
                 or matched > len(prompt_ids)
-                or (matched == entry_len and matched < len(prompt_ids))
             ):
                 continue
             if not _entry_matches_restore_lookup(
@@ -14926,8 +16080,64 @@ def _restore_block_draft_near_prefix(
                 session_bank=session_bank,
             ):
                 continue
+            # A complete stored prefix shorter than the new prompt (e.g. 314.9K
+            # / 229K SSD entries) MUST NOT be downgraded to partial decode (which
+            # omits full recurrent state at entry_len) and MUST NOT be skipped
+            # blindly when it beats entry_floor! Route complete SSD prefixes
+            # through validated FULL restore first; fall through to partial
+            # checkpoint restore ONLY at a real interior checkpoint.
+            _require_strict_interior = False
+            if matched == entry_len and matched < len(prompt_ids):
+                if entry_is_ssd:
+                    full_cold = restore_exact_cold_prefix(
+                        rt,
+                        match_tuple,
+                        session_bank=session_bank,
+                        session_id=session_id,
+                        hidden_variant=base_hidden_variant,
+                        template_hash=template_hash,
+                        mtp_history_policy=pol,
+                        draft_head_identity=draft_head_identity,
+                        policy_fingerprint=policy_fingerprint,
+                        cache_factory=cache_factory,
+                        require_mtp_history=False,
+                        require_block_draft_ring=True,
+                        min_prefix_len=entry_floor,
+                        vision_splice=vision_splice,
+                        inside_image=inside_image,
+                    )
+                    if full_cold is not None:
+                        full_entry = getattr(full_cold, "entry", None)
+                        full_len = int(getattr(full_entry, "prefix_len", 0) or 0)
+                        if full_len > entry_floor and full_len < len(prompt_ids):
+                            if entry_out is not None:
+                                entry_out["entry"] = full_entry
+                            full_mode = str(
+                                getattr(full_cold, "restore_mode", "ssd_clone")
+                                or "ssd_clone"
+                            )
+                            return (
+                                full_cold.cache,
+                                full_len,
+                                full_mode,
+                                True,
+                                time.perf_counter() - started,
+                            )
+                    # Full SSD restore unavailable/rejected: allow partial restore
+                    # ONLY if a real interior recurrent checkpoint exists strictly
+                    # below entry_len and still beats entry_floor.
+                    if not bool(getattr(entry, "has_recurrent", False)):
+                        continue
+                    _snap_len = getattr(entry, "cache_snapshot_prefix_len", None)
+                    if _snap_len is not None and int(_snap_len) <= entry_floor:
+                        continue
+                    _require_strict_interior = True
+                else:
+                    # Complete RAM prefixes are served by exact restore (which
+                    # preserves one-copy lease accounting); skip in near lane.
+                    continue
             has_recurrent = bool(getattr(entry, "has_recurrent", False))
-            restore_target = matched
+            restore_target = min(matched, entry_len - 1) if _require_strict_interior else matched
             retry_ring = None
             if has_recurrent:
                 if matched == len(prompt_ids):
@@ -15284,6 +16494,7 @@ def _maybe_generate_block_draft(
     speculation_mode: str | None = None,
     bypass_out: dict[str, str] | None = None,
     warmup: bool = False,
+    live_handover: LiveStateHandover | None = None,
 ) -> GenerationOutput | None:
     """Dispatch to the clean-room block drafter serving lane when opted in."""
 
@@ -15438,7 +16649,7 @@ def _maybe_generate_block_draft(
     )
 
     bank_key_ids: list[int] | None = list(prompt_ids)
-    if vision_splice is not None and session_bank is not None:
+    if vision_splice is not None and (session_bank is not None or live_handover is not None):
         from .vision.splice import inside_image, vision_bank_key_ids
 
         bank_key_ids = vision_bank_key_ids(prompt_ids, vision_splice)
@@ -15483,13 +16694,40 @@ def _maybe_generate_block_draft(
     ssd_cache_hit = False
     ssd_cached_tokens = 0
     ssd_restore_s = 0.0
+    handover_inherited_bounds: list[Any] = []
     base_hidden_variant = (
         _resolve_runtime_base_hidden_variant(rt, None)
         if session_bank is not None
         else None
     )
 
-    if session_bank is not None and bank_key_ids is not None and len(prompt_ids) > 0:
+    if live_handover is not None and bank_key_ids is not None and len(prompt_ids) > 0:
+        if _validate_live_handover_for_prompt(
+            live_handover,
+            prompt_ids,
+            bank_key_ids,
+            vision_splice=vision_splice,
+            inside_image=inside_image,
+            require_block_draft_ring=True,
+            drafter_rt=drafter_rt,
+        ):
+            restored_cache = live_handover.trunk_cache
+            restored_length = int(live_handover.physical_offset)
+            restored_logits = live_handover.logits
+            restored_ring = live_handover.block_draft_ring
+            cache_source = f"live_handover_{live_handover.handover_mode}"
+            handover_inherited_bounds = [
+                r
+                for r in (live_handover.prompt_gdn_boundaries or ())
+                if r and 0 < int(r[0]) <= restored_length
+            ]
+
+    if (
+        restored_cache is None
+        and session_bank is not None
+        and bank_key_ids is not None
+        and len(prompt_ids) > 0
+    ):
         restore_started = time.perf_counter()
         bank_match_ids = as_token_tuple(bank_key_ids)
         restore_cache_factory = _session_restore_cache_factory(rt)
@@ -15559,68 +16797,34 @@ def _maybe_generate_block_draft(
                 ssd_cached_tokens = 0
                 ssd_restore_s = 0.0
 
-        # Probe usable RAM near-prefix checkpoints BEFORE cold SSD exact restore
-        # can retire a longer live RAM lease via _release_stale_session_leases
-        # (mirrors restore_or_prefill_prompt_state's floor_on_ssd ordering).
+        # Compare usable RAM exact vs complete SSD exact BEFORE consuming any
+        # RAM lease: always probe cold_exact_prefix_len whenever RAM exact is
+        # shorter than the prompt (not only when ram_exact_len == 0!) so a
+        # winning complete SSD prefix (e.g. 314.9K / 229K) routes through
+        # validated FULL restore rather than returning a shorter RAM hit or
+        # partial decode that drops full recurrent state.
         pre_near_tried = False
         pre_near_floor = 0
-        if isinstance(session_bank, _SessionBankClass):
-            ram_exact_len = 0
-            for pol in policies_to_try:
-                try:
-                    _ram_plan = session_bank.restore_plan(
-                        bank_match_ids,
-                        model_path=str(getattr(rt, "model_path", "")),
-                        mtp_enabled=bool(getattr(rt, "mtp_enabled", True)),
-                        hidden_variant=base_hidden_variant,
-                        template_hash=session_template_hash,
-                        mtp_history_policy=pol,
-                        draft_head_identity=session_draft_head_identity,
-                        policy_fingerprint=session_policy_fingerprint,
-                        near_prefix=False,
-                        require_mtp_history=False,
-                        require_block_draft_ring=True,
-                        runtime=rt,
-                    )
-                    ram_exact_len = max(
-                        ram_exact_len, int(_ram_plan.get("reuse_tokens") or 0)
-                    )
-                except Exception:
-                    pass
-            cold_exact_len = 0
-            if ram_exact_len == 0:
-                _cold_probe = getattr(session_bank, "cold_exact_prefix_len", None)
-                if callable(_cold_probe):
-                    for pol in policies_to_try:
-                        try:
-                            _cand_cold = int(
-                                _cold_probe(
-                                    bank_match_ids,
-                                    model_path=str(getattr(rt, "model_path", "")),
-                                    mtp_enabled=bool(getattr(rt, "mtp_enabled", True)),
-                                    hidden_variant=base_hidden_variant,
-                                    template_hash=session_template_hash,
-                                    mtp_history_policy=pol,
-                                    draft_head_identity=session_draft_head_identity,
-                                    policy_fingerprint=session_policy_fingerprint,
-                                    require_mtp_history=False,
-                                )
-                                or 0
-                            )
-                            if (
-                                _cand_cold > 0
-                                and (
-                                    vision_splice is None
-                                    or inside_image is None
-                                    or not inside_image(bank_key_ids, _cand_cold)
-                                )
-                            ):
-                                cold_exact_len = max(cold_exact_len, _cand_cold)
-                        except Exception:
-                            pass
+        _bd_exact_sel = select_exact_prefix_source(
+            rt,
+            bank_match_ids,
+            session_bank=session_bank,
+            base_hidden_variant=base_hidden_variant,
+            template_hash=session_template_hash,
+            policies_to_try=policies_to_try,
+            draft_head_identity=session_draft_head_identity,
+            policy_fingerprint=session_policy_fingerprint,
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+            vision_splice=vision_splice,
+            inside_image=inside_image,
+        )
+        ram_exact_len = _bd_exact_sel.ram_exact_len
+        cold_exact_len = _bd_exact_sel.cold_exact_len
+        if isinstance(session_bank, _SessionBankClass) or cold_exact_len > ram_exact_len:
             if ram_exact_len < len(prompt_ids):
                 pre_near_tried = True
-                pre_near_floor = ram_exact_len if ram_exact_len > 0 else cold_exact_len
+                pre_near_floor = _bd_exact_sel.best_exact_len
                 _pre_near_entry_out: dict[str, Any] = {}
                 _pre_near_hit = _restore_block_draft_near_prefix(
                     rt,
@@ -15634,7 +16838,7 @@ def _maybe_generate_block_draft(
                     draft_head_identity=session_draft_head_identity,
                     policy_fingerprint=session_policy_fingerprint,
                     min_restore_tokens=pre_near_floor,
-                    floor_on_ssd=(ram_exact_len == 0 and cold_exact_len > 0),
+                    floor_on_ssd=_bd_exact_sel.best_exact_on_ssd,
                     vision_splice=vision_splice,
                     inside_image=inside_image,
                     cache_factory=restore_cache_factory,
@@ -15647,17 +16851,18 @@ def _maybe_generate_block_draft(
 
         if restored_cache is None:
             restored = None
-            _bd_exact_restore_kwargs: dict[str, Any] = {}
-            if _accepts_keyword(session_bank.restore, "require_mtp_history"):
-                _bd_exact_restore_kwargs["require_mtp_history"] = False
-            if _accepts_keyword(session_bank.restore, "require_block_draft_ring"):
-                _bd_exact_restore_kwargs["require_block_draft_ring"] = True
-            for pol in policies_to_try:
-                try:
-                    cand = session_bank.restore(
+            if _bd_exact_sel.best_exact_on_ssd and _bank_supports_direct_cold_restore(session_bank):
+                _cold_policies = (
+                    [_bd_exact_sel.best_cold_policy]
+                    + [p for p in policies_to_try if p != _bd_exact_sel.best_cold_policy]
+                    if _bd_exact_sel.best_cold_policy is not None
+                    else list(policies_to_try)
+                )
+                for pol in _cold_policies:
+                    cand = restore_exact_cold_prefix(
                         rt,
                         bank_match_ids,
-                        mode=session_restore_mode,
+                        session_bank=session_bank,
                         session_id=session_id,
                         hidden_variant=base_hidden_variant,
                         template_hash=session_template_hash,
@@ -15665,14 +16870,70 @@ def _maybe_generate_block_draft(
                         draft_head_identity=session_draft_head_identity,
                         policy_fingerprint=session_policy_fingerprint,
                         cache_factory=restore_cache_factory,
-                        **_bd_exact_restore_kwargs,
+                        require_mtp_history=False,
+                        require_block_draft_ring=True,
+                        min_prefix_len=ram_exact_len,
+                        vision_splice=vision_splice,
+                        inside_image=inside_image,
                     )
-                except Exception:
-                    cand = None
-                if cand is not None and getattr(cand, "cache", None) is not None:
-                    restored = cand
-                    break
-            cache_restore_time_s = time.perf_counter() - restore_started
+                    if cand is not None and getattr(cand, "cache", None) is not None:
+                        restored = cand
+                        break
+                if restored is None and ram_exact_len < len(prompt_ids):
+                    # Winning complete SSD prefix was invalid/partial/rejected:
+                    # re-probe near-prefix above the shorter RAM exact floor
+                    # BEFORE consuming that shorter RAM lease!
+                    _fb_near_out: dict[str, Any] = {}
+                    _fb_near_hit = _restore_block_draft_near_prefix(
+                        rt,
+                        prompt_ids,
+                        bank_key_ids,
+                        session_bank=session_bank,
+                        session_id=session_id,
+                        base_hidden_variant=base_hidden_variant,
+                        template_hash=session_template_hash,
+                        policies_to_try=policies_to_try,
+                        draft_head_identity=session_draft_head_identity,
+                        policy_fingerprint=session_policy_fingerprint,
+                        min_restore_tokens=ram_exact_len,
+                        floor_on_ssd=False,
+                        vision_splice=vision_splice,
+                        inside_image=inside_image,
+                        cache_factory=restore_cache_factory,
+                        abort_check=abort_check,
+                        entry_out=_fb_near_out,
+                        retry_drafter=retry_drafter,
+                    )
+                    if _fb_near_hit is not None:
+                        _apply_bd_near_hit(_fb_near_hit, _fb_near_out)
+            if restored is None and restored_cache is None:
+                _bd_exact_restore_kwargs: dict[str, Any] = {}
+                if _accepts_keyword(session_bank.restore, "require_mtp_history"):
+                    _bd_exact_restore_kwargs["require_mtp_history"] = False
+                if _accepts_keyword(session_bank.restore, "require_block_draft_ring"):
+                    _bd_exact_restore_kwargs["require_block_draft_ring"] = True
+                for pol in policies_to_try:
+                    try:
+                        cand = session_bank.restore(
+                            rt,
+                            bank_match_ids,
+                            mode=session_restore_mode,
+                            session_id=session_id,
+                            hidden_variant=base_hidden_variant,
+                            template_hash=session_template_hash,
+                            mtp_history_policy=pol,
+                            draft_head_identity=session_draft_head_identity,
+                            policy_fingerprint=session_policy_fingerprint,
+                            cache_factory=restore_cache_factory,
+                            **_bd_exact_restore_kwargs,
+                        )
+                    except Exception:
+                        cand = None
+                    if cand is not None and getattr(cand, "cache", None) is not None:
+                        restored = cand
+                        break
+            if restored_cache is None:
+                cache_restore_time_s = time.perf_counter() - restore_started
             if restored is not None:
                 cand_len = int(getattr(getattr(restored, "entry", None), "prefix_len", 0) or 0)
                 cand_logits = getattr(restored, "logits", None)
@@ -15715,7 +16976,11 @@ def _maybe_generate_block_draft(
                         getattr(restored, "restore_mode", session_restore_mode)
                         or session_restore_mode
                     )
-                    if "ssd" in cache_source:
+                    if (
+                        "ssd" in cache_source
+                        or "ssd" in str(getattr(restored, "cache_source", "") or "")
+                        or bool(getattr(restored, "ssd_cache_hit", False))
+                    ):
                         ssd_cache_hit = True
                         ssd_cached_tokens = cand_len
                         ssd_restore_s = cache_restore_time_s
@@ -15826,7 +17091,7 @@ def _maybe_generate_block_draft(
         except Exception:
             lease_back = None
 
-    prompt_gdn_boundaries: list[Any] = []
+    prompt_gdn_boundaries: list[Any] = list(handover_inherited_bounds)
     # Resolve prompt-storage eligibility ONCE (honoring per-request
     # store_prefix_snapshot, MTPLX_SESSION_STORE_ON_PREFILL, and the min_suffix
     # floor for non-lease prompt snapshots). When a warm restore consumed a
@@ -15880,7 +17145,7 @@ def _maybe_generate_block_draft(
         _bd_image_spans = tuple(image_key_runs(bank_key_ids))
     if _bd_capture and (vision_splice is None or _bd_image_spans):
         prompt_gdn_boundaries = _checkpoint_sink(
-            [],
+            list(handover_inherited_bounds),
             session_bank=session_bank,
             prompt_len=len(prompt_ids),
             restore_point=restored_length if restored_length > 0 else None,
@@ -16236,6 +17501,34 @@ def _maybe_generate_block_draft(
         if demoted_final_cache is not None:
             from .qwen4_reply_fold import fold_cache_reply_boundary
 
+            _bd_full_content_ids = tuple(int(t) for t in bank_key_ids) + tuple(
+                int(t) for t in bd.tokens
+            )
+            _bd_off_ok, _bd_phys_off = _physical_trimmable_cache_offset(demoted_final_cache)
+            _bd_term_stop = final_state_sink.get("terminal_stop_token_id")
+            _bd_pre_stop_state: PreStopBoundaryState | None = None
+            _bd_pre_sink = final_state_sink.get("pre_stop")
+            if (
+                isinstance(_bd_pre_sink, Mapping)
+                and _bd_term_stop is not None
+                and bool(_bd_pre_sink.get("offsets_consistent", True))
+                and len(_bd_full_content_ids) >= 2
+                and int(_bd_pre_sink.get("length", -1)) == len(_bd_full_content_ids) - 1
+            ):
+                _pre_content = _bd_full_content_ids[:-1]
+                _pre_phys = _bd_pre_sink.get("physical_offset")
+                if _pre_phys is not None and int(_pre_phys) == len(_pre_content):
+                    _bd_pre_stop_state = PreStopBoundaryState(
+                        content_token_ids=_pre_content,
+                        physical_offset=int(_pre_phys),
+                        stop_token_id=int(_bd_term_stop),
+                        has_recurrent=bool(_bd_pre_sink.get("has_recurrent", False)),
+                        recurrent_snapshot=_bd_pre_sink.get("recurrent_snapshot"),
+                        logits=_bd_pre_sink.get("logits"),
+                        block_draft_ring=_bd_pre_sink.get("block_draft_ring"),
+                        ring_evicted_oldest=_bd_pre_sink.get("ring_evicted_oldest"),
+                        vision_pad_count=_count_content_image_pads(_pre_content),
+                    )
             final_state = GenerationFinalState(
                 final_trunk_cache=demoted_final_cache,
                 final_logits=final_state_sink["logits"],
@@ -16260,6 +17553,17 @@ def _maybe_generate_block_draft(
                     demoted_final_cache,
                     token_count=len(prompt_ids) + len(bd.tokens),
                 ),
+                captured_content_token_ids=_bd_full_content_ids,
+                captured_physical_offset=(
+                    int(_bd_phys_off)
+                    if _bd_off_ok and _bd_phys_off is not None
+                    else (len(_bd_full_content_ids) if _bd_off_ok else None)
+                ),
+                terminal_stop_token_id=(
+                    int(_bd_term_stop) if _bd_term_stop is not None else None
+                ),
+                pre_stop_state=_bd_pre_stop_state,
+                vision_pad_count=_count_content_image_pads(_bd_full_content_ids),
             )
             final_ring = final_state_sink.get("ring")
             if final_ring is not None and bank_key_ids is not None:
@@ -16658,6 +17962,7 @@ def generate_ar(
     vision_splice: Any | None = None,
     compute_mode: Any = None,
     speculation_mode: str | None = None,
+    live_handover: LiveStateHandover | None = None,
 ) -> GenerationOutput:
     from .engine.contracts import ComputeMode as _V3ComputeMode
 
@@ -16752,6 +18057,7 @@ def generate_ar(
         speculation_mode=_resolved_speculation_mode,
         bypass_out=_ar_block_draft_bypass,
         warmup=bool((trace_metadata or {}).get("warmup")),
+        live_handover=live_handover,
     )
     if _block_draft_ar_out is not None:
         _attach_dispatch_totals_to_output(_block_draft_ar_out, _ar_dispatch_before)
@@ -16806,6 +18112,7 @@ def generate_ar(
             capture_hidden=ar_return_hidden,
             store_prefix_snapshot=store_prefix_snapshot,
             vision_splice=vision_splice,
+            live_handover=live_handover,
         )
     if _smode_session is not None:
         _smode_session.maybe_convert_cache_to_tiered_rot_kv(prompt_state.trunk_cache)
@@ -17170,6 +18477,21 @@ def generate_ar(
         # forwarding it, so the cache is one token short of the committed
         # sequence and must be extended here.
         try:
+            _ar_prompt_content, _ = _content_keyed_token_ids(prompt_ids, vision_splice)
+            _ar_term_stop = (
+                int(tokens[-1]) if _is_stop(int(tokens[-1]), stop_token_ids) else None
+            )
+            _ar_pre_stop_state = (
+                _capture_pre_stop_boundary_from_cache(
+                    cache,
+                    content_prompt_ids=_ar_prompt_content,
+                    generated_tokens=tokens,
+                    stop_token_id=_ar_term_stop,
+                    logits=logits,
+                )
+                if _ar_term_stop is not None
+                else None
+            )
             with (
                 attention_phase("ar_decode"),
                 _vision_rope_scope_for(vision_splice),
@@ -17188,6 +18510,12 @@ def generate_ar(
             _eval(tail_logits)
             demoted_ar_cache = _demote_tiered_rot_kv_cache_for_bank(cache)
             if demoted_ar_cache is not None:
+                _ar_full_content = (
+                    tuple(_ar_prompt_content) + tuple(int(t) for t in tokens)
+                    if _ar_prompt_content is not None
+                    else None
+                )
+                _ar_off_ok, _ar_phys_off = _physical_trimmable_cache_offset(demoted_ar_cache)
                 final_state = GenerationFinalState(
                     final_trunk_cache=demoted_ar_cache,
                     final_logits=tail_logits[:, -1, :],
@@ -17199,6 +18527,23 @@ def generate_ar(
                     mtp_history_policy=prompt_state.mtp_history_policy,
                     prompt_boundary_logits=prompt_state.logits,
                     prompt_gdn_boundaries=tuple(prompt_state.gdn_boundaries or ()),
+                    captured_content_token_ids=_ar_full_content,
+                    captured_physical_offset=(
+                        int(_ar_phys_off)
+                        if _ar_off_ok and _ar_phys_off is not None
+                        else (
+                            len(_ar_full_content)
+                            if _ar_off_ok and _ar_full_content is not None
+                            else None
+                        )
+                    ),
+                    terminal_stop_token_id=_ar_term_stop,
+                    pre_stop_state=_ar_pre_stop_state,
+                    vision_pad_count=(
+                        _count_content_image_pads(_ar_full_content)
+                        if _ar_full_content is not None
+                        else 0
+                    ),
                 )
             else:
                 final_state = None
@@ -18252,6 +19597,7 @@ def generate_mtpk(
     store_prefix_snapshot: bool | None = None,
     compute_mode: Any = None,
     speculation_mode: str | None = None,
+    live_handover: LiveStateHandover | None = None,
 ) -> GenerationOutput:
     """Generate with a fixed native-MTP depth.
 
@@ -18299,6 +19645,7 @@ def generate_mtpk(
             vision_splice=vision_splice,
             compute_mode=compute_mode,
             speculation_mode="off",
+            live_handover=live_handover,
         )
     if getattr(rt, "backend_id", None) == "gemma4_assistant":
         def _dispatch_gemma4_assistant(*args: Any, vision_splice: Any | None = None, **kwargs: Any) -> GenerationOutput:
@@ -18429,6 +19776,7 @@ def generate_mtpk(
         speculation_mode=_resolved_speculation_mode,
         bypass_out=_mtp_block_draft_bypass,
         warmup=bool((trace_metadata or {}).get("warmup")),
+        live_handover=live_handover,
     )
     if _block_draft_mtp_out is not None:
         _attach_dispatch_totals_to_output(_block_draft_mtp_out, _mtp_dispatch_before)
@@ -18925,6 +20273,7 @@ def generate_mtpk(
             abort_check=abort_check,
             stable_prefix_len=_stable_prefix_len,
             store_prefix_snapshot=store_prefix_snapshot,
+            live_handover=live_handover,
         )
     if _smode_session is not None:
         _smode_stack = _ACTIVE_SMODE_STACK.get()
@@ -27534,6 +28883,15 @@ def generate_mtpk(
     # its own capture_final_state tail — F31).
     elapsed = time.perf_counter() - started_all
     final_state: GenerationFinalState | None = None
+    _mtp_prompt_content: tuple[int, ...] | None = None
+    _mtp_term_stop: int | None = (
+        int(tokens[-1])
+        if (tokens and _is_stop(int(tokens[-1]), stop_token_ids))
+        else None
+    )
+    _mtp_pre_stop_state: PreStopBoundaryState | None = None
+    if capture_final_state and tokens:
+        _mtp_prompt_content, _ = _content_keyed_token_ids(prompt_ids, vision_splice)
     if (
         capture_final_state
         and pending_primary is not None
@@ -27557,6 +28915,20 @@ def generate_mtpk(
     ):
         try:
             pending_token = int(pending_primary)
+            if _mtp_term_stop is not None and pending_token == _mtp_term_stop:
+                if mtp_history_cache is not None and _pending_mtp_advance is not None:
+                    commit_time += flush_pending_mtp_advance(
+                        mtp_history_cache, after_decode=True
+                    )
+                _mtp_pre_stop_state = _capture_pre_stop_boundary_from_cache(
+                    cache,
+                    content_prompt_ids=_mtp_prompt_content,
+                    generated_tokens=tokens,
+                    stop_token_id=_mtp_term_stop,
+                    logits=logits,
+                    hidden=hidden,
+                    committed_mtp_cache=mtp_history_cache,
+                )
             if compiled_verify_bank is not None:
                 # A fully accepted window can consume the last granted row.
                 # Reserve the bonus before either final cache is advanced;
@@ -27799,6 +29171,12 @@ def generate_mtpk(
                 if (pending_primary is None and repetition_result is None)
                 else None
             )
+            _mtp_full_content = (
+                tuple(_mtp_prompt_content) + tuple(int(t) for t in tokens)
+                if _mtp_prompt_content is not None
+                else None
+            )
+            _mtp_off_ok, _mtp_phys_off = _physical_trimmable_cache_offset(demoted_mtp_cache)
             final_state = GenerationFinalState(
                 final_trunk_cache=demoted_mtp_cache,
                 final_logits=logits,
@@ -27815,6 +29193,23 @@ def generate_mtpk(
                 mtp_history_position_base=int(mtp_history_position_base),
                 prompt_gdn_boundaries=tuple(prompt_state.gdn_boundaries or ()),
                 reply_fold_snapshot=_reply_fold_snap,
+                captured_content_token_ids=_mtp_full_content,
+                captured_physical_offset=(
+                    int(_mtp_phys_off)
+                    if _mtp_off_ok and _mtp_phys_off is not None
+                    else (
+                        len(_mtp_full_content)
+                        if _mtp_off_ok and _mtp_full_content is not None
+                        else None
+                    )
+                ),
+                terminal_stop_token_id=_mtp_term_stop,
+                pre_stop_state=_mtp_pre_stop_state,
+                vision_pad_count=(
+                    _count_content_image_pads(_mtp_full_content)
+                    if _mtp_full_content is not None
+                    else 0
+                ),
             )
         else:
             final_state = None
