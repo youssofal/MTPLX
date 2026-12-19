@@ -10935,6 +10935,7 @@ class NGramTable(nn.Module):
         requested_lease_bytes: Optional[int] = None,
         min_lease_bytes: int = 0,
         verify_revision_on_gather: bool = False,
+        ple_pin_decision: Optional[Any] = None,
     ):
         self.pop("weight", None)
         if isinstance(path, (list, tuple)):
@@ -10971,6 +10972,7 @@ class NGramTable(nn.Module):
                 requested_lease_bytes=requested_lease_bytes,
                 min_lease_bytes=min_lease_bytes,
                 verify_revision_on_gather=verify_revision_on_gather,
+                ple_pin_decision=ple_pin_decision,
             )
             return
 
@@ -10993,6 +10995,7 @@ class NGramTable(nn.Module):
             requested_lease_bytes=requested_lease_bytes,
             min_lease_bytes=min_lease_bytes,
             verify_revision_on_gather=verify_revision_on_gather,
+            ple_pin_decision=ple_pin_decision,
         )
 
     def verify_sidecar_revisions(self, *, check_header_digest: bool = False) -> None:
@@ -11046,6 +11049,7 @@ class _SidecarGather:
         requested_lease_bytes: Optional[int] = None,
         min_lease_bytes: int = 0,
         verify_revision_on_gather: bool = False,
+        ple_pin_decision: Optional[Any] = None,
     ):
         import numpy as np
         from collections import OrderedDict
@@ -11073,9 +11077,38 @@ class _SidecarGather:
         self._native_ssd = None
         self.native_gathers = 0
         self._fd = None
+        self.ple_pin_decision = ple_pin_decision
+        self.pin_metadata: Optional[bool] = None
+        self._ple_prewarm_cap_bytes: Optional[int] = None
         orig_path = path
 
         multi_shard = shard_specs is not None and len(shard_specs) > 1
+        decision_layout: Optional[str] = None
+        decision_interleaved_path: Optional[Path] = None
+        if ple_pin_decision is not None:
+            raw_layout = getattr(ple_pin_decision, "layout", "planar")
+            decision_layout = str(raw_layout).strip().lower()
+            if decision_layout not in ("planar", "interleaved"):
+                raise ValueError(
+                    f"Unsupported PlePinDecision.layout={raw_layout!r}; "
+                    "expected 'planar' or 'interleaved'"
+                )
+            raw_interleaved = getattr(ple_pin_decision, "interleaved_path", None)
+            if raw_interleaved is not None:
+                decision_interleaved_path = Path(raw_interleaved).expanduser()
+            if (
+                not multi_shard
+                and decision_layout == "interleaved"
+                and decision_interleaved_path is None
+            ):
+                raise ValueError(
+                    "PlePinDecision with layout='interleaved' requires interleaved_path"
+                )
+            raw_cap = getattr(ple_pin_decision, "prewarm_cap_bytes", None)
+            if raw_cap is not None:
+                cap_i = int(raw_cap)
+                if cap_i >= 0:
+                    self._ple_prewarm_cap_bytes = cap_i
         table_bytes = 0
         specs_for_size = shard_specs if shard_specs is not None else [{"entries": entries}]
         for sp in specs_for_size:
@@ -11101,44 +11134,46 @@ class _SidecarGather:
                 self._row_meta.append((0, int(info["shape"][1]) * itemsize))
             self.row_layout = "segmented_sharded"
         else:
-            self._fd = os.open(str(path), os.O_RDONLY)
-            for name, (info, data_start) in entries.items():
-                dtype = {"U32": np.uint32, "BF16": np.uint16, "F16": np.uint16}[info["dtype"]]
-                shape = tuple(info["shape"])
-                offset = data_start + info["data_offsets"][0]
-                mm = np.memmap(path, mode="r", dtype=dtype, offset=offset, shape=shape)
-                try:
-                    # Default (flag off): MADV_RANDOM -- row ids are
-                    # hash-scattered, so readahead around a mapping fault is
-                    # wasted IO.  Under MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY the
-                    # mapping faults are the ascending pre-touch and the
-                    # vectorised gather's residual misses instead, which readahead
-                    # helps, so `madvise_choice` flips it; MTPLX_QWEN4_NGRAM_MADVISE
-                    # overrides either way.  (pread(2) never consulted this advice
-                    # at all, so the pread pool's behaviour is unchanged.)
-                    mm._mmap.madvise(_advice_value)
-                except (AttributeError, OSError, ValueError):
-                    self.madvise_applied = "unavailable"
-                self._maps[name] = (mm, info["dtype"])
-                itemsize = 4 if info["dtype"] == "U32" else 2
-                self._row_meta.append((offset, int(shape[1]) * itemsize))
-            self.row_layout = "planar"
-            row_file = os.environ.get("MTPLX_NGRAM_ROW_FILE")
-            if row_file:
+            if decision_layout == "interleaved":
+                row_path = decision_interleaved_path
+            elif ple_pin_decision is None:
+                row_file = os.environ.get("MTPLX_NGRAM_ROW_FILE")
+                row_path = Path(row_file).expanduser() if row_file else None
+            else:
+                row_path = None
+
+            if row_path is not None:
                 from mtplx.ngram_row_layout import open_rows
 
-                row_path = Path(row_file).expanduser()
-                try:
-                    maps, record = open_rows(row_path, path, entries)
-                    row_fd = os.open(str(row_path), os.O_RDONLY)
-                except Exception:
-                    os.close(self._fd)
-                    raise
-                os.close(self._fd)
-                self._fd, self._maps, self._row_meta = row_fd, maps, [record]
+                maps, record = open_rows(row_path, path, entries)
+                self._fd = os.open(str(row_path), os.O_RDONLY)
+                self._maps, self._row_meta = maps, [record]
                 path = row_path
                 self.row_layout = "interleaved"
                 print(f"[qwen4_exp] ngram row layout: interleaved ({record[1]} bytes/row)", flush=True)
+            else:
+                self._fd = os.open(str(path), os.O_RDONLY)
+                for name, (info, data_start) in entries.items():
+                    dtype = {"U32": np.uint32, "BF16": np.uint16, "F16": np.uint16}[info["dtype"]]
+                    shape = tuple(info["shape"])
+                    offset = data_start + info["data_offsets"][0]
+                    mm = np.memmap(path, mode="r", dtype=dtype, offset=offset, shape=shape)
+                    try:
+                        # Default (flag off): MADV_RANDOM -- row ids are
+                        # hash-scattered, so readahead around a mapping fault is
+                        # wasted IO.  Under MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY the
+                        # mapping faults are the ascending pre-touch and the
+                        # vectorised gather's residual misses instead, which readahead
+                        # helps, so `madvise_choice` flips it; MTPLX_QWEN4_NGRAM_MADVISE
+                        # overrides either way.  (pread(2) never consulted this advice
+                        # at all, so the pread pool's behaviour is unchanged.)
+                        mm._mmap.madvise(_advice_value)
+                    except (AttributeError, OSError, ValueError):
+                        self.madvise_applied = "unavailable"
+                    self._maps[name] = (mm, info["dtype"])
+                    itemsize = 4 if info["dtype"] == "U32" else 2
+                    self._row_meta.append((offset, int(shape[1]) * itemsize))
+                self.row_layout = "planar"
 
         if multi_shard or (_v3_ple_segmented_enabled() and self.row_layout != "interleaved"):
             # Build SegmentedPLETable for (size + mtime_ns + inode + header_digest)
@@ -11226,9 +11261,12 @@ class _SidecarGather:
             from mtplx.ple_row_gather import native_ssd_enabled, open_native_ple_table
 
             if native_ssd_enabled():
-                from mtplx.runtime import pin_metadata_enabled as _runtime_pin_metadata_enabled
+                if ple_pin_decision is not None:
+                    pin_meta = bool(ple_pin_decision.pin_metadata)
+                else:
+                    from mtplx.runtime import pin_metadata_enabled as _runtime_pin_metadata_enabled
 
-                pin_meta = _runtime_pin_metadata_enabled()
+                    pin_meta = _runtime_pin_metadata_enabled()
                 try:
                     if self.row_layout == "interleaved":
                         from mtplx.ngram_row_layout import open_native_rows
@@ -11251,11 +11289,17 @@ class _SidecarGather:
                             pin_metadata=pin_meta,
                             madvise_value=_advice_value,
                         )
+                    self.pin_metadata = bool(pin_meta and self.bits != 0) if self._native_ssd is not None else False
                 except Exception as exc:
                     from mtplx.ple_row_gather import _record_native_decline
 
                     _record_native_decline("sidecar_open_error", repr(exc))
                     self._native_ssd = None
+                    self.pin_metadata = False
+            else:
+                self.pin_metadata = False
+        else:
+            self.pin_metadata = False
         self.prewarm_at_load = self._prewarm_table(path)
 
     def _init_flat_hot_cache(self, requested_rows: int) -> None:
@@ -11361,6 +11405,7 @@ class _SidecarGather:
         base = {
             "layer_idx": self.layer_idx,
             "row_layout": self.row_layout,
+            "pin_metadata": self.pin_metadata,
             "use_segmented_gather": self._use_segmented_gather,
             "native_gathers": self.native_gathers,
             "vectorized_gathers": self.vectorized_gathers,
@@ -11369,6 +11414,16 @@ class _SidecarGather:
             "hot_hits": self.hot_hits,
             "hot_misses": self.hot_misses,
         }
+        if self.ple_pin_decision is not None:
+            interleaved_p = getattr(self.ple_pin_decision, "interleaved_path", None)
+            base["ple_pin_decision"] = {
+                "pin_metadata": bool(self.ple_pin_decision.pin_metadata),
+                "reason": str(getattr(self.ple_pin_decision, "reason", "")),
+                "meta_bytes": int(getattr(self.ple_pin_decision, "meta_bytes", 0)),
+                "layout": str(getattr(self.ple_pin_decision, "layout", self.row_layout)),
+                "interleaved_path": None if interleaved_p is None else str(interleaved_p),
+                "prewarm_cap_bytes": self._ple_prewarm_cap_bytes,
+            }
         if self._native_ssd is not None:
             try:
                 base["native_ssd"] = self._native_ssd.stats()
@@ -11442,6 +11497,25 @@ class _SidecarGather:
         if self._fd is None:
             return {"mode": "segmented", "budget_bytes": 0, "bytes_read": 0}
 
+        def _publish(receipt: dict) -> dict:
+            # Two lines on the server's startup log: what was decided, and what it
+            # cost.  Guarded -- a closed stdout (app-launched daemon, redirected
+            # child) must not fail a load.
+            try:
+                print(format_prewarm_plan(receipt), flush=True)
+                print(format_prewarm_result(receipt), flush=True)
+            except (OSError, ValueError):
+                pass
+            return record_prewarm(
+                receipt,
+                enabled=bool(receipt.get("budget_bytes")),
+                source=str(receipt.get("source", "default")),
+            )
+
+        cap_bytes = self._ple_prewarm_cap_bytes
+        if cap_bytes is not None and cap_bytes >= 0:
+            return _publish(self._run_capped_prewarm(path, cap_bytes))
+
         receipt = run_prewarm(
             table_path=path,
             row_meta=tuple(self._row_meta),
@@ -11456,19 +11530,157 @@ class _SidecarGather:
             if self.row_layout == "planar"
             else (),
         )
-        # Two lines on the server's startup log: what was decided, and what it
-        # cost.  Guarded -- a closed stdout (app-launched daemon, redirected
-        # child) must not fail a load.
-        try:
-            print(format_prewarm_plan(receipt), flush=True)
-            print(format_prewarm_result(receipt), flush=True)
-        except (OSError, ValueError):
-            pass
-        return record_prewarm(
-            receipt,
-            enabled=bool(receipt.get("budget_bytes")),
-            source=str(receipt.get("source", "default")),
+        return _publish(receipt)
+
+    def _run_capped_prewarm(self, path: Path, cap_bytes: int) -> dict:
+        """Apply a non-negative ``PlePinDecision.prewarm_cap_bytes`` ceiling."""
+
+        from mtplx.ple_row_gather import (
+            ORDER_ENV,
+            PREWARM_CHUNK_BYTES,
+            free_memory_bytes,
+            hotness_path_for,
+            load_hotness_order,
+            plan_hot_runs,
+            plan_small_maps_first,
+            prewarm_mode_setting,
+            prewarm_prefix,
+            prewarm_reservation,
+            prewarm_skipped,
+            read_runs,
+            resolve_budget,
+            run_prewarm,
         )
+
+        cap_i = max(0, int(cap_bytes))
+        submit = None if self._pool is None else self._pool.submit
+        map_extents = (
+            tuple(
+                (int(offset), int(self._maps[name][0].nbytes))
+                for name, (offset, _row_bytes) in zip(self._maps, self._row_meta)
+            )
+            if self.row_layout == "planar"
+            else ()
+        )
+        try:
+            has_cap_param = "prewarm_cap_bytes" in inspect.signature(run_prewarm).parameters
+        except (TypeError, ValueError):
+            has_cap_param = False
+        if has_cap_param:
+            return run_prewarm(
+                table_path=path,
+                row_meta=tuple(self._row_meta),
+                fd=self._fd,
+                submit=submit,
+                map_extents=map_extents,
+                prewarm_cap_bytes=cap_i,
+            )
+
+        mode, source = prewarm_mode_setting()
+        try:
+            table_bytes = os.path.getsize(path)
+        except OSError as error:
+            capped = prewarm_skipped(repr(error))
+            capped.update(
+                {"mode": "unknown", "source": source, "prewarm_cap_bytes": cap_i}
+            )
+            return capped
+        if cap_i > 0 and cap_i >= table_bytes:
+            capped = run_prewarm(
+                table_path=path,
+                row_meta=tuple(self._row_meta),
+                fd=self._fd,
+                submit=submit,
+                map_extents=map_extents,
+            )
+            capped["prewarm_cap_bytes"] = cap_i
+            return capped
+
+        free_bytes, free_source = free_memory_bytes()
+        reserved_bytes, reserved_source = prewarm_reservation()
+        plan = resolve_budget(
+            mode,
+            table_bytes=table_bytes,
+            free_bytes=free_bytes,
+            reserved_bytes=reserved_bytes,
+        )
+        uncapped_budget = int(plan["budget_bytes"])
+        budget = min(uncapped_budget, cap_i)
+        plan.update(
+            {
+                "budget_bytes": budget,
+                "prewarm_cap_bytes": cap_i,
+                "source": source,
+                "free_source": free_source,
+                "reserved_source": reserved_source,
+                "path": str(path),
+                "file_bytes": table_bytes,
+            }
+        )
+        if budget <= 0:
+            if mode == "off":
+                reason = "disabled"
+            elif cap_i == 0:
+                reason = "ple_pin_decision_cap"
+            else:
+                reason = "no_headroom"
+            capped = prewarm_skipped(reason)
+            capped.update(plan)
+            capped["order"] = "none"
+            capped["warmed_bytes"] = 0
+            capped["bytes"] = 0
+            capped["runs"] = 0
+            return capped
+
+        order_override = os.environ.get(ORDER_ENV) or None
+        hotness = load_hotness_order(hotness_path_for(path, order_override))
+        started = time.perf_counter()
+        order = "prefix"
+        runs = 0
+        try:
+            if hotness is not None and self._fd is not None and self._row_meta:
+                plan_runs, rows_taken = plan_hot_runs(
+                    hotness, tuple(self._row_meta), budget
+                )
+                if plan_runs:
+                    order = "hotness"
+                    runs = len(plan_runs)
+                    warmed = read_runs(self._fd, plan_runs, submit=submit)
+                    plan["hot_rows"] = int(rows_taken)
+                else:
+                    warmed = prewarm_prefix(path, budget)
+            elif self._fd is not None and len(map_extents) > 1:
+                plan_runs, maps_complete = plan_small_maps_first(map_extents, budget)
+                order = "small_maps_first"
+                runs = len(plan_runs)
+                warmed = read_runs(self._fd, plan_runs, submit=submit)
+                plan["maps_complete"] = int(maps_complete)
+            else:
+                warmed = prewarm_prefix(path, budget)
+        except OSError as error:
+            capped = prewarm_skipped(repr(error))
+            capped.update(plan)
+            capped["order"] = order
+            capped["warmed_bytes"] = 0
+            capped["bytes"] = 0
+            capped["runs"] = runs
+            return capped
+        elapsed = time.perf_counter() - started
+        capped = dict(plan)
+        capped.update(
+            {
+                "bytes": int(warmed),
+                "warmed_bytes": int(warmed),
+                "complete": bool(warmed >= table_bytes),
+                "seconds": float(elapsed),
+                "chunk_bytes": PREWARM_CHUNK_BYTES,
+                "gib_per_s": (warmed / 1024**3) / elapsed if elapsed > 0 else None,
+                "skipped_reason": None,
+                "order": order,
+                "runs": runs,
+            }
+        )
+        return capped
 
     def clear_hot_cache(self) -> int:
         """Drop every RAM-held row between independent benchmark runs."""
@@ -15679,7 +15891,12 @@ class Model(nn.Module):
         lm = self.language_model
         return lm._head_logits(lm.mtp(widened, tok_emb, cache))
 
-    def post_weight_load(self, model_path) -> None:
+    def post_weight_load(
+        self,
+        model_path,
+        *,
+        ple_pin_decision: Optional[Any] = None,
+    ) -> None:
         """Attach SSD-resident n-gram sidecar(s) after weights load.
 
         Supports per-layer sharded sidecars
@@ -15760,7 +15977,11 @@ class Model(nn.Module):
                     flush=True,
                 )
                 continue
-            table.attach_sidecar(target, layer_idx=idx)
+            table.attach_sidecar(
+                target,
+                layer_idx=idx,
+                ple_pin_decision=ple_pin_decision,
+            )
             sidecar = table._sidecar
         if sidecar is not None:
             hot_mb = (sidecar._hot_cap_rows * sidecar._hot_row_bytes) // 2**20
@@ -15771,10 +15992,18 @@ class Model(nn.Module):
                     f", segmented shards={rc['shards']} "
                     f"segs={sum(rc['segments'].values())}"
                 )
+            pin_info = ""
+            if sidecar.pin_metadata is not None:
+                pin_state = "on" if sidecar.pin_metadata else "off"
+                meta_bytes = getattr(sidecar.ple_pin_decision, "meta_bytes", None)
+                if meta_bytes is not None and int(meta_bytes) > 0:
+                    pin_info = f", pin_meta={pin_state} ({int(meta_bytes) / 2**30:.2f} GiB)"
+                else:
+                    pin_info = f", pin_meta={pin_state}"
             print(
                 "[qwen4_exp] ngram table: streamed from SSD (file-backed "
-                f"pages, hot cache {hot_mb}M, prefetch "
-                f"{'on' if sidecar._pool is not None else 'off'}{seg_info})",
+                f"pages, layout={sidecar.row_layout}{pin_info}, hot cache {hot_mb}M, "
+                f"prefetch {'on' if sidecar._pool is not None else 'off'}{seg_info})",
                 flush=True,
             )
 
