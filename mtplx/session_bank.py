@@ -626,7 +626,65 @@ GIB = 1024**3
 # persist recurrent boundaries — the next divergent turn then fail-closed to
 # a stale short prefix (#121, measured 2026-07-16). Memory stays bounded by
 # max_bytes; the count cap only bounds scan cost.
-DEFAULT_MAX_ENTRIES = 24
+DEFAULT_MAX_ENTRIES = 64
+HIGH_MEMORY_MAX_ENTRIES = 64
+
+
+def auto_max_entries(
+    max_lanes: int | None = None,
+    *,
+    explicit_override: int | None = None,
+) -> int:
+    """Automatic RAM entry ceiling: ``>= max(64, 3 * max_lanes)``.
+
+    Honors any explicit positive user override (including smaller caps).
+    """
+    if explicit_override is not None:
+        resolved = int(explicit_override)
+        if resolved < 1:
+            raise ValueError("max_entries must be >= 1")
+        return resolved
+    lanes = max(1, int(max_lanes or 1))
+    return max(int(DEFAULT_MAX_ENTRIES), 3 * lanes)
+
+
+def _collect_mlx_arrays(node: Any, out: list[Any]) -> None:
+    if isinstance(node, mx.array):
+        out.append(node)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            _collect_mlx_arrays(item, out)
+    elif isinstance(node, dict):
+        for item in node.values():
+            _collect_mlx_arrays(item, out)
+
+
+def _copy_snapshot_tree_owned(value: Any, copy_leaf_fn: Callable[[Any], Any]) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, CacheSnapshot):
+        return CacheSnapshot(
+            states=_copy_snapshot_tree_owned(value.states, copy_leaf_fn),
+            meta_states=_copy_snapshot_tree_owned(value.meta_states, copy_leaf_fn),
+        )
+    if isinstance(value, mx.array):
+        owned = copy_leaf_fn(value)
+        mx.eval(owned)
+        return owned
+    if isinstance(value, tuple):
+        return tuple(_copy_snapshot_tree_owned(item, copy_leaf_fn) for item in value)
+    if isinstance(value, list):
+        return [_copy_snapshot_tree_owned(item, copy_leaf_fn) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _copy_snapshot_tree_owned(item, copy_leaf_fn)
+            for key, item in value.items()
+        }
+    return value
+
+
+def _is_reply_fold_aux(aux_val: Any) -> bool:
+    return isinstance(aux_val, Mapping) and bool(aux_val.get("reply_fold"))
 # Flat fallbacks for a machine whose RAM cannot be detected and that has no
 # memory plan. Every detected machine sizes the bank from the plan
 # (engine_session.resolve_session_bank_max_bytes) and the per-session cap
@@ -1942,40 +2000,126 @@ def _preserve_pinned_checkpoints(
     *,
     pinned_positions: set[int],
     plan: AnchorPlan,
+    rotatable_positions: set[int] | None = None,
+    rollback_positions: set[int] | None = None,
 ) -> list[tuple[int, CacheSnapshot, Any]]:
-    """Ensure pinned ``system+tools`` boundary positions survive checkpoint retention
-    ahead of unpinned anchors while respecting the same byte/count budget."""
-    if not pinned_positions or not all_records:
+    """Keep permanent preamble/system and live rollback anchors ahead of
+    rotatable reply-end pins and logarithmic grid anchors within the same byte
+    budget.
+
+    Priority order:
+    1. Live rollback points (prompt rewind anchor for an active live-ref lease,
+       ``boundary_logits`` position) and permanent ``system+tools`` / preamble pins.
+    2. Core structural anchors from ``plan`` (newest usable divergence point
+       ``below_limit[-1]``, ``pre_image[-1]``, current user turn, ``restore_point``,
+       ``stable_prefix``, ``system_end``, ``newest``).
+    3. Newest rotatable reply-end pins (rotating old reply ends out as turns
+       advance so 16+ turn sessions never freeze after turn 8).
+    4. Remaining retained anchors from ``retain_checkpoints`` (logarithmic grid).
+    5. Older rotatable reply-end pins if budget still remains.
+    """
+    rotatable_set = set(rotatable_positions or ())
+    rollback_set = set(rollback_positions or ())
+    if not pinned_positions and not rotatable_set and not rollback_set:
+        return retained
+    if not all_records:
         return retained
     by_pos = {
         int(rec[0]): rec
         for rec in all_records
-        if int(rec[0]) > 0 and plan.admits(int(rec[0]))
+        if int(rec[0]) > 0 and (plan.admits(int(rec[0])) or int(rec[0]) in rollback_set)
     }
-    valid_pinned = sorted(pos for pos in pinned_positions if pos in by_pos)
-    if not valid_pinned:
+    if not by_pos:
+        return retained
+    valid_rollback = sorted((pos for pos in rollback_set if pos in by_pos), reverse=True)
+    valid_pinned = sorted(
+        (pos for pos in pinned_positions if pos in by_pos and pos not in rollback_set),
+        reverse=True,
+    )
+    if plan.system_end is not None and int(plan.system_end) in valid_pinned:
+        sys_pos = int(plan.system_end)
+        valid_pinned = [sys_pos, *(p for p in valid_pinned if p != sys_pos)]
+    valid_rotatable = sorted(
+        (
+            pos
+            for pos in rotatable_set
+            if pos in by_pos
+            and pos not in pinned_positions
+            and pos not in rollback_set
+        ),
+        reverse=True,
+    )
+    if not valid_rollback and not valid_pinned and not valid_rotatable:
         return retained
     retained_positions = {int(rec[0]) for rec in retained}
-    if all(pos in retained_positions for pos in valid_pinned):
+    if (
+        not valid_rotatable
+        and all(pos in retained_positions for pos in valid_rollback)
+        and all(pos in retained_positions for pos in valid_pinned)
+    ):
         return retained
+    positions = sorted(by_pos)
+    newest = positions[-1]
+    end = int(plan.prompt_end) if plan.prompt_end is not None else newest
+    limit = end - max(0, int(plan.tail_backoff))
+    if plan.ceiling is not None:
+        limit = min(limit, int(plan.ceiling))
+    below_limit = [pos for pos in positions if pos <= limit]
+    first_image = plan.first_image_start
+    pre_image = (
+        [pos for pos in positions if pos <= first_image]
+        if first_image is not None
+        else []
+    )
+    turn = (
+        [pos for pos in positions if pos <= int(plan.turn_start)]
+        if plan.turn_start is not None
+        else []
+    )
+    structural: list[int] = []
+    for raw_pos in (
+        below_limit[-1] if below_limit else None,
+        pre_image[-1] if pre_image else None,
+        turn[-1] if turn else None,
+        plan.restore_point,
+        plan.stable_prefix,
+        plan.system_end,
+        newest,
+    ):
+        if raw_pos is None:
+            continue
+        pos = int(raw_pos)
+        if pos in by_pos and pos not in structural:
+            structural.append(pos)
     budget = budget_bytes_for(by_pos.values(), plan)
     kept: list[int] = []
+    kept_set: set[int] = set()
     spent = 0
+
+    def _try_keep(pos: int) -> None:
+        nonlocal spent
+        if pos in kept_set or pos not in by_pos:
+            return
+        size = record_nbytes(by_pos[pos])
+        if spent + size <= budget:
+            kept.append(pos)
+            kept_set.add(pos)
+            spent += size
+
+    for pos in valid_rollback:
+        _try_keep(pos)
     for pos in valid_pinned:
-        size = record_nbytes(by_pos[pos])
-        if spent + size <= budget:
-            kept.append(pos)
-            spent += size
-    # Fill remaining budget from already-retained anchors, keeping newest first
-    # so tail divergence stays covered alongside the pinned preamble anchor.
+        _try_keep(pos)
+    for pos in structural:
+        _try_keep(pos)
+    # Keep newest rotatable reply ends ahead of older logarithmic grid points,
+    # then fill with the retained logarithmic grid and any older rotatable pins.
+    for pos in valid_rotatable[:2]:
+        _try_keep(pos)
     for rec in reversed(retained):
-        pos = int(rec[0])
-        if pos in kept:
-            continue
-        size = record_nbytes(by_pos[pos])
-        if spent + size <= budget:
-            kept.append(pos)
-            spent += size
+        _try_keep(int(rec[0]))
+    for pos in valid_rotatable[2:]:
+        _try_keep(pos)
     return [by_pos[pos] for pos in sorted(kept)]
 
 
@@ -2154,6 +2298,9 @@ class SessionBankEntry:
     # preamble) preserved ahead of unpinned checkpoints during retention,
     # boundary shedding, and eviction so compaction keeps 100% preamble reuse.
     pinned_boundary_positions: set[int] = field(default_factory=set)
+    # Replaceable reply-end boundary positions that rotate with their aux state
+    # and logits under the existing checkpoint budget as turns accumulate.
+    rotatable_pinned_positions: set[int] = field(default_factory=set)
     # Marks a dedicated pinned preamble entry prioritized during eviction.
     pinned_preamble: bool = False
     # Per-boundary auxiliary state (e.g. QSA indexer pending raw keys /
@@ -2228,6 +2375,7 @@ class SessionBankEntry:
         self.release_live_refs()
         self.gdn_boundaries = []
         self.pinned_boundary_positions = set()
+        self.rotatable_pinned_positions = set()
         self.boundary_aux_state = {}
         self._pinned_prefix_digests = {}
         self.gdn_boundary_loader = None
@@ -2452,7 +2600,8 @@ class SessionBank:
     def __init__(
         self,
         *,
-        max_entries: int = DEFAULT_MAX_ENTRIES,
+        max_entries: int | None = None,
+        max_lanes: int | None = None,
         max_bytes: int = DEFAULT_MAX_BYTES,
         per_session_max_bytes: int = DEFAULT_PER_SESSION_MAX_BYTES,
         idle_ttl_s: float = DEFAULT_IDLE_TTL_S,
@@ -2465,8 +2614,9 @@ class SessionBank:
         compute_mode: str | None = None,
         strict_schema_version: bool = False,
     ) -> None:
-        if max_entries < 1:
-            raise ValueError("max_entries must be >= 1")
+        resolved_max_entries = auto_max_entries(
+            max_lanes=max_lanes, explicit_override=max_entries
+        )
         if checkpoint_budget_bytes is not None and checkpoint_budget_bytes < 0:
             raise ValueError("checkpoint_budget_bytes must be >= 0")
         if max_bytes < 1:
@@ -2475,7 +2625,7 @@ class SessionBank:
             raise ValueError("per_session_max_bytes must be >= 1")
         if idle_ttl_s <= 0:
             raise ValueError("idle_ttl_s must be > 0")
-        self.max_entries = int(max_entries)
+        self.max_entries = int(resolved_max_entries)
         self.max_bytes = int(max_bytes)
         self.per_session_max_bytes = int(per_session_max_bytes)
         # Bytes of recurrent checkpoints (GDN boundary records) one entry's
@@ -2599,6 +2749,15 @@ class SessionBank:
         # Counted clean re-read telemetry on schema version or profile digest mismatch.
         self.schema_mismatch_rereads: int = 0
         self.profile_digest_mismatch_rereads: int = 0
+        # Ref-counted active borrower / donor holds (Stage 0 guarantee):
+        # entries under an active hold are spared through insertion,
+        # retirement, supersession, retention, and admission shrinking, and
+        # any deferred retirement runs automatically when the last hold drops.
+        self._donor_holds_lock = threading.Lock()
+        self._donor_holds: dict[tuple[int, ...], int] = {}
+        self._deferred_donor_retirements: dict[
+            tuple[int, ...], tuple[SessionBankEntry, str, bool]
+        ] = {}
 
     def _resolve_v3_identity(
         self,
@@ -2827,6 +2986,106 @@ class SessionBank:
     ) -> None:
         """Public helper for callers recording a restore hit on an entry."""
         self._record_entry_hit(entry, source=source)
+        if source == "ssd":
+            self._commit_deferred_cold_hit(entry)
+
+    def _commit_deferred_cold_hit(self, entry: SessionBankEntry) -> None:
+        if not bool(getattr(entry, "_cold_hit_deferred", False)):
+            return
+        setattr(entry, "_cold_hit_deferred", False)
+        cold = self.cold_tier
+        commit = getattr(cold, "record_accepted_restore", None) if cold is not None else None
+        if callable(commit):
+            commit(
+                str(getattr(entry, "_cold_entry_id", "") or ""),
+                exact_point_taken=bool(getattr(entry, "_cold_exact_point_taken", False)),
+            )
+
+    def acquire_donor_hold(self, key: Sequence[int]) -> Callable[[], None]:
+        """Hold ``key`` against retirement/eviction while a borrower uses it.
+
+        Returns an idempotent release callback. When the last hold on ``key``
+        drops, any deferred retirement recorded while held runs immediately so
+        obsolete caches never accumulate.
+        """
+        norm_key = as_token_tuple(key)
+        with self._donor_holds_lock:
+            self._donor_holds[norm_key] = int(self._donor_holds.get(norm_key, 0)) + 1
+        released = False
+
+        def _release() -> None:
+            nonlocal released
+            deferred: tuple[SessionBankEntry, str, bool] | None = None
+            with self._donor_holds_lock:
+                if released:
+                    return
+                released = True
+                count = int(self._donor_holds.get(norm_key, 0))
+                if count <= 1:
+                    self._donor_holds.pop(norm_key, None)
+                    deferred = self._deferred_donor_retirements.pop(norm_key, None)
+                else:
+                    self._donor_holds[norm_key] = count - 1
+            if deferred is not None:
+                entry, reason, is_routine = deferred
+                if self._entries.get(entry.token_ids) is entry:
+                    if is_routine:
+                        self._retire_superseded_lease(entry)
+                    else:
+                        freed = (
+                            int(entry.held_nbytes)
+                            if entry.live_ref_only and entry.cache_ref is not None
+                            else 0
+                        )
+                        self._evict_entry(entry, reason=reason)
+                        _clear_mlx_cache_after_lease_eviction(freed)
+
+        return _release
+
+    @contextmanager
+    def hold_donor(self, key: Sequence[int]) -> Iterator[None]:
+        release = self.acquire_donor_hold(key)
+        try:
+            yield
+        finally:
+            release()
+
+    @contextmanager
+    def hold_donors(self, keys: Sequence[Sequence[int]] | set[tuple[int, ...]]) -> Iterator[None]:
+        releases = [self.acquire_donor_hold(key) for key in (keys or ())]
+        try:
+            yield
+        finally:
+            for release in reversed(releases):
+                release()
+
+    def protected_donor_keys(self) -> frozenset[tuple[int, ...]]:
+        """Keys currently held by active borrowers."""
+        with self._donor_holds_lock:
+            return frozenset(self._donor_holds.keys())
+
+    def _is_donor_held(self, key: tuple[int, ...]) -> bool:
+        with self._donor_holds_lock:
+            return int(self._donor_holds.get(key, 0)) > 0
+
+    def _defer_donor_retirement(
+        self,
+        entry: SessionBankEntry,
+        *,
+        reason: str,
+        routine: bool = False,
+    ) -> bool:
+        """Record a deferred retirement while ``entry`` is held by a borrower.
+
+        Returns True if the entry is held and retirement was deferred, False if
+        no hold is active so the caller should retire it now.
+        """
+        key = entry.token_ids
+        with self._donor_holds_lock:
+            if int(self._donor_holds.get(key, 0)) <= 0:
+                return False
+            self._deferred_donor_retirements[key] = (entry, str(reason), bool(routine))
+            return True
 
     def _inherit_entry_hits(
         self, target: SessionBankEntry, donor: SessionBankEntry
@@ -3005,6 +3264,7 @@ class SessionBank:
         extra_state: dict[str, Any] | None = None,
         gdn_boundaries: list[tuple[int, CacheSnapshot]] | None = None,
         pinned_boundaries: Sequence[int] | None = None,
+        rotatable_pinned_boundaries: Sequence[int] | None = None,
         system_tools_end: int | None = None,
         pinned_preamble: bool = False,
         boundary_aux_state: dict[int, dict[str, Any]] | None = None,
@@ -3087,15 +3347,23 @@ class SessionBank:
             for p in (pinned_boundaries or ())
             if 0 < int(p) <= len(tokens) and _restorable_boundary(tokens, int(p))
         }
+        rotatable_pinned_set: set[int] = {
+            int(p)
+            for p in (rotatable_pinned_boundaries or ())
+            if 0 < int(p) <= len(tokens) and _restorable_boundary(tokens, int(p))
+        }
         explicit_sys_end = (
             int(system_tools_end)
             if system_tools_end is not None and 0 < int(system_tools_end) <= len(tokens)
             else None
         )
+        protected_permanent_positions: set[int] = set()
         if explicit_sys_end is not None and _restorable_boundary(tokens, explicit_sys_end):
             pinned_set.add(explicit_sys_end)
+            protected_permanent_positions.add(explicit_sys_end)
         if pinned_preamble and _restorable_boundary(tokens, len(tokens)):
             pinned_set.add(len(tokens))
+            protected_permanent_positions.add(len(tokens))
         merged_aux: dict[int, dict[str, Any]] = {}
         if boundary_aux_state:
             for raw_pos, aux_val in boundary_aux_state.items():
@@ -3125,6 +3393,10 @@ class SessionBank:
                 pos = int(p)
                 if 0 < pos <= len(tokens) and _restorable_boundary(tokens, pos):
                     pinned_set.add(pos)
+            for p in getattr(donor, "rotatable_pinned_positions", None) or ():
+                pos = int(p)
+                if 0 < pos <= len(tokens) and _restorable_boundary(tokens, pos):
+                    rotatable_pinned_set.add(pos)
             donor_aux = getattr(donor, "boundary_aux_state", None)
             if isinstance(donor_aux, dict):
                 for raw_pos, aux_val in donor_aux.items():
@@ -3168,7 +3440,12 @@ class SessionBank:
             prefix_donor = self.longest_prefix(
                 tokens,
                 predicate=lambda cand: (
-                    bool(cand.gdn_boundaries or cand.pinned_boundary_positions or cand.boundary_aux_state)
+                    bool(
+                        cand.gdn_boundaries
+                        or cand.pinned_boundary_positions
+                        or getattr(cand, "rotatable_pinned_positions", None)
+                        or cand.boundary_aux_state
+                    )
                     and getattr(cand, "gdn_boundary_loader", None) is None
                     and _donor_compatible(cand)
                 ),
@@ -3195,6 +3472,28 @@ class SessionBank:
             and _restorable_boundary(tokens, detected_sys_end)
         ):
             pinned_set.add(int(detected_sys_end))
+            protected_permanent_positions.add(int(detected_sys_end))
+        # Separate replaceable reply-end pins from permanent preamble/system pins.
+        # Legacy callers and persisted entries tagged reply ends via pinned_boundaries
+        # with ``reply_fold`` in boundary_aux_state: classify them as rotatable so
+        # multi-turn sessions rotate recent reply ends instead of freezing after turn 8.
+        for pos in list(pinned_set):
+            if pos not in protected_permanent_positions and (
+                pos in rotatable_pinned_set or _is_reply_fold_aux(merged_aux.get(pos))
+            ):
+                pinned_set.discard(pos)
+                rotatable_pinned_set.add(pos)
+        rotatable_pinned_set -= pinned_set
+        # Transient live rollback anchors for THIS entry (not inherited into future
+        # turns): protect the prompt rewind anchor at len(tokens) on active leases
+        # (_lease_rewind_anchor) and any boundary_logits anchor.
+        rollback_positions: set[int] = set()
+        if keep_live_ref and any(int(r[0]) == len(tokens) for r in normalized_boundaries):
+            rollback_positions.add(len(tokens))
+        if boundary_logits is not None and boundary_logits[1] is not None:
+            bl_pos_cand = int(boundary_logits[0])
+            if 0 < bl_pos_cand < len(tokens):
+                rollback_positions.add(bl_pos_cand)
         if normalized_boundaries:
             # Every stored set keeps its anchors within the checkpoint budget,
             # whatever produced it (a prefill, an inheriting commit, a set
@@ -3207,17 +3506,20 @@ class SessionBank:
             prompt_end_pos = len(tokens) - 1
             tail_backoff = default_tail_backoff()
             if img_spans:
-                # P2-2 hardening: when the newest image ends within tail_backoff
-                # of prompt_end (e.g., screenshot + brief caption), the default
-                # limit (prompt_end - tail_backoff) falls inside the image span,
-                # pushing the post-image checkpoint behind pre_image/turn/system
-                # slots where tight checkpoint budgets could evict it. Clamping
-                # the tail backoff past the last image protects BOTH pre-image
-                # and post-image anchors within the existing byte budget.
                 last_img_end = int(img_spans[-1][1])
                 if prompt_end_pos - tail_backoff < last_img_end <= len(tokens):
                     prompt_end_pos = len(tokens)
                     tail_backoff = 0
+            latest_reply_end = (
+                max(
+                    (
+                        pos
+                        for pos in rotatable_pinned_set
+                        if any(int(r[0]) == pos for r in normalized_boundaries)
+                    ),
+                    default=None,
+                )
+            )
             anchor_plan = AnchorPlan(
                 budget_bytes=self.checkpoint_budget_bytes,
                 prompt_end=prompt_end_pos,
@@ -3226,6 +3528,7 @@ class SessionBank:
                 image_spans=img_spans,
                 system_end=detected_sys_end,
                 turn_start=user_turn_start(tokens),
+                reply_end=latest_reply_end,
             )
             all_boundaries = list(normalized_boundaries)
             # Charge projected rows together with the target checkpoint that
@@ -3239,6 +3542,8 @@ class SessionBank:
                 all_boundaries,
                 retained_boundaries,
                 pinned_positions=pinned_set,
+                rotatable_positions=rotatable_pinned_set,
+                rollback_positions=rollback_positions,
                 plan=anchor_plan,
             )
             if rings:
@@ -3368,11 +3673,12 @@ class SessionBank:
                         + boundaries_nbytes
                         > lease_budget
                     ):
+                        spare = pinned_set | rollback_positions
                         drop_idx = next(
                             (
                                 idx
                                 for idx, rec in enumerate(lease_boundaries)
-                                if int(rec[0]) not in pinned_set
+                                if int(rec[0]) not in spare
                             ),
                             0,
                         )
@@ -3441,6 +3747,13 @@ class SessionBank:
                 or (pinned_preamble and p == len(tokens))
                 or (not cache_has_recurrent and p <= len(tokens))
             }
+            lease_rotatable = {
+                p
+                for p in rotatable_pinned_set
+                if p in lease_kept_positions
+                or (not cache_has_recurrent and p <= len(tokens))
+            }
+            lease_rotatable -= lease_pinned
             entry = SessionBankEntry(
                 token_ids=tokens,
                 token_hash=token_prefix_hash(tokens),
@@ -3490,6 +3803,7 @@ class SessionBank:
                 window_nbytes=cache_window_nbytes,
                 gdn_boundaries=list(lease_boundaries),
                 pinned_boundary_positions=lease_pinned,
+                rotatable_pinned_positions=lease_rotatable,
                 pinned_preamble=bool(pinned_preamble),
                 boundary_aux_state=lease_aux_map,
                 _pinned_prefix_digests=_pinned_digest_map(tokens, lease_pinned),
@@ -3584,25 +3898,12 @@ class SessionBank:
             # Materialize cloned recurrent leaves now (leaving trimmable lazy KV
             # views untouched) so unevaluated ``value + 0`` graph edges never pin
             # the live GDN buffers as non-donatable during native verify.
-            import mlx.core as _mx
-
             rec_leaves: list[Any] = []
-
-            def _collect_rec(node: Any) -> None:
-                if isinstance(node, _mx.array):
-                    rec_leaves.append(node)
-                elif isinstance(node, (list, tuple)):
-                    for item in node:
-                        _collect_rec(item)
-                elif isinstance(node, dict):
-                    for item in node.values():
-                        _collect_rec(item)
-
             for entry_obj, state_obj in zip(cache or (), snapshot.states):
                 if state_obj is not None and not _is_trimmable(entry_obj):
-                    _collect_rec(state_obj)
+                    _collect_mlx_arrays(state_obj, rec_leaves)
             if rec_leaves:
-                _mx.eval(*rec_leaves)
+                mx.eval(*rec_leaves)
         if (
             not keep_live_ref
             and mtp_history_snapshot is None
@@ -3667,7 +3968,7 @@ class SessionBank:
                 normalized_boundaries,
                 entry_nbytes,
                 budget=shed_budget,
-                pinned_positions=pinned_set,
+                pinned_positions=pinned_set | rollback_positions,
             )
             # Only apply a shed that actually rescues the entry. When the BASE
             # snapshot alone is over budget, dropping records changes nothing
@@ -3736,6 +4037,13 @@ class SessionBank:
             or (pinned_preamble and p == len(tokens))
             or (not cache_has_recurrent and p <= len(tokens))
         }
+        final_rotatable = {
+            p
+            for p in rotatable_pinned_set
+            if p in kept_boundary_pos_set
+            or (not cache_has_recurrent and p <= len(tokens))
+        }
+        final_rotatable -= final_pinned
         entry = SessionBankEntry(
             token_ids=tokens,
             token_hash=token_prefix_hash(tokens),
@@ -3773,6 +4081,7 @@ class SessionBank:
             boundary_logits=kept_boundary_logits,
             gdn_boundaries=list(normalized_boundaries),
             pinned_boundary_positions=final_pinned,
+            rotatable_pinned_positions=final_rotatable,
             pinned_preamble=bool(pinned_preamble),
             boundary_aux_state=kept_aux_map,
             _pinned_prefix_digests=_pinned_digest_map(tokens, final_pinned),
@@ -3816,6 +4125,7 @@ class SessionBank:
         gdn_boundaries: list[tuple[int, CacheSnapshot, Any]] | None = None,
         has_recurrent: bool = False,
         pinned_boundaries: Sequence[int] | None = None,
+        rotatable_pinned_boundaries: Sequence[int] | None = None,
         system_tools_end: int | None = None,
         pinned_preamble: bool = False,
         boundary_aux_state: dict[int, dict[str, Any]] | None = None,
@@ -3869,14 +4179,29 @@ class SessionBank:
             for p in (pinned_boundaries or ())
             if 0 < int(p) <= len(tokens) and _restorable_boundary(tokens, int(p))
         }
+        snap_rotatable = {
+            int(p)
+            for p in (rotatable_pinned_boundaries or ())
+            if 0 < int(p) <= len(tokens) and _restorable_boundary(tokens, int(p))
+        }
+        snap_perm: set[int] = set()
         if (
             system_tools_end is not None
             and 0 < int(system_tools_end) <= len(tokens)
             and _restorable_boundary(tokens, int(system_tools_end))
         ):
             snap_pinned.add(int(system_tools_end))
+            snap_perm.add(int(system_tools_end))
         if pinned_preamble and _restorable_boundary(tokens, len(tokens)):
             snap_pinned.add(len(tokens))
+            snap_perm.add(len(tokens))
+        for pos in list(snap_pinned):
+            if pos not in snap_perm and (
+                pos in snap_rotatable or _is_reply_fold_aux(snap_aux.get(pos))
+            ):
+                snap_pinned.discard(pos)
+                snap_rotatable.add(pos)
+        snap_rotatable -= snap_pinned
         computed_nbytes = (
             _snapshot_nbytes(cache_snapshot)
             + _tree_nbytes(logits)
@@ -3936,6 +4261,7 @@ class SessionBank:
             has_recurrent=bool(has_recurrent or norm_boundaries),
             gdn_boundaries=norm_boundaries,
             pinned_boundary_positions=snap_pinned,
+            rotatable_pinned_positions=snap_rotatable,
             pinned_preamble=bool(pinned_preamble),
             boundary_aux_state=snap_aux,
             _pinned_prefix_digests=_pinned_digest_map(tokens, snap_pinned),
@@ -4169,6 +4495,11 @@ class SessionBank:
             extra_state=extra_state,
             gdn_boundaries=boundaries or None,
             pinned_boundaries=pinned or None,
+            rotatable_pinned_boundaries=(
+                [reply_pos]
+                if _restorable_boundary(tokens, reply_pos) and reply_pos not in pinned
+                else None
+            ),
             system_tools_end=system_tools_end,
             boundary_aux_state=aux_map or None,
             timing_out=timing_out,
@@ -4402,6 +4733,357 @@ class SessionBank:
                 **extra_kwargs,
             )
             or 0
+        )
+
+    def cold_exact_prefix_metadata(
+        self,
+        token_ids: list[int] | tuple[int, ...],
+        *,
+        model_path: str,
+        mtp_enabled: bool,
+        hidden_variant: str | None = None,
+        template_hash: str | None = None,
+        mtp_history_policy: str | None = None,
+        draft_head_identity: str | None = None,
+        policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
+        bank_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        require_mtp_history: bool | None = None,
+        require_block_draft_ring: bool = False,
+        has_runtime_block_draft_ring: bool = False,
+        min_prefix_len: int = 0,
+        verify_payload: bool = True,
+    ) -> dict[str, Any] | None:
+        """Zero-tensor-I/O probe for the longest usable complete SSD prefix.
+
+        Returns metadata dict (``entry_id``, ``prefix_len``, ``restore_point``,
+        ``has_recurrent``, ``has_logits``, ``restore_mode="full"``, ...) or None.
+        Never reads tensor blobs and never mutates SSD hit/miss counters.
+        """
+        if self.cold_tier is None:
+            return None
+        (
+            eff_schema_ver,
+            eff_profile_digest,
+            eff_kv_layout,
+            eff_compute_mode,
+            eff_policy_fp,
+            strict_v3,
+        ) = self._resolve_v3_identity(
+            policy_fingerprint=policy_fingerprint,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            kv_layout=kv_layout,
+            compute_mode=compute_mode,
+            for_write=False,
+        )
+        probe = getattr(self.cold_tier, "best_exact_prefix_metadata", None)
+        if callable(probe):
+            return probe(
+                token_ids,
+                model_path=model_path,
+                mtp_enabled=mtp_enabled,
+                hidden_variant=hidden_variant,
+                template_hash=template_hash,
+                mtp_history_policy=mtp_history_policy,
+                draft_head_identity=draft_head_identity,
+                policy_fingerprint=eff_policy_fp,
+                trunk_fingerprint=trunk_fingerprint,
+                require_mtp_history=require_mtp_history,
+                require_block_draft_ring=require_block_draft_ring,
+                has_runtime_block_draft_ring=has_runtime_block_draft_ring,
+                min_prefix_len=int(min_prefix_len),
+                expected_schema_version=eff_schema_ver if strict_v3 else None,
+                execution_profile_digest=eff_profile_digest,
+                kv_layout=eff_kv_layout,
+                compute_mode=eff_compute_mode,
+                verify_payload=verify_payload,
+            )
+        exact_len = self.cold_exact_prefix_len(
+            token_ids,
+            model_path=model_path,
+            mtp_enabled=mtp_enabled,
+            hidden_variant=hidden_variant,
+            template_hash=template_hash,
+            mtp_history_policy=mtp_history_policy,
+            draft_head_identity=draft_head_identity,
+            policy_fingerprint=eff_policy_fp,
+            trunk_fingerprint=trunk_fingerprint,
+            require_mtp_history=require_mtp_history,
+        )
+        if exact_len <= 0 or exact_len < int(min_prefix_len):
+            return None
+        tokens = as_token_tuple(token_ids)
+        return {
+            "entry_id": "",
+            "token_hash": "",
+            "prefix_len": int(exact_len),
+            "restore_point": int(exact_len),
+            "has_recurrent": False,
+            "has_logits": True,
+            "has_hidden": True,
+            "has_mtp_history": False,
+            "nbytes": 0,
+            "session_id": None,
+            "source": "ssd",
+            "restore_mode": "full",
+            "exact_length": int(exact_len) == len(tokens),
+        }
+
+    def plan_restore(
+        self,
+        token_ids: list[int] | tuple[int, ...] | None,
+        *,
+        runtime: Any | None = None,
+        model_path: str | None = None,
+        mtp_enabled: bool | None = None,
+        hidden_variant: str | None = None,
+        template_hash: str | None = None,
+        mtp_history_policy: str | None = None,
+        draft_head_identity: str | None = None,
+        policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
+        bank_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        near_prefix: bool = True,
+        require_mtp_history: bool | None = None,
+        require_block_draft_ring: bool = False,
+        has_runtime_block_draft_ring: bool = False,
+        max_token_gap: int = 8,
+        min_matched_tokens: int = 64,
+        block_size: int = DEFAULT_PREFIX_BLOCK_SIZE,
+        block_min_matched_tokens: int = DEFAULT_BLOCK_PREFIX_MIN_MATCH_TOKENS,
+        allow_block_prefix: bool = True,
+    ) -> dict[str, Any]:
+        """Compare usable RAM vs SSD (full and partial) restore positions
+        BEFORE consuming any lease or reading any SSD tensor blobs.
+
+        Callers (exact/near restore, generation, V3 server) can inspect the
+        returned plan to route a winning complete SSD prefix through validated
+        full restore (``restore_cold_exact``) even when a shorter RAM match
+        exists, and use partial SSD restore only at real checkpoints.
+        """
+        eff_model_path = (
+            str(model_path)
+            if model_path is not None
+            else (
+                str(getattr(runtime, "model_path"))
+                if runtime is not None and getattr(runtime, "model_path", None) is not None
+                else None
+            )
+        )
+        eff_mtp_enabled = (
+            bool(mtp_enabled)
+            if mtp_enabled is not None
+            else (
+                bool(getattr(runtime, "mtp_enabled"))
+                if runtime is not None and hasattr(runtime, "mtp_enabled")
+                else None
+            )
+        )
+        ram_plan = self.restore_plan(
+            token_ids,
+            model_path=eff_model_path,
+            mtp_enabled=eff_mtp_enabled,
+            hidden_variant=hidden_variant,
+            template_hash=template_hash,
+            mtp_history_policy=mtp_history_policy,
+            draft_head_identity=draft_head_identity,
+            policy_fingerprint=policy_fingerprint,
+            trunk_fingerprint=trunk_fingerprint,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            kv_layout=kv_layout,
+            compute_mode=compute_mode,
+            near_prefix=near_prefix,
+            require_mtp_history=require_mtp_history,
+            require_block_draft_ring=require_block_draft_ring,
+            has_runtime_block_draft_ring=has_runtime_block_draft_ring,
+            runtime=runtime,
+        )
+        ram_reuse = int(ram_plan["reuse_tokens"])
+        ssd_full: dict[str, Any] | None = None
+        ssd_partial: dict[str, Any] | None = None
+        if (
+            token_ids
+            and self.cold_tier is not None
+            and eff_model_path is not None
+            and eff_mtp_enabled is not None
+        ):
+            ssd_full = self.cold_exact_prefix_metadata(
+                token_ids,
+                model_path=eff_model_path,
+                mtp_enabled=eff_mtp_enabled,
+                hidden_variant=hidden_variant,
+                template_hash=template_hash,
+                mtp_history_policy=mtp_history_policy,
+                draft_head_identity=draft_head_identity,
+                policy_fingerprint=policy_fingerprint,
+                trunk_fingerprint=trunk_fingerprint,
+                bank_schema_version=bank_schema_version,
+                execution_profile_digest=execution_profile_digest,
+                kv_layout=kv_layout,
+                compute_mode=compute_mode,
+                require_mtp_history=require_mtp_history,
+                require_block_draft_ring=require_block_draft_ring,
+                has_runtime_block_draft_ring=has_runtime_block_draft_ring,
+            )
+            if near_prefix and block_prefix_restore_enabled():
+                partial_probe = getattr(
+                    self.cold_tier, "best_partial_prefix_metadata", None
+                )
+                if callable(partial_probe):
+                    (
+                        _s,
+                        _d,
+                        _l,
+                        _m,
+                        eff_policy_fp,
+                        _strict,
+                    ) = self._resolve_v3_identity(
+                        policy_fingerprint=policy_fingerprint,
+                        bank_schema_version=bank_schema_version,
+                        execution_profile_digest=execution_profile_digest,
+                        kv_layout=kv_layout,
+                        compute_mode=compute_mode,
+                        for_write=False,
+                    )
+                    ssd_partial = partial_probe(
+                        token_ids,
+                        model_path=eff_model_path,
+                        mtp_enabled=eff_mtp_enabled,
+                        hidden_variant=hidden_variant,
+                        template_hash=template_hash,
+                        mtp_history_policy=mtp_history_policy,
+                        draft_head_identity=draft_head_identity,
+                        policy_fingerprint=eff_policy_fp,
+                        trunk_fingerprint=trunk_fingerprint,
+                        max_token_gap=max_token_gap,
+                        min_matched_tokens=min_matched_tokens,
+                        block_size=block_size,
+                        block_min_matched_tokens=block_min_matched_tokens,
+                        allow_block_prefix=allow_block_prefix,
+                        min_restore_point=max(
+                            ram_reuse + 1,
+                            int(ssd_full["prefix_len"]) + 1 if ssd_full is not None else 0,
+                        ),
+                    )
+        # Rank candidates by (usable_tokens, ram_over_ssd, full_over_partial).
+        best_rank = (0, -1, -1)
+        chosen_source = "none"
+        chosen_mode = "none"
+        chosen_tokens = 0
+        selected_ssd: dict[str, Any] | None = None
+        if ram_reuse > 0:
+            ram_mode = str(ram_plan["mode"])
+            best_rank = (ram_reuse, 1, 1 if ram_mode == "exact" else 0)
+            chosen_source = "ram"
+            chosen_mode = ram_mode
+            chosen_tokens = ram_reuse
+        if ssd_full is not None:
+            full_tokens = int(ssd_full["restore_point"])
+            rank = (full_tokens, 0, 1)
+            if rank > best_rank:
+                best_rank = rank
+                chosen_source = "ssd"
+                chosen_mode = "full"
+                chosen_tokens = full_tokens
+                selected_ssd = ssd_full
+        if ssd_partial is not None:
+            partial_tokens = int(ssd_partial["restore_point"])
+            partial_mode = str(ssd_partial.get("restore_mode") or "partial")
+            rank = (partial_tokens, 0, 1 if partial_mode == "full" else 0)
+            if rank > best_rank:
+                best_rank = rank
+                chosen_source = "ssd"
+                chosen_mode = partial_mode
+                chosen_tokens = partial_tokens
+                selected_ssd = ssd_partial
+        return {
+            "source": chosen_source,
+            "restore_mode": chosen_mode,
+            "reuse_tokens": int(chosen_tokens),
+            "ram_reuse_tokens": ram_reuse,
+            "ram_mode": str(ram_plan["mode"]),
+            "ram_source": ram_plan["source"],
+            "ram_keys": set(ram_plan["keys"]),
+            "ssd_full": ssd_full,
+            "ssd_partial": ssd_partial,
+            "selected_ssd": selected_ssd,
+            "should_prefer_ssd_full": bool(
+                chosen_source == "ssd" and chosen_mode == "full"
+            ),
+        }
+
+    def restore_cold_exact(
+        self,
+        runtime: MTPLXRuntime,
+        token_ids: list[int] | tuple[int, ...],
+        *,
+        session_id: str | None = None,
+        hidden_variant: str | None = None,
+        template_hash: str | None = None,
+        mtp_history_policy: str | None = None,
+        draft_head_identity: str | None = None,
+        policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
+        bank_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        cache_factory: Callable[[], list[Any]] | None = None,
+        mtp_cache_factory: Callable[[], list[Any]] | None = None,
+        require_mtp_history: bool | None = None,
+        require_block_draft_ring: bool = False,
+        min_prefix_len: int = 0,
+    ) -> SessionBankRestore | None:
+        """Execute a validated full SSD restore without touching RAM leases.
+
+        Used when ``plan_restore`` selects a complete SSD prefix that beats RAM.
+        Commits SSD hit accounting ONLY when validation and restore succeed.
+        """
+        (
+            eff_schema_ver,
+            eff_profile_digest,
+            eff_kv_layout,
+            eff_compute_mode,
+            eff_policy_fp,
+            strict_v3,
+        ) = self._resolve_v3_identity(
+            policy_fingerprint=policy_fingerprint,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            kv_layout=kv_layout,
+            compute_mode=compute_mode,
+            for_write=False,
+        )
+        self._remember_runtime_validator(runtime)
+        self._touch_session(session_id)
+        return self._restore_cold(
+            runtime,
+            token_ids,
+            session_id=session_id,
+            hidden_variant=hidden_variant,
+            template_hash=template_hash,
+            mtp_history_policy=mtp_history_policy,
+            draft_head_identity=draft_head_identity,
+            policy_fingerprint=eff_policy_fp,
+            trunk_fingerprint=trunk_fingerprint,
+            bank_schema_version=eff_schema_ver,
+            execution_profile_digest=eff_profile_digest,
+            kv_layout=eff_kv_layout,
+            compute_mode=eff_compute_mode,
+            strict_v3=strict_v3,
+            cache_factory=cache_factory,
+            mtp_cache_factory=mtp_cache_factory,
+            require_mtp_history=require_mtp_history,
+            require_block_draft_ring=require_block_draft_ring,
+            min_prefix_len=int(min_prefix_len),
         )
 
     def near_prefix_candidates(
@@ -4847,7 +5529,13 @@ class SessionBank:
             cold_entry, cold_matched = cold_match
             cold_effective = int(cold_matched)
             cold_usable = True
-            if cold_entry.has_recurrent:
+            cold_is_complete_full = (
+                getattr(cold_entry, "cache_snapshot_prefix_len", None) is None
+                and int(cold_matched) == int(cold_entry.prefix_len)
+                and int(cold_entry.prefix_len) <= len(tokens)
+                and tokens[: int(cold_entry.prefix_len)] == cold_entry.token_ids
+            )
+            if cold_entry.has_recurrent and not cold_is_complete_full:
                 cold_probe = getattr(cold_entry, "recurrent_boundary_at_or_below", None)
                 if callable(cold_probe):
                     cold_probe_cap = (
@@ -4864,6 +5552,11 @@ class SessionBank:
                             cold_entry, cold_effective
                         ):
                             cold_usable = False
+            elif cold_is_complete_full:
+                if require_suffix_token and cold_effective >= len(tokens):
+                    cold_usable = False
+                elif cold_effective == len(tokens) and getattr(cold_entry, "logits", None) is None:
+                    cold_usable = False
             if cold_usable:
                 effective_scores[id(cold_entry)] = cold_effective
                 matches.append(cold_match)
@@ -4967,6 +5660,8 @@ class SessionBank:
             self.cold_tier, "SUPPORTS_TRUNK_FINGERPRINT", False
         ):
             lookup_kwargs["trunk_fingerprint"] = trunk_fingerprint
+        if getattr(self.cold_tier, "SUPPORTS_DEFERRED_HIT_ACCOUNTING", False):
+            lookup_kwargs["defer_hit_accounting"] = True
         result = lookup(
             tokens,
             model_path=model_path,
@@ -5039,11 +5734,28 @@ class SessionBank:
                 )
             )
         cold_tokens = as_token_tuple(record.token_ids)
+        cold_aux = _ssd_boundary_aux(record)
         cold_pinned = {
             int(p)
             for p in (getattr(record, "pinned_boundary_positions", ()) or ())
             if 0 < int(p) <= len(cold_tokens)
         }
+        cold_rotatable = {
+            int(p)
+            for p in (getattr(record, "rotatable_pinned_positions", ()) or ())
+            if 0 < int(p) <= len(cold_tokens)
+        }
+        cold_sys_end = system_segment_end(cold_tokens)
+        cold_is_preamble = bool(getattr(record, "pinned_preamble", False))
+        for pos in list(cold_pinned):
+            if (
+                pos != cold_sys_end
+                and not (cold_is_preamble and pos == len(cold_tokens))
+                and (pos in cold_rotatable or _is_reply_fold_aux(cold_aux.get(pos)))
+            ):
+                cold_pinned.discard(pos)
+                cold_rotatable.add(pos)
+        cold_rotatable -= cold_pinned
         entry = SessionBankEntry(
             token_ids=cold_tokens,
             token_hash=metadata.get("token_hash") or token_prefix_hash(record.token_ids),
@@ -5053,8 +5765,9 @@ class SessionBank:
             ),
             gdn_boundaries=record_boundaries,
             pinned_boundary_positions=cold_pinned,
-            pinned_preamble=bool(getattr(record, "pinned_preamble", False)),
-            boundary_aux_state=_ssd_boundary_aux(record),
+            rotatable_pinned_positions=cold_rotatable,
+            pinned_preamble=cold_is_preamble,
+            boundary_aux_state=cold_aux,
             _pinned_prefix_digests=_pinned_digest_map(cold_tokens, cold_pinned),
             gdn_boundary_loader=getattr(record, "gdn_boundary_loader", None),
             model_path=str(metadata.get("model_path") or model_path),
@@ -5107,6 +5820,17 @@ class SessionBank:
         # Decoded for this lookup alone and never put in the bank: its restore
         # takes the arrays rather than copying them (restore_entry_prefix_cache).
         setattr(entry, "decoded_for_request", True)
+        setattr(entry, "_cold_entry_id", str(getattr(record, "entry_id", "") or ""))
+        setattr(
+            entry,
+            "_cold_hit_deferred",
+            bool(getattr(record, "hit_accounting_deferred", False)),
+        )
+        setattr(
+            entry,
+            "_cold_exact_point_taken",
+            bool(getattr(record, "exact_point_taken", False)),
+        )
         return entry, matched
 
     def _record_oversized_skip(
@@ -5225,6 +5949,7 @@ class SessionBank:
         mtp_cache_factory: Callable[[], list[Any]] | None = None,
         require_mtp_history: bool | None = None,
         require_block_draft_ring: bool = False,
+        prefer_longer_ssd: bool = True,
     ) -> SessionBankRestore | None:
         (
             eff_schema_ver,
@@ -5401,6 +6126,63 @@ class SessionBank:
             ):
                 _note_refusal(entry, CacheMissReason.SNAPSHOT_DESYNC.value)
                 continue
+            # Compare usable RAM vs complete SSD prefix BEFORE consuming this
+            # RAM lease: if SSD holds a strictly longer complete prefix, route
+            # through validated full SSD restore first and fall back to this
+            # untouched RAM entry if SSD decode or validation fails.
+            if (
+                prefer_longer_ssd
+                and self.cold_tier is not None
+                and entry.prefix_len < lookup_len
+                and callable(getattr(self.cold_tier, "best_exact_prefix_metadata", None))
+            ):
+                ssd_meta = self.cold_exact_prefix_metadata(
+                    tokens,
+                    model_path=str(runtime.model_path),
+                    mtp_enabled=bool(runtime.mtp_enabled),
+                    hidden_variant=hidden_variant,
+                    template_hash=template_hash,
+                    mtp_history_policy=mtp_history_policy,
+                    draft_head_identity=draft_head_identity,
+                    policy_fingerprint=policy_fingerprint,
+                    trunk_fingerprint=trunk_fingerprint,
+                    bank_schema_version=eff_schema_ver if strict_v3 else None,
+                    execution_profile_digest=eff_profile_digest,
+                    kv_layout=eff_kv_layout,
+                    compute_mode=eff_compute_mode,
+                    require_mtp_history=require_mtp_history,
+                    require_block_draft_ring=require_block_draft_ring,
+                    min_prefix_len=entry.prefix_len + 1,
+                )
+                if ssd_meta is not None and int(ssd_meta["prefix_len"]) > int(
+                    entry.prefix_len
+                ):
+                    cold_win = self._restore_cold(
+                        runtime,
+                        tokens,
+                        session_id=session_id,
+                        hidden_variant=hidden_variant,
+                        template_hash=template_hash,
+                        mtp_history_policy=mtp_history_policy,
+                        draft_head_identity=draft_head_identity,
+                        policy_fingerprint=policy_fingerprint,
+                        trunk_fingerprint=trunk_fingerprint,
+                        bank_schema_version=eff_schema_ver,
+                        execution_profile_digest=eff_profile_digest,
+                        kv_layout=eff_kv_layout,
+                        compute_mode=eff_compute_mode,
+                        strict_v3=strict_v3,
+                        cache_factory=cache_factory,
+                        mtp_cache_factory=mtp_cache_factory,
+                        require_mtp_history=require_mtp_history,
+                        require_block_draft_ring=require_block_draft_ring,
+                        min_prefix_len=entry.prefix_len + 1,
+                    )
+                    if cold_win is not None:
+                        return cold_win
+                    # SSD candidate failed validation/decode: clear miss note
+                    # and continue seamlessly with the untouched RAM entry.
+                    self.last_miss_reason = None
             actual_restore_mode = "clone"
             rewind_anchor: Any = False
             # A lease is taken in place only by its own conversation; any other
@@ -5632,7 +6414,17 @@ class SessionBank:
         restore_point = matched
         boundary_snapshot: CacheSnapshot | None = None
         boundary_hidden: Any | None = None
-        needs_boundary = bool(entry.has_recurrent)
+        # A complete full-decoded recurrent entry (e.g. a complete SSD entry
+        # restored via decode_payload where cache_snapshot_prefix_len is None)
+        # already carries the exact final recurrent state at entry.prefix_len
+        # and does not need to rewind to an older interior checkpoint.
+        is_complete_full_recurrent = (
+            bool(entry.has_recurrent)
+            and matched == int(entry.prefix_len)
+            and getattr(entry, "cache_snapshot_prefix_len", None) is None
+            and (not entry.live_ref_only or _lease_advance(entry) == 0)
+        )
+        needs_boundary = bool(entry.has_recurrent) and not is_complete_full_recurrent
         if needs_boundary:
             boundary = entry.recurrent_boundary_at_or_below(matched)
             if boundary is None:
@@ -5672,7 +6464,9 @@ class SessionBank:
             or entry.prefix_len
         )
         required_cache_prefix_len = (
-            restore_point if boundary_snapshot is not None else restore_point - 1
+            restore_point
+            if (boundary_snapshot is not None or is_complete_full_recurrent)
+            else restore_point - 1
         )
         check_boundary = getattr(runtime, "can_restore_session_boundary", None)
         if (
@@ -5949,9 +6743,12 @@ class SessionBank:
             # SSD near-prefix candidates are ephemeral per-request entries that
             # generation drops before suffix prefill, so record their hit here.
             self._record_entry_hit(entry, source="ssd")
+            self._commit_deferred_cold_hit(entry)
         if served_out is not None:
             served_out["restore_point"] = int(restore_point)
-            served_out["boundary_used"] = boundary_snapshot is not None
+            served_out["boundary_used"] = bool(
+                boundary_snapshot is not None or is_complete_full_recurrent
+            )
             served_out["cache_offset"] = int(required_cache_prefix_len)
             served_out["mode"] = actual_restore_mode
         return (
@@ -5959,7 +6756,11 @@ class SessionBank:
             mtp_history_cache,
             actual_restore_mode,
             restore_point,
-            boundary_hidden if boundary_snapshot is not None else None,
+            (
+                boundary_hidden
+                if boundary_snapshot is not None
+                else (entry.hidden if is_complete_full_recurrent else None)
+            ),
         )
 
     def clear(self, *, session_id: str | None = None) -> int:
@@ -6113,6 +6914,10 @@ class SessionBank:
                         int(pos)
                         for pos in (getattr(entry, "pinned_boundary_positions", None) or ())
                     ),
+                    "rotatable_pinned_positions": sorted(
+                        int(pos)
+                        for pos in (getattr(entry, "rotatable_pinned_positions", None) or ())
+                    ),
                 }
                 for entry in sorted(entries, key=lambda item: item.prefix_len)
             ],
@@ -6154,33 +6959,17 @@ class SessionBank:
             try:
                 from mtplx.kernels.copy_leaf import metal_copy_leaf
 
-                def _own(value: Any) -> Any:
-                    if value is None:
-                        return None
-                    if isinstance(value, CacheSnapshot):
-                        return CacheSnapshot(
-                            states=_own(value.states),
-                            meta_states=_own(value.meta_states),
-                        )
-                    if isinstance(value, mx.array):
-                        owned = metal_copy_leaf(value)
-                        mx.eval(owned)
-                        return owned
-                    if isinstance(value, tuple):
-                        return tuple(_own(item) for item in value)
-                    if isinstance(value, list):
-                        return [_own(item) for item in value]
-                    if isinstance(value, dict):
-                        return {key: _own(item) for key, item in value.items()}
-                    return value
-
                 # Field-at-a-time rebinding: every intermediate state is
                 # valid (same values, different buffers), so a concurrent
                 # restore reading the entry mid-settle stays correct.
-                entry.cache_snapshot = _own(entry.cache_snapshot)
-                entry.mtp_history_snapshot = _own(entry.mtp_history_snapshot)
-                entry.logits = _own(entry.logits)
-                entry.hidden = _own(entry.hidden)
+                entry.cache_snapshot = _copy_snapshot_tree_owned(
+                    entry.cache_snapshot, metal_copy_leaf
+                )
+                entry.mtp_history_snapshot = _copy_snapshot_tree_owned(
+                    entry.mtp_history_snapshot, metal_copy_leaf
+                )
+                entry.logits = _copy_snapshot_tree_owned(entry.logits, metal_copy_leaf)
+                entry.hidden = _copy_snapshot_tree_owned(entry.hidden, metal_copy_leaf)
                 entry.snapshot_settled_at = time.monotonic()
             except Exception as exc:
                 self.eviction_log.append(
@@ -6650,6 +7439,10 @@ class SessionBank:
         spill = getattr(cold, "spill_entry", None) if cold is not None else None
         if not callable(spill):
             return False
+        rewound = None
+        snapshot = None
+        mtp_snapshot = None
+        view = None
         try:
             try:
                 rewound = self._snapshot_live_ref_for_spill(
@@ -6733,6 +7526,11 @@ class SessionBank:
                 }
             )
             return False
+        finally:
+            rewound = None
+            snapshot = None
+            mtp_snapshot = None
+            view = None
         if stored:
             entry.cold_encode_completed_at = time.monotonic()
         return bool(stored)
@@ -6759,6 +7557,7 @@ class SessionBank:
         mtp_cache_factory: Callable[[], list[Any]] | None = None,
         require_mtp_history: bool | None = None,
         require_block_draft_ring: bool = False,
+        min_prefix_len: int = 0,
     ) -> SessionBankRestore | None:
         # cache_factory / mtp_cache_factory: the request's cache layout, the same
         # factories restore() hands to its RAM restore.
@@ -6787,6 +7586,12 @@ class SessionBank:
             self.cold_tier, "SUPPORTS_TRUNK_FINGERPRINT", False
         ):
             cold_lookup_kwargs["trunk_fingerprint"] = trunk_fingerprint
+        if int(min_prefix_len) > 0 and getattr(
+            self.cold_tier, "SUPPORTS_MIN_PREFIX_LEN", False
+        ):
+            cold_lookup_kwargs["min_prefix_len"] = int(min_prefix_len)
+        if getattr(self.cold_tier, "SUPPORTS_DEFERRED_HIT_ACCOUNTING", False):
+            cold_lookup_kwargs["defer_hit_accounting"] = True
         if require_mtp_history is not None:
             try:
                 sig = inspect.signature(lookup)
@@ -6927,11 +7732,30 @@ class SessionBank:
                 )
             )
         cold_tokens = as_token_tuple(record.token_ids)
+        if int(min_prefix_len) > 0 and len(cold_tokens) < int(min_prefix_len):
+            return None
+        cold_aux = _ssd_boundary_aux(record)
         cold_pinned = {
             int(p)
             for p in (getattr(record, "pinned_boundary_positions", ()) or ())
             if 0 < int(p) <= len(cold_tokens)
         }
+        cold_rotatable = {
+            int(p)
+            for p in (getattr(record, "rotatable_pinned_positions", ()) or ())
+            if 0 < int(p) <= len(cold_tokens)
+        }
+        cold_sys_end = system_segment_end(cold_tokens)
+        cold_is_preamble = bool(getattr(record, "pinned_preamble", False))
+        for pos in list(cold_pinned):
+            if (
+                pos != cold_sys_end
+                and not (cold_is_preamble and pos == len(cold_tokens))
+                and (pos in cold_rotatable or _is_reply_fold_aux(cold_aux.get(pos)))
+            ):
+                cold_pinned.discard(pos)
+                cold_rotatable.add(pos)
+        cold_rotatable -= cold_pinned
         entry = SessionBankEntry(
             token_ids=cold_tokens,
             token_hash=metadata.get("token_hash") or token_prefix_hash(record.token_ids),
@@ -6941,8 +7765,9 @@ class SessionBank:
             ),
             gdn_boundaries=record_boundaries,
             pinned_boundary_positions=cold_pinned,
-            pinned_preamble=bool(getattr(record, "pinned_preamble", False)),
-            boundary_aux_state=_ssd_boundary_aux(record),
+            rotatable_pinned_positions=cold_rotatable,
+            pinned_preamble=cold_is_preamble,
+            boundary_aux_state=cold_aux,
             _pinned_prefix_digests=_pinned_digest_map(cold_tokens, cold_pinned),
             gdn_boundary_loader=getattr(record, "gdn_boundary_loader", None),
             model_path=str(metadata.get("model_path") or runtime.model_path),
@@ -7044,6 +7869,13 @@ class SessionBank:
                 mtp_history_cache, entry.mtp_history_snapshot, clone_states=not one_copy
             )
         self._record_entry_hit(entry, source="ssd")
+        if bool(getattr(record, "hit_accounting_deferred", False)):
+            commit_hit = getattr(self.cold_tier, "record_accepted_restore", None)
+            if callable(commit_hit):
+                commit_hit(
+                    str(getattr(record, "entry_id", "") or ""),
+                    exact_point_taken=bool(getattr(record, "exact_point_taken", False)),
+                )
         entry.last_access_s = time.time()
         if one_copy:
             if len(as_token_tuple(token_ids)) <= entry.prefix_len:
@@ -7226,6 +8058,12 @@ class SessionBank:
                 if 0 < int(p) <= position
             )
             or None,
+            rotatable_pinned_boundaries=sorted(
+                int(p)
+                for p in (getattr(source, "rotatable_pinned_positions", None) or ())
+                if 0 < int(p) <= position
+            )
+            or None,
             boundary_aux_state={
                 int(k): v
                 for k, v in (getattr(source, "boundary_aux_state", None) or {}).items()
@@ -7239,47 +8077,279 @@ class SessionBank:
             entry.extension_only = True
         return entry
 
+    def _entry_is_usable_donor(self, entry: SessionBankEntry) -> bool:
+        """Whether ``entry`` is currently usable as a live restore donor."""
+        if entry.live_ref_only:
+            if entry.cache_ref is None:
+                return False
+            if _lease_rewind_anchor(entry) is None:
+                return False
+            if not _cache_ref_trimmable_to(entry.cache_ref, entry.prefix_len):
+                return False
+            mtp_ref = getattr(entry, "mtp_history_cache_ref", None)
+            if mtp_ref is not None and not _cache_ref_trimmable_to(
+                mtp_ref, _lease_mtp_rows(entry)
+            ):
+                return False
+        if _live_entry_missing_mtp_state(entry):
+            return False
+        if (
+            entry.mtp_snapshot_epoch is not None
+            and int(entry.mtp_snapshot_epoch) != int(entry.snapshot_epoch)
+        ):
+            return False
+        return True
+
+    def _replacement_covers_victim(
+        self,
+        container: SessionBankEntry,
+        victim: SessionBankEntry,
+        *,
+        allow_transfer_logits: bool = True,
+    ) -> bool:
+        """Whether ``container`` can equivalently serve every restore that
+        ``victim`` serves, including recurrent boundaries, shifted/committed
+        draft history, boundary hidden states, seed logits, and draft rings."""
+        if container is victim:
+            return False
+        if victim.live_ref_only and victim.cache_ref is None:
+            return True
+        if victim.cache_ref is not None and victim.cache_ref is container.cache_ref:
+            return True
+        if not self._entry_is_usable_donor(container):
+            return False
+        if (
+            container.prefix_len < victim.prefix_len
+            or container.token_ids[: victim.prefix_len] != victim.token_ids
+        ):
+            return False
+        if (
+            victim.model_path != container.model_path
+            or bool(victim.mtp_enabled) != bool(container.mtp_enabled)
+            or victim.template_hash != container.template_hash
+            or victim.policy_fingerprint != container.policy_fingerprint
+            or victim.trunk_fingerprint != container.trunk_fingerprint
+            or victim.bank_schema_version != container.bank_schema_version
+            or victim.execution_profile_digest != container.execution_profile_digest
+            or victim.kv_layout != container.kv_layout
+            or victim.compute_mode != container.compute_mode
+            or victim.mtp_history_policy != container.mtp_history_policy
+            or victim.draft_head_identity != container.draft_head_identity
+            or victim.hidden_variant != container.hidden_variant
+        ):
+            return False
+        if int(getattr(container, "restore_floor_tokens", 0) or 0) > victim.prefix_len:
+            return False
+        strictly_longer = container.prefix_len > victim.prefix_len
+        needs_recurrent = bool(victim.has_recurrent or container.has_recurrent)
+        covering_end_boundary: Any | None = None
+        if needs_recurrent:
+            if victim.gdn_boundary_loader is not None:
+                return False
+            victim_pinned = set(getattr(victim, "pinned_boundary_positions", None) or ())
+            if getattr(victim, "pinned_preamble", False):
+                victim_pinned.add(victim.prefix_len)
+            required_points = {
+                victim.prefix_len,
+                *(int(r[0]) for r in (victim.gdn_boundaries or ())),
+                *victim_pinned,
+            }
+            for point in required_points:
+                if point == container.prefix_len:
+                    continue
+                boundary = container.recurrent_boundary_at_or_below(point)
+                if (
+                    boundary is None
+                    or int(boundary[0]) != point
+                    or not _snapshot_structurally_valid(boundary[1])
+                ):
+                    return False
+                if point == victim.prefix_len:
+                    covering_end_boundary = boundary
+        # Shifted / committed draft history coverage.
+        victim_has_mtp = _entry_has_committed_mtp_history(
+            victim
+        ) and not _live_entry_missing_mtp_state(victim)
+        if victim_has_mtp:
+            if not _entry_has_committed_mtp_history(
+                container
+            ) or _live_entry_missing_mtp_state(container):
+                return False
+            mtp_trim = _mtp_trim_tokens_for_entry(container, victim.prefix_len)
+            if mtp_trim is None or not _mtp_history_rewindable_to(
+                container, victim.prefix_len
+            ):
+                return False
+            if container.live_ref_only and container.mtp_history_cache_ref is not None:
+                if not _cache_ref_trimmable_by(
+                    container.mtp_history_cache_ref,
+                    _mtp_lease_advance(container) + int(mtp_trim),
+                ):
+                    return False
+            if needs_recurrent and strictly_longer:
+                if (
+                    covering_end_boundary is None
+                    or len(covering_end_boundary) <= 2
+                    or covering_end_boundary[2] is None
+                ):
+                    return False
+        if (
+            victim.hidden is not None
+            and needs_recurrent
+            and strictly_longer
+            and (
+                covering_end_boundary is None
+                or len(covering_end_boundary) <= 2
+                or covering_end_boundary[2] is None
+            )
+        ):
+            return False
+        # Seed logits & boundary_logits coverage.
+        if victim.logits is not None and strictly_longer:
+            if not _has_valid_boundary_logits(container, victim.prefix_len):
+                can_transfer = (
+                    allow_transfer_logits
+                    and container.boundary_logits is None
+                    and (not needs_recurrent or covering_end_boundary is not None)
+                )
+                if not can_transfer:
+                    return False
+        victim_bl = getattr(victim, "boundary_logits", None)
+        if victim_bl is not None and len(victim_bl) >= 2 and victim_bl[1] is not None:
+            v_pos = int(victim_bl[0])
+            if not _has_valid_boundary_logits(container, v_pos):
+                can_transfer_bl = (
+                    allow_transfer_logits
+                    and container.boundary_logits is None
+                    and victim.logits is None
+                    and (
+                        not needs_recurrent
+                        or (
+                            (b_bl := container.recurrent_boundary_at_or_below(v_pos))
+                            is not None
+                            and int(b_bl[0]) == v_pos
+                        )
+                    )
+                )
+                if not can_transfer_bl:
+                    return False
+        # Block-draft context ring coverage at victim.prefix_len.
+        victim_aux = getattr(victim, "boundary_aux_state", None)
+        if isinstance(victim_aux, dict):
+            end_aux = victim_aux.get(victim.prefix_len)
+            if isinstance(end_aux, Mapping) and end_aux.get("block_draft_ring") is not None:
+                c_aux = getattr(container, "boundary_aux_state", None)
+                c_end_aux = c_aux.get(victim.prefix_len) if isinstance(c_aux, dict) else None
+                if isinstance(c_end_aux, Mapping) and c_end_aux.get("block_draft_ring") is not None:
+                    pass
+                elif c_end_aux is not None:
+                    # Existing non-ring aux dict occupies the slot.
+                    return False
+        return True
+
+    def _any_other_resident_covers(
+        self,
+        victim: SessionBankEntry,
+        *,
+        preferred: SessionBankEntry | None = None,
+    ) -> SessionBankEntry | None:
+        if preferred is not None and preferred is not victim:
+            if self._entries.get(preferred.token_ids) is preferred and self._replacement_covers_victim(
+                preferred, victim
+            ):
+                return preferred
+        for cand in list(self._entries.values()):
+            if cand is victim or cand is preferred:
+                continue
+            if self._replacement_covers_victim(cand, victim):
+                return cand
+        return None
+
+    def _transfer_victim_logits_if_needed(
+        self, target: SessionBankEntry, victim: SessionBankEntry
+    ) -> bool:
+        """Carry ``victim``'s seed logits onto ``target.boundary_logits`` when
+        needed so ``target`` can serve exact-length restores at ``victim.prefix_len``."""
+        if target.boundary_logits is not None or target.prefix_len <= victim.prefix_len:
+            return False
+        src_pos: int | None = None
+        src_logits: Any = None
+        if victim.logits is not None:
+            src_pos = victim.prefix_len
+            src_logits = victim.logits
+        else:
+            v_bl = getattr(victim, "boundary_logits", None)
+            if v_bl is not None and len(v_bl) >= 2 and v_bl[1] is not None:
+                src_pos = int(v_bl[0])
+                src_logits = v_bl[1]
+        if src_pos is None or src_logits is None:
+            return False
+        if target.has_recurrent and not any(
+            int(r[0]) == src_pos for r in (target.gdn_boundaries or ())
+        ):
+            return False
+        target.boundary_logits = (src_pos, src_logits)
+        delta = _tree_nbytes(src_logits)
+        if target.live_ref_only:
+            target.lease_aux_nbytes = max(0, int(target.lease_aux_nbytes) + delta)
+        else:
+            target.nbytes = max(0, int(target.nbytes) + delta)
+        return True
+
     def _release_stale_session_leases(self, newest: SessionBankEntry) -> None:
-        """A session keeps at most one lease: the one just committed (#456).
-
-        A lease exists because the snapshot alone is over the per-session byte
-        budget, so two of them are the session holding at least twice its
-        budget. And the older one is dead weight by construction: a lease is
-        single-use, and a session that commits again either consumed it (the
-        entry is an empty shell now, still holding its boundary records) or
-        could not use it and prefilled into a NEW cache, in which case the old
-        lease pins a whole paged KV that nothing will ever read. That second
-        case leaked one cache per turn: leases were exempt from supersede in
-        both directions and from per-session retention, and recorded 0 bytes,
-        so no budget could see them either. Measured on a 64 GB M4 Max: +3.7
-        GiB of active memory per turn with ``entries: 4, total_nbytes: 0``.
-
-        Called at INSERTION, never at consumption. ``put()`` inherits recurrent
-        boundary records from the longest stored prefix, and between turns that
-        prefix is the consumed lease; dropping it earlier would strip the next
-        entry's records and push a divergent turn onto a cold prefill.
-
-        Sessions without an id are left to the byte budget, which now counts
-        leases (``total_nbytes``): an agent compaction mints a new id, and
-        unrelated anonymous conversations must not release each other's state.
-        A forked conversation under one session id loses the older fork's
-        lease; that fork falls back to its durable entries, the SSD tier, or a
-        prefill. The alternative is the over-commit this replaces.
-        """
+        """Retire obsolete same-session leases while respecting active borrower
+        holds and equivalent restore coverage for sole usable donors."""
 
         session_id = newest.session_id
         if not session_id:
             return
         stale = [
             entry
-            for entry in self._entries.values()
+            for entry in list(self._entries.values())
             if entry is not newest
             and entry.live_ref_only
             and entry.session_id == session_id
         ]
         newest_is_resident = self._entries.get(newest.token_ids) is newest
+        freed_live_ref_bytes = 0
         for entry in stale:
-            if (
+            is_consumed_or_same_cache = (
+                entry.cache_ref is None or entry.cache_ref is newest.cache_ref
+            )
+            extends_entry = (
+                newest.prefix_len > entry.prefix_len
+                and newest.token_ids[: entry.prefix_len] == entry.token_ids
+            )
+            # Active borrower hold: preserve the selected donor state until the
+            # borrower releases, then complete deferred retirement cleanly.
+            if self._is_donor_held(entry.token_ids):
+                if is_consumed_or_same_cache or not extends_entry:
+                    self._defer_donor_retirement(
+                        entry,
+                        reason="superseded_session_lease",
+                        routine=is_consumed_or_same_cache,
+                    )
+                else:
+                    cover = self._any_other_resident_covers(entry, preferred=newest)
+                    if cover is not None:
+                        self._defer_donor_retirement(
+                            entry,
+                            reason="superseded_session_lease",
+                            routine=True,
+                        )
+                continue
+            cover_target: SessionBankEntry | None = None
+            if not is_consumed_or_same_cache and extends_entry and self._entry_is_usable_donor(entry):
+                # Distinct live cache extended by ``newest`` on the same session:
+                # only retire when ``newest`` (or another resident entry)
+                # equivalently covers ``entry``'s restore points, seed logits,
+                # and shifted draft history; otherwise ``entry`` is the sole
+                # usable donor for its prefix and must remain available.
+                cover_target = self._any_other_resident_covers(entry, preferred=newest)
+                if cover_target is None:
+                    continue
+                self._transfer_victim_logits_if_needed(cover_target, entry)
+            elif (
                 newest.live_ref_only
                 and newest.boundary_logits is None
                 and entry.cache_ref is newest.cache_ref
@@ -7293,29 +8363,29 @@ class SessionBank:
                 self._inherit_entry_hits(newest, entry)
             else:
                 self._sync_entry_hits(entry)
-            # Routine same-session handoffs (a lease already consumed by this
-            # turn's restore, a prompt lease advancing to generation-final on
-            # the same live cache, or a prefix strictly extended by the next
-            # turn) are normal turn progression, not capacity/memory evictions.
-            # Keep them out of eviction_log and count them in lease_handoffs;
-            # abandoning an unconsumed distinct cache (prompt divergence or
-            # refused lease fallback) still records a real eviction.
-            is_routine_handoff = (
-                entry.cache_ref is None
-                or entry.cache_ref is newest.cache_ref
-                or (
-                    newest.prefix_len >= entry.prefix_len
-                    and newest.token_ids[: entry.prefix_len] == entry.token_ids
-                )
+            is_routine_handoff = is_consumed_or_same_cache or (
+                extends_entry and cover_target is not None
             )
-            if is_routine_handoff:
-                keep_logits = (
+            keep_logits = bool(
+                (
                     newest.boundary_logits is not None
                     and newest.boundary_logits[1] is entry.logits
                 )
+                or (
+                    cover_target is not None
+                    and cover_target.boundary_logits is not None
+                    and cover_target.boundary_logits[1] is entry.logits
+                )
+            )
+            if is_routine_handoff:
+                if entry.cache_ref is not None and entry.cache_ref is not newest.cache_ref:
+                    freed_live_ref_bytes += int(entry.held_nbytes)
                 self._retire_superseded_lease(entry, keep_logits=keep_logits)
             else:
+                if entry.cache_ref is not None:
+                    freed_live_ref_bytes += int(entry.held_nbytes)
                 self._evict_entry(entry, reason="superseded_session_lease")
+        _clear_mlx_cache_after_lease_eviction(freed_live_ref_bytes)
 
     def _retire_superseded_lease(
         self, entry: SessionBankEntry, *, keep_logits: bool = False
@@ -7400,31 +8470,22 @@ class SessionBank:
         ]
         freed_live_ref_bytes = 0
         for entry in victims:
+            # Never blindly exempt anon-* or same-session leases from restore
+            # coverage: verify equivalent coverage (recurrent boundaries,
+            # shifted draft history, hidden_last, seed logits, draft rings) and
+            # respect active borrower holds before retiring any live donor.
+            if not self._replacement_covers_victim(container, entry):
+                continue
+            if self._is_donor_held(entry.token_ids):
+                self._defer_donor_retirement(
+                    entry, reason="superseded_by_longer_prefix", routine=False
+                )
+                continue
             entry_pinned = set(getattr(entry, "pinned_boundary_positions", None) or ())
             if getattr(entry, "pinned_preamble", False):
                 entry_pinned.add(entry.prefix_len)
-            victim_is_ephemeral_lease = entry.live_ref_only and (
-                not entry.session_id
-                or _is_anon_session_id(entry.session_id)
-                or entry.session_id == container.session_id
-            )
-            if container.has_recurrent and not victim_is_ephemeral_lease:
-                # Token containment alone is not state coverage. A recurrent
-                # container with only a 2K checkpoint cannot replace an exact
-                # 16K entry or a pinned system+tools boundary; keep the smaller
-                # entry unless every restore point it supplies is present in
-                # the container as well.
-                points = [
-                    entry.prefix_len,
-                    *(int(r[0]) for r in entry.gdn_boundaries),
-                    *entry_pinned,
-                ]
-                if entry.gdn_boundary_loader is not None or any(
-                    (boundary := container.recurrent_boundary_at_or_below(point)) is None
-                    or int(boundary[0]) != point
-                    for point in points
-                ):
-                    continue
+            entry_rotatable = set(getattr(entry, "rotatable_pinned_positions", None) or ())
+            transferred_logits = self._transfer_victim_logits_if_needed(container, entry)
             if entry_pinned:
                 # Never supersede a standalone pinned preamble without carrying
                 # its pinned offset protection onto the container.
@@ -7441,6 +8502,19 @@ class SessionBank:
                         container._pinned_prefix_digests[int(p)] = token_prefix_hash(
                             container.token_ids[: int(p)]
                         )
+            if entry_rotatable:
+                for p in entry_rotatable:
+                    pos = int(p)
+                    if (
+                        0 < pos <= container.prefix_len
+                        and pos not in container.pinned_boundary_positions
+                        and _restorable_boundary(container.token_ids, pos)
+                        and (
+                            not container.has_recurrent
+                            or any(int(r[0]) == pos for r in container.gdn_boundaries)
+                        )
+                    ):
+                        container.rotatable_pinned_positions.add(pos)
             entry_aux = getattr(entry, "boundary_aux_state", None)
             if isinstance(entry_aux, dict):
                 donor_freed = (
@@ -7487,7 +8561,11 @@ class SessionBank:
                 and entry.cache_ref is not container.cache_ref
             ):
                 freed_live_ref_bytes += int(entry.held_nbytes)
-            self._evict_entry(entry, reason="superseded_by_longer_prefix")
+            self._evict_entry(
+                entry,
+                reason="superseded_by_longer_prefix",
+                keep_logits=transferred_logits,
+            )
         _clear_mlx_cache_after_lease_eviction(freed_live_ref_bytes)
 
     def _insert_entry(
@@ -7528,9 +8606,11 @@ class SessionBank:
             if len(entries) <= cap:
                 continue
             refcounts = _pinned_boundary_refcounts(list(self._entries.values()))
+            held_donors = self.protected_donor_keys()
             entries.sort(
                 key=lambda entry: (
                     entry.token_ids == protected_tokens,
+                    entry.token_ids in held_donors,
                     *_entry_pinned_priority(entry, refcounts),
                     entry.last_access_s,
                     entry.created_at_s,
@@ -7538,6 +8618,11 @@ class SessionBank:
                 reverse=True,
             )
             for entry in entries[cap:]:
+                if self._is_donor_held(entry.token_ids):
+                    self._defer_donor_retirement(
+                        entry, reason="session_entry_retention", routine=False
+                    )
+                    continue
                 if entry.live_ref_only and entry.cache_ref is not None:
                     freed_live_ref_bytes += int(entry.held_nbytes)
                 self._evict_entry(entry, reason="session_entry_retention")
@@ -7648,25 +8733,34 @@ class SessionBank:
                 else:
                     return
 
+                held_donors = self.protected_donor_keys()
                 unprotected = [
                     entry
                     for entry in candidates
-                    if protected_tokens is None or entry.token_ids != protected_tokens
+                    if (protected_tokens is None or entry.token_ids != protected_tokens)
+                    and entry.token_ids not in held_donors
                 ]
                 if unprotected:
                     candidates = unprotected
-                elif len(candidates) == 1:
-                    entry = candidates[0]
-                    if (
-                        entry.nbytes > self.per_session_max_bytes
-                        or entry.nbytes > self.max_bytes
-                    ):
-                        if entry.live_ref_only and entry.cache_ref is not None:
-                            freed_live_ref_bytes += int(entry.held_nbytes)
-                        self._evict_entry(
-                            entry, reason=reason or CacheMissReason.EVICTED.value
-                        )
-                        continue
+                else:
+                    # Only protected_tokens and/or actively held donors remain:
+                    # never evict an active borrower hold; only evict an
+                    # oversized lone non-held entry.
+                    non_held = [
+                        entry for entry in candidates if entry.token_ids not in held_donors
+                    ]
+                    if len(non_held) == 1:
+                        entry = non_held[0]
+                        if (
+                            entry.nbytes > self.per_session_max_bytes
+                            or entry.nbytes > self.max_bytes
+                        ):
+                            if entry.live_ref_only and entry.cache_ref is not None:
+                                freed_live_ref_bytes += int(entry.held_nbytes)
+                            self._evict_entry(
+                                entry, reason=reason or CacheMissReason.EVICTED.value
+                            )
+                            continue
                     return
                 if not over_budget_only:
                     # Cross-session pressure prefers idle victims: a session that
@@ -7735,6 +8829,7 @@ class SessionBank:
         reason: str = "memory_pressure",
         protect_active: bool = False,
         protect_keys: Any = None,
+        protected_donor_keys: Any = None,
         protect_session_ids: Any = None,
         cancel_queued_persistence: bool = True,
     ) -> int:
@@ -7776,7 +8871,9 @@ class SessionBank:
         cancel_failure: QueuedPersistenceCancelError | None = None
         target = max(0, int(target_bytes))
         active = self._active_session_ids()
-        keep_keys = {tuple(key) for key in (protect_keys or ())}
+        keep_keys = {as_token_tuple(key) for key in (protect_keys or ())}
+        keep_keys |= {as_token_tuple(key) for key in (protected_donor_keys or ())}
+        keep_keys |= set(self.protected_donor_keys())
         keep_sessions = {str(sid) for sid in (protect_session_ids or ()) if sid}
         try:
             while self._entries and self.total_nbytes > target:
@@ -8185,21 +9282,31 @@ class SessionBank:
         *,
         keep_session_ids: Any = (),
         protect_tokens: list[int] | tuple[int, ...] | None = None,
+        protect_keys: Any = None,
+        protected_donor_keys: Any = None,
     ) -> int:
         """Bytes the bank can give back to one request, at most.
 
-        Every entry's held bytes except the sessions named (the request's
-        own, and any that are generating) and the entries the request's
-        prompt restores from: what ``shrink_for_admission`` may take for it.
+        Excludes busy sessions (``keep_session_ids``), restore sources for
+        ``protect_tokens``, explicit ``protect_keys`` / ``protected_donor_keys``,
+        internally held active borrower donors, and entries whose payload is
+        currently being read by an active SSD writer (whose release is deferred
+        until the writer exits). Queued-but-inactive persistence jobs remain
+        reclaimable and cancellable under genuine pressure.
         """
 
         keep = {str(sid) for sid in (keep_session_ids or ()) if sid}
         protected = set(self.restore_source_keys(protect_tokens)) if protect_tokens else set()
+        protected |= {as_token_tuple(key) for key in (protect_keys or ())}
+        protected |= {as_token_tuple(key) for key in (protected_donor_keys or ())}
+        protected |= set(self.protected_donor_keys())
         total = 0
         for key, entry in list(self._entries.items()):
             if entry.session_id and str(entry.session_id) in keep:
                 continue
             if key in protected:
+                continue
+            if self._persistence_active_for(entry):
                 continue
             total += int(entry.held_nbytes)
         return total
@@ -8522,6 +9629,10 @@ class SessionBank:
         started = time.perf_counter()
         outcome = "written"
         error: str | None = None
+        rewound = None
+        snapshot = None
+        mtp_snapshot = None
+        target = None
         try:
             target = entry
             if entry.live_ref_only:
@@ -8560,6 +9671,11 @@ class SessionBank:
             # Any failure leaves the release as it was: the entry is dropped.
             stored, outcome = False, "error"
             error = f"{type(exc).__name__}: {exc}"
+        finally:
+            rewound = None
+            snapshot = None
+            mtp_snapshot = None
+            target = None
         if stored:
             entry.cold_encode_completed_at = time.monotonic()
             stored = self.entry_is_durable(entry)
@@ -9232,6 +10348,7 @@ class SessionBank:
         hold_session: Callable[[str], Callable[[], None] | None] | None = None,
         reason: str = "idle_session_release",
         protect_keys: Any = (),
+        protected_donor_keys: Any = (),
         write_out_before_release: bool = False,
         write_out_max_s: float | None = None,
         durable_only: bool = False,
@@ -9292,7 +10409,9 @@ class SessionBank:
         )
         plan = self.restore_plan(protect_tokens, **(restore_identity or {}))
         protected_keys: set[tuple[int, ...]] = set(plan["keys"])
-        protected_keys.update(tuple(key) for key in (protect_keys or ()))
+        protected_keys.update(as_token_tuple(key) for key in (protect_keys or ()))
+        protected_keys.update(as_token_tuple(key) for key in (protected_donor_keys or ()))
+        protected_keys.update(self.protected_donor_keys())
 
         def group_of(entry: SessionBankEntry) -> str:
             return entry.session_id or f"anon:{entry.token_hash}"
@@ -9549,6 +10668,7 @@ class SessionBank:
         protect_tokens: list[int] | tuple[int, ...] | None = None,
         reason: str = "prefill_admission_chain",
         protect_keys: Any = None,
+        protected_donor_keys: Any = None,
         protect_session_ids: Any = None,
     ) -> tuple[int, int]:
         """Escalating eviction for the admission shed (#447).
@@ -9579,8 +10699,10 @@ class SessionBank:
         Returns ``(non_terminal_evicted, terminal_evicted)``.
         """
         target = max(0, int(target_bytes))
-        protected_keys = set(self.restore_source_keys(protect_tokens))
-        protected_keys |= {tuple(key) for key in (protect_keys or ())}
+        protected_keys = set(self.restore_source_keys(protect_tokens)) if protect_tokens else set()
+        protected_keys |= {as_token_tuple(key) for key in (protect_keys or ())}
+        protected_keys |= {as_token_tuple(key) for key in (protected_donor_keys or ())}
+        protected_keys |= set(self.protected_donor_keys())
         busy_sessions = {str(sid) for sid in (protect_session_ids or ()) if sid}
 
         cancel_failures: list[QueuedPersistenceCancelError] = []
@@ -9592,8 +10714,14 @@ class SessionBank:
                 if not candidates:
                     break
                 refcounts = _pinned_boundary_refcounts(list(self._entries.values()))
+                durable_by_id = {
+                    id(entry): self.entry_is_durable(entry) for entry in candidates
+                }
                 victim = min(
-                    candidates, key=lambda entry: order_key_fn(entry, refcounts)
+                    candidates,
+                    key=lambda entry: order_key_fn(
+                        entry, refcounts, durable_by_id[id(entry)]
+                    ),
                 )
                 before = len(self._entries)
                 try:
@@ -9616,25 +10744,19 @@ class SessionBank:
             return non_terminal, terminal
 
         def _evictable(entry) -> bool:
-            # Entries holding a live cache reference are the live session's
-            # own arrays (the same bar _supersede_contained_prefixes sets);
-            # walking one frees nothing and costs the running session its
-            # state. Measured: the first decode after such an eviction ran
-            # at 15 tok/s against 63 stock.
+            # Never evict busy sessions, entries with an active SSD writer
+            # (release would defer until writer exit, matching reclaimable_nbytes),
+            # or live-ref entries during Phase 1.
             if entry.session_id and entry.session_id in busy_sessions:
+                return False
+            if self._persistence_active_for(entry):
                 return False
             return entry.cache_ref is None and not entry.live_ref_only
 
         def _evictable_under_deficit(entry) -> bool:
-            # Phase 2 only (#456). The bar above protects the session that is
-            # about to restore, and ``protected_keys`` already names that
-            # entry. Every OTHER lease pins a cache no running request reads:
-            # a restore takes the reference away from its entry, so a session
-            # that is generating holds none. Those leases were the memory the
-            # shed could not reach ("bank 0, nothing sheddable", then a 507
-            # that only a restart cleared). Releasing one costs that session
-            # a disk restore or a prefill on its next turn.
             if entry.session_id and entry.session_id in busy_sessions:
+                return False
+            if self._persistence_active_for(entry):
                 return False
             return _evictable(entry) or entry.live_ref_only
 
@@ -9654,8 +10776,9 @@ class SessionBank:
 
         non_terminal = _walk(
             _non_terminal_candidates,
-            lambda entry, refcounts: (
+            lambda entry, refcounts, is_durable: (
                 *_entry_pinned_priority(entry, refcounts),
+                not is_durable,
                 entry.last_access_s,
                 -entry.held_nbytes,
                 entry.created_at_s,
@@ -9671,9 +10794,10 @@ class SessionBank:
                 for key, entry in self._entries.items()
                 if key not in protected_keys and _evictable_under_deficit(entry)
             ],
-            lambda entry, refcounts: (
+            lambda entry, refcounts, is_durable: (
                 entry.session_id in active,
                 *_entry_pinned_priority(entry, refcounts),
+                not is_durable,
                 entry.last_access_s,
                 -entry.held_nbytes,
                 entry.created_at_s,
@@ -9687,6 +10811,7 @@ class SessionBank:
         *,
         reason: str,
         cancel_queued_persistence: bool = False,
+        keep_logits: bool = False,
     ) -> None:
         """Take ``entry`` out of RAM. With ``cancel_queued_persistence`` (the
         memory-pressure paths) its own queued settle and SSD encode go too:
@@ -9725,7 +10850,7 @@ class SessionBank:
                 persistence_cancelled = exc.cancelled
                 cancel_error = exc
         if cancel_error is None:
-            self._release_evicted_entry_payload(entry)
+            self._release_evicted_entry_payload(entry, keep_logits=keep_logits)
         record = {
             "reason": reason,
             "session_id": entry.session_id,

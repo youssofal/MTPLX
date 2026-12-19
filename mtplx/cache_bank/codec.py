@@ -99,6 +99,7 @@ class DecodedPayload:
     cache_snapshot_prefix_len: int | None = None
     mtp_history_snapshot_prefix_len: int | None = None
     pinned_boundary_positions: tuple[int, ...] = ()
+    rotatable_pinned_positions: tuple[int, ...] = ()
     pinned_preamble: bool = False
     boundary_aux_state: dict[int, dict[Any, Any]] = field(default_factory=dict)
     reply_fold_snapshots: dict[int, Any] = field(default_factory=dict)
@@ -559,6 +560,7 @@ def build_payload_spec(
     gdn_boundaries: tuple | list | None = None,
     has_recurrent: bool | None = None,
     pinned_boundary_positions: tuple[int, ...] | list[int] | set[int] | None = None,
+    rotatable_pinned_positions: tuple[int, ...] | list[int] | set[int] | None = None,
     pinned_preamble: bool = False,
     boundary_aux_state: dict[int, dict[Any, Any]] | None = None,
     reply_fold_snapshots: dict[int, Any] | list[Any] | tuple[Any, ...] | None = None,
@@ -605,6 +607,10 @@ def build_payload_spec(
         spec["pinned_boundary_positions"] = sorted(
             {int(pos) for pos in pinned_boundary_positions if int(pos) > 0}
         )
+    if rotatable_pinned_positions:
+        spec["rotatable_pinned_positions"] = sorted(
+            {int(pos) for pos in rotatable_pinned_positions if int(pos) > 0}
+        )
     if pinned_preamble:
         spec["pinned_preamble"] = True
     if boundary_aux_state:
@@ -637,6 +643,7 @@ def stage_payload(
     unit_bytes: int | None = None,
     on_unit: Callable[[str, float, int], None] | None = None,
     pinned_boundary_positions: tuple[int, ...] | list[int] | set[int] | None = None,
+    rotatable_pinned_positions: tuple[int, ...] | list[int] | set[int] | None = None,
     pinned_preamble: bool = False,
     boundary_aux_state: dict[int, dict[Any, Any]] | None = None,
     reply_fold_snapshots: dict[int, Any] | list[Any] | tuple[Any, ...] | None = None,
@@ -662,6 +669,7 @@ def stage_payload(
         gdn_boundaries=gdn_boundaries,
         has_recurrent=has_recurrent,
         pinned_boundary_positions=pinned_boundary_positions,
+        rotatable_pinned_positions=rotatable_pinned_positions,
         pinned_preamble=pinned_preamble,
         boundary_aux_state=boundary_aux_state,
         reply_fold_snapshots=reply_fold_snapshots,
@@ -831,6 +839,10 @@ def encode_staged_payload(
         spec["pinned_boundary_positions"] = [
             int(pos) for pos in tree["pinned_boundary_positions"]
         ]
+    if "rotatable_pinned_positions" in tree:
+        spec["rotatable_pinned_positions"] = [
+            int(pos) for pos in tree["rotatable_pinned_positions"]
+        ]
     if tree.get("pinned_preamble"):
         spec["pinned_preamble"] = True
     raw_aux = tree.get("boundary_aux_state")
@@ -866,6 +878,7 @@ def encode_payload(
     on_unit: Callable[[str, float, int], None] | None = None,
     reuse: dict[tuple, dict[str, Any]] | None = None,
     pinned_boundary_positions: tuple[int, ...] | list[int] | set[int] | None = None,
+    rotatable_pinned_positions: tuple[int, ...] | list[int] | set[int] | None = None,
     pinned_preamble: bool = False,
     boundary_aux_state: dict[int, dict[Any, Any]] | None = None,
     reply_fold_snapshots: dict[int, Any] | list[Any] | tuple[Any, ...] | None = None,
@@ -886,6 +899,7 @@ def encode_payload(
         gdn_boundaries=gdn_boundaries,
         has_recurrent=has_recurrent,
         pinned_boundary_positions=pinned_boundary_positions,
+        rotatable_pinned_positions=rotatable_pinned_positions,
         pinned_preamble=pinned_preamble,
         boundary_aux_state=boundary_aux_state,
         reply_fold_snapshots=reply_fold_snapshots,
@@ -982,6 +996,9 @@ def decode_payload(
     pinned_positions = tuple(
         sorted({int(p) for p in (spec.get("pinned_boundary_positions") or ()) if int(p) > 0})
     )
+    rotatable_positions = tuple(
+        sorted({int(p) for p in (spec.get("rotatable_pinned_positions") or ()) if int(p) > 0})
+    )
     boundary_aux_state = _decode_boundary_aux_map(spec, read_tensor)
     reply_fold_snapshots = _decode_reply_fold_map(spec, read_tensor)
     decoded = DecodedPayload(
@@ -992,6 +1009,7 @@ def decode_payload(
         gdn_boundaries=gdn_boundaries,
         has_recurrent=bool(spec.get("has_recurrent", False)),
         pinned_boundary_positions=pinned_positions,
+        rotatable_pinned_positions=rotatable_positions,
         pinned_preamble=bool(spec.get("pinned_preamble", False)),
         boundary_aux_state=boundary_aux_state,
         reply_fold_snapshots=reply_fold_snapshots,
@@ -1026,9 +1044,16 @@ def decode_payload_prefix(
         if mtp_history_prefix_len is None
         else max(0, int(mtp_history_prefix_len))
     )
+    has_recurrent = bool(spec.get("has_recurrent", False))
     selected_boundary = _gdn_boundary_spec_at_or_below(
         spec, boundary_prefix_len
     )
+    if has_recurrent and selected_boundary is None:
+        raise ValueError(
+            "Partial prefix decode requires a real recurrent boundary "
+            f"(requested boundary_prefix_len={boundary_prefix_len!r}, "
+            f"cache_prefix_len={cache_prefix_len})"
+        )
     boundary_states = (
         selected_boundary.get("states") if selected_boundary is not None else None
     )
@@ -1092,6 +1117,9 @@ def decode_payload_prefix(
     pinned_positions = tuple(
         sorted({int(p) for p in (spec.get("pinned_boundary_positions") or ()) if int(p) > 0})
     )
+    rotatable_positions = tuple(
+        sorted({int(p) for p in (spec.get("rotatable_pinned_positions") or ()) if int(p) > 0})
+    )
     decoded = DecodedPayload(
         cache_snapshot=cache_snapshot,
         # These are small final-token tensors and remain useful to callers
@@ -1101,10 +1129,11 @@ def decode_payload_prefix(
         hidden=decode_tree(spec["hidden"], read_tensor),
         mtp_history_snapshot=mtp_history_snapshot,
         gdn_boundaries=boundaries,
-        has_recurrent=bool(spec.get("has_recurrent", False)),
+        has_recurrent=has_recurrent,
         cache_snapshot_prefix_len=cache_prefix_len,
         mtp_history_snapshot_prefix_len=mtp_prefix_len,
         pinned_boundary_positions=pinned_positions,
+        rotatable_pinned_positions=rotatable_positions,
         pinned_preamble=bool(spec.get("pinned_preamble", False)),
         boundary_aux_state=_decode_boundary_aux_map(
             spec, read_tensor, only_positions=keep_aux_positions

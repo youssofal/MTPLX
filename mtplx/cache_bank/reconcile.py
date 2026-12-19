@@ -333,27 +333,36 @@ class _Walk:
                 self.note_orphan(cand)
                 self.keep_candidate(cand)
             return
-        with self.lock:
-            self.refresh_manifest_if_changed()
-            protected_dirs: set[str] = set()
-            protected_hashes: set[str] = set()
-            if self.protected is not None:
-                protected_dirs, protected_hashes = self.protected()
-            for cand in candidates:
-                claimed = False
-                if cand.kind == "entry_dir":
-                    claimed = cand.key in self.entry_dirs or cand.key in protected_dirs
-                elif cand.kind == "blob":
-                    claimed = cand.key in self.blob_hashes or cand.key in protected_hashes
-                if claimed:
-                    self.report.protected_skipped += 1
-                    self.keep_candidate(cand)
-                    continue
-                self.note_orphan(cand)
-                self.remove(cand)
-            if stop_at is not None:
-                for parent in {cand.path.parent for cand in candidates}:
-                    prune_empty_parents(parent, stop_at=stop_at)
+        batch_size = 64
+        for offset in range(0, len(candidates), batch_size):
+            if offset > 0:
+                if self.on_yield is not None:
+                    self.on_yield()
+                if self.should_stop is not None and self.should_stop():
+                    self.report.interrupted = True
+                    return
+            chunk = candidates[offset : offset + batch_size]
+            with self.lock:
+                self.refresh_manifest_if_changed()
+                protected_dirs: set[str] = set()
+                protected_hashes: set[str] = set()
+                if self.protected is not None:
+                    protected_dirs, protected_hashes = self.protected()
+                for cand in chunk:
+                    claimed = False
+                    if cand.kind == "entry_dir":
+                        claimed = cand.key in self.entry_dirs or cand.key in protected_dirs
+                    elif cand.kind == "blob":
+                        claimed = cand.key in self.blob_hashes or cand.key in protected_hashes
+                    if claimed:
+                        self.report.protected_skipped += 1
+                        self.keep_candidate(cand)
+                        continue
+                    self.note_orphan(cand)
+                    self.remove(cand)
+                if stop_at is not None:
+                    for parent in {cand.path.parent for cand in chunk}:
+                        prune_empty_parents(parent, stop_at=stop_at)
 
     def remove(self, cand: _Candidate) -> None:
         r = self.report

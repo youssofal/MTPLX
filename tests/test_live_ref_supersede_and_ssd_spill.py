@@ -178,11 +178,22 @@ def _put_lease(
 @pytest.mark.parametrize("recurrent", [False, True], ids=["attention", "hybrid_gdn"])
 def test_live_ref_supersedes_shorter_cross_anon_leases_and_releases_refs(recurrent: bool):
     bank = SessionBank(max_entries=16, max_bytes=64 * GIB, per_session_max_bytes=2 * GIB)
-    b1 = [(10, CacheSnapshot((), ()), None)] if recurrent else None
-    b2 = [(12, CacheSnapshot((), ()), None)] if recurrent else None
-    b3 = [(16, CacheSnapshot((), ()), None)] if recurrent else None
 
-    mtp1 = [_LiveKV(64 * MIB, offset=20)]
+    def _rec_boundary(pos: int):
+        snap = CacheSnapshot(
+            states=(None, mx.full((1, 4), float(pos), dtype=mx.float16)),
+            meta_states=(None, None),
+        )
+        hidden = mx.full((1, 1, 4), float(pos), dtype=mx.float16)
+        return (pos, snap, hidden)
+
+    b1 = [_rec_boundary(10)] if recurrent else None
+    # Covered replacement supplies every restore point of e1 (10 and 20) with
+    # valid recurrent state and boundary hidden_last plus committed MTP history.
+    b2 = [_rec_boundary(10), _rec_boundary(20)] if recurrent else None
+    b3 = [_rec_boundary(10), _rec_boundary(20), _rec_boundary(24)] if recurrent else None
+
+    mtp1 = [_LiveKV(64 * MIB, offset=19)]
     e1, c1 = _put_lease(
         bank,
         range(20),
@@ -195,7 +206,7 @@ def test_live_ref_supersedes_shorter_cross_anon_leases_and_releases_refs(recurre
     ref_mtp1 = weakref.ref(mtp1[0])
     del c1, mtp1
 
-    mtp2 = [_LiveKV(64 * MIB, offset=24)]
+    mtp2 = [_LiveKV(64 * MIB, offset=23)]
     e2, c2 = _put_lease(
         bank,
         range(24),
@@ -215,11 +226,13 @@ def test_live_ref_supersedes_shorter_cross_anon_leases_and_releases_refs(recurre
     assert bank.eviction_log[-1]["reason"] == "superseded_by_longer_prefix"
     assert bank.eviction_log[-1]["session_id"] == "anon-f6a3"
 
+    mtp3 = [_LiveKV(64 * MIB, offset=29)]
     e3, _c3 = _put_lease(
         bank,
         range(30),
         session_id="anon-3b27",
         recurrent=recurrent,
+        mtp_cache=mtp3,
         gdn_boundaries=b3,
     )
     assert len(bank) == 1
@@ -227,6 +240,30 @@ def test_live_ref_supersedes_shorter_cross_anon_leases_and_releases_refs(recurre
     assert e2.cache_ref is None and e2.mtp_history_cache_ref is None
     assert _released(ref_c2) and _released(ref_mtp2)
     assert bank.total_nbytes == e3.held_nbytes
+
+    # Certify the surviving covered replacement actually serves a subsequent
+    # prefix restore at e2's exact boundary (24) with shifted draft history.
+    served: dict = {}
+    restored = bank.restore_entry_prefix_cache(
+        RUNTIME,
+        e3,
+        24,
+        mode="reference",
+        session_id="anon-3b27",
+        served_out=served,
+        restore_mtp=True,
+    )
+    assert restored is not None
+    r_cache, r_mtp, r_mode, r_point, r_hidden = restored
+    assert r_mode == "reference_lease"
+    assert r_point == 24
+    assert r_mtp is not None and r_mtp[0].offset == 23
+    if recurrent:
+        assert r_hidden is not None
+        assert served["boundary_used"] is True
+        assert r_cache[0].offset == 24
+    else:
+        assert r_cache[0].offset == 23
 
 
 def test_live_ref_supersede_keeps_policy_mismatched_and_divergent_leases():
@@ -318,16 +355,169 @@ def test_live_ref_fork_does_not_supersede_named_parent_below_budget(
     assert set(bank._entries) == {ext.token_ids, fork.token_ids}
     assert parent.cache_ref is None
 
-    # Cross-anon-* clone chains still supersede cleanly.
+    # Cross-anon-* clone chains still supersede cleanly when covered.
+    b_anon2 = (
+        [(10, CacheSnapshot((None, mx.zeros((1, 4), dtype=mx.float16)), (None, None)), None)]
+        if recurrent
+        else None
+    )
     anon1, _ = _put_lease(
         bank, range(100, 110), session_id="anon-chain-1", nbytes=2 * GIB, recurrent=recurrent
     )
     anon2, _ = _put_lease(
-        bank, range(100, 115), session_id="anon-chain-2", nbytes=2 * GIB, recurrent=recurrent
+        bank,
+        range(100, 115),
+        session_id="anon-chain-2",
+        nbytes=2 * GIB,
+        recurrent=recurrent,
+        gdn_boundaries=b_anon2,
     )
     assert anon1.token_ids not in bank._entries
     assert anon1.cache_ref is None
     assert anon2.token_ids in bank._entries
+
+
+@pytest.mark.parametrize(
+    "same_session", [True, False], ids=["same_session_retire", "cross_anon_supersede"]
+)
+def test_sole_usable_donor_preserved_without_covering_boundary_and_restores(
+    same_session: bool,
+):
+    """Stage 0 guarantee: inserting a distinct longer recurrent lease without a
+    boundary at the shorter lease's end must NOT retire or supersede the sole
+    usable donor (neither in same-session retirement nor in cross-anon supersede)."""
+    bank = SessionBank(max_entries=16, max_bytes=64 * GIB, per_session_max_bytes=16 * GIB)
+    sid1 = "sess-donor" if same_session else "anon-donor-1"
+    sid2 = "sess-donor" if same_session else "anon-donor-2"
+
+    e1, _c1 = _put_lease(
+        bank,
+        range(16),
+        session_id=sid1,
+        nbytes=3 * GIB,
+        recurrent=True,
+        gdn_boundaries=[(8, CacheSnapshot((None, mx.zeros((1, 4))), (None, None)), None)],
+    )
+    # Distinct 30-token lease with NO recurrent boundary at 16.
+    e2, _c2 = _put_lease(
+        bank,
+        range(30),
+        session_id=sid2,
+        nbytes=3 * GIB,
+        recurrent=True,
+        gdn_boundaries=[(8, CacheSnapshot((None, mx.zeros((1, 4))), (None, None)), None)],
+    )
+
+    assert e1.token_ids in bank._entries
+    assert e2.token_ids in bank._entries
+    assert e1.cache_ref is not None
+
+    # Real subsequent restore of the 16-token prefix succeeds via the preserved donor.
+    restored = bank.restore(
+        RUNTIME,
+        list(range(16)) + [999],
+        mode="reference",
+        session_id=sid1,
+        template_hash="tpl-a",
+        policy_fingerprint="thinking=1;effort=high",
+    )
+    assert restored is not None
+    assert restored.entry is e1
+    assert restored.restore_mode == "reference_lease"
+
+
+@pytest.mark.parametrize(
+    "same_session", [True, False], ids=["same_session_retire", "cross_anon_supersede"]
+)
+def test_missing_shifted_draft_history_blocks_retirement_and_supersede(
+    same_session: bool,
+):
+    """Stage 0 guarantee: a longer lease missing committed/shifted draft history
+    (or boundary hidden_last on hybrid models) cannot retire a shorter donor that
+    carries committed MTP history."""
+    bank = SessionBank(max_entries=16, max_bytes=64 * GIB, per_session_max_bytes=16 * GIB)
+    sid1 = "sess-mtp" if same_session else "anon-mtp-1"
+    sid2 = "sess-mtp" if same_session else "anon-mtp-2"
+
+    mtp1 = [_LiveKV(64 * MIB, offset=19)]
+    e1, _c1 = _put_lease(
+        bank,
+        range(20),
+        session_id=sid1,
+        nbytes=3 * GIB,
+        recurrent=True,
+        mtp_cache=mtp1,
+    )
+    # Longer lease has a boundary at 20, but NO committed MTP history and NO hidden_last.
+    e2, _c2 = _put_lease(
+        bank,
+        range(30),
+        session_id=sid2,
+        nbytes=3 * GIB,
+        recurrent=True,
+        mtp_cache=None,
+        gdn_boundaries=[(20, CacheSnapshot((None, mx.zeros((1, 4))), (None, None)), None)],
+    )
+    assert e1.token_ids in bank._entries
+    assert e2.token_ids in bank._entries
+
+    # Real subsequent restore requiring committed MTP history succeeds via e1.
+    restored = bank.restore(
+        RUNTIME,
+        list(range(20)) + [500],
+        mode="reference",
+        session_id=sid1,
+        template_hash="tpl-a",
+        policy_fingerprint="thinking=1;effort=high",
+        require_mtp_history=True,
+    )
+    assert restored is not None
+    assert restored.entry is e1
+    assert restored.mtp_history_cache is not None and restored.mtp_history_cache[0].offset == 19
+
+
+def test_active_borrower_hold_spares_donor_and_retires_cleanly_on_release():
+    """Stage 0 guarantee: an active borrower hold spares a donor through
+    same-session retirement, supersession, and per-session retention, allows a
+    subsequent restore while held, and retires the obsolete lease once released."""
+    bank = SessionBank(max_entries=16, max_bytes=64 * GIB, per_session_max_bytes=16 * GIB)
+    bank.per_session_max_entries = 1
+
+    e1, c1 = _put_lease(bank, range(16), session_id="sess-hold", nbytes=3 * GIB, recurrent=False)
+    ref_c1 = weakref.ref(c1[0])
+    del c1
+
+    release = bank.acquire_donor_hold(e1.token_ids)
+    try:
+        # Insert a fully covering same-session extension AND a divergent lease
+        # (triggering same-session retirement, supersession, AND retention cap=1).
+        e2, _c2 = _put_lease(
+            bank, range(24), session_id="sess-hold", nbytes=3 * GIB, recurrent=False
+        )
+        assert e1.token_ids in bank._entries
+        assert e2.token_ids in bank._entries
+        assert e1.cache_ref is not None
+        assert e1.token_ids in bank.protected_donor_keys()
+
+        # Real borrower restore succeeds while the hold is active.
+        restored = bank.restore(
+            RUNTIME,
+            list(range(16)) + [777],
+            mode="reference",
+            session_id="sess-hold",
+            template_hash="tpl-a",
+            policy_fingerprint="thinking=1;effort=high",
+        )
+        assert restored is not None and restored.entry is e1
+    finally:
+        release()
+
+    # Once the final hold drops, deferred retirement cleans up e1 immediately
+    # so obsolete caches never accumulate.
+    assert e1.token_ids not in bank._entries
+    assert e1.token_ids not in bank.protected_donor_keys()
+    del restored
+    assert _released(ref_c1)
 
 
 def test_per_session_entry_retention_caps_live_ref_entries():
