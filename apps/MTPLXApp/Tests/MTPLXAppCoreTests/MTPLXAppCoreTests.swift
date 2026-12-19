@@ -2241,7 +2241,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--app-launch-id", "hermes-launch"]))
         XCTAssertEqual(command.environment["MTPLX_CLIENT"], "hermes")
         XCTAssertEqual(command.environment["MTPLX_VLLM_METAL_PAGED_GQA_SDPA_ROUTE"], "async_per_head")
-        XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"], "32")
+        XCTAssertNil(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"])
     }
 
     func testCommandBuilderHermesHonorsExplicitSchedulingPreset() throws {
@@ -2625,7 +2625,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--preserve-thinking", "auto"]))
         XCTAssertEqual(command.environment["MTPLX_VLLM_METAL_PAGED_GQA_SDPA_ROUTE"], "async_per_head")
         XCTAssertNil(command.environment["MTPLX_VLLM_METAL_PAGED_GQA_SDPA_MIN_CONTEXT"])
-        XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"], "32")
+        XCTAssertNil(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"])
         XCTAssertNil(command.environment["MTPLX_LONG_CONTEXT_MTP_DEPTH_POLICY"])
         XCTAssertNil(command.environment["MTPLX_LONG_CONTEXT_MTP_DEPTH_THRESHOLD"])
         XCTAssertNil(command.environment["MTPLX_LONG_CONTEXT_MTP_DEPTH"])
@@ -2933,7 +2933,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertNil(command.environment["MTPLX_VLLM_METAL_PAGED_GQA_SDPA_MIN_Q"])
         XCTAssertNil(command.environment["MTPLX_VLLM_METAL_PAGED_GQA_SDPA_MAX_Q"])
         XCTAssertEqual(command.environment["MTPLX_SESSION_BLOCK_PREFIX_RESTORE"], "1")
-        XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"], "32")
+        XCTAssertNil(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"])
         // "auto": the engine budgets half the post-model RAM surplus.
         XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_MAX_BYTES"], "auto")
         XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_PER_SESSION_BYTES"], "auto")
@@ -2972,7 +2972,7 @@ final class MTPLXAppCoreTests: XCTestCase {
             launchID: "opencode-launch"
         )
 
-        XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"], "6")
+        XCTAssertNil(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"])
         XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_MAX_BYTES"], "auto")
         XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_PER_SESSION_BYTES"], "auto")
         XCTAssertEqual(command.environment["MTPLX_VLLM_METAL_PAGED_GQA_SDPA_ROUTE"], "async_per_head")
@@ -4987,6 +4987,51 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         XCTAssertEqual(command.environment["MTPLX_MEMORY_LIMIT_BYTES"], "124554051584")
         XCTAssertEqual(command.environment["MTPLX_ALLOW_SWAP"], "1")
+        XCTAssertTrue(command.arguments.containsInOrder(["--memory-limit", "116G"]))
+    }
+
+    func testServeCommandCarriesMemoryLimitMaxAcrossArgvAndEnvironment() throws {
+        let fake = try makeExecutable(named: "mtplx")
+        let builder = MTPLXCommandBuilder(
+            environment: ["PATH": fake.deletingLastPathComponent().path]
+        )
+        let command = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(
+                executablePath: fake.path,
+                model: "/models/qwen",
+                memoryLimitMax: true
+            ),
+            target: .pi,
+            launchID: "memory-max-548"
+        )
+
+        XCTAssertEqual(command.environment["MTPLX_MEMORY_LIMIT_BYTES"], "max")
+        XCTAssertTrue(command.arguments.containsInOrder(["--memory-limit", "max"]))
+        XCTAssertNil(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"])
+
+        // Round-trip persistence of memory_limit_max.
+        let url = temporaryDirectory().appendingPathComponent("settings-max.json")
+        let store = MTPLXSettingsStore(settingsURL: url)
+        try store.save(MTPLXAppConfiguration(model: "/models/qwen", memoryLimitMax: true))
+        let reloaded = try store.load()
+        XCTAssertNil(reloaded.memoryLimitGB)
+        XCTAssertTrue(reloaded.memoryLimitMax)
+
+        // Explicit GB takes precedence over memoryLimitMax.
+        let explicitWins = MTPLXAppConfiguration(
+            model: "/models/qwen",
+            memoryLimitGB: 104,
+            memoryLimitMax: true
+        )
+        XCTAssertEqual(explicitWins.memoryLimitGB, 104)
+        XCTAssertFalse(explicitWins.memoryLimitMax)
+        XCTAssertEqual(
+            MTPLXAppConfiguration.memoryLimitCLIValue(
+                memoryLimitGB: explicitWins.memoryLimitGB,
+                memoryLimitMax: explicitWins.memoryLimitMax
+            ),
+            "104G"
+        )
     }
 
     func testServeCommandOmitsMemoryOverridesWhenTheCardIsUntouched() throws {
@@ -5005,6 +5050,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         XCTAssertNil(command.environment["MTPLX_MEMORY_LIMIT_BYTES"])
         XCTAssertNil(command.environment["MTPLX_ALLOW_SWAP"])
+        XCTAssertFalse(command.arguments.contains("--memory-limit"))
     }
 
     func testSettingsStoreRoundTripsConfiguration() throws {

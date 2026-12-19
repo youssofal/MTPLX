@@ -317,13 +317,6 @@ AGENT_CLIENT_LANE_DEFAULTS: dict[str, dict[str, Any]] = {
 _OPENCODE_HIGH_MEMORY_THRESHOLD_BYTES = 96 * 1024**3
 _OPENCODE_HIGH_MEMORY_MAX_BYTES = "24G"
 _OPENCODE_HIGH_MEMORY_PER_SESSION_BYTES = "16G"
-_OPENCODE_DEFAULT_MAX_ENTRIES = "6"
-# 2026-07-04 multitask finding: one busy OpenCode conversation banked 13
-# entries (20.6 GB) before prefix-supersede landed; 16 slots left nothing for
-# a second or third project. With supersede a conversation settles around
-# 2-4 live entries, so 32 slots hold several projects warm while the 24G
-# byte budget remains the real guard.
-_OPENCODE_HIGH_MEMORY_MAX_ENTRIES = "32"
 
 
 def _detect_total_ram_bytes_for_opencode_defaults() -> int | None:
@@ -349,10 +342,11 @@ def _opencode_memory_env_defaults() -> dict[str, str]:
 
     One block for OpenCode, Pi and Hermes from every entry point, in
     lockstep with the app's codingAgentRuntimeEnvironment: the long-context
-    route (route only, issue #228), block-prefix restore, 6 or 32 bank
-    entries by RAM, "auto" bank budgets (founder memory ruling 2026-07-05),
-    the live-frontier pair, hybrid tool prompts. The read-inspection
-    compaction battery stays gone (#282).
+    route (route only, issue #228), block-prefix restore, automatic session
+    bank entry cap owned by the engine (no launcher preset hard cap), "auto"
+    bank budgets (founder memory ruling 2026-07-05), the live-frontier pair,
+    hybrid tool prompts. The read-inspection compaction battery stays gone
+    (#282).
     """
 
     from mtplx.launch_lane import agent_env_block
@@ -4117,6 +4111,315 @@ def cmd_gc_public(args: Any) -> int:
     if not apply and (orphan_entries or orphan_blobs or report["evicted_entries_bytes"]):
         lines.append("Re-run with --apply to delete.")
     emit(report, lines=lines)
+    return 0
+
+
+OPTIMIZE_NGRAM_MIN_FREE_GIB_FLOOR = 60.0
+
+
+def _existing_disk_probe_dir(path: Path) -> Path:
+    cursor = path
+    while not cursor.exists() and cursor.parent != cursor:
+        cursor = cursor.parent
+    return cursor
+
+
+def _default_optimize_ngram_output_path(pack_name: str, header_sha256: str) -> Path:
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(pack_name or "")).strip("-")
+    if not safe_name:
+        safe_name = "ngram"
+    short_hash = str(header_sha256 or "")[:12] or "cache"
+    return (
+        Path.home()
+        / ".mtplx"
+        / "cache"
+        / "ngram-rows"
+        / f"{safe_name}-{short_hash}.ngram-rows.safetensors"
+    )
+
+
+def cmd_optimize_ngram_public(args: Any) -> int:
+    """Build an optional bit-exact interleaved SSD n-gram row cache.
+
+    Delegates lazily to ``mtplx.ngram_row_layout`` so parser/help paths never
+    import numpy or MLX. Enforces a >=60 GiB free-disk floor, preserves
+    original and segmented packs untouched, and fails explicitly on bad paths.
+    """
+    import struct
+
+    json_output = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    chunk_rows = int(getattr(args, "chunk_rows", 262144) or 262144)
+    raw_min_free = getattr(args, "min_free_gib", OPTIMIZE_NGRAM_MIN_FREE_GIB_FLOOR)
+
+    def emit(payload: dict[str, Any], *, lines: list[str], err: bool = False) -> None:
+        if json_output:
+            _print(payload)
+        else:
+            stream = sys.stderr if err else sys.stdout
+            for line in lines:
+                print(line, file=stream)
+
+    def fail(
+        code: str,
+        detail: str,
+        *,
+        exit_code: int = 2,
+        extra: dict[str, Any] | None = None,
+    ) -> int:
+        payload: dict[str, Any] = {
+            "ok": False,
+            "error": code,
+            "detail": detail,
+            "dry_run": dry_run,
+        }
+        if extra:
+            payload.update(extra)
+        emit(payload, lines=[f"Error: {detail}"], err=True)
+        return exit_code
+
+    try:
+        min_free_gib = float(raw_min_free)
+    except (TypeError, ValueError):
+        return fail(
+            "invalid_min_free_gib",
+            f"--min-free-gib must be a number >= {OPTIMIZE_NGRAM_MIN_FREE_GIB_FLOOR:g}",
+        )
+    if min_free_gib != min_free_gib or min_free_gib < OPTIMIZE_NGRAM_MIN_FREE_GIB_FLOOR:
+        return fail(
+            "invalid_min_free_gib",
+            f"--min-free-gib must be at least {OPTIMIZE_NGRAM_MIN_FREE_GIB_FLOOR:g} GiB",
+        )
+    if chunk_rows <= 0:
+        return fail("invalid_chunk_rows", "--chunk-rows must be a positive integer")
+
+    raw_source = str(getattr(args, "source", "") or "").strip()
+    if not raw_source:
+        return fail("invalid_source", "Source path is required")
+    source_input = Path(raw_source).expanduser()
+    if not source_input.exists():
+        return fail(
+            "source_not_found",
+            f"Source path does not exist: {source_input}",
+            extra={"source": str(source_input)},
+        )
+
+    from mtplx import ngram_row_layout
+
+    if source_input.is_dir():
+        single_table = source_input / "ngram-table.safetensors"
+        segmented = sorted(
+            list(source_input.glob("ngram-table-shard-*.safetensors"))
+            + list(source_input.glob("ngram-table-layer-*.safetensors"))
+        )
+        if single_table.is_file():
+            source_file = single_table.resolve()
+            pack_name = source_input.name
+        elif segmented:
+            return fail(
+                "segmented_ngram_source",
+                (
+                    f"Segmented n-gram table found in {source_input} "
+                    f"({len(segmented)} shard/layer file(s)); segmented sources "
+                    "are preserved unchanged and cannot be converted as a single file."
+                ),
+                extra={
+                    "source": str(source_input),
+                    "segmented_files": [str(p) for p in segmented],
+                },
+            )
+        else:
+            return fail(
+                "ngram_table_not_found",
+                f"No ngram-table.safetensors found in directory: {source_input}",
+                extra={"source": str(source_input)},
+            )
+    elif source_input.is_file():
+        source_file = source_input.resolve()
+        pack_name = source_file.parent.name or source_file.stem
+    else:
+        return fail(
+            "invalid_source",
+            f"Source path is neither a file nor a directory: {source_input}",
+            extra={"source": str(source_input)},
+        )
+
+    try:
+        hdr, _data_start = ngram_row_layout.header(source_file)
+        source_ident = ngram_row_layout.identity(source_file)
+        parts = [
+            (name, hdr["ngram." + name])
+            for name in ("weight", "scales", "biases")
+            if "ngram." + name in hdr
+        ]
+        if not parts:
+            raise ValueError("Source contains no n-gram table tensors (ngram.weight/scales/biases)")
+        rows = int(parts[0][1]["shape"][0])
+        row_bytes = 0
+        for _name, info in parts:
+            dtype = ngram_row_layout.DTYPES[info["dtype"]]
+            shape = tuple(info["shape"])
+            if len(shape) != 2 or int(shape[0]) != rows:
+                raise ValueError("N-gram matrices must be 2D with identical row counts")
+            row_bytes += int(shape[1]) * int(dtype.itemsize)
+        if rows <= 0 or row_bytes <= 0:
+            raise ValueError("N-gram table has empty geometry")
+    except (OSError, ValueError, KeyError, TypeError, struct.error, json.JSONDecodeError) as exc:
+        return fail(
+            "invalid_ngram_source",
+            f"Invalid n-gram source {source_file}: {exc}",
+            extra={"source": str(source_file)},
+        )
+
+    raw_out = getattr(args, "out", None)
+    if raw_out is not None:
+        out_text = str(raw_out).strip()
+        if not out_text:
+            return fail("invalid_output", "--out path cannot be empty")
+        output_path = _absolute_user_path(out_text)
+    else:
+        output_path = _default_optimize_ngram_output_path(
+            pack_name, str(source_ident.get("header_sha256", ""))
+        )
+
+    if output_path.exists() and output_path.is_dir():
+        return fail(
+            "output_is_directory",
+            f"Output path is a directory: {output_path}",
+            extra={"source": str(source_file), "output": str(output_path)},
+        )
+    try:
+        same_as_source = output_path.resolve() == source_file
+    except OSError:
+        same_as_source = output_path == source_file
+    if same_as_source:
+        return fail(
+            "output_matches_source",
+            "Output path must differ from the source n-gram table",
+            extra={"source": str(source_file), "output": str(output_path)},
+        )
+    if output_path.exists():
+        return fail(
+            "output_exists",
+            f"Output path already exists (existing files are never overwritten): {output_path}",
+            extra={"source": str(source_file), "output": str(output_path)},
+        )
+
+    payload_bytes = int(rows) * int(row_bytes)
+    estimated_output_bytes = payload_bytes + 4096
+    min_free_bytes = int(min_free_gib * (1024**3))
+    disk_probe_dir = _existing_disk_probe_dir(output_path.parent)
+    try:
+        usage = shutil.disk_usage(disk_probe_dir)
+        free_bytes = int(usage.free)
+    except OSError as exc:
+        return fail(
+            "disk_preflight_failed",
+            f"Unable to inspect free disk space at {disk_probe_dir}: {exc}",
+            exit_code=1,
+            extra={"source": str(source_file), "output": str(output_path)},
+        )
+    remaining_after_bytes = free_bytes - estimated_output_bytes
+    disk_ok = free_bytes >= min_free_bytes and remaining_after_bytes >= min_free_bytes
+    if not disk_ok:
+        return fail(
+            "insufficient_disk_space",
+            (
+                f"Insufficient free disk space on {disk_probe_dir}: "
+                f"{free_bytes / (1024**3):.1f} GiB free, estimated output "
+                f"{estimated_output_bytes / (1024**3):.2f} GiB, requires at least "
+                f"{min_free_gib:g} GiB remaining after write."
+            ),
+            exit_code=1,
+            extra={
+                "source": str(source_file),
+                "output": str(output_path),
+                "disk_probe_path": str(disk_probe_dir),
+                "free_bytes": free_bytes,
+                "estimated_output_bytes": estimated_output_bytes,
+                "min_free_bytes": min_free_bytes,
+                "remaining_after_bytes": remaining_after_bytes,
+                "disk_ok": False,
+            },
+        )
+
+    if dry_run:
+        plan_payload = {
+            "ok": True,
+            "dry_run": True,
+            "source": str(source_file),
+            "output": str(output_path),
+            "rows": rows,
+            "row_bytes": row_bytes,
+            "bytes": payload_bytes,
+            "estimated_output_bytes": estimated_output_bytes,
+            "chunk_rows": chunk_rows,
+            "disk_probe_path": str(disk_probe_dir),
+            "free_bytes": free_bytes,
+            "min_free_bytes": min_free_bytes,
+            "remaining_after_bytes": remaining_after_bytes,
+            "disk_ok": True,
+            "source_identity": source_ident,
+            "env": {"MTPLX_NGRAM_ROW_FILE": str(output_path)},
+        }
+        emit(
+            plan_payload,
+            lines=[
+                f"Dry run OK: {source_file} -> {output_path}",
+                (
+                    f"Rows: {rows:,}, row stride: {row_bytes} B, "
+                    f"estimated size: {estimated_output_bytes / (1024**3):.2f} GiB"
+                ),
+                (
+                    f"Disk preflight: {free_bytes / (1024**3):.1f} GiB free "
+                    f"({remaining_after_bytes / (1024**3):.1f} GiB remaining >= {min_free_gib:g} GiB floor)"
+                ),
+                f"To use after build: export MTPLX_NGRAM_ROW_FILE={shlex.quote(str(output_path))}",
+            ],
+        )
+        return 0
+
+    try:
+        converted = ngram_row_layout.convert(
+            source_file, output_path, chunk_rows=chunk_rows
+        )
+    except FileExistsError as exc:
+        return fail(
+            "output_exists",
+            str(exc),
+            exit_code=2,
+            extra={"source": str(source_file), "output": str(output_path)},
+        )
+    except (ValueError, OSError) as exc:
+        return fail(
+            "conversion_failed",
+            f"Interleaved n-gram conversion failed: {exc}",
+            exit_code=1,
+            extra={"source": str(source_file), "output": str(output_path)},
+        )
+
+    receipt = {
+        **converted,
+        "ok": True,
+        "dry_run": False,
+        "source_path": str(source_file),
+        "free_bytes": free_bytes,
+        "min_free_bytes": min_free_bytes,
+        "env": {"MTPLX_NGRAM_ROW_FILE": str(output_path)},
+    }
+    emit(
+        receipt,
+        lines=[
+            f"Built bit-exact interleaved n-gram cache: {output_path}",
+            (
+                f"Rows: {int(converted['rows']):,}, row stride: {int(converted['row_bytes'])} B, "
+                f"size: {int(converted['bytes']) / (1024**3):.2f} GiB "
+                f"in {float(converted['elapsed_s']):.1f}s"
+            ),
+            f"Enable: export MTPLX_NGRAM_ROW_FILE={shlex.quote(str(output_path))}",
+            "Revert: unset MTPLX_NGRAM_ROW_FILE (original pack untouched)",
+        ],
+    )
     return 0
 
 
@@ -16520,6 +16823,13 @@ def _overdrive_command_suffix(args: Any) -> str:
     return ""
 
 
+def _memory_limit_command_suffix(args: Any) -> str:
+    raw = getattr(args, "memory_limit", None)
+    if raw is None or not str(raw).strip():
+        return ""
+    return f"--memory-limit {shlex.quote(str(raw).strip())} "
+
+
 def _server_sampler_command_suffix(args: Any, *, include_draft: bool) -> str:
     parts: list[str] = []
     for attr, flag in (
@@ -16583,6 +16893,7 @@ def _quickstart_openwebui_payload(
             f"--profile {_resolved_default_profile_name(args)} "
             f"{_fan_mode_command_suffix(args)}"
             f"{_overdrive_command_suffix(args)}"
+            f"{_memory_limit_command_suffix(args)}"
             f"{'--no-mtp ' if _generation_mode_from_args(args) == GENERATION_MODE_AR else ''}"
             f"{_batching_command_suffix(args)} "
             f"{_server_sampler_command_suffix(args, include_draft=True)} "
@@ -16678,6 +16989,7 @@ def _quickstart_pi_payload(
             f"--profile {_resolved_default_profile_name(args)}",
             _fan_mode_command_suffix(args).strip(),
             _overdrive_command_suffix(args).strip(),
+            _memory_limit_command_suffix(args).strip(),
             pi_s_mode_suffix,
             "--no-mtp" if generation_mode == GENERATION_MODE_AR else "",
             _batching_command_suffix(args).strip(),
@@ -17085,6 +17397,7 @@ def _quickstart_opencode_payload(
                 f"--profile {_resolved_default_profile_name(args)} "
                 f"{_fan_mode_command_suffix(args)}"
                 f"{_overdrive_command_suffix(args)}"
+                f"{_memory_limit_command_suffix(args)}"
                 f"{'--no-mtp ' if generation_mode == GENERATION_MODE_AR else ''}"
                 f"{api_key_suffix}"
                 f"{_batching_command_suffix(args)} "
@@ -17258,6 +17571,7 @@ def _quickstart_hermes_payload(
             f"--profile {_resolved_default_profile_name(args)}",
             _fan_mode_command_suffix(args).strip(),
             _overdrive_command_suffix(args).strip(),
+            _memory_limit_command_suffix(args).strip(),
             "--no-mtp" if generation_mode == GENERATION_MODE_AR else "",
             api_key_suffix.strip(),
             _batching_command_suffix(args, always_include_scheduler=True).strip(),
@@ -18410,6 +18724,7 @@ def _quickstart_agent_client_payload(
                 f"--profile {_resolved_default_profile_name(args)}",
                 _fan_mode_command_suffix(args).strip(),
                 _overdrive_command_suffix(args).strip(),
+                _memory_limit_command_suffix(args).strip(),
                 "--no-mtp" if _generation_mode_from_args(args) == GENERATION_MODE_AR else "",
                 _batching_command_suffix(args, always_include_scheduler=True).strip(),
             )

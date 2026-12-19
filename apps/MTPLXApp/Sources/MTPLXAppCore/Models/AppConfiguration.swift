@@ -422,10 +422,14 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     public var hfEndpoint: String?
     /// Optional hard memory cap for the daemon, in whole GB (issue #431).
     /// `nil` leaves the engine's own plan in charge (75% of RAM, bounded);
-    /// a value is passed down as MTPLX_MEMORY_LIMIT_BYTES so the launched
-    /// daemon sizes its allocator caps and its context fit against the
-    /// number the user can see in Settings.
+    /// a value is passed down as `--memory-limit <N>G` and
+    /// `MTPLX_MEMORY_LIMIT_BYTES` so the launched daemon sizes its allocator
+    /// caps and its context fit against the number the user can see in Settings.
     public var memoryLimitGB: Int?
+    /// Headless maximum memory limit (`--memory-limit max` /
+    /// `MTPLX_MEMORY_LIMIT_BYTES=max`, issue #548): uses everything outside
+    /// macOS's own reserve when `memoryLimitGB` is `nil`.
+    public var memoryLimitMax: Bool
     /// "I know what I'm doing" swap opt-in (issue #427). On, the daemon
     /// launches with MTPLX_ALLOW_SWAP=1, which drops the machine-fit clamp
     /// on the context window and accepts paging instead of refusing the
@@ -539,6 +543,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         huggingFaceHandle: String? = nil,
         hfEndpoint: String? = nil,
         memoryLimitGB: Int? = nil,
+        memoryLimitMax: Bool = false,
         allowSwap: Bool = false,
         hiddenModels: [String] = [],
         modelOrder: [String] = [],
@@ -637,7 +642,9 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         self.additionalModelDirectories = modelLibrary.additionalDirectories.map(\.path)
         self.huggingFaceHandle = huggingFaceHandle
         self.hfEndpoint = hfEndpoint
-        self.memoryLimitGB = Self.normalizedMemoryLimitGB(memoryLimitGB)
+        let normalizedLimitGB = Self.normalizedMemoryLimitGB(memoryLimitGB)
+        self.memoryLimitGB = normalizedLimitGB
+        self.memoryLimitMax = normalizedLimitGB == nil ? memoryLimitMax : false
         self.allowSwap = allowSwap
         self.hiddenModels = Self.normalizedModelIDList(hiddenModels)
         self.modelOrder = Self.normalizedModelIDList(modelOrder)
@@ -954,6 +961,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         case huggingFaceHandle = "hugging_face_handle"
         case hfEndpoint = "hf_endpoint"
         case memoryLimitGB = "memory_limit_gb"
+        case memoryLimitMax = "memory_limit_max"
         case allowSwap = "allow_swap"
         case hiddenModels = "hidden_models"
         case modelOrder = "model_order"
@@ -1115,7 +1123,11 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
             ?? defaults.customModels
         huggingFaceHandle = field(String.self, .huggingFaceHandle)
         hfEndpoint = field(String.self, .hfEndpoint)
-        memoryLimitGB = Self.normalizedMemoryLimitGB(field(Int.self, .memoryLimitGB))
+        let decodedLimitGB = Self.normalizedMemoryLimitGB(field(Int.self, .memoryLimitGB))
+        memoryLimitGB = decodedLimitGB
+        memoryLimitMax = decodedLimitGB == nil
+            ? (field(Bool.self, .memoryLimitMax) ?? defaults.memoryLimitMax)
+            : false
         allowSwap = field(Bool.self, .allowSwap) ?? defaults.allowSwap
         primaryModelDirectory = field(String.self, .primaryModelDirectory) ?? defaults.primaryModelDirectory
         additionalModelDirectories = container.lenientDecodeArrayIfPresent(
@@ -1427,20 +1439,34 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         return min(max(raw, 1), maximumMemoryLimitGB)
     }
 
-    /// Daemon environment for the Settings memory card (issues #431, #427).
+    /// CLI flag value for `mtplx serve --memory-limit` (`"<N>G"`, `"max"`, or `nil`).
+    public static func memoryLimitCLIValue(
+        memoryLimitGB: Int?,
+        memoryLimitMax: Bool = false
+    ) -> String? {
+        if let gigabytes = normalizedMemoryLimitGB(memoryLimitGB) {
+            return "\(gigabytes)G"
+        }
+        return memoryLimitMax ? "max" : nil
+    }
+
+    /// Daemon environment for the Settings memory card (issues #431, #427, #548).
     ///
     /// `MTPLX_MEMORY_LIMIT_BYTES` (env form of `mtplx serve --memory-limit`)
-    /// sizes the Metal allocator caps, and `MTPLX_ALLOW_SWAP` (env form of
-    /// `mtplx serve --allow-swap`) drops the machine-fit context clamp. An
-    /// unset limit and a swap toggle left off contribute nothing, so an
-    /// untouched card launches a byte-identical daemon.
+    /// sizes the Metal allocator caps (bytes or `"max"`), and `MTPLX_ALLOW_SWAP`
+    /// (env form of `mtplx serve --allow-swap`) drops the machine-fit context
+    /// clamp. An unset limit and a swap toggle left off contribute nothing, so
+    /// an untouched card launches a byte-identical daemon.
     public static func memoryOverrideEnvironment(
         memoryLimitGB: Int?,
+        memoryLimitMax: Bool = false,
         allowSwap: Bool
     ) -> [String: String] {
         var environment: [String: String] = [:]
         if let gigabytes = normalizedMemoryLimitGB(memoryLimitGB) {
             environment["MTPLX_MEMORY_LIMIT_BYTES"] = String(Int64(gigabytes) * 1024 * 1024 * 1024)
+        } else if memoryLimitMax {
+            environment["MTPLX_MEMORY_LIMIT_BYTES"] = "max"
         }
         if allowSwap {
             environment["MTPLX_ALLOW_SWAP"] = "1"

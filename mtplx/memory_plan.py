@@ -96,6 +96,93 @@ def parse_memory_limit_bytes(raw: str | None) -> int | None:
 ENGINE_RAM_FRACTION = 0.75
 ENGINE_RAM_FLOOR_BYTES = 8 * GIB
 ENGINE_RAM_CAP_BYTES = 192 * GIB
+AUTO_ENGINE_MAX_BYTES = ENGINE_RAM_CAP_BYTES
+# Replay-gated Option B policy switch for raised iogpu.wired_limit_mb (>75% RAM)
+# on >=128 GiB desktops. Stays False until the loaded-desktop replay passes vs
+# the 90 GiB control, preserving untouched G5 defaults and existing regressions.
+DEFAULT_ALLOW_RAISED_WIRED_UPLIFT: bool = False
+_MEMORY_LIMIT_MAX_TOKENS = frozenset({"max", "all"})
+_HIGH_MEMORY_BANK_THRESHOLD_BYTES = 96 * GIB
+_HIGH_MEMORY_BANK_MIN_ENTRIES = 64
+_DEFAULT_BANK_MIN_ENTRIES = 24
+
+
+def raised_wired_uplift_enabled(
+    allow_raised_wired_uplift: bool | None = None,
+) -> bool:
+    """Whether Option B raised-wired uplift (>75% wire on >=128 GiB) is active."""
+    if allow_raised_wired_uplift is not None:
+        return bool(allow_raised_wired_uplift)
+    raw = os.environ.get("MTPLX_ALLOW_RAISED_WIRED_UPLIFT")
+    if raw is not None:
+        norm = str(raw).strip().lower()
+        if norm in {"1", "true", "yes", "on"}:
+            return True
+        if norm in {"0", "false", "no", "off"}:
+            return False
+    return bool(DEFAULT_ALLOW_RAISED_WIRED_UPLIFT)
+
+
+def resolve_explicit_memory_limit(
+    raw: str | int | None,
+    *,
+    total_ram_bytes: int | None = None,
+    wired_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
+) -> tuple[int | None, bool]:
+    """Resolve an explicit ``--memory-limit`` / ``MTPLX_MEMORY_LIMIT_BYTES`` input.
+
+    Returns ``(explicit_limit_bytes, headless_max)`` without raising:
+    * ``None`` / empty / invalid -> ``(None, False)``
+    * ``"max"`` / ``"all"`` -> ``(max_engine_bytes(...) or None, True)``
+    * positive int or byte-size string -> ``(bytes, False)``
+    """
+    if raw is None:
+        return None, False
+    if isinstance(raw, bool):
+        return None, False
+    if isinstance(raw, int):
+        return (int(raw), False) if raw > 0 else (None, False)
+    text = str(raw).strip()
+    if not text:
+        return None, False
+    if text.lower() in _MEMORY_LIMIT_MAX_TOKENS:
+        if total_ram_bytes is not None and int(total_ram_bytes) > 0:
+            return (
+                max_engine_bytes(
+                    int(total_ram_bytes),
+                    wired_limit_bytes=wired_limit_bytes,
+                    allow_raised_wired_uplift=allow_raised_wired_uplift,
+                ),
+                True,
+            )
+        return None, True
+    parsed = parse_memory_limit_bytes(text)
+    if parsed is not None and parsed > 0:
+        return int(parsed), False
+    return None, False
+
+
+def recommended_session_bank_max_entries(
+    total_ram_bytes: int | None = None,
+    *,
+    max_lanes: int = 1,
+) -> int:
+    """Automatic SessionBank entry cap aligned with concurrent lane capacity.
+
+    High-memory seats (>=96 GiB) scale to at least ``max(64, 3 * max_lanes)``;
+    smaller seats scale to at least ``max(24, 3 * max_lanes)`` (never hard-capped
+    at 6 or 32 by launcher presets). Byte budgets remain the primary memory guard.
+    """
+    lanes = max(1, int(max_lanes))
+    total = (
+        detect_total_ram_bytes()
+        if total_ram_bytes is None
+        else int(total_ram_bytes)
+    )
+    if total is not None and total >= _HIGH_MEMORY_BANK_THRESHOLD_BYTES:
+        return max(_HIGH_MEMORY_BANK_MIN_ENTRIES, 3 * lanes)
+    return max(_DEFAULT_BANK_MIN_ENTRIES, 3 * lanes)
 # A desktop keeps other apps open beside the engine. On a 128 GB Mac with
 # 16 GB of other apps, the 75% rule (a 96 GiB limit) left too little outside
 # the engine for a compaction-size prefill: the guard kept the Mac alive by
@@ -1061,33 +1148,92 @@ def os_headroom_floor_bytes(
     return min(total, DESKTOP_HEADROOM_BYTES)
 
 
+def _resolve_planning_ram_and_wired(
+    total_ram_bytes: int,
+    *,
+    memory_budget_bytes: int | None = None,
+    wired_limit_bytes: int | None = None,
+) -> tuple[int, int | None, bool]:
+    """Return ``(planning_ram, effective_wired, budget_tighter)``.
+
+    Suppresses host ``iogpu.wired_limit_mb`` auto-detection when a tighter
+    ``memory_budget_bytes`` simulates a smaller Mac.
+    """
+    total = max(0, int(total_ram_bytes))
+    budget = (
+        int(memory_budget_bytes)
+        if (memory_budget_bytes is not None and int(memory_budget_bytes) > 0)
+        else None
+    )
+    if budget is not None and budget < total:
+        planning_ram = budget
+        budget_tighter = True
+    else:
+        planning_ram = total
+        budget_tighter = False
+    effective_wired = (
+        0 if (wired_limit_bytes is None and budget_tighter) else wired_limit_bytes
+    )
+    return planning_ram, effective_wired, budget_tighter
+
+
 def _effective_admission_os_floor_bytes(
     total_ram_bytes: int,
     *,
     resident_floor_bytes: int | None = None,
     wired_limit_bytes: int | None = None,
     headless_max: bool = False,
+    explicit_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
+    memory_budget_bytes: int | None = None,
 ) -> int:
-    """Minimum OS/driver headroom enforced by ``admission_envelope_bytes``.
+    """Minimum OS/driver headroom enforced identically by envelope and admission.
 
     Preserves ``os_headroom_floor_bytes`` everywhere (2/4/4 GiB on 8/16/32 GiB;
-    38 GiB desktop headroom on 128+ GiB by default). When a model declares an
-    explicit ``resident_floor_bytes`` above the 128+ GiB desktop default
-    (e.g. a 92+ GiB pack on a 128 GiB Mac), ``engine_envelope_bytes`` already
-    steps only to the 75% share (96 GiB, leaving 32 GiB OS headroom) or at most
-    ``total - system_reserve_bytes(total)`` (112 GiB, leaving 16 GiB OS reserve):
-    honor that contract instead of silently clamping back to 90 GiB.
+    38 GiB desktop headroom on 128+ GiB by default). On >=128 GiB Macs, relaxes
+    desktop headroom to ``system_reserve_bytes(planning_ram)`` (16 GiB) ONLY
+    when:
+    * ``headless_max=True`` (``--memory-limit max``),
+    * an explicit user limit exceeds the untouched desktop default (without a
+      tighter ``memory_budget_bytes`` cap),
+    * Option B raised-wired uplift actively lifts ``usable_engine_bytes`` above
+      the untouched desktop default, or
+    * a model declares ``resident_floor_bytes`` above the base envelope.
+
+    Small-Mac physical floors (<128 GiB) are NEVER relaxed.
     """
-    total = max(0, int(total_ram_bytes))
-    if (
-        not headless_max
-        and resident_floor_bytes is not None
-        and total >= DESKTOP_HEADROOM_MIN_RAM_BYTES
-        and int(resident_floor_bytes)
-        > usable_engine_bytes(total, wired_limit_bytes=wired_limit_bytes)
-    ):
-        return system_reserve_bytes(total)
-    return os_headroom_floor_bytes(total, headless_max=headless_max)
+    planning_ram, effective_wired, budget_tighter = _resolve_planning_ram_and_wired(
+        total_ram_bytes,
+        memory_budget_bytes=memory_budget_bytes,
+        wired_limit_bytes=wired_limit_bytes,
+    )
+    if planning_ram < DESKTOP_HEADROOM_MIN_RAM_BYTES:
+        return os_headroom_floor_bytes(planning_ram, headless_max=headless_max)
+    if headless_max:
+        return system_reserve_bytes(planning_ram)
+    untouched_default = min(
+        _ram_share_bytes(planning_ram),
+        planning_ram - DESKTOP_HEADROOM_BYTES,
+    )
+    explicit = (
+        int(explicit_limit_bytes)
+        if (explicit_limit_bytes is not None and int(explicit_limit_bytes) > 0)
+        else None
+    )
+    if explicit is not None and not budget_tighter:
+        if explicit > untouched_default:
+            return system_reserve_bytes(planning_ram)
+        return os_headroom_floor_bytes(planning_ram, headless_max=False)
+    base_usable = usable_engine_bytes(
+        planning_ram,
+        wired_limit_bytes=effective_wired,
+        allow_raised_wired_uplift=allow_raised_wired_uplift,
+    )
+    if base_usable > untouched_default:
+        return system_reserve_bytes(planning_ram)
+    if resident_floor_bytes is not None and int(resident_floor_bytes) > base_usable:
+        return system_reserve_bytes(planning_ram)
+    return os_headroom_floor_bytes(planning_ram, headless_max=False)
 
 
 def admission_envelope_bytes(
@@ -1096,25 +1242,58 @@ def admission_envelope_bytes(
     resident_floor_bytes: int | None = None,
     wired_limit_bytes: int | None = None,
     headless_max: bool = False,
+    explicit_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
+    memory_budget_bytes: int | None = None,
 ) -> int:
-    """Physical admission ceiling enforcing ``os_headroom_floor_bytes`` on every tier."""
-    total = max(0, int(total_ram_bytes))
-    if total == 0:
+    """Physical admission ceiling enforcing ``_effective_admission_os_floor_bytes`` on every tier."""
+    planning_ram, effective_wired, budget_tighter = _resolve_planning_ram_and_wired(
+        total_ram_bytes,
+        memory_budget_bytes=memory_budget_bytes,
+        wired_limit_bytes=wired_limit_bytes,
+    )
+    if planning_ram == 0:
         return 0
     floor_headroom = _effective_admission_os_floor_bytes(
-        total,
+        total_ram_bytes,
         resident_floor_bytes=resident_floor_bytes,
         wired_limit_bytes=wired_limit_bytes,
         headless_max=headless_max,
+        explicit_limit_bytes=explicit_limit_bytes,
+        allow_raised_wired_uplift=allow_raised_wired_uplift,
+        memory_budget_bytes=memory_budget_bytes,
     )
-    max_safe = max(0, total - floor_headroom)
+    max_safe = max(0, planning_ram - floor_headroom)
+    explicit = (
+        int(explicit_limit_bytes)
+        if (explicit_limit_bytes is not None and int(explicit_limit_bytes) > 0)
+        else None
+    )
     if headless_max:
-        raw = max_engine_bytes(total, wired_limit_bytes=wired_limit_bytes)
+        raw = max_engine_bytes(
+            planning_ram,
+            wired_limit_bytes=effective_wired,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
+        )
+        if explicit is not None:
+            raw = min(raw, explicit)
+    elif explicit is not None:
+        if budget_tighter:
+            envelope = engine_envelope_bytes(
+                planning_ram,
+                resident_floor_bytes=resident_floor_bytes,
+                wired_limit_bytes=effective_wired,
+                allow_raised_wired_uplift=allow_raised_wired_uplift,
+            )
+            raw = min(explicit, envelope)
+        else:
+            raw = explicit
     else:
         raw = engine_envelope_bytes(
-            total,
+            planning_ram,
             resident_floor_bytes=resident_floor_bytes,
-            wired_limit_bytes=wired_limit_bytes,
+            wired_limit_bytes=effective_wired,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
         )
     return min(raw, max_safe)
 
@@ -1323,7 +1502,10 @@ def _ram_share_bytes(total_ram_bytes: int) -> int:
 
 
 def usable_engine_bytes(
-    total_ram_bytes: int, *, wired_limit_bytes: int | None = None
+    total_ram_bytes: int,
+    *,
+    wired_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
 ) -> int:
     """The engine's default allocator envelope for a machine of this size.
 
@@ -1331,24 +1513,42 @@ def usable_engine_bytes(
     ``iogpu.wired_limit_mb`` above the 75% default (for example 28 GiB on a
     32 GiB Mac), honor it up to ``total - wired_limit_os_margin_bytes(total)``
     so the engine is not hard-capped at 75% while still keeping a safe OS margin.
-    Macs from 128 GiB up keep the G5 desktop headroom rule by default.
+    Macs from 128 GiB up keep the G5 desktop headroom rule by default (90 GiB
+    on 128 GiB, 144 GiB on 192 GiB, 192 GiB on 512 GiB). When Option B uplift
+    is active (``allow_raised_wired_uplift=True`` or replay-gated policy ON) and
+    ``iogpu.wired_limit_mb`` is raised above 75% of RAM on >=128 GiB, lift up to
+    ``min(wired_limit, total - system_reserve_bytes(total), AUTO_ENGINE_MAX_BYTES)``.
     """
     total = int(total_ram_bytes)
     usable = _ram_share_bytes(total)
     if total >= DESKTOP_HEADROOM_MIN_RAM_BYTES:
-        return min(usable, total - DESKTOP_HEADROOM_BYTES)
+        desktop_default = min(usable, total - DESKTOP_HEADROOM_BYTES)
+        if not raised_wired_uplift_enabled(allow_raised_wired_uplift):
+            return desktop_default
+        wired = _resolve_wired_limit_bytes(total, wired_limit_bytes)
+        threshold_75 = int(total * ENGINE_RAM_FRACTION)
+        if wired is not None and wired > threshold_75:
+            safe_cap = min(
+                max(0, total - system_reserve_bytes(total)),
+                AUTO_ENGINE_MAX_BYTES,
+            )
+            return max(desktop_default, min(wired, safe_cap))
+        return desktop_default
     wired = _resolve_wired_limit_bytes(total, wired_limit_bytes)
     if wired is not None and wired > usable:
         safe_cap = min(
             max(0, total - wired_limit_os_margin_bytes(total)),
-            ENGINE_RAM_CAP_BYTES,
+            AUTO_ENGINE_MAX_BYTES,
         )
         usable = max(usable, min(wired, safe_cap))
     return usable
 
 
 def max_engine_bytes(
-    total_ram_bytes: int, *, wired_limit_bytes: int | None = None
+    total_ram_bytes: int,
+    *,
+    wired_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
 ) -> int:
     """``--memory-limit max``: everything outside macOS's own reserve, and
     never less than the default (including any user-raised ``iogpu.wired_limit_mb``).
@@ -1363,7 +1563,11 @@ def max_engine_bytes(
     """
     total = int(total_ram_bytes)
     return max(
-        usable_engine_bytes(total, wired_limit_bytes=wired_limit_bytes),
+        usable_engine_bytes(
+            total,
+            wired_limit_bytes=wired_limit_bytes,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
+        ),
         total - system_reserve_bytes(total),
     )
 
@@ -1388,20 +1592,22 @@ def engine_envelope_bytes(
     *,
     resident_floor_bytes: int | None = None,
     wired_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
 ) -> int:
     """The allocator envelope for this machine AND this model.
 
     The 75% rule for every model whose weights sit under it (lifted up to a
     user-raised ``iogpu.wired_limit_mb`` with a safe OS margin on < 128 GiB
-    Macs). A family that declares a resident floor above that rule (Flash-Next
-    on a 96 GB Mac: 77.3 GiB of weights + margin against a 72 GiB envelope) is
-    admitted by the Metal caps on the ground that floor + system reserve fits
-    the machine. The same ground defines its envelope: everything outside the
-    system reserve. Before this rule the caps raised the limit to the bare
-    floor (80.3 GiB) while the planner kept budgeting 72 GiB, so the catalog
-    offered the pack, the planner printed MODEL DOES NOT FIT, and the fixed-M4
-    gate (0.97 of a limit that equals the weights) skipped the compiled verifier
-    on nearly every request.
+    Macs, and on >= 128 GiB Macs when Option B uplift is active). A family that
+    declares a resident floor above that rule (Flash-Next on a 96 GB Mac:
+    77.3 GiB of weights + margin against a 72 GiB envelope) is admitted by the
+    Metal caps on the ground that floor + system reserve fits the machine. The
+    same ground defines its envelope: everything outside the system reserve.
+    Before this rule the caps raised the limit to the bare floor (80.3 GiB)
+    while the planner kept budgeting 72 GiB, so the catalog offered the pack,
+    the planner printed MODEL DOES NOT FIT, and the fixed-M4 gate (0.97 of a
+    limit that equals the weights) skipped the compiled verifier on nearly
+    every request.
 
     Never below the floor; seats whose 75% envelope already covers the
     floor (128 GB and up for Flash-Next) are unchanged.
@@ -1414,7 +1620,11 @@ def engine_envelope_bytes(
     floor into 112 GiB).
     """
     total = int(total_ram_bytes)
-    base = usable_engine_bytes(total, wired_limit_bytes=wired_limit_bytes)
+    base = usable_engine_bytes(
+        total,
+        wired_limit_bytes=wired_limit_bytes,
+        allow_raised_wired_uplift=allow_raised_wired_uplift,
+    )
     floor = max(0, int(resident_floor_bytes or 0))
     if floor <= base:
         return base
@@ -1540,6 +1750,7 @@ class MemoryPlan:
     lanes: int = field(default=1, kw_only=True)
     coarse_draft_vocab_bytes: int = field(default=0, kw_only=True)
     block_drafter_bytes: int = field(default=0, kw_only=True)
+    ple_pinned_metadata_bytes: int = field(default=0, kw_only=True)
     gdn_undo_snapshot_bytes: int = field(default=0, kw_only=True)
     os_headroom_bytes: int = field(default=0, kw_only=True)
     notes: tuple[str, ...] = field(default_factory=tuple)
@@ -1575,6 +1786,8 @@ class MemoryPlan:
                if self.coarse_draft_vocab_bytes else {}),
             **({"block_drafter_bytes": int(self.block_drafter_bytes)}
                if self.block_drafter_bytes else {}),
+            **({"ple_pinned_metadata_bytes": int(self.ple_pinned_metadata_bytes)}
+               if self.ple_pinned_metadata_bytes else {}),
             **({"gdn_undo_snapshot_bytes": int(self.gdn_undo_snapshot_bytes)}
                if self.gdn_undo_snapshot_bytes else {}),
             "os_headroom_bytes": int(self.os_headroom_bytes),
@@ -1627,9 +1840,13 @@ def plan_memory(
     turn_reserve_bytes: int = 0,
     tight_turn_reserve_bytes: int | None = None,
     wired_limit_bytes: int | None = None,
+    headless_max: bool = False,
+    explicit_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
     lanes: int = 1,
     coarse_draft_vocab_bytes: int = 0,
     block_drafter_bytes: int = 0,
+    ple_pinned_metadata_bytes: int = 0,
     gdn_undo_snapshot_bytes: int = 0,
     include_mtp_history_in_fit: bool = False,
     enforce_os_headroom_floor: bool = False,
@@ -1696,6 +1913,7 @@ def plan_memory(
     n_lanes = max(1, int(lanes))
     coarse_vocab = max(0, int(coarse_draft_vocab_bytes))
     block_drafter = max(0, int(block_drafter_bytes))
+    ple_pinned_meta = max(0, int(ple_pinned_metadata_bytes))
     gdn_undo = max(0, int(gdn_undo_snapshot_bytes))
 
     total_ram = int(total_ram_bytes)
@@ -1714,8 +1932,17 @@ def plan_memory(
         )
         else wired_limit_bytes
     )
+    resolved_override = usable_bytes_override
+    resolved_explicit = bool(usable_bytes_explicit)
+    if (
+        resolved_override is None
+        and explicit_limit_bytes is not None
+        and int(explicit_limit_bytes) > 0
+    ):
+        resolved_override = int(explicit_limit_bytes)
+        resolved_explicit = True
     usable_source = "formula"
-    if usable_bytes_override is not None and int(usable_bytes_override) > 0:
+    if resolved_override is not None and int(resolved_override) > 0:
         # The override is the Metal limit the server actually configured,
         # computed from the REAL machine. Under a tighter --memory-budget
         # the formula on the planning RAM must still win, or a simulated
@@ -1724,31 +1951,69 @@ def plan_memory(
         # both directions, bounded by the machine: issue #443's 96 GB seat
         # runs a 69.2 GiB pack under an 80G limit that the 72G formula
         # refused as "does not fit".
-        override = int(usable_bytes_override)
-        envelope = engine_envelope_bytes(
-            planning_ram,
-            resident_floor_bytes=resident_floor_bytes,
-            wired_limit_bytes=effective_wired,
+        override = int(resolved_override)
+        envelope = (
+            max_engine_bytes(
+                planning_ram,
+                wired_limit_bytes=effective_wired,
+                allow_raised_wired_uplift=allow_raised_wired_uplift,
+            )
+            if headless_max
+            else engine_envelope_bytes(
+                planning_ram,
+                resident_floor_bytes=resident_floor_bytes,
+                wired_limit_bytes=effective_wired,
+                allow_raised_wired_uplift=allow_raised_wired_uplift,
+            )
         )
-        if usable_bytes_explicit and planning_ram >= total_ram:
+        if resolved_explicit and planning_ram >= total_ram:
             usable = min(override, total_ram)
+            if headless_max:
+                usable = min(usable, envelope)
         else:
             usable = min(override, envelope)
-        if usable == override and (usable_bytes_explicit or override < envelope):
+        if usable == override and (resolved_explicit or override < envelope):
             usable_source = "metal_limit"
+    elif headless_max:
+        usable = max_engine_bytes(
+            planning_ram,
+            wired_limit_bytes=effective_wired,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
+        )
+        usable_source = "metal_limit"
     else:
         usable = engine_envelope_bytes(
             planning_ram,
             resident_floor_bytes=resident_floor_bytes,
             wired_limit_bytes=effective_wired,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
         )
     if enforce_os_headroom_floor:
-        os_floor = os_headroom_floor_bytes(planning_ram)
+        explicit_for_floor = (
+            int(resolved_override)
+            if (
+                resolved_explicit
+                and resolved_override is not None
+                and int(resolved_override) > 0
+            )
+            else None
+        )
+        os_floor = _effective_admission_os_floor_bytes(
+            total_ram,
+            resident_floor_bytes=resident_floor_bytes,
+            wired_limit_bytes=wired_limit_bytes,
+            headless_max=headless_max,
+            explicit_limit_bytes=explicit_for_floor,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
+            memory_budget_bytes=budget,
+        )
         usable = min(usable, max(0, planning_ram - os_floor))
     os_headroom = max(0, planning_ram - usable)
     if usable_source == "formula":
         base_usable = usable_engine_bytes(
-            planning_ram, wired_limit_bytes=effective_wired
+            planning_ram,
+            wired_limit_bytes=effective_wired,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
         )
         if usable > base_usable:
             usable_source = "resident_floor"
@@ -1775,7 +2040,7 @@ def plan_memory(
     per_slot_committed_pt = kv_effective + aux_pt + mtp_fit_pt
     per_token = n_lanes * per_slot_committed_pt + transient_pt + kv_copy_pt
     fixed_cache = max(0, int(fixed_cache_bytes))
-    shared_resident = weights + coarse_vocab + block_drafter
+    shared_resident = weights + coarse_vocab + block_drafter + ple_pinned_meta
     per_slot_fixed_total = n_lanes * (fixed_cache + gdn_undo)
     kv_budget = (
         usable
@@ -1978,6 +2243,7 @@ def plan_memory(
         lanes=n_lanes,
         coarse_draft_vocab_bytes=coarse_vocab,
         block_drafter_bytes=block_drafter,
+        ple_pinned_metadata_bytes=ple_pinned_meta,
         gdn_undo_snapshot_bytes=gdn_undo,
         os_headroom_bytes=os_headroom,
         model_fits=model_fits,
@@ -2060,6 +2326,7 @@ def bank_dynamic_ceiling(
         plan.usable_bytes
         - plan.model_weights_bytes
         - int(getattr(plan, "block_drafter_bytes", 0))
+        - int(getattr(plan, "ple_pinned_metadata_bytes", 0))
         - reserve
         - max(0, int(working_set_bytes))
     )
@@ -2156,6 +2423,7 @@ class ModelMemoryProfile:
     kv_bytes_per_token_override: int | None = None
     fixed_cache_bytes_override: int | None = None
     block_drafter_bytes: int = 0
+    ple_pinned_metadata_bytes: int = 0
 
 
 def _profile_to_config_and_meta(
@@ -2206,6 +2474,9 @@ def _profile_to_config_and_meta(
             "kv_bytes_per_token_override": model_profile.kv_bytes_per_token_override,
             "fixed_cache_bytes_override": model_profile.fixed_cache_bytes_override,
             "block_drafter_bytes": max(0, int(model_profile.block_drafter_bytes)),
+            "ple_pinned_metadata_bytes": max(
+                0, int(model_profile.ple_pinned_metadata_bytes)
+            ),
         }
         return dict(model_profile.config), weights, meta
 
@@ -2278,6 +2549,9 @@ def _profile_to_config_and_meta(
             "kv_bytes_per_token_override": profile_dict.get("kv_bytes_per_token_override"),
             "fixed_cache_bytes_override": profile_dict.get("fixed_cache_bytes_override"),
             "block_drafter_bytes": max(0, int(profile_dict.get("block_drafter_bytes") or 0)),
+            "ple_pinned_metadata_bytes": max(
+                0, int(profile_dict.get("ple_pinned_metadata_bytes") or 0)
+            ),
         }
         return profile_dict, weights, meta
 
@@ -2357,6 +2631,9 @@ def _profile_to_config_and_meta(
             "kv_bytes_per_token_override": None,
             "fixed_cache_bytes_override": None,
             "block_drafter_bytes": max(0, int(getattr(model_profile, "block_drafter_bytes", 0) or 0)),
+            "ple_pinned_metadata_bytes": max(
+                0, int(getattr(model_profile, "ple_pinned_metadata_bytes", 0) or 0)
+            ),
         }
         return cfg, weights, meta
 
@@ -2415,6 +2692,17 @@ class UnifiedAdmissionBudget:
     cow_tail_pages: int
     is_qsa: bool
     block_drafter_bytes: int = field(default=0, kw_only=True)
+    ple_pinned_metadata_bytes: int = field(default=0, kw_only=True)
+
+    @property
+    def fixed_commitments_bytes(self) -> int:
+        """One-time shared resident commitments charged once across all lanes."""
+        return (
+            self.resident_weights_bytes
+            + self.coarse_draft_vocab_bytes
+            + self.block_drafter_bytes
+            + self.ple_pinned_metadata_bytes
+        )
 
     @property
     def committed_aux_bytes(self) -> int:
@@ -2427,9 +2715,7 @@ class UnifiedAdmissionBudget:
     @property
     def total_projected_peak_bytes(self) -> int:
         return (
-            self.resident_weights_bytes
-            + self.coarse_draft_vocab_bytes
-            + self.block_drafter_bytes
+            self.fixed_commitments_bytes
             + self.committed_kv_bytes
             + self.committed_aux_bytes
             + self.gdn_undo_snapshot_bytes
@@ -2488,6 +2774,8 @@ class UnifiedAdmissionBudget:
             "coarse_draft_vocab_bytes": self.coarse_draft_vocab_bytes,
             **({"block_drafter_bytes": self.block_drafter_bytes}
                if self.block_drafter_bytes else {}),
+            **({"ple_pinned_metadata_bytes": self.ple_pinned_metadata_bytes}
+               if self.ple_pinned_metadata_bytes else {}),
             "committed_kv_bytes": self.committed_kv_bytes,
             "committed_gdn_bytes": self.committed_gdn_bytes,
             "committed_qsa_aux_bytes": self.committed_qsa_aux_bytes,
@@ -2522,12 +2810,16 @@ def plan_unified_admission(
     wired_limit_bytes: int | None = None,
     resident_floor_bytes: int | None = None,
     headless_max: bool = False,
+    explicit_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
+    memory_budget_bytes: int | None = None,
     include_coarse_draft_vocab: bool | None = None,
     coarse_draft_vocab_bits: int | None = None,
     include_gdn_undo_snapshot: bool | None = None,
     fused_qsa_sparse_flash: bool | None = None,
     sparse_crossover_tokens: int | None = None,
     block_drafter_bytes: int | None = None,
+    ple_pinned_metadata_bytes: int | None = None,
 ) -> UnifiedAdmissionBudget:
     """Compute one unified physical byte budget for startup, admission, and lanes."""
     config, weights, meta = _profile_to_config_and_meta(
@@ -2537,6 +2829,11 @@ def plan_unified_admission(
         kv_mode=kv_mode,
     )
     total_ram = max(0, int(total_ram_bytes))
+    planning_ram, _effective_wired, _budget_tighter = _resolve_planning_ram_and_wired(
+        total_ram,
+        memory_budget_bytes=memory_budget_bytes,
+        wired_limit_bytes=wired_limit_bytes,
+    )
     n_lanes = max(1, int(lanes))
     ctx = max(0, int(context_len))
     mode = meta["compute_mode"]
@@ -2547,8 +2844,11 @@ def plan_unified_admission(
         resident_floor_bytes=resident_floor_bytes,
         wired_limit_bytes=wired_limit_bytes,
         headless_max=headless_max,
+        explicit_limit_bytes=explicit_limit_bytes,
+        allow_raised_wired_uplift=allow_raised_wired_uplift,
+        memory_budget_bytes=memory_budget_bytes,
     )
-    os_headroom = max(0, total_ram - usable)
+    os_headroom = max(0, planning_ram - usable)
 
     kv_raw = (
         int(meta["kv_bytes_per_token_override"])
@@ -2668,11 +2968,20 @@ def plan_unified_admission(
             else block_drafter_bytes
         ),
     )
+    resolved_ple_pin_bytes = max(
+        0,
+        int(
+            meta.get("ple_pinned_metadata_bytes", 0)
+            if ple_pinned_metadata_bytes is None
+            else ple_pinned_metadata_bytes
+        ),
+    )
 
     projected_peak = (
         weights
         + coarse_vocab_bytes
         + resolved_bd_bytes
+        + resolved_ple_pin_bytes
         + total_kv
         + total_gdn
         + total_qsa
@@ -2686,6 +2995,9 @@ def plan_unified_admission(
         resident_floor_bytes=resident_floor_bytes,
         wired_limit_bytes=wired_limit_bytes,
         headless_max=headless_max,
+        explicit_limit_bytes=explicit_limit_bytes,
+        allow_raised_wired_uplift=allow_raised_wired_uplift,
+        memory_budget_bytes=memory_budget_bytes,
     )
     admitted = (
         weights > 0
@@ -2727,6 +3039,7 @@ def plan_unified_admission(
         cow_tail_pages=cow_pages,
         is_qsa=is_qsa,
         block_drafter_bytes=resolved_bd_bytes,
+        ple_pinned_metadata_bytes=resolved_ple_pin_bytes,
     )
 
 
@@ -2743,18 +3056,24 @@ def recommended_max_lanes(
     wired_limit_bytes: int | None = None,
     resident_floor_bytes: int | None = None,
     headless_max: bool = False,
+    explicit_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
+    memory_budget_bytes: int | None = None,
     include_coarse_draft_vocab: bool | None = None,
     coarse_draft_vocab_bits: int | None = None,
     include_gdn_undo_snapshot: bool | None = None,
     fused_qsa_sparse_flash: bool | None = None,
     sparse_crossover_tokens: int | None = None,
+    block_drafter_bytes: int | None = None,
+    ple_pinned_metadata_bytes: int | None = None,
 ) -> int:
     """Planner-priced maximum concurrent lanes for Wave 2 batching (T8).
 
-    Charges immutable resident weights and coarse draft vocab ONCE, scales
-    per-slot KV + GDN + QSA + MTP history + GDN undo snapshot + COW tail across
-    lanes, enforces the OS/driver headroom floor, and returns the largest lane
-    count in ``[0, max_lanes_cap]`` whose projected peak fits ``usable_engine_bytes``.
+    Charges immutable resident weights, coarse draft vocab, active block
+    drafter, and pinned PLE metadata ONCE, scales per-slot KV + GDN + QSA +
+    MTP history + GDN undo snapshot + COW tail across lanes, enforces the
+    OS/driver headroom floor, and returns the largest lane count in
+    ``[0, max_lanes_cap]`` whose projected peak fits ``usable_engine_bytes``.
     Returns ``0`` when even a single lane does not fit.
     """
     total_ram = int(float(ram_gb) * GIB)
@@ -2781,11 +3100,16 @@ def recommended_max_lanes(
             wired_limit_bytes=wired_limit_bytes,
             resident_floor_bytes=resident_floor_bytes,
             headless_max=headless_max,
+            explicit_limit_bytes=explicit_limit_bytes,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
+            memory_budget_bytes=memory_budget_bytes,
             include_coarse_draft_vocab=include_coarse_draft_vocab,
             coarse_draft_vocab_bits=coarse_draft_vocab_bits,
             include_gdn_undo_snapshot=include_gdn_undo_snapshot,
             fused_qsa_sparse_flash=resolved_fused_qsa,
             sparse_crossover_tokens=sparse_crossover_tokens,
+            block_drafter_bytes=block_drafter_bytes,
+            ple_pinned_metadata_bytes=ple_pinned_metadata_bytes,
         )
         if not budget.admitted:
             break
