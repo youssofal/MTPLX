@@ -38,6 +38,87 @@ final class StableLayoutAndDrafterTruthTests: XCTestCase {
 
     // MARK: Nothing moves when the mode changes
 
+    func testSpeedAndCacheKeepTheSameHeightAcrossTurns() {
+        for width: CGFloat in [380, 720] {
+            let waiting = ActivityTab.turnCard("Speed", subtitle: "Where the last agent turn spent time.") {
+                EmptyView()
+            } content: {
+                Text("No request completed yet.")
+            }
+            let height = Self.fittingSize(waiting.frame(width: width)).height
+            XCTAssertGreaterThan(height, 200)
+            for (title, count) in [("Speed", 7), ("Cache", 6)] {
+                let card = ActivityTab.turnCard(title, subtitle: "Why the last agent turn was fast or slow.") {
+                    PillBadge(text: "Long status label", systemImage: "bolt.fill")
+                } content: {
+                    VStack(spacing: 8) {
+                        ForEach(0..<count, id: \.self) { _ in
+                            Text(String(repeating: "Long request details ", count: 24))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                XCTAssertEqual(Self.fittingSize(card.frame(width: width)).height, height, title)
+            }
+        }
+    }
+
+    func testInFlightReboundsDoubleTheDelayThenItDecays() {
+        var panel = InFlightHeight.Reservation()
+        var now = ContinuousClock.now
+        panel.commit(100, at: now)
+        XCTAssertEqual(panel.delay(at: now), .seconds(2))
+        for expected in [4, 8, 10, 10] {
+            now += panel.delay(at: now)
+            panel.commit(20, at: now)
+            now += .seconds(2)
+            panel.commit(100, at: now)
+            panel.commit(200, at: now)
+            XCTAssertEqual(panel.delay(at: now), .seconds(expected))
+        }
+        XCTAssertEqual(panel.delay(at: now + .seconds(9)), .seconds(10))
+        XCTAssertEqual(panel.delay(at: now + .seconds(10)), .seconds(9))
+        XCTAssertEqual(panel.delay(at: now + .seconds(50)), .seconds(5))
+        XCTAssertEqual(panel.delay(at: now + .seconds(100)), .seconds(2))
+    }
+
+    func testInFlightGrowthOutsideReboundWindowKeepsTheBaseDelay() {
+        var panel = InFlightHeight.Reservation()
+        let now = ContinuousClock.now
+        panel.commit(100, at: now)
+        panel.commit(20, at: now + .seconds(2))
+        let late = now + .milliseconds(4001)
+        panel.commit(100, at: late)
+        XCTAssertEqual(panel.delay(at: late), .seconds(2))
+    }
+
+    func testInFlightHeightGrowsImmediatelyAndDelaysOnlyShrinkage() async throws {
+        func panel(_ height: CGFloat) -> some View {
+            Color.clear.frame(width: 420, height: height).modifier(InFlightHeight())
+        }
+        let host = NSHostingView(rootView: panel(100))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 240),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        window.display()
+        func show(_ height: CGFloat) async throws -> CGFloat {
+            host.rootView = panel(height)
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+            return host.fittingSize.height
+        }
+        let active = try await show(100)
+        let gap = try await show(20)
+        let moreRequests = try await show(200)
+        XCTAssertEqual(active, 100)
+        XCTAssertEqual(gap, 100)
+        XCTAssertEqual(moreRequests, 200)
+        let fewerRequests = try await show(100)
+        XCTAssertEqual(fewerRequests, 200)
+        try await Task.sleep(for: .milliseconds(2200))
+        XCTAssertEqual(host.fittingSize.height, 100)
+    }
+
     /// The dial is the same size on Default and on S-Mode, in every
     /// language: one label weight, one label width.
     func testTheDialIsTheSameSizeInBothModes() {
