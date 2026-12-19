@@ -44,10 +44,20 @@ IDENTITY = {"template_hash": "template-a", "policy_fingerprint": "policy-a"}
 class KV:
     """Real-contract cache leaf: state, meta_state, trimmable."""
 
-    def __init__(self, rows: int = 16, width: int = 4, fill: float = 1.0) -> None:
-        self.state = mx.full((1, 1, rows, width), fill, dtype=mx.float16)
+    def __init__(self, rows: int = 10, width: int = 4, fill: float = 1.0) -> None:
+        self._state = mx.full((1, 1, rows, width), fill, dtype=mx.float16)
         self.meta_state = ("kv", str(rows))
         self.offset = rows
+
+    @property
+    def state(self):
+        return self._state
+
+    @state.setter
+    def state(self, value) -> None:
+        self._state = value
+        if value is not None and getattr(value, "ndim", 0) >= 3:
+            self.offset = int(value.shape[2])
 
     def is_trimmable(self) -> bool:
         return True
@@ -62,7 +72,7 @@ class Runtime:
     mtp_enabled = True
 
     def make_cache(self):
-        return [KV(fill=0.0)]
+        return [KV(rows=10, fill=0.0)]
 
     def make_mtp_cache(self):
         return [KV(rows=4, fill=0.0)]
@@ -129,7 +139,7 @@ def test_the_ssd_copy_of_a_lease_carries_the_draft_history(tmp_path):
         jobs = []
         bank = SessionBank(per_session_max_bytes=1, cold_tier=cold)
         bank.cold_enqueue_dispatch = jobs.append
-        _generation_final_lease(bank, range(10), [KV()])
+        _generation_final_lease(bank, range(10), [KV(rows=10)])
         assert len(jobs) == 1 and jobs[0]() is True
 
         # A restart: nothing in RAM, the same conversation comes back.

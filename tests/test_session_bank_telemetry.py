@@ -373,11 +373,11 @@ def test_ssd_exact_and_near_prefix_restores_record_hits_and_non_zero_nbytes():
 
     tokens = tuple(range(1, 17))
     kv_state = (
-        mx.zeros((1, 2, 15, 16), dtype=mx.float16),
-        mx.zeros((1, 2, 15, 16), dtype=mx.float16),
+        mx.zeros((1, 2, 16, 16), dtype=mx.float16),
+        mx.zeros((1, 2, 16, 16), dtype=mx.float16),
     )
     expected_kv_bytes = int(kv_state[0].nbytes + kv_state[1].nbytes)
-    cold_snapshot = CacheSnapshot(states=(kv_state,), meta_states=((15,),))
+    cold_snapshot = CacheSnapshot(states=(kv_state,), meta_states=((16,),))
     cold_record = SimpleNamespace(
         token_ids=tokens,
         cache_snapshot=cold_snapshot,
@@ -437,7 +437,7 @@ def test_ssd_exact_and_near_prefix_restores_record_hits_and_non_zero_nbytes():
     service = _make_bank(cold_tier=FakeColdTier(cold_record))
     service.per_session_max_entries = 1
     warm = service.put(
-        runtime=rt_dur, token_ids=[91] * len(tokens), cache=[DurableKV(offset=15)],
+        runtime=rt_dur, token_ids=[91] * len(tokens), cache=[DurableKV(offset=16)],
         logits=mx.zeros((1, 8)), hidden=None, session_id="ssd-sess",
     )
     with service.maintenance_reads():
@@ -450,7 +450,7 @@ def test_ssd_exact_and_near_prefix_restores_record_hits_and_non_zero_nbytes():
     bank_dur.put(
         runtime=rt_dur,
         token_ids=list(tokens),
-        cache=[DurableKV(offset=15)],
+        cache=[DurableKV(offset=16)],
         logits=mx.zeros((1, 8), dtype=mx.float16),
         hidden=None,
         session_id="ssd-sess",

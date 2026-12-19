@@ -218,19 +218,28 @@ class _SpilledBank:
         self.near_floors.append(int(kwargs["min_restore_tokens"]))
         return []
 
-    def restore(self, rt, _ids, **kwargs):
+    def restore(self, rt, ids, **kwargs):
         factory = kwargs.get("cache_factory")
+        prefix_len = (
+            self.ssd_exact
+            if self.ssd_exact > self.ram_exact
+            else self.ram_exact
+        )
+        from_ssd = self.ssd_exact > self.ram_exact
         return SimpleNamespace(
-            entry=SimpleNamespace(prefix_len=self.ssd_exact),
+            entry=SimpleNamespace(
+                prefix_len=prefix_len,
+                token_ids=tuple(ids[:prefix_len]),
+            ),
             cache=factory() if callable(factory) else rt.make_cache(),
             logits=mx.zeros((1, 4), dtype=mx.float32),
             hidden=mx.zeros((1, 1, 2), dtype=mx.float32),
             mtp_history_cache=[],
-            restore_mode="ssd_clone",
-            cache_source="ssd",
-            ssd_cache_hit=True,
-            ssd_cached_tokens=self.ssd_exact,
-            ssd_restore_s=0.25,
+            restore_mode="ssd_clone" if from_ssd else "clone",
+            cache_source="ssd" if from_ssd else "ram",
+            ssd_cache_hit=from_ssd,
+            ssd_cached_tokens=prefix_len if from_ssd else 0,
+            ssd_restore_s=0.25 if from_ssd else 0.0,
         )
 
     def held_by_session(self):
@@ -252,12 +261,28 @@ def test_the_near_lane_must_beat_the_spilled_whole_prefix():
 
 
 def test_a_ram_exact_prefix_keeps_its_own_floor_and_skips_the_probe():
-    bank = _SpilledBank(ram_exact=30, ssd_exact=41)
+    # Shorter RAM (< prompt) probes SSD so a strictly longer spilled prefix wins.
+    bank_ssd_longer = _SpilledBank(ram_exact=30, ssd_exact=41)
     restore_or_prefill_prompt_state(
-        _tiny_runtime(), list(PROMPT), session_bank=bank, session_id="a"
+        _tiny_runtime(), list(PROMPT), session_bank=bank_ssd_longer, session_id="a"
     )
-    assert bank.probes == 0
-    assert bank.near_floors == [30]
+    assert bank_ssd_longer.probes == 1
+    assert bank_ssd_longer.near_floors == [41]
+
+    # When SSD is shorter than RAM, RAM keeps its own floor.
+    bank_ram_longer = _SpilledBank(ram_exact=30, ssd_exact=20)
+    restore_or_prefill_prompt_state(
+        _tiny_runtime(), list(PROMPT), session_bank=bank_ram_longer, session_id="a"
+    )
+    assert bank_ram_longer.probes == 1
+    assert bank_ram_longer.near_floors == [30]
+
+    # When RAM already matches the full prompt, SSD probing is skipped entirely.
+    bank_ram_full = _SpilledBank(ram_exact=len(PROMPT), ssd_exact=41)
+    restore_or_prefill_prompt_state(
+        _tiny_runtime(), list(PROMPT), session_bank=bank_ram_full, session_id="a"
+    )
+    assert bank_ram_full.probes == 0
 
 
 def test_the_probe_skips_a_row_the_exact_lane_refuses_for_its_missing_logits(tmp_path):
