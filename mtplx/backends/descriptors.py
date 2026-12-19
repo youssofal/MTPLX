@@ -29,13 +29,17 @@ class SamplerDefaults:
     temperature: float
     top_p: float
     top_k: int
+    min_p: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "temperature": float(self.temperature),
             "top_p": float(self.top_p),
             "top_k": int(self.top_k),
         }
+        if self.min_p is not None:
+            out["min_p"] = float(self.min_p)
+        return out
 
 
 @dataclass(frozen=True)
@@ -601,6 +605,8 @@ def sampler_defaults_for_model(
         return QWEN4_EXP_SAMPLER_DEFAULTS
     if family == "inkling2":
         return INKLING_DESCRIPTOR.sampler_defaults
+    if family == "nemochonk":
+        return NEMOCHONK_DESCRIPTOR.sampler_defaults
     if family == "gemma4":
         return GEMMA4_ASSISTANT_DESCRIPTOR.sampler_defaults
     if family == "laguna":
@@ -1131,8 +1137,67 @@ INKLING_DESCRIPTOR = BackendDescriptor(
     status="runtime_runnable_qa_pending", validation_status="runtime_runnable_qa_pending",
 )
 
+# Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview): official native sampler
+# uses T=1.0, top_p=1.0, min_p=0.005 with top_k disabled via established 0
+# (never None, avoiding int() TypeError and client-control AR fallback).
+NEMOCHONK_SAMPLER_DEFAULTS = SamplerDefaults(
+    temperature=1.0,
+    top_p=1.0,
+    top_k=0,
+    min_p=0.005,
+)
+
+NEMOCHONK_DESCRIPTOR = BackendDescriptor(
+    backend_id="nemochonk",
+    architecture_id="nemochonk-mtp",
+    model_family="nemochonk",
+    display_name="Mistral 5 Nano",
+    artifact_layout="native_mixed_precision_with_draft",
+    uses_draft_lm_head=False,
+    mtp_history_policy="committed",
+    runtime_capabilities=(
+        "target_logits",
+        "vision",
+        "native_draft_head",
+        "exact_speculative_sampling",
+        "native_min_p_sampling",
+        "requires_generation_thread_affinity",
+    ),
+    sampler_defaults=NEMOCHONK_SAMPLER_DEFAULTS,
+    reasoning_codec=ReasoningCodec(
+        parser="mistral_think",
+        display_name="Mistral [THINK] blocks",
+        default_mode="auto",
+        effort_levels=("low", "medium", "high", "xhigh"),
+        default_effort="high",
+    ),
+    draft_semantics=DraftSemantics("depth", "Draft depth", 3, 1, 3, "depth"),
+    tune_policy=TunePolicy(
+        supported=False,
+        unsupported_reason=(
+            "Mistral 5 Nano uses built-in d=3 MTP and optional DFlash2 block "
+            "drafting rather than static Qwen depth tuning."
+        ),
+    ),
+    kv_quant_policy=KVQuantPolicy(
+        supported=False,
+        disabled_reason="Mistral 5 Nano DSA attention KV cache is natively FP8.",
+    ),
+    default_tool_prompt_mode="native",
+    required_tool_prompt_mode="native",
+    required_chat_template_profile="tokenizer",
+    context_window_policy=ContextWindowPolicy(
+        maximum=1_048_576,
+        default=131_072,
+        source="nemochonk_config",
+    ),
+    status="runtime_runnable_qa_pending",
+    validation_status="runtime_runnable_qa_pending",
+)
+
 DESCRIPTORS_BY_BACKEND_ID: dict[str, BackendDescriptor] = {
     INKLING_DESCRIPTOR.backend_id: INKLING_DESCRIPTOR,
+    NEMOCHONK_DESCRIPTOR.backend_id: NEMOCHONK_DESCRIPTOR,
     QWEN3_NEXT_DESCRIPTOR.backend_id: QWEN3_NEXT_DESCRIPTOR,
     LAGUNA_AR_DESCRIPTOR.backend_id: LAGUNA_AR_DESCRIPTOR,
     MLX_LM_AR_DESCRIPTOR.backend_id: MLX_LM_AR_DESCRIPTOR,
@@ -1246,6 +1311,7 @@ _KNOWN_DECLARED_FAMILIES = frozenset(
         "qwen3_6",
         "qwen3_5",
         "inkling2",
+        "nemochonk",
         "gemma4",
         "step",
         "glm",
@@ -1322,6 +1388,8 @@ def _artifact_explicit_family_cached(
                     mt = str(raw_mt or "").strip().lower().replace("-", "_")
                     if mt in {"inkling2", "inkling2_loop", "inkling2_loop_text"}:
                         return "inkling2"
+                    if mt in {"nemochonk", "nemochonk_text", "mistral_large5", "mistral_large5_text"}:
+                        return "nemochonk"
                     if mt in {"gemma4", "gemma4_text", "gemma4_pair"}:
                         return "gemma4"
     except Exception:
@@ -1518,6 +1586,14 @@ def model_family_from_inspection(
         or re.search(r"inkling[-_ ]?2[-_ ]mini", text, re.IGNORECASE)
     ):
         return "inkling2"
+    if (
+        backend_id == "nemochonk"
+        or "nemochonk" in text
+        or "mistral_large5" in text
+        or "mistral-large5" in text
+        or re.search(r"mistral[-_ ]?5[-_ ]?nano", text, re.IGNORECASE)
+    ):
+        return "nemochonk"
     if _QWEN4_EXP_ONLY_MARKER.search(text):
         return "qwen4_exp"
     if _QWEN4_MOE_MARKER.search(text):
@@ -1707,6 +1783,8 @@ def reasoning_policy_for_model(
     )
     if family == "inkling2":
         return INKLING_DESCRIPTOR.reasoning_codec
+    if family == "nemochonk":
+        return NEMOCHONK_DESCRIPTOR.reasoning_codec
     if family == "qwen3_8":
         text = _text_markers(model_ref, inspection)
         if model_ref:
@@ -2126,11 +2204,17 @@ def sampler_defaults_from_inspection(
             sampler = pair.get("sampler")
     if isinstance(sampler, dict):
         try:
-            return {
+            raw_top_k = sampler.get("top_k", 0)
+            top_k = 0 if raw_top_k is None else int(raw_top_k)
+            out: dict[str, Any] = {
                 "temperature": float(sampler["temperature"]),
                 "top_p": float(sampler["top_p"]),
-                "top_k": int(sampler["top_k"]),
+                "top_k": top_k,
             }
+            raw_min_p = sampler.get("min_p")
+            if raw_min_p is not None:
+                out["min_p"] = float(raw_min_p)
+            return out
         except (KeyError, TypeError, ValueError):
             pass
     return descriptor_from_inspection(data).sampler_defaults.to_dict()

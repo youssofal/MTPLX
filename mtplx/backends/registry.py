@@ -19,6 +19,7 @@ _LOG = logging.getLogger(__name__)
 RUNTIME_CONTRACT_FILE = "mtplx_runtime.json"
 SUPPORTED_ARCH_IDS = {
     "inkling2-loop",
+    "nemochonk-mtp",
     "laguna-s-2.1-ar",
     "deepseek-v4",
     "qwen4-next",
@@ -136,6 +137,37 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         backend="inkling2_loop", support_level="native-runtime", runtime_compatibility="native",
         can_run_verified=True, aliases=("inkling2_loop", "Inkling2LoopForConditionalGeneration"),
         config_markers=("mtp_config",), family_gate="fixed-loop-dspark",
+    ),
+    "nemochonk-mtp": ArchitectureSupport(
+        arch_id="nemochonk-mtp",
+        display_name="Mistral 5 Nano (NemoChonk)",
+        family="nemochonk",
+        backend="nemochonk",
+        support_level="native-runtime",
+        runtime_compatibility="native",
+        can_run_verified=True,
+        aliases=(
+            "nemochonk",
+            "nemochonk_text",
+            "nemochonk_mtp",
+            "mistral_large5",
+            "mistral_large5_text",
+            "NemoChonkForConditionalGeneration",
+            "NemoChonkForCausalLM",
+            "MistralLarge5ForConditionalGeneration",
+            "MistralLarge5ForCausalLM",
+            "NemoChonk-Nano-95B-A7B-Preview",
+        ),
+        config_markers=("mtp", "hybrid_layer_pattern", "gdp", "dsa"),
+        family_gate="nemochonk-native-mtp",
+        references=(
+            "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        ),
+        notes=(
+            "Native Metal V3 runtime for Mistral 5 Nano (GDP H=3 + 3-stream wide "
+            "residual + DSA FP8 sparse MQA + MXFP4 Latent MoE + 276-tensor Pixtral "
+            "vision + built-in d=3 MTP / optional DFlash2 drafter)."
+        ),
     ),
     "laguna-s-2.1-ar": ArchitectureSupport(
         arch_id="laguna-s-2.1-ar",
@@ -821,6 +853,11 @@ def _detect_arch_id(inspection: Any) -> str | None:
     combined = f"{architecture} {model_type}"
     if model_type in {"inkling2_loop", "inkling2_loop_text"}:
         return "inkling2-loop"
+    if model_type in {"nemochonk", "nemochonk_text", "mistral_large5", "mistral_large5_text"}:
+        return "nemochonk-mtp"
+    nemochonk_support = ARCHITECTURE_CATALOG["nemochonk-mtp"]
+    if _support_alias_matches(nemochonk_support, combined):
+        return "nemochonk-mtp"
     has_config_mtp = int(getattr(inspection, "mtp_num_hidden_layers", 0) or 0) > 0
     has_explicit_mtp = has_config_mtp or "mtp" in combined or "nextn" in combined
 
@@ -882,8 +919,12 @@ def _unnamed_family(inspection: Any) -> str | None:
 
     signed = getattr(inspection, "family_signature", None)
     if signed is None:
+        raw_cfg = getattr(inspection, "config", None)
+        if isinstance(raw_cfg, dict):
+            signed = signature.family(raw_cfg)
+    if signed is None:
         return None
-    if signed == signature.QWEN4:
+    if signed in {signature.QWEN4, signature.NEMOCHONK}:
         return signed
     model_type = _text(getattr(inspection, "model_type", None))
     return None if _mlx_lm_module_exists(model_type) else signed
@@ -902,10 +943,12 @@ def _mlx_lm_module_exists(name: str) -> bool:
 
 def _has_mtp_markers(inspection: Any) -> bool:
     mtp = getattr(inspection, "mtp", None)
-    return bool(
-        int(getattr(inspection, "mtp_num_hidden_layers", 0) or 0) > 0
-        or (mtp is not None and bool(getattr(mtp, "exists", False)))
-    )
+    if int(getattr(inspection, "mtp_num_hidden_layers", 0) or 0) > 0:
+        return True
+    if mtp is not None and bool(getattr(mtp, "exists", False)):
+        return True
+    keys = _weight_keys(inspection)
+    return any(key == "mtp_linear.weight" or key.startswith("mtp_layers.0.") for key in keys)
 
 
 def _passes_verified_runtime_gate(arch_id: str, inspection: Any, tensor_gate: bool) -> bool:
@@ -1287,6 +1330,10 @@ _INTREE_DEDICATED_RUNTIME_MODEL_TYPES = frozenset(
     {
         "inkling2_loop",
         "inkling2_loop_text",
+        "nemochonk",
+        "nemochonk_text",
+        "mistral_large5",
+        "mistral_large5_text",
     }
 )
 
@@ -1300,6 +1347,7 @@ _SIGNATURE_ARCH_IDS = {
     signature.QWEN4: "qwen4-next",
     signature.QWEN3_5: "qwen3-next-mtp",
     signature.QWEN3_5_MOE: "qwen3-next-mtp",
+    signature.NEMOCHONK: "nemochonk-mtp",
 }
 
 # Families whose catalog family_gate is an artifact-integrity fence (pinned
@@ -1394,7 +1442,7 @@ def _native_construction_path(inspection: Any) -> str | None:
     if bool(getattr(inspection, "laguna_s_2_1_mlx_4bit_match", False)):
         return "in-tree MTPLX model 'laguna'"
     signed = _unnamed_family(inspection)
-    if signed == signature.QWEN4:
+    if signed in {signature.QWEN4, signature.NEMOCHONK}:
         return f"in-tree MTPLX model '{signed}' (model_type '{model_type}' recognised by its config's contents)"
 
     _spec_exists = _mlx_lm_module_exists
@@ -1486,8 +1534,24 @@ def _requires_remote_code(model_dir: Any) -> bool:
     return False
 
 
+def _passes_nemochonk_gate(inspection: Any, tensor_gate: bool) -> bool:
+    """Mistral 5 Nano (NemoChonk) native runtime gate: trunk + embedded d=3 MTP."""
+    if not _trunk_weights_present(inspection):
+        return False
+    if tensor_gate:
+        return True
+    keys = _weight_keys(inspection)
+    if any(key == "mtp_linear.weight" for key in keys) and any(
+        key.startswith("mtp_layers.0.") for key in keys
+    ):
+        return True
+    return False
+
+
 def _passes_family_runtime_gate(arch_id: str, inspection: Any, tensor_gate: bool) -> bool:
     is_remote = _is_remote_hf_inspection(inspection)
+    if arch_id == "nemochonk-mtp":
+        return _passes_nemochonk_gate(inspection, tensor_gate)
     if arch_id == "inkling2-loop":
         return bool(
             tensor_gate
