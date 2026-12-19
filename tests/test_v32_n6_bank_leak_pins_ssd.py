@@ -2217,3 +2217,1032 @@ def test_r1_p5_reconcile_refreshes_off_lock_with_yields_never_blocking_owner_cla
         assert walk.report.protected_skipped == 1
     finally:
         cold.close()
+
+
+# --------------------------------------------------------------------------
+# Round 2 regression tests (equal-length retry, SSD entry_id & fallback,
+# exact logical KV offset validation across RAM and SSD full restores)
+# --------------------------------------------------------------------------
+
+
+def _sql_total_hits(cold: SessionBankColdTier) -> int:
+    with sqlite3.connect(cold.base_dir / "manifest.sqlite") as conn:
+        return int(conn.execute("SELECT SUM(hits) FROM entries").fetchone()[0] or 0)
+
+
+def _make_qsa_hybrid_cache(rows: int, *, rec_tag: float, seed: int = 1) -> list[Any]:
+    """Build a real Qwen4 QSACache attention layer paired with a recurrent layer."""
+    from mtplx.models.qwen4_exp import QSACache
+
+    qsa = QSACache(compress_ratio=4)
+    k = mx.full((1, 2, rows, 8), float(seed), dtype=mx.bfloat16)
+    v = mx.full((1, 2, rows, 8), float(seed) + 0.5, dtype=mx.bfloat16)
+    raw = mx.full((1, rows, 8), float(seed) + 0.25, dtype=mx.bfloat16)
+    pooled_len = rows // 4
+    pooled = (
+        mx.full((1, pooled_len, 8), float(seed) + 0.75, dtype=mx.bfloat16)
+        if pooled_len > 0
+        else None
+    )
+    qsa.state = (k, v, raw, pooled)
+    rec = _ToyRecurrent(tag=rec_tag)
+    return [qsa, rec]
+
+
+def test_r2_p1_batch_hook_equal_length_retry_and_honest_hit_accounting(tmp_path, monkeypatch):
+    """R2 P1 #1 (batch hook):
+    1. Batch hook's own commit (no final logits, 1,024 attn, 1,023 draft, 768 checkpoint
+       with hidden) flushed to SSD and retried with the same 1,024 IDs restores 768
+       attention rows and 767 draft rows via partial decode (0 full decodes), 1 hit.
+    2. Extending the same flushed entry to 1,100 still restores 1,024 via full decode.
+    3. Normal bank write INCLUDING final logits + 768 checkpoint retried with 1,024 IDs
+       also restores 768 attention / 767 draft with honest hit == 1.
+    4. Normal bank write INCLUDING final logits and NO interior checkpoint < 1,024
+       returns miss with 0 bank, 0 tier, and 0 SQLite hits.
+    5. Provisional restore_entry_prefix_cache(commit_hit=False) keeps all 3 hit
+       counters at 0 until mark_prefix_hit is called."""
+    from functools import partial
+    import mtplx.cache_bank.cold_tier as cold_mod
+    from mtplx.server.openai import _build_mtp_batch_session_hooks
+
+    rt = _ToyRuntime(recurrent=True)
+    toks_1024 = list(range(1, 1025))
+    toks_1100 = list(range(1, 1101))
+
+    full_calls = 0
+    partial_calls = 0
+    orig_full = cold_mod.decode_payload
+    orig_partial = cold_mod.decode_payload_prefix
+
+    def _spy_full(*args, **kwargs):
+        nonlocal full_calls
+        full_calls += 1
+        return orig_full(*args, **kwargs)
+
+    def _spy_partial(*args, **kwargs):
+        nonlocal partial_calls
+        partial_calls += 1
+        return orig_partial(*args, **kwargs)
+
+    monkeypatch.setattr(cold_mod, "decode_payload", _spy_full)
+    monkeypatch.setattr(cold_mod, "decode_payload_prefix", _spy_partial)
+
+    def _make_state():
+        return SimpleNamespace(
+            runtime=rt,
+            draft_head_identity="draft-r2",
+            mtp_history_policy="committed",
+            backend_descriptor=SimpleNamespace(mtp_history_policy="committed"),
+            args=SimpleNamespace(generation_mode="mtp"),
+        )
+
+    lane = SimpleNamespace(
+        prefill_request=partial(lambda **_kw: None, target_cache_factory=rt.make_cache)
+    )
+
+    # --- Case 1 & 2: Batch hook's own commit callback (no final logits) ---
+    cold1 = SessionBankColdTier(
+        base_dir=tmp_path / "r2_p1_batch_own",
+        mode="on",
+        min_prefix_tokens=64,
+        block_size=128,
+    )
+    bank1 = SessionBank(
+        max_entries=16, max_bytes=64 * MIB, per_session_max_bytes=32 * MIB, cold_tier=cold1
+    )
+    try:
+        obs_c: dict[str, Any] = {}
+        _, session_commit = _build_mtp_batch_session_hooks(
+            _make_state(),
+            prompt_ids=toks_1024,
+            session_bank=bank1,
+            session_id="sess-owner",
+            template_hash="tpl-r2",
+            policy_fingerprint="thinking=1;effort=high",
+            lane=lane,
+            request_observability=obs_c,
+        )
+        assert callable(session_commit)
+        session_commit(
+            cache=_make_hybrid_cache(1024, rec_tag=1024.0, seed=1),
+            mtp_cache=[_ToyKV(1023, seed=2)],
+            hidden=mx.full((1, 1, 8), 1024.0, dtype=mx.float16),
+            gdn_boundaries=[
+                _make_rec_boundary(768, tag=768.0, payload_elems=8, with_hidden=True)
+            ],
+            restored=None,
+        )
+        assert obs_c.get("mtp_batch_prompt_boundary_bank_stored") is True
+        assert cold1.flush(timeout_s=5.0) is True
+        bank1.clear()
+
+        full_calls = partial_calls = 0
+        obs_r: dict[str, Any] = {}
+        session_restore, _ = _build_mtp_batch_session_hooks(
+            _make_state(),
+            prompt_ids=toks_1024,
+            session_bank=bank1,
+            session_id="sess-retry",
+            template_hash="tpl-r2",
+            policy_fingerprint="thinking=1;effort=high",
+            lane=lane,
+            request_observability=obs_r,
+        )
+        restored = session_restore()
+        assert restored is not None, f"batch repeat missed: {obs_r!r}"
+        assert obs_r["mtp_batch_session_restore"]["hit"] is True
+        assert restored.restore_point == 768
+        assert restored.cache[0].offset == 768
+        assert restored.mtp_cache is not None and restored.mtp_cache[0].offset == 767
+        assert restored.boundary_hidden is not None
+        assert partial_calls == 1 and full_calls == 0
+        assert bank1.ssd_hits == 1
+        assert cold1.stats()["restore_hits"] == 1
+        assert _sql_total_hits(cold1) == 1
+
+        # Extending to 1,100 still uses complete full decode at 1,024!
+        full_calls = partial_calls = 0
+        obs_ext: dict[str, Any] = {}
+        session_restore_ext, _ = _build_mtp_batch_session_hooks(
+            _make_state(),
+            prompt_ids=toks_1100,
+            session_bank=bank1,
+            session_id="sess-ext",
+            template_hash="tpl-r2",
+            policy_fingerprint="thinking=1;effort=high",
+            lane=lane,
+            request_observability=obs_ext,
+        )
+        restored_ext = session_restore_ext()
+        assert restored_ext is not None, f"batch extension missed: {obs_ext!r}"
+        assert restored_ext.restore_point == 1024
+        assert restored_ext.cache[0].offset == 1024
+        assert restored_ext.mtp_cache is not None and restored_ext.mtp_cache[0].offset == 1023
+        assert full_calls == 1 and partial_calls == 0
+        assert bank1.ssd_hits == 2
+        assert cold1.stats()["restore_hits"] == 2
+        assert _sql_total_hits(cold1) == 2
+    finally:
+        cold1.close()
+
+    # --- Case 3: Normal bank write WITH final logits + 768 checkpoint ---
+    cold2 = SessionBankColdTier(
+        base_dir=tmp_path / "r2_p1_batch_logits",
+        mode="on",
+        min_prefix_tokens=64,
+        block_size=128,
+    )
+    bank2 = SessionBank(
+        max_entries=16, max_bytes=64 * MIB, per_session_max_bytes=32 * MIB, cold_tier=cold2
+    )
+    try:
+        bank2.put(
+            runtime=rt,
+            token_ids=toks_1024,
+            cache=_make_hybrid_cache(1024, rec_tag=1024.0, seed=3),
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.full((1, 1, 8), 1024.0, dtype=mx.float16),
+            session_id="sess-owner",
+            hidden_variant="post_norm",
+            template_hash="tpl-r2",
+            mtp_history_policy="committed",
+            draft_head_identity="draft-r2",
+            policy_fingerprint="thinking=1;effort=high",
+            mtp_history_snapshot=snapshot_cache([_ToyKV(1023, seed=4)]),
+            snapshot_epoch=1024,
+            mtp_snapshot_epoch=1024,
+            gdn_boundaries=[
+                _make_rec_boundary(768, tag=768.0, payload_elems=8, with_hidden=True),
+                _make_rec_boundary(1024, tag=1024.0, payload_elems=8, with_hidden=True),
+            ],
+        )
+        assert cold2.flush(timeout_s=5.0) is True
+        bank2.clear()
+
+        full_calls = partial_calls = 0
+        obs_l: dict[str, Any] = {}
+        session_restore_l, _ = _build_mtp_batch_session_hooks(
+            _make_state(),
+            prompt_ids=toks_1024,
+            session_bank=bank2,
+            session_id="sess-retry",
+            template_hash="tpl-r2",
+            policy_fingerprint="thinking=1;effort=high",
+            lane=lane,
+            request_observability=obs_l,
+        )
+        restored_l = session_restore_l()
+        assert restored_l is not None, f"batch logits repeat missed: {obs_l!r}"
+        assert obs_l["mtp_batch_session_restore"]["hit"] is True
+        assert restored_l.restore_point == 768
+        assert restored_l.cache[0].offset == 768
+        assert restored_l.mtp_cache is not None and restored_l.mtp_cache[0].offset == 767
+        assert partial_calls == 1 and full_calls == 0
+        assert bank2.ssd_hits == 1
+        assert cold2.stats()["restore_hits"] == 1
+        assert _sql_total_hits(cold2) == 1
+    finally:
+        cold2.close()
+
+    # --- Case 4 & 5: Normal bank write WITH final logits, NO interior checkpoint < 1,024 ---
+    cold3 = SessionBankColdTier(
+        base_dir=tmp_path / "r2_p1_batch_no_interior",
+        mode="on",
+        min_prefix_tokens=64,
+        block_size=128,
+    )
+    bank3 = SessionBank(
+        max_entries=16, max_bytes=64 * MIB, per_session_max_bytes=32 * MIB, cold_tier=cold3
+    )
+    try:
+        bank3.put(
+            runtime=rt,
+            token_ids=toks_1024,
+            cache=_make_hybrid_cache(1024, rec_tag=1024.0, seed=5),
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.full((1, 1, 8), 1024.0, dtype=mx.float16),
+            session_id="sess-owner",
+            hidden_variant="post_norm",
+            template_hash="tpl-r2",
+            mtp_history_policy="committed",
+            draft_head_identity="draft-r2",
+            policy_fingerprint="thinking=1;effort=high",
+            mtp_history_snapshot=snapshot_cache([_ToyKV(1023, seed=6)]),
+            snapshot_epoch=1024,
+            mtp_snapshot_epoch=1024,
+            gdn_boundaries=[
+                _make_rec_boundary(1024, tag=1024.0, payload_elems=8, with_hidden=True)
+            ],
+        )
+        assert cold3.flush(timeout_s=5.0) is True
+        bank3.clear()
+
+        full_calls = partial_calls = 0
+        obs_miss: dict[str, Any] = {}
+        session_restore_miss, _ = _build_mtp_batch_session_hooks(
+            _make_state(),
+            prompt_ids=toks_1024,
+            session_bank=bank3,
+            session_id="sess-retry",
+            template_hash="tpl-r2",
+            policy_fingerprint="thinking=1;effort=high",
+            lane=lane,
+            request_observability=obs_miss,
+        )
+        assert session_restore_miss() is None
+        assert obs_miss["mtp_batch_session_restore"]["hit"] is False
+        assert full_calls == 0 and partial_calls == 0
+        assert bank3.ssd_hits == 0
+        assert cold3.stats()["restore_hits"] == 0
+        assert _sql_total_hits(cold3) == 0
+
+        # Provisional commit_hit=False on strictly shorter extension keeps all 3 hit counters at 0
+        # until explicitly accepted via mark_prefix_hit().
+        cands_ext = bank3.near_prefix_candidates(
+            toks_1100,
+            model_path=str(rt.model_path),
+            mtp_enabled=True,
+            hidden_variant="post_norm",
+            template_hash="tpl-r2",
+            mtp_history_policy="committed",
+            draft_head_identity="draft-r2",
+            policy_fingerprint="thinking=1;effort=high",
+            min_restore_tokens=512,
+        )
+        assert len(cands_ext) == 1
+        prov = bank3.restore_entry_prefix_cache(
+            rt, cands_ext[0][0], cands_ext[0][1], mode="clone", commit_hit=False
+        )
+        assert prov is not None and prov[3] == 1024
+        assert bank3.ssd_hits == 0
+        assert cold3.stats()["restore_hits"] == 0
+        assert _sql_total_hits(cold3) == 0
+        bank3.mark_prefix_hit(cands_ext[0][0])
+        assert bank3.ssd_hits == 1
+        assert cold3.stats()["restore_hits"] == 1
+        assert _sql_total_hits(cold3) == 1
+    finally:
+        cold3.close()
+
+
+def test_r2_p1_block_draft_consumer_equal_length_retry_qsa_cpu(tmp_path, monkeypatch):
+    """R2 P1 #1 (block-draft consumer + real Qwen4 QSACache on CPU):
+    Stamped bank with 1,024-token SSD entry (final logits, 768 checkpoint, NO draft
+    history, NO draft ring): plan_restore selects SSD partial 768 AND unmodified
+    _restore_block_draft_near_prefix restores 768 with 0 full decodes and 1 honest hit."""
+    import mtplx.cache_bank.cold_tier as cold_mod
+    from mtplx.generation import _restore_block_draft_near_prefix
+    from mtplx.models.qwen4_exp import QSACache
+
+    class _QSARuntime:
+        model_path = Path("models/qwen4-r2-bd")
+        mtp_enabled = True
+
+        def make_cache(self):
+            return [QSACache(compress_ratio=4), _ToyRecurrent(tag=0.0)]
+
+        def make_mtp_cache(self):
+            return []
+
+    rt = _QSARuntime()
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "r2_p1_block_draft",
+        mode="on",
+        min_prefix_tokens=64,
+        block_size=128,
+    )
+    bank = SessionBank(
+        max_entries=16,
+        max_bytes=64 * MIB,
+        per_session_max_bytes=32 * MIB,
+        cold_tier=cold,
+        bank_schema_version=3,
+        execution_profile_digest="epd-qsa-bd-v3",
+        kv_layout="dim_major_v",
+        compute_mode="lossless",
+    )
+    full_calls = 0
+    partial_calls = 0
+    orig_full = cold_mod.decode_payload
+    orig_partial = cold_mod.decode_payload_prefix
+
+    def _spy_full(*args, **kwargs):
+        nonlocal full_calls
+        full_calls += 1
+        return orig_full(*args, **kwargs)
+
+    def _spy_partial(*args, **kwargs):
+        nonlocal partial_calls
+        partial_calls += 1
+        return orig_partial(*args, **kwargs)
+
+    monkeypatch.setattr(cold_mod, "decode_payload", _spy_full)
+    monkeypatch.setattr(cold_mod, "decode_payload_prefix", _spy_partial)
+
+    try:
+        toks_1024 = list(range(1, 1025))
+        entry = bank.put(
+            runtime=rt,
+            token_ids=toks_1024,
+            cache=_make_qsa_hybrid_cache(1024, rec_tag=1024.0, seed=11),
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            session_id="sess-bd",
+            hidden_variant="post_norm",
+            template_hash="tpl-bd",
+            mtp_history_policy="cycle",
+            policy_fingerprint="thinking=1;effort=high",
+            snapshot_epoch=1024,
+            gdn_boundaries=[
+                _make_rec_boundary(768, tag=768.0, payload_elems=8, with_hidden=False),
+                _make_rec_boundary(1024, tag=1024.0, payload_elems=8, with_hidden=False),
+            ],
+        )
+        assert entry is not None
+        assert cold.flush(timeout_s=5.0) is True
+        bank.clear()
+
+        plan = bank.plan_restore(
+            toks_1024,
+            runtime=rt,
+            hidden_variant="post_norm",
+            template_hash="tpl-bd",
+            mtp_history_policy="cycle",
+            policy_fingerprint="thinking=1;effort=high",
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+        )
+        assert plan["source"] == "ssd"
+        assert plan["restore_mode"] == "partial"
+        assert plan["reuse_tokens"] == 768
+
+        entry_out: dict[str, Any] = {}
+        res = _restore_block_draft_near_prefix(
+            rt,
+            toks_1024,
+            toks_1024,
+            session_bank=bank,
+            session_id="sess-bd-2",
+            base_hidden_variant="post_norm",
+            template_hash="tpl-bd",
+            policies_to_try=("cycle",),
+            draft_head_identity=None,
+            policy_fingerprint="thinking=1;effort=high",
+            min_restore_tokens=256,
+            vision_splice=None,
+            inside_image=None,
+            cache_factory=rt.make_cache,
+            entry_out=entry_out,
+            retry_drafter=None,
+        )
+        assert res is not None
+        near_cache, restore_point, _source_label, is_ssd, _elapsed = res
+        assert is_ssd is True
+        assert restore_point == 768
+        assert near_cache[0].offset == 768
+        assert float(near_cache[1].state[0, 0].item()) == pytest.approx(768.0)
+        assert partial_calls == 1 and full_calls == 0
+        assert bank.ssd_hits == 1
+        assert cold.stats()["restore_hits"] == 1
+        assert _sql_total_hits(cold) == 1
+    finally:
+        cold.close()
+
+
+def test_r2_p2_preserve_selected_ssd_entry_and_skip_ineligible_longer_rows(tmp_path, monkeypatch):
+    """R2 P1 #2:
+    1. Two persisted rows (768 and 1,024, both with logits/hidden/640 ckpt and NO draft
+       ring) + live 256-token RAM lease on a 1,024-token query with require_block_draft_ring=True,
+       require_mtp_history=False: plan_restore selects full SSD 768, BOTH
+       restore_cold_exact(min_prefix_len=257) AND restore(prefer_longer_ssd=True) restore
+       SSD 768 without decoding 1,024, leaving RAM 256 untouched. Corrupting 768 falls
+       back cleanly to untouched RAM 256 with 0 extra SSD hits.
+    2. Shared trunk_fingerprint with matching 768 profile and mismatched 1,024 profile on
+       a 1,025-token query: both restore_cold_exact and restore(prefer_longer_ssd=True)
+       select & restore SSD 768 with ZERO decode calls on the ineligible 1,024 row."""
+    import mtplx.cache_bank.cold_tier as cold_mod
+
+    rt = _ToyRuntime(recurrent=True)
+    toks_1025 = list(range(1, 1026))
+    toks_1024 = toks_1025[:1024]
+    toks_768 = toks_1025[:768]
+    toks_256 = toks_1025[:256]
+
+    decoded_lens: list[int] = []
+    orig_restore_row = SessionBankColdTier._restore_row
+
+    def _spy_restore_row(self, row, *args, **kwargs):
+        decoded_lens.append(int(row["prefix_len"]))
+        return orig_restore_row(self, row, *args, **kwargs)
+
+    monkeypatch.setattr(SessionBankColdTier, "_restore_row", _spy_restore_row)
+
+    # --- Case 1: 768 + ring-less 1,024 + live RAM 256 on 1,024-token query ---
+    cold1 = SessionBankColdTier(
+        base_dir=tmp_path / "r2_p2_ring",
+        mode="on",
+        min_prefix_tokens=64,
+        block_size=128,
+    )
+    bank1 = SessionBank(
+        max_entries=16,
+        max_bytes=64 * MIB,
+        per_session_max_bytes=32 * MIB,
+        cold_tier=cold1,
+        bank_schema_version=3,
+        execution_profile_digest="epd-match",
+        kv_layout="dim_major_v",
+        compute_mode="lossless",
+    )
+    try:
+        for length, seed in ((768, 10), (1024, 20)):
+            e = bank1.put(
+                runtime=rt,
+                token_ids=toks_1024[:length],
+                cache=_make_hybrid_cache(length, rec_tag=float(length), seed=seed),
+                logits=mx.ones((1, 8), dtype=mx.float16),
+                hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+                session_id=f"sess-ssd-{length}",
+                hidden_variant="post_norm",
+                template_hash="tpl-p2",
+                mtp_history_policy="cycle",
+                policy_fingerprint="thinking=1;effort=high",
+                snapshot_epoch=length,
+                gdn_boundaries=[
+                    _make_rec_boundary(640, tag=640.0, payload_elems=8, with_hidden=True)
+                ],
+            )
+            assert e is not None
+            assert cold1.flush(timeout_s=5.0) is True
+            bank1.clear()
+
+        ram_cache = _make_hybrid_cache(256, rec_tag=256.0, seed=30, one_copy=True)
+        ram_entry = bank1.put(
+            runtime=rt,
+            token_ids=toks_256,
+            cache=ram_cache,
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            keep_live_ref=True,
+            session_id="sess-ram",
+            hidden_variant="post_norm",
+            template_hash="tpl-p2",
+            mtp_history_policy="cycle",
+            policy_fingerprint="thinking=1;effort=high",
+            snapshot_epoch=256,
+        )
+        assert ram_entry is not None and ram_entry.cache_ref is ram_cache
+
+        plan = bank1.plan_restore(
+            toks_1024,
+            runtime=rt,
+            hidden_variant="post_norm",
+            template_hash="tpl-p2",
+            mtp_history_policy="cycle",
+            policy_fingerprint="thinking=1;effort=high",
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+        )
+        assert plan["source"] == "ssd"
+        assert plan["restore_mode"] == "full"
+        assert plan["reuse_tokens"] == 768
+        assert plan["selected_ssd"] is not None
+        win_id = plan["selected_ssd"]["entry_id"]
+
+        # restore_cold_exact WITHOUT entry_id skips ring-less 1,024 before decode and restores 768!
+        decoded_lens.clear()
+        res_exact = bank1.restore_cold_exact(
+            rt,
+            toks_1024,
+            session_id="sess-ram",
+            hidden_variant="post_norm",
+            template_hash="tpl-p2",
+            mtp_history_policy="cycle",
+            policy_fingerprint="thinking=1;effort=high",
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+            min_prefix_len=257,
+        )
+        assert res_exact is not None
+        assert res_exact.cache_source == "ssd"
+        assert res_exact.entry.prefix_len == 768
+        assert res_exact.cache[0].offset == 768
+        assert decoded_lens == [768]
+        assert ram_entry.cache_ref is ram_cache  # live RAM lease untouched!
+
+        # Remove promoted 768 from RAM so restore(prefer_longer_ssd=True) exercises the SSD path.
+        bank1._entries.pop(tuple(toks_768), None)
+        decoded_lens.clear()
+        res_pref = bank1.restore(
+            rt,
+            toks_1024,
+            mode="reference",
+            session_id="sess-ram",
+            hidden_variant="post_norm",
+            template_hash="tpl-p2",
+            mtp_history_policy="cycle",
+            policy_fingerprint="thinking=1;effort=high",
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+            prefer_longer_ssd=True,
+        )
+        assert res_pref is not None
+        assert res_pref.cache_source == "ssd"
+        assert res_pref.entry.prefix_len == 768
+        assert res_pref.cache[0].offset == 768
+        assert decoded_lens == [768]
+        assert ram_entry.cache_ref is ram_cache
+
+        # Explicit entry_id pass-through also works cleanly.
+        bank1._entries.pop(tuple(toks_768), None)
+        decoded_lens.clear()
+        res_by_id = bank1.restore_cold_exact(
+            rt,
+            toks_1024,
+            session_id="sess-ram",
+            hidden_variant="post_norm",
+            template_hash="tpl-p2",
+            mtp_history_policy="cycle",
+            policy_fingerprint="thinking=1;effort=high",
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+            min_prefix_len=257,
+            entry_id=win_id,
+        )
+        assert res_by_id is not None and res_by_id.entry.prefix_len == 768
+        assert decoded_lens == [768]
+
+        # Corrupt 768's payload blobs -> restore(prefer_longer_ssd=True) falls back cleanly to RAM 256!
+        bank1._entries.pop(tuple(toks_768), None)
+        for blob_file in (cold1.base_dir / "blobs").rglob("*"):
+            if blob_file.is_file():
+                blob_file.unlink()
+        hits_before_fb = cold1.stats()["restore_hits"]
+        res_fb = bank1.restore(
+            rt,
+            toks_1024,
+            mode="reference",
+            session_id="sess-ram",
+            hidden_variant="post_norm",
+            template_hash="tpl-p2",
+            mtp_history_policy="cycle",
+            policy_fingerprint="thinking=1;effort=high",
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+            prefer_longer_ssd=True,
+        )
+        assert res_fb is not None
+        assert res_fb.cache_source == "ram"
+        assert res_fb.entry is ram_entry
+        assert res_fb.restore_mode == "reference_lease"
+        assert res_fb.cache[0].offset == 256
+        assert cold1.stats()["restore_hits"] == hits_before_fb
+    finally:
+        cold1.close()
+
+    # --- Case 2: Shared trunk_fingerprint, matching 768 profile + mismatched 1,024 profile ---
+    cold2 = SessionBankColdTier(
+        base_dir=tmp_path / "r2_p2_profile",
+        mode="on",
+        min_prefix_tokens=64,
+        block_size=128,
+    )
+    bank_a = SessionBank(
+        max_entries=16,
+        max_bytes=64 * MIB,
+        per_session_max_bytes=32 * MIB,
+        cold_tier=cold2,
+        bank_schema_version=3,
+        execution_profile_digest="epd-alpha",
+        kv_layout="dim_major_v",
+        compute_mode="lossless",
+    )
+    bank_b = SessionBank(
+        max_entries=16,
+        max_bytes=64 * MIB,
+        per_session_max_bytes=32 * MIB,
+        cold_tier=cold2,
+        bank_schema_version=3,
+        execution_profile_digest="epd-beta",
+        kv_layout="dim_major_v",
+        compute_mode="lossless",
+    )
+    try:
+        # 768 saved under epd-alpha; 1,024 saved under epd-beta (same trunk_fingerprint).
+        bank_a.put(
+            runtime=rt,
+            token_ids=toks_768,
+            cache=_make_hybrid_cache(768, rec_tag=768.0, seed=40),
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            session_id="sess-768",
+            hidden_variant="post_norm",
+            template_hash="tpl-p2b",
+            mtp_history_policy="cycle",
+            policy_fingerprint="thinking=1;effort=high",
+            trunk_fingerprint="shared-trunk-v3",
+            snapshot_epoch=768,
+        )
+        assert cold2.flush(timeout_s=5.0) is True
+        bank_a.clear()
+
+        bank_b.put(
+            runtime=rt,
+            token_ids=toks_1024,
+            cache=_make_hybrid_cache(1024, rec_tag=1024.0, seed=41),
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            session_id="sess-1024",
+            hidden_variant="post_norm",
+            template_hash="tpl-p2b",
+            mtp_history_policy="cycle",
+            policy_fingerprint="thinking=1;effort=high",
+            trunk_fingerprint="shared-trunk-v3",
+            snapshot_epoch=1024,
+        )
+        assert cold2.flush(timeout_s=5.0) is True
+        bank_b.clear()
+
+        ram2_cache = _make_hybrid_cache(256, rec_tag=256.0, seed=42, one_copy=True)
+        ram2_entry = bank_a.put(
+            runtime=rt,
+            token_ids=toks_256,
+            cache=ram2_cache,
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            keep_live_ref=True,
+            session_id="sess-ram2",
+            hidden_variant="post_norm",
+            template_hash="tpl-p2b",
+            mtp_history_policy="cycle",
+            policy_fingerprint="thinking=1;effort=high",
+            trunk_fingerprint="shared-trunk-v3",
+            snapshot_epoch=256,
+        )
+        assert ram2_entry is not None
+
+        decoded_lens.clear()
+        res_prof = bank_a.restore_cold_exact(
+            rt,
+            toks_1025,
+            session_id="sess-ram2",
+            hidden_variant="post_norm",
+            template_hash="tpl-p2b",
+            mtp_history_policy="cycle",
+            policy_fingerprint="thinking=1;effort=high",
+            trunk_fingerprint="shared-trunk-v3",
+            require_mtp_history=False,
+            min_prefix_len=257,
+        )
+        assert res_prof is not None
+        assert res_prof.cache_source == "ssd"
+        assert res_prof.entry.prefix_len == 768
+        assert res_prof.cache[0].offset == 768
+        assert decoded_lens == [768]  # 1,024 mismatched profile NEVER decoded!
+        assert bank_a.profile_digest_mismatch_rereads == 0
+
+        bank_a._entries.pop(tuple(toks_768), None)
+        decoded_lens.clear()
+        res_prof_pref = bank_a.restore(
+            rt,
+            toks_1025,
+            mode="reference",
+            session_id="sess-ram2",
+            hidden_variant="post_norm",
+            template_hash="tpl-p2b",
+            mtp_history_policy="cycle",
+            policy_fingerprint="thinking=1;effort=high",
+            trunk_fingerprint="shared-trunk-v3",
+            require_mtp_history=False,
+            prefer_longer_ssd=True,
+        )
+        assert res_prof_pref is not None
+        assert res_prof_pref.cache_source == "ssd"
+        assert res_prof_pref.entry.prefix_len == 768
+        assert decoded_lens == [768]
+        assert ram2_entry.cache_ref is ram2_cache
+    finally:
+        cold2.close()
+
+
+@pytest.mark.parametrize(
+    "where,stored_rows,expect_offset,expect_credited,expect_first_tok,expect_ssd_hits",
+    [
+        ("ssd", 512, 256, 256, 257, 0),
+        ("ram", 512, 256, 256, 257, 0),
+        ("ssd", 1088, 256, 256, 257, 0),
+        ("ram", 1088, 256, 256, 257, 0),
+        ("ssd", 1024, 1024, 1024, 1025, 1),
+    ],
+    ids=["ssd_512", "ram_512", "ssd_1088", "ram_1088", "ssd_1024"],
+)
+def test_r2_p3_exact_logical_kv_offset_validation_qwen4_prefill_driver(
+    tmp_path,
+    where: str,
+    stored_rows: int,
+    expect_offset: int,
+    expect_credited: int,
+    expect_first_tok: int,
+    expect_ssd_hits: int,
+):
+    """R2 P1 #3: Unmodified Qwen4 prefill driver with real QSACache + recurrent layer
+    across Astra's exact 4-row table (+ RAM 1,088): installed attention offset ALWAYS
+    equals credited tokens and first token ID sent to forward is always offset + 1,
+    with 0 false SSD hits on mismatched snapshots."""
+    from threading import Lock
+    from mtplx.batching.v3_scheduler import (
+        Qwen4SlotExecutionState,
+        V3ContinuousScheduler,
+        V3RequestSpec,
+        V3SchedulerConfig,
+    )
+    from mtplx.engine_session import EngineSessionManager
+    from mtplx.models.qwen4_exp import QSACache
+    from mtplx.server import openai as server
+
+    class _StopAtForward(Exception):
+        pass
+
+    observed: dict[str, Any] = {}
+
+    class _StubQwen4Model:
+        mtp = None
+
+        def make_cache(self):
+            return [QSACache(compress_ratio=4), _ToyRecurrent(tag=0.0)]
+
+        def make_mtp_cache(self):
+            return []
+
+        def __call__(self, x, cache=None, **_kwargs):
+            observed["first_token_id"] = int(x[0, 0].item())
+            observed["installed_offset"] = int(cache[0].offset)
+            raise _StopAtForward()
+
+    model = _StubQwen4Model()
+    rt = SimpleNamespace(
+        model=model,
+        model_path=Path("models/qwen4-r2-p3"),
+        mtp_enabled=False,
+        one_copy_store=False,
+        qwen4_fixed_m4_compiled_verify=False,
+    )
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / f"r2_p3_{where}_{stored_rows}",
+        mode="on",
+        min_prefix_tokens=64,
+        block_size=128,
+    )
+    bank = SessionBank(
+        max_entries=16,
+        max_bytes=64 * MIB,
+        per_session_max_bytes=32 * MIB,
+        cold_tier=cold,
+    )
+    try:
+        prompt_ids = list(range(1, 1153))
+        toks_1024 = prompt_ids[:1024]
+        toks_256 = prompt_ids[:256]
+
+        state = SimpleNamespace(
+            runtime=rt,
+            backend_descriptor=SimpleNamespace(backend_id="native_mtp", mtp_history_policy=""),
+            args=SimpleNamespace(
+                generation_mode="ar",
+                speculation="off",
+                preserve_thinking="on",
+                strip_assistant_reasoning_history=False,
+                depth=3,
+            ),
+            lock=Lock(),
+            template_hash="tpl-p3",
+            draft_head_identity=None,
+            sessions=EngineSessionManager(bank=bank),
+            session_bank=bank,
+            begin_foreground=lambda: None,
+            end_foreground=lambda: None,
+        )
+        sched = V3ContinuousScheduler(
+            config=V3SchedulerConfig(max_lanes=4, total_kv_budget_bytes=1 << 30),
+            hooks=None,
+        )
+        state.v3_scheduler = SimpleNamespace(scheduler=sched)
+        driver = server._Qwen4BatchedExecutionDriver(state, model, model)
+
+        slot = sched.submit(
+            V3RequestSpec(
+                request_id="req-p3",
+                prompt_ids=tuple(prompt_ids),
+                max_tokens=4,
+                verify_width=1,
+                metadata={
+                    "session_id": "sess-p3",
+                    "generation_kwargs": {
+                        "session_bank": bank,
+                        "commit_prompt_prefix_to_bank": False,
+                        "commit_final_state_to_bank": False,
+                        "capture_final_state": True,
+                        "session_template_hash": "tpl-p3",
+                        "session_draft_head_identity": None,
+                        "session_policy_fingerprint": "thinking=1;effort=high",
+                        "generation_mode": "ar",
+                    },
+                },
+            )
+        )
+        slot.slot_id = 1
+        slot_state = Qwen4SlotExecutionState(1, slot.request_id, len(prompt_ids))
+        identity = driver._session_bank_identity(slot)
+        put_identity = {k: v for k, v in identity.items() if k != "session_id"}
+
+        # Write the larger snapshot advertised as 1,024 tokens with ``stored_rows`` physical KV rows.
+        larger_cache = _make_qsa_hybrid_cache(stored_rows, rec_tag=float(stored_rows), seed=7)
+        larger_entry = bank.put(
+            runtime=rt,
+            token_ids=toks_1024,
+            cache=larger_cache,
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            session_id="sess-larger",
+            snapshot_epoch=1024,
+            **put_identity,
+        )
+        assert larger_entry is not None
+        if where == "ssd":
+            assert cold.flush(timeout_s=5.0) is True
+            bank.clear()
+
+        # Install the valid 256-token live RAM lease.
+        lease_cache = _make_qsa_hybrid_cache(256, rec_tag=256.0, seed=3)
+        for layer in lease_cache:
+            setattr(layer, "one_copy_store", True)
+        lease_entry = bank.put(
+            runtime=rt,
+            token_ids=toks_256,
+            cache=lease_cache,
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            keep_live_ref=True,
+            session_id="sess-p3",
+            snapshot_epoch=256,
+            **put_identity,
+        )
+        assert lease_entry is not None
+
+        with pytest.raises(_StopAtForward):
+            driver.prefill_fn(slot_state, slot, 128, None)
+
+        assert observed["installed_offset"] == expect_offset
+        assert int(slot.prefix_restored_tokens) == expect_credited
+        assert observed["first_token_id"] == expect_first_tok
+        assert observed["installed_offset"] == int(slot.prefix_restored_tokens)
+        assert bank.ssd_hits == expect_ssd_hits
+        assert cold.stats()["restore_hits"] == expect_ssd_hits
+        assert _sql_total_hits(cold) == expect_ssd_hits
+    finally:
+        cold.close()
+
+
+def test_r2_p3_overlong_ssd_continues_to_valid_shorter_ssd_and_rolling_window_cursor(tmp_path):
+    """R2 P1 #3 extra guards:
+    1. When an overlong 1,088-row SSD snapshot (advertised as 1,024) sits above a valid
+       768-row SSD snapshot, _restore_cold rejects 1,024 with 0 hit credit and restores
+       the valid 768-row SSD entry.
+    2. _restored_cache_reaches_prefix keeps backing buffer capacity and rolling-window
+       max_size storage distinct from the logical offset cursor while requiring exact
+       logical cursor equality."""
+    from mlx_lm.models.cache import RotatingKVCache
+    from mtplx.session_bank import _restored_cache_reaches_prefix
+
+    # 1. Backing buffer capacity > logical offset after trim -> accepted at exact offset.
+    kv_cap = _ToyKV(seq_len=1024, heads=2, dim=8, seed=1)
+    kv_cap._k = mx.zeros((1, 2, 1280, 8), dtype=mx.float16)
+    kv_cap._v = mx.zeros((1, 2, 1280, 8), dtype=mx.float16)
+    kv_cap.offset = 1024
+    assert _restored_cache_reaches_prefix([kv_cap], 1024) is True
+    assert _restored_cache_reaches_prefix([kv_cap], 1088) is False
+    assert _restored_cache_reaches_prefix([kv_cap], 512) is False
+
+    # 2. Rolling-window RotatingKVCache: storage capped at max_size=256 while logical
+    # cursor offset == 1024 -> accepted at 1024, rejected at 512 / 1088.
+    rot = RotatingKVCache(max_size=256)
+    rot.keys = mx.zeros((1, 2, 256, 8), dtype=mx.float16)
+    rot.values = mx.zeros((1, 2, 256, 8), dtype=mx.float16)
+    rot.offset = 1024
+    rot._idx = 256
+    # Under rolling-window full state, stock RotatingKVCache reports is_trimmable()=False;
+    # test a trimmable rolling-window subclass too (e.g. rollback-capable sliding window).
+    class _TrimmableRolling(RotatingKVCache):
+        def is_trimmable(self):
+            return True
+
+    trot = _TrimmableRolling(max_size=256)
+    trot.keys = mx.zeros((1, 2, 256, 8), dtype=mx.float16)
+    trot.values = mx.zeros((1, 2, 256, 8), dtype=mx.float16)
+    trot.offset = 1024
+    trot._idx = 256
+    rot_snap = CacheSnapshot(states=[(trot.keys, trot.values)], meta_states=[trot.meta_state])
+    assert _restored_cache_reaches_prefix([trot], 1024, snapshot=rot_snap) is True
+    assert _restored_cache_reaches_prefix([trot], 1088, snapshot=rot_snap) is False
+    assert _restored_cache_reaches_prefix([trot], 512, snapshot=rot_snap) is False
+
+    # 3. Overlong 1,088-row SSD entry advertised as 1,024 continues to valid 768 SSD row!
+    rt = _ToyRuntime(recurrent=True)
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "r2_p3_continue",
+        mode="on",
+        min_prefix_tokens=64,
+        block_size=128,
+    )
+    bank = SessionBank(
+        max_entries=16, max_bytes=64 * MIB, per_session_max_bytes=32 * MIB, cold_tier=cold
+    )
+    try:
+        toks_1152 = list(range(1, 1153))
+        bank.put(
+            runtime=rt,
+            token_ids=toks_1152[:768],
+            cache=_make_hybrid_cache(768, rec_tag=768.0, seed=1),
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            session_id="s-768",
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            snapshot_epoch=768,
+        )
+        assert cold.flush(timeout_s=5.0) is True
+        bank.clear()
+
+        # Persist overlong 1,088-row cache advertised as 1,024 tokens.
+        bank.put(
+            runtime=rt,
+            token_ids=toks_1152[:1024],
+            cache=_make_hybrid_cache(1088, rec_tag=1088.0, seed=2),
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            session_id="s-1024-bad",
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            snapshot_epoch=1024,
+        )
+        assert cold.flush(timeout_s=5.0) is True
+        bank.clear()
+
+        res = bank.restore(
+            rt,
+            toks_1152,
+            mode="clone",
+            session_id="s-query",
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            require_mtp_history=False,
+        )
+        assert res is not None
+        assert res.cache_source == "ssd"
+        assert res.entry.prefix_len == 768
+        assert res.cache[0].offset == 768
+        assert bank.ssd_hits == 1
+        assert cold.stats()["restore_hits"] == 1
+        assert _sql_total_hits(cold) == 1
+    finally:
+        cold.close()

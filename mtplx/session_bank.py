@@ -1995,11 +1995,14 @@ def _restored_cache_reaches_prefix(
     *,
     snapshot: Any | None = None,
 ) -> bool:
-    """Verify every trimmable attention layer physically reaches ``target_prefix_len``.
+    """Verify every trimmable attention layer lands at logical offset ``target_prefix_len``.
 
-    Fails closed before publishing or crediting a restore when a persisted or
-    truncated snapshot installed fewer attention rows than the advertised
-    prefix (never touching ``layer.state`` so paged KV layers never materialize).
+    Fails closed before publishing or crediting a restore when a persisted,
+    truncated, or overlong snapshot installed a different logical attention
+    cursor than the advertised prefix (never touching ``layer.state`` so paged
+    KV layers never materialize). Backing buffer capacity and rolling-window
+    storage (``max_size`` / ``restore_floor_tokens``) remain distinct from the
+    logical offset cursor ``layer.offset``.
     """
 
     target = max(0, int(target_prefix_len))
@@ -2014,7 +2017,7 @@ def _restored_cache_reaches_prefix(
             continue
         if hasattr(layer, "offset"):
             current = _concrete_cache_entry_offset(layer)
-            if current is None or current < target:
+            if current is None or current != target:
                 return False
         if (
             has_snap_states
@@ -5367,6 +5370,7 @@ class SessionBank:
         require_mtp_history: bool | None = None,
         require_block_draft_ring: bool = False,
         min_prefix_len: int = 0,
+        entry_id: str | None = None,
     ) -> SessionBankRestore | None:
         """Execute a validated full SSD restore without touching RAM leases.
 
@@ -5410,6 +5414,7 @@ class SessionBank:
             require_mtp_history=require_mtp_history,
             require_block_draft_ring=require_block_draft_ring,
             min_prefix_len=int(min_prefix_len),
+            entry_id=entry_id,
         )
 
     def near_prefix_candidates(
@@ -5851,6 +5856,7 @@ class SessionBank:
             compute_mode=eff_compute_mode,
             strict_v3=strict_v3,
             require_mtp_history=require_mtp_history,
+            require_suffix_token=bool(require_suffix_token),
         )
         if cold_match is not None:
             cold_entry, cold_matched = cold_match
@@ -5859,7 +5865,7 @@ class SessionBank:
             cold_is_complete_full = (
                 getattr(cold_entry, "cache_snapshot_prefix_len", None) is None
                 and int(cold_matched) == int(cold_entry.prefix_len)
-                and int(cold_entry.prefix_len) <= len(tokens)
+                and int(cold_entry.prefix_len) < len(tokens)
                 and tokens[: int(cold_entry.prefix_len)] == cold_entry.token_ids
             )
             if committed_required and not _entry_has_committed_mtp_history(cold_entry):
@@ -5870,7 +5876,7 @@ class SessionBank:
                 if callable(cold_probe):
                     cold_probe_cap = (
                         min(cold_matched, len(tokens) - 1)
-                        if require_suffix_token
+                        if len(tokens) > 1
                         else cold_matched
                     )
                     cold_b = cold_probe(cold_probe_cap)
@@ -5880,10 +5886,9 @@ class SessionBank:
                         len(cold_b) <= 2 or cold_b[2] is None
                     ):
                         cold_usable = False
-                    elif require_suffix_token and cold_effective >= len(tokens):
-                        cold_usable = False
-                    elif cold_effective == len(tokens) and not _has_valid_boundary_logits(
-                        cold_entry, cold_effective
+                    elif cold_effective >= len(tokens) and (
+                        require_suffix_token
+                        or not _has_valid_boundary_logits(cold_entry, cold_effective)
                     ):
                         cold_usable = False
                 elif _boundary_true_restore_enabled():
@@ -5972,6 +5977,7 @@ class SessionBank:
         min_useful_matched_tokens: int = 0,
         min_restore_point: int = 0,
         require_mtp_history: bool | None = None,
+        require_suffix_token: bool = False,
     ) -> tuple[SessionBankEntry, int] | None:
         if self.cold_tier is None:
             return None
@@ -6011,6 +6017,14 @@ class SessionBank:
             self.cold_tier, "SUPPORTS_REQUIRE_MTP_HISTORY", False
         ):
             lookup_kwargs["require_mtp_history"] = bool(require_mtp_history)
+        if getattr(self.cold_tier, "SUPPORTS_REQUIRE_SUFFIX_TOKEN", False):
+            lookup_kwargs["require_suffix_token"] = bool(require_suffix_token)
+        if getattr(self.cold_tier, "SUPPORTS_EXACT_ROW_FILTERS", False):
+            lookup_kwargs["expected_schema_version"] = bank_schema_version
+            lookup_kwargs["execution_profile_digest"] = execution_profile_digest
+            lookup_kwargs["kv_layout"] = kv_layout
+            lookup_kwargs["compute_mode"] = compute_mode
+            lookup_kwargs["strict_v3"] = bool(strict_v3)
         result = lookup(
             tokens,
             model_path=model_path,
@@ -6028,6 +6042,13 @@ class SessionBank:
             **lookup_kwargs,
         )
         if result is None:
+            cold_miss = getattr(self.cold_tier, "last_miss_reason", None)
+            if cold_miss == CacheMissReason.SCHEMA_VERSION_MISMATCH.value:
+                self.schema_mismatch_rereads += 1
+                self.last_miss_reason = cold_miss
+            elif cold_miss == CacheMissReason.PROFILE_DIGEST_MISMATCH.value:
+                self.profile_digest_mismatch_rereads += 1
+                self.last_miss_reason = cold_miss
             return None
         record = getattr(result, "record", None)
         matched = int(getattr(result, "matched_tokens", 0) or 0)
@@ -6168,6 +6189,8 @@ class SessionBank:
             "_cold_exact_point_taken",
             bool(getattr(record, "exact_point_taken", False)),
         )
+        setattr(entry, "_cold_lookup_len", len(tokens))
+        setattr(entry, "_cold_require_suffix_token", bool(require_suffix_token))
         return entry, matched
 
     def _record_oversized_skip(
@@ -6517,6 +6540,7 @@ class SessionBank:
                         require_mtp_history=require_mtp_history,
                         require_block_draft_ring=require_block_draft_ring,
                         min_prefix_len=entry.prefix_len + 1,
+                        entry_id=str(ssd_meta.get("entry_id") or "") or None,
                     )
                     if cold_win is not None:
                         return cold_win
@@ -6598,16 +6622,28 @@ class SessionBank:
                 if not _trim_cache_ref_to_tokens(cache, entry.prefix_len):
                     _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
                     continue
+                if not _restored_cache_reaches_prefix(cache, entry.prefix_len):
+                    _note_refusal(entry, CacheMissReason.SNAPSHOT_DESYNC.value)
+                    continue
             else:
                 cache = (
                     cache_factory() if cache_factory is not None else runtime.make_cache()
                 )
-                restore_cache(
-                    cache,
-                    entry.cache_snapshot,
-                    restore_meta_state=cache_factory is None,
-                    clone_states=not entry.lazy_kv,
-                )
+                try:
+                    restore_cache(
+                        cache,
+                        entry.cache_snapshot,
+                        restore_meta_state=cache_factory is None,
+                        clone_states=not entry.lazy_kv,
+                    )
+                except (ValueError, TypeError, RuntimeError):
+                    _note_refusal(entry, CacheMissReason.SNAPSHOT_DESYNC.value)
+                    continue
+                if not _restored_cache_reaches_prefix(
+                    cache, entry.prefix_len, snapshot=entry.cache_snapshot
+                ):
+                    _note_refusal(entry, CacheMissReason.SNAPSHOT_DESYNC.value)
+                    continue
             entry_aux = getattr(entry, "boundary_aux_state", None)
             if isinstance(entry_aux, dict):
                 aux_at_end = entry_aux.get(int(entry.prefix_len))
@@ -7126,9 +7162,9 @@ class SessionBank:
             or str(getattr(entry, "cache_source", "ram") or "ram") == "ssd"
         ):
             # Only credit an SSD near-prefix hit when the restored payload
-            # satisfies committed draft-history and boundary-hidden gates;
-            # otherwise leave hit accounting deferred so rejected candidates
-            # never increment bank, tier, or SQLite hit counters.
+            # satisfies committed draft-history, boundary-hidden, and suffix
+            # eligibility gates; otherwise leave hit accounting deferred so
+            # rejected candidates never increment bank, tier, or SQLite hits.
             entry_needs_committed = bool(
                 restore_mtp
                 and _committed_mtp_history_required(entry.mtp_history_policy, None)
@@ -7137,8 +7173,20 @@ class SessionBank:
                 mtp_history_cache is None
                 or (is_boundary_used and resolved_hidden is None)
             )
-            if not missing_committed_state and not bool(
-                getattr(entry, "_ssd_hit_credited", False)
+            cold_lookup_len = int(getattr(entry, "_cold_lookup_len", 0) or 0)
+            cold_needs_suffix = bool(getattr(entry, "_cold_require_suffix_token", False))
+            missing_required_suffix = (
+                cold_lookup_len > 0
+                and int(restore_point) >= cold_lookup_len
+                and (
+                    cold_needs_suffix
+                    or not _has_valid_boundary_logits(entry, int(restore_point))
+                )
+            )
+            if (
+                not missing_committed_state
+                and not missing_required_suffix
+                and not bool(getattr(entry, "_ssd_hit_credited", False))
             ):
                 setattr(entry, "_ssd_hit_credited", True)
                 self._record_entry_hit(entry, source="ssd")
@@ -7951,6 +7999,7 @@ class SessionBank:
         require_mtp_history: bool | None = None,
         require_block_draft_ring: bool = False,
         min_prefix_len: int = 0,
+        entry_id: str | None = None,
     ) -> SessionBankRestore | None:
         # cache_factory / mtp_cache_factory: the request's cache layout, the same
         # factories restore() hands to its RAM restore.
@@ -7974,6 +8023,11 @@ class SessionBank:
         if not callable(lookup):
             self._note_oversized_miss(session_id, token_ids)
             return None
+        lookup_tokens = as_token_tuple(token_ids)
+        lookup_len = len(lookup_tokens)
+        supports_row_filters = bool(
+            getattr(self.cold_tier, "SUPPORTS_EXACT_ROW_FILTERS", False)
+        )
         cold_lookup_kwargs: dict[str, Any] = {}
         if trunk_fingerprint is not None and getattr(
             self.cold_tier, "SUPPORTS_TRUNK_FINGERPRINT", False
@@ -7985,6 +8039,18 @@ class SessionBank:
             cold_lookup_kwargs["min_prefix_len"] = int(min_prefix_len)
         if getattr(self.cold_tier, "SUPPORTS_DEFERRED_HIT_ACCOUNTING", False):
             cold_lookup_kwargs["defer_hit_accounting"] = True
+        if supports_row_filters:
+            cold_lookup_kwargs["require_block_draft_ring"] = bool(
+                require_block_draft_ring
+            )
+            cold_lookup_kwargs["has_runtime_block_draft_ring"] = (
+                _runtime_has_block_draft_ring(runtime, lookup_tokens)
+            )
+            cold_lookup_kwargs["expected_schema_version"] = bank_schema_version
+            cold_lookup_kwargs["execution_profile_digest"] = execution_profile_digest
+            cold_lookup_kwargs["kv_layout"] = kv_layout
+            cold_lookup_kwargs["compute_mode"] = compute_mode
+            cold_lookup_kwargs["strict_v3"] = bool(strict_v3)
         if require_mtp_history is not None:
             try:
                 sig = inspect.signature(lookup)
@@ -7997,32 +8063,23 @@ class SessionBank:
                     )
             except (TypeError, ValueError):
                 pass
-        record = lookup(
-            token_ids,
-            model_path=str(runtime.model_path),
-            mtp_enabled=bool(runtime.mtp_enabled),
-            hidden_variant=hidden_variant,
-            template_hash=template_hash,
-            mtp_history_policy=mtp_history_policy,
-            draft_head_identity=draft_head_identity,
-            policy_fingerprint=policy_fingerprint,
-            **cold_lookup_kwargs,
+
+        excluded_entry_ids: set[str] = set()
+        preferred_id = str(entry_id or "") or None
+        first_fail_reason: str | None = None
+        need_mtp_hidden = require_mtp_history is not False
+        committed_history_required = _committed_mtp_history_required(
+            mtp_history_policy, require_mtp_history
         )
-        if record is None:
-            # Read the miss reason through the cheap accessor: stats() is the
-            # observability surface and may schedule a store reconciliation
-            # walk, which has no place on a lookup miss (a 41 s walk per cold
-            # miss on a large bank, 2026-08-15). Duck-typed doubles that only
-            # expose stats() keep working.
-            if hasattr(self.cold_tier, "last_miss_reason"):
-                cold_miss = self.cold_tier.last_miss_reason
-            elif hasattr(self.cold_tier, "stats"):
-                cold_miss = self.cold_tier.stats().get("last_miss_reason")
-            else:
-                cold_miss = None
-            if cold_miss:
+
+        def _finish_cold_failure(reason: str | None) -> None:
+            if reason == CacheMissReason.SCHEMA_VERSION_MISMATCH.value:
+                self.schema_mismatch_rereads += 1
+            elif reason == CacheMissReason.PROFILE_DIGEST_MISMATCH.value:
+                self.profile_digest_mismatch_rereads += 1
+            if reason:
                 self.last_miss_reason = self._explain_cold_miss(
-                    str(cold_miss),
+                    str(reason),
                     ram_reason=(
                         (ram_refusal or {}).get("ram_miss_reason")
                         if ram_refusal is not None
@@ -8034,296 +8091,349 @@ class SessionBank:
                 if self.last_prefix_diagnostic is not None:
                     self.last_prefix_diagnostic["miss_reason"] = self.last_miss_reason
             self._note_oversized_miss(session_id, token_ids)
-            return None
-        lookup_len = len(as_token_tuple(token_ids))
-        record_len = len(as_token_tuple(record.token_ids))
-        need_mtp_hidden = require_mtp_history is not False
-        need_seed_logits = need_mtp_hidden or lookup_len <= record_len
-        if hidden_variant is not None and (
-            (need_seed_logits and getattr(record, "logits", None) is None)
-            or (need_mtp_hidden and getattr(record, "hidden", None) is None)
-        ):
-            self.last_miss_reason = "ssd_missing_mtp_generation_state"
-            return None
-        metadata = dict(getattr(record, "metadata", {}) or {})
-        cold_mtp_ok = True
-        if trunk_fingerprint is not None:
-            cold_mtp_policy_ok = (
-                mtp_history_policy is None
-                or _mtp_history_policy_compatible(
-                    metadata.get("mtp_history_policy"), mtp_history_policy
-                )
+
+        while True:
+            attempt_kwargs = dict(cold_lookup_kwargs)
+            if supports_row_filters:
+                if preferred_id:
+                    attempt_kwargs["preferred_entry_id"] = preferred_id
+                if excluded_entry_ids:
+                    attempt_kwargs["excluded_entry_ids"] = frozenset(excluded_entry_ids)
+            record = lookup(
+                token_ids,
+                model_path=str(runtime.model_path),
+                mtp_enabled=bool(runtime.mtp_enabled),
+                hidden_variant=hidden_variant,
+                template_hash=template_hash,
+                mtp_history_policy=mtp_history_policy,
+                draft_head_identity=draft_head_identity,
+                policy_fingerprint=policy_fingerprint,
+                **attempt_kwargs,
             )
-            cold_draft_ok = (
-                draft_head_identity is None
-                or metadata.get("draft_head_identity") == draft_head_identity
-            )
-            cold_fp = metadata.get("policy_fingerprint")
-            cold_fp_ok = (
-                policy_fingerprint is None
-                or cold_fp is None
-                or _mtp_state_fingerprint(cold_fp)
-                == _mtp_state_fingerprint(policy_fingerprint)
-            )
-            cold_mtp_ok = bool(cold_mtp_policy_ok and cold_draft_ok and cold_fp_ok)
-        committed_history_required = _committed_mtp_history_required(
-            mtp_history_policy, require_mtp_history
-        )
-        if (
-            cold_mtp_ok
-            and committed_history_required
-            and getattr(record, "mtp_history_snapshot", None) is None
-        ):
-            self.last_miss_reason = "ssd_missing_mtp_history"
-            return None
-        header = extract_bank_header(
-            metadata.get("policy_fingerprint"), metadata=metadata, strict_v3=strict_v3
-        )
-        record_schema = int(header.bank_schema_version)
-        record_digest = header.execution_profile_digest
-        record_kv_layout = header.kv_layout
-        record_compute_mode = header.compute_mode
-        header_miss = bank_header_mismatch_reason(
-            metadata.get("policy_fingerprint"),
-            metadata=metadata,
-            expected_schema_version=bank_schema_version,
-            execution_profile_digest=execution_profile_digest,
-            kv_layout=kv_layout,
-            compute_mode=compute_mode,
-            strict_v3=strict_v3,
-        )
-        if header_miss is not None:
-            if header_miss == CacheMissReason.SCHEMA_VERSION_MISMATCH.value:
-                self.schema_mismatch_rereads += 1
-            else:
-                self.profile_digest_mismatch_rereads += 1
-            self.last_miss_reason = header_miss
-            return None
-        record_boundaries = list(getattr(record, "gdn_boundaries", None) or [])
-        record_nbytes = int(getattr(record, "nbytes", 0) or 0)
-        if record_nbytes <= 0:
-            record_nbytes = (
-                _snapshot_nbytes(record.cache_snapshot)
-                + _tree_nbytes(record.logits)
-                + _tree_nbytes(record.hidden)
-                + _tree_nbytes(record.mtp_history_snapshot)
-                + sum(
-                    _snapshot_nbytes(r[1]) + _tree_nbytes(r[2] if len(r) > 2 else None)
-                    for r in record_boundaries
-                )
-            )
-        cold_tokens = as_token_tuple(record.token_ids)
-        if int(min_prefix_len) > 0 and len(cold_tokens) < int(min_prefix_len):
-            return None
-        cold_aux = _ssd_boundary_aux(record)
-        cold_pinned = {
-            int(p)
-            for p in (getattr(record, "pinned_boundary_positions", ()) or ())
-            if 0 < int(p) <= len(cold_tokens)
-        }
-        cold_rotatable = {
-            int(p)
-            for p in (getattr(record, "rotatable_pinned_positions", ()) or ())
-            if 0 < int(p) <= len(cold_tokens)
-        }
-        cold_sys_end = system_segment_end(cold_tokens)
-        cold_is_preamble = bool(getattr(record, "pinned_preamble", False))
-        for pos in list(cold_pinned):
-            if (
-                pos != cold_sys_end
-                and not (cold_is_preamble and pos == len(cold_tokens))
-                and (pos in cold_rotatable or _is_reply_fold_aux(cold_aux.get(pos)))
+            if record is None:
+                # Read the miss reason through the cheap accessor: stats() is the
+                # observability surface and may schedule a store reconciliation
+                # walk, which has no place on a lookup miss (a 41 s walk per cold
+                # miss on a large bank, 2026-08-15). Duck-typed doubles that only
+                # expose stats() keep working.
+                if hasattr(self.cold_tier, "last_miss_reason"):
+                    cold_miss = self.cold_tier.last_miss_reason
+                elif hasattr(self.cold_tier, "stats"):
+                    cold_miss = self.cold_tier.stats().get("last_miss_reason")
+                else:
+                    cold_miss = None
+                _finish_cold_failure(first_fail_reason or (str(cold_miss) if cold_miss else None))
+                return None
+
+            rec_id = str(getattr(record, "entry_id", "") or "")
+            preferred_id = None
+
+            def _reject_record(reason: str) -> bool:
+                nonlocal first_fail_reason
+                if first_fail_reason is None:
+                    first_fail_reason = reason
+                if (
+                    supports_row_filters
+                    and rec_id
+                    and rec_id not in excluded_entry_ids
+                ):
+                    excluded_entry_ids.add(rec_id)
+                    return True
+                _finish_cold_failure(first_fail_reason)
+                return False
+
+            cold_tokens = as_token_tuple(record.token_ids)
+            record_len = len(cold_tokens)
+            need_seed_logits = need_mtp_hidden or lookup_len <= record_len
+            if hidden_variant is not None and (
+                (need_seed_logits and getattr(record, "logits", None) is None)
+                or (need_mtp_hidden and getattr(record, "hidden", None) is None)
             ):
-                cold_pinned.discard(pos)
-                cold_rotatable.add(pos)
-        cold_rotatable -= cold_pinned
-        entry = SessionBankEntry(
-            token_ids=cold_tokens,
-            token_hash=metadata.get("token_hash") or token_prefix_hash(record.token_ids),
-            has_recurrent=bool(
-                getattr(record, "has_recurrent", False)
-                or metadata.get("has_recurrent", False)
-            ),
-            gdn_boundaries=record_boundaries,
-            pinned_boundary_positions=cold_pinned,
-            rotatable_pinned_positions=cold_rotatable,
-            pinned_preamble=cold_is_preamble,
-            boundary_aux_state=cold_aux,
-            _pinned_prefix_digests=_pinned_digest_map(cold_tokens, cold_pinned),
-            gdn_boundary_loader=getattr(record, "gdn_boundary_loader", None),
-            model_path=str(metadata.get("model_path") or runtime.model_path),
-            mtp_enabled=bool(metadata.get("mtp_enabled", runtime.mtp_enabled)),
-            hidden_variant=metadata.get("hidden_variant"),
-            cache_snapshot=record.cache_snapshot,
-            logits=_clone_tree(record.logits),
-            hidden=_clone_tree(record.hidden),
-            nbytes=int(record_nbytes),
-            session_id=session_id or metadata.get("session_id"),
-            template_hash=metadata.get("template_hash"),
-            mtp_history_policy=metadata.get("mtp_history_policy"),
-            draft_head_identity=metadata.get("draft_head_identity"),
-            policy_fingerprint=metadata.get("policy_fingerprint"),
-            trunk_fingerprint=(
-                metadata.get("trunk_fingerprint")
-                or derive_trunk_fingerprint(metadata.get("policy_fingerprint"))
-            ),
-            bank_schema_version=record_schema,
-            execution_profile_digest=record_digest,
-            kv_layout=record_kv_layout,
-            compute_mode=record_compute_mode,
-            mtp_history_snapshot=_clone_tree(record.mtp_history_snapshot),
-            snapshot_epoch=int(metadata.get("snapshot_epoch") or len(record.token_ids)),
-            mtp_snapshot_epoch=(
-                int(metadata["mtp_snapshot_epoch"])
-                if metadata.get("mtp_snapshot_epoch") is not None
-                else (
-                    int(metadata.get("snapshot_epoch") or len(record.token_ids))
-                    if record.mtp_history_snapshot is not None
-                    else None
+                if _reject_record("ssd_missing_mtp_generation_state"):
+                    continue
+                return None
+            metadata = dict(getattr(record, "metadata", {}) or {})
+            cold_mtp_ok = True
+            if trunk_fingerprint is not None:
+                cold_mtp_policy_ok = (
+                    mtp_history_policy is None
+                    or _mtp_history_policy_compatible(
+                        metadata.get("mtp_history_policy"), mtp_history_policy
+                    )
                 )
-            ),
-        )
-        if (
-            cold_mtp_ok
-            and entry.mtp_snapshot_epoch is not None
-            and int(entry.mtp_snapshot_epoch) != int(entry.snapshot_epoch)
-        ):
-            self.last_miss_reason = CacheMissReason.SNAPSHOT_DESYNC.value
-            return None
-        if not _session_snapshot_matches_prefix(runtime, entry.cache_snapshot, entry.prefix_len):
-            self.last_miss_reason = CacheMissReason.SNAPSHOT_DESYNC.value
-            return None
-        if (
-            require_block_draft_ring
-            and lookup_len <= entry.prefix_len
-            and (
-                getattr(entry, "logits", None) is None
-                or not _entry_has_block_draft_ring(
-                    entry, as_token_tuple(token_ids), runtime=runtime
+                cold_draft_ok = (
+                    draft_head_identity is None
+                    or metadata.get("draft_head_identity") == draft_head_identity
                 )
+                cold_fp = metadata.get("policy_fingerprint")
+                cold_fp_ok = (
+                    policy_fingerprint is None
+                    or cold_fp is None
+                    or _mtp_state_fingerprint(cold_fp)
+                    == _mtp_state_fingerprint(policy_fingerprint)
+                )
+                cold_mtp_ok = bool(cold_mtp_policy_ok and cold_draft_ok and cold_fp_ok)
+            if (
+                cold_mtp_ok
+                and committed_history_required
+                and getattr(record, "mtp_history_snapshot", None) is None
+            ):
+                if _reject_record("ssd_missing_mtp_history"):
+                    continue
+                return None
+            header = extract_bank_header(
+                metadata.get("policy_fingerprint"), metadata=metadata, strict_v3=strict_v3
             )
-        ):
-            self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
-            return None
-        # The request's cache layout, exactly as a RAM restore builds it (restore() above).
-        # runtime.make_cache() is the default layout, which for a long context is the paged
-        # KV cache: about 5x slower prefill and slower decode than the dense cache the request
-        # asked for (Qwen3.8 27B, 2026-10-08: first token after an SSD restore at 50K and 80K
-        # 16 to 48 s with the default layout, 5 to 8 s with the request's). As in the RAM
-        # restore, the stored meta state is not imposed on the request's cache.
-        cache = cache_factory() if cache_factory is not None else runtime.make_cache()
-        # The one-copy store (mtplx/one_copy.py) keeps a conversation once: the
-        # request's cache takes the decoded arrays, and the bank does not keep
-        # them beside it, since the prefill publishes the prompt as a lease on
-        # that same cache. Kept, the decoded entry and the request's copy were
-        # the conversation twice for the whole turn: at 247K, 8.66 GB of entry
-        # beside 8.2 GB of request, past the engine's limit on a 128 GB Mac
-        # (window n4l2, 2026-11-12, the same shape in the near-prefix lane).
-        # A turn with nothing past the stored prefix inherits the entry's
-        # recurrent boundaries from the banked entry at its final commit, so
-        # there they are read now and reach the commit through the prompt
-        # state; a turn that prefills a suffix commits its own boundaries,
-        # beside which a banked entry's loader was never merged. Other caches
-        # keep the banked entry and a copy, as before.
-        one_copy = _one_copy_cache(cache)
-        if not _snapshot_structurally_valid(entry.cache_snapshot):
-            self.last_miss_reason = CacheMissReason.SNAPSHOT_DESYNC.value
-            return None
-        try:
-            restore_cache(
-                cache,
-                entry.cache_snapshot,
-                restore_meta_state=cache_factory is None,
-                clone_states=not one_copy,
+            record_schema = int(header.bank_schema_version)
+            record_digest = header.execution_profile_digest
+            record_kv_layout = header.kv_layout
+            record_compute_mode = header.compute_mode
+            header_miss = bank_header_mismatch_reason(
+                metadata.get("policy_fingerprint"),
+                metadata=metadata,
+                expected_schema_version=bank_schema_version,
+                execution_profile_digest=execution_profile_digest,
+                kv_layout=kv_layout,
+                compute_mode=compute_mode,
+                strict_v3=strict_v3,
             )
-        except (ValueError, TypeError, RuntimeError):
-            self.last_miss_reason = CacheMissReason.SNAPSHOT_DESYNC.value
-            return None
-        if not _restored_cache_reaches_prefix(
-            cache, entry.prefix_len, snapshot=entry.cache_snapshot
-        ):
-            self.last_miss_reason = CacheMissReason.SNAPSHOT_DESYNC.value
-            return None
-        if entry.boundary_aux_state:
-            cold_aux_end = entry.boundary_aux_state.get(int(entry.prefix_len))
-            if cold_aux_end:
-                restore_boundary_aux_state(cache, cold_aux_end)
-        # Read back from disk, the entry's floor is its restored caches'.
-        entry.restore_floor_tokens = _cache_restore_floor(cache)
-        entry.window_nbytes = _cache_window_nbytes(cache)
-        mtp_history_cache = None
-        if cold_mtp_ok and entry.mtp_history_snapshot is not None:
-            mtp_history_cache = (
-                mtp_cache_factory()
-                if mtp_cache_factory is not None
-                else runtime.make_mtp_cache()
+            if header_miss is not None:
+                if _reject_record(header_miss):
+                    continue
+                return None
+            if int(min_prefix_len) > 0 and record_len < int(min_prefix_len):
+                if _reject_record("ssd_prefix_not_better_than_ram"):
+                    continue
+                return None
+            record_boundaries = list(getattr(record, "gdn_boundaries", None) or [])
+            record_nbytes = int(getattr(record, "nbytes", 0) or 0)
+            if record_nbytes <= 0:
+                record_nbytes = (
+                    _snapshot_nbytes(record.cache_snapshot)
+                    + _tree_nbytes(record.logits)
+                    + _tree_nbytes(record.hidden)
+                    + _tree_nbytes(record.mtp_history_snapshot)
+                    + sum(
+                        _snapshot_nbytes(r[1]) + _tree_nbytes(r[2] if len(r) > 2 else None)
+                        for r in record_boundaries
+                    )
+                )
+            cold_aux = _ssd_boundary_aux(record)
+            cold_pinned = {
+                int(p)
+                for p in (getattr(record, "pinned_boundary_positions", ()) or ())
+                if 0 < int(p) <= record_len
+            }
+            cold_rotatable = {
+                int(p)
+                for p in (getattr(record, "rotatable_pinned_positions", ()) or ())
+                if 0 < int(p) <= record_len
+            }
+            cold_sys_end = system_segment_end(cold_tokens)
+            cold_is_preamble = bool(getattr(record, "pinned_preamble", False))
+            for pos in list(cold_pinned):
+                if (
+                    pos != cold_sys_end
+                    and not (cold_is_preamble and pos == record_len)
+                    and (pos in cold_rotatable or _is_reply_fold_aux(cold_aux.get(pos)))
+                ):
+                    cold_pinned.discard(pos)
+                    cold_rotatable.add(pos)
+            cold_rotatable -= cold_pinned
+            entry = SessionBankEntry(
+                token_ids=cold_tokens,
+                token_hash=metadata.get("token_hash") or token_prefix_hash(record.token_ids),
+                has_recurrent=bool(
+                    getattr(record, "has_recurrent", False)
+                    or metadata.get("has_recurrent", False)
+                ),
+                gdn_boundaries=record_boundaries,
+                pinned_boundary_positions=cold_pinned,
+                rotatable_pinned_positions=cold_rotatable,
+                pinned_preamble=cold_is_preamble,
+                boundary_aux_state=cold_aux,
+                _pinned_prefix_digests=_pinned_digest_map(cold_tokens, cold_pinned),
+                gdn_boundary_loader=getattr(record, "gdn_boundary_loader", None),
+                model_path=str(metadata.get("model_path") or runtime.model_path),
+                mtp_enabled=bool(metadata.get("mtp_enabled", runtime.mtp_enabled)),
+                hidden_variant=metadata.get("hidden_variant"),
+                cache_snapshot=record.cache_snapshot,
+                logits=_clone_tree(record.logits),
+                hidden=_clone_tree(record.hidden),
+                nbytes=int(record_nbytes),
+                session_id=session_id or metadata.get("session_id"),
+                template_hash=metadata.get("template_hash"),
+                mtp_history_policy=metadata.get("mtp_history_policy"),
+                draft_head_identity=metadata.get("draft_head_identity"),
+                policy_fingerprint=metadata.get("policy_fingerprint"),
+                trunk_fingerprint=(
+                    metadata.get("trunk_fingerprint")
+                    or derive_trunk_fingerprint(metadata.get("policy_fingerprint"))
+                ),
+                bank_schema_version=record_schema,
+                execution_profile_digest=record_digest,
+                kv_layout=record_kv_layout,
+                compute_mode=record_compute_mode,
+                mtp_history_snapshot=_clone_tree(record.mtp_history_snapshot),
+                snapshot_epoch=int(metadata.get("snapshot_epoch") or record_len),
+                mtp_snapshot_epoch=(
+                    int(metadata["mtp_snapshot_epoch"])
+                    if metadata.get("mtp_snapshot_epoch") is not None
+                    else (
+                        int(metadata.get("snapshot_epoch") or record_len)
+                        if record.mtp_history_snapshot is not None
+                        else None
+                    )
+                ),
             )
-            if not _snapshot_structurally_valid(entry.mtp_history_snapshot):
-                self.last_miss_reason = CacheMissReason.SNAPSHOT_DESYNC.value
+            if (
+                cold_mtp_ok
+                and entry.mtp_snapshot_epoch is not None
+                and int(entry.mtp_snapshot_epoch) != int(entry.snapshot_epoch)
+            ):
+                if _reject_record(CacheMissReason.SNAPSHOT_DESYNC.value):
+                    continue
+                return None
+            if not _session_snapshot_matches_prefix(runtime, entry.cache_snapshot, entry.prefix_len):
+                if _reject_record(CacheMissReason.SNAPSHOT_DESYNC.value):
+                    continue
+                return None
+            if (
+                require_block_draft_ring
+                and lookup_len <= entry.prefix_len
+                and (
+                    getattr(entry, "logits", None) is None
+                    or not _entry_has_block_draft_ring(
+                        entry, lookup_tokens, runtime=runtime
+                    )
+                )
+            ):
+                if _reject_record(CacheMissReason.NO_SNAPSHOT_COVERAGE.value):
+                    continue
+                return None
+            # The request's cache layout, exactly as a RAM restore builds it (restore() above).
+            # runtime.make_cache() is the default layout, which for a long context is the paged
+            # KV cache: about 5x slower prefill and slower decode than the dense cache the request
+            # asked for (Qwen3.8 27B, 2026-10-08: first token after an SSD restore at 50K and 80K
+            # 16 to 48 s with the default layout, 5 to 8 s with the request's). As in the RAM
+            # restore, the stored meta state is not imposed on the request's cache.
+            cache = cache_factory() if cache_factory is not None else runtime.make_cache()
+            # The one-copy store (mtplx/one_copy.py) keeps a conversation once: the
+            # request's cache takes the decoded arrays, and the bank does not keep
+            # them beside it, since the prefill publishes the prompt as a lease on
+            # that same cache. Kept, the decoded entry and the request's copy were
+            # the conversation twice for the whole turn: at 247K, 8.66 GB of entry
+            # beside 8.2 GB of request, past the engine's limit on a 128 GB Mac
+            # (window n4l2, 2026-11-12, the same shape in the near-prefix lane).
+            # A turn with nothing past the stored prefix inherits the entry's
+            # recurrent boundaries from the banked entry at its final commit, so
+            # there they are read now and reach the commit through the prompt
+            # state; a turn that prefills a suffix commits its own boundaries,
+            # beside which a banked entry's loader was never merged. Other caches
+            # keep the banked entry and a copy, as before.
+            one_copy = _one_copy_cache(cache)
+            if not _snapshot_structurally_valid(entry.cache_snapshot):
+                if _reject_record(CacheMissReason.SNAPSHOT_DESYNC.value):
+                    continue
                 return None
             try:
                 restore_cache(
-                    mtp_history_cache,
-                    entry.mtp_history_snapshot,
+                    cache,
+                    entry.cache_snapshot,
+                    restore_meta_state=cache_factory is None,
                     clone_states=not one_copy,
                 )
             except (ValueError, TypeError, RuntimeError):
-                self.last_miss_reason = CacheMissReason.SNAPSHOT_DESYNC.value
+                if _reject_record(CacheMissReason.SNAPSHOT_DESYNC.value):
+                    continue
                 return None
-        self._record_entry_hit(entry, source="ssd")
-        if bool(getattr(record, "hit_accounting_deferred", False)):
-            commit_hit = getattr(self.cold_tier, "record_accepted_restore", None)
-            if callable(commit_hit):
-                commit_hit(
-                    str(getattr(record, "entry_id", "") or ""),
-                    exact_point_taken=bool(getattr(record, "exact_point_taken", False)),
+            if not _restored_cache_reaches_prefix(
+                cache, entry.prefix_len, snapshot=entry.cache_snapshot
+            ):
+                if _reject_record(CacheMissReason.SNAPSHOT_DESYNC.value):
+                    continue
+                return None
+            if entry.boundary_aux_state:
+                cold_aux_end = entry.boundary_aux_state.get(int(entry.prefix_len))
+                if cold_aux_end:
+                    restore_boundary_aux_state(cache, cold_aux_end)
+            # Read back from disk, the entry's floor is its restored caches'.
+            entry.restore_floor_tokens = _cache_restore_floor(cache)
+            entry.window_nbytes = _cache_window_nbytes(cache)
+            mtp_history_cache = None
+            if cold_mtp_ok and entry.mtp_history_snapshot is not None:
+                mtp_history_cache = (
+                    mtp_cache_factory()
+                    if mtp_cache_factory is not None
+                    else runtime.make_mtp_cache()
                 )
-        entry.last_access_s = time.time()
-        if one_copy:
-            if len(as_token_tuple(token_ids)) <= entry.prefix_len:
-                entry._ensure_boundaries_loaded()
-            entry.cache_snapshot = None
-            entry.mtp_history_snapshot = None
-            # As at an insertion: a lease the session still holds pins a
-            # cache this turn is not using (#456).
-            self._release_stale_session_leases(entry)
-        elif not getattr(self._maintenance, "depth", 0):
-            # Promote foreground SSD hits only. A background clone can be
-            # cancelled before commit and must not evict the owner's retry.
-            self._insert_entry(entry, supersede=False)
-        self.last_restore_source = "ssd"
-        self.last_ssd_restore_s = float(getattr(record, "restore_s", 0.0) or 0.0)
-        self.last_miss_reason = None
-        lookup_len = len(as_token_tuple(token_ids))
-        self.last_prefix_diagnostic = {
-            "prompt_len": lookup_len,
-            "session_id": entry.session_id,
-            "stored_prefix_len": entry.prefix_len,
-            "common_prefix_tokens": entry.prefix_len,
-            "nearest_boundary_tokens": entry.prefix_len,
-            "new_prefill_tokens": max(0, lookup_len - entry.prefix_len),
-            "miss_reason": None,
-            "restore_kind": "ssd_prefix",
-            **(ram_refusal or {}),
-        }
-        return SessionBankRestore(
-            entry=entry,
-            cache=cache,
-            logits=_clone_tree(entry.logits),
-            hidden=_clone_tree(entry.hidden),
-            restored_nbytes=int(entry.held_nbytes or entry.nbytes),
-            restore_mode="ssd_clone",
-            mtp_history_snapshot=(
-                _clone_tree(entry.mtp_history_snapshot) if cold_mtp_ok else None
-            ),
-            mtp_history_cache=mtp_history_cache,
-            cache_source="ssd",
-            ssd_cache_hit=True,
-            ssd_cached_tokens=entry.prefix_len,
-            ssd_restore_s=self.last_ssd_restore_s,
-            extra_state=_clone_tree(entry.extra_state),
-            mtp_state_reset=not cold_mtp_ok,
-        )
+                if not _snapshot_structurally_valid(entry.mtp_history_snapshot):
+                    if _reject_record(CacheMissReason.SNAPSHOT_DESYNC.value):
+                        continue
+                    return None
+                try:
+                    restore_cache(
+                        mtp_history_cache,
+                        entry.mtp_history_snapshot,
+                        clone_states=not one_copy,
+                    )
+                except (ValueError, TypeError, RuntimeError):
+                    if _reject_record(CacheMissReason.SNAPSHOT_DESYNC.value):
+                        continue
+                    return None
+            self._record_entry_hit(entry, source="ssd")
+            if bool(getattr(record, "hit_accounting_deferred", False)):
+                commit_hit = getattr(self.cold_tier, "record_accepted_restore", None)
+                if callable(commit_hit):
+                    commit_hit(
+                        rec_id,
+                        exact_point_taken=bool(getattr(record, "exact_point_taken", False)),
+                    )
+            entry.last_access_s = time.time()
+            if one_copy:
+                if lookup_len <= entry.prefix_len:
+                    entry._ensure_boundaries_loaded()
+                entry.cache_snapshot = None
+                entry.mtp_history_snapshot = None
+                # As at an insertion: a lease the session still holds pins a
+                # cache this turn is not using (#456).
+                self._release_stale_session_leases(entry)
+            elif not getattr(self._maintenance, "depth", 0):
+                # Promote foreground SSD hits only. A background clone can be
+                # cancelled before commit and must not evict the owner's retry.
+                self._insert_entry(entry, supersede=False)
+            self.last_restore_source = "ssd"
+            self.last_ssd_restore_s = float(getattr(record, "restore_s", 0.0) or 0.0)
+            self.last_miss_reason = None
+            self.last_prefix_diagnostic = {
+                "prompt_len": lookup_len,
+                "session_id": entry.session_id,
+                "stored_prefix_len": entry.prefix_len,
+                "common_prefix_tokens": entry.prefix_len,
+                "nearest_boundary_tokens": entry.prefix_len,
+                "new_prefill_tokens": max(0, lookup_len - entry.prefix_len),
+                "miss_reason": None,
+                "restore_kind": "ssd_prefix",
+                **(ram_refusal or {}),
+            }
+            return SessionBankRestore(
+                entry=entry,
+                cache=cache,
+                logits=_clone_tree(entry.logits),
+                hidden=_clone_tree(entry.hidden),
+                restored_nbytes=int(entry.held_nbytes or entry.nbytes),
+                restore_mode="ssd_clone",
+                mtp_history_snapshot=(
+                    _clone_tree(entry.mtp_history_snapshot) if cold_mtp_ok else None
+                ),
+                mtp_history_cache=mtp_history_cache,
+                cache_source="ssd",
+                ssd_cache_hit=True,
+                ssd_cached_tokens=entry.prefix_len,
+                ssd_restore_s=self.last_ssd_restore_s,
+                extra_state=_clone_tree(entry.extra_state),
+                mtp_state_reset=not cold_mtp_ok,
+            )
 
     def _expired(self, entry: SessionBankEntry, now: float) -> bool:
         """Idle past ``idle_ttl_s``: the next lookup or restore drops it."""
