@@ -478,37 +478,98 @@ def test_missing_shifted_draft_history_blocks_retirement_and_supersede(
 
 def test_active_borrower_hold_spares_donor_and_retires_cleanly_on_release():
     """Stage 0 guarantee: an active borrower hold spares a donor through
-    same-session retirement, supersession, and per-session retention, allows a
-    subsequent restore while held, and retires the obsolete lease once released."""
+    same-session retirement, supersession, per-session retention, and owner
+    reference takes (serving a COW copy while held), and retires the obsolete
+    lease once released."""
     bank = SessionBank(max_entries=16, max_bytes=64 * GIB, per_session_max_bytes=16 * GIB)
     bank.per_session_max_entries = 1
 
-    e1, c1 = _put_lease(bank, range(16), session_id="sess-hold", nbytes=3 * GIB, recurrent=False)
+    class _BlockRuntime:
+        model_path = RUNTIME.model_path
+        mtp_enabled = True
+
+        def make_cache(self):
+            class _RestorableKV(_RealBlockKV):
+                @property
+                def meta_state(self):
+                    return {"offset": int(self.offset)}
+
+                @meta_state.setter
+                def meta_state(self, val):
+                    if isinstance(val, dict) and "offset" in val:
+                        self.offset = int(val["offset"])
+
+            kv = _RestorableKV(seq_len=1, heads=2, dim=16, seed=1, one_copy=True)
+            kv.offset = 0
+            return [kv]
+
+        def make_mtp_cache(self):
+            return []
+
+    rt_block = _BlockRuntime()
+    c1 = [_RealBlockKV(seq_len=16, heads=2, dim=16, seed=1, one_copy=True)]
+    e1 = bank.put(
+        runtime=rt_block,
+        token_ids=list(range(16)),
+        cache=c1,
+        logits=None,
+        hidden=None,
+        keep_live_ref=True,
+        session_id="sess-hold",
+        template_hash="tpl-a",
+        policy_fingerprint="thinking=1;effort=high",
+        snapshot_epoch=16,
+    )
+    assert e1 is not None and e1.live_ref_only is True
     ref_c1 = weakref.ref(c1[0])
     del c1
 
     release = bank.acquire_donor_hold(e1.token_ids)
     try:
-        # Insert a fully covering same-session extension AND a divergent lease
-        # (triggering same-session retirement, supersession, AND retention cap=1).
-        e2, _c2 = _put_lease(
-            bank, range(24), session_id="sess-hold", nbytes=3 * GIB, recurrent=False
+        # Insert a fully covering same-session extension (triggering same-session
+        # retirement, supersession, AND retention cap=1).
+        c2 = [_RealBlockKV(seq_len=24, heads=2, dim=16, seed=2, one_copy=True)]
+        e2 = bank.put(
+            runtime=rt_block,
+            token_ids=list(range(24)),
+            cache=c2,
+            logits=None,
+            hidden=None,
+            keep_live_ref=True,
+            session_id="sess-hold",
+            template_hash="tpl-a",
+            policy_fingerprint="thinking=1;effort=high",
+            snapshot_epoch=24,
         )
+        assert e2 is not None
         assert e1.token_ids in bank._entries
         assert e2.token_ids in bank._entries
         assert e1.cache_ref is not None
         assert e1.token_ids in bank.protected_donor_keys()
 
-        # Real borrower restore succeeds while the hold is active.
-        restored = bank.restore(
-            RUNTIME,
+        # Owner reference restore while held serves a COW clone and keeps e1 usable
+        # for the waiting borrower!
+        owner_restored = bank.restore(
+            rt_block,
             list(range(16)) + [777],
             mode="reference",
             session_id="sess-hold",
             template_hash="tpl-a",
             policy_fingerprint="thinking=1;effort=high",
         )
-        assert restored is not None and restored.entry is e1
+        assert owner_restored is not None and owner_restored.entry is e1
+        assert owner_restored.restore_mode == "clone"
+        assert e1.cache_ref is not None
+
+        borrower_restored = bank.restore(
+            rt_block,
+            list(range(16)) + [888],
+            mode="clone",
+            session_id="borrower-s",
+            template_hash="tpl-a",
+            policy_fingerprint="thinking=1;effort=high",
+        )
+        assert borrower_restored is not None and borrower_restored.entry is e1
     finally:
         release()
 
@@ -516,7 +577,7 @@ def test_active_borrower_hold_spares_donor_and_retires_cleanly_on_release():
     # so obsolete caches never accumulate.
     assert e1.token_ids not in bank._entries
     assert e1.token_ids not in bank.protected_donor_keys()
-    del restored
+    del owner_restored, borrower_restored
     assert _released(ref_c1)
 
 

@@ -521,13 +521,16 @@ def _payload_boundary_at_or_below(
     prefix_len: int,
     *,
     token_ids: Sequence[int] | None = None,
+    require_hidden: bool = False,
 ) -> int | None:
     """Return the newest persisted recurrent boundary at or below ``prefix_len``.
 
     This deliberately inspects JSON metadata only.  The matching boundary's
     tensors are decoded later by ``decode_payload_prefix``; no large blob is
     read merely to choose a safe restore point.  When ``token_ids`` is given,
-    any boundary strictly inside a content-keyed image span is skipped.
+    any boundary strictly inside a content-keyed image span is skipped.  When
+    ``require_hidden`` is True (committed MTP history), boundaries persisted
+    without a ``hidden_last`` payload are skipped.
     """
 
     from mtplx.vision.splice import inside_image
@@ -538,6 +541,13 @@ def _payload_boundary_at_or_below(
             tokens = int(record.get("tokens", 0))
         except (AttributeError, TypeError, ValueError):
             continue
+        if require_hidden:
+            hidden_node = record.get("hidden_last")
+            if not isinstance(hidden_node, dict) or hidden_node.get("kind") in (
+                None,
+                "none",
+            ):
+                continue
         if (
             0 < tokens <= int(prefix_len)
             and (best is None or tokens > best)
@@ -1147,6 +1157,7 @@ class SessionBankColdTier:
     SUPPORTS_TRUNK_FINGERPRINT = True
     SUPPORTS_MIN_PREFIX_LEN = True
     SUPPORTS_DEFERRED_HIT_ACCOUNTING = True
+    SUPPORTS_REQUIRE_MTP_HISTORY = True
 
     def __init__(
         self,
@@ -1774,7 +1785,7 @@ class SessionBankColdTier:
             self._ensure_store()
             if final_dir.exists():
                 if self._entry_in_manifest(entry_id):
-                    self._touch_entry(entry_id)
+                    self._touch_entry(entry_id, bump_hits=False)
                     return True
                 self._archive_orphan_entry_dir(final_dir, entry_id)
             # A streamed payload's physical size is known only once it is
@@ -2296,6 +2307,7 @@ class SessionBankColdTier:
         execution_profile_digest: str | None = None,
         kv_layout: str | None = None,
         compute_mode: str | None = None,
+        strict_v3: bool = False,
         verify_payload: bool = True,
     ) -> dict[str, Any] | None:
         """Zero-tensor-I/O metadata probe for the longest usable complete SSD
@@ -2312,7 +2324,15 @@ class SessionBankColdTier:
         if not tokens:
             return None
         min_len = max(0, int(min_prefix_len))
+        eff_strict_v3 = bool(
+            strict_v3
+            or expected_schema_version is not None
+            or execution_profile_digest is not None
+            or kv_layout is not None
+            or compute_mode is not None
+        )
         try:
+            from mtplx.session_bank import bank_header_mismatch_reason
             from mtplx.vision.splice import inside_image
 
             rows = self._candidate_rows(
@@ -2353,35 +2373,17 @@ class SessionBankColdTier:
                 ):
                     continue
                 if (
-                    expected_schema_version is not None
-                    or execution_profile_digest is not None
-                    or kv_layout is not None
-                    or compute_mode is not None
+                    bank_header_mismatch_reason(
+                        row["policy_fingerprint"],
+                        expected_schema_version=expected_schema_version,
+                        execution_profile_digest=execution_profile_digest,
+                        kv_layout=kv_layout,
+                        compute_mode=compute_mode,
+                        strict_v3=eff_strict_v3,
+                    )
+                    is not None
                 ):
-                    fp_parts = parse_policy_fingerprint(row["policy_fingerprint"])
-                    if expected_schema_version is not None:
-                        raw_schema = fp_parts.get("schema")
-                        try:
-                            row_schema = int(raw_schema) if raw_schema is not None else None
-                        except (TypeError, ValueError):
-                            row_schema = None
-                        if row_schema != int(expected_schema_version):
-                            continue
-                    if (
-                        execution_profile_digest is not None
-                        and fp_parts.get("profile") != str(execution_profile_digest)
-                    ):
-                        continue
-                    if (
-                        kv_layout is not None
-                        and fp_parts.get("kv_layout") != str(kv_layout).strip().lower()
-                    ):
-                        continue
-                    if (
-                        compute_mode is not None
-                        and fp_parts.get("mode") != str(compute_mode).strip().lower()
-                    ):
-                        continue
+                    continue
                 has_recurrent = False
                 has_logits = True
                 has_hidden = True
@@ -2396,6 +2398,26 @@ class SessionBankColdTier:
                     except (OSError, ValueError):
                         continue
                     if not isinstance(payload, dict):
+                        continue
+                    payload_meta = (
+                        payload.get("metadata")
+                        if isinstance(payload.get("metadata"), dict)
+                        else None
+                    )
+                    if (
+                        bank_header_mismatch_reason(
+                            payload_meta.get("policy_fingerprint")
+                            if (payload_meta and "policy_fingerprint" in payload_meta)
+                            else row["policy_fingerprint"],
+                            metadata=payload_meta,
+                            expected_schema_version=expected_schema_version,
+                            execution_profile_digest=execution_profile_digest,
+                            kv_layout=kv_layout,
+                            compute_mode=compute_mode,
+                            strict_v3=eff_strict_v3,
+                        )
+                        is not None
+                    ):
                         continue
                     payload_spec = payload.get("payload_spec")
                     if not isinstance(payload_spec, dict) or not isinstance(
@@ -2474,6 +2496,13 @@ class SessionBankColdTier:
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
         trunk_fingerprint: str | None = None,
+        require_mtp_history: bool | None = None,
+        require_block_draft_ring: bool = False,
+        expected_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        strict_v3: bool = False,
         max_token_gap: int = 8,
         min_matched_tokens: int = 64,
         block_size: int = DEFAULT_BLOCK_SIZE,
@@ -2483,18 +2512,34 @@ class SessionBankColdTier:
     ) -> dict[str, Any] | None:
         """Zero-tensor-I/O metadata probe for the best usable partial SSD
         prefix restore point (only at real recurrent checkpoints for hybrid
-        models, or safe attention boundaries for non-recurrent models)."""
+        models, or safe attention boundaries for non-recurrent models).
+
+        Complete rows are selected exclusively by ``best_exact_prefix_metadata``;
+        this probe enforces the same stamped v3 header and committed-MTP
+        eligibility rules and prunes against ``min_restore_point`` before
+        opening any ``payload.json``.
+        """
         if self.mode in {"off", "write-only"}:
             return None
         tokens = tuple(int(token) for token in token_ids)
-        if not tokens:
+        if len(tokens) < 2:
             return None
         gap_limit = max(0, int(max_token_gap))
         min_match = max(1, int(min_matched_tokens))
         block = max(1, int(block_size))
         block_min_match = max(block, int(block_min_matched_tokens))
-        floor = max(0, int(min_restore_point))
+        effective_floor = max(0, int(min_restore_point))
+        if effective_floor >= len(tokens):
+            return None
+        eff_strict_v3 = bool(
+            strict_v3
+            or expected_schema_version is not None
+            or execution_profile_digest is not None
+            or kv_layout is not None
+            or compute_mode is not None
+        )
         try:
+            from mtplx.session_bank import bank_header_mismatch_reason
             from mtplx.vision.splice import (
                 image_key_runs,
                 image_safe_restore_len,
@@ -2510,7 +2555,7 @@ class SessionBankColdTier:
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
                 trunk_fingerprint=trunk_fingerprint,
-                min_prefix_len=floor,
+                min_prefix_len=effective_floor,
             )
             best: dict[str, Any] | None = None
             best_key: tuple[int, int, int] = (-1, -1, -1)
@@ -2520,6 +2565,27 @@ class SessionBankColdTier:
                 epoch = row["mtp_snapshot_epoch"]
                 if epoch is not None and int(epoch) != int(row["snapshot_epoch"]):
                     continue
+                if (
+                    bank_header_mismatch_reason(
+                        row["policy_fingerprint"],
+                        expected_schema_version=expected_schema_version,
+                        execution_profile_digest=execution_profile_digest,
+                        kv_layout=kv_layout,
+                        compute_mode=compute_mode,
+                        strict_v3=eff_strict_v3,
+                    )
+                    is not None
+                ):
+                    continue
+                need_committed = _row_requires_committed_mtp(
+                    row,
+                    mtp_history_policy=mtp_history_policy,
+                    require_mtp_history=require_mtp_history,
+                    trunk_fingerprint=trunk_fingerprint,
+                    draft_head_identity=draft_head_identity,
+                )
+                if need_committed and row["mtp_snapshot_epoch"] is None:
+                    continue
                 prefix = self._row_token_ids(row)
                 if not prefix:
                     continue
@@ -2527,7 +2593,7 @@ class SessionBankColdTier:
                 matched = image_safe_restore_len(
                     tokens, raw_matched, reforwards_last_token=False
                 )
-                if matched <= 0 or matched < floor:
+                if matched <= 0 or matched < effective_floor:
                     continue
                 cut_before_image = matched != raw_matched
                 gap = len(prefix) - matched
@@ -2537,6 +2603,19 @@ class SessionBankColdTier:
                     and _starts_with(tokens, prefix)
                     and not inside_image(tokens, len(prefix))
                 )
+                if is_complete:
+                    # Only best_exact_prefix_metadata may select complete rows.
+                    # For an equal-length prompt declined by the exact probe
+                    # (e.g. missing end block-draft ring), only an interior
+                    # partial restore strictly below len(tokens) is admissible.
+                    if len(prefix) < len(tokens) or not require_block_draft_ring:
+                        continue
+                    matched = image_safe_restore_len(
+                        tokens, len(tokens) - 1, reforwards_last_token=False
+                    )
+                    if matched < 2 or matched < effective_floor:
+                        continue
+                    gap = len(prefix) - matched
                 safe_block = min(
                     block_aligned_prefix_len(matched, block_size=block),
                     len(prefix),
@@ -2587,6 +2666,12 @@ class SessionBankColdTier:
                     )
                 else:
                     continue
+                upper_bound = min(
+                    max(int(candidate_matched), int(exact_point or 0)),
+                    len(tokens) - 1,
+                )
+                if upper_bound < effective_floor or upper_bound < 2:
+                    continue
                 entry_dir = self.base_dir / str(row["entry_dir"])
                 payload_path = entry_dir / "payload.json"
                 if not payload_path.is_file():
@@ -2597,36 +2682,56 @@ class SessionBankColdTier:
                     continue
                 if not isinstance(payload, dict):
                     continue
+                payload_meta = (
+                    payload.get("metadata")
+                    if isinstance(payload.get("metadata"), dict)
+                    else None
+                )
+                if (
+                    bank_header_mismatch_reason(
+                        payload_meta.get("policy_fingerprint")
+                        if (payload_meta and "policy_fingerprint" in payload_meta)
+                        else row["policy_fingerprint"],
+                        metadata=payload_meta,
+                        expected_schema_version=expected_schema_version,
+                        execution_profile_digest=execution_profile_digest,
+                        kv_layout=kv_layout,
+                        compute_mode=compute_mode,
+                        strict_v3=eff_strict_v3,
+                    )
+                    is not None
+                ):
+                    continue
                 payload_spec = payload.get("payload_spec")
                 if not isinstance(payload_spec, dict) or not isinstance(
                     payload_spec.get("cache_snapshot"), dict
                 ):
                     continue
+                if need_committed and payload_spec.get("mtp_history_snapshot") is None:
+                    continue
                 has_recurrent = bool(payload_spec.get("has_recurrent", False))
-                if is_complete:
-                    restore_point = len(prefix)
-                    restore_mode = "full"
-                elif has_recurrent:
-                    limit_pos = max(int(candidate_matched), int(exact_point or 0))
+                if has_recurrent:
                     boundary = _payload_boundary_at_or_below(
-                        payload_spec, limit_pos, token_ids=tokens
+                        payload_spec,
+                        upper_bound,
+                        token_ids=tokens,
+                        require_hidden=need_committed,
                     )
                     if boundary is None:
                         continue
                     restore_point = int(boundary)
-                    restore_mode = "partial"
                 else:
                     restore_point = image_safe_restore_len(
-                        tokens, int(candidate_matched), reforwards_last_token=True
+                        tokens, upper_bound, reforwards_last_token=True
                     )
                     if restore_point < 2:
                         continue
-                    restore_mode = "partial"
-                if restore_point < floor:
+                if restore_point < effective_floor:
                     continue
-                rank = (restore_point, 1 if restore_mode == "full" else 0, len(prefix))
+                rank = (restore_point, 0, len(prefix))
                 if rank > best_key:
                     best_key = rank
+                    effective_floor = max(effective_floor, int(restore_point) + 1)
                     best = {
                         "entry_id": str(row["entry_id"]),
                         "token_hash": str(row["token_hash"]),
@@ -2638,8 +2743,8 @@ class SessionBankColdTier:
                         "nbytes": int(row["nbytes"] or 0),
                         "session_id": row["session_id"],
                         "source": "ssd",
-                        "restore_mode": restore_mode,
-                        "exact_length": len(prefix) == len(tokens) and is_complete,
+                        "restore_mode": "partial",
+                        "exact_length": False,
                     }
             return best
         except Exception as exc:
@@ -2830,6 +2935,7 @@ class SessionBankColdTier:
         min_useful_matched_tokens: int = 0,
         min_restore_point: int = 0,
         defer_hit_accounting: bool = False,
+        require_mtp_history: bool | None = None,
     ) -> ColdPrefixRestoreRecord | None:
         # min_restore_point: the lowest point the caller can restore at. A
         # hybrid row restores at its newest recurrent boundary at or below
@@ -2891,9 +2997,18 @@ class SessionBankColdTier:
             def rank_row(
                 row: sqlite3.Row,
             ) -> (
-                tuple[tuple[int, int, int], sqlite3.Row, int, str, int, int | None]
+                tuple[tuple[int, int, int, int], sqlite3.Row, int, str, int, int | None, bool]
                 | None
             ):
+                need_committed = _row_requires_committed_mtp(
+                    row,
+                    mtp_history_policy=mtp_history_policy,
+                    require_mtp_history=require_mtp_history,
+                    trunk_fingerprint=trunk_fingerprint,
+                    draft_head_identity=draft_head_identity,
+                )
+                if need_committed and row["mtp_snapshot_epoch"] is None:
+                    return None
                 prefix = self._row_token_ids(row)
                 if not prefix:
                     return None
@@ -2982,6 +3097,7 @@ class SessionBankColdTier:
                                     payload_spec,
                                     int(exact_point),
                                     token_ids=tokens,
+                                    require_hidden=need_committed,
                                 )
                                 if exact_b is not None:
                                     row_possible_matched = max(
@@ -3003,10 +3119,11 @@ class SessionBankColdTier:
                     restore_kind,
                     len(prefix),
                     exact_point,
+                    need_committed,
                 )
 
             ranked: list[
-                tuple[tuple[int, int, int, int], sqlite3.Row, int, str, int, int | None]
+                tuple[tuple[int, int, int, int], sqlite3.Row, int, str, int, int | None, bool]
             ] = []
             for row in rows:
                 item = rank_row(row)
@@ -3069,7 +3186,7 @@ class SessionBankColdTier:
             saw_below_ram_bar = False
             tried_unshadowed = False
             rows_tried = 0
-            for key, row, candidate_matched, restore_kind, prefix_len, exact_point in ranked:
+            for key, row, candidate_matched, restore_kind, prefix_len, exact_point, need_committed in ranked:
                 if rows_tried >= _PREFIX_BOUNDARY_ROWS_TRIED:
                     break
                 row_possible_matched = max(int(key[0]), int(candidate_matched))
@@ -3101,6 +3218,7 @@ class SessionBankColdTier:
                     exact_restore_tokens=exact_point,
                     min_restore_point=int(min_restore_point),
                     defer_hit_accounting=bool(defer_hit_accounting),
+                    require_committed_mtp=bool(need_committed),
                 )
                 if record is not None:
                     return ColdPrefixRestoreRecord(
@@ -3749,7 +3867,7 @@ class SessionBankColdTier:
             self._ensure_store()
             if final_dir.exists():
                 if self._entry_in_manifest(pending.entry_id):
-                    self._touch_entry(pending.entry_id)
+                    self._touch_entry(pending.entry_id, bump_hits=False)
                     return True
                 self._archive_orphan_entry_dir(final_dir, pending.entry_id)
         if pending.staged is not None:
@@ -4320,7 +4438,7 @@ class SessionBankColdTier:
                 if self._entry_in_manifest(entry_id):
                     if temp_dir is not None:
                         shutil.rmtree(temp_dir, ignore_errors=True)
-                    self._touch_entry(entry_id)
+                    self._touch_entry(entry_id, bump_hits=False)
                     return _INSTALL_PRESENT
                 self._archive_orphan_entry_dir(final_dir, entry_id)
             try:
@@ -5114,6 +5232,7 @@ class SessionBankColdTier:
         exact_restore_tokens: int | None = None,
         min_restore_point: int = 0,
         defer_hit_accounting: bool = False,
+        require_committed_mtp: bool = False,
     ) -> ColdRestoreRecord | None:
         metadata = dict(row)
         token_ids = self._row_token_ids(row)
@@ -5187,6 +5306,7 @@ class SessionBankColdTier:
                 min_restore_point=min_restore_point,
                 lookup_tokens=lookup_tokens,
                 defer_hit_accounting=defer_hit_accounting,
+                require_committed_mtp=require_committed_mtp,
             )
         finally:
             staging.release()
@@ -5206,8 +5326,12 @@ class SessionBankColdTier:
         min_restore_point: int,
         lookup_tokens: tuple[int, ...] = (),
         defer_hit_accounting: bool = False,
+        require_committed_mtp: bool = False,
     ) -> ColdRestoreRecord | None:
         payload_spec = payload["payload_spec"]
+        if require_committed_mtp and payload_spec.get("mtp_history_snapshot") is None:
+            self._set_last_miss("ssd_missing_mtp_history")
+            return None
         partial_restore = (
             prefix_restore_tokens is not None
             and not require_exact_prefix
@@ -5237,6 +5361,14 @@ class SessionBankColdTier:
                     self._inc("prefix_restores_below_caller_floor")
                     self._set_last_miss("ssd_prefix_boundary_below_floor")
                     return None
+                if require_committed_mtp:
+                    hidden_spec = payload_spec.get("hidden")
+                    if not isinstance(hidden_spec, dict) or hidden_spec.get("kind") in (
+                        None,
+                        "none",
+                    ):
+                        self._set_last_miss("ssd_missing_mtp_generation_state")
+                        return None
                 complete_full_restore = True
                 decoded = decode_payload(
                     payload_spec,
@@ -5253,7 +5385,10 @@ class SessionBankColdTier:
                         self._set_last_miss("ssd_prefix_boundary_below_floor")
                         return None
                 boundary_prefix = _payload_boundary_at_or_below(
-                    payload_spec, requested_prefix, token_ids=token_ids
+                    payload_spec,
+                    requested_prefix,
+                    token_ids=token_ids,
+                    require_hidden=require_committed_mtp,
                 )
                 if (
                     has_recurrent
@@ -5265,7 +5400,10 @@ class SessionBankColdTier:
                     # spans) at or below it than at or below the block edge;
                     # otherwise the edge stands and the restore is unchanged.
                     exact_boundary = _payload_boundary_at_or_below(
-                        payload_spec, int(exact_restore_tokens), token_ids=token_ids
+                        payload_spec,
+                        int(exact_restore_tokens),
+                        token_ids=token_ids,
+                        require_hidden=require_committed_mtp,
                     )
                     if exact_boundary is not None and (
                         boundary_prefix is None or exact_boundary > boundary_prefix
@@ -5963,12 +6101,18 @@ class SessionBankColdTier:
                 ),
             )
 
-    def _touch_entry(self, entry_id: str) -> None:
+    def _touch_entry(self, entry_id: str, *, bump_hits: bool = True) -> None:
         with self._connect() as conn:
-            conn.execute(
-                "UPDATE entries SET last_access_s = ?, hits = hits + 1 WHERE entry_id = ?",
-                (time.time(), entry_id),
-            )
+            if bump_hits:
+                conn.execute(
+                    "UPDATE entries SET last_access_s = ?, hits = hits + 1 WHERE entry_id = ?",
+                    (time.time(), entry_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE entries SET last_access_s = ? WHERE entry_id = ?",
+                    (time.time(), entry_id),
+                )
 
     def _inc(self, key: str, amount: int = 1) -> None:
         with self._stats_lock:

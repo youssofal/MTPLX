@@ -1125,3 +1125,1095 @@ def test_d5_seed_logits_conflict_blocks_supersede_and_transfers_when_vacant():
     assert e3_cover.boundary_logits is not None
     assert int(e3_cover.boundary_logits[0]) == 16
     assert float(e3_cover.boundary_logits[1][0, 0].item()) == pytest.approx(7.5)
+
+
+# --------------------------------------------------------------------------
+# Review R1 P1 Fixes: regression coverage for all 5 blockers
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "stored_len,interior_ckpt,prompt_len",
+    [
+        (314_988, 249_280, 339_455),
+        (228_995, 193_093, 283_364),
+    ],
+    ids=["real_shape_314988", "real_shape_228995"],
+)
+def test_r1_p1_stamped_profile_digest_314k_and_229k_beat_ram_256(
+    tmp_path, monkeypatch, stored_len: int, interior_ckpt: int, prompt_len: int
+):
+    """P1 #1: With a stamped bank profile digest (bsv/epd/kv_layout/compute_mode),
+    real-shape 314,988 and 228,995 complete SSD prefixes beat RAM 256 in both
+    exact-only and full plan_restore (opening ZERO partial payloads once exact
+    wins) and route through full decode_payload leaving RAM 256 untouched."""
+    from mtplx.session_bank import (
+        BANK_SCHEMA_VERSION,
+        build_bank_policy_fingerprint,
+        compute_execution_profile_digest,
+    )
+
+    class _CompactHybridRuntime:
+        model_path = Path("models/qwen4-35b-opt-quality")
+        mtp_enabled = True
+
+        def make_cache(self):
+            return [_ToyKV(0, heads=1, dim=1), _ToyRecurrent(0.0, size=4)]
+
+        def make_mtp_cache(self):
+            return [_ToyKV(0, heads=1, dim=1)]
+
+    rt = _CompactHybridRuntime()
+    profile_digest = compute_execution_profile_digest(
+        model_path=str(rt.model_path),
+        kv_layout="dim_major_v",
+        compute_mode="lossless",
+        bank_schema_version=BANK_SCHEMA_VERSION,
+    )
+    base_policy = "thinking=1;effort=high"
+    expected_stamped_fp = build_bank_policy_fingerprint(
+        base_policy,
+        bank_schema_version=BANK_SCHEMA_VERSION,
+        execution_profile_digest=profile_digest,
+        kv_layout="dim_major_v",
+        compute_mode="lossless",
+    )
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / f"r1_p1_{stored_len}",
+        mode="on",
+        min_prefix_tokens=64,
+        block_size=4096,
+    )
+    bank = SessionBank(
+        max_entries=16,
+        max_bytes=256 * MIB,
+        per_session_max_bytes=128 * MIB,
+        cold_tier=cold,
+        bank_schema_version=BANK_SCHEMA_VERSION,
+        execution_profile_digest=profile_digest,
+        kv_layout="dim_major_v",
+        compute_mode="lossless",
+    )
+    try:
+        full_tokens = list(range(1, prompt_len + 1))
+        stored_tokens = full_tokens[:stored_len]
+
+        # Also persist an older shorter row (100K) and a longer divergent row so
+        # partial probing would have work to do if exact failed to raise floor!
+        for extra_len, extra_seed in ((100_000, 1), (prompt_len, 2)):
+            extra_toks = (
+                full_tokens[:extra_len]
+                if extra_len < stored_len
+                else full_tokens[: stored_len - 10] + [999_999] * (extra_len - (stored_len - 10))
+            )
+            extra_cache = [
+                _ToyKV(extra_len, heads=1, dim=1, seed=extra_seed),
+                _ToyRecurrent(float(extra_len), size=4),
+            ]
+            bank.put(
+                runtime=rt,
+                token_ids=extra_toks,
+                cache=extra_cache,
+                logits=mx.full((1, 8), 1.0, dtype=mx.float16),
+                hidden=mx.full((1, 1, 8), 1.0, dtype=mx.float16),
+                session_id="sess-extra",
+                policy_fingerprint=base_policy,
+                snapshot_epoch=extra_len,
+                gdn_boundaries=[
+                    _make_rec_boundary(min(interior_ckpt, extra_len - 100), payload_elems=4)
+                ],
+            )
+        assert cold.flush(timeout_s=10.0) is True
+        bank.clear()
+
+        # Persist the exact complete target row (314,988 or 228,995) with stamped policy.
+        stored_cache = [
+            _ToyKV(stored_len, heads=1, dim=1, seed=7),
+            _ToyRecurrent(float(stored_len), size=4),
+        ]
+        put_entry = bank.put(
+            runtime=rt,
+            token_ids=stored_tokens,
+            cache=stored_cache,
+            logits=mx.full((1, 8), 3.0, dtype=mx.float16),
+            hidden=mx.full((1, 1, 8), 4.0, dtype=mx.float16),
+            session_id="sess-ssd",
+            policy_fingerprint=base_policy,
+            snapshot_epoch=stored_len,
+            gdn_boundaries=[_make_rec_boundary(interior_ckpt, payload_elems=4)],
+        )
+        assert put_entry is not None
+        assert put_entry.policy_fingerprint == expected_stamped_fp
+        assert cold.flush(timeout_s=10.0) is True
+        bank.clear()
+
+        # Put a shorter 256-token live RAM lease.
+        short_cache = [
+            _ToyKV(256, heads=1, dim=1, seed=9, one_copy=True),
+            _ToyRecurrent(256.0, size=4),
+        ]
+        short_entry = bank.put(
+            runtime=rt,
+            token_ids=full_tokens[:256],
+            cache=short_cache,
+            logits=mx.full((1, 8), 2.0, dtype=mx.float16),
+            hidden=mx.full((1, 1, 8), 2.0, dtype=mx.float16),
+            keep_live_ref=True,
+            session_id="sess-ram",
+            policy_fingerprint=base_policy,
+            snapshot_epoch=256,
+        )
+        assert short_entry is not None and short_entry.cache_ref is short_cache
+
+        # 1. Exact metadata probe recognizes stamped bsv/epd/kv_layout/compute_mode.
+        exact_meta = bank.cold_exact_prefix_metadata(
+            full_tokens,
+            model_path=str(rt.model_path),
+            mtp_enabled=True,
+            policy_fingerprint=base_policy,
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+            min_prefix_len=257,
+        )
+        assert exact_meta is not None
+        assert exact_meta["prefix_len"] == stored_len
+        assert exact_meta["restore_mode"] == "full"
+
+        # 2. Both exact-only and default plan_restore pick SSD full at stored_len,
+        # and default plan opens ZERO partial payload.json files once exact wins!
+        exact_only_plan = bank.plan_restore(
+            full_tokens,
+            runtime=rt,
+            policy_fingerprint=base_policy,
+            near_prefix=False,
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+        )
+        assert exact_only_plan["source"] == "ssd"
+        assert exact_only_plan["restore_mode"] == "full"
+        assert exact_only_plan["reuse_tokens"] == stored_len
+
+        payload_reads: list[str] = []
+        orig_read_text = Path.read_text
+
+        def _counting_read_text(path_self: Path, *args, **kwargs):
+            if path_self.name == "payload.json":
+                payload_reads.append(str(path_self.parent.name))
+            return orig_read_text(path_self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", _counting_read_text)
+        default_plan = bank.plan_restore(
+            full_tokens,
+            runtime=rt,
+            policy_fingerprint=base_policy,
+            near_prefix=True,
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+        )
+        monkeypatch.setattr(Path, "read_text", orig_read_text)
+        assert default_plan["source"] == "ssd"
+        assert default_plan["restore_mode"] == "full"
+        assert default_plan["reuse_tokens"] == stored_len
+        assert default_plan["ssd_partial"] is None
+        # Only the winning exact row's payload.json was read (never the partial rows!).
+        assert len(payload_reads) == 1
+
+        # 3. Wrong profile digest or compute_mode is rejected by BOTH exact and partial probes.
+        wrong_digest = compute_execution_profile_digest(
+            model_path=str(rt.model_path),
+            kv_layout="dim_major_v",
+            compute_mode="smode_std",
+            bank_schema_version=BANK_SCHEMA_VERSION,
+        )
+        assert (
+            cold.best_exact_prefix_metadata(
+                full_tokens,
+                model_path=str(rt.model_path),
+                mtp_enabled=True,
+                policy_fingerprint=base_policy,
+                trunk_fingerprint="thinking=1;effort=high",
+                expected_schema_version=BANK_SCHEMA_VERSION,
+                execution_profile_digest=wrong_digest,
+                kv_layout="dim_major_v",
+                compute_mode="smode_std",
+                strict_v3=True,
+            )
+            is None
+        )
+        assert (
+            cold.best_partial_prefix_metadata(
+                full_tokens,
+                model_path=str(rt.model_path),
+                mtp_enabled=True,
+                policy_fingerprint=base_policy,
+                trunk_fingerprint="thinking=1;effort=high",
+                expected_schema_version=BANK_SCHEMA_VERSION,
+                execution_profile_digest=wrong_digest,
+                kv_layout="dim_major_v",
+                compute_mode="smode_std",
+                strict_v3=True,
+            )
+            is None
+        )
+
+        # 4. bank.restore(prefer_longer_ssd=True) routes to full decode_payload (NOT partial)
+        # and leaves RAM 256 live lease completely untouched!
+        full_decodes = 0
+        partial_decodes = 0
+        orig_full = ct.decode_payload
+        orig_partial = ct.decode_payload_prefix
+
+        def _spy_full(*args, **kwargs):
+            nonlocal full_decodes
+            full_decodes += 1
+            return orig_full(*args, **kwargs)
+
+        def _spy_partial(*args, **kwargs):
+            nonlocal partial_decodes
+            partial_decodes += 1
+            return orig_partial(*args, **kwargs)
+
+        monkeypatch.setattr(ct, "decode_payload", _spy_full)
+        monkeypatch.setattr(ct, "decode_payload_prefix", _spy_partial)
+
+        restored = bank.restore(
+            rt,
+            full_tokens,
+            mode="reference",
+            session_id="sess-ram",
+            policy_fingerprint=base_policy,
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+            prefer_longer_ssd=True,
+        )
+        assert restored is not None
+        assert restored.cache_source == "ssd"
+        assert restored.entry.prefix_len == stored_len
+        assert restored.cache[0].offset == stored_len
+        assert full_decodes == 1
+        assert partial_decodes == 0
+        assert short_entry.cache_ref is short_cache  # RAM 256 untouched!
+    finally:
+        cold.close()
+
+
+def test_r1_p1_partial_probe_never_admits_ineligible_complete_rows(tmp_path):
+    """P1 #1: best_partial_prefix_metadata must NEVER admit complete rows as full
+    reuse when best_exact_prefix_metadata declined them (missing draft ring or
+    missing committed MTP history)."""
+    rt = _ToyRuntime(recurrent=True)
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "r1_p1_ineligible",
+        mode="on",
+        min_prefix_tokens=64,
+        block_size=128,
+    )
+    bank = SessionBank(
+        max_entries=16, max_bytes=64 * MIB, per_session_max_bytes=32 * MIB, cold_tier=cold
+    )
+    try:
+        tokens = list(range(1, 1025))
+        # Persist a 1,024-token recurrent row with NO block_draft_ring, NO committed
+        # MTP history, and NO interior checkpoint below 1,024.
+        bank.put(
+            runtime=rt,
+            token_ids=tokens,
+            cache=_make_hybrid_cache(1024, rec_tag=1024.0, seed=1),
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            session_id="s-1024",
+            mtp_history_policy="committed",
+            mtp_history_snapshot=None,
+            snapshot_epoch=1024,
+        )
+        assert cold.flush(timeout_s=5.0) is True
+        bank.clear()
+
+        # Case A: missing required block_draft_ring at equal length 1,024.
+        plan_ring = bank.plan_restore(
+            tokens,
+            runtime=rt,
+            mtp_history_policy="committed",
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+        )
+        assert plan_ring["reuse_tokens"] == 0
+        assert plan_ring["source"] == "none"
+        assert (
+            bank.restore_cold_exact(
+                rt,
+                tokens,
+                mtp_history_policy="committed",
+                require_mtp_history=False,
+                require_block_draft_ring=True,
+            )
+            is None
+        )
+
+        # Case B: missing required committed MTP history on both exact and extended prompt.
+        for query in (tokens, tokens + [9999]):
+            plan_mtp = bank.plan_restore(
+                query,
+                runtime=rt,
+                mtp_history_policy="committed",
+                require_mtp_history=True,
+            )
+            assert plan_mtp["reuse_tokens"] == 0
+            assert plan_mtp["source"] == "none"
+            assert (
+                bank.restore_cold_exact(
+                    rt,
+                    query,
+                    mtp_history_policy="committed",
+                    require_mtp_history=True,
+                )
+                is None
+            )
+    finally:
+        cold.close()
+
+
+def test_r1_p2_short_physical_offset_and_missing_recurrent_fail_closed_to_ram(tmp_path):
+    """P1 #2: An SSD entry with physical KV offset < advertised prefix (512 vs 1,024)
+    or missing recurrent layer state fails closed BEFORE publishing or crediting
+    hits, falling back cleanly to the untouched RAM 256 lease."""
+    rt = _ToyRuntime(recurrent=True)
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "r1_p2_invalid_ssd",
+        mode="on",
+        min_prefix_tokens=64,
+        block_size=128,
+    )
+    bank = SessionBank(
+        max_entries=16, max_bytes=64 * MIB, per_session_max_bytes=32 * MIB, cold_tier=cold
+    )
+    try:
+        full_tokens = list(range(1, 1153))
+        tokens_1024 = full_tokens[:1024]
+
+        # 1) Normal put with 1,024 token IDs but only 512 physical cache rows!
+        short_phys_cache = _make_hybrid_cache(512, rec_tag=512.0, seed=3)
+        bank.put(
+            runtime=rt,
+            token_ids=tokens_1024,
+            cache=short_phys_cache,
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            session_id="s-short-phys",
+            snapshot_epoch=1024,
+        )
+        assert cold.flush(timeout_s=5.0) is True
+        bank.clear()
+
+        ram_cache = _make_hybrid_cache(256, rec_tag=256.0, seed=4, one_copy=True)
+        ram_entry = bank.put(
+            runtime=rt,
+            token_ids=full_tokens[:256],
+            cache=ram_cache,
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            keep_live_ref=True,
+            session_id="s-ram",
+            snapshot_epoch=256,
+        )
+        assert ram_entry is not None
+
+        res = bank.restore(
+            rt,
+            full_tokens,
+            mode="reference",
+            session_id="s-ram",
+            prefer_longer_ssd=True,
+        )
+        assert res is not None
+        assert res.cache_source == "ram"
+        assert res.entry is ram_entry
+        assert res.cache[0].offset == 256
+        assert bank.ssd_hits == 0
+        assert cold.stats()["restore_hits"] == 0
+        with sqlite3.connect(cold.base_dir / "manifest.sqlite") as conn:
+            assert int(conn.execute("SELECT SUM(hits) FROM entries").fetchone()[0] or 0) == 0
+
+        # 2) Valid 1,024-row SSD entry whose recurrent layer state is stripped from payload.json:
+        # must NOT raise ValueError past RAM fallback, must record 0 SSD hits, and must fall back!
+        cold2 = SessionBankColdTier(
+            base_dir=tmp_path / "r1_p2_missing_rec",
+            mode="on",
+            min_prefix_tokens=64,
+            block_size=128,
+        )
+        bank2 = SessionBank(
+            max_entries=16, max_bytes=64 * MIB, per_session_max_bytes=32 * MIB, cold_tier=cold2
+        )
+        try:
+            bank2.put(
+                runtime=rt,
+                token_ids=tokens_1024,
+                cache=_make_hybrid_cache(1024, rec_tag=1024.0, seed=5),
+                logits=mx.ones((1, 8), dtype=mx.float16),
+                hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+                session_id="s-rec",
+                snapshot_epoch=1024,
+            )
+            assert cold2.flush(timeout_s=5.0) is True
+            bank2.clear()
+
+            # Strip ONLY the recurrent layer state (slot 1) in payload.json.
+            payload_files = list((cold2.base_dir / "entries").rglob("payload.json"))
+            assert len(payload_files) == 1
+            payload_doc = json.loads(payload_files[0].read_text(encoding="utf-8"))
+            payload_doc["payload_spec"]["cache_snapshot"]["states"]["items"][1] = {"kind": "none"}
+            payload_files[0].write_text(json.dumps(payload_doc), encoding="utf-8")
+
+            ram2_cache = _make_hybrid_cache(256, rec_tag=256.0, seed=6, one_copy=True)
+            ram2_entry = bank2.put(
+                runtime=rt,
+                token_ids=full_tokens[:256],
+                cache=ram2_cache,
+                logits=mx.ones((1, 8), dtype=mx.float16),
+                hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+                keep_live_ref=True,
+                session_id="s-ram2",
+                snapshot_epoch=256,
+            )
+            res2 = bank2.restore(
+                rt,
+                full_tokens,
+                mode="reference",
+                session_id="s-ram2",
+                prefer_longer_ssd=True,
+            )
+            assert res2 is not None
+            assert res2.cache_source == "ram"
+            assert res2.entry is ram2_entry
+            assert res2.cache[0].offset == 256
+            assert bank2.ssd_hits == 0
+            assert cold2.stats()["restore_hits"] == 0
+            with sqlite3.connect(cold2.base_dir / "manifest.sqlite") as conn:
+                assert int(conn.execute("SELECT SUM(hits) FROM entries").fetchone()[0] or 0) == 0
+        finally:
+            cold2.close()
+    finally:
+        cold.close()
+
+
+def test_r1_p2_rejected_near_restore_and_duplicate_writes_keep_zero_hits(tmp_path):
+    """P1 #2: (a) Committed donor with a 768 checkpoint lacking hidden_last is
+    refused by plan_restore AND generation._restore_near_prefix_prompt_state
+    with 0 bank, tier, and SQLite hits; (b) duplicate writes never bump SQL hits."""
+    from mtplx.generation import _restore_near_prefix_prompt_state
+
+    rt = _ToyRuntime(recurrent=True)
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "r1_p2_near_dup",
+        mode="on",
+        min_prefix_tokens=64,
+        block_size=128,
+    )
+    bank = SessionBank(
+        max_entries=16, max_bytes=64 * MIB, per_session_max_bytes=32 * MIB, cold_tier=cold
+    )
+    try:
+        tokens = list(range(1, 1025))
+        cache = _make_hybrid_cache(1024, rec_tag=1024.0, seed=11)
+        mtp = [_ToyKV(1023, seed=12)]
+        entry = bank.put(
+            runtime=rt,
+            token_ids=tokens,
+            cache=cache,
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            session_id="s-near-commit",
+            hidden_variant="post_norm",
+            mtp_history_policy="committed",
+            mtp_history_snapshot=snapshot_cache(mtp),
+            snapshot_epoch=1024,
+            mtp_snapshot_epoch=1024,
+            gdn_boundaries=[
+                _make_rec_boundary(768, tag=768.0, payload_elems=8, with_hidden=False)
+            ],
+        )
+        assert entry is not None
+        assert cold.flush(timeout_s=5.0) is True
+
+        # Duplicate writes via both put_entry and spill_entry with ZERO reads MUST keep SQL hits == 0!
+        assert cold.put_entry(entry, capabilities=["ar_insert", "mtp_full"]) is True
+        assert cold.flush(timeout_s=5.0) is True
+        assert cold.spill_entry(entry, capabilities=["ar_insert", "mtp_full"]) is True
+        with sqlite3.connect(cold.base_dir / "manifest.sqlite") as conn:
+            assert int(conn.execute("SELECT SUM(hits) FROM entries").fetchone()[0] or 0) == 0
+
+        bank.clear()
+        query = tokens[:800] + list(range(9000, 9100))
+
+        # plan_restore must NOT advertise 768 (missing hidden_last for committed policy).
+        plan = bank.plan_restore(
+            query,
+            runtime=rt,
+            hidden_variant="post_norm",
+            mtp_history_policy="committed",
+            require_mtp_history=True,
+        )
+        assert plan["reuse_tokens"] == 0
+        assert plan["source"] == "none"
+
+        # Real generation near-prefix consumer returns None and keeps bank/tier/SQL hits at 0!
+        state = _restore_near_prefix_prompt_state(
+            rt,
+            query,
+            session_bank=bank,
+            base_hidden_variant="post_norm",
+            mtp_hidden_variant="post_norm",
+            mtp_history_policy="committed",
+            template_hash=None,
+            draft_head_identity=None,
+            policy_fingerprint=None,
+        )
+        assert state is None
+        assert bank.ssd_hits == 0
+        assert cold.stats()["restore_hits"] == 0
+        with sqlite3.connect(cold.base_dir / "manifest.sqlite") as conn:
+            assert int(conn.execute("SELECT SUM(hits) FROM entries").fetchone()[0] or 0) == 0
+    finally:
+        cold.close()
+
+
+@pytest.mark.parametrize("same_session", [True, False], ids=["same_session", "cross_anon"])
+def test_r1_p3_donor_hold_seed_transfer_and_shrunk_replacement(same_session: bool):
+    """P1 #3 (A): Holding a 512 donor then inserting a 768 covering extension
+    transfers seed logits on last release so 512 retry succeeds; if the 768
+    replacement is shrunk away during the hold, last release keeps 512 alive."""
+    rt = _ToyRuntime(recurrent=True)
+    sid1 = "sess-p3" if same_session else "anon-p3-1"
+    sid2 = "sess-p3" if same_session else "anon-p3-2"
+    bank = SessionBank(max_entries=16, max_bytes=64 * MIB, per_session_max_bytes=32 * MIB)
+
+    toks_512 = list(range(1, 513))
+    toks_768 = list(range(1, 769))
+    seed_512 = mx.full((1, 8), 6.25, dtype=mx.float16)
+
+    e512 = bank.put(
+        runtime=rt,
+        token_ids=toks_512,
+        cache=_make_hybrid_cache(512, rec_tag=512.0, seed=1, one_copy=True),
+        logits=seed_512,
+        hidden=mx.full((1, 1, 8), 512.0, dtype=mx.float16),
+        keep_live_ref=True,
+        session_id=sid1,
+        mtp_history_cache_ref=[_ToyKV(511, seed=2, one_copy=True)],
+        mtp_history_policy="committed",
+        snapshot_epoch=512,
+        mtp_snapshot_epoch=512,
+        gdn_boundaries=[_make_rec_boundary(512, tag=512.0, payload_elems=8, with_hidden=True)],
+    )
+    assert e512 is not None
+
+    rel = bank.acquire_donor_hold(e512.token_ids)
+    try:
+        e768 = bank.put(
+            runtime=rt,
+            token_ids=toks_768,
+            cache=_make_hybrid_cache(768, rec_tag=768.0, seed=3, one_copy=True),
+            logits=mx.full((1, 8), 9.0, dtype=mx.float16),
+            hidden=mx.full((1, 1, 8), 768.0, dtype=mx.float16),
+            keep_live_ref=True,
+            session_id=sid2,
+            mtp_history_cache_ref=[_ToyKV(767, seed=4, one_copy=True)],
+            mtp_history_policy="committed",
+            snapshot_epoch=768,
+            mtp_snapshot_epoch=768,
+            gdn_boundaries=[
+                _make_rec_boundary(512, tag=512.0, payload_elems=8, with_hidden=True),
+                _make_rec_boundary(768, tag=768.0, payload_elems=8, with_hidden=True),
+            ],
+        )
+        assert e768 is not None
+        assert e512.token_ids in bank._entries
+    finally:
+        rel()
+
+    # After hold release: e512 retired cleanly, e768 inherited seed logits at 512!
+    assert e512.token_ids not in bank._entries
+    assert e768.token_ids in bank._entries
+    assert e768.boundary_logits is not None and int(e768.boundary_logits[0]) == 512
+    assert float(e768.boundary_logits[1][0, 0].item()) == pytest.approx(6.25)
+    assert (
+        bank.restore_plan(
+            toks_512,
+            runtime=rt,
+            mtp_history_policy="committed",
+            require_mtp_history=True,
+        )["reuse_tokens"]
+        == 512
+    )
+    assert (
+        bank.exact_boundary_ram_candidate(
+            toks_512,
+            runtime=rt,
+            model_path=str(rt.model_path),
+            mtp_enabled=True,
+            mtp_history_policy="committed",
+            require_mtp_history=True,
+        )
+        is e768
+    )
+
+    # Now verify shrinking away the replacement during a hold leaves the donor ALIVE!
+    bank2 = SessionBank(max_entries=16, max_bytes=64 * MIB, per_session_max_bytes=32 * MIB)
+    d512 = bank2.put(
+        runtime=rt,
+        token_ids=toks_512,
+        cache=_make_hybrid_cache(512, rec_tag=512.0, seed=5, one_copy=True),
+        logits=seed_512,
+        hidden=mx.full((1, 1, 8), 512.0, dtype=mx.float16),
+        keep_live_ref=True,
+        session_id=sid1,
+        mtp_history_cache_ref=[_ToyKV(511, seed=6, one_copy=True)],
+        mtp_history_policy="committed",
+        snapshot_epoch=512,
+        mtp_snapshot_epoch=512,
+        gdn_boundaries=[_make_rec_boundary(512, tag=512.0, payload_elems=8, with_hidden=True)],
+    )
+    assert d512 is not None
+    rel2 = bank2.acquire_donor_hold(d512.token_ids)
+    try:
+        d768 = bank2.put(
+            runtime=rt,
+            token_ids=toks_768,
+            cache=_make_hybrid_cache(768, rec_tag=768.0, seed=7, one_copy=True),
+            logits=mx.full((1, 8), 9.0, dtype=mx.float16),
+            hidden=mx.full((1, 1, 8), 768.0, dtype=mx.float16),
+            keep_live_ref=True,
+            session_id=sid2,
+            mtp_history_cache_ref=[_ToyKV(767, seed=8, one_copy=True)],
+            mtp_history_policy="committed",
+            snapshot_epoch=768,
+            mtp_snapshot_epoch=768,
+            gdn_boundaries=[
+                _make_rec_boundary(512, tag=512.0, payload_elems=8, with_hidden=True),
+                _make_rec_boundary(768, tag=768.0, payload_elems=8, with_hidden=True),
+            ],
+        )
+        assert d768 is not None
+        # Shrink away the replacement while d512 is held.
+        assert bank2.shrink_to_bytes(0, reason="memory_pressure") == 1
+        assert d768.token_ids not in bank2._entries
+        assert d512.token_ids in bank2._entries
+    finally:
+        rel2()
+    # Re-evaluation sees no covering survivor -> d512 MUST remain resident and usable!
+    assert d512.token_ids in bank2._entries
+    assert d512.cache_ref is not None
+
+
+def test_r1_p3_same_key_write_owner_take_draft_window_retention_and_budget():
+    """P1 #3 (B/C/D):
+    - Same-key write without draft history while held preserves held donor.
+    - Owner reference take while held serves a COW view, keeping borrower clone valid.
+    - Shifted draft coverage refuses rewind leaving 0 rows (256->0) while keeping
+      legitimate shorter nonempty windows (300->44).
+    - Default 3-entry retention keeps sole committed donor ahead of uncommitted
+      extensions while still enforcing cap=3.
+    - Last hold release enforces RAM budget so excess bytes never remain resident."""
+    rt = _ToyRuntime(recurrent=True)
+    toks_512 = list(range(1, 513))
+    toks_768 = list(range(1, 769))
+
+    # 1. Same-key protection + owner reference take protection while held.
+    bank = SessionBank(max_entries=16, max_bytes=64 * MIB, per_session_max_bytes=32 * MIB)
+    donor = bank.put(
+        runtime=rt,
+        token_ids=toks_512,
+        cache=_make_hybrid_cache(512, rec_tag=512.0, seed=1, one_copy=True),
+        logits=mx.ones((1, 8), dtype=mx.float16),
+        hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+        keep_live_ref=True,
+        session_id="owner-s",
+        mtp_history_cache_ref=[_ToyKV(511, seed=2, one_copy=True)],
+        mtp_history_policy="committed",
+        snapshot_epoch=512,
+        mtp_snapshot_epoch=512,
+        gdn_boundaries=[_make_rec_boundary(512, tag=512.0, payload_elems=8, with_hidden=True)],
+    )
+    assert donor is not None
+    with bank.hold_donor(donor.token_ids):
+        # Another session re-puts same 512 tokens WITHOUT draft history.
+        bank.put(
+            runtime=rt,
+            token_ids=toks_512,
+            cache=_make_hybrid_cache(512, rec_tag=1.0, seed=3, one_copy=True),
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=None,
+            keep_live_ref=True,
+            session_id="other-s",
+            mtp_history_cache_ref=None,
+            snapshot_epoch=512,
+        )
+        assert bank._entries[donor.token_ids] is donor
+
+        # Owner calls restore(mode="reference") while held -> gets COW clone, donor stays intact!
+        owner_res = bank.restore(
+            rt,
+            toks_512 + [999],
+            mode="reference",
+            session_id="owner-s",
+            mtp_history_policy="committed",
+            require_mtp_history=True,
+        )
+        assert owner_res is not None
+        assert owner_res.restore_mode == "clone"
+        assert donor.cache_ref is not None
+
+        # Waiting borrower clones donor with committed draft history cleanly!
+        borrower_res = bank.restore(
+            rt,
+            toks_512 + [888],
+            mode="clone",
+            session_id="borrower-s",
+            mtp_history_policy="committed",
+            require_mtp_history=True,
+        )
+        assert borrower_res is not None
+        assert borrower_res.entry is donor
+        assert borrower_res.mtp_history_cache is not None
+        assert borrower_res.mtp_history_cache[0].offset == 511
+
+    # 2. Shifted draft window coverage: 256 retained rows (rewind 256 -> 0) must NOT
+    # displace 512 donor; 300 retained rows (rewind 256 -> 44 > 0) MAY displace it.
+    bank_win = SessionBank(max_entries=16, max_bytes=64 * MIB, per_session_max_bytes=32 * MIB)
+    d512 = bank_win.put(
+        runtime=rt,
+        token_ids=toks_512,
+        cache=_make_hybrid_cache(512, rec_tag=512.0, seed=10, one_copy=True),
+        logits=mx.ones((1, 8), dtype=mx.float16),
+        hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+        keep_live_ref=True,
+        session_id="anon-win-1",
+        mtp_history_cache_ref=[_ToyKV(511, seed=11, one_copy=True)],
+        mtp_history_policy="last_window",
+        snapshot_epoch=512,
+        mtp_snapshot_epoch=512,
+        gdn_boundaries=[_make_rec_boundary(512, tag=512.0, payload_elems=8, with_hidden=True)],
+    )
+    assert d512 is not None
+    d768_zero = bank_win.put(
+        runtime=rt,
+        token_ids=toks_768,
+        cache=_make_hybrid_cache(768, rec_tag=768.0, seed=12, one_copy=True),
+        logits=mx.ones((1, 8), dtype=mx.float16),
+        hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+        keep_live_ref=True,
+        session_id="anon-win-2",
+        mtp_history_cache_ref=[_ToyKV(256, seed=13, one_copy=True)],
+        mtp_history_policy="last_window",
+        snapshot_epoch=768,
+        mtp_snapshot_epoch=768,
+        gdn_boundaries=[
+            _make_rec_boundary(512, tag=512.0, payload_elems=8, with_hidden=True),
+            _make_rec_boundary(768, tag=768.0, payload_elems=8, with_hidden=True),
+        ],
+    )
+    assert d768_zero is not None
+    assert d512.token_ids in bank_win._entries  # 256 - 256 == 0 -> NOT displaced!
+
+    d768_nonempty = bank_win.put(
+        runtime=rt,
+        token_ids=toks_768 + [769],
+        cache=_make_hybrid_cache(769, rec_tag=769.0, seed=14, one_copy=True),
+        logits=mx.ones((1, 8), dtype=mx.float16),
+        hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+        keep_live_ref=True,
+        session_id="anon-win-3",
+        mtp_history_cache_ref=[_ToyKV(300, seed=15, one_copy=True)],
+        mtp_history_policy="last_window",
+        snapshot_epoch=769,
+        mtp_snapshot_epoch=769,
+        gdn_boundaries=[
+            _make_rec_boundary(512, tag=512.0, payload_elems=8, with_hidden=True),
+            _make_rec_boundary(768, tag=768.0, payload_elems=8, with_hidden=True),
+            _make_rec_boundary(769, tag=769.0, payload_elems=8, with_hidden=True),
+        ],
+    )
+    assert d768_nonempty is not None
+    assert d512.token_ids not in bank_win._entries  # 300 - 257 == 43 > 0 -> validly displaced!
+
+    # 3. Default 3-entry retention preserves sole committed donor over uncommitted extensions.
+    bank_ret = SessionBank(max_entries=16, max_bytes=64 * MIB, per_session_max_bytes=32 * MIB)
+    assert bank_ret.per_session_max_entries == 3
+    committed_512 = bank_ret.put(
+        runtime=rt,
+        token_ids=toks_512,
+        cache=_make_hybrid_cache(512, rec_tag=512.0, seed=20, one_copy=True),
+        logits=mx.ones((1, 8), dtype=mx.float16),
+        hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+        keep_live_ref=True,
+        session_id="sess-ret",
+        mtp_history_cache_ref=[_ToyKV(511, seed=21, one_copy=True)],
+        mtp_history_policy="committed",
+        snapshot_epoch=512,
+        mtp_snapshot_epoch=512,
+        gdn_boundaries=[_make_rec_boundary(512, tag=512.0, payload_elems=8, with_hidden=True)],
+    )
+    assert committed_512 is not None
+    for ext_len, seed in ((768, 22), (1024, 23), (1280, 24)):
+        bank_ret.put(
+            runtime=rt,
+            token_ids=list(range(1, ext_len + 1)),
+            cache=_make_hybrid_cache(ext_len, rec_tag=float(ext_len), seed=seed, one_copy=True),
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=None,
+            keep_live_ref=True,
+            session_id="sess-ret",
+            mtp_history_cache_ref=None,
+            mtp_history_policy="committed",
+            snapshot_epoch=ext_len,
+        )
+    assert len(bank_ret) == 3  # Cap enforced — never keeps all 4!
+    assert committed_512.token_ids in bank_ret._entries
+    retry_512 = bank_ret.restore(
+        rt,
+        toks_512 + [99999],
+        mode="clone",
+        session_id="borrower-ret",
+        mtp_history_policy="committed",
+        require_mtp_history=True,
+    )
+    assert retry_512 is not None and retry_512.entry is committed_512
+
+    # 4. Post-release budget enforcement: two individually fitting caches exceeding 65,536 B.
+    rt_kv = _ToyRuntime(recurrent=False)
+    bank_bud = SessionBank(max_entries=16, max_bytes=65_536, per_session_max_bytes=65_536)
+    e_a = bank_bud.put(
+        runtime=rt_kv,
+        token_ids=list(range(1, 513)),
+        cache=[_ToyKV(512, heads=2, dim=8, seed=30, one_copy=True)],
+        logits=mx.ones((1, 8), dtype=mx.float16),
+        hidden=None,
+        keep_live_ref=True,
+        session_id="s-a",
+        snapshot_epoch=512,
+    )
+    assert e_a is not None and e_a.held_nbytes <= 65_536
+    rel_a = bank_bud.acquire_donor_hold(e_a.token_ids)
+    try:
+        e_b = bank_bud.put(
+            runtime=rt_kv,
+            token_ids=list(range(1000, 1512)),
+            cache=[_ToyKV(512, heads=2, dim=8, seed=31, one_copy=True)],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=None,
+            keep_live_ref=True,
+            session_id="s-b",
+            snapshot_epoch=512,
+        )
+        assert e_b is not None
+        # Both temporarily coexist while e_a is held.
+        assert bank_bud.total_nbytes > 65_536
+    finally:
+        rel_a()
+    # On last release, budget enforcement immediately reclaims excess memory!
+    assert bank_bud.total_nbytes <= 65_536
+    assert len(bank_bud.protected_donor_keys()) == 0
+    assert len(bank_bud) == 1
+
+
+def test_r1_p4_batch_cross_session_clone_1024_live_lease():
+    """P1 #4: Unmodified _build_mtp_batch_session_hooks cross-session clones a
+    1,024-token unadvanced one-copy live RAM lease with end checkpoint, hidden
+    state, and 1,023 draft rows when a second session extends it to 1,100."""
+    from functools import partial
+    from mtplx.server.openai import _build_mtp_batch_session_hooks
+
+    rt = _ToyRuntime(recurrent=True)
+    bank = SessionBank(max_entries=16, max_bytes=64 * MIB, per_session_max_bytes=32 * MIB)
+    toks_1024 = list(range(1, 1025))
+    toks_1100 = list(range(1, 1101))
+
+    owner_cache = _make_hybrid_cache(1024, rec_tag=1024.0, seed=40, one_copy=True)
+    owner_mtp = [_ToyKV(1023, seed=41, one_copy=True)]
+    owner_entry = bank.put(
+        runtime=rt,
+        token_ids=toks_1024,
+        cache=owner_cache,
+        logits=mx.ones((1, 8), dtype=mx.float16),
+        hidden=mx.full((1, 1, 8), 7.0, dtype=mx.float16),
+        keep_live_ref=True,
+        session_id="sess-owner",
+        hidden_variant="post_norm",
+        template_hash="tpl-batch",
+        mtp_history_policy="committed",
+        draft_head_identity="draft-v1",
+        policy_fingerprint="thinking=1;effort=high",
+        mtp_history_cache_ref=owner_mtp,
+        snapshot_epoch=1024,
+        mtp_snapshot_epoch=1024,
+        gdn_boundaries=[
+            _make_rec_boundary(1024, tag=1024.0, payload_elems=8, with_hidden=True)
+        ],
+    )
+    assert owner_entry is not None and owner_entry.live_ref_only is True
+
+    state = SimpleNamespace(
+        runtime=rt,
+        draft_head_identity="draft-v1",
+        mtp_history_policy="committed",
+    )
+    lane = SimpleNamespace(
+        prefill_request=partial(lambda **_kw: None, target_cache_factory=rt.make_cache)
+    )
+    obs: dict[str, Any] = {}
+    session_restore, _session_commit = _build_mtp_batch_session_hooks(
+        state,
+        prompt_ids=toks_1100,
+        session_bank=bank,
+        session_id="sess-borrower",
+        template_hash="tpl-batch",
+        policy_fingerprint="thinking=1;effort=high",
+        lane=lane,
+        request_observability=obs,
+    )
+    assert callable(session_restore)
+    restored = session_restore()
+    assert restored is not None, f"batch hook missed: {obs!r} miss={bank.last_miss_reason!r}"
+    assert restored.restore_point == 1024
+    assert restored.boundary_hidden is not None
+    assert restored.cache is not owner_cache
+    assert restored.cache[0].offset == 1024
+    assert restored.mtp_cache is not None and restored.mtp_cache[0].offset == 1023
+    assert owner_entry.cache_ref is owner_cache  # owner lease untouched!
+    assert obs["mtp_batch_session_restore"]["hit"] is True
+
+
+def test_r1_p5_reconcile_refreshes_off_lock_with_yields_never_blocking_owner_claim(
+    tmp_path, monkeypatch
+):
+    """P1 #5: When manifest_generation changes before settle(), payload census
+    refresh runs OFF the store lock with on_yield callbacks between payloads so
+    an overlapping owner spill claim acquires the lock immediately; a concurrent
+    generation change mid-refresh forces a re-verify under lock before deleting."""
+    import threading
+    import time
+    from mtplx.cache_bank import reconcile as rec_mod
+
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "r1_p5_reconcile",
+        mode="on",
+        min_prefix_tokens=2,
+        block_size=128,
+    )
+    try:
+        # Populate 12 entries on disk so manifest refresh reads 12 payload.json files.
+        for idx in range(12):
+            kv = _ToyKV(seq_len=64, heads=1, dim=4, seed=50 + idx)
+            entry = SimpleNamespace(
+                token_ids=tuple(range(idx * 200, idx * 200 + 64)),
+                token_hash=f"p5-{idx:04d}" * 4,
+                model_path="models/p5",
+                mtp_enabled=False,
+                hidden_variant=None,
+                session_id=f"s-{idx}",
+                template_hash=None,
+                mtp_history_policy=None,
+                draft_head_identity=None,
+                policy_fingerprint=None,
+                trunk_fingerprint=None,
+                snapshot_epoch=64,
+                mtp_snapshot_epoch=None,
+                cache_snapshot=snapshot_cache([kv]),
+                mtp_history_snapshot=None,
+                logits=mx.ones((1, 4), dtype=mx.float16),
+                hidden=None,
+                gdn_boundaries=(),
+                has_recurrent=False,
+                pinned_boundary_positions=set(),
+                rotatable_pinned_positions=set(),
+                pinned_preamble=False,
+                boundary_aux_state={},
+                nbytes=kv.nbytes,
+                held_nbytes=kv.nbytes,
+                created_at_s=float(idx + 1),
+            )
+            assert cold.spill_entry(entry, capabilities=["ar_insert"]) is True
+
+        # Place one protected orphan candidate so settle() enters its refresh path.
+        orphan_blob = cold.base_dir / "blobs" / "ee" / ("ee" + "1" * 62 + ".bin")
+        orphan_blob.parent.mkdir(parents=True, exist_ok=True)
+        orphan_blob.write_bytes(b"protected-inflight")
+        protected_digest = "ee" + "1" * 62
+
+        store_lock = threading.Lock()
+        gen = [1]
+        yield_calls = 0
+        payload_reads_under_lock = 0
+        payload_reads_total = 0
+        refresh_entered = threading.Event()
+        owner_claimed = threading.Event()
+        orig_entry_blobs = rec_mod.entry_blob_hashes
+
+        def _spy_entry_blobs(entry_dir: Path) -> set[str]:
+            nonlocal payload_reads_under_lock, payload_reads_total
+            payload_reads_total += 1
+            if store_lock.locked():
+                payload_reads_under_lock += 1
+            if payload_reads_total == 1:
+                refresh_entered.set()
+                # Hold briefly so overlapping owner thread acquires store_lock mid-refresh.
+                owner_claimed.wait(timeout=2.0)
+            return orig_entry_blobs(entry_dir)
+
+        def _on_yield() -> None:
+            nonlocal yield_calls
+            yield_calls += 1
+
+        monkeypatch.setattr(rec_mod, "entry_blob_hashes", _spy_entry_blobs)
+
+        walk = rec_mod._Walk(
+            base_dir=cold.base_dir,
+            dry_run=False,
+            lock=store_lock,
+            protected=lambda: (set(), {protected_digest}),
+            manifest_generation=lambda: gen[0],
+            on_yield=_on_yield,
+            should_stop=None,
+            yield_every=10000,
+            now=time.time(),
+        )
+        walk.generation_seen = 0  # Force a generation-changed refresh inside settle()!
+        cand = rec_mod._Candidate(
+            path=orphan_blob,
+            kind="blob",
+            key=protected_digest,
+            file_bytes=18,
+            disk_bytes=18,
+            file_count=1,
+            dir_count=0,
+        )
+
+        owner_wait_s: list[float] = []
+
+        def _owner_claim() -> None:
+            assert refresh_entered.wait(timeout=3.0)
+            t0 = time.perf_counter()
+            with store_lock:
+                owner_wait_s.append(time.perf_counter() - t0)
+                # Simulate a concurrent commit bumping generation mid-refresh!
+                gen[0] = 2
+            owner_claimed.set()
+
+        owner_thread = threading.Thread(target=_owner_claim, daemon=True)
+        owner_thread.start()
+        walk.settle([cand], stop_at=cold.base_dir / "blobs")
+        owner_thread.join(timeout=5.0)
+        assert not owner_thread.is_alive()
+
+        # Owner claim acquired store_lock immediately while refresh ran OFF-lock!
+        assert owner_wait_s and owner_wait_s[0] < 0.2
+        assert payload_reads_under_lock == 0
+        # Initial refresh (12) + post-mid-refresh-bump re-refresh (12) = 24 off-lock reads!
+        assert payload_reads_total == 24
+        assert yield_calls >= 24
+        assert walk.generation_seen == 2
+        assert orphan_blob.exists()  # Protected candidate never deleted!
+        assert walk.report.protected_skipped == 1
+    finally:
+        cold.close()
