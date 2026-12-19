@@ -74,8 +74,15 @@ def _detect_total_system_memory_bytes() -> int | None:
         return None
 
 
-PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES = 32 * 1024**3
-_PLE_PIN_META_ENV = "MTPLX_PLE_PIN_META"
+from .ple_row_gather import (
+    PIN_META_ENV as _PLE_PIN_META_ENV,
+    PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES,
+    PlePinDecision,
+    active_ple_pin_decision,
+    resolve_ple_pin_policy,
+    set_active_ple_pin_decision,
+)
+
 PLE_NOCACHE_AUTO_ON_RAM_BYTES = 36 * 1024**3
 _PLE_NOCACHE_ENV = "MTPLX_PLE_NOCACHE"
 
@@ -83,25 +90,33 @@ _PLE_NOCACHE_ENV = "MTPLX_PLE_NOCACHE"
 def pin_metadata_enabled(total_memory_bytes: int | None = None) -> bool:
     """Return whether PLE/n-gram scale and bias RAM pinning is enabled.
 
-    Explicit ``MTPLX_PLE_PIN_META`` overrides always win. When unset, auto-OFF
-    on Macs with <= 32 GiB physical RAM so small Macs avoid excess wired memory.
+    Unified onto :func:`mtplx.ple_row_gather.resolve_ple_pin_policy`. Explicit
+    ``MTPLX_PLE_PIN_META`` overrides always win. When unset and an active
+    pre-load :class:`PlePinDecision` is published (with ``total_memory_bytes``
+    not explicitly overridden), returns that decision; otherwise auto-OFF on
+    Macs with ``<= 32 GiB`` physical RAM.
     """
 
     raw = os.environ.get(_PLE_PIN_META_ENV)
     if raw is not None and raw.strip() != "":
-        norm = raw.strip().lower()
-        if norm in {"1", "true", "yes", "on"}:
-            return True
-        if norm in {"0", "false", "no", "off"}:
-            return False
-    total = (
-        _detect_total_system_memory_bytes()
-        if total_memory_bytes is None
-        else int(total_memory_bytes)
-    )
-    if total is not None and total <= PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES:
-        return False
-    return True
+        return resolve_ple_pin_policy(
+            total_ram_bytes=total_memory_bytes,
+            model_weights_bytes=0,
+            ngram_path=None,
+            explicit_env=raw,
+        ).pin_metadata
+    if total_memory_bytes is None:
+        active = active_ple_pin_decision()
+        if active is not None:
+            return bool(active.pin_metadata)
+        total = _detect_total_system_memory_bytes()
+    else:
+        total = int(total_memory_bytes)
+    return resolve_ple_pin_policy(
+        total_ram_bytes=total,
+        model_weights_bytes=0,
+        ngram_path=None,
+    ).pin_metadata
 
 
 def _apply_small_mac_ple_pin_default(total_memory_bytes: int | None = None) -> bool:
@@ -110,10 +125,71 @@ def _apply_small_mac_ple_pin_default(total_memory_bytes: int | None = None) -> b
     raw = os.environ.get(_PLE_PIN_META_ENV)
     if raw is not None and raw.strip() != "":
         return pin_metadata_enabled(total_memory_bytes)
-    enabled = pin_metadata_enabled(total_memory_bytes)
+    total = (
+        _detect_total_system_memory_bytes()
+        if total_memory_bytes is None
+        else int(total_memory_bytes)
+    )
+    enabled = resolve_ple_pin_policy(
+        total_ram_bytes=total,
+        model_weights_bytes=0,
+        ngram_path=None,
+    ).pin_metadata
     if not enabled:
         os.environ[_PLE_PIN_META_ENV] = "0"
     return enabled
+
+
+def _model_weights_bytes_on_disk(model_path: Path) -> int:
+    if not model_path.is_dir():
+        return 0
+    total = 0
+    for sf in model_path.glob("*.safetensors"):
+        if sf.name.startswith("ngram-table"):
+            continue
+        try:
+            total += int(sf.stat().st_size)
+        except OSError:
+            continue
+    return total
+
+
+def _apply_preload_ple_pin_policy(
+    model_path: Path | str,
+    *,
+    total_memory_bytes: int | None = None,
+    allow_scoped_auto_unpin: bool = False,
+    preserve_matching_active: bool = True,
+) -> PlePinDecision:
+    """Resolve and publish the pre-load PLE pin/layout/prewarm policy."""
+
+    path = Path(model_path).expanduser()
+    total = (
+        _detect_total_system_memory_bytes()
+        if total_memory_bytes is None
+        else int(total_memory_bytes)
+    )
+    weights_bytes = _model_weights_bytes_on_disk(path)
+    from .ngram_row_layout import find_model_ngram_source
+
+    has_ngram = path.exists() and find_model_ngram_source(path)["kind"] != "missing"
+    decision = resolve_ple_pin_policy(
+        total_ram_bytes=total,
+        model_weights_bytes=weights_bytes,
+        ngram_path=path if has_ngram else None,
+        allow_scoped_auto_unpin=allow_scoped_auto_unpin,
+    )
+    if preserve_matching_active:
+        existing = active_ple_pin_decision()
+        raw_env = os.environ.get(_PLE_PIN_META_ENV)
+        if (
+            existing is not None
+            and existing.source_identity
+            and existing.source_identity == decision.source_identity
+            and (raw_env is None or raw_env.strip() == "")
+        ):
+            return existing
+    return set_active_ple_pin_decision(decision)
 
 
 def ple_nocache_enabled(total_memory_bytes: int | None = None) -> bool:
@@ -1013,6 +1089,7 @@ def load(
     """
     path = Path(model_path)
     _apply_small_mac_ple_pin_default()
+    _apply_preload_ple_pin_policy(path)
     _apply_small_mac_ple_nocache_default()
     # The native executor (mtplx/engine) learns each Metal kernel at the
     # moment MLX compiles it, so its module has to be in the process before

@@ -52,6 +52,7 @@ import math
 import os
 import sys
 import threading
+import time
 from typing import Any, Optional, Sequence
 import weakref
 
@@ -67,6 +68,7 @@ __all__ = [
     "FlatPLEHotCache",
     "MAX_METAL_GRID_TGS",
     "PLE_PREFILL_MIN_ROWS",
+    "PleFastDecodeTelemetry",
     "compiled_ple_prefill_gvn",
     "compiled_ple_prefill_tail",
     "cpu_dequantize_ple_rows_np",
@@ -82,7 +84,9 @@ __all__ = [
     "ple_dispatch_geometry",
     "ple_fast_decode_batched_eligible",
     "ple_fast_decode_eligible",
+    "ple_fast_decode_telemetry",
     "ple_prefill_2closure",
+    "reset_ple_fast_decode_telemetry",
     "reverse_chunk_ranges",
 ]
 
@@ -118,6 +122,255 @@ _SEGMENTED_VIEW_CACHE: "weakref.WeakKeyDictionary[Any, dict[str, tuple[np.ndarra
     weakref.WeakKeyDictionary()
 )
 _CTX_RING_LOCK = threading.RLock()
+
+_perf_counter_ns = time.perf_counter_ns
+
+_NATIVE_COUNTER_KEYS = (
+    "coalesced_pread_calls",
+    "weight_pread_calls",
+    "meta_pread_calls",
+    "cold_pread_rows",
+    "meta_cold_pread_rows",
+    "warm_mmap_rows",
+    "hot_cache_hits",
+    "hot_cache_misses",
+    "total_gather_us",
+)
+
+
+def _safe_sidecar_ref(obj: Any):
+    if obj is None:
+        return None
+    try:
+        return weakref.ref(obj)
+    except TypeError:
+        return lambda _o=obj: _o
+
+
+def _read_native_ssd_counters(sidecar: Any) -> tuple[dict[str, Any] | None, str, bool | None, int]:
+    layout = str(getattr(sidecar, "row_layout", "unknown") or "unknown")
+    native_ssd = getattr(sidecar, "_native_ssd", None)
+    if native_ssd is not None and not getattr(native_ssd, "closed", False):
+        stats_fn = getattr(native_ssd, "stats", None)
+        if callable(stats_fn):
+            try:
+                st = stats_fn()
+            except Exception:
+                st = None
+            if isinstance(st, dict):
+                pin = st.get("pin_metadata")
+                if pin is None and hasattr(native_ssd, "pin_metadata"):
+                    pin = bool(getattr(native_ssd, "pin_metadata"))
+                pinned_b = int(
+                    st.get("pinned_meta_bytes", getattr(native_ssd, "pinned_meta_bytes", 0)) or 0
+                )
+                return st, layout, (None if pin is None else bool(pin)), pinned_b
+    pin_fallback = None
+    if native_ssd is not None and hasattr(native_ssd, "pin_metadata"):
+        pin_fallback = bool(getattr(native_ssd, "pin_metadata"))
+    pinned_fallback = (
+        int(getattr(native_ssd, "pinned_meta_bytes", 0) or 0)
+        if native_ssd is not None
+        else 0
+    )
+    return None, layout, pin_fallback, pinned_fallback
+
+
+class PleFastDecodeTelemetry:
+    """Zero-allocation hot-path telemetry for ``fast_sidecar_gather_rows``.
+
+    Hot calls perform only integer increments and ``perf_counter_ns`` timing.
+    Hardware SSD/cache counters are read lazily from ``native_ssd.stats()`` on
+    :meth:`snapshot` so Stage G3 reports exact IO numbers with zero hot-loop
+    dict allocations or C++ boundary crossings.
+    """
+
+    __slots__ = (
+        "calls",
+        "direct_native_mlx_calls",
+        "fallback_gather_calls",
+        "total_rows",
+        "total_wait_ns",
+        "layout",
+        "pin_metadata",
+        "pinned_meta_bytes",
+        "_sidecar_id",
+        "_sidecar_ref",
+        "_native_baseline",
+        "_py_baseline",
+    )
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.direct_native_mlx_calls = 0
+        self.fallback_gather_calls = 0
+        self.total_rows = 0
+        self.total_wait_ns = 0
+        self.layout = "unknown"
+        self.pin_metadata: bool | None = None
+        self.pinned_meta_bytes = 0
+        self._sidecar_id = 0
+        self._sidecar_ref = None
+        self._native_baseline: dict[str, float | int] = {}
+        self._py_baseline: dict[str, int] = {}
+
+    def record(
+        self,
+        sidecar: Any,
+        num_rows: int,
+        wait_ns: int,
+        *,
+        direct_native_mlx: bool,
+    ) -> None:
+        self.calls += 1
+        if direct_native_mlx:
+            self.direct_native_mlx_calls += 1
+        else:
+            self.fallback_gather_calls += 1
+        self.total_rows += int(num_rows)
+        self.total_wait_ns += max(0, int(wait_ns))
+        sid = id(sidecar)
+        if sid != self._sidecar_id:
+            self._sidecar_id = sid
+            self._sidecar_ref = _safe_sidecar_ref(sidecar)
+            self.layout = str(getattr(sidecar, "row_layout", "unknown") or "unknown")
+            native_ssd = getattr(sidecar, "_native_ssd", None)
+            if native_ssd is not None and not getattr(native_ssd, "closed", False):
+                if hasattr(native_ssd, "pin_metadata"):
+                    self.pin_metadata = bool(getattr(native_ssd, "pin_metadata"))
+                self.pinned_meta_bytes = int(getattr(native_ssd, "pinned_meta_bytes", 0) or 0)
+            else:
+                self.pin_metadata = None
+                self.pinned_meta_bytes = 0
+            self._native_baseline = {}
+            self._py_baseline = {}
+
+    def reset(self, sidecar: Any = None) -> None:
+        self.calls = 0
+        self.direct_native_mlx_calls = 0
+        self.fallback_gather_calls = 0
+        self.total_rows = 0
+        self.total_wait_ns = 0
+        target = sidecar if sidecar is not None else (
+            self._sidecar_ref() if self._sidecar_ref is not None else None
+        )
+        if target is None:
+            self.layout = "unknown"
+            self.pin_metadata = None
+            self.pinned_meta_bytes = 0
+            self._sidecar_id = 0
+            self._sidecar_ref = None
+            self._native_baseline = {}
+            self._py_baseline = {}
+            return
+        self._sidecar_id = id(target)
+        self._sidecar_ref = _safe_sidecar_ref(target)
+        st, layout, pin, pinned_b = _read_native_ssd_counters(target)
+        self.layout = layout
+        self.pin_metadata = pin
+        self.pinned_meta_bytes = pinned_b
+        self._native_baseline = (
+            {k: st.get(k, 0) for k in _NATIVE_COUNTER_KEYS} if st is not None else {}
+        )
+        self._py_baseline = {
+            "pread_gathers": int(getattr(target, "pread_gathers", 0) or 0),
+            "hot_hits": int(getattr(target, "hot_hits", 0) or 0),
+            "hot_misses": int(getattr(target, "hot_misses", 0) or 0),
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        sidecar = self._sidecar_ref() if self._sidecar_ref is not None else None
+        layout = self.layout
+        pin_meta = self.pin_metadata
+        pinned_b = self.pinned_meta_bytes
+        ssd_reads = 0
+        weight_preads = 0
+        meta_preads = 0
+        cold_misses = 0
+        meta_cold_misses = 0
+        warm_mmap_rows = 0
+        hot_hits = 0
+        hot_misses = 0
+        native_gather_us = 0.0
+        native_active = False
+
+        if sidecar is not None:
+            st, live_layout, live_pin, live_pinned = _read_native_ssd_counters(sidecar)
+            layout = live_layout
+            if live_pin is not None:
+                pin_meta = live_pin
+            pinned_b = live_pinned
+            if st is not None:
+                native_active = True
+                base = self._native_baseline
+
+                def _di(k: str) -> int:
+                    cur = int(st.get(k, 0) or 0)
+                    b = int(base.get(k, 0) or 0)
+                    return max(0, cur - b) if cur >= b else cur
+
+                def _df(k: str) -> float:
+                    cur = float(st.get(k, 0.0) or 0.0)
+                    b = float(base.get(k, 0.0) or 0.0)
+                    return max(0.0, cur - b) if cur >= b else cur
+
+                ssd_reads = _di("coalesced_pread_calls")
+                weight_preads = _di("weight_pread_calls")
+                meta_preads = _di("meta_pread_calls")
+                cold_misses = _di("cold_pread_rows")
+                meta_cold_misses = _di("meta_cold_pread_rows")
+                warm_mmap_rows = _di("warm_mmap_rows")
+                hot_hits = _di("hot_cache_hits")
+                hot_misses = _di("hot_cache_misses")
+                native_gather_us = _df("total_gather_us")
+            else:
+                pbase = self._py_baseline
+                ssd_reads = max(
+                    0, int(getattr(sidecar, "pread_gathers", 0) or 0) - int(pbase.get("pread_gathers", 0))
+                )
+                hot_hits = max(
+                    0, int(getattr(sidecar, "hot_hits", 0) or 0) - int(pbase.get("hot_hits", 0))
+                )
+                hot_misses = max(
+                    0, int(getattr(sidecar, "hot_misses", 0) or 0) - int(pbase.get("hot_misses", 0))
+                )
+
+        total_wait_us = self.total_wait_ns * 1e-3
+        avg_wait_us = (total_wait_us / self.calls) if self.calls > 0 else 0.0
+        return {
+            "calls": int(self.calls),
+            "direct_native_mlx_calls": int(self.direct_native_mlx_calls),
+            "fallback_gather_calls": int(self.fallback_gather_calls),
+            "total_rows": int(self.total_rows),
+            "layout": layout,
+            "pin_metadata": pin_meta,
+            "pinned_meta_bytes": int(pinned_b),
+            "native_ssd_active": native_active,
+            "ssd_reads": int(ssd_reads),
+            "weight_pread_calls": int(weight_preads),
+            "meta_pread_calls": int(meta_preads),
+            "cold_misses": int(cold_misses),
+            "meta_cold_misses": int(meta_cold_misses),
+            "warm_mmap_rows": int(warm_mmap_rows),
+            "hot_cache_hits": int(hot_hits),
+            "hot_cache_misses": int(hot_misses),
+            "native_gather_us": float(native_gather_us),
+            "total_wait_us": float(total_wait_us),
+            "avg_wait_us": float(avg_wait_us),
+        }
+
+
+_PLE_FAST_DECODE_TELEMETRY = PleFastDecodeTelemetry()
+
+
+def ple_fast_decode_telemetry() -> dict[str, Any]:
+    """Return lightweight PLE fast-decode IO/wait telemetry snapshot."""
+    return _PLE_FAST_DECODE_TELEMETRY.snapshot()
+
+
+def reset_ple_fast_decode_telemetry(sidecar: Any = None) -> None:
+    """Reset PLE fast-decode telemetry counters (and re-baseline ``sidecar``)."""
+    _PLE_FAST_DECODE_TELEMETRY.reset(sidecar=sidecar)
 
 _U64_MASK = (1 << 64) - 1
 _I64_SIGN = 1 << 63
@@ -1233,6 +1486,7 @@ def fast_sidecar_gather_rows(
         ``"metal"`` when Metal GPU is available for larger batches.
     """
 
+    t0_ns = _perf_counter_ns()
     flat_arr = np.asarray(flat, dtype=np.int64).reshape(-1)
     bits = int(sidecar.bits)
     do_verify = bool(verify_revision or getattr(sidecar, "_verify_revision_on_gather", False))
@@ -1283,6 +1537,12 @@ def fast_sidecar_gather_rows(
                             sidecar.native_gathers += 1
                         except Exception:
                             pass
+                    _PLE_FAST_DECODE_TELEMETRY.record(
+                        sidecar,
+                        int(flat_arr.size),
+                        _perf_counter_ns() - t0_ns,
+                        direct_native_mlx=True,
+                    )
                     return arr if out_shape is None else arr.reshape(out_shape)
     names = ("weight",) if bits == 0 else ("weight", "scales", "biases")
     mats = fast_gather_sidecar_rows_np(
@@ -1309,7 +1569,14 @@ def fast_sidecar_gather_rows(
             dtype_tag=src_tag,
             out_dtype=tgt_dt,
         )
-        return mx.array(out_u16.reshape(shape)).view(res_dt)
+        out_arr = mx.array(out_u16.reshape(shape)).view(res_dt)
+        _PLE_FAST_DECODE_TELEMETRY.record(
+            sidecar,
+            int(flat_arr.size),
+            _perf_counter_ns() - t0_ns,
+            direct_native_mlx=False,
+        )
+        return out_arr
 
     head_dim = (int(mats["weight"].shape[1]) * 32) // bits
     shape = (int(flat_arr.size), head_dim) if out_shape is None else out_shape
@@ -1336,7 +1603,7 @@ def fast_sidecar_gather_rows(
         raise ValueError(f"Unknown dequant_backend={dequant_backend!r}; expected 'auto', 'cpu', or 'metal'")
 
     if use_metal:
-        return metal_dequantize_ple_rows(
+        out_arr = metal_dequantize_ple_rows(
             mx.array(mats["weight"]),
             mx.array(mats["scales"]),
             mx.array(mats["biases"]),
@@ -1346,6 +1613,13 @@ def fast_sidecar_gather_rows(
             src_dtype=src_dt,
             out_dtype=tgt_dt,
         )
+        _PLE_FAST_DECODE_TELEMETRY.record(
+            sidecar,
+            int(flat_arr.size),
+            _perf_counter_ns() - t0_ns,
+            direct_native_mlx=False,
+        )
+        return out_arr
 
     out_u16, res_dt = cpu_dequantize_ple_rows_np(
         mats["weight"],
@@ -1356,7 +1630,14 @@ def fast_sidecar_gather_rows(
         dtype_tag=src_tag,
         out_dtype=tgt_dt,
     )
-    return mx.array(out_u16.reshape(shape)).view(res_dt)
+    out_arr = mx.array(out_u16.reshape(shape)).view(res_dt)
+    _PLE_FAST_DECODE_TELEMETRY.record(
+        sidecar,
+        int(flat_arr.size),
+        _perf_counter_ns() - t0_ns,
+        direct_native_mlx=False,
+    )
+    return out_arr
 
 
 def _embedding_host_consts(
