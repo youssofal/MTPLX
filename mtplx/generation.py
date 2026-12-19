@@ -8128,14 +8128,16 @@ def _validate_exact_restored_candidate(
     inside_image: Callable[[Sequence[int], int], bool] | None = None,
     require_ssd_exact: bool = False,
     excluded_ssd_lengths: set[int] | frozenset[int] | None = None,
+    excluded_ssd_entry_ids: set[str] | frozenset[str] | None = None,
 ) -> bool:
     """Validate an exact restored candidate (SSD or RAM) before accepting it.
 
     Enforces:
     - prefix length bounds and exact content-keyed token match;
     - exclusion of any previously rejected SSD candidate on fallback;
-    - consistent physical attention offsets ``>= cand_len`` (exact ``== cand_len``
-      for full SSD restores, rejecting short/partial payloads);
+    - consistent exact logical attention offsets ``== cand_len`` across BOTH
+      RAM and SSD full restores (keeping spare allocation capacity independent
+      of the logical cursor);
     - ALL required recurrent layers populated (never ``any()``);
     - identity/profile parity on SSD restores, committed MTP history parity,
       image-boundary safety, and equal-length logits/block-draft ring coverage.
@@ -8152,9 +8154,18 @@ def _validate_exact_restored_candidate(
     is_ssd = _restore_is_ssd_source(cand)
     if is_ssd and excluded_ssd_lengths and cand_len in excluded_ssd_lengths:
         return False
+    if is_ssd and excluded_ssd_entry_ids:
+        _cand_cold_id = (
+            getattr(entry, "_cold_entry_id", None) or getattr(entry, "entry_id", None)
+        )
+        if _cand_cold_id is not None and str(_cand_cold_id) in excluded_ssd_entry_ids:
+            return False
+    _strict_identity_bank = require_ssd_exact or isinstance(
+        session_bank, _SessionBankClass
+    )
     entry_tokens = getattr(entry, "token_ids", None)
     if entry_tokens is None:
-        if require_ssd_exact or is_ssd:
+        if require_ssd_exact or (is_ssd and _strict_identity_bank):
             return False
     else:
         et_tuple = (
@@ -8170,22 +8181,25 @@ def _validate_exact_restored_candidate(
         if inside_image(bank_match_ids, cand_len):
             return False
     snap_prefix_len = getattr(entry, "cache_snapshot_prefix_len", None)
-    if snap_prefix_len is not None:
-        if (require_ssd_exact or is_ssd) and int(snap_prefix_len) != cand_len:
-            return False
-        if int(snap_prefix_len) < cand_len:
-            return False
+    if snap_prefix_len is not None and int(snap_prefix_len) != cand_len:
+        return False
     offsets_ok, phys_offset = _physical_attention_cache_offset(cand.cache)
     if not offsets_ok:
         return False
-    if phys_offset is not None:
-        if (require_ssd_exact or is_ssd) and int(phys_offset) != cand_len:
-            return False
-        if int(phys_offset) < cand_len:
-            return False
+    if phys_offset is not None and int(phys_offset) != cand_len:
+        return False
     if _recurrent_entries_uninitialized(cand.cache):
         return False
-    if (require_ssd_exact or is_ssd) and not _entry_matches_restore_lookup(
+    if (
+        require_ssd_exact
+        or (
+            is_ssd
+            and (
+                _strict_identity_bank
+                or getattr(entry, "model_path", None) is not None
+            )
+        )
+    ) and not _entry_matches_restore_lookup(
         entry,
         rt,
         hidden_variant=hidden_variant,
@@ -8256,6 +8270,9 @@ def restore_exact_cold_prefix(
     vision_splice: Any | None = None,
     inside_image: Callable[[Sequence[int], int], bool] | None = None,
     rejected_lengths_out: set[int] | None = None,
+    rejected_entry_ids_out: set[str] | None = None,
+    excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+    excluded_entry_ids: set[str] | frozenset[str] | None = None,
 ) -> Any | None:
     """Restore a winning complete SSD prefix via validated FULL decode (never partial).
 
@@ -8296,6 +8313,13 @@ def restore_exact_cold_prefix(
             ckwargs["require_block_draft_ring"] = True
         if strict_min_len > 0 and _accepts_keyword(public_cold, "min_prefix_len"):
             ckwargs["min_prefix_len"] = strict_min_len
+        if excluded_exact_prefix_lens:
+            if _accepts_keyword(public_cold, "excluded_exact_prefix_lens"):
+                ckwargs["excluded_exact_prefix_lens"] = frozenset(excluded_exact_prefix_lens)
+            elif _accepts_keyword(public_cold, "exclude_cold_prefix_lens"):
+                ckwargs["exclude_cold_prefix_lens"] = frozenset(excluded_exact_prefix_lens)
+        if excluded_entry_ids and _accepts_keyword(public_cold, "excluded_entry_ids"):
+            ckwargs["excluded_entry_ids"] = frozenset(excluded_entry_ids)
         try:
             cand = public_cold(rt, bank_match_ids, **ckwargs)
         except Exception:
@@ -8374,6 +8398,16 @@ def restore_exact_cold_prefix(
                 session_bank._restore_cold, "min_prefix_len"
             ):
                 cold_kwargs["min_prefix_len"] = strict_min_len
+            if excluded_exact_prefix_lens and _accepts_keyword(
+                session_bank._restore_cold, "excluded_exact_prefix_lens"
+            ):
+                cold_kwargs["excluded_exact_prefix_lens"] = frozenset(
+                    excluded_exact_prefix_lens
+                )
+            if excluded_entry_ids and _accepts_keyword(
+                session_bank._restore_cold, "excluded_entry_ids"
+            ):
+                cold_kwargs["excluded_entry_ids"] = frozenset(excluded_entry_ids)
             cand = session_bank._restore_cold(rt, bank_match_ids, **cold_kwargs)
         except Exception:
             cand = None
@@ -8396,11 +8430,22 @@ def restore_exact_cold_prefix(
         vision_splice=vision_splice,
         inside_image=inside_image,
         require_ssd_exact=True,
+        excluded_ssd_lengths=excluded_exact_prefix_lens,
+        excluded_ssd_entry_ids=excluded_entry_ids,
     ):
-        if cand is not None and rejected_lengths_out is not None:
-            _rej_len = int(getattr(getattr(cand, "entry", None), "prefix_len", 0) or 0)
-            if _rej_len > 0:
-                rejected_lengths_out.add(_rej_len)
+        if cand is not None:
+            _rej_entry = getattr(cand, "entry", None)
+            if rejected_lengths_out is not None:
+                _rej_len = int(getattr(_rej_entry, "prefix_len", 0) or 0)
+                if _rej_len > 0:
+                    rejected_lengths_out.add(_rej_len)
+            if rejected_entry_ids_out is not None and _rej_entry is not None:
+                _rej_id = (
+                    getattr(_rej_entry, "_cold_entry_id", None)
+                    or getattr(_rej_entry, "entry_id", None)
+                )
+                if _rej_id:
+                    rejected_entry_ids_out.add(str(_rej_id))
         return None
     return cand
 
@@ -9768,6 +9813,8 @@ def _restore_near_prefix_prompt_state(
     session_id: str | None = None,
     reread: Callable[[int, str], dict[str, Any]] | None = None,
     require_mtp_history: bool | None = None,
+    rejected_ssd_lengths: set[int] | frozenset[int] | None = None,
+    rejected_ssd_entry_ids: set[str] | frozenset[str] | None = None,
 ) -> PromptState | None:
     """min_restore_tokens: the floor a candidate must beat, what the exact
     lane would restore. floor_on_ssd: that floor is a spilled entry's length,
@@ -9830,6 +9877,13 @@ def _restore_near_prefix_prompt_state(
     _prefix_restore_supports_restore_mtp = callable(
         _prefix_restore_fn
     ) and _accepts_keyword(_prefix_restore_fn, "restore_mtp")
+    _prefix_restore_supports_commit_hit = (
+        callable(_prefix_restore_fn)
+        and _accepts_keyword(_prefix_restore_fn, "commit_hit")
+        and callable(getattr(session_bank, "mark_prefix_hit", None))
+    )
+    _rejected_ssd_lens: set[int] = set(rejected_ssd_lengths or ())
+    _rejected_ssd_ids: set[str] = {str(x) for x in (rejected_ssd_entry_ids or ()) if x}
     # Pass the serve floor so the bank's resident-duplicate shadow gate can
     # mirror THIS caller's eligibility exactly (explicit capability
     # attribute; duck-typed banks get the legacy call shape).
@@ -9838,6 +9892,18 @@ def _restore_near_prefix_prompt_state(
         _candidates_kwargs["min_restore_tokens"] = int(min_restore_tokens)
     if require_mtp_history is not None and _accepts_keyword(candidates, "require_mtp_history"):
         _candidates_kwargs["require_mtp_history"] = bool(require_mtp_history)
+    if _rejected_ssd_lens:
+        if _accepts_keyword(candidates, "excluded_exact_prefix_lens"):
+            _candidates_kwargs["excluded_exact_prefix_lens"] = frozenset(_rejected_ssd_lens)
+        elif _accepts_keyword(candidates, "exclude_cold_prefix_lens"):
+            _candidates_kwargs["exclude_cold_prefix_lens"] = frozenset(_rejected_ssd_lens)
+    if _rejected_ssd_ids:
+        if _accepts_keyword(candidates, "excluded_entry_ids"):
+            _candidates_kwargs["excluded_entry_ids"] = frozenset(_rejected_ssd_ids)
+        elif _accepts_keyword(candidates, "excluded_exact_entry_ids"):
+            _candidates_kwargs["excluded_exact_entry_ids"] = frozenset(_rejected_ssd_ids)
+        elif _accepts_keyword(candidates, "excluded_cold_entry_ids"):
+            _candidates_kwargs["excluded_cold_entry_ids"] = frozenset(_rejected_ssd_ids)
     # Taken off the list as each one is tried, so a refused candidate is not
     # held while a later one's suffix prefill runs: the cold tier decodes its
     # best row into a candidate before this lane can refuse it (5.4 GB on
@@ -9902,10 +9968,45 @@ def _restore_near_prefix_prompt_state(
                 first_reject = reason
             _near_debug(reason)
 
+        entry_len = int(getattr(entry, "prefix_len", 0) or 0)
+        _entry_cold_id = (
+            getattr(entry, "_cold_entry_id", None) or getattr(entry, "entry_id", None)
+        )
+        _entry_rejected_ssd = ssd_cache_hit and (
+            entry_len in _rejected_ssd_lens
+            or (_entry_cold_id is not None and str(_entry_cold_id) in _rejected_ssd_ids)
+        )
+        _is_complete_ssd_full = False
+        if ssd_cache_hit and matched == entry_len and matched < len(prompt_ids):
+            if _entry_rejected_ssd:
+                if getattr(entry, "has_recurrent", False):
+                    # Complete SSD end state was already rejected: allow ONLY a
+                    # verified shorter interior recurrent checkpoint strictly
+                    # below entry_len.
+                    matched = entry_len - 1
+                    if image_keyed:
+                        matched = image_safe_restore_len(
+                            match_ids,
+                            matched,
+                            reforwards_last_token=False,
+                        )
+                else:
+                    _near_reject("rejected_ssd_exact_prefix")
+                    continue
+            elif (
+                getattr(entry, "cache_snapshot_prefix_len", None) is None
+                and getattr(entry, "cache_snapshot", None) is not None
+                and callable(_prefix_restore_fn)
+            ):
+                # Alternate eligible complete SSD entry already decoded by the
+                # bank: install via prefix restore with strict offset/recurrent
+                # checks and deferred hit commit.
+                _is_complete_ssd_full = True
+
         if matched <= floor:
             _near_reject("matched_below_min_restore")
             continue
-        if matched < 2 or matched >= int(getattr(entry, "prefix_len", 0) or 0):
+        if matched < 2 or (matched >= entry_len and not _is_complete_ssd_full):
             _near_reject("matched_out_of_range")
             continue
         if not _entry_matches_restore_lookup(
@@ -9937,7 +10038,7 @@ def _restore_near_prefix_prompt_state(
         if committed_history_required and not has_committed_history:
             _near_reject("missing_committed_mtp_history")
             continue
-        if getattr(entry, "has_recurrent", False):
+        if getattr(entry, "has_recurrent", False) and not _is_complete_ssd_full:
             # Every partial restore of a recurrent entry lands at the newest
             # recurrent boundary at/below `matched`, not at `matched` itself
             # (the GDN state cannot be trimmed; tiny gaps included since
@@ -9986,6 +10087,8 @@ def _restore_near_prefix_prompt_state(
                     restore_kwargs["session_id"] = session_id
                 if require_mtp_history is False and _prefix_restore_supports_restore_mtp:
                     restore_kwargs["restore_mtp"] = False
+                if _prefix_restore_supports_commit_hit:
+                    restore_kwargs["commit_hit"] = False
                 restore_started = time.perf_counter()
                 prefix_restore = restore_entry_prefix_cache(
                     rt,
@@ -10097,6 +10200,30 @@ def _restore_near_prefix_prompt_state(
         )
         served = False
         try:
+            _near_offs_ok, _near_phys_off = _physical_attention_cache_offset(cache)
+            if not _near_offs_ok:
+                _near_reject("inconsistent_physical_offset")
+                continue
+            if _near_phys_off is not None and (
+                boundary_restore
+                or _is_complete_ssd_full
+                or ("cache_offset" in bank_served and bank_served["cache_offset"] is not None)
+            ):
+                _expected_near_off = (
+                    int(bank_served["cache_offset"])
+                    if ("cache_offset" in bank_served and bank_served["cache_offset"] is not None)
+                    else int(restore_point)
+                )
+                if int(_near_phys_off) != _expected_near_off:
+                    _near_reject("physical_offset_mismatch")
+                    continue
+            if _recurrent_entries_uninitialized(cache):
+                if use_bank_boundary and callable(
+                    getattr(rt, "note_session_restore_decline", None)
+                ):
+                    rt.note_session_restore_decline("uninitialized_recurrent_state")
+                _near_reject("uninitialized_recurrent_state")
+                continue
             if committed_history_required and mtp_history_cache is None:
                 continue
             if (
@@ -10112,6 +10239,25 @@ def _restore_near_prefix_prompt_state(
                     rt.note_session_restore_decline("missing_boundary_hidden")
                     _near_reject("missing_boundary_hidden")
                 continue
+            suffix = list(prompt_ids[restore_point:])
+            boundary_seed_logits = None
+            if boundary_restore and not suffix:
+                boundary_logits = getattr(entry, "boundary_logits", None)
+                if (
+                    boundary_logits is None
+                    or not isinstance(boundary_logits, (tuple, list))
+                    or len(boundary_logits) < 2
+                    or boundary_logits[1] is None
+                    or int(boundary_logits[0]) != restore_point
+                ):
+                    # A boundary restore has no seed logits; decode cannot start from
+                    # an empty suffix. (Only reachable when a boundary coincides with
+                    # a fully-contained prompt — fall through to other candidates.)
+                    if use_bank_boundary:
+                        rt.note_session_restore_decline("missing_boundary_logits")
+                        _near_reject("missing_boundary_logits")
+                    continue
+                boundary_seed_logits = boundary_logits[1][:, None]
             ssd_restore_s = float(getattr(entry, "ssd_restore_s", 0.0) or 0.0)
             ssd_cached_tokens = restore_point if ssd_cache_hit else 0
             total_cache_restore_time_s = (
@@ -10119,6 +10265,12 @@ def _restore_near_prefix_prompt_state(
             )
 
             _check_postcommit_abort(abort_check)
+            if (
+                callable(restore_entry_prefix_cache)
+                and _prefix_restore_supports_commit_hit
+                and ssd_cache_hit
+            ):
+                session_bank.mark_prefix_hit(entry, source="ssd")
             # Before any forward writes into it (the seed forward below
             # included), so no forward grows every layer at once.
             _resize_restored_qsa_buffers(cache, rt)
@@ -10127,7 +10279,7 @@ def _restore_near_prefix_prompt_state(
                 # at restore_point; token restore_point-1 must NOT be re-run (the
                 # recurrent state already consumed it). The suffix prefill below
                 # regenerates logits; MTP history resumes from boundary_hidden.
-                logits = None
+                logits = boundary_seed_logits
                 hidden = boundary_hidden
                 repair_time = 0.0
                 if chunk_started_s is None:
@@ -10162,24 +10314,6 @@ def _restore_near_prefix_prompt_state(
             restore_kind = f"{restore_kind_base}_{restore_kind_suffix}"
             if ssd_cache_hit:
                 restore_kind = f"ssd_{restore_kind}"
-            suffix = list(prompt_ids[restore_point:])
-            if boundary_restore and not suffix:
-                boundary_logits = getattr(entry, "boundary_logits", None)
-                if (
-                    boundary_logits is None
-                    or not isinstance(boundary_logits, (tuple, list))
-                    or len(boundary_logits) < 2
-                    or boundary_logits[1] is None
-                    or int(boundary_logits[0]) != restore_point
-                ):
-                    # A boundary restore has no seed logits; decode cannot start from
-                    # an empty suffix. (Only reachable when a boundary coincides with
-                    # a fully-contained prompt — fall through to other candidates.)
-                    if use_bank_boundary:
-                        rt.note_session_restore_decline("missing_boundary_logits")
-                        _near_reject("missing_boundary_logits")
-                    continue
-                logits = boundary_logits[1][:, None]
             try:
                 diagnostic = getattr(session_bank, "last_prefix_diagnostic", None)
                 if isinstance(diagnostic, dict):
@@ -12065,6 +12199,12 @@ def restore_or_prefill_prompt_state(
     if session_bank is not None or _live_handover_restored is not None:
         restored = _live_handover_restored
         restore_elapsed_s = 0.0
+        restore_cache_factory = None
+        _lowest_near_floor: int | None = None
+        _near_scanned_allow_block = False
+        _ssd_exact_rejected = False
+        _rejected_ssd_lengths: set[int] = set()
+        _rejected_ssd_entry_ids: set[str] = set()
         if restored is None and session_bank is not None:
             restore_cache_factory = _session_restore_cache_factory(rt)
             normalized_restore_mode = str(restore_mode).replace("-", "_")
@@ -12119,6 +12259,12 @@ def restore_or_prefill_prompt_state(
             else:
                 allow_block_prefix = False
             if exact_prefix_len < len(prompt_ids):
+                _lowest_near_floor = near_restore_floor
+                _near_scanned_allow_block = (
+                    block_prefix_restore_enabled()
+                    if allow_block_prefix is None
+                    else bool(allow_block_prefix)
+                )
                 near_prompt_state = _restore_near_prefix_prompt_state(
                     rt,
                     prompt_tuple,
@@ -12151,7 +12297,6 @@ def restore_or_prefill_prompt_state(
 
             restore_started = time.perf_counter()
             _ssd_exact_rejected = False
-            _rejected_ssd_lengths: set[int] = set()
             if _exact_sel.best_exact_on_ssd and _bank_supports_direct_cold_restore(session_bank):
                 # Winning complete SSD prefix: route through validated FULL restore
                 # BEFORE consuming any shorter RAM lease. Rejects invalid/partial
@@ -12174,15 +12319,27 @@ def restore_or_prefill_prompt_state(
                     vision_splice=vision_splice,
                     inside_image=_rp_inside_image,
                     rejected_lengths_out=_rejected_ssd_lengths,
+                    rejected_entry_ids_out=_rejected_ssd_entry_ids,
                 )
                 if restored is None:
                     _ssd_exact_rejected = True
                     if _exact_sel.cold_exact_len > 0:
                         _rejected_ssd_lengths.add(int(_exact_sel.cold_exact_len))
                 if restored is None and exact_prefix_len < len(prompt_ids):
-                    # Winning SSD exact payload was invalid/rejected: re-probe RAM
+                    # Winning SSD exact payload was invalid/rejected: re-probe
                     # near-prefix above the shorter RAM exact floor BEFORE consuming
-                    # that shorter RAM lease!
+                    # that shorter RAM lease, excluding the rejected complete SSD
+                    # entry so it is never full-decoded again.
+                    _lowest_near_floor = (
+                        exact_prefix_len
+                        if _lowest_near_floor is None
+                        else min(_lowest_near_floor, exact_prefix_len)
+                    )
+                    _near_scanned_allow_block = (
+                        block_prefix_restore_enabled()
+                        if allow_block_prefix is None
+                        else bool(allow_block_prefix)
+                    )
                     fallback_near_state = _restore_near_prefix_prompt_state(
                         rt,
                         prompt_tuple,
@@ -12209,6 +12366,8 @@ def restore_or_prefill_prompt_state(
                         stable_prefix_len=stable_prefix_len,
                         reread=_reread,
                         require_mtp_history=require_mtp_history,
+                        rejected_ssd_lengths=_rejected_ssd_lengths,
+                        rejected_ssd_entry_ids=_rejected_ssd_entry_ids,
                     )
                     if fallback_near_state is not None:
                         return _emit_prefill_complete(fallback_near_state)
@@ -12227,11 +12386,24 @@ def restore_or_prefill_prompt_state(
                         _exact_restore_kwargs["prefer_longer_ssd"] = False
                     if _accepts_keyword(session_bank.restore, "allow_cold_fallback"):
                         _exact_restore_kwargs["allow_cold_fallback"] = False
-                    if _rejected_ssd_lengths and _accepts_keyword(
-                        session_bank.restore, "exclude_cold_prefix_lens"
+                    if _rejected_ssd_lengths:
+                        if _accepts_keyword(
+                            session_bank.restore, "excluded_exact_prefix_lens"
+                        ):
+                            _exact_restore_kwargs["excluded_exact_prefix_lens"] = frozenset(
+                                _rejected_ssd_lengths
+                            )
+                        elif _accepts_keyword(
+                            session_bank.restore, "exclude_cold_prefix_lens"
+                        ):
+                            _exact_restore_kwargs["exclude_cold_prefix_lens"] = frozenset(
+                                _rejected_ssd_lengths
+                            )
+                    if _rejected_ssd_entry_ids and _accepts_keyword(
+                        session_bank.restore, "excluded_entry_ids"
                     ):
-                        _exact_restore_kwargs["exclude_cold_prefix_lens"] = frozenset(
-                            _rejected_ssd_lengths
+                        _exact_restore_kwargs["excluded_entry_ids"] = frozenset(
+                            _rejected_ssd_entry_ids
                         )
                 _cand_restored = session_bank.restore(
                     rt,
@@ -12265,6 +12437,9 @@ def restore_or_prefill_prompt_state(
                         require_ssd_exact=False,
                         excluded_ssd_lengths=(
                             _rejected_ssd_lengths if _ssd_exact_rejected else None
+                        ),
+                        excluded_ssd_entry_ids=(
+                            _rejected_ssd_entry_ids if _ssd_exact_rejected else None
                         ),
                     ):
                         restored = _cand_restored
@@ -12591,7 +12766,17 @@ def restore_or_prefill_prompt_state(
                 lease_point=lease_back.anchor if lease_back is not None else None,
             ))
 
-        if session_bank is not None:
+        _final_allow_block = block_prefix_restore_enabled()
+        _skip_redundant_final_near = (
+            _lowest_near_floor is not None
+            and 0 >= _lowest_near_floor
+            and not (_final_allow_block and not _near_scanned_allow_block)
+            and (
+                _ssd_exact_rejected
+                or getattr(session_bank, "cold_tier", None) is not None
+            )
+        )
+        if session_bank is not None and not _skip_redundant_final_near:
             near_prompt_state = _restore_near_prefix_prompt_state(
                 rt,
                 prompt_ids,
@@ -12616,6 +12801,8 @@ def restore_or_prefill_prompt_state(
                 session_id=session_id,
                 reread=_reread,
                 require_mtp_history=require_mtp_history,
+                rejected_ssd_lengths=_rejected_ssd_lengths or None,
+                rejected_ssd_entry_ids=_rejected_ssd_entry_ids or None,
             )
             if near_prompt_state is not None:
                 return _emit_prefill_complete(near_prompt_state)
@@ -16519,6 +16706,7 @@ def _restore_block_draft_near_prefix(
     entry_out: dict[str, Any] | None = None,
     retry_drafter: Any | None = None,
     rejected_ssd_lengths: set[int] | frozenset[int] | None = None,
+    rejected_ssd_entry_ids: set[str] | frozenset[str] | None = None,
 ) -> tuple[Any, int, str, bool, float] | None:
     """Restore a strictly longer near-prefix / GDN-boundary trunk cache for block drafting.
 
@@ -16558,6 +16746,13 @@ def _restore_block_draft_near_prefix(
     supports_served = callable(prefix_restore_fn) and _accepts_served_out(prefix_restore_fn)
     supports_session = callable(prefix_restore_fn) and _accepts_keyword(prefix_restore_fn, "session_id")
     supports_restore_mtp = callable(prefix_restore_fn) and _accepts_keyword(prefix_restore_fn, "restore_mtp")
+    supports_commit_hit = (
+        callable(prefix_restore_fn)
+        and _accepts_keyword(prefix_restore_fn, "commit_hit")
+        and callable(getattr(session_bank, "mark_prefix_hit", None))
+    )
+    _rejected_ssd_lens: set[int] = set(rejected_ssd_lengths or ())
+    _rejected_ssd_ids: set[str] = {str(x) for x in (rejected_ssd_entry_ids or ()) if x}
     cand_kwargs: dict[str, Any] = {}
     if getattr(session_bank, "SUPPORTS_NEAR_PREFIX_MIN_RESTORE", False):
         cand_kwargs["min_restore_tokens"] = int(min_restore_tokens)
@@ -16565,6 +16760,18 @@ def _restore_block_draft_near_prefix(
         cand_kwargs["require_mtp_history"] = False
     if _accepts_keyword(candidates_fn, "require_suffix_token"):
         cand_kwargs["require_suffix_token"] = True
+    if _rejected_ssd_lens:
+        if _accepts_keyword(candidates_fn, "excluded_exact_prefix_lens"):
+            cand_kwargs["excluded_exact_prefix_lens"] = frozenset(_rejected_ssd_lens)
+        elif _accepts_keyword(candidates_fn, "exclude_cold_prefix_lens"):
+            cand_kwargs["exclude_cold_prefix_lens"] = frozenset(_rejected_ssd_lens)
+    if _rejected_ssd_ids:
+        if _accepts_keyword(candidates_fn, "excluded_entry_ids"):
+            cand_kwargs["excluded_entry_ids"] = frozenset(_rejected_ssd_ids)
+        elif _accepts_keyword(candidates_fn, "excluded_exact_entry_ids"):
+            cand_kwargs["excluded_exact_entry_ids"] = frozenset(_rejected_ssd_ids)
+        elif _accepts_keyword(candidates_fn, "excluded_cold_entry_ids"):
+            cand_kwargs["excluded_cold_entry_ids"] = frozenset(_rejected_ssd_ids)
     match_tuple = as_token_tuple(bank_key_ids)
 
     def _retry_ring(entry: Any) -> dict[str, Any] | None:
@@ -16587,7 +16794,6 @@ def _restore_block_draft_near_prefix(
     if retry_drafter is not None and _accepts_keyword(candidates_fn, "can_resume_without_suffix"):
         cand_kwargs["can_resume_without_suffix"] = lambda entry: _retry_ring(entry) is not None
     floor = int(min_restore_tokens)
-    _rejected_ssd_lens: set[int] = set(rejected_ssd_lengths or ())
     started = time.perf_counter()
 
     for pol in policies_to_try:
@@ -16653,57 +16859,81 @@ def _restore_block_draft_near_prefix(
             # blindly when it beats entry_floor! Route complete SSD prefixes
             # through validated FULL restore first; fall through to partial
             # checkpoint restore ONLY at a real interior checkpoint.
+            _entry_cold_id = (
+                getattr(entry, "_cold_entry_id", None) or getattr(entry, "entry_id", None)
+            )
+            _entry_rejected_ssd = entry_is_ssd and (
+                entry_len in _rejected_ssd_lens
+                or (_entry_cold_id is not None and str(_entry_cold_id) in _rejected_ssd_ids)
+            )
+            _is_complete_ssd_full = False
             _require_strict_interior = False
             if matched == entry_len and matched < len(prompt_ids):
                 if entry_is_ssd:
-                    full_cold = None
-                    if entry_len not in _rejected_ssd_lens:
-                        full_cold = restore_exact_cold_prefix(
-                            rt,
-                            match_tuple,
-                            session_bank=session_bank,
-                            session_id=session_id,
-                            hidden_variant=base_hidden_variant,
-                            template_hash=template_hash,
-                            mtp_history_policy=pol,
-                            draft_head_identity=draft_head_identity,
-                            policy_fingerprint=policy_fingerprint,
-                            cache_factory=cache_factory,
-                            require_mtp_history=False,
-                            require_block_draft_ring=True,
-                            min_prefix_len=entry_floor,
-                            vision_splice=vision_splice,
-                            inside_image=inside_image,
-                            rejected_lengths_out=_rejected_ssd_lens,
-                        )
-                        if full_cold is None:
-                            _rejected_ssd_lens.add(entry_len)
-                    if full_cold is not None:
-                        full_entry = getattr(full_cold, "entry", None)
-                        full_len = int(getattr(full_entry, "prefix_len", 0) or 0)
-                        if full_len > entry_floor and full_len < len(prompt_ids):
-                            if entry_out is not None:
-                                entry_out["entry"] = full_entry
-                            full_mode = str(
-                                getattr(full_cold, "restore_mode", "ssd_clone")
-                                or "ssd_clone"
+                    if not _entry_rejected_ssd:
+                        if (
+                            getattr(entry, "cache_snapshot", None) is not None
+                            and getattr(entry, "cache_snapshot_prefix_len", None) is None
+                            and callable(prefix_restore_fn)
+                        ):
+                            # Already full-decoded complete SSD entry (e.g. an
+                            # alternate eligible row): install via prefix restore
+                            # with commit_hit=False and strict validation instead
+                            # of triggering another full decode.
+                            _is_complete_ssd_full = True
+                        else:
+                            full_cold = restore_exact_cold_prefix(
+                                rt,
+                                match_tuple,
+                                session_bank=session_bank,
+                                session_id=session_id,
+                                hidden_variant=base_hidden_variant,
+                                template_hash=template_hash,
+                                mtp_history_policy=pol,
+                                draft_head_identity=draft_head_identity,
+                                policy_fingerprint=policy_fingerprint,
+                                cache_factory=cache_factory,
+                                require_mtp_history=False,
+                                require_block_draft_ring=True,
+                                min_prefix_len=entry_floor,
+                                vision_splice=vision_splice,
+                                inside_image=inside_image,
+                                rejected_lengths_out=_rejected_ssd_lens,
+                                rejected_entry_ids_out=_rejected_ssd_ids,
+                                excluded_exact_prefix_lens=_rejected_ssd_lens or None,
+                                excluded_entry_ids=_rejected_ssd_ids or None,
                             )
-                            return (
-                                full_cold.cache,
-                                full_len,
-                                full_mode,
-                                True,
-                                time.perf_counter() - started,
-                            )
-                    # Full SSD restore unavailable/rejected: allow partial restore
-                    # ONLY if a real interior recurrent checkpoint exists strictly
-                    # below entry_len and still beats entry_floor.
-                    if not bool(getattr(entry, "has_recurrent", False)):
-                        continue
-                    _snap_len = getattr(entry, "cache_snapshot_prefix_len", None)
-                    if _snap_len is not None and int(_snap_len) <= entry_floor:
-                        continue
-                    _require_strict_interior = True
+                            if full_cold is None:
+                                _rejected_ssd_lens.add(entry_len)
+                                if _entry_cold_id:
+                                    _rejected_ssd_ids.add(str(_entry_cold_id))
+                            else:
+                                full_entry = getattr(full_cold, "entry", None)
+                                full_len = int(getattr(full_entry, "prefix_len", 0) or 0)
+                                if full_len > entry_floor and full_len < len(prompt_ids):
+                                    if entry_out is not None:
+                                        entry_out["entry"] = full_entry
+                                    full_mode = str(
+                                        getattr(full_cold, "restore_mode", "ssd_clone")
+                                        or "ssd_clone"
+                                    )
+                                    return (
+                                        full_cold.cache,
+                                        full_len,
+                                        full_mode,
+                                        True,
+                                        time.perf_counter() - started,
+                                    )
+                    if not _is_complete_ssd_full:
+                        # Full SSD restore unavailable/rejected: allow partial restore
+                        # ONLY if a real interior recurrent checkpoint exists strictly
+                        # below entry_len and still beats entry_floor.
+                        if not bool(getattr(entry, "has_recurrent", False)):
+                            continue
+                        _snap_len = getattr(entry, "cache_snapshot_prefix_len", None)
+                        if _snap_len is not None and int(_snap_len) <= entry_floor:
+                            continue
+                        _require_strict_interior = True
                 else:
                     # Complete RAM prefixes are served by exact restore (which
                     # preserves one-copy lease accounting); skip in near lane.
@@ -16711,7 +16941,7 @@ def _restore_block_draft_near_prefix(
             has_recurrent = bool(getattr(entry, "has_recurrent", False))
             restore_target = min(matched, entry_len - 1) if _require_strict_interior else matched
             retry_ring = None
-            if has_recurrent:
+            if has_recurrent and not _is_complete_ssd_full:
                 if matched == len(prompt_ids) and not _require_strict_interior:
                     retry_ring = _retry_ring(entry)
                 if retry_ring is None:
@@ -16733,9 +16963,14 @@ def _restore_block_draft_near_prefix(
                 ):
                     continue
             elif (
-                isinstance(session_bank, _SessionBankClass)
-                or not callable(prefix_restore_fn)
-            ) and (min(matched, len(prompt_ids)) - 1) <= entry_floor:
+                not has_recurrent
+                and not _is_complete_ssd_full
+                and (
+                    isinstance(session_bank, _SessionBankClass)
+                    or not callable(prefix_restore_fn)
+                )
+                and (min(matched, len(prompt_ids)) - 1) <= entry_floor
+            ):
                 # Non-recurrent restores leave 1 slot trimmed for seed re-forward;
                 # skip before consuming a reference lease when it cannot beat floor.
                 continue
@@ -16759,6 +16994,8 @@ def _restore_block_draft_near_prefix(
                         rkwargs["session_id"] = session_id
                     if supports_restore_mtp:
                         rkwargs["restore_mtp"] = False
+                    if supports_commit_hit:
+                        rkwargs["commit_hit"] = False
                     try:
                         prefix_restore = prefix_restore_fn(
                             rt,
@@ -16795,6 +17032,36 @@ def _restore_block_draft_near_prefix(
                 near_cache = prefix_restore[0]
                 storage_mode = str(prefix_restore[2] or "clone")
                 restore_point = matched
+
+            def _return_rejected_near_lease() -> None:
+                if "reference_lease" not in storage_mode or near_cache is None:
+                    return
+                try:
+                    _raw_ids = getattr(entry, "token_ids", None)
+                    _ret = one_copy_lease_return(
+                        session_bank,
+                        rt,
+                        restore_mode="reference_lease",
+                        cache=near_cache,
+                        mtp_history_cache=None,
+                        token_ids=(
+                            tuple(_raw_ids[:restore_point])
+                            if _raw_ids is not None and restore_point > 0
+                            else _raw_ids
+                        ),
+                        hidden=None,
+                        source=entry,
+                        boundaries=_inherited_gdn_boundaries(
+                            entry,
+                            restore_point,
+                            budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
+                        ),
+                    )
+                    if _ret is not None:
+                        _ret.give_back()
+                except Exception:
+                    pass
+
             if used_prefix_restore_fn:
                 if "boundary_used" in bank_served:
                     boundary_used = bool(bank_served["boundary_used"])
@@ -16806,6 +17073,7 @@ def _restore_block_draft_near_prefix(
                         boundary_hidden is not None
                         or restore_point < matched
                         or has_recurrent
+                        or _is_complete_ssd_full
                     )
                 if "cache_offset" in bank_served:
                     restore_point = int(bank_served["cache_offset"])
@@ -16813,21 +17081,29 @@ def _restore_block_draft_near_prefix(
                     restore_point = max(0, restore_point - 1)
                 offsets_ok, phys_offset = _physical_trimmable_cache_offset(near_cache)
                 if not offsets_ok:
+                    _return_rejected_near_lease()
                     continue
                 if phys_offset is not None:
-                    if boundary_used and phys_offset != restore_point:
+                    if (boundary_used or _is_complete_ssd_full) and phys_offset != restore_point:
+                        _return_rejected_near_lease()
                         continue
                     restore_point = phys_offset
             if near_cache is None or not (entry_floor < restore_point <= restore_target):
+                _return_rejected_near_lease()
                 continue
             if _recurrent_entries_uninitialized(near_cache):
+                _return_rejected_near_lease()
                 continue
             if restore_point == len(prompt_ids) and retry_ring is None:
+                _return_rejected_near_lease()
                 continue
             if image_keyed and inside_image is not None and inside_image(bank_key_ids, restore_point):
+                _return_rejected_near_lease()
                 continue
             entry_source = str(getattr(entry, "cache_source", "ram") or "ram")
             is_ssd = bool(getattr(entry, "ssd_cache_hit", False)) or "ssd" in entry_source or "ssd" in storage_mode
+            if used_prefix_restore_fn and supports_commit_hit and is_ssd:
+                session_bank.mark_prefix_hit(entry, source="ssd")
             source_label = (
                 f"ssd_near_prefix_{storage_mode}"
                 if is_ssd and "ssd" not in storage_mode
@@ -17383,8 +17659,9 @@ def _maybe_generate_block_draft(
         # winning complete SSD prefix (e.g. 314.9K / 229K) routes through
         # validated FULL restore rather than returning a shorter RAM hit or
         # partial decode that drops full recurrent state.
-        pre_near_tried = False
-        pre_near_floor = 0
+        lowest_near_floor: int | None = None
+        _bd_rejected_ssd_lengths: set[int] = set()
+        _bd_rejected_ssd_entry_ids: set[str] = set()
         _bd_exact_sel = select_exact_prefix_source(
             rt,
             bank_match_ids,
@@ -17403,8 +17680,7 @@ def _maybe_generate_block_draft(
         cold_exact_len = _bd_exact_sel.cold_exact_len
         if isinstance(session_bank, _SessionBankClass) or cold_exact_len > ram_exact_len:
             if ram_exact_len < len(prompt_ids):
-                pre_near_tried = True
-                pre_near_floor = _bd_exact_sel.best_exact_len
+                lowest_near_floor = _bd_exact_sel.best_exact_len
                 _pre_near_entry_out: dict[str, Any] = {}
                 _pre_near_hit = _restore_block_draft_near_prefix(
                     rt,
@@ -17417,7 +17693,7 @@ def _maybe_generate_block_draft(
                     policies_to_try=policies_to_try,
                     draft_head_identity=session_draft_head_identity,
                     policy_fingerprint=session_policy_fingerprint,
-                    min_restore_tokens=pre_near_floor,
+                    min_restore_tokens=lowest_near_floor,
                     floor_on_ssd=_bd_exact_sel.best_exact_on_ssd,
                     vision_splice=vision_splice,
                     inside_image=inside_image,
@@ -17432,7 +17708,6 @@ def _maybe_generate_block_draft(
         if restored_cache is None:
             restored = None
             _bd_ssd_exact_rejected = False
-            _bd_rejected_ssd_lengths: set[int] = set()
             if _bd_exact_sel.best_exact_on_ssd and _bank_supports_direct_cold_restore(session_bank):
                 _cold_policies = (
                     [_bd_exact_sel.best_cold_policy]
@@ -17458,10 +17733,18 @@ def _maybe_generate_block_draft(
                         vision_splice=vision_splice,
                         inside_image=inside_image,
                         rejected_lengths_out=_bd_rejected_ssd_lengths,
+                        rejected_entry_ids_out=_bd_rejected_ssd_entry_ids,
+                        excluded_exact_prefix_lens=_bd_rejected_ssd_lengths or None,
+                        excluded_entry_ids=_bd_rejected_ssd_entry_ids or None,
                     )
                     if cand is not None and getattr(cand, "cache", None) is not None:
                         restored = cand
                         break
+                    if (
+                        pol == _bd_exact_sel.best_cold_policy
+                        and _bd_exact_sel.cold_exact_len > 0
+                    ):
+                        _bd_rejected_ssd_lengths.add(int(_bd_exact_sel.cold_exact_len))
                 if restored is None:
                     _bd_ssd_exact_rejected = True
                     if _bd_exact_sel.cold_exact_len > 0:
@@ -17469,8 +17752,14 @@ def _maybe_generate_block_draft(
                 if restored is None and ram_exact_len < len(prompt_ids):
                     # Winning complete SSD prefix was invalid/partial/rejected:
                     # re-probe near-prefix above the shorter RAM exact floor
-                    # BEFORE consuming that shorter RAM lease! Exclude any
-                    # already-rejected SSD exact length so it is not retried.
+                    # BEFORE consuming that shorter RAM lease! Record the
+                    # scanned floor so the final near probe at 17702 never
+                    # repeats this scan at the same or higher floor.
+                    lowest_near_floor = (
+                        ram_exact_len
+                        if lowest_near_floor is None
+                        else min(lowest_near_floor, ram_exact_len)
+                    )
                     _fb_near_out: dict[str, Any] = {}
                     _fb_near_hit = _restore_block_draft_near_prefix(
                         rt,
@@ -17492,6 +17781,7 @@ def _maybe_generate_block_draft(
                         entry_out=_fb_near_out,
                         retry_drafter=retry_drafter,
                         rejected_ssd_lengths=_bd_rejected_ssd_lengths,
+                        rejected_ssd_entry_ids=_bd_rejected_ssd_entry_ids,
                     )
                     if _fb_near_hit is not None:
                         _apply_bd_near_hit(_fb_near_hit, _fb_near_out)
@@ -17514,11 +17804,24 @@ def _maybe_generate_block_draft(
                         _bd_exact_restore_kwargs["prefer_longer_ssd"] = False
                     if _accepts_keyword(session_bank.restore, "allow_cold_fallback"):
                         _bd_exact_restore_kwargs["allow_cold_fallback"] = False
-                    if _bd_rejected_ssd_lengths and _accepts_keyword(
-                        session_bank.restore, "exclude_cold_prefix_lens"
+                    if _bd_rejected_ssd_lengths:
+                        if _accepts_keyword(
+                            session_bank.restore, "excluded_exact_prefix_lens"
+                        ):
+                            _bd_exact_restore_kwargs["excluded_exact_prefix_lens"] = frozenset(
+                                _bd_rejected_ssd_lengths
+                            )
+                        elif _accepts_keyword(
+                            session_bank.restore, "exclude_cold_prefix_lens"
+                        ):
+                            _bd_exact_restore_kwargs["exclude_cold_prefix_lens"] = frozenset(
+                                _bd_rejected_ssd_lengths
+                            )
+                    if _bd_rejected_ssd_entry_ids and _accepts_keyword(
+                        session_bank.restore, "excluded_entry_ids"
                     ):
-                        _bd_exact_restore_kwargs["exclude_cold_prefix_lens"] = frozenset(
-                            _bd_rejected_ssd_lengths
+                        _bd_exact_restore_kwargs["excluded_entry_ids"] = frozenset(
+                            _bd_rejected_ssd_entry_ids
                         )
                 for pol in policies_to_try:
                     try:
@@ -17556,6 +17859,11 @@ def _maybe_generate_block_draft(
                             require_ssd_exact=False,
                             excluded_ssd_lengths=(
                                 _bd_rejected_ssd_lengths
+                                if _bd_ssd_exact_rejected
+                                else None
+                            ),
+                            excluded_ssd_entry_ids=(
+                                _bd_rejected_ssd_entry_ids
                                 if _bd_ssd_exact_rejected
                                 else None
                             ),
@@ -17624,15 +17932,20 @@ def _maybe_generate_block_draft(
                     restored.cache
                 )
                 _cand_is_ssd = _restore_is_ssd_source(restored)
-                _cand_phys_valid = _cand_phys_ok and (
-                    _cand_phys_off is None
-                    or (
-                        int(_cand_phys_off) == cand_len
-                        if _cand_is_ssd
-                        else int(_cand_phys_off) >= cand_len
-                    )
+                _cand_entry_obj = getattr(restored, "entry", None)
+                _cand_snap_len = getattr(
+                    _cand_entry_obj, "cache_snapshot_prefix_len", None
+                )
+                _cand_phys_valid = (
+                    _cand_phys_ok
+                    and (_cand_snap_len is None or int(_cand_snap_len) == cand_len)
+                    and (_cand_phys_off is None or int(_cand_phys_off) == cand_len)
                 )
                 _cand_rec_valid = not _recurrent_entries_uninitialized(restored.cache)
+                _cand_cold_id = (
+                    getattr(_cand_entry_obj, "_cold_entry_id", None)
+                    or getattr(_cand_entry_obj, "entry_id", None)
+                )
                 if (
                     safe_vision
                     and _cand_phys_valid
@@ -17640,7 +17953,13 @@ def _maybe_generate_block_draft(
                     and not (
                         _bd_ssd_exact_rejected
                         and _cand_is_ssd
-                        and cand_len in _bd_rejected_ssd_lengths
+                        and (
+                            cand_len in _bd_rejected_ssd_lengths
+                            or (
+                                _cand_cold_id is not None
+                                and str(_cand_cold_id) in _bd_rejected_ssd_entry_ids
+                            )
+                        )
                     )
                     and 0 < cand_len <= len(prompt_ids)
                     and (
@@ -17698,9 +18017,11 @@ def _maybe_generate_block_draft(
         # C1 fix: when exact strict-prefix restore misses or finds only a short
         # prefix (e.g. compaction, mid-transcript edits, or stripped thinking
         # blocks), also probe near-prefix / GDN-boundary snapshots so S-Mode
-        # block drafting preserves high prefix-cache hit rates.
+        # block drafting preserves high prefix-cache hit rates. Never repeat a
+        # scan that already ran at the same or lower floor, and always carry
+        # rejected SSD exclusions forward.
         if restored_length < len(prompt_ids) and (
-            not pre_near_tried or restored_length < pre_near_floor
+            lowest_near_floor is None or restored_length < lowest_near_floor
         ):
             _near_entry_out: dict[str, Any] = {}
             near_hit = _restore_block_draft_near_prefix(
@@ -17721,6 +18042,8 @@ def _maybe_generate_block_draft(
                 abort_check=abort_check,
                 entry_out=_near_entry_out,
                 retry_drafter=retry_drafter,
+                rejected_ssd_lengths=_bd_rejected_ssd_lengths or None,
+                rejected_ssd_entry_ids=_bd_rejected_ssd_entry_ids or None,
             )
             if near_hit is not None:
                 _apply_bd_near_hit(near_hit, _near_entry_out)

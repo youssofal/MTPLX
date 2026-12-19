@@ -1690,6 +1690,9 @@ class _StubSSDExactBank(SessionBank):
             served_out["cache_offset"] = pt
         return (cache, None, "clone", pt, None)
 
+    def restore_cold_exact(self, rt, token_ids, *, min_prefix_len: int = 0, **kwargs):
+        return self.restore_cold(rt, token_ids, min_prefix_len=min_prefix_len, **kwargs)
+
     def restore_cold(self, rt, token_ids, **kwargs):
         self.cold_full_restore_calls += 1
         if not self._cold_restore_valid:
@@ -2283,13 +2286,27 @@ def test_ssd_restore_cold_exact_partial_empty_recurrent_no_reentry_and_clamped_t
     # 2. Stub exposing N6's ``restore_cold_exact`` + ``restore(..., prefer_longer_ssd=...)``
     #    returning a short-offset (advertised 314,988 vs physical 314,987) SSD payload.
     class _N6StyleSSDValidationBank(SessionBank):
-        def __init__(self, *, ram_len: int, ssd_len: int, ssd_phys_len: int) -> None:
+        SUPPORTS_NEAR_PREFIX_MIN_RESTORE = True
+
+        def __init__(
+            self,
+            *,
+            ram_len: int,
+            ssd_len: int,
+            ssd_phys_len: int,
+            interior_ckpt: int | None = None,
+            alt_ssd_len: int | None = None,
+        ) -> None:
             super().__init__(max_entries=16, max_bytes=1024 * 1024 * 1024)
             self._ram_len = int(ram_len)
             self._ssd_len = int(ssd_len)
             self._ssd_phys_len = int(ssd_phys_len)
+            self._interior_ckpt = interior_ckpt
+            self._alt_ssd_len = alt_ssd_len
             self.cold_exact_calls: list[dict[str, Any]] = []
             self.restore_calls: list[dict[str, Any]] = []
+            self.near_candidate_calls: list[dict[str, Any]] = []
+            self.near_ssd_full_decodes = 0
             self.record_accepted_restore_calls = 0
 
         def restore_plan(self, prompt_tokens, **kwargs) -> dict[str, Any]:
@@ -2304,6 +2321,185 @@ def test_ssd_restore_cold_exact_partial_empty_recurrent_no_reentry_and_clamped_t
 
         def cold_exact_prefix_len(self, token_ids, **kwargs) -> int:
             return self._ssd_len if 0 < self._ssd_len <= len(token_ids) else 0
+
+        def near_prefix_candidates(
+            self,
+            token_ids,
+            *,
+            min_restore_tokens: int = 0,
+            excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+            **kwargs,
+        ):
+            excl = frozenset(excluded_exact_prefix_lens or ())
+            self.near_candidate_calls.append(
+                {
+                    "min_restore_tokens": int(min_restore_tokens),
+                    "excluded_exact_prefix_lens": excl,
+                }
+            )
+            out: list[tuple[Any, int]] = []
+            floor = int(min_restore_tokens)
+            policy_fp = kwargs.get("policy_fingerprint")
+            model_path = str(kwargs.get("model_path") or "/fake/qwen4")
+            if 0 < self._ssd_len < len(token_ids) and self._ssd_len > floor:
+                if self._ssd_len not in excl:
+                    # Only a non-excluded complete SSD entry triggers a near full decode.
+                    self.near_ssd_full_decodes += 1
+                    rec_snap = CacheSnapshot(
+                        states=(None, [mx.ones((1, 8), dtype=mx.float32)]),
+                        meta_states=(None, None),
+                    )
+                    bounds = (
+                        [(int(self._interior_ckpt), rec_snap, None)]
+                        if self._interior_ckpt
+                        else []
+                    )
+
+                    def _probe(pos: int, _b=bounds):
+                        best = [b for b in _b if b[0] <= pos]
+                        return best[-1] if best else None
+
+                    entry = SimpleNamespace(
+                        token_ids=tuple(token_ids[: self._ssd_len]),
+                        prefix_len=self._ssd_len,
+                        token_hash="ssd-short",
+                        model_path=model_path,
+                        mtp_enabled=True,
+                        hidden_variant="post_norm",
+                        template_hash="tmpl",
+                        mtp_history_policy="cycle",
+                        draft_head_identity="draft",
+                        policy_fingerprint=policy_fp,
+                        trunk_fingerprint=policy_fp,
+                        bank_schema_version=self.bank_schema_version,
+                        execution_profile_digest=self.execution_profile_digest,
+                        kv_layout=self.kv_layout,
+                        compute_mode=self.compute_mode,
+                        has_recurrent=True,
+                        gdn_boundaries=bounds,
+                        recurrent_boundary_at_or_below=_probe,
+                        boundary_aux_state={},
+                        cache_source="ssd",
+                        ssd_cache_hit=True,
+                        cache_snapshot=None,
+                        cache_snapshot_prefix_len=None,
+                        cache_ref=None,
+                        live_ref_only=False,
+                        lazy_kv=False,
+                        mtp_history_snapshot=None,
+                        mtp_history_cache_ref=None,
+                        hits=0,
+                    )
+                    out.append((entry, self._ssd_len))
+                elif self._interior_ckpt is not None and int(self._interior_ckpt) > floor:
+                    # Excluded complete SSD entry still exposes a verified shorter interior checkpoint.
+                    rec_snap = CacheSnapshot(
+                        states=(None, [mx.ones((1, 8), dtype=mx.float32)]),
+                        meta_states=(None, None),
+                    )
+                    ckpt = int(self._interior_ckpt)
+                    bounds = [(ckpt, rec_snap, None)]
+
+                    def _probe_int(pos: int, _b=bounds):
+                        best = [b for b in _b if b[0] <= pos]
+                        return best[-1] if best else None
+
+                    entry = SimpleNamespace(
+                        token_ids=tuple(token_ids[: self._ssd_len]),
+                        prefix_len=self._ssd_len,
+                        token_hash="ssd-short-interior",
+                        model_path=model_path,
+                        mtp_enabled=True,
+                        hidden_variant="post_norm",
+                        template_hash="tmpl",
+                        mtp_history_policy="cycle",
+                        draft_head_identity="draft",
+                        policy_fingerprint=policy_fp,
+                        trunk_fingerprint=policy_fp,
+                        bank_schema_version=self.bank_schema_version,
+                        execution_profile_digest=self.execution_profile_digest,
+                        kv_layout=self.kv_layout,
+                        compute_mode=self.compute_mode,
+                        has_recurrent=True,
+                        gdn_boundaries=bounds,
+                        recurrent_boundary_at_or_below=_probe_int,
+                        boundary_aux_state={},
+                        cache_source="ssd",
+                        ssd_cache_hit=True,
+                        cache_snapshot=object(),
+                        cache_snapshot_prefix_len=ckpt,
+                        cache_ref=None,
+                        live_ref_only=False,
+                        lazy_kv=False,
+                        mtp_history_snapshot=None,
+                        mtp_history_cache_ref=None,
+                        hits=0,
+                    )
+                    out.append((entry, ckpt))
+            if (
+                self._alt_ssd_len is not None
+                and 0 < int(self._alt_ssd_len) < len(token_ids)
+                and int(self._alt_ssd_len) > floor
+                and int(self._alt_ssd_len) not in excl
+            ):
+                alt_len = int(self._alt_ssd_len)
+                alt_entry = SimpleNamespace(
+                    token_ids=tuple(token_ids[:alt_len]),
+                    prefix_len=alt_len,
+                    token_hash="ssd-alt",
+                    model_path=model_path,
+                    mtp_enabled=True,
+                    hidden_variant="post_norm",
+                    template_hash="tmpl",
+                    mtp_history_policy="cycle",
+                    draft_head_identity="draft",
+                    policy_fingerprint=policy_fp,
+                    trunk_fingerprint=policy_fp,
+                    bank_schema_version=self.bank_schema_version,
+                    execution_profile_digest=self.execution_profile_digest,
+                    kv_layout=self.kv_layout,
+                    compute_mode=self.compute_mode,
+                    has_recurrent=True,
+                    gdn_boundaries=[],
+                    recurrent_boundary_at_or_below=lambda _pos: None,
+                    boundary_aux_state={},
+                    cache_source="ssd",
+                    ssd_cache_hit=True,
+                    cache_snapshot=object(),
+                    cache_snapshot_prefix_len=None,
+                    cache_ref=None,
+                    live_ref_only=False,
+                    lazy_kv=False,
+                    mtp_history_snapshot=None,
+                    mtp_history_cache_ref=None,
+                    hits=0,
+                )
+                out.append((alt_entry, alt_len))
+            return out
+
+        def restore_entry_prefix_cache(
+            self, rt, entry, prefix_len, *, commit_hit: bool = True, **kwargs
+        ):
+            served_out = kwargs.get("served_out")
+            pt = int(prefix_len)
+            if getattr(entry, "cache_snapshot_prefix_len", None) is not None:
+                b = entry.recurrent_boundary_at_or_below(pt)
+                if b is None:
+                    return None
+                pt = int(b[0])
+            kv = _SyntheticKVLayer(max_len=max(8, pt + 4), dim=8)
+            kv.offset = pt
+            rec = _SyntheticRecurrentLayer(dim=8)
+            rec.step_tokens([pt % 97 + 1])
+            if isinstance(served_out, dict):
+                served_out["boundary_used"] = True
+                served_out["cache_offset"] = pt
+            if commit_hit:
+                self.record_accepted_restore_calls += 1
+            return ([kv, rec], None, "clone", pt, None)
+
+        def mark_prefix_hit(self, entry, *, source: str = "ram") -> None:
+            self.record_accepted_restore_calls += 1
 
         def _make_short_ssd_restore(self, rt, token_ids, policy_fp):
             self.record_accepted_restore_calls += 1
@@ -2467,6 +2663,10 @@ def test_ssd_restore_cold_exact_partial_empty_recurrent_no_reentry_and_clamped_t
     assert len(bank_no_ram.cold_exact_calls) == 1
     assert bank_no_ram.restore_calls == []  # NO fallback retry of rejected SSD!
     assert bank_no_ram.record_accepted_restore_calls == 1  # ZERO double-credit!
+    assert bank_no_ram.near_ssd_full_decodes == 0  # Excluded complete SSD NOT decoded again!
+    # Exactly 2 near scans: pre-near at 314,988 and fallback at 0 (NO redundant final scan at 17702!).
+    assert [c["min_restore_tokens"] for c in bank_no_ram.near_candidate_calls] == [314_988, 0]
+    assert 314_988 in bank_no_ram.near_candidate_calls[1]["excluded_exact_prefix_lens"]
 
     # (B) Block-draft caller: 50K RAM present + short-offset SSD (314,987 vs 314,988)
     #     -> calls restore_cold_exact with min_prefix_len=50_001, rejects SSD, falls
@@ -2506,6 +2706,10 @@ def test_ssd_restore_cold_exact_partial_empty_recurrent_no_reentry_and_clamped_t
     assert len(bank_with_ram.restore_calls) == 1
     assert bank_with_ram.restore_calls[0]["prefer_longer_ssd"] is False
     assert bank_with_ram.record_accepted_restore_calls == 1  # ZERO double-credit!
+    assert bank_with_ram.near_ssd_full_decodes == 0
+    # Exactly 2 near scans: pre-near at 314,988 and fallback at 50,000 (NO redundant scan at 17702!).
+    assert [c["min_restore_tokens"] for c in bank_with_ram.near_candidate_calls] == [314_988, 50_000]
+    assert 314_988 in bank_with_ram.near_candidate_calls[1]["excluded_exact_prefix_lens"]
 
     # (C) Ordinary prefill caller (restore_or_prefill_prompt_state): RAM absent +
     #     short-offset SSD (109 vs 110) -> rejects, skips restore(), cold prefills!
@@ -2529,6 +2733,97 @@ def test_ssd_restore_cold_exact_partial_empty_recurrent_no_reentry_and_clamped_t
     assert len(bank_pf_noram.cold_exact_calls) == 1
     assert bank_pf_noram.restore_calls == []
     assert bank_pf_noram.record_accepted_restore_calls == 1
+    assert bank_pf_noram.near_ssd_full_decodes == 0
+    # Exactly 2 near scans: pre-near at 110 and fallback at 0 (NO redundant final scan at 12594!).
+    assert [c["min_restore_tokens"] for c in bank_pf_noram.near_candidate_calls] == [110, 0]
+    assert 110 in bank_pf_noram.near_candidate_calls[1]["excluded_exact_prefix_lens"]
+
+    # (C1b) Rejected complete SSD entry (228,995) STILL permits a verified shorter
+    #       interior checkpoint (193,093) OR an alternate eligible SSD entry (200,000)
+    #       across BOTH block-draft and ordinary prefill lanes without re-decoding 228,995!
+    bank_bd_interior = _N6StyleSSDValidationBank(
+        ram_len=50_000, ssd_len=228_995, ssd_phys_len=228_994, interior_ckpt=193_093
+    )
+    out_bd_int = gen._maybe_generate_block_draft(
+        rt_bd,
+        prompt_big[:283_364],
+        mode="mtp",
+        max_tokens=1,
+        sampler=SamplerConfig(temperature=0.0),
+        seed=0,
+        stop_token_ids={99},
+        token_callback=None,
+        prefill_callback=None,
+        vision_splice=None,
+        smode_session=None,
+        constraint=None,
+        first_token_logprobs_top_k=None,
+        session_bank=bank_bd_interior,
+        session_id="s-int",
+        session_restore_mode="reference",
+        session_template_hash="tmpl",
+        session_draft_head_identity="draft",
+        session_policy_fingerprint="fp",
+        speculation_mode="block-drafter",
+        store_prefix_snapshot=False,
+    )
+    assert out_bd_int is not None
+    assert captured_bd["restored_length"] == 193_093
+    assert bank_bd_interior.near_ssd_full_decodes == 0
+    assert len(bank_bd_interior.cold_exact_calls) == 1
+    assert bank_bd_interior.restore_calls == []
+
+    bank_bd_alt = _N6StyleSSDValidationBank(
+        ram_len=50_000, ssd_len=228_995, ssd_phys_len=228_994, alt_ssd_len=200_000
+    )
+    out_bd_alt = gen._maybe_generate_block_draft(
+        rt_bd,
+        prompt_big[:283_364],
+        mode="mtp",
+        max_tokens=1,
+        sampler=SamplerConfig(temperature=0.0),
+        seed=0,
+        stop_token_ids={99},
+        token_callback=None,
+        prefill_callback=None,
+        vision_splice=None,
+        smode_session=None,
+        constraint=None,
+        first_token_logprobs_top_k=None,
+        session_bank=bank_bd_alt,
+        session_id="s-alt",
+        session_restore_mode="reference",
+        session_template_hash="tmpl",
+        session_draft_head_identity="draft",
+        session_policy_fingerprint="fp",
+        speculation_mode="block-drafter",
+        store_prefix_snapshot=False,
+    )
+    assert out_bd_alt is not None
+    assert captured_bd["restored_length"] == 200_000
+    assert bank_bd_alt.near_ssd_full_decodes == 0
+    assert len(bank_bd_alt.cold_exact_calls) == 1
+    assert bank_bd_alt.restore_calls == []
+
+    bank_pf_alt = _N6StyleSSDValidationBank(
+        ram_len=20, ssd_len=110, ssd_phys_len=109, alt_ssd_len=90
+    )
+    ps_pf_alt = gen.restore_or_prefill_prompt_state(
+        rt_pf,
+        [i % 53 for i in range(140)],
+        mtp_history_policy="cycle",
+        session_bank=bank_pf_alt,
+        restore_mode="reference",
+        session_id="s-pf-alt",
+        template_hash="tmpl",
+        draft_head_identity="draft",
+        policy_fingerprint="fp",
+        store_prefix_snapshot=False,
+    )
+    assert ps_pf_alt.cached_tokens == 90
+    assert bank_pf_alt.near_ssd_full_decodes == 0
+    assert len(bank_pf_alt.cold_exact_calls) == 1
+    assert bank_pf_alt.restore_calls == []
 
     # (C2) Even if a legacy bank without ``prefer_longer_ssd`` returns the short-offset
     #      SSD payload (228,994 < 228,995) from general ``restore()``, BOTH block-draft
@@ -2662,6 +2957,427 @@ def test_ssd_restore_cold_exact_partial_empty_recurrent_no_reentry_and_clamped_t
         rejected_ssd_lengths={90},
     )
     assert hit_none is None
+
+
+@pytest.mark.parametrize("lane", ["prefill", "block"])
+@pytest.mark.parametrize(
+    ("fault", "qsa"),
+    [
+        ("valid", True),
+        ("short", True),
+        ("extra", True),
+        ("empty", True),
+        ("partial", True),
+        ("partial-bad", True),
+        ("extra", False),
+    ],
+)
+def test_ssd_r2_fault_matrix_exact_offset_recurrent_and_no_repeat_decodes(
+    monkeypatch: pytest.MonkeyPatch,
+    lane: str,
+    fault: str,
+    qsa: bool,
+):
+    """Covers all R2 SSD P1 findings across BOTH ordinary prefill and block-draft:
+    1. Exact logical KV offset equality for BOTH RAM and SSD full restores (rejecting
+       extra/promoted 1,025-row entries while keeping spare capacity separate from offset).
+    2. Ordinary near-prefix prefill AND block-draft reject empty/partial-empty required
+       recurrent layers before forwarding and with ZERO hit credit via commit_hit=False.
+    3. Rejected complete SSD entries are never re-decoded by redundant near scans or
+       missing exclusions, while valid complete and valid partial checkpoints still win.
+    """
+    from mlx_lm.models.cache import ArraysCache, KVCache
+    from mtplx.cache_bank import codec, cold_tier
+    from mtplx.cache_state import snapshot_cache, snapshot_untrimmable_cache
+    from mtplx.models.qwen4_exp import QSACache
+
+    class _Done(BaseException):
+        pass
+
+    def _make(n: int = 0, *, missing: bool = False, extra_cap: int = 0):
+        kv = QSACache(4) if qsa else KVCache()
+        if n:
+            x = mx.zeros((1, 1, n, 1))
+            kv.state = (x, x, x[:, 0], x[:, 0, : n // 4]) if qsa else (x, x)
+            if extra_cap > 0 and not qsa:
+                # Spare backing capacity must remain independent of logical offset!
+                pad = mx.zeros((1, 1, n + extra_cap, 1))
+                kv.keys = pad
+                kv.values = pad
+                kv.offset = n
+        a, b = ArraysCache(2), ArraysCache(2)
+        a.state = [mx.ones((1, 2)), mx.ones((1, 2))]
+        b.state = [None, None] if missing else list(a.state)
+        return [kv, a, b]
+
+    rt = _SyntheticHybridRuntime()
+    rt.model.args.model_type = "qwen4_moe"
+    rt.one_copy_store = qsa
+    rt.make_cache = _make  # type: ignore[method-assign]
+
+    ids = tuple(1 + i % 107 for i in range(1152))
+    prompt = list(ids)
+    partial = fault.startswith("partial")
+    if partial:
+        prompt[1023] = 999
+
+    logits, hidden = mx.ones((1, 16)), mx.ones((1, 1, 2))
+    events: list[Any] = []
+    exact_decodes = 0
+    near_full_decodes = 0
+    hits = 0
+
+    class _FaultMatrixBank(SessionBank):
+        SUPPORTS_NEAR_PREFIX_MIN_RESTORE = True
+
+        def __init__(self) -> None:
+            super().__init__(max_entries=8, max_bytes=2**26)
+            self._promoted_extra_in_ram = False
+            self._bounds = (
+                [(768, snapshot_untrimmable_cache(_make(768, missing=(fault == "partial-bad"))), None)]
+                if partial
+                else []
+            )
+            n = 1024 + {"short": -1, "extra": 1}.get(fault, 0)
+            self._enc = codec.encode_payload(
+                cache_snapshot=snapshot_cache(_make(n, missing=(fault == "empty"))),
+                logits=logits,
+                hidden=hidden,
+                mtp_history_snapshot=None,
+                gdn_boundaries=self._bounds,
+                has_recurrent=True,
+            )
+
+        def _ram_256_entry(self):
+            c256 = _make(256, extra_cap=64)
+            snap256 = snapshot_cache(c256)
+            return SimpleNamespace(
+                token_ids=ids[:256],
+                prefix_len=256,
+                token_hash="ram-256",
+                session_id="s",
+                model_path=str(rt.model_path),
+                mtp_enabled=True,
+                hidden_variant="post_norm",
+                template_hash=None,
+                mtp_history_policy="cycle",
+                draft_head_identity=None,
+                policy_fingerprint=None,
+                trunk_fingerprint=None,
+                bank_schema_version=self.bank_schema_version,
+                execution_profile_digest=self.execution_profile_digest,
+                kv_layout=self.kv_layout,
+                compute_mode=self.compute_mode,
+                has_recurrent=True,
+                gdn_boundaries=[(256, snapshot_untrimmable_cache(c256), None)],
+                cache_snapshot=snap256,
+                cache_snapshot_prefix_len=None,
+                cache_source="ram",
+                ssd_cache_hit=False,
+                lazy_kv=False,
+                hits=0,
+            ), c256
+
+        def restore_plan(self, prompt_tokens, **kwargs) -> dict[str, Any]:
+            if len(prompt_tokens) >= 256 and tuple(prompt_tokens[:256]) == ids[:256]:
+                return {
+                    "keys": {ids[:256]},
+                    "reuse_tokens": 256,
+                    "source": SimpleNamespace(prefix_len=256),
+                    "mode": "exact",
+                }
+            return {"keys": set(), "reuse_tokens": 0, "source": None, "mode": "none"}
+
+        def cold_exact_prefix_len(self, token_ids, **kwargs) -> int:
+            return 1024 if (len(token_ids) >= 1024 and tuple(token_ids[:1024]) == ids[:1024]) else 0
+
+        def restore_cold_exact(self, runtime, token_ids, *, min_prefix_len: int = 0, **kwargs):
+            nonlocal exact_decodes, hits
+            if not (len(token_ids) >= 1024 and tuple(token_ids[:1024]) == ids[:1024]):
+                return None
+            if 1024 < int(min_prefix_len):
+                return None
+            exact_decodes += 1
+            events.append("exact")
+            dec = codec.decode_payload(self._enc.spec, self._enc.tensors.__getitem__, include_gdn_boundaries=True)
+            cache = _make(0)
+            from mtplx.cache_state import restore_cache as _rc
+
+            _rc(cache, dec.cache_snapshot, restore_meta_state=True)
+            if fault == "short":
+                return None
+            if fault == "extra" and not qsa:
+                # Simulate a bank that promoted the 1,025-row SSD entry into RAM before N3 validates.
+                self._promoted_extra_in_ram = True
+            if fault == "valid":
+                hits += 1
+                events.append("hit")
+            entry = SimpleNamespace(
+                token_ids=ids[:1024],
+                prefix_len=1024,
+                token_hash="ssd-1024",
+                _cold_entry_id="e",
+                model_path=str(runtime.model_path),
+                mtp_enabled=True,
+                hidden_variant="post_norm",
+                template_hash=None,
+                mtp_history_policy="cycle",
+                draft_head_identity=None,
+                policy_fingerprint=None,
+                trunk_fingerprint=None,
+                bank_schema_version=self.bank_schema_version,
+                execution_profile_digest=self.execution_profile_digest,
+                kv_layout=self.kv_layout,
+                compute_mode=self.compute_mode,
+                has_recurrent=True,
+                gdn_boundaries=list(dec.gdn_boundaries or ()),
+                cache_snapshot=dec.cache_snapshot,
+                cache_snapshot_prefix_len=None,
+                cache_source="ssd",
+                ssd_cache_hit=True,
+                lazy_kv=False,
+                hits=0,
+            )
+            return SessionBankRestore(
+                entry=entry,
+                cache=cache,
+                logits=logits,
+                hidden=hidden,
+                restored_nbytes=self._enc.nbytes,
+                restore_mode="ssd_clone",
+                cache_source="ssd",
+                ssd_cache_hit=True,
+                ssd_cached_tokens=1024,
+                ssd_restore_s=0.001,
+            )
+
+        def near_prefix_candidates(
+            self,
+            token_ids,
+            *,
+            min_restore_tokens: int = 0,
+            excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+            **kwargs,
+        ):
+            nonlocal near_full_decodes
+            excl = frozenset(excluded_exact_prefix_lens or ())
+            floor = int(min_restore_tokens)
+            if partial and 768 > floor:
+                events.append("near")
+                dec = codec.decode_payload(self._enc.spec, self._enc.tensors.__getitem__, include_gdn_boundaries=True)
+                bounds = list(dec.gdn_boundaries or ())
+
+                def _probe(pos: int, _b=bounds):
+                    best = [b for b in _b if b[0] <= pos]
+                    return best[-1] if best else None
+
+                entry = SimpleNamespace(
+                    token_ids=ids[:1024],
+                    prefix_len=1024,
+                    token_hash="ssd-partial",
+                    _cold_entry_id="e",
+                    model_path=str(rt.model_path),
+                    mtp_enabled=True,
+                    hidden_variant="post_norm",
+                    template_hash=None,
+                    mtp_history_policy="cycle",
+                    draft_head_identity=None,
+                    policy_fingerprint=None,
+                    trunk_fingerprint=None,
+                    bank_schema_version=self.bank_schema_version,
+                    execution_profile_digest=self.execution_profile_digest,
+                    kv_layout=self.kv_layout,
+                    compute_mode=self.compute_mode,
+                    has_recurrent=True,
+                    gdn_boundaries=bounds,
+                    recurrent_boundary_at_or_below=_probe,
+                    boundary_aux_state={},
+                    cache_snapshot=dec.cache_snapshot,
+                    cache_snapshot_prefix_len=768,
+                    cache_source="ssd",
+                    ssd_cache_hit=True,
+                    cache_ref=None,
+                    live_ref_only=False,
+                    lazy_kv=False,
+                    mtp_history_snapshot=None,
+                    mtp_history_cache_ref=None,
+                    hits=0,
+                )
+                return [(entry, 1023)]
+            if not partial and 1024 > floor and 1024 not in excl:
+                near_full_decodes += 1
+                events.append("near")
+            return []
+
+        def restore_entry_prefix_cache(
+            self, runtime, entry, prefix_len, *, commit_hit: bool = True, **kwargs
+        ):
+            served_out = kwargs.get("served_out")
+            b = entry.recurrent_boundary_at_or_below(int(prefix_len))
+            if b is None:
+                return None
+            pt, bsnap, bhid = int(b[0]), b[1], b[2]
+            cache = _make(pt)
+            from mtplx.cache_state import restore_cache as _rc
+
+            _rc(cache, bsnap, restore_meta_state=True)
+            if isinstance(served_out, dict):
+                served_out["boundary_used"] = True
+                served_out["cache_offset"] = pt
+            if commit_hit:
+                nonlocal hits
+                hits += 1
+                events.append("hit")
+            return (cache, None, "clone", pt, bhid)
+
+        def mark_prefix_hit(self, entry, *, source: str = "ram") -> None:
+            nonlocal hits
+            hits += 1
+            events.append("hit")
+
+        def restore(self, runtime, token_ids, *, prefer_longer_ssd: bool = True, **kwargs):
+            if self._promoted_extra_in_ram:
+                # Promoted corrupt 1,025-row entry labeled RAM must STILL be rejected by N3!
+                bad_cache = _make(1025)
+                bad_entry = SimpleNamespace(
+                    token_ids=ids[:1024],
+                    prefix_len=1024,
+                    token_hash="ram-promoted-extra",
+                    session_id="s",
+                    model_path=str(runtime.model_path),
+                    mtp_enabled=True,
+                    hidden_variant="post_norm",
+                    template_hash=None,
+                    mtp_history_policy="cycle",
+                    draft_head_identity=None,
+                    policy_fingerprint=None,
+                    trunk_fingerprint=None,
+                    bank_schema_version=self.bank_schema_version,
+                    execution_profile_digest=self.execution_profile_digest,
+                    kv_layout=self.kv_layout,
+                    compute_mode=self.compute_mode,
+                    has_recurrent=True,
+                    gdn_boundaries=[],
+                    cache_snapshot_prefix_len=None,
+                    cache_source="ram",
+                    ssd_cache_hit=False,
+                    lazy_kv=False,
+                )
+                return SessionBankRestore(
+                    entry=bad_entry,
+                    cache=bad_cache,
+                    logits=logits,
+                    hidden=hidden,
+                    restored_nbytes=1024,
+                    restore_mode="clone",
+                    cache_source="ram",
+                )
+            ram_entry, c256 = self._ram_256_entry()
+            return SessionBankRestore(
+                entry=ram_entry,
+                cache=c256,
+                logits=logits,
+                hidden=hidden,
+                restored_nbytes=512,
+                restore_mode="reference_lease",
+                cache_source="ram",
+            )
+
+    bank = _FaultMatrixBank()
+    result: dict[str, Any] = {}
+
+    def _stop(cache, cached_len):
+        result["cached"] = int(cached_len)
+        result["cursor"] = None if cache is None else int(cache[0].offset)
+        result["empty"] = False if cache is None else gen._recurrent_entries_uninitialized(cache)
+        raise _Done
+
+    try:
+        if lane == "prefill":
+            cached_seen = [0]
+
+            def _sink(p):
+                if p.get("cached_tokens"):
+                    cached_seen[0] = int(p["cached_tokens"])
+
+            rt.forward_ar = lambda *a, cache, **kw: _stop(cache, cached_seen[0])
+            gen.restore_or_prefill_prompt_state(
+                rt,
+                prompt,
+                session_bank=bank,
+                session_id="s",
+                restore_mode="reference",
+                require_mtp_history=False,
+                store_prefix_snapshot=False,
+                prefill_callback=_sink,
+            )
+        else:
+            monkeypatch.setattr(bd_pkg, "resolve_block_drafter_path", lambda *a, **k: "/fake/drafter")
+            monkeypatch.setattr(
+                bd_pkg,
+                "load_or_cached_block_drafter",
+                lambda *a, **k: SimpleNamespace(spec=SimpleNamespace(context_window=512)),
+            )
+            monkeypatch.setattr(
+                bd_pkg,
+                "generate_block_draft",
+                lambda *a, **kw: _stop(kw["restored_cache"], kw["restored_length"]),
+            )
+            monkeypatch.setattr(serve_loop, "is_block_drafter_disabled_by_env", lambda: False)
+            gen._maybe_generate_block_draft(
+                rt,
+                prompt,
+                mode="mtp",
+                max_tokens=1,
+                sampler=SamplerConfig(temperature=0.0),
+                seed=0,
+                stop_token_ids={99},
+                token_callback=None,
+                prefill_callback=None,
+                vision_splice=None,
+                smode_session=None,
+                constraint=None,
+                first_token_logprobs_top_k=None,
+                session_bank=bank,
+                session_id="s",
+                session_restore_mode="reference",
+                speculation_mode="block-drafter",
+                store_prefix_snapshot=False,
+            )
+    except _Done:
+        pass
+    else:
+        raise AssertionError(f"Expected intercept on {lane}/{fault}/{qsa}, events={events}")
+
+    assert result["empty"] is False
+    assert near_full_decodes == 0
+    if fault == "valid":
+        assert result["cached"] == 1024
+        assert result["cursor"] == 1024
+        assert exact_decodes == 1
+        assert hits == 1
+    elif fault == "partial":
+        assert result["cached"] == 768
+        assert result["cursor"] == 768
+        assert exact_decodes == 0
+        assert hits == 1
+    elif fault == "partial-bad":
+        assert result["cached"] == 256
+        assert result["cursor"] == 256
+        assert exact_decodes == 0
+        assert hits == 0
+    elif fault == "extra" and not qsa:
+        # Promoted 1,025-row RAM entry MUST be rejected (never cached=1024 / cursor=1025)!
+        assert result["cached"] == 0
+        assert result["cursor"] in (0, None)
+        assert exact_decodes == 1
+        assert hits == 0
+    else:
+        # short / extra(QSA) / empty: rejected once, zero repeat decodes, RAM 256 wins!
+        assert result["cached"] == 256
+        assert result["cursor"] == 256
+        assert exact_decodes == 1
+        assert hits == 0
 
 
 def test_text_only_finalization_o1_zero_full_sequence_rescan_and_no_duplicate_tuple(
@@ -3009,10 +3725,12 @@ def test_reverse_prefill_stutter_active_peer_splits_chunk0_yields_and_preserves_
     assert no_double_yields == []  # No double-yield when callback handles it!
 
 
-def test_reverse_prefill_stutter_never_bisects_image_spans(monkeypatch: pytest.MonkeyPatch):
-    """Under active peer pacing, owner_prefill_spans preserves contiguous image
-    pad spans without bisecting them, and vision_splice.cursor assignment is
-    idempotent on resumed prefill."""
+def test_reverse_prefill_stutter_image_spans_and_idempotent_cursor(monkeypatch: pytest.MonkeyPatch):
+    """Coordinates with bounded image compute rules:
+    - A small contiguous image pad span (<= width) stays whole (never bisected).
+    - An oversized image pad span (> width) may split compute to stay within the
+      peer width budget while keeping all GDN checkpoints strictly outside images.
+    - ``vision_splice.cursor`` assignment is idempotent on resumed prefill."""
     monkeypatch.setattr(serve_loop, "_resolve_prefill_chunk_size", lambda total: 16)
     monkeypatch.setattr(
         serve_loop,
@@ -3023,25 +3741,52 @@ def test_reverse_prefill_stutter_never_bisects_image_spans(monkeypatch: pytest.M
         "mtplx.vision.splice.spliced_chunk_embeddings",
         lambda emb_fn, chunk_ids, splice: None,
     )
-    # Image pad run occupies indices [3..9) (id 999); peer limit=4 would cut at 4 and 8
-    # if image protection were missing.
+
+    # 1. Small image span [3..6) (3 pads <= peer limit 4): stays whole!
+    small_img_prompt = [1, 2, 3, 999, 999, 999, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    adapter_small, tm_small = _make_prefill_adapter(has_ssd_ple=False, vision_pad_id=999)
+    ctx_small = RoundContext(
+        0, 0, "vision-small", "prefill", len(small_img_prompt), 0, 4,
+        peer_prefill_limit=lambda: 4,
+    )
+    with round_context_scope(ctx_small):
+        adapter_small.prefill(small_img_prompt, tail=4, reserve_tokens=4)
+    cursor = 0
+    for chunk in tm_small.forward_chunks:
+        end = cursor + len(chunk)
+        assert not (3 < end < 6), f"chunk boundary {end} bisected small image span [3, 6)"
+        cursor = end
+    assert cursor == len(small_img_prompt)
+
+    # 2. Oversized image span [3..9) (6 pads > peer limit 4): compute completes cleanly
+    #    and every recorded GDN checkpoint stays strictly outside the image span [3, 9)!
     prompt = [1, 2, 3, 999, 999, 999, 999, 999, 999, 10, 11, 12, 13, 14, 15, 16]
     adapter, tm = _make_prefill_adapter(has_ssd_ple=False, vision_pad_id=999)
     ctx = RoundContext(
-        0, 0, "vision", "prefill", len(prompt), 0, 4,
+        0, 0, "vision-oversized", "prefill", len(prompt), 0, 4,
         peer_prefill_limit=lambda: 4,
     )
-    with round_context_scope(ctx):
-        adapter.prefill(prompt, tail=4, reserve_tokens=4)
-    # Verify NO chunk starts or ends strictly inside the [3..9) pad run!
-    cursor = 0
-    for chunk in tm.forward_chunks:
-        end = cursor + len(chunk)
-        assert not (3 < end < 9), f"chunk boundary {end} bisected image span [3, 9)"
-        cursor = end
-    assert cursor == len(prompt)
 
-    # Verify idempotent vision_splice.cursor when resuming with an already-advanced splice!
+    class _ImageAwareSink(list):
+        def __init__(self, spans):
+            super().__init__()
+            self.plan = SimpleNamespace(image_spans=tuple(spans))
+
+    img_sink = _ImageAwareSink([(3, 9)])
+    with round_context_scope(ctx):
+        adapter.prefill(
+            prompt,
+            tail=4,
+            reserve_tokens=4,
+            gdn_boundary_sink=img_sink,
+            gdn_boundary_edges=(4, 8, 12),
+        )
+    assert sum(len(c) for c in tm.forward_chunks) == len(prompt)
+    for boundary in img_sink:
+        pos = int(boundary[0])
+        assert not (3 < pos < 9), f"checkpoint boundary {pos} landed inside image span [3, 9)"
+
+    # 3. Verify idempotent vision_splice.cursor when resuming with an already-advanced splice!
     restored_cache = [_SyntheticKVLayer(dim=8), _SyntheticRecurrentLayer(dim=8)]
     restored_cache[0].append_tokens(prompt[:10])
     restored_cache[1].step_tokens(prompt[:10])
