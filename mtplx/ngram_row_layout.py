@@ -207,27 +207,36 @@ def find_model_ngram_source(model_dir: Path | str) -> dict[str, Any]:
     Distinguishes single planar ``ngram-table.safetensors`` from segmented or
     multi-shard layouts so segmented sources are always preserved intact.
     """
-    target = Path(model_dir).expanduser().resolve()
+    raw_target = Path(model_dir).expanduser()
+    target = raw_target.resolve()
     if target.is_file():
-        if _is_segmented_ngram_name(target.name):
+        raw_parent = raw_target.parent.resolve()
+        if _is_segmented_ngram_name(raw_target.name) or _is_segmented_ngram_name(target.name):
             return {
                 "kind": "segmented",
-                "model_dir": target.parent,
+                "model_dir": raw_parent,
+                "resolved_model_dir": target.parent,
                 "path": None,
                 "paths": (target,),
             }
-        if target.name.startswith("ngram-table-layer-"):
-            sibling_layers = sorted(target.parent.glob("ngram-table-layer-*.safetensors"))
-            if len(sibling_layers) > 1:
-                return {
-                    "kind": "segmented",
-                    "model_dir": target.parent,
-                    "path": None,
-                    "paths": tuple(p.resolve() for p in sibling_layers),
-                }
+        for check_name, check_dir in (
+            (raw_target.name, raw_parent),
+            (target.name, target.parent),
+        ):
+            if check_name.startswith("ngram-table-layer-"):
+                sibling_layers = sorted(check_dir.glob("ngram-table-layer-*.safetensors"))
+                if len(sibling_layers) > 1:
+                    return {
+                        "kind": "segmented",
+                        "model_dir": raw_parent,
+                        "resolved_model_dir": target.parent,
+                        "path": None,
+                        "paths": tuple(p.resolve() for p in sibling_layers),
+                    }
         return {
             "kind": "planar",
-            "model_dir": target.parent,
+            "model_dir": raw_parent,
+            "resolved_model_dir": target.parent,
             "path": target,
             "paths": (target,),
         }
@@ -616,11 +625,12 @@ def convert(
     progress_cb: Callable[[int, int], None] | None = None,
 ) -> dict:
     """Bounded-memory conversion; compare every row bit-for-bit before activation."""
-    source = source.resolve()
+    raw_source = Path(source).expanduser()
+    source = raw_source.resolve()
     output = output.absolute()
-    if _is_segmented_ngram_name(source.name):
+    if _is_segmented_ngram_name(raw_source.name) or _is_segmented_ngram_name(source.name):
         raise ValueError(
-            f"Segmented n-gram shard {source} cannot be converted individually; "
+            f"Segmented n-gram shard {raw_source} cannot be converted individually; "
             "segmented sources are preserved unchanged"
         )
     if output == source:
@@ -821,13 +831,21 @@ def optimize_ngram_for_model(
 
     source: Path = found["path"].resolve()
     pack_dir: Path = found["model_dir"].resolve()
+    resolved_pack_dir: Path = Path(
+        found.get("resolved_model_dir") or source.parent
+    ).resolve()
+    protected_dirs = (
+        (pack_dir,)
+        if resolved_pack_dir == pack_dir
+        else (pack_dir, resolved_pack_dir)
+    )
     if output_path is not None:
         explicit_out = Path(output_path).expanduser().resolve()
         if explicit_out.exists() and explicit_out.is_dir():
             raise ValueError(
                 f"output_path must be a file path, not a directory: {explicit_out}"
             )
-        if _is_within_dir(explicit_out, pack_dir) or explicit_out == source:
+        if any(_is_within_dir(explicit_out, d) for d in protected_dirs) or explicit_out == source:
             raise ValueError(
                 f"Interleaved n-gram cache must be placed outside model_dir ({pack_dir}), "
                 f"got {explicit_out}"
@@ -837,7 +855,7 @@ def optimize_ngram_for_model(
         src_ident = identity(source)
     else:
         cache_dir = default_cache_dir(output_dir)
-        if _is_within_dir(cache_dir, pack_dir):
+        if any(_is_within_dir(cache_dir, d) for d in protected_dirs):
             raise ValueError(
                 f"Interleaved n-gram cache must be placed outside model_dir ({pack_dir}), "
                 f"got {cache_dir}"

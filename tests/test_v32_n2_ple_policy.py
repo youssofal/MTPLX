@@ -1394,3 +1394,50 @@ def test_custom_output_dir_preserves_unrelated_manifest_json_on_build_and_reuse(
     dedicated = json.loads((custom_dir / "ngram-cache-manifest.json").read_text(encoding="utf-8"))
     assert dedicated["format"] == ngram_row_layout.FORMAT
     assert len(dedicated["entries"]) == 1
+
+
+def test_hf_snapshot_symlinks_reject_in_pack_output_and_shards(tmp_path: Path):
+    blobs = tmp_path / "hub" / "blobs"
+    snap = tmp_path / "hub" / "snapshots" / "rev1"
+    blobs.mkdir(parents=True)
+    snap.mkdir(parents=True)
+    ext_cache = tmp_path / "ext-cache"
+    ext_cache.mkdir()
+
+    # Build a real small table inside blobs/ with hash-only filename (no .safetensors shard name).
+    tmp_src_dir = tmp_path / "src-build"
+    built_src, _ = _write_real_small_ngram_pack(tmp_src_dir, rows=48)
+    blob_planar = blobs / "deadbeef0001"
+    blob_shard = blobs / "deadbeef0002"
+    blob_planar.write_bytes(built_src.read_bytes())
+    blob_shard.write_bytes(built_src.read_bytes())
+
+    link_planar = snap / "ngram-table.safetensors"
+    link_planar.symlink_to(blob_planar)
+    link_shard = snap / "ngram-table-shard-00001-of-00002.safetensors"
+    link_shard.symlink_to(blob_shard)
+
+    # 1. Symlinked planar table must reject output inside snapshot dir AND inside blobs dir (even on dry-run).
+    with pytest.raises(ValueError, match="outside model_dir"):
+        ngram_row_layout.optimize_ngram_for_model(
+            link_planar, output_dir=snap, dry_run=True
+        )
+    with pytest.raises(ValueError, match="outside model_dir"):
+        ngram_row_layout.optimize_ngram_for_model(
+            link_planar, output_dir=blobs, dry_run=True
+        )
+
+    # 2. Symlinked shard pointing to opaque blob must still be rejected as segmented (both optimizer & direct convert).
+    with pytest.raises(ValueError, match="Segmented"):
+        ngram_row_layout.optimize_ngram_for_model(
+            link_shard, output_dir=ext_cache, dry_run=True
+        )
+    with pytest.raises(ValueError, match="Segmented"):
+        ngram_row_layout.convert(link_shard, ext_cache / "out.safetensors")
+
+    # 3. External output for symlinked planar table succeeds cleanly using resolved blob identity.
+    res = ngram_row_layout.optimize_ngram_for_model(
+        link_planar, output_dir=ext_cache, dry_run=False
+    )
+    assert res["status"] == "optimized"
+    assert Path(res["output"]).parent.resolve() == ext_cache.resolve()
