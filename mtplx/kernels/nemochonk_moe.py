@@ -154,8 +154,8 @@ def _kernel_router_topk():
           desc.has_bias = params[3];
           desc.bias_in_logit_space = params[4];
           desc.routed_scale_bits = params[5];
-          desc.io_is_bf16 = params[6];
           desc._pad0 = 0u;
+          desc._pad1 = 0u;
           nemochonk_moe::moe_router_topk_impl(
               tg, router_logits, router_biases, topk_ids, topk_weights, desc,
               threadgroup_position_in_grid.x,
@@ -359,43 +359,68 @@ def moe_router_topk(
     routed_scale: float = 3.16,
     bias_space: str = "score",
 ) -> tuple[mx.array, mx.array]:
-    """Mistral ``NORMALIZED_SIGMOID`` top-k router with score/logit-space bias."""
-    dtype = router_logits.dtype
-    io_bf16 = _io_is_bf16(dtype)
+    """Mistral ``NORMALIZED_SIGMOID`` top-k router with FP32 logits and score/logit-space bias."""
+    if router_logits.dtype not in (mx.float32, mx.bfloat16, mx.float16):
+        raise TypeError(
+            f"Expected float32, bfloat16, or float16 router_logits, got {router_logits.dtype}"
+        )
+    if router_logits.ndim < 1:
+        raise ValueError(f"router_logits must have shape [..., E], got {router_logits.shape}")
     lead_shape = router_logits.shape[:-1]
     E = int(router_logits.shape[-1])
+    if E <= 0 or E > 1024:
+        raise ValueError(f"Router supports 1 <= E <= 1024, got E={E}")
+    k_val = int(top_k)
+    if k_val <= 0 or k_val > min(32, E):
+        raise ValueError(f"Router supports 1 <= top_k <= min(32, E), got top_k={k_val}, E={E}")
     T = 1
     for dim in lead_shape:
         T *= int(dim)
     if bias_space not in ("score", "logit"):
         raise ValueError(f"bias_space must be 'score' or 'logit', got {bias_space!r}")
+    if T == 0:
+        return (
+            mx.zeros((*lead_shape, k_val), dtype=mx.int32),
+            mx.zeros((*lead_shape, k_val), dtype=mx.float32),
+        )
     has_bias = router_biases is not None
-    bias_buf = (
-        mx.contiguous(router_biases.reshape(E).astype(mx.float32))
-        if has_bias
-        else mx.zeros((1,), dtype=mx.float32)
+    if has_bias:
+        if router_biases.dtype not in (mx.float32, mx.bfloat16, mx.float16):
+            raise TypeError(
+                f"Expected float32, bfloat16, or float16 router_biases, got {router_biases.dtype}"
+            )
+        if router_biases.size != E:
+            raise ValueError(f"router_biases size {router_biases.size} != E={E}")
+        bias_f32 = (
+            router_biases if router_biases.dtype == mx.float32 else router_biases.astype(mx.float32)
+        )
+        bias_buf = mx.contiguous(bias_f32.reshape(E))
+    else:
+        bias_buf = mx.zeros((1,), dtype=mx.float32)
+    logits_f32 = (
+        router_logits if router_logits.dtype == mx.float32 else router_logits.astype(mx.float32)
     )
+    logits_buf = mx.contiguous(logits_f32.reshape(T, E))
     params = mx.array(
         [
             T,
             E,
-            int(top_k),
+            k_val,
             1 if has_bias else 0,
             1 if bias_space == "logit" else 0,
             _float_to_u32(routed_scale),
-            io_bf16,
         ],
         dtype=mx.uint32,
     )
     ids, weights = _kernel_router_topk()(
-        inputs=[_as_u16_contiguous(router_logits.reshape(T, E), dtype), bias_buf, params],
+        inputs=[logits_buf, bias_buf, params],
         grid=(T * 128, 1, 1),
         threadgroup=(128, 1, 1),
-        output_shapes=[(T, int(top_k)), (T, int(top_k))],
+        output_shapes=[(T, k_val), (T, k_val)],
         output_dtypes=[mx.int32, mx.float32],
     )
     _ROUTE_COUNTERS["moe_router_topk"] += 1
-    return ids.reshape(*lead_shape, int(top_k)), weights.reshape(*lead_shape, int(top_k))
+    return ids.reshape(*lead_shape, k_val), weights.reshape(*lead_shape, k_val)
 
 
 def moe_build_paired_worklist(

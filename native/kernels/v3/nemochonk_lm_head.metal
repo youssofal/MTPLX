@@ -7,8 +7,8 @@
 // Features:
 //   - Honors `unemb_logits_in_fp32: true` with 0 B FP32 weight copy (-3.22 GB RAM!).
 //   - Dual-path full LM head:
-//       * Decode / verify (M = 1..8): vectorized 4-row weight-reusing GEMV -> FP32 logits.
-//       * Prefill / wide batch (M > 8): M5 Metal 4.0 MPP + M1-M4 Portable SIMD -> FP32 logits.
+//       * Exact direct FP32-accumulating GEMV across all widths (M = 1..N) -> FP32 logits.
+//       * Opt-in tiled MMA (M5 Metal 4.0 MPP + M1-M4 SIMD) with power-of-two rescaling.
 //   - Class-B Lossless draft-only shortlist:
 //       * Stage 1: Coarse 2-bit or 4-bit affine vocab scan (V=262,144 in V_TILE=512 chunks)
 //                  with fused bias * sum(x_group) -> per-tile top-R candidates (atomic-free).
@@ -55,6 +55,25 @@ template <typename Ptr>
 inline float nc_load16(Ptr ptr, uint64_t idx, bool is_bf16) {
   const uint16_t raw = ptr[idx];
   return is_bf16 ? bf16_bits_to_f32(raw) : float(as_type<half>(raw));
+}
+
+// Power-of-two dynamic rescaling into half without non-power-of-two division rounding.
+inline void nc_pow2_scale_pair(float amax, thread float& scale, thread float& inv_scale) {
+  if (amax == 0.0f) {
+    scale = 0.0f;
+    inv_scale = 0.0f;
+    return;
+  }
+  if (!is_finite_f32(amax)) {
+    scale = 1.0f;
+    inv_scale = 1.0f;
+    return;
+  }
+  const uint32_t bits = as_type<uint32_t>(amax);
+  const int32_t exp_unbiased = int32_t((bits >> 23) & 0xFFu) - 127;
+  const int32_t e = (exp_unbiased < -126) ? -126 : ((exp_unbiased > 126) ? 126 : exp_unbiased);
+  scale = as_type<float>(uint32_t(e + 127) << 23);
+  inv_scale = as_type<float>(uint32_t(127 - e) << 23);
 }
 
 struct LmHeadDesc {
@@ -255,7 +274,7 @@ inline void lm_head_f32_tiled_impl(
 #endif
 
   for (uint32_t k0 = 0u; k0 < desc.K; k0 += kLmPanelBK) {
-    // Load & row-normalize X[16, 32] (4 SGs x 4 rows = 16 rows).
+    // Load & power-of-two rescale X[16, 32] (4 SGs x 4 rows = 16 rows).
     #pragma unroll
     for (uint32_t r = 0u; r < 4u; ++r) {
       const uint32_t local_m = sg * 4u + r;
@@ -264,15 +283,19 @@ inline void lm_head_f32_tiled_impl(
       if (local_m < m_valid && gk < desc.K) {
         xv = nc_load16(x_in, uint64_t(m_tile_start + local_m) * uint64_t(desc.K) + uint64_t(gk), is_bf16);
       }
-      const float xmax = simd_max(fabs(xv));
-      const float inv_x = (xmax > 0.0f) ? (1.0f / xmax) : 0.0f;
+      float x_scale = 1.0f;
+      float inv_x = 1.0f;
+      if (is_bf16) {
+        const float xmax = simd_max(fabs(xv));
+        nc_pow2_scale_pair(xmax, x_scale, inv_x);
+      }
       tg.x[local_m * kLmPanelBK + lane] = half(xv * inv_x);
       if (lane == 0u) {
-        tg.x_scale[local_m] = xmax;
+        tg.x_scale[local_m] = x_scale;
       }
     }
 
-    // Load & row-normalize W[64, 32] (4 SGs x 16 rows = 64 rows).
+    // Load & power-of-two rescale W[64, 32] (4 SGs x 16 rows = 64 rows).
     #pragma unroll
     for (uint32_t r = 0u; r < 16u; ++r) {
       const uint32_t local_v = sg * 16u + r;
@@ -281,11 +304,15 @@ inline void lm_head_f32_tiled_impl(
       if (local_v < v_valid && gk < desc.K) {
         wv = nc_load16(w_in, uint64_t(v_tile_start + local_v) * uint64_t(desc.K) + uint64_t(gk), is_bf16);
       }
-      const float wmax = simd_max(fabs(wv));
-      const float inv_w = (wmax > 0.0f) ? (1.0f / wmax) : 0.0f;
+      float w_scale = 1.0f;
+      float inv_w = 1.0f;
+      if (is_bf16) {
+        const float wmax = simd_max(fabs(wv));
+        nc_pow2_scale_pair(wmax, w_scale, inv_w);
+      }
       tg.w[local_v * kLmPanelBK + lane] = half(wv * inv_w);
       if (lane == 0u) {
-        tg.w_scale[local_v] = wmax;
+        tg.w_scale[local_v] = w_scale;
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

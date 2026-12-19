@@ -166,6 +166,25 @@ inline float nc_round_io(float val, bool is_bf16) {
   return is_bf16 ? bf16_bits_to_f32(f32_to_bf16_bits(val)) : float(half(val));
 }
 
+// Power-of-two dynamic rescaling into half without non-power-of-two division rounding.
+inline void nc_pow2_scale_pair(float amax, thread float& scale, thread float& inv_scale) {
+  if (amax == 0.0f) {
+    scale = 0.0f;
+    inv_scale = 0.0f;
+    return;
+  }
+  if (!is_finite_f32(amax)) {
+    scale = 1.0f;
+    inv_scale = 1.0f;
+    return;
+  }
+  const uint32_t bits = as_type<uint32_t>(amax);
+  const int32_t exp_unbiased = int32_t((bits >> 23) & 0xFFu) - 127;
+  const int32_t e = (exp_unbiased < -126) ? -126 : ((exp_unbiased > 126) ? 126 : exp_unbiased);
+  scale = as_type<float>(uint32_t(e + 127) << 23);
+  inv_scale = as_type<float>(uint32_t(127 - e) << 23);
+}
+
 template <typename PtrU8>
 inline float nc_read_f32_le(PtrU8 ptr, uint64_t byte_off) {
   const uint32_t b0 = uint32_t(ptr[byte_off]);
@@ -280,7 +299,7 @@ struct DsaTopkDesc {
   uint32_t Q;
   uint32_t kv_len;
   uint32_t topk;
-  uint32_t _pad0;
+  uint32_t score_stride;
 };
 
 struct DsaMqaDecodeDesc {
@@ -808,7 +827,9 @@ inline void dsa_topk_select_impl(
     return;
   }
 
-  const uint64_t row_off = uint64_t(qi) * uint64_t(desc.kv_len);
+  const uint32_t row_stride =
+      (desc.score_stride >= desc.kv_len) ? desc.score_stride : desc.kv_len;
+  const uint64_t row_off = uint64_t(qi) * uint64_t(row_stride);
   const uint32_t chunk = (valid_len + 127u) >> 7;
   const uint32_t j_start = lid * chunk;
   const uint32_t j_end = min(valid_len, j_start + chunk);
@@ -1206,15 +1227,19 @@ inline void dsa_sparse_mqa_prefill_impl(
       q_reg[c] = v;
       local_max = max(local_max, fabs(v));
     }
-    const float qmax = simd_max(local_max);
-    const float inv_qmax = (qmax > 0.0f) ? (1.0f / qmax) : 0.0f;
+    float q_scale = 1.0f;
+    float inv_q = 1.0f;
+    if (is_bf16) {
+      const float qmax = simd_max(local_max);
+      nc_pow2_scale_pair(qmax, q_scale, inv_q);
+    }
     #pragma unroll
     for (uint32_t c = 0u; c < 8u; ++c) {
       const uint32_t d = c * 32u + lane;
-      tg.q_tile[h * kPrefillLD + d] = half(q_reg[c] * inv_qmax);
+      tg.q_tile[h * kPrefillLD + d] = half(q_reg[c] * inv_q);
     }
     if (lane == 0u) {
-      tg.q_scale[h] = qmax * sm_scale;
+      tg.q_scale[h] = q_scale * sm_scale;
       tg.m_row[h] = -INFINITY;
       tg.l_row[h] = 0.0f;
     }
@@ -1321,8 +1346,11 @@ inline void dsa_sparse_mqa_prefill_impl(
         const float sc0 = nc_read_f32_le(kv_fp8_cache, row_byte + 512u);
         const float sc1 = nc_read_f32_le(kv_fp8_cache, row_byte + 516u);
         const float smax = max(fabs(sc0), fabs(sc1));
-        const float r0 = (smax > 0.0f) ? (sc0 / smax) : 0.0f;
-        const float r1 = (smax > 0.0f) ? (sc1 / smax) : 0.0f;
+        float k_scale = 0.0f;
+        float inv_k_scale = 0.0f;
+        nc_pow2_scale_pair(smax, k_scale, inv_k_scale);
+        const float r0 = sc0 * inv_k_scale;
+        const float r1 = sc1 * inv_k_scale;
         #pragma unroll
         for (uint32_t c = 0u; c < 4u; ++c) {
           const uint32_t d = c * 32u + lane;
@@ -1334,7 +1362,7 @@ inline void dsa_sparse_mqa_prefill_impl(
           tg.kv_tile[kk * kPrefillLD + d] = half(kFp8E4M3Lut[kv_fp8_cache[row_byte + uint64_t(d)]] * r1);
         }
         if (lane == 0u) {
-          tg.kv_scale[kk] = smax;
+          tg.kv_scale[kk] = k_scale;
         }
       } else {
         const uint64_t row_u16 = uint64_t(slot) * 512u;
@@ -1347,15 +1375,19 @@ inline void dsa_sparse_mqa_prefill_impl(
           k_reg[c] = v;
           local_max = max(local_max, fabs(v));
         }
-        const float kmax = simd_max(local_max);
-        const float inv_k = (kmax > 0.0f) ? (1.0f / kmax) : 0.0f;
+        float k_scale = 1.0f;
+        float inv_k = 1.0f;
+        if (is_bf16) {
+          const float kmax = simd_max(local_max);
+          nc_pow2_scale_pair(kmax, k_scale, inv_k);
+        }
         #pragma unroll
         for (uint32_t c = 0u; c < 8u; ++c) {
           const uint32_t d = c * 32u + lane;
           tg.kv_tile[kk * kPrefillLD + d] = half(k_reg[c] * inv_k);
         }
         if (lane == 0u) {
-          tg.kv_scale[kk] = kmax;
+          tg.kv_scale[kk] = k_scale;
         }
       }
     }
@@ -1448,8 +1480,11 @@ inline void dsa_sparse_mqa_prefill_impl(
         const float sc0 = nc_read_f32_le(kv_fp8_cache, row_byte + 520u);
         const float sc1 = nc_read_f32_le(kv_fp8_cache, row_byte + 524u);
         const float smax = max(fabs(sc0), fabs(sc1));
-        const float r0 = (smax > 0.0f) ? (sc0 / smax) : 0.0f;
-        const float r1 = (smax > 0.0f) ? (sc1 / smax) : 0.0f;
+        float v_scale = 0.0f;
+        float inv_v_scale = 0.0f;
+        nc_pow2_scale_pair(smax, v_scale, inv_v_scale);
+        const float r0 = sc0 * inv_v_scale;
+        const float r1 = sc1 * inv_v_scale;
         #pragma unroll
         for (uint32_t c = 0u; c < 4u; ++c) {
           const uint32_t d = c * 32u + lane;
@@ -1463,7 +1498,7 @@ inline void dsa_sparse_mqa_prefill_impl(
               half(kFp8E4M3Lut[kv_fp8_cache[row_byte + 256u + uint64_t(d)]] * r1);
         }
         if (lane == 0u) {
-          tg.kv_scale[kk] = smax;
+          tg.kv_scale[kk] = v_scale;
         }
       } else {
         const uint64_t row_u16 = uint64_t(slot) * 512u + 256u;
@@ -1476,27 +1511,33 @@ inline void dsa_sparse_mqa_prefill_impl(
           v_reg[c] = v;
           local_max = max(local_max, fabs(v));
         }
-        const float vmax = simd_max(local_max);
-        const float inv_v = (vmax > 0.0f) ? (1.0f / vmax) : 0.0f;
+        float v_scale = 1.0f;
+        float inv_v = 1.0f;
+        if (is_bf16) {
+          const float vmax = simd_max(local_max);
+          nc_pow2_scale_pair(vmax, v_scale, inv_v);
+        }
         #pragma unroll
         for (uint32_t c = 0u; c < 8u; ++c) {
           const uint32_t d = c * 32u + lane;
           tg.kv_tile[kk * kPrefillLD + d] = half(v_reg[c] * inv_v);
         }
         if (lane == 0u) {
-          tg.kv_scale[kk] = vmax;
+          tg.kv_scale[kk] = v_scale;
         }
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Step 4: Online FlashAttention softmax per Q head + fold V dynamic scales into P_f16.
-    // Find tile max V scale so P_eff = P * (v_scale[k] / v_tile_max) stays strictly in [0, 1]!
-    float v_tile_max = 0.0f;
+    // Since every kv_scale[kk] is a power of two (or 0), v_tile_scale is an exact power of two.
+    float v_tile_raw = 0.0f;
     for (uint32_t kk = 0u; kk < kPrefillBK; ++kk) {
-      v_tile_max = max(v_tile_max, tg.kv_scale[kk]);
+      v_tile_raw = max(v_tile_raw, tg.kv_scale[kk]);
     }
-    const float inv_v_tile = (v_tile_max > 0.0f) ? (1.0f / v_tile_max) : 0.0f;
+    float v_tile_max = 0.0f;
+    float inv_v_tile = 0.0f;
+    nc_pow2_scale_pair(v_tile_raw, v_tile_max, inv_v_tile);
 
     // 16 heads processed across 16 threads (lid < 16); compute online softmax once in registers,
     // then barrier before writing p_f16 into the shared sp union.

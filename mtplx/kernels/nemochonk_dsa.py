@@ -112,6 +112,59 @@ def _as_u16_contiguous(arr: mx.array, dtype: mx.Dtype) -> mx.array:
     return mx.contiguous(arr).view(mx.uint16)
 
 
+def _validate_kv_len(physical_rows: int, kv_len: Optional[int], *, name: str) -> int:
+    if physical_rows < 0:
+        raise ValueError(f"{name} physical rows must be >= 0, got {physical_rows}")
+    eff_kv = physical_rows if kv_len is None else int(kv_len)
+    if eff_kv < 0 or eff_kv > physical_rows:
+        raise ValueError(
+            f"kv_len={eff_kv} out of bounds for {name} physical capacity {physical_rows} "
+            f"(must satisfy 0 <= kv_len <= {physical_rows})"
+        )
+    return eff_kv
+
+
+def _validate_idx_cache_fp8(k_idx_cache: mx.array) -> int:
+    if k_idx_cache.dtype != mx.uint8:
+        raise TypeError(
+            f"FP8 index cache must have dtype uint8, got {k_idx_cache.dtype}"
+        )
+    if k_idx_cache.ndim != 2 or int(k_idx_cache.shape[1]) != IDX_FP8_ROW_BYTES:
+        raise ValueError(
+            f"FP8 index cache must have shape [capacity, {IDX_FP8_ROW_BYTES}], "
+            f"got {k_idx_cache.shape}"
+        )
+    return int(k_idx_cache.shape[0])
+
+
+def _validate_kv_cache(kv_cache: mx.array, *, kv_is_fp8: bool) -> int:
+    if kv_is_fp8:
+        if kv_cache.dtype != mx.uint8:
+            raise TypeError(
+                f"FP8 KV cache (kv_is_fp8=True) must have dtype uint8, got {kv_cache.dtype}. "
+                "Pass kv_is_fp8=False for 16-bit MTP KV caches."
+            )
+        if kv_cache.ndim != 2 or int(kv_cache.shape[1]) != KV_FP8_ROW_BYTES:
+            raise ValueError(
+                f"FP8 KV cache must have shape [capacity, {KV_FP8_ROW_BYTES}], "
+                f"got {kv_cache.shape}"
+            )
+        return int(kv_cache.shape[0])
+    if kv_cache.dtype not in (mx.bfloat16, mx.float16):
+        raise TypeError(
+            f"16-bit KV cache (kv_is_fp8=False) must have dtype bfloat16 or float16, "
+            f"got {kv_cache.dtype}"
+        )
+    if kv_cache.ndim == 2 and int(kv_cache.shape[1]) == 512:
+        return int(kv_cache.shape[0])
+    if kv_cache.ndim == 3 and int(kv_cache.shape[1]) == 2 and int(kv_cache.shape[2]) == 256:
+        return int(kv_cache.shape[0])
+    raise ValueError(
+        f"16-bit KV cache must have shape [capacity, 512] or [capacity, 2, 256], "
+        f"got {kv_cache.shape}"
+    )
+
+
 @lru_cache(maxsize=2)
 def _load_dsa_header(force_simd: bool) -> str:
     common_path = _V3_SHADER_DIR / "mtplx_v3_common.h"
@@ -271,7 +324,7 @@ def _kernel_dsa_topk_select():
           desc.Q = params[0];
           desc.kv_len = params[1];
           desc.topk = params[2];
-          desc._pad0 = 0u;
+          desc.score_stride = params[3];
           nemochonk_dsa::dsa_topk_select_impl(
               tg, scores, q_positions, topk_indices, desc,
               threadgroup_position_in_grid.x,
@@ -516,17 +569,26 @@ def dsa_indexer_scores(
     k_block: int = 64,
 ) -> mx.array:
     """Compute tiled H=4 d=128 FP8 Lightning indexer causal scores ``[Q, kv_len]``."""
+    if q_fp8.dtype != mx.uint8:
+        raise TypeError(f"Expected uint8 q_fp8, got {q_fp8.dtype}")
+    if q_fp8.ndim != 3 or int(q_fp8.shape[1]) != 4 or int(q_fp8.shape[2]) != 128:
+        raise ValueError(f"Expected q_fp8 [Q, 4, 128], got {q_fp8.shape}")
     Q = int(q_fp8.shape[0])
-    eff_kv = int(k_idx_cache.shape[0]) if kv_len is None else int(kv_len)
+    if weights_scaled.shape != (Q, 4):
+        raise ValueError(f"Expected weights_scaled {(Q, 4)}, got {weights_scaled.shape}")
+    physical_rows = _validate_idx_cache_fp8(k_idx_cache)
+    eff_kv = _validate_kv_len(physical_rows, kv_len, name="k_idx_cache")
+    if Q == 0 or eff_kv == 0:
+        return mx.zeros((Q, eff_kv), dtype=mx.float32)
     kb = max(16, int(k_block))
     params = mx.array([Q, eff_kv, 4, 128, kb], dtype=mx.uint32)
     k_tgs = (eff_kv + kb - 1) // kb
     q_tgs = (Q + 7) // 8
     scores = _kernel_dsa_indexer_scores()(
         inputs=[
-            mx.contiguous(q_fp8.astype(mx.uint8)),
+            mx.contiguous(q_fp8),
             mx.contiguous(weights_scaled.astype(mx.float32)),
-            mx.contiguous(k_idx_cache.astype(mx.uint8)),
+            mx.contiguous(k_idx_cache),
             mx.contiguous(q_positions.reshape(Q).astype(mx.int32)),
             params,
         ],
@@ -547,10 +609,17 @@ def dsa_topk_select(
     kv_len: Optional[int] = None,
 ) -> mx.array:
     """Single-launch 100% atomic-free exact radix top-k selection ``[Q, topk]`` (int32)."""
+    if scores.ndim != 2:
+        raise ValueError(f"Expected 2D scores [Q, score_stride], got {scores.shape}")
     Q = int(scores.shape[0])
-    eff_kv = int(scores.shape[1]) if kv_len is None else int(kv_len)
+    score_stride = int(scores.shape[1])
+    eff_kv = _validate_kv_len(score_stride, kv_len, name="scores")
     k_val = int(topk)
-    params = mx.array([Q, eff_kv, k_val], dtype=mx.uint32)
+    if k_val < 0:
+        raise ValueError(f"topk must be >= 0, got {k_val}")
+    if Q == 0 or k_val == 0 or eff_kv == 0:
+        return mx.full((Q, k_val), -1, dtype=mx.int32)
+    params = mx.array([Q, eff_kv, k_val, score_stride], dtype=mx.uint32)
     indices = _kernel_dsa_topk_select()(
         inputs=[
             mx.contiguous(scores.astype(mx.float32)),
@@ -578,14 +647,29 @@ def dsa_indexer_select_topk(
     k_block: int = 64,
 ) -> mx.array:
     """Stream FP8 indexer scoring + exact top-k in bounded Q-tiles (<= 32 MB workspace)."""
+    if q_fp8.dtype != mx.uint8:
+        raise TypeError(f"Expected uint8 q_fp8, got {q_fp8.dtype}")
+    if q_fp8.ndim != 3 or int(q_fp8.shape[1]) != 4 or int(q_fp8.shape[2]) != 128:
+        raise ValueError(f"Expected q_fp8 [Q, 4, 128], got {q_fp8.shape}")
     Q = int(q_fp8.shape[0])
-    eff_kv = int(k_idx_cache.shape[0]) if kv_len is None else int(kv_len)
+    if weights_scaled.shape != (Q, 4):
+        raise ValueError(f"Expected weights_scaled {(Q, 4)}, got {weights_scaled.shape}")
+    physical_rows = _validate_idx_cache_fp8(k_idx_cache)
+    eff_kv = _validate_kv_len(physical_rows, kv_len, name="k_idx_cache")
     k_val = int(topk)
+    if k_val < 0:
+        raise ValueError(f"topk must be >= 0, got {k_val}")
+    if Q == 0 or k_val == 0 or eff_kv == 0:
+        return mx.full((Q, k_val), -1, dtype=mx.int32)
     if eff_kv <= k_val:
-        # Fast dense causal indices without computing scores.
+        # Fast dense causal indices clamped to min(pos + 1, kv_len) without computing scores.
         q_pos = q_positions.reshape(Q, 1).astype(mx.int32)
+        valid_limit = mx.minimum(
+            q_pos + mx.array(1, dtype=mx.int32),
+            mx.array(eff_kv, dtype=mx.int32),
+        )
         idx = mx.arange(k_val, dtype=mx.int32).reshape(1, k_val)
-        return mx.where(idx <= q_pos, idx, mx.array(-1, dtype=mx.int32))
+        return mx.where(idx < valid_limit, idx, mx.array(-1, dtype=mx.int32))
 
     # Bound score buffer <= ~32 MB: Q_chunk * eff_kv * 4 <= 32 MiB
     max_q_for_mem = max(1, (8 * 1024 * 1024) // max(1, eff_kv))
@@ -637,22 +721,34 @@ def dsa_sparse_mqa_decode(
     """Fused 16:1 d=256 NoPE sparse/dense MQA decode reading native 528 B/tok FP8 KV (or BF16/FP16)."""
     dtype = q.dtype
     io_bf16 = _io_is_bf16(dtype)
+    if q.ndim != 3:
+        raise ValueError(f"Expected q [Q, 16, 256], got {q.shape}")
     Q, Hq, D = (int(v) for v in q.shape)
     if Hq != 16 or D != 256:
         raise ValueError(f"Expected q [Q, 16, 256], got {q.shape}")
-    eff_kv = int(kv_cache.shape[0]) if kv_len is None else int(kv_len)
+    physical_rows = _validate_kv_cache(kv_cache, kv_is_fp8=kv_is_fp8)
+    eff_kv = _validate_kv_len(physical_rows, kv_len, name="kv_cache")
     use_topk = topk_indices is not None
-    topk = int(topk_indices.shape[1]) if use_topk else 0
+    if use_topk:
+        if topk_indices.ndim != 2 or int(topk_indices.shape[0]) != Q:
+            raise ValueError(
+                f"Expected topk_indices [Q={Q}, topk], got {topk_indices.shape}"
+            )
+        topk = int(topk_indices.shape[1])
+    else:
+        topk = 0
+    if Q == 0 or eff_kv == 0 or (use_topk and topk == 0):
+        return mx.zeros((Q, Hq, D), dtype=dtype)
     total_items = topk if use_topk else eff_kv
     sp = _choose_split_kv(Q, total_items, split_kv)
     sm_scale = (1.0 / math.sqrt(float(D))) if softmax_scale is None else float(softmax_scale)
 
     if kv_is_fp8:
-        kv_fp8_buf = mx.contiguous(kv_cache.astype(mx.uint8))
+        kv_fp8_buf = mx.contiguous(kv_cache)
         kv_f16_buf = mx.zeros((1,), dtype=mx.uint16)
     else:
         kv_fp8_buf = mx.zeros((1,), dtype=mx.uint8)
-        kv_f16_buf = _as_u16_contiguous(kv_cache.reshape(int(kv_cache.shape[0]), 512), dtype)
+        kv_f16_buf = _as_u16_contiguous(kv_cache.reshape(physical_rows, 512), dtype)
 
     topk_buf = (
         mx.contiguous(topk_indices.reshape(Q, topk).astype(mx.int32))
@@ -722,20 +818,32 @@ def dsa_sparse_mqa_prefill(
     """Dual-path MMA 16:1 d=256 NoPE sparse/dense MQA prefill (M5 MPP + M1-M4 SIMD)."""
     dtype = q.dtype
     io_bf16 = _io_is_bf16(dtype)
+    if q.ndim != 3:
+        raise ValueError(f"Expected q [Q, 16, 256], got {q.shape}")
     Q, Hq, D = (int(v) for v in q.shape)
     if Hq != 16 or D != 256:
         raise ValueError(f"Expected q [Q, 16, 256], got {q.shape}")
-    eff_kv = int(kv_cache.shape[0]) if kv_len is None else int(kv_len)
+    physical_rows = _validate_kv_cache(kv_cache, kv_is_fp8=kv_is_fp8)
+    eff_kv = _validate_kv_len(physical_rows, kv_len, name="kv_cache")
     use_topk = topk_indices is not None
-    topk = int(topk_indices.shape[1]) if use_topk else 0
+    if use_topk:
+        if topk_indices.ndim != 2 or int(topk_indices.shape[0]) != Q:
+            raise ValueError(
+                f"Expected topk_indices [Q={Q}, topk], got {topk_indices.shape}"
+            )
+        topk = int(topk_indices.shape[1])
+    else:
+        topk = 0
+    if Q == 0 or eff_kv == 0 or (use_topk and topk == 0):
+        return mx.zeros((Q, Hq, D), dtype=dtype)
     sm_scale = (1.0 / math.sqrt(float(D))) if softmax_scale is None else float(softmax_scale)
 
     if kv_is_fp8:
-        kv_fp8_buf = mx.contiguous(kv_cache.astype(mx.uint8))
+        kv_fp8_buf = mx.contiguous(kv_cache)
         kv_f16_buf = mx.zeros((1,), dtype=mx.uint16)
     else:
         kv_fp8_buf = mx.zeros((1,), dtype=mx.uint8)
-        kv_f16_buf = _as_u16_contiguous(kv_cache.reshape(int(kv_cache.shape[0]), 512), dtype)
+        kv_f16_buf = _as_u16_contiguous(kv_cache.reshape(physical_rows, 512), dtype)
 
     topk_buf = (
         mx.contiguous(topk_indices.reshape(Q, topk).astype(mx.int32))

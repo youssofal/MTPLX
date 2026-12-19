@@ -848,7 +848,7 @@ def wide_residual_read_norm(
     norm_weight: Optional[mx.array] = None,
     *,
     eps: float = 1e-5,
-    round_factors: bool = False,
+    round_factors: bool = True,
 ) -> mx.array:
     """Single-pass 3-stream independent-sigmoid read (+ optional fused RMSNorm).
 
@@ -896,7 +896,7 @@ def wide_residual_read2_norm(
     norm_weight_b: mx.array,
     *,
     eps: float = 1e-5,
-    round_factors: bool = False,
+    round_factors: bool = True,
 ) -> tuple[mx.array, mx.array]:
     """Single-pass dual wide-residual read + dual RMSNorm (Shortcut MoE FFN + router input)."""
     dtype = x_streams.dtype
@@ -987,6 +987,7 @@ def wide_residual_write_read_norm(
     max_forget: float = 0.1,
     eps: float = 1e-5,
     round_weights: bool = False,
+    round_read_factors: bool = True,
 ) -> tuple[mx.array, mx.array]:
     """Single-pass fused residual write + next-sublayer read (+ optional RMSNorm)."""
     dtype = x_streams.dtype
@@ -999,7 +1000,7 @@ def wide_residual_write_read_norm(
     has_extra = extra_update is not None
     apply_norm = next_norm_weight is not None
     flags = (1 if has_extra else 0) | (2 if round_weights else 0)
-    read_flags = 1 if apply_norm else 0
+    read_flags = (1 if apply_norm else 0) | (2 if round_read_factors else 0)
     extra_u16 = (
         _as_u16_contiguous(extra_update.reshape(N, H), dtype)
         if has_extra

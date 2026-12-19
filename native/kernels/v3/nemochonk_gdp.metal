@@ -123,9 +123,9 @@ struct WideResidualWriteDesc {
   uint32_t H;                 // hidden_dim (3072)
   uint32_t max_forget_bits;   // float bits (0.1)
   uint32_t io_is_bf16;
-  uint32_t flags;             // bit 0: add extra_update; bit 1: round weights to io dtype
+  uint32_t flags;             // bit 0: add extra_update; bit 1: round write/retention weights to io dtype
   uint32_t eps_bits;          // used by fused write+read_norm
-  uint32_t read_flags;        // bit 0: apply RMSNorm on fused next-read
+  uint32_t read_flags;        // bit 0: apply RMSNorm on fused next-read; bit 1: round next-read factors to io dtype
 };
 
 // Address-space agnostic 16-bit / FP32 scalar readers.
@@ -696,6 +696,7 @@ inline void wide_residual_read_norm_impl(
                     nc_load16(x_streams, row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d), is_bf16),
                     acc);
         }
+        acc = nc_round_io(acc, is_bf16);
         sq_local = fma(acc, acc, sq_local);
       }
       h_reg[slot] = acc;
@@ -735,6 +736,7 @@ inline void wide_residual_read_norm_impl(
                 nc_load16(x_streams, row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d), is_bf16),
                 acc);
     }
+    acc = nc_round_io(acc, is_bf16);
     sq_local = fma(acc, acc, sq_local);
   }
   const float sg_sq = simd_sum(sq_local);
@@ -759,6 +761,7 @@ inline void wide_residual_read_norm_impl(
                 nc_load16(x_streams, row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d), is_bf16),
                 acc);
     }
+    acc = nc_round_io(acc, is_bf16);
     const float gamma = nc_load16(norm_weight, uint64_t(d), is_bf16);
     nc_store16(out, out_row_base + uint64_t(d), acc * inv_rms * gamma, is_bf16);
   }
@@ -823,6 +826,8 @@ inline void wide_residual_read2_norm_impl(
           acc_a = fma(fa[s], xv, acc_a);
           acc_b = fma(fb[s], xv, acc_b);
         }
+        acc_a = nc_round_io(acc_a, is_bf16);
+        acc_b = nc_round_io(acc_b, is_bf16);
         sq_a = fma(acc_a, acc_a, sq_a);
         sq_b = fma(acc_b, acc_b, sq_b);
       }
@@ -871,6 +876,8 @@ inline void wide_residual_read2_norm_impl(
       acc_a = fma(fa[s], xv, acc_a);
       acc_b = fma(fb[s], xv, acc_b);
     }
+    acc_a = nc_round_io(acc_a, is_bf16);
+    acc_b = nc_round_io(acc_b, is_bf16);
     sq_a = fma(acc_a, acc_a, sq_a);
     sq_b = fma(acc_b, acc_b, sq_b);
   }
@@ -901,6 +908,8 @@ inline void wide_residual_read2_norm_impl(
       acc_a = fma(fa[s], xv, acc_a);
       acc_b = fma(fb[s], xv, acc_b);
     }
+    acc_a = nc_round_io(acc_a, is_bf16);
+    acc_b = nc_round_io(acc_b, is_bf16);
     const float ga = nc_load16(norm_weight_a, uint64_t(d), is_bf16);
     const float gb = nc_load16(norm_weight_b, uint64_t(d), is_bf16);
     nc_store16(out_a, out_row_base + uint64_t(d), acc_a * inv_a * ga, is_bf16);
@@ -985,6 +994,7 @@ inline void wide_residual_write_read_norm_impl(
   const bool has_extra = (desc.flags & 1u) != 0u;
   const bool round_w = (desc.flags & 2u) != 0u;
   const bool apply_norm = (desc.read_flags & 1u) != 0u;
+  const bool round_read = (desc.read_flags & 2u) != 0u;
   const float max_forget = as_type<float>(desc.max_forget_bits);
   const float eps = as_type<float>(desc.eps_bits);
   const uint32_t S = min(desc.S, kWideMaxStreams);
@@ -998,7 +1008,7 @@ inline void wide_residual_write_read_norm_impl(
     float f = nc_sigmoid(float(next_read_logit[s]));
     w_reg[s] = round_w ? nc_round_io(w, is_bf16) : w;
     r_reg[s] = round_w ? nc_round_io(r, is_bf16) : r;
-    f_reg[s] = round_w ? nc_round_io(f, is_bf16) : f;
+    f_reg[s] = round_read ? nc_round_io(f, is_bf16) : f;
   }
 
   const uint64_t row_stream_base = uint64_t(row) * uint64_t(desc.S) * uint64_t(desc.H);
@@ -1024,6 +1034,7 @@ inline void wide_residual_write_read_norm_impl(
           const float stored_val = nc_round_io(updated, is_bf16);
           h_acc = fma(f_reg[s], stored_val, h_acc);
         }
+        h_acc = nc_round_io(h_acc, is_bf16);
         sq_local = fma(h_acc, h_acc, sq_local);
       }
       h_reg[slot] = h_acc;
@@ -1078,6 +1089,7 @@ inline void wide_residual_write_read_norm_impl(
       nc_store16(x_out, idx, updated, is_bf16);
       h_acc = fma(f_reg[s], nc_round_io(updated, is_bf16), h_acc);
     }
+    h_acc = nc_round_io(h_acc, is_bf16);
     sq_local = fma(h_acc, h_acc, sq_local);
   }
   if (!apply_norm) {
@@ -1110,6 +1122,7 @@ inline void wide_residual_write_read_norm_impl(
       const uint64_t idx = row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d);
       h_acc = fma(f_reg[s], nc_load16(x_out, idx, is_bf16), h_acc);
     }
+    h_acc = nc_round_io(h_acc, is_bf16);
     const float gamma = nc_load16(next_norm_weight, uint64_t(d), is_bf16);
     nc_store16(next_out, row_base + uint64_t(d), h_acc * inv_rms * gamma, is_bf16);
   }

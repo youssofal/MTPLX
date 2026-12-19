@@ -6,8 +6,9 @@ Wraps ``native/kernels/v3/nemochonk_lm_head.metal`` through ``mx.fast.metal_kern
 
   - :func:`lm_head_f32` : Fused BF16/FP16 -> FP32 LM head honoring
     ``unemb_logits_in_fp32: true`` with 0 B FP32 weight copy (-3.22 GB RAM!).
-    Auto-dispatches vectorized decode GEMV (M <= 8) vs dual-path MMA tiled
-    (M5 Metal 4.0 MPP + M1-M4 Portable SIMD).
+    Uses exact direct FP32-accumulating GEMV across all widths (M = 1..N) for
+    exact target verification, with opt-in power-of-two rescaled MMA tiling
+    (``force_tiled=True``).
   - :func:`lm_head_shortlist_q24` : Draft-only 2-bit / 4-bit affine vocab scan
     + atomic-free global top-R merge (R = 32 default).
   - :func:`lm_head_exact_rerank` : Exact FP32 rerank of ONLY the top-R shortlist
@@ -248,6 +249,8 @@ def lm_head_f32(
     force_tiled: bool = False,
 ) -> mx.array:
     """Fused BF16/FP16 -> FP32 LM head (0 B FP32 weight copy)."""
+    if weight.ndim != 2:
+        raise ValueError(f"Expected 2D weight [V, K], got {weight.shape}")
     dtype = weight.dtype
     io_bf16 = _io_is_bf16(dtype)
     lead_shape = x.shape[:-1]
@@ -258,11 +261,13 @@ def lm_head_f32(
     M = 1
     for dim in lead_shape:
         M *= int(dim)
+    if M == 0 or V == 0:
+        return mx.zeros((*lead_shape, V), dtype=mx.float32)
     params = mx.array([M, V, K, io_bf16], dtype=mx.uint32)
     x_u16 = _as_u16_contiguous(x.reshape(M, K), dtype)
     w_u16 = _as_u16_contiguous(weight, dtype)
 
-    if not force_tiled and M <= 8:
+    if not force_tiled:
         v_tgs = (V + 3) // 4
         m_tgs = (M + 3) // 4
         logits = _kernel_lm_head_decode()(
@@ -322,16 +327,50 @@ def lm_head_shortlist_q24(
         raise ValueError(f"Shortlist group_size must be 32 or 64, got {group_size}")
     if not (1 <= int(top_r) <= 64):
         raise ValueError(f"top_r must be in 1..64, got {top_r}")
+    if w_packed.dtype != mx.uint32:
+        raise TypeError(f"w_packed must have dtype uint32, got {w_packed.dtype}")
+    if w_packed.ndim != 2:
+        raise ValueError(f"w_packed must be 2D [V, words_per_row], got {w_packed.shape}")
 
     dtype = scales.dtype
     io_bf16 = _io_is_bf16(dtype)
+    if biases.dtype != dtype:
+        raise TypeError(f"biases dtype {biases.dtype} != scales dtype {dtype}")
     lead_shape = x.shape[:-1]
     K = int(x.shape[-1])
+    if K <= 0 or (K % int(group_size)) != 0:
+        raise ValueError(f"x dim K={K} must be a positive multiple of group_size={group_size}")
+    num_groups = K // int(group_size)
+    if num_groups > 256:
+        raise ValueError(f"K // group_size = {num_groups} exceeds max 256 shortlist groups")
     V = int(w_packed.shape[0])
+    if V <= 0:
+        raise ValueError(f"w_packed must have V > 0, got {w_packed.shape}")
+    expected_words = (K * int(bits)) // 32
+    if int(w_packed.shape[1]) != expected_words:
+        raise ValueError(
+            f"w_packed width {int(w_packed.shape[1])} != expected {expected_words} "
+            f"for K={K}, bits={bits}"
+        )
+    if scales.shape != (V, num_groups):
+        raise ValueError(
+            f"scales shape {scales.shape} != expected {(V, num_groups)} "
+            f"for V={V}, K={K}, group_size={group_size}"
+        )
+    if biases.shape != (V, num_groups):
+        raise ValueError(
+            f"biases shape {biases.shape} != expected {(V, num_groups)} "
+            f"for V={V}, K={K}, group_size={group_size}"
+        )
     M = 1
     for dim in lead_shape:
         M *= int(dim)
     R = min(int(top_r), V)
+    if M == 0:
+        return (
+            mx.zeros((*lead_shape, R), dtype=mx.int32),
+            mx.zeros((*lead_shape, R), dtype=mx.float32),
+        )
     num_tiles = (V + _SHORTLIST_V_TILE - 1) // _SHORTLIST_V_TILE
 
     tile_params = mx.array(
@@ -341,7 +380,7 @@ def lm_head_shortlist_q24(
     tile_vals, tile_ids = _kernel_shortlist_tile()(
         inputs=[
             _as_u16_contiguous(x.reshape(M, K), dtype),
-            mx.contiguous(w_packed.astype(mx.uint32)),
+            mx.contiguous(w_packed),
             _as_u16_contiguous(scales, dtype),
             _as_u16_contiguous(biases, dtype),
             tile_params,
@@ -377,15 +416,25 @@ def lm_head_exact_rerank(
     cand_ids: mx.array,
 ) -> mx.array:
     """Compute exact FP32 logits for ONLY the ``R`` shortlist candidates against full ``weight_full``."""
+    if weight_full.ndim != 2:
+        raise ValueError(f"Expected 2D weight_full [V, K], got {weight_full.shape}")
     dtype = weight_full.dtype
     io_bf16 = _io_is_bf16(dtype)
     lead_shape = x.shape[:-1]
+    if cand_ids.shape[:-1] != lead_shape:
+        raise ValueError(
+            f"cand_ids leading shape {cand_ids.shape[:-1]} != x leading shape {lead_shape}"
+        )
     K = int(x.shape[-1])
-    V = int(weight_full.shape[0])
+    V, Kw = int(weight_full.shape[0]), int(weight_full.shape[1])
+    if K != Kw:
+        raise ValueError(f"x dim {K} != weight_full K {Kw}")
     R = int(cand_ids.shape[-1])
     M = 1
     for dim in lead_shape:
         M *= int(dim)
+    if M == 0 or R == 0:
+        return mx.zeros((*lead_shape, R), dtype=mx.float32)
     params = mx.array([M, V, K, R, io_bf16], dtype=mx.uint32)
     r_tgs = (R + 3) // 4
     exact_logits = _kernel_exact_rerank()(

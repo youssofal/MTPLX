@@ -76,6 +76,25 @@ inline float nc_round_io(float val, bool is_bf16) {
   return is_bf16 ? bf16_bits_to_f32(f32_to_bf16_bits(val)) : float(half(val));
 }
 
+// Power-of-two dynamic rescaling into half without non-power-of-two division rounding.
+inline void nc_pow2_scale_pair(float amax, thread float& scale, thread float& inv_scale) {
+  if (amax == 0.0f) {
+    scale = 0.0f;
+    inv_scale = 0.0f;
+    return;
+  }
+  if (!is_finite_f32(amax)) {
+    scale = 1.0f;
+    inv_scale = 1.0f;
+    return;
+  }
+  const uint32_t bits = as_type<uint32_t>(amax);
+  const int32_t exp_unbiased = int32_t((bits >> 23) & 0xFFu) - 127;
+  const int32_t e = (exp_unbiased < -126) ? -126 : ((exp_unbiased > 126) ? 126 : exp_unbiased);
+  scale = as_type<float>(uint32_t(e + 127) << 23);
+  inv_scale = as_type<float>(uint32_t(127 - e) << 23);
+}
+
 inline float e8m0_to_f32(uint8_t e) {
   if (e == 255u) {
     return quiet_nan_f32();
@@ -126,8 +145,8 @@ struct MoeRouterDesc {
   uint32_t has_bias;
   uint32_t bias_in_logit_space;  // 0: score + bias (Mistral default); 1: logit + bias
   uint32_t routed_scale_bits;    // float bits (3.16)
-  uint32_t io_is_bf16;
   uint32_t _pad0;
+  uint32_t _pad1;
 };
 
 struct MoeWorklistDesc {
@@ -231,18 +250,17 @@ inline void moe_router_topk_impl(
   if (t >= desc.T || desc.E == 0u || desc.E > 1024u || desc.top_k == 0u || desc.top_k > 32u) {
     return;
   }
-  const bool is_bf16 = (desc.io_is_bf16 != 0u);
   const bool has_bias = (desc.has_bias != 0u);
   const bool bias_logit = (desc.bias_in_logit_space != 0u);
   const float routed_scale = as_type<float>(desc.routed_scale_bits);
   const uint64_t row_off = uint64_t(t) * uint64_t(desc.E);
 
   for (uint32_t e = lid; e < desc.E; e += 128u) {
-    const float logit = nc_load16(router_logits, row_off + uint64_t(e), is_bf16);
+    const float logit = float(router_logits[row_off + uint64_t(e)]);
     const float score = 1.0f / (1.0f + exp(-logit));
     float key = score;
     if (has_bias) {
-      const float b = router_biases[e];
+      const float b = float(router_biases[e]);
       key = bias_logit ? (logit + b) : (score + b);
     }
     tg.scores[e] = score;
@@ -800,7 +818,7 @@ inline void moe_mxfp4_panel_impl(
   for (uint32_t k0 = 0u; k0 < desc.K; k0 += kPanelBK) {
     const uint32_t g = k0 >> 5;
 
-    // 1. Load & dynamically row-normalize X tile [32, 32] (full FP32 dynamic range in half!).
+    // 1. Load & power-of-two rescale X tile [32, 32] into half (zero mantissa rounding!).
     #pragma unroll
     for (uint32_t r = 0u; r < 8u; ++r) {
       const uint32_t local_m = sg * 8u + r;
@@ -814,11 +832,15 @@ inline void moe_mxfp4_panel_impl(
           x_val = nc_load16(x_in, uint64_t(x_row) * uint64_t(desc.K) + uint64_t(gk), is_bf16);
         }
       }
-      const float xmax = simd_max(fabs(x_val));
-      const float inv_x = (xmax > 0.0f) ? (1.0f / xmax) : 0.0f;
+      float x_scale = 1.0f;
+      float inv_x = 1.0f;
+      if (is_bf16) {
+        const float xmax = simd_max(fabs(x_val));
+        nc_pow2_scale_pair(xmax, x_scale, inv_x);
+      }
       tg.x[local_m * kPanelBK + lane] = half(x_val * inv_x);
       if (lane == 0u) {
-        tg.x_scale[local_m] = xmax;
+        tg.x_scale[local_m] = x_scale;
       }
     }
 
@@ -979,7 +1001,7 @@ inline void moe_csr_offsets_impl(
 // --- MTPLX_STANDALONE_ENTRY_POINTS ---
 
 kernel void nemochonk_moe_router_topk(
-    const device uint16_t* router_logits [[buffer(0)]],
+    const device float* router_logits [[buffer(0)]],
     const device float* router_biases [[buffer(1)]],
     device int32_t* topk_ids [[buffer(2)]],
     device float* topk_weights [[buffer(3)]],

@@ -30,10 +30,12 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import importlib.util
 import math
 import os
 import re
 import subprocess
+import sys
 import time
 import tomllib
 from pathlib import Path
@@ -74,16 +76,15 @@ METAL_STANDARDS = (
     "metal4.0",
 )
 
-COMPETITOR_RE = re.compile(
-    r"\b("
-    r"omlx|mlx[-_]serve|vllm(?:[-_]metal)?|llama\.cpp|llama[-_]cpp|"
-    r"ollama|lm\s*studio|lmstudio|splash\s*\d|uzu|dflash[-_]mlx|"
-    r"sglang|tensorrt[-_]llm|exllamav2|warpgrid|oxil|strata"
-    r")\b",
-    re.IGNORECASE,
-)
 
-PRIVATE_PATH_RE = re.compile(r"/Users/(?:youssof|davidtai)\b", re.IGNORECASE)
+def _load_repo_hygiene_guards():
+    """Reuse existing repository Law 4 regexes without duplicating forbidden literals."""
+    guard_path = REPO_ROOT / "tests" / "test_v3_packaging_fresh_install.py"
+    spec = importlib.util.spec_from_file_location("_mtplx_repo_hygiene_guards", guard_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.COMPETITOR_RE, mod.PROVENANCE_RE, mod.PRIVATE_PATH_RE
 
 
 @contextlib.contextmanager
@@ -161,33 +162,40 @@ def test_nemochonk_metal_offline_compile_matrix(
 
 
 def test_nemochonk_static_invariants_and_law4_cleanroom() -> None:
+    competitor_re, provenance_re, private_path_re = _load_repo_hygiene_guards()
     targets = [V3_KERNEL_DIR / name for name in NEMOCHONK_SHADERS]
     targets += [REPO_ROOT / "mtplx" / "kernels" / name for name in NEMOCHONK_WRAPPERS]
     targets += [
         REPO_ROOT / "setup.py",
-        REPO_ROOT / "pyproject.toml",
         REPO_ROOT / "native" / "CMakeLists.txt",
+        Path(__file__).resolve(),
     ]
     for path in targets:
         assert path.is_file(), f"Missing deliverable file: {path}"
         raw = path.read_text(encoding="utf-8")
-        assert PRIVATE_PATH_RE.search(raw) is None, f"Private path found in {path}"
-        scan_text = raw
-        if path.name == "pyproject.toml":
-            # Exclude retained legacy vllm_metal package-data declaration (matches test_v3_packaging_fresh_install.py).
-            scan_text = re.sub(r'"vllm_metal[^"]*"(?:\s*=\s*\[[^\]]*\])?', "", scan_text)
-        assert COMPETITOR_RE.search(scan_text) is None, f"Competitor name found in {path}"
+        assert private_path_re.search(raw) is None, f"Private path found in {path}"
+        assert competitor_re.search(raw) is None, f"Forbidden third-party engine name found in {path}"
+        assert provenance_re.search(raw) is None, f"Forbidden provenance marker found in {path}"
         if path.suffix == ".metal":
             code = _strip_cpp_comments(raw)
             plain_chars = re.findall(r"(?<!signed\s)(?<!unsigned\s)\bchar\b", code)
             assert not plain_chars, f"Plain `char` found in {path.name}"
             assert "atomic_" not in code, f"Global atomic found in {path.name}"
             assert "pick >> 3" not in code, f"Hardcoded top_k=8 shift found in {path.name}"
-        elif path.suffix == ".py":
+        elif path.suffix == ".py" and path.parent.name == "kernels":
             # Verify all threadgroup launches stay <= 256 threads (strictly <= M1 704 limit).
             for m in re.finditer(r"threadgroup=\((\d+),\s*(\d+),\s*(\d+)\)", raw):
                 tg_size = int(m.group(1)) * int(m.group(2)) * int(m.group(3))
                 assert tg_size <= 704, f"Threadgroup {tg_size} exceeds M1 704 limit in {path.name}"
+
+    attr = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "check_ai_attribution.py")],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert attr.returncode == 0, f"Attribution guard failed:\n{attr.stdout}\n{attr.stderr}"
 
 
 def test_nemochonk_packaging_registration(tmp_path: Path) -> None:
@@ -481,21 +489,21 @@ def test_wide_residual_3stream_parity(dtype: mx.Dtype) -> None:
     upd = _rng_mx(rng, (N, H), dtype, scale=0.5)
     extra = _rng_mx(rng, (N, H), dtype, scale=0.5)
 
-    # Read + RMSNorm
+    # Read + RMSNorm (reference rounds sigmoid read factors to stream dtype AND completed mix before mean square)
     out_r = nc_gdp.wide_residual_read_norm(streams, read_la, nw_a, eps=1e-5)
-    f_a = mx.sigmoid(read_la)
-    h_a = mx.sum(streams.astype(mx.float32) * f_a[None, :, None], axis=1)
+    f_a = mx.sigmoid(read_la).astype(dtype).astype(mx.float32)
+    h_a = mx.sum(streams.astype(mx.float32) * f_a[None, :, None], axis=1).astype(dtype).astype(mx.float32)
     inv_a = mx.rsqrt(mx.mean(h_a * h_a, axis=-1, keepdims=True) + 1e-5)
     ref_a = (h_a * inv_a * nw_a.astype(mx.float32)[None, :]).astype(dtype)
 
     # Dual read2 + RMSNorm
     out_2a, out_2b = nc_gdp.wide_residual_read2_norm(streams, read_la, read_lb, nw_a, nw_b, eps=1e-5)
-    f_b = mx.sigmoid(read_lb)
-    h_b = mx.sum(streams.astype(mx.float32) * f_b[None, :, None], axis=1)
+    f_b = mx.sigmoid(read_lb).astype(dtype).astype(mx.float32)
+    h_b = mx.sum(streams.astype(mx.float32) * f_b[None, :, None], axis=1).astype(dtype).astype(mx.float32)
     inv_b = mx.rsqrt(mx.mean(h_b * h_b, axis=-1, keepdims=True) + 1e-5)
     ref_b = (h_b * inv_b * nw_b.astype(mx.float32)[None, :]).astype(dtype)
 
-    # Write with extra_update
+    # Write with extra_update (write & retention coefficients remain FP32!)
     max_forget = 0.1
     out_w = nc_gdp.wide_residual_write(streams, upd, write_l, ret_l, extra_update=extra, max_forget=max_forget)
     w_fac = 2.0 * mx.sigmoid(write_l)
@@ -503,11 +511,11 @@ def test_wide_residual_3stream_parity(dtype: mx.Dtype) -> None:
     u_sum = upd.astype(mx.float32) + extra.astype(mx.float32)
     ref_w = (streams.astype(mx.float32) * r_fac[None, :, None] + u_sum[:, None, :] * w_fac[None, :, None]).astype(dtype)
 
-    # Fused write + next read + RMSNorm
+    # Fused write + next read + RMSNorm (FP32 write/retention, rounded read factors + rounded mix!)
     out_fw, out_fn = nc_gdp.wide_residual_write_read_norm(
         streams, upd, write_l, ret_l, read_lb, nw_b, extra_update=extra, max_forget=max_forget, eps=1e-5
     )
-    h_next = mx.sum(ref_w.astype(mx.float32) * f_b[None, :, None], axis=1)
+    h_next = mx.sum(ref_w.astype(mx.float32) * f_b[None, :, None], axis=1).astype(dtype).astype(mx.float32)
     inv_n = mx.rsqrt(mx.mean(h_next * h_next, axis=-1, keepdims=True) + 1e-5)
     ref_fn = (h_next * inv_n * nw_b.astype(mx.float32)[None, :]).astype(dtype)
 
@@ -519,6 +527,107 @@ def test_wide_residual_3stream_parity(dtype: mx.Dtype) -> None:
     assert float(mx.max(mx.abs(out_w.astype(mx.float32) - ref_w.astype(mx.float32)))) < tol
     assert float(mx.max(mx.abs(out_fw.astype(mx.float32) - ref_w.astype(mx.float32)))) < tol
     assert float(mx.max(mx.abs(out_fn.astype(mx.float32) - ref_fn.astype(mx.float32)))) < tol
+
+
+def test_wide_residual_reference_rounding_points() -> None:
+    """Verify exact wide-residual read factor + completed-mix rounding and FP32 write/retention."""
+    H = 3072
+    ones_h = mx.ones((H,), dtype=mx.bfloat16)
+    # 1. Exact [+1, -1, 0] streams with read logits [1/256, 0, 0]:
+    #    Both BF16-rounded sigmoid factors are 0.5 -> exact 0.0 across all 3 norm paths!
+    s_cancel = mx.stack(
+        [
+            mx.ones((1, H), dtype=mx.bfloat16),
+            -mx.ones((1, H), dtype=mx.bfloat16),
+            mx.zeros((1, H), dtype=mx.bfloat16),
+        ],
+        axis=1,
+    )
+    read_l = mx.array([1.0 / 256.0, 0.0, 0.0], dtype=mx.float32)
+    out_r = nc_gdp.wide_residual_read_norm(s_cancel, read_l, ones_h, eps=1e-5)
+    out_2a, out_2b = nc_gdp.wide_residual_read2_norm(s_cancel, read_l, read_l, ones_h, ones_h, eps=1e-5)
+    zeros_u = mx.zeros((1, H), dtype=mx.bfloat16)
+    write_zero = mx.zeros((3,), dtype=mx.float32)
+    ret_keep = mx.array([20.0, 20.0, 20.0], dtype=mx.float32)
+    _, out_fn = nc_gdp.wide_residual_write_read_norm(
+        s_cancel, zeros_u, write_zero, ret_keep, read_l, ones_h, max_forget=0.1, eps=1e-5
+    )
+    mx.eval(out_r, out_2a, out_2b, out_fn)
+    assert float(mx.max(mx.abs(out_r.astype(mx.float32)))) == 0.0
+    assert float(mx.max(mx.abs(out_2a.astype(mx.float32)))) == 0.0
+    assert float(mx.max(mx.abs(out_2b.astype(mx.float32)))) == 0.0
+    assert float(mx.max(mx.abs(out_fn.astype(mx.float32)))) == 0.0
+
+    # 2. Completed-mix rounding point (read factors exact [1.0, 1.0, 0.5] in BF16):
+    #    stream0 = 1.0, stream1 = [2^-9 for first half, 3*2^-9 for second half]
+    #    BF16-rounded mix is [1.0, 1.0078125] (distinct from unrounded [1.001953125, 1.005859375]).
+    half_h = H // 2
+    s1_np = np.concatenate(
+        [np.full(half_h, 2.0**-9, dtype=np.float32), np.full(H - half_h, 3.0 * (2.0**-9), dtype=np.float32)]
+    )
+    s_mix = mx.stack(
+        [
+            mx.ones((1, H), dtype=mx.bfloat16),
+            mx.array(s1_np, dtype=mx.float32).astype(mx.bfloat16).reshape(1, H),
+            mx.zeros((1, H), dtype=mx.bfloat16),
+        ],
+        axis=1,
+    )
+    read_exact = mx.array([20.0, 20.0, 0.0], dtype=mx.float32)
+    m_r = nc_gdp.wide_residual_read_norm(s_mix, read_exact, ones_h, eps=1e-5)
+    m_2a, m_2b = nc_gdp.wide_residual_read2_norm(s_mix, read_exact, read_exact, ones_h, ones_h, eps=1e-5)
+    _, m_fn = nc_gdp.wide_residual_write_read_norm(
+        s_mix, zeros_u, write_zero, ret_keep, read_exact, ones_h, max_forget=0.1, eps=1e-5
+    )
+    f_ex = mx.sigmoid(read_exact).astype(mx.bfloat16).astype(mx.float32)
+    h_rounded = mx.sum(s_mix.astype(mx.float32) * f_ex[None, :, None], axis=1).astype(mx.bfloat16).astype(mx.float32)
+    ref_mix = (h_rounded * mx.rsqrt(mx.mean(h_rounded * h_rounded, axis=-1, keepdims=True) + 1e-5)).astype(mx.bfloat16)
+    mx.eval(m_r, m_2a, m_2b, m_fn, ref_mix)
+    assert float(mx.max(mx.abs(m_r.astype(mx.float32) - ref_mix.astype(mx.float32)))) == 0.0
+    assert float(mx.max(mx.abs(m_2a.astype(mx.float32) - ref_mix.astype(mx.float32)))) == 0.0
+    assert float(mx.max(mx.abs(m_2b.astype(mx.float32) - ref_mix.astype(mx.float32)))) == 0.0
+    assert float(mx.max(mx.abs(m_fn.astype(mx.float32) - ref_mix.astype(mx.float32)))) == 0.0
+
+    # 3. Fused write/read preserves FP32 write and retention coefficients (NOT rounded to BF16):
+    #    write_logit = 1/128 -> 2*sigmoid(1/128) = 1.0039062... (would round to 1.0 in BF16!)
+    #    retention_logit = 0 with max_forget = 2^-8 -> r = 1 - 2^-9 (would round to 1.0 in BF16!)
+    s_wtest = mx.stack(
+        [
+            -mx.ones((1, H), dtype=mx.bfloat16),
+            mx.ones((1, H), dtype=mx.bfloat16),
+            mx.zeros((1, H), dtype=mx.bfloat16),
+        ],
+        axis=1,
+    )
+    upd_w = mx.ones((1, H), dtype=mx.bfloat16)
+    w_logit = mx.array([1.0 / 128.0, 0.0, 0.0], dtype=mx.float32)
+    r_logit = mx.array([20.0, 0.0, 20.0], dtype=mx.float32)
+    x_fw, _ = nc_gdp.wide_residual_write_read_norm(
+        s_wtest, upd_w, w_logit, r_logit, read_l, ones_h, max_forget=2.0**-8, eps=1e-5
+    )
+    # Stream 0: fma(1.0039062, 1.0, 1.0 * (-1.0)) = +0.00390625 (0.0 if write coeff were BF16-rounded!)
+    # Stream 1: fma(1.0, 1.0, (1 - 2^-9) * 1.0) = 1.998046875 vs check cancellation with upd = -1.0:
+    x_rtest = mx.stack(
+        [
+            mx.ones((1, H), dtype=mx.bfloat16),
+            mx.zeros((1, H), dtype=mx.bfloat16),
+            mx.zeros((1, H), dtype=mx.bfloat16),
+        ],
+        axis=1,
+    )
+    x_fr, _ = nc_gdp.wide_residual_write_read_norm(
+        x_rtest,
+        -mx.ones((1, H), dtype=mx.bfloat16),
+        mx.zeros((3,), dtype=mx.float32),
+        mx.zeros((3,), dtype=mx.float32),
+        read_l,
+        ones_h,
+        max_forget=2.0**-8,
+        eps=1e-5,
+    )
+    mx.eval(x_fw, x_fr)
+    assert float(mx.min(x_fw[0, 0].astype(mx.float32))) > 3e-3
+    assert float(mx.max(x_fr[0, 0].astype(mx.float32))) < -1e-3
 
 
 # ===========================================================================
@@ -677,6 +786,87 @@ def test_dsa_layernorm_fp8_cache_indexer_and_exact_topk(dtype: mx.Dtype) -> None
     assert np.array_equal(np.array(tied_idx)[0], np.arange(2048, dtype=np.int32))
 
 
+def test_dsa_padded_score_stride_kv_bounds_and_cache_guards() -> None:
+    """Verify padded score row stride, short-context clamp, oversize kv_len, and format guards."""
+    # 1. Padded 2-row score matrix [2, 2050] with logical kv_len = 2049, topk = 2048:
+    #    Row 0 padding = -inf; Row 1 valid scores descend from 2048..0, padding = +1e9.
+    #    Row 1 MUST keep ID 0 (best score) and drop ID 2048 (and ignore padding ID 2049)!
+    scores_np = np.full((2, 2050), -np.inf, dtype=np.float32)
+    scores_np[0, :2048] = np.arange(2048, dtype=np.float32)
+    scores_np[1, :2049] = np.arange(2048, -1, -1, dtype=np.float32)
+    scores_np[1, 2049] = 1e9
+    q_pos = mx.array([2047, 2048], dtype=mx.int32)
+    sel = nc_dsa.dsa_topk_select(mx.array(scores_np), q_pos, topk=2048, kv_len=2049)
+    mx.eval(sel)
+    sel_np = np.array(sel)
+    assert np.array_equal(sel_np[0], np.arange(2048, dtype=np.int32))
+    row1_set = set(sel_np[1].tolist())
+    assert len(row1_set) == 2048
+    assert 0 in row1_set, "Padded score stride shifted row 1 and dropped best ID 0"
+    assert 2048 not in row1_set, "Worst valid ID 2048 should have been dropped"
+    assert 2049 not in row1_set, "Padding slot 2049 past kv_len=2049 leaked into selection"
+    assert row1_set == set(range(2048))
+
+    # 2. Short-context shortcut MUST clamp to min(pos + 1, kv_len)
+    q_fp8_small = mx.zeros((4, 4, 128), dtype=mx.uint8)
+    w_small = mx.ones((4, 4), dtype=mx.float32)
+    k_idx_16 = mx.zeros((16, 132), dtype=mx.uint8)
+    q_pos_clamp = mx.array([-1, 4, 10, 50], dtype=mx.int32)
+    short_sel = nc_dsa.dsa_indexer_select_topk(
+        q_fp8_small, w_small, k_idx_16, q_pos_clamp, kv_len=10, topk=32
+    )
+    mx.eval(short_sel)
+    short_np = np.array(short_sel)
+    assert np.all(short_np[0] == -1)
+    assert np.array_equal(short_np[1, :5], np.arange(5, dtype=np.int32)) and np.all(short_np[1, 5:] == -1)
+    assert np.array_equal(short_np[2, :10], np.arange(10, dtype=np.int32)) and np.all(short_np[2, 10:] == -1)
+    assert np.array_equal(short_np[3, :10], np.arange(10, dtype=np.int32)) and np.all(short_np[3, 10:] == -1)
+
+    # 3. Oversize / negative kv_len & cache format mixups rejected at host boundary (zero GPU dispatch!)
+    nc_dsa.reset_route_counters()
+    q_fp8_1 = mx.zeros((1, 4, 128), dtype=mx.uint8)
+    w_1 = mx.ones((1, 4), dtype=mx.float32)
+    q_pos_2048 = mx.array([2048], dtype=mx.int32)
+    k_idx_2048 = mx.zeros((2048, 132), dtype=mx.uint8)
+    kv_fp8_2048 = mx.zeros((2048, 528), dtype=mx.uint8)
+    kv_mtp_16 = mx.zeros((16, 512), dtype=mx.bfloat16)
+    q_mqa_1 = mx.zeros((1, 16, 256), dtype=mx.bfloat16)
+
+    with pytest.raises(ValueError, match="out of bounds"):
+        nc_dsa.dsa_indexer_scores(q_fp8_1, w_1, k_idx_2048, q_pos_2048, kv_len=2049)
+    with pytest.raises(ValueError, match="out of bounds"):
+        nc_dsa.dsa_indexer_scores(q_fp8_1, w_1, k_idx_2048, q_pos_2048, kv_len=-1)
+    with pytest.raises(ValueError, match="out of bounds"):
+        nc_dsa.dsa_topk_select(mx.array(scores_np), q_pos, topk=2048, kv_len=2051)
+    with pytest.raises(ValueError, match="out of bounds"):
+        nc_dsa.dsa_indexer_select_topk(q_fp8_1, w_1, k_idx_2048, q_pos_2048, kv_len=2049, topk=2048)
+    with pytest.raises(ValueError, match="out of bounds"):
+        nc_dsa.dsa_indexer_select_topk(q_fp8_1, w_1, k_idx_2048, q_pos_2048, kv_len=2049, topk=4096)
+    with pytest.raises(ValueError, match="out of bounds"):
+        nc_dsa.dsa_sparse_mqa_decode(q_mqa_1, kv_fp8_2048, q_pos_2048, kv_len=2049, kv_is_fp8=True)
+    with pytest.raises(ValueError, match="out of bounds"):
+        nc_dsa.dsa_sparse_mqa_prefill(q_mqa_1, kv_fp8_2048, q_pos_2048, kv_len=2049, kv_is_fp8=True)
+
+    # Cache format mixups (16-bit MTP cache passed as FP8, wrong uint8 widths, FP8 passed as 16-bit)
+    with pytest.raises(TypeError, match="uint8"):
+        nc_dsa.dsa_sparse_mqa_decode(q_mqa_1, kv_mtp_16, mx.array([0], dtype=mx.int32), kv_is_fp8=True)
+    with pytest.raises(TypeError, match="uint8"):
+        nc_dsa.dsa_sparse_mqa_prefill(q_mqa_1, kv_mtp_16, mx.array([0], dtype=mx.int32), kv_is_fp8=True)
+    with pytest.raises(ValueError, match="528"):
+        nc_dsa.dsa_sparse_mqa_decode(
+            q_mqa_1, mx.zeros((16, 512), dtype=mx.uint8), mx.array([0], dtype=mx.int32), kv_is_fp8=True
+        )
+    with pytest.raises(TypeError, match="bfloat16 or float16"):
+        nc_dsa.dsa_sparse_mqa_decode(q_mqa_1, kv_fp8_2048, mx.array([0], dtype=mx.int32), kv_is_fp8=False)
+    with pytest.raises(TypeError, match="uint8"):
+        nc_dsa.dsa_indexer_scores(q_fp8_1, w_1, mx.zeros((16, 132), dtype=mx.bfloat16), mx.array([0], dtype=mx.int32))
+    with pytest.raises(ValueError, match="132"):
+        nc_dsa.dsa_indexer_scores(q_fp8_1, w_1, mx.zeros((16, 128), dtype=mx.uint8), mx.array([0], dtype=mx.int32))
+
+    # Zero GPU dispatches occurred across all invalid calls!
+    assert all(cnt == 0 for cnt in nc_dsa.route_counters().values())
+
+
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_dsa_sparse_mqa_decode_and_dual_path_mma_prefill(dtype: mx.Dtype) -> None:
     rng = np.random.default_rng(505)
@@ -791,12 +981,12 @@ def _ref_mxfp4_latent_moe(
 def test_moe_router_and_mxfp4_latent_all_paths(dtype: mx.Dtype) -> None:
     rng = np.random.default_rng(606)
 
-    # 1. Exact 512E top-10 NORMALIZED_SIGMOID + score-space bias router parity
+    # 1. Exact 512E top-10 NORMALIZED_SIGMOID + score-space bias router parity (FP32 logits directly!)
     T_r, E_r, top_k = 4, 512, 10
-    logits = _rng_mx(rng, (T_r, E_r), dtype, scale=1.5)
+    logits_f32 = mx.array(rng.standard_normal((T_r, E_r)).astype(np.float32) * 1.5, dtype=mx.float32)
     biases = mx.array(rng.uniform(-0.3, 0.3, size=(E_r,)).astype(np.float32))
-    ids_m, wts_m = nc_moe.moe_router_topk(logits, biases, top_k=top_k, routed_scale=3.16, bias_space="score")
-    scores_r = mx.sigmoid(logits.astype(mx.float32))
+    ids_m, wts_m = nc_moe.moe_router_topk(logits_f32, biases, top_k=top_k, routed_scale=3.16, bias_space="score")
+    scores_r = mx.sigmoid(logits_f32)
     keys_r = scores_r + biases[None, :]
     order = mx.argsort(-keys_r, axis=-1)[:, :top_k].astype(mx.int32)
     sel_sc = mx.take_along_axis(scores_r, order, axis=-1)
@@ -804,6 +994,46 @@ def test_moe_router_and_mxfp4_latent_all_paths(dtype: mx.Dtype) -> None:
     mx.eval(ids_m, wts_m, order, wts_r)
     assert np.array_equal(np.array(ids_m), np.array(order))
     assert float(mx.max(mx.abs(wts_m - wts_r))) < 1e-5
+
+    # Close-pair FP32 precision check:
+    # Slots 0..8 = 2.0, slot 9 = 1.0 (+ bias 1e-5), slot 10 = 1.0 + 2^-12 (bias 0), rest = -2.0.
+    # BF16/FP16 pre-rounding collapses slot 10 to 1.0 and picks slot 9; FP32 MUST pick slot 10!
+    close_logits_np = np.full((1, 512), -2.0, dtype=np.float32)
+    close_logits_np[0, :9] = 2.0
+    close_logits_np[0, 9] = 1.0
+    close_logits_np[0, 10] = 1.0 + (2.0**-12)
+    close_bias_np = np.zeros((512,), dtype=np.float32)
+    close_bias_np[9] = 1e-5
+    close_ids, close_wts = nc_moe.moe_router_topk(
+        mx.array(close_logits_np, dtype=mx.float32),
+        mx.array(close_bias_np, dtype=mx.float32),
+        top_k=10,
+        routed_scale=3.16,
+        bias_space="score",
+    )
+    mx.eval(close_ids, close_wts)
+    close_ids_list = np.array(close_ids)[0].tolist()
+    assert close_ids_list == [0, 1, 2, 3, 4, 5, 6, 7, 8, 10], (
+        f"FP32 close-pair router picked {close_ids_list}, expected slot 10 instead of slot 9"
+    )
+
+    # Also verify exact power-of-two rescaling in MXFP4 panel on repeating [1, 3] . [-3, 1] * (1/8) == 0.0
+    x_zero = mx.array(np.tile(np.array([1.0, 3.0], dtype=np.float32), 384).reshape(1, 768)).astype(dtype)
+    # E2M1 nibble encoding: -3.0 -> 0xD (low nibble), +1.0 -> 0x2 (high nibble) => byte 0x2D
+    w1_zero_u8 = mx.full((2, 64, 384), 0x2D, dtype=mx.uint8)
+    w1_zero_sc = mx.full((2, 64, 24), 124, dtype=mx.uint8)  # 2^(124 - 127) = 1/8
+    ids_zero = mx.zeros((1, 1), dtype=mx.int32)
+    up_paired = nc_moe.moe_mxfp4_up_act(x_zero, w1_zero_u8, w1_zero_sc, ids_zero, apply_act=False)
+    up_mpp = nc_moe.moe_mxfp4_up_act(
+        x_zero, w1_zero_u8, w1_zero_sc, ids_zero, apply_act=False, force_panel=True, use_mpp=True
+    )
+    up_simd = nc_moe.moe_mxfp4_up_act(
+        x_zero, w1_zero_u8, w1_zero_sc, ids_zero, apply_act=False, force_panel=True, use_mpp=False
+    )
+    mx.eval(up_paired, up_mpp, up_simd)
+    assert float(mx.max(mx.abs(up_paired.astype(mx.float32)))) == 0.0
+    assert float(mx.max(mx.abs(up_mpp.astype(mx.float32)))) == 0.0
+    assert float(mx.max(mx.abs(up_simd.astype(mx.float32)))) == 0.0
 
     # 2. Exact MXFP4 768 -> 4096 -> 768 Latent MoE parity across:
     #    - Paired-expert dedup (M=1..4)
@@ -874,18 +1104,51 @@ def test_lm_head_f32_and_class_b_lossless_shortlist(dtype: mx.Dtype) -> None:
     x_tile = _rng_mx(rng, (16, K), dtype, scale=0.5)
     mx.eval(w_full, x_dec, x_tile)
 
-    # 1. Full BF16/FP16 -> FP32 LM head (decode, M5 NAX MPP tiled, M1-M4 SIMD tiled)
+    # 1. Full BF16/FP16 -> FP32 LM head: default exact direct FP32 across M=1..16 + opt-in power-of-two tiled
     ref_dec = x_dec.astype(mx.float32) @ w_full.astype(mx.float32).T
     ref_tile = x_tile.astype(mx.float32) @ w_full.astype(mx.float32).T
     out_dec = nc_lm.lm_head_f32(x_dec, w_full)
+    out_wide = nc_lm.lm_head_f32(x_tile, w_full)
     out_mpp = nc_lm.lm_head_f32(x_tile, w_full, use_mpp=True, force_tiled=True)
     out_simd = nc_lm.lm_head_f32(x_tile, w_full, use_mpp=False, force_tiled=True)
-    mx.eval(ref_dec, ref_tile, out_dec, out_mpp, out_simd)
+    mx.eval(ref_dec, ref_tile, out_dec, out_wide, out_mpp, out_simd)
 
-    assert out_dec.dtype == mx.float32 and out_mpp.dtype == mx.float32 and out_simd.dtype == mx.float32
+    assert (
+        out_dec.dtype == mx.float32
+        and out_wide.dtype == mx.float32
+        and out_mpp.dtype == mx.float32
+        and out_simd.dtype == mx.float32
+    )
     assert float(mx.max(mx.abs(out_dec - ref_dec))) < 2e-4
-    assert float(mx.max(mx.abs(out_mpp - ref_tile))) < 3e-2
-    assert float(mx.max(mx.abs(out_simd - ref_tile))) < 3e-2
+    assert float(mx.max(mx.abs(out_wide - ref_tile))) < 2e-4
+    assert float(mx.max(mx.abs(out_mpp - ref_tile))) < 5e-3
+    assert float(mx.max(mx.abs(out_simd - ref_tile))) < 5e-3
+
+    # Identical-row M=1 vs M=9 greedy parity check:
+    # x[:3] = [1, 3, 1], w[0,:3] = [1, 0, 1/8192], w[1,:3] = [0, 1/4, 1/4].
+    # Exact logits are [1.0001220703125, 1.0], winning token 0 at BOTH M=1 and M=9!
+    x1_np = np.zeros((1, K), dtype=np.float32)
+    x1_np[0, :3] = [1.0, 3.0, 1.0]
+    w_cmp_np = np.zeros((64, K), dtype=np.float32)
+    w_cmp_np[0, :3] = [1.0, 0.0, 1.0 / 8192.0]
+    w_cmp_np[1, :3] = [0.0, 0.25, 0.25]
+    x1_cmp = mx.array(x1_np, dtype=mx.float32).astype(dtype)
+    x9_cmp = mx.repeat(x1_cmp, 9, axis=0)
+    w_cmp = mx.array(w_cmp_np, dtype=mx.float32).astype(dtype)
+    nc_lm.reset_route_counters()
+    logits_m1 = nc_lm.lm_head_f32(x1_cmp, w_cmp)
+    logits_m9 = nc_lm.lm_head_f32(x9_cmp, w_cmp)
+    logits_m9_mpp = nc_lm.lm_head_f32(x9_cmp, w_cmp, use_mpp=True, force_tiled=True)
+    logits_m9_simd = nc_lm.lm_head_f32(x9_cmp, w_cmp, use_mpp=False, force_tiled=True)
+    mx.eval(logits_m1, logits_m9, logits_m9_mpp, logits_m9_simd)
+    assert nc_lm.route_counters()["lm_head_f32_decode"] == 2
+    assert float(logits_m1[0, 0]) == 1.0001220703125 and float(logits_m1[0, 1]) == 1.0
+    assert float(mx.max(mx.abs(logits_m9 - logits_m1))) == 0.0
+    assert np.all(np.argmax(np.array(logits_m9), axis=-1) == 0)
+    assert float(mx.max(mx.abs(logits_m9_mpp[:, :2] - logits_m1[:, :2]))) == 0.0
+    assert float(mx.max(mx.abs(logits_m9_simd[:, :2] - logits_m1[:, :2]))) == 0.0
+    assert np.all(np.argmax(np.array(logits_m9_mpp), axis=-1) == 0)
+    assert np.all(np.argmax(np.array(logits_m9_simd), axis=-1) == 0)
 
     # 2. Draft-only 2-bit and 4-bit shortlist + exact top-32 rerank
     for bits in (2, 4):
@@ -946,10 +1209,15 @@ def test_lm_head_f32_and_class_b_lossless_shortlist(dtype: mx.Dtype) -> None:
         target_mx = mx.array(target_spiked, dtype=mx.float32)
 
         for temp in (1.0, 0.0):
+            q_cand = (
+                cand_probs
+                if temp > 0
+                else nc_lm.apply_native_sampling_probs(exact_logits, temperature=0.0)
+            )
             ver = nc_lm.exact_speculative_verify_probs(
                 target_mx,
                 sorted_ids,
-                cand_probs if temp > 0 else nc_lm.apply_native_sampling_probs(exact_logits, temperature=0.0),
+                q_cand,
                 temperature=temp,
                 top_p=1.0,
                 min_p=0.005,
@@ -957,12 +1225,65 @@ def test_lm_head_f32_and_class_b_lossless_shortlist(dtype: mx.Dtype) -> None:
             )
             p_full = ver["target_probs"]
             q_full = ver["draft_full_probs"]
+            acc_p = ver["accept_probs"]
             res_p = ver["residual_probs"]
             e_acc = ver["expected_accept"]
-            # Marginal speculative distribution: P_spec(v) = min(p(v), q(v)) + (1 - E[acc]) * residual(v)
+
+            # Validate returned acceptance ratios directly AND reconstruct marginal distribution from them!
+            p_at_cand = mx.take_along_axis(p_full, sorted_ids, axis=-1)
+            expected_ratios = mx.where(
+                q_cand > 0.0,
+                mx.minimum(mx.ones_like(q_cand), p_at_cand / mx.maximum(q_cand, 1e-30)),
+                mx.zeros_like(q_cand),
+            )
+            acc_mass_cand = q_cand * acc_p
+            e_acc_from_ratios = mx.sum(acc_mass_cand, axis=-1)
+            p_acc_via_ratios = mx.zeros_like(p_full)
+            row_idx = mx.broadcast_to(mx.arange(3, dtype=mx.int32).reshape(3, 1), sorted_ids.shape)
+            p_acc_via_ratios = p_acc_via_ratios.at[row_idx, sorted_ids].add(acc_mass_cand)
+            p_spec_via_ratios = p_acc_via_ratios + (1.0 - e_acc_from_ratios)[:, None] * res_p
             p_spec = mx.minimum(p_full, q_full) + (1.0 - e_acc)[:, None] * res_p
-            mx.eval(p_full, p_spec)
+            mx.eval(
+                p_full, acc_p, expected_ratios, e_acc, e_acc_from_ratios, p_spec_via_ratios, p_spec
+            )
+            assert float(mx.min(acc_p)) >= 0.0 and float(mx.max(acc_p)) <= 1.0
+            assert float(mx.max(mx.abs(acc_p - expected_ratios))) < 1e-6
+            assert float(mx.max(mx.abs(e_acc_from_ratios - e_acc))) < 1e-6
+            assert float(mx.max(mx.abs(p_spec_via_ratios - p_full))) < 1e-6
             assert float(mx.max(mx.abs(p_spec - p_full))) < 1e-6
+
+
+def test_lm_head_shortlist_and_rerank_host_guards() -> None:
+    """Verify cheap host shape/dtype guards reject mismatched shortlist/rerank buffers before dispatch."""
+    V, K = 512, 3072
+    w_full = mx.zeros((V, K), dtype=mx.bfloat16)
+    wq2, sc2, bi2 = nc_lm.quantize_shortlist_head(w_full, bits=2, group_size=64)
+    x = mx.zeros((1, K), dtype=mx.bfloat16)
+    cand_ids = mx.zeros((1, 32), dtype=mx.int32)
+    mx.eval(wq2, sc2, bi2)
+
+    nc_lm.reset_route_counters()
+    # 2-bit packed head (192 words) scanned as 4-bit (expects 384 words) MUST fail before dispatch
+    with pytest.raises(ValueError, match="w_packed width"):
+        nc_lm.lm_head_shortlist_q24(x, wq2, sc2, bi2, bits=4, group_size=64, top_r=32)
+    # Wrong group_size (scales/biases built for gs=64 -> 48 groups, passed as gs=32 -> expects 96)
+    with pytest.raises(ValueError, match="scales shape"):
+        nc_lm.lm_head_shortlist_q24(x, wq2, sc2, bi2, bits=2, group_size=32, top_r=32)
+    # Wrong biases shape
+    with pytest.raises(ValueError, match="biases shape"):
+        nc_lm.lm_head_shortlist_q24(x, wq2, sc2, mx.zeros((V, 24), dtype=mx.bfloat16), bits=2, group_size=64)
+    # Wrong w_packed dtype
+    with pytest.raises(TypeError, match="uint32"):
+        nc_lm.lm_head_shortlist_q24(x, wq2.view(mx.uint8), sc2, bi2, bits=2, group_size=64)
+    # Mismatched rerank K width
+    with pytest.raises(ValueError, match="weight_full K"):
+        nc_lm.lm_head_exact_rerank(mx.zeros((1, 2048), dtype=mx.bfloat16), w_full, cand_ids)
+    # Mismatched cand_ids batch shape
+    with pytest.raises(ValueError, match="leading shape"):
+        nc_lm.lm_head_exact_rerank(x, w_full, mx.zeros((2, 32), dtype=mx.int32))
+
+    # Zero GPU dispatches occurred across all invalid calls!
+    assert all(cnt == 0 for cnt in nc_lm.route_counters().values())
 
 
 # ===========================================================================
