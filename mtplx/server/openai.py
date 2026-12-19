@@ -36529,6 +36529,13 @@ class _Qwen4BatchedExecutionDriver:
                 pass
         return raw
 
+    @staticmethod
+    def _v3_near_prefix_restore_allowed() -> bool:
+        """Single eligibility decision for V3 near/block/retry prefix restores."""
+        from mtplx.generation import _near_prefix_restore_enabled
+
+        return bool(_near_prefix_restore_enabled() and block_prefix_restore_enabled())
+
     def _resolve_slot_validated_donor_keys(
         self, bank: Any, slot: Any, *, slot_state: Any = None
     ) -> set[tuple[int, ...]]:
@@ -36542,10 +36549,11 @@ class _Qwen4BatchedExecutionDriver:
         rt = getattr(self.state, "runtime", None)
         identity = self._session_bank_identity(slot)
         sid_str = identity.get("session_id")
+        near_allowed = self._v3_near_prefix_restore_allowed()
         plan_fn = getattr(bank, "restore_plan", None)
         if callable(plan_fn):
             plan_kw: dict[str, Any] = {
-                "near_prefix": True,
+                "near_prefix": near_allowed,
                 "require_mtp_history": False,
                 **identity,
             }
@@ -36576,7 +36584,7 @@ class _Qwen4BatchedExecutionDriver:
         # Exact prompt-retry donor (committed session history carrying a prompt checkpoint).
         sessions_mgr = getattr(self.state, "sessions", None)
         peek_fn = getattr(sessions_mgr, "peek", None)
-        if sid_str and callable(peek_fn):
+        if near_allowed and sid_str and callable(peek_fn):
             try:
                 session = peek_fn(sid_str)
             except Exception:
@@ -36615,35 +36623,33 @@ class _Qwen4BatchedExecutionDriver:
         # AR exact boundary retry donor.
         find_ar = getattr(bank, "exact_boundary_ram_candidate", None)
         if (
-            identity.get("mtp_history_policy") == "cycle"
+            near_allowed
+            and identity.get("mtp_history_policy") == "cycle"
             and rt is not None
             and len(keys) >= 2
             and callable(find_ar)
         ):
-            from mtplx.generation import _near_prefix_restore_enabled
-
-            if _near_prefix_restore_enabled() and block_prefix_restore_enabled():
-                ar_kw: dict[str, Any] = {
-                    "model_path": str(getattr(rt, "model_path", "") or ""),
-                    "mtp_enabled": bool(getattr(rt, "mtp_enabled", True)),
-                    "require_mtp_history": False,
-                    "require_no_mtp_history": True,
-                    **identity,
-                }
-                if _callable_accepts_keyword(find_ar, "runtime"):
-                    ar_kw["runtime"] = rt
-                filtered_ar = {
-                    k: v for k, v in ar_kw.items() if _callable_accepts_keyword(find_ar, k)
-                }
-                try:
-                    cand = find_ar(keys, **filtered_ar)
-                except Exception:
-                    cand = None
-                if slot_state is not None:
-                    # Cache the lookup result so _restore_ar_exact_retry does not scan twice.
-                    slot_state.extra["_prefetched_ar_exact_retry"] = cand
-                if cand is not None and getattr(cand, "token_ids", None):
-                    donor_keys.add(tuple(int(t) for t in cand.token_ids))
+            ar_kw: dict[str, Any] = {
+                "model_path": str(getattr(rt, "model_path", "") or ""),
+                "mtp_enabled": bool(getattr(rt, "mtp_enabled", True)),
+                "require_mtp_history": False,
+                "require_no_mtp_history": True,
+                **identity,
+            }
+            if _callable_accepts_keyword(find_ar, "runtime"):
+                ar_kw["runtime"] = rt
+            filtered_ar = {
+                k: v for k, v in ar_kw.items() if _callable_accepts_keyword(find_ar, k)
+            }
+            try:
+                cand = find_ar(keys, **filtered_ar)
+            except Exception:
+                cand = None
+            if slot_state is not None:
+                # Cache the lookup result so _restore_ar_exact_retry does not scan twice.
+                slot_state.extra["_prefetched_ar_exact_retry"] = cand
+            if cand is not None and getattr(cand, "token_ids", None):
+                donor_keys.add(tuple(int(t) for t in cand.token_ids))
         return donor_keys
 
     def _collect_outstanding_donor_keys(
@@ -37322,25 +37328,30 @@ class _Qwen4BatchedExecutionDriver:
         slot_has_mtp: bool,
         identity: Mapping[str, Any],
     ) -> tuple[Any | None, int]:
-        """Compare usable RAM vs complete SSD before consuming a lease; return ``(restore, actual_installed_len)``."""
+        """Compare usable RAM vs SSD (full and partial) before consuming a lease; return ``(restore, actual_installed_len)``."""
         n = len(keys)
         model_path = str(getattr(runtime, "model_path", "") or "")
         mtp_enabled = bool(getattr(runtime, "mtp_enabled", True))
+        near_allowed = self._v3_near_prefix_restore_allowed()
         ram_reuse = 0
         ram_mode = "none"
         ram_source = None
         cold_exact_len = 0
+        cold_exact_entry_id: str | None = None
+        cold_partial_len = 0
+        plan_ran = False
 
         # 1. Prefer N6's shared stamped plan_restore (resolves bank execution
         # profile digest / schema version / compute_mode and compares RAM vs
-        # complete SSD BEFORE consuming any RAM lease).
+        # full & partial SSD BEFORE consuming any RAM lease).
         shared_plan_fn = getattr(bank, "plan_restore", None)
         if callable(shared_plan_fn):
             sp_kw: dict[str, Any] = {
                 "runtime": runtime,
                 "model_path": model_path,
                 "mtp_enabled": mtp_enabled,
-                "near_prefix": True,
+                "near_prefix": near_allowed,
+                "allow_block_prefix": near_allowed,
                 "require_mtp_history": False,
                 **identity,
             }
@@ -37349,14 +37360,18 @@ class _Qwen4BatchedExecutionDriver:
             }
             try:
                 sp = shared_plan_fn(keys, **filtered_sp) or {}
+                plan_ran = True
             except Exception:
                 sp = {}
             cand_ram = int(sp.get("ram_reuse_tokens") or 0)
-            if 0 < cand_ram <= n and not (
-                cand_ram < n and self._v3_boundary_inside_image(keys, cand_ram)
+            cand_ram_mode = str(sp.get("ram_mode") or "none")
+            if (
+                0 < cand_ram <= n
+                and (near_allowed or cand_ram_mode == "exact")
+                and not (cand_ram < n and self._v3_boundary_inside_image(keys, cand_ram))
             ):
                 ram_reuse = cand_ram
-                ram_mode = str(sp.get("ram_mode") or "none")
+                ram_mode = cand_ram_mode
                 ram_source = sp.get("ram_source")
             ssd_full_meta = sp.get("ssd_full")
             if isinstance(ssd_full_meta, Mapping):
@@ -37365,13 +37380,32 @@ class _Qwen4BatchedExecutionDriver:
                     cand_cold < n and self._v3_boundary_inside_image(keys, cand_cold)
                 ):
                     cold_exact_len = cand_cold
+                    cold_exact_entry_id = str(ssd_full_meta.get("entry_id") or "") or None
+            if near_allowed:
+                ssd_partial_meta = sp.get("ssd_partial")
+                if (
+                    not isinstance(ssd_partial_meta, Mapping)
+                    and str(sp.get("source") or "") == "ssd"
+                    and str(sp.get("restore_mode") or "") not in {"", "none", "full"}
+                ):
+                    ssd_partial_meta = sp.get("selected_ssd")
+                cand_partial = 0
+                if isinstance(ssd_partial_meta, Mapping):
+                    cand_partial = int(ssd_partial_meta.get("restore_point") or 0)
+                elif (
+                    str(sp.get("source") or "") == "ssd"
+                    and str(sp.get("restore_mode") or "") not in {"", "none", "full"}
+                ):
+                    cand_partial = int(sp.get("reuse_tokens") or 0)
+                if 0 < cand_partial < n and not self._v3_boundary_inside_image(keys, cand_partial):
+                    cold_partial_len = cand_partial
         else:
             plan_fn = getattr(bank, "restore_plan", None)
             if callable(plan_fn):
                 plan_kw: dict[str, Any] = {
                     "model_path": model_path,
                     "mtp_enabled": mtp_enabled,
-                    "near_prefix": True,
+                    "near_prefix": near_allowed,
                     "require_mtp_history": False,
                     "runtime": runtime,
                     **identity,
@@ -37382,68 +37416,21 @@ class _Qwen4BatchedExecutionDriver:
                 try:
                     plan = plan_fn(keys, **filtered_plan) or {}
                     cand_reuse = int(plan.get("reuse_tokens") or 0)
-                    if 0 < cand_reuse <= n and not (
-                        cand_reuse < n and self._v3_boundary_inside_image(keys, cand_reuse)
+                    cand_mode = str(plan.get("mode") or "none")
+                    if (
+                        0 < cand_reuse <= n
+                        and (near_allowed or cand_mode == "exact")
+                        and not (
+                            cand_reuse < n and self._v3_boundary_inside_image(keys, cand_reuse)
+                        )
                     ):
                         ram_reuse = cand_reuse
-                        ram_mode = str(plan.get("mode") or "none")
+                        ram_mode = cand_mode
                         ram_source = plan.get("source")
                 except Exception:
                     ram_reuse = 0
                     ram_mode = "none"
                     ram_source = None
-
-        # Also check shared-prefix / divergent-prompt GDN checkpoints below the
-        # default 512-token block-prefix floor (e.g. a 320-token coalesced leader
-        # boundary carried inside a longer superseded prompt entry).
-        shared_hint = int(getattr(slot, "shared_prefix_tokens", 0) or 0)
-        near_fn = getattr(bank, "near_prefix_candidates", None)
-        if (
-            callable(near_fn)
-            and block_prefix_restore_enabled()
-            and n > 1
-            and (ram_reuse == 0 or (shared_hint > 0 and ram_reuse < shared_hint))
-        ):
-            block_sz = max(1, int(getattr(bank, "prefix_block_size", 256) or 256))
-            if n > block_sz or (shared_hint > 0 and n > shared_hint):
-                near_floor = min(
-                    512,
-                    max(block_sz, shared_hint) if shared_hint > 0 else block_sz,
-                )
-                near_cand_kw: dict[str, Any] = {
-                    "model_path": model_path,
-                    "mtp_enabled": mtp_enabled,
-                    "hidden_variant": identity.get("hidden_variant"),
-                    "template_hash": identity.get("template_hash"),
-                    "mtp_history_policy": identity.get("mtp_history_policy"),
-                    "draft_head_identity": identity.get("draft_head_identity"),
-                    "policy_fingerprint": identity.get("policy_fingerprint"),
-                    "require_mtp_history": False,
-                    "runtime": runtime,
-                    "block_min_matched_tokens": near_floor,
-                    "min_restore_tokens": max(ram_reuse, 0),
-                }
-                filtered_near = {
-                    k: v
-                    for k, v in near_cand_kw.items()
-                    if _callable_accepts_keyword(near_fn, k)
-                }
-                try:
-                    cands = near_fn(keys, **filtered_near) or ()
-                except Exception:
-                    cands = ()
-                for cand_entry, cand_matched in cands:
-                    cand_pos = int(cand_matched or 0)
-                    # Only take strictly shorter divergent/shared boundaries here;
-                    # exact-length repeats go through exact retry / exact restore.
-                    if (
-                        ram_reuse < cand_pos < n
-                        and not self._v3_boundary_inside_image(keys, cand_pos)
-                    ):
-                        ram_reuse = cand_pos
-                        ram_mode = "near_prefix"
-                        ram_source = cand_entry
-                        break
 
         # Legacy cold-probe fallback only when bank lacks shared plan_restore.
         # Resolve the bank's stamped v3 profile first so stamped banks are never
@@ -37491,6 +37478,141 @@ class _Qwen4BatchedExecutionDriver:
                 except Exception:
                     cold_exact_len = 0
 
+        def _try_install_near_entry(
+            source_entry: Any,
+            target_pos: int,
+            *,
+            min_installed: int,
+        ) -> tuple[Any, int] | None:
+            restore_near_fn = getattr(bank, "restore_entry_prefix_cache", None)
+            if not near_allowed or source_entry is None or not callable(restore_near_fn):
+                return None
+            from mtplx.session_bank import SessionBankRestore
+
+            near_kw: dict[str, Any] = {
+                "mode": "clone",
+                "session_id": identity.get("session_id"),
+                "cache_factory": self.model.make_cache,
+                "mtp_cache_factory": self.model.make_mtp_cache if slot_has_mtp else None,
+            }
+            if not slot_has_mtp and _callable_accepts_keyword(restore_near_fn, "restore_mtp"):
+                near_kw["restore_mtp"] = False
+            if _callable_accepts_keyword(restore_near_fn, "commit_hit"):
+                near_kw["commit_hit"] = False
+            try:
+                near_res = restore_near_fn(runtime, source_entry, int(target_pos), **near_kw)
+            except Exception:
+                near_res = None
+            if near_res is None:
+                return None
+            n_cache, n_draft, n_mode, n_point, n_hidden = near_res
+            n_seed = None
+            if int(n_point) >= n:
+                bl = getattr(source_entry, "boundary_logits", None)
+                if isinstance(bl, (tuple, list)) and len(bl) >= 2 and int(bl[0]) == int(n_point):
+                    n_seed = bl[1]
+            src_cache_source = str(getattr(source_entry, "cache_source", None) or "ram")
+            is_ssd_near = bool(getattr(source_entry, "ssd_cache_hit", False)) or (
+                src_cache_source == "ssd"
+            )
+            cand_restore = SessionBankRestore(
+                source_entry,
+                n_cache,
+                n_seed,
+                n_hidden,
+                int(getattr(source_entry, "held_nbytes", 0) or 0),
+                mtp_history_cache=n_draft,
+                restore_mode=f"near_prefix_{n_mode}",
+                cache_source=src_cache_source,
+                ssd_cache_hit=is_ssd_near,
+                ssd_cached_tokens=int(n_point) if is_ssd_near else 0,
+            )
+            near_installed = self._validated_restored_prefix_len(
+                cand_restore,
+                keys=keys,
+                max_prompt_len=int(slot.prompt_len),
+                expected_point=int(n_point),
+                is_full_restore=False,
+            )
+            near_usable = (0 < near_installed < n) or (
+                near_installed >= n and n_seed is not None
+            )
+            if near_usable and near_installed > int(min_installed):
+                if callable(getattr(bank, "mark_prefix_hit", None)):
+                    bank.mark_prefix_hit(source_entry)
+                return cand_restore, near_installed
+            return None
+
+        near_fn = getattr(bank, "near_prefix_candidates", None)
+
+        def _run_near_lookup(
+            *,
+            min_restore: int,
+            block_floor: int,
+        ) -> tuple[Any, int] | None:
+            if not near_allowed or not callable(near_fn) or n <= 1:
+                return None
+            near_cand_kw: dict[str, Any] = {
+                "model_path": model_path,
+                "mtp_enabled": mtp_enabled,
+                "hidden_variant": identity.get("hidden_variant"),
+                "template_hash": identity.get("template_hash"),
+                "mtp_history_policy": identity.get("mtp_history_policy"),
+                "draft_head_identity": identity.get("draft_head_identity"),
+                "policy_fingerprint": identity.get("policy_fingerprint"),
+                "require_mtp_history": False,
+                "require_suffix_token": True,
+                "runtime": runtime,
+                "allow_block_prefix": True,
+                "block_min_matched_tokens": int(block_floor),
+                "min_restore_tokens": max(0, int(min_restore)),
+            }
+            filtered_near = {
+                k: v for k, v in near_cand_kw.items() if _callable_accepts_keyword(near_fn, k)
+            }
+            try:
+                cands = near_fn(keys, **filtered_near) or ()
+            except Exception:
+                cands = ()
+            for cand_entry, cand_matched in cands:
+                cand_pos = int(cand_matched or 0)
+                target_pos = min(cand_pos, n - 1) if cand_pos >= n else cand_pos
+                # Only take strictly shorter divergent/shared/partial boundaries here;
+                # exact-length repeats go through exact retry / exact restore.
+                if (
+                    int(min_restore) < target_pos < n
+                    and not self._v3_boundary_inside_image(keys, target_pos)
+                ):
+                    installed_hit = _try_install_near_entry(
+                        cand_entry,
+                        target_pos,
+                        min_installed=min_restore,
+                    )
+                    if installed_hit is not None:
+                        return installed_hit
+            return None
+
+        # 2. Winning partial SSD checkpoint beats both RAM and full SSD even
+        # when RAM already covers shared_prefix_tokens (e.g. 4,096 system
+        # prefix vs 65,536 SSD checkpoint). On decode/validation failure, fall
+        # through cleanly to full SSD / untouched RAM with 0 hit credit.
+        near_lookup_ran = False
+        best_non_partial = max(ram_reuse, cold_exact_len)
+        if near_allowed and cold_partial_len > best_non_partial and callable(near_fn) and n > 1:
+            block_sz = max(1, int(getattr(bank, "prefix_block_size", 256) or 256))
+            near_floor = min(512, max(block_sz, min(cold_partial_len, 512)))
+            near_lookup_ran = True
+            partial_hit = _run_near_lookup(
+                min_restore=best_non_partial,
+                block_floor=near_floor,
+            )
+            if partial_hit is not None:
+                return partial_hit
+
+        # 3. Winning complete SSD prefix beats RAM; carry its winning entry_id
+        # into restore_cold_exact and avoid re-decoding the same rejected full
+        # payload on fallback.
+        cold_exact_attempted = False
         if cold_exact_len > ram_reuse:
             restore_cold_exact_fn = getattr(bank, "restore_cold_exact", None)
             restore_cold_fn = (
@@ -37499,6 +37621,7 @@ class _Qwen4BatchedExecutionDriver:
                 or getattr(bank, "_restore_cold", None)
             )
             if callable(restore_cold_fn):
+                cold_exact_attempted = True
                 rc_policy_fp = identity.get("policy_fingerprint")
                 rc_kw: dict[str, Any] = {
                     "session_id": identity.get("session_id"),
@@ -37512,6 +37635,8 @@ class _Qwen4BatchedExecutionDriver:
                     "require_mtp_history": False,
                     "min_prefix_len": ram_reuse + 1,
                 }
+                if cold_exact_entry_id:
+                    rc_kw["entry_id"] = cold_exact_entry_id
                 if restore_cold_exact_fn is None:
                     resolve_v3_id = getattr(bank, "_resolve_v3_identity", None)
                     if callable(resolve_v3_id):
@@ -37557,81 +37682,68 @@ class _Qwen4BatchedExecutionDriver:
                     if ssd_installed > ram_reuse and ssd_exact_ok:
                         return ssd_restored, ssd_installed
 
-        # RAM near-prefix checkpoint beats RAM exact when it reaches further.
+        # 4. Also check shared-prefix / divergent-prompt GDN checkpoints below
+        # the default 512-token block-prefix floor (e.g. a 320-token coalesced
+        # leader boundary inside a longer superseded prompt entry). Skip when a
+        # full SSD decode was already attempted and rejected so a malformed
+        # complete SSD row is never decoded a second time via near lookup.
+        shared_hint = int(getattr(slot, "shared_prefix_tokens", 0) or 0)
+        if (
+            near_allowed
+            and not near_lookup_ran
+            and not cold_exact_attempted
+            and callable(near_fn)
+            and n > 1
+            and (not plan_ran or ram_reuse < 512)
+            and (ram_reuse == 0 or (shared_hint > 0 and ram_reuse < shared_hint))
+        ):
+            block_sz = max(1, int(getattr(bank, "prefix_block_size", 256) or 256))
+            if n > block_sz or (shared_hint > 0 and n > shared_hint):
+                near_floor = min(
+                    512,
+                    max(block_sz, shared_hint) if shared_hint > 0 else block_sz,
+                )
+                sub_floor_hit = _run_near_lookup(
+                    min_restore=ram_reuse,
+                    block_floor=near_floor,
+                )
+                if sub_floor_hit is not None:
+                    return sub_floor_hit
+
+        # 5. RAM near-prefix checkpoint beats RAM exact when it reaches further.
         # Handle BOTH N6's real "near_prefix" mode and legacy "near".
         if (
-            ram_mode in {"near", "near_prefix"}
+            near_allowed
+            and ram_mode in {"near", "near_prefix"}
             and ram_source is not None
             and ram_reuse > 0
-            and callable(getattr(bank, "restore_entry_prefix_cache", None))
         ):
-            from mtplx.session_bank import SessionBankRestore
-
-            near_kw: dict[str, Any] = {
-                "mode": "clone",
-                "session_id": identity.get("session_id"),
-                "cache_factory": self.model.make_cache,
-                "mtp_cache_factory": self.model.make_mtp_cache if slot_has_mtp else None,
-            }
-            if not slot_has_mtp and _callable_accepts_keyword(
-                bank.restore_entry_prefix_cache, "restore_mtp"
-            ):
-                near_kw["restore_mtp"] = False
-            deferred_hit = _callable_accepts_keyword(
-                bank.restore_entry_prefix_cache, "commit_hit"
+            ram_near_hit = _try_install_near_entry(
+                ram_source,
+                ram_reuse,
+                min_installed=0,
             )
-            if deferred_hit:
-                near_kw["commit_hit"] = False
-            try:
-                near_res = bank.restore_entry_prefix_cache(
-                    runtime, ram_source, ram_reuse, **near_kw
-                )
-            except Exception:
-                near_res = None
-            if near_res is not None:
-                n_cache, n_draft, n_mode, n_point, n_hidden = near_res
-                n_seed = None
-                if int(n_point) >= n:
-                    bl = getattr(ram_source, "boundary_logits", None)
-                    if isinstance(bl, (tuple, list)) and len(bl) >= 2 and int(bl[0]) == int(n_point):
-                        n_seed = bl[1]
-                cand_restore = SessionBankRestore(
-                    ram_source,
-                    n_cache,
-                    n_seed,
-                    n_hidden,
-                    int(getattr(ram_source, "held_nbytes", 0) or 0),
-                    mtp_history_cache=n_draft,
-                    restore_mode=f"near_prefix_{n_mode}",
-                    cache_source=str(getattr(ram_source, "cache_source", None) or "ram"),
-                )
-                near_installed = self._validated_restored_prefix_len(
-                    cand_restore,
-                    keys=keys,
-                    max_prompt_len=int(slot.prompt_len),
-                    expected_point=int(n_point),
-                    is_full_restore=False,
-                )
-                near_usable = (0 < near_installed < n) or (
-                    near_installed >= n and n_seed is not None
-                )
-                if near_usable:
-                    if callable(getattr(bank, "mark_prefix_hit", None)):
-                        bank.mark_prefix_hit(ram_source)
-                    return cand_restore, near_installed
+            if ram_near_hit is not None:
+                return ram_near_hit
 
-        # Standard validated exact/clone RAM (or cold fallback inside bank.restore).
-        restored = bank.restore(
-            runtime,
-            keys,
-            mode="clone",
+        # 6. Standard validated exact/clone RAM (or cold fallback inside bank.restore).
+        # Avoid re-opening a rejected full SSD row when full SSD was already tried.
+        if cold_exact_attempted and plan_ran and ram_reuse == 0:
+            return None, 0
+        restore_kw: dict[str, Any] = {
+            "mode": "clone",
             **identity,
-            cache_factory=self.model.make_cache,
-            mtp_cache_factory=self.model.make_mtp_cache if slot_has_mtp else None,
+            "cache_factory": self.model.make_cache,
+            "mtp_cache_factory": self.model.make_mtp_cache if slot_has_mtp else None,
             # A block-drafted turn banks the complete target
             # without a committed multi-token head history.
-            require_mtp_history=False,
-        )
+            "require_mtp_history": False,
+        }
+        if (cold_exact_attempted or plan_ran) and _callable_accepts_keyword(
+            bank.restore, "prefer_longer_ssd"
+        ):
+            restore_kw["prefer_longer_ssd"] = False
+        restored = bank.restore(runtime, keys, **restore_kw)
         if restored is None:
             return None, 0
         restored_mode = str(getattr(restored, "restore_mode", None) or "").strip().lower()
@@ -37679,7 +37791,6 @@ class _Qwen4BatchedExecutionDriver:
         self, st: Any, keys: Sequence[int], bank: Any, *, session_id: str, **identity: Any,
     ) -> Any | None:
         """Only retry a prompt this conversation actually finished. Never take a live lease."""
-        from mtplx.generation import _near_prefix_restore_enabled
         from mtplx.session_bank import (
             SessionBankRestore,
             _committed_mtp_checkpoint_serves,
@@ -37690,8 +37801,7 @@ class _Qwen4BatchedExecutionDriver:
         )
 
         if (
-            not _near_prefix_restore_enabled()
-            or not block_prefix_restore_enabled()
+            not self._v3_near_prefix_restore_allowed()
             or not callable(getattr(bank, "restore_plan", None))
             or not callable(getattr(bank, "restore_entry_prefix_cache", None))
         ):
@@ -37796,7 +37906,6 @@ class _Qwen4BatchedExecutionDriver:
         self, st: Any, keys: Sequence[int], bank: Any, *, session_id: str | None = None, **identity: Any,
     ) -> Any | None:
         """Clone+trim a longer RAM cycle entry at an exact validated prompt boundary."""
-        from mtplx.generation import _near_prefix_restore_enabled
         from mtplx.session_bank import SessionBankRestore, _recurrent_boundary_record
 
         n = len(keys)
@@ -37806,7 +37915,7 @@ class _Qwen4BatchedExecutionDriver:
         if (
             n < 2 or rt is None or identity.get("mtp_history_policy") != "cycle"
             or not callable(find_fn) or not callable(restore_fn)
-            or not _near_prefix_restore_enabled() or not block_prefix_restore_enabled()
+            or not self._v3_near_prefix_restore_allowed()
         ):
             return None
         prefetched = st.extra.pop("_prefetched_ar_exact_retry", _MISSING_ATTR)
@@ -49086,12 +49195,17 @@ def _build_mtp_batch_session_hooks(
             for entry, matched in sorted(
                 candidates, key=lambda item: -int(item[1])
             ):
+                restore_kw: dict[str, Any] = {
+                    "mode": "clone",
+                    "cache_factory": cache_factory,
+                }
+                if _callable_accepts_keyword(restore_fn, "commit_hit"):
+                    restore_kw["commit_hit"] = False
                 restored = restore_fn(
                     rt,
                     entry,
                     int(matched),
-                    mode="clone",
-                    cache_factory=cache_factory,
+                    **restore_kw,
                 )
                 if restored is None:
                     continue
@@ -56339,23 +56453,21 @@ def _prepare_reasoning_repair_handover(
         orig_trunk = getattr(pass1_final_state, "final_trunk_cache", None)
         if not isinstance(orig_trunk, list) or not orig_trunk:
             return None, None, "none", "missing_trunk_cache"
-        already_banked = (
-            bool(pass1_banked_to_delegate)
-            or bool(getattr(pass1_final_state, "banked_to_session_bank", False))
-            or _cache_is_banked_live_lease(session_bank, orig_trunk)
+        explicit_banked = bool(pass1_banked_to_delegate) or bool(
+            getattr(pass1_final_state, "banked_to_session_bank", False)
         )
         working_fs = pass1_final_state
+        already_cloned = False
         consume_flag = True
-        if already_banked:
-            # Never mutate or rewind a cache that is already banked as a live
-            # lease. Only proceed if we can build a genuine private clone first.
+
+        def _clone_working_final_state() -> tuple[Any | None, str | None]:
             cache_factory = getattr(runtime, "make_cache", None)
             try:
                 cloned_trunk = _clone_cache_private(orig_trunk, cache_factory)
             except Exception:
                 cloned_trunk = None
             if cloned_trunk is None:
-                return None, None, "none", "banked_live_lease_unclonable"
+                return None, "banked_live_lease_unclonable"
             orig_mtp = getattr(pass1_final_state, "final_committed_mtp_cache", None)
             cloned_mtp = None
             if orig_mtp is not None:
@@ -56366,64 +56478,109 @@ def _prepare_reasoning_repair_handover(
                     cloned_mtp = None
             import copy
 
-            working_fs = copy.copy(pass1_final_state)
+            cloned_fs = copy.copy(pass1_final_state)
             try:
-                setattr(working_fs, "final_trunk_cache", cloned_trunk)
-                setattr(working_fs, "final_committed_mtp_cache", cloned_mtp)
-                if hasattr(working_fs, "banked_to_session_bank"):
-                    setattr(working_fs, "banked_to_session_bank", False)
+                setattr(cloned_fs, "final_trunk_cache", cloned_trunk)
+                setattr(cloned_fs, "final_committed_mtp_cache", cloned_mtp)
+                if hasattr(cloned_fs, "banked_to_session_bank"):
+                    setattr(cloned_fs, "banked_to_session_bank", False)
             except Exception:
-                return None, None, "none", "banked_live_lease_clone_copy_failed"
-            consume_flag = False
+                return None, "banked_live_lease_clone_copy_failed"
+            return cloned_fs, None
+
+        def _staged_from_n3(ho_obj: Any, reason: str) -> tuple[dict[str, Any], Any, str, str]:
+            _eval_cache_mlx_leaves(getattr(ho_obj, "trunk_cache", None))
+            ho_len = int(getattr(ho_obj, "physical_offset", 0) or 0)
+            ho_ids = tuple(int(t) for t in (getattr(ho_obj, "content_token_ids", ()) or ()))
+            ho_mode = str(getattr(ho_obj, "handover_mode", "final_exact") or "final_exact")
+            staged_ho = {
+                "token_ids": ho_ids,
+                "cache": ho_obj.trunk_cache,
+                "logits": getattr(ho_obj, "logits", None),
+                "hidden": getattr(ho_obj, "hidden", None),
+                "mtp_cache": getattr(ho_obj, "committed_mtp_cache", None),
+                "ring": _repair_block_draft_ring_aligned(
+                    getattr(ho_obj, "block_draft_ring", None),
+                    token_count=ho_len,
+                ),
+                "gdn_boundaries": tuple(
+                    r
+                    for r in (getattr(ho_obj, "prompt_gdn_boundaries", None) or ())
+                    if r and 0 < int(r[0]) <= ho_len
+                ),
+                "extra_state": getattr(ho_obj, "extra_state", None),
+                "session_id": session_id,
+                "nbytes": 0,
+            }
+            return staged_ho, ho_obj, ho_mode, str(reason)
 
         # 1. Delegate to N3's single authoritative handover implementation when present.
+        # Pass the original session_bank and unbanked final state FIRST so an
+        # earlier recoverable one-copy prompt anchor reuses in place with ZERO
+        # cloning; reserve private cloning strictly for explicit banked answers
+        # or a real live-lease conflict that N3 reports.
         import mtplx.generation as _gen_mod
 
         prepare_fn = getattr(_gen_mod, "prepare_live_state_handover", None)
         live_handover_cls = getattr(_gen_mod, "LiveStateHandover", None)
         n3_reason = "no_match"
         if callable(prepare_fn):
-            ho_kw: dict[str, Any] = {
-                "target_content_ids": repair_keyed,
-                "vision_splice": vision_splice,
-                "require_logits": False,
-                "consume_final_state": consume_flag,
-            }
-            if _callable_accepts_keyword(prepare_fn, "session_bank"):
-                ho_kw["session_bank"] = None if already_banked else session_bank
-            if _callable_accepts_keyword(prepare_fn, "already_banked"):
-                ho_kw["already_banked"] = False
-            ho_obj, n3_reason = prepare_fn(
-                working_fs,
-                repair_prompt_ids,
-                **ho_kw,
-            )
-            if ho_obj is not None:
-                _eval_cache_mlx_leaves(getattr(ho_obj, "trunk_cache", None))
-                ho_len = int(getattr(ho_obj, "physical_offset", 0) or 0)
-                ho_ids = tuple(int(t) for t in (getattr(ho_obj, "content_token_ids", ()) or ()))
-                ho_mode = str(getattr(ho_obj, "handover_mode", "final_exact") or "final_exact")
-                staged_ho = {
-                    "token_ids": ho_ids,
-                    "cache": ho_obj.trunk_cache,
-                    "logits": getattr(ho_obj, "logits", None),
-                    "hidden": getattr(ho_obj, "hidden", None),
-                    "mtp_cache": getattr(ho_obj, "committed_mtp_cache", None),
-                    "ring": _repair_block_draft_ring_aligned(
-                        getattr(ho_obj, "block_draft_ring", None),
-                        token_count=ho_len,
-                    ),
-                    "gdn_boundaries": tuple(
-                        r
-                        for r in (getattr(ho_obj, "prompt_gdn_boundaries", None) or ())
-                        if r and 0 < int(r[0]) <= ho_len
-                    ),
-                    "extra_state": getattr(ho_obj, "extra_state", None),
-                    "session_id": session_id,
-                    "nbytes": 0,
+            def _call_n3(
+                target_fs: Any,
+                *,
+                bank_arg: Any,
+                consume_arg: bool,
+            ) -> tuple[Any | None, str]:
+                ho_kw: dict[str, Any] = {
+                    "target_content_ids": repair_keyed,
+                    "vision_splice": vision_splice,
+                    "require_logits": False,
+                    "consume_final_state": consume_arg,
                 }
-                return staged_ho, ho_obj, ho_mode, str(n3_reason)
+                if _callable_accepts_keyword(prepare_fn, "session_bank"):
+                    ho_kw["session_bank"] = bank_arg
+                if _callable_accepts_keyword(prepare_fn, "already_banked"):
+                    ho_kw["already_banked"] = False
+                return prepare_fn(target_fs, repair_prompt_ids, **ho_kw)
+
+            if explicit_banked:
+                if not bool(getattr(pass1_final_state, "safe_to_commit", False)):
+                    return None, None, "none", "final_state_unsafe"
+                cloned_fs, clone_err = _clone_working_final_state()
+                if cloned_fs is None:
+                    return None, None, "none", str(clone_err)
+                working_fs = cloned_fs
+                already_cloned = True
+                consume_flag = False
+                ho_obj, n3_reason = _call_n3(working_fs, bank_arg=None, consume_arg=False)
+                if ho_obj is not None:
+                    return _staged_from_n3(ho_obj, n3_reason)
+            else:
+                ho_obj, n3_reason = _call_n3(
+                    working_fs, bank_arg=session_bank, consume_arg=True
+                )
+                if ho_obj is not None:
+                    return _staged_from_n3(ho_obj, n3_reason)
+                if str(n3_reason) == "cache_already_banked_as_live_lease":
+                    cloned_fs, clone_err = _clone_working_final_state()
+                    if cloned_fs is None:
+                        return None, None, "none", str(clone_err)
+                    working_fs = cloned_fs
+                    already_cloned = True
+                    consume_flag = False
+                    ho_obj, n3_reason = _call_n3(
+                        working_fs, bank_arg=None, consume_arg=False
+                    )
+                    if ho_obj is not None:
+                        return _staged_from_n3(ho_obj, n3_reason)
         else:
+            if explicit_banked or _cache_is_banked_live_lease(session_bank, orig_trunk):
+                cloned_fs, clone_err = _clone_working_final_state()
+                if cloned_fs is None:
+                    return None, None, "none", str(clone_err)
+                working_fs = cloned_fs
+                already_cloned = True
+                consume_flag = False
             # Pre-N3 fallback: enforce identical strict captured-ID equality,
             # full-layer physical offset validation, and N3 PreStopBoundaryState rewind.
             working_trunk = getattr(working_fs, "final_trunk_cache", None)
@@ -56570,115 +56727,168 @@ def _prepare_reasoning_repair_handover(
                             )
 
         # 2. If a terminal stop was stripped and exact pre-stop handover was
-        # unavailable, rewind our PRIVATE cache directly to the newest valid
-        # recurrent checkpoint <= pre-stop boundary (never building a synthetic
-        # entry for SessionBank.restore_entry_prefix_cache).
-        if stop_stripped:
-            raw_bounds = list(getattr(working_fs, "prompt_gdn_boundaries", None) or ())
-            valid_cp = None
-            for rec in sorted(raw_bounds, key=lambda r: int(r[0]) if r else 0, reverse=True):
-                if not rec or len(rec) < 2 or rec[1] is None:
-                    continue
-                pos = int(rec[0])
-                if pos <= 0 or pos > len(pass1_pre_stop_keyed):
-                    continue
-                if repair_keyed[:pos] != pass1_pre_stop_keyed[:pos]:
-                    continue
-                if vision_splice is not None:
-                    try:
-                        from mtplx.vision.splice import inside_image
-
-                        if inside_image(repair_keyed, pos):
-                            continue
-                    except Exception:
-                        pass
-                valid_cp = rec
-                break
-            existing_reuse = 0
-            plan_fn = getattr(session_bank, "restore_plan", None)
-            if callable(plan_fn):
-                try:
-                    existing_reuse = int(
-                        (plan_fn(repair_keyed, near_prefix=True) or {}).get("reuse_tokens") or 0
-                    )
-                except Exception:
-                    existing_reuse = 0
+        # unavailable, rewind a validated mutable cache to the newest valid
+        # recurrent checkpoint <= pre-stop boundary whose captured content IDs
+        # match repair_keyed[:pos] (fail closed on missing/mismatched IDs or
+        # conflicting live bank references!).
+        if stop_stripped and bool(getattr(working_fs, "safe_to_commit", False)):
             working_trunk = getattr(working_fs, "final_trunk_cache", None)
-            if (
-                valid_cp is not None
-                and int(valid_cp[0]) > existing_reuse
-                and isinstance(working_trunk, list)
-                and working_trunk
-            ):
-                cp_pos = int(valid_cp[0])
-                cp_snap = valid_cp[1]
-                cp_hidden = valid_cp[2] if len(valid_cp) > 2 else None
-                if _rewind_private_cache_to_checkpoint(
-                    working_trunk,
-                    target_pos=cp_pos,
-                    checkpoint_snapshot=cp_snap,
-                ):
-                    if consume_flag:
+            undemoted_fn = getattr(_gen_mod, "_has_undemoted_fixed_bank_adapter", None)
+            cp_captured_raw = getattr(working_fs, "captured_content_token_ids", None)
+            cp_captured_ids = (
+                tuple(int(t) for t in cp_captured_raw) if cp_captured_raw else None
+            )
+            offsets_ok, live_phys = _all_trimmable_cache_offsets(working_trunk)
+            recorded_phys = getattr(working_fs, "captured_physical_offset", None)
+            cp_state_ok = (
+                isinstance(working_trunk, list)
+                and bool(working_trunk)
+                and not (callable(undemoted_fn) and bool(undemoted_fn(working_trunk)))
+                and cp_captured_ids is not None
+                and offsets_ok
+                and (
+                    recorded_phys is None
+                    or live_phys is None
+                    or int(live_phys) == int(recorded_phys)
+                )
+                and (live_phys is None or int(live_phys) == len(cp_captured_ids))
+            )
+            if cp_state_ok:
+                assert cp_captured_ids is not None
+                raw_bounds = list(getattr(working_fs, "prompt_gdn_boundaries", None) or ())
+                valid_cp = None
+                for rec in sorted(raw_bounds, key=lambda r: int(r[0]) if r else 0, reverse=True):
+                    if not rec or len(rec) < 2 or rec[1] is None:
+                        continue
+                    pos = int(rec[0])
+                    if (
+                        pos <= 0
+                        or pos > len(pass1_pre_stop_keyed)
+                        or pos > len(cp_captured_ids)
+                        or pos > len(repair_keyed)
+                    ):
+                        continue
+                    if (
+                        cp_captured_ids[:pos] != repair_keyed[:pos]
+                        or repair_keyed[:pos] != pass1_pre_stop_keyed[:pos]
+                    ):
+                        continue
+                    if vision_splice is not None:
                         try:
-                            pass1_final_state.safe_to_commit = False
+                            from mtplx.vision.splice import inside_image
+
+                            if inside_image(repair_keyed, pos):
+                                continue
                         except Exception:
                             pass
-                    cp_ring = _repair_block_draft_ring_aligned(
-                        getattr(working_fs, "prompt_block_draft_ring", None),
-                        token_count=cp_pos,
-                    )
-                    cp_bounds = tuple(
-                        r for r in raw_bounds if r and 0 < int(r[0]) <= cp_pos
-                    )
-                    ho_cp = None
-                    if callable(live_handover_cls):
-                        try:
-                            ho_cp = live_handover_cls(
-                                trunk_cache=working_trunk,
-                                content_token_ids=repair_keyed[:cp_pos],
-                                physical_offset=cp_pos,
-                                logits=None,
-                                hidden=cp_hidden,
-                                committed_mtp_cache=None,
-                                mtp_history_policy=str(
-                                    getattr(working_fs, "mtp_history_policy", "cycle") or "cycle"
-                                ),
-                                mtp_history_window_tokens=int(
-                                    getattr(working_fs, "mtp_history_window_tokens", 0) or 0
-                                ),
-                                mtp_history_position_base=int(
-                                    getattr(working_fs, "mtp_history_position_base", 0) or 0
-                                ),
-                                extra_state=getattr(working_fs, "extra_state", None),
-                                block_draft_ring=cp_ring,
-                                prompt_gdn_boundaries=cp_bounds,
-                                handover_mode="recurrent_checkpoint",
+                    valid_cp = rec
+                    break
+                existing_reuse = 0
+                plan_fn = getattr(session_bank, "restore_plan", None)
+                if callable(plan_fn):
+                    try:
+                        existing_reuse = int(
+                            (plan_fn(repair_keyed, near_prefix=True) or {}).get("reuse_tokens") or 0
+                        )
+                    except Exception:
+                        existing_reuse = 0
+                if valid_cp is not None and int(valid_cp[0]) > existing_reuse:
+                    cp_pos = int(valid_cp[0])
+                    cp_snap = valid_cp[1]
+                    cp_hidden = valid_cp[2] if len(valid_cp) > 2 else None
+                    # Verify cache is safe to mutate in place at cp_pos (a failed
+                    # N3 check must never authorize rewinding a conflicting lease!).
+                    if not already_cloned and session_bank is not None:
+                        conflicts_fn = getattr(
+                            _gen_mod, "_cache_conflicts_with_banked_live_lease", None
+                        )
+                        has_conflict = (
+                            bool(
+                                conflicts_fn(
+                                    session_bank,
+                                    working_trunk,
+                                    reused_tokens=cp_pos,
+                                    has_recurrent=True,
+                                    final_len=len(cp_captured_ids),
+                                )
                             )
-                        except Exception:
-                            ho_cp = None
-                    staged_cp = {
-                        "token_ids": repair_keyed[:cp_pos],
-                        "cache": working_trunk,
-                        "logits": None,
-                        "hidden": cp_hidden,
-                        "mtp_cache": None,
-                        "ring": cp_ring,
-                        "gdn_boundaries": cp_bounds,
-                        "extra_state": getattr(working_fs, "extra_state", None),
-                        "session_id": session_id,
-                        "nbytes": 0,
-                    }
-                    return (
-                        staged_cp,
-                        ho_cp,
-                        "recurrent_checkpoint",
-                        "rewound_to_last_valid_recurrent_checkpoint",
-                    )
-            if existing_reuse > 0 and n3_reason in (
-                "no_match",
-                "terminal_stop_stripped_without_pre_stop_state",
-            ):
-                n3_reason = "stop_stripped_bank_checkpoint_available"
+                            if callable(conflicts_fn)
+                            else _cache_is_banked_live_lease(session_bank, working_trunk)
+                        )
+                        if has_conflict:
+                            cloned_fs, clone_err = _clone_working_final_state()
+                            if cloned_fs is None:
+                                return None, None, "none", str(clone_err)
+                            working_fs = cloned_fs
+                            working_trunk = getattr(working_fs, "final_trunk_cache", None)
+                            already_cloned = True
+                            consume_flag = False
+                    if _rewind_private_cache_to_checkpoint(
+                        working_trunk,
+                        target_pos=cp_pos,
+                        checkpoint_snapshot=cp_snap,
+                    ):
+                        if consume_flag:
+                            try:
+                                pass1_final_state.safe_to_commit = False
+                            except Exception:
+                                pass
+                        cp_ring = _repair_block_draft_ring_aligned(
+                            getattr(working_fs, "prompt_block_draft_ring", None),
+                            token_count=cp_pos,
+                        )
+                        cp_bounds = tuple(
+                            r for r in raw_bounds if r and 0 < int(r[0]) <= cp_pos
+                        )
+                        ho_cp = None
+                        if callable(live_handover_cls):
+                            try:
+                                ho_cp = live_handover_cls(
+                                    trunk_cache=working_trunk,
+                                    content_token_ids=repair_keyed[:cp_pos],
+                                    physical_offset=cp_pos,
+                                    logits=None,
+                                    hidden=cp_hidden,
+                                    committed_mtp_cache=None,
+                                    mtp_history_policy=str(
+                                        getattr(working_fs, "mtp_history_policy", "cycle") or "cycle"
+                                    ),
+                                    mtp_history_window_tokens=int(
+                                        getattr(working_fs, "mtp_history_window_tokens", 0) or 0
+                                    ),
+                                    mtp_history_position_base=int(
+                                        getattr(working_fs, "mtp_history_position_base", 0) or 0
+                                    ),
+                                    extra_state=getattr(working_fs, "extra_state", None),
+                                    block_draft_ring=cp_ring,
+                                    prompt_gdn_boundaries=cp_bounds,
+                                    handover_mode="recurrent_checkpoint",
+                                )
+                            except Exception:
+                                ho_cp = None
+                        staged_cp = {
+                            "token_ids": repair_keyed[:cp_pos],
+                            "cache": working_trunk,
+                            "logits": None,
+                            "hidden": cp_hidden,
+                            "mtp_cache": None,
+                            "ring": cp_ring,
+                            "gdn_boundaries": cp_bounds,
+                            "extra_state": getattr(working_fs, "extra_state", None),
+                            "session_id": session_id,
+                            "nbytes": 0,
+                        }
+                        return (
+                            staged_cp,
+                            ho_cp,
+                            "recurrent_checkpoint",
+                            "rewound_to_last_valid_recurrent_checkpoint",
+                        )
+                if existing_reuse > 0 and n3_reason in (
+                    "no_match",
+                    "terminal_stop_stripped_without_pre_stop_state",
+                ):
+                    n3_reason = "stop_stripped_bank_checkpoint_available"
         return None, None, "none", str(n3_reason)
 
     staged, live_handover_obj, handover_mode, handover_reason = _run_on_model_owner(

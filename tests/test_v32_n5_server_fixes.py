@@ -335,7 +335,7 @@ def test_v3_init_propagates_explicit_memory_limit_and_headless_max(monkeypatch):
     # explicit_limit_bytes are present (48 GiB budget on 128 GiB host = 36 GiB / 7 lanes!).
     if srv._callable_accepts_keyword(mp_mod.plan_unified_admission, "explicit_limit_bytes"):
         q35_cfg = {
-            "model_type": "qwen4_exp",
+            "model_type": "qwen4_moe",
             "num_hidden_layers": 40,
             "num_attention_heads": 16,
             "num_key_value_heads": 2,
@@ -951,6 +951,18 @@ def test_reasoning_repair_no_stop_exact_live_handover_nonstream_and_stream(
             state_box["pass1_cache"] = pass1_cache
             if callable(kw.get("token_callback")):
                 kw["token_callback"](list(pass1_tokens))
+            pass1_fs = GenerationFinalState(
+                final_trunk_cache=pass1_cache,
+                final_logits=mx.zeros((1, 8)),
+                final_hidden=mx.zeros((1, 1, 4)),
+                final_committed_mtp_cache=None,
+                generated_token_ids=tuple(pass1_tokens),
+                safe_to_commit=True,
+                finish_reason="stop",
+                mtp_history_policy="cycle",
+            )
+            pass1_fs.captured_content_token_ids = tuple(p_ids) + tuple(pass1_tokens)
+            pass1_fs.captured_physical_offset = len(p_ids) + len(pass1_tokens)
             return {
                 "text": pass1_text,
                 "tokens": list(pass1_tokens),
@@ -961,16 +973,7 @@ def test_reasoning_repair_no_stop_exact_live_handover_nonstream_and_stream(
                     "prompt_tokens": len(p_ids),
                     "completion_tokens": len(pass1_tokens),
                 },
-                "_final_state": GenerationFinalState(
-                    final_trunk_cache=pass1_cache,
-                    final_logits=mx.zeros((1, 8)),
-                    final_hidden=mx.zeros((1, 1, 4)),
-                    final_committed_mtp_cache=None,
-                    generated_token_ids=tuple(pass1_tokens),
-                    safe_to_commit=True,
-                    finish_reason="stop",
-                    mtp_history_policy="cycle",
-                ),
+                "_final_state": pass1_fs,
             }
         # Pass 2: verify handover bank is a SessionBank serving Pass 1 live cache directly!
         plan = kw["session_bank"].restore_plan(p_ids)
@@ -981,6 +984,18 @@ def test_reasoning_repair_no_stop_exact_live_handover_nonstream_and_stream(
         pass2_cache = [_FakeKVCacheLayer(offset=len(p_ids) + len(pass2_tokens))]
         if callable(kw.get("token_callback")):
             kw["token_callback"](list(pass2_tokens))
+        pass2_fs = GenerationFinalState(
+            final_trunk_cache=pass2_cache,
+            final_logits=mx.zeros((1, 8)),
+            final_hidden=mx.zeros((1, 1, 4)),
+            final_committed_mtp_cache=None,
+            generated_token_ids=tuple(pass2_tokens),
+            safe_to_commit=True,
+            finish_reason="stop",
+            mtp_history_policy="cycle",
+        )
+        pass2_fs.captured_content_token_ids = tuple(p_ids) + tuple(pass2_tokens)
+        pass2_fs.captured_physical_offset = len(p_ids) + len(pass2_tokens)
         return {
             "text": pass2_text,
             "tokens": list(pass2_tokens),
@@ -992,16 +1007,7 @@ def test_reasoning_repair_no_stop_exact_live_handover_nonstream_and_stream(
                 "completion_tokens": len(pass2_tokens),
                 "cached_tokens": rec["restored_offset"] or 0,
             },
-            "_final_state": GenerationFinalState(
-                final_trunk_cache=pass2_cache,
-                final_logits=mx.zeros((1, 8)),
-                final_hidden=mx.zeros((1, 1, 4)),
-                final_committed_mtp_cache=None,
-                generated_token_ids=tuple(pass2_tokens),
-                safe_to_commit=True,
-                finish_reason="stop",
-                mtp_history_policy="cycle",
-            ),
+            "_final_state": pass2_fs,
         }
 
     repair_tools = [
@@ -3374,3 +3380,1047 @@ def test_v3_memory_stop_routes_to_507_and_stream_error_preserving_text_and_sibli
     assert err_payload["detail"]["memory"]["reason"] == "qwen4_cache_growth_refused"
     assert shed_calls == []
     assert state_st.session_bank.puts == []
+
+
+# ---------------------------------------------------------------------------
+# R2 Regressions: V3 winning SSD partial/full restore, repair zero-clone &
+# checkpoint identity check, restore opt-out env controls, batch-hook credit
+# ---------------------------------------------------------------------------
+
+
+def test_v3_winning_partial_ssd_checkpoint_beats_shared_ram_prefix_and_fallback(monkeypatch):
+    """P1 #1: 65,536 SSD partial checkpoint beats 4,096 shared RAM prefix even when
+    RAM covers system_prefix_tokens=4096; corrupted partial falls back to RAM with
+    0 hits; winning full SSD carries entry_id and avoids double-decode on rejection."""
+    import sqlite3
+    from unittest.mock import patch
+
+    from mtplx.cache_bank.codec import encode_payload
+    from mtplx.cache_bank.cold_tier import SessionBankColdTier
+    from mtplx.cache_state import snapshot_cache, snapshot_untrimmable_cache
+
+    with mx.stream(mx.cpu):
+        class _StopAtForward(Exception):
+            pass
+
+        class _ProbeModel(_TinyHybridModel):
+            def __init__(self) -> None:
+                super().__init__()
+                self.mtp = None
+                self.seen: list[tuple[int, int, int, Any]] = []
+
+            def make_cache(self) -> list[Any]:
+                return [QSACache(4), QSACache(4), ArraysCache(size=2)]
+
+            def __call__(self, x: Any, cache: Any, **_kw: Any) -> Any:
+                self.seen.append(
+                    (
+                        int(x[0, 0].item()),
+                        int(cache[0].offset),
+                        int(cache[1].offset),
+                        int(cache[2][0].item()) if cache[2][0] is not None else None,
+                    )
+                )
+                raise _StopAtForward()
+
+        def _cache_at(model: Any, r1: int, r2: int) -> list[Any]:
+            c = model.make_cache()
+            for i, rows in enumerate((r1, r2)):
+                k = mx.full((1, 1, rows, 4), 1.0, dtype=mx.float16)
+                c[i].kv.update_and_fetch(k, k)
+            c[2][0] = mx.array([[r1]])
+            c[2][1] = mx.full((1, 1, 2, 2), float(r1))
+            return c
+
+        # Part A: Real SessionBank + in-memory SessionBankColdTier when N6 plan_restore is present.
+        if callable(getattr(SessionBank, "plan_restore", None)):
+            prompt = list(range(1, 65793))
+            for draft in (False, True):
+                for fail_partial in (False, True):
+                    if fail_partial and draft:
+                        continue
+                    with patch.object(SessionBankColdTier, "_ensure_store", lambda self: None):
+                        cold = SessionBankColdTier(
+                            mode="off",
+                            base_dir=Path.cwd() / "virtual-n5-r2-partial",
+                            min_prefix_tokens=64,
+                            block_size=128,
+                        )
+                    db = sqlite3.connect(":memory:")
+                    db.row_factory = sqlite3.Row
+                    cold._connect = lambda _db=db: _db
+                    with patch.object(Path, "mkdir", lambda *a, **kw: None):
+                        cold._ensure_store()
+                    cold.mode = "on"
+                    m = _ProbeModel()
+                    if draft:
+                        m.mtp = SimpleNamespace(fuse_and_run_history=m.history)
+                    rt = SimpleNamespace(
+                        model=m,
+                        model_path="qwen4",
+                        mtp_enabled=draft,
+                        make_cache=m.make_cache,
+                        backend_id="qwen4",
+                        qwen4_fixed_m4_compiled_verify=False,
+                    )
+                    bank = SessionBank(
+                        max_entries=32,
+                        max_bytes=64 * 2**20,
+                        checkpoint_budget_bytes=8 * 2**20,
+                        execution_profile_digest="stamped-v32",
+                        kv_layout="token_major",
+                        compute_mode="lossless",
+                    )
+                    sched = V3ContinuousScheduler(
+                        config=V3SchedulerConfig(max_lanes=4, total_kv_budget_bytes=GIB),
+                        hooks=None,
+                    )
+                    state = SimpleNamespace(
+                        runtime=rt,
+                        args=SimpleNamespace(
+                            generation_mode="mtp" if draft else "ar",
+                            speculation="mtp" if draft else "off",
+                            preserve_thinking="on",
+                            depth=3,
+                        ),
+                        sessions=EngineSessionManager(bank=bank),
+                        session_bank=bank,
+                        v3_scheduler=SimpleNamespace(scheduler=sched),
+                        lock=threading.Lock(),
+                        template_hash="tmpl",
+                        draft_head_identity=None,
+                    )
+                    driver = srv._Qwen4BatchedExecutionDriver(state, m, m)
+                    hint = srv._v3_shared_prefix_tokens_for_request(
+                        SimpleNamespace(config=sched.config),
+                        prompt,
+                        {"system_prefix_tokens": 4096},
+                    )
+                    assert hint == 4096
+                    slot = sched.submit(
+                        V3RequestSpec(
+                            request_id="req-ssd-partial",
+                            prompt_ids=tuple(prompt),
+                            max_tokens=4,
+                            verify_width=3 if draft else 1,
+                            shared_prefix_tokens=hint,
+                            metadata={
+                                "session_id": "s",
+                                "generation_kwargs": {
+                                    "session_bank": bank,
+                                    "commit_prompt_prefix_to_bank": False,
+                                    "commit_final_state_to_bank": False,
+                                    "capture_final_state": True,
+                                    "session_template_hash": "tmpl",
+                                    "session_policy_fingerprint": "thinking=1;effort=high",
+                                    "generation_mode": "mtp" if draft else "ar",
+                                },
+                            },
+                        )
+                    )
+                    slot.slot_id = 1
+                    st = Qwen4SlotExecutionState(1, "req-ssd-partial", len(prompt))
+                    identity = driver._session_bank_identity(slot)
+                    kw = {k: w for k, w in identity.items() if k != "session_id"}
+                    data_ids = prompt[:65536] + [3] * 128
+                    c = _cache_at(m, 65664, 65664)
+                    ckpt = [
+                        (
+                            65536,
+                            snapshot_untrimmable_cache(_cache_at(m, 65536, 65536)),
+                            mx.zeros((1, 1, 4)),
+                        )
+                    ]
+                    logits = mx.ones((1, 8))
+                    hidden = mx.ones((1, 1, 4))
+                    big = bank.put(
+                        runtime=rt,
+                        token_ids=data_ids,
+                        cache=c,
+                        logits=logits,
+                        hidden=hidden,
+                        session_id="b",
+                        gdn_boundaries=ckpt,
+                        keep_live_ref=False,
+                        **kw,
+                    )
+                    assert big is not None
+                    enc = encode_payload(
+                        cache_snapshot=snapshot_cache(c),
+                        logits=logits,
+                        hidden=hidden,
+                        mtp_history_snapshot=None,
+                        gdn_boundaries=ckpt,
+                        has_recurrent=True,
+                        block_size=128,
+                    )
+                    md = cold._metadata_for_entry(
+                        big, capabilities=["exact", "gdn_boundaries"], payload_nbytes=enc.nbytes
+                    )
+                    md["entry_dir"] = "entries/" + md["entry_id"]
+                    cold._insert_manifest(md)
+                    payloads = {
+                        cold.base_dir / md["entry_dir"] / "payload.json": json.dumps(
+                            dict(metadata=md, payload_spec=enc.spec)
+                        )
+                    }
+                    blobs = {md["entry_id"]: enc.tensors}
+                    bank.clear()
+                    small = _cache_at(m, 4096, 4096)
+                    sm = bank.put(
+                        runtime=rt,
+                        token_ids=prompt[:4096],
+                        cache=small,
+                        logits=logits,
+                        hidden=hidden,
+                        session_id="s",
+                        keep_live_ref=True,
+                        **kw,
+                    )
+                    assert sm is not None and sm.cache_ref is small
+                    bank.cold_tier = cold
+                    reads: list[tuple[int, Any]] = []
+                    realdecode = cold._decode_restore_row
+
+                    def _decode(meta, tokens, payload, read_tensor, _rd=realdecode, _bl=blobs, _reads=reads, **args):
+                        _reads.append((len(tokens), args.get("prefix_restore_tokens")))
+                        return _rd(meta, tokens, payload, _bl[meta["entry_id"]].__getitem__, **args)
+
+                    cold._decode_restore_row = _decode
+                    isfile = Path.is_file
+                    exists = Path.exists
+                    read_text = Path.read_text
+                    if fail_partial:
+                        real_restore_near = bank.restore_entry_prefix_cache
+
+                        def _corrupt_near(*a, **k):
+                            res = real_restore_near(*a, **k)
+                            if res is not None:
+                                res[0][1].kv.offset = 512  # multi-layer offset mismatch!
+                            return res
+
+                        bank.restore_entry_prefix_cache = _corrupt_near
+                    with (
+                        patch.object(Path, "is_file", lambda p: p in payloads or isfile(p)),
+                        patch.object(Path, "exists", lambda p: p in payloads or exists(p)),
+                        patch.object(
+                            Path,
+                            "read_text",
+                            lambda p, **args: payloads[p] if p in payloads else read_text(p, **args),
+                        ),
+                    ):
+                        try:
+                            driver.prefill_fn(st, slot, 128, None)
+                        except _StopAtForward:
+                            pass
+                    if not fail_partial:
+                        assert reads == [(65664, 65536)]
+                        assert slot.prefix_restored_tokens == 65536
+                        assert m.seen == [(65537, 65536, 65536, 65536)]
+                        assert bank.ssd_hits == 1
+                        assert cold.stats()["restore_hits"] == 1
+                        sql_hits = db.execute(
+                            "SELECT hits FROM entries WHERE entry_id = ?", (md["entry_id"],)
+                        ).fetchone()[0]
+                        assert int(sql_hits) == 1
+                    else:
+                        # Failed SSD partial falls back cleanly to untouched 4,096 RAM lease with 0 SSD hits!
+                        assert reads == [(65664, 65536)]
+                        assert slot.prefix_restored_tokens == 4096
+                        assert m.seen == [(4097, 4096, 4096, 4096)]
+                        assert bank.ssd_hits == 0
+                        assert cold.stats()["restore_hits"] == 0
+                        sql_hits = db.execute(
+                            "SELECT hits FROM entries WHERE entry_id = ?", (md["entry_id"],)
+                        ).fetchone()[0]
+                        assert int(sql_hits) == 0
+                        assert sm.cache_ref is small
+                    cold.close()
+                    db.close()
+
+            # Part B: Malformed full SSD row decoded ONLY ONCE on fallback to RAM 256 (0 hits)!
+            prompt_1152 = list(range(1, 1153))
+            with patch.object(SessionBankColdTier, "_ensure_store", lambda self: None):
+                cold_m = SessionBankColdTier(
+                    mode="off",
+                    base_dir=Path.cwd() / "virtual-n5-r2-malformed",
+                    min_prefix_tokens=64,
+                    block_size=128,
+                )
+            db_m = sqlite3.connect(":memory:")
+            db_m.row_factory = sqlite3.Row
+            cold_m._connect = lambda: db_m
+            with patch.object(Path, "mkdir", lambda *a, **kw: None):
+                cold_m._ensure_store()
+            cold_m.mode = "on"
+            mm = _ProbeModel()
+            rt_m = SimpleNamespace(
+                model=mm,
+                model_path="qwen4",
+                mtp_enabled=False,
+                make_cache=mm.make_cache,
+                backend_id="qwen4",
+                qwen4_fixed_m4_compiled_verify=False,
+            )
+            bank_m = SessionBank(
+                max_entries=32,
+                max_bytes=64 * 2**20,
+                execution_profile_digest="stamped-v32",
+                kv_layout="token_major",
+                compute_mode="lossless",
+            )
+            sched_m = V3ContinuousScheduler(
+                config=V3SchedulerConfig(max_lanes=4, total_kv_budget_bytes=GIB),
+                hooks=None,
+            )
+            state_m = SimpleNamespace(
+                runtime=rt_m,
+                args=SimpleNamespace(generation_mode="ar", speculation="off", preserve_thinking="on", depth=3),
+                sessions=EngineSessionManager(bank=bank_m),
+                session_bank=bank_m,
+                v3_scheduler=SimpleNamespace(scheduler=sched_m),
+                lock=threading.Lock(),
+                template_hash="tmpl",
+                draft_head_identity=None,
+            )
+            drv_m = srv._Qwen4BatchedExecutionDriver(state_m, mm, mm)
+            slot_m = sched_m.submit(
+                V3RequestSpec(
+                    request_id="req-malformed-full",
+                    prompt_ids=tuple(prompt_1152),
+                    max_tokens=4,
+                    verify_width=1,
+                    shared_prefix_tokens=256,
+                    metadata={
+                        "session_id": "s",
+                        "generation_kwargs": {
+                            "session_bank": bank_m,
+                            "commit_prompt_prefix_to_bank": False,
+                            "commit_final_state_to_bank": False,
+                            "capture_final_state": True,
+                            "session_template_hash": "tmpl",
+                            "session_policy_fingerprint": "thinking=1;effort=high",
+                            "generation_mode": "ar",
+                        },
+                    },
+                )
+            )
+            slot_m.slot_id = 1
+            st_m = Qwen4SlotExecutionState(1, "req-malformed-full", len(prompt_1152))
+            id_m = drv_m._session_bank_identity(slot_m)
+            kw_m = {k: w for k, w in id_m.items() if k != "session_id"}
+            bad_cache = _cache_at(mm, 1024, 512)  # layer 1 short -> malformed full 1024 claim!
+            valid_1024 = _cache_at(mm, 1024, 1024)
+            logits_m = mx.ones((1, 8))
+            hidden_m = mx.ones((1, 1, 4))
+            e_1024 = bank_m.put(
+                runtime=rt_m,
+                token_ids=prompt_1152[:1024],
+                cache=valid_1024,
+                logits=logits_m,
+                hidden=hidden_m,
+                session_id="b",
+                keep_live_ref=False,
+                **kw_m,
+            )
+            assert e_1024 is not None
+            enc_m = encode_payload(
+                cache_snapshot=snapshot_cache(bad_cache),
+                logits=logits_m,
+                hidden=hidden_m,
+                mtp_history_snapshot=None,
+                gdn_boundaries=[],
+                has_recurrent=True,
+                block_size=128,
+            )
+            md_m = cold_m._metadata_for_entry(
+                e_1024, capabilities=["exact"], payload_nbytes=enc_m.nbytes
+            )
+            md_m["entry_dir"] = "entries/" + md_m["entry_id"]
+            cold_m._insert_manifest(md_m)
+            payloads_m = {
+                cold_m.base_dir / md_m["entry_dir"] / "payload.json": json.dumps(
+                    dict(metadata=md_m, payload_spec=enc_m.spec)
+                )
+            }
+            blobs_m = {md_m["entry_id"]: enc_m.tensors}
+            bank_m.clear()
+            small_m = _cache_at(mm, 256, 256)
+            bank_m.put(
+                runtime=rt_m,
+                token_ids=prompt_1152[:256],
+                cache=small_m,
+                logits=logits_m,
+                hidden=hidden_m,
+                session_id="s",
+                keep_live_ref=True,
+                **kw_m,
+            )
+            bank_m.cold_tier = cold_m
+            decode_count = [0]
+            seen_entry_ids: list[str | None] = []
+            real_rce = bank_m.restore_cold_exact
+
+            def _spy_rce(*a, **k):
+                seen_entry_ids.append(k.get("entry_id"))
+                return real_rce(*a, **k)
+
+            bank_m.restore_cold_exact = _spy_rce
+            real_dec_m = cold_m._decode_restore_row
+
+            def _dec_m(meta, tokens, payload, read_tensor, **args):
+                decode_count[0] += 1
+                return real_dec_m(meta, tokens, payload, blobs_m[meta["entry_id"]].__getitem__, **args)
+
+            cold_m._decode_restore_row = _dec_m
+            isfile = Path.is_file
+            exists = Path.exists
+            read_text = Path.read_text
+            with (
+                patch.object(Path, "is_file", lambda p: p in payloads_m or isfile(p)),
+                patch.object(Path, "exists", lambda p: p in payloads_m or exists(p)),
+                patch.object(
+                    Path,
+                    "read_text",
+                    lambda p, **args: payloads_m[p] if p in payloads_m else read_text(p, **args),
+                ),
+            ):
+                try:
+                    drv_m.prefill_fn(st_m, slot_m, 128, None)
+                except _StopAtForward:
+                    pass
+            assert seen_entry_ids == [md_m["entry_id"]]
+            assert decode_count[0] == 1  # Never re-decoded a second time on fallback!
+            assert slot_m.prefix_restored_tokens == 256
+            assert mm.seen == [(257, 256, 256, 256)]
+            assert bank_m.ssd_hits == 0
+            assert cold_m.stats()["restore_hits"] == 0
+            sql_hits_m = db_m.execute(
+                "SELECT hits FROM entries WHERE entry_id = ?", (md_m["entry_id"],)
+            ).fetchone()[0]
+            assert int(sql_hits_m) == 0
+            cold_m.close()
+            db_m.close()
+
+        # Part C: Synthetic bank verification of entry_id + prefer_longer_ssd=False + ssd_partial trigger.
+        seen_rce_kw: list[dict[str, Any]] = []
+        seen_restore_kw: list[dict[str, Any]] = []
+
+        class _PartialAndFullBank:
+            prefix_block_size = 256
+
+            def plan_restore(self, token_ids: Any, **kw: Any) -> dict[str, Any]:
+                return {
+                    "source": "ssd",
+                    "restore_mode": "full",
+                    "reuse_tokens": 1024,
+                    "ram_reuse_tokens": 256,
+                    "ram_mode": "exact",
+                    "ram_source": SimpleNamespace(token_ids=tuple(token_ids[:256]), prefix_len=256),
+                    "ssd_full": {"entry_id": "eid-1024", "restore_point": 1024, "restore_mode": "full"},
+                    "ssd_partial": None,
+                }
+
+            def restore_cold_exact(self, runtime: Any, token_ids: Any, *, entry_id: str | None = None, **kw: Any) -> Any:
+                seen_rce_kw.append({"entry_id": entry_id, **kw})
+                return None
+
+            def restore(self, runtime: Any, token_ids: Any, *, prefer_longer_ssd: bool = True, **kw: Any) -> Any:
+                seen_restore_kw.append({"prefer_longer_ssd": prefer_longer_ssd, **kw})
+                return SessionBankRestore(
+                    SimpleNamespace(token_ids=tuple(token_ids[:256]), prefix_len=256, gdn_boundaries=()),
+                    [_FakeKVCacheLayer(offset=256)],
+                    None,
+                    None,
+                    1024,
+                    cache_source="ram",
+                    restore_mode="clone",
+                )
+
+        m_syn = _TinyHybridModel()
+        st_syn = _make_chat_endpoint_state()
+        st_syn.runtime.model = m_syn
+        st_syn.runtime.make_cache = m_syn.make_cache
+        drv_syn = srv._Qwen4BatchedExecutionDriver(st_syn, m_syn, m_syn)
+        keys_syn = list(range(1, 1201))
+        slot_syn = SimpleNamespace(
+            slot_id=5, prompt_ids=tuple(keys_syn), prompt_len=len(keys_syn), metadata={}, shared_prefix_tokens=256
+        )
+        r_syn, inst_syn = drv_syn._restore_v3_best_prefix(
+            slot=slot_syn,
+            slot_state=Qwen4SlotExecutionState(5, "r-syn", len(keys_syn)),
+            runtime=st_syn.runtime,
+            keys=keys_syn,
+            bank=_PartialAndFullBank(),
+            slot_has_mtp=False,
+            identity={"session_id": "s", "mtp_history_policy": "cycle"},
+        )
+        assert r_syn is not None and inst_syn == 256
+        assert seen_rce_kw and seen_rce_kw[0]["entry_id"] == "eid-1024"
+        assert seen_restore_kw and seen_restore_kw[0]["prefer_longer_ssd"] is False
+
+
+def test_reasoning_repair_zero_clone_prompt_anchor_and_checkpoint_identity_guard():
+    """P1 #2: Recoverable one-copy prompt anchor reuses live cache with 0 clones
+    (keeping the prior prompt lease recoverable); mismatched captured_content_token_ids
+    fails closed in stripped-stop checkpoint fallback; conflicting live lease clones or refuses."""
+    from unittest.mock import patch
+
+    import mtplx.generation as gen_mod
+    from mtplx.cache_state import snapshot_untrimmable_cache
+    from mtplx.one_copy import prompt_lease_fields
+
+    with mx.stream(mx.cpu):
+        # 1. Recoverable prompt anchor -> ZERO clones on BOTH pre_stop_rewind and final_exact!
+        if callable(getattr(gen_mod, "prepare_live_state_handover", None)):
+            for stop_case in (True, False):
+                m = _TinyHybridModel()
+                bank = SessionBank(max_entries=16, max_bytes=64 * 2**20)
+                s = _make_chat_endpoint_state(bank=bank)
+                s.generation_executor = None
+                rt = s.runtime
+                rt.model = m
+                rt.make_cache = m.make_cache
+                rt.mtp_enabled = False
+                rt.qwen4_fixed_m4_compiled_verify = True
+                trunk = m.make_cache()
+                p = [1, 2]
+                logits = m(mx.array([p], dtype=mx.int32), cache=trunk)[:, -1, :]
+                fields = prompt_lease_fields(
+                    trunk,
+                    committed_mtp_cache=None,
+                    hidden=None,
+                    prompt_len=2,
+                    boundaries=[],
+                    runtime=rt,
+                )
+                anchor_entry = bank.put(
+                    runtime=rt,
+                    token_ids=p,
+                    cache=trunk,
+                    logits=logits,
+                    hidden=None,
+                    session_id="s",
+                    mtp_history_policy="cycle",
+                    **fields,
+                )
+                assert anchor_entry is not None and anchor_entry.live_ref_only and anchor_entry.cache_ref is trunk
+                m(mx.array([[3, 4]], dtype=mx.int32), cache=trunk)
+                if stop_case:
+                    pre = gen_mod._capture_pre_stop_boundary_from_cache(
+                        trunk, pre_stop_len=4, stop_token_id=99
+                    )
+                    fin = m(mx.array([[99]], dtype=mx.int32), cache=trunk)[:, -1, :]
+                    out = [3, 4, 99]
+                else:
+                    pre = None
+                    fin = m(mx.array([[5]], dtype=mx.int32), cache=trunk)[:, -1, :]
+                    out = [3, 4, 5]
+                target = p + ([3, 4] if stop_case else [3, 4, 5]) + [70, 71]
+                fs = GenerationFinalState(
+                    final_trunk_cache=trunk,
+                    final_logits=fin,
+                    final_hidden=None,
+                    final_committed_mtp_cache=None,
+                    generated_token_ids=tuple(out),
+                    safe_to_commit=True,
+                    finish_reason="stop",
+                )
+                fs.captured_content_token_ids = tuple(p + out)
+                fs.captured_physical_offset = len(p) + len(out)
+                fs.pre_stop_state = pre
+                fs.terminal_stop_token_id = 99 if stop_case else None
+                with (
+                    patch.object(srv, "_default_stop_tokens", lambda _: {99}),
+                    patch.object(srv, "_clone_cache_private", wraps=srv._clone_cache_private) as clone_spy,
+                ):
+                    overlay, diag = srv._prepare_reasoning_repair_handover(
+                        s,
+                        pass1_final_state=fs,
+                        attempt_prompt_ids=p,
+                        first_tokens=out,
+                        repair_prompt_ids=target,
+                        vision_splice=None,
+                        session_bank=bank,
+                        session_id="s",
+                        pass1_banked_to_delegate=False,
+                    )
+                assert clone_spy.call_count == 0
+                assert diag["mode"] == ("pre_stop_rewind" if stop_case else "final_exact")
+                assert diag["tokens"] == (4 if stop_case else 5)
+                got = overlay.restore(rt, target, mode="reference", session_id="s")
+                assert got is not None and got.cache is trunk
+                # Advancing Pass 2 leaves the earlier 2-token prompt lease recoverable!
+                m(mx.array([[77]], dtype=mx.int32), cache=got.cache)
+                old = bank.restore(rt, p + [6], mode="clone", session_id="s", require_mtp_history=False)
+                assert old is not None and old.cache[0].offset == old.cache[1][0].item() == 2
+
+            # Conflicting non-recoverable live lease (missing rewind anchor) MUST clone or refuse!
+            m_conf = _TinyHybridModel()
+            bank_conf = SessionBank(max_entries=16, max_bytes=64 * 2**20)
+            s_conf = _make_chat_endpoint_state(bank=bank_conf)
+            s_conf.generation_executor = None
+            s_conf.runtime.model = m_conf
+            s_conf.runtime.make_cache = m_conf.make_cache
+            s_conf.runtime.mtp_enabled = False
+            trunk_conf = m_conf.make_cache()
+            p_conf = [1, 2]
+            fin_conf = m_conf(mx.array([p_conf + [3, 4]], dtype=mx.int32), cache=trunk_conf)[:, -1, :]
+            # Bank Pass 1's full 4-token answer (not an earlier prompt anchor -> genuine conflict!)
+            e_conf = bank_conf.put(
+                runtime=s_conf.runtime,
+                token_ids=p_conf + [3, 4],
+                cache=trunk_conf,
+                logits=fin_conf,
+                hidden=None,
+                session_id="s",
+                keep_live_ref=True,
+                mtp_history_policy="cycle",
+            )
+            assert e_conf is not None and e_conf.cache_ref is trunk_conf
+            fs_conf = GenerationFinalState(
+                final_trunk_cache=trunk_conf,
+                final_logits=fin_conf,
+                final_hidden=None,
+                final_committed_mtp_cache=None,
+                generated_token_ids=(3, 4),
+                safe_to_commit=True,
+                finish_reason="stop",
+            )
+            fs_conf.captured_content_token_ids = (1, 2, 3, 4)
+            fs_conf.captured_physical_offset = 4
+            # Refusal when private clone fails!
+            with patch.object(srv, "_clone_cache_private", lambda *_a, **_k: None):
+                ov_ref, diag_ref = srv._prepare_reasoning_repair_handover(
+                    s_conf,
+                    pass1_final_state=fs_conf,
+                    attempt_prompt_ids=p_conf,
+                    first_tokens=[3, 4],
+                    repair_prompt_ids=[1, 2, 3, 4, 70, 71],
+                    vision_splice=None,
+                    session_bank=bank_conf,
+                    session_id="s",
+                    pass1_banked_to_delegate=False,
+                )
+            assert ov_ref is bank_conf and diag_ref["mode"] == "none" and diag_ref["tokens"] == 0
+
+        # 2. Mismatched captured_content_token_ids in stripped-stop checkpoint fallback FAILS CLOSED!
+        m_mm = _TinyHybridModel()
+        bank_mm = SessionBank(max_entries=16, max_bytes=64 * 2**20)
+        s_mm = _make_chat_endpoint_state(bank=bank_mm)
+        s_mm.generation_executor = None
+        s_mm.runtime.model = m_mm
+        s_mm.runtime.make_cache = m_mm.make_cache
+        s_mm.runtime.mtp_enabled = False
+        trunk_mm = m_mm.make_cache()
+        m_mm(mx.array([[6, 7, 3]], dtype=mx.int32), cache=trunk_mm)
+        snap_mm = snapshot_untrimmable_cache(trunk_mm)
+        fin_mm = m_mm(mx.array([[4, 99]], dtype=mx.int32), cache=trunk_mm)[:, -1, :]
+        fs_mm = GenerationFinalState(
+            final_trunk_cache=trunk_mm,
+            final_logits=fin_mm,
+            final_hidden=None,
+            final_committed_mtp_cache=None,
+            generated_token_ids=(3, 4, 99),
+            safe_to_commit=True,
+            finish_reason="stop",
+            prompt_gdn_boundaries=((3, snap_mm, None),),
+        )
+        fs_mm.captured_content_token_ids = (6, 7, 3, 4, 99)
+        fs_mm.captured_physical_offset = 5
+        fs_mm.terminal_stop_token_id = 99
+        with patch.object(srv, "_default_stop_tokens", lambda _: {99}):
+            ov_mm, diag_mm = srv._prepare_reasoning_repair_handover(
+                s_mm,
+                pass1_final_state=fs_mm,
+                attempt_prompt_ids=[1, 2],
+                first_tokens=[3, 4, 99],
+                repair_prompt_ids=[1, 2, 3, 4, 70, 71],
+                vision_splice=None,
+                session_bank=bank_mm,
+                session_id="s",
+                pass1_banked_to_delegate=False,
+            )
+        assert ov_mm is bank_mm
+        assert diag_mm["mode"] == "none" and diag_mm["tokens"] == 0
+        # Live cache was NOT rewound on mismatch!
+        assert trunk_mm[0].offset == 5 and int(trunk_mm[1][0].item()) == 5
+
+
+def test_v3_restore_opt_out_controls_uniform_across_plan_near_and_donors(monkeypatch):
+    """P1 #3: MTPLX_SESSION_NEAR_PREFIX_RESTORE=0 and MTPLX_SESSION_BLOCK_PREFIX_RESTORE=0
+    disable near/block/retry planning, secondary lookup, installation, and donor discovery
+    while preserving ordinary exact RAM prefixes and complete SSD full prefixes."""
+    with mx.stream(mx.cpu):
+        m = _TinyHybridModel()
+        bank = SessionBank(max_entries=16, max_bytes=64 * 2**20)
+        s = _make_chat_endpoint_state(bank=bank)
+        s.runtime.model = m
+        s.runtime.make_cache = m.make_cache
+        s.runtime.mtp_enabled = False
+        drv = srv._Qwen4BatchedExecutionDriver(s, m, m)
+
+        # Bank a longer 549-token prompt+reply entry with a valid checkpoint at 545,
+        # matching the driver's exact identity.
+        prompt_545 = list(range(1, 546))
+        longer_549 = prompt_545 + [5, 1, 2, 3]
+        slot = SimpleNamespace(
+            slot_id=1,
+            prompt_ids=tuple(prompt_545),
+            prompt_len=len(prompt_545),
+            shared_prefix_tokens=545,
+            metadata={
+                "session_id": "owner-opt",
+                "generation_kwargs": {
+                    "session_bank": bank,
+                    "generation_mode": "ar",
+                },
+            },
+        )
+        st = Qwen4SlotExecutionState(1, "req-opt", len(prompt_545))
+        ident = drv._session_bank_identity(slot)
+        id_put = {k: v for k, v in ident.items() if k != "session_id"}
+        c_long = m.make_cache()
+        logits_545 = m(mx.array([prompt_545], dtype=mx.int32), cache=c_long)[:, -1, :]
+        from mtplx.cache_state import snapshot_untrimmable_cache
+
+        snap_545 = snapshot_untrimmable_cache(c_long)
+        logits_549 = m(mx.array([[5, 1, 2, 3]], dtype=mx.int32), cache=c_long)[:, -1, :]
+        e_long = bank.put(
+            runtime=s.runtime,
+            token_ids=longer_549,
+            cache=c_long,
+            logits=logits_549,
+            hidden=None,
+            session_id="owner-opt",
+            gdn_boundaries=[(545, snap_545, None)],
+            boundary_logits=(545, logits_545),
+            keep_live_ref=False,
+            **id_put,
+        )
+        assert e_long is not None
+
+        # Positive control: enabled restores all 545 tokens and protects the retry donor!
+        donors_on = drv._resolve_slot_validated_donor_keys(bank, slot, slot_state=st)
+        assert tuple(longer_549) in donors_on
+        r_on, inst_on = drv._restore_v3_best_prefix(
+            slot=slot,
+            slot_state=st,
+            runtime=s.runtime,
+            keys=prompt_545,
+            bank=bank,
+            slot_has_mtp=False,
+            identity=ident,
+        )
+        assert r_on is not None and inst_on == 545
+
+        for env_key in ("MTPLX_SESSION_NEAR_PREFIX_RESTORE", "MTPLX_SESSION_BLOCK_PREFIX_RESTORE"):
+            monkeypatch.setenv(env_key, "0")
+            # Near/block donor is excluded when disabled!
+            donors_off = drv._resolve_slot_validated_donor_keys(bank, slot, slot_state=st)
+            assert tuple(longer_549) not in donors_off
+            # Best-prefix restore returns 0 (does NOT install the 545 near-prefix retry)!
+            r_off, inst_off = drv._restore_v3_best_prefix(
+                slot=slot,
+                slot_state=st,
+                runtime=s.runtime,
+                keys=prompt_545,
+                bank=bank,
+                slot_has_mtp=False,
+                identity=ident,
+            )
+            assert r_off is None and inst_off == 0
+            monkeypatch.delenv(env_key, raising=False)
+
+        # Now add an ordinary exact 256-token RAM prefix and verify it STILL restores
+        # and stays protected as a donor even with both near/block env controls off!
+        c_exact = m.make_cache()
+        logits_256 = m(mx.array([prompt_545[:256]], dtype=mx.int32), cache=c_exact)[:, -1, :]
+        e_exact = bank.put(
+            runtime=s.runtime,
+            token_ids=prompt_545[:256],
+            cache=c_exact,
+            logits=logits_256,
+            hidden=None,
+            session_id="owner-opt",
+            keep_live_ref=False,
+            **id_put,
+        )
+        assert e_exact is not None
+        for env_key in ("MTPLX_SESSION_NEAR_PREFIX_RESTORE", "MTPLX_SESSION_BLOCK_PREFIX_RESTORE"):
+            monkeypatch.setenv(env_key, "0")
+            donors_ex = drv._resolve_slot_validated_donor_keys(bank, slot, slot_state=st)
+            assert tuple(prompt_545[:256]) in donors_ex
+            assert tuple(longer_549) not in donors_ex
+            r_ex, inst_ex = drv._restore_v3_best_prefix(
+                slot=slot,
+                slot_state=st,
+                runtime=s.runtime,
+                keys=prompt_545,
+                bank=bank,
+                slot_has_mtp=False,
+                identity=ident,
+            )
+            assert r_ex is not None and inst_ex == 256
+            monkeypatch.delenv(env_key, raising=False)
+
+
+def test_mtp_batch_session_hook_defers_hit_until_accepted(monkeypatch):
+    """N6 R3 batch-hook accounting: provisional restore passes commit_hit=False and
+    credits mark_prefix_hit ONLY after hidden & history pass fail-closed checks."""
+    calls: list[dict[str, Any]] = []
+    hits: list[tuple[Any, str]] = []
+
+    class _ProvisionalBank:
+        checkpoint_budget_bytes = None
+
+        def __init__(self, *, hidden: Any, history: Any) -> None:
+            self.hidden = hidden
+            self.history = history
+            self.entry = SimpleNamespace(
+                prefix_len=1024,
+                hits=0,
+                last_access_s=0.0,
+                cache_source="ssd",
+                ssd_cache_hit=True,
+                gdn_boundaries=(),
+            )
+
+        def near_prefix_candidates(self, *_a, **_kw) -> list[tuple[Any, int]]:
+            return [(self.entry, 768)]
+
+        def restore_entry_prefix_cache(
+            self,
+            _rt: Any,
+            _entry: Any,
+            matched: int,
+            *,
+            mode: str = "clone",
+            cache_factory: Any = None,
+            commit_hit: bool = True,
+        ) -> tuple[Any, Any, str, int, Any]:
+            calls.append({"matched": matched, "mode": mode, "commit_hit": commit_hit})
+            return ([_FakeKVCacheLayer(offset=768)], self.history, "clone", 768, self.hidden)
+
+        def mark_prefix_hit(self, entry: Any, *, source: str = "ram") -> None:
+            hits.append((entry, source))
+
+    lane = SimpleNamespace(
+        prefill_request=SimpleNamespace(
+            keywords={"target_cache_factory": lambda: [_FakeKVCacheLayer(offset=0)]}
+        )
+    )
+    state = _make_chat_endpoint_state()
+    state.args.mtp_history_policy = "cycle"
+    prompt = list(range(1, 1025))
+
+    # 1. Missing history -> rejected with commit_hit=False and 0 mark_prefix_hit calls!
+    obs_no_hist: dict[str, Any] = {}
+    bank_no_hist = _ProvisionalBank(hidden=mx.zeros((1, 1, 4)), history=None)
+    restore_hook, _ = srv._build_mtp_batch_session_hooks(
+        state,
+        prompt_ids=prompt,
+        session_bank=bank_no_hist,
+        session_id="s-batch",
+        template_hash="tmpl",
+        policy_fingerprint="fp",
+        lane=lane,
+        request_observability=obs_no_hist,
+    )
+    assert restore_hook is not None and restore_hook() is None
+    assert obs_no_hist["mtp_batch_session_restore"]["hit"] is False
+    assert calls[-1]["commit_hit"] is False
+    assert hits == []
+
+    # 2. Missing hidden -> rejected with commit_hit=False and 0 mark_prefix_hit calls!
+    obs_no_hid: dict[str, Any] = {}
+    bank_no_hid = _ProvisionalBank(hidden=None, history=[_FakeKVCacheLayer(offset=767)])
+    restore_hook2, _ = srv._build_mtp_batch_session_hooks(
+        state,
+        prompt_ids=prompt,
+        session_bank=bank_no_hid,
+        session_id="s-batch",
+        template_hash="tmpl",
+        policy_fingerprint="fp",
+        lane=lane,
+        request_observability=obs_no_hid,
+    )
+    assert restore_hook2 is not None and restore_hook2() is None
+    assert obs_no_hid["mtp_batch_session_restore"]["hit"] is False
+    assert calls[-1]["commit_hit"] is False
+    assert hits == []
+
+    # 3. Valid history + hidden -> accepted with commit_hit=False and EXACTLY 1 mark_prefix_hit!
+    obs_ok: dict[str, Any] = {}
+    bank_ok = _ProvisionalBank(
+        hidden=mx.zeros((1, 1, 4)), history=[_FakeKVCacheLayer(offset=767)]
+    )
+    restore_hook3, _ = srv._build_mtp_batch_session_hooks(
+        state,
+        prompt_ids=prompt,
+        session_bank=bank_ok,
+        session_id="s-batch",
+        template_hash="tmpl",
+        policy_fingerprint="fp",
+        lane=lane,
+        request_observability=obs_ok,
+    )
+    res_ok = restore_hook3()
+    assert res_ok is not None and res_ok.restore_point == 768
+    assert obs_ok["mtp_batch_session_restore"]["hit"] is True
+    assert calls[-1]["commit_hit"] is False
+    assert len(hits) == 1 and hits[0][0] is bank_ok.entry
+
+    # 4. Real SessionBank + in-memory SSD cold tier under cycle policy (N6 R3 exact repro):
+    # missing history or missing boundary hidden -> 0 bank, tier, and SQLite hits; valid -> 1 each!
+    if srv._callable_accepts_keyword(SessionBank.restore_entry_prefix_cache, "commit_hit"):
+        import sqlite3
+        from unittest.mock import patch
+
+        from mtplx.cache_bank.codec import encode_payload
+        from mtplx.cache_bank.cold_tier import SessionBankColdTier
+        from mtplx.cache_state import snapshot_cache, snapshot_untrimmable_cache
+
+        with mx.stream(mx.cpu):
+            monkeypatch.setenv("MTPLX_MTP_HISTORY_POLICY", "cycle")
+            for case in ("no_history", "no_hidden", "valid"):
+                with patch.object(SessionBankColdTier, "_ensure_store", lambda self: None):
+                    cold = SessionBankColdTier(
+                        mode="off",
+                        base_dir=Path.cwd() / "virtual-n5-r2-batch-hook",
+                        min_prefix_tokens=64,
+                        block_size=128,
+                    )
+                db = sqlite3.connect(":memory:")
+                db.row_factory = sqlite3.Row
+                cold._connect = lambda _db=db: _db
+                with patch.object(Path, "mkdir", lambda *a, **kw: None):
+                    cold._ensure_store()
+                cold.mode = "on"
+                m = _TinyHybridModel()
+
+                def _make_kv_cache(_m=m):
+                    return [QSACache(4), ArraysCache(size=2)]
+
+                def _make_mtp_cache():
+                    return [QSACache(4)]
+
+                rt = SimpleNamespace(
+                    model=m,
+                    model_path="qwen4",
+                    mtp_enabled=True,
+                    make_cache=_make_kv_cache,
+                    make_mtp_cache=_make_mtp_cache,
+                    backend_id="qwen4",
+                )
+                bank = SessionBank(max_entries=16, max_bytes=64 * 2**20)
+                c_full = _make_kv_cache()
+                k_1024 = mx.full((1, 1, 1024, 4), 1.0, dtype=mx.float16)
+                c_full[0].kv.update_and_fetch(k_1024, k_1024)
+                c_full[1][0] = mx.array([[1024]])
+                c_full[1][1] = mx.full((1, 1, 2, 2), 1024.0)
+                c_768 = _make_kv_cache()
+                k_768 = mx.full((1, 1, 768, 4), 1.0, dtype=mx.float16)
+                c_768[0].kv.update_and_fetch(k_768, k_768)
+                c_768[1][0] = mx.array([[768]])
+                c_768[1][1] = mx.full((1, 1, 2, 2), 768.0)
+                ckpt_hid = None if case == "no_hidden" else mx.ones((1, 1, 4))
+                ckpt = [(768, snapshot_untrimmable_cache(c_768), ckpt_hid)]
+                mtp_snap = None
+                if case != "no_history":
+                    mc = _make_mtp_cache()
+                    mk = mx.full((1, 1, 1023, 4), 1.0, dtype=mx.float16)
+                    mc[0].kv.update_and_fetch(mk, mk)
+                    mtp_snap = snapshot_cache(mc)
+                entry = bank.put(
+                    runtime=rt,
+                    token_ids=prompt,
+                    cache=c_full,
+                    logits=mx.ones((1, 8)),
+                    hidden=mx.ones((1, 1, 4)),
+                    session_id="s-batch",
+                    hidden_variant="post_norm",
+                    template_hash="tmpl",
+                    mtp_history_policy="cycle",
+                    draft_head_identity=None,
+                    policy_fingerprint="fp",
+                    gdn_boundaries=ckpt,
+                    keep_live_ref=False,
+                )
+                assert entry is not None
+                if mtp_snap is not None:
+                    entry.mtp_history_snapshot = mtp_snap
+                    entry.mtp_snapshot_epoch = entry.snapshot_epoch
+                enc = encode_payload(
+                    cache_snapshot=snapshot_cache(c_full),
+                    logits=mx.ones((1, 8)),
+                    hidden=mx.ones((1, 1, 4)),
+                    mtp_history_snapshot=mtp_snap,
+                    gdn_boundaries=ckpt,
+                    has_recurrent=True,
+                    block_size=128,
+                )
+                md = cold._metadata_for_entry(
+                    entry, capabilities=["exact", "gdn_boundaries"], payload_nbytes=enc.nbytes
+                )
+                md["entry_dir"] = "entries/" + md["entry_id"]
+                cold._insert_manifest(md)
+                payloads = {
+                    cold.base_dir / md["entry_dir"] / "payload.json": json.dumps(
+                        dict(metadata=md, payload_spec=enc.spec)
+                    )
+                }
+                blobs = {md["entry_id"]: enc.tensors}
+                bank.clear()
+                bank.cold_tier = cold
+                real_dec = cold._decode_restore_row
+                cold._decode_restore_row = (
+                    lambda meta, tokens, payload, read_tensor, _rd=real_dec, _bl=blobs, **a: _rd(
+                        meta, tokens, payload, _bl[meta["entry_id"]].__getitem__, **a
+                    )
+                )
+                st_b = SimpleNamespace(
+                    runtime=rt,
+                    args=SimpleNamespace(mtp_history_policy="cycle"),
+                    draft_head_identity=None,
+                )
+                lane_b = SimpleNamespace(
+                    prefill_request=SimpleNamespace(keywords={"target_cache_factory": _make_kv_cache})
+                )
+                obs_b: dict[str, Any] = {}
+                hook_b, _ = srv._build_mtp_batch_session_hooks(
+                    st_b,
+                    prompt_ids=prompt,
+                    session_bank=bank,
+                    session_id="s-batch",
+                    template_hash="tmpl",
+                    policy_fingerprint="fp",
+                    lane=lane_b,
+                    request_observability=obs_b,
+                )
+                isfile = Path.is_file
+                exists = Path.exists
+                read_text = Path.read_text
+                with (
+                    patch.object(Path, "is_file", lambda p: p in payloads or isfile(p)),
+                    patch.object(Path, "exists", lambda p: p in payloads or exists(p)),
+                    patch.object(
+                        Path,
+                        "read_text",
+                        lambda p, **a: payloads[p] if p in payloads else read_text(p, **a),
+                    ),
+                ):
+                    got_b = hook_b()
+                sql_h = int(
+                    db.execute("SELECT hits FROM entries WHERE entry_id = ?", (md["entry_id"],)).fetchone()[0]
+                )
+                if case == "valid":
+                    assert got_b is not None and got_b.restore_point == 768
+                    assert obs_b["mtp_batch_session_restore"]["hit"] is True
+                    assert bank.ssd_hits == 1 and cold.stats()["restore_hits"] == 1 and sql_h == 1
+                else:
+                    assert got_b is None
+                    assert obs_b["mtp_batch_session_restore"]["hit"] is False
+                    assert bank.ssd_hits == 0 and cold.stats()["restore_hits"] == 0 and sql_h == 0
+                cold.close()
+                db.close()
