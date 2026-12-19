@@ -4041,8 +4041,9 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Build an optional local interleaved n-gram row cache so SSD PLE "
             "lookups read weights, scales, and biases in one IO span. "
-            "The original model pack stays untouched; set MTPLX_NGRAM_ROW_FILE "
-            "to enable the cache, or unset it to revert."
+            "The original model pack stays untouched; caches stored in "
+            "MTPLX_NGRAM_CACHE_DIR or ~/.mtplx/ngram-cache are auto-discovered "
+            "by MTPLX (remove the cache file to revert)."
         ),
     )
     optimize_ngram_p.add_argument(
@@ -4053,10 +4054,12 @@ def build_parser() -> argparse.ArgumentParser:
     optimize_ngram_p.add_argument(
         "--out",
         "-o",
+        metavar="CACHE_DIR_OR_FILE",
         default=None,
         help=(
-            "Output path for the derived interleaved cache "
-            "(default: external cache under ~/.mtplx/cache/ngram-rows/)."
+            "External cache directory or .safetensors file path for the derived "
+            "interleaved cache (default: MTPLX_NGRAM_CACHE_DIR or "
+            "~/.mtplx/ngram-cache). Must be outside the model directory."
         ),
     )
     optimize_ngram_p.add_argument(

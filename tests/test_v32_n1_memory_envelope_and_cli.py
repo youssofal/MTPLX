@@ -12,7 +12,9 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import struct
 from pathlib import Path
 from types import SimpleNamespace
@@ -363,13 +365,58 @@ class TestDualCheckExplicitLimitBinding:
         assert b_budget.os_headroom_bytes == 12 * GIB
 
     def test_plan_memory_enforce_os_floor_honors_explicit_and_headless_max(self):
+        # Server startup argument shape (usable_bytes_override + usable_bytes_explicit=True)
+        # MUST enforce the physical floor automatically without requiring an extra flag!
+        p_32g_server = mp.plan_memory(
+            total_ram_bytes=32 * GIB,
+            model_weights_bytes=16 * GIB,
+            kv_bytes_per_token=65536,
+            model_max_context=262144,
+            usable_bytes_override=30 * GIB,
+            usable_bytes_explicit=True,
+        )
+        assert p_32g_server.usable_bytes == 28 * GIB
+        assert p_32g_server.usable_source == "metal_limit"
+        assert p_32g_server.context_window_fit == 131072
+        assert (
+            p_32g_server.usable_bytes
+            == mp.admission_envelope_bytes(32 * GIB, explicit_limit_bytes=30 * GIB)
+        )
+
+        p_128g_server = mp.plan_memory(
+            total_ram_bytes=128 * GIB,
+            model_weights_bytes=70 * GIB,
+            kv_bytes_per_token=24576,
+            model_max_context=262144,
+            usable_bytes_override=120 * GIB,
+            usable_bytes_explicit=True,
+        )
+        assert p_128g_server.usable_bytes == 112 * GIB
+        assert p_128g_server.usable_source == "metal_limit"
+        assert (
+            p_128g_server.usable_bytes
+            == mp.admission_envelope_bytes(128 * GIB, explicit_limit_bytes=120 * GIB)
+        )
+
+        # Over-RAM explicit override stays tagged "metal_limit" (not "resident_floor").
+        p_128g_over = mp.plan_memory(
+            total_ram_bytes=128 * GIB,
+            model_weights_bytes=70 * GIB,
+            kv_bytes_per_token=24576,
+            model_max_context=262144,
+            usable_bytes_override=150 * GIB,
+            usable_bytes_explicit=True,
+        )
+        assert p_128g_over.usable_bytes == 112 * GIB
+        assert p_128g_over.usable_source == "metal_limit"
+
+        # explicit_limit_bytes and headless_max enforce the same floor by default.
         p_explicit = mp.plan_memory(
             total_ram_bytes=128 * GIB,
             model_weights_bytes=70 * GIB,
             kv_bytes_per_token=24576,
             model_max_context=262144,
             explicit_limit_bytes=104 * GIB,
-            enforce_os_headroom_floor=True,
         )
         assert p_explicit.usable_bytes == 104 * GIB
         assert p_explicit.usable_source == "metal_limit"
@@ -380,9 +427,9 @@ class TestDualCheckExplicitLimitBinding:
             kv_bytes_per_token=24576,
             model_max_context=262144,
             explicit_limit_bytes=120 * GIB,
-            enforce_os_headroom_floor=True,
         )
         assert p_clamped.usable_bytes == 112 * GIB
+        assert p_clamped.usable_source == "metal_limit"
 
         p_8g_max = mp.plan_memory(
             total_ram_bytes=8 * GIB,
@@ -390,9 +437,56 @@ class TestDualCheckExplicitLimitBinding:
             kv_bytes_per_token=16384,
             model_max_context=32768,
             headless_max=True,
-            enforce_os_headroom_floor=True,
         )
         assert p_8g_max.usable_bytes == 6 * GIB
+        assert p_8g_max.usable_source == "metal_limit"
+
+        # Legacy raw allocator semantics remain intact when no explicit floor applies.
+        p_8g_default = mp.plan_memory(
+            total_ram_bytes=8 * GIB,
+            model_weights_bytes=3 * GIB,
+            kv_bytes_per_token=16384,
+            model_max_context=32768,
+        )
+        assert p_8g_default.usable_bytes == 8 * GIB
+        assert mp.usable_engine_bytes(8 * GIB) == 8 * GIB
+        assert mp.max_engine_bytes(8 * GIB) == 8 * GIB
+
+        # Matrix parity: plan_memory agrees identically with admission_envelope_bytes
+        # across RAM tiers for explicit limits, headless_max, and tighter budgets.
+        for ram_gib in (8, 16, 24, 32, 48, 64, 96, 128, 192, 512):
+            ram = ram_gib * GIB
+            for limit_gib in (4, 8, 15, 22, 30, 40, 80, 104, 120, 200, 500):
+                limit = limit_gib * GIB
+                pm = mp.plan_memory(
+                    total_ram_bytes=ram,
+                    model_weights_bytes=2 * GIB,
+                    kv_bytes_per_token=16384,
+                    model_max_context=32768,
+                    usable_bytes_override=limit,
+                    usable_bytes_explicit=True,
+                    wired_limit_bytes=0,
+                )
+                adm = mp.admission_envelope_bytes(
+                    ram,
+                    explicit_limit_bytes=limit,
+                    wired_limit_bytes=0,
+                )
+                assert pm.usable_bytes == adm, (ram_gib, limit_gib, pm.usable_bytes, adm)
+            pm_max = mp.plan_memory(
+                total_ram_bytes=ram,
+                model_weights_bytes=2 * GIB,
+                kv_bytes_per_token=16384,
+                model_max_context=32768,
+                headless_max=True,
+                wired_limit_bytes=0,
+            )
+            adm_max = mp.admission_envelope_bytes(
+                ram,
+                headless_max=True,
+                wired_limit_bytes=0,
+            )
+            assert pm_max.usable_bytes == adm_max, (ram_gib, pm_max.usable_bytes, adm_max)
 
     def test_resolve_explicit_memory_limit_helper(self):
         assert mp.resolve_explicit_memory_limit(None, total_ram_bytes=128 * GIB) == (None, False)
@@ -599,6 +693,171 @@ class TestAgentSessionBankAndMemoryLimitParity:
             assert code == 0
             assert "--memory-limit max" in payload[client]["server_command"]
 
+    @pytest.mark.parametrize(
+        "toml_body, expected_env",
+        [
+            (
+                (
+                    'ram_session_cache_policy = "bounded"\n'
+                    "ram_session_cache_max_entries = 3\n"
+                    'ram_session_cache_max_size = "2G"\n'
+                    'ram_session_cache_per_session_max_size = "1G"\n'
+                    "ram_session_block_prefix_restore = false\n"
+                ),
+                {
+                    "MTPLX_SESSION_BANK_MAX_ENTRIES": "3",
+                    "MTPLX_SESSION_BANK_MAX_BYTES": "2G",
+                    "MTPLX_SESSION_BANK_PER_SESSION_BYTES": "1G",
+                    "MTPLX_SESSION_BLOCK_PREFIX_RESTORE": "0",
+                },
+            ),
+            (
+                'ram_session_cache_policy = "minimal"\n',
+                {
+                    "MTPLX_SESSION_BANK_MAX_ENTRIES": "1",
+                    "MTPLX_SESSION_BANK_MAX_BYTES": "1G",
+                    "MTPLX_SESSION_BANK_PER_SESSION_BYTES": "1G",
+                    "MTPLX_SESSION_BLOCK_PREFIX_RESTORE": "0",
+                },
+            ),
+        ],
+    )
+    def test_saved_ram_cache_policy_survives_toml_parser_config_pi_handoff_to_serve_env(
+        self, monkeypatch, tmp_path: Path, capsys, toml_body: str, expected_env: dict[str, str]
+    ):
+        from mtplx.config import apply_user_config
+
+        cfg_path = tmp_path / "config.toml"
+        cfg_path.write_text(toml_body, encoding="utf-8")
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("MTPLX_CONFIG", str(cfg_path))
+        for env_key in (
+            "MTPLX_SESSION_BANK_MAX_ENTRIES",
+            "MTPLX_SESSION_BANK_MAX_BYTES",
+            "MTPLX_SESSION_BANK_PER_SESSION_BYTES",
+            "MTPLX_SESSION_BLOCK_PREFIX_RESTORE",
+        ):
+            monkeypatch.delenv(env_key, raising=False)
+
+        fake_inspection = {
+            "compatibility": {"tier": "verified", "can_run": True, "exit_code": 0},
+            "recommended_backend": "qwen4_moe",
+            "mtp_arch": "qwen4_moe",
+        }
+        monkeypatch.setattr(
+            public,
+            "_resolve_runtime_model_path",
+            lambda model, cache_dir=None, **_kw: (str(model), None),
+        )
+        monkeypatch.setattr(
+            public,
+            "_model_gate",
+            lambda model, unsafe_force_unverified=False, yes=False: (fake_inspection, None),
+        )
+        monkeypatch.setattr(public, "_port_is_busy", lambda host, port: False)
+        monkeypatch.setattr(
+            public,
+            "_preflight_occupied_port_compatibility",
+            lambda args, *, target, runtime_model: None,
+        )
+        monkeypatch.setattr(
+            public,
+            "_quickstart_pi_payload",
+            lambda args, *, write_config=False, inspection=None: {
+                "installed": True,
+                "config_written": False,
+                "command": "pi",
+            },
+        )
+        monkeypatch.setattr(
+            public,
+            "_quickstart_print_pi_handoff",
+            lambda args, *, runtime_model, pi: None,
+        )
+
+        # Direct serve route: temporary TOML -> real parser -> real config loader -> serve dry-run env.
+        parser = build_parser()
+        serve_parsed = parser.parse_args(
+            [
+                "serve",
+                "--model",
+                "models/example",
+                "--memory-limit",
+                "104G",
+                "--dry-run",
+                "--json",
+                "--yes",
+            ]
+        )
+        apply_user_config(serve_parsed)
+        assert public.cmd_serve_public(serve_parsed) == 0
+        direct_payload = json.loads(capsys.readouterr().out)
+
+        # Shared start pi handoff route: temporary TOML -> real parser -> real config loader
+        # -> _quickstart_run_pi -> _with_server_policy_args -> real cmd_serve_public dry-run env.
+        pi_parsed = parser.parse_args(
+            [
+                "start",
+                "pi",
+                "--model",
+                "models/example",
+                "--memory-limit",
+                "104G",
+                "--json",
+                "--yes",
+            ]
+        )
+        apply_user_config(pi_parsed)
+        real_cmd_serve = public.cmd_serve_public
+
+        def _dry_run_serve(ns):
+            ns.dry_run = True
+            return real_cmd_serve(ns)
+
+        monkeypatch.setattr(public, "cmd_serve_public", _dry_run_serve)
+        assert (
+            public._quickstart_run_pi(
+                pi_parsed,
+                runtime_model="models/example",
+                inspection=fake_inspection,
+            )
+            == 0
+        )
+        pi_payload = json.loads(capsys.readouterr().out)
+
+        for key, expected_val in expected_env.items():
+            assert direct_payload["env"][key] == expected_val
+            assert pi_payload["env"][key] == expected_val
+        assert "--memory-limit 104G" in direct_payload["server_command"]
+        assert "--memory-limit 104G" in pi_payload["server_command"]
+
+        # target-default keeps Pi free of a launcher entry cap while preserving auto byte budgets.
+        cfg_path.write_text('ram_session_cache_policy = "target-default"\n', encoding="utf-8")
+        pi_default = parser.parse_args(
+            [
+                "start",
+                "pi",
+                "--model",
+                "models/example",
+                "--json",
+                "--yes",
+            ]
+        )
+        apply_user_config(pi_default)
+        assert (
+            public._quickstart_run_pi(
+                pi_default,
+                runtime_model="models/example",
+                inspection=fake_inspection,
+            )
+            == 0
+        )
+        pi_default_payload = json.loads(capsys.readouterr().out)
+        assert "MTPLX_SESSION_BANK_MAX_ENTRIES" not in pi_default_payload["env"]
+        assert pi_default_payload["env"]["MTPLX_SESSION_BANK_MAX_BYTES"] == "auto"
+        assert pi_default_payload["env"]["MTPLX_SESSION_BANK_PER_SESSION_BYTES"] == "auto"
+        assert pi_default_payload["env"]["MTPLX_SESSION_BLOCK_PREFIX_RESTORE"] == "1"
+
 
 # ---------------------------------------------------------------------------
 # 5. `mtplx optimize-ngram` CLI Registration, Preflight & Delegation
@@ -613,7 +872,7 @@ class TestOptimizeNgramCLI:
                 "optimize-ngram",
                 "/models/flash-next",
                 "--out",
-                "/cache/out.safetensors",
+                "/cache/ngram-dir",
                 "--chunk-rows",
                 "1024",
                 "--min-free-gib",
@@ -624,15 +883,26 @@ class TestOptimizeNgramCLI:
         )
         assert parsed.command == "optimize-ngram"
         assert parsed.source == "/models/flash-next"
-        assert parsed.out == "/cache/out.safetensors"
+        assert parsed.out == "/cache/ngram-dir"
         assert parsed.chunk_rows == 1024
         assert parsed.min_free_gib == 80.0
         assert parsed.dry_run is True
         assert parsed.json is True
 
+        # CLI help documents N2's cache-directory convention, not a separate legacy path.
+        subparser = parser._subparsers._group_actions[0].choices["optimize-ngram"]
+        help_text = subparser.format_help()
+        assert "~/.mtplx/ngram-cache" in help_text
+        assert "MTPLX_NGRAM_CACHE_DIR" in help_text
+        assert "cache/ngram-rows" not in help_text
+
     def test_bad_paths_and_segmented_sources_fail_explicitly(
-        self, tmp_path: Path, capsys
+        self, tmp_path: Path, monkeypatch, capsys
     ):
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.delenv("MTPLX_NGRAM_CACHE_DIR", raising=False)
+        monkeypatch.delenv("MTPLX_NGRAM_ROW_FILE", raising=False)
+
         # Missing source path.
         rc = main(["optimize-ngram", str(tmp_path / "does-not-exist"), "--json"])
         out = json.loads(capsys.readouterr().out)
@@ -648,33 +918,83 @@ class TestOptimizeNgramCLI:
         assert rc == 2
         assert out["error"] == "ngram_table_not_found"
 
-        # Segmented source directory is preserved untouched and fails explicitly.
+        # Segmented source directory AND direct shard file are preserved untouched and rejected on dry-run & build.
         seg_dir = tmp_path / "segmented-model"
         seg_dir.mkdir()
         shard = seg_dir / "ngram-table-shard-00001.safetensors"
         shard.write_bytes(b"segmented-payload")
-        rc = main(["optimize-ngram", str(seg_dir), "--json"])
-        out = json.loads(capsys.readouterr().out)
-        assert rc == 2
-        assert out["error"] == "segmented_ngram_source"
-        assert shard.read_bytes() == b"segmented-payload"
+        for extra_flags in ([], ["--dry-run"]):
+            rc = main(["optimize-ngram", str(seg_dir), *extra_flags, "--json"])
+            out = json.loads(capsys.readouterr().out)
+            assert rc == 2
+            assert out["ok"] is False
+            assert out["status"] == "skipped_segmented"
+            assert out["error"] == "segmented_ngram_source"
+            assert shard.read_bytes() == b"segmented-payload"
 
-        # Corrupted source file.
-        corrupt = tmp_path / "bad.safetensors"
+            rc = main(["optimize-ngram", str(shard), *extra_flags, "--json"])
+            out = json.loads(capsys.readouterr().out)
+            assert rc == 2
+            assert out["ok"] is False
+            assert out["status"] == "skipped_segmented"
+            assert out["error"] == "segmented_ngram_source"
+            assert shard.read_bytes() == b"segmented-payload"
+
+        # Corrupted source file (placed in its own directory outside HOME).
+        bad_dir = tmp_path / "bad-pack"
+        bad_dir.mkdir()
+        corrupt = bad_dir / "bad.safetensors"
         corrupt.write_bytes(b"not-a-valid-safetensors-file")
         rc = main(["optimize-ngram", str(corrupt), "--json"])
         out = json.loads(capsys.readouterr().out)
         assert rc == 2
         assert out["error"] == "invalid_ngram_source"
 
-        # Min free GiB below 60 GiB safety floor is rejected.
-        src = _write_synthetic_ngram_table(tmp_path / "pack" / "ngram-table.safetensors")
+        # Output inside the model pack is refused on BOTH dry-run and build (dir AND file).
+        pack_dir = tmp_path / "pack"
+        src = _write_synthetic_ngram_table(pack_dir / "ngram-table.safetensors")
+        for bad_out in (pack_dir / "nested-cache", pack_dir / "nested.safetensors"):
+            for extra_flags in (["--dry-run"], []):
+                rc = main(
+                    [
+                        "optimize-ngram",
+                        str(pack_dir),
+                        "--out",
+                        str(bad_out),
+                        *extra_flags,
+                        "--json",
+                    ]
+                )
+                out = json.loads(capsys.readouterr().out)
+                assert rc == 2
+                assert out["ok"] is False
+                assert out["error"] == "output_inside_model_dir"
+
+        # Existing unrelated file passed to --out refuses to overwrite.
+        unrelated = tmp_path / "existing.safetensors"
+        unrelated.write_bytes(b"do-not-overwrite")
         rc = main(
             [
                 "optimize-ngram",
                 str(src),
                 "--out",
-                str(tmp_path / "out.safetensors"),
+                str(unrelated),
+                "--dry-run",
+                "--json",
+            ]
+        )
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 2
+        assert out["error"] == "output_exists"
+        assert unrelated.read_bytes() == b"do-not-overwrite"
+
+        # Min free GiB below 60 GiB safety floor is rejected even on dry-run.
+        rc = main(
+            [
+                "optimize-ngram",
+                str(src),
+                "--out",
+                str(tmp_path / "cache-dir"),
                 "--min-free-gib",
                 "10",
                 "--dry-run",
@@ -685,28 +1005,42 @@ class TestOptimizeNgramCLI:
         assert rc == 2
         assert out["error"] == "invalid_min_free_gib"
 
-    def test_disk_floor_enforced_before_writing(
+    def test_disk_floor_and_lock_enforced_before_writing(
         self, tmp_path: Path, monkeypatch, capsys
     ):
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.delenv("MTPLX_NGRAM_CACHE_DIR", raising=False)
         src = _write_synthetic_ngram_table(tmp_path / "pack" / "ngram-table.safetensors")
-        dest = tmp_path / "cache" / "out.safetensors"
+        cache_dir = tmp_path / "cache"
         monkeypatch.setattr(
             public.shutil,
             "disk_usage",
             lambda _p: SimpleNamespace(total=500 * GIB, used=450 * GIB, free=50 * GIB),
         )
-        rc = main(["optimize-ngram", str(src), "--out", str(dest), "--json"])
+        # Dry run reports blocked status explicitly.
+        rc = main(["optimize-ngram", str(src), "--out", str(cache_dir), "--dry-run", "--json"])
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 1
+        assert out["ok"] is False
+        assert out["status"] == "dry_run_blocked"
+        assert out["error"] == "insufficient_disk_space"
+        assert out["disk_ok"] is False
+
+        # Build refuses with insufficient_disk_space and creates no cache file.
+        rc = main(["optimize-ngram", str(src), "--out", str(cache_dir), "--json"])
         out = json.loads(capsys.readouterr().out)
         assert rc == 1
         assert out["ok"] is False
         assert out["error"] == "insufficient_disk_space"
         assert out["disk_ok"] is False
-        assert not dest.exists()
+        assert not cache_dir.exists()
 
-    def test_dry_run_and_real_conversion_delegate_lazily_and_preserve_source(
+    def test_dry_run_build_reuse_env_dir_and_lock_refusal(
         self, tmp_path: Path, monkeypatch, capsys
     ):
         monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.delenv("MTPLX_NGRAM_CACHE_DIR", raising=False)
+        monkeypatch.delenv("MTPLX_NGRAM_ROW_FILE", raising=False)
         pack_dir = tmp_path / "Qwen3.8-Flash-Next-Pack"
         src = _write_synthetic_ngram_table(pack_dir / "ngram-table.safetensors", rows=16)
         original_bytes = src.read_bytes()
@@ -716,31 +1050,248 @@ class TestOptimizeNgramCLI:
             lambda _p: SimpleNamespace(total=1000 * GIB, used=200 * GIB, free=800 * GIB),
         )
 
-        # Dry run from model directory resolves default external cache under ~/.mtplx/cache/ngram-rows/.
+        # Dry run resolves N2's default external cache under ~/.mtplx/ngram-cache/.
         rc = main(["optimize-ngram", str(pack_dir), "--dry-run", "--json"])
         dry = json.loads(capsys.readouterr().out)
         assert rc == 0
         assert dry["ok"] is True
+        assert dry["status"] == "dry_run"
         assert dry["dry_run"] is True
         assert dry["disk_ok"] is True
+        assert dry["auto_discovered"] is True
         assert dry["rows"] == 16
-        assert ".mtplx/cache/ngram-rows/" in dry["output"]
+        assert ".mtplx/ngram-cache/ngram-rows-" in dry["output"]
         assert not Path(dry["output"]).exists()
 
-        # Real conversion writes bit-exact interleaved cache and preserves source untouched.
+        # Holding the destination lock refuses concurrent build without writing the cache file.
+        planned_out = Path(dry["output"])
+        planned_out.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = planned_out.parent / f".{planned_out.name}.lock"
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            rc = main(["optimize-ngram", str(pack_dir), "--chunk-rows", "8", "--json"])
+            locked = json.loads(capsys.readouterr().out)
+            assert rc == 1
+            assert locked["ok"] is False
+            assert locked["status"] == "locked"
+            assert locked["locked"] is True
+            assert locked["error"] == "optimization_locked"
+            assert not planned_out.exists()
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+        # Real conversion writes bit-exact interleaved cache + manifest and preserves source untouched.
         rc = main(["optimize-ngram", str(pack_dir), "--chunk-rows", "8", "--json"])
         built = json.loads(capsys.readouterr().out)
         assert rc == 0
         assert built["ok"] is True
+        assert built["status"] == "optimized"
+        assert built["optimized"] is True
+        assert built["reused"] is False
         assert built["dry_run"] is False
         assert built["all_rows_bit_exact"] is True
         assert built["rows"] == 16
         out_path = Path(built["output"])
+        assert out_path == planned_out
         assert out_path.is_file()
+        assert (out_path.parent / "ngram-cache-manifest.json").is_file()
         assert src.read_bytes() == original_bytes
 
-        # Re-running against an existing output refuses to overwrite.
-        rc = main(["optimize-ngram", str(src), "--out", str(out_path), "--json"])
-        dup = json.loads(capsys.readouterr().out)
-        assert rc == 2
-        assert dup["error"] == "output_exists"
+        # Re-running reuses the verified cache cleanly instead of failing.
+        rc = main(["optimize-ngram", str(pack_dir), "--json"])
+        reused = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert reused["ok"] is True
+        assert reused["status"] == "already_optimized"
+        assert reused["optimized"] is True
+        assert reused["reused"] is True
+        assert reused["output"] == str(out_path)
+
+        # MTPLX_NGRAM_CACHE_DIR overrides the default cache directory on dry-run & build.
+        custom_env_dir = tmp_path / "env-ngram-cache"
+        monkeypatch.setenv("MTPLX_NGRAM_CACHE_DIR", str(custom_env_dir))
+        rc = main(["optimize-ngram", str(pack_dir), "--dry-run", "--json"])
+        env_dry = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert env_dry["status"] == "dry_run"
+        assert env_dry["auto_discovered"] is True
+        assert Path(env_dry["cache_dir"]) == custom_env_dir.resolve()
+        assert Path(env_dry["output"]).parent == custom_env_dir.resolve()
+
+    def test_delegates_directly_to_n2_optimizer_for_all_receipts_json_and_text(
+        self, tmp_path: Path, monkeypatch, capsys
+    ):
+        from mtplx import ngram_row_layout
+
+        pack_dir = tmp_path / "model-pack"
+        pack_dir.mkdir()
+        cache_dir = tmp_path / "ext-cache"
+        cache_file = cache_dir / "ngram-rows-abc123-def456.safetensors"
+
+        class _FakeLockError(RuntimeError):
+            pass
+
+        class _FakeDiskError(OSError):
+            pass
+
+        calls: list[dict] = []
+        behavior: dict[str, object] = {}
+
+        def _fake_optimizer(
+            model_dir,
+            *,
+            output_dir=None,
+            output_path=None,
+            dry_run=False,
+            min_free_gib=60.0,
+            chunk_rows=262144,
+        ):
+            calls.append(
+                {
+                    "model_dir": Path(model_dir),
+                    "output_dir": output_dir,
+                    "output_path": output_path,
+                    "dry_run": dry_run,
+                    "min_free_gib": min_free_gib,
+                    "chunk_rows": chunk_rows,
+                }
+            )
+            outcome = behavior["outcome"]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return dict(outcome)
+
+        def _forbid_convert(*_args, **_kwargs):
+            raise AssertionError("CLI must delegate to optimize_ngram_for_model, not convert")
+
+        monkeypatch.setattr(ngram_row_layout, "optimize_ngram_for_model", _fake_optimizer, raising=False)
+        monkeypatch.setattr(ngram_row_layout, "NgramOptimizationLockError", _FakeLockError, raising=False)
+        monkeypatch.setattr(ngram_row_layout, "NgramDiskSpaceError", _FakeDiskError, raising=False)
+        monkeypatch.setattr(
+            ngram_row_layout,
+            "default_cache_dir",
+            lambda output_dir=None: (
+                Path(output_dir).expanduser().resolve()
+                if output_dir is not None
+                else cache_dir.resolve()
+            ),
+            raising=False,
+        )
+        monkeypatch.setattr(ngram_row_layout, "convert", _forbid_convert)
+
+        # 1. Built receipt (JSON + text)
+        behavior["outcome"] = {
+            "status": "optimized",
+            "optimized": True,
+            "reused": False,
+            "dry_run": False,
+            "source": str(pack_dir / "ngram-table.safetensors"),
+            "output": str(cache_file),
+            "cache_dir": str(cache_dir),
+            "rows": 32,
+            "row_bytes": 40,
+            "bytes": 1280,
+            "estimated_output_bytes": 2048,
+            "elapsed_s": 0.4,
+            "all_rows_bit_exact": True,
+            "replacing_stale": True,
+            "min_free_gib": 75.0,
+        }
+        rc = main(["optimize-ngram", str(pack_dir), "--chunk-rows", "16", "--min-free-gib", "75", "--json"])
+        built_json = json.loads(capsys.readouterr().out)
+        assert rc == 0 and built_json["ok"] is True and built_json["status"] == "optimized"
+        assert calls[-1]["chunk_rows"] == 16 and calls[-1]["min_free_gib"] == 75.0
+        assert calls[-1]["output_dir"] is None and calls[-1]["dry_run"] is False
+
+        rc = main(["optimize-ngram", str(pack_dir)])
+        built_text = capsys.readouterr().out
+        assert rc == 0 and "Built bit-exact interleaved n-gram cache (replaced stale cache)" in built_text
+        assert "Auto-discovery" in built_text
+
+        # 2. Reused receipt (JSON + text)
+        behavior["outcome"] = {
+            "status": "already_optimized",
+            "optimized": True,
+            "reused": True,
+            "dry_run": False,
+            "source": str(pack_dir / "ngram-table.safetensors"),
+            "output": str(cache_file),
+            "cache_dir": str(cache_dir),
+            "rows": 32,
+            "row_bytes": 40,
+            "bytes": 1280,
+            "estimated_output_bytes": 2048,
+            "all_rows_bit_exact": True,
+            "min_free_gib": 60.0,
+        }
+        rc = main(["optimize-ngram", str(pack_dir), "--json"])
+        reused_json = json.loads(capsys.readouterr().out)
+        assert rc == 0 and reused_json["ok"] is True and reused_json["reused"] is True
+        rc = main(["optimize-ngram", str(pack_dir)])
+        reused_text = capsys.readouterr().out
+        assert rc == 0 and "Reused verified bit-exact interleaved n-gram cache" in reused_text
+
+        # 3. Segmented receipt (JSON + text)
+        behavior["outcome"] = {
+            "status": "skipped_segmented",
+            "optimized": False,
+            "reused": False,
+            "dry_run": True,
+            "reason": "segmented_source_preserved",
+            "source": None,
+            "sources": [str(pack_dir / "ngram-table-shard-00001.safetensors")],
+            "output": None,
+            "estimated_output_bytes": 0,
+            "min_free_gib": 60.0,
+        }
+        rc = main(["optimize-ngram", str(pack_dir), "--dry-run", "--json"])
+        seg_json = json.loads(capsys.readouterr().out)
+        assert rc == 2 and seg_json["ok"] is False and seg_json["status"] == "skipped_segmented"
+        rc = main(["optimize-ngram", str(pack_dir), "--dry-run"])
+        seg_err = capsys.readouterr().err
+        assert rc == 2 and "Skipped (segmented)" in seg_err
+
+        # 4. Dry-run blocked (disk + read-only) & build blocked (JSON + text)
+        behavior["outcome"] = {
+            "status": "dry_run_blocked",
+            "optimized": False,
+            "reused": False,
+            "dry_run": True,
+            "source": str(pack_dir / "ngram-table.safetensors"),
+            "output": str(cache_file),
+            "cache_dir": str(cache_dir),
+            "free_bytes": 40 * GIB,
+            "free_after_bytes": 39 * GIB,
+            "estimated_output_bytes": 1 * GIB,
+            "sufficient_disk_space": False,
+            "writable": True,
+        }
+        rc = main(["optimize-ngram", str(pack_dir), "--dry-run", "--json"])
+        blk_json = json.loads(capsys.readouterr().out)
+        assert rc == 1 and blk_json["ok"] is False and blk_json["error"] == "insufficient_disk_space"
+        rc = main(["optimize-ngram", str(pack_dir), "--dry-run"])
+        blk_err = capsys.readouterr().err
+        assert rc == 1 and "Dry run blocked" in blk_err
+
+        behavior["outcome"] = {**behavior["outcome"], "sufficient_disk_space": True, "writable": False}
+        rc = main(["optimize-ngram", str(pack_dir), "--dry-run", "--json"])
+        ro_json = json.loads(capsys.readouterr().out)
+        assert rc == 1 and ro_json["error"] == "output_not_writable"
+
+        behavior["outcome"] = _FakeDiskError("Insufficient free disk space")
+        rc = main(["optimize-ngram", str(pack_dir), "--json"])
+        disk_json = json.loads(capsys.readouterr().out)
+        assert rc == 1 and disk_json["status"] == "blocked" and disk_json["error"] == "insufficient_disk_space"
+        rc = main(["optimize-ngram", str(pack_dir)])
+        assert rc == 1 and "Blocked:" in capsys.readouterr().err
+
+        # 5. Locked receipt (JSON + text)
+        behavior["outcome"] = _FakeLockError("Another interleaved n-gram conversion is already running")
+        rc = main(["optimize-ngram", str(pack_dir), "--json"])
+        lock_json = json.loads(capsys.readouterr().out)
+        assert rc == 1 and lock_json["ok"] is False and lock_json["status"] == "locked"
+        assert lock_json["locked"] is True and lock_json["error"] == "optimization_locked"
+        rc = main(["optimize-ngram", str(pack_dir)])
+        assert rc == 1 and "Locked:" in capsys.readouterr().err

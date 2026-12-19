@@ -1849,7 +1849,7 @@ def plan_memory(
     ple_pinned_metadata_bytes: int = 0,
     gdn_undo_snapshot_bytes: int = 0,
     include_mtp_history_in_fit: bool = False,
-    enforce_os_headroom_floor: bool = False,
+    enforce_os_headroom_floor: bool | None = None,
 ) -> MemoryPlan:
     """Solve the machine's memory geometry.
 
@@ -1934,13 +1934,15 @@ def plan_memory(
     )
     resolved_override = usable_bytes_override
     resolved_explicit = bool(usable_bytes_explicit)
-    if (
-        resolved_override is None
-        and explicit_limit_bytes is not None
-        and int(explicit_limit_bytes) > 0
-    ):
-        resolved_override = int(explicit_limit_bytes)
-        resolved_explicit = True
+    if explicit_limit_bytes is not None and int(explicit_limit_bytes) > 0:
+        if resolved_override is None or not resolved_explicit:
+            resolved_override = int(explicit_limit_bytes)
+            resolved_explicit = True
+    has_explicit_override = (
+        resolved_explicit
+        and resolved_override is not None
+        and int(resolved_override) > 0
+    )
     usable_source = "formula"
     if resolved_override is not None and int(resolved_override) > 0:
         # The override is the Metal limit the server actually configured,
@@ -1948,9 +1950,9 @@ def plan_memory(
         # the formula on the planning RAM must still win, or a simulated
         # 48G seat would inherit the 128G box's 96G envelope. An operator's
         # explicit limit (MTPLX_MEMORY_LIMIT_BYTES) is the engine budget in
-        # both directions, bounded by the machine: issue #443's 96 GB seat
-        # runs a 69.2 GiB pack under an 80G limit that the 72G formula
-        # refused as "does not fit".
+        # both directions, bounded by the machine and physical OS headroom
+        # floor: issue #443's 96 GB seat runs a 69.2 GiB pack under an 80G
+        # limit that the 72G formula refused as "does not fit".
         override = int(resolved_override)
         envelope = (
             max_engine_bytes(
@@ -1970,10 +1972,13 @@ def plan_memory(
             usable = min(override, total_ram)
             if headless_max:
                 usable = min(usable, envelope)
+            usable_source = "metal_limit"
         else:
             usable = min(override, envelope)
-        if usable == override and (resolved_explicit or override < envelope):
-            usable_source = "metal_limit"
+            if headless_max or (
+                usable == override and (resolved_explicit or override < envelope)
+            ):
+                usable_source = "metal_limit"
     elif headless_max:
         usable = max_engine_bytes(
             planning_ram,
@@ -1988,16 +1993,17 @@ def plan_memory(
             wired_limit_bytes=effective_wired,
             allow_raised_wired_uplift=allow_raised_wired_uplift,
         )
-    if enforce_os_headroom_floor:
-        explicit_for_floor = (
-            int(resolved_override)
-            if (
-                resolved_explicit
-                and resolved_override is not None
-                and int(resolved_override) > 0
-            )
-            else None
-        )
+    # Enforce the physical OS headroom floor automatically whenever an explicit
+    # limit or headless max is active so startup fit and final plans agree with
+    # admission_envelope_bytes / plan_unified_admission, while preserving legacy
+    # raw allocator semantics on default non-explicit calls unless requested.
+    apply_os_floor = (
+        bool(enforce_os_headroom_floor)
+        if enforce_os_headroom_floor is not None
+        else bool(has_explicit_override or headless_max)
+    )
+    if apply_os_floor:
+        explicit_for_floor = int(resolved_override) if has_explicit_override else None
         os_floor = _effective_admission_os_floor_bytes(
             total_ram,
             resident_floor_bytes=resident_floor_bytes,
