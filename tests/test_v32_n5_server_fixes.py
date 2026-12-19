@@ -182,6 +182,7 @@ def _make_chat_endpoint_state(*, bank: SessionBank | None = None) -> Any:
 
 def test_v3_init_propagates_explicit_memory_limit_and_headless_max(monkeypatch):
     import mtplx.batching.v3_scheduler as v3_mod
+    import mtplx.memory_plan as mp_mod
 
     captured_calls: list[dict[str, Any]] = []
 
@@ -214,90 +215,171 @@ def test_v3_init_propagates_explicit_memory_limit_and_headless_max(monkeypatch):
             verify_core: str = "",
             enable_cow_prefix: bool = False,
             enable_prefix_coalescing: bool = True,
-            usable_bytes_override: int | None = None,
-            usable_bytes_explicit: bool = False,
-            explicit_memory_limit_bytes: int | None = None,
-            memory_limit_bytes: int | None = None,
+            explicit_limit_bytes: int | None = None,
+            memory_budget_bytes: int | None = None,
             headless_max: bool = False,
             resident_floor_bytes: int | None = None,
             wired_limit_bytes: int | None = None,
             ple_pinned_metadata_bytes: int = 0,
             **_extra: Any,
         ) -> "_FakeAdapter":
-            resolved_limit = (
-                usable_bytes_override
-                or explicit_memory_limit_bytes
-                or memory_limit_bytes
-            )
             captured_calls.append(
                 {
                     "ram_gb": ram_gb,
                     "model_profile": model_profile,
                     "context_len": context_len,
-                    "usable_bytes_override": usable_bytes_override,
-                    "usable_bytes_explicit": usable_bytes_explicit,
-                    "resolved_limit": resolved_limit,
+                    "explicit_limit_bytes": explicit_limit_bytes,
+                    "memory_budget_bytes": memory_budget_bytes,
                     "headless_max": headless_max,
                     "resident_floor_bytes": resident_floor_bytes,
                     "wired_limit_bytes": wired_limit_bytes,
                     "ple_pinned_metadata_bytes": ple_pinned_metadata_bytes,
                 }
             )
-            return cls(max_lanes=12, limit_bytes=resolved_limit or 0, headless_max=headless_max)
+            return cls(
+                max_lanes=7,
+                limit_bytes=explicit_limit_bytes or 0,
+                headless_max=headless_max,
+            )
 
     monkeypatch.setattr(v3_mod, "V3ServerSchedulerAdapter", _FakeAdapter)
-    monkeypatch.setattr(srv, "_ServerV3SchedulerHooks", lambda _state: SimpleNamespace(qwen4_coordinator=None))
+    monkeypatch.setattr(
+        srv, "_ServerV3SchedulerHooks", lambda _state: SimpleNamespace(qwen4_coordinator=None)
+    )
 
-    # Case A: Explicit numeric --memory-limit (tighter --memory-budget also binds)
-    monkeypatch.setenv("MTPLX_MEMORY_LIMIT_BYTES", str(80 * GIB))
+    # Case A: 128 GiB host + tighter 48 GiB budget + 112 GiB explicit limit + 76.8 GiB host wire.
+    # Physical RAM and budget MUST stay distinct, host wire MUST be suppressed (None),
+    # and canonical explicit_limit_bytes MUST NOT be pre-clipped to the budget!
+    monkeypatch.setenv("MTPLX_MEMORY_LIMIT_BYTES", str(112 * GIB))
     monkeypatch.setattr(srv, "_LAST_RESOLVED_HEADLESS_MAX_BYTES", None)
     state_a = SimpleNamespace(
         args=SimpleNamespace(speculation="auto"),
         runtime=SimpleNamespace(model_path="/fake/model", backend_id="qwen4", model=None),
-        metal_memory_caps={"memory_limit_bytes": 80 * GIB, "memory_limit_headless_max": False},
-        memory_budget_bytes=64 * GIB,
+        metal_memory_caps={
+            "total_ram_bytes": 128 * GIB,
+            "memory_limit_bytes": 112 * GIB,
+            "memory_limit_source": "env",
+            "memory_limit_headless_max": False,
+            "system_wired_limit_bytes": int(76.8 * GIB),
+        },
+        memory_budget_bytes=48 * GIB,
         model_scheduler=None,
         compute_mode="lossless",
         execution_profile_digest="epd-a",
-        ple_pinned_metadata_bytes=2 * GIB,
+        ple_pinned_metadata_bytes=int(2.384 * GIB),
     )
+    resolved_a = srv._resolve_server_memory_plan_inputs(state_a, ram_bytes=128 * GIB)
+    assert resolved_a["total_ram_bytes"] == 128 * GIB
+    assert resolved_a["memory_budget_bytes"] == 48 * GIB
+    assert resolved_a["budget_tighter"] is True
+    assert resolved_a["explicit_limit_bytes"] == 112 * GIB
+    assert resolved_a["wired_limit_bytes"] is None
+    assert resolved_a["headless_max"] is False
+
     adapter_a = srv._init_v3_scheduler_adapter(
         state_a,
         ram_bytes=128 * GIB,
-        model_weights_bytes=24 * GIB,
+        model_weights_bytes=22 * GIB,
         resident_floor_bytes=6 * GIB,
-        wired_limit_bytes=120 * GIB,
-        ple_pinned_metadata_bytes=2 * GIB,
+        wired_limit_bytes=int(76.8 * GIB),
+        ple_pinned_metadata_bytes=int(2.384 * GIB),
     )
     assert adapter_a is not None
-    assert captured_calls[-1]["resolved_limit"] == 64 * GIB
-    assert captured_calls[-1]["usable_bytes_explicit"] is True
+    assert captured_calls[-1]["ram_gb"] == 128.0
+    assert captured_calls[-1]["memory_budget_bytes"] == 48 * GIB
+    assert captured_calls[-1]["explicit_limit_bytes"] == 112 * GIB
+    assert captured_calls[-1]["wired_limit_bytes"] is None
     assert captured_calls[-1]["headless_max"] is False
     assert captured_calls[-1]["resident_floor_bytes"] == 6 * GIB
-    assert captured_calls[-1]["wired_limit_bytes"] == 120 * GIB
-    assert captured_calls[-1]["ple_pinned_metadata_bytes"] == 2 * GIB
+    assert captured_calls[-1]["ple_pinned_metadata_bytes"] == int(2.384 * GIB)
 
     # Case B: --memory-limit max after _resolve_memory_limit_env rewrites env to bytes
+    # on an unbudgeted 128 GiB host preserves host wire, explicit_limit_bytes, and headless_max=True!
     monkeypatch.setenv("MTPLX_MEMORY_LIMIT_BYTES", str(122 * GIB))
-    monkeypatch.setattr(srv, "_LAST_RESOLVED_HEADLESS_MAX_BYTES", 122 * GIB)
+    monkeypatch.setattr(srv, "_LAST_RESOLVED_HEADLESS_MAX_BYTES", str(122 * GIB))
     state_b = SimpleNamespace(
         args=SimpleNamespace(speculation="auto"),
         runtime=SimpleNamespace(model_path="/fake/model", backend_id="qwen4", model=None),
-        metal_memory_caps={"memory_limit_bytes": 122 * GIB, "memory_limit_headless_max": True},
+        metal_memory_caps={
+            "total_ram_bytes": 128 * GIB,
+            "memory_limit_bytes": 122 * GIB,
+            "memory_limit_source": "env",
+            "memory_limit_headless_max": True,
+            "system_wired_limit_bytes": 120 * GIB,
+        },
         memory_budget_bytes=None,
         model_scheduler=None,
         compute_mode="lossless",
         execution_profile_digest="epd-b",
         ple_pinned_metadata_bytes=0,
     )
+    resolved_b = srv._resolve_server_memory_plan_inputs(state_b, ram_bytes=128 * GIB)
+    assert resolved_b["total_ram_bytes"] == 128 * GIB
+    assert resolved_b["memory_budget_bytes"] is None
+    assert resolved_b["wired_limit_bytes"] == 120 * GIB
+    assert resolved_b["explicit_limit_bytes"] == 122 * GIB
+    assert resolved_b["headless_max"] is True
+
     adapter_b = srv._init_v3_scheduler_adapter(
         state_b,
         ram_bytes=128 * GIB,
         model_weights_bytes=24 * GIB,
     )
     assert adapter_b is not None
-    assert captured_calls[-1]["resolved_limit"] == 122 * GIB
+    assert captured_calls[-1]["ram_gb"] == 128.0
+    assert captured_calls[-1]["explicit_limit_bytes"] == 122 * GIB
+    assert captured_calls[-1]["wired_limit_bytes"] == 120 * GIB
     assert captured_calls[-1]["headless_max"] is True
+
+    # Case C: Verify real N1 memory_plan arithmetic when N1's memory_budget_bytes &
+    # explicit_limit_bytes are present (48 GiB budget on 128 GiB host = 36 GiB / 7 lanes!).
+    if srv._callable_accepts_keyword(mp_mod.plan_unified_admission, "explicit_limit_bytes"):
+        q35_cfg = {
+            "model_type": "qwen4_exp",
+            "num_hidden_layers": 40,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "hidden_size": 2048,
+            "full_attention_interval": 4,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "vocab_size": 248320,
+        }
+        profile = mp_mod.ModelMemoryProfile(
+            config=q35_cfg,
+            model_weights_bytes=22 * GIB,
+            compute_mode="lossless",
+            kv_layout="token_major",
+            has_mtp=True,
+            block_drafter_bytes=473 * 1024**2,
+            ple_pinned_metadata_bytes=int(2.384 * GIB),
+        )
+        for explicit_lim in (None, 112 * GIB):
+            adm = mp_mod.plan_unified_admission(
+                total_ram_bytes=resolved_a["total_ram_bytes"],
+                model_profile=profile,
+                context_len=32_768,
+                lanes=1,
+                wired_limit_bytes=resolved_a["wired_limit_bytes"],
+                headless_max=False,
+                explicit_limit_bytes=explicit_lim,
+                memory_budget_bytes=resolved_a["memory_budget_bytes"],
+            )
+            lanes = mp_mod.recommended_max_lanes(
+                ram_gb=resolved_a["total_ram_bytes"] / GIB,
+                model_profile=profile,
+                context_len=32_768,
+                wired_limit_bytes=resolved_a["wired_limit_bytes"],
+                headless_max=False,
+                explicit_limit_bytes=explicit_lim,
+                memory_budget_bytes=resolved_a["memory_budget_bytes"],
+            )
+            assert adm.usable_engine_bytes == 36 * GIB
+            assert lanes == 7
 
 
 def test_v3_init_fails_loudly_instead_of_returning_none(monkeypatch):
@@ -331,6 +413,8 @@ def test_v3_init_fails_loudly_instead_of_returning_none(monkeypatch):
 def test_ple_pin_policy_resolved_before_load_and_reconciled_in_footprint_floor(
     monkeypatch, tmp_path
 ):
+    import os
+
     ngram = tmp_path / "ngram-table.safetensors"
     ngram.write_bytes(b"\x00" * 64)
 
@@ -346,7 +430,8 @@ def test_ple_pin_policy_resolved_before_load_and_reconciled_in_footprint_floor(
             meta_bytes=6 * GIB,
             layout="interleaved",
             interleaved_path=ngram,
-            prewarm_cap_bytes=1 * GIB,
+            # Unbounded prewarm cap MUST stay None (never collapsed to 0!).
+            prewarm_cap_bytes=None,
         )
 
     monkeypatch.delenv("MTPLX_PLE_PIN_META", raising=False)
@@ -360,17 +445,17 @@ def test_ple_pin_policy_resolved_before_load_and_reconciled_in_footprint_floor(
     assert seen_policy_args[0]["total_ram_bytes"] == 128 * GIB
     assert decision["pin_metadata"] is True
     assert decision["meta_bytes"] == 6 * GIB
-    state_pinned = SimpleNamespace(ple_pinned_metadata_bytes=decision["meta_bytes"])
-    assert srv._ple_pinned_metadata_bytes(state_pinned) == 6 * GIB
+    assert decision["prewarm_cap_bytes"] is None
+    assert "MTPLX_PLE_PIN_META" not in os.environ
 
-    # Explicit MTPLX_PLE_PIN_META=0 is preserved and passed through.
-    monkeypatch.setenv("MTPLX_PLE_PIN_META", "0")
+    # Explicit pin_metadata=False with tightened prewarm_cap_bytes=0 preserves 0
+    # and NEVER mutates process env vars!
     monkeypatch.setattr(
         ple_mod,
         "resolve_ple_pin_policy",
         lambda **kw: SimpleNamespace(
             pin_metadata=False,
-            reason=f"explicit:{kw.get('explicit_env')}",
+            reason="scoped_auto_unpin",
             meta_bytes=6 * GIB,
             layout="planar",
             interleaved_path=None,
@@ -383,26 +468,89 @@ def test_ple_pin_policy_resolved_before_load_and_reconciled_in_footprint_floor(
         total_ram_bytes=128 * GIB,
     )
     assert decision_off["pin_metadata"] is False
-    assert decision_off["reason"] == "explicit:0"
+    assert decision_off["prewarm_cap_bytes"] == 0
+    assert "MTPLX_PLE_PIN_META" not in os.environ
+
+    # Post-attachment actual pinned byte accounting:
+    # 1. Shared native SSD table attached to 3 layers -> counted ONCE!
+    shared_native = SimpleNamespace(
+        closed=False,
+        pinned_meta_bytes=2 * GIB,
+        stats=lambda: {"pinned_meta_bytes": 2 * GIB},
+    )
+    shared_sidecar = SimpleNamespace(_native_ssd=shared_native, _segmented_table=None)
+    layers_shared = [
+        SimpleNamespace(
+            ple=SimpleNamespace(
+                ple_embedding=SimpleNamespace(
+                    ngram_embedding=SimpleNamespace(_sidecar=shared_sidecar)
+                )
+            )
+        )
+        for _ in range(3)
+    ]
+    rt_native = SimpleNamespace(model=SimpleNamespace(layers=layers_shared))
+    assert srv._attached_ple_pinned_metadata_bytes(rt_native) == 2 * GIB
+
+    # 2. GPU-resident PLE table (no _sidecar) -> 0 private pinned bytes!
+    layers_gpu = [
+        SimpleNamespace(
+            ple=SimpleNamespace(
+                ple_embedding=SimpleNamespace(
+                    _gpu_ple_table=SimpleNamespace(table_bytes=32 * GIB),
+                    ngram_embedding=SimpleNamespace(_sidecar=None),
+                )
+            )
+        )
+    ]
+    rt_gpu = SimpleNamespace(model=SimpleNamespace(layers=layers_gpu))
+    assert srv._attached_ple_pinned_metadata_bytes(rt_gpu) == 0
+
+    # 3. Multi-shard segmented PLE table (_native_ssd is None) -> 0 private pinned bytes!
+    seg_sidecar = SimpleNamespace(_native_ssd=None, _segmented_table=SimpleNamespace(shards=4))
+    layers_seg = [
+        SimpleNamespace(
+            ple=SimpleNamespace(
+                ple_embedding=SimpleNamespace(
+                    ngram_embedding=SimpleNamespace(_sidecar=seg_sidecar)
+                )
+            )
+        )
+    ]
+    rt_seg = SimpleNamespace(model=SimpleNamespace(layers=layers_seg))
+    assert srv._attached_ple_pinned_metadata_bytes(rt_seg) == 0
+
+    # Confirmed 0 is AUTHORITATIVE: NEVER replaced with pre-load ple_pin_decision.meta_bytes!
+    state_confirmed_zero = SimpleNamespace(
+        ple_pinned_metadata_bytes=0,
+        ple_pin_decision=SimpleNamespace(pin_metadata=True, meta_bytes=6 * GIB),
+        runtime=rt_gpu,
+    )
+    assert srv._ple_pinned_metadata_bytes(state_confirmed_zero) == 0
+
+    state_runtime_zero = SimpleNamespace(
+        ple_pin_decision=SimpleNamespace(pin_metadata=True, meta_bytes=6 * GIB),
+        runtime=rt_seg,
+    )
+    assert srv._ple_pinned_metadata_bytes(state_runtime_zero) == 0
 
     # Reconcile pinned metadata against host allowance in _footprint_floor:
-    # Private PLE bytes are charged ONCE instead of double-counting with full allowance.
+    # Confirmed 0 charges ZERO phantom private bytes even when ple_pin_decision estimated 6 GiB.
     monkeypatch.delenv("MTPLX_HOST_MEMORY_ALLOWANCE_BYTES", raising=False)
     monkeypatch.setattr(srv, "phys_footprint_bytes", lambda: 80 * GIB)
     limit = 90 * GIB
     alloc = 70 * GIB
     allowance = srv._host_memory_allowance_bytes(limit)
-    live_no_ple, _ = srv._footprint_floor(
-        SimpleNamespace(ple_pinned_metadata_bytes=0), limit=limit, allocator_bytes=alloc
+    live_no_ple, fields_no_ple = srv._footprint_floor(
+        state_confirmed_zero, limit=limit, allocator_bytes=alloc
     )
     live_with_ple, _ = srv._footprint_floor(
         SimpleNamespace(ple_pinned_metadata_bytes=6 * GIB), limit=limit, allocator_bytes=alloc
     )
+    assert "ple_pinned_metadata_bytes" not in fields_no_ple
     assert live_no_ple == max(alloc, 80 * GIB - allowance)
     expected_residual = min(allowance, max(srv._HOST_MEMORY_ALLOWANCE_MIN_BYTES, allowance - 6 * GIB))
     assert live_with_ple == max(alloc + 6 * GIB, 80 * GIB - expected_residual)
-    # Charging private PLE once is strictly higher than hiding it under full allowance,
-    # yet strictly lower than adding private PLE on top of full un-reconciled phys_footprint.
     assert live_with_ple >= live_no_ple
 
 
@@ -439,8 +587,10 @@ def test_proactive_85_trim_skips_without_deficit_and_never_evicts_undurable_or_a
 
     bank = _FakeBank(total_nbytes=12 * GIB, effective_max=24 * GIB)
 
-    def fake_release_idle_sessions(target_bytes: int, **kw: Any) -> dict[str, Any]:
-        trim_calls.append({"target_bytes": int(target_bytes), **kw})
+    def fake_release_idle_sessions(
+        target_bytes: int, *, durable_only: bool = False, **kw: Any
+    ) -> dict[str, Any]:
+        trim_calls.append({"target_bytes": int(target_bytes), "durable_only": durable_only, **kw})
         released = min(bank.total_nbytes, int(target_bytes))
         bank.total_nbytes -= released
         return {"entries": 1 if released > 0 else 0, "released_bytes": released}
@@ -528,10 +678,81 @@ def test_proactive_85_trim_skips_without_deficit_and_never_evicts_undurable_or_a
     assert len(trim_calls) == 1
     call = trim_calls[0]
     assert call["write_out_before_release"] is True
+    assert call["durable_only"] is True
     assert "anon-recent-peer" in call["keep_session_ids"]
     assert "named-recent-peer" in call["keep_session_ids"]
     assert "req-owner" in call["keep_session_ids"]
     assert int(call["target_bytes"]) <= 2 * GIB
+
+    # 4. Real SessionBank + EngineSessionManager with an idle unpublished entry
+    # without a queued write at 78/90 GiB and 0 admission shortfall: durable_only=True
+    # MUST NOT drop the unpublished entry with 0 writes!
+    with mx.stream(mx.cpu):
+        real_cold = SimpleNamespace(
+            enabled=True,
+            remaining_hourly_write_budget_bytes=lambda: 16 * GIB,
+            has_published=lambda *_a, **_kw: False,
+            contains_prefix=lambda *_a, **_kw: False,
+            enqueue=lambda *_a, **_kw: False,
+        )
+        real_bank = SessionBank(max_entries=16, max_bytes=64 * 1024 * 1024, cold_tier=real_cold)
+        real_model = _TinyHybridModel()
+        rt_real = SimpleNamespace(
+            model=real_model,
+            model_path="/fake/m",
+            mtp_enabled=False,
+            make_cache=real_model.make_cache,
+        )
+        unpub_cache = real_model.make_cache()
+        real_model(mx.array([[1] * 64], dtype=mx.int32), cache=unpub_cache)
+        entry = real_bank.put(
+            runtime=rt_real,
+            token_ids=tuple(range(1, 65)),
+            cache=unpub_cache,
+            logits=mx.zeros((1, 8)),
+            hidden=mx.zeros((1, 1, 4)),
+            session_id="idle-unpublished",
+            keep_live_ref=True,
+        )
+        assert entry is not None and len(real_bank._entries) == 1
+        real_bank._effective_max_override = 1  # Simulate bank over dynamic ceiling
+        monkeypatch.setattr(real_bank, "effective_max_bytes", lambda: 1)
+        real_mgr = EngineSessionManager(bank=real_bank)
+        real_state = SimpleNamespace(
+            allow_swap=False,
+            metal_memory_caps={"memory_limit_bytes": limit},
+            sessions=real_mgr,
+            session_bank=real_bank,
+            runtime=rt_real,
+            memory_plan=state.memory_plan,
+            dashboard=state.dashboard,
+        )
+        monkeypatch.setattr(
+            srv,
+            "_mlx_memory_stats_live",
+            lambda: {"ok": True, "active_memory_bytes": int(78 * GIB), "cache_memory_bytes": 0},
+        )
+        monkeypatch.setattr(srv, "phys_footprint_bytes", lambda: int(78 * GIB))
+        monkeypatch.setattr(
+            srv, "_should_write_out_before_release", lambda _s, urgent=False, **_kw: True
+        )
+        shed_deficit_box[0] = 0
+        srv._prefill_admission_shed(
+            real_state,
+            prompt_ids=[9, 10, 11, 12],
+            session_bank=real_bank,
+            session_id="req-owner",
+            vision_splice=None,
+            max_new_tokens=16,
+            mtp_depth=0,
+            prefill_chunk_tokens=128,
+            restore_mode="clone",
+            commit_prompt_prefix=False,
+            restore_identity={},
+            pricing={},
+        )
+        # Unpublished entry stays intact in RAM (NEVER dropped with 0 writes)!
+        assert tuple(range(1, 65)) in real_bank._entries
 
 
 def test_settled_transition_mlx_cache_trim_fires_once_when_large_and_respects_guards(monkeypatch):
@@ -582,15 +803,105 @@ def test_settled_transition_mlx_cache_trim_fires_once_when_large_and_respects_gu
 
     # Guard 3: live V3 decoder active -> skip
     monkeypatch.setattr(srv, "phys_footprint_bytes", lambda: 70 * GIB)
-    monkeypatch.setattr(srv, "_v3_live_decoding_count", lambda _s: 2)
-    res_live = srv._maybe_trim_mlx_cache_at_settled_transition(state, reason="v3_settled", lock_already_held=True)
-    assert res_live is not None and res_live["cleared"] is False and sync_calls == [] and clear_calls == []
-    monkeypatch.setattr(srv, "_v3_live_decoding_count", lambda _s: 0)
+    with monkeypatch.context() as mp:
+        mp.setattr(srv, "_v3_live_decoding_count", lambda _s: 2)
+        res_live = srv._maybe_trim_mlx_cache_at_settled_transition(state, reason="v3_settled", lock_already_held=True)
+        assert res_live is not None and res_live["cleared"] is False and sync_calls == [] and clear_calls == []
 
     # Guard 4: explicit clear_cache_after_request=off -> skip
     state.args.clear_cache_after_request = "off"
     res_off = srv._maybe_trim_mlx_cache_at_settled_transition(state, reason="postcommit_settled", lock_already_held=True)
     assert res_off is not None and res_off["cleared"] is False and sync_calls == [] and clear_calls == []
+
+    # Guard 5: Real ModelWorkScheduler priority preemption handoff while one solo owner
+    # is suspended and ZERO V3 routes exist -> postcommit_settled MUST defer trim,
+    # while the owner's own un-preempted prefill_settled STILL trims normally!
+    from mtplx.model_scheduler import ModelWorkScheduler
+
+    sync_calls.clear()
+    clear_calls.clear()
+    preempt_state = _make_chat_endpoint_state()
+    preempt_state.args.clear_cache_after_request = "auto"
+    preempt_state.v3_scheduler = None  # Zero V3 routes!
+    preempt_state.metal_memory_caps = {"memory_limit_bytes": 90 * GIB}
+    model_sched = ModelWorkScheduler(name="test-preempt-trim")
+    preempt_state.model_scheduler = model_sched
+    monkeypatch.setattr(
+        srv,
+        "_mlx_allocator_public_stats",
+        lambda: {"active_memory_bytes": 62 * GIB, "cache_memory_bytes": 8 * GIB},
+    )
+    monkeypatch.setattr(srv, "phys_footprint_bytes", lambda: 70 * GIB)
+    try:
+        tok_pc = preempt_state.runtime.tokenizer
+        msgs_pc = [srv.ChatMessage(role="user", content="hi")]
+        prompt_ids_pc = tok_pc.apply_chat_template(
+            [{"role": "user", "content": "hi"}], tokenize=True, add_generation_prompt=True
+        )
+        full_ids_pc = tok_pc.apply_chat_template(
+            [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}],
+            tokenize=True,
+            add_generation_prompt=False,
+        )
+        gen_toks_pc = full_ids_pc[len(prompt_ids_pc) :]
+        final_state_pc = GenerationFinalState(
+            final_trunk_cache=[_FakeKVCacheLayer(offset=len(full_ids_pc))],
+            final_logits=mx.zeros((1, 8)),
+            final_hidden=mx.zeros((1, 1, 4)),
+            final_committed_mtp_cache=None,
+            generated_token_ids=tuple(gen_toks_pc),
+            safe_to_commit=True,
+            finish_reason="stop",
+            mtp_history_policy="cycle",
+        )
+        solo_started = threading.Event()
+        prio_queued = threading.Event()
+        outcome_box: dict[str, Any] = {}
+
+        def _solo_owner_job() -> None:
+            with preempt_state.lock:
+                with srv._owner_preemption_guard(preempt_state, solo_session_id="solo-active"):
+                    solo_started.set()
+                    assert prio_queued.wait(timeout=3.0)
+                    # Yield to the priority final postcommit while solo owner is suspended!
+                    model_sched.yield_to_higher_priority(
+                        one_batch_prefix="postcommit.stream.final:",
+                        minimum_priority=srv._V3_FINAL_COMMIT_PRIORITY,
+                    )
+                    # After preemption resumes, owner's own prefill_settled transition runs normally!
+                    outcome_box["own_prefill"] = srv._maybe_trim_mlx_cache_at_settled_transition(
+                        preempt_state, reason="prefill_settled", lock_already_held=True
+                    )
+
+        solo_fut = model_sched.submit_foreground(_solo_owner_job, batch_key="solo.run")
+        assert solo_started.wait(timeout=3.0)
+        prio_fut = model_sched.submit_foreground(
+            lambda: srv._store_generation_final_history_snapshot(
+                preempt_state,
+                session_id="peer-final",
+                prompt_ids=list(prompt_ids_pc),
+                generated={"tokens": list(gen_toks_pc), "text": "ok", "_final_state": final_state_pc},
+                messages=msgs_pc,
+                assistant_content="ok",
+                thinking_enabled=False,
+                policy_fingerprint="pol",
+                prompt_vision_splice=None,
+                _from_priority_queue=True,
+            ),
+            batch_key="postcommit.stream.final:peer-final",
+            priority=srv._V3_FINAL_COMMIT_PRIORITY,
+        )
+        prio_queued.set()
+        pc_outcome = prio_fut.result(timeout=5.0)
+        solo_fut.result(timeout=5.0)
+        assert pc_outcome["stored"] is True
+        # Postcommit inside preemption handoff deferred trim -> NO settled_mlx_cache_trim!
+        assert "settled_mlx_cache_trim" not in (pc_outcome.get("timing") or {})
+        # Owner's own prefill_settled ran ONCE (NOT twice)!
+        assert outcome_box["own_prefill"] is not None and outcome_box["own_prefill"]["cleared"] is True
+        assert len(sync_calls) == 1 and len(clear_calls) == 1
+    finally:
+        model_sched.shutdown(wait=True)
 
 
 # ---------------------------------------------------------------------------
@@ -752,6 +1063,8 @@ def test_reasoning_repair_no_stop_exact_live_handover_nonstream_and_stream(
     expected_repair_prompt = list(prompt_ids) + list(pass1_tokens) + list(repair_suffix)
     expected_canonical = expected_repair_prompt + list(pass2_tokens)
     assert len(calls) == 2
+    # Pass 1 stays PRIVATE (commit_final_state_to_bank=False) on BOTH stream and non-stream!
+    assert calls[0]["commit_final"] is False
     assert calls[1]["is_session_bank"] is True
     assert calls[1]["prompt_ids"] == expected_repair_prompt
     assert calls[1]["restored_cache"] is state_box["pass1_cache"]
@@ -763,103 +1076,809 @@ def test_reasoning_repair_no_stop_exact_live_handover_nonstream_and_stream(
     assert sess is not None
     assert list(sess.committed_token_ids) == expected_canonical
 
+    # Equal-length captured_content_token_ids mismatch MUST be rejected (never exact_live)!
+    bad_fs = GenerationFinalState(
+        final_trunk_cache=[_FakeKVCacheLayer(offset=5)],
+        final_logits=mx.zeros((1, 8)),
+        final_hidden=mx.zeros((1, 1, 4)),
+        final_committed_mtp_cache=None,
+        generated_token_ids=(3, 4, 5),
+        safe_to_commit=True,
+        finish_reason="stop",
+        mtp_history_policy="cycle",
+    )
+    bad_fs.captured_content_token_ids = (9, 9, 3, 4, 5)
+    bad_fs.captured_physical_offset = 5
+    _, bad_meta = srv._prepare_reasoning_repair_handover(
+        state,
+        pass1_final_state=bad_fs,
+        attempt_prompt_ids=[1, 2],
+        first_tokens=[3, 4, 5],
+        repair_prompt_ids=[1, 2, 3, 4, 5, 70, 71],
+        vision_splice=None,
+        session_bank=bank,
+        session_id=session_id,
+        pass1_banked_to_delegate=False,
+    )
+    assert bad_meta["mode"] == "none" and bad_meta["tokens"] == 0
+
 
 @pytest.mark.parametrize("stream_mode", [False, True])
 def test_reasoning_repair_stripped_stop_uses_n3_pre_stop_state_never_post_stop(
     monkeypatch, stream_mode
 ):
+    from mtplx.cache_state import snapshot_untrimmable_cache
+
+    with mx.stream(mx.cpu):
+        model = _TinyHybridModel()
+        state = _make_chat_endpoint_state()
+        state.runtime.model = model
+        state.runtime.make_cache = model.make_cache
+        bank = state.session_bank
+        session_id = "sess-repair-prestop"
+
+        pass1_body = state.runtime.tokenizer.encode("<think>stop1")
+        pass1_tokens_with_stop = list(pass1_body) + [99]  # Terminal stop token 99 stripped!
+        repair_suffix = state.runtime.tokenizer.encode("</think>\n\n")
+        pass2_text = "RECOVERED"
+        pass2_tokens = state.runtime.tokenizer.encode(pass2_text)
+
+        monkeypatch.setattr(srv, "_reasoning_parser_for_state", lambda _s: "qwen4")
+        monkeypatch.setattr(srv, "_default_stop_tokens", lambda _tok: {99})
+        monkeypatch.setattr(
+            srv,
+            "_reasoning_completion_repair_prompt_ids",
+            lambda _tok, p_ids, gen_toks, **_kw: (
+                list(p_ids) + [t for t in gen_toks if t != 99] + list(repair_suffix)
+            ),
+        )
+
+        pre_box: dict[str, Any] = {}
+        handed: list[Any] = []
+
+        def fake_run_generation(st: Any, p_ids: list[int], **kw: Any) -> dict[str, Any]:
+            with mx.stream(mx.cpu):
+                if not handed:
+                    assert kw.get("commit_final_state_to_bank") is False
+                    handed.append("pass1")
+                    pre_box["prompt_ids"] = list(p_ids)
+                    pre_stop_ids = tuple(p_ids) + tuple(pass1_body)
+                    pre_stop_len = len(pre_stop_ids)
+                    # ONE real hybrid live cache (N3's actual shape, zero fabricated second cache!):
+                    # forward pre-stop prefix, snapshot recurrent state, then forward terminal stop!
+                    live_cache = model.make_cache()
+                    model(mx.array([list(pre_stop_ids)], dtype=mx.int32), cache=live_cache)
+                    mx.eval(live_cache[0].state, live_cache[1][0])
+                    pre_rec_snap = snapshot_untrimmable_cache(live_cache)
+                    model(mx.array([[99]], dtype=mx.int32), cache=live_cache)
+                    mx.eval(live_cache[0].state, live_cache[1][0])
+                    assert live_cache[0].offset == pre_stop_len + 1
+                    assert int(live_cache[1][0].item()) == pre_stop_len + 1
+                    pre_box["pre_stop_len"] = pre_stop_len
+                    pre_box["live_cache"] = live_cache
+                    if callable(kw.get("token_callback")):
+                        kw["token_callback"](list(pass1_tokens_with_stop))
+                    fs = GenerationFinalState(
+                        final_trunk_cache=live_cache,
+                        final_logits=mx.zeros((1, 8)),
+                        final_hidden=mx.zeros((1, 1, 4)),
+                        final_committed_mtp_cache=None,
+                        generated_token_ids=tuple(pass1_tokens_with_stop),
+                        safe_to_commit=True,
+                        finish_reason="stop",
+                        mtp_history_policy="cycle",
+                    )
+                    fs.captured_content_token_ids = pre_stop_ids + (99,)
+                    fs.captured_physical_offset = pre_stop_len + 1
+                    fs.terminal_stop_token_id = 99
+                    # N3's exact PreStopBoundaryState contract (no second cache field!):
+                    fs.pre_stop_state = SimpleNamespace(
+                        content_token_ids=pre_stop_ids,
+                        physical_offset=pre_stop_len,
+                        stop_token_id=99,
+                        has_recurrent=True,
+                        recurrent_snapshot=pre_rec_snap,
+                        logits=mx.zeros((1, 8)),
+                        hidden=mx.zeros((1, 1, 4)),
+                        block_draft_ring=None,
+                        ring_evicted_oldest=None,
+                        committed_mtp_offset=None,
+                        committed_mtp_recurrent_snapshot=None,
+                        vision_pad_count=0,
+                    )
+                    pre_box["pass1_fs"] = fs
+                    return {
+                        "text": "<think>stop1",
+                        "tokens": list(pass1_tokens_with_stop),
+                        "prompt_tokens": len(p_ids),
+                        "completion_tokens": len(pass1_tokens_with_stop),
+                        "finish_reason": "stop",
+                        "stats": {
+                            "prompt_tokens": len(p_ids),
+                            "completion_tokens": len(pass1_tokens_with_stop),
+                        },
+                        "_final_state": fs,
+                    }
+                restored = kw["session_bank"].restore(st.runtime, p_ids, mode="reference")
+                assert restored is not None
+                assert restored.cache is pre_box["live_cache"]
+                assert restored.cache[0].offset == pre_box["pre_stop_len"]
+                mx.eval(restored.cache[1][0])
+                # Recurrent state MUST be rewound to pre_stop_len, NOT post-stop!
+                assert int(restored.cache[1][0].item()) == pre_box["pre_stop_len"]
+                assert pre_box["pass1_fs"].safe_to_commit is False
+                handed.append(restored.cache)
+                pass2_cache = model.make_cache()
+                model(
+                    mx.array([list(p_ids) + list(pass2_tokens)], dtype=mx.int32),
+                    cache=pass2_cache,
+                )
+                mx.eval(pass2_cache[0].state, pass2_cache[1][0])
+                if callable(kw.get("token_callback")):
+                    kw["token_callback"](list(pass2_tokens))
+                return {
+                    "text": pass2_text,
+                    "tokens": list(pass2_tokens),
+                    "prompt_tokens": len(p_ids),
+                    "completion_tokens": len(pass2_tokens),
+                    "finish_reason": "stop",
+                    "stats": {
+                        "prompt_tokens": len(p_ids),
+                        "completion_tokens": len(pass2_tokens),
+                    },
+                    "_final_state": GenerationFinalState(
+                        final_trunk_cache=pass2_cache,
+                        final_logits=mx.zeros((1, 8)),
+                        final_hidden=mx.zeros((1, 1, 4)),
+                        final_committed_mtp_cache=None,
+                        generated_token_ids=tuple(pass2_tokens),
+                        safe_to_commit=True,
+                        finish_reason="stop",
+                        mtp_history_policy="cycle",
+                    ),
+                }
+
+        repair_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        monkeypatch.setattr(srv, "_run_generation", fake_run_generation)
+        with TestClient(srv.create_app(state)) as client:
+            if stream_mode:
+                with client.stream(
+                    "POST",
+                    "/v1/chat/completions",
+                    headers={"x-mtplx-session-id": session_id},
+                    json={
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "tools": repair_tools,
+                        "enable_thinking": True,
+                        "max_tokens": 64,
+                        "stream": True,
+                    },
+                ) as resp:
+                    assert resp.status_code == 200
+                    body = resp.read().decode("utf-8")
+                assert "RECOVERED" in body
+            else:
+                resp = client.post(
+                    "/v1/chat/completions",
+                    headers={"x-mtplx-session-id": session_id},
+                    json={
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "tools": repair_tools,
+                        "enable_thinking": True,
+                        "max_tokens": 64,
+                        "stream": False,
+                    },
+                )
+                assert resp.status_code == 200
+                assert resp.json()["choices"][0]["message"]["content"] == "RECOVERED"
+
+        expected_canonical = (
+            list(pre_box["prompt_ids"]) + list(pass1_body) + list(repair_suffix) + list(pass2_tokens)
+        )
+        assert len(handed) == 2 and handed[1] is pre_box["live_cache"]
+        assert len(bank.puts) == 1
+        assert list(bank.puts[0]["token_ids"]) == expected_canonical
+        sess = state.sessions.peek(session_id)
+        assert sess is not None and list(sess.committed_token_ids) == expected_canonical
+
+        # If Pass 1 WAS already banked as a live reference lease, _prepare_reasoning_repair_handover
+        # MUST build a genuine private clone via restore_cache(cloned, snap) and NEVER mutate
+        # or clear the banked 4-token live lease!
+        real_bank = SessionBank(max_entries=16, max_bytes=64 * 1024 * 1024)
+        rt_clone = SimpleNamespace(
+            model=model,
+            model_path="qwen4",
+            mtp_enabled=False,
+            tokenizer=state.runtime.tokenizer,
+            make_cache=model.make_cache,
+        )
+        clone_state = SimpleNamespace(runtime=rt_clone, model_scheduler=None, lock=threading.Lock())
+        banked_cache = model.make_cache()
+        model(mx.array([[1, 2, 3, 4]], dtype=mx.int32), cache=banked_cache)
+        banked_entry = real_bank.put(
+            runtime=rt_clone,
+            token_ids=(1, 2, 3, 4),
+            cache=banked_cache,
+            logits=mx.zeros((1, 8)),
+            hidden=mx.zeros((1, 1, 4)),
+            session_id="sess-banked-clone",
+            keep_live_ref=True,
+        )
+        assert banked_entry is not None and banked_entry.cache_ref is banked_cache
+        banked_fs = GenerationFinalState(
+            final_trunk_cache=banked_cache,
+            final_logits=mx.zeros((1, 8)),
+            final_hidden=mx.zeros((1, 1, 4)),
+            final_committed_mtp_cache=None,
+            generated_token_ids=(3, 4),
+            safe_to_commit=True,
+            finish_reason="stop",
+            mtp_history_policy="cycle",
+        )
+        banked_fs.captured_content_token_ids = (1, 2, 3, 4)
+        banked_fs.captured_physical_offset = 4
+        overlay, ho_meta = srv._prepare_reasoning_repair_handover(
+            clone_state,
+            pass1_final_state=banked_fs,
+            attempt_prompt_ids=[1, 2],
+            first_tokens=[3, 4],
+            repair_prompt_ids=[1, 2, 3, 4, 70, 71],
+            vision_splice=None,
+            session_bank=real_bank,
+            session_id="sess-banked-clone",
+            pass1_banked_to_delegate=True,
+        )
+        assert ho_meta["mode"] == "final_exact" and ho_meta["tokens"] == 4
+        restored_clone = overlay.restore(rt_clone, [1, 2, 3, 4, 70, 71], mode="reference")
+        assert restored_clone is not None
+        assert restored_clone.cache is not banked_cache  # Genuine private clone!
+        assert restored_clone.cache[0].offset == 4
+        # Mutating the private clone leaves the banked 4-token live lease 100% intact!
+        model(mx.array([[70, 71]], dtype=mx.int32), cache=restored_clone.cache)
+        assert banked_cache[0].offset == 4
+        assert banked_entry.cache_ref is banked_cache
+        assert (
+            real_bank.restore_plan(
+                [1, 2, 3, 4, 70], model_path="qwen4", mtp_enabled=False
+            )["reuse_tokens"]
+            == 4
+        )
+
+
+def test_reasoning_repair_stripped_stop_without_pre_stop_falls_back_to_recurrent_checkpoint():
+    from mtplx.cache_state import snapshot_untrimmable_cache
+
+    with mx.stream(mx.cpu):
+        model = _TinyHybridModel()
+        state = _make_chat_endpoint_state()
+        state.generation_executor = None
+        state.runtime.model = model
+        state.runtime.make_cache = model.make_cache
+        prompt_ids = [1, 2]
+        pass1_tokens_with_stop = [3, 4, 99]
+        repair_prompt = [1, 2, 3, 4, 70, 71, 72]
+
+        # Build a REAL hybrid cache with a valid recurrent checkpoint at offset 3
+        # and post-stop state at offset 5 (zero mocked restore_entry_prefix_cache!).
+        post_stop_cache = model.make_cache()
+        model(mx.array([[1, 2, 3]], dtype=mx.int32), cache=post_stop_cache)
+        cp3_snap = snapshot_untrimmable_cache(post_stop_cache)
+        model(mx.array([[4, 99]], dtype=mx.int32), cache=post_stop_cache)
+        assert post_stop_cache[0].offset == 5
+        assert int(post_stop_cache[1][0].item()) == 5
+
+        real_bank = SessionBank(max_entries=16, max_bytes=16 * 1024 * 1024)
+        pass1_final = GenerationFinalState(
+            final_trunk_cache=post_stop_cache,
+            final_logits=mx.zeros((1, 8)),
+            final_hidden=mx.zeros((1, 1, 4)),
+            final_committed_mtp_cache=None,
+            prompt_gdn_boundaries=((3, cp3_snap, mx.zeros((1, 1, 4))),),
+            generated_token_ids=tuple(pass1_tokens_with_stop),
+            safe_to_commit=True,
+            finish_reason="stop",
+            mtp_history_policy="cycle",
+        )
+        pass1_final.captured_content_token_ids = (1, 2, 3, 4, 99)
+        pass1_final.captured_physical_offset = 5
+        handover_bank, meta = srv._prepare_reasoning_repair_handover(
+            state,
+            pass1_final_state=pass1_final,
+            attempt_prompt_ids=prompt_ids,
+            first_tokens=pass1_tokens_with_stop,
+            repair_prompt_ids=repair_prompt,
+            vision_splice=None,
+            session_bank=real_bank,
+            session_id="sess-ckpt",
+            pass1_banked_to_delegate=False,
+        )
+        assert meta["mode"] == "recurrent_checkpoint"
+        assert meta["tokens"] == 3
+        assert pass1_final.safe_to_commit is False
+        restored = handover_bank.restore(state.runtime, repair_prompt, mode="reference")
+        assert restored is not None
+        assert restored.cache[0].offset == 3
+        assert int(restored.cache[1][0].item()) == 3
+
+        # Without any pre-stop state OR recurrent checkpoint, NEVER hand over post-stop cache!
+        post_stop_only = model.make_cache()
+        model(mx.array([[1, 2, 3, 4, 99]], dtype=mx.int32), cache=post_stop_only)
+        pass1_no_cp = GenerationFinalState(
+            final_trunk_cache=post_stop_only,
+            final_logits=mx.zeros((1, 8)),
+            final_hidden=mx.zeros((1, 1, 4)),
+            final_committed_mtp_cache=None,
+            generated_token_ids=tuple(pass1_tokens_with_stop),
+            safe_to_commit=True,
+            finish_reason="stop",
+            mtp_history_policy="cycle",
+        )
+        pass1_no_cp.captured_content_token_ids = (1, 2, 3, 4, 99)
+        pass1_no_cp.captured_physical_offset = 5
+        empty_bank = SessionBank(max_entries=16, max_bytes=16 * 1024 * 1024)
+        fallback_bank, fallback_meta = srv._prepare_reasoning_repair_handover(
+            state,
+            pass1_final_state=pass1_no_cp,
+            attempt_prompt_ids=prompt_ids,
+            first_tokens=pass1_tokens_with_stop,
+            repair_prompt_ids=repair_prompt,
+            vision_splice=None,
+            session_bank=empty_bank,
+            session_id="sess-empty",
+            pass1_banked_to_delegate=False,
+        )
+        assert fallback_bank is empty_bank
+        assert fallback_meta["mode"] == "none"
+        assert fallback_meta["tokens"] == 0
+
+
+@pytest.mark.parametrize("stream_mode", [False, True])
+@pytest.mark.parametrize("failure_kind", ["error", "cancel"])
+def test_reasoning_repair_cancel_or_failure_preserves_prior_valid_lease(
+    monkeypatch, stream_mode, failure_kind
+):
+    with mx.stream(mx.cpu):
+        model = _TinyHybridModel()
+        real_bank = SessionBank(max_entries=16, max_bytes=64 * 1024 * 1024)
+        state = _make_chat_endpoint_state(bank=real_bank)
+        state.runtime.model = model
+        state.runtime.make_cache = model.make_cache
+        session_id = f"sess-preserve-{stream_mode}-{failure_kind}"
+
+        # Seed a REAL 4-token live reference lease in real_bank before this turn!
+        prior_tokens = state.runtime.tokenizer.encode("user:hi\nassistant:<think>\n")
+        prior_prefix = tuple(prior_tokens[:4])
+        prior_cache = model.make_cache()
+        model(mx.array([list(prior_prefix)], dtype=mx.int32), cache=prior_cache)
+        prior_entry = real_bank.put(
+            runtime=state.runtime,
+            token_ids=prior_prefix,
+            cache=prior_cache,
+            logits=mx.zeros((1, 8)),
+            hidden=mx.zeros((1, 1, 4)),
+            session_id=session_id,
+            keep_live_ref=True,
+        )
+        assert prior_entry is not None
+        assert (
+            real_bank.restore_plan(
+                list(prior_prefix) + [99],
+                model_path=str(state.runtime.model_path),
+                mtp_enabled=bool(state.runtime.mtp_enabled),
+            )["reuse_tokens"]
+            == 4
+        )
+
+        pass1_tokens = state.runtime.tokenizer.encode("<think>partial")
+        repair_suffix = state.runtime.tokenizer.encode("</think>\n\n")
+
+        monkeypatch.setattr(srv, "_reasoning_parser_for_state", lambda _s: "qwen4")
+        monkeypatch.setattr(srv, "_default_stop_tokens", lambda _tok: {99})
+        monkeypatch.setattr(
+            srv,
+            "_reasoning_completion_repair_prompt_ids",
+            lambda _tok, p_ids, gen_toks, **_kw: list(p_ids) + list(gen_toks) + list(repair_suffix),
+        )
+
+        call_n = [0]
+
+        def fake_run_gen(st: Any, p_ids: list[int], **kw: Any) -> dict[str, Any]:
+            call_n[0] += 1
+            if call_n[0] == 1:
+                assert kw.get("commit_final_state_to_bank") is False
+                pass1_cache = model.make_cache()
+                full_p1 = list(p_ids) + list(pass1_tokens)
+                model(mx.array([full_p1], dtype=mx.int32), cache=pass1_cache)
+                if callable(kw.get("token_callback")):
+                    kw["token_callback"](list(pass1_tokens))
+                fs = GenerationFinalState(
+                    final_trunk_cache=pass1_cache,
+                    final_logits=mx.zeros((1, 8)),
+                    final_hidden=mx.zeros((1, 1, 4)),
+                    final_committed_mtp_cache=None,
+                    generated_token_ids=tuple(pass1_tokens),
+                    safe_to_commit=True,
+                    finish_reason="stop",
+                    mtp_history_policy="cycle",
+                )
+                fs.captured_content_token_ids = tuple(full_p1)
+                fs.captured_physical_offset = len(full_p1)
+                return {
+                    "text": "<think>partial",
+                    "tokens": list(pass1_tokens),
+                    "prompt_tokens": len(p_ids),
+                    "completion_tokens": len(pass1_tokens),
+                    "finish_reason": "stop",
+                    "stats": {"prompt_tokens": len(p_ids), "completion_tokens": len(pass1_tokens)},
+                    "_final_state": fs,
+                }
+            # Pass 2 consumes handover, mutates it with 1 replacement row, then fails/cancels!
+            restored = kw["session_bank"].restore(st.runtime, p_ids, mode="reference")
+            if restored is not None:
+                model(mx.array([[77]], dtype=mx.int32), cache=restored.cache)
+            if failure_kind == "cancel":
+                raise srv._StreamCancelled("client_cancelled_pass2")
+            raise RuntimeError("pass2_failed")
+
+        repair_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        monkeypatch.setattr(srv, "_run_generation", fake_run_gen)
+        with TestClient(srv.create_app(state)) as client:
+            if stream_mode:
+                with client.stream(
+                    "POST",
+                    "/v1/chat/completions",
+                    headers={"x-mtplx-session-id": session_id},
+                    json={
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "tools": repair_tools,
+                        "enable_thinking": True,
+                        "max_tokens": 64,
+                        "stream": True,
+                    },
+                ) as resp:
+                    _ = resp.read()
+            else:
+                try:
+                    _ = client.post(
+                        "/v1/chat/completions",
+                        headers={"x-mtplx-session-id": session_id},
+                        json={
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "tools": repair_tools,
+                            "enable_thinking": True,
+                            "max_tokens": 64,
+                            "stream": False,
+                        },
+                    )
+                except Exception:
+                    pass
+
+        # Prior 4-token live lease MUST remain intact and restorable after BOTH error & cancel!
+        assert prior_prefix in real_bank._entries
+        assert real_bank._entries[prior_prefix].cache_ref is prior_cache
+        assert prior_cache[0].offset == 4
+        plan_after = real_bank.restore_plan(
+            list(prior_prefix) + [99],
+            model_path=str(state.runtime.model_path),
+            mtp_enabled=bool(state.runtime.mtp_enabled),
+        )
+        assert plan_after["reuse_tokens"] == 4
+        restored_prior = real_bank.restore(
+            state.runtime,
+            list(prior_prefix) + [99],
+            mode="clone",
+            cache_factory=model.make_cache,
+            require_mtp_history=False,
+        )
+        assert restored_prior is not None and restored_prior.cache[0].offset == 4
+
+
+def test_reasoning_repair_exact_retry_preserves_cold_first_token_parity_fastapi(monkeypatch):
+    """P0 regression test: two-pass 600-token repair must NEVER corrupt exact retry logits."""
+    from concurrent.futures import Future
+
+    with mx.stream(mx.cpu):
+        model = _TinyHybridModel()
+        real_bank = SessionBank(
+            max_entries=64,
+            max_bytes=64 * 1024 * 1024,
+            checkpoint_budget_bytes=16 * 1024 * 1024,
+            execution_profile_digest="epd-p0-parity",
+            kv_layout="token_major",
+            compute_mode="lossless",
+        )
+
+        class _Deterministic600Tokenizer:
+            eos_token_id = 99
+            eos_token_ids = {99}
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                del add_special_tokens
+                if "</think>" in text:
+                    return [3, 4, 5]
+                return [2] * 600
+
+            def decode(self, tokens: list[int] | tuple[int, ...], **_kw: Any) -> str:
+                parts = []
+                for tok in tokens:
+                    ti = int(tok)
+                    if ti == 2:
+                        parts.append("<think>reason")
+                    elif ti == 3:
+                        parts.append("</think>")
+                    elif ti == 4:
+                        parts.append("\n\n")
+                    elif ti == 5:
+                        parts.append("ANSWER_FIVE")
+                return "".join(parts)
+
+            def apply_chat_template(
+                self, messages: list[dict[str, Any]], **kw: Any
+            ) -> Any:
+                del messages
+                if kw.get("tokenize", True):
+                    return [2] * 600
+                return "<think>\n"
+
+        state = _make_chat_endpoint_state(bank=real_bank)
+        state.runtime.model = model
+        state.runtime.make_cache = model.make_cache
+        state.runtime.make_mtp_cache = model.make_mtp_cache
+        state.runtime.mtp_enabled = True
+        state.runtime.qwen4_fixed_m4_compiled_verify = True
+        state.runtime.tokenizer = _Deterministic600Tokenizer()
+        state.execution_profile_digest = "epd-p0-parity"
+        state.metal_memory_caps = {"memory_limit_bytes": 64 * GIB}
+        driver = srv._Qwen4BatchedExecutionDriver(state, model, model)
+
+        monkeypatch.setattr(srv, "_reasoning_parser_for_state", lambda _s: "qwen4")
+        monkeypatch.setattr(srv, "_default_stop_tokens", lambda _tok: {99})
+        monkeypatch.setattr(
+            srv,
+            "_mlx_memory_stats_live",
+            lambda: {"ok": True, "active_memory_bytes": 1_000, "cache_memory_bytes": 0},
+        )
+        monkeypatch.setattr(srv, "phys_footprint_bytes", lambda: 0)
+        monkeypatch.setattr(srv, "_read_system_memory", lambda: None)
+
+        pass_log: list[dict[str, Any]] = []
+        next_sid = [1]
+
+        class _SyncOneTokenV3Adapter:
+            """Synchronous V3 adapter exercising real prefill_fn + free_slot_state_fn."""
+
+            def __init__(self) -> None:
+                self.model_scheduler = None
+                self.config = SimpleNamespace(
+                    min_coalesce_prefix_tokens=256,
+                    total_kv_budget_bytes=32 * GIB,
+                )
+                self.scheduler = SimpleNamespace(
+                    config=self.config,
+                    hooks=SimpleNamespace(qwen4_coordinator=None, qwen4_driver=driver),
+                    remaining_budget_bytes=lambda: 32 * GIB,
+                )
+
+            def submit_request(self, spec: V3RequestSpec) -> Future:
+                with mx.stream(mx.cpu):
+                    sid = next_sid[0]
+                    next_sid[0] += 1
+                    slot = SimpleNamespace(
+                        slot_id=sid,
+                        request_id=spec.request_id,
+                        prompt_ids=tuple(spec.prompt_ids),
+                        prompt_len=len(spec.prompt_ids),
+                        prompt_tokens_done=0,
+                        max_tokens=spec.max_tokens,
+                        emitted_tokens=[],
+                        tokens_generated=0,
+                        stop_reason=StopReason.NONE,
+                        phase=RequestPhase.PREFILLING,
+                        prefix_matched_tokens=0,
+                        prefix_restored_tokens=0,
+                        decode_rounds_run=0,
+                        prefill_chunks_run=1,
+                        admission_waits=0,
+                        reserved_tokens=len(spec.prompt_ids) + 4,
+                        shared_prefix_tokens=0,
+                        metadata=dict(spec.metadata),
+                    )
+                    st = Qwen4SlotExecutionState(sid, spec.request_id, len(spec.prompt_ids))
+                    step = driver.prefill_fn(st, slot, len(spec.prompt_ids), None)
+                    assert step.done_prefill and step.first_token_emitted
+                    slot.stop_reason = StopReason.EOS
+                    slot.phase = RequestPhase.FINISHED
+                    driver.free_slot_state_fn(st)
+                    pass_log.append(
+                        {
+                            "prompt_len": len(spec.prompt_ids),
+                            "restored": int(slot.prefix_restored_tokens),
+                            "emitted": list(slot.emitted_tokens),
+                            "model_calls_so_far": list(model.calls),
+                        }
+                    )
+                    fut: Future = Future()
+                    fut.set_result(slot)
+                    return fut
+
+            def pump_step(self) -> bool:
+                return False
+
+            def cancel_request(self, _rid: str) -> None:
+                pass
+
+        state.v3_scheduler = _SyncOneTokenV3Adapter()
+        state.v3_scheduler_dispatch_enabled = True
+        repair_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        req_payload = {
+            "messages": [{"role": "user", "content": "repeat me"}],
+            "tools": repair_tools,
+            "enable_thinking": True,
+            "temperature": 0.0,
+            "max_tokens": 16,
+            "stream": False,
+        }
+        with TestClient(srv.create_app(state)) as client:
+            r1 = client.post(
+                "/v1/chat/completions",
+                headers={"x-mtplx-session-id": "sess-p0-600"},
+                json=req_payload,
+            )
+            assert r1.status_code == 200
+            d1 = r1.json()
+            assert d1["choices"][0]["message"]["content"] == "ANSWER_FIVE"
+            assert d1["choices"][0]["message"].get("reasoning_content")
+
+            # Repeat the EXACT same 600-token request!
+            r2 = client.post(
+                "/v1/chat/completions",
+                headers={"x-mtplx-session-id": "sess-p0-600"},
+                json=req_payload,
+            )
+            assert r2.status_code == 200
+            d2 = r2.json()
+            assert d2["choices"][0]["message"]["content"] == "ANSWER_FIVE"
+            assert d2["choices"][0]["message"].get("reasoning_content")
+
+        # Pass 1 (cold): prompt 600 -> emits token 2.
+        # Pass 2 (repair): prompt 604 -> emits token 5.
+        # Pass 3 (exact retry): prompt 600 -> restores 600 and emits token 2 (NEVER 5!).
+        assert pass_log[0]["prompt_len"] == 600 and pass_log[0]["emitted"] == [2]
+        assert pass_log[1]["prompt_len"] == 604 and pass_log[1]["emitted"] == [5]
+        assert pass_log[2]["prompt_len"] == 600
+        assert pass_log[2]["restored"] == 600
+        assert pass_log[2]["emitted"] == [2]
+
+        # Direct unit guard: even when pass1_final_state is None (or lacks prompt_boundary_logits),
+        # _canonicalize_repaired_final_state MUST NEVER substitute the longer repair prompt's logits!
+        retry_fs = GenerationFinalState(
+            final_trunk_cache=[_FakeKVCacheLayer(offset=605)],
+            final_logits=mx.zeros((1, 8)),
+            final_hidden=mx.zeros((1, 1, 4)),
+            final_committed_mtp_cache=None,
+            prompt_boundary_logits=mx.array([[0, 0, 0, 0, 0, 99.0, 0, 0]], dtype=mx.float32),
+            generated_token_ids=(5,),
+            safe_to_commit=True,
+            finish_reason="stop",
+            mtp_history_policy="cycle",
+        )
+        canon_no_p1 = srv._canonicalize_repaired_final_state(
+            pass1_final_state=None,
+            retry_final_state=retry_fs,
+            attempt_prompt_ids=[2] * 600,
+            repair_prompt_ids=[2] * 601 + [3, 4, 5],
+            retry_tokens=[5],
+            canonical_generated_ids=[2, 3, 4, 5, 5],
+        )
+        assert canon_no_p1.prompt_boundary_logits is None
+
+
+@pytest.mark.parametrize("stream_mode", [False, True])
+def test_reasoning_repair_propagates_507_memory_stop_and_keeps_ordinary_fallback(
+    monkeypatch, stream_mode
+):
+    """P1 regression test: structured 507 memory stop in Pass 2 MUST NOT be swallowed."""
+    from concurrent.futures import Future
+
     state = _make_chat_endpoint_state()
-    bank = state.session_bank
-    session_id = "sess-repair-prestop"
-
-    pass1_body = state.runtime.tokenizer.encode("<think>stop1")
-    pass1_tokens_with_stop = list(pass1_body) + [99]  # Terminal stop token 99 stripped!
-    repair_suffix = state.runtime.tokenizer.encode("</think>\n\n")
-    pass2_text = "RECOVERED"
-    pass2_tokens = state.runtime.tokenizer.encode(pass2_text)
-
     monkeypatch.setattr(srv, "_reasoning_parser_for_state", lambda _s: "qwen4")
     monkeypatch.setattr(srv, "_default_stop_tokens", lambda _tok: {99})
-    monkeypatch.setattr(
-        srv,
-        "_reasoning_completion_repair_prompt_ids",
-        lambda _tok, p_ids, gen_toks, **_kw: (
-            list(p_ids) + [t for t in gen_toks if t != 99] + list(repair_suffix)
-        ),
-    )
 
-    pre_box: dict[str, Any] = {}
-    handed: list[Any] = []
+    pass1_text = "<think>step1"
+    pass1_tokens = state.runtime.tokenizer.encode(pass1_text)
+    partial_tokens = state.runtime.tokenizer.encode("Partial")
+    call_idx = [0]
 
-    def fake_run_generation(st: Any, p_ids: list[int], **kw: Any) -> dict[str, Any]:
-        if not handed:
-            handed.append("pass1")
-            pre_box["prompt_ids"] = list(p_ids)
-            pre_stop_len = len(p_ids) + len(pass1_body)
-            post_stop_cache = [_FakeKVCacheLayer(offset=pre_stop_len + 1)]
-            pre_stop_cache = [_FakeKVCacheLayer(offset=pre_stop_len)]
-            pre_box["pre_stop_len"] = pre_stop_len
-            pre_box["post_stop_cache"] = post_stop_cache
-            pre_box["pre_stop_cache"] = pre_stop_cache
-            if callable(kw.get("token_callback")):
-                kw["token_callback"](list(pass1_tokens_with_stop))
-            fs = GenerationFinalState(
-                final_trunk_cache=post_stop_cache,
-                final_logits=mx.zeros((1, 8)),
-                final_hidden=mx.zeros((1, 1, 4)),
-                final_committed_mtp_cache=None,
-                generated_token_ids=tuple(pass1_tokens_with_stop),
-                safe_to_commit=True,
-                finish_reason="stop",
-                mtp_history_policy="cycle",
-            )
-            fs.pre_stop_trunk_cache = pre_stop_cache
-            fs.pre_stop_token_ids = tuple(p_ids) + tuple(pass1_body)
-            fs.pre_stop_logits = mx.zeros((1, 8))
-            fs.pre_stop_hidden = mx.zeros((1, 1, 4))
-            return {
-                "text": "<think>stop1",
-                "tokens": list(pass1_tokens_with_stop),
-                "prompt_tokens": len(p_ids),
-                "completion_tokens": len(pass1_tokens_with_stop),
-                "finish_reason": "stop",
-                "stats": {
-                    "prompt_tokens": len(p_ids),
-                    "completion_tokens": len(pass1_tokens_with_stop),
-                },
-                "_final_state": fs,
-            }
-        restored = kw["session_bank"].restore(st.runtime, p_ids, mode="reference")
-        assert restored is not None
-        assert restored.cache is pre_box["pre_stop_cache"]
-        assert restored.cache is not pre_box["post_stop_cache"]
-        assert restored.cache[0].offset == pre_box["pre_stop_len"]
-        handed.append(restored.cache)
-        pass2_cache = [_FakeKVCacheLayer(offset=len(p_ids) + len(pass2_tokens))]
-        if callable(kw.get("token_callback")):
-            kw["token_callback"](list(pass2_tokens))
-        return {
-            "text": pass2_text,
-            "tokens": list(pass2_tokens),
-            "prompt_tokens": len(p_ids),
-            "completion_tokens": len(pass2_tokens),
-            "finish_reason": "stop",
-            "stats": {
-                "prompt_tokens": len(p_ids),
-                "completion_tokens": len(pass2_tokens),
-            },
-            "_final_state": GenerationFinalState(
-                final_trunk_cache=pass2_cache,
-                final_logits=mx.zeros((1, 8)),
-                final_hidden=mx.zeros((1, 1, 4)),
-                final_committed_mtp_cache=None,
-                generated_token_ids=tuple(pass2_tokens),
-                safe_to_commit=True,
-                finish_reason="stop",
-                mtp_history_policy="cycle",
-            ),
-        }
+    class _Repair507V3Adapter:
+        def __init__(self) -> None:
+            self.model_scheduler = None
+            self.config = SimpleNamespace(min_coalesce_prefix_tokens=256)
+            self.scheduler = SimpleNamespace(hooks=SimpleNamespace(qwen4_coordinator=None))
 
+        def submit_request(self, spec: V3RequestSpec) -> Future:
+            idx = call_idx[0]
+            call_idx[0] += 1
+            cb = spec.metadata.get("token_callback")
+            if idx == 0:
+                if callable(cb):
+                    cb(list(pass1_tokens))
+                slot = SimpleNamespace(
+                    slot_id=1,
+                    request_id=spec.request_id,
+                    prompt_ids=spec.prompt_ids,
+                    emitted_tokens=list(pass1_tokens),
+                    tokens_generated=len(pass1_tokens),
+                    stop_reason=StopReason.EOS,
+                    phase=RequestPhase.FINISHED,
+                    prefix_matched_tokens=0,
+                    prefix_restored_tokens=0,
+                    decode_rounds_run=1,
+                    prefill_chunks_run=1,
+                    admission_waits=0,
+                    reserved_tokens=64,
+                    metadata={},
+                )
+            else:
+                if callable(cb):
+                    cb(list(partial_tokens))
+                slot = SimpleNamespace(
+                    slot_id=2,
+                    request_id=spec.request_id,
+                    prompt_ids=spec.prompt_ids,
+                    emitted_tokens=list(partial_tokens),
+                    tokens_generated=len(partial_tokens),
+                    stop_reason=StopReason.MAX_TOKENS,
+                    phase=RequestPhase.FINISHED,
+                    prefix_matched_tokens=0,
+                    prefix_restored_tokens=0,
+                    decode_rounds_run=1,
+                    prefill_chunks_run=1,
+                    admission_waits=0,
+                    reserved_tokens=64,
+                    metadata={
+                        "memory_stop": {
+                            "reason": "qwen4_cache_growth_refused",
+                            "requested_tokens": spec.max_tokens,
+                            "completion_tokens": len(partial_tokens),
+                        }
+                    },
+                )
+            fut: Future = Future()
+            fut.set_result(slot)
+            return fut
+
+        def pump_step(self) -> bool:
+            return False
+
+        def cancel_request(self, _rid: str) -> None:
+            pass
+
+    state.v3_scheduler = _Repair507V3Adapter()
+    state.v3_scheduler_dispatch_enabled = True
     repair_tools = [
         {
             "type": "function",
@@ -869,13 +1888,12 @@ def test_reasoning_repair_stripped_stop_uses_n3_pre_stop_state_never_post_stop(
             },
         }
     ]
-    monkeypatch.setattr(srv, "_run_generation", fake_run_generation)
     with TestClient(srv.create_app(state)) as client:
         if stream_mode:
             with client.stream(
                 "POST",
                 "/v1/chat/completions",
-                headers={"x-mtplx-session-id": session_id},
+                headers={"x-mtplx-session-id": "sess-repair-507-st"},
                 json={
                     "messages": [{"role": "user", "content": "hi"}],
                     "tools": repair_tools,
@@ -886,11 +1904,25 @@ def test_reasoning_repair_stripped_stop_uses_n3_pre_stop_state_never_post_stop(
             ) as resp:
                 assert resp.status_code == 200
                 body = resp.read().decode("utf-8")
-            assert "RECOVERED" in body
+            payloads = [
+                json.loads(line.removeprefix("data: "))
+                for line in body.splitlines()
+                if line.startswith("data: {")
+            ]
+            delivered = "".join(
+                (ch.get("delta") or {}).get("content") or ""
+                for p in payloads
+                for ch in p.get("choices", [])
+            )
+            assert "Partial" in delivered
+            err_frames = [p["error"] for p in payloads if "error" in p]
+            assert len(err_frames) == 1
+            assert err_frames[0]["code"] == "insufficient_memory"
+            assert body.rstrip().endswith("data: [DONE]")
         else:
             resp = client.post(
                 "/v1/chat/completions",
-                headers={"x-mtplx-session-id": session_id},
+                headers={"x-mtplx-session-id": "sess-repair-507-ns"},
                 json={
                     "messages": [{"role": "user", "content": "hi"}],
                     "tools": repair_tools,
@@ -899,187 +1931,9 @@ def test_reasoning_repair_stripped_stop_uses_n3_pre_stop_state_never_post_stop(
                     "stream": False,
                 },
             )
-            assert resp.status_code == 200
-            assert resp.json()["choices"][0]["message"]["content"] == "RECOVERED"
-
-    expected_canonical = (
-        list(pre_box["prompt_ids"]) + list(pass1_body) + list(repair_suffix) + list(pass2_tokens)
-    )
-    assert len(handed) == 2 and handed[1] is pre_box["pre_stop_cache"]
-    assert len(bank.puts) == 1
-    assert list(bank.puts[0]["token_ids"]) == expected_canonical
-    sess = state.sessions.peek(session_id)
-    assert sess is not None and list(sess.committed_token_ids) == expected_canonical
-
-
-def test_reasoning_repair_stripped_stop_without_pre_stop_falls_back_to_recurrent_checkpoint():
-    state = _make_chat_endpoint_state()
-    prompt_ids = [1, 2]
-    pass1_tokens_with_stop = [3, 4, 99]
-    repair_prompt = [1, 2, 3, 4, 70, 71, 72]
-
-    post_stop_cache = [_FakeKVCacheLayer(offset=5)]
-    ckpt_cache = [_FakeKVCacheLayer(offset=3)]
-
-    class _CheckpointBank(SessionBank):
-        def __init__(self) -> None:
-            super().__init__(max_entries=16, max_bytes=16 * 1024 * 1024)
-            self.restored_points: list[int] = []
-
-        def restore_plan(self, token_ids: Any, **_kw: Any) -> dict[str, Any]:
-            return {"keys": set(), "reuse_tokens": 0, "source": None, "mode": "none"}
-
-        def restore_entry_prefix_cache(
-            self, runtime: Any, entry: Any, target_len: int, **_kw: Any
-        ) -> tuple[Any, Any, str, int, Any]:
-            del runtime, entry
-            self.restored_points.append(int(target_len))
-            return (ckpt_cache, None, "clone", 3, mx.zeros((1, 1, 4)))
-
-    ckpt_bank = _CheckpointBank()
-    pass1_final = GenerationFinalState(
-        final_trunk_cache=post_stop_cache,
-        final_logits=mx.zeros((1, 8)),
-        final_hidden=mx.zeros((1, 1, 4)),
-        final_committed_mtp_cache=None,
-        prompt_gdn_boundaries=((3, SimpleNamespace(states=()), None),),
-        generated_token_ids=tuple(pass1_tokens_with_stop),
-        safe_to_commit=True,
-        finish_reason="stop",
-        mtp_history_policy="cycle",
-    )
-    handover_bank, meta = srv._prepare_reasoning_repair_handover(
-        state,
-        pass1_final_state=pass1_final,
-        attempt_prompt_ids=prompt_ids,
-        first_tokens=pass1_tokens_with_stop,
-        repair_prompt_ids=repair_prompt,
-        vision_splice=None,
-        session_bank=ckpt_bank,
-        session_id="sess-ckpt",
-        pass1_banked_to_delegate=False,
-    )
-    assert meta["mode"] == "recurrent_checkpoint"
-    assert meta["tokens"] == 3
-    assert ckpt_bank.restored_points == [3]
-    restored = handover_bank.restore(state.runtime, repair_prompt, mode="reference")
-    assert restored is not None
-    assert restored.cache is ckpt_cache
-    assert restored.cache is not post_stop_cache
-    assert restored.cache[0].offset == 3
-
-    # Without any pre-stop state OR recurrent checkpoint, NEVER hand over post-stop cache!
-    pass1_no_cp = GenerationFinalState(
-        final_trunk_cache=post_stop_cache,
-        final_logits=mx.zeros((1, 8)),
-        final_hidden=mx.zeros((1, 1, 4)),
-        final_committed_mtp_cache=None,
-        generated_token_ids=tuple(pass1_tokens_with_stop),
-        safe_to_commit=True,
-        finish_reason="stop",
-        mtp_history_policy="cycle",
-    )
-    empty_bank = SessionBank(max_entries=16, max_bytes=16 * 1024 * 1024)
-    fallback_bank, fallback_meta = srv._prepare_reasoning_repair_handover(
-        state,
-        pass1_final_state=pass1_no_cp,
-        attempt_prompt_ids=prompt_ids,
-        first_tokens=pass1_tokens_with_stop,
-        repair_prompt_ids=repair_prompt,
-        vision_splice=None,
-        session_bank=empty_bank,
-        session_id="sess-empty",
-        pass1_banked_to_delegate=False,
-    )
-    assert fallback_bank is empty_bank
-    assert fallback_meta["mode"] != "exact_live"
-    assert fallback_meta["tokens"] == 0
-
-
-def test_reasoning_repair_cancel_or_failure_preserves_prior_valid_lease(monkeypatch):
-    state = _make_chat_endpoint_state()
-    bank = state.session_bank
-    session_id = "sess-cancel"
-    prior_key = (1, 2)
-    prior_entry = SimpleNamespace(
-        token_ids=prior_key,
-        prefix_len=2,
-        cache_ref=[_FakeKVCacheLayer(offset=2)],
-        session_id=session_id,
-        model_path=str(state.runtime.model_path),
-        last_access_s=time.time(),
-    )
-    bank._entries[prior_key] = prior_entry
-
-    prompt_text = "user:hi\nassistant:<think>\n"
-    prompt_ids = state.runtime.tokenizer.encode(prompt_text)
-    pass1_tokens = state.runtime.tokenizer.encode("<think>partial")
-    repair_suffix = state.runtime.tokenizer.encode("</think>\n\n")
-
-    monkeypatch.setattr(srv, "_reasoning_parser_for_state", lambda _s: "qwen4")
-    monkeypatch.setattr(srv, "_default_stop_tokens", lambda _tok: {99})
-    monkeypatch.setattr(
-        srv,
-        "_reasoning_completion_repair_prompt_ids",
-        lambda _tok, p_ids, gen_toks, **_kw: list(p_ids) + list(gen_toks) + list(repair_suffix),
-    )
-
-    call_n = [0]
-
-    def fake_run_gen(_st: Any, p_ids: list[int], **kw: Any) -> dict[str, Any]:
-        call_n[0] += 1
-        if call_n[0] == 1:
-            if callable(kw.get("token_callback")):
-                kw["token_callback"](list(pass1_tokens))
-            return {
-                "text": "<think>partial",
-                "tokens": list(pass1_tokens),
-                "prompt_tokens": len(p_ids),
-                "completion_tokens": len(pass1_tokens),
-                "finish_reason": "stop",
-                "stats": {"prompt_tokens": len(p_ids), "completion_tokens": len(pass1_tokens)},
-                "_final_state": GenerationFinalState(
-                    final_trunk_cache=[_FakeKVCacheLayer(offset=len(p_ids) + len(pass1_tokens))],
-                    final_logits=mx.zeros((1, 8)),
-                    final_hidden=mx.zeros((1, 1, 4)),
-                    final_committed_mtp_cache=None,
-                    generated_token_ids=tuple(pass1_tokens),
-                    safe_to_commit=True,
-                    finish_reason="stop",
-                    mtp_history_policy="cycle",
-                ),
-            }
-        raise RuntimeError("pass2_failed")
-
-    repair_tools = [
-        {
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "parameters": {"type": "object", "properties": {}},
-            },
-        }
-    ]
-    monkeypatch.setattr(srv, "_run_generation", fake_run_gen)
-    with TestClient(srv.create_app(state)) as client:
-        with client.stream(
-            "POST",
-            "/v1/chat/completions",
-            headers={"x-mtplx-session-id": session_id},
-            json={
-                "messages": [{"role": "user", "content": "hi"}],
-                "tools": repair_tools,
-                "enable_thinking": True,
-                "max_tokens": 64,
-                "stream": True,
-            },
-        ) as resp:
-            assert resp.status_code == 200
-            _ = resp.read()
-
-    # Prior valid lease is untouched and nothing was banked from failed repair!
-    assert bank._entries[prior_key] is prior_entry
-    assert bank.puts == []
+            assert resp.status_code == 507
+            assert resp.json()["error"]["code"] == "insufficient_memory"
+    assert call_idx[0] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1304,68 +2158,165 @@ def test_v3_divergent_prompt_gdn_checkpoints_budgeted_and_released_on_adoption_c
 
 
 def test_v3_ram_vs_ssd_restore_before_lease_and_actual_installed_offset_advance():
+    from mtplx.cache_state import snapshot_untrimmable_cache
+
     with mx.stream(mx.cpu):
         model = _TinyHybridModel()
-        prompt = list(range(1, 401))  # 400 tokens
+        state = SimpleNamespace(
+            runtime=SimpleNamespace(
+                model=model,
+                model_path="qwen4",
+                mtp_enabled=False,
+                make_cache=model.make_cache,
+            ),
+            args=SimpleNamespace(preserve_thinking="on", generation_mode="ar"),
+            sessions=EngineSessionManager(bank=SessionBank(max_entries=16)),
+        )
+        driver = srv._Qwen4BatchedExecutionDriver(state, model, model)
 
-        class _DualTierBank:
+        # Case 1: Divergent RAM checkpoint using N6's REAL "near_prefix" mode!
+        # 1,152-token hybrid entry with valid GDN checkpoint at 1,024; divergent
+        # prompt shares 1,024 tokens -> V3 restores 1,024 (NEVER 0!).
+        real_bank = SessionBank(
+            max_entries=16,
+            max_bytes=64 * 1024 * 1024,
+            checkpoint_budget_bytes=16 * 1024 * 1024,
+        )
+        base_1024 = [1 + (i % 7) for i in range(1024)]
+        stored_1152 = base_1024 + [3] * 128
+        divergent_1280 = base_1024 + [6] * 256
+        c1152 = model.make_cache()
+        model(mx.array([base_1024], dtype=mx.int32), cache=c1152)
+        snap_1024 = snapshot_untrimmable_cache(c1152)
+        model(mx.array([[3] * 128], dtype=mx.int32), cache=c1152)
+        real_bank.put(
+            runtime=state.runtime,
+            token_ids=stored_1152,
+            cache=c1152,
+            logits=mx.zeros((1, 8)),
+            hidden=mx.zeros((1, 1, 4)),
+            session_id="sess-near",
+            keep_live_ref=True,
+            gdn_boundaries=[(1024, snap_1024, mx.zeros((1, 1, 4)))],
+        )
+        plan_div = real_bank.restore_plan(
+            divergent_1280,
+            model_path="qwen4",
+            mtp_enabled=False,
+            near_prefix=True,
+            require_mtp_history=False,
+        )
+        assert plan_div["mode"] == "near_prefix" and plan_div["reuse_tokens"] == 1024
+        slot_div = SimpleNamespace(
+            slot_id=1,
+            prompt_ids=tuple(divergent_1280),
+            prompt_len=len(divergent_1280),
+            metadata={},
+            shared_prefix_tokens=0,
+        )
+        st_div = Qwen4SlotExecutionState(1, "r-div", len(divergent_1280))
+        rest_div, inst_div = driver._restore_v3_best_prefix(
+            slot=slot_div,
+            slot_state=st_div,
+            runtime=state.runtime,
+            keys=divergent_1280,
+            bank=real_bank,
+            slot_has_mtp=False,
+            identity={"session_id": "sess-near", "mtp_history_policy": "cycle"},
+        )
+        assert rest_div is not None
+        assert inst_div == 1024
+        assert rest_div.cache[0].offset == 1024
+
+        # Case 2: Stamped SSD plan_restore + restore_cold_exact beats shorter RAM (256 vs 1024)
+        # BEFORE touching RAM, AND malformed/multi-layer-mismatched full SSD records are REJECTED!
+        prompt_1280 = list(range(1, 1281))
+
+        class _StampedDualTierBank:
             prefix_block_size = 256
             last_miss_reason = None
+            execution_profile_digest = "epd-stamped"
 
-            def __init__(self, *, ssd_valid: bool, ssd_offset: int, ram_offset: int, donor_len: int) -> None:
-                self.ssd_valid = ssd_valid
-                self.ssd_offset = ssd_offset
-                self.ram_offset = ram_offset
-                self.donor_len = donor_len
+            def __init__(self, *, ssd_mode: str) -> None:
+                self.ssd_mode = ssd_mode
                 self.calls: list[str] = []
 
-            def restore_plan(self, token_ids: Any, **_kw: Any) -> dict[str, Any]:
-                self.calls.append("restore_plan")
+            def plan_restore(self, token_ids: Any, **kw: Any) -> dict[str, Any]:
+                self.calls.append("plan_restore")
                 return {
-                    "keys": {tuple(prompt[: self.ram_offset])},
-                    "reuse_tokens": self.ram_offset,
-                    "source": SimpleNamespace(token_ids=tuple(prompt[: self.ram_offset]), prefix_len=self.ram_offset),
-                    "mode": "exact",
+                    "source": "ssd",
+                    "restore_mode": "full",
+                    "reuse_tokens": 1024,
+                    "ram_reuse_tokens": 256,
+                    "ram_mode": "exact",
+                    "ram_source": SimpleNamespace(token_ids=tuple(prompt_1280[:256]), prefix_len=256),
+                    "ram_keys": {tuple(prompt_1280[:256])},
+                    "ssd_full": {"restore_point": 1024, "restore_mode": "full"},
+                    "should_prefer_ssd_full": True,
                 }
 
-            def cold_exact_prefix_len(self, token_ids: Any, **_kw: Any) -> int:
-                self.calls.append("cold_exact_prefix_len")
-                return self.ssd_offset
-
-            def _restore_cold(self, runtime: Any, token_ids: Any, **_kw: Any) -> Any:
-                self.calls.append("_restore_cold")
-                if not self.ssd_valid:
-                    # Corrupted/partial SSD payload claiming 320 but only installing 50!
-                    bad_restore = SessionBankRestore(
-                        SimpleNamespace(token_ids=tuple(prompt), prefix_len=self.donor_len, gdn_boundaries=()),
-                        [_FakeKVCacheLayer(offset=50)],
+            def restore_cold_exact(self, runtime: Any, token_ids: Any, **kw: Any) -> Any:
+                self.calls.append("restore_cold_exact")
+                if self.ssd_mode == "valid_full":
+                    return SessionBankRestore(
+                        SimpleNamespace(
+                            token_ids=tuple(prompt_1280[:1024]),
+                            prefix_len=1024,
+                            gdn_boundaries=(),
+                        ),
+                        [_FakeKVCacheLayer(offset=1024), _FakeKVCacheLayer(offset=1024)],
                         None,
                         None,
-                        1024,
+                        4096,
                         cache_source="ssd",
                         restore_mode="cold_full",
+                        ssd_cache_hit=True,
+                        ssd_cached_tokens=1024,
                     )
-                    bad_restore.restored_tokens = self.ssd_offset
-                    return bad_restore
-                cache = [_FakeKVCacheLayer(offset=self.ssd_offset)]
+                if self.ssd_mode == "short_full":
+                    # Malformed full record: advertises prefix_len=1024 & ssd_cached_tokens=1024,
+                    # but only installed 512 rows!
+                    return SessionBankRestore(
+                        SimpleNamespace(
+                            token_ids=tuple(prompt_1280[:1024]),
+                            prefix_len=1024,
+                            gdn_boundaries=(),
+                        ),
+                        [_FakeKVCacheLayer(offset=512), _FakeKVCacheLayer(offset=512)],
+                        None,
+                        None,
+                        4096,
+                        cache_source="ssd",
+                        restore_mode="cold_full",
+                        ssd_cache_hit=True,
+                        ssd_cached_tokens=1024,
+                    )
+                # Multi-layer mismatch: layer 0 has 1024 while layer 1 has 512!
                 return SessionBankRestore(
-                    # Deliberately set donor prefix_len LARGER than installed offset to prove
-                    # V3 advances strictly by actual installed offset, NEVER donor length!
-                    SimpleNamespace(token_ids=tuple(prompt), prefix_len=self.donor_len, gdn_boundaries=()),
-                    cache,
-                    mx.zeros((1, 8)) if self.ssd_offset >= len(prompt) else None,
+                    SimpleNamespace(
+                        token_ids=tuple(prompt_1280[:1024]),
+                        prefix_len=1024,
+                        gdn_boundaries=(),
+                    ),
+                    [_FakeKVCacheLayer(offset=1024), _FakeKVCacheLayer(offset=512)],
                     None,
-                    2048,
+                    None,
+                    4096,
                     cache_source="ssd",
                     restore_mode="cold_full",
+                    ssd_cache_hit=True,
+                    ssd_cached_tokens=1024,
                 )
 
             def restore(self, runtime: Any, token_ids: Any, **_kw: Any) -> Any:
                 self.calls.append("ram_restore")
-                cache = [_FakeKVCacheLayer(offset=self.ram_offset)]
                 return SessionBankRestore(
-                    SimpleNamespace(token_ids=tuple(prompt), prefix_len=self.donor_len, gdn_boundaries=()),
-                    cache,
+                    SimpleNamespace(
+                        token_ids=tuple(prompt_1280[:256]),
+                        prefix_len=256,
+                        gdn_boundaries=(),
+                    ),
+                    [_FakeKVCacheLayer(offset=256), _FakeKVCacheLayer(offset=256)],
                     None,
                     None,
                     1024,
@@ -1373,49 +2324,56 @@ def test_v3_ram_vs_ssd_restore_before_lease_and_actual_installed_offset_advance(
                     restore_mode="clone",
                 )
 
-        state = SimpleNamespace(
-            runtime=SimpleNamespace(model=model, model_path="qwen4", mtp_enabled=False),
-            args=SimpleNamespace(preserve_thinking="on", generation_mode="ar"),
-            sessions=EngineSessionManager(bank=SessionBank(max_entries=16)),
+        slot_s = SimpleNamespace(
+            slot_id=2,
+            prompt_ids=tuple(prompt_1280),
+            prompt_len=len(prompt_1280),
+            metadata={},
+            shared_prefix_tokens=0,
         )
-        driver = srv._Qwen4BatchedExecutionDriver(state, model, model)
+        st_s = Qwen4SlotExecutionState(2, "r-ssd", len(prompt_1280))
 
-        # Case 1: Longer valid SSD hit (320) beats shorter RAM (120) BEFORE ram_restore runs,
-        # and installed offset (320) is returned -- NEVER donor length (400)!
-        bank_ssd_wins = _DualTierBank(ssd_valid=True, ssd_offset=320, ram_offset=120, donor_len=400)
-        slot1 = SimpleNamespace(slot_id=1, prompt_ids=tuple(prompt), prompt_len=len(prompt), metadata={}, shared_prefix_tokens=0)
-        st1 = Qwen4SlotExecutionState(1, "r1", len(prompt))
-        restored1, installed1 = driver._restore_v3_best_prefix(
-            slot=slot1,
-            slot_state=st1,
+        # 2a. Valid stamped full SSD (1,024) wins BEFORE ram_restore runs!
+        bank_ok = _StampedDualTierBank(ssd_mode="valid_full")
+        r_ok, inst_ok = driver._restore_v3_best_prefix(
+            slot=slot_s,
+            slot_state=st_s,
             runtime=state.runtime,
-            keys=prompt,
-            bank=bank_ssd_wins,
+            keys=prompt_1280,
+            bank=bank_ok,
             slot_has_mtp=False,
-            identity={"session_id": "s1", "mtp_history_policy": "cycle"},
+            identity={"session_id": "s1", "mtp_history_policy": "cycle", "policy_fingerprint": "raw-pol"},
         )
-        assert restored1 is not None
-        assert installed1 == 320  # Actual installed offset, NOT donor_len 400!
-        assert restored1.cache_source == "ssd"
-        assert "ram_restore" not in bank_ssd_wins.calls
-        assert bank_ssd_wins.calls.index("restore_plan") < bank_ssd_wins.calls.index("_restore_cold")
+        assert r_ok is not None and inst_ok == 1024 and r_ok.cache_source == "ssd"
+        assert bank_ok.calls == ["plan_restore", "restore_cold_exact"]
 
-        # Case 2: Invalid/mismatched SSD payload rejected -> falls back cleanly to intact RAM (120),
-        # STILL advancing by actual installed offset 120 (never donor_len 400)!
-        bank_ssd_bad = _DualTierBank(ssd_valid=False, ssd_offset=320, ram_offset=120, donor_len=400)
-        restored2, installed2 = driver._restore_v3_best_prefix(
-            slot=slot1,
-            slot_state=st1,
+        # 2b. Full SSD advertising 1,024 with 512 installed -> REJECTED, falls back to RAM 256!
+        bank_short = _StampedDualTierBank(ssd_mode="short_full")
+        r_short, inst_short = driver._restore_v3_best_prefix(
+            slot=slot_s,
+            slot_state=st_s,
             runtime=state.runtime,
-            keys=prompt,
-            bank=bank_ssd_bad,
+            keys=prompt_1280,
+            bank=bank_short,
             slot_has_mtp=False,
-            identity={"session_id": "s1", "mtp_history_policy": "cycle"},
+            identity={"session_id": "s1", "mtp_history_policy": "cycle", "policy_fingerprint": "raw-pol"},
         )
-        assert restored2 is not None
-        assert installed2 == 120
-        assert restored2.cache_source == "ram"
-        assert bank_ssd_bad.calls == ["restore_plan", "cold_exact_prefix_len", "_restore_cold", "ram_restore"]
+        assert r_short is not None and inst_short == 256 and r_short.cache_source == "ram"
+        assert bank_short.calls == ["plan_restore", "restore_cold_exact", "ram_restore"]
+
+        # 2c. Multi-layer offset disagreement (layer 0 = 1024, layer 1 = 512) -> REJECTED!
+        bank_mismatch = _StampedDualTierBank(ssd_mode="layer_mismatch")
+        r_mm, inst_mm = driver._restore_v3_best_prefix(
+            slot=slot_s,
+            slot_state=st_s,
+            runtime=state.runtime,
+            keys=prompt_1280,
+            bank=bank_mismatch,
+            slot_has_mtp=False,
+            identity={"session_id": "s1", "mtp_history_policy": "cycle", "policy_fingerprint": "raw-pol"},
+        )
+        assert r_mm is not None and inst_mm == 256 and r_mm.cache_source == "ram"
+        assert bank_mismatch.calls == ["plan_restore", "restore_cold_exact", "ram_restore"]
 
 
 def test_priority_final_queue_reuse_and_lock_handoff_no_drop_no_self_wait():
@@ -1898,7 +2856,7 @@ def test_v3_growth_fits_narrows_busy_set_and_protects_union_donor_keys_identical
                 )
                 return (1, 0)
 
-            def hold_donor_keys(self, keys: set[tuple[int, ...]]) -> Any:
+            def hold_donors(self, keys: set[tuple[int, ...]]) -> Any:
                 class _Ctx:
                     def __enter__(self_inner) -> None:
                         hold_events.append(("enter", set(keys)))
@@ -1964,6 +2922,282 @@ def test_v3_growth_fits_narrows_busy_set_and_protects_union_donor_keys_identical
         driver.prefill_fn(st_vis, cand_slot, len(vis_prompt), None)
         assert hold_events == [("enter", {vis_keyed}), ("exit", {vis_keyed})]
         assert 10 not in driver._active_donor_holds
+
+        # Verify 3 real queued unadmitted slots X, Y, Z ALL with slot_id == 0 keep ALL 3
+        # donors protected identically in _collect_outstanding_donor_keys & growth_fits!
+        real_bank_3 = SessionBank(max_entries=16, max_bytes=64 * 1024 * 1024)
+        rt_3 = SimpleNamespace(
+            model=model,
+            model_path="qwen4",
+            mtp_enabled=False,
+            make_cache=model.make_cache,
+        )
+        state_3 = SimpleNamespace(
+            runtime=rt_3,
+            args=SimpleNamespace(preserve_thinking="on"),
+            allow_swap=False,
+            metal_memory_caps={"memory_limit_bytes": 100_000},
+            sessions=EngineSessionManager(bank=real_bank_3),
+        )
+        donors_xyz = {
+            "x": tuple([1] * 256),
+            "y": tuple([2] * 256),
+            "z": tuple([3] * 256),
+        }
+        for tag, d_toks in donors_xyz.items():
+            dc = model.make_cache()
+            model(mx.array([list(d_toks)], dtype=mx.int32), cache=dc)
+            real_bank_3.put(
+                runtime=rt_3,
+                token_ids=d_toks,
+                cache=dc,
+                logits=mx.zeros((1, 8)),
+                hidden=mx.zeros((1, 1, 4)),
+                session_id=f"sess-{tag}",
+                hidden_variant="post_norm",
+                mtp_history_policy="cycle",
+                keep_live_ref=True,
+            )
+        # All 3 unadmitted queued slots have slot_id == 0 (N4's real unassigned value)!
+        slot_x, slot_y, slot_z = [
+            SimpleNamespace(
+                slot_id=0,
+                request_id=f"req-{tag}",
+                prompt_ids=donors_xyz[tag] + (7,),
+                prompt_len=257,
+                prompt_tokens_done=0,
+                phase=RequestPhase.QUEUED,
+                metadata={
+                    "session_id": f"sess-{tag}",
+                    "generation_kwargs": {
+                        "session_id": f"sess-{tag}",
+                        "session_bank": real_bank_3,
+                    },
+                },
+            )
+            for tag in ("x", "y", "z")
+        ]
+        sched_3 = SimpleNamespace(
+            _waiting=[slot_x, slot_y, slot_z],
+            _prefix_waiting=[],
+            _prefill=[],
+            _decode_ready=[],
+            _active={},
+            other_waiting_only_session_ids=lambda exclude_sid: frozenset(
+                {"sess-x", "sess-y", "sess-z"} - ({exclude_sid} if exclude_sid else set())
+            ),
+        )
+        state_3.v3_scheduler = SimpleNamespace(scheduler=sched_3)
+        driver_3 = srv._Qwen4BatchedExecutionDriver(state_3, model, model)
+        collected_3 = driver_3._collect_outstanding_donor_keys(real_bank_3, slot_x)
+        assert set(donors_xyz.values()).issubset(collected_3)
+        # Even under pressure shrink, Y and Z donors stay protected in real_bank_3!
+        shrunk_evicted, _ = real_bank_3.shrink_for_admission(
+            real_bank_3.total_nbytes,
+            protect_tokens=list(slot_x.prompt_ids),
+            protect_keys=collected_3,
+            protect_session_ids={"sess-x"},
+            reason="test_queued_donors",
+        )
+        assert shrunk_evicted == 0
+        for tag, d_toks in donors_xyz.items():
+            assert (
+                real_bank_3.restore_plan(
+                    list(d_toks) + [7], model_path="qwen4", mtp_enabled=False
+                )["reuse_tokens"]
+                == 256
+            )
+
+
+def test_reverse_prefill_feedback_and_suspended_solo_session_id(monkeypatch):
+    """P1 regression test: solo prefill chunks feed record_external_prefill once & carry solo session ID."""
+    from mtplx.engine import runtime as engine_runtime
+
+    prefill_samples: list[dict[str, Any]] = []
+    decode_samples: list[float] = []
+    seen_inside_yield: dict[str, Any] = {}
+
+    state = _make_chat_endpoint_state()
+    hooks = srv._ServerV3SchedulerHooks(state)
+
+    class _FeedbackScheduler:
+        def __init__(self) -> None:
+            self.hooks = hooks
+            self.config = SimpleNamespace(max_decode_pause_s=0.1)
+            self.stats = SimpleNamespace(decode_rounds=0)
+            self._decode_ready: list[Any] = []
+            self._prefill: list[Any] = []
+            self._waiting = [
+                SimpleNamespace(
+                    slot_id=0,
+                    request_id="req-overlap",
+                    is_terminal=False,
+                    cancel_event=threading.Event(),
+                    metadata={"session_id": "solo-owner"},
+                ),
+                SimpleNamespace(
+                    slot_id=0,
+                    request_id="req-other",
+                    is_terminal=False,
+                    cancel_event=threading.Event(),
+                    metadata={"session_id": "other-waiter"},
+                ),
+            ]
+            self._prefix_waiting: dict[str, Any] = {}
+
+        def has_pending_work(self) -> bool:
+            return True
+
+        def record_external_prefill(
+            self,
+            elapsed_s: float,
+            *,
+            tokens: int = 0,
+            compute_elapsed_s: float | None = None,
+            non_compute_elapsed_s: float = 0.0,
+            is_compile_or_io_outlier: bool = False,
+        ) -> None:
+            prefill_samples.append(
+                {
+                    "elapsed_s": elapsed_s,
+                    "tokens": tokens,
+                    "compute_elapsed_s": compute_elapsed_s,
+                    "non_compute_elapsed_s": non_compute_elapsed_s,
+                    "is_compile_or_io_outlier": is_compile_or_io_outlier,
+                }
+            )
+
+        def record_external_decode(self, dt: float) -> float:
+            decode_samples.append(dt)
+            return 0.0
+
+    sched = _FeedbackScheduler()
+
+    class _FeedbackAdapter:
+        def __init__(self) -> None:
+            self.scheduler = sched
+
+        def owner_work_pending(self) -> bool:
+            return True
+
+        def record_external_prefill(
+            self,
+            elapsed_s: float,
+            *,
+            tokens: int = 0,
+            compute_elapsed_s: float | None = None,
+            non_compute_elapsed_s: float = 0.0,
+            is_compile_or_io_outlier: bool = False,
+        ) -> None:
+            sched.record_external_prefill(
+                elapsed_s,
+                tokens=tokens,
+                compute_elapsed_s=compute_elapsed_s,
+                non_compute_elapsed_s=non_compute_elapsed_s,
+                is_compile_or_io_outlier=is_compile_or_io_outlier,
+            )
+
+        def pump_step(self, **_kw: Any) -> bool:
+            seen_inside_yield["suspended_solo"] = hooks.suspended_solo
+            seen_inside_yield["solo_sid"] = hooks.suspended_solo_session_id
+            seen_inside_yield["solo_sids"] = set(hooks.suspended_solo_session_ids)
+            return True
+
+    state.v3_scheduler = _FeedbackAdapter()
+    monkeypatch.setattr(
+        engine_runtime, "_ENGINE", SimpleNamespace(in_flight=lambda: False)
+    )
+    monkeypatch.setattr(srv, "_v3_adapter_is_stepwise", lambda _s, _a: True)
+    monkeypatch.setattr(srv, "_prefill_admission_shed", lambda *_a, **_kw: None)
+    monkeypatch.setattr(srv, "_answer_room", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        srv,
+        "make_prefill_system_guard",
+        lambda *_a, **_kw: SimpleNamespace(
+            __call__=lambda: False,
+            note_prefill_progress=lambda _p: None,
+            tokens_done=256,
+            tripped=None,
+            shed=None,
+            trajectory=lambda: None,
+        ),
+    )
+    monkeypatch.setattr(srv, "make_prefill_width_steps", lambda *_a, **_kw: None)
+
+    def fake_generate_ar(_rt: Any, _prompt_ids: Any, **kw: Any) -> GenerationOutput:
+        kw["prefill_callback"]({"phase": "started", "tokens_done": 0, "tokens_total": 256})
+        kw["prefill_callback"](
+            {
+                "phase": "chunk",
+                "chunk_size": 128,
+                "chunk_elapsed_s": 0.200,
+                "compute_elapsed_s": 0.190,
+                "non_compute_elapsed_s": 0.010,
+                "tokens_done": 128,
+                "tokens_total": 256,
+            }
+        )
+        kw["prefill_callback"](
+            {
+                "phase": "chunk",
+                "chunk_size": 128,
+                "chunk_elapsed_s": 0.200,
+                "tokens_done": 256,
+                "tokens_total": 256,
+            }
+        )
+        kw["prefill_callback"]({"phase": "completed", "tokens_done": 256, "tokens_total": 256})
+        return SimpleNamespace(
+            text="ok",
+            tokens=[65],
+            finish_reason="stop",
+            final_state=None,
+            stats=SimpleNamespace(
+                to_dict=lambda: {
+                    "prompt_eval_time_s": 0.4,
+                    "cache_restore_time_s": 0.0,
+                    "generated_tokens": 1,
+                    "elapsed_s": 0.5,
+                    "tok_s": 50.0,
+                }
+            ),
+        )
+
+    monkeypatch.setattr(srv, "generate_ar", fake_generate_ar)
+    srv._drive_generation_steps(
+        state,
+        srv._run_generation_steps(
+            state,
+            [1] * 256,
+            max_tokens=8,
+            temperature=0.0,
+            top_p=1.0,
+            top_k=0,
+            seed=1,
+            session_id="solo-owner",
+            generation_mode="ar",
+            stream_mode=False,
+        ),
+    )
+
+    # Exactly 2 settled prefill chunks forwarded (never on started/completed, zero decode credit!).
+    assert len(prefill_samples) == 2
+    assert prefill_samples[0]["tokens"] == 128
+    assert abs(prefill_samples[0]["elapsed_s"] - 0.200) < 1e-6
+    assert abs((prefill_samples[0]["compute_elapsed_s"] or 0.0) - 0.190) < 1e-6
+    assert abs(prefill_samples[0]["non_compute_elapsed_s"] - 0.010) < 1e-6
+    assert prefill_samples[1]["tokens"] == 128
+    assert abs(prefill_samples[1]["elapsed_s"] - 0.200) < 1e-6
+    assert decode_samples == []
+    # Suspended solo session ID was carried inside the yield AND cleared cleanly in finally!
+    assert seen_inside_yield == {
+        "suspended_solo": True,
+        "solo_sid": "solo-owner",
+        "solo_sids": {"solo-owner"},
+    }
+    assert hooks.suspended_solo is False
+    assert hooks.suspended_solo_session_id is None
+    assert hooks.suspended_solo_session_ids == frozenset()
 
 
 def test_v3_memory_stop_routes_to_507_and_stream_error_preserving_text_and_siblings(
