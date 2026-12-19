@@ -507,7 +507,9 @@ def test_ar_terminal_stop_end_to_end_live_handover_matches_cold_replay():
     assert fs1.captured_content_token_ids == (1, 2, 3, 4, 99)
     assert fs1.captured_physical_offset == 5
     assert fs1.pre_stop_state is not None
-    assert fs1.pre_stop_state.content_token_ids == (1, 2, 3, 4)
+    assert fs1.pre_stop_state.pre_stop_len == 4
+    assert fs1.pre_stop_state.content_token_ids is None  # zero duplicate tuple copy
+    assert fs1.captured_content_token_ids[: fs1.pre_stop_state.pre_stop_len] == (1, 2, 3, 4)
     assert fs1.pre_stop_state.physical_offset == 4
     assert fs1.pre_stop_state.recurrent_snapshot is not None
     assert fs1.pre_stop_state.recurrent_snapshot.states[0] is None  # zero KV copy
@@ -720,42 +722,81 @@ def test_live_handover_fails_closed_on_all_mismatches_and_preserves_bank_fallbac
 
 
 def test_mtp_cache_pre_stop_rewind_and_pass2_cancel_keeps_prior_bank_lease_intact():
-    """Pre-stop rewind trims committed_mtp_cache in lockstep with trunk_cache,
-    marks Pass 1 final_state unsafe to re-commit under Pass 1's tokens, and
-    leaves a banked Pass 1 prompt prefix recoverable if Pass 2 aborts."""
-    trunk = [_SyntheticKVLayer(dim=8), _SyntheticRecurrentLayer(dim=8)]
-    trunk[0].append_tokens([1, 2, 3, 4])
-    trunk[1].step_tokens([1, 2, 3, 4])
-    pre_rec = snapshot_untrimmable_cache(trunk)
-    trunk[0].append_tokens([99])
-    trunk[1].step_tokens([99])
-
-    mtp_cache = [_SyntheticKVLayer(dim=8)]
-    mtp_cache[0].append_tokens([1, 2, 3, 4, 99])
-
-    # Bank Pass 1's original prompt [1, 2] in a real SessionBank before repair.
-    bank = SessionBank(max_entries=8, max_bytes=16 * 1024 * 1024)
+    """Pre-stop rewind trims committed_mtp_cache at the exact shifted offset
+    (prefix_len - 1), refuses to mutate an already-banked Pass 1 live lease,
+    and preserves a live one-copy prompt lease sharing the same cache list
+    across Pass 2 cancellation (both right after rewind and after writing a
+    replacement row), matching cold replay bit-for-bit."""
     rt = _SyntheticHybridRuntime(decode_start_offset=2, stop_token_id=99)
-    prompt_cache = rt.make_cache()
-    prompt_cache[0].append_tokens([1, 2])
-    prompt_cache[1].step_tokens([1, 2])
-    prompt_mtp_cache = rt.make_mtp_cache()
-    prompt_mtp_cache[0].append_tokens([1, 2])
-    bank_entry = bank.put(
+
+    # 1. Build a real one-copy-style shared cache list: prompt [1, 2] banked as
+    #    a live_ref_only prompt lease with an anchor at 2, while Pass 1's answer
+    #    [1, 2, 3, 4, 99] stays PRIVATE (not banked!).
+    trunk = rt.make_cache()
+    trunk[0].append_tokens([1, 2])
+    trunk[1].step_tokens([1, 2])
+    prompt_anchor_snap = snapshot_untrimmable_cache(trunk)
+    mtp_cache = rt.make_mtp_cache()
+    mtp_cache[0].append_tokens([2])  # shifted: 2 - 1 = 1 row for [1, 2]
+
+    bank = SessionBank(max_entries=8, max_bytes=16 * 1024 * 1024)
+    prompt_entry = bank.put(
         runtime=rt,
         token_ids=(1, 2),
-        cache=prompt_cache,
+        cache=trunk,
         logits=mx.zeros((1, 128), dtype=mx.float32),
         hidden=mx.zeros((1, 1, 8), dtype=mx.float32),
         hidden_variant="post_norm",
+        keep_live_ref=True,
         session_id="sess-repair",
         template_hash="tmpl",
         mtp_history_policy="committed",
-        mtp_history_snapshot=snapshot_cache(prompt_mtp_cache),
+        mtp_history_snapshot=None,
+        mtp_history_cache_ref=mtp_cache,
+        gdn_boundaries=[(2, prompt_anchor_snap, mx.zeros((1, 1, 8), dtype=mx.float32))],
         draft_head_identity="draft",
         policy_fingerprint="fp",
     )
-    assert bank_entry is not None
+    assert prompt_entry is not None
+    # Mark prompt_entry as a true one-copy live_ref_only prompt lease sharing trunk.
+    prompt_entry.live_ref_only = True
+    prompt_entry.cache_ref = trunk
+    prompt_entry.mtp_history_cache_ref = mtp_cache
+    prompt_entry.lease_kv_offset = 2
+    prompt_entry.lease_mtp_offset = 1
+
+    # Pass 1 decodes [3, 4] into the SAME shared trunk/mtp lists, captures pre-stop,
+    # then forwards stop token 99.
+    trunk[0].append_tokens([3, 4])
+    trunk[1].step_tokens([3, 4])
+    mtp_cache[0].append_tokens([3, 4])  # shifted: 4 - 1 = 3 rows for [1, 2, 3, 4]
+    pre_rec = snapshot_untrimmable_cache(trunk)
+    trunk[0].append_tokens([99])
+    trunk[1].step_tokens([99])
+    mtp_cache[0].append_tokens([99])  # shifted: 5 - 1 = 4 rows for [1, 2, 3, 4, 99]
+
+    # (A) If Pass 1's 5-token answer WERE already banked on the SAME list,
+    #     prepare_live_state_handover MUST fail closed with ZERO mutation!
+    bank_with_pass1 = SessionBank(max_entries=8, max_bytes=16 * 1024 * 1024)
+    pass1_entry = bank_with_pass1.put(
+        runtime=rt,
+        token_ids=(1, 2, 3, 4, 99),
+        cache=trunk,
+        logits=mx.zeros((1, 128), dtype=mx.float32),
+        hidden=mx.zeros((1, 1, 8), dtype=mx.float32),
+        hidden_variant="post_norm",
+        keep_live_ref=True,
+        session_id="sess-repair",
+        template_hash="tmpl",
+        mtp_history_policy="committed",
+        mtp_history_cache_ref=mtp_cache,
+        draft_head_identity="draft",
+        policy_fingerprint="fp",
+    )
+    assert pass1_entry is not None
+    pass1_entry.live_ref_only = True
+    pass1_entry.cache_ref = trunk
+    pass1_entry.mtp_history_cache_ref = mtp_cache
 
     fs = gen.GenerationFinalState(
         final_trunk_cache=trunk,
@@ -765,41 +806,70 @@ def test_mtp_cache_pre_stop_rewind_and_pass2_cancel_keeps_prior_bank_lease_intac
         generated_token_ids=(3, 4, 99),
         safe_to_commit=True,
         finish_reason="stop",
+        mtp_history_policy="committed",
         captured_content_token_ids=(1, 2, 3, 4, 99),
         captured_physical_offset=5,
         terminal_stop_token_id=99,
         pre_stop_state=gen.PreStopBoundaryState(
-            content_token_ids=(1, 2, 3, 4),
             physical_offset=4,
             stop_token_id=99,
             has_recurrent=True,
+            pre_stop_len=4,
             recurrent_snapshot=pre_rec,
-            committed_mtp_offset=4,
+            committed_mtp_offset=3,  # shifted: 4 - 1 = 3!
         ),
     )
 
     repair_prompt = [1, 2, 3, 4, 70, 71]
+    blocked_ho, blocked_reason = gen.prepare_live_state_handover(
+        fs,
+        repair_prompt,
+        require_committed_mtp_cache=True,
+        session_bank=bank_with_pass1,
+    )
+    assert blocked_ho is None and blocked_reason == "cache_already_banked_as_live_lease"
+    # Zero mutation on refusal!
+    assert trunk[0].offset == 5 and mtp_cache[0].offset == 4 and fs.safe_to_commit is True
+
+    # (B) With Pass 1 kept private (only earlier 2-token prompt lease anchored in
+    #     ``bank``), handover succeeds and rewinds trunk -> 4, draft -> 3!
     handover, reason = gen.prepare_live_state_handover(
-        fs, repair_prompt, require_committed_mtp_cache=True
+        fs,
+        repair_prompt,
+        require_committed_mtp_cache=True,
+        session_bank=bank,
     )
     assert handover is not None and reason == "ok_pre_stop_rewind"
     assert handover.trunk_cache[0].offset == 4
     assert handover.committed_mtp_cache is not None
-    assert handover.committed_mtp_cache[0].offset == 4
-    # Pass 1 final_state cannot be banked under Pass 1's tokens after handover!
+    assert handover.committed_mtp_cache[0].offset == 3
     assert fs.safe_to_commit is False
     # Re-calling prepare_live_state_handover on consumed state fails closed!
     ho2, reason2 = gen.prepare_live_state_handover(fs, repair_prompt)
     assert ho2 is None and reason2 == "final_state_unsafe"
+    # Entry validation also rejects if the handover's cache is already banked as a 5-token lease!
+    assert (
+        gen._validate_live_handover_for_prompt(
+            handover,
+            repair_prompt,
+            tuple(repair_prompt),
+            require_committed_mtp_cache=True,
+            session_bank=bank_with_pass1,
+        )
+        is False
+    )
 
-    # Simulate Pass 2 aborting mid-suffix after mutating handover buffers.
-    handover.trunk_cache[0].append_tokens([70])
-    handover.trunk_cache[1].step_tokens([70])
+    # (C) Verify cancellation BOTH immediately after rewind (offset=4) AND after
+    #     writing one replacement row [70] (offset=5): restoring the prior
+    #     2-token prompt lease from ``bank`` matches cold replay bit-for-bit!
+    cold_cache = rt.make_cache()
+    cold_logits = rt.forward_ar(mx.array([[1, 2, 88]], dtype=mx.int32), cache=cold_cache)
 
-    # Prior banked Pass 1 prompt entry [1, 2] stays intact and recoverable!
-    restored = bank.restore(
+    # Clone-mode restore right after rewind (offset=4 > 2): rewinds via anchor at 2!
+    restored_imm = bank.restore(
         rt,
-        (1, 2, 3, 4, 70, 71),
+        (1, 2, 88),
+        mode="clone",
         hidden_variant="post_norm",
         session_id="sess-repair",
         template_hash="tmpl",
@@ -807,9 +877,680 @@ def test_mtp_cache_pre_stop_rewind_and_pass2_cancel_keeps_prior_bank_lease_intac
         draft_head_identity="draft",
         policy_fingerprint="fp",
     )
-    assert restored is not None
-    assert int(restored.entry.prefix_len) == 2
-    assert restored.cache[0].offset == 2
+    assert restored_imm is not None
+    assert int(restored_imm.entry.prefix_len) == 2
+    assert restored_imm.cache[0].offset == 2
+    assert restored_imm.mtp_history_cache[0].offset == 1
+    imm_logits = rt.forward_ar(mx.array([[88]], dtype=mx.int32), cache=restored_imm.cache)
+    np.testing.assert_allclose(np.asarray(imm_logits), np.asarray(cold_logits[:, -1:, :]), atol=1e-6)
+
+    # Now Pass 2 writes one replacement row [70] (offset -> 5, draft -> 4) and cancels!
+    handover.trunk_cache[0].append_tokens([70])
+    handover.trunk_cache[1].step_tokens([70])
+    handover.committed_mtp_cache[0].append_tokens([70])
+    assert trunk[0].offset == 5 and mtp_cache[0].offset == 4
+
+    restored_after_write = bank.restore(
+        rt,
+        (1, 2, 88),
+        mode="reference",
+        hidden_variant="post_norm",
+        session_id="sess-repair",
+        template_hash="tmpl",
+        mtp_history_policy="committed",
+        draft_head_identity="draft",
+        policy_fingerprint="fp",
+    )
+    assert restored_after_write is not None
+    assert int(restored_after_write.entry.prefix_len) == 2
+    assert restored_after_write.cache[0].offset == 2
+    assert restored_after_write.mtp_history_cache[0].offset == 1
+    after_logits = rt.forward_ar(
+        mx.array([[88]], dtype=mx.int32), cache=restored_after_write.cache
+    )
+    np.testing.assert_allclose(np.asarray(after_logits), np.asarray(cold_logits[:, -1:, :]), atol=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(restored_after_write.cache[1].state[1]),
+        np.asarray(cold_cache[1].state[1]),
+        atol=1e-6,
+    )
+
+
+def test_shifted_committed_mtp_offset_validation_unwindowed_windowed_and_absolute():
+    """Preparation (7226) and entry validation (7568) MUST validate shifted
+    draft-history offsets against prefix_len - 1 (accounting for retained window
+    and position_base), rejecting equal-to-trunk (4) and oversized (7) counts."""
+    trunk = [_SyntheticKVLayer(dim=8), _SyntheticRecurrentLayer(dim=8)]
+    trunk[0].append_tokens([1, 2, 3, 4])
+    trunk[1].step_tokens([1, 2, 3, 4])
+
+    def _make_fs(
+        mtp_rows: int,
+        *,
+        policy: str = "committed",
+        window: int = 0,
+        position_base: int = 0,
+        position_mode: str = "cache",
+        trunk_tokens: tuple[int, ...] = (1, 2, 3, 4),
+    ):
+        t_cache = [_SyntheticKVLayer(dim=8), _SyntheticRecurrentLayer(dim=8)]
+        t_cache[0].append_tokens(list(trunk_tokens))
+        t_cache[1].step_tokens(list(trunk_tokens))
+        m_cache = [_SyntheticKVLayer(dim=8)]
+        if mtp_rows > 0:
+            m_cache[0].append_tokens(list(range(100, 100 + mtp_rows)))
+        return gen.GenerationFinalState(
+            final_trunk_cache=t_cache,
+            final_logits=mx.zeros((1, 128), dtype=mx.float32),
+            final_hidden=mx.zeros((1, 1, 8), dtype=mx.float32),
+            final_committed_mtp_cache=m_cache,
+            generated_token_ids=trunk_tokens[2:],
+            safe_to_commit=True,
+            finish_reason="length",
+            mtp_history_policy=policy,
+            mtp_history_window_tokens=window,
+            mtp_history_position_base=position_base,
+            mtp_position_mode=position_mode,
+            captured_content_token_ids=trunk_tokens,
+            captured_physical_offset=len(trunk_tokens),
+        )
+
+    repair_4 = [1, 2, 3, 4, 70]
+    # 1. Unwindowed 4-token prefix needs EXACTLY 3 draft rows: 4 and 7 MUST be rejected!
+    for bad_rows in (2, 4, 7):
+        fs_bad = _make_fs(bad_rows)
+        ho_bad, reason_bad = gen.prepare_live_state_handover(
+            fs_bad, repair_4, require_committed_mtp_cache=True
+        )
+        assert ho_bad is None and reason_bad == "committed_mtp_offset_mismatch"
+        # Entry validation must ALSO reject a manually constructed handover with 4 or 7 rows!
+        bad_handover = gen.LiveStateHandover(
+            trunk_cache=fs_bad.final_trunk_cache,
+            content_token_ids=(1, 2, 3, 4),
+            physical_offset=4,
+            logits=fs_bad.final_logits,
+            committed_mtp_cache=fs_bad.final_committed_mtp_cache,
+            mtp_history_policy="committed",
+            mtp_history_window_tokens=0,
+            mtp_history_position_base=0,
+            mtp_position_mode="cache",
+        )
+        assert (
+            gen._validate_live_handover_for_prompt(
+                bad_handover, repair_4, tuple(repair_4), require_committed_mtp_cache=True
+            )
+            is False
+        )
+
+    # Exact shifted 3 rows succeeds in BOTH preparation and entry validation!
+    fs_ok = _make_fs(3)
+    ho_ok, reason_ok = gen.prepare_live_state_handover(
+        fs_ok, repair_4, require_committed_mtp_cache=True
+    )
+    assert ho_ok is not None and reason_ok == "ok_final_exact"
+    assert (
+        gen._validate_live_handover_for_prompt(
+            ho_ok, repair_4, tuple(repair_4), require_committed_mtp_cache=True
+        )
+        is True
+    )
+
+    # 2. Windowed prefix (10 tokens, window=4, position_base=5 in cache mode -> 4 rows).
+    toks_10 = tuple(range(1, 11))
+    repair_10 = list(toks_10) + [70]
+    fs_win_bad = _make_fs(
+        5, policy="last_window", window=4, position_base=5, trunk_tokens=toks_10
+    )
+    ho_wb, r_wb = gen.prepare_live_state_handover(
+        fs_win_bad, repair_10, require_committed_mtp_cache=True
+    )
+    assert ho_wb is None and r_wb == "committed_mtp_offset_mismatch"
+    fs_win_ok = _make_fs(
+        4, policy="last_window", window=4, position_base=5, trunk_tokens=toks_10
+    )
+    ho_wo, r_wo = gen.prepare_live_state_handover(
+        fs_win_ok, repair_10, require_committed_mtp_cache=True
+    )
+    assert ho_wo is not None and r_wo == "ok_final_exact"
+    assert (
+        gen._validate_live_handover_for_prompt(
+            ho_wo, repair_10, tuple(repair_10), require_committed_mtp_cache=True
+        )
+        is True
+    )
+
+    # 3. Absolute position mode (origin=1): unwindowed 4-tok has base=1 -> 3 rows!
+    fs_abs_bad_base = _make_fs(3, position_base=0, position_mode="absolute")
+    assert gen.prepare_live_state_handover(
+        fs_abs_bad_base, repair_4, require_committed_mtp_cache=True
+    )[0] is None
+    fs_abs_bad_rows = _make_fs(4, position_base=1, position_mode="absolute")
+    assert gen.prepare_live_state_handover(
+        fs_abs_bad_rows, repair_4, require_committed_mtp_cache=True
+    )[0] is None
+    fs_abs_ok = _make_fs(3, position_base=1, position_mode="absolute")
+    ho_ao, r_ao = gen.prepare_live_state_handover(
+        fs_abs_ok, repair_4, require_committed_mtp_cache=True
+    )
+    assert ho_ao is not None and r_ao == "ok_final_exact"
+    assert (
+        gen._validate_live_handover_for_prompt(
+            ho_ao,
+            repair_4,
+            tuple(repair_4),
+            require_committed_mtp_cache=True,
+            mtp_position_mode="absolute",
+        )
+        is True
+    )
+    # Mode mismatch at entry (cache vs absolute) fails closed!
+    assert (
+        gen._validate_live_handover_for_prompt(
+            ho_ao,
+            repair_4,
+            tuple(repair_4),
+            require_committed_mtp_cache=True,
+            mtp_position_mode="cache",
+        )
+        is False
+    )
+
+
+def test_mtp_deferred_gdn_flushed_before_pre_stop_capture_marker_exact(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Exact CPU marker reproduction of the R1 P0 finding:
+    Prompt [1, 2], answer [3, 4, 99], 2 kept rows deferred in compiled_verify_bank,
+    pending stop bonus 99. ``flush_deferred_gdn`` / ``reserve_fixed_m4_window``
+    MUST run BEFORE pre-stop snapshot capture so saved recurrent marker == 4
+    (matching attention == 4 and draft == 3), NOT stale 2."""
+
+    class _MarkerRecurrentLayer:
+        def __init__(self) -> None:
+            self._state = [mx.array([0.0], dtype=mx.float32)]
+
+        def is_trimmable(self) -> bool:
+            return False
+
+        @property
+        def _marker(self) -> int:
+            return int(round(float(self._state[0].item())))
+
+        def advance(self, n: int) -> None:
+            self._state = [mx.array([float(self._marker + int(n))], dtype=mx.float32)]
+
+        @property
+        def state(self):
+            return self._state
+
+        @state.setter
+        def state(self, val) -> None:
+            self._state = [mx.array(x) for x in val]
+
+    class _DeferredMtpRuntime(_SyntheticHybridRuntime):
+        def __init__(self) -> None:
+            super().__init__(decode_start_offset=2, stop_token_id=99)
+            self.compiled_verify_calls: list[str] = []
+            self.model.commit_verified_window = self._commit_verified_window
+
+        def make_cache(self):
+            return [_SyntheticKVLayer(dim=self.hidden_size), _MarkerRecurrentLayer()]
+
+        def _commit_verified_window(
+            self, cache, pre_states, *, keep_tokens, verified_tokens, committed_tokens=0, defer_gdn=False
+        ):
+            # Attention already sits at pre_offset + verified_tokens; trim to keep_tokens.
+            excess = int(verified_tokens) - int(keep_tokens)
+            if excess > 0:
+                cache[0].trim(excess)
+            if not defer_gdn:
+                cache[1].state = pre_states[1]
+                cache[1].advance(int(keep_tokens))
+            return True
+
+        def forward_ar(
+            self,
+            input_ids: mx.array,
+            *,
+            cache: list[Any],
+            return_hidden: bool = False,
+            hidden_variant: str | None = None,
+            emit_logits: bool = True,
+            logits_keep: int | None = None,
+            input_embeddings: Any = None,
+        ):
+            toks = [int(t) for t in input_ids.reshape(-1).tolist()]
+            self.forward_calls.append(toks)
+            kv, rec = cache[0], cache[1]
+            kv.append_tokens(toks)
+            rec.advance(len(toks))
+            seq_len = len(toks)
+            hidden = mx.full((1, seq_len, self.hidden_size), float(rec._marker), dtype=mx.float32)
+            if not emit_logits:
+                return (None, hidden) if return_hidden else None
+            # When prompt [1, 2] finishes, predict primary=3. After verify [3, 4],
+            # bonus=99. After stop 99, predict 7.
+            target_tok = 3 if kv.offset == 2 else 7
+            row = mx.zeros((self.vocab_size,), dtype=mx.float32)
+            row = row + (mx.arange(self.vocab_size, dtype=mx.int32) == target_tok).astype(mx.float32) * 50.0
+            keep_n = 1 if logits_keep == 1 else seq_len
+            logits = mx.broadcast_to(row[None, None, :], (1, keep_n, self.vocab_size))
+            return (logits, hidden) if return_hidden else logits
+
+        def draft_mtp(
+            self,
+            hidden_states,
+            next_token_ids,
+            *,
+            mtp_cache=None,
+            return_hidden=True,
+            mtp_hidden_variant=None,
+            mtp_depth=0,
+            position_offset=None,
+        ):
+            toks = [int(t) for t in next_token_ids.reshape(-1).tolist()]
+            if mtp_cache is not None and toks:
+                mtp_cache[0].append_tokens(toks)
+            row = (mx.arange(self.vocab_size, dtype=mx.int32) == 4).astype(mx.float32) * 50.0
+            logits = row[None, None, :]
+            next_h = mx.ones((1, 1, self.hidden_size), dtype=mx.float32)
+            return (logits, next_h) if return_hidden else logits
+
+        def update_mtp_cache(
+            self,
+            hidden_states,
+            next_token_ids,
+            *,
+            mtp_cache=None,
+            mtp_hidden_variant=None,
+            position_offset=None,
+            input_embeddings=None,
+        ):
+            toks = [int(t) for t in next_token_ids.reshape(-1).tolist()]
+            if mtp_cache is not None and toks:
+                mtp_cache[0].append_tokens(toks)
+            return hidden_states
+
+        def forward_ar_capture(
+            self, input_ids, *, cache, return_hidden=True, hidden_variant=None, **kw
+        ):
+            logits, hidden = self.forward_ar(
+                input_ids,
+                cache=cache,
+                return_hidden=True,
+                hidden_variant=hidden_variant,
+            )
+            return logits, hidden, None
+
+    class _FakeDeferredVerifyBank:
+        def __init__(self, call_log: list[str]) -> None:
+            self.call_log = call_log
+            self.pending_keep = 0
+            self._deferred_last = False
+            self.stats = {"traces": 0, "compiled_calls": 0, "fallback_calls": 0}
+            self.is_fixed_m4 = False
+            self.fixed_m4_capacity_bucket = 0
+            self.parity = False
+            self.parity2 = False
+            self.last_fallback_reason = None
+
+        def set_step_read(self, *args, **kwargs) -> None:
+            return None
+
+        def fixed_m4_capacity_receipt(self):
+            return None
+
+        def last_dispatch_route(self, default: str = "compiled_bank") -> str:
+            return default
+
+        def reserve_fixed_m4_round(self, *args, **kwargs) -> None:
+            return None
+
+        def step_read_greedy_ids(self, *args, **kwargs):
+            return None
+
+        def can_defer_gdn_commit(self) -> bool:
+            return self._deferred_last
+
+        def defer_gdn_commit(self, cache, keep_tokens: int) -> bool:
+            self.pending_keep = int(keep_tokens)
+            self.call_log.append(f"defer:{self.pending_keep}")
+            return True
+
+        def flush_deferred_gdn(self, cache) -> bool:
+            if self.pending_keep <= 0:
+                return False
+            self.call_log.append(f"flush:{self.pending_keep}")
+            cache[1].advance(self.pending_keep)
+            self.pending_keep = 0
+            self._deferred_last = False
+            return True
+
+        def reserve_fixed_m4_window(self, cache, *, committed_count=None, window_tokens=4, final_capture=False, for_deferred_m4=False):
+            self.call_log.append(f"reserve:final={final_capture}")
+            if not for_deferred_m4:
+                self.flush_deferred_gdn(cache)
+
+        def dispatch_committed_state(self) -> bool:
+            return False
+
+        def forward_ar_capture(self, input_ids, *, cache, return_hidden=True, hidden_variant=None, **kw):
+            logits, hidden = self.verify_window(
+                input_ids, cache=cache, return_hidden=return_hidden, hidden_variant=hidden_variant
+            )
+            return logits, hidden, None
+
+        def verify_window(self, input_ids, *, cache, return_hidden=True, hidden_variant=None):
+            toks = [int(t) for t in input_ids.reshape(-1).tolist()]
+            # Advance ONLY attention KV (defer GDN marker!) so marker stays at 2
+            # while attention advances to 4!
+            cache[0].append_tokens(toks)
+            self._deferred_last = True
+            # Row 0 (after primary=3) confirms draft=4; row 1 (after draft=4) predicts bonus stop=99!
+            r0 = (mx.arange(128, dtype=mx.int32) == 4).astype(mx.float32) * 50.0
+            r1 = (mx.arange(128, dtype=mx.int32) == 99).astype(mx.float32) * 50.0
+            logits = mx.stack([r0, r1], axis=0)[None, :, :]
+            hidden = mx.full((1, len(toks), 8), 4.0, dtype=mx.float32)
+            return logits, hidden
+
+        def demote(self, cache, *, compact=True, keep_capacity=False):
+            self.flush_deferred_gdn(cache)
+
+        def to_dict(self):
+            return {"traces": 0}
+
+    rt = _DeferredMtpRuntime()
+    call_log: list[str] = []
+    fake_bank = _FakeDeferredVerifyBank(call_log)
+
+    monkeypatch.setattr(gen, "_maybe_generate_block_draft", lambda *a, **k: None)
+    monkeypatch.setattr(gen, "compiled_verify_mode", lambda *a, **k: "on")
+    monkeypatch.setattr(gen, "CompiledVerifyBank", lambda *a, **k: fake_bank)
+    monkeypatch.setattr(gen, "_generic_compiled_verify_enabled", lambda *a, **k: True, raising=False)
+    rt.compiled_verify_supported = True
+    # Drive generate_mtpk directly via rt.forward_ar + verify_window hook.
+    def _verify_ar(input_ids, *, cache, return_hidden=False, hidden_variant=None, **kw):
+        toks = [int(t) for t in input_ids.reshape(-1).tolist()]
+        if len(toks) == 2 and toks == [3, 4]:
+            return fake_bank.verify_window(input_ids, cache=cache, return_hidden=True)
+        return _DeferredMtpRuntime.forward_ar(
+            rt, input_ids, cache=cache, return_hidden=return_hidden, hidden_variant=hidden_variant, **kw
+        )
+
+    def _verify_ar_capture(input_ids, *, cache, return_hidden=True, hidden_variant=None, **kw):
+        res = _verify_ar(
+            input_ids, cache=cache, return_hidden=return_hidden, hidden_variant=hidden_variant, **kw
+        )
+        return res[0], res[1], None
+
+    rt.forward_ar = _verify_ar  # type: ignore[method-assign]
+    rt.forward_ar_capture = _verify_ar_capture  # type: ignore[attr-defined]
+    out = gen.generate_mtpk(
+        rt,
+        [1, 2],
+        max_tokens=8,
+        speculative_depth=1,
+        sampler=SamplerConfig(temperature=0.0),
+        stop_token_ids={99},
+        mtp_history_policy="committed",
+        verify_strategy="capture_commit",
+        capture_final_state=True,
+    )
+    fs = out.final_state
+    assert out.tokens == [3, 4, 99]
+    assert fs is not None and fs.safe_to_commit is True
+    assert fs.pre_stop_state is not None
+    # Recurrent marker MUST have been flushed from 2 -> 4 BEFORE pre-stop snapshot!
+    assert "flush:2" in call_log
+    assert call_log.index("flush:2") < call_log.index("reserve:final=True")
+    assert fs.pre_stop_state.physical_offset == 4
+    assert fs.pre_stop_state.pre_stop_len == 4
+    assert fs.pre_stop_state.committed_mtp_offset == 3
+    saved_marker = int(round(float(fs.pre_stop_state.recurrent_snapshot.states[1][0].item())))
+    assert saved_marker == 4  # NOT stale 2!
+    # Final live cache after forwarding stop token 99 sits at 5 (marker==5, draft==4).
+    assert fs.final_trunk_cache[0].offset == 5
+    assert fs.final_trunk_cache[1]._marker == 5
+    assert fs.final_committed_mtp_cache[0].offset == 4
+
+    # Handover rewinds to attention==4, marker==4, draft==3 and passes entry validation!
+    repair_prompt = [1, 2, 3, 4, 70, 71]
+    handover, reason = gen.prepare_live_state_handover(
+        fs, repair_prompt, require_committed_mtp_cache=True
+    )
+    assert handover is not None and reason == "ok_pre_stop_rewind"
+    assert handover.trunk_cache[0].offset == 4
+    assert handover.trunk_cache[1]._marker == 4
+    assert handover.committed_mtp_cache[0].offset == 3
+    assert (
+        gen._validate_live_handover_for_prompt(
+            handover,
+            repair_prompt,
+            tuple(repair_prompt),
+            require_committed_mtp_cache=True,
+        )
+        is True
+    )
+
+
+def test_mtp_accepted_draft_stop_captures_pre_stop_and_matches_cold_replay(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A stop token accepted inside ``draft_tokens`` (generation.py:28190,
+    including extra draft tokens after the stop!) commits ONLY the pre-stop
+    prefix, settles deferred GDN before pre-stop snapshot, advances the stop
+    token once, and hands over a bit-identical rewound cache on repair."""
+
+    class _DraftStopRuntime(_SyntheticHybridRuntime):
+        def __init__(self, *, draft_seq: list[int], allow_rewind: bool = True) -> None:
+            super().__init__(decode_start_offset=2, stop_token_id=99)
+            self.draft_seq = list(draft_seq)
+            self._draft_idx = 0
+            if allow_rewind:
+                self.model.commit_verified_window = self._commit_verified_window
+                self.model.verify_capture_scope = lambda *a, **k: contextlib.nullcontext()
+
+        def _commit_verified_window(
+            self, cache, pre_states, *, keep_tokens, verified_tokens, committed_tokens=0, defer_gdn=False
+        ):
+            # Rewind KV by (verified_tokens - keep_tokens) and replay recurrent state
+            # from pre_states for keep_tokens (recorded on last verify call).
+            excess = int(verified_tokens) - int(keep_tokens)
+            if excess > 0:
+                cache[0].trim(excess)
+            cache[1].state = pre_states[1]
+            cache[1].step_tokens(self._last_verify_toks[: int(keep_tokens)])
+            return True
+
+        def forward_ar(
+            self,
+            input_ids: mx.array,
+            *,
+            cache: list[Any],
+            return_hidden: bool = False,
+            hidden_variant: str | None = None,
+            emit_logits: bool = True,
+            logits_keep: int | None = None,
+            input_embeddings: Any = None,
+        ):
+            toks = [int(t) for t in input_ids.reshape(-1).tolist()]
+            self.forward_calls.append(toks)
+            kv, rec = cache[0], cache[1]
+            kv.append_tokens(toks)
+            # Step token-by-token so verify_hidden[i] matches state after toks[:i+1].
+            h_rows = []
+            for tok in toks:
+                h_rows.append(rec.step_tokens([tok])[:, None, :])
+            hidden = mx.concatenate(h_rows, axis=1)
+            if not emit_logits:
+                return (None, hidden) if return_hidden else None
+            if len(toks) >= 2 and toks[0] == 3:
+                self._last_verify_toks = list(toks)
+                # Confirm every drafted token in toks[1:], then emit non-stop bonus 7.
+                preds = list(toks[1:]) + [7]
+                rows = [
+                    (mx.arange(self.vocab_size, dtype=mx.int32) == p).astype(mx.float32) * 50.0
+                    for p in preds
+                ]
+                logits = mx.stack(rows, axis=0)[None, :, :]
+                return (logits, hidden) if return_hidden else logits
+            # Prompt [1, 2] -> predict primary=3; single-row forwards use real state logits.
+            if kv.offset == 2:
+                row = (mx.arange(self.vocab_size, dtype=mx.int32) == 3).astype(mx.float32) * 50.0
+            else:
+                base = float(hidden[0, -1, 0].item()) + 0.01 * float(kv.offset)
+                row = mx.arange(self.vocab_size, dtype=mx.float32) * 1e-4 + base
+            keep_n = 1 if logits_keep == 1 else len(toks)
+            logits = mx.broadcast_to(row[None, None, :], (1, keep_n, self.vocab_size))
+            return (logits, hidden) if return_hidden else logits
+
+        def draft_mtp(
+            self,
+            hidden_states,
+            next_token_ids,
+            *,
+            mtp_cache=None,
+            return_hidden=True,
+            mtp_hidden_variant=None,
+            mtp_depth=0,
+            position_offset=None,
+        ):
+            toks = [int(t) for t in next_token_ids.reshape(-1).tolist()]
+            if mtp_cache is not None and toks:
+                mtp_cache[0].append_tokens(toks)
+            tok = self.draft_seq[min(self._draft_idx, len(self.draft_seq) - 1)]
+            self._draft_idx += 1
+            row = (mx.arange(self.vocab_size, dtype=mx.int32) == tok).astype(mx.float32) * 50.0
+            logits = row[None, None, :]
+            next_h = mx.ones((1, 1, self.hidden_size), dtype=mx.float32)
+            return (logits, next_h) if return_hidden else logits
+
+        def update_mtp_cache(
+            self,
+            hidden_states,
+            next_token_ids,
+            *,
+            mtp_cache=None,
+            mtp_hidden_variant=None,
+            position_offset=None,
+            input_embeddings=None,
+        ):
+            toks = [int(t) for t in next_token_ids.reshape(-1).tolist()]
+            if mtp_cache is not None and toks:
+                mtp_cache[0].append_tokens(toks)
+            return hidden_states
+
+        def forward_ar_capture(
+            self, input_ids, *, cache, return_hidden=True, hidden_variant=None, **kw
+        ):
+            logits, hidden = self.forward_ar(
+                input_ids,
+                cache=cache,
+                return_hidden=True,
+                hidden_variant=hidden_variant,
+            )
+            return logits, hidden, None
+
+    monkeypatch.setattr(gen, "_maybe_generate_block_draft", lambda *a, **k: None)
+    monkeypatch.setattr(gen, "compiled_verify_mode", lambda *a, **k: "off")
+    monkeypatch.setenv("MTPLX_FAMILY_CAPTURE_COMMIT", "1")
+
+    # 1. Stop accepted inside draft WITH trailing token [4, 99, 5] -> truncates to
+    #    [3, 4, 99], captures exact pre-stop at 4, advances 99 once to 5, and
+    #    repair handover on [1, 2, 3, 4, 70, 71] matches cold replay bit-for-bit!
+    rt_ok = _DraftStopRuntime(draft_seq=[4, 99, 5], allow_rewind=True)
+    out = gen.generate_mtpk(
+        rt_ok,
+        [1, 2],
+        max_tokens=8,
+        speculative_depth=3,
+        sampler=SamplerConfig(temperature=0.0),
+        stop_token_ids={99},
+        mtp_history_policy="committed",
+        capture_final_state=True,
+    )
+    assert out.tokens == [3, 4, 99]
+    fs = out.final_state
+    assert fs is not None and fs.safe_to_commit is True
+    assert fs.captured_physical_offset == 5
+    assert fs.final_trunk_cache[0].offset == 5
+    assert fs.final_committed_mtp_cache[0].offset == 4
+    assert fs.pre_stop_state is not None
+    assert fs.pre_stop_state.physical_offset == 4
+    assert fs.pre_stop_state.pre_stop_len == 4
+    assert fs.pre_stop_state.committed_mtp_offset == 3
+
+    repair_prompt = [1, 2, 3, 4, 70, 71]
+    ho, reason = gen.prepare_live_state_handover(
+        fs, repair_prompt, require_committed_mtp_cache=True
+    )
+    assert ho is not None and reason == "ok_pre_stop_rewind"
+    assert ho.trunk_cache[0].offset == 4 and ho.committed_mtp_cache[0].offset == 3
+    rep_logits = rt_ok.forward_ar(mx.array([[70, 71]], dtype=mx.int32), cache=ho.trunk_cache)
+    cold_cache = rt_ok.make_cache()
+    cold_logits = rt_ok.forward_ar(mx.array([repair_prompt], dtype=mx.int32), cache=cold_cache)
+    np.testing.assert_allclose(
+        np.asarray(rep_logits[:, -1, :]), np.asarray(cold_logits[:, -1, :]), atol=1e-6
+    )
+    np.testing.assert_allclose(
+        np.asarray(ho.trunk_cache[1].state[1]),
+        np.asarray(cold_cache[1].state[1]),
+        atol=1e-6,
+    )
+
+    # 1b. Stop accepted as the LAST draft token ([4, 99], depth=2 -> hits
+    #     accepted_count == len(draft_tokens) at 28190!): also commits ONLY [3, 4],
+    #     captures exact pre-stop at 4, advances 99 once to 5, matches cold replay!
+    rt_last = _DraftStopRuntime(draft_seq=[4, 99], allow_rewind=True)
+    out_last = gen.generate_mtpk(
+        rt_last,
+        [1, 2],
+        max_tokens=8,
+        speculative_depth=2,
+        sampler=SamplerConfig(temperature=0.0),
+        stop_token_ids={99},
+        mtp_history_policy="committed",
+        capture_final_state=True,
+    )
+    assert out_last.tokens == [3, 4, 99]
+    fs_last = out_last.final_state
+    assert fs_last is not None and fs_last.safe_to_commit is True
+    assert fs_last.final_trunk_cache[0].offset == 5
+    assert fs_last.final_committed_mtp_cache[0].offset == 4
+    assert fs_last.pre_stop_state is not None
+    assert fs_last.pre_stop_state.physical_offset == 4
+    assert fs_last.pre_stop_state.committed_mtp_offset == 3
+    ho_last, reason_last = gen.prepare_live_state_handover(
+        fs_last, repair_prompt, require_committed_mtp_cache=True
+    )
+    assert ho_last is not None and reason_last == "ok_pre_stop_rewind"
+    rep_last_logits = rt_last.forward_ar(
+        mx.array([[70, 71]], dtype=mx.int32), cache=ho_last.trunk_cache
+    )
+    np.testing.assert_allclose(
+        np.asarray(rep_last_logits[:, -1, :]),
+        np.asarray(cold_logits[:, -1, :]),
+        atol=1e-6,
+    )
+
+    # 2. Unrewindable recurrent lane (no commit_verified_window) with draft stop [4, 99]:
+    #    marks pre_stop_state unavailable so repair fails closed cleanly!
+    rt_norew = _DraftStopRuntime(draft_seq=[4, 99], allow_rewind=False)
+    out_nr = gen.generate_mtpk(
+        rt_norew,
+        [1, 2],
+        max_tokens=8,
+        speculative_depth=2,
+        sampler=SamplerConfig(temperature=0.0),
+        stop_token_ids={99},
+        mtp_history_policy="cycle",
+        capture_final_state=True,
+    )
+    assert out_nr.tokens == [3, 4, 99]
+    assert out_nr.final_state is not None
+    assert out_nr.final_state.pre_stop_state is None
+    ho_nr, reason_nr = gen.prepare_live_state_handover(out_nr.final_state, repair_prompt)
+    assert ho_nr is None and reason_nr == "terminal_stop_stripped_without_pre_stop_state"
 
 
 # ===========================================================================
@@ -1509,6 +2250,578 @@ def test_real_v3_session_bank_and_cold_tier_selects_and_restores_longer_ssd_pref
         )
     finally:
         cold.close()
+
+
+def test_ssd_restore_cold_exact_partial_empty_recurrent_no_reentry_and_clamped_target(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Covers all R1 P1 SSD findings:
+    1. Calls N6's ``restore_cold_exact`` (passing inclusive ``min_prefix_len``).
+    2. Rejects partial-empty recurrent layers (populated layer beside empty
+       layer, or single None slot inside a recurrent pair) — NOT ``any()``.
+    3. Rejects short physical attention offset (e.g. 314,987 < 314,988) with
+       ZERO re-entry and ZERO double-credit on fallback (both with RAM absent
+       and with a 50K RAM match preserved via ``prefer_longer_ssd=False``).
+    4. Clamps ``restore_target`` at ``16140`` so a rejected SSD ``entry_len``
+       end can NEVER become eligible again via ``min(matched, len(prompt)-1)``.
+    """
+
+    # 1. Partial-empty recurrent layer checks (all required recurrent layers must be populated).
+    kv_ok = _SyntheticKVLayer(dim=8)
+    kv_ok.offset = 100
+    rec_pop = _SyntheticRecurrentLayer(dim=8)
+    rec_pop.step_tokens([1])
+    rec_empty = _SyntheticRecurrentLayer(dim=8)
+    rec_empty._state = [None, None]
+    rec_half = _SyntheticRecurrentLayer(dim=8)
+    rec_half._state = [mx.ones((1, 8), dtype=mx.float32), None]
+
+    assert gen._recurrent_entries_uninitialized([kv_ok, rec_pop, rec_empty]) is True
+    assert gen._recurrent_entries_uninitialized([kv_ok, rec_pop, rec_half]) is True
+    assert gen._recurrent_entries_uninitialized([kv_ok, rec_pop]) is False
+
+    # 2. Stub exposing N6's ``restore_cold_exact`` + ``restore(..., prefer_longer_ssd=...)``
+    #    returning a short-offset (advertised 314,988 vs physical 314,987) SSD payload.
+    class _N6StyleSSDValidationBank(SessionBank):
+        def __init__(self, *, ram_len: int, ssd_len: int, ssd_phys_len: int) -> None:
+            super().__init__(max_entries=16, max_bytes=1024 * 1024 * 1024)
+            self._ram_len = int(ram_len)
+            self._ssd_len = int(ssd_len)
+            self._ssd_phys_len = int(ssd_phys_len)
+            self.cold_exact_calls: list[dict[str, Any]] = []
+            self.restore_calls: list[dict[str, Any]] = []
+            self.record_accepted_restore_calls = 0
+
+        def restore_plan(self, prompt_tokens, **kwargs) -> dict[str, Any]:
+            if self._ram_len > 0 and self._ram_len <= len(prompt_tokens):
+                return {
+                    "keys": {tuple(prompt_tokens[: self._ram_len])},
+                    "reuse_tokens": self._ram_len,
+                    "source": SimpleNamespace(prefix_len=self._ram_len),
+                    "mode": "exact",
+                }
+            return {"keys": set(), "reuse_tokens": 0, "source": None, "mode": "none"}
+
+        def cold_exact_prefix_len(self, token_ids, **kwargs) -> int:
+            return self._ssd_len if 0 < self._ssd_len <= len(token_ids) else 0
+
+        def _make_short_ssd_restore(self, rt, token_ids, policy_fp):
+            self.record_accepted_restore_calls += 1
+            kv = _SyntheticKVLayer(max_len=8, dim=8)
+            kv.offset = self._ssd_phys_len
+            rec = _SyntheticRecurrentLayer(dim=8)
+            rec.step_tokens([1])
+            entry = SimpleNamespace(
+                token_ids=tuple(token_ids[: self._ssd_len]),
+                prefix_len=self._ssd_len,
+                token_hash="ssd-short",
+                model_path=str(rt.model_path),
+                mtp_enabled=True,
+                hidden_variant="post_norm",
+                template_hash="tmpl",
+                mtp_history_policy="cycle",
+                draft_head_identity="draft",
+                policy_fingerprint=policy_fp,
+                trunk_fingerprint=policy_fp,
+                bank_schema_version=self.bank_schema_version,
+                execution_profile_digest=self.execution_profile_digest,
+                kv_layout=self.kv_layout,
+                compute_mode=self.compute_mode,
+                has_recurrent=True,
+                gdn_boundaries=[],
+                boundary_aux_state={},
+                cache_source="ssd",
+                ssd_cache_hit=True,
+                cache_snapshot_prefix_len=None,
+                lazy_kv=False,
+            )
+            return SessionBankRestore(
+                entry=entry,
+                cache=[kv, rec],
+                logits=mx.zeros((1, 16)),
+                hidden=mx.zeros((1, 1, 8)),
+                restored_nbytes=1024,
+                restore_mode="ssd_clone",
+                cache_source="ssd",
+                ssd_cache_hit=True,
+                ssd_cached_tokens=self._ssd_len,
+                ssd_restore_s=0.01,
+            )
+
+        def restore_cold_exact(self, rt, token_ids, *, min_prefix_len: int = 0, **kwargs):
+            self.cold_exact_calls.append({"min_prefix_len": min_prefix_len, **kwargs})
+            return self._make_short_ssd_restore(rt, token_ids, kwargs.get("policy_fingerprint"))
+
+        def restore(self, rt, token_ids, *, prefer_longer_ssd: bool = True, **kwargs):
+            self.restore_calls.append({"prefer_longer_ssd": prefer_longer_ssd, **kwargs})
+            if self._ram_len > 0:
+                if prefer_longer_ssd:
+                    return self._make_short_ssd_restore(
+                        rt, token_ids, kwargs.get("policy_fingerprint")
+                    )
+                kv = _SyntheticKVLayer(max_len=8, dim=8)
+                kv.offset = self._ram_len
+                rec = _SyntheticRecurrentLayer(dim=8)
+                rec.step_tokens([1])
+                entry = SimpleNamespace(
+                    token_ids=tuple(token_ids[: self._ram_len]),
+                    prefix_len=self._ram_len,
+                    token_hash="ram-ok",
+                    model_path=str(rt.model_path),
+                    mtp_enabled=True,
+                    hidden_variant="post_norm",
+                    template_hash="tmpl",
+                    mtp_history_policy="cycle",
+                    draft_head_identity="draft",
+                    policy_fingerprint=kwargs.get("policy_fingerprint"),
+                    trunk_fingerprint=kwargs.get("policy_fingerprint"),
+                    bank_schema_version=self.bank_schema_version,
+                    execution_profile_digest=self.execution_profile_digest,
+                    kv_layout=self.kv_layout,
+                    compute_mode=self.compute_mode,
+                    has_recurrent=True,
+                    gdn_boundaries=[],
+                    boundary_aux_state={},
+                    cache_source="ram",
+                    ssd_cache_hit=False,
+                    lazy_kv=False,
+                )
+                return SessionBankRestore(
+                    entry=entry,
+                    cache=[kv, rec],
+                    logits=mx.zeros((1, 16)),
+                    hidden=mx.zeros((1, 1, 8)),
+                    restored_nbytes=512,
+                    restore_mode="reference_lease",
+                    cache_source="ram",
+                )
+            # RAM absent -> general restore's cold_fallback would retry the SAME corrupt SSD!
+            return self._make_short_ssd_restore(rt, token_ids, kwargs.get("policy_fingerprint"))
+
+    # (A) Block-draft caller: RAM absent + short-offset SSD (314,987 vs 314,988)
+    #     -> rejects SSD, SKIPS general restore (no re-entry, no double-credit)!
+    prompt_big = [i % 97 for i in range(339_455)]
+    rt_bd = SimpleNamespace(
+        model=SimpleNamespace(args=SimpleNamespace(model_type="qwen4_moe")),
+        tokenizer=SimpleNamespace(eos_token_id=99, pad_token_id=None, decode=lambda toks: "ok"),
+        contract=SimpleNamespace(base_hidden_variant="post_norm"),
+        mtp_enabled=True,
+        model_path="/fake/qwen4",
+        backend_id="qwen4",
+        diagnostic_counters={},
+        qwen4_fixed_m4_compiled_verify=False,
+        one_copy_store=False,
+    )
+    captured_bd: dict[str, Any] = {}
+
+    def _fake_gen_bd(rt_arg, pids_arg, **kw):
+        captured_bd["restored_length"] = kw["restored_length"]
+        captured_bd["ssd_cache_hit"] = kw.get("ssd_cache_hit")
+        return SimpleNamespace(
+            tokens=[42], text="ok", prompt_tokens=len(pids_arg), generated_tokens=1,
+            prefill_s=0.001, decode_s=0.001, total_s=0.002, rounds=1, accepted_drafts=0,
+            propose_s=0.0, verify_s=0.0, commit_s=0.0, block_size=4, head="independent",
+            quant_bits=4, tokens_per_round=1.0, accepted_per_round=0.0,
+            propose_ms_per_round=0.0, verify_ms_per_round=0.0, commit_ms_per_round=0.0,
+            native_propose_rounds=0, compiled_propose_rounds=0, eager_propose_rounds=0,
+            native_verify_rounds=0, compiled_verify_rounds=0, eager_verify_rounds=1,
+            extra={}, exactness_class="lossless", vision_active=False, rope_delta=0,
+            ttft_s=0.001, smode_receipt=None, finish_reason="length",
+        )
+
+    fake_drafter_rt = SimpleNamespace(spec=SimpleNamespace(context_window=512))
+    monkeypatch.setattr(bd_pkg, "resolve_block_draft_path", lambda *a, **k: "/fake/drafter", raising=False)
+    monkeypatch.setattr(bd_pkg, "resolve_block_drafter_path", lambda *a, **k: "/fake/drafter")
+    monkeypatch.setattr(bd_pkg, "load_or_cached_block_drafter", lambda *a, **k: fake_drafter_rt)
+    monkeypatch.setattr(bd_pkg, "generate_block_draft", _fake_gen_bd)
+    monkeypatch.setattr(serve_loop, "is_block_drafter_disabled_by_env", lambda: False)
+
+    bank_no_ram = _N6StyleSSDValidationBank(ram_len=0, ssd_len=314_988, ssd_phys_len=314_987)
+    out_no_ram = gen._maybe_generate_block_draft(
+        rt_bd,
+        prompt_big,
+        mode="mtp",
+        max_tokens=1,
+        sampler=SamplerConfig(temperature=0.0),
+        seed=0,
+        stop_token_ids={99},
+        token_callback=None,
+        prefill_callback=None,
+        vision_splice=None,
+        smode_session=None,
+        constraint=None,
+        first_token_logprobs_top_k=None,
+        session_bank=bank_no_ram,
+        session_id="s-noram",
+        session_restore_mode="reference",
+        session_template_hash="tmpl",
+        session_draft_head_identity="draft",
+        session_policy_fingerprint="fp",
+        speculation_mode="block-drafter",
+        store_prefix_snapshot=False,
+    )
+    assert out_no_ram is not None
+    assert captured_bd["restored_length"] == 0
+    assert not captured_bd.get("ssd_cache_hit")
+    assert out_no_ram.stats.ssd_cache_hit is False
+    assert len(bank_no_ram.cold_exact_calls) == 1
+    assert bank_no_ram.restore_calls == []  # NO fallback retry of rejected SSD!
+    assert bank_no_ram.record_accepted_restore_calls == 1  # ZERO double-credit!
+
+    # (B) Block-draft caller: 50K RAM present + short-offset SSD (314,987 vs 314,988)
+    #     -> calls restore_cold_exact with min_prefix_len=50_001, rejects SSD, falls
+    #     back to restore(..., prefer_longer_ssd=False) preserving the 50K RAM entry!
+    bank_with_ram = _N6StyleSSDValidationBank(
+        ram_len=50_000, ssd_len=314_988, ssd_phys_len=314_987
+    )
+    out_ram = gen._maybe_generate_block_draft(
+        rt_bd,
+        prompt_big,
+        mode="mtp",
+        max_tokens=1,
+        sampler=SamplerConfig(temperature=0.0),
+        seed=0,
+        stop_token_ids={99},
+        token_callback=None,
+        prefill_callback=None,
+        vision_splice=None,
+        smode_session=None,
+        constraint=None,
+        first_token_logprobs_top_k=None,
+        session_bank=bank_with_ram,
+        session_id="s-ram",
+        session_restore_mode="reference",
+        session_template_hash="tmpl",
+        session_draft_head_identity="draft",
+        session_policy_fingerprint="fp",
+        speculation_mode="block-drafter",
+        store_prefix_snapshot=False,
+    )
+    assert out_ram is not None
+    assert captured_bd["restored_length"] == 50_000
+    assert not captured_bd.get("ssd_cache_hit")
+    assert out_ram.stats.ssd_cache_hit is False
+    assert len(bank_with_ram.cold_exact_calls) == 1
+    assert bank_with_ram.cold_exact_calls[0].get("min_prefix_len") == 50_001
+    assert len(bank_with_ram.restore_calls) == 1
+    assert bank_with_ram.restore_calls[0]["prefer_longer_ssd"] is False
+    assert bank_with_ram.record_accepted_restore_calls == 1  # ZERO double-credit!
+
+    # (C) Ordinary prefill caller (restore_or_prefill_prompt_state): RAM absent +
+    #     short-offset SSD (109 vs 110) -> rejects, skips restore(), cold prefills!
+    rt_pf = _SyntheticHybridRuntime(stop_token_id=99)
+    rt_pf.model_path = "/fake/qwen4"
+    bank_pf_noram = _N6StyleSSDValidationBank(ram_len=0, ssd_len=110, ssd_phys_len=109)
+    ps_cold = gen.restore_or_prefill_prompt_state(
+        rt_pf,
+        [i % 53 for i in range(140)],
+        mtp_history_policy="cycle",
+        session_bank=bank_pf_noram,
+        restore_mode="reference",
+        session_id="s-pf",
+        template_hash="tmpl",
+        draft_head_identity="draft",
+        policy_fingerprint="fp",
+        store_prefix_snapshot=False,
+    )
+    assert ps_cold.cached_tokens == 0
+    assert ps_cold.ssd_cache_hit is False
+    assert len(bank_pf_noram.cold_exact_calls) == 1
+    assert bank_pf_noram.restore_calls == []
+    assert bank_pf_noram.record_accepted_restore_calls == 1
+
+    # (C2) Even if a legacy bank without ``prefer_longer_ssd`` returns the short-offset
+    #      SSD payload (228,994 < 228,995) from general ``restore()``, BOTH block-draft
+    #      (16962) and ordinary prefill (11753) MUST reject it!
+    class _LegacySneakyFallbackBank(_N6StyleSSDValidationBank):
+        def restore(self, rt, token_ids, **kwargs):
+            # Ignore prefer_longer_ssd and return the corrupt short-offset SSD payload!
+            self.restore_calls.append(dict(kwargs))
+            return self._make_short_ssd_restore(rt, token_ids, kwargs.get("policy_fingerprint"))
+
+    bank_sneaky_bd = _LegacySneakyFallbackBank(ram_len=50, ssd_len=110, ssd_phys_len=109)
+    out_sneaky = gen._maybe_generate_block_draft(
+        rt_bd,
+        [i % 53 for i in range(140)],
+        mode="mtp",
+        max_tokens=1,
+        sampler=SamplerConfig(temperature=0.0),
+        seed=0,
+        stop_token_ids={99},
+        token_callback=None,
+        prefill_callback=None,
+        vision_splice=None,
+        smode_session=None,
+        constraint=None,
+        first_token_logprobs_top_k=None,
+        session_bank=bank_sneaky_bd,
+        session_id="s-sneaky",
+        session_restore_mode="reference",
+        session_template_hash="tmpl",
+        session_draft_head_identity="draft",
+        session_policy_fingerprint="fp",
+        speculation_mode="block-drafter",
+        store_prefix_snapshot=False,
+    )
+    assert out_sneaky is not None
+    assert captured_bd["restored_length"] == 0  # Rejected sneaky 109/110 SSD payload!
+    assert out_sneaky.stats.ssd_cache_hit is False
+
+    bank_sneaky_pf = _LegacySneakyFallbackBank(ram_len=50, ssd_len=110, ssd_phys_len=109)
+    ps_sneaky = gen.restore_or_prefill_prompt_state(
+        rt_pf,
+        [i % 53 for i in range(140)],
+        mtp_history_policy="cycle",
+        session_bank=bank_sneaky_pf,
+        restore_mode="reference",
+        session_id="s-sneaky-pf",
+        template_hash="tmpl",
+        draft_head_identity="draft",
+        policy_fingerprint="fp",
+        store_prefix_snapshot=False,
+    )
+    assert ps_sneaky.cached_tokens == 0
+    assert ps_sneaky.ssd_cache_hit is False
+
+    # (D) Clamped restore_target in _restore_block_draft_near_prefix (16140):
+    #     SSD entry of length 90 fails full restore and carries checkpoints at
+    #     BOTH 60 (strict interior) and 90 (the rejected end!). Clamping existing
+    #     restore_target keeps 89 (NOT overwritten to 90!), so only 60 is eligible,
+    #     and when only 90 exists it returns None!
+    prompt_120 = [i % 61 for i in range(120)]
+    bank_clamp = _StubSSDExactBank(
+        ram_exact_len=20,
+        cold_exact_len=90,
+        ram_near_checkpoint=60,
+        cold_restore_valid=False,
+    )
+    rec_snap = CacheSnapshot(
+        states=(None, [mx.ones((1, 8), dtype=mx.float32)]),
+        meta_states=(None, None),
+    )
+
+    def _entry_with_bounds(bounds_list):
+        e = bank_clamp._make_entry(
+            tuple(prompt_120[:90]),
+            source="ssd",
+            model_path=str(rt_pf.model_path),
+            checkpoint_pos=None,
+            policy_fp="fp",
+        )
+        e.gdn_boundaries = bounds_list
+
+        def _probe(pos: int):
+            best = [b for b in bounds_list if b[0] <= pos]
+            return best[-1] if best else None
+
+        e.recurrent_boundary_at_or_below = _probe
+        return e
+
+    # With BOTH 60 and 90 checkpoints: rejected 90 end is excluded; interior 60 wins!
+    e_both = _entry_with_bounds([(60, rec_snap, None), (90, rec_snap, None)])
+    bank_clamp.near_prefix_candidates = lambda tids, **kw: [(e_both, 90)]  # type: ignore[method-assign]
+    hit_interior = gen._restore_block_draft_near_prefix(
+        rt_pf,
+        prompt_120,
+        prompt_120,
+        session_bank=bank_clamp,
+        session_id="s-clamp",
+        base_hidden_variant="post_norm",
+        template_hash="tmpl",
+        policies_to_try=("cycle",),
+        draft_head_identity="draft",
+        policy_fingerprint="fp",
+        min_restore_tokens=20,
+        vision_splice=None,
+        inside_image=None,
+        cache_factory=None,
+        rejected_ssd_lengths={90},
+    )
+    assert hit_interior is not None
+    assert hit_interior[1] == 60  # interior 60 ONLY, NEVER rejected 90!
+    assert bank_clamp.cold_full_restore_calls == 0  # already in rejected_ssd_lengths!
+
+    # With ONLY a checkpoint at the rejected end (90): returns None!
+    e_end_only = _entry_with_bounds([(90, rec_snap, None)])
+    bank_clamp.near_prefix_candidates = lambda tids, **kw: [(e_end_only, 90)]  # type: ignore[method-assign]
+    hit_none = gen._restore_block_draft_near_prefix(
+        rt_pf,
+        prompt_120,
+        prompt_120,
+        session_bank=bank_clamp,
+        session_id="s-clamp2",
+        base_hidden_variant="post_norm",
+        template_hash="tmpl",
+        policies_to_try=("cycle",),
+        draft_head_identity="draft",
+        policy_fingerprint="fp",
+        min_restore_tokens=20,
+        vision_splice=None,
+        inside_image=None,
+        cache_factory=None,
+        rejected_ssd_lengths={90},
+    )
+    assert hit_none is None
+
+
+def test_text_only_finalization_o1_zero_full_sequence_rescan_and_no_duplicate_tuple(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Ordinary text-only finalization across block-draft, AR, and MTP MUST NOT
+    run O(L) Python image-key scans or slice duplicate pre-stop tuples:
+    ``vision_pad_count=0`` in O(1), ``pre_stop_state.content_token_ids is None``
+    with integer ``pre_stop_len``, and real VisionSplice reads pad count in O(1)."""
+    from mtplx.vision.splice import VisionSplice
+
+    scan_calls = 0
+
+    def _forbid_scan(*args, **kwargs):
+        nonlocal scan_calls
+        scan_calls += 1
+        raise AssertionError("O(L) _count_content_image_pads must not run here!")
+
+    monkeypatch.setattr(gen, "_count_content_image_pads", _forbid_scan)
+
+    # 1. O(1) helper check on text-only and real VisionSplice.
+    assert gen._vision_pad_count_from_splice(None) == 0
+    vs = VisionSplice(
+        image_pad_token_id=999,
+        embeddings=mx.zeros((5, 8), dtype=mx.float32),
+        image_digests=(111, 222),
+        pad_counts=(2, 3),
+    )
+    assert gen._vision_pad_count_from_splice(vs) == 5
+    keyed_text, text_pads = gen._content_keyed_token_ids((1, 2, 3, 4), None)
+    assert keyed_text == (1, 2, 3, 4) and text_pads == 0
+
+    # 2. AR terminal-stop finalization + handover: ZERO scans, ZERO pre-stop tuple slice!
+    rt_ar = _SyntheticHybridRuntime(forced_tokens=[3, 4, 99], decode_start_offset=2, stop_token_id=99)
+    ar_out = gen.generate_ar(
+        rt_ar,
+        [1, 2],
+        max_tokens=8,
+        sampler=SamplerConfig(temperature=0.0),
+        stop_token_ids={99},
+        capture_final_state=True,
+    )
+    assert ar_out.final_state is not None
+    assert ar_out.final_state.vision_pad_count == 0
+    assert ar_out.final_state.pre_stop_state is not None
+    assert ar_out.final_state.pre_stop_state.vision_pad_count == 0
+    assert ar_out.final_state.pre_stop_state.pre_stop_len == 4
+    assert ar_out.final_state.pre_stop_state.content_token_ids is None
+    ho_ar, r_ar = gen.prepare_live_state_handover(ar_out.final_state, [1, 2, 3, 4, 70])
+    assert ho_ar is not None and r_ar == "ok_pre_stop_rewind" and ho_ar.vision_pad_count == 0
+
+    # 3. Block-draft terminal-stop finalization + ring key reuse: ZERO scans, ZERO slice!
+    rt_bd = SimpleNamespace(
+        model=SimpleNamespace(args=SimpleNamespace(model_type="qwen4_moe")),
+        tokenizer=SimpleNamespace(eos_token_id=99, pad_token_id=None, decode=lambda toks: "ok"),
+        contract=SimpleNamespace(base_hidden_variant="post_norm"),
+        mtp_enabled=True,
+        model_path="/fake/qwen4",
+        backend_id="qwen4",
+        diagnostic_counters={},
+        qwen4_fixed_m4_compiled_verify=False,
+        one_copy_store=False,
+    )
+    bd_cache = [_SyntheticKVLayer(dim=8), _SyntheticRecurrentLayer(dim=8)]
+    bd_cache[0].append_tokens([1, 2, 3, 4])
+    bd_cache[1].step_tokens([1, 2, 3, 4])
+    pre_rec_snap = snapshot_untrimmable_cache(bd_cache)
+    bd_cache[0].append_tokens([99])
+    bd_cache[1].step_tokens([99])
+
+    def _fake_bd_with_final(rt_arg, pids_arg, **kw):
+        sink = kw.get("final_state_out")
+        if sink is not None:
+            sink["trunk_cache"] = bd_cache
+            sink["logits"] = mx.zeros((1, 16), dtype=mx.float32)
+            sink["terminal_stop_token_id"] = 99
+            sink["pre_stop"] = {
+                "length": 4,
+                "physical_offset": 4,
+                "offsets_consistent": True,
+                "has_recurrent": True,
+                "recurrent_snapshot": pre_rec_snap,
+            }
+        return SimpleNamespace(
+            tokens=[3, 4, 99], text="ok", prompt_tokens=len(pids_arg), generated_tokens=3,
+            prefill_s=0.001, decode_s=0.001, total_s=0.002, rounds=1, accepted_drafts=0,
+            propose_s=0.0, verify_s=0.0, commit_s=0.0, block_size=4, head="independent",
+            quant_bits=4, tokens_per_round=1.0, accepted_per_round=0.0,
+            propose_ms_per_round=0.0, verify_ms_per_round=0.0, commit_ms_per_round=0.0,
+            native_propose_rounds=0, compiled_propose_rounds=0, eager_propose_rounds=0,
+            native_verify_rounds=0, compiled_verify_rounds=0, eager_verify_rounds=1,
+            extra={}, exactness_class="lossless", vision_active=False, rope_delta=0,
+            ttft_s=0.001, smode_receipt=None, finish_reason="stop",
+        )
+
+    fake_drafter_rt = SimpleNamespace(spec=SimpleNamespace(context_window=512))
+    monkeypatch.setattr(bd_pkg, "resolve_block_drafter_path", lambda *a, **k: "/fake/drafter")
+    monkeypatch.setattr(bd_pkg, "load_or_cached_block_drafter", lambda *a, **k: fake_drafter_rt)
+    monkeypatch.setattr(bd_pkg, "generate_block_draft", _fake_bd_with_final)
+    monkeypatch.setattr(serve_loop, "is_block_drafter_disabled_by_env", lambda: False)
+
+    bd_out = gen._maybe_generate_block_draft(
+        rt_bd,
+        [1, 2],
+        mode="mtp",
+        max_tokens=8,
+        sampler=SamplerConfig(temperature=0.0),
+        seed=0,
+        stop_token_ids={99},
+        token_callback=None,
+        prefill_callback=None,
+        vision_splice=None,
+        smode_session=None,
+        constraint=None,
+        first_token_logprobs_top_k=None,
+        session_bank=SessionBank(max_entries=4, max_bytes=1024 * 1024),
+        session_id="s-text-o1",
+        session_restore_mode="clone",
+        session_template_hash="tmpl",
+        session_draft_head_identity="draft",
+        session_policy_fingerprint="fp",
+        capture_final_state=True,
+        speculation_mode="block-drafter",
+        store_prefix_snapshot=False,
+    )
+    assert bd_out is not None and bd_out.final_state is not None
+    assert bd_out.final_state.vision_pad_count == 0
+    assert bd_out.final_state.captured_content_token_ids == (1, 2, 3, 4, 99)
+    assert bd_out.final_state.pre_stop_state is not None
+    assert bd_out.final_state.pre_stop_state.vision_pad_count == 0
+    assert bd_out.final_state.pre_stop_state.pre_stop_len == 4
+    assert bd_out.final_state.pre_stop_state.content_token_ids is None
+
+    # 4. MTP terminal-stop finalization: ZERO scans, ZERO pre-stop tuple slice!
+    monkeypatch.setattr(gen, "_maybe_generate_block_draft", lambda *a, **k: None)
+    monkeypatch.setattr(gen, "compiled_verify_mode", lambda *a, **k: "off")
+    monkeypatch.setenv("MTPLX_FAMILY_CAPTURE_COMMIT", "1")
+    rt_mtp = _SyntheticHybridRuntime(forced_tokens=[99], decode_start_offset=2, stop_token_id=99)
+    rt_mtp.forward_ar_capture = lambda ids, *, cache, return_hidden=True, hidden_variant=None, **kw: (
+        *rt_mtp.forward_ar(ids, cache=cache, return_hidden=True, hidden_variant=hidden_variant),
+        None,
+    )
+    mtp_out = gen.generate_mtpk(
+        rt_mtp,
+        [1, 2],
+        max_tokens=4,
+        speculative_depth=1,
+        sampler=SamplerConfig(temperature=0.0),
+        stop_token_ids={99},
+        mtp_history_policy="cycle",
+        verify_strategy="batched",
+        capture_final_state=True,
+    )
+    assert mtp_out.final_state is not None
+    assert mtp_out.final_state.vision_pad_count == 0
+    assert mtp_out.final_state.pre_stop_state is not None
+    assert mtp_out.final_state.pre_stop_state.vision_pad_count == 0
+    assert mtp_out.final_state.pre_stop_state.pre_stop_len == 2
+    assert mtp_out.final_state.pre_stop_state.content_token_ids is None
+    assert scan_calls == 0
 
 
 # ===========================================================================
