@@ -3674,6 +3674,8 @@ def commit_captured_prefix(
             entry.cache[2] = offsets[layer_idx]
         elif trim_tokens and hasattr(entry, "is_trimmable") and entry.is_trimmable():
             entry.trim(trim_tokens)
+        elif not trim_tokens and hasattr(entry, "commit_rollback_window"):
+            entry.commit_rollback_window()
     return True
 
 

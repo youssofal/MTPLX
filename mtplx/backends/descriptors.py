@@ -523,6 +523,7 @@ REASONING_FAMILY_OVERRIDE_LANES: dict[str, frozenset[str]] = {
     "qwen4": frozenset({"qwen4_exp", "native_mtp"}),
     "qwen4_moe": frozenset({"qwen4_exp", "native_mtp"}),
     "qwen4_exp": frozenset({"qwen4_exp", "native_mtp"}),
+    "nemochonk": frozenset({"nemochonk", "native_mtp", "qwen3_next"}),
     "lfm2": frozenset({"mlx_lm_ar"}),
 }
 

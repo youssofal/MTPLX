@@ -44,6 +44,11 @@ BLOCK_DRAFTER_RING_KV_BYTES = 64 * 1024 * 1024
 BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY: dict[str, int] = {
     "qwen4_moe": int(0.85 * GIB),
     "qwen4_moe_text": int(0.85 * GIB),
+    "nemochonk": int(0.80 * GIB),
+    "nemochonk_text": int(0.80 * GIB),
+    "nemochonk_mtp": int(0.80 * GIB),
+    "mistral_large5": int(0.80 * GIB),
+    "mistral_large5_text": int(0.80 * GIB),
     "inkling2_loop": int(1.0 * GIB),
     "inkling2_loop_text": int(1.0 * GIB),
     "inkling2": int(1.0 * GIB),
@@ -511,18 +516,164 @@ def _resolved_text_config(config: dict | None) -> tuple[dict[str, Any], dict[str
     return merged, defaults
 
 
+_NEMOCHONK_MODEL_TYPES: frozenset[str] = frozenset(
+    {
+        "nemochonk",
+        "nemochonk_text",
+        "nemochonk_mtp",
+        "mistral_large5",
+        "mistral_large5_text",
+    }
+)
+
+
+def _is_nemochonk_config(config: dict | None) -> bool:
+    """Pure-dict detector for Mistral 5 Nano (raw ``params.json`` or forged ``config.json``)."""
+    if not isinstance(config, dict):
+        return False
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    for src in (text, config):
+        mt = str(src.get("model_type") or "").strip().lower().replace("-", "_")
+        if mt in _NEMOCHONK_MODEL_TYPES:
+            return True
+    for src in (text, config):
+        if (
+            isinstance(src.get("gdp"), dict)
+            and isinstance(src.get("dsa"), dict)
+            and isinstance(src.get("hybrid_layer_pattern"), str)
+            and src.get("hybrid_layer_pattern")
+        ):
+            return True
+    return False
+
+
+def _nemochonk_geometry(config: dict | None) -> dict[str, int | bool] | None:
+    """Exact Mistral 5 Nano KV + GDP H=3 state + 1L d=3 MTP geometry from config dict."""
+    if not _is_nemochonk_config(config):
+        return None
+    assert isinstance(config, dict)
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    pattern = str(
+        text.get("hybrid_layer_pattern") or config.get("hybrid_layer_pattern") or ""
+    )
+    if pattern:
+        n_gdp = pattern.count("M")
+        n_dsa = pattern.count("*")
+    else:
+        n_gdp = 32
+        n_dsa = 8
+    head_dim = int(text.get("head_dim") or config.get("head_dim") or 256)
+    n_kv_heads = int(
+        text.get("n_kv_heads")
+        or text.get("num_key_value_heads")
+        or config.get("n_kv_heads")
+        or config.get("num_key_value_heads")
+        or 1
+    )
+    dsa = text.get("dsa") if isinstance(text.get("dsa"), dict) else (
+        config.get("dsa") if isinstance(config.get("dsa"), dict) else {}
+    )
+    dsa_fp8_kv = bool(dsa.get("fp8_kv_cache", True))
+    dsa_fp8_idx = bool(dsa.get("fp8_indexer", True))
+    dsa_idx_dim = int(dsa.get("head_dim") or 128)
+
+    gdp = text.get("gdp") if isinstance(text.get("gdp"), dict) else (
+        config.get("gdp") if isinstance(config.get("gdp"), dict) else {}
+    )
+    n_qk_heads = int(gdp.get("n_qk_heads") or 24)
+    n_v_heads = int(gdp.get("n_v_heads") or 24)
+    qk_head_dim = int(gdp.get("qk_head_dim") or 128)
+    v_head_dim = int(gdp.get("v_head_dim") or 64)
+    conv_k = max(1, int(gdp.get("conv_kernel_size") or 4))
+    num_householder = max(1, int(gdp.get("num_householder") or 3))
+
+    mtp_cfg = text.get("mtp") if isinstance(text.get("mtp"), dict) else (
+        config.get("mtp") if isinstance(config.get("mtp"), dict) else None
+    )
+    if mtp_cfg is None:
+        mtp_layers = 0
+        mtp_fp8_kv = False
+        mtp_fp8_idx = True
+        mtp_idx_dim = dsa_idx_dim
+    else:
+        mtp_layers = max(
+            0,
+            int(
+                mtp_cfg.get("n_layers")
+                if mtp_cfg.get("n_layers") is not None
+                else (mtp_cfg.get("num_hidden_layers") or 0)
+            ),
+        )
+        mtp_dsa = mtp_cfg.get("dsa") if isinstance(mtp_cfg.get("dsa"), dict) else {}
+        mtp_fp8_kv = bool(mtp_dsa.get("fp8_kv_cache", False))
+        mtp_fp8_idx = bool(mtp_dsa.get("fp8_indexer", True))
+        mtp_idx_dim = int(mtp_dsa.get("head_dim") or dsa_idx_dim)
+
+    return {
+        "n_gdp": n_gdp,
+        "n_dsa": n_dsa,
+        "head_dim": head_dim,
+        "n_kv_heads": n_kv_heads,
+        "dsa_fp8_kv": dsa_fp8_kv,
+        "dsa_fp8_idx": dsa_fp8_idx,
+        "dsa_idx_dim": dsa_idx_dim,
+        "n_qk_heads": n_qk_heads,
+        "n_v_heads": n_v_heads,
+        "qk_head_dim": qk_head_dim,
+        "v_head_dim": v_head_dim,
+        "conv_k": conv_k,
+        "num_householder": num_householder,
+        "mtp_layers": mtp_layers,
+        "mtp_fp8_kv": mtp_fp8_kv,
+        "mtp_fp8_idx": mtp_fp8_idx,
+        "mtp_idx_dim": mtp_idx_dim,
+    }
+
+
+def _nemochonk_dsa_layer_bytes_per_token(
+    *,
+    n_kv_heads: int,
+    head_dim: int,
+    fp8_kv_cache: bool,
+    idx_dim: int,
+    fp8_indexer: bool,
+) -> int:
+    if fp8_kv_cache:
+        kv_group = min(128, max(1, int(head_dim)))
+        n_groups = (int(head_dim) + kv_group - 1) // kv_group
+        kv_bytes = int(n_kv_heads) * 2 * (int(head_dim) + n_groups * 4)
+    else:
+        kv_bytes = int(n_kv_heads) * 2 * int(head_dim) * 2
+    idx_bytes = (int(idx_dim) + 4) if fp8_indexer else (int(idx_dim) * 2)
+    return kv_bytes + idx_bytes
+
+
 def dense_kv_bytes_per_token_from_config(config: dict | None) -> int | None:
     """Derive dense-attention KV bytes/token from a model config.
 
     n_full_attention_layers x (K+V) x kv_heads x head_dim x 2 bytes (bf16).
     Reproduces the flagship constant exactly (16 x 2 x 4 x 256 x 2 = 65,536)
     and generalizes to hybrids with different attention geometry — e.g.
-    qwen4_exp's 12 x 2 x 2 x 256 x 2 = 24,576, and Qwen4 Dense/MoE even when
+    qwen4_exp's 12 x 2 x 2 x 256 x 2 = 24,576, Mistral 5 Nano's 8 FP8 DSA
+    layers (8 x (528 + 132) = 5,280 B/tok), and Qwen4 Dense/MoE even when
     HF ``save_pretrained`` omits class defaults. Returns None when the config
     doesn't say enough.
     """
     if not isinstance(config, dict):
         return None
+    nano = _nemochonk_geometry(config)
+    if nano is not None:
+        n_dsa = int(nano["n_dsa"])
+        if n_dsa <= 0:
+            return None
+        per_layer = _nemochonk_dsa_layer_bytes_per_token(
+            n_kv_heads=int(nano["n_kv_heads"]),
+            head_dim=int(nano["head_dim"]),
+            fp8_kv_cache=bool(nano["dsa_fp8_kv"]),
+            idx_dim=int(nano["dsa_idx_dim"]),
+            fp8_indexer=bool(nano["dsa_fp8_idx"]),
+        )
+        return n_dsa * per_layer
     raw_text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
     if config.get("model_type") == "inkling2_loop":
         from .models.inkling.layout import cache_footprint
@@ -705,6 +856,19 @@ def mtp_history_bytes_per_token_from_config(
 
     if not isinstance(config, dict) or _qsa_geometry(config) is not None:
         return 0
+    nano = _nemochonk_geometry(config)
+    if nano is not None:
+        mtp_layers = int(nano["mtp_layers"])
+        if mtp_layers <= 0:
+            return 0
+        per_layer = _nemochonk_dsa_layer_bytes_per_token(
+            n_kv_heads=int(nano["n_kv_heads"]),
+            head_dim=int(nano["head_dim"]),
+            fp8_kv_cache=bool(nano["mtp_fp8_kv"]),
+            idx_dim=int(nano["mtp_idx_dim"]),
+            fp8_indexer=bool(nano["mtp_fp8_idx"]),
+        )
+        return mtp_layers * per_layer
     text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
     try:
         layers = int(text.get("mtp_num_hidden_layers") or config.get("mtp_num_hidden_layers") or 0)
@@ -783,6 +947,24 @@ def gdn_state_bytes_from_config(
     """
     if not isinstance(config, dict):
         return 0
+    nano = _nemochonk_geometry(config)
+    if nano is not None:
+        n_gdp = int(nano["n_gdp"])
+        if n_gdp <= 0:
+            return 0
+        n_qk = int(nano["n_qk_heads"])
+        n_v = int(nano["n_v_heads"])
+        qk_dim = int(nano["qk_head_dim"])
+        v_dim = int(nano["v_head_dim"])
+        conv_k = int(nano["conv_k"])
+        h_order = int(nano["num_householder"])
+        # GDP H=3 recurrent matrix stays FP32 (24 * 64 * 128 * 4 = 786,432 B/layer);
+        # conv tail holds (K-1) x (q_dim + k_dim + v_dim) in BF16/FP16
+        # (3 * (3072 + 9216 + 4608) * 2 = 101,376 B/layer -> 28,409,856 B across 32L).
+        state_bytes = n_v * v_dim * qk_dim * 4
+        conv_dim = n_qk * qk_dim + n_qk * h_order * qk_dim + n_v * h_order * v_dim
+        conv_bytes = max(0, conv_k - 1) * conv_dim * 2
+        return n_gdp * (state_bytes + conv_bytes)
     text, _ = _resolved_text_config(config)
     v_heads = int(text.get("linear_num_value_heads") or 0)
     k_heads = int(text.get("linear_num_key_heads") or 0)
@@ -879,6 +1061,8 @@ def _block_drafter_family_from_config(config: dict | None) -> str:
     """Resolve drafter family key for ``BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY``."""
     if not isinstance(config, dict):
         return ""
+    if _is_nemochonk_config(config):
+        return "nemochonk"
     text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
     for src in (text, config):
         mt = str(src.get("model_type") or "").strip().lower().replace("-", "_")
@@ -2556,12 +2740,14 @@ def plan_unified_admission(
         else (dense_kv_bytes_per_token_from_config(config) or DEFAULT_DENSE_KV_BYTES_PER_TOKEN)
     )
     is_qsa = _qsa_geometry(config) is not None
+    is_nemochonk = _is_nemochonk_config(config)
     # QSA models disable runtime KV quantization (runtime allocates full
-    # BF16/FP16 KV rather than TieredRotKVCache). Charge honest full-width KV
-    # unless a caller explicitly overrides kv_mode or runtime KV quant is ON.
+    # BF16/FP16 KV rather than TieredRotKVCache), and Mistral 5 Nano already
+    # accounts for native FP8 DSA KV directly in kv_raw (5,280 B/tok).
+    # Charge honest kv_raw unless a caller explicitly overrides kv_mode.
     effective_kv_mode = resolved_kv_mode
     if (
-        (is_qsa or meta.get("kv_quant_runtime_enabled") is False)
+        (is_qsa or is_nemochonk or meta.get("kv_quant_runtime_enabled") is False)
         and not meta.get("kv_mode_explicit", False)
         and meta.get("kv_quant_runtime_enabled") is not True
     ):

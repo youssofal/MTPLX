@@ -104,7 +104,7 @@ def _strip_cpp_comments(source: str) -> str:
 
 def test_v3_static_hardware_and_cleanroom_invariants() -> None:
     all_files = sorted(V3_KERNEL_DIR.glob("*.h")) + sorted(V3_KERNEL_DIR.glob("*.metal"))
-    assert len(all_files) == 7
+    assert len(all_files) == 11
 
     for path in all_files:
         raw = path.read_text(encoding="utf-8")

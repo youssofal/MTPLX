@@ -828,11 +828,11 @@ def resolve_hf_cache_block_drafter_snapshot(
 
 
 def _block_drafter_family_for_model_dir(model_dir: Path) -> str | None:
-    """Return ``qwen4_moe`` or ``qwen3_8`` ONLY when ``model_dir`` clearly identifies that family."""
+    """Return ``qwen4_moe``, ``qwen3_8``, or ``nemochonk`` ONLY when ``model_dir`` clearly identifies that family."""
     from ..model_updates import _detect_optional_drafter_family
 
     family = _detect_optional_drafter_family(model_dir)
-    if family in {"qwen4_moe", "qwen3_8"}:
+    if family in {"qwen4_moe", "qwen3_8", "nemochonk"}:
         return family
     return None
 
@@ -4334,7 +4334,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
 
         if not self._compiled_enabled:
             return
-        if self.is_nemochonk:
+        if getattr(self, "is_nemochonk", False):
             ctx = max(0, int(self.length))
             promoted_reserve = max(self.block_size * 4, int(reserve_tokens))
             if ctx + self.block_size * 4 <= _QSA_CAPACITY_BUCKET:

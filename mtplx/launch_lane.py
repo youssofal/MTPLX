@@ -50,7 +50,7 @@ CLIENTS: tuple[str, ...] = (
 # generation_config's temperature 1.0 over the whole distribution): a client
 # table never overrides it.
 SAMPLER_OWNING_FAMILIES = frozenset(
-    {"qwen3_8", "qwen4", "qwen4_moe", "qwen4_exp", "inkling2"}
+    {"qwen3_8", "qwen4", "qwen4_moe", "qwen4_exp", "inkling2", "nemochonk"}
 )
 SEATS_GIB: tuple[int, ...] = (16, 24, 36, 48, 64, 96, 128)
 # The families the parity matrix covers: the app, `mtplx start` and bare

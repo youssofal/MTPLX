@@ -1799,7 +1799,7 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
     mtplx_config = getattr(args, "mtplx_config", None)
     config_pinned = {
         key
-        for key in ("temperature", "top_p", "top_k")
+        for key in ("temperature", "top_p", "top_k", "min_p")
         if isinstance(mtplx_config, dict)
         and mtplx_config.get(key) is not None
         and getattr(args, key, None) is not None
@@ -1846,6 +1846,15 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
     ):
         args.top_k = sampler["top_k"]
         injected.add("top-k")
+    if (
+        "min-p" not in cli_flags
+        and "default-min-p" not in cli_flags
+        and "min_p" not in config_pinned
+        and getattr(args, "min_p", None) is None
+        and sampler.get("min_p") is not None
+    ):
+        args.min_p = float(sampler["min_p"])
+        injected.add("min-p")
     if (
         "depth" not in cli_flags
         and draft_semantics.request_field == "depth"
@@ -13684,6 +13693,8 @@ def _cmd_serve_public_impl(args: Any) -> int:
         cmd.extend(["--top-p", str(args.top_p)])
     if getattr(args, "top_k", None) is not None:
         cmd.extend(["--top-k", str(args.top_k)])
+    if getattr(args, "min_p", None) is not None:
+        cmd.extend(["--min-p", str(args.min_p)])
     if getattr(args, "default_presence_penalty", None):
         cmd.extend(["--default-presence-penalty", str(args.default_presence_penalty)])
     if getattr(args, "default_frequency_penalty", None):
@@ -16563,6 +16574,7 @@ def _server_sampler_command_suffix(args: Any, *, include_draft: bool) -> str:
         ("temperature", "--default-temperature"),
         ("top_p", "--default-top-p"),
         ("top_k", "--top-k"),
+        ("min_p", "--min-p"),
     ):
         value = getattr(args, attr, None)
         if value is not None:
@@ -17937,6 +17949,7 @@ def _with_server_policy_args(
         ("retrieval_trust_remote_code", False),
         ("api_key_file", None),
         ("api_key_source", "none"),
+        ("min_p", None),
         ("default_presence_penalty", 0.0),
         ("default_frequency_penalty", 0.0),
         ("paged_kv_quantization", "off"),

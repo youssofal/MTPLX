@@ -122,7 +122,11 @@ from mtplx.chat_encode_cache import (
     ChatEncodeCache,
     ChatSegmentEncodeMemo,
 )
-from mtplx.chat_encoding import encode_chat_messages, is_gemma4_tokenizer
+from mtplx.chat_encoding import (
+    encode_chat_messages,
+    is_gemma4_tokenizer,
+    tekken_v15_tokenizer,
+)
 from mtplx.token_prefix import common_prefix_len
 from mtplx.server.stream_recovery import (
     _ATTEMPT_PROMPT_IDS_KEY,
@@ -168,7 +172,11 @@ from mtplx.reasoning_effort import (
     normalize_reasoning_effort as _normalize_reasoning_effort,
 )
 from mtplx.retrieval import RetrievalError, RetrievalTrustError
-from mtplx.sampling import NonFiniteLogitsError, SamplerConfig
+from mtplx.sampling import (
+    NonFiniteLogitsError,
+    SamplerConfig,
+    client_controls as _sampler_client_controls,
+)
 from mtplx.server.request_policy import (
     BackgroundBusyBypass,
     resolve_request_policy,
@@ -229,6 +237,7 @@ def _normalize_server_fan_mode(value: Any, *, default: str = FAN_MODE_DEFAULT) -
         return FAN_MODE_OVERDRIVE
     return normalize_fan_mode(value, default=default)
 from mtplx.reasoning_codecs import (
+    MISTRAL_REASONING_PARSERS,
     QWEN_STYLE_REASONING_BLOCK_RE,
     QWEN_STYLE_REASONING_CLOSE_RE,
     QWEN_STYLE_REASONING_CONTROL_RE,
@@ -241,6 +250,12 @@ from mtplx.reasoning_codecs import (
     strip_qwen_style_reasoning_control_markup,
     strip_qwen_style_reasoning_from_content,
     stream_splitter_for_parser,
+)
+from mtplx.tool_calling import (
+    MISTRAL_ARGS,
+    MISTRAL_CALL_ID,
+    MISTRAL_TOOL_CALLS,
+    parse_mistral_tool_calls,
 )
 from mtplx.server.dashboard_state import DashboardState, InFlightHandle
 from mtplx.server.flight_recorder import FlightRecorder, resolve_flight_recorder
@@ -3251,18 +3266,29 @@ def _model_family_for_state(state: "ServerState") -> str:
         return "unknown"
 
 
-def _is_default_lossless_block_drafter_state(state: Any, runtime: Any) -> bool:
-    """True when ``state``/``runtime`` is the allowlisted Qwen4-35B-A3B MoE family."""
-    if _model_family_for_state(state) == "qwen4_moe":
-        return True
+def _default_lossless_block_drafter_family_name(state: Any, runtime: Any) -> str | None:
+    """Return the allowlisted lossless DFlash2 family name for ``state``/``runtime``, else None."""
+    fam = _model_family_for_state(state)
+    if fam in {"qwen4_moe", "nemochonk"}:
+        return fam
     if runtime is None:
-        return False
+        return None
     try:
-        from mtplx.generation import _default_lossless_block_drafter_family
+        from mtplx.generation import _default_lossless_block_drafter_family_name as _rt_family
 
-        return bool(_default_lossless_block_drafter_family(runtime))
+        return _rt_family(runtime)
     except Exception:
-        return False
+        try:
+            from mtplx.generation import _default_lossless_block_drafter_family
+
+            return "qwen4_moe" if _default_lossless_block_drafter_family(runtime) else None
+        except Exception:
+            return None
+
+
+def _is_default_lossless_block_drafter_state(state: Any, runtime: Any) -> bool:
+    """True when ``state``/``runtime`` is an allowlisted lossless DFlash2 MoE family."""
+    return _default_lossless_block_drafter_family_name(state, runtime) is not None
 
 
 def _reasoning_codec_for_state(state: "ServerState") -> "ReasoningCodec":
@@ -5770,14 +5796,15 @@ class ServerState:
             if _spec_flag == "block-drafter":
                 _want_eager_bd = True
             elif _spec_flag == "auto":
+                _bd_family = _default_lossless_block_drafter_family_name(self, self.runtime)
                 if self.compute_mode.wire_name != "lossless":
                     _want_eager_bd = True
-                elif _is_default_lossless_block_drafter_state(self, self.runtime):
+                elif _bd_family is not None:
                     try:
                         from mtplx.nax_detect import lossless_default_dflash2_eligible
 
                         _want_eager_bd = lossless_default_dflash2_eligible(
-                            "qwen4_moe",
+                            _bd_family,
                             memory_budget_bytes=self.memory_budget_bytes,
                         )
                     except Exception:
@@ -6055,12 +6082,17 @@ class ServerState:
         _plan_model_path = getattr(self.runtime, "model_path", None)
         _plan_model_config: dict[str, Any] | None = None
         if _plan_model_path is not None:
-            try:
-                _plan_model_config = json.loads(
-                    (Path(_plan_model_path) / "config.json").read_text()
-                )
-            except (OSError, ValueError):
-                _plan_model_config = None
+            for _cfg_name in ("config.json", "params.json"):
+                _cfg_file = Path(_plan_model_path) / _cfg_name
+                if not _cfg_file.is_file():
+                    continue
+                try:
+                    _loaded_cfg = json.loads(_cfg_file.read_text(encoding="utf-8"))
+                    if isinstance(_loaded_cfg, dict):
+                        _plan_model_config = _loaded_cfg
+                        break
+                except (OSError, ValueError):
+                    continue
         _plan_contract = (
             load_runtime_contract(_plan_model_path)[0]
             if _plan_model_path is not None
@@ -6169,6 +6201,15 @@ class ServerState:
                 loaded_weights_bytes=_plan_bd_loaded,
                 active=True,
             )
+        if getattr(self.runtime, "backend_id", None) == "nemochonk":
+            from mtplx.memory_plan import (
+                gdn_state_bytes_from_config as _plan_gdp_state_from_config,
+            )
+
+            _plan_inputs["fixed_cache_bytes"] = int(
+                _plan_gdp_state_from_config(_plan_model_config)
+            )
+            _plan_inputs["kv_quantization"] = "off"
         if getattr(self.runtime, "backend_id", None) == "inkling2_loop":
             # Its block drafter keeps one growing KV. Each sliding visit keeps its own ring.
             draft = self.runtime.draft_footprint
@@ -8154,12 +8195,18 @@ def _resolve_context_window(tokenizer: Any, model_path: str) -> int:
     if isinstance(tokenizer_max, int):
         candidates.append(tokenizer_max)
 
-    config_path = Path(model_path) / "config.json"
-    if config_path.exists():
-        try:
-            config = json.loads(config_path.read_text())
-        except Exception:
-            config = {}
+    config = {}
+    for cfg_name in ("config.json", "params.json"):
+        config_path = Path(model_path) / cfg_name
+        if config_path.exists():
+            try:
+                loaded = json.loads(config_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    config = loaded
+                    break
+            except Exception:
+                config = {}
+    if config:
         for section in (config, config.get("text_config", {})):
             if not isinstance(section, dict):
                 continue
@@ -8383,6 +8430,38 @@ def _gemma4_extract_and_flatten(
     return flattened, images
 
 
+def _pixtral_extract_images(
+    messages: Sequence[Any],
+) -> tuple[list[Any], list[bytes]]:
+    """Collect image payloads in prompt order without flattening Tekken v15 multimodal parts."""
+    ordered = list(messages)
+    images: list[bytes] = []
+    for msg in ordered:
+        content = (
+            msg.get("content")
+            if isinstance(msg, Mapping)
+            else getattr(msg, "content", None)
+        )
+        if not isinstance(content, (list, tuple)):
+            continue
+        for item in content:
+            if not isinstance(item, Mapping):
+                continue
+            item_type = str(item.get("type") or "").strip().lower()
+            if (
+                item_type in {"image", "image_url", "input_image"}
+                or "image_url" in item
+                or "image" in item
+            ):
+                raw_url = item.get("image_url") if "image_url" in item else item.get("image")
+                url = raw_url.get("url") if isinstance(raw_url, Mapping) else raw_url
+                if isinstance(url, (bytes, bytearray)):
+                    images.append(bytes(url))
+                elif isinstance(url, str) and url:
+                    images.append(_image_bytes_from_url(url))
+    return ordered, images
+
+
 def _prepare_chat_image_parts(state, messages):
     backend_id = getattr(getattr(state, "runtime", None), "backend_id", None)
     if backend_id == "inkling2_loop":
@@ -8393,6 +8472,12 @@ def _prepare_chat_image_parts(state, messages):
     if _is_qwen4_state(state):
         return _qwen4_extract_images_ordered(messages)
     spec = _server_vision_spec(state)
+    if (
+        backend_id == "nemochonk"
+        or getattr(spec, "model_type", "") == "pixtral"
+        or tekken_v15_tokenizer(getattr(getattr(state, "runtime", None), "tokenizer", None)) is not None
+    ):
+        return _pixtral_extract_images(messages)
     if backend_id == "gemma4_assistant" or getattr(spec, "model_type", "") == "gemma4":
         return _gemma4_extract_and_flatten(state, messages)
     return _vision_extract_and_flatten(messages)
@@ -8459,6 +8544,49 @@ def _vision_extract_and_flatten(
     return flattened, images
 
 
+def _expand_pixtral_image_placeholders(
+    prompt_ids: Sequence[int],
+    *,
+    image_pad_id: int,
+    image_end_id: int | None,
+    placeholder_sequences: Sequence[Sequence[int]],
+) -> list[int]:
+    """Expand each Pixtral image slot into its full ``[IMG, ..., IMG_BREAK, ..., IMG_END]`` sequence."""
+    ids = [int(tok) for tok in prompt_ids]
+    expanded: list[int] = []
+    image_index = 0
+    i = 0
+    n = len(ids)
+    while i < n:
+        tok = ids[i]
+        if tok == image_pad_id:
+            if image_index >= len(placeholder_sequences):
+                raise ValueError("prompt contains more image placeholders than images")
+            seq = [int(t) for t in placeholder_sequences[image_index]]
+            expanded.extend(seq)
+            image_index += 1
+            # Tekken v15 emits [IMG, IMG_END] before grid sizing; consume the
+            # trailing IMG_END when the Pixtral sequence already closes with it.
+            if (
+                image_end_id is not None
+                and seq
+                and seq[-1] == image_end_id
+                and i + 1 < n
+                and ids[i + 1] == image_end_id
+            ):
+                i += 2
+                continue
+        else:
+            expanded.append(tok)
+        i += 1
+    if image_index != len(placeholder_sequences):
+        raise ValueError(
+            "chat template dropped image placeholders: "
+            f"expected {len(placeholder_sequences)}, found {image_index}"
+        )
+    return expanded
+
+
 def _expand_image_pads(
     prompt_ids: list[int], *, image_pad_id: int, pad_counts: list[int]
 ) -> list[int]:
@@ -8519,6 +8647,7 @@ def _expanded_position(
 _VISION_EMBED_CACHE: (
     "OrderedDict[tuple[str, int], tuple[Any, int, tuple[int, int, int]]]"
 ) = OrderedDict()
+_PIXTRAL_PLACEHOLDER_CACHE: dict[tuple[str, int], tuple[int, ...]] = {}
 _VISION_EMBED_CACHE_MAX_ROWS = 32768
 # The cache is read on the request path and on the model-owner thread's
 # generation-final commit; mutations of the OrderedDict are serialized here.
@@ -8552,6 +8681,7 @@ def _vision_embed_cache_evict_locked(pinned: frozenset[tuple[str, int]]) -> None
         if key in pinned:
             continue
         evicted = _VISION_EMBED_CACHE.pop(key)
+        _PIXTRAL_PLACEHOLDER_CACHE.pop(key, None)
         cached_rows -= evicted[1]
 
 
@@ -8560,6 +8690,7 @@ def _clear_vision_embed_cache() -> int:
     with _VISION_EMBED_CACHE_LOCK:
         count = len(_VISION_EMBED_CACHE)
         _VISION_EMBED_CACHE.clear()
+        _PIXTRAL_PLACEHOLDER_CACHE.clear()
         return count
 
 
@@ -8637,14 +8768,24 @@ def _image_prompt_view(splice: Any) -> Callable[[Sequence[int]], list[int] | Non
 
     pad_id = int(splice.image_pad_token_id)
     pad_counts = [int(count) for count in splice.pad_counts]
+    placeholder_tokens = getattr(splice, "image_placeholder_tokens", None)
+    image_end_id = getattr(splice, "image_end_token_id", None)
 
     def keyed(text_ids: Sequence[int]) -> list[int] | None:
         try:
-            expanded = _expand_image_pads(
-                list(map(int, text_ids)),
-                image_pad_id=pad_id,
-                pad_counts=pad_counts,
-            )
+            if placeholder_tokens is not None:
+                expanded = _expand_pixtral_image_placeholders(
+                    list(map(int, text_ids)),
+                    image_pad_id=pad_id,
+                    image_end_id=image_end_id,
+                    placeholder_sequences=placeholder_tokens,
+                )
+            else:
+                expanded = _expand_image_pads(
+                    list(map(int, text_ids)),
+                    image_pad_id=pad_id,
+                    pad_counts=pad_counts,
+                )
         except ValueError:
             return None
         return vision_bank_key_ids(expanded, splice)
@@ -8900,12 +9041,14 @@ def _vision_rows_for_image(
     if getattr(runtime, "backend_id", None) == "inkling2_loop":
         image = decode_image(raw, preserve_alpha=True)
         return publish(*runtime.vision_tower.encode(image, preprocessor_config))
-    image = decode_image(raw)
+    pixtral = getattr(spec, "model_type", "") == "pixtral"
     gemma = getattr(spec, "model_type", "") == "gemma4"
-    if not gemma:
-        pixel_values, grids = preprocess_images([image], preprocessor_config)
-        pad_count = image_pad_token_count(grids[0], merge_size=int(preprocessor_config.get("merge_size", 2)))
-        grid = tuple(int(x) for x in grids[0])
+    if not pixtral:
+        image = decode_image(raw)
+        if not gemma:
+            pixel_values, grids = preprocess_images([image], preprocessor_config)
+            pad_count = image_pad_token_count(grids[0], merge_size=int(preprocessor_config.get("merge_size", 2)))
+            grid = tuple(int(x) for x in grids[0])
     # MLX builds the forward lazily. Keep one owner from first load through
     # eval and publication, including when different images both miss.
     queued = time.perf_counter()
@@ -8914,6 +9057,13 @@ def _vision_rows_for_image(
         if (hit := cached()) is not None:
             return hit
         tower = load_vision_tower(str(model_dir))
+        if pixtral:
+            rows, placeholder_tokens, grid_hw = tower.encode_image(raw)
+            gh, gw = int(grid_hw[0]), int(grid_hw[1])
+            placeholder_tuple = tuple(int(tok) for tok in placeholder_tokens)
+            with _VISION_EMBED_CACHE_LOCK:
+                _PIXTRAL_PLACEHOLDER_CACHE[cache_key] = placeholder_tuple
+            return publish(rows, int(rows.shape[0]), (1, gh, gw), wait_s=wait_s)
         if gemma:
             return publish(*tower.encode_image(image, preprocessor_config), wait_s=wait_s)
         rows, _deepstack = tower(pixel_values, grids)
@@ -8970,12 +9120,15 @@ def _materialize_vision_splice(
     if spec is None:
         raise ValueError("model has no vision tower")
     model_dir = _Path(str(getattr(spec, "model_dir", None) or state.args.model))
+    is_pixtral = getattr(spec, "model_type", "") == "pixtral"
     if getattr(spec, "model_type", "") == "inkling2_loop":
         preprocessor_config = _json.loads((model_dir / "processor_config.json").read_text())["image_processor"]
     elif getattr(spec, "model_type", "") == "gemma4":
         from mtplx.vision.gemma4_vision_tower import load_gemma4_image_processor_config
 
         preprocessor_config = load_gemma4_image_processor_config(model_dir)
+    elif is_pixtral:
+        preprocessor_config = {}
     else:
         preprocessor_config = _json.loads((model_dir / "preprocessor_config.json").read_text(encoding="utf-8"))
     digests: list[int] = [_image_content_digest(raw) for raw in images]
@@ -8998,11 +9151,53 @@ def _materialize_vision_splice(
         row_blocks.append(rows)
         pad_counts.append(pad_count)
         grids.append(grid)
-    expanded_ids = _expand_image_pads(
-        prompt_ids,
-        image_pad_id=int(spec.image_token_id),
-        pad_counts=pad_counts,
-    )
+    placeholder_sequences: tuple[tuple[int, ...], ...] | None = None
+    image_end_token_id: int | None = None
+    if is_pixtral:
+        from mtplx.vision.pixtral import (
+            PixtralVisionConfig,
+            pixtral_image_placeholder_tokens,
+        )
+
+        fallback_cfg = PixtralVisionConfig(
+            spatial_merge_size=int(spec.spatial_merge_size),
+            image_token_id=int(spec.image_token_id),
+            image_break_token_id=int(spec.vision_start_token_id),
+            image_end_token_id=int(spec.vision_end_token_id),
+        )
+        seq_list: list[tuple[int, ...]] = []
+        with _VISION_EMBED_CACHE_LOCK:
+            cached_seqs = [
+                _PIXTRAL_PLACEHOLDER_CACHE.get((str(model_dir), int(digest)))
+                for digest in digests
+            ]
+        for cached_seq, grid in zip(cached_seqs, grids):
+            if cached_seq is not None:
+                seq_list.append(cached_seq)
+            else:
+                seq_list.append(
+                    tuple(
+                        pixtral_image_placeholder_tokens(
+                            int(grid[1]),
+                            int(grid[2]),
+                            fallback_cfg,
+                        )
+                    )
+                )
+        placeholder_sequences = tuple(seq_list)
+        image_end_token_id = int(spec.vision_end_token_id)
+        expanded_ids = _expand_pixtral_image_placeholders(
+            prompt_ids,
+            image_pad_id=int(spec.image_token_id),
+            image_end_id=image_end_token_id,
+            placeholder_sequences=placeholder_sequences,
+        )
+    else:
+        expanded_ids = _expand_image_pads(
+            prompt_ids,
+            image_pad_id=int(spec.image_token_id),
+            pad_counts=pad_counts,
+        )
     import mlx.core as _mx
 
     embeddings = (
@@ -9024,6 +9219,8 @@ def _materialize_vision_splice(
         mrope_table=mrope_table,
         mrope_delta=mrope_delta,
         dense_mrope=dense_mrope,
+        image_placeholder_tokens=placeholder_sequences,
+        image_end_token_id=image_end_token_id,
     )
 
 
@@ -13792,6 +13989,8 @@ def _iter_generated_tool_call_envelopes(
 
 
 def _tool_like_marker_present(text: str, marker_pairs: list[tuple[str, str]]) -> bool:
+    if MISTRAL_TOOL_CALLS in text:
+        return True
     lowered = text.lower()
     if "<tool_call" in lowered or "</tool_call>" in lowered:
         return True
@@ -13859,6 +14058,57 @@ def _repair_unclosed_tool_call_payload(
     return payload
 
 
+def _normalize_mistral_parsed_tool_calls(
+    raw_calls: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Validate and schema-normalize Mistral 5 parsed tool calls to OpenAI format."""
+    calls: list[dict[str, Any]] = []
+    for index, raw_call in enumerate(raw_calls):
+        fn = raw_call.get("function") if isinstance(raw_call, Mapping) else None
+        if not isinstance(fn, Mapping):
+            raise _tool_protocol_error(f"mistral tool_call[{index}] has no function")
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            raise _tool_protocol_error(f"mistral tool_call[{index}] has empty name")
+        canonical_name = _canonical_tool_name_for_model_output(name, tools)
+        arguments_value = _json_object_value(
+            fn.get("arguments"),
+            context=f"tool_call[{index}]",
+        )
+        if canonical_name is None:
+            canonical_name = name
+        else:
+            arguments_value = _normalize_tool_arguments_for_schema(
+                tool_name=canonical_name,
+                arguments=arguments_value,
+                tools=tools,
+            )
+            _validate_tool_arguments_for_schema(
+                tool_name=canonical_name,
+                arguments=arguments_value,
+                tools=tools,
+                context=f"tool_call[{index}]",
+            )
+        call_id = str(raw_call.get("id") or "").strip() or f"call_{uuid.uuid4().hex[:24]}"
+        calls.append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": canonical_name,
+                    "arguments": json.dumps(
+                        arguments_value,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                },
+            }
+        )
+    return calls
+
+
 def _parse_generated_tool_calls(
     text: str,
     *,
@@ -13866,6 +14116,18 @@ def _parse_generated_tool_calls(
     tokenizer: Any | None = None,
 ) -> list[dict[str, Any]] | None:
     if not tools:
+        return None
+    if MISTRAL_TOOL_CALLS in text:
+        parsed_mistral = parse_mistral_tool_calls(text)
+        if parsed_mistral.status == "malformed":
+            raise _tool_protocol_error(
+                parsed_mistral.malformed_reason or "malformed Mistral tool_call block"
+            )
+        if parsed_mistral.status == "parsed" and parsed_mistral.tool_calls:
+            return _normalize_mistral_parsed_tool_calls(
+                parsed_mistral.tool_calls,
+                tools=tools,
+            )
         return None
     marker_pairs = _tool_marker_pairs_from_tokenizer(tokenizer)
     if not _tool_like_marker_present(text, marker_pairs):
@@ -14315,6 +14577,143 @@ class _PythonicToolCallStreamParser(_SuffixedNativeToolCallStreamParser):
             return None
         end += len(PYTHONIC_TOOL_CALL_END)
         return stripped[:end], stripped[end:]
+
+
+class _MistralToolCallStreamParser(_ToolCallStreamParser):
+    """Buffer and translate Mistral 5 Tekken v15 ``[TOOL_CALLS]name[ARGS]{...}`` calls."""
+
+    dialect = "mistral_v15"
+    _JSON_DECODER = json.JSONDecoder()
+
+    def __init__(
+        self,
+        *,
+        tools: list[dict[str, Any]],
+        tokenizer: Any | None,
+        argument_chunk_chars: int,
+        first_index: int = 0,
+    ) -> None:
+        self._tools = tools
+        self._tokenizer = tokenizer
+        self._argument_chunk_chars = max(1, int(argument_chunk_chars))
+        self._first_index = max(0, int(first_index))
+        self._raw = ""
+        self._done = False
+        self._tool_calls: list[dict[str, Any]] | None = None
+        self._fallback_reason: str | None = None
+        self._remaining_text = ""
+
+    @property
+    def tool_calls(self) -> list[dict[str, Any]] | None:
+        return self._tool_calls
+
+    @property
+    def fallback_reason(self) -> str | None:
+        return self._fallback_reason
+
+    @property
+    def raw_text(self) -> str:
+        return self._raw
+
+    @property
+    def started(self) -> bool:
+        return self._raw.lstrip().startswith(MISTRAL_TOOL_CALLS)
+
+    @property
+    def remaining_text(self) -> str:
+        return self._remaining_text
+
+    def _complete_first_call_span(self, *, final: bool) -> tuple[str, str] | None:
+        stripped = self._raw.lstrip()
+        if not stripped.startswith(MISTRAL_TOOL_CALLS):
+            if final:
+                self._fallback_reason = "invalid Mistral tool call opener"
+            return None
+        if final:
+            return stripped, ""
+        # Emit an earlier call mid-stream only once a subsequent [TOOL_CALLS]
+        # begins strictly AFTER a valid JSON payload closes (so literal
+        # [TOOL_CALLS] inside JSON arguments or trailing [CALL_ID] never split).
+        n = len(stripped)
+        pos = len(MISTRAL_TOOL_CALLS)
+        while pos < n and stripped[pos] in " \t\r\n":
+            pos += 1
+        if pos >= n:
+            return None
+        if stripped[pos] == "[":
+            try:
+                _arr, end = self._JSON_DECODER.raw_decode(stripped, pos)
+            except ValueError:
+                return None
+        else:
+            args_idx = stripped.find(MISTRAL_ARGS, pos)
+            if args_idx < 0:
+                return None
+            jpos = args_idx + len(MISTRAL_ARGS)
+            while jpos < n and stripped[jpos] in " \t\r\n":
+                jpos += 1
+            if jpos >= n:
+                return None
+            try:
+                _obj, end = self._JSON_DECODER.raw_decode(stripped, jpos)
+            except ValueError:
+                return None
+            while end < n and stripped[end] in " \t\r\n":
+                end += 1
+            if stripped.startswith(MISTRAL_CALL_ID, end):
+                next_tc = stripped.find(MISTRAL_TOOL_CALLS, end + len(MISTRAL_CALL_ID))
+                if next_tc < 0:
+                    return None
+                return stripped[:next_tc], stripped[next_tc:]
+        while end < n and stripped[end] in " \t\r\n":
+            end += 1
+        if stripped.startswith(MISTRAL_TOOL_CALLS, end):
+            return stripped[:end], stripped[end:]
+        return None
+
+    def _finish_complete(self, complete: str, remaining: str) -> list[dict[str, Any]]:
+        parsed = parse_mistral_tool_calls(complete)
+        if parsed.status != "parsed" or not parsed.tool_calls:
+            self._fallback_reason = (
+                parsed.malformed_reason or "unrecognized Mistral tool call"
+            )
+            return []
+        try:
+            normalized_calls = _normalize_mistral_parsed_tool_calls(
+                parsed.tool_calls,
+                tools=self._tools,
+            )
+        except HTTPException as exc:
+            self._fallback_reason = _tool_protocol_reason(exc)
+            return []
+        self._tool_calls = normalized_calls
+        self._remaining_text = remaining
+        self._done = True
+        return list(
+            _stream_tool_call_deltas(
+                normalized_calls,
+                argument_chunk_chars=self._argument_chunk_chars,
+                first_index=self._first_index,
+            )
+        )
+
+    def feed(self, text: str) -> list[dict[str, Any]]:
+        if self._done or self._fallback_reason:
+            self._raw += text
+            return []
+        self._raw += text
+        span = self._complete_first_call_span(final=False)
+        if span is None:
+            return []
+        return self._finish_complete(*span)
+
+    def finish(self) -> list[dict[str, Any]]:
+        if self._done or self._fallback_reason:
+            return []
+        span = self._complete_first_call_span(final=True)
+        if span is None:
+            return []
+        return self._finish_complete(*span)
 
 
 class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
@@ -14979,6 +15378,9 @@ class _ToolAwareContentStreamTranslator:
         idx = lowered.find(self._START_MARKER)
         if idx >= 0:
             candidates.append(idx)
+        mistral_idx = text.find(MISTRAL_TOOL_CALLS)
+        if mistral_idx >= 0:
+            candidates.append(mistral_idx)
         ns_match = _NAMESPACED_TOOL_CALL_START_RE.search(text)
         if ns_match:
             candidates.append(ns_match.start())
@@ -15033,6 +15435,8 @@ class _ToolAwareContentStreamTranslator:
         lowered = text.lower()
         if self._START_MARKER.startswith(lowered):
             return True
+        if MISTRAL_TOOL_CALLS.startswith(text):
+            return True
         if any(prefix.lower().startswith(lowered) for prefix in _BRACKET_TOOL_PREFIXES):
             return True
         if self._could_be_partial_namespaced_open(text):
@@ -15073,6 +15477,7 @@ class _ToolAwareContentStreamTranslator:
         marker spanning multiple stream chunks, so the marker can complete
         on a later chunk instead of being emitted as content prematurely."""
         keep = self._partial_prefix_len(text, self._START_MARKER)
+        keep = max(keep, self._partial_prefix_len(text, MISTRAL_TOOL_CALLS))
         for start_marker, _end_marker in self._marker_pairs:
             keep = max(keep, self._partial_prefix_len(text, start_marker))
         for prefix in _BRACKET_TOOL_PREFIXES:
@@ -15145,6 +15550,13 @@ class _ToolAwareContentStreamTranslator:
         self._non_xml_close_scan_from = 0
         stripped = pending.lstrip()
         lowered = stripped.lower()
+        if stripped.startswith(MISTRAL_TOOL_CALLS):
+            return _MistralToolCallStreamParser(
+                tools=self._tools,
+                tokenizer=self._tokenizer,
+                argument_chunk_chars=self._argument_chunk_chars,
+                first_index=len(self.tool_calls or []),
+            )
         if stripped.startswith(PYTHONIC_TOOL_CALL_START):
             return _PythonicToolCallStreamParser(
                 tools=self._tools,
@@ -15215,8 +15627,11 @@ class _ToolAwareContentStreamTranslator:
                 self._mode = "done"
                 return deltas
             if not final and not (
-                isinstance(self._tool_parser, _QwenXMLToolCallStreamParser)
-                and self._tool_parser.started
+                isinstance(self._tool_parser, _MistralToolCallStreamParser)
+                or (
+                    isinstance(self._tool_parser, _QwenXMLToolCallStreamParser)
+                    and self._tool_parser.started
+                )
             ):
                 raw_text = self._tool_parser.raw_text
                 close_match = self._CLOSE_MARKER_SEARCH_RE.search(
@@ -20391,6 +20806,38 @@ def _encode_messages_uncached(
                 pass
         return list(encoded_q4.token_ids)
 
+    tekken = tekken_v15_tokenizer(tokenizer)
+    if tekken is not None:
+        tekken_messages: list[dict[str, Any]] = []
+        for message in messages:
+            tk_item = _qwen4_message_to_encoder_dict(
+                message,
+                strip_assistant_reasoning_history=strip_assistant_reasoning_history,
+                allow_committed_reasoning=allow_committed_reasoning,
+            )
+            if tk_item is not None:
+                tekken_messages.append(tk_item)
+        if not tekken_messages:
+            tekken_messages = [{"role": "user", "content": ""}]
+        effective_tekken_tools = (
+            tools
+            if tools
+            and _normalize_tool_prompt_mode(tool_prompt_mode)
+            in {_TOOL_PROMPT_MODE_NATIVE, _TOOL_PROMPT_MODE_HYBRID}
+            else None
+        )
+        if template_observability is not None:
+            template_observability["backend_chat_encoding"] = "tekken_v15"
+        return encode_chat_messages(
+            tokenizer,
+            tekken_messages,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            add_generation_prompt=add_generation_prompt,
+            preserve_thinking=not strip_assistant_reasoning_history,
+            tools=effective_tekken_tools,
+        )
+
     # Scoped mode keeps reasoning_content on the normalized messages and
     # passes preserve_thinking=False so the template's own rolling checkpoint
     # governs: think blocks survive inside the active agent round (after the
@@ -24978,10 +25425,19 @@ def _coerce_setting(name: str, value: Any) -> Any:
         return bool(value)
     if name == "reasoning_parser":
         text = str(value)
-        if text not in {"qwen3", "qwen4", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"}:
+        if text not in {
+            "qwen3",
+            "qwen4",
+            "step3p5",
+            "gemma4",
+            "poolside_v1",
+            "lfm2",
+            "mistral_think",
+            "none",
+        }:
             raise ValueError(
                 "reasoning_parser must be 'qwen3', 'qwen4', 'step3p5', 'gemma4', "
-                "'poolside_v1', 'lfm2', or 'none'"
+                "'poolside_v1', 'lfm2', 'mistral_think', or 'none'"
             )
         return text
     if name == "managed_client_controls":
@@ -33716,6 +34172,7 @@ def _build_smode_runtime_payload(
         bd_unavailable_reason = str(dflash2_status["reason"])
         if dflash2_status.get("install_command"):
             bd_install_command = str(dflash2_status["install_command"])
+    _bd_family_for_status = _default_lossless_block_drafter_family_name(state, runtime)
     if (
         not bd_loaded
         and spec_flag == "auto"
@@ -33724,7 +34181,7 @@ def _build_smode_runtime_payload(
         and mtp_enabled
         and gen_mode != "ar"
         and not dflash2_declined_load
-        and _is_default_lossless_block_drafter_state(state, runtime)
+        and _bd_family_for_status is not None
     ):
         try:
             from mtplx.block_draft.serve_loop import (
@@ -33736,7 +34193,7 @@ def _build_smode_runtime_payload(
             if (
                 not is_block_drafter_disabled_by_env()
                 and lossless_default_dflash2_eligible(
-                    "qwen4_moe",
+                    _bd_family_for_status,
                     memory_budget_bytes=getattr(state, "memory_budget_bytes", None),
                 )
             ):
@@ -45361,6 +45818,11 @@ def _generation_params(
         if frequency_penalty is None
         else float(frequency_penalty)
     )
+    resolved_controls = dict(client_controls or {})
+    if "min_p" not in resolved_controls:
+        server_min_p = getattr(state.args, "min_p", None)
+        if server_min_p is not None and float(server_min_p) > 0.0:
+            resolved_controls["min_p"] = float(server_min_p)
     sampler = SamplerConfig(
         temperature=sampler_temperature,
         top_p=sampler_top_p,
@@ -45368,7 +45830,7 @@ def _generation_params(
         presence_penalty=sampler_presence_penalty,
         frequency_penalty=sampler_frequency_penalty,
         # logit_bias / min_p / repetition_penalty, validated by the request policy.
-        **dict(client_controls or {}),
+        **resolved_controls,
     )
     return (
         decode_lease_tokens,
@@ -48810,7 +49272,9 @@ def _run_generation_dispatched(
         request_observability_for_lane["ar_batch_bypass_reason"] = (
             "constrained_decoding"
         )
-    elif kwargs.get("client_controls"):
+    elif kwargs.get("client_controls") and _sampler_client_controls(
+        SamplerConfig(**dict(kwargs.get("client_controls") or {}))
+    ):
         # logit_bias / min_p / repetition_penalty are applied by the serial
         # lanes' draws; the batched AR pump's per-job samplers do not apply them.
         use_ar_batch = False
@@ -50777,7 +51241,8 @@ def _prewarm_qwen4_draft_for_state(
         or getattr(state, "block_drafter_active", False)
     ):
         return {"ran": False, "reason": "block_drafter_active"}
-    if spec_flag == "auto" and _is_default_lossless_block_drafter_state(state, runtime):
+    _warmup_bd_family = _default_lossless_block_drafter_family_name(state, runtime)
+    if spec_flag == "auto" and _warmup_bd_family is not None:
         try:
             from mtplx.block_draft.serve_loop import (
                 is_block_drafter_disabled_by_env,
@@ -50788,7 +51253,7 @@ def _prewarm_qwen4_draft_for_state(
             if (
                 not is_block_drafter_disabled_by_env()
                 and lossless_default_dflash2_eligible(
-                    "qwen4_moe",
+                    _warmup_bd_family,
                     memory_budget_bytes=getattr(state, "memory_budget_bytes", None),
                 )
                 and resolve_block_drafter_path(getattr(runtime, "model_path", None)) is not None
@@ -51676,11 +52141,13 @@ def _tool_extraction_text_parts(
     prefilled_open: bool = False,
 ) -> tuple[str, str]:
     parser = _reasoning_parser_for_state(state)
-    if parser == "gemma4":
+    if parser == "gemma4" or parser in MISTRAL_REASONING_PARSERS:
         return _split_backend_reasoning_for_state(
             state,
             text,
             thinking_enabled=thinking_enabled,
+            prefilled_open=prefilled_open,
+            allow_tool_implicit_close=True,
         )
     if parser == "qwen4" or _is_qwen4_state(state):
         if not thinking_enabled:
@@ -53005,7 +53472,7 @@ def _stream_splitter_for_state(
     tool_names: Iterable[str] | None = None,
 ) -> Any:
     parser = _reasoning_parser_for_state(state)
-    if parser == "gemma4":
+    if parser == "gemma4" or parser in MISTRAL_REASONING_PARSERS:
         return stream_splitter_for_parser(parser, thinking_enabled=thinking_enabled)
     return _ThinkingContentStreamSplitter(
         thinking_enabled=thinking_enabled,
@@ -53038,6 +53505,8 @@ def _generated_text_attempts_tool_call(
     attempt at a call, well formed or not, and belongs to the tool-parse
     fallbacks.
     """
+    if MISTRAL_TOOL_CALLS in text:
+        return True
     probe = _ThinkingContentStreamSplitter(
         thinking_enabled=thinking_enabled,
         recover_unclosed_reasoning_as_content=False,
@@ -53071,6 +53540,8 @@ def _unclosed_reasoning_recovery_allowed(
         return False
     if not tools_active:
         return True
+    if MISTRAL_TOOL_CALLS in generated_text:
+        return False
     lowered = generated_text.lower()
     return not any(
         marker in lowered
@@ -53339,11 +53810,13 @@ def _nonstream_chat_message_parts(
     # inside hidden reasoning and only emit the closing tag. If a thinking tag
     # is present anywhere in the final text, route it like the streaming path:
     # reasoning_content is reasoning, message.content is the visible answer.
-    if parser_enabled and parser == "gemma4":
+    if parser_enabled and (parser == "gemma4" or parser in MISTRAL_REASONING_PARSERS):
         reasoning_text, display_text = _split_backend_reasoning_for_state(
             state,
             raw_text,
             thinking_enabled=thinking_enabled,
+            prefilled_open=starts_in_think if parser in MISTRAL_REASONING_PARSERS else False,
+            allow_tool_implicit_close=allow_tool_implicit_close,
         )
         stats = generated.setdefault("stats", {})
         stats["reasoning_tokens"] = _count_text_tokens(
@@ -64094,6 +64567,37 @@ def create_app(state: ServerState) -> FastAPI:
             for raw in images:
                 _, pool, h, w = gemma4_patch_layout(decode_image(raw), processor, vision)
                 pad_counts.append((h // pool) * (w // pool))
+        elif model_type == "pixtral" or backend_id == "nemochonk":
+            from mtplx.vision.pixtral import (
+                PixtralVisionConfig,
+                compute_pixtral_image_grid,
+                pixtral_image_placeholder_tokens,
+            )
+
+            cfg_data: dict[str, Any] = {}
+            for cfg_name in ("config.json", "params.json"):
+                cfg_path = model_dir / cfg_name
+                if cfg_path.is_file():
+                    cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    break
+            p_cfg = PixtralVisionConfig.from_model_config(cfg_data)
+            placeholder_sequences: list[list[int]] = []
+            for raw in images:
+                image = decode_image(raw, preserve_alpha=True)
+                _, _, gh, gw = compute_pixtral_image_grid(
+                    image.height,
+                    image.width,
+                    p_cfg,
+                )
+                placeholder_sequences.append(
+                    pixtral_image_placeholder_tokens(gh, gw, p_cfg)
+                )
+            return _expand_pixtral_image_placeholders(
+                prompt_ids,
+                image_pad_id=int(spec.image_token_id),
+                image_end_id=int(spec.vision_end_token_id),
+                placeholder_sequences=placeholder_sequences,
+            )
         else:
             preprocessor_config = json.loads(
                 (model_dir / "preprocessor_config.json").read_text(encoding="utf-8")
@@ -65337,7 +65841,10 @@ def _model_declared_sampler_defaults(
         from mtplx.hf_loader import resolve_model_path
 
         path = resolve_model_path(ref)
-        config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+        cfg_file = path / "config.json"
+        if not cfg_file.is_file():
+            cfg_file = path / "params.json"
+        config = json.loads(cfg_file.read_text(encoding="utf-8"))
         mt = str(config.get("model_type", "")).lower()
         if mt == "hy_v3":
             gen = json.loads(
@@ -65355,7 +65862,9 @@ def _model_declared_sampler_defaults(
             return out or None
         from mtplx.backends import signature as _signature
 
-        if _signature.is_qwen4(config):
+        if _signature.is_nemochonk(config):
+            inspection = {"model_type": "nemochonk"}
+        elif _signature.is_qwen4(config):
             from mtplx.backends import qwen4_defaults as _q4d
 
             inspection = {"model_type": _q4d.qwen4_variant(config) or "qwen4_exp"}
@@ -65394,15 +65903,37 @@ def _model_declared_sampler_defaults(
     return sampler_defaults_for_model(ref, inspection, descriptor).to_dict()
 
 
+def _model_ref_is_nemochonk(model_ref: str | None) -> bool:
+    if not model_ref:
+        return False
+    from mtplx.backends import signature as _signature
+
+    candidate = Path(str(model_ref)).expanduser()
+    if candidate.is_dir():
+        for name in ("config.json", "params.json"):
+            cfg_path = candidate / name
+            if not cfg_path.is_file():
+                continue
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and _signature.is_nemochonk(data):
+                return True
+    lowered = str(model_ref).strip().lower()
+    return any(tok in lowered for tok in ("nemochonk", "mistral-5-nano", "mistral_5_nano", "mistral5-nano"))
+
+
 def _apply_backend_server_defaults(
     args: argparse.Namespace,
     *,
     explicit_flags: set[str],
 ) -> None:
-    if not _server_flag_present(
-        explicit_flags, "backend-id"
-    ) and _model_ref_is_gemma4_pair(getattr(args, "model", None)):
-        args.backend_id = GEMMA4_BACKEND
+    if not _server_flag_present(explicit_flags, "backend-id"):
+        if _model_ref_is_gemma4_pair(getattr(args, "model", None)):
+            args.backend_id = GEMMA4_BACKEND
+        elif _model_ref_is_nemochonk(getattr(args, "model", None)):
+            args.backend_id = "nemochonk"
 
     sync_backend_arg_aliases(args)
     backend = descriptor_for_backend_id(getattr(args, "backend_id", None))
@@ -65419,6 +65950,12 @@ def _apply_backend_server_defaults(
             args.top_p = applied["top_p"] = declared["top_p"]
         if "top_k" in declared and not _server_flag_present(explicit_flags, "top-k"):
             args.top_k = applied["top_k"] = declared["top_k"]
+        if (
+            "min_p" in declared
+            and declared["min_p"] is not None
+            and not _server_flag_present(explicit_flags, "min-p", "default-min-p")
+        ):
+            args.min_p = applied["min_p"] = float(declared["min_p"])
         # `mtplx serve` passes the whole trio as flags, so its daemons log
         # nothing here; a line means this module chose the value itself.
         if applied:
@@ -66109,6 +66646,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument(
+        "--min-p",
+        "--default-min-p",
+        dest="min_p",
+        type=float,
+        default=None,
+        help="Server-default min_p probability cutoff (default: model family policy).",
+    )
+    parser.add_argument(
         "--default-presence-penalty",
         dest="default_presence_penalty",
         type=float,
@@ -66231,7 +66776,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--reasoning-parser",
-        choices=["qwen3", "qwen4", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"],
+        choices=["qwen3", "qwen4", "step3p5", "gemma4", "poolside_v1", "lfm2", "mistral_think", "none"],
         default="qwen3",
         help="Parser for streamed reasoning tags. Use 'none' to stream all text as content.",
     )

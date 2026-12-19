@@ -3753,6 +3753,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_advanced_argument(
         start_sampling_group,
+        "--default-min-p",
+        "--min-p",
+        dest="min_p",
+        type=float,
+        default=None,
+        advanced_help="Default min-p probability cutoff (default: model family policy).",
+    )
+    _add_advanced_argument(
+        start_sampling_group,
         "--default-presence-penalty",
         dest="default_presence_penalty",
         type=float,
@@ -3814,7 +3823,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_advanced_argument(
         start_sampling_group,
         "--reasoning-parser",
-        choices=["qwen3", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"],
+        choices=["qwen3", "qwen4", "step3p5", "gemma4", "poolside_v1", "lfm2", "mistral_think", "none"],
         default="qwen3",
         advanced_help="Parser for streamed reasoning tags (default: qwen3).",
     )
@@ -4265,6 +4274,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--default-top-k", "--top-k", dest="top_k", type=int, default=20
     )
     quickstart_server_p.add_argument(
+        "--default-min-p", "--min-p", dest="min_p", type=float, default=None
+    )
+    quickstart_server_p.add_argument(
         "--default-presence-penalty",
         dest="default_presence_penalty",
         type=float,
@@ -4283,7 +4295,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_reasoning_effort_arg(quickstart_server_p)
     quickstart_server_p.add_argument(
         "--reasoning-parser",
-        choices=["qwen3", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"],
+        choices=["qwen3", "qwen4", "step3p5", "gemma4", "poolside_v1", "lfm2", "mistral_think", "none"],
         default="qwen3",
     )
     _add_preserve_thinking_arg(quickstart_server_p)
@@ -5906,6 +5918,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_advanced_argument(
         serve_sampling_group,
+        "--default-min-p",
+        "--min-p",
+        dest="min_p",
+        type=float,
+        default=None,
+        advanced_help="Default min-p probability cutoff (default: model family policy).",
+    )
+    _add_advanced_argument(
+        serve_sampling_group,
         "--default-presence-penalty",
         dest="default_presence_penalty",
         type=float,
@@ -5943,7 +5964,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_advanced_argument(
         serve_sampling_group,
         "--reasoning-parser",
-        choices=["qwen3", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"],
+        choices=["qwen3", "qwen4", "step3p5", "gemma4", "poolside_v1", "lfm2", "mistral_think", "none"],
         default="qwen3",
         advanced_help="Parser for streamed reasoning tags (default: qwen3).",
     )

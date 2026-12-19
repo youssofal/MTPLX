@@ -132,6 +132,10 @@ LOSSLESS_DFLASH2_MIN_RAM_BY_FAMILY: dict[str, int] = {
     "inkling2_loop": 32 * 1024**3,
     "inkling2": 32 * 1024**3,
     "inkling": 32 * 1024**3,
+    "nemochonk": 48 * 1024**3,
+    "nemochonk_text": 48 * 1024**3,
+    "nemochonk_mtp": 48 * 1024**3,
+    "mistral_large5": 48 * 1024**3,
 }
 LOSSLESS_DFLASH2_FAMILIES = frozenset(LOSSLESS_DFLASH2_MIN_RAM_BY_FAMILY)
 

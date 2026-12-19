@@ -792,10 +792,14 @@ def _is_qwen_moe_mtp_layout(config: dict[str, Any], normalized_keys: set[str]) -
 
 
 def load_config(model_dir: Path | str) -> dict[str, Any]:
-    path = Path(model_dir) / "config.json"
-    if not path.exists():
-        raise FileNotFoundError(f"Missing config.json in {model_dir}")
-    return json.loads(path.read_text())
+    root = Path(model_dir)
+    path = root / "config.json"
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    params_path = root / "params.json"
+    if params_path.exists():
+        return json.loads(params_path.read_text(encoding="utf-8"))
+    raise FileNotFoundError(f"Missing config.json in {model_dir}")
 
 
 def text_config(config: dict[str, Any]) -> dict[str, Any]:

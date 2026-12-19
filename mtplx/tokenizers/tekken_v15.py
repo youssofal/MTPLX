@@ -171,6 +171,8 @@ def resolve_tekken_reasoning_effort(
     if effort is None:
         return "high" if enable_thinking is not False else None
     key = str(effort).strip().lower()
+    if key in ("", "auto"):
+        return "high" if enable_thinking is not False else None
     if key in ("none", "off", "disabled", "false", "0"):
         return None
     mapped = _EFFORT_ALIASES.get(key)

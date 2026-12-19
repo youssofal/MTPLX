@@ -96,6 +96,7 @@ class OptionalDrafterSpec:
     approx_bytes: int | None = None
     revision: str | None = None
     default_in_lossless: bool = False
+    fallback_repo_ids: tuple[str, ...] = ()
 
 
 _OPTIONAL_DRAFTER_REGISTRY: dict[str, OptionalDrafterSpec] = {
@@ -126,15 +127,31 @@ _OPTIONAL_DRAFTER_REGISTRY: dict[str, OptionalDrafterSpec] = {
         revision="015e795645c74b1a0eeef3b570031fb62e769bc5",
         default_in_lossless=False,
     ),
+    "nemochonk": OptionalDrafterSpec(
+        family="nemochonk",
+        kind="block_drafter",
+        repo_id="TensorFold/NemoChonk-Nano-95B-A7B-DFlash2",
+        target_subdir="block_drafter",
+        approx_bytes=1_843_000_000,
+        revision="58774b4a72a121a0ed1dfdb33de1504649b11a3f",
+        default_in_lossless=True,
+        fallback_repo_ids=("lindend/NemoChonk-Nano-95B-A7B-DFlash2-A4g64",),
+    ),
 }
 
 
 def optional_drafter_repos_for_family(family: str | None) -> tuple[str, ...]:
     """Return registered optional drafter repo IDs for ``family``."""
     spec = _OPTIONAL_DRAFTER_REGISTRY.get(str(family or "").strip().lower())
-    if spec is None or not spec.repo_id:
+    if spec is None:
         return ()
-    return (spec.repo_id,)
+    repos: list[str] = []
+    if spec.repo_id:
+        repos.append(spec.repo_id)
+    for extra in spec.fallback_repo_ids:
+        if extra and extra not in repos:
+            repos.append(extra)
+    return tuple(repos)
 
 
 def _detect_optional_drafter_family(
@@ -150,8 +167,14 @@ def _detect_optional_drafter_family(
     if model_type:
         candidates.append(_normalize(model_type))
     config = _read_json_dict(pack_dir / "config.json") if pack_dir.is_dir() else None
+    if config is None and pack_dir.is_dir():
+        config = _read_json_dict(pack_dir / "params.json")
     num_hidden_layers: int | None = None
     if isinstance(config, dict):
+        from mtplx.backends import signature as _sig
+
+        if _sig.is_nemochonk(config):
+            return "nemochonk"
         candidates.append(_normalize(config.get("model_type")))
         text_cfg = config.get("text_config")
         if isinstance(text_cfg, dict):
@@ -175,6 +198,15 @@ def _detect_optional_drafter_family(
             return "inkling2_loop"
         if cand in {"qwen4_moe", "qwen4_moe_text", "qwen4_35b_a3b"}:
             return "qwen4_moe"
+        if cand in {
+            "nemochonk",
+            "nemochonk_text",
+            "nemochonk_mtp",
+            "nemochonk_nano",
+            "mistral_large5",
+            "mistral_large5_text",
+        }:
+            return "nemochonk"
 
     name_hints: list[str] = []
     if repo_id:
@@ -194,6 +226,8 @@ def _detect_optional_drafter_family(
             return "inkling2_loop"
         if "qwen4-35b-a3b" in lower or "qwen4_35b_a3b" in lower:
             return "qwen4_moe"
+        if "nemochonk" in lower:
+            return "nemochonk"
 
     # Never pair the Qwen3.8-27B drafter with Bonsai / prism-hadamard or Qwen 3.5/3.6 27B packs.
     is_excluded_27b = any(

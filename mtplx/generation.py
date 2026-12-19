@@ -12143,6 +12143,40 @@ _PREFILL_CUSTOM_KERNEL_COUNTERS: tuple[
 )
 
 
+_NEMOCHONK_ROUTE_COUNTER_MODULES: tuple[str, ...] = (
+    "mtplx.kernels.nemochonk_gdp",
+    "mtplx.kernels.nemochonk_dsa",
+    "mtplx.kernels.nemochonk_moe",
+    "mtplx.kernels.nemochonk_lm_head",
+)
+
+
+def _snapshot_nemochonk_declines() -> dict[str, int]:
+    mod = sys.modules.get("mtplx.models.nemochonk")
+    if mod is None:
+        return {}
+    fn = getattr(mod, "nemochonk_decline_counters", None)
+    if not callable(fn):
+        return {}
+    try:
+        raw = fn()
+    except Exception:  # noqa: BLE001 - optional kernel diagnostics
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    return {str(key): int(val or 0) for key, val in raw.items()}
+
+
+def _delta_nemochonk_declines(before: Mapping[str, int]) -> dict[str, int]:
+    after = _snapshot_nemochonk_declines()
+    deltas: dict[str, int] = {}
+    for key, val in after.items():
+        diff = int(val) - int(before.get(key, 0))
+        if diff > 0:
+            deltas[f"nemochonk_{key}"] = diff
+    return deltas
+
+
 def _prefill_kernel_counts() -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
     """Read dispatch counters only. Installation and eligibility do not count."""
     calls, fallbacks = {}, {}
@@ -12162,6 +12196,25 @@ def _prefill_kernel_counts() -> tuple[dict[str, int], dict[str, int], dict[str, 
             wide = raw
         calls[name] = sum(int(raw.get(key) or 0) for key in call_keys)
         fallbacks[name] = sum(int(raw.get(key) or 0) for key in fb_keys)
+
+    for mod_name in _NEMOCHONK_ROUTE_COUNTER_MODULES:
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        route_fn = getattr(mod, "route_counters", None)
+        if not callable(route_fn):
+            continue
+        try:
+            raw = route_fn()
+        except Exception:  # noqa: BLE001 - optional kernel diagnostics
+            continue
+        if not isinstance(raw, Mapping):
+            continue
+        name = mod_name.rsplit(".", 1)[-1]
+        calls[name] = sum(int(val or 0) for val in raw.values())
+
+    for d_key, d_val in _snapshot_nemochonk_declines().items():
+        fallbacks[f"nemochonk_{d_key}"] = d_val
 
     from .kernels import launch_cuts
 
@@ -12227,11 +12280,14 @@ _PROMPT_COVERAGE: ContextVar[_PrefillCoverage | None] = ContextVar("prompt_cover
 
 @contextmanager
 def _prompt_coverage(rt: Any) -> Iterator[_PrefillCoverage | None]:
-    # Only the Qwen4 trunk uses these routes. An owner may yield to a nested
-    # generation between forwards, including a peer using a different model.
+    # Only native custom-kernel trunks (Qwen4 and Mistral 5 Nano) use these
+    # routes. An owner may yield to a nested generation between forwards,
+    # including a peer using a different model.
     family = sys.modules.get("mtplx.models.qwen4_exp")
     coverage = None
     if family and isinstance(getattr(rt, "model", None), (family.Model, family.TextModel)):
+        coverage = _PrefillCoverage()
+    elif _is_nemochonk_runtime(rt):
         coverage = _PrefillCoverage()
     token = _PROMPT_COVERAGE.set(coverage)
     try:
@@ -12301,7 +12357,12 @@ def _resolve_prefill_native_steps(
 
 
 def _record_process_prefill_steps(
-    native_steps: int, total_steps: int, *, qwen4: bool = False, warmup: bool = False,
+    native_steps: int,
+    total_steps: int,
+    *,
+    qwen4: bool = False,
+    family: str | None = None,
+    warmup: bool = False,
 ) -> dict[str, int]:
     """Publish the same missed chunk count on the request and its health scope."""
     if total_steps <= 0:
@@ -12309,6 +12370,8 @@ def _record_process_prefill_steps(
     declines = {}
     if qwen4 and native_steps < total_steps:
         declines["qwen4_prefill_incomplete"] = total_steps - native_steps
+    elif family == "nemochonk" and native_steps < total_steps:
+        declines["nemochonk_prefill_incomplete"] = total_steps - native_steps
     try:
         from .engine.sites import record_prefill_steps
 
@@ -15110,12 +15173,31 @@ def _stamp_early_backend_speculation_route(
     return output
 
 
-def _default_lossless_block_drafter_family(rt: Any) -> bool:
-    """True ONLY for ``qwen4_moe`` (Qwen4-35B-A3B), never Flash-Next or Qwen 3.x."""
+_NEMOCHONK_FAMILY_MODEL_TYPES: frozenset[str] = frozenset(
+    {
+        "nemochonk",
+        "nemochonk_text",
+        "nemochonk_mtp",
+        "mistral_large5",
+        "mistral_large5_text",
+    }
+)
+
+
+def _default_lossless_block_drafter_family_name(rt: Any) -> str | None:
+    """Return ``qwen4_moe`` or ``nemochonk`` for lossless default-ON DFlash2 families, else ``None``."""
+    from .backends import signature as _signature
+
+    if getattr(rt, "backend_id", None) == "nemochonk":
+        return "nemochonk"
     candidates: list[str] = []
     model = getattr(rt, "model", None)
     if model is not None:
+        if type(model).__module__ == "mtplx.models.nemochonk":
+            return "nemochonk"
         text = getattr(model, "language_model", model)
+        if type(text).__module__ == "mtplx.models.nemochonk":
+            return "nemochonk"
         for obj in (getattr(text, "args", None), getattr(model, "args", None)):
             mt = getattr(obj, "model_type", None)
             if isinstance(mt, str) and mt.strip():
@@ -15123,6 +15205,8 @@ def _default_lossless_block_drafter_family(rt: Any) -> bool:
     for attr in ("config", "raw_config"):
         cfg = getattr(rt, attr, None)
         if isinstance(cfg, Mapping):
+            if _signature.is_nemochonk(cfg):
+                return "nemochonk"
             tcfg = cfg.get("text_config")
             if isinstance(tcfg, Mapping) and isinstance(tcfg.get("model_type"), str):
                 candidates.append(tcfg["model_type"])
@@ -15135,23 +15219,56 @@ def _default_lossless_block_drafter_family(rt: Any) -> bool:
     if not candidates:
         model_path = getattr(rt, "model_path", None)
         if model_path:
-            cfg_file = Path(model_path) / "config.json"
-            if cfg_file.is_file():
+            for cfg_name in ("config.json", "params.json"):
+                cfg_file = Path(model_path) / cfg_name
+                if not cfg_file.is_file():
+                    continue
                 try:
                     data = json.loads(cfg_file.read_text(encoding="utf-8"))
-                    if isinstance(data, dict):
-                        tcfg = data.get("text_config")
-                        if isinstance(tcfg, dict) and isinstance(tcfg.get("model_type"), str):
-                            candidates.append(tcfg["model_type"])
-                        if isinstance(data.get("model_type"), str):
-                            candidates.append(data["model_type"])
                 except (OSError, ValueError):
-                    pass
+                    continue
+                if isinstance(data, dict):
+                    if _signature.is_nemochonk(data):
+                        return "nemochonk"
+                    tcfg = data.get("text_config")
+                    if isinstance(tcfg, dict) and isinstance(tcfg.get("model_type"), str):
+                        candidates.append(tcfg["model_type"])
+                    if isinstance(data.get("model_type"), str):
+                        candidates.append(data["model_type"])
+                if candidates:
+                    break
     for raw in candidates:
         norm = str(raw).strip().lower().replace("-", "_")
         if norm in {"qwen4_moe", "qwen4_moe_text"}:
-            return True
-    return False
+            return "qwen4_moe"
+        if norm in _NEMOCHONK_FAMILY_MODEL_TYPES:
+            return "nemochonk"
+    return None
+
+
+def _is_nemochonk_runtime(rt: Any) -> bool:
+    return _default_lossless_block_drafter_family_name(rt) == "nemochonk"
+
+
+def _unsupported_block_draft_client_controls(rt: Any, sampler: Any) -> tuple[str, ...]:
+    """Return client sampling controls that force bypass out of block-draft verify.
+
+    Mistral 5 Nano natively supports ``min_p`` (default 0.005 and explicit
+    overrides) inside its DFlash2/MTP verifier; unrelated controls
+    (``logit_bias``, ``repetition_penalty``) and other families keep existing
+    restrictions unchanged.
+    """
+    controls = client_controls(sampler)
+    if not controls:
+        return ()
+    if _is_nemochonk_runtime(rt):
+        return tuple(ctrl for ctrl in controls if ctrl != "min_p")
+    return controls
+
+
+def _default_lossless_block_drafter_family(rt: Any) -> bool:
+    """True for lossless default-ON DFlash2 MoE flagships (Qwen4-35B-A3B and Mistral 5 Nano)."""
+    return _default_lossless_block_drafter_family_name(rt) is not None
 
 
 def block_drafter_default_lane_active(
@@ -15178,9 +15295,10 @@ def block_drafter_default_lane_active(
     if resolved_spec == "auto" and not smode_active:
         from .nax_detect import lossless_default_dflash2_eligible
 
+        bd_family = _default_lossless_block_drafter_family_name(rt)
         if not (
-            _default_lossless_block_drafter_family(rt)
-            and lossless_default_dflash2_eligible("qwen4_moe")
+            bd_family is not None
+            and lossless_default_dflash2_eligible(bd_family)
         ):
             return False
     try:
@@ -15228,7 +15346,8 @@ def block_drafter_request_lane_active(
     if first_token_logprobs_top_k is not None:
         return False
     if sampler is not None and (
-        client_controls(sampler) or _has_sampler_penalties(sampler)
+        _unsupported_block_draft_client_controls(rt, sampler)
+        or _has_sampler_penalties(sampler)
     ):
         return False
     if bool(repetition_stop):
@@ -15299,9 +15418,10 @@ def _maybe_generate_block_draft(
     if resolved_spec == "auto" and not smode_active:
         from .nax_detect import lossless_default_dflash2_eligible
 
+        bd_family = _default_lossless_block_drafter_family_name(rt)
         if not (
-            _default_lossless_block_drafter_family(rt)
-            and lossless_default_dflash2_eligible("qwen4_moe")
+            bd_family is not None
+            and lossless_default_dflash2_eligible(bd_family)
         ):
             return None
         lossless_auto_bd = True
@@ -15363,7 +15483,7 @@ def _maybe_generate_block_draft(
     if first_token_logprobs_top_k is not None:
         _note_bypass("logprobs")
         return None
-    if client_controls(sampler):
+    if _unsupported_block_draft_client_controls(rt, sampler):
         _note_bypass("client_controls")
         return None
     if _has_sampler_penalties(sampler):
@@ -16154,6 +16274,7 @@ def _maybe_generate_block_draft(
             _bd_boundary_kwargs["ssd_restore_s"] = float(ssd_restore_s)
     _bd_gdn_wide_before = _snapshot_gdn_wide_recurrence()
     _bd_pf_custom_before = _snapshot_prefill_custom_kernels()
+    _bd_nemochonk_declines_before = _snapshot_nemochonk_declines()
     try:
         bd = generate_block_draft(
             rt,
@@ -16369,9 +16490,12 @@ def _maybe_generate_block_draft(
         custom_before=_bd_pf_custom_before,
         prefill_routes=_bd_prefill_routes,
     )
+    _bd_family_name = _default_lossless_block_drafter_family_name(rt)
     _bd_pf_declines = _record_process_prefill_steps(
-        _bd_pf_native, _bd_pf_total,
-        qwen4=_bd_raw_pf_native is not None and _default_lossless_block_drafter_family(rt),
+        _bd_pf_native,
+        _bd_pf_total,
+        qwen4=_bd_raw_pf_native is not None and _bd_family_name == "qwen4_moe",
+        family=_bd_family_name if _bd_raw_pf_native is not None else None,
         warmup=warmup,
     )
     _bd_draft_native = int(bd.native_propose_rounds)
@@ -16432,6 +16556,8 @@ def _maybe_generate_block_draft(
         _bd_declines["block_draft_verify_eager"] = _bd_verify_eager
     _bd_round_declines = dict(_bd_declines)
     _bd_declines.update(_bd_pf_declines)
+    for _nk, _nv in _delta_nemochonk_declines(_bd_nemochonk_declines_before).items():
+        _bd_declines[_nk] = _bd_declines.get(_nk, 0) + _nv
     _bd_top_decline = (
         max(_bd_declines, key=lambda k: _bd_declines[k]) if _bd_declines else None
     )
@@ -16783,6 +16909,7 @@ def generate_ar(
     # (no MTP history build), including on MTP-enabled runtimes serving
     # --generation-mode ar.
     _prompt_state_started = time.perf_counter()
+    _ar_nemochonk_declines_before = _snapshot_nemochonk_declines()
     with (
         _prompt_coverage(rt) as _ar_coverage,
         _smode_session.prefill_w4a8_scope()
@@ -17223,10 +17350,16 @@ def generate_ar(
         verify_native_rounds=0,
         verify_total_rounds=0,
     )
+    _ar_is_nemochonk = _is_nemochonk_runtime(rt)
     _ar_declines = _record_process_prefill_steps(
-        _ar_pf_native, _ar_pf_total,
-        qwen4=_ar_coverage is not None, warmup=bool((trace_metadata or {}).get("warmup")),
+        _ar_pf_native,
+        _ar_pf_total,
+        qwen4=_ar_coverage is not None and not _ar_is_nemochonk,
+        family="nemochonk" if (_ar_coverage is not None and _ar_is_nemochonk) else None,
+        warmup=bool((trace_metadata or {}).get("warmup")),
     )
+    for _nk, _nv in _delta_nemochonk_declines(_ar_nemochonk_declines_before).items():
+        _ar_declines[_nk] = _ar_declines.get(_nk, 0) + _nv
     if _ar_block_draft_bypass.get("reason"):
         _ar_declines[str(_ar_block_draft_bypass["reason"])] = 1
     _ar_top_decline = max(_ar_declines, key=_ar_declines.get, default=None)
@@ -18895,6 +19028,7 @@ def generate_mtpk(
     one_copy_rows_target = prefill_rows_target(
         rt, len(prompt_ids), fixed_m4_capacity_plan
     )
+    _mtp_nemochonk_declines_before = _snapshot_nemochonk_declines()
     with (
         _prompt_coverage(rt) as _mtp_coverage,
         prefill_rows_scope(one_copy_rows_target),
@@ -27922,12 +28056,18 @@ def generate_mtpk(
     _prefill_native_steps, _prefill_total_steps, _mtp_prefill_routes = _prompt_prefill_receipt(
         prompt_state, _mtp_coverage, _mtp_gdn_wide_before
     )
+    _mtp_is_nemochonk = _is_nemochonk_runtime(rt)
     _merged_declines.update(
         _record_process_prefill_steps(
-            _prefill_native_steps, _prefill_total_steps,
-            qwen4=_mtp_coverage is not None, warmup=bool((trace_metadata or {}).get("warmup")),
+            _prefill_native_steps,
+            _prefill_total_steps,
+            qwen4=_mtp_coverage is not None and not _mtp_is_nemochonk,
+            family="nemochonk" if (_mtp_coverage is not None and _mtp_is_nemochonk) else None,
+            warmup=bool((trace_metadata or {}).get("warmup")),
         )
     )
+    for _nk, _nv in _delta_nemochonk_declines(_mtp_nemochonk_declines_before).items():
+        _merged_declines[_nk] = _merged_declines.get(_nk, 0) + _nv
     _draft_site_lifecycle: dict[str, int] = {}
     _draft_lc_rep: Any = None
     if _qwen4_draft_site_base is not None:

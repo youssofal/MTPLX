@@ -218,7 +218,11 @@ class RequestPolicy:
 
 
 def _resolve_client_controls(
-    request: Any, *, client_controls_allowed: bool, observability: dict[str, Any]
+    request: Any,
+    *,
+    client_controls_allowed: bool,
+    observability: dict[str, Any],
+    server_default_min_p: float = 0.0,
 ) -> dict[str, Any]:
     """``logit_bias``, ``min_p`` and ``repetition_penalty`` as SamplerConfig fields.
 
@@ -248,8 +252,17 @@ def _resolve_client_controls(
     observability["request_client_controls"] = {
         name: (len(value) if name == "logit_bias" else value) for name, value in controls.items()
     }
-    # Only active controls require a solo sampler. Keep explicit defaults in telemetry.
-    return {name: controls[name] for name in client_controls(SamplerConfig(**controls))}
+    # Only active controls require a solo sampler. Keep explicit defaults in telemetry,
+    # except preserve an explicit min_p=0.0 override when the server carries a non-zero
+    # family default (e.g. Mistral 5 Nano's min_p=0.005).
+    active = {name: controls[name] for name in client_controls(SamplerConfig(**controls))}
+    if (
+        "min_p" in controls
+        and "min_p" not in active
+        and float(server_default_min_p or 0.0) > 0.0
+    ):
+        active["min_p"] = float(controls["min_p"])
+    return active
 
 
 def _resolve_sampler(
@@ -457,7 +470,12 @@ def _resolve_completions_policy(
         observability=observability,
     )
     sampler_client_controls = _resolve_client_controls(
-        request, client_controls_allowed=client_controls_allowed, observability=observability
+        request,
+        client_controls_allowed=client_controls_allowed,
+        observability=observability,
+        server_default_min_p=float(
+            getattr(getattr(state, "args", None), "min_p", 0.0) or 0.0
+        ),
     )
     return RequestPolicy(
         endpoint="completions",
@@ -991,7 +1009,12 @@ def resolve_request_policy(
         observability=observability,
     )
     sampler_client_controls = _resolve_client_controls(
-        request, client_controls_allowed=client_controls_allowed, observability=observability
+        request,
+        client_controls_allowed=client_controls_allowed,
+        observability=observability,
+        server_default_min_p=float(
+            getattr(getattr(state, "args", None), "min_p", 0.0) or 0.0
+        ),
     )
     return RequestPolicy(
         endpoint=endpoint,
