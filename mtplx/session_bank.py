@@ -5390,6 +5390,9 @@ class SessionBank:
         require_block_draft_ring: bool = False,
         min_prefix_len: int = 0,
         entry_id: str | None = None,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+        rejected_entry_ids_out: set[str] | None = None,
     ) -> SessionBankRestore | None:
         """Execute a validated full SSD restore without touching RAM leases.
 
@@ -5434,6 +5437,9 @@ class SessionBank:
             require_block_draft_ring=require_block_draft_ring,
             min_prefix_len=int(min_prefix_len),
             entry_id=entry_id,
+            excluded_entry_ids=excluded_entry_ids,
+            excluded_exact_prefix_lens=excluded_exact_prefix_lens,
+            rejected_entry_ids_out=rejected_entry_ids_out,
         )
 
     def near_prefix_candidates(
@@ -5462,6 +5468,8 @@ class SessionBank:
         require_mtp_history: bool | None = None,
         require_suffix_token: bool = False,
         can_resume_without_suffix: Callable[[SessionBankEntry], bool] | None = None,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
     ) -> list[tuple[SessionBankEntry, int]]:
         """Return entries whose divergence can be restored from a safe boundary.
 
@@ -5876,6 +5884,8 @@ class SessionBank:
             strict_v3=strict_v3,
             require_mtp_history=require_mtp_history,
             require_suffix_token=bool(require_suffix_token),
+            excluded_entry_ids=excluded_entry_ids,
+            excluded_exact_prefix_lens=excluded_exact_prefix_lens,
         )
         if cold_match is not None:
             cold_entry, cold_matched = cold_match
@@ -5997,6 +6007,8 @@ class SessionBank:
         min_restore_point: int = 0,
         require_mtp_history: bool | None = None,
         require_suffix_token: bool = False,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
     ) -> tuple[SessionBankEntry, int] | None:
         if self.cold_tier is None:
             return None
@@ -6044,6 +6056,13 @@ class SessionBank:
             lookup_kwargs["kv_layout"] = kv_layout
             lookup_kwargs["compute_mode"] = compute_mode
             lookup_kwargs["strict_v3"] = bool(strict_v3)
+        if getattr(self.cold_tier, "SUPPORTS_NEAR_EXCLUDED_ENTRY_IDS", False):
+            if excluded_entry_ids:
+                lookup_kwargs["excluded_entry_ids"] = frozenset(excluded_entry_ids)
+            if excluded_exact_prefix_lens:
+                lookup_kwargs["excluded_exact_prefix_lens"] = frozenset(
+                    excluded_exact_prefix_lens
+                )
         result = lookup(
             tokens,
             model_path=model_path,
@@ -6329,6 +6348,10 @@ class SessionBank:
         require_mtp_history: bool | None = None,
         require_block_draft_ring: bool = False,
         prefer_longer_ssd: bool = True,
+        allow_cold_fallback: bool = True,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+        rejected_entry_ids_out: set[str] | None = None,
     ) -> SessionBankRestore | None:
         (
             eff_schema_ver,
@@ -6362,6 +6385,8 @@ class SessionBank:
         refused: SessionBankEntry | None = None
 
         def cold_fallback() -> SessionBankRestore | None:
+            if not allow_cold_fallback:
+                return None
             # Past the lookup, a fallback is the RAM lane refusing the longest
             # prefix it holds. The refusal stays on the record whatever the
             # cold tier serves next (prefill_plan.reread_facts reads it): the
@@ -6396,6 +6421,9 @@ class SessionBank:
                 mtp_cache_factory=mtp_cache_factory,
                 require_mtp_history=require_mtp_history,
                 require_block_draft_ring=require_block_draft_ring,
+                excluded_entry_ids=excluded_entry_ids,
+                excluded_exact_prefix_lens=excluded_exact_prefix_lens,
+                rejected_entry_ids_out=rejected_entry_ids_out,
             )
 
         tokens = as_token_tuple(token_ids)
@@ -6560,6 +6588,9 @@ class SessionBank:
                         require_block_draft_ring=require_block_draft_ring,
                         min_prefix_len=entry.prefix_len + 1,
                         entry_id=str(ssd_meta.get("entry_id") or "") or None,
+                        excluded_entry_ids=excluded_entry_ids,
+                        excluded_exact_prefix_lens=excluded_exact_prefix_lens,
+                        rejected_entry_ids_out=rejected_entry_ids_out,
                     )
                     if cold_win is not None:
                         return cold_win
@@ -8019,6 +8050,9 @@ class SessionBank:
         require_block_draft_ring: bool = False,
         min_prefix_len: int = 0,
         entry_id: str | None = None,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+        rejected_entry_ids_out: set[str] | None = None,
     ) -> SessionBankRestore | None:
         # cache_factory / mtp_cache_factory: the request's cache layout, the same
         # factories restore() hands to its RAM restore.
@@ -8083,8 +8117,18 @@ class SessionBank:
             except (TypeError, ValueError):
                 pass
 
-        excluded_entry_ids: set[str] = set()
+        excluded_ids: set[str] = {
+            str(eid) for eid in (excluded_entry_ids or ()) if eid
+        }
+        excluded_lens: frozenset[int] = frozenset(
+            int(x) for x in (excluded_exact_prefix_lens or ()) if int(x) > 0
+        )
+        supports_rejected_ids_out = bool(
+            getattr(self.cold_tier, "SUPPORTS_REJECTED_ENTRY_IDS_OUT", False)
+        )
         preferred_id = str(entry_id or "") or None
+        if preferred_id and preferred_id in excluded_ids:
+            preferred_id = None
         first_fail_reason: str | None = None
         need_mtp_hidden = require_mtp_history is not False
         committed_history_required = _committed_mtp_history_required(
@@ -8116,8 +8160,12 @@ class SessionBank:
             if supports_row_filters:
                 if preferred_id:
                     attempt_kwargs["preferred_entry_id"] = preferred_id
-                if excluded_entry_ids:
-                    attempt_kwargs["excluded_entry_ids"] = frozenset(excluded_entry_ids)
+                if excluded_ids:
+                    attempt_kwargs["excluded_entry_ids"] = frozenset(excluded_ids)
+                elif excluded_lens and supports_rejected_ids_out:
+                    attempt_kwargs["excluded_exact_prefix_lens"] = excluded_lens
+                if supports_rejected_ids_out and rejected_entry_ids_out is not None:
+                    attempt_kwargs["rejected_entry_ids_out"] = rejected_entry_ids_out
             record = lookup(
                 token_ids,
                 model_path=str(runtime.model_path),
@@ -8151,18 +8199,28 @@ class SessionBank:
                 nonlocal first_fail_reason
                 if first_fail_reason is None:
                     first_fail_reason = reason
+                if rec_id and rejected_entry_ids_out is not None:
+                    rejected_entry_ids_out.add(rec_id)
                 if (
                     supports_row_filters
                     and rec_id
-                    and rec_id not in excluded_entry_ids
+                    and rec_id not in excluded_ids
                 ):
-                    excluded_entry_ids.add(rec_id)
+                    excluded_ids.add(rec_id)
                     return True
                 _finish_cold_failure(first_fail_reason)
                 return False
 
             cold_tokens = as_token_tuple(record.token_ids)
             record_len = len(cold_tokens)
+            if rec_id and rec_id in excluded_ids:
+                if _reject_record("ssd_prefix_excluded"):
+                    continue
+                return None
+            if not excluded_ids and excluded_lens and record_len in excluded_lens:
+                if _reject_record("ssd_prefix_excluded"):
+                    continue
+                return None
             need_seed_logits = need_mtp_hidden or lookup_len <= record_len
             if hidden_variant is not None and (
                 (need_seed_logits and getattr(record, "logits", None) is None)
@@ -8305,6 +8363,8 @@ class SessionBank:
                     )
                 ),
             )
+            if rec_id:
+                setattr(entry, "_cold_entry_id", rec_id)
             if (
                 cold_mtp_ok
                 and entry.mtp_snapshot_epoch is not None

@@ -8110,6 +8110,20 @@ def _restore_is_ssd_source(cand: Any) -> bool:
     return False
 
 
+def _ssd_candidate_is_rejected(
+    cand_len: int,
+    cold_id: Any,
+    rejected_lengths: set[int] | frozenset[int] | None,
+    rejected_entry_ids: set[str] | frozenset[str] | None,
+) -> bool:
+    """Return True if a cold candidate matches a rejected entry ID (preferred)
+    or a legacy length-only exclusion when entry IDs are unavailable."""
+    cid = str(cold_id) if cold_id is not None else ""
+    if cid and rejected_entry_ids:
+        return cid in rejected_entry_ids
+    return bool(rejected_lengths and int(cand_len) in rejected_lengths)
+
+
 def _validate_exact_restored_candidate(
     cand: Any,
     rt: MTPLXRuntime,
@@ -8152,13 +8166,13 @@ def _validate_exact_restored_candidate(
     if cand_len <= int(min_prefix_len) or not (0 < cand_len <= prompt_len):
         return False
     is_ssd = _restore_is_ssd_source(cand)
-    if is_ssd and excluded_ssd_lengths and cand_len in excluded_ssd_lengths:
-        return False
-    if is_ssd and excluded_ssd_entry_ids:
+    if is_ssd:
         _cand_cold_id = (
             getattr(entry, "_cold_entry_id", None) or getattr(entry, "entry_id", None)
         )
-        if _cand_cold_id is not None and str(_cand_cold_id) in excluded_ssd_entry_ids:
+        if _ssd_candidate_is_rejected(
+            cand_len, _cand_cold_id, excluded_ssd_lengths, excluded_ssd_entry_ids
+        ):
             return False
     _strict_identity_bank = require_ssd_exact or isinstance(
         session_bank, _SessionBankClass
@@ -8320,6 +8334,10 @@ def restore_exact_cold_prefix(
                 ckwargs["exclude_cold_prefix_lens"] = frozenset(excluded_exact_prefix_lens)
         if excluded_entry_ids and _accepts_keyword(public_cold, "excluded_entry_ids"):
             ckwargs["excluded_entry_ids"] = frozenset(excluded_entry_ids)
+        if rejected_entry_ids_out is not None and _accepts_keyword(
+            public_cold, "rejected_entry_ids_out"
+        ):
+            ckwargs["rejected_entry_ids_out"] = rejected_entry_ids_out
         try:
             cand = public_cold(rt, bank_match_ids, **ckwargs)
         except Exception:
@@ -8408,6 +8426,10 @@ def restore_exact_cold_prefix(
                 session_bank._restore_cold, "excluded_entry_ids"
             ):
                 cold_kwargs["excluded_entry_ids"] = frozenset(excluded_entry_ids)
+            if rejected_entry_ids_out is not None and _accepts_keyword(
+                session_bank._restore_cold, "rejected_entry_ids_out"
+            ):
+                cold_kwargs["rejected_entry_ids_out"] = rejected_entry_ids_out
             cand = session_bank._restore_cold(rt, bank_match_ids, **cold_kwargs)
         except Exception:
             cand = None
@@ -9972,9 +9994,8 @@ def _restore_near_prefix_prompt_state(
         _entry_cold_id = (
             getattr(entry, "_cold_entry_id", None) or getattr(entry, "entry_id", None)
         )
-        _entry_rejected_ssd = ssd_cache_hit and (
-            entry_len in _rejected_ssd_lens
-            or (_entry_cold_id is not None and str(_entry_cold_id) in _rejected_ssd_ids)
+        _entry_rejected_ssd = ssd_cache_hit and _ssd_candidate_is_rejected(
+            entry_len, _entry_cold_id, _rejected_ssd_lens, _rejected_ssd_ids
         )
         _is_complete_ssd_full = False
         if ssd_cache_hit and matched == entry_len and matched < len(prompt_ids):
@@ -12302,6 +12323,7 @@ def restore_or_prefill_prompt_state(
                 # BEFORE consuming any shorter RAM lease. Rejects invalid/partial
                 # payloads cleanly and records rejected lengths so fallback paths
                 # NEVER re-enter or double-credit the rejected SSD candidate.
+                _prev_rej_ids_count = len(_rejected_ssd_entry_ids)
                 restored = restore_exact_cold_prefix(
                     rt,
                     bank_match_ids,
@@ -12323,7 +12345,10 @@ def restore_or_prefill_prompt_state(
                 )
                 if restored is None:
                     _ssd_exact_rejected = True
-                    if _exact_sel.cold_exact_len > 0:
+                    if (
+                        len(_rejected_ssd_entry_ids) == _prev_rej_ids_count
+                        and _exact_sel.cold_exact_len > 0
+                    ):
                         _rejected_ssd_lengths.add(int(_exact_sel.cold_exact_len))
                 if restored is None and exact_prefix_len < len(prompt_ids):
                     # Winning SSD exact payload was invalid/rejected: re-probe
@@ -12405,6 +12430,8 @@ def restore_or_prefill_prompt_state(
                         _exact_restore_kwargs["excluded_entry_ids"] = frozenset(
                             _rejected_ssd_entry_ids
                         )
+                    if _accepts_keyword(session_bank.restore, "rejected_entry_ids_out"):
+                        _exact_restore_kwargs["rejected_entry_ids_out"] = _rejected_ssd_entry_ids
                 _cand_restored = session_bank.restore(
                     rt,
                     bank_match_ids,
@@ -16862,9 +16889,8 @@ def _restore_block_draft_near_prefix(
             _entry_cold_id = (
                 getattr(entry, "_cold_entry_id", None) or getattr(entry, "entry_id", None)
             )
-            _entry_rejected_ssd = entry_is_ssd and (
-                entry_len in _rejected_ssd_lens
-                or (_entry_cold_id is not None and str(_entry_cold_id) in _rejected_ssd_ids)
+            _entry_rejected_ssd = entry_is_ssd and _ssd_candidate_is_rejected(
+                entry_len, _entry_cold_id, _rejected_ssd_lens, _rejected_ssd_ids
             )
             _is_complete_ssd_full = False
             _require_strict_interior = False
@@ -17716,6 +17742,7 @@ def _maybe_generate_block_draft(
                     else list(policies_to_try)
                 )
                 for pol in _cold_policies:
+                    _prev_bd_rej_ids = len(_bd_rejected_ssd_entry_ids)
                     cand = restore_exact_cold_prefix(
                         rt,
                         bank_match_ids,
@@ -17741,13 +17768,14 @@ def _maybe_generate_block_draft(
                         restored = cand
                         break
                     if (
-                        pol == _bd_exact_sel.best_cold_policy
+                        len(_bd_rejected_ssd_entry_ids) == _prev_bd_rej_ids
+                        and pol == _bd_exact_sel.best_cold_policy
                         and _bd_exact_sel.cold_exact_len > 0
                     ):
                         _bd_rejected_ssd_lengths.add(int(_bd_exact_sel.cold_exact_len))
                 if restored is None:
                     _bd_ssd_exact_rejected = True
-                    if _bd_exact_sel.cold_exact_len > 0:
+                    if not _bd_rejected_ssd_entry_ids and _bd_exact_sel.cold_exact_len > 0:
                         _bd_rejected_ssd_lengths.add(int(_bd_exact_sel.cold_exact_len))
                 if restored is None and ram_exact_len < len(prompt_ids):
                     # Winning complete SSD prefix was invalid/partial/rejected:
@@ -17821,6 +17849,10 @@ def _maybe_generate_block_draft(
                         session_bank.restore, "excluded_entry_ids"
                     ):
                         _bd_exact_restore_kwargs["excluded_entry_ids"] = frozenset(
+                            _bd_rejected_ssd_entry_ids
+                        )
+                    if _accepts_keyword(session_bank.restore, "rejected_entry_ids_out"):
+                        _bd_exact_restore_kwargs["rejected_entry_ids_out"] = (
                             _bd_rejected_ssd_entry_ids
                         )
                 for pol in policies_to_try:
@@ -17953,12 +17985,11 @@ def _maybe_generate_block_draft(
                     and not (
                         _bd_ssd_exact_rejected
                         and _cand_is_ssd
-                        and (
-                            cand_len in _bd_rejected_ssd_lengths
-                            or (
-                                _cand_cold_id is not None
-                                and str(_cand_cold_id) in _bd_rejected_ssd_entry_ids
-                            )
+                        and _ssd_candidate_is_rejected(
+                            cand_len,
+                            _cand_cold_id,
+                            _bd_rejected_ssd_lengths,
+                            _bd_rejected_ssd_entry_ids,
                         )
                     )
                     and 0 < cand_len <= len(prompt_ids)

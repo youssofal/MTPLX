@@ -3800,3 +3800,316 @@ def test_reverse_prefill_stutter_image_spans_and_idempotent_cursor(monkeypatch: 
         restored_length=10,
     )
     assert adapter2.vision_splice.cursor == 6  # NOT 12!
+
+
+@pytest.mark.parametrize("lane", ["prefill", "block"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "two_donor_alt_1000",
+        "rejected_with_interior_768",
+        "same_len_distinct_id_near",
+        "same_len_distinct_id_exact",
+    ],
+)
+def test_real_cold_tier_rejected_id_seam_no_repeat_decode_and_preserves_distinct_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    lane: str,
+    scenario: str,
+):
+    """Real SessionBank + SessionBankColdTier seam verification across both
+    ordinary prefill and block drafting:
+
+    - ``two_donor_alt_1000``: Astra R3 two-donor repro (bad 1,024-tok entry with
+      1,025 installed rows and no interior checkpoint + valid 1,000-tok entry
+      with 999 matching tokens and 768 checkpoint) restores 768 from ``alt``
+      with ONLY 1 full decode of ``e``, ZERO near decodes of ``e``, and ZERO
+      false hits.
+    - ``rejected_with_interior_768``: rejected 1,024-tok entry carrying a valid
+      interior checkpoint at 768 competes strictly at 768 via prefix decode
+      (1 full decode on exact lookup, 0 duplicate full decodes on near lookup).
+    - ``same_len_distinct_id_near`` & ``same_len_distinct_id_exact``: distinct
+      entry IDs sharing length 1,024 with the rejected entry remain eligible.
+    """
+    import hashlib
+    import io
+    import json
+    import sqlite3
+    import threading
+    import zipfile
+    import zlib
+    from mlx_lm.models.cache import ArraysCache
+    from mtplx.cache_bank import codec, cold_tier as ct
+    from mtplx.cache_state import snapshot_cache, snapshot_untrimmable_cache
+    from mtplx.models.qwen4_exp import QSACache
+    from mtplx.session_bank import token_prefix_hash
+
+    class _Done(BaseException):
+        pass
+
+    def _make(n: int = 0):
+        kv = QSACache(4)
+        if n:
+            x = mx.zeros((1, 1, n, 1))
+            kv.state = (x, x, x[:, 0], x[:, 0, : n // 4])
+        a, b = ArraysCache(2), ArraysCache(2)
+        a.state = [mx.ones((1, 2)), mx.ones((1, 2))]
+        b.state = list(a.state)
+        return [kv, a, b]
+
+    rt = _SyntheticHybridRuntime()
+    rt.model.args.model_type = "qwen4_moe"
+    rt.one_copy_store = True
+    rt.make_cache = _make  # type: ignore[method-assign]
+
+    ids = tuple(1 + i % 107 for i in range(1152))
+    prompt = list(ids)
+    identity = {"hidden_variant": "post_norm", "mtp_history_policy": "cycle"}
+    logits, hidden = mx.ones((1, 16)), mx.ones((1, 1, 2))
+
+    bank = SessionBank(max_entries=8, max_bytes=2**26)
+    c256 = _make(256)
+    bank.put(
+        runtime=rt,
+        token_ids=ids[:256],
+        cache=c256,
+        logits=logits,
+        hidden=hidden,
+        session_id="s",
+        keep_live_ref=True,
+        gdn_boundaries=[(256, snapshot_untrimmable_cache(c256), None)],
+        **identity,
+    )
+
+    row_base = {
+        "session_id": "s",
+        "model_path": str(rt.model_path),
+        "mtp_enabled": 1,
+        "template_hash": None,
+        "draft_head_identity": None,
+        "policy_fingerprint": None,
+        "mtp_snapshot_epoch": None,
+        "capabilities_json": '["ar_insert"]',
+        "block_hashes_json": "[]",
+        "format_version": ct.COLD_TIER_FORMAT_VERSION,
+        **identity,
+    }
+    bad_bounds = (
+        [(768, snapshot_untrimmable_cache(_make(768)), None)]
+        if scenario == "rejected_with_interior_768"
+        else []
+    )
+    bad_enc = codec.encode_payload(
+        cache_snapshot=snapshot_cache(_make(1025)),
+        logits=logits,
+        hidden=hidden,
+        mtp_history_snapshot=None,
+        gdn_boundaries=bad_bounds,
+        has_recurrent=True,
+    )
+    rows: list[tuple[str, tuple[int, ...], Any]] = [("e", ids[:1024], bad_enc)]
+    if scenario == "two_donor_alt_1000":
+        alt_enc = codec.encode_payload(
+            cache_snapshot=snapshot_cache(_make(1000)),
+            logits=logits,
+            hidden=hidden,
+            mtp_history_snapshot=None,
+            gdn_boundaries=[(768, snapshot_untrimmable_cache(_make(768)), None)],
+            has_recurrent=True,
+        )
+        rows.append(("alt", ids[:999] + (5000,), alt_enc))
+    elif scenario == "same_len_distinct_id_near":
+        alt_enc = codec.encode_payload(
+            cache_snapshot=snapshot_cache(_make(1024)),
+            logits=logits,
+            hidden=hidden,
+            mtp_history_snapshot=None,
+            gdn_boundaries=[(768, snapshot_untrimmable_cache(_make(768)), None)],
+            has_recurrent=True,
+        )
+        rows.append(("e2", ids[:1023] + (5000,), alt_enc))
+    elif scenario == "same_len_distinct_id_exact":
+        alt_enc = codec.encode_payload(
+            cache_snapshot=snapshot_cache(_make(1024)),
+            logits=logits,
+            hidden=hidden,
+            mtp_history_snapshot=None,
+            gdn_boundaries=[],
+            has_recurrent=True,
+        )
+        rows.append(("e2", ids[:1024], alt_enc))
+
+    cold = object.__new__(ct.SessionBankColdTier)
+    cold.mode = "on"
+    cold.owner_beat = None
+    cold._stats_lock = threading.Lock()
+    cold._stats = {}
+    cold._row_tokens_memo_lock = threading.Lock()
+    cold._row_tokens_memo = {}
+    cold._row_tokens_memo_tokens = 0
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    cold._connect = lambda: db
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for idx, (name, prefix, enc) in enumerate(rows):
+            meta = dict(
+                row_base,
+                entry_id=name,
+                entry_dir=name,
+                prefix_len=len(prefix),
+                snapshot_epoch=len(prefix),
+                token_hash=token_prefix_hash(prefix),
+                token_ids_json=json.dumps(prefix),
+                nbytes=enc.nbytes,
+                hits=0,
+                # Ensure "e" ranks before same-length "e2" so "e" is always tried first.
+                last_access_s=100 - idx,
+            )
+            db.execute("CREATE TABLE IF NOT EXISTS entries (" + ",".join(meta) + ")")
+            db.execute(
+                "INSERT INTO entries VALUES (" + ",".join("?" for _ in meta) + ")",
+                tuple(meta.values()),
+            )
+            blobs = {}
+            for key, data in enc.tensors.items():
+                compressed = zlib.compress(data)
+                digest = hashlib.sha256(compressed).hexdigest()
+                blobs[key] = {"sha256": digest, "encoding": "zlib"}
+                path = f"blobs/{digest[:2]}/{digest}.bin"
+                if path not in zf.namelist():
+                    zf.writestr(path, compressed)
+            zf.writestr(
+                f"{name}/payload.json",
+                json.dumps({"metadata": meta, "payload_spec": enc.spec, "tensor_blobs": blobs}),
+            )
+    cold.base_dir = zipfile.Path(zipfile.ZipFile(buf))
+    bank.cold_tier = cold
+
+    restore_row_calls: list[tuple[str, str]] = []
+    full_decodes: list[str] = []
+    prefix_decodes: list[str] = []
+    current_row_id: list[str] = [""]
+
+    orig_restore_row = ct.SessionBankColdTier._restore_row
+    orig_decode_full = ct.decode_payload
+    orig_decode_prefix = ct.decode_payload_prefix
+
+    def _wrapped_restore_row(self, row, *a, **kw):
+        eid = str(row["entry_id"])
+        kind = "exact" if kw.get("require_exact_prefix", True) else "near"
+        restore_row_calls.append((kind, eid))
+        current_row_id[0] = eid
+        try:
+            return orig_restore_row(self, row, *a, **kw)
+        finally:
+            current_row_id[0] = ""
+
+    def _wrapped_decode_full(*a, **kw):
+        full_decodes.append(current_row_id[0])
+        return orig_decode_full(*a, **kw)
+
+    def _wrapped_decode_prefix(*a, **kw):
+        prefix_decodes.append(current_row_id[0])
+        return orig_decode_prefix(*a, **kw)
+
+    monkeypatch.setattr(ct.SessionBankColdTier, "_restore_row", _wrapped_restore_row)
+    monkeypatch.setattr(ct, "decode_payload", _wrapped_decode_full)
+    monkeypatch.setattr(ct, "decode_payload_prefix", _wrapped_decode_prefix)
+
+    captured: dict[str, Any] = {}
+
+    def _stop(cache, cached_len):
+        captured["cached"] = int(cached_len)
+        captured["cursor"] = int(cache[0].offset)
+        captured["empty"] = gen._recurrent_entries_uninitialized(cache)
+        raise _Done
+
+    try:
+        try:
+            if lane == "prefill":
+                cached_seen = [0]
+
+                def _sink(p):
+                    if p.get("cached_tokens"):
+                        cached_seen[0] = int(p["cached_tokens"])
+
+                rt.forward_ar = lambda *a, cache, **kw: _stop(cache, cached_seen[0])
+                gen.restore_or_prefill_prompt_state(
+                    rt,
+                    prompt,
+                    session_bank=bank,
+                    session_id="s",
+                    restore_mode="reference",
+                    require_mtp_history=False,
+                    store_prefix_snapshot=False,
+                    prefill_callback=_sink,
+                )
+            else:
+                monkeypatch.setattr(bd_pkg, "resolve_block_drafter_path", lambda *a, **k: "/fake/drafter")
+                monkeypatch.setattr(
+                    bd_pkg,
+                    "load_or_cached_block_drafter",
+                    lambda *a, **k: SimpleNamespace(spec=SimpleNamespace(context_window=512)),
+                )
+                monkeypatch.setattr(
+                    bd_pkg,
+                    "generate_block_draft",
+                    lambda *a, **kw: _stop(kw["restored_cache"], kw["restored_length"]),
+                )
+                monkeypatch.setattr(serve_loop, "is_block_drafter_disabled_by_env", lambda: False)
+                gen._maybe_generate_block_draft(
+                    rt,
+                    prompt,
+                    mode="mtp",
+                    max_tokens=1,
+                    sampler=SamplerConfig(temperature=0.0),
+                    seed=0,
+                    stop_token_ids={99},
+                    token_callback=None,
+                    prefill_callback=None,
+                    vision_splice=None,
+                    smode_session=None,
+                    constraint=None,
+                    first_token_logprobs_top_k=None,
+                    session_bank=bank,
+                    session_id="s",
+                    session_restore_mode="reference",
+                    speculation_mode="block-drafter",
+                    store_prefix_snapshot=False,
+                )
+        except _Done:
+            pass
+        else:
+            raise AssertionError(f"Expected intercept for {lane}/{scenario}")
+
+        hits = dict(db.execute("SELECT entry_id, hits FROM entries").fetchall())
+        assert sum(hits.values()) == bank.ssd_hits == cold._stats.get("restore_hits", 0) == 1
+        assert not cold._stats.get("restore_failures")
+        assert captured["empty"] is False
+        # Bad entry "e" is ALWAYS full-decoded at most once (on exact lookup only).
+        assert full_decodes.count("e") == 1, (restore_row_calls, full_decodes, prefix_decodes)
+        if scenario == "two_donor_alt_1000":
+            assert captured["cached"] == 768 and captured["cursor"] == 768
+            assert prefix_decodes == ["alt"]
+            assert full_decodes == ["e"]
+            assert ("near", "e") not in restore_row_calls
+            assert hits == {"e": 0, "alt": 1}
+        elif scenario == "rejected_with_interior_768":
+            assert captured["cached"] == 768 and captured["cursor"] == 768
+            assert full_decodes == ["e"]
+            assert prefix_decodes == ["e"]
+            assert hits == {"e": 1}
+        elif scenario == "same_len_distinct_id_near":
+            assert captured["cached"] == 768 and captured["cursor"] == 768
+            assert full_decodes == ["e"]
+            assert prefix_decodes == ["e2"]
+            assert ("near", "e") not in restore_row_calls
+            assert hits == {"e": 0, "e2": 1}
+        elif scenario == "same_len_distinct_id_exact":
+            assert captured["cached"] == 1024 and captured["cursor"] == 1024
+            assert full_decodes == ["e", "e2"]
+            assert prefix_decodes == []
+            assert hits == {"e": 0, "e2": 1}
+    finally:
+        db.close()
