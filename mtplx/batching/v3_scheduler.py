@@ -1987,11 +1987,86 @@ _TRANSIENT_FINISHED_METADATA_KEYS: tuple[str, ...] = (
     "prefill_callback",
     "sampler",
     "generation_kwargs",
+    "_published_cow_checkpoint",
+    "_published_cow_lease",
 )
 _CANCELLED_OR_FAILED_METADATA_KEYS: tuple[str, ...] = (
     "_final_state",
     "generated",
 )
+
+
+def _slot_cache_bypassed(metadata: Mapping[str, Any] | None) -> bool:
+    """True when a request explicitly opted out of shared/session caching."""
+    if not isinstance(metadata, Mapping):
+        return False
+    obs = metadata.get("request_observability")
+    if isinstance(obs, Mapping) and bool(obs.get("request_session_bank_bypass", False)):
+        return True
+    gen_kw = metadata.get("generation_kwargs")
+    if isinstance(gen_kw, Mapping):
+        if bool(gen_kw.get("request_session_bank_bypass", False)):
+            return True
+        cm = gen_kw.get("cache_mode")
+        if isinstance(cm, str) and cm.strip().lower() in {"off", "stateless", "bypass"}:
+            return True
+    return False
+
+
+def _resolve_slot_policy_scope_tags(metadata: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Extract compatible execution-policy and cache-scope tags for COW keying.
+
+    Keeps distinct sessions with compatible policies sharing public prefixes
+    while strictly isolating incompatible policy fingerprints, prompt templates,
+    draft heads, or explicit cache scopes.
+    """
+    if not isinstance(metadata, Mapping):
+        return ()
+    gen_kw = metadata.get("generation_kwargs")
+    obs = metadata.get("request_observability")
+    tags: list[str] = []
+    if isinstance(gen_kw, Mapping):
+        raw_fp = gen_kw.get("session_policy_fingerprint")
+        if raw_fp is not None and str(raw_fp).strip():
+            fp_str = str(raw_fp).strip()
+            try:
+                from ..session_bank import _decode_invariant_policy_fingerprint
+
+                norm_fp = _decode_invariant_policy_fingerprint(fp_str)
+                if norm_fp:
+                    fp_str = str(norm_fp)
+            except Exception:
+                pass
+            tags.append(f"policy:{fp_str}")
+        tmpl = gen_kw.get("session_template_hash")
+        if tmpl is not None and str(tmpl).strip():
+            tags.append(f"tmpl:{str(tmpl).strip()}")
+        draft_id = gen_kw.get("session_draft_head_identity")
+        if draft_id is not None and str(draft_id).strip():
+            tags.append(f"draft:{str(draft_id).strip()}")
+        scope = gen_kw.get("session_cache_scope")
+        if scope is not None and str(scope).strip():
+            tags.append(f"scope:{str(scope).strip()}")
+    if isinstance(obs, Mapping):
+        obs_scope = obs.get("session_cache_scope")
+        if obs_scope is not None and str(obs_scope).strip():
+            tag = f"scope:{str(obs_scope).strip()}"
+            if tag not in tags:
+                tags.append(tag)
+    return tuple(tags)
+
+
+def _release_published_cow_ref(slot: V3Slot) -> None:
+    """Drop live leader checkpoint reference and release its counted lease."""
+    meta = getattr(slot, "metadata", None)
+    if isinstance(meta, dict):
+        meta.pop("_published_cow_checkpoint", None)
+        lease = meta.pop("_published_cow_lease", None)
+        if lease is not None:
+            try:
+                lease.release()
+            except Exception:
+                pass
 
 
 def _detach_exception_traceback(exc: BaseException | None) -> BaseException | None:
@@ -2137,8 +2212,12 @@ class V3ContinuousScheduler:
         compute_mode: ComputeMode,
         kv_layout: KvLayout,
         image_pad_token_id: int | None = None,
+        has_image_history: bool = False,
+        metadata: Mapping[str, Any] | None = None,
     ) -> tuple[PrefixWaitKey | None, int]:
         if not self.config.enable_prefix_coalescing:
+            return None, 0
+        if _slot_cache_bypassed(metadata):
             return None, 0
         if shared_prefix_tokens is not None:
             plen = min(len(prompt_ids), max(0, int(shared_prefix_tokens)))
@@ -2148,10 +2227,31 @@ class V3ContinuousScheduler:
         if plen < self.config.min_coalesce_prefix_tokens or plen <= 0:
             return None, 0
         prefix_slice = prompt_ids[:plen]
+        pixel_fps = [fp for fp in media_fingerprints if not str(fp).startswith("anchor:")]
+        extra_media_fps: list[str] = []
+        gen_kw = metadata.get("generation_kwargs") if isinstance(metadata, Mapping) else None
+        vision_splice = gen_kw.get("vision_splice") if isinstance(gen_kw, Mapping) else None
+        if vision_splice is not None:
+            pad_id = getattr(vision_splice, "image_pad_token_id", None)
+            if pad_id is not None and int(pad_id) in prefix_slice:
+                splice_digests = getattr(vision_splice, "image_digests", None)
+                if not splice_digests:
+                    return None, 0
+                if not pixel_fps:
+                    extra_media_fps.extend(str(d) for d in splice_digests)
+        elif has_image_history:
+            if (image_pad_token_id is None or int(image_pad_token_id) in prefix_slice) and not pixel_fps:
+                return None, 0
+        policy_tags = _resolve_slot_policy_scope_tags(metadata)
+        hash_fps = (
+            (*media_fingerprints, *extra_media_fps, *policy_tags)
+            if (extra_media_fps or policy_tags)
+            else media_fingerprints
+        )
         key = PrefixWaitKey(
             token_prefix_hash=compute_token_prefix_hash(
                 prefix_slice,
-                media_fingerprints=media_fingerprints,
+                media_fingerprints=hash_fps,
             ),
             execution_profile_digest=execution_profile_digest,
             bank_schema_version=bank_schema_version,
@@ -2211,6 +2311,8 @@ class V3ContinuousScheduler:
             compute_mode=mode,
             kv_layout=layout,
             image_pad_token_id=_resolve_metadata_image_pad_id(spec.metadata),
+            has_image_history=bool(spec.has_image_history),
+            metadata=spec.metadata,
         )
         slot = V3Slot(
             request_id=str(spec.request_id),
@@ -2585,8 +2687,8 @@ class V3ContinuousScheduler:
         """
         return (
             self.qwen4_capacity is not None
-            or bool(getattr(self.config.admission_budget, "is_qsa", False))
             or getattr(self.hooks, "qwen4_driver", None) is not None
+            or isinstance(self.hooks, Qwen4ConcurrentBatchCoordinator)
         )
 
     def _wake_prefix_followers(self) -> bool:
@@ -2619,6 +2721,9 @@ class V3ContinuousScheduler:
                             # state, and advances prompt_tokens_done inside prefill_chunk
                             # so unmaterialized suffix/prompt tokens are NEVER skipped.
                             slot.metadata["_cow_pending_prefix_tokens"] = int(
+                                outcome.matched_prefix_tokens
+                            )
+                            slot.metadata["_cow_coalesced_pending_tokens"] = int(
                                 outcome.matched_prefix_tokens
                             )
                             if outcome.lease is not None:
@@ -2745,6 +2850,28 @@ class V3ContinuousScheduler:
         budget = self.qwen4_capacity.budget_bytes
         self._deferred_peak_bytes = peak if self._serial_peer and peak > budget else 0
         self._reserved_bytes = budget if self._deferred_peak_bytes else peak
+
+    def recheck_qwen4_slot_capacity(self, slot: V3Slot) -> bool:
+        """Re-price and re-guard active Qwen4 capacity after a slot changes COW/bank layout."""
+        with self._lock:
+            capacity = self.qwen4_capacity
+            if capacity is None:
+                return True
+            slots = list(self._active.values())
+            if slot not in slots:
+                slots.append(slot)
+            prev_rows = int(slot.reserved_tokens or 0)
+            needed_rows = capacity.reserve_rows(
+                int(slot.prompt_len) + int(slot.verify_width) + 1
+            )
+            slot.reserved_tokens = max(prev_rows, needed_rows)
+            peak = self._qwen4_peak_locked(slots)
+            if not self._qwen4_growth_fits(slots, peak, slot):
+                slot.reserved_tokens = prev_rows
+                return False
+            self._refresh_qwen4_reservation_locked()
+            slot.reserved_bytes = capacity.slot_reserved_bytes(slot)
+            return True
 
     def _is_hard_pressure_refusal_locked(self) -> bool:
         state = getattr(self.hooks, "state", None)
@@ -3580,7 +3707,11 @@ class V3ContinuousScheduler:
                         self.stats.pressure_admission_recoveries += 1
                         slot.metadata["v3_pressure_waits"] = recovered_rec[3]
                         slot.metadata["v3_pressure_wait_s"] = round(max(0.0, float(self.clock()) - recovered_rec[0]), 6)
-                    if slot.cow_view is None and self.config.enable_cow_prefix:
+                    if (
+                        slot.cow_view is None
+                        and self.config.enable_cow_prefix
+                        and not _slot_cache_bypassed(slot.metadata)
+                    ):
                         slot.cow_view = CowSlotView(
                             slot_id=slot.slot_id,
                             generation=slot.generation,
@@ -4697,10 +4828,22 @@ class V3ContinuousScheduler:
                 page_size_tokens=self.config.page_size_tokens,
                 aux_snapshot=aux_snap,
                 visibility_epoch=vis_epoch,
+                defer_coalesce_credit=self._driver_manages_cow_cursor(),
             )
             if published_ckpt is not None:
                 with self._lock:
-                    slot.metadata["_published_cow_checkpoint"] = published_ckpt
+                    if (
+                        not slot.is_terminal
+                        and slot.request_id in self._active
+                        and slot.phase != RequestPhase.POSTCOMMIT
+                    ):
+                        leader_lease = self.cow_store.acquire_lease_for_checkpoint(
+                            published_ckpt,
+                            slot_id=slot.slot_id,
+                            generation=slot.generation,
+                        )
+                        slot.metadata["_published_cow_lease"] = leader_lease
+                        slot.metadata["_published_cow_checkpoint"] = published_ckpt
 
         if terminals:
             self._notify_terminals(terminals)
@@ -5328,6 +5471,7 @@ class V3ContinuousScheduler:
         if slot.cow_view is not None:
             slot.cow_view.close()
             slot.cow_view = None
+        _release_published_cow_ref(slot)
         slot.phase = phase
         slot.stop_reason = stop_reason
         slot.finished_s = now
@@ -5405,6 +5549,7 @@ class V3ContinuousScheduler:
         if slot.cow_view is not None:
             slot.cow_view.close()
             slot.cow_view = None
+        _release_published_cow_ref(slot)
         if slot.error is not None:
             _detach_exception_traceback(slot.error)
         if isinstance(slot.metadata, dict):

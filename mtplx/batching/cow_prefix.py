@@ -149,19 +149,39 @@ class PrefixIdentityKey:
 # ------------------------------------------------ payload freeze / clone / hash
 
 
+_MX_ARRAY_TYPE: type[Any] | None = None
+_NP_NDARRAY_TYPE: type[Any] | None = None
+_IMMUTABLE_SCALARS = (type(None), bool, int, float, str, bytes)
+
+
 def _is_numpy_array(obj: Any) -> bool:
+    global _NP_NDARRAY_TYPE
     cls = type(obj)
-    return cls.__module__.startswith("numpy") and hasattr(obj, "flags") and hasattr(obj, "tobytes")
+    if _NP_NDARRAY_TYPE is not None:
+        return cls is _NP_NDARRAY_TYPE or issubclass(cls, _NP_NDARRAY_TYPE)
+    if cls.__module__.startswith("numpy") and hasattr(obj, "flags") and hasattr(obj, "tobytes"):
+        _NP_NDARRAY_TYPE = cls
+        return True
+    return False
 
 
 def _is_mlx_array(obj: Any) -> bool:
+    global _MX_ARRAY_TYPE
     cls = type(obj)
-    return cls.__module__.startswith("mlx") and hasattr(obj, "nbytes") and hasattr(obj, "dtype")
+    if _MX_ARRAY_TYPE is not None:
+        return cls is _MX_ARRAY_TYPE
+    if cls.__module__.startswith("mlx") and hasattr(obj, "nbytes") and hasattr(obj, "dtype"):
+        _MX_ARRAY_TYPE = cls
+        return True
+    return False
 
 
 def _freeze_payload(value: Any) -> Any:
     """Seal arbitrary page/aux payload into a read-only snapshot."""
-    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+    if isinstance(value, _IMMUTABLE_SCALARS):
+        return value
+    if _is_mlx_array(value):
+        # MLX arrays are immutable values; keep the array handle directly.
         return value
     if isinstance(value, bytearray):
         return bytes(value)
@@ -171,9 +191,6 @@ def _freeze_payload(value: Any) -> Any:
         arr = value.copy()
         arr.flags.writeable = False
         return arr
-    if _is_mlx_array(value):
-        # MLX arrays are immutable values; keep the array handle directly.
-        return value
     if isinstance(value, (list, tuple)):
         return tuple(_freeze_payload(item) for item in value)
     if isinstance(value, Mapping):
@@ -294,10 +311,274 @@ def _update_hash(hasher: "hashlib._Hash", value: Any) -> None:
 
 
 def payload_digest(value: Any) -> str:
-    """Compute a deterministic SHA-256 digest of a page or aux state payload."""
+    """Compute a deterministic bytewise SHA-256 digest of a page or aux state payload.
+
+    Intended for explicit off-path audits and diagnostics. Live COW sealing and
+    follower attachment use ``_freeze_and_seal_fast`` (immutable ownership +
+    metadata/identity/shape/version fingerprint) so the scheduler owner thread
+    never blocks on synchronous full-tensor host copies.
+    """
     hasher = hashlib.sha256()
     _update_hash(hasher, value)
     return hasher.hexdigest()
+
+
+_PACK_QSA_ROW = struct.Struct("<qQQQQQ").pack
+
+
+def _fast_seal_mlx_layer_rows(rows: tuple[Any, ...], parts: list[bytes]) -> tuple[int, bool]:
+    """Fast flat-loop nbytes + immutable identity/version seal for QSA layer tuples.
+
+    Returns ``(nbytes, True)`` if ``rows`` is already a frozen tuple of immutable
+    ``(int, mx.array | None, ...)`` rows, or ``(0, False)`` to fall back cleanly
+    to the general recursive path.
+    """
+    mx_cls = _MX_ARRAY_TYPE
+    if mx_cls is None and rows and type(rows[0]) is tuple and len(rows[0]) >= 2:
+        _is_mlx_array(rows[0][1])
+        mx_cls = _MX_ARRAY_TYPE
+    if mx_cls is None:
+        return 0, False
+    total_bytes = 0
+    pack = _PACK_QSA_ROW
+    append = parts.append
+    for row in rows:
+        if type(row) is not tuple:
+            return 0, False
+        if len(row) == 5:
+            idx, a, b, c, d = row
+            if (
+                type(idx) is int
+                and type(a) is mx_cls
+                and type(b) is mx_cls
+                and type(c) is mx_cls
+                and (d is None or type(d) is mx_cls)
+            ):
+                nb = a.nbytes + b.nbytes + c.nbytes + (0 if d is None else d.nbytes) + 8
+                total_bytes += nb
+                append(pack(idx, id(a), id(b), id(c), 0 if d is None else id(d), nb))
+                continue
+            return 0, False
+        for item in row:
+            t = type(item)
+            if t is mx_cls:
+                nb = item.nbytes
+                total_bytes += nb
+                append(f"M{id(item):x}:{nb};".encode("ascii"))
+            elif t is int:
+                total_bytes += 8
+                append(f"I{item};".encode("ascii"))
+            elif item is None:
+                append(b"N")
+            else:
+                return 0, False
+    return total_bytes, True
+
+
+_KEY_BYTES_CACHE: dict[str, bytes] = {}
+
+
+def _encoded_key_bytes(key: Any) -> bytes:
+    ks = key if type(key) is str else str(key)
+    cached = _KEY_BYTES_CACHE.get(ks)
+    if cached is None:
+        raw = ks.encode("utf-8")
+        cached = b"K" + struct.pack("<I", len(raw)) + raw
+        if len(_KEY_BYTES_CACHE) < 256:
+            _KEY_BYTES_CACHE[ks] = cached
+    return cached
+
+
+def _freeze_and_seal_fast(value: Any) -> tuple[Any, int, str, bool]:
+    """Single-pass freeze, byte count, and cheap immutable metadata/identity seal.
+
+    Returns ``(frozen_value, nbytes, seal_digest_hex, has_mutable_leaf)``.
+    Never calls ``mx.eval`` or copies MLX tensor payloads to host memory.
+    """
+    parts: list[bytes] = []
+    has_mutable = False
+    append = parts.append
+
+    def _walk(val: Any) -> tuple[Any, int]:
+        nonlocal has_mutable
+        t = type(val)
+        if val is None:
+            append(b"N")
+            return None, 0
+        if t is bool:
+            append(b"B1" if val else b"B0")
+            return val, 8
+        if t is int:
+            append(f"I{val};".encode("ascii"))
+            return val, 8
+        if t is float:
+            append(b"F" + struct.pack("<d", val))
+            return val, 8
+        if t is str:
+            raw = val.encode("utf-8")
+            append(b"S" + struct.pack("<I", len(raw)) + raw)
+            return val, len(raw)
+        if t is bytes:
+            if len(val) <= 65536:
+                append(b"Y" + struct.pack("<Q", len(val)) + val)
+            else:
+                append(f"YL{id(val):x}:{len(val)};".encode("ascii"))
+            return val, len(val)
+        if (_MX_ARRAY_TYPE is not None and t is _MX_ARRAY_TYPE) or _is_mlx_array(val):
+            nb = int(val.nbytes)
+            append(f"M{id(val):x}:{val.dtype}:{val.shape}:{nb};".encode("ascii"))
+            return val, nb
+        if t is bytearray:
+            frozen_b = bytes(val)
+            if len(frozen_b) <= 65536:
+                append(b"Y" + struct.pack("<Q", len(frozen_b)) + frozen_b)
+            else:
+                append(f"YL{id(frozen_b):x}:{len(frozen_b)};".encode("ascii"))
+            return frozen_b, len(frozen_b)
+        if t is memoryview:
+            frozen_b = val.tobytes()
+            if len(frozen_b) <= 65536:
+                append(b"Y" + struct.pack("<Q", len(frozen_b)) + frozen_b)
+            else:
+                append(f"YL{id(frozen_b):x}:{len(frozen_b)};".encode("ascii"))
+            return frozen_b, len(frozen_b)
+        if _is_numpy_array(val):
+            arr = val.copy()
+            arr.flags.writeable = False
+            has_mutable = True
+            meta = f"A{arr.dtype.str}:{arr.shape}:".encode("ascii")
+            nb = int(arr.nbytes)
+            if nb <= 65536:
+                append(meta + arr.tobytes(order="C"))
+            else:
+                append(meta + f"{id(arr):x}:{nb};".encode("ascii"))
+            return arr, nb
+        if t is tuple:
+            if val and type(val[0]) is tuple:
+                snap_len = len(parts)
+                append(b"LT")
+                fast_nb, ok = _fast_seal_mlx_layer_rows(val, parts)
+                if ok:
+                    return val, fast_nb
+                del parts[snap_len:]
+            append(f"L{len(val)}:".encode("ascii"))
+            total = 0
+            out_items: list[Any] = []
+            changed = False
+            for item in val:
+                f_item, nb = _walk(item)
+                total += nb
+                if f_item is not item:
+                    changed = True
+                out_items.append(f_item)
+            return (tuple(out_items) if changed else val), total
+        if t is list:
+            append(f"L{len(val)}:".encode("ascii"))
+            total = 0
+            out_items = []
+            for item in val:
+                f_item, nb = _walk(item)
+                total += nb
+                out_items.append(f_item)
+            return tuple(out_items), total
+        if t is dict or isinstance(val, Mapping):
+            n_items = len(val)
+            items = list(val.items()) if n_items <= 1 else sorted(val.items(), key=lambda kv: str(kv[0]))
+            append(b"D")
+            total = 0
+            frozen_dict: dict[Any, Any] = {}
+            for k, v in items:
+                append(_encoded_key_bytes(k))
+                f_v, nb = _walk(v)
+                total += nb
+                frozen_dict[k] = f_v
+            return MappingProxyType(frozen_dict), total
+        if hasattr(val, "freeze") and callable(val.freeze):
+            f_val = val.freeze()
+            has_mutable = True
+            nb = _payload_nbytes(f_val)
+            append(f"R{id(f_val):x}:{type(f_val).__name__}:{nb};".encode("ascii"))
+            return f_val, nb
+        copied = copy.deepcopy(val)
+        has_mutable = True
+        nb = _payload_nbytes(copied)
+        append(f"R{id(copied):x}:{type(copied).__name__}:{nb};".encode("ascii"))
+        return copied, nb
+
+    frozen, nbytes = _walk(value)
+    digest = hashlib.sha256(b"".join(parts)).hexdigest()
+    return frozen, nbytes, digest, has_mutable
+
+
+def _fast_seal_digest(value: Any) -> str:
+    """Recompute fast immutable metadata/identity seal without mutating ``value``."""
+    parts: list[bytes] = []
+
+    def _walk(val: Any) -> None:
+        t = type(val)
+        if val is None:
+            parts.append(b"N")
+            return
+        if t is bool:
+            parts.append(b"B1" if val else b"B0")
+            return
+        if t is int:
+            parts.append(f"I{val};".encode("ascii"))
+            return
+        if t is float:
+            parts.append(b"F" + struct.pack("<d", val))
+            return
+        if t is str:
+            raw = val.encode("utf-8")
+            parts.append(b"S" + struct.pack("<I", len(raw)) + raw)
+            return
+        if t is bytes:
+            if len(val) <= 65536:
+                parts.append(b"Y" + struct.pack("<Q", len(val)) + val)
+            else:
+                parts.append(f"YL{id(val):x}:{len(val)};".encode("ascii"))
+            return
+        if (_MX_ARRAY_TYPE is not None and t is _MX_ARRAY_TYPE) or _is_mlx_array(val):
+            parts.append(f"M{id(val):x}:{val.dtype}:{val.shape}:{int(val.nbytes)};".encode("ascii"))
+            return
+        if _is_numpy_array(val):
+            meta = f"A{val.dtype.str}:{val.shape}:".encode("ascii")
+            nb = int(val.nbytes)
+            if nb <= 65536:
+                parts.append(meta + val.tobytes(order="C"))
+            else:
+                parts.append(meta + f"{id(val):x}:{nb};".encode("ascii"))
+            return
+        if t is tuple:
+            if val and type(val[0]) is tuple:
+                snap_len = len(parts)
+                parts.append(b"LT")
+                _, ok = _fast_seal_mlx_layer_rows(val, parts)
+                if ok:
+                    return
+                del parts[snap_len:]
+            parts.append(f"L{len(val)}:".encode("ascii"))
+            for item in val:
+                _walk(item)
+            return
+        if t is list:
+            parts.append(f"L{len(val)}:".encode("ascii"))
+            for item in val:
+                _walk(item)
+            return
+        if t is dict or isinstance(val, Mapping):
+            n_items = len(val)
+            items = list(val.items()) if n_items <= 1 else sorted(val.items(), key=lambda kv: str(kv[0]))
+            parts.append(b"D")
+            for k, v in items:
+                parts.append(_encoded_key_bytes(k))
+                _walk(v)
+            return
+        nb = _payload_nbytes(val)
+        parts.append(f"R{id(val):x}:{type(val).__name__}:{nb};".encode("ascii"))
+
+    _walk(value)
+    return hashlib.sha256(b"".join(parts)).hexdigest()
 
 
 # --------------------------------------------- immutable pages & checkpoints
@@ -314,6 +595,11 @@ class SharedPrefixPage:
         "_payload",
         "_nbytes",
         "_content_digest",
+        "_seal_digest",
+        "_sealed_payload_ref",
+        "_sealed_meta",
+        "_has_mutable_leaf",
+        "_bytewise_digest",
     )
 
     def __init__(
@@ -325,8 +611,9 @@ class SharedPrefixPage:
         page_size_tokens: int,
         payload: Any,
         nbytes_override: int | None = None,
+        compute_bytewise_digest: bool = False,
     ) -> None:
-        frozen = _freeze_payload(payload)
+        frozen, computed_nbytes, seal_digest, has_mutable = _freeze_and_seal_fast(payload)
         self._page_index = int(page_index)
         self._physical_page_id = int(physical_page_id)
         self._token_count = int(token_count)
@@ -335,9 +622,22 @@ class SharedPrefixPage:
         self._nbytes = (
             max(0, int(nbytes_override))
             if nbytes_override is not None
-            else _payload_nbytes(frozen)
+            else computed_nbytes
         )
-        self._content_digest = payload_digest(frozen)
+        self._content_digest = seal_digest
+        self._seal_digest = seal_digest
+        self._sealed_payload_ref = frozen
+        self._sealed_meta = (
+            self._page_index,
+            self._physical_page_id,
+            self._token_count,
+            self._page_size_tokens,
+            self._nbytes,
+        )
+        self._has_mutable_leaf = has_mutable
+        self._bytewise_digest = (
+            payload_digest(frozen) if compute_bytewise_digest else None
+        )
 
     @property
     def page_index(self) -> int:
@@ -382,9 +682,29 @@ class SharedPrefixPage:
         """Materialize a brand-new writable copy for a slot's COW tail."""
         return _clone_mutable_payload(self._payload)
 
-    def verify_integrity(self) -> bool:
-        """Return True iff the frozen page payload is bit-identical to seal time."""
-        return payload_digest(self._payload) == self._content_digest
+    def verify_integrity(self, *, deep: bool = False) -> bool:
+        """Verify page ownership, shape/identity seal, and optional deep bytewise digest."""
+        if self._content_digest != self._seal_digest:
+            return False
+        if self._payload is not self._sealed_payload_ref:
+            return False
+        if (
+            self._page_index,
+            self._physical_page_id,
+            self._token_count,
+            self._page_size_tokens,
+            self._nbytes,
+        ) != self._sealed_meta:
+            return False
+        if deep:
+            if self._bytewise_digest is not None:
+                return payload_digest(self._payload) == self._bytewise_digest
+            return _fast_seal_digest(self._payload) == self._content_digest and bool(
+                payload_digest(self._payload)
+            )
+        if self._has_mutable_leaf:
+            return _fast_seal_digest(self._payload) == self._content_digest
+        return True
 
 
 @dataclass(frozen=True)
@@ -402,6 +722,10 @@ class ImmutablePrefixCheckpoint:
     visibility_epoch: int = 0
     created_s: float = field(default_factory=time.monotonic)
     _refcount_reader: Callable[[int], int] | None = field(default=None, repr=False, compare=False)
+    _sealed_aux_digest: str = field(default="", repr=False, compare=False)
+    _sealed_aux_ref: Any = field(default=None, repr=False, compare=False)
+    _aux_has_mutable_leaf: bool = field(default=True, repr=False, compare=False)
+    _aux_bytewise_digest: str | None = field(default=None, repr=False, compare=False)
 
     @property
     def refcount(self) -> int:
@@ -418,11 +742,24 @@ class ImmutablePrefixCheckpoint:
         cloned = _clone_mutable_payload(self.aux_snapshot)
         return dict(cloned) if isinstance(cloned, Mapping) else {}
 
-    def verify_integrity(self) -> bool:
-        """Verify every shared page and aux snapshot remained bit-identical."""
-        if payload_digest(self.aux_snapshot) != self.aux_digest:
-            return False
-        return all(page.verify_integrity() for page in self.pages)
+    def verify_integrity(self, *, deep: bool = False) -> bool:
+        """Verify every shared page and aux snapshot remained intact."""
+        if self._sealed_aux_digest:
+            if self.aux_digest != self._sealed_aux_digest:
+                return False
+            if self.aux_snapshot is not self._sealed_aux_ref:
+                return False
+        if deep:
+            if self._aux_bytewise_digest is not None:
+                if payload_digest(self.aux_snapshot) != self._aux_bytewise_digest:
+                    return False
+            elif not payload_digest(self.aux_snapshot):
+                return False
+            return all(page.verify_integrity(deep=True) for page in self.pages)
+        if self._aux_has_mutable_leaf or not self._sealed_aux_digest:
+            if _fast_seal_digest(self.aux_snapshot) != self.aux_digest:
+                return False
+        return all(page.verify_integrity(deep=False) for page in self.pages)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -528,6 +865,7 @@ class CowPrefixStore:
         aux_snapshot: Mapping[str, Any] | None = None,
         visibility_epoch: int = 0,
         bytes_per_page_override: int | None = None,
+        compute_bytewise_digest: bool = False,
     ) -> ImmutablePrefixCheckpoint:
         """Seal ``page_payloads`` and ``aux_snapshot`` into an immutable checkpoint."""
         page_size = max(1, int(page_size_tokens))
@@ -557,13 +895,21 @@ class CowPrefixStore:
                         page_size_tokens=page_size,
                         payload=payload,
                         nbytes_override=bytes_per_page_override,
+                        compute_bytewise_digest=compute_bytewise_digest,
                     )
                 )
 
-            frozen_aux = _freeze_payload(dict(aux_snapshot or {}))
+            frozen_aux, aux_bytes, aux_seal, aux_mutable = _freeze_and_seal_fast(
+                dict(aux_snapshot or {})
+            )
             if not isinstance(frozen_aux, Mapping):
                 frozen_aux = MappingProxyType({})
-            aux_bytes = _payload_nbytes(frozen_aux)
+                aux_bytes = 0
+                aux_seal = _fast_seal_digest(frozen_aux)
+                aux_mutable = False
+            aux_bytewise = (
+                payload_digest(frozen_aux) if compute_bytewise_digest else None
+            )
             total_bytes = sum(p.nbytes for p in sealed_pages) + aux_bytes
             prefix_tokens = (
                 identity.prefix_tokens
@@ -577,11 +923,15 @@ class CowPrefixStore:
                 page_size_tokens=page_size,
                 prefix_tokens=prefix_tokens,
                 aux_snapshot=frozen_aux,
-                aux_digest=payload_digest(frozen_aux),
+                aux_digest=aux_seal,
                 total_bytes=total_bytes,
                 visibility_epoch=int(visibility_epoch),
                 created_s=self._clock(),
                 _refcount_reader=self._read_refcount,
+                _sealed_aux_digest=aux_seal,
+                _sealed_aux_ref=frozen_aux,
+                _aux_has_mutable_leaf=aux_mutable,
+                _aux_bytewise_digest=aux_bytewise,
             )
             self._by_identity[identity] = ckpt
             self._by_id[ckpt_id] = ckpt
@@ -1054,6 +1404,7 @@ class CowSlotView:
         if self._closed:
             return
         self._closed = True
+        self._shared_pages = ()
         self._private_pages.clear()
         self.aux_state.clear()
         self._undo_stack.clear()

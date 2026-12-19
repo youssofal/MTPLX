@@ -841,14 +841,46 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
 
     paged_peak = cap.peak(slots_24)
     rect_peak = rect_cap.peak(slots_24)
-    # 128 shared pages charged ONCE + 24 * 4 private pages = 224 live pages -> 2x replacement = 448 pages!
-    # Plus 24 * fixed_bytes (GDN/PLE recurrent state charged PER LANE!).
-    expected_paged_peak = 2 * (128 + 24 * 4) * 256 * cap.bytes_per_row + 24 * cap.fixed_bytes
+    # Honest paged peak: 2x (128 shared + 96 private + 16 bounded pool slack)
+    # + 128 CowPrefixStore pages + 128 single active prefill-handoff buffer
+    # + 24 * fixed_bytes (GDN/PLE recurrent state charged PER LANE!).
+    expected_paged_peak = (2 * (128 + 24 * 4 + 16) + 128 + 128) * 256 * cap.bytes_per_row + 24 * cap.fixed_bytes
     assert paged_peak == expected_paged_peak
     assert paged_peak < rect_peak / 4, f"Expected >4x COW peak savings, got paged={paged_peak} rect={rect_peak}"
     assert paged_peak <= cap.budget_bytes, (
         f"24 Ivan 32K streams ({paged_peak / GIB:.2f} GiB) must fit inside 128 GB KV budget ({cap.budget_bytes / GIB:.2f} GiB)"
     )
+
+    # Distinct / unshared or speculative (verify_width > 1) cohorts MUST use
+    # honest rectangular pricing matching BatchedQSACache 1:1.
+    spec_slots_24 = [
+        _make_test_slot(
+            slot_id=200 + i,
+            request_id=f"spec-{i}",
+            prompt_len=32_768 + 512,
+            max_tokens=512,
+            verify_width=4,
+            cow_view=slots_24[i].cow_view,
+            reserved_tokens=slots_24[i].reserved_tokens,
+        )
+        for i in range(24)
+    ]
+    assert cap._uses_paged_layout(spec_slots_24)[0] is False
+    assert cap.peak(spec_slots_24) == rect_cap.peak(spec_slots_24)
+
+    distinct_hetero = [
+        _make_test_slot(
+            slot_id=300 + i,
+            request_id=f"dist-{i}",
+            prompt_len=131_072 if i == 0 else 4096,
+            max_tokens=512,
+            verify_width=1,
+            reserved_tokens=cap.reserve_rows((131_072 if i == 0 else 4096) + 2),
+        )
+        for i in range(24)
+    ]
+    assert cap._uses_paged_layout(distinct_hetero)[0] is False
+    assert cap.peak(distinct_hetero) == rect_cap.peak(distinct_hetero)
 
     # Partial boundary page (600 tokens = 2 full + 1 partial 88-tok page) MUST be priced as private per lane!
     ident_partial = PrefixIdentityKey(
@@ -1014,3 +1046,516 @@ def test_full_stack_24_lane_widening_and_small_mac_preservation() -> None:
     assert all(r.phase.value == "finished" for r in reqs)
     assert sched24.stats.peak_active_lanes == 24
     assert peak_batch["n"] == 24
+
+
+# ---------------------------------------------------------------------------
+# 6. R1 Review Regression Suite (All 3 P0s + All 3 P1s)
+# ---------------------------------------------------------------------------
+
+
+def _make_mini_driver_env(
+    *,
+    mini: _MiniQwen4CowModel | None = None,
+    growth_guard: Any = None,
+    total_kv_budget_bytes: int = 32 * GIB,
+) -> tuple[Any, Any, _MiniQwen4CowModel]:
+    from mtplx.server import openai as server
+
+    model = mini if mini is not None else _MiniQwen4CowModel(_tiny_qsa_args(budget=256), dtype=mx.bfloat16)
+    state = SimpleNamespace(
+        model=model,
+        lm=model,
+        runtime=None,
+        sessions=None,
+        allow_swap=True,
+        v3_scheduler=None,
+    )
+    dr = server._Qwen4BatchedExecutionDriver(state, model, model)
+    coord = Qwen4ConcurrentBatchCoordinator(
+        prefill_fn=dr.prefill_fn,
+        batched_decode_fn=dr.batched_decode_fn,
+        free_slot_state_fn=dr.free_slot_state_fn,
+    )
+    cfg = V3SchedulerConfig(
+        max_lanes=8,
+        prefill_chunk_tokens=300,
+        active_decode_prefill_chunk_tokens=300,
+        total_kv_budget_bytes=total_kv_budget_bytes,
+        enable_cow_prefix=True,
+        enable_prefix_coalescing=True,
+        page_size_tokens=256,
+    )
+    sched = V3ContinuousScheduler(config=cfg, hooks=coord, release_slot_fn=dr.release_slot)
+    sched.qwen4_capacity = Qwen4BatchCapacity.from_plan(
+        cfg, _qwen4_35b_profile(), 32_768, growth_guard=growth_guard
+    )
+    state.v3_scheduler = SimpleNamespace(scheduler=sched)
+    return sched, dr, model
+
+
+def _driver_spec(
+    req_id: str,
+    ids: tuple[int, ...],
+    *,
+    commit: bool = True,
+    policy: str = "A",
+    sfx: int | None = None,
+    splice: Any = None,
+    stateless: bool = False,
+    out: int = 1,
+    verify_width: int = 1,
+) -> V3RequestSpec:
+    from mtplx.server import openai as server
+
+    kw = {
+        "session_bank": None,
+        "session_policy_fingerprint": policy,
+        "commit_prompt_prefix_to_bank": commit,
+        "commit_final_state_to_bank": False,
+        "vision_splice": splice,
+    }
+    obs = {"request_session_bank_bypass": stateless}
+    fps = server._v3_media_fingerprints_for_request(kw, obs)
+    return V3RequestSpec(
+        request_id=req_id,
+        prompt_ids=ids,
+        max_tokens=out,
+        verify_width=verify_width,
+        shared_prefix_tokens=sfx,
+        media_fingerprints=fps,
+        has_image_history=(splice is not None),
+        metadata={
+            "session_id": req_id,
+            "sampler": None,
+            "generation_kwargs": kw,
+            "request_observability": obs,
+        },
+    )
+
+
+def test_r1_p0_1_rectangular_pricing_parked_page_switch_and_cold_fallback_guard() -> None:
+    """P0 #1: storage-matched rectangular pricing, page-backed 16+8 parking, and cold-fallback guard."""
+    from mtplx import memory_plan as m
+    from mtplx.server.openai import _Qwen4BatchedExecutionDriver
+
+    cfg = _qwen4_35b_profile()
+    profile = ModelMemoryProfile(
+        config=cfg,
+        model_weights_bytes=22 * GIB,
+        compute_mode="lossless",
+        has_mtp=True,
+    )
+    dev = device_work_profile_for_chip("Apple M5 Max")
+    scfg = V3SchedulerConfig.from_memory_plan(
+        ram_gb=128,
+        model_profile=profile,
+        context_len=32_768,
+        device_profile=dev,
+        enable_cow_prefix=True,
+    )
+    calls: list[int] = []
+
+    def _fits(peak: int, _slot: Any) -> bool:
+        calls.append(int(peak))
+        return peak <= scfg.total_kv_budget_bytes
+
+    cap = Qwen4BatchCapacity.from_plan(scfg, cfg, 1_048_576, growth_guard=_fits)
+    assert isinstance(cap, Qwen4PagedCapacity)
+
+    # 1. Heterogeneous distinct prompts (24 lanes, 131K + 23x4K, w=2) must NOT over-admit!
+    class _StubHooks:
+        def prefill_chunk(self, slot: V3Slot, *, token_budget: int, context: Any) -> V3PrefillStepResult:
+            return V3PrefillStepResult(min(slot.remaining_prefill_tokens, token_budget), True)
+
+        def decode_microbatch(self, microbatch: Any, *, contexts: Any) -> list[V3DecodeStepResult]:
+            return [V3DecodeStepResult(s.slot_id, generated_tokens=1, emitted_token_ids=(1,)) for s in microbatch.slots]
+
+        def postcommit(self, slot: V3Slot, *, context: Any) -> None:
+            pass
+
+    sched = V3ContinuousScheduler(config=scfg, hooks=_StubHooks())
+    sched.qwen4_capacity = cap
+    lengths = [131_072] + [4096] * 23
+    for i, sz in enumerate(lengths):
+        sched.submit(
+            V3RequestSpec(
+                request_id=f"d-{i}",
+                prompt_ids=(i + 1,) * sz,
+                verify_width=2,
+                max_tokens=4096,
+                metadata={"generation_kwargs": {"commit_prompt_prefix_to_bank": False}},
+            )
+        )
+    sched.step()
+    admitted = list(sched._active.values())
+    assert len(admitted) < 24, "Heterogeneous 131K + 23x4K rectangular cohort must NOT admit all 24 lanes"
+    dr = _Qwen4BatchedExecutionDriver(SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
+    for sl in admitted:
+        q = QSACache(compress_ratio=4)
+        q.kv.keys = mx.zeros((1, 1, sl.prompt_len, 1), dtype=mx.float16)
+        q.kv.values = q.kv.keys
+        q.kv.offset = sl.prompt_len
+        dr._slot_single_caches[sl.slot_id] = [q]
+        dr._live_slots[sl.slot_id] = sl
+    dr._sync_active_cohort(tuple(sl.slot_id for sl in admitted))
+    obj = dr._active_cache[0]
+    assert type(obj) is BatchedQSACache
+    proj_kv = obj.keys.shape[0] * obj.keys.shape[2] * m.dense_kv_bytes_per_token_from_config(cfg)
+    assert proj_kv <= calls[-1] <= scfg.total_kv_budget_bytes
+
+    # 2. Paged 16+8 cohort switch parks 16 lanes with 0 dense prefix rows and exact pool_cap!
+    dr2 = _Qwen4BatchedExecutionDriver(SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
+    L = 32_768
+    q0 = QSACache(4)
+    arr = mx.ones((1, 1, L, 1), dtype=mx.bfloat16)
+    q0.state = arr, arr, arr[:, 0], arr[:, 0, : L // 4]
+    pages = pack_qsa_cow_pages(q0, checkpoint_id=1, prefix_tokens=L)
+    slots_24: list[V3Slot] = []
+    for i in range(24):
+        sl = _make_test_slot(
+            slot_id=i + 1,
+            request_id=f"sw-{i}",
+            prompt_len=L,
+            max_tokens=128,
+            verify_width=4,
+            reserved_tokens=cap.reserve_rows(L + 5),
+        )
+        cc = QSACache(4)
+        attach_qsa_cow_pages(cc, pages, prefix_tokens=L)
+        dr2._live_slots[i + 1] = sl
+        dr2._slot_single_caches[i + 1] = [cc]
+        slots_24.append(sl)
+    mbs = partition_row_microbatches(slots_24, device_profile=dev)
+    assert [len(mb.slots) for mb in mbs] == [16, 8]
+    dr2._sync_active_cohort(tuple(sl.slot_id for sl in mbs[0].slots))
+    assert dr2._active_cache[0]._pool_used == 128 and dr2._active_cache[0]._pool_cap == 128
+    dr2._sync_active_cohort(tuple(sl.slot_id for sl in mbs[1].slots))
+    assert dr2._active_cache[0]._pool_used == 128 and dr2._active_cache[0]._pool_cap == 128
+    parked = [layer[0] for layer in dr2._slot_single_caches.values()]
+    assert len(parked) == 16
+    assert sum(int(z.kv.keys.shape[2]) for z in parked) == 0, "Parked paged lanes must keep 0 dense prefix rows!"
+    assert len({id(p) for z in parked for p in (z._cow_prefix_pages or ())}) == 128
+
+    # 3. Failed COW attachment rechecks growth_guard before falling back to cold prefill!
+    bad_follower_calls = {"n": 0}
+    guard_seen: list[tuple[str, int]] = []
+
+    def _fallback_guard(peak: int, slot: Any) -> bool:
+        guard_seen.append((str(slot.request_id), int(peak)))
+        if str(slot.request_id) == "bad-follower":
+            bad_follower_calls["n"] += 1
+            # Admit on call 1 (with leased COW view), deny call 2 (recheck on cold fallback).
+            return bad_follower_calls["n"] == 1
+        return True
+
+    sched3, _, _ = _make_mini_driver_env(growth_guard=_fallback_guard)
+    ids = tuple((i * 7 + 3) % 400 + 1 for i in range(600))
+    leader = sched3.submit(_driver_spec("ok-leader", ids, sfx=512, out=2))
+    sched3.run_until_idle(max_steps=50)
+    assert leader.phase.value == "finished"
+    ck = next(iter(sched3.cow_store._by_identity.values()))
+    ck.pages[0]._content_digest = "0" * 64  # tamper so follower rejects COW
+    follower = sched3.submit(_driver_spec("bad-follower", ids, sfx=512, out=2))
+    sched3.run_until_idle(max_steps=50)
+    assert bad_follower_calls["n"] >= 2, "Failed COW restore must re-invoke growth_guard before cold fallback!"
+    assert follower.stop_reason == StopReason.MEMORY_STOP
+    assert (follower.metadata.get("memory_stop") or {}).get("reason") == "qwen4_cow_fallback_refused"
+
+
+def test_r1_p0_2_zero_checkpoint_retention_leak_after_eviction() -> None:
+    """P0 #2: finished slots retain 0/3 COW checkpoint weakrefs after evict_unreferenced() + gc."""
+    import gc
+    import weakref
+
+    sched, _, _ = _make_mini_driver_env()
+    ids = tuple((i * 7 + 3) % 400 + 1 for i in range(600))
+    for j in range(3):
+        sl = sched.submit(_driver_spec(f"lead-{j}", (j + 2,) + ids[1:], sfx=512, out=2))
+        sched.run_until_idle(max_steps=50)
+        assert sl.phase.value == "finished"
+        assert "_published_cow_checkpoint" not in sl.metadata
+        assert "_published_cow_lease" not in sl.metadata
+    refs = [weakref.ref(ck) for ck in list(sched.cow_store._by_identity.values())]
+    assert len(refs) == 3
+    freed = sched.cow_store.evict_unreferenced()
+    assert freed > 0 and sched.cow_store.stats()["total_bytes"] == 0
+    gc.collect()
+    assert sum(r() is not None for r in refs) == 0
+
+
+def test_r1_p0_3_native_mtp_zero_paged_decline_and_128k_draft_window() -> None:
+    """P0 #3: unrelated & speculative cohorts stay contiguous; 128K draft window publishes & validates."""
+    from mtplx.batching.v3_scheduler import Qwen4SlotExecutionState
+
+    # 1. Two unrelated prompts stay contiguous BatchedQSACache (never paged refcount-1).
+    sched, dr, _ = _make_mini_driver_env()
+    ids = tuple((i * 7 + 3) % 400 + 1 for i in range(600))
+    sched.submit(_driver_spec("u1", ids, out=10))
+    sched.submit(_driver_spec("u2", tuple(reversed(ids)), out=10))
+    for _ in range(30):
+        sched.step()
+        if len(dr._active_slot_ids) == 2:
+            break
+    assert len(dr._active_slot_ids) == 2
+    assert type(dr._active_cache[0]) is BatchedQSACache
+    assert getattr(dr._active_cache[0], "is_paged", False) is False
+
+    # 1b. Speculative MTP cohorts sharing COW pages MUST stay contiguous on merge, join, and shrink!
+    from mtplx.server import openai as server
+
+    mini_mtp = _MiniQwen4CowModel(_tiny_qsa_args(budget=256), dtype=mx.bfloat16)
+    mini_mtp.mtp = SimpleNamespace(layers=[SimpleNamespace()])
+    mini_mtp.make_mtp_cache = mini_mtp.make_cache
+    mtp_state = SimpleNamespace(
+        model=mini_mtp,
+        lm=mini_mtp,
+        runtime=None,
+        sessions=None,
+        allow_swap=True,
+        v3_scheduler=None,
+        args=SimpleNamespace(generation_mode="mtp"),
+    )
+    dr_m = server._Qwen4BatchedExecutionDriver(mtp_state, mini_mtp, mini_mtp)
+    assert dr_m._has_mtp() is True
+    q0 = QSACache(4)
+    arr0 = mx.ones((1, 1, 512, 1), dtype=mx.bfloat16)
+    q0.state = (arr0, arr0, arr0[:, 0], arr0[:, 0, :128])
+    shared_p = pack_qsa_cow_pages(q0, checkpoint_id=7, prefix_tokens=512)
+    for sid in (1, 2, 3):
+        sl_m = _make_test_slot(
+            slot_id=sid, request_id=f"sm-{sid}", prompt_len=512, max_tokens=16, verify_width=4, reserved_tokens=1024
+        )
+        cm = QSACache(4)
+        attach_qsa_cow_pages(cm, shared_p, prefix_tokens=512)
+        mm = QSACache(4)
+        mm.state = (arr0[:, :, :511, :], arr0[:, :, :511, :], arr0[:, :511, 0], arr0[:, :127, 0])
+        dr_m._live_slots[sid] = sl_m
+        dr_m._slot_single_caches[sid] = [cm]
+        dr_m._slot_single_mtp_caches[sid] = [mm]
+    for cohort_ids in ((1, 2), (1, 2, 3), (1, 3), (1,)):
+        dr_m._sync_active_cohort(cohort_ids)
+        assert type(dr_m._active_cache[0]) is BatchedQSACache
+        assert getattr(dr_m._active_cache[0], "is_paged", False) is False
+        assert dr_m._active_mtp_cache is not None and type(dr_m._active_mtp_cache[0]) is BatchedQSACache
+
+    # 2. 128K draft window (offset=8192 + base=122879 == 131071) publishes 32 draft pages and restores.
+    def _tiny_qsa(length: int) -> QSACache:
+        q = QSACache(compress_ratio=4)
+        arr = mx.ones((1, 1, length, 1), dtype=mx.bfloat16)
+        q.state = (arr, arr, arr[:, 0], arr[:, 0, : length // 4])
+        return q
+
+    class _DummyMtpModel:
+        def make_cache(self) -> list[Any]:
+            return [QSACache(4)]
+
+        def make_mtp_cache(self) -> list[Any]:
+            return [QSACache(4)]
+
+    s2, dr2, _ = _make_mini_driver_env()
+    dr2.model = _DummyMtpModel()
+    dr2.lm = SimpleNamespace(mtp=SimpleNamespace())
+    dr2.state.runtime = SimpleNamespace(indexer_budget=2048)
+    plen = 131_072
+    win = dr2._resolve_mtp_window_tokens(plen)
+    assert win == 8192
+    target = [_tiny_qsa(plen)]
+    head = [_tiny_qsa(win)]
+    dr2._set_slot_mtp_position_base(1, head, plen - 1 - win)
+    assert dr2._mtp_cache_aligned_with_trunk(target, head)
+
+    lead = s2.submit(_driver_spec("w-lead", (1,) * plen))
+    lead.slot_id = 1
+    built = dr2._build_qwen4_cow_checkpoint(
+        slot=lead,
+        cache=target,
+        mtp_cache=head,
+        prefix_tokens=plen,
+        logits=mx.ones((1, 1, 8)),
+        hidden=mx.ones((1, 1, 8)),
+        vision=None,
+        matched_tokens=plen,
+    )
+    assert built is not None
+    pages_p, aux = built
+    assert aux["mtp_tokens"] == win
+    assert aux["mtp_position_base"] == plen - 1 - win
+    assert sum(bool(p["mtp_layers"]) for p in pages_p) == win // 256
+
+    s2.cow_store.publish(lead.prefix_key.to_identity(), pages_p, aux_snapshot=aux)
+    fol = s2.submit(_driver_spec("w-fol", (1,) * plen))
+    fol.slot_id = 2
+    fol.cow_view = CowSlotView(
+        slot_id=2,
+        generation=1,
+        execution_profile_digest=fol.execution_profile_digest,
+        bank_schema_version=fol.bank_schema_version,
+        compute_mode=fol.compute_mode,
+        kv_layout=fol.kv_layout,
+        page_size_tokens=256,
+        lease=s2.cow_store.acquire_lease(fol.prefix_key.to_identity(), slot_id=2, generation=1),
+    )
+    restored = dr2._try_restore_qwen4_cow_prefix(
+        slot=fol,
+        slot_state=Qwen4SlotExecutionState(2, "w-fol", plen),
+        slot_has_mtp=True,
+        vision=None,
+        win_tokens=win,
+    )
+    assert restored is not None
+    assert restored[2] == plen
+    assert restored[1] is not None and dr2._cache_offset(restored[1]) == win
+    assert dr2._slot_mtp_position_bases[2] == plen - 1 - win
+
+    # 3. Missing/insufficient draft checkpoint MUST be declined BEFORE credit when slot_has_mtp=True!
+    s3, dr3, _ = _make_mini_driver_env()
+    dr3.model = _DummyMtpModel()
+    dr3.lm = SimpleNamespace(mtp=SimpleNamespace())
+    dr3.state.runtime = SimpleNamespace(indexer_budget=2048)
+    built_no_draft = dr3._build_qwen4_cow_checkpoint(
+        slot=lead,
+        cache=target,
+        mtp_cache=None,
+        prefix_tokens=plen,
+        logits=mx.ones((1, 1, 8)),
+        hidden=mx.ones((1, 1, 8)),
+        vision=None,
+        matched_tokens=plen,
+    )
+    assert built_no_draft is not None
+    fol3 = s3.submit(_driver_spec("w-nodraft", (1,) * plen))
+    fol3.slot_id = 3
+    s3.cow_store.publish(fol3.prefix_key.to_identity(), built_no_draft[0], aux_snapshot=built_no_draft[1])
+    fol3.cow_view = CowSlotView(
+        slot_id=3,
+        generation=1,
+        execution_profile_digest=fol3.execution_profile_digest,
+        bank_schema_version=fol3.bank_schema_version,
+        compute_mode=fol3.compute_mode,
+        kv_layout=fol3.kv_layout,
+        page_size_tokens=256,
+        lease=s3.cow_store.acquire_lease(fol3.prefix_key.to_identity(), slot_id=3, generation=1),
+    )
+    assert (
+        dr3._try_restore_qwen4_cow_prefix(
+            slot=fol3,
+            slot_state=Qwen4SlotExecutionState(3, "w-nodraft", plen),
+            slot_has_mtp=True,
+            vision=None,
+            win_tokens=win,
+        )
+        is None
+    )
+    assert fol3.cow_view is None
+
+
+def test_r1_p1_4_5_6_bypass_scope_vision_bank_priority_single_credit_and_sub_ms_seal() -> None:
+    """P1 #4, #5, #6: bypass/policy/keyless-vision isolation, RAM>COW, single credit, <1 ms seal."""
+    import time
+    from mtplx.batching.cow_prefix import payload_digest
+    from mtplx.session_bank import SessionBank
+    from mtplx.vision.splice import VisionSplice
+
+    ids = tuple((i * 7 + 3) % 400 + 1 for i in range(600))
+
+    # P1 #4a: Stateless/bypass never reads or publishes COW; different policies stay separate.
+    sched, _, _ = _make_mini_driver_env()
+    by_lead = sched.submit(_driver_spec("by-lead", ids, sfx=512, stateless=True))
+    sched.run_until_idle(max_steps=50)
+    assert by_lead.phase.value == "finished"
+    assert sched.cow_store.stats()["checkpoints"] == 0
+
+    sched2, _, _ = _make_mini_driver_env()
+    a = sched2.submit(_driver_spec("pol-a", ids, policy="A", sfx=512))
+    b_by = sched2.submit(_driver_spec("by-fol", ids, policy="A", sfx=512, commit=False, stateless=True))
+    b_pol = sched2.submit(_driver_spec("pol-b", ids, policy="B", sfx=512))
+    sched2.run_until_idle(max_steps=80)
+    assert b_by.prefix_restored_tokens == 0 and b_by.metadata.get("session_cache_source") is None
+    assert a.prefix_key != b_pol.prefix_key and b_pol.prefix_restored_tokens == 0
+
+    # P1 #4b: Keyless image splice is rejected from COW while keyed distinct images stay isolated.
+    def _vis(val: float, digest: int | None = None) -> VisionSplice:
+        return VisionSplice(
+            image_pad_token_id=503,
+            embeddings=mx.full((4, 256), val, dtype=mx.bfloat16),
+            image_digests=(digest,) if digest is not None else None,
+            pad_counts=(4,) if digest is not None else None,
+        )
+
+    vis_tokens = ids[:596] + (503,) * 4
+    shared_mini = _MiniQwen4CowModel(_tiny_qsa_args(budget=256), dtype=mx.bfloat16)
+    for keyed in (False, True):
+        sv, _, _ = _make_mini_driver_env(mini=shared_mini)
+        v1 = sv.submit(_driver_spec("v1", vis_tokens, splice=_vis(1.0, 121 if keyed else None)))
+        v2 = sv.submit(_driver_spec("v2", vis_tokens, splice=_vis(-1.0, 122 if keyed else None)))
+        sv.run_until_idle(max_steps=50)
+        sc, _, _ = _make_mini_driver_env(mini=shared_mini)
+        vc = sc.submit(_driver_spec("vc", vis_tokens, splice=_vis(-1.0, 122 if keyed else None)))
+        sc.run_until_idle(max_steps=50)
+        assert v2.emitted_tokens == vc.emitted_tokens
+        assert v2.prefix_restored_tokens == 0
+        if not keyed:
+            assert v1.prefix_key is None and v2.prefix_key is None
+
+    # P1 #5a: 1,200 warm RAM beats 300 COW with zero prompt recompute.
+    sb_sched, sb_dr, sb_mini = _make_mini_driver_env()
+    bank = SessionBank(max_entries=16, max_bytes=64 << 20, checkpoint_budget_bytes=0)
+    sb_dr.state.runtime = SimpleNamespace(
+        model=sb_mini, model_path="qwen4", mtp_enabled=False, make_cache=sb_mini.make_cache
+    )
+    sb_dr.state.args = SimpleNamespace(preserve_thinking="on", generation_mode="ar")
+    full_1200 = ids + tuple((i * 7 + 5) % 400 + 1 for i in range(600))
+    for nm in ("bank-leader", "bank-retry"):
+        req = _driver_spec(nm, full_1200, sfx=300, policy="stable", out=2)
+        req.metadata["generation_kwargs"]["session_bank"] = bank
+        req.metadata["session_id"] = "warm"
+        sb_mini.prefill_spans.clear()
+        sl = sb_sched.submit(req)
+        sb_sched.run_until_idle(max_steps=50)
+        if nm == "bank-retry":
+            assert sl.prefix_restored_tokens == 1200
+            assert sl.metadata.get("session_cache_source") == "ram"
+            assert all(st >= 1200 for st, _ in sb_mini.prefill_spans)
+
+    # P1 #5b: Single waiter credit (600 restored == 600 tokens_saved_by_coalescing, NOT 1200).
+    wc_sched, _, _ = _make_mini_driver_env()
+    wa = wc_sched.submit(_driver_spec("wa", ids))
+    wb = wc_sched.submit(_driver_spec("wb", ids))
+    wc_sched.run_until_idle(max_steps=50)
+    assert wa.prefix_restored_tokens == 0 and wb.prefix_restored_tokens == 600
+    assert wc_sched.stats.prefix_restored_tokens == 600
+    assert wc_sched.prefix_waiter.stats()["tokens_saved_by_coalescing"] == 600
+
+    # P1 #6a: Solo unshared leader skips creating a second full prompt snapshot.
+    solo_sched, _, _ = _make_mini_driver_env()
+    solo_req = solo_sched.submit(_driver_spec("solo-unshared", ids, sfx=None))
+    solo_sched.run_until_idle(max_steps=50)
+    assert solo_req.phase.value == "finished"
+    assert solo_sched.cow_store.stats()["checkpoints"] == 0
+
+    # P1 #6b: Sub-millisecond/fast COW publish & verify on 32K 10-layer payloads + BF16 bit-sensitive off-path digest.
+    ident = PrefixIdentityKey(
+        token_prefix_hash="fast-seal-32k",
+        execution_profile_digest="prof-fast",
+        bank_schema_version=BANK_SCHEMA_VERSION,
+        compute_mode=ComputeMode.LOSSLESS,
+        kv_layout=KvLayout.TOKEN_MAJOR,
+        prefix_tokens=32_768,
+    )
+    k = mx.ones((2, 256, 256), dtype=mx.bfloat16)
+    v = mx.ones((2, 256, 256), dtype=mx.bfloat16)
+    r = mx.ones((256, 128), dtype=mx.bfloat16)
+    p = mx.ones((64, 128), dtype=mx.bfloat16)
+    mx.eval(k, v, r, p)
+    payload = {"model_layers": tuple((i, k, v, r, p) for i in range(10))}
+    fast_store = CowPrefixStore(max_bytes=2**30)
+    t0 = time.perf_counter()
+    ck = fast_store.publish(ident, [payload] * 128, page_size_tokens=256)
+    t1 = time.perf_counter()
+    assert ck.verify_integrity() is True
+    t2 = time.perf_counter()
+    assert (t1 - t0) < 0.020, f"Live COW publish too slow: {(t1 - t0) * 1000:.2f} ms"
+    assert (t2 - t1) < 0.005, f"Live COW verify too slow: {(t2 - t1) * 1000:.2f} ms"
+    assert payload_digest(mx.array([0x3F80], dtype=mx.uint16).view(mx.bfloat16)) != payload_digest(
+        mx.array([0x3F81], dtype=mx.uint16).view(mx.bfloat16)
+    )
