@@ -316,10 +316,23 @@ def test_explicit_metal_limit_is_the_engine_budget_both_ways() -> None:
     assert plan.usable_source == "metal_limit"
     assert "engine budget 80.0G (Metal limit)" in describe_plan(plan)
     assert "MTPLX_MEMORY_LIMIT_BYTES" not in " ".join(plan.notes)
+    # Physical OS headroom floor clamps over-RAM explicit limits identically
+    # to admission_envelope_bytes (96 GiB - 12 GiB system reserve = 84 GiB)
+    # so startup never advertises more context than admission permits.
     capped = _plan(
         96, weights=weights, usable_bytes_override=120 * GIB, usable_bytes_explicit=True
     )
-    assert capped.usable_bytes == RAM[96]
+    assert capped.usable_bytes == 84 * GIB
+    assert capped.usable_source == "metal_limit"
+    # Explicit opt-out preserves the legacy raw allocator ceiling.
+    raw_capped = _plan(
+        96,
+        weights=weights,
+        usable_bytes_override=120 * GIB,
+        usable_bytes_explicit=True,
+        enforce_os_headroom_floor=False,
+    )
+    assert raw_capped.usable_bytes == RAM[96]
 
 
 def test_default_metal_limit_stays_under_the_formula() -> None:

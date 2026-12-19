@@ -211,6 +211,7 @@ ADVANCED_COMMANDS = {
         ("model architectures", "Architecture support matrix"),
         ("model qa-architectures", "Synthetic MTP architecture compatibility QA"),
         ("model publish-check", "Staging readiness check"),
+        ("optimize-ngram", "Build an optional interleaved SSD n-gram row cache"),
         ("profiles", "List MTPLX runtime profiles"),
         ("setup", "Prepare config and the model cache"),
         ("init", "Initialize MTPLX user config without importing MLX"),
@@ -1393,6 +1394,12 @@ def cmd_stop_public(args: argparse.Namespace) -> int:
 
 def cmd_gc_public(args: argparse.Namespace) -> int:
     from .commands.public import cmd_gc_public as handler
+
+    return handler(args)
+
+
+def cmd_optimize_ngram_public(args: argparse.Namespace) -> int:
+    from .commands.public import cmd_optimize_ngram_public as handler
 
     return handler(args)
 
@@ -4027,6 +4034,57 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="Emit machine-readable JSON"
     )
     gc_p.set_defaults(func=cmd_gc_public)
+
+    optimize_ngram_p = sub.add_parser(
+        "optimize-ngram",
+        help="Build an optional bit-exact interleaved SSD cache for an n-gram table",
+        description=(
+            "Build an optional local interleaved n-gram row cache so SSD PLE "
+            "lookups read weights, scales, and biases in one IO span. "
+            "The original model pack stays untouched; caches stored in "
+            "MTPLX_NGRAM_CACHE_DIR or ~/.mtplx/ngram-cache are auto-discovered "
+            "by MTPLX (remove the cache file to revert)."
+        ),
+    )
+    optimize_ngram_p.add_argument(
+        "source",
+        metavar="MODEL_OR_NGRAM_PATH",
+        help="Path to a model directory or ngram-table.safetensors file.",
+    )
+    optimize_ngram_p.add_argument(
+        "--out",
+        "-o",
+        metavar="CACHE_DIR_OR_FILE",
+        default=None,
+        help=(
+            "External cache directory or .safetensors file path for the derived "
+            "interleaved cache (default: MTPLX_NGRAM_CACHE_DIR or "
+            "~/.mtplx/ngram-cache). Must be outside the model directory."
+        ),
+    )
+    optimize_ngram_p.add_argument(
+        "--chunk-rows",
+        type=_positive_int,
+        default=262144,
+        help="Rows processed per bounded-memory chunk (default: 262144).",
+    )
+    optimize_ngram_p.add_argument(
+        "--min-free-gib",
+        type=float,
+        default=60.0,
+        help="Minimum free disk space in GiB required on the output volume (default: 60).",
+    )
+    optimize_ngram_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate source, destination, and disk preflight without writing files.",
+    )
+    optimize_ngram_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON.",
+    )
+    optimize_ngram_p.set_defaults(func=cmd_optimize_ngram_public)
 
     settings_p = sub.add_parser(
         "settings",

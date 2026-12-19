@@ -317,13 +317,6 @@ AGENT_CLIENT_LANE_DEFAULTS: dict[str, dict[str, Any]] = {
 _OPENCODE_HIGH_MEMORY_THRESHOLD_BYTES = 96 * 1024**3
 _OPENCODE_HIGH_MEMORY_MAX_BYTES = "24G"
 _OPENCODE_HIGH_MEMORY_PER_SESSION_BYTES = "16G"
-_OPENCODE_DEFAULT_MAX_ENTRIES = "6"
-# 2026-07-04 multitask finding: one busy OpenCode conversation banked 13
-# entries (20.6 GB) before prefix-supersede landed; 16 slots left nothing for
-# a second or third project. With supersede a conversation settles around
-# 2-4 live entries, so 32 slots hold several projects warm while the 24G
-# byte budget remains the real guard.
-_OPENCODE_HIGH_MEMORY_MAX_ENTRIES = "32"
 
 
 def _detect_total_ram_bytes_for_opencode_defaults() -> int | None:
@@ -349,10 +342,11 @@ def _opencode_memory_env_defaults() -> dict[str, str]:
 
     One block for OpenCode, Pi and Hermes from every entry point, in
     lockstep with the app's codingAgentRuntimeEnvironment: the long-context
-    route (route only, issue #228), block-prefix restore, 6 or 32 bank
-    entries by RAM, "auto" bank budgets (founder memory ruling 2026-07-05),
-    the live-frontier pair, hybrid tool prompts. The read-inspection
-    compaction battery stays gone (#282).
+    route (route only, issue #228), block-prefix restore, automatic session
+    bank entry cap owned by the engine (no launcher preset hard cap), "auto"
+    bank budgets (founder memory ruling 2026-07-05), the live-frontier pair,
+    hybrid tool prompts. The read-inspection compaction battery stays gone
+    (#282).
     """
 
     from mtplx.launch_lane import agent_env_block
@@ -4118,6 +4112,801 @@ def cmd_gc_public(args: Any) -> int:
         lines.append("Re-run with --apply to delete.")
     emit(report, lines=lines)
     return 0
+
+
+OPTIMIZE_NGRAM_MIN_FREE_GIB_FLOOR = 60.0
+_OPTIMIZE_NGRAM_HEADER_RESERVE_BYTES = 64 * 1024
+_OPTIMIZE_NGRAM_CACHE_DIR_ENV = "MTPLX_NGRAM_CACHE_DIR"
+_OPTIMIZE_NGRAM_MANIFEST_FILENAME = "ngram-cache-manifest.json"
+
+
+class _StandaloneNgramLockError(RuntimeError):
+    """Compatibility fallback lock error when running standalone before N2 merges."""
+
+
+class _StandaloneNgramDiskSpaceError(OSError):
+    """Compatibility fallback disk-space error when running standalone before N2 merges."""
+
+
+def _existing_disk_probe_dir(path: Path) -> Path:
+    cursor = path
+    while not cursor.exists() and cursor.parent != cursor:
+        cursor = cursor.parent
+    return cursor
+
+
+def _standalone_default_ngram_cache_dir(output_dir: Path | str | None = None) -> Path:
+    if output_dir is not None:
+        return Path(output_dir).expanduser().resolve()
+    raw = (os.environ.get(_OPTIMIZE_NGRAM_CACHE_DIR_ENV) or "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (Path.home() / ".mtplx" / "ngram-cache").resolve()
+
+
+def _standalone_is_segmented_ngram_name(name: str) -> bool:
+    return name.startswith("ngram-table-shard-") or (
+        name.startswith("ngram-table-layer-") and "-shard-" in name
+    )
+
+
+def _standalone_update_ngram_manifest(
+    cache_dir: Path,
+    source: Path,
+    cache_file: Path,
+    source_identity: dict[str, Any],
+) -> None:
+    import uuid
+
+    manifest_path = cache_dir / _OPTIMIZE_NGRAM_MANIFEST_FILENAME
+    manifest: dict[str, Any] = {"version": 1, "entries": {}}
+    if manifest_path.is_file():
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("entries"), dict):
+                manifest = raw
+        except (OSError, ValueError, TypeError):
+            pass
+    entries = dict(manifest.get("entries") or {})
+    entries[str(source.resolve())] = {
+        "cache_path": str(cache_file.resolve()),
+        "source": dict(source_identity),
+        "updated_at": time.time(),
+    }
+    payload = {"version": 1, "entries": entries}
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp = cache_dir / f".{_OPTIMIZE_NGRAM_MANIFEST_FILENAME}.tmp-{uuid.uuid4().hex}"
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        with tmp.open("rb") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp, manifest_path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _standalone_optimize_ngram_for_model(
+    ngram_row_layout: Any,
+    model_dir: Path | str,
+    *,
+    output_dir: Path | str | None = None,
+    output_path: Path | str | None = None,
+    dry_run: bool = False,
+    min_free_gib: float = OPTIMIZE_NGRAM_MIN_FREE_GIB_FLOOR,
+    chunk_rows: int = 262144,
+) -> dict[str, Any]:
+    """Compatibility fallback mirroring N2's ``optimize_ngram_for_model`` contract.
+
+    Used ONLY when ``mtplx.ngram_row_layout.optimize_ngram_for_model`` is not
+    yet present on an unmerged branch. Once N2 is present, the CLI delegates
+    directly to ``ngram_row_layout.optimize_ngram_for_model``.
+    """
+    import fcntl
+    import hashlib
+    import uuid
+
+    if output_dir is not None and output_path is not None:
+        raise ValueError("Specify at most one of output_dir or output_path")
+
+    target = Path(model_dir).expanduser().resolve()
+    if target.is_file():
+        if _standalone_is_segmented_ngram_name(target.name):
+            return {
+                "status": "skipped_segmented",
+                "optimized": False,
+                "reused": False,
+                "dry_run": bool(dry_run),
+                "reason": "segmented_source_preserved",
+                "source": None,
+                "sources": [str(target)],
+                "output": None,
+                "estimated_output_bytes": 0,
+                "min_free_gib": float(min_free_gib),
+            }
+        source = target
+        pack_dir = target.parent.resolve()
+    elif target.is_dir():
+        layer_shards = sorted(target.glob("ngram-table-layer-*-shard-*.safetensors"))
+        shared_shards = sorted(target.glob("ngram-table-shard-*.safetensors"))
+        per_layer = sorted(target.glob("ngram-table-layer-*.safetensors"))
+        if layer_shards or shared_shards or len(per_layer) > 1:
+            seg_paths = layer_shards or shared_shards or per_layer
+            return {
+                "status": "skipped_segmented",
+                "optimized": False,
+                "reused": False,
+                "dry_run": bool(dry_run),
+                "reason": "segmented_source_preserved",
+                "source": None,
+                "sources": [str(p.resolve()) for p in seg_paths],
+                "output": None,
+                "estimated_output_bytes": 0,
+                "min_free_gib": float(min_free_gib),
+            }
+        if len(per_layer) == 1:
+            source = per_layer[0].resolve()
+        else:
+            default_path = target / "ngram-table.safetensors"
+            if not default_path.is_file():
+                raise FileNotFoundError(
+                    f"No ngram-table.safetensors found in {Path(model_dir).expanduser()}"
+                )
+            source = default_path.resolve()
+        pack_dir = target.resolve()
+    else:
+        raise FileNotFoundError(
+            f"No ngram-table.safetensors found in {Path(model_dir).expanduser()}"
+        )
+
+    explicit_file: Path | None = None
+    if output_path is not None:
+        explicit_file = Path(output_path).expanduser().resolve()
+        if explicit_file.exists() and explicit_file.is_dir():
+            raise ValueError(
+                f"output_path must be a file path, not a directory: {explicit_file}"
+            )
+        if (
+            explicit_file == pack_dir
+            or pack_dir in explicit_file.parents
+            or explicit_file == source
+        ):
+            raise ValueError(
+                f"Interleaved n-gram cache must be placed outside model_dir ({pack_dir}), "
+                f"got {explicit_file}"
+            )
+        cache_dir = explicit_file.parent
+    else:
+        cache_dir = _standalone_default_ngram_cache_dir(output_dir)
+        if cache_dir == pack_dir or pack_dir in cache_dir.parents:
+            raise ValueError(
+                f"Interleaved n-gram cache must be placed outside model_dir ({pack_dir}), "
+                f"got {cache_dir}"
+            )
+
+    hdr, start = ngram_row_layout.header(source)
+    src_ident = ngram_row_layout.identity(source)
+    parts = [
+        (name, hdr["ngram." + name])
+        for name in ("weight", "scales", "biases")
+        if "ngram." + name in hdr
+    ]
+    if not parts:
+        raise ValueError(f"Source {source} contains no n-gram table")
+    rows = int(parts[0][1]["shape"][0])
+    stride = 0
+    for _name, info in parts:
+        dtype = ngram_row_layout.DTYPES[info["dtype"]]
+        shape = tuple(info["shape"])
+        if len(shape) != 2 or int(shape[0]) != rows:
+            raise ValueError("N-gram matrices must be 2D with identical row counts")
+        stride += int(shape[1]) * int(dtype.itemsize)
+    if rows <= 0 or stride <= 0:
+        raise ValueError("N-gram table has empty geometry")
+
+    payload_bytes = rows * stride
+    estimated_output_bytes = payload_bytes + _OPTIMIZE_NGRAM_HEADER_RESERVE_BYTES
+    entries = {name: (info, start) for name, info in parts}
+
+    if explicit_file is not None:
+        cache_file = explicit_file
+    else:
+        hdr_tag = str(src_ident["header_sha256"])[:12]
+        dev_ino_tag = hashlib.sha256(
+            f"{src_ident['device']}:{src_ident['inode']}".encode("utf-8")
+        ).hexdigest()[:12]
+        cache_file = cache_dir / f"ngram-rows-{hdr_tag}-{dev_ino_tag}.safetensors"
+
+    replacing_stale = False
+    stale_reason: str | None = None
+    if cache_file.exists():
+        try:
+            ngram_row_layout._validate_interleaved_cache(cache_file, source, entries)
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            if explicit_file is not None:
+                raise FileExistsError(
+                    f"Output path already exists and is not a valid interleaved cache "
+                    f"for {source}: {cache_file} ({exc})"
+                ) from exc
+            replacing_stale = True
+            stale_reason = str(exc)
+        else:
+            if not dry_run and os.access(cache_dir, os.W_OK):
+                _standalone_update_ngram_manifest(cache_dir, source, cache_file, src_ident)
+            return {
+                "status": "already_optimized",
+                "optimized": True,
+                "reused": True,
+                "dry_run": bool(dry_run),
+                "source": str(source),
+                "output": str(cache_file),
+                "cache_dir": str(cache_dir),
+                "rows": rows,
+                "row_bytes": stride,
+                "bytes": payload_bytes,
+                "estimated_output_bytes": int(cache_file.stat().st_size),
+                "all_rows_bit_exact": True,
+                "source_identity": src_ident,
+                "min_free_gib": float(min_free_gib),
+            }
+
+    probe_dir = _existing_disk_probe_dir(cache_dir)
+    free_bytes = int(shutil.disk_usage(probe_dir).free)
+    floor_bytes = int(float(min_free_gib) * (1024**3))
+    free_after_bytes = free_bytes - estimated_output_bytes
+    writable = bool(os.access(probe_dir, os.W_OK))
+    sufficient_disk_space = (free_bytes >= floor_bytes) and (free_after_bytes >= floor_bytes)
+
+    if dry_run:
+        return {
+            "status": "dry_run" if (sufficient_disk_space and writable) else "dry_run_blocked",
+            "optimized": False,
+            "reused": False,
+            "dry_run": True,
+            "source": str(source),
+            "output": str(cache_file),
+            "cache_dir": str(cache_dir),
+            "rows": rows,
+            "row_bytes": stride,
+            "bytes": payload_bytes,
+            "estimated_output_bytes": estimated_output_bytes,
+            "free_bytes": free_bytes,
+            "free_after_bytes": free_after_bytes,
+            "min_free_bytes": floor_bytes,
+            "min_free_gib": float(min_free_gib),
+            "sufficient_disk_space": sufficient_disk_space,
+            "writable": writable,
+            "replacing_stale": replacing_stale,
+            "stale_reason": stale_reason,
+            "source_identity": src_ident,
+        }
+
+    if not writable:
+        raise PermissionError(
+            f"Destination cache directory is not writable (read-only media?): {probe_dir}"
+        )
+    if not sufficient_disk_space:
+        raise _StandaloneNgramDiskSpaceError(
+            f"Insufficient free disk space on {probe_dir}: "
+            f"free={free_bytes / (1024**3):.2f} GiB, need={estimated_output_bytes / (1024**3):.2f} GiB "
+            f"+ floor={float(min_free_gib):.1f} GiB "
+            f"(free_after={free_after_bytes / (1024**3):.2f} GiB)"
+        )
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_dir / f".{cache_file.name}.lock"
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise _StandaloneNgramLockError(
+                f"Another interleaved n-gram conversion is already running (lock: {lock_path})"
+            ) from exc
+
+        if cache_file.exists():
+            try:
+                ngram_row_layout._validate_interleaved_cache(cache_file, source, entries)
+            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                if explicit_file is not None:
+                    raise FileExistsError(
+                        f"Output path already exists and is not a valid interleaved cache "
+                        f"for {source}: {cache_file} ({exc})"
+                    ) from exc
+                replacing_stale = True
+            else:
+                _standalone_update_ngram_manifest(cache_dir, source, cache_file, src_ident)
+                return {
+                    "status": "already_optimized",
+                    "optimized": True,
+                    "reused": True,
+                    "dry_run": False,
+                    "source": str(source),
+                    "output": str(cache_file),
+                    "cache_dir": str(cache_dir),
+                    "rows": rows,
+                    "row_bytes": stride,
+                    "bytes": payload_bytes,
+                    "estimated_output_bytes": int(cache_file.stat().st_size),
+                    "all_rows_bit_exact": True,
+                    "source_identity": src_ident,
+                    "min_free_gib": float(min_free_gib),
+                }
+
+        live_free = int(shutil.disk_usage(cache_dir).free)
+        if live_free < floor_bytes or (live_free - estimated_output_bytes) < floor_bytes:
+            raise _StandaloneNgramDiskSpaceError(
+                f"Insufficient free disk space on {cache_dir}: "
+                f"free={live_free / (1024**3):.2f} GiB, need={estimated_output_bytes / (1024**3):.2f} GiB "
+                f"+ floor={float(min_free_gib):.1f} GiB"
+            )
+
+        if cache_file.exists():
+            tmp_target = cache_dir / f".{cache_file.name}.replace-{uuid.uuid4().hex}"
+            try:
+                receipt = ngram_row_layout.convert(
+                    source, tmp_target, chunk_rows=chunk_rows
+                )
+                os.replace(tmp_target, cache_file)
+            except BaseException:
+                try:
+                    tmp_target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        else:
+            receipt = ngram_row_layout.convert(source, cache_file, chunk_rows=chunk_rows)
+        ngram_row_layout._validate_interleaved_cache(cache_file, source, entries)
+        _standalone_update_ngram_manifest(cache_dir, source, cache_file, src_ident)
+        return {
+            "status": "optimized",
+            "optimized": True,
+            "reused": False,
+            "dry_run": False,
+            "source": str(source),
+            "output": str(cache_file),
+            "cache_dir": str(cache_dir),
+            "rows": int(receipt["rows"]),
+            "row_bytes": int(receipt["row_bytes"]),
+            "bytes": int(receipt["bytes"]),
+            "estimated_output_bytes": int(cache_file.stat().st_size),
+            "elapsed_s": float(receipt["elapsed_s"]),
+            "all_rows_bit_exact": bool(receipt["all_rows_bit_exact"]),
+            "replacing_stale": replacing_stale,
+            "free_bytes_before": live_free,
+            "min_free_gib": float(min_free_gib),
+            "source_identity": receipt["source"],
+        }
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def cmd_optimize_ngram_public(args: Any) -> int:
+    """Build an optional bit-exact interleaved SSD n-gram row cache.
+
+    Delegates lazily to ``mtplx.ngram_row_layout.optimize_ngram_for_model`` so
+    parser/help paths never import numpy or MLX, while sharing N2's external
+    cache directory, locking, free-space rechecks, manifest publication, and
+    auto-discovery contract. Preserves the CLI's >=60 GiB free-disk floor.
+    """
+    import math
+    import struct
+
+    json_output = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    raw_chunk_rows = getattr(args, "chunk_rows", 262144)
+    raw_min_free = getattr(args, "min_free_gib", OPTIMIZE_NGRAM_MIN_FREE_GIB_FLOOR)
+    if raw_min_free is None:
+        raw_min_free = OPTIMIZE_NGRAM_MIN_FREE_GIB_FLOOR
+
+    def emit(payload: dict[str, Any], *, lines: list[str], err: bool = False) -> None:
+        if json_output:
+            _print(payload)
+        else:
+            stream = sys.stderr if err else sys.stdout
+            for line in lines:
+                print(line, file=stream)
+
+    def fail(
+        code: str,
+        detail: str,
+        *,
+        exit_code: int = 2,
+        extra: dict[str, Any] | None = None,
+        prefix: str = "Error",
+    ) -> int:
+        payload: dict[str, Any] = {
+            "ok": False,
+            "error": code,
+            "detail": detail,
+            "dry_run": dry_run,
+        }
+        if extra:
+            payload.update(extra)
+        emit(payload, lines=[f"{prefix}: {detail}"], err=True)
+        return exit_code
+
+    try:
+        min_free_gib = float(raw_min_free)
+    except (TypeError, ValueError):
+        return fail(
+            "invalid_min_free_gib",
+            f"--min-free-gib must be a number >= {OPTIMIZE_NGRAM_MIN_FREE_GIB_FLOOR:g}",
+        )
+    if not math.isfinite(min_free_gib) or min_free_gib < OPTIMIZE_NGRAM_MIN_FREE_GIB_FLOOR:
+        return fail(
+            "invalid_min_free_gib",
+            f"--min-free-gib must be at least {OPTIMIZE_NGRAM_MIN_FREE_GIB_FLOOR:g} GiB",
+        )
+    try:
+        chunk_rows = 262144 if raw_chunk_rows is None else int(raw_chunk_rows)
+    except (TypeError, ValueError):
+        return fail("invalid_chunk_rows", "--chunk-rows must be a positive integer")
+    if chunk_rows <= 0:
+        return fail("invalid_chunk_rows", "--chunk-rows must be a positive integer")
+
+    raw_source = str(getattr(args, "source", "") or "").strip()
+    if not raw_source:
+        return fail("invalid_source", "Source path is required")
+    source_input = Path(raw_source).expanduser()
+    if not source_input.exists():
+        return fail(
+            "source_not_found",
+            f"Source path does not exist: {source_input}",
+            extra={"source": str(source_input)},
+        )
+    if not source_input.is_file() and not source_input.is_dir():
+        return fail(
+            "invalid_source",
+            f"Source path is neither a file nor a directory: {source_input}",
+            extra={"source": str(source_input)},
+        )
+
+    raw_out = getattr(args, "out", None)
+    output_dir: Path | None = None
+    output_path: Path | None = None
+    if raw_out is not None:
+        out_text = str(raw_out).strip()
+        if not out_text:
+            return fail("invalid_output", "--out path cannot be empty")
+        out_candidate = _absolute_user_path(out_text)
+        if out_candidate.is_dir() or (
+            not out_candidate.exists()
+            and out_candidate.suffix.lower() != ".safetensors"
+        ):
+            output_dir = out_candidate
+        else:
+            output_path = out_candidate
+
+    from mtplx import ngram_row_layout
+
+    optimizer = getattr(ngram_row_layout, "optimize_ngram_for_model", None)
+    lock_exc_cls = getattr(
+        ngram_row_layout, "NgramOptimizationLockError", _StandaloneNgramLockError
+    )
+    disk_exc_cls = getattr(
+        ngram_row_layout, "NgramDiskSpaceError", _StandaloneNgramDiskSpaceError
+    )
+
+    try:
+        if callable(optimizer):
+            opt_kwargs: dict[str, Any] = {
+                "output_dir": output_dir,
+                "dry_run": dry_run,
+                "min_free_gib": min_free_gib,
+                "chunk_rows": chunk_rows,
+            }
+            if output_path is not None:
+                import inspect
+
+                try:
+                    params = inspect.signature(optimizer).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                if "output_path" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    opt_kwargs["output_path"] = output_path
+                else:
+                    return fail(
+                        "invalid_output",
+                        (
+                            f"--out expects an external cache directory outside the model "
+                            f"directory, not a file path: {output_path}"
+                        ),
+                        extra={"source": str(source_input), "output_path": str(output_path)},
+                    )
+            receipt = optimizer(source_input, **opt_kwargs)
+        else:
+            receipt = _standalone_optimize_ngram_for_model(
+                ngram_row_layout,
+                source_input,
+                output_dir=output_dir,
+                output_path=output_path,
+                dry_run=dry_run,
+                min_free_gib=min_free_gib,
+                chunk_rows=chunk_rows,
+            )
+    except lock_exc_cls as exc:
+        return fail(
+            "optimization_locked",
+            str(exc),
+            exit_code=1,
+            prefix="Locked",
+            extra={
+                "status": "locked",
+                "locked": True,
+                "source": str(source_input),
+                "cache_dir": (
+                    str(output_dir)
+                    if output_dir is not None
+                    else (str(output_path.parent) if output_path is not None else None)
+                ),
+            },
+        )
+    except disk_exc_cls as exc:
+        return fail(
+            "insufficient_disk_space",
+            str(exc),
+            exit_code=1,
+            prefix="Blocked",
+            extra={
+                "status": "blocked",
+                "disk_ok": False,
+                "source": str(source_input),
+                "min_free_gib": min_free_gib,
+            },
+        )
+    except PermissionError as exc:
+        return fail(
+            "output_not_writable",
+            str(exc),
+            exit_code=1,
+            prefix="Blocked",
+            extra={
+                "status": "blocked",
+                "writable": False,
+                "source": str(source_input),
+            },
+        )
+    except FileNotFoundError as exc:
+        return fail(
+            "ngram_table_not_found",
+            str(exc),
+            exit_code=2,
+            extra={"source": str(source_input)},
+        )
+    except FileExistsError as exc:
+        return fail(
+            "output_exists",
+            str(exc),
+            exit_code=2,
+            extra={"source": str(source_input)},
+        )
+    except (ValueError, KeyError, TypeError, struct.error, json.JSONDecodeError) as exc:
+        msg = str(exc)
+        if "Segmented n-gram shard" in msg or "segmented sources are preserved" in msg:
+            return fail(
+                "segmented_ngram_source",
+                msg,
+                exit_code=2,
+                prefix="Skipped (segmented)",
+                extra={
+                    "status": "skipped_segmented",
+                    "optimized": False,
+                    "reused": False,
+                    "reason": "segmented_source_preserved",
+                    "source": None,
+                    "sources": [str(source_input.resolve())],
+                    "segmented_files": [str(source_input.resolve())],
+                },
+            )
+        err_code = (
+            "output_inside_model_dir"
+            if "outside model_dir" in msg
+            else "invalid_ngram_source"
+        )
+        return fail(
+            err_code,
+            msg if err_code == "output_inside_model_dir" else f"Invalid n-gram source {source_input}: {msg}",
+            exit_code=2,
+            extra={"source": str(source_input)},
+        )
+    except InterruptedError as exc:
+        return fail(
+            "conversion_cancelled",
+            str(exc),
+            exit_code=130,
+            extra={"source": str(source_input)},
+        )
+    except OSError as exc:
+        return fail(
+            "conversion_failed",
+            f"Interleaved n-gram conversion failed: {exc}",
+            exit_code=1,
+            extra={"source": str(source_input)},
+        )
+
+    status = str(receipt.get("status") or "")
+    if status == "skipped_segmented":
+        segmented_files = [str(p) for p in (receipt.get("sources") or ())]
+        detail = (
+            f"Segmented n-gram table found at {source_input} "
+            f"({len(segmented_files)} shard/layer file(s)); segmented sources "
+            "are preserved unchanged and cannot be converted as a single file."
+        )
+        payload = {
+            **receipt,
+            "ok": False,
+            "error": "segmented_ngram_source",
+            "detail": detail,
+            "segmented_files": segmented_files,
+        }
+        emit(payload, lines=[f"Skipped (segmented): {detail}"], err=True)
+        return 2
+
+    if status == "dry_run_blocked":
+        writable = bool(receipt.get("writable", True))
+        disk_ok = bool(receipt.get("sufficient_disk_space", False))
+        free_bytes = int(receipt.get("free_bytes", 0) or 0)
+        free_after_bytes = int(receipt.get("free_after_bytes", 0) or 0)
+        est_bytes = int(receipt.get("estimated_output_bytes", 0) or 0)
+        cache_dir_str = str(receipt.get("cache_dir") or "")
+        if not writable:
+            err_code = "output_not_writable"
+            detail = f"Destination cache directory is not writable: {cache_dir_str}"
+        else:
+            err_code = "insufficient_disk_space"
+            detail = (
+                f"Insufficient free disk space on {cache_dir_str}: "
+                f"{free_bytes / (1024**3):.1f} GiB free, estimated output "
+                f"{est_bytes / (1024**3):.2f} GiB, requires at least "
+                f"{min_free_gib:g} GiB remaining after write "
+                f"({free_after_bytes / (1024**3):.1f} GiB remaining)."
+            )
+        payload = {
+            **receipt,
+            "ok": False,
+            "error": err_code,
+            "detail": detail,
+            "disk_ok": disk_ok,
+            "remaining_after_bytes": free_after_bytes,
+        }
+        emit(
+            payload,
+            lines=[
+                f"Dry run blocked: {detail}",
+                f"Source: {receipt.get('source') or source_input}",
+                f"Cache dir: {cache_dir_str}",
+            ],
+            err=True,
+        )
+        return 1
+
+    default_dir_fn = getattr(ngram_row_layout, "default_cache_dir", None)
+    effective_default_dir = (
+        Path(default_dir_fn(None)).expanduser().resolve()
+        if callable(default_dir_fn)
+        else _standalone_default_ngram_cache_dir(None)
+    )
+    out_str = str(receipt.get("output") or "")
+    cache_dir_str = str(receipt.get("cache_dir") or (Path(out_str).parent if out_str else effective_default_dir))
+    resolved_cache_dir = Path(cache_dir_str).expanduser().resolve()
+    auto_discovered = resolved_cache_dir == effective_default_dir
+    env_hint: dict[str, str] = {}
+    if cache_dir_str:
+        env_hint[_OPTIMIZE_NGRAM_CACHE_DIR_ENV] = cache_dir_str
+    if out_str:
+        env_hint["MTPLX_NGRAM_ROW_FILE"] = out_str
+    discovery_line = (
+        f"Auto-discovery: MTPLX will pick up this cache automatically ({cache_dir_str})."
+        if auto_discovered
+        else (
+            f"Enable: export {_OPTIMIZE_NGRAM_CACHE_DIR_ENV}={shlex.quote(cache_dir_str)} "
+            f"(or MTPLX_NGRAM_ROW_FILE={shlex.quote(out_str)})"
+        )
+    )
+
+    rows = int(receipt.get("rows", 0) or 0)
+    row_bytes = int(receipt.get("row_bytes", 0) or 0)
+    est_bytes = int(receipt.get("estimated_output_bytes", receipt.get("bytes", 0)) or 0)
+
+    if status == "dry_run":
+        free_bytes = int(receipt.get("free_bytes", 0) or 0)
+        free_after_bytes = int(receipt.get("free_after_bytes", 0) or 0)
+        payload = {
+            **receipt,
+            "ok": True,
+            "disk_ok": True,
+            "remaining_after_bytes": free_after_bytes,
+            "auto_discovered": auto_discovered,
+            "env": env_hint,
+        }
+        lines = [f"Dry run OK: {receipt.get('source')} -> {out_str}"]
+        if receipt.get("replacing_stale"):
+            reason = receipt.get("stale_reason") or "stale or invalid cache"
+            lines.append(f"Replacing stale cache: {reason}")
+        lines.extend(
+            [
+                (
+                    f"Rows: {rows:,}, row stride: {row_bytes} B, "
+                    f"estimated size: {est_bytes / (1024**3):.2f} GiB"
+                ),
+                (
+                    f"Disk preflight: {free_bytes / (1024**3):.1f} GiB free "
+                    f"({free_after_bytes / (1024**3):.1f} GiB remaining >= {min_free_gib:g} GiB floor)"
+                ),
+                discovery_line,
+            ]
+        )
+        emit(payload, lines=lines)
+        return 0
+
+    if status == "already_optimized":
+        payload = {
+            **receipt,
+            "ok": True,
+            "disk_ok": True,
+            "auto_discovered": auto_discovered,
+            "env": env_hint,
+        }
+        headline = (
+            f"Dry run OK (already optimized, reused cache): {out_str}"
+            if dry_run
+            else f"Reused verified bit-exact interleaved n-gram cache: {out_str}"
+        )
+        emit(
+            payload,
+            lines=[
+                headline,
+                f"Rows: {rows:,}, row stride: {row_bytes} B, size: {est_bytes / (1024**3):.2f} GiB",
+                discovery_line,
+                f"Revert: rm {shlex.quote(out_str)} (original pack untouched)",
+            ],
+        )
+        return 0
+
+    if status == "optimized":
+        payload = {
+            **receipt,
+            "ok": True,
+            "source_path": str(receipt.get("source") or source_input),
+            "auto_discovered": auto_discovered,
+            "env": env_hint,
+        }
+        replaced_note = " (replaced stale cache)" if receipt.get("replacing_stale") else ""
+        elapsed_s = float(receipt.get("elapsed_s", 0.0) or 0.0)
+        emit(
+            payload,
+            lines=[
+                f"Built bit-exact interleaved n-gram cache{replaced_note}: {out_str}",
+                (
+                    f"Rows: {rows:,}, row stride: {row_bytes} B, "
+                    f"size: {est_bytes / (1024**3):.2f} GiB in {elapsed_s:.1f}s"
+                ),
+                discovery_line,
+                f"Revert: rm {shlex.quote(out_str)} (original pack untouched)",
+            ],
+        )
+        return 0
+
+    ok_flag = bool(receipt.get("optimized", False))
+    emit(
+        {**receipt, "ok": ok_flag, "auto_discovered": auto_discovered, "env": env_hint},
+        lines=[f"optimize-ngram status={status or 'unknown'}: {out_str or source_input}"],
+        err=not ok_flag,
+    )
+    return 0 if ok_flag else 1
 
 
 def _configured_session_bank_dir() -> str | None:
@@ -16520,6 +17309,13 @@ def _overdrive_command_suffix(args: Any) -> str:
     return ""
 
 
+def _memory_limit_command_suffix(args: Any) -> str:
+    raw = getattr(args, "memory_limit", None)
+    if raw is None or not str(raw).strip():
+        return ""
+    return f"--memory-limit {shlex.quote(str(raw).strip())} "
+
+
 def _server_sampler_command_suffix(args: Any, *, include_draft: bool) -> str:
     parts: list[str] = []
     for attr, flag in (
@@ -16583,6 +17379,7 @@ def _quickstart_openwebui_payload(
             f"--profile {_resolved_default_profile_name(args)} "
             f"{_fan_mode_command_suffix(args)}"
             f"{_overdrive_command_suffix(args)}"
+            f"{_memory_limit_command_suffix(args)}"
             f"{'--no-mtp ' if _generation_mode_from_args(args) == GENERATION_MODE_AR else ''}"
             f"{_batching_command_suffix(args)} "
             f"{_server_sampler_command_suffix(args, include_draft=True)} "
@@ -16678,6 +17475,7 @@ def _quickstart_pi_payload(
             f"--profile {_resolved_default_profile_name(args)}",
             _fan_mode_command_suffix(args).strip(),
             _overdrive_command_suffix(args).strip(),
+            _memory_limit_command_suffix(args).strip(),
             pi_s_mode_suffix,
             "--no-mtp" if generation_mode == GENERATION_MODE_AR else "",
             _batching_command_suffix(args).strip(),
@@ -17085,6 +17883,7 @@ def _quickstart_opencode_payload(
                 f"--profile {_resolved_default_profile_name(args)} "
                 f"{_fan_mode_command_suffix(args)}"
                 f"{_overdrive_command_suffix(args)}"
+                f"{_memory_limit_command_suffix(args)}"
                 f"{'--no-mtp ' if generation_mode == GENERATION_MODE_AR else ''}"
                 f"{api_key_suffix}"
                 f"{_batching_command_suffix(args)} "
@@ -17258,6 +18057,7 @@ def _quickstart_hermes_payload(
             f"--profile {_resolved_default_profile_name(args)}",
             _fan_mode_command_suffix(args).strip(),
             _overdrive_command_suffix(args).strip(),
+            _memory_limit_command_suffix(args).strip(),
             "--no-mtp" if generation_mode == GENERATION_MODE_AR else "",
             api_key_suffix.strip(),
             _batching_command_suffix(args, always_include_scheduler=True).strip(),
@@ -17889,6 +18689,11 @@ def _with_server_policy_args(
         ("allow_swap", False),
         ("stream_stall_deadline_s", None),
         ("context_window", None),
+        ("ram_session_cache_policy", None),
+        ("ram_session_cache_max_entries", None),
+        ("ram_session_cache_max_size", None),
+        ("ram_session_cache_per_session_max_size", None),
+        ("ram_session_block_prefix_restore", None),
         # Retrieval models: quickstart builds its serve namespace field by
         # field, so without forwarding these the endpoints would silently stay
         # unconfigured on every path except a bare `mtplx serve`.
@@ -18410,6 +19215,7 @@ def _quickstart_agent_client_payload(
                 f"--profile {_resolved_default_profile_name(args)}",
                 _fan_mode_command_suffix(args).strip(),
                 _overdrive_command_suffix(args).strip(),
+                _memory_limit_command_suffix(args).strip(),
                 "--no-mtp" if _generation_mode_from_args(args) == GENERATION_MODE_AR else "",
                 _batching_command_suffix(args, always_include_scheduler=True).strip(),
             )
