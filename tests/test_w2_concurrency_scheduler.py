@@ -1680,7 +1680,9 @@ def test_long_prefill_repays_elapsed_decode_time_without_a_second_read(share, ex
         active_decode_prefill_chunk_tokens=512, max_decode_pause_s=0.12,
     )
     sched = V3ContinuousScheduler(config=cfg, hooks=hooks, clock=clock)
-    decoder = sched.submit(V3RequestSpec(request_id="decoder", prompt_ids=[0] * 8, max_tokens=100))
+    # 64-token decoder prompt seeds EWMA to the hook's true 0.08 s/1K rate so
+    # adaptive chunk sizing reaches the exact 512-tok (40 ms) steady-state cap.
+    decoder = sched.submit(V3RequestSpec(request_id="decoder", prompt_ids=[0] * 64, max_tokens=100))
     sched.step()
     sched.step()
     assert sched.decode_steps_for_prefill(0.04) == expected

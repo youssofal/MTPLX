@@ -166,7 +166,13 @@ def test_eight_normals_plus_tool_burst_bounds_forced_overrides_and_serves_tool5_
 
     order = [rid for rid, *_ in hooks.prefill_calls[:6]]
     assert order == ["T1", "T2", "T3", "T4", "N1", "T5"]
-    assert normals[0].prompt_tokens_done == (512 if with_live_decoder else 1024)
+    if with_live_decoder:
+        # Adaptive stall-budgeted chunking shrinks N1 below the 512-tok ceiling while dec is active.
+        assert 0 < normals[0].prompt_tokens_done < 512
+    else:
+        # Uncontended prefill width stays completely untouched.
+        assert normals[0].prompt_tokens_done == 1024
+    done_after_first_burst = normals[0].prompt_tokens_done
 
     # Inject a second burst T6..T10 while N1..N8 remain: tools keep 4:1 service and N1 keeps progressing.
     more_tools = []
@@ -183,7 +189,9 @@ def test_eight_normals_plus_tool_burst_bounds_forced_overrides_and_serves_tool5_
     all_order = [rid for rid, *_ in hooks.prefill_calls]
     assert all_order.index("T5") + 1 == 6
     assert all_order.index("T10") + 1 <= 12
-    assert normals[0].prompt_tokens_done >= 1024
+    assert normals[0].prompt_tokens_done > done_after_first_burst
+    if not with_live_decoder:
+        assert normals[0].prompt_tokens_done >= 2048
     sched.run_until_idle()
     assert all(s.phase == RequestPhase.FINISHED for s in (*normals, *tools, *more_tools))
 
@@ -202,12 +210,14 @@ def test_over_budget_cold_prefill_progresses_on_positive_ticks_first_during_and_
     sched.submit(V3RequestSpec(request_id="seed", prompt_ids=[1] * 512, max_tokens=2))
     sched.run_until_idle()
 
-    dec = _start_decoder(sched, max_tokens=200)
+    # Proportional 50% decode payback for 8 x 350 ms cold chunks (2.8 s) requires a
+    # decoder lifetime > 2.8 s (~122 rounds = 244 tokens); 320 keeps dec active throughout.
+    dec = _start_decoder(sched, max_tokens=320)
     cold = sched.submit(V3RequestSpec(request_id="cold", prompt_ids=[3] * 4096, max_tokens=20))
     while cold.prompt_tokens_done < 1024:
         assert not dec.is_terminal, "cold starved before tools"
         assert sched.step()
-    assert dec.tokens_generated < 60
+    assert dec.tokens_generated < 80
 
     warm_tool = sched.submit(V3RequestSpec(
         request_id="warm_tool", prompt_ids=[4] * 3665, max_tokens=10,
@@ -443,15 +453,18 @@ def test_fairness_fifo_32k_128k_drr_fast_track_cancel_depth_and_donor_preservati
     lng = s2.submit(V3RequestSpec(request_id="long", prompt_ids=[1] * 8192, max_tokens=10))
     s2.step()
     s2.step()
-    assert lng.prompt_tokens_done == 512 and s2._decode_due_s > 0.0
+    lng_done = lng.prompt_tokens_done
+    assert 0 < lng_done <= 512 and s2._decode_due_s > 0.0
     sht = s2.submit(V3RequestSpec(request_id="short", prompt_ids=[2] * 256, max_tokens=10))
     s2.step()
-    assert sht.prompt_tokens_done == 256 and lng.prompt_tokens_done == 512
+    assert sht.prompt_tokens_done > 0 and lng.prompt_tokens_done == lng_done
 
-    # 2. Idle dual 32K [9, 36] and dual 128K [96, 97] preserve full-width DRR on positive ticks.
-    for prompt_len, expected_chunks in ((32_765, [9, 36]), (131_069, [96, 97])):
+    # 2. Idle dual 32K (x=9) and dual 128K (x=96) preserve full-width DRR on positive ticks,
+    #    then adapt y's chunks once x starts decoding so x's decode pause stays tightly bounded.
+    for prompt_len, expected_x, min_y, max_pause in ((32_765, 9, 36, 0.20), (131_069, 96, 97, 0.30)):
         c3 = _TickingClock(tick_s=0.0002)
-        s3 = _make_sched(c3, _TimedHooks(c3), pc=4096)
+        h3 = _TimedHooks(c3)
+        s3 = _make_sched(c3, h3, pc=4096)
         x = s3.submit(V3RequestSpec(request_id="x", prompt_ids=[0] * prompt_len, max_tokens=4096, verify_width=4))
         s3.step()
         y = s3.submit(V3RequestSpec(request_id="y", prompt_ids=[1] * prompt_len, max_tokens=4096, verify_width=4))
@@ -459,7 +472,9 @@ def test_fairness_fifo_32k_128k_drr_fast_track_cancel_depth_and_donor_preservati
             if y.first_token_s is not None:
                 break
             s3.step()
-        assert [x.prefill_chunks_run, y.prefill_chunks_run] == expected_chunks
+        assert x.prefill_chunks_run == expected_x
+        assert y.prefill_chunks_run >= min_y
+        assert h3.max_decode_pause_s <= max_pause
 
     # 3. Cancelled prefill still guards active decoder against stacking and keeps verify_width.
     c4 = _TickingClock(tick_s=0.0002)

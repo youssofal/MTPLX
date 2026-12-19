@@ -43,7 +43,9 @@ import contextvars
 import ctypes
 import ctypes.util
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from functools import lru_cache
+import inspect
 import math
 import re
 import sys
@@ -52,6 +54,7 @@ import time
 import traceback
 from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 
+from .. import progress_heartbeat
 from ..engine.contracts import (
     BANK_SCHEMA_VERSION,
     ChipTier,
@@ -70,9 +73,11 @@ from ..engine.contracts import (
     parse_kv_layout,
 )
 from ..memory_plan import (
+    BANK_CAP_BYTES,
     GIB,
     MAX_CONCURRENT_LANES,
     UnifiedAdmissionBudget,
+    os_headroom_floor_bytes,
     plan_unified_admission,
     recommended_max_lanes,
 )
@@ -106,11 +111,27 @@ DEFAULT_MAX_DECODE_PAUSE_S: float = 0.12
 DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS: int = 1024
 #: Default per-chunk token cap while active decoders are waiting (prevents 250-750 ms hitches).
 DEFAULT_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS: int = 512
+#: Default target stall budget per prefill chunk while any decoder is active (<= 35-50 ms).
+DEFAULT_ACTIVE_DECODE_TARGET_STALL_S: float = 0.040
+#: Minimum adaptive prefill chunk floor while decoders are active (below 64 so slow prompts stay <= 50 ms).
+DEFAULT_ACTIVE_DECODE_MIN_PREFILL_CHUNK_TOKENS: int = 16
+#: Threshold above which an active-decode prefill chunk is reported as a stall overrun.
+DEFAULT_PREFILL_STALL_OVERRUN_THRESHOLD_S: float = 0.050
+#: Bounded multiplier above max_decode_pause_s for proportional slow-chunk debt repayment.
+DEFAULT_MAX_DECODE_DEBT_MULT: float = 4.0
 #: Bounded decode-round turn before a draining Qwen4 owner rechecks rejoin or yields compactly.
 _QWEN4_DRAIN_TURN_ROUNDS: int = 32
 _QWEN4_DRAIN_MAX_RECHECK_ROUNDS: int = 256
 _QWEN4_PRESSURE_RETRY_BASE_S: float = 0.05
 _QWEN4_PRESSURE_RETRY_MAX_S: float = 0.40
+
+
+class AdmissionDenialKind(StrEnum):
+    """Classification of admission denials for non-HOL retry & refusal policy."""
+
+    HARD = "hard"
+    STATIC_UNTIL_RELEASE = "static_until_release"
+    TRANSIENT_SOFT = "transient_soft"
 
 
 # ----------------------------------------- Device-throughput-scaled CB caps
@@ -572,8 +593,10 @@ def owner_prefill_spans(
             result.append((start, end))
         return result
 
+    limit_self = getattr(limit, "__self__", None)
+    depth_aware_limit = isinstance(limit_self, V3ContinuousScheduler)
     for index, (start, _) in enumerate(plan):
-        requested = limit()
+        requested = limit(kv_len=start) if depth_aware_limit else limit()
         if requested != width:
             width = requested
             if lookahead is None:
@@ -616,6 +639,9 @@ class V3PrefillStepResult:
     prefix_aux_snapshot: Mapping[str, Any] | None = None
     finished: bool = False
     stop_reason: StopReason = StopReason.NONE
+    compute_elapsed_s: float | None = None
+    non_compute_elapsed_s: float = 0.0
+    is_compile_or_io_outlier: bool = False
 
 
 @dataclass(frozen=True)
@@ -758,6 +784,7 @@ class V3Slot:
 
     # Non-HOL / fairness counters
     held_at_release_epoch: int | None = None
+    denial_kind: AdmissionDenialKind | None = None
     hol_bypass_count: int = 0
     admission_waits: int = 0
     prefill_deficit_tokens: int = 0
@@ -900,6 +927,8 @@ class V3Slot:
         executed_mode = self._executed_speculation_mode()
         if executed_mode is not None:
             out["executed_speculation_mode"] = executed_mode
+        if self.denial_kind is not None:
+            out["denial_kind"] = self.denial_kind.value
         return out
 
 
@@ -924,6 +953,58 @@ def _lookup_attr_or_key(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
+def _filter_supported_kwargs(
+    fn: Callable[..., Any], kwargs: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Forward only kwargs accepted by ``fn`` (handles parallel planner evolution cleanly)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def _resolve_slot_image_pad_id(slot: V3Slot) -> int | None:
+    if not isinstance(slot.metadata, Mapping):
+        return None
+    pad = slot.metadata.get("image_pad_token_id")
+    if pad is None:
+        pad = slot.metadata.get("image_token_id")
+    if pad is None:
+        splice = slot.metadata.get("vision_splice")
+        if splice is None:
+            gen_kw = slot.metadata.get("generation_kwargs")
+            if isinstance(gen_kw, Mapping):
+                splice = gen_kw.get("vision_splice")
+        if splice is not None:
+            pad = getattr(splice, "image_pad_token_id", None)
+            if pad is None:
+                pad = getattr(splice, "image_token_id", None)
+    return int(pad) if isinstance(pad, int) and not isinstance(pad, bool) else None
+
+
+def _align_prefill_end_for_image(
+    prompt_ids: Sequence[int], start: int, end: int, pad_id: int | None
+) -> int:
+    """Preserve contiguous image-pad spans without producing empty chunks."""
+    n = len(prompt_ids)
+    if pad_id is None or end <= start or end >= n:
+        return end
+    if prompt_ids[end - 1] != pad_id or prompt_ids[end] != pad_id:
+        return end
+    run_start = end - 1
+    while run_start > start and prompt_ids[run_start - 1] == pad_id:
+        run_start -= 1
+    if run_start > start:
+        return run_start
+    run_end = end + 1
+    while run_end < n and prompt_ids[run_end] == pad_id:
+        run_end += 1
+    return run_end
+
+
 @dataclass(frozen=True)
 class V3SchedulerConfig:
     """Configuration for ``V3ContinuousScheduler``, normally planner-derived."""
@@ -933,10 +1014,15 @@ class V3SchedulerConfig:
     device_profile: DeviceWorkProfile = field(default_factory=detect_device_work_profile)
     prefill_chunk_tokens: int = 2048
     active_decode_prefill_chunk_tokens: int = DEFAULT_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS
+    active_decode_target_stall_s: float = DEFAULT_ACTIVE_DECODE_TARGET_STALL_S
+    active_decode_min_prefill_chunk_tokens: int = DEFAULT_ACTIVE_DECODE_MIN_PREFILL_CHUNK_TOKENS
+    prefill_stall_overrun_threshold_s: float = DEFAULT_PREFILL_STALL_OVERRUN_THRESHOLD_S
     short_prefill_fast_track_tokens: int = DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS
     prefill_drr_quantum_tokens: int = 2048
     max_prefill_bypass_chunks: int = 4
     max_decode_pause_s: float = DEFAULT_MAX_DECODE_PAUSE_S
+    max_decode_debt_s: float | None = None
+    external_prefill_deadline_s: float | None = None
     prefill_time_share: float = 0.5
     admission_scan_limit: int = 32
     max_hol_bypass_count: int = 8
@@ -951,6 +1037,10 @@ class V3SchedulerConfig:
     smode_kv_compiled_verify_min_context: int | None = None
     smode_kv_crossover_tokens: int | None = None
     fixed_slot_bytes: int = 0
+    block_drafter_bytes: int = 0
+    ple_pinned_metadata_bytes: int = 0
+    memory_limit_bytes: int | None = None
+    headless_max: bool = False
     page_size_tokens: int = 256
     min_coalesce_prefix_tokens: int = DEFAULT_MIN_COALESCE_PREFIX_TOKENS
     enable_prefix_coalescing: bool = True
@@ -975,6 +1065,36 @@ class V3SchedulerConfig:
             max(1, min(MAX_MICROBATCH_ROWS, int(self.max_rows_per_microbatch))),
         )
         object.__setattr__(self, "pressure_handoff_timeout_s", max(0.0, float(self.pressure_handoff_timeout_s)))
+        object.__setattr__(self, "active_decode_target_stall_s", max(0.0, float(self.active_decode_target_stall_s)))
+        object.__setattr__(
+            self,
+            "active_decode_min_prefill_chunk_tokens",
+            max(1, int(self.active_decode_min_prefill_chunk_tokens)),
+        )
+        object.__setattr__(
+            self,
+            "prefill_stall_overrun_threshold_s",
+            max(0.0, float(self.prefill_stall_overrun_threshold_s)),
+        )
+        pause_s = max(0.0, float(self.max_decode_pause_s))
+        object.__setattr__(self, "max_decode_pause_s", pause_s)
+        debt_cap = (
+            max(pause_s, DEFAULT_MAX_DECODE_DEBT_MULT * pause_s)
+            if self.max_decode_debt_s is None
+            else max(0.0, float(self.max_decode_debt_s))
+        )
+        object.__setattr__(self, "max_decode_debt_s", debt_cap)
+        ext_deadline = (
+            max(pause_s, debt_cap)
+            if self.external_prefill_deadline_s is None
+            else max(0.0, float(self.external_prefill_deadline_s))
+        )
+        object.__setattr__(self, "external_prefill_deadline_s", ext_deadline)
+        object.__setattr__(self, "block_drafter_bytes", max(0, int(self.block_drafter_bytes or 0)))
+        object.__setattr__(self, "ple_pinned_metadata_bytes", max(0, int(self.ple_pinned_metadata_bytes or 0)))
+        if self.memory_limit_bytes is not None:
+            object.__setattr__(self, "memory_limit_bytes", max(0, int(self.memory_limit_bytes)))
+        object.__setattr__(self, "headless_max", bool(self.headless_max))
         object.__setattr__(self, "compute_mode", parse_compute_mode(self.compute_mode))
         object.__setattr__(self, "kv_layout", parse_kv_layout(self.kv_layout))
         if self.execution_profile is not None:
@@ -1054,6 +1174,10 @@ class V3SchedulerConfig:
         verify_core: str = "native_v3",
         enable_cow_prefix: bool = True,
         enable_prefix_coalescing: bool = True,
+        memory_limit_bytes: int | None = None,
+        headless_max: bool = False,
+        block_drafter_bytes: int | None = None,
+        ple_pinned_metadata_bytes: int | None = None,
         **planner_kwargs: Any,
     ) -> "V3SchedulerConfig":
         """Build a planner-priced scheduler config using ``recommended_max_lanes``."""
@@ -1075,6 +1199,25 @@ class V3SchedulerConfig:
             else dev.max_prefill_chunk_tokens
         )
         effective_planner_kwargs = dict(planner_kwargs)
+        # Accept explicit memory limit aliases cleanly from caller or planner_kwargs.
+        explicit_limit_raw = memory_limit_bytes
+        if explicit_limit_raw is None:
+            for alias in ("memory_limit_bytes", "explicit_memory_limit_bytes"):
+                if alias in effective_planner_kwargs and effective_planner_kwargs[alias] is not None:
+                    explicit_limit_raw = effective_planner_kwargs.pop(alias)
+                    break
+        explicit_limit_bytes = (
+            max(0, int(explicit_limit_raw))
+            if explicit_limit_raw is not None
+            else None
+        )
+        effective_headless_max = bool(
+            headless_max or effective_planner_kwargs.pop("headless_max", False)
+        )
+        if block_drafter_bytes is None and "block_drafter_bytes" in effective_planner_kwargs:
+            block_drafter_bytes = effective_planner_kwargs.pop("block_drafter_bytes")
+        if ple_pinned_metadata_bytes is None and "ple_pinned_metadata_bytes" in effective_planner_kwargs:
+            ple_pinned_metadata_bytes = effective_planner_kwargs.pop("ple_pinned_metadata_bytes")
         if effective_planner_kwargs.get("chunk_size") is None:
             effective_planner_kwargs["chunk_size"] = effective_prefill_chunk
         else:
@@ -1165,6 +1308,24 @@ class V3SchedulerConfig:
             if not eligible_at_config_ctx:
                 effective_planner_kwargs["kv_mode"] = "lossless"
 
+        # Forward explicit memory limit / headless_max / fixed-commitment kwargs
+        # cleanly whenever the planner functions support them.
+        planner_call_kwargs = dict(effective_planner_kwargs)
+        planner_call_kwargs["headless_max"] = effective_headless_max
+        if block_drafter_bytes is not None:
+            planner_call_kwargs["block_drafter_bytes"] = max(0, int(block_drafter_bytes))
+        if ple_pinned_metadata_bytes is not None:
+            planner_call_kwargs["ple_pinned_metadata_bytes"] = max(0, int(ple_pinned_metadata_bytes))
+        plan_params = inspect.signature(plan_unified_admission).parameters
+        planner_accepts_explicit_limit = False
+        if explicit_limit_bytes is not None:
+            for limit_param in ("memory_limit_bytes", "explicit_memory_limit_bytes"):
+                if limit_param in plan_params:
+                    planner_call_kwargs[limit_param] = explicit_limit_bytes
+                    planner_accepts_explicit_limit = True
+                    break
+
+        total_ram_bytes = int(float(ram_gb) * GIB)
         recommended = recommended_max_lanes(
             ram_gb,
             model_profile,
@@ -1172,7 +1333,7 @@ class V3SchedulerConfig:
             model_weights_bytes=model_weights_bytes,
             compute_mode=eff_mode,
             max_lanes_cap=MAX_CONCURRENT_LANES,
-            **effective_planner_kwargs,
+            **_filter_supported_kwargs(recommended_max_lanes, planner_call_kwargs),
         )
         effective_lanes = max(1, recommended)
         if max_lanes_override is not None and int(max_lanes_override) > 0:
@@ -1180,22 +1341,178 @@ class V3SchedulerConfig:
             effective_lanes = min(effective_lanes, int(max_lanes_override))
 
         budget = plan_unified_admission(
-            total_ram_bytes=int(float(ram_gb) * GIB),
+            total_ram_bytes=total_ram_bytes,
             model_profile=model_profile,
             context_len=context_len,
             lanes=effective_lanes,
             model_weights_bytes=model_weights_bytes,
             compute_mode=eff_mode,
-            **effective_planner_kwargs,
+            **_filter_supported_kwargs(plan_unified_admission, planner_call_kwargs),
         )
+
+        # Resolve fixed commitments ONCE (never double-deducting profile vs budget vs kwarg).
+        resolved_bd_bytes = max(
+            0,
+            int(
+                block_drafter_bytes
+                if block_drafter_bytes is not None
+                else (
+                    getattr(budget, "block_drafter_bytes", 0)
+                    or _lookup_attr_or_key(model_profile, "block_drafter_bytes", 0)
+                    or 0
+                )
+            ),
+        )
+        resolved_ple_pin_bytes = max(
+            0,
+            int(
+                ple_pinned_metadata_bytes
+                if ple_pinned_metadata_bytes is not None
+                else (
+                    getattr(budget, "ple_pinned_metadata_bytes", 0)
+                    or _lookup_attr_or_key(model_profile, "ple_pinned_metadata_bytes", 0)
+                    or 0
+                )
+            ),
+        )
+
+        # Apply explicit memory_limit_bytes when the underlying planner did not yet
+        # consume it directly, honoring both higher and lower explicit caps under
+        # hard physical OS headroom floors.
+        effective_usable = int(budget.usable_engine_bytes)
+        if explicit_limit_bytes is not None and not planner_accepts_explicit_limit:
+            hard_os_floor = os_headroom_floor_bytes(total_ram_bytes, headless_max=True)
+            max_safe = max(0, total_ram_bytes - hard_os_floor)
+            effective_usable = min(explicit_limit_bytes, max_safe)
+            # Re-evaluate lane fit against effective_usable + fixed commitments.
+            fixed_once = (
+                budget.resident_weights_bytes
+                + budget.coarse_draft_vocab_bytes
+                + resolved_bd_bytes
+                + resolved_ple_pin_bytes
+            )
+            best_lanes = 0
+            for cand_lanes in range(1, MAX_CONCURRENT_LANES + 1):
+                cand_budget = plan_unified_admission(
+                    total_ram_bytes=total_ram_bytes,
+                    model_profile=model_profile,
+                    context_len=context_len,
+                    lanes=cand_lanes,
+                    model_weights_bytes=model_weights_bytes,
+                    compute_mode=eff_mode,
+                    **_filter_supported_kwargs(plan_unified_admission, planner_call_kwargs),
+                )
+                cand_peak = (
+                    fixed_once
+                    + cand_budget.committed_kv_bytes
+                    + cand_budget.committed_aux_bytes
+                    + cand_budget.gdn_undo_snapshot_bytes
+                    + cand_budget.cow_tail_bytes
+                    + cand_budget.transient_peak_bytes
+                )
+                if cand_budget.resident_weights_bytes > 0 and effective_usable > 0 and cand_peak <= effective_usable:
+                    best_lanes = cand_lanes
+                else:
+                    break
+            recommended = best_lanes
+            effective_lanes = max(1, recommended)
+            if max_lanes_override is not None and int(max_lanes_override) > 0:
+                effective_lanes = min(effective_lanes, int(max_lanes_override))
+            budget = plan_unified_admission(
+                total_ram_bytes=total_ram_bytes,
+                model_profile=model_profile,
+                context_len=context_len,
+                lanes=effective_lanes,
+                model_weights_bytes=model_weights_bytes,
+                compute_mode=eff_mode,
+                **_filter_supported_kwargs(plan_unified_admission, planner_call_kwargs),
+            )
+            eff_peak = (
+                fixed_once
+                + budget.committed_kv_bytes
+                + budget.committed_aux_bytes
+                + budget.gdn_undo_snapshot_bytes
+                + budget.cow_tail_bytes
+                + budget.transient_peak_bytes
+            )
+            eff_os_headroom = max(0, total_ram_bytes - effective_usable)
+            eff_admitted = (
+                budget.resident_weights_bytes > 0
+                and effective_usable > 0
+                and eff_peak <= effective_usable
+                and eff_os_headroom >= hard_os_floor
+            )
+            eff_surplus = max(0, effective_usable - eff_peak)
+            eff_bank = min(BANK_CAP_BYTES, eff_surplus) if eff_admitted else 0
+            budget = replace(
+                budget,
+                admitted=eff_admitted,
+                usable_engine_bytes=effective_usable,
+                os_headroom_bytes=eff_os_headroom,
+                bank_budget_bytes=eff_bank,
+                remaining_headroom_bytes=max(0, eff_surplus - eff_bank),
+                block_drafter_bytes=resolved_bd_bytes,
+            )
+        elif resolved_ple_pin_bytes > 0 or resolved_bd_bytes > 0:
+            # Ensure lane count never overcommits when fixed commitments weren't yet
+            # deducted by recommended_max_lanes (or plan_unified_admission).
+            fixed_once = (
+                budget.resident_weights_bytes
+                + budget.coarse_draft_vocab_bytes
+                + resolved_bd_bytes
+                + resolved_ple_pin_bytes
+            )
+            eff_peak = (
+                fixed_once
+                + budget.committed_kv_bytes
+                + budget.committed_aux_bytes
+                + budget.gdn_undo_snapshot_bytes
+                + budget.cow_tail_bytes
+                + budget.transient_peak_bytes
+            )
+            if eff_peak > effective_usable and effective_lanes > 0:
+                best_lanes = 0
+                for cand_lanes in range(effective_lanes, 0, -1):
+                    cand_budget = (
+                        budget
+                        if cand_lanes == effective_lanes
+                        else plan_unified_admission(
+                            total_ram_bytes=total_ram_bytes,
+                            model_profile=model_profile,
+                            context_len=context_len,
+                            lanes=cand_lanes,
+                            model_weights_bytes=model_weights_bytes,
+                            compute_mode=eff_mode,
+                            **_filter_supported_kwargs(plan_unified_admission, planner_call_kwargs),
+                        )
+                    )
+                    cand_peak = (
+                        fixed_once
+                        + cand_budget.committed_kv_bytes
+                        + cand_budget.committed_aux_bytes
+                        + cand_budget.gdn_undo_snapshot_bytes
+                        + cand_budget.cow_tail_bytes
+                        + cand_budget.transient_peak_bytes
+                    )
+                    if cand_budget.admitted and cand_peak <= effective_usable:
+                        best_lanes = cand_lanes
+                        budget = cand_budget
+                        break
+                recommended = min(recommended, best_lanes)
+                effective_lanes = max(1, best_lanes)
+                if best_lanes == 0:
+                    budget = replace(budget, admitted=False, bank_budget_bytes=0, remaining_headroom_bytes=0)
+
         storage_adm = budget.to_storage_admission()
-        # Total live dynamic budget across slots = usable - static weights - coarse vocab - transient peak
-        # (floored at 0 if the model does not fit).
+        # Total live dynamic budget across slots = usable - static weights - coarse vocab
+        # - block_drafter_bytes - ple_pinned_metadata_bytes - transient peak (each deducted ONCE).
         live_kv_budget = max(
             0,
-            budget.usable_engine_bytes
+            effective_usable
             - budget.resident_weights_bytes
             - budget.coarse_draft_vocab_bytes
+            - resolved_bd_bytes
+            - resolved_ple_pin_bytes
             - budget.transient_peak_bytes,
         )
         if not budget.admitted and recommended == 0:
@@ -1209,15 +1526,28 @@ class V3SchedulerConfig:
         full_width_kv_pt = kv_pt
         compressed_kv_pt = kv_pt
         if smode_kv_fence_enabled:
+            fence_base_kwargs = dict(base_planner_kwargs)
+            fence_base_kwargs["headless_max"] = effective_headless_max
+            if block_drafter_bytes is not None:
+                fence_base_kwargs["block_drafter_bytes"] = max(0, int(block_drafter_bytes))
+            if ple_pinned_metadata_bytes is not None:
+                fence_base_kwargs["ple_pinned_metadata_bytes"] = max(0, int(ple_pinned_metadata_bytes))
+            if explicit_limit_bytes is not None and planner_accepts_explicit_limit:
+                for limit_param in ("memory_limit_bytes", "explicit_memory_limit_bytes"):
+                    if limit_param in plan_params:
+                        fence_base_kwargs[limit_param] = explicit_limit_bytes
+                        break
             if eligible_at_config_ctx:
                 full_budget = plan_unified_admission(
-                    total_ram_bytes=int(float(ram_gb) * GIB),
+                    total_ram_bytes=total_ram_bytes,
                     model_profile=model_profile,
                     context_len=context_len,
                     lanes=effective_lanes,
                     model_weights_bytes=model_weights_bytes,
                     compute_mode=eff_mode,
-                    **dict(base_planner_kwargs, kv_mode="lossless"),
+                    **_filter_supported_kwargs(
+                        plan_unified_admission, dict(fence_base_kwargs, kv_mode="lossless")
+                    ),
                 )
                 full_width_kv_pt = (
                     full_budget.kv_bytes_per_token_effective
@@ -1226,13 +1556,13 @@ class V3SchedulerConfig:
                 )
             else:
                 comp_budget = plan_unified_admission(
-                    total_ram_bytes=int(float(ram_gb) * GIB),
+                    total_ram_bytes=total_ram_bytes,
                     model_profile=model_profile,
                     context_len=context_len,
                     lanes=effective_lanes,
                     model_weights_bytes=model_weights_bytes,
                     compute_mode=eff_mode,
-                    **base_planner_kwargs,
+                    **_filter_supported_kwargs(plan_unified_admission, fence_base_kwargs),
                 )
                 compressed_kv_pt = (
                     comp_budget.kv_bytes_per_token_effective
@@ -1252,6 +1582,8 @@ class V3SchedulerConfig:
             if execution_profile is not None
             else (budget.profile_digest or f"{model_id}-{budget.compute_mode}-{budget.kv_layout}")
         )
+        # Keep enable_cow_prefix=False on QSA/Qwen4 in v3.2.0 until paged sparse QSA lands.
+        effective_cow_prefix = False if budget.is_qsa else bool(enable_cow_prefix)
         return cls(
             max_lanes=effective_lanes,
             max_rows_per_microbatch=min(MAX_MICROBATCH_ROWS, dev.max_decode_rows_per_cb),
@@ -1266,6 +1598,10 @@ class V3SchedulerConfig:
             smode_kv_compiled_verify_min_context=smode_kv_min_ctx,
             smode_kv_crossover_tokens=smode_kv_crossover,
             fixed_slot_bytes=per_slot_fixed,
+            block_drafter_bytes=resolved_bd_bytes,
+            ple_pinned_metadata_bytes=resolved_ple_pin_bytes,
+            memory_limit_bytes=explicit_limit_bytes,
+            headless_max=effective_headless_max,
             page_size_tokens=budget.page_size_tokens,
             model_id=model_id,
             execution_profile=execution_profile,
@@ -1277,7 +1613,7 @@ class V3SchedulerConfig:
             planner_recommended_lanes=recommended,
             storage_admission=storage_adm,
             admission_budget=budget,
-            enable_cow_prefix=enable_cow_prefix,
+            enable_cow_prefix=effective_cow_prefix,
             enable_prefix_coalescing=enable_prefix_coalescing,
         )
 
@@ -1288,14 +1624,24 @@ class V3SchedulerConfig:
             "max_rows_per_microbatch": self.max_rows_per_microbatch,
             "device_profile": self.device_profile.to_dict(),
             "prefill_chunk_tokens": self.prefill_chunk_tokens,
+            "active_decode_prefill_chunk_tokens": self.active_decode_prefill_chunk_tokens,
+            "active_decode_target_stall_s": self.active_decode_target_stall_s,
+            "active_decode_min_prefill_chunk_tokens": self.active_decode_min_prefill_chunk_tokens,
+            "prefill_stall_overrun_threshold_s": self.prefill_stall_overrun_threshold_s,
             "short_prefill_fast_track_tokens": self.short_prefill_fast_track_tokens,
             "prefill_drr_quantum_tokens": self.prefill_drr_quantum_tokens,
             "max_decode_pause_s": self.max_decode_pause_s,
+            "max_decode_debt_s": self.max_decode_debt_s,
+            "external_prefill_deadline_s": self.external_prefill_deadline_s,
             "admission_scan_limit": self.admission_scan_limit,
             "pressure_handoff_timeout_s": self.pressure_handoff_timeout_s,
             "total_kv_budget_bytes": self.total_kv_budget_bytes,
             "kv_bytes_per_token": self.kv_bytes_per_token,
             "fixed_slot_bytes": self.fixed_slot_bytes,
+            "block_drafter_bytes": self.block_drafter_bytes,
+            "ple_pinned_metadata_bytes": self.ple_pinned_metadata_bytes,
+            "memory_limit_bytes": self.memory_limit_bytes,
+            "headless_max": self.headless_max,
             "page_size_tokens": self.page_size_tokens,
             "compute_mode": self.compute_mode.wire_name,
             "kv_layout": self.kv_layout.wire_name,
@@ -1436,10 +1782,16 @@ class V3SchedulerStats:
     pressure_admission_waits: int = 0
     pressure_admission_recoveries: int = 0
     pressure_admission_refusals: int = 0
+    transient_soft_retries: int = 0
     hol_bypasses: int = 0
     prefill_preemptions: int = 0
     prefill_chunks: int = 0
+    prefill_stall_overruns: int = 0
+    max_active_decode_prefill_chunk_s: float = 0.0
     decode_rounds: int = 0
+    external_decode_rounds: int = 0
+    external_decode_time_s: float = 0.0
+    memory_stops: int = 0
     microbatches_executed: int = 0
     microbatch_splits: int = 0
     peak_active_lanes: int = 0
@@ -1500,10 +1852,16 @@ class V3SchedulerStats:
             "pressure_admission_waits": self.pressure_admission_waits,
             "pressure_admission_recoveries": self.pressure_admission_recoveries,
             "pressure_admission_refusals": self.pressure_admission_refusals,
+            "transient_soft_retries": self.transient_soft_retries,
             "hol_bypasses": self.hol_bypasses,
             "prefill_preemptions": self.prefill_preemptions,
             "prefill_chunks": self.prefill_chunks,
+            "prefill_stall_overruns": self.prefill_stall_overruns,
+            "max_active_decode_prefill_chunk_s": round(self.max_active_decode_prefill_chunk_s, 6),
             "decode_rounds": self.decode_rounds,
+            "external_decode_rounds": self.external_decode_rounds,
+            "external_decode_time_s": round(self.external_decode_time_s, 6),
+            "memory_stops": self.memory_stops,
             "microbatches_executed": self.microbatches_executed,
             "microbatch_splits": self.microbatch_splits,
             "peak_active_lanes": self.peak_active_lanes,
@@ -1631,6 +1989,7 @@ class V3ContinuousScheduler:
         self._drain_last_turn: dict[int, int] = {}
         self._pressure_wait_deadline_s: float | None = None
         self._pressure_waits: dict[str, tuple[float, float, float, int]] = {}
+        self._soft_pressure_retries: dict[str, tuple[float, float, float, int]] = {}
         self._last_prefill_slot_id: int | None = None
         self._last_decode_time_s = 0.0
         self._decode_due_s = 0.0
@@ -1638,6 +1997,15 @@ class V3ContinuousScheduler:
         self._prefill_bypass_streak = 0
         self._last_prefill_s = 0.0
         self._ewma_prefill_s_per_tok: float | None = None
+        self._ewma_prefill_fixed_s: float = 0.0
+        self._ewma_prefill_samples: int = 0
+        self._ewma_affine_samples: int = 0
+        self._last_ewma_chunk: tuple[int, float] | None = None
+        self._ewma_outlier_streak: int = 0
+        self._external_debt_started_s: float | None = None
+        self._last_external_decode_s: float = 0.0
+        self._fast_track_time_since_decode_s: float = 0.0
+        self._fast_track_debt_streak: int = 0
         self._next_prefill_slot: V3Slot | None = None
         self._shutdown = False
 
@@ -1846,6 +2214,7 @@ class V3ContinuousScheduler:
                 )
             if target is not None:
                 self._pressure_waits.pop(target.request_id, None)
+                self._soft_pressure_retries.pop(target.request_id, None)
             if not self._waiting:
                 self._clear_pressure_wait_locked()
 
@@ -1996,9 +2365,13 @@ class V3ContinuousScheduler:
             self._prefill.clear()
             self._decode_ready.clear()
             self._postcommit.clear()
+            self._decode_due_s = 0.0
             self._prefill_since_decode = False
             self._prefill_bypass_streak = 0
             self._last_prefill_s = 0.0
+            self._external_debt_started_s = None
+            self._fast_track_time_since_decode_s = 0.0
+            self._fast_track_debt_streak = 0
             self._next_prefill_slot = None
             self._set_drain_owner_locked(None)
             self._clear_pressure_wait_locked()
@@ -2029,6 +2402,7 @@ class V3ContinuousScheduler:
                         self.stats.cancelled += 1
                         self._record_finished_locked(s)
                         self._pressure_waits.pop(s.request_id, None)
+                        self._soft_pressure_retries.pop(s.request_id, None)
                         terminals.append(s)
                     else:
                         kept.append(s)
@@ -2232,9 +2606,11 @@ class V3ContinuousScheduler:
         degraded = health.get("degraded") if isinstance(health, Mapping) else None
         return isinstance(degraded, Mapping) and "qwen4_batch_growth" in degraded
 
-    def _clear_pressure_wait_locked(self) -> None:
+    def _clear_pressure_wait_locked(self, *, clear_busy: bool = True) -> None:
         self._pressure_wait_deadline_s = None
         self._pressure_waits.clear()
+        if clear_busy:
+            self._soft_pressure_retries.clear()
 
     def _defer_soft_pressure_locked(self, slot: V3Slot) -> bool:
         """Park an empty-machine soft-pressure shortage within the shared retry window."""
@@ -2253,8 +2629,93 @@ class V3ContinuousScheduler:
         self._pressure_waits[slot.request_id] = (started_s, now, min(self._pressure_wait_deadline_s, now + delay_s), attempts)
         self.stats.pressure_admission_waits += 1
         slot.held_at_release_epoch = self._release_epoch
+        slot.denial_kind = AdmissionDenialKind.TRANSIENT_SOFT
         slot.admission_waits += 1
         return True
+
+    def _defer_busy_soft_pressure_locked(self, slot: V3Slot, *, epoch_changed: bool = False) -> None:
+        """Park a TRANSIENT_SOFT denial with bounded exponential backoff while peers or solo run."""
+        now = self.clock()
+        prev = self._soft_pressure_retries.get(slot.request_id)
+        started_s = now if prev is None else prev[0]
+        attempts = (0 if prev is None else prev[3]) + 1
+        backoff_exp = 0 if epoch_changed else min(attempts - 1, 4)
+        delay_s = min(_QWEN4_PRESSURE_RETRY_MAX_S, _QWEN4_PRESSURE_RETRY_BASE_S * (2 ** backoff_exp))
+        self._soft_pressure_retries[slot.request_id] = (started_s, now, now + delay_s, attempts)
+        self.stats.pressure_admission_waits += 1
+        slot.held_at_release_epoch = self._release_epoch
+        slot.denial_kind = AdmissionDenialKind.TRANSIENT_SOFT
+        slot.admission_waits += 1
+
+    @staticmethod
+    def _slot_session_id(slot: V3Slot | None) -> str | None:
+        if slot is None or not isinstance(slot.metadata, Mapping):
+            return None
+        sid = slot.metadata.get("session_id")
+        if not sid:
+            gen_kw = slot.metadata.get("generation_kwargs")
+            if isinstance(gen_kw, Mapping):
+                sid = gen_kw.get("session_id")
+        return str(sid) if sid else None
+
+    def other_waiting_only_session_ids(
+        self, exclude_session_id: str | None = None
+    ) -> frozenset[str]:
+        """Return session IDs queued ONLY in waiting/prefix-waiting queues.
+
+        Strictly excludes ``exclude_session_id``, active, draining, postcommit,
+        pending-release, and suspended solo sessions so live growth eviction can
+        reclaim idle bank space from queued-only peers without touching live or
+        candidate sessions.
+        """
+        with self._lock:
+            waiting_sids: set[str] = set()
+            for slot in self._waiting:
+                if not slot.is_terminal and not slot.cancel_event.is_set():
+                    sid = self._slot_session_id(slot)
+                    if sid:
+                        waiting_sids.add(sid)
+            for slot in self._prefix_waiting.values():
+                if not slot.is_terminal and not slot.cancel_event.is_set():
+                    sid = self._slot_session_id(slot)
+                    if sid:
+                        waiting_sids.add(sid)
+            if not waiting_sids:
+                return frozenset()
+
+            excluded: set[str] = set()
+            if exclude_session_id:
+                excluded.add(str(exclude_session_id))
+            for group in (
+                self._active.values(),
+                self._prefill,
+                self._decode_ready,
+                self._postcommit,
+                self._pending_slot_releases,
+            ):
+                for slot in group:
+                    sid = self._slot_session_id(slot)
+                    if sid:
+                        excluded.add(sid)
+            if self._draining is not None:
+                sid = self._slot_session_id(self._draining)
+                if sid:
+                    excluded.add(sid)
+
+            solo_sid = getattr(self.hooks, "suspended_solo_session_id", None)
+            if callable(solo_sid):
+                solo_sid = solo_sid()
+            if solo_sid:
+                excluded.add(str(solo_sid))
+            solo_sids = getattr(self.hooks, "suspended_solo_session_ids", None)
+            if callable(solo_sids):
+                solo_sids = solo_sids()
+            if solo_sids:
+                for sid in solo_sids:
+                    if sid:
+                        excluded.add(str(sid))
+
+            return frozenset(waiting_sids - excluded)
 
     def _admit_waiting(self) -> bool:
         """Non-HOL bounded-scan admission across the waiting queue."""
@@ -2264,16 +2725,19 @@ class V3ContinuousScheduler:
 
         with self._lock:
             capacity = self.qwen4_capacity
-            if capacity is not None:
-                serial = bool(getattr(self.hooks, "suspended_solo", False))
-                rows = getattr(self.hooks, "suspended_solo_rows", 0) if serial else 0
-                if self._serial_peer != serial or self._serial_rows != rows:
-                    self._serial_peer, self._serial_rows = serial, rows
-                    self._release_epoch += 1
-                    self._clear_pressure_wait_locked()
+            serial = bool(getattr(self.hooks, "suspended_solo", False))
+            rows = int(getattr(self.hooks, "suspended_solo_rows", 0) or 0) if serial else 0
+            if self._serial_peer != serial or (capacity is not None and self._serial_rows != rows):
+                self._serial_peer = serial
+                self._serial_rows = rows if capacity is not None else 0
+                self._release_epoch += 1
+                self._clear_pressure_wait_locked()
+                if capacity is not None:
                     self._refresh_qwen4_reservation_locked()
             if self._draining is not None or self._deferred_peak_bytes or self._has_pending_slot_releases_locked():
                 return False
+            # Cap TRANSIENT_SOFT reprobes to at most 1 due slot per committed boundary.
+            transient_reprobes_used = 0
             while len(self._active) < self.config.max_lanes and self._waiting:
                 scanned = 0
                 admitted_this_pass = False
@@ -2298,6 +2762,7 @@ class V3ContinuousScheduler:
                     if slot.cancel_event.is_set():
                         del self._waiting[idx]
                         self._pressure_waits.pop(slot.request_id, None)
+                        self._soft_pressure_retries.pop(slot.request_id, None)
                         if slot is starving_slot:
                             starving_slot = None
                         slot.phase = RequestPhase.CANCELLED
@@ -2308,20 +2773,50 @@ class V3ContinuousScheduler:
                         terminals.append(slot)
                         continue
 
-                    if slot.held_at_release_epoch == self._release_epoch:
-                        wait_rec = None if (self._active or self._serial_peer) else self._pressure_waits.get(slot.request_id)
-                        if (
-                            self._active or self._serial_peer
-                            or (
-                                wait_rec is not None and self._pressure_wait_deadline_s is not None
-                                and (check_now := self.clock()) < wait_rec[2]
-                                and (self.clock is time.monotonic or check_now > wait_rec[1])
+                    was_same_epoch = slot.held_at_release_epoch == self._release_epoch
+                    pending_transient_reprobe = False
+                    if was_same_epoch:
+                        busy_machine = bool(self._active or self._serial_peer)
+                        if busy_machine:
+                            soft_rec = (
+                                self._soft_pressure_retries.get(slot.request_id)
+                                if slot.denial_kind == AdmissionDenialKind.TRANSIENT_SOFT
+                                else None
                             )
-                        ):
-                            # Already evaluated at this release epoch; scan past it (NO HOL stall!).
-                            skipped_earlier_held = True
-                            idx += 1
-                            continue
+                            due_now = (
+                                soft_rec is not None
+                                and transient_reprobes_used < 1
+                                and not self._is_hard_pressure_refusal_locked()
+                                and (check_now := self.clock()) >= soft_rec[2]
+                            )
+                            if not due_now:
+                                # Already evaluated at this release epoch; scan past it (NO HOL stall!).
+                                skipped_earlier_held = True
+                                idx += 1
+                                continue
+                            pending_transient_reprobe = True
+                        else:
+                            wait_rec = self._pressure_waits.get(slot.request_id)
+                            check_now = self.clock()
+                            deadline_expired = (
+                                self._pressure_wait_deadline_s is not None
+                                and check_now >= self._pressure_wait_deadline_s
+                            )
+                            if (
+                                wait_rec is not None
+                                and self._pressure_wait_deadline_s is not None
+                                and check_now < wait_rec[2]
+                                and (self.clock is time.monotonic or check_now > wait_rec[1])
+                            ):
+                                skipped_earlier_held = True
+                                idx += 1
+                                continue
+                            if not deadline_expired and wait_rec is not None:
+                                if transient_reprobes_used >= 1:
+                                    skipped_earlier_held = True
+                                    idx += 1
+                                    continue
+                                pending_transient_reprobe = True
 
                     # Respect anti-starvation for a long-held large request unless this candidate
                     # IS the starving request itself or a higher-priority foreground/tool request.
@@ -2332,6 +2827,10 @@ class V3ContinuousScheduler:
                     ):
                         idx += 1
                         continue
+
+                    if pending_transient_reprobe:
+                        transient_reprobes_used += 1
+                        self.stats.transient_soft_retries += 1
 
                     # Step 1: Prefix-waiter coalescing & cache probe BEFORE allocating a lane.
                     # Use allow_create_leader=False here so an unadmitted/held waiting slot
@@ -2480,9 +2979,11 @@ class V3ContinuousScheduler:
                                 idx += 1
                                 continue
                         if impossible or (not self._active and not self._serial_peer):
-                            # Cannot fit even alone on an empty machine -> structured refusal!
+                            # HARD denial: cannot fit alone on an empty machine -> structured refusal!
                             del self._waiting[idx]
                             wait_rec = self._pressure_waits.pop(slot.request_id, None)
+                            self._soft_pressure_retries.pop(slot.request_id, None)
+                            slot.denial_kind = AdmissionDenialKind.HARD
                             if slot is starving_slot:
                                 starving_slot = None
                             zero_ceiling = ceiling is not None and ceiling <= 0
@@ -2498,6 +2999,7 @@ class V3ContinuousScheduler:
                                 required_bytes=alone_bytes,
                             )
                             detail = slot.refusal.to_dict()
+                            detail["denial_kind"] = AdmissionDenialKind.HARD.value
                             if pressure and not impossible:
                                 self.stats.pressure_admission_refusals += 1
                                 if wait_rec is not None:
@@ -2512,9 +3014,19 @@ class V3ContinuousScheduler:
                             terminals.append(slot)
                             continue
 
-                        # Cannot fit alongside active slots -> hold at this epoch and CONTINUE SCANNING!
-                        slot.held_at_release_epoch = self._release_epoch
-                        slot.admission_waits += 1
+                        # Busy machine (active peers or suspended solo): distinguish
+                        # TRANSIENT_SOFT (reprobed with bounded exponential backoff even
+                        # before a peer releases) from STATIC_UNTIL_RELEASE (held until
+                        # _release_epoch advances).
+                        if pressure and not over_budget and not self._is_hard_pressure_refusal_locked():
+                            self._defer_busy_soft_pressure_locked(
+                                slot, epoch_changed=not was_same_epoch and slot.held_at_release_epoch is not None
+                            )
+                        else:
+                            self._soft_pressure_retries.pop(slot.request_id, None)
+                            slot.denial_kind = AdmissionDenialKind.STATIC_UNTIL_RELEASE
+                            slot.held_at_release_epoch = self._release_epoch
+                            slot.admission_waits += 1
                         skipped_earlier_held = True
                         idx += 1
                         continue
@@ -2601,12 +3113,15 @@ class V3ContinuousScheduler:
                         slot.reserved_bytes = capacity.fixed_bytes + capacity.bytes_per_row * slot.reserved_tokens
                     slot.admitted_s = now
                     slot.held_at_release_epoch = None
+                    slot.denial_kind = None
                     wait_rec = self._pressure_waits.pop(slot.request_id, None)
-                    self._clear_pressure_wait_locked()
-                    if wait_rec is not None:
+                    soft_rec = self._soft_pressure_retries.pop(slot.request_id, None)
+                    recovered_rec = wait_rec or soft_rec
+                    self._clear_pressure_wait_locked(clear_busy=not bool(self._active or self._serial_peer))
+                    if recovered_rec is not None:
                         self.stats.pressure_admission_recoveries += 1
-                        slot.metadata["v3_pressure_waits"] = wait_rec[3]
-                        slot.metadata["v3_pressure_wait_s"] = round(max(0.0, float(self.clock()) - wait_rec[0]), 6)
+                        slot.metadata["v3_pressure_waits"] = recovered_rec[3]
+                        slot.metadata["v3_pressure_wait_s"] = round(max(0.0, float(self.clock()) - recovered_rec[0]), 6)
                     if slot.cow_view is None and self.config.enable_cow_prefix:
                         slot.cow_view = CowSlotView(
                             slot_id=slot.slot_id,
@@ -2657,20 +3172,238 @@ class V3ContinuousScheduler:
             self._notify_terminals(terminals)
         return admitted_any or bool(terminals)
 
-    def peer_prefill_limit(self) -> int:
-        """Owner-thread hint at a serial prefill boundary. Queued-only work cannot run."""
-        if not self._deferred_peak_bytes and (
-            self._prefill or any(s.held_at_release_epoch != self._release_epoch for s in self._decode_ready)
+    @property
+    def decode_due_s(self) -> float:
+        with self._lock:
+            return float(self._decode_due_s)
+
+    def _initial_prefill_s_per_tok_locked(self, *, kv_len: int = 0) -> float:
+        """Conservative chunk-0 token-rate prior before EWMA samples arrive."""
+        dev = self.config.device_profile
+        tier_tok_per_s = {
+            ChipTier.M5_NAX: 3200.0,
+            ChipTier.M3_M4: 1800.0,
+            ChipTier.M1_M2: 1000.0,
+            ChipTier.UNKNOWN: 1200.0,
+        }.get(dev.chip_tier, 1200.0)
+        ref_cores = {
+            ChipTier.M5_NAX: 40.0,
+            ChipTier.M3_M4: 32.0,
+            ChipTier.M1_M2: 16.0,
+            ChipTier.UNKNOWN: 16.0,
+        }.get(dev.chip_tier, 16.0)
+        core_scale = max(0.25, min(2.0, float(dev.gpu_cores) / ref_cores))
+        depth_scale = 1.0 + max(0.0, float(kv_len)) / 32_768.0
+        eff_tok_per_s = max(100.0, (tier_tok_per_s * core_scale) / depth_scale)
+        return 1.0 / eff_tok_per_s
+
+    def _active_decode_rate_s_per_tok_locked(self, *, kv_len: int = 0) -> float:
+        if self._ewma_prefill_s_per_tok is not None:
+            return self._ewma_prefill_s_per_tok
+        return self._initial_prefill_s_per_tok_locked(kv_len=kv_len)
+
+    def _active_decode_prefill_chunk_tokens_locked(
+        self,
+        remaining: int,
+        *,
+        kv_len: int = 0,
+    ) -> int:
+        """Adaptive stall-budgeted prefill chunk size while any decoder is active.
+
+        Uses the affine latency model ``T(n) = t_0 + s * n`` (with ``t_0 = 0``
+        initially) identically across estimated sizing, executed sizing (including
+        chunk 0 when EWMA is empty), and reverse ``peer_prefill_limit`` hints.
+        Leaves uncontended widths completely untouched and prevents fixed-overhead
+        shrinking spirals.
+        """
+        cb_chunk = self.config.device_profile.prefill_chunk_tokens_for_context(
+            remaining,
+            kv_len=kv_len,
+            requested_chunk_cap=self.config.prefill_chunk_tokens,
+        )
+        upper = cb_chunk
+        if int(self.config.active_decode_prefill_chunk_tokens) > 0:
+            upper = min(upper, int(self.config.active_decode_prefill_chunk_tokens))
+        if remaining > 0:
+            upper = min(upper, int(remaining))
+        upper = max(1, upper)
+
+        target_s = float(self.config.active_decode_target_stall_s)
+        if target_s <= 0.0:
+            return upper
+
+        rate = self._active_decode_rate_s_per_tok_locked(kv_len=kv_len)
+        fixed_s = max(0.0, float(self._ewma_prefill_fixed_s))
+        if rate <= 1e-9:
+            # Constant per-chunk latency (slope ~ 0): shrinking wastes throughput without reducing stall.
+            return upper
+
+        if fixed_s < target_s:
+            marginal_budget_s = target_s - fixed_s
+        else:
+            # Fixed per-chunk floor alone exceeds target_s: cap marginal token
+            # compute cleanly so we minimize stall without a tiny-chunk death spiral.
+            pause_bound = float(self.config.max_decode_pause_s)
+            headroom_s = max(0.0, pause_bound - fixed_s) if pause_bound > 0.0 else target_s
+            marginal_budget_s = min(target_s, max(0.010, headroom_s))
+
+        raw_toks = int(math.floor(marginal_budget_s / rate))
+        floor = min(upper, max(1, int(self.config.active_decode_min_prefill_chunk_tokens)))
+        if raw_toks >= 128:
+            sized = (raw_toks // 64) * 64
+        elif raw_toks >= 32:
+            sized = (raw_toks // 16) * 16
+        else:
+            sized = raw_toks
+        return max(floor, min(upper, sized))
+
+    def _update_prefill_ewma_locked(
+        self,
+        *,
+        consumed: int,
+        chunk_cap: int,
+        wall_dt: float,
+        compute_elapsed_s: float | None = None,
+        non_compute_elapsed_s: float = 0.0,
+        is_compile_or_io_outlier: bool = False,
+        unseparated_ssd_restore: bool = False,
+    ) -> None:
+        """Update affine token-rate EWMA strictly from compute time, excluding SSD & compile spikes."""
+        if is_compile_or_io_outlier or consumed <= 0:
+            return
+        if compute_elapsed_s is None and unseparated_ssd_restore and non_compute_elapsed_s <= 0.0:
+            return
+        # Update for >= 64 tokens OR a full adaptive-capped chunk (>= 16 tokens),
+        # never letting tiny uncontended prompts/tails (< 64 remaining) poison the per-token rate.
+        if consumed < 64 and not (consumed >= 16 and chunk_cap > 0 and consumed >= chunk_cap):
+            return
+        compute_dt = (
+            max(0.0, float(compute_elapsed_s))
+            if compute_elapsed_s is not None
+            else max(0.0, float(wall_dt) - max(0.0, float(non_compute_elapsed_s)))
+        )
+        if compute_dt <= 0.0:
+            return
+
+        # Filter one-shot Metal compilation / IO spikes while accepting sustained slowdowns.
+        if (
+            compute_elapsed_s is None
+            and self._ewma_prefill_s_per_tok is not None
+            and self._ewma_prefill_samples >= 2
         ):
-            return max(0, int(self.config.active_decode_prefill_chunk_tokens))
-        return 0
+            expected_dt = self._ewma_prefill_fixed_s + float(consumed) * self._ewma_prefill_s_per_tok
+            if expected_dt > 0.0 and compute_dt > 5.0 * expected_dt:
+                self._ewma_outlier_streak += 1
+                if self._ewma_outlier_streak < 2:
+                    return
+            else:
+                self._ewma_outlier_streak = 0
+        else:
+            self._ewma_outlier_streak = 0
+
+        prev = self._last_ewma_chunk
+        if prev is not None and abs(consumed - prev[0]) >= 32:
+            prev_n, prev_dt = prev
+            dn = float(consumed - prev_n)
+            ddt = float(compute_dt - prev_dt)
+            raw_slope = max(0.0, ddt / dn)
+            raw_fixed = max(0.0, compute_dt - raw_slope * float(consumed))
+            if self._ewma_affine_samples == 0:
+                self._ewma_prefill_s_per_tok = raw_slope
+                self._ewma_prefill_fixed_s = raw_fixed
+            else:
+                self._ewma_prefill_s_per_tok = 0.7 * float(self._ewma_prefill_s_per_tok or 0.0) + 0.3 * raw_slope
+                self._ewma_prefill_fixed_s = 0.7 * self._ewma_prefill_fixed_s + 0.3 * raw_fixed
+            self._ewma_affine_samples += 1
+        else:
+            fixed_s = min(self._ewma_prefill_fixed_s, compute_dt)
+            rate = max(0.0, compute_dt - fixed_s) / float(consumed)
+            self._ewma_prefill_fixed_s = fixed_s
+            self._ewma_prefill_s_per_tok = (
+                rate
+                if self._ewma_prefill_s_per_tok is None
+                else 0.7 * self._ewma_prefill_s_per_tok + 0.3 * rate
+            )
+        self._last_ewma_chunk = (consumed, compute_dt)
+        self._ewma_prefill_samples += 1
+
+    def record_external_decode(self, elapsed_s: float) -> float:
+        """Credit strictly settled solo decode elapsed time ONCE to repay decode debt.
+
+        Callers must pass ONLY actual settled solo decode duration (separate from
+        external prefill time and excluding time spent running V3 peers).
+        Returns the remaining ``_decode_due_s`` after repayment.
+        """
+        with self._lock:
+            dt = float(elapsed_s)
+            if not math.isfinite(dt) or dt <= 0.0:
+                return float(self._decode_due_s)
+            self._decode_due_s = max(0.0, self._decode_due_s - dt)
+            self._prefill_since_decode = False
+            self._last_prefill_s = 0.0
+            self._fast_track_time_since_decode_s = 0.0
+            self._fast_track_debt_streak = 0
+            self._last_external_decode_s = self.clock()
+            self.stats.external_decode_rounds += 1
+            self.stats.external_decode_time_s += dt
+            if self._decode_due_s <= 1e-6:
+                self._decode_due_s = 0.0
+                self._external_debt_started_s = None
+            return float(self._decode_due_s)
+
+    def record_external_prefill(
+        self,
+        elapsed_s: float,
+        *,
+        tokens: int = 0,
+        compute_elapsed_s: float | None = None,
+        non_compute_elapsed_s: float = 0.0,
+        is_compile_or_io_outlier: bool = False,
+    ) -> None:
+        """Record external serial prefill timing into EWMA without repaying decode debt."""
+        with self._lock:
+            dt = max(0.0, float(elapsed_s)) if math.isfinite(float(elapsed_s)) else 0.0
+            toks = max(0, int(tokens))
+            if toks > 0 and dt > 0.0:
+                self._update_prefill_ewma_locked(
+                    consumed=toks,
+                    chunk_cap=toks,
+                    wall_dt=dt,
+                    compute_elapsed_s=compute_elapsed_s,
+                    non_compute_elapsed_s=non_compute_elapsed_s,
+                    is_compile_or_io_outlier=is_compile_or_io_outlier,
+                )
+
+    def peer_prefill_limit(self, *, kv_len: int = 0) -> int:
+        """Owner-thread hint at a serial prefill boundary. Queued-only work cannot run."""
+        with self._lock:
+            if self._deferred_peak_bytes:
+                return 0
+            has_runnable_peer = bool(self._prefill) or any(
+                not s.is_terminal
+                and not s.cancel_event.is_set()
+                and s.held_at_release_epoch != self._release_epoch
+                for s in self._decode_ready
+            )
+            if not has_runnable_peer:
+                return 0
+            return self._active_decode_prefill_chunk_tokens_locked(0, kv_len=max(0, int(kv_len)))
 
     def _decode_budget_s(self, elapsed_s: float) -> float:
-        # share = prefill / (prefill + decode). Never build up debt beyond
-        # one scheduling window, even after an expensive immutable SSD read.
+        # share = prefill / (prefill + decode). Bounded to one pause window for
+        # serial prefill turn limits (decode_steps_for_prefill).
         share = self.config.prefill_time_share
         limit = self.config.max_decode_pause_s
         return limit if share <= 0 else min(limit, max(0.0, elapsed_s * (1 - share) / share))
+
+    def _prefill_debt_s(self, elapsed_s: float) -> float:
+        # Proportional decode payback for active decoders, uncapped past
+        # max_decode_pause_s up to the bounded anti-starvation ceiling max_decode_debt_s.
+        share = self.config.prefill_time_share
+        cap = float(self.config.max_decode_debt_s)
+        if share <= 0.0:
+            return cap
+        return min(cap, max(0.0, float(elapsed_s) * (1.0 - share) / share))
 
     def decode_steps_for_prefill(self, elapsed_s: float) -> int:
         """Estimate a bounded number of owner turns after a serial prompt read."""
@@ -2685,6 +3418,51 @@ class V3ContinuousScheduler:
             not s.is_terminal and not s.cancel_event.is_set() and s.held_at_release_epoch != self._release_epoch
             for s in self._decode_ready
         )
+
+    def _has_external_decode_locked(self) -> bool:
+        explicit = getattr(self.hooks, "external_decoder_active", None)
+        if explicit is not None:
+            return bool(explicit)
+        if not bool(getattr(self.hooks, "suspended_solo", False)):
+            return False
+        return int(getattr(self.hooks, "suspended_solo_unread", 0) or 0) <= 0
+
+    def _has_any_active_decoder_locked(self) -> bool:
+        return self._has_runnable_decode_locked() or self._has_external_decode_locked()
+
+    def _charge_prefill_debt_locked(
+        self,
+        dt: float,
+        *,
+        now: float,
+        slot: V3Slot | None = None,
+        used_fast_track: bool = False,
+        record_overrun: bool = False,
+    ) -> None:
+        self._prefill_since_decode = True
+        self._last_prefill_s = dt
+        self._fast_track_time_since_decode_s += dt
+        if used_fast_track and self._decode_due_s > 1e-6:
+            self._fast_track_debt_streak += 1
+        debt_cap = float(self.config.max_decode_debt_s)
+        self._decode_due_s = min(debt_cap, self._decode_due_s + self._prefill_debt_s(dt))
+        if self._decode_due_s > 1e-6:
+            # Anchor finite next-read deadline to most recent prefill progress so we
+            # never stack a second chunk immediately and always wake after deadline_s of stall.
+            self._external_debt_started_s = now
+        if record_overrun:
+            if dt > self.stats.max_active_decode_prefill_chunk_s:
+                self.stats.max_active_decode_prefill_chunk_s = dt
+            threshold = float(self.config.prefill_stall_overrun_threshold_s)
+            if threshold > 0.0 and dt > threshold:
+                self.stats.prefill_stall_overruns += 1
+                if slot is not None and isinstance(slot.metadata, dict):
+                    slot.metadata["v3_prefill_stall_overruns"] = (
+                        int(slot.metadata.get("v3_prefill_stall_overruns", 0) or 0) + 1
+                    )
+                    prev_max = float(slot.metadata.get("v3_max_prefill_stall_s", 0.0) or 0.0)
+                    if dt > prev_max:
+                        slot.metadata["v3_max_prefill_stall_s"] = round(dt, 6)
 
     def _resolve_prefill_hints_locked(self, slot: V3Slot) -> None:
         """Resolve once-at-admission uncached-tail and warm-followup hints from existing metadata."""
@@ -2736,25 +3514,60 @@ class V3ContinuousScheduler:
         eff_rem = self._eff_rem_locked(slot)
         if eff_rem <= 0:
             return 0.0
-        chunk = self.config.device_profile.prefill_chunk_tokens_for_context(
-            eff_rem, kv_len=slot.prompt_tokens_done, requested_chunk_cap=self.config.prefill_chunk_tokens,
+        toks = self._active_decode_prefill_chunk_tokens_locked(
+            eff_rem, kv_len=slot.prompt_tokens_done,
         )
-        if int(self.config.active_decode_prefill_chunk_tokens) > 0:
-            chunk = min(chunk, int(self.config.active_decode_prefill_chunk_tokens))
-        toks = min(eff_rem, max(1, chunk))
-        rate_est = toks * self._ewma_prefill_s_per_tok if self._ewma_prefill_s_per_tok is not None else 0.0
+        rate = self._active_decode_rate_s_per_tok_locked(kv_len=slot.prompt_tokens_done)
+        rate_est = max(0.0, float(self._ewma_prefill_fixed_s)) + toks * rate
         return max(self._last_prefill_s, rate_est)
 
     def _is_fast_track_prefill_locked(self, slot: V3Slot) -> bool:
-        if slot.priority >= RequestPriority.FOREGROUND or (not slot.prefill_chunks_run and slot.warm_followup_hint):
-            return True
+        """True when a cheap follow-up / short prompt may bypass small decode debt.
+
+        Gated cleanly against outstanding decode debt so FOREGROUND bursts or
+        warm_followup_hint turns never freeze active reasoning indefinitely.
+        """
+        eff_rem = self._eff_rem_locked(slot)
         short_limit = self.config.short_prefill_fast_track_tokens
-        if self._eff_rem_locked(slot) > short_limit:
-            return False
-        return not (
-            slot.prompt_tokens_done - slot.prefix_restored_tokens > short_limit
-            and self._estimate_prefill_chunk_s_locked(slot) > self.config.max_decode_pause_s
-        )
+        is_exact_zero_compute = eff_rem <= 0
+        is_warm_first = not slot.prefill_chunks_run and slot.warm_followup_hint
+        is_fg = slot.priority >= RequestPriority.FOREGROUND
+
+        if not is_exact_zero_compute:
+            # Multi-chunk FOREGROUND prompts obey debt after their initial chunk.
+            if is_fg and slot.prefill_chunks_run > 0 and eff_rem > short_limit:
+                return False
+            if not is_fg and not is_warm_first:
+                if eff_rem > short_limit:
+                    return False
+                if slot.prompt_tokens_done - slot.prefix_restored_tokens > short_limit:
+                    # A long prompt's tail may only fast-track when its total remaining
+                    # compute fits inside the active-decode stall budget (never letting
+                    # a slow cold reader steal debt on its last 512..1024 tokens).
+                    rate = self._active_decode_rate_s_per_tok_locked(kv_len=slot.prompt_tokens_done)
+                    rem_work_s = max(0.0, float(self._ewma_prefill_fixed_s)) + eff_rem * rate
+                    target_s = float(self.config.active_decode_target_stall_s)
+                    stall_bound = target_s if target_s > 0.0 else float(self.config.max_decode_pause_s)
+                    if rem_work_s > stall_bound + 1e-6:
+                        return False
+
+        # Debt gating: never let fast-track bypass heavy accumulated debt or stack
+        # unbounded compute chunks onto active reasoning without decode progress.
+        if self._decode_due_s > 1e-6:
+            pause_bound = float(self.config.max_decode_pause_s)
+            if pause_bound > 0.0 and self._decode_due_s >= pause_bound - 1e-6:
+                return False
+            if not is_exact_zero_compute:
+                max_ft_streak = max(1, int(self.config.max_prefill_bypass_chunks))
+                if self._fast_track_debt_streak >= max_ft_streak:
+                    return False
+                if self._prefill_since_decode:
+                    est_s = self._estimate_prefill_chunk_s_locked(slot)
+                    target_s = float(self.config.active_decode_target_stall_s)
+                    stack_cap = target_s if target_s > 0.0 else pause_bound
+                    if self._fast_track_time_since_decode_s + est_s > stack_cap + 1e-6:
+                        return False
+        return True
 
     def _eligible_prefill_candidates_locked(self, live_prefill: Sequence[V3Slot], *, has_live_decode: bool) -> Sequence[V3Slot]:
         if not live_prefill or self._draining is not None:
@@ -2777,7 +3590,11 @@ class V3ContinuousScheduler:
                 candidates,
                 key=lambda s: ((self._eff_prio_locked(s) == top_prio) if mixed else False, s.submitted_s, s.slot_id),
             )
-        chunk = int(self.config.active_decode_prefill_chunk_tokens)
+        chunk = (
+            self._active_decode_prefill_chunk_tokens_locked(0)
+            if has_live_decode
+            else int(self.config.active_decode_prefill_chunk_tokens)
+        )
         drr_threshold = 4 * max(1, int(self.config.prefill_drr_quantum_tokens))
 
         def _score(slot: V3Slot) -> tuple[int, bool, int, tuple[int, int], float, int]:
@@ -2841,22 +3658,66 @@ class V3ContinuousScheduler:
                 if not s.cancel_event.is_set() and s.held_at_release_epoch != self._release_epoch
             ]
             has_prefill = bool(live_prefill)
-            has_decode = bool(live_decode)
+            has_v3_decode = bool(live_decode)
+            has_external_decode = self._has_external_decode_locked()
+            has_any_decode = has_v3_decode or has_external_decode
             has_post = bool(self._postcommit)
             if not has_prefill:
                 self._prefill_bypass_streak = 0
-            if not has_prefill or not has_decode:
+            if not has_any_decode:
                 self._decode_due_s = 0.0
                 self._prefill_since_decode = False
                 self._last_prefill_s = 0.0
-            if not has_prefill and not has_decode:
+                self._external_debt_started_s = None
+                self._fast_track_time_since_decode_s = 0.0
+                self._fast_track_debt_streak = 0
+            elif not has_prefill and not has_external_decode:
+                # V3-only decode with no waiting prefills clears stale debt.
+                self._decode_due_s = 0.0
+                self._prefill_since_decode = False
+                self._last_prefill_s = 0.0
+                self._fast_track_time_since_decode_s = 0.0
+                self._fast_track_debt_streak = 0
+            if not has_prefill and not has_v3_decode:
                 if self._prefill:
                     return "prefill"
                 if any(s.cancel_event.is_set() for s in self._decode_ready):
                     return "decode"
                 return "postcommit" if has_post else "idle"
-            if has_prefill and not has_decode:
+            if has_prefill and not has_any_decode:
                 self._next_prefill_slot = self._pick_prefill_candidate_locked(live_prefill, has_live_decode=False)
+                return "prefill"
+            if has_prefill and not has_v3_decode and has_external_decode:
+                # Only external solo can repay decode debt: return cleanly ("idle")
+                # when debt is outstanding, while keeping a finite next-read
+                # deadline for waiting prompts and a bounded fast path for cheap
+                # follow-ups.
+                now = self.clock()
+                candidates = self._eligible_prefill_candidates_locked(live_prefill, has_live_decode=True)
+                if not candidates:
+                    deadline_s = float(self.config.external_prefill_deadline_s)
+                    if self._decode_due_s > 1e-6 and self._external_debt_started_s is None:
+                        self._external_debt_started_s = now
+                    deadline_due = (
+                        deadline_s > 0.0
+                        and self._external_debt_started_s is not None
+                        and (now - self._external_debt_started_s) >= deadline_s
+                    )
+                    if deadline_due:
+                        self._external_debt_started_s = now
+                        self._next_prefill_slot = self._pick_prefill_candidate_locked(
+                            live_prefill, has_live_decode=True
+                        )
+                        return "prefill"
+                    return "postcommit" if has_post else "idle"
+                next_slot = self._pick_prefill_candidate_locked(candidates, has_live_decode=True)
+                if self._prefill_since_decode and self._eff_rem_locked(next_slot) > 0:
+                    est_s = self._estimate_prefill_chunk_s_locked(next_slot)
+                    target_s = float(self.config.active_decode_target_stall_s)
+                    stack_cap = target_s if target_s > 0.0 else float(self.config.max_decode_pause_s)
+                    if self._fast_track_time_since_decode_s + est_s > stack_cap + 1e-6:
+                        return "postcommit" if has_post else "idle"
+                self._next_prefill_slot = next_slot
                 return "prefill"
             # A serial prompt just spent its read time. Service runnable
             # decoders before another read, even a short tool result.
@@ -2877,12 +3738,19 @@ class V3ContinuousScheduler:
                     for s in live_decode
                 )
                 decode_wait_s = max(0.0, now - oldest_decode)
+                est_s = self._estimate_prefill_chunk_s_locked(next_slot)
                 if (
                     decode_wait_s >= self.config.max_decode_pause_s
-                    or decode_wait_s + self._estimate_prefill_chunk_s_locked(next_slot)
-                    > self.config.max_decode_pause_s + 1e-6
+                    or decode_wait_s + est_s > self.config.max_decode_pause_s + 1e-6
                 ):
                     return "decode"
+                if self._eff_rem_locked(next_slot) > 0:
+                    target_s = float(self.config.active_decode_target_stall_s)
+                    if (
+                        target_s > 0.0
+                        and self._fast_track_time_since_decode_s + est_s > target_s + 1e-6
+                    ):
+                        return "decode"
             self._next_prefill_slot = next_slot
             return "prefill"
 
@@ -2894,7 +3762,7 @@ class V3ContinuousScheduler:
         live_prefill = [s for s in self._prefill if not s.cancel_event.is_set()]
         if not live_prefill:
             return self._prefill[0]
-        has_live_decode = self._has_runnable_decode_locked()
+        has_live_decode = self._has_any_active_decoder_locked()
         candidates = self._eligible_prefill_candidates_locked(live_prefill, has_live_decode=has_live_decode)
         return self._pick_prefill_candidate_locked(candidates or live_prefill, has_live_decode=has_live_decode)
 
@@ -2918,18 +3786,23 @@ class V3ContinuousScheduler:
             self._last_prefill_slot_id = slot.slot_id
             chosen_prio = self._eff_prio_locked(slot)
             was_forced = self._draining is None and self._prefill_bypass_streak >= max(1, int(self.config.max_prefill_bypass_chunks))
+            had_debt_before = self._decode_due_s > 1e-6
             remaining = slot.remaining_prefill_tokens
-            cb_chunk = self.config.device_profile.prefill_chunk_tokens_for_context(
-                remaining,
-                kv_len=slot.prompt_tokens_done,
-                requested_chunk_cap=self.config.prefill_chunk_tokens,
-            )
-            has_live_decoders = self._serial_peer or any(
+            has_live_decoders = self._has_external_decode_locked() or any(
                 not s.is_terminal and not s.cancel_event.is_set()
                 for s in self._decode_ready
             )
-            if has_live_decoders and int(self.config.active_decode_prefill_chunk_tokens) > 0:
-                cb_chunk = min(cb_chunk, int(self.config.active_decode_prefill_chunk_tokens))
+            if has_live_decoders:
+                cb_chunk = self._active_decode_prefill_chunk_tokens_locked(
+                    remaining,
+                    kv_len=slot.prompt_tokens_done,
+                )
+            else:
+                cb_chunk = self.config.device_profile.prefill_chunk_tokens_for_context(
+                    remaining,
+                    kv_len=slot.prompt_tokens_done,
+                    requested_chunk_cap=self.config.prefill_chunk_tokens,
+                )
             token_budget = min(remaining, max(1, cb_chunk))
             # If this slot is a prefix leader and hasn't reached the shared prefix
             # boundary yet, align the chunk cleanly onto shared_prefix_tokens so
@@ -2941,6 +3814,16 @@ class V3ContinuousScheduler:
             ):
                 to_boundary = slot.shared_prefix_tokens - slot.prompt_tokens_done
                 token_budget = min(token_budget, to_boundary)
+            # Preserve contiguous image-pad spans when slicing a multimodal prompt.
+            img_pad_id = _resolve_slot_image_pad_id(slot)
+            if img_pad_id is not None and remaining > 0:
+                aligned_end = _align_prefill_end_for_image(
+                    slot.prompt_ids,
+                    slot.prompt_tokens_done,
+                    min(slot.prompt_len, slot.prompt_tokens_done + token_budget),
+                    img_pad_id,
+                )
+                token_budget = max(1, aligned_end - slot.prompt_tokens_done)
 
             rsi = slot.build_round_slot_input(
                 batch_size=1,
@@ -2979,13 +3862,14 @@ class V3ContinuousScheduler:
             cancel_leader_ticket = None
             notify_slot = False
             with self._lock:
-                if self._has_runnable_decode_locked():
+                if self._has_any_active_decoder_locked():
                     dt = max(0.0, fail_now - started)
-                    self._prefill_since_decode = True
-                    self._last_prefill_s = dt
-                    self._decode_due_s = min(
-                        self.config.max_decode_pause_s,
-                        self._decode_due_s + self._decode_budget_s(dt),
+                    self._charge_prefill_debt_locked(
+                        dt,
+                        now=fail_now,
+                        slot=slot,
+                        used_fast_track=had_debt_before,
+                        record_overrun=True,
                     )
                 if slot.is_terminal:
                     self._remove_from_phase_queues_locked(slot)
@@ -3038,17 +3922,22 @@ class V3ContinuousScheduler:
         publish_leader_args: tuple[PrefixWaitTicket, Sequence[Any], Mapping[str, Any] | None, int] | None = None
         cancel_leader_ticket: PrefixWaitTicket | None = None
         terminals: list[V3Slot] = []
+        settled_work = False
 
         with self._lock:
             dt = max(0.0, ended - started)
-            if self._has_runnable_decode_locked():
-                self._prefill_since_decode = True
-                self._last_prefill_s = dt
-                self._decode_due_s = min(
-                    self.config.max_decode_pause_s,
-                    self._decode_due_s + self._decode_budget_s(dt),
+            if self._has_any_active_decoder_locked():
+                self._charge_prefill_debt_locked(
+                    dt,
+                    now=ended,
+                    slot=slot,
+                    used_fast_track=had_debt_before,
+                    record_overrun=True,
                 )
             consumed = max(0, int(res.tokens_consumed))
+            settled_work = bool(
+                consumed > 0 or res.done_prefill or res.first_token_emitted or res.finished
+            )
             slot.prompt_tokens_done = min(slot.prompt_len, slot.prompt_tokens_done + consumed)
             slot.prefill_chunks_run += 1
             self.stats.prefill_chunks += 1
@@ -3085,11 +3974,20 @@ class V3ContinuousScheduler:
                 )
                 terminals.append(slot)
             else:
-                if consumed >= 64:
-                    rate = dt / float(consumed)
-                    self._ewma_prefill_s_per_tok = (
-                        rate if self._ewma_prefill_s_per_tok is None else 0.7 * self._ewma_prefill_s_per_tok + 0.3 * rate
-                    )
+                unseparated_ssd = (
+                    slot.prefill_chunks_run == 1
+                    and isinstance(slot.metadata, Mapping)
+                    and slot.metadata.get("session_cache_source") == "ssd"
+                )
+                self._update_prefill_ewma_locked(
+                    consumed=consumed,
+                    chunk_cap=cb_chunk if has_live_decoders else 0,
+                    wall_dt=dt,
+                    compute_elapsed_s=res.compute_elapsed_s,
+                    non_compute_elapsed_s=res.non_compute_elapsed_s,
+                    is_compile_or_io_outlier=res.is_compile_or_io_outlier,
+                    unseparated_ssd_restore=unseparated_ssd,
+                )
                 if self._draining is None:
                     self._update_prefill_fairness_locked(
                         slot, chosen_prio=chosen_prio, was_forced=was_forced,
@@ -3139,6 +4037,9 @@ class V3ContinuousScheduler:
                     slot.phase = RequestPhase.DECODE_READY
                     slot.last_decode_s = ended
                     self._decode_ready.append(slot)
+
+        if settled_work:
+            progress_heartbeat.tick()
 
         # Complete/cancel prefix leader strictly OUTSIDE self._lock.
         if cancel_leader_ticket is not None:
@@ -3284,11 +4185,16 @@ class V3ContinuousScheduler:
     def _stop_for_memory_locked(self, slot: V3Slot) -> None:
         slot.metadata["memory_stop"] = {
             "reason": "qwen4_cache_growth_refused",
+            "error_code": "insufficient_memory",
+            "http_status": 507,
+            "explicit_error": True,
             "requested_tokens": slot.max_tokens,
             "completion_tokens": slot.tokens_generated,
+            "tokens_emitted": slot.tokens_generated,
+            "pre_headers": slot.tokens_generated == 0,
         }
         self._remove_from_phase_queues_locked(slot)
-        slot.stop_reason = StopReason.MAX_TOKENS
+        slot.stop_reason = StopReason.MEMORY_STOP
         slot.phase = RequestPhase.POSTCOMMIT
         self._postcommit.append(slot)
         self._set_drain_owner_locked(slot, resume=False, checked_epoch=self._release_epoch)
@@ -3467,6 +4373,7 @@ class V3ContinuousScheduler:
             mb_end = self.clock()
             round_elapsed_s += max(1e-6, mb_end - mb_start)
             by_slot = {r.slot_id: r for r in results}
+            mb_settled_work = False
 
             with self._lock:
                 self.stats.microbatches_executed += 1
@@ -3491,6 +4398,8 @@ class V3ContinuousScheduler:
                     if res is None:
                         res = V3DecodeStepResult(slot_id=s.slot_id, generated_tokens=0)
                     gen = max(0, int(res.generated_tokens))
+                    if gen > 0 or res.finished:
+                        mb_settled_work = True
                     s.tokens_generated += gen
                     self.stats.total_tokens_generated += gen
                     s.accepted_draft_tokens += max(0, int(res.accepted_draft_tokens))
@@ -3536,13 +4445,21 @@ class V3ContinuousScheduler:
                     else:
                         s.phase = RequestPhase.DECODE_READY
 
+            if mb_settled_work:
+                progress_heartbeat.tick()
+
         with self._lock:
             self.stats.decode_rounds += 1
             self.stats.total_decode_time_s += round_elapsed_s
             self._last_decode_time_s = round_elapsed_s
             self._decode_due_s = max(0.0, self._decode_due_s - round_elapsed_s)
+            if self._decode_due_s <= 1e-6:
+                self._decode_due_s = 0.0
+                self._external_debt_started_s = None
             self._prefill_since_decode = False
             self._last_prefill_s = 0.0
+            self._fast_track_time_since_decode_s = 0.0
+            self._fast_track_debt_streak = 0
             if self._draining is not None and self._draining in cohort:
                 self._drain_owner_rounds += 1
 
@@ -3584,6 +4501,7 @@ class V3ContinuousScheduler:
 
         now = self.clock()
         notify_slot = False
+        settled_postcommit = False
         with self._lock:
             if slot.is_terminal:
                 self._remove_from_phase_queues_locked(slot)
@@ -3597,17 +4515,24 @@ class V3ContinuousScheduler:
                 )
                 notify_slot = True
             else:
+                settled_postcommit = True
+                final_stop = (
+                    slot.stop_reason
+                    if slot.stop_reason != StopReason.NONE
+                    else StopReason.EOS
+                )
+                if final_stop == StopReason.MEMORY_STOP:
+                    self.stats.memory_stops += 1
                 self._release_active_slot_locked(
                     slot,
                     phase=RequestPhase.FINISHED,
-                    stop_reason=(
-                        slot.stop_reason
-                        if slot.stop_reason != StopReason.NONE
-                        else StopReason.EOS
-                    ),
+                    stop_reason=final_stop,
                     now=now,
                 )
                 notify_slot = True
+
+        if settled_postcommit:
+            progress_heartbeat.tick()
 
         if notify_slot:
             self._notify_terminals([slot])
@@ -3930,6 +4855,10 @@ class V3ServerSchedulerAdapter:
         verify_core: str = "native_v3",
         enable_cow_prefix: bool = True,
         enable_prefix_coalescing: bool = True,
+        memory_limit_bytes: int | None = None,
+        headless_max: bool = False,
+        block_drafter_bytes: int | None = None,
+        ple_pinned_metadata_bytes: int | None = None,
         clock: Callable[[], float] = time.monotonic,
         release_slot_fn: Callable[[int], Any] | None = None,
         on_slot_released: Callable[[V3Slot], Any] | None = None,
@@ -3948,6 +4877,10 @@ class V3ServerSchedulerAdapter:
             verify_core=verify_core,
             enable_cow_prefix=enable_cow_prefix,
             enable_prefix_coalescing=enable_prefix_coalescing,
+            memory_limit_bytes=memory_limit_bytes,
+            headless_max=headless_max,
+            block_drafter_bytes=block_drafter_bytes,
+            ple_pinned_metadata_bytes=ple_pinned_metadata_bytes,
             **planner_kwargs,
         )
         cow_max = (
@@ -4039,6 +4972,34 @@ class V3ServerSchedulerAdapter:
 
     def pump_step(self, *, decode_only: bool = False, after_prefill: bool = False) -> bool:
         return self.scheduler.step(decode_only=decode_only, after_prefill=after_prefill)
+
+    def record_external_decode(self, elapsed_s: float) -> float:
+        return self.scheduler.record_external_decode(elapsed_s)
+
+    def record_external_prefill(
+        self,
+        elapsed_s: float,
+        *,
+        tokens: int = 0,
+        compute_elapsed_s: float | None = None,
+        non_compute_elapsed_s: float = 0.0,
+        is_compile_or_io_outlier: bool = False,
+    ) -> None:
+        self.scheduler.record_external_prefill(
+            elapsed_s,
+            tokens=tokens,
+            compute_elapsed_s=compute_elapsed_s,
+            non_compute_elapsed_s=non_compute_elapsed_s,
+            is_compile_or_io_outlier=is_compile_or_io_outlier,
+        )
+
+    def other_waiting_only_session_ids(
+        self, exclude_session_id: str | None = None
+    ) -> frozenset[str]:
+        return self.scheduler.other_waiting_only_session_ids(exclude_session_id)
+
+    def peer_prefill_limit(self, *, kv_len: int = 0) -> int:
+        return self.scheduler.peer_prefill_limit(kv_len=kv_len)
 
     def run_until_idle(self, *, max_steps: int = 100_000) -> int:
         return self.scheduler.run_until_idle(max_steps=max_steps)
@@ -4433,8 +5394,14 @@ class Qwen4ConcurrentBatchCoordinator:
 
 
 __all__ = [
+    "AdmissionDenialKind",
+    "DEFAULT_ACTIVE_DECODE_MIN_PREFILL_CHUNK_TOKENS",
+    "DEFAULT_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS",
+    "DEFAULT_ACTIVE_DECODE_TARGET_STALL_S",
+    "DEFAULT_MAX_DECODE_DEBT_MULT",
     "DEFAULT_MAX_DECODE_PAUSE_S",
     "DEFAULT_MIN_COALESCE_PREFIX_TOKENS",
+    "DEFAULT_PREFILL_STALL_OVERRUN_THRESHOLD_S",
     "DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS",
     "DEFAULT_TARGET_CB_MS",
     "DeviceWorkProfile",
