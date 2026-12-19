@@ -21,13 +21,18 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let isPair = Self.pathEntryExists(at: directory.appendingPathComponent("mtplx_pair.json"))
         let resolved: (URL, [String: Any])? = isPair
             ? Self.resolvedPairLayout(at: directory).map { ($0.target, $0.targetConfig) }
-            : Self.validJSONObject(at: directory.appendingPathComponent("config.json")).map { (directory, $0) }
+            : (Self.validJSONObject(at: directory.appendingPathComponent("config.json"))
+                ?? Self.validJSONObject(at: directory.appendingPathComponent("params.json")))
+                .map { (directory, $0) }
         guard let (weightDir, config) = resolved,
-              let visionConfig = config["vision_config"] as? [String: Any] else { return false }
+              let visionConfig = (config["vision_config"] as? [String: Any])
+                ?? (config["vision_encoder"] as? [String: Any]) else { return false }
         let requireTowerAndProjector = isPair
             || (config["model_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "gemma4"
             || (visionConfig["model_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "gemma4_vision"
-        let indexURL = weightDir.appendingPathComponent("model.safetensors.index.json")
+        let indexURL = Self.pathEntryExists(at: weightDir.appendingPathComponent("model.safetensors.index.json"))
+            ? weightDir.appendingPathComponent("model.safetensors.index.json")
+            : weightDir.appendingPathComponent("consolidated.safetensors.index.json")
         if Self.pathEntryExists(at: indexURL) {
             guard let weights = Self.validJSONObject(at: indexURL)?["weight_map"] as? [String: String] else { return false }
             var hasTower = false, hasProjector = false
@@ -69,7 +74,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return (target.url, assistant.url, targetConfig)
     }
 
-    /// Engine twin: artifacts._VISION_TENSOR_PREFIXES.
+    /// Engine twin: artifacts._VISION_TENSOR_PREFIXES + Pixtral (Mistral 5 Nano) vision prefixes.
     private static func isVisionTensorName(_ name: String) -> Bool {
         name.hasPrefix("vision_tower.")
             || name.hasPrefix("model.vision_tower.")
@@ -77,6 +82,10 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             || name.hasPrefix("model.embed_vision.")
             || name.hasPrefix("model.visual.")
             || name.hasPrefix("visual.")
+            || name.hasPrefix("vision_encoder.")
+            || name.hasPrefix("patch_merger.")
+            || name.hasPrefix("pre_mm_projector_norm.")
+            || name.hasPrefix("vision_language_adapter.")
     }
 
     private static func hasTowerAndProjector<S: Sequence>(_ keys: S, hasTower: inout Bool, hasProjector: inout Bool) -> Bool where S.Element == String {
@@ -175,6 +184,13 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     public var arOnly: Bool
     /// Published hidden and intermediate dimensions when a dense checkpoint is not installed yet.
     private var catalogDenseShape: [Int]?
+    /// Law 1 catalog vision capability tag (mirrors CatalogModel.supports_vision).
+    public var supportsVision: Bool
+    /// Speculative drafter metadata (mirrors CatalogModel.{mtp_depth,drafter_modes,default_drafter,dflash2_repo_id}).
+    public var mtpDepth: Int?
+    public var drafterModes: [String]
+    public var defaultDrafter: String?
+    public var dflash2RepoID: String?
     public init(
         id: String,
         displayName: String,
@@ -188,7 +204,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         ssdResidentMemoryGiB: Double? = nil,
         recommendedFor: [ChipTier] = [],
         arOnly: Bool = false,
-        catalogDenseShape: [Int]? = nil
+        catalogDenseShape: [Int]? = nil,
+        supportsVision: Bool = false,
+        mtpDepth: Int? = nil,
+        drafterModes: [String] = [],
+        defaultDrafter: String? = nil,
+        dflash2RepoID: String? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -204,6 +225,11 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         self.recommendedFor = recommendedFor
         self.arOnly = arOnly
         self.catalogDenseShape = catalogDenseShape
+        self.supportsVision = supportsVision
+        self.mtpDepth = mtpDepth
+        self.drafterModes = drafterModes
+        self.defaultDrafter = defaultDrafter
+        self.dflash2RepoID = dflash2RepoID
     }
 
     public init(
@@ -219,7 +245,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         ssdResidentMemoryGiB: Double? = nil,
         recommendedFor: [ChipTier] = [],
         arOnly: Bool = false,
-        catalogDenseShape: [Int]? = nil
+        catalogDenseShape: [Int]? = nil,
+        supportsVision: Bool = false,
+        mtpDepth: Int? = nil,
+        drafterModes: [String] = [],
+        defaultDrafter: String? = nil,
+        dflash2RepoID: String? = nil
     ) {
         self.init(
             id: id,
@@ -234,7 +265,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ssdResidentMemoryGiB: ssdResidentMemoryGiB,
             recommendedFor: recommendedFor,
             arOnly: arOnly,
-            catalogDenseShape: catalogDenseShape
+            catalogDenseShape: catalogDenseShape,
+            supportsVision: supportsVision,
+            mtpDepth: mtpDepth,
+            drafterModes: drafterModes,
+            defaultDrafter: defaultDrafter,
+            dflash2RepoID: dflash2RepoID
         )
         detailLocalizationKey = localizedDetailKey
     }
@@ -277,6 +313,11 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         case recommendedFor
         case arOnly
         case catalogDenseShape
+        case supportsVision
+        case mtpDepth
+        case drafterModes
+        case defaultDrafter
+        case dflash2RepoID
     }
 
     public init(from decoder: Decoder) throws {
@@ -298,6 +339,11 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let decodedID = id
         catalogDenseShape = try container.decodeIfPresent([Int].self, forKey: .catalogDenseShape)
             ?? Self.officialCatalog.first(where: { $0.id == decodedID })?.catalogDenseShape
+        supportsVision = try container.decodeIfPresent(Bool.self, forKey: .supportsVision) ?? false
+        mtpDepth = try container.decodeIfPresent(Int.self, forKey: .mtpDepth)
+        drafterModes = try container.decodeIfPresent([String].self, forKey: .drafterModes) ?? []
+        defaultDrafter = try container.decodeIfPresent(String.self, forKey: .defaultDrafter)
+        dflash2RepoID = try container.decodeIfPresent(String.self, forKey: .dflash2RepoID)
     }
 
     /// Custom rows created before `detailLocalizationKey` shipped persisted
@@ -417,6 +463,19 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         ]
     }()
 
+    /// Pack identities for Mistral 5 Nano (v3.3.0). Mirrors `NEMOCHONK_PACK_IDENTITIES`.
+    static let nemochonkPackIdentities: [String: PackIdentity] = {
+        let source = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+        return [
+            "mistral5-nano-bare-speed": PackIdentity(source: source, recipe: "bare-speed"),
+            "mistral5-nano-optimized-speed": PackIdentity(source: source, recipe: "optimized-speed"),
+            "mistral5-nano-optimized-quality": PackIdentity(source: source, recipe: "optimized-quality"),
+            "mistral5-nano-bare-speed-fp16": PackIdentity(source: source, recipe: "bare-speed", precisionVariant: "fp16"),
+            "mistral5-nano-optimized-speed-fp16": PackIdentity(source: source, recipe: "optimized-speed", precisionVariant: "fp16"),
+            "mistral5-nano-optimized-quality-fp16": PackIdentity(source: source, recipe: "optimized-quality", precisionVariant: "fp16"),
+        ]
+    }()
+
     static let qwen35FourBSpeedV2CatalogID = "qwen35-4b-optimized-speed-v2"
     static let qwen35FourBSpeedV2FP16CatalogID = "qwen35-4b-optimized-speed-v2-fp16"
     static let qwen35FourBSpeedV2CatalogIDs: Set<String> = [
@@ -426,7 +485,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     private static let qwen35FourBSpeedV2ExpectedBodyBits = 6
 
     var hasPinnedPackIdentity: Bool {
-        Self.packIdentities[id] != nil || Self.qwen35FourBSpeedV2CatalogIDs.contains(id)
+        Self.packIdentities[id] != nil
+            || Self.nemochonkPackIdentities[id] != nil
+            || Self.qwen35FourBSpeedV2CatalogIDs.contains(id)
     }
 
     var packIdentityFileName: String {
@@ -490,7 +551,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             }
             return nil
         }
-        guard let expected = Self.packIdentities[id] else { return nil }
+        guard let expected = Self.packIdentities[id] ?? Self.nemochonkPackIdentities[id] else { return nil }
         let stampURL = URL(fileURLWithPath: Self.expand(path), isDirectory: true)
             .appendingPathComponent("mtplx-pack.json")
         guard let data = try? Data(contentsOf: stampURL) else {
@@ -601,6 +662,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         }
         if name.contains("inkling-2") || name.contains("inkling2") {
             return "inkling2_loop"
+        }
+        if name.contains("nemochonk") || name.contains("mistral-5-nano") || name.contains("mistral5-nano") || name.contains("mistral-large5") {
+            return "nemochonk"
         }
         return nil
     }
@@ -719,6 +783,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         "spiece.model",
         "sentencepiece.bpe.model",
         "vocab.json",
+        "tekken.json",
     ]
 
     private static let localPathPrefixes: Set<String> = [
@@ -873,7 +938,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 if let normalized = Self.normalizedHuggingFaceRepoID(candidate) {
                     return normalized
                 }
-                if let official = Self.officialCatalog.first(where: {
+                if let official = Self.allCatalogModels.first(where: {
                     $0.nameMatches(candidate)
                         && (!Self.qwen35FourBSpeedV2CatalogIDs.contains($0.id) || $0.packIdentityProblem(at: directory) == nil)
                 }) {
@@ -889,8 +954,10 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                     recipe: recipe,
                     precisionVariant: precision?.isEmpty == true ? nil : precision
                 )
-                if let matchID = Self.packIdentities.first(where: { $0.value == found })?.key,
-                   let official = Self.officialCatalog.first(where: { $0.id == matchID })
+                let matchID = Self.packIdentities.first(where: { $0.value == found })?.key
+                    ?? Self.nemochonkPackIdentities.first(where: { $0.value == found })?.key
+                if let matchID,
+                   let official = Self.allCatalogModels.first(where: { $0.id == matchID })
                 {
                     return official.hfModelID
                 }
@@ -969,6 +1036,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let expectedOfficial: MTPLXModelOption?
         if let effectiveRepoID {
             expectedOfficial = Self.officialCatalog.first { $0.nameMatches(effectiveRepoID) }
+                ?? Self.nemochonkCatalog.first {
+                    Self.normalized($0.hfModelID) == Self.normalized(effectiveRepoID)
+                }
         } else {
             expectedOfficial = nil
         }
@@ -1008,15 +1078,14 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             return false
         }
 
-        // Core completeness: a runnable checkpoint needs valid JSON config, a
-        // tokenizer in any standard form, and every trunk shard.
-        // mtplx_runtime.json and the MTP sidecar are MTPLX branding, not
-        // load requirements for unbranded third-party checkpoints (issue #359),
-        // unless the pack itself or official catalog contract declares MTP.
-        let configURL = url.appendingPathComponent("config.json")
-        if !Self.isNonEmptyRegularFile(at: configURL)
-            || Self.readJSONObject(at: configURL.path) == nil
-        {
+        // Core completeness: a runnable checkpoint needs valid JSON config
+        // (or validated publisher Mistral params.json + consolidated index),
+        // a tokenizer in any standard form (including tekken.json), and every
+        // trunk shard. mtplx_runtime.json and the MTP sidecar are MTPLX
+        // branding, not load requirements for unbranded third-party checkpoints
+        // (issue #359), unless the pack itself or official catalog contract
+        // declares MTP.
+        if !Self.hasValidCheckpointConfig(at: url) {
             return false
         }
         let runtimeURL = url.appendingPathComponent("mtplx_runtime.json")
@@ -1280,7 +1349,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let fm = FileManager.default
         var expected = Set<String>()
 
-        for indexName in ["model.safetensors.index.json", "pytorch_model.bin.index.json"] {
+        for indexName in ["model.safetensors.index.json", "consolidated.safetensors.index.json", "pytorch_model.bin.index.json"] {
             let indexURL = url.appendingPathComponent(indexName)
             guard fm.fileExists(atPath: indexURL.path) else { continue }
             guard Self.isNonEmptyRegularFile(at: indexURL),
@@ -1321,10 +1390,16 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         guard !expected.isEmpty else { return nil }
 
         // When no full `.mtplx-source.json` manifest is present, require
-        // `config.json` to be landed so an incomplete `config.json.incomplete`
-        // is never ignored solely because weight shards exist.
+        // `config.json` (or validated Mistral `params.json`) to be landed so an
+        // incomplete config is never ignored solely because weight shards exist.
         if !hasSourceManifest {
-            expected.insert("config.json")
+            if fm.fileExists(atPath: url.appendingPathComponent("config.json").path)
+                || !fm.fileExists(atPath: url.appendingPathComponent("params.json").path)
+            {
+                expected.insert("config.json")
+            } else {
+                expected.insert("params.json")
+            }
         }
 
         for relPath in expected {
@@ -1388,17 +1463,52 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             .sorted()
     }
 
+    private static func isValidMistralParamsConfig(_ obj: [String: Any]) -> Bool {
+        obj["gdp"] is [String: Any]
+            && obj["dsa"] is [String: Any]
+            && (obj["hybrid_layer_pattern"] is String || obj["residual"] is [String: Any])
+    }
+
+    static func hasValidCheckpointConfig(at url: URL) -> Bool {
+        let configURL = url.appendingPathComponent("config.json")
+        if Self.isNonEmptyRegularFile(at: configURL),
+           Self.readJSONObject(at: configURL.path) != nil
+        {
+            return true
+        }
+        let paramsURL = url.appendingPathComponent("params.json")
+        let consolidatedIndexURL = url.appendingPathComponent("consolidated.safetensors.index.json")
+        if Self.isNonEmptyRegularFile(at: paramsURL),
+           Self.isNonEmptyRegularFile(at: consolidatedIndexURL),
+           let params = Self.readJSONObject(at: paramsURL.path),
+           Self.isValidMistralParamsConfig(params)
+        {
+            return true
+        }
+        return false
+    }
+
     static func indexContainsEmbeddedMTP(at url: URL) -> Bool {
-        guard let parsed = Self.readJSONObject(at: url.appendingPathComponent("model.safetensors.index.json").path),
-              let weightMap = parsed["weight_map"] as? [String: Any]
-        else {
-            return false
+        for indexName in ["model.safetensors.index.json", "consolidated.safetensors.index.json"] {
+            guard let parsed = Self.readJSONObject(at: url.appendingPathComponent(indexName).path),
+                  let weightMap = parsed["weight_map"] as? [String: Any]
+            else {
+                continue
+            }
+            if weightMap.keys.contains(where: { key in
+                key.hasPrefix("mtp.")
+                    || key.hasPrefix("language_model.mtp.")
+                    || key.hasPrefix("model.mtp_layers.")
+            }) {
+                return true
+            }
+            if weightMap["mtp_linear.weight"] != nil
+                && weightMap.keys.contains(where: { $0.hasPrefix("mtp_layers.0.") })
+            {
+                return true
+            }
         }
-        return weightMap.keys.contains { key in
-            key.hasPrefix("mtp.")
-                || key.hasPrefix("language_model.mtp.")
-                || key.hasPrefix("model.mtp_layers.")
-        }
+        return false
     }
 
     static func hasRequiredMTPSidecar(
@@ -1650,7 +1760,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         {
             return false
         }
-        if !Self.isNonEmptyRegularFile(at: url.appendingPathComponent("config.json")) {
+        if !Self.hasValidCheckpointConfig(at: url) {
             return false
         }
         guard Self.tokenizerFileNames.contains(where: { Self.isNonEmptyRegularFile(at: url.appendingPathComponent($0)) }) else {
@@ -1688,7 +1798,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let fm = FileManager.default
         // When a weight index exists, every shard listed in its `weight_map`
         // must be present and non-empty (matching `mtplx/hf_loader.py:727-731`).
-        let indexNames = ["model.safetensors.index.json", "pytorch_model.bin.index.json"]
+        let indexNames = ["model.safetensors.index.json", "consolidated.safetensors.index.json", "pytorch_model.bin.index.json"]
         if indexNames.contains(where: { fm.fileExists(atPath: url.appendingPathComponent($0).path) }) {
             return indexNames.contains { Self.hasCompleteIndexedWeights(at: url, indexName: $0) }
         }
@@ -2897,8 +3007,183 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         ),
     ]
 
+    /// Resolve an optional external DFlash2 drafter repository ID from the
+    /// local pack manifest (`mtplx-pack.json`) first, falling back to the
+    /// catalog entry's configured repo ID when present.
+    public func resolvedDFlash2RepoID(at directory: String) -> String? {
+        let stampURL = URL(fileURLWithPath: Self.expand(directory), isDirectory: true)
+            .appendingPathComponent("mtplx-pack.json")
+        if let stamp = Self.readJSONObject(at: stampURL.path),
+           let dflash2 = stamp["dflash2"] as? [String: Any],
+           let repo = Self.stringValue(dflash2["repo_id"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !repo.isEmpty
+        {
+            return repo
+        }
+        return dflash2RepoID
+    }
+
+    /// Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, v3.3.0 parallel track):
+    /// 3-tier x 2-dtype portfolio mirroring `NEMOCHONK_CATALOG` in `mtplx/model_catalog.py`.
+    public static let nemochonkCatalog: [MTPLXModelOption] = [
+        MTPLXModelOption(
+            id: "mistral5-nano-bare-speed",
+            displayName: "Mistral 5 Nano Bare Speed",
+            shortName: "Mistral 5 Nano Bare Speed",
+            detail: "Fastest Mistral 5 Nano: online Hadamard 4-bit trunk, intact MXFP4 experts, 276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting.",
+            hfModelID: "Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed",
+            localCandidates: [
+                "~/.mtplx/models/Youssofal--Mistral-5-Nano-MTPLX-Bare-Speed",
+                "~/.mtplx/models/Mistral-5-Nano-MTPLX-Bare-Speed",
+            ],
+            aliases: [
+                "mtplx-mistral5-nano-bare-speed",
+                "Mistral 5 Nano Bare Speed",
+                "Mistral-5-Nano-MTPLX-Bare-Speed",
+                "nemochonk-nano-bare-speed",
+            ],
+            sizeBytes: 56_500_000_000,
+            peakMemoryGiB: 56.0,
+            recommendedFor: [.modernApple],
+            supportsVision: true,
+            mtpDepth: 3,
+            drafterModes: ["mtp", "dflash2"],
+            defaultDrafter: "dflash2",
+            dflash2RepoID: nil
+        ),
+        MTPLXModelOption(
+            id: "mistral5-nano-optimized-speed",
+            displayName: "Mistral 5 Nano Optimized Speed",
+            shortName: "Mistral 5 Nano Optimized Speed",
+            detail: "Balanced Mistral 5 Nano: online Hadamard 8-bit trunk, intact MXFP4 experts, 276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting.",
+            hfModelID: "Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed",
+            localCandidates: [
+                "~/.mtplx/models/Youssofal--Mistral-5-Nano-MTPLX-Optimized-Speed",
+                "~/.mtplx/models/Mistral-5-Nano-MTPLX-Optimized-Speed",
+            ],
+            aliases: [
+                "mtplx-mistral5-nano-optimized-speed",
+                "Mistral 5 Nano Optimized Speed",
+                "Mistral-5-Nano-MTPLX-Optimized-Speed",
+                "nemochonk-nano-optimized-speed",
+            ],
+            sizeBytes: 59_300_000_000,
+            peakMemoryGiB: 60.0,
+            recommendedFor: [.modernApple],
+            supportsVision: true,
+            mtpDepth: 3,
+            drafterModes: ["mtp", "dflash2"],
+            defaultDrafter: "dflash2",
+            dflash2RepoID: nil
+        ),
+        MTPLXModelOption(
+            id: "mistral5-nano-optimized-quality",
+            displayName: "Mistral 5 Nano Optimized Quality",
+            shortName: "Mistral 5 Nano Optimized Quality",
+            detail: "Reference Mistral 5 Nano: unchanged MXFP4 experts and BF16 trunk, 276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting.",
+            hfModelID: "Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality",
+            localCandidates: [
+                "~/.mtplx/models/Youssofal--Mistral-5-Nano-MTPLX-Optimized-Quality",
+                "~/.mtplx/models/Mistral-5-Nano-MTPLX-Optimized-Quality",
+            ],
+            aliases: [
+                "mtplx-mistral5-nano-optimized-quality",
+                "Mistral 5 Nano Optimized Quality",
+                "Mistral 5 Nano",
+                "Mistral-5-Nano-MTPLX-Optimized-Quality",
+                "nemochonk-nano-optimized-quality",
+                "NemoChonk-Nano-95B-A7B-Preview",
+            ],
+            sizeBytes: 63_329_304_222,
+            peakMemoryGiB: 66.0,
+            recommendedFor: [.modernApple],
+            supportsVision: true,
+            mtpDepth: 3,
+            drafterModes: ["mtp", "dflash2"],
+            defaultDrafter: "dflash2",
+            dflash2RepoID: nil
+        ),
+        MTPLXModelOption(
+            id: "mistral5-nano-bare-speed-fp16",
+            displayName: "Mistral 5 Nano Bare Speed FP16",
+            shortName: "Mistral 5 Nano Bare Speed FP16",
+            detail: "Fastest Mistral 5 Nano: online Hadamard 4-bit trunk, intact MXFP4 experts, 276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting. FP16 build for M1 and M2 Macs.",
+            hfModelID: "Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed-FP16",
+            localCandidates: [
+                "~/.mtplx/models/Youssofal--Mistral-5-Nano-MTPLX-Bare-Speed-FP16",
+                "~/.mtplx/models/Mistral-5-Nano-MTPLX-Bare-Speed-FP16",
+            ],
+            aliases: [
+                "mtplx-mistral5-nano-bare-speed-fp16",
+                "Mistral 5 Nano Bare Speed FP16",
+                "Mistral-5-Nano-MTPLX-Bare-Speed-FP16",
+                "nemochonk-nano-bare-speed-fp16",
+            ],
+            sizeBytes: 56_500_000_000,
+            peakMemoryGiB: 56.0,
+            recommendedFor: [.legacyApple],
+            supportsVision: true,
+            mtpDepth: 3,
+            drafterModes: ["mtp", "dflash2"],
+            defaultDrafter: "mtp",
+            dflash2RepoID: nil
+        ),
+        MTPLXModelOption(
+            id: "mistral5-nano-optimized-speed-fp16",
+            displayName: "Mistral 5 Nano Optimized Speed FP16",
+            shortName: "Mistral 5 Nano Optimized Speed FP16",
+            detail: "Balanced Mistral 5 Nano: online Hadamard 8-bit trunk, intact MXFP4 experts, 276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting. FP16 build for M1 and M2 Macs.",
+            hfModelID: "Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed-FP16",
+            localCandidates: [
+                "~/.mtplx/models/Youssofal--Mistral-5-Nano-MTPLX-Optimized-Speed-FP16",
+                "~/.mtplx/models/Mistral-5-Nano-MTPLX-Optimized-Speed-FP16",
+            ],
+            aliases: [
+                "mtplx-mistral5-nano-optimized-speed-fp16",
+                "Mistral 5 Nano Optimized Speed FP16",
+                "Mistral-5-Nano-MTPLX-Optimized-Speed-FP16",
+                "nemochonk-nano-optimized-speed-fp16",
+            ],
+            sizeBytes: 59_300_000_000,
+            peakMemoryGiB: 60.0,
+            recommendedFor: [.legacyApple],
+            supportsVision: true,
+            mtpDepth: 3,
+            drafterModes: ["mtp", "dflash2"],
+            defaultDrafter: "mtp",
+            dflash2RepoID: nil
+        ),
+        MTPLXModelOption(
+            id: "mistral5-nano-optimized-quality-fp16",
+            displayName: "Mistral 5 Nano Optimized Quality FP16",
+            shortName: "Mistral 5 Nano Optimized Quality FP16",
+            detail: "Reference Mistral 5 Nano: unchanged MXFP4 experts and FP16 trunk, 276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting. FP16 build for M1 and M2 Macs.",
+            hfModelID: "Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality-FP16",
+            localCandidates: [
+                "~/.mtplx/models/Youssofal--Mistral-5-Nano-MTPLX-Optimized-Quality-FP16",
+                "~/.mtplx/models/Mistral-5-Nano-MTPLX-Optimized-Quality-FP16",
+            ],
+            aliases: [
+                "mtplx-mistral5-nano-optimized-quality-fp16",
+                "Mistral 5 Nano Optimized Quality FP16",
+                "Mistral-5-Nano-MTPLX-Optimized-Quality-FP16",
+                "nemochonk-nano-optimized-quality-fp16",
+            ],
+            sizeBytes: 63_329_304_222,
+            peakMemoryGiB: 66.0,
+            recommendedFor: [.legacyApple],
+            supportsVision: true,
+            mtpDepth: 3,
+            drafterModes: ["mtp", "dflash2"],
+            defaultDrafter: "mtp",
+            dflash2RepoID: nil
+        ),
+    ]
+
+    public static let allCatalogModels: [MTPLXModelOption] = officialCatalog + nemochonkCatalog
+
     public static func option(matching model: String) -> MTPLXModelOption? {
-        officialCatalog.first { $0.matches(model) }
+        allCatalogModels.first { $0.matches(model) }
     }
 
     /// The catalog pack whose install location is `folder`, links followed.
@@ -3555,6 +3840,11 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if normalized.contains("inkling-2") || normalized.contains("inkling2") {
             return "inkling2"
         }
+        if normalized.contains("nemochonk") || normalized.contains("mistral-5-nano")
+            || normalized.contains("mistral5-nano") || normalized.contains("mistral-large5")
+        {
+            return "nemochonk"
+        }
         if normalized.contains("deepseek") {
             return "deepseek"
         }
@@ -3713,6 +4003,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if normalized.contains("inkling2") || normalized.contains("inkling-2") || normalized.contains("inkling_2") {
             return "inkling2"
         }
+        if normalized.contains("nemochonk") || normalized.contains("mistral-5-nano")
+            || normalized.contains("mistral5-nano") || normalized.contains("mistral_large5")
+            || normalized.contains("mistral-large5")
+        {
+            return "nemochonk"
+        }
         if normalized.contains("laguna") { return "laguna" }
         if normalized.contains("gemma4") || normalized.contains("gemma-4") || normalized.contains("gemma_4") {
             return "gemma4"
@@ -3795,6 +4091,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if normalized.contains("inkling2") || normalized.contains("inkling-2") || normalized.contains("inkling_2") {
             return "inkling2"
+        }
+        if normalized.contains("nemochonk") || normalized.contains("mistral-5-nano")
+            || normalized.contains("mistral5-nano") || normalized.contains("mistral_large5")
+            || normalized.contains("mistral-large5")
+        {
+            return "nemochonk"
         }
         if normalized.contains("laguna") { return "laguna" }
         if normalized.contains("gemma4") || normalized.contains("gemma-4") || normalized.contains("gemma_4") {
@@ -3945,7 +4247,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
     public static func maxContextWindow(forFamily family: String) -> Int {
         switch family {
-        case "inkling2", "laguna", Qwen4Family.moe:
+        case "inkling2", "nemochonk", "laguna", Qwen4Family.moe:
             return 1_048_576
         case Qwen4Family.dense, Qwen4Family.flashNext,
              "qwen3_5", "qwen3_6", "qwen3_8", "gemma4", "step", "glm", "deepseek":

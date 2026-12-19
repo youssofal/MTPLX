@@ -163,7 +163,7 @@ _KNOWN_PUBLIC_MODEL_ALIASES = {
 
 
 # Checkpoint prefixes the vision tower tensors live under (normalized vision
-# layout and the Hugging Face Qwen3.5 MoE layout); mirrors mtplx.vision.qwen3_vl_tower.
+# layout, Hugging Face Qwen3.5 MoE layout, and Mistral Pixtral tower + adapters).
 _VISION_TENSOR_PREFIXES = (
     "vision_tower.",
     "model.vision_tower.",
@@ -171,7 +171,19 @@ _VISION_TENSOR_PREFIXES = (
     "model.embed_vision.",
     "model.visual.",
     "visual.",
+    "vision_encoder.",
+    "patch_merger.",
+    "pre_mm_projector_norm.",
+    "vision_language_adapter.",
 )
+_NEMOCHONK_MTP_KEY_PREFIXES = (
+    "mtp_layers.",
+    "mtp_linear.",
+    "mtp_norm.",
+    "mtp_norm_e.",
+    "mtp_norm_h.",
+)
+_LOCAL_SAFETENSORS_HEADER_MAX_BYTES = 16_000_000
 _PAIR_TOKENIZER_FILENAMES = (
     "tokenizer.json",
     "tokenizer.model",
@@ -213,17 +225,86 @@ def _call_with_optional_revision(fn: Any, *args: Any, revision: str | None) -> A
     return fn(*args)
 
 
+def _is_nemochonk_config(config: dict[str, Any]) -> bool:
+    from mtplx.backends import signature
+
+    return signature.is_nemochonk(config)
+
+
+def _vision_declared_in_config(config: dict[str, Any]) -> bool:
+    if isinstance(config.get("vision_config"), dict):
+        return True
+    from mtplx.vision_graft import is_nemochonk_vision_config
+
+    return is_nemochonk_vision_config(config) and isinstance(
+        config.get("vision_encoder"), dict
+    )
+
+
+def _has_nemochonk_inline_vision_settings(config: dict[str, Any]) -> bool:
+    """Mistral 5 Nano carries Pixtral processor settings inline in config/params.json."""
+    from mtplx.vision_graft import (
+        _nemochonk_vision_num_heads,
+        _nemochonk_vision_num_layers,
+        _nemochonk_vision_section,
+        is_nemochonk_vision_config,
+    )
+
+    if not is_nemochonk_vision_config(config):
+        return False
+    vcfg = _nemochonk_vision_section(config)
+    if not isinstance(vcfg, dict):
+        return False
+    required = ("hidden_size", "intermediate_size", "patch_size", "num_channels")
+    return (
+        all(vcfg.get(key) is not None for key in required)
+        and _nemochonk_vision_num_layers(vcfg) is not None
+        and _nemochonk_vision_num_heads(vcfg) is not None
+    )
+
+
+def _nested_mtp_layers(config: dict[str, Any]) -> int:
+    tcfg = text_config(config)
+    mtp_cfg = tcfg.get("mtp") if isinstance(tcfg.get("mtp"), dict) else config.get("mtp")
+    if isinstance(mtp_cfg, dict) and mtp_cfg.get("n_layers") is not None:
+        try:
+            return max(0, int(mtp_cfg["n_layers"]))
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
 def _expected_vision_tower_keys(
     config: dict[str, Any],
     vision_keys: Iterable[str] = (),
 ) -> tuple[set[str], int | None]:
     """Return ``(expected_keys, min_tensor_count)`` for a vision-bearing config."""
 
+    key_list = [str(k) for k in vision_keys]
+    from mtplx.vision_graft import (
+        _nemochonk_vision_section,
+        _resolve_nemochonk_vision_prefixes,
+        expected_nemochonk_vision_keys,
+        is_nemochonk_vision_config,
+    )
+
+    if is_nemochonk_vision_config(config):
+        nvcfg = _nemochonk_vision_section(config)
+        if not isinstance(nvcfg, dict):
+            return set(), None
+        prefixes = _resolve_nemochonk_vision_prefixes({k: "" for k in key_list})
+        vision_prefix, adapter_prefix = prefixes if prefixes is not None else ("vision_encoder.", "")
+        expected = expected_nemochonk_vision_keys(
+            config,
+            vision_prefix=vision_prefix,
+            adapter_prefix=adapter_prefix,
+        )
+        return expected, len(expected)
+
     vcfg = config.get("vision_config")
     if not isinstance(vcfg, dict):
         return set(), None
 
-    key_list = [str(k) for k in vision_keys]
     model_type = str(config.get("model_type") or "").strip().lower()
     vision_type = str(vcfg.get("model_type") or "").strip().lower()
 
@@ -375,6 +456,11 @@ def is_mtp_key(key: str) -> bool:
     return any(text.startswith(prefix) for prefix in MTP_KEY_PREFIXES)
 
 
+def is_nemochonk_mtp_key(key: str) -> bool:
+    text = str(key)
+    return text.startswith(_NEMOCHONK_MTP_KEY_PREFIXES)
+
+
 def _num_mtp_layers(config: dict[str, Any]) -> int:
     if config.get("model_type") == "inkling2_loop":
         return int((config.get("mtp_config") or {}).get("num_hidden_layers") or 0)
@@ -383,6 +469,7 @@ def _num_mtp_layers(config: dict[str, Any]) -> int:
         tcfg.get("mtp_num_hidden_layers")
         or tcfg.get("num_nextn_predict_layers")
         or config.get("num_nextn_predict_layers")
+        or _nested_mtp_layers(config)
         or 0
     )
 
@@ -516,6 +603,14 @@ def _mtp_expected_key_set(
 
         expected = draft_keys(int(config["mtp_config"]["num_hidden_layers"]))
         return expected, len(expected), "inkling-dspark"
+    nemochonk_keys = {str(key) for key in keys if is_nemochonk_mtp_key(key)}
+    if nemochonk_keys or _is_nemochonk_config(config):
+        has_linear = "mtp_linear.weight" in nemochonk_keys
+        has_layer0 = any(key.startswith("mtp_layers.0.") for key in nemochonk_keys)
+        if has_linear and has_layer0:
+            return nemochonk_keys, len(nemochonk_keys), "embedded-nemochonk-mtp"
+        required = {"mtp_linear.weight", "mtp_layers.0.attention.wq.weight"}
+        return required, len(required), "embedded-nemochonk-mtp"
     mtp_quant = config.get("mtplx_mtp_quantization", {})
     prequantized = isinstance(mtp_quant, dict) and bool(mtp_quant.get("prequantized"))
     quant_policy = str(mtp_quant.get("policy") or "") if isinstance(mtp_quant, dict) else ""
@@ -771,8 +866,8 @@ def mtp_weights_present_on_disk(
     if expected_mtp_file(model_path, config).exists():
         return True
 
-    index_path = model_path / "model.safetensors.index.json"
-    if not index_path.exists():
+    index_path = _local_weight_index_path(model_path)
+    if index_path is None:
         # No index to inspect: cannot prove absence, preserve legacy behavior.
         return True
     try:
@@ -783,8 +878,10 @@ def mtp_weights_present_on_disk(
         return True
     keys = [str(k) for k in weight_map]
 
-    # 2. Namespaced embedded MTP weights ("mtp.*" / "language_model.mtp.*").
+    # 2. Namespaced embedded MTP weights ("mtp.*" / "language_model.mtp.*" / Nano "mtp_linear.*" + "mtp_layers.0.*").
     if any(is_mtp_key(k) for k in keys):
+        return True
+    if "mtp_linear.weight" in weight_map and any(k.startswith("mtp_layers.0.") for k in keys):
         return True
 
     # 3. DeepSeek-style trailing MTP decoder layer(s) appended after the trunk:
@@ -908,6 +1005,7 @@ class ModelInspection:
     vision_header_verified: bool = False
     vision_header_error: str | None = None
     vision_header_tensors: int | None = None
+    vision_inline_processor: bool = False
     #: The family the config's contents say this is (``backends.signature``),
     #: whatever its ``model_type`` says; None when it is no hybrid trunk or
     #: when it carries keys no model class reads (``signature_unread``).
@@ -919,9 +1017,10 @@ class ModelInspection:
         """Whether the artifact can take image input, from metadata and shard headers.
 
         Capable means all three pieces the vision path needs are present and
-        intact: a ``vision_config`` in config.json, a complete set of vision
-        tower tensors (never a 1-tensor stub), and the image processor's
-        settings (``preprocessor_config.json`` or ``processor_config.json``).
+        intact: a vision config (``vision_config`` or Mistral ``vision_encoder``),
+        a complete set of vision tower tensors (never a 1-tensor stub), and the
+        image processor's settings (``preprocessor_config.json``,
+        ``processor_config.json``, or validated inline publisher settings).
         """
 
         index_tensors = sum(
@@ -935,6 +1034,7 @@ class ModelInspection:
         preprocessor = bool(
             self.sidecars.get("preprocessor_config.json")
             or self.sidecars.get("processor_config.json")
+            or self.vision_inline_processor
         )
         min_required = (
             int(self.vision_expected_tensors)
@@ -1581,7 +1681,7 @@ def _safetensors_header_keys(path: Path) -> tuple[tuple[str, ...], str | None]:
             if len(prefix) < 8:
                 return (), "safetensors header is shorter than 8 bytes"
             header_len = int.from_bytes(prefix, "little")
-            if header_len > 1_000_000:
+            if header_len > _LOCAL_SAFETENSORS_HEADER_MAX_BYTES:
                 return (), f"safetensors header too large for metadata-only inspect: {header_len + 8} bytes"
             header = json.loads(handle.read(header_len).decode("utf-8"))
         return tuple(sorted(key for key in header if key != "__metadata__")), None
@@ -1598,7 +1698,7 @@ def _safetensors_header_tensor_infos(
             if len(prefix) < 8:
                 return (), "safetensors header is shorter than 8 bytes"
             header_len = int.from_bytes(prefix, "little")
-            if header_len > 1_000_000:
+            if header_len > _LOCAL_SAFETENSORS_HEADER_MAX_BYTES:
                 return (), (
                     "safetensors header too large for metadata-only inspect: "
                     f"{header_len + 8} bytes"
@@ -1638,9 +1738,26 @@ def _weight_keys_from_index_payload(payload: dict[str, Any] | None) -> tuple[str
     return tuple(sorted(str(key) for key in weight_map))
 
 
+def _local_weight_index_path(model_path: Path) -> Path | None:
+    for index_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        candidate = model_path / index_name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _local_model_weight_files(model_path: Path) -> tuple[str, ...]:
+    names: set[str] = set()
+    for pattern in ("model*.safetensors", "consolidated*.safetensors"):
+        for path in model_path.glob(pattern):
+            if path.is_file() and not _is_mtp_sidecar_path(path.name):
+                names.add(path.name)
+    return tuple(sorted(names))
+
+
 def _local_model_weight_keys(model_path: Path) -> tuple[tuple[str, ...], str | None]:
-    index_path = model_path / "model.safetensors.index.json"
-    if index_path.exists():
+    index_path = _local_weight_index_path(model_path)
+    if index_path is not None:
         try:
             return _weight_keys_from_index_payload(
                 json.loads(index_path.read_text(encoding="utf-8"))
@@ -1650,7 +1767,8 @@ def _local_model_weight_keys(model_path: Path) -> tuple[tuple[str, ...], str | N
 
     keys: set[str] = set()
     errors: list[str] = []
-    for shard in sorted(model_path.glob("model*.safetensors")):
+    for name in _local_model_weight_files(model_path):
+        shard = model_path / name
         shard_keys, error = _safetensors_header_keys(shard)
         keys.update(shard_keys)
         if error:
@@ -1675,21 +1793,22 @@ def _hf_model_weight_keys(
 ) -> tuple[tuple[str, ...], str | None]:
     rev_kwargs = {"revision": revision} if revision is not None else {}
     normalized_files = {_strip_leading_relative_path(name) for name in files}
-    if "model.safetensors.index.json" in normalized_files:
-        index, _path, error = _hf_download_json(
-            repo_id, "model.safetensors.index.json", **rev_kwargs
-        )
-        if index is not None:
-            return _weight_keys_from_index_payload(index), None
-        if error:
-            return (), error
+    for index_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        if index_name in normalized_files:
+            index, _path, error = _hf_download_json(
+                repo_id, index_name, **rev_kwargs
+            )
+            if index is not None:
+                return _weight_keys_from_index_payload(index), None
+            if error:
+                return (), error
 
     keys: set[str] = set()
     errors: list[str] = []
     for filename in sorted(
         name
         for name in normalized_files
-        if Path(name).name.startswith("model")
+        if (Path(name).name.startswith("model") or Path(name).name.startswith("consolidated"))
         and name.endswith(".safetensors")
         and not _is_mtp_sidecar_path(name)
     ):
@@ -1701,7 +1820,10 @@ def _hf_model_weight_keys(
 
 
 def _embedded_mtp_keys(weight_keys: tuple[str, ...]) -> tuple[str, ...]:
-    return tuple(sorted(normalize_mtp_key(key) for key in weight_keys if is_mtp_key(key)))
+    standard = [normalize_mtp_key(key) for key in weight_keys if is_mtp_key(key)]
+    if standard:
+        return tuple(sorted(standard))
+    return tuple(sorted(key for key in weight_keys if is_nemochonk_mtp_key(key)))
 
 
 def _inspect_mtp_tensors_from_keys(
@@ -2034,6 +2156,19 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
                 "assistant": assistant_half,
                 "complete": bool(target_half["complete"] and assistant_half["complete"]),
             }
+    if config is None and "params.json" in files:
+        params_cfg, params_path, params_err = _call_with_optional_revision(
+            _hf_download_json,
+            repo_id,
+            "params.json",
+            revision=effective_revision,
+        )
+        if isinstance(params_cfg, dict):
+            config = params_cfg
+            config_path = params_path
+            config_error = None
+        elif params_err and not config_error:
+            config_error = params_err
     if config is None:
         if files:
             raise HFMissingArtifactFileError(
@@ -2081,12 +2216,13 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         sorted(
             name
             for name in files
-            if Path(name).name.startswith("model")
+            if (Path(name).name.startswith("model") or Path(name).name.startswith("consolidated"))
             and name.endswith(".safetensors")
             and not _is_mtp_sidecar_path(name, mtp_file=mtp_file)
         )
     )
-    vision_declared = isinstance(config.get("vision_config"), dict)
+    vision_declared = _vision_declared_in_config(config)
+    vision_inline_processor = _has_nemochonk_inline_vision_settings(config)
     weight_keys: tuple[str, ...] = pair_target_weight_keys if is_pair_bundle else ()
     missing_index_shards: tuple[str, ...] = pair_missing_shards if is_pair_bundle else ()
     weight_map: dict[str, Any] = {}
@@ -2097,17 +2233,21 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         or tcfg.get("num_mtp_modules")
         or config.get("num_nextn_predict_layers")
         or config.get("num_mtp_modules")
+        or _nested_mtp_layers(config)
         or "mtp" in str(architecture or "").lower()
         or "nextn" in str(architecture or "").lower()
     )
     # Always inspect trunk weight keys & index shards (even when mtp.safetensors
     # exists) so Law 1 vision checks, MoE layout blockers, and missing-shard
     # checks never go blind on remote packs.
-    index_filename = (
-        f"{pair_target_prefix}/model.safetensors.index.json"
-        if is_pair_bundle
-        else "model.safetensors.index.json"
-    )
+    if is_pair_bundle:
+        index_filename = f"{pair_target_prefix}/model.safetensors.index.json"
+    elif "model.safetensors.index.json" in files:
+        index_filename = "model.safetensors.index.json"
+    elif "consolidated.safetensors.index.json" in files:
+        index_filename = "consolidated.safetensors.index.json"
+    else:
+        index_filename = "model.safetensors.index.json"
     if index_filename in files:
         index_payload, _idx_path, _idx_err = _call_with_optional_revision(
             _hf_download_json,
@@ -2290,6 +2430,7 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         sidecars["mtplx_pair.json"] = True
     auto_map = config.get("auto_map")
     requires_remote_code = bool(isinstance(auto_map, dict) and auto_map)
+    moe_cfg = tcfg.get("moe") if isinstance(tcfg.get("moe"), dict) else {}
     inspection = ModelInspection(
         model_dir=repo_id,
         source="hf",
@@ -2303,13 +2444,14 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
             or tcfg.get("num_mtp_modules")
             or config.get("num_nextn_predict_layers")
             or config.get("num_mtp_modules")
+            or _nested_mtp_layers(config)
             or (_num_mtp_layers(config) if config.get("model_type") == "inkling2_loop" else 0)
         ),
-        hidden_size=tcfg.get("hidden_size"),
-        num_hidden_layers=tcfg.get("num_hidden_layers"),
+        hidden_size=tcfg.get("hidden_size") or tcfg.get("dim"),
+        num_hidden_layers=tcfg.get("num_hidden_layers") or tcfg.get("n_layers"),
         vocab_size=tcfg.get("vocab_size"),
-        num_experts=tcfg.get("num_experts"),
-        num_experts_per_tok=tcfg.get("num_experts_per_tok"),
+        num_experts=tcfg.get("num_experts") or moe_cfg.get("num_experts"),
+        num_experts_per_tok=tcfg.get("num_experts_per_tok") or moe_cfg.get("num_experts_per_tok"),
         laguna_s_2_1_mlx_4bit_match=is_laguna_s_2_1_mlx_4bit_config(config),
         laguna_s_2_1_artifacts_complete=_remote_laguna_artifacts_complete(
             repo_id,
@@ -2326,6 +2468,7 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         vision_header_verified=vision_header_verified,
         vision_header_error=vision_header_error,
         vision_header_tensors=vision_header_tensors,
+        vision_inline_processor=vision_inline_processor,
         missing_index_shards=missing_index_shards,
         requires_remote_code=requires_remote_code,
         model_files=model_files,
@@ -2369,6 +2512,7 @@ class _LocalVisionArtifacts:
     vision_header_verified: bool = False
     vision_header_error: str | None = None
     vision_header_tensors: int | None = None
+    vision_inline_processor: bool = False
     missing_index_shards: tuple[str, ...] = ()
 
 
@@ -2380,8 +2524,15 @@ def _inspect_local_vision_artifacts(
     config_exists: bool = True,
 ) -> _LocalVisionArtifacts:
     """Inspect a local physical checkpoint's vision config, sidecars, index, and shard headers."""
+    from mtplx.vision_graft import (
+        VisionGraftError,
+        is_nemochonk_vision_config,
+        validate_nemochonk_vision_artifact,
+    )
+
     sidecars = {name: (model_path / name).is_file() for name in MULTIMODAL_SIDECARS}
-    vision_declared = isinstance(config.get("vision_config"), dict)
+    vision_declared = _vision_declared_in_config(config)
+    vision_inline_processor = _has_nemochonk_inline_vision_settings(config)
     local_vision_expected: int | None = None
     local_vision_missing: tuple[str, ...] = ()
     local_vision_dtypes: tuple[str, ...] = ()
@@ -2394,8 +2545,8 @@ def _inspect_local_vision_artifacts(
     }
 
     local_wmap: dict[str, Any] | None = None
-    index_path = model_path / "model.safetensors.index.json"
-    if config_exists and index_path.is_file():
+    index_path = _local_weight_index_path(model_path)
+    if config_exists and index_path is not None:
         try:
             parsed_index = json.loads(index_path.read_text(encoding="utf-8"))
             parsed_wmap = parsed_index.get("weight_map") if isinstance(parsed_index, dict) else None
@@ -2448,11 +2599,10 @@ def _inspect_local_vision_artifacts(
             local_vision_shards = [
                 (name, model_path / name) for name in sorted(shard_names_set)
             ]
-        elif not index_path.is_file():
+        elif index_path is None:
             local_vision_shards = [
-                (p.name, p)
-                for p in sorted(model_path.glob("model*.safetensors"))
-                if not _is_mtp_sidecar_path(p.name)
+                (name, model_path / name)
+                for name in _local_model_weight_files(model_path)
             ]
 
         existing_shards = [(name, p) for name, p in local_vision_shards if p.is_file()]
@@ -2517,6 +2667,23 @@ def _inspect_local_vision_artifacts(
                     missing_local |= expected_keys - local_index_vision_keys
                 missing_local |= expected_keys - header_keys
                 local_vision_missing = tuple(sorted(missing_local))
+            if (
+                is_nemochonk_vision_config(config)
+                and local_vision_header_error is None
+                and not local_vision_missing
+            ):
+                try:
+                    nemo_report = validate_nemochonk_vision_artifact(model_path)
+                except VisionGraftError as exc:
+                    local_vision_header_error = str(exc)
+                    local_vision_header_verified = False
+                else:
+                    local_vision_header_verified = True
+                    local_vision_header_tensors = int(nemo_report["total_tensors"])
+                    local_vision_expected = int(nemo_report["total_tensors"])
+                    local_vision_dtypes = tuple(
+                        sorted(str(dt).upper() for dt in nemo_report.get("dtypes", {}))
+                    )
         else:
             expected_keys, min_count = _expected_vision_tower_keys(
                 config, local_index_vision_keys
@@ -2534,6 +2701,7 @@ def _inspect_local_vision_artifacts(
         vision_header_verified=local_vision_header_verified,
         vision_header_error=local_vision_header_error,
         vision_header_tensors=local_vision_header_tensors,
+        vision_inline_processor=vision_inline_processor,
         missing_index_shards=missing_index_shards,
     )
 
@@ -2624,13 +2792,24 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
             else {},
         )
     config_path = model_path / "config.json"
-    config_exists = config_path.exists()
-    config: dict[str, Any] = json.loads(config_path.read_text()) if config_exists else {}
+    params_path = model_path / "params.json"
+    active_config_path = (
+        config_path
+        if config_path.is_file()
+        else (params_path if params_path.is_file() else None)
+    )
+    config_exists = active_config_path is not None
+    config: dict[str, Any] = (
+        json.loads(active_config_path.read_text(encoding="utf-8"))
+        if active_config_path is not None
+        else {}
+    )
     if config.get("model_type") == "inkling2_loop":
         from .models.inkling.hadamard import validate
 
         validate(model_path, config)
     tcfg = text_config(config)
+    moe_cfg = tcfg.get("moe") if isinstance(tcfg.get("moe"), dict) else {}
     archs = config.get("architectures") or tcfg.get("architectures") or []
     architecture = archs[0] if archs else None
     quant = config.get("quantization_config") or config.get("quantization") or {}
@@ -2639,6 +2818,12 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
 
     weight_keys, _weight_keys_error = (
         _local_model_weight_keys(model_path) if config_exists else ((), None)
+    )
+    local_index = _local_weight_index_path(model_path)
+    embedded_mtp_source = (
+        f"{local_index.name}::embedded"
+        if local_index is not None
+        else "model.safetensors.index.json::embedded"
     )
     if config_exists:
         sidecar_mtp = inspect_mtp_tensors(model_path, config)
@@ -2650,7 +2835,7 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
         else:
             embedded = _embedded_mtp_keys(weight_keys)
             mtp = _inspect_mtp_tensors_from_keys(
-                "model.safetensors.index.json::embedded",
+                embedded_mtp_source,
                 config=config,
                 exists=bool(embedded),
                 keys=embedded,
@@ -2676,13 +2861,14 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
             or tcfg.get("num_mtp_modules")
             or config.get("num_nextn_predict_layers")
             or config.get("num_mtp_modules")
+            or _nested_mtp_layers(config)
             or (_num_mtp_layers(config) if config.get("model_type") == "inkling2_loop" else 0)
         ),
-        hidden_size=tcfg.get("hidden_size"),
-        num_hidden_layers=tcfg.get("num_hidden_layers"),
+        hidden_size=tcfg.get("hidden_size") or tcfg.get("dim"),
+        num_hidden_layers=tcfg.get("num_hidden_layers") or tcfg.get("n_layers"),
         vocab_size=tcfg.get("vocab_size"),
-        num_experts=tcfg.get("num_experts"),
-        num_experts_per_tok=tcfg.get("num_experts_per_tok"),
+        num_experts=tcfg.get("num_experts") or moe_cfg.get("num_experts"),
+        num_experts_per_tok=tcfg.get("num_experts_per_tok") or moe_cfg.get("num_experts_per_tok"),
         laguna_s_2_1_mlx_4bit_match=is_laguna_s_2_1_mlx_4bit_config(config),
         laguna_s_2_1_artifacts_complete=_local_laguna_artifacts_complete(
             model_path
@@ -2697,8 +2883,9 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
         vision_header_verified=local_vision.vision_header_verified,
         vision_header_error=local_vision.vision_header_error,
         vision_header_tensors=local_vision.vision_header_tensors,
+        vision_inline_processor=local_vision.vision_inline_processor,
         missing_index_shards=local_vision.missing_index_shards,
-        model_files=tuple(sorted(p.name for p in model_path.glob("model*.safetensors"))),
+        model_files=_local_model_weight_files(model_path),
         repo_files=_local_repo_files(model_path),
         weight_keys=weight_keys,
         mtp=mtp,
