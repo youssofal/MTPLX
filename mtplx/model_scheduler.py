@@ -1147,18 +1147,23 @@ class ModelWorkScheduler:
 
     def _enforce_persistence_budget_locked(self, *, keep: _WorkItem) -> None:
         """Cancel the oldest queued jobs that hold memory nothing else holds
-        until the rest fit the budget. The newest job and jobs that pin
-        nothing (their entry is still in the bank) are never dropped."""
+        until the rest fit the budget. The newest job, the newest charged
+        eviction job (so a following zero-byte resident enqueue cannot drop
+        it), and jobs that pin nothing are never dropped."""
 
         budget = self.persistence_max_pending_bytes
         if budget <= 0:
             return
         pinned = [(item, _pinned_bytes(item)) for item in self._persistence]
         total = sum(nbytes for _item, nbytes in pinned)
+        newest_charged = next(
+            (item for item, nbytes in reversed(pinned) if nbytes > 0),
+            None,
+        )
         for item, nbytes in pinned:
             if total <= budget:
                 return
-            if item is keep or nbytes <= 0:
+            if item is keep or item is newest_charged or nbytes <= 0:
                 continue
             self._persistence.remove(item)
             total -= nbytes
