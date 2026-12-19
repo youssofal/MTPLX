@@ -38455,6 +38455,8 @@ class _Qwen4BatchedExecutionDriver:
                 and all(sid in self._slot_single_caches for sid in req_ids[len(old_ids) :])
             ):
                 joining = req_ids[len(old_ids) :]
+                for sid in joining:
+                    self._attach_leader_published_cow_pages(sid)
                 new_caches = [self._slot_single_caches.pop(sid) for sid in joining]
                 self._active_cache = append_qwen4_slot_caches(
                     self._active_cache, new_caches, **limits
@@ -38506,6 +38508,8 @@ class _Qwen4BatchedExecutionDriver:
             # Rebuild only after the old rectangular buffers can be released.
             self._retain_cohort((), park=True)
 
+        for sid in req_ids:
+            self._attach_leader_published_cow_pages(sid)
         caches = [self._slot_single_caches.pop(sid) for sid in req_ids]
         self._active_cache = merge_qwen4_caches(caches, **limits)
         if self._cohort_has_mtp(req_ids):
@@ -38527,7 +38531,9 @@ class _Qwen4BatchedExecutionDriver:
         leaves: list[Any] = [a for a in extra if a is not None]
         for bank in (cache, mtp_cache):
             for entry in bank or ():
-                if hasattr(entry, "kv") or getattr(entry, "is_batched_qsa", False):
+                if getattr(entry, "is_paged", False):
+                    arrays = (entry.k_pages, entry.v_pages, entry.raw_pages, entry.pooled_pages)
+                elif hasattr(entry, "kv") or getattr(entry, "is_batched_qsa", False):
                     kv = getattr(entry, "kv", entry)
                     arrays = (kv.keys, kv.values, entry.raw_keys, entry.pooled)
                 else:
@@ -38535,6 +38541,450 @@ class _Qwen4BatchedExecutionDriver:
                 leaves.extend(arr for arr in arrays if arr is not None)
         if leaves:
             mx.eval(*leaves)
+
+    def _build_qwen4_cow_checkpoint(
+        self,
+        *,
+        slot: Any,
+        cache: list[Any],
+        mtp_cache: list[Any] | None,
+        prefix_tokens: int,
+        logits: Any | None,
+        hidden: Any | None,
+        vision: Any | None,
+        matched_tokens: int,
+        page_size: int = 256,
+    ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]] | None:
+        """Build real immutable paged QSA + recurrent COW checkpoint at exact ``prefix_tokens``."""
+        import mlx.core as mx
+        from mlx_lm.models.cache import ArraysCache
+        from mtplx.models.qwen4_exp import QSACache
+
+        plen = int(prefix_tokens)
+        pg = max(4, int(page_size))
+        if plen <= 0:
+            return None
+        trunk_off = self._cache_offset(cache)
+        if trunk_off != plen:
+            # Recurrent GDN/conv/PLE state is not rewindable; never publish
+            # a checkpoint whose recurrent frontier disagrees with prefix_tokens.
+            return None
+        keys = vision.keys if (vision is not None and getattr(vision, "keys", None) is not None) else list(slot.prompt_ids)
+        if keys is None or len(keys) < plen:
+            return None
+        if self._v3_boundary_inside_image(keys, plen):
+            return None
+
+        qsa_layers: list[tuple[int, QSACache]] = []
+        rec_layers: list[tuple[int, ArraysCache]] = []
+        for idx, entry in enumerate(cache):
+            if isinstance(entry, QSACache):
+                if (
+                    entry.kv.keys is None
+                    or entry.kv.values is None
+                    or entry.raw_keys is None
+                    or entry.pooled is None
+                    or int(entry.offset) < plen
+                    or int(entry.pooled_len) < (plen // max(1, int(entry.ratio)))
+                    or (pg % max(1, int(entry.ratio))) != 0
+                ):
+                    return None
+                qsa_layers.append((idx, entry))
+            elif isinstance(entry, ArraysCache):
+                rec_layers.append((idx, entry))
+        if not qsa_layers:
+            return None
+
+        mtp_qsa: list[tuple[int, QSACache]] = []
+        mtp_rec: list[tuple[int, ArraysCache]] = []
+        mtp_tokens = max(0, plen - 1)
+        mtp_aligned = (
+            mtp_cache is not None
+            and hidden is not None
+            and self._cache_offset(mtp_cache) == mtp_tokens
+        )
+        if mtp_aligned and mtp_cache is not None:
+            for idx, entry in enumerate(mtp_cache):
+                if isinstance(entry, QSACache):
+                    if mtp_tokens > 0 and (
+                        entry.kv.keys is None
+                        or entry.kv.values is None
+                        or entry.raw_keys is None
+                        or int(entry.offset) < mtp_tokens
+                    ):
+                        mtp_aligned = False
+                        break
+                    mtp_qsa.append((idx, entry))
+                elif isinstance(entry, ArraysCache):
+                    mtp_rec.append((idx, entry))
+        if not mtp_aligned:
+            mtp_qsa = []
+            mtp_rec = []
+
+        eval_leaves: list[Any] = []
+        n_pages = (plen + pg - 1) // pg
+        page_payloads: list[dict[str, Any]] = []
+        for pidx in range(n_pages):
+            t0 = pidx * pg
+            t1 = min(plen, t0 + pg)
+            n_tok = t1 - t0
+            layer_rows: list[tuple[int, Any, Any, Any, Any]] = []
+            for layer_idx, qsa in qsa_layers:
+                ratio = max(1, int(qsa.ratio))
+                bpp = pg // ratio
+                b0 = pidx * bpp
+                b1 = min(plen // ratio, b0 + bpp)
+                k_sl = mx.array(qsa.kv.keys[0, :, t0:t1, :])
+                v_sl = mx.array(qsa.kv.values[0, :, t0:t1, :])
+                r_sl = mx.array(qsa.raw_keys[0, t0:t1, :])
+                p_sl = mx.array(qsa.pooled[0, b0:b1, :]) if b1 > b0 else None
+                eval_leaves.extend((k_sl, v_sl, r_sl))
+                if p_sl is not None:
+                    eval_leaves.append(p_sl)
+                layer_rows.append((layer_idx, k_sl, v_sl, r_sl, p_sl))
+
+            mtp_rows: list[tuple[int, Any, Any, Any, Any]] = []
+            mt0 = pidx * pg
+            mt1 = min(mtp_tokens, mt0 + pg)
+            if mtp_aligned and mt1 > mt0:
+                for layer_idx, mqsa in mtp_qsa:
+                    ratio = max(1, int(mqsa.ratio))
+                    bpp = pg // ratio
+                    mb0 = pidx * bpp
+                    mb1 = min(mtp_tokens // ratio, mb0 + bpp)
+                    mk_sl = mx.array(mqsa.kv.keys[0, :, mt0:mt1, :])
+                    mv_sl = mx.array(mqsa.kv.values[0, :, mt0:mt1, :])
+                    mr_sl = mx.array(mqsa.raw_keys[0, mt0:mt1, :])
+                    mp_sl = (
+                        mx.array(mqsa.pooled[0, mb0:mb1, :])
+                        if (mqsa.pooled is not None and mb1 > mb0)
+                        else None
+                    )
+                    eval_leaves.extend((mk_sl, mv_sl, mr_sl))
+                    if mp_sl is not None:
+                        eval_leaves.append(mp_sl)
+                    mtp_rows.append((layer_idx, mk_sl, mv_sl, mr_sl, mp_sl))
+            page_payloads.append(
+                {
+                    "kind": "qwen4_qsa_pages_v1",
+                    "page_size": pg,
+                    "valid_tokens": n_tok,
+                    "mtp_valid_tokens": max(0, mt1 - mt0) if mtp_aligned else 0,
+                    "model_layers": tuple(layer_rows),
+                    "mtp_layers": tuple(mtp_rows),
+                }
+            )
+
+        model_recurrent: list[tuple[int, tuple[Any, ...]]] = []
+        for layer_idx, ac in rec_layers:
+            copied = tuple(None if a is None else mx.array(a) for a in ac.state)
+            eval_leaves.extend(a for a in copied if a is not None)
+            model_recurrent.append((layer_idx, copied))
+
+        mtp_recurrent: list[tuple[int, tuple[Any, ...]]] | None = None
+        if mtp_aligned:
+            mtp_recurrent = []
+            for layer_idx, ac in mtp_rec:
+                copied = tuple(None if a is None else mx.array(a) for a in ac.state)
+                eval_leaves.extend(a for a in copied if a is not None)
+                mtp_recurrent.append((layer_idx, copied))
+
+        logits_snap = mx.array(logits.reshape(1, 1, -1)) if logits is not None else None
+        hidden_snap = mx.array(hidden.reshape(1, 1, -1)) if hidden is not None else None
+        if logits_snap is not None:
+            eval_leaves.append(logits_snap)
+        if hidden_snap is not None:
+            eval_leaves.append(hidden_snap)
+        if eval_leaves:
+            mx.eval(*eval_leaves)
+
+        aux_snapshot: dict[str, Any] = {
+            "kind": "qwen4_cow_aux_v1",
+            "matched_prefix_tokens": int(matched_tokens),
+            "prefix_tokens": plen,
+            "page_size": pg,
+            "token_keys": tuple(keys[:plen]),
+            "has_vision": bool(vision is not None),
+            "model_recurrent": tuple(model_recurrent),
+            "mtp_recurrent": tuple(mtp_recurrent) if mtp_recurrent is not None else None,
+            "mtp_tokens": mtp_tokens if mtp_aligned else None,
+            "mtp_position_base": (
+                int(self._slot_mtp_position_bases.get(int(slot.slot_id), 0) or 0)
+                if mtp_aligned
+                else None
+            ),
+            "logits": logits_snap,
+            "hidden": hidden_snap,
+        }
+        return tuple(page_payloads), aux_snapshot
+
+    def _try_restore_qwen4_cow_prefix(
+        self,
+        *,
+        slot: Any,
+        slot_state: Any,
+        slot_has_mtp: bool,
+        vision: Any | None,
+        win_tokens: int,
+    ) -> tuple[list[Any], list[Any] | None, int, Any | None, Any | None] | None:
+        """Validate and restore an immutable COW prefix checkpoint for ``slot``.
+
+        On any integrity, key, vision, or payload failure, closes the invalid
+        ``cow_view`` and returns ``None`` so the caller falls back safely to
+        SessionBank or cold prefill from token 0 (zero skipped prompt tokens).
+        """
+        import mlx.core as mx
+        from mlx_lm.models.cache import ArraysCache
+        from mtplx.models.qwen4_exp import PagedQSAPage, QSACache
+
+        cow_view = getattr(slot, "cow_view", None)
+        lease = getattr(cow_view, "lease", None) if cow_view is not None else None
+        if lease is None or getattr(lease, "released", True):
+            return None
+
+        def _reject() -> None:
+            if cow_view is not None:
+                try:
+                    cow_view.close()
+                except Exception:
+                    pass
+                slot.cow_view = None
+
+        try:
+            ckpt = lease.checkpoint
+            if not ckpt.verify_integrity():
+                _reject()
+                return None
+            aux = ckpt.aux_snapshot
+            if not isinstance(aux, Mapping) or aux.get("kind") != "qwen4_cow_aux_v1":
+                _reject()
+                return None
+            prefix_len = int(aux.get("prefix_tokens", 0) or 0)
+            pg = int(aux.get("page_size", 256) or 256)
+            if prefix_len <= 0 or prefix_len > int(slot.prompt_len) or pg <= 0:
+                _reject()
+                return None
+            expected_pages = (prefix_len + pg - 1) // pg
+            if len(ckpt.pages) != expected_pages:
+                _reject()
+                return None
+            keys = vision.keys if (vision is not None and getattr(vision, "keys", None) is not None) else list(slot.prompt_ids)
+            if keys is None or len(keys) < prefix_len:
+                _reject()
+                return None
+            if tuple(keys[:prefix_len]) != tuple(aux.get("token_keys") or ()):
+                _reject()
+                return None
+            if self._v3_boundary_inside_image(keys, prefix_len):
+                _reject()
+                return None
+            exact_full = prefix_len >= int(slot.prompt_len)
+            logits_snap = aux.get("logits")
+            hidden_snap = aux.get("hidden")
+            if exact_full and logits_snap is None:
+                _reject()
+                return None
+            for sp in ckpt.pages:
+                pl = sp.read()
+                if not isinstance(pl, Mapping) or pl.get("kind") != "qwen4_qsa_pages_v1":
+                    _reject()
+                    return None
+
+            cache = self.model.make_cache()
+            cid = int(ckpt.checkpoint_id)
+            by_layer: dict[int, list[tuple[int, int, Any, Any, Any, Any]]] = {}
+            mtp_by_layer: dict[int, list[tuple[int, int, Any, Any, Any, Any]]] = {}
+            for sp in ckpt.pages:
+                pl = sp.read()
+                vtok = int(pl.get("valid_tokens", 0) or 0)
+                mvtok = int(pl.get("mtp_valid_tokens", 0) or 0)
+                for layer_idx, k_sl, v_sl, r_sl, p_sl in pl.get("model_layers", ()):
+                    by_layer.setdefault(int(layer_idx), []).append(
+                        (int(sp.physical_page_id), vtok, k_sl, v_sl, r_sl, p_sl)
+                    )
+                for layer_idx, mk_sl, mv_sl, mr_sl, mp_sl in pl.get("mtp_layers", ()):
+                    mtp_by_layer.setdefault(int(layer_idx), []).append(
+                        (int(sp.physical_page_id), mvtok, mk_sl, mv_sl, mr_sl, mp_sl)
+                    )
+
+            for layer_idx, entry in enumerate(cache):
+                if isinstance(entry, QSACache):
+                    parts = by_layer.get(layer_idx)
+                    if not parts or len(parts) != expected_pages:
+                        _reject()
+                        return None
+                    k_cat = mx.concatenate([p[2] for p in parts], axis=1)[None]
+                    v_cat = mx.concatenate([p[3] for p in parts], axis=1)[None]
+                    r_cat = mx.concatenate([p[4] for p in parts], axis=0)[None]
+                    p_slices = [p[5] for p in parts if p[5] is not None]
+                    p_cat = mx.concatenate(p_slices, axis=0)[None] if p_slices else None
+                    entry.state = (k_cat, v_cat, r_cat, p_cat)
+                    full_cow: list[PagedQSAPage] = []
+                    for phys_pid, vtok, k_sl, v_sl, r_sl, p_sl in parts:
+                        if vtok == pg and p_sl is not None:
+                            full_cow.append(
+                                PagedQSAPage(
+                                    key=(cid, phys_pid),
+                                    page_size=pg,
+                                    valid_tokens=pg,
+                                    keys=k_sl,
+                                    values=v_sl,
+                                    raw_keys=r_sl,
+                                    pooled=p_sl,
+                                )
+                            )
+                        else:
+                            break
+                    entry._cow_prefix_pages = tuple(full_cow) if full_cow else None
+
+            rec_map = dict(aux.get("model_recurrent") or ())
+            for layer_idx, entry in enumerate(cache):
+                if isinstance(entry, ArraysCache):
+                    saved_state = rec_map.get(layer_idx)
+                    if saved_state is None or len(saved_state) != len(entry.state):
+                        _reject()
+                        return None
+                    for s_idx, arr in enumerate(saved_state):
+                        entry[s_idx] = None if arr is None else mx.array(arr)
+
+            mtp_cache: list[Any] | None = None
+            sid = int(slot.slot_id)
+            if (
+                slot_has_mtp
+                and aux.get("mtp_recurrent") is not None
+                and hidden_snap is not None
+            ):
+                mtp_tokens = int(aux.get("mtp_tokens") or 0)
+                suffix_rows = 0 if exact_full else max(0, int(slot.prompt_len) - prefix_len)
+                max_retained = max(0, win_tokens - suffix_rows) if win_tokens > 0 else mtp_tokens
+                if win_tokens > 0 and max_retained == 0:
+                    _win_start_tok = max(1, int(slot.prompt_len) - win_tokens)
+                    mtp_cache = self.model.make_mtp_cache()
+                    slot_state.extra["_mtp_window_start_tok"] = _win_start_tok
+                    self._set_slot_mtp_position_base(sid, mtp_cache, _win_start_tok - 1)
+                else:
+                    mtp_cache = self.model.make_mtp_cache()
+                    mtp_ok = True
+                    for layer_idx, entry in enumerate(mtp_cache):
+                        if isinstance(entry, QSACache):
+                            mparts = mtp_by_layer.get(layer_idx)
+                            if mtp_tokens > 0:
+                                if not mparts:
+                                    mtp_ok = False
+                                    break
+                                mk_cat = mx.concatenate([p[2] for p in mparts], axis=1)[None]
+                                mv_cat = mx.concatenate([p[3] for p in mparts], axis=1)[None]
+                                mr_cat = mx.concatenate([p[4] for p in mparts], axis=0)[None]
+                                mp_slices = [p[5] for p in mparts if p[5] is not None]
+                                mp_cat = mx.concatenate(mp_slices, axis=0)[None] if mp_slices else None
+                                entry.state = (mk_cat, mv_cat, mr_cat, mp_cat)
+                                m_full: list[PagedQSAPage] = []
+                                for phys_pid, mvtok, mk_sl, mv_sl, mr_sl, mp_sl in mparts:
+                                    if mvtok == pg and mp_sl is not None:
+                                        m_full.append(
+                                            PagedQSAPage(
+                                                key=(cid, phys_pid),
+                                                page_size=pg,
+                                                valid_tokens=pg,
+                                                keys=mk_sl,
+                                                values=mv_sl,
+                                                raw_keys=mr_sl,
+                                                pooled=mp_sl,
+                                            )
+                                        )
+                                    else:
+                                        break
+                                entry._cow_prefix_pages = tuple(m_full) if m_full else None
+                    mrec_map = dict(aux.get("mtp_recurrent") or ())
+                    if mtp_ok:
+                        for layer_idx, entry in enumerate(mtp_cache):
+                            if isinstance(entry, ArraysCache):
+                                saved_state = mrec_map.get(layer_idx)
+                                if saved_state is None or len(saved_state) != len(entry.state):
+                                    mtp_ok = False
+                                    break
+                                for s_idx, arr in enumerate(saved_state):
+                                    entry[s_idx] = None if arr is None else mx.array(arr)
+                    if mtp_ok:
+                        slot_state.extra["_prefill_prev_widened"] = mx.contiguous(
+                            hidden_snap.reshape(1, 1, -1)
+                        )
+                        pos_base = int(aux.get("mtp_position_base") or 0)
+                        self._set_slot_mtp_position_base(sid, mtp_cache, pos_base)
+                        slot_state.extra["_mtp_window_start_tok"] = 1
+                    else:
+                        mtp_cache = None
+
+            return cache, mtp_cache, prefix_len, logits_snap, hidden_snap
+        except Exception as exc:
+            LOGGER.warning("Qwen4 COW prefix restore rejected for slot %s: %s", slot.slot_id, exc)
+            _reject()
+            return None
+
+    def _attach_leader_published_cow_pages(self, sid: int) -> None:
+        """Bind a leader slot's published immutable COW page keys onto its single cache."""
+        from mtplx.models.qwen4_exp import PagedQSAPage, QSACache
+
+        slot = self._live_slots.get(sid)
+        if slot is None:
+            return
+        meta = getattr(slot, "metadata", None)
+        pub = meta.get("_published_cow_checkpoint") if isinstance(meta, Mapping) else None
+        if pub is None:
+            return
+        cache = self._slot_single_caches.get(sid)
+        if cache is None:
+            return
+        cid = int(pub.checkpoint_id)
+        pg = int(pub.page_size_tokens)
+        by_layer: dict[int, list[PagedQSAPage]] = {}
+        mtp_by_layer: dict[int, list[PagedQSAPage]] = {}
+        for sp in pub.pages:
+            pl = sp.read()
+            if not isinstance(pl, Mapping) or pl.get("kind") != "qwen4_qsa_pages_v1":
+                return
+            vtok = int(pl.get("valid_tokens", 0) or 0)
+            mvtok = int(pl.get("mtp_valid_tokens", 0) or 0)
+            if vtok == pg:
+                for layer_idx, k_sl, v_sl, r_sl, p_sl in pl.get("model_layers", ()):
+                    if p_sl is not None:
+                        by_layer.setdefault(int(layer_idx), []).append(
+                            PagedQSAPage(
+                                key=(cid, int(sp.physical_page_id)),
+                                page_size=pg,
+                                valid_tokens=pg,
+                                keys=k_sl,
+                                values=v_sl,
+                                raw_keys=r_sl,
+                                pooled=p_sl,
+                            )
+                        )
+            if mvtok == pg:
+                for layer_idx, mk_sl, mv_sl, mr_sl, mp_sl in pl.get("mtp_layers", ()):
+                    if mp_sl is not None:
+                        mtp_by_layer.setdefault(int(layer_idx), []).append(
+                            PagedQSAPage(
+                                key=(cid, int(sp.physical_page_id)),
+                                page_size=pg,
+                                valid_tokens=pg,
+                                keys=mk_sl,
+                                values=mv_sl,
+                                raw_keys=mr_sl,
+                                pooled=mp_sl,
+                            )
+                        )
+        for layer_idx, entry in enumerate(cache):
+            if isinstance(entry, QSACache) and not entry._cow_prefix_pages:
+                pages = by_layer.get(layer_idx)
+                if pages and int(entry.offset) >= len(pages) * pg:
+                    entry._cow_prefix_pages = tuple(pages)
+        mtp_cache = self._slot_single_mtp_caches.get(sid)
+        if mtp_cache is not None:
+            for layer_idx, entry in enumerate(mtp_cache):
+                if isinstance(entry, QSACache) and not entry._cow_prefix_pages:
+                    mpages = mtp_by_layer.get(layer_idx)
+                    if mpages and int(entry.offset) >= len(mpages) * pg:
+                        entry._cow_prefix_pages = tuple(mpages)
 
     def _record_coalesced_restore(self, tokens: int) -> None:
         if tokens <= 0:
@@ -38711,22 +39161,43 @@ class _Qwen4BatchedExecutionDriver:
                 gdn_boundaries=slot_state.extra.get("prompt_gdn_boundaries") or None,
             )
 
+        prefix_payloads: Sequence[Any] | None = None
         prefix_aux = None
         if is_unpublished_leader:
             shared_plen = int(getattr(slot, "shared_prefix_tokens", 0) or 0)
             pre_restored = int(getattr(slot, "prefix_restored_tokens", 0) or 0)
-            matched_tokens = (
-                max(0, min(int(slot.prompt_len), shared_plen) - pre_restored)
-                if bank_entry is not None
-                else 0
+            matched_tokens = max(0, min(int(slot.prompt_len), shared_plen) - pre_restored)
+            can_publish_cow = (
+                getattr(slot, "cow_view", None) is not None
+                and commit_prompt_boundary
+                and bool(slot_state.extra.get("commit_prompt_prefix", True))
+                and not bool(slot_state.extra.get("keep_short_prompt", False))
+                and shared_plen > 0
+                and int(slot.prompt_len) == shared_plen
             )
-            prefix_aux = {"matched_prefix_tokens": matched_tokens}
+            cow_pub = None
+            if can_publish_cow:
+                cow_pub = self._build_qwen4_cow_checkpoint(
+                    slot=slot,
+                    cache=cache,
+                    mtp_cache=mtp_cache,
+                    prefix_tokens=shared_plen,
+                    logits=logits_last,
+                    hidden=pw,
+                    vision=vision,
+                    matched_tokens=matched_tokens,
+                )
+            if cow_pub is not None:
+                prefix_payloads, prefix_aux = cow_pub
+            else:
+                prefix_payloads = ()
+                prefix_aux = {"matched_prefix_tokens": matched_tokens if bank_entry is not None else 0}
 
         return V3PrefillStepResult(
             tokens_consumed=int(tokens_consumed),
             done_prefill=True,
             first_token_emitted=first_emitted,
-            prefix_page_payloads=() if is_unpublished_leader else None,
+            prefix_page_payloads=prefix_payloads,
             prefix_aux_snapshot=prefix_aux,
             finished=finished,
             stop_reason=stop_reason,
@@ -38801,8 +39272,43 @@ class _Qwen4BatchedExecutionDriver:
                     else (bool(_gen_capture_final) and bank is not None)
                 )
                 runtime = getattr(self.state, "runtime", None)
+                # 1. Try validated page-backed COW shared prefix restore FIRST.
+                cow_restored = self._try_restore_qwen4_cow_prefix(
+                    slot=slot,
+                    slot_state=slot_state,
+                    slot_has_mtp=slot_has_mtp,
+                    vision=vision,
+                    win_tokens=_win_tokens,
+                )
+                if cow_restored is not None:
+                    cache, mtp_cache, cow_prefix_len, cow_logits, cow_hidden = cow_restored
+                    self._slot_single_caches[sid] = cache
+                    if mtp_cache is not None:
+                        self._slot_single_mtp_caches[sid] = mtp_cache
+                    slot.prefix_restored_tokens = cow_prefix_len
+                    slot.prefix_matched_tokens = cow_prefix_len
+                    slot.prompt_tokens_done = cow_prefix_len
+                    slot.committed_base_offset = cow_prefix_len
+                    slot_state.prompt_tokens_done = cow_prefix_len
+                    slot_state.kv_len = max(slot_state.kv_len, cow_prefix_len)
+                    slot_state.pos_start = max(slot_state.pos_start, cow_prefix_len)
+                    slot.metadata["cow_prefix_hit"] = True
+                    slot.metadata["session_cache_hit"] = True
+                    slot.metadata["session_cache_source"] = "cow_prefix"
+                    slot.metadata["session_restore_mode"] = "cow_paged"
+                    coalesced_credit = cow_prefix_len
+                    cow_exact_full = cow_prefix_len >= int(slot.prompt_len)
+                    slot_state.extra["_restored_exact"] = cow_exact_full
+                    if cow_exact_full and cow_logits is not None:
+                        restored_exact_payload = (
+                            cow_logits,
+                            cow_hidden,
+                            cache,
+                            mtp_cache,
+                        )
                 if (
-                    bank is not None
+                    cache is None
+                    and bank is not None
                     and runtime is not None
                     and callable(getattr(bank, "restore", None))
                     and len(slot.prompt_ids) >= 1
@@ -39341,20 +39847,41 @@ class _Qwen4BatchedExecutionDriver:
             self._materialize_cache_leaves(cache, mtp_cache, [logits, *mid_extra_eval])
         else:
             mx.eval(logits)
+        prefix_payloads: Sequence[Any] | None = None
         prefix_aux = None
         if leader_hit_boundary:
             pre_restored = int(getattr(slot, "prefix_restored_tokens", 0) or 0)
-            matched_tokens = (
-                max(0, shared_boundary - pre_restored)
-                if bank_entry is not None
-                else 0
+            matched_tokens = max(0, shared_boundary - pre_restored)
+            can_publish_cow = (
+                getattr(slot, "cow_view", None) is not None
+                and bool(slot_state.extra.get("commit_prompt_prefix", True))
+                and not bool(slot_state.extra.get("keep_short_prompt", False))
+                and end == shared_boundary
             )
-            prefix_aux = {"matched_prefix_tokens": matched_tokens}
+            cow_pub = None
+            if can_publish_cow:
+                cow_pub = self._build_qwen4_cow_checkpoint(
+                    slot=slot,
+                    cache=cache,
+                    mtp_cache=mtp_cache,
+                    prefix_tokens=shared_boundary,
+                    logits=logits[:, -1:, :],
+                    hidden=widened[:, -1:, :] if widened is not None else None,
+                    vision=vision,
+                    matched_tokens=matched_tokens,
+                )
+            if cow_pub is not None:
+                prefix_payloads, prefix_aux = cow_pub
+            else:
+                prefix_payloads = ()
+                prefix_aux = {
+                    "matched_prefix_tokens": matched_tokens if bank_entry is not None else 0
+                }
         return V3PrefillStepResult(
             tokens_consumed=len(chunk),
             done_prefill=False,
             first_token_emitted=False,
-            prefix_page_payloads=() if leader_hit_boundary else None,
+            prefix_page_payloads=prefix_payloads,
             prefix_aux_snapshot=prefix_aux,
             finished=False,
         )
@@ -39436,7 +39963,7 @@ class _Qwen4BatchedExecutionDriver:
         if not self._has_mtp() or self._active_mtp_cache is None:
             return 0
         B = len(slot_states)
-        if B <= 0 or B > 16:
+        if B <= 0 or B > 24:
             return 0
         max_draft_k = 3
         any_multi_remaining = False
@@ -40850,10 +41377,9 @@ def _init_v3_scheduler_adapter(
                 getattr(getattr(state, "args", None), "verify_core", "native_v3")
                 or "native_v3"
             ),
-            enable_cow_prefix=not _is_qwen4_driver,
-            # C5: Prefix coalescing is safe on Qwen4 with enable_cow_prefix=False:
-            # the leader commits the shared prefix into SessionBank at boundary and
-            # followers wake with prompt_tokens_done=0 to clone real KV+GDN+MTP state.
+            enable_cow_prefix=True,
+            # Real page-backed COW shared prefix on Qwen4 (PagedBatchedQSACache +
+            # Qwen4PagedCapacity with growth_guard); solo B=1 stays contiguous.
             enable_prefix_coalescing=True,
             **adapter_kwargs,
         )

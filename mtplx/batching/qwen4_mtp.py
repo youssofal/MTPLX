@@ -338,6 +338,8 @@ class _Runner:
         started = time.perf_counter()
         target, draft = driver._active_cache, driver._active_mtp_cache
         lead, head = target[self.lm.model.fa_idx], draft[0]
+        if getattr(lead, "is_paged", False) or getattr(head, "is_paged", False):
+            return self._decline(slots, "paged_cow_cache")
         width = 1 + depth
         end, d_end = lead.max_offset + width, head.max_offset + width
         binding = getattr(lead, "_batch_mtp", None)

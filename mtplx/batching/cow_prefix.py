@@ -265,9 +265,16 @@ def _update_hash(hasher: "hashlib._Hash", value: Any) -> None:
     if _is_mlx_array(value):
         meta = f"{value.dtype}:{tuple(value.shape)}".encode("ascii")
         try:
-            raw = memoryview(value).tobytes()
+            import mlx.core as mx
+
+            byte_view = mx.contiguous(value).view(mx.uint8)
+            mx.eval(byte_view)
+            raw = memoryview(byte_view).tobytes()
         except Exception:
-            raw = repr(value.tolist()).encode("utf-8")
+            try:
+                raw = memoryview(value).tobytes()
+            except Exception:
+                raw = repr(value.tolist()).encode("utf-8")
         hasher.update(b"M" + struct.pack("<I", len(meta)) + meta + struct.pack("<Q", len(raw)) + raw)
         return
     if isinstance(value, (list, tuple)):

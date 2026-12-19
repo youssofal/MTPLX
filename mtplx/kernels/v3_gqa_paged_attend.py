@@ -355,7 +355,7 @@ class PagedKvBank:
         head_dim: int,
         dtype: Any = mx.bfloat16,
         layout: KvLayout | str = KvLayout.DIM_MAJOR_V,
-        max_slots: int = 16,
+        max_slots: int = 24,
     ) -> None:
         kv_layout = parse_kv_layout(layout)
         if kv_layout not in (KvLayout.TOKEN_MAJOR, KvLayout.DIM_MAJOR_V):

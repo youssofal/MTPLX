@@ -1031,7 +1031,7 @@ def test_rolling_capacity_fixed_commitments_explicit_limits_and_24_clients() -> 
         context_len=32_768,
         model_weights_bytes=weights_bytes,
         hooks=dummy_hooks,
-        enable_cow_prefix=True,  # must stay False on QSA/Qwen4!
+        enable_cow_prefix=True,  # v3.2.1: paged sparse QSA + Qwen4PagedCapacity active on QSA/Qwen4!
     )
     adapter_bd = V3ServerSchedulerAdapter.from_memory_plan(
         ram_gb=128,
@@ -1053,8 +1053,8 @@ def test_rolling_capacity_fixed_commitments_explicit_limits_and_24_clients() -> 
         enable_cow_prefix=True,
     )
 
-    assert adapter_base.config.enable_cow_prefix is False, "enable_cow_prefix must remain False on Qwen4/QSA"
-    assert adapter_bd.config.enable_cow_prefix is False
+    assert adapter_base.config.enable_cow_prefix is True, "v3.2.1 enables page-backed COW on Qwen4/QSA"
+    assert adapter_bd.config.enable_cow_prefix is True
     assert adapter_bd.config.block_drafter_bytes == bd_bytes
     assert adapter_bd_ple.config.ple_pinned_metadata_bytes == ple_bytes
     assert adapter_base.config.total_kv_budget_bytes is not None
@@ -1123,7 +1123,7 @@ def test_rolling_capacity_fixed_commitments_explicit_limits_and_24_clients() -> 
     assert adapter_16g.config.admission_budget is not None
     assert adapter_16g.config.admission_budget.usable_engine_bytes <= 12 * GIB
 
-    # 24+ submitted clients smoothly served while executing microbatches stay <= 16!
+    # 24+ submitted clients smoothly served while executing microbatches stay <= MAX_CONCURRENT_LANES (24)!
     clock = _FakeClock()
     hooks = _ControllableHooks(clock, prefill_s_per_1k=0.10, decode_s=0.008)
     pressure_calls = {"n": 0}
@@ -1160,9 +1160,9 @@ def test_rolling_capacity_fixed_commitments_explicit_limits_and_24_clients() -> 
     assert all(s.phase == RequestPhase.FINISHED for s in slots)
     assert sched24.stats.completed == 28
     assert sched24.stats.failed == 0 and sched24.stats.refused == 0
-    assert sched24.stats.peak_active_lanes <= 16
-    assert sched24.stats.peak_microbatch_rows <= 16
-    assert all(batch_size <= 16 for _, batch_size, _ in hooks.decode_log)
+    assert sched24.stats.peak_active_lanes <= MAX_CONCURRENT_LANES
+    assert sched24.stats.peak_microbatch_rows <= MAX_CONCURRENT_LANES
+    assert all(batch_size <= MAX_CONCURRENT_LANES for _, batch_size, _ in hooks.decode_log)
 
 
 # =====================================================================
@@ -1989,6 +1989,7 @@ def test_r2_p1_fair_due_retry_at_24_clients_and_bounded_empty_expiration() -> No
         device_profile=dev,
         hooks=hooks,
         clock=clock,
+        enable_cow_prefix=False,
     )
     sched = adapter.scheduler
     sched.qwen4_capacity = Qwen4BatchCapacity.from_plan(adapter.config, profile, 32_768, growth_guard=_fits)

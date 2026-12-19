@@ -409,7 +409,7 @@ def test_gpu_qsa_pooled_row_batched_yarn_bit_exact(dtype) -> None:
 
 
 @pytest.mark.parametrize("hv,hk", [(32, 16), (48, 16)])
-@pytest.mark.parametrize("batch", [1, 2, 4, 8, 16, 17, 64])
+@pytest.mark.parametrize("batch", [1, 2, 4, 8, 16, 20, 24, 25, 64])
 @pytest.mark.parametrize("rows", [1, 2, 4, 5, 8, 16])
 @pytest.mark.parametrize("threads", [512, 256])
 def test_gdn_rows_batched_live_bounds_m1_to_m5(
@@ -417,7 +417,7 @@ def test_gdn_rows_batched_live_bounds_m1_to_m5(
 ) -> None:
     assert threads <= M1_MAX_THREADS_PER_THREADGROUP
     assert gdn_rows_fused.threadgroup_memory_bytes(rows, 128) <= 32 * 1024
-    expected = (2 <= rows <= 16) if batch == 1 else (2 <= batch <= 16 and 1 <= rows <= 4)
+    expected = (2 <= rows <= 16) if batch == 1 else (2 <= batch <= 24 and 1 <= rows <= 4)
     assert gdn_rows_fused.batch_bounds_supported(batch, rows, hv, hk, 128, threads=threads) is expected
 
 
@@ -426,9 +426,9 @@ def test_gdn_rows_batched_live_bounds_rejects_invalid() -> None:
     assert gdn_rows_fused.MAX_ROWS == 16
     assert gdn_rows_fused.MIN_BATCHED_ROWS == 1
     assert gdn_rows_fused.MAX_BATCHED_ROWS == 4
-    assert gdn_rows_fused.MAX_BATCH == 16
+    assert gdn_rows_fused.MAX_BATCH == 24
     assert not gdn_rows_fused.batch_bounds_supported(0, 4, 32, 16, 128)
-    assert not gdn_rows_fused.batch_bounds_supported(17, 4, 32, 16, 128)
+    assert not gdn_rows_fused.batch_bounds_supported(25, 4, 32, 16, 128)
     assert not gdn_rows_fused.batch_bounds_supported(65, 4, 32, 16, 128)
     assert not gdn_rows_fused.batch_bounds_supported(4, 0, 32, 16, 128)
     assert not gdn_rows_fused.batch_bounds_supported(4, 5, 32, 16, 128)
@@ -615,7 +615,7 @@ def test_gdn_rows_forward_cpu_prefill_and_state_dtype_guards(monkeypatch) -> Non
                 mx.zeros((4, 32, 128, 128), dtype=mx.float32), norm_w,
                 eps=1e-6, context=gdn_rows_fused.COMPILED, threads=512, stock_conv=False,
             )
-        for bad_b, bad_s in ((4, 5), (17, 4)):
+        for bad_b, bad_s in ((4, 5), (25, 4)):
             with pytest.raises(ValueError, match="unsupported batched gdn_rows shape"):
                 gdn_rows_fused.rows_step(
                     mx.zeros((bad_b, bad_s, 8192), dtype=mx.bfloat16),

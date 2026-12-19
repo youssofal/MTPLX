@@ -92,7 +92,7 @@ __all__ = [
 
 DEFAULT_MAX_FAST_SEQ_LEN = 16
 DEFAULT_MAX_FAST_ROWS = 256
-DEFAULT_MAX_BATCH_FAST_ROWS = 4096
+DEFAULT_MAX_BATCH_FAST_ROWS = 6144
 DEFAULT_HOT_CACHE_BUDGET_MB = 160.0  # 128-198 MiB default hot row cache for SSD n-gram mode
 PLE_PREFILL_MIN_ROWS = 17
 MAX_METAL_GRID_TGS = 65535
@@ -407,11 +407,11 @@ def ple_fast_decode_batched_eligible(
     seq_len: int,
     ngram_heads: int,
     *,
-    max_batch: int = 16,
+    max_batch: int = 24,
     max_seq_len: int = DEFAULT_MAX_FAST_SEQ_LEN,
     max_rows: int = DEFAULT_MAX_BATCH_FAST_ROWS,
 ) -> bool:
-    """Return True when a concurrent batched PLE decode/verify gather (B=1..16, M=1..16) is eligible."""
+    """Return True when a concurrent batched PLE decode/verify gather (B=1..24, M=1..16) is eligible."""
 
     b = int(batch_size)
     s = int(seq_len)
@@ -2246,7 +2246,7 @@ def fast_decode_ple_layer(
     hot_cache: Optional[FlatPLEHotCache] = None,
     verify_revision: bool = False,
 ) -> mx.array:
-    """Fast end-to-end decode/verify execution of ``PLELayer`` (``B = 1..16, M = 1..16``).
+    """Fast end-to-end decode/verify execution of ``PLELayer`` (``B = 1..24, M = 1..16``).
 
     Combines :func:`fast_decode_ple_gather` with :func:`fused_ple_post_gather`.
     Falls back cleanly to ``ple_layer(hidden, input_ids, cache)`` if outside
@@ -2255,7 +2255,7 @@ def fast_decode_ple_layer(
 
     if (
         hidden.ndim != 3
-        or not (1 <= int(hidden.shape[0]) <= 16)
+        or not (1 <= int(hidden.shape[0]) <= 24)
         or hidden.dtype not in _SUPPORTED_OUT_DTYPES
         or not mx.metal.is_available()
         or mx.default_device() != mx.gpu

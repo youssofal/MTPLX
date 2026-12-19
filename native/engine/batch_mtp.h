@@ -40,7 +40,7 @@ inline bool emitted(nb::dict state) {
 inline nb::tuple prepare(nb::tuple states, nb::tuple slots, int depth, nb::list target,
                          nb::list draft, nb::object carried) {
   int n = int(slots.size()), width = depth + 1, cols = 3;
-  if (n < 1 || n > 16 || depth < 1 || depth > 3 || states.size() != slots.size() ||
+  if (n < 1 || n > kMaxBatch || depth < 1 || depth > 3 || states.size() != slots.size() ||
       target.size() != slots.size() || draft.size() != slots.size()) {
     throw nb::value_error("MTP batch shape mismatch");
   }
@@ -165,7 +165,7 @@ inline nb::tuple publish(nb::tuple states, nb::tuple slots, nb::list target, nb:
                          const mx::array& packet, const mx::array& hidden, const mx::array& logits,
                          nb::handle result_type, nb::tuple reasons, nb::dict stages, int mixed_mask) {
   int n = int(slots.size());
-  if (n < 1 || n > 16 || states.size() != slots.size() || packet.dtype() != mx::int32 ||
+  if (n < 1 || n > kMaxBatch || states.size() != slots.size() || packet.dtype() != mx::int32 ||
       packet.ndim() != 2 || packet.shape(0) != n || packet.shape(1) < 7 || packet.shape(1) > 9 ||
       !packet.is_available() || !packet.flags().row_contiguous || reasons.size() != 4 ||
       hidden.ndim() != 3 || hidden.shape(0) != n || logits.ndim() != 3 || logits.shape(0) != n)
@@ -202,7 +202,7 @@ inline nb::tuple publish(nb::tuple states, nb::tuple slots, nb::list target, nb:
     int kept = cancelled ? 0 : p[1] - 1;
     accepted += kept;
     add(receipt, "accepted_tokens", kept);
-    bool substituted = mixed_mask & (1 << i);
+    bool substituted = (static_cast<uint32_t>(mixed_mask) & (uint32_t(1u) << i)) != 0u;
     // A cancelled all-copy round still skipped the neural draft.
     if (cancelled && stages.contains("copy_rounds")) add(receipt, "copy_cancelled", 1);
     if (!cancelled && substituted) add(receipt, "copy_substitutions", 1);

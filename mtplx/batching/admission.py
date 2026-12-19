@@ -162,7 +162,7 @@ class Qwen4BatchCapacity:
         )
 
         geometry = _qsa_geometry(model_config)
-        if not geometry or config.enable_cow_prefix or not config.total_kv_budget_bytes:
+        if not geometry or not config.total_kv_budget_bytes:
             return None
         # The live merged cache stores full-width keys, values and indexer
         # buffers even in S-Mode. Include three int32 image coordinates.
@@ -174,8 +174,25 @@ class Qwen4BatchCapacity:
         )
         if context <= 0 or rate <= 0:
             return None
+        ctx_rows = qwen4_capacity_rows(context + 16)
+        if bool(getattr(config, "enable_cow_prefix", False)):
+            page_sz = max(4, int(getattr(config, "page_size_tokens", 256) or 256))
+            return Qwen4PagedCapacity(
+                rate,
+                config.fixed_slot_bytes,
+                config.total_kv_budget_bytes,
+                ctx_rows,
+                growth_guard,
+                page_size_tokens=page_sz,
+            )
         return cls(rate, config.fixed_slot_bytes, config.total_kv_budget_bytes,
-                   qwen4_capacity_rows(context + 16), growth_guard)
+                   ctx_rows, growth_guard)
+
+    def reserve_rows(self, needed: int) -> int:
+        return qwen4_capacity_rows(max(1, int(needed)))
+
+    def slot_reserved_bytes(self, slot: Any) -> int:
+        return self.fixed_bytes + self.bytes_per_row * int(getattr(slot, "reserved_tokens", 0) or 0)
 
     def solo_rows(self, prompt: int, answer: int, held: int = 0) -> int:
         """Cover the solo owner's rows, its next growth step and any larger lease."""
@@ -215,4 +232,126 @@ class Qwen4BatchCapacity:
             replacement += 2 * self.context_rows
         elif serial:
             replacement = max(replacement + serial_rows, live + 2 * serial_rows)
+        return max(replacement, completion) * self.bytes_per_row + (len(slots) + int(serial)) * self.fixed_bytes
+
+
+@dataclass(frozen=True)
+class Qwen4PagedCapacity(Qwen4BatchCapacity):
+    """Paged COW capacity model for Qwen4 V3 batches with growth guard active.
+
+    Charges immutable full shared prefix pages ONCE across all concurrent lanes
+    pinning the same ``(checkpoint_id, physical_page_id)``, while ALWAYS charging:
+      - partial boundary pages and private divergent/tail pages per lane,
+      - pool growth / compaction replacement peak (``2 * live_rows``),
+      - per-lane fixed recurrent GDN/conv/PLE state (``fixed_bytes`` per lane),
+      - live ``growth_guard`` checks on every admission and growth boundary.
+    """
+
+    page_size_tokens: int = 256
+
+    def reserve_rows(self, needed: int) -> int:
+        pg = max(4, int(self.page_size_tokens))
+        quantum = pg * 4
+        return ((max(1, int(needed)) + quantum - 1) // quantum) * quantum
+
+    def _slot_pages(self, slot: Any) -> tuple[set[tuple[int, int]], int, int]:
+        pg = max(4, int(self.page_size_tokens))
+        prompt_len = max(0, int(getattr(slot, "prompt_len", 0) or 0))
+        verify_w = max(1, int(getattr(slot, "verify_width", 1) or 1))
+        reserved_toks = max(
+            int(getattr(slot, "reserved_tokens", 0) or 0),
+            prompt_len + verify_w,
+        )
+        total_pages = max(1, (reserved_toks + pg - 1) // pg)
+        shared_keys: set[tuple[int, int]] = set()
+        cow_view = getattr(slot, "cow_view", None)
+        lease = getattr(cow_view, "lease", None) if cow_view is not None else None
+        if lease is not None and not getattr(lease, "released", True):
+            ckpt = lease.checkpoint
+            private_map = getattr(cow_view, "_private_pages", None) or {}
+            cid = int(ckpt.checkpoint_id)
+            for sp in ckpt.pages:
+                if (
+                    int(sp.token_count) == pg
+                    and int(sp.page_index) not in private_map
+                    and (int(sp.page_index) + 1) * pg <= reserved_toks
+                ):
+                    shared_keys.add((cid, int(sp.physical_page_id)))
+        else:
+            # Leader that already published an immutable checkpoint shares those
+            # exact full pages once merged into PagedBatchedQSACache.
+            meta = getattr(slot, "metadata", None)
+            pub = meta.get("_published_cow_checkpoint") if isinstance(meta, dict) else None
+            if pub is not None:
+                cid = int(pub.checkpoint_id)
+                for sp in pub.pages:
+                    if int(sp.token_count) == pg and (int(sp.page_index) + 1) * pg <= reserved_toks:
+                        shared_keys.add((cid, int(sp.physical_page_id)))
+        # Partial boundary pages and any private suffix/decode pages are ALWAYS
+        # priced per lane; keep >= 1 private tail page per active lane.
+        private_pages = max(1, total_pages - len(shared_keys))
+        return shared_keys, private_pages, total_pages
+
+    def slot_reserved_bytes(self, slot: Any) -> int:
+        pg = max(4, int(self.page_size_tokens))
+        shared_keys, private_pages, _ = self._slot_pages(slot)
+        # Charge private pages plus 1/1 shared-floor if this slot is alone.
+        own_pages = private_pages if shared_keys else max(1, private_pages)
+        return self.fixed_bytes + self.bytes_per_row * own_pages * pg
+
+    def _dedup_rows(self, slots: list[Any]) -> tuple[int, int, int]:
+        pg = max(4, int(self.page_size_tokens))
+        unique_shared: set[tuple[int, int]] = set()
+        private_pages = 0
+        for s in slots:
+            s_keys, s_priv, _ = self._slot_pages(s)
+            unique_shared.update(s_keys)
+            private_pages += s_priv
+        shared_pages = len(unique_shared)
+        live_rows = (shared_pages + private_pages) * pg
+        return live_rows, shared_pages, private_pages
+
+    def detach_peak(self, slots: list[Any], merged: list[Any]) -> int:
+        """Paged pool survives until extracted private caches are evaluated."""
+        old_rows, _, _ = self._dedup_rows(merged)
+        pg = max(4, int(self.page_size_tokens))
+        extracted_rows = sum(self._slot_pages(s)[2] * pg for s in slots)
+        return (old_rows + extracted_rows) * self.bytes_per_row + len(slots) * self.fixed_bytes
+
+    def peak(
+        self,
+        slots: list[Any],
+        *,
+        serial: bool = False,
+        serial_rows: int = 0,
+        draining: Any = None,
+    ) -> int:
+        """Honest paged-COW peak: unique shared pages once + private pages & GDN per lane."""
+        if not slots:
+            return 0
+        pg = max(4, int(self.page_size_tokens))
+        live_rows, _, _ = self._dedup_rows(slots)
+        if draining is not None:
+            drain_pages = self._slot_pages(draining)[2]
+            replacement = completion = live_rows + drain_pages * pg
+        else:
+            # Pool growth/compaction temporarily holds old + replacement pool slabs.
+            replacement = 2 * live_rows
+            if self.growth_guard:
+                completion = 0
+            else:
+                max_extra = max(
+                    max(
+                        0,
+                        ((int(s.prompt_len) + int(s.max_tokens) + int(s.verify_width) + pg - 1) // pg)
+                        - self._slot_pages(s)[2],
+                    )
+                    * pg
+                    for s in slots
+                )
+                completion = 2 * (live_rows + max_extra)
+        if serial and not serial_rows:
+            replacement += 2 * self.context_rows
+        elif serial:
+            replacement = max(replacement + serial_rows, live_rows + 2 * serial_rows)
         return max(replacement, completion) * self.bytes_per_row + (len(slots) + int(serial)) * self.fixed_bytes
