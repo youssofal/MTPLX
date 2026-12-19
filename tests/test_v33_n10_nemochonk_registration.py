@@ -668,8 +668,27 @@ def test_nemochonk_catalog_tiers_and_lookup(tmp_path: Path) -> None:
         assert catalog_model_for_repo(m.hf_model_id) is m
         assert catalog_model_matching(m.hf_model_id) is m
 
-    oq_pack = catalog_model_matching("mistralai/NemoChonk-Nano-95B-A7B-Preview")
+    # Explicit publisher ID and URL must NOT collide with branded catalog pack resolution.
+    assert catalog_model_matching("mistralai/NemoChonk-Nano-95B-A7B-Preview") is None
+    assert (
+        catalog_model_matching(
+            "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview"
+        )
+        is None
+    )
+    oq_pack = catalog_model_matching("Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality")
     assert oq_pack is not None and oq_pack.id == "mistral5-nano-optimized-quality"
+    from mtplx.artifacts import _canonicalize_qualified_hf_repo, _hf_repo_id_from_ref
+
+    assert _canonicalize_qualified_hf_repo("mistralai/NemoChonk-Nano-95B-A7B-Preview") == (
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+    )
+    assert (
+        _hf_repo_id_from_ref(
+            "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview"
+        )
+        == "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+    )
     pack_dir = tmp_path / "Youssofal--Mistral-5-Nano-MTPLX-Optimized-Quality"
     pack_dir.mkdir()
     (pack_dir / "mtplx-pack.json").write_text(

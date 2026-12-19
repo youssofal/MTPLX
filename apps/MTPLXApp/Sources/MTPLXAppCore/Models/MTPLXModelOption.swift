@@ -3092,7 +3092,6 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Mistral 5 Nano",
                 "Mistral-5-Nano-MTPLX-Optimized-Quality",
                 "nemochonk-nano-optimized-quality",
-                "mistralai/NemoChonk-Nano-95B-A7B-Preview",
                 "NemoChonk-Nano-95B-A7B-Preview",
             ],
             sizeBytes: 63_329_304_222,

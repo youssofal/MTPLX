@@ -1030,7 +1030,6 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
             "Mistral 5 Nano",
             "Mistral-5-Nano-MTPLX-Optimized-Quality",
             "nemochonk-nano-optimized-quality",
-            "mistralai/NemoChonk-Nano-95B-A7B-Preview",
             "NemoChonk-Nano-95B-A7B-Preview",
         ),
         vision_required=True,
