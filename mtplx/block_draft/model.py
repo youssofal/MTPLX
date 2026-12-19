@@ -252,11 +252,12 @@ class ContextRing:
 
 
 class _ContextAttention(nn.Module):
-    def __init__(self, spec: BlockDrafterSpec):
+    def __init__(self, spec: BlockDrafterSpec, *, use_rope: bool = True):
         super().__init__()
         width, heads, kv_heads, head_dim = spec.hidden_size, spec.num_heads, spec.num_kv_heads, spec.head_dim
         self.heads, self.kv_heads, self.head_dim = heads, kv_heads, head_dim
         self.rope_base = spec.rope_theta
+        self.use_rope = bool(use_rope)
         self.q_proj = nn.Linear(width, heads * head_dim, bias=False)
         self.k_proj = nn.Linear(width, kv_heads * head_dim, bias=False)
         self.v_proj = nn.Linear(width, kv_heads * head_dim, bias=False)
@@ -265,6 +266,8 @@ class _ContextAttention(nn.Module):
         self.k_norm = nn.RMSNorm(head_dim, eps=spec.rms_norm_eps)
 
     def _rope(self, x: mx.array, position: int | mx.array) -> mx.array:
+        if not self.use_rope:
+            return x
         return mx.fast.rope(x, self.head_dim, traditional=False, base=self.rope_base, scale=1.0, offset=position)
 
     def _split(self, x: mx.array, heads: int) -> mx.array:
@@ -367,9 +370,10 @@ def _rms_norm_to_dtype(norm: nn.RMSNorm, x: mx.array, out_dtype: mx.Dtype) -> mx
 
 
 class _DrafterLayer(nn.Module):
-    def __init__(self, spec: BlockDrafterSpec):
+    def __init__(self, spec: BlockDrafterSpec, layer_idx: int = 0):
         super().__init__()
-        self.self_attn = _ContextAttention(spec)
+        use_rope = spec.layers[layer_idx].use_rope if layer_idx < len(spec.layers) else True
+        self.self_attn = _ContextAttention(spec, use_rope=use_rope)
         self.mlp = _SwiGLU(spec.hidden_size, spec.intermediate_size)
         self.input_layernorm = nn.RMSNorm(spec.hidden_size, eps=spec.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(spec.hidden_size, eps=spec.rms_norm_eps)
@@ -549,7 +553,7 @@ class BlockDrafter(nn.Module):
         self.spec = spec
         self.fc = nn.Linear(len(spec.tap_layers) * spec.hidden_size, spec.hidden_size, bias=False)
         self.hidden_norm = nn.RMSNorm(spec.hidden_size, eps=spec.rms_norm_eps)
-        self.layers = [_DrafterLayer(spec) for _ in spec.layers]
+        self.layers = [_DrafterLayer(spec, idx) for idx in range(len(spec.layers))]
         self.norm = nn.RMSNorm(spec.hidden_size, eps=spec.rms_norm_eps)
         if spec.head is ProposalHead.PAIRWISE:
             self.selector = _PairwiseSelector(spec)

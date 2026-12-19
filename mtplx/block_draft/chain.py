@@ -31,6 +31,7 @@ from ..sampling import (
     SparseDistribution,
     acceptance_probability,
     apply_top_p_top_k,
+    min_p_filter,
     residual_distribution,
     sample_from_distribution,
     softmax,
@@ -47,6 +48,7 @@ class Sampler:
     temperature: float
     top_p: float
     top_k: int
+    min_p: float = 0.0
 
     @property
     def greedy(self) -> bool:
@@ -82,6 +84,8 @@ def draft_chain(
             probs = softmax(logits, temperature=sampler.temperature)
             if proposal.nucleus:
                 probs = apply_top_p_top_k(probs, top_p=sampler.top_p, top_k=0)
+            if float(sampler.min_p) > 0.0:
+                probs = min_p_filter(probs, float(sampler.min_p))
         pick = int(np.argmax(probs)) if sampler.greedy else int(rng.choice(probs.shape[0], p=probs))
         tokens.append(int(candidates[row, pick]))
         q_rows.append(SparseDistribution(candidates[row], probs, proposal.vocab_size))
@@ -112,12 +116,16 @@ def target_rows(logits: mx.array, sampler: Sampler) -> list[SparseDistribution]:
     probs = mx.exp(mx.take_along_axis(scaled, ids, axis=-1) - log_total)
     mx.eval(ids, probs)
     ids_np, probs_np = np.array(ids, dtype=np.int64), np.array(probs, dtype=np.float64)
+    min_p = float(sampler.min_p)
     out = []
     for row in range(rows):
         p = probs_np[row]
         before = np.cumsum(p) - p
         keep = before < sampler.top_p if 0 < sampler.top_p < 1.0 else np.ones_like(p, dtype=bool)
-        out.append(SparseDistribution(ids_np[row][keep], p[keep], vocab))
+        dist = SparseDistribution(ids_np[row][keep], p[keep], vocab)
+        if min_p > 0.0:
+            dist = min_p_filter(dist, min_p)
+        out.append(dist)
     return out
 
 
@@ -165,7 +173,12 @@ def batched_target_distributions(
     sorted_ids = mx.take_along_axis(ids, order, axis=-1).astype(mx.int32)
     sorted_vals = mx.take_along_axis(vals, order, axis=-1)
     raw_probs = mx.exp(sorted_vals - log_total)
-    return _filter_and_renorm_top_p(sorted_ids, raw_probs, top_p=float(sampler.top_p))
+    return _filter_and_renorm_top_p(
+        sorted_ids,
+        raw_probs,
+        top_p=float(sampler.top_p),
+        min_p=float(sampler.min_p),
+    )
 
 
 def _filter_and_renorm_top_p(
@@ -173,16 +186,25 @@ def _filter_and_renorm_top_p(
     raw_probs: mx.array,
     *,
     top_p: float,
+    min_p: float = 0.0,
 ) -> tuple[mx.array, mx.array]:
     probs_f32 = raw_probs.astype(mx.float32)
+    first_col = mx.arange(int(probs_f32.shape[-1]), dtype=mx.int32)[None, :] == 0
     if 0.0 < top_p < 1.0:
         before = mx.cumsum(probs_f32, axis=-1) - probs_f32
         keep = before < mx.array(float(top_p), dtype=mx.float32)
         # Always retain rank-0 token even if floating rounding pushes before >= top_p.
-        first_col = mx.arange(int(probs_f32.shape[-1]), dtype=mx.int32)[None, :] == 0
         masked = mx.where(mx.logical_or(keep, first_col), probs_f32, mx.array(0.0, dtype=mx.float32))
     else:
         masked = probs_f32
+    if float(min_p) > 0.0:
+        p_max = mx.max(masked, axis=-1, keepdims=True)
+        keep_mp = masked >= (mx.array(float(min_p), dtype=mx.float32) * p_max)
+        masked = mx.where(
+            mx.logical_or(keep_mp, first_col),
+            masked,
+            mx.array(0.0, dtype=mx.float32),
+        )
     totals = mx.sum(masked, axis=-1, keepdims=True)
     normed = mx.where(totals > 0.0, masked / mx.maximum(totals, mx.array(1e-30, dtype=mx.float32)), masked)
     return sorted_ids.astype(mx.int32), normed.astype(mx.float32)
@@ -341,6 +363,7 @@ def batched_stochastic_accept_from_step_read(
         top_idx_s,
         raw_probs,
         top_p=float(sampler.top_p) if top_p_active else 1.0,
+        min_p=float(sampler.min_p),
     )
     decision, accept_probs = batched_stochastic_accept(
         draft_ids,
@@ -389,6 +412,7 @@ def build_block_draft_tree(
     temperature = float(sampler.temperature)
     top_p = float(sampler.top_p)
     top_k = int(sampler.top_k)
+    min_p = float(getattr(sampler, "min_p", 0.0) or 0.0)
     greedy = temperature <= 0.0
 
     candidates = np.asarray(proposal.candidates, dtype=np.int64)
@@ -434,6 +458,8 @@ def build_block_draft_tree(
             probs = softmax(logits, temperature=temperature)
             if proposal.nucleus:
                 probs = apply_top_p_top_k(probs, top_p=top_p, top_k=0)
+            if min_p > 0.0:
+                probs = min_p_filter(probs, min_p)
             rem = probs.astype(np.float64, copy=True)
             picked_indices: list[int] = []
             picked_tokens: set[int] = set()

@@ -1169,6 +1169,7 @@ class FastBlockDrafterRuntime:
                         head_dim=attn.head_dim,
                         rms_eps=float(attn.k_norm.eps),
                         rope_base=float(attn.rope_base),
+                        use_rope=bool(getattr(attn, "use_rope", True)),
                     )
                 else:
                     k_new, v_new = drafter.layers[idx].self_attn.key_value(context, pos_arr)
@@ -1486,6 +1487,7 @@ class FastBlockDrafterRuntime:
                 head_dim=attn.head_dim,
                 rms_eps=float(attn.q_norm.eps),
                 rope_base=float(attn.rope_base),
+                use_rope=bool(getattr(attn, "use_rope", True)),
             )
             attn_ctx = ring_gqa_attention(
                 q_rows,
@@ -1784,6 +1786,7 @@ class FastBlockDrafterRuntime:
                         head_dim=attn.head_dim,
                         rms_eps=float(attn.k_norm.eps),
                         rope_base=float(attn.rope_base),
+                        use_rope=bool(getattr(attn, "use_rope", True)),
                     )
                 else:
                     k_new, v_new = drafter.layers[idx].self_attn.key_value(context, prev_pos_arr)
@@ -1905,6 +1908,7 @@ class FastBlockDrafterRuntime:
                         head_dim=attn.head_dim,
                         rms_eps=float(attn.k_norm.eps),
                         rope_base=float(attn.rope_base),
+                        use_rope=bool(getattr(attn, "use_rope", True)),
                     )
                 else:
                     k_new, v_new = drafter.layers[idx].self_attn.key_value(context, prev_pos_arr)
@@ -2005,6 +2009,7 @@ class FastBlockDrafterRuntime:
                         head_dim=attn.head_dim,
                         rms_eps=float(attn.k_norm.eps),
                         rope_base=float(attn.rope_base),
+                        use_rope=bool(getattr(attn, "use_rope", True)),
                     )
                 else:
                     k_new, v_new = drafter.layers[idx].self_attn.key_value(
