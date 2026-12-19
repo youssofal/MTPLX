@@ -154,11 +154,29 @@ def manifest_blob_hashes(
     return hashes
 
 
-def manifest_sets(base_dir: Path) -> tuple[set[str], set[str]]:
-    """``(entry_dirs, blob_hashes)`` in one manifest read."""
+class _ReconcileInterrupted(Exception):
+    """Internal stop signal raised between payload reads when should_stop fires."""
+
+
+def manifest_sets(
+    base_dir: Path,
+    *,
+    on_yield: Callable[[], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> tuple[set[str], set[str]]:
+    """``(entry_dirs, blob_hashes)`` in one manifest read.
+
+    When ``on_yield`` or ``should_stop`` is given, checks foreground yield and
+    stop signals between every ``payload.json`` read so a refresh over a large
+    store never stalls foreground traffic.
+    """
     entry_dirs = manifest_entry_dirs(base_dir)
     hashes: set[str] = set()
     for rel in entry_dirs:
+        if on_yield is not None:
+            on_yield()
+        if should_stop is not None and should_stop():
+            raise _ReconcileInterrupted()
         hashes.update(entry_blob_hashes(base_dir / rel))
     return entry_dirs, hashes
 
@@ -243,24 +261,43 @@ class _Walk:
 
     # -- manifest -----------------------------------------------------------
 
-    def read_manifest(self) -> None:
-        # Sample generation BEFORE reading the manifest so any commit that lands
-        # during the scan leaves generation_seen stale and forces a refresh.
+    def read_manifest(self) -> bool:
+        """Read manifest and payload blob sets OFF ``self.lock``.
+
+        Samples generation BEFORE reading so any commit that lands during the
+        scan leaves ``generation_seen`` stale and forces a refresh. Returns
+        False when interrupted by ``should_stop``.
+        """
         gen = (
             int(self.manifest_generation())
             if self.manifest_generation is not None
             else None
         )
-        self.entry_dirs, self.blob_hashes = manifest_sets(self.base_dir)
+        try:
+            if self.on_yield is not None or self.should_stop is not None:
+                entry_dirs, blob_hashes = manifest_sets(
+                    self.base_dir,
+                    on_yield=self.on_yield,
+                    should_stop=self.should_stop,
+                )
+            else:
+                entry_dirs, blob_hashes = manifest_sets(self.base_dir)
+        except _ReconcileInterrupted:
+            self.report.interrupted = True
+            return False
+        self.entry_dirs = entry_dirs
+        self.blob_hashes = blob_hashes
         self.report.entries = len(self.entry_dirs)
         self.generation_seen = gen
+        return True
 
-    def refresh_manifest_if_changed(self) -> None:
+    def refresh_manifest_if_changed(self) -> bool:
         if self.manifest_generation is None:
-            return
+            return True
         generation = int(self.manifest_generation())
         if generation != self.generation_seen:
-            self.read_manifest()
+            return self.read_manifest()
+        return True
 
     # -- accounting -----------------------------------------------------------
 
@@ -322,9 +359,10 @@ class _Walk:
     def settle(self, candidates: list[_Candidate], *, stop_at: Path | None) -> None:
         """Account for a batch; in delete mode remove what is still garbage.
 
-        Runs under ``lock``: the manifest is re-read if the store changed
-        since the last read, in-flight writes are consulted, and only a
-        candidate that nothing claims is removed.
+        Payload census refreshes run OFF ``lock`` with foreground-yield checks
+        between payloads; ``lock`` is held only for the O(1) generation check,
+        in-flight claim snapshot, and bounded chunk deletions so owner spill
+        claims are never blocked behind multi-second ``payload.json`` scans.
         """
         if not candidates:
             return
@@ -333,27 +371,69 @@ class _Walk:
                 self.note_orphan(cand)
                 self.keep_candidate(cand)
             return
-        with self.lock:
-            self.refresh_manifest_if_changed()
-            protected_dirs: set[str] = set()
-            protected_hashes: set[str] = set()
-            if self.protected is not None:
-                protected_dirs, protected_hashes = self.protected()
-            for cand in candidates:
-                claimed = False
-                if cand.kind == "entry_dir":
-                    claimed = cand.key in self.entry_dirs or cand.key in protected_dirs
-                elif cand.kind == "blob":
-                    claimed = cand.key in self.blob_hashes or cand.key in protected_hashes
-                if claimed:
-                    self.report.protected_skipped += 1
-                    self.keep_candidate(cand)
-                    continue
-                self.note_orphan(cand)
-                self.remove(cand)
-            if stop_at is not None:
-                for parent in {cand.path.parent for cand in candidates}:
-                    prune_empty_parents(parent, stop_at=stop_at)
+        batch_size = 64
+        max_gen_retries = 8
+        for offset in range(0, len(candidates), batch_size):
+            if offset > 0:
+                if self.on_yield is not None:
+                    self.on_yield()
+                if self.should_stop is not None and self.should_stop():
+                    self.report.interrupted = True
+                    return
+            chunk = candidates[offset : offset + batch_size]
+            retries = 0
+            while True:
+                if not self.refresh_manifest_if_changed():
+                    return
+                if self.should_stop is not None and self.should_stop():
+                    self.report.interrupted = True
+                    return
+                needs_refresh = False
+                with self.lock:
+                    if (
+                        self.manifest_generation is not None
+                        and int(self.manifest_generation()) != self.generation_seen
+                    ):
+                        needs_refresh = True
+                    else:
+                        protected_dirs: set[str] = set()
+                        protected_hashes: set[str] = set()
+                        if self.protected is not None:
+                            protected_dirs, protected_hashes = self.protected()
+                        for cand in chunk:
+                            claimed = False
+                            if cand.kind == "entry_dir":
+                                claimed = (
+                                    cand.key in self.entry_dirs
+                                    or cand.key in protected_dirs
+                                )
+                            elif cand.kind == "blob":
+                                claimed = (
+                                    cand.key in self.blob_hashes
+                                    or cand.key in protected_hashes
+                                )
+                            if claimed:
+                                self.report.protected_skipped += 1
+                                self.keep_candidate(cand)
+                                continue
+                            self.note_orphan(cand)
+                            self.remove(cand)
+                        if stop_at is not None:
+                            for parent in {cand.path.parent for cand in chunk}:
+                                prune_empty_parents(parent, stop_at=stop_at)
+                if not needs_refresh:
+                    break
+                retries += 1
+                if retries > max_gen_retries:
+                    for cand in chunk:
+                        self.report.protected_skipped += 1
+                        self.keep_candidate(cand)
+                    break
+                if self.on_yield is not None:
+                    self.on_yield()
+                if self.should_stop is not None and self.should_stop():
+                    self.report.interrupted = True
+                    return
 
     def remove(self, cand: _Candidate) -> None:
         r = self.report
@@ -379,7 +459,8 @@ class _Walk:
 
     def run(self) -> ReconcileReport:
         base = self.base_dir
-        self.read_manifest()
+        if not self.read_manifest():
+            return self.report
         self.report.manifest_found = (base / MANIFEST_FILENAME).exists()
 
         # Top level: the manifest (and its -wal/-shm/journal siblings) is the
@@ -410,6 +491,8 @@ class _Walk:
                 [_Candidate(evicted_root, "evicted", "", fb, db, fc, dc, is_dir=True)],
                 stop_at=None,
             )
+            if self.report.interrupted:
+                return self.report
 
         if self.walk_entries(base / "entries"):
             return self.report
@@ -457,6 +540,8 @@ class _Walk:
                     continue
                 batch.append(cand)
             self.settle(batch, stop_at=entries_root)
+            if self.report.interrupted:
+                return True
         return False
 
     def walk_blobs(self, blobs_root: Path) -> bool:
@@ -503,6 +588,8 @@ class _Walk:
                 if self.tick():
                     return True
             self.settle(batch, stop_at=blobs_root)
+            if self.report.interrupted:
+                return True
         return False
 
     @staticmethod
