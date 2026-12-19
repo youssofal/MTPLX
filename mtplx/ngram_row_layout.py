@@ -16,6 +16,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import shutil
@@ -35,7 +36,7 @@ FORMAT = "mtplx_ngram_rows_v1"
 NGRAM_ROW_FILE_ENV = "MTPLX_NGRAM_ROW_FILE"
 NGRAM_CACHE_DIR_ENV = "MTPLX_NGRAM_CACHE_DIR"
 DEFAULT_MIN_FREE_GIB = 60
-MANIFEST_FILENAME = "manifest.json"
+MANIFEST_FILENAME = "ngram-cache-manifest.json"
 _GIB = 1024**3
 _HEADER_OVERHEAD_RESERVE_BYTES = 64 * 1024
 
@@ -161,14 +162,14 @@ def cache_path_for_source(
 def _load_manifest(cache_dir: Path) -> dict[str, Any]:
     manifest_path = cache_dir / MANIFEST_FILENAME
     if not manifest_path.is_file():
-        return {"version": 1, "entries": {}}
+        return {"version": 1, "format": FORMAT, "entries": {}}
     try:
         raw = json.loads(manifest_path.read_text(encoding="utf-8"))
         if isinstance(raw, dict) and isinstance(raw.get("entries"), dict):
             return raw
     except (OSError, ValueError, TypeError):
         pass
-    return {"version": 1, "entries": {}}
+    return {"version": 1, "format": FORMAT, "entries": {}}
 
 
 def _update_manifest(
@@ -184,7 +185,7 @@ def _update_manifest(
         "source": dict(source_identity),
         "updated_at": time.time(),
     }
-    payload = {"version": 1, "entries": entries}
+    payload = {"version": 1, "format": FORMAT, "entries": entries}
     cache_dir.mkdir(parents=True, exist_ok=True)
     tmp = cache_dir / f".{MANIFEST_FILENAME}.tmp-{uuid.uuid4().hex}"
     try:
@@ -215,6 +216,15 @@ def find_model_ngram_source(model_dir: Path | str) -> dict[str, Any]:
                 "path": None,
                 "paths": (target,),
             }
+        if target.name.startswith("ngram-table-layer-"):
+            sibling_layers = sorted(target.parent.glob("ngram-table-layer-*.safetensors"))
+            if len(sibling_layers) > 1:
+                return {
+                    "kind": "segmented",
+                    "model_dir": target.parent,
+                    "path": None,
+                    "paths": tuple(p.resolve() for p in sibling_layers),
+                }
         return {
             "kind": "planar",
             "model_dir": target.parent,
@@ -608,6 +618,11 @@ def convert(
     """Bounded-memory conversion; compare every row bit-for-bit before activation."""
     source = source.resolve()
     output = output.absolute()
+    if _is_segmented_ngram_name(source.name):
+        raise ValueError(
+            f"Segmented n-gram shard {source} cannot be converted individually; "
+            "segmented sources are preserved unchanged"
+        )
     if output == source:
         raise FileExistsError("Output path must differ from source")
     if not replace_existing and output.exists():
@@ -728,10 +743,32 @@ def _nearest_existing_dir(path: Path) -> Path:
     return cur
 
 
+def _is_within_dir(candidate: Path, root: Path) -> bool:
+    cand_res = candidate.expanduser().resolve()
+    root_res = root.expanduser().resolve()
+    return cand_res == root_res or root_res in cand_res.parents
+
+
+def _validate_min_free_gib(min_free_gib: float) -> float:
+    try:
+        value = float(min_free_gib)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"min_free_gib must be a finite number >= {DEFAULT_MIN_FREE_GIB}, "
+            f"got {min_free_gib!r}"
+        ) from exc
+    if not math.isfinite(value) or value < float(DEFAULT_MIN_FREE_GIB):
+        raise ValueError(
+            f"min_free_gib must be >= {DEFAULT_MIN_FREE_GIB} GiB, got {min_free_gib!r}"
+        )
+    return value
+
+
 def optimize_ngram_for_model(
     model_dir: Path | str,
     *,
     output_dir: Path | str | None = None,
+    output_path: Path | str | None = None,
     dry_run: bool = False,
     min_free_gib: float = DEFAULT_MIN_FREE_GIB,
     chunk_rows: int = 262144,
@@ -740,23 +777,35 @@ def optimize_ngram_for_model(
 ) -> dict[str, Any]:
     """Convert a model's planar n-gram table into a verified external interleaved cache.
 
-    Guarantees:
-    - Original model directory and weights are never modified.
-    - Segmented/sharded n-gram sources are preserved untouched.
-    - Derived cache is placed outside ``model_dir`` (default ``~/.mtplx/ngram-cache``
-      or ``MTPLX_NGRAM_CACHE_DIR``).
-    - Enforces destination free-space floor (``>= min_free_gib`` GiB both before
-      and after staging), exclusive lock guard against concurrent conversions,
-      atomic rename, abandoned-stage cleanup, and manifest/identity verification.
+    Handles BOTH model pack directories and direct planar n-gram file inputs
+    through one shared preflight:
+    - Hard-enforces destination free-space floor (``>= 60 GiB`` both before and
+      after staging); rejects ``min_free_gib < 60``.
+    - Honors ``dry_run=True`` before creating any files, directories, or locks.
+    - Original model directory and weights are never modified; destination paths
+      inside the model pack directory are always rejected.
+    - Segmented/sharded packs are preserved untouched; direct shard filenames
+      are rejected.
+    - Atomic rename, abandoned-stage cleanup, exclusive lock guard, and
+      dedicated ``ngram-cache-manifest.json`` bookkeeping (never touching any
+      unrelated ``manifest.json``).
     """
-    if float(min_free_gib) < 0:
-        raise ValueError(f"min_free_gib must be non-negative, got {min_free_gib!r}")
-    found = find_model_ngram_source(model_dir)
+    min_free_gib_f = _validate_min_free_gib(min_free_gib)
+    if output_dir is not None and output_path is not None:
+        raise ValueError("Specify at most one of output_dir or output_path")
+
+    target_input = Path(model_dir).expanduser()
+    found = find_model_ngram_source(target_input)
     if found["kind"] == "missing":
         raise FileNotFoundError(
-            f"No ngram-table.safetensors found in {Path(model_dir).expanduser()}"
+            f"No ngram-table.safetensors found in {target_input}"
         )
     if found["kind"] == "segmented":
+        if target_input.is_file():
+            raise ValueError(
+                f"Segmented n-gram shard {target_input.resolve()} cannot be converted "
+                "individually; segmented sources are preserved unchanged"
+            )
         return {
             "status": "skipped_segmented",
             "optimized": False,
@@ -767,17 +816,33 @@ def optimize_ngram_for_model(
             "sources": [str(p) for p in found["paths"]],
             "output": None,
             "estimated_output_bytes": 0,
-            "min_free_gib": float(min_free_gib),
+            "min_free_gib": min_free_gib_f,
         }
 
     source: Path = found["path"].resolve()
     pack_dir: Path = found["model_dir"].resolve()
-    cache_dir = default_cache_dir(output_dir)
-    if cache_dir == pack_dir or pack_dir in cache_dir.parents:
-        raise ValueError(
-            f"Interleaved n-gram cache must be placed outside model_dir ({pack_dir}), "
-            f"got {cache_dir}"
-        )
+    if output_path is not None:
+        explicit_out = Path(output_path).expanduser().resolve()
+        if explicit_out.exists() and explicit_out.is_dir():
+            raise ValueError(
+                f"output_path must be a file path, not a directory: {explicit_out}"
+            )
+        if _is_within_dir(explicit_out, pack_dir) or explicit_out == source:
+            raise ValueError(
+                f"Interleaved n-gram cache must be placed outside model_dir ({pack_dir}), "
+                f"got {explicit_out}"
+            )
+        cache_file = explicit_out
+        cache_dir = explicit_out.parent
+        src_ident = identity(source)
+    else:
+        cache_dir = default_cache_dir(output_dir)
+        if _is_within_dir(cache_dir, pack_dir):
+            raise ValueError(
+                f"Interleaved n-gram cache must be placed outside model_dir ({pack_dir}), "
+                f"got {cache_dir}"
+            )
+        cache_file, src_ident = cache_path_for_source(source, output_dir=cache_dir)
 
     h, start = header(source)
     parts = _parts(h)
@@ -789,14 +854,17 @@ def optimize_ngram_for_model(
     estimated_output_bytes = payload_bytes + _HEADER_OVERHEAD_RESERVE_BYTES
     entries = {name: (info, start) for name, info in parts}
 
-    cache_file, src_ident = cache_path_for_source(source, output_dir=cache_dir)
-
     replacing_stale = False
     stale_reason: str | None = None
     if cache_file.exists():
         try:
             _validate_interleaved_cache(cache_file, source, entries)
         except (OSError, ValueError) as exc:
+            if output_path is not None:
+                raise FileExistsError(
+                    f"Output path already exists and is not a valid interleaved cache "
+                    f"for {source}: {cache_file} ({exc})"
+                ) from exc
             replacing_stale = True
             stale_reason = str(exc)
         else:
@@ -816,12 +884,12 @@ def optimize_ngram_for_model(
                 "estimated_output_bytes": int(cache_file.stat().st_size),
                 "all_rows_bit_exact": True,
                 "source_identity": src_ident,
-                "min_free_gib": float(min_free_gib),
+                "min_free_gib": min_free_gib_f,
             }
 
     probe_dir = _nearest_existing_dir(cache_dir)
     free_bytes = int(shutil.disk_usage(probe_dir).free)
-    floor_bytes = int(float(min_free_gib) * _GIB)
+    floor_bytes = int(min_free_gib_f * _GIB)
     free_after_bytes = free_bytes - estimated_output_bytes
     writable = bool(os.access(probe_dir, os.W_OK))
     sufficient_disk_space = (free_bytes >= floor_bytes) and (free_after_bytes >= floor_bytes)
@@ -842,7 +910,7 @@ def optimize_ngram_for_model(
             "free_bytes": free_bytes,
             "free_after_bytes": free_after_bytes,
             "min_free_bytes": floor_bytes,
-            "min_free_gib": float(min_free_gib),
+            "min_free_gib": min_free_gib_f,
             "sufficient_disk_space": sufficient_disk_space,
             "writable": writable,
             "replacing_stale": replacing_stale,
@@ -858,7 +926,7 @@ def optimize_ngram_for_model(
         raise NgramDiskSpaceError(
             f"Insufficient free disk space on {probe_dir}: "
             f"free={free_bytes / _GIB:.2f} GiB, need={estimated_output_bytes / _GIB:.2f} GiB "
-            f"+ floor={float(min_free_gib):.1f} GiB "
+            f"+ floor={min_free_gib_f:.1f} GiB "
             f"(free_after={free_after_bytes / _GIB:.2f} GiB)"
         )
 
@@ -877,7 +945,12 @@ def optimize_ngram_for_model(
         if cache_file.exists():
             try:
                 _validate_interleaved_cache(cache_file, source, entries)
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
+                if output_path is not None:
+                    raise FileExistsError(
+                        f"Output path already exists and is not a valid interleaved cache "
+                        f"for {source}: {cache_file} ({exc})"
+                    ) from exc
                 replacing_stale = True
             else:
                 _update_manifest(cache_dir, source, cache_file, src_ident)
@@ -895,7 +968,7 @@ def optimize_ngram_for_model(
                     "estimated_output_bytes": int(cache_file.stat().st_size),
                     "all_rows_bit_exact": True,
                     "source_identity": src_ident,
-                    "min_free_gib": float(min_free_gib),
+                    "min_free_gib": min_free_gib_f,
                 }
 
         live_free = int(shutil.disk_usage(cache_dir).free)
@@ -903,14 +976,14 @@ def optimize_ngram_for_model(
             raise NgramDiskSpaceError(
                 f"Insufficient free disk space on {cache_dir}: "
                 f"free={live_free / _GIB:.2f} GiB, need={estimated_output_bytes / _GIB:.2f} GiB "
-                f"+ floor={float(min_free_gib):.1f} GiB"
+                f"+ floor={min_free_gib_f:.1f} GiB"
             )
 
         receipt = convert(
             source,
             cache_file,
             chunk_rows=chunk_rows,
-            replace_existing=True,
+            replace_existing=(output_path is None),
             should_cancel=should_cancel,
             progress_cb=progress_cb,
         )
@@ -932,7 +1005,7 @@ def optimize_ngram_for_model(
             "all_rows_bit_exact": bool(receipt["all_rows_bit_exact"]),
             "replacing_stale": replacing_stale,
             "free_bytes_before": live_free,
-            "min_free_gib": float(min_free_gib),
+            "min_free_gib": min_free_gib_f,
             "source_identity": receipt["source"],
         }
     finally:
@@ -946,29 +1019,33 @@ def optimize_ngram_for_model(
             pass
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--min-free-gib", type=float, default=DEFAULT_MIN_FREE_GIB)
-    args = parser.parse_args()
-    if args.source.is_dir():
-        print(
-            json.dumps(
-                optimize_ngram_for_model(
-                    args.source,
-                    output_dir=args.out,
-                    dry_run=args.dry_run,
-                    min_free_gib=args.min_free_gib,
-                ),
-                indent=2,
-            )
-        )
-    else:
-        if args.out is None:
-            parser.error("--out is required when source is a file")
-        print(json.dumps(convert(args.source, args.out), indent=2))
+    args = parser.parse_args(argv)
+    out_dir: Path | None = None
+    out_file: Path | None = None
+    if args.out is not None:
+        out_candidate = args.out.expanduser()
+        if out_candidate.is_dir() or (
+            args.source.expanduser().is_dir()
+            and out_candidate.suffix.lower() != ".safetensors"
+        ):
+            out_dir = out_candidate
+        else:
+            out_file = out_candidate
+    result = optimize_ngram_for_model(
+        args.source,
+        output_dir=out_dir,
+        output_path=out_file,
+        dry_run=args.dry_run,
+        min_free_gib=args.min_free_gib,
+    )
+    print(json.dumps(result, indent=2))
+    return result
 
 
 if __name__ == "__main__":

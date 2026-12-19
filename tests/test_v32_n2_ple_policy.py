@@ -103,7 +103,13 @@ def _clean_ple_policy_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     qfv.reset_fixed_m4_ple_replay_telemetry()
     monkeypatch.delenv(prg.PIN_META_ENV, raising=False)
     monkeypatch.delenv(ngram_row_layout.NGRAM_ROW_FILE_ENV, raising=False)
+    monkeypatch.delenv("MTPLX_MEMORY_LIMIT_BYTES", raising=False)
     monkeypatch.setenv(ngram_row_layout.NGRAM_CACHE_DIR_ENV, str(tmp_path / "isolated-cache"))
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: shutil._ntuple_diskusage(500 * GIB, 100 * GIB, 400 * GIB),
+    )
     yield
     prg.clear_active_ple_pin_decision()
     ngram_row_layout.reset_interleaved_bypass_warnings()
@@ -227,7 +233,10 @@ def test_qwen35b_control_stays_pinned_and_prewarm_untouched(tmp_path: Path, limi
     assert dec.reason == "default_pin_on"
     assert dec.meta_bytes == expected_meta
     assert dec.pinned_bytes == expected_meta
+    assert dec.layout == "planar"
+    assert dec.layout_source == "none"
     assert dec.prewarm_tightened is False
+    assert dec.prewarm_cap_bytes is None
     assert dec.prewarm_cap_bytes == prg.PLE_PREWARM_CAP_UNBOUNDED
 
 
@@ -245,7 +254,9 @@ def test_flash_next_on_192gb_mac_stays_pinned_even_when_scoped_unpin_enabled(tmp
     # Scoped auto-unpin only targets <= 128 GiB Macs; 192 GiB keeps pin ON and prewarm untouched (39.1% < 55%).
     assert dec.pin_metadata is True
     assert dec.reason == "default_pin_on"
+    assert dec.layout_source == "none"
     assert dec.prewarm_tightened is False
+    assert dec.prewarm_cap_bytes is None
     assert dec.prewarm_cap_bytes == prg.PLE_PREWARM_CAP_UNBOUNDED
 
 
@@ -357,6 +368,7 @@ def test_prewarm_threshold_boundary_and_run_prewarm_enforcement(
         ngram_path=q_path,
     )
     assert below.prewarm_tightened is False
+    assert below.prewarm_cap_bytes is None
     assert below.prewarm_cap_bytes == prg.PLE_PREWARM_CAP_UNBOUNDED
 
     at_boundary = prg.resolve_ple_pin_policy(
@@ -365,6 +377,7 @@ def test_prewarm_threshold_boundary_and_run_prewarm_enforcement(
         ngram_path=q_path,
     )
     assert at_boundary.prewarm_tightened is True
+    assert at_boundary.prewarm_cap_bytes is not None
     assert at_boundary.prewarm_cap_bytes >= 0
 
     # Verify resolve_budget & run_prewarm honor tightened policy cap and 16 GiB margin in auto mode,
@@ -459,11 +472,12 @@ def test_optimize_ngram_for_model_dry_run_convert_reuse_and_auto_discovery(tmp_p
 
     # Dry-run creates zero files or directories and reports exact plan.
     plan = ngram_row_layout.optimize_ngram_for_model(
-        model_dir, output_dir=cache_dir, dry_run=True, min_free_gib=0
+        model_dir, output_dir=cache_dir, dry_run=True
     )
     assert plan["status"] == "dry_run"
     assert plan["dry_run"] is True
     assert plan["sufficient_disk_space"] is True
+    assert plan["min_free_gib"] == ngram_row_layout.DEFAULT_MIN_FREE_GIB
     assert not cache_dir.exists()
 
     # Real conversion with progress callback.
@@ -472,7 +486,6 @@ def test_optimize_ngram_for_model_dry_run_convert_reuse_and_auto_discovery(tmp_p
         model_dir,
         output_dir=cache_dir,
         dry_run=False,
-        min_free_gib=0,
         chunk_rows=32,
         progress_cb=lambda done, total: progress_calls.append((done, total)),
     )
@@ -485,6 +498,7 @@ def test_optimize_ngram_for_model_dry_run_convert_reuse_and_auto_discovery(tmp_p
     assert out_path.is_file()
     assert out_path.parent == cache_dir.resolve()
     assert src.read_bytes() == src_bytes_before  # Original pack untouched!
+    assert ngram_row_layout.MANIFEST_FILENAME == "ngram-cache-manifest.json"
     assert (cache_dir / ngram_row_layout.MANIFEST_FILENAME).is_file()
     # Zero leftover partial files.
     assert not list(cache_dir.glob("*.partial-*"))
@@ -499,7 +513,7 @@ def test_optimize_ngram_for_model_dry_run_convert_reuse_and_auto_discovery(tmp_p
 
     # Re-running is idempotent and reuses the validated cache.
     reused = ngram_row_layout.optimize_ngram_for_model(
-        model_dir, output_dir=cache_dir, min_free_gib=0
+        model_dir, output_dir=cache_dir
     )
     assert reused["status"] == "already_optimized"
     assert reused["reused"] is True
@@ -513,6 +527,7 @@ def test_optimize_ngram_for_model_dry_run_convert_reuse_and_auto_discovery(tmp_p
         cache_dir=cache_dir,
     )
     assert dec.layout == "interleaved"
+    assert dec.layout_source == "auto"
     assert dec.interleaved_path == out_path.resolve()
 
 
@@ -524,7 +539,7 @@ def test_stale_and_truncated_interleaved_cache_visibly_warn_and_bypass(
     src, _ = _write_real_small_ngram_pack(model_dir, rows=48)
 
     receipt = ngram_row_layout.optimize_ngram_for_model(
-        model_dir, output_dir=cache_dir, min_free_gib=0
+        model_dir, output_dir=cache_dir
     )
     cache_file = Path(receipt["output"])
 
@@ -540,6 +555,7 @@ def test_stale_and_truncated_interleaved_cache_visibly_warn_and_bypass(
     )
     err_trunc = capsys.readouterr().err
     assert dec_trunc.layout == "planar"
+    assert dec_trunc.layout_source == "none"
     assert dec_trunc.interleaved_path is None
     assert "WARNING: bypassing invalid interleaved n-gram cache" in err_trunc
     assert "truncated" in err_trunc or "incomplete" in err_trunc
@@ -558,13 +574,14 @@ def test_stale_and_truncated_interleaved_cache_visibly_warn_and_bypass(
     )
     err_stale = capsys.readouterr().err
     assert dec_stale.layout == "planar"
+    assert dec_stale.layout_source == "none"
     assert dec_stale.interleaved_path is None
     assert "WARNING: bypassing invalid interleaved n-gram cache" in err_stale
     assert "stale" in err_stale
 
     # Re-running optimize_ngram_for_model atomically replaces the stale artifact.
     rebuilt = ngram_row_layout.optimize_ngram_for_model(
-        model_dir, output_dir=cache_dir, min_free_gib=0
+        model_dir, output_dir=cache_dir
     )
     assert rebuilt["status"] == "optimized"
     assert rebuilt["replacing_stale"] is True
@@ -575,6 +592,7 @@ def test_stale_and_truncated_interleaved_cache_visibly_warn_and_bypass(
         cache_dir=cache_dir,
     )
     assert dec_fresh.layout == "interleaved"
+    assert dec_fresh.layout_source == "auto"
     assert dec_fresh.interleaved_path == Path(rebuilt["output"]).resolve()
 
 
@@ -608,7 +626,7 @@ def test_explicit_bad_interleaved_paths_fail_loudly(
 
     # 3. Stale explicit file raises ValueError.
     receipt = ngram_row_layout.optimize_ngram_for_model(
-        model_dir, output_dir=cache_dir, min_free_gib=0
+        model_dir, output_dir=cache_dir
     )
     good_cache = Path(receipt["output"])
     # pin_metadata_enabled() (ngram_path=None) must still succeed while MTPLX_NGRAM_ROW_FILE is set.
@@ -875,3 +893,504 @@ def test_fixed_m4_and_fast_decode_ple_replay_telemetry_stage_g3_arms(
     assert after_reset["replay_calls"] == 0
     assert after_reset["ssd_reads"] == 0
     assert after_reset["cold_misses"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 5. Round-1 review fixes: load-scoped post_load, fresh reload, provenance,
+#    direct run_prewarm cap + 16 GiB reserve, unified preflight & manifest safety
+# ---------------------------------------------------------------------------
+
+
+def test_post_weight_load_receives_load_scoped_decision_and_keeps_legacy_hooks_compatible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import sys
+
+    model_dir = tmp_path / "qwen4-pack"
+    cache_dir = tmp_path / "ext-cache"
+    _write_real_small_ngram_pack(model_dir, rows=40)
+    monkeypatch.setenv(ngram_row_layout.NGRAM_CACHE_DIR_ENV, str(cache_dir))
+    built = ngram_row_layout.optimize_ngram_for_model(model_dir, output_dir=cache_dir)
+    built_path = Path(built["output"]).resolve()
+
+    seen_modern: list[tuple[Path, object]] = []
+    seen_legacy: list[Path] = []
+
+    class _ModernModel:
+        def post_weight_load(self, path, *, ple_pin_decision=None):
+            seen_modern.append((Path(path), ple_pin_decision))
+
+    class _LegacyModel:
+        def post_weight_load(self, path):
+            seen_legacy.append(Path(path))
+
+    # Exercise the real _load_base_model path with load_model stubbed (no MLX GPU load).
+    fake_mlx_lm_utils = types.ModuleType("mlx_lm.utils")
+    current_model: list[object] = [_ModernModel()]
+    fake_mlx_lm_utils.load_model = lambda p, **_kw: (current_model[0], {})
+    fake_mlx_lm = types.ModuleType("mlx_lm")
+    fake_mlx_lm.utils = fake_mlx_lm_utils
+    monkeypatch.setitem(sys.modules, "mlx_lm", fake_mlx_lm)
+    monkeypatch.setitem(sys.modules, "mlx_lm.utils", fake_mlx_lm_utils)
+    monkeypatch.setattr(rt_mod, "_model_classes_for_config", lambda _cfg: (object, object))
+    monkeypatch.setattr(rt_mod, "_load_tokenizer_resilient", lambda _p, _c: object())
+    monkeypatch.setattr(rt_mod, "_detect_total_system_memory_bytes", lambda: 128 * GIB)
+
+    # 1. REAL production runtime.load(...) end-to-end handoff -> _load_base_model -> post_weight_load!
+    (model_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_exp"}), encoding="utf-8"
+    )
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+
+    class _StopAfterPostLoad(RuntimeError):
+        pass
+
+    class _SentinelModernModel:
+        def post_weight_load(self, path, *, ple_pin_decision=None):
+            seen_modern.append((Path(path), ple_pin_decision))
+            raise _StopAfterPostLoad("captured load-scoped decision")
+
+    current_model[0] = _SentinelModernModel()
+    with pytest.raises(_StopAfterPostLoad):
+        rt_mod.load(model_dir, mtp=False)
+    assert rt_mod._LOAD_SCOPED_PLE_PIN_DECISION.get() is None  # cleaned up even on exception!
+    assert len(seen_modern) == 1
+    assert seen_modern[0][0] == model_dir
+    auto_seen = seen_modern[0][1]
+    assert isinstance(auto_seen, prg.PlePinDecision)
+    assert auto_seen.layout == "interleaved"
+    assert auto_seen.layout_source == "auto"
+    assert auto_seen.interleaved_path == built_path
+
+    # 1b. Caller-supplied ple_pin_decision handed into runtime.load(..., ple_pin_decision=...)
+    #     reaches post_weight_load verbatim!
+    custom_dec = prg.PlePinDecision(
+        pin_metadata=False,
+        reason="caller_budgeted",
+        source_identity=auto_seen.source_identity,
+        meta_bytes=auto_seen.meta_bytes,
+        layout="planar",
+        interleaved_path=None,
+        prewarm_cap_bytes=0,
+        layout_source="none",
+    )
+    seen_modern.clear()
+    with pytest.raises(_StopAfterPostLoad):
+        rt_mod.load(model_dir, mtp=False, ple_pin_decision=custom_dec)
+    assert rt_mod._LOAD_SCOPED_PLE_PIN_DECISION.get() is None
+    assert seen_modern == [(model_dir, custom_dec)]
+
+    # 2. Direct _load_base_model(path, config) without a load scope does NOT pass stale global state.
+    current_model[0] = _ModernModel()
+    seen_modern.clear()
+    rt_mod._load_base_model(model_dir, {"model_type": "qwen4_exp"})
+    assert seen_modern == [(model_dir, None)]
+
+    # 3. Direct keyword handoff to _load_base_model passes exact decision.
+    seen_modern.clear()
+    rt_mod._load_base_model(model_dir, {"model_type": "qwen4_exp"}, ple_pin_decision=auto_seen)
+    assert seen_modern == [(model_dir, auto_seen)]
+
+    # 4. Legacy post_weight_load(path) without ple_pin_decision stays 100% compatible through runtime.load().
+    class _SentinelLegacyModel:
+        def post_weight_load(self, path):
+            seen_legacy.append(Path(path))
+            raise _StopAfterPostLoad("captured legacy call")
+
+    current_model[0] = _SentinelLegacyModel()
+    with pytest.raises(_StopAfterPostLoad):
+        rt_mod.load(model_dir, mtp=False)
+    assert rt_mod._LOAD_SCOPED_PLE_PIN_DECISION.get() is None
+    assert seen_legacy == [model_dir]
+
+
+def test_runtime_preload_fresh_reload_picks_up_env_row_path_limit_and_cache_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    model_dir = tmp_path / "reload-pack"
+    cache_dir = tmp_path / "reload-cache"
+    src, _ = _write_real_small_ngram_pack(model_dir, rows=48)
+    monkeypatch.setenv(ngram_row_layout.NGRAM_CACHE_DIR_ENV, str(cache_dir))
+
+    # Build auto cache + two distinct explicit caches for the same source.
+    auto_receipt = ngram_row_layout.optimize_ngram_for_model(model_dir, output_dir=cache_dir)
+    auto_cache = Path(auto_receipt["output"]).resolve()
+    explicit_a = (tmp_path / "explicit-a" / "rows-a.safetensors").resolve()
+    explicit_b = (tmp_path / "explicit-b" / "rows-b.safetensors").resolve()
+    ngram_row_layout.optimize_ngram_for_model(src, output_path=explicit_a)
+    ngram_row_layout.optimize_ngram_for_model(src, output_path=explicit_b)
+
+    # 1. Valid auto cache -> interleaved/auto; truncate by 1 byte -> reload picks up planar/none!
+    d1 = rt_mod._apply_preload_ple_pin_policy(model_dir, total_memory_bytes=128 * GIB)
+    assert d1.layout == "interleaved"
+    assert d1.layout_source == "auto"
+    assert d1.interleaved_path == auto_cache
+
+    orig_bytes = auto_cache.read_bytes()
+    auto_cache.write_bytes(orig_bytes[:-1])
+    d2 = rt_mod._apply_preload_ple_pin_policy(model_dir, total_memory_bytes=128 * GIB)
+    assert d2.layout == "planar"
+    assert d2.layout_source == "none"
+    assert d2.interleaved_path is None
+    assert prg.active_ple_pin_decision() == d2
+
+    # 2. Explicit MTPLX_NGRAM_ROW_FILE change from A -> B updates active decision!
+    monkeypatch.setenv(ngram_row_layout.NGRAM_ROW_FILE_ENV, str(explicit_a))
+    d3 = rt_mod._apply_preload_ple_pin_policy(model_dir, total_memory_bytes=128 * GIB)
+    assert d3.layout == "interleaved"
+    assert d3.layout_source == "explicit"
+    assert d3.interleaved_path == explicit_a
+
+    monkeypatch.setenv(ngram_row_layout.NGRAM_ROW_FILE_ENV, str(explicit_b))
+    d4 = rt_mod._apply_preload_ple_pin_policy(model_dir, total_memory_bytes=128 * GIB)
+    assert d4.layout == "interleaved"
+    assert d4.layout_source == "explicit"
+    assert d4.interleaved_path == explicit_b
+
+    # 3. Removing MTPLX_PLE_PIN_META=0 restores default pin_metadata=True on reload!
+    monkeypatch.delenv(ngram_row_layout.NGRAM_ROW_FILE_ENV, raising=False)
+    monkeypatch.setenv(prg.PIN_META_ENV, "0")
+    d5 = rt_mod._apply_preload_ple_pin_policy(model_dir, total_memory_bytes=128 * GIB)
+    assert d5.pin_metadata is False
+    assert d5.reason == "explicit_env_off"
+
+    monkeypatch.delenv(prg.PIN_META_ENV, raising=False)
+    d6 = rt_mod._apply_preload_ple_pin_policy(model_dir, total_memory_bytes=128 * GIB)
+    assert d6.pin_metadata is True
+    assert d6.reason == "default_pin_on"
+
+    # 4. Changed memory_limit_bytes updates prewarm_cap_bytes on reload!
+    fn_dir = tmp_path / "fn-reload"
+    fn_dir.mkdir()
+    _write_header_only_ngram_safetensors(
+        fn_dir / "ngram-table.safetensors",
+        num_rows=FLASH_NEXT_ROWS,
+    )
+    monkeypatch.setattr(rt_mod, "_model_weights_bytes_on_disk", lambda _p: FLASH_BARE_WEIGHTS)
+    d_lim112 = rt_mod._apply_preload_ple_pin_policy(
+        fn_dir,
+        total_memory_bytes=128 * GIB,
+        memory_limit_bytes=112 * GIB,
+        allow_scoped_auto_unpin=True,
+    )
+    assert d_lim112.prewarm_cap_bytes == 0
+
+    d_lim90 = rt_mod._apply_preload_ple_pin_policy(
+        fn_dir,
+        total_memory_bytes=128 * GIB,
+        memory_limit_bytes=90 * GIB,
+        allow_scoped_auto_unpin=True,
+    )
+    assert d_lim90.prewarm_cap_bytes == d_lim90.meta_bytes
+    assert d_lim90.prewarm_cap_bytes > 0
+
+    # 5. Failed explicit reload clears prior active decision instead of leaking stale state.
+    monkeypatch.setenv(ngram_row_layout.NGRAM_ROW_FILE_ENV, str(tmp_path / "missing.safetensors"))
+    with pytest.raises(FileNotFoundError):
+        rt_mod._apply_preload_ple_pin_policy(model_dir, total_memory_bytes=128 * GIB)
+    assert prg.active_ple_pin_decision() is None
+
+
+def test_layout_source_distinguishes_auto_vs_explicit_and_cap_none_vs_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    model_dir = tmp_path / "prov-pack"
+    cache_dir = tmp_path / "prov-cache"
+    src, _ = _write_real_small_ngram_pack(model_dir, rows=48)
+
+    # Planar (no cache) -> layout_source="none".
+    planar_dec = prg.resolve_ple_pin_policy(
+        total_ram_bytes=128 * GIB,
+        model_weights_bytes=10 * GIB,
+        ngram_path=src,
+        cache_dir=cache_dir,
+    )
+    assert planar_dec.layout == "planar"
+    assert planar_dec.layout_source == "none"
+    assert planar_dec.prewarm_cap_bytes is None
+    assert planar_dec.prewarm_tightened is False
+
+    # Build cache -> auto-discovery marks layout_source="auto".
+    built = ngram_row_layout.optimize_ngram_for_model(model_dir, output_dir=cache_dir)
+    cache_file = Path(built["output"]).resolve()
+
+    auto_dec = prg.resolve_ple_pin_policy(
+        total_ram_bytes=128 * GIB,
+        model_weights_bytes=10 * GIB,
+        ngram_path=src,
+        cache_dir=cache_dir,
+    )
+    assert auto_dec.layout == "interleaved"
+    assert auto_dec.layout_source == "auto"
+    assert auto_dec.interleaved_path == cache_file
+
+    # Same file via MTPLX_NGRAM_ROW_FILE or row_file_env -> layout_source="explicit".
+    explicit_arg_dec = prg.resolve_ple_pin_policy(
+        total_ram_bytes=128 * GIB,
+        model_weights_bytes=10 * GIB,
+        ngram_path=src,
+        cache_dir=cache_dir,
+        row_file_env=cache_file,
+    )
+    assert explicit_arg_dec.layout == "interleaved"
+    assert explicit_arg_dec.layout_source == "explicit"
+    assert explicit_arg_dec.interleaved_path == cache_file
+    assert auto_dec != explicit_arg_dec
+    assert auto_dec.to_dict()["layout_source"] == "auto"
+    assert explicit_arg_dec.to_dict()["layout_source"] == "explicit"
+
+    monkeypatch.setenv(ngram_row_layout.NGRAM_ROW_FILE_ENV, str(cache_file))
+    explicit_env_dec = prg.resolve_ple_pin_policy(
+        total_ram_bytes=128 * GIB,
+        model_weights_bytes=10 * GIB,
+        ngram_path=src,
+        cache_dir=cache_dir,
+    )
+    assert explicit_env_dec.layout_source == "explicit"
+
+    # PlePinDecision cleanly distinguishes None (unbounded) vs 0 (zero cap), and normalizes -1 -> None.
+    dec_unbounded = prg.PlePinDecision(
+        pin_metadata=True,
+        reason="default_pin_on",
+        source_identity={},
+        meta_bytes=1024,
+        layout="planar",
+        interleaved_path=None,
+        prewarm_cap_bytes=None,
+    )
+    dec_zero = prg.PlePinDecision(
+        pin_metadata=True,
+        reason="default_pin_on",
+        source_identity={},
+        meta_bytes=1024,
+        layout="planar",
+        interleaved_path=None,
+        prewarm_cap_bytes=0,
+    )
+    dec_legacy_neg = prg.PlePinDecision(
+        pin_metadata=True,
+        reason="default_pin_on",
+        source_identity={},
+        meta_bytes=1024,
+        layout="planar",
+        interleaved_path=None,
+        prewarm_cap_bytes=-1,
+    )
+    assert dec_unbounded.prewarm_cap_bytes is None
+    assert dec_unbounded.prewarm_tightened is False
+    assert dec_unbounded.to_dict()["prewarm_cap_bytes"] is None
+    assert dec_zero.prewarm_cap_bytes == 0
+    assert dec_zero.prewarm_tightened is True
+    assert dec_zero.to_dict()["prewarm_cap_bytes"] == 0
+    assert dec_legacy_neg.prewarm_cap_bytes is None
+    assert dec_legacy_neg.prewarm_tightened is False
+    assert dec_unbounded != dec_zero
+
+
+def test_run_prewarm_direct_cap_enforces_16gib_reserve_and_distinguishes_none_vs_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    tbl_file = tmp_path / "table.bin"
+    tbl_file.write_bytes(b"z" * (64 * 1024))
+    monkeypatch.setenv(prg.PREWARM_ENV, "auto")
+    prg.clear_active_ple_pin_decision()
+
+    # Constrained case from R1 review: 20 GiB free, 8 GiB reserved.
+    # Default margin (6 GiB) leaves 6 GiB headroom, while tightened margin (16 GiB) leaves -4 GiB -> 0!
+    monkeypatch.setattr(prg, "free_memory_bytes", lambda: (20 * GIB, "mock"))
+    prg.set_prewarm_reservation(8 * GIB, "mock")
+
+    # 1. prewarm_cap_bytes=None (unbounded) -> uses 6 GiB reserve, warms entire 64 KiB table.
+    rec_unbounded = prg.run_prewarm(table_path=tbl_file, prewarm_cap_bytes=None)
+    assert rec_unbounded["prewarm_tightened"] is False
+    assert rec_unbounded["margin_bytes"] == prg.AUTO_MARGIN_BYTES
+    assert rec_unbounded["cap_bytes"] is None
+    assert rec_unbounded["budget_bytes"] == 64 * 1024
+    assert rec_unbounded["warmed_bytes"] == 64 * 1024
+
+    # 2. prewarm_cap_bytes=5 GiB -> enforces 16 GiB reserve FIRST, giving 0 budget (NOT 5 GiB or 64 KiB)!
+    rec_reserve_bound = prg.run_prewarm(table_path=tbl_file, prewarm_cap_bytes=5 * GIB)
+    assert rec_reserve_bound["prewarm_tightened"] is True
+    assert rec_reserve_bound["margin_bytes"] == prg.PLE_PREWARM_TIGHTENED_MARGIN_BYTES
+    assert rec_reserve_bound["cap_bytes"] == 5 * GIB
+    assert rec_reserve_bound["headroom_bytes"] == (20 - 8 - 16) * GIB
+    assert rec_reserve_bound["budget_bytes"] == 0
+    assert rec_reserve_bound["warmed_bytes"] == 0
+
+    # 3. With ample headroom (40 GiB free, 8 GiB reserved -> 16 GiB headroom after 16 GiB reserve):
+    monkeypatch.setattr(prg, "free_memory_bytes", lambda: (40 * GIB, "mock"))
+
+    # 3a. prewarm_cap_bytes=0 -> zero cap strictly enforced (distinct from None!).
+    rec_zero = prg.run_prewarm(table_path=tbl_file, prewarm_cap_bytes=0)
+    assert rec_zero["prewarm_tightened"] is True
+    assert rec_zero["margin_bytes"] == prg.PLE_PREWARM_TIGHTENED_MARGIN_BYTES
+    assert rec_zero["cap_bytes"] == 0
+    assert rec_zero["budget_bytes"] == 0
+    assert rec_zero["warmed_bytes"] == 0
+
+    # 3b. prewarm_cap_bytes=16 KiB -> caps auto prewarm at 16 KiB while keeping 16 GiB margin.
+    rec_capped = prg.run_prewarm(table_path=tbl_file, prewarm_cap_bytes=16 * 1024)
+    assert rec_capped["prewarm_tightened"] is True
+    assert rec_capped["margin_bytes"] == prg.PLE_PREWARM_TIGHTENED_MARGIN_BYTES
+    assert rec_capped["cap_bytes"] == 16 * 1024
+    assert rec_capped["budget_bytes"] == 16 * 1024
+    assert rec_capped["warmed_bytes"] == 16 * 1024
+
+    # 4. Explicit MTPLX_NGRAM_PREWARM=all still honors explicit user request even with cap=0.
+    monkeypatch.setenv(prg.PREWARM_ENV, "all")
+    rec_explicit_all = prg.run_prewarm(table_path=tbl_file, prewarm_cap_bytes=0)
+    assert rec_explicit_all["budget_bytes"] == 64 * 1024
+    assert rec_explicit_all["warmed_bytes"] == 64 * 1024
+
+
+def test_unified_file_and_dir_preflight_dry_run_floor_shards_and_in_pack_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    model_dir = tmp_path / "pack-unified"
+    ext_dir = tmp_path / "ext-unified"
+    src, _ = _write_real_small_ngram_pack(model_dir, rows=48)
+    ext_file = ext_dir / "custom-rows.safetensors"
+
+    # Spy on convert() to prove preflight/dry-run/rejection NEVER reach the writer.
+    convert_calls: list[tuple[Path, Path]] = []
+    real_convert = ngram_row_layout.convert
+
+    def _guard_convert(source: Path, output: Path, **kwargs):
+        convert_calls.append((Path(source), Path(output)))
+        return real_convert(source, output, **kwargs)
+
+    monkeypatch.setattr(ngram_row_layout, "convert", _guard_convert)
+
+    # 1. File-mode --dry-run through main() NEVER calls convert() and writes nothing.
+    dry_res = ngram_row_layout.main([str(src), "--out", str(ext_file), "--dry-run"])
+    assert dry_res["status"] == "dry_run"
+    assert dry_res["dry_run"] is True
+    assert Path(dry_res["output"]) == ext_file.resolve()
+    assert convert_calls == []
+    assert not ext_dir.exists()
+    capsys.readouterr()
+
+    # 2. Low disk (50 GiB free) blocks file-mode --dry-run too, without calling convert().
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: shutil._ntuple_diskusage(100 * GIB, 50 * GIB, 50 * GIB),
+    )
+    blocked = ngram_row_layout.main([str(src), "--out", str(ext_file), "--dry-run"])
+    assert blocked["status"] == "dry_run_blocked"
+    assert blocked["sufficient_disk_space"] is False
+    assert convert_calls == []
+    capsys.readouterr()
+
+    # Restore 400 GiB free for rejection & build checks.
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: shutil._ntuple_diskusage(500 * GIB, 100 * GIB, 400 * GIB),
+    )
+
+    # 3. < 60 GiB floor is rejected consistently in both directory-mode and file-mode!
+    for bad_floor in (0, 10, 59.9, -1, float("nan")):
+        with pytest.raises(ValueError, match=">= 60 GiB|finite"):
+            ngram_row_layout.optimize_ngram_for_model(
+                model_dir, output_dir=ext_dir, dry_run=True, min_free_gib=bad_floor
+            )
+    with pytest.raises(ValueError, match=">= 60 GiB"):
+        ngram_row_layout.main(
+            [str(src), "--out", str(ext_file), "--dry-run", "--min-free-gib", "0"]
+        )
+    assert convert_calls == []
+
+    # 4. Direct shard filenames are rejected in file-mode, optimize_ngram_for_model, and convert()!
+    seg_dir = tmp_path / "seg-pack"
+    seg_dir.mkdir()
+    shard_0 = _write_header_only_ngram_safetensors(
+        seg_dir / "ngram-table-shard-0000-of-0002.safetensors", num_rows=32
+    )
+    layer_shard = _write_header_only_ngram_safetensors(
+        seg_dir / "ngram-table-layer-0-shard-0000-of-0002.safetensors", num_rows=32
+    )
+    multi_layer_dir = tmp_path / "multi-layer-pack"
+    multi_layer_dir.mkdir()
+    ml_0 = _write_header_only_ngram_safetensors(
+        multi_layer_dir / "ngram-table-layer-0.safetensors", num_rows=32
+    )
+    _write_header_only_ngram_safetensors(
+        multi_layer_dir / "ngram-table-layer-1.safetensors", num_rows=32
+    )
+    for bad_shard in (shard_0, layer_shard, ml_0):
+        with pytest.raises(ValueError, match="Segmented n-gram shard"):
+            ngram_row_layout.main(
+                [str(bad_shard), "--out", str(ext_file), "--dry-run"]
+            )
+        with pytest.raises(ValueError, match="Segmented n-gram shard"):
+            ngram_row_layout.optimize_ngram_for_model(
+                bad_shard, output_path=ext_file, dry_run=True
+            )
+    with pytest.raises(ValueError, match="Segmented n-gram shard"):
+        real_convert(shard_0, ext_file)
+    assert convert_calls == []
+
+    # 5. In-pack outputs are rejected consistently in BOTH file-mode and directory-mode!
+    for bad_out in (
+        model_dir / "rows.safetensors",
+        model_dir / "nested" / "rows.safetensors",
+        model_dir,
+    ):
+        with pytest.raises(ValueError, match="outside model_dir"):
+            ngram_row_layout.main([str(src), "--out", str(bad_out), "--dry-run"])
+    with pytest.raises(ValueError, match="outside model_dir"):
+        ngram_row_layout.main([str(model_dir), "--out", str(model_dir / "rows.safetensors"), "--dry-run"])
+    assert convert_calls == []
+
+    # 6. File-mode real build writes ext_file once, reuses idempotently, and refuses clobbering unrelated files.
+    built = ngram_row_layout.main([str(src), "--out", str(ext_file)])
+    assert built["status"] == "optimized"
+    assert Path(built["output"]) == ext_file.resolve()
+    assert len(convert_calls) == 1
+    capsys.readouterr()
+
+    reused = ngram_row_layout.main([str(src), "--out", str(ext_file)])
+    assert reused["status"] == "already_optimized"
+    assert reused["reused"] is True
+    assert len(convert_calls) == 1
+    capsys.readouterr()
+
+    unrelated = ext_dir / "unrelated.bin"
+    unrelated.write_bytes(b"keep-me-intact")
+    with pytest.raises(FileExistsError, match="already exists"):
+        ngram_row_layout.main([str(src), "--out", str(unrelated)])
+    assert unrelated.read_bytes() == b"keep-me-intact"
+
+
+def test_custom_output_dir_preserves_unrelated_manifest_json_on_build_and_reuse(
+    tmp_path: Path,
+):
+    model_dir = tmp_path / "pack-manifest"
+    custom_dir = tmp_path / "custom-out"
+    custom_dir.mkdir()
+    _write_real_small_ngram_pack(model_dir, rows=48)
+
+    unrelated_manifest = custom_dir / "manifest.json"
+    unrelated_payload = json.dumps(
+        {"repository": "example/dataset", "notes": "preserve me intact"},
+        indent=2,
+    )
+    unrelated_manifest.write_text(unrelated_payload, encoding="utf-8")
+
+    # Initial build writes dedicated ngram-cache-manifest.json and leaves manifest.json untouched.
+    first = ngram_row_layout.optimize_ngram_for_model(model_dir, output_dir=custom_dir)
+    assert first["status"] == "optimized"
+    assert (custom_dir / "ngram-cache-manifest.json").is_file()
+    assert unrelated_manifest.read_text(encoding="utf-8") == unrelated_payload
+
+    # Cache reuse ALSO leaves unrelated manifest.json untouched.
+    second = ngram_row_layout.optimize_ngram_for_model(model_dir, output_dir=custom_dir)
+    assert second["status"] == "already_optimized"
+    assert second["reused"] is True
+    assert unrelated_manifest.read_text(encoding="utf-8") == unrelated_payload
+
+    # Dedicated manifest records our cache entry cleanly.
+    dedicated = json.loads((custom_dir / "ngram-cache-manifest.json").read_text(encoding="utf-8"))
+    assert dedicated["format"] == ngram_row_layout.FORMAT
+    assert len(dedicated["entries"]) == 1

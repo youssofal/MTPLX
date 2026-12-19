@@ -159,7 +159,7 @@ PLE_PIN_SCOPED_UNPIN_META_BYTES = 4 * _GIB
 PLE_PIN_SCOPED_UNPIN_MAX_RAM_BYTES = 128 * _GIB
 PLE_PREWARM_TIGHTEN_RAM_FRACTION = 0.55
 PLE_PREWARM_TIGHTENED_MARGIN_BYTES = 16 * _GIB
-PLE_PREWARM_CAP_UNBOUNDED = -1
+PLE_PREWARM_CAP_UNBOUNDED: int | None = None
 PLE_NOCACHE_AUTO_ON_RAM_BYTES = 36 * _GIB
 PLE_HOT_CACHE_96G_RAM_BYTES = 96 * _GIB
 PLE_HOT_CACHE_192G_RAM_BYTES = 192 * _GIB
@@ -388,7 +388,22 @@ class PlePinDecision:
     meta_bytes: int
     layout: Literal["planar", "interleaved"]
     interleaved_path: Path | None
-    prewarm_cap_bytes: int
+    prewarm_cap_bytes: int | None
+    layout_source: Literal["none", "auto", "explicit"] = "none"
+
+    def __post_init__(self) -> None:
+        if self.prewarm_cap_bytes is not None:
+            cap_i = int(self.prewarm_cap_bytes)
+            object.__setattr__(
+                self,
+                "prewarm_cap_bytes",
+                None if cap_i < 0 else cap_i,
+            )
+        if self.layout_source not in ("none", "auto", "explicit"):
+            raise ValueError(
+                "PlePinDecision.layout_source must be 'none', 'auto', or 'explicit', "
+                f"got {self.layout_source!r}"
+            )
 
     @property
     def pinned_bytes(self) -> int:
@@ -396,7 +411,7 @@ class PlePinDecision:
 
     @property
     def prewarm_tightened(self) -> bool:
-        return int(self.prewarm_cap_bytes) >= 0
+        return self.prewarm_cap_bytes is not None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -406,10 +421,15 @@ class PlePinDecision:
             "meta_bytes": int(self.meta_bytes),
             "pinned_bytes": int(self.pinned_bytes),
             "layout": str(self.layout),
+            "layout_source": str(self.layout_source),
             "interleaved_path": (
                 None if self.interleaved_path is None else str(self.interleaved_path)
             ),
-            "prewarm_cap_bytes": int(self.prewarm_cap_bytes),
+            "prewarm_cap_bytes": (
+                None
+                if self.prewarm_cap_bytes is None
+                else int(self.prewarm_cap_bytes)
+            ),
             "prewarm_tightened": bool(self.prewarm_tightened),
         }
 
@@ -708,7 +728,7 @@ def resolve_ple_pin_policy(
        ``source_meta_bytes >= 4 GiB`` and ``total_ram_bytes <= 128 GiB``.
     5. Prewarm reserve tightens when
        ``model_weights_bytes + source_meta_bytes >= 0.55 * total_ram_bytes``;
-       otherwise ``prewarm_cap_bytes == PLE_PREWARM_CAP_UNBOUNDED (-1)``.
+       otherwise ``prewarm_cap_bytes is None`` (``PLE_PREWARM_CAP_UNBOUNDED``).
     """
     from mtplx import ngram_row_layout
 
@@ -736,6 +756,7 @@ def resolve_ple_pin_policy(
         )
     )
     layout: Literal["planar", "interleaved"] = "planar"
+    layout_source: Literal["none", "auto", "explicit"] = "none"
     interleaved_path: Path | None = None
     if raw_row_file:
         if insp.kind == "segmented":
@@ -755,9 +776,11 @@ def resolve_ple_pin_policy(
             cache_dir=cache_dir,
         )
         layout = resolved_layout
+        layout_source = "explicit" if resolved_layout == "interleaved" else "none"
         interleaved_path = resolved_cache
     elif insp.kind == "interleaved" and insp.primary_path is not None:
         layout = "interleaved"
+        layout_source = "explicit"
         interleaved_path = insp.primary_path
     elif insp.kind == "planar" and insp.primary_path is not None:
         found_cache, _warn = ngram_row_layout.discover_interleaved_cache(
@@ -767,6 +790,7 @@ def resolve_ple_pin_policy(
         )
         if found_cache is not None:
             layout = "interleaved"
+            layout_source = "auto"
             interleaved_path = found_cache
 
     meta_bytes = int(insp.meta_bytes)
@@ -806,6 +830,7 @@ def resolve_ple_pin_policy(
         and weights_bytes > 0
         and (weights_bytes + meta_bytes) * 100 >= ram_bytes * 55
     )
+    prewarm_cap_bytes: int | None
     if not prewarm_tightened:
         prewarm_cap_bytes = PLE_PREWARM_CAP_UNBOUNDED
     elif pin_metadata:
@@ -825,7 +850,10 @@ def resolve_ple_pin_policy(
         meta_bytes=meta_bytes,
         layout=layout,
         interleaved_path=interleaved_path,
-        prewarm_cap_bytes=int(prewarm_cap_bytes),
+        prewarm_cap_bytes=(
+            None if prewarm_cap_bytes is None else int(prewarm_cap_bytes)
+        ),
+        layout_source=layout_source,
     )
 
 
@@ -2616,6 +2644,7 @@ def run_prewarm(
     submit=None,
     order_override=None,
     map_extents=(),
+    prewarm_cap_bytes: int | None = None,
 ) -> dict:
     """Pre-read as much of the n-gram table as the budget allows.
 
@@ -2626,6 +2655,12 @@ def run_prewarm(
     (:func:`plan_small_maps_first`), and anyone else gets the file prefix --
     at the same budget all three warm the same number of pages, so the only
     question is which ones.
+
+    When ``prewarm_cap_bytes`` is supplied (a non-negative byte cap, including
+    ``0``), auto-mode prewarm tightens BOTH the live headroom reserve to
+    :data:`PLE_PREWARM_TIGHTENED_MARGIN_BYTES` (16 GiB) and the byte cap to
+    ``prewarm_cap_bytes``; ``None`` leaves prewarm unbounded unless an active
+    :class:`PlePinDecision` tightens it.
     """
 
     import time
@@ -2639,12 +2674,24 @@ def run_prewarm(
         return receipt
     free_bytes, free_source = free_memory_bytes()
     reserved_bytes, reserved_source = prewarm_reservation()
+    explicit_cap = (
+        None
+        if (prewarm_cap_bytes is None or int(prewarm_cap_bytes) < 0)
+        else int(prewarm_cap_bytes)
+    )
     active_policy = active_ple_pin_decision()
-    tightened = active_policy is not None and active_policy.prewarm_tightened
+    if explicit_cap is not None:
+        tightened = True
+        eff_cap: int | None = explicit_cap
+    elif active_policy is not None and active_policy.prewarm_tightened:
+        tightened = True
+        eff_cap = active_policy.prewarm_cap_bytes
+    else:
+        tightened = False
+        eff_cap = None
     eff_margin = (
         PLE_PREWARM_TIGHTENED_MARGIN_BYTES if tightened else AUTO_MARGIN_BYTES
     )
-    eff_cap = active_policy.prewarm_cap_bytes if tightened else None
     plan = resolve_budget(
         mode,
         table_bytes=table_bytes,
