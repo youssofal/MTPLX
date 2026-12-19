@@ -961,13 +961,16 @@ class NemoChonkMXFP8Linear(nn.Module):
         )
 
     def __call__(self, x: mx.array) -> mx.array:
-        x_in = x
+        on_cpu = mx.default_device() == mx.cpu
+        matmul_dtype = mx.float32 if on_cpu else x.dtype
         if self.dynamic_act:
             q_act, s_act = quantize_fp8_e4m3_group(x, group_size=self.group_size)
             x_in = dequantize_fp8_e4m3_group(
-                q_act, s_act, group_size=self.group_size, dtype=x.dtype
+                q_act, s_act, group_size=self.group_size, dtype=matmul_dtype
             )
-        return mx.quantized_matmul(
+        else:
+            x_in = x.astype(mx.float32) if (on_cpu and x.dtype != mx.float32) else x
+        out = mx.quantized_matmul(
             x_in,
             self.weight,
             scales=self.scales,
@@ -977,6 +980,7 @@ class NemoChonkMXFP8Linear(nn.Module):
             bits=self.bits,
             mode=self.mode,
         )
+        return out.astype(x.dtype) if out.dtype != x.dtype else out
 
 
 def rms_norm_gated_mamba2(
@@ -1149,6 +1153,21 @@ class NemoChonkGDPCache:
         if self.conv_state is not None:
             leaves.append(self.conv_state)
         return leaves
+
+    def set_state_leaves(self, leaves: Sequence[mx.array]) -> None:
+        """Bind explicit ``(ssm_state, conv_state)`` leaves for compiled/native verify."""
+        if len(leaves) != 2:
+            raise ValueError(f"NemoChonkGDPCache expects 2 state leaves, got {len(leaves)}")
+        self.ssm_state = leaves[0]
+        self.conv_state = leaves[1]
+
+    def clear_shadow_leaves(self) -> None:
+        """Release transient tensor references on a compiled-verify shadow twin."""
+        self.ssm_state = None
+        self.conv_state = None
+        self.ssm_snapshots = None
+        self.conv_history = None
+        self.last_step_tokens = 0
 
     @property
     def state(self) -> list[mx.array]:
@@ -1333,8 +1352,11 @@ class NemoChonkDSACache:
         self.fp8_indexer = bool(fp8_indexer)
         self.kv_group_size = int(kv_group_size)
         self.step = max(16, int(step))
-        self.offset: int = 0
+        self._offset: int = 0
         self.idx_offset: int = 0
+        self._offset_arr: Optional[mx.array] = None
+        self._has_idx_leaf: bool = False
+        self._tensor_offset_mode: bool = False
 
         self.kv_row_width: int = (
             2 * self.head_dim + 2 * (self.head_dim // self.kv_group_size) * 4
@@ -1348,12 +1370,82 @@ class NemoChonkDSACache:
         self.kv_cache: Optional[mx.array] = None
         self.idx_k_cache: Optional[mx.array] = None
 
+    @property
+    def offset(self) -> int:
+        return self._offset
+
+    @offset.setter
+    def offset(self, value: int) -> None:
+        self._offset = int(value)
+        if self._offset_arr is not None:
+            self._offset_arr = mx.array(self._offset, dtype=mx.int32)
+
+    @property
+    def tensor_offset_active(self) -> bool:
+        return self._offset_arr is not None
+
     def is_trimmable(self) -> bool:
         return True
 
     @property
     def capacity(self) -> int:
         return int(self.kv_cache.shape[1]) if self.kv_cache is not None else 0
+
+    def ensure_capacity(self, needed: int) -> bool:
+        """Grow pre-allocated KV and indexer banks together to at least ``needed`` rows."""
+        req = max(0, int(needed))
+        cur_kv = int(self.kv_cache.shape[1]) if self.kv_cache is not None else 0
+        cur_idx = int(self.idx_k_cache.shape[1]) if self.idx_k_cache is not None else 0
+        need_kv = self.kv_cache is not None and req > cur_kv
+        need_idx = self.idx_k_cache is not None and req > cur_idx
+        if not need_kv and not need_idx:
+            if (
+                self.kv_cache is not None
+                and self.idx_k_cache is not None
+                and cur_kv != cur_idx
+            ):
+                req = max(req, cur_kv, cur_idx)
+            else:
+                return False
+        target = max(req, cur_kv, cur_idx)
+        grew = False
+        if self.kv_cache is not None and int(self.kv_cache.shape[1]) < target:
+            B, _cap, W = (int(v) for v in self.kv_cache.shape)
+            valid = min(self._offset, int(self.kv_cache.shape[1]))
+            fresh = mx.zeros((B, target, W), dtype=self.kv_cache.dtype)
+            if valid > 0:
+                fresh[:, :valid, :] = self.kv_cache[:, :valid, :]
+            self.kv_cache = fresh
+            grew = True
+        if self.idx_k_cache is not None and int(self.idx_k_cache.shape[1]) < target:
+            B, _cap, W = (int(v) for v in self.idx_k_cache.shape)
+            valid = min(self.idx_offset, int(self.idx_k_cache.shape[1]))
+            fresh = mx.zeros((B, target, W), dtype=self.idx_k_cache.dtype)
+            if valid > 0:
+                fresh[:, :valid, :] = self.idx_k_cache[:, :valid, :]
+            self.idx_k_cache = fresh
+            grew = True
+        return grew
+
+    def promote_tensor_offset(self, needed: int) -> None:
+        """Promote cache to compile/ReplaySite-visible tensor-offset mode."""
+        self.ensure_capacity(needed)
+        self._has_idx_leaf = self.idx_k_cache is not None
+        self._tensor_offset_mode = True
+        self._offset_arr = mx.array(self._offset, dtype=mx.int32)
+
+    def demote_tensor_offset(self) -> None:
+        """Restore standard Python-integer offset mode for session-bank / eager handback."""
+        if self._offset_arr is not None:
+            try:
+                val = int(self._offset_arr.item())
+                self._offset = val
+                if self.idx_k_cache is not None:
+                    self.idx_offset = val
+            except Exception:
+                pass
+        self._offset_arr = None
+        self._tensor_offset_mode = False
 
     @property
     def state_leaves(self) -> list[mx.array]:
@@ -1362,7 +1454,37 @@ class NemoChonkDSACache:
             leaves.append(self.kv_cache)
         if self.idx_k_cache is not None:
             leaves.append(self.idx_k_cache)
+        if self._offset_arr is not None:
+            leaves.append(self._offset_arr)
         return leaves
+
+    def set_state_leaves(self, leaves: Sequence[mx.array]) -> None:
+        """Bind explicit KV/indexer/offset leaves for compiled/native verify."""
+        if self._tensor_offset_mode or self._offset_arr is not None:
+            expected = 3 if self._has_idx_leaf else 2
+            if len(leaves) != expected:
+                raise ValueError(
+                    f"NemoChonkDSACache (tensor-offset) expects {expected} leaves, got {len(leaves)}"
+                )
+            self.kv_cache = leaves[0]
+            if self._has_idx_leaf:
+                self.idx_k_cache = leaves[1]
+                self._offset_arr = leaves[2]
+            else:
+                self._offset_arr = leaves[1]
+        else:
+            if len(leaves) == 2:
+                self.kv_cache, self.idx_k_cache = leaves[0], leaves[1]
+            elif len(leaves) == 1:
+                self.kv_cache = leaves[0]
+            else:
+                raise ValueError(f"NemoChonkDSACache expects 1 or 2 leaves, got {len(leaves)}")
+
+    def clear_shadow_leaves(self) -> None:
+        """Release transient tensor references on a compiled-verify shadow twin."""
+        self.kv_cache = None
+        self.idx_k_cache = None
+        self._offset_arr = None
 
     @property
     def state(self) -> list[mx.array]:
@@ -1373,19 +1495,32 @@ class NemoChonkDSACache:
         B, T, W = (int(v) for v in new_rows.shape)
         if W != self.kv_row_width:
             raise ValueError(f"Expected KV row width {self.kv_row_width}, got {W}")
-        needed = self.offset + T
+        if self._offset_arr is not None:
+            if self.kv_cache is None:
+                raise RuntimeError(
+                    "NemoChonkDSACache tensor-offset append requires preallocated kv_cache"
+                )
+            self.kv_cache = mx.slice_update(
+                self.kv_cache, new_rows, self._offset_arr, axes=(1,)
+            )
+            self._offset_arr = self._offset_arr + int(T)
+            self._offset += int(T)
+            if self.idx_k_cache is not None:
+                self.idx_offset += int(T)
+            return self.kv_cache, int(self.kv_cache.shape[1])
+        needed = self._offset + T
         self.kv_cache = _grow_prealloc_cache(
             self.kv_cache,
             batch=B,
-            valid_len=self.offset,
+            valid_len=self._offset,
             needed=needed,
             row_width=W,
             dtype=new_rows.dtype,
             step=self.step,
         )
-        self.kv_cache[:, self.offset : needed, :] = new_rows
-        self.offset = needed
-        return self.kv_cache, self.offset
+        self.kv_cache[:, self._offset : needed, :] = new_rows
+        self._offset = needed
+        return self.kv_cache, self._offset
 
     def append_kv(self, k: mx.array, v: mx.array) -> tuple[mx.array, int]:
         """Quantize/pack ``k, v [B, T, D]`` into native rows and write into pre-allocated KV cache."""
@@ -1424,6 +1559,15 @@ class NemoChonkDSACache:
         B, T, W = (int(v) for v in new_rows.shape)
         if W != self.idx_row_width:
             raise ValueError(f"Expected indexer row width {self.idx_row_width}, got {W}")
+        if self._offset_arr is not None:
+            if self.idx_k_cache is None:
+                raise RuntimeError(
+                    "NemoChonkDSACache tensor-offset append requires preallocated idx_k_cache"
+                )
+            self.idx_k_cache = mx.slice_update(
+                self.idx_k_cache, new_rows, self._offset_arr, axes=(1,)
+            )
+            return self.idx_k_cache, int(self.idx_k_cache.shape[1])
         needed = self.idx_offset + T
         self.idx_k_cache = _grow_prealloc_cache(
             self.idx_k_cache,
@@ -1448,12 +1592,14 @@ class NemoChonkDSACache:
 
     def trim(self, n: int) -> int:
         """Exact O(1) rewind of ``n`` trailing tokens without copying or reallocating."""
-        drop = min(max(0, int(n)), self.offset)
+        drop = min(max(0, int(n)), self._offset)
         if drop <= 0:
             return 0
-        keep = self.offset - drop
-        self.offset = keep
+        keep = self._offset - drop
+        self._offset = keep
         self.idx_offset = min(self.idx_offset, keep)
+        if self._offset_arr is not None:
+            self._offset_arr = mx.array(keep, dtype=mx.int32)
         return drop
 
     def bytes_per_token(self) -> int:
@@ -1847,11 +1993,16 @@ class NemoChonkDSAIndexer(nn.Module):
         x: mx.array,
         cache: Optional[NemoChonkDSACache],
         *,
-        offset: int,
+        offset: int | mx.array,
     ) -> tuple[Optional[mx.array], mx.array]:
         """Compute top-k indices ``[B, T, K]`` (-1 padded) using tiled N9 selection when active."""
         B, T, _ = x.shape
         hooks = get_nemochonk_kernels()
+        q_positions = (
+            offset.astype(mx.int32) + mx.arange(T, dtype=mx.int32)
+            if isinstance(offset, mx.array)
+            else mx.arange(int(offset), int(offset) + T, dtype=mx.int32)
+        )
         use_native_idx = (
             self.fp8_indexer
             and self.n_heads == 4
@@ -1911,7 +2062,6 @@ class NemoChonkDSAIndexer(nn.Module):
             else:
                 idx_buf, L = k_rows, T
 
-            q_positions = mx.arange(offset, offset + T, dtype=mx.int32)
             topk_parts: list[mx.array] = []
             for b in range(B):
                 q_fp8_b, w_scaled_b = hooks.dsa_indexer_q_quant(
@@ -1941,7 +2091,7 @@ class NemoChonkDSAIndexer(nn.Module):
 
         if cache is not None:
             idx_buf, L = cache.append_indexer_k(k_new)
-            active_idx = idx_buf[:, :L, :]
+            active_idx = idx_buf if isinstance(offset, mx.array) else idx_buf[:, :L, :]
         elif self.fp8_indexer:
             active_idx = _pack_fp8_idx_rows_ref(k_new, self.head_dim)
             L = T
@@ -1949,7 +2099,7 @@ class NemoChonkDSAIndexer(nn.Module):
             active_idx = k_new
             L = T
 
-        q_pos = mx.arange(offset, offset + T, dtype=mx.int32)[:, None]
+        q_pos = q_positions[:, None]
         k_pos = mx.arange(L, dtype=mx.int32)[None, :]
         causal = k_pos <= q_pos  # [T, L]
 
@@ -1974,7 +2124,9 @@ class NemoChonkDSAIndexer(nn.Module):
         # ReLU-weighted Lightning indexer score: sum_h w[b, t, h] * relu(q[b,t,h] . k[b,l])
         dots = mx.einsum("bthd,bld->bthl", qf, kf)
         scores = mx.sum(mx.maximum(dots, 0.0) * weights[:, :, :, None], axis=2)
-        masked_scores = mx.where(causal[None, :, :], scores, mx.array(-1e30, dtype=mx.float32))
+        masked_scores = mx.where(
+            causal[None, :, :], scores, mx.array(-float("inf"), dtype=mx.float32)
+        )
 
         part = mx.argpartition(-masked_scores, kth=k_sel - 1, axis=-1)[:, :, :k_sel]
         part = part.astype(mx.int32)
@@ -2038,7 +2190,16 @@ class NemoChonkDSAAttention(nn.Module):
         shared_topk_indices: Optional[mx.array] = None,
     ) -> tuple[mx.array, Optional[mx.array]]:
         B, T, _ = x.shape
-        offset = cache.offset if cache is not None else 0
+        offset: int | mx.array = (
+            cache._offset_arr
+            if (cache is not None and cache._offset_arr is not None)
+            else (cache.offset if cache is not None else 0)
+        )
+        q_positions = (
+            offset.astype(mx.int32) + mx.arange(T, dtype=mx.int32)
+            if isinstance(offset, mx.array)
+            else mx.arange(int(offset), int(offset) + T, dtype=mx.int32)
+        )
 
         q = self.wq(x).reshape(B, T, self.n_heads, self.head_dim)
         k_new = self.wk(x).reshape(B, T, self.n_kv_heads * self.head_dim)
@@ -2091,7 +2252,6 @@ class NemoChonkDSAAttention(nn.Module):
         )
         if use_native_mqa:
             assert hooks.dsa_sparse_mqa_attend is not None
-            q_positions = mx.arange(offset, offset + T, dtype=mx.int32)
             out_parts: list[mx.array] = []
             for b in range(B):
                 tk_b = (
@@ -2113,7 +2273,7 @@ class NemoChonkDSAAttention(nn.Module):
         else:
             if not _NEMOCHONK_REFERENCE_MODE and hooks.dsa_sparse_mqa_attend is None:
                 _record_native_decline("dsa_mqa_reference", "Using reference DSA MQA")
-            active_kv = kv_buf[:, :L, :]
+            active_kv = kv_buf if isinstance(offset, mx.array) else kv_buf[:, :L, :]
             if self.fp8_kv_cache:
                 k_f, v_f = _unpack_fp8_kv_rows(active_kv, self.head_dim, self.kv_group_size)
             else:
@@ -2126,10 +2286,10 @@ class NemoChonkDSAAttention(nn.Module):
                 # Dense causal NoPE MQA (exact match when all causal rows fit in topk).
                 kf_4d = k_f.reshape(B, L, self.n_kv_heads, self.head_dim)
                 vf_4d = v_f.reshape(B, L, self.n_kv_heads, self.head_dim)
+                q_pos = q_positions[:, None]
+                k_pos = mx.arange(L, dtype=mx.int32)[None, :]
                 if self.n_kv_heads == 1:
                     scores = mx.einsum("bthd,bld->bhtl", qf, k_f) * self.scale
-                    q_pos = mx.arange(offset, offset + T, dtype=mx.int32)[:, None]
-                    k_pos = mx.arange(L, dtype=mx.int32)[None, :]
                     mask = k_pos <= q_pos
                     scores = mx.where(mask[None, None, :, :], scores, mx.array(-1e30, dtype=mx.float32))
                     probs = mx.softmax(scores, axis=-1)
@@ -2139,8 +2299,6 @@ class NemoChonkDSAAttention(nn.Module):
                     kf_r = mx.repeat(kf_4d, repeat, axis=2)
                     vf_r = mx.repeat(vf_4d, repeat, axis=2)
                     scores = mx.einsum("bthd,blhd->bhtl", qf, kf_r) * self.scale
-                    q_pos = mx.arange(offset, offset + T, dtype=mx.int32)[:, None]
-                    k_pos = mx.arange(L, dtype=mx.int32)[None, :]
                     scores = mx.where(
                         (k_pos <= q_pos)[None, None, :, :],
                         scores,

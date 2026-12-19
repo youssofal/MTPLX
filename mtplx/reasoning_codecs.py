@@ -24,7 +24,14 @@ QWEN4_TOOL_CALL_OPEN = "<tool_call>"
 MISTRAL_THINK_OPEN = "[THINK]"
 MISTRAL_THINK_CLOSE = "[/THINK]"
 MISTRAL_TOOL_CALLS_MARKER = "[TOOL_CALLS]"
-MISTRAL_REASONING_PARSERS = {"mistral", "mistral5", "nemochonk", "tekken", "tekken_v15"}
+MISTRAL_REASONING_PARSERS = {
+    "mistral_think",
+    "mistral",
+    "mistral5",
+    "nemochonk",
+    "tekken",
+    "tekken_v15",
+}
 QWEN_STYLE_REASONING_PARSERS = {"qwen3", "qwen4", "step3p5", "poolside_v1"}
 QWEN_STYLE_REASONING_TAG_NAMES = (
     "think",

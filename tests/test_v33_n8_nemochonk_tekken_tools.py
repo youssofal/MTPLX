@@ -255,8 +255,28 @@ def test_tekken_v15_encode_chat_protocol_and_sampling_defaults() -> None:
 
 
 def test_mistral_reasoning_batch_and_streaming_codecs() -> None:
+    assert "mistral_think" in MISTRAL_REASONING_PARSERS
     assert "mistral" in MISTRAL_REASONING_PARSERS
     assert "nemochonk" in MISTRAL_REASONING_PARSERS
+
+    # N10 descriptor parser ID "mistral_think" works directly in batch and streaming.
+    p_mt = split_reasoning_text(
+        "[THINK]plan[/THINK]answer", thinking_enabled=True, parser="mistral_think"
+    )
+    assert (p_mt.reasoning, p_mt.content) == ("plan", "answer")
+    assert normalize_reasoning_tags(
+        "[THINK]plan[/THINK]answer", thinking_enabled=True, parser="mistral_think"
+    ) == "<think>\nplan\n</think>\n\nanswer"
+    mt_splitter = stream_splitter_for_parser("mistral_think", thinking_enabled=True)
+    assert isinstance(mt_splitter, MistralThinkingContentStreamSplitter)
+    mt_r, mt_c = [], []
+    for ch in "[THINK]plan[/THINK]answer":
+        for channel, delta in mt_splitter.feed(ch):
+            (mt_r if channel == "reasoning_content" else mt_c).append(delta)
+    for channel, delta in mt_splitter.finish():
+        (mt_r if channel == "reasoning_content" else mt_c).append(delta)
+    assert "".join(mt_r) == "plan"
+    assert "".join(mt_c) == "answer"
 
     # Batch split with normal [THINK]...[/THINK].
     parts = split_mistral_reasoning_text(

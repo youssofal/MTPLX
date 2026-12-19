@@ -16,10 +16,12 @@ Provides:
 from __future__ import annotations
 
 import contextlib
+import importlib
 import inspect
 import json
 import logging
 import os
+import sys
 import time
 import weakref
 from collections import OrderedDict
@@ -2290,14 +2292,259 @@ def _qwen4_vision_compiled_admitted(
     return last_pad < (len(prompt_ids) // ratio) * ratio
 
 
+def _gpu_native_verify_device_ready() -> bool:
+    """Return True when the active MLX device supports Metal ReplaySite verify."""
+    return mx.default_device() == mx.gpu
+
+
+def _mlx_apply_native_sampling_probs(
+    logits_f32: mx.array,
+    *,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    min_p: float = 0.005,
+    top_k: int = 0,
+) -> mx.array:
+    """Pure-MLX on-device full-vocabulary probability filter (N9 fallback parity)."""
+    logits = logits_f32.astype(mx.float32)
+    last_dim = int(logits.shape[-1])
+    flat = logits.reshape(-1, last_dim)
+    if float(temperature) <= 0.0:
+        best = mx.argmax(flat, axis=-1, keepdims=True)
+        idx = mx.arange(last_dim, dtype=best.dtype).reshape(1, last_dim)
+        return (idx == best).astype(mx.float32).reshape(logits_f32.shape)
+
+    scaled = flat / float(temperature)
+    shifted = scaled - mx.max(scaled, axis=-1, keepdims=True)
+    raw_probs = mx.softmax(shifted, axis=-1)
+    mask = mx.ones_like(raw_probs, dtype=mx.bool_)
+
+    k = int(top_k)
+    if 0 < k < last_dim:
+        part = mx.sort(shifted, axis=-1)
+        thresh = part[:, last_dim - k : last_dim - k + 1]
+        mask = mask & (shifted >= thresh)
+
+    mp = float(min_p)
+    if mp > 0.0:
+        max_p = mx.max(raw_probs, axis=-1, keepdims=True)
+        min_mask = raw_probs >= (max_p * mp)
+        best = mx.argmax(raw_probs, axis=-1, keepdims=True)
+        idx = mx.arange(last_dim, dtype=best.dtype).reshape(1, last_dim)
+        mask = mask & (min_mask | (idx == best))
+
+    tp = float(top_p)
+    if 0.0 < tp < 1.0:
+        masked_p = mx.where(mask, raw_probs, mx.zeros_like(raw_probs))
+        order = mx.argsort(-masked_p, axis=-1)
+        sorted_p = mx.take_along_axis(masked_p, order, axis=-1)
+        cdf = mx.cumsum(sorted_p, axis=-1)
+        keep_sorted = (cdf - sorted_p) < tp
+        first_col = mx.arange(last_dim).reshape(1, last_dim) == 0
+        keep_sorted = keep_sorted | first_col
+        inv_order = mx.argsort(order, axis=-1)
+        mask = mask & mx.take_along_axis(keep_sorted, inv_order, axis=-1)
+
+    filtered = mx.where(mask, raw_probs, mx.zeros_like(raw_probs))
+    denom = mx.sum(filtered, axis=-1, keepdims=True)
+    probs = filtered / mx.maximum(denom, mx.array(1e-30, dtype=mx.float32))
+    return probs.reshape(logits_f32.shape)
+
+
+def _mlx_exact_speculative_verify_probs(
+    target_logits_f32: mx.array,
+    draft_cand_ids: mx.array,
+    draft_cand_probs: mx.array,
+    *,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    min_p: float = 0.005,
+    top_k: int = 0,
+) -> dict[str, mx.array]:
+    """Pure-MLX on-device full-vocab speculative verification (N9 fallback parity)."""
+    vocab = int(target_logits_f32.shape[-1])
+    width_r = int(draft_cand_ids.shape[-1])
+    target_2d = target_logits_f32.reshape(-1, vocab)
+    rows_m = int(target_2d.shape[0])
+    ids_2d = draft_cand_ids.reshape(rows_m, width_r).astype(mx.int32)
+    q_cand_2d = draft_cand_probs.reshape(rows_m, width_r).astype(mx.float32)
+
+    p_full = _mlx_apply_native_sampling_probs(
+        target_2d,
+        temperature=temperature,
+        top_p=top_p,
+        min_p=min_p,
+        top_k=top_k,
+    )
+    q_full = mx.zeros((rows_m, vocab), dtype=mx.float32)
+    row_idx = mx.broadcast_to(mx.arange(rows_m, dtype=mx.int32).reshape(rows_m, 1), (rows_m, width_r))
+    valid = (ids_2d >= 0) & (ids_2d < vocab)
+    safe_ids = mx.where(valid, ids_2d, mx.zeros_like(ids_2d))
+    safe_q = mx.where(valid, q_cand_2d, mx.zeros_like(q_cand_2d))
+    q_full = q_full.at[row_idx, safe_ids].add(safe_q)
+
+    p_at_cand = mx.take_along_axis(p_full, safe_ids, axis=-1)
+    ratio = mx.where(safe_q > 0.0, p_at_cand / mx.maximum(safe_q, 1e-30), mx.zeros_like(safe_q))
+    accept_probs = mx.minimum(mx.ones_like(ratio), ratio)
+
+    diff = mx.maximum(p_full - q_full, mx.zeros_like(p_full))
+    diff_sum = mx.sum(diff, axis=-1, keepdims=True)
+    residual_probs = mx.where(
+        diff_sum > 0.0,
+        diff / mx.maximum(diff_sum, mx.array(1e-30, dtype=mx.float32)),
+        p_full,
+    )
+    expected_accept = mx.sum(mx.minimum(p_full, q_full), axis=-1)
+    return {
+        "target_probs": p_full,
+        "draft_full_probs": q_full,
+        "accept_probs": accept_probs,
+        "residual_probs": residual_probs,
+        "expected_accept": expected_accept,
+    }
+
+
+def _nemochonk_sampling_fns() -> tuple[Callable[..., mx.array], Callable[..., dict[str, mx.array]]]:
+    """Resolve N9's on-device ``nemochonk_lm_head`` full-vocab filter & verify helpers."""
+    mod = sys.modules.get("mtplx.kernels.nemochonk_lm_head")
+    if mod is None:
+        try:
+            mod = importlib.import_module("mtplx.kernels.nemochonk_lm_head")
+        except ImportError:
+            mod = None
+    apply_fn = getattr(mod, "apply_native_sampling_probs", None) if mod is not None else None
+    verify_fn = getattr(mod, "exact_speculative_verify_probs", None) if mod is not None else None
+    return (
+        apply_fn if callable(apply_fn) else _mlx_apply_native_sampling_probs,
+        verify_fn if callable(verify_fn) else _mlx_exact_speculative_verify_probs,
+    )
+
+
+def _mlx_sample_full_vocab_row(probs_1d: mx.array, u: mx.array) -> mx.array:
+    """Sample one token ID on-device from a full-vocabulary FP32 probability row."""
+    vocab = int(probs_1d.shape[0])
+    probs = probs_1d.astype(mx.float32)
+    total = mx.sum(probs)
+    normed = mx.where(
+        total > 0.0,
+        probs / mx.maximum(total, mx.array(1e-30, dtype=mx.float32)),
+        probs,
+    )
+    cdf = mx.cumsum(normed, axis=0)
+    nz = normed > 0.0
+    hits = mx.logical_and(nz, cdf > u)
+    idx = mx.arange(vocab, dtype=mx.int32)
+    first_hit = mx.min(mx.where(hits, idx, mx.array(vocab, dtype=mx.int32)))
+    last_nz = mx.max(mx.where(nz, idx, mx.array(0, dtype=mx.int32)))
+    return mx.where(first_hit < vocab, first_hit, last_nz).astype(mx.int32)
+
+
+def _nemochonk_on_device_accept(
+    target_logits_2d: mx.array,
+    draft_ids: mx.array,
+    q_ids: mx.array,
+    q_probs: mx.array,
+    sampler: Sampler,
+    u_accept: mx.array,
+    u_sample: mx.array,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """On-device full-vocab speculative accept & residual draw via N9 ``nemochonk_lm_head``.
+
+    Keeps full-vocabulary ``min_p`` filtering, ``min(1, p/q)`` rejection coins,
+    residual ``max(0, p - q)`` normalization, and token selection entirely on
+    device (zero host NumPy copies of ``[M, V]`` logits).
+
+    Returns lazy ``(decision [2] int32, alpha [D] float32, finite_ok bool)``.
+    """
+    apply_fn, verify_fn = _nemochonk_sampling_fns()
+    logits_f32 = target_logits_2d.astype(mx.float32)
+    vocab = int(logits_f32.shape[-1])
+    drafts = int(draft_ids.shape[0])
+    finite_ok = mx.all(mx.isfinite(logits_f32))
+    temp = float(sampler.temperature)
+    top_p = float(sampler.top_p)
+    min_p = float(sampler.min_p)
+    top_k = int(sampler.top_k)
+
+    if drafts == 0:
+        p_row = apply_fn(
+            logits_f32[:1],
+            temperature=temp,
+            top_p=top_p,
+            min_p=min_p,
+            top_k=top_k,
+        )[0]
+        next_tok = _mlx_sample_full_vocab_row(
+            p_row, u_sample.reshape(-1)[0].astype(mx.float32)
+        )
+        decision = mx.stack([mx.array(0, dtype=mx.int32), next_tok], axis=0)
+        return decision, mx.zeros((0,), dtype=mx.float32), finite_ok
+
+    ver = verify_fn(
+        logits_f32[:drafts],
+        q_ids,
+        q_probs,
+        temperature=temp,
+        top_p=top_p,
+        min_p=min_p,
+        top_k=top_k,
+    )
+    p_full = ver["target_probs"]
+    q_full = ver["draft_full_probs"]
+    residual_probs = ver["residual_probs"]
+
+    p_bonus = apply_fn(
+        logits_f32[drafts : drafts + 1],
+        temperature=temp,
+        top_p=top_p,
+        min_p=min_p,
+        top_k=top_k,
+    )[0]
+
+    d_ids = draft_ids.reshape(drafts).astype(mx.int32)
+    valid_d = mx.logical_and(d_ids >= 0, d_ids < vocab)
+    safe_d = mx.where(valid_d, d_ids, mx.zeros_like(d_ids))
+    rows_idx = mx.arange(drafts, dtype=mx.int32)
+    p_tok = mx.where(valid_d, p_full[rows_idx, safe_d], mx.zeros((drafts,), dtype=mx.float32))
+    q_tok = mx.where(valid_d, q_full[rows_idx, safe_d], mx.zeros((drafts,), dtype=mx.float32))
+
+    ratio = mx.minimum(
+        mx.array(1.0, dtype=mx.float32),
+        p_tok / mx.maximum(q_tok, mx.array(1e-30, dtype=mx.float32)),
+    )
+    alpha = mx.where(
+        q_tok > 0.0,
+        ratio,
+        mx.where(p_tok > 0.0, mx.array(1.0, dtype=mx.float32), mx.array(0.0, dtype=mx.float32)),
+    )
+    ua = u_accept.reshape(drafts).astype(mx.float32)
+    us = u_sample.reshape(-1)[0].astype(mx.float32)
+    rejected = ua >= alpha
+    positions = mx.arange(drafts, dtype=mx.int32)
+    accepted = mx.min(mx.where(rejected, positions, mx.array(drafts, dtype=mx.int32)))
+
+    rej_row = mx.minimum(accepted, mx.array(drafts - 1, dtype=mx.int32))
+    is_bonus = accepted == drafts
+    draw_probs = mx.where(is_bonus, p_bonus, residual_probs[rej_row])
+    next_tok = _mlx_sample_full_vocab_row(draw_probs, us)
+    decision = mx.stack([accepted.astype(mx.int32), next_tok], axis=0)
+    return decision, alpha.astype(mx.float32), finite_ok
+
+
 def _layer_cache_leaves(entry: Any) -> tuple[str, list[mx.array]] | None:
     cls_name = type(entry).__name__
     if cls_name == "NemoChonkGDPCache":
         leaves = list(getattr(entry, "state_leaves", ()))
-        return ("nemochonk_gdp", leaves) if leaves else None
+        if len(leaves) != 2 or any(leaf is None for leaf in leaves):
+            return None
+        return "nemochonk_gdp", leaves
     if cls_name == "NemoChonkDSACache":
+        if getattr(entry, "_offset_arr", None) is None:
+            return None
         leaves = list(getattr(entry, "state_leaves", ()))
-        return ("nemochonk_dsa", leaves) if leaves else None
+        if not leaves or any(leaf is None for leaf in leaves):
+            return None
+        return "nemochonk_dsa", leaves
     if isinstance(entry, TensorOffsetQSACache):
         leaves = entry.state_leaves
         if any(leaf is None for leaf in leaves):
@@ -2395,6 +2642,33 @@ def _make_shadow_cache(cache: list[Any], plan: list[tuple[int, str, int]]) -> li
                 )
             else:
                 raise TypeError(f"unsupported paged cache type {type(entry).__name__}")
+        elif kind == "nemochonk_gdp":
+            twin = type(entry)(
+                num_v_heads=entry.num_v_heads,
+                v_head_dim=entry.v_head_dim,
+                qk_head_dim=entry.qk_head_dim,
+                conv_dim=entry.conv_dim,
+                conv_kernel_size=entry.conv_kernel_size,
+            )
+            twin.ssm_state = entry.ssm_state
+            twin.conv_state = entry.conv_state
+            twin.offset = int(entry.offset)
+        elif kind == "nemochonk_dsa":
+            twin = type(entry)(
+                head_dim=entry.head_dim,
+                index_head_dim=entry.index_head_dim,
+                fp8_kv_cache=entry.fp8_kv_cache,
+                fp8_indexer=entry.fp8_indexer,
+                kv_group_size=entry.kv_group_size,
+                step=entry.step,
+            )
+            twin.kv_cache = entry.kv_cache
+            twin.idx_k_cache = entry.idx_k_cache
+            twin._offset_arr = entry._offset_arr
+            twin._has_idx_leaf = entry.idx_k_cache is not None
+            twin._tensor_offset_mode = True
+            twin._offset = int(entry.offset)
+            twin.idx_offset = int(entry.idx_offset)
         else:
             twin = type(entry)(len(entry.cache))
             for slot, leaf in enumerate(entry.cache):
@@ -2417,7 +2691,7 @@ def _clear_shadow_refs(shadow: list[Any] | None, plan: list[tuple[int, str, int]
         entry = shadow[idx]
         if entry is None:
             continue
-        if kind == "qsa":
+        if kind in ("qsa", "nemochonk_gdp", "nemochonk_dsa"):
             entry.clear_shadow_leaves()
         else:
             for slot in range(n_leaves):
@@ -2436,7 +2710,7 @@ def _rebind_live_cache(
     pos = 0
     for idx, kind, n_leaves in plan:
         entry = cache[idx]
-        if kind == "qsa":
+        if kind in ("qsa", "nemochonk_gdp", "nemochonk_dsa"):
             entry.set_state_leaves(state_out[pos : pos + n_leaves])
         elif kind in ("full_attn", "paged_attn"):
             for slot in range(n_leaves):
@@ -2490,6 +2764,17 @@ def _state_windows(
                     (in_pos + 1, 2, offset, int(width), out_pos + 1),
                 )
             )
+        elif kind == "nemochonk_dsa" and n_leaves == 3:
+            offset = in_pos + 2
+            windows.extend(
+                (
+                    (in_pos, 1, offset, int(width), out_pos),
+                    (in_pos + 1, 1, offset, int(width), out_pos + 1),
+                )
+            )
+        elif kind == "nemochonk_dsa" and n_leaves == 2:
+            offset = in_pos + 1
+            windows.append((in_pos, 1, offset, int(width), out_pos))
         in_pos += int(n_leaves)
         out_pos += int(n_leaves)
     return windows
@@ -3914,6 +4199,9 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 conv = entry.demote(compact=not keep_cap, keep_capacity=keep_cap)
             elif isinstance(entry, TensorOffsetKVCache):
                 conv = entry.demote()
+            elif type(entry).__name__ == "NemoChonkDSACache":
+                entry.demote_tensor_offset()
+                conv = entry
             elif callable(getattr(entry, "to_standard_kv_cache", None)):
                 conv = entry.to_standard_kv_cache()
             else:
@@ -4044,18 +4332,84 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         self._state_plan = []
         self._shadow = None
 
+        if not self._compiled_enabled:
+            return
         if self.is_nemochonk:
-            # NemoChonk uses native O(1) GDP rollback snapshots + pre-allocated DSA
-            # caches directly via eager native Metal dispatch (no shadow-cache promote).
+            ctx = max(0, int(self.length))
+            promoted_reserve = max(self.block_size * 4, int(reserve_tokens))
+            if ctx + self.block_size * 4 <= _QSA_CAPACITY_BUCKET:
+                promoted_reserve = min(promoted_reserve, _QSA_CAPACITY_BUCKET - ctx)
+            needed = ctx + promoted_reserve
+            for entry in self.cache:
+                if type(entry).__name__ == "NemoChonkDSACache":
+                    base_step = max(256, int(getattr(entry, "step", 256) or 256))
+                    target_cap = self._next_power_of_two_bucket(
+                        needed,
+                        int(getattr(entry, "capacity", 0) or 0),
+                        base_step=base_step,
+                        context_window=self._context_window,
+                    )
+                    entry.promote_tensor_offset(target_cap)
+                    if entry.state_leaves:
+                        mx.eval(*entry.state_leaves)
+            if mx.default_device() == mx.gpu:
+                try:
+                    from ..engine import runtime as _eng_rt
+
+                    eng = _eng_rt.engine()
+                    if eng is not None:
+                        nc_entries = [
+                            entry
+                            for entry in self.cache
+                            if type(entry).__name__ in ("NemoChonkGDPCache", "NemoChonkDSACache")
+                        ]
+                        leaves_check = [
+                            leaf for entry in nc_entries for leaf in entry.state_leaves
+                        ]
+                        if leaves_check:
+                            mx.eval(*leaves_check)
+                            descs = eng.describe(leaves_check)
+                            pos = 0
+                            to_eval: list[mx.array] = []
+                            for entry in nc_entries:
+                                cur_leaves = list(entry.state_leaves)
+                                updated = False
+                                for i, leaf in enumerate(cur_leaves):
+                                    d = descs[pos + i]
+                                    if d.offset != 0 or not (d.flags & 2):
+                                        fresh = private_copy(leaf)
+                                        cur_leaves[i] = fresh
+                                        to_eval.append(fresh)
+                                        updated = True
+                                if updated:
+                                    entry.set_state_leaves(cur_leaves)
+                                pos += len(cur_leaves)
+                            if to_eval:
+                                mx.eval(*to_eval)
+                except Exception:
+                    pass
+
             plan: list[tuple[int, str, int]] = []
             for idx, entry in enumerate(self.cache):
                 info = _layer_cache_leaves(entry)
-                if info is not None:
-                    plan.append((idx, info[0], len(info[1])))
+                if info is None:
+                    self._note_verify_decline("nemochonk_cache_leaves_unavailable")
+                    return
+                kind, leaves = info
+                plan.append((idx, kind, len(leaves)))
             self._state_plan = plan
+            self._shadow = _make_shadow_cache(self.cache, plan)
+            _clear_shadow_refs(self._shadow, plan)
             self._qsa_trim_entries = []
-            return
-        if not self._compiled_enabled:
+            if self._round_windows_cache is not None:
+                self._round_windows_cache.clear()
+            else:
+                self._round_windows_cache = {}
+            self._can_compile_verify = True
+            if self._native_enabled and _gpu_native_verify_device_ready():
+                self._verify_site = _verify_site(self.rt, is_widened=False)
+            self._deferred_gdn_enabled = False
+            self._deferred_ple_enabled = False
             return
         # S-Mode TieredRotKVCache runs custom Metal rotated KV attention eagerly.
         if self.smode_session is not None and getattr(
@@ -4205,7 +4559,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         else:
             self._round_windows_cache = {}
         self._can_compile_verify = True
-        if self._native_enabled and mx.default_device() == mx.gpu:
+        if self._native_enabled and _gpu_native_verify_device_ready():
             self._verify_site = _verify_site(self.rt, is_widened=self.is_widened)
 
         # Enable deferred GDN commit for widened trunks with fused GDN projections:
@@ -4427,6 +4781,23 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     grew = True
                 if entry.keys is not None:
                     min_safe_cap = min(min_safe_cap, int(entry.keys.shape[2]))
+            elif kind == "nemochonk_dsa":
+                cur_cap = int(getattr(entry, "capacity", 0) or 0)
+                if needed > cur_cap:
+                    base_step = max(256, int(getattr(entry, "step", 256) or 256))
+                    target = self._next_power_of_two_bucket(
+                        needed,
+                        cur_cap,
+                        base_step=base_step,
+                        context_window=self._context_window,
+                    )
+                    if entry.ensure_capacity(target):
+                        grew = True
+                        if entry.state_leaves:
+                            mx.eval(*entry.state_leaves)
+                cur_cap_after = int(getattr(entry, "capacity", 0) or 0)
+                if cur_cap_after > 0:
+                    min_safe_cap = min(min_safe_cap, cur_cap_after)
         if grew:
             self._invalidate_layout_caches()
             if self._state_plan:
@@ -4442,7 +4813,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         leaves: list[mx.array] = []
         for idx, kind, n_leaves in self._state_plan:
             entry = self.cache[idx]
-            if kind == "qsa":
+            if kind in ("qsa", "nemochonk_gdp", "nemochonk_dsa"):
                 leaves.extend(entry.state_leaves)
             else:
                 leaves.extend(entry.cache[:n_leaves])
@@ -4479,6 +4850,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 sig.append(("fa", cap))
             elif kind == "paged_attn":
                 sig.append(("paged", int(getattr(entry, "num_blocks", 0))))
+            elif kind == "nemochonk_dsa":
+                sig.append(("nc_dsa", int(getattr(entry, "capacity", 0) or 0)))
         out = tuple(sig)
         if self._cached_min_cap > 0 and self._cap_sig_cache is not None:
             self._cap_sig_cache[ck] = out
@@ -4512,6 +4885,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         key = (
             int(width),
             self.tap_layers,
+            bool(self.is_nemochonk),
+            self.tap_mode,
             bool(use_aux),
             resolved_aux_groups,
             bool(use_rope_delta),
@@ -4530,7 +4905,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         if cached is not None:
             return cached
 
-        if not self.is_widened and width > 4:
+        if not self.is_widened and not self.is_nemochonk and width > 4:
             try:
                 from ..kernels import wide_attention
 
@@ -4543,6 +4918,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         tap_layers = self.tap_layers
         hidden_size = self.hidden_size
         is_widened = self.is_widened
+        is_nemochonk = self.is_nemochonk
+        tap_mode = self.tap_mode
         plan = list(self._state_plan)
         deferred_indices = (
             tuple(idx for idx, _ in self._deferred_gdn_specs)
@@ -4558,13 +4935,33 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             p_idx: self._shared_ple_arange(nctx)
             for p_idx, _clen, nctx, _cdim, _cdt in ple_specs
         }
+        full_vocab_accept_sampler = (
+            Sampler(
+                temperature=float(accept_spec[1]),
+                top_p=float(accept_spec[2]),
+                top_k=int(accept_spec[4]),
+                min_p=float(accept_spec[3]),
+            )
+            if (
+                accept_spec is not None
+                and len(accept_spec) == 7
+                and accept_spec[0] == "full_vocab"
+                and int(width) >= 2
+            )
+            else None
+        )
         accept_sampler_obj = (
             Sampler(
                 temperature=float(read_plan[1]),
                 top_p=float(accept_spec[0]),
                 top_k=int(read_plan[0]),
             )
-            if (accept_spec is not None and read_plan is not None and int(width) >= 2)
+            if (
+                full_vocab_accept_sampler is None
+                and accept_spec is not None
+                and read_plan is not None
+                and int(width) >= 2
+            )
             else None
         )
         host: dict[str, Any] = {
@@ -4618,6 +5015,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 if kind == "qsa":
                     entry.set_state_leaves(state_in[pos : pos + n_leaves])
                     entry.rope_delta = rope_delta
+                elif kind in ("nemochonk_gdp", "nemochonk_dsa"):
+                    entry.set_state_leaves(state_in[pos : pos + n_leaves])
                 elif kind in ("full_attn", "paged_attn"):
                     for slot in range(n_leaves):
                         entry.cache[slot] = state_in[pos + slot]
@@ -4653,7 +5052,46 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     ple_committed[p_idx] = (comm_conv, comm_ng)
 
             taps_dict: dict[Any, Any] = {layer_idx: None for layer_idx in tap_layers}
-            if is_widened:
+            if is_nemochonk:
+                call_kwargs: dict[str, Any] = {
+                    "cache": shadow,
+                    "capture_rollback": True,
+                    "taps": taps_dict if tap_layers else None,
+                }
+                if tap_mode is not None:
+                    call_kwargs["tap_mode"] = tap_mode
+                with (
+                    attention_phase("decode_verify"),
+                    model_forward_kind("target_verify"),
+                    exact_verify(exact_flag),
+                    row_stable_verify(row_stable_flag),
+                    compiled_step_body(),
+                ):
+                    logits = text_model(input_ids, **call_kwargs)
+
+                if tap_layers:
+                    concatenated_taps = mx.concatenate(
+                        [taps_dict[layer_idx][0] for layer_idx in tap_layers],
+                        axis=-1,
+                    )
+                else:
+                    concatenated_taps = mx.zeros((int(width), 0), dtype=logits.dtype)
+
+                nc_schema: list[int] = []
+                captures_flat = []
+                for idx, kind, _n in plan:
+                    if kind == "nemochonk_gdp":
+                        entry = shadow[idx]
+                        if entry.ssm_snapshots is None or entry.conv_history is None:
+                            raise RuntimeError(
+                                f"block_draft nemochonk verify missing GDP rollback snapshots at layer {idx}"
+                            )
+                        captures_flat.append(entry.ssm_snapshots)
+                        captures_flat.append(entry.conv_history)
+                        nc_schema.append(idx)
+                host["capture_schema"] = nc_schema
+                host["capture_leaf_count"] = len(captures_flat)
+            elif is_widened:
                 taps_dict["_reduced"] = True
                 from ..kernels.nax_verify_qmm import smode_nax_verify_scope
                 from ..models.qwen4_exp import (
@@ -4796,7 +5234,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             state_out: list[mx.array] = []
             for idx, kind, n_leaves in plan:
                 entry = shadow[idx]
-                if kind == "qsa":
+                if kind in ("qsa", "nemochonk_gdp", "nemochonk_dsa"):
                     state_out.extend(entry.state_leaves)
                 else:
                     state_out.extend(entry.cache[:n_leaves])
@@ -4806,7 +5244,20 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 read_out = step_read(logits, read_plan)
             host["read_leaf_count"] = len(read_out)
             accept_out: tuple[mx.array, ...] = ()
-            if accept_sampler_obj is not None and read_plan is not None and read_out:
+            if full_vocab_accept_sampler is not None:
+                assert q_ids_in is not None and q_probs_in is not None
+                assert u_acc_in is not None and u_smp_in is not None
+                dec_arr, _alpha_arr, ok_arr = _nemochonk_on_device_accept(
+                    logits[0],
+                    input_ids[0, 1 : int(width)],
+                    q_ids_in,
+                    q_probs_in,
+                    full_vocab_accept_sampler,
+                    u_acc_in,
+                    u_smp_in,
+                )
+                accept_out = (dec_arr, ok_arr)
+            elif accept_sampler_obj is not None and read_plan is not None and read_out:
                 assert accept_spec is not None
                 assert q_ids_in is not None and q_probs_in is not None
                 assert u_acc_in is not None and u_smp_in is not None
@@ -4968,6 +5419,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 if kind == "qsa":
                     entry.set_state_leaves(state_in[pos : pos + n_leaves])
                     entry.rope_delta = rope_delta
+                elif kind in ("nemochonk_gdp", "nemochonk_dsa"):
+                    entry.set_state_leaves(state_in[pos : pos + n_leaves])
                 elif kind in ("full_attn", "paged_attn"):
                     for slot in range(n_leaves):
                         entry.cache[slot] = state_in[pos + slot]
@@ -6339,7 +6792,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     q_probs=q_probs,
                     u_accept=u_accept,
                     u_sample=u_sample,
+                    accept_temperature=float(sampler.temperature),
                     accept_top_p=float(sampler.top_p),
+                    accept_min_p=float(sampler.min_p),
+                    accept_top_k=int(sampler.top_k),
                     accept_vocab_size=accept_vocab_size,
                     on_submitted=on_submitted,
                     should_stop=should_stop,
@@ -6358,6 +6814,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     exc,
                 )
                 self._can_compile_verify = False
+                if self.is_nemochonk:
+                    for entry in self.cache:
+                        if type(entry).__name__ == "NemoChonkDSACache":
+                            entry.demote_tensor_offset()
 
         self.flush_deferred_gdn()
         self._ensure_verify_capacity(width)
@@ -6386,7 +6846,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         q_probs: mx.array | None = None,
         u_accept: mx.array | None = None,
         u_sample: mx.array | None = None,
+        accept_temperature: float = 1.0,
         accept_top_p: float = 1.0,
+        accept_min_p: float = 0.0,
+        accept_top_k: int = 0,
         accept_vocab_size: int | None = None,
         on_submitted: Callable[[], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
@@ -6476,15 +6939,41 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             and tuple(q_probs.shape) == tuple(q_ids.shape)
             and int(q_ids.shape[1]) >= 1
         )
-        accept_spec: tuple[float, int, int] | None = (
-            (
+        fuse_full_vocab_accept = (
+            not fuse_accept
+            and self.is_nemochonk
+            and not greedy
+            and int(width) >= 2
+            and q_ids is not None
+            and q_probs is not None
+            and u_accept is not None
+            and u_sample is not None
+            and accept_vocab_size is not None
+            and q_ids.ndim == 2
+            and q_probs.ndim == 2
+            and int(q_ids.shape[0]) == int(width) - 1
+            and tuple(q_probs.shape) == tuple(q_ids.shape)
+            and int(q_ids.shape[1]) >= 1
+        )
+        accept_spec: tuple[Any, ...] | None
+        if fuse_accept and read_plan is not None and q_ids is not None and accept_vocab_size is not None:
+            accept_spec = (
                 float(accept_top_p) if read_plan[2] else 1.0,
                 int(accept_vocab_size),
                 int(q_ids.shape[1]),
             )
-            if (fuse_accept and read_plan is not None and q_ids is not None and accept_vocab_size is not None)
-            else None
-        )
+        elif fuse_full_vocab_accept and q_ids is not None and accept_vocab_size is not None:
+            accept_spec = (
+                "full_vocab",
+                float(accept_temperature),
+                float(accept_top_p),
+                float(accept_min_p),
+                int(accept_top_k),
+                int(accept_vocab_size),
+                int(q_ids.shape[1]),
+            )
+        else:
+            accept_spec = None
 
         route = ""
         ple_overlap_active = False
@@ -6534,6 +7023,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             cap_sig = self._cache_capacity_signature(width=int(width))
             family = (
                 self.tap_layers,
+                bool(self.is_nemochonk),
+                self.tap_mode,
                 bool(use_aux),
                 aux_groups,
                 bool(use_rope_delta),
@@ -6553,7 +7044,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             native_eligible = bool(
                 site is not None
                 and self._native_enabled
-                and mx.default_device() == mx.gpu
+                and _gpu_native_verify_device_ready()
                 and not site.declined()
                 and host["capture_schema"] is not None
             )
@@ -6606,7 +7097,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 prefix_args.append(self._rope_delta_arr)
             if prev_keep_arr is not None:
                 prefix_args.append(prev_keep_arr)
-            if fuse_accept:
+            if fuse_accept or fuse_full_vocab_accept:
                 assert q_ids is not None and q_probs is not None
                 assert u_accept is not None and u_sample is not None
                 prefix_args.extend((q_ids, q_probs, u_accept, u_sample))
@@ -6820,7 +7311,25 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             if use_deferred_ple:
                 recording_histories.extend(self.cache[spec[0]].cache[2] for spec in self._deferred_ple_specs)
         _rebind_live_cache(self.cache, self._state_plan, state_out)
-        if self.is_widened:
+        if self.is_nemochonk:
+            new_offset = int(self.length) + int(width)
+            for idx, kind, _n in self._state_plan:
+                entry = self.cache[idx]
+                if kind == "nemochonk_gdp":
+                    entry.offset = new_offset
+                elif kind == "nemochonk_dsa":
+                    entry._offset = new_offset
+                    if entry.idx_k_cache is not None:
+                        entry.idx_offset = new_offset
+            cpos = 0
+            for layer_idx in host["capture_schema"]:
+                entry = self.cache[layer_idx]
+                entry.ssm_snapshots = captures_flat[cpos]
+                entry.conv_history = captures_flat[cpos + 1]
+                entry.last_step_tokens = int(width)
+                cpos += 2
+            self._pending = ("nemochonk", None, width)
+        elif self.is_widened:
             if fast_deferred:
                 n_gdn = len(host["capture_schema"])
                 pending_caps: list[tuple[mx.array, mx.array, mx.array]] | None = [
@@ -7187,16 +7696,34 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             return
         if kind == "nemochonk":
             trim_n = verified - keep
+            new_len = int(self.length) + keep
             for entry in self.cache:
                 cls_name = type(entry).__name__
                 if cls_name == "NemoChonkGDPCache":
                     if keep < verified:
                         entry.rollback_to(keep)
+                        if isinstance(entry.ssm_state, mx.array):
+                            entry.ssm_state = private_copy(entry.ssm_state)
+                        if isinstance(entry.conv_state, mx.array):
+                            entry.conv_state = private_copy(entry.conv_state)
                     else:
                         entry.commit_rollback_window()
                 elif cls_name == "NemoChonkDSACache":
                     if trim_n > 0:
-                        entry.trim(trim_n)
+                        off_arr = getattr(entry, "_offset_arr", None)
+                        if isinstance(off_arr, mx.array):
+                            entry._offset = new_len
+                            if entry.idx_k_cache is not None:
+                                entry.idx_offset = new_len
+                            if not _write_scalar_i32_inplace(off_arr, new_len):
+                                fresh_off = mx.array(new_len, dtype=off_arr.dtype)
+                                entry._offset_arr = fresh_off
+                                if self._dirty_commit_offsets is not None:
+                                    self._dirty_commit_offsets.append(fresh_off)
+                                else:
+                                    self._dirty_commit_offsets = [fresh_off]
+                        else:
+                            entry.trim(trim_n)
         elif kind in ("widened", "widened_deferred"):
             ok = self.text_model.model.commit_verified_window(
                 self.cache,
@@ -7268,6 +7795,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         async_leaves.append(entry.cache[2])
                 elif type(entry).__name__ == "NemoChonkGDPCache":
                     async_leaves.extend(entry.state_leaves)
+                elif type(entry).__name__ == "NemoChonkDSACache":
+                    off_arr = getattr(entry, "_offset_arr", None)
+                    if isinstance(off_arr, mx.array):
+                        async_leaves.append(off_arr)
                 elif (
                     hasattr(entry, "cache")
                     and isinstance(entry.cache, list)
@@ -7610,11 +8141,25 @@ def _sample_single_row(
     if sampler.top_k > 0:
         row = target_rows(logits_1d[None], sampler)[0]
         return int(rng.choice(row.token_ids, p=row.probs))
-    probs = distribution_from_logits(
-        np.asarray(logits_1d.astype(mx.float32)),
-        _to_sampler_config(sampler),
-    )
-    return int(rng.choice(vocab, p=probs))
+    logits_f32 = logits_1d.reshape(1, vocab).astype(mx.float32)
+    finite_ok = mx.all(mx.isfinite(logits_f32))
+    apply_fn, _ = _nemochonk_sampling_fns()
+    probs_1d = apply_fn(
+        logits_f32,
+        temperature=float(sampler.temperature),
+        top_p=float(sampler.top_p),
+        min_p=float(sampler.min_p),
+        top_k=int(sampler.top_k),
+    )[0]
+    u_draw = mx.array(float(rng.random()), dtype=mx.float32)
+    tok_mx = _mlx_sample_full_vocab_row(probs_1d, u_draw)
+    mx.eval(tok_mx, finite_ok)
+    if not bool(finite_ok.item()):
+        raise non_finite_logits_error(
+            np.asarray(logits_1d.astype(mx.float32)),
+            "block_draft.prefill",
+        )
+    return int(tok_mx.item())
 
 
 def _accept_verify_step(
@@ -7661,14 +8206,41 @@ def _accept_verify_step(
         if sampler.top_k > 0:
             p_rows = target_rows(step.logits, sampler)
         else:
-            logits_np = np.asarray(step.logits.astype(mx.float32))
-            cfg = _to_sampler_config(sampler)
-            vocab = int(logits_np.shape[-1])
-            p_rows = []
-            for row_idx in range(logits_np.shape[0]):
-                dense = distribution_from_logits(logits_np[row_idx], cfg)
-                nz = np.flatnonzero(dense > 0).astype(np.int64, copy=False)
-                p_rows.append(SparseDistribution(nz, dense[nz], vocab))
+            draft_count = len(drafts)
+            if draft_count > 0:
+                max_q_w = max(int(row.token_ids.shape[0]) for row in q_rows)
+                q_ids_np = np.full((draft_count, max_q_w), -1, dtype=np.int32)
+                q_probs_np = np.zeros((draft_count, max_q_w), dtype=np.float32)
+                for row_i, row in enumerate(q_rows):
+                    w_i = int(row.token_ids.shape[0])
+                    q_ids_np[row_i, :w_i] = np.asarray(row.token_ids, dtype=np.int32)
+                    q_probs_np[row_i, :w_i] = np.asarray(row.probs, dtype=np.float32)
+                q_ids_mx = mx.array(q_ids_np, dtype=mx.int32)
+                q_probs_mx = mx.array(q_probs_np, dtype=mx.float32)
+            else:
+                q_ids_mx = mx.zeros((0, 1), dtype=mx.int32)
+                q_probs_mx = mx.zeros((0, 1), dtype=mx.float32)
+            d_ids_mx = mx.array(drafts, dtype=mx.int32)
+            u_acc_mx = mx.array(rng.random(draft_count).astype(np.float32), dtype=mx.float32)
+            u_smp_mx = mx.array(rng.random(1).astype(np.float32), dtype=mx.float32)
+            decision, alpha, finite_ok = _nemochonk_on_device_accept(
+                step.logits,
+                d_ids_mx,
+                q_ids_mx,
+                q_probs_mx,
+                sampler,
+                u_acc_mx,
+                u_smp_mx,
+            )
+            mx.eval(decision, alpha, finite_ok)
+            if not bool(finite_ok.item()):
+                raise non_finite_logits_error(
+                    np.asarray(step.logits.astype(mx.float32)),
+                    "block_draft.verify",
+                )
+            acc_v, next_v = _read_accept_pair(decision)
+            accept_probs = tuple(float(x) for x in alpha.tolist())
+            return ChainOutcome(acc_v, next_v, accept_probs)
     return accept_chain(drafts, q_rows, p_rows, rng)
 
 
@@ -10019,8 +10591,13 @@ def generate_block_draft(
                             and not draft_sampler.greedy
                             and fused_sampled_accept_on
                             and adapter._can_compile_verify
-                            and sampled_read_plan is not None
-                            and sampled_read_plan != GREEDY_STEP_READ_PLAN
+                            and (
+                                (
+                                    sampled_read_plan is not None
+                                    and sampled_read_plan != GREEDY_STEP_READ_PLAN
+                                )
+                                or adapter.is_nemochonk
+                            )
                             and verify_width >= 2
                             and len(active_q_rows) == verify_width - 1
                         ):
@@ -10561,7 +11138,9 @@ def generate_block_draft(
             "verify_site_lifecycle": _bd_verify_lifecycle,
             "propose_site_lifecycle": _bd_propose_lifecycle,
             "tap_capture_mode": (
-                adapter.tap_capture_mode if adapter.is_widened else "layer_hidden"
+                adapter.tap_capture_mode
+                if adapter.is_widened
+                else (adapter.tap_mode or "layer_hidden")
             ),
             "prefill_tokens_completed": int(adapter.prefill_tokens_completed),
             "prefill_native_steps": getattr(adapter, "prefill_native_steps", None),
