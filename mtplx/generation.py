@@ -14835,6 +14835,21 @@ def _effective_draft_sampler(
     return draft_sampler or sampler
 
 
+def _proposal_sampler(draft_sampler: SamplerConfig) -> SamplerConfig:
+    """The draft sampler without presence/frequency penalties.
+
+    The proposal q never needs the count penalties: the probability-ratio
+    accept and the residual use the penalized target p per position (the
+    accept loop rebuilds the counts from the completion plus the in-block
+    drafts before each row), so an unpenalized q only moves acceptance, never
+    the output law. The eager reader already drew without counts. Without the
+    penalties the device draft chains and the fused round accept the sampler.
+    """
+    if draft_sampler.presence_penalty or draft_sampler.frequency_penalty:
+        return replace(draft_sampler, presence_penalty=0.0, frequency_penalty=0.0)
+    return draft_sampler
+
+
 def _sample_adapter_ensemble_q(
     base_logits: mx.array,
     adapter_logits: mx.array,
@@ -17316,9 +17331,7 @@ def block_drafter_request_lane_active(
         return False
     if first_token_logprobs_top_k is not None:
         return False
-    if sampler is not None and (
-        client_controls(sampler) or _has_sampler_penalties(sampler)
-    ):
+    if sampler is not None and client_controls(sampler):
         return False
     if bool(repetition_stop):
         return False
@@ -17437,10 +17450,11 @@ def _maybe_generate_block_draft(
                 lane="block_draft",
             )
 
-    # Never hijack explicit AR / --no-mtp, constrained/logprob/penalty requests,
+    # Never hijack explicit AR / --no-mtp, constrained/logprob requests,
     # or safety-guarded decode loops that do not run inside block_draft
-    # (repetition_stop, loop_guard). ThinkingGuard runs natively inside
-    # generate_block_draft with zero overhead below budget and exact cutoff at budget.
+    # (repetition_stop, loop_guard). ThinkingGuard and presence/frequency
+    # penalties run natively inside generate_block_draft (unpenalized draft
+    # proposal + exact per-position penalized target verify).
     if mode == "ar":
         _note_bypass("ar_mode", include_auto_loaded=False)
         return None
@@ -17455,9 +17469,6 @@ def _maybe_generate_block_draft(
         return None
     if client_controls(sampler):
         _note_bypass("client_controls")
-        return None
-    if _has_sampler_penalties(sampler):
-        _note_bypass("penalties")
         return None
     if bool(repetition_stop):
         _note_bypass("repetition_stop")
@@ -21012,7 +21023,7 @@ def generate_mtpk(
         penalties=bool(_penalty_bearing_request),
         image_grid_positions=_dense_mrope_request is not None,
     )
-    draft_sampler = _effective_draft_sampler(sampler, draft_sampler)
+    draft_sampler = _proposal_sampler(_effective_draft_sampler(sampler, draft_sampler))
     draft_replay.begin(prompt_ids, sampler=sampler, draft_sampler=draft_sampler, depth=speculative_depth)
     _loop_guard_config = loop_guard_config_from_env(
         bool(loop_guard), tokenizer=getattr(rt, "tokenizer", None)
@@ -23211,7 +23222,8 @@ def generate_mtpk(
         and not online_correction_cache
         and not prompt_correction_cache
         and not target_prefix_verify
-        and not _penalties_active
+        # Penalties do not block the greedy draft chain. The accept loop
+        # compares each draft with the argmax of the penalized row.
         and mtp_cache_policy == "persistent"
         and _mtp_history_uses_committed_cache(mtp_history_policy)
         and _env_enabled_default_on("MTPLX_GREEDY_DRAFT_CHAIN")
@@ -23427,7 +23439,6 @@ def generate_mtpk(
                     "correction_cache",
                     bool(online_correction_cache or prompt_correction_cache),
                 ),
-                ("penalties", bool(_penalties_active)),
                 ("combined_greedy_read", bool(combine_greedy_draft_read)),
                 ("mtp_cache_policy", mtp_cache_policy != "persistent"),
                 (
@@ -23917,6 +23928,10 @@ def generate_mtpk(
                     ),
                 ),
                 ("sampled_chain", _round_lane_sampled and _sampled_chain_plan is None),
+                # The round lane decides on the device from raw rows
+                # (device_verdict / host_round), so it cannot apply counts.
+                # The sampled chain admits penalty requests: keep them off.
+                ("penalties", _round_lane_sampled and _penalties_active),
                 ("dense_sampler", _dense_round and (
                     not _round_lane_sampled or speculative_depth != 3 or _sampled_chain_gate is not None
                     or _resolved_compute_mode != _V3ComputeMode.LOSSLESS
@@ -26151,7 +26166,9 @@ def generate_mtpk(
             and not _steer_active
             and not trace.enabled
             and constraint is None
-            and not _penalties_active
+            # Penalties keep the fused round. Its verify logits go to the
+            # per-row accept loop, which applies the counts (the accept loop
+            # forces the lazy per-row path when _penalties_active).
             and mtp_cache is not None
             and mtp_cache_policy == "persistent"
             and _mtp_history_uses_committed_cache(mtp_history_policy)
@@ -28722,6 +28739,13 @@ def generate_mtpk(
             else:
                 _row_guard_overlay = None
             if _penalties_active:
+                # Every penalty request takes the lazy per-row path. A new
+                # batched or prefix fast path must not skip the counts.
+                assert (
+                    _batched_target_tokens is None
+                    and target_distribution_batch is None
+                    and target_prefix_tokens is None
+                ), "penalty request reached a batched target path"
                 # Exact per-position prefix counts: committed completion
                 # (incl. this step's primary, already in `tokens`) + the in-block
                 # draft tokens *before* this position. Rebuilt per position so it

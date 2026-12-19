@@ -22,7 +22,7 @@ import logging
 import os
 import time
 import weakref
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -49,6 +49,7 @@ from ..engine import sites_qwen4 as _sites_qwen4
 from ..engine.site import ReplaySite, StateWindow, Ticket, load_early, private_copy
 from ..fast_sampling import (
     GREEDY_STEP_READ_PLAN,
+    apply_penalties_mlx,
     sparse_distributions_from_step_read,
     step_read,
     step_read_plan,
@@ -65,8 +66,11 @@ from ..sampling import (
     NonFiniteLogitsError,
     SamplerConfig,
     SparseDistribution,
+    acceptance_probability,
     distribution_from_logits,
     non_finite_logits_error,
+    residual_distribution,
+    sample_from_distribution,
 )
 from ..thinking_guard import ThinkingGuard, ThinkingGuardConfig
 from .chain import (
@@ -7817,6 +7821,95 @@ def _accept_verify_step(
     return accept_chain(drafts, q_rows, p_rows, rng)
 
 
+def _accept_verify_step_penalized(
+    drafts: list[int],
+    q_rows: list[SparseDistribution],
+    logits: mx.array,
+    sampler: Sampler,
+    rng: np.random.Generator,
+    *,
+    committed_tokens: Sequence[int],
+    presence_penalty: float,
+    frequency_penalty: float,
+) -> ChainOutcome:
+    """Exact per-position speculative accept with presence/frequency penalties.
+
+    The proposal ``q_rows`` is unpenalized; target row ``i`` applies the exact
+    OpenAI count penalties for ``committed_tokens + drafts[:i]``. Evaluates rows
+    lazily and stops at the first rejection so the output law matches penalized
+    autoregressive decoding exactly (Class A greedy / Class B stochastic).
+    """
+    rows_2d = logits[0] if logits.ndim == 3 else logits
+    counts: Counter[int] = Counter(int(t) for t in committed_tokens)
+    accept_probs: list[float] = []
+    cfg = _to_sampler_config(sampler)
+
+    def _penalized_row(row_idx: int) -> mx.array:
+        row = rows_2d[row_idx]
+        if counts:
+            return apply_penalties_mlx(row, counts, presence_penalty, frequency_penalty)
+        return row
+
+    def _sparse_dist(row_1d: mx.array) -> SparseDistribution:
+        if sampler.top_k > 0:
+            dist = target_rows(row_1d[None], sampler)[0]
+            if not np.all(np.isfinite(dist.probs)):
+                raise non_finite_logits_error(
+                    np.asarray(row_1d.astype(mx.float32)), "block_draft.verify"
+                )
+            return dist
+        row_np = np.asarray(row_1d.astype(mx.float32))
+        if not np.all(np.isfinite(row_np)):
+            raise non_finite_logits_error(row_np, "block_draft.verify")
+        dense = distribution_from_logits(row_np, cfg)
+        nz = np.flatnonzero(dense > 0).astype(np.int64, copy=False)
+        return SparseDistribution(nz, dense[nz], int(row_np.shape[-1]))
+
+    if sampler.greedy:
+        for i, d in enumerate(drafts):
+            pen = _penalized_row(i)
+            row_2d = pen.reshape(1, int(pen.shape[-1]))
+            chosen, bad = step_read(row_2d, GREEDY_STEP_READ_PLAN)
+            mx.eval(chosen, bad)
+            if bool(bad[0].item()):
+                raise non_finite_logits_error(
+                    np.asarray(pen.astype(mx.float32)), "block_draft.verify"
+                )
+            best_tok = int(chosen[0].item())
+            if int(d) != best_tok:
+                accept_probs.append(0.0)
+                return ChainOutcome(i, best_tok, tuple(accept_probs))
+            accept_probs.append(1.0)
+            counts[int(d)] += 1
+        bonus_pen = _penalized_row(len(drafts))
+        bonus_2d = bonus_pen.reshape(1, int(bonus_pen.shape[-1]))
+        chosen, bad = step_read(bonus_2d, GREEDY_STEP_READ_PLAN)
+        mx.eval(chosen, bad)
+        if bool(bad[0].item()):
+            raise non_finite_logits_error(
+                np.asarray(bonus_pen.astype(mx.float32)), "block_draft.verify"
+            )
+        return ChainOutcome(len(drafts), int(chosen[0].item()), tuple(accept_probs))
+
+    for i, d in enumerate(drafts):
+        pen = _penalized_row(i)
+        p_row = _sparse_dist(pen)
+        q_row = q_rows[i]
+        alpha = acceptance_probability(p_row, q_row, int(d))
+        accept_probs.append(alpha)
+        if rng.random() >= alpha:
+            replacement = residual_distribution(p_row, q_row)
+            return ChainOutcome(
+                i, sample_from_distribution(replacement, rng), tuple(accept_probs)
+            )
+        counts[int(d)] += 1
+    bonus_pen = _penalized_row(len(drafts))
+    p_bonus = _sparse_dist(bonus_pen)
+    return ChainOutcome(
+        len(drafts), sample_from_distribution(p_bonus, rng), tuple(accept_probs)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Result dataclass & production entry point
 # ---------------------------------------------------------------------------
@@ -8114,6 +8207,9 @@ def generate_block_draft(
     started_all = time.perf_counter()
     spec = drafter_rt.spec
     draft_sampler = _to_sampler(sampler)
+    presence_penalty = float(getattr(sampler, "presence_penalty", 0.0) or 0.0)
+    frequency_penalty = float(getattr(sampler, "frequency_penalty", 0.0) or 0.0)
+    penalties_active = bool(presence_penalty != 0.0 or frequency_penalty != 0.0)
     rng = np.random.default_rng(int(seed))
     guard: ThinkingGuard | None = (
         ThinkingGuard(thinking_guard)
@@ -8178,7 +8274,7 @@ def generate_block_draft(
         and not _nax_detect.nax_available()
         and int(spec.block_size) >= 4
     )
-    tree_active = tree_mode_enabled(default=False)
+    tree_active = tree_mode_enabled(default=False) and not penalties_active
     tree_budget_req: int | None = resolve_tree_budget() if tree_active else None
     tree_max_depth: int | None = resolve_tree_max_depth() if tree_active else None
     tree_lookup_on = tree_lookup_enabled(default=True) if tree_active else False
@@ -8689,7 +8785,10 @@ def generate_block_draft(
     # block_draft.verify. When _gpu_ple_table is attached, _needs_qwen4_sidecar_aux is False.
     can_fused_round = (
         (not tree_active)
-        and (draft_sampler.greedy or can_fused_round_sampled)
+        and (
+            (draft_sampler.greedy and not penalties_active)
+            or can_fused_round_sampled
+        )
         and adapter._can_compile_verify
         and adapter.is_widened
         and adapter._deferred_gdn_enabled
@@ -8703,7 +8802,7 @@ def generate_block_draft(
 
     causal_drafter = all(layer.causal for layer in spec.layers)
     ctx_bucket = "long" if len(prompt_ids) >= 2048 else "short"
-    batched_accept_on = _env_flag(_BATCHED_ACCEPT_ENV, default=True)
+    batched_accept_on = (not penalties_active) and _env_flag(_BATCHED_ACCEPT_ENV, default=True)
     fused_sampled_accept_on = batched_accept_on and _env_flag(
         _FUSED_SAMPLED_ACCEPT_ENV, default=True
     )
@@ -8973,6 +9072,10 @@ def generate_block_draft(
             if ring is not None and row_tap is not None:
                 drafter_rt.observe(ring, row_tap, position=pos_now, sync=False)
             overlay = guard.overlay_for(tokens) if guard is not None else None
+            if penalties_active and tokens:
+                row_logits = apply_penalties_mlx(
+                    row_logits, Counter(tokens), presence_penalty, frequency_penalty
+                )
             tok_int = _sample_single_row(
                 row_logits,
                 draft_sampler,
@@ -9462,15 +9565,27 @@ def generate_block_draft(
                                 SparseDistribution(cand_np[i], q_np[i], spec.vocab_size)
                                 for i in range(len(active_drafts))
                             ]
-                            p_rows = sparse_distributions_from_step_read(
-                                read_out,
-                                sampled_read_plan,
-                                logits_out,
-                                sampler_cfg,
-                            )
-                            if p_rows is None:
-                                p_rows = target_rows(logits_out[0], draft_sampler)
-                            outcome = accept_chain(active_drafts, active_q_rows, p_rows, rng)
+                            if penalties_active:
+                                outcome = _accept_verify_step_penalized(
+                                    active_drafts,
+                                    active_q_rows,
+                                    logits_out,
+                                    draft_sampler,
+                                    rng,
+                                    committed_tokens=tokens,
+                                    presence_penalty=presence_penalty,
+                                    frequency_penalty=frequency_penalty,
+                                )
+                            else:
+                                p_rows = sparse_distributions_from_step_read(
+                                    read_out,
+                                    sampled_read_plan,
+                                    logits_out,
+                                    sampler_cfg,
+                                )
+                                if p_rows is None:
+                                    p_rows = target_rows(logits_out[0], draft_sampler)
+                                outcome = accept_chain(active_drafts, active_q_rows, p_rows, rng)
                             accepted = int(outcome.accepted)
                             next_token = int(outcome.next_token)
                     dt_rd = time.perf_counter() - t_rd
@@ -10268,9 +10383,21 @@ def generate_block_draft(
                                     SparseDistribution(cand_fb[i], q_fb[i], spec.vocab_size)
                                     for i in range(len(active_drafts))
                                 ]
-                            outcome = _accept_verify_step(
-                                active_drafts, active_q_rows, step, draft_sampler, rng
-                            )
+                            if penalties_active:
+                                outcome = _accept_verify_step_penalized(
+                                    active_drafts,
+                                    active_q_rows,
+                                    step.logits,
+                                    draft_sampler,
+                                    rng,
+                                    committed_tokens=tokens,
+                                    presence_penalty=presence_penalty,
+                                    frequency_penalty=frequency_penalty,
+                                )
+                            else:
+                                outcome = _accept_verify_step(
+                                    active_drafts, active_q_rows, step, draft_sampler, rng
+                                )
                         dt_ver = time.perf_counter() - t1
                         verify_s += dt_ver
 
