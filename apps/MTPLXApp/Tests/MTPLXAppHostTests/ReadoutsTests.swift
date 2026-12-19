@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import SwiftUI
 import XCTest
 
 @testable import MTPLXAppCore
@@ -178,7 +179,26 @@ final class ReadoutsTests: XCTestCase {
         )
     }
 
-    func testATurnThatDidNotThinkShowsNothing() {
+    @MainActor
+    func testSpeedKeepsThinkingRowWhenReasoningIsMissing() {
+        let activity = ActivityTab()
+        let turns: [MetricsLatest?] = [
+            nil,
+            thinkingRow(tokens: 0, seconds: 0, firstAnswer: 0.7),
+            thinkingRow(tokens: 1850, seconds: 34.2, firstAnswer: 35),
+            thinkingRow(tokens: 14200, seconds: 372, firstAnswer: 373),
+            row(["decode_tok_s": .number(70)]),
+        ]
+        for width: CGFloat in [348, 688] {
+            let heights = turns.map {
+                NSHostingView(rootView: activity.thinkingRow(for: $0).frame(width: width)).fittingSize.height
+            }
+            XCTAssertGreaterThan(heights[0], 0)
+            XCTAssertEqual(Set(heights).count, 1, "\(heights)")
+        }
+    }
+
+    func testATurnThatDidNotThinkHasNoSummary() {
         XCTAssertNil(TurnThinking(thinkingRow(tokens: nil, seconds: nil, firstAnswer: 0.7)))
         XCTAssertNil(TurnThinking(thinkingRow(tokens: 0, seconds: nil, firstAnswer: 0.7)))
         XCTAssertNil(TurnThinking(thinkingRow(tokens: 0, seconds: 0.4, firstAnswer: 0.7)))
@@ -491,6 +511,60 @@ final class ReadoutsTests: XCTestCase {
         let legacyLabelOnly = row(["request_generation_mode": .string("mtp"), "mtp_depth": .number(2)])
         XCTAssertEqual(DrafterLaneReadout.fromTurn(legacyLabelOnly), .mtp(depth: 2))
         XCTAssertEqual(DrafterLaneReadout.fromTurn(row(["executed_speculation_mode": .string("off"), "request_generation_mode": .string("mtp")])), .baseline)
+    }
+
+    @MainActor
+    func testLivePanelsKeepTheirHeightAsCountersAndHistoryChange() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = MTPLXBackendStore(
+            configuration: MTPLXAppConfiguration(),
+            settingsStore: MTPLXSettingsStore(settingsURL: dir.appendingPathComponent("settings.json")),
+            localFanRestorer: { true }, localFanAutoVerifier: { true }
+        )
+        store.setDaemonStateForTesting(.running)
+        let theme = ThemeStore()
+        func height(_ panel: some View) -> CGFloat {
+            NSHostingView(rootView: panel.environmentObject(theme).frame(width: 420)).fittingSize.height
+        }
+        let heroHeight = height(LiveHero(backend: store, availableWidth: 420))
+        let acceptanceHeight = height(AcceptanceSection(backend: store))
+        let chartHeight = height(DecodeChart(backend: store))
+        for count in [1, 2, 3, 8, 0] {
+            let turn = row([
+                "request_id": .string("turn-\(count)"), "generation_mode": .string("mtp"),
+                "accepted_by_depth": .array(Array(repeating: .number(5), count: count)),
+                "drafted_by_depth": .array(Array(repeating: .number(10), count: count)),
+                "mean_accept_probability_by_depth": .array(Array(repeating: .number(0.5), count: count)),
+                "completion_tokens": .number(64), "finish_reason": .string("stop"), "decode_tok_s": .number(50),
+            ])
+            var snapshot = try snapshotWith(recent: [turn])
+            snapshot.rolling.history = (0..<count).map { RollingTPSPoint(t: Double($0), tokS: 50, sessionId: nil) }
+            snapshot.rolling.count = count
+            snapshot.rolling.stickyAllTimeMax = Double(count * 75)
+            store.applyMetricsEventForTesting(.snapshot(snapshot))
+            XCTAssertGreaterThan(store.observedCompletionCount, 0)
+            XCTAssertEqual(store.lastCompleted?.acceptanceCounterRows().count, count)
+            XCTAssertEqual(store.rolling?.history.count, count)
+            XCTAssertEqual(height(LiveHero(backend: store, availableWidth: 420)), heroHeight, "max = \(count * 75)")
+            XCTAssertEqual(height(AcceptanceSection(backend: store)), acceptanceHeight, "rows = \(count)")
+            XCTAssertEqual(height(DecodeChart(backend: store)), chartHeight, "samples = \(count)")
+            var request = flight("next-\(count)")
+            request.prefillState = PrefillState(
+                phase: "chunk", tokensDone: 2048, tokensTotal: 16000,
+                cachedTokens: 1024, newPrefillTokens: 14976, prefillTokS: 460, ssdRestoreS: 1.5,
+                reread: count == 0 ? nil : PrefillReread(
+                    recomputeTokens: 14976, cause: "switched_conversation",
+                    resumeLimit: "saved_state", resumeLimitAtToken: 1024, etaS: 32.1
+                )
+            )
+            snapshot.inFlight = [request]
+            snapshot.activeRequests = 1
+            store.applyMetricsEventForTesting(.snapshot(snapshot))
+            XCTAssertTrue(store.inFlight.first?.prefillState?.isActive == true)
+            XCTAssertEqual(height(LiveHero(backend: store, availableWidth: 420)), heroHeight, "prefill")
+            XCTAssertEqual(height(AcceptanceSection(backend: store)), acceptanceHeight, "prefill")
+        }
     }
 
     @MainActor
