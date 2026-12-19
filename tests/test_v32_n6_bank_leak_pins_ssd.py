@@ -3264,3 +3264,585 @@ def test_r2_p3_overlong_ssd_continues_to_valid_shorter_ssd_and_rolling_window_cu
         assert _sql_total_hits(cold) == 1
     finally:
         cold.close()
+
+
+def test_issue_795_budget_eviction_writes_out_live_ref_leases_and_spares_active_behind_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P0 Issue #795: budget eviction of an unwritten live-ref lease MUST NOT
+    run synchronous SSD blob writes inside ``bank.put()``, must hand off an
+    immutable COW snapshot to the resumable persistence lane (charged against
+    ``pinned_bytes`` with ``immediate_persistence=True``), must still evict
+    idle leases BEFORE active live-ref leases, must honor
+    ``MTPLX_EVICT_WRITE_OUT_MAX_S=0``, must stay non-stalling when
+    ``cold_enqueue_dispatch`` is unset, and must leave 0 leaked cache or
+    snapshot weakrefs."""
+    rt = _ToyRuntime(recurrent=False)
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "issue_795",
+        mode="on",
+        min_prefix_tokens=8,
+        block_size=8,
+    )
+    queued_jobs: list[Any] = []
+    bank = SessionBank(
+        max_entries=8,
+        max_bytes=3500,
+        per_session_max_bytes=1500,
+        cold_tier=cold,
+    )
+    bank.cold_enqueue_dispatch = queued_jobs.append
+    captured_snaps: list[weakref.ref] = []
+    orig_snap = bank._snapshot_live_ref_for_spill
+
+    def _spy_snap(*args, **kwargs):
+        res = orig_snap(*args, **kwargs)
+        if res is not None:
+            captured_snaps.append(weakref.ref(res[0]))
+        return res
+
+    bank._snapshot_live_ref_for_spill = _spy_snap  # type: ignore[assignment]
+    try:
+        toks_a = list(range(100, 132))
+        toks_b = list(range(200, 232))
+        cache_a = [_ToyKV(len(toks_a), seed=1, one_copy=True)]
+        ref_a = weakref.ref(cache_a[0])
+        entry_a = bank.put(
+            runtime=rt,
+            token_ids=toks_a,
+            cache=cache_a,
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            keep_live_ref=True,
+            session_id="main",
+        )
+        assert entry_a is not None and entry_a.live_ref_only is True
+        assert entry_a.held_nbytes >= 2000
+        del cache_a
+        assert len(queued_jobs) == 1
+        assert bank.entry_is_durable(entry_a) is False
+
+        # Subagent B commits immediately: total (~4160 B) > max_bytes (3500 B),
+        # so put() evicts main and dispatches its detached snapshot write-out
+        # asynchronously (zero synchronous SSD blob writes inside bank.put()).
+        cache_b = [_ToyKV(len(toks_b), seed=2, one_copy=True)]
+        entry_b = bank.put(
+            runtime=rt,
+            token_ids=toks_b,
+            cache=cache_b,
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            keep_live_ref=True,
+            session_id="subagent",
+        )
+        assert entry_b is not None and entry_b.live_ref_only is True
+        del cache_b
+
+        # Main left RAM immediately with 0 leaked live-cache refs, and ZERO
+        # synchronous blob writes ran inside put().
+        assert entry_a.token_ids not in bank._entries
+        assert ref_a() is None
+        assert bank.entry_is_durable(entry_a) is False
+        assert len(queued_jobs) == 3
+        stale_idle_a, evict_spill_a, _idle_b = queued_jobs
+        assert getattr(evict_spill_a, "coalesce_key", None) == "ssd_cold:main"
+        assert getattr(evict_spill_a, "immediate_persistence", False) is True
+        pinned_fn = getattr(evict_spill_a, "pinned_bytes", 0)
+        assert (pinned_fn() if callable(pinned_fn) else int(pinned_fn)) >= 2000
+        # The superseded idle live-ref job is a clean no-op.
+        assert stale_idle_a() is False
+
+        # Running the dispatched eviction job writes main durably to SSD and
+        # releases its detached snapshot without GC.
+        gc.disable()
+        try:
+            assert evict_spill_a() is True
+        finally:
+            gc.enable()
+        assert all(r() is None for r in captured_snaps)
+        assert bank.entry_is_durable(entry_a) is True
+        assert any(
+            rec.get("reason") == "release_write_out"
+            and rec.get("release_reason") == "evicted"
+            and rec.get("session_id") == "main"
+            and rec.get("outcome") == "written"
+            for rec in bank.eviction_log
+        )
+
+        # Main returns on its next turn: restores directly from SSD!
+        restored_a = bank.restore(
+            rt,
+            toks_a + [999],
+            mode="reference",
+            session_id="main",
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            require_mtp_history=False,
+        )
+        assert restored_a is not None
+        assert restored_a.cache_source == "ssd"
+        assert restored_a.ssd_cache_hit is True
+        assert restored_a.entry.prefix_len == len(toks_a)
+        assert restored_a.cache[0].offset == len(toks_a)
+
+        # 2) Idle entry vs active live-ref entry: idle entry MUST be evicted and
+        #    handed off to SSD BEFORE an active live-ref entry is touched!
+        bank.clear()
+        queued_jobs.clear()
+        toks_idle = list(range(300, 332))
+        toks_act = list(range(400, 432))
+        toks_new = list(range(500, 532))
+        bank.max_bytes = 5000
+        bank.per_session_max_bytes = 1500
+        e_idle = bank.put(
+            runtime=rt,
+            token_ids=toks_idle,
+            cache=[_ToyKV(len(toks_idle), seed=3, one_copy=True)],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            keep_live_ref=True,
+            session_id="idle-sess",
+        )
+        assert e_idle is not None and e_idle.live_ref_only is True
+        bank._session_last_active["idle-sess"] -= 10000.0
+        e_act = bank.put(
+            runtime=rt,
+            token_ids=toks_act,
+            cache=[_ToyKV(len(toks_act), seed=4, one_copy=True)],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            keep_live_ref=True,
+            session_id="active-sess",
+        )
+        assert e_act is not None and e_act.live_ref_only is True
+        e_new = bank.put(
+            runtime=rt,
+            token_ids=toks_new,
+            cache=[_ToyKV(len(toks_new), seed=5, one_copy=True)],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            keep_live_ref=True,
+            session_id="new-sess",
+        )
+        assert e_new is not None and e_new.live_ref_only is True
+
+        assert e_idle.token_ids not in bank._entries
+        assert e_act.token_ids in bank._entries
+        assert e_act.cache_ref is not None
+        assert e_new.token_ids in bank._entries
+        evict_idle_jobs = [
+            j
+            for j in queued_jobs
+            if getattr(j, "coalesce_key", None) == "ssd_cold:idle-sess"
+            and getattr(j, "immediate_persistence", False)
+        ]
+        assert len(evict_idle_jobs) == 1
+        assert evict_idle_jobs[0]() is True
+        assert bank.entry_is_durable(e_idle) is True
+
+        # 3) MTPLX_EVICT_WRITE_OUT_MAX_S=0 disables eviction write-out cleanly
+        #    while still enforcing the RAM budget.
+        queued_jobs.clear()
+        monkeypatch.setenv("MTPLX_EVICT_WRITE_OUT_MAX_S", "0")
+        toks_d = list(range(600, 632))
+        e_d = bank.put(
+            runtime=rt,
+            token_ids=toks_d,
+            cache=[_ToyKV(len(toks_d), seed=6, one_copy=True)],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            keep_live_ref=True,
+            session_id="sess-d",
+        )
+        assert e_d is not None
+        assert e_act.token_ids not in bank._entries
+        assert not any(getattr(j, "immediate_persistence", False) for j in queued_jobs)
+        assert bank.entry_is_durable(e_act) is False
+
+        # 4) Direct non-scheduler caller without cold_enqueue_dispatch stays
+        #    non-stalling and releases live refs cleanly on budget eviction.
+        monkeypatch.delenv("MTPLX_EVICT_WRITE_OUT_MAX_S", raising=False)
+        direct_bank = SessionBank(
+            max_entries=8,
+            max_bytes=3500,
+            per_session_max_bytes=1500,
+            cold_tier=cold,
+        )
+        assert direct_bank.cold_enqueue_dispatch is None
+        kv_dir_a = _ToyKV(32, seed=7, one_copy=True)
+        ref_dir_a = weakref.ref(kv_dir_a)
+        e_dir_a = direct_bank.put(
+            runtime=rt,
+            token_ids=list(range(700, 732)),
+            cache=[kv_dir_a],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            keep_live_ref=True,
+            session_id="direct-a",
+        )
+        del kv_dir_a
+        assert e_dir_a is not None
+        e_dir_b = direct_bank.put(
+            runtime=rt,
+            token_ids=list(range(800, 832)),
+            cache=[_ToyKV(32, seed=8, one_copy=True)],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            keep_live_ref=True,
+            session_id="direct-b",
+        )
+        assert e_dir_b is not None
+        assert e_dir_a.token_ids not in direct_bank._entries
+        assert ref_dir_a() is None
+    finally:
+        cold.close()
+
+
+def test_issue_795_evicted_live_ref_spill_yields_outside_state_lock_and_releases_weakrefs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P1 #795 full-scheduler regression test proving:
+    (a) evicted live-ref SSD blob writes NEVER hold ``state.lock`` or bank locks,
+        actively poll ``foreground_busy`` on the owner thread, and yield
+        immediately so a higher-priority foreground peer runs after 1 blob write
+        (not waiting through all 9) observing ``state.lock.locked() == False``;
+    (b) alternating sessions with NO quiet window (long idle/quiet graces) still
+        spill durably to SSD and restore directly from SSD;
+    (c) committed trunk + MTP history leaves and snapshots retain 0/4 weakrefs
+        without GC on success, every-2nd-blob interruption, supersession, and
+        ``persistence_max_pending_bytes`` budget eviction."""
+    import threading
+    from mtplx.model_scheduler import ModelWorkScheduler
+    from mtplx.server import openai as api
+    from tests.test_openai_bridge import _final_state, _ids, _postcommit_state
+
+    # Part 1: Peer progress + zero lock hold + alternating no-quiet-window SSD restore.
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "sched_yield",
+        mode="on",
+        min_prefix_tokens=8,
+        block_size=8,
+    )
+    state = _postcommit_state()
+    state.runtime.one_copy_store = True
+    state.runtime.make_cache = lambda: [_ToyKV(0, one_copy=True)]
+    # Set huge idle/quiet graces (10 s) so an ordinary idle-only job would starve
+    # under alternating traffic, proving evicted-victim write-out makes forward
+    # progress without any quiet window while still yielding to foreground peers.
+    sch = ModelWorkScheduler(idle_grace_s=10.0, persistence_quiet_grace_s=10.0)
+    state.model_scheduler = sch
+    bank = SessionBank(
+        max_entries=8,
+        max_bytes=3500,
+        per_session_max_bytes=1500,
+        cold_tier=cold,
+    )
+    state.sessions.bank = bank
+    bank.cold_enqueue_dispatch = lambda j: sch.submit_idle_persistence(
+        j,
+        batch_key="ssd.cold_enqueue",
+        coalesce_key=j.coalesce_key,
+        pinned_bytes=getattr(j, "pinned_bytes", 0),
+    )
+    api._wire_cold_tier_to_scheduler(cold, sch)
+
+    polls: list[int] = []
+    writes: list[tuple[bool, bool, bool, bool, int]] = []
+    peers: list[Any] = []
+    refs: list[weakref.ref] = []
+    committed_keys: list[list[int]] = []
+    peer_queued = threading.Event()
+    evicts_done = threading.Event()
+    evict_completions = [0]
+    orig_busy = cold.foreground_busy
+    orig_write = ct.write_file
+    orig_run_evict = bank._run_evicted_live_ref_spill
+
+    def _track_evict(*a, **kw):
+        res = orig_run_evict(*a, **kw)
+        if res:
+            evict_completions[0] += 1
+            if evict_completions[0] >= 4:
+                evicts_done.set()
+        return res
+
+    bank._run_evicted_live_ref_spill = _track_evict  # type: ignore[assignment]
+
+    def _probe_busy() -> bool:
+        if sch.is_owner_thread():
+            polls.append(sch.foreground_pending())
+        return bool(orig_busy())
+
+    def _traced_write(path, *a, **kw):
+        if "blobs" in Path(path).parts:
+            if not peers:
+                peers.append(
+                    sch.submit_foreground(
+                        lambda: (len(writes), state.lock.locked()),
+                        priority=1,
+                    )
+                )
+                peer_queued.set()
+            writes.append(
+                (
+                    sch.is_owner_thread(),
+                    state.lock.locked(),
+                    bank._persistence_pending_lock.locked(),
+                    bank._donor_holds_lock.locked(),
+                    sch.foreground_pending(),
+                )
+            )
+        return orig_write(path, *a, **kw)
+
+    def _commit(i: int) -> list[int]:
+        mx.set_default_device(mx.cpu)
+        msgs = [api.ChatMessage(role="user", content=chr(65 + i) * 14)]
+        p = api._encode_messages(
+            state.runtime.tokenizer,
+            msgs,
+            enable_thinking=False,
+            add_generation_prompt=True,
+        )
+        ts = _ids("ok")
+        kv = _ToyKV(len(p) + len(ts), seed=i + 1, one_copy=True)
+        refs.append(weakref.ref(kv))
+        fs = _final_state(ts)
+        fs.final_trunk_cache = [kv]
+        fs.mtp_history_policy = "cycle"
+        fs.final_logits = mx.ones((1, 8), mx.float16)
+        fs.final_hidden = mx.ones((1, 1, 8), mx.float16)
+        result = api._store_generation_final_history_snapshot(
+            state,
+            session_id=f"s{i}",
+            prompt_ids=p,
+            generated={"tokens": ts, "_final_state": fs},
+            messages=msgs,
+            assistant_content="ok",
+            thinking_enabled=False,
+            policy_fingerprint="policy",
+        )
+        assert result["stored"] and bank._entries[tuple(p + ts)].live_ref_only
+        return list(p + ts)
+
+    cold.foreground_busy = _probe_busy
+    monkeypatch.setattr(ct, "write_file", _traced_write)
+    try:
+        gc.collect()
+        gc.disable()
+        for i in range(5):
+            key_i = api._submit_foreground_model_work(
+                state,
+                _commit,
+                i,
+                batch_key=f"postcommit.stream.final:s{i}",
+            ).result(10)
+            committed_keys.append(key_i)
+            if i == 1:
+                assert peer_queued.wait(5.0)
+                peer_writes, peer_lock_held = peers[0].result(10)
+                assert peer_writes == 1
+                assert peer_lock_held is False
+        # Wait for all 4 evicted-victim immediate spills to complete (without waiting
+        # for the 10 s idle grace on resident s4).
+        assert evicts_done.wait(5.0)
+        outcomes = [
+            r["outcome"]
+            for r in bank.eviction_log
+            if r.get("reason") == "release_write_out"
+        ]
+        assert outcomes == ["written", "written", "written", "written"]
+        assert len(writes) >= 32
+        assert all(
+            is_owner and (not lock_held) and (not pend_held) and (not donor_held)
+            for is_owner, lock_held, pend_held, donor_held, _fg in writes
+        )
+        assert len(polls) > 0 and any(p > 0 for p in polls)
+        assert [r() is not None for r in refs] == [False, False, False, False, True]
+        # Verify evicted victim s0 restores durably from SSD!
+        restored = bank.restore(
+            state.runtime,
+            committed_keys[0] + [999],
+            mode="reference",
+            session_id="s0",
+            hidden_variant="post_norm",
+            template_hash=state.template_hash,
+            mtp_history_policy="cycle",
+            draft_head_identity=state.draft_head_identity,
+            policy_fingerprint="policy",
+            require_mtp_history=False,
+        )
+        assert restored is not None and restored.cache_source == "ssd"
+        assert restored.entry.prefix_len == len(committed_keys[0])
+        assert restored.cache[0].offset == len(committed_keys[0])
+    finally:
+        gc.enable()
+        monkeypatch.setattr(ct, "write_file", orig_write)
+        sch.shutdown(cancel_futures=True)
+        cold.close()
+
+    # Part 2: Committed MTP history 0/4 weakref gate on success, every-2nd-blob
+    # interrupt+resume, supersession, and persistence_max_pending_bytes drop.
+    for mode in ("success", "interrupt_every_2nd", "supersede", "pinned_budget_drop"):
+        cold_m = SessionBankColdTier(
+            base_dir=tmp_path / f"mtp_{mode}",
+            mode="on",
+            min_prefix_tokens=8,
+            block_size=8,
+        )
+        st_m = _postcommit_state()
+        st_m.runtime.one_copy_store = True
+        max_pending = 5000 if mode == "pinned_budget_drop" else 10_000_000
+        sch_m = ModelWorkScheduler(persistence_max_pending_bytes=max_pending)
+        st_m.model_scheduler = sch_m
+        bank_m = SessionBank(
+            max_entries=8,
+            max_bytes=5500,
+            per_session_max_bytes=2000,
+            cold_tier=cold_m,
+        )
+        st_m.sessions.bank = bank_m
+        bank_m.cold_enqueue_dispatch = lambda j, s_ref=sch_m: s_ref.submit_idle_persistence(
+            j,
+            batch_key="ssd.cold_enqueue",
+            coalesce_key=j.coalesce_key,
+            pinned_bytes=getattr(j, "pinned_bytes", 0),
+        )
+        api._wire_cold_tier_to_scheduler(cold_m, sch_m)
+
+        trunk_live: list[weakref.ref] = []
+        mtp_live: list[weakref.ref] = []
+        trunk_snaps: list[weakref.ref] = []
+        mtp_snaps: list[weakref.ref] = []
+        orig_snap_m = bank_m._snapshot_live_ref_for_spill
+
+        def _spy_m(*a, _orig=orig_snap_m, _ts=trunk_snaps, _ms=mtp_snaps, **kw):
+            res = _orig(*a, **kw)
+            if res is not None:
+                _ts.append(weakref.ref(res[0]))
+                if res[1] is not None:
+                    _ms.append(weakref.ref(res[1]))
+            return res
+
+        bank_m._snapshot_live_ref_for_spill = _spy_m  # type: ignore[assignment]
+        blob_count = [0]
+        peer_futs: list[Any] = []
+
+        def _wrap_write(path, *a, _m=mode, _bc=blob_count, _pf=peer_futs, _st=st_m, _sc=sch_m, **kw):
+            if "blobs" in Path(path).parts:
+                assert not _st.lock.locked()
+                _bc[0] += 1
+                if _m == "interrupt_every_2nd" and (_bc[0] % 2 == 0):
+                    _pf.append(_sc.submit_foreground(lambda: _st.lock.locked(), priority=1))
+            return orig_write(path, *a, **kw)
+
+        def _commit_mtp(i: int, sid: str | None = None) -> None:
+            mx.set_default_device(mx.cpu)
+            msgs = [api.ChatMessage(role="user", content=chr(65 + i) * 14)]
+            p = api._encode_messages(
+                st_m.runtime.tokenizer,
+                msgs,
+                enable_thinking=False,
+                add_generation_prompt=True,
+            )
+            ts = _ids("ok")
+            kv = _ToyKV(len(p) + len(ts), seed=i + 1, one_copy=True)
+            mtp_kv = _ToyKV(len(p) + len(ts) - 1, seed=100 + i, one_copy=True)
+            trunk_live.append(weakref.ref(kv))
+            mtp_live.append(weakref.ref(mtp_kv))
+            fs = _final_state(ts)
+            fs.final_trunk_cache = [kv]
+            fs.final_committed_mtp_cache = [mtp_kv]
+            fs.mtp_history_policy = "committed"
+            fs.final_logits = mx.ones((1, 8), mx.float16)
+            fs.final_hidden = mx.ones((1, 1, 8), mx.float16)
+            res = api._store_generation_final_history_snapshot(
+                st_m,
+                session_id=sid or f"s{i}",
+                prompt_ids=p,
+                generated={"tokens": ts, "_final_state": fs},
+                messages=msgs,
+                assistant_content="ok",
+                thinking_enabled=False,
+                policy_fingerprint="policy",
+            )
+            assert res["stored"] and bank_m._entries[tuple(p + ts)].live_ref_only
+
+        monkeypatch.setattr(ct, "write_file", _wrap_write)
+        try:
+            gc.collect()
+            gc.disable()
+            if mode == "pinned_budget_drop":
+                gate = threading.Event()
+                blocker = sch_m.submit_foreground(lambda: gate.wait(5.0))
+                futs = [
+                    api._submit_foreground_model_work(
+                        st_m, _commit_mtp, i, batch_key=f"postcommit.stream.final:s{i}"
+                    )
+                    for i in range(5)
+                ]
+                gate.set()
+                for fut in futs:
+                    fut.result(10)
+                blocker.result(5)
+            elif mode == "supersede":
+                gate = threading.Event()
+                blocker = sch_m.submit_foreground(lambda: gate.wait(5.0))
+                futs = [
+                    api._submit_foreground_model_work(st_m, _commit_mtp, 0, "s0"),
+                    api._submit_foreground_model_work(st_m, _commit_mtp, 1, "s1"),
+                    api._submit_foreground_model_work(st_m, _commit_mtp, 2, "s0"),
+                    api._submit_foreground_model_work(st_m, _commit_mtp, 3, "s2"),
+                    api._submit_foreground_model_work(st_m, _commit_mtp, 4, "s3"),
+                ]
+                gate.set()
+                for fut in futs:
+                    fut.result(10)
+                blocker.result(5)
+            else:
+                for i in range(5):
+                    api._submit_foreground_model_work(
+                        st_m, _commit_mtp, i, batch_key=f"postcommit.stream.final:s{i}"
+                    ).result(10)
+            assert bank_m.flush_persistence(timeout_s=10.0)
+            for pf in peer_futs:
+                assert pf.result(5) is False
+            assert sum(1 for r in trunk_live[:4] if r() is not None) == 0
+            assert sum(1 for r in mtp_live[:4] if r() is not None) == 0
+            assert sum(1 for r in trunk_snaps[:4] if r() is not None) == 0
+            assert sum(1 for r in mtp_snaps[:4] if r() is not None) == 0
+            assert len(bank_m._persistence_deferred_release) == 0
+            outcomes_m = [
+                r["outcome"]
+                for r in bank_m.eviction_log
+                if r.get("reason") == "release_write_out"
+            ]
+            if mode == "success":
+                assert outcomes_m == ["written"] * 4
+            elif mode == "interrupt_every_2nd":
+                assert len(peer_futs) > 0
+                assert outcomes_m == ["written"] * 4
+            elif mode == "supersede":
+                assert sch_m.stats()["persistence_coalesced"] >= 5
+            elif mode == "pinned_budget_drop":
+                assert sch_m.stats()["persistence_budget_dropped"] >= 1
+        finally:
+            gc.enable()
+            monkeypatch.setattr(ct, "write_file", orig_write)
+            sch_m.shutdown(cancel_futures=True)
+            cold_m.close()

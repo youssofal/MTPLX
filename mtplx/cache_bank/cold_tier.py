@@ -1160,6 +1160,8 @@ class SessionBankColdTier:
     SUPPORTS_REQUIRE_MTP_HISTORY = True
     SUPPORTS_REQUIRE_SUFFIX_TOKEN = True
     SUPPORTS_EXACT_ROW_FILTERS = True
+    SUPPORTS_NEAR_EXCLUDED_ENTRY_IDS = True
+    SUPPORTS_REJECTED_ENTRY_IDS_OUT = True
 
     def __init__(
         self,
@@ -2358,6 +2360,8 @@ class SessionBankColdTier:
         min_prefix_len: int = 0,
         preferred_entry_id: str | None = None,
         excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+        rejected_entry_ids_out: set[str] | None = None,
         defer_hit_accounting: bool = False,
     ) -> ColdRestoreRecord | None:
         if self.mode == "off":
@@ -2398,6 +2402,16 @@ class SessionBankColdTier:
                 excluded = {str(eid) for eid in excluded_entry_ids if eid}
                 if excluded:
                     rows = [row for row in rows if str(row["entry_id"]) not in excluded]
+            elif excluded_exact_prefix_lens:
+                excluded_lens = {
+                    int(x) for x in excluded_exact_prefix_lens if int(x) > 0
+                }
+                if excluded_lens:
+                    rows = [
+                        row
+                        for row in rows
+                        if int(row["prefix_len"]) not in excluded_lens
+                    ]
             if preferred_entry_id:
                 target_id = str(preferred_entry_id)
                 for idx, row in enumerate(rows):
@@ -2449,6 +2463,8 @@ class SessionBankColdTier:
                     saw_restore_error = (
                         saw_restore_error or f"ssd_restore_error:{type(exc).__name__}"
                     )
+                    if rejected_entry_ids_out is not None and row["entry_id"]:
+                        rejected_entry_ids_out.add(str(row["entry_id"]))
                     logger.warning(
                         "SessionBank SSD restore failed for entry_id=%s: %s: %s",
                         row["entry_id"],
@@ -2463,6 +2479,8 @@ class SessionBankColdTier:
                     (need_seed_logits and getattr(record, "logits", None) is None)
                     or (need_mtp_hidden and getattr(record, "hidden", None) is None)
                 ):
+                    if rejected_entry_ids_out is not None and record.entry_id:
+                        rejected_entry_ids_out.add(str(record.entry_id))
                     first_ineligible_miss = (
                         first_ineligible_miss or "ssd_missing_mtp_generation_state"
                     )
@@ -2477,6 +2495,8 @@ class SessionBankColdTier:
                         draft_head_identity=draft_head_identity,
                     )
                 ):
+                    if rejected_entry_ids_out is not None and record.entry_id:
+                        rejected_entry_ids_out.add(str(record.entry_id))
                     first_ineligible_miss = (
                         first_ineligible_miss or "ssd_missing_mtp_history"
                     )
@@ -3065,6 +3085,8 @@ class SessionBankColdTier:
         kv_layout: str | None = None,
         compute_mode: str | None = None,
         strict_v3: bool = False,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
     ) -> ColdPrefixRestoreRecord | None:
         # min_restore_point: the lowest point the caller can restore at. A
         # hybrid row restores at its newest recurrent boundary at or below
@@ -3131,11 +3153,25 @@ class SessionBankColdTier:
                 or compute_mode is not None
             )
             first_header_miss: str | None = None
+            excluded_ids = {str(eid) for eid in (excluded_entry_ids or ()) if eid}
+            excluded_lens = frozenset(
+                int(x) for x in (excluded_exact_prefix_lens or ()) if int(x) > 0
+            )
 
             def rank_row(
                 row: sqlite3.Row,
             ) -> (
-                tuple[tuple[int, int, int, int], sqlite3.Row, int, str, int, int | None, bool]
+                tuple[
+                    tuple[int, int, int, int],
+                    sqlite3.Row,
+                    int,
+                    str,
+                    int,
+                    int | None,
+                    bool,
+                    bool,
+                    dict[str, Any] | None,
+                ]
                 | None
             ):
                 nonlocal first_header_miss
@@ -3163,6 +3199,72 @@ class SessionBankColdTier:
                 if not prefix:
                     return None
                 raw_matched = common_prefix_len(tokens, prefix)
+                row_id = str(row["entry_id"] or "")
+                if row_id and excluded_ids:
+                    row_exact_rejected = row_id in excluded_ids
+                elif excluded_lens:
+                    row_exact_rejected = (
+                        len(prefix) in excluded_lens and raw_matched == len(prefix)
+                    )
+                else:
+                    row_exact_rejected = False
+                if row_exact_rejected:
+                    # Rejected exact entry: before any tensor reads, allow it to
+                    # compete ONLY at a verified interior recurrent checkpoint
+                    # strictly below its end (and strictly below the prompt end),
+                    # preserving distinct IDs of the same length.
+                    interior_cap = image_safe_restore_len(
+                        tokens,
+                        min(raw_matched, len(prefix) - 1, len(tokens) - 1),
+                        reforwards_last_token=False,
+                    )
+                    if interior_cap < 2 or interior_cap < int(min_restore_point):
+                        return None
+                    try:
+                        entry_dir = self.base_dir / str(row["entry_dir"])
+                        payload_path = entry_dir / "payload.json"
+                        if not payload_path.exists():
+                            return None
+                        rejected_payload = json.loads(
+                            payload_path.read_text(encoding="utf-8")
+                        )
+                    except Exception:
+                        return None
+                    rejected_spec = rejected_payload.get("payload_spec") or {}
+                    if not bool(rejected_spec.get("has_recurrent", False)):
+                        return None
+                    if not payload_supports_prefix_decode(rejected_spec):
+                        return None
+                    interior_b = _payload_boundary_at_or_below(
+                        rejected_spec,
+                        interior_cap,
+                        token_ids=tokens,
+                        require_hidden=need_committed,
+                    )
+                    if (
+                        interior_b is None
+                        or interior_b >= len(prefix)
+                        or interior_b >= len(tokens)
+                        or interior_b < 2
+                        or interior_b < int(min_restore_point)
+                    ):
+                        return None
+                    interior_kind = (
+                        "near_prefix"
+                        if (len(prefix) - int(interior_b)) <= gap_limit
+                        else "block_prefix"
+                    )
+                    return (
+                        (int(interior_b), int(interior_b), int(interior_b), len(prefix)),
+                        row,
+                        int(interior_b),
+                        interior_kind,
+                        len(prefix),
+                        None,
+                        need_committed,
+                        True,
+                        rejected_payload,
+                    )
                 # Never end a match strictly inside an image span (matches RAM
                 # near-prefix rules); a cut back to an image's start is no
                 # tiny gap and falls through to block rules.
@@ -3245,6 +3347,7 @@ class SessionBankColdTier:
                 else:
                     return None
                 row_possible_matched = max(int(candidate_matched), int(exact_point or 0))
+                preloaded_payload: dict[str, Any] | None = None
                 if exact_point is not None:
                     # Inspect payload.json metadata (zero tensor reads) so
                     # ranking uses the row's true achievable exact checkpoint:
@@ -3257,6 +3360,7 @@ class SessionBankColdTier:
                         payload_path = entry_dir / "payload.json"
                         if payload_path.exists():
                             payload = json.loads(payload_path.read_text(encoding="utf-8"))
+                            preloaded_payload = payload
                             payload_spec = payload.get("payload_spec") or {}
                             if bool(payload_spec.get("has_recurrent", False)):
                                 exact_b = _payload_boundary_at_or_below(
@@ -3286,10 +3390,22 @@ class SessionBankColdTier:
                     len(prefix),
                     exact_point,
                     need_committed,
+                    False,
+                    preloaded_payload,
                 )
 
             ranked: list[
-                tuple[tuple[int, int, int, int], sqlite3.Row, int, str, int, int | None, bool]
+                tuple[
+                    tuple[int, int, int, int],
+                    sqlite3.Row,
+                    int,
+                    str,
+                    int,
+                    int | None,
+                    bool,
+                    bool,
+                    dict[str, Any] | None,
+                ]
             ] = []
             for row in rows:
                 item = rank_row(row)
@@ -3352,7 +3468,17 @@ class SessionBankColdTier:
             saw_below_ram_bar = False
             tried_unshadowed = False
             rows_tried = 0
-            for key, row, candidate_matched, restore_kind, prefix_len, exact_point, need_committed in ranked:
+            for (
+                key,
+                row,
+                candidate_matched,
+                restore_kind,
+                prefix_len,
+                exact_point,
+                need_committed,
+                forbid_complete_full,
+                preloaded_payload,
+            ) in ranked:
                 if rows_tried >= _PREFIX_BOUNDARY_ROWS_TRIED:
                     break
                 row_possible_matched = max(int(key[0]), int(candidate_matched))
@@ -3391,6 +3517,8 @@ class SessionBankColdTier:
                     kv_layout=kv_layout,
                     compute_mode=compute_mode,
                     strict_v3=eff_strict_v3,
+                    preloaded_payload=preloaded_payload,
+                    forbid_complete_full=forbid_complete_full,
                 )
                 if record is not None:
                     return ColdPrefixRestoreRecord(
@@ -5412,6 +5540,7 @@ class SessionBankColdTier:
         compute_mode: str | None = None,
         strict_v3: bool = False,
         preloaded_payload: dict[str, Any] | None = None,
+        forbid_complete_full: bool = False,
     ) -> ColdRestoreRecord | None:
         metadata = dict(row)
         token_ids = self._row_token_ids(row)
@@ -5517,6 +5646,7 @@ class SessionBankColdTier:
                 defer_hit_accounting=defer_hit_accounting,
                 require_committed_mtp=require_committed_mtp,
                 require_suffix_token=require_suffix_token,
+                forbid_complete_full=forbid_complete_full,
             )
         finally:
             staging.release()
@@ -5538,6 +5668,7 @@ class SessionBankColdTier:
         defer_hit_accounting: bool = False,
         require_committed_mtp: bool = False,
         require_suffix_token: bool = False,
+        forbid_complete_full: bool = False,
     ) -> ColdRestoreRecord | None:
         payload_spec = payload["payload_spec"]
         if require_committed_mtp and payload_spec.get("mtp_history_snapshot") is None:
@@ -5565,7 +5696,8 @@ class SessionBankColdTier:
             # interior checkpoint strictly below len(lookup_tokens).
             max_requested = max(requested_prefix, int(exact_restore_tokens or 0))
             is_complete_prefix = (
-                bool(lookup_tokens)
+                not forbid_complete_full
+                and bool(lookup_tokens)
                 and len(token_ids) > 0
                 and len(token_ids) < len(lookup_tokens)
                 and max_requested >= len(token_ids)
@@ -5685,6 +5817,9 @@ class SessionBankColdTier:
                     (has_recurrent and boundary_prefix is None)
                     or not payload_supports_prefix_decode(payload_spec)
                 ):
+                    if forbid_complete_full:
+                        self._set_last_miss("ssd_rejected_exact_no_interior_boundary")
+                        return None
                     decoded = decode_payload(
                         payload_spec,
                         read_tensor,

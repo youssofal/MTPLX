@@ -811,6 +811,16 @@ EVICT_LIVE_REF_CLEAR_CACHE_MIN_BYTES = 256 * 1024 * 1024
 # disk never stalls a request for 30 s while holding RAM; slower writes give up
 # here and the entry is dropped immediately.
 RELEASE_WRITE_OUT_MAX_S = 2.0
+# Budget eviction (_evict_if_needed) hands an unwritten live-ref lease off as
+# an immutable detached COW snapshot to the resumable persistence lane before
+# releasing its live refs (issue #795): alternating sessions (e.g. main agent
+# + subagent) never leave a quiet window for the idle live-ref spill job, so
+# dropping the lease without spilling forces a full cold re-prefill on every
+# switch. The spill runs OUTSIDE any server model lock, yields immediately on
+# every tensor/blob when foreground work is pending, charges its snapshot
+# bytes against the persistence pending-bytes budget, and bounds cumulative
+# active write work to EVICT_WRITE_OUT_MAX_S. 0 disables eviction write-out.
+EVICT_WRITE_OUT_MAX_S = 5.0
 
 
 def _release_write_out_max_s(override: float | None = None) -> float:
@@ -823,6 +833,18 @@ def _release_write_out_max_s(override: float | None = None) -> float:
         except (TypeError, ValueError):
             pass
     return float(RELEASE_WRITE_OUT_MAX_S)
+
+
+def _evict_write_out_max_s(override: float | None = None) -> float:
+    if override is not None:
+        return max(0.0, float(override))
+    raw = os.environ.get("MTPLX_EVICT_WRITE_OUT_MAX_S")
+    if raw is not None and str(raw).strip():
+        try:
+            return max(0.0, float(str(raw).strip()))
+        except (TypeError, ValueError):
+            pass
+    return float(EVICT_WRITE_OUT_MAX_S)
 
 
 def _per_session_max_entries() -> int:
@@ -5390,6 +5412,9 @@ class SessionBank:
         require_block_draft_ring: bool = False,
         min_prefix_len: int = 0,
         entry_id: str | None = None,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+        rejected_entry_ids_out: set[str] | None = None,
     ) -> SessionBankRestore | None:
         """Execute a validated full SSD restore without touching RAM leases.
 
@@ -5434,6 +5459,9 @@ class SessionBank:
             require_block_draft_ring=require_block_draft_ring,
             min_prefix_len=int(min_prefix_len),
             entry_id=entry_id,
+            excluded_entry_ids=excluded_entry_ids,
+            excluded_exact_prefix_lens=excluded_exact_prefix_lens,
+            rejected_entry_ids_out=rejected_entry_ids_out,
         )
 
     def near_prefix_candidates(
@@ -5462,6 +5490,8 @@ class SessionBank:
         require_mtp_history: bool | None = None,
         require_suffix_token: bool = False,
         can_resume_without_suffix: Callable[[SessionBankEntry], bool] | None = None,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
     ) -> list[tuple[SessionBankEntry, int]]:
         """Return entries whose divergence can be restored from a safe boundary.
 
@@ -5876,6 +5906,8 @@ class SessionBank:
             strict_v3=strict_v3,
             require_mtp_history=require_mtp_history,
             require_suffix_token=bool(require_suffix_token),
+            excluded_entry_ids=excluded_entry_ids,
+            excluded_exact_prefix_lens=excluded_exact_prefix_lens,
         )
         if cold_match is not None:
             cold_entry, cold_matched = cold_match
@@ -5997,6 +6029,8 @@ class SessionBank:
         min_restore_point: int = 0,
         require_mtp_history: bool | None = None,
         require_suffix_token: bool = False,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
     ) -> tuple[SessionBankEntry, int] | None:
         if self.cold_tier is None:
             return None
@@ -6044,6 +6078,13 @@ class SessionBank:
             lookup_kwargs["kv_layout"] = kv_layout
             lookup_kwargs["compute_mode"] = compute_mode
             lookup_kwargs["strict_v3"] = bool(strict_v3)
+        if getattr(self.cold_tier, "SUPPORTS_NEAR_EXCLUDED_ENTRY_IDS", False):
+            if excluded_entry_ids:
+                lookup_kwargs["excluded_entry_ids"] = frozenset(excluded_entry_ids)
+            if excluded_exact_prefix_lens:
+                lookup_kwargs["excluded_exact_prefix_lens"] = frozenset(
+                    excluded_exact_prefix_lens
+                )
         result = lookup(
             tokens,
             model_path=model_path,
@@ -6329,6 +6370,10 @@ class SessionBank:
         require_mtp_history: bool | None = None,
         require_block_draft_ring: bool = False,
         prefer_longer_ssd: bool = True,
+        allow_cold_fallback: bool = True,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+        rejected_entry_ids_out: set[str] | None = None,
     ) -> SessionBankRestore | None:
         (
             eff_schema_ver,
@@ -6362,6 +6407,8 @@ class SessionBank:
         refused: SessionBankEntry | None = None
 
         def cold_fallback() -> SessionBankRestore | None:
+            if not allow_cold_fallback:
+                return None
             # Past the lookup, a fallback is the RAM lane refusing the longest
             # prefix it holds. The refusal stays on the record whatever the
             # cold tier serves next (prefill_plan.reread_facts reads it): the
@@ -6396,6 +6443,9 @@ class SessionBank:
                 mtp_cache_factory=mtp_cache_factory,
                 require_mtp_history=require_mtp_history,
                 require_block_draft_ring=require_block_draft_ring,
+                excluded_entry_ids=excluded_entry_ids,
+                excluded_exact_prefix_lens=excluded_exact_prefix_lens,
+                rejected_entry_ids_out=rejected_entry_ids_out,
             )
 
         tokens = as_token_tuple(token_ids)
@@ -6560,6 +6610,9 @@ class SessionBank:
                         require_block_draft_ring=require_block_draft_ring,
                         min_prefix_len=entry.prefix_len + 1,
                         entry_id=str(ssd_meta.get("entry_id") or "") or None,
+                        excluded_entry_ids=excluded_entry_ids,
+                        excluded_exact_prefix_lens=excluded_exact_prefix_lens,
+                        rejected_entry_ids_out=rejected_entry_ids_out,
                     )
                     if cold_win is not None:
                         return cold_win
@@ -8019,6 +8072,9 @@ class SessionBank:
         require_block_draft_ring: bool = False,
         min_prefix_len: int = 0,
         entry_id: str | None = None,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+        rejected_entry_ids_out: set[str] | None = None,
     ) -> SessionBankRestore | None:
         # cache_factory / mtp_cache_factory: the request's cache layout, the same
         # factories restore() hands to its RAM restore.
@@ -8083,8 +8139,18 @@ class SessionBank:
             except (TypeError, ValueError):
                 pass
 
-        excluded_entry_ids: set[str] = set()
+        excluded_ids: set[str] = {
+            str(eid) for eid in (excluded_entry_ids or ()) if eid
+        }
+        excluded_lens: frozenset[int] = frozenset(
+            int(x) for x in (excluded_exact_prefix_lens or ()) if int(x) > 0
+        )
+        supports_rejected_ids_out = bool(
+            getattr(self.cold_tier, "SUPPORTS_REJECTED_ENTRY_IDS_OUT", False)
+        )
         preferred_id = str(entry_id or "") or None
+        if preferred_id and preferred_id in excluded_ids:
+            preferred_id = None
         first_fail_reason: str | None = None
         need_mtp_hidden = require_mtp_history is not False
         committed_history_required = _committed_mtp_history_required(
@@ -8116,8 +8182,12 @@ class SessionBank:
             if supports_row_filters:
                 if preferred_id:
                     attempt_kwargs["preferred_entry_id"] = preferred_id
-                if excluded_entry_ids:
-                    attempt_kwargs["excluded_entry_ids"] = frozenset(excluded_entry_ids)
+                if excluded_ids:
+                    attempt_kwargs["excluded_entry_ids"] = frozenset(excluded_ids)
+                elif excluded_lens and supports_rejected_ids_out:
+                    attempt_kwargs["excluded_exact_prefix_lens"] = excluded_lens
+                if supports_rejected_ids_out and rejected_entry_ids_out is not None:
+                    attempt_kwargs["rejected_entry_ids_out"] = rejected_entry_ids_out
             record = lookup(
                 token_ids,
                 model_path=str(runtime.model_path),
@@ -8151,18 +8221,28 @@ class SessionBank:
                 nonlocal first_fail_reason
                 if first_fail_reason is None:
                     first_fail_reason = reason
+                if rec_id and rejected_entry_ids_out is not None:
+                    rejected_entry_ids_out.add(rec_id)
                 if (
                     supports_row_filters
                     and rec_id
-                    and rec_id not in excluded_entry_ids
+                    and rec_id not in excluded_ids
                 ):
-                    excluded_entry_ids.add(rec_id)
+                    excluded_ids.add(rec_id)
                     return True
                 _finish_cold_failure(first_fail_reason)
                 return False
 
             cold_tokens = as_token_tuple(record.token_ids)
             record_len = len(cold_tokens)
+            if rec_id and rec_id in excluded_ids:
+                if _reject_record("ssd_prefix_excluded"):
+                    continue
+                return None
+            if not excluded_ids and excluded_lens and record_len in excluded_lens:
+                if _reject_record("ssd_prefix_excluded"):
+                    continue
+                return None
             need_seed_logits = need_mtp_hidden or lookup_len <= record_len
             if hidden_variant is not None and (
                 (need_seed_logits and getattr(record, "logits", None) is None)
@@ -8305,6 +8385,8 @@ class SessionBank:
                     )
                 ),
             )
+            if rec_id:
+                setattr(entry, "_cold_entry_id", rec_id)
             if (
                 cold_mtp_ok
                 and entry.mtp_snapshot_epoch is not None
@@ -9312,8 +9394,214 @@ class SessionBank:
                 return entry
         return None
 
+    def _dispatch_evicted_live_ref_spill(
+        self,
+        victim: SessionBankEntry,
+        *,
+        evict_reason: str,
+        max_work_s: float,
+    ) -> bool:
+        """Hand off an evicted live-ref lease as an immutable detached COW
+        snapshot to the resumable persistence lane so SSD writes run OUTSIDE
+        any caller model lock and yield immediately whenever foreground work
+        is pending."""
+        tier = self.cold_tier
+        spill = getattr(tier, "spill_entry", None) if tier is not None else None
+        if not callable(spill) or self.cold_enqueue_dispatch is None:
+            return False
+        rewound = None
+        snapshot = None
+        mtp_snapshot = None
+        view = None
+        try:
+            rewound = self._snapshot_live_ref_for_spill(
+                victim,
+                hydrate_boundaries=None,
+            )
+            if rewound is None:
+                return False
+            snapshot, mtp_snapshot = rewound
+            held_bytes = int(
+                victim.held_nbytes or victim.oversized_nbytes or victim.nbytes or 0
+            )
+            view = replace(
+                victim,
+                cache_snapshot=snapshot,
+                mtp_history_snapshot=mtp_snapshot,
+                nbytes=held_bytes,
+                live_ref_only=False,
+                cache_ref=None,
+                mtp_history_cache_ref=None,
+                gdn_boundaries=list(victim.gdn_boundaries),
+                boundary_aux_state=dict(victim.boundary_aux_state),
+            )
+            key = cold_persistence_key(victim)
+            gen = self._bump_persistence_generation(key)
+            budget_state = {"spent_s": 0.0}
+            dispatched = self._dispatch_persistence(
+                view,
+                lambda v=view, k=key, g=gen, r=evict_reason, b=float(max_work_s), st=budget_state: self._run_evicted_live_ref_spill(
+                    v,
+                    key=k,
+                    generation=g,
+                    evict_reason=r,
+                    max_work_s=b,
+                    budget_state=st,
+                ),
+                key=key,
+                pins=True,
+                generation=gen,
+                immediate=True,
+                release_detached_on_done=True,
+            )
+            if not dispatched:
+                view.release_evicted_payload()
+            return bool(dispatched)
+        except Exception as exc:  # noqa: BLE001
+            if view is not None:
+                view.release_evicted_payload()
+            self.eviction_log.append(
+                {
+                    "reason": "ssd_evict_spill_dispatch_error",
+                    "release_reason": evict_reason,
+                    "session_id": victim.session_id,
+                    "prefix_len": victim.prefix_len,
+                    "token_hash": victim.token_hash,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+            return False
+        finally:
+            rewound = None
+            snapshot = None
+            mtp_snapshot = None
+            view = None
+
+    def _run_evicted_live_ref_spill(
+        self,
+        view: SessionBankEntry,
+        *,
+        key: str,
+        generation: int,
+        evict_reason: str,
+        max_work_s: float,
+        budget_state: dict[str, float],
+    ) -> bool:
+        """Bounded, resumable owner-thread spill of a detached evicted snapshot.
+
+        Runs outside the caller's model lock under ``idle_persistence`` so
+        ``cold_tier.foreground_busy()`` polls pending foreground peers on every
+        tensor/blob boundary and yields immediately via ``ColdEncodeInterrupted``.
+        """
+        if not self._persistence_generation_current(key, generation):
+            view.release_evicted_payload()
+            return False
+        tier = self.cold_tier
+        spill = getattr(tier, "spill_entry", None) if tier is not None else None
+        if not callable(spill):
+            view.release_evicted_payload()
+            return False
+        started = time.perf_counter()
+        outcome = "written"
+        error: str | None = None
+        stored = False
+        rescheduled = False
+        try:
+            self._hydrate_boundaries_for_persistence(view)
+            if not self._persistence_generation_current(key, generation):
+                return False
+            try:
+                stored = bool(
+                    spill(
+                        view,
+                        capabilities=_persistence_capabilities(view),
+                        raise_on_yield=True,
+                    )
+                )
+            except TypeError:
+                stored = bool(spill(view, capabilities=_persistence_capabilities(view)))
+        except ColdEncodeInterrupted:
+            budget_state["spent_s"] = float(budget_state.get("spent_s", 0.0)) + max(
+                0.0, time.perf_counter() - started
+            )
+            if not self._persistence_generation_current(key, generation):
+                stored, outcome = False, "superseded"
+            elif (
+                self.cold_enqueue_dispatch is not None
+                and budget_state["spent_s"] < float(max_work_s)
+            ):
+                try:
+                    rescheduled = bool(
+                        self._dispatch_persistence(
+                            view,
+                            lambda v=view, k=key, g=generation, r=evict_reason, b=float(max_work_s), st=budget_state: self._run_evicted_live_ref_spill(
+                                v,
+                                key=k,
+                                generation=g,
+                                evict_reason=r,
+                                max_work_s=b,
+                                budget_state=st,
+                            ),
+                            key=key,
+                            pins=True,
+                            generation=generation,
+                            immediate=True,
+                            release_detached_on_done=True,
+                        )
+                    )
+                except Exception:
+                    rescheduled = False
+                if rescheduled:
+                    return False
+                stored, outcome = False, "interrupted"
+            else:
+                stored, outcome = False, "deadline"
+        except Exception as exc:  # noqa: BLE001
+            stored, outcome = False, "error"
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            if not rescheduled:
+                view.release_evicted_payload()
+        if stored:
+            view.cold_encode_completed_at = time.monotonic()
+            stored = self.entry_is_durable(view)
+        if not stored and outcome == "written":
+            outcome = "refused"
+        total_elapsed = float(budget_state.get("spent_s", 0.0)) + max(
+            0.0, time.perf_counter() - started
+        )
+        record = {
+            "reason": "release_write_out",
+            "release_reason": evict_reason,
+            "session_id": view.session_id,
+            "prefix_len": view.prefix_len,
+            "token_hash": view.token_hash,
+            "nbytes": int(view.nbytes or view.held_nbytes or 0),
+            "outcome": outcome,
+            "elapsed_s": round(total_elapsed, 3),
+        }
+        if error is not None:
+            record["error"] = error
+        self.eviction_log.append(record)
+        return stored
+
     def _evict_if_needed(self, *, protected_tokens: tuple[int, ...] | None = None) -> None:
         freed_live_ref_bytes = 0
+
+        def _write_out_live_ref_before_evict(
+            target_entry: SessionBankEntry, evict_reason: str
+        ) -> None:
+            if not target_entry.live_ref_only or not self._awaits_queued_write(target_entry):
+                return
+            max_s = _evict_write_out_max_s()
+            if max_s <= 0.0:
+                return
+            self._dispatch_evicted_live_ref_spill(
+                target_entry,
+                evict_reason=evict_reason,
+                max_work_s=max_s,
+            )
+
         try:
             while True:
                 if not self._entries:
@@ -9363,11 +9651,13 @@ class SessionBank:
                             entry.nbytes > self.per_session_max_bytes
                             or entry.nbytes > self.max_bytes
                         ):
+                            evict_reason = reason or CacheMissReason.EVICTED.value
+                            _write_out_live_ref_before_evict(entry, evict_reason)
+                            if self._entries.get(entry.token_ids) is not entry:
+                                continue
                             if entry.live_ref_only and entry.cache_ref is not None:
                                 freed_live_ref_bytes += int(entry.held_nbytes)
-                            self._evict_entry(
-                                entry, reason=reason or CacheMissReason.EVICTED.value
-                            )
+                            self._evict_entry(entry, reason=evict_reason)
                             continue
                     return
                 if not over_budget_only:
@@ -9424,6 +9714,9 @@ class SessionBank:
                             entry.created_at_s,
                         ),
                     )
+                _write_out_live_ref_before_evict(victim, reason)
+                if self._entries.get(victim.token_ids) is not victim:
+                    continue
                 if victim.live_ref_only and victim.cache_ref is not None:
                     freed_live_ref_bytes += int(victim.held_nbytes)
                 self._evict_entry(victim, reason=reason)
@@ -10537,6 +10830,8 @@ class SessionBank:
         key: str | None = None,
         pins: bool = True,
         generation: int | None = None,
+        immediate: bool = False,
+        release_detached_on_done: bool = False,
     ) -> bool:
         """File one idle-lane job for ``entry`` (raises what the dispatcher
         raises): its SSD encode, keyed by ``cold_persistence_key``, or its
@@ -10591,18 +10886,24 @@ class SessionBank:
                     not pins and self._entries.get(target.token_ids) is not target
                 )
                 if gen_stale or lease_superseded:
-                    if (
-                        target_id in self._persistence_deferred_release
-                        and int(self._persistence_active.get(target_id, 0)) <= 0
+                    no_other_holder = (
+                        int(self._persistence_active.get(target_id, 0)) <= 0
                         and not any(
                             self._persistence_pending_pins.get(k, True)
                             and ref() is target
                             for k, ref in self._persistence_pending.items()
                         )
-                    ):
+                    )
+                    if no_other_holder and target_id in self._persistence_deferred_release:
                         stale_deferred = self._persistence_deferred_release.pop(
                             target_id, None
                         )
+                    elif (
+                        no_other_holder
+                        and release_detached_on_done
+                        and self._entries.get(target.token_ids) is not target
+                    ):
+                        stale_deferred = (target, False)
                     stale = True
                 else:
                     stale = False
@@ -10637,6 +10938,12 @@ class SessionBank:
                             deferred = self._persistence_deferred_release.pop(
                                 target_id, None
                             )
+                            if (
+                                deferred is None
+                                and release_detached_on_done
+                                and self._entries.get(target.token_ids) is not target
+                            ):
+                                deferred = (target, False)
                 try:
                     if deferred is not None:
                         deferred_entry, keep_logits = deferred
@@ -10652,6 +10959,8 @@ class SessionBank:
                         self._persistence_done_cv.notify_all()
 
         job.coalesce_key = key
+        if immediate:
+            job.immediate_persistence = True
         if pins:
             # Counted against the dispatcher's pending budget only once the
             # bank has let the entry go: while the bank holds it, the job
@@ -10681,7 +10990,12 @@ class SessionBank:
         try:
             future = dispatch(job)
         except BaseException:
-            self._retire_persistence_pending(key, entry_ref, job_token=job_token)
+            self._retire_persistence_pending(
+                key,
+                entry_ref,
+                job_token=job_token,
+                release_detached=release_detached_on_done,
+            )
             raise
         # A job the dispatcher drops unrun (its pending-bytes budget, or a
         # newer job under the same key) never reaches its own retirement
@@ -10695,7 +11009,12 @@ class SessionBank:
 
             def on_done(done: Any) -> None:
                 if done.cancelled():
-                    self._retire_persistence_pending(key, entry_ref, job_token=job_token)
+                    self._retire_persistence_pending(
+                        key,
+                        entry_ref,
+                        job_token=job_token,
+                        release_detached=release_detached_on_done,
+                    )
                 with self._persistence_done_cv:
                     self._persistence_futures.discard(done)
                     self._persistence_done_cv.notify_all()
@@ -10709,6 +11028,7 @@ class SessionBank:
         entry_ref: "weakref.ref[SessionBankEntry]",
         *,
         job_token: object | None = None,
+        release_detached: bool = False,
     ) -> None:
         """Forget ``key``'s pending job if the map still names ``job_token``
         (or ``entry_ref`` when no token is provided); a newer job keeps its row."""
@@ -10726,15 +11046,21 @@ class SessionBank:
             entry = entry_ref()
             if entry is not None:
                 entry_id = id(entry)
-                if (
-                    entry_id in self._persistence_deferred_release
-                    and int(self._persistence_active.get(entry_id, 0)) <= 0
+                no_other_holder = (
+                    int(self._persistence_active.get(entry_id, 0)) <= 0
                     and not any(
                         self._persistence_pending_pins.get(k, True) and ref() is entry
                         for k, ref in self._persistence_pending.items()
                     )
-                ):
+                )
+                if no_other_holder and entry_id in self._persistence_deferred_release:
                     deferred = self._persistence_deferred_release.pop(entry_id, None)
+                elif (
+                    no_other_holder
+                    and release_detached
+                    and self._entries.get(entry.token_ids) is not entry
+                ):
+                    deferred = (entry, False)
         if deferred is not None:
             deferred_entry, keep_logits = deferred
             if self._entries.get(deferred_entry.token_ids) is not deferred_entry:

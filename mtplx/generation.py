@@ -8110,6 +8110,20 @@ def _restore_is_ssd_source(cand: Any) -> bool:
     return False
 
 
+def _ssd_candidate_is_rejected(
+    cand_len: int,
+    cold_id: Any,
+    rejected_lengths: set[int] | frozenset[int] | None,
+    rejected_entry_ids: set[str] | frozenset[str] | None,
+) -> bool:
+    """Return True if a cold candidate matches a rejected entry ID (preferred)
+    or a legacy length-only exclusion when entry IDs are unavailable."""
+    cid = str(cold_id) if cold_id is not None else ""
+    if cid and rejected_entry_ids:
+        return cid in rejected_entry_ids
+    return bool(rejected_lengths and int(cand_len) in rejected_lengths)
+
+
 def _validate_exact_restored_candidate(
     cand: Any,
     rt: MTPLXRuntime,
@@ -8152,13 +8166,13 @@ def _validate_exact_restored_candidate(
     if cand_len <= int(min_prefix_len) or not (0 < cand_len <= prompt_len):
         return False
     is_ssd = _restore_is_ssd_source(cand)
-    if is_ssd and excluded_ssd_lengths and cand_len in excluded_ssd_lengths:
-        return False
-    if is_ssd and excluded_ssd_entry_ids:
+    if is_ssd:
         _cand_cold_id = (
             getattr(entry, "_cold_entry_id", None) or getattr(entry, "entry_id", None)
         )
-        if _cand_cold_id is not None and str(_cand_cold_id) in excluded_ssd_entry_ids:
+        if _ssd_candidate_is_rejected(
+            cand_len, _cand_cold_id, excluded_ssd_lengths, excluded_ssd_entry_ids
+        ):
             return False
     _strict_identity_bank = require_ssd_exact or isinstance(
         session_bank, _SessionBankClass
@@ -8320,6 +8334,10 @@ def restore_exact_cold_prefix(
                 ckwargs["exclude_cold_prefix_lens"] = frozenset(excluded_exact_prefix_lens)
         if excluded_entry_ids and _accepts_keyword(public_cold, "excluded_entry_ids"):
             ckwargs["excluded_entry_ids"] = frozenset(excluded_entry_ids)
+        if rejected_entry_ids_out is not None and _accepts_keyword(
+            public_cold, "rejected_entry_ids_out"
+        ):
+            ckwargs["rejected_entry_ids_out"] = rejected_entry_ids_out
         try:
             cand = public_cold(rt, bank_match_ids, **ckwargs)
         except Exception:
@@ -8408,6 +8426,10 @@ def restore_exact_cold_prefix(
                 session_bank._restore_cold, "excluded_entry_ids"
             ):
                 cold_kwargs["excluded_entry_ids"] = frozenset(excluded_entry_ids)
+            if rejected_entry_ids_out is not None and _accepts_keyword(
+                session_bank._restore_cold, "rejected_entry_ids_out"
+            ):
+                cold_kwargs["rejected_entry_ids_out"] = rejected_entry_ids_out
             cand = session_bank._restore_cold(rt, bank_match_ids, **cold_kwargs)
         except Exception:
             cand = None
@@ -9972,9 +9994,8 @@ def _restore_near_prefix_prompt_state(
         _entry_cold_id = (
             getattr(entry, "_cold_entry_id", None) or getattr(entry, "entry_id", None)
         )
-        _entry_rejected_ssd = ssd_cache_hit and (
-            entry_len in _rejected_ssd_lens
-            or (_entry_cold_id is not None and str(_entry_cold_id) in _rejected_ssd_ids)
+        _entry_rejected_ssd = ssd_cache_hit and _ssd_candidate_is_rejected(
+            entry_len, _entry_cold_id, _rejected_ssd_lens, _rejected_ssd_ids
         )
         _is_complete_ssd_full = False
         if ssd_cache_hit and matched == entry_len and matched < len(prompt_ids):
@@ -12302,6 +12323,7 @@ def restore_or_prefill_prompt_state(
                 # BEFORE consuming any shorter RAM lease. Rejects invalid/partial
                 # payloads cleanly and records rejected lengths so fallback paths
                 # NEVER re-enter or double-credit the rejected SSD candidate.
+                _prev_rej_ids_count = len(_rejected_ssd_entry_ids)
                 restored = restore_exact_cold_prefix(
                     rt,
                     bank_match_ids,
@@ -12323,7 +12345,10 @@ def restore_or_prefill_prompt_state(
                 )
                 if restored is None:
                     _ssd_exact_rejected = True
-                    if _exact_sel.cold_exact_len > 0:
+                    if (
+                        len(_rejected_ssd_entry_ids) == _prev_rej_ids_count
+                        and _exact_sel.cold_exact_len > 0
+                    ):
                         _rejected_ssd_lengths.add(int(_exact_sel.cold_exact_len))
                 if restored is None and exact_prefix_len < len(prompt_ids):
                     # Winning SSD exact payload was invalid/rejected: re-probe
@@ -12405,6 +12430,8 @@ def restore_or_prefill_prompt_state(
                         _exact_restore_kwargs["excluded_entry_ids"] = frozenset(
                             _rejected_ssd_entry_ids
                         )
+                    if _accepts_keyword(session_bank.restore, "rejected_entry_ids_out"):
+                        _exact_restore_kwargs["rejected_entry_ids_out"] = _rejected_ssd_entry_ids
                 _cand_restored = session_bank.restore(
                     rt,
                     bank_match_ids,
@@ -14808,6 +14835,21 @@ def _effective_draft_sampler(
     return draft_sampler or sampler
 
 
+def _proposal_sampler(draft_sampler: SamplerConfig) -> SamplerConfig:
+    """The draft sampler without presence/frequency penalties.
+
+    The proposal q never needs the count penalties: the probability-ratio
+    accept and the residual use the penalized target p per position (the
+    accept loop rebuilds the counts from the completion plus the in-block
+    drafts before each row), so an unpenalized q only moves acceptance, never
+    the output law. The eager reader already drew without counts. Without the
+    penalties the device draft chains and the fused round accept the sampler.
+    """
+    if draft_sampler.presence_penalty or draft_sampler.frequency_penalty:
+        return replace(draft_sampler, presence_penalty=0.0, frequency_penalty=0.0)
+    return draft_sampler
+
+
 def _sample_adapter_ensemble_q(
     base_logits: mx.array,
     adapter_logits: mx.array,
@@ -16862,9 +16904,8 @@ def _restore_block_draft_near_prefix(
             _entry_cold_id = (
                 getattr(entry, "_cold_entry_id", None) or getattr(entry, "entry_id", None)
             )
-            _entry_rejected_ssd = entry_is_ssd and (
-                entry_len in _rejected_ssd_lens
-                or (_entry_cold_id is not None and str(_entry_cold_id) in _rejected_ssd_ids)
+            _entry_rejected_ssd = entry_is_ssd and _ssd_candidate_is_rejected(
+                entry_len, _entry_cold_id, _rejected_ssd_lens, _rejected_ssd_ids
             )
             _is_complete_ssd_full = False
             _require_strict_interior = False
@@ -17290,9 +17331,7 @@ def block_drafter_request_lane_active(
         return False
     if first_token_logprobs_top_k is not None:
         return False
-    if sampler is not None and (
-        client_controls(sampler) or _has_sampler_penalties(sampler)
-    ):
+    if sampler is not None and client_controls(sampler):
         return False
     if bool(repetition_stop):
         return False
@@ -17411,10 +17450,11 @@ def _maybe_generate_block_draft(
                 lane="block_draft",
             )
 
-    # Never hijack explicit AR / --no-mtp, constrained/logprob/penalty requests,
+    # Never hijack explicit AR / --no-mtp, constrained/logprob requests,
     # or safety-guarded decode loops that do not run inside block_draft
-    # (repetition_stop, loop_guard). ThinkingGuard runs natively inside
-    # generate_block_draft with zero overhead below budget and exact cutoff at budget.
+    # (repetition_stop, loop_guard). ThinkingGuard and presence/frequency
+    # penalties run natively inside generate_block_draft (unpenalized draft
+    # proposal + exact per-position penalized target verify).
     if mode == "ar":
         _note_bypass("ar_mode", include_auto_loaded=False)
         return None
@@ -17429,9 +17469,6 @@ def _maybe_generate_block_draft(
         return None
     if client_controls(sampler):
         _note_bypass("client_controls")
-        return None
-    if _has_sampler_penalties(sampler):
-        _note_bypass("penalties")
         return None
     if bool(repetition_stop):
         _note_bypass("repetition_stop")
@@ -17716,6 +17753,7 @@ def _maybe_generate_block_draft(
                     else list(policies_to_try)
                 )
                 for pol in _cold_policies:
+                    _prev_bd_rej_ids = len(_bd_rejected_ssd_entry_ids)
                     cand = restore_exact_cold_prefix(
                         rt,
                         bank_match_ids,
@@ -17741,13 +17779,14 @@ def _maybe_generate_block_draft(
                         restored = cand
                         break
                     if (
-                        pol == _bd_exact_sel.best_cold_policy
+                        len(_bd_rejected_ssd_entry_ids) == _prev_bd_rej_ids
+                        and pol == _bd_exact_sel.best_cold_policy
                         and _bd_exact_sel.cold_exact_len > 0
                     ):
                         _bd_rejected_ssd_lengths.add(int(_bd_exact_sel.cold_exact_len))
                 if restored is None:
                     _bd_ssd_exact_rejected = True
-                    if _bd_exact_sel.cold_exact_len > 0:
+                    if not _bd_rejected_ssd_entry_ids and _bd_exact_sel.cold_exact_len > 0:
                         _bd_rejected_ssd_lengths.add(int(_bd_exact_sel.cold_exact_len))
                 if restored is None and ram_exact_len < len(prompt_ids):
                     # Winning complete SSD prefix was invalid/partial/rejected:
@@ -17821,6 +17860,10 @@ def _maybe_generate_block_draft(
                         session_bank.restore, "excluded_entry_ids"
                     ):
                         _bd_exact_restore_kwargs["excluded_entry_ids"] = frozenset(
+                            _bd_rejected_ssd_entry_ids
+                        )
+                    if _accepts_keyword(session_bank.restore, "rejected_entry_ids_out"):
+                        _bd_exact_restore_kwargs["rejected_entry_ids_out"] = (
                             _bd_rejected_ssd_entry_ids
                         )
                 for pol in policies_to_try:
@@ -17953,12 +17996,11 @@ def _maybe_generate_block_draft(
                     and not (
                         _bd_ssd_exact_rejected
                         and _cand_is_ssd
-                        and (
-                            cand_len in _bd_rejected_ssd_lengths
-                            or (
-                                _cand_cold_id is not None
-                                and str(_cand_cold_id) in _bd_rejected_ssd_entry_ids
-                            )
+                        and _ssd_candidate_is_rejected(
+                            cand_len,
+                            _cand_cold_id,
+                            _bd_rejected_ssd_lengths,
+                            _bd_rejected_ssd_entry_ids,
                         )
                     )
                     and 0 < cand_len <= len(prompt_ids)
@@ -20981,7 +21023,7 @@ def generate_mtpk(
         penalties=bool(_penalty_bearing_request),
         image_grid_positions=_dense_mrope_request is not None,
     )
-    draft_sampler = _effective_draft_sampler(sampler, draft_sampler)
+    draft_sampler = _proposal_sampler(_effective_draft_sampler(sampler, draft_sampler))
     draft_replay.begin(prompt_ids, sampler=sampler, draft_sampler=draft_sampler, depth=speculative_depth)
     _loop_guard_config = loop_guard_config_from_env(
         bool(loop_guard), tokenizer=getattr(rt, "tokenizer", None)
@@ -23180,7 +23222,8 @@ def generate_mtpk(
         and not online_correction_cache
         and not prompt_correction_cache
         and not target_prefix_verify
-        and not _penalties_active
+        # Penalties do not block the greedy draft chain. The accept loop
+        # compares each draft with the argmax of the penalized row.
         and mtp_cache_policy == "persistent"
         and _mtp_history_uses_committed_cache(mtp_history_policy)
         and _env_enabled_default_on("MTPLX_GREEDY_DRAFT_CHAIN")
@@ -23396,7 +23439,6 @@ def generate_mtpk(
                     "correction_cache",
                     bool(online_correction_cache or prompt_correction_cache),
                 ),
-                ("penalties", bool(_penalties_active)),
                 ("combined_greedy_read", bool(combine_greedy_draft_read)),
                 ("mtp_cache_policy", mtp_cache_policy != "persistent"),
                 (
@@ -23886,6 +23928,10 @@ def generate_mtpk(
                     ),
                 ),
                 ("sampled_chain", _round_lane_sampled and _sampled_chain_plan is None),
+                # The round lane decides on the device from raw rows
+                # (device_verdict / host_round), so it cannot apply counts.
+                # The sampled chain admits penalty requests: keep them off.
+                ("penalties", _round_lane_sampled and _penalties_active),
                 ("dense_sampler", _dense_round and (
                     not _round_lane_sampled or speculative_depth != 3 or _sampled_chain_gate is not None
                     or _resolved_compute_mode != _V3ComputeMode.LOSSLESS
@@ -26120,7 +26166,9 @@ def generate_mtpk(
             and not _steer_active
             and not trace.enabled
             and constraint is None
-            and not _penalties_active
+            # Penalties keep the fused round. Its verify logits go to the
+            # per-row accept loop, which applies the counts (the accept loop
+            # forces the lazy per-row path when _penalties_active).
             and mtp_cache is not None
             and mtp_cache_policy == "persistent"
             and _mtp_history_uses_committed_cache(mtp_history_policy)
@@ -27903,6 +27951,12 @@ def generate_mtpk(
                 if _skip_verify_snapshot() and not family_capture_commit_active:
                     event["snapshot"] = "skipped_capture_commit_required"
                 else:
+                    # Flush any pending deferred GDN commit first, as the block
+                    # round does, so the snapshot holds the true committed GDN
+                    # state. Else an eager short-window commit replays GDN from a
+                    # snapshot that lacks the deferred rows.
+                    if compiled_verify_bank is not None:
+                        compiled_verify_bank.flush_deferred_gdn(cache)
                     started = time.perf_counter()
                     # The family capture lane only rebinds cache slots (never
                     # setitem-mutates), so zero-copy lazy views are COW-safe and
@@ -28685,6 +28739,13 @@ def generate_mtpk(
             else:
                 _row_guard_overlay = None
             if _penalties_active:
+                # Every penalty request takes the lazy per-row path. A new
+                # batched or prefix fast path must not skip the counts.
+                assert (
+                    _batched_target_tokens is None
+                    and target_distribution_batch is None
+                    and target_prefix_tokens is None
+                ), "penalty request reached a batched target path"
                 # Exact per-position prefix counts: committed completion
                 # (incl. this step's primary, already in `tokens`) + the in-block
                 # draft tokens *before* this position. Rebuilt per position so it

@@ -648,6 +648,40 @@ def test_persistence_budget_never_drops_newest_or_unpinned_items():
         scheduler.shutdown(wait=True, cancel_futures=True)
 
 
+def test_zero_byte_resident_enqueue_does_not_drop_newest_oversize_eviction():
+    """Issue #795 (64 GB ratio): a resident 0-byte persistence job arriving right
+    after an oversize evicted lease must not cancel that evicted write-out, while
+    a later charged eviction still drops the older oversize job."""
+    scheduler = _scheduler(persistence_max_pending_bytes=32768)
+    _held, release = _hold_owner(scheduler)
+    try:
+        evicted_main = scheduler.submit_idle_persistence(
+            lambda: None, coalesce_key="main", pinned_bytes=43488
+        )
+        resident_sub = scheduler.submit_idle_persistence(
+            lambda: None, coalesce_key="sub", pinned_bytes=0
+        )
+        stats = scheduler.stats()
+        assert not evicted_main.cancelled()
+        assert not resident_sub.cancelled()
+        assert stats["persistence_pending_bytes"] == 43488
+        assert stats["persistence_budget_dropped"] == 0
+
+        # A newer charged eviction supersedes the older oversize charged job.
+        evicted_next = scheduler.submit_idle_persistence(
+            lambda: None, coalesce_key="next", pinned_bytes=43488
+        )
+        stats2 = scheduler.stats()
+        assert evicted_main.cancelled()
+        assert not resident_sub.cancelled()
+        assert not evicted_next.cancelled()
+        assert stats2["persistence_pending_bytes"] == 43488
+        assert stats2["persistence_budget_dropped"] == 1
+    finally:
+        release.set()
+        scheduler.shutdown(wait=True, cancel_futures=True)
+
+
 def test_zero_persistence_budget_disables_the_cap():
     scheduler = _scheduler(persistence_max_pending_bytes=0)
     _held, release = _hold_owner(scheduler)
