@@ -1301,10 +1301,11 @@ def _apply_model_contract_depth_default(
     cli_flags = getattr(args, "_cli_flags", set()) or set()
     if "depth" in cli_flags:
         return
+    current = getattr(args, "depth", None)
     args.depth = _model_contract_depth(
         inspection,
         profile=profile,
-        fallback=int(getattr(args, "depth", 3)),
+        fallback=3 if current is None else int(current),
     )
 
 

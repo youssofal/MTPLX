@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from mtplx.cli import build_parser
 from mtplx.commands import public
 
 
@@ -93,8 +94,8 @@ class _DepthSeen(Exception):
     pass
 
 
-def _run_path_depth(monkeypatch, tmp_path, runtime, command="run"):
-    """Depth `mtplx run`/`chat` hands to generation when no --depth is given."""
+def _run_path_depth(monkeypatch, tmp_path, runtime, command="run", extra_args=()):
+    """Depth `mtplx run`/`chat`/`ask` hands to generation when no --depth is given."""
     (tmp_path / "mtplx_runtime.json").write_text(json.dumps(runtime))
     inspection = {
         "model_dir": str(tmp_path),
@@ -110,18 +111,10 @@ def _run_path_depth(monkeypatch, tmp_path, runtime, command="run"):
         raise _DepthSeen(args.depth)
 
     monkeypatch.setattr(public, "_apply_in_process_profile", _stop)
-    args = SimpleNamespace(
-        model=str(tmp_path),
-        prompt="hi",
-        temperature=0.6,
-        top_p=0.95,
-        top_k=20,
-        draft_temperature=0.6,
-        draft_top_p=None,
-        draft_top_k=20,
-        depth=3,
-        _cli_flags=set(),
+    args = build_parser().parse_args(
+        [command, "--model", str(tmp_path), "--prompt", "hi", *extra_args]
     )
+    args._cli_flags = {"depth"} if "--depth" in extra_args else set()
     try:
         public._generate_one_shot_public(args, command=command)
     except _DepthSeen as seen:
@@ -129,12 +122,26 @@ def _run_path_depth(monkeypatch, tmp_path, runtime, command="run"):
     raise AssertionError("generation was never reached")
 
 
-@pytest.mark.parametrize("command", ["run", "chat"])
+@pytest.mark.parametrize("command", ["run", "chat", "ask"])
 @pytest.mark.parametrize("declared", [1, 2, 3])
 def test_run_path_uses_pack_declared_depth_default(monkeypatch, tmp_path, command, declared):
     runtime = {"mtp_depth_default": declared, "mtp_depth_max": 3}
     assert _run_path_depth(monkeypatch, tmp_path, runtime, command) == declared
 
 
-def test_run_path_without_declared_default_uses_family_default(monkeypatch, tmp_path):
-    assert _run_path_depth(monkeypatch, tmp_path, {"mtp_depth_max": 3}) == 2
+@pytest.mark.parametrize("command", ["run", "chat", "ask"])
+def test_run_path_without_declared_default_uses_family_default(monkeypatch, tmp_path, command):
+    assert _run_path_depth(monkeypatch, tmp_path, {"mtp_depth_max": 3}, command) == 2
+
+
+def test_run_path_preserves_internal_zero_depth(monkeypatch, tmp_path):
+    """Compatibility fallback to target-only decoding keeps internal depth 0."""
+    inspection = {
+        "model_dir": str(tmp_path),
+        "model_type": "qwen4_moe",
+        "family": "qwen4_moe",
+        "recommended_backend": "qwen4_moe",
+    }
+    args = SimpleNamespace(model=str(tmp_path), depth=0, _cli_flags=set())
+    public._apply_model_contract_depth_default(args, inspection, None)
+    assert args.depth == 0
