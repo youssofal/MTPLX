@@ -378,3 +378,149 @@ def test_dflash2_nano_3_item_end_to_end_with_fast_runtime_and_nemochonk_target()
                         atol=5e-2,
                         rtol=5e-2,
                     )
+
+
+def test_block_draft_target_adapter_nemochonk_verify_partial_rollback_and_next_token() -> None:
+    """Real BlockDraftTargetAdapter prefill -> verify -> partial rejection -> next token on Nano."""
+    from types import SimpleNamespace
+    from mtplx.block_draft.chain import Sampler
+    from mtplx.block_draft.serve_loop import BlockDraftTargetAdapter
+
+    args = ModelArgs(
+        vocab_size=96,
+        hidden_size=64,
+        intermediate_size=128,
+        hybrid_layer_pattern="M-*E",
+        gdp_n_qk_heads=2,
+        gdp_n_v_heads=4,
+        gdp_qk_head_dim=16,
+        gdp_v_head_dim=16,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=32,
+        dsa_index_n_heads=2,
+        dsa_index_head_dim=32,
+        dsa_topk=4,
+        moe_num_experts=4,
+        moe_num_experts_per_tok=2,
+        moe_latent_dim=32,
+        moe_expert_hidden_dim=64,
+        moe_experts_format="dense",
+        mtp_num_layers=0,
+    )
+    mx.random.seed(131)
+    model = Model(args)
+    model.update(
+        tree_unflatten(
+            [
+                (k, (mx.random.normal(v.shape) * 0.08).astype(v.dtype) if v.ndim >= 2 else v)
+                for k, v in tree_flatten(model.parameters())
+            ]
+        )
+    )
+    mx.eval(model.parameters())
+
+    rt = SimpleNamespace(model=model, make_cache=model.make_cache)
+    adapter = BlockDraftTargetAdapter(
+        rt,
+        tap_layers=[0, 1],
+        block_size=4,
+        compiled_verify=False,
+        native_verify=False,
+    )
+    assert adapter.is_nemochonk is True
+    assert adapter.tap_mode == "block_readout"
+
+    prompt = [1, 2, 3, 4]
+    last_logits, prompt_taps = adapter.prefill(prompt, tail=4, reserve_tokens=16)
+    mx.eval(last_logits, prompt_taps)
+    assert last_logits.shape == (args.vocab_size,)
+    assert prompt_taps.shape == (4, 2 * args.hidden_size)
+    assert adapter.length == 4
+
+    # Verify a 4-token candidate block with Nano native sampler (min_p=0.005, top_k=0)
+    # and partially reject (keep=2 of 4), then advance one next token!
+    nano_sampler = Sampler(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
+    step = adapter.verify([3, 5, 7, 11], sampler=nano_sampler, committed_tokens=4)
+    assert step.logits.shape == (4, args.vocab_size)
+    assert step.logits.dtype == mx.float32
+    assert step.taps.shape == (4, 2 * args.hidden_size)
+    assert step.read_plan is None  # min_p=0.005 must not bypass through step_read
+
+    adapter.commit(2, committed_tokens=4)
+    assert adapter.length == 6
+    assert adapter.cache[0].offset == 6
+    assert adapter.cache[1].offset == 6
+
+    next_step = adapter.verify([9], sampler=nano_sampler, committed_tokens=6)
+    adapter.commit(1, committed_tokens=6)
+    assert adapter.length == 7
+
+    # Exact parity against clean single-shot forward on [1, 2, 3, 4, 3, 5, 9]!
+    clean_cache = model.make_cache()
+    clean_logits = model(mx.array([[1, 2, 3, 4, 3, 5, 9]], dtype=mx.int32), cache=clean_cache)
+    mx.eval(next_step.logits, clean_logits)
+    np.testing.assert_allclose(
+        np.array(next_step.logits[0]),
+        np.array(clean_logits[0, -1]),
+        atol=5e-3,
+        rtol=5e-3,
+    )
+
+
+def test_native_min_p_0005_preserved_across_sampling_and_block_draft() -> None:
+    """Verify min_p=0.005 filters logits [0, -6] -> [1.0, 0.0] end-to-end."""
+    from mtplx.block_draft.chain import (
+        Sampler,
+        batched_target_distributions,
+        target_rows,
+    )
+    from mtplx.block_draft.serve_loop import (
+        VerifyStepResult,
+        _accept_verify_step,
+        _sample_single_row,
+        _to_sampler,
+        _to_sampler_config,
+    )
+    from mtplx.sampling import SamplerConfig, SparseDistribution, distribution_from_logits
+
+    cfg = SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
+    s = _to_sampler(cfg)
+    assert s.min_p == pytest.approx(0.005)
+    assert _to_sampler_config(s).min_p == pytest.approx(0.005)
+
+    # 1. sampling.distribution_from_logits([0, -6], T=1, top_p=1, top_k=0, min_p=0.005) == [1.0, 0.0].
+    logits_np = np.array([0.0, -6.0], dtype=np.float32)
+    probs = distribution_from_logits(logits_np, cfg)
+    np.testing.assert_allclose(probs, np.array([1.0, 0.0], dtype=np.float64), atol=0.0)
+
+    # 2. block_draft.chain.target_rows & batched_target_distributions with top_k=2, min_p=0.005.
+    logits_mx = mx.array([[0.0, -6.0]], dtype=mx.float32)
+    s_k2 = Sampler(temperature=1.0, top_p=1.0, top_k=2, min_p=0.005)
+    rows = target_rows(logits_mx, s_k2)
+    assert len(rows) == 1
+    assert rows[0].probability(0) == pytest.approx(1.0)
+    assert rows[0].probability(1) == pytest.approx(0.0)
+
+    b_ids, b_probs = batched_target_distributions(logits_mx, s_k2)
+    mx.eval(b_ids, b_probs)
+    b_map = {int(i): float(p) for i, p in zip(b_ids[0].tolist(), b_probs[0].tolist())}
+    assert b_map[0] == pytest.approx(1.0)
+    assert b_map[1] == pytest.approx(0.0)
+
+    # 3. _sample_single_row & _accept_verify_step never pick filtered token 1 across 200 draws.
+    rng = np.random.default_rng(2026)
+    for _ in range(200):
+        assert _sample_single_row(logits_mx[0], s, rng) == 0
+
+    step = VerifyStepResult(
+        logits=mx.array([[0.0, -6.0], [0.0, -6.0]], dtype=mx.float32),
+        taps=mx.zeros((2, 4), dtype=mx.float32),
+        route="eager",
+    )
+    q_rows = [SparseDistribution(np.array([0, 1]), np.array([0.5, 0.5]), 2)]
+    outcome = _accept_verify_step([1], q_rows, step, s, rng)
+    # Token 1 has p(1)=0.0 under min_p=0.005, so draft [1] MUST be rejected with accept_prob=0.0 and replaced by 0!
+    assert outcome.accepted == 0
+    assert outcome.next_token == 0
+    assert outcome.accept_probabilities == (0.0,)

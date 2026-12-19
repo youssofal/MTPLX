@@ -343,3 +343,52 @@ def test_pixtral_law1_fail_closed_on_missing_vision_tensor(tmp_path: Path) -> No
     )
     with pytest.raises(ValueError, match="Law 1 fail-closed"):
         PixtralVisionTower.from_model_dir(broken_dir)
+
+
+def test_pixtral_transparent_rgba_white_composite_and_area_resize(tmp_path: Path) -> None:
+    import io
+    from PIL import Image
+    from mtplx.vision.pixtral import PIXTRAL_IMAGE_MEAN, PIXTRAL_IMAGE_STD
+
+    cfg = _tiny_vision_cfg(image_size=56, max_image_size=56, patch_size=14, spatial_merge_size=2)
+
+    # 1. Transparent black RGBA image (0, 0, 0, 0) MUST composite onto WHITE (255, 255, 255), not black!
+    rgba_pil = Image.new("RGBA", (28, 28), (0, 0, 0, 0))
+    buf = io.BytesIO()
+    rgba_pil.save(buf, format="PNG")
+    rgba_bytes = buf.getvalue()
+    rgba_path = tmp_path / "transparent.png"
+    rgba_path.write_bytes(rgba_bytes)
+    rgba_np = np.zeros((28, 28, 4), dtype=np.uint8)
+
+    expected_white = np.array(
+        [(1.0 - m) / s for m, s in zip(PIXTRAL_IMAGE_MEAN, PIXTRAL_IMAGE_STD)],
+        dtype=np.float32,
+    ).reshape(3, 1, 1)
+
+    for src in (rgba_pil, rgba_bytes, str(rgba_path), rgba_np):
+        chw, (gh, gw), _ = preprocess_pixtral_image(src, cfg)
+        mx.eval(chw)
+        assert (gh, gw) == (2, 2)
+        np.testing.assert_allclose(
+            np.array(chw),
+            np.broadcast_to(expected_white, (3, 28, 28)),
+            atol=1e-5,
+        )
+
+    # 2. Area resizing (PIL.Image.Resampling.BOX) parity on downscale (112x112 -> 56x56).
+    # Build a 2x2 block checkerboard alternating 0 and 255 -> exact 2x area average is 127.5 (rounds to 128),
+    # whereas BICUBIC introduces ringing/non-uniform edges!
+    arr = np.zeros((112, 112, 3), dtype=np.uint8)
+    arr[0::2, 0::2, :] = 255
+    arr[1::2, 1::2, :] = 255
+    src_pil = Image.fromarray(arr, mode="RGB")
+    chw_down, (gh, gw), _ = preprocess_pixtral_image(src_pil, cfg)
+    mx.eval(chw_down)
+    assert (gh, gw) == (4, 4)
+
+    box_ref = np.asarray(src_pil.resize((56, 56), Image.Resampling.BOX), dtype=np.float32) / 255.0
+    mean = np.array(PIXTRAL_IMAGE_MEAN, dtype=np.float32).reshape(1, 1, 3)
+    std = np.array(PIXTRAL_IMAGE_STD, dtype=np.float32).reshape(1, 1, 3)
+    expected_box = ((box_ref - mean) / std).transpose(2, 0, 1)
+    np.testing.assert_allclose(np.array(chw_down), expected_box, atol=1e-6)

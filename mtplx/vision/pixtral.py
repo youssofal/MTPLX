@@ -22,7 +22,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from mtplx.vision.processing import decode_image
 
@@ -339,11 +339,28 @@ def pixtral_image_placeholder_tokens(
     return tokens
 
 
+def _convert_pixtral_to_rgb(image: Image.Image) -> Image.Image:
+    """Composite transparent images onto white before RGB conversion (Mistral parity)."""
+    if image.mode == "RGB":
+        return image
+    has_alpha = "A" in image.getbands() or "transparency" in image.info
+    if has_alpha:
+        rgba = image.convert("RGBA")
+        white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(white_bg, rgba).convert("RGB")
+    return image.convert("RGB")
+
+
 def preprocess_pixtral_image(
-    image: Image.Image | bytes | str | np.ndarray,
+    image: Image.Image | bytes | str | Path | np.ndarray,
     config: PixtralVisionConfig,
 ) -> tuple[mx.array, tuple[int, int], list[int]]:
-    """Preprocess an image into CHW float32 tensor, ``(grid_h, grid_w)``, and placeholder tokens."""
+    """Preprocess an image into CHW float32 tensor, ``(grid_h, grid_w)``, and placeholder tokens.
+
+    Matches Mistral's Pixtral preprocessor: transparent images are alpha-composited
+    onto white ``(255, 255, 255)`` before RGB conversion, and resizing uses area
+    resampling (``PIL.Image.Resampling.BOX``).
+    """
     if isinstance(image, np.ndarray):
         arr = image
         if arr.ndim == 3 and arr.shape[0] == config.num_channels:
@@ -353,18 +370,21 @@ def preprocess_pixtral_image(
             grid_w = w // int(config.patch_size)
             chw = mx.array(arr.astype(np.float32))
             return chw, (grid_h, grid_w), pixtral_image_placeholder_tokens(grid_h, grid_w, config)
-        pil_img = Image.fromarray(arr.astype(np.uint8)).convert("RGB")
+        pil_img = _convert_pixtral_to_rgb(Image.fromarray(arr.astype(np.uint8)))
     elif isinstance(image, Image.Image):
-        pil_img = image.convert("RGB")
-    elif isinstance(image, (bytes, str)):
-        pil_img = decode_image(image).convert("RGB")
+        pil_img = _convert_pixtral_to_rgb(image)
+    elif isinstance(image, bytes):
+        pil_img = _convert_pixtral_to_rgb(decode_image(image, preserve_alpha=True))
+    elif isinstance(image, (str, Path)):
+        with Image.open(image) as opened:
+            pil_img = _convert_pixtral_to_rgb(ImageOps.exif_transpose(opened))
     else:
         raise TypeError(f"Unsupported image type: {type(image).__name__}")
 
     orig_w, orig_h = pil_img.size
     new_h, new_w, grid_h, grid_w = compute_pixtral_image_grid(orig_h, orig_w, config)
     if (orig_w, orig_h) != (new_w, new_h):
-        pil_img = pil_img.resize((new_w, new_h), Image.Resampling.BICUBIC)
+        pil_img = pil_img.resize((new_w, new_h), Image.Resampling.BOX)
     pixels = np.asarray(pil_img, dtype=np.float32) / 255.0  # [H, W, 3]
     mean = np.array(PIXTRAL_IMAGE_MEAN, dtype=np.float32).reshape(1, 1, 3)
     std = np.array(PIXTRAL_IMAGE_STD, dtype=np.float32).reshape(1, 1, 3)

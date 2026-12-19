@@ -303,13 +303,20 @@ def format_mistral_tool_calls(
 
 
 def format_mistral_tool_result(
-    content: str,
+    content: str | Mapping[str, Any],
     *,
     call_id: Optional[str] = None,
+    include_call_id: bool = False,
 ) -> str:
-    """Format a tool result turn for Tekken v15."""
-    cid_part = f"{MISTRAL_CALL_ID}{call_id}" if call_id else ""
-    return f"{MISTRAL_TOOL_RESULTS}{cid_part}{MISTRAL_TOOL_CONTENT}{content}{MISTRAL_TOOL_RESULTS_END}"
+    """Format a tool result turn for Tekken v15 (no ``[CALL_ID]`` in body by default)."""
+    body = (
+        json.dumps(dict(content), ensure_ascii=False)
+        if isinstance(content, Mapping)
+        else str(content)
+    )
+    if include_call_id and call_id:
+        return f"{MISTRAL_TOOL_RESULTS}{MISTRAL_CALL_ID}{call_id}{MISTRAL_TOOL_CONTENT}{body}{MISTRAL_TOOL_RESULTS_END}"
+    return f"{MISTRAL_TOOL_RESULTS}{body}{MISTRAL_TOOL_RESULTS_END}"
 
 
 class MistralToolCallStreamParser:

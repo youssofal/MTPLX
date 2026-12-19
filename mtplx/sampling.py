@@ -360,7 +360,11 @@ def distribution_from_logits(
         penalty_overlay=penalty_overlay,
     )
     probs = softmax(logits, temperature=config.temperature)
-    return apply_top_p_top_k(probs, top_p=config.top_p, top_k=config.top_k)
+    probs = apply_top_p_top_k(probs, top_p=config.top_p, top_k=config.top_k)
+    min_p = float(getattr(config, "min_p", 0.0) or 0.0)
+    if min_p > 0.0 and config.temperature > 0.0:
+        probs = min_p_filter(probs, min_p)
+    return probs
 
 
 def _probability(distribution: Distribution, token_id: int) -> float:

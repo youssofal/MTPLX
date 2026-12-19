@@ -671,6 +671,7 @@ def _to_sampler(sampler: Sampler | SamplerConfig) -> Sampler:
         temperature=float(sampler.temperature),
         top_p=float(sampler.top_p),
         top_k=int(sampler.top_k),
+        min_p=float(getattr(sampler, "min_p", 0.0) or 0.0),
     )
 
 
@@ -681,7 +682,22 @@ def _to_sampler_config(sampler: Sampler | SamplerConfig) -> SamplerConfig:
         temperature=float(sampler.temperature),
         top_p=float(sampler.top_p),
         top_k=int(sampler.top_k),
+        min_p=float(getattr(sampler, "min_p", 0.0) or 0.0),
     )
+
+
+def _is_nemochonk_model(text_model: Any) -> bool:
+    if text_model is None:
+        return False
+    mt = str(
+        getattr(text_model, "model_type", "")
+        or getattr(getattr(text_model, "args", None), "model_type", "")
+        or ""
+    ).strip().lower()
+    if mt in ("nemochonk", "nemochonk_nano", "mistral_large5", "mistral5"):
+        return True
+    inner = getattr(text_model, "model", None)
+    return type(inner).__name__ == "NemoChonkModel"
 
 
 _SIBLING_DRAFTER_LOGGED: set[tuple[str, str]] = set()
@@ -1585,6 +1601,7 @@ def _forward_prefill_chunk(
     emit_logits: bool,
     logits_keep: int,
     taps: dict[int, Any] | None,
+    tap_mode: str | None = None,
 ) -> mx.array | None:
     """Run one prefill chunk capturing ``taps`` on both patched and unpatched trunks."""
 
@@ -1601,6 +1618,8 @@ def _forward_prefill_chunk(
             kwargs["emit_logits"] = bool(emit_logits)
         if "logits_keep" in params:
             kwargs["logits_keep"] = int(logits_keep)
+        if tap_mode is not None and "tap_mode" in params:
+            kwargs["tap_mode"] = tap_mode
         return text_model(chunk_ids, **kwargs)
 
     # Unpatched mlx-lm hybrid trunk: run the layer loop directly so taps are captured.
@@ -2272,6 +2291,13 @@ def _qwen4_vision_compiled_admitted(
 
 
 def _layer_cache_leaves(entry: Any) -> tuple[str, list[mx.array]] | None:
+    cls_name = type(entry).__name__
+    if cls_name == "NemoChonkGDPCache":
+        leaves = list(getattr(entry, "state_leaves", ()))
+        return ("nemochonk_gdp", leaves) if leaves else None
+    if cls_name == "NemoChonkDSACache":
+        leaves = list(getattr(entry, "state_leaves", ()))
+        return ("nemochonk_dsa", leaves) if leaves else None
     if isinstance(entry, TensorOffsetQSACache):
         leaves = entry.state_leaves
         if any(leaf is None for leaf in leaves):
@@ -2868,6 +2894,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         compiled_verify: bool | None = None,
         native_verify: bool | None = None,
         verify_quiet: bool | None = None,
+        tap_mode: str | None = None,
     ) -> None:
         self.rt = rt
         self.text_model = _text_model_of(rt)
@@ -2878,8 +2905,14 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         self.smode_session = smode_session
 
         args = getattr(self.text_model, "args", None)
+        self.is_nemochonk = _is_nemochonk_model(self.text_model)
+        self.tap_mode: str | None = (
+            tap_mode
+            if tap_mode is not None
+            else ("block_readout" if self.is_nemochonk else None)
+        )
         self.hc_count = int(getattr(args, "hc_count", 1) or 1)
-        self.is_widened = self.hc_count > 1
+        self.is_widened = (self.hc_count > 1) and not self.is_nemochonk
         self.hidden_size = int(
             getattr(args, "hidden_size", 0)
             or self.inner.embed_tokens(mx.array([[0]], dtype=mx.int32)).shape[-1]
@@ -3660,6 +3693,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                 emit_logits=last,
                                 logits_keep=1,
                                 taps=taps,
+                                tap_mode=self.tap_mode,
                             )
                         self.prefill_native_steps = self.prefill_coverage.native_steps
                         _captured = (
@@ -3913,6 +3947,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     emit_logits=True,
                     logits_keep=1,
                     taps=taps_dict,
+                    tap_mode=self.tap_mode,
                 )
             final_logits = logits[:, -1, :] if logits.ndim == 3 else logits
             if taps_dict:
@@ -4009,6 +4044,17 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         self._state_plan = []
         self._shadow = None
 
+        if self.is_nemochonk:
+            # NemoChonk uses native O(1) GDP rollback snapshots + pre-allocated DSA
+            # caches directly via eager native Metal dispatch (no shadow-cache promote).
+            plan: list[tuple[int, str, int]] = []
+            for idx, entry in enumerate(self.cache):
+                info = _layer_cache_leaves(entry)
+                if info is not None:
+                    plan.append((idx, info[0], len(info[1])))
+            self._state_plan = plan
+            self._qsa_trim_entries = []
+            return
         if not self._compiled_enabled:
             return
         # S-Mode TieredRotKVCache runs custom Metal rotated KV attention eagerly.
@@ -6160,6 +6206,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
     def _resolve_read_plan(self, sampler: Sampler) -> tuple[int, float, bool] | None:
         if sampler.greedy:
             return GREEDY_STEP_READ_PLAN
+        if float(getattr(sampler, "min_p", 0.0) or 0.0) > 0.0:
+            return None
         return step_read_plan(_to_sampler_config(sampler))
 
     def _verify_is_quiet(
@@ -6901,46 +6949,71 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         taps_dict: dict[Any, Any] = dict.fromkeys(self.tap_layers)
         if self.is_widened:
             taps_dict["_reduced"] = True
-        with (
-            attention_phase("decode_verify"),
-            model_forward_kind("target_verify"),
-            exact_verify(exact_flag),
-            row_stable_verify(row_stable_flag),
-            self._vision_scope_factory(),
-            _smode_scope(self.smode_session, "small_batch_dense_verify_scope"),
-            _smode_scope(self.smode_session, "tiered_rot_kv_attention_scope"),
-            smode_nax_verify_scope(self.smode_session is not None and self.is_widened),
-        ):
-            if self.is_widened:
-                from ..models.qwen4_exp import verify_capture_scope
-
-                before_states = snapshot_untrimmable_cache_lazy(self.cache).states
-                with verify_capture_scope():
-                    logits = self.text_model(input_ids, cache=self.cache, taps=taps_dict)
-                concatenated_taps = mx.concatenate(
-                    [self._tap_rows(taps_dict[l], l)[0] for l in self.tap_layers],
-                    axis=-1,
-                )
-                self._pending = ("widened", before_states, width)
-            else:
-                _cap_backend = (
-                    "linear_gdn_from_conv_tape"
-                    if _hybrid_conv_tape_supported(self.inner)
-                    else None
-                )
-                logits, captures = forward_with_gdn_capture(
-                    self.text_model,
-                    input_ids,
-                    cache=self.cache,
-                    return_hidden=False,
-                    capture_backend=_cap_backend,
-                    taps=taps_dict,
-                )
+        if self.is_nemochonk:
+            call_kwargs: dict[str, Any] = {
+                "cache": self.cache,
+                "capture_rollback": True,
+                "taps": taps_dict if self.tap_layers else None,
+            }
+            if self.tap_mode is not None:
+                call_kwargs["tap_mode"] = self.tap_mode
+            with (
+                attention_phase("decode_verify"),
+                model_forward_kind("target_verify"),
+                exact_verify(exact_flag),
+                row_stable_verify(row_stable_flag),
+                self._vision_scope_factory(),
+            ):
+                logits = self.text_model(input_ids, **call_kwargs)
+            if self.tap_layers:
                 concatenated_taps = mx.concatenate(
                     [taps_dict[l][0] for l in self.tap_layers],
                     axis=-1,
                 )
-                self._pending = ("hybrid", captures, width)
+            else:
+                concatenated_taps = mx.zeros((width, 0), dtype=logits.dtype)
+            self._pending = ("nemochonk", None, width)
+        else:
+            with (
+                attention_phase("decode_verify"),
+                model_forward_kind("target_verify"),
+                exact_verify(exact_flag),
+                row_stable_verify(row_stable_flag),
+                self._vision_scope_factory(),
+                _smode_scope(self.smode_session, "small_batch_dense_verify_scope"),
+                _smode_scope(self.smode_session, "tiered_rot_kv_attention_scope"),
+                smode_nax_verify_scope(self.smode_session is not None and self.is_widened),
+            ):
+                if self.is_widened:
+                    from ..models.qwen4_exp import verify_capture_scope
+
+                    before_states = snapshot_untrimmable_cache_lazy(self.cache).states
+                    with verify_capture_scope():
+                        logits = self.text_model(input_ids, cache=self.cache, taps=taps_dict)
+                    concatenated_taps = mx.concatenate(
+                        [self._tap_rows(taps_dict[l], l)[0] for l in self.tap_layers],
+                        axis=-1,
+                    )
+                    self._pending = ("widened", before_states, width)
+                else:
+                    _cap_backend = (
+                        "linear_gdn_from_conv_tape"
+                        if _hybrid_conv_tape_supported(self.inner)
+                        else None
+                    )
+                    logits, captures = forward_with_gdn_capture(
+                        self.text_model,
+                        input_ids,
+                        cache=self.cache,
+                        return_hidden=False,
+                        capture_backend=_cap_backend,
+                        taps=taps_dict,
+                    )
+                    concatenated_taps = mx.concatenate(
+                        [taps_dict[l][0] for l in self.tap_layers],
+                        axis=-1,
+                    )
+                    self._pending = ("hybrid", captures, width)
 
         read_out = step_read(logits, read_plan) if read_plan is not None else ()
         greedy_ids = (
@@ -6953,12 +7026,18 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             if read_plan == GREEDY_STEP_READ_PLAN and len(read_out) == 2
             else None
         )
+        cache_eval: list[mx.array] = []
+        if self.is_nemochonk:
+            for entry in self.cache:
+                leaves = getattr(entry, "state_leaves", None)
+                if isinstance(leaves, list):
+                    cache_eval.extend(leaves)
         if greedy_ids is not None and greedy_bad is not None:
-            mx.eval(greedy_ids, greedy_bad, concatenated_taps)
+            mx.eval(greedy_ids, greedy_bad, concatenated_taps, *cache_eval)
         elif read_out:
-            mx.eval(*read_out, concatenated_taps)
+            mx.eval(*read_out, concatenated_taps, *cache_eval)
         else:
-            mx.eval(logits, concatenated_taps)
+            mx.eval(logits, concatenated_taps, *cache_eval)
 
         self.eager_verify_rounds += 1
         progress_heartbeat.tick()
@@ -7016,6 +7095,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     emit_logits=True,
                     logits_keep=1,
                     taps=taps_dict,
+                    tap_mode=self.tap_mode,
                 )
         logits_1d = logits[0, -1, :] if logits.ndim == 3 else logits[-1, :]
         tap_2d: mx.array | None = None
@@ -7105,7 +7185,19 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             self._pending_deferred_caps = None
             self.length = new_len
             return
-        if kind in ("widened", "widened_deferred"):
+        if kind == "nemochonk":
+            trim_n = verified - keep
+            for entry in self.cache:
+                cls_name = type(entry).__name__
+                if cls_name == "NemoChonkGDPCache":
+                    if keep < verified:
+                        entry.rollback_to(keep)
+                    else:
+                        entry.commit_rollback_window()
+                elif cls_name == "NemoChonkDSACache":
+                    if trim_n > 0:
+                        entry.trim(trim_n)
+        elif kind in ("widened", "widened_deferred"):
             ok = self.text_model.model.commit_verified_window(
                 self.cache,
                 pending,
@@ -7174,6 +7266,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 elif isinstance(entry, TensorOffsetKVCache):
                     if isinstance(entry.cache[2], mx.array):
                         async_leaves.append(entry.cache[2])
+                elif type(entry).__name__ == "NemoChonkGDPCache":
+                    async_leaves.extend(entry.state_leaves)
                 elif (
                     hasattr(entry, "cache")
                     and isinstance(entry.cache, list)
@@ -7551,7 +7645,12 @@ def _accept_verify_step(
         return ChainOutcome(len(drafts), int(best[len(drafts)]), accept_probs)
 
     p_rows: list[SparseDistribution] | None = None
-    if step.read_out and step.read_plan is not None and step.read_plan != GREEDY_STEP_READ_PLAN:
+    if (
+        step.read_out
+        and step.read_plan is not None
+        and step.read_plan != GREEDY_STEP_READ_PLAN
+        and float(sampler.min_p) <= 0.0
+    ):
         p_rows = sparse_distributions_from_step_read(
             step.read_out,
             step.read_plan,
@@ -8121,6 +8220,7 @@ def generate_block_draft(
         compiled_verify=compiled_verify,
         native_verify=native_verify,
         verify_quiet=verify_quiet,
+        tap_mode=getattr(spec, "tap_mode", None),
     )
 
     raw_cap_win = (os.environ.get(_CAPTURE_WINDOW_ENV) or "").strip()
@@ -9218,11 +9318,15 @@ def generate_block_draft(
                                 SparseDistribution(cand_np[i], q_np[i], spec.vocab_size)
                                 for i in range(len(active_drafts))
                             ]
-                            p_rows = sparse_distributions_from_step_read(
-                                read_out,
-                                sampled_read_plan,
-                                logits_out,
-                                sampler_cfg,
+                            p_rows = (
+                                sparse_distributions_from_step_read(
+                                    read_out,
+                                    sampled_read_plan,
+                                    logits_out,
+                                    sampler_cfg,
+                                )
+                                if float(draft_sampler.min_p) <= 0.0
+                                else None
                             )
                             if p_rows is None:
                                 p_rows = target_rows(logits_out[0], draft_sampler)

@@ -19,7 +19,11 @@ Tests run purely on small synthetic weights (zero full checkpoint load):
 
 from __future__ import annotations
 
+import dataclasses
+import importlib.util
 import math
+import pathlib
+import sys
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -38,17 +42,29 @@ from mtplx.models.nemochonk import (
     NemoChonkGDPCache,
     NemoChonkKernelHooks,
     NemoChonkLatentMoE,
+    NemoChonkMXFP8Linear,
     NemoChonkSModeConfig,
     NemoChonkSwitchLinear,
     WideResidualConnection,
     WideResidualReadout,
+    _compute_lm_head_logits,
+    build_nemochonk_kernel_hooks,
     clamped_relu2,
     dequantize_fp8_e4m3_group,
     get_nemochonk_kernels,
     install_nemochonk_kernels,
+    map_nemochonk_weight_name,
+    nemochonk_decline_counters,
+    nemochonk_native_route_status,
+    nemochonk_reference_mode,
     parse_hybrid_layer_pattern,
     quantize_fp8_e4m3_group,
+    quantize_weight_to_mxfp8,
+    require_nemochonk_native_route,
+    reset_nemochonk_decline_counters,
+    reset_nemochonk_kernel_discovery,
     rms_norm_gated_mamba2,
+    translate_nemochonk_precision_map,
 )
 from mtplx.quant_hadamard import (
     HadamardRotatedQuantizedLinear,
@@ -410,7 +426,8 @@ def test_dsa_fp8_roundtrip_and_exact_cache_byte_budget() -> None:
     recon = dequantize_fp8_e4m3_group(codes, scales)
     np.testing.assert_allclose(np.array(recon), np.array(vals), atol=0.1, rtol=0.08)
 
-    # 3. Verify sparse top-k selection (L > topk=3) + exact trim(n) rollback.
+    # 3. Verify sparse top-k selection (L > topk=3), pre-allocated native row layout,
+    #    exact active_nbytes() budget, B=2 independent sequence histories, and trim(n) rollback.
     args = _tiny_args(hybrid_layer_pattern="*", dsa_topk=3, mtp_num_layers=0)
     model = _init_random_model(args, seed=31)
     ids = mx.array([[1, 5, 9, 13, 17, 21, 25, 29, 33]], dtype=mx.int32)
@@ -418,18 +435,16 @@ def test_dsa_fp8_roundtrip_and_exact_cache_byte_budget() -> None:
     _ = model(ids[:, :6], cache=cache_a)
     _ = model(ids[:, 6:9], cache=cache_a)
     assert cache_a[0].offset == 9
-    # Verify actual stored byte count matches bytes_per_token() * L.
     dsa_c = cache_a[0]
     assert isinstance(dsa_c, NemoChonkDSACache)
-    actual_bytes = (
-        dsa_c.k_cache.nbytes
-        + dsa_c.v_cache.nbytes
-        + dsa_c.k_scales.nbytes
-        + dsa_c.v_scales.nbytes
-        + dsa_c.idx_k_cache.nbytes
-        + dsa_c.idx_k_scales.nbytes
-    )
-    assert actual_bytes == dsa_c.bytes_per_token() * 9
+    # Pre-allocated capacity avoids O(L^2) step-wise concat while active_nbytes tracks live rows.
+    assert dsa_c.kv_cache is not None and dsa_c.kv_cache.dtype == mx.uint8
+    assert dsa_c.kv_cache.shape[1] >= 9
+    expected_kv_row_b = 2 * dsa_c.head_dim + 8 * (dsa_c.head_dim // dsa_c.kv_group_size)
+    assert dsa_c.kv_cache.shape[2] == expected_kv_row_b
+    assert dsa_c.idx_k_cache is not None and dsa_c.idx_k_cache.dtype == mx.uint8
+    assert dsa_c.idx_k_cache.shape[2] == dsa_c.index_head_dim + 4
+    assert dsa_c.active_nbytes() == dsa_c.bytes_per_token() * 9
 
     assert dsa_c.trim(2) == 2
     assert dsa_c.offset == 7
@@ -441,6 +456,19 @@ def test_dsa_fp8_roundtrip_and_exact_cache_byte_budget() -> None:
     logits_clean = model(next_tok, cache=cache_b)
     mx.eval(logits_trimmed, logits_clean)
     np.testing.assert_allclose(np.array(logits_trimmed), np.array(logits_clean), atol=1e-4, rtol=1e-4)
+
+    # Batch B=2 independent histories must match per-sequence B=1 runs exactly.
+    ids_b2 = mx.array(
+        [[1, 5, 9, 13, 17, 21], [2, 6, 10, 14, 18, 22]], dtype=mx.int32
+    )
+    c_b2 = model.make_cache()
+    out_b2 = model(ids_b2, cache=c_b2)
+    c_0, c_1 = model.make_cache(), model.make_cache()
+    out_0 = model(ids_b2[0:1], cache=c_0)
+    out_1 = model(ids_b2[1:2], cache=c_1)
+    mx.eval(out_b2, out_0, out_1)
+    np.testing.assert_allclose(np.array(out_b2[0:1]), np.array(out_0), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(np.array(out_b2[1:2]), np.array(out_1), atol=1e-4, rtol=1e-4)
 
 
 def test_latent_moe_post_agg_rmsnorm_order_and_shared_shortcut_separation() -> None:
@@ -623,19 +651,22 @@ def test_sanitize_per_expert_mxfp4_release_and_strict_load() -> None:
 
     # Build a synthetic official consolidated weight dict from ref_model's weights
     # (converting stacked uint32 MXFP4 back to per-expert uint8 as stored in HF shards).
+    b0 = ref_model.model.layers[0]
+    wq_shape = b0.self_attn.wq.weight.shape
+    wq_qscale = mx.full((int(wq_shape[0]), int(wq_shape[1]) // 32), 0.125, dtype=mx.float32)
+
     raw: dict[str, mx.array] = {
         "tok_embeddings.weight": ref_model.model.embed_tokens.weight,
         "norm.weight": ref_model.model.norm.weight,
         "output.weight": ref_model.lm_head.weight,
         "wide_residual_readout.read_logit": ref_model.model.wide_residual_readout.read_logit,
-        # Vision + qscale_weight tensors that sanitize must drop cleanly.
+        # Vision tensors dropped by text sanitize; real 2D qscale_weight preserved into MXFP8!
         "vision_encoder.patch_conv.weight": mx.zeros((4, 3, 2, 2), dtype=mx.bfloat16),
         "vision_language_adapter.w_in.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
-        "layers.0.attention.wq.qscale_weight": mx.ones((1,), dtype=mx.float32),
+        "layers.0.attention.wq.qscale_weight": wq_qscale,
     }
 
     # Block 0 (sublayer 0 GDP + sublayer 1 dense FFN)
-    b0 = ref_model.model.layers[0]
     raw["layers.0.attention_connection.reader.read_logit"] = b0.attention_wide_residual.read_logit
     raw["layers.0.attention_connection.writer.write_logit"] = b0.attention_wide_residual.write_logit
     raw["layers.0.attention_connection.writer.discount.retention_logit"] = (
@@ -716,191 +747,229 @@ def test_sanitize_per_expert_mxfp4_release_and_strict_load() -> None:
             raw[f"mtp_layers.0.experts.{e}.{proj}.weight"] = sw.weight[e].view(mx.uint8)
             raw[f"mtp_layers.0.experts.{e}.{proj}.weight_scale"] = sw.scales[e]
 
-    # Keep a copy to also test skip_mtp=True.
+    # Keep copies to test both default MXFP8 qscale_weight preservation and explicit drop_qscale_weight=True.
+    raw_drop_qscale = dict(raw)
     raw_no_mtp = dict(raw)
 
-    loaded = Model(args)
-    sanitized = loaded.sanitize(raw)
-    # Source dict must be completely popped/released to cap load RAM.
-    assert len(raw) == 0
-    assert sanitized["model.layers.1.mlp.w1.weight"].dtype == mx.uint32
-    assert sanitized["model.layers.1.mlp.w1.scales"].dtype == mx.uint8
-    assert not any("vision" in k or "qscale_weight" in k for k in sanitized)
+    # 1. Default sanitize(drop_qscale_weight=False) preserves & consumes qscale_weight into NemoChonkMXFP8Linear!
+    loaded_mxfp8 = Model(args)
+    san_mxfp8 = loaded_mxfp8.sanitize(raw)
+    assert len(raw) == 0  # Source dict completely popped/released to cap load RAM.
+    assert san_mxfp8["model.layers.1.mlp.w1.weight"].dtype == mx.uint32
+    assert san_mxfp8["model.layers.1.mlp.w1.scales"].dtype == mx.uint8
+    assert san_mxfp8["model.layers.0.self_attn.wq.weight"].dtype == mx.uint32
+    assert san_mxfp8["model.layers.0.self_attn.wq.scales"].dtype == mx.uint8
+    assert not any("vision" in k or "qscale_weight" in k for k in san_mxfp8)
+    loaded_mxfp8.load_weights(list(san_mxfp8.items()), strict=True)
+    assert isinstance(loaded_mxfp8.model.layers[0].self_attn.wq, NemoChonkMXFP8Linear)
+    ids = mx.array([[2, 5, 8, 11]], dtype=mx.int32)
+    out_mxfp8 = loaded_mxfp8(ids)
+    mx.eval(out_mxfp8)
+    assert out_mxfp8.shape == (1, 4, args.vocab_size) and np.all(np.isfinite(np.array(out_mxfp8)))
 
+    # 2. Explicit drop_qscale_weight=True keeps dense BF16 parity against ref_model.
+    loaded = Model(args)
+    sanitized = loaded.sanitize(raw_drop_qscale, drop_qscale_weight=True)
+    assert len(raw_drop_qscale) == 0
     loaded.load_weights(list(sanitized.items()), strict=True)
     mx.eval(loaded.parameters())
-
-    ids = mx.array([[2, 5, 8, 11]], dtype=mx.int32)
     np.testing.assert_allclose(np.array(loaded(ids)), np.array(ref_model(ids)), atol=1e-5, rtol=1e-5)
 
+    # 3. skip_mtp=True strips MTP cleanly.
     loaded_no_mtp = Model(args)
-    san_no_mtp = loaded_no_mtp.sanitize(raw_no_mtp, skip_mtp=True)
+    san_no_mtp = loaded_no_mtp.sanitize(raw_no_mtp, skip_mtp=True, drop_qscale_weight=True)
     assert loaded_no_mtp.mtp is None
     assert not any(k.startswith("mtp.") for k in san_no_mtp)
     loaded_no_mtp.load_weights(list(san_no_mtp.items()), strict=True)
 
 
-def test_n9_kernel_hooks_dispatch_and_reset() -> None:
-    args = _tiny_args(hybrid_layer_pattern="M-*E", mtp_num_layers=0)
+def test_n9_kernel_hooks_dispatch_admission_and_real_n9_binding() -> None:
+    # 1. Verify loud admission check when N9 hooks are missing.
+    install_nemochonk_kernels(None)
+    reset_nemochonk_decline_counters()
+    status_missing = nemochonk_native_route_status()
+    assert status_missing["native_ready"] is False
+    assert len(status_missing["missing_hooks"]) == 14
+    with pytest.raises(RuntimeError, match="NemoChonk native Metal route unavailable before admission"):
+        require_nemochonk_native_route()
+    assert nemochonk_decline_counters().get("admission_native_route_missing", 0) == 1
+
+    # 2. Bind directly to exact N9 module signatures (stub contract test + NO double norm on MoE!).
+    args = _tiny_args(
+        hybrid_layer_pattern="M-*E",
+        num_attention_heads=16,
+        num_key_value_heads=1,
+        head_dim=256,
+        dsa_index_n_heads=4,
+        dsa_index_head_dim=128,
+        dsa_topk=4,
+        hidden_size=256,
+        intermediate_size=512,
+        gdp_n_qk_heads=4,
+        gdp_n_v_heads=8,
+        gdp_qk_head_dim=64,
+        gdp_v_head_dim=64,
+        moe_num_experts=16,
+        moe_num_experts_per_tok=4,
+        moe_latent_dim=128,
+        moe_expert_hidden_dim=256,
+        moe_experts_format="mxfp4",
+        mtp_num_layers=0,
+    )
     model = _init_random_model(args, seed=71)
-    ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
-    ref_logits = model(ids)
-    mx.eval(ref_logits)
+    # Cast floating trunk weights (including 1D norm/conv weights) to bfloat16, keeping FP32 logits/biases/decay params.
+    fp32_keep = ("read_logit", "write_logit", "retention_logit", "A_log", "dt_bias", "router_biases")
+    model.update(
+        tree_unflatten(
+            [
+                (
+                    k,
+                    v.astype(mx.bfloat16)
+                    if (v.dtype == mx.float32 and not any(k.endswith(s) for s in fp32_keep))
+                    else v,
+                )
+                for k, v in tree_flatten(model.parameters())
+            ]
+        )
+    )
+    mx.eval(model.parameters())
 
+    # Try importing real N9 modules (either installed in mtplx.kernels or in sibling v33-n9 worktree).
+    n9_mods: dict[str, object] = {}
+    n9_names = ("nemochonk_gdp", "nemochonk_dsa", "nemochonk_moe", "nemochonk_lm_head")
+    n9_wt = pathlib.Path("/Users/youssof/Projects/mtplx.wt/v33-n9/mtplx/kernels")
+    for mod_name in n9_names:
+        try:
+            n9_mods[mod_name] = __import__(f"mtplx.kernels.{mod_name}", fromlist=[mod_name])
+        except ImportError:
+            cand = n9_wt / f"{mod_name}.py"
+            if cand.is_file():
+                spec = importlib.util.spec_from_file_location(f"_real_n9_{mod_name}", cand)
+                assert spec is not None and spec.loader is not None
+                loaded_mod = importlib.util.module_from_spec(spec)
+                sys.modules[f"_real_n9_{mod_name}"] = loaded_mod
+                spec.loader.exec_module(loaded_mod)
+                n9_mods[mod_name] = loaded_mod
+
+    if len(n9_mods) == 4 and mx.metal.is_available() and mx.default_device() == mx.gpu:
+        hooks = build_nemochonk_kernel_hooks(
+            gdp_mod=n9_mods["nemochonk_gdp"],
+            dsa_mod=n9_mods["nemochonk_dsa"],
+            moe_mod=n9_mods["nemochonk_moe"],
+            lm_head_mod=n9_mods["nemochonk_lm_head"],
+            requires_metal_gpu=True,
+        )
+        try:
+            install_nemochonk_kernels(hooks)
+            reset_nemochonk_decline_counters()
+            assert nemochonk_native_route_status(args)["native_ready"] is True
+            require_nemochonk_native_route(args)
+
+            # 2a. Tight per-submodule native N9 vs pure-MLX reference parity (<= 1 BF16 ULP).
+            x_sub = model.model.embed_tokens(mx.array([[1, 2, 3, 4, 5, 6]], dtype=mx.int32))
+            s_sub = mx.repeat(x_sub[:, :, None, :], 3, axis=2)
+            b0, b1 = model.model.layers[0], model.model.layers[1]
+            for sub_name, sub_fn, tol in (
+                ("wide_read_norm", lambda: b0.attention_wide_residual.read_normed(s_sub, b0.input_layernorm), 2e-2),
+                ("wide_write", lambda: b0.attention_wide_residual.write(s_sub, x_sub), 1e-3),
+                ("gdp_attn", lambda: b0.self_attn(x_sub, cache=model.make_cache()[0]), 4e-2),
+                ("dsa_attn", lambda: b1.self_attn(x_sub, cache=model.make_cache()[1])[0], 5e-2),
+                ("moe", lambda: b1.mlp(x_sub, x_sub, x_sub), 5e-2),
+                ("lm_head_f32", lambda: _compute_lm_head_logits(model.lm_head, x_sub, unemb_logits_in_fp32=True), 1e-5),
+            ):
+                with nemochonk_reference_mode(False):
+                    got_sub = sub_fn()
+                    mx.eval(got_sub)
+                with nemochonk_reference_mode(True):
+                    ref_sub = sub_fn()
+                    mx.eval(ref_sub)
+                np.testing.assert_allclose(
+                    np.array(got_sub.astype(mx.float32)),
+                    np.array(ref_sub.astype(mx.float32)),
+                    atol=tol,
+                    rtol=tol,
+                    err_msg=f"N9 native vs reference mismatch on {sub_name}",
+                )
+
+            # 2b. Full-model native N9 prefill(6) -> verify(3, rollback) -> rollback_to(1) + trim(2) -> next(1)!
+            c_gpu = model.make_cache()
+            ids_pre = mx.array([[1, 2, 3, 4, 5, 6]], dtype=mx.int32)
+            ids_ver = mx.array([[7, 8, 9]], dtype=mx.int32)
+            ids_nxt = mx.array([[10]], dtype=mx.int32)
+            l_pre = model(ids_pre, cache=c_gpu)
+            _ = model(ids_ver, cache=c_gpu, capture_rollback=True)
+            c_gpu[0].rollback_to(1)
+            c_gpu[1].trim(2)
+            l_nxt = model(ids_nxt, cache=c_gpu)
+            mx.eval(l_pre, l_nxt)
+
+            assert nemochonk_decline_counters() == {}
+            assert c_gpu[1].kv_cache is not None and c_gpu[1].kv_cache.shape[2] == 528
+            assert c_gpu[1].idx_k_cache is not None and c_gpu[1].idx_k_cache.shape[2] == 132
+
+            # Native rollback parity against clean native forward without rollback (tight!).
+            c_gpu_clean = model.make_cache()
+            l_gpu_clean = model(mx.array([[1, 2, 3, 4, 5, 6, 7, 10]], dtype=mx.int32), cache=c_gpu_clean)
+            mx.eval(l_gpu_clean)
+            np.testing.assert_allclose(
+                np.array(l_nxt), np.array(l_gpu_clean[:, -1:, :]), atol=2e-2, rtol=2e-2
+            )
+            # Confirm all 4 real N9 kernel modules recorded active dispatches.
+            assert n9_mods["nemochonk_gdp"].route_counters()["gdp_fused_step"] > 0
+            assert n9_mods["nemochonk_gdp"].route_counters()["gdp_rollback_o1"] > 0
+            assert n9_mods["nemochonk_dsa"].route_counters()["dsa_topk_select"] > 0
+            assert n9_mods["nemochonk_dsa"].route_counters()["dsa_sparse_mqa_decode"] > 0
+            assert n9_mods["nemochonk_moe"].route_counters()["moe_router_topk"] > 0
+            assert n9_mods["nemochonk_moe"].route_counters()["moe_weighted_sum_rmsnorm"] > 0
+            assert n9_mods["nemochonk_lm_head"].route_counters()["lm_head_f32_decode"] > 0
+        finally:
+            install_nemochonk_kernels(None)
+
+    # 3. Verify stub contract enforces NO double norm on moe_mxfp4_latent_forward and 2-arg lm_head_f32.
     called: dict[str, int] = {}
+    moe_norm_sentinel = mx.full((1, 128), 3.25, dtype=mx.bfloat16)
 
-    def _bump(name: str) -> None:
-        called[name] = called.get(name, 0) + 1
+    def _spy_moe_fwd(
+        z_latent, w1_p, w1_s, w2_p, w2_s, topk_ids, topk_weights, norm_w, *, clamp_scale=16.0, round_clamped_io=True, eps=1e-5
+    ):
+        called["moe_mxfp4_latent_forward"] = called.get("moe_mxfp4_latent_forward", 0) + 1
+        # Return non-unit RMS sentinel: if N8 applies routed_expert_norm a second time,
+        # RMS would be forced back to ~1.0 and up_proj output would diverge drastically!
+        return mx.broadcast_to(moe_norm_sentinel, z_latent.shape)
 
-    # Delegate each hook back to exact reference math while recording invocation.
-    def _wide_read_rms(streams, rl, w, eps):
-        _bump("wide_read_rms_norm")
-        r = mx.sigmoid(rl.astype(mx.float32)).reshape(1, 1, -1, 1)
-        y = mx.sum(streams.astype(mx.float32) * r, axis=-2).astype(streams.dtype)
-        return mx.fast.rms_norm(y, w, eps)
+    def _spy_lm_head(x, weight):
+        called["lm_head_f32"] = called.get("lm_head_f32", 0) + 1
+        return x.astype(mx.float32) @ weight.astype(mx.float32).T
 
-    def _wide_read2_rms(streams, rl1, w1, eps1, rl2, w2, eps2):
-        _bump("wide_read2_rms_norm")
-        r1 = mx.sigmoid(rl1.astype(mx.float32)).reshape(1, 1, -1, 1)
-        r2 = mx.sigmoid(rl2.astype(mx.float32)).reshape(1, 1, -1, 1)
-        sf = streams.astype(mx.float32)
-        y1 = mx.fast.rms_norm(mx.sum(sf * r1, axis=-2).astype(streams.dtype), w1, eps1)
-        y2 = mx.fast.rms_norm(mx.sum(sf * r2, axis=-2).astype(streams.dtype), w2, eps2)
-        return y1, y2
-
-    def _wide_write(streams, update, wl, ret, max_forget):
-        _bump("wide_write")
-        w = (2.0 * mx.sigmoid(wl.astype(mx.float32))).reshape(1, 1, -1, 1)
-        r = (1.0 - max_forget * mx.sigmoid(-ret.astype(mx.float32))).reshape(1, 1, -1, 1)
-        return (streams.astype(mx.float32) * r + update.astype(mx.float32)[..., None, :] * w).astype(
-            streams.dtype
-        )
-
-    def _gdp_gates(decay_raw, beta_raw, a_log, dt_bias, lower_bound):
-        _bump("gdp_gates")
-        ld = -mx.exp(a_log.astype(mx.float32)) * nn.softplus(
-            decay_raw.astype(mx.float32) + dt_bias.astype(mx.float32)
-        )
-        if lower_bound is not None:
-            ld = mx.maximum(ld, float(lower_bound))
-        return ld, mx.sigmoid(beta_raw.astype(mx.float32))
-
-    def _gdp_conv(mixed_qkv, conv_w, prev_state):
-        _bump("gdp_conv1d_silu")
-        B, T, C = mixed_qkv.shape
-        K = conv_w.shape[1]
-        conv_in = mx.concatenate([prev_state, mixed_qkv], axis=1)
-        w = conv_w.astype(mx.float32)
-        acc = mx.zeros((B, T, C), dtype=mx.float32)
-        for j in range(K):
-            acc = acc + conv_in[:, j : j + T, :].astype(mx.float32) * w[:, j]
-        return nn.silu(acc).astype(mixed_qkv.dtype), mx.contiguous(conv_in[:, -(K - 1) :, :]), conv_in
-
-    def _gdp_hh(q, k, v, log_decay, beta, state, capture):
-        _bump("gdp_householder_step")
-        return model.model.layers[0].self_attn._householder_recurrence_ref(
-            q, k, v, log_decay, beta, state, capture_snapshots=capture
-        )
-
-    def _rms_mamba2(x, gate, w, eps, gs):
-        _bump("rms_norm_gated_mamba2")
-        gated = x.astype(mx.float32) * nn.silu(gate.astype(mx.float32))
-        y = gated.reshape(*x.shape[:-1], -1, gs)
-        y = y * mx.rsqrt(mx.mean(y * y, axis=-1, keepdims=True) + eps)
-        return (y.reshape(x.shape) * w.astype(mx.float32)).astype(x.dtype)
-
-    def _dsa_idx(q_fp8, q_s, weights, k_fp8, k_s, offset):
-        _bump("dsa_indexer_scores")
-        qf = dequantize_fp8_e4m3_group(q_fp8, q_s[..., None]).astype(mx.float32)
-        kf = dequantize_fp8_e4m3_group(k_fp8, k_s[..., None]).astype(mx.float32)
-        dots = mx.einsum("bthd,bld->bthl", qf, kf)
-        return mx.sum(mx.maximum(dots, 0.0) * weights.astype(mx.float32)[..., None], axis=2)
-
-    def _dsa_mqa(q, kv_packed, kv_scales, topk_idx, scale):
-        _bump("dsa_sparse_mqa_attend")
-        k_q = kv_packed[:, :, 0, :]
-        v_q = kv_packed[:, :, 1, :]
-        k_s = kv_scales[:, :, 0, :]
-        v_s = kv_scales[:, :, 1, :]
-        kf = dequantize_fp8_e4m3_group(k_q, k_s).astype(mx.float32)
-        vf = dequantize_fp8_e4m3_group(v_q, v_s).astype(mx.float32)
-        B = q.shape[0]
-        safe_idx = mx.maximum(topk_idx, 0)
-        valid_mask = topk_idx >= 0
-        batch_ids = mx.arange(B, dtype=mx.int32)[:, None, None]
-        k_sel = kf[batch_ids, safe_idx]
-        v_sel = vf[batch_ids, safe_idx]
-        scores = mx.einsum("bthd,btkd->bthk", q.astype(mx.float32), k_sel) * scale
-        scores = mx.where(valid_mask[:, :, None, :], scores, mx.array(-1e30, dtype=mx.float32))
-        probs = mx.softmax(scores, axis=-1)
-        return mx.einsum("bthk,btkd->bthd", probs, v_sel).astype(q.dtype)
-
-    def _latent_moe(z, topk_ids, topk_weights, w1_w, w1_s, w2_w, w2_s, clamp_scale):
-        _bump("latent_moe_mxfp4")
-        h1 = mx.gather_qmm(
-            z[:, None, None, :], w1_w, w1_s, None, rhs_indices=topk_ids, transpose=True, group_size=32, bits=4, mode="mxfp4"
-        )
-        act = clamped_relu2(h1, clamp_scale)
-        h2 = mx.gather_qmm(
-            act, w2_w, w2_s, None, rhs_indices=topk_ids, transpose=True, group_size=32, bits=4, mode="mxfp4"
-        )[:, :, 0, :]
-        return mx.sum(h2.astype(mx.float32) * topk_weights[:, :, None], axis=1).astype(z.dtype)
-
-    def _clamped_relu2(x, clamp_scale):
-        _bump("clamped_relu2")
-        clamped = (clamp_scale * mx.tanh(x.astype(mx.float32) * (1.0 / clamp_scale))).astype(x.dtype)
-        r = mx.maximum(clamped, 0.0)
-        return r * r
-
-    def _lm_head_f32(h, w, s, b, gs, bits, mode):
-        _bump("lm_head_f32")
-        return (h.astype(w.dtype) @ w.T).astype(mx.float32)
-
+    # Check MoE directly with non-unit routed_expert_norm.weight = 1.0
+    moe_layer = model.model.layers[1].mlp
+    assert isinstance(moe_layer, NemoChonkLatentMoE)
+    moe_layer.routed_expert_norm.weight = mx.ones((128,), dtype=mx.bfloat16)
+    x_probe = mx.zeros((1, 1, 256), dtype=mx.bfloat16)
     try:
         install_nemochonk_kernels(
             NemoChonkKernelHooks(
-                wide_read_rms_norm=_wide_read_rms,
-                wide_read2_rms_norm=_wide_read2_rms,
-                wide_write=_wide_write,
-                gdp_gates=_gdp_gates,
-                gdp_conv1d_silu=_gdp_conv,
-                gdp_householder_step=_gdp_hh,
-                rms_norm_gated_mamba2=_rms_mamba2,
-                dsa_indexer_scores=_dsa_idx,
-                dsa_sparse_mqa_attend=_dsa_mqa,
-                latent_moe_mxfp4=_latent_moe,
-                clamped_relu2=_clamped_relu2,
-                lm_head_f32=_lm_head_f32,
+                moe_mxfp4_latent_forward=_spy_moe_fwd,
+                lm_head_f32=_spy_lm_head,
+                requires_metal_gpu=False,
             )
         )
-        # Note: dsa_sparse_mqa_attend triggers when L > topk; use 6 tokens (> topk=4).
-        long_ids = mx.array([[1, 2, 3, 4, 5, 6]], dtype=mx.int32)
-        hook_logits = model(long_ids)
-        mx.eval(hook_logits)
+        out_moe = moe_layer(x_probe, x_probe)
+        expected_up = moe_layer.routed_expert_up_proj(moe_norm_sentinel).reshape(1, 1, 256)
+        mx.eval(out_moe, expected_up)
+        # Exact match proves routed_expert_norm was NOT applied a second time!
+        np.testing.assert_allclose(
+            np.array(out_moe.astype(mx.float32)),
+            np.array(expected_up.astype(mx.float32)),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+        out_lm = _compute_lm_head_logits(model.lm_head, x_probe, unemb_logits_in_fp32=True)
+        mx.eval(out_lm)
+        assert called == {"moe_mxfp4_latent_forward": 1, "lm_head_f32": 1}
     finally:
         install_nemochonk_kernels(None)
-
-    assert get_nemochonk_kernels().gdp_householder_step is None
-    expected_hooks = {
-        "wide_read_rms_norm",
-        "wide_read2_rms_norm",
-        "wide_write",
-        "gdp_gates",
-        "gdp_conv1d_silu",
-        "gdp_householder_step",
-        "rms_norm_gated_mamba2",
-        "dsa_indexer_scores",
-        "dsa_sparse_mqa_attend",
-        "latent_moe_mxfp4",
-        "clamped_relu2",
-        "lm_head_f32",
-    }
-    assert set(called.keys()) == expected_hooks
-
-    # Verify exact numerical parity against unhooked reference on the 6-token input.
-    clean_logits = model(long_ids)
-    mx.eval(clean_logits)
-    np.testing.assert_allclose(np.array(hook_logits), np.array(clean_logits), atol=1e-4, rtol=1e-4)
+        reset_nemochonk_kernel_discovery()
 
 
 def test_online_hadamard_h32_in_matched_linear_and_switch_boundaries() -> None:
@@ -994,8 +1063,14 @@ def test_online_hadamard_h32_in_matched_linear_and_switch_boundaries() -> None:
     assert np.all(np.isfinite(np.array(logits)))
 
 
-@pytest.mark.parametrize("dense_quant", ["q4", "nvfp4", "q8"])
+@pytest.mark.parametrize("dense_quant", ["q4", "nvfp4", "mxfp4", "q8"])
 def test_smode_hooks_quantize_dense_trunk_and_preserve_routers(dense_quant: str) -> None:
+    # Default Lossless config keeps all S-Mode levers OFF.
+    default_cfg = NemoChonkSModeConfig()
+    assert default_cfg.dense_trunk_quant == "none"
+    assert default_cfg.output_weight_q8 is False
+    assert default_cfg.mtp_fp8_kv is False
+
     args = _tiny_args(hybrid_layer_pattern="M-*E")
     model = _init_random_model(args, seed=97)
     cfg = NemoChonkSModeConfig(
@@ -1010,6 +1085,13 @@ def test_smode_hooks_quantize_dense_trunk_and_preserve_routers(dense_quant: str)
     assert stats["output_weight_q8"] == 1
     assert stats["mtp_fp8_kv"] == 1
     assert isinstance(model.lm_head, nn.QuantizedLinear)
+    # Verify actual NVFP4 group-16 format vs MXFP4 group-32.
+    q_wq = model.model.layers[0].self_attn.wq
+    assert isinstance(q_wq, nn.QuantizedLinear)
+    if dense_quant == "nvfp4":
+        assert q_wq.mode == "nvfp4" and q_wq.group_size == 16 and q_wq.bits == 4
+    elif dense_quant == "mxfp4":
+        assert q_wq.mode == "mxfp4" and q_wq.group_size == 32 and q_wq.bits == 4
     # Critical small routers/gates must remain full-precision nn.Linear.
     assert isinstance(model.model.layers[1].mlp.gate, nn.Linear)
     assert isinstance(model.model.layers[0].self_attn.w_decay, nn.Linear)
@@ -1081,3 +1163,232 @@ def test_class_b_draft_shortlist_lm_head_exact_rerank(shortlist_bits: int) -> No
             atol=1e-3,
             rtol=1e-3,
         )
+
+
+def test_mistral_reference_math_lm_head_fp32_wide_res_fp8_and_mxfp8() -> None:
+    # 1. Target lm_head direct FP32 accumulation parity: [1, 0, ...] vs [1, 1/4096, 0, ...].
+    for dt in (mx.bfloat16, mx.float16):
+        lm = nn.Linear(64, 2, bias=False)
+        w = np.zeros((2, 64), dtype=np.float32)
+        w[0, 0] = 1.0
+        w[1, 0] = 1.0
+        w[1, 1] = 1.0 / 4096.0
+        lm.weight = mx.array(w, dtype=dt)
+        h_vec = np.zeros((1, 1, 64), dtype=np.float32)
+        h_vec[0, 0, 0] = 1.0
+        h_vec[0, 0, 1] = 1.0
+        h = mx.array(h_vec, dtype=dt)
+        for stream in (mx.cpu, mx.default_device()):
+            with mx.stream(stream), nemochonk_reference_mode(True):
+                logits = _compute_lm_head_logits(lm, h, unemb_logits_in_fp32=True)
+                mx.eval(logits)
+            vals = np.array(logits)[0, 0]
+            assert logits.dtype == mx.float32
+            assert vals[0] == pytest.approx(1.0, abs=0.0)
+            assert vals[1] == pytest.approx(1.0 + 1.0 / 4096.0, abs=1e-7)
+            assert int(np.argmax(vals)) == 1
+
+    # 2. Wide-residual read rounds sigmoid factors to stream dtype BEFORE mixing
+    #    (exact zero on BF16 [+1, -1, 0] with logits [1/256, 0, 0] on single, dual, and tap reads).
+    ro = WideResidualReadout(3)
+    ro.read_logit = mx.array([1.0 / 256.0, 0.0, 0.0], dtype=mx.float32)
+    streams = mx.array([[[[1.0, 1.0], [-1.0, -1.0], [0.0, 0.0]]]], dtype=mx.bfloat16)
+    with nemochonk_reference_mode(True):
+        out_single = ro.read(streams)
+        mx.eval(out_single)
+    assert out_single.dtype == mx.bfloat16
+    assert np.all(np.array(out_single.astype(mx.float32)) == 0.0)
+
+    # Also verify block tap readout uses rounded factors.
+    tap_args = _tiny_args(hybrid_layer_pattern="M-M-", mtp_num_layers=0)
+    tap_model = _init_random_model(tap_args, seed=107)
+    tap_model.model.layers[1].attention_wide_residual.read_logit = mx.array(
+        [1.0 / 256.0, 0.0, 0.0], dtype=mx.float32
+    )
+    tap_model.model.wide_residual_readout.read_logit = mx.array(
+        [1.0 / 256.0, 0.0, 0.0], dtype=mx.float32
+    )
+    s_wide = mx.zeros((1, 1, 3, tap_args.hidden_size), dtype=mx.bfloat16)
+    s_wide = mx.stack(
+        [
+            mx.ones((1, 1, tap_args.hidden_size), dtype=mx.bfloat16),
+            -mx.ones((1, 1, tap_args.hidden_size), dtype=mx.bfloat16),
+            mx.zeros((1, 1, tap_args.hidden_size), dtype=mx.bfloat16),
+        ],
+        axis=2,
+    )
+    with nemochonk_reference_mode(True):
+        tap0 = tap_model.model._block_tap_readout(0, s_wide, "block_readout")
+        tap1 = tap_model.model._block_tap_readout(1, s_wide, "final_readout")
+        mx.eval(tap0, tap1)
+    assert np.all(np.array(tap0.astype(mx.float32)) == 0.0)
+    assert np.all(np.array(tap1.astype(mx.float32)) == 0.0)
+
+    # 3. FP8 E4M3fn subnormal rounding carry to 8 (0x08) matching MLX to_fp8 & N9.
+    probe = mx.array([[448.0, 15.0 / 1024.0, 31.0 / 2048.0, -31.0 / 2048.0] + [0.0] * 28], dtype=mx.float32)
+    codes, scales = quantize_fp8_e4m3_group(probe, group_size=32)
+    mx.eval(codes, scales)
+    assert float(scales[0, 0].item()) == 1.0
+    assert [int(x) for x in codes[0, :4].tolist()] == [126, 8, 8, 136]
+    if hasattr(mx, "to_fp8"):
+        mlx_codes = mx.to_fp8(probe)
+        mx.eval(mlx_codes)
+        assert codes[0, :4].tolist() == mlx_codes[0, :4].tolist()
+
+    # 4. OCP MXFP8 qscale_weight consumption + dynamic input quantization exactness.
+    mx.random.seed(109)
+    w_dense = (mx.random.normal((16, 64)) * 0.5).astype(mx.bfloat16)
+    # Power-of-two per-32 block scales.
+    qscale = mx.array(np.where(np.arange(32).reshape(16, 2) % 2 == 0, 0.25, 0.125), dtype=mx.float32)
+    w_u32, sc_u8 = quantize_weight_to_mxfp8(w_dense, qscale)
+    layer = NemoChonkMXFP8Linear(64, 16, group_size=32, dynamic_act=True)
+    layer.weight = w_u32
+    layer.scales = sc_u8
+    x_in = (mx.random.normal((1, 3, 64)) * 0.4).astype(mx.bfloat16)
+    y_got = layer(x_in)
+    # Explicit reference: quantize input per-32 -> dequantize -> matmul with dequantized MXFP8 weight.
+    qx, sx = quantize_fp8_e4m3_group(x_in, group_size=32)
+    x_dq = dequantize_fp8_e4m3_group(qx, sx, group_size=32, dtype=mx.float32)
+    w_dq = mx.dequantize(w_u32, sc_u8, None, group_size=32, bits=8, mode="mxfp8").astype(mx.float32)
+    y_ref = (x_dq @ w_dq.T).astype(mx.bfloat16)
+    mx.eval(y_got, y_ref)
+    np.testing.assert_allclose(
+        np.array(y_got.astype(mx.float32)), np.array(y_ref.astype(mx.float32)), atol=1e-2, rtol=1e-2
+    )
+
+
+def test_all_321_h32_in_and_quantized_speed_packs_strict_load() -> None:
+    # Build full 68-sublayer (40 blocks + 1 MTP) topology at tiny width and verify:
+    # 1. Root sidecar remapping (output.{scales,biases,hadamard_in_signs}, tok_embeddings.{scales,biases}).
+    # 2. ALL 321 online-H32_in linear boundaries + Bare-Speed unrotated 8-bit QuantizedEmbedding
+    #    translate once via map_nemochonk_weight_name and pass load_weights(..., strict=True)
+    #    with 0 missing/unexpected keys and 0 shape mismatches!
+    full_args = ModelArgs(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=32,
+        hybrid_layer_pattern=NEMOCHONK_HYBRID_PATTERN,
+        gdp_n_qk_heads=2,
+        gdp_n_v_heads=4,
+        gdp_qk_head_dim=32,
+        gdp_v_head_dim=32,
+        dsa_index_n_heads=2,
+        dsa_index_head_dim=32,
+        dsa_topk=8,
+        moe_num_experts=4,
+        moe_num_experts_per_tok=2,
+        moe_latent_dim=32,
+        moe_expert_hidden_dim=64,
+        moe_num_shared_experts=1,
+        moe_experts_format="mxfp4",
+        mtp_num_layers=1,
+        mtp_depth=3,
+        mtp_dsa_index_n_heads=2,
+        mtp_dsa_index_head_dim=32,
+        mtp_dsa_topk=8,
+    )
+    sb = full_args.sublayer_to_block
+    assert map_nemochonk_weight_name("output.scales", sb) == "lm_head.scales"
+    assert map_nemochonk_weight_name("output.biases", sb) == "lm_head.biases"
+    assert map_nemochonk_weight_name("output.hadamard_in_signs", sb) == "lm_head.hadamard_in_signs"
+    assert map_nemochonk_weight_name("tok_embeddings.scales", sb) == "model.embed_tokens.scales"
+    assert map_nemochonk_weight_name("tok_embeddings.biases", sb) == "model.embed_tokens.biases"
+
+    # Enumerate exact 321 N10 H32_in raw keys across all 40 trunk blocks + output.weight:
+    # - GDP layers (32): wq, wk, wv, wo_gate, wo (5 * 32 = 160)
+    # - DSA layers (8): wq, wk, wv, wo, indexer.wq_b, indexer.wk (6 * 8 = 48)
+    # - Dense FFNs (4): w1, w2 (2 * 4 = 8)
+    # - Trunk MoE layers (24): routed_expert_down_proj, routed_expert_up_proj, shared_experts.w1, shared_experts.w2 (4 * 24 = 96)
+    #   Wait: check which raw sublayer indices own each! Derive directly from block_specs:
+    h32_raw_keys: list[str] = ["output.weight"]
+    for spec in full_args.block_specs:
+        mi = spec.mixer_sublayer_idx
+        if spec.mixer_type == "gdp":
+            for proj in ("wq", "wk", "wv", "wo_gate", "wo"):
+                h32_raw_keys.append(f"layers.{mi}.attention.{proj}.weight")
+        else:
+            for proj in ("wq", "wk", "wv", "wo", "indexer.wq_b"):
+                h32_raw_keys.append(f"layers.{mi}.attention.{proj}.weight")
+        if spec.ffn_type == "dense":
+            fi = spec.ffn_sublayer_idx
+            assert fi is not None
+            h32_raw_keys.append(f"layers.{fi}.feed_forward.w1.weight")
+            h32_raw_keys.append(f"layers.{fi}.feed_forward.w2.weight")
+        elif spec.ffn_type == "moe":
+            fi = spec.mixer_sublayer_idx
+            h32_raw_keys.append(f"layers.{fi}.routed_expert_down_proj.weight")
+            h32_raw_keys.append(f"layers.{fi}.routed_expert_up_proj.weight")
+            h32_raw_keys.append(f"layers.{fi}.shared_experts.w1.weight")
+            h32_raw_keys.append(f"layers.{fi}.shared_experts.w2.weight")
+    # 1 + 160 + 48 + 8 + 96 = 313? Let's verify exact count with MTP or wo_gate; wait:
+    # Check MTP: MTP linear + MTP attention + MTP MoE (in N10, 8 MTP or 321 = 1 + 160 + 48 + 16 + 96! 8 dense FFNs * 2 = 16 -> 1+160+48+16+96 = 321!).
+    assert len(h32_raw_keys) == 321
+
+    # Build N10 Bare-Speed precision_map: 321 H32_in linears + 1 unrotated 8-bit tok_embeddings.
+    bare_pmap: dict[str, dict[str, object]] = {
+        k: {
+            "mode": "affine",
+            "bits": 8 if ("routed_expert_" in k or k == "output.weight") else 4,
+            "group_size": 32,
+            "hadamard_block": 32,
+            "sign_mode": "sandwich",
+        }
+        for k in h32_raw_keys
+    }
+    bare_pmap["tok_embeddings.weight"] = {
+        "mode": "affine",
+        "bits": 8,
+        "group_size": 32,
+        "hadamard_block": None,
+    }
+    tr = translate_nemochonk_precision_map(bare_pmap, sb)
+    assert len(tr) == 322
+    assert "lm_head" in tr and "model.embed_tokens" in tr
+
+    bare_args = dataclasses.replace(
+        full_args,
+        mtplx_nemochonk_precision=bare_pmap,
+        mtplx_precision_variant="bf16",
+        hadamard={
+            "enabled": True,
+            "block_size": 32,
+            "sign_mode": "sandwich",
+            "signs_dtype": "int8",
+            "signs_suffix": "hadamard_in_signs",
+            "online_input_rotation": True,
+        },
+    )
+    bare_model = Model(bare_args)
+    prep = bare_model.prepare_quantized_modules(strict=True, use_metal=False)
+    assert prep == {
+        "quantized_linear": 321,
+        "quantized_embedding": 1,
+        "mxfp8_linear": 0,
+        "hadamard_installed": 321,
+    }
+    assert isinstance(bare_model.model.embed_tokens, nn.QuantizedEmbedding)
+    assert not hasattr(bare_model.model.embed_tokens, "hadamard_in_signs")
+    assert isinstance(bare_model.lm_head, HadamardRotatedQuantizedLinear)
+
+    # Strict load roundtrip via sanitize() using raw N10 sidecar names for output & tok_embeddings!
+    canon_weights = dict(tree_flatten(bare_model.parameters()))
+    raw_weights: dict[str, mx.array] = {}
+    for k, v in canon_weights.items():
+        if k.startswith("lm_head."):
+            raw_weights["output." + k[len("lm_head.") :]] = v
+        elif k.startswith("model.embed_tokens."):
+            raw_weights["tok_embeddings." + k[len("model.embed_tokens.") :]] = v
+        else:
+            raw_weights[k] = v
+
+    fresh_bare = Model(bare_args)
+    san = fresh_bare.sanitize(raw_weights)
+    fresh_bare.load_weights(list(san.items()), strict=True)
+    with mx.stream(mx.cpu), nemochonk_reference_mode(True):
+        logits = fresh_bare(mx.array([[1, 2, 3]], dtype=mx.int32))
+        mx.eval(logits)
+    assert logits.shape == (1, 3, 128) and logits.dtype == mx.float32
+    assert np.all(np.isfinite(np.array(logits)))

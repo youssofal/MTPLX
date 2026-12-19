@@ -394,10 +394,14 @@ def split_mistral_reasoning_text(
     prefilled_open: bool = False,
     allow_tool_implicit_close: bool = True,
 ) -> ReasoningTextParts:
-    """Split Mistral 5 / Tekken v15 ``[THINK]...[/THINK]`` reasoning from visible content."""
+    """Split Mistral 5 / Tekken v15 ``[THINK]...[/THINK]`` reasoning from visible content.
+
+    Once ``[TOOL_CALLS]`` starts outside an active thought block (or implicitly
+    closes one), everything from ``[TOOL_CALLS]`` onward is preserved verbatim
+    in ``content`` so literal ``[THINK]...[/THINK]`` strings inside tool JSON
+    arguments are never stripped or misclassified.
+    """
     raw = str(text or "")
-    if not thinking_enabled:
-        return ReasoningTextParts("", _strip_mistral_reasoning_from_content(raw))
 
     reasoning_parts: list[str] = []
     content_parts: list[str] = []
@@ -406,7 +410,12 @@ def split_mistral_reasoning_text(
     if not inside_thinking:
         first_close = raw.find(MISTRAL_THINK_CLOSE)
         first_open = raw.find(MISTRAL_THINK_OPEN)
-        if first_close >= 0 and (first_open < 0 or first_close < first_open):
+        first_tool = raw.find(MISTRAL_TOOL_CALLS_MARKER)
+        if (
+            first_close >= 0
+            and (first_open < 0 or first_close < first_open)
+            and (first_tool < 0 or first_close < first_tool)
+        ):
             inside_thinking = True
 
     while pos < len(raw):
@@ -418,26 +427,36 @@ def split_mistral_reasoning_text(
                 else -1
             )
             if close_idx >= 0 and (tool_idx < 0 or close_idx <= tool_idx):
-                seg = _strip_mistral_reasoning_control_markup(raw[pos:close_idx])
-                if seg:
-                    reasoning_parts.append(seg)
+                if thinking_enabled:
+                    seg = _strip_mistral_reasoning_control_markup(raw[pos:close_idx])
+                    if seg:
+                        reasoning_parts.append(seg)
                 pos = close_idx + len(MISTRAL_THINK_CLOSE)
                 inside_thinking = False
                 continue
             if tool_idx >= 0:
-                seg = _strip_mistral_reasoning_control_markup(raw[pos:tool_idx])
+                if thinking_enabled:
+                    seg = _strip_mistral_reasoning_control_markup(raw[pos:tool_idx])
+                    if seg:
+                        reasoning_parts.append(seg)
+                # Preserve [TOOL_CALLS] and everything after it verbatim.
+                content_parts.append(raw[tool_idx:])
+                break
+            if thinking_enabled:
+                seg = _strip_mistral_reasoning_control_markup(raw[pos:])
                 if seg:
                     reasoning_parts.append(seg)
-                # Preserve [TOOL_CALLS] in visible/tool content channel.
-                pos = tool_idx
-                inside_thinking = False
-                continue
-            seg = _strip_mistral_reasoning_control_markup(raw[pos:])
-            if seg:
-                reasoning_parts.append(seg)
             break
 
         open_idx = raw.find(MISTRAL_THINK_OPEN, pos)
+        tool_idx = raw.find(MISTRAL_TOOL_CALLS_MARKER, pos)
+        if tool_idx >= 0 and (open_idx < 0 or tool_idx < open_idx):
+            # Tool calls begin before any further [THINK]: preserve tool section verbatim!
+            prefix = _strip_mistral_reasoning_control_markup(raw[pos:tool_idx])
+            if prefix:
+                content_parts.append(prefix)
+            content_parts.append(raw[tool_idx:])
+            break
         if open_idx < 0:
             seg = _strip_mistral_reasoning_control_markup(raw[pos:])
             if seg:
@@ -449,10 +468,12 @@ def split_mistral_reasoning_text(
         pos = open_idx + len(MISTRAL_THINK_OPEN)
         inside_thinking = True
 
-    return ReasoningTextParts(
-        "\n".join(part.strip() for part in reasoning_parts if part.strip()).strip(),
-        "".join(content_parts).strip(),
+    reasoning_out = (
+        "\n".join(part.strip() for part in reasoning_parts if part.strip()).strip()
+        if thinking_enabled
+        else ""
     )
+    return ReasoningTextParts(reasoning_out, "".join(content_parts).strip())
 
 
 def normalize_reasoning_tags(
@@ -949,11 +970,14 @@ class MistralThinkingContentStreamSplitter(ReasoningContentStreamSplitter):
     ) -> None:
         super().__init__(thinking_enabled=thinking_enabled)
         self._inside_thinking = bool(prefilled_open)
+        self._in_tool_calls = False
         self._pending = ""
 
     def _feed(self, text: str) -> list[tuple[str, str]]:
         if not text:
             return []
+        if self._in_tool_calls:
+            return [("content", text)]
         self._pending += text
         return self._drain(final=False)
 
@@ -970,6 +994,11 @@ class MistralThinkingContentStreamSplitter(ReasoningContentStreamSplitter):
             len(MISTRAL_TOOL_CALLS_MARKER),
         ) - 1
         while self._pending:
+            if self._in_tool_calls:
+                chunks.append(("content", self._pending))
+                self._pending = ""
+                break
+
             if self._inside_thinking:
                 close_idx = self._pending.find(MISTRAL_THINK_CLOSE)
                 tool_idx = self._pending.find(MISTRAL_TOOL_CALLS_MARKER)
@@ -984,9 +1013,13 @@ class MistralThinkingContentStreamSplitter(ReasoningContentStreamSplitter):
                     seg = _strip_mistral_reasoning_control_markup(self._pending[:tool_idx])
                     if self._thinking_enabled and seg:
                         chunks.append(("reasoning_content", seg))
-                    self._pending = self._pending[tool_idx:]
+                    tail = self._pending[tool_idx:]
+                    self._pending = ""
                     self._inside_thinking = False
-                    continue
+                    self._in_tool_calls = True
+                    if tail:
+                        chunks.append(("content", tail))
+                    break
                 emit_len = (
                     len(self._pending) if final else max(0, len(self._pending) - keep)
                 )
@@ -999,6 +1032,16 @@ class MistralThinkingContentStreamSplitter(ReasoningContentStreamSplitter):
                 break
 
             open_idx = self._pending.find(MISTRAL_THINK_OPEN)
+            tool_idx = self._pending.find(MISTRAL_TOOL_CALLS_MARKER)
+            if tool_idx >= 0 and (open_idx < 0 or tool_idx < open_idx):
+                prefix = _strip_mistral_reasoning_control_markup(self._pending[:tool_idx])
+                tail = self._pending[tool_idx:]
+                self._pending = ""
+                self._in_tool_calls = True
+                combined = prefix + tail
+                if combined:
+                    chunks.append(("content", combined))
+                break
             if open_idx < 0:
                 emit_len = (
                     len(self._pending) if final else max(0, len(self._pending) - keep)

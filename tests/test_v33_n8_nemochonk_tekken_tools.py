@@ -176,12 +176,73 @@ def test_tekken_v15_encode_chat_protocol_and_sampling_defaults() -> None:
     assert 3 in ids and 4 in ids  # [INST] ... [/INST]
     assert 10 in ids and 12 in ids and 13 in ids  # [IMG], [IMG_BREAK], [IMG_END]
     assert 34 in ids and 35 in ids  # [THINK] ... [/THINK]
-    assert 9 in ids and 33 in ids and 32 in ids  # [TOOL_CALLS] ... [CALL_ID] ... [ARGS]
-    assert 7 in ids and 19 in ids and 8 in ids  # [TOOL_RESULTS] ... [TOOL_CONTENT] ... [/TOOL_RESULTS]
+    assert 9 in ids and 32 in ids  # [TOOL_CALLS] ... [ARGS]
+    assert 7 in ids and 8 in ids  # [TOOL_RESULTS] ... [/TOOL_RESULTS]
+    # Publisher v15 omits [CALL_ID] (33) and [TOOL_CONTENT] (19) from token stream!
+    assert 33 not in ids
+    assert 19 not in ids
     assert len(enc.image_token_positions) == 4
     assert enc.reasoning_effort == "high"
+    # Exact publisher v15 control-ID sequence (excluding image tokens 10/12/13):
+    # system -> tools -> model_settings -> first user [INST]...[/INST] ->
+    # assistant [THINK]...[/THINK] [TOOL_CALLS] [ARGS] </s> ->
+    # [TOOL_RESULTS]...[/TOOL_RESULTS] -> next user [INST]...[/INST].
+    ctrl_ids = [t for t in ids if t < 1000 and t not in (10, 12, 13)]
+    assert ctrl_ids == [1, 17, 18, 5, 6, 36, 37, 3, 4, 34, 35, 9, 32, 2, 7, 8, 3, 4]
     # Tekken v15 prompts end directly at [/INST].
     assert ids[-1] == 4
+
+    # Multimodal tool results containing images preserve image placeholders & positions!
+    mm_tool_messages = [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "Capture screenshot."},
+        {
+            "role": "assistant",
+            "reasoning_content": "Capturing.",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call99999",
+                    "type": "function",
+                    "function": {"name": "screenshot", "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call99999",
+            "content": [
+                {"type": "text", "text": "Here is the screen:"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+            ],
+        },
+    ]
+    enc_mm = tok.encode_chat(
+        mm_tool_messages,
+        tools=tools,
+        reasoning_effort="high",
+        image_placeholders=[[10, 10, 12, 10, 10, 13]],
+    )
+    mm_ctrl = [t for t in enc_mm.token_ids if t < 1000 and t not in (10, 12, 13)]
+    assert mm_ctrl == [1, 17, 18, 5, 6, 36, 37, 3, 4, 34, 35, 9, 32, 2, 7, 8]
+    assert len(enc_mm.image_token_positions) == 4
+    tr_open = enc_mm.token_ids.index(7)
+    tr_close = enc_mm.token_ids.index(8)
+    assert all(tr_open < pos < tr_close for pos in enc_mm.image_token_positions)
+
+    # chat_encoding.encode_chat_messages routes cleanly to Tekken v15 typed encoder!
+    from mtplx.chat_encoding import encode_chat_messages, tekken_v15_tokenizer
+
+    assert tekken_v15_tokenizer(tok) is tok
+    routed_ids = encode_chat_messages(
+        tok,
+        messages,
+        enable_thinking=True,
+        reasoning_effort="high",
+        tools=tools,
+    )
+    routed_ctrl = [t for t in routed_ids if t < 1000 and t not in (10, 12, 13)]
+    assert routed_ctrl == [1, 17, 18, 5, 6, 36, 37, 3, 4, 34, 35, 9, 32, 2, 7, 8, 3, 4]
 
     # When reasoning_effort="none" / enable_thinking=False, omit [MODEL_SETTINGS].
     enc_no_think = tok.encode_chat(
@@ -297,9 +358,10 @@ def test_mistral_tool_calling_parse_format_and_streaming() -> None:
     assert reparsed.tool_calls[0]["function"] == parsed.tool_calls[0]["function"]
     assert reparsed.tool_calls[1]["function"] == parsed.tool_calls[1]["function"]
 
-    # Tool result formatting.
+    # Tool result formatting (publisher v15 omits [CALL_ID] & [TOOL_CONTENT] by default).
     res_str = format_mistral_tool_result({"temp_c": 21}, call_id="abc123456")
-    assert "[TOOL_RESULTS]" in res_str and "[TOOL_CONTENT]" in res_str and "[/TOOL_RESULTS]" in res_str
+    assert res_str == '[TOOL_RESULTS]{"temp_c": 21}[/TOOL_RESULTS]'
+    assert "[CALL_ID]" not in res_str and "[TOOL_CONTENT]" not in res_str
 
     # Combined [THINK] + [TOOL_CALLS] helper.
     combined = (
@@ -310,6 +372,55 @@ def test_mistral_tool_calling_parse_format_and_streaming() -> None:
     assert comb_res.reasoning == "Need both tools"
     assert comb_res.content == "Calling them."
     assert len(comb_res.tool_calls) == 1 and comb_res.tool_calls[0]["function"]["name"] == "alpha"
+
+    # CRITICAL REGRESSION: [THINK]...[/THINK] inside tool JSON must NEVER be stripped!
+    for think_flag in (True, False):
+        tool_with_think = '[TOOL_CALLS]write[ARGS]{"text":"[THINK]hello[/THINK]"}'
+        res_direct = parse_mistral_tool_calls_with_thinking(
+            tool_with_think, thinking_enabled=think_flag
+        )
+        assert res_direct.status == "parsed"
+        assert res_direct.reasoning == ""
+        assert res_direct.tool_calls is not None and len(res_direct.tool_calls) == 1
+        assert json.loads(res_direct.tool_calls[0]["function"]["arguments"]) == {
+            "text": "[THINK]hello[/THINK]"
+        }
+
+        prefixed = '[THINK]plan[/THINK]' + tool_with_think
+        res_prefixed = parse_mistral_tool_calls_with_thinking(
+            prefixed, thinking_enabled=think_flag
+        )
+        assert res_prefixed.status == "parsed"
+        assert res_prefixed.reasoning == ("plan" if think_flag else "")
+        assert res_prefixed.tool_calls is not None and len(res_prefixed.tool_calls) == 1
+        assert json.loads(res_prefixed.tool_calls[0]["function"]["arguments"]) == {
+            "text": "[THINK]hello[/THINK]"
+        }
+
+        # Streaming splitter + tool stream parser across 1-char chunks must also preserve it!
+        sp_think = MistralThinkingContentStreamSplitter(thinking_enabled=think_flag)
+        sp_tool = MistralToolCallStreamParser()
+        got_r, got_calls = [], []
+        for ch in prefixed:
+            for channel, delta in sp_think.feed(ch):
+                if channel == "reasoning_content":
+                    got_r.append(delta)
+                else:
+                    _, ready = sp_tool.feed(delta)
+                    got_calls.extend(ready)
+        for channel, delta in sp_think.finish():
+            if channel == "reasoning_content":
+                got_r.append(delta)
+            else:
+                _, ready = sp_tool.feed(delta)
+                got_calls.extend(ready)
+        _, tail = sp_tool.finish()
+        got_calls.extend(tail)
+        assert "".join(got_r) == ("plan" if think_flag else "")
+        assert len(got_calls) == 1
+        assert json.loads(got_calls[0]["function"]["arguments"]) == {
+            "text": "[THINK]hello[/THINK]"
+        }
 
     # Legacy JSON array fallback.
     legacy = '[TOOL_CALLS][{"name": "echo", "arguments": {"msg": "hi"}}]'
