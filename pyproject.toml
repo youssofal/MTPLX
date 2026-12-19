@@ -140,6 +140,7 @@ mtplx = [
   "data/*.npy",
   "data/deepseek-harness-lock.json",
   "native/kernels/v3/*.metal",
+  "native/kernels/v3/nemochonk_*.metal",
   "native/kernels/v3/*.h",
   "engine/round_coverage.md",
   "smode/**/*.metal",

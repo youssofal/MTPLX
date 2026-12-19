@@ -1,0 +1,1271 @@
+// Copyright 2026 MTPLX Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// MTPLX v3 Pure-Metal Kernel Family: Gated DeltaProduct (GDP H=3) & 3-Stream Wide Residual
+//
+// Covers:
+//   1. nemochonk_gdp_gates               : Single-launch FP32 decay & sigmoid beta gates
+//                                          (reads directly from packed 6-in-1 projection).
+//   2. nemochonk_gdp_conv_silu_split     : Fused 4-tap causal conv1d + SiLU + Q/K/V split
+//                                          with contiguous conv_state & rollback history.
+//   3. nemochonk_gdp_householder_h3      : Fused single-decay + H=3 strictly ordered
+//                                          Householder updates S <- S + beta*(v - S*k)*k^T,
+//                                          post-update-3 scaled q read, per-token snapshot
+//                                          capture (verify T=1..8), and token-step prefill.
+//   4. nemochonk_gdp_rollback_o1         : Single-launch O(1) rollback of both FP32 state S
+//                                          and contiguous conv_state across batched lanes.
+//   5. nemochonk_gdp_gated_norm          : Fused Mamba2 output SiLU gate THEN grouped RMSNorm.
+//   6. nemochonk_wide_residual_read_norm : Single-pass register-cached 3-stream independent
+//                                          sigmoid read (+ optional RMSNorm) & dual-read.
+//   7. nemochonk_wide_residual_write     : Fused 3-stream learned retention + gated writeback
+//                                          (with optional extra_update & fused next-read).
+//
+// Portability: compiles cleanly under -std=macos-metal2.3, metal3.1, and metal4.0
+// with -Wall -Werror, zero global atomics, <= 256 threads/TG (M1 704-thread safe),
+// and zero-copy uint16_t views for both BF16 (M3-M5) and FP16 (M1-M2).
+
+#include "mtplx_v3_common.h"
+
+using namespace metal;
+using namespace mtplx;
+
+namespace nemochonk_gdp {
+
+constant constexpr uint32_t kGdpMaxRegChunks = 8u;   // Register path up to Dk = 256
+constant constexpr uint32_t kWideMaxStreams = 8u;    // Register-cached residual streams
+constant constexpr uint32_t kWidePreThreads = 256u;  // 8 simdgroups per row
+constant constexpr uint32_t kWidePreNumSGs = 8u;
+constant constexpr uint32_t kWideRegSlots = 32u;     // Up to H = 8,192 single-pass in regs
+
+// Descriptor structs (all uint32_t fields for uniform host/MLX ABI).
+
+struct GdpGatesDesc {
+  uint32_t B;
+  uint32_t T;
+  uint32_t Hv;
+  uint32_t H;
+  uint32_t has_lower_bound;
+  uint32_t lower_bound_bits;  // float bits
+  uint32_t io_is_bf16;
+  uint32_t decay_stride_t;    // stride between consecutive tokens in decay_logits
+  uint32_t decay_offset;      // channel offset inside packed projection
+  uint32_t beta_stride_t;     // stride between consecutive tokens in beta_logits
+  uint32_t beta_offset;       // channel offset inside packed projection
+  uint32_t _pad0;
+};
+
+struct GdpConvSplitDesc {
+  uint32_t B;
+  uint32_t T;
+  uint32_t Hk;
+  uint32_t Hv;
+  uint32_t Dk;
+  uint32_t Dv;
+  uint32_t H;
+  uint32_t conv_k;            // 4 for standard GDP
+  uint32_t in_stride_t;       // >= C_qkv (supports direct packed 6-in-1 input)
+  uint32_t io_is_bf16;
+  uint32_t flags;             // bit 0: write conv_history [B, T + conv_k - 1, C_qkv]
+  uint32_t _pad0;
+};
+
+struct GdpStepDesc {
+  uint32_t B;
+  uint32_t T;
+  uint32_t Hv;
+  uint32_t Hk;
+  uint32_t Dv;
+  uint32_t Dk;
+  uint32_t H;
+  uint32_t flags;             // bit 0: L2-norm Q/K; bit 1: scale Q; bit 2: write snapshots
+  uint32_t l2_eps_bits;       // float bits (default 1e-6)
+  uint32_t q_scale_bits;      // float bits (default 1/sqrt(Dk))
+  uint32_t io_is_bf16;
+  uint32_t _pad0;
+};
+
+struct GdpRollbackDesc {
+  uint32_t B;
+  uint32_t T_snap;            // number of verified tokens T (snapshots has T+1 slots)
+  uint32_t s_elem_count;      // Hv * Dv * Dk (FP32 elements per batch item)
+  uint32_t conv_state_len;    // conv_k - 1
+  uint32_t conv_channels;     // C_qkv
+  uint32_t has_conv;          // 1 if rolling back conv_state in the same launch
+  uint32_t _pad0;
+  uint32_t _pad1;
+};
+
+struct GdpGatedNormDesc {
+  uint32_t B;
+  uint32_t T;
+  uint32_t Hv;
+  uint32_t Dv;
+  uint32_t eps_bits;          // float bits
+  uint32_t io_is_bf16;
+  uint32_t gate_stride_t;     // >= Hv * Dv (supports direct packed 6-in-1 input)
+  uint32_t gate_offset;       // channel offset of output gate inside packed input
+};
+
+struct WideResidualReadDesc {
+  uint32_t N;                 // total token rows (B * T)
+  uint32_t S;                 // number of residual streams (3)
+  uint32_t H;                 // hidden_dim (3072)
+  uint32_t eps_bits;          // float bits
+  uint32_t io_is_bf16;
+  uint32_t flags;             // bit 0: apply RMSNorm; bit 1: round factors to io dtype
+  uint32_t _pad0;
+  uint32_t _pad1;
+};
+
+struct WideResidualWriteDesc {
+  uint32_t N;                 // total token rows
+  uint32_t S;                 // number of residual streams (3)
+  uint32_t H;                 // hidden_dim (3072)
+  uint32_t max_forget_bits;   // float bits (0.1)
+  uint32_t io_is_bf16;
+  uint32_t flags;             // bit 0: add extra_update; bit 1: round weights to io dtype
+  uint32_t eps_bits;          // used by fused write+read_norm
+  uint32_t read_flags;        // bit 0: apply RMSNorm on fused next-read
+};
+
+// Address-space agnostic 16-bit / FP32 scalar readers.
+template <typename Ptr>
+inline float nc_load16(Ptr ptr, uint64_t idx, bool is_bf16) {
+  const uint16_t raw = ptr[idx];
+  return is_bf16 ? bf16_bits_to_f32(raw) : float(as_type<half>(raw));
+}
+
+inline void nc_store16(device uint16_t* ptr, uint64_t idx, float val, bool is_bf16) {
+  if (is_bf16) {
+    ptr[idx] = f32_to_bf16_bits(val);
+  } else {
+    ptr[idx] = as_type<uint16_t>(half(val));
+  }
+}
+
+inline float nc_round_io(float val, bool is_bf16) {
+  if (is_bf16) {
+    return bf16_bits_to_f32(f32_to_bf16_bits(val));
+  }
+  return float(half(val));
+}
+
+inline float nc_sigmoid(float x) {
+  return 1.0f / (1.0f + exp(-x));
+}
+
+inline float nc_silu(float x) {
+  return x * nc_sigmoid(x);
+}
+
+inline float nc_softplus(float x) {
+  if (x > 20.0f) {
+    return x;
+  }
+  if (x < -20.0f) {
+    return exp(x);
+  }
+  return log(1.0f + exp(x));
+}
+
+// ---------------------------------------------------------------------------
+// Impl 1: Fused GDP Gates (softplus log-decay + exp + sigmoid beta)
+// Grid: ceil((B * T * Hv) / 128) x 1 x 1, TG: 128 threads.
+// ---------------------------------------------------------------------------
+template <typename PtrD, typename PtrB, typename PtrA, typename PtrDt>
+inline void gdp_gates_impl(
+    PtrD decay_logits,
+    PtrB beta_logits,
+    PtrA a_log,
+    PtrDt dt_bias,
+    device float* decay_out,
+    device float* beta_out,
+    thread const GdpGatesDesc& desc,
+    uint gid) {
+  const uint32_t total = desc.B * desc.T * desc.Hv;
+  if (gid >= total || desc.Hv == 0u || desc.H == 0u) {
+    return;
+  }
+  const bool is_bf16 = (desc.io_is_bf16 != 0u);
+  const uint32_t bt = gid / desc.Hv;
+  const uint32_t hv = gid - bt * desc.Hv;
+
+  const uint64_t d_idx = uint64_t(bt) * uint64_t(desc.decay_stride_t) +
+                         uint64_t(desc.decay_offset) + uint64_t(hv);
+  const float d_raw = nc_load16(decay_logits, d_idx, is_bf16);
+  const float x = d_raw + float(dt_bias[hv]);
+  float log_decay = -exp(float(a_log[hv])) * nc_softplus(x);
+  if (desc.has_lower_bound != 0u) {
+    const float lb = as_type<float>(desc.lower_bound_bits);
+    log_decay = max(log_decay, lb);
+  }
+  decay_out[gid] = exp(log_decay);
+
+  const uint64_t b_in_base = uint64_t(bt) * uint64_t(desc.beta_stride_t) +
+                             uint64_t(desc.beta_offset) + uint64_t(hv) * uint64_t(desc.H);
+  const uint64_t b_out_base = uint64_t(gid) * uint64_t(desc.H);
+  for (uint32_t h = 0u; h < desc.H; ++h) {
+    const float b_raw = nc_load16(beta_logits, b_in_base + uint64_t(h), is_bf16);
+    beta_out[b_out_base + uint64_t(h)] = nc_sigmoid(b_raw);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Impl 2: Fused Causal Conv1d + SiLU + Q/K/V Split + Contiguous History/State
+// Grid: ceil(C_qkv / 128) x T x B, TG: 128 threads.
+// ---------------------------------------------------------------------------
+template <typename PtrIn, typename PtrSt, typename PtrW>
+inline void gdp_conv_silu_split_impl(
+    PtrIn packed_in,
+    PtrSt conv_state_in,
+    PtrW conv_weight,
+    device uint16_t* q_out,
+    device uint16_t* k_out,
+    device uint16_t* v_out,
+    device uint16_t* conv_state_out,
+    device uint16_t* conv_history,
+    thread const GdpConvSplitDesc& desc,
+    uint3 gid) {
+  const uint32_t q_dim = desc.Hk * desc.Dk;
+  const uint32_t k_dim = desc.Hk * desc.H * desc.Dk;
+  const uint32_t v_dim = desc.Hv * desc.H * desc.Dv;
+  const uint32_t C = q_dim + k_dim + v_dim;
+  const uint32_t c = gid.x;
+  const uint32_t t = gid.y;
+  const uint32_t b = gid.z;
+  if (c >= C || t >= desc.T || b >= desc.B || desc.conv_k == 0u) {
+    return;
+  }
+
+  const bool is_bf16 = (desc.io_is_bf16 != 0u);
+  const bool write_hist = (desc.flags & 1u) != 0u;
+  const uint32_t state_len = desc.conv_k - 1u;
+  const uint64_t state_batch_off = uint64_t(b) * uint64_t(state_len) * uint64_t(C);
+  const uint64_t in_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.in_stride_t);
+  const uint64_t w_base = uint64_t(c) * uint64_t(desc.conv_k);
+
+  // Copy initial conv_state prefix into conv_history once (t == 0) if capturing rollback history.
+  if (write_hist && t == 0u) {
+    const uint64_t hist_batch_off = uint64_t(b) * uint64_t(desc.T + state_len) * uint64_t(C);
+    for (uint32_t j = 0u; j < state_len; ++j) {
+      conv_history[hist_batch_off + uint64_t(j) * uint64_t(C) + uint64_t(c)] =
+          conv_state_in[state_batch_off + uint64_t(j) * uint64_t(C) + uint64_t(c)];
+    }
+  }
+
+  // Record raw current input into conv_history and final contiguous conv_state_out.
+  const uint16_t raw_curr =
+      packed_in[in_batch_off + uint64_t(t) * uint64_t(desc.in_stride_t) + uint64_t(c)];
+  if (write_hist) {
+    const uint64_t hist_batch_off = uint64_t(b) * uint64_t(desc.T + state_len) * uint64_t(C);
+    conv_history[hist_batch_off + uint64_t(state_len + t) * uint64_t(C) + uint64_t(c)] = raw_curr;
+  }
+
+  // Write final contiguous conv_state_out when t == desc.T - 1 (covers T < state_len cleanly).
+  if (t + 1u == desc.T) {
+    for (uint32_t j = 0u; j < state_len; ++j) {
+      // Slot j of new state corresponds to position (T - state_len + j) relative to start of chunk.
+      const int32_t src_pos = int32_t(desc.T) - int32_t(state_len) + int32_t(j);
+      uint16_t val_bits = 0u;
+      if (src_pos < 0) {
+        const uint32_t old_slot = uint32_t(int32_t(state_len) + src_pos);
+        val_bits = conv_state_in[state_batch_off + uint64_t(old_slot) * uint64_t(C) + uint64_t(c)];
+      } else {
+        val_bits = packed_in[in_batch_off + uint64_t(src_pos) * uint64_t(desc.in_stride_t) +
+                             uint64_t(c)];
+      }
+      conv_state_out[state_batch_off + uint64_t(j) * uint64_t(C) + uint64_t(c)] = val_bits;
+    }
+  }
+
+  // Causal depthwise conv1d: tap j in [0..conv_k-1], tap (conv_k-1) is current token t.
+  float acc = 0.0f;
+  for (uint32_t j = 0u; j < desc.conv_k; ++j) {
+    const int32_t pos = int32_t(t) - int32_t(state_len) + int32_t(j);
+    float x_tap = 0.0f;
+    if (pos < 0) {
+      const uint32_t old_slot = uint32_t(int32_t(state_len) + pos);
+      x_tap = nc_load16(conv_state_in,
+                        state_batch_off + uint64_t(old_slot) * uint64_t(C) + uint64_t(c),
+                        is_bf16);
+    } else {
+      x_tap = nc_load16(packed_in,
+                        in_batch_off + uint64_t(pos) * uint64_t(desc.in_stride_t) + uint64_t(c),
+                        is_bf16);
+    }
+    const float w_tap = nc_load16(conv_weight, w_base + uint64_t(j), is_bf16);
+    acc = fma(x_tap, w_tap, acc);
+  }
+  const float y = nc_silu(acc);
+
+  const uint64_t bt = uint64_t(b) * uint64_t(desc.T) + uint64_t(t);
+  if (c < q_dim) {
+    nc_store16(q_out, bt * uint64_t(q_dim) + uint64_t(c), y, is_bf16);
+  } else if (c < q_dim + k_dim) {
+    nc_store16(k_out, bt * uint64_t(k_dim) + uint64_t(c - q_dim), y, is_bf16);
+  } else {
+    nc_store16(v_out, bt * uint64_t(v_dim) + uint64_t(c - q_dim - k_dim), y, is_bf16);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Impl 3: Fused GDP H=3 Householder Step, Snapshot Capture & Token-Step Prefill
+//
+// Exact per-token recurrence (for each head hv, value channel dv):
+//   1. S <- decay[b, t, hv] * S                    (single decay ONCE)
+//   2. For h = 0..H-1 (strictly sequential!):
+//        k_h = l2norm(k[b, t, hk, h])              (if flags & 1)
+//        v_hat = dot(S[dv, :], k_h)
+//        delta = beta[b, t, hv, h] * (v[b, t, hv, h, dv] - v_hat)
+//        S[dv, :] <- S[dv, :] + delta * k_h
+//   3. q_t = l2norm(q[b, t, hk]) * q_scale         (AFTER update H-1!)
+//      y[b, t, hv, dv] = dot(S[dv, :], q_t)
+//   4. Optional snapshot: state_snapshots[b, t + 1, hv, dv, :] = S[dv, :]
+//
+// Grid: (B * Hv) x ceil(Dv / 4) x 1, TG: 128 threads (4 simdgroups = 4 Dv rows).
+// Zero threadgroup barriers, zero TG memory, S stays in 4 FP32 regs/lane at Dk=128.
+// ---------------------------------------------------------------------------
+template <typename PtrS, typename PtrQ, typename PtrK, typename PtrV,
+          typename PtrDec, typename PtrBet>
+inline void gdp_householder_h3_impl(
+    PtrS s_in,
+    PtrQ q_buf,
+    PtrK k_buf,
+    PtrV v_buf,
+    PtrDec decay_buf,
+    PtrBet beta_buf,
+    device float* y_out,
+    device float* s_out,
+    device float* state_snapshots,
+    thread const GdpStepDesc& desc,
+    uint2 tgid,
+    uint sg,
+    uint lane) {
+  const uint32_t head_flat = tgid.x;
+  const uint32_t total_heads = desc.B * desc.Hv;
+  const uint32_t dv = tgid.y * 4u + sg;
+  if (head_flat >= total_heads || dv >= desc.Dv || desc.Hv == 0u || desc.Hk == 0u) {
+    return;
+  }
+
+  const uint32_t b = head_flat / desc.Hv;
+  const uint32_t hv = head_flat - b * desc.Hv;
+  const uint32_t hk = (hv * desc.Hk) / desc.Hv;
+
+  const bool is_bf16 = (desc.io_is_bf16 != 0u);
+  const bool do_l2norm = (desc.flags & 1u) != 0u;
+  const bool do_qscale = (desc.flags & 2u) != 0u;
+  const bool save_snaps = (desc.flags & 4u) != 0u;
+  const float l2_eps = as_type<float>(desc.l2_eps_bits);
+  const float q_scale = do_qscale ? as_type<float>(desc.q_scale_bits) : 1.0f;
+
+  const uint64_t s_head_stride = uint64_t(desc.Hv) * uint64_t(desc.Dv) * uint64_t(desc.Dk);
+  const uint64_t s_local_off =
+      (uint64_t(hv) * uint64_t(desc.Dv) + uint64_t(dv)) * uint64_t(desc.Dk);
+  const uint64_t s_row_off = uint64_t(b) * s_head_stride + s_local_off;
+
+  const uint32_t num_chunks = (desc.Dk + 31u) >> 5;
+  if (num_chunks > kGdpMaxRegChunks) {
+    return;
+  }
+
+  float s_reg[kGdpMaxRegChunks];
+  #pragma unroll
+  for (uint32_t c = 0u; c < kGdpMaxRegChunks; ++c) {
+    if (c < num_chunks) {
+      const uint32_t d = c * 32u + lane;
+      s_reg[c] = (d < desc.Dk) ? s_in[s_row_off + uint64_t(d)] : 0.0f;
+    } else {
+      s_reg[c] = 0.0f;
+    }
+  }
+
+  // Snapshot slot 0 stores exact pre-step S_base for O(1) n_accepted == 0 rollback.
+  const uint64_t snap_batch_off = uint64_t(b) * uint64_t(desc.T + 1u) * s_head_stride;
+  if (save_snaps) {
+    const uint64_t snap0_off = snap_batch_off + s_local_off;
+    for (uint32_t c = 0u; c < num_chunks; ++c) {
+      const uint32_t d = c * 32u + lane;
+      if (d < desc.Dk) {
+        state_snapshots[snap0_off + uint64_t(d)] = s_reg[c];
+      }
+    }
+  }
+
+  const uint64_t q_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hk) * uint64_t(desc.Dk);
+  const uint64_t k_batch_off =
+      uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hk) * uint64_t(desc.H) * uint64_t(desc.Dk);
+  const uint64_t v_batch_off =
+      uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hv) * uint64_t(desc.H) * uint64_t(desc.Dv);
+  const uint64_t dec_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hv);
+  const uint64_t bet_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hv) * uint64_t(desc.H);
+  const uint64_t y_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hv) * uint64_t(desc.Dv);
+
+  for (uint32_t t = 0u; t < desc.T; ++t) {
+    // 1. Apply single scalar decay ONCE per token.
+    const float dec = decay_buf[dec_batch_off + uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)];
+    for (uint32_t c = 0u; c < num_chunks; ++c) {
+      s_reg[c] *= dec;
+    }
+
+    // 2. Apply H (typically 3) strictly ordered Householder updates.
+    const uint64_t k_tok_head =
+        k_batch_off + (uint64_t(t) * uint64_t(desc.Hk) + uint64_t(hk)) * uint64_t(desc.H) * uint64_t(desc.Dk);
+    const uint64_t v_tok_head =
+        v_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.H) * uint64_t(desc.Dv);
+    const uint64_t bet_tok_head =
+        bet_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.H);
+
+    for (uint32_t h = 0u; h < desc.H; ++h) {
+      const uint64_t k_off = k_tok_head + uint64_t(h) * uint64_t(desc.Dk);
+      float k_reg[kGdpMaxRegChunks];
+      float k_sq_lane = 0.0f;
+      for (uint32_t c = 0u; c < num_chunks; ++c) {
+        const uint32_t d = c * 32u + lane;
+        const float kv = (d < desc.Dk) ? nc_load16(k_buf, k_off + uint64_t(d), is_bf16) : 0.0f;
+        k_reg[c] = kv;
+        k_sq_lane = fma(kv, kv, k_sq_lane);
+      }
+      if (do_l2norm) {
+        const float inv_kn = rsqrt(simd_sum(k_sq_lane) + l2_eps);
+        for (uint32_t c = 0u; c < num_chunks; ++c) {
+          k_reg[c] *= inv_kn;
+        }
+      }
+
+      float v_hat_lane = 0.0f;
+      for (uint32_t c = 0u; c < num_chunks; ++c) {
+        v_hat_lane = fma(s_reg[c], k_reg[c], v_hat_lane);
+      }
+      const float v_hat = simd_sum(v_hat_lane);
+      const float v_target =
+          nc_load16(v_buf, v_tok_head + uint64_t(h) * uint64_t(desc.Dv) + uint64_t(dv), is_bf16);
+      const float bet = beta_buf[bet_tok_head + uint64_t(h)];
+      const float delta = bet * (v_target - v_hat);
+
+      for (uint32_t c = 0u; c < num_chunks; ++c) {
+        s_reg[c] = fma(delta, k_reg[c], s_reg[c]);
+      }
+    }
+
+    // 3. Read output with L2-normalized scaled q strictly AFTER final Householder update.
+    const uint64_t q_off =
+        q_batch_off + (uint64_t(t) * uint64_t(desc.Hk) + uint64_t(hk)) * uint64_t(desc.Dk);
+    float q_reg[kGdpMaxRegChunks];
+    float q_sq_lane = 0.0f;
+    for (uint32_t c = 0u; c < num_chunks; ++c) {
+      const uint32_t d = c * 32u + lane;
+      const float qv = (d < desc.Dk) ? nc_load16(q_buf, q_off + uint64_t(d), is_bf16) : 0.0f;
+      q_reg[c] = qv;
+      q_sq_lane = fma(qv, qv, q_sq_lane);
+    }
+    const float q_factor = do_l2norm ? (rsqrt(simd_sum(q_sq_lane) + l2_eps) * q_scale) : q_scale;
+
+    float y_lane = 0.0f;
+    for (uint32_t c = 0u; c < num_chunks; ++c) {
+      y_lane = fma(s_reg[c], q_reg[c], y_lane);
+    }
+    const float y_val = simd_sum(y_lane) * q_factor;
+    if (lane == 0u) {
+      y_out[y_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.Dv) +
+            uint64_t(dv)] = y_val;
+    }
+
+    // 4. Optional per-token state snapshot for O(1) speculative rollback.
+    if (save_snaps) {
+      const uint64_t snap_t_off =
+          snap_batch_off + uint64_t(t + 1u) * s_head_stride + s_local_off;
+      for (uint32_t c = 0u; c < num_chunks; ++c) {
+        const uint32_t d = c * 32u + lane;
+        if (d < desc.Dk) {
+          state_snapshots[snap_t_off + uint64_t(d)] = s_reg[c];
+        }
+      }
+    }
+  }
+
+  // Write final recurrent state S_out once.
+  for (uint32_t c = 0u; c < num_chunks; ++c) {
+    const uint32_t d = c * 32u + lane;
+    if (d < desc.Dk) {
+      s_out[s_row_off + uint64_t(d)] = s_reg[c];
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Impl 4: Single-Launch O(1) Householder State + Contiguous Conv State Rollback
+// Grid: ceil((ceil(s_elem_count/4) + ceil(conv_elems/4)) / 128) x B x 1, TG: 128 threads.
+// ---------------------------------------------------------------------------
+template <typename PtrSnap, typename PtrHist, typename PtrNAcc>
+inline void gdp_rollback_o1_impl(
+    PtrSnap state_snapshots,
+    PtrHist conv_history,
+    PtrNAcc n_accepted_buf,
+    device float* s_out,
+    device uint16_t* conv_out,
+    thread const GdpRollbackDesc& desc,
+    uint2 gid) {
+  const uint32_t b = gid.y;
+  if (b >= desc.B) {
+    return;
+  }
+  const int32_t raw_acc = n_accepted_buf[b];
+  const uint32_t n_acc =
+      (raw_acc < 0) ? 0u : min(uint32_t(raw_acc), desc.T_snap);
+
+  const uint32_t s_vec4_count = (desc.s_elem_count + 3u) >> 2;
+  const uint32_t work_idx = gid.x;
+  if (work_idx < s_vec4_count) {
+    const uint64_t s_slot_stride = uint64_t(desc.s_elem_count);
+    const uint64_t snap_base =
+        (uint64_t(b) * uint64_t(desc.T_snap + 1u) + uint64_t(n_acc)) * s_slot_stride;
+    const uint64_t dst_base = uint64_t(b) * s_slot_stride;
+    const uint32_t elem_base = work_idx * 4u;
+    if (elem_base + 4u <= desc.s_elem_count) {
+      #pragma unroll
+      for (uint32_t i = 0u; i < 4u; ++i) {
+        s_out[dst_base + uint64_t(elem_base + i)] =
+            state_snapshots[snap_base + uint64_t(elem_base + i)];
+      }
+    } else {
+      for (uint32_t i = 0u; i < 4u && (elem_base + i) < desc.s_elem_count; ++i) {
+        s_out[dst_base + uint64_t(elem_base + i)] =
+            state_snapshots[snap_base + uint64_t(elem_base + i)];
+      }
+    }
+    return;
+  }
+
+  if (desc.has_conv == 0u || desc.conv_state_len == 0u || desc.conv_channels == 0u) {
+    return;
+  }
+  // Each remaining thread copies 4 contiguous uint16_t channels of conv_state.
+  const uint32_t conv_elem_base = (work_idx - s_vec4_count) * 4u;
+  const uint32_t total_conv_elems = desc.conv_state_len * desc.conv_channels;
+  if (conv_elem_base >= total_conv_elems) {
+    return;
+  }
+  const uint64_t hist_batch_off =
+      uint64_t(b) * uint64_t(desc.T_snap + desc.conv_state_len) * uint64_t(desc.conv_channels);
+  const uint64_t dst_batch_off = uint64_t(b) * uint64_t(total_conv_elems);
+
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    const uint32_t flat = conv_elem_base + i;
+    if (flat < total_conv_elems) {
+      const uint32_t tap = flat / desc.conv_channels;
+      const uint32_t ch = flat - tap * desc.conv_channels;
+      const uint64_t src_idx =
+          hist_batch_off + uint64_t(n_acc + tap) * uint64_t(desc.conv_channels) + uint64_t(ch);
+      conv_out[dst_batch_off + uint64_t(flat)] = conv_history[src_idx];
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Impl 5: Fused Mamba2 Output Gate (SiLU) THEN Grouped RMSNorm (per head Dv=64)
+// Grid: ceil((B * T * Hv) / 4) x 1 x 1, TG: 128 threads (4 simdgroups = 4 heads).
+// ---------------------------------------------------------------------------
+template <typename PtrY, typename PtrG, typename PtrW>
+inline void gdp_gated_norm_impl(
+    PtrY y_in,
+    PtrG gate_in,
+    PtrW norm_weight,
+    device uint16_t* out,
+    thread const GdpGatedNormDesc& desc,
+    uint tgid_x,
+    uint sg,
+    uint lane) {
+  const uint32_t group_idx = tgid_x * 4u + sg;
+  const uint32_t total_groups = desc.B * desc.T * desc.Hv;
+  if (group_idx >= total_groups || desc.Hv == 0u || desc.Dv == 0u) {
+    return;
+  }
+  const bool is_bf16 = (desc.io_is_bf16 != 0u);
+  const float eps = as_type<float>(desc.eps_bits);
+  const uint32_t bt = group_idx / desc.Hv;
+  const uint32_t hv = group_idx - bt * desc.Hv;
+
+  const uint64_t y_base = uint64_t(group_idx) * uint64_t(desc.Dv);
+  const uint64_t g_base = uint64_t(bt) * uint64_t(desc.gate_stride_t) +
+                          uint64_t(desc.gate_offset) + uint64_t(hv) * uint64_t(desc.Dv);
+  const uint64_t w_base = uint64_t(hv) * uint64_t(desc.Dv);
+
+  // Fast register path for Dv <= 256 (Nano Dv = 64 -> 2 elems/lane).
+  float gated[8];
+  float sq_lane = 0.0f;
+  const uint32_t chunks = (desc.Dv + 31u) >> 5;
+  if (chunks <= 8u) {
+    for (uint32_t c = 0u; c < chunks; ++c) {
+      const uint32_t d = c * 32u + lane;
+      float gv = 0.0f;
+      if (d < desc.Dv) {
+        const float yv = y_in[y_base + uint64_t(d)];
+        const float gate_v = nc_load16(gate_in, g_base + uint64_t(d), is_bf16);
+        gv = yv * nc_silu(gate_v);
+        sq_lane = fma(gv, gv, sq_lane);
+      }
+      gated[c] = gv;
+    }
+    const float inv_rms = rsqrt(simd_sum(sq_lane) / float(desc.Dv) + eps);
+    for (uint32_t c = 0u; c < chunks; ++c) {
+      const uint32_t d = c * 32u + lane;
+      if (d < desc.Dv) {
+        const float gamma = nc_load16(norm_weight, w_base + uint64_t(d), is_bf16);
+        nc_store16(out, y_base + uint64_t(d), gated[c] * inv_rms * gamma, is_bf16);
+      }
+    }
+    return;
+  }
+
+  // General fallback for Dv > 256.
+  for (uint32_t d = lane; d < desc.Dv; d += 32u) {
+    const float yv = y_in[y_base + uint64_t(d)];
+    const float gate_v = nc_load16(gate_in, g_base + uint64_t(d), is_bf16);
+    const float gv = yv * nc_silu(gate_v);
+    sq_lane = fma(gv, gv, sq_lane);
+  }
+  const float inv_rms = rsqrt(simd_sum(sq_lane) / float(desc.Dv) + eps);
+  for (uint32_t d = lane; d < desc.Dv; d += 32u) {
+    const float yv = y_in[y_base + uint64_t(d)];
+    const float gate_v = nc_load16(gate_in, g_base + uint64_t(d), is_bf16);
+    const float gamma = nc_load16(norm_weight, w_base + uint64_t(d), is_bf16);
+    nc_store16(out, y_base + uint64_t(d), yv * nc_silu(gate_v) * inv_rms * gamma, is_bf16);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Impl 6a: Single-Pass Register-Cached 3-Stream Wide Residual Read (+ RMSNorm)
+// factors[s] = sigmoid(read_logit[s]) (independent sigmoids, NOT softmax!)
+// Grid: N x 1 x 1, TG: 256 threads (8 simdgroups).
+// ---------------------------------------------------------------------------
+template <typename PtrX, typename PtrLogit, typename PtrNW>
+inline void wide_residual_read_norm_impl(
+    threadgroup float* tg_sg_sum,
+    PtrX x_streams,
+    PtrLogit read_logit,
+    PtrNW norm_weight,
+    device uint16_t* out,
+    thread const WideResidualReadDesc& desc,
+    uint tgid_x,
+    uint lid,
+    uint sg,
+    uint lane) {
+  const uint32_t row = tgid_x;
+  if (row >= desc.N || desc.S == 0u || desc.H == 0u) {
+    return;
+  }
+  const bool is_bf16 = (desc.io_is_bf16 != 0u);
+  const bool apply_norm = (desc.flags & 1u) != 0u;
+  const bool round_factors = (desc.flags & 2u) != 0u;
+  const float eps = as_type<float>(desc.eps_bits);
+  const uint32_t S = min(desc.S, kWideMaxStreams);
+
+  float f_reg[kWideMaxStreams];
+  for (uint32_t s = 0u; s < S; ++s) {
+    float f = nc_sigmoid(float(read_logit[s]));
+    f_reg[s] = round_factors ? nc_round_io(f, is_bf16) : f;
+  }
+
+  const uint64_t row_stream_base = uint64_t(row) * uint64_t(desc.S) * uint64_t(desc.H);
+  const uint64_t out_row_base = uint64_t(row) * uint64_t(desc.H);
+
+  if (!apply_norm) {
+    for (uint32_t d = lid; d < desc.H; d += kWidePreThreads) {
+      float acc = 0.0f;
+      for (uint32_t s = 0u; s < S; ++s) {
+        acc = fma(f_reg[s],
+                  nc_load16(x_streams, row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d), is_bf16),
+                  acc);
+      }
+      nc_store16(out, out_row_base + uint64_t(d), acc, is_bf16);
+    }
+    return;
+  }
+
+  const uint32_t slots = (desc.H + kWidePreThreads - 1u) / kWidePreThreads;
+  if (slots <= kWideRegSlots) {
+    float h_reg[kWideRegSlots];
+    float sq_local = 0.0f;
+    for (uint32_t slot = 0u; slot < slots; ++slot) {
+      const uint32_t d = lid + slot * kWidePreThreads;
+      float acc = 0.0f;
+      if (d < desc.H) {
+        for (uint32_t s = 0u; s < S; ++s) {
+          acc = fma(f_reg[s],
+                    nc_load16(x_streams, row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d), is_bf16),
+                    acc);
+        }
+        sq_local = fma(acc, acc, sq_local);
+      }
+      h_reg[slot] = acc;
+    }
+
+    const float sg_sq = simd_sum(sq_local);
+    if (lane == 0u) {
+      tg_sg_sum[sg] = sg_sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      const float v = (lane < kWidePreNumSGs) ? tg_sg_sum[lane] : 0.0f;
+      const float tot = simd_sum(v);
+      if (lane == 0u) {
+        tg_sg_sum[0] = rsqrt(tot / float(desc.H) + eps);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = tg_sg_sum[0];
+
+    for (uint32_t slot = 0u; slot < slots; ++slot) {
+      const uint32_t d = lid + slot * kWidePreThreads;
+      if (d < desc.H) {
+        const float gamma = nc_load16(norm_weight, uint64_t(d), is_bf16);
+        nc_store16(out, out_row_base + uint64_t(d), h_reg[slot] * inv_rms * gamma, is_bf16);
+      }
+    }
+    return;
+  }
+
+  // Two-pass fallback for H > 8,192.
+  float sq_local = 0.0f;
+  for (uint32_t d = lid; d < desc.H; d += kWidePreThreads) {
+    float acc = 0.0f;
+    for (uint32_t s = 0u; s < S; ++s) {
+      acc = fma(f_reg[s],
+                nc_load16(x_streams, row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d), is_bf16),
+                acc);
+    }
+    sq_local = fma(acc, acc, sq_local);
+  }
+  const float sg_sq = simd_sum(sq_local);
+  if (lane == 0u) {
+    tg_sg_sum[sg] = sg_sq;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const float v = (lane < kWidePreNumSGs) ? tg_sg_sum[lane] : 0.0f;
+    const float tot = simd_sum(v);
+    if (lane == 0u) {
+      tg_sg_sum[0] = rsqrt(tot / float(desc.H) + eps);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv_rms = tg_sg_sum[0];
+
+  for (uint32_t d = lid; d < desc.H; d += kWidePreThreads) {
+    float acc = 0.0f;
+    for (uint32_t s = 0u; s < S; ++s) {
+      acc = fma(f_reg[s],
+                nc_load16(x_streams, row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d), is_bf16),
+                acc);
+    }
+    const float gamma = nc_load16(norm_weight, uint64_t(d), is_bf16);
+    nc_store16(out, out_row_base + uint64_t(d), acc * inv_rms * gamma, is_bf16);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Impl 6b: Single-Pass Dual Wide Residual Read + Dual RMSNorm (Shortcut MoE)
+// Reads the 3 streams ONCE from DRAM to produce both FFN input u and shortcut x.
+// Grid: N x 1 x 1, TG: 256 threads.
+// ---------------------------------------------------------------------------
+template <typename PtrX, typename PtrLA, typename PtrLB, typename PtrNWA, typename PtrNWB>
+inline void wide_residual_read2_norm_impl(
+    threadgroup float* tg_sg_a,
+    threadgroup float* tg_sg_b,
+    PtrX x_streams,
+    PtrLA read_logit_a,
+    PtrLB read_logit_b,
+    PtrNWA norm_weight_a,
+    PtrNWB norm_weight_b,
+    device uint16_t* out_a,
+    device uint16_t* out_b,
+    thread const WideResidualReadDesc& desc,
+    uint tgid_x,
+    uint lid,
+    uint sg,
+    uint lane) {
+  const uint32_t row = tgid_x;
+  if (row >= desc.N || desc.S == 0u || desc.H == 0u) {
+    return;
+  }
+  const bool is_bf16 = (desc.io_is_bf16 != 0u);
+  const bool round_factors = (desc.flags & 2u) != 0u;
+  const float eps = as_type<float>(desc.eps_bits);
+  const uint32_t S = min(desc.S, kWideMaxStreams);
+
+  float fa[kWideMaxStreams];
+  float fb[kWideMaxStreams];
+  for (uint32_t s = 0u; s < S; ++s) {
+    const float va = nc_sigmoid(float(read_logit_a[s]));
+    const float vb = nc_sigmoid(float(read_logit_b[s]));
+    fa[s] = round_factors ? nc_round_io(va, is_bf16) : va;
+    fb[s] = round_factors ? nc_round_io(vb, is_bf16) : vb;
+  }
+
+  const uint64_t row_stream_base = uint64_t(row) * uint64_t(desc.S) * uint64_t(desc.H);
+  const uint64_t out_row_base = uint64_t(row) * uint64_t(desc.H);
+  const uint32_t slots = (desc.H + kWidePreThreads - 1u) / kWidePreThreads;
+
+  if (slots <= 16u) {
+    float ha[16];
+    float hb[16];
+    float sq_a = 0.0f;
+    float sq_b = 0.0f;
+    for (uint32_t slot = 0u; slot < slots; ++slot) {
+      const uint32_t d = lid + slot * kWidePreThreads;
+      float acc_a = 0.0f;
+      float acc_b = 0.0f;
+      if (d < desc.H) {
+        for (uint32_t s = 0u; s < S; ++s) {
+          const float xv = nc_load16(
+              x_streams, row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d), is_bf16);
+          acc_a = fma(fa[s], xv, acc_a);
+          acc_b = fma(fb[s], xv, acc_b);
+        }
+        sq_a = fma(acc_a, acc_a, sq_a);
+        sq_b = fma(acc_b, acc_b, sq_b);
+      }
+      ha[slot] = acc_a;
+      hb[slot] = acc_b;
+    }
+    const float sg_a = simd_sum(sq_a);
+    const float sg_b = simd_sum(sq_b);
+    if (lane == 0u) {
+      tg_sg_a[sg] = sg_a;
+      tg_sg_b[sg] = sg_b;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      const float tot_a = simd_sum((lane < kWidePreNumSGs) ? tg_sg_a[lane] : 0.0f);
+      const float tot_b = simd_sum((lane < kWidePreNumSGs) ? tg_sg_b[lane] : 0.0f);
+      if (lane == 0u) {
+        tg_sg_a[0] = rsqrt(tot_a / float(desc.H) + eps);
+        tg_sg_b[0] = rsqrt(tot_b / float(desc.H) + eps);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_a = tg_sg_a[0];
+    const float inv_b = tg_sg_b[0];
+    for (uint32_t slot = 0u; slot < slots; ++slot) {
+      const uint32_t d = lid + slot * kWidePreThreads;
+      if (d < desc.H) {
+        const float ga = nc_load16(norm_weight_a, uint64_t(d), is_bf16);
+        const float gb = nc_load16(norm_weight_b, uint64_t(d), is_bf16);
+        nc_store16(out_a, out_row_base + uint64_t(d), ha[slot] * inv_a * ga, is_bf16);
+        nc_store16(out_b, out_row_base + uint64_t(d), hb[slot] * inv_b * gb, is_bf16);
+      }
+    }
+    return;
+  }
+
+  // Fallback for H > 4,096.
+  float sq_a = 0.0f;
+  float sq_b = 0.0f;
+  for (uint32_t d = lid; d < desc.H; d += kWidePreThreads) {
+    float acc_a = 0.0f;
+    float acc_b = 0.0f;
+    for (uint32_t s = 0u; s < S; ++s) {
+      const float xv = nc_load16(
+          x_streams, row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d), is_bf16);
+      acc_a = fma(fa[s], xv, acc_a);
+      acc_b = fma(fb[s], xv, acc_b);
+    }
+    sq_a = fma(acc_a, acc_a, sq_a);
+    sq_b = fma(acc_b, acc_b, sq_b);
+  }
+  const float sg_a = simd_sum(sq_a);
+  const float sg_b = simd_sum(sq_b);
+  if (lane == 0u) {
+    tg_sg_a[sg] = sg_a;
+    tg_sg_b[sg] = sg_b;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const float tot_a = simd_sum((lane < kWidePreNumSGs) ? tg_sg_a[lane] : 0.0f);
+    const float tot_b = simd_sum((lane < kWidePreNumSGs) ? tg_sg_b[lane] : 0.0f);
+    if (lane == 0u) {
+      tg_sg_a[0] = rsqrt(tot_a / float(desc.H) + eps);
+      tg_sg_b[0] = rsqrt(tot_b / float(desc.H) + eps);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv_a = tg_sg_a[0];
+  const float inv_b = tg_sg_b[0];
+  for (uint32_t d = lid; d < desc.H; d += kWidePreThreads) {
+    float acc_a = 0.0f;
+    float acc_b = 0.0f;
+    for (uint32_t s = 0u; s < S; ++s) {
+      const float xv = nc_load16(
+          x_streams, row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d), is_bf16);
+      acc_a = fma(fa[s], xv, acc_a);
+      acc_b = fma(fb[s], xv, acc_b);
+    }
+    const float ga = nc_load16(norm_weight_a, uint64_t(d), is_bf16);
+    const float gb = nc_load16(norm_weight_b, uint64_t(d), is_bf16);
+    nc_store16(out_a, out_row_base + uint64_t(d), acc_a * inv_a * ga, is_bf16);
+    nc_store16(out_b, out_row_base + uint64_t(d), acc_b * inv_b * gb, is_bf16);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Impl 7a: Fused 3-Stream Wide Residual Write
+//   write[s]     = 2 * sigmoid(write_logit[s])
+//   retention[s] = 1 - max_forget * sigmoid(-retention_logit[s])
+//   out[n, s, d] = retention[s] * in[n, s, d] + write[s] * (update[n, d] + extra[n, d])
+// Grid: ceil(H / 64) x N x 1, TG: 64 threads (48 TGs/row at H=3072 -> saturates M5 Max at N=1!).
+// ---------------------------------------------------------------------------
+template <typename PtrX, typename PtrU, typename PtrE, typename PtrWL, typename PtrRL>
+inline void wide_residual_write_impl(
+    PtrX x_streams,
+    PtrU update,
+    PtrE extra_update,
+    PtrWL write_logit,
+    PtrRL retention_logit,
+    device uint16_t* x_out,
+    thread const WideResidualWriteDesc& desc,
+    uint2 gid) {
+  const uint32_t d = gid.x;
+  const uint32_t row = gid.y;
+  if (d >= desc.H || row >= desc.N || desc.S == 0u) {
+    return;
+  }
+  const bool is_bf16 = (desc.io_is_bf16 != 0u);
+  const bool has_extra = (desc.flags & 1u) != 0u;
+  const bool round_w = (desc.flags & 2u) != 0u;
+  const float max_forget = as_type<float>(desc.max_forget_bits);
+
+  const uint64_t u_idx = uint64_t(row) * uint64_t(desc.H) + uint64_t(d);
+  float u_val = nc_load16(update, u_idx, is_bf16);
+  if (has_extra) {
+    u_val += nc_load16(extra_update, u_idx, is_bf16);
+  }
+  const uint64_t row_stream_base = uint64_t(row) * uint64_t(desc.S) * uint64_t(desc.H);
+  for (uint32_t s = 0u; s < desc.S; ++s) {
+    float w = 2.0f * nc_sigmoid(float(write_logit[s]));
+    float r = 1.0f - max_forget * nc_sigmoid(-float(retention_logit[s]));
+    if (round_w) {
+      w = nc_round_io(w, is_bf16);
+      r = nc_round_io(r, is_bf16);
+    }
+    const uint64_t idx = row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d);
+    const float xv = nc_load16(x_streams, idx, is_bf16);
+    nc_store16(x_out, idx, fma(w, u_val, r * xv), is_bf16);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Impl 7b: Fused Wide Residual Write + Next Sublayer Read + RMSNorm (1 Pass!)
+// Eliminates re-reading the 3 streams from DRAM between consecutive sublayers.
+// Grid: N x 1 x 1, TG: 256 threads.
+// ---------------------------------------------------------------------------
+template <typename PtrX, typename PtrU, typename PtrE,
+          typename PtrWL, typename PtrRL, typename PtrNextL, typename PtrNW>
+inline void wide_residual_write_read_norm_impl(
+    threadgroup float* tg_sg_sum,
+    PtrX x_streams,
+    PtrU update,
+    PtrE extra_update,
+    PtrWL write_logit,
+    PtrRL retention_logit,
+    PtrNextL next_read_logit,
+    PtrNW next_norm_weight,
+    device uint16_t* x_out,
+    device uint16_t* next_out,
+    thread const WideResidualWriteDesc& desc,
+    uint tgid_x,
+    uint lid,
+    uint sg,
+    uint lane) {
+  const uint32_t row = tgid_x;
+  if (row >= desc.N || desc.S == 0u || desc.H == 0u) {
+    return;
+  }
+  const bool is_bf16 = (desc.io_is_bf16 != 0u);
+  const bool has_extra = (desc.flags & 1u) != 0u;
+  const bool round_w = (desc.flags & 2u) != 0u;
+  const bool apply_norm = (desc.read_flags & 1u) != 0u;
+  const float max_forget = as_type<float>(desc.max_forget_bits);
+  const float eps = as_type<float>(desc.eps_bits);
+  const uint32_t S = min(desc.S, kWideMaxStreams);
+
+  float w_reg[kWideMaxStreams];
+  float r_reg[kWideMaxStreams];
+  float f_reg[kWideMaxStreams];
+  for (uint32_t s = 0u; s < S; ++s) {
+    float w = 2.0f * nc_sigmoid(float(write_logit[s]));
+    float r = 1.0f - max_forget * nc_sigmoid(-float(retention_logit[s]));
+    float f = nc_sigmoid(float(next_read_logit[s]));
+    w_reg[s] = round_w ? nc_round_io(w, is_bf16) : w;
+    r_reg[s] = round_w ? nc_round_io(r, is_bf16) : r;
+    f_reg[s] = round_w ? nc_round_io(f, is_bf16) : f;
+  }
+
+  const uint64_t row_stream_base = uint64_t(row) * uint64_t(desc.S) * uint64_t(desc.H);
+  const uint64_t row_base = uint64_t(row) * uint64_t(desc.H);
+  const uint32_t slots = (desc.H + kWidePreThreads - 1u) / kWidePreThreads;
+
+  if (slots <= kWideRegSlots) {
+    float h_reg[kWideRegSlots];
+    float sq_local = 0.0f;
+    for (uint32_t slot = 0u; slot < slots; ++slot) {
+      const uint32_t d = lid + slot * kWidePreThreads;
+      float h_acc = 0.0f;
+      if (d < desc.H) {
+        float u_val = nc_load16(update, row_base + uint64_t(d), is_bf16);
+        if (has_extra) {
+          u_val += nc_load16(extra_update, row_base + uint64_t(d), is_bf16);
+        }
+        for (uint32_t s = 0u; s < S; ++s) {
+          const uint64_t idx = row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d);
+          const float xv = nc_load16(x_streams, idx, is_bf16);
+          const float updated = fma(w_reg[s], u_val, r_reg[s] * xv);
+          nc_store16(x_out, idx, updated, is_bf16);
+          const float stored_val = nc_round_io(updated, is_bf16);
+          h_acc = fma(f_reg[s], stored_val, h_acc);
+        }
+        sq_local = fma(h_acc, h_acc, sq_local);
+      }
+      h_reg[slot] = h_acc;
+    }
+
+    if (!apply_norm) {
+      for (uint32_t slot = 0u; slot < slots; ++slot) {
+        const uint32_t d = lid + slot * kWidePreThreads;
+        if (d < desc.H) {
+          nc_store16(next_out, row_base + uint64_t(d), h_reg[slot], is_bf16);
+        }
+      }
+      return;
+    }
+
+    const float sg_sq = simd_sum(sq_local);
+    if (lane == 0u) {
+      tg_sg_sum[sg] = sg_sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      const float tot = simd_sum((lane < kWidePreNumSGs) ? tg_sg_sum[lane] : 0.0f);
+      if (lane == 0u) {
+        tg_sg_sum[0] = rsqrt(tot / float(desc.H) + eps);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = tg_sg_sum[0];
+
+    for (uint32_t slot = 0u; slot < slots; ++slot) {
+      const uint32_t d = lid + slot * kWidePreThreads;
+      if (d < desc.H) {
+        const float gamma = nc_load16(next_norm_weight, uint64_t(d), is_bf16);
+        nc_store16(next_out, row_base + uint64_t(d), h_reg[slot] * inv_rms * gamma, is_bf16);
+      }
+    }
+    return;
+  }
+
+  // Two-pass fallback for H > 8,192.
+  float sq_local = 0.0f;
+  for (uint32_t d = lid; d < desc.H; d += kWidePreThreads) {
+    float u_val = nc_load16(update, row_base + uint64_t(d), is_bf16);
+    if (has_extra) {
+      u_val += nc_load16(extra_update, row_base + uint64_t(d), is_bf16);
+    }
+    float h_acc = 0.0f;
+    for (uint32_t s = 0u; s < S; ++s) {
+      const uint64_t idx = row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d);
+      const float xv = nc_load16(x_streams, idx, is_bf16);
+      const float updated = fma(w_reg[s], u_val, r_reg[s] * xv);
+      nc_store16(x_out, idx, updated, is_bf16);
+      h_acc = fma(f_reg[s], nc_round_io(updated, is_bf16), h_acc);
+    }
+    sq_local = fma(h_acc, h_acc, sq_local);
+  }
+  if (!apply_norm) {
+    for (uint32_t d = lid; d < desc.H; d += kWidePreThreads) {
+      float h_acc = 0.0f;
+      for (uint32_t s = 0u; s < S; ++s) {
+        const uint64_t idx = row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d);
+        h_acc = fma(f_reg[s], nc_load16(x_out, idx, is_bf16), h_acc);
+      }
+      nc_store16(next_out, row_base + uint64_t(d), h_acc, is_bf16);
+    }
+    return;
+  }
+  const float sg_sq = simd_sum(sq_local);
+  if (lane == 0u) {
+    tg_sg_sum[sg] = sg_sq;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const float tot = simd_sum((lane < kWidePreNumSGs) ? tg_sg_sum[lane] : 0.0f);
+    if (lane == 0u) {
+      tg_sg_sum[0] = rsqrt(tot / float(desc.H) + eps);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv_rms = tg_sg_sum[0];
+  for (uint32_t d = lid; d < desc.H; d += kWidePreThreads) {
+    float h_acc = 0.0f;
+    for (uint32_t s = 0u; s < S; ++s) {
+      const uint64_t idx = row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d);
+      h_acc = fma(f_reg[s], nc_load16(x_out, idx, is_bf16), h_acc);
+    }
+    const float gamma = nc_load16(next_norm_weight, uint64_t(d), is_bf16);
+    nc_store16(next_out, row_base + uint64_t(d), h_acc * inv_rms * gamma, is_bf16);
+  }
+}
+
+}  // namespace nemochonk_gdp
+
+// --- MTPLX_STANDALONE_ENTRY_POINTS ---
+
+kernel void nemochonk_gdp_gates(
+    const device uint16_t* decay_logits [[buffer(0)]],
+    const device uint16_t* beta_logits [[buffer(1)]],
+    const device float* a_log [[buffer(2)]],
+    const device float* dt_bias [[buffer(3)]],
+    device float* decay_out [[buffer(4)]],
+    device float* beta_out [[buffer(5)]],
+    constant nemochonk_gdp::GdpGatesDesc& desc [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]) {
+  nemochonk_gdp::GdpGatesDesc d = desc;
+  nemochonk_gdp::gdp_gates_impl(
+      decay_logits, beta_logits, a_log, dt_bias, decay_out, beta_out, d, gid);
+}
+
+kernel void nemochonk_gdp_conv_silu_split(
+    const device uint16_t* packed_in [[buffer(0)]],
+    const device uint16_t* conv_state_in [[buffer(1)]],
+    const device uint16_t* conv_weight [[buffer(2)]],
+    device uint16_t* q_out [[buffer(3)]],
+    device uint16_t* k_out [[buffer(4)]],
+    device uint16_t* v_out [[buffer(5)]],
+    device uint16_t* conv_state_out [[buffer(6)]],
+    device uint16_t* conv_history [[buffer(7)]],
+    constant nemochonk_gdp::GdpConvSplitDesc& desc [[buffer(8)]],
+    uint3 gid [[thread_position_in_grid]]) {
+  nemochonk_gdp::GdpConvSplitDesc d = desc;
+  nemochonk_gdp::gdp_conv_silu_split_impl(
+      packed_in, conv_state_in, conv_weight,
+      q_out, k_out, v_out, conv_state_out, conv_history, d, gid);
+}
+
+kernel void nemochonk_gdp_householder_h3(
+    const device float* s_in [[buffer(0)]],
+    const device uint16_t* q_buf [[buffer(1)]],
+    const device uint16_t* k_buf [[buffer(2)]],
+    const device uint16_t* v_buf [[buffer(3)]],
+    const device float* decay_buf [[buffer(4)]],
+    const device float* beta_buf [[buffer(5)]],
+    device float* y_out [[buffer(6)]],
+    device float* s_out [[buffer(7)]],
+    device float* state_snapshots [[buffer(8)]],
+    constant nemochonk_gdp::GdpStepDesc& desc [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  nemochonk_gdp::GdpStepDesc d = desc;
+  nemochonk_gdp::gdp_householder_h3_impl(
+      s_in, q_buf, k_buf, v_buf, decay_buf, beta_buf,
+      y_out, s_out, state_snapshots, d, tgid, sg, lane);
+}
+
+kernel void nemochonk_gdp_rollback_o1(
+    const device float* state_snapshots [[buffer(0)]],
+    const device uint16_t* conv_history [[buffer(1)]],
+    const device int32_t* n_accepted_buf [[buffer(2)]],
+    device float* s_out [[buffer(3)]],
+    device uint16_t* conv_out [[buffer(4)]],
+    constant nemochonk_gdp::GdpRollbackDesc& desc [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  nemochonk_gdp::GdpRollbackDesc d = desc;
+  nemochonk_gdp::gdp_rollback_o1_impl(
+      state_snapshots, conv_history, n_accepted_buf, s_out, conv_out, d, gid);
+}
+
+kernel void nemochonk_gdp_gated_norm(
+    const device float* y_in [[buffer(0)]],
+    const device uint16_t* gate_in [[buffer(1)]],
+    const device uint16_t* norm_weight [[buffer(2)]],
+    device uint16_t* out [[buffer(3)]],
+    constant nemochonk_gdp::GdpGatedNormDesc& desc [[buffer(4)]],
+    uint tgid_x [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  nemochonk_gdp::GdpGatedNormDesc d = desc;
+  nemochonk_gdp::gdp_gated_norm_impl(y_in, gate_in, norm_weight, out, d, tgid_x, sg, lane);
+}
+
+kernel void nemochonk_wide_residual_read_norm(
+    const device uint16_t* x_streams [[buffer(0)]],
+    const device float* read_logit [[buffer(1)]],
+    const device uint16_t* norm_weight [[buffer(2)]],
+    device uint16_t* out [[buffer(3)]],
+    constant nemochonk_gdp::WideResidualReadDesc& desc [[buffer(4)]],
+    uint tgid_x [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tg_sg_sum[nemochonk_gdp::kWidePreNumSGs];
+  nemochonk_gdp::WideResidualReadDesc d = desc;
+  nemochonk_gdp::wide_residual_read_norm_impl(
+      tg_sg_sum, x_streams, read_logit, norm_weight, out, d, tgid_x, lid, sg, lane);
+}
+
+kernel void nemochonk_wide_residual_read2_norm(
+    const device uint16_t* x_streams [[buffer(0)]],
+    const device float* read_logit_a [[buffer(1)]],
+    const device float* read_logit_b [[buffer(2)]],
+    const device uint16_t* norm_weight_a [[buffer(3)]],
+    const device uint16_t* norm_weight_b [[buffer(4)]],
+    device uint16_t* out_a [[buffer(5)]],
+    device uint16_t* out_b [[buffer(6)]],
+    constant nemochonk_gdp::WideResidualReadDesc& desc [[buffer(7)]],
+    uint tgid_x [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tg_sg_a[nemochonk_gdp::kWidePreNumSGs];
+  threadgroup float tg_sg_b[nemochonk_gdp::kWidePreNumSGs];
+  nemochonk_gdp::WideResidualReadDesc d = desc;
+  nemochonk_gdp::wide_residual_read2_norm_impl(
+      tg_sg_a, tg_sg_b, x_streams, read_logit_a, read_logit_b,
+      norm_weight_a, norm_weight_b, out_a, out_b, d, tgid_x, lid, sg, lane);
+}
+
+kernel void nemochonk_wide_residual_write(
+    const device uint16_t* x_streams [[buffer(0)]],
+    const device uint16_t* update [[buffer(1)]],
+    const device uint16_t* extra_update [[buffer(2)]],
+    const device float* write_logit [[buffer(3)]],
+    const device float* retention_logit [[buffer(4)]],
+    device uint16_t* x_out [[buffer(5)]],
+    constant nemochonk_gdp::WideResidualWriteDesc& desc [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  nemochonk_gdp::WideResidualWriteDesc d = desc;
+  nemochonk_gdp::wide_residual_write_impl(
+      x_streams, update, extra_update, write_logit, retention_logit, x_out, d, gid);
+}
+
+kernel void nemochonk_wide_residual_write_read_norm(
+    const device uint16_t* x_streams [[buffer(0)]],
+    const device uint16_t* update [[buffer(1)]],
+    const device uint16_t* extra_update [[buffer(2)]],
+    const device float* write_logit [[buffer(3)]],
+    const device float* retention_logit [[buffer(4)]],
+    const device float* next_read_logit [[buffer(5)]],
+    const device uint16_t* next_norm_weight [[buffer(6)]],
+    device uint16_t* x_out [[buffer(7)]],
+    device uint16_t* next_out [[buffer(8)]],
+    constant nemochonk_gdp::WideResidualWriteDesc& desc [[buffer(9)]],
+    uint tgid_x [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tg_sg_sum[nemochonk_gdp::kWidePreNumSGs];
+  nemochonk_gdp::WideResidualWriteDesc d = desc;
+  nemochonk_gdp::wide_residual_write_read_norm_impl(
+      tg_sg_sum, x_streams, update, extra_update,
+      write_logit, retention_logit, next_read_logit, next_norm_weight,
+      x_out, next_out, d, tgid_x, lid, sg, lane);
+}
