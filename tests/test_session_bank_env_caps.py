@@ -229,9 +229,9 @@ def test_manager_uses_24g_per_session_default_on_high_memory_darwin(
 
     mgr = es.EngineSessionManager()
 
-    # Entry caps raised 16->48 for 2.0.3: tool sessions store ~3 entries
-    # per turn and the old cap churned warm entries to the SSD tier (#121).
-    assert mgr.bank.max_entries == 48
+    # Entry caps raised 48->64 for v3.2.0: concurrent tool sessions store
+    # multi-agent entries and the old cap churned warm entries to SSD.
+    assert mgr.bank.max_entries == 64
     assert mgr.bank.max_bytes == 24 * 1024**3
     assert mgr.bank.per_session_max_bytes == 24 * 1024**3
 
