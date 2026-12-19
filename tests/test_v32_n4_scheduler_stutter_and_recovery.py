@@ -1934,3 +1934,328 @@ def test_r1_p1_n1_canonical_explicit_limit_bytes_envelope_and_smode_branches(mon
         assert cfg_fb.admission_budget.usable_engine_bytes == 36 * GIB
         assert cfg_fb.max_lanes == 7
         assert cfg_fb.memory_limit_bytes == 112 * GIB
+
+
+# =====================================================================
+# 10. Review R2 P1 regressions (fair 24-client retry + bounded timeout,
+#     noisy affine/clipped-tail gaps, and bounded reverse image chunks)
+# =====================================================================
+
+
+def test_r2_p1_fair_due_retry_at_24_clients_and_bounded_empty_expiration() -> None:
+    from collections import Counter
+
+    dev = device_work_profile_for_chip("Apple M5 Max", gpu_cores=40)
+    bd = 473 * MIB
+    profile: dict[str, Any] = {
+        "model_type": "qwen4_moe",
+        "num_hidden_layers": 40,
+        "hidden_size": 2048,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "vocab_size": 248_320,
+        "layer_types": ["linear_attention"] * 30 + ["full_attention"] * 10,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "indexer_budget": 1024,
+        "fused_qsa_sparse_flash": True,
+        "block_drafter_bytes": bd,
+    }
+
+    # (a) Exact R2 24-client repro: active 16-tok decoder (25 ms/round) + 22 large 8,192-tok
+    # waiters + 1 small 64-tok waiter at index 22. Guard allows 0.65 GiB until 100 ms, then 1 GiB.
+    clock = _FakeClock(0.0)
+    hooks = _ControllableHooks(clock, decode_s=0.025, prefill_s_per_1k=0.05)
+    guard_counts: Counter[str] = Counter()
+
+    def _fits(peak: int, slot: V3Slot) -> bool:
+        guard_counts[slot.request_id] += 1
+        return peak <= (0.65 if clock.t < 0.10 else 1.0) * GIB
+
+    adapter = V3ServerSchedulerAdapter.from_memory_plan(
+        ram_gb=128,
+        model_profile=profile,
+        context_len=32_768,
+        model_weights_bytes=22 * GIB,
+        block_drafter_bytes=bd,
+        ple_pinned_metadata_bytes=int(2.384 * GIB),
+        memory_budget_bytes=48 * GIB,
+        memory_limit_bytes=112 * GIB,
+        wired_limit_bytes=0,
+        device_profile=dev,
+        hooks=hooks,
+        clock=clock,
+    )
+    sched = adapter.scheduler
+    sched.qwen4_capacity = Qwen4BatchCapacity.from_plan(adapter.config, profile, 32_768, growth_guard=_fits)
+
+    peer = sched.submit(V3RequestSpec(request_id="active", prompt_ids=[1] * 16, max_tokens=2000))
+    sched.step()
+    for i in range(22):
+        sched.submit(V3RequestSpec(request_id=f"big_{i}", prompt_ids=[10 + i] * 8192, max_tokens=4))
+    small = sched.submit(V3RequestSpec(request_id="small", prompt_ids=[1] * 64, max_tokens=4))
+
+    for _ in range(1000):
+        sched.step()
+
+    assert small.phase == RequestPhase.FINISHED
+    assert small.prompt_tokens_done == 64 and small.tokens_generated == 4
+    assert guard_counts["small"] == 2, f"expected initial + 1 fair retry for small, got {guard_counts['small']}"
+    assert peer.tokens_generated >= 990
+    # Per-request fairness across all 22 unfundable waiters (no front-16 monopoly).
+    large_counts = [guard_counts[f"big_{i}"] for i in range(22)]
+    assert min(large_counts) >= 40 and (max(large_counts) - min(large_counts)) <= 1, (
+        f"unfair soft-retry distribution across 22 waiters: {large_counts}"
+    )
+
+    # (b) Last-decoder exit with 24 waiters + 1 s sustained refusal: keep the 1-guard bound
+    # through empty-machine timeout expiration (NO 24-guard synchronous burst!).
+    clock2 = _FakeClock(0.0)
+    hooks2 = _ControllableHooks(clock2, decode_s=0.010, prefill_s_per_1k=0.02)
+    step_probes: list[str] = []
+    deny_waiters = {"on": False}
+
+    def _fits2(peak: int, slot: V3Slot) -> bool:
+        del peak
+        step_probes.append(slot.request_id)
+        return not (deny_waiters["on"] and slot.request_id.startswith("w_"))
+
+    adapter2 = V3ServerSchedulerAdapter.from_memory_plan(
+        ram_gb=128,
+        model_profile=profile,
+        context_len=32_768,
+        model_weights_bytes=22 * GIB,
+        block_drafter_bytes=bd,
+        ple_pinned_metadata_bytes=int(2.384 * GIB),
+        memory_budget_bytes=48 * GIB,
+        memory_limit_bytes=112 * GIB,
+        wired_limit_bytes=0,
+        device_profile=dev,
+        hooks=hooks2,
+        clock=clock2,
+    )
+    sched2 = adapter2.scheduler
+    sched2.qwen4_capacity = Qwen4BatchCapacity.from_plan(adapter2.config, profile, 32_768, growth_guard=_fits2)
+    last_dec = sched2.submit(V3RequestSpec(request_id="last_dec", prompt_ids=[1] * 32, max_tokens=1))
+    sched2.step()
+    deny_waiters["on"] = True
+    waiters = [
+        sched2.submit(V3RequestSpec(request_id=f"w_{i}", prompt_ids=[100 + i] * 64, max_tokens=2))
+        for i in range(24)
+    ]
+    sched2.step()  # initial classification + last_dec finishes -> empty machine
+    assert last_dec.phase == RequestPhase.FINISHED
+
+    # Empty-machine transition step: <= 1 guard probe.
+    step_probes.clear()
+    retries_before = sched2.stats.transient_soft_retries
+    sched2.step()
+    assert len(step_probes) <= 1
+    assert sched2.stats.transient_soft_retries - retries_before == len(step_probes)
+
+    # Expire 1.0 s empty-machine timeout: <= 1 guard probe AND all 24 settle cleanly!
+    clock2.advance(1.05)
+    step_probes.clear()
+    retries_before = sched2.stats.transient_soft_retries
+    assert sched2.step()
+    assert len(step_probes) == 1, f"empty-machine expiration ran {len(step_probes)} guard calls (expected 1)"
+    assert sched2.stats.transient_soft_retries - retries_before == 1
+    assert sched2.stats.pressure_admission_refusals == 24
+    assert all(
+        w.phase == RequestPhase.FAILED and w.refusal is not None and w.refusal.reason == "live_memory_pressure"
+        for w in waiters
+    )
+    assert sched2.next_pressure_retry_delay_s() is None
+
+
+def test_r2_p1_noisy_affine_slope_and_clipped_tail_keep_decoder_gaps_bounded() -> None:
+    dev = device_work_profile_for_chip("Apple M5 Max", gpu_cores=40)
+
+    def _run_case(
+        *,
+        seed_tokens: int,
+        seed_rate: float,
+        tool_tokens: int,
+        rest_rate: float,
+        tool_callback_s: float,
+    ) -> tuple[int, float]:
+        clock = _FakeClock(0.0)
+        reads: list[int] = []
+
+        def _read(slot: V3Slot, budget: int, ctx: RoundContext) -> V3PrefillStepResult:
+            del ctx
+            n = min(slot.remaining_prefill_tokens, max(1, int(budget)))
+            rate = seed_rate if slot.request_id == "decoder" else rest_rate
+            cb = tool_callback_s if slot.request_id == "tool" else 0.0
+            clock.advance(n * rate / 1024.0 + cb)
+            if slot.request_id == "cold":
+                reads.append(n)
+            return V3PrefillStepResult(tokens_consumed=n, done_prefill=(n == slot.remaining_prefill_tokens))
+
+        hooks = _ControllableHooks(clock, prefill_s_per_1k=seed_rate, decode_s=0.015, prefill_override_fn=_read)
+        cfg = V3SchedulerConfig(
+            max_lanes=6,
+            device_profile=dev,
+            prefill_chunk_tokens=1024,
+            active_decode_prefill_chunk_tokens=512,
+            active_decode_target_stall_s=0.040,
+            enable_cow_prefix=False,
+            enable_prefix_coalescing=False,
+        )
+        sched = V3ContinuousScheduler(config=cfg, hooks=hooks, clock=clock)
+        dec = sched.submit(V3RequestSpec(request_id="decoder", prompt_ids=[1] * seed_tokens, max_tokens=2000))
+        sched.step()
+        sched.step()
+        cb_times = [clock.t]
+        sched.submit(V3RequestSpec(request_id="tool", prompt_ids=[2] * tool_tokens, max_tokens=2))
+        sched.submit(V3RequestSpec(request_id="cold", prompt_ids=[3] * 4096, max_tokens=4))
+        for _ in range(500):
+            before = dec.tokens_generated
+            sched.step()
+            if dec.tokens_generated > before:
+                cb_times.append(clock.t)
+        assert reads
+        max_gap_ms = 1000.0 * max(y - x for x, y in zip(cb_times, cb_times[1:]))
+        return max(reads), max_gap_ms
+
+    # (a) Exact R2 nearby case: seed=100, tool=64 (+20 ms callback) must NEVER reopen 512 or hit 315 ms gap.
+    max_r1, max_gap1 = _run_case(
+        seed_tokens=100, seed_rate=0.60, tool_tokens=64, rest_rate=0.60, tool_callback_s=0.020,
+    )
+    assert max_r1 <= 64, f"seed=100/tool=64 reopened wide cold read: {max_r1}"
+    assert max_gap1 < 80.0, f"seed=100/tool=64 decoder callback gap spiked to {max_gap1:.2f} ms"
+
+    # (b) Exact R2 clipped-tail case: seed=128 @ 0.50 s/1K -> 80-tok cap; 64-tok tool tail @ 0.60 s/1K + 22 ms
+    # callback is clipped (< 80) and must NEVER poison 2-point affine slope fitting.
+    max_r2, max_gap2 = _run_case(
+        seed_tokens=128, seed_rate=0.50, tool_tokens=64, rest_rate=0.60, tool_callback_s=0.022,
+    )
+    max_r63, max_gap63 = _run_case(
+        seed_tokens=128, seed_rate=0.50, tool_tokens=63, rest_rate=0.60, tool_callback_s=0.022,
+    )
+    assert max_r2 <= 80 and max_r63 <= 80, f"clipped tail reopened wide cold read: 64->{max_r2}, 63->{max_r63}"
+    assert max_gap2 < 80.0 and max_gap63 < 80.0, (
+        f"clipped tail decoder gap spiked: 64->{max_gap2:.2f} ms, 63->{max_gap63:.2f} ms"
+    )
+
+    # (c) Same-request noisy overrun (100 -> 64 with +20 ms spike) must never widen; real slowdown shrinks.
+    clock_s = _FakeClock(0.0)
+    sched_s = V3ContinuousScheduler(
+        config=V3SchedulerConfig(
+            max_lanes=4, device_profile=dev, prefill_chunk_tokens=1024,
+            active_decode_prefill_chunk_tokens=512, active_decode_target_stall_s=0.040,
+            enable_cow_prefix=False,
+        ),
+        hooks=_ControllableHooks(clock_s, prefill_s_per_1k=0.60, decode_s=0.015),
+        clock=clock_s,
+    )
+    with sched_s._lock:
+        sched_s._update_prefill_ewma_locked(
+            consumed=100, chunk_cap=100, wall_dt=100 * 0.60 / 1024.0, request_id="same",
+        )
+        cap_before = sched_s._active_decode_prefill_chunk_tokens_locked(512)
+        sched_s._update_prefill_ewma_locked(
+            consumed=64, chunk_cap=64, wall_dt=64 * 0.60 / 1024.0 + 0.020, request_id="same",
+        )
+        cap_after = sched_s._active_decode_prefill_chunk_tokens_locked(512)
+        assert cap_after <= cap_before <= 64
+        # Real 6x slowdown shrinks immediately.
+        sched_s._update_prefill_ewma_locked(
+            consumed=64, chunk_cap=64, wall_dt=0.300, request_id="same",
+        )
+        assert sched_s._active_decode_prefill_chunk_tokens_locked(512) <= 32
+
+
+def test_r2_p1_owner_prefill_spans_bounds_oversized_images_and_keeps_small_images_whole() -> None:
+    import mlx.core as mx
+    from mtplx.vision.splice import VisionSplice, spliced_chunk_embeddings
+
+    pad_id = 120
+    ids_792 = [1] * 8 + [pad_id] * 768 + [2] * 16
+    assert len(ids_792) == 792
+
+    # (a) Exact R2 reproduction with 48-token peer limit from live scheduler (0.80 s/1K) and 112-token limit.
+    clock = _FakeClock(0.0)
+    dev = device_work_profile_for_chip("Apple M5 Max", gpu_cores=40)
+    hooks = _ControllableHooks(clock, prefill_s_per_1k=0.80, decode_s=0.010)
+    sched = V3ContinuousScheduler(
+        config=V3SchedulerConfig(
+            max_lanes=4, device_profile=dev, prefill_chunk_tokens=1024,
+            active_decode_prefill_chunk_tokens=512, active_decode_target_stall_s=0.040,
+            enable_cow_prefix=False,
+        ),
+        hooks=hooks,
+        clock=clock,
+    )
+    sched.submit(V3RequestSpec(request_id="peer", prompt_ids=[1] * 64, max_tokens=1000))
+    sched.step()
+    assert sched.peer_prefill_limit() == 48
+
+    ctx_48 = RoundContext(0, 0, "owner", "prefill", 792, 0, 4, peer_prefill_limit=sched.peer_prefill_limit)
+    with round_context_scope(ctx_48):
+        spans_48 = list(owner_prefill_spans([(0, 792)], ids_792, SimpleNamespace(image_pad_token_id=pad_id), None))
+    widths_48 = [b - a for a, b in spans_48]
+    assert max(widths_48) <= 48 and sum(widths_48) == 792
+    assert spans_48[0][0] == 0 and spans_48[-1][1] == 792
+
+    # 256-token original spans + 112-token peer limit: every slice <= 112 AND all checkpoints preserved.
+    orig_256 = [(0, 256), (256, 512), (512, 768), (768, 792)]
+    ctx_112 = RoundContext(0, 0, "owner", "prefill", 792, 0, 4, peer_prefill_limit=lambda: 112)
+    with round_context_scope(ctx_112):
+        spans_256_112 = list(owner_prefill_spans(orig_256, ids_792, SimpleNamespace(image_pad_token_id=pad_id), None))
+        spans_1024_112 = list(owner_prefill_spans([(0, 792)], ids_792, SimpleNamespace(image_pad_token_id=pad_id), None))
+    assert max(b - a for a, b in spans_256_112) <= 112 and sum(b - a for a, b in spans_256_112) == 792
+    assert {256, 512, 768, 792}.issubset({b for _, b in spans_256_112})
+    assert max(b - a for a, b in spans_1024_112) <= 112 and sum(b - a for a, b in spans_1024_112) == 792
+
+    # (b) Late-arrival 8,984-token prompt (8,192 text + 792 image turn): peer joins at 4,096 ->
+    # image tail splits cleanly to <= 48 tokens AND real spliced_chunk_embeddings consumes all 768 rows!
+    ids_late = [1] * 8192 + ids_792
+    orig_late = [(0, 4096), (4096, 8192), (8192, 8984)]
+    peer_w = {"w": 0}
+    ctx_late = RoundContext(0, 0, "owner", "prefill", len(ids_late), 0, 4, peer_prefill_limit=lambda: peer_w["w"])
+    late_spans: list[tuple[int, int]] = []
+    with round_context_scope(ctx_late):
+        for a, b in owner_prefill_spans(orig_late, ids_late, SimpleNamespace(image_pad_token_id=pad_id), None):
+            late_spans.append((a, b))
+            if b == 4096:
+                peer_w["w"] = 48
+    img_tail_spans = [(a, b) for a, b in late_spans if a >= 8192]
+    assert max(b - a for a, b in img_tail_spans) <= 48 and sum(b - a for a, b in img_tail_spans) == 792
+
+    with mx.stream(mx.cpu):
+        rows = mx.arange(10_000, 10_768, dtype=mx.float32)[:, None]
+        splice = VisionSplice(
+            image_pad_token_id=pad_id,
+            embeddings=rows,
+            image_digests=(0x123456789ABCDEF0,),
+            pad_counts=(768,),
+            image_grids=((1, 48, 64),),
+        )
+        embed_fn = lambda arr: arr.astype(mx.float32)[:, :, None]
+        out_vals: list[float] = []
+        for a, b in img_tail_spans:
+            chunk = mx.array([ids_late[a:b]], dtype=mx.int32)
+            emb = spliced_chunk_embeddings(embed_fn, chunk, splice)
+            if emb is None:
+                emb = embed_fn(chunk)
+            out_vals.extend(emb[0, :, 0].tolist())
+        assert splice.cursor == 768 and splice.remaining() == 0
+        expected_vals = [1.0] * 8 + [float(10_000 + i) for i in range(768)] + [2.0] * 16
+        assert out_vals == expected_vals
+
+    # (c) Small image fitting width stays completely whole without exceeding width!
+    small_img_ids = [1] * 30 + [pad_id] * 20 + [2] * 150
+    ctx_small = RoundContext(0, 0, "owner", "prefill", len(small_img_ids), 0, 4, peer_prefill_limit=lambda: 48)
+    with round_context_scope(ctx_small):
+        small_spans = list(
+            owner_prefill_spans([(0, len(small_img_ids))], small_img_ids, SimpleNamespace(image_pad_token_id=pad_id), None)
+        )
+    assert small_spans[0] == (0, 30)
+    assert small_spans[1] == (30, 78)  # whole [30, 50) image intact, width == 48 <= 48
+    assert all(b - a <= 48 for a, b in small_spans)
+    assert not any(30 < b < 50 for _, b in small_spans)
