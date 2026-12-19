@@ -9,13 +9,13 @@ and disk-space safety (>= 60 GiB free floor):
   Zero-copy symlink of exact unchanged publisher shards (47.92 GB base MXFP4
   experts + 1.88 GB built-in d=3 MTP + 3.34 GB 276-tensor BF16 Pixtral vision
   + 10.15 GB BF16/FP32 text trunk), plus optional DFlash2 sidecar linkage.
-- ``optimized-speed`` (~56.9 GB BF16 / FP16 sibling):
+- ``optimized-speed`` (~59.3 GB BF16 / FP16 sibling):
   Keeps ALL 49.63 GB MXFP4 experts (base + MTP), ALL 276 Pixtral vision
   tensors, and BF16/FP16 ``tok_embeddings.weight`` intact; applies row-tiled
   online input-side ``H32_in`` (``W' = W R^T`` offline + ``R x`` online) at
   matched linear boundaries in 8-bit g64 (and supports exact Mistral MXFP8
   packing for the 112 ``qscale_weight``-paired trunk tensors: 2.61 GB -> 1.35 GB).
-- ``bare-speed`` (~53.0 GB BF16 / FP16 sibling):
+- ``bare-speed`` (~56.5 GB BF16 / FP16 sibling):
   Keeps ALL 49.63 GB MXFP4 experts and ALL 276 Pixtral vision tensors intact;
   applies row-tiled online ``H32_in`` 4-bit g64 on heavy dense trunk linears
   (GDP, DSA, dense FFN, shared experts, ``output.weight``), ``H32_in`` 8-bit g64
@@ -58,10 +58,6 @@ from mtplx.vision_graft import (
 
 SOURCE_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 SOURCE_REVISION = "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07"
-DFLASH2_REPO = "TensorFold/NemoChonk-Nano-95B-A7B-DFlash2"
-DFLASH2_REVISION = "58774b4a72a1"
-DFLASH2_A4G64_REPO = "lindend/NemoChonk-Nano-95B-A7B-DFlash2-A4g64"
-DFLASH2_A4G64_REVISION = "a88014c63689"
 
 HADAMARD_BLOCK_SIZE = 32
 HADAMARD_SIGN_MODE = "sandwich"
@@ -72,6 +68,20 @@ MIN_FREE_DISK_BYTES = int(MIN_FREE_DISK_GIB * (1024**3))
 SHARD_TARGET_BYTES = 5 * 1000**3
 _COPY_CHUNK_BYTES = 16 * 1024**2
 _FP16_MAX_FINITE = 65504.0
+_METADATA_SAFETY_MARGIN_BYTES = 64 * 1024 * 1024
+_PER_TENSOR_HEADER_OVERHEAD_BYTES = 256
+_NON_WEIGHT_SIDECAR_NAMES: tuple[str, ...] = (
+    "params.json",
+    "tekken.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "chat_template.jinja",
+    "generation_config.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "LICENSE.md",
+)
 
 RECIPES: tuple[str, ...] = ("bare-speed", "optimized-speed", "optimized-quality")
 PRECISION_VARIANTS: tuple[str, ...] = ("bf16", "fp16")
@@ -209,6 +219,10 @@ class ForgePlan:
     dflash2_dir: str | None
     free_disk_bytes: int
     disk_floor_bytes: int
+    staged_physical_output_bytes: int
+    peak_spool_bytes: int
+    metadata_bytes: int
+    required_disk_bytes: int
     disk_ok: bool
     vision_tensors: int
     vision_verified: bool
@@ -233,6 +247,11 @@ class ForgePlan:
             "dflash2_dir": self.dflash2_dir,
             "free_disk_gib": round(self.free_disk_bytes / (1024**3), 2),
             "disk_floor_gib": round(self.disk_floor_bytes / (1024**3), 2),
+            "staged_physical_output_bytes": self.staged_physical_output_bytes,
+            "peak_spool_bytes": self.peak_spool_bytes,
+            "metadata_bytes": self.metadata_bytes,
+            "required_disk_bytes": self.required_disk_bytes,
+            "required_disk_gib": round(self.required_disk_bytes / (1024**3), 2),
             "disk_ok": self.disk_ok,
             "vision_tensors": self.vision_tensors,
             "vision_verified": self.vision_verified,
@@ -792,6 +811,80 @@ def _estimate_working_ram_bytes(shape: list[int], row_tile: int, action: str, bi
     return _COPY_CHUNK_BYTES
 
 
+def _estimate_disk_requirements(
+    source_dir: Path,
+    actions: list[TensorAction],
+    *,
+    recipe: str,
+    precision: str,
+    min_free_disk_bytes: int,
+) -> tuple[int, int, int, int]:
+    """Compute ``(staged_physical_output, peak_spool, metadata, required_total)`` bytes.
+
+    Zero-copy symlinked ``optimized-quality`` BF16 excludes symlinked weight
+    shards from physical output and spool. Physical writes simulate the exact
+    per-shard spool flush boundary (``SHARD_TARGET_BYTES``) so peak temp space
+    matches runtime execution.
+    """
+    is_zero_copy_symlink = recipe == "optimized-quality" and precision == "bf16"
+    sidecar_bytes = 0
+    for name in _NON_WEIGHT_SIDECAR_NAMES:
+        candidate = source_dir / name
+        if candidate.is_file():
+            try:
+                sidecar_bytes += int(candidate.stat().st_size)
+            except OSError:
+                pass
+    index_bytes = 0
+    for idx_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        idx_path = source_dir / idx_name
+        if idx_path.is_file():
+            try:
+                index_bytes = int(idx_path.stat().st_size)
+            except OSError:
+                index_bytes = 0
+            break
+    emitted_tensors = sum(1 for act in actions if act.action != "drop_consumed_qscale")
+    header_overhead = (
+        0 if is_zero_copy_symlink else emitted_tensors * _PER_TENSOR_HEADER_OVERHEAD_BYTES
+    )
+    metadata_bytes = sidecar_bytes + max(index_bytes, header_overhead) + _METADATA_SAFETY_MARGIN_BYTES
+
+    staged_physical_output_bytes = 0
+    peak_spool_bytes = 0
+    if not is_zero_copy_symlink:
+        cur_shard_bytes = 0
+        cur_shard_spool = 0
+        for act in actions:
+            if act.action == "drop_consumed_qscale":
+                continue
+            out_b = int(act.estimated_output_bytes)
+            staged_physical_output_bytes += out_b
+            if cur_shard_bytes > 0 and cur_shard_bytes + out_b > SHARD_TARGET_BYTES:
+                if cur_shard_spool > peak_spool_bytes:
+                    peak_spool_bytes = cur_shard_spool
+                cur_shard_bytes = 0
+                cur_shard_spool = 0
+            cur_shard_bytes += out_b
+            if act.action != "copy_exact":
+                cur_shard_spool += out_b
+        if cur_shard_spool > peak_spool_bytes:
+            peak_spool_bytes = cur_shard_spool
+
+    required_disk_bytes = (
+        int(min_free_disk_bytes)
+        + staged_physical_output_bytes
+        + peak_spool_bytes
+        + metadata_bytes
+    )
+    return (
+        staged_physical_output_bytes,
+        peak_spool_bytes,
+        metadata_bytes,
+        required_disk_bytes,
+    )
+
+
 def plan_nemochonk_forge(
     source_dir: Path | str,
     output_dir: Path | str,
@@ -818,7 +911,6 @@ def plan_nemochonk_forge(
     while not probe.exists() and probe.parent != probe:
         probe = probe.parent
     free_bytes = int(shutil.disk_usage(probe).free)
-    disk_ok = free_bytes >= int(min_free_disk_bytes)
 
     weight_map, headers = _load_source_headers(src)
     qscale_parents: set[str] = set()
@@ -1019,6 +1111,20 @@ def plan_nemochonk_forge(
             f"exceeds 4.0 GiB safety ceiling; reduce row_tile={tile}."
         )
 
+    (
+        staged_physical_output_bytes,
+        peak_spool_bytes,
+        metadata_bytes,
+        required_disk_bytes,
+    ) = _estimate_disk_requirements(
+        src,
+        actions,
+        recipe=norm_recipe,
+        precision=norm_prec,
+        min_free_disk_bytes=int(min_free_disk_bytes),
+    )
+    disk_ok = free_bytes >= required_disk_bytes
+
     return ForgePlan(
         source_dir=str(src),
         output_dir=str(dst),
@@ -1029,6 +1135,10 @@ def plan_nemochonk_forge(
         dflash2_dir=str(Path(dflash2_dir).expanduser().resolve()) if dflash2_dir else None,
         free_disk_bytes=free_bytes,
         disk_floor_bytes=int(min_free_disk_bytes),
+        staged_physical_output_bytes=staged_physical_output_bytes,
+        peak_spool_bytes=peak_spool_bytes,
+        metadata_bytes=metadata_bytes,
+        required_disk_bytes=required_disk_bytes,
         disk_ok=disk_ok,
         vision_tensors=int(vision_report["total_tensors"]),
         vision_verified=bool(vision_report["ok"]),
@@ -1147,7 +1257,13 @@ def _build_normalized_config(
     return config
 
 
-def _stage_dflash2_sidecar(dflash2_dir: Path, staged: Path) -> dict[str, Any]:
+def _stage_dflash2_sidecar(
+    dflash2_dir: Path,
+    staged: Path,
+    *,
+    repo_id: str | None = None,
+    revision: str | None = None,
+) -> dict[str, Any]:
     if not dflash2_dir.is_dir():
         raise FileNotFoundError(f"DFlash2 drafter directory not found: {dflash2_dir}")
     if not (dflash2_dir / "config.json").is_file():
@@ -1155,28 +1271,48 @@ def _stage_dflash2_sidecar(dflash2_dir: Path, staged: Path) -> dict[str, Any]:
     weight_files = sorted(dflash2_dir.glob("*.safetensors"))
     if not weight_files:
         raise ValueError(f"DFlash2 drafter directory has no .safetensors weights: {dflash2_dir}")
+    resolved_repo = (repo_id or "").strip() or None
+    resolved_rev = (revision or "").strip() or None
+    if resolved_repo is None or resolved_rev is None:
+        for meta_name in (".mtplx-source.json", "mtplx-pack.json"):
+            meta_path = dflash2_dir / meta_name
+            if not meta_path.is_file():
+                continue
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            if resolved_repo is None:
+                cand_repo = str(meta.get("repo_id") or meta.get("source") or "").strip()
+                if cand_repo:
+                    resolved_repo = cand_repo
+            if resolved_rev is None:
+                cand_rev = str(
+                    meta.get("resolved_sha")
+                    or meta.get("revision")
+                    or meta.get("source_revision")
+                    or ""
+                ).strip()
+                if cand_rev:
+                    resolved_rev = cand_rev
     target_link = staged / "block_drafter"
     os.symlink(dflash2_dir.resolve(), target_link)
-    return {
+    out: dict[str, Any] = {
         "enabled": True,
         "source_dir": str(dflash2_dir.resolve()),
         "weight_bytes": sum(f.stat().st_size for f in weight_files),
     }
+    if resolved_repo is not None:
+        out["repo_id"] = resolved_repo
+    if resolved_rev is not None:
+        out["revision"] = resolved_rev
+    return out
 
 
 def _copy_non_weight_sidecars(source_dir: Path, staged: Path) -> None:
-    for name in (
-        "params.json",
-        "tekken.json",
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "special_tokens_map.json",
-        "chat_template.jinja",
-        "generation_config.json",
-        "preprocessor_config.json",
-        "processor_config.json",
-        "LICENSE.md",
-    ):
+    for name in _NON_WEIGHT_SIDECAR_NAMES:
         src = source_dir / name
         if src.is_file():
             shutil.copy2(src, staged / name)
@@ -1190,6 +1326,8 @@ def forge_nemochonk_pack(
     precision: str = "bf16",
     use_mxfp8_qscaled: bool = False,
     dflash2_dir: Path | str | None = None,
+    dflash2_repo: str | None = None,
+    dflash2_revision: str | None = None,
     row_tile: int = DEFAULT_ROW_TILE,
     dry_run: bool = False,
     min_free_disk_bytes: int = MIN_FREE_DISK_BYTES,
@@ -1197,10 +1335,12 @@ def forge_nemochonk_pack(
 ) -> dict[str, Any]:
     """Forge a Mistral 5 Nano pack (``optimized-quality``, ``optimized-speed``, or ``bare-speed``).
 
-    Runs disk floor preflight (>= 60 GiB free unless ``dry_run=True``), fails
+    Runs disk floor preflight (``min_free_disk_bytes + staged physical output +
+    peak per-shard spool + metadata`` unless ``dry_run=True``), fails
     closed on missing/corrupt Pixtral vision tensors (Law 1: 276 tensors),
-    streams row-tiled online-``H32_in`` quantization with peak RAM < 4 GB, and
-    re-audits the forged pack fail-closed before atomic move into ``output_dir``.
+    streams row-tiled online-``H32_in`` quantization with peak RAM < 4 GB and
+    per-shard spool cleanup, and re-audits the forged pack fail-closed before
+    atomic move into ``output_dir``.
     """
     plan = plan_nemochonk_forge(
         source_dir,
@@ -1218,7 +1358,7 @@ def forge_nemochonk_pack(
             "plan": plan.to_summary_dict(),
         }
 
-    check_disk_space_floor(output_dir, min_free_bytes=min_free_disk_bytes)
+    check_disk_space_floor(output_dir, min_free_bytes=plan.required_disk_bytes)
 
     src = Path(plan.source_dir)
     dst = Path(output_dir).expanduser().absolute()
@@ -1237,7 +1377,12 @@ def forge_nemochonk_pack(
         _copy_non_weight_sidecars(src, staged)
 
         dflash2_meta = (
-            _stage_dflash2_sidecar(Path(plan.dflash2_dir), staged)
+            _stage_dflash2_sidecar(
+                Path(plan.dflash2_dir),
+                staged,
+                repo_id=dflash2_repo,
+                revision=dflash2_revision,
+            )
             if plan.dflash2_dir
             else None
         )
@@ -1266,31 +1411,46 @@ def forge_nemochonk_pack(
                     encoding="utf-8",
                 )
         else:
-            # Streaming shard writer backed by a scratch spool file: quantized
-            # and cast payloads spill directly to disk so shard_entries never
-            # holds multi-GB bytes buffers in RAM (peak RAM strictly < 4 GB).
+            # Streaming shard writer backed by a per-shard scratch spool file:
+            # quantized and cast payloads spill directly to disk and each
+            # shard's spool is deleted immediately after the shard finishes,
+            # bounding both peak RAM (< 4 GB) and peak temp disk space.
             out_weight_map = {}
             shard_entries: list[tuple[str, str, list[int], bytes | tuple[Path, int, int]]] = []
             shard_bytes = 0
             shard_files: list[str] = []
-            spool_path = Path(scratch) / "payload.spool"
+            spool_path: Path | None = None
             spool_offset = 0
-            spool_fh = spool_path.open("wb")
+            spool_fh: Any | None = None
 
-            def spool_bytes(data: bytes) -> tuple[Path, int, int]:
+            def ensure_spool_open() -> tuple[Path, Any]:
+                nonlocal spool_path, spool_fh, spool_offset
+                if spool_fh is None:
+                    spool_path = Path(scratch) / f"shard-{len(shard_files) + 1:05d}.spool"
+                    spool_offset = 0
+                    spool_fh = spool_path.open("wb")
+                assert spool_path is not None
+                return spool_path, spool_fh
+
+            def spool_array(arr: np.ndarray) -> tuple[Path, int, int]:
                 nonlocal spool_offset
+                path_cur, fh = ensure_spool_open()
                 start = spool_offset
-                spool_fh.write(data)
-                spool_fh.flush()
-                n = len(data)
+                buf = memoryview(np.ascontiguousarray(arr)).cast("B")
+                fh.write(buf)
+                fh.flush()
+                n = len(buf)
                 spool_offset += n
-                return (spool_path, start, n)
+                return (path_cur, start, n)
 
             def flush_shard() -> None:
-                nonlocal shard_entries, shard_bytes
+                nonlocal shard_entries, shard_bytes, spool_fh, spool_path, spool_offset
                 if not shard_entries:
                     return
-                spool_fh.flush()
+                if spool_fh is not None:
+                    spool_fh.flush()
+                    spool_fh.close()
+                    spool_fh = None
                 idx = len(shard_files) + 1
                 shard_name = f"model-{idx:05d}.safetensors"
                 _write_safetensors_shard(staged / shard_name, shard_entries)
@@ -1299,6 +1459,16 @@ def forge_nemochonk_pack(
                 shard_files.append(shard_name)
                 shard_entries = []
                 shard_bytes = 0
+                spool_offset = 0
+                if spool_path is not None:
+                    try:
+                        spool_path.unlink(missing_ok=True)
+                    finally:
+                        spool_path = None
+
+            def ensure_shard_capacity(incoming_bytes: int) -> None:
+                if shard_entries and shard_bytes + incoming_bytes > SHARD_TARGET_BYTES:
+                    flush_shard()
 
             def add_entry(
                 key_name: str,
@@ -1308,8 +1478,6 @@ def forge_nemochonk_pack(
             ) -> None:
                 nonlocal shard_bytes
                 nbytes = payload[2] if isinstance(payload, tuple) else len(payload)
-                if shard_entries and shard_bytes + nbytes > SHARD_TARGET_BYTES:
-                    flush_shard()
                 shard_entries.append((key_name, dtype_name, shape_list, payload))
                 shard_bytes += nbytes
 
@@ -1343,24 +1511,28 @@ def forge_nemochonk_pack(
                     start_off = 8 + hsize + int(info["data_offsets"][0])
                     nbytes = int(info["data_offsets"][1]) - int(info["data_offsets"][0])
 
+                    ensure_shard_capacity(int(act.estimated_output_bytes))
+
                     if act.action == "copy_exact":
                         add_entry(act.key, src_dtype, shape, (src / shard_name, start_off, nbytes))
                     elif act.action == "cast_fp16":
                         mm, _ = memmap_tensor(act.key)
                         if mm.ndim == 2 and mm.shape[0] > plan.row_tile:
+                            path_cur, fh = ensure_spool_open()
                             sp_start = spool_offset
                             total_written_bytes = 0
                             for s_row in range(0, mm.shape[0], plan.row_tile):
                                 e_row = min(mm.shape[0], s_row + plan.row_tile)
-                                tile_bytes = f32_to_fp16_u16(bf16_bytes_to_f32(mm[s_row:e_row])).tobytes()
-                                spool_fh.write(tile_bytes)
-                                total_written_bytes += len(tile_bytes)
-                            spool_fh.flush()
+                                tile_u16 = f32_to_fp16_u16(bf16_bytes_to_f32(mm[s_row:e_row]))
+                                buf = memoryview(np.ascontiguousarray(tile_u16)).cast("B")
+                                fh.write(buf)
+                                total_written_bytes += len(buf)
+                            fh.flush()
                             spool_offset += total_written_bytes
-                            add_entry(act.key, "F16", shape, (spool_path, sp_start, total_written_bytes))
+                            add_entry(act.key, "F16", shape, (path_cur, sp_start, total_written_bytes))
                         else:
                             cast_u16 = f32_to_fp16_u16(bf16_bytes_to_f32(mm))
-                            add_entry(act.key, "F16", shape, spool_bytes(cast_u16.tobytes()))
+                            add_entry(act.key, "F16", shape, spool_array(cast_u16))
                             del cast_u16
                         del mm
                     elif act.action == "mxfp8_from_qscale":
@@ -1375,12 +1547,12 @@ def forge_nemochonk_pack(
                             fp8_t, sc_t = quantize_mxfp8_from_qscale(w_f32, mm_qs[s_row:e_row])
                             fp8_u8[s_row:e_row] = fp8_t
                             sc_u8[s_row:e_row] = sc_t
-                        add_entry(act.key, "F8_E4M3", shape, spool_bytes(fp8_u8.tobytes()))
+                        add_entry(act.key, "F8_E4M3", shape, spool_array(fp8_u8))
                         add_entry(
                             act.key[: -len(".weight")] + ".weight_scale",
                             "U8",
                             list(sc_u8.shape),
-                            spool_bytes(sc_u8.tobytes()),
+                            spool_array(sc_u8),
                         )
                         precision_map[act.key] = {
                             "mode": "mxfp8",
@@ -1403,24 +1575,24 @@ def forge_nemochonk_pack(
                             use_metal=use_metal,
                         )
                         stem = act.key[: -len(".weight")]
-                        add_entry(act.key, "U32", list(q_u32.shape), spool_bytes(q_u32.tobytes()))
+                        add_entry(act.key, "U32", list(q_u32.shape), spool_array(q_u32))
                         add_entry(
                             f"{stem}.scales",
                             scale_dtype_str,
                             list(sc_u16.shape),
-                            spool_bytes(sc_u16.tobytes()),
+                            spool_array(sc_u16),
                         )
                         add_entry(
                             f"{stem}.biases",
                             scale_dtype_str,
                             list(bi_u16.shape),
-                            spool_bytes(bi_u16.tobytes()),
+                            spool_array(bi_u16),
                         )
                         add_entry(
                             f"{stem}.hadamard_in_signs",
                             "I8",
                             list(signs_i8.shape),
-                            spool_bytes(signs_i8.tobytes()),
+                            spool_array(signs_i8),
                         )
                         precision_map[act.key] = {
                             "mode": "affine",
@@ -1445,18 +1617,18 @@ def forge_nemochonk_pack(
                             use_metal=use_metal,
                         )
                         stem = act.key[: -len(".weight")]
-                        add_entry(act.key, "U32", list(q_u32.shape), spool_bytes(q_u32.tobytes()))
+                        add_entry(act.key, "U32", list(q_u32.shape), spool_array(q_u32))
                         add_entry(
                             f"{stem}.scales",
                             scale_dtype_str,
                             list(sc_u16.shape),
-                            spool_bytes(sc_u16.tobytes()),
+                            spool_array(sc_u16),
                         )
                         add_entry(
                             f"{stem}.biases",
                             scale_dtype_str,
                             list(bi_u16.shape),
-                            spool_bytes(bi_u16.tobytes()),
+                            spool_array(bi_u16),
                         )
                         precision_map[act.key] = {
                             "mode": "affine",
@@ -1469,7 +1641,10 @@ def forge_nemochonk_pack(
 
                 flush_shard()
             finally:
-                spool_fh.close()
+                if spool_fh is not None:
+                    spool_fh.close()
+                if spool_path is not None:
+                    spool_path.unlink(missing_ok=True)
             total_written = sum((staged / name).stat().st_size for name in shard_files)
             (staged / "model.safetensors.index.json").write_text(
                 json.dumps(
@@ -1571,6 +1746,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional local DFlash2 drafter directory to link as block_drafter/",
     )
     parser.add_argument(
+        "--dflash2-repo",
+        default=None,
+        help="Optional upstream DFlash2 repository ID recorded in mtplx-pack.json",
+    )
+    parser.add_argument(
+        "--dflash2-revision",
+        default=None,
+        help="Optional upstream DFlash2 revision recorded in mtplx-pack.json",
+    )
+    parser.add_argument(
         "--row-tile",
         type=int,
         default=DEFAULT_ROW_TILE,
@@ -1594,6 +1779,8 @@ def main(argv: list[str] | None = None) -> int:
         precision=args.precision,
         use_mxfp8_qscaled=bool(args.use_mxfp8_qscaled),
         dflash2_dir=args.dflash2_source,
+        dflash2_repo=args.dflash2_repo,
+        dflash2_revision=args.dflash2_revision,
         row_tile=int(args.row_tile),
         dry_run=bool(args.dry_run),
     )
@@ -1607,6 +1794,7 @@ def main(argv: list[str] | None = None) -> int:
             f"vision={summary['vision_tensors']} (verified={summary['vision_verified']}), "
             f"H32_in={summary['h32_rotated_count']}, "
             f"peak_ram={summary['estimated_peak_ram_mib']:.1f} MiB, "
+            f"need_disk={summary['required_disk_gib']:.1f} GiB, "
             f"free_disk={summary['free_disk_gib']:.1f} GiB"
         )
     return 0
@@ -1614,10 +1802,6 @@ def main(argv: list[str] | None = None) -> int:
 
 __all__ = [
     "DEFAULT_ROW_TILE",
-    "DFLASH2_A4G64_REPO",
-    "DFLASH2_A4G64_REVISION",
-    "DFLASH2_REPO",
-    "DFLASH2_REVISION",
     "ForgePlan",
     "HADAMARD_BLOCK_SIZE",
     "HADAMARD_SIGN_MODE",
@@ -1643,3 +1827,7 @@ __all__ = [
     "row_tiled_hadamard_quantize_affine",
     "row_tiled_plain_affine_quantize",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

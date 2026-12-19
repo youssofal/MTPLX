@@ -66,8 +66,6 @@ _VISION_BF16 = frozenset({"BF16"})
 _VISION_F16 = frozenset({"F16"})
 
 _NEMOCHONK_SOURCE = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
-_NEMOCHONK_DFLASH2_REPO = "TensorFold/NemoChonk-Nano-95B-A7B-DFlash2"
-_NEMOCHONK_DFLASH2_REVISION = "58774b4a72a1"
 
 
 @dataclass(frozen=True)
@@ -971,7 +969,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
             "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting."
         ),
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed",
-        size_bytes=53_000_000_000,
+        size_bytes=56_500_000_000,
         peak_memory_gib=56.0,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
@@ -986,8 +984,8 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         mtp_depth=3,
         drafter_modes=("mtp", "dflash2"),
         default_drafter="dflash2",
-        dflash2_repo_id=_NEMOCHONK_DFLASH2_REPO,
-        dflash2_revision=_NEMOCHONK_DFLASH2_REVISION,
+        dflash2_repo_id=None,
+        dflash2_revision=None,
     ),
     CatalogModel(
         id="mistral5-nano-optimized-speed",
@@ -997,7 +995,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
             "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting."
         ),
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed",
-        size_bytes=56_900_000_000,
+        size_bytes=59_300_000_000,
         peak_memory_gib=60.0,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
@@ -1012,8 +1010,8 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         mtp_depth=3,
         drafter_modes=("mtp", "dflash2"),
         default_drafter="dflash2",
-        dflash2_repo_id=_NEMOCHONK_DFLASH2_REPO,
-        dflash2_revision=_NEMOCHONK_DFLASH2_REVISION,
+        dflash2_repo_id=None,
+        dflash2_revision=None,
     ),
     CatalogModel(
         id="mistral5-nano-optimized-quality",
@@ -1041,8 +1039,8 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         mtp_depth=3,
         drafter_modes=("mtp", "dflash2"),
         default_drafter="dflash2",
-        dflash2_repo_id=_NEMOCHONK_DFLASH2_REPO,
-        dflash2_revision=_NEMOCHONK_DFLASH2_REVISION,
+        dflash2_repo_id=None,
+        dflash2_revision=None,
     ),
     CatalogModel(
         id="mistral5-nano-bare-speed-fp16",
@@ -1052,7 +1050,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
             "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting. FP16 build for M1 and M2 Macs."
         ),
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed-FP16",
-        size_bytes=53_000_000_000,
+        size_bytes=56_500_000_000,
         peak_memory_gib=56.0,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
@@ -1067,8 +1065,8 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         mtp_depth=3,
         drafter_modes=("mtp", "dflash2"),
         default_drafter="mtp",
-        dflash2_repo_id=_NEMOCHONK_DFLASH2_REPO,
-        dflash2_revision=_NEMOCHONK_DFLASH2_REVISION,
+        dflash2_repo_id=None,
+        dflash2_revision=None,
     ),
     CatalogModel(
         id="mistral5-nano-optimized-speed-fp16",
@@ -1078,7 +1076,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
             "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting. FP16 build for M1 and M2 Macs."
         ),
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed-FP16",
-        size_bytes=56_900_000_000,
+        size_bytes=59_300_000_000,
         peak_memory_gib=60.0,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
@@ -1093,8 +1091,8 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         mtp_depth=3,
         drafter_modes=("mtp", "dflash2"),
         default_drafter="mtp",
-        dflash2_repo_id=_NEMOCHONK_DFLASH2_REPO,
-        dflash2_revision=_NEMOCHONK_DFLASH2_REVISION,
+        dflash2_repo_id=None,
+        dflash2_revision=None,
     ),
     CatalogModel(
         id="mistral5-nano-optimized-quality-fp16",
@@ -1119,8 +1117,8 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         mtp_depth=3,
         drafter_modes=("mtp", "dflash2"),
         default_drafter="mtp",
-        dflash2_repo_id=_NEMOCHONK_DFLASH2_REPO,
-        dflash2_revision=_NEMOCHONK_DFLASH2_REVISION,
+        dflash2_repo_id=None,
+        dflash2_revision=None,
     ),
 )
 
@@ -1293,6 +1291,33 @@ def catalog_model_for_repo(repo_id: str) -> CatalogModel | None:
     for model in ALL_CATALOG_MODELS:
         if model.hf_model_id.casefold() == wanted:
             return model
+    return None
+
+
+def resolve_pack_dflash2_spec(
+    pack_dir: str | Path,
+    catalog_model: CatalogModel | None = None,
+) -> dict[str, str | None] | None:
+    """Resolve optional DFlash2 drafter metadata from ``mtplx-pack.json`` or catalog."""
+    stamp = _read_json_dict(Path(pack_dir) / "mtplx-pack.json")
+    if isinstance(stamp, dict):
+        dflash2 = stamp.get("dflash2")
+        if isinstance(dflash2, dict):
+            repo_id = str(dflash2.get("repo_id") or "").strip() or None
+            revision = str(dflash2.get("revision") or "").strip() or None
+            source_dir = str(dflash2.get("source_dir") or "").strip() or None
+            if repo_id or source_dir:
+                return {
+                    "repo_id": repo_id,
+                    "revision": revision,
+                    "source_dir": source_dir,
+                }
+    if catalog_model is not None and catalog_model.dflash2_repo_id:
+        return {
+            "repo_id": catalog_model.dflash2_repo_id,
+            "revision": catalog_model.dflash2_revision,
+            "source_dir": None,
+        }
     return None
 
 
@@ -1854,7 +1879,7 @@ def scan_installed_models(
         if model.catalog is not None:
             catalog_index = next(
                 index
-                for index, entry in enumerate(OFFICIAL_CATALOG)
+                for index, entry in enumerate(ALL_CATALOG_MODELS)
                 if entry.id == model.catalog.id
             )
             return (0, catalog_index, model.root_index, model.name.lower())

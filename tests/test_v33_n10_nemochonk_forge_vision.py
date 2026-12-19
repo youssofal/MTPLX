@@ -7,7 +7,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 import struct
+import subprocess
+import sys
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -462,7 +466,7 @@ def test_exact_mxfp8_from_qscale_round_trip() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_disk_space_floor_fails_closed(tmp_path: Path) -> None:
+def test_disk_space_floor_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Requesting 1 Exabyte must fail closed cleanly.
     with pytest.raises(RuntimeError, match="Insufficient free disk space"):
         fn.check_disk_space_floor(tmp_path, min_free_bytes=1024**6)
@@ -478,6 +482,154 @@ def test_disk_space_floor_fails_closed(tmp_path: Path) -> None:
             min_free_disk_bytes=1024**6,
         )
     assert not dst.exists()
+
+    # Simulate exactly 60 GiB free on the real official snapshot: non-symlink packs
+    # MUST fail disk_ok and refuse before writing, while zero-copy BF16 Opt-Quality
+    # excludes symlinked weights and needs only 60 GiB + metadata (~103 MiB).
+    real_snap = Path(
+        "/Users/youssof/Models/hf/hub/"
+        "models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/"
+        "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07"
+    )
+    assert real_snap.is_dir()
+
+    sixty_gib = 60 * (1024**3)
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: SimpleNamespace(total=200 * (1024**3), used=140 * (1024**3), free=sixty_gib),
+    )
+    for recipe, precision in (
+        ("bare-speed", "bf16"),
+        ("optimized-speed", "bf16"),
+        ("optimized-quality", "fp16"),
+        ("optimized-speed", "fp16"),
+    ):
+        plan = fn.plan_nemochonk_forge(
+            real_snap,
+            tmp_path / f"sim-{recipe}-{precision}",
+            recipe=recipe,
+            precision=precision,
+        )
+        assert plan.disk_ok is False
+        assert plan.staged_physical_output_bytes > 50_000_000_000
+        # Per-shard spool stays bounded <= SHARD_TARGET_BYTES (~5 GB), never cumulative.
+        assert 0 < plan.peak_spool_bytes <= fn.SHARD_TARGET_BYTES
+        assert plan.required_disk_bytes == (
+            plan.disk_floor_bytes
+            + plan.staged_physical_output_bytes
+            + plan.peak_spool_bytes
+            + plan.metadata_bytes
+        )
+        with pytest.raises(RuntimeError, match="Insufficient free disk space"):
+            fn.forge_nemochonk_pack(
+                real_snap,
+                tmp_path / f"exec-{recipe}-{precision}",
+                recipe=recipe,
+                precision=precision,
+                dry_run=False,
+            )
+
+    # Zero-copy BF16 Optimized-Quality excludes symlinked shards: staged=0, spool=0.
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: SimpleNamespace(
+            total=200 * (1024**3),
+            used=139 * (1024**3),
+            free=sixty_gib + 512 * (1024**2),
+        ),
+    )
+    oq_bf16 = fn.plan_nemochonk_forge(
+        real_snap,
+        tmp_path / "sim-oq-bf16",
+        recipe="optimized-quality",
+        precision="bf16",
+    )
+    assert oq_bf16.staged_physical_output_bytes == 0
+    assert oq_bf16.peak_spool_bytes == 0
+    assert oq_bf16.metadata_bytes > 0
+    assert oq_bf16.disk_ok is True
+
+
+def test_per_shard_spool_is_deleted_after_each_shard_flush(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multi-shard forging flushes and removes each shard's spool immediately."""
+    src, _ = _make_synthetic_nemochonk_checkpoint(tmp_path / "src-multishard")
+    out = tmp_path / "out-multishard"
+
+    # Force multiple shards so flush_shard runs repeatedly.
+    monkeypatch.setattr(fn, "SHARD_TARGET_BYTES", 8192)
+    observed_spools_during_write: list[list[str]] = []
+    orig_write = fn._write_safetensors_shard
+
+    def spy_write(path: Path, entries: list) -> None:
+        scratch_dir = path.parent.parent
+        observed_spools_during_write.append(
+            sorted(p.name for p in scratch_dir.glob("*.spool"))
+        )
+        orig_write(path, entries)
+
+    monkeypatch.setattr(fn, "_write_safetensors_shard", spy_write)
+    res = fn.forge_nemochonk_pack(
+        src,
+        out,
+        recipe="bare-speed",
+        precision="bf16",
+        row_tile=32,
+        min_free_disk_bytes=1,
+        use_metal=False,
+    )
+    assert res["status"] == "forged"
+    # Multiple shards were emitted and at most 1 per-shard spool existed at any write.
+    assert len(observed_spools_during_write) >= 3
+    assert all(len(spools) <= 1 for spools in observed_spools_during_write)
+    assert not list(out.glob("*.spool"))
+
+
+def test_forge_module_cli_help_and_dry_run_json_subprocess(tmp_path: Path) -> None:
+    """Verify `python -B -m mtplx.commands.forge_nemochonk` executes via __main__."""
+    help_proc = subprocess.run(
+        [sys.executable, "-B", "-m", "mtplx.commands.forge_nemochonk", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_proc.returncode == 0
+    assert "mtplx-forge-nemochonk" in help_proc.stdout
+    assert "--dry-run" in help_proc.stdout
+    assert "--dflash2-repo" in help_proc.stdout
+
+    src, _ = _make_synthetic_nemochonk_checkpoint(tmp_path / "cli-src")
+    unused_out = tmp_path / "cli-unused-out"
+    dry_proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "mtplx.commands.forge_nemochonk",
+            "--source",
+            str(src),
+            "--output",
+            str(unused_out),
+            "--recipe",
+            "bare-speed",
+            "--dry-run",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry_proc.returncode == 0, dry_proc.stderr
+    payload = json.loads(dry_proc.stdout)
+    assert payload["status"] == "dry-run"
+    assert payload["plan"]["vision_tensors"] == 276
+    assert payload["plan"]["vision_verified"] is True
+    assert payload["plan"]["required_disk_bytes"] > 0
+    assert not unused_out.exists()
 
 
 def test_row_tiled_262144x3072_dry_run_stays_strictly_under_4gb_ram(tmp_path: Path) -> None:
@@ -592,6 +744,8 @@ def test_end_to_end_synthetic_3_tier_and_fp16_forge(tmp_path: Path) -> None:
         recipe="optimized-quality",
         precision="bf16",
         dflash2_dir=dflash,
+        dflash2_repo="example-org/nano-dflash2-drafter",
+        dflash2_revision="58774b4a72a1",
         row_tile=32,
         min_free_disk_bytes=1,
         use_metal=False,
@@ -604,6 +758,8 @@ def test_end_to_end_synthetic_3_tier_and_fp16_forge(tmp_path: Path) -> None:
     assert manifest_oq["sampler"] == {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005}
     assert manifest_oq["vision_tensors"] == 276
     assert manifest_oq["dflash2"]["enabled"] is True
+    assert manifest_oq["dflash2"]["repo_id"] == "example-org/nano-dflash2-drafter"
+    assert manifest_oq["dflash2"]["revision"] == "58774b4a72a1"
 
     # 2) Optimized-Speed BF16 with MXFP8 qscaled trunk packing + H32_in 8-bit g64
     out_os = tmp_path / "out-opt-speed"

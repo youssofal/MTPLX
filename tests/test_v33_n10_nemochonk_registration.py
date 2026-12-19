@@ -13,8 +13,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from mtplx import artifacts
+from mtplx import artifacts, hf_loader
 from mtplx.backends import descriptors, family_settings, registry, signature
+from mtplx.commands import public
 from mtplx.reasoning_effort import REASONING_EFFORT_LEVELS
 from mtplx.model_catalog import (
     ALL_CATALOG_MODELS,
@@ -25,6 +26,13 @@ from mtplx.model_catalog import (
     catalog_model_matching,
     catalog_model_with_id,
     pack_identity_problem,
+    resolve_pack_dflash2_spec,
+)
+
+OFFICIAL_NANO_SNAPSHOT = Path(
+    "/Users/youssof/Models/hf/hub/"
+    "models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/"
+    "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07"
 )
 
 
@@ -154,6 +162,44 @@ def test_sampler_defaults_inspection_round_trip_no_typeerror_on_top_k_none() -> 
         "min_p": 0.005,
     }
 
+    # Family-aware fallback: incomplete Gemma recommendation preserves top_k=64
+    # (never coerced to 0 when the descriptor default is 64).
+    gemma_missing_topk = {
+        "recommended_backend": "gemma4_assistant",
+        "recommended_sampler": {
+            "temperature": 1.0,
+            "top_p": 0.95,
+        },
+    }
+    assert descriptors.sampler_defaults_from_inspection(gemma_missing_topk) == {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+    }
+    gemma_none_topk = {
+        "recommended_backend": "gemma4_assistant",
+        "recommended_sampler": {
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": None,
+        },
+    }
+    assert descriptors.sampler_defaults_from_inspection(gemma_none_topk) == {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+    }
+    # Explicit top_k=0 on Gemma is still respected when explicitly set.
+    gemma_zero_topk = {
+        "recommended_backend": "gemma4_assistant",
+        "recommended_sampler": {
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 0,
+        },
+    }
+    assert descriptors.sampler_defaults_from_inspection(gemma_zero_topk)["top_k"] == 0
+
 
 def test_nemochonk_descriptor_policies_and_lookup() -> None:
     desc = descriptors.NEMOCHONK_DESCRIPTOR
@@ -257,7 +303,8 @@ def test_registry_recognizes_nemochonk_from_params_and_config(tmp_path: Path) ->
     assert verdict.recommended_backend == "nemochonk"
     assert verdict.can_run is True
 
-    # Case B: raw unnamed Mistral params.json directory on disk
+    # Case B: raw unnamed Mistral params.json + consolidated index directory
+    # exercised through the REAL production artifacts.inspect_model path.
     raw_dir = tmp_path / "NemoChonk-Nano-95B-A7B-Preview"
     raw_dir.mkdir()
     (raw_dir / "params.json").write_text(json.dumps(_sample_nemochonk_params()), encoding="utf-8")
@@ -281,23 +328,209 @@ def test_registry_recognizes_nemochonk_from_params_and_config(tmp_path: Path) ->
         ),
         encoding="utf-8",
     )
-    raw_insp = SimpleNamespace(
-        model_dir=raw_dir,
-        model_type="",
-        architectures=(),
-        config=_sample_nemochonk_params(),
-        weight_keys=(
-            "tok_embeddings.weight",
-            "mtp_linear.weight",
-            "mtp_layers.0.attention.wq.weight",
-        ),
-        files=("params.json", "consolidated-00001.safetensors", "consolidated.safetensors.index.json"),
-    )
+    raw_insp = artifacts.inspect_model(raw_dir)
+    assert raw_insp.config_exists is True
+    assert raw_insp.family_signature == "nemochonk"
+    assert raw_insp.mtp_num_hidden_layers == 1
+    assert raw_insp.mtp is not None and raw_insp.mtp.exists is True
+    assert raw_insp.mtp.passes_tensor_gate is True
     assert registry._detect_arch_id(raw_insp) == "nemochonk-mtp"
     assert registry._unnamed_family(raw_insp) == "nemochonk"
     assert registry._has_mtp_markers(raw_insp) is True
     assert registry._passes_nemochonk_gate(raw_insp, tensor_gate=True) is True
     assert registry._passes_nemochonk_gate(raw_insp, tensor_gate=False) is True
+    raw_verdict = registry.compatibility_for_inspection(raw_insp)
+    assert raw_verdict.arch_id == "nemochonk-mtp"
+    assert raw_verdict.recommended_backend == "nemochonk"
+    assert raw_verdict.can_run is True
+    assert raw_verdict.exit_code == 0
+
+
+def test_inspect_real_official_nemochonk_snapshot_headers_only(capsys: pytest.CaptureFixture[str]) -> None:
+    """Exercise artifacts.inspect_model + public inspect directly on the pinned
+    official snapshot (headers ONLY, zero model load).
+    """
+    assert OFFICIAL_NANO_SNAPSHOT.is_dir(), f"Expected downloaded snapshot at {OFFICIAL_NANO_SNAPSHOT}"
+
+    insp = artifacts.inspect_model(OFFICIAL_NANO_SNAPSHOT)
+    assert insp.config_exists is True
+    assert insp.family_signature == "nemochonk"
+    assert len(insp.weight_keys) == 60_861
+    assert insp.hidden_size == 3072
+    assert insp.num_hidden_layers == 72
+    assert insp.vocab_size == 262_144
+    assert insp.num_experts == 512
+    assert insp.num_experts_per_tok == 10
+    assert insp.mtp_num_hidden_layers == 1
+    assert insp.mtp is not None
+    assert insp.mtp.exists is True
+    assert insp.mtp.tensor_count == 2_081
+    assert insp.mtp.passes_tensor_gate is True
+    assert insp.compatibility["arch_id"] == "nemochonk-mtp"
+    assert insp.compatibility["recommended_backend"] == "nemochonk"
+    assert insp.compatibility["can_run"] is True
+    assert insp.compatibility["exit_code"] == 0
+
+    vision = insp.vision
+    assert vision["declared"] is True
+    assert vision["tower_tensors"] == 276
+    assert vision["expected_tower_tensors"] == 276
+    assert vision["missing_expected_count"] == 0
+    assert vision["header_verified"] is True
+    assert vision["header_error"] is None
+    assert vision["dtypes"] == ["BF16"]
+    assert vision["preprocessor_config"] is True
+    assert vision["capable"] is True
+
+    args = SimpleNamespace(
+        model=str(OFFICIAL_NANO_SNAPSHOT),
+        model_arg=None,
+        model_args=[],
+        json=True,
+        unsafe_force_unverified=False,
+        require_mtp=True,
+        strict_exit_code=True,
+    )
+    rc = public.cmd_inspect_model_public(args)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["compatibility"]["can_run"] is True
+    assert payload["vision"]["tower_tensors"] == 276
+    assert payload["vision"]["capable"] is True
+    assert payload["vision_gate"]["ok"] is True
+
+
+def test_public_inspect_forged_nemochonk_pack_and_missing_vision_exit_2(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify public inspect on a forged Nano pack (valid -> exit 0; 1 missing vision tensor -> exit 2)."""
+    from tests.test_v33_n10_nemochonk_forge_vision import _make_synthetic_nemochonk_checkpoint
+
+    # Valid forged pack (no separate preprocessor_config.json; publisher settings inline).
+    valid_dir = tmp_path / "Youssofal--Mistral-5-Nano-MTPLX-Optimized-Quality"
+    _make_synthetic_nemochonk_checkpoint(valid_dir, layout="mtplx", vision_dtype="BF16")
+    (valid_dir / "tekken.json").write_text('{"version": 15}', encoding="utf-8")
+    (valid_dir / "mtplx-pack.json").write_text(
+        json.dumps(
+            {
+                "source": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                "display_name": "Mistral 5 Nano Optimized Quality",
+                "recipe": "optimized-quality",
+                "precision_variant": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    valid_args = SimpleNamespace(
+        model=str(valid_dir),
+        model_arg=None,
+        model_args=[],
+        json=True,
+        unsafe_force_unverified=False,
+        require_mtp=True,
+        strict_exit_code=True,
+    )
+    rc_ok = public.cmd_inspect_model_public(valid_args)
+    assert rc_ok == 0
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert ok_payload["compatibility"]["can_run"] is True
+    assert ok_payload["compatibility"]["arch_id"] == "nemochonk-mtp"
+    assert ok_payload["vision"]["tower_tensors"] == 276
+    assert ok_payload["vision"]["expected_tower_tensors"] == 276
+    assert ok_payload["vision"]["capable"] is True
+    assert ok_payload["vision_gate"]["ok"] is True
+
+    # Metadata-only forged fixture (index + config, no shard payloads on disk)
+    # must also inspect 276/276 cleanly and reject 275/276 with exit 2.
+    meta_ok_dir = tmp_path / "meta-forged-ok"
+    meta_ok_dir.mkdir()
+    (meta_ok_dir / "config.json").write_text((valid_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+    (meta_ok_dir / "model.safetensors.index.json").write_text(
+        (valid_dir / "model.safetensors.index.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    meta_insp = artifacts.inspect_model(meta_ok_dir)
+    assert meta_insp.vision["tower_tensors"] == 276
+    assert meta_insp.vision["capable"] is True
+
+    # Missing 1 of 276 vision tensors -> public inspect MUST exit 2 with can_run=False.
+    missing_dir = tmp_path / "Youssofal--Mistral-5-Nano-MTPLX-Optimized-Quality-Broken"
+    _make_synthetic_nemochonk_checkpoint(
+        missing_dir,
+        layout="mtplx",
+        vision_dtype="BF16",
+        drop_vision_key="vision_encoder.transformer.layers.29.ffn_norm.weight",
+    )
+    (missing_dir / "tekken.json").write_text('{"version": 15}', encoding="utf-8")
+    missing_args = SimpleNamespace(
+        model=str(missing_dir),
+        model_arg=None,
+        model_args=[],
+        json=True,
+        unsafe_force_unverified=False,
+        require_mtp=True,
+        strict_exit_code=True,
+    )
+    rc_fail = public.cmd_inspect_model_public(missing_args)
+    assert rc_fail == 2
+    fail_payload = json.loads(capsys.readouterr().out)
+    assert fail_payload["compatibility"]["can_run"] is False
+    assert fail_payload["vision"]["tower_tensors"] == 275
+    assert fail_payload["vision"]["missing_expected_count"] == 1
+    assert fail_payload["vision_gate"]["ok"] is False
+
+
+def test_hf_loader_completeness_for_forged_and_raw_nemochonk(tmp_path: Path) -> None:
+    """Verify hf_loader accepts tekken.json + embedded Nano MTP while enforcing pack stamps."""
+    from tests.test_v33_n10_nemochonk_forge_vision import _make_synthetic_nemochonk_checkpoint
+
+    # 1. All 6 forged branded layouts in HF snapshots layout (no external mtp.safetensors).
+    snapshots_root = tmp_path / "snapshots"
+    snapshots_root.mkdir()
+    for pack in NEMOCHONK_CATALOG:
+        recipe = NEMOCHONK_PACK_IDENTITIES[pack.id].recipe
+        precision_variant = NEMOCHONK_PACK_IDENTITIES[pack.id].precision_variant
+        snap = snapshots_root / pack.id
+        _make_synthetic_nemochonk_checkpoint(
+            snap,
+            layout="mtplx",
+            vision_dtype="F16" if precision_variant == "fp16" else "BF16",
+        )
+        (snap / "tekken.json").write_text('{"version": 15}', encoding="utf-8")
+        (snap / "mtplx-pack.json").write_text(
+            json.dumps(
+                {
+                    "source": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                    "display_name": pack.display_name,
+                    "recipe": recipe,
+                    "precision_variant": precision_variant,
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert hf_loader._has_tokenizer_files(snap) is True
+        assert hf_loader._index_contains_embedded_mtp(snap) is True
+        assert hf_loader.cached_model_is_complete(snap) is True
+        assert hf_loader._cached_model_ready_for_repo(snap, pack.hf_model_id) is True
+
+        # Missing pack stamp must still fail branded identity check.
+        (snap / "mtplx-pack.json").unlink()
+        assert hf_loader._cached_model_ready_for_repo(snap, pack.hf_model_id) is False
+
+    # 2. Raw official Mistral snapshot passes completeness checks too.
+    assert OFFICIAL_NANO_SNAPSHOT.is_dir()
+    assert hf_loader._has_tokenizer_files(OFFICIAL_NANO_SNAPSHOT) is True
+    assert hf_loader._index_contains_embedded_mtp(OFFICIAL_NANO_SNAPSHOT) is True
+    assert hf_loader.cached_model_is_complete(OFFICIAL_NANO_SNAPSHOT) is True
+    assert (
+        hf_loader._cached_model_ready_for_repo(
+            OFFICIAL_NANO_SNAPSHOT,
+            "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        )
+        is True
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -407,10 +640,19 @@ def test_nemochonk_catalog_tiers_and_lookup(tmp_path: Path) -> None:
         "mistral5-nano-optimized-quality-fp16",
     ]
 
-    # Monotone RAM floors and disk sizes across Bare-Speed < Opt-Speed < Opt-Quality.
+    # Monotone RAM floors and header-matched disk sizes across Bare-Speed < Opt-Speed < Opt-Quality.
     assert [m.peak_memory_gib for m in bf16_entries] == [56.0, 60.0, 66.0]
     assert [m.peak_memory_gib for m in fp16_entries] == [56.0, 60.0, 66.0]
-    assert bf16_entries[0].size_bytes < bf16_entries[1].size_bytes < bf16_entries[2].size_bytes
+    assert [m.size_bytes for m in bf16_entries] == [
+        56_500_000_000,
+        59_300_000_000,
+        63_329_304_222,
+    ]
+    assert [m.size_bytes for m in fp16_entries] == [
+        56_500_000_000,
+        59_300_000_000,
+        63_329_304_222,
+    ]
 
     for m in NEMOCHONK_CATALOG:
         assert m.supports_vision is True
@@ -420,7 +662,8 @@ def test_nemochonk_catalog_tiers_and_lookup(tmp_path: Path) -> None:
         assert m.drafter_modes == ("mtp", "dflash2")
         expected_drafter = "mtp" if m.id.endswith("-fp16") else "dflash2"
         assert m.default_drafter == expected_drafter
-        assert m.dflash2_repo_id == "TensorFold/NemoChonk-Nano-95B-A7B-DFlash2"
+        # External drafter repo is resolved from pack manifest / CLI, never hardcoded in catalog source.
+        assert m.dflash2_repo_id is None
         assert catalog_model_with_id(m.id) is m
         assert catalog_model_for_repo(m.hf_model_id) is m
         assert catalog_model_matching(m.hf_model_id) is m
@@ -436,11 +679,21 @@ def test_nemochonk_catalog_tiers_and_lookup(tmp_path: Path) -> None:
                 "display_name": "Mistral 5 Nano Optimized Quality",
                 "recipe": "optimized-quality",
                 "precision_variant": None,
+                "dflash2": {
+                    "enabled": True,
+                    "repo_id": "example-org/nano-dflash2-drafter",
+                    "revision": "58774b4a72a1",
+                },
             }
         ),
         encoding="utf-8",
     )
     assert pack_identity_problem(pack_dir, oq_pack) is None
+    assert resolve_pack_dflash2_spec(pack_dir, oq_pack) == {
+        "repo_id": "example-org/nano-dflash2-drafter",
+        "revision": "58774b4a72a1",
+        "source_dir": None,
+    }
     # Wrong tier manifest inside an Opt-Quality directory must be caught.
     (pack_dir / "mtplx-pack.json").write_text(
         json.dumps(
@@ -479,7 +732,7 @@ def test_nemochonk_catalog_matches_swift_byte_for_byte() -> None:
     peaks = [float(p) for p in re.findall(r"peakMemoryGiB:\s*([0-9.]+)", block)]
     vision_flags = re.findall(r"supportsVision:\s*(true|false)", block)
     mtp_depths = [int(d) for d in re.findall(r"mtpDepth:\s*(\d+)", block)]
-    dflash_repos = re.findall(r'dflash2RepoID:\s*"([^"]+)"', block)
+    dflash_repos = re.findall(r'dflash2RepoID:\s*(nil|"[^"]+")', block)
 
     assert ids == [m.id for m in NEMOCHONK_CATALOG]
     assert repos == [m.hf_model_id for m in NEMOCHONK_CATALOG]
@@ -487,4 +740,6 @@ def test_nemochonk_catalog_matches_swift_byte_for_byte() -> None:
     assert peaks == [m.peak_memory_gib for m in NEMOCHONK_CATALOG]
     assert vision_flags == ["true"] * len(NEMOCHONK_CATALOG)
     assert mtp_depths == [3] * len(NEMOCHONK_CATALOG)
-    assert dflash_repos == [m.dflash2_repo_id for m in NEMOCHONK_CATALOG]
+    assert dflash_repos == ["nil"] * len(NEMOCHONK_CATALOG)
+    # Branded Optimized-Quality pack must not claim raw un-stamped publisher directory.
+    assert "mistralai--NemoChonk-Nano-95B-A7B-Preview" not in block

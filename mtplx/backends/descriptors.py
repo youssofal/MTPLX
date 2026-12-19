@@ -2197,6 +2197,8 @@ def sampler_defaults_from_inspection(
     inspection: dict[str, Any] | None,
 ) -> dict[str, Any]:
     data = inspection or {}
+    descriptor = descriptor_from_inspection(data)
+    default_top_k = int(descriptor.sampler_defaults.top_k)
     sampler = data.get("recommended_sampler")
     if not isinstance(sampler, dict):
         pair = data.get("gemma4_pair")
@@ -2204,8 +2206,8 @@ def sampler_defaults_from_inspection(
             sampler = pair.get("sampler")
     if isinstance(sampler, dict):
         try:
-            raw_top_k = sampler.get("top_k", 0)
-            top_k = 0 if raw_top_k is None else int(raw_top_k)
+            raw_top_k = sampler.get("top_k")
+            top_k = default_top_k if raw_top_k is None else int(raw_top_k)
             out: dict[str, Any] = {
                 "temperature": float(sampler["temperature"]),
                 "top_p": float(sampler["top_p"]),
@@ -2217,7 +2219,7 @@ def sampler_defaults_from_inspection(
             return out
         except (KeyError, TypeError, ValueError):
             pass
-    return descriptor_from_inspection(data).sampler_defaults.to_dict()
+    return descriptor.sampler_defaults.to_dict()
 
 
 def draft_default_from_inspection(inspection: dict[str, Any] | None) -> int:

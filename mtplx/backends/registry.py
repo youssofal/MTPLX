@@ -919,10 +919,6 @@ def _unnamed_family(inspection: Any) -> str | None:
 
     signed = getattr(inspection, "family_signature", None)
     if signed is None:
-        raw_cfg = getattr(inspection, "config", None)
-        if isinstance(raw_cfg, dict):
-            signed = signature.family(raw_cfg)
-    if signed is None:
         return None
     if signed in {signature.QWEN4, signature.NEMOCHONK}:
         return signed
