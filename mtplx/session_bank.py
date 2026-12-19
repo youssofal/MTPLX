@@ -1989,20 +1989,31 @@ def _snapshot_structurally_valid(
     return True
 
 
+def _recurrent_state_populated(state: Any) -> bool:
+    """Return True when a recurrent cache state holds no empty/``None`` slots."""
+
+    if state is None:
+        return False
+    if isinstance(state, (list, tuple)):
+        return bool(state) and all(_recurrent_state_populated(item) for item in state)
+    return True
+
+
 def _restored_cache_reaches_prefix(
     cache: Sequence[Any] | None,
     target_prefix_len: int,
     *,
     snapshot: Any | None = None,
 ) -> bool:
-    """Verify every trimmable attention layer lands at logical offset ``target_prefix_len``.
+    """Verify every attention cursor lands at ``target_prefix_len`` and recurrent slots are populated.
 
     Fails closed before publishing or crediting a restore when a persisted,
     truncated, or overlong snapshot installed a different logical attention
-    cursor than the advertised prefix (never touching ``layer.state`` so paged
-    KV layers never materialize). Backing buffer capacity and rolling-window
-    storage (``max_size`` / ``restore_floor_tokens``) remain distinct from the
-    logical offset cursor ``layer.offset``.
+    cursor than the advertised prefix (including full non-trimmable rolling
+    windows, without touching ``layer.state`` on offset-bearing / paged KV
+    layers) or left any required recurrent layer slot ``None``. Backing buffer
+    capacity and rolling-window storage (``max_size`` / ``restore_floor_tokens``)
+    remain distinct from the logical offset cursor ``layer.offset``.
     """
 
     target = max(0, int(target_prefix_len))
@@ -2013,12 +2024,20 @@ def _restored_cache_reaches_prefix(
     )
     has_snap_states = isinstance(snap_states, (tuple, list)) and len(snap_states) == len(cache)
     for idx, layer in enumerate(cache):
-        if layer is None or not _is_trimmable(layer):
+        if layer is None:
             continue
         if hasattr(layer, "offset"):
             current = _concrete_cache_entry_offset(layer)
             if current is None or current != target:
                 return False
+            if not _is_trimmable(layer):
+                continue
+        elif not _is_trimmable(layer):
+            if hasattr(layer, "state") and not _recurrent_state_populated(
+                getattr(layer, "state", None)
+            ):
+                return False
+            continue
         if (
             has_snap_states
             and not hasattr(layer, "max_size")

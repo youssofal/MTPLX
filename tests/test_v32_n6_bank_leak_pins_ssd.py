@@ -3170,8 +3170,26 @@ def test_r2_p3_overlong_ssd_continues_to_valid_shorter_ssd_and_rolling_window_cu
     rot.values = mx.zeros((1, 2, 256, 8), dtype=mx.float16)
     rot.offset = 1024
     rot._idx = 256
-    # Under rolling-window full state, stock RotatingKVCache reports is_trimmable()=False;
-    # test a trimmable rolling-window subclass too (e.g. rollback-capable sliding window).
+    assert rot.is_trimmable() is False
+    rot_stock_snap = CacheSnapshot(states=[(rot.keys, rot.values)], meta_states=[rot.meta_state])
+    assert _restored_cache_reaches_prefix([rot], 1024, snapshot=rot_stock_snap) is True
+    assert _restored_cache_reaches_prefix([rot], 1088, snapshot=rot_stock_snap) is False
+    assert _restored_cache_reaches_prefix([rot], 512, snapshot=rot_stock_snap) is False
+
+    # Incomplete recurrent layer slots (ArraysCache(2) with [tensor, None] or [None, None]) must fail closed.
+    from mlx_lm.models.cache import ArraysCache
+
+    rec_ok = ArraysCache(2)
+    rec_ok.state = [mx.ones((1, 2)), mx.ones((1, 2))]
+    rec_half = ArraysCache(2)
+    rec_half.state = [mx.ones((1, 2)), None]
+    rec_empty = ArraysCache(2)
+    rec_empty.state = [None, None]
+    assert _restored_cache_reaches_prefix([kv_cap, rec_ok], 1024) is True
+    assert _restored_cache_reaches_prefix([kv_cap, rec_ok, rec_half], 1024) is False
+    assert _restored_cache_reaches_prefix([kv_cap, rec_ok, rec_empty], 1024) is False
+
+    # Also test a trimmable rolling-window subclass (e.g. rollback-capable sliding window).
     class _TrimmableRolling(RotatingKVCache):
         def is_trimmable(self):
             return True
