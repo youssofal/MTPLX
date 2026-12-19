@@ -3264,3 +3264,179 @@ def test_r2_p3_overlong_ssd_continues_to_valid_shorter_ssd_and_rolling_window_cu
         assert _sql_total_hits(cold) == 1
     finally:
         cold.close()
+
+
+def test_issue_795_budget_eviction_writes_out_live_ref_leases_and_spares_active_behind_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P0 Issue #795: alternating sessions evicting each other's live-ref leases
+    under a tight RAM budget MUST write the evicted live-ref lease out to SSD
+    before releasing its live refs (even when the idle lane never runs), must
+    still evict and spill idle leases BEFORE touching active live-ref leases,
+    must honor ``MTPLX_EVICT_WRITE_OUT_MAX_S``, and must leave 0 leaked cache
+    weakrefs after eviction."""
+    rt = _ToyRuntime(recurrent=False)
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "issue_795",
+        mode="on",
+        min_prefix_tokens=8,
+        block_size=8,
+    )
+    # 1) Alternating active sessions A (main) and B (subagent): bank holds ~1.5
+    #    leases, idle persistence queue never pumps, yet A is written to SSD
+    #    before B's commit evicts A, and A restores directly from SSD with 0
+    #    leaked weakrefs to A's evicted live cache.
+    queued_jobs: list[Any] = []
+    bank = SessionBank(
+        max_entries=8,
+        max_bytes=3500,
+        per_session_max_bytes=1500,
+        cold_tier=cold,
+    )
+    bank.cold_enqueue_dispatch = queued_jobs.append
+    try:
+        toks_a = list(range(100, 132))
+        toks_b = list(range(200, 232))
+        cache_a = [_ToyKV(len(toks_a), seed=1, one_copy=True)]
+        ref_a = weakref.ref(cache_a[0])
+        entry_a = bank.put(
+            runtime=rt,
+            token_ids=toks_a,
+            cache=cache_a,
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            keep_live_ref=True,
+            session_id="main",
+        )
+        assert entry_a is not None and entry_a.live_ref_only is True
+        assert entry_a.held_nbytes >= 2000
+        del cache_a
+        assert len(queued_jobs) == 1
+        assert bank.entry_is_durable(entry_a) is False
+
+        # Subagent B commits immediately (no idle window -> queued_jobs never runs!).
+        # Total (~4160 B) > max_bytes (3500 B), so put() triggers _evict_if_needed!
+        cache_b = [_ToyKV(len(toks_b), seed=2, one_copy=True)]
+        entry_b = bank.put(
+            runtime=rt,
+            token_ids=toks_b,
+            cache=cache_b,
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            keep_live_ref=True,
+            session_id="subagent",
+        )
+        assert entry_b is not None and entry_b.live_ref_only is True
+        del cache_b
+        gc.collect()
+
+        # Main was evicted from RAM with 0 leaked live-cache refs, AND written to SSD!
+        assert entry_a.token_ids not in bank._entries
+        assert ref_a() is None
+        assert bank.entry_is_durable(entry_a) is True
+        assert any(
+            rec.get("reason") == "release_write_out"
+            and rec.get("release_reason") == "evicted"
+            and rec.get("session_id") == "main"
+            and rec.get("outcome") == "written"
+            for rec in bank.eviction_log
+        )
+        # Running the stale idle job afterwards is a clean no-op (returns False).
+        assert queued_jobs[0]() is False
+
+        # Main returns on its next turn: restores directly from SSD (zero re-prefill!).
+        restored_a = bank.restore(
+            rt,
+            toks_a + [999],
+            mode="reference",
+            session_id="main",
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            require_mtp_history=False,
+        )
+        assert restored_a is not None
+        assert restored_a.cache_source == "ssd"
+        assert restored_a.ssd_cache_hit is True
+        assert restored_a.entry.prefix_len == len(toks_a)
+        assert restored_a.cache[0].offset == len(toks_a)
+
+        # 2) Idle entry vs active live-ref entry: idle entry MUST be evicted &
+        #    spilled to SSD BEFORE an active live-ref entry is touched!
+        bank.clear()
+        queued_jobs.clear()
+        toks_idle = list(range(300, 332))
+        toks_act = list(range(400, 432))
+        toks_new = list(range(500, 532))
+        bank.max_bytes = 5000
+        bank.per_session_max_bytes = 1500
+        e_idle = bank.put(
+            runtime=rt,
+            token_ids=toks_idle,
+            cache=[_ToyKV(len(toks_idle), seed=3, one_copy=True)],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            keep_live_ref=True,
+            session_id="idle-sess",
+        )
+        assert e_idle is not None and e_idle.live_ref_only is True
+        # Expire idle-sess active pin while keeping active-sess live.
+        bank._session_last_active["idle-sess"] -= 10000.0
+        e_act = bank.put(
+            runtime=rt,
+            token_ids=toks_act,
+            cache=[_ToyKV(len(toks_act), seed=4, one_copy=True)],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            keep_live_ref=True,
+            session_id="active-sess",
+        )
+        assert e_act is not None and e_act.live_ref_only is True
+        # Third commit (~6240 B > 5000 B) triggers _evict_if_needed automatically.
+        e_new = bank.put(
+            runtime=rt,
+            token_ids=toks_new,
+            cache=[_ToyKV(len(toks_new), seed=5, one_copy=True)],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            keep_live_ref=True,
+            session_id="new-sess",
+        )
+        assert e_new is not None and e_new.live_ref_only is True
+
+        # Idle entry was spilled to SSD and evicted; active live-ref entry stays in RAM!
+        assert e_idle.token_ids not in bank._entries
+        assert bank.entry_is_durable(e_idle) is True
+        assert e_act.token_ids in bank._entries
+        assert e_act.cache_ref is not None
+        assert e_new.token_ids in bank._entries
+
+        # 3) MTPLX_EVICT_WRITE_OUT_MAX_S=0 disables foreground write-out cleanly
+        #    while still enforcing the RAM budget.
+        monkeypatch.setenv("MTPLX_EVICT_WRITE_OUT_MAX_S", "0")
+        toks_d = list(range(600, 632))
+        e_d = bank.put(
+            runtime=rt,
+            token_ids=toks_d,
+            cache=[_ToyKV(len(toks_d), seed=6, one_copy=True)],
+            logits=mx.ones((1, 8), dtype=mx.float16),
+            hidden=mx.ones((1, 1, 8), dtype=mx.float16),
+            hidden_variant="post_norm",
+            mtp_history_policy="cycle",
+            keep_live_ref=True,
+            session_id="sess-d",
+        )
+        assert e_d is not None
+        assert e_act.token_ids not in bank._entries
+        assert bank.entry_is_durable(e_act) is False
+    finally:
+        cold.close()

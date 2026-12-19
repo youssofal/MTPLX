@@ -811,6 +811,14 @@ EVICT_LIVE_REF_CLEAR_CACHE_MIN_BYTES = 256 * 1024 * 1024
 # disk never stalls a request for 30 s while holding RAM; slower writes give up
 # here and the entry is dropped immediately.
 RELEASE_WRITE_OUT_MAX_S = 2.0
+# Budget eviction (_evict_if_needed) writes an unwritten live-ref lease out to
+# the SSD tier before releasing its live refs (issue #795): alternating
+# sessions (e.g. main agent + subagent) never leave an idle window for the
+# queued live-ref spill job, so dropping the lease without spilling forces a
+# full cold re-prefill on every switch. Kept separate from the urgent 2.0 s
+# memory-pressure budget so a 3-4 GiB lease finishes cleanly while still
+# capping worst-case foreground stall. 0 disables write-out on budget eviction.
+EVICT_WRITE_OUT_MAX_S = 5.0
 
 
 def _release_write_out_max_s(override: float | None = None) -> float:
@@ -823,6 +831,18 @@ def _release_write_out_max_s(override: float | None = None) -> float:
         except (TypeError, ValueError):
             pass
     return float(RELEASE_WRITE_OUT_MAX_S)
+
+
+def _evict_write_out_max_s(override: float | None = None) -> float:
+    if override is not None:
+        return max(0.0, float(override))
+    raw = os.environ.get("MTPLX_EVICT_WRITE_OUT_MAX_S")
+    if raw is not None and str(raw).strip():
+        try:
+            return max(0.0, float(str(raw).strip()))
+        except (TypeError, ValueError):
+            pass
+    return float(EVICT_WRITE_OUT_MAX_S)
 
 
 def _per_session_max_entries() -> int:
@@ -9374,6 +9394,29 @@ class SessionBank:
 
     def _evict_if_needed(self, *, protected_tokens: tuple[int, ...] | None = None) -> None:
         freed_live_ref_bytes = 0
+        write_out_deadline: float | None = None
+
+        def _write_out_live_ref_before_evict(
+            target_entry: SessionBankEntry, evict_reason: str
+        ) -> None:
+            nonlocal write_out_deadline
+            if not target_entry.live_ref_only or not self._awaits_queued_write(target_entry):
+                return
+            max_s = _evict_write_out_max_s()
+            if max_s <= 0.0:
+                return
+            if write_out_deadline is None:
+                write_out_deadline = time.monotonic() + max_s
+            if time.monotonic() >= write_out_deadline:
+                return
+            if self._write_out_before_release(
+                target_entry,
+                give_up_at_s=float(write_out_deadline),
+                reason=evict_reason,
+            ):
+                # Mark the queued idle-lane spill superseded so it skips cleanly.
+                self._bump_persistence_generation(cold_persistence_key(target_entry))
+
         try:
             while True:
                 if not self._entries:
@@ -9423,11 +9466,13 @@ class SessionBank:
                             entry.nbytes > self.per_session_max_bytes
                             or entry.nbytes > self.max_bytes
                         ):
+                            evict_reason = reason or CacheMissReason.EVICTED.value
+                            _write_out_live_ref_before_evict(entry, evict_reason)
+                            if self._entries.get(entry.token_ids) is not entry:
+                                continue
                             if entry.live_ref_only and entry.cache_ref is not None:
                                 freed_live_ref_bytes += int(entry.held_nbytes)
-                            self._evict_entry(
-                                entry, reason=reason or CacheMissReason.EVICTED.value
-                            )
+                            self._evict_entry(entry, reason=evict_reason)
                             continue
                     return
                 if not over_budget_only:
@@ -9484,6 +9529,9 @@ class SessionBank:
                             entry.created_at_s,
                         ),
                     )
+                _write_out_live_ref_before_evict(victim, reason)
+                if self._entries.get(victim.token_ids) is not victim:
+                    continue
                 if victim.live_ref_only and victim.cache_ref is not None:
                     freed_live_ref_bytes += int(victim.held_nbytes)
                 self._evict_entry(victim, reason=reason)
