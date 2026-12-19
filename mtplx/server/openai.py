@@ -2320,6 +2320,30 @@ _ALLOWANCE_LIMIT_DIVISOR = 12
 
 
 _MEMORY_LIMIT_MAX_VALUES = {"max", "all"}
+# Remembers the byte string written when MTPLX_MEMORY_LIMIT_BYTES="max"/"all"
+# was resolved so V3 scheduler init still knows headless_max=True after the env
+# var is rewritten to a plain byte count.
+_LAST_RESOLVED_HEADLESS_MAX_BYTES: str | None = None
+
+
+def _is_headless_max_memory_limit(state: Any = None) -> bool:
+    """True when the operator asked for ``--memory-limit max`` / ``all``."""
+    raw_arg = getattr(getattr(state, "args", None), "memory_limit", None)
+    if raw_arg is not None and str(raw_arg).strip().lower() in _MEMORY_LIMIT_MAX_VALUES:
+        return True
+    caps = getattr(state, "metal_memory_caps", None)
+    if isinstance(caps, Mapping) and bool(caps.get("memory_limit_headless_max")):
+        return True
+    raw_env = os.environ.get("MTPLX_MEMORY_LIMIT_BYTES")
+    if raw_env is None or not str(raw_env).strip():
+        return False
+    norm = str(raw_env).strip().lower()
+    if norm in _MEMORY_LIMIT_MAX_VALUES:
+        return True
+    return (
+        _LAST_RESOLVED_HEADLESS_MAX_BYTES is not None
+        and str(raw_env).strip() == _LAST_RESOLVED_HEADLESS_MAX_BYTES
+    )
 
 
 def _resolve_memory_limit_env(total_ram_bytes: int | None = None) -> str | None:
@@ -2331,6 +2355,7 @@ def _resolve_memory_limit_env(total_ram_bytes: int | None = None) -> str | None:
     reader (the Metal caps, the planner, the guard's allowances, the n-gram
     reader) sees the same plain byte count.
     """
+    global _LAST_RESOLVED_HEADLESS_MAX_BYTES
 
     raw = os.environ.get("MTPLX_MEMORY_LIMIT_BYTES")
     if raw is None or str(raw).strip().lower() not in _MEMORY_LIMIT_MAX_VALUES:
@@ -2344,6 +2369,7 @@ def _resolve_memory_limit_env(total_ram_bytes: int | None = None) -> str | None:
 
     resolved = str(int(max_engine_bytes(int(total))))
     os.environ["MTPLX_MEMORY_LIMIT_BYTES"] = resolved
+    _LAST_RESOLVED_HEADLESS_MAX_BYTES = resolved
     return resolved
 
 
@@ -2354,6 +2380,7 @@ def apply_memory_limit_setting(value: str | None) -> None:
     reads (the app writes the same variable from its Memory setting), so
     ``mtplx serve``, ``mtplx start`` and the app resolve one limit.
     """
+    global _LAST_RESOLVED_HEADLESS_MAX_BYTES
 
     if value is None or not str(value).strip():
         return
@@ -2365,6 +2392,7 @@ def apply_memory_limit_setting(value: str | None) -> None:
                 f"--memory-limit {value!r}: expected a size such as 90G or 'max'"
             )
         text = str(int(parsed))
+        _LAST_RESOLVED_HEADLESS_MAX_BYTES = None
     os.environ["MTPLX_MEMORY_LIMIT_BYTES"] = text
     _resolve_memory_limit_env()
 
@@ -2900,6 +2928,327 @@ def _apply_ngram_prewarm_choice(args: Any) -> str:
         return apply_prewarm_choice(getattr(args, "ngram_prewarm", None))
     except Exception as error:  # a startup knob must not break startup
         return f"unavailable: {error!r}"
+
+
+def _locate_model_ngram_path(model_ref: Any) -> Path | None:
+    """Return the n-gram sidecar file or directory for ``model_ref`` if present."""
+    if not model_ref:
+        return None
+    try:
+        root = Path(str(model_ref)).expanduser()
+        if not root.is_dir():
+            return None
+        from mtplx.memory_plan import NGRAM_TABLE_FILENAME
+
+        primary = root / NGRAM_TABLE_FILENAME
+        if primary.is_file():
+            return primary
+        for entry in sorted(root.iterdir()):
+            if entry.is_file() and entry.name.endswith(".safetensors") and (
+                entry.name.startswith("ngram-table-shard-")
+                or entry.name.startswith("ngram-table-layer-")
+            ):
+                return root
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_and_apply_ple_pin_policy(
+    args: Any,
+    *,
+    total_ram_bytes: int | None = None,
+    memory_budget_bytes: int | None = None,
+    memory_limit_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Resolve pre-load PLE metadata pin policy cleanly for ``runtime.load(...)``.
+
+    Delegates to ``mtplx.ple_row_gather.resolve_ple_pin_policy`` without mutating
+    process env vars or invoking nonexistent setters, and preserves ``None`` vs
+    ``0`` for ``prewarm_cap_bytes`` (unbounded vs tightened-zero).
+    """
+    explicit_env = os.environ.get("MTPLX_PLE_PIN_META")
+    model_ref = getattr(args, "model", None)
+    ngram_path = _locate_model_ngram_path(model_ref)
+    ram = int(total_ram_bytes) if isinstance(total_ram_bytes, int) and total_ram_bytes > 0 else None
+    if ram is None:
+        detected, _ = _detect_total_ram_bytes_for_metal_caps()
+        ram = int(detected) if detected else None
+    if isinstance(memory_budget_bytes, int) and memory_budget_bytes > 0:
+        ram = int(memory_budget_bytes) if ram is None else min(ram, int(memory_budget_bytes))
+    try:
+        from mtplx.engine_session import model_weights_bytes as _scan_weights_bytes
+
+        weights_bytes = _scan_weights_bytes(model_ref) or 0
+    except Exception:
+        weights_bytes = 0
+    try:
+        import mtplx.ple_row_gather as _ple_mod
+    except Exception as exc:
+        return {
+            "pin_metadata": None,
+            "meta_bytes": 0,
+            "estimated_pinned_metadata_bytes": 0,
+            "reason": f"unavailable: {exc!r}",
+            "layout": None,
+            "prewarm_cap_bytes": None,
+            "decision": None,
+        }
+    resolver = getattr(_ple_mod, "resolve_ple_pin_policy", None)
+    if callable(resolver):
+        try:
+            call_kw: dict[str, Any] = {
+                "total_ram_bytes": int(ram or 0),
+                "model_weights_bytes": int(weights_bytes or 0),
+                "ngram_path": ngram_path,
+                "explicit_env": explicit_env,
+                "memory_limit_bytes": (
+                    int(memory_limit_bytes)
+                    if isinstance(memory_limit_bytes, int) and memory_limit_bytes > 0
+                    else None
+                ),
+            }
+            for opt_k in list(call_kw.keys()):
+                if not _callable_accepts_keyword(resolver, opt_k):
+                    call_kw.pop(opt_k, None)
+            decision = resolver(**call_kw)
+        except Exception as exc:
+            LOGGER.warning("PLE pin policy resolution failed cleanly: %r", exc)
+            decision = None
+        if decision is not None:
+            pin_meta = bool(getattr(decision, "pin_metadata", True))
+            meta_bytes = max(0, int(getattr(decision, "meta_bytes", 0) or 0))
+            reason = str(getattr(decision, "reason", "resolved") or "resolved")
+            layout = getattr(decision, "layout", None)
+            raw_prewarm_cap = getattr(decision, "prewarm_cap_bytes", None)
+            prewarm_cap: int | None = (
+                None if raw_prewarm_cap is None else max(0, int(raw_prewarm_cap))
+            )
+            interleaved_path = getattr(decision, "interleaved_path", None)
+            if meta_bytes > 0 or ngram_path is not None:
+                LOGGER.info(
+                    "PLE metadata policy: pin=%s layout=%s meta_bytes=%d prewarm_cap=%s reason=%s",
+                    pin_meta,
+                    layout or "planar",
+                    meta_bytes,
+                    "unbounded" if prewarm_cap is None else str(prewarm_cap),
+                    reason,
+                )
+            return {
+                "pin_metadata": pin_meta,
+                "meta_bytes": meta_bytes,
+                "estimated_pinned_metadata_bytes": meta_bytes if pin_meta else 0,
+                "reason": reason,
+                "layout": layout,
+                "interleaved_path": str(interleaved_path) if interleaved_path else None,
+                "prewarm_cap_bytes": prewarm_cap,
+                "decision": decision,
+            }
+    pin_fn = getattr(_ple_mod, "pin_metadata_enabled", None)
+    pin_meta = bool(pin_fn()) if callable(pin_fn) else True
+    return {
+        "pin_metadata": pin_meta,
+        "meta_bytes": 0,
+        "estimated_pinned_metadata_bytes": 0,
+        "reason": "legacy_default",
+        "layout": "planar",
+        "interleaved_path": None,
+        "prewarm_cap_bytes": None,
+        "decision": None,
+    }
+
+
+def _native_ssd_pinned_meta_bytes(native_ssd: Any) -> int:
+    """Read actual private pinned metadata bytes from one attached native SSD table."""
+    if native_ssd is None or getattr(native_ssd, "closed", False):
+        return 0
+    stats_fn = getattr(native_ssd, "stats", None)
+    if callable(stats_fn):
+        try:
+            st = stats_fn()
+            if isinstance(st, Mapping) and "pinned_meta_bytes" in st:
+                return max(0, int(st.get("pinned_meta_bytes") or 0))
+        except Exception:
+            pass
+    return max(0, int(getattr(native_ssd, "pinned_meta_bytes", 0) or 0))
+
+
+def _attached_ple_pinned_metadata_bytes(runtime: Any) -> int | None:
+    """Sum actual pinned metadata bytes once per distinct attached native SSD PLE table.
+
+    GPU-resident tables and multi-shard segmented tables do not attach a native
+    SSD table with pinned host metadata and contribute ``0``.
+    """
+    if runtime is None:
+        return None
+    model = getattr(runtime, "model", None)
+    if model is None:
+        direct_rt = getattr(runtime, "ple_pinned_metadata_bytes", None)
+        if isinstance(direct_rt, int) and not isinstance(direct_rt, bool) and direct_rt >= 0:
+            return int(direct_rt)
+        return None
+    layers = None
+    for owner in (
+        model,
+        getattr(model, "model", None),
+        getattr(getattr(model, "language_model", None), "model", None),
+        getattr(model, "language_model", None),
+    ):
+        cand = getattr(owner, "layers", None) if owner is not None else None
+        if cand is not None:
+            layers = cand
+            break
+    seen_native_ids: set[int] = set()
+    total_pinned = 0
+    if layers is not None:
+        try:
+            layer_iter = list(layers)
+        except TypeError:
+            layer_iter = []
+        for layer in layer_iter:
+            if layer is None:
+                continue
+            ple = getattr(layer, "ple", None)
+            if ple is None and isinstance(layer, Mapping):
+                ple = layer.get("ple")
+            if ple is None:
+                continue
+            ple_emb = getattr(ple, "ple_embedding", None)
+            if ple_emb is None:
+                continue
+            ngram_emb = getattr(ple_emb, "ngram_embedding", None)
+            sidecar = getattr(ngram_emb, "_sidecar", None) if ngram_emb is not None else None
+            if sidecar is None:
+                continue
+            native_ssd = getattr(sidecar, "_native_ssd", None)
+            if native_ssd is None:
+                continue
+            nid = id(native_ssd)
+            if nid in seen_native_ids:
+                continue
+            seen_native_ids.add(nid)
+            total_pinned += _native_ssd_pinned_meta_bytes(native_ssd)
+    if not seen_native_ids:
+        for top_attr in ("_sidecar", "ngram_sidecar"):
+            top_sidecar = getattr(model, top_attr, None)
+            native_ssd = getattr(top_sidecar, "_native_ssd", None) if top_sidecar is not None else None
+            if native_ssd is not None and id(native_ssd) not in seen_native_ids:
+                seen_native_ids.add(id(native_ssd))
+                total_pinned += _native_ssd_pinned_meta_bytes(native_ssd)
+        direct_native = getattr(model, "_native_ssd", None)
+        if direct_native is not None and id(direct_native) not in seen_native_ids:
+            seen_native_ids.add(id(direct_native))
+            total_pinned += _native_ssd_pinned_meta_bytes(direct_native)
+    return int(total_pinned)
+
+
+def _resolve_server_memory_plan_inputs(
+    state: Any,
+    *,
+    ram_bytes: int | None = None,
+    explicit_memory_limit_bytes: int | None = None,
+    headless_max: bool | None = None,
+    resident_floor_bytes: int | None = None,
+    wired_limit_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Resolve one canonical set of memory-plan inputs shared by startup and V3.
+
+    Keeps physical host RAM and tighter ``memory_budget_bytes`` distinct,
+    suppresses the physical host's wired limit when simulating a smaller Mac,
+    and preserves explicit ``--memory-limit`` / ``max`` identically everywhere.
+    """
+    from mtplx.memory_plan import GIB, detect_total_ram_bytes
+
+    caps = getattr(state, "metal_memory_caps", None)
+    caps_map = caps if isinstance(caps, Mapping) else {}
+    physical_ram = int(ram_bytes) if isinstance(ram_bytes, int) and ram_bytes > 0 else 0
+    if physical_ram <= 0:
+        plan = getattr(state, "memory_plan", None)
+        plan_ram = int(getattr(plan, "total_ram_bytes", 0) or 0)
+        if plan_ram > 0:
+            physical_ram = plan_ram
+    if physical_ram <= 0:
+        cap_ram = caps_map.get("total_ram_bytes")
+        if isinstance(cap_ram, int) and cap_ram > 0:
+            physical_ram = int(cap_ram)
+    if physical_ram <= 0:
+        detected = detect_total_ram_bytes()
+        physical_ram = int(detected) if detected and int(detected) > 0 else 16 * GIB
+
+    raw_budget = getattr(state, "memory_budget_bytes", None)
+    memory_budget = (
+        int(raw_budget)
+        if isinstance(raw_budget, int) and not isinstance(raw_budget, bool) and raw_budget > 0
+        else None
+    )
+    budget_tighter = bool(memory_budget is not None and memory_budget < physical_ram)
+
+    resolved_headless_max = (
+        bool(headless_max)
+        if headless_max is not None
+        else _is_headless_max_memory_limit(state)
+    )
+
+    resolved_explicit = (
+        int(explicit_memory_limit_bytes)
+        if (
+            isinstance(explicit_memory_limit_bytes, int)
+            and not isinstance(explicit_memory_limit_bytes, bool)
+            and explicit_memory_limit_bytes > 0
+        )
+        else None
+    )
+    if resolved_explicit is None and caps_map.get("memory_limit_source") == "env":
+        cap_lim = caps_map.get("memory_limit_bytes")
+        if isinstance(cap_lim, int) and cap_lim > 0:
+            resolved_explicit = int(cap_lim)
+    if resolved_explicit is None:
+        env_lim = _explicit_memory_limit_bytes()
+        if isinstance(env_lim, int) and env_lim > 0:
+            resolved_explicit = int(env_lim)
+
+    resolved_resident_floor = (
+        int(resident_floor_bytes)
+        if (
+            isinstance(resident_floor_bytes, int)
+            and not isinstance(resident_floor_bytes, bool)
+            and resident_floor_bytes > 0
+        )
+        else None
+    )
+    if resolved_resident_floor is None:
+        rf = caps_map.get("minimum_resident_bytes")
+        if isinstance(rf, int) and rf > 0:
+            resolved_resident_floor = int(rf)
+
+    if budget_tighter:
+        # Simulating a smaller Mac via --memory-budget: never forward the real
+        # physical host's iogpu.wired_limit_mb into the smaller machine's envelope.
+        resolved_wired_limit = None
+    else:
+        resolved_wired_limit = (
+            int(wired_limit_bytes)
+            if (
+                isinstance(wired_limit_bytes, int)
+                and not isinstance(wired_limit_bytes, bool)
+                and wired_limit_bytes > 0
+            )
+            else None
+        )
+        if resolved_wired_limit is None:
+            wl = caps_map.get("system_wired_limit_bytes") or caps_map.get("wired_limit_bytes")
+            if isinstance(wl, int) and wl > 0:
+                resolved_wired_limit = int(wl)
+
+    return {
+        "total_ram_bytes": int(physical_ram),
+        "memory_budget_bytes": memory_budget,
+        "budget_tighter": budget_tighter,
+        "explicit_limit_bytes": resolved_explicit,
+        "headless_max": resolved_headless_max,
+        "resident_floor_bytes": resolved_resident_floor,
+        "wired_limit_bytes": resolved_wired_limit,
+    }
 
 
 def _publish_ngram_prewarm_reservation(args: Any) -> dict[str, Any]:
@@ -4690,6 +5039,11 @@ def _apply_metal_memory_caps(
     else:
         total_ram = int(total_ram_bytes)
         total_ram_source = "explicit"
+    raw_mem_env_before = os.environ.get("MTPLX_MEMORY_LIMIT_BYTES")
+    headless_max_requested = (
+        raw_mem_env_before is not None
+        and str(raw_mem_env_before).strip().lower() in _MEMORY_LIMIT_MAX_VALUES
+    ) or _is_headless_max_memory_limit()
     mem_raw = _resolve_memory_limit_env(total_ram)
     wired_raw = os.environ.get("MTPLX_WIRED_LIMIT_BYTES")
     if total_ram is None or total_ram <= 0:
@@ -4789,6 +5143,8 @@ def _apply_metal_memory_caps(
         # "resident_floor": the family's wired floor lifted the limit to
         # the machine envelope; the plan derives the same number itself.
         applied["memory_limit_source"] = mem_source
+        if headless_max_requested and mem_source == "env":
+            applied["memory_limit_headless_max"] = True
     except Exception as exc:
         applied["memory_limit_error"] = str(exc)
     try:
@@ -5545,6 +5901,22 @@ class ServerState:
         # --no-ngram-prewarm also wins over a model contract's override, and
         # BEFORE the load below, which is what performs the read.
         self.ngram_prewarm_source = _apply_ngram_prewarm_choice(args)
+        self.ple_pin_policy = _resolve_and_apply_ple_pin_policy(
+            args,
+            total_ram_bytes=(
+                self.metal_memory_caps.get("total_ram_bytes")
+                if isinstance(self.metal_memory_caps, Mapping)
+                else None
+            ),
+            memory_budget_bytes=self.memory_budget_bytes,
+            memory_limit_bytes=(
+                self.metal_memory_caps.get("memory_limit_bytes")
+                if isinstance(self.metal_memory_caps, Mapping)
+                else None
+            ),
+        )
+        self.ple_pin_decision = self.ple_pin_policy.get("decision")
+        self.ple_pinned_metadata_bytes = 0
         self.ngram_prewarm_reservation = _publish_ngram_prewarm_reservation(args)
         _startup_line("[4/6] Runtime checks complete")
         started = time.perf_counter()
@@ -5554,6 +5926,11 @@ class ServerState:
         )
         _startup_line("      Model load in progress (this may take a minute).")
         load_heartbeat = _startup_heartbeat("Model still loading")
+        _load_extra_kw: dict[str, Any] = {}
+        if self.ple_pin_decision is not None and _callable_accepts_keyword(
+            load, "ple_pin_decision"
+        ):
+            _load_extra_kw["ple_pin_decision"] = self.ple_pin_decision
         try:
             self.runtime = self.model_scheduler.submit_foreground(
                 load,
@@ -5573,6 +5950,7 @@ class ServerState:
                     startup_backend,
                 ),
                 batch_key="startup.load",
+                **_load_extra_kw,
             ).result()
         except BaseException as exc:
             elapsed_s = time.perf_counter() - started
@@ -5584,6 +5962,14 @@ class ServerState:
         finally:
             load_heartbeat.set()
         self.load_time_s = time.perf_counter() - started
+        _attached_ple_pinned = _attached_ple_pinned_metadata_bytes(self.runtime)
+        self.ple_pinned_metadata_bytes = (
+            int(_attached_ple_pinned) if _attached_ple_pinned is not None else 0
+        )
+        if isinstance(self.ple_pin_policy, dict):
+            self.ple_pin_policy["attached_pinned_metadata_bytes"] = (
+                self.ple_pinned_metadata_bytes
+            )
         _startup_line(f"[5/6] Model loaded in {self.load_time_s:.1f}s")
         # The fixed-M4 lane's per-request memory gate measures against the
         # same allocator ceiling the prefill admission shed uses
@@ -6111,14 +6497,21 @@ class ServerState:
                     _plan_transient_per_token = 0
             except Exception:
                 pass
+        _plan_resolved_limits = _resolve_server_memory_plan_inputs(
+            self,
+            ram_bytes=_plan_detect_total_ram(),
+            explicit_memory_limit_bytes=(
+                _plan_metal_limit if _plan_metal_explicit else None
+            ),
+        )
         _plan_inputs: dict[str, Any] = {
-            "total_ram_bytes": _plan_detect_total_ram(),
+            "total_ram_bytes": _plan_resolved_limits["total_ram_bytes"],
             "model_weights_bytes": _plan_weights_bytes,
             "ngram_table_streamed_bytes": _plan_table_streamed_bytes,
             "kv_bytes_per_token": _plan_kv_bytes_per_token,
             "kv_quantization": _effective_paged_kv_quantization(),
             "model_max_context": int(self.model_context_window_max),
-            "memory_budget_bytes": self.memory_budget_bytes,
+            "memory_budget_bytes": _plan_resolved_limits["memory_budget_bytes"],
             "usable_bytes_override": _plan_metal_limit,
             "usable_bytes_explicit": _plan_metal_explicit,
             # Family terms the KV number misses (QSA streams + MTP-head KV,
@@ -6137,17 +6530,27 @@ class ServerState:
             # The family's wired floor (Flash-Next, Laguna): above the 75%
             # rule it defines the envelope, so the plan, the Metal limit and
             # the fixed-M4 memory gate read one number.
-            "resident_floor_bytes": (
-                _caps.get("minimum_resident_bytes")
-                if isinstance(_caps, dict)
-                else None
-            ),
+            "resident_floor_bytes": _plan_resolved_limits["resident_floor_bytes"],
             # A pack heavier than the one the tight-machine margin was
             # measured on is admitted tight only with its own measured peaks.
             "tight_machine_measured": _plan_measured_on_tight_machine(
                 getattr(_plan_contract, "raw", None), _plan_weights_bytes
             ),
         }
+        if _callable_accepts_keyword(_plan_memory, "headless_max"):
+            _plan_inputs["headless_max"] = bool(_plan_resolved_limits["headless_max"])
+        if (
+            _plan_resolved_limits["explicit_limit_bytes"] is not None
+            and _callable_accepts_keyword(_plan_memory, "explicit_limit_bytes")
+        ):
+            _plan_inputs["explicit_limit_bytes"] = int(
+                _plan_resolved_limits["explicit_limit_bytes"]
+            )
+        if _callable_accepts_keyword(_plan_memory, "wired_limit_bytes"):
+            _plan_inputs["wired_limit_bytes"] = _plan_resolved_limits["wired_limit_bytes"]
+        _plan_ple_pinned_bytes = _ple_pinned_metadata_bytes(self)
+        if _callable_accepts_keyword(_plan_memory, "ple_pinned_metadata_bytes"):
+            _plan_inputs["ple_pinned_metadata_bytes"] = int(_plan_ple_pinned_bytes)
         _plan_bd_active = bool(
             getattr(self, "block_drafter_active", False)
             or getattr(self.runtime, "dflash2", None) is not None
@@ -6352,13 +6755,22 @@ class ServerState:
         # planner-priced per RAM tier with MtplxPrefixWaiter + CowPrefixStore.
         self.v3_scheduler = _init_v3_scheduler_adapter(
             self,
-            ram_bytes=_plan_inputs.get("total_ram_bytes"),
+            ram_bytes=_plan_resolved_limits["total_ram_bytes"],
             model_config=_plan_model_config,
             model_weights_bytes=_plan_weights_bytes,
             context_len=self.context_window,
+            explicit_memory_limit_bytes=_plan_resolved_limits["explicit_limit_bytes"],
+            headless_max=_plan_resolved_limits["headless_max"],
+            resident_floor_bytes=_plan_resolved_limits["resident_floor_bytes"],
+            wired_limit_bytes=_plan_resolved_limits["wired_limit_bytes"],
+            ple_pinned_metadata_bytes=_ple_pinned_metadata_bytes(self),
         )
         self.v3_prefix_waiter = getattr(self.v3_scheduler, "prefix_waiter", None)
         self.v3_cow_prefix_store = getattr(self.v3_scheduler, "cow_store", None)
+        if self.v3_scheduler is not None:
+            align_entries = getattr(self.sessions, "align_default_max_entries", None)
+            if callable(align_entries):
+                align_entries(max_lanes=getattr(self.v3_scheduler, "max_lanes", None))
         if self.v3_scheduler is not None:
             _startup_line(
                 "[5/6] V3 scheduler: "
@@ -6710,6 +7122,7 @@ def _owner_preemption_guard(
     *,
     live_decode_sink: Any = None,
     route_tape_sink: Any = None,
+    solo_session_id: str | None = None,
 ):
     """Suspend/resume non-reentrant owner state across inter-chunk prefill preemption."""
     scheduler = getattr(state, "model_scheduler", None)
@@ -6723,12 +7136,33 @@ def _owner_preemption_guard(
     def _suspend():
         set_live_decode_sink(None)
         set_route_tape_sink(None)
+        _SERIAL_V3_YIELD_TLS.suspended_solo_depth = (
+            int(getattr(_SERIAL_V3_YIELD_TLS, "suspended_solo_depth", 0) or 0) + 1
+        )
+        pushed_sid = False
+        if solo_session_id:
+            stack = getattr(_SERIAL_V3_YIELD_TLS, "suspended_solo_session_ids", None)
+            if not isinstance(stack, list):
+                stack = []
+                _SERIAL_V3_YIELD_TLS.suspended_solo_session_ids = stack
+            stack.append(str(solo_session_id))
+            pushed_sid = True
         state.lock.release()
 
         def _resume() -> None:
-            state.lock.acquire()
-            set_live_decode_sink(live_decode_sink)
-            set_route_tape_sink(route_tape_sink)
+            try:
+                state.lock.acquire()
+                set_live_decode_sink(live_decode_sink)
+                set_route_tape_sink(route_tape_sink)
+            finally:
+                _SERIAL_V3_YIELD_TLS.suspended_solo_depth = max(
+                    0,
+                    int(getattr(_SERIAL_V3_YIELD_TLS, "suspended_solo_depth", 1) or 1) - 1,
+                )
+                if pushed_sid:
+                    stack = getattr(_SERIAL_V3_YIELD_TLS, "suspended_solo_session_ids", None)
+                    if isinstance(stack, list) and stack:
+                        stack.pop()
 
         return _resume
 
@@ -28021,6 +28455,30 @@ def _host_memory_allowance_bytes(state: Any = None) -> int:
     return int(allowance)
 
 
+def _ple_pinned_metadata_bytes(state: Any = None) -> int:
+    """Authoritative private host bytes pinned for attached native PLE SSD metadata.
+
+    A confirmed ``0`` on ``state.ple_pinned_metadata_bytes`` or from attached
+    runtime tables (e.g. GPU-resident or multi-shard segmented PLE) is
+    authoritative and is NEVER replaced with pre-load ``ple_pin_decision`` estimates.
+    """
+    if state is None:
+        return 0
+    direct = getattr(state, "ple_pinned_metadata_bytes", None)
+    if isinstance(direct, int) and not isinstance(direct, bool) and direct >= 0:
+        return int(direct)
+    runtime = getattr(state, "runtime", None)
+    if runtime is not None:
+        attached = _attached_ple_pinned_metadata_bytes(runtime)
+        if attached is not None:
+            return int(attached)
+    plan = getattr(state, "memory_plan", None)
+    plan_meta = getattr(plan, "ple_pinned_metadata_bytes", None)
+    if isinstance(plan_meta, int) and not isinstance(plan_meta, bool) and plan_meta >= 0:
+        return int(plan_meta)
+    return 0
+
+
 def _footprint_floor(
     state: Any, *, limit: int, allocator_bytes: int
 ) -> tuple[int, dict[str, Any]]:
@@ -28029,8 +28487,11 @@ def _footprint_floor(
     Returns the number every guard compares with the allocator limit, and
     the fields that explain it. ``host_overhang_bytes`` is what the kernel
     holds for this process beyond active + cache; only the part above the
-    seat's allowance is charged. A failed probe (no libproc, not Darwin)
-    returns ``allocator_bytes`` unchanged, as does any healthy process.
+    seat's allowance is charged. When private PLE metadata is pinned outside
+    MLX, reconcile it explicitly once so it is neither double-charged nor
+    silently forgiven inside the general host allowance. A failed probe (no
+    libproc, not Darwin) returns ``allocator_bytes`` unchanged, as does any
+    healthy process.
     """
 
     footprint = phys_footprint_bytes()
@@ -28039,7 +28500,20 @@ def _footprint_floor(
         return int(allocator_bytes), fields
     overhang = max(0, int(footprint) - int(allocator_bytes))
     allowance = _host_memory_allowance_bytes(state)
-    charged = max(0, overhang - allowance)
+    env_override = (os.environ.get("MTPLX_HOST_MEMORY_ALLOWANCE_BYTES") or "").strip()
+    ple_pinned = 0 if env_override else _ple_pinned_metadata_bytes(state)
+    if ple_pinned > 0:
+        private_ple = min(overhang, ple_pinned)
+        residual_allowance = min(
+            allowance,
+            max(_HOST_MEMORY_ALLOWANCE_MIN_BYTES, allowance - private_ple),
+        )
+        other_overhang = max(0, overhang - private_ple)
+        charged = int(private_ple) + max(0, int(other_overhang) - int(residual_allowance))
+        fields["ple_pinned_metadata_bytes"] = int(private_ple)
+        fields["host_residual_allowance_bytes"] = int(residual_allowance)
+    else:
+        charged = max(0, overhang - allowance)
     fields["host_overhang_bytes"] = int(overhang)
     fields["host_allowance_bytes"] = int(allowance)
     fields["host_overhang_charged_bytes"] = int(charged)
@@ -30282,7 +30756,9 @@ def _run_prefill_admission(
             and _ring_store.get((len(probe_ids), hash(probe_ids))) is not None
         )
 
-    def maybe_proactive_bank_trim() -> dict[str, Any] | None:
+    def maybe_proactive_bank_trim(
+        model: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         nonlocal now
         proactive_frac = _proactive_bank_trim_fraction()
         if proactive_frac <= 0.0:
@@ -30294,7 +30770,23 @@ def _run_prefill_admission(
         excess = int(footprint_before) - target_footprint
         if excess <= 0:
             return None
-        if session_bank is None or int(getattr(session_bank, "total_nbytes", 0) or 0) <= 0:
+        bank_total = int(getattr(session_bank, "total_nbytes", 0) or 0) if session_bank is not None else 0
+        if session_bank is None or bank_total <= 0:
+            return None
+        # Gate optional proactive trimming strictly on a real reclaim deficit
+        # (either admission shed deficit or bank over its dynamic ceiling).
+        # Never evict warm peers at 85% footprint when no deficit exists.
+        model_deficit = shed_deficit(now, model) if model is not None else 0
+        eff_max_fn = getattr(session_bank, "effective_max_bytes", None)
+        bank_eff_max = 0
+        if callable(eff_max_fn):
+            try:
+                bank_eff_max = int(eff_max_fn() or 0)
+            except Exception:  # noqa: BLE001
+                bank_eff_max = 0
+        bank_deficit = max(0, bank_total - bank_eff_max) if bank_eff_max > 0 else 0
+        reclaim_deficit = max(int(model_deficit), int(bank_deficit))
+        if reclaim_deficit <= 0:
             return None
         sessions_mgr = getattr(state, "sessions", None)
         release_idle = getattr(sessions_mgr, "release_idle_sessions", None)
@@ -30308,7 +30800,8 @@ def _run_prefill_admission(
             try:
                 for active_sid in active_ids_fn():
                     sid_str = str(active_sid)
-                    if sid_str and not sid_str.startswith("anon-"):
+                    # Preserve ALL recently active peers (named and anonymous).
+                    if sid_str:
                         keep_ids.add(sid_str)
             except Exception:  # noqa: BLE001
                 pass
@@ -30321,20 +30814,21 @@ def _run_prefill_admission(
             rem_fn = getattr(cold_tier, "remaining_hourly_write_budget_bytes", None)
             if callable(rem_fn):
                 bank_entries = getattr(session_bank, "_entries", None)
-                max_named_bytes = 0
+                max_entry_bytes = 0
                 if isinstance(bank_entries, Mapping):
                     for entry in list(bank_entries.values()):
-                        esid = getattr(entry, "session_id", None)
-                        if esid and not str(esid).startswith("anon-"):
-                            eb = int(
-                                getattr(entry, "held_nbytes", 0)
-                                or getattr(entry, "nbytes", 0)
-                                or 0
-                            )
-                            if eb > max_named_bytes:
-                                max_named_bytes = eb
+                        eb = int(
+                            getattr(entry, "held_nbytes", 0)
+                            or getattr(entry, "nbytes", 0)
+                            or 0
+                        )
+                        if eb > max_entry_bytes:
+                            max_entry_bytes = eb
                 try:
-                    cold_budget_ok = int(rem_fn()) >= max(int(excess), max_named_bytes)
+                    cold_budget_ok = int(rem_fn()) >= max(
+                        min(int(excess), int(reclaim_deficit)),
+                        max_entry_bytes,
+                    )
                 except Exception:  # noqa: BLE001
                     cold_budget_ok = False
         write_out = (
@@ -30344,12 +30838,11 @@ def _run_prefill_admission(
                 state, reading=now["system"], urgent=False
             )
         )
-        # Proactive trim at 85% must never evict a recently active named
-        # session (emergency admission shed handles genuine OOM), and when
-        # write-out is off or the incoming prompt is tiny (< 512 tokens),
-        # restrict proactive trim strictly to anonymous (`anon-*`) sessions so
-        # a 3-token side call can never drop a named parent chat without SSD.
-        anon_only = (not write_out) or len(prompt_ids) < 512
+        # Never drop undurable peers (write_out_before_release=False) on the
+        # optional proactive pass; emergency admission shedding handles real OOM.
+        if not write_out:
+            return None
+        anon_only = len(prompt_ids) < 512
         if anon_only:
             bank_entries = getattr(session_bank, "_entries", None)
             if isinstance(bank_entries, Mapping):
@@ -30365,15 +30858,23 @@ def _run_prefill_admission(
                     sid_str = str(mgr_sid)
                     if sid_str and not sid_str.startswith("anon-"):
                         keep_ids.add(sid_str)
+        supports_durable_only = _callable_accepts_keyword(release_idle, "durable_only")
+        if not supports_durable_only and int(model_deficit) <= 0:
+            return None
+        trim_target_bytes = min(int(excess), int(reclaim_deficit))
+        release_kw: dict[str, Any] = {
+            "keep_session_ids": keep_ids,
+            "protect_tokens": probe_ids,
+            "restore_identity": identity,
+            "reason": "prefill_proactive_bank_trim",
+            "write_out_before_release": True,
+        }
+        if supports_durable_only:
+            # Optional proactive trim must NEVER drop unpublished entries with
+            # zero writes; emergency admission shedding handles real OOM.
+            release_kw["durable_only"] = True
         try:
-            trimmed = release_idle(
-                excess,
-                keep_session_ids=keep_ids,
-                protect_tokens=probe_ids,
-                restore_identity=identity,
-                reason="prefill_proactive_bank_trim",
-                write_out_before_release=write_out,
-            )
+            trimmed = release_idle(trim_target_bytes, **release_kw)
         except Exception as exc:  # noqa: BLE001
             _note_guard_health(state, where="prefill_proactive_bank_trim", error=exc)
             return None
@@ -30389,9 +30890,11 @@ def _run_prefill_admission(
             "reason": "prefill_proactive_bank_trim",
             "proactive_trim_fraction": float(proactive_frac),
             "proactive_trim_target_bytes": int(target_footprint),
+            "reclaim_deficit_bytes": int(reclaim_deficit),
             "phys_footprint_bytes_before": int(footprint_before),
             "phys_footprint_bytes_after": now["fields"].get("phys_footprint_bytes"),
-            "write_out_before_release": bool(write_out),
+            "write_out_before_release": True,
+            "durable_only": bool(supports_durable_only),
             "anon_only": bool(anon_only),
             "release": trimmed,
         }
@@ -30425,7 +30928,7 @@ def _run_prefill_admission(
             now = measure()
     if shed_deficit(now, cheap) <= 0:
         settle(cheap)
-        proactive_trim = maybe_proactive_bank_trim()
+        proactive_trim = maybe_proactive_bank_trim(cheap)
         if early_temps_reclaimed > 0 or proactive_trim is not None:
             steps0 = ["engine_idle_temporaries"] if early_temps_reclaimed > 0 else []
             if proactive_trim is not None:
@@ -30775,7 +31278,7 @@ def _run_prefill_admission(
             idle_moved = None
     if chosen is not _ADMISSION_NO_FIT and chosen == widths[0]:
         settle(models[chosen])
-        proactive_trim = maybe_proactive_bank_trim()
+        proactive_trim = maybe_proactive_bank_trim(models[chosen])
         if (
             early_temps_reclaimed > 0
             or early_pool_clear is not None
@@ -35029,12 +35532,66 @@ _V3_FINAL_COMMIT_PRIORITY = 2
 
 
 def _stream_final_commit_priority(stats: Mapping[str, Any], *, state: Any = None) -> int:
-    # A solo turn can end just as a different group takes the Inkling owner.
+    # A solo turn can end just as a different group takes the Inkling or V3 owner;
+    # ready-to-bank stream final commits always preempt new foreground generations
+    # via the existing priority final queue.
     if getattr(getattr(state, "runtime", None), "backend_id", None) == "inkling2_loop":
         return _V3_FINAL_COMMIT_PRIORITY
     if stats.get("scheduler_lane") in ("v3_continuous_batch", "inkling_mtp_batch"):
         return _V3_FINAL_COMMIT_PRIORITY
+    if (
+        getattr(state, "v3_scheduler", None) is not None
+        or getattr(state, "model_scheduler", None) is not None
+    ):
+        return _V3_FINAL_COMMIT_PRIORITY
     return 0
+
+
+def _credit_v3_external_decode_repayment(
+    adapter: Any,
+    scheduler: Any,
+    elapsed_s: float,
+) -> tuple[bool, str | None]:
+    """Credit settled solo decode elapsed time ONCE into N4's debt repayment hook.
+
+    Returns ``(credited, pump_kwarg_name)`` where ``pump_kwarg_name`` is set only
+    when no direct repayment method exists and ``adapter.pump_step`` accepts a
+    settled decode elapsed kwarg. Falls back to decaying ``scheduler._decode_due_s``
+    on pre-N4 schedulers without a dedicated repayment method.
+    """
+    dt = max(0.0, float(elapsed_s or 0.0))
+    if dt <= 0.0:
+        return False, None
+    for target in (scheduler, adapter):
+        if target is None:
+            continue
+        for attr in (
+            "credit_external_decode",
+            "note_external_decode",
+            "record_external_decode",
+            "repay_external_decode",
+            "credit_solo_decode",
+            "note_solo_decode",
+            "record_solo_decode",
+            "repay_decode_debt",
+        ):
+            hook = getattr(target, attr, None)
+            if callable(hook):
+                hook(dt)
+                return True, None
+    pump_step = getattr(adapter, "pump_step", None)
+    if callable(pump_step):
+        for kw_name in ("external_decode_elapsed_s", "decode_elapsed_s"):
+            if _callable_accepts_keyword(pump_step, kw_name):
+                return False, kw_name
+    due = getattr(scheduler, "_decode_due_s", None)
+    if isinstance(due, (int, float)) and due > 0.0:
+        try:
+            scheduler._decode_due_s = max(0.0, float(due) - dt)
+            return True, None
+        except Exception:
+            pass
+    return False, None
 
 
 def _v3_adapter_is_stepwise(state: Any, adapter: Any) -> bool:
@@ -35055,6 +35612,46 @@ def _v3_adapter_is_stepwise(state: Any, adapter: Any) -> bool:
     )
 
 
+def _record_v3_external_prefill_feedback(
+    state: Any,
+    elapsed_s: float,
+    *,
+    tokens: int = 0,
+    compute_elapsed_s: float | None = None,
+    non_compute_elapsed_s: float = 0.0,
+    is_compile_or_io_outlier: bool = False,
+) -> bool:
+    """Forward one settled solo prefill chunk to N4's ``record_external_prefill``."""
+    try:
+        dt = float(elapsed_s)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(dt) or dt <= 0.0:
+        return False
+    adapter = getattr(state, "v3_scheduler", None)
+    if adapter is None:
+        return False
+    scheduler = getattr(adapter, "scheduler", None)
+    record_fn = getattr(adapter, "record_external_prefill", None)
+    if not callable(record_fn):
+        record_fn = getattr(scheduler, "record_external_prefill", None)
+    if not callable(record_fn):
+        return False
+    kw: dict[str, Any] = {"tokens": max(0, int(tokens))}
+    if compute_elapsed_s is not None:
+        kw["compute_elapsed_s"] = max(0.0, float(compute_elapsed_s))
+    if non_compute_elapsed_s:
+        kw["non_compute_elapsed_s"] = max(0.0, float(non_compute_elapsed_s))
+    if is_compile_or_io_outlier:
+        kw["is_compile_or_io_outlier"] = True
+    filtered = {k: v for k, v in kw.items() if _callable_accepts_keyword(record_fn, k)}
+    try:
+        record_fn(dt, **filtered)
+        return True
+    except Exception:
+        return False
+
+
 def _maybe_yield_serial_to_v3_step(
     state: Any,
     *,
@@ -35063,6 +35660,8 @@ def _maybe_yield_serial_to_v3_step(
     max_steps: int | None = None,
     prefill_elapsed_s: float = 0.0,
     prefill_remaining: int = 0,
+    decode_elapsed_s: float = 0.0,
+    solo_session_id: str | None = None,
 ) -> int:
     """Cooperatively advance pending V3 batch requests on the owner thread between serial rounds.
 
@@ -35110,6 +35709,11 @@ def _maybe_yield_serial_to_v3_step(
         return 0
     deadline = None
     read_after_round = None
+    settled_decode_s = (
+        max(0.0, float(decode_elapsed_s or 0.0))
+        if float(prefill_elapsed_s or 0.0) <= 0.0
+        else 0.0
+    )
     if prefill_elapsed_s > 0 and max_steps is None and "MTPLX_SERIAL_V3_YIELD_STEPS" not in os.environ:
         price = getattr(scheduler, "decode_steps_for_prefill", None)
         if price is not None:
@@ -35152,16 +35756,25 @@ def _maybe_yield_serial_to_v3_step(
     ran = 0
     from mtplx.batching.v3_scheduler import current_round_context
 
-    # pump_step runs in a fresh Context. Preserve only the memory reservation.
+    # pump_step runs in a fresh Context. Preserve only the memory reservation
+    # and the suspended solo owner's session identity.
     rows = getattr(current_round_context(), "solo_reserved_rows", 0)
     _SERIAL_V3_YIELD_TLS.solo_rows = rows() if callable(rows) else rows
     _SERIAL_V3_YIELD_TLS.solo_unread = prefill_remaining
+    _SERIAL_V3_YIELD_TLS.solo_decoding = bool(settled_decode_s > 0.0)
+    _SERIAL_V3_YIELD_TLS.solo_session_id = str(solo_session_id) if solo_session_id else None
     _SERIAL_V3_YIELD_TLS.in_yield = True
     try:
         if set_live_sink is not None:
             set_live_sink(None)
         if set_tape_sink is not None:
             set_tape_sink(None)
+        _decode_credited, _decode_pump_kw = (
+            _credit_v3_external_decode_repayment(adapter, scheduler, settled_decode_s)
+            if settled_decode_s > 0.0
+            else (False, None)
+        )
+        _decode_kw_remaining = settled_decode_s if _decode_pump_kw else 0.0
         for _ in range(budget):
             if not has_pending():
                 break
@@ -35169,6 +35782,10 @@ def _maybe_yield_serial_to_v3_step(
                 break
             # Run inside a fresh Context so every model/attention ContextVar
             # belonging to the suspended serial turn stays completely isolated.
+            step_kw: dict[str, Any] = {}
+            if _decode_pump_kw is not None and _decode_kw_remaining > 0.0:
+                step_kw[_decode_pump_kw] = _decode_kw_remaining
+                _decode_kw_remaining = 0.0
             if deadline is not None:
                 # Never stack two reads or follow an over-budget compile.
                 if ran and time.monotonic() >= deadline:
@@ -35177,11 +35794,11 @@ def _maybe_yield_serial_to_v3_step(
                     ran == 1 and read_after_round is not None
                     and scheduler.stats.decode_rounds > read_after_round
                 )
-                progressed = contextvars.Context().run(
-                    pump_step, after_prefill=not share, decode_only=bool(ran) and not share
-                )
+                step_kw["after_prefill"] = not share
+                step_kw["decode_only"] = bool(ran) and not share
+                progressed = contextvars.Context().run(pump_step, **step_kw)
             else:
-                progressed = contextvars.Context().run(pump_step)
+                progressed = contextvars.Context().run(pump_step, **step_kw)
             if not progressed:
                 break
             ran += 1
@@ -35205,6 +35822,8 @@ def _maybe_yield_serial_to_v3_step(
         _SERIAL_V3_YIELD_TLS.in_yield = False
         _SERIAL_V3_YIELD_TLS.solo_rows = 0
         _SERIAL_V3_YIELD_TLS.solo_unread = 0
+        _SERIAL_V3_YIELD_TLS.solo_decoding = False
+        _SERIAL_V3_YIELD_TLS.solo_session_id = None
     return ran
 
 
@@ -35838,6 +36457,9 @@ class _Qwen4BatchedExecutionDriver:
         self._lock = threading.RLock()
         self._live_slots: dict[int, Any] = {}
         self._pending_retries: dict[int, _Qwen4BatchedExecutionDriver._RetryCost] = {}
+        self._queued_final_checkpoints: dict[int, _Qwen4BatchedExecutionDriver._RetryCost] = {}
+        self._queued_final_seq: int = 0
+        self._active_donor_holds: dict[int, set[tuple[int, ...]]] = {}
         self._slot_single_caches: dict[int, list[Any]] = {}
         self._slot_single_mtp_caches: dict[int, list[Any]] = {}
         self._slot_mtp_position_bases: dict[int, int] = {}
@@ -35859,6 +36481,328 @@ class _Qwen4BatchedExecutionDriver:
         with self._lock:
             return max(len(self._live_slots), len(self._active_slot_ids))
 
+    @staticmethod
+    def _v3_slot_session_id(slot: Any) -> str | None:
+        if slot is None:
+            return None
+        meta = getattr(slot, "metadata", None) or {}
+        sid = meta.get("session_id")
+        if not sid:
+            gen_kw = meta.get("generation_kwargs") or {}
+            sid = gen_kw.get("session_id")
+        return str(sid) if sid else None
+
+    @staticmethod
+    def _v3_boundary_inside_image(keys: Sequence[int], pos: int) -> bool:
+        if pos <= 0 or pos >= len(keys):
+            return False
+        try:
+            from mtplx.vision.splice import inside_image
+
+            return bool(inside_image(keys, int(pos)))
+        except Exception:
+            return False
+
+    def _v3_slot_prompt_bank_keys(
+        self, slot: Any, *, slot_state: Any = None
+    ) -> list[int]:
+        if slot is None:
+            return []
+        if slot_state is not None:
+            vision = slot_state.extra.get("vision")
+            if vision is not None and getattr(vision, "keys", None):
+                return [int(t) for t in vision.keys]
+        raw = [int(t) for t in (getattr(slot, "prompt_ids", ()) or ())]
+        if not raw:
+            return []
+        meta = getattr(slot, "metadata", None) or {}
+        gen_kw = meta.get("generation_kwargs") or {}
+        splice = gen_kw.get("vision_splice")
+        if splice is not None:
+            try:
+                from mtplx.vision.splice import vision_bank_key_ids
+
+                keyed = vision_bank_key_ids(raw, splice)
+                if keyed is not None and len(keyed) == len(raw):
+                    return [int(t) for t in keyed]
+            except Exception:
+                pass
+        return raw
+
+    @staticmethod
+    def _v3_near_prefix_restore_allowed() -> bool:
+        """Single eligibility decision for V3 near/block/retry prefix restores."""
+        from mtplx.generation import _near_prefix_restore_enabled
+
+        return bool(_near_prefix_restore_enabled() and block_prefix_restore_enabled())
+
+    def _resolve_slot_validated_donor_keys(
+        self, bank: Any, slot: Any, *, slot_state: Any = None
+    ) -> set[tuple[int, ...]]:
+        """Resolve all validated RAM donor keys (pixel-keyed, exact/near, and exact retries) for ``slot``."""
+        if bank is None or slot is None:
+            return set()
+        keys = self._v3_slot_prompt_bank_keys(slot, slot_state=slot_state)
+        if not keys:
+            return set()
+        donor_keys: set[tuple[int, ...]] = set()
+        rt = getattr(self.state, "runtime", None)
+        identity = self._session_bank_identity(slot)
+        sid_str = identity.get("session_id")
+        near_allowed = self._v3_near_prefix_restore_allowed()
+        plan_fn = getattr(bank, "restore_plan", None)
+        if callable(plan_fn):
+            plan_kw: dict[str, Any] = {
+                "near_prefix": near_allowed,
+                "require_mtp_history": False,
+                **identity,
+            }
+            if rt is not None:
+                plan_kw["model_path"] = str(getattr(rt, "model_path", "") or "")
+                plan_kw["mtp_enabled"] = bool(getattr(rt, "mtp_enabled", True))
+                plan_kw["runtime"] = rt
+            filtered_kw = {
+                k: v for k, v in plan_kw.items() if _callable_accepts_keyword(plan_fn, k)
+            }
+            try:
+                plan = plan_fn(keys, **filtered_kw) or {}
+            except Exception:
+                plan = {}
+            for k in plan.get("keys") or ():
+                donor_keys.add(tuple(int(t) for t in k))
+            source = plan.get("source")
+            if source is not None and getattr(source, "token_ids", None):
+                donor_keys.add(tuple(int(t) for t in source.token_ids))
+        else:
+            src_keys_fn = getattr(bank, "restore_source_keys", None)
+            if callable(src_keys_fn):
+                try:
+                    for k in src_keys_fn(keys) or ():
+                        donor_keys.add(tuple(int(t) for t in k))
+                except Exception:
+                    pass
+        # Exact prompt-retry donor (committed session history carrying a prompt checkpoint).
+        sessions_mgr = getattr(self.state, "sessions", None)
+        peek_fn = getattr(sessions_mgr, "peek", None)
+        if near_allowed and sid_str and callable(peek_fn):
+            try:
+                session = peek_fn(sid_str)
+            except Exception:
+                session = None
+            n = len(keys)
+            if session is not None and (
+                n in (getattr(session, "turn_generated_ends", ()) or ())
+                or n in (getattr(session, "turn_prompt_lens", ()) or ())
+            ):
+                accepted = getattr(session, "committed_token_ids", ()) or ()
+                if len(accepted) > n and tuple(int(t) for t in accepted[:n]) == tuple(keys):
+                    accepted_tuple = tuple(int(t) for t in accepted)
+                    if callable(plan_fn):
+                        retry_kw: dict[str, Any] = {
+                            "near_prefix": False,
+                            "require_mtp_history": False,
+                            **identity,
+                        }
+                        if rt is not None:
+                            retry_kw["model_path"] = str(getattr(rt, "model_path", "") or "")
+                            retry_kw["mtp_enabled"] = bool(getattr(rt, "mtp_enabled", True))
+                            retry_kw["runtime"] = rt
+                        filtered_retry = {
+                            k: v
+                            for k, v in retry_kw.items()
+                            if _callable_accepts_keyword(plan_fn, k)
+                        }
+                        try:
+                            retry_src = (plan_fn(accepted_tuple, **filtered_retry) or {}).get("source")
+                        except Exception:
+                            retry_src = None
+                        if retry_src is not None and tuple(getattr(retry_src, "token_ids", ()) or ()) == accepted_tuple:
+                            donor_keys.add(accepted_tuple)
+                    else:
+                        donor_keys.add(accepted_tuple)
+        # AR exact boundary retry donor.
+        find_ar = getattr(bank, "exact_boundary_ram_candidate", None)
+        if (
+            near_allowed
+            and identity.get("mtp_history_policy") == "cycle"
+            and rt is not None
+            and len(keys) >= 2
+            and callable(find_ar)
+        ):
+            ar_kw: dict[str, Any] = {
+                "model_path": str(getattr(rt, "model_path", "") or ""),
+                "mtp_enabled": bool(getattr(rt, "mtp_enabled", True)),
+                "require_mtp_history": False,
+                "require_no_mtp_history": True,
+                **identity,
+            }
+            if _callable_accepts_keyword(find_ar, "runtime"):
+                ar_kw["runtime"] = rt
+            filtered_ar = {
+                k: v for k, v in ar_kw.items() if _callable_accepts_keyword(find_ar, k)
+            }
+            try:
+                cand = find_ar(keys, **filtered_ar)
+            except Exception:
+                cand = None
+            if slot_state is not None:
+                # Cache the lookup result so _restore_ar_exact_retry does not scan twice.
+                slot_state.extra["_prefetched_ar_exact_retry"] = cand
+            if cand is not None and getattr(cand, "token_ids", None):
+                donor_keys.add(tuple(int(t) for t in cand.token_ids))
+        return donor_keys
+
+    def _collect_outstanding_donor_keys(
+        self, bank: Any, candidate_slot: Any
+    ) -> set[tuple[int, ...]]:
+        """Union of all validated donor keys for held restores, the candidate, and waiting/unrestored V3 slots."""
+        if bank is None:
+            return set()
+        union_keys: set[tuple[int, ...]] = set()
+        for held in self._active_donor_holds.values():
+            union_keys.update(held)
+        seen_slots: set[tuple[str, Any]] = set()
+        slots_to_check: list[Any] = []
+        if candidate_slot is not None:
+            slots_to_check.append(candidate_slot)
+        scheduler = getattr(getattr(self.state, "v3_scheduler", None), "scheduler", None)
+        if scheduler is not None:
+            for attr in ("_waiting", "_prefix_waiting", "_prefill", "_active", "_slots"):
+                container = getattr(scheduler, attr, None)
+                if container is None:
+                    continue
+                items = container.values() if isinstance(container, Mapping) else container
+                try:
+                    for item in list(items):
+                        if item is None:
+                            continue
+                        if attr in ("_active", "_slots") and int(
+                            getattr(item, "prompt_tokens_done", 0) or 0
+                        ) > 0:
+                            continue
+                        slots_to_check.append(item)
+                except Exception:
+                    pass
+        for item in slots_to_check:
+            # Unadmitted queued slots all carry slot_id == 0 until admission:
+            # deduplicate strictly by request_id or object identity, never slot_id.
+            item_req_id = getattr(item, "request_id", None)
+            dedup_key: tuple[str, Any] = (
+                ("req", str(item_req_id)) if item_req_id else ("obj", id(item))
+            )
+            if dedup_key in seen_slots:
+                continue
+            seen_slots.add(dedup_key)
+            phase_name = str(getattr(getattr(item, "phase", None), "name", "") or "").upper()
+            if phase_name in ("FINISHED", "CANCELLED", "ERROR"):
+                continue
+            union_keys.update(self._resolve_slot_validated_donor_keys(bank, item))
+        return union_keys
+
+    def _other_waiting_only_session_ids(
+        self, scheduler: Any, candidate_sid: str | None
+    ) -> set[str]:
+        """Sessions strictly waiting in V3 (never candidate, active, draining, postcommit, or suspended solo)."""
+        if scheduler is None:
+            return set()
+        hook_fn = getattr(scheduler, "other_waiting_only_session_ids", None)
+        if callable(hook_fn):
+            try:
+                return {str(s) for s in (hook_fn(candidate_sid) or ()) if s}
+            except Exception:
+                pass
+        waiting_sids: set[str] = set()
+        for attr in ("_waiting", "_prefix_waiting"):
+            q = getattr(scheduler, attr, None)
+            if not q:
+                continue
+            items = q.values() if isinstance(q, Mapping) else q
+            for item in list(items):
+                sid = self._v3_slot_session_id(item)
+                if sid:
+                    waiting_sids.add(sid)
+        if not waiting_sids:
+            return set()
+        protected_sids: set[str] = set()
+        if candidate_sid:
+            protected_sids.add(str(candidate_sid))
+        for item in list(self._live_slots.values()):
+            sid = self._v3_slot_session_id(item)
+            if sid:
+                protected_sids.add(sid)
+        for attr in ("_prefill", "_decode_ready", "_postcommit", "_active"):
+            q = getattr(scheduler, attr, None)
+            if not q:
+                continue
+            items = q.values() if isinstance(q, Mapping) else q
+            for item in list(items):
+                sid = self._v3_slot_session_id(item)
+                if sid:
+                    protected_sids.add(sid)
+        draining = getattr(scheduler, "_draining", None)
+        if draining is not None:
+            sid = self._v3_slot_session_id(draining)
+            if sid:
+                protected_sids.add(sid)
+        # Suspended solo owner sessions must never be classified as waiting-only.
+        if (
+            bool(getattr(_SERIAL_V3_YIELD_TLS, "in_yield", False))
+            or int(getattr(_SERIAL_V3_YIELD_TLS, "suspended_solo_depth", 0) or 0) > 0
+        ):
+            solo_sid = getattr(_SERIAL_V3_YIELD_TLS, "solo_session_id", None)
+            if solo_sid:
+                protected_sids.add(str(solo_sid))
+            solo_stack = getattr(_SERIAL_V3_YIELD_TLS, "suspended_solo_session_ids", None)
+            if isinstance(solo_stack, (list, tuple, set, frozenset)):
+                for sid in solo_stack:
+                    if sid:
+                        protected_sids.add(str(sid))
+            sessions_mgr = getattr(self.state, "sessions", None)
+            for s in (getattr(sessions_mgr, "_sessions", None) or {}).values():
+                if getattr(s, "in_flight", False) or getattr(s, "pending_postcommit", False):
+                    sid = getattr(s, "session_id", None)
+                    if sid:
+                        protected_sids.add(str(sid))
+        return waiting_sids - protected_sids
+
+    def _pending_shared_first_write_bytes(self) -> int:
+        total = 0
+        for sid, cost in list(self._pending_retries.items()):
+            live = self._live_slots.get(sid)
+            if live is None or not getattr(live, "decode_rounds_run", 0):
+                total += int(getattr(cost, "shared_bytes", 0) or 0)
+        for cost in list(self._queued_final_checkpoints.values()):
+            total += int(getattr(cost, "shared_bytes", 0) or 0)
+        return total
+
+    def _register_queued_final_checkpoint(
+        self, final_state: Any, cost: "_Qwen4BatchedExecutionDriver._RetryCost | None"
+    ) -> None:
+        if final_state is None or cost is None:
+            return
+        with self._lock:
+            self._queued_final_seq += 1
+            token = self._queued_final_seq
+            self._queued_final_checkpoints[token] = cost
+        released = False
+
+        def _release() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            with self._lock:
+                self._queued_final_checkpoints.pop(token, None)
+
+        try:
+            setattr(final_state, "_v3_checkpoint_release", _release)
+        except Exception:
+            pass
+        try:
+            weakref.finalize(final_state, _release)
+        except Exception:
+            pass
+
     def growth_fits(self, peak_bytes: int, slot: Any, *, checkpoint_bytes: int = 0) -> bool:
         """Owner only, at admission and page boundaries. Never charge held KV twice."""
         state = self.state
@@ -35873,11 +36817,8 @@ class _Qwen4BatchedExecutionDriver:
         held = sum(int(getattr(entry, "nbytes", 0)) for bank in banks if bank for entry in bank)
         need = max(0, peak_bytes - held) + checkpoint_bytes
         # MLX already counts private copies. Only the matrix views still
-        # shared with a prefilled slot need extra space on its first decode.
-        need += sum(
-            cost.shared_bytes for sid, cost in self._pending_retries.items()
-            if not self._live_slots[sid].decode_rounds_run
-        )
+        # shared with a prefilled slot or queued final state need extra space on first write.
+        need += self._pending_shared_first_write_bytes()
         limit = int(state.metal_memory_caps["memory_limit_bytes"])
         line = int(limit * _PREFILL_ADMISSION_PRESSURE_FRACTION)
 
@@ -35897,7 +36838,7 @@ class _Qwen4BatchedExecutionDriver:
         try:
             deficit = shortfall()
             if checkpoint_bytes:
-                # A retry checkpoint never evicts another session or stalls a live answer.
+                # An optional checkpoint never evicts another session or stalls a live answer.
                 return deficit <= 0
             if deficit > 0:
                 _release_allocator_pool()
@@ -35905,12 +36846,69 @@ class _Qwen4BatchedExecutionDriver:
             if deficit > 0:
                 bank = self._resolve_session_bank(slot)
                 if callable(getattr(bank, "shrink_for_admission", None)) and bank.total_nbytes >= deficit:
-                    busy = _in_flight_session_ids(state)
+                    scheduler = getattr(getattr(state, "v3_scheduler", None), "scheduler", None)
+                    candidate_sid = self._v3_slot_session_id(slot)
+                    other_waiting = (
+                        self._other_waiting_only_session_ids(scheduler, candidate_sid)
+                        if scheduler is not None
+                        else set()
+                    )
+                    busy = (_in_flight_session_ids(state) - other_waiting) | (
+                        {candidate_sid} if candidate_sid else set()
+                    )
+                    protected_donor_keys = self._collect_outstanding_donor_keys(bank, slot)
+                    candidate_protect_tokens = self._v3_slot_prompt_bank_keys(slot)
                     price = getattr(bank, "reclaimable_nbytes", None)
-                    if not callable(price) or price(keep_session_ids=busy, protect_tokens=slot.prompt_ids) >= deficit:
+                    can_reclaim = True
+                    if callable(price):
+                        if _callable_accepts_keyword(price, "protect_keys"):
+                            reclaimable = int(
+                                price(
+                                    keep_session_ids=busy,
+                                    protect_tokens=candidate_protect_tokens,
+                                    protect_keys=protected_donor_keys,
+                                )
+                                or 0
+                            )
+                        else:
+                            reclaimable = int(
+                                price(
+                                    keep_session_ids=busy,
+                                    protect_tokens=candidate_protect_tokens,
+                                )
+                                or 0
+                            )
+                            entries_map = getattr(bank, "_entries", None)
+                            if isinstance(entries_map, Mapping) and protected_donor_keys:
+                                base_protected = (
+                                    set(bank.restore_source_keys(candidate_protect_tokens))
+                                    if (
+                                        candidate_protect_tokens
+                                        and callable(getattr(bank, "restore_source_keys", None))
+                                    )
+                                    else set()
+                                )
+                                for ek in set(protected_donor_keys) - base_protected:
+                                    entry = entries_map.get(ek)
+                                    if entry is None:
+                                        continue
+                                    esid = getattr(entry, "session_id", None)
+                                    if esid and str(esid) in busy:
+                                        continue
+                                    reclaimable -= int(getattr(entry, "held_nbytes", 0) or 0)
+                                reclaimable = max(0, reclaimable)
+                        can_reclaim = reclaimable >= deficit
+                    if can_reclaim:
+                        shrink_kw: dict[str, Any] = {
+                            "protect_tokens": candidate_protect_tokens,
+                            "protect_session_ids": busy,
+                            "reason": "qwen4_batch_growth",
+                        }
+                        if _callable_accepts_keyword(bank.shrink_for_admission, "protect_keys"):
+                            shrink_kw["protect_keys"] = protected_donor_keys
                         bank.shrink_for_admission(
-                            bank.total_nbytes - deficit, protect_tokens=slot.prompt_ids,
-                            protect_session_ids=busy, reason="qwen4_batch_growth",
+                            bank.total_nbytes - deficit,
+                            **shrink_kw,
                         )
                         _release_allocator_pool()
                         deficit = shortfall()
@@ -36084,29 +37082,682 @@ class _Qwen4BatchedExecutionDriver:
             "policy_fingerprint": gen_kw.get("session_policy_fingerprint"),
         }
 
-    def _retry_cost(self, slot: Any, bank: Any, size: int) -> _RetryCost | None:
+    def _retry_cost(
+        self, slot: Any, bank: Any, size: int, *, extra_shared_bytes: int = 0
+    ) -> _RetryCost | None:
         from mtplx.session_bank import _live_cache_nbytes
 
-        budget = bank.checkpoint_budget_bytes
-        if budget is not None and size > budget:
+        sid = int(slot.slot_id)
+        prev = self._pending_retries.get(sid)
+        prev_ckpt = prev.checkpoint_bytes if (prev is not None and prev.bank is bank) else 0
+        prev_shared = prev.shared_bytes if (prev is not None and prev.bank is bank) else 0
+        total_slot_ckpt = prev_ckpt + max(0, int(size))
+        total_slot_shared = prev_shared + max(0, int(extra_shared_bytes))
+
+        budget = getattr(bank, "checkpoint_budget_bytes", None)
+        if budget is not None and (int(budget) <= 0 or total_slot_ckpt > int(budget)):
             return None
         # The final entry also has to hold the target and the shifted draft.
-        held = _live_cache_nbytes(self._slot_single_caches[slot.slot_id])
-        held += _live_cache_nbytes(self._slot_single_mtp_caches[slot.slot_id])
-        pending = self._pending_retries.values()
-        room = bank.effective_max_bytes() - bank.total_nbytes
-        room -= sum(cost.entry_bytes for cost in pending if cost.bank is bank)
-        if held + size > min(bank.per_session_max_bytes, room):
+        held = _live_cache_nbytes(self._slot_single_caches.get(sid) or ())
+        held += _live_cache_nbytes(self._slot_single_mtp_caches.get(sid) or ())
+        other_pending = [
+            cost for other_sid, cost in self._pending_retries.items() if other_sid != sid
+        ] + list(self._queued_final_checkpoints.values())
+        room = int(bank.effective_max_bytes()) - int(bank.total_nbytes)
+        room -= sum(cost.entry_bytes for cost in other_pending if cost.bank is bank)
+        per_session_cap = getattr(bank, "per_session_max_bytes", None)
+        cap = min(int(per_session_cap), room) if per_session_cap is not None else room
+        if held + total_slot_ckpt > cap:
             return None
         scheduler = getattr(getattr(self.state, "v3_scheduler", None), "scheduler", None)
         remaining = scheduler.remaining_budget_bytes() if scheduler is not None else None
-        if remaining is not None and size + sum(cost.checkpoint_bytes for cost in pending) > remaining:
+        # record_nbytes(anchor) already includes the >=4D matrix bytes (shared_bytes);
+        # never add shared_bytes on top of checkpoint_bytes here or in growth_fits.
+        other_ckpt = sum(int(cost.checkpoint_bytes) for cost in other_pending)
+        if remaining is not None and (other_ckpt + total_slot_ckpt) > remaining:
             return None
         if (getattr(self.state, "metal_memory_caps", None) or {}).get("memory_limit_bytes"):
             peak = scheduler.config.total_kv_budget_bytes - remaining if remaining is not None else 0
-            if not self.growth_fits(peak, slot, checkpoint_bytes=size):
+            delta_need = max(0, int(size))
+            if delta_need > 0 and not self.growth_fits(peak, slot, checkpoint_bytes=delta_need):
                 return None
-        return self._RetryCost(bank, size, held + size)
+        return self._RetryCost(
+            bank, total_slot_ckpt, held + total_slot_ckpt, shared_bytes=total_slot_shared
+        )
+
+    def _capture_v3_gdn_checkpoint(
+        self,
+        slot: Any,
+        slot_state: Any,
+        *,
+        position: int,
+        cache: Sequence[Any] | None,
+        hidden: Any | None,
+        bank: Any | None,
+        logits_contig: Any | None = None,
+        vision: Any | None = None,
+        extra_leaves: list[Any] | None = None,
+        is_prompt_end: bool = False,
+    ) -> bool:
+        """Budgeted V3 GDN checkpoint capture (incremental mid-prefill or prompt-end).
+
+        Accounts for both checkpoint record bytes and first-write shared-view copy
+        bytes under ``self._pending_retries``, prunes via ``retain_checkpoints``
+        under ``bank.checkpoint_budget_bytes``, and skips cleanly whenever capture
+        would exceed budget or require evicting a live peer.
+        """
+        pos = int(position)
+        if bank is None or cache is None or pos <= 0:
+            return False
+        if getattr(bank, "checkpoint_budget_bytes", None) == 0:
+            return False
+        keys = vision.keys if (vision is not None and getattr(vision, "keys", None)) else slot.prompt_ids
+        if pos < len(keys) and self._v3_boundary_inside_image(keys, pos):
+            return False
+        existing = list(slot_state.extra.get("prompt_gdn_boundaries") or ())
+        if any(int(r[0]) == pos for r in existing) and not (
+            is_prompt_end and logits_contig is not None and "prompt_boundary_logits" not in slot_state.extra
+        ):
+            return False
+        from mtplx.cache_state import snapshot_untrimmable_cache_lazy
+        from mtplx.checkpoint_anchors import (
+            AnchorPlan,
+            record_nbytes,
+            retain_checkpoints,
+            system_segment_end,
+        )
+        from mtplx.engine.site import private_copy
+
+        anchor = snapshot_untrimmable_cache_lazy(cache)
+        if anchor is None or not any(s is not None for s in (getattr(anchor, "states", None) or ())):
+            return False
+        shared_bytes = 0
+        for row in getattr(anchor, "states", None) or ():
+            for leaf in row or ():
+                if leaf is None:
+                    continue
+                if getattr(leaf, "ndim", 0) >= 4:
+                    shared_bytes += int(getattr(leaf, "nbytes", 0) or 0)
+        seed_bytes = (
+            int(getattr(logits_contig, "nbytes", 0) or 0)
+            if (is_prompt_end and logits_contig is not None)
+            else 0
+        )
+        size = int(record_nbytes((pos, anchor, hidden))) + seed_bytes
+        cost = self._retry_cost(slot, bank, size, extra_shared_bytes=shared_bytes)
+        if cost is None:
+            return False
+        for row in getattr(anchor, "states", None) or ():
+            if not isinstance(row, list):
+                continue
+            for i, leaf in enumerate(row):
+                if leaf is None:
+                    continue
+                if getattr(leaf, "ndim", 0) < 4:
+                    try:
+                        row[i] = private_copy(leaf)
+                    except Exception:
+                        pass
+                if extra_leaves is not None:
+                    extra_leaves.append(row[i])
+        hidden_copy = hidden
+        if hidden is not None:
+            try:
+                hidden_copy = private_copy(hidden)
+            except Exception:
+                hidden_copy = hidden
+            if extra_leaves is not None:
+                extra_leaves.append(hidden_copy)
+        seed = None
+        if is_prompt_end and logits_contig is not None:
+            try:
+                seed = private_copy(logits_contig.reshape(1, -1))
+            except Exception:
+                seed = logits_contig
+            if extra_leaves is not None:
+                extra_leaves.append(seed)
+        records = [r for r in existing if int(r[0]) != pos]
+        records.append((pos, anchor, hidden_copy))
+        plan = AnchorPlan(
+            budget_bytes=getattr(bank, "checkpoint_budget_bytes", None),
+            prompt_end=int(slot.prompt_len),
+            restore_point=int(getattr(slot, "prefix_restored_tokens", 0) or 0) or None,
+            system_end=system_segment_end(slot.prompt_ids),
+        )
+        kept = retain_checkpoints(records, plan)
+        if not any(int(r[0]) == pos for r in kept):
+            return False
+        # Reconcile pending retry accounting to the exact kept set so pruned
+        # checkpoints immediately release their byte charges.
+        kept_ckpt_bytes = sum(int(record_nbytes(r)) for r in kept)
+        if seed is not None:
+            kept_ckpt_bytes += int(getattr(seed, "nbytes", 0) or 0)
+        elif slot_state.extra.get("prompt_boundary_logits") is not None:
+            kept_ckpt_bytes += int(getattr(slot_state.extra["prompt_boundary_logits"], "nbytes", 0) or 0)
+        kept_shared = 0
+        for rec in kept:
+            rec_snap = rec[1] if len(rec) > 1 else None
+            for row in getattr(rec_snap, "states", None) or ():
+                for leaf in row or ():
+                    if leaf is not None and getattr(leaf, "ndim", 0) >= 4:
+                        kept_shared += int(getattr(leaf, "nbytes", 0) or 0)
+        from mtplx.session_bank import _live_cache_nbytes
+
+        sid = int(slot.slot_id)
+        held = _live_cache_nbytes(self._slot_single_caches.get(sid) or ())
+        held += _live_cache_nbytes(self._slot_single_mtp_caches.get(sid) or ())
+        slot_state.extra["prompt_gdn_boundaries"] = tuple(kept)
+        if seed is not None:
+            slot_state.extra["prompt_boundary_logits"] = seed
+        self._pending_retries[sid] = self._RetryCost(
+            bank, kept_ckpt_bytes, held + kept_ckpt_bytes, shared_bytes=kept_shared
+        )
+        return True
+
+    def _validated_restored_prefix_len(
+        self,
+        restored: Any,
+        *,
+        keys: Sequence[int],
+        max_prompt_len: int,
+        expected_point: int | None = None,
+        is_full_restore: bool | None = None,
+    ) -> int:
+        """Return actual installed cache offset after strict all-layer validation.
+
+        Verifies EVERY offset-bearing trimmable layer agrees on the installed
+        offset, keeps valid shorter near/partial checkpoint restores distinct
+        from malformed full records, and rejects full restores whose installed
+        offset disagrees with the advertised entry/SSD prefix length.
+        """
+        if restored is None:
+            return 0
+        cache = getattr(restored, "cache", None)
+        offsets_ok, cache_off = _all_trimmable_cache_offsets(cache)
+        if not offsets_ok or cache_off is None or int(cache_off) <= 0:
+            return 0
+        installed = int(cache_off)
+        if installed > int(max_prompt_len) or installed > len(keys):
+            return 0
+        if expected_point is not None:
+            if installed != int(expected_point):
+                return 0
+        else:
+            claimed = getattr(restored, "restored_tokens", None)
+            if claimed is None:
+                claimed = getattr(restored, "restore_point", None)
+            if claimed is not None and int(claimed) != installed:
+                return 0
+        rmode = str(getattr(restored, "restore_mode", None) or "").strip().lower()
+        is_partial_mode = (
+            expected_point is not None
+            or rmode.startswith("near")
+            or rmode.startswith("partial")
+        )
+        full_check = (not is_partial_mode) if is_full_restore is None else bool(is_full_restore)
+        entry = getattr(restored, "entry", None)
+        if entry is not None:
+            if full_check:
+                advertised_prefix = int(getattr(entry, "prefix_len", 0) or 0)
+                if advertised_prefix > 0 and installed != advertised_prefix:
+                    return 0
+            entry_ids = getattr(entry, "token_ids", None)
+            if entry_ids is not None:
+                if len(entry_ids) < installed:
+                    return 0
+                if tuple(int(t) for t in entry_ids[:installed]) != tuple(
+                    int(t) for t in keys[:installed]
+                ):
+                    return 0
+        if full_check and bool(getattr(restored, "ssd_cache_hit", False)):
+            ssd_claimed = int(getattr(restored, "ssd_cached_tokens", 0) or 0)
+            if ssd_claimed > 0 and installed != ssd_claimed:
+                return 0
+        if installed < len(keys) and self._v3_boundary_inside_image(keys, installed):
+            return 0
+        return installed
+
+    def _restore_v3_best_prefix(
+        self,
+        *,
+        slot: Any,
+        slot_state: Any,
+        runtime: Any,
+        keys: Sequence[int],
+        bank: Any,
+        slot_has_mtp: bool,
+        identity: Mapping[str, Any],
+    ) -> tuple[Any | None, int]:
+        """Compare usable RAM vs SSD (full and partial) before consuming a lease; return ``(restore, actual_installed_len)``."""
+        n = len(keys)
+        model_path = str(getattr(runtime, "model_path", "") or "")
+        mtp_enabled = bool(getattr(runtime, "mtp_enabled", True))
+        near_allowed = self._v3_near_prefix_restore_allowed()
+        ram_reuse = 0
+        ram_mode = "none"
+        ram_source = None
+        cold_exact_len = 0
+        cold_exact_entry_id: str | None = None
+        cold_partial_len = 0
+        plan_ran = False
+
+        # 1. Prefer N6's shared stamped plan_restore (resolves bank execution
+        # profile digest / schema version / compute_mode and compares RAM vs
+        # full & partial SSD BEFORE consuming any RAM lease).
+        shared_plan_fn = getattr(bank, "plan_restore", None)
+        if callable(shared_plan_fn):
+            sp_kw: dict[str, Any] = {
+                "runtime": runtime,
+                "model_path": model_path,
+                "mtp_enabled": mtp_enabled,
+                "near_prefix": near_allowed,
+                "allow_block_prefix": near_allowed,
+                "require_mtp_history": False,
+                **identity,
+            }
+            filtered_sp = {
+                k: v for k, v in sp_kw.items() if _callable_accepts_keyword(shared_plan_fn, k)
+            }
+            try:
+                sp = shared_plan_fn(keys, **filtered_sp) or {}
+                plan_ran = True
+            except Exception:
+                sp = {}
+            cand_ram = int(sp.get("ram_reuse_tokens") or 0)
+            cand_ram_mode = str(sp.get("ram_mode") or "none")
+            if (
+                0 < cand_ram <= n
+                and (near_allowed or cand_ram_mode == "exact")
+                and not (cand_ram < n and self._v3_boundary_inside_image(keys, cand_ram))
+            ):
+                ram_reuse = cand_ram
+                ram_mode = cand_ram_mode
+                ram_source = sp.get("ram_source")
+            ssd_full_meta = sp.get("ssd_full")
+            if isinstance(ssd_full_meta, Mapping):
+                cand_cold = int(ssd_full_meta.get("restore_point") or 0)
+                if 0 < cand_cold <= n and not (
+                    cand_cold < n and self._v3_boundary_inside_image(keys, cand_cold)
+                ):
+                    cold_exact_len = cand_cold
+                    cold_exact_entry_id = str(ssd_full_meta.get("entry_id") or "") or None
+            if near_allowed:
+                ssd_partial_meta = sp.get("ssd_partial")
+                if (
+                    not isinstance(ssd_partial_meta, Mapping)
+                    and str(sp.get("source") or "") == "ssd"
+                    and str(sp.get("restore_mode") or "") not in {"", "none", "full"}
+                ):
+                    ssd_partial_meta = sp.get("selected_ssd")
+                cand_partial = 0
+                if isinstance(ssd_partial_meta, Mapping):
+                    cand_partial = int(ssd_partial_meta.get("restore_point") or 0)
+                elif (
+                    str(sp.get("source") or "") == "ssd"
+                    and str(sp.get("restore_mode") or "") not in {"", "none", "full"}
+                ):
+                    cand_partial = int(sp.get("reuse_tokens") or 0)
+                if 0 < cand_partial < n and not self._v3_boundary_inside_image(keys, cand_partial):
+                    cold_partial_len = cand_partial
+        else:
+            plan_fn = getattr(bank, "restore_plan", None)
+            if callable(plan_fn):
+                plan_kw: dict[str, Any] = {
+                    "model_path": model_path,
+                    "mtp_enabled": mtp_enabled,
+                    "near_prefix": near_allowed,
+                    "require_mtp_history": False,
+                    "runtime": runtime,
+                    **identity,
+                }
+                filtered_plan = {
+                    k: v for k, v in plan_kw.items() if _callable_accepts_keyword(plan_fn, k)
+                }
+                try:
+                    plan = plan_fn(keys, **filtered_plan) or {}
+                    cand_reuse = int(plan.get("reuse_tokens") or 0)
+                    cand_mode = str(plan.get("mode") or "none")
+                    if (
+                        0 < cand_reuse <= n
+                        and (near_allowed or cand_mode == "exact")
+                        and not (
+                            cand_reuse < n and self._v3_boundary_inside_image(keys, cand_reuse)
+                        )
+                    ):
+                        ram_reuse = cand_reuse
+                        ram_mode = cand_mode
+                        ram_source = plan.get("source")
+                except Exception:
+                    ram_reuse = 0
+                    ram_mode = "none"
+                    ram_source = None
+
+        # Legacy cold-probe fallback only when bank lacks shared plan_restore.
+        # Resolve the bank's stamped v3 profile first so stamped banks are never
+        # probed with raw unstamped request policies.
+        if not callable(shared_plan_fn):
+            cold_probe = getattr(bank, "cold_exact_prefix_len", None)
+            if callable(cold_probe):
+                eff_policy_fp = identity.get("policy_fingerprint")
+                resolve_v3_id = getattr(bank, "_resolve_v3_identity", None)
+                if callable(resolve_v3_id):
+                    try:
+                        (
+                            _sv,
+                            _pd,
+                            _kvl,
+                            _cm,
+                            stamped_fp,
+                            _strict_v3,
+                        ) = resolve_v3_id(
+                            policy_fingerprint=eff_policy_fp,
+                            for_write=False,
+                        )
+                        eff_policy_fp = stamped_fp
+                    except Exception:
+                        pass
+                cold_kw: dict[str, Any] = {
+                    "model_path": model_path,
+                    "mtp_enabled": mtp_enabled,
+                    "hidden_variant": identity.get("hidden_variant"),
+                    "template_hash": identity.get("template_hash"),
+                    "mtp_history_policy": identity.get("mtp_history_policy"),
+                    "draft_head_identity": identity.get("draft_head_identity"),
+                    "policy_fingerprint": eff_policy_fp,
+                    "require_mtp_history": False,
+                }
+                filtered_cold = {
+                    k: v for k, v in cold_kw.items() if _callable_accepts_keyword(cold_probe, k)
+                }
+                try:
+                    cand_cold = int(cold_probe(keys, **filtered_cold) or 0)
+                    if 0 < cand_cold <= n and not (
+                        cand_cold < n and self._v3_boundary_inside_image(keys, cand_cold)
+                    ):
+                        cold_exact_len = cand_cold
+                except Exception:
+                    cold_exact_len = 0
+
+        def _try_install_near_entry(
+            source_entry: Any,
+            target_pos: int,
+            *,
+            min_installed: int,
+        ) -> tuple[Any, int] | None:
+            restore_near_fn = getattr(bank, "restore_entry_prefix_cache", None)
+            if not near_allowed or source_entry is None or not callable(restore_near_fn):
+                return None
+            from mtplx.session_bank import SessionBankRestore
+
+            near_kw: dict[str, Any] = {
+                "mode": "clone",
+                "session_id": identity.get("session_id"),
+                "cache_factory": self.model.make_cache,
+                "mtp_cache_factory": self.model.make_mtp_cache if slot_has_mtp else None,
+            }
+            if not slot_has_mtp and _callable_accepts_keyword(restore_near_fn, "restore_mtp"):
+                near_kw["restore_mtp"] = False
+            if _callable_accepts_keyword(restore_near_fn, "commit_hit"):
+                near_kw["commit_hit"] = False
+            try:
+                near_res = restore_near_fn(runtime, source_entry, int(target_pos), **near_kw)
+            except Exception:
+                near_res = None
+            if near_res is None:
+                return None
+            n_cache, n_draft, n_mode, n_point, n_hidden = near_res
+            n_seed = None
+            if int(n_point) >= n:
+                bl = getattr(source_entry, "boundary_logits", None)
+                if isinstance(bl, (tuple, list)) and len(bl) >= 2 and int(bl[0]) == int(n_point):
+                    n_seed = bl[1]
+            src_cache_source = str(getattr(source_entry, "cache_source", None) or "ram")
+            is_ssd_near = bool(getattr(source_entry, "ssd_cache_hit", False)) or (
+                src_cache_source == "ssd"
+            )
+            cand_restore = SessionBankRestore(
+                source_entry,
+                n_cache,
+                n_seed,
+                n_hidden,
+                int(getattr(source_entry, "held_nbytes", 0) or 0),
+                mtp_history_cache=n_draft,
+                restore_mode=f"near_prefix_{n_mode}",
+                cache_source=src_cache_source,
+                ssd_cache_hit=is_ssd_near,
+                ssd_cached_tokens=int(n_point) if is_ssd_near else 0,
+            )
+            near_installed = self._validated_restored_prefix_len(
+                cand_restore,
+                keys=keys,
+                max_prompt_len=int(slot.prompt_len),
+                expected_point=int(n_point),
+                is_full_restore=False,
+            )
+            near_usable = (0 < near_installed < n) or (
+                near_installed >= n and n_seed is not None
+            )
+            if near_usable and near_installed > int(min_installed):
+                if callable(getattr(bank, "mark_prefix_hit", None)):
+                    bank.mark_prefix_hit(source_entry)
+                return cand_restore, near_installed
+            return None
+
+        near_fn = getattr(bank, "near_prefix_candidates", None)
+
+        def _run_near_lookup(
+            *,
+            min_restore: int,
+            block_floor: int,
+        ) -> tuple[Any, int] | None:
+            if not near_allowed or not callable(near_fn) or n <= 1:
+                return None
+            near_cand_kw: dict[str, Any] = {
+                "model_path": model_path,
+                "mtp_enabled": mtp_enabled,
+                "hidden_variant": identity.get("hidden_variant"),
+                "template_hash": identity.get("template_hash"),
+                "mtp_history_policy": identity.get("mtp_history_policy"),
+                "draft_head_identity": identity.get("draft_head_identity"),
+                "policy_fingerprint": identity.get("policy_fingerprint"),
+                "require_mtp_history": False,
+                "require_suffix_token": True,
+                "runtime": runtime,
+                "allow_block_prefix": True,
+                "block_min_matched_tokens": int(block_floor),
+                "min_restore_tokens": max(0, int(min_restore)),
+            }
+            filtered_near = {
+                k: v for k, v in near_cand_kw.items() if _callable_accepts_keyword(near_fn, k)
+            }
+            try:
+                cands = near_fn(keys, **filtered_near) or ()
+            except Exception:
+                cands = ()
+            for cand_entry, cand_matched in cands:
+                cand_pos = int(cand_matched or 0)
+                target_pos = min(cand_pos, n - 1) if cand_pos >= n else cand_pos
+                # Only take strictly shorter divergent/shared/partial boundaries here;
+                # exact-length repeats go through exact retry / exact restore.
+                if (
+                    int(min_restore) < target_pos < n
+                    and not self._v3_boundary_inside_image(keys, target_pos)
+                ):
+                    installed_hit = _try_install_near_entry(
+                        cand_entry,
+                        target_pos,
+                        min_installed=min_restore,
+                    )
+                    if installed_hit is not None:
+                        return installed_hit
+            return None
+
+        # 2. Winning partial SSD checkpoint beats both RAM and full SSD even
+        # when RAM already covers shared_prefix_tokens (e.g. 4,096 system
+        # prefix vs 65,536 SSD checkpoint). On decode/validation failure, fall
+        # through cleanly to full SSD / untouched RAM with 0 hit credit.
+        near_lookup_ran = False
+        best_non_partial = max(ram_reuse, cold_exact_len)
+        if near_allowed and cold_partial_len > best_non_partial and callable(near_fn) and n > 1:
+            block_sz = max(1, int(getattr(bank, "prefix_block_size", 256) or 256))
+            near_floor = min(512, max(block_sz, min(cold_partial_len, 512)))
+            near_lookup_ran = True
+            partial_hit = _run_near_lookup(
+                min_restore=best_non_partial,
+                block_floor=near_floor,
+            )
+            if partial_hit is not None:
+                return partial_hit
+
+        # 3. Winning complete SSD prefix beats RAM; carry its winning entry_id
+        # into restore_cold_exact and avoid re-decoding the same rejected full
+        # payload on fallback.
+        cold_exact_attempted = False
+        if cold_exact_len > ram_reuse:
+            restore_cold_exact_fn = getattr(bank, "restore_cold_exact", None)
+            restore_cold_fn = (
+                restore_cold_exact_fn
+                or getattr(bank, "restore_cold", None)
+                or getattr(bank, "_restore_cold", None)
+            )
+            if callable(restore_cold_fn):
+                cold_exact_attempted = True
+                rc_policy_fp = identity.get("policy_fingerprint")
+                rc_kw: dict[str, Any] = {
+                    "session_id": identity.get("session_id"),
+                    "hidden_variant": identity.get("hidden_variant"),
+                    "template_hash": identity.get("template_hash"),
+                    "mtp_history_policy": identity.get("mtp_history_policy"),
+                    "draft_head_identity": identity.get("draft_head_identity"),
+                    "policy_fingerprint": rc_policy_fp,
+                    "cache_factory": self.model.make_cache,
+                    "mtp_cache_factory": self.model.make_mtp_cache if slot_has_mtp else None,
+                    "require_mtp_history": False,
+                    "min_prefix_len": ram_reuse + 1,
+                }
+                if cold_exact_entry_id:
+                    rc_kw["entry_id"] = cold_exact_entry_id
+                if restore_cold_exact_fn is None:
+                    resolve_v3_id = getattr(bank, "_resolve_v3_identity", None)
+                    if callable(resolve_v3_id):
+                        try:
+                            (
+                                eff_sv,
+                                eff_pd,
+                                eff_kvl,
+                                eff_cm,
+                                eff_fp,
+                                eff_strict,
+                            ) = resolve_v3_id(
+                                policy_fingerprint=rc_policy_fp,
+                                for_write=False,
+                            )
+                            rc_kw["policy_fingerprint"] = eff_fp
+                            rc_kw["bank_schema_version"] = eff_sv
+                            rc_kw["execution_profile_digest"] = eff_pd
+                            rc_kw["kv_layout"] = eff_kvl
+                            rc_kw["compute_mode"] = eff_cm
+                            rc_kw["strict_v3"] = eff_strict
+                        except Exception:
+                            pass
+                filtered_rc = {
+                    k: v
+                    for k, v in rc_kw.items()
+                    if _callable_accepts_keyword(restore_cold_fn, k)
+                }
+                try:
+                    ssd_restored = restore_cold_fn(runtime, keys, **filtered_rc)
+                except Exception:
+                    ssd_restored = None
+                if ssd_restored is not None:
+                    ssd_installed = self._validated_restored_prefix_len(
+                        ssd_restored,
+                        keys=keys,
+                        max_prompt_len=int(slot.prompt_len),
+                        is_full_restore=True,
+                    )
+                    ssd_exact_ok = (ssd_installed < n) or (
+                        getattr(ssd_restored, "logits", None) is not None
+                    )
+                    if ssd_installed > ram_reuse and ssd_exact_ok:
+                        return ssd_restored, ssd_installed
+
+        # 4. Also check shared-prefix / divergent-prompt GDN checkpoints below
+        # the default 512-token block-prefix floor (e.g. a 320-token coalesced
+        # leader boundary inside a longer superseded prompt entry). Skip when a
+        # full SSD decode was already attempted and rejected so a malformed
+        # complete SSD row is never decoded a second time via near lookup.
+        shared_hint = int(getattr(slot, "shared_prefix_tokens", 0) or 0)
+        if (
+            near_allowed
+            and not near_lookup_ran
+            and not cold_exact_attempted
+            and callable(near_fn)
+            and n > 1
+            and (not plan_ran or ram_reuse < 512)
+            and (ram_reuse == 0 or (shared_hint > 0 and ram_reuse < shared_hint))
+        ):
+            block_sz = max(1, int(getattr(bank, "prefix_block_size", 256) or 256))
+            if n > block_sz or (shared_hint > 0 and n > shared_hint):
+                near_floor = min(
+                    512,
+                    max(block_sz, shared_hint) if shared_hint > 0 else block_sz,
+                )
+                sub_floor_hit = _run_near_lookup(
+                    min_restore=ram_reuse,
+                    block_floor=near_floor,
+                )
+                if sub_floor_hit is not None:
+                    return sub_floor_hit
+
+        # 5. RAM near-prefix checkpoint beats RAM exact when it reaches further.
+        # Handle BOTH N6's real "near_prefix" mode and legacy "near".
+        if (
+            near_allowed
+            and ram_mode in {"near", "near_prefix"}
+            and ram_source is not None
+            and ram_reuse > 0
+        ):
+            ram_near_hit = _try_install_near_entry(
+                ram_source,
+                ram_reuse,
+                min_installed=0,
+            )
+            if ram_near_hit is not None:
+                return ram_near_hit
+
+        # 6. Standard validated exact/clone RAM (or cold fallback inside bank.restore).
+        # Avoid re-opening a rejected full SSD row when full SSD was already tried.
+        if cold_exact_attempted and plan_ran and ram_reuse == 0:
+            return None, 0
+        restore_kw: dict[str, Any] = {
+            "mode": "clone",
+            **identity,
+            "cache_factory": self.model.make_cache,
+            "mtp_cache_factory": self.model.make_mtp_cache if slot_has_mtp else None,
+            # A block-drafted turn banks the complete target
+            # without a committed multi-token head history.
+            "require_mtp_history": False,
+        }
+        if (cold_exact_attempted or plan_ran) and _callable_accepts_keyword(
+            bank.restore, "prefer_longer_ssd"
+        ):
+            restore_kw["prefer_longer_ssd"] = False
+        restored = bank.restore(runtime, keys, **restore_kw)
+        if restored is None:
+            return None, 0
+        restored_mode = str(getattr(restored, "restore_mode", None) or "").strip().lower()
+        installed = self._validated_restored_prefix_len(
+            restored,
+            keys=keys,
+            max_prompt_len=int(slot.prompt_len),
+            is_full_restore=not (
+                restored_mode.startswith("near") or restored_mode.startswith("partial")
+            ),
+        )
+        if installed <= 0:
+            return None, 0
+        return restored, installed
 
     @staticmethod
     def _extract_prompt_block_draft_ring(entry: Any, pos: int) -> dict[str, Any] | None:
@@ -36140,7 +37791,6 @@ class _Qwen4BatchedExecutionDriver:
         self, st: Any, keys: Sequence[int], bank: Any, *, session_id: str, **identity: Any,
     ) -> Any | None:
         """Only retry a prompt this conversation actually finished. Never take a live lease."""
-        from mtplx.generation import _near_prefix_restore_enabled
         from mtplx.session_bank import (
             SessionBankRestore,
             _committed_mtp_checkpoint_serves,
@@ -36151,8 +37801,7 @@ class _Qwen4BatchedExecutionDriver:
         )
 
         if (
-            not _near_prefix_restore_enabled()
-            or not block_prefix_restore_enabled()
+            not self._v3_near_prefix_restore_allowed()
             or not callable(getattr(bank, "restore_plan", None))
             or not callable(getattr(bank, "restore_entry_prefix_cache", None))
         ):
@@ -36257,7 +37906,6 @@ class _Qwen4BatchedExecutionDriver:
         self, st: Any, keys: Sequence[int], bank: Any, *, session_id: str | None = None, **identity: Any,
     ) -> Any | None:
         """Clone+trim a longer RAM cycle entry at an exact validated prompt boundary."""
-        from mtplx.generation import _near_prefix_restore_enabled
         from mtplx.session_bank import SessionBankRestore, _recurrent_boundary_record
 
         n = len(keys)
@@ -36267,16 +37915,20 @@ class _Qwen4BatchedExecutionDriver:
         if (
             n < 2 or rt is None or identity.get("mtp_history_policy") != "cycle"
             or not callable(find_fn) or not callable(restore_fn)
-            or not _near_prefix_restore_enabled() or not block_prefix_restore_enabled()
+            or not self._v3_near_prefix_restore_allowed()
         ):
             return None
-        find_kw: dict[str, Any] = {
-            "model_path": str(rt.model_path), "mtp_enabled": bool(rt.mtp_enabled),
-            "require_mtp_history": False, "require_no_mtp_history": True, **identity,
-        }
-        if _callable_accepts_keyword(find_fn, "runtime"):
-            find_kw["runtime"] = rt
-        entry = find_fn(keys, **find_kw)
+        prefetched = st.extra.pop("_prefetched_ar_exact_retry", _MISSING_ATTR)
+        if prefetched is not _MISSING_ATTR:
+            entry = prefetched
+        else:
+            find_kw: dict[str, Any] = {
+                "model_path": str(rt.model_path), "mtp_enabled": bool(rt.mtp_enabled),
+                "require_mtp_history": False, "require_no_mtp_history": True, **identity,
+            }
+            if _callable_accepts_keyword(find_fn, "runtime"):
+                find_kw["runtime"] = rt
+            entry = find_fn(keys, **find_kw)
         if entry is None:
             return None
         bl = getattr(entry, "boundary_logits", None)
@@ -36310,23 +37962,10 @@ class _Qwen4BatchedExecutionDriver:
 
     @staticmethod
     def _cache_offset(cache: Sequence[Any] | None) -> int | None:
-        if not cache:
+        ok, off = _all_trimmable_cache_offsets(cache)
+        if not ok:
             return None
-        for entry in cache:
-            if entry is None:
-                continue
-            kv = getattr(entry, "kv", None)
-            if kv is not None and hasattr(kv, "offset"):
-                try:
-                    return int(kv.offset)
-                except Exception:
-                    pass
-            if hasattr(entry, "offset"):
-                try:
-                    return int(entry.offset)
-                except Exception:
-                    pass
-        return None
+        return off
 
     @classmethod
     def _mtp_cache_aligned_with_trunk(
@@ -36381,6 +38020,7 @@ class _Qwen4BatchedExecutionDriver:
             if self._slot_single_mtp_caches.pop(sid, None) is not None:
                 removed = True
             self._pending_retries.pop(sid, None)
+            self._active_donor_holds.pop(sid, None)
             self._slot_mtp_position_bases.pop(sid, None)
             if self._active_cache is not None and sid in self._active_slot_ids:
                 removed = True
@@ -36991,36 +38631,57 @@ class _Qwen4BatchedExecutionDriver:
         if bank is not None and (commit_prompt_boundary or finished):
             logits_contig = mx.contiguous(logits_last.reshape(1, 1, -1))
             extra_leaves.append(logits_contig)
-        if (
-            slot_state.extra.get("keep_short_prompt") and commit_prompt_boundary
-            and pw is not None and first_emitted
+        mtp_prompt_aligned = (
+            pw is not None
+            and mtp_cache is not None
             and self._mtp_cache_aligned_with_trunk(cache, mtp_cache, committed_len=slot.prompt_len)
             and self._cache_offset(mtp_cache) == int(slot.prompt_len) - 1
-        ):
-            from mtplx.cache_state import snapshot_untrimmable_cache_lazy
-            from mtplx.checkpoint_anchors import record_nbytes
-            from mtplx.engine.site import private_copy
-
-            # The batch joins the recurrent matrices as read-only inputs. Keep
-            # views of those whole matrices, but detach slices of prefill buffers.
-            anchor = snapshot_untrimmable_cache_lazy(cache)
-            size = record_nbytes((slot.prompt_len, anchor, pw)) + logits_contig.nbytes
-            if cost := self._retry_cost(slot, bank, size):
-                for row in anchor.states:
-                    for i, leaf in enumerate(row or ()):
-                        if leaf is None:
-                            continue
-                        if leaf.ndim < 4:
-                            row[i] = private_copy(leaf)
-                        else:
-                            cost.shared_bytes += leaf.nbytes
-                        extra_leaves.append(row[i])
-                seed = private_copy(logits_contig.reshape(1, -1))
-                hidden = private_copy(pw)
-                extra_leaves.extend((seed, hidden))
-                slot_state.extra["prompt_gdn_boundaries"] = ((slot.prompt_len, anchor, hidden),)
-                slot_state.extra["prompt_boundary_logits"] = seed
-                self._pending_retries[slot.slot_id] = cost
+        )
+        is_short_retry_only = bool(slot_state.extra.get("keep_short_prompt"))
+        should_capture_prompt_ckpt = (
+            bank is not None
+            and commit_prompt_boundary
+            and first_emitted
+            and not bool(slot_state.extra.get("_restored_exact"))
+            and (
+                (is_short_retry_only and mtp_prompt_aligned)
+                or (
+                    not is_short_retry_only
+                    and (
+                        int(slot.prompt_len) >= 256
+                        or bool(slot_state.extra.get("prompt_gdn_boundaries"))
+                    )
+                    and (
+                        bool(slot_state.extra.get("commit_prompt_prefix", True))
+                        or bool(slot_state.extra.get("commit_final_state", True))
+                        or bool(slot_state.extra.get("capture_final_state", True))
+                    )
+                )
+            )
+        )
+        if should_capture_prompt_ckpt:
+            ckpt_hidden = pw if mtp_prompt_aligned else None
+            ckpt_logits = (
+                logits_contig
+                if (
+                    mtp_prompt_aligned
+                    or not self._has_mtp(slot)
+                    or bool(slot_state.extra.get("keep_short_prompt"))
+                )
+                else None
+            )
+            self._capture_v3_gdn_checkpoint(
+                slot,
+                slot_state,
+                position=int(slot.prompt_len),
+                cache=cache,
+                hidden=ckpt_hidden,
+                bank=bank,
+                logits_contig=ckpt_logits,
+                vision=vision,
+                extra_leaves=extra_leaves,
+                is_prompt_end=True,
+            )
         self._materialize_cache_leaves(cache, mtp_cache, extra_leaves)
 
         if finished and logits_contig is not None:
@@ -37047,6 +38708,7 @@ class _Qwen4BatchedExecutionDriver:
                 logits=logits_contig,
                 hidden=pw,
                 position_base=self._slot_mtp_position_bases.get(int(slot.slot_id)),
+                gdn_boundaries=slot_state.extra.get("prompt_gdn_boundaries") or None,
             )
 
         prefix_aux = None
@@ -37163,34 +38825,92 @@ class _Qwen4BatchedExecutionDriver:
                     slot_state.extra["keep_short_prompt"] = keep_short
                     restored = None
                     restored_via_retry = False
-                    if slot_has_mtp and can_peek_session:
-                        try:
-                            restored = self._restore_prompt_retry(slot_state, keys, bank, **identity)
-                            restored_via_retry = restored is not None
-                        except Exception as exc:
-                            LOGGER.warning("Qwen4 prompt checkpoint rejected: %s", exc)
-                    elif not slot_has_mtp:
-                        try:
-                            restored = self._restore_ar_exact_retry(slot_state, keys, bank, **identity)
-                            restored_via_retry = restored is not None
-                        except Exception as exc:
-                            LOGGER.warning("Qwen4 AR prompt retry rejected: %s", exc)
-                    try:
-                        if restored is None:
-                            restored = bank.restore(
-                                runtime, keys, mode="clone", **identity,
-                                cache_factory=self.model.make_cache,
-                                mtp_cache_factory=self.model.make_mtp_cache if slot_has_mtp else None,
-                                # A block-drafted turn banks the complete target
-                                # without a committed multi-token head history.
-                                require_mtp_history=False,
-                            )
-                            prefix_len = int(restored.entry.prefix_len) if restored is not None else 0
+                    prefix_len = 0
+                    # Resolve and hold all validated donor keys (pixel-keyed, exact/near,
+                    # and retry checkpoints) through the entire clone/restore phase so
+                    # concurrent admission/growth checks cannot evict our donors.
+                    held_donor_keys = self._resolve_slot_validated_donor_keys(
+                        bank, slot, slot_state=slot_state
+                    )
+                    if held_donor_keys:
+                        self._active_donor_holds[sid] = set(held_donor_keys)
+                    bank_hold_ctx: Any = nullcontext()
+                    if held_donor_keys:
+                        hold_plural = getattr(bank, "hold_donors", None) or getattr(
+                            bank, "hold_donor_keys", None
+                        )
+                        if callable(hold_plural):
+                            maybe_ctx = hold_plural(held_donor_keys)
+                            if hasattr(maybe_ctx, "__enter__") and hasattr(maybe_ctx, "__exit__"):
+                                bank_hold_ctx = maybe_ctx
                         else:
-                            prefix_len = len(keys)
-                    except Exception:
-                        restored = None
-                    if restored is not None:
+                            acquire_single = getattr(bank, "acquire_donor_hold", None)
+                            if callable(acquire_single):
+                                @contextmanager
+                                def _multi_donor_hold(keys_to_hold: set[tuple[int, ...]]):
+                                    releases = []
+                                    try:
+                                        for donor_key in keys_to_hold:
+                                            rel = acquire_single(donor_key)
+                                            if callable(rel):
+                                                releases.append(rel)
+                                        yield
+                                    finally:
+                                        for rel in reversed(releases):
+                                            rel()
+
+                                bank_hold_ctx = _multi_donor_hold(set(held_donor_keys))
+                    try:
+                        with bank_hold_ctx:
+                            if slot_has_mtp and can_peek_session:
+                                try:
+                                    restored = self._restore_prompt_retry(slot_state, keys, bank, **identity)
+                                    if restored is not None:
+                                        prefix_len = self._validated_restored_prefix_len(
+                                            restored,
+                                            keys=keys,
+                                            max_prompt_len=int(slot.prompt_len),
+                                            expected_point=len(keys),
+                                        )
+                                        if prefix_len <= 0:
+                                            restored = None
+                                        else:
+                                            restored_via_retry = True
+                                except Exception as exc:
+                                    LOGGER.warning("Qwen4 prompt checkpoint rejected: %s", exc)
+                            elif not slot_has_mtp:
+                                try:
+                                    restored = self._restore_ar_exact_retry(slot_state, keys, bank, **identity)
+                                    if restored is not None:
+                                        prefix_len = self._validated_restored_prefix_len(
+                                            restored,
+                                            keys=keys,
+                                            max_prompt_len=int(slot.prompt_len),
+                                            expected_point=len(keys),
+                                        )
+                                        if prefix_len <= 0:
+                                            restored = None
+                                        else:
+                                            restored_via_retry = True
+                                except Exception as exc:
+                                    LOGGER.warning("Qwen4 AR prompt retry rejected: %s", exc)
+                            if restored is None:
+                                try:
+                                    restored, prefix_len = self._restore_v3_best_prefix(
+                                        slot=slot,
+                                        slot_state=slot_state,
+                                        runtime=runtime,
+                                        keys=keys,
+                                        bank=bank,
+                                        slot_has_mtp=slot_has_mtp,
+                                        identity=identity,
+                                    )
+                                except Exception:
+                                    restored = None
+                                    prefix_len = 0
+                    finally:
+                        self._active_donor_holds.pop(sid, None)
+                    if restored is not None and prefix_len > 0:
                         exact_full = prefix_len >= int(slot.prompt_len)
                         can_use = (
                             (not exact_full and prefix_len > 0)
@@ -37199,13 +38919,15 @@ class _Qwen4BatchedExecutionDriver:
                         if can_use:
                             cache = restored.cache
                             self._slot_single_caches[sid] = cache
-                            if not slot_has_mtp and exact_full and "prompt_gdn_boundaries" not in slot_state.extra:
+                            if "prompt_gdn_boundaries" not in slot_state.extra:
                                 entry_gdn = [
                                     r for r in (getattr(restored.entry, "gdn_boundaries", None) or ())
                                     if r and 0 < int(r[0]) <= prefix_len
                                 ]
                                 if (
-                                    not any(int(r[0]) == prefix_len for r in entry_gdn)
+                                    not slot_has_mtp
+                                    and exact_full
+                                    and not any(int(r[0]) == prefix_len for r in entry_gdn)
                                     and getattr(restored.entry, "has_recurrent", False)
                                     and getattr(bank, "checkpoint_budget_bytes", None) != 0
                                 ):
@@ -37349,9 +39071,13 @@ class _Qwen4BatchedExecutionDriver:
                             slot_state.kv_len = max(slot_state.kv_len, prefix_len)
                             slot_state.pos_start = max(slot_state.pos_start, prefix_len)
                             slot.metadata["session_cache_hit"] = True
-                            slot.metadata["session_cache_source"] = str(
+                            restored_source = str(
                                 getattr(restored, "cache_source", None) or "ram"
                             )
+                            slot.metadata["session_cache_source"] = restored_source
+                            if restored_source.startswith("ssd") or restored_source == "cold":
+                                slot.metadata["ssd_cache_hit"] = True
+                                slot.metadata["ssd_cached_tokens"] = prefix_len
                             slot.metadata["session_restore_mode"] = str(
                                 getattr(restored, "restore_mode", None) or "clone"
                             )
@@ -37418,6 +39144,19 @@ class _Qwen4BatchedExecutionDriver:
             and shared_boundary > start
         ):
             end = min(end, shared_boundary)
+        sys_end = slot_state.extra.get("_system_segment_end")
+        if sys_end is None:
+            try:
+                from mtplx.checkpoint_anchors import system_segment_end
+
+                sys_end = int(system_segment_end(slot.prompt_ids) or 0)
+            except Exception:
+                sys_end = 0
+            slot_state.extra["_system_segment_end"] = sys_end
+        if sys_end > start and sys_end < end:
+            keys_for_sys = vision.keys if (vision is not None and getattr(vision, "keys", None)) else slot.prompt_ids
+            if not self._v3_boundary_inside_image(keys_for_sys, sys_end):
+                end = sys_end
         chunk = [int(t) for t in slot.prompt_ids[start:end]]
         if not chunk:
             empty_leader = (
@@ -37542,11 +39281,40 @@ class _Qwen4BatchedExecutionDriver:
             and end >= shared_boundary
         )
         bank_entry = None
+        mid_bank = slot_state.extra.get("session_bank")
+        mid_extra_eval: list[Any] = []
+        if mid_bank is not None and end > 0:
+            existing_b = slot_state.extra.get("prompt_gdn_boundaries") or ()
+            last_ckpt_pos = max((int(r[0]) for r in existing_b if r), default=0)
+            mid_step = 4096
+            should_mid_ckpt = (
+                leader_hit_boundary
+                or (sys_end > 0 and end == sys_end)
+                or (end - last_ckpt_pos >= mid_step)
+            )
+            if should_mid_ckpt:
+                mid_hidden = (
+                    mx.contiguous(widened[:, -1:, :])
+                    if (widened is not None and mtp_cache is not None)
+                    else None
+                )
+                self._capture_v3_gdn_checkpoint(
+                    slot,
+                    slot_state,
+                    position=end,
+                    cache=cache,
+                    hidden=mid_hidden,
+                    bank=mid_bank,
+                    logits_contig=None,
+                    vision=vision,
+                    extra_leaves=mid_extra_eval,
+                    is_prompt_end=False,
+                )
         if (
             leader_hit_boundary
             and end == shared_boundary
             and not slot_state.extra.get("_leader_prefix_committed")
-            and slot_state.extra.get("session_bank") is not None
+            and mid_bank is not None
             and slot_state.extra.get("commit_prompt_prefix", True)
         ):
             slot_state.extra["_leader_prefix_committed"] = True
@@ -37554,12 +39322,12 @@ class _Qwen4BatchedExecutionDriver:
             leader_hidden = (
                 mx.contiguous(widened[:, -1:, :]) if widened is not None else None
             )
-            extra_eval = [leader_logits]
+            extra_eval = [leader_logits, *mid_extra_eval]
             if leader_hidden is not None:
                 extra_eval.append(leader_hidden)
             self._materialize_cache_leaves(cache, mtp_cache, extra_eval)
             bank_entry = self._commit_slot_cache_to_bank(
-                bank=slot_state.extra.get("session_bank"),
+                bank=mid_bank,
                 identity=slot_state.extra.get("session_bank_identity") or {},
                 token_ids=(vision.keys if vision is not None else slot.prompt_ids)[:end],
                 cache=cache,
@@ -37567,7 +39335,10 @@ class _Qwen4BatchedExecutionDriver:
                 logits=leader_logits,
                 hidden=leader_hidden,
                 position_base=self._slot_mtp_position_bases.get(sid),
+                gdn_boundaries=slot_state.extra.get("prompt_gdn_boundaries") or None,
             )
+        elif mid_extra_eval:
+            self._materialize_cache_leaves(cache, mtp_cache, [logits, *mid_extra_eval])
         else:
             mx.eval(logits)
         prefix_aux = None
@@ -38336,6 +40107,9 @@ class _Qwen4BatchedExecutionDriver:
                 slot_state.extra.get("capture_final_state", bank is not None)
             )
             memory_stop = getattr(slot_ref, "metadata", {}).get("memory_stop")
+            if memory_stop and slot_ref is not None and isinstance(getattr(slot_ref, "metadata", None), dict):
+                # Never leave an unfunded final state on a memory-stopped slot.
+                slot_ref.metadata.pop("_final_state", None)
             publish = (
                 getattr(slot_ref, "error", None) is None
                 and getattr(slot_ref, "stop_reason", None) not in (StopReason.CANCELLED, StopReason.ERROR)
@@ -38487,7 +40261,10 @@ class _Qwen4BatchedExecutionDriver:
                             if arr is not None
                         ]
                         self._materialize_cache_leaves(slot_cache, slot_mtp_cache, extra_eval)
-                        slot_ref.metadata["_final_state"] = GenerationFinalState(
+                        captured_tokens = list(committed_tokens)
+                        if vision is not None:
+                            captured_tokens[: len(vision.keys)] = vision.keys
+                        final_state_kw: dict[str, Any] = dict(
                             final_trunk_cache=slot_cache,
                             final_logits=final_logits_out,
                             final_hidden=last_hidden,
@@ -38502,10 +40279,35 @@ class _Qwen4BatchedExecutionDriver:
                                 identity.get("mtp_history_policy") or "cycle"
                             ),
                         )
+                        if _callable_accepts_keyword(
+                            GenerationFinalState, "captured_content_token_ids"
+                        ):
+                            final_state_kw["captured_content_token_ids"] = tuple(
+                                int(t) for t in captured_tokens
+                            )
+                        if _callable_accepts_keyword(
+                            GenerationFinalState, "captured_physical_offset"
+                        ):
+                            final_state_kw["captured_physical_offset"] = (
+                                self._cache_offset(slot_cache)
+                            )
+                        final_state_obj = GenerationFinalState(**final_state_kw)
+                        queued_cost = self._pending_retries.pop(sid, None)
+                        if queued_cost is not None:
+                            if getattr(slot_ref, "decode_rounds_run", 0):
+                                queued_cost = self._RetryCost(
+                                    queued_cost.bank,
+                                    queued_cost.checkpoint_bytes,
+                                    queued_cost.entry_bytes,
+                                    shared_bytes=0,
+                                )
+                            self._register_queued_final_checkpoint(final_state_obj, queued_cost)
+                        slot_ref.metadata["_final_state"] = final_state_obj
                     except Exception:
                         pass
             self._live_slots.pop(sid, None)
             self._pending_retries.pop(sid, None)
+            self._active_donor_holds.pop(sid, None)
             self._slot_mtp_position_bases.pop(sid, None)
             slot_state.extra.clear()
             if not self._live_slots and not self._active_slot_ids:
@@ -38555,7 +40357,10 @@ class _ServerV3SchedulerHooks:
 
     @property
     def suspended_solo(self) -> bool:
-        return bool(getattr(_SERIAL_V3_YIELD_TLS, "in_yield", False))
+        return (
+            bool(getattr(_SERIAL_V3_YIELD_TLS, "in_yield", False))
+            or int(getattr(_SERIAL_V3_YIELD_TLS, "suspended_solo_depth", 0) or 0) > 0
+        )
 
     @property
     def suspended_solo_rows(self) -> int:
@@ -38564,6 +40369,33 @@ class _ServerV3SchedulerHooks:
     @property
     def suspended_solo_unread(self) -> int:
         return getattr(_SERIAL_V3_YIELD_TLS, "solo_unread", 0)
+
+    @property
+    def suspended_solo_decoding(self) -> bool:
+        return bool(getattr(_SERIAL_V3_YIELD_TLS, "solo_decoding", False))
+
+    @property
+    def suspended_solo_session_id(self) -> str | None:
+        sid = getattr(_SERIAL_V3_YIELD_TLS, "solo_session_id", None)
+        if sid:
+            return str(sid)
+        stack = getattr(_SERIAL_V3_YIELD_TLS, "suspended_solo_session_ids", None)
+        if isinstance(stack, list) and stack:
+            return str(stack[-1])
+        return None
+
+    @property
+    def suspended_solo_session_ids(self) -> frozenset[str]:
+        ids: set[str] = set()
+        sid = getattr(_SERIAL_V3_YIELD_TLS, "solo_session_id", None)
+        if sid:
+            ids.add(str(sid))
+        stack = getattr(_SERIAL_V3_YIELD_TLS, "suspended_solo_session_ids", None)
+        if isinstance(stack, list):
+            for s in stack:
+                if s:
+                    ids.add(str(s))
+        return frozenset(ids)
 
     @property
     def merged_slot_ids(self) -> tuple[int, ...]:
@@ -38799,31 +40631,43 @@ def _init_v3_scheduler_adapter(
     hooks: Any | None = None,
     max_lanes_override: int | None = None,
     device_profile: Any | None = None,
+    explicit_memory_limit_bytes: int | None = None,
+    headless_max: bool | None = None,
+    resident_floor_bytes: int | None = None,
+    wired_limit_bytes: int | None = None,
+    ple_pinned_metadata_bytes: int | None = None,
     **planner_kwargs: Any,
 ) -> Any | None:
-    """Instantiate planner-priced ``V3ServerSchedulerAdapter.from_memory_plan(...)``."""
-    try:
-        from mtplx.batching.v3_scheduler import (
-            V3ServerSchedulerAdapter,
-            detect_device_work_profile,
-        )
-        from mtplx.engine.contracts import ComputeMode, parse_compute_mode
-        from mtplx.memory_plan import (
-            GIB,
-            ModelMemoryProfile,
-            detect_total_ram_bytes,
-        )
-    except Exception:
-        return None
+    """Instantiate planner-priced ``V3ServerSchedulerAdapter.from_memory_plan(...)``.
+
+    Propagates explicit ``--memory-limit`` / ``max`` (``headless_max``),
+    wired/resident bounds, and pinned PLE metadata into the unified planner,
+    and fails loudly (never silently returning ``None``) if initialization breaks.
+    """
+    from mtplx.batching.v3_scheduler import (
+        V3ServerSchedulerAdapter,
+        detect_device_work_profile,
+    )
+    from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+    from mtplx.memory_plan import (
+        GIB,
+        ModelMemoryProfile,
+        detect_total_ram_bytes,
+        plan_unified_admission,
+        recommended_max_lanes,
+    )
 
     try:
-        if ram_bytes is None:
-            plan = getattr(state, "memory_plan", None)
-            plan_ram = int(getattr(plan, "total_ram_bytes", 0) or 0)
-            ram_bytes = plan_ram if plan_ram > 0 else int(detect_total_ram_bytes() or 0)
-        if not ram_bytes or ram_bytes <= 0:
-            ram_bytes = 16 * GIB
-        ram_gb = max(1.0, float(ram_bytes) / float(GIB))
+        resolved_limits = _resolve_server_memory_plan_inputs(
+            state,
+            ram_bytes=ram_bytes,
+            explicit_memory_limit_bytes=explicit_memory_limit_bytes,
+            headless_max=headless_max,
+            resident_floor_bytes=resident_floor_bytes,
+            wired_limit_bytes=wired_limit_bytes,
+        )
+        physical_ram_bytes = int(resolved_limits["total_ram_bytes"])
+        budget = resolved_limits["memory_budget_bytes"]
 
         cfg = dict(model_config) if isinstance(model_config, Mapping) else {}
         if not cfg:
@@ -38881,7 +40725,12 @@ def _init_v3_scheduler_adapter(
         _profile_bd_bytes = int(
             getattr(_plan_for_profile, "block_drafter_bytes", 0) or 0
         )
-        mem_profile = ModelMemoryProfile(
+        resolved_ple_pinned = (
+            max(0, int(ple_pinned_metadata_bytes))
+            if ple_pinned_metadata_bytes is not None
+            else _ple_pinned_metadata_bytes(state)
+        )
+        profile_kwargs: dict[str, Any] = dict(
             config=cfg,
             model_weights_bytes=weights,
             compute_mode=compute_mode.wire_name,
@@ -38890,6 +40739,9 @@ def _init_v3_scheduler_adapter(
             has_mtp=bool(getattr(getattr(state, "runtime", None), "mtp_enabled", False)),
             block_drafter_bytes=_profile_bd_bytes,
         )
+        if _callable_accepts_keyword(ModelMemoryProfile, "ple_pinned_metadata_bytes"):
+            profile_kwargs["ple_pinned_metadata_bytes"] = int(resolved_ple_pinned)
+        mem_profile = ModelMemoryProfile(**profile_kwargs)
         # Qwen4 batched execution driver creates fresh per-slot KV caches in prefill_fn
         # and does not yet restore KV tensors from CowSlotView pages, so COW prefix
         # skipping must stay disabled there to avoid skipping prefill on shared prefixes.
@@ -38902,12 +40754,88 @@ def _init_v3_scheduler_adapter(
             ).parameters
         except (TypeError, ValueError):
             factory_params = {}
+        factory_has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in factory_params.values()
+        )
         rel_fn = getattr(resolved_hooks, "release_slot", None)
         on_rel_fn = getattr(resolved_hooks, "on_slot_released", None)
         if "release_slot_fn" in factory_params and callable(rel_fn):
             adapter_kwargs.setdefault("release_slot_fn", rel_fn)
         if "on_slot_released" in factory_params and callable(on_rel_fn):
             adapter_kwargs.setdefault("on_slot_released", on_rel_fn)
+
+        def _planner_supports(kw_name: str) -> bool:
+            if (
+                kw_name in factory_params
+                and factory_params[kw_name].kind != inspect.Parameter.VAR_KEYWORD
+            ):
+                return True
+            if not factory_has_var_kw:
+                return False
+            return _callable_accepts_keyword(
+                plan_unified_admission, kw_name
+            ) and _callable_accepts_keyword(recommended_max_lanes, kw_name)
+
+        caps = getattr(state, "metal_memory_caps", None)
+        resolved_headless_max = bool(
+            resolved_limits["headless_max"] or adapter_kwargs.get("headless_max")
+        )
+        resolved_explicit_limit = resolved_limits["explicit_limit_bytes"]
+        resolved_resident_floor = resolved_limits["resident_floor_bytes"]
+        resolved_wired_limit = resolved_limits["wired_limit_bytes"]
+
+        # Keep physical host RAM and tighter memory_budget_bytes separate whenever
+        # the planner accepts memory_budget_bytes (N1); collapse only for legacy
+        # pre-N1 planners without a memory_budget_bytes parameter.
+        if budget is not None and _planner_supports("memory_budget_bytes"):
+            ram_gb = max(1.0, float(physical_ram_bytes) / float(GIB))
+            adapter_kwargs.setdefault("memory_budget_bytes", int(budget))
+        else:
+            effective_ram = (
+                min(physical_ram_bytes, int(budget))
+                if budget is not None
+                else physical_ram_bytes
+            )
+            ram_gb = max(1.0, float(effective_ram) / float(GIB))
+
+        if _planner_supports("headless_max"):
+            adapter_kwargs.setdefault("headless_max", bool(resolved_headless_max))
+        if (
+            resolved_resident_floor is not None
+            and resolved_resident_floor > 0
+            and _planner_supports("resident_floor_bytes")
+        ):
+            adapter_kwargs.setdefault("resident_floor_bytes", int(resolved_resident_floor))
+        if (
+            resolved_wired_limit is not None
+            and resolved_wired_limit > 0
+            and _planner_supports("wired_limit_bytes")
+        ):
+            adapter_kwargs.setdefault("wired_limit_bytes", int(resolved_wired_limit))
+        if resolved_explicit_limit is not None and resolved_explicit_limit > 0:
+            if _planner_supports("explicit_limit_bytes"):
+                adapter_kwargs.setdefault(
+                    "explicit_limit_bytes", int(resolved_explicit_limit)
+                )
+            elif _planner_supports("usable_bytes_override"):
+                adapter_kwargs.setdefault(
+                    "usable_bytes_override", int(resolved_explicit_limit)
+                )
+                if _planner_supports("usable_bytes_explicit"):
+                    adapter_kwargs.setdefault("usable_bytes_explicit", True)
+            elif _planner_supports("explicit_memory_limit_bytes"):
+                adapter_kwargs.setdefault(
+                    "explicit_memory_limit_bytes", int(resolved_explicit_limit)
+                )
+            elif _planner_supports("memory_limit_bytes"):
+                adapter_kwargs.setdefault(
+                    "memory_limit_bytes", int(resolved_explicit_limit)
+                )
+        if _planner_supports("ple_pinned_metadata_bytes"):
+            adapter_kwargs.setdefault(
+                "ple_pinned_metadata_bytes", int(resolved_ple_pinned)
+            )
+
         adapter = V3ServerSchedulerAdapter.from_memory_plan(
             ram_gb=ram_gb,
             model_profile=mem_profile,
@@ -38932,14 +40860,24 @@ def _init_v3_scheduler_adapter(
         if _is_qwen4_driver and getattr(resolved_hooks, "qwen4_driver", None) is not None:
             from mtplx.batching.admission import Qwen4BatchCapacity
 
-            caps = getattr(state, "metal_memory_caps", None) or {}
+            caps_map = caps if isinstance(caps, Mapping) else {}
             adapter.scheduler.qwen4_capacity = Qwen4BatchCapacity.from_plan(
                 adapter.config, cfg, resolved_ctx,
-                growth_guard=resolved_hooks.qwen4_driver.growth_fits if caps.get("memory_limit_bytes") else None,
+                growth_guard=resolved_hooks.qwen4_driver.growth_fits if caps_map.get("memory_limit_bytes") else None,
             )
         return adapter
-    except Exception:
-        return None
+    except Exception as exc:
+        try:
+            state.v3_scheduler_init_error = repr(exc)
+        except Exception:
+            pass
+        LOGGER.error(
+            "V3 scheduler adapter initialization failed: %s", exc, exc_info=True
+        )
+        _startup_line(
+            f"[5/6] ERROR: V3 scheduler initialization failed: {type(exc).__name__}: {exc}"
+        )
+        raise
 
 
 def _load_optional_smode_hook(
@@ -39705,7 +41643,13 @@ def _live_frontier_envelope_fields(
 
 
 def _v3_live_decoding_count(state: Any) -> int:
-    """Count active concurrent V3 decoders so finishing peers never evict their pool."""
+    """Count active concurrent V3 decoders and suspended solo generations.
+
+    Includes suspended solo work (priority preemption handoffs and cooperative
+    V3 yields) so finishing postcommit handoffs defer synchronized ``mlx_cache``
+    cleanup while another solo generation is suspended — even with zero V3
+    routes — while preserving the owner's own settled prefill transition.
+    """
 
     adapter = getattr(state, "v3_scheduler", None)
     scheduler = getattr(adapter, "scheduler", None)
@@ -39717,6 +41661,16 @@ def _v3_live_decoding_count(state: Any) -> int:
     gate = getattr(hooks, "qwen4_concurrency_gate", None)
     if gate is not None:
         count = max(count, int(getattr(gate, "active_v3", 0) or 0))
+    suspended_depth = max(
+        int(getattr(_SERIAL_V3_YIELD_TLS, "suspended_solo_depth", 0) or 0),
+        int(getattr(getattr(state, "model_scheduler", None), "_preemption_depth", 0) or 0),
+    )
+    if (
+        suspended_depth > 0
+        or bool(getattr(_SERIAL_V3_YIELD_TLS, "in_yield", False))
+        or bool(getattr(hooks, "suspended_solo", False))
+    ):
+        count += max(1, suspended_depth)
     return count
 
 
@@ -39789,6 +41743,130 @@ def _clear_mlx_cache_after_request(
         }
     finally:
         if acquired:
+            lock.release()
+
+
+_SETTLED_MLX_CACHE_TRIM_MAX_THRESHOLD_BYTES = 2 * 1024**3
+_SETTLED_MLX_CACHE_TRIM_MIN_THRESHOLD_BYTES = 512 * 1024**2
+_SETTLED_MLX_CACHE_TRIM_FOOTPRINT_FRACTION = 0.65
+
+
+def _maybe_trim_mlx_cache_at_settled_transition(
+    state: Any,
+    *,
+    reason: str,
+    lock_already_held: bool = False,
+) -> dict[str, Any] | None:
+    """Perform ONE measured ``mx.clear_cache()`` at a settled transition when
+    reclaimable ``mlx_cache_bytes`` is large and ``phys_footprint`` is high.
+
+    Never called per decode round and never lowers the permanent MLX cache
+    pool limit for the next prefill. Respects explicit opt-out settings and
+    active concurrent peers.
+    """
+    raw_clear = os.environ.get("MTPLX_CLEAR_CACHE_AFTER_REQUEST")
+    if raw_clear is None:
+        raw_clear = getattr(getattr(state, "args", None), "clear_cache_after_request", None)
+    if str(raw_clear or "auto").strip().lower() in {"0", "false", "no", "off", "never"}:
+        return {"cleared": False, "reason": "disabled", "trigger": reason}
+    raw_settled = (os.environ.get("MTPLX_SETTLED_MLX_CACHE_TRIM") or "1").strip().lower()
+    if raw_settled in {"0", "false", "no", "off", "never"}:
+        return {"cleared": False, "reason": "settled_trim_disabled", "trigger": reason}
+    live_decoders = _v3_live_decoding_count(state)
+    if live_decoders > 0:
+        return {
+            "cleared": False,
+            "reason": "live_decoders_active",
+            "live_decoding_count": live_decoders,
+            "trigger": reason,
+        }
+    if _stream_has_company(state):
+        return {
+            "cleared": False,
+            "reason": "other_streams_open",
+            "trigger": reason,
+        }
+    stats_before = _mlx_allocator_public_stats()
+    cache_before = int(stats_before.get("cache_memory_bytes") or 0)
+    if cache_before <= 0:
+        return None
+    caps = getattr(state, "metal_memory_caps", None)
+    limit = int(caps.get("memory_limit_bytes") or 0) if isinstance(caps, Mapping) else 0
+    if limit <= 0:
+        plan = getattr(state, "memory_plan", None)
+        limit = int(getattr(plan, "usable_bytes", 0) or 0)
+    min_cache = (
+        min(
+            _SETTLED_MLX_CACHE_TRIM_MAX_THRESHOLD_BYTES,
+            max(_SETTLED_MLX_CACHE_TRIM_MIN_THRESHOLD_BYTES, limit // 16),
+        )
+        if limit > 0
+        else _SETTLED_MLX_CACHE_TRIM_MAX_THRESHOLD_BYTES
+    )
+    if cache_before < min_cache:
+        return None
+    footprint_before = phys_footprint_bytes()
+    effective_footprint = footprint_before
+    if effective_footprint is None:
+        active_before = stats_before.get("active_memory_bytes")
+        if isinstance(active_before, int) and active_before > 0:
+            effective_footprint = int(active_before) + cache_before
+    if limit > 0 and (
+        effective_footprint is None
+        or int(effective_footprint) < int(limit * _SETTLED_MLX_CACHE_TRIM_FOOTPRINT_FRACTION)
+    ):
+        return None
+    lock = getattr(state, "lock", None) if not lock_already_held else None
+    acquired = False
+    if lock is not None and hasattr(lock, "acquire"):
+        acquired = bool(lock.acquire(blocking=False))
+        if not acquired:
+            return {"cleared": False, "reason": "model_lock_busy", "trigger": reason}
+    try:
+        try:
+            import mlx.core as mx
+        except Exception as exc:
+            return {
+                "cleared": False,
+                "reason": "mlx_unavailable",
+                "trigger": reason,
+                "error": repr(exc),
+            }
+        started = time.perf_counter()
+        synchronize = getattr(mx, "synchronize", None)
+        if callable(synchronize):
+            synchronize()
+        clear_cache = getattr(mx, "clear_cache", None)
+        if not callable(clear_cache):
+            return {
+                "cleared": False,
+                "reason": "clear_cache_unavailable",
+                "trigger": reason,
+            }
+        clear_cache()
+        elapsed_s = round(time.perf_counter() - started, 6)
+        stats_after = _mlx_allocator_public_stats()
+        cache_after = int(stats_after.get("cache_memory_bytes") or 0)
+        footprint_after = phys_footprint_bytes()
+        return {
+            "cleared": True,
+            "reason": reason,
+            "elapsed_s": elapsed_s,
+            "cache_bytes_before": cache_before,
+            "cache_bytes_after": cache_after,
+            "reclaimed_cache_bytes": max(0, cache_before - cache_after),
+            "phys_footprint_bytes_before": footprint_before,
+            "phys_footprint_bytes_after": footprint_after,
+        }
+    except Exception as exc:
+        return {
+            "cleared": False,
+            "reason": "clear_cache_error",
+            "trigger": reason,
+            "error": repr(exc),
+        }
+    finally:
+        if acquired and lock is not None:
             lock.release()
 
 
@@ -43279,12 +45357,26 @@ def _generation_final_postcommit_compatibility(
             "mode": "unsafe",
             "reason": "generated_token_mismatch",
         }
-    final_token_ids = [int(token) for token in prompt_ids] + final_generated_tokens
+    effective_prompt_ids = (
+        generated.get(_CANONICAL_PROMPT_IDS_KEY) or prompt_ids
+    )
+    final_token_ids = [int(token) for token in effective_prompt_ids] + final_generated_tokens
     if not final_token_ids:
         return {"safe": False, "mode": "unsafe", "reason": "empty_generation_boundary"}
+    trunk_offset = _cache_offset_if_available(
+        getattr(final_state, "final_trunk_cache", None)
+    )
+    if trunk_offset is not None and int(trunk_offset) != len(final_token_ids):
+        return {
+            "safe": False,
+            "mode": "unsafe",
+            "reason": "trunk_cache_offset_mismatch",
+            "trunk_offset": int(trunk_offset),
+            "generation_boundary_tokens": len(final_token_ids),
+        }
     unguessed = _live_state_without_guess(
         state,
-        prompt_ids=prompt_ids,
+        prompt_ids=effective_prompt_ids,
         written=final_generated_tokens,
         prompt_vision_splice=prompt_vision_splice,
     )
@@ -43628,6 +45720,13 @@ def _generation_final_bank_values(
     )
     rf_snap = getattr(final_state, "reply_fold_snapshot", None)
     aux_map: dict[int, dict[Any, Any]] = {}
+    permanent_pins = tuple(
+        int(p)
+        for p in (getattr(final_state, "pinned_boundaries", None) or ())
+        if 0 < int(p) <= len(values["token_ids"])
+    )
+    if permanent_pins:
+        values["pinned_boundaries"] = permanent_pins
     if rf_snap is not None and len(values["token_ids"]) == int(rf_snap.token_count):
         from mtplx.cache_state import snapshot_untrimmable_cache
         from mtplx.checkpoint_anchors import register_reply_end_boundary
@@ -43640,7 +45739,15 @@ def _generation_final_bank_values(
             reply_fold=rf_snap,
             boundary_aux_state=aux_map,
         )
-        values["pinned_boundaries"] = (int(rf_snap.token_count),)
+        # Reply-end anchors rotate with the conversation under the byte budget
+        # instead of freezing permanent checkpoint slots after turn 8.
+        # Only emit the rotatable_pinned_boundaries kwarg when the target bank's
+        # put() accepts it (defensive compatibility before N6 lands); in both
+        # cases reply ends are NEVER placed into permanent pinned_boundaries.
+        _target_bank = getattr(getattr(state, "sessions", None), "bank", None)
+        _target_put = getattr(_target_bank, "put", None)
+        if _target_put is None or _callable_accepts_keyword(_target_put, "rotatable_pinned_boundaries"):
+            values["rotatable_pinned_boundaries"] = (int(rf_snap.token_count),)
     packed_bd_ring = getattr(final_state, "final_block_draft_ring", None)
     if isinstance(packed_bd_ring, Mapping):
         try:
@@ -44068,6 +46175,18 @@ def _prompt_boundary_bank_token_ids(
     return (None, "vision_prompt_bank_key_unavailable") if has_images else (raw, None)
 
 
+def _release_v3_queued_final_checkpoint(final_state: Any) -> None:
+    """Idempotently release any pending V3 checkpoint byte charge held by ``final_state``."""
+    if final_state is None:
+        return
+    release_fn = getattr(final_state, "_v3_checkpoint_release", None)
+    if callable(release_fn):
+        try:
+            release_fn()
+        except Exception:
+            pass
+
+
 def _store_generation_final_history_snapshot(
     state: ServerState,
     *,
@@ -44086,8 +46205,10 @@ def _store_generation_final_history_snapshot(
     strip_tool_call_preamble_text: bool = False,
     session: Any | None = None,
     prompt_vision_splice: Any = _PROMPT_SPLICE_UNKNOWN,
+    _from_priority_queue: bool = False,
 ) -> dict[str, Any]:
     if session_id is None:
+        _release_v3_queued_final_checkpoint(generated.get("_final_state"))
         return {"stored": False, "mode": "unsafe", "reason": "no_session_id"}
     if session is None:
         # Fast-final callers carry only session_id; resolve the live session
@@ -44105,9 +46226,10 @@ def _store_generation_final_history_snapshot(
     # vision tower, the tokenizer, or the bank put was the slow half.
     timing: dict[str, Any] = {}
     started = time.perf_counter()
+    effective_prompt_ids = generated.get(_CANONICAL_PROMPT_IDS_KEY) or prompt_ids
     compatibility = _generation_final_postcommit_compatibility(
         state,
-        prompt_ids=prompt_ids,
+        prompt_ids=effective_prompt_ids,
         generated=generated,
         messages=messages,
         assistant_content=assistant_content,
@@ -44130,7 +46252,7 @@ def _store_generation_final_history_snapshot(
     if not bool(compatibility.get("safe")) and not prompt_boundary_safe:
         kept = _live_state_over_prediction(
             compatibility,
-            prompt_ids=prompt_ids,
+            prompt_ids=effective_prompt_ids,
             generated=generated,
             prompt_vision_splice=prompt_vision_splice,
             thinking_enabled=thinking_enabled,
@@ -44139,7 +46261,7 @@ def _store_generation_final_history_snapshot(
             kept = _partial_snapshot_on_history_mismatch(
                 state,
                 compatibility,
-                prompt_ids=prompt_ids,
+                prompt_ids=effective_prompt_ids,
                 generated=generated,
                 prompt_vision_splice=prompt_vision_splice,
                 thinking_enabled=thinking_enabled,
@@ -44149,7 +46271,7 @@ def _store_generation_final_history_snapshot(
     prompt_boundary_ids: list[int] | None = None
     if prompt_boundary_safe:
         prompt_boundary_ids, fail_reason = _prompt_boundary_bank_token_ids(
-            prompt_ids, messages=messages, compatibility=compatibility,
+            effective_prompt_ids, messages=messages, compatibility=compatibility,
             prompt_vision_splice=prompt_vision_splice,
         )
         if prompt_boundary_ids is None:
@@ -44178,9 +46300,10 @@ def _store_generation_final_history_snapshot(
         # "retokenized_history" with no record of WHY the O(1) snapshot
         # was refused every time.
         _flight(state).pc(session_id, {"action": "generation_final", **outcome})
+        _release_v3_queued_final_checkpoint(final_state)
         return outcome
     bank_token_ids = (
-        prompt_boundary_ids if prompt_boundary_ids is not None else (compatibility.get("token_ids") or prompt_ids)
+        prompt_boundary_ids if prompt_boundary_ids is not None else (compatibility.get("token_ids") or effective_prompt_ids)
     )
     finish_reply = (
         getattr(final_state, "finish_inkling_reply", None)
@@ -44191,7 +46314,7 @@ def _store_generation_final_history_snapshot(
         # check returns content-keyed ids for prompt plus answer, the same
         # length as the raw ids; compared with the raw prompt they parted at
         # the first image pad and every checkpoint after it was dropped.
-        prompt_ids=bank_token_ids[: len(prompt_ids)],
+        prompt_ids=bank_token_ids[: len(effective_prompt_ids)],
         final_token_ids=bank_token_ids,
         prefer_prompt_boundary=bool(compatibility.get("use_prompt_boundary")),
     )
@@ -44199,8 +46322,55 @@ def _store_generation_final_history_snapshot(
         bank_values = _generation_final_bank_values(state, final_state, **bank_args)
     lock_started = time.perf_counter()
     acquired = state.lock.acquire(blocking=False)
+    if not acquired:
+        owner_sched = getattr(state, "model_scheduler", None)
+        submit_fg = getattr(owner_sched, "submit_foreground", None)
+        is_owner = getattr(owner_sched, "is_owner_thread", None)
+        on_owner_thread = bool(is_owner()) if callable(is_owner) else False
+        if (
+            not _from_priority_queue
+            and owner_sched is not None
+            and callable(submit_fg)
+            and callable(is_owner)
+            and not on_owner_thread
+        ):
+            # Reuse the existing priority final queue & owner preemption handoff
+            # instead of dropping a ready-to-bank commit on a nonblocking miss.
+            # Never wait on a scheduler future from its own owner thread.
+            return _submit_foreground_model_work(
+                state,
+                lambda: _store_generation_final_history_snapshot(
+                    state,
+                    session_id=session_id,
+                    prompt_ids=prompt_ids,
+                    generated=generated,
+                    messages=messages,
+                    assistant_content=assistant_content,
+                    assistant_tool_calls=assistant_tool_calls,
+                    thinking_enabled=thinking_enabled,
+                    reasoning_effort=reasoning_effort,
+                    policy_fingerprint=policy_fingerprint,
+                    tool_specs=tool_specs,
+                    keep_live_ref=keep_live_ref,
+                    tool_prompt_mode=tool_prompt_mode,
+                    strip_tool_call_preamble_text=strip_tool_call_preamble_text,
+                    session=session,
+                    prompt_vision_splice=prompt_vision_splice,
+                    _from_priority_queue=True,
+                ),
+                batch_key=f"postcommit.stream.final:{session_id or 'stateless'}",
+                priority=_V3_FINAL_COMMIT_PRIORITY,
+            ).result()
+        # Already on the owner thread (or without a live scheduler): wait
+        # briefly for any transient contender instead of dropping the commit.
+        wait_s = min(0.5, max(0.05, float(STREAM_COMMIT_WAIT_MAX_S or 0.5)))
+        try:
+            acquired = bool(state.lock.acquire(timeout=wait_s))
+        except TypeError:
+            acquired = False
     _record_phase(timing, "lock_wait_s", lock_started)
     if not acquired:
+        _release_v3_queued_final_checkpoint(final_state)
         return {
             "stored": False,
             "mode": "unsafe",
@@ -44246,7 +46416,12 @@ def _store_generation_final_history_snapshot(
             **bank_values,
             **bank_metadata,
         )
-        for _opt_kw in ("boundary_logits", "boundary_aux_state", "pinned_boundaries"):
+        for _opt_kw in (
+            "boundary_logits",
+            "boundary_aux_state",
+            "pinned_boundaries",
+            "rotatable_pinned_boundaries",
+        ):
             if _opt_kw in put_kwargs and not _callable_accepts_keyword(bank.put, _opt_kw):
                 put_kwargs.pop(_opt_kw, None)
         # The bank's own per-phase receipt (trunk snapshot, entry build,
@@ -44259,7 +46434,14 @@ def _store_generation_final_history_snapshot(
         _record_phase(timing, "put_s", phase_started)
         if put_timing:
             timing["put"] = put_timing
+        if entry is not None:
+            settled_trim = _maybe_trim_mlx_cache_at_settled_transition(
+                state, reason="postcommit_settled", lock_already_held=True
+            )
+            if settled_trim is not None and settled_trim.get("cleared"):
+                timing["settled_mlx_cache_trim"] = settled_trim
     finally:
+        _release_v3_queued_final_checkpoint(final_state)
         state.lock.release()
     if entry is None:
         outcome = {
@@ -47013,12 +49195,17 @@ def _build_mtp_batch_session_hooks(
             for entry, matched in sorted(
                 candidates, key=lambda item: -int(item[1])
             ):
+                restore_kw: dict[str, Any] = {
+                    "mode": "clone",
+                    "cache_factory": cache_factory,
+                }
+                if _callable_accepts_keyword(restore_fn, "commit_hit"):
+                    restore_kw["commit_hit"] = False
                 restored = restore_fn(
                     rt,
                     entry,
                     int(matched),
-                    mode="clone",
-                    cache_factory=cache_factory,
+                    **restore_kw,
                 )
                 if restored is None:
                     continue
@@ -48567,6 +50754,69 @@ def _v3_shared_prefix_tokens_for_request(
     return None
 
 
+def _is_memory_stop_exception(exc: BaseException) -> bool:
+    """True for structured HTTP 507 / memory-stop refusals that must never be swallowed."""
+    if isinstance(exc, HTTPException):
+        if int(getattr(exc, "status_code", 0) or 0) == 507:
+            return True
+        detail = getattr(exc, "detail", None)
+        if isinstance(detail, Mapping):
+            if str(detail.get("code") or "") == "insufficient_memory":
+                return True
+            if str(detail.get("error") or "") in {
+                "qwen4_cache_growth_refused",
+                "v3_scheduler_admission_refused",
+            }:
+                return True
+    return type(exc).__name__ in {
+        "ZeroBudgetRefusalError",
+        "V3AdmissionRefusalError",
+    }
+
+
+def _v3_memory_stop_http_exception(
+    state: ServerState,
+    memory_stop: Mapping[str, Any],
+    *,
+    request_id: str,
+    completion_tokens: int = 0,
+) -> HTTPException:
+    """Explicit 507 for a V3 slot stopped on ``qwen4_cache_growth_refused``.
+
+    Preserves surviving sibling slots (does NOT call ``_shed_after_allocation_failure``)
+    and routes straight to HTTP 507 (pre-headers/non-stream) or an explicit SSE
+    error frame (post-tokens) instead of falling through to ``finish_reason="length"``
+    or ``"stop"``.
+    """
+    stop_payload = dict(memory_stop)
+    reason = str(stop_payload.get("reason") or "qwen4_cache_growth_refused")
+    tokens = max(int(completion_tokens or 0), int(stop_payload.get("completion_tokens") or 0))
+    stop_payload["completion_tokens"] = tokens
+    _record_guard_event(
+        state, {"action": "answer_memory_stop", "request_id": request_id, **stop_payload}
+    )
+    LOGGER.warning("Qwen4 answer ended at a cache growth boundary: %s", stop_payload)
+    message = (
+        f"insufficient memory: {_memory_stop_message(stop_payload)} "
+        f"({reason})."
+    )
+    return HTTPException(
+        status_code=507,
+        detail={
+            "message": message,
+            "code": "insufficient_memory",
+            "error": reason,
+            "memory": {
+                "action": "answer_memory_stop",
+                "phase": "decode",
+                "request_id": request_id,
+                **stop_payload,
+            },
+            "completion_tokens": tokens,
+        },
+    )
+
+
 def _run_v3_scheduler_generation_dispatched(
     state: ServerState,
     prompt_ids: list[int],
@@ -48869,9 +51119,20 @@ def _run_v3_scheduler_generation_dispatched(
         "v3_capacity_waits": int(slot.metadata.get("v3_capacity_waits", 0)),
     }
     if memory_stop := slot.metadata.get("memory_stop"):
-        v3_slot_stats["memory_stop"] = memory_stop
-        _record_guard_event(state, {"action": "answer_memory_stop", "request_id": req_id, **memory_stop})
-        LOGGER.warning("Qwen4 answer ended at a cache growth boundary: %s", memory_stop)
+        emitted_so_far = [int(t) for t in (getattr(slot, "emitted_tokens", None) or ())]
+        stopped_tokens = max(
+            len(emitted_so_far),
+            int(getattr(slot, "tokens_generated", 0) or 0),
+            int(memory_stop.get("completion_tokens") or 0)
+            if isinstance(memory_stop, Mapping)
+            else 0,
+        )
+        raise _v3_memory_stop_http_exception(
+            state,
+            memory_stop if isinstance(memory_stop, Mapping) else {"reason": str(memory_stop)},
+            request_id=req_id,
+            completion_tokens=stopped_tokens,
+        )
     if "qwen4_mtp_receipt" in slot.metadata:
         from mtplx.batching.qwen4_mtp import request_stats
 
@@ -48951,6 +51212,8 @@ def _run_v3_scheduler_generation_dispatched(
         "new_prefill_tokens": max(0, len(prompt_ids) - restored),
         "cache_source": cache_source,
         "session_cache_hit": cache_hit,
+        "ssd_cache_hit": bool(slot.metadata.get("ssd_cache_hit", False)),
+        "ssd_cached_tokens": int(slot.metadata.get("ssd_cached_tokens") or 0),
         "cache_miss_reason": miss_reason,
         "session_restore_mode": restore_mode,
         "session_final_state_banked_tokens": int(
@@ -49010,6 +51273,11 @@ def _run_v3_scheduler_generation_dispatched(
         }
     envelope.update(v3_slot_stats)
     # Same process-wide allocator snapshot as solo completions, once per turn.
+    settled_trim = _maybe_trim_mlx_cache_at_settled_transition(
+        state, reason="v3_request_settled", lock_already_held=False
+    )
+    if settled_trim is not None:
+        envelope["mlx_cache_cleanup"] = settled_trim
     envelope.update(_mlx_allocator_public_stats())
     if request_observability:
         envelope.update(request_observability)
@@ -49705,6 +51973,7 @@ def _run_generation_steps(
     prefill_chunk_tokens: int | None = None,
     first_token_logprobs_top_k: int | None = None,
     stream_mode: bool = False,
+    live_handover: Any | None = None,
 ) -> Any:
     """The body of one generation (``_run_generation`` drives it; a generator).
 
@@ -49824,20 +52093,42 @@ def _run_generation_steps(
             ttft_clock.detail("scheduler", _json_safe(_receipt))
 
     _active_yield_sinks: dict[str, Any] = {"live": None, "tape": None}
+    _solo_decode_clock: dict[str, Any] = {"resume_s": None, "first_token_seen": False}
 
     def record_tokens(new_tokens: list[int]) -> None:
         now = time.perf_counter()
         if ttft_clock is not None and not token_times:
             ttft_clock.mark("engine_first_token", now)
+        if not _solo_decode_clock["first_token_seen"]:
+            _solo_decode_clock["first_token_seen"] = True
+            # First emitted token immediately follows prefill (already reported
+            # via _yield_after_read): never charge prefill time as decode.
+            decode_elapsed_s = 0.0
+        else:
+            prev_resume = _solo_decode_clock["resume_s"]
+            decode_elapsed_s = (
+                max(0.0, now - float(prev_resume))
+                if prev_resume is not None
+                else 0.0
+            )
         token_times.extend([now for _token in new_tokens])
         if token_callback is not None:
             token_callback(new_tokens)
         if not stream_mode:
-            _maybe_yield_serial_to_v3_step(
-                state,
-                live_decode_sink=_active_yield_sinks["live"],
-                route_tape_sink=_active_yield_sinks["tape"],
-            )
+            try:
+                _maybe_yield_serial_to_v3_step(
+                    state,
+                    live_decode_sink=_active_yield_sinks["live"],
+                    route_tape_sink=_active_yield_sinks["tape"],
+                    decode_elapsed_s=decode_elapsed_s,
+                    solo_session_id=session_id,
+                )
+            finally:
+                # Reset after peer work finishes so peer time is strictly
+                # excluded from the next settled solo decode window.
+                _solo_decode_clock["resume_s"] = time.perf_counter()
+        else:
+            _solo_decode_clock["resume_s"] = time.perf_counter()
 
     blank_retry_budget = max(0, int(state.args.blank_retry_attempts))
     response_is_streaming = (
@@ -49879,6 +52170,8 @@ def _run_generation_steps(
     for attempt in range(max_attempts):
         # Usage and TTFT describe the returned attempt, not discarded ones.
         token_times.clear()
+        _solo_decode_clock["resume_s"] = None
+        _solo_decode_clock["first_token_seen"] = False
         if attempt and ttft_clock is not None:
             ttft_clock.discard_attempt("blank_retry")
         generation_seed, seed_is_explicit = _resolve_seed(state, seed)
@@ -50124,21 +52417,86 @@ def _run_generation_steps(
             # check when the forwards are done.
             _outer_prefill_callback = prefill_callback
 
-            def _yield_after_read(elapsed_s: float) -> None:
+            def _yield_after_read(
+                elapsed_s: float,
+                *,
+                tokens: int = 0,
+                compute_elapsed_s: float | None = None,
+                non_compute_elapsed_s: float = 0.0,
+                is_compile_or_io_outlier: bool = False,
+            ) -> None:
+                if float(elapsed_s or 0.0) > 0.0:
+                    _record_v3_external_prefill_feedback(
+                        state,
+                        float(elapsed_s),
+                        tokens=int(tokens or 0),
+                        compute_elapsed_s=compute_elapsed_s,
+                        non_compute_elapsed_s=non_compute_elapsed_s,
+                        is_compile_or_io_outlier=is_compile_or_io_outlier,
+                    )
                 _maybe_yield_serial_to_v3_step(
                     state,
                     live_decode_sink=_active_yield_sinks["live"],
                     route_tape_sink=_active_yield_sinks["tape"],
                     prefill_elapsed_s=elapsed_s,
                     prefill_remaining=max(0, len(prompt_ids) - (prefill_system_guard.tokens_done or 0)),
+                    solo_session_id=session_id,
                 )
 
+            _settled_prefill_trimmed = False
+
             def _guarded_prefill_callback(payload: dict[str, Any]) -> None:
+                nonlocal _settled_prefill_trimmed
                 prefill_system_guard.note_prefill_progress(payload)
                 if _outer_prefill_callback is not None:
                     _outer_prefill_callback(payload)
+                phase_name = str(payload.get("phase") or "")
+                if (
+                    not stream_mode
+                    and not _settled_prefill_trimmed
+                    and phase_name == "completed"
+                ):
+                    _settled_prefill_trimmed = True
+                    _maybe_trim_mlx_cache_at_settled_transition(
+                        state, reason="prefill_settled", lock_already_held=True
+                    )
                 if not stream_mode:
-                    _yield_after_read(float(payload.get("chunk_elapsed_s") or 0))
+                    chunk_elapsed = float(payload.get("chunk_elapsed_s") or 0.0)
+                    chunk_tokens = (
+                        max(
+                            0,
+                            int(
+                                payload.get("chunk_size")
+                                or payload.get("chunk_tokens")
+                                or 0
+                            ),
+                        )
+                        if phase_name == "chunk"
+                        else 0
+                    )
+                    raw_compute = payload.get(
+                        "chunk_compute_elapsed_s",
+                        payload.get("compute_elapsed_s"),
+                    )
+                    raw_non_compute = payload.get(
+                        "chunk_non_compute_elapsed_s",
+                        payload.get("non_compute_elapsed_s"),
+                    )
+                    raw_outlier = payload.get(
+                        "chunk_is_compile_or_io_outlier",
+                        payload.get("is_compile_or_io_outlier"),
+                    )
+                    _yield_after_read(
+                        chunk_elapsed,
+                        tokens=chunk_tokens,
+                        compute_elapsed_s=(
+                            float(raw_compute) if raw_compute is not None else None
+                        ),
+                        non_compute_elapsed_s=float(raw_non_compute or 0.0),
+                        is_compile_or_io_outlier=bool(raw_outlier),
+                    )
+                if phase_name == "completed":
+                    _solo_decode_clock["resume_s"] = time.perf_counter()
             # Install the per-request live decode sink (flight recorder) so
             # _DecodeTrace publishes by-depth acceptance at 1 Hz mid-request.
             # Owner-thread module slot; cleared in the lock-release finally.
@@ -50232,6 +52590,7 @@ def _run_generation_steps(
                     state,
                     live_decode_sink=_live_decode_sink,
                     route_tape_sink=_emit_route_tape,
+                    solo_session_id=session_id,
                 ),
             ):
                 constraint = (
@@ -50245,10 +52604,19 @@ def _run_generation_steps(
                     _note_in_flight_speculation(state, _rt_rid, "off")
                     if vision_splice is not None:
                         vision_splice.reset()
+                    ar_extra_kw: dict[str, Any] = {}
+                    if vision_splice is not None:
+                        ar_extra_kw["vision_splice"] = vision_splice
+                    if (
+                        attempt == 0
+                        and live_handover is not None
+                        and _callable_accepts_keyword(generate_ar, "live_handover")
+                    ):
+                        ar_extra_kw["live_handover"] = live_handover
                     out = generate_ar(
                         state.runtime,
                         prompt_ids,
-                        **({"vision_splice": vision_splice} if vision_splice is not None else {}),
+                        **ar_extra_kw,
                         max_tokens=response_max,
                         sampler=sampler,
                         seed=generation_seed,
@@ -50379,6 +52747,12 @@ def _run_generation_steps(
                         compute_mode=getattr(state, "compute_mode", None),
                         speculation_mode=getattr(state.args, "speculation", None),
                     )
+                    if (
+                        attempt == 0
+                        and live_handover is not None
+                        and _callable_accepts_keyword(generate_mtpk, "live_handover")
+                    ):
+                        mtpk_kwargs["live_handover"] = live_handover
                     _backend_id = getattr(state.runtime, "backend_id", None)
                     _ink_spec_cb = None
                     if _backend_id == "inkling2_loop":
@@ -50608,7 +52982,12 @@ def _run_generation_steps(
                 final_state,
                 token_count=len(bank_token_ids),
             )
-            for _opt_kw in ("boundary_logits", "boundary_aux_state", "pinned_boundaries"):
+            for _opt_kw in (
+                "boundary_logits",
+                "boundary_aux_state",
+                "pinned_boundaries",
+                "rotatable_pinned_boundaries",
+            ):
                 if _opt_kw in bank_values and not _callable_accepts_keyword(session_bank.put, _opt_kw):
                     bank_values.pop(_opt_kw, None)
             final_entry = session_bank.put(
@@ -50623,6 +53002,11 @@ def _run_generation_steps(
                 **bank_values,
                 **bank_metadata,
             )
+            if final_entry is not None:
+                try:
+                    setattr(final_state, "banked_to_session_bank", True)
+                except Exception:
+                    pass
             # The state that wrote the answer, banked under what it wrote: the
             # postcommit reads this to know the next turn needs no re-read.
             stats["session_final_state_banked_tokens"] = (
@@ -53591,6 +55975,1031 @@ def _split_reasoning_for_completion_repair(
     if opened_in_prompt:
         return _strip_inkling_channel_markers(first_text), ""
     return "", _strip_inkling_channel_markers(first_text)
+
+
+_CANONICAL_PROMPT_IDS_KEY = "_canonical_prompt_ids"
+_CANONICAL_REPAIRED_SEQUENCE_KEY = "_canonical_repaired_sequence"
+
+
+def _all_trimmable_cache_offsets(cache: Any) -> tuple[bool, int | None]:
+    """Return ``(consistent, offset)`` across every offset-bearing trimmable layer."""
+    if not cache or isinstance(cache, (str, bytes)):
+        return True, None
+    try:
+        layers = list(cache)
+    except TypeError:
+        layers = [cache]
+    offsets: list[int] = []
+    for entry in layers:
+        if entry is None:
+            continue
+        kv = getattr(entry, "kv", None)
+        if kv is not None and hasattr(kv, "offset"):
+            is_trim_kv = getattr(kv, "is_trimmable", None)
+            if not (callable(is_trim_kv) and not is_trim_kv()):
+                try:
+                    off = getattr(kv, "offset")
+                    if isinstance(off, int) and not isinstance(off, bool):
+                        offsets.append(int(off))
+                except Exception:
+                    return False, None
+        if hasattr(entry, "offset"):
+            is_trim = getattr(entry, "is_trimmable", None)
+            if not (callable(is_trim) and not is_trim()):
+                try:
+                    off = getattr(entry, "offset")
+                    if isinstance(off, int) and not isinstance(off, bool):
+                        offsets.append(int(off))
+                except Exception:
+                    return False, None
+    if not offsets:
+        return True, None
+    lo = min(offsets)
+    if lo != max(offsets):
+        return False, None
+    return True, lo
+
+
+def _cache_offset_if_available(cache: Any) -> int | None:
+    """Return consistent physical KV offset from a live cache sequence, or None."""
+    ok, off = _all_trimmable_cache_offsets(cache)
+    if not ok:
+        return -1
+    return off
+
+
+def _eval_cache_mlx_leaves(cache: Any) -> None:
+    """Materialize lazy MLX arrays on a cache before handing it across threads."""
+    if not isinstance(cache, (list, tuple)):
+        return
+    try:
+        import mlx.core as mx
+    except Exception:
+        return
+    leaves: list[Any] = []
+
+    def _collect(val: Any) -> None:
+        if isinstance(val, mx.array):
+            leaves.append(val)
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                _collect(item)
+        elif isinstance(val, dict):
+            for item in val.values():
+                _collect(item)
+
+    for layer in cache:
+        if layer is None:
+            continue
+        _collect(getattr(layer, "state", None))
+    if leaves:
+        mx.eval(*leaves)
+
+
+def _clone_cache_private(cache: Any, factory: Any) -> Any | None:
+    """Create a genuine private clone via ``snapshot_cache`` + ``restore_cache(cache, snapshot)``."""
+    if cache is None or not callable(factory):
+        return None
+    from mtplx.cache_state import restore_cache, snapshot_cache
+
+    snap = snapshot_cache(cache)
+    cloned = factory()
+    if not cloned:
+        return None
+    restore_cache(cloned, snap)
+    _eval_cache_mlx_leaves(cloned)
+    return cloned
+
+
+def _cache_is_banked_live_lease(session_bank: Any, cache: Any) -> bool:
+    """True when ``cache`` is currently referenced as a live lease inside ``session_bank``."""
+    if session_bank is None or cache is None:
+        return False
+    entries = getattr(session_bank, "_entries", None)
+    if not isinstance(entries, Mapping):
+        return False
+    try:
+        for entry in list(entries.values()):
+            if getattr(entry, "cache_ref", None) is cache:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+_MODEL_OWNER_EXEC_TLS = threading.local()
+
+
+def _run_on_model_owner(state: Any, fn: Callable[[], Any], *, batch_key: str) -> Any:
+    """Run ``fn`` on the model owner thread under ``state.lock`` when a scheduler or executor exists."""
+    owner_sched = getattr(state, "model_scheduler", None)
+    submit_fg = getattr(owner_sched, "submit_foreground", None) if owner_sched is not None else None
+    is_owner = getattr(owner_sched, "is_owner_thread", None) if owner_sched is not None else None
+    lock = getattr(state, "lock", None)
+
+    def _owner_body() -> Any:
+        prev = bool(getattr(_MODEL_OWNER_EXEC_TLS, "active", False))
+        _MODEL_OWNER_EXEC_TLS.active = True
+        try:
+            if lock is not None and hasattr(lock, "acquire"):
+                with lock:
+                    return fn()
+            return fn()
+        finally:
+            _MODEL_OWNER_EXEC_TLS.active = prev
+
+    if (
+        owner_sched is not None
+        and callable(submit_fg)
+        and callable(is_owner)
+        and not getattr(owner_sched, "_closed", False)
+        and not bool(is_owner())
+    ):
+        return _submit_foreground_model_work(
+            state,
+            _owner_body,
+            batch_key=batch_key,
+        ).result()
+    gen_exec = getattr(state, "generation_executor", None)
+    if (
+        owner_sched is None
+        and gen_exec is not None
+        and callable(getattr(gen_exec, "submit", None))
+        and not bool(getattr(gen_exec, "_shutdown", False))
+        and not bool(getattr(_MODEL_OWNER_EXEC_TLS, "active", False))
+    ):
+        return _submit_foreground_model_work(
+            state,
+            _owner_body,
+            batch_key=batch_key,
+        ).result()
+    return fn()
+
+
+def _repair_mtp_cache_aligned(mtp_cache: Any, *, token_count: int) -> bool:
+    """Verify an MTP draft history cache aligns with ``token_count``."""
+    if mtp_cache is None:
+        return False
+    mtp_off = _cache_offset_if_available(mtp_cache)
+    if mtp_off is None:
+        return True
+    expected = max(0, int(token_count) - 1)
+    if mtp_off == expected:
+        return True
+    if mtp_off <= 0 or mtp_off > expected:
+        return False
+    try:
+        first_layer = mtp_cache[0]
+        base = getattr(first_layer, "_mtplx_mtp_position_base", None)
+        if isinstance(base, int) and base > 0 and (mtp_off + base) == expected:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _repair_block_draft_ring_aligned(ring: Any, *, token_count: int) -> dict[str, Any] | None:
+    """Return a copy of ``ring`` only when it aligns with ``token_count``."""
+    if not isinstance(ring, Mapping):
+        return None
+    try:
+        from mtplx.block_draft.serve_loop import _packed_ring_covers_length
+
+        if _packed_ring_covers_length(ring, int(token_count)):
+            return dict(ring)
+    except Exception:
+        end = ring.get("end")
+        if isinstance(end, int) and int(end) == int(token_count):
+            return dict(ring)
+    return None
+
+
+def _rewind_private_cache_to_checkpoint(
+    trunk_cache: Any,
+    *,
+    target_pos: int,
+    checkpoint_snapshot: Any,
+) -> bool:
+    """Validate and rewind a private cache in place to a verified recurrent checkpoint."""
+    if not isinstance(trunk_cache, list) or not trunk_cache or checkpoint_snapshot is None:
+        return False
+    from mtplx.cache_state import (
+        _is_trimmable,
+        restore_cache,
+        validate_cache_snapshot_for_restore,
+    )
+
+    try:
+        validate_cache_snapshot_for_restore(trunk_cache, checkpoint_snapshot)
+    except Exception:
+        return False
+    trims: list[tuple[Any, int]] = []
+    for layer in trunk_cache:
+        if layer is None or not _is_trimmable(layer):
+            continue
+        target_layer = getattr(layer, "kv", None)
+        if target_layer is None or not hasattr(target_layer, "offset"):
+            target_layer = layer
+        if not hasattr(target_layer, "offset"):
+            continue
+        off = getattr(target_layer, "offset", None)
+        if not isinstance(off, int) or isinstance(off, bool) or off < int(target_pos):
+            return False
+        delta = int(off) - int(target_pos)
+        if delta > 0:
+            trim_fn = getattr(layer, "trim", None) or getattr(target_layer, "trim", None)
+            if not callable(trim_fn):
+                return False
+            trims.append((trim_fn, delta))
+    for trim_fn, delta in trims:
+        trimmed = int(trim_fn(delta))
+        if trimmed != delta:
+            return False
+    restore_cache(trunk_cache, checkpoint_snapshot)
+    _eval_cache_mlx_leaves(trunk_cache)
+    ok, phys = _all_trimmable_cache_offsets(trunk_cache)
+    return bool(ok and (phys is None or int(phys) == int(target_pos)))
+
+
+from types import SimpleNamespace
+
+from mtplx.session_bank import SessionBank as _SessionBankBase
+
+
+class _RepairHandoverSessionBank(_SessionBankBase):
+    """Non-destructive ``SessionBank`` overlay for one stop-token-safe repair pass.
+
+    Serves Pass 1's already-validated private cache (unbanked or privately cloned)
+    to Pass 2 — including ``restore_plan`` for suffix-only admission pricing —
+    while leaving ``delegate`` and its prior valid session lease untouched if
+    Pass 2 cancels or fails.
+    """
+
+    def __init__(
+        self,
+        delegate: Any,
+        *,
+        staged: dict[str, Any],
+        clone_on_consume: bool = False,
+    ) -> None:
+        # Deliberately skip SessionBank.__init__: this is a lightweight proxy
+        # over ``delegate`` that satisfies ``isinstance(..., SessionBank)``.
+        object.__setattr__(self, "_delegate", delegate)
+        object.__setattr__(self, "_staged", dict(staged))
+        object.__setattr__(self, "_clone_on_consume", bool(clone_on_consume))
+        object.__setattr__(self, "_consumed", False)
+        object.__setattr__(self, "_staged_entry", None)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_delegate"), name)
+
+    def _matches_staged(self, token_ids: Sequence[int]) -> bool:
+        if object.__getattribute__(self, "_consumed"):
+            return False
+        staged = object.__getattribute__(self, "_staged")
+        seed_ids = staged["token_ids"]
+        if not seed_ids or len(token_ids) < len(seed_ids):
+            return False
+        return tuple(int(t) for t in token_ids[: len(seed_ids)]) == seed_ids
+
+    def _entry_obj(self) -> Any:
+        existing = object.__getattribute__(self, "_staged_entry")
+        if existing is not None:
+            return existing
+        staged = object.__getattribute__(self, "_staged")
+        seed_ids = staged["token_ids"]
+        aux: dict[int, dict[Any, Any]] = {}
+        ring = staged.get("ring")
+        if isinstance(ring, Mapping):
+            try:
+                from mtplx.block_draft.serve_loop import BLOCK_DRAFT_RING_AUX_KEY
+
+                aux[len(seed_ids)] = {BLOCK_DRAFT_RING_AUX_KEY: dict(ring)}
+            except Exception:
+                pass
+        gdn_bounds = tuple(staged.get("gdn_boundaries") or ())
+
+        def _recurrent_boundary_at_or_below(matched: int) -> Any | None:
+            best = None
+            for rec in gdn_bounds:
+                if not rec or len(rec) < 2:
+                    continue
+                pos = int(rec[0])
+                if pos <= int(matched) and (best is None or pos > best[0]):
+                    best = (pos, rec[1], rec[2] if len(rec) > 2 else None)
+            return best
+
+        entry = SimpleNamespace(
+            token_ids=seed_ids,
+            prefix_len=len(seed_ids),
+            session_id=staged.get("session_id"),
+            logits=staged.get("logits"),
+            hidden=staged.get("hidden"),
+            held_nbytes=int(staged.get("nbytes") or 0),
+            nbytes=int(staged.get("nbytes") or 0),
+            gdn_boundaries=gdn_bounds,
+            boundary_aux_state=aux,
+            boundary_logits=staged.get("boundary_logits"),
+            extra_state=staged.get("extra_state"),
+            cache_ref=staged.get("cache"),
+            cache_source="repair_handover",
+            extension_only=False,
+            has_recurrent=bool(gdn_bounds),
+            recurrent_boundary_at_or_below=_recurrent_boundary_at_or_below,
+        )
+        object.__setattr__(self, "_staged_entry", entry)
+        return entry
+
+    def restore_plan(self, token_ids: Sequence[int], **kwargs: Any) -> dict[str, Any]:
+        delegate = object.__getattribute__(self, "_delegate")
+        if self._matches_staged(token_ids):
+            staged = object.__getattribute__(self, "_staged")
+            seed_ids = staged["token_ids"]
+            entry = self._entry_obj()
+            return {
+                "reuse_tokens": len(seed_ids),
+                "mode": "exact",
+                "source": entry,
+                "keys": (seed_ids,),
+            }
+        plan_fn = getattr(delegate, "restore_plan", None)
+        if callable(plan_fn):
+            return plan_fn(token_ids, **kwargs)
+        return {"reuse_tokens": 0, "mode": "none", "source": None, "keys": ()}
+
+    def restore_source_keys(self, token_ids: Sequence[int] | None, **kwargs: Any) -> Any:
+        delegate = object.__getattribute__(self, "_delegate")
+        base_fn = getattr(delegate, "restore_source_keys", None)
+        keys = set(base_fn(token_ids, **kwargs)) if callable(base_fn) else set()
+        if token_ids is not None and self._matches_staged(token_ids):
+            keys.add(object.__getattribute__(self, "_staged")["token_ids"])
+        return keys
+
+    def restore(
+        self,
+        runtime: Any,
+        token_ids: list[int] | tuple[int, ...],
+        *,
+        mode: str = "clone",
+        **kwargs: Any,
+    ) -> Any:
+        delegate = object.__getattribute__(self, "_delegate")
+        if self._matches_staged(token_ids):
+            staged = object.__getattribute__(self, "_staged")
+            seed_ids = staged["token_ids"]
+            cache = staged["cache"]
+            offsets_ok, cache_off = _all_trimmable_cache_offsets(cache)
+            if not offsets_ok or (cache_off is not None and int(cache_off) != len(seed_ids)):
+                object.__setattr__(self, "_consumed", True)
+                return delegate.restore(runtime, token_ids, mode=mode, **kwargs)
+            need_clone = bool(object.__getattribute__(self, "_clone_on_consume"))
+            handed_cache = cache
+            handed_mtp = staged.get("mtp_cache")
+            if need_clone:
+                cache_factory = kwargs.get("cache_factory") or getattr(runtime, "make_cache", None)
+                try:
+                    cloned_cache = _clone_cache_private(cache, cache_factory)
+                except Exception:
+                    cloned_cache = None
+                if cloned_cache is None:
+                    # Never hand over or clear a delegate-owned cache by reference.
+                    object.__setattr__(self, "_consumed", True)
+                    return delegate.restore(runtime, token_ids, mode=mode, **kwargs)
+                handed_cache = cloned_cache
+                if handed_mtp is not None:
+                    mtp_factory = kwargs.get("mtp_cache_factory") or getattr(
+                        runtime, "make_mtp_cache", None
+                    )
+                    try:
+                        handed_mtp = _clone_cache_private(handed_mtp, mtp_factory)
+                    except Exception:
+                        handed_mtp = None
+            object.__setattr__(self, "_consumed", True)
+            from mtplx.session_bank import SessionBankRestore
+
+            entry = self._entry_obj()
+            return SessionBankRestore(
+                entry=entry,
+                cache=handed_cache,
+                logits=staged.get("logits"),
+                hidden=staged.get("hidden"),
+                restored_nbytes=int(staged.get("nbytes") or 0),
+                mtp_history_cache=handed_mtp,
+                restore_mode="repair_handover",
+                cache_source="repair_handover",
+            )
+        return delegate.restore(runtime, token_ids, mode=mode, **kwargs)
+
+    def near_prefix_candidates(self, token_ids: Sequence[int], **kwargs: Any) -> list[Any]:
+        delegate = object.__getattribute__(self, "_delegate")
+        if self._matches_staged(token_ids):
+            # Exact staged handover beats any shorter near-prefix match; let
+            # restore() consume it cleanly instead of falling back to partial.
+            return []
+        near_fn = getattr(delegate, "near_prefix_candidates", None)
+        return near_fn(token_ids, **kwargs) if callable(near_fn) else []
+
+
+def _prepare_reasoning_repair_handover(
+    state: Any,
+    *,
+    pass1_final_state: Any,
+    attempt_prompt_ids: Sequence[int],
+    first_tokens: Sequence[int],
+    repair_prompt_ids: Sequence[int],
+    vision_splice: Any,
+    session_bank: Any,
+    session_id: str | None,
+    pass1_banked_to_delegate: bool,
+) -> tuple[Any, dict[str, Any]]:
+    """Prepare a stop-token-safe live cache handover for Pass 2 of reasoning repair.
+
+    Delegates directly to N3's ``prepare_live_state_handover`` on the model owner
+    using an unbanked Pass 1 cache (or a genuine private clone if Pass 1 was
+    already banked — never mutating or rewinding a live lease in ``session_bank``).
+    When a terminal stop was stripped without a pre-stop snapshot, falls back to
+    rewinding the private cache to the newest valid recurrent checkpoint ``<=``
+    pre-stop length that beats ``session_bank``'s existing reuse.
+    """
+    if pass1_final_state is None or session_bank is None:
+        return session_bank, {
+            "mode": "none",
+            "tokens": 0,
+            "reason": "no_final_state_or_bank",
+            "live_handover": None,
+        }
+    attempt_keyed = _session_frontier_ids(list(attempt_prompt_ids), vision_splice)
+    if attempt_keyed is None:
+        return session_bank, {
+            "mode": "none",
+            "tokens": 0,
+            "reason": "unkeyed_vision_prompt",
+            "live_handover": None,
+        }
+    runtime = getattr(state, "runtime", None)
+    tokenizer = getattr(runtime, "tokenizer", None)
+    stop_token_ids = _default_stop_tokens(tokenizer) if tokenizer is not None else set()
+    first_list = [int(t) for t in first_tokens]
+    without_stop = _strip_terminal_stop(first_list, stop_token_ids)
+    stop_stripped = len(without_stop) < len(first_list)
+    repair_tail = [int(t) for t in repair_prompt_ids[len(attempt_prompt_ids) :]]
+    pass1_full_keyed = tuple(int(t) for t in attempt_keyed) + tuple(first_list)
+    pass1_pre_stop_keyed = tuple(int(t) for t in attempt_keyed) + tuple(
+        int(t) for t in without_stop
+    )
+    repair_keyed = tuple(int(t) for t in attempt_keyed) + tuple(repair_tail)
+
+    def _prepare_on_owner() -> tuple[dict[str, Any] | None, Any | None, str, str]:
+        orig_trunk = getattr(pass1_final_state, "final_trunk_cache", None)
+        if not isinstance(orig_trunk, list) or not orig_trunk:
+            return None, None, "none", "missing_trunk_cache"
+        explicit_banked = bool(pass1_banked_to_delegate) or bool(
+            getattr(pass1_final_state, "banked_to_session_bank", False)
+        )
+        working_fs = pass1_final_state
+        already_cloned = False
+        consume_flag = True
+
+        def _clone_working_final_state() -> tuple[Any | None, str | None]:
+            cache_factory = getattr(runtime, "make_cache", None)
+            try:
+                cloned_trunk = _clone_cache_private(orig_trunk, cache_factory)
+            except Exception:
+                cloned_trunk = None
+            if cloned_trunk is None:
+                return None, "banked_live_lease_unclonable"
+            orig_mtp = getattr(pass1_final_state, "final_committed_mtp_cache", None)
+            cloned_mtp = None
+            if orig_mtp is not None:
+                mtp_factory = getattr(runtime, "make_mtp_cache", None)
+                try:
+                    cloned_mtp = _clone_cache_private(orig_mtp, mtp_factory)
+                except Exception:
+                    cloned_mtp = None
+            import copy
+
+            cloned_fs = copy.copy(pass1_final_state)
+            try:
+                setattr(cloned_fs, "final_trunk_cache", cloned_trunk)
+                setattr(cloned_fs, "final_committed_mtp_cache", cloned_mtp)
+                if hasattr(cloned_fs, "banked_to_session_bank"):
+                    setattr(cloned_fs, "banked_to_session_bank", False)
+            except Exception:
+                return None, "banked_live_lease_clone_copy_failed"
+            return cloned_fs, None
+
+        def _staged_from_n3(ho_obj: Any, reason: str) -> tuple[dict[str, Any], Any, str, str]:
+            _eval_cache_mlx_leaves(getattr(ho_obj, "trunk_cache", None))
+            ho_len = int(getattr(ho_obj, "physical_offset", 0) or 0)
+            ho_ids = tuple(int(t) for t in (getattr(ho_obj, "content_token_ids", ()) or ()))
+            ho_mode = str(getattr(ho_obj, "handover_mode", "final_exact") or "final_exact")
+            staged_ho = {
+                "token_ids": ho_ids,
+                "cache": ho_obj.trunk_cache,
+                "logits": getattr(ho_obj, "logits", None),
+                "hidden": getattr(ho_obj, "hidden", None),
+                "mtp_cache": getattr(ho_obj, "committed_mtp_cache", None),
+                "ring": _repair_block_draft_ring_aligned(
+                    getattr(ho_obj, "block_draft_ring", None),
+                    token_count=ho_len,
+                ),
+                "gdn_boundaries": tuple(
+                    r
+                    for r in (getattr(ho_obj, "prompt_gdn_boundaries", None) or ())
+                    if r and 0 < int(r[0]) <= ho_len
+                ),
+                "extra_state": getattr(ho_obj, "extra_state", None),
+                "session_id": session_id,
+                "nbytes": 0,
+            }
+            return staged_ho, ho_obj, ho_mode, str(reason)
+
+        # 1. Delegate to N3's single authoritative handover implementation when present.
+        # Pass the original session_bank and unbanked final state FIRST so an
+        # earlier recoverable one-copy prompt anchor reuses in place with ZERO
+        # cloning; reserve private cloning strictly for explicit banked answers
+        # or a real live-lease conflict that N3 reports.
+        import mtplx.generation as _gen_mod
+
+        prepare_fn = getattr(_gen_mod, "prepare_live_state_handover", None)
+        live_handover_cls = getattr(_gen_mod, "LiveStateHandover", None)
+        n3_reason = "no_match"
+        if callable(prepare_fn):
+            def _call_n3(
+                target_fs: Any,
+                *,
+                bank_arg: Any,
+                consume_arg: bool,
+            ) -> tuple[Any | None, str]:
+                ho_kw: dict[str, Any] = {
+                    "target_content_ids": repair_keyed,
+                    "vision_splice": vision_splice,
+                    "require_logits": False,
+                    "consume_final_state": consume_arg,
+                }
+                if _callable_accepts_keyword(prepare_fn, "session_bank"):
+                    ho_kw["session_bank"] = bank_arg
+                if _callable_accepts_keyword(prepare_fn, "already_banked"):
+                    ho_kw["already_banked"] = False
+                return prepare_fn(target_fs, repair_prompt_ids, **ho_kw)
+
+            if explicit_banked:
+                if not bool(getattr(pass1_final_state, "safe_to_commit", False)):
+                    return None, None, "none", "final_state_unsafe"
+                cloned_fs, clone_err = _clone_working_final_state()
+                if cloned_fs is None:
+                    return None, None, "none", str(clone_err)
+                working_fs = cloned_fs
+                already_cloned = True
+                consume_flag = False
+                ho_obj, n3_reason = _call_n3(working_fs, bank_arg=None, consume_arg=False)
+                if ho_obj is not None:
+                    return _staged_from_n3(ho_obj, n3_reason)
+            else:
+                ho_obj, n3_reason = _call_n3(
+                    working_fs, bank_arg=session_bank, consume_arg=True
+                )
+                if ho_obj is not None:
+                    return _staged_from_n3(ho_obj, n3_reason)
+                if str(n3_reason) == "cache_already_banked_as_live_lease":
+                    cloned_fs, clone_err = _clone_working_final_state()
+                    if cloned_fs is None:
+                        return None, None, "none", str(clone_err)
+                    working_fs = cloned_fs
+                    already_cloned = True
+                    consume_flag = False
+                    ho_obj, n3_reason = _call_n3(
+                        working_fs, bank_arg=None, consume_arg=False
+                    )
+                    if ho_obj is not None:
+                        return _staged_from_n3(ho_obj, n3_reason)
+        else:
+            if explicit_banked or _cache_is_banked_live_lease(session_bank, orig_trunk):
+                cloned_fs, clone_err = _clone_working_final_state()
+                if cloned_fs is None:
+                    return None, None, "none", str(clone_err)
+                working_fs = cloned_fs
+                already_cloned = True
+                consume_flag = False
+            # Pre-N3 fallback: enforce identical strict captured-ID equality,
+            # full-layer physical offset validation, and N3 PreStopBoundaryState rewind.
+            working_trunk = getattr(working_fs, "final_trunk_cache", None)
+            if not bool(getattr(working_fs, "safe_to_commit", False)):
+                n3_reason = "final_state_unsafe"
+            else:
+                captured_raw = getattr(working_fs, "captured_content_token_ids", None)
+                if captured_raw is not None:
+                    captured_ids: tuple[int, ...] | None = tuple(int(t) for t in captured_raw)
+                elif hasattr(working_fs, "captured_content_token_ids"):
+                    captured_ids = None
+                    n3_reason = "missing_captured_content_token_ids"
+                else:
+                    gen_ids = tuple(
+                        int(t) for t in (getattr(working_fs, "generated_token_ids", ()) or ())
+                    )
+                    captured_ids = (
+                        pass1_full_keyed if gen_ids == tuple(first_list) else None
+                    )
+                    if captured_ids is None:
+                        n3_reason = "generated_token_ids_mismatch"
+                if captured_ids:
+                    offsets_ok, live_phys = _all_trimmable_cache_offsets(working_trunk)
+                    recorded_phys = getattr(working_fs, "captured_physical_offset", None)
+                    if not offsets_ok:
+                        n3_reason = "inconsistent_physical_offsets"
+                    elif (
+                        recorded_phys is not None
+                        and live_phys is not None
+                        and int(live_phys) != int(recorded_phys)
+                    ):
+                        n3_reason = "physical_offset_drifted"
+                    elif live_phys is not None and int(live_phys) != len(captured_ids):
+                        n3_reason = "physical_offset_token_len_mismatch"
+                    elif (
+                        len(captured_ids) <= len(repair_keyed)
+                        and repair_keyed[: len(captured_ids)] == captured_ids
+                    ):
+                        mtp_cache = getattr(working_fs, "final_committed_mtp_cache", None)
+                        if mtp_cache is not None and not _repair_mtp_cache_aligned(
+                            mtp_cache, token_count=len(captured_ids)
+                        ):
+                            mtp_cache = None
+                        ring = _repair_block_draft_ring_aligned(
+                            getattr(working_fs, "final_block_draft_ring", None),
+                            token_count=len(captured_ids),
+                        )
+                        if consume_flag:
+                            try:
+                                pass1_final_state.safe_to_commit = False
+                            except Exception:
+                                pass
+                        staged_exact = {
+                            "token_ids": captured_ids,
+                            "cache": working_trunk,
+                            "logits": getattr(working_fs, "final_logits", None),
+                            "hidden": getattr(working_fs, "final_hidden", None),
+                            "mtp_cache": mtp_cache,
+                            "ring": ring,
+                            "gdn_boundaries": tuple(
+                                r
+                                for r in (getattr(working_fs, "prompt_gdn_boundaries", None) or ())
+                                if r and 0 < int(r[0]) <= len(captured_ids)
+                            ),
+                            "extra_state": getattr(working_fs, "extra_state", None),
+                            "session_id": session_id,
+                            "nbytes": 0,
+                        }
+                        return staged_exact, None, "final_exact", "ok_final_exact"
+                    else:
+                        pre_stop = getattr(working_fs, "pre_stop_state", None)
+                        if pre_stop is not None:
+                            pre_ids = tuple(
+                                int(t) for t in (getattr(pre_stop, "content_token_ids", ()) or ())
+                            )
+                            pre_len = len(pre_ids)
+                            stop_tok = getattr(pre_stop, "stop_token_id", None)
+                            if (
+                                0 < pre_len <= len(repair_keyed)
+                                and pre_len == len(captured_ids) - 1
+                                and int(getattr(pre_stop, "physical_offset", -1)) == pre_len
+                                and captured_ids[:pre_len] == pre_ids
+                                and stop_tok is not None
+                                and int(captured_ids[-1]) == int(stop_tok)
+                                and repair_keyed[:pre_len] == pre_ids
+                            ):
+                                rec_snap = getattr(pre_stop, "recurrent_snapshot", None)
+                                has_rec = bool(getattr(pre_stop, "has_recurrent", False))
+                                rewound_ok = False
+                                if has_rec:
+                                    if rec_snap is not None:
+                                        rewound_ok = _rewind_private_cache_to_checkpoint(
+                                            working_trunk,
+                                            target_pos=pre_len,
+                                            checkpoint_snapshot=rec_snap,
+                                        )
+                                else:
+                                    from mtplx.session_bank import _trim_cache_ref_to_tokens
+
+                                    rewound_ok = bool(
+                                        _trim_cache_ref_to_tokens(working_trunk, pre_len)
+                                    )
+                                    ok_after, phys_after = _all_trimmable_cache_offsets(
+                                        working_trunk
+                                    )
+                                    rewound_ok = rewound_ok and ok_after and (
+                                        phys_after is None or int(phys_after) == pre_len
+                                    )
+                                if rewound_ok:
+                                    if consume_flag:
+                                        try:
+                                            pass1_final_state.safe_to_commit = False
+                                        except Exception:
+                                            pass
+                                    staged_pre = {
+                                        "token_ids": pre_ids,
+                                        "cache": working_trunk,
+                                        "logits": getattr(pre_stop, "logits", None),
+                                        "hidden": getattr(pre_stop, "hidden", None),
+                                        "mtp_cache": None,
+                                        "ring": _repair_block_draft_ring_aligned(
+                                            getattr(pre_stop, "block_draft_ring", None),
+                                            token_count=pre_len,
+                                        ),
+                                        "gdn_boundaries": tuple(
+                                            r
+                                            for r in (
+                                                getattr(working_fs, "prompt_gdn_boundaries", None)
+                                                or ()
+                                            )
+                                            if r and 0 < int(r[0]) <= pre_len
+                                        ),
+                                        "extra_state": getattr(working_fs, "extra_state", None),
+                                        "session_id": session_id,
+                                        "nbytes": 0,
+                                    }
+                                    return staged_pre, None, "pre_stop_rewind", "ok_pre_stop_rewind"
+                                n3_reason = "pre_stop_rewind_failed"
+                        else:
+                            n3_reason = (
+                                "terminal_stop_stripped_without_pre_stop_state"
+                                if stop_stripped
+                                else "token_mismatch"
+                            )
+
+        # 2. If a terminal stop was stripped and exact pre-stop handover was
+        # unavailable, rewind a validated mutable cache to the newest valid
+        # recurrent checkpoint <= pre-stop boundary whose captured content IDs
+        # match repair_keyed[:pos] (fail closed on missing/mismatched IDs or
+        # conflicting live bank references!).
+        if stop_stripped and bool(getattr(working_fs, "safe_to_commit", False)):
+            working_trunk = getattr(working_fs, "final_trunk_cache", None)
+            undemoted_fn = getattr(_gen_mod, "_has_undemoted_fixed_bank_adapter", None)
+            cp_captured_raw = getattr(working_fs, "captured_content_token_ids", None)
+            cp_captured_ids = (
+                tuple(int(t) for t in cp_captured_raw) if cp_captured_raw else None
+            )
+            offsets_ok, live_phys = _all_trimmable_cache_offsets(working_trunk)
+            recorded_phys = getattr(working_fs, "captured_physical_offset", None)
+            cp_state_ok = (
+                isinstance(working_trunk, list)
+                and bool(working_trunk)
+                and not (callable(undemoted_fn) and bool(undemoted_fn(working_trunk)))
+                and cp_captured_ids is not None
+                and offsets_ok
+                and (
+                    recorded_phys is None
+                    or live_phys is None
+                    or int(live_phys) == int(recorded_phys)
+                )
+                and (live_phys is None or int(live_phys) == len(cp_captured_ids))
+            )
+            if cp_state_ok:
+                assert cp_captured_ids is not None
+                raw_bounds = list(getattr(working_fs, "prompt_gdn_boundaries", None) or ())
+                valid_cp = None
+                for rec in sorted(raw_bounds, key=lambda r: int(r[0]) if r else 0, reverse=True):
+                    if not rec or len(rec) < 2 or rec[1] is None:
+                        continue
+                    pos = int(rec[0])
+                    if (
+                        pos <= 0
+                        or pos > len(pass1_pre_stop_keyed)
+                        or pos > len(cp_captured_ids)
+                        or pos > len(repair_keyed)
+                    ):
+                        continue
+                    if (
+                        cp_captured_ids[:pos] != repair_keyed[:pos]
+                        or repair_keyed[:pos] != pass1_pre_stop_keyed[:pos]
+                    ):
+                        continue
+                    if vision_splice is not None:
+                        try:
+                            from mtplx.vision.splice import inside_image
+
+                            if inside_image(repair_keyed, pos):
+                                continue
+                        except Exception:
+                            pass
+                    valid_cp = rec
+                    break
+                existing_reuse = 0
+                plan_fn = getattr(session_bank, "restore_plan", None)
+                if callable(plan_fn):
+                    try:
+                        existing_reuse = int(
+                            (plan_fn(repair_keyed, near_prefix=True) or {}).get("reuse_tokens") or 0
+                        )
+                    except Exception:
+                        existing_reuse = 0
+                if valid_cp is not None and int(valid_cp[0]) > existing_reuse:
+                    cp_pos = int(valid_cp[0])
+                    cp_snap = valid_cp[1]
+                    cp_hidden = valid_cp[2] if len(valid_cp) > 2 else None
+                    # Verify cache is safe to mutate in place at cp_pos (a failed
+                    # N3 check must never authorize rewinding a conflicting lease!).
+                    if not already_cloned and session_bank is not None:
+                        conflicts_fn = getattr(
+                            _gen_mod, "_cache_conflicts_with_banked_live_lease", None
+                        )
+                        has_conflict = (
+                            bool(
+                                conflicts_fn(
+                                    session_bank,
+                                    working_trunk,
+                                    reused_tokens=cp_pos,
+                                    has_recurrent=True,
+                                    final_len=len(cp_captured_ids),
+                                )
+                            )
+                            if callable(conflicts_fn)
+                            else _cache_is_banked_live_lease(session_bank, working_trunk)
+                        )
+                        if has_conflict:
+                            cloned_fs, clone_err = _clone_working_final_state()
+                            if cloned_fs is None:
+                                return None, None, "none", str(clone_err)
+                            working_fs = cloned_fs
+                            working_trunk = getattr(working_fs, "final_trunk_cache", None)
+                            already_cloned = True
+                            consume_flag = False
+                    if _rewind_private_cache_to_checkpoint(
+                        working_trunk,
+                        target_pos=cp_pos,
+                        checkpoint_snapshot=cp_snap,
+                    ):
+                        if consume_flag:
+                            try:
+                                pass1_final_state.safe_to_commit = False
+                            except Exception:
+                                pass
+                        cp_ring = _repair_block_draft_ring_aligned(
+                            getattr(working_fs, "prompt_block_draft_ring", None),
+                            token_count=cp_pos,
+                        )
+                        cp_bounds = tuple(
+                            r for r in raw_bounds if r and 0 < int(r[0]) <= cp_pos
+                        )
+                        ho_cp = None
+                        if callable(live_handover_cls):
+                            try:
+                                ho_cp = live_handover_cls(
+                                    trunk_cache=working_trunk,
+                                    content_token_ids=repair_keyed[:cp_pos],
+                                    physical_offset=cp_pos,
+                                    logits=None,
+                                    hidden=cp_hidden,
+                                    committed_mtp_cache=None,
+                                    mtp_history_policy=str(
+                                        getattr(working_fs, "mtp_history_policy", "cycle") or "cycle"
+                                    ),
+                                    mtp_history_window_tokens=int(
+                                        getattr(working_fs, "mtp_history_window_tokens", 0) or 0
+                                    ),
+                                    mtp_history_position_base=int(
+                                        getattr(working_fs, "mtp_history_position_base", 0) or 0
+                                    ),
+                                    extra_state=getattr(working_fs, "extra_state", None),
+                                    block_draft_ring=cp_ring,
+                                    prompt_gdn_boundaries=cp_bounds,
+                                    handover_mode="recurrent_checkpoint",
+                                )
+                            except Exception:
+                                ho_cp = None
+                        staged_cp = {
+                            "token_ids": repair_keyed[:cp_pos],
+                            "cache": working_trunk,
+                            "logits": None,
+                            "hidden": cp_hidden,
+                            "mtp_cache": None,
+                            "ring": cp_ring,
+                            "gdn_boundaries": cp_bounds,
+                            "extra_state": getattr(working_fs, "extra_state", None),
+                            "session_id": session_id,
+                            "nbytes": 0,
+                        }
+                        return (
+                            staged_cp,
+                            ho_cp,
+                            "recurrent_checkpoint",
+                            "rewound_to_last_valid_recurrent_checkpoint",
+                        )
+                if existing_reuse > 0 and n3_reason in (
+                    "no_match",
+                    "terminal_stop_stripped_without_pre_stop_state",
+                ):
+                    n3_reason = "stop_stripped_bank_checkpoint_available"
+        return None, None, "none", str(n3_reason)
+
+    staged, live_handover_obj, handover_mode, handover_reason = _run_on_model_owner(
+        state,
+        _prepare_on_owner,
+        batch_key="repair.handover",
+    )
+    if staged is None:
+        return session_bank, {
+            "mode": handover_mode,
+            "tokens": 0,
+            "reason": handover_reason,
+            "stop_stripped": bool(stop_stripped),
+            "live_handover": None,
+        }
+    # ``staged["cache"]`` is guaranteed private (either unbanked Pass 1 or
+    # already privately cloned above), so Pass 2 never touches delegate leases.
+    overlay = _RepairHandoverSessionBank(
+        session_bank,
+        staged=staged,
+        clone_on_consume=False,
+    )
+    return overlay, {
+        "mode": handover_mode,
+        "tokens": len(staged["token_ids"]),
+        "reason": handover_reason,
+        "stop_stripped": bool(stop_stripped),
+        "live_handover": live_handover_obj,
+    }
+
+
+def _canonicalize_repaired_final_state(
+    *,
+    pass1_final_state: Any,
+    retry_final_state: Any,
+    attempt_prompt_ids: Sequence[int],
+    repair_prompt_ids: Sequence[int],
+    retry_tokens: Sequence[int],
+    canonical_generated_ids: Sequence[int],
+) -> Any:
+    """Align Pass 2's ``GenerationFinalState`` to the ONE canonical repaired sequence."""
+    if retry_final_state is None:
+        return None
+    canonical_full_len = len(attempt_prompt_ids) + len(canonical_generated_ids)
+    expected_retry = tuple(int(t) for t in retry_tokens)
+    actual_retry = tuple(
+        int(t)
+        for t in getattr(retry_final_state, "generated_token_ids", expected_retry)
+    )
+    trunk_off = _cache_offset_if_available(
+        getattr(retry_final_state, "final_trunk_cache", None)
+    )
+    aligned = (
+        actual_retry == expected_retry
+        and len(repair_prompt_ids) + len(expected_retry) == canonical_full_len
+        and (trunk_off is None or int(trunk_off) == canonical_full_len)
+    )
+    merged_bounds_by_pos: dict[int, Any] = {}
+    if pass1_final_state is not None:
+        # Only retain Pass 1 boundaries within the original prompt (strictly shared
+        # with the canonical sequence even when a terminal stop was stripped).
+        for rec in (getattr(pass1_final_state, "prompt_gdn_boundaries", None) or ()):
+            if rec and 0 < int(rec[0]) <= len(attempt_prompt_ids):
+                merged_bounds_by_pos[int(rec[0])] = rec
+    for rec in (getattr(retry_final_state, "prompt_gdn_boundaries", None) or ()):
+        if rec and 0 < int(rec[0]) <= min(len(repair_prompt_ids), canonical_full_len):
+            merged_bounds_by_pos[int(rec[0])] = rec
+    merged_bounds = tuple(
+        merged_bounds_by_pos[pos] for pos in sorted(merged_bounds_by_pos)
+    )
+    same_prompt = tuple(int(t) for t in repair_prompt_ids) == tuple(
+        int(t) for t in attempt_prompt_ids
+    )
+    # NEVER substitute the longer repair prompt's next-token logits or draft ring
+    # at the original prompt boundary: doing so labels position len(repair_prompt_ids)
+    # logits with position len(attempt_prompt_ids) and corrupts exact retries.
+    prompt_bl = getattr(pass1_final_state, "prompt_boundary_logits", None)
+    if prompt_bl is None and same_prompt:
+        prompt_bl = getattr(retry_final_state, "prompt_boundary_logits", None)
+    prompt_ring = _repair_block_draft_ring_aligned(
+        getattr(pass1_final_state, "prompt_block_draft_ring", None),
+        token_count=len(attempt_prompt_ids),
+    )
+    if prompt_ring is None and same_prompt:
+        prompt_ring = _repair_block_draft_ring_aligned(
+            getattr(retry_final_state, "prompt_block_draft_ring", None),
+            token_count=len(attempt_prompt_ids),
+        )
+    updates = {
+        "generated_token_ids": tuple(int(t) for t in canonical_generated_ids),
+        "safe_to_commit": bool(getattr(retry_final_state, "safe_to_commit", False)) and aligned,
+        "prompt_gdn_boundaries": merged_bounds,
+        "prompt_boundary_logits": prompt_bl,
+        "prompt_block_draft_ring": prompt_ring,
+    }
+    try:
+        from dataclasses import is_dataclass, replace as _dc_replace
+
+        if is_dataclass(retry_final_state):
+            return _dc_replace(retry_final_state, **updates)
+    except Exception:
+        pass
+    import copy
+
+    cloned = copy.copy(retry_final_state)
+    for key, val in updates.items():
+        try:
+            setattr(cloned, key, val)
+        except Exception:
+            pass
+    return cloned
 
 
 def _reasoning_completion_repair_needed(
@@ -59919,6 +63328,113 @@ def create_app(state: ServerState) -> FastAPI:
                 "forked_busy_session"
             )
 
+        def _reasoning_repair_potentially_eligible() -> bool:
+            parser_name = _reasoning_parser_for_state(state)
+            is_inkling = _is_inkling_repair_state(state)
+            supported_parser = is_inkling or parser_name in {
+                "qwen3",
+                "qwen4",
+                "step3p5",
+                "poolside_v1",
+            }
+            return bool(
+                (tools_active or is_inkling)
+                and thinking_enabled
+                and request.seed is None
+                and supported_parser
+                and not read_only_force_answer_contract_active
+            )
+
+        def _commit_nonstream_final_state_to_bank(
+            gen_result: dict[str, Any],
+            *,
+            canonical_prompt_ids: Sequence[int] | None = None,
+        ) -> None:
+            if (
+                session is None
+                or session_id is None
+                or ephemeral_claude_side_request
+                or session_bank_for_generation is None
+            ):
+                return
+            stats_map = gen_result.setdefault("stats", {})
+            if int(stats_map.get("session_final_state_banked_tokens") or 0) > 0:
+                return
+            final_state_obj = gen_result.get("_final_state")
+            if final_state_obj is None:
+                return
+            if not _generation_final_bank_commit_safe(state, final_state_obj):
+                _release_v3_queued_final_checkpoint(gen_result.pop("_final_state", None))
+                return
+            prompt_seq = (
+                list(canonical_prompt_ids)
+                if canonical_prompt_ids is not None
+                else list(gen_result.get(_CANONICAL_PROMPT_IDS_KEY) or prompt_ids)
+            )
+            canon_bank_prompt = _session_frontier_ids(prompt_seq, vision_splice)
+            if canon_bank_prompt is None:
+                _release_v3_queued_final_checkpoint(gen_result.pop("_final_state", None))
+                return
+            gen_tokens = [int(t) for t in (gen_result.get("tokens") or ())]
+            canon_bank_full = list(canon_bank_prompt) + gen_tokens
+
+            def _do_put() -> None:
+                try:
+                    bank_values = _generation_final_bank_values(
+                        state,
+                        final_state_obj,
+                        prompt_ids=canon_bank_prompt,
+                        final_token_ids=canon_bank_full,
+                    )
+                    bank_tok_ids = bank_values.pop("token_ids")
+                    bank_meta = _generation_final_bank_metadata(
+                        state,
+                        final_state_obj,
+                        token_count=len(bank_tok_ids),
+                    )
+                    for _opt_kw in (
+                        "boundary_logits",
+                        "boundary_aux_state",
+                        "pinned_boundaries",
+                        "rotatable_pinned_boundaries",
+                    ):
+                        if _opt_kw in bank_values and not _callable_accepts_keyword(
+                            session_bank_for_generation.put, _opt_kw
+                        ):
+                            bank_values.pop(_opt_kw, None)
+                    put_entry = session_bank_for_generation.put(
+                        runtime=state.runtime,
+                        token_ids=bank_tok_ids,
+                        keep_live_ref=bool(session_keep_live_ref),
+                        session_id=session_id,
+                        template_hash=state.template_hash,
+                        draft_head_identity=state.draft_head_identity,
+                        policy_fingerprint=session_restore_policy_fingerprint,
+                        snapshot_epoch=len(bank_tok_ids),
+                        **bank_values,
+                        **bank_meta,
+                    )
+                    if put_entry is not None:
+                        try:
+                            setattr(final_state_obj, "banked_to_session_bank", True)
+                        except Exception:
+                            pass
+                        stats_map["session_final_state_banked_tokens"] = int(
+                            put_entry.prefix_len
+                        )
+                        stats_map["sessionbank_snapshot_bytes"] = int(
+                            getattr(session_bank_for_generation, "last_put_nbytes", 0) or 0
+                        )
+                except Exception as exc:
+                    LOGGER.warning(
+                        "Non-stream deferred final-state bank commit skipped: %r",
+                        exc,
+                    )
+                finally:
+                    _release_v3_queued_final_checkpoint(final_state_obj)
+
+            _run_on_model_owner(state, _do_put, batch_key="postcommit.nonstream.final")
+
         def _repair_reasoning_only_completion_shared(
             generated: dict[str, Any],
             *,
@@ -59936,19 +63452,7 @@ def create_app(state: ServerState) -> FastAPI:
             # non-streaming turns (zero false positives on completed answers).
             parser_name = _reasoning_parser_for_state(state)
             is_inkling = _is_inkling_repair_state(state)
-            supported_parser = is_inkling or parser_name in {
-                "qwen3",
-                "qwen4",
-                "step3p5",
-                "poolside_v1",
-            }
-            if (
-                (not tools_active and not is_inkling)
-                or not thinking_enabled
-                or request.seed is not None
-                or not supported_parser
-                or read_only_force_answer_contract_active
-            ):
+            if not _reasoning_repair_potentially_eligible():
                 return generated
             if not tools_active and str(generated.get("finish_reason") or "") == "length":
                 return generated
@@ -60032,6 +63536,22 @@ def create_app(state: ServerState) -> FastAPI:
                 is_inkling=is_inkling,
                 tools_active=bool(tools_active),
             )
+            pass1_final_state = generated.get("_final_state")
+            pass1_banked_to_delegate = bool(
+                stream_queue is None
+                and int(first_stats.get("session_final_state_banked_tokens") or 0) > 0
+            )
+            repair_session_bank, repair_handover = _prepare_reasoning_repair_handover(
+                state,
+                pass1_final_state=pass1_final_state,
+                attempt_prompt_ids=attempt_prompt_ids,
+                first_tokens=first_tokens,
+                repair_prompt_ids=repair_prompt_ids,
+                vision_splice=vision_splice,
+                session_bank=session_bank_for_generation,
+                session_id=session_id,
+                pass1_banked_to_delegate=pass1_banked_to_delegate,
+            )
             repair_reason = (
                 "tool_fed_reasoning_only_completion"
                 if tool_result_history_present
@@ -60055,49 +63575,65 @@ def create_app(state: ServerState) -> FastAPI:
                     "reasoning_completion_repair_prompt_tokens": len(
                         repair_prompt_ids
                     ),
+                    "reasoning_completion_repair_handover_mode": repair_handover.get("mode"),
+                    "reasoning_completion_repair_handover_tokens": int(
+                        repair_handover.get("tokens") or 0
+                    ),
                 }
             )
             if stream_queue is not None:
                 stream_queue.put(("reset_orphan_stream_guards", None))
                 stream_queue.put(("close_unclosed_reasoning_for_repair", None))
-            retry_generated = _run_generation_dispatched(
-                state,
-                repair_prompt_ids,
-                batch_key=batch_key,
-                response_id=response_id,
-                max_tokens=repair_max_tokens,
-                temperature=sampler_temperature,
-                top_p=sampler_top_p,
-                top_k=sampler_top_k,
-                presence_penalty=sampler_presence_penalty,
-                frequency_penalty=sampler_frequency_penalty,
-                client_controls=sampler_client_controls,
-                seed=None,
-                draft_sampler=request_draft_sampler,
-                generation_mode=request_generation_mode,
-                constraint_spec=constraint_spec,
-                depth=request_depth,
-                resolved_mtp_depth=effective_request_depth,
-                token_callback=token_callback,
-                session_id=session_id,
-                cache_miss_reason=cache_miss_reason,
-                session_restore_mode=session_restore_mode,
-                session_bank=session_bank_for_generation,
-                session_template_hash=state.template_hash,
-                session_draft_head_identity=state.draft_head_identity,
-                session_policy_fingerprint=session_restore_policy_fingerprint,
-                background_request=background,
-                commit_final_state_to_bank=False,
-                commit_prompt_prefix_to_bank=False,
-                session_keep_live_ref=session_keep_live_ref,
-                store_prefix_snapshot=store_prefix_snapshot_override,
-                capture_final_state=capture_final_state_override,
-                vision_splice=vision_splice,
-                request_observability=retry_observability,
-                prefill_callback=prefill_callback,
-                cancel_event=cancel_event,
-                streaming_response=stream_queue is not None,
-            )
+            repair_live_handover = repair_handover.get("live_handover")
+            repair_extra_kw: dict[str, Any] = {}
+            if repair_live_handover is not None:
+                repair_extra_kw["live_handover"] = repair_live_handover
+            try:
+                retry_generated = _run_generation_dispatched(
+                    state,
+                    repair_prompt_ids,
+                    batch_key=batch_key,
+                    response_id=response_id,
+                    max_tokens=repair_max_tokens,
+                    temperature=sampler_temperature,
+                    top_p=sampler_top_p,
+                    top_k=sampler_top_k,
+                    presence_penalty=sampler_presence_penalty,
+                    frequency_penalty=sampler_frequency_penalty,
+                    client_controls=sampler_client_controls,
+                    seed=None,
+                    draft_sampler=request_draft_sampler,
+                    generation_mode=request_generation_mode,
+                    constraint_spec=constraint_spec,
+                    depth=request_depth,
+                    resolved_mtp_depth=effective_request_depth,
+                    token_callback=token_callback,
+                    session_id=session_id,
+                    cache_miss_reason=cache_miss_reason,
+                    session_restore_mode=session_restore_mode,
+                    session_bank=repair_session_bank,
+                    session_template_hash=state.template_hash,
+                    session_draft_head_identity=state.draft_head_identity,
+                    session_policy_fingerprint=session_restore_policy_fingerprint,
+                    background_request=background,
+                    commit_final_state_to_bank=False,
+                    commit_prompt_prefix_to_bank=False,
+                    session_keep_live_ref=session_keep_live_ref,
+                    store_prefix_snapshot=store_prefix_snapshot_override,
+                    capture_final_state=capture_final_state_override,
+                    vision_splice=vision_splice,
+                    request_observability=retry_observability,
+                    prefill_callback=prefill_callback,
+                    cancel_event=cancel_event,
+                    streaming_response=stream_queue is not None,
+                    **repair_extra_kw,
+                )
+            except BaseException:
+                # Pass 2 failed or cancelled after Pass 1's cache may have been
+                # handed over/mutated: drop _final_state so recovery fallback
+                # never banks a tainted cache over the prior valid session lease.
+                _release_v3_queued_final_checkpoint(generated.pop("_final_state", None))
+                raise
             retry_text = _strip_mtplx_internal_continuation_markers(
                 _strip_generated_chat_template_sentinels(
                     str(retry_generated.get("text") or "")
@@ -60145,8 +63681,19 @@ def create_app(state: ServerState) -> FastAPI:
                 if raw_first_prompt_tokens is not None
                 else len(attempt_prompt_ids)
             )
+            retry_tokens = [int(t) for t in retry_generated.get("tokens") or []]
+            prefix_len = len(attempt_prompt_ids)
+            stitched_prefix = [int(t) for t in repair_prompt_ids[prefix_len:]]
+            canonical_generated_ids = [*stitched_prefix, *retry_tokens]
             if stream_queue is None:
                 if not retry_succeeded:
+                    if repair_handover.get("mode") not in (None, "none") or (
+                        pass1_final_state is not None
+                        and not bool(getattr(pass1_final_state, "safe_to_commit", False))
+                    ):
+                        # Pass 1's private cache was handed over/mutated by Pass 2:
+                        # never bank it over the session's prior valid lease.
+                        _release_v3_queued_final_checkpoint(generated.pop("_final_state", None))
                     generated.setdefault("stats", {}).update(
                         {
                             k: retry_stats[k]
@@ -60168,10 +63715,43 @@ def create_app(state: ServerState) -> FastAPI:
                     else (_strip_inkling_channel_markers(retry_text) if is_inkling else retry_text).strip()
                 )
                 retry_generated["text"] = f"<think>\n{reasoning_text}\n</think>\n\n{retry_answer_body}"
-                retry_tokens = [int(t) for t in retry_generated.get("tokens") or []]
-                prefix_len = len(attempt_prompt_ids)
-                stitched_prefix = [int(t) for t in repair_prompt_ids[prefix_len:]]
-                retry_generated["tokens"] = [*stitched_prefix, *retry_tokens]
+            if retry_succeeded:
+                # Unify ONE canonical repaired sequence across capture, bank
+                # key, and session frontier for BOTH stream and non-stream,
+                # separate from billed token counts and emitted text.
+                retry_generated["tokens"] = list(canonical_generated_ids)
+                retry_generated[_CANONICAL_PROMPT_IDS_KEY] = [
+                    int(t) for t in attempt_prompt_ids
+                ]
+                retry_generated[_CANONICAL_REPAIRED_SEQUENCE_KEY] = [
+                    int(t) for t in attempt_prompt_ids
+                ] + list(canonical_generated_ids)
+                if stream_queue is not None:
+                    retry_generated[_ATTEMPT_PROMPT_IDS_KEY] = [
+                        int(t) for t in repair_prompt_ids
+                    ]
+                canonical_final_state = _canonicalize_repaired_final_state(
+                    pass1_final_state=pass1_final_state,
+                    retry_final_state=retry_generated.get("_final_state"),
+                    attempt_prompt_ids=attempt_prompt_ids,
+                    repair_prompt_ids=repair_prompt_ids,
+                    retry_tokens=retry_tokens,
+                    canonical_generated_ids=canonical_generated_ids,
+                )
+                if canonical_final_state is not None:
+                    retry_generated["_final_state"] = canonical_final_state
+                # Non-stream delayed publication: only bank Pass 2's canonical
+                # state AFTER Pass 2 succeeds (keeping prior valid lease intact
+                # on cancel/failure; stream defers until commit_event).
+                if stream_queue is None:
+                    _commit_nonstream_final_state_to_bank(
+                        retry_generated,
+                        canonical_prompt_ids=attempt_prompt_ids,
+                    )
+            else:
+                # Failed stream repair: never publish a mismatched final state
+                # over the session's prior valid lease.
+                retry_generated.pop("_final_state", None)
             retry_generated["prompt_tokens"] = orig_prompt_tokens
             retry_generated["completion_tokens"] = total_completion_tokens
             if "prompt_tokens" in retry_stats or "prompt_tokens" in first_stats:
@@ -60208,8 +63788,10 @@ def create_app(state: ServerState) -> FastAPI:
             cancel_event: Any,
             stream_queue: Any | None = None,
         ) -> dict[str, Any]:
-            # The repair is a second-chance enhancement: its own failure must
-            # never take down a request that already has a servable first pass.
+            # The repair is a second-chance enhancement: ordinary errors fall
+            # back to Pass 1, but cancellations and structured 507 memory-stop
+            # refusals MUST propagate so clients never receive HTTP 200 stop on
+            # an out-of-memory stop.
             try:
                 return _repair_reasoning_only_completion_shared(
                     generated,
@@ -60222,12 +63804,27 @@ def create_app(state: ServerState) -> FastAPI:
             except _StreamCancelled:
                 raise
             except Exception as exc:
+                if _is_memory_stop_exception(exc):
+                    raise
                 generated.setdefault("stats", {})[
                     "reasoning_completion_repair_error"
                 ] = f"{type(exc).__name__}: {exc}"[:200]
                 return generated
 
         def run_generation_for_response() -> dict[str, Any]:
+            defer_nonstream_pass1_bank = bool(
+                not ephemeral_claude_side_request
+                and session_bank_for_generation is not None
+                and _reasoning_repair_potentially_eligible()
+            )
+            pass1_commit_final = bool(
+                not ephemeral_claude_side_request and not defer_nonstream_pass1_bank
+            )
+            pass1_capture_final = (
+                True
+                if (defer_nonstream_pass1_bank and capture_final_state_override is None)
+                else capture_final_state_override
+            )
             if session is None:
                 generated_result = _run_generation_dispatched(
                     state,
@@ -60255,11 +63852,11 @@ def create_app(state: ServerState) -> FastAPI:
                     session_draft_head_identity=state.draft_head_identity,
                     session_policy_fingerprint=session_restore_policy_fingerprint,
                     background_request=background,
-                    commit_final_state_to_bank=not ephemeral_claude_side_request,
+                    commit_final_state_to_bank=pass1_commit_final,
                     commit_prompt_prefix_to_bank=commit_prompt_prefix,
                     session_keep_live_ref=session_keep_live_ref,
                     store_prefix_snapshot=store_prefix_snapshot_override,
-                    capture_final_state=capture_final_state_override,
+                    capture_final_state=pass1_capture_final,
                     vision_splice=vision_splice,
                     request_observability=request_observability,
                     token_callback=_nonstream_on_tokens,
@@ -60277,6 +63874,8 @@ def create_app(state: ServerState) -> FastAPI:
                     cancel_event=nonstream_cancel_event,
                     stream_queue=None,
                 )
+                if defer_nonstream_pass1_bank:
+                    _release_v3_queued_final_checkpoint(generated_result.get("_final_state"))
                 return attach_response_observability(generated_result)
             with state.sessions.generation_slot(
                 session,
@@ -60310,11 +63909,11 @@ def create_app(state: ServerState) -> FastAPI:
                     session_template_hash=state.template_hash,
                     session_draft_head_identity=state.draft_head_identity,
                     session_policy_fingerprint=session_restore_policy_fingerprint,
-                    commit_final_state_to_bank=not ephemeral_claude_side_request,
+                    commit_final_state_to_bank=pass1_commit_final,
                     commit_prompt_prefix_to_bank=commit_prompt_prefix,
                     session_keep_live_ref=session_keep_live_ref,
                     store_prefix_snapshot=store_prefix_snapshot_override,
-                    capture_final_state=capture_final_state_override,
+                    capture_final_state=pass1_capture_final,
                     vision_splice=vision_splice,
                     request_observability=request_observability,
                     token_callback=_nonstream_on_tokens,
@@ -60332,10 +63931,17 @@ def create_app(state: ServerState) -> FastAPI:
                     cancel_event=nonstream_cancel_event,
                     stream_queue=None,
                 )
+                if defer_nonstream_pass1_bank:
+                    _commit_nonstream_final_state_to_bank(generated_result)
                 generated_result = attach_response_observability(generated_result)
                 # An image turn commits the content-keyed view of its prompt
                 # (never raw pad ids, which alias other pixels) or nothing.
-                frontier_prompt_ids = _session_frontier_ids(prompt_ids, vision_splice)
+                canonical_nonstream_prompt_ids = (
+                    generated_result.get(_CANONICAL_PROMPT_IDS_KEY) or prompt_ids
+                )
+                frontier_prompt_ids = _session_frontier_ids(
+                    canonical_nonstream_prompt_ids, vision_splice
+                )
                 if frontier_prompt_ids is not None:
                     session.commit(
                         prompt_ids=frontier_prompt_ids,
@@ -60377,9 +63983,12 @@ def create_app(state: ServerState) -> FastAPI:
                 }
                 return
             started = time.perf_counter()
+            postcommit_prompt_ids = (
+                generated.get(_CANONICAL_PROMPT_IDS_KEY) or prompt_ids
+            )
             compatibility = _generation_final_postcommit_compatibility(
                 state,
-                prompt_ids=prompt_ids,
+                prompt_ids=postcommit_prompt_ids,
                 generated=generated,
                 messages=raw_messages_for_postcommit,
                 assistant_content=assistant_content,
@@ -60484,9 +64093,9 @@ def create_app(state: ServerState) -> FastAPI:
             # generated ids. The retokenized history substitutes its think
             # interiors from these bytes so the commit actually extends the
             # session (F11 #3 / issue #269).
-            postcommit_committed_stream = [int(token) for token in prompt_ids] + [
-                int(token) for token in (generated.get("tokens") or [])
-            ]
+            postcommit_committed_stream = [
+                int(token) for token in postcommit_prompt_ids
+            ] + [int(token) for token in (generated.get("tokens") or [])]
             if state.args.session_postcommit_mode == "async" and generated_mode != "ar":
                 generated["stats"]["session_postcommit_snapshot"] = (
                     _schedule_idle_postcommit_snapshot(
@@ -61491,7 +65100,11 @@ def create_app(state: ServerState) -> FastAPI:
                             tool_prompt_mode=postcommit_tool_prompt_mode,
                             strip_tool_call_preamble_text=strip_tool_call_preamble_text,
                             committed_stream_ids=[
-                                int(token) for token in prompt_ids
+                                int(token)
+                                for token in (
+                                    generated.get(_CANONICAL_PROMPT_IDS_KEY)
+                                    or prompt_ids
+                                )
                             ]
                             + [
                                 int(token)
@@ -61717,8 +65330,13 @@ def create_app(state: ServerState) -> FastAPI:
                                     assistant_tool_calls = commit_state.get(
                                         "assistant_tool_calls"
                                     )
+                                    stream_canonical_prompt_ids = (
+                                        generated.get(_CANONICAL_PROMPT_IDS_KEY)
+                                        or prompt_ids
+                                    )
                                     stream_committed_stream = [
-                                        int(token) for token in prompt_ids
+                                        int(token)
+                                        for token in stream_canonical_prompt_ids
                                     ] + [
                                         int(token)
                                         for token in (generated.get("tokens") or [])
@@ -61763,7 +65381,7 @@ def create_app(state: ServerState) -> FastAPI:
                                         postcommit = _store_generation_final_history_snapshot(
                                             state,
                                             session_id=session_id,
-                                            prompt_ids=prompt_ids,
+                                            prompt_ids=stream_canonical_prompt_ids,
                                             generated=generated,
                                             messages=raw_messages_for_postcommit,
                                             assistant_content=(
@@ -61790,7 +65408,7 @@ def create_app(state: ServerState) -> FastAPI:
                                                 _store_generation_final_history_snapshot(
                                                     state,
                                                     session_id=session_id,
-                                                    prompt_ids=prompt_ids,
+                                                    prompt_ids=stream_canonical_prompt_ids,
                                                     generated=generated,
                                                     messages=raw_messages_for_postcommit,
                                                     assistant_content=(
@@ -61829,7 +65447,7 @@ def create_app(state: ServerState) -> FastAPI:
                                     # An image turn commits the keyed view
                                     # of its prompt, never raw pad ids.
                                     frontier_prompt_ids = _session_frontier_ids(
-                                        prompt_ids, vision_splice
+                                        stream_canonical_prompt_ids, vision_splice
                                     )
                                     if frontier_prompt_ids is not None:
                                         session.commit(
@@ -63703,6 +67321,42 @@ def create_app(state: ServerState) -> FastAPI:
                             decoder = _IncrementalTokenDecoder(state.runtime.tokenizer)
                             continue
                         elif kind == "error":
+                            if (
+                                streamed_progress_tokens > 0
+                                and not buffer_read_only_force_answer_stream
+                            ):
+                                # Flush any already-generated buffered tokens before
+                                # emitting the terminal error frame so delivered text
+                                # (e.g. on V3 memory stop) is preserved verbatim.
+                                for field, text in drain_stream_tokens([], force=True):
+                                    for chunk in stream_content_delta_chunks(field, text):
+                                        yield mark_sse_sent(chunk)
+                                tail = decoder.finish()
+                                if tail:
+                                    for field, text in splitter.feed(tail):
+                                        if text:
+                                            for chunk in stream_content_delta_chunks(
+                                                field, text
+                                            ):
+                                                yield mark_sse_sent(chunk)
+                                for field, text in _finish_stream_splitter(
+                                    splitter, recover_unclosed_reasoning=False
+                                ):
+                                    if text:
+                                        for chunk in stream_content_delta_chunks(
+                                            field, text
+                                        ):
+                                            yield mark_sse_sent(chunk)
+                                if stop_monitor is not None and not stop_monitor.stopped:
+                                    held_text = stop_monitor.flush()
+                                    if held_text:
+                                        for chunk in stream_content_delta_chunks(
+                                            "content",
+                                            held_text,
+                                            use_orphan_guard=False,
+                                            monitor_stop=False,
+                                        ):
+                                            yield mark_sse_sent(chunk)
                             if isinstance(item, BaseException):
                                 stream_error_item = item
                             else:
@@ -65231,6 +68885,10 @@ def create_app(state: ServerState) -> FastAPI:
                                 yield "data: [DONE]\n\n"
                             return
                         elif kind == "error":
+                            if streamed_completion_tokens > 0:
+                                tail = decoder.finish()
+                                if tail:
+                                    yield completion_delta_chunk(tail)
                             stream_error_item = (
                                 item
                                 if isinstance(item, BaseException)
