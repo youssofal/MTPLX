@@ -229,6 +229,7 @@ class StopReason(IntEnum):
     GRAMMAR_COMPLETE = 6
     CANCELLED = 7
     ERROR = 8
+    MEMORY_STOP = 9
 
 
 class StorageBackend(IntEnum):

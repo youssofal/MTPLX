@@ -1296,16 +1296,26 @@ class ModelWorkScheduler:
             self._started_by_batch_key[
                 _batch_key_class(item.batch_key) if item.batch_key else "none"
             ] += 1
+        succeeded = False
         try:
             if isolated_context:
                 result = contextvars.Context().run(item.fn, *item.args, **item.kwargs)
             else:
                 result = item.fn(*item.args, **item.kwargs)
             item.future.set_result(result)
+            succeeded = True
         except BaseException as exc:
             item.future.set_exception(exc)
         finally:
-            progress_heartbeat.tick()
+            # V3 scheduler pumps tick progress_heartbeat strictly after real
+            # settled prefill chunks, decode rounds, and postcommit callbacks.
+            # Never forge ticks on failed items or idle/parked V3 pump wakes.
+            is_v3_pump = isinstance(item.batch_key, str) and (
+                item.batch_key == "v3.scheduler"
+                or item.batch_key.startswith("v3.scheduler.")
+            )
+            if succeeded and not is_v3_pump:
+                progress_heartbeat.tick()
             run_duration_s = max(0.0, time.monotonic() - now)
             with self._condition:
                 self._completed += 1

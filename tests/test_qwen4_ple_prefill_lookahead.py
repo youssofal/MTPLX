@@ -297,19 +297,55 @@ def test_late_peer_replans_only_future_gathers_and_preserves_image_spans(cancel)
             reads.append((start, end))
             look.submit(look.next_index(i))
             if i == 0:
-                width = 4
+                width = 8
             if i == 4:
                 width = 0
             if i == 5 and cancel:
                 raise CancelledError()
     assert reads[:3] == original[:3]  # first + two queued spans keep their indices
-    assert reads[3] == (48, 60)  # the split cannot bisect the new image
+    assert reads[3:6] == [(48, 50), (50, 58), (58, 64)]  # small 7-pad image stays whole <= width
     assert look._pending is None
     assert look.replan_unsubmitted(6, lambda _: pytest.fail("closed gather replan")) is None
     if not cancel:
         assert reads[-2:] == original[-2:]
         assert gathers == reads == look.spans
         assert look.hits == len(reads) and look.misses == 0
+
+
+def test_late_peer_splits_oversized_image_span_to_width_while_preserving_lookahead():
+    from types import SimpleNamespace
+    from mtplx.batching.v3_scheduler import RoundContext, owner_prefill_spans, round_context_scope
+
+    ids = np.arange(128)
+    ids[50:57] = 999  # 7-pad image exceeds width=4 -> bounded split keeps peers responsive
+    original = spans_for(128, 16)
+    gathers = []
+
+    def prepare(start, end):
+        gathers.append((start, end))
+        return ids[start:end].copy()
+
+    look = PrefillLookahead(ids, original, prepare=prepare, submit=immediate_submit, max_in_flight=2)
+    width = 0
+    ctx = RoundContext(0, 0, "owner", "prefill", 128, 0, 16, peer_prefill_limit=lambda: width)
+    reads = []
+    with round_context_scope(ctx), prefill_lookahead_scope(look):
+        spans = owner_prefill_spans(original, ids, SimpleNamespace(image_pad_token_id=999), look)
+        for i, (start, end) in enumerate(spans):
+            assert look.span_index_of(ids[start:end]) == i
+            np.testing.assert_array_equal(look.take(i), ids[start:end])
+            reads.append((start, end))
+            look.submit(look.next_index(i))
+            if i == 0:
+                width = 4
+            if i == 6:
+                width = 0
+    assert reads[:3] == original[:3]  # already-submitted gathers stay untouched
+    assert reads[3:7] == [(48, 52), (52, 56), (56, 60), (60, 64)]
+    assert all(b - a <= 4 for a, b in reads[3:7])
+    assert reads[-2:] == original[-2:]
+    assert gathers == reads == look.spans
+    assert look.hits == len(reads) and look.misses == 0
 
 
 def test_solo_spans_keep_the_original_plan_without_touching_lookahead():

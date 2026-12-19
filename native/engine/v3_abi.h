@@ -110,6 +110,7 @@ enum class StopReason : uint8_t {
   kGrammarComplete = 6,
   kCancelled = 7,
   kError = 8,
+  kMemoryStop = 9,
 };
 
 enum class StorageBackend : uint8_t {
