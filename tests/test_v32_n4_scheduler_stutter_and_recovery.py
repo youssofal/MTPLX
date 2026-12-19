@@ -1163,3 +1163,774 @@ def test_rolling_capacity_fixed_commitments_explicit_limits_and_24_clients() -> 
     assert sched24.stats.peak_active_lanes <= 16
     assert sched24.stats.peak_microbatch_rows <= 16
     assert all(batch_size <= 16 for _, batch_size, _ in hooks.decode_log)
+
+
+# =====================================================================
+# 9. Review R1 P1 regressions (all 4 deterministic CPU reproductions)
+# =====================================================================
+
+
+def test_r1_p1_unified_soft_retry_idle_to_busy_aged_bypass_release_cap_and_solo_growth() -> None:
+    # (a) Idle -> busy transition preserves soft retry for a denied 4,096-tok prompt.
+    clock_a = _FakeClock(start=0.0)
+    hooks_a = _ControllableHooks(clock_a, prefill_s_per_1k=0.05, decode_s=0.010)
+    guard_calls_a: list[str] = []
+
+    def _guard_a(peak: int, slot: V3Slot) -> bool:
+        del peak
+        guard_calls_a.append(slot.request_id)
+        if slot.request_id == "large" and guard_calls_a.count("large") == 1:
+            return False
+        return True
+
+    cap_a = Qwen4BatchCapacity(
+        budget_bytes=2 * GIB, fixed_bytes=32 * MIB, bytes_per_row=4096, context_rows=65_536, growth_guard=_guard_a,
+    )
+    cfg_a = V3SchedulerConfig(
+        max_lanes=4, total_kv_budget_bytes=2 * GIB, pressure_handoff_timeout_s=1.0, enable_cow_prefix=False,
+    )
+    sched_a = V3ContinuousScheduler(config=cfg_a, hooks=hooks_a, clock=clock_a)
+    sched_a.qwen4_capacity = cap_a
+
+    large = sched_a.submit(V3RequestSpec(request_id="large", prompt_ids=tuple(range(4096)), max_tokens=4))
+    small = sched_a.submit(V3RequestSpec(request_id="small", prompt_ids=tuple(range(50_000, 50_016)), max_tokens=1000))
+    sched_a.step()  # large denied once on empty machine, small admitted (idle -> busy!)
+    assert large.phase == RequestPhase.QUEUED
+    assert large.denial_kind == AdmissionDenialKind.TRANSIENT_SOFT
+    assert small.phase in (RequestPhase.PREFILLING, RequestPhase.DECODE_READY)
+    epoch_a = sched_a._release_epoch
+
+    for _ in range(40):
+        sched_a.step()
+        if large.prompt_tokens_done == 4096:
+            break
+    assert not small.is_terminal and small.tokens_generated < 40
+    assert sched_a._release_epoch == epoch_a, "large must recover in the same release epoch"
+    assert guard_calls_a.count("large") == 2, f"expected initial + 1 retry guard call, got {guard_calls_a.count('large')}"
+    assert large.prompt_tokens_done == 4096
+    assert sched_a.stats.transient_soft_retries >= 1
+    assert sched_a.stats.pressure_admission_recoveries >= 1
+
+    # (b) Aged queue (> 5 s): bounded useful bypass unblocks fundable equal-priority peer
+    # while capping concurrent aged-bypass peers to at most 1 so oldest head isn't starved.
+    clock_b = _FakeClock(start=0.0)
+    hooks_b = _ControllableHooks(clock_b, prefill_s_per_1k=0.05, decode_s=0.010)
+    allow_b = {"r1": False, "r2": False, "r3": True}
+
+    def _guard_b(peak: int, slot: V3Slot) -> bool:
+        del peak
+        if slot.request_id == "active":
+            return True
+        if slot.request_id == "r2" and clock_b.t >= 5.1:
+            return True
+        return allow_b.get(slot.request_id, False)
+
+    cap_b = Qwen4BatchCapacity(
+        budget_bytes=2 * GIB, fixed_bytes=32 * MIB, bytes_per_row=4096, context_rows=65_536, growth_guard=_guard_b,
+    )
+    cfg_b = V3SchedulerConfig(
+        max_lanes=6, total_kv_budget_bytes=2 * GIB, starvation_threshold_s=5.0, enable_cow_prefix=False,
+    )
+    sched_b = V3ContinuousScheduler(config=cfg_b, hooks=hooks_b, clock=clock_b)
+    sched_b.qwen4_capacity = cap_b
+
+    active_b = sched_b.submit(V3RequestSpec(request_id="active", prompt_ids=tuple(range(64)), max_tokens=2000))
+    sched_b.step()  # active -> DECODE_READY
+    assert active_b.phase == RequestPhase.DECODE_READY
+
+    r1 = sched_b.submit(V3RequestSpec(request_id="r1", prompt_ids=tuple(range(1_000, 1_128)), max_tokens=4))
+    r2 = sched_b.submit(V3RequestSpec(request_id="r2", prompt_ids=tuple(range(2_000, 2_128)), max_tokens=40))
+    while clock_b.t < 5.15:
+        sched_b.step()
+    assert r1.phase == RequestPhase.QUEUED and r2.phase == RequestPhase.QUEUED
+
+    # Past 5.1 s: r2 becomes fundable and MUST be admitted via bounded useful bypass (not stranded at 10 s!).
+    while clock_b.t < 6.0 and r2.phase == RequestPhase.QUEUED:
+        sched_b.step()
+    assert r2.phase in (RequestPhase.PREFILLING, RequestPhase.DECODE_READY), (
+        f"equal-priority fundable peer r2 was starved past 5s (t={clock_b.t:.2f}s)"
+    )
+
+    # While r2 is active as the 1 aged-bypass peer, a third equal-priority peer r3 stays bounded in queue.
+    r3 = sched_b.submit(V3RequestSpec(request_id="r3", prompt_ids=tuple(range(3_000, 3_128)), max_tokens=4))
+    sched_b.step()
+    assert r3.phase == RequestPhase.QUEUED, "at most 1 active aged-bypass peer may bypass an aged head at a time"
+
+    # Once r2 finishes and r1 becomes fundable, r1 gets admitted ahead of r3!
+    allow_b["r1"] = True
+    while not r2.is_terminal:
+        sched_b.step()
+    for _ in range(80):
+        sched_b.step()
+        if r1.admitted_s is not None and r3.admitted_s is not None:
+            break
+    assert r1.admitted_s is not None and r3.admitted_s is not None
+    assert r1.admitted_s <= r3.admitted_s
+
+    # (c) Release boundary with 24 waiting readers: NEVER blast all 24 guard probes on release!
+    clock_c = _FakeClock(start=0.0)
+    hooks_c = _ControllableHooks(clock_c, prefill_s_per_1k=0.02, decode_s=0.010)
+    guard_calls_c: list[str] = []
+    deny_waiters = {"on": False}
+
+    def _guard_c(peak: int, slot: V3Slot) -> bool:
+        del peak
+        guard_calls_c.append(slot.request_id)
+        if deny_waiters["on"] and slot.request_id.startswith("w_"):
+            return False
+        return True
+
+    cap_c = Qwen4BatchCapacity(
+        budget_bytes=2 * GIB, fixed_bytes=32 * MIB, bytes_per_row=4096, context_rows=65_536, growth_guard=_guard_c,
+    )
+    cfg_c = V3SchedulerConfig(
+        max_lanes=6, total_kv_budget_bytes=2 * GIB, enable_cow_prefix=False, enable_prefix_coalescing=False,
+    )
+    sched_c = V3ContinuousScheduler(config=cfg_c, hooks=hooks_c, clock=clock_c)
+    sched_c.qwen4_capacity = cap_c
+
+    long_dec = sched_c.submit(V3RequestSpec(request_id="long_dec", prompt_ids=tuple(range(32)), max_tokens=200))
+    short_dec = sched_c.submit(V3RequestSpec(request_id="short_dec", prompt_ids=tuple(range(100, 132)), max_tokens=1))
+    while long_dec.phase != RequestPhase.DECODE_READY or short_dec.phase != RequestPhase.DECODE_READY:
+        sched_c.step()
+
+    deny_waiters["on"] = True
+    waiters_24 = [
+        sched_c.submit(V3RequestSpec(request_id=f"w_{i}", prompt_ids=tuple(range(10_000 + i * 200, 10_000 + i * 200 + 64)), max_tokens=2))
+        for i in range(24)
+    ]
+    epoch_before_rel = sched_c._release_epoch
+    sched_c.step()  # initial classification of all 24 + short_dec decodes 1 token & releases!
+    assert short_dec.phase == RequestPhase.FINISHED
+    assert sched_c._release_epoch > epoch_before_rel
+    assert all(w.denial_kind == AdmissionDenialKind.TRANSIENT_SOFT for w in waiters_24)
+
+    # Next step 10 ms later (across release boundary, BEFORE 50 ms backoff): 0 guard probes (<= 1)!
+    guard_calls_c.clear()
+    sched_c.step()
+    assert len(guard_calls_c) == 0, f"release boundary blasted {len(guard_calls_c)} guard calls before 50ms backoff"
+
+    # Once 50 ms backoff elapses across the release epoch: AT MOST 1 guard probe per boundary!
+    clock_c.advance(0.050)
+    for _ in range(4):
+        guard_calls_c.clear()
+        retries_before = sched_c.stats.transient_soft_retries
+        sched_c.step()
+        assert len(guard_calls_c) <= 1, f"expected <= 1 guard probe per boundary, got {len(guard_calls_c)}"
+        assert sched_c.stats.transient_soft_retries - retries_before == len(guard_calls_c)
+
+    # (d) Already decoding under a solo owner: soft-blocked decode growth recovers on backoff
+    # AND shares the 1-due-probe-per-boundary allowance with queued TRANSIENT_SOFT waiters.
+    clock_d = _FakeClock(start=0.0)
+    hooks_d = _ControllableHooks(clock_d, prefill_s_per_1k=0.01, decode_s=0.005, tokens_per_decode=1)
+    hooks_d.suspended_solo = True
+    hooks_d.suspended_solo_rows = 4096
+    hooks_d.suspended_solo_unread = 0
+    growth_denials_d = {"reader_growth": 0}
+    guard_log_d: list[tuple[float, str]] = []
+
+    def _guard_d(peak: int, slot: V3Slot) -> bool:
+        del peak
+        guard_log_d.append((round(clock_d.t, 4), slot.request_id))
+        if slot.request_id == "queued_soft":
+            return False
+        if slot.request_id == "reader" and slot.tokens_generated == 4 and growth_denials_d["reader_growth"] == 0:
+            growth_denials_d["reader_growth"] += 1
+            return False
+        return True
+
+    cap_d = Qwen4BatchCapacity(
+        budget_bytes=2 * GIB, fixed_bytes=32 * MIB, bytes_per_row=4096, context_rows=65_536, growth_guard=_guard_d,
+    )
+    cfg_d = V3SchedulerConfig(
+        max_lanes=4, total_kv_budget_bytes=2 * GIB, prefill_chunk_tokens=4096,
+        active_decode_prefill_chunk_tokens=4096, active_decode_target_stall_s=0.0,
+        enable_cow_prefix=False, enable_prefix_coalescing=False,
+    )
+    sched_d = V3ContinuousScheduler(config=cfg_d, hooks=hooks_d, clock=clock_d)
+    sched_d.qwen4_capacity = cap_d
+
+    reader = sched_d.submit(V3RequestSpec(request_id="reader", prompt_ids=tuple(range(4092)), max_tokens=10, verify_width=1))
+    # Prefill and emit 4 tokens while solo owner runs.
+    while reader.tokens_generated < 4:
+        clock_d.advance(0.018)
+        sched_d.record_external_decode(0.018)
+        sched_d.step()
+    assert reader.tokens_generated == 4 and reader.needs_growth
+
+    # Also queue a TRANSIENT_SOFT waiter so both growth & waiter contend for the 1-probe allowance.
+    q_soft = sched_d.submit(V3RequestSpec(request_id="queued_soft", prompt_ids=tuple(range(64)), max_tokens=2))
+    clock_d.advance(0.018)
+    sched_d.record_external_decode(0.018)
+    sched_d.step()  # initial denial for queued_soft AND first growth denial for reader at 4 tokens!
+    assert q_soft.denial_kind == AdmissionDenialKind.TRANSIENT_SOFT
+    assert reader.denial_kind == AdmissionDenialKind.TRANSIENT_SOFT
+    assert reader.tokens_generated == 4
+
+    # Run bounded settled 18 ms solo turns: each boundary uses <= 1 guard probe and reader
+    # recovers token 5 within ~54 ms WITHOUT waiting for solo exit!
+    for _ in range(10):
+        clock_d.advance(0.018)
+        sched_d.record_external_decode(0.018)
+        guard_log_d.clear()
+        sched_d.step()
+        assert len(guard_log_d) <= 1, f"shared allowance exceeded: {guard_log_d}"
+        if reader.tokens_generated >= 5:
+            break
+    assert hooks_d.suspended_solo is True
+    assert reader.tokens_generated >= 5, "soft-blocked decode row stayed stranded under solo owner"
+
+
+def test_r1_p1_invalid_affine_negative_slope_preserves_rate_and_reverse_overruns() -> None:
+    # (a) Exact R1 reproduction: M5 Max 40-core, 15 ms decode, 0.60 s / 1K prefill,
+    # 64-tok decoder then 32-tok tool (+20 ms callback) + 4,096-tok cold reader,
+    # production-shaped result (compute_elapsed_s=None).
+    clock = _FakeClock(start=0.0)
+    dev = device_work_profile_for_chip("Apple M5 Max", gpu_cores=40)
+
+    def _prod_prefill(slot: V3Slot, token_budget: int, ctx: RoundContext) -> V3PrefillStepResult:
+        del ctx
+        take = min(slot.remaining_prefill_tokens, max(1, int(token_budget)))
+        dt = (take / 1024.0) * 0.60
+        if slot.request_id == "tool":
+            dt += 0.020
+        clock.advance(dt)
+        hooks.prefill_log.append((slot.request_id, slot.prompt_tokens_done, take, int(token_budget), dt))
+        done = (slot.prompt_tokens_done + take) >= slot.prompt_len
+        return V3PrefillStepResult(tokens_consumed=take, done_prefill=done)
+
+    hooks = _ControllableHooks(clock, prefill_s_per_1k=0.60, decode_s=0.015, prefill_override_fn=_prod_prefill)
+    cfg = V3SchedulerConfig(
+        max_lanes=6,
+        device_profile=dev,
+        prefill_chunk_tokens=1024,
+        active_decode_prefill_chunk_tokens=512,
+        active_decode_target_stall_s=0.040,
+        enable_cow_prefix=False,
+        enable_prefix_coalescing=False,
+    )
+    sched = V3ContinuousScheduler(config=cfg, hooks=hooks, clock=clock)
+
+    dec = sched.submit(V3RequestSpec(request_id="dec", prompt_ids=tuple(range(64)), max_tokens=100))
+    sched.step()  # 64 tok in 37.50 ms -> DECODE_READY
+    assert dec.phase == RequestPhase.DECODE_READY
+
+    tool = sched.submit(
+        V3RequestSpec(request_id="tool", prompt_ids=tuple(range(32)), max_tokens=2, metadata={"tool_append": True})
+    )
+    cold = sched.submit(V3RequestSpec(request_id="cold", prompt_ids=tuple(range(4096)), max_tokens=4))
+    for _ in range(40):
+        sched.step()
+        if cold.prefill_chunks_run >= 4:
+            break
+    assert tool.prompt_tokens_done == 32
+    assert cold.prefill_chunks_run >= 4
+    cold_chunks = [c for c in hooks.prefill_log if c[0] == "cold"]
+    assert all(take <= 64 for _, _, take, _, _ in cold_chunks), (
+        f"invalid negative slope reopened wide chunks: {[c[2] for c in cold_chunks]}"
+    )
+    assert all(dt < 0.050 for _, _, _, _, dt in cold_chunks), (
+        f"cold prefill spiked past 50ms: {[round(c[4], 4) for c in cold_chunks]}"
+    )
+    assert sched.stats.max_decode_pause_observed_s < 0.080
+    assert sched._ewma_prefill_s_per_tok is not None and sched._ewma_prefill_s_per_tok > 0.0004
+
+    # (b) Even two full-width chunks (>= 64 tok) with negative slope preserve positive rate,
+    # and a real 6x slowdown overrun is applied on the VERY FIRST sample (never dropped!).
+    with sched._lock:
+        rate_before = sched._ewma_prefill_s_per_tok
+        assert rate_before is not None and rate_before > 0.0
+        sched._last_ewma_chunk = (128, 0.075)
+        sched._update_prefill_ewma_locked(consumed=64, chunk_cap=64, wall_dt=0.080)
+        assert sched._ewma_prefill_s_per_tok is not None and sched._ewma_prefill_s_per_tok >= rate_before
+        assert sched._active_decode_prefill_chunk_tokens_locked(512, kv_len=0) <= 64
+
+        # Sudden 6x slowdown (300 ms on 64 tokens, compute_elapsed_s=None): first overrun must update!
+        rate_pre_slow = sched._ewma_prefill_s_per_tok
+        sched._update_prefill_ewma_locked(consumed=64, chunk_cap=64, wall_dt=0.300)
+        assert sched._ewma_prefill_s_per_tok > rate_pre_slow * 2.0
+        assert sched._active_decode_prefill_chunk_tokens_locked(512, kv_len=0) <= 32
+
+    # (c) Reverse external-prefill wall overruns counted when peers are active,
+    # while keeping decode_due_s strictly separate from prefill.
+    clock_r = _FakeClock(start=0.0)
+    hooks_r = _ControllableHooks(clock_r, prefill_s_per_1k=0.10, decode_s=0.010)
+    adapter_r = V3ServerSchedulerAdapter(config=cfg, hooks=hooks_r, clock=clock_r)
+    sched_r = adapter_r.scheduler
+    dec_r = sched_r.submit(V3RequestSpec(request_id="dec_r", prompt_ids=tuple(range(8)), max_tokens=40))
+    sched_r.step()  # 8-tok seed -> DECODE_READY (EWMA still unset)
+    assert dec_r.phase == RequestPhase.DECODE_READY
+    assert sched_r._ewma_prefill_s_per_tok is None
+    with sched_r._lock:
+        sched_r._decode_due_s = 0.125
+    adapter_r.record_external_prefill(0.200, tokens=128)  # 1.6 s / 1K -> 200 ms overrun!
+    assert sched_r.decode_due_s == pytest.approx(0.125), "external prefill must never repay decode debt"
+    assert sched_r.stats.prefill_stall_overruns == 1
+    assert sched_r.stats.max_active_decode_prefill_chunk_s == pytest.approx(0.200)
+    assert adapter_r.peer_prefill_limit(kv_len=0) <= 32
+
+
+def test_r1_p1_oversized_image_pad_stays_bounded_with_vision_cursor_and_position_parity() -> None:
+    import mlx.core as mx
+    from mtplx.attention_context import vision_rope_state
+    from mtplx.batching.v3_scheduler import Qwen4SlotExecutionState
+    from mtplx.server.openai import _Qwen4BatchedExecutionDriver
+    from mtplx.vision.mrope import build_mrope_positions
+    from mtplx.vision.splice import VisionSplice
+
+    pad_id = 151_655
+    # Exact R1 shape: 8 text tokens + 768 image pads (grid 1x48x64, merge 2 -> 24x32 = 768) + 16 trailing text.
+    prompt_ids = tuple(range(1, 9)) + (pad_id,) * 768 + tuple(range(100, 116))
+    assert len(prompt_ids) == 792
+
+    def _make_splice() -> VisionSplice:
+        grids = [(1, 48, 64)]
+        table, delta = build_mrope_positions(
+            list(prompt_ids), image_token_id=pad_id, image_grids=grids, spatial_merge_size=2,
+        )
+        rows = mx.arange(10_000, 10_768, dtype=mx.float32)[:, None]
+        return VisionSplice(
+            image_pad_token_id=pad_id,
+            embeddings=rows,
+            image_digests=(0xABCDEF0123456789,),
+            pad_counts=(768,),
+            image_grids=tuple(grids),
+            mrope_table=mx.array(table),
+            mrope_delta=delta,
+        )
+
+    with mx.stream(mx.cpu):
+        # (a) Uncontended 256-tok cap NEVER expands to 768; plain text keeps full cap untouched.
+        clock_u = _FakeClock(start=0.0)
+        hooks_u = _ControllableHooks(clock_u, prefill_s_per_1k=0.80, decode_s=0.010)
+        dev = device_work_profile_for_chip("Apple M5 Max", gpu_cores=40)
+        cfg_u = V3SchedulerConfig(
+            max_lanes=4,
+            device_profile=dev,
+            prefill_chunk_tokens=256,
+            active_decode_prefill_chunk_tokens=112,
+            active_decode_target_stall_s=0.040,
+            enable_cow_prefix=False,
+        )
+        sched_u = V3ContinuousScheduler(config=cfg_u, hooks=hooks_u, clock=clock_u)
+        s_img_u = sched_u.submit(
+            V3RequestSpec(
+                request_id="img_uncontended",
+                prompt_ids=prompt_ids,
+                max_tokens=1,
+                metadata={"generation_kwargs": {"vision_splice": _make_splice()}},
+            )
+        )
+        sched_u.run_until_idle()
+        assert s_img_u.phase == RequestPhase.FINISHED
+        uncontended_widths = [c[2] for c in hooks_u.prefill_log if c[0] == "img_uncontended"]
+        assert uncontended_widths == [256, 256, 256, 24], f"unexpected uncontended widths: {uncontended_widths}"
+        assert max(uncontended_widths) <= 256
+
+        # Uncontended plain text preserves full configured width (1024).
+        sched_txt = V3ContinuousScheduler(
+            config=V3SchedulerConfig(max_lanes=2, device_profile=dev, prefill_chunk_tokens=1024, enable_cow_prefix=False),
+            hooks=_ControllableHooks(_FakeClock()),
+            clock=_FakeClock(),
+        )
+        sched_txt.submit(V3RequestSpec(request_id="plain_txt", prompt_ids=tuple(range(1500)), max_tokens=1))
+        sched_txt.step()
+        assert sched_txt.hooks.prefill_log[-1][2] == 1024
+
+        # (b) Contended with active decoder: one bounded plan for estimation AND execution,
+        # never exceeding the 112-tok contended cap (zero 600 ms stall!).
+        clock_c = _FakeClock(start=0.0)
+        hooks_c = _ControllableHooks(clock_c, prefill_s_per_1k=0.80, decode_s=0.010)
+        sched_c = V3ContinuousScheduler(config=cfg_u, hooks=hooks_c, clock=clock_c)
+        hooks_c.suspended_solo = True
+        hooks_c.suspended_solo_unread = 0
+        s_img_c = sched_c.submit(
+            V3RequestSpec(
+                request_id="img_contended",
+                prompt_ids=prompt_ids,
+                max_tokens=1,
+                metadata={"generation_kwargs": {"vision_splice": _make_splice()}},
+            )
+        )
+        est_vs_exec: list[tuple[int, int]] = []
+        while s_img_c.remaining_prefill_tokens > 0:
+            sched_c.record_external_decode(1.0)
+            with sched_c._lock:
+                planned_toks, _ = sched_c._plan_prefill_chunk_tokens_locked(s_img_c, has_live_decoders=True)
+                est_s = sched_c._estimate_prefill_chunk_s_locked(s_img_c)
+            before_n = len(hooks_c.prefill_log)
+            sched_c.step()
+            if len(hooks_c.prefill_log) > before_n:
+                actual_toks = hooks_c.prefill_log[-1][2]
+                est_vs_exec.append((planned_toks, actual_toks))
+                assert actual_toks == planned_toks <= 112
+                assert est_s < 0.100
+        assert est_vs_exec and sum(a for _, a in est_vs_exec) == 792
+        assert all(dt < 0.100 for _, _, _, _, dt in hooks_c.prefill_log), (
+            f"contended image chunk stalled: {[round(c[4], 4) for c in hooks_c.prefill_log]}"
+        )
+
+        # (c) Image-safe prefix publication / restore boundary (mid-image clamped; post-image published as 1 unit).
+        sched_p = V3ContinuousScheduler(
+            config=V3SchedulerConfig(
+                max_lanes=4, device_profile=dev, prefill_chunk_tokens=256,
+                enable_cow_prefix=True, enable_prefix_coalescing=True, min_coalesce_prefix_tokens=64,
+            ),
+            hooks=_ControllableHooks(_FakeClock()),
+            clock=_FakeClock(),
+        )
+        mid_img_slot = sched_p.submit(
+            V3RequestSpec(
+                request_id="mid_img_prefix",
+                prompt_ids=prompt_ids,
+                shared_prefix_tokens=200,  # inside [8, 776) image -> must clamp outside image!
+                max_tokens=1,
+                metadata={"generation_kwargs": {"vision_splice": _make_splice()}},
+            )
+        )
+        assert mid_img_slot.shared_prefix_tokens == 0 and mid_img_slot.prefix_key is None
+        sched_p.cancel("mid_img_prefix")
+        sched_p.run_until_idle()
+        whole_img_slot = sched_p.submit(
+            V3RequestSpec(
+                request_id="whole_img_prefix",
+                prompt_ids=prompt_ids,
+                shared_prefix_tokens=776,  # exact end of 768-pad image -> valid logical checkpoint unit!
+                max_tokens=1,
+                metadata={"generation_kwargs": {"vision_splice": _make_splice()}},
+            )
+        )
+        assert whole_img_slot.shared_prefix_tokens == 776
+        pub_at: int | None = None
+        while whole_img_slot.remaining_prefill_tokens > 0:
+            sched_p.step()
+            if whole_img_slot.prefix_published and pub_at is None:
+                pub_at = whole_img_slot.prompt_tokens_done
+        assert pub_at == 776, f"image checkpoint must publish only after complete image (776), got {pub_at}"
+        leader_widths = [c[2] for c in sched_p.hooks.prefill_log if c[0] == "whole_img_prefix"]
+        assert leader_widths == [256, 256, 256, 8, 16] and max(leader_widths) <= 256
+
+        # (d) End-to-end VisionPrompt row cursor, M-RoPE position, and output parity across chunking caps.
+        class _VisionProbeModel:
+            def __init__(self) -> None:
+                self.model = SimpleNamespace(embed_tokens=lambda x: x.astype(mx.float32)[:, :, None])
+                self.mtp = SimpleNamespace(fuse_and_run_history=self._history)
+
+            def make_cache(self) -> list[Any]:
+                return [SimpleNamespace(offset=0, ratio=4, values=[], pos_slices=[])]
+
+            make_mtp_cache = make_cache
+
+            def _history(self, hidden: Any, embeddings: Any, cache: list[Any]) -> None:
+                assert hidden.shape[1] == embeddings.shape[1]
+                assert vision_rope_state() is None
+                cache[0].values.extend(embeddings[0, :, 0].tolist())
+                cache[0].offset += int(embeddings.shape[1])
+
+            def __call__(self, x: Any, *, cache: list[Any], input_embeddings: Any = None) -> Any:
+                emb = self.model.embed_tokens(x) if input_embeddings is None else input_embeddings
+                rope = vision_rope_state()
+                assert rope is not None and rope[0] is cache[0]._mtplx_vision_rope[0]
+                off = int(cache[0].offset)
+                n = int(x.shape[1])
+                cache[0].pos_slices.append(rope[0][:, off : off + n].tolist())
+                cache[0].values.extend(emb[0, :, 0].tolist())
+                cache[0].offset = off + n
+                self.model._last_widened = emb
+                return mx.zeros((*x.shape, 4))
+
+        def _run_vision_chunks(chunk_widths: list[int]) -> tuple[list[float], list[float], int, int, list[list[int]]]:
+            model = _VisionProbeModel()
+            driver = _Qwen4BatchedExecutionDriver(SimpleNamespace(runtime=SimpleNamespace(model=model)), model, model)
+            sc = V3ContinuousScheduler(config=V3SchedulerConfig(max_lanes=2), hooks=None)
+            splice = _make_splice()
+            slot = sc.submit(
+                V3RequestSpec(
+                    request_id="vp",
+                    prompt_ids=prompt_ids,
+                    has_image_history=True,
+                    max_tokens=2,
+                    metadata={"generation_kwargs": {"vision_splice": splice, "stop_token_ids": set(), "session_bank": None}},
+                )
+            )
+            slot.slot_id = 1
+            st = Qwen4SlotExecutionState(1, "vp", len(prompt_ids))
+            for width in chunk_widths:
+                res = driver.prefill_fn(st, slot, width, None)
+                slot.prompt_tokens_done += res.tokens_consumed
+                assert vision_rope_state() is None
+            pos_flat = [[], [], []]
+            for sl in driver._slot_single_caches[1][0].pos_slices:
+                for axis in range(3):
+                    pos_flat[axis].extend(sl[axis])
+            return (
+                driver._slot_single_caches[1][0].values,
+                driver._slot_single_mtp_caches[1][0].values,
+                int(slot.metadata["v3_vision_rows"]),
+                int(slot.rope_delta),
+                pos_flat,
+            )
+
+        ref_vals, ref_mtp, ref_rows, ref_delta, ref_pos = _run_vision_chunks([792])
+        assert ref_rows == 768
+        for widths in (uncontended_widths, [a for _, a in est_vs_exec]):
+            vals, mtp_vals, rows, delta, pos = _run_vision_chunks(widths)
+            assert vals == ref_vals
+            assert mtp_vals == ref_mtp
+            assert rows == ref_rows == 768
+            assert delta == ref_delta
+            assert pos == ref_pos
+
+
+def test_r1_p1_n1_canonical_explicit_limit_bytes_envelope_and_smode_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    import inspect
+    import mtplx.batching.v3_scheduler as v3s
+    from mtplx.memory_plan import (
+        BANK_CAP_BYTES,
+        UnifiedAdmissionBudget,
+        admission_envelope_bytes,
+        os_headroom_floor_bytes,
+        plan_unified_admission as orig_plan,
+        recommended_max_lanes as orig_rec,
+    )
+
+    # Faithful N1 (9cd37fc92) canonical explicit_limit_bytes + memory_budget_bytes + ple_pinned_metadata_bytes contract.
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _n1_plan_unified_admission(
+        *,
+        total_ram_bytes: int,
+        model_profile: Any,
+        context_len: int,
+        lanes: int = 1,
+        model_weights_bytes: int | None = None,
+        compute_mode: Any = None,
+        kv_mode: Any = None,
+        chunk_size: int = 2048,
+        wired_limit_bytes: int | None = None,
+        resident_floor_bytes: int | None = None,
+        headless_max: bool = False,
+        explicit_limit_bytes: int | None = None,
+        allow_raised_wired_uplift: bool | None = None,
+        memory_budget_bytes: int | None = None,
+        block_drafter_bytes: int | None = None,
+        ple_pinned_metadata_bytes: int | None = None,
+    ) -> UnifiedAdmissionBudget:
+        calls.append((
+            "plan",
+            {
+                "explicit_limit_bytes": explicit_limit_bytes,
+                "memory_budget_bytes": memory_budget_bytes,
+                "kv_mode": kv_mode,
+                "lanes": lanes,
+                "ple_pinned_metadata_bytes": ple_pinned_metadata_bytes,
+                "block_drafter_bytes": block_drafter_bytes,
+            },
+        ))
+        budget_tighter = memory_budget_bytes is not None and int(memory_budget_bytes) < int(total_ram_bytes)
+        planning_ram = int(memory_budget_bytes) if budget_tighter else int(total_ram_bytes)
+        eff_wired = 0 if (wired_limit_bytes is None and budget_tighter) else wired_limit_bytes
+        base = orig_plan(
+            total_ram_bytes=planning_ram,
+            model_profile=model_profile,
+            context_len=context_len,
+            lanes=lanes,
+            model_weights_bytes=model_weights_bytes,
+            compute_mode=compute_mode,
+            kv_mode=kv_mode,
+            chunk_size=chunk_size,
+            wired_limit_bytes=eff_wired,
+            resident_floor_bytes=resident_floor_bytes,
+            headless_max=headless_max,
+            block_drafter_bytes=block_drafter_bytes,
+        )
+        floor = os_headroom_floor_bytes(planning_ram, headless_max=headless_max or (explicit_limit_bytes is not None and not budget_tighter))
+        max_safe = max(0, planning_ram - floor)
+        env = admission_envelope_bytes(
+            planning_ram, resident_floor_bytes=resident_floor_bytes, wired_limit_bytes=eff_wired, headless_max=headless_max,
+        )
+        if explicit_limit_bytes is not None and explicit_limit_bytes > 0:
+            usable = min(min(int(explicit_limit_bytes), env) if budget_tighter else int(explicit_limit_bytes), max_safe)
+        else:
+            usable = min(env, max_safe)
+        ple_pin = max(0, int(ple_pinned_metadata_bytes or 0))
+        peak = (
+            base.resident_weights_bytes
+            + base.coarse_draft_vocab_bytes
+            + base.block_drafter_bytes
+            + ple_pin
+            + base.committed_kv_bytes
+            + base.committed_aux_bytes
+            + base.gdn_undo_snapshot_bytes
+            + base.cow_tail_bytes
+            + base.transient_peak_bytes
+        )
+        os_head = max(0, planning_ram - usable)
+        admitted = base.resident_weights_bytes > 0 and usable > 0 and peak <= usable and os_head >= floor
+        surplus = max(0, usable - peak)
+        bank = min(BANK_CAP_BYTES, surplus) if admitted else 0
+        from dataclasses import replace
+        return replace(
+            base,
+            admitted=admitted,
+            total_ram_bytes=int(total_ram_bytes),
+            usable_engine_bytes=usable,
+            os_headroom_bytes=os_head,
+            bank_budget_bytes=bank,
+            remaining_headroom_bytes=max(0, surplus - bank),
+        )
+
+    def _n1_recommended_max_lanes(
+        ram_gb: int | float,
+        model_profile: Any,
+        context_len: int,
+        *,
+        model_weights_bytes: int | None = None,
+        compute_mode: Any = None,
+        kv_mode: Any = None,
+        max_lanes_cap: int = MAX_CONCURRENT_LANES,
+        chunk_size: int = 2048,
+        wired_limit_bytes: int | None = None,
+        resident_floor_bytes: int | None = None,
+        headless_max: bool = False,
+        explicit_limit_bytes: int | None = None,
+        allow_raised_wired_uplift: bool | None = None,
+        memory_budget_bytes: int | None = None,
+        block_drafter_bytes: int | None = None,
+        ple_pinned_metadata_bytes: int | None = None,
+    ) -> int:
+        calls.append((
+            "rec",
+            {
+                "explicit_limit_bytes": explicit_limit_bytes,
+                "memory_budget_bytes": memory_budget_bytes,
+                "kv_mode": kv_mode,
+            },
+        ))
+        best = 0
+        for cand in range(1, max(1, min(MAX_CONCURRENT_LANES, int(max_lanes_cap))) + 1):
+            b = _n1_plan_unified_admission(
+                total_ram_bytes=int(float(ram_gb) * GIB),
+                model_profile=model_profile,
+                context_len=context_len,
+                lanes=cand,
+                model_weights_bytes=model_weights_bytes,
+                compute_mode=compute_mode,
+                kv_mode=kv_mode,
+                chunk_size=chunk_size,
+                wired_limit_bytes=wired_limit_bytes,
+                resident_floor_bytes=resident_floor_bytes,
+                headless_max=headless_max,
+                explicit_limit_bytes=explicit_limit_bytes,
+                allow_raised_wired_uplift=allow_raised_wired_uplift,
+                memory_budget_bytes=memory_budget_bytes,
+                block_drafter_bytes=block_drafter_bytes,
+                ple_pinned_metadata_bytes=ple_pinned_metadata_bytes,
+            )
+            if not b.admitted:
+                break
+            best = cand
+        return best
+
+    monkeypatch.setattr(v3s, "plan_unified_admission", _n1_plan_unified_admission)
+    monkeypatch.setattr(v3s, "recommended_max_lanes", _n1_recommended_max_lanes)
+
+    bd_bytes = 473 * MIB
+    ple_bytes = int(2.384 * GIB)
+    qsa_profile: dict[str, Any] = {
+        "model_type": "qwen4_moe",
+        "num_hidden_layers": 40,
+        "hidden_size": 2048,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "vocab_size": 248_320,
+        "layer_types": ["linear_attention"] * 30 + ["full_attention"] * 10,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "indexer_budget": 1024,
+        "fused_qsa_sparse_flash": True,
+        "block_drafter_bytes": bd_bytes,
+    }
+
+    # (a) Exact R1 reproduction: 128 GiB RAM + 48 GiB budget + 112 GiB limit -> 36 GiB, 7 lanes, 7.904 GiB!
+    for limit_kw in ({"memory_limit_bytes": 112 * GIB}, {"explicit_limit_bytes": 112 * GIB}):
+        calls.clear()
+        cfg = V3SchedulerConfig.from_memory_plan(
+            ram_gb=128,
+            model_profile=qsa_profile,
+            context_len=32_768,
+            model_weights_bytes=22 * GIB,
+            block_drafter_bytes=bd_bytes,
+            ple_pinned_metadata_bytes=ple_bytes,
+            memory_budget_bytes=48 * GIB,
+            wired_limit_bytes=0,
+            **limit_kw,
+        )
+        assert cfg.admission_budget is not None
+        assert cfg.admission_budget.usable_engine_bytes == 36 * GIB
+        assert cfg.max_lanes == 7 and cfg.planner_recommended_lanes == 7
+        assert cfg.total_kv_budget_bytes == pytest.approx(7.904 * GIB, abs=2 * MIB)
+        assert cfg.memory_limit_bytes == 112 * GIB
+        # Direct N1 calls only (1 rec + 1 final plan; zero duplicate local fit loop!).
+        rec_calls = [c for c in calls if c[0] == "rec"]
+        assert len(rec_calls) == 1 and rec_calls[0][1]["explicit_limit_bytes"] == 112 * GIB
+        assert calls[-1][0] == "plan" and calls[-1][1]["explicit_limit_bytes"] == 112 * GIB
+        assert calls[-1][1]["lanes"] == 7
+
+    # (b) Both S-Mode secondary pricing branches (below and above 64K fence) receive canonical explicit_limit_bytes!
+    dense_profile: dict[str, Any] = {
+        "model_type": "qwen3_5",
+        "num_hidden_layers": 32,
+        "hidden_size": 4096,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 151_936,
+    }
+    for ctx in (32_768, 65_536):
+        for limit_kw in ({"memory_limit_bytes": 112 * GIB}, {"explicit_limit_bytes": 112 * GIB}):
+            calls.clear()
+            cfg_sm = V3SchedulerConfig.from_memory_plan(
+                ram_gb=128,
+                model_profile=dense_profile,
+                context_len=ctx,
+                model_weights_bytes=16 * GIB,
+                compute_mode="smode_std",
+                memory_budget_bytes=48 * GIB,
+                wired_limit_bytes=0,
+                **limit_kw,
+            )
+            assert cfg_sm.smode_kv_fence_enabled is True
+            assert cfg_sm.memory_limit_bytes == 112 * GIB
+            assert cfg_sm.admission_budget is not None
+            assert cfg_sm.admission_budget.usable_engine_bytes == 36 * GIB
+            # Every single call (rec, primary plan, secondary S-Mode plan) saw explicit_limit_bytes=112 GiB!
+            assert all(kw["explicit_limit_bytes"] == 112 * GIB for _, kw in calls)
+            assert all(kw["memory_budget_bytes"] == 48 * GIB for _, kw in calls)
+            # Confirm secondary S-Mode branch actually ran with opposite kv_mode.
+            kv_modes = [kw["kv_mode"] for tag, kw in calls if tag == "plan"]
+            assert "lossless" in kv_modes and None in kv_modes
+
+    # Also verify pre-N1 fallback respects tighter memory_budget_bytes when planner lacks explicit_limit_bytes!
+    monkeypatch.setattr(v3s, "plan_unified_admission", orig_plan)
+    monkeypatch.setattr(v3s, "recommended_max_lanes", orig_rec)
+    if "explicit_limit_bytes" not in inspect.signature(orig_plan).parameters:
+        cfg_fb = V3SchedulerConfig.from_memory_plan(
+            ram_gb=128,
+            model_profile=qsa_profile,
+            context_len=32_768,
+            model_weights_bytes=22 * GIB,
+            block_drafter_bytes=bd_bytes,
+            ple_pinned_metadata_bytes=ple_bytes,
+            memory_budget_bytes=48 * GIB,
+            memory_limit_bytes=112 * GIB,
+            wired_limit_bytes=0,
+        )
+        assert cfg_fb.admission_budget is not None
+        assert cfg_fb.admission_budget.usable_engine_bytes == 36 * GIB
+        assert cfg_fb.max_lanes == 7
+        assert cfg_fb.memory_limit_bytes == 112 * GIB

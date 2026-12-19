@@ -105,7 +105,9 @@ def _make_sched(
     max_pause: float = 0.12,
     max_bypasses: int = 4,
     coalesce: bool = False,
+    target_stall_s: float | None = None,
 ) -> V3ContinuousScheduler:
+    extra_cfg = {} if target_stall_s is None else {"active_decode_target_stall_s": target_stall_s}
     cfg = V3SchedulerConfig(
         max_lanes=16,
         device_profile=device_work_profile_for_chip("Apple M5 Max"),
@@ -116,6 +118,7 @@ def _make_sched(
         enable_cow_prefix=False,
         enable_prefix_coalescing=coalesce,
         min_coalesce_prefix_tokens=256,
+        **extra_cfg,
     )
     sched = V3ContinuousScheduler(config=cfg, hooks=hooks, clock=clock)
     sched.qwen4_capacity = Qwen4BatchCapacity(1, 0, 10**9, 1_048_576, lambda *_: True)
@@ -206,7 +209,9 @@ def test_over_budget_cold_prefill_progresses_on_positive_ticks_first_during_and_
         cached_by_req={"warm_tool": 3642, "warm_user": 3750},
         prefill_ms_fn=lambda n, kv: 75.0 if n < 64 else 350.0,
     )
-    sched = _make_sched(clock, hooks, max_pause=max_pause_s)
+    # This step-function fixture (75ms if n<64 else 350ms) explicitly tests fixed
+    # 512-tok 350ms over-budget chunks against max_pause_s on positive clock ticks.
+    sched = _make_sched(clock, hooks, max_pause=max_pause_s, target_stall_s=0.0)
     sched.submit(V3RequestSpec(request_id="seed", prompt_ids=[1] * 512, max_tokens=2))
     sched.run_until_idle()
 

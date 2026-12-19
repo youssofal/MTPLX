@@ -786,6 +786,7 @@ class V3Slot:
     held_at_release_epoch: int | None = None
     denial_kind: AdmissionDenialKind | None = None
     hol_bypass_count: int = 0
+    aged_bypass_peer_id: str | None = None
     admission_waits: int = 0
     prefill_deficit_tokens: int = 0
     known_uncached_tokens: int | None = None
@@ -966,16 +967,16 @@ def _filter_supported_kwargs(
     return {k: v for k, v in kwargs.items() if k in params}
 
 
-def _resolve_slot_image_pad_id(slot: V3Slot) -> int | None:
-    if not isinstance(slot.metadata, Mapping):
+def _resolve_metadata_image_pad_id(metadata: Mapping[str, Any] | None) -> int | None:
+    if not isinstance(metadata, Mapping):
         return None
-    pad = slot.metadata.get("image_pad_token_id")
+    pad = metadata.get("image_pad_token_id")
     if pad is None:
-        pad = slot.metadata.get("image_token_id")
+        pad = metadata.get("image_token_id")
     if pad is None:
-        splice = slot.metadata.get("vision_splice")
+        splice = metadata.get("vision_splice")
         if splice is None:
-            gen_kw = slot.metadata.get("generation_kwargs")
+            gen_kw = metadata.get("generation_kwargs")
             if isinstance(gen_kw, Mapping):
                 splice = gen_kw.get("vision_splice")
         if splice is not None:
@@ -985,24 +986,59 @@ def _resolve_slot_image_pad_id(slot: V3Slot) -> int | None:
     return int(pad) if isinstance(pad, int) and not isinstance(pad, bool) else None
 
 
-def _align_prefill_end_for_image(
-    prompt_ids: Sequence[int], start: int, end: int, pad_id: int | None
+def _resolve_slot_image_pad_id(slot: V3Slot) -> int | None:
+    return _resolve_metadata_image_pad_id(slot.metadata)
+
+
+def _clamp_prefix_len_outside_image(
+    prompt_ids: Sequence[int], prefix_len: int, pad_id: int | None
 ) -> int:
-    """Preserve contiguous image-pad spans without producing empty chunks."""
+    """Keep prefix publication / restore boundaries strictly outside image-pad runs."""
+    n = len(prompt_ids)
+    plen = max(0, min(n, int(prefix_len)))
+    if pad_id is None or plen <= 0 or plen >= n:
+        return plen
+    if prompt_ids[plen - 1] == pad_id and prompt_ids[plen] == pad_id:
+        while plen > 0 and prompt_ids[plen - 1] == pad_id:
+            plen -= 1
+    return plen
+
+
+def _align_prefill_end_for_image(
+    prompt_ids: Sequence[int],
+    start: int,
+    end: int,
+    pad_id: int | None,
+    *,
+    max_width: int | None = None,
+) -> int:
+    """Align chunk cuts outside small image-pad spans without EVER expanding past ``end``.
+
+    - If ``end`` does not split a contiguous image-pad run, return ``end`` unchanged.
+    - If the contiguous image-pad run fits within ``cap`` (``run_end - run_start <= cap``)
+      and starts after ``start``, cut cleanly at ``run_start`` so the next chunk consumes
+      the entire image whole without exceeding ``cap``.
+    - If the image-pad run exceeds ``cap`` (e.g. a 768-pad image under a 256-tok or
+      112-tok cap), NEVER expand past ``end``; keep internal compute slices bounded at
+      ``end <= start + cap`` while ``VisionPrompt`` tracks its sequential row cursor and
+      prefix publication / restore boundaries stay clamped outside image runs.
+    """
     n = len(prompt_ids)
     if pad_id is None or end <= start or end >= n:
         return end
     if prompt_ids[end - 1] != pad_id or prompt_ids[end] != pad_id:
         return end
+    cap = (end - start) if max_width is None else max(1, int(max_width))
     run_start = end - 1
     while run_start > start and prompt_ids[run_start - 1] == pad_id:
         run_start -= 1
-    if run_start > start:
-        return run_start
+    scan_limit = min(n, run_start + cap + 1)
     run_end = end + 1
-    while run_end < n and prompt_ids[run_end] == pad_id:
+    while run_end < scan_limit and prompt_ids[run_end] == pad_id:
         run_end += 1
-    return run_end
+    if (run_end - run_start) <= cap and run_start > start:
+        return run_start
+    return end
 
 
 @dataclass(frozen=True)
@@ -1175,6 +1211,7 @@ class V3SchedulerConfig:
         enable_cow_prefix: bool = True,
         enable_prefix_coalescing: bool = True,
         memory_limit_bytes: int | None = None,
+        explicit_limit_bytes: int | None = None,
         headless_max: bool = False,
         block_drafter_bytes: int | None = None,
         ple_pinned_metadata_bytes: int | None = None,
@@ -1199,14 +1236,20 @@ class V3SchedulerConfig:
             else dev.max_prefill_chunk_tokens
         )
         effective_planner_kwargs = dict(planner_kwargs)
-        # Accept explicit memory limit aliases cleanly from caller or planner_kwargs.
-        explicit_limit_raw = memory_limit_bytes
-        if explicit_limit_raw is None:
-            for alias in ("memory_limit_bytes", "explicit_memory_limit_bytes"):
-                if alias in effective_planner_kwargs and effective_planner_kwargs[alias] is not None:
-                    explicit_limit_raw = effective_planner_kwargs.pop(alias)
-                    break
-        explicit_limit_bytes = (
+        # Normalize all explicit memory-limit aliases ONCE to N1's canonical
+        # ``explicit_limit_bytes`` value and strip stale spellings from planner_kwargs.
+        alias_limit_raw: Any = None
+        for alias in ("explicit_limit_bytes", "memory_limit_bytes", "explicit_memory_limit_bytes"):
+            val = effective_planner_kwargs.pop(alias, None)
+            if alias_limit_raw is None and val is not None:
+                alias_limit_raw = val
+        if explicit_limit_bytes is not None:
+            explicit_limit_raw: Any = explicit_limit_bytes
+        elif memory_limit_bytes is not None:
+            explicit_limit_raw = memory_limit_bytes
+        else:
+            explicit_limit_raw = alias_limit_raw
+        resolved_explicit_limit_bytes = (
             max(0, int(explicit_limit_raw))
             if explicit_limit_raw is not None
             else None
@@ -1309,21 +1352,46 @@ class V3SchedulerConfig:
                 effective_planner_kwargs["kv_mode"] = "lossless"
 
         # Forward explicit memory limit / headless_max / fixed-commitment kwargs
-        # cleanly whenever the planner functions support them.
+        # using N1's canonical ``explicit_limit_bytes`` spelling across primary
+        # lane sizing, admission, and both S-Mode secondary pricing branches.
+        def _resolve_limit_param(fn: Any) -> str | None:
+            try:
+                params = inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                return None
+            for limit_param in ("explicit_limit_bytes", "memory_limit_bytes", "explicit_memory_limit_bytes"):
+                if limit_param in params:
+                    return limit_param
+            return None
+
+        plan_params = inspect.signature(plan_unified_admission).parameters
+        rec_params = inspect.signature(recommended_max_lanes).parameters
+        plan_limit_param = _resolve_limit_param(plan_unified_admission)
+        rec_limit_param = _resolve_limit_param(recommended_max_lanes)
+        planner_accepts_explicit_limit = (
+            plan_limit_param is not None and rec_limit_param is not None
+        )
+        planner_deducts_fixed = (
+            "ple_pinned_metadata_bytes" in plan_params
+            and "block_drafter_bytes" in plan_params
+            and "ple_pinned_metadata_bytes" in rec_params
+            and "block_drafter_bytes" in rec_params
+        )
+
         planner_call_kwargs = dict(effective_planner_kwargs)
         planner_call_kwargs["headless_max"] = effective_headless_max
         if block_drafter_bytes is not None:
             planner_call_kwargs["block_drafter_bytes"] = max(0, int(block_drafter_bytes))
         if ple_pinned_metadata_bytes is not None:
             planner_call_kwargs["ple_pinned_metadata_bytes"] = max(0, int(ple_pinned_metadata_bytes))
-        plan_params = inspect.signature(plan_unified_admission).parameters
-        planner_accepts_explicit_limit = False
-        if explicit_limit_bytes is not None:
-            for limit_param in ("memory_limit_bytes", "explicit_memory_limit_bytes"):
-                if limit_param in plan_params:
-                    planner_call_kwargs[limit_param] = explicit_limit_bytes
-                    planner_accepts_explicit_limit = True
-                    break
+
+        rec_call_kwargs = dict(planner_call_kwargs)
+        plan_call_kwargs = dict(planner_call_kwargs)
+        if resolved_explicit_limit_bytes is not None:
+            if rec_limit_param is not None:
+                rec_call_kwargs[rec_limit_param] = resolved_explicit_limit_bytes
+            if plan_limit_param is not None:
+                plan_call_kwargs[plan_limit_param] = resolved_explicit_limit_bytes
 
         total_ram_bytes = int(float(ram_gb) * GIB)
         recommended = recommended_max_lanes(
@@ -1333,7 +1401,7 @@ class V3SchedulerConfig:
             model_weights_bytes=model_weights_bytes,
             compute_mode=eff_mode,
             max_lanes_cap=MAX_CONCURRENT_LANES,
-            **_filter_supported_kwargs(recommended_max_lanes, planner_call_kwargs),
+            **_filter_supported_kwargs(recommended_max_lanes, rec_call_kwargs),
         )
         effective_lanes = max(1, recommended)
         if max_lanes_override is not None and int(max_lanes_override) > 0:
@@ -1347,7 +1415,7 @@ class V3SchedulerConfig:
             lanes=effective_lanes,
             model_weights_bytes=model_weights_bytes,
             compute_mode=eff_mode,
-            **_filter_supported_kwargs(plan_unified_admission, planner_call_kwargs),
+            **_filter_supported_kwargs(plan_unified_admission, plan_call_kwargs),
         )
 
         # Resolve fixed commitments ONCE (never double-deducting profile vs budget vs kwarg).
@@ -1376,14 +1444,38 @@ class V3SchedulerConfig:
             ),
         )
 
-        # Apply explicit memory_limit_bytes when the underlying planner did not yet
-        # consume it directly, honoring both higher and lower explicit caps under
-        # hard physical OS headroom floors.
+        # Trust N1's planner decision directly whenever the planner accepts
+        # ``explicit_limit_bytes`` (no duplicate local recalculation loop!).
+        # Only fall back to local capping on legacy pre-N1 planners.
         effective_usable = int(budget.usable_engine_bytes)
-        if explicit_limit_bytes is not None and not planner_accepts_explicit_limit:
-            hard_os_floor = os_headroom_floor_bytes(total_ram_bytes, headless_max=True)
-            max_safe = max(0, total_ram_bytes - hard_os_floor)
-            effective_usable = min(explicit_limit_bytes, max_safe)
+        if resolved_explicit_limit_bytes is not None and not planner_accepts_explicit_limit:
+            raw_budget = effective_planner_kwargs.get("memory_budget_bytes")
+            budget_cap = (
+                int(raw_budget)
+                if (raw_budget is not None and int(raw_budget) > 0 and int(raw_budget) < total_ram_bytes)
+                else None
+            )
+            planning_ram = budget_cap if budget_cap is not None else total_ram_bytes
+            hard_os_floor = os_headroom_floor_bytes(
+                planning_ram, headless_max=effective_headless_max or (budget_cap is None)
+            )
+            max_safe = max(0, planning_ram - hard_os_floor)
+            if budget_cap is not None:
+                ref_kwargs = dict(plan_call_kwargs)
+                if ref_kwargs.get("wired_limit_bytes") is None:
+                    ref_kwargs["wired_limit_bytes"] = 0
+                budget_ref = plan_unified_admission(
+                    total_ram_bytes=planning_ram,
+                    model_profile=model_profile,
+                    context_len=context_len,
+                    lanes=1,
+                    model_weights_bytes=model_weights_bytes,
+                    compute_mode=eff_mode,
+                    **_filter_supported_kwargs(plan_unified_admission, ref_kwargs),
+                )
+                effective_usable = min(resolved_explicit_limit_bytes, int(budget_ref.usable_engine_bytes), max_safe)
+            else:
+                effective_usable = min(resolved_explicit_limit_bytes, max_safe)
             # Re-evaluate lane fit against effective_usable + fixed commitments.
             fixed_once = (
                 budget.resident_weights_bytes
@@ -1400,7 +1492,7 @@ class V3SchedulerConfig:
                     lanes=cand_lanes,
                     model_weights_bytes=model_weights_bytes,
                     compute_mode=eff_mode,
-                    **_filter_supported_kwargs(plan_unified_admission, planner_call_kwargs),
+                    **_filter_supported_kwargs(plan_unified_admission, plan_call_kwargs),
                 )
                 cand_peak = (
                     fixed_once
@@ -1425,7 +1517,7 @@ class V3SchedulerConfig:
                 lanes=effective_lanes,
                 model_weights_bytes=model_weights_bytes,
                 compute_mode=eff_mode,
-                **_filter_supported_kwargs(plan_unified_admission, planner_call_kwargs),
+                **_filter_supported_kwargs(plan_unified_admission, plan_call_kwargs),
             )
             eff_peak = (
                 fixed_once
@@ -1435,7 +1527,7 @@ class V3SchedulerConfig:
                 + budget.cow_tail_bytes
                 + budget.transient_peak_bytes
             )
-            eff_os_headroom = max(0, total_ram_bytes - effective_usable)
+            eff_os_headroom = max(0, planning_ram - effective_usable)
             eff_admitted = (
                 budget.resident_weights_bytes > 0
                 and effective_usable > 0
@@ -1453,9 +1545,9 @@ class V3SchedulerConfig:
                 remaining_headroom_bytes=max(0, eff_surplus - eff_bank),
                 block_drafter_bytes=resolved_bd_bytes,
             )
-        elif resolved_ple_pin_bytes > 0 or resolved_bd_bytes > 0:
-            # Ensure lane count never overcommits when fixed commitments weren't yet
-            # deducted by recommended_max_lanes (or plan_unified_admission).
+        elif not planner_deducts_fixed and (resolved_ple_pin_bytes > 0 or resolved_bd_bytes > 0):
+            # Legacy pre-N1 fallback: ensure lane count never overcommits when fixed
+            # commitments weren't yet deducted by recommended_max_lanes / plan_unified_admission.
             fixed_once = (
                 budget.resident_weights_bytes
                 + budget.coarse_draft_vocab_bytes
@@ -1483,7 +1575,7 @@ class V3SchedulerConfig:
                             lanes=cand_lanes,
                             model_weights_bytes=model_weights_bytes,
                             compute_mode=eff_mode,
-                            **_filter_supported_kwargs(plan_unified_admission, planner_call_kwargs),
+                            **_filter_supported_kwargs(plan_unified_admission, plan_call_kwargs),
                         )
                     )
                     cand_peak = (
@@ -1532,11 +1624,8 @@ class V3SchedulerConfig:
                 fence_base_kwargs["block_drafter_bytes"] = max(0, int(block_drafter_bytes))
             if ple_pinned_metadata_bytes is not None:
                 fence_base_kwargs["ple_pinned_metadata_bytes"] = max(0, int(ple_pinned_metadata_bytes))
-            if explicit_limit_bytes is not None and planner_accepts_explicit_limit:
-                for limit_param in ("memory_limit_bytes", "explicit_memory_limit_bytes"):
-                    if limit_param in plan_params:
-                        fence_base_kwargs[limit_param] = explicit_limit_bytes
-                        break
+            if resolved_explicit_limit_bytes is not None and plan_limit_param is not None:
+                fence_base_kwargs[plan_limit_param] = resolved_explicit_limit_bytes
             if eligible_at_config_ctx:
                 full_budget = plan_unified_admission(
                     total_ram_bytes=total_ram_bytes,
@@ -1600,7 +1689,7 @@ class V3SchedulerConfig:
             fixed_slot_bytes=per_slot_fixed,
             block_drafter_bytes=resolved_bd_bytes,
             ple_pinned_metadata_bytes=resolved_ple_pin_bytes,
-            memory_limit_bytes=explicit_limit_bytes,
+            memory_limit_bytes=resolved_explicit_limit_bytes,
             headless_max=effective_headless_max,
             page_size_tokens=budget.page_size_tokens,
             model_id=model_id,
@@ -1988,8 +2077,8 @@ class V3ContinuousScheduler:
         self._drain_turn_seq = 0
         self._drain_last_turn: dict[int, int] = {}
         self._pressure_wait_deadline_s: float | None = None
-        self._pressure_waits: dict[str, tuple[float, float, float, int]] = {}
         self._soft_pressure_retries: dict[str, tuple[float, float, float, int]] = {}
+        self._step_soft_probes_used: int = 0
         self._last_prefill_slot_id: int | None = None
         self._last_decode_time_s = 0.0
         self._decode_due_s = 0.0
@@ -2041,6 +2130,7 @@ class V3ContinuousScheduler:
         bank_schema_version: int,
         compute_mode: ComputeMode,
         kv_layout: KvLayout,
+        image_pad_token_id: int | None = None,
     ) -> tuple[PrefixWaitKey | None, int]:
         if not self.config.enable_prefix_coalescing:
             return None, 0
@@ -2048,6 +2138,7 @@ class V3ContinuousScheduler:
             plen = min(len(prompt_ids), max(0, int(shared_prefix_tokens)))
         else:
             plen = len(prompt_ids)
+        plen = _clamp_prefix_len_outside_image(prompt_ids, plen, image_pad_token_id)
         if plen < self.config.min_coalesce_prefix_tokens or plen <= 0:
             return None, 0
         prefix_slice = prompt_ids[:plen]
@@ -2113,6 +2204,7 @@ class V3ContinuousScheduler:
             bank_schema_version=schema_ver,
             compute_mode=mode,
             kv_layout=layout,
+            image_pad_token_id=_resolve_metadata_image_pad_id(spec.metadata),
         )
         slot = V3Slot(
             request_id=str(spec.request_id),
@@ -2213,10 +2305,9 @@ class V3ContinuousScheduler:
                     now=now,
                 )
             if target is not None:
-                self._pressure_waits.pop(target.request_id, None)
                 self._soft_pressure_retries.pop(target.request_id, None)
             if not self._waiting:
-                self._clear_pressure_wait_locked()
+                self._clear_empty_pressure_deadline_locked()
 
         if target is None:
             return False
@@ -2247,39 +2338,45 @@ class V3ContinuousScheduler:
         self.stats.steps += 1
         did_work = False
 
-        if self._drain_cancelled():
-            did_work = True
-        if self._drain_pending_slot_releases():
-            did_work = True
-        if self._wake_prefix_followers():
-            did_work = True
-        if self._admit_waiting():
-            did_work = True
-
-        # Drain postcommit first if nothing is ready to compute, or piggyback cleanly
-        action = self._choose_next_action(
-            after_prefill=after_prefill or (decode_only and self.qwen4_capacity is not None),
-        )
-        if action == "prefill" and not decode_only:
-            if self._run_one_prefill_chunk():
+        with self._lock:
+            self._step_soft_probes_used = 0
+        try:
+            if self._drain_cancelled():
                 did_work = True
-        elif action == "decode":
-            if self._run_decode_round():
+            if self._drain_pending_slot_releases():
                 did_work = True
-        elif action == "postcommit":
-            if self._run_one_postcommit():
+            if self._wake_prefix_followers():
+                did_work = True
+            if self._admit_waiting(decode_only=decode_only):
                 did_work = True
 
-        # Always wake any followers unblocked by a leader chunk right away
-        if self._wake_prefix_followers():
-            did_work = True
-        if self._postcommit and not self._deferred_peak_bytes:
-            if self._run_one_postcommit():
-                did_work = True
-        if self._drain_pending_slot_releases():
-            did_work = True
+            # Drain postcommit first if nothing is ready to compute, or piggyback cleanly
+            action = self._choose_next_action(
+                after_prefill=after_prefill or (decode_only and self.qwen4_capacity is not None),
+            )
+            if action == "prefill" and not decode_only:
+                if self._run_one_prefill_chunk():
+                    did_work = True
+            elif action == "decode":
+                if self._run_decode_round():
+                    did_work = True
+            elif action == "postcommit":
+                if self._run_one_postcommit():
+                    did_work = True
 
-        return did_work
+            # Always wake any followers unblocked by a leader chunk right away
+            if self._wake_prefix_followers():
+                did_work = True
+            if self._postcommit and not self._deferred_peak_bytes:
+                if self._run_one_postcommit():
+                    did_work = True
+            if self._drain_pending_slot_releases():
+                did_work = True
+
+            return did_work
+        finally:
+            with self._lock:
+                self._step_soft_probes_used = 0
 
     def run_until_idle(self, *, max_steps: int = 100_000) -> int:
         steps = 0
@@ -2304,7 +2401,11 @@ class V3ContinuousScheduler:
                 return None
             if any(slot.cancel_event.is_set() for slot in self._waiting):
                 return 0.0
-            retries = (self._pressure_waits[s.request_id][2] for s in self._waiting if s.request_id in self._pressure_waits)
+            retries = (
+                self._soft_pressure_retries[s.request_id][2]
+                for s in self._waiting
+                if s.request_id in self._soft_pressure_retries
+            )
             return max(0.0, float(min((*retries, self._pressure_wait_deadline_s))) - float(self.clock()))
 
     def has_pending_work(self) -> bool:
@@ -2375,6 +2476,7 @@ class V3ContinuousScheduler:
             self._next_prefill_slot = None
             self._set_drain_owner_locked(None)
             self._clear_pressure_wait_locked()
+            self._step_soft_probes_used = 0
         self.prefix_waiter.shutdown()
         if drain_releases:
             self._drain_pending_slot_releases()
@@ -2401,14 +2503,13 @@ class V3ContinuousScheduler:
                         s.finished_s = now
                         self.stats.cancelled += 1
                         self._record_finished_locked(s)
-                        self._pressure_waits.pop(s.request_id, None)
                         self._soft_pressure_retries.pop(s.request_id, None)
                         terminals.append(s)
                     else:
                         kept.append(s)
                 self._waiting = kept
                 if not self._waiting:
-                    self._clear_pressure_wait_locked()
+                    self._clear_empty_pressure_deadline_locked()
 
             for req_id, s in list(self._prefix_waiting.items()):
                 if s.cancel_event.is_set():
@@ -2606,46 +2707,112 @@ class V3ContinuousScheduler:
         degraded = health.get("degraded") if isinstance(health, Mapping) else None
         return isinstance(degraded, Mapping) and "qwen4_batch_growth" in degraded
 
+    def _clear_empty_pressure_deadline_locked(self) -> None:
+        """Clear only the empty-machine refusal window deadline without wiping soft retries."""
+        self._pressure_wait_deadline_s = None
+
     def _clear_pressure_wait_locked(self, *, clear_busy: bool = True) -> None:
         self._pressure_wait_deadline_s = None
-        self._pressure_waits.clear()
         if clear_busy:
             self._soft_pressure_retries.clear()
 
-    def _defer_soft_pressure_locked(self, slot: V3Slot) -> bool:
-        """Park an empty-machine soft-pressure shortage within the shared retry window."""
-        timeout_s = self.config.pressure_handoff_timeout_s
-        if timeout_s <= 0.0 or self._is_hard_pressure_refusal_locked():
-            return False
+    def _record_soft_pressure_retry_locked(
+        self,
+        slot: V3Slot,
+        *,
+        empty_machine: bool,
+        epoch_changed: bool = False,
+        count_admission_wait: bool = True,
+    ) -> bool:
+        """Record one unified TRANSIENT_SOFT retry across idle, busy, release, and growth."""
         now = self.clock()
-        if self._pressure_wait_deadline_s is None:
-            self._pressure_wait_deadline_s = now + timeout_s
-        if now >= self._pressure_wait_deadline_s:
-            return False
-        prev = self._pressure_waits.get(slot.request_id)
-        started_s = now if prev is None else prev[0]
-        attempts = (0 if prev is None else prev[3]) + 1
-        delay_s = min(_QWEN4_PRESSURE_RETRY_MAX_S, _QWEN4_PRESSURE_RETRY_BASE_S * (2 ** min(attempts - 1, 4)))
-        self._pressure_waits[slot.request_id] = (started_s, now, min(self._pressure_wait_deadline_s, now + delay_s), attempts)
-        self.stats.pressure_admission_waits += 1
-        slot.held_at_release_epoch = self._release_epoch
-        slot.denial_kind = AdmissionDenialKind.TRANSIENT_SOFT
-        slot.admission_waits += 1
-        return True
-
-    def _defer_busy_soft_pressure_locked(self, slot: V3Slot, *, epoch_changed: bool = False) -> None:
-        """Park a TRANSIENT_SOFT denial with bounded exponential backoff while peers or solo run."""
-        now = self.clock()
+        if empty_machine:
+            timeout_s = self.config.pressure_handoff_timeout_s
+            if timeout_s <= 0.0 or self._is_hard_pressure_refusal_locked():
+                return False
+            if self._pressure_wait_deadline_s is None:
+                self._pressure_wait_deadline_s = now + timeout_s
+            if now >= self._pressure_wait_deadline_s:
+                return False
         prev = self._soft_pressure_retries.get(slot.request_id)
         started_s = now if prev is None else prev[0]
         attempts = (0 if prev is None else prev[3]) + 1
         backoff_exp = 0 if epoch_changed else min(attempts - 1, 4)
         delay_s = min(_QWEN4_PRESSURE_RETRY_MAX_S, _QWEN4_PRESSURE_RETRY_BASE_S * (2 ** backoff_exp))
-        self._soft_pressure_retries[slot.request_id] = (started_s, now, now + delay_s, attempts)
-        self.stats.pressure_admission_waits += 1
+        next_try_s = now + delay_s
+        if empty_machine and self._pressure_wait_deadline_s is not None:
+            next_try_s = min(self._pressure_wait_deadline_s, next_try_s)
+        self._soft_pressure_retries[slot.request_id] = (started_s, now, next_try_s, attempts)
+        if count_admission_wait:
+            self.stats.pressure_admission_waits += 1
+            slot.admission_waits += 1
         slot.held_at_release_epoch = self._release_epoch
         slot.denial_kind = AdmissionDenialKind.TRANSIENT_SOFT
-        slot.admission_waits += 1
+        return True
+
+    def _is_soft_retry_due_locked(
+        self,
+        slot: V3Slot,
+        now: float,
+        *,
+        allow_release_clamp: bool = True,
+    ) -> bool:
+        """True when a TRANSIENT_SOFT slot's backoff has elapsed (clamped to base on release)."""
+        if slot.denial_kind != AdmissionDenialKind.TRANSIENT_SOFT:
+            return False
+        rec = self._soft_pressure_retries.get(slot.request_id)
+        if rec is None or self._is_hard_pressure_refusal_locked():
+            return False
+        next_try = rec[2]
+        if allow_release_clamp and slot.held_at_release_epoch != self._release_epoch:
+            next_try = min(next_try, rec[1] + _QWEN4_PRESSURE_RETRY_BASE_S)
+        return now >= next_try
+
+    def _is_decode_slot_runnable_locked(
+        self,
+        slot: V3Slot,
+        now: float,
+        *,
+        allow_soft_probe: bool = True,
+    ) -> bool:
+        if slot.is_terminal or slot.cancel_event.is_set():
+            return False
+        if not self._serial_peer:
+            return True
+        if slot.held_at_release_epoch is None:
+            return True
+        if slot.denial_kind == AdmissionDenialKind.TRANSIENT_SOFT:
+            return (
+                allow_soft_probe
+                and self._step_soft_probes_used < 1
+                and self._is_soft_retry_due_locked(slot, now)
+            )
+        return slot.held_at_release_epoch != self._release_epoch
+
+    def _has_due_soft_decode_growth_locked(self, now: float) -> bool:
+        """True when an active soft-blocked decode row under a solo owner is due to reprobe."""
+        if (
+            not self._serial_peer
+            or self._deferred_peak_bytes
+            or self._has_pending_slot_releases_locked()
+            or self._step_soft_probes_used >= 1
+        ):
+            return False
+        if self._draining is not None:
+            return (
+                self._draining.phase == RequestPhase.DECODE_READY
+                and not self._draining.is_terminal
+                and not self._draining.cancel_event.is_set()
+                and self._draining.held_at_release_epoch is not None
+                and self._is_soft_retry_due_locked(self._draining, now)
+            )
+        return any(
+            not s.is_terminal
+            and not s.cancel_event.is_set()
+            and s.held_at_release_epoch is not None
+            and self._is_soft_retry_due_locked(s, now)
+            for s in self._decode_ready
+        )
 
     @staticmethod
     def _slot_session_id(slot: V3Slot | None) -> str | None:
@@ -2717,7 +2884,7 @@ class V3ContinuousScheduler:
 
             return frozenset(waiting_sids - excluded)
 
-    def _admit_waiting(self) -> bool:
+    def _admit_waiting(self, *, decode_only: bool = False) -> bool:
         """Non-HOL bounded-scan admission across the waiting queue."""
         admitted_any = False
         terminals: list[V3Slot] = []
@@ -2731,13 +2898,35 @@ class V3ContinuousScheduler:
                 self._serial_peer = serial
                 self._serial_rows = rows if capacity is not None else 0
                 self._release_epoch += 1
-                self._clear_pressure_wait_locked()
+                # Preserve per-request soft-retry records across serial transitions;
+                # only clear the separate empty-machine refusal deadline.
+                self._clear_empty_pressure_deadline_locked()
                 if capacity is not None:
                     self._refresh_qwen4_reservation_locked()
             if self._draining is not None or self._deferred_peak_bytes or self._has_pending_slot_releases_locked():
                 return False
-            # Cap TRANSIENT_SOFT reprobes to at most 1 due slot per committed boundary.
-            transient_reprobes_used = 0
+            # If the machine just became empty while soft-retried waiters remain,
+            # arm a fresh empty-machine refusal deadline so owner-pump timers stay live.
+            if (
+                not self._active
+                and not self._serial_peer
+                and self._pressure_wait_deadline_s is None
+                and any(
+                    s.denial_kind == AdmissionDenialKind.TRANSIENT_SOFT
+                    and s.request_id in self._soft_pressure_retries
+                    for s in self._waiting
+                )
+            ):
+                timeout_s = self.config.pressure_handoff_timeout_s
+                self._pressure_wait_deadline_s = (
+                    now + timeout_s if timeout_s > 0.0 else now
+                )
+            # Share the 1-due-probe-per-boundary allowance with active soft-blocked
+            # decode growth when decode will run in this step.
+            reserve_probe_for_decode = (
+                self._has_due_soft_decode_growth_locked(now)
+                and (decode_only or not self._prefill or self._decode_due_s > 1e-6)
+            )
             while len(self._active) < self.config.max_lanes and self._waiting:
                 scanned = 0
                 admitted_this_pass = False
@@ -2761,7 +2950,6 @@ class V3ContinuousScheduler:
 
                     if slot.cancel_event.is_set():
                         del self._waiting[idx]
-                        self._pressure_waits.pop(slot.request_id, None)
                         self._soft_pressure_retries.pop(slot.request_id, None)
                         if slot is starving_slot:
                             starving_slot = None
@@ -2775,62 +2963,64 @@ class V3ContinuousScheduler:
 
                     was_same_epoch = slot.held_at_release_epoch == self._release_epoch
                     pending_transient_reprobe = False
-                    if was_same_epoch:
-                        busy_machine = bool(self._active or self._serial_peer)
+                    busy_machine = bool(self._active or self._serial_peer)
+                    soft_rec = (
+                        self._soft_pressure_retries.get(slot.request_id)
+                        if slot.denial_kind == AdmissionDenialKind.TRANSIENT_SOFT
+                        else None
+                    )
+                    if soft_rec is not None:
+                        check_now = self.clock()
                         if busy_machine:
-                            soft_rec = (
-                                self._soft_pressure_retries.get(slot.request_id)
-                                if slot.denial_kind == AdmissionDenialKind.TRANSIENT_SOFT
-                                else None
-                            )
                             due_now = (
-                                soft_rec is not None
-                                and transient_reprobes_used < 1
-                                and not self._is_hard_pressure_refusal_locked()
-                                and (check_now := self.clock()) >= soft_rec[2]
+                                not reserve_probe_for_decode
+                                and self._step_soft_probes_used < 1
+                                and self._is_soft_retry_due_locked(slot, check_now)
                             )
                             if not due_now:
-                                # Already evaluated at this release epoch; scan past it (NO HOL stall!).
+                                # Backed off or 1-probe-per-boundary allowance spent; scan past (NO HOL stall!).
                                 skipped_earlier_held = True
                                 idx += 1
                                 continue
                             pending_transient_reprobe = True
                         else:
-                            wait_rec = self._pressure_waits.get(slot.request_id)
-                            check_now = self.clock()
                             deadline_expired = (
                                 self._pressure_wait_deadline_s is not None
                                 and check_now >= self._pressure_wait_deadline_s
                             )
-                            if (
-                                wait_rec is not None
-                                and self._pressure_wait_deadline_s is not None
-                                and check_now < wait_rec[2]
-                                and (self.clock is time.monotonic or check_now > wait_rec[1])
-                            ):
-                                skipped_earlier_held = True
-                                idx += 1
-                                continue
-                            if not deadline_expired and wait_rec is not None:
-                                if transient_reprobes_used >= 1:
+                            if not deadline_expired:
+                                epoch_changed = slot.held_at_release_epoch != self._release_epoch
+                                backoff_active = (
+                                    not epoch_changed
+                                    and check_now < soft_rec[2]
+                                    and (self.clock is time.monotonic or check_now > soft_rec[1])
+                                )
+                                if backoff_active or self._step_soft_probes_used >= 1:
                                     skipped_earlier_held = True
                                     idx += 1
                                     continue
                                 pending_transient_reprobe = True
+                    elif was_same_epoch:
+                        # Static capacity failure waits for a real release-epoch change.
+                        skipped_earlier_held = True
+                        idx += 1
+                        continue
 
-                    # Respect anti-starvation for a long-held large request unless this candidate
-                    # IS the starving request itself or a higher-priority foreground/tool request.
+                    # Respect anti-starvation for a long-held large request while keeping a
+                    # bounded useful bypass (at most 1 active aged-bypass peer at a time)
+                    # when the oldest aged head waiter remains unfundable.
                     if (
                         starving_slot is not None
                         and slot is not starving_slot
                         and slot.priority <= starving_slot.priority
                     ):
-                        idx += 1
-                        continue
-
-                    if pending_transient_reprobe:
-                        transient_reprobes_used += 1
-                        self.stats.transient_soft_retries += 1
+                        bypass_active = (
+                            starving_slot.aged_bypass_peer_id is not None
+                            and starving_slot.aged_bypass_peer_id in self._active
+                        )
+                        if bypass_active:
+                            idx += 1
+                            continue
 
                     # Step 1: Prefix-waiter coalescing & cache probe BEFORE allocating a lane.
                     # Use allow_create_leader=False here so an unadmitted/held waiting slot
@@ -2959,6 +3149,14 @@ class V3ContinuousScheduler:
                     over_budget = rem_budget is not None and req_bytes > rem_budget
                     # A live check may evict idle tool prefixes. Only try it
                     # when the request can pass every static limit.
+                    if (
+                        pending_transient_reprobe
+                        and capacity is not None
+                        and not impossible
+                        and not over_budget
+                    ):
+                        self._step_soft_probes_used += 1
+                        self.stats.transient_soft_retries += 1
                     pressure = (
                         capacity is not None and not impossible and not over_budget
                         and not self._qwen4_growth_fits(slots, peak, slot)
@@ -2974,15 +3172,18 @@ class V3ContinuousScheduler:
                             slot.prompt_tokens_done = 0
                             slot.committed_base_offset = 0
                         if pressure and not impossible and not self._active and not self._serial_peer:
-                            if self._defer_soft_pressure_locked(slot):
+                            if self._record_soft_pressure_retry_locked(
+                                slot,
+                                empty_machine=True,
+                                epoch_changed=not was_same_epoch and slot.held_at_release_epoch is not None,
+                            ):
                                 skipped_earlier_held = True
                                 idx += 1
                                 continue
                         if impossible or (not self._active and not self._serial_peer):
                             # HARD denial: cannot fit alone on an empty machine -> structured refusal!
                             del self._waiting[idx]
-                            wait_rec = self._pressure_waits.pop(slot.request_id, None)
-                            self._soft_pressure_retries.pop(slot.request_id, None)
+                            wait_rec = self._soft_pressure_retries.pop(slot.request_id, None)
                             slot.denial_kind = AdmissionDenialKind.HARD
                             if slot is starving_slot:
                                 starving_slot = None
@@ -3019,8 +3220,10 @@ class V3ContinuousScheduler:
                         # before a peer releases) from STATIC_UNTIL_RELEASE (held until
                         # _release_epoch advances).
                         if pressure and not over_budget and not self._is_hard_pressure_refusal_locked():
-                            self._defer_busy_soft_pressure_locked(
-                                slot, epoch_changed=not was_same_epoch and slot.held_at_release_epoch is not None
+                            self._record_soft_pressure_retry_locked(
+                                slot,
+                                empty_machine=False,
+                                epoch_changed=not was_same_epoch and slot.held_at_release_epoch is not None,
                             )
                         else:
                             self._soft_pressure_retries.pop(slot.request_id, None)
@@ -3102,6 +3305,12 @@ class V3ContinuousScheduler:
                         for held in self._waiting:
                             if held.held_at_release_epoch is not None:
                                 held.hol_bypass_count += 1
+                    if (
+                        starving_slot is not None
+                        and slot is not starving_slot
+                        and slot.priority <= starving_slot.priority
+                    ):
+                        starving_slot.aged_bypass_peer_id = slot.request_id
 
                     slot.slot_id = self._next_slot_id
                     self._next_slot_id += 1
@@ -3114,10 +3323,11 @@ class V3ContinuousScheduler:
                     slot.admitted_s = now
                     slot.held_at_release_epoch = None
                     slot.denial_kind = None
-                    wait_rec = self._pressure_waits.pop(slot.request_id, None)
-                    soft_rec = self._soft_pressure_retries.pop(slot.request_id, None)
-                    recovered_rec = wait_rec or soft_rec
-                    self._clear_pressure_wait_locked(clear_busy=not bool(self._active or self._serial_peer))
+                    slot.aged_bypass_peer_id = None
+                    recovered_rec = self._soft_pressure_retries.pop(slot.request_id, None)
+                    # Machine is now busy (or staying busy): clear ONLY the empty-machine
+                    # refusal deadline while preserving every other waiter's soft-retry state!
+                    self._clear_empty_pressure_deadline_locked()
                     if recovered_rec is not None:
                         self.stats.pressure_admission_recoveries += 1
                         slot.metadata["v3_pressure_waits"] = recovered_rec[3]
@@ -3158,7 +3368,7 @@ class V3ContinuousScheduler:
                 if not admitted_this_pass:
                     break
             if not self._waiting:
-                self._clear_pressure_wait_locked()
+                self._clear_empty_pressure_deadline_locked()
 
         # A promoted leader may be cancelled between the initial sweep and
         # admission, or refused when its full (uncached) cost becomes known.
@@ -3198,7 +3408,7 @@ class V3ContinuousScheduler:
         return 1.0 / eff_tok_per_s
 
     def _active_decode_rate_s_per_tok_locked(self, *, kv_len: int = 0) -> float:
-        if self._ewma_prefill_s_per_tok is not None:
+        if self._ewma_prefill_s_per_tok is not None and self._ewma_prefill_s_per_tok > 1e-9:
             return self._ewma_prefill_s_per_tok
         return self._initial_prefill_s_per_tok_locked(kv_len=kv_len)
 
@@ -3213,8 +3423,8 @@ class V3ContinuousScheduler:
         Uses the affine latency model ``T(n) = t_0 + s * n`` (with ``t_0 = 0``
         initially) identically across estimated sizing, executed sizing (including
         chunk 0 when EWMA is empty), and reverse ``peer_prefill_limit`` hints.
-        Leaves uncontended widths completely untouched and prevents fixed-overhead
-        shrinking spirals.
+        Leaves uncontended widths completely untouched and preserves a credible
+        positive token rate (never reopening full width on invalid fits).
         """
         cb_chunk = self.config.device_profile.prefill_chunk_tokens_for_context(
             remaining,
@@ -3235,8 +3445,7 @@ class V3ContinuousScheduler:
         rate = self._active_decode_rate_s_per_tok_locked(kv_len=kv_len)
         fixed_s = max(0.0, float(self._ewma_prefill_fixed_s))
         if rate <= 1e-9:
-            # Constant per-chunk latency (slope ~ 0): shrinking wastes throughput without reducing stall.
-            return upper
+            rate = self._initial_prefill_s_per_tok_locked(kv_len=kv_len)
 
         if fixed_s < target_s:
             marginal_budget_s = target_s - fixed_s
@@ -3257,6 +3466,59 @@ class V3ContinuousScheduler:
             sized = raw_toks
         return max(floor, min(upper, sized))
 
+    def _plan_prefill_chunk_tokens_locked(
+        self,
+        slot: V3Slot,
+        *,
+        has_live_decoders: bool,
+    ) -> tuple[int, int]:
+        """Single bounded prefill chunk planner shared by estimation and execution.
+
+        Returns ``(token_budget, adaptive_cap)`` where ``adaptive_cap`` is the
+        uncapped active-decode chunk width (or ``0`` when uncontended), so short
+        prompt tails clipped by remaining length never look like full adaptive
+        chunks, and image-pad alignment never expands past the physical cap.
+        """
+        remaining = slot.remaining_prefill_tokens
+        if remaining <= 0:
+            return 0, 0
+        if has_live_decoders:
+            adaptive_cap = self._active_decode_prefill_chunk_tokens_locked(
+                0,
+                kv_len=slot.prompt_tokens_done,
+            )
+            cb_chunk = min(remaining, adaptive_cap)
+        else:
+            adaptive_cap = 0
+            cb_chunk = self.config.device_profile.prefill_chunk_tokens_for_context(
+                remaining,
+                kv_len=slot.prompt_tokens_done,
+                requested_chunk_cap=self.config.prefill_chunk_tokens,
+            )
+        token_budget = min(remaining, max(1, cb_chunk))
+        # If this slot is a prefix leader and hasn't reached the shared prefix
+        # boundary yet, align the chunk cleanly onto shared_prefix_tokens so
+        # coalesced followers wake up immediately!
+        if (
+            slot.is_prefix_leader
+            and not slot.prefix_published
+            and slot.shared_prefix_tokens > slot.prompt_tokens_done
+        ):
+            to_boundary = slot.shared_prefix_tokens - slot.prompt_tokens_done
+            token_budget = min(token_budget, to_boundary)
+        # Align small image-pad spans cleanly without EVER expanding past token_budget.
+        img_pad_id = _resolve_slot_image_pad_id(slot)
+        if img_pad_id is not None and token_budget > 0:
+            aligned_end = _align_prefill_end_for_image(
+                slot.prompt_ids,
+                slot.prompt_tokens_done,
+                min(slot.prompt_len, slot.prompt_tokens_done + token_budget),
+                img_pad_id,
+                max_width=token_budget,
+            )
+            token_budget = max(1, aligned_end - slot.prompt_tokens_done)
+        return token_budget, adaptive_cap
+
     def _update_prefill_ewma_locked(
         self,
         *,
@@ -3273,8 +3535,8 @@ class V3ContinuousScheduler:
             return
         if compute_elapsed_s is None and unseparated_ssd_restore and non_compute_elapsed_s <= 0.0:
             return
-        # Update for >= 64 tokens OR a full adaptive-capped chunk (>= 16 tokens),
-        # never letting tiny uncontended prompts/tails (< 64 remaining) poison the per-token rate.
+        # Update for >= 64 tokens OR a full uncapped adaptive chunk (>= 16 tokens),
+        # never letting short tails clipped by remaining length poison the rate model.
         if consumed < 64 and not (consumed >= 16 and chunk_cap > 0 and consumed >= chunk_cap):
             return
         compute_dt = (
@@ -3285,46 +3547,54 @@ class V3ContinuousScheduler:
         if compute_dt <= 0.0:
             return
 
-        # Filter one-shot Metal compilation / IO spikes while accepting sustained slowdowns.
-        if (
-            compute_elapsed_s is None
-            and self._ewma_prefill_s_per_tok is not None
-            and self._ewma_prefill_samples >= 2
-        ):
-            expected_dt = self._ewma_prefill_fixed_s + float(consumed) * self._ewma_prefill_s_per_tok
-            if expected_dt > 0.0 and compute_dt > 5.0 * expected_dt:
-                self._ewma_outlier_streak += 1
-                if self._ewma_outlier_streak < 2:
-                    return
-            else:
-                self._ewma_outlier_streak = 0
-        else:
-            self._ewma_outlier_streak = 0
-
+        self._ewma_outlier_streak = 0
         prev = self._last_ewma_chunk
         if prev is not None and abs(consumed - prev[0]) >= 32:
             prev_n, prev_dt = prev
             dn = float(consumed - prev_n)
             ddt = float(compute_dt - prev_dt)
-            raw_slope = max(0.0, ddt / dn)
-            raw_fixed = max(0.0, compute_dt - raw_slope * float(consumed))
-            if self._ewma_affine_samples == 0:
-                self._ewma_prefill_s_per_tok = raw_slope
-                self._ewma_prefill_fixed_s = raw_fixed
-            else:
-                self._ewma_prefill_s_per_tok = 0.7 * float(self._ewma_prefill_s_per_tok or 0.0) + 0.3 * raw_slope
-                self._ewma_prefill_fixed_s = 0.7 * self._ewma_prefill_fixed_s + 0.3 * raw_fixed
-            self._ewma_affine_samples += 1
-        else:
-            fixed_s = min(self._ewma_prefill_fixed_s, compute_dt)
-            rate = max(0.0, compute_dt - fixed_s) / float(consumed)
+            raw_slope = ddt / dn
+            if raw_slope > 1e-9:
+                raw_fixed = max(0.0, compute_dt - raw_slope * float(consumed))
+                if self._ewma_affine_samples == 0:
+                    self._ewma_prefill_s_per_tok = raw_slope
+                    self._ewma_prefill_fixed_s = raw_fixed
+                else:
+                    base_rate = (
+                        self._ewma_prefill_s_per_tok
+                        if (self._ewma_prefill_s_per_tok is not None and self._ewma_prefill_s_per_tok > 1e-9)
+                        else raw_slope
+                    )
+                    self._ewma_prefill_s_per_tok = 0.7 * base_rate + 0.3 * raw_slope
+                    self._ewma_prefill_fixed_s = 0.7 * self._ewma_prefill_fixed_s + 0.3 * raw_fixed
+                self._ewma_affine_samples += 1
+                self._last_ewma_chunk = (consumed, compute_dt)
+                self._ewma_prefill_samples += 1
+                return
+            # Invalid non-positive affine slope (<= 0): NEVER clamp slope to 0 or
+            # reopen full chunk widths! Preserve the last credible positive rate
+            # (or device prior) while still applying real overrun corrections.
+            if self._ewma_prefill_s_per_tok is not None and self._ewma_prefill_s_per_tok > 1e-9:
+                expected_dt = self._ewma_prefill_fixed_s + float(consumed) * self._ewma_prefill_s_per_tok
+                threshold = float(self.config.prefill_stall_overrun_threshold_s)
+                if compute_dt > expected_dt and (threshold <= 0.0 or compute_dt > threshold):
+                    fixed_s = min(self._ewma_prefill_fixed_s, compute_dt)
+                    eff_rate = max(0.0, compute_dt - fixed_s) / float(consumed)
+                    if eff_rate > self._ewma_prefill_s_per_tok:
+                        self._ewma_prefill_s_per_tok = 0.7 * self._ewma_prefill_s_per_tok + 0.3 * eff_rate
+            self._ewma_prefill_samples += 1
+            return
+
+        fixed_s = min(self._ewma_prefill_fixed_s, compute_dt)
+        rate = max(0.0, compute_dt - fixed_s) / float(consumed)
+        if rate > 1e-9:
             self._ewma_prefill_fixed_s = fixed_s
             self._ewma_prefill_s_per_tok = (
                 rate
-                if self._ewma_prefill_s_per_tok is None
+                if (self._ewma_prefill_s_per_tok is None or self._ewma_prefill_s_per_tok <= 1e-9)
                 else 0.7 * self._ewma_prefill_s_per_tok + 0.3 * rate
             )
-        self._last_ewma_chunk = (consumed, compute_dt)
+            self._last_ewma_chunk = (consumed, compute_dt)
         self._ewma_prefill_samples += 1
 
     def record_external_decode(self, elapsed_s: float) -> float:
@@ -3360,14 +3630,29 @@ class V3ContinuousScheduler:
         non_compute_elapsed_s: float = 0.0,
         is_compile_or_io_outlier: bool = False,
     ) -> None:
-        """Record external serial prefill timing into EWMA without repaying decode debt."""
+        """Record external serial prefill timing into EWMA and count peer wall overruns.
+
+        Strictly keeps external prefill separate from decode debt repayment.
+        """
         with self._lock:
             dt = max(0.0, float(elapsed_s)) if math.isfinite(float(elapsed_s)) else 0.0
             toks = max(0, int(tokens))
+            has_active_peer = bool(self._prefill) or self._has_runnable_decode_locked()
+            if dt > 0.0 and has_active_peer:
+                if dt > self.stats.max_active_decode_prefill_chunk_s:
+                    self.stats.max_active_decode_prefill_chunk_s = dt
+                threshold = float(self.config.prefill_stall_overrun_threshold_s)
+                if threshold > 0.0 and dt > threshold:
+                    self.stats.prefill_stall_overruns += 1
             if toks > 0 and dt > 0.0:
+                adaptive_cap = (
+                    self._active_decode_prefill_chunk_tokens_locked(0)
+                    if has_active_peer
+                    else 0
+                )
                 self._update_prefill_ewma_locked(
                     consumed=toks,
-                    chunk_cap=toks,
+                    chunk_cap=adaptive_cap,
                     wall_dt=dt,
                     compute_elapsed_s=compute_elapsed_s,
                     non_compute_elapsed_s=non_compute_elapsed_s,
@@ -3379,10 +3664,9 @@ class V3ContinuousScheduler:
         with self._lock:
             if self._deferred_peak_bytes:
                 return 0
+            now = self.clock()
             has_runnable_peer = bool(self._prefill) or any(
-                not s.is_terminal
-                and not s.cancel_event.is_set()
-                and s.held_at_release_epoch != self._release_epoch
+                self._is_decode_slot_runnable_locked(s, now)
                 for s in self._decode_ready
             )
             if not has_runnable_peer:
@@ -3414,8 +3698,9 @@ class V3ContinuousScheduler:
             return min(8, max(1, math.ceil(steps)))
 
     def _has_runnable_decode_locked(self) -> bool:
+        now = self.clock()
         return any(
-            not s.is_terminal and not s.cancel_event.is_set() and s.held_at_release_epoch != self._release_epoch
+            self._is_decode_slot_runnable_locked(s, now)
             for s in self._decode_ready
         )
 
@@ -3514,8 +3799,13 @@ class V3ContinuousScheduler:
         eff_rem = self._eff_rem_locked(slot)
         if eff_rem <= 0:
             return 0.0
-        toks = self._active_decode_prefill_chunk_tokens_locked(
-            eff_rem, kv_len=slot.prompt_tokens_done,
+        planned_toks, _adaptive_cap = self._plan_prefill_chunk_tokens_locked(
+            slot, has_live_decoders=True
+        )
+        toks = (
+            min(planned_toks, eff_rem)
+            if (not slot.prefill_chunks_run and slot.known_uncached_tokens is not None)
+            else planned_toks
         )
         rate = self._active_decode_rate_s_per_tok_locked(kv_len=slot.prompt_tokens_done)
         rate_est = max(0.0, float(self._ewma_prefill_fixed_s)) + toks * rate
@@ -3643,19 +3933,22 @@ class V3ContinuousScheduler:
                     return "postcommit"
                 if self._has_pending_slot_releases_locked():
                     return "idle"
-                if self._draining.held_at_release_epoch == self._release_epoch:
-                    return "idle"
                 if self._draining.phase == RequestPhase.PREFILLING:
+                    if self._draining.held_at_release_epoch == self._release_epoch:
+                        return "idle"
                     self._next_prefill_slot = self._draining
                     return "prefill"
+                if not self._is_decode_slot_runnable_locked(self._draining, self.clock()):
+                    return "idle"
                 return "decode"
             self._prefill = [s for s in self._prefill if not s.is_terminal]
             self._decode_ready = [s for s in self._decode_ready if not s.is_terminal]
             self._postcommit = deque(s for s in self._postcommit if not s.is_terminal)
             live_prefill = [s for s in self._prefill if not s.cancel_event.is_set()]
+            now_check = self.clock()
             live_decode = [
                 s for s in self._decode_ready
-                if not s.cancel_event.is_set() and s.held_at_release_epoch != self._release_epoch
+                if self._is_decode_slot_runnable_locked(s, now_check)
             ]
             has_prefill = bool(live_prefill)
             has_v3_decode = bool(live_decode)
@@ -3792,38 +4085,12 @@ class V3ContinuousScheduler:
                 not s.is_terminal and not s.cancel_event.is_set()
                 for s in self._decode_ready
             )
-            if has_live_decoders:
-                cb_chunk = self._active_decode_prefill_chunk_tokens_locked(
-                    remaining,
-                    kv_len=slot.prompt_tokens_done,
-                )
-            else:
-                cb_chunk = self.config.device_profile.prefill_chunk_tokens_for_context(
-                    remaining,
-                    kv_len=slot.prompt_tokens_done,
-                    requested_chunk_cap=self.config.prefill_chunk_tokens,
-                )
-            token_budget = min(remaining, max(1, cb_chunk))
-            # If this slot is a prefix leader and hasn't reached the shared prefix
-            # boundary yet, align the chunk cleanly onto shared_prefix_tokens so
-            # coalesced followers wake up immediately!
-            if (
-                slot.is_prefix_leader
-                and not slot.prefix_published
-                and slot.shared_prefix_tokens > slot.prompt_tokens_done
-            ):
-                to_boundary = slot.shared_prefix_tokens - slot.prompt_tokens_done
-                token_budget = min(token_budget, to_boundary)
-            # Preserve contiguous image-pad spans when slicing a multimodal prompt.
-            img_pad_id = _resolve_slot_image_pad_id(slot)
-            if img_pad_id is not None and remaining > 0:
-                aligned_end = _align_prefill_end_for_image(
-                    slot.prompt_ids,
-                    slot.prompt_tokens_done,
-                    min(slot.prompt_len, slot.prompt_tokens_done + token_budget),
-                    img_pad_id,
-                )
-                token_budget = max(1, aligned_end - slot.prompt_tokens_done)
+            token_budget, adaptive_cap = self._plan_prefill_chunk_tokens_locked(
+                slot,
+                has_live_decoders=has_live_decoders,
+            )
+            if remaining > 0 and token_budget <= 0:
+                token_budget = 1
 
             rsi = slot.build_round_slot_input(
                 batch_size=1,
@@ -3981,7 +4248,7 @@ class V3ContinuousScheduler:
                 )
                 self._update_prefill_ewma_locked(
                     consumed=consumed,
-                    chunk_cap=cb_chunk if has_live_decoders else 0,
+                    chunk_cap=adaptive_cap if has_live_decoders else 0,
                     wall_dt=dt,
                     compute_elapsed_s=res.compute_elapsed_s,
                     non_compute_elapsed_s=res.non_compute_elapsed_s,
@@ -4199,11 +4466,113 @@ class V3ContinuousScheduler:
         self._postcommit.append(slot)
         self._set_drain_owner_locked(slot, resume=False, checked_epoch=self._release_epoch)
 
+    def _qwen4_growth_peak_for_locked(self, growing: Sequence[V3Slot]) -> int:
+        capacity = self.qwen4_capacity
+        assert capacity is not None
+        slots = list(self._active.values())
+        previous = [s.reserved_tokens for s in growing]
+        try:
+            for s in growing:
+                if s.needs_growth:
+                    s.reserved_tokens = max(
+                        s.reserved_tokens,
+                        qwen4_capacity_rows(s.total_context_tokens + s.verify_width),
+                    )
+            return self._qwen4_peak_locked(slots)
+        finally:
+            for s, old in zip(growing, previous):
+                s.reserved_tokens = old
+
+    def _park_serial_decode_slots_locked(self, parked: Sequence[V3Slot]) -> None:
+        capacity = self.qwen4_capacity
+        assert capacity is not None
+        can_soft_retry = (
+            capacity.growth_guard is not None
+            and not self._is_hard_pressure_refusal_locked()
+        )
+        for s in parked:
+            epoch_changed = (
+                s.held_at_release_epoch is not None
+                and s.held_at_release_epoch != self._release_epoch
+            )
+            if can_soft_retry and self._qwen4_growth_peak_for_locked([s]) <= capacity.budget_bytes:
+                self._record_soft_pressure_retry_locked(
+                    s,
+                    empty_machine=False,
+                    epoch_changed=epoch_changed,
+                    count_admission_wait=False,
+                )
+            else:
+                self._soft_pressure_retries.pop(s.request_id, None)
+                s.denial_kind = AdmissionDenialKind.STATIC_UNTIL_RELEASE
+                s.held_at_release_epoch = self._release_epoch
+            s.metadata["v3_capacity_waits"] = s.metadata.get("v3_capacity_waits", 0) + 1
+
     def _reserve_decode_locked(self, ready: list[V3Slot]) -> list[V3Slot]:
         """Extend before verification writes. Peers pause only between committed rounds."""
         candidates = ready
-        if self._serial_peer:
-            ready = [s for s in ready if s.held_at_release_epoch != self._release_epoch]
+        capacity = self.qwen4_capacity
+        assert capacity is not None
+        if self._draining is not None and self._has_pending_slot_releases_locked():
+            return []
+        if not self._serial_peer:
+            for s in ready:
+                if s.held_at_release_epoch is not None or s.request_id in self._soft_pressure_retries:
+                    s.held_at_release_epoch = None
+                    s.denial_kind = None
+                    self._soft_pressure_retries.pop(s.request_id, None)
+        else:
+            now = self.clock()
+            unheld_ready: list[V3Slot] = []
+            soft_due_ready: list[V3Slot] = []
+            for s in ready:
+                if s.held_at_release_epoch is None:
+                    unheld_ready.append(s)
+                elif s.denial_kind == AdmissionDenialKind.TRANSIENT_SOFT:
+                    if self._is_soft_retry_due_locked(s, now):
+                        soft_due_ready.append(s)
+                elif s.held_at_release_epoch != self._release_epoch:
+                    s.held_at_release_epoch = None
+                    s.denial_kind = None
+                    unheld_ready.append(s)
+            if (
+                soft_due_ready
+                and self._step_soft_probes_used < 1
+                and (self._draining is None or self._draining in soft_due_ready)
+            ):
+                probe_slot = (
+                    self._draining
+                    if (self._draining is not None and self._draining in soft_due_ready)
+                    else min(
+                        soft_due_ready,
+                        key=lambda s: (self._soft_pressure_retries[s.request_id][2], s.submitted_s, s.slot_id),
+                    )
+                )
+                self._step_soft_probes_used += 1
+                self.stats.transient_soft_retries += 1
+                needs_drain_resume = probe_slot is self._draining and self._drain_resume
+                if probe_slot.needs_growth or needs_drain_resume:
+                    recovered = self._try_grow_locked([probe_slot])
+                else:
+                    slots = list(self._active.values())
+                    recovered = self._qwen4_growth_fits(
+                        slots, self._qwen4_peak_locked(slots), probe_slot
+                    )
+                if recovered:
+                    if needs_drain_resume:
+                        self._drain_resume = False
+                    probe_slot.held_at_release_epoch = None
+                    probe_slot.denial_kind = None
+                    self._soft_pressure_retries.pop(probe_slot.request_id, None)
+                    self.stats.pressure_admission_recoveries += 1
+                    unheld_set = {id(s) for s in unheld_ready}
+                    unheld_set.add(id(probe_slot))
+                    unheld_ready = [s for s in ready if id(s) in unheld_set]
+                else:
+                    self._park_serial_decode_slots_locked([probe_slot])
+            ready = unheld_ready
+            if not ready:
+                return []
         if self._draining is not None:
             if self._has_pending_slot_releases_locked():
                 return []
@@ -4224,13 +4593,11 @@ class V3ContinuousScheduler:
         if self._serial_peer:
             # Only these rows need new storage. Keep serving their peers
             # if shrinking the batch and parking those rows still fits.
-            if len(growing) < len(ready) and self.qwen4_capacity.growth_guard is not None:
+            if len(growing) < len(ready) and capacity.growth_guard is not None:
                 slots = list(self._active.values())
                 if not self._qwen4_growth_fits(slots, self._qwen4_peak_locked(slots), growing[0]):
                     growing = ready
-            for s in growing:
-                s.held_at_release_epoch = self._release_epoch
-                s.metadata["v3_capacity_waits"] = s.metadata.get("v3_capacity_waits", 0) + 1
+            self._park_serial_decode_slots_locked(growing)
             return [s for s in ready if s.held_at_release_epoch != self._release_epoch]
         if self._postcommit:
             # A finished peer already has a release queued at the end of step().
@@ -4552,6 +4919,7 @@ class V3ContinuousScheduler:
         now: float,
     ) -> None:
         self._active.pop(slot.request_id, None)
+        self._soft_pressure_retries.pop(slot.request_id, None)
         self._remove_from_phase_queues_locked(slot)
         self._drain_last_turn.pop(slot.slot_id, None)
         if self._next_prefill_slot is slot:
@@ -4856,6 +5224,7 @@ class V3ServerSchedulerAdapter:
         enable_cow_prefix: bool = True,
         enable_prefix_coalescing: bool = True,
         memory_limit_bytes: int | None = None,
+        explicit_limit_bytes: int | None = None,
         headless_max: bool = False,
         block_drafter_bytes: int | None = None,
         ple_pinned_metadata_bytes: int | None = None,
@@ -4878,6 +5247,7 @@ class V3ServerSchedulerAdapter:
             enable_cow_prefix=enable_cow_prefix,
             enable_prefix_coalescing=enable_prefix_coalescing,
             memory_limit_bytes=memory_limit_bytes,
+            explicit_limit_bytes=explicit_limit_bytes,
             headless_max=headless_max,
             block_drafter_bytes=block_drafter_bytes,
             ple_pinned_metadata_bytes=ple_pinned_metadata_bytes,
