@@ -43,7 +43,8 @@ logger = logging.getLogger(__name__)
 
 _HIGH_MEMORY_SESSION_BANK_THRESHOLD_BYTES = 96 * 1024**3
 _HIGH_MEMORY_PER_SESSION_MAX_BYTES = 24 * 1024**3
-_HIGH_MEMORY_MAX_ENTRIES = 48
+_MIN_AUTO_MAX_ENTRIES = 64
+_HIGH_MEMORY_MAX_ENTRIES = 64
 # Model-aware auto budget (v2, founder ruling 2026-07-05): the RAM cache
 # defaults to half of the RAM that remains after the model weights, so a
 # 128 GB Mac gets a big warm cache while a 32 GB Mac is not handed the old
@@ -106,17 +107,21 @@ def _bank_entries_from_env(name: str, default: int) -> int:
     """Read a SessionBank entry-count override from the environment.
 
     Parses a plain integer (no K/M/G/T suffixes - entry count is a count, not
-    a byte size). Validates that the value is >= 1. On parse error or invalid
-    value, logs a warning and returns the default.
+    a byte size). ``auto`` or empty uses the automatic default. Validates that
+    explicit integer values are >= 1. On parse error or invalid value, logs a
+    warning and returns the default.
     """
     raw = os.environ.get(name)
-    if raw is None or raw == "":
+    if raw is None:
+        return default
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "auto":
         return default
     try:
-        value = int(raw.strip())
+        value = int(cleaned)
     except ValueError:
         logger.warning(
-            "Invalid %s=%r (expected integer >= 1); falling back to default %d",
+            "Invalid %s=%r (expected integer >= 1 or 'auto'); falling back to default %d",
             name,
             raw,
             default,
@@ -131,6 +136,20 @@ def _bank_entries_from_env(name: str, default: int) -> int:
         )
         return default
     return value
+
+
+def _explicit_max_entries_env_set() -> bool:
+    """True when MTPLX_SESSION_BANK_MAX_ENTRIES sets an explicit integer override."""
+    raw = os.environ.get("MTPLX_SESSION_BANK_MAX_ENTRIES")
+    if raw is None:
+        return False
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "auto":
+        return False
+    try:
+        return int(cleaned) >= 1
+    except ValueError:
+        return False
 
 
 def _detect_total_ram_bytes_for_session_bank() -> int | None:
@@ -153,19 +172,21 @@ def _detect_total_ram_bytes_for_session_bank() -> int | None:
     return total if total > 0 else None
 
 
-def _default_max_entries() -> int:
+def _default_max_entries(max_lanes: int | None = None) -> int:
+    lanes = max(0, int(max_lanes or 0))
+    base = max(_MIN_AUTO_MAX_ENTRIES, 3 * lanes)
     total_ram = _detect_total_ram_bytes_for_session_bank()
     if (
         total_ram is not None
         and total_ram >= _HIGH_MEMORY_SESSION_BANK_THRESHOLD_BYTES
     ):
-        return _HIGH_MEMORY_MAX_ENTRIES
-    return DEFAULT_MAX_ENTRIES
+        return max(base, _HIGH_MEMORY_MAX_ENTRIES)
+    return max(base, DEFAULT_MAX_ENTRIES)
 
 
-def _session_bank_max_entries() -> int:
+def _session_bank_max_entries(max_lanes: int | None = None) -> int:
     raw = os.environ.get("MTPLX_SESSION_BANK_MAX_ENTRIES")
-    default = _default_max_entries()
+    default = _default_max_entries(max_lanes=max_lanes)
     if raw is None:
         return default
     return _bank_entries_from_env("MTPLX_SESSION_BANK_MAX_ENTRIES", default)
@@ -2220,9 +2241,13 @@ class EngineSessionManager:
         model_weights_bytes: int | None = None,
         memory_plan: Any | None = None,
         checkpoint_budget_bytes: int | None = None,
+        max_lanes: int | None = None,
     ) -> None:
         if idle_ttl_s is None:
             idle_ttl_s = session_bank_idle_ttl_s()
+        self._explicit_max_entries_override = (
+            bank is not None or _explicit_max_entries_env_set()
+        )
         # Byte caps resolve model-aware by default (v2): unset or "auto" env
         # gives the bank half of the RAM surplus left after the model weights
         # (floored 1 GiB, capped 48 GiB), so a 32 GB Mac never inherits the
@@ -2231,14 +2256,14 @@ class EngineSessionManager:
         # MTPLX_SESSION_BANK_PER_SESSION_BYTES, e.g. "16G") keep their exact
         # semantics; per-session is additionally clamped to the bank budget.
         # The entry-count cap stays overridable via
-        # MTPLX_SESSION_BANK_MAX_ENTRIES (plain integer).
+        # MTPLX_SESSION_BANK_MAX_ENTRIES (plain integer or "auto").
         if bank is None:
             resolved_max_bytes, auto_active = resolve_session_bank_max_bytes(
                 model_weights_bytes,
                 memory_plan=memory_plan,
             )
             bank = SessionBank(
-                max_entries=_session_bank_max_entries(),
+                max_entries=_session_bank_max_entries(max_lanes=max_lanes),
                 max_bytes=resolved_max_bytes,
                 per_session_max_bytes=resolve_session_bank_per_session_bytes(
                     resolved_max_bytes,
@@ -2341,6 +2366,24 @@ class EngineSessionManager:
         self._sessions: dict[str, EngineSession] = {}
         self._lock = Lock()
         self.last_prefix_diagnostic: dict[str, Any] | None = None
+
+    def align_default_max_entries(self, *, max_lanes: int | None = None) -> int:
+        """Align automatic SessionBank entry ceiling to >= max(64, 3 * max_lanes).
+
+        Respects any explicit smaller numeric MTPLX_SESSION_BANK_MAX_ENTRIES
+        override or caller-supplied bank instance without widening it.
+        """
+        bank = getattr(self, "bank", None)
+        if bank is None:
+            return 0
+        current = int(getattr(bank, "max_entries", 0) or 0)
+        if self._explicit_max_entries_override or _explicit_max_entries_env_set():
+            return current
+        target = _default_max_entries(max_lanes=max_lanes)
+        if target > current and hasattr(bank, "max_entries"):
+            bank.max_entries = int(target)
+            return int(target)
+        return current
 
     def resolve_session_id(
         self,
