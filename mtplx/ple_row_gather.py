@@ -39,17 +39,23 @@ from __future__ import annotations
 
 import atexit
 from collections import OrderedDict
+from collections.abc import Sequence
 import ctypes
 import ctypes.util
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import os
 import struct
+import subprocess
 import sys
 import threading
 from functools import lru_cache
 from pathlib import Path
+from typing import Any, Literal
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "ENV_FLAG",
@@ -58,6 +64,12 @@ __all__ = [
     "NATIVE_SSD_ENV",
     "NOCACHE_ENV",
     "PIN_META_ENV",
+    "PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES",
+    "PLE_PIN_SCOPED_UNPIN_META_BYTES",
+    "PLE_PIN_SCOPED_UNPIN_MAX_RAM_BYTES",
+    "PLE_PREWARM_TIGHTEN_RAM_FRACTION",
+    "PLE_PREWARM_TIGHTENED_MARGIN_BYTES",
+    "PLE_PREWARM_CAP_UNBOUNDED",
     "PLE_NOCACHE_AUTO_ON_RAM_BYTES",
     "DEFAULT_HOT_CACHE_MB",
     "DEFAULT_SMALL_MINCORE_LIMIT",
@@ -76,8 +88,11 @@ __all__ = [
     "PLEFileRevision",
     "PLEFileRevisionError",
     "PLESegment",
+    "PlePinDecision",
     "SegmentedPLETable",
+    "active_ple_pin_decision",
     "assert_file_revision",
+    "clear_active_ple_pin_decision",
     "close_cached_native_ple_tables",
     "compute_file_revision",
     "default_ple_budget_manager",
@@ -86,7 +101,9 @@ __all__ = [
     "gather_matrices",
     "gather_rows_native",
     "get_native_ple_ssd_cls",
+    "last_opened_ple_info",
     "last_prewarm",
+    "log_ple_table_open",
     "madvise_choice",
     "mode_text",
     "native_ple_ssd_stats",
@@ -104,8 +121,11 @@ __all__ = [
     "prewarm_file",
     "prewarm_skipped",
     "prewarm_source",
+    "read_ngram_header_meta_bytes",
     "record_prewarm",
     "reset_native_ssd_decline_counters",
+    "resolve_ple_pin_policy",
+    "set_active_ple_pin_decision",
     "free_memory_bytes",
     "parse_prewarm_mode",
     "plan_hot_runs",
@@ -128,14 +148,21 @@ __all__ = [
     "advise_rows",
 ]
 
+_GIB = 1024**3
 ENV_FLAG = "MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY"
 NATIVE_SSD_ENV = "MTPLX_PLE_NATIVE_SSD"
 PIN_META_ENV = "MTPLX_PLE_PIN_META"
 NOCACHE_ENV = "MTPLX_PLE_NOCACHE"
 HOT_CACHE_MB_ENV = "MTPLX_PLE_HOT_CACHE_MB"
-PLE_NOCACHE_AUTO_ON_RAM_BYTES = 36 * (1024**3)
-PLE_HOT_CACHE_96G_RAM_BYTES = 96 * (1024**3)
-PLE_HOT_CACHE_192G_RAM_BYTES = 192 * (1024**3)
+PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES = 32 * _GIB
+PLE_PIN_SCOPED_UNPIN_META_BYTES = 4 * _GIB
+PLE_PIN_SCOPED_UNPIN_MAX_RAM_BYTES = 128 * _GIB
+PLE_PREWARM_TIGHTEN_RAM_FRACTION = 0.55
+PLE_PREWARM_TIGHTENED_MARGIN_BYTES = 16 * _GIB
+PLE_PREWARM_CAP_UNBOUNDED: int | None = None
+PLE_NOCACHE_AUTO_ON_RAM_BYTES = 36 * _GIB
+PLE_HOT_CACHE_96G_RAM_BYTES = 96 * _GIB
+PLE_HOT_CACHE_192G_RAM_BYTES = 192 * _GIB
 DEFAULT_SMALL_MINCORE_LIMIT = 512
 DEFAULT_HOT_CACHE_MB = 64
 DEFAULT_HOT_CACHE_MB_96G = 256
@@ -334,6 +361,502 @@ _SAFETENSORS_DTYPE_TO_NATIVE = {
 }
 
 
+_POLICY_LOCK = threading.Lock()
+_ACTIVE_PLE_PIN_DECISION: "PlePinDecision | None" = None
+_LAST_OPENED_PLE_INFO: dict[str, Any] = {}
+
+_SAFETENSORS_ITEMSIZE = {
+    "U32": 4,
+    "I32": 4,
+    "F32": 4,
+    "BF16": 2,
+    "F16": 2,
+    "U16": 2,
+    "I16": 2,
+    "U8": 1,
+    "I8": 1,
+}
+
+
+@dataclass(frozen=True)
+class PlePinDecision:
+    """Authoritative pre-load PLE metadata pin, layout, and prewarm decision."""
+
+    pin_metadata: bool
+    reason: str
+    source_identity: dict[str, Any]
+    meta_bytes: int
+    layout: Literal["planar", "interleaved"]
+    interleaved_path: Path | None
+    prewarm_cap_bytes: int | None
+    layout_source: Literal["none", "auto", "explicit"] = "none"
+
+    def __post_init__(self) -> None:
+        if self.prewarm_cap_bytes is not None:
+            cap_i = int(self.prewarm_cap_bytes)
+            object.__setattr__(
+                self,
+                "prewarm_cap_bytes",
+                None if cap_i < 0 else cap_i,
+            )
+        if self.layout_source not in ("none", "auto", "explicit"):
+            raise ValueError(
+                "PlePinDecision.layout_source must be 'none', 'auto', or 'explicit', "
+                f"got {self.layout_source!r}"
+            )
+
+    @property
+    def pinned_bytes(self) -> int:
+        return int(self.meta_bytes) if self.pin_metadata else 0
+
+    @property
+    def prewarm_tightened(self) -> bool:
+        return self.prewarm_cap_bytes is not None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pin_metadata": bool(self.pin_metadata),
+            "reason": str(self.reason),
+            "source_identity": dict(self.source_identity),
+            "meta_bytes": int(self.meta_bytes),
+            "pinned_bytes": int(self.pinned_bytes),
+            "layout": str(self.layout),
+            "layout_source": str(self.layout_source),
+            "interleaved_path": (
+                None if self.interleaved_path is None else str(self.interleaved_path)
+            ),
+            "prewarm_cap_bytes": (
+                None
+                if self.prewarm_cap_bytes is None
+                else int(self.prewarm_cap_bytes)
+            ),
+            "prewarm_tightened": bool(self.prewarm_tightened),
+        }
+
+
+def set_active_ple_pin_decision(
+    decision: PlePinDecision | None,
+) -> PlePinDecision | None:
+    """Publish the active pre-load PLE pin policy for this process."""
+    global _ACTIVE_PLE_PIN_DECISION
+    with _POLICY_LOCK:
+        _ACTIVE_PLE_PIN_DECISION = decision
+    return decision
+
+
+def active_ple_pin_decision() -> PlePinDecision | None:
+    """Return the active pre-load :class:`PlePinDecision`, or ``None``."""
+    with _POLICY_LOCK:
+        return _ACTIVE_PLE_PIN_DECISION
+
+
+def clear_active_ple_pin_decision() -> None:
+    """Clear the published pre-load PLE pin policy (for tests and reloads)."""
+    set_active_ple_pin_decision(None)
+
+
+def log_ple_table_open(
+    *,
+    layout: str,
+    pin_metadata: bool,
+    reason: str,
+    meta_bytes: int,
+    pinned_bytes: int,
+    path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Record and clearly log the actual opened PLE table layout and pin state."""
+    rec = {
+        "layout": str(layout),
+        "pin_metadata": bool(pin_metadata),
+        "reason": str(reason),
+        "meta_bytes": max(0, int(meta_bytes)),
+        "pinned_bytes": max(0, int(pinned_bytes)),
+        "path": None if path is None else str(path),
+    }
+    with _POLICY_LOCK:
+        _LAST_OPENED_PLE_INFO.clear()
+        _LAST_OPENED_PLE_INFO.update(rec)
+    msg = (
+        "[mtplx] PLE n-gram table opened: "
+        f"layout={rec['layout']} pin_metadata={rec['pin_metadata']} "
+        f"reason={rec['reason']} "
+        f"meta_bytes={rec['meta_bytes']} ({rec['meta_bytes'] / _GIB:.3f} GiB) "
+        f"pinned_bytes={rec['pinned_bytes']} ({rec['pinned_bytes'] / _GIB:.3f} GiB)"
+        + (f" path={rec['path']}" if rec["path"] else "")
+    )
+    logger.info(msg)
+    try:
+        print(msg, flush=True)
+    except (OSError, ValueError):
+        pass
+    return rec
+
+
+def last_opened_ple_info() -> dict[str, Any]:
+    """Return metadata recorded from the most recently opened native PLE table."""
+    with _POLICY_LOCK:
+        return dict(_LAST_OPENED_PLE_INFO)
+
+
+def _detect_total_ram_bytes() -> int | None:
+    try:
+        import psutil
+
+        total = int(psutil.virtual_memory().total)
+        if total > 0:
+            return total
+    except Exception:
+        pass
+    if sys.platform == "darwin":
+        try:
+            total = int(
+                subprocess.check_output(
+                    ["/usr/sbin/sysctl", "-n", "hw.memsize"],
+                    text=True,
+                ).strip()
+            )
+            if total > 0:
+                return total
+        except Exception:
+            pass
+    try:
+        total = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+        return total if total > 0 else None
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def _parse_bool_value(raw: str | bool | None, *, key: str) -> bool | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text == "":
+        return None
+    if text in _FALSE:
+        return False
+    if text in _TRUE:
+        return True
+    accepted = sorted((_TRUE | _FALSE) - {""})
+    raise ValueError(f"{key} must be one of {accepted}, got {raw!r}")
+
+
+def _tensor_header_nbytes(info: dict[str, Any]) -> int:
+    offsets = info.get("data_offsets")
+    if isinstance(offsets, (list, tuple)) and len(offsets) == 2:
+        span = int(offsets[1]) - int(offsets[0])
+        if span >= 0:
+            return span
+    shape = info.get("shape") or ()
+    itemsize = _SAFETENSORS_ITEMSIZE.get(str(info.get("dtype") or ""), 0)
+    elems = 1
+    for dim in shape:
+        elems *= int(dim)
+    return max(0, elems * itemsize)
+
+
+@dataclass(frozen=True)
+class _NgramHeaderInspection:
+    kind: Literal["missing", "planar", "interleaved", "segmented"]
+    primary_path: Path | None
+    meta_bytes: int
+    has_quant_meta: bool
+    source_identity: dict[str, Any]
+    entries: dict[str, tuple[dict[str, Any], int]] | None
+
+
+def _inspect_single_safetensors_header(
+    path: Path, *, prefix: str = "ngram."
+) -> _NgramHeaderInspection:
+    from mtplx import ngram_row_layout
+
+    resolved = path.expanduser().resolve()
+    hdr, data_start = ngram_row_layout.header(resolved)
+    ident = ngram_row_layout.identity(resolved)
+    meta = hdr.get("__metadata__") if isinstance(hdr.get("__metadata__"), dict) else {}
+
+    if "ngram.records" in hdr and meta.get("format") == ngram_row_layout.FORMAT:
+        parts = json.loads(meta["parts"])
+        meta_bytes = 0
+        has_quant_meta = False
+        for name, info in parts:
+            if name in ("scales", "biases"):
+                has_quant_meta = True
+                shape = info.get("shape") or ()
+                itemsize = _SAFETENSORS_ITEMSIZE.get(str(info.get("dtype") or ""), 0)
+                if len(shape) == 2 and itemsize > 0:
+                    meta_bytes += int(shape[0]) * int(shape[1]) * itemsize
+        rec_shape = hdr["ngram.records"].get("shape")
+        if not isinstance(rec_shape, list) or len(rec_shape) != 2:
+            raise ValueError(f"Invalid interleaved n-gram header in {resolved}")
+        rows, stride = int(rec_shape[0]), int(rec_shape[1])
+        expected_size = data_start + rows * stride
+        actual_size = resolved.stat().st_size
+        if actual_size != expected_size:
+            raise ValueError(
+                f"Interleaved n-gram cache {resolved} is truncated "
+                f"(actual={actual_size} B, expected={expected_size} B)"
+            )
+        return _NgramHeaderInspection(
+            kind="interleaved",
+            primary_path=resolved,
+            meta_bytes=int(meta_bytes),
+            has_quant_meta=has_quant_meta,
+            source_identity=ident,
+            entries=None,
+        )
+
+    entries: dict[str, tuple[dict[str, Any], int]] = {}
+    for name in ("weight", "scales", "biases"):
+        key = prefix + name
+        if key in hdr and isinstance(hdr[key], dict):
+            entries[name] = (hdr[key], data_start)
+    meta_bytes = 0
+    has_quant_meta = "scales" in entries and "biases" in entries
+    for name in ("scales", "biases"):
+        if name in entries:
+            meta_bytes += _tensor_header_nbytes(entries[name][0])
+    is_seg = ngram_row_layout._is_segmented_ngram_name(resolved.name)
+    return _NgramHeaderInspection(
+        kind="segmented" if is_seg else "planar",
+        primary_path=resolved,
+        meta_bytes=int(meta_bytes),
+        has_quant_meta=has_quant_meta,
+        source_identity=ident,
+        entries=entries or None,
+    )
+
+
+def _inspect_ngram_source(
+    ngram_path: Path | str | Sequence[Path | str] | None,
+    *,
+    prefix: str = "ngram.",
+) -> _NgramHeaderInspection:
+    from mtplx import ngram_row_layout
+
+    if ngram_path is None:
+        return _NgramHeaderInspection("missing", None, 0, False, {}, None)
+
+    if isinstance(ngram_path, (list, tuple)):
+        paths = [Path(p).expanduser() for p in ngram_path if p is not None]
+        if not paths:
+            return _NgramHeaderInspection("missing", None, 0, False, {}, None)
+        if len(paths) == 1:
+            return _inspect_ngram_source(paths[0], prefix=prefix)
+        total_meta = 0
+        has_quant = False
+        shard_idents = []
+        for sp in paths:
+            if not sp.is_file():
+                continue
+            insp = _inspect_single_safetensors_header(sp, prefix=prefix)
+            total_meta += insp.meta_bytes
+            has_quant = has_quant or insp.has_quant_meta
+            shard_idents.append(insp.source_identity)
+        if not shard_idents:
+            return _NgramHeaderInspection("missing", None, 0, False, {}, None)
+        return _NgramHeaderInspection(
+            kind="segmented",
+            primary_path=None,
+            meta_bytes=int(total_meta),
+            has_quant_meta=has_quant,
+            source_identity={"kind": "segmented", "shards": shard_idents},
+            entries=None,
+        )
+
+    p = Path(ngram_path).expanduser()
+    if p.is_dir():
+        found = ngram_row_layout.find_model_ngram_source(p)
+        if found["kind"] == "missing":
+            return _NgramHeaderInspection("missing", None, 0, False, {}, None)
+        if found["kind"] == "segmented":
+            return _inspect_ngram_source(found["paths"], prefix=prefix)
+        return _inspect_single_safetensors_header(found["path"], prefix=prefix)
+
+    if not p.is_file():
+        return _NgramHeaderInspection("missing", None, 0, False, {}, None)
+    return _inspect_single_safetensors_header(p, prefix=prefix)
+
+
+def read_ngram_header_meta_bytes(
+    ngram_path: Path | str | Sequence[Path | str] | None,
+    *,
+    prefix: str = "ngram.",
+) -> tuple[int, dict[str, Any]]:
+    """Return ``(meta_bytes, source_identity)`` by reading safetensors headers only."""
+    insp = _inspect_ngram_source(ngram_path, prefix=prefix)
+    return int(insp.meta_bytes), dict(insp.source_identity)
+
+
+def _resolve_effective_engine_limit_bytes(
+    total_ram_bytes: int,
+    memory_limit_bytes: int | None,
+) -> int:
+    if memory_limit_bytes is not None:
+        return max(0, int(memory_limit_bytes))
+    try:
+        from mtplx.memory_plan import parse_memory_limit_bytes, usable_engine_bytes
+
+        cap = parse_memory_limit_bytes(os.environ.get("MTPLX_MEMORY_LIMIT_BYTES"))
+        if cap is not None:
+            return max(0, int(cap))
+        return max(0, int(usable_engine_bytes(int(total_ram_bytes))))
+    except Exception:
+        return max(0, int(total_ram_bytes * 0.75))
+
+
+def resolve_ple_pin_policy(
+    *,
+    total_ram_bytes: int | None,
+    model_weights_bytes: int | None,
+    ngram_path: Path | str | Sequence[Path | str] | None,
+    explicit_env: str | bool | None = None,
+    allow_scoped_auto_unpin: bool = False,
+    memory_limit_bytes: int | None = None,
+    cache_dir: Path | str | None = None,
+    row_file_env: str | Path | None = None,
+) -> PlePinDecision:
+    """Authoritative pre-load resolver for PLE metadata pinning, layout, and prewarm cap.
+
+    Reads safetensors headers only (never loads or mmaps model or n-gram weights).
+    Rules in precedence order:
+    1. Explicit ``MTPLX_PLE_PIN_META`` / ``explicit_env`` override always wins.
+    2. Small Macs (``<= 32 GiB``) auto-disable metadata pinning.
+    3. Unquantized tables with no scales/biases do not pin metadata.
+    4. When ``allow_scoped_auto_unpin=True``, unpin when
+       ``source_meta_bytes >= 4 GiB`` and ``total_ram_bytes <= 128 GiB``.
+    5. Prewarm reserve tightens when
+       ``model_weights_bytes + source_meta_bytes >= 0.55 * total_ram_bytes``;
+       otherwise ``prewarm_cap_bytes is None`` (``PLE_PREWARM_CAP_UNBOUNDED``).
+    """
+    from mtplx import ngram_row_layout
+
+    if explicit_env is None:
+        explicit_pin = _parse_bool_value(os.environ.get(PIN_META_ENV), key=PIN_META_ENV)
+    else:
+        explicit_pin = _parse_bool_value(explicit_env, key=PIN_META_ENV)
+
+    ram_bytes = (
+        _detect_total_ram_bytes()
+        if total_ram_bytes is None
+        else int(total_ram_bytes)
+    )
+    weights_bytes = 0 if model_weights_bytes is None else max(0, int(model_weights_bytes))
+
+    insp = _inspect_ngram_source(ngram_path)
+
+    raw_row_file = (
+        str(row_file_env).strip()
+        if row_file_env is not None
+        else (
+            (os.environ.get(ngram_row_layout.NGRAM_ROW_FILE_ENV) or "").strip()
+            if ngram_path is not None
+            else ""
+        )
+    )
+    layout: Literal["planar", "interleaved"] = "planar"
+    layout_source: Literal["none", "auto", "explicit"] = "none"
+    interleaved_path: Path | None = None
+    if raw_row_file:
+        if insp.kind == "segmented":
+            raise ValueError(
+                f"Explicit {ngram_row_layout.NGRAM_ROW_FILE_ENV} cannot be used "
+                "with segmented multi-shard PLE sources"
+            )
+        if insp.kind == "missing" or insp.primary_path is None:
+            raise FileNotFoundError(
+                f"Explicit {ngram_row_layout.NGRAM_ROW_FILE_ENV}={raw_row_file!r} "
+                "requires an existing planar n-gram source table"
+            )
+        resolved_cache, resolved_layout, _warn = ngram_row_layout.resolve_interleaved_cache(
+            insp.primary_path,
+            insp.entries,
+            explicit_path=raw_row_file,
+            cache_dir=cache_dir,
+        )
+        layout = resolved_layout
+        layout_source = "explicit" if resolved_layout == "interleaved" else "none"
+        interleaved_path = resolved_cache
+    elif insp.kind == "interleaved" and insp.primary_path is not None:
+        layout = "interleaved"
+        layout_source = "explicit"
+        interleaved_path = insp.primary_path
+    elif insp.kind == "planar" and insp.primary_path is not None:
+        found_cache, _warn = ngram_row_layout.discover_interleaved_cache(
+            insp.primary_path,
+            insp.entries,
+            cache_dir=cache_dir,
+        )
+        if found_cache is not None:
+            layout = "interleaved"
+            layout_source = "auto"
+            interleaved_path = found_cache
+
+    meta_bytes = int(insp.meta_bytes)
+    scoped_candidate = (
+        meta_bytes >= PLE_PIN_SCOPED_UNPIN_META_BYTES
+        and ram_bytes is not None
+        and 0 < ram_bytes <= PLE_PIN_SCOPED_UNPIN_MAX_RAM_BYTES
+    )
+    if explicit_pin is not None:
+        pin_metadata = bool(explicit_pin)
+        reason = "explicit_env_on" if pin_metadata else "explicit_env_off"
+    elif ram_bytes is not None and 0 < ram_bytes <= PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES:
+        pin_metadata = False
+        reason = f"small_mac_auto_off(ram={ram_bytes / _GIB:.0f}GiB<=32GiB)"
+    elif insp.kind != "missing" and not insp.has_quant_meta:
+        pin_metadata = False
+        reason = "no_quant_metadata"
+    elif allow_scoped_auto_unpin and scoped_candidate:
+        pin_metadata = False
+        reason = (
+            f"scoped_auto_unpin(meta={meta_bytes / _GIB:.3f}GiB>=4GiB,"
+            f"ram={ram_bytes / _GIB:.0f}GiB<=128GiB)"
+        )
+    else:
+        pin_metadata = True
+        if scoped_candidate and not allow_scoped_auto_unpin:
+            reason = (
+                f"default_pin_on_g3_gated(meta={meta_bytes / _GIB:.3f}GiB,"
+                f"ram={ram_bytes / _GIB:.0f}GiB)"
+            )
+        else:
+            reason = "default_pin_on"
+
+    prewarm_tightened = (
+        ram_bytes is not None
+        and ram_bytes > 0
+        and weights_bytes > 0
+        and (weights_bytes + meta_bytes) * 100 >= ram_bytes * 55
+    )
+    prewarm_cap_bytes: int | None
+    if not prewarm_tightened:
+        prewarm_cap_bytes = PLE_PREWARM_CAP_UNBOUNDED
+    elif pin_metadata:
+        prewarm_cap_bytes = 0
+    else:
+        eff_limit = _resolve_effective_engine_limit_bytes(ram_bytes, memory_limit_bytes)
+        tight_headroom = max(
+            0,
+            ram_bytes - max(eff_limit, weights_bytes) - PLE_PREWARM_TIGHTENED_MARGIN_BYTES,
+        )
+        prewarm_cap_bytes = min(meta_bytes, tight_headroom) if meta_bytes > 0 else 0
+
+    return PlePinDecision(
+        pin_metadata=pin_metadata,
+        reason=reason,
+        source_identity=dict(insp.source_identity),
+        meta_bytes=meta_bytes,
+        layout=layout,
+        interleaved_path=interleaved_path,
+        prewarm_cap_bytes=(
+            None if prewarm_cap_bytes is None else int(prewarm_cap_bytes)
+        ),
+        layout_source=layout_source,
+    )
+
+
 def native_ssd_enabled() -> bool:
     """True unless ``MTPLX_PLE_NATIVE_SSD`` explicitly opts out (ABBA switch)."""
 
@@ -341,19 +864,32 @@ def native_ssd_enabled() -> bool:
     return True if parsed is None else bool(parsed)
 
 
-def pin_metadata_enabled() -> bool:
-    """True unless ``MTPLX_PLE_PIN_META=0`` disables RAM pinning of scales/biases."""
+def pin_metadata_enabled(total_memory_bytes: int | None = None) -> bool:
+    """Authoritative pin-metadata check backed by :func:`resolve_ple_pin_policy`.
 
-    parsed = _parse_bool_env(PIN_META_ENV)
-    if parsed is not None:
-        return bool(parsed)
-    try:
-        mem_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-        if mem_bytes > 0 and mem_bytes <= 32 * (1024**3):
-            return False
-    except (AttributeError, OSError, ValueError):
-        pass
-    return True
+    Explicit ``MTPLX_PLE_PIN_META`` always wins. When unset and an active
+    pre-load :class:`PlePinDecision` is published (with ``total_memory_bytes``
+    not overridden), returns that decision; otherwise resolves via
+    :func:`resolve_ple_pin_policy` (auto-OFF on ``<= 32 GiB`` Macs).
+    """
+
+    raw = os.environ.get(PIN_META_ENV)
+    if raw is not None and raw.strip() != "":
+        return resolve_ple_pin_policy(
+            total_ram_bytes=total_memory_bytes,
+            model_weights_bytes=0,
+            ngram_path=None,
+            explicit_env=raw,
+        ).pin_metadata
+    if total_memory_bytes is None:
+        active = active_ple_pin_decision()
+        if active is not None:
+            return bool(active.pin_metadata)
+    return resolve_ple_pin_policy(
+        total_ram_bytes=total_memory_bytes,
+        model_weights_bytes=0,
+        ngram_path=None,
+    ).pin_metadata
 
 
 def nocache_enabled(total_memory_bytes: int | None = None) -> bool:
@@ -569,6 +1105,9 @@ def native_ple_ssd_stats() -> dict:
     totals["nocache_default"] = nocache_enabled()
     totals["hot_cache_mb_default"] = hot_cache_mb_default()
     totals["decline_counters"] = native_ssd_decline_counters()
+    active = active_ple_pin_decision()
+    totals["active_policy"] = None if active is None else active.to_dict()
+    totals["last_opened"] = last_opened_ple_info()
     return totals
 
 
@@ -816,6 +1355,7 @@ def open_native_ple_table(
     nocache: bool | None = None,
     small_mincore_limit: int = DEFAULT_SMALL_MINCORE_LIMIT,
     hot_cache_mb: int | None = None,
+    pin_reason: str | None = None,
 ):
     """Open a native ``_engine.PleSsdTable`` from safetensors header ``entries``.
 
@@ -838,7 +1378,20 @@ def open_native_ple_table(
     bits_i = int(bits)
     gs_i = int(group_size)
     adv = madvise_choice()[1] if madvise_value is None else int(madvise_value)
-    pin = pin_metadata_enabled() if pin_metadata is None else bool(pin_metadata)
+    active = active_ple_pin_decision()
+    if pin_metadata is None:
+        pin = pin_metadata_enabled()
+        eff_reason = pin_reason or (
+            active.reason if active is not None else "resolved_policy"
+        )
+    else:
+        pin = bool(pin_metadata)
+        if pin_reason is not None:
+            eff_reason = pin_reason
+        elif active is not None and bool(active.pin_metadata) == pin:
+            eff_reason = active.reason
+        else:
+            eff_reason = "caller_override"
     nc = nocache_enabled() if nocache is None else bool(nocache)
     hc_mb = hot_cache_mb_default() if hot_cache_mb is None else int(hot_cache_mb)
 
@@ -847,7 +1400,7 @@ def open_native_ple_table(
         if native_dt is None:
             raise ValueError(f"Unsupported unquantized weight dtype: {w_dtype_tag!r}")
         itemsize = 4 if native_dt in ("u32", "f32") else (2 if native_dt in ("bf16", "f16", "u16") else 1)
-        return cls(
+        tbl = cls(
             str(path),
             w_off,
             w_nb,
@@ -870,6 +1423,15 @@ def open_native_ple_table(
             small_mincore_limit=int(small_mincore_limit),
             hot_cache_mb=hc_mb,
         )
+        log_ple_table_open(
+            layout="planar",
+            pin_metadata=False,
+            reason=pin_reason or "no_quant_metadata",
+            meta_bytes=0,
+            pinned_bytes=0,
+            path=path,
+        )
+        return tbl
 
     s_info, s_start = entries["scales"]
     b_info, b_start = entries["biases"]
@@ -885,7 +1447,7 @@ def open_native_ple_table(
     s_nb = int(s_info["data_offsets"][1]) - int(s_info["data_offsets"][0])
     b_off = int(b_start) + int(b_info["data_offsets"][0])
     b_nb = int(b_info["data_offsets"][1]) - int(b_info["data_offsets"][0])
-    return cls(
+    tbl = cls(
         str(path),
         w_off,
         w_nb,
@@ -910,6 +1472,17 @@ def open_native_ple_table(
         small_mincore_limit=int(small_mincore_limit),
         hot_cache_mb=hc_mb,
     )
+    meta_bytes = max(0, int(s_nb) + int(b_nb))
+    pinned_actual = int(getattr(tbl, "pinned_meta_bytes", meta_bytes if pin else 0))
+    log_ple_table_open(
+        layout="planar",
+        pin_metadata=pin,
+        reason=eff_reason,
+        meta_bytes=meta_bytes,
+        pinned_bytes=pinned_actual,
+        path=path,
+    )
+    return tbl
 
 
 def open_native_ple_table_from_safetensors(
@@ -924,6 +1497,7 @@ def open_native_ple_table_from_safetensors(
     nocache: bool | None = None,
     small_mincore_limit: int = DEFAULT_SMALL_MINCORE_LIMIT,
     hot_cache_mb: int | None = None,
+    pin_reason: str | None = None,
 ):
     """Read only the 8-byte length prefix + JSON header and open ``PleSsdTable``."""
 
@@ -961,14 +1535,27 @@ def open_native_ple_table_from_safetensors(
         eff_bits = int(meta.get("ngram_bits", 4 if has_sb else 0)) if bits is None else int(bits)
         eff_gs = int(meta.get("ngram_group_size", 32)) if group_size is None else int(group_size)
         adv = madvise_choice()[1] if madvise_value is None else int(madvise_value)
-        pin = pin_metadata_enabled() if pin_metadata is None else bool(pin_metadata)
+        active = active_ple_pin_decision()
+        if pin_metadata is None:
+            pin = pin_metadata_enabled()
+            eff_reason = pin_reason or (
+                active.reason if active is not None else "resolved_policy"
+            )
+        else:
+            pin = bool(pin_metadata)
+            if pin_reason is not None:
+                eff_reason = pin_reason
+            elif active is not None and bool(active.pin_metadata) == pin:
+                eff_reason = active.reason
+            else:
+                eff_reason = "caller_override"
         nc = nocache_enabled() if nocache is None else bool(nocache)
         hc_mb = hot_cache_mb_default() if hot_cache_mb is None else int(hot_cache_mb)
         w_item = 4 if eff_bits > 0 else (4 if w_info["dtype"] in ("U32", "F32") else 2)
         w_nb = 0 if rows == 0 else (rows - 1) * stride + w_cols * w_item
         if not has_sb or eff_bits == 0:
             ndt = _SAFETENSORS_DTYPE_TO_NATIVE[str(w_info["dtype"])]
-            return cls(
+            tbl = cls(
                 str(p), w_off, w_nb, stride, rows, w_cols, 0, 1,
                 0, 0, 0, 0, ndt, False, madvise_mode=adv,
                 disable_readahead=bool(disable_readahead),
@@ -976,6 +1563,15 @@ def open_native_ple_table_from_safetensors(
                 small_mincore_limit=int(small_mincore_limit),
                 hot_cache_mb=hc_mb,
             )
+            log_ple_table_open(
+                layout="interleaved",
+                pin_metadata=False,
+                reason=pin_reason or "no_quant_metadata",
+                meta_bytes=0,
+                pinned_bytes=0,
+                path=p,
+            )
+            return tbl
         s_off, s_info = offsets["scales"]
         b_off, b_info = offsets["biases"]
         s_tag = _SAFETENSORS_DTYPE_TO_NATIVE[str(s_info["dtype"])]
@@ -985,7 +1581,7 @@ def open_native_ple_table_from_safetensors(
         dim = (w_cols * 32) // eff_bits
         if group_size is None and "ngram_group_size" not in meta and m_cols > 0 and dim % m_cols == 0:
             eff_gs = dim // m_cols
-        return cls(
+        tbl = cls(
             str(p), w_off, w_nb, stride, rows, dim, eff_bits, eff_gs,
             s_off, m_nb, b_off, m_nb, s_tag, pin,
             scales_stride_bytes=stride, biases_stride_bytes=stride, madvise_mode=adv,
@@ -994,6 +1590,17 @@ def open_native_ple_table_from_safetensors(
             small_mincore_limit=int(small_mincore_limit),
             hot_cache_mb=hc_mb,
         )
+        meta_bytes = int(rows) * int(m_cols) * int(m_item) * 2
+        pinned_actual = int(getattr(tbl, "pinned_meta_bytes", meta_bytes if pin else 0))
+        log_ple_table_open(
+            layout="interleaved",
+            pin_metadata=pin,
+            reason=eff_reason,
+            meta_bytes=meta_bytes,
+            pinned_bytes=pinned_actual,
+            path=p,
+        )
+        return tbl
 
     entries: dict[str, tuple[dict, int]] = {}
     for name in ("weight", "scales", "biases"):
@@ -1037,6 +1644,7 @@ def open_native_ple_table_from_safetensors(
         nocache=nocache,
         small_mincore_limit=small_mincore_limit,
         hot_cache_mb=hot_cache_mb,
+        pin_reason=pin_reason,
     )
 
 
@@ -1698,6 +2306,7 @@ def resolve_budget(
     free_bytes: int,
     reserved_bytes: int,
     margin_bytes: int = AUTO_MARGIN_BYTES,
+    cap_bytes: int | None = None,
 ) -> dict:
     """Bytes of the table to pre-read, with every input that decided it."""
 
@@ -1709,6 +2318,7 @@ def resolve_budget(
         "reserved_bytes": int(reserved_bytes),
         "margin_bytes": int(margin_bytes),
         "requested_bytes": None,
+        "cap_bytes": None if (cap_bytes is None or int(cap_bytes) < 0) else int(cap_bytes),
     }
     if mode == "off":
         decision["budget_bytes"] = 0
@@ -1724,7 +2334,10 @@ def resolve_budget(
         raise ValueError(f"unknown prewarm mode {mode!r}")
     headroom = int(free_bytes) - int(reserved_bytes) - int(margin_bytes)
     decision["headroom_bytes"] = headroom
-    decision["budget_bytes"] = max(0, min(table_bytes, headroom))
+    budget = max(0, min(table_bytes, headroom))
+    if decision["cap_bytes"] is not None:
+        budget = min(budget, int(decision["cap_bytes"]))
+    decision["budget_bytes"] = budget
     return decision
 
 
@@ -2031,6 +2644,7 @@ def run_prewarm(
     submit=None,
     order_override=None,
     map_extents=(),
+    prewarm_cap_bytes: int | None = None,
 ) -> dict:
     """Pre-read as much of the n-gram table as the budget allows.
 
@@ -2041,6 +2655,12 @@ def run_prewarm(
     (:func:`plan_small_maps_first`), and anyone else gets the file prefix --
     at the same budget all three warm the same number of pages, so the only
     question is which ones.
+
+    When ``prewarm_cap_bytes`` is supplied (a non-negative byte cap, including
+    ``0``), auto-mode prewarm tightens BOTH the live headroom reserve to
+    :data:`PLE_PREWARM_TIGHTENED_MARGIN_BYTES` (16 GiB) and the byte cap to
+    ``prewarm_cap_bytes``; ``None`` leaves prewarm unbounded unless an active
+    :class:`PlePinDecision` tightens it.
     """
 
     import time
@@ -2054,11 +2674,31 @@ def run_prewarm(
         return receipt
     free_bytes, free_source = free_memory_bytes()
     reserved_bytes, reserved_source = prewarm_reservation()
+    explicit_cap = (
+        None
+        if (prewarm_cap_bytes is None or int(prewarm_cap_bytes) < 0)
+        else int(prewarm_cap_bytes)
+    )
+    active_policy = active_ple_pin_decision()
+    if explicit_cap is not None:
+        tightened = True
+        eff_cap: int | None = explicit_cap
+    elif active_policy is not None and active_policy.prewarm_tightened:
+        tightened = True
+        eff_cap = active_policy.prewarm_cap_bytes
+    else:
+        tightened = False
+        eff_cap = None
+    eff_margin = (
+        PLE_PREWARM_TIGHTENED_MARGIN_BYTES if tightened else AUTO_MARGIN_BYTES
+    )
     plan = resolve_budget(
         mode,
         table_bytes=table_bytes,
         free_bytes=free_bytes,
         reserved_bytes=reserved_bytes,
+        margin_bytes=eff_margin,
+        cap_bytes=eff_cap,
     )
     plan.update(
         {
@@ -2067,6 +2707,7 @@ def run_prewarm(
             "reserved_source": reserved_source,
             "path": str(table_path),
             "file_bytes": table_bytes,
+            "prewarm_tightened": bool(tightened),
         }
     )
     budget = int(plan["budget_bytes"])

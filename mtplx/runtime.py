@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import inspect as py_inspect
 import json
@@ -74,8 +75,20 @@ def _detect_total_system_memory_bytes() -> int | None:
         return None
 
 
-PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES = 32 * 1024**3
-_PLE_PIN_META_ENV = "MTPLX_PLE_PIN_META"
+from .ple_row_gather import (
+    PIN_META_ENV as _PLE_PIN_META_ENV,
+    PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES,
+    PlePinDecision,
+    active_ple_pin_decision,
+    clear_active_ple_pin_decision,
+    resolve_ple_pin_policy,
+    set_active_ple_pin_decision,
+)
+
+_LOAD_SCOPED_PLE_PIN_DECISION: contextvars.ContextVar[PlePinDecision | None] = (
+    contextvars.ContextVar("_LOAD_SCOPED_PLE_PIN_DECISION", default=None)
+)
+
 PLE_NOCACHE_AUTO_ON_RAM_BYTES = 36 * 1024**3
 _PLE_NOCACHE_ENV = "MTPLX_PLE_NOCACHE"
 
@@ -83,25 +96,33 @@ _PLE_NOCACHE_ENV = "MTPLX_PLE_NOCACHE"
 def pin_metadata_enabled(total_memory_bytes: int | None = None) -> bool:
     """Return whether PLE/n-gram scale and bias RAM pinning is enabled.
 
-    Explicit ``MTPLX_PLE_PIN_META`` overrides always win. When unset, auto-OFF
-    on Macs with <= 32 GiB physical RAM so small Macs avoid excess wired memory.
+    Unified onto :func:`mtplx.ple_row_gather.resolve_ple_pin_policy`. Explicit
+    ``MTPLX_PLE_PIN_META`` overrides always win. When unset and an active
+    pre-load :class:`PlePinDecision` is published (with ``total_memory_bytes``
+    not explicitly overridden), returns that decision; otherwise auto-OFF on
+    Macs with ``<= 32 GiB`` physical RAM.
     """
 
     raw = os.environ.get(_PLE_PIN_META_ENV)
     if raw is not None and raw.strip() != "":
-        norm = raw.strip().lower()
-        if norm in {"1", "true", "yes", "on"}:
-            return True
-        if norm in {"0", "false", "no", "off"}:
-            return False
-    total = (
-        _detect_total_system_memory_bytes()
-        if total_memory_bytes is None
-        else int(total_memory_bytes)
-    )
-    if total is not None and total <= PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES:
-        return False
-    return True
+        return resolve_ple_pin_policy(
+            total_ram_bytes=total_memory_bytes,
+            model_weights_bytes=0,
+            ngram_path=None,
+            explicit_env=raw,
+        ).pin_metadata
+    if total_memory_bytes is None:
+        active = active_ple_pin_decision()
+        if active is not None:
+            return bool(active.pin_metadata)
+        total = _detect_total_system_memory_bytes()
+    else:
+        total = int(total_memory_bytes)
+    return resolve_ple_pin_policy(
+        total_ram_bytes=total,
+        model_weights_bytes=0,
+        ngram_path=None,
+    ).pin_metadata
 
 
 def _apply_small_mac_ple_pin_default(total_memory_bytes: int | None = None) -> bool:
@@ -110,10 +131,107 @@ def _apply_small_mac_ple_pin_default(total_memory_bytes: int | None = None) -> b
     raw = os.environ.get(_PLE_PIN_META_ENV)
     if raw is not None and raw.strip() != "":
         return pin_metadata_enabled(total_memory_bytes)
-    enabled = pin_metadata_enabled(total_memory_bytes)
+    total = (
+        _detect_total_system_memory_bytes()
+        if total_memory_bytes is None
+        else int(total_memory_bytes)
+    )
+    enabled = resolve_ple_pin_policy(
+        total_ram_bytes=total,
+        model_weights_bytes=0,
+        ngram_path=None,
+    ).pin_metadata
     if not enabled:
         os.environ[_PLE_PIN_META_ENV] = "0"
     return enabled
+
+
+def _model_weights_bytes_on_disk(model_path: Path) -> int:
+    if not model_path.is_dir():
+        return 0
+    total = 0
+    for sf in model_path.glob("*.safetensors"):
+        if sf.name.startswith("ngram-table"):
+            continue
+        try:
+            total += int(sf.stat().st_size)
+        except OSError:
+            continue
+    return total
+
+
+def _apply_preload_ple_pin_policy(
+    model_path: Path | str,
+    *,
+    total_memory_bytes: int | None = None,
+    memory_limit_bytes: int | None = None,
+    allow_scoped_auto_unpin: bool = False,
+    ple_pin_decision: PlePinDecision | None = None,
+) -> PlePinDecision:
+    """Resolve and publish the load-scoped pre-load PLE pin/layout/prewarm policy.
+
+    Always resolves fresh against current environment variables
+    (``MTPLX_PLE_PIN_META``, ``MTPLX_NGRAM_ROW_FILE``,
+    ``MTPLX_MEMORY_LIMIT_BYTES``), memory limits, and on-disk cache validity
+    unless the caller supplied a load-scoped ``ple_pin_decision`` directly.
+    Never reuses a stale process-global active decision across loads.
+    """
+
+    if ple_pin_decision is not None:
+        return set_active_ple_pin_decision(ple_pin_decision)
+
+    clear_active_ple_pin_decision()
+    path = Path(model_path).expanduser()
+    total = (
+        _detect_total_system_memory_bytes()
+        if total_memory_bytes is None
+        else int(total_memory_bytes)
+    )
+    weights_bytes = _model_weights_bytes_on_disk(path)
+    from .ngram_row_layout import find_model_ngram_source
+
+    has_ngram = path.exists() and find_model_ngram_source(path)["kind"] != "missing"
+    decision = resolve_ple_pin_policy(
+        total_ram_bytes=total,
+        model_weights_bytes=weights_bytes,
+        ngram_path=path if has_ngram else None,
+        allow_scoped_auto_unpin=allow_scoped_auto_unpin,
+        memory_limit_bytes=memory_limit_bytes,
+    )
+    return set_active_ple_pin_decision(decision)
+
+
+def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = py_inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == py_inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            py_inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            py_inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _invoke_post_weight_load(
+    model: Any,
+    path: Path,
+    *,
+    ple_pin_decision: PlePinDecision | None = None,
+) -> None:
+    post_load = getattr(model, "post_weight_load", None)
+    if not callable(post_load):
+        return
+    if ple_pin_decision is not None and _callable_accepts_kwarg(
+        post_load, "ple_pin_decision"
+    ):
+        post_load(path, ple_pin_decision=ple_pin_decision)
+    else:
+        post_load(path)
 
 
 def ple_nocache_enabled(total_memory_bytes: int | None = None) -> bool:
@@ -1000,6 +1118,7 @@ def load(
     proj_quant: str | None = None,
     proj_requant: str | None = None,
     defer_draft_lm_head: bool = False,
+    ple_pin_decision: PlePinDecision | None = None,
 ) -> MTPLXRuntime:
     """Load an MLX model and optionally inject native MTP support.
 
@@ -1012,7 +1131,12 @@ def load(
     that step to their existing startup stage.
     """
     path = Path(model_path)
-    _apply_small_mac_ple_pin_default()
+    resolved_ple_decision = _apply_preload_ple_pin_policy(
+        path,
+        ple_pin_decision=ple_pin_decision,
+    )
+    if ple_pin_decision is None:
+        _apply_small_mac_ple_pin_default()
     _apply_small_mac_ple_nocache_default()
     # The native executor (mtplx/engine) learns each Metal kernel at the
     # moment MLX compiles it, so its module has to be in the process before
@@ -1120,7 +1244,11 @@ def load(
         tokenizer = _load_tokenizer_resilient(path, config)
         model, _loaded_config = load_model(path)
     else:
-        model, tokenizer = _load_base_model(path, config)
+        _ple_scope_token = _LOAD_SCOPED_PLE_PIN_DECISION.set(resolved_ple_decision)
+        try:
+            model, tokenizer = _load_base_model(path, config)
+        finally:
+            _LOAD_SCOPED_PLE_PIN_DECISION.reset(_ple_scope_token)
     import os as _os
 
     proj_quant = proj_quant or _os.environ.get("MTPLX_PROJ_QUANT") or None
@@ -2054,7 +2182,12 @@ def _model_classes_for_config(config: dict[str, Any]) -> tuple[type, type] | Non
     return Model, ModelArgs
 
 
-def _load_base_model(path: Path, config: dict[str, Any]) -> tuple[Any, Any]:
+def _load_base_model(
+    path: Path,
+    config: dict[str, Any],
+    *,
+    ple_pin_decision: PlePinDecision | None = None,
+) -> tuple[Any, Any]:
     if (
         config.get("architectures") == ["LagunaForCausalLM"]
         and str(config.get("model_type") or "").lower() == "laguna"
@@ -2086,9 +2219,16 @@ def _load_base_model(path: Path, config: dict[str, Any]) -> tuple[Any, Any]:
         model, _loaded_config = load_model(path, **load_kwargs)
         # In-tree models with SSD-resident sidecars (e.g. the qwen4_exp
         # n-gram table) finish wiring here — after weights, before serving.
-        post_load = getattr(model, "post_weight_load", None)
-        if callable(post_load):
-            post_load(path)
+        effective_ple_decision = (
+            ple_pin_decision
+            if ple_pin_decision is not None
+            else _LOAD_SCOPED_PLE_PIN_DECISION.get()
+        )
+        _invoke_post_weight_load(
+            model,
+            path,
+            ple_pin_decision=effective_ple_decision,
+        )
         return model, tokenizer
 
     from mlx_lm.utils import load as mlx_lm_load

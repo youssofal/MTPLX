@@ -7,8 +7,10 @@ import dataclasses
 import os
 from functools import partial
 from pathlib import Path
+import time
 from types import MethodType
 from typing import Any
+import weakref
 
 import mlx.core as mx
 import numpy as np
@@ -330,6 +332,302 @@ def _prepare_compiled_verify_aux(self: Any, input_ids, cache) -> mx.array | None
     return stacked
 
 
+_FIXED_M4_NATIVE_KEYS = (
+    "coalesced_pread_calls",
+    "weight_pread_calls",
+    "meta_pread_calls",
+    "cold_pread_rows",
+    "meta_cold_pread_rows",
+    "warm_mmap_rows",
+    "hot_cache_hits",
+    "hot_cache_misses",
+    "total_gather_us",
+)
+
+_GLOBAL_FIXED_M4_REPLAY = {
+    "replay_calls": 0,
+    "prefetch_calls": 0,
+    "prefetch_rows": 0,
+    "replay_rows": 0,
+    "total_wait_ns": 0,
+    "gather_wait_ns": 0,
+}
+_LAST_FIXED_M4_TELEMETRY: "FixedM4PleTelemetry | None" = None
+
+
+def _safe_weakref(obj: Any):
+    if obj is None:
+        return None
+    try:
+        return weakref.ref(obj)
+    except TypeError:
+        return lambda _o=obj: _o
+
+
+def _read_sidecar_ssd_snapshot(
+    sidecar: Any,
+) -> tuple[dict[str, Any] | None, str, bool | None, int]:
+    layout = str(getattr(sidecar, "row_layout", "unknown") or "unknown")
+    native_ssd = getattr(sidecar, "_native_ssd", None)
+    if native_ssd is not None and not getattr(native_ssd, "closed", False):
+        stats_fn = getattr(native_ssd, "stats", None)
+        if callable(stats_fn):
+            try:
+                st = stats_fn()
+            except Exception:
+                st = None
+            if isinstance(st, dict):
+                pin = st.get("pin_metadata")
+                if pin is None and hasattr(native_ssd, "pin_metadata"):
+                    pin = bool(getattr(native_ssd, "pin_metadata"))
+                pinned_b = int(
+                    st.get("pinned_meta_bytes", getattr(native_ssd, "pinned_meta_bytes", 0)) or 0
+                )
+                return st, layout, (None if pin is None else bool(pin)), pinned_b
+    pin_fallback = None
+    if native_ssd is not None and hasattr(native_ssd, "pin_metadata"):
+        pin_fallback = bool(getattr(native_ssd, "pin_metadata"))
+    pinned_fallback = (
+        int(getattr(native_ssd, "pinned_meta_bytes", 0) or 0)
+        if native_ssd is not None
+        else 0
+    )
+    return None, layout, pin_fallback, pinned_fallback
+
+
+class FixedM4PleTelemetry:
+    """Zero-overhead PLE replay telemetry bound to a fixed-M4 sidecar auxiliary."""
+
+    __slots__ = (
+        "replay_calls",
+        "prefetch_calls",
+        "prefetch_rows",
+        "replay_rows",
+        "total_wait_ns",
+        "gather_wait_ns",
+        "fast_decode_path",
+        "layout",
+        "pin_metadata",
+        "pinned_meta_bytes",
+        "_sidecar_ref",
+        "_native_baseline",
+        "_py_baseline",
+    )
+
+    now_ns = staticmethod(time.perf_counter_ns)
+
+    def __init__(self, sidecar: Any, *, fast_decode_path: bool = False) -> None:
+        self.replay_calls = 0
+        self.prefetch_calls = 0
+        self.prefetch_rows = 0
+        self.replay_rows = 0
+        self.total_wait_ns = 0
+        self.gather_wait_ns = 0
+        self.fast_decode_path = bool(fast_decode_path)
+        self._sidecar_ref = _safe_weakref(sidecar)
+        st, layout, pin, pinned_b = _read_sidecar_ssd_snapshot(sidecar)
+        self.layout = layout
+        self.pin_metadata = pin
+        self.pinned_meta_bytes = pinned_b
+        self._native_baseline: dict[str, float | int] = (
+            {k: st.get(k, 0) for k in _FIXED_M4_NATIVE_KEYS} if st is not None else {}
+        )
+        self._py_baseline: dict[str, int] = {
+            "pread_gathers": int(getattr(sidecar, "pread_gathers", 0) or 0),
+            "hot_hits": int(getattr(sidecar, "hot_hits", 0) or 0),
+            "hot_misses": int(getattr(sidecar, "hot_misses", 0) or 0),
+        }
+
+    def record_prefetch(self, n_rows: int) -> None:
+        n = max(0, int(n_rows))
+        self.prefetch_calls += 1
+        self.prefetch_rows += n
+        _GLOBAL_FIXED_M4_REPLAY["prefetch_calls"] += 1
+        _GLOBAL_FIXED_M4_REPLAY["prefetch_rows"] += n
+
+    def record_replay(self, n_rows: int, total_ns: int, gather_ns: int) -> None:
+        n = max(0, int(n_rows))
+        tot = max(0, int(total_ns))
+        gat = max(0, int(gather_ns))
+        self.replay_calls += 1
+        self.replay_rows += n
+        self.total_wait_ns += tot
+        self.gather_wait_ns += gat
+        _GLOBAL_FIXED_M4_REPLAY["replay_calls"] += 1
+        _GLOBAL_FIXED_M4_REPLAY["replay_rows"] += n
+        _GLOBAL_FIXED_M4_REPLAY["total_wait_ns"] += tot
+        _GLOBAL_FIXED_M4_REPLAY["gather_wait_ns"] += gat
+
+    def reset(self) -> None:
+        self.replay_calls = 0
+        self.prefetch_calls = 0
+        self.prefetch_rows = 0
+        self.replay_rows = 0
+        self.total_wait_ns = 0
+        self.gather_wait_ns = 0
+        sidecar = self._sidecar_ref() if self._sidecar_ref is not None else None
+        if sidecar is None:
+            self._native_baseline = {}
+            self._py_baseline = {}
+            return
+        st, layout, pin, pinned_b = _read_sidecar_ssd_snapshot(sidecar)
+        self.layout = layout
+        self.pin_metadata = pin
+        self.pinned_meta_bytes = pinned_b
+        self._native_baseline = (
+            {k: st.get(k, 0) for k in _FIXED_M4_NATIVE_KEYS} if st is not None else {}
+        )
+        self._py_baseline = {
+            "pread_gathers": int(getattr(sidecar, "pread_gathers", 0) or 0),
+            "hot_hits": int(getattr(sidecar, "hot_hits", 0) or 0),
+            "hot_misses": int(getattr(sidecar, "hot_misses", 0) or 0),
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        sidecar = self._sidecar_ref() if self._sidecar_ref is not None else None
+        layout = self.layout
+        pin_meta = self.pin_metadata
+        pinned_b = self.pinned_meta_bytes
+        ssd_reads = 0
+        weight_preads = 0
+        meta_preads = 0
+        cold_misses = 0
+        meta_cold_misses = 0
+        warm_mmap_rows = 0
+        hot_hits = 0
+        hot_misses = 0
+        native_gather_us = 0.0
+        native_active = False
+
+        if sidecar is not None:
+            st, live_layout, live_pin, live_pinned = _read_sidecar_ssd_snapshot(sidecar)
+            layout = live_layout
+            if live_pin is not None:
+                pin_meta = live_pin
+            pinned_b = live_pinned
+            if st is not None:
+                native_active = True
+                base = self._native_baseline
+
+                def _di(k: str) -> int:
+                    cur = int(st.get(k, 0) or 0)
+                    b = int(base.get(k, 0) or 0)
+                    return max(0, cur - b) if cur >= b else cur
+
+                def _df(k: str) -> float:
+                    cur = float(st.get(k, 0.0) or 0.0)
+                    b = float(base.get(k, 0.0) or 0.0)
+                    return max(0.0, cur - b) if cur >= b else cur
+
+                ssd_reads = _di("coalesced_pread_calls")
+                weight_preads = _di("weight_pread_calls")
+                meta_preads = _di("meta_pread_calls")
+                cold_misses = _di("cold_pread_rows")
+                meta_cold_misses = _di("meta_cold_pread_rows")
+                warm_mmap_rows = _di("warm_mmap_rows")
+                hot_hits = _di("hot_cache_hits")
+                hot_misses = _di("hot_cache_misses")
+                native_gather_us = _df("total_gather_us")
+            else:
+                pbase = self._py_baseline
+                ssd_reads = max(
+                    0,
+                    int(getattr(sidecar, "pread_gathers", 0) or 0)
+                    - int(pbase.get("pread_gathers", 0)),
+                )
+                hot_hits = max(
+                    0,
+                    int(getattr(sidecar, "hot_hits", 0) or 0)
+                    - int(pbase.get("hot_hits", 0)),
+                )
+                hot_misses = max(
+                    0,
+                    int(getattr(sidecar, "hot_misses", 0) or 0)
+                    - int(pbase.get("hot_misses", 0)),
+                )
+
+        total_wait_us = self.total_wait_ns * 1e-3
+        gather_wait_us = self.gather_wait_ns * 1e-3
+        avg_wait_us = (total_wait_us / self.replay_calls) if self.replay_calls > 0 else 0.0
+        return {
+            "replay_calls": int(self.replay_calls),
+            "prefetch_calls": int(self.prefetch_calls),
+            "prefetch_rows": int(self.prefetch_rows),
+            "replay_rows": int(self.replay_rows),
+            "fast_decode_path": bool(self.fast_decode_path),
+            "layout": layout,
+            "pin_metadata": pin_meta,
+            "pinned_meta_bytes": int(pinned_b),
+            "native_ssd_active": native_active,
+            "ssd_reads": int(ssd_reads),
+            "weight_pread_calls": int(weight_preads),
+            "meta_pread_calls": int(meta_preads),
+            "cold_misses": int(cold_misses),
+            "meta_cold_misses": int(meta_cold_misses),
+            "warm_mmap_rows": int(warm_mmap_rows),
+            "hot_cache_hits": int(hot_hits),
+            "hot_cache_misses": int(hot_misses),
+            "native_gather_us": float(native_gather_us),
+            "total_wait_us": float(total_wait_us),
+            "gather_wait_us": float(gather_wait_us),
+            "avg_wait_us": float(avg_wait_us),
+        }
+
+
+def fixed_m4_ple_replay_telemetry() -> dict[str, Any]:
+    """Return process-wide fixed-M4 PLE replay telemetry for Stage G3 reporting."""
+    last = _LAST_FIXED_M4_TELEMETRY
+    if last is not None:
+        snap = last.snapshot()
+        snap["global_replay_calls"] = int(_GLOBAL_FIXED_M4_REPLAY["replay_calls"])
+        snap["global_prefetch_calls"] = int(_GLOBAL_FIXED_M4_REPLAY["prefetch_calls"])
+        snap["global_prefetch_rows"] = int(_GLOBAL_FIXED_M4_REPLAY["prefetch_rows"])
+        snap["global_replay_rows"] = int(_GLOBAL_FIXED_M4_REPLAY["replay_rows"])
+        snap["global_total_wait_us"] = _GLOBAL_FIXED_M4_REPLAY["total_wait_ns"] * 1e-3
+        snap["global_gather_wait_us"] = _GLOBAL_FIXED_M4_REPLAY["gather_wait_ns"] * 1e-3
+        return snap
+    total_wait_us = _GLOBAL_FIXED_M4_REPLAY["total_wait_ns"] * 1e-3
+    calls = int(_GLOBAL_FIXED_M4_REPLAY["replay_calls"])
+    return {
+        "replay_calls": calls,
+        "prefetch_calls": int(_GLOBAL_FIXED_M4_REPLAY["prefetch_calls"]),
+        "prefetch_rows": int(_GLOBAL_FIXED_M4_REPLAY["prefetch_rows"]),
+        "replay_rows": int(_GLOBAL_FIXED_M4_REPLAY["replay_rows"]),
+        "fast_decode_path": False,
+        "layout": "unknown",
+        "pin_metadata": None,
+        "pinned_meta_bytes": 0,
+        "native_ssd_active": False,
+        "ssd_reads": 0,
+        "weight_pread_calls": 0,
+        "meta_pread_calls": 0,
+        "cold_misses": 0,
+        "meta_cold_misses": 0,
+        "warm_mmap_rows": 0,
+        "hot_cache_hits": 0,
+        "hot_cache_misses": 0,
+        "native_gather_us": 0.0,
+        "total_wait_us": float(total_wait_us),
+        "gather_wait_us": float(_GLOBAL_FIXED_M4_REPLAY["gather_wait_ns"] * 1e-3),
+        "avg_wait_us": (total_wait_us / calls) if calls > 0 else 0.0,
+        "global_replay_calls": calls,
+        "global_prefetch_calls": int(_GLOBAL_FIXED_M4_REPLAY["prefetch_calls"]),
+        "global_prefetch_rows": int(_GLOBAL_FIXED_M4_REPLAY["prefetch_rows"]),
+        "global_replay_rows": int(_GLOBAL_FIXED_M4_REPLAY["replay_rows"]),
+        "global_total_wait_us": float(total_wait_us),
+        "global_gather_wait_us": float(_GLOBAL_FIXED_M4_REPLAY["gather_wait_ns"] * 1e-3),
+    }
+
+
+def reset_fixed_m4_ple_replay_telemetry() -> None:
+    """Reset process-wide fixed-M4 PLE replay counters and active baseline."""
+    global _LAST_FIXED_M4_TELEMETRY
+    for k in _GLOBAL_FIXED_M4_REPLAY:
+        _GLOBAL_FIXED_M4_REPLAY[k] = 0
+    if _LAST_FIXED_M4_TELEMETRY is not None:
+        _LAST_FIXED_M4_TELEMETRY.reset()
+
+
 class _FixedM4SidecarAux:
     """Construction-bound host row gather for the physical-M4 verifier."""
 
@@ -340,10 +638,19 @@ class _FixedM4SidecarAux:
         "_prefetch",
         "_prompt_tail",
         "_rows",
+        "_telemetry",
     )
 
     def __init__(
-        self, *, prompt_tail, rows, gather, output_dim, prefetch=None, count_cache=None
+        self,
+        *,
+        prompt_tail,
+        rows,
+        gather,
+        output_dim,
+        prefetch=None,
+        count_cache=None,
+        telemetry=None,
     ):
         self._prompt_tail = prompt_tail
         self._rows = rows
@@ -353,6 +660,16 @@ class _FixedM4SidecarAux:
         # MTPLX_QWEN4_EXPERT_COUNT only: the request's cache, whose capture
         # layer holds the previous round's expert ids (kernels/expert_count.py).
         self._count_cache = count_cache
+        self._telemetry = telemetry
+
+    def telemetry_snapshot(self) -> dict[str, Any]:
+        if self._telemetry is None:
+            return {}
+        return self._telemetry.snapshot()
+
+    def reset_telemetry(self) -> None:
+        if self._telemetry is not None:
+            self._telemetry.reset()
 
     def prefetch(self, host_input_prefix, completion_tokens, committed_count) -> int:
         """Warm the sidecar's hot rows for the first tokens of the next window.
@@ -373,7 +690,11 @@ class _FixedM4SidecarAux:
         )
         prev_np = np.asarray((previous,), dtype=np.int64)
         rows, _new_history = self._rows(ids_np, prev_np)
-        return int(self._prefetch(rows.reshape(-1)))
+        count = int(self._prefetch(rows.reshape(-1)))
+        tel = self._telemetry
+        if tel is not None:
+            tel.record_prefetch(count)
+        return count
 
     def __call__(
         self,
@@ -386,6 +707,22 @@ class _FixedM4SidecarAux:
             from .kernels import expert_count
 
             expert_count.harvest_cache(self._count_cache)
+        tel = self._telemetry
+        if tel is None:
+            ids_np = np.asarray((host_input_ids,), dtype=np.int64)
+            previous = _fixed_m4_previous_tokens(
+                self._prompt_tail,
+                completion_tokens,
+                committed_count,
+            )
+            prev_np = np.asarray((previous,), dtype=np.int64)
+            rows, _new_history = self._rows(ids_np, prev_np)
+            # One embedding row per window token: four for a verify round, the
+            # block's width for a copy window (graphbank's copy-window replay).
+            return self._gather(rows.reshape(-1)).reshape(
+                1, int(ids_np.shape[1]), self._output_dim
+            )
+        t0 = tel.now_ns()
         ids_np = np.asarray((host_input_ids,), dtype=np.int64)
         previous = _fixed_m4_previous_tokens(
             self._prompt_tail,
@@ -394,11 +731,14 @@ class _FixedM4SidecarAux:
         )
         prev_np = np.asarray((previous,), dtype=np.int64)
         rows, _new_history = self._rows(ids_np, prev_np)
-        # One embedding row per window token: four for a verify round, the
-        # block's width for a copy window (graphbank's copy-window replay).
-        return self._gather(rows.reshape(-1)).reshape(
+        flat = rows.reshape(-1)
+        tg0 = tel.now_ns()
+        out = self._gather(flat).reshape(
             1, int(ids_np.shape[1]), self._output_dim
         )
+        t1 = tel.now_ns()
+        tel.record_replay(int(flat.size), t1 - t0, t1 - tg0)
+        return out
 
 
 class _FixedM4MultiSidecarAux:
@@ -409,6 +749,16 @@ class _FixedM4MultiSidecarAux:
     def __init__(self, group_auxes: tuple[_FixedM4SidecarAux, ...], *, count_cache=None):
         self._group_auxes = tuple(group_auxes)
         self._count_cache = count_cache
+
+    def telemetry_snapshot(self) -> dict[str, Any]:
+        return {
+            "groups": [aux.telemetry_snapshot() for aux in self._group_auxes],
+            "group_count": len(self._group_auxes),
+        }
+
+    def reset_telemetry(self) -> None:
+        for aux in self._group_auxes:
+            aux.reset_telemetry()
 
     def prefetch(self, host_input_prefix, completion_tokens, committed_count) -> int:
         return sum(
@@ -550,6 +900,9 @@ def _build_single_group_fixed_m4_aux(
             heads_per_ngram=int(embedding.heads_per_ngram),
         )
         gather_fn = sidecar.gather_np
+    global _LAST_FIXED_M4_TELEMETRY
+    telemetry = FixedM4PleTelemetry(sidecar, fast_decode_path=fast_ple)
+    _LAST_FIXED_M4_TELEMETRY = telemetry
     return _FixedM4SidecarAux(
         prompt_tail=prompt_tail,
         rows=rows,
@@ -557,6 +910,7 @@ def _build_single_group_fixed_m4_aux(
         output_dim=int(inner.args.ple_embed_dim),
         prefetch=getattr(sidecar, "prefetch_rows_np", None),
         count_cache=count_cache,
+        telemetry=telemetry,
     )
 
 
@@ -1380,9 +1734,12 @@ def fixed_m4_native_windows(
 
 
 __all__ = [
+    "FixedM4PleTelemetry",
     "fixed_m4_native_windows",
+    "fixed_m4_ple_replay_telemetry",
     "infer_model_stream_dtype",
     "is_qwen4_fixed_verify_config",
     "install_qwen4_fixed_verify_route",
     "qwen4_fixed_verify_enabled",
+    "reset_fixed_m4_ple_replay_telemetry",
 ]
