@@ -11185,11 +11185,21 @@ class _SidecarGather:
             self.row_layout = "segmented_sharded"
         else:
             raw_row_env = (os.environ.get("MTPLX_NGRAM_ROW_FILE") or "").strip()
+            decision_layout_source = (
+                str(getattr(ple_pin_decision, "layout_source", "") or "").strip().lower()
+                if ple_pin_decision is not None
+                else ""
+            )
             interleaved_is_explicit = False
             if explicit_decision_supplied:
                 if decision_layout == "interleaved":
                     row_path = decision_interleaved_path
-                    interleaved_is_explicit = True
+                    if decision_layout_source == "auto":
+                        interleaved_is_explicit = False
+                    elif decision_layout_source == "explicit":
+                        interleaved_is_explicit = True
+                    else:
+                        interleaved_is_explicit = True
                 else:
                     row_path = None
             elif raw_row_env:
@@ -11197,7 +11207,7 @@ class _SidecarGather:
                 interleaved_is_explicit = True
             elif decision_layout == "interleaved":
                 row_path = decision_interleaved_path
-                interleaved_is_explicit = False
+                interleaved_is_explicit = decision_layout_source == "explicit"
             else:
                 row_path = None
 

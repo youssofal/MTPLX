@@ -895,3 +895,55 @@ def test_multishard_segmented_source_preserved_with_decision(
         assert spy_native_open == []
     finally:
         table.close()
+
+
+def test_keyword_decision_honors_layout_source_auto_vs_explicit_on_truncation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    spy_native_open: list[dict],
+) -> None:
+    """Keyword-passed decisions with layout_source='auto' warn+fallback; 'explicit' raises."""
+
+    source = tmp_path / "ngram-table.safetensors"
+    _write_quantized_table(source, rows=32)
+    interleaved = tmp_path / "ngram-rows.safetensors"
+    ngram_row_layout.convert(source, interleaved)
+    # Truncate by 1 byte after discovery to simulate late invalidation.
+    raw = interleaved.read_bytes()
+    interleaved.write_bytes(raw[:-1])
+    monkeypatch.setenv("MTPLX_NGRAM_PREWARM", "off")
+    monkeypatch.delenv("MTPLX_NGRAM_ROW_FILE", raising=False)
+
+    auto_dec = SimpleNamespace(
+        pin_metadata=False,
+        reason="scoped_auto_unpin",
+        source_identity=ngram_row_layout.identity(source.resolve()),
+        meta_bytes=0,
+        layout="interleaved",
+        layout_source="auto",
+        interleaved_path=interleaved,
+        prewarm_cap_bytes=None,
+    )
+    t_auto = NGramTable(32, 160, sidecar=True)
+    t_auto.attach_sidecar(source, ple_pin_decision=auto_dec)
+    try:
+        assert t_auto._sidecar.row_layout == "planar"
+        assert t_auto._sidecar.interleaved_bypass_warning is not None
+        assert "bypassing invalid auto-discovered" in capsys.readouterr().err
+    finally:
+        t_auto.close()
+
+    explicit_dec = SimpleNamespace(
+        pin_metadata=False,
+        reason="explicit_override",
+        source_identity=ngram_row_layout.identity(source.resolve()),
+        meta_bytes=0,
+        layout="interleaved",
+        layout_source="explicit",
+        interleaved_path=interleaved,
+        prewarm_cap_bytes=None,
+    )
+    t_exp = NGramTable(32, 160, sidecar=True)
+    with pytest.raises((OSError, ValueError)):
+        t_exp.attach_sidecar(source, ple_pin_decision=explicit_dec)
