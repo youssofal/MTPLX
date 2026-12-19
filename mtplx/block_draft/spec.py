@@ -28,6 +28,17 @@ SUPPORTED_BACKBONES: frozenset[str] = frozenset(
         "qwen4",
         "qwen4_moe",
         "qwen4_exp",
+        "nemochonk",
+        "mistral_large5",
+    }
+)
+
+SUPPORTED_TAP_MODES: frozenset[str] = frozenset(
+    {
+        "layer_output",
+        "block_readout",
+        "next_attn_hc",
+        "stream_mean",
     }
 )
 
@@ -58,6 +69,8 @@ class LayerAttention:
     window: int | None
     #: Block rows see only themselves and the rows to their left.
     causal: bool
+    #: Whether rotary positional embeddings apply to this layer's Q and K.
+    use_rope: bool = True
 
 
 @dataclass(frozen=True)
@@ -93,6 +106,8 @@ class BlockDrafterSpec:
     conv_kernel: int = 0
     conv_group: int = 0
     bridge: CodeBridgeSpec | None = None
+    #: Optional tap extraction mode (e.g. ``"block_readout"`` for wide-residual targets).
+    tap_mode: str | None = None
 
     @property
     def num_layers(self) -> int:
@@ -179,6 +194,13 @@ class BlockDrafterSpec:
             config["sliding_window"] = int(sliding_window)
         if len(causal_flags) == 1:
             config["is_causal"] = next(iter(causal_flags))
+        no_rope_layers = [
+            idx for idx, layer in enumerate(self.layers) if not layer.use_rope
+        ]
+        if no_rope_layers:
+            config["no_rope_layers"] = no_rope_layers
+        if self.tap_mode is not None:
+            draft["tap_mode"] = str(self.tap_mode)
 
         if self.head is ProposalHead.PAIRWISE:
             draft.update(
@@ -250,6 +272,15 @@ def spec_from_config(raw: dict[str, Any]) -> BlockDrafterSpec:
     if raw_target_layers is None:
         raw_target_layers = draft.get("num_target_layers")
     target_layers = int(raw_target_layers) if raw_target_layers is not None else None
+    raw_tap_mode = draft.get("tap_mode")
+    if raw_tap_mode is not None:
+        tap_mode = str(raw_tap_mode).strip()
+        _require(
+            tap_mode in SUPPORTED_TAP_MODES,
+            f"unsupported tap_mode {raw_tap_mode!r}",
+        )
+    else:
+        tap_mode = None
     return BlockDrafterSpec(
         hidden_size=int(raw["hidden_size"]),
         intermediate_size=int(raw["intermediate_size"]),
@@ -263,8 +294,9 @@ def spec_from_config(raw: dict[str, Any]) -> BlockDrafterSpec:
         mask_token_id=int(draft["mask_token_id"]),
         tap_layers=tuple(int(x) for x in draft["target_layer_ids"]),
         target_layers=target_layers,
-        layers=_layer_attention(raw, num_layers),
+        layers=_layer_attention(raw, num_layers, draft=draft),
         head=head,
+        tap_mode=tap_mode,
         **extras,
     )
 
@@ -274,14 +306,15 @@ def _proposal_head(raw: dict[str, Any], draft: dict[str, Any]) -> tuple[Proposal
     if bridge is not None:
         return ProposalHead.CODE_BRIDGE, _code_bridge_fields(raw, draft, bridge)
     if draft.get("selector_top_k"):
+        conv_k = int(draft.get("conv_kernel_size") or 0)
         _require(
-            int(draft.get("conv_kernel_size") or 0) == 2,
-            "the pairwise head is implemented for two-tap convolutions",
+            conv_k in (2, 4),
+            "the pairwise head is implemented for two-tap or four-tap convolutions",
         )
         return ProposalHead.PAIRWISE, {
             "candidates": int(draft["selector_top_k"]),
             "selector_rank": int(draft["selector_rank"]),
-            "conv_kernel": int(draft["conv_kernel_size"]),
+            "conv_kernel": conv_k,
             "conv_group": int(draft["conv_group_size"]),
         }
     for key in ("conv_kernel_size", "projector_type", "attention_sink_bias"):
@@ -325,7 +358,12 @@ def _code_bridge_fields(raw: dict[str, Any], draft: dict[str, Any], bridge: dict
     }
 
 
-def _layer_attention(raw: dict[str, Any], num_layers: int) -> tuple[LayerAttention, ...]:
+def _layer_attention(
+    raw: dict[str, Any],
+    num_layers: int,
+    *,
+    draft: dict[str, Any] | None = None,
+) -> tuple[LayerAttention, ...]:
     window = raw.get("sliding_window") if raw.get("use_sliding_window", True) else None
     raw_kinds = raw.get("layer_types")
     if raw_kinds:
@@ -336,14 +374,36 @@ def _layer_attention(raw: dict[str, Any], num_layers: int) -> tuple[LayerAttenti
         kinds = ["full_attention"] * num_layers
     _require(len(kinds) == num_layers, "layer_types does not match the layer count")
     declared = raw.get("is_causal")
+    raw_no_rope = raw.get("no_rope_layers")
+    if raw_no_rope is None and draft is not None:
+        raw_no_rope = draft.get("no_rope_layers")
+    no_rope_set: set[int] = set()
+    if raw_no_rope is not None:
+        _require(
+            isinstance(raw_no_rope, (list, tuple)),
+            "no_rope_layers must be a list of layer indices",
+        )
+        for item in raw_no_rope:
+            idx = int(item)
+            _require(
+                0 <= idx < num_layers,
+                f"no_rope_layers index {idx} out of range [0, {num_layers})",
+            )
+            no_rope_set.add(idx)
     layers = []
-    for kind in kinds:
+    for idx, kind in enumerate(kinds):
         _require(kind in {"sliding_attention", "full_attention"}, f"unsupported layer type {kind!r}")
         sliding = kind == "sliding_attention"
         # Without an explicit declaration, a checkpoint's sliding layers are
         # causal inside the block and its full layers see the whole block.
         causal = sliding if declared is None else bool(declared)
-        layers.append(LayerAttention(window=int(window) if sliding and window else None, causal=causal))
+        layers.append(
+            LayerAttention(
+                window=int(window) if sliding and window else None,
+                causal=causal,
+                use_rope=(idx not in no_rope_set),
+            )
+        )
     return tuple(layers)
 
 

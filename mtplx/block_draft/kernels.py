@@ -326,11 +326,18 @@ _QKV_SPLIT_NORM_ROPE_SRC = r"""
             const float w1 = is_q ? float(q_norm_w[p_idx + HALF_D]) : float(k_norm_w[p_idx + HALF_D]);
             const float n0 = float(T(x0[i] * inv_rms * w0));
             const float n1 = float(T(x1[i] * inv_rms * w1));
-            const float theta = position * metal::exp(float(p_idx) * neg_log_base);
-            float c_val;
-            const float s_val = metal::sincos(theta, c_val);
-            const T r0 = T(n0 * c_val - n1 * s_val);
-            const T r1 = T(n1 * c_val + n0 * s_val);
+            T r0;
+            T r1;
+            if (USE_ROPE != 0) {
+                const float theta = position * metal::exp(float(p_idx) * neg_log_base);
+                float c_val;
+                const float s_val = metal::sincos(theta, c_val);
+                r0 = T(n0 * c_val - n1 * s_val);
+                r1 = T(n1 * c_val + n0 * s_val);
+            } else {
+                r0 = T(n0);
+                r1 = T(n1);
+            }
             if (is_q) {
                 q_out[out_base + p_idx] = r0;
                 q_out[out_base + p_idx + HALF_D] = r1;
@@ -441,11 +448,16 @@ _KV_SPLIT_NORM_ROPE_SRC = r"""
         if (p_idx < HALF_D) {
             const float n0 = float(T(x0[i] * inv_rms * float(k_norm_w[p_idx])));
             const float n1 = float(T(x1[i] * inv_rms * float(k_norm_w[p_idx + HALF_D])));
-            const float theta = position * metal::exp(float(p_idx) * neg_log_base);
-            float c_val;
-            const float s_val = metal::sincos(theta, c_val);
-            k_out[out_base + p_idx] = T(n0 * c_val - n1 * s_val);
-            k_out[out_base + p_idx + HALF_D] = T(n1 * c_val + n0 * s_val);
+            if (USE_ROPE != 0) {
+                const float theta = position * metal::exp(float(p_idx) * neg_log_base);
+                float c_val;
+                const float s_val = metal::sincos(theta, c_val);
+                k_out[out_base + p_idx] = T(n0 * c_val - n1 * s_val);
+                k_out[out_base + p_idx + HALF_D] = T(n1 * c_val + n0 * s_val);
+            } else {
+                k_out[out_base + p_idx] = T(n0);
+                k_out[out_base + p_idx + HALF_D] = T(n1);
+            }
         }
     }
 """
@@ -2361,8 +2373,9 @@ def qkv_split_norm_rope(
     head_dim: int,
     rms_eps: float,
     rope_base: float,
+    use_rope: bool = True,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Split fused ``qkv [1, R, (HQ+2*HKV)*D]`` with Q/K RMSNorm + NeoX RoPE."""
+    """Split fused ``qkv [1, R, (HQ+2*HKV)*D]`` with Q/K RMSNorm + optional NeoX RoPE."""
 
     block_size = int(qkv.shape[1])
     dtype = qkv.dtype
@@ -2380,6 +2393,7 @@ def qkv_split_norm_rope(
             ("NUM_KV_HEADS", int(num_kv_heads)),
             ("HEAD_DIM", int(head_dim)),
             ("BLOCK_SIZE", block_size),
+            ("USE_ROPE", 1 if use_rope else 0),
         ],
         grid=(total_heads * 32, block_size, 1),
         threadgroup=(32, 1, 1),
@@ -2447,8 +2461,9 @@ def kv_split_norm_rope(
     head_dim: int,
     rms_eps: float,
     rope_base: float,
+    use_rope: bool = True,
 ) -> tuple[mx.array, mx.array]:
-    """Split fused ``kv [1, R, 2*HKV*D]`` into ring-ordered ``(k, v)`` with K RMSNorm + RoPE."""
+    """Split fused ``kv [1, R, 2*HKV*D]`` into ring-ordered ``(k, v)`` with K RMSNorm + optional RoPE."""
 
     rows = int(kv.shape[1])
     dtype = kv.dtype
@@ -2463,6 +2478,7 @@ def kv_split_norm_rope(
             ("NUM_KV_HEADS", int(num_kv_heads)),
             ("HEAD_DIM", int(head_dim)),
             ("ROWS", rows),
+            ("USE_ROPE", 1 if use_rope else 0),
         ],
         grid=(2 * int(num_kv_heads) * 32, rows, 1),
         threadgroup=(32, 1, 1),
