@@ -415,6 +415,7 @@ class MTPLXRuntime:
     backend_id: str | None = field(default=None, kw_only=True)
     config: dict[str, Any] | None = field(default=None, kw_only=True)
     dense_verify_default: bool = field(default=False, kw_only=True)
+    compiled_verify_default: bool = field(default=False, kw_only=True)
     dense_round_default: bool = field(default=False, kw_only=True)
     kernel_proofs: Any = field(default=None, kw_only=True, repr=False)
     routed_moe_lane: bool = field(default=False, kw_only=True)
@@ -441,6 +442,10 @@ class MTPLXRuntime:
     diagnostic_counters: dict[str, int] = field(default_factory=dict)
     _forward_ar_supports_emit_logits: bool | None = field(default=None, init=False, repr=False)
     _forward_ar_supports_logits_keep: bool | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.backend_id == "nemochonk":
+            self.compiled_verify_default = True
 
     def _count(self, key: str, amount: int = 1) -> None:
         self.diagnostic_counters[key] = int(self.diagnostic_counters.get(key, 0)) + int(amount)
@@ -2147,6 +2152,7 @@ def _load_nemochonk_runtime(
         resolved_contract,
         backend_id="nemochonk",
         config=dict(config),
+        compiled_verify_default=True,
     )
 
 

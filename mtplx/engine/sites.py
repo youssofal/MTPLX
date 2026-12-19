@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import threading
 import weakref
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping
 
 from . import buffer_limits as _buffer_limits
@@ -38,9 +38,28 @@ class _PrefillSteps:
     total: int = 0
     qwen4_total: int = 0
     qwen4_missed: int = 0
+    nemochonk_total: int = 0
+    nemochonk_missed: int = 0
+    extra_declines: dict[str, int] = field(default_factory=dict)
+
+    def snapshot(self) -> "_PrefillSteps":
+        return _PrefillSteps(
+            native=self.native,
+            total=self.total,
+            qwen4_total=self.qwen4_total,
+            qwen4_missed=self.qwen4_missed,
+            nemochonk_total=self.nemochonk_total,
+            nemochonk_missed=self.nemochonk_missed,
+            extra_declines=dict(self.extra_declines),
+        )
 
     def declines(self) -> dict[str, int]:
-        return {"qwen4_prefill_incomplete": self.qwen4_missed} if self.qwen4_missed else {}
+        out = {k: int(v) for k, v in self.extra_declines.items() if int(v) > 0}
+        if self.qwen4_missed:
+            out["qwen4_prefill_incomplete"] = int(self.qwen4_missed)
+        if self.nemochonk_missed:
+            out["nemochonk_prefill_incomplete"] = int(self.nemochonk_missed)
+        return dict(sorted(out.items()))
 
 
 _PREFILL_STEPS_LOCK = threading.Lock()
@@ -49,20 +68,38 @@ _WARMUP_STEPS = _PrefillSteps()
 
 
 def record_prefill_steps(
-    native_steps: int, total_steps: int, *, warmup: bool = False, qwen4: bool = False,
+    native_steps: int,
+    total_steps: int,
+    *,
+    warmup: bool = False,
+    qwen4: bool = False,
+    family: str | None = None,
+    declines: Mapping[str, int] | None = None,
 ) -> None:
-    """Accumulate user and internal prompt forwards separately for /health."""
+    """Accumulate user and internal prompt forwards and family declines separately for /health."""
     tot = max(0, int(total_steps))
-    if tot == 0:
+    nat = max(0, min(tot, int(native_steps))) if tot > 0 else 0
+    extra = {
+        str(k): int(v)
+        for k, v in (declines or {}).items()
+        if int(v or 0) > 0
+        and str(k) not in ("qwen4_prefill_incomplete", "nemochonk_prefill_incomplete")
+    }
+    if tot == 0 and not extra:
         return
-    nat = max(0, min(tot, int(native_steps)))
     with _PREFILL_STEPS_LOCK:
         scope = _WARMUP_STEPS if warmup else _PREFILL_STEPS
-        scope.native += nat
-        scope.total += tot
-        if qwen4:
-            scope.qwen4_total += tot
-            scope.qwen4_missed += tot - nat
+        if tot > 0:
+            scope.native += nat
+            scope.total += tot
+            if qwen4:
+                scope.qwen4_total += tot
+                scope.qwen4_missed += tot - nat
+            elif family == "nemochonk":
+                scope.nemochonk_total += tot
+                scope.nemochonk_missed += tot - nat
+        for key, val in extra.items():
+            scope.extra_declines[key] = scope.extra_declines.get(key, 0) + val
 
 
 def prefill_step_totals() -> tuple[int, int]:
@@ -667,20 +704,36 @@ def process_report() -> dict[str, Any]:
     live_sites = list(SITES)
     site_reports = _collect_site_reports(live_sites)
     with _PREFILL_STEPS_LOCK:
-        user, warmup = replace(_PREFILL_STEPS), replace(_WARMUP_STEPS)
+        user, warmup = _PREFILL_STEPS.snapshot(), _WARMUP_STEPS.snapshot()
     stage_summary = aggregate_stage_counts(
         site_reports,
         prefill_native_steps=user.native,
         prefill_total_steps=user.total,
     )
-    stage_summary["decline_counters"].update(user.declines())
-    if user.qwen4_total or warmup.qwen4_total:
+    user_declines = user.declines()
+    for _dk, _dv in user_declines.items():
+        stage_summary["decline_counters"][_dk] = (
+            int(stage_summary["decline_counters"].get(_dk, 0)) + int(_dv)
+        )
+    stage_summary["decline_counters"] = dict(sorted(stage_summary["decline_counters"].items()))
+    if user_declines:
+        stage_summary["prefill_decline_counters"] = dict(user_declines)
+    if (
+        user.qwen4_total
+        or warmup.qwen4_total
+        or user.nemochonk_total
+        or warmup.nemochonk_total
+    ):
         stage_summary["prefill_coverage_basis"] = "custom_kernel_chunks"
-    if warmup.total:
+    if warmup.total or warmup.extra_declines:
         stage_summary["prefill_warmup"] = {
             "prefill_native_steps": warmup.native,
             "prefill_total_steps": warmup.total,
-            "prefill_native_pct": round(100 * warmup.native / warmup.total, 4),
+            "prefill_native_pct": (
+                round(100 * warmup.native / warmup.total, 4)
+                if warmup.total
+                else None
+            ),
             "decline_counters": warmup.declines(),
         }
     report: dict[str, Any] = {

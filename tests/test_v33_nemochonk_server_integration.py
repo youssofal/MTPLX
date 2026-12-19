@@ -975,3 +975,462 @@ def test_memory_plan_exact_nemochonk_geometry_and_128gb_fit() -> None:
     assert unified.kv_bytes_per_token_effective == 5_280
     assert unified.mtp_history_bytes_per_token == 1_156
     assert unified.committed_gdn_bytes == 28_409_856
+    assert unified.block_drafter_ring_bytes > 4 * GIB
+
+    # 96 GB Mac (72 GiB usable): 1M DFlash2 exceeds budget -> rejected;
+    # embedded MTP fits cleanly so auto speculation falls back without OOM.
+    unified_96_bd = plan_unified_admission(
+        total_ram_bytes=96 * GIB,
+        model_profile=raw_cfg,
+        context_len=1_048_576,
+        model_weights_bytes=weights_bytes,
+        block_drafter_bytes=drafter_bytes,
+    )
+    unified_96_mtp = plan_unified_admission(
+        total_ram_bytes=96 * GIB,
+        model_profile=raw_cfg,
+        context_len=1_048_576,
+        model_weights_bytes=weights_bytes,
+        block_drafter_bytes=0,
+    )
+    assert unified_96_bd.admitted is False
+    assert unified_96_mtp.admitted is True
+
+
+# ---------------------------------------------------------------------------
+# 6. Cache replace_state, compiled MTP verify, on-device DFlash2, tools & /health
+# ---------------------------------------------------------------------------
+
+
+def test_nemochonk_cache_replace_state_and_session_restore_parity() -> None:
+    """P0 #1: replace_state restores offsets without metadata and matches cold suffix logits."""
+    from mtplx.cache_state import restore_cache, snapshot_cache
+    from mtplx.models.nemochonk import Model, ModelArgs, nemochonk_reference_mode
+    from tests.test_v33_n8_nemochonk_model import _init_random_model, _tiny_args
+
+    model = _init_random_model(_tiny_args(hybrid_layer_pattern="M-*E"), seed=141)
+    prefix = [1, 3] + [61, 62, 63, 64] * 4 + [4]
+    suffix = [3, 65, 4]
+    with nemochonk_reference_mode():
+        cold_cache = model.make_cache()
+        cold_logits = model(mx.array([prefix + suffix], dtype=mx.int32), cache=cold_cache)
+        mx.eval(cold_logits)
+
+        prefill_cache = model.make_cache()
+        _ = model(mx.array([prefix], dtype=mx.int32), cache=prefill_cache)
+        mx.eval(*[leaf for c in prefill_cache for leaf in c.state])
+        snap = snapshot_cache(prefill_cache)
+
+        # Simulate SessionBank cache_factory restore with restore_meta_state=False.
+        restored = model.make_cache()
+        restore_cache(
+            restored,
+            snap,
+            restore_meta_state=False,
+            clone_states=False,
+        )
+        assert restored[0].offset == len(prefix)
+        assert restored[1].offset == len(prefix)
+        assert restored[1].idx_offset == len(prefix)
+        warm_logits = model(mx.array([suffix], dtype=mx.int32), cache=restored)
+        mx.eval(warm_logits)
+
+    max_diff = float(mx.max(mx.abs(cold_logits[:, -len(suffix) :, :] - warm_logits)).item())
+    assert max_diff < 1e-4, f"restored suffix logits drifted: max_diff={max_diff}"
+
+
+def test_nemochonk_mixed_ring_bounded_sliding_and_chunked_taps() -> None:
+    """P0 #2: mixed DFlash2 ring bounds sliding layers and grows only full-attention layers."""
+    from mtplx.block_draft.runtime import StaticContextRing, unbounded_ring_capacity
+
+    ring = StaticContextRing(
+        num_layers=5,
+        num_kv_heads=2,
+        head_dim=16,
+        capacity=512,
+        bounded=False,
+        dtype=mx.bfloat16,
+        window=None,
+        layer_capacities=(64, 64, 64, 64, 512),
+        layer_windows=(48, 48, 48, 48, None),
+    )
+    assert ring.has_mixed_capacities is True
+    assert tuple(int(k.shape[2]) for k in ring.keys) == (64, 64, 64, 64, 512)
+    ring.end = 300
+    ring.grow_to(1024)
+    assert tuple(int(k.shape[2]) for k in ring.keys) == (64, 64, 64, 64, 1024)
+    assert ring.layer_capacities == (64, 64, 64, 64, 1024)
+    assert unbounded_ring_capacity(1_048_576 + 16) == 1_048_576 + 65_536
+
+
+def test_nemochonk_compiled_mtp_and_zero_host_dflash2_multiturn(tmp_path: Path) -> None:
+    """P0 #1 + P0 #3: compiled MTP verify + 0 host draft_chain calls + 45/45 cached turn 2."""
+    import os
+    from unittest.mock import patch
+
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    from mtplx import graphbank, profiles, runtime as rt_mod
+    from mtplx.backends.descriptors import descriptor_from_runtime
+    from mtplx.block_draft import serve_loop as sl
+    from mtplx.models import nemochonk as nm
+    from mtplx.server import openai as s
+    from mtplx.session_bank import SessionBank
+    from mtplx.tokenizers.tekken_v15 import TekkenV15Tokenizer
+    from tests.test_server_openai import _fake_state
+    from tests.test_v33_n8_nemochonk_dflash2 import (
+        BlockDrafter,
+        FastBlockDrafterRuntime,
+        TargetHead,
+        _nano_dflash2_config,
+        spec_from_config,
+    )
+    from tests.test_v33_n8_nemochonk_model import _init_random_model, _tiny_args
+
+    snap = REAL_NANO_SNAPSHOT if REAL_NANO_SNAPSHOT.is_dir() else tmp_path
+    if not REAL_NANO_SNAPSHOT.is_dir():
+        _make_minimal_tekken_json(tmp_path / "tekken.json", vocab_size=256)
+        (tmp_path / "params.json").write_text(json.dumps(_tiny_nano_params(256)), encoding="utf-8")
+    tok = TekkenV15Tokenizer.from_file(snap, use_cache=False)
+
+    model = _init_random_model(_tiny_args(hybrid_layer_pattern="M-*E"), seed=131)
+    rt = rt_mod.MTPLXRuntime(
+        model,
+        tok,
+        snap,
+        True,
+        rt_mod.MTPContract(),
+        backend_id="nemochonk",
+        config={"model_type": "nemochonk"},
+    )
+    assert graphbank.compiled_verify_mode(rt) == "on"
+    spec, reason = graphbank.build_verify_state_spec(rt.make_cache())
+    assert reason is None
+    assert spec == [(0, "nemochonk_gdp", 2), (1, "nemochonk_dsa", 3)]
+
+    st = _fake_state()
+    st.args = args = s.parse_args(["--model", str(snap), "--warmup-tokens", "0"])
+    st.profile = profiles.get_profile(args.profile)
+    st.context_window = st.model_context_window_max = 1_048_576
+    st.runtime = rt
+    st.backend_descriptor = descriptor_from_runtime(rt, args)
+    st.requests_completed = 0
+    st.begin_foreground = st.end_foreground = lambda: None
+
+    dr = BlockDrafter(
+        spec_from_config(
+            _nano_dflash2_config(
+                num_heads=2,
+                num_kv_heads=1,
+                head_dim=32,
+                vocab_size=192,
+                num_target_layers=2,
+                target_layer_ids=[0, 1],
+            )
+        )
+    )
+    dr.update(
+        tree_unflatten(
+            [
+                (k, (mx.random.normal(v.shape) * 0.1).astype(mx.bfloat16))
+                for k, v in tree_flatten(dr.parameters())
+            ]
+        )
+    )
+    mx.eval(dr.parameters())
+    small = FastBlockDrafterRuntime(dr, TargetHead(model))
+
+    env: dict[str, str] = {}
+    profiles.apply_profile_env(
+        args.profile,
+        environ=env,
+        runtime_env_overrides=s._server_runtime_env_overrides(args, None),
+    )
+
+    with (
+        nm.nemochonk_reference_mode(),
+        patch.dict(os.environ, env, clear=False),
+        patch("mtplx.block_draft.load_or_cached_block_drafter", return_value=small),
+        patch.object(s, "_begin_smart_fan_request", return_value=None),
+        patch.object(s, "_end_smart_fan_request", return_value=None),
+        patch.object(s, "_safe_stdout_print", return_value=None),
+    ):
+        for mode in ("mtp", "auto"):
+            args.speculation = mode
+            for live in (True, False):
+                prompt = [1, 3] + [61, 62, 63, 64] * 8 + [4]
+                bank = SessionBank(runtime=rt)
+                for turn in (1, 2):
+                    with patch.object(sl, "draft_chain", wraps=sl.draft_chain) as chain:
+                        out = s._run_generation(
+                            st,
+                            prompt,
+                            max_tokens=10,
+                            temperature=None,
+                            top_p=None,
+                            top_k=None,
+                            seed=42,
+                            request_observability={},
+                            session_id="A",
+                            session_bank=bank,
+                            session_restore_mode="reference_lease",
+                            session_keep_live_ref=live,
+                            session_template_hash="ta",
+                            session_draft_head_identity="da",
+                            session_policy_fingerprint="pa",
+                        )
+                    assert out["tokens"]
+                    stats = out["stats"]
+                    assert chain.call_count == 0
+                    if turn == 2:
+                        assert stats["cached_tokens"] == 45
+                    if mode == "mtp":
+                        cv = stats.get("compiled_verify") or {}
+                        assert int(cv.get("compiled_calls", 0)) > 0
+                        assert not cv.get("fallback_reasons")
+                        assert "eager:eager_capture" not in (stats.get("decline_counters") or {})
+                    prompt = prompt + out["tokens"] + [3, 65, 4]
+
+
+def test_mistral_batch_sse_tool_extraction_and_qwen4_isolation(tmp_path: Path) -> None:
+    """P1 #4: batch + SSE Mistral tool extraction + Qwen4 stream/batch isolation."""
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+
+    from mtplx import profiles
+    from mtplx.server import openai as s
+    from mtplx.tokenizers.tekken_v15 import TekkenV15Tokenizer
+    from tests.test_server_openai import _fake_state
+
+    snap = REAL_NANO_SNAPSHOT if REAL_NANO_SNAPSHOT.is_dir() else tmp_path
+    if not REAL_NANO_SNAPSHOT.is_dir():
+        _make_minimal_tekken_json(tmp_path / "tekken.json", vocab_size=256)
+        (tmp_path / "params.json").write_text(json.dumps(_tiny_nano_params(256)), encoding="utf-8")
+    tok = TekkenV15Tokenizer.from_file(snap, use_cache=False)
+
+    st = _fake_state()
+    st.args = args = s.parse_args(["--model", str(snap), "--warmup-tokens", "0"])
+    st.profile = profiles.get_profile(args.profile)
+    st.context_window = st.model_context_window_max = 1_048_576
+    st.runtime.tokenizer = tok
+    st.runtime.model_path = snap
+    st.runtime.backend_id = args.backend_id
+    st.backend_descriptor = s.descriptor_for_backend_id(args.backend_id)
+
+    client = TestClient(s.create_app(st))
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "read",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+            },
+        }
+    ]
+    ids = (
+        [34]
+        + tok.encode_plain("plan")
+        + [35, 9]
+        + tok.encode_plain("read")
+        + [32]
+        + tok.encode_plain('{"path":"[THINK]hello[/THINK]"}')
+    )
+
+    def _reply(_state, prompt_ids, **kw):
+        cb = kw.get("token_callback")
+        if cb:
+            for tid in ids:
+                cb([tid])
+        return {
+            "text": tok.decode(ids),
+            "tokens": ids,
+            "prompt_tokens": len(prompt_ids),
+            "stats": {
+                "generation_mode": kw["generation_mode"],
+                "mtp_depth": kw["depth"],
+                "completion_tokens": len(ids),
+            },
+            "completion_tokens": len(ids),
+            "finish_reason": "stop",
+        }
+
+    with patch.object(s, "_run_generation", _reply):
+        for stream in (False, True):
+            resp = client.post(
+                "/v1/chat/completions",
+                headers={"x-mtplx-cache-mode": "bypass"},
+                json={
+                    "stream": stream,
+                    "tools": tools,
+                    "max_tokens": 64,
+                    "messages": [{"role": "user", "content": "Read a file."}],
+                },
+            )
+            assert resp.status_code == 200
+            if stream:
+                frames = [
+                    json.loads(line[6:])
+                    for line in resp.text.splitlines()
+                    if line.startswith("data: {")
+                ]
+                finish_reasons = [
+                    c["finish_reason"]
+                    for f in frames
+                    for c in f.get("choices", [])
+                    if c.get("finish_reason")
+                ]
+                tc_args = "".join(
+                    tc.get("function", {}).get("arguments", "")
+                    for f in frames
+                    for c in f.get("choices", [])
+                    for tc in (c.get("delta", {}).get("tool_calls") or [])
+                )
+                assert finish_reasons == ["tool_calls"]
+                assert json.loads(tc_args) == {"path": "[THINK]hello[/THINK]"}
+            else:
+                choice = resp.json()["choices"][0]
+                assert choice["finish_reason"] == "tool_calls"
+                calls = choice["message"]["tool_calls"]
+                assert len(calls) == 1
+                assert calls[0]["function"]["name"] == "read"
+                assert json.loads(calls[0]["function"]["arguments"]) == {
+                    "path": "[THINK]hello[/THINK]"
+                }
+
+    # Qwen4 isolation: quoted [TOOL_CALLS] example must stay plain text with finish_reason="stop".
+    qst = _fake_state()
+    qst.args.reasoning_parser = "qwen4"
+    qst.runtime.backend_id = "qwen4_moe"
+    qst.runtime.tokenizer.apply_chat_template = lambda *a, **kw: [1, 2, 3]
+    qst.runtime.tokenizer.decode = lambda seq, **kw: "".join(
+        chr(i) for i in seq if 0 <= i < 128
+    )
+    qclient = TestClient(s.create_app(qst))
+    qtext = 'Example: [TOOL_CALLS]read[ARGS]{"path":"a"}'
+
+    def _qreply(_state, prompt_ids, **kw):
+        cb = kw.get("token_callback")
+        if cb:
+            for ch in qtext:
+                cb([ord(ch)])
+        return {
+            "text": qtext,
+            "tokens": [ord(ch) for ch in qtext],
+            "prompt_tokens": len(prompt_ids),
+            "stats": {
+                "generation_mode": kw["generation_mode"],
+                "mtp_depth": kw["depth"],
+                "completion_tokens": len(qtext),
+            },
+            "completion_tokens": len(qtext),
+            "finish_reason": "stop",
+        }
+
+    with patch.object(s, "_run_generation", _qreply):
+        for stream in (False, True):
+            resp = qclient.post(
+                "/v1/chat/completions",
+                headers={"x-mtplx-cache-mode": "bypass"},
+                json={
+                    "stream": stream,
+                    "tools": tools,
+                    "max_tokens": 64,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "messages": [{"role": "user", "content": "Show an example."}],
+                },
+            )
+            assert resp.status_code == 200
+            if stream:
+                frames = [
+                    json.loads(line[6:])
+                    for line in resp.text.splitlines()
+                    if line.startswith("data: {")
+                ]
+                finish_reasons = [
+                    c["finish_reason"]
+                    for f in frames
+                    for c in f.get("choices", [])
+                    if c.get("finish_reason")
+                ]
+                content = "".join(
+                    c.get("delta", {}).get("content") or ""
+                    for f in frames
+                    for c in f.get("choices", [])
+                )
+                tool_deltas = [
+                    tc
+                    for f in frames
+                    for c in f.get("choices", [])
+                    for tc in (c.get("delta", {}).get("tool_calls") or [])
+                ]
+                assert finish_reasons == ["stop"]
+                assert content == qtext
+                assert not tool_deltas
+            else:
+                choice = resp.json()["choices"][0]
+                assert choice["finish_reason"] == "stop"
+                assert choice["message"]["content"] == qtext
+                assert "tool_calls" not in choice["message"]
+
+
+def test_nemochonk_declines_propagate_to_health_without_warmup_leak() -> None:
+    """P1 #5: Nano prefill incomplete + request decline deltas appear in /health once."""
+    from mtplx import generation as gen
+    from mtplx.engine import sites
+    from mtplx.models import nemochonk as nm
+    from mtplx.server import openai as s
+    from tests.test_server_openai import _fake_state
+
+    sites.reset_prefill_steps()
+    nm.reset_nemochonk_decline_counters()
+    try:
+        before = gen._snapshot_nemochonk_declines()
+        nm._record_native_decline("review_probe", "health propagation test")
+        deltas = gen._delta_nemochonk_declines(before)
+        assert deltas == {"nemochonk_review_probe": 1}
+
+        req_declines = gen._record_process_prefill_steps(
+            1, 2, qwen4=False, family="nemochonk", warmup=False, extra_declines=deltas
+        )
+        assert req_declines == {
+            "nemochonk_prefill_incomplete": 1,
+            "nemochonk_review_probe": 1,
+        }
+        # Warmup declines must stay isolated under prefill_warmup.
+        gen._record_process_prefill_steps(
+            0,
+            1,
+            qwen4=False,
+            family="nemochonk",
+            warmup=True,
+            extra_declines={"nemochonk_warmup_probe": 2},
+        )
+
+        proc = sites.process_report()
+        assert proc["prefill_native_steps"] == 1
+        assert proc["prefill_total_steps"] == 2
+        assert proc["prefill_coverage_basis"] == "custom_kernel_chunks"
+        assert proc["decline_counters"]["nemochonk_prefill_incomplete"] == 1
+        assert proc["decline_counters"]["nemochonk_review_probe"] == 1
+        assert "nemochonk_warmup_probe" not in proc["decline_counters"]
+        assert proc["prefill_warmup"]["decline_counters"] == {
+            "nemochonk_prefill_incomplete": 1,
+            "nemochonk_warmup_probe": 2,
+        }
+
+        st = _fake_state()
+        st.runtime.backend_id = "nemochonk"
+        receipt = s.build_runtime_receipt(st)
+        assert receipt.prefill_native_steps == 1
+        assert receipt.prefill_total_steps == 2
+        assert receipt.decline_counters.get("nemochonk_prefill_incomplete") == 1
+        assert receipt.decline_counters.get("nemochonk_review_probe") == 1
+        assert "nemochonk_warmup_probe" not in receipt.decline_counters
+    finally:
+        sites.reset_prefill_steps()
+        nm.reset_nemochonk_decline_counters()

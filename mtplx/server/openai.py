@@ -289,6 +289,7 @@ from mtplx.server.omlx_bridge import (
 from mtplx.server.omlx_bridge.tool_calling import (
     PYTHONIC_TOOL_CALL_END,
     PYTHONIC_TOOL_CALL_START,
+    ToolCallExtraction,
     decode_escaped_tool_text as _decode_escaped_tool_text,
     order_tool_arguments_for_client_display as _order_tool_arguments_for_client_display,
     tool_arguments_exact as _tool_arguments_exact,
@@ -6184,9 +6185,14 @@ class ServerState:
             or getattr(self.runtime, "dflash2", None) is not None
             or getattr(self.runtime, "block_drafter", None) is not None
         )
+        _plan_bd_path = getattr(self, "block_drafter_path", None)
         if _plan_bd_active:
             from mtplx.memory_plan import (
+                block_drafter_has_unbounded_layers as _plan_bd_has_unbounded,
                 block_drafter_memory_bytes as _plan_block_drafter_bytes,
+                block_drafter_prefill_transient_bytes as _plan_bd_tap_transient,
+                block_drafter_ring_linear_terms as _plan_bd_ring_linear,
+                block_drafter_weights_bytes as _plan_bd_weights_bytes,
             )
 
             _plan_bd_loaded = (
@@ -6195,12 +6201,30 @@ class ServerState:
                 or int(getattr(self.runtime, "block_drafter_bytes", 0) or 0)
                 or None
             )
-            _plan_inputs["block_drafter_bytes"] = _plan_block_drafter_bytes(
-                _plan_model_config,
-                drafter_path=getattr(self, "block_drafter_path", None),
-                loaded_weights_bytes=_plan_bd_loaded,
-                active=True,
-            )
+            if _plan_bd_has_unbounded(_plan_model_config, drafter_path=_plan_bd_path):
+                _bd_ring_pt, _bd_ring_fixed = _plan_bd_ring_linear(
+                    _plan_model_config, drafter_path=_plan_bd_path
+                )
+                _plan_inputs["block_drafter_bytes"] = _plan_bd_weights_bytes(
+                    _plan_model_config,
+                    drafter_path=_plan_bd_path,
+                    loaded_weights_bytes=_plan_bd_loaded,
+                    active=True,
+                )
+                _plan_inputs["block_drafter_ring_bytes_per_token"] = _bd_ring_pt
+                _plan_inputs["block_drafter_ring_fixed_bytes"] = _bd_ring_fixed
+                _plan_inputs["block_drafter_tap_transient_bytes"] = (
+                    _plan_bd_tap_transient(
+                        _plan_model_config, drafter_path=_plan_bd_path
+                    )
+                )
+            else:
+                _plan_inputs["block_drafter_bytes"] = _plan_block_drafter_bytes(
+                    _plan_model_config,
+                    drafter_path=_plan_bd_path,
+                    loaded_weights_bytes=_plan_bd_loaded,
+                    active=True,
+                )
         if getattr(self.runtime, "backend_id", None) == "nemochonk":
             from mtplx.memory_plan import (
                 gdn_state_bytes_from_config as _plan_gdp_state_from_config,
@@ -6240,6 +6264,36 @@ class ServerState:
             if _ar_transients is not None:
                 _plan_inputs["runtime_transients_bytes"] = _ar_transients
         _fit_plan = _plan_memory(**_plan_inputs)
+        self.block_drafter_max_fit_tokens = None
+        if (
+            _plan_bd_active
+            and _plan_inputs.get("block_drafter_ring_bytes_per_token", 0) > 0
+            and str(getattr(args, "speculation", "auto") or "auto").strip().lower() == "auto"
+            and bool(getattr(self.runtime, "mtp_enabled", False))
+            and _fit_plan.available
+            and int(_fit_plan.context_window_fit) < int(self.model_context_window_max)
+        ):
+            _mtp_fit_inputs = dict(_plan_inputs)
+            _mtp_fit_inputs["block_drafter_bytes"] = 0
+            _mtp_fit_inputs["block_drafter_ring_bytes_per_token"] = 0
+            _mtp_fit_inputs["block_drafter_ring_fixed_bytes"] = 0
+            _mtp_fit_inputs["block_drafter_tap_transient_bytes"] = 0
+            _mtp_fit_plan = _plan_memory(**_mtp_fit_inputs)
+            if _mtp_fit_plan.available and int(_mtp_fit_plan.context_window_fit) > int(
+                _fit_plan.context_window_fit
+            ):
+                _bd_cap = int(_fit_plan.context_window_fit)
+                self.block_drafter_max_fit_tokens = _bd_cap
+                try:
+                    setattr(self.runtime, "_block_drafter_max_fit_tokens", _bd_cap)
+                except Exception:
+                    pass
+                _fit_plan = _mtp_fit_plan
+                _startup_line(
+                    "[5/6] Memory plan: optional block drafter fits up to "
+                    f"{_bd_cap} tokens; longer prompts up to "
+                    f"{_mtp_fit_plan.context_window_fit} tokens fall back to embedded MTP"
+                )
         _machine_fit = _machine_fit_for_default_window(_fit_plan)
         if _fit_plan.available and not _fit_plan.model_fits and not self.allow_swap:
             _startup_line(
@@ -11313,11 +11367,17 @@ def _tool_fed_retry_is_parsed_call(
         thinking_enabled=thinking_enabled,
         prefilled_open=prefilled_open,
     )
-    extraction = omlx_extract_tool_calls_with_thinking(
-        reasoning_text, content_text, state.runtime.tokenizer, tool_specs
+    extraction = _extract_tool_calls_with_thinking(
+        reasoning_text,
+        content_text,
+        state.runtime.tokenizer,
+        tool_specs,
+        state=state,
     )
     if not extraction.tool_calls:
         return False
+    if _is_mistral_tool_codec(state.runtime.tokenizer, state=state):
+        return extraction.status == "parsed"
     return _tool_fed_call_markup_is_complete(
         reasoning_text, content_text, call_count=len(extraction.tool_calls)
     )
@@ -13988,8 +14048,41 @@ def _iter_generated_tool_call_envelopes(
     return envelopes
 
 
-def _tool_like_marker_present(text: str, marker_pairs: list[tuple[str, str]]) -> bool:
-    if MISTRAL_TOOL_CALLS in text:
+def _is_mistral_tool_codec(
+    tokenizer: Any | None = None,
+    *,
+    state: ServerState | None = None,
+) -> bool:
+    """True only for Tekken v15 / Mistral 5 tool codecs (isolates Qwen/Gemma/Inkling)."""
+    if state is not None:
+        args = getattr(state, "args", None)
+        if str(getattr(args, "reasoning_parser", "") or "").strip().lower() == "mistral_think":
+            return True
+        rt = getattr(state, "runtime", None)
+        if str(getattr(rt, "backend_id", "") or "").strip().lower() == "nemochonk":
+            return True
+        if tokenizer is None and rt is not None:
+            tokenizer = getattr(rt, "tokenizer", None)
+    if tokenizer is None:
+        return False
+    cls = type(tokenizer)
+    if cls.__name__ == "TekkenV15Tokenizer" or cls.__module__.endswith("tekken_v15"):
+        return True
+    if str(getattr(tokenizer, "tool_call_start", "") or "") == MISTRAL_TOOL_CALLS:
+        return True
+    inner = getattr(tokenizer, "_tokenizer", None)
+    if inner is not None and inner is not tokenizer:
+        return _is_mistral_tool_codec(inner)
+    return False
+
+
+def _tool_like_marker_present(
+    text: str,
+    marker_pairs: list[tuple[str, str]],
+    *,
+    allow_mistral: bool = False,
+) -> bool:
+    if allow_mistral and MISTRAL_TOOL_CALLS in text:
         return True
     lowered = text.lower()
     if "<tool_call" in lowered or "</tool_call>" in lowered:
@@ -14109,6 +14202,116 @@ def _normalize_mistral_parsed_tool_calls(
     return calls
 
 
+def _extract_mistral_tool_calls_from_text(
+    text: str,
+    tools: list[dict[str, Any]] | None,
+) -> ToolCallExtraction:
+    """Single schema-validating Mistral ``[TOOL_CALLS]`` extractor for batch, stream, and retries."""
+    raw = str(text or "")
+    tool_list = list(tools or [])
+    if not tool_list or MISTRAL_TOOL_CALLS not in raw:
+        return ToolCallExtraction(
+            cleaned_text=raw,
+            tool_calls=None,
+            cleaned_thinking="",
+            parser_source="none",
+            status="no_tool",
+            raw_tool_markup_suppressed=False,
+        )
+    parsed = parse_mistral_tool_calls(raw)
+    if parsed.status == "malformed":
+        return ToolCallExtraction(
+            cleaned_text=parsed.content,
+            tool_calls=None,
+            cleaned_thinking="",
+            parser_source="mistral",
+            status="malformed_as_content",
+            malformed_reason=parsed.malformed_reason or "malformed Mistral tool_call block",
+            raw_tool_markup_suppressed=True,
+        )
+    if parsed.status == "parsed" and parsed.tool_calls:
+        try:
+            normalized = _normalize_mistral_parsed_tool_calls(
+                parsed.tool_calls,
+                tools=tool_list,
+            )
+        except HTTPException as exc:
+            return ToolCallExtraction(
+                cleaned_text=parsed.content,
+                tool_calls=None,
+                cleaned_thinking="",
+                parser_source="mistral",
+                status="malformed_as_content",
+                malformed_reason=_tool_protocol_reason(exc),
+                raw_tool_markup_suppressed=True,
+            )
+        return ToolCallExtraction(
+            cleaned_text=parsed.content,
+            tool_calls=normalized,
+            cleaned_thinking="",
+            parser_source="mistral",
+            status="parsed",
+            raw_tool_markup_suppressed=True,
+        )
+    return ToolCallExtraction(
+        cleaned_text=raw,
+        tool_calls=None,
+        cleaned_thinking="",
+        parser_source="none",
+        status="no_tool",
+        raw_tool_markup_suppressed=False,
+    )
+
+
+def _extract_tool_calls_with_thinking(
+    thinking_content: str,
+    regular_content: str,
+    tokenizer: Any | None,
+    tools: list[dict[str, Any]] | None = None,
+    *,
+    state: ServerState | None = None,
+) -> ToolCallExtraction:
+    """Route Tekken/Mistral outputs through schema-validating Mistral extraction; preserve others."""
+    if _is_mistral_tool_codec(tokenizer, state=state):
+        result = _extract_mistral_tool_calls_from_text(regular_content, tools)
+        calls = result.tool_calls
+        status = result.status
+        source = result.parser_source
+        malformed = result.malformed_reason
+        cleaned_text = result.cleaned_text
+        raw_suppressed = result.raw_tool_markup_suppressed
+        cleaned_thinking = str(thinking_content or "")
+        if not calls and thinking_content and MISTRAL_TOOL_CALLS in thinking_content:
+            thinking_result = _extract_mistral_tool_calls_from_text(thinking_content, tools)
+            if thinking_result.tool_calls and not regular_content.strip():
+                calls = thinking_result.tool_calls
+                source = thinking_result.parser_source
+                status = thinking_result.status
+                cleaned_thinking = thinking_result.cleaned_text
+                raw_suppressed = True
+            elif thinking_result.status == "malformed_as_content" and status == "no_tool":
+                status = thinking_result.status
+                malformed = thinking_result.malformed_reason
+                source = thinking_result.parser_source
+                cleaned_thinking = thinking_result.cleaned_text
+                raw_suppressed = True
+        return ToolCallExtraction(
+            cleaned_text=cleaned_text,
+            tool_calls=calls,
+            cleaned_thinking=cleaned_thinking,
+            parser_source=source,
+            status=status,
+            malformed_reason=malformed,
+            raw_tool_markup_suppressed=raw_suppressed,
+        )
+    return omlx_extract_tool_calls_with_thinking(
+        thinking_content,
+        regular_content,
+        tokenizer,
+        tools,
+    )
+
+
 def _parse_generated_tool_calls(
     text: str,
     *,
@@ -14117,20 +14320,18 @@ def _parse_generated_tool_calls(
 ) -> list[dict[str, Any]] | None:
     if not tools:
         return None
-    if MISTRAL_TOOL_CALLS in text:
-        parsed_mistral = parse_mistral_tool_calls(text)
-        if parsed_mistral.status == "malformed":
+    allow_mistral = _is_mistral_tool_codec(tokenizer)
+    if allow_mistral and MISTRAL_TOOL_CALLS in text:
+        extraction = _extract_mistral_tool_calls_from_text(text, tools)
+        if extraction.status == "malformed_as_content":
             raise _tool_protocol_error(
-                parsed_mistral.malformed_reason or "malformed Mistral tool_call block"
+                extraction.malformed_reason or "malformed Mistral tool_call block"
             )
-        if parsed_mistral.status == "parsed" and parsed_mistral.tool_calls:
-            return _normalize_mistral_parsed_tool_calls(
-                parsed_mistral.tool_calls,
-                tools=tools,
-            )
+        if extraction.status == "parsed" and extraction.tool_calls:
+            return extraction.tool_calls
         return None
     marker_pairs = _tool_marker_pairs_from_tokenizer(tokenizer)
-    if not _tool_like_marker_present(text, marker_pairs):
+    if not _tool_like_marker_present(text, marker_pairs, allow_mistral=allow_mistral):
         return None
     envelopes = _iter_generated_tool_call_envelopes(
         text,
@@ -14151,7 +14352,7 @@ def _parse_generated_tool_calls(
         cursor = end
     residue_parts.append(text[cursor:])
     residue = "".join(residue_parts)
-    if _tool_like_marker_present(residue, marker_pairs):
+    if _tool_like_marker_present(residue, marker_pairs, allow_mistral=allow_mistral):
         raise _tool_protocol_error("nested or unmatched <tool_call> block")
     calls: list[dict[str, Any]] = []
     for index, (_start, _end, block, parsed) in enumerate(envelopes):
@@ -15156,10 +15357,16 @@ class _ToolAwareContentStreamTranslator:
         repair_unclosed_complete: bool = True,
         suppress_tool_call_preamble: bool = False,
         allow_inter_call_prose: bool = False,
+        mistral_tool_codec: bool | None = None,
     ) -> None:
         self._tools = tools
         self._argument_chunk_chars = max(1, int(argument_chunk_chars))
         self._tokenizer = tokenizer
+        self._mistral_tool_codec = (
+            _is_mistral_tool_codec(tokenizer)
+            if mistral_tool_codec is None
+            else bool(mistral_tool_codec)
+        )
         self._repair_unclosed_complete = bool(repair_unclosed_complete)
         self._suppress_tool_call_preamble = bool(suppress_tool_call_preamble)
         self._allow_inter_call_prose = bool(allow_inter_call_prose)
@@ -15378,9 +15585,10 @@ class _ToolAwareContentStreamTranslator:
         idx = lowered.find(self._START_MARKER)
         if idx >= 0:
             candidates.append(idx)
-        mistral_idx = text.find(MISTRAL_TOOL_CALLS)
-        if mistral_idx >= 0:
-            candidates.append(mistral_idx)
+        if self._mistral_tool_codec:
+            mistral_idx = text.find(MISTRAL_TOOL_CALLS)
+            if mistral_idx >= 0:
+                candidates.append(mistral_idx)
         ns_match = _NAMESPACED_TOOL_CALL_START_RE.search(text)
         if ns_match:
             candidates.append(ns_match.start())
@@ -15435,7 +15643,7 @@ class _ToolAwareContentStreamTranslator:
         lowered = text.lower()
         if self._START_MARKER.startswith(lowered):
             return True
-        if MISTRAL_TOOL_CALLS.startswith(text):
+        if self._mistral_tool_codec and MISTRAL_TOOL_CALLS.startswith(text):
             return True
         if any(prefix.lower().startswith(lowered) for prefix in _BRACKET_TOOL_PREFIXES):
             return True
@@ -15477,7 +15685,8 @@ class _ToolAwareContentStreamTranslator:
         marker spanning multiple stream chunks, so the marker can complete
         on a later chunk instead of being emitted as content prematurely."""
         keep = self._partial_prefix_len(text, self._START_MARKER)
-        keep = max(keep, self._partial_prefix_len(text, MISTRAL_TOOL_CALLS))
+        if self._mistral_tool_codec:
+            keep = max(keep, self._partial_prefix_len(text, MISTRAL_TOOL_CALLS))
         for start_marker, _end_marker in self._marker_pairs:
             keep = max(keep, self._partial_prefix_len(text, start_marker))
         for prefix in _BRACKET_TOOL_PREFIXES:
@@ -15550,7 +15759,7 @@ class _ToolAwareContentStreamTranslator:
         self._non_xml_close_scan_from = 0
         stripped = pending.lstrip()
         lowered = stripped.lower()
-        if stripped.startswith(MISTRAL_TOOL_CALLS):
+        if self._mistral_tool_codec and stripped.startswith(MISTRAL_TOOL_CALLS):
             return _MistralToolCallStreamParser(
                 tools=self._tools,
                 tokenizer=self._tokenizer,
@@ -28610,8 +28819,10 @@ def _admission_geometry(state: Any, prefill_width: int | None = None) -> _Admiss
     # The QSA streams and the MTP head's KV (Flash-Next), or the MTP head's
     # committed history (the 27B, the 4B: 4,096 B a token), which the plan's
     # aux term leaves out.
-    aux = int(getattr(plan, "aux_bytes_per_token", 0) or 0) + int(
-        getattr(plan, "mtp_history_bytes_per_token", 0) or 0
+    aux = (
+        int(getattr(plan, "aux_bytes_per_token", 0) or 0)
+        + int(getattr(plan, "mtp_history_bytes_per_token", 0) or 0)
+        + int(getattr(plan, "block_drafter_ring_bytes_per_token", 0) or 0)
     )
     # A backend that builds its own caches says what they keep once decode
     # runs (Gemma 4: the full-attention layers per token, the sliding
@@ -28620,12 +28831,13 @@ def _admission_geometry(state: Any, prefill_width: int | None = None) -> _Admiss
     resident_fn = getattr(runtime, "resident_kv_bytes_per_token", None)
     window_fn = getattr(runtime, "window_cache_bytes", None)
     resident = int(resident_fn()) + aux if callable(resident_fn) else None
-    fixed = 0
+    bd_ring_fixed = int(getattr(plan, "block_drafter_ring_fixed_bytes", 0) or 0)
+    fixed = bd_ring_fixed
     if callable(window_fn):
-        fixed = int(window_fn() if prefill_width is None else window_fn(prefill_width))
+        fixed += int(window_fn() if prefill_width is None else window_fn(prefill_width))
     prefill_fn = getattr(runtime, "prefill_kv_bytes_per_token", None)
     prefill_row = prefill_fn() if callable(prefill_fn) else None
-    prefill_fixed = 0
+    prefill_fixed = bd_ring_fixed
     prefill_windows = None
     if prefill_row is not None:
         kv_live = int(prefill_row)
@@ -34491,10 +34703,18 @@ def _compute_stage_native_metrics(
                 else:
                     verify_native += n_cnt
                     verify_total += s_total
-        # Trunk chunks are recorded outside replay sites. Do not lose their
-        # declines here or recount the decode sites already summed above.
-        process_declines = native_health.get("decline_counters") or {}
-        _add_decline("qwen4_prefill_incomplete", process_declines.get("qwen4_prefill_incomplete"))
+        # Trunk chunks and family declines are recorded outside replay sites.
+        # Do not lose them here or recount the decode sites already summed above.
+        process_prefill_declines = native_health.get("prefill_decline_counters")
+        if isinstance(process_prefill_declines, Mapping):
+            for _pf_reason, _pf_cnt in process_prefill_declines.items():
+                _add_decline(_pf_reason, _pf_cnt)
+        else:
+            process_declines = native_health.get("decline_counters") or {}
+            _add_decline("qwen4_prefill_incomplete", process_declines.get("qwen4_prefill_incomplete"))
+            for _pf_reason, _pf_cnt in process_declines.items():
+                if str(_pf_reason).startswith("nemochonk_"):
+                    _add_decline(_pf_reason, _pf_cnt)
         if prefill_total == 0:
             raw_nh_pf_total = native_health.get("prefill_total_steps")
             raw_nh_pf_native = native_health.get("prefill_native_steps")
@@ -53496,6 +53716,7 @@ def _generated_text_attempts_tool_call(
     start_inside_thinking: bool,
     tool_names: Iterable[str] | None,
     allow_midline_tool_call_exit: bool = False,
+    allow_mistral: bool = False,
 ) -> bool:
     """True when generated text holds tool markup where a call can begin.
 
@@ -53505,7 +53726,7 @@ def _generated_text_attempts_tool_call(
     attempt at a call, well formed or not, and belongs to the tool-parse
     fallbacks.
     """
-    if MISTRAL_TOOL_CALLS in text:
+    if allow_mistral and MISTRAL_TOOL_CALLS in text:
         return True
     probe = _ThinkingContentStreamSplitter(
         thinking_enabled=thinking_enabled,
@@ -53526,7 +53747,11 @@ def _generated_text_attempts_tool_call(
 
 
 def _unclosed_reasoning_recovery_allowed(
-    *, finish_reason: str, tools_active: bool, generated_text: str
+    *,
+    finish_reason: str,
+    tools_active: bool,
+    generated_text: str,
+    allow_mistral: bool = False,
 ) -> bool:
     """Gate for surfacing an unclosed reasoning block as visible content.
 
@@ -53540,7 +53765,7 @@ def _unclosed_reasoning_recovery_allowed(
         return False
     if not tools_active:
         return True
-    if MISTRAL_TOOL_CALLS in generated_text:
+    if allow_mistral and MISTRAL_TOOL_CALLS in generated_text:
         return False
     lowered = generated_text.lower()
     return not any(
@@ -59912,6 +60137,7 @@ def create_app(state: ServerState) -> FastAPI:
                     allow_midline_tool_call_exit=bool(
                         parser_name == "qwen4" or _is_qwen4_state(state)
                     ),
+                    allow_mistral=_is_mistral_tool_codec(state=state),
                 ):
                     return generated
                 raw_reasoning_text, raw_content_text = _tool_extraction_text_parts(
@@ -59920,11 +60146,12 @@ def create_app(state: ServerState) -> FastAPI:
                     thinking_enabled=thinking_enabled,
                     prefilled_open=_prompt_opens_thinking(state, attempt_prompt_ids),
                 )
-                extraction = omlx_extract_tool_calls_with_thinking(
+                extraction = _extract_tool_calls_with_thinking(
                     raw_reasoning_text,
                     raw_content_text,
                     state.runtime.tokenizer,
                     tool_specs,
+                    state=state,
                 )
                 if extraction.tool_calls:
                     return generated
@@ -60048,11 +60275,12 @@ def create_app(state: ServerState) -> FastAPI:
                     thinking_enabled=thinking_enabled,
                     prefilled_open=_prompt_opens_thinking(state, repair_prompt_ids),
                 )
-                retry_extraction = omlx_extract_tool_calls_with_thinking(
+                retry_extraction = _extract_tool_calls_with_thinking(
                     retry_reasoning,
                     retry_content,
                     state.runtime.tokenizer,
                     tool_specs,
+                    state=state,
                 )
                 retry_has_tools = bool(retry_extraction.tool_calls)
                 retry_visible_text = _clean_generated_assistant_text(
@@ -60750,6 +60978,9 @@ def create_app(state: ServerState) -> FastAPI:
                         ),
                         suppress_tool_call_preamble=suppress_stream_tool_preamble,
                         allow_inter_call_prose=parallel_tool_calls_explicit,
+                        mistral_tool_codec=_is_mistral_tool_codec(
+                            state.runtime.tokenizer, state=state
+                        ),
                     )
                     # Forced final-answer turns stream sanitized visible text
                     # through the buffered marker path; the tool-call
@@ -62865,6 +63096,7 @@ def create_app(state: ServerState) -> FastAPI:
                                         generated_text=str(
                                             generated.get("text") or ""
                                         ),
+                                        allow_mistral=_is_mistral_tool_codec(state=state),
                                     )
                                 )
                                 for field, text in _finish_stream_splitter(
@@ -62917,11 +63149,12 @@ def create_app(state: ServerState) -> FastAPI:
                                 )
                             )
                             extraction = (
-                                omlx_extract_tool_calls_with_thinking(
+                                _extract_tool_calls_with_thinking(
                                     raw_reasoning_text,
                                     raw_content_text,
                                     state.runtime.tokenizer,
                                     tool_specs,
+                                    state=state,
                                 )
                                 # Forced final-answer turns already streamed
                                 # sanitized visible text through the buffered
@@ -64117,11 +64350,12 @@ def create_app(state: ServerState) -> FastAPI:
                     generated.get(_ATTEMPT_PROMPT_IDS_KEY) or prompt_ids,
                 ),
             )
-            extraction = omlx_extract_tool_calls_with_thinking(
+            extraction = _extract_tool_calls_with_thinking(
                 raw_reasoning_text,
                 raw_content_text,
                 state.runtime.tokenizer,
                 tool_specs,
+                state=state,
             )
             tool_calls = extraction.tool_calls
             if (
@@ -64254,6 +64488,7 @@ def create_app(state: ServerState) -> FastAPI:
                             finish_reason=str(generated.get("finish_reason") or ""),
                             tools_active=tools_active,
                             generated_text=str(generated.get("text") or ""),
+                            allow_mistral=_is_mistral_tool_codec(state=state),
                         )
                     ),
                     suppress_stats_footer=request.suppress_stats_footer,

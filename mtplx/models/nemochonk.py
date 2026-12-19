@@ -1120,6 +1120,9 @@ class NemoChonkGDPCache:
       restores exact pre-rejection state in O(1) slice time without recompute.
     """
 
+    requires_restore_meta = True
+    _META_VERSION = "nemochonk_gdp_v1"
+
     def __init__(
         self,
         *,
@@ -1172,6 +1175,50 @@ class NemoChonkGDPCache:
     @property
     def state(self) -> list[mx.array]:
         return self.state_leaves
+
+    @state.setter
+    def state(self, value: Sequence[mx.array | None] | None) -> None:
+        self.replace_state(value)
+
+    def replace_state(
+        self,
+        states: Sequence[mx.array | None] | None,
+        meta_state: Any = None,
+    ) -> None:
+        """Rebind recurrent leaves, clear speculative scratch, and restore metadata."""
+        self.commit_rollback_window()
+        if states is None or len(states) == 0:
+            self.ssm_state = None
+            self.conv_state = None
+            self.offset = 0
+        elif len(states) == 2:
+            self.ssm_state = states[0]
+            self.conv_state = states[1]
+            if self.ssm_state is None and self.conv_state is None:
+                self.offset = 0
+        else:
+            raise ValueError(
+                f"NemoChonkGDPCache.replace_state expects 0 or 2 leaves, got {len(states)}"
+            )
+        if meta_state is not None:
+            self.meta_state = meta_state
+
+    @property
+    def meta_state(self) -> tuple[str, ...]:
+        return (self._META_VERSION, str(int(self.offset)))
+
+    @meta_state.setter
+    def meta_state(self, value: Any) -> None:
+        if not value:
+            return
+        if (
+            isinstance(value, (tuple, list))
+            and len(value) >= 2
+            and str(value[0]) == self._META_VERSION
+        ):
+            self.offset = max(0, int(value[1]))
+            return
+        raise ValueError(f"unsupported NemoChonkGDPCache meta_state: {value!r}")
 
     def commit_rollback_window(self) -> None:
         """Drop transient verify snapshots once tokens are accepted/rolled back."""
@@ -1336,6 +1383,9 @@ class NemoChonkDSACache:
     and rewinds trailing rejected tokens in O(1).
     """
 
+    requires_restore_meta = True
+    _META_VERSION = "nemochonk_dsa_v1"
+
     def __init__(
         self,
         *,
@@ -1488,7 +1538,114 @@ class NemoChonkDSACache:
 
     @property
     def state(self) -> list[mx.array]:
-        return self.state_leaves
+        if self._offset_arr is not None:
+            return self.state_leaves
+        leaves: list[mx.array] = []
+        if self.kv_cache is not None:
+            kv = self.kv_cache
+            if self._offset < int(kv.shape[1]):
+                kv = kv[:, : self._offset, :]
+            leaves.append(kv)
+        if self.idx_k_cache is not None:
+            ik = self.idx_k_cache
+            if self.idx_offset < int(ik.shape[1]):
+                ik = ik[:, : self.idx_offset, :]
+            leaves.append(ik)
+        return leaves
+
+    @state.setter
+    def state(self, value: Sequence[mx.array | None] | None) -> None:
+        self.replace_state(value)
+
+    def replace_state(
+        self,
+        states: Sequence[mx.array | None] | None,
+        meta_state: Any = None,
+    ) -> None:
+        """Rebind KV/indexer leaves, clear tensor-offset scratch, and restore offsets."""
+        self._offset_arr = None
+        self._tensor_offset_mode = False
+        self._has_idx_leaf = False
+        if states is None or len(states) == 0:
+            self.kv_cache = None
+            self.idx_k_cache = None
+            self._offset = 0
+            self.idx_offset = 0
+        elif len(states) == 1:
+            self.kv_cache = states[0]
+            self.idx_k_cache = None
+            self._offset = int(self.kv_cache.shape[1]) if self.kv_cache is not None else 0
+            self.idx_offset = 0
+        elif len(states) == 2:
+            if isinstance(states[1], mx.array) and states[1].ndim == 0:
+                self.kv_cache = states[0]
+                self.idx_k_cache = None
+                self._offset = max(0, int(states[1].item()))
+                self.idx_offset = 0
+            else:
+                self.kv_cache = states[0]
+                self.idx_k_cache = states[1]
+                self._offset = int(self.kv_cache.shape[1]) if self.kv_cache is not None else 0
+                self.idx_offset = (
+                    int(self.idx_k_cache.shape[1]) if self.idx_k_cache is not None else 0
+                )
+        elif len(states) == 3:
+            self.kv_cache = states[0]
+            self.idx_k_cache = states[1]
+            off = (
+                max(0, int(states[2].item()))
+                if isinstance(states[2], mx.array)
+                else (int(self.kv_cache.shape[1]) if self.kv_cache is not None else 0)
+            )
+            self._offset = off
+            self.idx_offset = off if self.idx_k_cache is not None else 0
+        else:
+            raise ValueError(
+                f"NemoChonkDSACache.replace_state expects 0..3 leaves, got {len(states)}"
+            )
+        if meta_state is not None:
+            self.meta_state = meta_state
+
+    @property
+    def meta_state(self) -> tuple[str, ...]:
+        off = (
+            int(self._offset_arr.item())
+            if self._offset_arr is not None
+            else int(self._offset)
+        )
+        idx_off = (
+            off
+            if (self._offset_arr is not None and self.idx_k_cache is not None)
+            else int(self.idx_offset)
+        )
+        return (self._META_VERSION, str(off), str(idx_off))
+
+    @meta_state.setter
+    def meta_state(self, value: Any) -> None:
+        if not value:
+            return
+        if (
+            isinstance(value, (tuple, list))
+            and len(value) >= 3
+            and str(value[0]) == self._META_VERSION
+        ):
+            off = max(0, int(value[1]))
+            idx_off = max(0, int(value[2]))
+            if self.kv_cache is not None:
+                off = min(off, int(self.kv_cache.shape[1]))
+            if self.idx_k_cache is not None:
+                idx_off = min(idx_off, int(self.idx_k_cache.shape[1]))
+            else:
+                idx_off = 0
+            self._offset = off
+            self.idx_offset = idx_off
+            if self._offset_arr is not None:
+                self._offset_arr = mx.array(off, dtype=mx.int32)
+            return
+        raise ValueError(f"unsupported NemoChonkDSACache meta_state: {value!r}")
+
+    def size(self) -> int:
+        return int(self._offset)
 
     def append_kv_rows(self, new_rows: mx.array) -> tuple[mx.array, int]:
         """Write pre-encoded ``[B, T, kv_row_width]`` rows at ``[offset : offset + T]``."""

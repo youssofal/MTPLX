@@ -688,6 +688,13 @@ def cache_has_python_offsets(cache: Any) -> bool:
     for entry in cache or []:
         if entry is None:
             continue
+        cls_name = type(entry).__name__
+        if cls_name == "NemoChonkGDPCache":
+            continue
+        if cls_name == "NemoChonkDSACache":
+            if getattr(entry, "tensor_offset_active", False):
+                continue
+            return True
         offset = getattr(entry, "offset", None)
         if isinstance(offset, int):
             return True
@@ -1901,6 +1908,32 @@ def promote_kv_cache_offsets(
             continue
         if isinstance(entry, TensorOffsetQSACache):
             continue
+        if type(entry).__name__ == "NemoChonkGDPCache":
+            continue
+        if type(entry).__name__ == "NemoChonkDSACache":
+            if entry.kv_cache is None:
+                continue
+            if entry.tensor_offset_active:
+                cur_off = int(entry._offset_arr.item())
+                needed = cur_off + int(reserve_tokens)
+                if needed > entry.capacity:
+                    entry._offset = cur_off
+                    if entry.idx_k_cache is not None:
+                        entry.idx_offset = cur_off
+                    target_cap = max(needed, entry.capacity * 2, entry.step)
+                    entry.ensure_capacity(target_cap)
+                    entry._offset_arr = mx.array(cur_off, dtype=mx.int32)
+            else:
+                cur_off = int(entry.offset)
+                grant = (
+                    int(initial_reserve_tokens)
+                    if initial_reserve_tokens is not None
+                    else int(reserve_tokens)
+                )
+                needed = max(cur_off + grant, entry.capacity, entry.step)
+                entry.promote_tensor_offset(needed)
+                promoted += 1
+            continue
         if isinstance(entry, TensorOffsetKVCache):
             offset = entry.size()
             end = offset + reserve_tokens
@@ -2094,6 +2127,8 @@ def cache_array_tree(cache: Any) -> list[Any]:
 VERIFY_SPEC_KIND_FULL_ATTN = "fa"
 VERIFY_SPEC_KIND_GDN = "gdn"
 VERIFY_SPEC_KIND_QSA = "qsa"
+VERIFY_SPEC_KIND_NEMOCHONK_GDP = "nemochonk_gdp"
+VERIFY_SPEC_KIND_NEMOCHONK_DSA = "nemochonk_dsa"
 
 # Fixed-M4 replay install receipts printed so far in this process (the first
 # few installs announce their auxiliary route; the request report carries it
@@ -2306,10 +2341,15 @@ def compiled_verify_mode(runtime: Any = None) -> str:
                   does compiled-committed state evolution diverge?).
     """
     configured = os.environ.get("MTPLX_COMPILED_VERIFY")
-    if configured is None and getattr(runtime, "dense_verify_default", False):
-        from .engine import runtime as engine_runtime
+    if configured is None:
+        if getattr(runtime, "compiled_verify_default", False) or (
+            getattr(runtime, "backend_id", None) == "nemochonk"
+        ):
+            return "on"
+        if getattr(runtime, "dense_verify_default", False):
+            from .engine import runtime as engine_runtime
 
-        return "on" if engine_runtime.enabled() else "off"
+            return "on" if engine_runtime.enabled() else "off"
     raw = (configured or "").strip().lower()
     if raw in {"", "0", "false", "no", "off"}:
         return "off"
@@ -2369,6 +2409,18 @@ def build_verify_state_spec(cache: Any) -> tuple[list[tuple[int, str, int]] | No
             if getattr(entry, "kv_i8", None) is not None:
                 return None, "unsupported_container:TensorOffsetQSACache[kv_i8]"
             spec.append((idx, VERIFY_SPEC_KIND_QSA, 5))
+            continue
+        cls_name = type(entry).__name__
+        if cls_name == "NemoChonkGDPCache":
+            spec.append((idx, VERIFY_SPEC_KIND_NEMOCHONK_GDP, 2))
+            continue
+        if cls_name == "NemoChonkDSACache":
+            has_idx = (
+                entry.idx_k_cache is not None
+                if getattr(entry, "kv_cache", None) is not None
+                else bool(getattr(entry, "index_head_dim", 0) > 0)
+            )
+            spec.append((idx, VERIFY_SPEC_KIND_NEMOCHONK_DSA, 3 if has_idx else 2))
             continue
         if isinstance(entry, TensorOffsetKVCache) or (
             TensorOffsetVllmMetalPagedKVCache is not None
@@ -3140,6 +3192,10 @@ def _compiled_verify_pack_refusal(runtime: Any) -> str | None:
     from .engine import sites_qwen35
 
     model = getattr(runtime, "model", None)
+    if getattr(runtime, "compiled_verify_default", False) or (
+        getattr(runtime, "backend_id", None) == "nemochonk"
+    ):
+        return None
     if getattr(runtime, "dense_verify_default", False):
         reason = sites_qwen35.dense_pack_refusal(model)
         if reason is None or _prism_ternary_fp16_loaded(runtime):
@@ -5126,6 +5182,22 @@ class CompiledVerifyBank:
                 self._native_site = sites_qwen35.verify_site(self.runtime)
             elif getattr(self.runtime, "dense_verify_default", False):
                 self._native_site = sites_qwen35.verify_site(self.runtime, dense=True)
+            elif (
+                getattr(self.runtime, "backend_id", None) == "nemochonk"
+                and mx.default_device() == mx.gpu
+                and mx.metal.is_available()
+            ):
+                from .engine import sites as _engine_sites
+
+                self._native_site = _engine_sites.site_for(
+                    self.runtime,
+                    "_mtplx_native_nemochonk_verify_site",
+                    "nemochonk.verify",
+                    weights=_engine_sites.model_arrays,
+                    pin_operands=True,
+                    names=_engine_sites.named_model_arrays,
+                    settle_copies=True,
+                )
             if self._native_site is not None:
                 self._native_base = self._native_site.snapshot()
         return self._native_site
@@ -6972,8 +7044,11 @@ class CompiledVerifyBank:
                 compiled_hidden=hidden,
                 compiled_captures=captures,
                 compiled_state_out=state_out,
+                compiled_captures_flat=captures_flat,
+                length=int(length),
             )
         self._mirror_commit(cache, state_out)
+        self._commit_nemochonk_step(cache, captures_flat, int(length))
         if self._commit_compiled_captures is not None:
             self._commit_compiled_captures(cache, captures)
         if donate:
@@ -7488,6 +7563,12 @@ class CompiledVerifyBank:
             ):
                 cache[idx] = entry.demote()
                 count += 1
+            elif type(entry).__name__ == "NemoChonkDSACache":
+                if getattr(entry, "tensor_offset_active", False):
+                    entry.demote_tensor_offset()
+                    count += 1
+            elif type(entry).__name__ == "NemoChonkGDPCache":
+                entry.commit_rollback_window()
         if count:
             self.stats["demotions"] += count
         if self._native_site is not None:
@@ -8003,6 +8084,33 @@ class CompiledVerifyBank:
                         num_blocks=entry.num_blocks,
                         rope_delta=entry.rope_delta,
                     )
+            elif kind == VERIFY_SPEC_KIND_NEMOCHONK_GDP:
+                twin = type(entry)(
+                    num_v_heads=entry.num_v_heads,
+                    v_head_dim=entry.v_head_dim,
+                    qk_head_dim=entry.qk_head_dim,
+                    conv_dim=entry.conv_dim,
+                    conv_kernel_size=entry.conv_kernel_size,
+                )
+                twin.ssm_state = entry.ssm_state
+                twin.conv_state = entry.conv_state
+                twin.offset = int(entry.offset)
+            elif kind == VERIFY_SPEC_KIND_NEMOCHONK_DSA:
+                twin = type(entry)(
+                    head_dim=entry.head_dim,
+                    index_head_dim=entry.index_head_dim,
+                    fp8_kv_cache=entry.fp8_kv_cache,
+                    fp8_indexer=entry.fp8_indexer,
+                    kv_group_size=entry.kv_group_size,
+                    step=entry.step,
+                )
+                twin.kv_cache = entry.kv_cache
+                twin.idx_k_cache = entry.idx_k_cache
+                twin._offset_arr = entry._offset_arr
+                twin._has_idx_leaf = entry.idx_k_cache is not None
+                twin._tensor_offset_mode = True
+                twin._offset = int(entry.offset)
+                twin.idx_offset = int(entry.idx_offset)
             else:
                 twin = type(entry)(len(entry.cache))
                 for slot, leaf in enumerate(entry.cache):
@@ -8236,6 +8344,11 @@ class CompiledVerifyBank:
                     # same way: the traced delta input, or None on the text
                     # trace.
                     entry.rope_delta = rope_delta
+                elif kind == VERIFY_SPEC_KIND_NEMOCHONK_GDP:
+                    entry.set_state_leaves(state_in[pos : pos + n_leaves])
+                    entry.commit_rollback_window()
+                elif kind == VERIFY_SPEC_KIND_NEMOCHONK_DSA:
+                    entry.set_state_leaves(state_in[pos : pos + n_leaves])
                 else:
                     for slot in range(n_leaves):
                         entry.cache[slot] = state_in[pos + slot]
@@ -8278,6 +8391,15 @@ class CompiledVerifyBank:
             # (3) Read every leaf back out and return it explicitly.
             captures_flat: list[Any] = []
             for idx, kind, _n in spec:
+                if kind == VERIFY_SPEC_KIND_NEMOCHONK_GDP:
+                    entry = shadow[idx]
+                    if entry.ssm_snapshots is None or entry.conv_history is None:
+                        raise RuntimeError(
+                            f"compiled verify missing Nano GDP rollback snapshots at layer {idx}"
+                        )
+                    captures_flat.append(entry.ssm_snapshots)
+                    captures_flat.append(entry.conv_history)
+                    continue
                 if kind != VERIFY_SPEC_KIND_GDN:
                     continue
                 layer_capture = captures[idx]
@@ -8294,7 +8416,11 @@ class CompiledVerifyBank:
             state_out: list[Any] = []
             for idx, kind, _n in spec:
                 entry = shadow[idx]
-                if kind == VERIFY_SPEC_KIND_QSA:
+                if kind in (
+                    VERIFY_SPEC_KIND_QSA,
+                    VERIFY_SPEC_KIND_NEMOCHONK_GDP,
+                    VERIFY_SPEC_KIND_NEMOCHONK_DSA,
+                ):
                     state_out.extend(entry.state_leaves)
                 elif kind == VERIFY_SPEC_KIND_FULL_ATTN:
                     state_out.extend(entry.cache[slot] for slot in range(_n))
@@ -8319,7 +8445,12 @@ class CompiledVerifyBank:
     def _capture_leaf_count(self) -> int:
         layout = self._capture_layout()
         gdn_layers = sum(kind == VERIFY_SPEC_KIND_GDN for _, kind, _ in self._spec or ())
-        return len(layout) * gdn_layers + sum(len(names) for _, names in self._extra_capture_layout)
+        gdp_layers = sum(kind == VERIFY_SPEC_KIND_NEMOCHONK_GDP for _, kind, _ in self._spec or ())
+        return (
+            len(layout) * gdn_layers
+            + 2 * gdp_layers
+            + sum(len(names) for _, names in self._extra_capture_layout)
+        )
 
     def _unpack_outputs(self, outputs, read_plan: tuple | None = None):
         """``(logits, hidden, captures, state)`` of a generic step's outputs.
@@ -8358,6 +8489,11 @@ class CompiledVerifyBank:
         captures: dict[int, dict[str, Any]] = {}
         pos = 0
         for idx, kind, _n in self._spec or []:
+            if kind == VERIFY_SPEC_KIND_NEMOCHONK_GDP:
+                # GDP rollback tensors bind directly onto cache entries in
+                # _commit_nemochonk_step so commit_captured_prefix uses entry.trim().
+                pos += 2
+                continue
             if kind != VERIFY_SPEC_KIND_GDN:
                 continue
             layer_capture = {
@@ -8394,12 +8530,47 @@ class CompiledVerifyBank:
 
     # -- state movement -----------------------------------------------------------
 
+    def _commit_nemochonk_step(
+        self, cache: Any, captures_flat: list[Any], length: int
+    ) -> None:
+        """Bind GDP rollback captures and advance logical offsets on live Nano caches."""
+        if not self._spec:
+            return
+        has_nc = any(
+            kind in (VERIFY_SPEC_KIND_NEMOCHONK_GDP, VERIFY_SPEC_KIND_NEMOCHONK_DSA)
+            for _idx, kind, _n in self._spec
+        )
+        if not has_nc:
+            return
+        layout_len = len(self._capture_layout())
+        cpos = 0
+        for idx, kind, _n in self._spec:
+            entry = cache[idx]
+            if kind == VERIFY_SPEC_KIND_NEMOCHONK_GDP:
+                entry.ssm_snapshots = captures_flat[cpos]
+                entry.conv_history = captures_flat[cpos + 1]
+                entry.last_step_tokens = int(length)
+                entry.offset = int(entry.offset) + int(length)
+                cpos += 2
+            elif kind == VERIFY_SPEC_KIND_NEMOCHONK_DSA:
+                entry._offset = int(entry._offset) + int(length)
+                if entry.idx_k_cache is not None:
+                    entry.idx_offset = int(entry.idx_offset) + int(length)
+            elif kind == VERIFY_SPEC_KIND_GDN:
+                cpos += layout_len
+
     def _read_state_leaves(self, cache: Any) -> list[Any] | None:
         leaves: list[Any] = []
         for idx, kind, _n in self._spec or []:
             entry = cache[idx]
-            if kind == VERIFY_SPEC_KIND_QSA:
+            if kind in (
+                VERIFY_SPEC_KIND_QSA,
+                VERIFY_SPEC_KIND_NEMOCHONK_GDP,
+                VERIFY_SPEC_KIND_NEMOCHONK_DSA,
+            ):
                 layer_leaves = tuple(entry.state_leaves)
+                if len(layer_leaves) != _n:
+                    return None
             elif kind == VERIFY_SPEC_KIND_FULL_ATTN:
                 layer_leaves = tuple(entry.cache[slot] for slot in range(_n))
             else:
@@ -8421,6 +8592,8 @@ class CompiledVerifyBank:
                 entry.pooled = state_out[pos + 4]
                 for slot in range(len(entry.kv.rollback_state)):
                     entry.kv.rollback_state[slot] = None
+            elif kind in (VERIFY_SPEC_KIND_NEMOCHONK_GDP, VERIFY_SPEC_KIND_NEMOCHONK_DSA):
+                entry.set_state_leaves(state_out[pos : pos + n_leaves])
             elif kind == VERIFY_SPEC_KIND_FULL_ATTN:
                 for slot in range(n_leaves):
                     entry.cache[slot] = state_out[pos + slot]
@@ -8446,6 +8619,9 @@ class CompiledVerifyBank:
         """
         for entry in self._shadow or []:
             if entry is None:
+                continue
+            if hasattr(entry, "clear_shadow_leaves"):
+                entry.clear_shadow_leaves()
                 continue
             if isinstance(entry, TensorOffsetQSACache):
                 for slot in range(len(entry.kv.cache)):
@@ -8564,7 +8740,11 @@ class CompiledVerifyBank:
         eager_state = []
         for idx, kind, _n in self._spec or []:
             entry = cache[idx]
-            if kind == VERIFY_SPEC_KIND_QSA:
+            if kind in (
+                VERIFY_SPEC_KIND_QSA,
+                VERIFY_SPEC_KIND_NEMOCHONK_GDP,
+                VERIFY_SPEC_KIND_NEMOCHONK_DSA,
+            ):
                 eager_state.extend(entry.state_leaves)
             elif kind == VERIFY_SPEC_KIND_FULL_ATTN:
                 eager_state.extend(entry.cache[slot] for slot in range(_n))
@@ -8592,6 +8772,8 @@ class CompiledVerifyBank:
         compiled_hidden,
         compiled_captures,
         compiled_state_out,
+        compiled_captures_flat: list[Any] | None = None,
+        length: int = 0,
     ):
         """Inverted parity: COMPILED is authoritative; an eager CLONE tracks it.
 
@@ -8612,6 +8794,8 @@ class CompiledVerifyBank:
         width = str(_decode_length(input_ids))
         if not self._parity2_reference_ready(record, width):
             self._mirror_commit(cache, compiled_state_out)
+            if compiled_captures_flat is not None:
+                self._commit_nemochonk_step(cache, compiled_captures_flat, length or _decode_length(input_ids))
             return compiled_logits, compiled_hidden, compiled_captures
         # Seed the clone BEFORE mirror-commit: the real entries still hold the
         # pre-step leaves here (the compiled step ran purely on the shadow).
@@ -8626,10 +8810,16 @@ class CompiledVerifyBank:
             )
         # Compiled is authoritative: the live stream advances on compiled state.
         self._mirror_commit(cache, compiled_state_out)
+        if compiled_captures_flat is not None:
+            self._commit_nemochonk_step(cache, compiled_captures_flat, length or _decode_length(input_ids))
         clone_state: list[Any] = []
         for idx, kind, _n in self._spec or []:
             entry = clone[idx]
-            if kind == VERIFY_SPEC_KIND_QSA:
+            if kind in (
+                VERIFY_SPEC_KIND_QSA,
+                VERIFY_SPEC_KIND_NEMOCHONK_GDP,
+                VERIFY_SPEC_KIND_NEMOCHONK_DSA,
+            ):
                 clone_state.extend(entry.state_leaves)
             elif kind == VERIFY_SPEC_KIND_FULL_ATTN:
                 clone_state.extend(entry.cache[slot] for slot in range(_n))
@@ -8724,6 +8914,41 @@ class CompiledVerifyBank:
                     # eager paged kernel runs the identical reduction topology
                     # (what makes bit-exact comparison meaningful).
                     twin.static_max_offset = int(bucket)
+            elif kind == VERIFY_SPEC_KIND_NEMOCHONK_GDP:
+                twin = type(entry)(
+                    num_v_heads=entry.num_v_heads,
+                    v_head_dim=entry.v_head_dim,
+                    qk_head_dim=entry.qk_head_dim,
+                    conv_dim=entry.conv_dim,
+                    conv_kernel_size=entry.conv_kernel_size,
+                )
+                twin.ssm_state = _copy_state_leaf(entry.ssm_state)
+                twin.conv_state = _copy_state_leaf(entry.conv_state)
+                twin.offset = int(entry.offset)
+            elif kind == VERIFY_SPEC_KIND_NEMOCHONK_DSA:
+                twin = type(entry)(
+                    head_dim=entry.head_dim,
+                    index_head_dim=entry.index_head_dim,
+                    fp8_kv_cache=entry.fp8_kv_cache,
+                    fp8_indexer=entry.fp8_indexer,
+                    kv_group_size=entry.kv_group_size,
+                    step=entry.step,
+                )
+                twin.kv_cache = _copy_state_leaf(entry.kv_cache)
+                twin.idx_k_cache = (
+                    _copy_state_leaf(entry.idx_k_cache)
+                    if entry.idx_k_cache is not None
+                    else None
+                )
+                twin._offset_arr = (
+                    _copy_state_leaf(entry._offset_arr)
+                    if entry._offset_arr is not None
+                    else None
+                )
+                twin._has_idx_leaf = twin.idx_k_cache is not None
+                twin._tensor_offset_mode = twin._offset_arr is not None
+                twin._offset = int(entry.offset)
+                twin.idx_offset = int(entry.idx_offset)
             else:
                 twin = type(entry)(len(entry.cache))
                 for slot, leaf in enumerate(entry.cache[:_n]):

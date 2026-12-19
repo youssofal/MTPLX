@@ -581,6 +581,32 @@ _SAMPLED_CHAIN_WALK_SRC = r"""
                     }
                 }
             }
+            if (HAS_MIN_P != 0) {
+                const float min_p = sampler_params[3];
+                if (min_p > 0.0f) {
+                    float max_p = 0.0f;
+                    for (int i = 0; i < WIDTH; ++i) {
+                        if (s_p[i] > max_p) {
+                            max_p = s_p[i];
+                        }
+                    }
+                    const float thresh = min_p * max_p;
+                    float kept_sum = 0.0f;
+                    for (int i = 0; i < WIDTH; ++i) {
+                        if (s_p[i] >= thresh) {
+                            kept_sum += s_p[i];
+                        } else {
+                            s_p[i] = 0.0f;
+                        }
+                    }
+                    if (kept_sum > 0.0f && metal::isfinite(kept_sum)) {
+                        const float inv_k = 1.0f / kept_sum;
+                        for (int i = 0; i < WIDTH; ++i) {
+                            s_p[i] *= inv_k;
+                        }
+                    }
+                }
+            }
             const float u = uniforms[r];
             float cdf = 0.0f;
             int chosen = -1;
@@ -2491,6 +2517,119 @@ def kv_split_norm_rope(
     return k_out, v_out
 
 
+def _greedy_chain_walk_mlx(
+    anchor_id: mx.array,
+    candidate_ids: mx.array,
+    table: mx.array,
+) -> mx.array:
+    """Pure-MLX greedy transition chain walk (CPU/non-Metal fallback, trace-safe)."""
+
+    drafts = int(candidate_ids.shape[0])
+    sender = mx.array(0, dtype=mx.int32)
+    picked: list[mx.array] = []
+    for r in range(drafts):
+        row_logits = table[r, 0] if r == 0 else table[r][sender]
+        pick = mx.argmax(row_logits, axis=-1).astype(mx.int32)
+        picked.append(candidate_ids[r][pick])
+        sender = pick
+    drafts_arr = mx.stack(picked, axis=0)
+    return mx.concatenate(
+        [anchor_id.reshape(1, 1), drafts_arr[None, :]], axis=1
+    ).astype(mx.int32)
+
+
+def _sampled_chain_walk_mlx(
+    anchor_id: mx.array,
+    candidate_ids: mx.array,
+    table: mx.array,
+    uniforms: mx.array,
+    sampler_params: mx.array,
+    *,
+    independent: bool = False,
+) -> tuple[mx.array, mx.array]:
+    """Pure-MLX sampled transition chain walk matching Metal & Python ``draft_chain``."""
+
+    drafts = int(candidate_ids.shape[0])
+    width = int(candidate_ids.shape[1])
+    inv_temp = sampler_params[0]
+    top_p = sampler_params[1]
+    do_nucleus = (sampler_params[2] > 0.5) & (top_p > 0.0) & (top_p < 1.0)
+    has_min_p = int(sampler_params.shape[0]) >= 4
+    min_p = sampler_params[3] if has_min_p else mx.array(0.0, dtype=mx.float32)
+
+    idx_arange = mx.arange(width, dtype=mx.int32)
+    zero_f32 = mx.array(0.0, dtype=mx.float32)
+    eps_f32 = mx.array(1e-30, dtype=mx.float32)
+    neg_big = mx.array(-1e38, dtype=mx.float32)
+    width_i32 = mx.array(width, dtype=mx.int32)
+    zero_i32 = mx.array(0, dtype=mx.int32)
+    uniform_fallback = mx.full((width,), 1.0 / float(width), dtype=mx.float32)
+
+    sender = zero_i32
+    picked: list[mx.array] = []
+    q_rows: list[mx.array] = []
+    for r in range(drafts):
+        row_logits = table[r, 0] if (independent or r == 0) else table[r][sender]
+        finite_mask = mx.isfinite(row_logits)
+        safe_logits = mx.where(finite_mask, row_logits, neg_big)
+        max_l = mx.max(safe_logits)
+        exps = mx.where(
+            finite_mask & (safe_logits > -1e37),
+            mx.exp((safe_logits - max_l) * inv_temp),
+            zero_f32,
+        )
+        exps = mx.where(mx.isfinite(exps), exps, zero_f32)
+        sum_e = mx.sum(exps)
+        bad_sum = (~(sum_e > 0.0)) | (~mx.isfinite(sum_e))
+        probs = mx.where(bad_sum, uniform_fallback, exps / mx.maximum(sum_e, eps_f32))
+
+        order = mx.argsort(-probs)
+        sorted_p = probs[order]
+        cum_before = mx.cumsum(sorted_p) - sorted_p
+        keep_sorted = (idx_arange == 0) | (cum_before < top_p)
+        kept_sorted = mx.where(keep_sorted, sorted_p, zero_f32)
+        kept_sum = mx.sum(kept_sorted)
+        norm_sorted = mx.where(
+            (kept_sum > 0.0) & mx.isfinite(kept_sum),
+            kept_sorted / mx.maximum(kept_sum, eps_f32),
+            sorted_p,
+        )
+        inv_order = mx.argsort(order)
+        nuc_probs = norm_sorted[inv_order]
+        probs = mx.where(do_nucleus, nuc_probs, probs)
+
+        if has_min_p:
+            do_min_p = min_p > 0.0
+            thresh = min_p * mx.max(probs)
+            mp_kept = mx.where(probs >= thresh, probs, zero_f32)
+            mp_sum = mx.sum(mp_kept)
+            mp_probs = mx.where(
+                (mp_sum > 0.0) & mx.isfinite(mp_sum),
+                mp_kept / mx.maximum(mp_sum, eps_f32),
+                probs,
+            )
+            probs = mx.where(do_min_p, mp_probs, probs)
+
+        u = uniforms[r]
+        nz = probs > 0.0
+        cdf = mx.cumsum(probs)
+        hit = nz & (cdf > u)
+        first_hit = mx.min(mx.where(hit, idx_arange, width_i32))
+        last_nz = mx.max(mx.where(nz, idx_arange, zero_i32))
+        pick = mx.where(first_hit < width_i32, first_hit, last_nz).astype(mx.int32)
+
+        picked.append(candidate_ids[r][pick])
+        q_rows.append(probs)
+        sender = pick
+
+    drafts_arr = mx.stack(picked, axis=0)
+    block_ids = mx.concatenate(
+        [anchor_id.reshape(1, 1), drafts_arr[None, :]], axis=1
+    ).astype(mx.int32)
+    q_probs = mx.stack(q_rows, axis=0).astype(mx.float32)
+    return block_ids, q_probs
+
+
 def greedy_chain_walk(
     anchor_id: mx.array,
     candidate_ids: mx.array,
@@ -2503,6 +2642,8 @@ def greedy_chain_walk(
     a_in = anchor_id.astype(mx.int32) if anchor_id.dtype != mx.int32 else anchor_id
     c_in = candidate_ids.astype(mx.int32) if candidate_ids.dtype != mx.int32 else candidate_ids
     t_in = table.astype(mx.float32) if table.dtype != mx.float32 else table
+    if not (mx.metal.is_available() and mx.default_device() == mx.gpu):
+        return _greedy_chain_walk_mlx(a_in, c_in, t_in)
     return _greedy_chain_walk_kernel()(
         inputs=[a_in, c_in, t_in],
         template=[("DRAFTS", drafts), ("WIDTH", width)],
@@ -2522,10 +2663,11 @@ def sampled_chain_walk(
     *,
     independent: bool = False,
 ) -> tuple[mx.array, mx.array]:
-    """Single-launch 32-thread sampled transition chain walk for 1-CB fused sampled rounds.
+    """Single-launch 32-thread sampled transition chain walk for on-device rounds.
 
     Returns ``(block_ids [1, D+1] int32, q_probs [D, W] float32)`` matching Python
-    ``draft_chain`` semantics for ``WIDTH <= 64``.
+    ``draft_chain`` semantics for ``WIDTH <= 64`` (including optional 4th-element
+    ``min_p`` filtering). Falls back to trace-safe pure MLX on CPU.
     """
 
     drafts = int(candidate_ids.shape[0])
@@ -2537,12 +2679,18 @@ def sampled_chain_walk(
     t_in = table.astype(mx.float32) if table.dtype != mx.float32 else table
     u_in = uniforms.astype(mx.float32) if uniforms.dtype != mx.float32 else uniforms
     p_in = sampler_params.astype(mx.float32) if sampler_params.dtype != mx.float32 else sampler_params
+    if not (mx.metal.is_available() and mx.default_device() == mx.gpu):
+        return _sampled_chain_walk_mlx(
+            a_in, c_in, t_in, u_in, p_in, independent=independent
+        )
+    has_min_p = 1 if int(p_in.shape[0]) >= 4 else 0
     block_ids, q_probs = _sampled_chain_walk_kernel()(
         inputs=[a_in, c_in, t_in, u_in, p_in],
         template=[
             ("DRAFTS", drafts),
             ("WIDTH", width),
             ("INDEPENDENT", 1 if independent else 0),
+            ("HAS_MIN_P", has_min_p),
         ],
         grid=(32, 1, 1),
         threadgroup=(32, 1, 1),

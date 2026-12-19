@@ -224,7 +224,10 @@ def windows(
     context. Recurrent state is small and is copied.
     """
 
-    from ..graphbank import VERIFY_SPEC_KIND_FULL_ATTN
+    from ..graphbank import (
+        VERIFY_SPEC_KIND_FULL_ATTN,
+        VERIFY_SPEC_KIND_NEMOCHONK_DSA,
+    )
 
     found: list[StateWindow] = []
     position = first_state
@@ -234,6 +237,15 @@ def windows(
             for bank in (position, position + 1):
                 window = (bank, 2, offset, int(width))
                 found.append(window if first_output is None else (*window, first_output + bank - first_state))
+        elif kind == VERIFY_SPEC_KIND_NEMOCHONK_DSA and leaves == 3:
+            offset = position + 2
+            for bank in (position, position + 1):
+                window = (bank, 1, offset, int(width))
+                found.append(window if first_output is None else (*window, first_output + bank - first_state))
+        elif kind == VERIFY_SPEC_KIND_NEMOCHONK_DSA and leaves == 2:
+            offset = position + 1
+            window = (position, 1, offset, int(width))
+            found.append(window if first_output is None else (*window, first_output + position - first_state))
         position += int(leaves)
     return found
 

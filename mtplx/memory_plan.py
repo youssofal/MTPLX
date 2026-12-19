@@ -1184,6 +1184,204 @@ def _estimate_drafter_dir_resident_bytes(
     return estimated if (parsed_any and estimated > 0) else raw_total
 
 
+_BLOCK_DRAFTER_UNBOUNDED_MIN_CAP = 256
+_BLOCK_DRAFTER_UNBOUNDED_STEP_CAP = 65536
+
+
+def _block_drafter_unbounded_capacity(
+    needed: int, *, min_cap: int = _BLOCK_DRAFTER_UNBOUNDED_MIN_CAP
+) -> int:
+    """Rounded slot capacity for an unbounded full-attention block-drafter layer.
+
+    Matches ``mtplx.block_draft.runtime.unbounded_ring_capacity`` exactly:
+    powers of two up to 64K tokens, then 64K-token steps above 64K.
+    """
+    value = max(int(needed), int(min_cap), 1)
+    if value <= _BLOCK_DRAFTER_UNBOUNDED_STEP_CAP:
+        return 1 << (value - 1).bit_length()
+    step = _BLOCK_DRAFTER_UNBOUNDED_STEP_CAP
+    return ((value + step - 1) // step) * step
+
+
+def _resolve_block_drafter_ring_geometry(
+    config: dict | None = None,
+    *,
+    drafter_path: str | os.PathLike[str] | None = None,
+    drafter_spec: Any | None = None,
+) -> dict[str, Any] | None:
+    """Return per-layer ring & tap geometry for mixed/unbounded drafters, or None."""
+    spec = drafter_spec
+    if spec is None and config is not None and hasattr(config, "layers"):
+        spec = config
+    if spec is None and drafter_path is not None:
+        try:
+            root = Path(drafter_path).expanduser()
+            cfg_file = root / "config.json" if root.is_dir() else root
+            if cfg_file.is_file():
+                from .block_draft.spec import load_spec
+
+                spec = load_spec(cfg_file)
+        except Exception:
+            spec = None
+    if spec is not None and hasattr(spec, "layers"):
+        layer_windows = tuple(getattr(layer, "window", None) for layer in spec.layers)
+        return {
+            "layer_windows": layer_windows,
+            "num_kv_heads": max(1, int(getattr(spec, "num_kv_heads", 1))),
+            "head_dim": max(1, int(getattr(spec, "head_dim", 128))),
+            "block_size": max(1, int(getattr(spec, "block_size", 16))),
+            "num_tap_layers": len(getattr(spec, "tap_layers", ()) or ()),
+            "hidden_size": max(1, int(getattr(spec, "hidden_size", 3072))),
+            "dtype_bytes": 2,
+        }
+    if _is_nemochonk_config(config):
+        tcfg = (
+            config.get("text_config")
+            if isinstance(config, dict) and isinstance(config.get("text_config"), dict)
+            else (config if isinstance(config, dict) else {})
+        )
+        hidden = int(tcfg.get("hidden_size") or tcfg.get("dim") or 3072)
+        return {
+            "layer_windows": (4096, 4096, 4096, 4096, None),
+            "num_kv_heads": 8,
+            "head_dim": 128,
+            "block_size": 16,
+            "num_tap_layers": 5,
+            "hidden_size": max(1, hidden),
+            "dtype_bytes": 2,
+        }
+    return None
+
+
+def block_drafter_has_unbounded_layers(
+    config: dict | None = None,
+    *,
+    drafter_path: str | os.PathLike[str] | None = None,
+    drafter_spec: Any | None = None,
+) -> bool:
+    """True when the block drafter contains at least one full-attention layer."""
+    geom = _resolve_block_drafter_ring_geometry(
+        config, drafter_path=drafter_path, drafter_spec=drafter_spec
+    )
+    return bool(geom is not None and any(w is None for w in geom["layer_windows"]))
+
+
+def block_drafter_ring_bytes(
+    config: dict | None = None,
+    *,
+    context_len: int,
+    drafter_path: str | os.PathLike[str] | None = None,
+    drafter_spec: Any | None = None,
+    headroom: int | None = None,
+    dtype_bytes: int | None = None,
+) -> int:
+    """Exact per-request DFlash2 ring KV bytes for ``context_len``.
+
+    Sliding layers stay bounded to ``window + headroom``; full-attention layers
+    round up via ``_block_drafter_unbounded_capacity(context_len + headroom)``.
+    """
+    geom = _resolve_block_drafter_ring_geometry(
+        config, drafter_path=drafter_path, drafter_spec=drafter_spec
+    )
+    if geom is None:
+        return BLOCK_DRAFTER_RING_KV_BYTES
+    eff_headroom = int(geom["block_size"]) if headroom is None else max(0, int(headroom))
+    dt_bytes = int(geom["dtype_bytes"]) if dtype_bytes is None else max(1, int(dtype_bytes))
+    slot_bytes = 2 * int(geom["num_kv_heads"]) * int(geom["head_dim"]) * dt_bytes
+    ctx = max(0, int(context_len))
+    total = 0
+    for win in geom["layer_windows"]:
+        if win is not None:
+            cap = int(win) + eff_headroom
+        else:
+            cap = _block_drafter_unbounded_capacity(ctx + eff_headroom)
+        total += cap * slot_bytes
+    return total
+
+
+def block_drafter_ring_linear_terms(
+    config: dict | None = None,
+    *,
+    drafter_path: str | os.PathLike[str] | None = None,
+    drafter_spec: Any | None = None,
+    headroom: int | None = None,
+    dtype_bytes: int | None = None,
+) -> tuple[int, int]:
+    """Return ``(bytes_per_token, fixed_bytes)`` upper-bounding ``block_drafter_ring_bytes``.
+
+    Used by linear startup context-fit solvers (``plan_memory``) and request
+    geometry pricing: ``bytes_per_token`` covers unbounded full-attention
+    layers, while ``fixed_bytes`` covers bounded sliding layers plus one 64K
+    unbounded rounding step and headroom.
+    """
+    geom = _resolve_block_drafter_ring_geometry(
+        config, drafter_path=drafter_path, drafter_spec=drafter_spec
+    )
+    if geom is None:
+        return 0, 0
+    eff_headroom = int(geom["block_size"]) if headroom is None else max(0, int(headroom))
+    dt_bytes = int(geom["dtype_bytes"]) if dtype_bytes is None else max(1, int(dtype_bytes))
+    slot_bytes = 2 * int(geom["num_kv_heads"]) * int(geom["head_dim"]) * dt_bytes
+    per_token = 0
+    fixed = 0
+    for win in geom["layer_windows"]:
+        if win is not None:
+            fixed += (int(win) + eff_headroom) * slot_bytes
+        else:
+            per_token += slot_bytes
+            fixed += (_BLOCK_DRAFTER_UNBOUNDED_STEP_CAP + eff_headroom) * slot_bytes
+    return per_token, fixed
+
+
+def block_drafter_prefill_transient_bytes(
+    config: dict | None = None,
+    *,
+    chunk_size: int = 2048,
+    drafter_path: str | os.PathLike[str] | None = None,
+    drafter_spec: Any | None = None,
+    dtype_bytes: int | None = None,
+) -> int:
+    """Peak prefill chunk tap buffer bytes when taps stream chunk-by-chunk."""
+    rows = max(0, int(chunk_size))
+    if rows == 0:
+        return 0
+    geom = _resolve_block_drafter_ring_geometry(
+        config, drafter_path=drafter_path, drafter_spec=drafter_spec
+    )
+    if geom is None:
+        return 0
+    dt_bytes = int(geom["dtype_bytes"]) if dtype_bytes is None else max(1, int(dtype_bytes))
+    return rows * int(geom["num_tap_layers"]) * int(geom["hidden_size"]) * dt_bytes
+
+
+def block_drafter_weights_bytes(
+    config: dict | None = None,
+    *,
+    drafter_path: str | os.PathLike[str] | None = None,
+    loaded_weights_bytes: int | None = None,
+    active: bool = True,
+) -> int:
+    """Resident weight bytes ONLY (charged once across all lanes) for a block drafter."""
+    if not active:
+        return 0
+    if loaded_weights_bytes is not None and int(loaded_weights_bytes) > 0:
+        return int(loaded_weights_bytes)
+    family = _block_drafter_family_from_config(config)
+    if drafter_path is not None:
+        try:
+            root = Path(drafter_path).expanduser()
+            if root.is_dir():
+                estimated = _estimate_drafter_dir_resident_bytes(root, family=family)
+                if estimated is not None and estimated > 0:
+                    return estimated
+        except OSError:
+            pass
+    default_total = BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY.get(
+        family, DEFAULT_BLOCK_DRAFTER_BYTES
+    )
+    return max(0, default_total - BLOCK_DRAFTER_RING_KV_BYTES)
+
+
 def block_drafter_memory_bytes(
     config: dict | None = None,
     *,
@@ -1191,6 +1389,8 @@ def block_drafter_memory_bytes(
     loaded_weights_bytes: int | None = None,
     active: bool = True,
     ring_kv_bytes: int = BLOCK_DRAFTER_RING_KV_BYTES,
+    context_len: int | None = None,
+    chunk_size: int = 2048,
 ) -> int:
     """Resident bytes for an active DFlash2 / block drafter (weights + ring KV).
 
@@ -1198,10 +1398,30 @@ def block_drafter_memory_bytes(
     provided (exact live resident bytes after load-time quantization),
     otherwise estimates quantized resident bytes from ``drafter_path``,
     falling back to per-family defaults (~0.85 GiB for Qwen4-35B, ~1.0 GiB for
-    Inkling 2 Mini, ~1.25 GiB for Qwen3.8-27B).
+    Inkling 2 Mini, ~1.25 GiB for Qwen3.8-27B). When ``context_len`` is given
+    for a mixed/unbounded drafter, includes the exact rounded per-layer ring
+    plus the streamed prefill chunk tap transient.
     """
     if not active:
         return 0
+    if context_len is not None and block_drafter_has_unbounded_layers(
+        config, drafter_path=drafter_path
+    ):
+        weights = block_drafter_weights_bytes(
+            config,
+            drafter_path=drafter_path,
+            loaded_weights_bytes=loaded_weights_bytes,
+            active=True,
+        )
+        ring = block_drafter_ring_bytes(
+            config, context_len=int(context_len), drafter_path=drafter_path
+        )
+        tap_chunk = block_drafter_prefill_transient_bytes(
+            config,
+            chunk_size=min(int(context_len), int(chunk_size)) if int(context_len) > 0 else 0,
+            drafter_path=drafter_path,
+        )
+        return weights + ring + tap_chunk
     ring = max(0, int(ring_kv_bytes))
     if loaded_weights_bytes is not None and int(loaded_weights_bytes) > 0:
         return int(loaded_weights_bytes) + ring
@@ -1724,6 +1944,9 @@ class MemoryPlan:
     lanes: int = field(default=1, kw_only=True)
     coarse_draft_vocab_bytes: int = field(default=0, kw_only=True)
     block_drafter_bytes: int = field(default=0, kw_only=True)
+    block_drafter_ring_bytes_per_token: int = field(default=0, kw_only=True)
+    block_drafter_ring_fixed_bytes: int = field(default=0, kw_only=True)
+    block_drafter_tap_transient_bytes: int = field(default=0, kw_only=True)
     gdn_undo_snapshot_bytes: int = field(default=0, kw_only=True)
     os_headroom_bytes: int = field(default=0, kw_only=True)
     notes: tuple[str, ...] = field(default_factory=tuple)
@@ -1759,6 +1982,12 @@ class MemoryPlan:
                if self.coarse_draft_vocab_bytes else {}),
             **({"block_drafter_bytes": int(self.block_drafter_bytes)}
                if self.block_drafter_bytes else {}),
+            **({"block_drafter_ring_bytes_per_token": int(self.block_drafter_ring_bytes_per_token)}
+               if self.block_drafter_ring_bytes_per_token else {}),
+            **({"block_drafter_ring_fixed_bytes": int(self.block_drafter_ring_fixed_bytes)}
+               if self.block_drafter_ring_fixed_bytes else {}),
+            **({"block_drafter_tap_transient_bytes": int(self.block_drafter_tap_transient_bytes)}
+               if self.block_drafter_tap_transient_bytes else {}),
             **({"gdn_undo_snapshot_bytes": int(self.gdn_undo_snapshot_bytes)}
                if self.gdn_undo_snapshot_bytes else {}),
             "os_headroom_bytes": int(self.os_headroom_bytes),
@@ -1814,6 +2043,9 @@ def plan_memory(
     lanes: int = 1,
     coarse_draft_vocab_bytes: int = 0,
     block_drafter_bytes: int = 0,
+    block_drafter_ring_bytes_per_token: int = 0,
+    block_drafter_ring_fixed_bytes: int = 0,
+    block_drafter_tap_transient_bytes: int = 0,
     gdn_undo_snapshot_bytes: int = 0,
     include_mtp_history_in_fit: bool = False,
     enforce_os_headroom_floor: bool = False,
@@ -1862,10 +2094,14 @@ def plan_memory(
     keeps one for both. Zero, the default, leaves every other family's plan
     as it was.
     """
+    bd_tap_transient = max(0, int(block_drafter_tap_transient_bytes))
     runtime_transients = (
-        RUNTIME_TRANSIENTS_BYTES
-        if runtime_transients_bytes is None
-        else max(0, int(runtime_transients_bytes))
+        (
+            RUNTIME_TRANSIENTS_BYTES
+            if runtime_transients_bytes is None
+            else max(0, int(runtime_transients_bytes))
+        )
+        + bd_tap_transient
     )
     if total_ram_bytes is None or int(total_ram_bytes) <= 0:
         return _unavailable("total_ram_unknown")
@@ -1952,15 +2188,17 @@ def plan_memory(
     # per-slot KV, aux, MTP history (when unified fit enabled), fixed cache,
     # and GDN undo snapshots scale with ``n_lanes``.
     aux_pt = max(0, int(aux_bytes_per_token))
+    bd_ring_pt = max(0, int(block_drafter_ring_bytes_per_token))
+    bd_ring_fixed = max(0, int(block_drafter_ring_fixed_bytes))
     mtp_hist_pt = max(0, int(mtp_history_bytes_per_token))
     mtp_fit_pt = mtp_hist_pt if include_mtp_history_in_fit else 0
     transient_pt = max(0, int(prefill_transient_bytes_per_token))
     kv_copy_pt = max(0, int(attention_kv_copy_bytes_per_token))
-    per_slot_committed_pt = kv_effective + aux_pt + mtp_fit_pt
+    per_slot_committed_pt = kv_effective + aux_pt + mtp_fit_pt + bd_ring_pt
     per_token = n_lanes * per_slot_committed_pt + transient_pt + kv_copy_pt
     fixed_cache = max(0, int(fixed_cache_bytes))
     shared_resident = weights + coarse_vocab + block_drafter
-    per_slot_fixed_total = n_lanes * (fixed_cache + gdn_undo)
+    per_slot_fixed_total = n_lanes * (fixed_cache + gdn_undo + bd_ring_fixed)
     kv_budget = (
         usable
         - shared_resident
@@ -2011,7 +2249,7 @@ def plan_memory(
             if (mode != "lossless" or resolved_kv_mode != "lossless")
             else kv_per_token
         )
-        tight_per_token = tight_kv_rate + aux_pt + mtp_fit_pt + transient_pt + kv_copy_pt
+        tight_per_token = tight_kv_rate + aux_pt + mtp_fit_pt + bd_ring_pt + transient_pt + kv_copy_pt
         tight_budget = usable - shared_resident - per_slot_fixed_total - tight_transients
         tight_ceiling = _align_down(
             (
@@ -2135,7 +2373,7 @@ def plan_memory(
     # ceiling holds the same tokens. The runtime ceiling
     # (bank_dynamic_ceiling) still reads the live working set.
     reserve_tokens = int(resolved)
-    kv_reserve = per_slot_fixed_total + n_lanes * reserve_tokens * (kv_effective + aux_pt + mtp_fit_pt)
+    kv_reserve = per_slot_fixed_total + n_lanes * reserve_tokens * (kv_effective + aux_pt + mtp_fit_pt + bd_ring_pt)
     bank_idle = usable - shared_resident - transients
     bank_idle = max(bank_floor, min(BANK_CAP_BYTES, bank_idle))
     bank_steady = usable - shared_resident - transients - kv_reserve
@@ -2162,6 +2400,9 @@ def plan_memory(
         lanes=n_lanes,
         coarse_draft_vocab_bytes=coarse_vocab,
         block_drafter_bytes=block_drafter,
+        block_drafter_ring_bytes_per_token=bd_ring_pt,
+        block_drafter_ring_fixed_bytes=bd_ring_fixed,
+        block_drafter_tap_transient_bytes=bd_tap_transient,
         gdn_undo_snapshot_bytes=gdn_undo,
         os_headroom_bytes=os_headroom,
         model_fits=model_fits,
@@ -2599,6 +2840,7 @@ class UnifiedAdmissionBudget:
     cow_tail_pages: int
     is_qsa: bool
     block_drafter_bytes: int = field(default=0, kw_only=True)
+    block_drafter_ring_bytes: int = field(default=0, kw_only=True)
 
     @property
     def committed_aux_bytes(self) -> int:
@@ -2614,6 +2856,7 @@ class UnifiedAdmissionBudget:
             self.resident_weights_bytes
             + self.coarse_draft_vocab_bytes
             + self.block_drafter_bytes
+            + self.block_drafter_ring_bytes
             + self.committed_kv_bytes
             + self.committed_aux_bytes
             + self.gdn_undo_snapshot_bytes
@@ -2672,6 +2915,8 @@ class UnifiedAdmissionBudget:
             "coarse_draft_vocab_bytes": self.coarse_draft_vocab_bytes,
             **({"block_drafter_bytes": self.block_drafter_bytes}
                if self.block_drafter_bytes else {}),
+            **({"block_drafter_ring_bytes": self.block_drafter_ring_bytes}
+               if self.block_drafter_ring_bytes else {}),
             "committed_kv_bytes": self.committed_kv_bytes,
             "committed_gdn_bytes": self.committed_gdn_bytes,
             "committed_qsa_aux_bytes": self.committed_qsa_aux_bytes,
@@ -2712,6 +2957,8 @@ def plan_unified_admission(
     fused_qsa_sparse_flash: bool | None = None,
     sparse_crossover_tokens: int | None = None,
     block_drafter_bytes: int | None = None,
+    drafter_path: str | os.PathLike[str] | None = None,
+    drafter_spec: Any | None = None,
 ) -> UnifiedAdmissionBudget:
     """Compute one unified physical byte budget for startup, admission, and lanes."""
     config, weights, meta = _profile_to_config_and_meta(
@@ -2846,19 +3093,54 @@ def plan_unified_admission(
     total_undo = n_lanes * per_slot_gdn_undo
     total_cow = n_lanes * per_slot_cow
 
-    resolved_bd_bytes = max(
-        0,
-        int(
-            meta.get("block_drafter_bytes", 0)
-            if block_drafter_bytes is None
-            else block_drafter_bytes
-        ),
-    )
+    if block_drafter_bytes is not None:
+        resolved_bd_bytes = max(0, int(block_drafter_bytes))
+    elif drafter_path is not None or drafter_spec is not None:
+        resolved_bd_bytes = block_drafter_weights_bytes(
+            config, drafter_path=drafter_path, active=True
+        )
+    else:
+        resolved_bd_bytes = max(0, int(meta.get("block_drafter_bytes", 0)))
+    per_slot_bd_ring = 0
+    total_bd_ring = 0
+    bd_tap_transient = 0
+    if (
+        resolved_bd_bytes > 0 or drafter_path is not None or drafter_spec is not None
+    ) and block_drafter_has_unbounded_layers(
+        config, drafter_path=drafter_path, drafter_spec=drafter_spec
+    ):
+        per_slot_bd_ring = block_drafter_ring_bytes(
+            config,
+            context_len=ctx,
+            drafter_path=drafter_path,
+            drafter_spec=drafter_spec,
+        )
+        bd_tap_transient = block_drafter_prefill_transient_bytes(
+            config,
+            chunk_size=min(ctx, chunk_size) if ctx > 0 else 0,
+            drafter_path=drafter_path,
+            drafter_spec=drafter_spec,
+        )
+        if drafter_path is not None:
+            resolved_bd_bytes = block_drafter_weights_bytes(
+                config, drafter_path=drafter_path, active=True
+            )
+        elif (
+            resolved_bd_bytes >= per_slot_bd_ring
+            and per_slot_bd_ring > BLOCK_DRAFTER_RING_KV_BYTES * 2
+        ):
+            resolved_bd_bytes = max(0, resolved_bd_bytes - per_slot_bd_ring)
+        else:
+            resolved_bd_bytes = max(0, resolved_bd_bytes - BLOCK_DRAFTER_RING_KV_BYTES)
+        total_bd_ring = n_lanes * per_slot_bd_ring
+        per_slot_total += per_slot_bd_ring
+        transient_peak += bd_tap_transient
 
     projected_peak = (
         weights
         + coarse_vocab_bytes
         + resolved_bd_bytes
+        + total_bd_ring
         + total_kv
         + total_gdn
         + total_qsa
@@ -2913,6 +3195,7 @@ def plan_unified_admission(
         cow_tail_pages=cow_pages,
         is_qsa=is_qsa,
         block_drafter_bytes=resolved_bd_bytes,
+        block_drafter_ring_bytes=total_bd_ring,
     )
 
 

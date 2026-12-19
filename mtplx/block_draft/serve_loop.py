@@ -3790,6 +3790,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         gdn_boundary_edges: tuple[int, ...] = (),
         prefill_callback: Callable[[dict[str, Any]], None] | None = None,
         prefill_started_s: float | None = None,
+        on_tap_chunk: Callable[[mx.array, int], None] | None = None,
     ) -> tuple[mx.array, mx.array]:
         """Prefill ``prompt_ids`` capturing ``tail`` tap rows and promoting verify caches.
 
@@ -3969,6 +3970,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         )
                         # A boundary can run a peer's entire prefill. Only the
                         # actual trunk forward belongs to this request.
+                        _tap_mode = getattr(self, "tap_mode", None)
                         with _cap_ctx, self.prefill_coverage.forward():
                             chunk_logits = _forward_prefill_chunk(
                                 self.text_model,
@@ -3978,7 +3980,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                 emit_logits=last,
                                 logits_keep=1,
                                 taps=taps,
-                                tap_mode=self.tap_mode,
+                                **({"tap_mode": _tap_mode} if _tap_mode is not None else {}),
                             )
                         self.prefill_native_steps = self.prefill_coverage.native_steps
                         _captured = (
@@ -3991,6 +3993,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         else:
                             chunk_logits = None
                         fresh: list[mx.array] = []
+                        slice_from = 0
                         if taps:
                             slice_from = max(0, tap_from - start)
                             chunk_rows_skipped += slice_from
@@ -3999,7 +4002,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                 row = self._tap_rows(
                                     taps[layer_idx][:, slice_from:, :], layer_idx
                                 )[0]
-                                tails[layer_idx].append(row)
+                                if on_tap_chunk is None:
+                                    tails[layer_idx].append(row)
                                 fresh.append(row)
                         taps = None
                         cache_states = [
@@ -4014,6 +4018,13 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                             _a for _a in _st if _a is not None
                                         )
                         mx.eval(cache_states, fresh, _cap_leaves, logits if last else [])
+                        if on_tap_chunk is not None and fresh:
+                            chunk_taps = (
+                                mx.concatenate(fresh, axis=-1) if len(fresh) > 1 else fresh[0]
+                            )
+                            on_tap_chunk(chunk_taps, start + slice_from)
+                            del chunk_taps
+                        del fresh
                         progress_heartbeat.tick()
                         if _gen_mod is not None and gdn_boundary_sink is not None:
                             if _capture_rows:
@@ -4227,6 +4238,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 self._vision_scope_factory(),
                 _smode_scope(self.smode_session, "tiered_rot_kv_attention_scope"),
             ):
+                _tap_mode = getattr(self, "tap_mode", None)
                 logits = _forward_prefill_chunk(
                     self.text_model,
                     mx.array([[int(last_token)]], dtype=mx.int32),
@@ -4235,7 +4247,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     emit_logits=True,
                     logits_keep=1,
                     taps=taps_dict,
-                    tap_mode=self.tap_mode,
+                    **({"tap_mode": _tap_mode} if _tap_mode is not None else {}),
                 )
             final_logits = logits[:, -1, :] if logits.ndim == 3 else logits
             if taps_dict:
@@ -7596,6 +7608,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             if self.is_widened:
                 logits = self.text_model(input_ids, cache=self.cache, taps=taps_dict)
             else:
+                _tap_mode = getattr(self, "tap_mode", None)
                 logits = _forward_prefill_chunk(
                     self.text_model,
                     input_ids,
@@ -7604,7 +7617,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     emit_logits=True,
                     logits_keep=1,
                     taps=taps_dict,
-                    tap_mode=self.tap_mode,
+                    **({"tap_mode": _tap_mode} if _tap_mode is not None else {}),
                 )
         logits_1d = logits[0, -1, :] if logits.ndim == 3 else logits[-1, :]
         tap_2d: mx.array | None = None
@@ -7887,11 +7900,12 @@ def pack_block_draft_ring_snapshot(
         return None
     raw_win = getattr(ring, "window", None)
     bounded = bool(getattr(ring, "bounded", raw_win is not None))
-    cap = int(keys[0].shape[2])
-    if cap <= 0:
+    layer_caps = [int(k.shape[2]) for k in keys]
+    min_cap = min(layer_caps) if layer_caps else 0
+    if min_cap <= 0:
         return None
     win = int(raw_win) if raw_win is not None and int(raw_win) > 0 else int(max_rows)
-    keep_rows = min(held, cap, max(1, min(win, int(max_rows))))
+    keep_rows = min(held, min_cap, max(1, min(win, int(max_rows))))
     keep_start = end - keep_rows
     num_kv_heads = int(keys[0].shape[1])
     head_dim = int(keys[0].shape[3])
@@ -7905,13 +7919,17 @@ def pack_block_draft_ring_snapshot(
     )
     if est_bytes <= 0 or est_bytes > int(max_bytes):
         return None
-    circular = bool(hasattr(ring, "capacity") and int(getattr(ring, "capacity", 0) or 0) == cap)
-    packed_keys = [
-        _ring_slice_logical(k, keep_start, end, circular=circular) for k in keys
-    ]
-    packed_values = [
-        _ring_slice_logical(v, keep_start, end, circular=circular) for v in values
-    ]
+    ring_layer_caps = getattr(ring, "layer_capacities", None)
+    packed_keys = []
+    packed_values = []
+    for idx, (k, v) in enumerate(zip(keys, values)):
+        cap_i = layer_caps[idx]
+        if isinstance(ring_layer_caps, (list, tuple)) and idx < len(ring_layer_caps):
+            circular_i = int(ring_layer_caps[idx]) == cap_i
+        else:
+            circular_i = bool(hasattr(ring, "capacity") and int(getattr(ring, "capacity", 0) or 0) == cap_i)
+        packed_keys.append(_ring_slice_logical(k, keep_start, end, circular=circular_i))
+        packed_values.append(_ring_slice_logical(v, keep_start, end, circular=circular_i))
     mx.eval(*packed_keys, *packed_values)
     actual_bytes = sum(int(a.nbytes) for a in packed_keys) + sum(
         int(a.nbytes) for a in packed_values
@@ -8079,18 +8097,28 @@ def restore_block_draft_ring_snapshot(
         slice_start = 0
         slice_end = keep_rows
     n_rows = eff_end - eff_start
-    s_mod = eff_start % cap
-    first_n = min(n_rows, cap - s_mod)
-    second_n = n_rows - first_n
     for layer_idx in range(int(spec.num_layers)):
-        k_src = keys[layer_idx][:, :, slice_start:slice_end, :]
-        v_src = values[layer_idx][:, :, slice_start:slice_end, :]
+        k_buf = ring.keys[layer_idx]
+        v_buf = ring.values[layer_idx]
+        cap_i = int(k_buf.shape[2])
+        if n_rows > cap_i:
+            layer_drop = n_rows - cap_i
+            layer_start = eff_start + layer_drop
+            l_slice_start = slice_start + layer_drop
+            l_rows = cap_i
+        else:
+            layer_start = eff_start
+            l_slice_start = slice_start
+            l_rows = n_rows
+        k_src = keys[layer_idx][:, :, l_slice_start:slice_end, :]
+        v_src = values[layer_idx][:, :, l_slice_start:slice_end, :]
         if k_src.dtype != ring.dtype:
             k_src = k_src.astype(ring.dtype)
         if v_src.dtype != ring.dtype:
             v_src = v_src.astype(ring.dtype)
-        k_buf = ring.keys[layer_idx]
-        v_buf = ring.values[layer_idx]
+        s_mod = layer_start % cap_i
+        first_n = min(l_rows, cap_i - s_mod)
+        second_n = l_rows - first_n
         k_buf[:, :, s_mod : s_mod + first_n, :] = k_src[:, :, :first_n, :]
         v_buf[:, :, s_mod : s_mod + first_n, :] = v_src[:, :, :first_n, :]
         if second_n > 0:
@@ -8879,6 +8907,106 @@ def generate_block_draft(
         except Exception:
             pass
 
+    pre_has_sliding_layers = any(layer.window is not None for layer in spec.layers)
+    pre_want_ring_headroom = (
+        int(spec.block_size)
+        if (
+            drafter_rt._compiled_enabled
+            and (
+                (spec.context_window is not None and mx.default_device() == mx.gpu)
+                or (spec.context_window is None and pre_has_sliding_layers)
+            )
+        )
+        else 0
+    )
+    pre_want_ring_cap = (
+        int(spec.context_window) + pre_want_ring_headroom
+        if spec.context_window is not None
+        else None
+    )
+    unbounded_init_cap = (
+        min(
+            len(prompt_ids) + max_tokens + spec.block_size,
+            max(4096, len(prompt_ids) + 2048),
+        )
+        if spec.context_window is None
+        else None
+    )
+
+    def _prepare_ring_for_prefix(expected_prefix_end: int, headroom: int, want_cap: int | None) -> Any:
+        prepared: Any | None = None
+        if restored_ring is not None and expected_prefix_end > 0:
+            expected_prod = str(getattr(drafter_rt, "producer_identity", None) or "")
+            if isinstance(restored_ring, Mapping):
+                prepared = restore_block_draft_ring_snapshot(
+                    restored_ring,
+                    drafter_rt,
+                    expected_end=expected_prefix_end,
+                    headroom=headroom,
+                    initial_capacity=unbounded_init_cap,
+                )
+            else:
+                live_prod = str(getattr(restored_ring, "_producer_identity", None) or "")
+                prod_ok = not (expected_prod or live_prod) or expected_prod == live_prod
+                if (
+                    prod_ok
+                    and int(getattr(restored_ring, "end", -1)) == expected_prefix_end
+                    and (
+                        want_cap is None
+                        or int(getattr(restored_ring, "capacity", -1)) == want_cap
+                    )
+                    and callable(getattr(restored_ring, "clone", None))
+                ):
+                    prepared = restored_ring.clone()
+                    prepared.ensure_dtype(drafter_rt._default_ring_dtype())
+                elif (
+                    prod_ok
+                    and int(getattr(restored_ring, "start", 0))
+                    < expected_prefix_end
+                    <= int(getattr(restored_ring, "end", -1))
+                ):
+                    repacked = pack_block_draft_ring_snapshot(restored_ring)
+                    if repacked is not None:
+                        prepared = restore_block_draft_ring_snapshot(
+                            repacked,
+                            drafter_rt,
+                            expected_end=expected_prefix_end,
+                            headroom=headroom,
+                            initial_capacity=unbounded_init_cap,
+                        )
+        if prepared is None:
+            prepared = drafter_rt.new_ring(
+                initial_capacity=unbounded_init_cap,
+                dtype=None,
+                headroom=headroom,
+            )
+        return prepared
+
+    stream_ring: Any | None = None
+    streamed_tap_rows = 0
+    stream_tap_cb: Callable[[mx.array, int], None] | None = None
+    if (
+        need_prompt_taps
+        and tap_tail > 0
+        and callable(getattr(drafter_rt, "new_ring", None))
+        and callable(getattr(drafter_rt, "observe", None))
+    ):
+        tap_from_expected = max(eff_restored_len, len(prompt_ids) - int(tap_tail))
+        can_reuse_restored = eff_restored_len > 0 and tap_from_expected == eff_restored_len
+        stream_ring = _prepare_ring_for_prefix(
+            eff_restored_len if can_reuse_restored else 0,
+            pre_want_ring_headroom,
+            pre_want_ring_cap,
+        )
+
+        def _observe_prefill_chunk(chunk_taps: mx.array, pos: int) -> None:
+            nonlocal streamed_tap_rows
+            drafter_rt.observe(stream_ring, chunk_taps, position=pos, sync=True)
+            streamed_tap_rows += int(chunk_taps.shape[0])
+            progress_heartbeat.tick()
+
+        stream_tap_cb = _observe_prefill_chunk
+
     try:
         last_logits, prompt_taps = adapter.prefill(
             prompt_ids,
@@ -8893,6 +9021,7 @@ def generate_block_draft(
             gdn_boundary_edges=gdn_boundary_edges,
             prefill_callback=prefill_callback,
             prefill_started_s=eff_prefill_started_s,
+            on_tap_chunk=stream_tap_cb,
         )
     except _BlockDraftAborted:
         total_s = time.perf_counter() - started_all
@@ -9099,14 +9228,19 @@ def generate_block_draft(
         and drafter_rt._fused_kernels_enabled
         and mx.metal.is_available()
     )
-    has_ring_context = int(prompt_taps.shape[0]) > 0 or (
-        restored_ring is not None
-        and (
-            _packed_ring_covers_length(restored_ring, int(restored_length))
-            or (
-                int(getattr(restored_ring, "start", 0)) < int(restored_length)
-                <= int(getattr(restored_ring, "end", 0))
-                and int(getattr(restored_ring, "held", 0)) > 0
+    has_ring_context = (
+        int(prompt_taps.shape[0]) > 0
+        or streamed_tap_rows > 0
+        or (stream_ring is not None and int(getattr(stream_ring, "held", 0)) > 0)
+        or (
+            restored_ring is not None
+            and (
+                _packed_ring_covers_length(restored_ring, int(restored_length))
+                or (
+                    int(getattr(restored_ring, "start", 0)) < int(restored_length)
+                    <= int(getattr(restored_ring, "end", 0))
+                    and int(getattr(restored_ring, "held", 0)) > 0
+                )
             )
         )
     )
@@ -9260,18 +9394,22 @@ def generate_block_draft(
     prev_verify_width = int(spec.block_size)
 
     can_fused_obs_propose = (
-        spec.context_window is not None
+        (spec.context_window is not None or pre_has_sliding_layers)
         and drafter_rt._compiled_enabled
         and has_ring_context
         and mx.default_device() == mx.gpu
     )
 
-    ring: Any | None = None
+    ring: Any | None = stream_ring
     last_taps_3d: mx.array | None = None
     last_pos: int = 0
     last_committed_keep: int = 0
     pending_obs: tuple[mx.array, int, int] | None = None
-    want_ring_headroom = int(spec.block_size) if (can_fused_round or can_fused_obs_propose) else 0
+    want_ring_headroom = (
+        int(spec.block_size)
+        if (can_fused_round or can_fused_obs_propose or (spec.context_window is None and pre_has_sliding_layers and drafter_rt._compiled_enabled))
+        else 0
+    )
     want_ring_cap = (
         int(spec.context_window) + want_ring_headroom
         if spec.context_window is not None
@@ -9281,66 +9419,21 @@ def generate_block_draft(
     if (
         (len(tokens) < max_tokens and not stopped)
         or capture_final_state
-        or (on_prompt_ring_ready is not None and int(prompt_taps.shape[0]) > 0)
+        or (
+            on_prompt_ring_ready is not None
+            and (int(prompt_taps.shape[0]) > 0 or streamed_tap_rows > 0)
+        )
     ):
         prompt_taps_n = int(prompt_taps.shape[0])
         prompt_taps_start = adapter.length - prompt_taps_n
-        unbounded_init_cap = (
-            min(
-                len(prompt_ids) + max_tokens + spec.block_size,
-                max(4096, len(prompt_ids) + 2048),
-            )
-            if spec.context_window is None
-            else None
-        )
-        if (
-            restored_ring is not None
-            and int(restored_length) > 0
-            and prompt_taps_start == int(restored_length)
-        ):
-            expected_prod = str(getattr(drafter_rt, "producer_identity", None) or "")
-            if isinstance(restored_ring, Mapping):
-                ring = restore_block_draft_ring_snapshot(
-                    restored_ring,
-                    drafter_rt,
-                    expected_end=int(restored_length),
-                    headroom=want_ring_headroom,
-                    initial_capacity=unbounded_init_cap,
-                )
-            else:
-                live_prod = str(getattr(restored_ring, "_producer_identity", None) or "")
-                prod_ok = not (expected_prod or live_prod) or expected_prod == live_prod
-                if (
-                    prod_ok
-                    and int(getattr(restored_ring, "end", -1)) == int(restored_length)
-                    and (
-                        want_ring_cap is None
-                        or int(getattr(restored_ring, "capacity", -1)) == want_ring_cap
-                    )
-                    and callable(getattr(restored_ring, "clone", None))
-                ):
-                    ring = restored_ring.clone()
-                    ring.ensure_dtype(drafter_rt._default_ring_dtype())
-                elif (
-                    prod_ok
-                    and int(getattr(restored_ring, "start", 0))
-                    < int(restored_length)
-                    <= int(getattr(restored_ring, "end", -1))
-                ):
-                    repacked = pack_block_draft_ring_snapshot(restored_ring)
-                    if repacked is not None:
-                        ring = restore_block_draft_ring_snapshot(
-                            repacked,
-                            drafter_rt,
-                            expected_end=int(restored_length),
-                            headroom=want_ring_headroom,
-                            initial_capacity=unbounded_init_cap,
-                        )
         if ring is None:
-            ring = drafter_rt.new_ring(
-                initial_capacity=unbounded_init_cap,
-                dtype=None,
-                headroom=want_ring_headroom,
+            can_reuse_post = (
+                int(restored_length) > 0 and prompt_taps_start == int(restored_length)
+            )
+            ring = _prepare_ring_for_prefix(
+                int(restored_length) if can_reuse_post else 0,
+                want_ring_headroom,
+                want_ring_cap,
             )
         if prompt_taps_n > 0:
             drafter_rt.observe(
@@ -10044,26 +10137,36 @@ def generate_block_draft(
                 pending_next_length: int | None = None
                 is_real_drafter = isinstance(drafter_rt, FastBlockDrafterRuntime)
                 is_real_adapter = callable(getattr(adapter, "finalize_pending_verify", None))
+                _want_fused_accept_capable = bool(
+                    not draft_sampler.greedy
+                    and fused_sampled_accept_on
+                    and adapter._can_compile_verify
+                    and (
+                        (
+                            sampled_read_plan is not None
+                            and sampled_read_plan != GREEDY_STEP_READ_PLAN
+                        )
+                        or adapter.is_nemochonk
+                    )
+                )
                 can_gpu_chain_propose = bool(
                     is_real_drafter
-                    and can_fused_obs_propose
                     and not tree_active
-                    and mx.metal.is_available()
-                    and bool(getattr(drafter_rt, "_fused_kernels_enabled", False))
                     and (
                         draft_sampler.greedy
                         or (
-                            fused_sampled_accept_on
-                            and adapter._can_compile_verify
-                            and sampled_read_plan is not None
-                            and sampled_read_plan != GREEDY_STEP_READ_PLAN
-                            and 1 <= int(drafter_rt._resolve_width(candidates_arg)) <= 64
+                            1 <= int(drafter_rt._resolve_width(candidates_arg)) <= 64
+                            and (
+                                _want_fused_accept_capable
+                                or adapter.is_nemochonk
+                            )
                         )
                     )
                 )
                 nf_sampler_params_arr: mx.array | None = None
                 if (
                     can_gpu_chain_propose
+                    and can_fused_obs_propose
                     and adapter.is_widened
                     and adapter._can_compile_verify
                     and exactness != "smode_extreme"
@@ -10073,14 +10176,14 @@ def generate_block_draft(
                     )
                 if can_gpu_chain_propose and not draft_sampler.greedy:
                     _nf_nuc = 1.0 if (spec.head is not ProposalHead.PAIRWISE) else 0.0
-                    nf_sampler_params_arr = mx.array(
-                        [
-                            1.0 / max(float(draft_sampler.temperature), 1e-6),
-                            float(draft_sampler.top_p),
-                            _nf_nuc,
-                        ],
-                        dtype=mx.float32,
-                    )
+                    _nf_params = [
+                        1.0 / max(float(draft_sampler.temperature), 1e-6),
+                        float(draft_sampler.top_p),
+                        _nf_nuc,
+                    ]
+                    if float(draft_sampler.min_p) > 0.0:
+                        _nf_params.append(float(draft_sampler.min_p))
+                    nf_sampler_params_arr = mx.array(_nf_params, dtype=mx.float32)
                     mx.eval(nf_sampler_params_arr)
                 nf_prefetched_rng: tuple[
                     int, int, bool, mx.array, mx.array | None, mx.array | None
@@ -10195,11 +10298,7 @@ def generate_block_draft(
                         anchor_prefetched = False
                         _cur_anchor = anchor
                         _want_fa_now = bool(
-                            not draft_sampler.greedy
-                            and fused_sampled_accept_on
-                            and adapter._can_compile_verify
-                            and sampled_read_plan is not None
-                            and sampled_read_plan != GREEDY_STEP_READ_PLAN
+                            _want_fused_accept_capable
                             and verify_width >= 2
                         )
                         _const_nf_w = bool(
@@ -10339,11 +10438,59 @@ def generate_block_draft(
                                     anchor_prefetched = True
                                     adapter.prefetch_ple_anchor(anchor)
                             used_gpu_chain = False
+
+                            def _draw_chain_rng() -> tuple[mx.array | None, mx.array | None, mx.array | None]:
+                                nonlocal nf_prefetched_rng
+                                if draft_sampler.greedy:
+                                    return None, None, None
+                                if (
+                                    nf_prefetched_rng is not None
+                                    and nf_prefetched_rng[0] == propose_width
+                                    and nf_prefetched_rng[1] == verify_width
+                                    and nf_prefetched_rng[2] == _want_fa_now
+                                ):
+                                    _, _, _, u_p, u_a, u_s = nf_prefetched_rng
+                                    nf_prefetched_rng = None
+                                    return u_p, u_a, u_s
+                                nf_prefetched_rng = None
+                                u_p = mx.array(
+                                    rng.random(propose_width - 1).astype(np.float32),
+                                    dtype=mx.float32,
+                                )
+                                u_a = (
+                                    mx.array(
+                                        rng.random(verify_width - 1).astype(np.float32),
+                                        dtype=mx.float32,
+                                    )
+                                    if _want_fa_now
+                                    else None
+                                )
+                                u_s = (
+                                    mx.array(rng.random(1).astype(np.float32), dtype=mx.float32)
+                                    if _want_fa_now
+                                    else None
+                                )
+                                return u_p, u_a, u_s
+
+                            _use_device_chain = bool(
+                                can_gpu_chain_propose
+                                and propose_width >= 2
+                                and verify_width >= 2
+                                and (
+                                    draft_sampler.greedy
+                                    or nf_sampler_params_arr is not None
+                                )
+                            )
                             if pending_obs is not None:
                                 p_taps, p_pos, p_keep = pending_obs
                                 pending_obs = None
                                 p_rows_n = int(p_taps.shape[0])
-                                if 1 <= p_rows_n <= want_ring_headroom and p_rows_n >= int(p_keep):
+                                ring_fits_fused = ring.bounded or (p_pos + p_rows_n) <= ring.capacity
+                                if (
+                                    1 <= p_rows_n <= want_ring_headroom
+                                    and p_rows_n >= int(p_keep)
+                                    and ring_fits_fused
+                                ):
                                     ring.end = p_pos + p_keep
                                     if (
                                         ring.bounded
@@ -10351,39 +10498,8 @@ def generate_block_draft(
                                         and (ring.end - ring.start) > ring.window
                                     ):
                                         ring.start = ring.end - ring.window
-                                    if (
-                                        can_gpu_chain_propose
-                                        and propose_width >= 2
-                                        and verify_width >= 2
-                                        and (draft_sampler.greedy or (_want_fa_now and nf_sampler_params_arr is not None))
-                                    ):
-                                        if not draft_sampler.greedy:
-                                            if (
-                                                nf_prefetched_rng is not None
-                                                and nf_prefetched_rng[0] == propose_width
-                                                and nf_prefetched_rng[1] == verify_width
-                                                and nf_prefetched_rng[2] == _want_fa_now
-                                            ):
-                                                _, _, _, u_prop_arr, u_acc_round, u_smp_round = (
-                                                    nf_prefetched_rng
-                                                )
-                                                nf_prefetched_rng = None
-                                            else:
-                                                nf_prefetched_rng = None
-                                                u_prop_arr = mx.array(
-                                                    rng.random(propose_width - 1).astype(np.float32),
-                                                    dtype=mx.float32,
-                                                )
-                                                u_acc_round = mx.array(
-                                                    rng.random(verify_width - 1).astype(np.float32),
-                                                    dtype=mx.float32,
-                                                )
-                                                u_smp_round = mx.array(
-                                                    rng.random(1).astype(np.float32),
-                                                    dtype=mx.float32,
-                                                )
-                                        else:
-                                            u_prop_arr = None
+                                    if _use_device_chain:
+                                        u_prop_arr, u_acc_round, u_smp_round = _draw_chain_rng()
                                         (
                                             gpu_block_ids_mx,
                                             chain_toks,
@@ -10437,7 +10553,34 @@ def generate_block_draft(
                                     drafter_rt.observe(
                                         ring, p_taps[:p_keep], position=p_pos, sync=False
                                     )
-                                    if _pass_prop_hk:
+                                    if _use_device_chain:
+                                        u_prop_arr, u_acc_round, u_smp_round = _draw_chain_rng()
+                                        (
+                                            gpu_block_ids_mx,
+                                            chain_toks,
+                                            gpu_cand_ids_mx,
+                                            gpu_q_probs_mx,
+                                        ) = drafter_rt.propose_chain(
+                                            ring,
+                                            anchor,
+                                            greedy=draft_sampler.greedy,
+                                            uniforms=u_prop_arr,
+                                            sampler_params=nf_sampler_params_arr,
+                                            candidates=candidates_arg,
+                                            quiet=propose_quiet,
+                                            block_size_override=propose_width,
+                                            on_submitted=(_propose_housekeeping if _pass_prop_hk else None),
+                                            should_stop=abort_check,
+                                        )
+                                        active_drafts = chain_toks[1:verify_width]
+                                        active_q_rows = []
+                                        extra_draft_tok_nf = (
+                                            int(chain_toks[verify_width])
+                                            if len(chain_toks) > verify_width
+                                            else None
+                                        )
+                                        used_gpu_chain = True
+                                    elif _pass_prop_hk:
                                         proposal = drafter_rt.propose(
                                             ring,
                                             anchor,
@@ -10455,6 +10598,33 @@ def generate_block_draft(
                                             quiet=propose_quiet,
                                             block_size_override=propose_width,
                                         )
+                            elif _use_device_chain:
+                                u_prop_arr, u_acc_round, u_smp_round = _draw_chain_rng()
+                                (
+                                    gpu_block_ids_mx,
+                                    chain_toks,
+                                    gpu_cand_ids_mx,
+                                    gpu_q_probs_mx,
+                                ) = drafter_rt.propose_chain(
+                                    ring,
+                                    anchor,
+                                    greedy=draft_sampler.greedy,
+                                    uniforms=u_prop_arr,
+                                    sampler_params=nf_sampler_params_arr,
+                                    candidates=candidates_arg,
+                                    quiet=propose_quiet,
+                                    block_size_override=propose_width,
+                                    on_submitted=(_propose_housekeeping if _pass_prop_hk else None),
+                                    should_stop=abort_check,
+                                )
+                                active_drafts = chain_toks[1:verify_width]
+                                active_q_rows = []
+                                extra_draft_tok_nf = (
+                                    int(chain_toks[verify_width])
+                                    if len(chain_toks) > verify_width
+                                    else None
+                                )
+                                used_gpu_chain = True
                             else:
                                 if _pass_prop_hk:
                                     proposal = drafter_rt.propose(
@@ -11140,7 +11310,7 @@ def generate_block_draft(
             "tap_capture_mode": (
                 adapter.tap_capture_mode
                 if adapter.is_widened
-                else (adapter.tap_mode or "layer_hidden")
+                else (getattr(adapter, "tap_mode", None) or "layer_hidden")
             ),
             "prefill_tokens_completed": int(adapter.prefill_tokens_completed),
             "prefill_native_steps": getattr(adapter, "prefill_native_steps", None),
