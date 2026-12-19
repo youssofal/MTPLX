@@ -588,3 +588,130 @@ def test_dflash2_fused_round_3d_logits_penalized_accept() -> None:
         frequency_penalty=0.25,
     )
     assert 0 <= out_s.accepted <= 3 and 0 <= out_s.next_token < 4
+
+
+def test_dflash2_top_k_zero_penalized_support_parity_bf16_and_fp16(monkeypatch) -> None:
+    """P1 #789: sampled top_k <= 0 in DFlash2 verify, bonus, and steered draw
+    must widen raw BF16/FP16 logits to FP32/FP64 before subtracting penalties
+    and any steering overlay, matching serial AR and MTP support bit-for-bit."""
+    from mtplx import block_draft
+    from mtplx.sampling import SparseDistribution
+    from mtplx.server.openai import _generation_params
+    from tests.test_penalty_request_wiring import _params_state
+    from tests.tiny_mtpk import tiny_mtpk_runtime
+
+    cases = [
+        (mx.bfloat16, 14.9375, 0.1, 1.0),
+        (mx.float16, 14.7578125, 0.3, 0.9498929463217098),
+        (mx.float32, 14.9375, 0.1, 1.0),
+    ]
+    for dt, low, pen, expected_p0 in cases:
+        raw = (18.0, low, -1.0, -2.0)
+        row = mx.array(raw, dtype=dt)
+        for pp, fp in ((pen, 0.0), (0.0, pen)):
+            _, cfg, _ = _generation_params(
+                _params_state(),
+                prompt_token_count=1,
+                max_tokens=64,
+                temperature=1.0,
+                top_k=0,
+                top_p=0.95,
+                presence_penalty=pp,
+                frequency_penalty=fp,
+            )
+            assert cfg.top_k == 0 and (cfg.presence_penalty, cfg.frequency_penalty) == (pp, fp)
+            serial_dist = gen._distribution_from_mlx_logits(row, cfg, token_counts={0: 1})
+            assert abs(float(serial_dist[0]) - expected_p0) <= 1e-8
+
+            # Verify both 2D and 3D logits in _accept_verify_step_penalized match serial P(0) and support.
+            for logits in (mx.stack([row, row]), mx.stack([row, row])[None]):
+                result = bd_serve._accept_verify_step_penalized(
+                    [0],
+                    [SparseDistribution.one_hot(0, 4)],
+                    logits,
+                    bd_serve._to_sampler(cfg),
+                    np.random.default_rng(0),
+                    committed_tokens=[0],
+                    presence_penalty=pp,
+                    frequency_penalty=fp,
+                )
+                assert abs(result.accept_probabilities[0] - float(serial_dist[0])) <= 1e-12
+                if expected_p0 == 1.0:
+                    assert result.accept_probabilities[0] == 1.0
+
+            # Bonus row (position after accepted draft 0) must also apply penalties after widening.
+            lead_row = mx.array((20.0, -5.0, -5.0, -5.0), dtype=dt)
+            bonus_logits = mx.stack([lead_row, row])
+            bonus_seen = {
+                bd_serve._accept_verify_step_penalized(
+                    [0],
+                    [SparseDistribution.one_hot(0, 4)],
+                    bonus_logits,
+                    bd_serve._to_sampler(cfg),
+                    np.random.default_rng(seed),
+                    committed_tokens=[],
+                    presence_penalty=pp,
+                    frequency_penalty=fp,
+                ).next_token
+                for seed in range(120)
+            }
+            if expected_p0 == 1.0:
+                assert bonus_seen == {0}
+            else:
+                assert 1 in bonus_seen and bonus_seen <= {0, 1}
+
+            # Steered draw (with and without penalty_overlay) must match serial dense distribution exactly.
+            for overlay in (None, {2: 1.0e4}):
+                want_steered = gen._distribution_from_mlx_logits(
+                    row, cfg, token_counts={0: 1}, penalty_overlay=overlay
+                )
+                got_steered = bd_serve._dense_dist_from_raw_row(
+                    row, cfg, token_counts={0: 1}, penalty_overlay=overlay
+                )
+                assert np.allclose(got_steered, want_steered, atol=0.0, rtol=0.0)
+                steered_seen = {
+                    bd_serve._sample_single_row(
+                        row,
+                        bd_serve._to_sampler(cfg),
+                        np.random.default_rng(seed),
+                        penalty_overlay=overlay,
+                        token_counts={0: 1},
+                        presence_penalty=pp,
+                        frequency_penalty=fp,
+                    )
+                    for seed in range(120)
+                }
+                if expected_p0 == 1.0:
+                    assert steered_seen == {0}
+                else:
+                    assert 1 in steered_seen and steered_seen <= {0, 1}
+
+            # End-to-end BF16 parity on seed 6: AR == MTP == block == [0, 0].
+            if dt == mx.bfloat16:
+                rt, model = tiny_mtpk_runtime(mtp_token=0)
+                model._logits = lambda n, r=row: mx.broadcast_to(r[None, None], (1, n, 4))
+                kw = dict(max_tokens=2, seed=6, sampler=cfg, stop_token_ids=set())
+                spec = dict(
+                    speculative_depth=3,
+                    mtp_history_policy="committed",
+                    verify_strategy="capture_commit",
+                )
+                ar = gen.generate_ar(rt, [3], **kw)
+                mtp = gen.generate_mtpk(rt, [3], speculation_mode="mtp", **spec, **kw)
+                drafter, adapter_cls = _make_stub_block_drafter(
+                    (12.0, -10.0, -10.0, -10.0), block_size=4
+                )
+                ad = adapter_cls(raw)
+                ad._row = row
+                with monkeypatch.context() as m:
+                    m.setattr(bd_serve, "BlockDraftTargetAdapter", lambda *a, **k: ad)
+                    m.setattr(
+                        block_draft, "resolve_block_drafter_path", lambda *a, **k: "/fake/drafter"
+                    )
+                    m.setattr(
+                        block_draft, "load_or_cached_block_drafter", lambda *a, **k: drafter
+                    )
+                    block = gen.generate_mtpk(
+                        rt, [3], speculation_mode="block-drafter", **spec, **kw
+                    )
+                assert ar.tokens == mtp.tokens == block.tokens == [0, 0]

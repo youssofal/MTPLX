@@ -7731,16 +7731,84 @@ def restore_block_draft_ring_snapshot(
     return ring
 
 
+def _dense_dist_from_raw_row(
+    row_1d: mx.array,
+    cfg: SamplerConfig,
+    *,
+    token_counts: Mapping[int, int] | None = None,
+    penalty_overlay: Mapping[int, float] | None = None,
+    where: str = "block_draft.verify",
+) -> np.ndarray:
+    """Host-widened dense target distribution matching ``generation._distribution_from_mlx_logits``.
+
+    Widens raw BF16/FP16/FP32 logits to float32 -> float64 before applying
+    presence/frequency penalties and any steering overlay, preserving Class B
+    support parity with serial AR/MTP when ``top_k <= 0``.
+    """
+    row_f32 = row_1d.reshape(-1).astype(mx.float32)
+    mx.eval(row_f32)
+    row_np = np.asarray(row_f32, dtype=np.float32).astype(np.float64)
+    if np.any(np.isnan(row_np)) or not np.isfinite(float(np.max(row_np))):
+        raise non_finite_logits_error(row_np, where)
+    filtered_overlay: dict[int, float] | None = None
+    if penalty_overlay:
+        vocab = int(row_np.shape[-1])
+        filtered_overlay = {
+            int(tid): float(val)
+            for tid, val in penalty_overlay.items()
+            if 0 <= int(tid) < vocab
+        }
+        if not filtered_overlay:
+            filtered_overlay = None
+    return distribution_from_logits(
+        row_np,
+        cfg,
+        token_counts=token_counts,
+        penalty_overlay=filtered_overlay,
+    )
+
+
 def _sample_single_row(
     logits_1d: mx.array,
     sampler: Sampler,
     rng: np.random.Generator,
     *,
     penalty_overlay: Mapping[int, float] | None = None,
+    token_counts: Mapping[int, int] | None = None,
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
 ) -> int:
     vocab = int(logits_1d.shape[-1])
+    counts_active = bool(token_counts) and (
+        presence_penalty != 0.0 or frequency_penalty != 0.0
+    )
+    if not sampler.greedy and sampler.top_k <= 0:
+        cfg = SamplerConfig(
+            temperature=float(sampler.temperature),
+            top_p=float(sampler.top_p),
+            top_k=int(sampler.top_k),
+            presence_penalty=float(presence_penalty),
+            frequency_penalty=float(frequency_penalty),
+        )
+        probs = _dense_dist_from_raw_row(
+            logits_1d,
+            cfg,
+            token_counts=token_counts if counts_active else None,
+            penalty_overlay=penalty_overlay,
+            where="block_draft.steered" if penalty_overlay else "block_draft.prefill",
+        )
+        return int(rng.choice(vocab, p=probs))
+    if counts_active:
+        logits_1d = apply_penalties_mlx(
+            logits_1d.reshape(-1),
+            token_counts,
+            presence_penalty,
+            frequency_penalty,
+        )
     if penalty_overlay:
-        logits_np = np.asarray(logits_1d.astype(mx.float32), dtype=np.float32).copy()
+        logits_np = np.asarray(
+            logits_1d.reshape(-1).astype(mx.float32), dtype=np.float32
+        ).copy()
         if not np.all(np.isfinite(logits_np)):
             raise non_finite_logits_error(logits_np, "block_draft.steered")
         for tid, val in penalty_overlay.items():
@@ -7761,14 +7829,8 @@ def _sample_single_row(
                 "block_draft.prefill",
             )
         return int(chosen[0].item())
-    if sampler.top_k > 0:
-        row = target_rows(logits_1d[None], sampler)[0]
-        return int(rng.choice(row.token_ids, p=row.probs))
-    probs = distribution_from_logits(
-        np.asarray(logits_1d.astype(mx.float32)),
-        _to_sampler_config(sampler),
-    )
-    return int(rng.choice(vocab, p=probs))
+    row = target_rows(logits_1d.reshape(1, vocab), sampler)[0]
+    return int(rng.choice(row.token_ids, p=row.probs))
 
 
 def _accept_verify_step(
@@ -7842,7 +7904,13 @@ def _accept_verify_step_penalized(
     rows_2d = logits[0] if logits.ndim == 3 else logits
     counts: Counter[int] = Counter(int(t) for t in committed_tokens)
     accept_probs: list[float] = []
-    cfg = _to_sampler_config(sampler)
+    cfg = SamplerConfig(
+        temperature=float(sampler.temperature),
+        top_p=float(sampler.top_p),
+        top_k=int(sampler.top_k),
+        presence_penalty=float(presence_penalty),
+        frequency_penalty=float(frequency_penalty),
+    )
 
     def _penalized_row(row_idx: int) -> mx.array:
         row = rows_2d[row_idx]
@@ -7850,20 +7918,24 @@ def _accept_verify_step_penalized(
             return apply_penalties_mlx(row, counts, presence_penalty, frequency_penalty)
         return row
 
-    def _sparse_dist(row_1d: mx.array) -> SparseDistribution:
+    def _sparse_dist(row_idx: int) -> SparseDistribution:
         if sampler.top_k > 0:
-            dist = target_rows(row_1d[None], sampler)[0]
+            pen = _penalized_row(row_idx)
+            dist = target_rows(pen[None], sampler)[0]
             if not np.all(np.isfinite(dist.probs)):
                 raise non_finite_logits_error(
-                    np.asarray(row_1d.astype(mx.float32)), "block_draft.verify"
+                    np.asarray(pen.astype(mx.float32)), "block_draft.verify"
                 )
             return dist
-        row_np = np.asarray(row_1d.astype(mx.float32))
-        if not np.all(np.isfinite(row_np)):
-            raise non_finite_logits_error(row_np, "block_draft.verify")
-        dense = distribution_from_logits(row_np, cfg)
+        raw_row = rows_2d[row_idx]
+        dense = _dense_dist_from_raw_row(
+            raw_row,
+            cfg,
+            token_counts=counts if counts else None,
+            where="block_draft.verify",
+        )
         nz = np.flatnonzero(dense > 0).astype(np.int64, copy=False)
-        return SparseDistribution(nz, dense[nz], int(row_np.shape[-1]))
+        return SparseDistribution(nz, dense[nz], int(dense.shape[-1]))
 
     if sampler.greedy:
         for i, d in enumerate(drafts):
@@ -7892,8 +7964,7 @@ def _accept_verify_step_penalized(
         return ChainOutcome(len(drafts), int(chosen[0].item()), tuple(accept_probs))
 
     for i, d in enumerate(drafts):
-        pen = _penalized_row(i)
-        p_row = _sparse_dist(pen)
+        p_row = _sparse_dist(i)
         q_row = q_rows[i]
         alpha = acceptance_probability(p_row, q_row, int(d))
         accept_probs.append(alpha)
@@ -7903,8 +7974,7 @@ def _accept_verify_step_penalized(
                 i, sample_from_distribution(replacement, rng), tuple(accept_probs)
             )
         counts[int(d)] += 1
-    bonus_pen = _penalized_row(len(drafts))
-    p_bonus = _sparse_dist(bonus_pen)
+    p_bonus = _sparse_dist(len(drafts))
     return ChainOutcome(
         len(drafts), sample_from_distribution(p_bonus, rng), tuple(accept_probs)
     )
@@ -9072,15 +9142,14 @@ def generate_block_draft(
             if ring is not None and row_tap is not None:
                 drafter_rt.observe(ring, row_tap, position=pos_now, sync=False)
             overlay = guard.overlay_for(tokens) if guard is not None else None
-            if penalties_active and tokens:
-                row_logits = apply_penalties_mlx(
-                    row_logits, Counter(tokens), presence_penalty, frequency_penalty
-                )
             tok_int = _sample_single_row(
                 row_logits,
                 draft_sampler,
                 rng,
                 penalty_overlay=overlay,
+                token_counts=Counter(tokens) if (penalties_active and tokens) else None,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
             )
             tokens.append(tok_int)
             if tree_active:
