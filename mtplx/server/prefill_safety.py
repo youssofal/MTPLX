@@ -42,7 +42,9 @@ def prompt_scoring_growth(
 
     runtime = state.runtime
     args = srv._runtime_text_args(runtime)
-    geometry = srv._admission_geometry(state, prefill_width=width)
+    geometry = srv._admission_geometry(
+        state, prefill_width=width, include_block_draft_ring=False
+    )
     plan = getattr(state, "memory_plan", None)
     draft_bytes = int(getattr(plan, "mtp_history_bytes_per_token", 0) or 0)
     if srv._runtime_has_qsa_indexer(runtime):
@@ -419,6 +421,7 @@ def make_prefill_system_guard(
     priced: Mapping[str, Any] | None,
     prompt_scoring: bool = False,
     own_session_shed: Any = None,
+    include_block_draft_ring: bool = True,
 ):
     from mtplx.server import openai as srv
 
@@ -429,10 +432,18 @@ def make_prefill_system_guard(
                 state, prompt_tokens=prompt_tokens, width=chunk_tokens
             )
         reserve = srv._prefill_chunk_reserve_bytes(
-            state, prompt_tokens=prompt_tokens, chunk_tokens=chunk_tokens, priced=priced
+            state,
+            prompt_tokens=prompt_tokens,
+            chunk_tokens=chunk_tokens,
+            priced=priced,
+            include_block_draft_ring=include_block_draft_ring,
         )
         after_forward = srv._prefill_after_forward_plan(
-            state, prompt_tokens=prompt_tokens, chunk_tokens=chunk_tokens, priced=priced
+            state,
+            prompt_tokens=prompt_tokens,
+            chunk_tokens=chunk_tokens,
+            priced=priced,
+            include_block_draft_ring=include_block_draft_ring,
         )
         if prompt_scoring:
             # Only completed scoring progress proves the head is finished.

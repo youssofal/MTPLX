@@ -748,7 +748,7 @@ class StaticContextRing:
             )
         else:
             self.layer_windows = (self.window,) * self.num_layers
-        self.capacity = max(self.layer_capacities) if self.layer_capacities else max(1, int(capacity))
+        self.capacity = self._effective_capacity(self.layer_capacities) if self.layer_capacities else max(1, int(capacity))
         self.dtype = dtype
         self.start = 0
         self.end = 0
@@ -759,13 +759,34 @@ class StaticContextRing:
         self.values: list[mx.array] = []
         self._allocate(self.layer_capacities, self.dtype)
 
+    def _effective_capacity(self, caps: Sequence[int]) -> int:
+        if not caps:
+            return 1
+        if not self.bounded:
+            unbounded_caps = [
+                int(c) for c, win in zip(caps, self.layer_windows) if win is None
+            ]
+            if unbounded_caps:
+                return min(unbounded_caps)
+        return max(int(c) for c in caps)
+
+    @property
+    def unbounded_capacity(self) -> int:
+        return self._effective_capacity(self.layer_capacities)
+
+    def fits_fused_observe(self, prev_pos: int, n_rows: int) -> bool:
+        """True when writing ``n_rows`` starting at ``prev_pos`` cannot wrap live full-layer history."""
+        if self.bounded:
+            return True
+        return (int(prev_pos) + int(n_rows) - int(self.start)) <= self.unbounded_capacity
+
     def _allocate(self, capacities: int | Sequence[int], dtype: mx.Dtype) -> None:
         if isinstance(capacities, int):
             caps = (max(1, int(capacities)),) * self.num_layers
         else:
             caps = tuple(max(1, int(c)) for c in capacities)
         self.layer_capacities = caps
-        self.capacity = max(caps) if caps else 1
+        self.capacity = self._effective_capacity(caps)
         self.dtype = dtype
         self.keys = [
             mx.zeros((1, self.num_kv_heads, cap, self.head_dim), dtype=dtype)
@@ -886,7 +907,7 @@ class StaticContextRing:
         if grown_arrays:
             mx.eval(*grown_arrays)
             self.layer_capacities = tuple(new_caps)
-            self.capacity = max(self.layer_capacities)
+            self.capacity = self._effective_capacity(self.layer_capacities)
             self.keys = new_keys
             self.values = new_values
             self.allocations += 1
@@ -1174,7 +1195,7 @@ class FastBlockDrafterRuntime:
                 else unbounded_cap
                 for layer in self.spec.layers
             )
-            cap = max(layer_caps) if layer_caps else unbounded_cap
+            cap = unbounded_cap
         ring_dtype = self._default_ring_dtype() if dtype is None else dtype
         ring = StaticContextRing(
             num_layers=self.spec.num_layers,
@@ -2555,6 +2576,32 @@ class FastBlockDrafterRuntime:
         n_layers = int(ring.num_layers)
         if not greedy and (uniforms is None or sampler_params is None):
             raise ValueError("propose_with_observe_chain(greedy=False) requires uniforms and sampler_params")
+        if not ring.fits_fused_observe(prev_pos, n_obs):
+            # Straddling an unbounded full-attention layer capacity boundary
+            # would wrap rejected rows over committed prefix slots; fall back
+            # to committed-only observe + device propose_chain.
+            keep = max(0, min(n_obs, int(ring.end) - int(prev_pos)))
+            if keep > 0:
+                if ring.initialized and int(ring.end) > int(prev_pos):
+                    ring.end = int(prev_pos)
+                committed_taps = (
+                    prev_taps_3d[:keep]
+                    if prev_taps_3d.ndim == 2
+                    else prev_taps_3d[:, :keep, :]
+                )
+                self.observe(ring, committed_taps, position=int(prev_pos), sync=False)
+            return self.propose_chain(
+                ring,
+                anchor,
+                greedy=greedy,
+                uniforms=uniforms,
+                sampler_params=sampler_params,
+                candidates=candidates,
+                quiet=quiet,
+                block_size_override=block_size_override,
+                on_submitted=on_submitted,
+                should_stop=should_stop,
+            )
 
         dirty: list[mx.array] = []
         prev_pos_arr, d0 = _write_i32_slot(self._scalar_i32_slots, "prev_pos", (1,), (int(prev_pos),))
@@ -2742,6 +2789,26 @@ class FastBlockDrafterRuntime:
         )
         n_obs = int(prev_taps_3d.shape[0] if prev_taps_3d.ndim == 2 else prev_taps_3d.shape[1])
         n_layers = int(ring.num_layers)
+        if not ring.fits_fused_observe(prev_pos, n_obs):
+            keep = max(0, min(n_obs, int(ring.end) - int(prev_pos)))
+            if keep > 0:
+                if ring.initialized and int(ring.end) > int(prev_pos):
+                    ring.end = int(prev_pos)
+                committed_taps = (
+                    prev_taps_3d[:keep]
+                    if prev_taps_3d.ndim == 2
+                    else prev_taps_3d[:, :keep, :]
+                )
+                self.observe(ring, committed_taps, position=int(prev_pos), sync=False)
+            return self.propose(
+                ring,
+                anchor,
+                candidates=candidates,
+                quiet=quiet,
+                block_size_override=block_size_override,
+                on_submitted=on_submitted,
+                should_stop=should_stop,
+            )
 
         dirty: list[mx.array] = []
         prev_pos_arr, d0 = _write_i32_slot(self._scalar_i32_slots, "prev_pos", (1,), (int(prev_pos),))

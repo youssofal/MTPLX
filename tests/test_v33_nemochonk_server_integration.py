@@ -905,6 +905,7 @@ def test_memory_plan_exact_nemochonk_geometry_and_128gb_fit() -> None:
     from mtplx.memory_plan import (
         GIB,
         block_drafter_memory_bytes,
+        block_drafter_weights_bytes,
         dense_kv_bytes_per_token_from_config,
         gdn_state_bytes_from_config,
         mtp_history_bytes_per_token_from_config,
@@ -941,9 +942,9 @@ def test_memory_plan_exact_nemochonk_geometry_and_128gb_fit() -> None:
         assert block_drafter_memory_bytes(cfg) == int(0.80 * GIB)
 
     drafter_bytes = (
-        block_drafter_memory_bytes(raw_cfg, drafter_path=REAL_DFLASH2_SNAPSHOT)
+        block_drafter_weights_bytes(raw_cfg, drafter_path=REAL_DFLASH2_SNAPSHOT)
         if REAL_DFLASH2_SNAPSHOT.is_dir()
-        else block_drafter_memory_bytes(raw_cfg)
+        else block_drafter_weights_bytes(raw_cfg)
     )
     assert 600 * 1024**2 <= drafter_bytes <= 1_100 * 1024**2
 
@@ -1434,3 +1435,473 @@ def test_nemochonk_declines_propagate_to_health_without_warmup_leak() -> None:
     finally:
         sites.reset_prefill_steps()
         nm.reset_nemochonk_decline_counters()
+
+
+def test_nemochonk_96gb_1m_preadmission_reaches_mtp_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 #2a: 96 GB 1M request resolves MTP fallback before admission (no premature 507)."""
+    import contextlib
+    import io
+    import os
+    from types import SimpleNamespace as NS
+    from unittest.mock import patch
+
+    from mtplx import block_draft as bd, generation as gen, memory_plan as mp, profiles, runtime as rt_mod
+    from mtplx.backends.descriptors import descriptor_from_runtime
+    from mtplx.block_draft import serve_loop as sl
+    from mtplx.engine_session import model_weights_bytes
+    from mtplx.models import nemochonk as nm
+    from mtplx.server import openai as s
+    from mtplx.tokenizers.tekken_v15 import TekkenV15Tokenizer
+    from tests.test_server_openai import _fake_state
+
+    if REAL_NANO_SNAPSHOT.is_dir() and REAL_DFLASH2_SNAPSHOT.is_dir():
+        snap = REAL_NANO_SNAPSHOT
+        cfg = rt_mod.load_config(snap)
+        bd_path = sl.resolve_block_drafter_path(snap)
+        w_bytes = int(model_weights_bytes(snap))
+    else:
+        snap = tmp_path / "nano_96g_snap"
+        snap.mkdir()
+        _make_minimal_tekken_json(snap / "tekken.json", vocab_size=256)
+        cfg = _tiny_nano_params(256)
+        cfg["hybrid_layer_pattern"] = (
+            "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+        )
+        cfg["head_dim"] = 256
+        cfg["n_kv_heads"] = 1
+        cfg["max_position_embeddings"] = 1_048_576
+        cfg["dsa"]["head_dim"] = 128
+        cfg["gdp"].update(n_qk_heads=24, n_v_heads=24, qk_head_dim=128, v_head_dim=64)
+        cfg["mtp"]["dsa"]["head_dim"] = 128
+        (snap / "params.json").write_text(json.dumps(cfg), encoding="utf-8")
+        bd_path = None
+        w_bytes = 62_831_884_288
+
+    tok = TekkenV15Tokenizer.from_file(snap, use_cache=False)
+    st = _fake_state()
+    st.args = args = s.parse_args(["--model", str(snap), "--warmup-tokens", "0"])
+    st.profile = profiles.get_profile(args.profile)
+    st.context_window = st.model_context_window_max = 1_048_576
+    st.runtime = rt = rt_mod.MTPLXRuntime(
+        NS(args=nm.ModelArgs.from_dict(cfg)),
+        tok,
+        snap,
+        True,
+        rt_mod.MTPContract(),
+        backend_id="nemochonk",
+        config=cfg,
+    )
+    st.backend_descriptor = descriptor_from_runtime(rt, args)
+    st.requests_completed = 0
+    st.begin_foreground = st.end_foreground = lambda: None
+
+    env: dict[str, str] = {}
+    profiles.apply_profile_env(
+        args.profile,
+        environ=env,
+        runtime_env_overrides=s._server_runtime_env_overrides(args, None),
+    )
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    rt_mod._export_derived_model_geometry(cfg)
+    gb = mp.GIB
+    wt = 780_773_888
+    monkeypatch.setenv("MTPLX_CONTEXT_WINDOW_TOKENS", "1048576")
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", str(96 * gb))
+
+    cap = mp.usable_engine_bytes(96 * gb)
+    st.block_drafter_loaded_bytes = rt.block_drafter_bytes = wt
+    st.block_drafter_active = True
+    st.block_drafter_path = str(bd_path) if bd_path is not None else str(tmp_path)
+    st.metal_memory_caps = {"memory_limit_bytes": cap}
+    st.allow_swap = False
+
+    pt, fixed = mp.block_drafter_ring_linear_terms(cfg, drafter_path=bd_path)
+    tap_bytes = mp.block_drafter_prefill_transient_bytes(cfg, drafter_path=bd_path)
+    base_kw = dict(
+        total_ram_bytes=96 * gb,
+        model_weights_bytes=w_bytes,
+        model_max_context=1_048_576,
+        kv_bytes_per_token=mp.dense_kv_bytes_per_token_from_config(cfg),
+        kv_quantization="off",
+        mtp_history_bytes_per_token=mp.mtp_history_bytes_per_token_from_config(cfg),
+        fixed_cache_bytes=mp.gdn_state_bytes_from_config(cfg),
+        usable_bytes_override=cap,
+    )
+    current = mp.plan_memory(
+        **base_kw,
+        block_drafter_bytes=wt,
+        block_drafter_ring_bytes_per_token=pt,
+        block_drafter_ring_fixed_bytes=fixed,
+        block_drafter_tap_transient_bytes=tap_bytes,
+    )
+    control = mp.plan_memory(**base_kw, block_drafter_bytes=wt)
+    assert current.context_window_fit < 1_048_576
+    assert control.context_window_fit == 1_048_576
+    rt._block_drafter_max_fit_tokens = st.block_drafter_max_fit_tokens = (
+        current.context_window_fit
+    )
+
+    # Active reading simulates loaded weights + loaded drafter + 2 prior 900K rings.
+    active = (
+        58_516_754_878
+        + wt
+        + 2 * mp.block_drafter_ring_bytes(cfg, context_len=900_128, drafter_path=bd_path)
+    )
+
+    class _StopBeforeForward(BaseException):
+        pass
+
+    def _stop(*_a, **_kw):
+        raise _StopBeforeForward
+
+    rt.make_cache = rt.model.make_cache = _stop
+    projected_by_plan: list[int] = []
+    drafter_patch = (
+        contextlib.nullcontext()
+        if bd_path is not None
+        else patch("mtplx.block_draft.resolve_block_drafter_path", return_value=tmp_path)
+    )
+    for plan in (current, control):
+        st.memory_plan = plan
+        ob: dict[str, object] = {}
+        with (
+            drafter_patch,
+            patch.object(mx, "load", side_effect=AssertionError("no model reads")),
+            patch.object(s, "_begin_smart_fan_request", return_value=None),
+            patch.object(s, "_end_smart_fan_request", return_value=None),
+            patch.object(s, "_safe_stdout_print", return_value=None),
+            patch.object(s, "_read_system_memory", return_value=None),
+            patch.object(s, "_release_allocator_pool"),
+            patch.object(s, "_engine_idle_temporaries_bytes", return_value=0),
+            patch.object(mx, "get_active_memory", return_value=active),
+            patch.object(
+                s,
+                "_mlx_memory_stats_live",
+                return_value={"ok": True, "active_memory_bytes": active, "cache_memory_bytes": 0},
+            ),
+            patch.object(s, "_footprint_floor", return_value=(active, {})),
+            patch.object(bd, "load_or_cached_block_drafter", side_effect=_stop),
+            patch.object(
+                gen, "_maybe_generate_block_draft", wraps=gen._maybe_generate_block_draft
+            ) as dispatch_spy,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with pytest.raises(_StopBeforeForward):
+                s._run_generation(
+                    st,
+                    [61] * 1_048_448,
+                    max_tokens=128,
+                    temperature=None,
+                    top_p=None,
+                    top_k=None,
+                    seed=42,
+                    request_observability=ob,
+                )
+        assert dispatch_spy.call_count == 1
+        assert dispatch_spy.call_args.kwargs["bypass_out"] == {
+            "reason": "block_draft_memory_fallback_mtp",
+            "requested_speculation_mode": "auto",
+            "executed_speculation_mode": "mtp",
+        }
+        receipt = ob["prefill_admission_shed"]
+        assert isinstance(receipt, dict)
+        assert not receipt.get("refused")
+        proj = int(receipt["projected_bytes_after"])
+        assert proj <= cap
+        projected_by_plan.append(proj)
+
+    # Current plan excluding unused ring + tap matches weight-only control exactly.
+    assert projected_by_plan[0] == projected_by_plan[1]
+    assert projected_by_plan[0] / gb == pytest.approx(70.1467, abs=0.05)
+
+    # Shorter requests within block_drafter_max_fit_tokens still price DFlash2 ring + tap.
+    st.memory_plan = current
+    geom_bd = s._admission_geometry(st, include_block_draft_ring=True)
+    geom_mtp = s._admission_geometry(st, include_block_draft_ring=False)
+    assert geom_bd.aux_bytes_per_token - geom_mtp.aux_bytes_per_token == pt
+    assert geom_bd.resident_fixed_bytes - geom_mtp.resident_fixed_bytes == fixed
+    assert geom_bd.flat_transient_bytes - geom_mtp.flat_transient_bytes == tap_bytes
+
+
+def test_nemochonk_unbounded_ring_supersession_and_session_eviction(tmp_path: Path) -> None:
+    """P0 #2b: 6-turn session retains <=1 unbounded ring, 0 clones on exclusive hits, 0 bytes after release."""
+    import contextlib
+    import io
+    from unittest.mock import patch
+
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    from mtplx import block_draft as bd, generation as gen, profiles, runtime as rt_mod
+    from mtplx.backends.descriptors import descriptor_from_runtime
+    from mtplx.block_draft.runtime import StaticContextRing
+    from mtplx.models import nemochonk as nm
+    from mtplx.server import openai as s
+    from mtplx.session_bank import SessionBank
+    from mtplx.tokenizers.tekken_v15 import TekkenV15Tokenizer
+    from tests.test_server_openai import _fake_state
+    from tests.test_v33_n8_nemochonk_dflash2 import (
+        BlockDrafter,
+        FastBlockDrafterRuntime,
+        TargetHead,
+        _nano_dflash2_config,
+        spec_from_config,
+    )
+    from tests.test_v33_n8_nemochonk_model import _init_random_model, _tiny_args
+
+    snap = REAL_NANO_SNAPSHOT if REAL_NANO_SNAPSHOT.is_dir() else tmp_path
+    if not REAL_NANO_SNAPSHOT.is_dir():
+        _make_minimal_tekken_json(tmp_path / "tekken.json", vocab_size=256)
+        (tmp_path / "params.json").write_text(json.dumps(_tiny_nano_params(256)), encoding="utf-8")
+    cfg = rt_mod.load_config(snap)
+    tok = TekkenV15Tokenizer.from_file(snap, use_cache=False)
+
+    model = _init_random_model(_tiny_args(hybrid_layer_pattern="M-*E"), seed=131)
+    st = _fake_state()
+    st.args = args = s.parse_args(["--model", str(snap), "--warmup-tokens", "0"])
+    st.profile = profiles.get_profile(args.profile)
+    st.context_window = st.model_context_window_max = 1_048_576
+    st.runtime = rt = rt_mod.MTPLXRuntime(
+        model, tok, snap, True, rt_mod.MTPContract(), backend_id="nemochonk", config=cfg
+    )
+    st.backend_descriptor = descriptor_from_runtime(rt, args)
+    st.requests_completed = 0
+    st.begin_foreground = st.end_foreground = lambda: None
+
+    dr = BlockDrafter(
+        spec_from_config(
+            _nano_dflash2_config(
+                num_heads=2,
+                num_kv_heads=1,
+                head_dim=32,
+                vocab_size=192,
+                num_target_layers=2,
+                target_layer_ids=[0, 1],
+            )
+        )
+    )
+    dr.update(
+        tree_unflatten(
+            [
+                (k, (mx.random.normal(v.shape) * 0.1).astype(mx.bfloat16))
+                for k, v in tree_flatten(dr.parameters())
+            ]
+        )
+    )
+    mx.eval(dr.parameters())
+    small = FastBlockDrafterRuntime(dr, TargetHead(model))
+    bank = SessionBank(runtime=rt)
+    prompt = [1, 3] + [61, 62, 63, 64] * 8 + [4]
+    expected_cached = [0, 40, 48, 56, 64, 72]
+    orig_clone = StaticContextRing.clone
+    drafter_patch = (
+        contextlib.nullcontext()
+        if REAL_DFLASH2_SNAPSHOT.is_dir()
+        else patch("mtplx.block_draft.resolve_block_drafter_path", return_value=tmp_path)
+    )
+
+    with (
+        nm.nemochonk_reference_mode(),
+        drafter_patch,
+        patch.object(bd, "load_or_cached_block_drafter", return_value=small),
+        patch.object(StaticContextRing, "clone", autospec=True, side_effect=orig_clone) as clone_spy,
+        patch.object(s, "_begin_smart_fan_request", return_value=None),
+        patch.object(s, "_end_smart_fan_request", return_value=None),
+        patch.object(s, "_safe_stdout_print", return_value=None),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        for turn in range(6):
+            out = s._run_generation(
+                st,
+                prompt,
+                max_tokens=5,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                seed=42,
+                request_observability={},
+                session_id="A",
+                session_bank=bank,
+                session_restore_mode="reference_lease",
+                session_keep_live_ref=True,
+                session_template_hash="ta",
+                session_draft_head_identity="da",
+                session_policy_fingerprint="pa",
+            )
+            assert out["tokens"]
+            assert out["stats"]["executed_speculation_mode"] == "block-drafter"
+            assert out["stats"]["cached_tokens"] == expected_cached[turn]
+            rings = gen._get_block_draft_ring_cache(rt)
+            assert rings is not None and len(rings) == 1
+            prompt = prompt + out["tokens"] + [3, 65, 4]
+        assert clone_spy.call_count == 0
+
+        # A bounded-only ring in the same cache must be preserved untouched on release.
+        bounded_ring = StaticContextRing(
+            num_layers=2,
+            num_kv_heads=1,
+            head_dim=8,
+            capacity=32,
+            bounded=True,
+            dtype=mx.bfloat16,
+            window=16,
+        )
+        bounded_key = (12, 123456789)
+        gen._put_block_draft_ring_cache(rt, bounded_key, bounded_ring, session_id="A")
+        assert len(gen._get_block_draft_ring_cache(rt)) == 2
+
+        bank.release_sessions(None, only_session_ids={"A"})
+        rings = gen._get_block_draft_ring_cache(rt)
+        assert bank.total_nbytes == 0
+        assert rings is not None
+        assert list(rings.keys()) == [bounded_key]
+        gen._pop_block_draft_ring_cache(rt, bounded_key)
+        assert len(rings) == 0
+        assert sum(v.nbytes for v in rings.values()) == 0
+
+
+def test_nemochonk_explicit_weight_only_unified_admission_across_contexts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 #2c: explicit weight-only drafter bytes stay invariant across 32K/64K/900K and align with quantize.py."""
+    import struct
+
+    from mtplx.memory_plan import (
+        GIB,
+        ModelMemoryProfile,
+        block_drafter_prefill_transient_bytes,
+        block_drafter_ring_bytes,
+        block_drafter_weights_bytes,
+        plan_unified_admission,
+    )
+
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_BITS", raising=False)
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_GROUP_SIZE", raising=False)
+
+    cfg = (
+        json.loads((REAL_NANO_SNAPSHOT / "params.json").read_text(encoding="utf-8"))
+        if REAL_NANO_SNAPSHOT.is_dir()
+        else {
+            **_tiny_nano_params(),
+            "hybrid_layer_pattern": (
+                "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+            ),
+            "head_dim": 256,
+            "n_kv_heads": 1,
+            "max_position_embeddings": 1_048_576,
+            "dsa": {"n_heads": 4, "head_dim": 128, "topk": 2048},
+            "gdp": {"n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64},
+            "mtp": {"num_layers": 1, "dsa": {"n_heads": 4, "head_dim": 128, "topk": 2048}},
+        }
+    )
+
+    # Synthetic BF16 drafter header verifying attention_conv / mlp_conv / bridge exclusions match quantize.py:283.
+    synth_dir = tmp_path / "synth_drafter"
+    synth_dir.mkdir()
+    (synth_dir / "config.json").write_text(
+        json.dumps({"architectures": ["DFlash2DraftModel"], "hidden_size": 3072}),
+        encoding="utf-8",
+    )
+    tensors = {
+        "fc.weight": ("BF16", [3072, 15360]),
+        "layers.0.self_attn.q_proj.weight": ("BF16", [3072, 3072]),
+        "layers.0.attention_conv.kernel_projection.weight": ("BF16", [1536, 3072]),
+        "layers.0.mlp_conv.kernel_projection.weight": ("BF16", [1536, 3072]),
+        "selected_prefix_bridge.prev.weight": ("BF16", [3072, 3072]),
+    }
+    hdr: dict[str, dict[str, object]] = {}
+    off = 0
+    for name, (dt, shp) in tensors.items():
+        nb = shp[0] * shp[1] * 2
+        hdr[name] = {"dtype": dt, "shape": shp, "data_offsets": [off, off + nb]}
+        off += nb
+    hdr_raw = json.dumps(hdr).encode("utf-8")
+    (synth_dir / "model.safetensors").write_bytes(struct.pack("<Q", len(hdr_raw)) + hdr_raw)
+
+    def _q4_g64(out_d: int, in_d: int) -> int:
+        return out_d * (in_d * 4 // 8) + 2 * out_d * (in_d // 64) * 2
+
+    expected_synth = (
+        _q4_g64(3072, 15360)
+        + _q4_g64(3072, 3072)
+        + 1536 * 3072 * 2
+        + 1536 * 3072 * 2
+        + 3072 * 3072 * 2
+    )
+    assert block_drafter_weights_bytes(cfg, drafter_path=synth_dir, active=True) == expected_synth
+
+    wt = 780_773_888
+    bd_path = REAL_DFLASH2_SNAPSHOT if REAL_DFLASH2_SNAPSHOT.is_dir() else None
+    if bd_path is not None:
+        assert block_drafter_weights_bytes(cfg, drafter_path=bd_path, active=True) == wt
+
+    weights_bytes = int(63.29 * 1000**3)
+    profile = ModelMemoryProfile(
+        config=cfg,
+        model_weights_bytes=weights_bytes,
+        has_mtp=True,
+        block_drafter_bytes=wt,
+        drafter_path=str(bd_path) if bd_path is not None else None,
+    )
+    for ctx in (32_768, 65_536, 900_128):
+        adm_prof = plan_unified_admission(
+            total_ram_bytes=128 * GIB,
+            model_profile=profile,
+            context_len=ctx,
+        )
+        adm_live = plan_unified_admission(
+            total_ram_bytes=128 * GIB,
+            model_profile=cfg,
+            model_weights_bytes=weights_bytes,
+            context_len=ctx,
+            block_drafter_bytes=wt + 4096,
+            drafter_path=bd_path,
+        )
+        expected_ring = block_drafter_ring_bytes(cfg, context_len=ctx, drafter_path=bd_path)
+        assert adm_prof.block_drafter_bytes == wt
+        assert adm_prof.block_drafter_ring_bytes == expected_ring
+        # Live loaded count must be preferred over path estimate.
+        assert adm_live.block_drafter_bytes == wt + 4096
+        assert adm_live.block_drafter_ring_bytes == expected_ring
+
+    # Rounded ring scales once per active lane; tap transient follows actual chunk size.
+    adm_2lanes = plan_unified_admission(
+        total_ram_bytes=256 * GIB,
+        model_profile=profile,
+        context_len=32_768,
+        lanes=2,
+        chunk_size=2048,
+    )
+    assert adm_2lanes.block_drafter_bytes == wt
+    assert adm_2lanes.block_drafter_ring_bytes == 2 * block_drafter_ring_bytes(
+        cfg, context_len=32_768, drafter_path=bd_path
+    )
+    adm_c2k = plan_unified_admission(
+        total_ram_bytes=128 * GIB,
+        model_profile=profile,
+        context_len=32_768,
+        chunk_size=2048,
+    )
+    adm_c4k = plan_unified_admission(
+        total_ram_bytes=128 * GIB,
+        model_profile=profile,
+        context_len=32_768,
+        chunk_size=4096,
+    )
+    tap_2k = block_drafter_prefill_transient_bytes(cfg, chunk_size=2048, drafter_path=bd_path)
+    tap_4k = block_drafter_prefill_transient_bytes(cfg, chunk_size=4096, drafter_path=bd_path)
+    assert tap_4k == 2 * tap_2k
+    assert adm_c4k.transient_peak_bytes - adm_c2k.transient_peak_bytes >= (tap_4k - tap_2k)
+
+    # MTP fallback with resident drafter weights excludes ring + tap while keeping weights.
+    adm_mtp_res = plan_unified_admission(
+        total_ram_bytes=96 * GIB,
+        model_profile=profile,
+        context_len=1_048_576,
+        include_block_drafter_ring=False,
+    )
+    assert adm_mtp_res.admitted is True
+    assert adm_mtp_res.block_drafter_bytes == wt
+    assert adm_mtp_res.block_drafter_ring_bytes == 0

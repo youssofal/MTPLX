@@ -14764,6 +14764,11 @@ def _commit_ar_prompt_state(
 _BLOCK_DRAFT_RING_CACHE_MAX_ENTRIES = 16
 
 
+def _is_unbounded_block_draft_ring(ring: Any) -> bool:
+    """True for mixed/unbounded DFlash2 rings that keep full-attention layers."""
+    return bool(ring is not None and not getattr(ring, "bounded", True))
+
+
 def _get_block_draft_ring_cache(rt: Any) -> OrderedDict[tuple[int, int], Any] | None:
     store = getattr(rt, "_mtplx_block_draft_ring_cache", None)
     if isinstance(store, OrderedDict):
@@ -14780,7 +14785,29 @@ def _get_block_draft_ring_cache(rt: Any) -> OrderedDict[tuple[int, int], Any] | 
     return None
 
 
-def _put_block_draft_ring_cache(rt: Any, key: tuple[int, int], ring: Any) -> None:
+def _get_block_draft_ring_meta(
+    rt: Any, *, create: bool = False
+) -> dict[tuple[int, int], dict[str, Any]] | None:
+    meta = getattr(rt, "_mtplx_block_draft_ring_meta", None)
+    if isinstance(meta, dict):
+        return meta
+    if not create:
+        return None
+    meta = {}
+    try:
+        setattr(rt, "_mtplx_block_draft_ring_meta", meta)
+    except Exception:
+        return None
+    return meta
+
+
+def _put_block_draft_ring_cache(
+    rt: Any,
+    key: tuple[int, int],
+    ring: Any,
+    *,
+    session_id: str | None = None,
+) -> None:
     store = _get_block_draft_ring_cache(rt)
     if store is None:
         store = OrderedDict()
@@ -14788,10 +14815,82 @@ def _put_block_draft_ring_cache(rt: Any, key: tuple[int, int], ring: Any) -> Non
             setattr(rt, "_mtplx_block_draft_ring_cache", store)
         except Exception:
             return
+    meta = _get_block_draft_ring_meta(rt, create=True)
+    is_unbounded = _is_unbounded_block_draft_ring(ring)
+    sid_str = str(session_id) if session_id is not None else None
+    if is_unbounded and sid_str is not None and meta is not None:
+        # Unbounded/mixed rings grow linearly with context; supersede any prior
+        # reply's ring for the same session so multi-turn chats hold at most one.
+        for old_key in list(store.keys()):
+            if old_key == key:
+                continue
+            old_meta = meta.get(old_key)
+            if (
+                old_meta is not None
+                and old_meta.get("unbounded")
+                and old_meta.get("session_id") == sid_str
+            ):
+                store.pop(old_key, None)
+                meta.pop(old_key, None)
     store[key] = ring
     store.move_to_end(key)
+    if meta is not None:
+        meta[key] = {"session_id": sid_str, "unbounded": is_unbounded}
     while len(store) > _BLOCK_DRAFT_RING_CACHE_MAX_ENTRIES:
-        store.popitem(last=False)
+        evicted_key, _ = store.popitem(last=False)
+        if meta is not None:
+            meta.pop(evicted_key, None)
+    if meta is not None and len(meta) > len(store):
+        for stale_key in list(meta.keys()):
+            if stale_key not in store:
+                meta.pop(stale_key, None)
+
+
+def _pop_block_draft_ring_cache(rt: Any, key: tuple[int, int]) -> Any | None:
+    store = _get_block_draft_ring_cache(rt)
+    meta = _get_block_draft_ring_meta(rt, create=False)
+    if meta is not None:
+        meta.pop(key, None)
+    if store is None:
+        return None
+    return store.pop(key, None)
+
+
+def _release_unbounded_block_draft_rings(
+    rt: Any,
+    *,
+    token_keys: Sequence[tuple[int, int]] = (),
+    session_ids: Iterable[str] = (),
+    release_all_unbounded: bool = False,
+) -> int:
+    """Drop unbounded/mixed cached rings tied to evicted bank entries or sessions.
+
+    Preserves bounded-only sliding rings untouched.
+    """
+    store = _get_block_draft_ring_cache(rt)
+    if not store:
+        return 0
+    meta = _get_block_draft_ring_meta(rt, create=False)
+    key_set = set(token_keys)
+    sess_set = {str(sid) for sid in session_ids if sid}
+    if not release_all_unbounded and not key_set and not sess_set:
+        return 0
+    freed = 0
+    for key, ring in list(store.items()):
+        if not _is_unbounded_block_draft_ring(ring):
+            continue
+        entry_meta = meta.get(key) if meta is not None else None
+        entry_sid = entry_meta.get("session_id") if isinstance(entry_meta, dict) else None
+        if (
+            release_all_unbounded
+            or key in key_set
+            or (entry_sid is not None and entry_sid in sess_set)
+        ):
+            store.pop(key, None)
+            if meta is not None:
+                meta.pop(key, None)
+            freed += int(getattr(ring, "nbytes", 0) or 0)
+    return freed
 
 
 def _near_prefix_ring(entry: Any, position: int) -> dict[str, Any] | None:
@@ -15407,9 +15506,22 @@ def block_drafter_default_lane_active(
         return False
 
 
-def block_drafter_request_lane_active(
+@dataclass(frozen=True)
+class BlockDrafterLaneDecision:
+    """Single pre-admission & dispatch decision for a request's drafter lane."""
+
+    active: bool
+    requested_speculation_mode: str
+    executed_speculation_mode: str
+    fallback_reason: str | None = None
+    drafter_path: Path | None = None
+
+
+def resolve_block_drafter_request_lane(
     rt: Any,
     *,
+    prompt_len: int | None = None,
+    max_tokens: int = 0,
     speculation_mode: str | None = None,
     mode: str = "mtp",
     smode_active: bool = False,
@@ -15420,49 +15532,273 @@ def block_drafter_request_lane_active(
     loop_guard: bool = False,
     thinking_guard: Any | None = None,
     stream_mode: bool = False,
-) -> bool:
-    """True when a foreground request will execute on the block-drafter lane.
+    block_drafter_max_fit_tokens: int | None = None,
+    prefill_chunk_tokens: int | None = None,
+) -> BlockDrafterLaneDecision:
+    """Resolve once whether a foreground request runs on DFlash2 or falls back.
 
-    Mirrors ``_maybe_generate_block_draft`` eligibility and bypass checks so
-    prefill admission and SessionBank restore-source protection match the
-    request's actual trunk-only vs committed-MTP history requirement.
+    Shared by prefill admission (``openai.py``) and generation dispatch
+    (``_maybe_generate_block_draft``) so restore requirements, growth pricing,
+    answer room, and generation agree on a single drafter decision and preserve
+    explicit fallback reasons such as ``block_draft_memory_fallback_mtp``.
     """
-    if stream_mode:
-        return False
-    if not block_drafter_default_lane_active(
-        rt,
-        speculation_mode=speculation_mode,
-        mode=mode,
-        smode_active=smode_active,
-    ):
-        return False
+    resolved_spec = _resolve_speculation_mode(rt, speculation_mode)
+    fallback_mode = (
+        "ar"
+        if (rt is None or mode == "ar" or not getattr(rt, "mtp_enabled", True))
+        else "mtp"
+    )
+    if stream_mode or rt is None:
+        return BlockDrafterLaneDecision(
+            active=False,
+            requested_speculation_mode=resolved_spec,
+            executed_speculation_mode=fallback_mode,
+        )
+    if getattr(rt, "backend_id", None) in {"inkling2_loop", "gemma4_assistant"}:
+        return BlockDrafterLaneDecision(
+            active=False,
+            requested_speculation_mode=resolved_spec,
+            executed_speculation_mode=fallback_mode,
+        )
+    if resolved_spec in ("off", "mtp"):
+        return BlockDrafterLaneDecision(
+            active=False,
+            requested_speculation_mode=resolved_spec,
+            executed_speculation_mode=fallback_mode,
+        )
+
+    lossless_auto_bd = False
+    if resolved_spec == "auto" and not smode_active:
+        from .nax_detect import lossless_default_dflash2_eligible
+
+        bd_family = _default_lossless_block_drafter_family_name(rt)
+        if not (
+            bd_family is not None
+            and lossless_default_dflash2_eligible(bd_family)
+        ):
+            return BlockDrafterLaneDecision(
+                active=False,
+                requested_speculation_mode=resolved_spec,
+                executed_speculation_mode=fallback_mode,
+            )
+        lossless_auto_bd = True
+
+    explicit_bd = resolved_spec == "block-drafter"
+    _bd_cache = getattr(rt, "_mtplx_block_drafter_cache", None)
+    _has_loaded_bd = getattr(rt, "block_drafter", None) is not None or (
+        isinstance(_bd_cache, Mapping)
+        and any(v is not None for v in _bd_cache.values())
+    )
+    auto_bd_loaded = (
+        resolved_spec == "auto"
+        and (smode_active or lossless_auto_bd)
+        and _has_loaded_bd
+    )
+
+    def _bypass(
+        reason: str,
+        *,
+        include_auto_loaded: bool = True,
+        include_smode: bool | None = None,
+        key: str | None = None,
+    ) -> BlockDrafterLaneDecision:
+        want_smode = include_auto_loaded if include_smode is None else include_smode
+        counter_key: str | None = None
+        if (
+            explicit_bd
+            or (include_auto_loaded and auto_bd_loaded)
+            or (want_smode and smode_active)
+        ):
+            counter_key = key if key is not None else f"block_draft_bypass_{reason}"
+        return BlockDrafterLaneDecision(
+            active=False,
+            requested_speculation_mode=resolved_spec,
+            executed_speculation_mode=fallback_mode,
+            fallback_reason=counter_key,
+        )
+
+    if mode == "ar":
+        return _bypass("ar_mode", include_auto_loaded=False)
+    if not getattr(rt, "mtp_enabled", True):
+        return _bypass("mtp_disabled", include_auto_loaded=False)
     if constraint is not None:
-        return False
+        return _bypass("structured_output")
     if first_token_logprobs_top_k is not None:
-        return False
-    if sampler is not None and (
-        _unsupported_block_draft_client_controls(rt, sampler)
-        or _has_sampler_penalties(sampler)
-    ):
-        return False
+        return _bypass("logprobs")
+    if sampler is not None and _unsupported_block_draft_client_controls(rt, sampler):
+        return _bypass("client_controls")
+    if sampler is not None and _has_sampler_penalties(sampler):
+        return _bypass("penalties")
     if bool(repetition_stop):
-        return False
+        return _bypass("repetition_stop")
     if loop_guard_config_from_env(
         bool(loop_guard), tokenizer=getattr(rt, "tokenizer", None)
     ).enabled:
-        return False
+        return _bypass("loop_guard")
+
+    from .block_draft import (
+        generate_block_draft,
+        resolve_block_drafter_path,
+    )
+    from .block_draft.serve_loop import is_block_drafter_disabled_by_env
+
     _thinking_guard_enabled = bool(
         thinking_guard is not None and getattr(thinking_guard, "enabled", False)
     )
-    if _thinking_guard_enabled:
-        try:
-            from .block_draft import generate_block_draft
+    if _thinking_guard_enabled and not _accepts_keyword(
+        generate_block_draft, "thinking_guard"
+    ):
+        return _bypass("thinking_guard")
+    if is_block_drafter_disabled_by_env():
+        return _bypass(
+            "disabled_by_env",
+            include_auto_loaded=False,
+            include_smode=True,
+            key="block_draft_disabled_by_env",
+        )
+    drafter_path = resolve_block_drafter_path(getattr(rt, "model_path", None))
+    if drafter_path is None:
+        return _bypass(
+            "no_drafter",
+            include_auto_loaded=False,
+            include_smode=True,
+            key="block_draft_no_drafter" if smode_active else None,
+        )
 
-            if not _accepts_keyword(generate_block_draft, "thinking_guard"):
-                return False
-        except Exception:
-            return False
-    return True
+    # Optional DFlash2 with unbounded full-attention layers (e.g. Mistral 5
+    # Nano) can exceed tight 96/128 GB engine budgets at long context where the
+    # embedded MTP head still fits cleanly. Resolve the fallback once here so
+    # prefill admission prices only resident drafter weights + MTP history and
+    # generation keeps the explicit block_draft_memory_fallback_mtp reason.
+    if (
+        prompt_len is not None
+        and resolved_spec == "auto"
+        and getattr(rt, "mtp_enabled", False)
+    ):
+        _req_ctx = max(0, int(prompt_len)) + max(0, int(max_tokens))
+        _bd_fallback_reason: str | None = None
+        _bd_max_fit = (
+            block_drafter_max_fit_tokens
+            if block_drafter_max_fit_tokens is not None
+            else getattr(rt, "_block_drafter_max_fit_tokens", None)
+        )
+        if _bd_max_fit is not None and _req_ctx > int(_bd_max_fit):
+            _bd_fallback_reason = "block_draft_memory_fallback_mtp"
+        elif _req_ctx >= 4096:
+            try:
+                from .engine_session import model_weights_bytes as _mwb
+                from .memory_plan import (
+                    block_drafter_has_unbounded_layers as _bd_has_unbounded,
+                    block_drafter_weights_bytes as _bd_weights_bytes,
+                    plan_unified_admission as _plan_unified,
+                )
+
+                _rt_cfg = getattr(rt, "config", None) or getattr(rt, "raw_config", None)
+                if _bd_has_unbounded(_rt_cfg, drafter_path=drafter_path):
+                    _ram_bytes = _effective_prefill_ram_bytes()
+                    _w_bytes = (
+                        int(_mwb(rt.model_path) or 0)
+                        if getattr(rt, "model_path", None)
+                        else 0
+                    )
+                    if _ram_bytes and _w_bytes > 0:
+                        _bd_loaded_bytes = int(
+                            getattr(rt, "block_drafter_bytes", 0) or 0
+                        ) or None
+                        _bd_weights = _bd_weights_bytes(
+                            _rt_cfg,
+                            drafter_path=drafter_path,
+                            loaded_weights_bytes=_bd_loaded_bytes,
+                            active=True,
+                        )
+                        _actual_chunk = (
+                            int(prefill_chunk_tokens)
+                            if prefill_chunk_tokens is not None
+                            and int(prefill_chunk_tokens) > 0
+                            else _prefill_chunk_size(_req_ctx)
+                        )
+                        _bd_adm = _plan_unified(
+                            total_ram_bytes=int(_ram_bytes),
+                            model_profile=_rt_cfg or {},
+                            context_len=_req_ctx,
+                            model_weights_bytes=_w_bytes,
+                            chunk_size=_actual_chunk,
+                            block_drafter_bytes=_bd_weights,
+                            drafter_path=drafter_path,
+                        )
+                        if not _bd_adm.admitted:
+                            _mtp_adm = _plan_unified(
+                                total_ram_bytes=int(_ram_bytes),
+                                model_profile=_rt_cfg or {},
+                                context_len=_req_ctx,
+                                model_weights_bytes=_w_bytes,
+                                chunk_size=_actual_chunk,
+                                block_drafter_bytes=int(_bd_loaded_bytes or 0),
+                                include_block_drafter_ring=False,
+                            )
+                            if _mtp_adm.admitted:
+                                _bd_fallback_reason = "block_draft_memory_fallback_mtp"
+            except Exception:
+                pass
+        if _bd_fallback_reason is not None:
+            return BlockDrafterLaneDecision(
+                active=False,
+                requested_speculation_mode=resolved_spec,
+                executed_speculation_mode=fallback_mode,
+                fallback_reason=_bd_fallback_reason,
+                drafter_path=drafter_path,
+            )
+
+    return BlockDrafterLaneDecision(
+        active=True,
+        requested_speculation_mode=resolved_spec,
+        executed_speculation_mode="block-drafter",
+        fallback_reason=None,
+        drafter_path=drafter_path,
+    )
+
+
+def block_drafter_request_lane_active(
+    rt: Any,
+    *,
+    prompt_len: int | None = None,
+    max_tokens: int = 0,
+    speculation_mode: str | None = None,
+    mode: str = "mtp",
+    smode_active: bool = False,
+    constraint: Any | None = None,
+    first_token_logprobs_top_k: int | None = None,
+    sampler: Any | None = None,
+    repetition_stop: bool = False,
+    loop_guard: bool = False,
+    thinking_guard: Any | None = None,
+    stream_mode: bool = False,
+    block_drafter_max_fit_tokens: int | None = None,
+    prefill_chunk_tokens: int | None = None,
+) -> bool:
+    """True when a foreground request will execute on the block-drafter lane.
+
+    Mirrors ``_maybe_generate_block_draft`` eligibility, bypass, and memory-fit
+    checks so prefill admission and SessionBank restore-source protection match
+    the request's actual trunk-only vs committed-MTP history requirement.
+    """
+    return resolve_block_drafter_request_lane(
+        rt,
+        prompt_len=prompt_len,
+        max_tokens=max_tokens,
+        speculation_mode=speculation_mode,
+        mode=mode,
+        smode_active=smode_active,
+        constraint=constraint,
+        first_token_logprobs_top_k=first_token_logprobs_top_k,
+        sampler=sampler,
+        repetition_stop=repetition_stop,
+        loop_guard=loop_guard,
+        thinking_guard=thinking_guard,
+        stream_mode=stream_mode,
+        block_drafter_max_fit_tokens=block_drafter_max_fit_tokens,
+        prefill_chunk_tokens=prefill_chunk_tokens,
+    ).active
 
 
 def _maybe_generate_block_draft(
@@ -15497,101 +15833,46 @@ def _maybe_generate_block_draft(
     speculation_mode: str | None = None,
     bypass_out: dict[str, str] | None = None,
     warmup: bool = False,
+    precomputed_lane_decision: BlockDrafterLaneDecision | None = None,
 ) -> GenerationOutput | None:
     """Dispatch to the clean-room block drafter serving lane when opted in."""
 
-    # Lossless default-ON DFlash2 is allowlisted for qwen4_moe on all Apple
-    # Silicon Macs with >= 36 GiB effective RAM (static M=4 on M1-M4, Adaptive
-    # (4, 8) on M5+; exact target verification; zero mtplx.smode import).
-    # Explicit --speculation mtp/off always bypasses it; explicit --speculation
-    # block-drafter works on any Mac.
-    resolved_spec = _resolve_speculation_mode(rt, speculation_mode)
     smode_active = smode_session is not None
-    if resolved_spec in ("off", "mtp"):
-        return None
-    lossless_auto_bd = False
-    if resolved_spec == "auto" and not smode_active:
-        from .nax_detect import lossless_default_dflash2_eligible
-
-        bd_family = _default_lossless_block_drafter_family_name(rt)
-        if not (
-            bd_family is not None
-            and lossless_default_dflash2_eligible(bd_family)
-        ):
-            return None
-        lossless_auto_bd = True
-
-    explicit_bd = resolved_spec == "block-drafter"
-    _bd_cache = getattr(rt, "_mtplx_block_drafter_cache", None)
-    _has_loaded_bd = getattr(rt, "block_drafter", None) is not None or (
-        isinstance(_bd_cache, Mapping)
-        and any(v is not None for v in _bd_cache.values())
+    decision = (
+        precomputed_lane_decision
+        if precomputed_lane_decision is not None
+        else resolve_block_drafter_request_lane(
+            rt,
+            prompt_len=len(prompt_ids),
+            max_tokens=max_tokens,
+            speculation_mode=speculation_mode,
+            mode=mode,
+            smode_active=smode_active,
+            constraint=constraint,
+            first_token_logprobs_top_k=first_token_logprobs_top_k,
+            sampler=sampler,
+            repetition_stop=repetition_stop,
+            loop_guard=loop_guard,
+            thinking_guard=thinking_guard,
+        )
     )
-    auto_bd_loaded = resolved_spec == "auto" and (smode_active or lossless_auto_bd) and _has_loaded_bd
-    fallback_mode = (
-        "ar"
-        if (mode == "ar" or not getattr(rt, "mtp_enabled", True))
-        else "mtp"
-    )
+    resolved_spec = decision.requested_speculation_mode
+    if not decision.active:
+        if decision.fallback_reason is not None:
+            if bypass_out is not None:
+                bypass_out["reason"] = decision.fallback_reason
+                bypass_out["requested_speculation_mode"] = decision.requested_speculation_mode
+                bypass_out["executed_speculation_mode"] = decision.executed_speculation_mode
+            else:
+                _emit_request_fallback_warning(
+                    {decision.fallback_reason: 1},
+                    draft_native_pct=None,
+                    verify_native_pct=None,
+                    native_round_pct=None,
+                    lane="block_draft",
+                )
+        return None
 
-    def _note_bypass(
-        reason: str,
-        *,
-        include_auto_loaded: bool = True,
-        include_smode: bool | None = None,
-        key: str | None = None,
-    ) -> None:
-        want_smode = include_auto_loaded if include_smode is None else include_smode
-        if not (
-            explicit_bd
-            or (include_auto_loaded and auto_bd_loaded)
-            or (want_smode and smode_active)
-        ):
-            return
-        counter_key = key if key is not None else f"block_draft_bypass_{reason}"
-        if bypass_out is not None:
-            bypass_out["reason"] = counter_key
-            bypass_out["requested_speculation_mode"] = resolved_spec
-            bypass_out["executed_speculation_mode"] = fallback_mode
-        else:
-            _emit_request_fallback_warning(
-                {counter_key: 1},
-                draft_native_pct=None,
-                verify_native_pct=None,
-                native_round_pct=None,
-                lane="block_draft",
-            )
-
-    # Never hijack explicit AR / --no-mtp, constrained/logprob/penalty requests,
-    # or safety-guarded decode loops that do not run inside block_draft
-    # (repetition_stop, loop_guard). ThinkingGuard runs natively inside
-    # generate_block_draft with zero overhead below budget and exact cutoff at budget.
-    if mode == "ar":
-        _note_bypass("ar_mode", include_auto_loaded=False)
-        return None
-    if not getattr(rt, "mtp_enabled", True):
-        _note_bypass("mtp_disabled", include_auto_loaded=False)
-        return None
-    if constraint is not None:
-        _note_bypass("structured_output")
-        return None
-    if first_token_logprobs_top_k is not None:
-        _note_bypass("logprobs")
-        return None
-    if _unsupported_block_draft_client_controls(rt, sampler):
-        _note_bypass("client_controls")
-        return None
-    if _has_sampler_penalties(sampler):
-        _note_bypass("penalties")
-        return None
-    if bool(repetition_stop):
-        _note_bypass("repetition_stop")
-        return None
-    if loop_guard_config_from_env(
-        bool(loop_guard), tokenizer=getattr(rt, "tokenizer", None)
-    ).enabled:
-        _note_bypass("loop_guard")
-        return None
     from .block_draft import (
         generate_block_draft,
         load_or_cached_block_drafter,
@@ -15602,107 +15883,17 @@ def _maybe_generate_block_draft(
         BLOCK_DRAFT_RING_MAX_PERSIST_ROWS,
         _checked_ring_span,
         extract_ring_snapshot_from_entry,
-        is_block_drafter_disabled_by_env,
         pack_block_draft_ring_snapshot,
     )
 
     _thinking_guard_enabled = bool(
         thinking_guard is not None and getattr(thinking_guard, "enabled", False)
     )
-    if _thinking_guard_enabled and not _accepts_keyword(
-        generate_block_draft, "thinking_guard"
-    ):
-        _note_bypass("thinking_guard")
-        return None
-
-    if is_block_drafter_disabled_by_env():
-        _note_bypass(
-            "disabled_by_env",
-            include_auto_loaded=False,
-            include_smode=True,
-            key="block_draft_disabled_by_env",
-        )
-        return None
-
-    drafter_path = resolve_block_drafter_path(getattr(rt, "model_path", None))
+    drafter_path = decision.drafter_path or resolve_block_drafter_path(
+        getattr(rt, "model_path", None)
+    )
     if drafter_path is None:
-        _note_bypass(
-            "no_drafter",
-            include_auto_loaded=False,
-            include_smode=True,
-            key="block_draft_no_drafter" if smode_active else None,
-        )
         return None
-
-    # Optional DFlash2 with unbounded full-attention layers (e.g. Mistral 5
-    # Nano) can exceed tight 96/128 GB engine budgets at long context where the
-    # embedded MTP head still fits cleanly. Fall back explicitly to embedded
-    # MTP so full context stays safely admitted without OOM.
-    if resolved_spec == "auto" and getattr(rt, "mtp_enabled", False):
-        _req_ctx = len(prompt_ids) + max(0, int(max_tokens))
-        _bd_fallback_reason: str | None = None
-        _bd_max_fit = getattr(rt, "_block_drafter_max_fit_tokens", None)
-        if _bd_max_fit is not None and _req_ctx > int(_bd_max_fit):
-            _bd_fallback_reason = "block_draft_memory_fallback_mtp"
-        elif _req_ctx >= 4096:
-            try:
-                from .engine_session import model_weights_bytes as _mwb
-                from .memory_plan import (
-                    block_drafter_has_unbounded_layers as _bd_has_unbounded,
-                    block_drafter_memory_bytes as _bd_mem_bytes,
-                    plan_unified_admission as _plan_unified,
-                )
-
-                _rt_cfg = getattr(rt, "config", None) or getattr(rt, "raw_config", None)
-                if _bd_has_unbounded(_rt_cfg, drafter_path=drafter_path):
-                    _ram_bytes = _effective_prefill_ram_bytes()
-                    _w_bytes = (
-                        int(_mwb(rt.model_path) or 0)
-                        if getattr(rt, "model_path", None)
-                        else 0
-                    )
-                    if _ram_bytes and _w_bytes > 0:
-                        _bd_loaded_bytes = int(getattr(rt, "block_drafter_bytes", 0) or 0) or None
-                        _bd_est = _bd_mem_bytes(
-                            _rt_cfg,
-                            drafter_path=drafter_path,
-                            loaded_weights_bytes=_bd_loaded_bytes,
-                            active=True,
-                        )
-                        _bd_adm = _plan_unified(
-                            total_ram_bytes=int(_ram_bytes),
-                            model_profile=_rt_cfg or {},
-                            context_len=_req_ctx,
-                            model_weights_bytes=_w_bytes,
-                            block_drafter_bytes=_bd_est,
-                            drafter_path=drafter_path,
-                        )
-                        if not _bd_adm.admitted:
-                            _mtp_adm = _plan_unified(
-                                total_ram_bytes=int(_ram_bytes),
-                                model_profile=_rt_cfg or {},
-                                context_len=_req_ctx,
-                                model_weights_bytes=_w_bytes,
-                                block_drafter_bytes=0,
-                            )
-                            if _mtp_adm.admitted:
-                                _bd_fallback_reason = "block_draft_memory_fallback_mtp"
-            except Exception:
-                pass
-        if _bd_fallback_reason is not None:
-            if bypass_out is not None:
-                bypass_out["reason"] = _bd_fallback_reason
-                bypass_out["requested_speculation_mode"] = resolved_spec
-                bypass_out["executed_speculation_mode"] = fallback_mode
-            else:
-                _emit_request_fallback_warning(
-                    {_bd_fallback_reason: 1},
-                    draft_native_pct=None,
-                    verify_native_pct=None,
-                    native_round_pct=None,
-                    lane="block_draft",
-                )
-            return None
 
     drafter_rt = load_or_cached_block_drafter(rt, drafter_path)
     retry_drafter = (
@@ -15761,6 +15952,7 @@ def _maybe_generate_block_draft(
     restored_length = 0
     restored_logits = None
     restored_ring = None
+    take_ring_ownership = False
     used_near_hit = False
     cache_restore_time_s = 0.0
     cache_source: str | None = None
@@ -15787,6 +15979,7 @@ def _maybe_generate_block_draft(
         ) -> None:
             nonlocal cache_restore_time_s, restored_cache, restored_entry
             nonlocal used_near_hit, restored_length, restored_logits, restored_ring
+            nonlocal take_ring_ownership
             nonlocal cache_source, ssd_cache_hit, ssd_cached_tokens, ssd_restore_s
             near_cache, near_len, near_source, near_is_ssd, near_s = near_hit_tuple
             if (
@@ -15825,6 +16018,7 @@ def _maybe_generate_block_draft(
             restored_length = near_len
             restored_logits = near_entry_map.get("logits")
             restored_ring = near_entry_map.get("ring")
+            take_ring_ownership = False
             if restored_ring is None:
                 ring_store = _get_block_draft_ring_cache(rt)
                 near_ring_key = (near_len, hash(tuple(bank_key_ids[:near_len])))
@@ -15976,6 +16170,7 @@ def _maybe_generate_block_draft(
                     if ring_store is not None and ring_key is not None
                     else None
                 )
+                cand_ring_from_store = cand_ring is not None
                 if cand_ring is not None and ring_store is not None and ring_key is not None:
                     ring_store.move_to_end(ring_key)
                 if cand_ring is None and cand_len > 0:
@@ -15999,6 +16194,21 @@ def _maybe_generate_block_draft(
                         getattr(restored, "restore_mode", session_restore_mode)
                         or session_restore_mode
                     )
+                    entry_sid = getattr(restored_entry, "session_id", None)
+                    same_session_owner = (
+                        entry_sid is None
+                        or session_id is None
+                        or str(entry_sid) == str(session_id)
+                    )
+                    if (
+                        cand_ring_from_store
+                        and ring_key is not None
+                        and _is_unbounded_block_draft_ring(cand_ring)
+                        and cache_source == "reference_lease"
+                        and same_session_owner
+                    ):
+                        _pop_block_draft_ring_cache(rt, ring_key)
+                        take_ring_ownership = True
                     if "ssd" in cache_source:
                         ssd_cache_hit = True
                         ssd_cached_tokens = cand_len
@@ -16395,11 +16605,17 @@ def _maybe_generate_block_draft(
             or not callable(getattr(ring, "clone", None))
         ):
             return
-        try:
-            prompt_key = (len(bank_key_ids), hash(tuple(bank_key_ids)))
-            _put_block_draft_ring_cache(rt, prompt_key, ring.clone())
-        except Exception:
-            pass
+        if not _is_unbounded_block_draft_ring(ring):
+            # Bounded rings are small fixed-window buffers; keep the prompt clone
+            # for zero-suffix retries. Unbounded/mixed rings grow with context and
+            # must never duplicate a full ring outside the bank's memory budget.
+            try:
+                prompt_key = (len(bank_key_ids), hash(tuple(bank_key_ids)))
+                _put_block_draft_ring_cache(
+                    rt, prompt_key, ring.clone(), session_id=session_id
+                )
+            except Exception:
+                pass
         if prompt_put_entry is not None and session_bank is not None:
             attach_fn = getattr(session_bank, "attach_boundary_aux", None)
             if callable(attach_fn):
@@ -16425,6 +16641,8 @@ def _maybe_generate_block_draft(
         _bd_boundary_kwargs["gdn_boundary_edges"] = _bd_boundary_edges
     if _thinking_guard_enabled and _accepts_keyword(generate_block_draft, "thinking_guard"):
         _bd_boundary_kwargs["thinking_guard"] = thinking_guard
+    if take_ring_ownership and _accepts_keyword(generate_block_draft, "take_ring_ownership"):
+        _bd_boundary_kwargs["take_ring_ownership"] = True
     if _bd_prefill_cb is not None and _accepts_keyword(generate_block_draft, "prefill_callback"):
         _bd_boundary_kwargs["prefill_callback"] = _bd_prefill_cb
         if _accepts_keyword(generate_block_draft, "prefill_started_s"):
@@ -16554,6 +16772,7 @@ def _maybe_generate_block_draft(
                         rt,
                         (len(full_ids), hash(full_ids)),
                         final_ring,
+                        session_id=session_id,
                     )
                 except Exception:
                     pass
@@ -16949,6 +17168,7 @@ def generate_ar(
     vision_splice: Any | None = None,
     compute_mode: Any = None,
     speculation_mode: str | None = None,
+    block_drafter_lane_decision: BlockDrafterLaneDecision | None = None,
 ) -> GenerationOutput:
     from .engine.contracts import ComputeMode as _V3ComputeMode
 
@@ -17043,6 +17263,7 @@ def generate_ar(
         speculation_mode=_resolved_speculation_mode,
         bypass_out=_ar_block_draft_bypass,
         warmup=bool((trace_metadata or {}).get("warmup")),
+        precomputed_lane_decision=block_drafter_lane_decision,
     )
     if _block_draft_ar_out is not None:
         _attach_dispatch_totals_to_output(_block_draft_ar_out, _ar_dispatch_before)
@@ -18550,6 +18771,7 @@ def generate_mtpk(
     store_prefix_snapshot: bool | None = None,
     compute_mode: Any = None,
     speculation_mode: str | None = None,
+    block_drafter_lane_decision: BlockDrafterLaneDecision | None = None,
 ) -> GenerationOutput:
     """Generate with a fixed native-MTP depth.
 
@@ -18727,6 +18949,7 @@ def generate_mtpk(
         speculation_mode=_resolved_speculation_mode,
         bypass_out=_mtp_block_draft_bypass,
         warmup=bool((trace_metadata or {}).get("warmup")),
+        precomputed_lane_decision=block_drafter_lane_decision,
     )
     if _block_draft_mtp_out is not None:
         _attach_dispatch_totals_to_output(_block_draft_mtp_out, _mtp_dispatch_before)
@@ -28790,6 +29013,7 @@ def reclaim_host_caches(runtime: Any | None = None) -> dict[str, int]:
                 pass
         for attr, key_name in (
             ("_mtplx_block_draft_ring_cache", "block_draft_ring_entries"),
+            ("_mtplx_block_draft_ring_meta", "block_draft_ring_meta_entries"),
             ("_mtplx_block_draft_compiled_programs", "block_draft_compiled_programs"),
             ("_mtplx_block_draft_round_programs", "block_draft_round_programs"),
         ):

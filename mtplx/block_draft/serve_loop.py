@@ -8549,6 +8549,7 @@ def generate_block_draft(
     restored_length: int = 0,
     restored_logits: mx.array | None = None,
     restored_ring: Any | None = None,
+    take_ring_ownership: bool = False,
     abort_check: Callable[[], bool] | None = None,
     capture_final_state: bool = False,
     final_state_out: dict[str, Any] | None = None,
@@ -8933,7 +8934,10 @@ def generate_block_draft(
         else None
     )
 
+    moved_restored_ring = False
+
     def _prepare_ring_for_prefix(expected_prefix_end: int, headroom: int, want_cap: int | None) -> Any:
+        nonlocal moved_restored_ring
         prepared: Any | None = None
         if restored_ring is not None and expected_prefix_end > 0:
             expected_prod = str(getattr(drafter_rt, "producer_identity", None) or "")
@@ -8955,10 +8959,18 @@ def generate_block_draft(
                         want_cap is None
                         or int(getattr(restored_ring, "capacity", -1)) == want_cap
                     )
-                    and callable(getattr(restored_ring, "clone", None))
                 ):
-                    prepared = restored_ring.clone()
-                    prepared.ensure_dtype(drafter_rt._default_ring_dtype())
+                    if (
+                        take_ring_ownership
+                        and not moved_restored_ring
+                        and not getattr(restored_ring, "bounded", True)
+                    ):
+                        prepared = restored_ring
+                        moved_restored_ring = True
+                        prepared.ensure_dtype(drafter_rt._default_ring_dtype())
+                    elif callable(getattr(restored_ring, "clone", None)):
+                        prepared = restored_ring.clone()
+                        prepared.ensure_dtype(drafter_rt._default_ring_dtype())
                 elif (
                     prod_ok
                     and int(getattr(restored_ring, "start", 0))
@@ -10485,7 +10497,12 @@ def generate_block_draft(
                                 p_taps, p_pos, p_keep = pending_obs
                                 pending_obs = None
                                 p_rows_n = int(p_taps.shape[0])
-                                ring_fits_fused = ring.bounded or (p_pos + p_rows_n) <= ring.capacity
+                                _fits_fn = getattr(ring, "fits_fused_observe", None)
+                                ring_fits_fused = (
+                                    bool(_fits_fn(p_pos, p_rows_n))
+                                    if callable(_fits_fn)
+                                    else (ring.bounded or (p_pos + p_rows_n) <= ring.capacity)
+                                )
                                 if (
                                     1 <= p_rows_n <= want_ring_headroom
                                     and p_rows_n >= int(p_keep)

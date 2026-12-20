@@ -861,3 +861,103 @@ def test_block_draft_nemochonk_compiled_and_native_verify_parity_and_min_p_on_de
     assert demoted[1].tensor_offset_active is False
     assert final_state.get("ring") is not None
     assert final_state["ring"].end == len(prompt) + len(res.tokens)
+
+
+def test_nemochonk_fused_observe_boundary_preserves_full_layer_prefix() -> None:
+    """P1 within #2: straddling 4,096 full-layer capacity never overwrites committed history."""
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    from tests.test_v33_n8_nemochonk_model import _init_random_model, _tiny_args
+
+    model = _init_random_model(_tiny_args(hybrid_layer_pattern="M-*E"), seed=131)
+    spec = spec_from_config(
+        _nano_dflash2_config(
+            num_heads=2,
+            num_kv_heads=1,
+            head_dim=32,
+            vocab_size=192,
+            num_target_layers=2,
+            target_layer_ids=[0, 1],
+            sliding_window=4096,
+            block_size=16,
+        )
+    )
+    dr = BlockDrafter(spec)
+    dr.update(
+        tree_unflatten(
+            [
+                (k, (mx.random.normal(v.shape) * 0.1).astype(mx.bfloat16))
+                for k, v in tree_flatten(dr.parameters())
+            ]
+        )
+    )
+    mx.eval(dr.parameters())
+    drafter_rt = FastBlockDrafterRuntime(dr, TargetHead(model))
+
+    # 512 prompt + 8192 answer allowance -> capacities (4112, 4112, 4112, 4112, 4096).
+    ring = drafter_rt.new_ring(
+        initial_capacity=min(512 + 8192 + 16, max(4096, 512 + 2048)),
+        headroom=16,
+    )
+    assert ring.layer_capacities == (4112, 4112, 4112, 4112, 4096)
+    assert ring.unbounded_capacity == 4096
+    assert ring.capacity == 4096
+    assert ring.fits_fused_observe(4080, 16) is True
+    assert ring.fits_fused_observe(4090, 16) is False
+
+    mx.random.seed(24)
+    drafter_rt.observe(ring, mx.random.normal((4090, 128)).astype(mx.bfloat16), 0, sync=True)
+    prev = mx.random.normal((16, 128)).astype(mx.bfloat16)
+    clean = ring.clone()
+    drafter_rt.observe(clean, prev[:1], 4090, sync=True)
+
+    # 1. Fused chain path at 4090 + 16 with 1 row kept must fall back cleanly with 0 changed rows.
+    ring_chain = ring.clone()
+    ring_chain.end = 4091
+    kw = dict(
+        greedy=False,
+        uniforms=mx.full((15,), 0.49),
+        sampler_params=mx.array([1.0, 1.0, 0.0, 0.005]),
+        candidates=64,
+    )
+    _, _, _, q = drafter_rt.propose_with_observe_chain(ring_chain, prev, 4090, 65, **kw)
+    _, _, _, q0 = drafter_rt.propose_chain(clean, 65, **kw)
+    for lhs, rhs in ((ring_chain.keys, clean.keys), (ring_chain.values, clean.values)):
+        changed = [
+            int(mx.sum(mx.any(x[:, :, :4090] != y[:, :, :4090], axis=-1)).item())
+            for x, y in zip(lhs, rhs)
+        ]
+        assert changed == [0, 0, 0, 0, 0]
+    assert float(mx.max(mx.abs(q - q0)).item()) == 0.0
+
+    # 2. Non-chain propose_with_observe at the same 4090 + 16 boundary also preserves prefix rows.
+    ring_plain = ring.clone()
+    ring_plain.end = 4091
+    prop_fused = drafter_rt.propose_with_observe(ring_plain, prev, 4090, 65, candidates=64)
+    prop_clean = drafter_rt.propose(clean, 65, candidates=64)
+    for lhs, rhs in ((ring_plain.keys, clean.keys), (ring_plain.values, clean.values)):
+        changed = [
+            int(mx.sum(mx.any(x[:, :, :4090] != y[:, :, :4090], axis=-1)).item())
+            for x, y in zip(lhs, rhs)
+        ]
+        assert changed == [0, 0, 0, 0, 0]
+    np.testing.assert_array_equal(prop_fused.candidates, prop_clean.candidates)
+    np.testing.assert_allclose(prop_fused.transitions, prop_clean.transitions, atol=0.0, rtol=0.0)
+
+    # 3. Partially accepted block crossing 4096 (keep=10 -> end=4100) grows only layer 4 to 8192.
+    ring_grow = ring.clone()
+    clean_grow = ring.clone()
+    drafter_rt.observe(clean_grow, prev[:10], 4090, sync=True)
+    ring_grow.end = 4100
+    _, _, _, qg = drafter_rt.propose_with_observe_chain(ring_grow, prev, 4090, 65, **kw)
+    _, _, _, qg0 = drafter_rt.propose_chain(clean_grow, 65, **kw)
+    assert ring_grow.layer_capacities == (4112, 4112, 4112, 4112, 8192)
+    assert ring_grow.capacity == 8192
+    assert ring_grow.fits_fused_observe(4100, 16) is True
+    for lhs, rhs in ((ring_grow.keys, clean_grow.keys), (ring_grow.values, clean_grow.values)):
+        changed = [
+            int(mx.sum(mx.any(x[:, :, :4090] != y[:, :, :4090], axis=-1)).item())
+            for x, y in zip(lhs, rhs)
+        ]
+        assert changed == [0, 0, 0, 0, 0]
+    assert float(mx.max(mx.abs(qg - qg0)).item()) == 0.0

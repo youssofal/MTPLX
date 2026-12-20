@@ -20,7 +20,7 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -2261,6 +2261,7 @@ class SessionBank:
         self._maintenance = threading.local()
         self.cold_tier = cold_tier
         self._runtime_validators: dict[str, Any] = {}
+        self._block_draft_runtimes: dict[int, Any] = {}
         if runtime is not None:
             self._remember_runtime_validator(runtime)
         # Optional idle-lane dispatcher for SSD cold-tier enqueues. Post-#169
@@ -2481,12 +2482,57 @@ class SessionBank:
     def _remember_runtime_validator(self, runtime: Any) -> None:
         if runtime is None:
             return
+        try:
+            self._block_draft_runtimes[id(runtime)] = weakref.ref(runtime)
+        except TypeError:
+            pass
         if callable(getattr(runtime, "can_restore_session_boundary", None)) or callable(
             getattr(runtime, "session_snapshot_matches_prefix", None)
         ):
             model_path = getattr(runtime, "model_path", None)
             if model_path is not None:
                 self._runtime_validators[str(model_path)] = runtime
+
+    def _release_unbounded_block_draft_rings_for(
+        self,
+        *,
+        entry: SessionBankEntry | None = None,
+        token_keys: Sequence[tuple[int, int]] = (),
+        session_ids: Iterable[str] = (),
+        release_all_unbounded: bool = False,
+    ) -> int:
+        if not self._block_draft_runtimes:
+            return 0
+        keys = list(token_keys)
+        sids = [str(sid) for sid in session_ids if sid]
+        if entry is not None:
+            tids = tuple(entry.token_ids)
+            keys.append((len(tids), hash(tids)))
+            if entry.session_id and not self.has_session_entries(entry.session_id):
+                sids.append(str(entry.session_id))
+        if not release_all_unbounded and not keys and not sids:
+            return 0
+        from .generation import _release_unbounded_block_draft_rings
+
+        freed = 0
+        for rt_id, ref in list(self._block_draft_runtimes.items()):
+            rt = ref()
+            if rt is None:
+                self._block_draft_runtimes.pop(rt_id, None)
+                continue
+            try:
+                freed += int(
+                    _release_unbounded_block_draft_rings(
+                        rt,
+                        token_keys=keys,
+                        session_ids=sids,
+                        release_all_unbounded=release_all_unbounded,
+                    )
+                    or 0
+                )
+            except Exception:
+                pass
+        return freed
 
     def _resolve_boundary_runtime(
         self, runtime: Any | None, model_path: str | None
@@ -5705,6 +5751,7 @@ class SessionBank:
                 self._sync_entry_hits(entry)
                 entry.release_live_refs()
             self._entries.clear()
+            self._release_unbounded_block_draft_rings_for(release_all_unbounded=True)
             self._session_hits.clear()
             self._oversized_skips.clear()
             self._oversized_warned_sessions.clear()
@@ -5717,11 +5764,17 @@ class SessionBank:
             for tokens, entry in self._entries.items()
             if entry.session_id == session_id
         ]
+        removed_ring_keys: list[tuple[int, int]] = []
         for tokens in victims:
             entry = self._entries.pop(tokens, None)
             if entry is not None:
+                removed_ring_keys.append((len(entry.token_ids), hash(tuple(entry.token_ids))))
                 self._sync_entry_hits(entry)
                 entry.release_live_refs()
+        self._release_unbounded_block_draft_rings_for(
+            token_keys=removed_ring_keys,
+            session_ids=(str(session_id),),
+        )
         self._session_hits.pop(str(session_id), None)
         self._oversized_skips.pop(session_id, None)
         self._oversized_warned_sessions.discard(session_id)
@@ -6901,6 +6954,7 @@ class SessionBank:
                 if value is entry:
                     self._entries.pop(key, None)
                     break
+        self._release_unbounded_block_draft_rings_for(entry=entry)
         if not self._release_evicted_entry_payload(entry, keep_logits=keep_logits):
             if not self._persistence_active_for(entry):
                 entry.release_live_refs()
@@ -9002,6 +9056,12 @@ class SessionBank:
                 # A released session must not keep its activity pin: the
                 # pin exists to protect state that is about to be extended.
                 self._session_last_active.pop(str(session_id), None)
+        if only is not None:
+            empty_only = [
+                sid for sid in only if sid not in kept and not self.has_session_entries(sid)
+            ]
+            if empty_only:
+                self._release_unbounded_block_draft_rings_for(session_ids=empty_only)
         source = plan["source"]
         still_held_bytes = int(sum(still_held.values()))
         result = {
@@ -9197,6 +9257,7 @@ class SessionBank:
                 if value is entry:
                     self._entries.pop(key, None)
                     break
+        self._release_unbounded_block_draft_rings_for(entry=entry)
         # An evicted entry can never be restored from the bank again, but the
         # object can outlive the dict (a finished request's outcome points at
         # it). Without this an "evicted" lease kept its paged KV allocated.

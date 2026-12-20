@@ -1164,17 +1164,52 @@ def _estimate_drafter_dir_resident_bytes(
             nbytes = int(offsets[1]) - int(offsets[0])
             dtype = str(meta.get("dtype") or "")
             shape = meta.get("shape") or []
-            if (
-                dtype in ("BF16", "F16", "F32")
-                and len(shape) == 2
-                and name.endswith(".weight")
-                and not any(
-                    tok in name
-                    for tok in ("candidate_selector", "embed", "norm", "lm_head")
+            clean_name = name.removeprefix("model.")
+            if is_inkling:
+                quantizable = (
+                    dtype in ("BF16", "F16", "F32")
+                    and len(shape) == 2
+                    and clean_name.endswith(".weight")
+                    and not any(
+                        tok in clean_name
+                        for tok in ("candidate_selector", "embed", "norm", "lm_head")
+                    )
+                    and int(shape[-1]) >= group_size
+                    and int(shape[-1]) % group_size == 0
                 )
-                and int(shape[-1]) > 0
-                and int(shape[-1]) % group_size == 0
-            ):
+            else:
+                mod_path = (
+                    clean_name[: -len(".weight")]
+                    if clean_name.endswith(".weight")
+                    else ""
+                )
+                is_backbone = (
+                    mod_path == "fc"
+                    or ".self_attn." in mod_path
+                    or ".mlp." in mod_path
+                )
+                quantizable = (
+                    dtype in ("BF16", "F16", "F32")
+                    and len(shape) == 2
+                    and bool(mod_path)
+                    and is_backbone
+                    and not any(
+                        tok in mod_path
+                        for tok in (
+                            "attention_conv",
+                            "mlp_conv",
+                            "bridge",
+                            "candidate_selector",
+                            "selector",
+                            "embed",
+                            "norm",
+                            "lm_head",
+                        )
+                    )
+                    and int(shape[-1]) >= group_size
+                    and int(shape[-1]) % group_size == 0
+                )
+            if quantizable:
                 out_dim, in_dim = int(shape[0]), int(shape[1])
                 packed = out_dim * ((in_dim * target_bits + 7) // 8)
                 scales_biases = 2 * out_dim * (in_dim // group_size) * 2
@@ -2581,6 +2616,7 @@ class ModelMemoryProfile:
     kv_bytes_per_token_override: int | None = None
     fixed_cache_bytes_override: int | None = None
     block_drafter_bytes: int = 0
+    drafter_path: str | None = None
 
 
 def _profile_to_config_and_meta(
@@ -2631,6 +2667,7 @@ def _profile_to_config_and_meta(
             "kv_bytes_per_token_override": model_profile.kv_bytes_per_token_override,
             "fixed_cache_bytes_override": model_profile.fixed_cache_bytes_override,
             "block_drafter_bytes": max(0, int(model_profile.block_drafter_bytes)),
+            "drafter_path": model_profile.drafter_path,
         }
         return dict(model_profile.config), weights, meta
 
@@ -2703,6 +2740,7 @@ def _profile_to_config_and_meta(
             "kv_bytes_per_token_override": profile_dict.get("kv_bytes_per_token_override"),
             "fixed_cache_bytes_override": profile_dict.get("fixed_cache_bytes_override"),
             "block_drafter_bytes": max(0, int(profile_dict.get("block_drafter_bytes") or 0)),
+            "drafter_path": profile_dict.get("drafter_path"),
         }
         return profile_dict, weights, meta
 
@@ -2782,6 +2820,7 @@ def _profile_to_config_and_meta(
             "kv_bytes_per_token_override": None,
             "fixed_cache_bytes_override": None,
             "block_drafter_bytes": max(0, int(getattr(model_profile, "block_drafter_bytes", 0) or 0)),
+            "drafter_path": getattr(model_profile, "drafter_path", None),
         }
         return cfg, weights, meta
 
@@ -2959,6 +2998,7 @@ def plan_unified_admission(
     block_drafter_bytes: int | None = None,
     drafter_path: str | os.PathLike[str] | None = None,
     drafter_spec: Any | None = None,
+    include_block_drafter_ring: bool = True,
 ) -> UnifiedAdmissionBudget:
     """Compute one unified physical byte budget for startup, admission, and lanes."""
     config, weights, meta = _profile_to_config_and_meta(
@@ -3093,45 +3133,47 @@ def plan_unified_admission(
     total_undo = n_lanes * per_slot_gdn_undo
     total_cow = n_lanes * per_slot_cow
 
+    resolved_drafter_path = (
+        drafter_path if drafter_path is not None else meta.get("drafter_path")
+    )
     if block_drafter_bytes is not None:
         resolved_bd_bytes = max(0, int(block_drafter_bytes))
-    elif drafter_path is not None or drafter_spec is not None:
-        resolved_bd_bytes = block_drafter_weights_bytes(
-            config, drafter_path=drafter_path, active=True
-        )
+        bd_active = resolved_bd_bytes > 0
     else:
-        resolved_bd_bytes = max(0, int(meta.get("block_drafter_bytes", 0)))
+        meta_bd = max(0, int(meta.get("block_drafter_bytes", 0)))
+        if meta_bd > 0:
+            resolved_bd_bytes = meta_bd
+            bd_active = True
+        elif resolved_drafter_path is not None or drafter_spec is not None:
+            resolved_bd_bytes = block_drafter_weights_bytes(
+                config, drafter_path=resolved_drafter_path, active=True
+            )
+            bd_active = resolved_bd_bytes > 0
+        else:
+            resolved_bd_bytes = 0
+            bd_active = False
     per_slot_bd_ring = 0
     total_bd_ring = 0
     bd_tap_transient = 0
     if (
-        resolved_bd_bytes > 0 or drafter_path is not None or drafter_spec is not None
-    ) and block_drafter_has_unbounded_layers(
-        config, drafter_path=drafter_path, drafter_spec=drafter_spec
+        bd_active
+        and include_block_drafter_ring
+        and block_drafter_has_unbounded_layers(
+            config, drafter_path=resolved_drafter_path, drafter_spec=drafter_spec
+        )
     ):
         per_slot_bd_ring = block_drafter_ring_bytes(
             config,
             context_len=ctx,
-            drafter_path=drafter_path,
+            drafter_path=resolved_drafter_path,
             drafter_spec=drafter_spec,
         )
         bd_tap_transient = block_drafter_prefill_transient_bytes(
             config,
             chunk_size=min(ctx, chunk_size) if ctx > 0 else 0,
-            drafter_path=drafter_path,
+            drafter_path=resolved_drafter_path,
             drafter_spec=drafter_spec,
         )
-        if drafter_path is not None:
-            resolved_bd_bytes = block_drafter_weights_bytes(
-                config, drafter_path=drafter_path, active=True
-            )
-        elif (
-            resolved_bd_bytes >= per_slot_bd_ring
-            and per_slot_bd_ring > BLOCK_DRAFTER_RING_KV_BYTES * 2
-        ):
-            resolved_bd_bytes = max(0, resolved_bd_bytes - per_slot_bd_ring)
-        else:
-            resolved_bd_bytes = max(0, resolved_bd_bytes - BLOCK_DRAFTER_RING_KV_BYTES)
         total_bd_ring = n_lanes * per_slot_bd_ring
         per_slot_total += per_slot_bd_ring
         transient_peak += bd_tap_transient

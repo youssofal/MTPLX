@@ -6180,6 +6180,9 @@ class ServerState:
                 getattr(_plan_contract, "raw", None), _plan_weights_bytes
             ),
         }
+        self.block_drafter_ring_bytes_per_token = 0
+        self.block_drafter_ring_fixed_bytes = 0
+        self.block_drafter_tap_transient_bytes = 0
         _plan_bd_active = bool(
             getattr(self, "block_drafter_active", False)
             or getattr(self.runtime, "dflash2", None) is not None
@@ -6187,6 +6190,9 @@ class ServerState:
         )
         _plan_bd_path = getattr(self, "block_drafter_path", None)
         if _plan_bd_active:
+            from mtplx.generation import (
+                _prefill_chunk_size as _plan_prefill_chunk_size,
+            )
             from mtplx.memory_plan import (
                 block_drafter_has_unbounded_layers as _plan_bd_has_unbounded,
                 block_drafter_memory_bytes as _plan_block_drafter_bytes,
@@ -6205,6 +6211,16 @@ class ServerState:
                 _bd_ring_pt, _bd_ring_fixed = _plan_bd_ring_linear(
                     _plan_model_config, drafter_path=_plan_bd_path
                 )
+                _bd_chunk_tokens = (
+                    int(args.prefill_chunk_tokens)
+                    if getattr(args, "prefill_chunk_tokens", None)
+                    else _plan_prefill_chunk_size(int(self.model_context_window_max))
+                )
+                _bd_tap_bytes = _plan_bd_tap_transient(
+                    _plan_model_config,
+                    chunk_size=_bd_chunk_tokens,
+                    drafter_path=_plan_bd_path,
+                )
                 _plan_inputs["block_drafter_bytes"] = _plan_bd_weights_bytes(
                     _plan_model_config,
                     drafter_path=_plan_bd_path,
@@ -6213,11 +6229,10 @@ class ServerState:
                 )
                 _plan_inputs["block_drafter_ring_bytes_per_token"] = _bd_ring_pt
                 _plan_inputs["block_drafter_ring_fixed_bytes"] = _bd_ring_fixed
-                _plan_inputs["block_drafter_tap_transient_bytes"] = (
-                    _plan_bd_tap_transient(
-                        _plan_model_config, drafter_path=_plan_bd_path
-                    )
-                )
+                _plan_inputs["block_drafter_tap_transient_bytes"] = _bd_tap_bytes
+                self.block_drafter_ring_bytes_per_token = int(_bd_ring_pt)
+                self.block_drafter_ring_fixed_bytes = int(_bd_ring_fixed)
+                self.block_drafter_tap_transient_bytes = int(_bd_tap_bytes)
             else:
                 _plan_inputs["block_drafter_bytes"] = _plan_block_drafter_bytes(
                     _plan_model_config,
@@ -6265,6 +6280,7 @@ class ServerState:
                 _plan_inputs["runtime_transients_bytes"] = _ar_transients
         _fit_plan = _plan_memory(**_plan_inputs)
         self.block_drafter_max_fit_tokens = None
+        _mtp_fallback_plan_inputs: dict[str, Any] | None = None
         if (
             _plan_bd_active
             and _plan_inputs.get("block_drafter_ring_bytes_per_token", 0) > 0
@@ -6273,8 +6289,10 @@ class ServerState:
             and _fit_plan.available
             and int(_fit_plan.context_window_fit) < int(self.model_context_window_max)
         ):
+            # Keep already-loaded drafter weights in the resident bill; drop
+            # only the per-request growing ring and tap transient when embedded
+            # MTP handles prompts beyond the DFlash2 fit ceiling.
             _mtp_fit_inputs = dict(_plan_inputs)
-            _mtp_fit_inputs["block_drafter_bytes"] = 0
             _mtp_fit_inputs["block_drafter_ring_bytes_per_token"] = 0
             _mtp_fit_inputs["block_drafter_ring_fixed_bytes"] = 0
             _mtp_fit_inputs["block_drafter_tap_transient_bytes"] = 0
@@ -6289,6 +6307,7 @@ class ServerState:
                 except Exception:
                     pass
                 _fit_plan = _mtp_fit_plan
+                _mtp_fallback_plan_inputs = _mtp_fit_inputs
                 _startup_line(
                     "[5/6] Memory plan: optional block drafter fits up to "
                     f"{_bd_cap} tokens; longer prompts up to "
@@ -6328,13 +6347,22 @@ class ServerState:
             _dense_decode_max_context as _dense_decode_ceiling,
         )
 
-        _plan_inputs["requested_context"] = (
+        _final_plan_inputs = (
+            dict(_mtp_fallback_plan_inputs)
+            if (
+                _mtp_fallback_plan_inputs is not None
+                and self.block_drafter_max_fit_tokens is not None
+                and int(self.context_window) > int(self.block_drafter_max_fit_tokens)
+            )
+            else dict(_plan_inputs)
+        )
+        _final_plan_inputs["requested_context"] = (
             int(self.context_window)
             if requested_context_window > 0 or self.allow_swap
             else None
         )
-        _plan_inputs["dense_decode_ceiling"] = int(_dense_decode_ceiling())
-        self.memory_plan = _plan_memory(**_plan_inputs)
+        _final_plan_inputs["dense_decode_ceiling"] = int(_dense_decode_ceiling())
+        self.memory_plan = _plan_memory(**_final_plan_inputs)
         if self.memory_plan.available:
             _startup_line(
                 f"[5/6] Memory plan: {_describe_memory_plan(self.memory_plan)}"
@@ -28274,6 +28302,7 @@ def _prefill_chunk_reserve_bytes(
     prompt_tokens: int,
     chunk_tokens: int | None,
     priced: Mapping[str, Any] | None = None,
+    include_block_draft_ring: bool = True,
 ) -> int:
     """What the per-chunk check reserves for each forward of this request.
 
@@ -28295,7 +28324,11 @@ def _prefill_chunk_reserve_bytes(
             new_tokens=prompt_tokens,
             width=width,
             prompt_tokens=prompt_tokens,
-            geometry=_admission_geometry(state, prefill_width=width),
+            geometry=_admission_geometry(
+                state,
+                prefill_width=width,
+                include_block_draft_ring=include_block_draft_ring,
+            ),
             explicit_cap=(chunk_tokens is not None),
         )["chunk_bytes"]
     )
@@ -28307,6 +28340,7 @@ def _prefill_after_forward_plan(
     prompt_tokens: int,
     chunk_tokens: int | None,
     priced: Mapping[str, Any] | None = None,
+    include_block_draft_ring: bool = True,
 ) -> dict[str, Any]:
     """What the per-chunk check reserves once the prefill's forwards are
     done, and, for a backend that runs its own prefill as one forward, the
@@ -28338,7 +28372,9 @@ def _prefill_after_forward_plan(
     else:
         from mtplx.generation import prefill_cache_layout
 
-        geometry = _admission_geometry(state)
+        geometry = _admission_geometry(
+            state, include_block_draft_ring=include_block_draft_ring
+        )
         rows = prompt_tokens * int(geometry.live_bytes_per_token)
         restore = 0
         after = rows
@@ -28800,7 +28836,12 @@ def _prefill_windows_supports_ring_pricing(fn: Any) -> bool:
     return bool(accepts_ring_bytes or accepts_leased)
 
 
-def _admission_geometry(state: Any, prefill_width: int | None = None) -> _AdmissionGeometry:
+def _admission_geometry(
+    state: Any,
+    prefill_width: int | None = None,
+    *,
+    include_block_draft_ring: bool = True,
+) -> _AdmissionGeometry:
     """The request's per-token and fixed costs from the memory plan and the
     backend's own answers, for a prefill at ``prefill_width`` rows a forward
     (the backend's default when None): a backend whose caches keep a window
@@ -28814,6 +28855,21 @@ def _admission_geometry(state: Any, prefill_width: int | None = None) -> _Admiss
     )
     if plan is None:
         return _AdmissionGeometry(0, 0, 0, flat, 0)
+    plan_bd_tap = int(getattr(plan, "block_drafter_tap_transient_bytes", 0) or 0)
+    if include_block_draft_ring:
+        bd_ring_pt = int(getattr(plan, "block_drafter_ring_bytes_per_token", 0) or 0) or int(
+            getattr(state, "block_drafter_ring_bytes_per_token", 0) or 0
+        )
+        bd_ring_fixed = int(getattr(plan, "block_drafter_ring_fixed_bytes", 0) or 0) or int(
+            getattr(state, "block_drafter_ring_fixed_bytes", 0) or 0
+        )
+        if plan_bd_tap <= 0:
+            flat += int(getattr(state, "block_drafter_tap_transient_bytes", 0) or 0)
+    else:
+        bd_ring_pt = 0
+        bd_ring_fixed = 0
+        if plan_bd_tap > 0:
+            flat = max(0, flat - plan_bd_tap)
     kv_paged = int(getattr(plan, "kv_bytes_per_token_effective", 0) or 0)
     kv_live = max(kv_paged, int(getattr(plan, "kv_bytes_per_token", 0) or 0))
     # The QSA streams and the MTP head's KV (Flash-Next), or the MTP head's
@@ -28822,7 +28878,7 @@ def _admission_geometry(state: Any, prefill_width: int | None = None) -> _Admiss
     aux = (
         int(getattr(plan, "aux_bytes_per_token", 0) or 0)
         + int(getattr(plan, "mtp_history_bytes_per_token", 0) or 0)
-        + int(getattr(plan, "block_drafter_ring_bytes_per_token", 0) or 0)
+        + bd_ring_pt
     )
     # A backend that builds its own caches says what they keep once decode
     # runs (Gemma 4: the full-attention layers per token, the sliding
@@ -28831,7 +28887,6 @@ def _admission_geometry(state: Any, prefill_width: int | None = None) -> _Admiss
     resident_fn = getattr(runtime, "resident_kv_bytes_per_token", None)
     window_fn = getattr(runtime, "window_cache_bytes", None)
     resident = int(resident_fn()) + aux if callable(resident_fn) else None
-    bd_ring_fixed = int(getattr(plan, "block_drafter_ring_fixed_bytes", 0) or 0)
     fixed = bd_ring_fixed
     if callable(window_fn):
         fixed += int(window_fn() if prefill_width is None else window_fn(prefill_width))
@@ -29328,6 +29383,7 @@ def _answer_room(
     session_bank: Any | None,
     session_id: str | None,
     growth: Mapping[str, Any] | None,
+    include_block_draft_ring: bool = True,
 ) -> dict[str, Any] | None:
     """Room for the whole answer, checked before the prefill.
 
@@ -29354,7 +29410,11 @@ def _answer_room(
         return None
     caps = getattr(state, "metal_memory_caps", None)
     limit = int(caps.get("memory_limit_bytes") or 0) if isinstance(caps, dict) else 0
-    live_w = int(_admission_geometry(state).live_bytes_per_token)
+    live_w = int(
+        _admission_geometry(
+            state, include_block_draft_ring=include_block_draft_ring
+        ).live_bytes_per_token
+    )
     if limit <= 0 or live_w <= 0:
         return None
     from mtplx.generation import (
@@ -30351,6 +30411,7 @@ def _prefill_admission_shed(
     pricing: dict[str, Any] | None = None,
     prompt_scoring: bool = False,
     wide_prefill_rungs: Sequence[int] = (),
+    include_block_draft_ring: bool = True,
 ) -> dict[str, Any] | None:
     """Price a request before its prefill; give back idle memory, or refuse.
 
@@ -30443,6 +30504,7 @@ def _prefill_admission_shed(
             pricing=pricing,
             prompt_scoring=prompt_scoring,
             wide_prefill_rungs=wide_prefill_rungs,
+            include_block_draft_ring=include_block_draft_ring,
         )
         _note_guard_health(state, where="prefill_admission", error=None)
         return receipt
@@ -30541,6 +30603,7 @@ def _run_prefill_admission(
     pricing: dict[str, Any] | None = None,
     prompt_scoring: bool = False,
     wide_prefill_rungs: Sequence[int] = (),
+    include_block_draft_ring: bool = True,
 ) -> dict[str, Any] | None:
     from mtplx.generation import (
         _store_on_prefill_env_enabled,
@@ -30638,7 +30701,9 @@ def _run_prefill_admission(
     now = measure()
     if now["active"] <= 0:
         return None
-    geometry = _admission_geometry(state)
+    geometry = _admission_geometry(
+        state, include_block_draft_ring=include_block_draft_ring
+    )
     threshold = int(limit * _PREFILL_ADMISSION_PRESSURE_FRACTION)
     runtime = getattr(state, "runtime", None)
     layout = prefill_cache_layout(runtime, prompt_tokens)
@@ -30720,7 +30785,11 @@ def _run_prefill_admission(
     def geometry_at(width: int | None) -> _AdmissionGeometry:
         # The backend's windows follow the chunk each candidate width runs.
         if width not in geometries:
-            geometries[width] = _admission_geometry(state, prefill_width=width)
+            geometries[width] = _admission_geometry(
+                state,
+                prefill_width=width,
+                include_block_draft_ring=include_block_draft_ring,
+            )
         return geometries[width]
 
     def growth(
@@ -39220,6 +39289,7 @@ def _init_v3_scheduler_adapter(
         from mtplx.memory_plan import (
             GIB,
             ModelMemoryProfile,
+            block_drafter_has_unbounded_layers,
             detect_total_ram_bytes,
         )
     except Exception:
@@ -39287,9 +39357,22 @@ def _init_v3_scheduler_adapter(
                 explicit_cap = arg_max
 
         _plan_for_profile = getattr(state, "memory_plan", None)
-        _profile_bd_bytes = int(
-            getattr(_plan_for_profile, "block_drafter_bytes", 0) or 0
+        _bd_path_for_profile = getattr(state, "block_drafter_path", None)
+        _bd_live_loaded = (
+            int(getattr(state, "block_drafter_loaded_bytes", 0) or 0)
+            or int(
+                getattr(getattr(state, "runtime", None), "block_drafter_bytes", 0) or 0
+            )
         )
+        if block_drafter_has_unbounded_layers(cfg, drafter_path=_bd_path_for_profile):
+            _profile_bd_bytes = (
+                _bd_live_loaded
+                or int(getattr(_plan_for_profile, "block_drafter_bytes", 0) or 0)
+            )
+        else:
+            _profile_bd_bytes = int(
+                getattr(_plan_for_profile, "block_drafter_bytes", 0) or 0
+            )
         mem_profile = ModelMemoryProfile(
             config=cfg,
             model_weights_bytes=weights,
@@ -39298,6 +39381,11 @@ def _init_v3_scheduler_adapter(
             profile_digest=profile_digest,
             has_mtp=bool(getattr(getattr(state, "runtime", None), "mtp_enabled", False)),
             block_drafter_bytes=_profile_bd_bytes,
+            drafter_path=(
+                str(_bd_path_for_profile)
+                if _bd_path_for_profile and _profile_bd_bytes > 0
+                else None
+            ),
         )
         # Qwen4 batched execution driver creates fresh per-slot KV caches in prefill_fn
         # and does not yet restore KV tensors from CowSlotView pages, so COW prefix
@@ -50247,10 +50335,12 @@ def _run_generation_steps(
                 )
             admission_pricing: dict[str, Any] = {}
             answer_room: dict[str, Any] | None = None
-            from mtplx.generation import block_drafter_request_lane_active
+            from mtplx.generation import resolve_block_drafter_request_lane
 
-            _admission_block_draft_active = block_drafter_request_lane_active(
+            _block_draft_lane_decision = resolve_block_drafter_request_lane(
                 state.runtime,
+                prompt_len=len(prompt_ids),
+                max_tokens=response_max,
                 speculation_mode=getattr(state.args, "speculation", None),
                 mode=effective_mode,
                 smode_active=_state_smode_active(state),
@@ -50261,7 +50351,12 @@ def _run_generation_steps(
                 loop_guard=_loop_guard_enabled(),
                 thinking_guard=thinking_guard_config,
                 stream_mode=stream_mode,
+                block_drafter_max_fit_tokens=getattr(
+                    state, "block_drafter_max_fit_tokens", None
+                ),
+                prefill_chunk_tokens=prefill_chunk_tokens,
             )
+            _admission_block_draft_active = _block_draft_lane_decision.active
             admission_restore_identity = {
                 "model_path": (
                     str(getattr(state.runtime, "model_path", "") or "") or None
@@ -50291,6 +50386,7 @@ def _run_generation_steps(
                 restore_identity=admission_restore_identity,
                 pricing=admission_pricing,
                 wide_prefill_rungs=wide_prefill_rungs,
+                include_block_draft_ring=_admission_block_draft_active,
             )
             if admission_shed is not None and request_observability is not None:
                 request_observability["prefill_admission_shed"] = admission_shed
@@ -50346,6 +50442,7 @@ def _run_generation_steps(
                 session_bank=session_bank,
                 session_id=session_id,
                 growth=admission_pricing.get("growth"),
+                include_block_draft_ring=_admission_block_draft_active,
             )
             if answer_room is not None:
                 if request_observability is not None:
@@ -50380,6 +50477,7 @@ def _run_generation_steps(
                 state, prompt_tokens=len(prompt_ids), chunk_tokens=prefill_chunk_tokens,
                 priced=admission_pricing.get("growth"),
                 own_session_shed=_own_session_shed,
+                include_block_draft_ring=_admission_block_draft_active,
             )
 
             def _prefill_abort_check() -> bool:
@@ -50575,6 +50673,7 @@ def _run_generation_steps(
                             and session_id is not None
                             and not prompt_publish_skipped
                         ),
+                        block_drafter_lane_decision=_block_draft_lane_decision,
                     )
                 else:
                     adaptive_policy = _make_adaptive_policy(
@@ -50662,6 +50761,7 @@ def _run_generation_steps(
                         store_prefix_snapshot=store_prefix_snapshot,
                         compute_mode=getattr(state, "compute_mode", None),
                         speculation_mode=getattr(state.args, "speculation", None),
+                        block_drafter_lane_decision=_block_draft_lane_decision,
                     )
                     _backend_id = getattr(state.runtime, "backend_id", None)
                     _ink_spec_cb = None
@@ -50867,6 +50967,14 @@ def _run_generation_steps(
                 **bank_values,
                 **bank_metadata,
             )
+            if final_entry is None:
+                from mtplx.generation import _release_unbounded_block_draft_rings
+
+                _bank_tuple = tuple(bank_token_ids)
+                _release_unbounded_block_draft_rings(
+                    state.runtime,
+                    token_keys=((len(_bank_tuple), hash(_bank_tuple)),),
+                )
             # The state that wrote the answer, banked under what it wrote: the
             # postcommit reads this to know the next turn needs no re-read.
             stats["session_final_state_banked_tokens"] = (
