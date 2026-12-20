@@ -1250,6 +1250,10 @@ def snapshot_supports_prefix_decode(snapshot_spec: Any) -> bool:
         # counters which must stay coupled to its compressed tensor state.
         if values and values[0] == "mtplx-deepseek-v4-cache-v1":
             return False
+        # Nano stores tokens on axis 1 and carries a separate indexer cursor.
+        # Decode the full entry and let the cache trim both cursors together.
+        if values and values[0] == "nemochonk_dsa_v1":
+            return False
         # Gemma's rotating cache carries (keep, max_size, offset, write_idx).
         # The persisted tensor order is ring-buffer order once full, so a
         # token-prefix slice cannot faithfully reconstruct it.

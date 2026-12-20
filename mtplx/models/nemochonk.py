@@ -1555,6 +1555,18 @@ class NemoChonkGDPCache:
         return self.ssm_snapshots is not None and self.conv_history is not None
 
     @property
+    def max_rollback(self) -> int:
+        return self.last_step_tokens if self.is_trimmable() else 0
+
+    def can_restore_boundary(self, state: Any, meta: Any, tokens: int) -> bool:
+        """A session checkpoint must replace both recurrent leaves and their cursor."""
+        return (
+            isinstance(state, (tuple, list)) and len(state) == 2
+            and all(leaf is not None for leaf in state)
+            and isinstance(meta, (tuple, list)) and tuple(meta) == (self._META_VERSION, str(tokens))
+        )
+
+    @property
     def state_leaves(self) -> list[mx.array]:
         leaves: list[mx.array] = []
         if self.ssm_state is not None:

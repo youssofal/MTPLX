@@ -1587,28 +1587,48 @@ def _mtp_trim_tokens_for_entry(entry: Any, restore_point: int) -> int | None:
     return max(0, mtp_snapshot_prefix_len - needed)
 
 
-def _cache_ref_trimmable_to(cache: list[Any] | None, target_offset: int) -> bool:
-    """Whether every offset-bearing entry of ``cache`` can trim to ``target_offset``.
+def _can_trim(entry: Any, delta: int) -> bool:
+    limit = getattr(entry, "max_rollback", None)
+    return callable(getattr(entry, "trim", None)) and (limit is None or delta <= int(limit))
 
-    The validation half of the trims below, run before a restore takes a
-    lease: a trim that fails part-way used to leave the lease consumed and
-    the cache half-trimmed, dropping the only live copy of the conversation.
-    """
 
-    if not cache:
-        return False
-    target_offset = max(0, int(target_offset))
-    for entry in cache:
+def _cache_trim_plan(
+    cache: list[Any],
+    target_offset: int,
+    boundary: CacheSnapshot | None = None,
+    *,
+    pretrimmed: bool = False,
+) -> list[tuple[Callable[[int], int], int]] | None:
+    """Validate every layer before consuming a lease or moving the first cursor."""
+    target = max(0, int(target_offset))
+    trims = []
+    for i, entry in enumerate(cache):
         if not hasattr(entry, "offset"):
             continue
+        # A recurrent layer can expose trim for speculative verification only.
+        # Its session checkpoint restores both state and offset in restore_cache.
+        if boundary is not None:
+            check = getattr(entry, "can_restore_boundary", None)
+            if callable(check):
+                if not check(boundary.states[i], boundary.meta_states[i], target):
+                    return None
+                continue
+        if pretrimmed:
+            continue
         current = _concrete_cache_entry_offset(entry)
-        if current is None:
-            return False
-        if current < target_offset:
-            return False
-        if current > target_offset and not callable(getattr(entry, "trim", None)):
-            return False
-    return True
+        if current is None or current < target:
+            return None
+        if current > target:
+            if not _can_trim(entry, current - target):
+                return None
+            trims.append((entry.trim, current - target))
+    return trims
+
+
+def _cache_ref_trimmable_to(
+    cache: list[Any] | None, target_offset: int, boundary: CacheSnapshot | None = None,
+) -> bool:
+    return bool(cache) and _cache_trim_plan(cache, target_offset, boundary) is not None
 
 
 def _cache_ref_trimmable_by(cache: list[Any] | None, tokens: int) -> bool:
@@ -1620,7 +1640,7 @@ def _cache_ref_trimmable_by(cache: list[Any] | None, tokens: int) -> bool:
     if tokens == 0:
         return True
     for entry in cache:
-        if not callable(getattr(entry, "trim", None)):
+        if not _can_trim(entry, tokens):
             return False
         if hasattr(entry, "offset") and getattr(entry, "offset", None) is not None:
             current = _concrete_cache_entry_offset(entry)
@@ -2072,71 +2092,28 @@ def _cache_window_nbytes(cache: list[Any] | None) -> int:
     return total
 
 
-def _trim_cache_ref_to_prefix(cache: list[Any] | None, prefix_len: int) -> bool:
+def _trim_cache_ref_to_tokens(
+    cache: list[Any] | None,
+    tokens: int,
+    boundary: CacheSnapshot | None = None,
+    *,
+    pretrimmed: bool = False,
+) -> bool:
     if cache is None:
         return False
-    target_offset = max(0, int(prefix_len) - 1)
-    for entry in cache:
-        if not hasattr(entry, "offset"):
-            continue
-        current = _concrete_cache_entry_offset(entry)
-        if current is None or current < target_offset:
-            return False
-        delta = current - target_offset
-        if delta <= 0:
-            continue
-        trim = getattr(entry, "trim", None)
-        if not callable(trim):
-            return False
-        if int(trim(delta)) != delta:
-            return False
-    return True
-
-
-def _trim_cache_ref_to_tokens(cache: list[Any] | None, tokens: int) -> bool:
-    """Trim offset-bearing entries to exactly `tokens` consumed tokens.
-
-    Unlike `_trim_cache_ref_to_prefix` (which leaves one slot for a seed
-    re-forward of the final prefix token), this lands the cache at the full
-    boundary — used by boundary-true restores where no seed forward runs.
-    """
-    if cache is None:
-        return False
-    target_offset = max(0, int(tokens))
-    for entry in cache:
-        if not hasattr(entry, "offset"):
-            continue
-        current = _concrete_cache_entry_offset(entry)
-        if current is None or current < target_offset:
-            return False
-        delta = current - target_offset
-        if delta <= 0:
-            continue
-        trim = getattr(entry, "trim", None)
-        if not callable(trim):
-            return False
-        if int(trim(delta)) != delta:
-            return False
-    return True
+    trims = _cache_trim_plan(cache, tokens, boundary, pretrimmed=pretrimmed)
+    return trims is not None and all(int(trim(delta)) == delta for trim, delta in trims)
 
 
 def _trim_cache_ref_by_tokens(cache: list[Any] | None, tokens: int) -> bool:
     if cache is None:
         return False
     delta = max(0, int(tokens))
-    if delta <= 0:
+    if not delta or not cache:
         return True
-    for entry in cache:
-        trim = getattr(entry, "trim", None)
-        if not callable(trim):
-            return False
-        if hasattr(entry, "offset") and getattr(entry, "offset", None) is not None:
-            current = _concrete_cache_entry_offset(entry)
-            if current is None or current < delta:
-                return False
-        if int(trim(delta)) != delta:
-            return False
-    return True
+    return _cache_ref_trimmable_by(cache, delta) and all(
+        int(entry.trim(delta)) == delta for entry in cache
+    )
 
 
 @dataclass
@@ -4517,7 +4494,7 @@ class SessionBank:
                     ):
                         return False, _effective, _has_mtp, False
                 if _entry.live_ref_only:
-                    if not _cache_ref_trimmable_to(_entry.cache_ref, _effective):
+                    if not _cache_ref_trimmable_to(_entry.cache_ref, _effective, _boundary_snapshot):
                         return False, _effective, _has_mtp, False
                     if not _trunk_only:
                         _mtp_ref = getattr(_entry, "mtp_history_cache_ref", None)
@@ -5199,6 +5176,7 @@ class SessionBank:
                 rewind_anchor = (
                     _lease_rewind_anchor(entry) if entry.live_ref_only else False
                 )
+                anchor = rewind_anchor[1] if rewind_anchor else None
                 mtp_ref = entry.mtp_history_cache_ref if mtp_ok else None
                 if (
                     rewind_anchor is None
@@ -5211,7 +5189,7 @@ class SessionBank:
                             )
                         )
                     )
-                    or not _cache_ref_trimmable_to(cache, target)
+                    or not _cache_ref_trimmable_to(cache, target, anchor)
                     or (
                         mtp_ref is not None
                         and not _cache_ref_trimmable_to(mtp_ref, _lease_mtp_rows(entry))
@@ -5221,7 +5199,7 @@ class SessionBank:
                     continue
                 entry.cache_ref = None
                 self._release_shared_leases(cache, keep=entry)
-                trimmed = _trim_cache_ref_to_tokens(cache, target)
+                trimmed = _trim_cache_ref_to_tokens(cache, target, anchor)
                 if not trimmed:
                     raise RuntimeError(
                         "session bank lease trim failed after validation "
@@ -5489,22 +5467,6 @@ class SessionBank:
 
         actual_restore_mode = "clone"
         mtp_history_trim_tokens = 0 if mtp_trim_opt is None else int(mtp_trim_opt)
-        # Boundary restores land the KV at the full boundary (no seed forward
-        # will run — it would advance recurrent state past the captured
-        # boundary a second time). Non-boundary restores keep the seed-forward
-        # slot semantics.
-        if cache_snapshot_prefix_len == required_cache_prefix_len:
-            # The cold decoder supplied precisely the state this consumer
-            # needs.  Calling the legacy trim here would remove valid KV rows
-            # (or demand an absent long tail) after a partial hydration.
-            def trim_to_target(_cache: list[Any]) -> bool:
-                return True
-        else:
-            trim_to_target = (
-                (lambda c: _trim_cache_ref_to_tokens(c, restore_point))
-                if boundary_snapshot is not None
-                else (lambda c: _trim_cache_ref_to_prefix(c, restore_point))
-            )
         # Passive-probe maintenance splits: CPU-side perf_counter spans only,
         # written into the caller-owned served_out dict (request-local, same
         # non-shared contract as put's timing_out). No evaluation points are
@@ -5524,9 +5486,6 @@ class SessionBank:
         lease_views = None
         if take_lease:
             cache = entry.cache_ref
-            lease_target = (
-                restore_point if boundary_snapshot is not None else restore_point - 1
-            )
             advance = _lease_advance(entry) if entry.live_ref_only else 0
             mtp_ref = entry.mtp_history_cache_ref if restore_mtp else None
             mtp_rewind = (
@@ -5546,7 +5505,7 @@ class SessionBank:
                     boundary_snapshot is not None
                     and not _snapshot_structurally_valid(boundary_snapshot, cache)
                 )
-                or not _cache_ref_trimmable_to(cache, lease_target)
+                or not cache
                 or (
                     mtp_ref is not None
                     and not _cache_ref_trimmable_by(
@@ -5556,24 +5515,10 @@ class SessionBank:
             ):
                 self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
                 return None
-            entry.cache_ref = None
-            if not restore_mtp and entry.mtp_history_cache_ref is not None:
-                entry.mtp_history_cache_ref = None
-            self._release_shared_leases(cache, keep=entry)
-            _trim_started = time.perf_counter()
-            trimmed = (
-                _trim_cache_ref_to_tokens(cache, lease_target)
-                if advance
-                else trim_to_target(cache)
-            )
-            if not trimmed:
-                raise RuntimeError(
-                    "session bank lease trim failed after validation "
-                    f"(prefix_len={entry.prefix_len}, restore_point={restore_point})"
-                )
-            if _mnt is not None:
-                _mnt["trim_s"] = time.perf_counter() - _trim_started
-            actual_restore_mode = "reference_lease"
+            lease_trims = _cache_trim_plan(cache, required_cache_prefix_len, boundary_snapshot)
+            if lease_trims is None:
+                self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
+                return None
         elif entry.live_ref_only:
             # A copy of the lease's prefix; the lease stays with its owner.
             if boundary_snapshot is None or not _snapshot_structurally_valid(
@@ -5599,7 +5544,7 @@ class SessionBank:
                 clone_states=False,
             )
             _trim_started = time.perf_counter()
-            if not _trim_cache_ref_to_tokens(cache, restore_point):
+            if not _trim_cache_ref_to_tokens(cache, restore_point, boundary_snapshot):
                 self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
                 return None
             if _mnt is not None:
@@ -5632,47 +5577,26 @@ class SessionBank:
                 clone_states=not (entry.lazy_kv or private),
                 paired_boundary_snapshot=boundary_snapshot,
             )
-            if private:
-                entry.cache_snapshot = None
             _trim_started = time.perf_counter()
-            if not trim_to_target(cache):
+            if not _trim_cache_ref_to_tokens(
+                cache, required_cache_prefix_len, boundary_snapshot,
+                # A partial SSD decode already supplied exactly the requested KV.
+                pretrimmed=cache_snapshot_prefix_len == required_cache_prefix_len,
+            ):
                 self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
                 return None
+            if private:
+                entry.cache_snapshot = None
             if _mnt is not None:
                 _mnt["factory_s"] = _install_started - _factory_started
                 _mnt["install_s"] = _trim_started - _install_started
                 _mnt["trim_s"] = time.perf_counter() - _trim_started
-        if boundary_snapshot is not None:
-            # Overwrite recurrent (non-trimmable) states with the interior
-            # boundary capture; trimmable entries are None in these snapshots.
-            _overwrite_started = time.perf_counter()
-            restore_cache(
-                cache,
-                boundary_snapshot,
-                # Prefix-decoded cold entries intentionally omitted the
-                # full-entry meta state.  Their recurrent metadata must come
-                # from the selected boundary together with its state.  A
-                # custom factory only changes how the target cache is made;
-                # it must not suppress this boundary-specific metadata.
-                restore_meta_state=(
-                    getattr(entry, "cache_snapshot_prefix_len", None) is not None
-                ),
-            )
-            if _mnt is not None:
-                _mnt["recurrent_overwrite_s"] = (
-                    time.perf_counter() - _overwrite_started
-                )
-        entry_aux = getattr(entry, "boundary_aux_state", None)
-        if isinstance(entry_aux, dict):
-            aux_at_point = entry_aux.get(int(restore_point))
-            if aux_at_point:
-                restore_boundary_aux_state(cache, aux_at_point)
-
+        # A lease can have snapshot-only draft history. Resolve it before
+        # releasing shared trunk references so a short draft leaves them intact.
         mtp_history_cache = None
         if restore_mtp:
             if take_lease and entry.mtp_history_cache_ref is not None:
                 mtp_history_cache = entry.mtp_history_cache_ref
-                entry.mtp_history_cache_ref = None
                 # A lease's draft history first goes back to where it stood when
                 # the lease was taken, then by the prompt-prefix gap as before.
                 if not _trim_cache_ref_by_tokens(
@@ -5707,19 +5631,58 @@ class SessionBank:
                 restore_cache(
                     mtp_history_cache, entry.mtp_history_snapshot, clone_states=not private
                 )
-                if private:
-                    entry.mtp_history_snapshot = None
                 if not _trim_cache_ref_by_tokens(
                     mtp_history_cache,
                     mtp_history_trim_tokens,
                 ):
                     self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
                     return None
+                if private:
+                    entry.mtp_history_snapshot = None
                 if _mnt is not None:
                     _mnt["mtp_install_s"] = time.perf_counter() - _mtp_started
             elif entry.live_ref_only and entry.mtp_snapshot_epoch is not None:
                 self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
                 return None
+
+        if take_lease:
+            entry.cache_ref = None
+            entry.mtp_history_cache_ref = None
+            self._release_shared_leases(cache, keep=entry)
+            _trim_started = time.perf_counter()
+            if not all(int(trim(delta)) == delta for trim, delta in lease_trims):
+                raise RuntimeError(
+                    "session bank lease trim failed after validation "
+                    f"(prefix_len={entry.prefix_len}, restore_point={restore_point})"
+                )
+            if _mnt is not None:
+                _mnt["trim_s"] = time.perf_counter() - _trim_started
+            actual_restore_mode = "reference_lease"
+        if boundary_snapshot is not None:
+            # Overwrite recurrent (non-trimmable) states with the interior
+            # boundary capture; trimmable entries are None in these snapshots.
+            _overwrite_started = time.perf_counter()
+            restore_cache(
+                cache,
+                boundary_snapshot,
+                # Prefix-decoded cold entries intentionally omitted the
+                # full-entry meta state.  Their recurrent metadata must come
+                # from the selected boundary together with its state.  A
+                # custom factory only changes how the target cache is made;
+                # it must not suppress this boundary-specific metadata.
+                restore_meta_state=(
+                    getattr(entry, "cache_snapshot_prefix_len", None) is not None
+                ),
+            )
+            if _mnt is not None:
+                _mnt["recurrent_overwrite_s"] = (
+                    time.perf_counter() - _overwrite_started
+                )
+        entry_aux = getattr(entry, "boundary_aux_state", None)
+        if isinstance(entry_aux, dict):
+            aux_at_point = entry_aux.get(int(restore_point))
+            if aux_at_point:
+                restore_boundary_aux_state(cache, aux_at_point)
 
         if (
             bool(getattr(entry, "ssd_cache_hit", False))
@@ -7667,7 +7630,7 @@ class SessionBank:
                 if (
                     rewind is None
                     or (rewind is not False and not _snapshot_structurally_valid(rewind[1], entry.cache_ref))
-                    or not _cache_ref_trimmable_to(entry.cache_ref, n)
+                    or not _cache_ref_trimmable_to(entry.cache_ref, n, snap)
                 ):
                     continue
             else:

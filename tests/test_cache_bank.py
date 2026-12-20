@@ -203,12 +203,16 @@ def test_cache_bank_codec_prefix_decode_reads_only_needed_mtp_history():
     assert decoded.mtp_history_snapshot.states[0].shape == (1, 1, 255, 2)
 
 
-def test_cache_bank_codec_rejects_prefix_decode_for_coupled_cache_metadata():
-    """Ring/compressor cache metadata cannot be reconstructed by KV slicing."""
+@pytest.mark.parametrize(("shape", "meta"), [
+    ((1, 1, 1024, 2), ("mtplx-deepseek-v4-cache-v1", "1024", "0", "8", "2")),
+    ((1, 1024, 256), ("nemochonk_dsa_v1", "1024", "1024")),
+])
+def test_cache_bank_codec_rejects_prefix_decode_for_coupled_cache_metadata(shape, meta):
+    """Block slicing alone cannot restore a separate cursor."""
 
     snapshot = CacheSnapshot(
-        states=(mx.zeros((1, 1, 1024, 2), dtype=mx.float16),),
-        meta_states=(("mtplx-deepseek-v4-cache-v1", "1024", "0", "8", "2"),),
+        states=(mx.zeros(shape, dtype=mx.float16),),
+        meta_states=(meta,),
     )
     encoded = encode_payload(
         cache_snapshot=snapshot,
