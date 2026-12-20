@@ -5,7 +5,7 @@
 //
 // Exact published MXFP4 format (OCP E2M1 + UE8M0 scales, group_size=32):
 //   - w_packed : [E, N, K / 2] uint8  (low nibble = even col, high nibble = odd col)
-//   - w_scales : [E, N, K / 32] uint8 (UE8M0 exponent, scale = 2^(e - 127), e=0 -> 0.0)
+//   - w_scales : [E, N, K / 32] uint8 (UE8M0 exponent, scale = 2^(e - 127), e=0 -> 2^-127, e=255 -> NaN)
 //
 // Kernels:
 //   1. nemochonk_moe_router_topk          : NORMALIZED_SIGMOID + score/logit bias top-k.
@@ -44,19 +44,8 @@ constant constexpr uint32_t kPanelNumSGs = 4u;
 constant constexpr uint32_t kNormThreads = 256u;
 constant constexpr uint32_t kNormNumSGs = 8u;
 
-// Exact OCP MXFP4 E2M1 nibble lookup table (16 entries).
-// Every value is an exact half-integer in [-6.0, +6.0] (bit-exact in both half and float!).
-constant constexpr float kE2M1LutF32[16] = {
-     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
-};
-
-constant constexpr half kE2M1LutF16[16] = {
-     half(0.0f),  half(0.5f),  half(1.0f),  half(1.5f),
-     half(2.0f),  half(3.0f),  half(4.0f),  half(6.0f),
-    half(-0.0f), half(-0.5f), half(-1.0f), half(-1.5f),
-    half(-2.0f), half(-3.0f), half(-4.0f), half(-6.0f),
-};
+// Exact OCP MXFP4 E2M1 & UE8M0 bitwise decoders (zero LUTs, zero bank conflicts).
+// Every E2M1 value is an exact half-integer in [-6.0, +6.0] (bit-exact in half & float).
 
 template <typename Ptr>
 inline float nc_load16(Ptr ptr, uint64_t idx, bool is_bf16) {
@@ -96,28 +85,58 @@ inline void nc_pow2_scale_pair(float amax, thread float& scale, thread float& in
 }
 
 inline float e8m0_to_f32(uint8_t e) {
-  if (e == 255u) {
-    return quiet_nan_f32();
-  }
-  return as_type<float>(uint32_t(e) << 23);
+  const uint32_t bits = (e == 255u) ? 0x7FC00000u
+                      : ((e == 0u) ? 0x00400000u : (uint32_t(e) << 23));
+  return as_type<float>(bits);
 }
 
-// Vectorized 32-bit word -> 8 e2m1 FP32 unpack (low nibble = even col, high nibble = odd col).
+// Pure-register SIMD-parallel bitwise E2M1 unpack: 4 nibbles (uint16_t) -> half4.
+// Maps (s:1, e:2, m:1) into IEEE half bit pattern ((s << 15) | (em << 9)) * 2^14:
+//   0->0.0, 1->0.5 (exact subnormal 2^-15 * 2^14), 2->1.0, 3->1.5, 4->2.0, 5->3.0,
+//   6->4.0, 7->6.0, with exact negative mirror for s=1. Zero LUTs, zero branches.
+inline half4 unpack_e2m1_u16_half4(uint16_t w16) {
+  const ushort4 nib = ushort4(
+      w16,
+      uint16_t(w16 >> 4),
+      uint16_t(w16 >> 8),
+      uint16_t(w16 >> 12));
+  const ushort4 hbits = ((nib & ushort4(uint16_t(8u))) << 12) |
+                        ((nib & ushort4(uint16_t(7u))) << 9);
+  return as_type<half4>(hbits) * half(16384.0f);
+}
+
+// Vectorized 32-bit word -> 8 exact E2M1 FP32 weights (low nibble = even col, high = odd).
 inline void unpack_e2m1_u32_f32(
     uint32_t word,
     thread float4& w_lo,
     thread float4& w_hi) {
-  w_lo = float4(
-      kE2M1LutF32[word & 0x0Fu],
-      kE2M1LutF32[(word >> 4) & 0x0Fu],
-      kE2M1LutF32[(word >> 8) & 0x0Fu],
-      kE2M1LutF32[(word >> 12) & 0x0Fu]);
-  w_hi = float4(
-      kE2M1LutF32[(word >> 16) & 0x0Fu],
-      kE2M1LutF32[(word >> 20) & 0x0Fu],
-      kE2M1LutF32[(word >> 24) & 0x0Fu],
-      kE2M1LutF32[(word >> 28) & 0x0Fu]);
+  w_lo = float4(unpack_e2m1_u16_half4(uint16_t(word)));
+  w_hi = float4(unpack_e2m1_u16_half4(uint16_t(word >> 16)));
 }
+
+// Decode 128-bit coalesced load of 8 BF16/FP16 activations -> two float4 vectors (zero branches).
+template <bool IsBf16>
+struct NcLoadX8;
+
+template <>
+struct NcLoadX8<true> {
+  static inline void decode(uint4 raw, thread float4& x_lo, thread float4& x_hi) {
+    x_lo = as_type<float4>(uint4(
+        raw.x << 16, raw.x & 0xFFFF0000u,
+        raw.y << 16, raw.y & 0xFFFF0000u));
+    x_hi = as_type<float4>(uint4(
+        raw.z << 16, raw.z & 0xFFFF0000u,
+        raw.w << 16, raw.w & 0xFFFF0000u));
+  }
+};
+
+template <>
+struct NcLoadX8<false> {
+  static inline void decode(uint4 raw, thread float4& x_lo, thread float4& x_hi) {
+    x_lo = float4(as_type<half4>(raw.xy));
+    x_hi = float4(as_type<half4>(raw.zw));
+  }
+};
 
 // Exact Mistral tanh-clamped squared ReLU with IEEE NaN propagation.
 inline float clamped_relu2(
@@ -128,6 +147,9 @@ inline float clamped_relu2(
     bool is_bf16) {
   if (is_nan_f32(x)) {
     return x;
+  }
+  if (x <= 0.0f) {
+    return 0.0f;
   }
   float c = clamp_scale * tanh(x * inv_clamp_scale);
   if (round_clamped_io) {
@@ -411,11 +433,252 @@ inline void moe_build_paired_worklist_impl(
 }
 
 // ---------------------------------------------------------------------------
-// Impl 3: Fused MXFP4 mxUp + Tanh-Clamped ReLU^2 (Paired-Expert Deduplicated)
-// Loads W1_mxfp4[expert] via coalesced uint32_t words ONCE per unique expert and
-// multiplies against 1..4 verify rows AND 4 output channels per SG (4x x-reuse)!
-// Grid: ceil(N / 16) x max_work_items x 1, TG: 128 threads (4 SGs = 16 output rows/TG).
+// Impl 3 & 4 Shared Core: High-Occupancy Zero-Alloca Paired MXFP4 Sub-Warp GEMV
+// 8-lane sub-warps (4 output rows/SG = 16 output rows/TG, 0 B TG SRAM, 0 barriers):
+//   - Each lane loads 1 full MXFP4 group (uint4 = 16 B = 32 weights) -> 128 B
+//     full cache line per sub-warp, 512 B concurrent MLP per SG!
+//   - Scalar-unrolled NR = 1..4 & template IsBf16 -> ZERO stack allocas in AIR,
+//     pure register accumulators (~28-40 regs/thread, max occupancy M1-M5!).
+//   - Bitwise E2M1 unpack + 128-bit coalesced x/h loads + exact FP32 accumulation.
 // ---------------------------------------------------------------------------
+inline float nc_subwarp8_sum(float v) {
+  v += simd_shuffle_down(v, 4u);
+  v += simd_shuffle_down(v, 2u);
+  v += simd_shuffle_down(v, 1u);
+  return v;
+}
+
+template <bool IsBf16>
+inline void nc_paired_dot_word_1(
+    uint32_t word,
+    const device uint4* x_u128,
+    uint64_t x0,
+    thread float& g0) {
+  float4 w_lo, w_hi, a_lo, a_hi;
+  unpack_e2m1_u32_f32(word, w_lo, w_hi);
+  NcLoadX8<IsBf16>::decode(x_u128[x0], a_lo, a_hi);
+  g0 += dot(a_lo, w_lo) + dot(a_hi, w_hi);
+}
+
+template <bool IsBf16>
+inline void nc_paired_dot_word_2(
+    uint32_t word,
+    const device uint4* x_u128,
+    uint64_t x0, uint64_t x1,
+    thread float& g0, thread float& g1) {
+  float4 w_lo, w_hi, a_lo, a_hi;
+  unpack_e2m1_u32_f32(word, w_lo, w_hi);
+  NcLoadX8<IsBf16>::decode(x_u128[x0], a_lo, a_hi);
+  g0 += dot(a_lo, w_lo) + dot(a_hi, w_hi);
+  NcLoadX8<IsBf16>::decode(x_u128[x1], a_lo, a_hi);
+  g1 += dot(a_lo, w_lo) + dot(a_hi, w_hi);
+}
+
+template <bool IsBf16>
+inline void nc_paired_dot_word_3(
+    uint32_t word,
+    const device uint4* x_u128,
+    uint64_t x0, uint64_t x1, uint64_t x2,
+    thread float& g0, thread float& g1, thread float& g2) {
+  float4 w_lo, w_hi, a_lo, a_hi;
+  unpack_e2m1_u32_f32(word, w_lo, w_hi);
+  NcLoadX8<IsBf16>::decode(x_u128[x0], a_lo, a_hi);
+  g0 += dot(a_lo, w_lo) + dot(a_hi, w_hi);
+  NcLoadX8<IsBf16>::decode(x_u128[x1], a_lo, a_hi);
+  g1 += dot(a_lo, w_lo) + dot(a_hi, w_hi);
+  NcLoadX8<IsBf16>::decode(x_u128[x2], a_lo, a_hi);
+  g2 += dot(a_lo, w_lo) + dot(a_hi, w_hi);
+}
+
+template <bool IsBf16>
+inline void nc_paired_dot_word_4(
+    uint32_t word,
+    const device uint4* x_u128,
+    uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
+    thread float& g0, thread float& g1, thread float& g2, thread float& g3) {
+  float4 w_lo, w_hi, a_lo, a_hi;
+  unpack_e2m1_u32_f32(word, w_lo, w_hi);
+  NcLoadX8<IsBf16>::decode(x_u128[x0], a_lo, a_hi);
+  g0 += dot(a_lo, w_lo) + dot(a_hi, w_hi);
+  NcLoadX8<IsBf16>::decode(x_u128[x1], a_lo, a_hi);
+  g1 += dot(a_lo, w_lo) + dot(a_hi, w_hi);
+  NcLoadX8<IsBf16>::decode(x_u128[x2], a_lo, a_hi);
+  g2 += dot(a_lo, w_lo) + dot(a_hi, w_hi);
+  NcLoadX8<IsBf16>::decode(x_u128[x3], a_lo, a_hi);
+  g3 += dot(a_lo, w_lo) + dot(a_hi, w_hi);
+}
+
+template <bool IsBf16, bool IsDown, typename PtrSc, typename PtrRW>
+inline void nc_paired_store_one(
+    device uint16_t* out,
+    PtrRW router_weights,
+    uint32_t pick,
+    uint32_t out_n,
+    float val,
+    bool row_valid,
+    uint32_t k_lane,
+    thread const MoePairedDesc& desc) {
+  val = nc_subwarp8_sum(val);
+  if (row_valid && k_lane == 0u) {
+    if (IsDown) {
+      if ((desc.flags & 4u) != 0u) {
+        val *= router_weights[pick];
+      }
+    } else {
+      if ((desc.flags & 1u) != 0u) {
+        val = clamped_relu2(
+            val,
+            as_type<float>(desc.clamp_scale_bits),
+            as_type<float>(desc.inv_clamp_scale_bits),
+            (desc.flags & 2u) != 0u,
+            IsBf16);
+      }
+    }
+    nc_store16(out, uint64_t(pick) * uint64_t(desc.N) + uint64_t(out_n), val, IsBf16);
+  }
+}
+
+template <bool IsBf16, bool IsDown, typename PtrSc, typename PtrRW,
+          typename PtrSrcRows, typename PtrWPicks>
+inline void moe_mxfp4_paired_dispatch(
+    const device uint4* x_u128,
+    const device uint4* w_u128,
+    PtrSc w_scales,
+    PtrRW router_weights,
+    PtrSrcRows src_rows,
+    PtrWPicks work_picks,
+    device uint16_t* out,
+    thread const MoePairedDesc& desc,
+    uint32_t work_idx,
+    uint32_t eid,
+    uint32_t n_rows,
+    uint32_t out_n,
+    uint32_t k_lane) {
+  const bool row_valid = (out_n < desc.N);
+  const uint32_t num_groups = desc.K >> 5;  // K / 32 MXFP4 scale groups (= K / 8 / 4 uint4s!)
+  const uint64_t x_row_u128_stride = uint64_t(desc.K >> 3);  // K / 8 uint4s (8 x u16 per uint4)
+  const uint64_t w_row_grp_base =
+      (uint64_t(eid) * uint64_t(desc.N) + uint64_t(out_n)) * uint64_t(num_groups);
+  const uint32_t wbase = work_idx * kMaxPairRows;
+
+  if (n_rows == 1u) {
+    const uint64_t x0 = uint64_t(uint32_t(src_rows[wbase + 0u])) * x_row_u128_stride;
+    const uint32_t p0 = uint32_t(work_picks[wbase + 0u]);
+    float acc0 = 0.0f;
+    if (row_valid) {
+      for (uint32_t g = k_lane; g < num_groups; g += 8u) {
+        const uint4 w_grp = w_u128[w_row_grp_base + uint64_t(g)];
+        const float sc = e8m0_to_f32(w_scales[w_row_grp_base + uint64_t(g)]);
+        const uint64_t gx = uint64_t(g << 2);
+        float g0 = 0.0f;
+        nc_paired_dot_word_1<IsBf16>(w_grp.x, x_u128, x0 + gx + 0u, g0);
+        nc_paired_dot_word_1<IsBf16>(w_grp.y, x_u128, x0 + gx + 1u, g0);
+        nc_paired_dot_word_1<IsBf16>(w_grp.z, x_u128, x0 + gx + 2u, g0);
+        nc_paired_dot_word_1<IsBf16>(w_grp.w, x_u128, x0 + gx + 3u, g0);
+        acc0 = fma(sc, g0, acc0);
+      }
+    }
+    nc_paired_store_one<IsBf16, IsDown, PtrSc>(
+        out, router_weights, p0, out_n, acc0, row_valid, k_lane, desc);
+    return;
+  }
+
+  if (n_rows == 2u) {
+    const uint64_t x0 = uint64_t(uint32_t(src_rows[wbase + 0u])) * x_row_u128_stride;
+    const uint64_t x1 = uint64_t(uint32_t(src_rows[wbase + 1u])) * x_row_u128_stride;
+    const uint32_t p0 = uint32_t(work_picks[wbase + 0u]);
+    const uint32_t p1 = uint32_t(work_picks[wbase + 1u]);
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (row_valid) {
+      for (uint32_t g = k_lane; g < num_groups; g += 8u) {
+        const uint4 w_grp = w_u128[w_row_grp_base + uint64_t(g)];
+        const float sc = e8m0_to_f32(w_scales[w_row_grp_base + uint64_t(g)]);
+        const uint64_t gx = uint64_t(g << 2);
+        float g0 = 0.0f, g1 = 0.0f;
+        nc_paired_dot_word_2<IsBf16>(w_grp.x, x_u128, x0 + gx + 0u, x1 + gx + 0u, g0, g1);
+        nc_paired_dot_word_2<IsBf16>(w_grp.y, x_u128, x0 + gx + 1u, x1 + gx + 1u, g0, g1);
+        nc_paired_dot_word_2<IsBf16>(w_grp.z, x_u128, x0 + gx + 2u, x1 + gx + 2u, g0, g1);
+        nc_paired_dot_word_2<IsBf16>(w_grp.w, x_u128, x0 + gx + 3u, x1 + gx + 3u, g0, g1);
+        acc0 = fma(sc, g0, acc0);
+        acc1 = fma(sc, g1, acc1);
+      }
+    }
+    nc_paired_store_one<IsBf16, IsDown, PtrSc>(
+        out, router_weights, p0, out_n, acc0, row_valid, k_lane, desc);
+    nc_paired_store_one<IsBf16, IsDown, PtrSc>(
+        out, router_weights, p1, out_n, acc1, row_valid, k_lane, desc);
+    return;
+  }
+
+  if (n_rows == 3u) {
+    const uint64_t x0 = uint64_t(uint32_t(src_rows[wbase + 0u])) * x_row_u128_stride;
+    const uint64_t x1 = uint64_t(uint32_t(src_rows[wbase + 1u])) * x_row_u128_stride;
+    const uint64_t x2 = uint64_t(uint32_t(src_rows[wbase + 2u])) * x_row_u128_stride;
+    const uint32_t p0 = uint32_t(work_picks[wbase + 0u]);
+    const uint32_t p1 = uint32_t(work_picks[wbase + 1u]);
+    const uint32_t p2 = uint32_t(work_picks[wbase + 2u]);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+    if (row_valid) {
+      for (uint32_t g = k_lane; g < num_groups; g += 8u) {
+        const uint4 w_grp = w_u128[w_row_grp_base + uint64_t(g)];
+        const float sc = e8m0_to_f32(w_scales[w_row_grp_base + uint64_t(g)]);
+        const uint64_t gx = uint64_t(g << 2);
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f;
+        nc_paired_dot_word_3<IsBf16>(w_grp.x, x_u128, x0 + gx + 0u, x1 + gx + 0u, x2 + gx + 0u, g0, g1, g2);
+        nc_paired_dot_word_3<IsBf16>(w_grp.y, x_u128, x0 + gx + 1u, x1 + gx + 1u, x2 + gx + 1u, g0, g1, g2);
+        nc_paired_dot_word_3<IsBf16>(w_grp.z, x_u128, x0 + gx + 2u, x1 + gx + 2u, x2 + gx + 2u, g0, g1, g2);
+        nc_paired_dot_word_3<IsBf16>(w_grp.w, x_u128, x0 + gx + 3u, x1 + gx + 3u, x2 + gx + 3u, g0, g1, g2);
+        acc0 = fma(sc, g0, acc0);
+        acc1 = fma(sc, g1, acc1);
+        acc2 = fma(sc, g2, acc2);
+      }
+    }
+    nc_paired_store_one<IsBf16, IsDown, PtrSc>(
+        out, router_weights, p0, out_n, acc0, row_valid, k_lane, desc);
+    nc_paired_store_one<IsBf16, IsDown, PtrSc>(
+        out, router_weights, p1, out_n, acc1, row_valid, k_lane, desc);
+    nc_paired_store_one<IsBf16, IsDown, PtrSc>(
+        out, router_weights, p2, out_n, acc2, row_valid, k_lane, desc);
+    return;
+  }
+
+  const uint64_t x0 = uint64_t(uint32_t(src_rows[wbase + 0u])) * x_row_u128_stride;
+  const uint64_t x1 = uint64_t(uint32_t(src_rows[wbase + 1u])) * x_row_u128_stride;
+  const uint64_t x2 = uint64_t(uint32_t(src_rows[wbase + 2u])) * x_row_u128_stride;
+  const uint64_t x3 = uint64_t(uint32_t(src_rows[wbase + 3u])) * x_row_u128_stride;
+  const uint32_t p0 = uint32_t(work_picks[wbase + 0u]);
+  const uint32_t p1 = uint32_t(work_picks[wbase + 1u]);
+  const uint32_t p2 = uint32_t(work_picks[wbase + 2u]);
+  const uint32_t p3 = uint32_t(work_picks[wbase + 3u]);
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  if (row_valid) {
+    for (uint32_t g = k_lane; g < num_groups; g += 8u) {
+      const uint4 w_grp = w_u128[w_row_grp_base + uint64_t(g)];
+      const float sc = e8m0_to_f32(w_scales[w_row_grp_base + uint64_t(g)]);
+      const uint64_t gx = uint64_t(g << 2);
+      float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+      nc_paired_dot_word_4<IsBf16>(w_grp.x, x_u128, x0 + gx + 0u, x1 + gx + 0u, x2 + gx + 0u, x3 + gx + 0u, g0, g1, g2, g3);
+      nc_paired_dot_word_4<IsBf16>(w_grp.y, x_u128, x0 + gx + 1u, x1 + gx + 1u, x2 + gx + 1u, x3 + gx + 1u, g0, g1, g2, g3);
+      nc_paired_dot_word_4<IsBf16>(w_grp.z, x_u128, x0 + gx + 2u, x1 + gx + 2u, x2 + gx + 2u, x3 + gx + 2u, g0, g1, g2, g3);
+      nc_paired_dot_word_4<IsBf16>(w_grp.w, x_u128, x0 + gx + 3u, x1 + gx + 3u, x2 + gx + 3u, x3 + gx + 3u, g0, g1, g2, g3);
+      acc0 = fma(sc, g0, acc0);
+      acc1 = fma(sc, g1, acc1);
+      acc2 = fma(sc, g2, acc2);
+      acc3 = fma(sc, g3, acc3);
+    }
+  }
+  nc_paired_store_one<IsBf16, IsDown, PtrSc>(
+      out, router_weights, p0, out_n, acc0, row_valid, k_lane, desc);
+  nc_paired_store_one<IsBf16, IsDown, PtrSc>(
+      out, router_weights, p1, out_n, acc1, row_valid, k_lane, desc);
+  nc_paired_store_one<IsBf16, IsDown, PtrSc>(
+      out, router_weights, p2, out_n, acc2, row_valid, k_lane, desc);
+  nc_paired_store_one<IsBf16, IsDown, PtrSc>(
+      out, router_weights, p3, out_n, acc3, row_valid, k_lane, desc);
+}
+
+// Impl 3: Fused MXFP4 mxUp + Tanh-Clamped ReLU^2 (Paired-Expert Deduplicated)
+// Grid: ceil(N / 16) x max_work_items x 1, TG: 128 threads (4 SGs, <= 704 M1 limit).
 template <typename PtrX, typename PtrW32, typename PtrSc,
           typename PtrWEid, typename PtrWCnt, typename PtrWRows, typename PtrWPicks>
 inline void moe_mxfp4_up_act_paired_impl(
@@ -437,97 +700,30 @@ inline void moe_mxfp4_up_act_paired_impl(
   }
   const int32_t eid = work_expert_id[work_idx];
   const uint32_t n_rows = min(work_count[work_idx], kMaxPairRows);
-  const uint32_t out_n_base = (tgid.x * 4u + sg) * 4u;
-  if (eid < 0 || n_rows == 0u || out_n_base >= desc.N) {
+  const uint32_t tg_n_base = tgid.x * 16u;
+  if (eid < 0 || n_rows == 0u || tg_n_base >= desc.N) {
     return;
   }
-  const uint32_t n_valid = min(4u, desc.N - out_n_base);
+  const uint32_t sg_row = lane >> 3;
+  const uint32_t k_lane = lane & 7u;
+  const uint32_t out_n = tg_n_base + sg * 4u + sg_row;
+  const device uint4* x_u128 = reinterpret_cast<const device uint4*>(x_in);
+  const device uint4* w_u128 = reinterpret_cast<const device uint4*>(w_packed_u32);
+  const device float* unused_rw = nullptr;
 
-  const bool is_bf16 = (desc.io_is_bf16 != 0u);
-  const bool do_act = (desc.flags & 1u) != 0u;
-  const bool round_clamped = (desc.flags & 2u) != 0u;
-  const float clamp_scale = as_type<float>(desc.clamp_scale_bits);
-  const float inv_clamp_scale = as_type<float>(desc.inv_clamp_scale_bits);
-
-  int32_t rows[kMaxPairRows];
-  int32_t picks[kMaxPairRows];
-  #pragma unroll
-  for (uint32_t r = 0u; r < kMaxPairRows; ++r) {
-    rows[r] = (r < n_rows) ? work_rows[work_idx * kMaxPairRows + r] : 0;
-    picks[r] = (r < n_rows) ? work_picks[work_idx * kMaxPairRows + r] : 0;
-  }
-
-  const uint32_t words_k = desc.K >> 3;      // K / 8 uint32 words
-  const uint32_t num_groups = desc.K >> 5;   // K / 32 MXFP4 scale groups
-  const uint64_t w_base =
-      (uint64_t(eid) * uint64_t(desc.N) + uint64_t(out_n_base)) * uint64_t(words_k);
-  const uint64_t sc_base =
-      (uint64_t(eid) * uint64_t(desc.N) + uint64_t(out_n_base)) * uint64_t(num_groups);
-
-  float acc[4][kMaxPairRows];
-  #pragma unroll
-  for (uint32_t o = 0u; o < 4u; ++o) {
-    #pragma unroll
-    for (uint32_t r = 0u; r < kMaxPairRows; ++r) {
-      acc[o][r] = 0.0f;
-    }
-  }
-
-  // Each step processes 256 K-elements across 32 lanes (1 uint32_t = 8 weights per lane).
-  for (uint32_t k0 = 0u; k0 < desc.K; k0 += 256u) {
-    const uint32_t k_lane = k0 + lane * 8u;
-    if (k_lane < desc.K) {
-      // Load x once into registers and reuse across all 4 output channels!
-      float4 x_lo[kMaxPairRows];
-      float4 x_hi[kMaxPairRows];
-      for (uint32_t r = 0u; r < n_rows; ++r) {
-        const uint64_t x_off = uint64_t(rows[r]) * uint64_t(desc.K) + uint64_t(k_lane);
-        x_lo[r] = float4(
-            nc_load16(x_in, x_off + 0u, is_bf16),
-            nc_load16(x_in, x_off + 1u, is_bf16),
-            nc_load16(x_in, x_off + 2u, is_bf16),
-            nc_load16(x_in, x_off + 3u, is_bf16));
-        x_hi[r] = float4(
-            nc_load16(x_in, x_off + 4u, is_bf16),
-            nc_load16(x_in, x_off + 5u, is_bf16),
-            nc_load16(x_in, x_off + 6u, is_bf16),
-            nc_load16(x_in, x_off + 7u, is_bf16));
-      }
-
-      const uint64_t w_col = uint64_t(k_lane >> 3);
-      const uint64_t sc_col = uint64_t(k_lane >> 5);
-      for (uint32_t o = 0u; o < n_valid; ++o) {
-        const uint32_t word = w_packed_u32[w_base + uint64_t(o) * uint64_t(words_k) + w_col];
-        float4 w_lo, w_hi;
-        unpack_e2m1_u32_f32(word, w_lo, w_hi);
-        const float sc = e8m0_to_f32(w_scales[sc_base + uint64_t(o) * uint64_t(num_groups) + sc_col]);
-        for (uint32_t r = 0u; r < n_rows; ++r) {
-          acc[o][r] = fma(sc, dot(x_lo[r], w_lo) + dot(x_hi[r], w_hi), acc[o][r]);
-        }
-      }
-    }
-  }
-
-  for (uint32_t o = 0u; o < n_valid; ++o) {
-    const uint32_t gn = out_n_base + o;
-    for (uint32_t r = 0u; r < n_rows; ++r) {
-      float val = simd_sum(acc[o][r]);
-      if (lane == 0u) {
-        if (do_act) {
-          val = clamped_relu2(val, clamp_scale, inv_clamp_scale, round_clamped, is_bf16);
-        }
-        nc_store16(h_out, uint64_t(picks[r]) * uint64_t(desc.N) + uint64_t(gn), val, is_bf16);
-      }
-    }
+  if (desc.io_is_bf16 != 0u) {
+    moe_mxfp4_paired_dispatch<true, false>(
+        x_u128, w_u128, w_scales, unused_rw, work_rows, work_picks, h_out, desc,
+        work_idx, uint32_t(eid), n_rows, out_n, k_lane);
+  } else {
+    moe_mxfp4_paired_dispatch<false, false>(
+        x_u128, w_u128, w_scales, unused_rw, work_rows, work_picks, h_out, desc,
+        work_idx, uint32_t(eid), n_rows, out_n, k_lane);
   }
 }
 
-// ---------------------------------------------------------------------------
 // Impl 4: Fused MXFP4 mxDown (Paired-Expert Deduplicated)
-// Loads W2_mxfp4[expert] via coalesced uint32_t words ONCE per unique expert and
-// multiplies against 1..4 picks AND 4 output channels per SG (4x h-reuse)!
-// Grid: ceil(N / 16) x max_work_items x 1, TG: 128 threads (4 SGs = 16 output rows/TG).
-// ---------------------------------------------------------------------------
+// Grid: ceil(N / 16) x max_work_items x 1, TG: 128 threads (4 SGs, <= 704 M1 limit).
 template <typename PtrH, typename PtrW32, typename PtrSc, typename PtrRW,
           typename PtrWEid, typename PtrWCnt, typename PtrWPicks>
 inline void moe_mxfp4_down_paired_impl(
@@ -549,81 +745,24 @@ inline void moe_mxfp4_down_paired_impl(
   }
   const int32_t eid = work_expert_id[work_idx];
   const uint32_t n_rows = min(work_count[work_idx], kMaxPairRows);
-  const uint32_t out_n_base = (tgid.x * 4u + sg) * 4u;
-  if (eid < 0 || n_rows == 0u || out_n_base >= desc.N) {
+  const uint32_t tg_n_base = tgid.x * 16u;
+  if (eid < 0 || n_rows == 0u || tg_n_base >= desc.N) {
     return;
   }
-  const uint32_t n_valid = min(4u, desc.N - out_n_base);
+  const uint32_t sg_row = lane >> 3;
+  const uint32_t k_lane = lane & 7u;
+  const uint32_t out_n = tg_n_base + sg * 4u + sg_row;
+  const device uint4* h_u128 = reinterpret_cast<const device uint4*>(h_in);
+  const device uint4* w_u128 = reinterpret_cast<const device uint4*>(w_packed_u32);
 
-  const bool is_bf16 = (desc.io_is_bf16 != 0u);
-  const bool apply_rw = (desc.flags & 4u) != 0u;
-
-  int32_t picks[kMaxPairRows];
-  #pragma unroll
-  for (uint32_t r = 0u; r < kMaxPairRows; ++r) {
-    picks[r] = (r < n_rows) ? work_picks[work_idx * kMaxPairRows + r] : 0;
-  }
-
-  const uint32_t words_k = desc.K >> 3;
-  const uint32_t num_groups = desc.K >> 5;
-  const uint64_t w_base =
-      (uint64_t(eid) * uint64_t(desc.N) + uint64_t(out_n_base)) * uint64_t(words_k);
-  const uint64_t sc_base =
-      (uint64_t(eid) * uint64_t(desc.N) + uint64_t(out_n_base)) * uint64_t(num_groups);
-
-  float acc[4][kMaxPairRows];
-  #pragma unroll
-  for (uint32_t o = 0u; o < 4u; ++o) {
-    #pragma unroll
-    for (uint32_t r = 0u; r < kMaxPairRows; ++r) {
-      acc[o][r] = 0.0f;
-    }
-  }
-
-  for (uint32_t k0 = 0u; k0 < desc.K; k0 += 256u) {
-    const uint32_t k_lane = k0 + lane * 8u;
-    if (k_lane < desc.K) {
-      float4 h_lo[kMaxPairRows];
-      float4 h_hi[kMaxPairRows];
-      for (uint32_t r = 0u; r < n_rows; ++r) {
-        const uint64_t h_off = uint64_t(picks[r]) * uint64_t(desc.K) + uint64_t(k_lane);
-        h_lo[r] = float4(
-            nc_load16(h_in, h_off + 0u, is_bf16),
-            nc_load16(h_in, h_off + 1u, is_bf16),
-            nc_load16(h_in, h_off + 2u, is_bf16),
-            nc_load16(h_in, h_off + 3u, is_bf16));
-        h_hi[r] = float4(
-            nc_load16(h_in, h_off + 4u, is_bf16),
-            nc_load16(h_in, h_off + 5u, is_bf16),
-            nc_load16(h_in, h_off + 6u, is_bf16),
-            nc_load16(h_in, h_off + 7u, is_bf16));
-      }
-
-      const uint64_t w_col = uint64_t(k_lane >> 3);
-      const uint64_t sc_col = uint64_t(k_lane >> 5);
-      for (uint32_t o = 0u; o < n_valid; ++o) {
-        const uint32_t word = w_packed_u32[w_base + uint64_t(o) * uint64_t(words_k) + w_col];
-        float4 w_lo, w_hi;
-        unpack_e2m1_u32_f32(word, w_lo, w_hi);
-        const float sc = e8m0_to_f32(w_scales[sc_base + uint64_t(o) * uint64_t(num_groups) + sc_col]);
-        for (uint32_t r = 0u; r < n_rows; ++r) {
-          acc[o][r] = fma(sc, dot(h_lo[r], w_lo) + dot(h_hi[r], w_hi), acc[o][r]);
-        }
-      }
-    }
-  }
-
-  for (uint32_t o = 0u; o < n_valid; ++o) {
-    const uint32_t gn = out_n_base + o;
-    for (uint32_t r = 0u; r < n_rows; ++r) {
-      float val = simd_sum(acc[o][r]);
-      if (lane == 0u) {
-        if (apply_rw) {
-          val *= router_weights[picks[r]];
-        }
-        nc_store16(y_out, uint64_t(picks[r]) * uint64_t(desc.N) + uint64_t(gn), val, is_bf16);
-      }
-    }
+  if (desc.io_is_bf16 != 0u) {
+    moe_mxfp4_paired_dispatch<true, true>(
+        h_u128, w_u128, w_scales, router_weights, work_picks, work_picks, y_out, desc,
+        work_idx, uint32_t(eid), n_rows, out_n, k_lane);
+  } else {
+    moe_mxfp4_paired_dispatch<false, true>(
+        h_u128, w_u128, w_scales, router_weights, work_picks, work_picks, y_out, desc,
+        work_idx, uint32_t(eid), n_rows, out_n, k_lane);
   }
 }
 
@@ -906,30 +1045,23 @@ inline void moe_mxfp4_panel_impl(
       }
     }
 
-    // 2. Coalesced uint32_t MXFP4 unpack: 64 rows x 4 words = 256 words / 128 threads = 2 loads/thread!
+    // 2. Coalesced uint32_t bitwise MXFP4 unpack: 64 rows x 4 words = 256 words / 128 threads = 2 loads/thread!
     #pragma unroll
     for (uint32_t it = 0u; it < 2u; ++it) {
       const uint32_t w_flat = lid + it * 128u;
       const uint32_t local_n = w_flat >> 2;        // 0..63
       const uint32_t word_in_row = w_flat & 3u;    // 0..3 (8 cols each)
       const uint32_t dst_base = local_n * kPanelBK + (word_in_row << 3);
+      threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(&tg.w[dst_base]);
       if (local_n < n_valid && (w_k0 + word_in_row) < words_k) {
         const uint32_t gn = n_tile_start + local_n;
         const uint32_t word =
             w_packed_u32[w_expert_base + uint64_t(gn) * uint64_t(words_k) + uint64_t(w_k0 + word_in_row)];
-        tg.w[dst_base + 0u] = kE2M1LutF16[word & 0x0Fu];
-        tg.w[dst_base + 1u] = kE2M1LutF16[(word >> 4) & 0x0Fu];
-        tg.w[dst_base + 2u] = kE2M1LutF16[(word >> 8) & 0x0Fu];
-        tg.w[dst_base + 3u] = kE2M1LutF16[(word >> 12) & 0x0Fu];
-        tg.w[dst_base + 4u] = kE2M1LutF16[(word >> 16) & 0x0Fu];
-        tg.w[dst_base + 5u] = kE2M1LutF16[(word >> 20) & 0x0Fu];
-        tg.w[dst_base + 6u] = kE2M1LutF16[(word >> 24) & 0x0Fu];
-        tg.w[dst_base + 7u] = kE2M1LutF16[(word >> 28) & 0x0Fu];
+        dst4[0] = unpack_e2m1_u16_half4(uint16_t(word));
+        dst4[1] = unpack_e2m1_u16_half4(uint16_t(word >> 16));
       } else {
-        #pragma unroll
-        for (uint32_t j = 0u; j < 8u; ++j) {
-          tg.w[dst_base + j] = half(0.0f);
-        }
+        dst4[0] = half4(0.0f);
+        dst4[1] = half4(0.0f);
       }
     }
     if (lid < kPanelBN) {

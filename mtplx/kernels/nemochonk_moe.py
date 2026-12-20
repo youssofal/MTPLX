@@ -211,6 +211,7 @@ def _kernel_up_act_paired():
         ],
         output_names=["h_out"],
         header=_load_moe_header(True),
+        ensure_row_contiguous=True,
         source="""
           nemochonk_moe::MoePairedDesc desc;
           desc.num_rows = params[0];
@@ -251,6 +252,7 @@ def _kernel_down_paired():
         ],
         output_names=["y_out"],
         header=_load_moe_header(True),
+        ensure_row_contiguous=True,
         source="""
           nemochonk_moe::MoePairedDesc desc;
           desc.num_rows = params[0];
@@ -673,6 +675,8 @@ def moe_mxfp4_up_act(
     T, top_k = int(topk_ids.shape[0]), int(topk_ids.shape[1])
     E, N, words_k = (int(v) for v in w_u32.shape)
     K = words_k * 8
+    if (K % 32) != 0:
+        raise ValueError(f"MXFP4 K={K} must be a multiple of 32")
 
     if not force_panel and T <= _PAIRED_MAX_ROWS and (T * top_k) <= _PAIRED_MAX_PICKS:
         w_eid, w_cnt, w_rows, w_picks = (
@@ -752,6 +756,8 @@ def moe_mxfp4_down(
     T, top_k = int(topk_ids.shape[0]), int(topk_ids.shape[1])
     E, N, words_k = (int(v) for v in w_u32.shape)
     K = words_k * 8
+    if (K % 32) != 0:
+        raise ValueError(f"MXFP4 K={K} must be a multiple of 32")
 
     if not force_panel and T <= _PAIRED_MAX_ROWS and (T * top_k) <= _PAIRED_MAX_PICKS:
         w_eid, w_cnt, _w_rows, w_picks = (

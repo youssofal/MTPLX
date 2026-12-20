@@ -244,6 +244,7 @@ class NemoChonkDraftProgram:
         hidden_dtype: mx.Dtype,
         use_shortlist: bool,
         compact_shortlist: bool = False,
+        compact_greedy: bool = False,
     ) -> tuple[Any, dict[str, Any]]:
         sig = tuple(
             (
@@ -255,7 +256,13 @@ class NemoChonkDraftProgram:
             )
             for e in entries
         )
-        key = (sig, str(hidden_dtype), bool(use_shortlist), bool(compact_shortlist))
+        key = (
+            sig,
+            str(hidden_dtype),
+            bool(use_shortlist),
+            bool(compact_shortlist),
+            bool(compact_greedy),
+        )
         cached = self._compiled_programs.get(key)
         if cached is not None:
             self._compiled_programs.move_to_end(key)
@@ -278,15 +285,49 @@ class NemoChonkDraftProgram:
             for twin, n_leaves in zip(shadow, leaf_counts):
                 twin.set_state_leaves(state_in[pos : pos + n_leaves])
                 pos += n_leaves
+            shortlist = getattr(text_model, "_draft_shortlist_head", None) if use_shortlist else None
             with attention_phase("ar_decode"), compiled_step_body():
-                if compact_shortlist and getattr(text_model, "_draft_shortlist_head", None) is not None:
+                if compact_greedy:
+                    if shortlist is not None:
+                        next_hidden = text_model.mtp.forward_hidden(
+                            hidden_3d,
+                            token_2d,
+                            text_model.model.embed_tokens,
+                            cache=shadow,
+                        )
+                        cand_ids, cand_logits = shortlist.draft_top_candidates(next_hidden)
+                        c_ids_1d = cand_ids.reshape(-1).astype(mx.int32)
+                        c_l = cand_logits.reshape(-1).astype(mx.float32)
+                        step_bad = (
+                            mx.any(mx.isnan(c_l))
+                            | mx.any(c_l == float("inf"))
+                            | mx.isneginf(mx.max(c_l))
+                        )
+                        pick_local = mx.argmax(c_l, axis=-1).astype(mx.int32)
+                        tok_scalar = c_ids_1d[pick_local].astype(mx.int32)
+                        logits_or_cands = cand_logits
+                    else:
+                        logits_or_cands, next_hidden = text_model.mtp_forward(
+                            hidden_3d,
+                            token_2d,
+                            mtp_cache=shadow,
+                            return_hidden=True,
+                        )
+                        row_l = logits_or_cands[:, -1, :][0].astype(mx.float32)
+                        step_bad = (
+                            mx.any(mx.isnan(row_l))
+                            | mx.any(row_l == float("inf"))
+                            | mx.isneginf(mx.max(row_l))
+                        )
+                        tok_scalar = mx.argmax(row_l, axis=-1).astype(mx.int32)
+                elif compact_shortlist and shortlist is not None:
                     next_hidden = text_model.mtp.forward_hidden(
                         hidden_3d,
                         token_2d,
                         text_model.model.embed_tokens,
                         cache=shadow,
                     )
-                    cand_ids, cand_logits = text_model._draft_shortlist_head.draft_top_candidates(
+                    cand_ids, cand_logits = shortlist.draft_top_candidates(
                         next_hidden
                     )
                 else:
@@ -299,7 +340,9 @@ class NemoChonkDraftProgram:
             state_out: list[mx.array] = []
             for twin in shadow:
                 state_out.extend(twin.state_leaves)
-            if compact_shortlist and getattr(text_model, "_draft_shortlist_head", None) is not None:
+            if compact_greedy:
+                return (tok_scalar, step_bad, logits_or_cands, next_hidden, *state_out)
+            if compact_shortlist and shortlist is not None:
                 return (cand_ids, cand_logits, next_hidden, *state_out)
             return (logits, next_hidden, *state_out)
 
@@ -374,14 +417,20 @@ class NemoChonkDraftProgram:
 
         shortlist_head = getattr(self.text_model, "_draft_shortlist_head", None)
         use_shortlist = shortlist_head is not None
-        want_dist = bool(
-            return_distribution
-            and draft_sampler is not None
-            and float(getattr(draft_sampler, "temperature", 0.0) or 0.0) > 0.0
+        draft_temp = (
+            float(getattr(draft_sampler, "temperature", 0.0) or 0.0)
+            if draft_sampler is not None
+            else 0.0
         )
+        want_dist = bool(return_distribution and draft_sampler is not None and draft_temp > 0.0)
+        compact_greedy = bool(return_distribution and draft_sampler is not None and draft_temp <= 0.0)
         compact_shortlist = bool(use_shortlist and want_dist)
         fn, host = self._get_program(
-            entries, hidden_3d.dtype, use_shortlist, compact_shortlist=compact_shortlist
+            entries,
+            hidden_3d.dtype,
+            use_shortlist,
+            compact_shortlist=compact_shortlist,
+            compact_greedy=compact_greedy,
         )
         inputs = [hidden_3d, tok_2d, *state_in]
         del state_in
@@ -390,16 +439,17 @@ class NemoChonkDraftProgram:
             (int(e.capacity), bool(e.idx_k_cache is not None), bool(e.fp8_kv_cache))
             for e in entries
         )
-        family = (
-            (len(entries), str(hidden_3d.dtype), bool(use_shortlist), True)
-            if compact_shortlist
-            else (len(entries), str(hidden_3d.dtype), bool(use_shortlist))
-        )
+        if compact_greedy:
+            family = (len(entries), str(hidden_3d.dtype), bool(use_shortlist), "greedy")
+        elif compact_shortlist:
+            family = (len(entries), str(hidden_3d.dtype), bool(use_shortlist), True)
+        else:
+            family = (len(entries), str(hidden_3d.dtype), bool(use_shortlist))
         geometry = (*family, cap_sig)
 
         windows: list[StateWindow] = []
         in_pos = 2
-        out_pos = 3 if compact_shortlist else 2
+        out_pos = 4 if compact_greedy else (3 if compact_shortlist else 2)
         for n_leaves in leaf_counts:
             if n_leaves == 3:
                 offset_idx = in_pos + 2
@@ -452,12 +502,23 @@ class NemoChonkDraftProgram:
             self.compiled_steps += 1
 
         del inputs
-        if compact_shortlist:
+        if compact_greedy:
+            tok_scalar = outputs[0]
+            step_bad = outputs[1]
+            cand_ids = None
+            logits = outputs[2]
+            next_hidden = outputs[3]
+            state_out = outputs[4:]
+        elif compact_shortlist:
+            tok_scalar = None
+            step_bad = None
             cand_ids = outputs[0]
             logits = outputs[1]
             next_hidden = outputs[2]
             state_out = outputs[3:]
         else:
+            tok_scalar = None
+            step_bad = None
             cand_ids = None
             logits = outputs[0]
             next_hidden = outputs[1]
@@ -474,6 +535,8 @@ class NemoChonkDraftProgram:
 
         if ticket is not None:
             ticket.finish(outputs)
+        elif compact_greedy and tok_scalar is not None and step_bad is not None:
+            mx.eval(tok_scalar, step_bad, *outputs[2:])
         else:
             mx.async_eval(*outputs)
         del outputs
@@ -487,6 +550,34 @@ class NemoChonkDraftProgram:
 
         draft_dist = None
         draft_metrics: dict[str, float] | None = None
+        if compact_greedy and tok_scalar is not None and step_bad is not None:
+            from .sampling import NonFiniteLogitsError, SparseDistribution
+
+            mx.eval(tok_scalar, step_bad)
+            vocab_size = int(
+                getattr(shortlist_head, "vocab_size", 0)
+                or getattr(getattr(self.text_model, "args", None), "vocab_size", 0)
+                or (int(logits.shape[-1]) if not use_shortlist else 0)
+            )
+            if bool(step_bad.item()):
+                raise NonFiniteLogitsError(
+                    "non-finite logits in nemochonk_draft_program.step",
+                    vocab_size=vocab_size,
+                )
+            tok_int = int(tok_scalar.item())
+            draft_dist = SparseDistribution.one_hot(tok_int, vocab_size)
+            if wants_metrics and use_shortlist:
+                vals_f32 = logits.reshape(-1)
+                if vals_f32.dtype != mx.float32:
+                    vals_f32 = vals_f32.astype(mx.float32)
+                if int(vals_f32.shape[0]) >= 2:
+                    import numpy as _np
+
+                    arr = _np.asarray(vals_f32, dtype=_np.float32)
+                    if _np.isfinite(arr).any():
+                        top2 = _np.sort(arr)[-2:]
+                        draft_metrics = {"top2_margin": float(top2[-1] - top2[-2])}
+            return logits, next_hidden, draft_dist, draft_metrics
         if want_dist:
             from .fast_sampling import (
                 sparse_distribution_from_compact_candidates,

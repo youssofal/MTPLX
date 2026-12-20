@@ -172,6 +172,7 @@ from .qsa_mtp_precompute import (
 )
 from .runtime import MTPLXRuntime
 from .sampling import (
+    NonFiniteLogitsError,
     non_finite_logits_error,
     SamplerConfig,
     SparseDistribution,
@@ -12929,8 +12930,20 @@ def _sample_draft_from_logits(
 ) -> tuple[int, np.ndarray | SparseDistribution | None]:
     if config.temperature > 0:
         return _sample_from_logits(logits, config, rng)
-    _eval(logits)
-    token = int(mx.argmax(logits, axis=-1).item())
+    row_f32 = logits.astype(mx.float32)
+    tok_mx = mx.argmax(row_f32, axis=-1)
+    bad_mx = (
+        mx.any(mx.isnan(row_f32))
+        | mx.any(row_f32 == float("inf"))
+        | mx.isneginf(mx.max(row_f32))
+    )
+    _eval(tok_mx, bad_mx)
+    if bool(bad_mx.item()):
+        raise NonFiniteLogitsError(
+            "non-finite logits in greedy draft step",
+            vocab_size=int(logits.shape[-1]),
+        )
+    token = int(tok_mx.item())
     if not need_distribution:
         return token, None
     return token, SparseDistribution.one_hot(token, int(logits.shape[-1]))
@@ -15557,6 +15570,8 @@ def _nemochonk_mtp_on_device_accept(
                         mx.array(probs_r[valid], dtype=mx.float32)
                     )
                 q_rows_mx.append(row_q)
+            elif isinstance(dq, mx.array):
+                q_rows_mx.append(dq.astype(mx.float32))
             else:
                 q_rows_mx.append(mx.array(np.asarray(dq, dtype=np.float32), dtype=mx.float32))
         q_full = mx.stack(q_rows_mx, axis=0)
@@ -15605,21 +15620,37 @@ def _nemochonk_mtp_on_device_accept(
     row_bad_list = [bool(v) for v in np.asarray(row_bad, dtype=np.bool_).tolist()]
     if any(row_bad_list):
         bad_idx = row_bad_list.index(True)
-        bad_row_np = np.asarray(logits_f32[bad_idx], dtype=np.float32)
-        raise non_finite_logits_error(
-            bad_row_np, f"nemochonk_mtp_on_device_accept[row={bad_idx}]"
+        bad_row = logits_f32[bad_idx]
+        nan_c = mx.sum(mx.isnan(bad_row))
+        inf_c = mx.sum(mx.isinf(bad_row))
+        mx.eval(nan_c, inf_c)
+        raise NonFiniteLogitsError(
+            f"non-finite logits in nemochonk_mtp_on_device_accept[row={bad_idx}]",
+            nan_count=int(nan_c.item()),
+            inf_count=int(inf_c.item()),
+            vocab_size=vocab,
         )
     draft_q_bad_list = [bool(v) for v in np.asarray(draft_q_bad, dtype=np.bool_).tolist()]
     if any(draft_q_bad_list):
         bad_idx = draft_q_bad_list.index(True)
-        bad_q_arr = (
-            q_probs_mx[bad_idx]
-            if (all_sparse and q_probs_mx is not None)
-            else q_full[bad_idx]
+        bad_dq = draft_probs[bad_idx]
+        if isinstance(bad_dq, mx.array):
+            nan_c = mx.sum(mx.isnan(bad_dq))
+            inf_c = mx.sum(mx.isinf(bad_dq))
+            mx.eval(nan_c, inf_c)
+            raise NonFiniteLogitsError(
+                f"non-finite logits in nemochonk_mtp_on_device_accept.draft_probs[row={bad_idx}]",
+                nan_count=int(nan_c.item()),
+                inf_count=int(inf_c.item()),
+                vocab_size=int(bad_dq.size),
+            )
+        bad_q_np = (
+            np.asarray(bad_dq.probs, dtype=np.float32)
+            if isinstance(bad_dq, SparseDistribution)
+            else np.asarray(bad_dq, dtype=np.float32)
         )
-        assert bad_q_arr is not None
         raise non_finite_logits_error(
-            np.asarray(bad_q_arr, dtype=np.float32),
+            bad_q_np,
             f"nemochonk_mtp_on_device_accept.draft_probs[row={bad_idx}]",
         )
 
@@ -15903,7 +15934,7 @@ def resolve_block_drafter_request_lane(
                         )
                         _coarse_kwargs = (
                             {
-                                "include_coarse_draft_vocab": _nano_head.shared_shortlist_active,
+                                "include_coarse_draft_vocab": _nano_head.shared_shortlist_bytes > 0,
                                 "coarse_draft_vocab_bits": _nano_head.shared_shortlist_bits,
                             }
                             if _nano_head.is_nemochonk
@@ -25732,8 +25763,35 @@ def generate_mtpk(
                                 _draft_native_rounds += 1
                             else:
                                 _request_decline_counters["qwen4_draft_non_native"] += 1
+        _nc_greedy_rollout_preferred = bool(
+            _nemochonk_draft_prog is not None
+            and cycle_depth >= 2
+            and mtp_cache_policy == "persistent"
+            and mtp_cache is not None
+            and mtp_position_offset_for_cache(mtp_cache) is None
+            and not adapter_ensemble_q
+            and draft_program is None
+            and not combine_greedy_draft_read
+            and not target_prefix_verify
+            and not correction_cache_enabled
+            and mtp_topk_reranker is None
+            and not _draft_conf_needed
+            and draft_margin_threshold is None
+            and not wants_policy_metrics
+            and _frspec_legacy_ids is None
+            and mtp_corrector is None
+            and not online_hidden_enabled
+            and a3b_target_prefix_route is None
+            and constraint is None
+            and not _steer_active
+            and float(getattr(draft_sampler, "presence_penalty", 0.0) or 0.0) == 0.0
+            and float(getattr(draft_sampler, "frequency_penalty", 0.0) or 0.0) == 0.0
+            and float(getattr(draft_sampler, "repetition_penalty", 1.0) or 1.0) == 1.0
+            and not getattr(draft_sampler, "logit_bias", None)
+        )
         if (
             _greedy_chain_eligible
+            and not _nc_greedy_rollout_preferred
             and not _greedy_policy_metrics_from_chain
             and not _greedy_chain_used
             and not used_device_core
@@ -25749,7 +25807,10 @@ def generate_mtpk(
             _chain_hidden = draft_hidden
             _chain_pending: list[mx.array] = []
             _chain_conf_pending: list[mx.array] = []
+            _chain_bad_pending: list[mx.array] = []
             _chain_offsets: list[int | None] = []
+            _chain_check_finite = _is_nemochonk_runtime(rt)
+            _chain_vocab_size = 0
             # A long context's draft-head cache: each depth goes to the GPU on its
             # own, after the one before it finished, so its writes land in place
             # instead of copying the whole cache (qwen4_draft_device_chain.
@@ -25794,8 +25855,16 @@ def generate_mtpk(
                         _chain_conf_pending.append(_chain_conf)
                 else:
                     _chain_row = _chain_logits[:, -1, :][0]
+                    _chain_vocab_size = int(_chain_row.shape[-1])
                     _chain_arg = mx.argmax(_chain_row, axis=-1)
                     _chain_pending.append(_chain_arg)
+                    if _chain_check_finite:
+                        _chain_row_f32 = _chain_row.astype(mx.float32)
+                        _chain_bad_pending.append(
+                            mx.any(mx.isnan(_chain_row_f32))
+                            | mx.any(_chain_row_f32 == float("inf"))
+                            | mx.isneginf(mx.max(_chain_row_f32))
+                        )
                     if _draft_conf_trace:
                         # Greedy: max(row) IS the drafted token's logit, so
                         # this is p(drafted) without a gather. Lazy - rides
@@ -25812,7 +25881,14 @@ def generate_mtpk(
                         _qwen4_sampled_chain.note_wait()
                     _chain_prev = (_chain_arg, _chain_hidden)
                     mx.async_eval(*_chain_prev)
-            _eval(*_chain_pending, *_chain_conf_pending, _chain_hidden)
+            _eval(*_chain_pending, *_chain_conf_pending, *_chain_bad_pending, _chain_hidden)
+            if _chain_bad_pending:
+                for _bad_step, _bad_flag in enumerate(_chain_bad_pending):
+                    if bool(_bad_flag.item()):
+                        raise NonFiniteLogitsError(
+                            f"non-finite logits in greedy_draft_chain[step={_bad_step}]",
+                            vocab_size=_chain_vocab_size,
+                        )
             _chain_tokens = [int(a.item()) for a in _chain_pending]
             _chain_confs = [float(c.item()) for c in _chain_conf_pending]
             # Parallel-array invariant: draft_hidden_update_keys must track
@@ -26090,8 +26166,10 @@ def generate_mtpk(
                     and draft_position_offset is None
                 ):
                     _nc_want_dist = bool(
-                        sampler.temperature > 0
-                        and draft_sampler.temperature > 0
+                        (
+                            (sampler.temperature > 0 and draft_sampler.temperature > 0)
+                            or draft_sampler.temperature <= 0
+                        )
                         and not combine_greedy_draft_read
                         and not target_prefix_verify
                         and not correction_cache_enabled
@@ -26298,8 +26376,19 @@ def generate_mtpk(
                     elif program_step is not None and program_step.distribution is not None:
                         # The program's own support read of these logits: the
                         # distribution the separate read gives, the same draw.
-                        draft_q = program_step.distribution
-                        draft_token = sample_from_distribution(draft_q, rng)
+                        draft_q = (
+                            program_step.distribution if need_draft_distribution else None
+                        )
+                        if (
+                            draft_sampler.temperature <= 0
+                            and isinstance(program_step.distribution, SparseDistribution)
+                            and program_step.distribution.token_ids.size == 1
+                        ):
+                            draft_token = int(program_step.distribution.token_ids[0])
+                        else:
+                            draft_token = sample_from_distribution(
+                                program_step.distribution, rng
+                            )
                     elif _draft_k20_prescatter_plan is not None:
                         # MTPLX_QWEN4_DRAFT_K20_PRESCATTER: the same read the
                         # fixed-width reader does, on the FR-Spec head's

@@ -2143,8 +2143,9 @@ def _load_nemochonk_runtime(
             f"Mistral 5 Nano model under {path} failed MTP contract validation"
         )
     # Install Class-B lossless 4-bit draft-only shortlist head (+ exact top-64 rerank)
-    # on large-vocab (262K) Nano checkpoints so MTP draft steps read ~403 MB instead of
-    # 1.61 GB per step (target verify always uses full output.weight).
+    # on large-vocab (262K) Nano checkpoints across Opt-Quality (dense), Opt-Speed
+    # (8-bit H32 rotated), and Bare-Speed (4-bit H32 zero-copy alias) so MTP draft
+    # steps avoid full 262K FP32 projection + argpartition every round.
     from .memory_plan import resolve_nemochonk_draft_head_layout
 
     shortlist_layout = resolve_nemochonk_draft_head_layout(

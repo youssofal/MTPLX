@@ -3599,13 +3599,108 @@ class NemoChonkMTP(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+_SHORTLIST_QUANT_CHUNK_ROWS = 16384
+
+
+def _module_tensor(mod: nn.Module, key: str) -> Optional[mx.array]:
+    val = getattr(mod, key, None)
+    if isinstance(val, mx.array):
+        return val
+    if hasattr(mod, "get"):
+        try:
+            got = mod.get(key)
+            if isinstance(got, mx.array):
+                return got
+        except Exception:
+            pass
+    return None
+
+
+def _quantize_shortlist_chunked(
+    lm_head: nn.Module,
+    *,
+    bits: int,
+    group_size: int,
+    keep_rotated: bool,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Build 2b/4b affine shortlist in 16K-row chunks (<=96 MB peak temp RAM).
+
+    When ``keep_rotated=True`` on an ``HadamardRotatedQuantizedLinear`` head,
+    quantizes directly in the head's existing rotated H32 basis so draft inputs
+    rotate once via ``fwht_block`` and preserve full H32 incoherence without
+    materializing an unrotated 1.61 GB dense copy.
+    """
+    is_rot = hasattr(lm_head, "hadamard_in_signs")
+    is_mxfp8 = isinstance(lm_head, NemoChonkMXFP8Linear)
+    has_scales = _module_tensor(lm_head, "scales") is not None
+    w_src = _module_tensor(lm_head, "weight")
+    if w_src is None:
+        raise ValueError(f"Unsupported lm_head for DraftShortlistLMHead: {type(lm_head).__name__}")
+    s_src = _module_tensor(lm_head, "scales")
+    b_src = _module_tensor(lm_head, "biases")
+    src_gs = int(getattr(lm_head, "group_size", group_size) or group_size)
+    src_bits = int(getattr(lm_head, "bits", 16) or 16)
+    src_mode = str(getattr(lm_head, "mode", "affine") or "affine")
+    total_rows = int(w_src.shape[0])
+
+    qw_parts: list[mx.array] = []
+    qs_parts: list[mx.array] = []
+    qb_parts: list[mx.array] = []
+    for row_start in range(0, total_rows, _SHORTLIST_QUANT_CHUNK_ROWS):
+        row_end = min(total_rows, row_start + _SHORTLIST_QUANT_CHUNK_ROWS)
+        if is_mxfp8 and s_src is not None:
+            chunk_w = mx.dequantize(
+                w_src[row_start:row_end],
+                s_src[row_start:row_end],
+                None,
+                group_size=src_gs,
+                bits=src_bits,
+                mode="mxfp8",
+            )
+        elif has_scales and s_src is not None:
+            chunk_w = mx.dequantize(
+                w_src[row_start:row_end],
+                s_src[row_start:row_end],
+                None if b_src is None else b_src[row_start:row_end],
+                group_size=src_gs,
+                bits=src_bits,
+                mode=src_mode,
+            )
+            if is_rot and not keep_rotated:
+                chunk_w = fwht_block(
+                    chunk_w,
+                    lm_head.block_size,
+                    lm_head["hadamard_in_signs"],
+                    sign_mode=inverse_sign_mode(lm_head.sign_mode),
+                    use_metal=bool(getattr(lm_head, "use_metal", True)),
+                )
+        else:
+            chunk_w = w_src[row_start:row_end]
+        cw, cs, cb = mx.quantize(
+            chunk_w, group_size=group_size, bits=bits, mode="affine"
+        )
+        mx.eval(cw, cs, cb)
+        del chunk_w
+        qw_parts.append(cw)
+        qs_parts.append(cs)
+        qb_parts.append(cb)
+    if len(qw_parts) == 1:
+        return qw_parts[0], qs_parts[0], qb_parts[0]
+    return (
+        mx.concatenate(qw_parts, axis=0),
+        mx.concatenate(qs_parts, axis=0),
+        mx.concatenate(qb_parts, axis=0),
+    )
+
+
 class DraftShortlistLMHead(nn.Module):
     """Class B lossless draft-only shortlist head with exact full-precision rerank.
 
-    Projects draft hidden states through a compact 2-bit or 4-bit quantized shadow
-    head to select top-``shortlist_k`` candidates, then exact-reranks those exact
-    candidate rows against the full target ``lm_head`` in FP32. Target verification
-    always uses the full ``lm_head``, preserving 100% lossless output distribution.
+    Supports dense BF16/FP16 heads (Opt-Quality), H32-rotated 8-bit heads
+    (Opt-Speed: chunked rotated 4-bit shortlist + exact rotated top-R rerank),
+    and H32-rotated 4-bit heads (Bare-Speed: zero-copy alias to ``output.weight``
+    with 0 extra RAM). Target verification always uses the full ``lm_head``,
+    preserving 100% lossless output distribution.
     """
 
     def __init__(
@@ -3624,29 +3719,90 @@ class DraftShortlistLMHead(nn.Module):
         self.shortlist_k = int(shortlist_k)
         self._target_lm_head = target_lm_head
 
-        base_w = _materialize_dense_lm_head_weight(target_lm_head)
-        wq, ws, wb = mx.quantize(
-            base_w, group_size=self.group_size, bits=self.bits, mode="affine"
+        is_rotated = hasattr(target_lm_head, "hadamard_in_signs")
+        self._rotated = bool(is_rotated)
+        if is_rotated:
+            self.hadamard_in_signs = target_lm_head["hadamard_in_signs"]
+            self._block_size = int(getattr(target_lm_head, "block_size", 32) or 32)
+            self._sign_mode = str(getattr(target_lm_head, "sign_mode", "sandwich"))
+            self._use_metal = bool(getattr(target_lm_head, "use_metal", True))
+        else:
+            self._block_size = 32
+            self._sign_mode = "sandwich"
+            self._use_metal = True
+
+        w_src = _module_tensor(target_lm_head, "weight")
+        s_src = _module_tensor(target_lm_head, "scales")
+        b_src = _module_tensor(target_lm_head, "biases")
+        out_bias = _module_tensor(target_lm_head, "bias")
+        src_mode = str(getattr(target_lm_head, "mode", "affine") or "affine").lower()
+        src_bits = int(getattr(target_lm_head, "bits", 0) or 0)
+        src_gs = int(getattr(target_lm_head, "group_size", 0) or 0)
+
+        # Zero-copy reuse when target_lm_head is already a matching 2b/4b affine head
+        # (e.g., Bare-Speed 4-bit H32 output.weight -> 0 extra RAM!).
+        can_alias_zero_copy = bool(
+            w_src is not None
+            and s_src is not None
+            and b_src is not None
+            and src_mode == "affine"
+            and src_bits == self.bits
+            and src_gs == self.group_size
         )
-        self.shortlist_weight = wq
-        self.shortlist_scales = ws
-        self.shortlist_biases = wb
-        self.vocab_size = int(base_w.shape[0])
+        if can_alias_zero_copy:
+            assert w_src is not None and s_src is not None and b_src is not None
+            self.shortlist_weight = w_src
+            self.shortlist_scales = s_src
+            self.shortlist_biases = b_src
+            self._owns_shortlist_weights = False
+            self._exact_aliases_shortlist = out_bias is None
+            self.vocab_size = int(w_src.shape[0])
+        else:
+            wq, ws, wb = _quantize_shortlist_chunked(
+                target_lm_head,
+                bits=self.bits,
+                group_size=self.group_size,
+                keep_rotated=self._rotated,
+            )
+            self.shortlist_weight = wq
+            self.shortlist_scales = ws
+            self.shortlist_biases = wb
+            self._owns_shortlist_weights = True
+            self._exact_aliases_shortlist = False
+            self.vocab_size = int(wq.shape[0])
+
+    def _rotate_input(self, hidden: mx.array) -> mx.array:
+        if not self._rotated:
+            return hidden
+        return fwht_block(
+            hidden,
+            self._block_size,
+            self.hadamard_in_signs,
+            sign_mode=self._sign_mode,
+            use_metal=self._use_metal,
+        )
 
     def draft_top_candidates(
         self, hidden: mx.array, *, top_k: Optional[int] = None
     ) -> tuple[mx.array, mx.array]:
         """Return ``(candidate_ids [..., K], exact_fp32_logits [..., K])``."""
         k = min(int(top_k or self.shortlist_k), self.vocab_size)
+        x_proj = self._rotate_input(hidden)
+        scale_dt = self.shortlist_scales.dtype
+        x_q = (
+            x_proj
+            if (scale_dt not in (mx.bfloat16, mx.float16) or x_proj.dtype == scale_dt)
+            else x_proj.astype(scale_dt)
+        )
         hooks = get_nemochonk_kernels()
         if (
             hooks.lm_head_shortlist_q24 is not None
             and _hooks_can_run_native(hooks)
-            and self.shortlist_scales.dtype in (mx.bfloat16, mx.float16)
+            and scale_dt in (mx.bfloat16, mx.float16)
             and 1 <= k <= 64
         ):
-            cand_ids, _ = hooks.lm_head_shortlist_q24(
-                hidden,
+            cand_ids, coarse_logits = hooks.lm_head_shortlist_q24(
+                x_q,
                 self.shortlist_weight,
                 self.shortlist_scales,
                 self.shortlist_biases,
@@ -3654,23 +3810,33 @@ class DraftShortlistLMHead(nn.Module):
                 group_size=self.group_size,
                 top_r=k,
             )
+            if self._exact_aliases_shortlist:
+                # Zero-copy 4-bit target head: shortlist stage already computed
+                # exact FP32 dot products against the exact target weights.
+                return cand_ids.astype(mx.int32), coarse_logits
             if (
-                hooks.lm_head_exact_rerank is not None
+                not self._rotated
+                and hooks.lm_head_exact_rerank is not None
                 and isinstance(self._target_lm_head, nn.Linear)
                 and self._target_lm_head.weight.dtype in (mx.bfloat16, mx.float16)
             ):
                 exact_logits = hooks.lm_head_exact_rerank(
-                    hidden, self._target_lm_head.weight, cand_ids
+                    x_proj, self._target_lm_head.weight, cand_ids
                 )
                 return cand_ids.astype(mx.int32), exact_logits
-            exact_rows = _gather_exact_lm_head_rows(self._target_lm_head, cand_ids)
-            exact_logits = mx.sum(
-                hidden.astype(mx.float32)[..., None, :] * exact_rows, axis=-1
+            exact_rows = _gather_exact_lm_head_rows(
+                self._target_lm_head, cand_ids, keep_rotated=self._rotated
             )
+            exact_logits = mx.sum(
+                x_proj.astype(mx.float32)[..., None, :] * exact_rows, axis=-1
+            )
+            out_bias = _module_tensor(self._target_lm_head, "bias")
+            if out_bias is not None:
+                exact_logits = exact_logits + out_bias[cand_ids].astype(mx.float32)
             return cand_ids.astype(mx.int32), exact_logits
 
         approx_logits = mx.quantized_matmul(
-            hidden,
+            x_q,
             self.shortlist_weight,
             self.shortlist_scales,
             self.shortlist_biases,
@@ -3680,10 +3846,15 @@ class DraftShortlistLMHead(nn.Module):
             mode="affine",
         ).astype(mx.float32)
         cand_ids = mx.argpartition(-approx_logits, kth=k - 1, axis=-1)[..., :k]
-        exact_rows = _gather_exact_lm_head_rows(self._target_lm_head, cand_ids)
-        exact_logits = mx.sum(
-            hidden.astype(mx.float32)[..., None, :] * exact_rows, axis=-1
+        exact_rows = _gather_exact_lm_head_rows(
+            self._target_lm_head, cand_ids, keep_rotated=self._rotated
         )
+        exact_logits = mx.sum(
+            x_proj.astype(mx.float32)[..., None, :] * exact_rows, axis=-1
+        )
+        out_bias = _module_tensor(self._target_lm_head, "bias")
+        if out_bias is not None:
+            exact_logits = exact_logits + out_bias[cand_ids].astype(mx.float32)
         return cand_ids.astype(mx.int32), exact_logits
 
     def __call__(self, hidden: mx.array, *, top_k: Optional[int] = None) -> mx.array:
@@ -3701,45 +3872,12 @@ class DraftShortlistLMHead(nn.Module):
         return out.reshape(*lead, self.vocab_size)
 
 
-def _materialize_dense_lm_head_weight(lm_head: nn.Module) -> mx.array:
-    if hasattr(lm_head, "hadamard_in_signs"):
-        w_rot = mx.dequantize(
-            lm_head["weight"],
-            lm_head["scales"],
-            lm_head.get("biases"),
-            group_size=lm_head.group_size,
-            bits=lm_head.bits,
-            mode=getattr(lm_head, "mode", "affine"),
-        )
-        return fwht_block(
-            w_rot,
-            lm_head.block_size,
-            lm_head["hadamard_in_signs"],
-            sign_mode=inverse_sign_mode(lm_head.sign_mode),
-            use_metal=bool(getattr(lm_head, "use_metal", True)),
-        )
-    if isinstance(lm_head, NemoChonkMXFP8Linear):
-        return mx.dequantize(
-            lm_head.weight,
-            lm_head.scales,
-            None,
-            group_size=lm_head.group_size,
-            bits=lm_head.bits,
-            mode="mxfp8",
-        )
-    if isinstance(lm_head, nn.QuantizedLinear):
-        return mx.dequantize(
-            lm_head.weight,
-            lm_head.scales,
-            getattr(lm_head, "biases", None),
-            group_size=lm_head.group_size,
-            bits=lm_head.bits,
-            mode=getattr(lm_head, "mode", "affine"),
-        )
-    return lm_head.weight
-
-
-def _gather_exact_lm_head_rows(lm_head: nn.Module, token_ids: mx.array) -> mx.array:
+def _gather_exact_lm_head_rows(
+    lm_head: nn.Module,
+    token_ids: mx.array,
+    *,
+    keep_rotated: bool = False,
+) -> mx.array:
     if hasattr(lm_head, "hadamard_in_signs"):
         w = lm_head["weight"][token_ids]
         s = lm_head["scales"][token_ids]
@@ -3753,6 +3891,8 @@ def _gather_exact_lm_head_rows(lm_head: nn.Module, token_ids: mx.array) -> mx.ar
             bits=lm_head.bits,
             mode=getattr(lm_head, "mode", "affine"),
         )
+        if keep_rotated:
+            return w_rot.astype(mx.float32)
         return fwht_block(
             w_rot,
             lm_head.block_size,
@@ -3817,7 +3957,15 @@ def _compute_lm_head_logits(
         return mx.concatenate(chunks, axis=-1)
 
     if unemb_logits_in_fp32:
-        # Quantized / rotated / MXFP8 heads accumulate in FP32 when given FP32 activations.
+        # Quantized / rotated affine heads accumulate internally in FP32 inside MLX's
+        # native BF16/FP16 NAX & wide QMV kernels; keep activations in scales.dtype so
+        # we never drop to the slow FP32 scalar QMV path, then widen output to FP32.
+        scales = _module_tensor(lm_head, "scales")
+        if isinstance(scales, mx.array) and scales.dtype in (mx.bfloat16, mx.float16):
+            h_in = h if h.dtype == scales.dtype else h.astype(scales.dtype)
+            return lm_head(h_in).astype(mx.float32)
+        if isinstance(lm_head, NemoChonkMXFP8Linear) and h.dtype in (mx.bfloat16, mx.float16):
+            return lm_head(h).astype(mx.float32)
         return lm_head(h.astype(mx.float32)).astype(mx.float32)
 
     return lm_head(h)

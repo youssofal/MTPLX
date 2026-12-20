@@ -366,22 +366,6 @@ def fwht_block(
     return out
 
 
-def h32_fwht_rows(
-    x: mx.array,
-    signs: mx.array | None = None,
-    *,
-    sign_mode: str = "sandwich",
-    use_metal: bool = True,
-) -> mx.array:
-    """Single-dispatch zero-TG-memory H32 Walsh-Hadamard transform along axis ``-1``.
-
-    Uses 32 SIMD lanes per 32-element block via pure ``simd_shuffle_xor`` register
-    butterflies (zero threadgroup memory, zero auxiliary ``meta`` allocation,
-    ``TG <= 256``, BF16/FP16/FP32 Class A exact).
-    """
-    return fwht_block(x, 32, signs, sign_mode=sign_mode, use_metal=use_metal)
-
-
 def rotate_diagonal_imatrix(imatrix: mx.array, block_size: int) -> mx.array:
     """Return ``diag(Q diag(h) Q^T)`` for normalized block Hadamard ``Q``.
 

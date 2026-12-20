@@ -2194,11 +2194,15 @@ def test_r2_p1_rotated_h32_head_recall_and_shortlist_exact_rerank(
     from mtplx.block_draft.model import BlockDrafter, TargetHead
     from mtplx.block_draft.runtime import FastBlockDrafterRuntime, StaticContextRing
     from mtplx.block_draft.spec import spec_from_config
-    from mtplx.models.nemochonk import DraftShortlistLMHead, Model
+    from mtplx.models.nemochonk import (
+        DraftShortlistLMHead,
+        Model,
+        _compute_lm_head_logits,
+    )
+    from mtplx import quant_hadamard
     from mtplx.quant_hadamard import (
         HadamardRotatedQuantizedLinear,
         fwht_block,
-        h32_fwht_rows,
         make_incoherence_signs,
     )
 
@@ -2250,12 +2254,101 @@ def test_r2_p1_rotated_h32_head_recall_and_shortlist_exact_rerank(
     assert hits_16 == 16, f"Expected 16/16 top-32 recall on {dtype} H32 Q4 head, got {hits_16}/16"
     assert any(arr is rot_lm["hadamard_in_signs"] for arr in q4_th.pinned_arrays())
 
-    # Verify h32_fwht_rows matches fwht_block identically.
+    # Verify dead h32_fwht_rows was removed (Law 2: zero dead kernels).
+    assert not hasattr(quant_hadamard, "h32_fwht_rows")
+
+    # 1b. Rotated DraftShortlistLMHead on Opt-Speed (8-bit H32) & Bare-Speed (4-bit H32 zero-copy):
+    #     16/16 top-32 recall in BOTH BF16 & FP16, exact reranked logits, 0 extra RAM on Bare-Speed,
+    #     AND DFlash2 zero-copy reuse preserves H32 rotation!
+    os_shortlist = DraftShortlistLMHead(rot_lm, bits=4, group_size=64, shortlist_k=32)
+    mx.eval(os_shortlist.parameters())
+    assert os_shortlist._rotated is True
+    assert os_shortlist._owns_shortlist_weights is True
+    os_cids, os_vals = os_shortlist.draft_top_candidates(rows, top_k=32)
+    mx.eval(os_cids, os_vals)
+    os_cids_np = np.asarray(os_cids)
+    assert sum(int(ref_top1[i] in os_cids_np[i]) for i in range(16)) == 16
+    os_ref_at = mx.take_along_axis(ref_logits, os_cids, axis=-1)
+    # Exact FP32 reference in rotated basis (os_vals reranks in exact FP32 while ref_logits
+    # runs BF16/FP16 quantized_matmul for verify speed).
+    from mtplx.quant_hadamard import fwht_block
+
+    rows_rot_f32 = fwht_block(
+        rows, 32, signs=signs, sign_mode="sandwich", use_metal=False
+    ).astype(mx.float32)
+    q8_deq_f32 = mx.dequantize(
+        rot_lm["weight"],
+        rot_lm["scales"],
+        rot_lm["biases"],
+        group_size=64,
+        bits=8,
+        mode="affine",
+    ).astype(mx.float32)
+    exact_rot_f32 = mx.matmul(rows_rot_f32, q8_deq_f32.T)
+    os_exact_at = mx.take_along_axis(exact_rot_f32, os_cids, axis=-1)
+    mx.eval(os_ref_at, os_exact_at)
+    np.testing.assert_allclose(np.asarray(os_vals), np.asarray(os_exact_at), atol=1e-4)
     np.testing.assert_allclose(
-        np.asarray(h32_fwht_rows(rows, signs, use_metal=False).astype(mx.float32)),
-        np.asarray(fwht_block(rows, 32, signs, use_metal=False).astype(mx.float32)),
-        atol=1e-5,
+        np.asarray(os_vals), np.asarray(os_ref_at), atol=6e-2 if dtype == mx.bfloat16 else 8e-3
     )
+
+    # DFlash2 reusing rotated DraftShortlistLMHead keeps HadamardRotatedQuantizedLinear wrapper (0 extra B).
+    rt_os_sl = SimpleNamespace(
+        model=SimpleNamespace(
+            lm_head=rot_lm,
+            _draft_shortlist_head=os_shortlist,
+            model=SimpleNamespace(embed_tokens=nn.Embedding(vocab_big, dim)),
+            args=SimpleNamespace(tie_word_embeddings=False, vocab_size=vocab_big, hidden_size=dim),
+        ),
+        backend_id="nemochonk",
+    )
+    q4_os_reuse = sl._get_or_build_q4_draft_lm_head(rt_os_sl, rt_os_sl.model, reuse_only=True)
+    assert isinstance(q4_os_reuse, HadamardRotatedQuantizedLinear)
+    assert getattr(q4_os_reuse, sl._Q4_DRAFT_HEAD_OWNED_BYTES_ATTR, -1) == 0
+    assert getattr(q4_os_reuse, sl._Q4_DRAFT_HEAD_SHORTLIST_ATTR, None) is os_shortlist
+    q4_os_th = sl._QuantizedDraftTargetHead(rt_os_sl.model, q4_os_reuse, shortlist_head=os_shortlist)
+    q4_os_logits = q4_os_th.logits(rows).astype(mx.float32)
+    q4_os_top32 = np.argpartition(-np.asarray(q4_os_logits), 31, axis=-1)[:, :32]
+    assert sum(int(ref_top1[i] in q4_os_top32[i]) for i in range(16)) == 16
+
+    # Bare-Speed 4-bit H32 lm_head: DraftShortlistLMHead aliases weights ZERO-COPY (0 extra RAM) & 16/16 recall!
+    lin_q4 = nn.Linear(dim, vocab_big, bias=False)
+    lin_q4.weight = w_rot
+    q4_mod = nn.QuantizedLinear.from_linear(lin_q4, group_size=64, bits=4, mode="affine")
+    bs_rot_lm = HadamardRotatedQuantizedLinear(
+        q4_mod, block_size=32, signs=signs, sign_mode="sandwich", use_metal=False
+    )
+    mx.eval(bs_rot_lm.parameters())
+    bs_ref_logits = bs_rot_lm(rows).astype(mx.float32)
+    bs_ref_top1 = np.asarray(mx.argmax(bs_ref_logits, axis=-1), dtype=np.int64)
+    bs_shortlist = DraftShortlistLMHead(bs_rot_lm, bits=4, group_size=64, shortlist_k=32)
+    assert bs_shortlist._rotated is True
+    assert bs_shortlist._owns_shortlist_weights is False
+    assert bs_shortlist._exact_aliases_shortlist is True
+    assert bs_shortlist.shortlist_weight is bs_rot_lm["weight"]
+    assert bs_shortlist.shortlist_scales is bs_rot_lm["scales"]
+    assert bs_shortlist.shortlist_biases is bs_rot_lm["biases"]
+    bs_cids, bs_vals = bs_shortlist.draft_top_candidates(rows, top_k=32)
+    mx.eval(bs_cids, bs_vals)
+    bs_cids_np = np.asarray(bs_cids)
+    assert sum(int(bs_ref_top1[i] in bs_cids_np[i]) for i in range(16)) == 16
+
+    # Verify _compute_lm_head_logits feeds native BF16/FP16 activations into quantized H32 lm_head
+    # (never widening h to FP32 before quantized_matmul) while returning FP32 logits.
+    seen_lm_dtypes: list[mx.Dtype] = []
+    orig_rot_call = HadamardRotatedQuantizedLinear.__call__
+
+    def _spy_rot_call(self_mod, x_in):
+        seen_lm_dtypes.append(x_in.dtype)
+        return orig_rot_call(self_mod, x_in)
+
+    with pytest.MonkeyPatch.context() as mp_spy:
+        mp_spy.setattr(HadamardRotatedQuantizedLinear, "__call__", _spy_rot_call)
+        out_os_f32 = _compute_lm_head_logits(rot_lm, rows, unemb_logits_in_fp32=True)
+        out_bs_f32 = _compute_lm_head_logits(bs_rot_lm, rows, unemb_logits_in_fp32=True)
+        mx.eval(out_os_f32, out_bs_f32)
+    assert seen_lm_dtypes == [dtype, dtype]
+    assert out_os_f32.dtype == mx.float32 and out_bs_f32.dtype == mx.float32
 
     # 2. Opt-Quality BF16/FP16 dense lm_head with DraftShortlistLMHead -> exact reranked topk_candidates
     #    AND DFlash2 non-causal output_drafts=5 slices 15->5 rows identically to full[:5]!
@@ -2664,19 +2757,37 @@ def test_r3_p1_shared_shortlist_and_opt_speed_q4_head_admission_boundaries(
     lay_oq_q4 = mp.resolve_nemochonk_draft_head_layout(base_nano_cfg, mtp_enabled=True)
     assert lay_oq_q4.shared_shortlist_bytes == expected_shortlist_bytes
     assert lay_oq_q4.standalone_q4_head_bytes == 0
-    # Opt-Speed (8-bit rotated output) has no shared shortlist; explicit Q4 head charges drafter only!
+    # Opt-Speed (8-bit rotated output) now installs rotated shared shortlist by default ->
+    # charged once to target, borrowed zero-copy by DFlash2 (0 standalone drafter bytes)!
     lay_os_q4 = mp.resolve_nemochonk_draft_head_layout(opt_speed_cfg, mtp_enabled=True)
     assert lay_os_q4.output_is_dense is False
     assert lay_os_q4.output_bits == 8
-    assert lay_os_q4.shared_shortlist_active is False
-    assert lay_os_q4.shared_shortlist_bytes == 0
-    assert lay_os_q4.standalone_q4_head_bytes == expected_shortlist_bytes
-    # Bare-Speed (already 4-bit output) cannot take Q4 conversion -> 0 on both target & drafter!
+    assert lay_os_q4.shared_shortlist_active is True
+    assert lay_os_q4.shared_shortlist_bytes == expected_shortlist_bytes
+    assert lay_os_q4.standalone_q4_head_bytes == 0
+    # Opt-Speed with shortlist explicitly disabled charges standalone Q4 head to drafter only!
+    monkeypatch.setenv("MTPLX_NEMOCHONK_DRAFT_SHORTLIST", "0")
+    lay_os_nosl_q4 = mp.resolve_nemochonk_draft_head_layout(opt_speed_cfg, mtp_enabled=True)
+    assert lay_os_nosl_q4.shared_shortlist_active is False
+    assert lay_os_nosl_q4.shared_shortlist_bytes == 0
+    assert lay_os_nosl_q4.standalone_q4_head_bytes == expected_shortlist_bytes
+    monkeypatch.delenv("MTPLX_NEMOCHONK_DRAFT_SHORTLIST", raising=False)
+    # Bare-Speed (already 4-bit output) aliases output.weight ZERO-COPY -> active, 0 extra bytes on BOTH!
     lay_bs_q4 = mp.resolve_nemochonk_draft_head_layout(bare_speed_cfg, mtp_enabled=True)
     assert lay_bs_q4.output_is_dense is False
     assert lay_bs_q4.output_bits == 4
+    assert lay_bs_q4.shared_shortlist_active is True
     assert lay_bs_q4.shared_shortlist_bytes == 0
     assert lay_bs_q4.standalone_q4_head_bytes == 0
+    # Verify plan_unified_admission does NOT charge coarse_draft_vocab_bytes on zero-copy Bare-Speed!
+    adm_bs = mp.plan_unified_admission(
+        total_ram_bytes=128 * mp.GIB,
+        model_profile=bare_speed_cfg,
+        model_weights_bytes=53_090_000_000,
+        context_len=32_768,
+        chunk_size=2048,
+    )
+    assert adm_bs.coarse_draft_vocab_bytes == 0
     # Opt-Quality with shortlist explicitly disabled charges standalone Q4 head to drafter only.
     monkeypatch.setenv("MTPLX_NEMOCHONK_DRAFT_SHORTLIST", "0")
     lay_oq_nosl_q4 = mp.resolve_nemochonk_draft_head_layout(base_nano_cfg, mtp_enabled=True)
@@ -2684,6 +2795,32 @@ def test_r3_p1_shared_shortlist_and_opt_speed_q4_head_admission_boundaries(
     assert lay_oq_nosl_q4.standalone_q4_head_bytes == expected_shortlist_bytes
     monkeypatch.delenv("MTPLX_NEMOCHONK_DRAFT_SHORTLIST", raising=False)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS", raising=False)
+
+    # Post-load live model with zero-copy Bare-Speed shortlist reports 0 owned bytes.
+    bs_w_shared = mx.zeros((65536, 8), dtype=mx.uint32)
+    live_bs_stub = SimpleNamespace(
+        lm_head=SimpleNamespace(
+            weight=bs_w_shared,
+            scales=mx.zeros((65536, 1), dtype=mx.bfloat16),
+            biases=mx.zeros((65536, 1), dtype=mx.bfloat16),
+            bits=4,
+            group_size=64,
+            mode="affine",
+        ),
+        _draft_shortlist_head=SimpleNamespace(
+            bits=4,
+            group_size=64,
+            _owns_shortlist_weights=False,
+            shortlist_weight=bs_w_shared,
+            shortlist_scales=mx.zeros((65536, 1), dtype=mx.bfloat16),
+            shortlist_biases=mx.zeros((65536, 1), dtype=mx.bfloat16),
+        ),
+    )
+    lay_live_bs = mp.resolve_nemochonk_draft_head_layout(
+        bare_speed_cfg, model=live_bs_stub, mtp_enabled=True
+    )
+    assert lay_live_bs.shared_shortlist_active is True
+    assert lay_live_bs.shared_shortlist_bytes == 0
 
     # Post-load live model with _draft_shortlist_head reports exact live bytes even if env changes.
     live_stub = SimpleNamespace(
@@ -2766,11 +2903,26 @@ def test_r3_p1_shared_shortlist_and_opt_speed_q4_head_admission_boundaries(
             wt_q4,
         ),
         (
-            "opt_speed_bf16_q4head_92g_872k",
+            "opt_speed_bf16_shared_shortlist_92g_872k",
             opt_speed_cfg,
             opt_speed_files,
             92,
             {"MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS": "4"},
+            872_448,
+            74_538_948_332,
+            74_088_185_856,
+            expected_shortlist_bytes,
+            wt_bf16,
+        ),
+        (
+            "opt_speed_bf16_nosl_q4head_92g_872k",
+            opt_speed_cfg,
+            opt_speed_files,
+            92,
+            {
+                "MTPLX_NEMOCHONK_DRAFT_SHORTLIST": "0",
+                "MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS": "4",
+            },
             872_448,
             74_538_948_332,
             74_088_185_856,
@@ -2958,24 +3110,126 @@ def test_r3_p1_mtp_draft_nan_finite_guard_rollout_step_and_accept() -> None:
     # Depth=3 greedy rollout must also raise NonFiniteLogitsError.
     with pytest.raises(NonFiniteLogitsError):
         dp_fault.rollout(h0, 2, _seed_cache(), 3, draft_sampler=greedy_cfg, return_distributions=True)
-    # Depth=1 compact step must raise NonFiniteLogitsError cleanly (NOT AttributeError on .at.set!).
+    # Depth=1 compact step must raise NonFiniteLogitsError cleanly in BOTH sampled AND greedy modes!
     with pytest.raises(NonFiniteLogitsError):
         dp_fault.step(h0, 2, _seed_cache(), draft_sampler=sampled_cfg, return_distribution=True)
+    with pytest.raises(NonFiniteLogitsError):
+        dp_fault.step(h0, 2, _seed_cache(), draft_sampler=greedy_cfg, return_distribution=True)
 
-    # 3. Malformed dense draft probabilities (NaN, +inf, -inf) must raise NonFiniteLogitsError
-    #    in _nemochonk_mtp_on_device_accept BEFORE the <= 0 ratio fallback branch!
-    good_logits = mx.array([[0.0, 1.0, 2.0], [0.0, 1.0, 2.0]], dtype=mx.float32)
-    for bad_val in (float("nan"), float("inf"), -float("inf")):
-        with pytest.raises(NonFiniteLogitsError):
-            generation._nemochonk_mtp_on_device_accept(
-                good_logits,
-                [1],
-                [np.array([0.0, bad_val, 1.0], dtype=np.float32)],
-                sampled_cfg,
-                [0.5],
-                0.5,
-                need_bonus=True,
+    # 2c. Full end-to-end speculative generation replay matching R4 P1 #2:
+    #     - Sampled target + greedy draft at depth=1 and depth=3 with 2-token budget tail
+    #     - Greedy target + greedy draft at depth=3 and depth=1
+    from mtplx.models.nemochonk import nemochonk_reference_mode
+    from mtplx.runtime import MTPContract, MTPLXRuntime
+
+    class _TinyTok:
+        eos_token_id = 0
+        eos_token_ids = {0}
+
+        def encode(self, text: str) -> list[int]:
+            return [3, 9, 1, 5]
+
+        def decode(self, ids: list[int], **_kw: Any) -> str:
+            return " ".join(str(i) for i in ids)
+
+    # Healthy controls pass cleanly across all 3 greedy configurations.
+    healthy_model = _make_random_nano(args, seed=911, dtype=mx.bfloat16)
+    healthy_sl = healthy_model.install_draft_shortlist_head(bits=4, group_size=64, shortlist_k=64)
+    mx.eval(healthy_model.parameters(), healthy_sl.parameters())
+    rt_ok = MTPLXRuntime(
+        healthy_model,
+        _TinyTok(),
+        pathlib.Path("."),
+        True,
+        MTPContract(),
+        backend_id="nemochonk",
+        config={},
+        compiled_verify_default=False,
+    )
+    with nemochonk_reference_mode():
+        for tgt_cfg, d_depth, max_toks in (
+            (sampled_cfg, 1, 6),
+            (sampled_cfg, 3, 2),
+            (greedy_cfg, 3, 6),
+            (greedy_cfg, 1, 6),
+        ):
+            res_ok = generation.generate_mtpk(
+                rt_ok,
+                [3, 9, 1, 5],
+                max_tokens=max_toks,
+                sampler=tgt_cfg,
+                draft_sampler=greedy_cfg,
+                speculative_depth=d_depth,
+                seed=123,
+                stop_token_ids=set(),
             )
+            assert len(res_ok.tokens) == max_toks
+
+    # Fault-injected MTP norm NaN raises NonFiniteLogitsError on EVERY greedy server path!
+    rt_bad = MTPLXRuntime(
+        model,
+        _TinyTok(),
+        pathlib.Path("."),
+        True,
+        MTPContract(),
+        backend_id="nemochonk",
+        config={},
+        compiled_verify_default=False,
+    )
+    with nemochonk_reference_mode():
+        for tgt_cfg, d_depth, max_toks in (
+            (sampled_cfg, 1, 6),
+            (sampled_cfg, 3, 2),
+            (greedy_cfg, 3, 6),
+            (greedy_cfg, 1, 6),
+        ):
+            with pytest.raises(NonFiniteLogitsError):
+                generation.generate_mtpk(
+                    rt_bad,
+                    [3, 9, 1, 5],
+                    max_tokens=max_toks,
+                    sampler=tgt_cfg,
+                    draft_sampler=greedy_cfg,
+                    speculative_depth=d_depth,
+                    seed=123,
+                    stop_token_ids=set(),
+                )
+
+    # 3. Malformed dense draft probabilities (NaN, +inf, -inf at selected OR unselected slot,
+    #    both NumPy AND mx.array) must raise NonFiniteLogitsError in _nemochonk_mtp_on_device_accept
+    #    with ZERO full-vocab MLX-to-NumPy host reads!
+    big_v = 1024
+    good_logits = mx.zeros((2, big_v), dtype=mx.float32)
+    orig_asarray = np.asarray
+    large_mlx_reads: list[int] = []
+
+    def _spy_asarray(a: Any, *a_args: Any, **a_kw: Any) -> np.ndarray:
+        if isinstance(a, mx.array) and int(a.size) >= big_v:
+            large_mlx_reads.append(int(a.size))
+        return orig_asarray(a, *a_args, **a_kw)
+
+    for bad_val in (float("nan"), float("inf"), -float("inf")):
+        for pos in (1, 19):
+            bad_dense = np.zeros((big_v,), dtype=np.float32)
+            bad_dense[1] = 1.0
+            bad_dense[pos] = bad_val
+            for bad_input in (bad_dense, mx.array(bad_dense)):
+                large_mlx_reads.clear()
+                with pytest.MonkeyPatch.context() as mp_arr:
+                    mp_arr.setattr(np, "asarray", _spy_asarray)
+                    with pytest.raises(NonFiniteLogitsError):
+                        generation._nemochonk_mtp_on_device_accept(
+                            good_logits,
+                            [1],
+                            [bad_input],
+                            sampled_cfg,
+                            [0.5],
+                            0.5,
+                            need_bonus=True,
+                        )
+                assert large_mlx_reads == [], (
+                    f"Unexpected large MLX->NumPy host read on error path: {large_mlx_reads}"
+                )
     # Valid partially masked target row remains usable.
     acc_ok, corr_ok, bonus_ok, alphas_ok = generation._nemochonk_mtp_on_device_accept(
         mx.array([[0.0, 0.0, -float("inf")], [0.0, 1.0, -float("inf")]], dtype=mx.float32),

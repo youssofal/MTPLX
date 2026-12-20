@@ -403,9 +403,9 @@ def _get_or_build_q4_draft_lm_head(
         except Exception:
             setattr(rt, _DRAFT_LM_HEAD_Q4_ATTR, head_q4)
         return head_q4
-    # Reuse Nano's already-resident 4-bit DraftShortlistLMHead zero-copy so DFlash2
-    # propose scores against 403 MB (with exact BF16 top-R reranking) instead of
-    # the full 1.61 GB output.weight while target verify stays 100% exact.
+    # Reuse Nano's already-resident 4-bit DraftShortlistLMHead zero-copy (dense OR
+    # H32-rotated!) so DFlash2 propose scores against 403 MB with exact top-R
+    # reranking instead of full output.weight while target verify stays 100% exact.
     shortlist = getattr(text_model, "_draft_shortlist_head", None)
     if (
         shortlist is not None
@@ -421,6 +421,17 @@ def _get_or_build_q4_draft_lm_head(
             shortlist.shortlist_biases,
             group_size=int(shortlist.group_size),
         )
+        if getattr(shortlist, "_rotated", False) and hasattr(shortlist, "hadamard_in_signs"):
+            from ..quant_hadamard import HadamardRotatedQuantizedLinear
+
+            head_q4 = HadamardRotatedQuantizedLinear(
+                head_q4,
+                block_size=int(getattr(shortlist, "_block_size", 32) or 32),
+                signs=shortlist.hadamard_in_signs,
+                sign_mode=str(getattr(shortlist, "_sign_mode", "sandwich")),
+                use_metal=bool(getattr(shortlist, "_use_metal", True)),
+            )
+            head_q4.freeze()
         object.__setattr__(head_q4, _Q4_DRAFT_HEAD_OWNED_BYTES_ATTR, 0)
         object.__setattr__(head_q4, _Q4_DRAFT_HEAD_SHORTLIST_ATTR, shortlist)
         try:

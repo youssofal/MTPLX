@@ -1333,10 +1333,12 @@ def resolve_nemochonk_draft_head_layout(
       ``mtplx_nemochonk_precision["output.weight"]``, generic ``quantization``, and
       ``hadamard`` metadata before load.
     - Charges Nano's default 4-bit group-64 ``DraftShortlistLMHead`` (452,984,832 B on
-      262,144 x 3,072) ONCE to the target (shared zero-copy by DFlash2).
-    - Charges an independently built 4-bit projection (e.g. Optimized-Speed Q8 rotated
-      output with ``MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS=4``) to the drafter ONLY, and
-      0 for Bare-Speed whose output is already 4-bit.
+      262,144 x 3,072) ONCE to the target on Opt-Quality (dense) and Opt-Speed
+      (8-bit affine H32), shared zero-copy by DFlash2.
+    - On Bare-Speed (already 4-bit affine H32 output), ``DraftShortlistLMHead``
+      aliases ``output.weight`` zero-copy -> active with 0 extra bytes!
+    - Charges an independently built 4-bit projection (e.g. ``MTPLX_NEMOCHONK_DRAFT_SHORTLIST=0``
+      with ``MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS=4``) to the drafter ONLY.
     """
     if not _is_nemochonk_config(config):
         return NemoChonkDraftHeadLayout()
@@ -1425,36 +1427,74 @@ def resolve_nemochonk_draft_head_layout(
             output_group_size = None
             output_mode = "dense" if output_is_dense else type(live_lm).__name__.lower()
 
-        if pre_install:
-            shared_shortlist_active = bool(
-                mtp_on and sl_env_on and output_is_dense and q4_g64_bytes > 0
+        can_alias_q4 = bool(
+            output_mode == "affine"
+            and output_bits in (2, 4)
+            and output_group_size in (32, 64)
+            and not tied
+            and vocab_size >= 65536
+            and hidden_size > 0
+            and (hidden_size % int(output_group_size)) == 0
+        )
+        can_build_shortlist = bool(
+            q4_g64_bytes > 0
+            and (
+                output_is_dense
+                or (
+                    output_mode == "affine"
+                    and output_bits is not None
+                    and output_bits > 4
+                    and output_group_size in (32, 64)
+                )
             )
-            shared_shortlist_bytes = q4_g64_bytes if shared_shortlist_active else 0
+        )
+
+        if pre_install:
+            if mtp_on and sl_env_on and can_alias_q4:
+                assert output_bits is not None and output_group_size is not None
+                shared_shortlist_active = True
+                shared_bits = int(output_bits)
+                shared_gs = int(output_group_size)
+                shared_shortlist_bytes = 0
+            elif mtp_on and sl_env_on and can_build_shortlist:
+                shared_shortlist_active = True
+                shared_shortlist_bytes = q4_g64_bytes
+            else:
+                shared_shortlist_active = False
+                shared_shortlist_bytes = 0
         else:
             live_sl = getattr(text_model, "_draft_shortlist_head", None)
             if live_sl is not None:
                 shared_shortlist_active = True
                 shared_bits = int(getattr(live_sl, "bits", 4) or 4)
                 shared_gs = int(getattr(live_sl, "group_size", 64) or 64)
-                live_bytes = sum(
-                    int(getattr(arr, "nbytes", 0) or 0)
-                    for arr in (
-                        getattr(live_sl, "shortlist_weight", None),
-                        getattr(live_sl, "shortlist_scales", None),
-                        getattr(live_sl, "shortlist_biases", None),
+                owns_sl = getattr(live_sl, "_owns_shortlist_weights", None)
+                if owns_sl is None:
+                    live_w = getattr(live_lm, "weight", None)
+                    sl_w = getattr(live_sl, "shortlist_weight", None)
+                    owns_sl = (sl_w is None) or (sl_w is not live_w)
+                if not bool(owns_sl):
+                    shared_shortlist_bytes = 0
+                else:
+                    live_bytes = sum(
+                        int(getattr(arr, "nbytes", 0) or 0)
+                        for arr in (
+                            getattr(live_sl, "shortlist_weight", None),
+                            getattr(live_sl, "shortlist_scales", None),
+                            getattr(live_sl, "shortlist_biases", None),
+                        )
+                        if arr is not None
                     )
-                    if arr is not None
-                )
-                shared_shortlist_bytes = (
-                    live_bytes
-                    if live_bytes > 0
-                    else coarse_draft_vocab_bytes_from_config(
-                        config,
-                        bits=shared_bits,
-                        group_size=shared_gs,
-                        enabled=True,
+                    shared_shortlist_bytes = (
+                        live_bytes
+                        if live_bytes > 0
+                        else coarse_draft_vocab_bytes_from_config(
+                            config,
+                            bits=shared_bits,
+                            group_size=shared_gs,
+                            enabled=True,
+                        )
                     )
-                )
             else:
                 shared_shortlist_active = False
                 shared_shortlist_bytes = 0
@@ -1506,10 +1546,39 @@ def resolve_nemochonk_draft_head_layout(
                     output_is_dense = False
                     output_mode = "rotated_dense"
 
-        shared_shortlist_active = bool(
-            mtp_on and sl_env_on and output_is_dense and q4_g64_bytes > 0
+        can_alias_q4 = bool(
+            output_mode == "affine"
+            and output_bits in (2, 4)
+            and output_group_size in (32, 64)
+            and not tied
+            and vocab_size >= 65536
+            and hidden_size > 0
+            and (hidden_size % int(output_group_size)) == 0
         )
-        shared_shortlist_bytes = q4_g64_bytes if shared_shortlist_active else 0
+        can_build_shortlist = bool(
+            q4_g64_bytes > 0
+            and (
+                output_is_dense
+                or (
+                    output_mode == "affine"
+                    and output_bits is not None
+                    and output_bits > 4
+                    and output_group_size in (32, 64)
+                )
+            )
+        )
+        if mtp_on and sl_env_on and can_alias_q4:
+            assert output_bits is not None and output_group_size is not None
+            shared_shortlist_active = True
+            shared_bits = int(output_bits)
+            shared_gs = int(output_group_size)
+            shared_shortlist_bytes = 0
+        elif mtp_on and sl_env_on and can_build_shortlist:
+            shared_shortlist_active = True
+            shared_shortlist_bytes = q4_g64_bytes
+        else:
+            shared_shortlist_active = False
+            shared_shortlist_bytes = 0
 
     head_bits_raw = (
         os.environ.get("MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS") or ""
@@ -3464,7 +3533,7 @@ def plan_unified_admission(
                 else int(coarse_draft_vocab_bits)
             )
             coarse_gs = int(meta["coarse_draft_vocab_group_size"])
-        elif nano_head.shared_shortlist_active:
+        elif nano_head.shared_shortlist_bytes > 0:
             use_coarse = True
             coarse_bits = (
                 int(nano_head.shared_shortlist_bits)
