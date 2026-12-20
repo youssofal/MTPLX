@@ -19931,9 +19931,10 @@ def generate_ar(
     emit_trace(force=True, final=True)
     if _smode_session is not None:
         _smode_session.compress_gdn_states_dv(cache, stage="post_decode")
-        _smode_session.qsa_kv_int8_active = any(
-            getattr(entry, "kv_i8", None) is not None
-            for entry in qsa_entries(cache)
+        _ar_qsa_layers = qsa_entries(cache)
+        _smode_session.qsa_kv_int8_active = bool(
+            _ar_qsa_layers
+            and all(getattr(entry, "kv_i8", None) is not None for entry in _ar_qsa_layers)
         )
     _ar_pf_native, _ar_pf_total, _ar_prefill_routes = _prompt_prefill_receipt(
         prompt_state, _ar_coverage, _ar_gdn_wide_before
@@ -30921,29 +30922,34 @@ def generate_mtpk(
         if isinstance(_cv_cuts, Mapping)
         else 0
     )
-    _cache_has_kv_i8 = any(
-        getattr(entry, "kv_i8", None) is not None
-        for entry in qsa_entries(cache)
+    _qsa_layers = qsa_entries(cache)
+    _qsa_int8_layers = sum(
+        1 for entry in _qsa_layers if getattr(entry, "kv_i8", None) is not None
     )
+    _cache_all_kv_i8 = bool(_qsa_layers and _qsa_int8_layers == len(_qsa_layers))
+    _cache_partial_kv_i8 = bool(0 < _qsa_int8_layers < len(_qsa_layers))
     _settled_qsa_kv_int8_active = bool(
         _qsa_kv_int8_active
         and (
             (
                 isinstance(_cv_kv_layout, Mapping)
-                and str(_cv_kv_layout.get("mode") or "").strip().lower() == "sym_int8"
+                and (
+                    str(_cv_kv_layout.get("mode") or "").strip().lower() == "sym_int8"
+                    or str(_cv_kv_layout.get("kv_layout") or "").strip().lower() == "qsa_sym_int8"
+                )
             )
             or _cv_i8_dispatches > 0
-            or _cache_has_kv_i8
-            or (
-                fixed_m4_admission.get("engaged") is True
-                and fixed_m4_admission.get("promotion") in {"convert_int8", "adopted", "copied"}
-            )
+            or _cache_all_kv_i8
         )
     )
     if _smode_session is not None:
         _smode_session.qsa_kv_int8_active = _settled_qsa_kv_int8_active
     if fixed_m4_admission:
         fixed_m4_admission["qsa_kv_int8_active"] = _settled_qsa_kv_int8_active
+        if _cache_partial_kv_i8:
+            fixed_m4_admission["qsa_kv_int8_partial"] = True
+            fixed_m4_admission["qsa_kv_int8_layers"] = int(_qsa_int8_layers)
+            fixed_m4_admission["qsa_layers_total"] = int(len(_qsa_layers))
     _v3_smode_receipt = (
         _smode_session.receipt(_v3_verifier_receipt)
         if _smode_session is not None

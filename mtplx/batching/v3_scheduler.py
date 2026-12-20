@@ -146,6 +146,11 @@ _WIDE_DECODE_MIN_ROUND_S: float = 0.055
 _WIDE_DECODE_DEFAULT_RESTORE_MARGIN_S: float = 0.050
 _WIDE_DECODE_MAX_RESTORE_MARGIN_S: float = 0.120
 _WIDE_DECODE_DEFAULT_MOE_FIXED_FLOOR_S: float = 0.050
+#: Combined pause ceiling (active decode round + partial warm restore + first
+#: suffix chunk) above which a partial warm restore yields once before suffix compute.
+_WARM_RESTORE_YIELD_BUDGET_S: float = 0.230
+#: Skip restore-yield when the restore itself took <= 10 ms (e.g. pointer/COW attach).
+_WARM_RESTORE_MIN_YIELD_ELAPSED_S: float = 0.010
 #: Threshold above which an active-decode prefill chunk is reported as a stall overrun.
 DEFAULT_PREFILL_STALL_OVERRUN_THRESHOLD_S: float = 0.050
 #: Bounded multiplier above max_decode_pause_s for proportional slow-chunk debt repayment.
@@ -520,6 +525,9 @@ class RoundContext:
     peer_prefill_limit: Callable[[], int] | None = field(default=None, compare=False, repr=False)
     peer_prefill_yield: Callable[[float], None] | None = field(default=None, compare=False, repr=False)
     owner_work_pending: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
+    should_yield_after_restore: Callable[[float, int, int], bool] | None = field(
+        default=None, compare=False, repr=False
+    )
     solo_reserved_rows: int | Callable[[], int] = 0
 
     def __post_init__(self) -> None:
@@ -680,6 +688,7 @@ class V3PrefillStepResult:
     compute_elapsed_s: float | None = None
     non_compute_elapsed_s: float = 0.0
     is_compile_or_io_outlier: bool = False
+    yield_to_decode: bool = False
 
 
 @dataclass(frozen=True)
@@ -829,6 +838,7 @@ class V3Slot:
     prefill_deficit_tokens: int = 0
     known_uncached_tokens: int | None = None
     warm_followup_hint: bool = False
+    warm_restore_yielded: bool = False
     prefill_chunks_run: int = 0
     decode_rounds_run: int = 0
     slot_release_dispatched: bool = False
@@ -2282,6 +2292,7 @@ class V3ContinuousScheduler:
         self._smooth_cold_slot_id: int | None = None
         self._prefill_since_decode = False
         self._v3_decode_due_after_prefill = False
+        self._decode_yield_requested = False
         self._prefill_bypass_streak = 0
         self._last_prefill_s = 0.0
         self._ewma_prefill_s_per_tok: float | None = None
@@ -2704,6 +2715,7 @@ class V3ContinuousScheduler:
             self._smooth_cold_slot_id = None
             self._prefill_since_decode = False
             self._v3_decode_due_after_prefill = False
+            self._decode_yield_requested = False
             self._prefill_bypass_streak = 0
             self._last_prefill_s = 0.0
             self._external_debt_started_s = None
@@ -4250,6 +4262,56 @@ class V3ContinuousScheduler:
             target_override_s=target_override_s,
         )
 
+    def should_yield_after_partial_restore(
+        self,
+        restore_elapsed_s: float,
+        suffix_chunk_tokens: int,
+        *,
+        kv_len: int = 0,
+        slot: V3Slot | None = None,
+    ) -> bool:
+        """True iff a partial warm restore should yield once to active decoders before suffix compute.
+
+        Protects active decoding cohorts from combined restore + min-chunk pauses exceeding
+        the stall budget, while never yielding on solo, cold, exact-hit, or tiny restores.
+        """
+        restore_s = float(restore_elapsed_s)
+        toks = int(suffix_chunk_tokens)
+        if not math.isfinite(restore_s) or restore_s <= _WARM_RESTORE_MIN_YIELD_ELAPSED_S or toks <= 0:
+            return False
+        with self._lock:
+            if self._draining is not None:
+                return False
+            if slot is not None and slot.warm_restore_yielded:
+                return False
+            has_ext = self._has_external_decode_locked()
+            n_v3 = 0
+            if self._decode_ready:
+                now = self.clock()
+                n_v3 = sum(
+                    1
+                    for s in self._decode_ready
+                    if self._is_decode_slot_runnable_locked(s, now)
+                )
+            if n_v3 == 0 and not has_ext:
+                return False
+            v3_rd = float(self._last_decode_time_s) if n_v3 > 0 else 0.0
+            if n_v3 >= _WIDE_DECODE_MIN_DECODERS and v3_rd <= 0.0:
+                v3_rd = _WIDE_DECODE_MIN_ROUND_S
+            ext_rd = float(self._ewma_external_decode_round_s or 0.0) if has_ext else 0.0
+            dec_rd = (v3_rd + 2.0 * ext_rd) if (n_v3 > 0 and has_ext) else max(v3_rd, ext_rd)
+            rate = self._active_decode_rate_s_per_tok_locked(kv_len=max(0, int(kv_len)))
+            if rate <= 1e-9:
+                rate = self._initial_prefill_s_per_tok_locked(kv_len=max(0, int(kv_len)))
+            fixed_s = max(0.0, float(self._ewma_prefill_fixed_s))
+            if (
+                self._ewma_affine_samples == 0
+                and float(self.config.active_decode_target_stall_s) > _SMOOTH_STREAM_GAP_THRESHOLD_S
+            ):
+                fixed_s = max(fixed_s, _WIDE_DECODE_DEFAULT_MOE_FIXED_FLOOR_S)
+            est_chunk_s = fixed_s + float(toks) * rate
+            return (dec_rd + restore_s + est_chunk_s) > (_WARM_RESTORE_YIELD_BUDGET_S + 1e-6)
+
     def _plan_prefill_chunk_tokens_locked(
         self,
         slot: V3Slot,
@@ -4270,7 +4332,7 @@ class V3ContinuousScheduler:
             adaptive_cap = self._active_decode_prefill_chunk_tokens_locked(
                 0,
                 kv_len=slot.prompt_tokens_done,
-                is_first_chunk=(slot.prefill_chunks_run == 0),
+                is_first_chunk=(slot.prefill_chunks_run == 0 and not slot.warm_restore_yielded),
             )
             cb_chunk = min(remaining, adaptive_cap)
         else:
@@ -4473,6 +4535,7 @@ class V3ContinuousScheduler:
                 self._smooth_cold_target_s = 0.0
                 self._smooth_cold_slot_id = None
             self._prefill_since_decode = False
+            self._decode_yield_requested = False
             self._last_prefill_s = 0.0
             self._fast_track_time_since_decode_s = 0.0
             self._fast_track_debt_streak = 0
@@ -4733,12 +4796,16 @@ class V3ContinuousScheduler:
         slot.warm_followup_hint = warm
 
     def _eff_rem_locked(self, slot: V3Slot) -> int:
-        if not slot.prefill_chunks_run and slot.known_uncached_tokens is not None:
+        if not slot.prefill_chunks_run and not slot.warm_restore_yielded and slot.known_uncached_tokens is not None:
             return slot.known_uncached_tokens
         return slot.remaining_prefill_tokens
 
     def _eff_prio_locked(self, slot: V3Slot) -> int:
-        return int(RequestPriority.FOREGROUND) if (not slot.prefill_chunks_run and slot.warm_followup_hint) else int(slot.priority)
+        return (
+            int(RequestPriority.FOREGROUND)
+            if (not slot.prefill_chunks_run and not slot.warm_restore_yielded and slot.warm_followup_hint)
+            else int(slot.priority)
+        )
 
     def _estimate_prefill_chunk_s_locked(self, slot: V3Slot) -> float:
         eff_rem = self._eff_rem_locked(slot)
@@ -4749,7 +4816,7 @@ class V3ContinuousScheduler:
         )
         toks = (
             min(planned_toks, eff_rem)
-            if (not slot.prefill_chunks_run and slot.known_uncached_tokens is not None)
+            if (not slot.prefill_chunks_run and not slot.warm_restore_yielded and slot.known_uncached_tokens is not None)
             else planned_toks
         )
         rate = self._active_decode_rate_s_per_tok_locked(kv_len=slot.prompt_tokens_done)
@@ -4765,7 +4832,7 @@ class V3ContinuousScheduler:
         eff_rem = self._eff_rem_locked(slot)
         short_limit = self.config.short_prefill_fast_track_tokens
         is_exact_zero_compute = eff_rem <= 0
-        is_warm_first = not slot.prefill_chunks_run and slot.warm_followup_hint
+        is_warm_first = not slot.prefill_chunks_run and not slot.warm_restore_yielded and slot.warm_followup_hint
         is_fg = slot.priority >= RequestPriority.FOREGROUND
 
         if not is_exact_zero_compute:
@@ -4926,6 +4993,7 @@ class V3ContinuousScheduler:
                 self._smooth_cold_slot_id = None
                 self._prefill_since_decode = False
                 self._v3_decode_due_after_prefill = False
+                self._decode_yield_requested = False
                 self._last_prefill_s = 0.0
                 self._external_debt_started_s = None
                 self._fast_track_time_since_decode_s = 0.0
@@ -4938,6 +5006,7 @@ class V3ContinuousScheduler:
                 self._smooth_cold_slot_id = None
                 self._prefill_since_decode = False
                 self._v3_decode_due_after_prefill = False
+                self._decode_yield_requested = False
                 self._last_prefill_s = 0.0
                 self._fast_track_time_since_decode_s = 0.0
                 self._fast_track_debt_streak = 0
@@ -4956,11 +5025,15 @@ class V3ContinuousScheduler:
                 # deadline for waiting prompts and a bounded fast path for cheap
                 # follow-ups.
                 now = self.clock()
-                candidates = self._eligible_prefill_candidates_locked(live_prefill, has_live_decode=True)
+                candidates = (
+                    ()
+                    if self._decode_yield_requested
+                    else self._eligible_prefill_candidates_locked(live_prefill, has_live_decode=True)
+                )
                 if not candidates:
                     deadline_s = float(self.config.external_prefill_deadline_s)
                     if (
-                        self._decode_due_s > 1e-6 or self._smooth_cold_due_s > 1e-6
+                        self._decode_due_s > 1e-6 or self._smooth_cold_due_s > 1e-6 or self._decode_yield_requested
                     ) and self._external_debt_started_s is None:
                         self._external_debt_started_s = now
                         self._smooth_cold_target_s = self._smooth_cold_due_s
@@ -4974,6 +5047,7 @@ class V3ContinuousScheduler:
                     )
                     if deadline_due:
                         self._external_debt_started_s = now
+                        self._decode_yield_requested = False
                         self._next_prefill_slot = self._pick_prefill_candidate_locked(
                             live_prefill, has_live_decode=True
                         )
@@ -4988,12 +5062,13 @@ class V3ContinuousScheduler:
                         return "postcommit" if has_post else "idle"
                 self._next_prefill_slot = next_slot
                 return "prefill"
-            # A serial prompt just spent its read time, or external solo repayment
-            # cleared _prefill_since_decode while runnable V3 peers still have not
-            # taken their own decode turn since the last prefill chunk.
+            # A serial prompt just spent its read time, a partial warm restore
+            # yielded cleanly, or external solo repayment cleared _prefill_since_decode
+            # while runnable V3 peers still have not taken their own decode turn.
             if (
                 after_prefill
                 or not has_prefill
+                or self._decode_yield_requested
                 or (self._v3_decode_due_after_prefill and not self._prefill_since_decode)
             ):
                 return "decode"
@@ -5087,6 +5162,7 @@ class V3ContinuousScheduler:
                 batch_size=1,
                 page_size_tokens=self.config.page_size_tokens,
             )
+            was_first_entry = slot.prefill_chunks_run == 0 and not slot.warm_restore_yielded
             ctx = RoundContext(
                 slot_id=slot.slot_id,
                 generation=slot.generation,
@@ -5107,6 +5183,11 @@ class V3ContinuousScheduler:
                 cancel_event=slot.cancel_event,
                 cb_work_cap=self.config.device_profile.max_work_units_per_cb,
                 slot_input=rsi,
+                should_yield_after_restore=lambda restore_s, suffix_toks, kv_l, _slot=slot: (
+                    self.should_yield_after_partial_restore(
+                        restore_s, suffix_toks, kv_len=kv_l, slot=_slot
+                    )
+                ),
             )
 
         before_restored = int(slot.prefix_restored_tokens)
@@ -5187,6 +5268,12 @@ class V3ContinuousScheduler:
         with self._lock:
             dt = max(0.0, ended - started)
             consumed = max(0, int(res.tokens_consumed))
+            is_restore_yield = bool(
+                res.yield_to_decode
+                and consumed == 0
+                and not res.done_prefill
+                and not res.finished
+            )
             if self._has_any_active_decoder_locked():
                 self._charge_prefill_debt_locked(
                     dt,
@@ -5200,6 +5287,8 @@ class V3ContinuousScheduler:
                         or (slot.prompt_tokens_done + consumed >= slot.prompt_len)
                     ),
                 )
+                if is_restore_yield:
+                    self._decode_yield_requested = True
             restored_delta = max(0, int(slot.prefix_restored_tokens) - before_restored)
             matched_delta = max(0, int(slot.prefix_matched_tokens) - before_matched)
             if restored_delta > 0:
@@ -5210,8 +5299,11 @@ class V3ContinuousScheduler:
                 consumed > 0 or restored_delta > 0 or res.done_prefill or res.first_token_emitted or res.finished
             )
             slot.prompt_tokens_done = min(slot.prompt_len, slot.prompt_tokens_done + consumed)
-            slot.prefill_chunks_run += 1
-            self.stats.prefill_chunks += 1
+            if is_restore_yield:
+                slot.warm_restore_yielded = True
+            else:
+                slot.prefill_chunks_run += 1
+                self.stats.prefill_chunks += 1
             self.stats.prefix_recomputed_tokens += consumed
             if slot.cow_view is not None and consumed > 0:
                 slot.cow_view.append_tail_tokens(consumed)
@@ -5245,7 +5337,7 @@ class V3ContinuousScheduler:
                 )
                 terminals.append(slot)
             else:
-                if slot.prefill_chunks_run == 1 and not res.is_compile_or_io_outlier:
+                if was_first_entry and not res.is_compile_or_io_outlier:
                     nc_dt = float(res.non_compute_elapsed_s)
                     if math.isfinite(nc_dt) and nc_dt >= 0.0:
                         clamped_nc = min(_WIDE_DECODE_MAX_RESTORE_MARGIN_S, nc_dt)
@@ -5256,7 +5348,7 @@ class V3ContinuousScheduler:
                                 0.7 * self._ewma_first_chunk_non_compute_s + 0.3 * clamped_nc
                             )
                 unseparated_ssd = (
-                    slot.prefill_chunks_run == 1
+                    was_first_entry
                     and isinstance(slot.metadata, Mapping)
                     and slot.metadata.get("session_cache_source") == "ssd"
                 )
@@ -5280,7 +5372,8 @@ class V3ContinuousScheduler:
                     )
                 # Publish immutable shared checkpoint as soon as leader reaches boundary!
                 if (
-                    slot.is_prefix_leader
+                    not is_restore_yield
+                    and slot.is_prefix_leader
                     and not slot.prefix_published
                     and slot.prefix_ticket is not None
                     and slot.prompt_tokens_done >= slot.shared_prefix_tokens
@@ -5988,6 +6081,7 @@ class V3ContinuousScheduler:
                 self._external_debt_started_s = None
             self._prefill_since_decode = False
             self._v3_decode_due_after_prefill = False
+            self._decode_yield_requested = False
             self._last_prefill_s = 0.0
             self._fast_track_time_since_decode_s = 0.0
             self._fast_track_debt_streak = 0

@@ -22077,7 +22077,11 @@ def _record_session_native_totals(state: Any, record: dict[str, Any]) -> None:
         )
         record.setdefault("session_native_round_pct_weighted", weighted)
         smode_rt = record.get("smode_runtime")
-        if isinstance(smode_rt, Mapping) and "kv_quant_active" in smode_rt:
+        if (
+            isinstance(smode_rt, Mapping)
+            and "kv_quant_active" in smode_rt
+            and not bool(record.get("stream_error") or record.get("request_cancelled"))
+        ):
             kv_q = str(smode_rt.get("kv_quant_active") or "off").strip().lower()
             setattr(state, "_last_qsa_kv_int8_active", kv_q == "qsa-int8")
     except Exception:
@@ -34126,6 +34130,7 @@ def _has_live_qsa_kv_int8_cache(
     smode_session: Any | None,
     stats: Mapping[str, Any] | None,
     v3_smode: Mapping[str, Any] | None,
+    allow_last_request_fallback: bool = True,
 ) -> bool:
     """True only when symmetric INT8 QSA KV (``SymInt8KVBank``) is actually live."""
     if isinstance(stats, Mapping):
@@ -34133,9 +34138,10 @@ def _has_live_qsa_kv_int8_cache(
             return True
         f4 = stats.get("fixed_m4_admission")
         if isinstance(f4, Mapping):
-            if f4.get("qsa_kv_int8_active") is True:
-                return True
-            if f4.get("engaged") is True and f4.get("promotion") == "convert_int8":
+            if "qsa_kv_int8_active" in f4:
+                if f4.get("qsa_kv_int8_active") is True:
+                    return True
+            elif f4.get("engaged") is True and f4.get("promotion") == "convert_int8":
                 return True
         cva = stats.get("compiled_verify_admission")
         bd_meta = cva.get("block_drafter") if isinstance(cva, Mapping) else None
@@ -34178,23 +34184,33 @@ def _has_live_qsa_kv_int8_cache(
                     return True
     if isinstance(v3_smode, Mapping) and v3_smode.get("qsa_kv_int8_active") is True:
         return True
+    if stats is not None or not allow_last_request_fallback:
+        return False
     if smode_session is not None and getattr(smode_session, "qsa_kv_int8_active", False) is True:
         return True
 
-    def _cache_has_kv_i8(cache_obj: Any) -> bool:
-        if isinstance(cache_obj, (list, tuple)):
-            for entry in cache_obj:
-                if getattr(entry, "kv_i8", None) is not None:
-                    return True
-        return False
+    def _cache_all_kv_i8(cache_obj: Any) -> bool:
+        if not isinstance(cache_obj, (list, tuple)) or not cache_obj:
+            return False
+        try:
+            from ..one_copy import qsa_entries
+
+            qsa_layers = qsa_entries(cache_obj)
+        except Exception:
+            qsa_layers = []
+        if qsa_layers:
+            return all(getattr(entry, "kv_i8", None) is not None for entry in qsa_layers)
+        kv_i8_entries = [entry for entry in cache_obj if hasattr(entry, "kv_i8")]
+        return bool(kv_i8_entries) and all(
+            getattr(entry, "kv_i8", None) is not None for entry in kv_i8_entries
+        )
 
     if runtime is not None:
         for attr in ("cache", "active_cache", "kv_cache"):
-            if _cache_has_kv_i8(getattr(runtime, attr, None)):
+            if _cache_all_kv_i8(getattr(runtime, attr, None)):
                 return True
-    if state is not None and stats is None:
-        if getattr(state, "_last_qsa_kv_int8_active", False) is True:
-            return True
+    if state is not None and getattr(state, "_last_qsa_kv_int8_active", False) is True:
+        return True
     return False
 
 
@@ -34205,6 +34221,7 @@ def _resolve_smode_kv_quant_active(
     runtime: Any | None,
     mode_wire: str,
     stats: Mapping[str, Any] | None,
+    allow_last_request_fallback: bool = True,
 ) -> str:
     """Report actual active KV quant mode without trusting dead env stamps.
 
@@ -34234,8 +34251,11 @@ def _resolve_smode_kv_quant_active(
         smode_session=smode_session,
         stats=stats,
         v3_smode=v3_smode if isinstance(v3_smode, Mapping) else None,
+        allow_last_request_fallback=allow_last_request_fallback,
     ):
         return "qsa-int8"
+    if stats is None and not allow_last_request_fallback:
+        return paged_kv
 
     kv_rt_enabled: bool | None = None
     if isinstance(v3_smode, Mapping) and "kv_quant_runtime_enabled" in v3_smode:
@@ -34707,6 +34727,7 @@ def _build_smode_runtime_payload(
         runtime=runtime,
         mode_wire=mode_wire,
         stats=stats,
+        allow_last_request_fallback=include_last_request_cache,
     )
 
     # Where the n-gram table lives: what the loaded model holds, else what the
@@ -35322,7 +35343,10 @@ def build_runtime_receipt(
                 receipt_kwargs[stage_key] = 0 if raw_stage_val is None else int(raw_stage_val)
     if "smode_runtime" in known_fields:
         receipt_kwargs["smode_runtime"] = _build_smode_runtime_payload(
-            state, resolved_mode=resolved_mode, stats=stats
+            state,
+            resolved_mode=resolved_mode,
+            stats=stats,
+            include_last_request_cache=(stats is None),
         )
     if "served_backends" in known_fields:
         receipt_kwargs["served_backends"] = tuple(_served_backends_list())
@@ -35341,7 +35365,10 @@ def _overlay_honest_receipt_payload(
     out = dict(payload)
     declines = dict(out.get("decline_counters") or stage_metrics["decline_counters"])
     smode_rt = _build_smode_runtime_payload(
-        state, resolved_mode=resolved_mode, stats=stats
+        state,
+        resolved_mode=resolved_mode,
+        stats=stats,
+        include_last_request_cache=(stats is None),
     )
     served = _served_backends_list()
     disp = _extract_dispatch_receipt_metrics(
@@ -40712,7 +40739,6 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.attention_context import attention_phase
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
 
-        del context
         prefill_fn_start_s = time.perf_counter()
         sid = int(slot.slot_id)
         vision = slot_state.extra.get("vision")
@@ -41278,6 +41304,32 @@ class _Qwen4BatchedExecutionDriver:
                 prefix_aux_snapshot={"matched_prefix_tokens": 0} if empty_leader else None,
                 finished=False,
             )
+
+        # After a partial warm restore, yield once to active decoding streams if
+        # restore + first suffix chunk would push the decoding cohort past its
+        # pause budget (never yields on solo, cold, exact-hit, or tiny restores).
+        if first_prefill and int(getattr(slot, "prefix_restored_tokens", 0) or 0) > 0:
+            restore_elapsed_s = max(0.0, time.perf_counter() - prefill_fn_start_s)
+            should_yield_fn = getattr(context, "should_yield_after_restore", None)
+            if not callable(should_yield_fn):
+                sched_obj = self._scheduler_obj()
+                sched_fn = getattr(sched_obj, "should_yield_after_partial_restore", None)
+                if callable(sched_fn):
+                    should_yield_fn = lambda r_s, n_tok, kv_l: bool(
+                        sched_fn(r_s, n_tok, kv_len=kv_l, slot=slot)
+                    )
+            if callable(should_yield_fn) and should_yield_fn(
+                restore_elapsed_s, len(chunk), start
+            ):
+                return V3PrefillStepResult(
+                    tokens_consumed=0,
+                    done_prefill=False,
+                    first_token_emitted=False,
+                    finished=False,
+                    compute_elapsed_s=0.0,
+                    non_compute_elapsed_s=restore_elapsed_s,
+                    yield_to_decode=True,
+                )
 
         x = mx.array([chunk], dtype=mx.int32)
         # The planner has already reserved this prompt. Size the single-row

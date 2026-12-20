@@ -2923,3 +2923,350 @@ def test_v321_smode_runtime_kv_quant_active_qsa_int8_honest_reporting(
         )
         == "off"
     )
+
+
+def test_v321_r2_p1_smode_int8_kv_telemetry_no_507_leak_or_partial_overstate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close R2 P1 #1: zero-work 507 never inherits prior qsa-int8; dense/mixed caches stay off."""
+    import time
+    from unittest.mock import patch
+
+    from mlx_lm.models.cache import ArraysCache
+
+    from mtplx import generation as gen
+    from mtplx import nax_detect
+    from mtplx.kernels import qsa_kv_int8_cache as ik
+    from mtplx.runtime import MTPContract
+    from mtplx.sampling import SamplerConfig
+
+    monkeypatch.delenv("MTPLX_PAGED_KV_QUANT", raising=False)
+    monkeypatch.delenv("MTPLX_VLLM_METAL_PAGED_KV_QUANT", raising=False)
+
+    # (a) Successful INT8 request followed by zero-work HTTP 507 refusal -> "off".
+    st = SimpleNamespace(
+        compute_mode=ComputeMode.SMODE_STANDARD,
+        args=SimpleNamespace(generation_mode="mtp", paged_kv_quantization="off"),
+    )
+
+    def _record_507(label: str) -> dict[str, object]:
+        err = srv.HTTPException(
+            status_code=507, detail={"error": "v3_scheduler_admission_refused"}
+        )
+        with (
+            patch.object(srv, "_record_request_metrics", return_value=False) as sink,
+            patch.object(srv, "_mlx_allocator_public_stats", return_value={}),
+        ):
+            srv._record_stream_error_metric(
+                st,
+                response_id=label,
+                session_id="other-session",
+                prompt_tokens=1024,
+                streamed_completion_tokens=0,
+                stream_started_s=time.perf_counter(),
+                error=err,
+                request_observability={},
+            )
+        return sink.call_args.args[1]
+
+    cold_507 = _record_507("cold-507")
+    assert cold_507["error_status"] == 507
+    assert cold_507["verify_total_rounds"] == 0
+    assert cold_507["completion_tokens"] == 0
+    assert cold_507["smode_runtime"]["kv_quant_active"] == "off"
+
+    # Replay archived Flash-Next S-Mode receipts (hermetic mirror + live archive if present).
+    archived_path = Path(
+        "/Users/youssof/Projects/MTPLX-release/mtplx/outputs/v32-plan-20261219/"
+        "gpu_cell3_v321/phase1_flashnext_smode_20261220T032409Z.req.jsonl"
+    )
+    if archived_path.is_file():
+        archived_rows = [
+            json.loads(line)
+            for line in archived_path.read_text().splitlines()
+            if line.strip()
+        ]
+        assert len(archived_rows) == 11
+    else:
+        archived_rows = [
+            {
+                "fixed_m4_admission": {
+                    "engaged": True,
+                    "promotion": "convert_int8",
+                    "reason": "admitted",
+                },
+                "compiled_verify": {
+                    "fixed_m4": {
+                        "kv_layout": {
+                            "mode": "sym_int8",
+                            "kv_layout": "qsa_sym_int8",
+                            "leaves_per_layer": 7,
+                        }
+                    },
+                    "native_engine": {"cut_dispatches": {"kv_int8_nax_attend": 24}},
+                },
+            }
+        ]
+    archived_payloads = [
+        srv._build_smode_runtime_payload(
+            st,
+            resolved_mode=st.compute_mode,
+            stats=row,
+            include_last_request_cache=False,
+        )
+        for row in archived_rows
+    ]
+    assert {p["kv_quant_active"] for p in archived_payloads} == {"qsa-int8"}
+
+    # Record the active INT8 receipt on server state; /health sees qsa-int8,
+    # while a subsequent zero-work 507 refusal MUST stay "off" (and never clobber /health).
+    srv._record_session_native_totals(st, {"smode_runtime": archived_payloads[-1]})
+    health_view = srv._build_smode_runtime_payload(
+        st,
+        resolved_mode=st.compute_mode,
+        stats=None,
+        include_last_request_cache=True,
+    )
+    assert health_view["kv_quant_active"] == "qsa-int8"
+
+    after_active_507 = _record_507("after-active-507")
+    assert after_active_507["error_status"] == 507
+    assert after_active_507["verify_total_rounds"] == 0
+    assert after_active_507["completion_tokens"] == 0
+    assert after_active_507["smode_runtime"]["kv_quant_active"] == "off"
+
+    # A stream_error row must not wipe the server's /health last-active status.
+    srv._record_session_native_totals(st, after_active_507)
+    health_after_507 = srv._build_smode_runtime_payload(
+        st,
+        resolved_mode=st.compute_mode,
+        stats=None,
+        include_last_request_cache=True,
+    )
+    assert health_after_507["kv_quant_active"] == "qsa-int8"
+
+    # Even if runtime holds a live INT8 cache or session, allow_last_request_fallback=False
+    # with stats=None refuses to inherit server-global state.
+    st_with_rt = SimpleNamespace(
+        compute_mode=ComputeMode.SMODE_STANDARD,
+        args=SimpleNamespace(generation_mode="mtp", paged_kv_quantization="off"),
+        _last_qsa_kv_int8_active=True,
+        runtime=SimpleNamespace(
+            cache=[_make_qsa_int8_cache(64, capacity=256)],
+            smode_session=SimpleNamespace(qsa_kv_int8_active=True),
+        ),
+    )
+    assert (
+        srv._resolve_smode_kv_quant_active(
+            st_with_rt,
+            args=st_with_rt.args,
+            runtime=st_with_rt.runtime,
+            mode_wire="smode_std",
+            stats=None,
+            allow_last_request_fallback=False,
+        )
+        == "off"
+    )
+    # Mixed runtime cache [INT8, dense] must NOT report qsa-int8 even on /health.
+    st_mixed_rt = SimpleNamespace(
+        compute_mode=ComputeMode.SMODE_STANDARD,
+        args=SimpleNamespace(generation_mode="mtp", paged_kv_quantization="off"),
+        runtime=SimpleNamespace(
+            cache=[
+                _make_qsa_int8_cache(64, capacity=256),
+                _make_qsa_dense_cache(64, capacity=256),
+            ]
+        ),
+    )
+    assert (
+        srv._resolve_smode_kv_quant_active(
+            st_mixed_rt,
+            args=st_mixed_rt.args,
+            runtime=st_mixed_rt.runtime,
+            mode_wire="smode_std",
+            stats=None,
+            allow_last_request_fallback=True,
+        )
+        == "off"
+    )
+
+    st.compute_mode = ComputeMode.LOSSLESS
+    lossless_507 = _record_507("lossless-507")
+    assert lossless_507["smode_runtime"]["kv_quant_active"] == "off"
+
+    # (b)/(c)/(d) Exercise generate_mtpk + server receipt on dense 1-token, mixed 3-layer,
+    # blocked 3-layer, compiled-verify-off, and full 3-layer conversions.
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        ta = qwen4_exp.TextArgs.from_dict(
+            {**FLASH_NEXT_CONFIG, "model_type": "qwen4_exp_text"}
+        )
+        model_dir = tmp_path / "Qwen3.8-Flash-Next-MTPLX-Bare-Speed"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "config.json").write_text(
+            json.dumps(
+                {"text_config": {**FLASH_NEXT_CONFIG, "model_type": "qwen4_exp_text"}}
+            )
+        )
+
+        def _build_cold_trunk(n_rows: int) -> list[object]:
+            gdn = ArraysCache(size=2)
+            gdn[0] = mx.zeros((1, 4, 8), dtype=mx.float32)
+            gdn[1] = mx.zeros((1, 4, 8), dtype=mx.float32)
+            mx.eval(gdn[0], gdn[1])
+            return [_make_qsa_dense_cache(n_rows, capacity=1024, kv_dtype=mx.bfloat16), gdn]
+
+        class _SyntheticRuntime:
+            qwen4_fixed_m4_compiled_verify = True
+            dense_verify_default = False
+            model_path = model_dir
+            mtp_enabled = True
+            compute_mode = ComputeMode.SMODE_STANDARD
+            metal_memory_limit_bytes = 90 * GIB
+            tokenizer = SimpleNamespace(decode=lambda toks: "", eos_token_ids=set())
+            a3b_compiled_target_prefix_factory = None
+            a3b_whole_moe_installed = False
+            qwen4_relaxed_draft_ties = False
+            contract = MTPContract()
+
+            def forward_ar_capture(self, *_a, **_kw):
+                raise AssertionError("max_tokens=1 probe must not invoke verify forward")
+
+            def __init__(self) -> None:
+                self.model = SimpleNamespace(
+                    language_model=SimpleNamespace(
+                        args=ta,
+                        model=SimpleNamespace(layers=[]),
+                        make_cache=lambda: [QSACache(4), ArraysCache(size=2)],
+                        make_mtp_cache=lambda: [QSACache(4)],
+                    ),
+                    make_cache=lambda: [QSACache(4), ArraysCache(size=2)],
+                    make_mtp_cache=lambda: [QSACache(4)],
+                )
+
+        def _run_case(case: str) -> tuple[list[int], dict[str, object], str]:
+            with monkeypatch.context() as m:
+                m.setattr(nax_detect, "nax_available", lambda: True)
+                m.setenv("MTPLX_QSA_KV_INT8", "1")
+                m.setenv("MTPLX_COMPILED_VERIFY", "off" if case == "off" else "on")
+                m.setenv("MTPLX_ONE_COPY", "0" if case == "copied" else "1")
+                rt = _SyntheticRuntime()
+                n_prompt = 640
+                ids = list(range(500, 500 + n_prompt))
+                pre = _build_cold_trunk(n_prompt)
+                if case in ("mixed", "blocked", "full"):
+                    pre.extend([_build_cold_trunk(n_prompt)[0] for _ in range(2)])
+                draft = [_make_qsa_dense_cache(n_prompt - 1, capacity=1024, kv_dtype=mx.bfloat16)]
+                logits = mx.zeros((1, 16), dtype=mx.float32).at[0, 3].add(5.0)
+                hidden = mx.ones((1, 1, 8), dtype=mx.float32)
+                mx.eval(logits, hidden)
+
+                def _fake_prefill(*_a, **_kw):
+                    return gen.PromptState(
+                        token_prefix=tuple(ids),
+                        trunk_cache=pre,
+                        logits=logits,
+                        hidden=hidden,
+                        committed_mtp_cache=draft,
+                        mtp_history_policy="committed",
+                        mtp_history_window_tokens=n_prompt - 1,
+                        mtp_history_position_base=0,
+                        prompt_eval_time_s=0.01,
+                        prompt_mtp_history_time_s=0.0,
+                        cache_restore_time_s=0.0,
+                        cached_tokens=0,
+                        suffix_tokens=n_prompt,
+                        cache_hit=False,
+                        cache_source="cold",
+                        cache_miss_reason="cold",
+                        restore_mode="cold",
+                        gdn_boundaries=[],
+                        lease_point=None,
+                    )
+
+                m.setattr(gen, "restore_or_prefill_prompt_state", _fake_prefill)
+                m.setattr(gen, "_mlx_live_memory_bytes", lambda: 85 * GIB)
+                if case in ("mixed", "blocked", "full"):
+                    m.setattr(ik, "quantize_kv_sym_int8", _quant_kv_sym_int8_cpu)
+                    m.setattr(kva, "quantize_kv_sym_int8", _quant_kv_sym_int8_cpu)
+
+                    def _resize_layers(_rt, cache_arg, plan_arg, receipt_arg, **_kw):
+                        budget = iter(
+                            [True, False, False]
+                            if case == "mixed"
+                            else [case == "full"] * 3
+                        )
+                        left = one_copy.convert_qsa_buffers_to_int8(
+                            cache_arg, plan_arg.resize_rows, admit=lambda _n: next(budget)
+                        )
+                        if left:
+                            receipt_arg.update(
+                                engaged=False,
+                                reason="memory_gate",
+                                resize_layers_left=left,
+                            )
+                        return left == 0
+
+                    m.setattr(gen, "_qwen4_fixed_m4_resize_held", _resize_layers)
+
+                out = gen.generate_mtpk(
+                    rt,
+                    ids,
+                    max_tokens=1,
+                    sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+                    speculative_depth=3,
+                    verify_strategy="batched",
+                    compute_mode=ComputeMode.SMODE_STANDARD,
+                )
+                stats_dict = vars(out.stats)
+                row = srv._build_smode_runtime_payload(
+                    SimpleNamespace(
+                        args=SimpleNamespace(paged_kv_quantization="off"), runtime=rt
+                    ),
+                    resolved_mode=ComputeMode.SMODE_STANDARD,
+                    stats=stats_dict,
+                    include_last_request_cache=False,
+                )
+                leaves = [len(e.state) for e in one_copy.qsa_entries(pre)]
+                return leaves, dict(stats_dict["fixed_m4_admission"]), row["kv_quant_active"]
+
+        leaves_off, f4_off, kv_off = _run_case("off")
+        assert leaves_off == [4]
+        assert f4_off["qsa_kv_int8_active"] is False
+        assert kv_off == "off"
+
+        leaves_copied, f4_copied, kv_copied = _run_case("copied")
+        assert leaves_copied == [4]
+        assert f4_copied["promotion"] == "copied"
+        assert f4_copied["qsa_kv_int8_active"] is False
+        assert kv_copied == "off"
+
+        leaves_cpu, f4_cpu, kv_cpu = _run_case("unmodified_cpu")
+        assert leaves_cpu == [4]
+        assert f4_cpu["promotion"] == "convert_int8"
+        assert f4_cpu["qsa_kv_int8_active"] is False
+        assert kv_cpu == "off"
+
+        leaves_blocked, f4_blocked, kv_blocked = _run_case("blocked")
+        assert leaves_blocked == [4, 4, 4]
+        assert f4_blocked["qsa_kv_int8_active"] is False
+        assert "qsa_kv_int8_partial" not in f4_blocked
+        assert kv_blocked == "off"
+
+        leaves_mixed, f4_mixed, kv_mixed = _run_case("mixed")
+        assert leaves_mixed == [6, 4, 4]
+        assert f4_mixed["qsa_kv_int8_active"] is False
+        assert f4_mixed["qsa_kv_int8_partial"] is True
+        assert f4_mixed["qsa_kv_int8_layers"] == 1
+        assert f4_mixed["qsa_layers_total"] == 3
+        assert kv_mixed == "off"
+
+        leaves_full, f4_full, kv_full = _run_case("full")
+        assert leaves_full == [6, 6, 6]
+        assert f4_full["qsa_kv_int8_active"] is True
+        assert "qsa_kv_int8_partial" not in f4_full
+        assert kv_full == "qsa-int8"
+    finally:
+        mx.set_default_device(prev_dev)

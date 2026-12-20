@@ -3050,17 +3050,19 @@ def test_wide_16_and_24_client_warm_restore_keeps_decode_gaps_under_235ms() -> N
     )
 
     class _WideWarmHooks:
-        def __init__(self, clock: _FakeClock, n_clients: int) -> None:
+        def __init__(self, clock: _FakeClock, n_clients: int, *, verify_width: int = 4) -> None:
             self.clock = clock
+            self.verify_width = int(verify_width)
             self.cached_by_req = {f"w_{i}": 13_674 for i in range(n_clients)}
             self.restore_s_by_req = {f"w_{i}": 0.050 for i in range(n_clients)}
+            self.awaiting_first_suffix = {f"w_{i}" for i in range(n_clients)}
             self.first_chunks: list[int] = []
+            self.restore_yields: int = 0
             self.decode_times: dict[str, list[float]] = {}
 
         def prefill_chunk(
             self, slot: V3Slot, *, token_budget: int, context: RoundContext
         ) -> V3PrefillStepResult:
-            del context
             rid = slot.request_id
             non_compute = 0.0
             is_first_warm = rid in self.cached_by_req and slot.prompt_tokens_done == 0
@@ -3071,9 +3073,29 @@ def test_wide_16_and_24_client_warm_restore_keeps_decode_gaps_under_235ms() -> N
                 non_compute = self.restore_s_by_req.pop(rid, 0.0)
             rem = slot.remaining_prefill_tokens
             take = min(rem, max(1, int(token_budget))) if rem > 0 else 0
+            if (
+                is_first_warm
+                and take > 0
+                and callable(context.should_yield_after_restore)
+                and context.should_yield_after_restore(
+                    non_compute, take, slot.prompt_tokens_done
+                )
+            ):
+                self.clock.advance(non_compute)
+                self.restore_yields += 1
+                return V3PrefillStepResult(
+                    tokens_consumed=0,
+                    done_prefill=False,
+                    first_token_emitted=False,
+                    finished=False,
+                    compute_elapsed_s=0.0,
+                    non_compute_elapsed_s=non_compute,
+                    yield_to_decode=True,
+                )
             compute_dt = _moe35b_prefill_s(take, slot.prompt_tokens_done) if take > 0 else 0.004
             self.clock.advance(compute_dt + non_compute)
-            if is_first_warm:
+            if rid in self.awaiting_first_suffix and take > 0:
+                self.awaiting_first_suffix.remove(rid)
                 self.first_chunks.append(take)
             done = (slot.prompt_tokens_done + take) >= slot.prompt_len
             if done:
@@ -3093,9 +3115,10 @@ def test_wide_16_and_24_client_warm_restore_keeps_decode_gaps_under_235ms() -> N
             del contexts
             self.clock.advance(_moe35b_decode_s(microbatch.batch_size))
             out: list[V3DecodeStepResult] = []
+            step_toks = 1 if self.verify_width <= 1 else 2
             for s in microbatch.slots:
                 self.decode_times.setdefault(s.request_id, []).append(self.clock.t)
-                gen = min(2, max(1, s.max_tokens - s.tokens_generated))
+                gen = min(step_toks, max(1, s.max_tokens - s.tokens_generated))
                 fin = (s.tokens_generated + gen) >= s.max_tokens
                 out.append(
                     V3DecodeStepResult(
@@ -3110,21 +3133,30 @@ def test_wide_16_and_24_client_warm_restore_keeps_decode_gaps_under_235ms() -> N
         def postcommit(self, slot: V3Slot, *, context: RoundContext) -> None:
             del slot, context
 
-    # Test both 16-active-lane parity (strict <235ms / 0 >=250ms, matching 16-lane
-    # queued overflow for 24 clients) and v3.2.1's live 24-active-lane widening
-    # (where 24 verify_width=4 slots split into 16+8 microbatches totaling 158.5ms
-    # + 126.6ms 128-tok warm chunk = 285.1ms mathematical floor).
+    # Strict < 250 ms (0 pauses >= 250 ms) across ALL regimes:
+    # 16-client live, 24-client 16-lane parity, 24-client full-width (width-4,
+    # 16+7 split microbatches), and 24-client autoregressive (width-1, matching
+    # live B>=6 AR collapse) via budgeted post-restore yield.
     from dataclasses import replace as _dc_replace
 
     cfg_moe_16 = _dc_replace(cfg_moe, max_lanes=16)
     cases = (
-        (16, cfg_moe, 10.0, 235.0, True, 3),
-        (24, cfg_moe_16, 35.0, 235.0, True, 3),
-        (24, cfg_moe, 20.0, 290.0, False, 5),
+        (16, cfg_moe, 4, 10.0, 235.0, 3, False),
+        (24, cfg_moe_16, 4, 35.0, 235.0, 3, None),
+        (24, cfg_moe, 4, 20.0, 240.0, 5, True),
+        (24, cfg_moe, 1, 18.0, 235.0, 5, True),
     )
-    for n_clients, case_cfg, max_last_ttft_s, max_gap_ms, strict_250, max_chunks in cases:
+    for (
+        n_clients,
+        case_cfg,
+        verify_width,
+        max_last_ttft_s,
+        max_gap_ms,
+        max_chunks,
+        expect_yields,
+    ) in cases:
         clock = _FakeClock()
-        hooks = _WideWarmHooks(clock, n_clients)
+        hooks = _WideWarmHooks(clock, n_clients, verify_width=verify_width)
         sched = V3ContinuousScheduler(config=case_cfg, hooks=hooks, clock=clock)
         sched.submit(V3RequestSpec(request_id="seed", prompt_ids=tuple(range(13_674)), max_tokens=2))
         sched.run_until_idle()
@@ -3135,7 +3167,7 @@ def test_wide_16_and_24_client_warm_restore_keeps_decode_gaps_under_235ms() -> N
                     request_id=f"w_{i}",
                     prompt_ids=[100 + i] * 14_227,
                     max_tokens=384,
-                    verify_width=4,
+                    verify_width=verify_width,
                 )
             )
             for i in range(n_clients)
@@ -3149,11 +3181,19 @@ def test_wide_16_and_24_client_warm_restore_keeps_decode_gaps_under_235ms() -> N
         ]
         assert gaps_ms
         assert max(gaps_ms) < max_gap_ms, (
-            f"{n_clients}-client (max_lanes={case_cfg.max_lanes}) warm max gap exceeded "
-            f"{max_gap_ms}ms: {max(gaps_ms):.3f}ms"
+            f"{n_clients}-client (max_lanes={case_cfg.max_lanes}, w={verify_width}) warm max gap "
+            f"exceeded {max_gap_ms}ms: {max(gaps_ms):.3f}ms"
         )
-        if strict_250:
-            assert sum(g >= 250.0 for g in gaps_ms) == 0
+        assert sum(g >= 250.0 for g in gaps_ms) == 0, (
+            f"{n_clients}-client (max_lanes={case_cfg.max_lanes}, w={verify_width}) had "
+            f"{sum(g >= 250.0 for g in gaps_ms)} decode gaps >= 250ms (max={max(gaps_ms):.3f}ms)"
+        )
+        if expect_yields is False:
+            assert hooks.restore_yields == 0, (
+                f"unexpected restore yield at {n_clients} clients: {hooks.restore_yields}"
+            )
+        elif expect_yields is True:
+            assert hooks.restore_yields > 0
         assert all(sz >= 128 for sz in hooks.first_chunks), (
             f"wide warm first chunk collapsed below 128-tok knee: {hooks.first_chunks}"
         )
@@ -3162,3 +3202,199 @@ def test_wide_16_and_24_client_warm_restore_keeps_decode_gaps_under_235ms() -> N
         assert max(s.prefill_chunks_run for s in slots) <= max_chunks
         last_ttft_s = max(s.first_token_s - t0 for s in slots if s.first_token_s is not None)
         assert last_ttft_s < max_last_ttft_s, f"{n_clients}-client last TTFT regressed: {last_ttft_s:.2f}s"
+
+
+def test_qwen4_driver_partial_warm_restore_yields_under_budget_and_skips_solo_tiny_cold() -> None:
+    """Real Qwen4 driver yields cleanly after slow partial restore under wide decode, never on solo/tiny/cold."""
+    from threading import Lock
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import mlx.core as mx
+    from mlx_lm.models.cache import ArraysCache, KVCache
+
+    from mtplx.batching.v3_scheduler import Qwen4SlotExecutionState, RequestPhase, V3Slot
+    from mtplx.memory_plan import GIB, ModelMemoryProfile
+    from mtplx.server import openai as srv
+    from mtplx.session_bank import SessionBank
+
+    dev_m5 = device_work_profile_for_chip("Apple M5 Max", gpu_cores=40)
+    moe_profile = ModelMemoryProfile(
+        model_weights_bytes=int(36.7 * GIB),
+        block_drafter_bytes=488_131_072,
+        has_mtp=True,
+        config={
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+            },
+        },
+    )
+    cfg = V3SchedulerConfig.from_memory_plan(
+        ram_gb=128,
+        model_profile=moe_profile,
+        context_len=32_768,
+        device_profile=dev_m5,
+        enable_cow_prefix=False,
+    )
+    clock = _FakeClock()
+
+    class _NoopHooks:
+        def prefill_chunk(self, slot: V3Slot, *, token_budget: int, context: RoundContext) -> V3PrefillStepResult:
+            del slot, token_budget, context
+            return V3PrefillStepResult(tokens_consumed=1, done_prefill=True, first_token_emitted=True)
+
+        def decode_microbatch(self, microbatch: Any, *, contexts: tuple[RoundContext, ...]) -> list[V3DecodeStepResult]:
+            del contexts
+            return [V3DecodeStepResult(slot_id=s.slot_id, generated_tokens=1, finished=True) for s in microbatch.slots]
+
+        def postcommit(self, slot: V3Slot, *, context: RoundContext) -> None:
+            del slot, context
+
+    sched = V3ContinuousScheduler(config=cfg, hooks=_NoopHooks(), clock=clock)
+
+    # 1. Solo (0 active decoders): NEVER yield even on 50 ms restore.
+    assert sched.should_yield_after_partial_restore(0.050, 128, kv_len=13_674) is False
+
+    # 2. Seed an active wide decode cohort (last_decode_time_s = 142.5 ms).
+    dec_slot = sched.submit(
+        V3RequestSpec(request_id="dec-0", prompt_ids=(1, 2, 3), max_tokens=64)
+    )
+    sched._waiting.clear()
+    dec_slot.phase = RequestPhase.DECODE_READY
+    sched._decode_ready.append(dec_slot)
+    sched._last_decode_time_s = 0.1425
+    sched._ewma_prefill_fixed_s = 0.0524
+    sched._ewma_prefill_s_per_tok = 0.0001887
+    sched._ewma_affine_samples = 2
+
+    # Tiny restore (<= 10 ms) or 0 suffix tokens: NEVER yield.
+    assert sched.should_yield_after_partial_restore(0.005, 128, kv_len=13_674) is False
+    assert sched.should_yield_after_partial_restore(0.050, 0, kv_len=13_674) is False
+    # 50 ms restore + 76.55 ms suffix + 142.5 ms decode = 269.05 ms > 230 ms -> YIELD!
+    pf_slot = sched.submit(
+        V3RequestSpec(request_id="pf-warm", prompt_ids=tuple(range(600)), max_tokens=16)
+    )
+    pf_slot.phase = RequestPhase.PREFILLING
+    assert sched.should_yield_after_partial_restore(0.050, 128, kv_len=13_674, slot=pf_slot) is True
+    # Already yielded once -> never yields twice for the same slot.
+    pf_slot.warm_restore_yielded = True
+    assert sched.should_yield_after_partial_restore(0.050, 128, kv_len=13_674, slot=pf_slot) is False
+
+    # Narrow decode cohort (60 ms): 60 + 50 + 76.55 = 186.55 ms <= 230 ms -> NEVER yield.
+    sched._last_decode_time_s = 0.060
+    pf_slot.warm_restore_yielded = False
+    assert sched.should_yield_after_partial_restore(0.050, 128, kv_len=13_674, slot=pf_slot) is False
+
+    # 3. Real _Qwen4BatchedExecutionDriver.prefill_fn yields after partial restore on turn 1
+    #    (zero forward calls) and executes suffix cleanly on turn 2 without re-restoring.
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        class _MiniModel:
+            vocab = 16
+
+            def __init__(self) -> None:
+                self.calls: list[int] = []
+                self.model = SimpleNamespace(
+                    embed_tokens=lambda ids: mx.zeros((*ids.shape, 8), dtype=mx.float32),
+                    _last_widened=None,
+                )
+
+            def make_cache(self):
+                return [KVCache(), ArraysCache(size=2)]
+
+            def __call__(self, x, cache=None, input_embeddings=None):
+                del cache, input_embeddings
+                self.calls.append(int(x.shape[1]))
+                return mx.zeros((1, int(x.shape[1]), self.vocab), dtype=mx.float32)
+
+        model = _MiniModel()
+        state = SimpleNamespace(
+            runtime=SimpleNamespace(
+                model=model,
+                model_path="qwen4",
+                mtp_enabled=False,
+                qwen4_fixed_m4_compiled_verify=False,
+            ),
+            args=SimpleNamespace(preserve_thinking="on", strip_assistant_reasoning_history=False),
+            lock=Lock(),
+            template_hash="tmpl-v1",
+            draft_head_identity="head-v1",
+            sessions=None,
+        )
+        driver = srv._Qwen4BatchedExecutionDriver(state, model, model)
+        bank = SessionBank()
+        restore_calls = 0
+
+        def _fake_best_prefix(**_kw):
+            nonlocal restore_calls
+            restore_calls += 1
+            restored_cache = model.make_cache()
+            restored_cache[0].offset = 400
+            return SimpleNamespace(
+                cache=restored_cache,
+                logits=None,
+                hidden=None,
+                mtp_history_cache=None,
+                entry=SimpleNamespace(gdn_boundaries=(), has_recurrent=False),
+                cache_source="ssd",
+                restore_mode="clone",
+            ), 400
+
+        yield_checks: list[tuple[float, int, int]] = []
+        t_vals = iter([100.0, 100.060, 100.200, 100.210, 100.220, 100.230])
+
+        def _should_yield(restore_s: float, n_tok: int, kv_l: int) -> bool:
+            yield_checks.append((restore_s, n_tok, kv_l))
+            return restore_s > 0.010
+
+        slot_drv = sched.submit(
+            V3RequestSpec(request_id="drv-warm", prompt_ids=tuple(range(528)), max_tokens=8)
+        )
+        slot_drv.slot_id = 9
+        slot_drv.phase = RequestPhase.PREFILLING
+        slot_state = Qwen4SlotExecutionState(slot_id=9, request_id="drv-warm", prompt_len=528)
+        ctx = RoundContext(
+            slot_id=9,
+            generation=0,
+            request_id="drv-warm",
+            phase="prefill",
+            prefill_len=528,
+            prefill_done=0,
+            request_width=128,
+            should_yield_after_restore=_should_yield,
+        )
+        with (
+            patch.object(driver, "_resolve_session_bank", return_value=bank),
+            patch.object(driver, "_restore_v3_best_prefix", side_effect=_fake_best_prefix),
+            patch.object(srv.time, "perf_counter", side_effect=lambda: next(t_vals, 100.250)),
+        ):
+            res1 = driver.prefill_fn(slot_state, slot_drv, 128, ctx)
+            assert res1.yield_to_decode is True
+            assert res1.tokens_consumed == 0
+            assert res1.done_prefill is False
+            assert res1.non_compute_elapsed_s >= 0.050
+            assert slot_drv.prefix_restored_tokens == 400
+            assert slot_drv.prompt_tokens_done == 400
+            assert restore_calls == 1
+            assert model.calls == []
+            assert len(yield_checks) == 1 and yield_checks[0][1:] == (128, 400)
+
+            # Turn 2: runs the 128-token suffix directly without re-restoring or yielding again.
+            res2 = driver.prefill_fn(slot_state, slot_drv, 128, ctx)
+            assert res2.yield_to_decode is False
+            assert res2.tokens_consumed == 128
+            assert res2.done_prefill is True
+            assert restore_calls == 1
+            assert model.calls == [128]
+            assert len(yield_checks) == 1
+    finally:
+        mx.set_default_device(prev_dev)
