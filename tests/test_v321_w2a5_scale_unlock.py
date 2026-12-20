@@ -521,6 +521,7 @@ def test_w2a5_64_client_turn1_turn2_packs_k_ge_4_while_preserving_b1_b4_and_24la
         sched = V3ContinuousScheduler(config=cfg, hooks=h, clock=clock)
 
         packed_sizes: list[int] = []
+        live_packed_sizes_ge4_cands: list[int] = []
         serial_calls = 0
 
         class _Synthetic35B:
@@ -610,6 +611,9 @@ def test_w2a5_64_client_turn1_turn2_packs_k_ge_4_while_preserving_b1_b4_and_24la
 
         def _packed_batch(b: Any):
             r = bridge.prefill_packed_batch(b)
+            computing = sum(1 for res in r.values() if int(res.tokens_consumed) > 0)
+            if b.has_live_decoders and len(b.slots) >= 4 and computing >= 2:
+                live_packed_sizes_ge4_cands.append(computing)
             for sl in b.slots:
                 if sl.slot_id in r:
                     _note(sl, r[sl.slot_id])
@@ -654,6 +658,7 @@ def test_w2a5_64_client_turn1_turn2_packs_k_ge_4_while_preserving_b1_b4_and_24la
         stats_dict = sched.stats.to_dict()
         return {
             "packed_sizes": packed_sizes,
+            "live_packed_sizes_ge4_cands": live_packed_sizes_ge4_cands,
             "serial_calls": serial_calls,
             "packed_batches": sched.stats.packed_prefill_batches,
             "packed_slots_total": sched.stats.packed_prefill_slots_total,
@@ -666,42 +671,49 @@ def test_w2a5_64_client_turn1_turn2_packs_k_ge_4_while_preserving_b1_b4_and_24la
         }
 
     # 1) 64-client Turn-2 wave (13,674 warm + 550 suffix, 5 ms COW restore) with live decoders:
-    #    MUST pack K >= 4 slots per PackedPrefillBatch with near-zero serial B=1 fallback!
+    #    MUST pack K >= 4 live computing slots per PackedPrefillBatch with near-zero serial fallback!
     t2_64 = _run_wave(64, restore_toks=13674, suffix=550, restore_s=0.005, max_tokens=24)
     assert t2_64["packed_batches"] >= 10
     assert t2_64["packed_slots_total"] == t2_64["stats_dict_slots_total"] >= 60
     assert t2_64["drv_packed_batches"] == t2_64["packed_batches"]
     assert t2_64["drv_packed_slots_total"] == t2_64["packed_slots_total"]
-    assert max(t2_64["packed_sizes"]) >= 4, f"Expected K >= 4 packed slots, got {t2_64['packed_sizes']}"
-    assert sum(1 for k in t2_64["packed_sizes"] if k >= 4) >= 8
+    assert sum(1 for k in t2_64["live_packed_sizes_ge4_cands"] if k >= 4) >= 10
     assert t2_64["serial_calls"] <= 4, f"Turn-2 collapsed to serial B=1: {t2_64['serial_calls']} calls"
 
     # 2) 64-client Turn-2 wave with slow 50 ms RAM-clone restore (triggers restore-yield batching):
+    #    Explicitly measure LIVE (has_live_decoders=True) packed spans (never masked by Turn-1 pre-decode!).
     t2_64_slow = _run_wave(64, restore_toks=13674, suffix=550, restore_s=0.050, max_tokens=64)
     assert t2_64_slow["packed_batches"] >= 20
     assert t2_64_slow["packed_slots_total"] >= 80
-    assert max(t2_64_slow["packed_sizes"]) >= 4
+    assert sum(1 for k in t2_64_slow["live_packed_sizes_ge4_cands"] if k >= 4) >= 15, (
+        f"Slow Turn-2 underpacked live calls: {t2_64_slow['live_packed_sizes_ge4_cands']}"
+    )
     assert t2_64_slow["serial_calls"] <= 6, f"Slow Turn-2 serial fallback: {t2_64_slow['serial_calls']}"
 
     # 3) 64-client Turn-1 cold wave (no prior restore, 1,024-token prompts):
     t1_64 = _run_wave(64, restore_toks=0, suffix=1024, restore_s=0.0, max_tokens=16)
     assert t1_64["packed_batches"] >= 10
-    assert max(t1_64["packed_sizes"]) >= 4
+    assert sum(1 for k in t1_64["live_packed_sizes_ge4_cands"] if k >= 4) >= 10
     assert t1_64["serial_calls"] <= 4
 
     # 4) Solo B=1 untouched (0 packed batches):
     solo = _run_wave(1, restore_toks=13674, suffix=550, restore_s=0.005, max_tokens=32)
     assert solo["packed_batches"] == 0
 
-    # 5) Low-concurrency B=4 preserves p95 <= 80 ms and 0 freezes >= 250 ms:
+    # 5) Low-concurrency B=4 preserves p95 <= 80 ms (64 out) and 0 freezes >= 250 ms (64 & 16 out):
     b4 = _run_wave(4, restore_toks=13674, suffix=550, restore_s=0.050, max_tokens=64)
     assert b4["p95_gap_ms"] <= 80.0, f"B=4 p95 regressed: {b4['p95_gap_ms']:.2f} ms"
     assert b4["freezes_250ms"] == 0, f"B=4 freeze >= 250 ms: max={b4['max_gap_ms']:.2f} ms"
+    b4_short = _run_wave(4, restore_toks=13674, suffix=550, restore_s=0.050, max_tokens=16)
+    assert b4_short["freezes_250ms"] == 0, f"B=4 short freeze >= 250 ms: max={b4_short['max_gap_ms']:.2f} ms"
 
-    # 6) 24-client warm-restore preserves 0 freezes >= 250 ms AND genuine packed prefill:
+    # 6) 24-client warm-restore preserves 0 freezes >= 250 ms AND genuine packed prefill (50 ms & 5 ms):
     b24 = _run_wave(24, restore_toks=13674, suffix=550, restore_s=0.050, max_tokens=64)
-    assert b24["freezes_250ms"] == 0, f"B=24 max gap={b24['max_gap_ms']:.2f} ms"
+    assert b24["freezes_250ms"] == 0, f"B=24 50ms max gap={b24['max_gap_ms']:.2f} ms"
+    assert b24["p95_gap_ms"] <= 225.0, f"B=24 50ms p95={b24['p95_gap_ms']:.2f} ms"
     assert b24["packed_batches"] >= 4 and max(b24["packed_sizes"]) >= 2
+    b24_fast = _run_wave(24, restore_toks=13674, suffix=550, restore_s=0.005, max_tokens=64)
+    assert b24_fast["freezes_250ms"] == 0, f"B=24 5ms max gap={b24_fast['max_gap_ms']:.2f} ms"
 
 
 def test_w2a5_ple_headroom_gate_uses_physical_footprint_not_available_bytes(
@@ -834,3 +846,432 @@ def test_w2a5_staged_nax_m48_m64_audit_no_tile_or_padding_bug() -> None:
         axis=1,
     )
     assert mgv._lut4_outputs_close(ref, bad, mx.bfloat16) is not None
+
+
+def test_w2a5_r1_yielded_dense_cow_handoff_respects_tight_budget_and_advances() -> None:
+    """P0 #1: yielded COW restores never retain unfunded dense copies and still advance."""
+    from tests.test_v321_w2a4_packed_prefill_cow import _build_r1_cow_scheduler_fixture
+    from tests.test_v32_n4_scheduler_stutter_and_recovery import _FakeClock
+
+    sched, drv, bank, cow, shared, spec = _build_r1_cow_scheduler_fixture(
+        packed=True, max_lanes=32
+    )
+    seed = sched.submit(spec("seed", "seed", shared + (87, 92), out=1))
+    sched.run_until_idle(max_steps=50)
+    assert seed.error is None and cow.stats()["checkpoints"]
+    bank.clear()
+
+    sched.qwen4_capacity = replace(
+        sched.qwen4_capacity,
+        bytes_per_row=384,
+        fixed_bytes=128 << 10,
+        budget_bytes=64 << 20,
+        growth_guard=lambda _p, _s: True,
+    )
+    leaders = [
+        sched.submit(spec(f"active{i}", f"active{i}", shared + (60 + i,) * 8, out=40))
+        for i in range(24)
+    ]
+    sched._admit_waiting()
+    sched._run_one_prefill_chunk()
+    assert len(sched._decode_ready) == 24
+    assert sched.step()
+    assert len(sched._decode_ready) == 24
+
+    sched.config = replace(
+        sched.config,
+        active_decode_min_prefill_chunk_tokens=128,
+        active_decode_target_stall_s=0.12,
+        prefill_chunk_tokens=2048,
+    )
+    sched._ewma_prefill_fixed_s = 0.050
+    sched._ewma_prefill_s_per_tok = 0.00018
+    sched._last_decode_time_s = 0.105
+
+    slots = [
+        sched.submit(spec(f"t{i}", f"s{i}", shared + (20 + i,) * 550, out=2))
+        for i in range(8)
+    ]
+    sched._admit_waiting()
+    tight_budget = int(sched._reserved_bytes)
+    sched.qwen4_capacity = replace(sched.qwen4_capacity, budget_bytes=tight_budget)
+
+    clock = _FakeClock(start=sched.clock())
+    sched.clock = clock
+    prev_restore = drv._try_restore_qwen4_cow_prefix
+
+    def _timed_restore(**kw: Any) -> Any:
+        out = prev_restore(**kw)
+        clock.advance(0.050)
+        return out
+
+    drv._try_restore_qwen4_cow_prefix = _timed_restore  # type: ignore[method-assign]
+
+    def _retained_dense_rows() -> list[int]:
+        rows: list[int] = []
+        for c in drv._slot_single_caches.values():
+            for entry in c:
+                if entry is None:
+                    continue
+                if bool(getattr(entry, "_cow_parked_tail_only", False)):
+                    break
+                pages = getattr(entry, "_cow_prefix_pages", None)
+                if pages:
+                    pg = max(4, int(getattr(pages[0], "page_size", 256) or 256))
+                    rows.append(len(pages) * pg)
+                    break
+        return rows
+
+    with patch.object(
+        openai_mod,
+        "time",
+        types.SimpleNamespace(perf_counter=clock, monotonic=clock, time=time.time),
+    ):
+        assert sched._choose_next_action() == "prefill"
+        assert sched.step()
+        step1_dense = _retained_dense_rows()
+        assert len(step1_dense) <= 1, f"Yielded restore retained unfunded dense copies: {step1_dense}"
+        assert sum(s.warm_restore_yielded for s in slots) == 1
+
+        # Continue stepping until all 8 waiters finish: funded dense copy MUST advance
+        # without stalling and total retained extra dense copies must stay funded at every step.
+        for _ in range(400):
+            if all(s.is_terminal for s in slots):
+                break
+            sched.step()
+            dense_now = _retained_dense_rows()
+            if len(dense_now) > 1:
+                extra_rows = sum(dense_now) - max(dense_now)
+                extra_bytes = extra_rows * int(sched.qwen4_capacity.bytes_per_row)
+                assert int(sched._reserved_bytes) + extra_bytes <= tight_budget, (
+                    f"Unfunded dense copies retained: rows={dense_now} "
+                    f"reserved={sched._reserved_bytes} extra={extra_bytes} budget={tight_budget}"
+                )
+        assert all(s.is_terminal and s.error is None for s in slots)
+
+    for sl in [*leaders, *slots]:
+        if not sl.is_terminal:
+            sched.cancel(sl.request_id)
+    sched.step()
+    assert cow.stats()["active_leases"] == 0
+
+
+def test_w2a5_r1_cold_tier_150_entries_13476_shared_prefix_under_5ms_and_fast_wave(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #2: 150 x 13,674-tok (13,476 shared) cold lookups < 5 ms median & fast 4-slot wave."""
+    import statistics
+    from array import array
+    from mtplx.session_bank import build_bank_policy_fingerprint
+    from mtplx.token_prefix import common_prefix_len, common_run_len
+
+    # 1) Exactness checks across array('I'), array('q') (64-bit vision keys), list, tuple, mixed.
+    shared_small = list(range(1, 201))
+    img_bit = 1 << 62
+    for left, right, exp in [
+        (array("I", shared_small + [1, 2]), array("I", shared_small + [3, 4]), 200),
+        (array("I", shared_small), array("I", shared_small), 200),
+        (array("I", [9] + shared_small), array("I", [8] + shared_small), 0),
+        (array("q", shared_small + [img_bit | 1]), array("q", shared_small + [img_bit | 2]), 200),
+        (array("q", shared_small + [img_bit | 1]), array("I", shared_small + [5]), 200),
+        (tuple(shared_small + [1]), array("I", shared_small + [2]), 200),
+        (shared_small + [1], shared_small + [2], 200),
+    ]:
+        assert common_prefix_len(left, right) == exp
+    assert common_run_len(array("I", [0, 0] + shared_small + [1]), 2, array("I", [7] + shared_small + [2]), 1) == 200
+
+    # 2) 150 entries x 13,674 tokens (13,476 shared), boundaries [4096, 8192, 12288, 13470, 13674].
+    stamp = {
+        "bank_schema_version": BANK_SCHEMA_VERSION,
+        "execution_profile_digest": "cpu-test",
+        "kv_layout": "token_major",
+        "compute_mode": "lossless",
+    }
+    fp = build_bank_policy_fingerprint(None, **stamp)
+    shared13k = tuple(range(1, 13_477))
+    query13k = shared13k + (44_444,) * 748
+
+    def _open_cold(path: Path) -> SessionBankColdTier:
+        ct = SessionBankColdTier(base_dir=path, mode="on", max_bytes=512 * MIB, min_prefix_tokens=64)
+        for th in threading.enumerate():
+            if th.name == "mtplx-sessionbank-orphan-cleanup":
+                th.join(15.0)
+        return ct
+
+    def _populate(path: Path, bounds: list[int]) -> SessionBankColdTier:
+        ct = _open_cold(path)
+        for i in range(150):
+            e = _make_recurrent_entry(shared13k + (15_000 + i,) * 198, bounds)
+            e.hidden_variant = "post_norm"
+            e.mtp_history_policy = "cycle"
+            e.policy_fingerprint = fp
+            assert ct.put_entry(e) is True
+            if (i + 1) % 25 == 0:
+                assert ct.flush(timeout_s=15.0)
+        assert ct.flush(timeout_s=15.0)
+        ct.close(flush=True)
+        return _open_cold(path)
+
+    payload_opens: list[str] = []
+    owner_tid = threading.get_ident()
+    real_open = builtins.open
+    real_read_text = Path.read_text
+
+    def _spy_open(file: Any, *args: Any, **kwargs: Any):
+        if threading.get_ident() == owner_tid and str(file).endswith("payload.json"):
+            payload_opens.append(str(file))
+        return real_open(file, *args, **kwargs)
+
+    def _spy_read_text(self_p: Path, *args: Any, **kwargs: Any) -> str:
+        if threading.get_ident() == owner_tid and self_p.name == "payload.json":
+            payload_opens.append(str(self_p))
+        return real_read_text(self_p, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _spy_open)
+    monkeypatch.setattr(Path, "read_text", _spy_read_text)
+
+    c1 = _populate(tmp_path / "cold13k_pruned", [4096, 8192, 12288, 13470, 13674])
+    try:
+        for floor, expected in ((13_471, None), (13_470, 13_470)):
+            c1.best_partial_prefix_metadata(
+                query13k,
+                min_restore_point=floor,
+                min_matched_tokens=64,
+                block_min_matched_tokens=64,
+                model_path="qwen4-35b",
+                mtp_enabled=False,
+                require_mtp_history=False,
+            )
+            payload_opens.clear()
+            samples: list[float] = []
+            for _ in range(7):
+                t0 = time.perf_counter()
+                res = c1.best_partial_prefix_metadata(
+                    query13k,
+                    min_restore_point=floor,
+                    min_matched_tokens=64,
+                    block_min_matched_tokens=64,
+                    model_path="qwen4-35b",
+                    mtp_enabled=False,
+                    require_mtp_history=False,
+                )
+                samples.append((time.perf_counter() - t0) * 1000.0)
+                assert (res or {}).get("restore_point") == expected
+            med_ms = statistics.median(samples)
+            assert payload_opens == [], f"Unexpected payload.json opens: {payload_opens[:3]}"
+            assert med_ms < 5.0, f"150x13,476 lookup floor={floor} took {med_ms:.2f} ms (limit < 5 ms)"
+
+        # 3) 4-slot fresh prefetch wave via real SessionBank.plan_restore + scheduler (< 20 ms total).
+        bank = SessionBank(max_entries=64, max_bytes=256 * MIB, cold_tier=c1, **stamp)
+        state = types.SimpleNamespace(
+            session_bank=bank,
+            runtime=types.SimpleNamespace(model_path="qwen4-35b", mtp_enabled=False),
+            args=types.SimpleNamespace(generation_mode="ar"),
+        )
+        drv = openai_mod._Qwen4BatchedExecutionDriver(state, types.SimpleNamespace(), types.SimpleNamespace())
+        hooks = Qwen4ConcurrentBatchCoordinator(
+            prefill_fn=drv.prefill_fn,
+            prefill_packed_fn=drv.prefill_packed_fn,
+            batched_decode_fn=drv.batched_decode_fn,
+            free_slot_state_fn=drv.free_slot_state_fn,
+        )
+        sched = V3ContinuousScheduler(
+            config=V3SchedulerConfig(max_lanes=32, enable_cow_prefix=True, enable_prefix_coalescing=True),
+            hooks=hooks,
+        )
+        state.v3_scheduler = types.SimpleNamespace(scheduler=sched)
+        try:
+            payload_opens.clear()
+            wave_ms: list[float] = []
+            for wave_i in range(3):
+                w_slots = [
+                    sched.submit(
+                        V3RequestSpec(
+                            request_id=f"w{wave_i}.{i}",
+                            prompt_ids=shared13k + (44_444 + i + wave_i * 100,) * 748,
+                            max_tokens=32,
+                            metadata={
+                                "_cow_pending_prefix_tokens": 13_470,
+                                "generation_kwargs": {"session_bank": bank},
+                            },
+                        )
+                    )
+                    for i in range(4)
+                ]
+                sched._admit_waiting()
+                t0 = time.perf_counter()
+                sched._kick_waiting_ssd_prefetches()
+                first_ms = (time.perf_counter() - t0) * 1000.0
+                t1 = time.perf_counter()
+                sched._kick_waiting_ssd_prefetches()
+                repeat_ms = (time.perf_counter() - t1) * 1000.0
+                if wave_i > 0:
+                    wave_ms.append(first_ms)
+                assert repeat_ms < 2.0, f"Repeat kick took {repeat_ms:.2f} ms"
+                for sl in w_slots:
+                    sched.cancel(sl.request_id)
+                sched._drain_pending_slot_releases()
+            assert payload_opens == []
+            assert min(wave_ms) < 20.0, f"4-slot fresh wave took {wave_ms} ms (limit < 20 ms)"
+        finally:
+            drv.close_ssd_prefetch()
+    finally:
+        c1.close(flush=True)
+
+    # 4) Worst-case: all 150 rows have an indexed boundary >= floor (13478 >= 13471)
+    #    so ALL 150 must compare 13,476 shared tokens -> still 0 opens & < 5 ms median!
+    c2 = _populate(tmp_path / "cold13k_allcompare", [4096, 8192, 12288, 13478, 13674])
+    try:
+        c2.best_partial_prefix_metadata(
+            query13k,
+            min_restore_point=13_471,
+            min_matched_tokens=64,
+            block_min_matched_tokens=64,
+            model_path="qwen4-35b",
+            mtp_enabled=False,
+            require_mtp_history=False,
+        )
+        payload_opens.clear()
+        all_samples: list[float] = []
+        for _ in range(7):
+            t0 = time.perf_counter()
+            miss = c2.best_partial_prefix_metadata(
+                query13k,
+                min_restore_point=13_471,
+                min_matched_tokens=64,
+                block_min_matched_tokens=64,
+                model_path="qwen4-35b",
+                mtp_enabled=False,
+                require_mtp_history=False,
+            )
+            all_samples.append((time.perf_counter() - t0) * 1000.0)
+            assert miss is None
+        med_all_ms = statistics.median(all_samples)
+        assert payload_opens == []
+        assert med_all_ms < 5.0, f"All-150 13,476-tok compare took {med_all_ms:.2f} ms (limit < 5 ms)"
+    finally:
+        c2.close(flush=True)
+
+
+def test_w2a5_r1_packed_prefill_never_exceeds_total_token_budget_on_unequal_lengths() -> None:
+    """P1 #3: finish-shortcut never exceeds batch.total_token_budget on [670, 670, 750, 800]."""
+    from tests.test_v321_w2a4_packed_prefill_cow import _build_r1_cow_scheduler_fixture
+
+    sched, drv, _bank, _cow, _shared, _spec = _build_r1_cow_scheduler_fixture(
+        packed=True, max_lanes=32
+    )
+    sched.config = replace(sched.config, prefill_chunk_tokens=2048)
+    lens = [670, 670, 750, 800]
+    slots = [
+        sched.submit(
+            V3RequestSpec(
+                request_id=f"req{i}",
+                prompt_ids=(20 + i,) * n,
+                max_tokens=4,
+                verify_width=1,
+            )
+        )
+        for i, n in enumerate(lens)
+    ]
+    sched._admit_waiting()
+    orig_fwd = drv.model.forward_packed_prefill
+    recorded: list[tuple[list[int], int]] = []
+
+    def _spy_fwd(ids: Any, spans: Any, *args: Any, **kwargs: Any) -> Any:
+        widths = [int(s.end - s.start) for s in spans]
+        recorded.append((widths, int(len(ids))))
+        return orig_fwd(ids, spans, *args, **kwargs)
+
+    drv.model.forward_packed_prefill = _spy_fwd  # type: ignore[method-assign]
+    sched._run_one_prefill_chunk()
+    assert recorded, "Expected packed prefill call"
+    for widths, total_ids in recorded:
+        assert sum(widths) == total_ids
+        assert sum(widths) <= 2048, f"Packed spans {widths} exceeded 2048 budget ({sum(widths)})"
+    for sl in slots:
+        sched.cancel(sl.request_id)
+    sched.step()
+
+
+def test_w2a5_r1_recurrent_has_resident_prefix_requires_exact_checkpoint_no_lazy_hydration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #5: recurrent sibling covers shared_len only with an already-resident checkpoint AT shared_len."""
+    bank = SessionBank(max_entries=32, max_bytes=20 * GIB, per_session_max_bytes=20 * GIB)
+    shared = tuple(range(520))
+    # Longer sibling has checkpoints at [128, 256, 600] - NOT at 520!
+    sibling = _make_recurrent_entry(shared + (13,) * 80, [128, 256, 600])
+    sibling.nbytes = 15 * GIB
+    bank._insert_entry(sibling)
+
+    assert bank.has_resident_prefix(shared) is False
+    assert bank.has_resident_prefix(shared[:256]) is True
+
+    # Real _should_materialize_parked_cow_for_bank allows the 600 MiB optional save at 8 lanes
+    # because shared (520) is NOT covered by the 128/256/600 sibling.
+    drv = object.__new__(openai_mod._Qwen4BatchedExecutionDriver)
+    active = {i: types.SimpleNamespace(prompt_tokens_done=2) for i in range(8)}
+    state = types.SimpleNamespace(
+        v3_scheduler=types.SimpleNamespace(
+            scheduler=types.SimpleNamespace(
+                _active=active,
+                hooks=types.SimpleNamespace(qwen4_driver=drv),
+            )
+        ),
+        metal_memory_caps={"total_ram_bytes": 128 * GIB, "memory_limit_bytes": 112 * GIB},
+    )
+    drv.state = state
+    drv._live_slots = active
+    drv._active_slot_ids = tuple(active)
+    drv._active_donor_holds = {}
+    drv._active_cache = None
+    reserve = openai_mod._apply_ple_file_cache_headroom_to_bank(
+        state,
+        bank,
+        streamed_ple_bytes=int(11.9 * GIB),
+        total_ram_bytes=128 * GIB,
+        model_weights_bytes=35 * GIB,
+    )
+    assert reserve == 14 * GIB
+    parked = [
+        types.SimpleNamespace(
+            _cow_parked_tail_only=True,
+            estimated_materialized_nbytes=lambda: 600 * MIB,
+        )
+    ]
+    slot = types.SimpleNamespace(
+        slot_id=1,
+        shared_prefix_tokens=520,
+        cow_view=None,
+        prompt_ids=shared + (12,) * 80,
+        metadata={"session_id": "a"},
+    )
+    monkeypatch.setattr(
+        openai_mod,
+        "_read_system_memory",
+        lambda: types.SimpleNamespace(available_bytes=45 * GIB, total_bytes=128 * GIB),
+    )
+    monkeypatch.setattr(openai_mod, "phys_footprint_bytes", lambda: 60 * GIB)
+    assert drv._should_materialize_parked_cow_for_bank(parked, bank, slot_ref=slot) is True
+
+    # Adding a checkpoint AT 520 covers shared -> now the 75% bank rule skips the redundant save.
+    sibling_exact = _make_recurrent_entry(shared + (14,) * 80, [128, 256, 520, 600])
+    sibling_exact.nbytes = 1024
+    bank._insert_entry(sibling_exact)
+    assert bank.has_resident_prefix(shared) is True
+    assert drv._should_materialize_parked_cow_for_bank(parked, bank, slot_ref=slot) is False
+
+    # Pure residency check MUST NOT trigger lazy gdn_boundary_loader hydration!
+    bank_lazy = SessionBank(max_entries=16, max_bytes=20 * GIB, per_session_max_bytes=20 * GIB)
+    lazy_calls = [0]
+    lazy_entry = _make_recurrent_entry(shared + (15,) * 80, [])
+
+    def _loader() -> list[Any]:
+        lazy_calls[0] += 1
+        return []
+
+    lazy_entry.gdn_boundary_loader = _loader
+    bank_lazy._insert_entry(lazy_entry)
+    assert bank_lazy.has_resident_prefix(shared) is False
+    assert lazy_calls[0] == 0

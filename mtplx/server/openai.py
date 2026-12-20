@@ -42998,7 +42998,10 @@ class _Qwen4BatchedExecutionDriver:
                 return 0
             pg = max(4, int(getattr(ckpt, "page_size_tokens", 256) or 256))
             shared_toks = int(getattr(ckpt, "prefix_tokens", 0) or 0)
-            if shared_toks <= 0 or shared_toks >= int(getattr(cand_slot, "prompt_len", 0) or 0):
+            if shared_toks <= 0 or (
+                shared_toks >= int(getattr(cand_slot, "prompt_len", 0) or 0)
+                and not self._has_mtp(cand_slot)
+            ):
                 return 0
             return (shared_toks // pg) * pg
 
@@ -43045,7 +43048,7 @@ class _Qwen4BatchedExecutionDriver:
             has_more_entries = (entry_idx + 1) < len(entries)
             if slot.is_terminal or slot.cancel_event.is_set():
                 continue
-            if compute_items and not _dense_cow_handoff_fits(slot):
+            if not _dense_cow_handoff_fits(slot):
                 continue
             if has_live_decoders and step_budget_s > 0.0 and (results or compute_items):
                 elapsed_before_s = max(0.0, time.perf_counter() - batch_start_s)
@@ -43063,9 +43066,21 @@ class _Qwen4BatchedExecutionDriver:
                 )
                 if compute_items:
                     if elapsed_before_s + pred_restore_s + cur_fwd_s > step_budget_s + 1e-6:
+                        if needs_restore and any(
+                            int(s_rem.prompt_tokens_done) > 0
+                            or bool(st_rem.extra.get("_session_restore_attempted"))
+                            for st_rem, s_rem, _ in entries[entry_idx + 1 :]
+                        ):
+                            continue
                         break
                 else:
                     if elapsed_before_s + pred_restore_s > step_budget_s + 1e-6:
+                        if needs_restore and any(
+                            int(s_rem.prompt_tokens_done) > 0
+                            or bool(st_rem.extra.get("_session_restore_attempted"))
+                            for st_rem, s_rem, _ in entries[entry_idx + 1 :]
+                        ):
+                            continue
                         break
             item_start_s = time.perf_counter()
             prep = self._prepare_slot_for_prefill(
@@ -43123,12 +43138,45 @@ class _Qwen4BatchedExecutionDriver:
             take = min(rem, rem_budget)
             if per_slot_cap > 0 and has_more_entries and take > per_slot_cap:
                 # Allow a short Turn-2 suffix within 1.5x per_slot_cap to finish
-                # cleanly in one step while keeping room for at least one peer.
+                # cleanly in one step while keeping room for at least one peer,
+                # never exceeding rem_budget or starving live 4-way packing.
                 min_peer_room = min(64, per_slot_cap)
-                if (
-                    rem <= int(per_slot_cap * 1.5)
+                allow_finish_shortcut = (
+                    rem <= rem_budget
+                    and rem <= int(per_slot_cap * 1.5)
                     and (compute_items or (rem_budget - rem) >= min_peer_room)
+                )
+                if (
+                    allow_finish_shortcut
+                    and has_live_decoders
+                    and step_budget_s > 0.0
+                    and len(entries) >= 4
+                    and len(compute_items) < 3
+                    and callable(est_compute_fn)
                 ):
+                    rem_slots_to_4 = 3 - len(compute_items)
+                    rem_unrestored = sum(
+                        1
+                        for st_rem, s_rem, _ in entries[
+                            entry_idx + 1 : entry_idx + 1 + rem_slots_to_4
+                        ]
+                        if int(s_rem.prompt_tokens_done) == 0
+                        and not bool(getattr(s_rem, "warm_restore_yielded", False))
+                        and not bool(st_rem.extra.get("_session_restore_attempted"))
+                    )
+                    proj_s = (
+                        elapsed_s
+                        + rem_unrestored * max_seen_restore_s
+                        + float(
+                            est_compute_fn(
+                                tokens_allocated + rem + rem_slots_to_4 * per_slot_cap,
+                                max(cur_max_kv, start),
+                            )
+                        )
+                    )
+                    if proj_s > step_budget_s + 1e-6:
+                        allow_finish_shortcut = False
+                if allow_finish_shortcut:
                     take = rem
                 else:
                     take = per_slot_cap
@@ -50104,18 +50152,33 @@ def _record_phase(
     return now
 
 
+_CALLABLE_KW_CACHE: dict[Any, tuple[frozenset[str], bool]] = {}
+
+
 def _callable_accepts_keyword(fn: Any, name: str) -> bool:
     """True when ``fn(..., name=...)`` is accepted (explicit or **kwargs)."""
+    key = getattr(fn, "__func__", fn)
+    spec: tuple[frozenset[str], bool] | None = None
     try:
-        parameters = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    if name in parameters:
-        return True
-    return any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
-    )
+        spec = _CALLABLE_KW_CACHE.get(key)
+    except TypeError:
+        key = None
+    if spec is None:
+        try:
+            parameters = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        names = frozenset(parameters.keys())
+        has_var_kw = any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+        spec = (names, has_var_kw)
+        if key is not None:
+            if len(_CALLABLE_KW_CACHE) >= 512:
+                _CALLABLE_KW_CACHE.clear()
+            _CALLABLE_KW_CACHE[key] = spec
+    return name in spec[0] or spec[1]
 
 
 def _generation_final_postcommit_compatibility(

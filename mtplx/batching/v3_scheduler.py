@@ -5539,7 +5539,7 @@ class V3ContinuousScheduler:
                 and not _slot_ssd_pending(s)
                 and self._eff_prio_locked(s) >= primary_prio
             ]
-            if len(ready_same_or_higher) >= 2:
+            if len(ready_same_or_higher) >= 1:
                 promoted_ids = {int(s.slot_id) for s in ready_same_or_higher}
                 ordered_candidates = [
                     *ready_same_or_higher,
@@ -5657,7 +5657,35 @@ class V3ContinuousScheduler:
         per_slot_cap = 0
         if len(chosen_slots) >= 2 and total_budget >= 64:
             target_k = min(len(chosen_slots), 4 if total_budget >= 512 else 2)
-            per_slot_cap = max(32, int(total_budget) // max(2, int(target_k)))
+            cap_budget = int(total_budget)
+            if (
+                has_live_decoders
+                and step_budget_s > 0.0
+                and est_restore_s > 0.005
+                and callable(max_tokens_fn)
+            ):
+                # Price the actual compute window left after unrestored slots among
+                # the first k candidates restore, so slow warm restores still pack
+                # K >= 4 live slots instead of letting 2-3 slots exhaust the step.
+                for cand_k in range(target_k, 1, -1):
+                    need_restores = sum(
+                        1 for s in chosen_slots[:cand_k] if not _slot_ready_for_compute(s)
+                    )
+                    if need_restores <= 0:
+                        target_k = cand_k
+                        break
+                    avail_compute_s = step_budget_s - float(need_restores) * est_restore_s
+                    if avail_compute_s <= 0.0:
+                        continue
+                    post_restore_toks = min(
+                        int(total_budget),
+                        int(max_tokens_fn(avail_compute_s, max_kv)),
+                    )
+                    if post_restore_toks >= cand_k * 32:
+                        target_k = cand_k
+                        cap_budget = post_restore_toks
+                        break
+            per_slot_cap = max(32, int(cap_budget) // max(2, int(target_k)))
 
         batch_n = len(chosen_slots)
         contexts: list[RoundContext] = []
@@ -5801,6 +5829,7 @@ class V3ContinuousScheduler:
             computed_slots = 0
             any_done = False
             any_yield = False
+            had_any_result = False
             any_ssd_pending_only = True
             total_non_compute = 0.0
             compute_vals: list[float] = []
@@ -5810,6 +5839,7 @@ class V3ContinuousScheduler:
                 res = results_map.get(int(s.slot_id)) if isinstance(results_map, Mapping) else None
                 if res is None:
                     continue
+                had_any_result = True
                 before_restored, before_matched, _was_first = before_state[int(s.slot_id)]
                 consumed = max(0, int(res.tokens_consumed))
                 is_ssd_pending_yield = bool(
@@ -5953,8 +5983,9 @@ class V3ContinuousScheduler:
                 self.stats.packed_prefill_slots += computed_slots
                 self.stats.packed_prefill_tokens += total_consumed
 
+            only_ssd_pending = bool(had_any_result and any_ssd_pending_only)
             if self._has_any_active_decoder_locked():
-                if not any_ssd_pending_only:
+                if not only_ssd_pending:
                     self._charge_prefill_debt_locked(
                         dt,
                         now=ended,
@@ -5964,14 +5995,19 @@ class V3ContinuousScheduler:
                         done_prefill=any_done,
                     )
                 hit_budget = bool(
-                    not any_ssd_pending_only
-                    and batch.step_budget_s > 0.0
+                    not only_ssd_pending
                     and (
-                        total_consumed > 0
-                        or dt >= batch.step_budget_s * 0.5
+                        not had_any_result
                         or (
-                            isinstance(results_map, Mapping)
-                            and len(results_map) < len(batch.slots)
+                            batch.step_budget_s > 0.0
+                            and (
+                                total_consumed > 0
+                                or dt >= batch.step_budget_s * 0.5
+                                or (
+                                    isinstance(results_map, Mapping)
+                                    and len(results_map) < len(batch.slots)
+                                )
+                            )
                         )
                     )
                 )

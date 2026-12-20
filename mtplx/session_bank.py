@@ -8,6 +8,7 @@ the warm result against a cold full prefill before any generation path uses it.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import inspect
 import operator
@@ -182,6 +183,7 @@ def compute_execution_profile_digest(
     return hashlib.sha256(encoded).hexdigest()
 
 
+@functools.lru_cache(maxsize=512)
 def parse_bank_header_from_fingerprint(
     fingerprint: str | None,
     *,
@@ -3351,7 +3353,12 @@ class SessionBank:
         return len(self._entries)
 
     def has_resident_prefix(self, token_ids: Sequence[int]) -> bool:
-        """True when an exact or covering RAM-resident snapshot already covers ``token_ids``."""
+        """True when an exact or covering RAM-resident snapshot already covers ``token_ids``.
+
+        For recurrent entries strictly longer than ``token_ids``, requires an
+        already-resident restorable checkpoint at the exact length ``len(token_ids)``
+        without forcing lazy boundary hydration.
+        """
         prefix = tuple(int(t) for t in token_ids)
         if not prefix:
             return False
@@ -3359,10 +3366,23 @@ class SessionBank:
             return True
         plen = len(prefix)
         for key, entry in list(self._entries.items()):
-            if len(key) >= plen and key[:plen] == prefix:
-                if not getattr(entry, "has_recurrent", False):
+            if len(key) < plen or key[:plen] != prefix:
+                continue
+            entry_tokens = getattr(entry, "token_ids", key)
+            if not getattr(entry, "has_recurrent", False):
+                if _restorable_boundary(entry_tokens, plen):
                     return True
-                if entry.recurrent_boundary_at_or_below(plen) is not None:
+                continue
+            # Pure residency check: inspect only already-resident gdn_boundaries
+            # without triggering lazy gdn_boundary_loader hydration.
+            for record in getattr(entry, "gdn_boundaries", None) or ():
+                if (
+                    record
+                    and int(record[0]) == plen
+                    and len(record) > 1
+                    and record[1] is not None
+                    and _restorable_boundary(entry_tokens, plen)
+                ):
                     return True
         return False
 
@@ -10485,7 +10505,7 @@ class SessionBank:
             "source": None,
             "mode": "none",
         }
-        if not prompt_tokens:
+        if not prompt_tokens or not self._entries:
             return plan
         tokens = as_token_tuple(prompt_tokens)
         (

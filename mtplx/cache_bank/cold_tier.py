@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from array import array
 import atexit
+from bisect import bisect_right
 import hashlib
 from collections import Counter, OrderedDict, deque
 import json
@@ -21,6 +22,11 @@ import zlib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
+
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover
+    _np = None
 
 from mtplx.cache_state import CacheSnapshot
 from mtplx.checkpoint_anchors import system_prompt_checkpoint_enabled
@@ -481,24 +487,89 @@ def token_hash(token_ids: tuple[int, ...]) -> str:
     return hashlib.sha256(token_id_bytes(token_ids)).hexdigest()
 
 
-def _token_array(token_ids: list[int]) -> array | tuple[int, ...]:
+def _token_array(token_ids: Sequence[int]) -> array | tuple[int, ...]:
     """Token ids as a compact ``array('I')``; a tuple if an id does not fit."""
+    if isinstance(token_ids, array) and token_ids.typecode == "I":
+        return token_ids
     try:
         return array("I", token_ids)
-    except (OverflowError, TypeError):
+    except OverflowError:
         return tuple(int(token) for token in token_ids)
+    except TypeError:
+        as_tuple = tuple(int(token) for token in token_ids)
+        try:
+            return array("I", as_tuple)
+        except OverflowError:
+            return as_tuple
 
 
-def _starts_with(tokens: tuple[int, ...], prefix: array | tuple[int, ...]) -> bool:
-    if len(tokens) < len(prefix):
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in _HEX_CHARS for ch in value)
+    )
+
+
+def _starts_with(
+    tokens: array | tuple[int, ...] | Sequence[int],
+    prefix: array | tuple[int, ...] | Sequence[int],
+) -> bool:
+    plen = len(prefix)
+    if len(tokens) < plen:
         return False
-    head = tokens[: len(prefix)]
+    if plen == 0:
+        return True
+    if tokens[plen - 1] != prefix[plen - 1] or tokens[0] != prefix[0]:
+        return False
+    if (
+        isinstance(tokens, array)
+        and isinstance(prefix, array)
+        and tokens.typecode == prefix.typecode
+    ):
+        if _np is not None:
+            dt = _np.dtype(prefix.typecode)
+            return bool(
+                _np.array_equal(
+                    _np.frombuffer(tokens, dtype=dt, count=plen),
+                    _np.frombuffer(prefix, dtype=dt, count=plen),
+                )
+            )
+        itemsize = prefix.itemsize
+        return (
+            memoryview(tokens).cast("B")[: plen * itemsize].tobytes()
+            == prefix.tobytes()
+        )
+    head = tokens[:plen]
     if isinstance(prefix, array):
         try:
             return array(prefix.typecode, head) == prefix
         except (OverflowError, TypeError):
             return False
+    if isinstance(head, array):
+        try:
+            return head == array(head.typecode, prefix)
+        except (OverflowError, TypeError):
+            return False
     return tuple(head) == tuple(prefix)
+
+
+# Metadata columns selected for candidate scans. Bulky ``token_ids_json`` and
+# ``block_hashes_json`` blobs are omitted here so hot prefix probes never drag
+# megabytes of JSON out of SQLite when rows are pruned or hit the token memo.
+_CANDIDATE_META_COLUMNS = (
+    "entry_id, token_hash, prefix_len, model_path, mtp_enabled, "
+    "hidden_variant, template_hash, mtp_history_policy, draft_head_identity, "
+    "policy_fingerprint, trunk_fingerprint, session_id, snapshot_epoch, "
+    "mtp_snapshot_epoch, capabilities_json, block_size, entry_dir, nbytes, "
+    "logical_nbytes, physical_nbytes, deduped_nbytes, created_at_s, "
+    "last_access_s, hits, format_version, has_recurrent, "
+    "gdn_boundary_positions_json, gdn_boundary_hidden_positions_json, "
+    "payload_mtime_ns"
+)
 
 
 def block_aligned_prefix_len(matched_tokens: int, *, block_size: int) -> int:
@@ -1413,6 +1484,12 @@ class SessionBankColdTier:
         ] = OrderedDict()
         self._boundary_index_cache_max = 4096
         self._boundary_index_lock = threading.Lock()
+        # In-memory lightweight manifest metadata cache (no token_ids_json blobs)
+        # validated against SQLite's File Change Counter + WAL stat so repeated
+        # candidate scans never re-walk multi-MB token overflow pages.
+        self._manifest_meta_lock = threading.Lock()
+        self._manifest_meta_sig: tuple[Any, ...] | None = None
+        self._manifest_meta_by_model: dict[tuple[str, int], tuple[dict[str, Any], ...]] = {}
         self._stop = threading.Event()
         self._base_lock = threading.RLock()
         self._disk_usage_lock = threading.Lock()
@@ -2298,7 +2375,7 @@ class SessionBankColdTier:
     def _inspect_exact_row(
         self,
         row: sqlite3.Row,
-        tokens: tuple[int, ...],
+        tokens: array | tuple[int, ...],
         *,
         min_len: int,
         hidden_variant: str | None,
@@ -2316,6 +2393,9 @@ class SessionBankColdTier:
         verify_payload: bool,
         require_equal_length_logits: bool,
         count_corrupt: bool,
+        conn_box: list[sqlite3.Connection | None] | None = None,
+        query_hash_cache: dict[int, str] | None = None,
+        query_q_bytes_box: list[bytes | None] | None = None,
     ) -> tuple[dict[str, Any] | None, str | None, bool]:
         """Validate one manifest row (and optionally ``payload.json``) with zero tensor I/O.
 
@@ -2326,7 +2406,36 @@ class SessionBankColdTier:
         from mtplx.session_bank import bank_header_mismatch_reason
         from mtplx.vision.splice import inside_image
 
-        prefix = self._row_token_ids(row)
+        row_plen = int(row["prefix_len"] or 0)
+        if row_plen <= 0 or row_plen > len(tokens):
+            return None, None, False
+        # On a cold token-memo miss, fast-reject non-matching SHA-256 hashes
+        # before pulling bulky token_ids_json blobs out of SQLite. Matches
+        # still verify exact token equality below.
+        if query_hash_cache is not None and query_q_bytes_box is not None:
+            eid = str(row["entry_id"])
+            row_th = str(row["token_hash"])
+            with self._row_tokens_memo_lock:
+                memo_hit = self._row_tokens_memo.get(eid)
+            if (memo_hit is None or memo_hit[0] != row_th) and _is_sha256_hex(row_th):
+                expected_hash = query_hash_cache.get(row_plen)
+                if expected_hash is None:
+                    q_bytes = query_q_bytes_box[0]
+                    if q_bytes is None:
+                        try:
+                            q_bytes = token_id_bytes(tokens)
+                        except OverflowError:
+                            q_bytes = b""
+                        query_q_bytes_box[0] = q_bytes
+                    if len(q_bytes) >= row_plen * 8:
+                        expected_hash = hashlib.sha256(
+                            q_bytes[: row_plen * 8]
+                        ).hexdigest()
+                        query_hash_cache[row_plen] = expected_hash
+                if expected_hash and row_th != expected_hash:
+                    return None, None, False
+
+        prefix = self._row_token_ids(row, conn_box=conn_box)
         if not prefix or not _starts_with(tokens, prefix):
             return None, None, False
         if min_len > 0 and len(prefix) < min_len:
@@ -2496,7 +2605,7 @@ class SessionBankColdTier:
             self._inc("write_only_skips")
             self._set_last_miss("ssd_cache_write_only")
             return None
-        tokens = tuple(int(token) for token in token_ids)
+        tokens = _token_array(token_ids)
         if not tokens:
             self._set_last_miss("ssd_empty_lookup")
             return None
@@ -2511,6 +2620,9 @@ class SessionBankColdTier:
         first_ineligible_miss: str | None = None
         saw_below_floor = False
         saw_restore_error: str | None = None
+        conn_box: list[sqlite3.Connection | None] = [None]
+        query_hash_cache: dict[int, str] = {}
+        query_q_bytes_box: list[bytes | None] = [None]
         try:
             rows = self._candidate_rows(
                 tokens,
@@ -2565,6 +2677,9 @@ class SessionBankColdTier:
                     verify_payload=True,
                     require_equal_length_logits=False,
                     count_corrupt=True,
+                    conn_box=conn_box,
+                    query_hash_cache=query_hash_cache,
+                    query_q_bytes_box=query_q_bytes_box,
                 )
                 if below_floor:
                     saw_below_floor = True
@@ -2639,6 +2754,9 @@ class SessionBankColdTier:
             self._set_last_miss(f"ssd_restore_error:{type(exc).__name__}")
             logger.warning("SessionBank SSD restore failed: %s: %s", type(exc).__name__, exc)
             return None
+        finally:
+            if conn_box[0] is not None:
+                conn_box[0].close()
         if saw_restore_error is not None and first_ineligible_miss is None:
             self._set_last_miss(saw_restore_error)
             return None
@@ -2683,7 +2801,7 @@ class SessionBankColdTier:
         """
         if self.mode in {"off", "write-only"}:
             return None
-        tokens = tuple(int(token) for token in token_ids)
+        tokens = _token_array(token_ids)
         if not tokens:
             return None
         min_len = max(0, int(min_prefix_len))
@@ -2693,6 +2811,9 @@ class SessionBankColdTier:
             or kv_layout is not None
             or compute_mode is not None
         )
+        conn_box: list[sqlite3.Connection | None] = [None]
+        query_hash_cache: dict[int, str] = {}
+        query_q_bytes_box: list[bytes | None] = [None]
         try:
             rows = self._candidate_rows(
                 tokens,
@@ -2704,6 +2825,7 @@ class SessionBankColdTier:
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
                 trunk_fingerprint=trunk_fingerprint,
+                min_prefix_len=min_len,
             )
             for row in rows:
                 info, _row_miss, _below_floor = self._inspect_exact_row(
@@ -2725,6 +2847,9 @@ class SessionBankColdTier:
                     verify_payload=verify_payload,
                     require_equal_length_logits=True,
                     count_corrupt=False,
+                    conn_box=conn_box,
+                    query_hash_cache=query_hash_cache,
+                    query_q_bytes_box=query_q_bytes_box,
                 )
                 if info is None:
                     continue
@@ -2750,6 +2875,9 @@ class SessionBankColdTier:
                 type(exc).__name__,
                 exc,
             )
+        finally:
+            if conn_box[0] is not None:
+                conn_box[0].close()
         return None
 
     def best_partial_prefix_metadata(
@@ -2789,15 +2917,17 @@ class SessionBankColdTier:
         """
         if self.mode in {"off", "write-only"}:
             return None
-        tokens = tuple(int(token) for token in token_ids)
-        if len(tokens) < 2:
+        if not isinstance(token_ids, Sequence):
+            token_ids = tuple(token_ids)
+        query_len = len(token_ids)
+        if query_len < 2:
             return None
         gap_limit = max(0, int(max_token_gap))
         min_match = max(1, int(min_matched_tokens))
         block = max(1, int(block_size))
         block_min_match = max(block, int(block_min_matched_tokens))
         effective_floor = max(0, int(min_restore_point))
-        if effective_floor >= len(tokens):
+        if effective_floor >= query_len:
             return None
         eff_strict_v3 = bool(
             strict_v3
@@ -2805,6 +2935,8 @@ class SessionBankColdTier:
             or kv_layout is not None
             or compute_mode is not None
         )
+        tokens: array | tuple[int, ...] | None = None
+        conn_box: list[sqlite3.Connection | None] = [None]
         try:
             from mtplx.session_bank import bank_header_mismatch_reason
             from mtplx.vision.splice import (
@@ -2822,7 +2954,7 @@ class SessionBankColdTier:
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
                 trunk_fingerprint=trunk_fingerprint,
-                min_prefix_len=effective_floor,
+                min_prefix_len=max(effective_floor + 1, 3),
             )
             best: dict[str, Any] | None = None
             best_key: tuple[int, int, int] = (-1, -1, -1)
@@ -2831,6 +2963,10 @@ class SessionBankColdTier:
                     continue
                 epoch = row["mtp_snapshot_epoch"]
                 if epoch is not None and int(epoch) != int(row["snapshot_epoch"]):
+                    continue
+                row_prefix_len = int(row["prefix_len"] or 0)
+                max_possible_rp = min(row_prefix_len - 1, query_len - 1)
+                if max_possible_rp < effective_floor or max_possible_rp < 2:
                     continue
                 if (
                     bank_header_mismatch_reason(
@@ -2853,7 +2989,31 @@ class SessionBankColdTier:
                 )
                 if need_committed and row["mtp_snapshot_epoch"] is None:
                     continue
-                prefix = self._row_token_ids(row)
+                # Prune recurrent entries with no indexed boundary in
+                # [effective_floor, max_possible_rp] BEFORE fetching or
+                # comparing full token arrays (0 payload.json opens).
+                bidx = self._row_boundary_index(
+                    row,
+                    expected_schema_version=expected_schema_version,
+                    execution_profile_digest=execution_profile_digest,
+                    kv_layout=kv_layout,
+                    compute_mode=compute_mode,
+                    eff_strict_v3=eff_strict_v3,
+                    require_hidden=need_committed,
+                    allow_disk_read=False,
+                )
+                if bidx is not None:
+                    has_rec_pre, all_b_pre, hid_b_pre, has_mtp_pre = bidx
+                    if need_committed and not has_mtp_pre:
+                        continue
+                    if has_rec_pre:
+                        cand_bounds = hid_b_pre if need_committed else all_b_pre
+                        pos_idx = bisect_right(cand_bounds, max_possible_rp) - 1
+                        if pos_idx < 0 or cand_bounds[pos_idx] < effective_floor:
+                            continue
+                if tokens is None:
+                    tokens = _token_array(token_ids)
+                prefix = self._row_token_ids(row, conn_box=conn_box)
                 if not prefix:
                     continue
                 raw_matched = common_prefix_len(tokens, prefix)
@@ -2941,17 +3101,19 @@ class SessionBankColdTier:
                 )
                 if upper_bound < effective_floor or upper_bound < 2:
                     continue
-                bidx = self._row_boundary_index(
-                    row,
-                    expected_schema_version=expected_schema_version,
-                    execution_profile_digest=execution_profile_digest,
-                    kv_layout=kv_layout,
-                    compute_mode=compute_mode,
-                    eff_strict_v3=eff_strict_v3,
-                    require_hidden=need_committed,
-                )
                 if bidx is None:
-                    continue
+                    bidx = self._row_boundary_index(
+                        row,
+                        expected_schema_version=expected_schema_version,
+                        execution_profile_digest=execution_profile_digest,
+                        kv_layout=kv_layout,
+                        compute_mode=compute_mode,
+                        eff_strict_v3=eff_strict_v3,
+                        require_hidden=need_committed,
+                        allow_disk_read=True,
+                    )
+                    if bidx is None:
+                        continue
                 has_recurrent, all_boundaries, hidden_boundaries, has_mtp_history = bidx
                 if need_committed and not has_mtp_history:
                     continue
@@ -2997,6 +3159,9 @@ class SessionBankColdTier:
                 type(exc).__name__,
                 exc,
             )
+        finally:
+            if conn_box[0] is not None:
+                conn_box[0].close()
         return None
 
     def exact_prefix_len(
@@ -3218,7 +3383,7 @@ class SessionBankColdTier:
             self._inc("write_only_skips")
             self._set_last_miss("ssd_cache_write_only")
             return None
-        tokens = tuple(int(token) for token in token_ids)
+        tokens = _token_array(token_ids)
         if not tokens:
             self._set_last_miss("ssd_empty_lookup")
             return None
@@ -3227,6 +3392,7 @@ class SessionBankColdTier:
         block = max(1, int(block_size))
         block_min_match = max(block, int(block_min_matched_tokens))
         started = time.perf_counter()
+        conn_box: list[sqlite3.Connection | None] = [None]
         try:
             floor = max(0, int(min_useful_matched_tokens))
             rows = self._candidate_rows_for_prefix_boundary(
@@ -3297,7 +3463,7 @@ class SessionBankColdTier:
                 )
                 if need_committed and row["mtp_snapshot_epoch"] is None:
                     return None
-                prefix = self._row_token_ids(row)
+                prefix = self._row_token_ids(row, conn_box=conn_box)
                 if not prefix:
                     return None
                 raw_matched = common_prefix_len(tokens, prefix)
@@ -3645,6 +3811,9 @@ class SessionBankColdTier:
             self._set_last_miss(f"ssd_restore_error:{type(exc).__name__}")
             logger.warning("SessionBank SSD prefix-boundary restore failed: %s: %s", type(exc).__name__, exc)
             return None
+        finally:
+            if conn_box[0] is not None:
+                conn_box[0].close()
 
     def _shadowed_by_resident_duplicate(
         self,
@@ -5665,6 +5834,7 @@ class SessionBankColdTier:
         decode_stream: Any = None,
     ) -> ColdRestoreRecord | None:
         metadata = dict(row)
+        metadata.pop("_payload_path", None)
         token_ids = self._row_token_ids(row)
         if require_exact_prefix and not _starts_with(lookup_tokens, token_ids):
             return None
@@ -6003,7 +6173,25 @@ class SessionBankColdTier:
             restore_s,
         )
         metadata["capabilities"] = json.loads(str(metadata.get("capabilities_json") or "[]"))
-        metadata["block_hashes"] = json.loads(str(metadata.get("block_hashes_json") or "[]"))
+        if "block_hashes_json" in metadata:
+            metadata["block_hashes"] = json.loads(str(metadata.get("block_hashes_json") or "[]"))
+        else:
+            payload_meta_bh = (
+                (payload.get("metadata") or {}).get("block_hashes")
+                if isinstance(payload.get("metadata"), dict)
+                else None
+            )
+            if isinstance(payload_meta_bh, list):
+                metadata["block_hashes"] = list(payload_meta_bh)
+            else:
+                with self._connect() as conn:
+                    bh_row = conn.execute(
+                        "SELECT block_hashes_json FROM entries WHERE entry_id = ?",
+                        (str(metadata["entry_id"]),),
+                    ).fetchone()
+                metadata["block_hashes"] = (
+                    json.loads(str(bh_row[0] or "[]")) if bh_row is not None else []
+                )
         boundary_loader = (
             None
             if include_gdn_boundaries or (partial_restore and not complete_full_restore)
@@ -6116,9 +6304,72 @@ class SessionBankColdTier:
             )
         return compatible
 
+    def _manifest_file_signature(self) -> tuple[Any, ...]:
+        """Fast (~10 us) coherence signature over SQLite File Change Counter, Schema Cookie & WAL."""
+        p = str(self._manifest_path)
+        try:
+            st = os.stat(p)
+            fd = os.open(p, os.O_RDONLY)
+            try:
+                hdr = os.pread(fd, 44, 0)
+            finally:
+                os.close(fd)
+            chg = hdr[24:28] if len(hdr) >= 28 else b""
+            sch = hdr[40:44] if len(hdr) >= 44 else b""
+        except OSError:
+            return (None,)
+        wal_p = p + "-wal"
+        try:
+            wst = os.stat(wal_p)
+            wal_sig: Any = (wst.st_ino, wst.st_size, wst.st_mtime_ns)
+        except OSError:
+            wal_sig = None
+        return (
+            self._store_generation,
+            st.st_ino,
+            st.st_size,
+            st.st_mtime_ns,
+            chg,
+            sch,
+            wal_sig,
+        )
+
+    def _manifest_rows_for_model(
+        self, *, model_path: str, mtp_enabled: bool
+    ) -> tuple[dict[str, Any], ...]:
+        """Return lightweight cached metadata rows for ``(model_path, mtp_enabled)``."""
+        key = (str(model_path), 1 if mtp_enabled else 0)
+        sig = self._manifest_file_signature()
+        with self._manifest_meta_lock:
+            if sig != (None,) and self._manifest_meta_sig == sig:
+                return self._manifest_meta_by_model.get(key, ())
+        with self._connect() as conn:
+            raw_rows = conn.execute(
+                f"SELECT {_CANDIDATE_META_COLUMNS} FROM entries "
+                "ORDER BY prefix_len DESC, last_access_s DESC"
+            ).fetchall()
+        base_dir_str = str(self.base_dir)
+        by_model: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        for r in raw_rows:
+            d = dict(r)
+            d["_payload_path"] = os.path.join(
+                base_dir_str, str(d["entry_dir"]), "payload.json"
+            )
+            mk = (str(d["model_path"]), int(d["mtp_enabled"]))
+            by_model.setdefault(mk, []).append(d)
+        frozen: dict[tuple[str, int], tuple[dict[str, Any], ...]] = {
+            mk: tuple(items) for mk, items in by_model.items()
+        }
+        sig_after = self._manifest_file_signature()
+        if sig_after != (None,) and sig_after == sig:
+            with self._manifest_meta_lock:
+                self._manifest_meta_sig = sig_after
+                self._manifest_meta_by_model = frozen
+        return frozen.get(key, ())
+
     def _candidate_rows(
         self,
-        tokens: tuple[int, ...],
+        tokens: array | tuple[int, ...] | Sequence[int],
         *,
         model_path: str,
         mtp_enabled: bool,
@@ -6128,31 +6379,38 @@ class SessionBankColdTier:
         draft_head_identity: str | None,
         policy_fingerprint: str | None,
         trunk_fingerprint: str | None = None,
-    ) -> list[sqlite3.Row]:
-        query = [
-            "SELECT * FROM entries WHERE model_path = ?",
-            "AND mtp_enabled = ?",
-            "AND prefix_len <= ?",
+        min_prefix_len: int = 0,
+    ) -> list[Any]:
+        max_len = len(tokens)
+        min_len = int(min_prefix_len)
+        hv = str(hidden_variant) if hidden_variant is not None else None
+        th = str(template_hash) if template_hash is not None else None
+        dhi = (
+            str(draft_head_identity)
+            if (trunk_fingerprint is None and draft_head_identity is not None)
+            else None
+        )
+        pfp = (
+            str(policy_fingerprint)
+            if (
+                trunk_fingerprint is None
+                and policy_fingerprint is not None
+                and not _has_decode_only_fp_keys(policy_fingerprint)
+            )
+            else None
+        )
+        rows = [
+            r
+            for r in self._manifest_rows_for_model(
+                model_path=model_path, mtp_enabled=mtp_enabled
+            )
+            if int(r["prefix_len"]) <= max_len
+            and (min_len <= 0 or int(r["prefix_len"]) >= min_len)
+            and (hv is None or r["hidden_variant"] == hv)
+            and (th is None or r["template_hash"] == th)
+            and (dhi is None or r["draft_head_identity"] == dhi)
+            and (pfp is None or r["policy_fingerprint"] == pfp)
         ]
-        params: list[Any] = [str(model_path), 1 if mtp_enabled else 0, len(tokens)]
-        if hidden_variant is not None:
-            query.append("AND hidden_variant = ?")
-            params.append(str(hidden_variant))
-        if template_hash is not None:
-            query.append("AND template_hash = ?")
-            params.append(str(template_hash))
-        if trunk_fingerprint is None:
-            if draft_head_identity is not None:
-                query.append("AND draft_head_identity = ?")
-                params.append(str(draft_head_identity))
-            if policy_fingerprint is not None and not _has_decode_only_fp_keys(
-                policy_fingerprint
-            ):
-                query.append("AND policy_fingerprint = ?")
-                params.append(str(policy_fingerprint))
-        query.append("ORDER BY prefix_len DESC, last_access_s DESC")
-        with self._connect() as conn:
-            rows = list(conn.execute(" ".join(query), params).fetchall())
         return self._filter_rows_by_identity(
             rows,
             mtp_history_policy=mtp_history_policy,
@@ -6161,7 +6419,12 @@ class SessionBankColdTier:
             trunk_fingerprint=trunk_fingerprint,
         )
 
-    def _row_token_ids(self, row: sqlite3.Row) -> array | tuple[int, ...]:
+    def _row_token_ids(
+        self,
+        row: sqlite3.Row,
+        *,
+        conn_box: list[sqlite3.Connection | None] | None = None,
+    ) -> array | tuple[int, ...]:
         """Token ids of a manifest row, parsed once per (entry_id, token_hash).
 
         Held as an ``array('I')`` (4 bytes per id; a tuple of ints costs about
@@ -6176,7 +6439,35 @@ class SessionBankColdTier:
             hit = self._row_tokens_memo.get(entry_id)
             if hit is not None and hit[0] == token_hash:
                 return hit[1]
-        tokens = _token_array(json.loads(str(row["token_ids_json"])))
+        if "token_ids_json" in row.keys():
+            raw_json = row["token_ids_json"]
+        else:
+            conn = conn_box[0] if conn_box is not None else None
+            if conn is None:
+                conn = self._connect()
+                if conn_box is not None:
+                    conn_box[0] = conn
+                    fetched = conn.execute(
+                        "SELECT token_ids_json FROM entries WHERE entry_id = ?",
+                        (entry_id,),
+                    ).fetchone()
+                else:
+                    try:
+                        fetched = conn.execute(
+                            "SELECT token_ids_json FROM entries WHERE entry_id = ?",
+                            (entry_id,),
+                        ).fetchone()
+                    finally:
+                        conn.close()
+            else:
+                fetched = conn.execute(
+                    "SELECT token_ids_json FROM entries WHERE entry_id = ?",
+                    (entry_id,),
+                ).fetchone()
+            if fetched is None:
+                return ()
+            raw_json = fetched[0]
+        tokens = _token_array(json.loads(str(raw_json)))
         with self._row_tokens_memo_lock:
             old = self._row_tokens_memo.pop(entry_id, None)
             if old is not None:
@@ -6193,6 +6484,8 @@ class SessionBankColdTier:
             if old is not None:
                 self._row_tokens_memo_tokens -= len(old[1])
         self._forget_boundary_index(eid)
+        with self._manifest_meta_lock:
+            self._manifest_meta_sig = None
 
     def _forget_boundary_index(self, entry_id: str) -> None:
         eid = str(entry_id)
@@ -6228,6 +6521,7 @@ class SessionBankColdTier:
         compute_mode: str | None,
         eff_strict_v3: bool,
         require_hidden: bool = False,
+        allow_disk_read: bool = True,
     ) -> tuple[bool, tuple[int, ...], tuple[int, ...], bool] | None:
         """Return ``(has_recurrent, all_boundaries, hidden_boundaries, has_mtp_history)``
         without opening ``payload.json`` when indexed in memory or ``manifest.sqlite``.
@@ -6239,7 +6533,9 @@ class SessionBankColdTier:
         from mtplx.session_bank import bank_header_mismatch_reason
 
         entry_id = str(row["entry_id"])
-        payload_path_str = os.path.join(
+        payload_path_str = (
+            row.get("_payload_path") if isinstance(row, dict) else None
+        ) or os.path.join(
             str(self.base_dir), str(row["entry_dir"]), "payload.json"
         )
         try:
@@ -6288,6 +6584,9 @@ class SessionBankColdTier:
                 val = (has_rec, all_pos, hid_pos, has_mtp)
                 self._store_boundary_index(entry_id, mtime_ns, val)
                 return val
+
+        if not allow_disk_read:
+            return None
 
         # Legacy or externally modified row: read payload.json once and backfill manifest.sqlite.
         try:
@@ -6358,36 +6657,37 @@ class SessionBankColdTier:
         trunk_fingerprint: str | None = None,
         min_prefix_len: int = 0,
         max_prefix_len: int | None = None,
-    ) -> list[sqlite3.Row]:
-        query = [
-            "SELECT * FROM entries WHERE model_path = ?",
-            "AND mtp_enabled = ?",
+    ) -> list[Any]:
+        min_len = int(min_prefix_len)
+        max_len = int(max_prefix_len) if max_prefix_len is not None else None
+        hv = str(hidden_variant) if hidden_variant is not None else None
+        th = str(template_hash) if template_hash is not None else None
+        dhi = (
+            str(draft_head_identity)
+            if (trunk_fingerprint is None and draft_head_identity is not None)
+            else None
+        )
+        pfp = (
+            str(policy_fingerprint)
+            if (
+                trunk_fingerprint is None
+                and policy_fingerprint is not None
+                and not _has_decode_only_fp_keys(policy_fingerprint)
+            )
+            else None
+        )
+        rows = [
+            r
+            for r in self._manifest_rows_for_model(
+                model_path=model_path, mtp_enabled=mtp_enabled
+            )
+            if (min_len <= 0 or int(r["prefix_len"]) >= min_len)
+            and (max_len is None or int(r["prefix_len"]) <= max_len)
+            and (hv is None or r["hidden_variant"] == hv)
+            and (th is None or r["template_hash"] == th)
+            and (dhi is None or r["draft_head_identity"] == dhi)
+            and (pfp is None or r["policy_fingerprint"] == pfp)
         ]
-        params: list[Any] = [str(model_path), 1 if mtp_enabled else 0]
-        if min_prefix_len > 0:
-            query.append("AND prefix_len >= ?")
-            params.append(int(min_prefix_len))
-        if max_prefix_len is not None:
-            query.append("AND prefix_len <= ?")
-            params.append(int(max_prefix_len))
-        if hidden_variant is not None:
-            query.append("AND hidden_variant = ?")
-            params.append(str(hidden_variant))
-        if template_hash is not None:
-            query.append("AND template_hash = ?")
-            params.append(str(template_hash))
-        if trunk_fingerprint is None:
-            if draft_head_identity is not None:
-                query.append("AND draft_head_identity = ?")
-                params.append(str(draft_head_identity))
-            if policy_fingerprint is not None and not _has_decode_only_fp_keys(
-                policy_fingerprint
-            ):
-                query.append("AND policy_fingerprint = ?")
-                params.append(str(policy_fingerprint))
-        query.append("ORDER BY prefix_len DESC, last_access_s DESC")
-        with self._connect() as conn:
-            rows = list(conn.execute(" ".join(query), params).fetchall())
         return self._filter_rows_by_identity(
             rows,
             mtp_history_policy=mtp_history_policy,
