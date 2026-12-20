@@ -3049,8 +3049,10 @@ class V3ContinuousScheduler:
             if self.qwen4_capacity is not None:
                 self._refresh_qwen4_reservation_locked()
 
-    def can_convert_qwen4_to_contiguous(self, slot_ids: Sequence[int]) -> bool:
-        """Guard any paged->contiguous layout conversion before allocating rectangular KV."""
+    def can_convert_qwen4_to_contiguous(
+        self, slot_ids: Sequence[int], *, from_paged: bool = True
+    ) -> bool:
+        """Guard paged->contiguous or shared-COW->contiguous layout conversion before allocating rectangular KV."""
         with self._lock:
             capacity = self.qwen4_capacity
             if not isinstance(capacity, Qwen4PagedCapacity):
@@ -3060,35 +3062,49 @@ class V3ContinuousScheduler:
             target = [s for s in active if int(s.slot_id) in id_set]
             if len(target) < 2:
                 return True
-            pg = max(4, int(capacity.page_size_tokens))
-            _, old_shared, old_priv = capacity._dedup_rows(active)
-            old_pool_cap = capacity._paged_pool_cap(
-                active, shared_pages=old_shared, private_pages=old_priv
+            other_active = [s for s in active if int(s.slot_id) not in id_set]
+            target_rect_peak = (
+                Qwen4BatchCapacity.peak(
+                    capacity,
+                    target,
+                    serial=self._serial_peer,
+                    serial_rows=self._serial_rows,
+                    draining=self._draining,
+                )
+                + sum(capacity.slot_reserved_bytes(s) for s in other_active)
             )
-            old_pool_rows = (old_pool_cap + old_shared) * pg
-            target_lanes = capacity._effective_batch_lanes(target)
-            rect_rows = target_lanes * max(
-                (int(getattr(s, "reserved_tokens", 0) or 0) for s in target),
-                default=0,
-            )
-            overlap_rows = old_pool_rows + rect_rows
-            if self._serial_peer and not self._serial_rows:
-                overlap_rows += 2 * capacity.context_rows
-            elif self._serial_peer:
-                overlap_rows += self._serial_rows
-            fixed_lanes = max(capacity._effective_batch_lanes(active), target_lanes)
-            overlap_peak = (
-                overlap_rows * capacity.bytes_per_row
-                + (fixed_lanes + int(self._serial_peer)) * capacity.fixed_bytes
-            )
-            rect_peak = Qwen4BatchCapacity.peak(
-                capacity,
-                active,
-                serial=self._serial_peer,
-                serial_rows=self._serial_rows,
-                draining=self._draining,
-            )
-            need_peak = max(overlap_peak, rect_peak)
+            if from_paged:
+                pg = max(4, int(capacity.page_size_tokens))
+                _, old_shared, old_priv = capacity._dedup_rows(active)
+                old_pool_cap = capacity._paged_pool_cap(
+                    active, shared_pages=old_shared, private_pages=old_priv
+                )
+                old_pool_rows = (old_pool_cap + old_shared) * pg
+                target_lanes = capacity._effective_batch_lanes(target)
+                rect_rows = target_lanes * max(
+                    (int(getattr(s, "reserved_tokens", 0) or 0) for s in target),
+                    default=0,
+                )
+                overlap_rows = old_pool_rows + rect_rows
+                if self._serial_peer and not self._serial_rows:
+                    overlap_rows += 2 * capacity.context_rows
+                elif self._serial_peer:
+                    overlap_rows += self._serial_rows
+                fixed_lanes = max(capacity._effective_batch_lanes(active), target_lanes)
+                overlap_peak = (
+                    overlap_rows * capacity.bytes_per_row
+                    + (fixed_lanes + int(self._serial_peer)) * capacity.fixed_bytes
+                )
+                all_rect_peak = Qwen4BatchCapacity.peak(
+                    capacity,
+                    active,
+                    serial=self._serial_peer,
+                    serial_rows=self._serial_rows,
+                    draining=self._draining,
+                )
+                need_peak = max(overlap_peak, target_rect_peak, all_rect_peak)
+            else:
+                need_peak = target_rect_peak
             if need_peak > capacity.budget_bytes:
                 return False
             if capacity.growth_guard is None:
@@ -3100,10 +3116,18 @@ class V3ContinuousScheduler:
                     self._serial_rows or capacity.context_rows,
                     unread + QWEN4_SOLO_GROWTH_ROWS,
                 )
+                base_peak = (
+                    Qwen4BatchCapacity.peak(capacity, target, draining=self._draining)
+                    + sum(capacity.slot_reserved_bytes(s) for s in other_active)
+                )
+                if from_paged:
+                    base_peak = max(
+                        base_peak,
+                        Qwen4BatchCapacity.peak(capacity, active, draining=self._draining),
+                    )
                 guard_peak = max(
                     guard_peak,
-                    Qwen4BatchCapacity.peak(capacity, active, draining=self._draining)
-                    + pending * capacity.bytes_per_row,
+                    base_peak + pending * capacity.bytes_per_row,
                 )
             return bool(capacity.growth_guard(guard_peak, target[0]))
 
@@ -5461,20 +5485,36 @@ class V3ContinuousScheduler:
             joining = [s for s in cohort if s.decode_rounds_run == 0]
         if not joining:
             return [], False, 0
+        merging_cohort, _, isolated_cohort = capacity._partition_ar_sampler_slots(cohort)
         cohort_uses_paged, _ = capacity._uses_paged_layout(cohort)
         if not cohort_uses_paged:
             cohort_id_set = {id(s) for s in cohort}
             other_active = [s for s in active if id(s) not in cohort_id_set]
-            join_peak = (
-                Qwen4BatchCapacity.peak(
-                    capacity,
-                    cohort,
-                    serial=self._serial_peer,
-                    serial_rows=self._serial_rows,
-                    draining=None,
+            if isolated_cohort and len(merging_cohort) >= 2:
+                join_peak = (
+                    Qwen4BatchCapacity.peak(
+                        capacity,
+                        merging_cohort,
+                        serial=self._serial_peer,
+                        serial_rows=self._serial_rows,
+                        draining=None,
+                    )
+                    + sum(
+                        capacity.slot_reserved_bytes(s)
+                        for s in (*isolated_cohort, *other_active)
+                    )
                 )
-                + sum(capacity.slot_reserved_bytes(s) for s in other_active)
-            )
+            else:
+                join_peak = (
+                    Qwen4BatchCapacity.peak(
+                        capacity,
+                        cohort,
+                        serial=self._serial_peer,
+                        serial_rows=self._serial_rows,
+                        draining=None,
+                    )
+                    + sum(capacity.slot_reserved_bytes(s) for s in other_active)
+                )
             return joining, False, join_peak
         merged = self._qwen4_merged_slots_locked(active)
         join_peak = (

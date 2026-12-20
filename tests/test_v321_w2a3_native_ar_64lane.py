@@ -1752,3 +1752,436 @@ def test_r1_p1_5_health_sites_ar_verify_accounting_and_early_ar_refusal() -> Non
     assert st_out["verify_total_rounds"] == 3
     assert st_out["verify_native_rounds"] == 0
     assert st_out["decline_counters"] == {"decline.unbound_cache": 3}
+
+
+# ---------------------------------------------------------------------------
+# 7. R2 P1 Regression: Sampler-Ineligible Slot vs AR Cutoff & Dense Merge Guard
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge() -> None:
+    """R2 P1: 6x768 shared + 1x9 penalty=0.2 + 1x81900 shared on 48 GB Bare-Speed (11.35 GiB, cutoff=8).
+
+    Proves:
+      1. Admission and pre-merge join pricing count ONLY sampler-eligible slots toward
+         ar_cutoff_batch, so the 1 penalty slot cannot push 7 -> 8 to unlock a paged
+         discount; the 81,900-token request is held instead of admitted over budget.
+      2. Even if an isolated penalty or runtime prefill-EOS slot splits 8 -> 7 before
+         first merge, the driver's shared-COW dense-conversion guard keeps the 7 peers
+         in PagedBatchedQSACache instead of allocating an unfunded 7 x 81,920 rectangle.
+      3. With presence_penalty=0.0, all 8 requests still admit within 11.35 GiB,
+         resolve to width 1, and execute together in ONE PagedBatchedQSACache.
+      4. All-eligible B=4 speculative MTP cohorts still merge into contiguous buffers.
+    """
+    from mtplx.batching.admission import (
+        Qwen4BatchCapacity,
+        Qwen4PagedCapacity,
+        qwen4_paged_pool_cap,
+        qwen4_slot_native_ar_sampler_eligible,
+    )
+    from mtplx.batching.v3_scheduler import (
+        Qwen4ConcurrentBatchCoordinator,
+        V3ContinuousScheduler,
+        V3RequestSpec,
+        V3SchedulerConfig,
+        device_work_profile_for_chip,
+    )
+
+    cfg_35b_bare = {
+        "model_type": "qwen4_exp",
+        "hidden_size": 2560,
+        "num_hidden_layers": 40,
+        "full_attention_interval": 4,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "vocab_size": 248_320,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 48,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 128,
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "num_nextn_predict_layers": 1,
+        "quantization": {"bits": 4},
+    }
+    # 48 GB M5 Max Bare-Speed BF16 Lossless + SSD n-grams -> 11.35 GiB KV budget, max_lanes >= 8.
+    bare_profile = mp.ModelMemoryProfile(
+        config=cfg_35b_bare,
+        model_weights_bytes=int(21.35 * mp.GIB),
+        compute_mode="lossless",
+        has_mtp=True,
+    )
+    dev_m5 = device_work_profile_for_chip("Apple M5 Max")
+    scfg = V3SchedulerConfig.from_memory_plan(
+        ram_gb=48,
+        model_profile=bare_profile,
+        context_len=32_768,
+        device_profile=dev_m5,
+        enable_cow_prefix=True,
+        enable_prefix_coalescing=True,
+        prefill_chunk_tokens=131_072,
+    )
+    assert scfg.max_lanes >= 8
+    assert abs((scfg.total_kv_budget_bytes / mp.GIB) - 11.35) < 0.05
+
+    class _ReducedChannelMtpModel:
+        """Reduced-channel CPU model with real QSACache/PagedBatchedQSACache shapes."""
+
+        args = SimpleNamespace(eos_id=2, vocab_size=8, quantization={"bits": 4})
+
+        class _MiniMtp:
+            def __init__(self, parent: Any) -> None:
+                self.layers = [SimpleNamespace(is_linear=False)]
+                self._parent = parent
+                self.hyper_connection_mixer = lambda x: x
+
+            def fuse_and_run_history(
+                self, widened: mx.array, _emb: mx.array, cache: list[Any]
+            ) -> None:
+                q = cache[0]
+                t = int(widened.shape[1])
+                if isinstance(q, BatchedQSACache):
+                    a = mx.ones((q.batch_size, 1, t, 1), dtype=mx.bfloat16)
+                    q.write_raw_batched(a[:, 0])
+                    q.update_kv_batched(a, a)
+                else:
+                    n = q.offset + t
+                    a = mx.ones((1, 1, n, 1), dtype=mx.bfloat16)
+                    q.state = (a, a, a[:, 0], a[:, 0, : n // 4])
+
+            def fuse_and_run(
+                self, widened: mx.array, emb: mx.array, cache: list[Any]
+            ) -> mx.array:
+                self.fuse_and_run_history(widened, emb, cache)
+                return widened
+
+            def __call__(
+                self, widened: mx.array, emb: mx.array, cache: list[Any], lm_head: Any
+            ) -> tuple[mx.array, mx.array]:
+                self.fuse_and_run_history(widened, emb, cache)
+                logits = mx.broadcast_to(
+                    mx.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+                    (*widened.shape[:-1], 8),
+                )
+                return logits, widened
+
+        def __init__(self) -> None:
+            self.model = SimpleNamespace(
+                fa_idx=0,
+                layers=[SimpleNamespace(is_linear=False)],
+                _last_widened=None,
+                _ple_stage_idxs=(),
+                embed_tokens=lambda tok: mx.zeros((*tok.shape, 1), dtype=mx.bfloat16),
+                commit_verified_window_batched=self._commit_verified,
+            )
+            self.mtp = self._MiniMtp(self)
+            self.lm_head = lambda h: mx.broadcast_to(
+                mx.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+                (*h.shape[:-1], 8),
+            )
+            self._head_logits = self.lm_head
+
+        @staticmethod
+        def _commit_verified(
+            cache: list[Any],
+            _snaps: Any,
+            *,
+            keep_tokens_per_slot: Sequence[int],
+            verified_tokens: int,
+        ) -> bool:
+            q = cache[0]
+            trims = [int(verified_tokens) - int(k) for k in keep_tokens_per_slot]
+            if any(tr > 0 for tr in trims):
+                q.trim_slots(trims)
+            return True
+
+        def make_cache(self) -> list[Any]:
+            return [QSACache(4)]
+
+        def make_mtp_cache(self) -> list[Any]:
+            return [QSACache(4)]
+
+        def __call__(self, x: mx.array, cache: list[Any]) -> mx.array:
+            q = cache[0]
+            b_sz, t = int(x.shape[0]), int(x.shape[1])
+            self.model._last_widened = mx.zeros((b_sz, t, 1), dtype=mx.bfloat16)
+            if isinstance(q, BatchedQSACache):
+                a = mx.ones((q.batch_size, 1, t, 1), dtype=mx.bfloat16)
+                q.write_raw_batched(a[:, 0])
+                q.update_kv_batched(a, a)
+                mx.eval(
+                    *(
+                        [q.k_pages, q.v_pages, q.raw_pages]
+                        if q.is_paged
+                        else [q.keys, q.values, q.raw_keys]
+                    )
+                )
+            else:
+                n = q.offset + t
+                a = mx.ones((1, 1, n, 1), dtype=mx.bfloat16)
+                q.state = (a, a, a[:, 0], a[:, 0, : n // 4])
+            return mx.broadcast_to(
+                mx.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+                (*x.shape, 8),
+            )
+
+    def _build_env() -> tuple[
+        V3ContinuousScheduler,
+        openai_mod._Qwen4BatchedExecutionDriver,
+        Qwen4PagedCapacity,
+    ]:
+        tiny = _ReducedChannelMtpModel()
+        st = SimpleNamespace(
+            model=tiny,
+            lm=tiny,
+            model_id="qwen4-35b-bare-speed",
+            runtime=SimpleNamespace(model_config=cfg_35b_bare),
+            sessions=None,
+            allow_swap=False,
+            v3_scheduler=None,
+            args=SimpleNamespace(generation_mode="mtp"),
+        )
+        dr = openai_mod._Qwen4BatchedExecutionDriver(st, tiny, tiny)
+        assert dr.mtp_planner.ar_cutoff_batch == 8
+        hooks = Qwen4ConcurrentBatchCoordinator(
+            prefill_fn=dr.prefill_fn,
+            batched_decode_fn=dr.batched_decode_fn,
+            free_slot_state_fn=dr.free_slot_state_fn,
+        )
+        sched = V3ContinuousScheduler(
+            config=scfg, hooks=hooks, release_slot_fn=dr.release_slot
+        )
+        cap = Qwen4BatchCapacity.from_plan(
+            scfg,
+            cfg_35b_bare,
+            131_072,
+            growth_guard=lambda peak, _slot: peak <= scfg.total_kv_budget_bytes,
+            ar_cutoff_batch=8,
+        )
+        assert isinstance(cap, Qwen4PagedCapacity)
+        sched.qwen4_capacity = cap
+        st.v3_scheduler = SimpleNamespace(scheduler=sched)
+        return sched, dr, cap
+
+    shared_512 = tuple(10 + (i % 50) for i in range(512))
+
+    def _submit_req(
+        sched: V3ContinuousScheduler,
+        req_id: str,
+        prompt_len: int,
+        *,
+        shared: bool,
+        sampler: SamplerConfig | None = None,
+        has_grammar: bool = False,
+        verify_width: int = 4,
+    ) -> Any:
+        if shared:
+            toks = shared_512 + (70 + (abs(hash(req_id)) % 30),) * (prompt_len - 512)
+        else:
+            toks = (99,) * prompt_len
+        return sched.submit(
+            V3RequestSpec(
+                request_id=req_id,
+                prompt_ids=toks,
+                max_tokens=4096,
+                verify_width=verify_width,
+                has_grammar=has_grammar,
+                shared_prefix_tokens=512 if shared else None,
+                metadata={
+                    "session_id": req_id,
+                    "sampler": sampler,
+                    "generation_kwargs": {
+                        "generation_mode": "mtp",
+                        "session_bank": None,
+                        "commit_prompt_prefix_to_bank": shared,
+                        "commit_final_state_to_bank": False,
+                    },
+                },
+            )
+        )
+
+    # 1. Penalty=0.2 on the 9-token slot: first 7 admit cleanly, 81,900-tok 8th is HELD!
+    sched_pen, dr_pen, cap_pen = _build_env()
+    s_pen_base = SamplerConfig(temperature=0.0)
+    s_pen_02 = SamplerConfig(temperature=0.0, presence_penalty=0.2)
+    for i in range(6):
+        _submit_req(sched_pen, f"s768-{i}", 768, shared=True, sampler=s_pen_base)
+    _submit_req(sched_pen, "pen-9", 9, shared=False, sampler=s_pen_02)
+    # Drive leader + 5 followers + penalty slot through prefill so COW prefix is published & restored.
+    for _ in range(200):
+        sched_pen.step()
+        if len(sched_pen._active) == 7 and all(
+            sl.phase.value == "decode_ready" for sl in sched_pen._active.values()
+        ):
+            break
+    assert len(sched_pen._active) == 7
+    assert sched_pen._reserved_bytes <= cap_pen.budget_bytes
+
+    # Now submit the 81,900-token sharing request (width 4).
+    long_slot = _submit_req(
+        sched_pen, "long-81900", 81_900, shared=True, sampler=s_pen_base
+    )
+    for _ in range(10):
+        sched_pen.step()
+    assert long_slot.request_id not in sched_pen._active, (
+        "81,900-token request must NOT be admitted via a paged AR discount unlocked by a penalty slot"
+    )
+    assert long_slot in sched_pen._waiting
+    assert sched_pen._reserved_bytes <= cap_pen.budget_bytes
+    assert dr_pen._active_cache is None or dr_pen._active_cache[0].batch_size <= 7
+
+    # Verify admission + pre-merge join pricing directly on the 8-slot cohort.
+    probe_long = SimpleNamespace(
+        slot_id=99,
+        prompt_len=81_900,
+        max_tokens=32,
+        tokens_generated=0,
+        verify_width=4,
+        reserved_tokens=cap_pen.reserve_rows(81_900 + 4 + 1),
+        is_terminal=False,
+        has_grammar=False,
+        cohort_key=next(iter(sched_pen._active.values())).cohort_key,
+        cow_view=next(
+            sl.cow_view
+            for sl in sched_pen._active.values()
+            if sl.cow_view is not None and sl.cow_view.lease is not None
+        ),
+        metadata={"sampler": s_pen_base},
+        decode_rounds_run=0,
+    )
+    all_8_pen = [*sched_pen._active.values(), probe_long]
+    assert cap_pen._uses_paged_layout(all_8_pen)[0] is False
+    assert cap_pen.peak(all_8_pen) > cap_pen.budget_bytes
+
+    # Every other sampler/grammar isolation trigger must likewise be excluded from ar_cutoff_batch.
+    for bad_meta, bad_grammar in (
+        ({"sampler": SamplerConfig(temperature=0.0, frequency_penalty=0.2)}, False),
+        ({"sampler": SamplerConfig(temperature=0.0, repetition_penalty=1.1)}, False),
+        ({"sampler": SamplerConfig(temperature=0.0, logit_bias=[(1, 0.5)])}, False),
+        ({"sampler": s_pen_base, "grammar": object()}, False),
+        ({"sampler": s_pen_base}, True),
+    ):
+        bad_slot = SimpleNamespace(
+            slot_id=100,
+            prompt_len=9,
+            max_tokens=32,
+            tokens_generated=0,
+            verify_width=4,
+            reserved_tokens=cap_pen.reserve_rows(14),
+            is_terminal=False,
+            has_grammar=bad_grammar,
+            cohort_key=probe_long.cohort_key,
+            cow_view=None,
+            metadata=bad_meta,
+        )
+        assert qwen4_slot_native_ar_sampler_eligible(bad_slot) is False
+        seven_elig = [
+            sl for sl in sched_pen._active.values() if sl.request_id != "pen-9"
+        ] + [probe_long]
+        assert cap_pen._uses_paged_layout([*seven_elig, bad_slot])[0] is False
+
+    def _prefill_all_unmerged(sched: V3ContinuousScheduler, target_n: int) -> None:
+        for _ in range(200):
+            sched._wake_prefix_followers()
+            sched._admit_waiting()
+            if len(sched._active) == target_n and len(sched._decode_ready) == target_n:
+                return
+            sched._run_one_prefill_chunk()
+            sched._wake_prefix_followers()
+
+    # 2. Belt-and-suspenders in openai.py (_sync_active_cohort):
+    #    Even if 8 slots (6x768 + 1x81900 shared + 1x9 penalty=0.2, OR runtime prefill-EOS
+    #    on the 9-tok slot) reach _decode_cohort_locked unmerged, sampler isolation splits
+    #    8 -> 7 (< cutoff 8) and the driver MUST keep the 7 sharing peers paged instead of
+    #    allocating an unfunded 7 x 81,920 contiguous trunk or draft rectangle!
+    for split_mode in ("presence_penalty", "runtime_eos"):
+        sched_bs, dr_bs, cap_bs = _build_env()
+        # Submit first 7 (6x768 shared + 1x9) and prefill, THEN submit 81,900 shared (exact R2 order).
+        for i in range(6):
+            _submit_req(sched_bs, f"bs768-{i}", 768, shared=True, sampler=s_pen_base)
+        _submit_req(sched_bs, "bs-9", 9, shared=False, sampler=s_pen_base)
+        _prefill_all_unmerged(sched_bs, 7)
+        assert len(sched_bs._active) == 7 and len(sched_bs._decode_ready) == 7
+        _submit_req(sched_bs, "bs-81900", 81_900, shared=True, sampler=s_pen_base)
+        _prefill_all_unmerged(sched_bs, 8)
+        assert len(sched_bs._active) == 8 and len(sched_bs._decode_ready) == 8
+        assert dr_bs._active_cache is None
+
+        # Inject the isolation trigger before first merge!
+        slot_9 = sched_bs._active["bs-9"]
+        if split_mode == "presence_penalty":
+            slot_9.metadata["sampler"] = s_pen_02
+            # Join check MUST also reject the 8-slot cohort once slot_9 has penalty=0.2!
+            with sched_bs._lock:
+                _, join_paged, join_peak = sched_bs._qwen4_pre_merge_join_peak_locked(
+                    list(sched_bs._decode_ready)
+                )
+            assert join_paged is False
+            assert join_peak > cap_bs.budget_bytes
+        else:
+            st_9 = sched_bs.hooks._slot_states[slot_9.slot_id]
+            st_9.extra["stop_token_ids"] = {int(st_9.extra["pending_token"])}
+
+        # Execute the real driver decode cohort (with sampler isolation splitting 8 -> 7).
+        ready_slots = tuple(sched_bs._decode_ready)
+        ready_states = tuple(sched_bs.hooks._slot_states[s.slot_id] for s in ready_slots)
+        seven_ids = tuple(int(s.slot_id) for s in ready_slots if s.request_id != "bs-9")
+        assert sched_bs.can_convert_qwen4_to_contiguous(seven_ids, from_paged=False) is False
+
+        res_bs = dr_bs.batched_decode_fn(ready_states, SimpleNamespace(slots=ready_slots), ())
+        assert len(res_bs) == 8
+        assert dr_bs._active_cache is not None
+        qsa_bs = dr_bs._active_cache[0]
+        assert isinstance(qsa_bs, PagedBatchedQSACache), (
+            f"[{split_mode}] 7-slot over-budget subgroup MUST stay paged, got {type(qsa_bs).__name__}"
+        )
+        assert qsa_bs.batch_size == 7
+        assert qsa_bs.shared_page_count == 2
+        # 2 shared + 6*1 private (768=2*256+256) + 318 private (81900=2*256+318*256) = 326 live pages -> 384 cap
+        # vs 7 * 320 = 2,240 dense pages (12.65 GiB)!
+        assert qsa_bs._pool_cap <= qwen4_paged_pool_cap(2 + 6 * 2 + 319)
+        assert dr_bs._active_mtp_cache is None, (
+            f"[{split_mode}] Must not allocate an unfunded 7 x 81,920 contiguous draft rectangle"
+        )
+
+    # 3. Penalty=0.0 fast path: all 8 admit within 11.35 GiB, resolve to W=1, and stay paged!
+    sched_ok, dr_ok, cap_ok = _build_env()
+    for i in range(6):
+        _submit_req(sched_ok, f"ok768-{i}", 768, shared=True, sampler=s_pen_base)
+    _submit_req(sched_ok, "ok-9", 9, shared=False, sampler=s_pen_base)
+    _prefill_all_unmerged(sched_ok, 7)
+    _submit_req(sched_ok, "ok-81900", 81_900, shared=True, sampler=s_pen_base)
+    _prefill_all_unmerged(sched_ok, 8)
+    assert len(sched_ok._active) == 8 and len(sched_ok._decode_ready) == 8
+    assert sched_ok._reserved_bytes <= cap_ok.budget_bytes
+    assert cap_ok._uses_paged_layout(list(sched_ok._active.values()))[0] is True
+
+    resolved_w = dr_ok.resolve_decode_widths(list(sched_ok._decode_ready))
+    assert len(resolved_w) == 8 and all(w == 1 for w in resolved_w.values())
+
+    assert sched_ok._run_decode_round() is True
+    assert dr_ok._active_cache is not None
+    qsa_ok = dr_ok._active_cache[0]
+    assert isinstance(qsa_ok, PagedBatchedQSACache)
+    assert qsa_ok.batch_size == 8
+    assert qsa_ok.shared_page_count == 2
+    assert dr_ok._active_mtp_cache is None
+
+    # 4. Small all-eligible speculative MTP cohort (B=4, width=4, sharing 512) stays contiguous untouched!
+    sched_m4, dr_m4, cap_m4 = _build_env()
+    for i in range(4):
+        _submit_req(sched_m4, f"m4-{i}", 768, shared=True, sampler=s_pen_base)
+    _prefill_all_unmerged(sched_m4, 4)
+    assert len(sched_m4._active) == 4
+    four_ids = tuple(int(s.slot_id) for s in sched_m4._decode_ready)
+    assert sched_m4.can_convert_qwen4_to_contiguous(four_ids, from_paged=False) is True
+    dr_m4._sync_active_cohort(four_ids)
+    assert dr_m4._active_cache is not None
+    assert type(dr_m4._active_cache[0]) is BatchedQSACache
+    assert dr_m4._active_mtp_cache is not None
+    assert type(dr_m4._active_mtp_cache[0]) is BatchedQSACache

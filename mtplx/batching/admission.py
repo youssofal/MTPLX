@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Callable
@@ -139,6 +140,37 @@ def qwen4_ar_bucket_lanes(n: int) -> int:
         if n_i <= bucket:
             return bucket
     return n_i
+
+
+def qwen4_slot_native_ar_sampler_eligible(slot: Any) -> bool:
+    """True when ``slot`` can run in a native batched AR cohort without sampler isolation.
+
+    Mirrors ``_Qwen4BatchedExecutionDriver._is_gpu_batched_sampleable`` plus the
+    remaining-token guard so admission and pre-merge join pricing never count a
+    grammar- or penalty-isolated slot toward ``ar_cutoff_batch``.
+    """
+    if bool(getattr(slot, "has_grammar", False)):
+        return False
+    meta = getattr(slot, "metadata", None)
+    if isinstance(meta, Mapping):
+        if meta.get("grammar") is not None:
+            return False
+        sampler = meta.get("sampler")
+        if sampler is not None:
+            if float(getattr(sampler, "presence_penalty", 0.0) or 0.0) != 0.0:
+                return False
+            if float(getattr(sampler, "frequency_penalty", 0.0) or 0.0) != 0.0:
+                return False
+            if float(getattr(sampler, "repetition_penalty", 1.0) or 1.0) != 1.0:
+                return False
+            if getattr(sampler, "logit_bias", ()) or ():
+                return False
+    max_tok = getattr(slot, "max_tokens", None)
+    if max_tok is not None:
+        tok_gen = int(getattr(slot, "tokens_generated", 0) or 0)
+        if int(max_tok) - tok_gen < 1:
+            return False
+    return True
 
 
 def qwen4_paged_pool_cap(needed_pages: int, *, min_bucket: int = QWEN4_PAGED_POOL_STEP) -> int:
@@ -360,29 +392,71 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
         private_pages = max(1, total_pages - len(shared_keys))
         return shared_keys, private_pages, total_pages
 
+    @staticmethod
+    def _partition_ar_sampler_slots(
+        slots: list[Any],
+    ) -> tuple[list[Any], list[Any], list[Any]]:
+        """Split ``slots`` into ``(merging_slots, eligible_slots, isolated_slots)``.
+
+        When a cohort mixes sampler-eligible and sampler-ineligible (e.g.
+        presence/frequency penalty or grammar) slots, the driver isolates the
+        ineligible slots onto private ``B=1`` caches before checking AR cutoffs
+        or merging. When all slots are eligible or all are ineligible, no
+        sampler split occurs and ``merging_slots`` is ``slots``.
+        """
+        eligible: list[Any] = []
+        ineligible: list[Any] = []
+        for s in slots:
+            if qwen4_slot_native_ar_sampler_eligible(s):
+                eligible.append(s)
+            else:
+                ineligible.append(s)
+        if eligible and ineligible:
+            return eligible, eligible, ineligible
+        return slots, eligible, []
+
     def _uses_paged_layout(self, slots: list[Any]) -> tuple[bool, set[tuple[int, int]]]:
         """True iff the driver will build or retain ``PagedBatchedQSACache`` for ``slots``."""
         if len(slots) < 2:
             return False, set()
+        merging_slots, eligible_slots, _isolated = self._partition_ar_sampler_slots(slots)
+        if len(merging_slots) < 2:
+            return False, set()
         # Speculative MTP cohorts below the AR cutoff execute on contiguous
         # BatchedQSACache unless already running paged; cohorts at/above
-        # ar_cutoff_batch execute paged AR (W=1).
+        # ar_cutoff_batch execute paged AR (W=1). Count ONLY sampler-eligible
+        # slots (per compatible cohort_key) toward ar_cutoff_batch so an
+        # isolated penalty/grammar slot can never unlock a paged AR discount.
         ar_cutoff = self.ar_cutoff_batch
-        in_ar_regime = ar_cutoff is not None and len(slots) >= max(5, int(ar_cutoff))
+        in_ar_regime = False
+        if ar_cutoff is not None and eligible_slots:
+            cutoff_n = max(5, int(ar_cutoff))
+            by_key: dict[Any, list[Any]] = {}
+            for s in eligible_slots:
+                by_key.setdefault(getattr(s, "cohort_key", None), []).append(s)
+            spec_groups = [
+                grp
+                for grp in by_key.values()
+                if any(int(getattr(s, "verify_width", 1) or 1) > 1 for s in grp)
+            ]
+            if spec_groups:
+                in_ar_regime = all(len(grp) >= cutoff_n for grp in spec_groups)
+            else:
+                in_ar_regime = len(eligible_slots) >= cutoff_n
         already_paged = any(
             isinstance(getattr(s, "metadata", None), dict)
             and bool(s.metadata.get("_qwen4_paged_cohort"))
-            for s in slots
+            for s in merging_slots
         )
         if (
             self.has_mtp
             and not in_ar_regime
             and not already_paged
-            and any(int(getattr(s, "verify_width", 1) or 1) > 1 for s in slots)
+            and any(int(getattr(s, "verify_width", 1) or 1) > 1 for s in merging_slots)
         ):
             return False, set()
         key_counts: dict[tuple[int, int], int] = {}
-        for s in slots:
+        for s in merging_slots:
             s_keys, _, _ = self._slot_pages(s)
             for k in s_keys:
                 key_counts[k] = key_counts.get(k, 0) + 1
@@ -420,10 +494,12 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
     def _dedup_rows(self, slots: list[Any]) -> tuple[int, int, int]:
         pg = max(4, int(self.page_size_tokens))
         _, actually_shared = self._uses_paged_layout(slots)
+        _, _, isolated_slots = self._partition_ar_sampler_slots(slots)
+        isolated_ids = {id(s) for s in isolated_slots}
         private_pages = 0
         for s in slots:
             s_keys, _, total_pages = self._slot_pages(s)
-            shared_here = len(s_keys & actually_shared)
+            shared_here = 0 if id(s) in isolated_ids else len(s_keys & actually_shared)
             private_pages += max(1, total_pages - shared_here)
         shared_pages = len(actually_shared)
         live_rows = (shared_pages + private_pages) * pg
@@ -584,9 +660,24 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
             return 0
         is_paged, actually_shared = self._uses_paged_layout(slots)
         if not is_paged:
-            return Qwen4BatchCapacity.peak(
+            rect_peak = Qwen4BatchCapacity.peak(
                 self, slots, serial=serial, serial_rows=serial_rows, draining=draining
             )
+            if draining is None:
+                merging_slots, _, isolated_slots = self._partition_ar_sampler_slots(slots)
+                if isolated_slots and len(merging_slots) >= 2:
+                    split_peak = (
+                        Qwen4BatchCapacity.peak(
+                            self,
+                            merging_slots,
+                            serial=serial,
+                            serial_rows=serial_rows,
+                            draining=None,
+                        )
+                        + sum(self.slot_reserved_bytes(s) for s in isolated_slots)
+                    )
+                    rect_peak = max(rect_peak, split_peak)
+            return rect_peak
         pg = max(4, int(self.page_size_tokens))
         live_rows, shared_pages, private_pages = self._dedup_rows(slots)
         pool_cap_pages = self._paged_pool_cap(
