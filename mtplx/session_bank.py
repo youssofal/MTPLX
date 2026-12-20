@@ -5744,6 +5744,7 @@ class SessionBank:
         min_prefix_len: int = 0,
         entry_id: str | None = None,
         excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        decode_stream: Any = mx.cpu,
     ) -> Callable[[], Any] | None:
         """Build a bank-detached, thread-safe thunk that reads & decodes one full SSD record.
 
@@ -5789,6 +5790,8 @@ class SessionBank:
             kw["min_prefix_len"] = int(min_prefix_len)
         if getattr(cold, "SUPPORTS_DEFERRED_HIT_ACCOUNTING", False):
             kw["defer_hit_accounting"] = True
+        if decode_stream is not None and getattr(cold, "SUPPORTS_DECODE_STREAM", False):
+            kw["decode_stream"] = decode_stream
         if bool(getattr(cold, "SUPPORTS_EXACT_ROW_FILTERS", False)):
             kw["require_block_draft_ring"] = bool(require_block_draft_ring)
             kw["has_runtime_block_draft_ring"] = _runtime_has_block_draft_ring(
@@ -5845,6 +5848,7 @@ class SessionBank:
         require_mtp_history: bool | None = None,
         require_suffix_token: bool = False,
         excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        decode_stream: Any = mx.cpu,
     ) -> Callable[[], Any] | None:
         """Build a bank-detached, thread-safe thunk that reads & decodes one partial SSD boundary."""
         cold = self.cold_tier
@@ -5896,6 +5900,8 @@ class SessionBank:
             kw["trunk_fingerprint"] = trunk_fingerprint
         if getattr(cold, "SUPPORTS_DEFERRED_HIT_ACCOUNTING", False):
             kw["defer_hit_accounting"] = True
+        if decode_stream is not None and getattr(cold, "SUPPORTS_DECODE_STREAM", False):
+            kw["decode_stream"] = decode_stream
         if require_mtp_history is not None and getattr(cold, "SUPPORTS_REQUIRE_MTP_HISTORY", False):
             kw["require_mtp_history"] = bool(require_mtp_history)
         if getattr(cold, "SUPPORTS_REQUIRE_SUFFIX_TOKEN", False):

@@ -503,7 +503,12 @@ class TreeCodec:
         }
 
 
-def decode_tree(spec: Any, read_tensor: Callable[[str], bytes]) -> Any:
+def decode_tree(
+    spec: Any,
+    read_tensor: Callable[[str], bytes],
+    *,
+    stream: Any = None,
+) -> Any:
     kind = spec.get("kind") if isinstance(spec, dict) else None
     if kind == "none":
         return None
@@ -516,18 +521,26 @@ def decode_tree(spec: Any, read_tensor: Callable[[str], bytes]) -> Any:
     if kind == "str":
         return str(spec["value"])
     if kind == "tuple":
-        return tuple(decode_tree(item, read_tensor) for item in spec.get("items", []))
+        return tuple(
+            decode_tree(item, read_tensor, stream=stream)
+            for item in spec.get("items", [])
+        )
     if kind == "list":
-        return [decode_tree(item, read_tensor) for item in spec.get("items", [])]
+        return [
+            decode_tree(item, read_tensor, stream=stream)
+            for item in spec.get("items", [])
+        ]
     if kind == "dict":
         return {
-            decode_tree(key, read_tensor): decode_tree(value, read_tensor)
+            decode_tree(key, read_tensor, stream=stream): decode_tree(
+                value, read_tensor, stream=stream
+            )
             for key, value in spec.get("items", [])
         }
     if kind == "tensor":
-        return _decode_tensor(spec, read_tensor)
+        return _decode_tensor(spec, read_tensor, stream=stream)
     if kind == "tensor_blocks":
-        return _decode_tensor_blocks(spec, read_tensor)
+        return _decode_tensor_blocks(spec, read_tensor, stream=stream)
     raise ValueError(f"unsupported SessionBank payload spec kind: {kind!r}")
 
 
@@ -999,6 +1012,7 @@ def _decode_boundary_aux_map(
     read_tensor: Callable[[str], bytes],
     *,
     only_positions: set[int] | None = None,
+    stream: Any = None,
 ) -> dict[int, dict[Any, Any]]:
     raw_aux = spec.get("boundary_aux_state")
     if not isinstance(raw_aux, dict) or not raw_aux:
@@ -1011,7 +1025,7 @@ def _decode_boundary_aux_map(
             continue
         if only_positions is not None and pos not in only_positions:
             continue
-        val = decode_tree(aux_spec, read_tensor)
+        val = decode_tree(aux_spec, read_tensor, stream=stream)
         if isinstance(val, dict) and val:
             out[pos] = {_restore_aux_key(k): v for k, v in val.items()}
     return out
@@ -1022,6 +1036,7 @@ def _decode_reply_fold_map(
     read_tensor: Callable[[str], bytes],
     *,
     only_positions: set[int] | None = None,
+    stream: Any = None,
 ) -> dict[int, Any]:
     raw_fold = spec.get("reply_fold_snapshots")
     if not isinstance(raw_fold, dict) or not raw_fold:
@@ -1036,7 +1051,7 @@ def _decode_reply_fold_map(
             continue
         if only_positions is not None and pos not in only_positions:
             continue
-        val = decode_tree(fold_spec, read_tensor)
+        val = decode_tree(fold_spec, read_tensor, stream=stream)
         if isinstance(val, dict) and val:
             out[pos] = ReplyFoldSnapshot.from_dict(val)
     return out
@@ -1047,21 +1062,26 @@ def decode_payload(
     read_tensor: Callable[[str], bytes],
     *,
     include_gdn_boundaries: bool = True,
+    stream: Any = None,
 ) -> DecodedPayload:
     cache_spec = spec["cache_snapshot"]
     cache_snapshot = CacheSnapshot(
-        states=tuple(decode_tree(cache_spec["states"], read_tensor)),
-        meta_states=tuple(decode_tree(cache_spec["meta_states"], read_tensor)),
+        states=tuple(decode_tree(cache_spec["states"], read_tensor, stream=stream)),
+        meta_states=tuple(
+            decode_tree(cache_spec["meta_states"], read_tensor, stream=stream)
+        ),
     )
     mtp_spec = spec.get("mtp_history_snapshot")
     mtp_history_snapshot = None
     if mtp_spec is not None:
         mtp_history_snapshot = CacheSnapshot(
-            states=tuple(decode_tree(mtp_spec["states"], read_tensor)),
-            meta_states=tuple(decode_tree(mtp_spec["meta_states"], read_tensor)),
+            states=tuple(decode_tree(mtp_spec["states"], read_tensor, stream=stream)),
+            meta_states=tuple(
+                decode_tree(mtp_spec["meta_states"], read_tensor, stream=stream)
+            ),
         )
     gdn_boundaries = (
-        decode_gdn_boundaries(spec, read_tensor)
+        decode_gdn_boundaries(spec, read_tensor, stream=stream)
         if include_gdn_boundaries
         else ()
     )
@@ -1071,12 +1091,12 @@ def decode_payload(
     rotatable_positions = tuple(
         sorted({int(p) for p in (spec.get("rotatable_pinned_positions") or ()) if int(p) > 0})
     )
-    boundary_aux_state = _decode_boundary_aux_map(spec, read_tensor)
-    reply_fold_snapshots = _decode_reply_fold_map(spec, read_tensor)
+    boundary_aux_state = _decode_boundary_aux_map(spec, read_tensor, stream=stream)
+    reply_fold_snapshots = _decode_reply_fold_map(spec, read_tensor, stream=stream)
     decoded = DecodedPayload(
         cache_snapshot=cache_snapshot,
-        logits=decode_tree(spec["logits"], read_tensor),
-        hidden=decode_tree(spec["hidden"], read_tensor),
+        logits=decode_tree(spec["logits"], read_tensor, stream=stream),
+        hidden=decode_tree(spec["hidden"], read_tensor, stream=stream),
         mtp_history_snapshot=mtp_history_snapshot,
         gdn_boundaries=gdn_boundaries,
         has_recurrent=bool(spec.get("has_recurrent", False)),
@@ -1098,6 +1118,7 @@ def decode_payload_prefix(
     cache_prefix_len: int,
     mtp_history_prefix_len: int | None = None,
     boundary_prefix_len: int | None = None,
+    stream: Any = None,
 ) -> DecodedPayload:
     """Decode only the SSD payload needed for a sub-prefix restore.
 
@@ -1136,6 +1157,7 @@ def decode_payload_prefix(
             boundary_states,
             read_tensor,
             prefix_len=cache_prefix_len,
+            stream=stream,
         ),
         # Restoring a partial tensor state must not reinstate the original
         # full-prefix offset. Real attention cache state setters derive the
@@ -1143,16 +1165,20 @@ def decode_payload_prefix(
         # the selected boundary below. Sym-INT8 QSA meta carries only
         # (tag, dtype_name, step) with no offset, so preserve it across
         # partial restores to keep BF16 vs FP16 intact.
-        meta_states=_prefix_meta_states_like(cache_spec["meta_states"], read_tensor),
+        meta_states=_prefix_meta_states_like(
+            cache_spec["meta_states"], read_tensor, stream=stream
+        ),
     )
     mtp_spec = spec.get("mtp_history_snapshot")
     mtp_history_snapshot = None
     if mtp_spec is not None:
         if mtp_prefix_len is None:
             mtp_history_snapshot = CacheSnapshot(
-                states=tuple(decode_tree(mtp_spec["states"], read_tensor)),
+                states=tuple(
+                    decode_tree(mtp_spec["states"], read_tensor, stream=stream)
+                ),
                 meta_states=tuple(
-                    decode_tree(mtp_spec["meta_states"], read_tensor)
+                    decode_tree(mtp_spec["meta_states"], read_tensor, stream=stream)
                 ),
             )
         else:
@@ -1161,6 +1187,7 @@ def decode_payload_prefix(
                     mtp_spec["states"],
                     read_tensor,
                     prefix_len=mtp_prefix_len,
+                    stream=stream,
                 ),
                 meta_states=_none_tree_like(mtp_spec["meta_states"]),
             )
@@ -1171,17 +1198,18 @@ def decode_payload_prefix(
                 int(selected_boundary["tokens"]),
                 CacheSnapshot(
                     states=tuple(
-                        decode_tree(item, read_tensor)
+                        decode_tree(item, read_tensor, stream=stream)
                         for item in _spec_items(selected_boundary["states"])
                     ),
                     meta_states=tuple(
-                        decode_tree(item, read_tensor)
+                        decode_tree(item, read_tensor, stream=stream)
                         for item in _spec_items(selected_boundary["meta_states"])
                     ),
                 ),
                 decode_tree(
                     selected_boundary.get("hidden_last") or {"kind": "none"},
                     read_tensor,
+                    stream=stream,
                 ),
             ),
         )
@@ -1199,8 +1227,8 @@ def decode_payload_prefix(
         # These are small final-token tensors and remain useful to callers
         # that reject the partial candidate before it reaches the boundary
         # restore.  They are not the source of the multi-GB hydration.
-        logits=decode_tree(spec["logits"], read_tensor),
-        hidden=decode_tree(spec["hidden"], read_tensor),
+        logits=decode_tree(spec["logits"], read_tensor, stream=stream),
+        hidden=decode_tree(spec["hidden"], read_tensor, stream=stream),
         mtp_history_snapshot=mtp_history_snapshot,
         gdn_boundaries=boundaries,
         has_recurrent=has_recurrent,
@@ -1210,10 +1238,10 @@ def decode_payload_prefix(
         rotatable_pinned_positions=rotatable_positions,
         pinned_preamble=bool(spec.get("pinned_preamble", False)),
         boundary_aux_state=_decode_boundary_aux_map(
-            spec, read_tensor, only_positions=keep_aux_positions
+            spec, read_tensor, only_positions=keep_aux_positions, stream=stream
         ),
         reply_fold_snapshots=_decode_reply_fold_map(
-            spec, read_tensor, only_positions=keep_aux_positions
+            spec, read_tensor, only_positions=keep_aux_positions, stream=stream
         ),
         codec_version=int(spec.get("codec_version", LEGACY_CODEC_SCHEMA_VERSION)),
     )
@@ -1266,6 +1294,7 @@ def decode_gdn_boundaries(
     read_tensor: Callable[[str], bytes],
     *,
     should_abort: Callable[[], bool] | None = None,
+    stream: Any = None,
 ) -> tuple:
     """Decode only the interior recurrent boundaries from a payload spec.
 
@@ -1297,10 +1326,18 @@ def decode_gdn_boundaries(
         decoded = (
             int(record["tokens"]),
             CacheSnapshot(
-                states=tuple(decode_tree(record["states"], read_tensor)),
-                meta_states=tuple(decode_tree(record["meta_states"], read_tensor)),
+                states=tuple(
+                    decode_tree(record["states"], read_tensor, stream=stream)
+                ),
+                meta_states=tuple(
+                    decode_tree(record["meta_states"], read_tensor, stream=stream)
+                ),
             ),
-            decode_tree(record.get("hidden_last") or {"kind": "none"}, read_tensor),
+            decode_tree(
+                record.get("hidden_last") or {"kind": "none"},
+                read_tensor,
+                stream=stream,
+            ),
         )
         arrays: list[Any] = []
         _collect_arrays(decoded, arrays)
@@ -1405,7 +1442,12 @@ def _none_tree_like(spec: Any) -> Any:
     return None
 
 
-def _prefix_meta_states_like(spec: Any, read_tensor: Callable[[str], bytes]) -> Any:
+def _prefix_meta_states_like(
+    spec: Any,
+    read_tensor: Callable[[str], bytes],
+    *,
+    stream: Any = None,
+) -> Any:
     """Blank offset-bearing layer meta_states to ``None`` while preserving
     offset-free layout tags like ``qsa_sym_int8_v1`` across partial restores."""
     kind = spec.get("kind") if isinstance(spec, dict) else None
@@ -1415,7 +1457,7 @@ def _prefix_meta_states_like(spec: Any, read_tensor: Callable[[str], bytes]) -> 
     for item in spec.get("items") or []:
         vals = _flat_string_sequence(item)
         if vals and vals[0] == "qsa_sym_int8_v1":
-            out.append(decode_tree(item, read_tensor))
+            out.append(decode_tree(item, read_tensor, stream=stream))
         else:
             out.append(None)
     return tuple(out) if kind == "tuple" else out
@@ -1427,6 +1469,7 @@ def _decode_cache_states_prefix(
     read_tensor: Callable[[str], bytes],
     *,
     prefix_len: int,
+    stream: Any = None,
 ) -> Any:
     states = _spec_items(states_spec)
     boundary_states = (
@@ -1445,7 +1488,9 @@ def _decode_cache_states_prefix(
             decoded.append(None)
         else:
             decoded.append(
-                _decode_tree_prefix(state_spec, read_tensor, prefix_len=prefix_len)
+                _decode_tree_prefix(
+                    state_spec, read_tensor, prefix_len=prefix_len, stream=stream
+                )
             )
     kind = states_spec.get("kind") if isinstance(states_spec, dict) else None
     return tuple(decoded) if kind == "tuple" else decoded
@@ -1456,53 +1501,83 @@ def _decode_tree_prefix(
     read_tensor: Callable[[str], bytes],
     *,
     prefix_len: int | None,
+    stream: Any = None,
 ) -> Any:
     kind = spec.get("kind") if isinstance(spec, dict) else None
     if kind == "tuple":
         items = spec.get("items") or []
         if spec.get("qsa_layout") == "qsa_sym_int8_v1" and prefix_len is not None and len(items) == 6:
             decoded_items = [
-                _decode_tree_prefix(items[idx], read_tensor, prefix_len=prefix_len)
+                _decode_tree_prefix(
+                    items[idx], read_tensor, prefix_len=prefix_len, stream=stream
+                )
                 for idx in range(5)
             ]
-            pooled_item = None if int(prefix_len) <= 0 else decode_tree(items[5], read_tensor)
+            pooled_item = (
+                None
+                if int(prefix_len) <= 0
+                else decode_tree(items[5], read_tensor, stream=stream)
+            )
             decoded_items.append(pooled_item)
             return tuple(decoded_items)
         return tuple(
-            _decode_tree_prefix(item, read_tensor, prefix_len=prefix_len)
+            _decode_tree_prefix(item, read_tensor, prefix_len=prefix_len, stream=stream)
             for item in items
         )
     if kind == "list":
         return [
-            _decode_tree_prefix(item, read_tensor, prefix_len=prefix_len)
+            _decode_tree_prefix(item, read_tensor, prefix_len=prefix_len, stream=stream)
             for item in spec.get("items") or []
         ]
     if kind == "dict":
         return {
-            _decode_tree_prefix(key, read_tensor, prefix_len=prefix_len):
-            _decode_tree_prefix(value, read_tensor, prefix_len=prefix_len)
+            _decode_tree_prefix(key, read_tensor, prefix_len=prefix_len, stream=stream):
+            _decode_tree_prefix(value, read_tensor, prefix_len=prefix_len, stream=stream)
             for key, value in spec.get("items") or []
         }
     if kind == "tensor_blocks":
         return _decode_tensor_blocks(
-            spec, read_tensor, prefix_len=prefix_len
+            spec, read_tensor, prefix_len=prefix_len, stream=stream
         )
     if kind == "tensor" and prefix_len is not None and "seq_axis" in spec:
-        arr = _decode_tensor(spec, read_tensor)
+        arr = _decode_tensor(spec, read_tensor, stream=stream)
         axis = int(spec["seq_axis"])
         limit = max(0, int(prefix_len))
         if axis < int(arr.ndim) and int(arr.shape[axis]) > limit:
-            slices = [slice(None)] * int(arr.ndim)
-            slices[axis] = slice(0, limit)
-            arr = arr[tuple(slices)]
+            arr = _slice_axis_prefix(arr, axis, limit, stream=stream)
         return arr
-    return decode_tree(spec, read_tensor)
+    return decode_tree(spec, read_tensor, stream=stream)
 
 
-def _array_from_buffer(raw: Any, dtype: str) -> Any:
+def _reshape_array(arr: Any, shape: tuple[int, ...], *, stream: Any = None) -> Any:
+    if stream is not None:
+        return mx.reshape(arr, shape, stream=stream)
+    return mx.reshape(arr, shape)
+
+
+def _slice_axis_prefix(
+    arr: Any, axis: int, limit: int, *, stream: Any = None
+) -> Any:
+    ax = axis if axis >= 0 else int(arr.ndim) + axis
+    if limit >= int(arr.shape[ax]):
+        return arr
+    if stream is None:
+        slices = [slice(None)] * int(arr.ndim)
+        slices[ax] = slice(0, limit)
+        return arr[tuple(slices)]
+    if limit <= 0:
+        target_shape = (*arr.shape[:ax], 0, *arr.shape[ax + 1 :])
+        return mx.zeros(target_shape, dtype=arr.dtype, stream=stream)
+    return mx.split(arr, [limit], axis=ax, stream=stream)[0]
+
+
+def _array_from_buffer(raw: Any, dtype: str, *, stream: Any = None) -> Any:
     """One host copy of ``raw`` (bytes or a byte buffer) into a flat array."""
     if dtype == "bfloat16":
-        return mx.array(np.frombuffer(raw, dtype=np.uint16)).view(mx.bfloat16)
+        raw_u16 = mx.array(np.frombuffer(raw, dtype=np.uint16))
+        if stream is not None:
+            return mx.view(raw_u16, mx.bfloat16, stream=stream)
+        return mx.view(raw_u16, mx.bfloat16)
     np_dtype = _MLX_TO_NUMPY_DTYPE.get(dtype)
     mlx_dtype = _NUMPY_TO_MLX_DTYPE.get(dtype)
     if np_dtype is None or mlx_dtype is None:
@@ -1538,31 +1613,72 @@ def _read_into_buffer(
     return buffer
 
 
-def _decode_tensor(spec: dict[str, Any], read_tensor: Callable[[str], bytes]) -> Any:
+def _decode_tensor(
+    spec: dict[str, Any],
+    read_tensor: Callable[[str], bytes],
+    *,
+    stream: Any = None,
+) -> Any:
     dtype = str(spec["dtype"])
     shape = tuple(int(dim) for dim in spec.get("shape") or [])
     raw = _read_into_buffer(read_tensor, [spec])
     if raw is None:
         raw = read_tensor(str(spec["name"]))
-    arr = _array_from_buffer(raw, dtype)
+    arr = _array_from_buffer(raw, dtype, stream=stream)
     if shape:
-        arr = arr.reshape(shape)
+        arr = _reshape_array(arr, shape, stream=stream)
     return arr
 
 
 def _decode_blocks_from_buffer(
-    blocks: list[dict[str, Any]], dtype: str, read_tensor: Callable[[str], bytes]
+    blocks: list[dict[str, Any]],
+    dtype: str,
+    read_tensor: Callable[[str], bytes],
+    *,
+    stream: Any = None,
 ) -> list[Any] | None:
     """Every block of one tensor in one parallel read and one host copy.
 
     The chunks are views of a single flat array; the concatenate that
-    follows is the only other copy, and it runs on the GPU.
+    follows is the only other copy, and it runs on ``stream`` (or the
+    default device when omitted).
     """
     raw = _read_into_buffer(read_tensor, blocks)
     if raw is None:
         return None
-    flat = _array_from_buffer(raw, dtype)
+    flat = _array_from_buffer(raw, dtype, stream=stream)
     itemsize = int(flat.dtype.size)
+    if stream is not None:
+        if len(blocks) == 1:
+            count = int(blocks[0]["nbytes"]) // itemsize
+            chunk = (
+                flat
+                if int(flat.size) == count
+                else _slice_axis_prefix(flat, 0, count, stream=stream)
+            )
+            shape = blocks[0].get("shape")
+            if shape:
+                chunk = _reshape_array(
+                    chunk, tuple(int(dim) for dim in shape), stream=stream
+                )
+            return [chunk]
+        split_indices: list[int] = []
+        offset = 0
+        for block in blocks:
+            offset += int(block["nbytes"]) // itemsize
+            split_indices.append(offset)
+        if offset == int(flat.size):
+            split_indices.pop()
+        parts = mx.split(flat, split_indices, axis=0, stream=stream)
+        chunks = []
+        for chunk, block in zip(parts, blocks):
+            shape = block.get("shape")
+            if shape:
+                chunk = _reshape_array(
+                    chunk, tuple(int(dim) for dim in shape), stream=stream
+                )
+            chunks.append(chunk)
+        return chunks
     chunks = []
     offset = 0
     for block in blocks:
@@ -1570,7 +1686,7 @@ def _decode_blocks_from_buffer(
         chunk = flat[offset : offset + count]
         shape = block.get("shape")
         if shape:
-            chunk = chunk.reshape(tuple(int(dim) for dim in shape))
+            chunk = _reshape_array(chunk, tuple(int(dim) for dim in shape))
         chunks.append(chunk)
         offset += count
     return chunks
@@ -1581,6 +1697,7 @@ def _decode_tensor_blocks(
     read_tensor: Callable[[str], bytes],
     *,
     prefix_len: int | None = None,
+    stream: Any = None,
 ) -> Any:
     axis = int(spec.get("axis", 2))
     limit = None if prefix_len is None else max(0, int(prefix_len))
@@ -1588,13 +1705,17 @@ def _decode_tensor_blocks(
     if limit is not None:
         blocks = [block for block in blocks if int(block.get("start", 0)) < limit]
     chunks = (
-        _decode_blocks_from_buffer(blocks, str(spec["dtype"]), read_tensor)
+        _decode_blocks_from_buffer(
+            blocks, str(spec["dtype"]), read_tensor, stream=stream
+        )
         if blocks
         else None
     )
     if chunks is None:
         chunks = [
-            _decode_tensor({**block, "dtype": spec["dtype"]}, read_tensor)
+            _decode_tensor(
+                {**block, "dtype": spec["dtype"]}, read_tensor, stream=stream
+            )
             for block in blocks
         ]
     if not chunks:
@@ -1607,18 +1728,21 @@ def _decode_tensor_blocks(
             if dtype_name == "bfloat16"
             else _NUMPY_TO_MLX_DTYPE.get(dtype_name, mx.float32)
         )
+        if stream is not None:
+            return mx.zeros(shape, dtype=empty_dtype, stream=stream)
         return mx.zeros(shape, dtype=empty_dtype)
-    arr = mx.concatenate(chunks, axis=axis)
+    if stream is not None:
+        arr = mx.concatenate(chunks, axis=axis, stream=stream)
+    else:
+        arr = mx.concatenate(chunks, axis=axis)
     shape = tuple(int(dim) for dim in spec.get("shape") or [])
     if limit is not None and axis < len(shape):
         size = min(limit, shape[axis])
         if int(arr.shape[axis]) > size:
-            slices = [slice(None)] * int(arr.ndim)
-            slices[axis] = slice(0, size)
-            arr = arr[tuple(slices)]
+            arr = _slice_axis_prefix(arr, axis, size, stream=stream)
         shape = (*shape[:axis], size, *shape[axis + 1 :])
     if shape:
-        arr = arr.reshape(shape)
+        arr = _reshape_array(arr, shape, stream=stream)
     if len(chunks) > 1:
         # The tensor is built here, and what it was read into goes before the
         # next one is read. The blocks (or the one buffer they are views of)
@@ -1628,12 +1752,15 @@ def _decode_tensor_blocks(
         # blocks it read were still held: the decode peaked at twice the
         # state it restores (window n4l2, 2026-11-12: a 247,546-token
         # follow-up's restore grew 16.1 GB for an 8.66 GB entry and stopped
-        # 3.2 GB past the engine's limit). A buffer the GPU read is let go
-        # when its command buffer completes, which ``eval`` does not wait
-        # for (``one_copy._resize_layer``).
+        # 3.2 GB past the engine's limit). A buffer read by the stream is let
+        # go when its work completes, which ``eval`` does not wait for
+        # (``one_copy._resize_layer``).
         mx.eval(arr)
         del chunks
-        mx.synchronize()
+        if stream is not None:
+            mx.synchronize(stream)
+        else:
+            mx.synchronize()
     return arr
 
 

@@ -1201,6 +1201,7 @@ class SessionBankColdTier:
     SUPPORTS_EXACT_ROW_FILTERS = True
     SUPPORTS_NEAR_EXCLUDED_ENTRY_IDS = True
     SUPPORTS_REJECTED_ENTRY_IDS_OUT = True
+    SUPPORTS_DECODE_STREAM = True
 
     def __init__(
         self,
@@ -2402,6 +2403,7 @@ class SessionBankColdTier:
         excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
         rejected_entry_ids_out: set[str] | None = None,
         defer_hit_accounting: bool = False,
+        decode_stream: Any = None,
     ) -> ColdRestoreRecord | None:
         if self.mode == "off":
             self._set_last_miss("ssd_cache_off")
@@ -2496,6 +2498,7 @@ class SessionBankColdTier:
                         started_s=started,
                         defer_hit_accounting=True,
                         preloaded_payload=info.get("payload"),
+                        decode_stream=decode_stream,
                     )
                 except Exception as exc:
                     self._inc("restore_failures")
@@ -3126,6 +3129,7 @@ class SessionBankColdTier:
         strict_v3: bool = False,
         excluded_entry_ids: set[str] | frozenset[str] | None = None,
         excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+        decode_stream: Any = None,
     ) -> ColdPrefixRestoreRecord | None:
         # min_restore_point: the lowest point the caller can restore at. A
         # hybrid row restores at its newest recurrent boundary at or below
@@ -3558,6 +3562,7 @@ class SessionBankColdTier:
                     strict_v3=eff_strict_v3,
                     preloaded_payload=preloaded_payload,
                     forbid_complete_full=forbid_complete_full,
+                    decode_stream=decode_stream,
                 )
                 if record is not None:
                     return ColdPrefixRestoreRecord(
@@ -5580,6 +5585,7 @@ class SessionBankColdTier:
         strict_v3: bool = False,
         preloaded_payload: dict[str, Any] | None = None,
         forbid_complete_full: bool = False,
+        decode_stream: Any = None,
     ) -> ColdRestoreRecord | None:
         metadata = dict(row)
         token_ids = self._row_token_ids(row)
@@ -5686,6 +5692,7 @@ class SessionBankColdTier:
                 require_committed_mtp=require_committed_mtp,
                 require_suffix_token=require_suffix_token,
                 forbid_complete_full=forbid_complete_full,
+                decode_stream=decode_stream,
             )
         finally:
             staging.release()
@@ -5708,6 +5715,7 @@ class SessionBankColdTier:
         require_committed_mtp: bool = False,
         require_suffix_token: bool = False,
         forbid_complete_full: bool = False,
+        decode_stream: Any = None,
     ) -> ColdRestoreRecord | None:
         payload_spec = payload["payload_spec"]
         if require_committed_mtp and payload_spec.get("mtp_history_snapshot") is None:
@@ -5761,6 +5769,7 @@ class SessionBankColdTier:
                     payload_spec,
                     read_tensor,
                     include_gdn_boundaries=include_gdn_boundaries,
+                    stream=decode_stream,
                 )
             else:
                 if (
@@ -5863,6 +5872,7 @@ class SessionBankColdTier:
                         payload_spec,
                         read_tensor,
                         include_gdn_boundaries=include_gdn_boundaries,
+                        stream=decode_stream,
                     )
                 else:
                     restore_point = (
@@ -5892,6 +5902,7 @@ class SessionBankColdTier:
                         cache_prefix_len=max(0, cache_prefix_len),
                         mtp_history_prefix_len=mtp_history_prefix_len,
                         boundary_prefix_len=boundary_prefix,
+                        stream=decode_stream,
                     )
         else:
             # Exact-prefix restores never rewind below the stored boundary, so
@@ -5900,6 +5911,7 @@ class SessionBankColdTier:
                 payload_spec,
                 read_tensor,
                 include_gdn_boundaries=include_gdn_boundaries,
+                stream=decode_stream,
             )
         restore_s = time.perf_counter() - started_s
         if not defer_hit_accounting:

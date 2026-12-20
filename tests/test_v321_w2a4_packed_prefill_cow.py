@@ -2999,3 +2999,266 @@ def test_r2_post_cancel_prefill_progress_callback_suppressed_in_bridge() -> None
     base = _run_arm("control")
     for arm in ("thread", "event", "callback"):
         assert _run_arm(arm) == base
+
+
+def test_w2a4_ssd_prefetch_worker_pins_codec_ops_to_cpu_stream(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 fix: SSD prefetch workers pin every codec op and sync to mx.cpu without mutating global device."""
+    import collections
+    import inspect
+
+    from mtplx.cache_bank import codec as codec_mod
+    from mtplx.cache_bank.cold_tier import SessionBankColdTier
+    from tests import test_v321_w2a3_native_ar_64lane as ar
+    from tests.test_v32_n6_bank_leak_pins_ssd import CacheSnapshot
+
+    fn = ar.test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge
+    src = (
+        inspect.getsource(fn).split("    # Turn 2:")[0]
+        + "    return sched, driver, bank, cow_store, t1_prompts, _spec\n"
+    )
+    setup_src = src.replace(
+        "bank = SessionBank(",
+        'bank = SessionBank(cold_tier=cold, execution_profile_digest="cpu", kv_layout="token_major", compute_mode="lossless", ',
+    )
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "bank",
+        mode="on",
+        max_bytes=128 << 20,
+        min_prefix_tokens=256,
+    )
+    drv = None
+    initial_device = mx.default_device()
+    phase = "setup"
+    record_owner = False
+    op_records: dict[str, list[tuple[str, Any, str]]] = collections.defaultdict(list)
+    forbidden_calls: list[tuple[str, str]] = []
+    implicit_slice_hits: list[tuple[str, int, str]] = []
+    codec_src_lines = inspect.getsourcelines(codec_mod)[0]
+    codec_slice_linenos = {
+        idx
+        for idx, line in enumerate(codec_src_lines, 1)
+        if "arr[tuple(slices)]" in line or "flat[offset : offset + count]" in line
+    }
+    assert len(codec_slice_linenos) == 2
+
+    def _should_record() -> bool:
+        return record_owner or threading.current_thread().name.startswith("mtplx-ssd-prefetch")
+
+    def _wrap_stream_kw_op(name: str, orig: Any) -> Any:
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            if _should_record():
+                assert mx.default_device() == initial_device
+                op_records[phase].append(
+                    (name, kwargs.get("stream"), threading.current_thread().name)
+                )
+            return orig(*args, **kwargs)
+
+        return _wrapped
+
+    orig_sync = mx.synchronize
+
+    def _wrapped_sync(*args: Any, **kwargs: Any) -> Any:
+        if _should_record():
+            assert mx.default_device() == initial_device
+            stream_arg = args[0] if args else kwargs.get("stream")
+            op_records[phase].append(
+                ("synchronize", stream_arg, threading.current_thread().name)
+            )
+        return orig_sync(*args, **kwargs)
+
+    def _forbid(name: str) -> Any:
+        def _fail(*_args: Any, **_kwargs: Any) -> Any:
+            forbidden_calls.append((name, threading.current_thread().name))
+            raise AssertionError(f"forbidden global stream/device call {name}")
+
+        return _fail
+
+    with monkeypatch.context() as mp:
+        for op_name in ("concatenate", "reshape", "view", "split", "zeros"):
+            mp.setattr(mx, op_name, _wrap_stream_kw_op(op_name, getattr(mx, op_name)))
+        mp.setattr(mx, "synchronize", _wrapped_sync)
+        for bad_name in ("stream", "set_default_device", "set_default_stream"):
+            mp.setattr(mx, bad_name, _forbid(bad_name))
+
+        def _worker_trace(frame: Any, event: str, _arg: Any) -> Any:
+            if not threading.current_thread().name.startswith("mtplx-ssd-prefetch"):
+                return None
+            if (
+                event == "line"
+                and frame.f_code.co_filename == codec_mod.__file__
+                and frame.f_lineno in codec_slice_linenos
+            ):
+                implicit_slice_hits.append((phase, frame.f_lineno, threading.current_thread().name))
+            return _worker_trace
+
+        threading.settrace(_worker_trace)
+        try:
+            ns = dict(vars(ar), cold=cold)
+            exec(setup_src, ns)
+            mx.random.seed(410)
+            sched, drv, bank, _cow, prompts, spec = ns[fn.__name__]()
+            assert cold.flush(timeout_s=5)
+            bank.clear()
+
+            sl = sched.submit(
+                spec("cpu-s0", "agent-0", prompts[0] + tuple(range(1, 169)) + (91,) * 200, out=8)
+            )
+            sl.slot_id = 31
+            st = Qwen4SlotExecutionState(
+                slot_id=sl.slot_id, request_id=sl.request_id, prompt_len=sl.prompt_len
+            )
+            ident = drv._session_bank_identity(sl)
+
+            # 1. Exact 600-token worker restore.
+            phase = "exact_600"
+            assert drv.maybe_prefetch_ssd(sl)
+            exact_ticket = drv._ssd_prefetch_inflight[sl.slot_id]
+            assert exact_ticket.done.wait(5)
+            assert exact_ticket.error is None and exact_ticket.result is not None
+            assert len(exact_ticket.result.token_ids) == 600
+
+            # 2. Flush a 768-token recurrent boundary and verify partial worker restore.
+            phase = "flush_768"
+            c2 = drv.model.make_cache()
+            shared_768 = sl.prompt_ids[:768]
+            _ = drv.model(mx.array([shared_768]), cache=c2)
+            boundary = CacheSnapshot(states=(None, tuple(c2[1].state)), meta_states=(None, None))
+            new_ids = shared_768 + (42,) * 256
+            logits = drv.model(mx.array([new_ids[768:]]), cache=c2)
+            bank.checkpoint_budget_bytes = 16 << 20
+            entry = bank.put(
+                runtime=drv.state.runtime,
+                token_ids=new_ids,
+                cache=c2,
+                logits=logits[:, -1:, :],
+                hidden=None,
+                gdn_boundaries=[(768, boundary, None)],
+                **ident,
+            )
+            assert entry is not None and cold.flush(timeout_s=5)
+            bank.clear()
+
+            phase = "partial_768"
+            res1, n1 = drv._restore_v3_best_prefix(
+                slot=sl,
+                slot_state=st,
+                runtime=drv.state.runtime,
+                keys=sl.prompt_ids,
+                bank=bank,
+                slot_has_mtp=False,
+                identity=ident,
+                allow_async_ssd=True,
+            )
+            assert res1 is drv._SSD_PREFETCH_PENDING and n1 == 0
+            partial_ticket = drv._ssd_prefetch_inflight[sl.slot_id]
+            assert partial_ticket.kind == "partial" and partial_ticket.done.wait(5)
+            assert partial_ticket.error is None and partial_ticket.result is not None
+            res2, n2 = drv._restore_v3_best_prefix(
+                slot=sl,
+                slot_state=st,
+                runtime=drv.state.runtime,
+                keys=sl.prompt_ids,
+                bank=bank,
+                slot_has_mtp=False,
+                identity=ident,
+                allow_async_ssd=True,
+            )
+            assert res2 is not None and n2 == 768
+
+            for restore_phase in ("exact_600", "partial_768"):
+                recs = op_records[restore_phase]
+                counts = collections.Counter(name for name, _, _ in recs)
+                for required_op in ("concatenate", "synchronize", "reshape", "view", "split"):
+                    assert counts[required_op] > 0, (restore_phase, counts)
+                unpinned = [r for r in recs if r[1] != mx.cpu]
+                assert unpinned == [], f"{restore_phase} emitted unpinned ops: {unpinned}"
+
+            # 3. Direct codec prefix trim + seq_axis tensor slice + empty zeros on mx.cpu vs default.
+            bf16_blocks = mx.random.normal((1, 2, 768, 8)).astype(mx.bfloat16)
+            seq_tensor = mx.random.normal((1, 16, 4)).astype(mx.bfloat16)
+            mx.eval(bf16_blocks, seq_tensor)
+            enc = codec_mod.encode_payload(
+                cache_snapshot=CacheSnapshot(states=((bf16_blocks,),), meta_states=(None,)),
+                logits=mx.zeros((1, 4), dtype=mx.float32),
+                hidden=None,
+                mtp_history_snapshot=None,
+                block_size=256,
+            )
+            seq_raw = bytes(memoryview(seq_tensor))
+            enc.tensors["seq_leaf"] = seq_raw
+            enc.spec["cache_snapshot"]["states"]["items"].append(
+                {
+                    "kind": "tensor",
+                    "name": "seq_leaf",
+                    "dtype": "bfloat16",
+                    "shape": [1, 16, 4],
+                    "nbytes": len(seq_raw),
+                    "seq_axis": 1,
+                }
+            )
+            enc.spec["cache_snapshot"]["meta_states"]["items"].append({"kind": "none"})
+
+            phase = "codec_cpu_edge"
+            record_owner = True
+            dec_trim_cpu = codec_mod.decode_payload_prefix(
+                enc.spec, enc.tensors.__getitem__, cache_prefix_len=600, stream=mx.cpu
+            )
+            dec_short_cpu = codec_mod.decode_payload_prefix(
+                enc.spec, enc.tensors.__getitem__, cache_prefix_len=7, stream=mx.cpu
+            )
+            dec_zero_cpu = codec_mod.decode_payload_prefix(
+                enc.spec, enc.tensors.__getitem__, cache_prefix_len=0, stream=mx.cpu
+            )
+            record_owner = False
+
+            edge_recs = op_records["codec_cpu_edge"]
+            edge_counts = collections.Counter(name for name, _, _ in edge_recs)
+            for required_op in ("concatenate", "synchronize", "reshape", "view", "split", "zeros"):
+                assert edge_counts[required_op] > 0, edge_counts
+            assert [r for r in edge_recs if r[1] != mx.cpu] == []
+
+            # Default (owner-thread, stream=None) decode stays unpinned and matches bit-for-bit.
+            phase = "codec_owner_default"
+            record_owner = True
+            dec_trim_owner = codec_mod.decode_payload_prefix(
+                enc.spec, enc.tensors.__getitem__, cache_prefix_len=600
+            )
+            dec_short_owner = codec_mod.decode_payload_prefix(
+                enc.spec, enc.tensors.__getitem__, cache_prefix_len=7
+            )
+            dec_zero_owner = codec_mod.decode_payload_prefix(
+                enc.spec, enc.tensors.__getitem__, cache_prefix_len=0
+            )
+            record_owner = False
+
+            owner_recs = op_records["codec_owner_default"]
+            assert any(r[0] == "concatenate" and r[1] is None for r in owner_recs)
+            assert any(r[0] == "synchronize" and r[1] is None for r in owner_recs)
+            assert dec_trim_cpu.cache_snapshot.states[0][0].shape == (1, 2, 600, 8)
+            assert dec_short_cpu.cache_snapshot.states[0][0].shape == (1, 2, 7, 8)
+            assert dec_short_cpu.cache_snapshot.states[1].shape == (1, 7, 4)
+            assert dec_zero_cpu.cache_snapshot.states[0][0].shape == (1, 2, 0, 8)
+            assert dec_zero_cpu.cache_snapshot.states[1].shape == (1, 0, 4)
+            for lhs, rhs in (
+                (dec_trim_cpu.cache_snapshot.states[0][0], dec_trim_owner.cache_snapshot.states[0][0]),
+                (dec_short_cpu.cache_snapshot.states[0][0], dec_short_owner.cache_snapshot.states[0][0]),
+                (dec_short_cpu.cache_snapshot.states[1], dec_short_owner.cache_snapshot.states[1]),
+            ):
+                assert mx.array_equal(
+                    mx.view(lhs, mx.uint16, stream=mx.cpu),
+                    mx.view(rhs, mx.uint16, stream=mx.cpu),
+                ).item()
+
+            assert forbidden_calls == []
+            assert implicit_slice_hits == []
+            assert mx.default_device() == initial_device
+        finally:
+            threading.settrace(None)
+            if drv is not None:
+                ex = drv._ssd_prefetch_executor
+                drv.close_ssd_prefetch()
+                if ex is not None:
+                    ex.shutdown(wait=True)
+            cold.close(flush=True)
