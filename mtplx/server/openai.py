@@ -37911,7 +37911,16 @@ class _Qwen4BatchedExecutionDriver:
                 deficit = shortfall()
             if deficit > 0:
                 reclaimable_pool, max_layer_compact = self._reclaimable_paged_pool_bytes()
-                if reclaimable_pool > 0 and max_layer_compact <= max(0, _live_room_bytes()):
+                if (
+                    reclaimable_pool > 0
+                    and max_layer_compact <= max(0, _live_room_bytes())
+                    and _system_admission_shortfall_bytes(
+                        _read_system_memory(),
+                        growth_bytes=max_layer_compact,
+                        floor="abort",
+                    )
+                    == 0
+                ):
                     reclaimed = self.compact_active_paged_pool()
                     if reclaimed > 0:
                         held = _held_bytes()
