@@ -64,7 +64,7 @@ _SINGLE_PASS_IQ_MAX_BYTES = 8192
 #: Verify windows the selection serves (the fixed bank runs verify rows only;
 #: the copy lane's compiled windows are 9 to 25 rows, added by ``extend``).
 MIN_ROWS = 1
-MAX_ROWS = 32
+MAX_ROWS = 64
 
 #: Threads per threadgroup (issue #400: at most 256).
 _THREADS = 256

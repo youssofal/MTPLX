@@ -7658,8 +7658,24 @@ def attach_qsa_cow_pages(
     return aligned_tokens
 
 
+def _bucket_pool_cap(needed: int, *, min_bucket: int = 64) -> int:
+    """Round paged pool capacity up in bounded 64-page steps (matching admission pricing)."""
+    from mtplx.batching.admission import qwen4_paged_pool_cap
+
+    return qwen4_paged_pool_cap(needed, min_bucket=min_bucket)
+
+
+def _bucket_max_pages(needed: int, *, min_bucket: int = 16) -> int:
+    """Geometrically bucket paged page_table width (16, 32, 64, 128, ...)."""
+    n = max(1, int(needed))
+    cap = max(1, int(min_bucket))
+    while cap < n:
+        cap <<= 1
+    return cap
+
+
 class PagedBatchedQSACache(BatchedQSACache):
-    """Page-table-indexed COW batched QSA cache (``B = 1..24``).
+    """Page-table-indexed COW batched QSA cache (``B = 1..64``).
 
     Stores physical KV and indexer pages in shared pools:
       - ``k_pages, v_pages``: ``[POOL_CAP, H_kv, P, D]``
@@ -7699,16 +7715,45 @@ class PagedBatchedQSACache(BatchedQSACache):
         self._shared_key_to_page: dict[tuple[int, int], PagedQSAPage] = {}
         self._slot_pages: list[list[int]] = [[] for _ in range(self.batch_size)]
         self._page_table_cache: Optional[mx.array] = None
+        self._page_table_bucket_cache: dict[tuple[int, int, tuple[int, ...]], mx.array] = {}
+        self._scratch_pids: list[int] = []
+        self._native_bucketed: bool = False
 
     def _invalidate_page_table(self) -> None:
         self._page_table_cache = None
+        self._page_table_bucket_cache.clear()
 
-    def page_table_array(self) -> mx.array:
-        if self._page_table_cache is not None:
+    def page_table_array(
+        self,
+        *,
+        min_pages: int = 0,
+        pad_batch: Optional[int] = None,
+        pad_pids: Optional[Sequence[int]] = None,
+    ) -> mx.array:
+        if min_pages <= 0 and pad_batch is None and pad_pids is None:
+            if self._page_table_cache is not None:
+                return self._page_table_cache
+            max_pages = max((len(p) for p in self._slot_pages), default=0)
+            max_pages = max(1, max_pages)
+            rows: list[list[int]] = []
+            for b in range(self.batch_size):
+                p_list = self._slot_pages[b]
+                pad_pid = p_list[-1] if p_list else 0
+                if len(p_list) < max_pages:
+                    rows.append(list(p_list) + [pad_pid] * (max_pages - len(p_list)))
+                else:
+                    rows.append(list(p_list))
+            self._page_table_cache = mx.array(rows, dtype=mx.int32)
             return self._page_table_cache
-        max_pages = max((len(p) for p in self._slot_pages), default=0)
-        max_pages = max(1, max_pages)
-        rows: list[list[int]] = []
+        raw_max = max((len(p) for p in self._slot_pages), default=0)
+        max_pages = max(1, raw_max, int(min_pages))
+        target_b = max(self.batch_size, int(pad_batch)) if pad_batch is not None else self.batch_size
+        pad_tuple = tuple(int(p) for p in (pad_pids or ()))
+        ckey = (max_pages, target_b, pad_tuple)
+        cached = self._page_table_bucket_cache.get(ckey)
+        if cached is not None:
+            return cached
+        rows = []
         for b in range(self.batch_size):
             p_list = self._slot_pages[b]
             pad_pid = p_list[-1] if p_list else 0
@@ -7716,8 +7761,111 @@ class PagedBatchedQSACache(BatchedQSACache):
                 rows.append(list(p_list) + [pad_pid] * (max_pages - len(p_list)))
             else:
                 rows.append(list(p_list))
-        self._page_table_cache = mx.array(rows, dtype=mx.int32)
-        return self._page_table_cache
+        for k in range(target_b - self.batch_size):
+            if k < len(pad_tuple):
+                spid = pad_tuple[k]
+            elif self._scratch_pids:
+                spid = self._scratch_pids[min(k // self.bpp, len(self._scratch_pids) - 1)]
+            else:
+                spid = 0
+            rows.append([spid] * max_pages)
+        arr = mx.array(rows, dtype=mx.int32)
+        self._page_table_bucket_cache[ckey] = arr
+        return arr
+
+    def ensure_tail_pages_writable(
+        self,
+        width: int = 1,
+        *,
+        bucket_pool: bool = True,
+        pad_batch: Optional[int] = None,
+    ) -> mx.array | tuple[mx.array, mx.array]:
+        """Host pre-step for native replay: allocate or COW-copy shared/page-crossing tail pages.
+
+        Returns ``write_pid_0`` (``[B]`` int32) when ``width == 1``, or
+        ``(write_pid_0, write_pid_1)`` when ``width > 1``. When ``bucket_pool`` is
+        True, grows ``POOL_CAP`` geometrically (``64, 128, 256, 512, ...``) once
+        before allocating so pool pointers and compiled shapes stay pinned across
+        replay rounds.
+        """
+        w = max(1, int(width))
+        pg = self.page_size
+        if w > pg:
+            raise ValueError(f"ensure_tail_pages_writable width {w} exceeds page_size {pg}")
+        target_b = max(self.batch_size, int(pad_batch)) if pad_batch is not None else self.batch_size
+        n_pad = target_b - self.batch_size
+        needed_scratch = (n_pad + self.bpp - 1) // self.bpp if n_pad > 0 else 0
+
+        # Pre-count exact new pages (missing tails + COW copies + scratch pages)
+        # so any pool growth jumps directly to the next geometric bucket in 1 step.
+        new_pages = max(0, needed_scratch - len(self._scratch_pids))
+        for b in range(self.batch_size):
+            t0 = int(self.offsets[b])
+            lp0 = t0 // pg
+            lp1 = (t0 + w - 1) // pg
+            slot_list = self._slot_pages[b]
+            n_have = len(slot_list)
+            if lp1 >= n_have:
+                new_pages += (lp1 + 1) - n_have
+            if lp0 < n_have:
+                pid0 = slot_list[lp0]
+                if self._page_immutable[pid0] or self._page_refcounts[pid0] > 1:
+                    new_pages += 1
+            if lp1 != lp0 and lp1 < n_have:
+                pid1 = slot_list[lp1]
+                if self._page_immutable[pid1] or self._page_refcounts[pid1] > 1:
+                    new_pages += 1
+
+        extra_beyond_free = max(0, new_pages - len(self._free_pages))
+        needed_pool = max(1, self._pool_used + extra_beyond_free)
+        if bucket_pool:
+            self._native_bucketed = True
+            target_cap = _bucket_pool_cap(max(self._pool_cap, needed_pool))
+        else:
+            target_cap = max(self._pool_cap, needed_pool)
+        if target_cap > self._pool_cap:
+            self._grow_pool(target_cap, exact=True)
+
+        w0: list[int] = []
+        w1: list[int] = []
+        for b in range(self.batch_size):
+            t0 = int(self.offsets[b])
+            lp0 = t0 // pg
+            lp1 = (t0 + w - 1) // pg
+            p0 = self._ensure_writable_page(b, lp0)
+            p1 = self._ensure_writable_page(b, lp1) if lp1 != lp0 else p0
+            w0.append(p0)
+            w1.append(p1)
+
+        while len(self._scratch_pids) < needed_scratch:
+            self._scratch_pids.append(self._alloc_page(immutable=False))
+        for k in range(n_pad):
+            spid = self._scratch_pids[k // self.bpp]
+            w0.append(spid)
+            w1.append(spid)
+
+        p0_arr = mx.array(w0, dtype=mx.int32)
+        if w <= 1:
+            return p0_arr
+        return p0_arr, mx.array(w1, dtype=mx.int32)
+
+    def replay_page_table(
+        self,
+        *,
+        bucket_pages: bool = True,
+        pad_batch: Optional[int] = None,
+    ) -> mx.array:
+        """Bucketed ``[B_bucket, MAX_PAGES]`` int32 page table for pinned native replay."""
+        raw_max = max((len(p) for p in self._slot_pages), default=0)
+        min_p = _bucket_max_pages(max(1, raw_max)) if bucket_pages else max(1, raw_max)
+        target_b = max(self.batch_size, int(pad_batch)) if pad_batch is not None else self.batch_size
+        n_pad = target_b - self.batch_size
+        pad_pids = (
+            [self._scratch_pids[min(k // self.bpp, len(self._scratch_pids) - 1)] for k in range(n_pad)]
+            if (n_pad > 0 and self._scratch_pids)
+            else None
+        )
+        return self.page_table_array(min_pages=min_p, pad_batch=pad_batch, pad_pids=pad_pids)
 
     def _grow_pool(self, needed_pages: int, *, exact: bool = False) -> None:
         need = max(1, int(needed_pages))
@@ -7728,7 +7876,7 @@ class PagedBatchedQSACache(BatchedQSACache):
             new_cap = need
         else:
             extra = min(max(self.batch_size, 4), 16)
-            new_cap = max(need, cur + extra)
+            new_cap = min(_bucket_pool_cap(need), max(need, cur + extra))
         if self.k_pages is not None:
             grown = mx.zeros((new_cap, *self.k_pages.shape[1:]), dtype=self.k_pages.dtype)
             if cur > 0:
@@ -8119,6 +8267,8 @@ class PagedBatchedQSACache(BatchedQSACache):
                 out.offsets[:previous] = list(existing.offsets)
                 out.pooled_lens[:previous] = list(existing.pooled_lens)
                 out._slot_pages[:previous] = [list(p) for p in existing._slot_pages]
+                out._scratch_pids = list(existing._scratch_pids)
+                out._native_bucketed = bool(existing._native_bucketed)
                 seen_shared.update(out._shared_key_to_pid.keys())
                 needed_pages = out._pool_used - len(out._free_pages)
             else:
@@ -8319,17 +8469,40 @@ class PagedBatchedQSACache(BatchedQSACache):
 
         if ordered_old:
             idx_arr = mx.array(ordered_old, dtype=mx.int32)
-            if self.k_pages is not None:
-                out.k_pages = mx.take(self.k_pages, idx_arr, axis=0)
-            if self.v_pages is not None:
-                out.v_pages = mx.take(self.v_pages, idx_arr, axis=0)
-            if self.raw_pages is not None:
-                out.raw_pages = mx.take(self.raw_pages, idx_arr, axis=0)
-            if self.pooled_pages is not None:
-                out.pooled_pages = mx.take(self.pooled_pages, idx_arr, axis=0)
             n_kept = len(ordered_old)
-            out._pool_cap = n_kept
+            target_cap = _bucket_pool_cap(n_kept) if self._native_bucketed else n_kept
+            pad_pages = max(0, target_cap - n_kept)
+            if self.k_pages is not None:
+                taken = mx.take(self.k_pages, idx_arr, axis=0)
+                out.k_pages = (
+                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
+                    if pad_pages > 0
+                    else taken
+                )
+            if self.v_pages is not None:
+                taken = mx.take(self.v_pages, idx_arr, axis=0)
+                out.v_pages = (
+                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
+                    if pad_pages > 0
+                    else taken
+                )
+            if self.raw_pages is not None:
+                taken = mx.take(self.raw_pages, idx_arr, axis=0)
+                out.raw_pages = (
+                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
+                    if pad_pages > 0
+                    else taken
+                )
+            if self.pooled_pages is not None:
+                taken = mx.take(self.pooled_pages, idx_arr, axis=0)
+                out.pooled_pages = (
+                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
+                    if pad_pages > 0
+                    else taken
+                )
+            out._pool_cap = target_cap
             out._pool_used = n_kept
+            out._native_bucketed = bool(self._native_bucketed)
             out._page_refcounts = [0] * n_kept
             out._page_immutable = [False] * n_kept
             for new_pid, old_pid in enumerate(ordered_old):
@@ -8368,7 +8541,12 @@ class PagedBatchedQSACache(BatchedQSACache):
 
     @property
     def total_live_pages(self) -> int:
-        return sum(1 for rc in self._page_refcounts if rc > 0)
+        scratch = set(self._scratch_pids)
+        return sum(
+            1
+            for pid, rc in enumerate(self._page_refcounts)
+            if rc > 0 and pid not in scratch
+        )
 
     @property
     def shared_page_count(self) -> int:
@@ -11328,7 +11506,18 @@ class Attention(nn.Module):
             kv_lens = [p + int(S) for p in cache.offsets]
             kv_len_arr = mx.array(kv_lens, dtype=mx.int32)
         else:
-            kv_lens = [int(cache.keys.shape[2])]
+            if getattr(cache, "is_paged", False):
+                kv_lens = [
+                    int(
+                        getattr(
+                            cache,
+                            "compiled_kv_cap",
+                            int(cache.page_table_array().shape[1]) * int(cache.page_size),
+                        )
+                    )
+                ]
+            else:
+                kv_lens = [int(cache.keys.shape[2])]
             kv_len_arr = pos_arr + int(S)
         rope_starts = pos_arr
         if cache.rope_delta is not None and self._mrope_axes is not None:
@@ -15316,7 +15505,7 @@ class PLELayer(nn.Module):
             and not self.training
             and _is_gpu_metal_context()
             and hidden.ndim == 3
-            and 1 <= int(hidden.shape[0]) <= 24
+            and 1 <= int(hidden.shape[0]) <= 64
             and 1 <= int(hidden.shape[1]) <= 16
             and hidden.dtype in (mx.bfloat16, mx.float16)
         ):
@@ -15474,7 +15663,7 @@ class DecoderLayer(nn.Module):
         )
         if getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
             rows = int(mixed.size // mixed.shape[-1])
-            if 1 <= rows <= 16:
+            if 1 <= rows <= 64:
                 from mtplx.kernels import moe_grouped_verify
 
                 if moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
@@ -15844,7 +16033,7 @@ class Qwen4ExpTextModel(nn.Module):
                 # concurrent decode rounds while GDN state shapes stay S-invariant.
                 # Prefill and masked/padded forwards stay eager.
                 1 <= h.shape[1] <= 4
-                and 1 <= h.shape[0] <= 24
+                and 1 <= h.shape[0] <= 64
                 and taps is None
                 and ssm_mask is None
                 and _DEFERRED_GDN_PREV_KEEP.get() is None

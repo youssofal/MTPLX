@@ -31,6 +31,9 @@ SUPPORTED_DEPTHS: tuple[int, ...] = (0, 1, 2, 3)
 PRIOR_TRIALS: int = 8
 MAX_POOLED_TRIALS: int = 128
 _MAX_TRACKED_COHORTS: int = 256
+PARK_RATIO_THRESHOLD: float = 0.95
+PARK_MIN_STEPS: int = 128
+PARK_MAX_STEPS: int = 4096
 
 
 def cohort_size_bucket(batch_size: int) -> int:
@@ -47,7 +50,191 @@ def cohort_size_bucket(batch_size: int) -> int:
         return 8
     if b <= 16:
         return 16
-    return 24
+    if b <= 24:
+        return 24
+    if b <= 32:
+        return 32
+    if b <= 48:
+        return 48
+    return 64
+
+
+@dataclass
+class ParkEntry:
+    """Cross-cohort MTP park state for one ``(model_id, bucket)``."""
+
+    model_id: str
+    bucket: int
+    parked_at_batch: int
+    remaining_steps: int
+    park_duration: int
+    mtp_tok_s: float
+    ar_tok_s: float
+    park_count: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model_id": self.model_id,
+            "bucket": self.bucket,
+            "parked_at_batch": self.parked_at_batch,
+            "remaining_steps": self.remaining_steps,
+            "park_duration": self.park_duration,
+            "mtp_tok_s": round(self.mtp_tok_s, 4),
+            "ar_tok_s": round(self.ar_tok_s, 4),
+            "park_count": self.park_count,
+        }
+
+
+class ParkMemory:
+    """Cross-cohort MTP-to-AR park memory keyed by ``(model_id, bucket)``.
+
+    Parks speculative MTP to ``depth=0`` (native AR) whenever measured
+    ``mtp_tok_s < 0.95 * ar_tok_s``, with exponential cooldown
+    (``128..4096`` steps). Any larger batch ``B >= k`` inherits the park
+    immediately without paying cold speculative probe rounds.
+    """
+
+    def __init__(
+        self,
+        *,
+        ratio_threshold: float = PARK_RATIO_THRESHOLD,
+        min_steps: int = PARK_MIN_STEPS,
+        max_steps: int = PARK_MAX_STEPS,
+    ) -> None:
+        self.ratio_threshold = float(ratio_threshold)
+        self.min_steps = max(1, int(min_steps))
+        self.max_steps = max(self.min_steps, int(max_steps))
+        self._lock = threading.RLock()
+        self._entries: dict[tuple[str, int], ParkEntry] = {}
+
+    def record_comparison(
+        self,
+        model_id: str,
+        batch_size: int,
+        *,
+        mtp_tok_s: float,
+        ar_tok_s: float,
+    ) -> bool:
+        """Compare measured MTP vs AR tok/s; park if ``mtp_tok_s < 0.95 * ar_tok_s``."""
+        mid = str(model_id)
+        b = max(1, int(batch_size))
+        bucket = cohort_size_bucket(b)
+        mtp = float(mtp_tok_s)
+        ar = float(ar_tok_s)
+        if not (math.isfinite(mtp) and math.isfinite(ar) and mtp > 0.0 and ar > 0.0):
+            return False
+        key = (mid, bucket)
+        with self._lock:
+            if mtp < self.ratio_threshold * ar:
+                prev = self._entries.get(key)
+                if prev is None:
+                    dur = self.min_steps
+                    count = 1
+                    parked_b = b
+                else:
+                    dur = min(self.max_steps, prev.park_duration * 2)
+                    count = prev.park_count + 1
+                    parked_b = min(prev.parked_at_batch, b)
+                self._entries[key] = ParkEntry(
+                    model_id=mid,
+                    bucket=bucket,
+                    parked_at_batch=parked_b,
+                    remaining_steps=dur,
+                    park_duration=dur,
+                    mtp_tok_s=mtp,
+                    ar_tok_s=ar,
+                    park_count=count,
+                )
+                return True
+            if mtp >= ar:
+                self._entries.pop(key, None)
+            return False
+
+    def park(
+        self,
+        model_id: str,
+        batch_size: int,
+        *,
+        steps: int | None = None,
+        mtp_tok_s: float = 0.0,
+        ar_tok_s: float = 0.0,
+    ) -> ParkEntry:
+        """Explicitly park ``(model_id, bucket)`` at ``batch_size``."""
+        mid = str(model_id)
+        b = max(1, int(batch_size))
+        bucket = cohort_size_bucket(b)
+        dur = self.min_steps if steps is None else max(1, min(self.max_steps, int(steps)))
+        key = (mid, bucket)
+        with self._lock:
+            prev = self._entries.get(key)
+            parked_b = b if prev is None else min(prev.parked_at_batch, b)
+            entry = ParkEntry(
+                model_id=mid,
+                bucket=bucket,
+                parked_at_batch=parked_b,
+                remaining_steps=dur,
+                park_duration=dur,
+                mtp_tok_s=float(mtp_tok_s),
+                ar_tok_s=float(ar_tok_s),
+                park_count=1 if prev is None else prev.park_count + 1,
+            )
+            self._entries[key] = entry
+            return entry
+
+    def is_parked(self, model_id: str, batch_size: int) -> bool:
+        """True if ``model_id`` is parked at this batch size or any smaller ``k <= B``."""
+        mid = str(model_id)
+        b = max(1, int(batch_size))
+        with self._lock:
+            for (entry_mid, _bucket), entry in self._entries.items():
+                if (
+                    entry_mid == mid
+                    and entry.remaining_steps > 0
+                    and entry.parked_at_batch <= b
+                ):
+                    return True
+            return False
+
+    def tick(self, model_id: str, batch_size: int) -> None:
+        """Advance one AR step against the active park entry for ``(model_id, batch_size)``."""
+        mid = str(model_id)
+        b = max(1, int(batch_size))
+        bucket = cohort_size_bucket(b)
+        with self._lock:
+            direct = self._entries.get((mid, bucket))
+            if direct is not None and direct.remaining_steps > 0 and direct.parked_at_batch <= b:
+                direct.remaining_steps -= 1
+                return
+            # Inherited park from a smaller bucket: decrement the closest parked k <= B.
+            best_entry: ParkEntry | None = None
+            for (entry_mid, _eb), entry in self._entries.items():
+                if (
+                    entry_mid == mid
+                    and entry.remaining_steps > 0
+                    and entry.parked_at_batch <= b
+                ):
+                    if best_entry is None or entry.parked_at_batch > best_entry.parked_at_batch:
+                        best_entry = entry
+            if best_entry is not None:
+                best_entry.remaining_steps -= 1
+
+    def clear(self, model_id: str | None = None, bucket: int | None = None) -> None:
+        with self._lock:
+            if model_id is None and bucket is None:
+                self._entries.clear()
+                return
+            dead = [
+                k
+                for k in self._entries
+                if (model_id is None or k[0] == str(model_id))
+                and (bucket is None or k[1] == int(bucket))
+            ]
+            for k in dead:
+                self._entries.pop(k, None)
+
+    def snapshot(self) -> dict[tuple[str, int], dict[str, Any]]:
+        with self._lock:
+            return {k: v.to_dict() for k, v in sorted(self._entries.items())}
 
 
 @dataclass
@@ -152,14 +339,21 @@ class MtpGroupPlanner:
         prior_trials: int = PRIOR_TRIALS,
         max_pooled_trials: int = MAX_POOLED_TRIALS,
         explore_weight: float = 0.03,
+        model_id: str = "default",
+        park_memory: ParkMemory | None = None,
+        ar_cutoff_batch: int | None = None,
     ) -> None:
         self.prior_trials = max(0, int(prior_trials))
         self.max_pooled_trials = max(1, int(max_pooled_trials))
         self.explore_weight = max(0.0, float(explore_weight))
+        self.model_id = str(model_id)
+        self.park_memory = park_memory if park_memory is not None else ParkMemory()
+        self.ar_cutoff_batch = int(ar_cutoff_batch) if ar_cutoff_batch is not None else None
         self._lock = threading.RLock()
         self._pooled: dict[int, dict[int, DepthStats]] = {}
         self._pooled_by_mode: dict[tuple[int, str], dict[int, DepthStats]] = {}
         self._cohorts: OrderedDict[tuple[int, str | None, Any], dict[int, DepthStats]] = OrderedDict()
+        self._mtp_fresh_since_park_check: set[tuple[str, int, str | None]] = set()
         self.priced_observations: int = 0
         self.excluded_first_ticks: int = 0
 
@@ -203,6 +397,39 @@ class MtpGroupPlanner:
             self._cohorts.popitem(last=False)
         return table
 
+    def prefers_ar(
+        self,
+        batch_size: int,
+        *,
+        cohort_key: Any | None = None,
+        mode_key: str | None = None,
+        model_id: str | None = None,
+        ar_cutoff_batch: int | None = None,
+    ) -> bool:
+        """Read-only peek: True when the planner prefers ``depth=0`` AR for ``batch_size``."""
+        b = int(batch_size)
+        if b < 5:
+            return False
+        eff_model = self.model_id if model_id is None else str(model_id)
+        eff_cutoff = self.ar_cutoff_batch if ar_cutoff_batch is None else int(ar_cutoff_batch)
+        bucket = cohort_size_bucket(b)
+        with self._lock:
+            if self.park_memory.is_parked(eff_model, b):
+                return True
+            table = self._cohort_table_locked(bucket, cohort_key, mode_key=mode_key)
+            if eff_cutoff is not None and b >= eff_cutoff:
+                if table[0].trials < 1.0 or all(table[k].trials < 1.0 for k in (1, 2, 3)):
+                    return True
+                best_mtp = max(
+                    (table[k].tokens_per_second for k in (1, 2, 3) if table[k].trials >= 1.0),
+                    default=0.0,
+                )
+                return table[0].tokens_per_second >= best_mtp
+            if table[0].trials >= 1.0 and all(table[k].trials >= 1.0 for k in (1, 2, 3)):
+                best_mtp = max(table[k].tokens_per_second for k in (1, 2, 3))
+                return table[0].tokens_per_second > best_mtp
+            return False
+
     def choose_depth(
         self,
         batch_size: int,
@@ -212,6 +439,8 @@ class MtpGroupPlanner:
         mode_key: str | None = None,
         min_depth: int = 0,
         skip_lower_probe_accept: float | None = None,
+        model_id: str | None = None,
+        ar_cutoff_batch: int | None = None,
     ) -> int:
         """Select the highest-expected-tok/s depth ``K in floor..min(3, max_depth)``."""
 
@@ -219,11 +448,23 @@ class MtpGroupPlanner:
         if cap <= 0:
             return 0
         floor = min(max(0, int(min_depth)), cap)
-        bucket = cohort_size_bucket(batch_size)
+        b = int(batch_size)
+        bucket = cohort_size_bucket(b)
         candidates = tuple(range(floor, cap + 1))
+        eff_model = self.model_id if model_id is None else str(model_id)
+        eff_cutoff = self.ar_cutoff_batch if ar_cutoff_batch is None else int(ar_cutoff_batch)
 
         with self._lock:
             table = self._cohort_table_locked(bucket, cohort_key, mode_key=mode_key)
+            if floor == 0:
+                if self.park_memory.is_parked(eff_model, b):
+                    self.park_memory.tick(eff_model, b)
+                    return 0
+                if eff_cutoff is not None and b >= eff_cutoff:
+                    if table[0].trials < 1.0 or all(
+                        table[k].trials < 1.0 for k in candidates if k >= 1
+                    ):
+                        return 0
             # When requested (e.g. greedy B=2/4), skip cold-compile probes down to
             # K=0 AR / shallow depths once K=cap already demonstrates strong acceptance.
             if (
@@ -274,6 +515,7 @@ class MtpGroupPlanner:
         completion_tokens: int | Sequence[int],
         cohort_key: Any | None = None,
         mode_key: str | None = None,
+        model_id: str | None = None,
     ) -> bool:
         """Record one decode tick's observed ``(drafted, accepted, wall_ms)``.
 
@@ -302,6 +544,7 @@ class MtpGroupPlanner:
         slot_emitted = 1.0 + (accepted_f / float(b))
         bucket = cohort_size_bucket(b)
         norm_mode = None if mode_key is None else str(mode_key)
+        eff_model = self.model_id if model_id is None else str(model_id)
 
         with self._lock:
             pooled = self._pooled_bucket_locked(bucket, mode_key=norm_mode)
@@ -322,6 +565,29 @@ class MtpGroupPlanner:
                     slot_emitted=slot_emitted,
                     wall_ms=w_ms,
                 )
+            fresh_key = (eff_model, bucket, norm_mode)
+            if k > 0:
+                self._mtp_fresh_since_park_check.add(fresh_key)
+            ar_tps = pooled[0].tokens_per_second
+            if pooled[0].trials >= 1.0 and ar_tps > 0.0:
+                tried_mtp = [
+                    pooled[d].tokens_per_second
+                    for d in (1, 2, 3)
+                    if pooled[d].trials >= 1.0 and pooled[d].tokens_per_second > 0.0
+                ]
+                # Require fresh positive-depth MTP evidence to set or renew a park:
+                # pure AR ticks while parked strictly decrement remaining_steps.
+                can_compare = (k > 0) or (
+                    fresh_key in self._mtp_fresh_since_park_check
+                    and not self.park_memory.is_parked(eff_model, b)
+                )
+                if tried_mtp and can_compare:
+                    best_mtp = max(tried_mtp)
+                    if best_mtp < self.park_memory.ratio_threshold * ar_tps or best_mtp >= ar_tps:
+                        self.park_memory.record_comparison(
+                            eff_model, b, mtp_tok_s=best_mtp, ar_tok_s=ar_tps
+                        )
+                        self._mtp_fresh_since_park_check.discard(fresh_key)
             self.priced_observations += 1
         return True
 
@@ -350,10 +616,16 @@ class MtpGroupPlanner:
     def stats(self) -> dict[str, Any]:
         with self._lock:
             return {
+                "model_id": self.model_id,
+                "ar_cutoff_batch": self.ar_cutoff_batch,
                 "prior_trials": self.prior_trials,
                 "priced_observations": self.priced_observations,
                 "excluded_first_ticks": self.excluded_first_ticks,
                 "tracked_cohorts": len(self._cohorts),
+                "parked": {
+                    f"{mid}:{bkt}": entry
+                    for (mid, bkt), entry in self.park_memory.snapshot().items()
+                },
                 "pooled": {
                     bucket: {k: st.to_dict() for k, st in table.items()}
                     for bucket, table in sorted(self._pooled.items())
@@ -365,7 +637,12 @@ __all__ = [
     "DepthStats",
     "MAX_POOLED_TRIALS",
     "MtpGroupPlanner",
+    "PARK_MAX_STEPS",
+    "PARK_MIN_STEPS",
+    "PARK_RATIO_THRESHOLD",
     "PRIOR_TRIALS",
+    "ParkEntry",
+    "ParkMemory",
     "SUPPORTED_DEPTHS",
     "cohort_size_bucket",
 ]

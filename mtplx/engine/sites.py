@@ -408,7 +408,14 @@ def _classify_site_stage(site_name: str) -> str | None:
         or lowered.endswith("_round")
     ):
         return "round"
-    if any(token in lowered for token in ("verify", "decode", "step")):
+    if (
+        any(token in lowered for token in ("verify", "decode", "step"))
+        or lowered in ("ar", "ar_ssd")
+        or lowered.endswith(".ar")
+        or lowered.endswith(".ar_ssd")
+        or ".ar." in lowered
+        or ".ar_ssd." in lowered
+    ):
         return "verify"
     if any(token in lowered for token in ("draft", "propose")):
         return "draft"

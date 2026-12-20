@@ -991,7 +991,7 @@ def test_v3_scheduler_planner_scales_lanes_from_constrained_mac_to_128gb() -> No
         context_window=8192,
     )
     assert big_state.v3_scheduler is not None
-    assert 2 <= big_state.v3_scheduler.max_lanes <= 24
+    assert 2 <= big_state.v3_scheduler.max_lanes <= 64
 
     huge_state = _build_synthetic_state(
         model_type="qwen4",
@@ -1000,7 +1000,7 @@ def test_v3_scheduler_planner_scales_lanes_from_constrained_mac_to_128gb() -> No
         context_window=4096,
     )
     assert huge_state.v3_scheduler is not None
-    assert huge_state.v3_scheduler.max_lanes == 24
+    assert huge_state.v3_scheduler.max_lanes == 64
 
 
 def test_concurrent_ragged_swarm_b4_non_hol_prefix_coalesce_and_zero_env_mutation(

@@ -1852,6 +1852,7 @@ def partition_row_microbatches(
     max_rows: int = MAX_MICROBATCH_ROWS,
     device_profile: DeviceWorkProfile | None = None,
     page_size_tokens: int = 256,
+    effective_widths: Mapping[int, int] | None = None,
 ) -> list[MicrobatchPlan]:
     """Partition active decode/verify slots into compatible, row-bounded microbatches.
 
@@ -1891,7 +1892,12 @@ def partition_row_microbatches(
         current: list[V3Slot] = []
         current_rows = 0
         for slot in ordered:
-            w = max(1, int(slot.verify_width))
+            raw_w = (
+                effective_widths.get(slot.slot_id, slot.verify_width)
+                if effective_widths is not None
+                else slot.verify_width
+            )
+            w = max(1, int(raw_w))
             if current and current_rows + w > row_cap:
                 raw_batches.append((cohort_key, current, row_cap, cb_cap))
                 current = [slot]
@@ -1907,10 +1913,21 @@ def partition_row_microbatches(
     for mb_idx, (cohort_key, mb_slots, row_cap, cb_cap) in enumerate(raw_batches):
         mb_tuple = tuple(mb_slots)
         b = len(mb_tuple)
-        total_rows = sum(max(1, int(s.verify_width)) for s in mb_tuple)
+        widths = [
+            max(
+                1,
+                int(
+                    effective_widths.get(s.slot_id, s.verify_width)
+                    if effective_widths is not None
+                    else s.verify_width
+                ),
+            )
+            for s in mb_tuple
+        ]
+        total_rows = sum(widths)
         slot_inputs: list[RoundSlotInput] = []
         contexts: list[RoundContext] = []
-        for idx, slot in enumerate(mb_tuple):
+        for idx, (slot, eff_w) in enumerate(zip(mb_tuple, widths)):
             rsi = slot.build_round_slot_input(
                 batch_size=b,
                 page_size_tokens=page_size_tokens,
@@ -1925,7 +1942,7 @@ def partition_row_microbatches(
                     phase="decode",
                     prefill_len=slot.prompt_len,
                     prefill_done=slot.prompt_tokens_done,
-                    request_width=max(1, int(slot.verify_width)),
+                    request_width=eff_w,
                     batch_size=b,
                     microbatch_index=mb_idx,
                     microbatch_count=mb_count,
@@ -3032,8 +3049,10 @@ class V3ContinuousScheduler:
             if self.qwen4_capacity is not None:
                 self._refresh_qwen4_reservation_locked()
 
-    def can_convert_qwen4_to_contiguous(self, slot_ids: Sequence[int]) -> bool:
-        """Guard any paged->contiguous layout conversion before allocating rectangular KV."""
+    def can_convert_qwen4_to_contiguous(
+        self, slot_ids: Sequence[int], *, from_paged: bool = True
+    ) -> bool:
+        """Guard paged->contiguous or shared-COW->contiguous layout conversion before allocating rectangular KV."""
         with self._lock:
             capacity = self.qwen4_capacity
             if not isinstance(capacity, Qwen4PagedCapacity):
@@ -3043,31 +3062,49 @@ class V3ContinuousScheduler:
             target = [s for s in active if int(s.slot_id) in id_set]
             if len(target) < 2:
                 return True
-            pg = max(4, int(capacity.page_size_tokens))
-            old_live_rows, old_shared, _ = capacity._dedup_rows(active)
-            old_slack = min(max(len(active), 4), 16)
-            old_pool_rows = old_live_rows + (old_slack + old_shared) * pg
-            rect_rows = len(target) * max(
-                (int(getattr(s, "reserved_tokens", 0) or 0) for s in target),
-                default=0,
+            other_active = [s for s in active if int(s.slot_id) not in id_set]
+            target_rect_peak = (
+                Qwen4BatchCapacity.peak(
+                    capacity,
+                    target,
+                    serial=self._serial_peer,
+                    serial_rows=self._serial_rows,
+                    draining=self._draining,
+                )
+                + sum(capacity.slot_reserved_bytes(s) for s in other_active)
             )
-            overlap_rows = old_pool_rows + rect_rows
-            if self._serial_peer and not self._serial_rows:
-                overlap_rows += 2 * capacity.context_rows
-            elif self._serial_peer:
-                overlap_rows += self._serial_rows
-            overlap_peak = (
-                overlap_rows * capacity.bytes_per_row
-                + (len(active) + int(self._serial_peer)) * capacity.fixed_bytes
-            )
-            rect_peak = Qwen4BatchCapacity.peak(
-                capacity,
-                active,
-                serial=self._serial_peer,
-                serial_rows=self._serial_rows,
-                draining=self._draining,
-            )
-            need_peak = max(overlap_peak, rect_peak)
+            if from_paged:
+                pg = max(4, int(capacity.page_size_tokens))
+                _, old_shared, old_priv = capacity._dedup_rows(active)
+                old_pool_cap = capacity._paged_pool_cap(
+                    active, shared_pages=old_shared, private_pages=old_priv
+                )
+                old_pool_rows = (old_pool_cap + old_shared) * pg
+                target_lanes = capacity._effective_batch_lanes(target)
+                rect_rows = target_lanes * max(
+                    (int(getattr(s, "reserved_tokens", 0) or 0) for s in target),
+                    default=0,
+                )
+                overlap_rows = old_pool_rows + rect_rows
+                if self._serial_peer and not self._serial_rows:
+                    overlap_rows += 2 * capacity.context_rows
+                elif self._serial_peer:
+                    overlap_rows += self._serial_rows
+                fixed_lanes = max(capacity._effective_batch_lanes(active), target_lanes)
+                overlap_peak = (
+                    overlap_rows * capacity.bytes_per_row
+                    + (fixed_lanes + int(self._serial_peer)) * capacity.fixed_bytes
+                )
+                all_rect_peak = Qwen4BatchCapacity.peak(
+                    capacity,
+                    active,
+                    serial=self._serial_peer,
+                    serial_rows=self._serial_rows,
+                    draining=self._draining,
+                )
+                need_peak = max(overlap_peak, target_rect_peak, all_rect_peak)
+            else:
+                need_peak = target_rect_peak
             if need_peak > capacity.budget_bytes:
                 return False
             if capacity.growth_guard is None:
@@ -3079,10 +3116,18 @@ class V3ContinuousScheduler:
                     self._serial_rows or capacity.context_rows,
                     unread + QWEN4_SOLO_GROWTH_ROWS,
                 )
+                base_peak = (
+                    Qwen4BatchCapacity.peak(capacity, target, draining=self._draining)
+                    + sum(capacity.slot_reserved_bytes(s) for s in other_active)
+                )
+                if from_paged:
+                    base_peak = max(
+                        base_peak,
+                        Qwen4BatchCapacity.peak(capacity, active, draining=self._draining),
+                    )
                 guard_peak = max(
                     guard_peak,
-                    Qwen4BatchCapacity.peak(capacity, active, draining=self._draining)
-                    + pending * capacity.bytes_per_row,
+                    base_peak + pending * capacity.bytes_per_row,
                 )
             return bool(capacity.growth_guard(guard_peak, target[0]))
 
@@ -5440,20 +5485,36 @@ class V3ContinuousScheduler:
             joining = [s for s in cohort if s.decode_rounds_run == 0]
         if not joining:
             return [], False, 0
+        merging_cohort, _, isolated_cohort = capacity._partition_ar_sampler_slots(cohort)
         cohort_uses_paged, _ = capacity._uses_paged_layout(cohort)
         if not cohort_uses_paged:
             cohort_id_set = {id(s) for s in cohort}
             other_active = [s for s in active if id(s) not in cohort_id_set]
-            join_peak = (
-                Qwen4BatchCapacity.peak(
-                    capacity,
-                    cohort,
-                    serial=self._serial_peer,
-                    serial_rows=self._serial_rows,
-                    draining=None,
+            if isolated_cohort and len(merging_cohort) >= 2:
+                join_peak = (
+                    Qwen4BatchCapacity.peak(
+                        capacity,
+                        merging_cohort,
+                        serial=self._serial_peer,
+                        serial_rows=self._serial_rows,
+                        draining=None,
+                    )
+                    + sum(
+                        capacity.slot_reserved_bytes(s)
+                        for s in (*isolated_cohort, *other_active)
+                    )
                 )
-                + sum(capacity.slot_reserved_bytes(s) for s in other_active)
-            )
+            else:
+                join_peak = (
+                    Qwen4BatchCapacity.peak(
+                        capacity,
+                        cohort,
+                        serial=self._serial_peer,
+                        serial_rows=self._serial_rows,
+                        draining=None,
+                    )
+                    + sum(capacity.slot_reserved_bytes(s) for s in other_active)
+                )
             return joining, False, join_peak
         merged = self._qwen4_merged_slots_locked(active)
         join_peak = (
@@ -5739,13 +5800,17 @@ class V3ContinuousScheduler:
                 ready = self._reserve_decode_locked(ready)
                 if not ready:
                     return self._draining is not None
-            # Cap total cohort to planner max_lanes; exact runtime width (ZERO padding!).
+            # Cap total cohort to planner max_lanes; resolve eligible AR width (W=1)
+            # BEFORE microbatch partitioning so B=24..64 run in one contiguous batch.
             cohort = ready[: self.config.max_lanes]
+            resolve_fn = getattr(self.hooks, "resolve_decode_widths", None)
+            effective_widths = resolve_fn(cohort) if callable(resolve_fn) else None
             microbatches = partition_row_microbatches(
                 cohort,
                 max_rows=self.config.max_rows_per_microbatch,
                 device_profile=self.config.device_profile,
                 page_size_tokens=self.config.page_size_tokens,
+                effective_widths=effective_widths,
             )
             self.stats.cohort_histogram[len(cohort)] += 1
             if len(microbatches) > 1:
@@ -6762,6 +6827,13 @@ class Qwen4ConcurrentBatchCoordinator:
         owner = getattr(self._batched_decode_fn, "__self__", None)
         ids = getattr(owner, "_active_slot_ids", None)
         return tuple(ids) if ids is not None else None
+
+    def resolve_decode_widths(self, cohort: Sequence[V3Slot]) -> dict[int, int] | None:
+        owner = getattr(self._batched_decode_fn, "__self__", None)
+        resolve_fn = getattr(owner, "resolve_decode_widths", None)
+        if callable(resolve_fn):
+            return resolve_fn(cohort)
+        return None
 
     def prefill_chunk(
         self,

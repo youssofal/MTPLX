@@ -319,7 +319,8 @@ def test_m1_threadgroup_cap_and_64bit_grid_geometry_up_to_24_lanes() -> None:
     assert gdn_rows_fused.THREADS <= M1_MAX_TG_THREADS
     assert gdn_rows_fused.batch_bounds_supported(24, 4, 48, 16, 128, threads=512)
     assert gdn_rows_fused.batch_bounds_supported(24, 4, 48, 16, 128, threads=256)
-    assert not gdn_rows_fused.batch_bounds_supported(25, 4, 48, 16, 128, threads=512)
+    assert gdn_rows_fused.batch_bounds_supported(64, 4, 48, 16, 128, threads=512)
+    assert not gdn_rows_fused.batch_bounds_supported(65, 4, 48, 16, 128, threads=512)
 
 
 # ---------------------------------------------------------------------------
@@ -841,10 +842,13 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
 
     paged_peak = cap.peak(slots_24)
     rect_peak = rect_cap.peak(slots_24)
-    # Honest paged peak: 2x (128 shared + 96 private + 16 bounded pool slack)
+    # Honest paged peak: 2x bucketed pool cap (qwen4_paged_pool_cap(128 shared + 96 private) = 256)
     # + 128 CowPrefixStore pages + 128 single active prefill-handoff buffer
     # + 24 * fixed_bytes (GDN/PLE recurrent state charged PER LANE!).
-    expected_paged_peak = (2 * (128 + 24 * 4 + 16) + 128 + 128) * 256 * cap.bytes_per_row + 24 * cap.fixed_bytes
+    from mtplx.batching.admission import qwen4_paged_pool_cap
+
+    expected_pool_cap = qwen4_paged_pool_cap(128 + 24 * 4)
+    expected_paged_peak = (2 * expected_pool_cap + 128 + 128) * 256 * cap.bytes_per_row + 24 * cap.fixed_bytes
     assert paged_peak == expected_paged_peak
     assert paged_peak < rect_peak / 4, f"Expected >4x COW peak savings, got paged={paged_peak} rect={rect_peak}"
     assert paged_peak <= cap.budget_bytes, (
@@ -956,33 +960,37 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
 
 def test_full_stack_24_lane_widening_and_small_mac_preservation() -> None:
     """Verify every widened constant, native C++ header, microbatch split, and small-Mac bound."""
-    assert MAX_CONCURRENT_LANES == 24
-    assert qsa_rows_attend.MAX_BATCH == 24
-    assert gdn_rows_fused.MAX_BATCH == 24
+    assert MAX_CONCURRENT_LANES == 64
+    assert qsa_rows_attend.MAX_BATCH == 64
+    assert gdn_rows_fused.MAX_BATCH == 64
     assert ple_fast_decode.DEFAULT_MAX_BATCH_FAST_ROWS == 6144
     assert ple_fast_decode.ple_fast_decode_batched_eligible(24, 16, 16) is True
     assert ple_fast_decode.ple_fast_decode_batched_eligible(25, 16, 16) is False
     assert cohort_size_bucket(16) == 16
     assert cohort_size_bucket(17) == 24
     assert cohort_size_bucket(24) == 24
+    assert cohort_size_bucket(32) == 32
+    assert cohort_size_bucket(48) == 48
+    assert cohort_size_bucket(64) == 64
 
     bank = v3_gqa_paged_attend.PagedKvBank(num_pages=4, kv_heads=2, page_size=16, head_dim=64)
     assert bank.max_slots == 24
 
-    # Native C++ headers widened to kMaxBatch = 24 & kMaxCopyTokens = 96 (zero ids[64] overflow traps!).
+    # Native C++ headers widened to kMaxBatch = 64 & kMaxCopyTokens = 256 (zero ids[64] overflow traps!).
     step_h = (REPO_ROOT / "native/engine/batch_mtp_step.h").read_text(encoding="utf-8")
     mtp_h = (REPO_ROOT / "native/engine/batch_mtp.h").read_text(encoding="utf-8")
     copy_h = (REPO_ROOT / "native/engine/batch_mtp_copy.h").read_text(encoding="utf-8")
-    assert "kMaxBatch = 24" in step_h
+    assert "kMaxBatch = 64" in step_h
     assert "kMaxCopyTokens = kMaxBatch * 4" in step_h
     assert "ids[kMaxCopyTokens]" in step_h and "ids[64]" not in step_h
     assert "std::array<int32_t, kMaxCopyTokens> ids" in copy_h and "64> ids" not in copy_h
     for name, text in (("batch_mtp_step.h", step_h), ("batch_mtp.h", mtp_h), ("batch_mtp_copy.h", copy_h)):
         assert not re.search(r"\b(?:n|shape\(0\))\s*>\s*16\b", text), f"Stale >16 cap in {name}"
 
-    # Planner scales cleanly to 24 on 128 GB M5 Max while keeping 16 GB / 24 GB Macs tightly bounded.
+    # Planner scales cleanly above 48 (up to 64) on 128 GB M5 Max while keeping 16 GB / 24 GB Macs tightly bounded.
     prof_35b = ModelMemoryProfile(model_weights_bytes=22 * GIB, config=_qwen4_35b_profile())
-    assert recommended_max_lanes(128, prof_35b, 32_768) == 24
+    assert recommended_max_lanes(128, prof_35b, 32_768) >= 48
+    assert recommended_max_lanes(128, prof_35b, 16_384) == 64
     small_prof = ModelMemoryProfile(model_weights_bytes=12 * GIB, config=_qwen4_35b_profile())
     assert recommended_max_lanes(16, small_prof, 16_384) <= 1
 
@@ -1715,13 +1723,14 @@ def test_r2_p0_1_staggered_ar_join_and_cancel_shrink_layout_pricing_parity() -> 
     assert cap._uses_paged_layout(list(s2._active.values()))[0] is True
     assert s2._reserved_bytes < before_reserved <= cap.budget_bytes
 
-    # Cancel lane 6 too (0 shared COW pages remain across 22 survivors): still stays paged & drops reservation!
+    # Cancel lane 6 too (0 shared COW pages remain across 22 survivors): still stays paged & bounded!
+    # Both 23 and 22 lanes sit in the same 24-lane AR bucket & 64-page pool quantum, so reservation stays <= reserved_23.
     reserved_23 = s2._reserved_bytes
     assert s2.cancel("6")
     _advance(s2, dr2, 22)
     assert dr2._active_cache[0].is_paged and isinstance(dr2._active_cache[0], PagedBatchedQSACache)
     assert cap._uses_paged_layout(list(s2._active.values()))[0] is True
-    assert s2._reserved_bytes < reserved_23 <= cap.budget_bytes
+    assert s2._reserved_bytes <= reserved_23 <= cap.budget_bytes
 
     # Guard prevents unfunded paged -> contiguous conversion on the 22-lane ragged cohort.
     assert s2.can_convert_qwen4_to_contiguous(dr2._active_slot_ids) is False
@@ -1966,10 +1975,13 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
     assert max_rect_sym <= cap_sym.budget_bytes and max_res_sym <= cap_sym.budget_bytes
     assert len(dr_sym._active_slot_ids) == 24 and dr_sym._active_cache[0].is_paged
 
-    # 3. R3 prefill-cancel and 1-token completion variants (23 x 38,912 live rectangle).
+    # 3. R3 prefill-cancel and 1-token completion variants (23 x 38,912 live rectangle, padded to AR bucket 24).
     #    Place budget strictly between 2,048-tok (3,072 rows) and 4,096-tok (5,120 rows)
-    #    headroom above the 23 x 38,912 rectangle, well below the 39,936 growth step.
-    r3_rect_23 = 2 * 23 * 38_912 * cap_sym.bytes_per_row + 23 * cap_sym.fixed_bytes
+    #    headroom above the bucketed 23-slot rectangle, well below the 39,936 growth step.
+    from mtplx.batching.admission import qwen4_ar_bucket_lanes
+
+    r3_lanes_23 = qwen4_ar_bucket_lanes(23)
+    r3_rect_23 = 2 * r3_lanes_23 * 38_912 * cap_sym.bytes_per_row + r3_lanes_23 * cap_sym.fixed_bytes
     r3_budget = r3_rect_23 + cap_sym.fixed_bytes + 4096 * cap_sym.bytes_per_row
     for exit_mode in ("cancel", "one_token"):
         s3, dr3, cap3, _ = _setup(budget_override=r3_budget)
