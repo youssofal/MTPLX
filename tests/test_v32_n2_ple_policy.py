@@ -172,7 +172,7 @@ def test_all_six_flash_next_decisions_scoped_auto_unpin_and_prewarm(
     )
     expected_meta = FLASH_NEXT_ROWS * 5 * 2 * 2
 
-    # G3-gated default (allow_scoped_auto_unpin=False): stays pinned ON until Stage G3 passes,
+    # Explicit opt-out (allow_scoped_auto_unpin=False): stays pinned ON,
     # while prewarm tightening STILL triggers (>= 0.55 * 128 GiB) with cap=0 (no double-spend).
     gated = prg.resolve_ple_pin_policy(
         total_ram_bytes=128 * GIB,
@@ -191,12 +191,11 @@ def test_all_six_flash_next_decisions_scoped_auto_unpin_and_prewarm(
     assert gated.prewarm_tightened is True
     assert gated.prewarm_cap_bytes == 0
 
-    # Activated scoped auto-unpin (allow_scoped_auto_unpin=True): unpins at ALL 3 limits (90/96/112)!
+    # Active post-G3 default (allow_scoped_auto_unpin omitted -> True): unpins at ALL 3 limits (90/96/112)!
     unpinned = prg.resolve_ple_pin_policy(
         total_ram_bytes=128 * GIB,
         model_weights_bytes=weights_bytes,
         ngram_path=fn_path,
-        allow_scoped_auto_unpin=True,
         memory_limit_bytes=limit_gib * GIB,
     )
     assert unpinned.pin_metadata is False
@@ -429,7 +428,6 @@ def test_runtime_preload_policy_propagates_to_both_resolvers_and_open_log(
     dec = rt_mod._apply_preload_ple_pin_policy(
         model_dir,
         total_memory_bytes=128 * GIB,
-        allow_scoped_auto_unpin=True,
     )
     assert dec.pin_metadata is False
     assert rt_mod.pin_metadata_enabled() is False

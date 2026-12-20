@@ -123,17 +123,38 @@ def _write_synthetic_ngram_table(path: Path, *, rows: int = 32) -> Path:
 
 
 class TestOptionBWiredLimitPolicy:
-    def test_untouched_g5_defaults_remain_locked_until_replay_flips_on(self, monkeypatch):
+    def test_option_b_default_uplifts_raised_wired_and_preserves_untouched_g5_defaults(
+        self, monkeypatch
+    ):
         monkeypatch.delenv("MTPLX_ALLOW_RAISED_WIRED_UPLIFT", raising=False)
-        assert mp.DEFAULT_ALLOW_RAISED_WIRED_UPLIFT is False
-        assert mp.raised_wired_uplift_enabled() is False
+        assert mp.DEFAULT_ALLOW_RAISED_WIRED_UPLIFT is True
+        assert mp.raised_wired_uplift_enabled() is True
 
-        # Untouched G5 defaults preserved even with high wired_limit_bytes.
+        # Untouched macOS defaults (wired_limit_bytes=0 or <=75% RAM) stay at 90/144/192 GiB.
         assert mp.usable_engine_bytes(128 * GIB, wired_limit_bytes=0) == 90 * GIB
         assert mp.usable_engine_bytes(128 * GIB, wired_limit_bytes=96 * GIB) == 90 * GIB
-        assert mp.usable_engine_bytes(128 * GIB, wired_limit_bytes=120 * GIB) == 90 * GIB
-        assert mp.usable_engine_bytes(192 * GIB, wired_limit_bytes=180 * GIB) == 144 * GIB
+        assert mp.usable_engine_bytes(192 * GIB, wired_limit_bytes=0) == 144 * GIB
+        assert mp.usable_engine_bytes(192 * GIB, wired_limit_bytes=144 * GIB) == 144 * GIB
+        assert mp.usable_engine_bytes(512 * GIB, wired_limit_bytes=0) == 192 * GIB
         assert mp.usable_engine_bytes(512 * GIB, wired_limit_bytes=400 * GIB) == 192 * GIB
+
+        # Raised iogpu.wired_limit_mb (>75% RAM) uplifts automatically by default under Option B.
+        assert mp.usable_engine_bytes(128 * GIB, wired_limit_bytes=120 * GIB) == 112 * GIB
+        assert mp.usable_engine_bytes(192 * GIB, wired_limit_bytes=180 * GIB) == 176 * GIB
+
+        # Explicit opt-out preserves 90/144 GiB desktop headroom even when wired_limit_bytes is high.
+        assert (
+            mp.usable_engine_bytes(
+                128 * GIB, wired_limit_bytes=120 * GIB, allow_raised_wired_uplift=False
+            )
+            == 90 * GIB
+        )
+        assert (
+            mp.usable_engine_bytes(
+                192 * GIB, wired_limit_bytes=180 * GIB, allow_raised_wired_uplift=False
+            )
+            == 144 * GIB
+        )
 
         # <128 GiB keeps wired_limit_os_margin_bytes behavior untouched.
         assert mp.usable_engine_bytes(32 * GIB, wired_limit_bytes=28 * GIB) == 28 * GIB
@@ -266,10 +287,10 @@ class TestDualCheckExplicitLimitBinding:
             == 0
         )
 
-        # recommended_max_lanes grows when explicit limit lifts above 90 GiB.
-        lanes_90 = mp.recommended_max_lanes(128, profile, 32768)
+        # recommended_max_lanes grows when explicit limit lifts above untouched 90 GiB default.
+        lanes_90 = mp.recommended_max_lanes(128, profile, 32768, wired_limit_bytes=0)
         lanes_112 = mp.recommended_max_lanes(
-            128, profile, 32768, explicit_limit_bytes=112 * GIB
+            128, profile, 32768, explicit_limit_bytes=112 * GIB, wired_limit_bytes=0
         )
         assert lanes_112 > lanes_90 >= 1
 
@@ -281,7 +302,7 @@ class TestDualCheckExplicitLimitBinding:
             has_mtp=True,
             sparse_crossover_tokens=4096,
         )
-        # Option B active at 120 GiB wire -> 112 GiB admitted at 256K!
+        # Option B active by default at 120 GiB wire -> 112 GiB admitted at 256K!
         b_opt_b = mp.plan_unified_admission(
             total_ram_bytes=128 * GIB,
             model_profile=profile,
@@ -289,14 +310,13 @@ class TestDualCheckExplicitLimitBinding:
             lanes=1,
             chunk_size=4096,
             wired_limit_bytes=120 * GIB,
-            allow_raised_wired_uplift=True,
         )
         assert b_opt_b.admitted is True
         assert b_opt_b.usable_engine_bytes == 112 * GIB
         assert b_opt_b.os_headroom_bytes == 16 * GIB
 
-        # Option B inactive (default) -> 90 GiB envelope.
-        b_default = mp.plan_unified_admission(
+        # Option B opt-out -> 90 GiB envelope.
+        b_opt_out = mp.plan_unified_admission(
             total_ram_bytes=128 * GIB,
             model_profile=profile,
             context_len=32768,
@@ -305,8 +325,8 @@ class TestDualCheckExplicitLimitBinding:
             wired_limit_bytes=120 * GIB,
             allow_raised_wired_uplift=False,
         )
-        assert b_default.usable_engine_bytes == 90 * GIB
-        assert b_default.os_headroom_bytes == 38 * GIB
+        assert b_opt_out.usable_engine_bytes == 90 * GIB
+        assert b_opt_out.os_headroom_bytes == 38 * GIB
 
         # headless_max=True agrees on 128 GiB and 512 GiB.
         b_max = mp.plan_unified_admission(
