@@ -26,6 +26,8 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
+from mtplx import qwen4_m4_stage3 as stage3_mod
+from mtplx import runtime as runtime_mod
 from mtplx.kernels import (
     hc_verify_read,
     hc_verify_read_q8,
@@ -222,7 +224,7 @@ def test_hc_verify_read_serves_matrix_and_m16_invariants(monkeypatch: pytest.Mon
                     assert hc_verify_read.serves(qmod, dtype, m, ctx, q8=True) is True
                 assert hc_verify_read.serves(qmod, dtype, 65, ctx, q8=True) is False
             for m in (17, 24, 32, 48, 64):
-                assert hc_verify_read._engaged_dispatch_count(m, hc_verify_read.COMPILED) == 5
+                assert hc_verify_read._engaged_dispatch_count(m, hc_verify_read.COMPILED) == 6
     finally:
         hc_verify_read._STATE.clear()
         hc_verify_read._STATE.update(saved_state)
@@ -242,13 +244,14 @@ def test_hc_verify_read_q8_supported_and_dispatch_counts(monkeypatch: pytest.Mon
             assert hc_verify_read_q8.hc_verify_q8_supported(*geom, 0, dtype) is False
             assert hc_verify_read_q8.hc_verify_q8_supported(*geom, 65, dtype) is False
 
-    # M <= 16 untouched on CPU (NAX off); M = 17..64 strictly 5 launches.
+    # M <= 16 untouched on CPU (NAX off); M = 17..64 uses 6 launches with inject (5 without).
     assert hc_verify_read_q8.hc_verify_q8_dispatch_count(1) == 2
     assert hc_verify_read_q8.hc_verify_q8_dispatch_count(2) == 2
     for m in (3, 8, 16):
         assert hc_verify_read_q8.hc_verify_q8_dispatch_count(m) == 3
     for m in WIDTHS_Q8_WIDE:
-        assert hc_verify_read_q8.hc_verify_q8_dispatch_count(m) == 5
+        assert hc_verify_read_q8.hc_verify_q8_dispatch_count(m) == 6
+        assert hc_verify_read_q8.hc_verify_q8_dispatch_count(m, has_inject=False) == 5
         assert hc_verify_read_q8._resolve_q8_route(m) == (False, False, False)
 
 
@@ -451,87 +454,44 @@ def _wrap_hc_dense_metal(
     return full, threads
 
 
-def _wrap_hc_q8_wide_metal(
-    kind: str,
-    rows: int,
+def _wrap_hc_q8_norm_fallback_metal(
     dtype: Any,
     *,
     hc: int = 4,
     hidden: int = 2048,
-    lowrank: int = 256,
-    has_inject: bool = True,
 ) -> tuple[str, int]:
     st = "bfloat" if dtype == mx.bfloat16 else "half"
     hcd = hc * hidden
-    threads = 256
-    if kind == "norm":
-        hdr = (
-            hc_verify_read_q8._HEADER
-            + f"constant constexpr int HC = {hc};\n"
-            + f"constant constexpr int D = {hidden};\n"
-            + f"constant constexpr int HCD = {hcd};\n"
-            + f"constant constexpr float NORM_EPS = {hc_verify_read_q8._eps_literal(1e-6)};\n"
-            + "#define HC_NORM_PENDING 1\n"
-            + "#define HC_NORM_REG_CACHE 1\n"
-        )
-        params = [
-            f"    const device {st}* x [[buffer(0)]]",
-            f"    const device {st}* block_out [[buffer(1)]]",
-            f"    const device {st}* inject_in [[buffer(2)]]",
-            f"    const device {st}* gamma [[buffer(3)]]",
-            f"    device {st}* written [[buffer(4)]]",
-            f"    device {st}* normed [[buffer(5)]]",
-            "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]",
-            "    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]",
-            "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]",
-            "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]",
-        ]
-        body = hc_verify_read_q8._NORM_SOURCE
-    elif kind == "wide_down_gate":
-        n_total = lowrank + (hc if has_inject else 0)
-        hdr = (
-            hc_verify_read_q8._HEADER
-            + f"constant constexpr int HC __attribute__((unused)) = {hc};\n"
-            + f"constant constexpr int LOWRANK __attribute__((unused)) = {lowrank};\n"
-            + f"constant constexpr int N_TOTAL = {n_total};\n"
-            + f"constant constexpr int ROWS = {rows};\n"
-            + f"constant constexpr float INV_HC = {1.0 / hc!r}f;\n"
-            + f"#define HC_HAS_INJECT {1 if has_inject else 0}\n"
-        )
-        params = [
-            f"    const device {st}* down_raw [[buffer(0)]]",
-            f"    device {st}* small_out [[buffer(1)]]",
-        ]
-        if has_inject:
-            params.append(f"    device {st}* inject_out [[buffer(2)]]")
-        params.append("    uint3 thread_position_in_grid [[thread_position_in_grid]]")
-        body = hc_verify_read_q8._WIDE_DOWN_GATE_SOURCE
-    elif kind == "wide_up_mix":
-        hdr = (
-            hc_verify_read_q8._HEADER
-            + f"constant constexpr int HC = {hc};\n"
-            + f"constant constexpr int D = {hidden};\n"
-            + f"constant constexpr int HCD = {hcd};\n"
-            + f"constant constexpr int ROWS = {rows};\n"
-            + f"constant constexpr float INV_HC = {1.0 / hc!r}f;\n"
-        )
-        params = [
-            f"    const device {st}* up_raw [[buffer(0)]]",
-            f"    const device {st}* normed [[buffer(1)]]",
-            f"    device {st}* mixed [[buffer(2)]]",
-            "    uint3 thread_position_in_grid [[thread_position_in_grid]]",
-        ]
-        body = hc_verify_read_q8._WIDE_UP_MIX_SOURCE
-    else:
-        raise ValueError(kind)
+    threads = hc_verify_read_q8._NORM_THREADS
+    hdr = (
+        hc_verify_read_q8._HEADER
+        + f"constant constexpr int HC = {hc};\n"
+        + f"constant constexpr int D = {hidden};\n"
+        + f"constant constexpr int HCD = {hcd};\n"
+        + f"constant constexpr float NORM_EPS = {hc_verify_read_q8._eps_literal(1e-6)};\n"
+        + "#define HC_NORM_PENDING 1\n"
+        + "#define HC_NORM_REG_CACHE 1\n"
+    )
+    params = [
+        f"    const device {st}* x [[buffer(0)]]",
+        f"    const device {st}* block_out [[buffer(1)]]",
+        f"    const device {st}* inject_in [[buffer(2)]]",
+        f"    const device {st}* gamma [[buffer(3)]]",
+        f"    device {st}* written [[buffer(4)]]",
+        f"    device {st}* normed [[buffer(5)]]",
+        "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]",
+        "    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]",
+        "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]",
+        "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]",
+    ]
     full = (
         f"#include <metal_stdlib>\nusing namespace metal;\nusing T = {st};\n"
         f"{hdr}\n"
         f"[[kernel, max_total_threads_per_threadgroup({threads})]]\n"
-        f"void mtplx_hc_q8_{kind}_check(\n"
+        f"void mtplx_hc_q8_norm_fallback_check(\n"
         + ",\n".join(params)
         + "\n) {\n"
-        + body
+        + hc_verify_read_q8._NORM_SOURCE
         + "\n}\n"
     )
     return full, threads
@@ -539,27 +499,43 @@ def _wrap_hc_q8_wide_metal(
 
 def test_offline_air_hc_dense_and_q8_all_metal_standards() -> None:
     units: list[tuple[str, str, str]] = []
+    # Wide HC kernels (shared by dense M=16..64 and Q8/g64 M=17..64) across
+    # both Qwen4-35B (4, 2048, 256) and Flash-Next (4, 2560, 320) geometries.
+    hc_widths = (16, 17, 24, 32, 48, 64)
     for dtype in (mx.float16, mx.bfloat16):
         stds = _stds_for_dtype(dtype)
         dt_tag = "f16" if dtype == mx.float16 else "bf16"
-        # Dense HC (M=16, 24, 32, 48, 64)
-        for m in WIDTHS_WIDE:
-            for kind, inj in (("norm", True), ("down_gate_inject", True), ("down_gate_inject", False), ("up_mix_from_raw", True)):
-                src, threads = _wrap_hc_dense_metal(kind, m, dtype, inject=inj)
-                lbl = f"hc_dense_{kind}_m{m}_inj{int(inj)}_{dt_tag}"
-                _assert_tg_bounds(src, threads, lbl)
-                for std in stds:
-                    units.append((lbl, std, src))
-        # Q8 HC wide (M=17, 24, 32, 48, 64)
-        for m in WIDTHS_Q8_WIDE:
-            for kind, inj in (("norm", True), ("wide_down_gate", True), ("wide_down_gate", False), ("wide_up_mix", True)):
-                src, threads = _wrap_hc_q8_wide_metal(kind, m, dtype, has_inject=inj)
-                lbl = f"hc_q8_{kind}_m{m}_inj{int(inj)}_{dt_tag}"
-                _assert_tg_bounds(src, threads, lbl)
-                for std in stds:
-                    units.append((lbl, std, src))
+        for hc, width, lowrank in ((4, 2048, 256), (4, 2560, 320)):
+            g_tag = f"d{width}_r{lowrank}"
+            src_n, threads_n = _wrap_hc_dense_metal(
+                "norm", 16, dtype, hc=hc, width=width, lowrank=lowrank, inject=True
+            )
+            lbl_n = f"hc_wide_norm_{g_tag}_{dt_tag}"
+            _assert_tg_bounds(src_n, threads_n, lbl_n)
+            for std in stds:
+                units.append((lbl_n, std, src_n))
+
+            src_qn, threads_qn = _wrap_hc_q8_norm_fallback_metal(dtype, hc=hc, hidden=width)
+            lbl_qn = f"hc_q8_norm_fb_{g_tag}_{dt_tag}"
+            _assert_tg_bounds(src_qn, threads_qn, lbl_qn)
+            for std in stds:
+                units.append((lbl_qn, std, src_qn))
+
+            for m in hc_widths:
+                for kind, inj in (
+                    ("down_gate_inject", True),
+                    ("down_gate_inject", False),
+                    ("up_mix_from_raw", True),
+                ):
+                    src, threads = _wrap_hc_dense_metal(
+                        kind, m, dtype, hc=hc, width=width, lowrank=lowrank, inject=inj
+                    )
+                    lbl = f"hc_wide_{kind}_{g_tag}_m{m}_inj{int(inj)}_{dt_tag}"
+                    _assert_tg_bounds(src, threads, lbl)
+                    for std in stds:
+                        units.append((lbl, std, src))
     compiled = _compile_batch(units)
-    assert compiled == len(units) and compiled >= 100
+    assert compiled == len(units) and compiled >= 180
 
 
 def test_offline_air_moe_grouped_verify_all_metal_standards() -> None:
@@ -896,84 +872,364 @@ def test_moe_staged_nax_rspan60_chunking_proof() -> None:
     assert "r_span" not in src
 
 
-def test_hc_dense_and_q8_cpu_math_exactness_m16_to_m64() -> None:
-    """Verify HC dense (BF16/FP16) and HC Q8/g64 (BF16/FP16) wide path math on CPU."""
+def _cpu_emulate_hc_wide_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bind exact stream-dtype CPU emulators of hc_verify_read's 3 wide Metal kernels.
+
+    Mirrors ``_NORM_SOURCE``, ``_DOWN_GATE_INJECT_SOURCE``, and
+    ``_UP_MIX_FROM_RAW_SOURCE`` operation-for-operation in stream dtype ``T``
+    with the real ``hc_verify_read.sigmoid_table(dtype)`` so ``_run_verify_q8_wide``
+    and ``read_rows`` execute end-to-end on CPU without GPU access.
+    """
+
+    def _norm_shim(hc: int, width: int, lowrank: int, eps: float, pending: bool):
+        def _run(*, inputs, template, output_shapes, output_dtypes, **kw):
+            x_2d, blk_2d, inj_2d, gamma = inputs
+            rows = int(x_2d.shape[0])
+            dtype = x_2d.dtype
+            x_s = x_2d.reshape(rows, hc, width)
+            if pending:
+                prod = blk_2d.reshape(rows, 1, width) * inj_2d.reshape(rows, hc, 1)
+                written_s = x_s + prod
+                written = written_s.reshape(rows, hc * width)
+            else:
+                written_s = x_s
+                written = x_2d
+            unit = mx.fast.rms_norm(written_s, mx.ones((width,), dtype=dtype), eps)
+            normed = (unit * gamma.reshape(1, hc, width)).reshape(rows, hc * width)
+            return (written, normed) if pending else (normed,)
+
+        return _run
+
+    def _down_gate_shim(hc: int, width: int, lowrank: int, eps: float, rows: int, inject: bool):
+        def _run(*, inputs, template, output_shapes, output_dtypes, **kw):
+            dtype = inputs[0].dtype
+            hc_t = mx.array(float(hc), dtype=dtype)
+            two_t = mx.array(2.0, dtype=dtype)
+            if inject:
+                down_raw, inject_raw, sig = inputs
+                fused = sig[: 1 << 16]
+                d_scaled = down_raw / hc_t
+                d_sig = fused[mx.view(d_scaled, mx.uint16).astype(mx.uint32)]
+                mix = d_scaled * d_sig
+                i_scaled = inject_raw / hc_t
+                i_sig = fused[mx.view(i_scaled, mx.uint16).astype(mx.uint32)]
+                inj_out = two_t * i_sig
+                return (mix, inj_out)
+            down_raw, sig = inputs
+            fused = sig[: 1 << 16]
+            d_scaled = down_raw / hc_t
+            d_sig = fused[mx.view(d_scaled, mx.uint16).astype(mx.uint32)]
+            return (d_scaled * d_sig,)
+
+        return _run
+
+    def _up_mix_shim(hc: int, width: int, lowrank: int, eps: float, rows: int):
+        def _run(*, inputs, template, output_shapes, output_dtypes, **kw):
+            up_raw, normed, sig = inputs
+            dtype = up_raw.dtype
+            standalone = sig[1 << 16 :]
+            inv_hc = mx.array(1.0 / hc, dtype=dtype)
+            zero = mx.array(0.0, dtype=dtype)
+            up_g = up_raw.reshape(rows, hc, width)
+            n_g = normed.reshape(rows, hc, width)
+            total = None
+            for s in range(hc):
+                gate = standalone[mx.view(up_g[:, s, :], mx.uint16).astype(mx.uint32)]
+                product = gate * n_g[:, s, :]
+                lane_total = product + zero
+                total = lane_total if s == 0 else (lane_total + total)
+            assert total is not None
+            return (total * inv_hc,)
+
+        return _run
+
+    monkeypatch.setattr(hc_verify_read, "_norm_kernel", _norm_shim)
+    monkeypatch.setattr(hc_verify_read, "_down_gate_inject_kernel", _down_gate_shim)
+    monkeypatch.setattr(hc_verify_read, "_up_mix_from_raw_kernel", _up_mix_shim)
+
+
+def _stock_hc_q8_cpu(
+    x: mx.array,
+    norm_w: mx.array,
+    w_down: tuple[mx.array, mx.array, mx.array],
+    w_up: tuple[mx.array, mx.array, mx.array],
+    w_inject: tuple[mx.array, mx.array, mx.array] | None,
+    *,
+    hc: int,
+    width: int,
+    eps: float = 1e-6,
+    pending_block_out: mx.array | None = None,
+    pending_inject: mx.array | None = None,
+) -> tuple[mx.array, mx.array, mx.array | None]:
+    """Exact stock GatedResidual CPU math matching ``qwen4_exp.py:2490-2519``."""
+    rows = int(x.shape[0])
+    dtype = x.dtype
+    hcd = hc * width
+    if pending_block_out is not None and pending_inject is not None:
+        written = (
+            x.reshape(rows, hc, width)
+            + pending_block_out.reshape(rows, 1, width) * pending_inject.reshape(rows, hc, 1)
+        ).reshape(rows, hcd)
+    else:
+        written = x
+    unit = mx.fast.rms_norm(written.reshape(rows, hc, width), mx.ones((width,), dtype=dtype), eps)
+    normed = (unit * norm_w.reshape(1, hc, width)).reshape(1, rows, hcd)
+    down_out = mx.quantized_matmul(
+        normed, *w_down, transpose=True, group_size=64, bits=8, mode="affine"
+    )
+    mix = nn.silu(down_out / hc)
+    up = mx.quantized_matmul(
+        mix, *w_up, transpose=True, group_size=64, bits=8, mode="affine"
+    )
+    mixed = mx.mean(
+        mx.sigmoid(up).reshape(1, rows, hc, width) * normed.reshape(1, rows, hc, width),
+        axis=-2,
+    ).reshape(rows, width)
+    if w_inject is None:
+        return mixed, written, None
+    logits = mx.quantized_matmul(
+        normed, *w_inject, transpose=True, group_size=64, bits=8, mode="affine"
+    )
+    inject = mx.compile(lambda lg: 2.0 * mx.sigmoid(lg / hc))(logits).reshape(rows, hc)
+    return mixed, written, inject
+
+
+def test_hc_dense_and_q8_cpu_math_exactness_m16_to_m64(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify HC dense (M=16..64) and wide Q8/g64 (M=17..64) bit-exactness on CPU."""
+    _cpu_emulate_hc_wide_kernels(monkeypatch)
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    assert "#pragma clang fp contract(off)" in hc_verify_read._DOWN_GATE_INJECT_SOURCE
+    assert "#pragma clang fp contract(off)" in hc_verify_read._UP_MIX_FROM_RAW_SOURCE
+    assert not hasattr(hc_verify_read_q8, "_WIDE_DOWN_GATE_SOURCE")
+    assert not hasattr(hc_verify_read_q8, "_WIDE_UP_MIX_SOURCE")
+
     hc, width, lowrank = 4, 128, 64
     hcd = hc * width
     eps = 1e-6
 
     for dtype in (mx.bfloat16, mx.float16):
-        for rows in (16, 24, 32, 48, 64):
-            keys = mx.random.split(mx.random.key(9000 + rows), 6)
-            x = (mx.random.normal((rows, hcd), key=keys[0]) * 0.5).astype(dtype)
-            norm_w = (1.0 + 0.1 * mx.random.normal((width,), key=keys[1])).astype(dtype)
+        tbl = hc_verify_read.sigmoid_table(dtype)
+        for rows in (16, 17, 24, 32, 48, 64):
+            keys = mx.random.split(mx.random.key(9000 + rows), 7)
+            x_body = (mx.random.normal((rows, hc, width - 8), key=keys[0]) * 0.5).astype(dtype)
+            x = mx.concatenate(
+                [mx.zeros((rows, hc, 8), dtype=dtype) * -1.0, x_body], axis=-1
+            ).reshape(rows, hcd)
+            norm_w = (1.0 + 0.1 * mx.random.normal((hcd,), key=keys[1])).astype(dtype)
             w_down = (mx.random.normal((lowrank, hcd), key=keys[2]) * 0.05).astype(dtype)
             w_up = (mx.random.normal((hcd, lowrank), key=keys[3]) * 0.05).astype(dtype)
             w_inject = (mx.random.normal((hc, hcd), key=keys[4]) * 0.05).astype(dtype)
+            blk = (mx.random.normal((rows, width), key=keys[5]) * 0.3).astype(dtype)
+            gates = mx.random.uniform(0.0, 2.0, (rows, hc), key=keys[6]).astype(dtype)
 
-            # RMSNorm over per-stream width
-            x_s = x.reshape(rows, hc, width)
-            normed_s = mx.fast.rms_norm(x_s, norm_w, eps)
-            normed = normed_s.reshape(rows, hcd)
-
-            # Stock GatedResidual reference
-            ref_down = mx.matmul(normed.reshape(1, rows, hcd), w_down.T).reshape(rows, lowrank)
-            ref_mix_in = nn.silu(ref_down / float(hc))
-            ref_inj_raw = mx.matmul(normed.reshape(1, rows, hcd), w_inject.T).reshape(rows, hc)
-            ref_inject = (2.0 * mx.sigmoid(ref_inj_raw / float(hc))).astype(dtype)
-            ref_up = mx.matmul(ref_mix_in.reshape(1, rows, lowrank), w_up.T).reshape(rows, hc, width)
-            ref_mixed = mx.mean(mx.sigmoid(ref_up) * normed_s, axis=-2).astype(dtype)
-
-            # Mirror _tiled_m16_products elementwise epilogues (same matmuls + FP32 sigmoid)
-            got_down = mx.matmul(normed.reshape(1, rows, hcd), w_down.T).reshape(rows, lowrank)
-            got_mix_in = (
-                (got_down.astype(mx.float32) * (1.0 / hc))
-                * mx.sigmoid(got_down.astype(mx.float32) * (1.0 / hc))
-            ).astype(dtype)
-            got_inj_raw = mx.matmul(normed.reshape(1, rows, hcd), w_inject.T).reshape(rows, hc)
-            got_inject = (2.0 * mx.sigmoid(got_inj_raw.astype(mx.float32) * (1.0 / hc))).astype(dtype)
-            got_up = mx.matmul(got_mix_in.reshape(1, rows, lowrank), w_up.T).reshape(rows, hc, width)
-            got_mixed = (
-                mx.sum(mx.sigmoid(got_up.astype(mx.float32)) * normed_s.astype(mx.float32), axis=-2)
-                * (1.0 / hc)
-            ).astype(dtype)
-            mx.eval(ref_mixed, got_mixed, ref_inject, got_inject)
-
-            np.testing.assert_allclose(
-                np.asarray(got_mixed.astype(mx.float32)),
-                np.asarray(ref_mixed.astype(mx.float32)),
-                rtol=2e-2 if dtype == mx.bfloat16 else 5e-3,
-                atol=2e-2 if dtype == mx.bfloat16 else 5e-3,
+            # 1. Dense wide read_rows (M=16..64) bit-exact against stock
+            unit = mx.fast.rms_norm(
+                (x.reshape(rows, hc, width) + blk.reshape(rows, 1, width) * gates.reshape(rows, hc, 1)),
+                mx.ones((width,), dtype=dtype),
+                eps,
             )
-            np.testing.assert_allclose(
-                np.asarray(got_inject.astype(mx.float32)),
-                np.asarray(ref_inject.astype(mx.float32)),
-                rtol=2e-2 if dtype == mx.bfloat16 else 5e-3,
-                atol=2e-2 if dtype == mx.bfloat16 else 5e-3,
+            normed = (unit * norm_w.reshape(1, hc, width)).reshape(1, rows, hcd)
+            ref_down = mx.matmul(normed, w_down.T)
+            ref_mix_in = nn.silu(ref_down / hc)
+            ref_inj = mx.compile(lambda lg: 2.0 * mx.sigmoid(lg / hc))(mx.matmul(normed, w_inject.T)).reshape(rows, hc)
+            ref_up = mx.matmul(ref_mix_in, w_up.T)
+            ref_mixed = mx.mean(
+                mx.sigmoid(ref_up).reshape(1, rows, hc, width) * normed.reshape(1, rows, hc, width),
+                axis=-2,
+            ).reshape(rows, width)
+            got_mixed, got_written, got_inj = hc_verify_read.read_rows(
+                x, norm_w, w_down, w_up, w_inject, blk, gates,
+                hc=hc, eps=eps, sigmoid=tbl,
+            )
+            mx.eval(ref_mixed, got_mixed, ref_inj, got_inj, got_written)
+            assert bool(mx.array_equal(mx.view(ref_mixed, mx.uint16), mx.view(got_mixed, mx.uint16)).item())
+            assert bool(mx.array_equal(mx.view(ref_inj, mx.uint16), mx.view(got_inj, mx.uint16)).item())
+
+            # 2. Wide Q8/g64 (M=17..64) bit-exact against stock (with & without pending / inject)
+            if rows >= 17:
+                w_down_q = mx.quantize(w_down, group_size=64, bits=8)
+                w_inj_q = mx.quantize(w_inject, group_size=64, bits=8)
+                w_up_q = mx.quantize(w_up, group_size=64, bits=8)
+                pack = (
+                    mx.concatenate([w_down_q[0], w_inj_q[0]], axis=0),
+                    mx.concatenate([w_down_q[1], w_inj_q[1]], axis=0),
+                    mx.concatenate([w_down_q[2], w_inj_q[2]], axis=0),
+                    w_up_q[0],
+                    w_up_q[1],
+                    w_up_q[2],
+                )
+                for p_blk, p_inj in ((None, None), (blk, gates)):
+                    ref_m, ref_w, ref_i = _stock_hc_q8_cpu(
+                        x, norm_w, w_down_q, w_up_q, w_inj_q,
+                        hc=hc, width=width, eps=eps,
+                        pending_block_out=p_blk, pending_inject=p_inj,
+                    )
+                    got_m, got_w, got_i = hc_verify_read_q8.hc_verify_read_q8(
+                        x, norm_w, pack,
+                        hc=hc, hidden=width, lowrank=lowrank, eps=eps,
+                        pending_block_out=p_blk, pending_inject=p_inj,
+                        sigmoid=tbl,
+                    )
+                    got_fm = hc_verify_read_q8.hc_final_mix_q8(
+                        x, norm_w, pack,
+                        hc=hc, hidden=width, lowrank=lowrank, eps=eps,
+                        pending_block_out=p_blk, pending_inject=p_inj,
+                        sigmoid=tbl,
+                    )
+                    mx.eval(ref_m, ref_w, ref_i, got_m, got_w, got_i, got_fm)
+                    assert bool(mx.array_equal(mx.view(ref_m, mx.uint16), mx.view(got_m, mx.uint16)).item())
+                    assert bool(mx.array_equal(mx.view(ref_w, mx.uint16), mx.view(got_w, mx.uint16)).item())
+                    assert bool(mx.array_equal(mx.view(ref_i, mx.uint16), mx.view(got_i, mx.uint16)).item())
+                    assert bool(mx.array_equal(mx.view(ref_m, mx.uint16), mx.view(got_fm, mx.uint16)).item())
+
+
+def test_hc_q8_wide_rounding_reproducer_bit_exact(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exact Stream-A R1 reproducer: [1, delta, -1, 0] cancels to 0 bit-for-bit across M=17..64.
+
+    Covers delta = 2^-9 (BF16) and delta = 2^-12 (FP16) at rows 17, 24, 32, 48, 64,
+    both (2048, 256) and (2560, 320) hidden/rank, with and without injection.
+    """
+    _cpu_emulate_hc_wide_kernels(monkeypatch)
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+
+    hc = 4
+    eps = 1e-6
+    for dtype, delta in ((mx.bfloat16, 2.0**-9), (mx.float16, 2.0**-12)):
+        tbl = hc_verify_read.sigmoid_table(dtype)
+        for width, lowrank in ((2048, 256), (2560, 320)):
+            hcd = hc * width
+            # Zero Q8/g64 projections (exact 0 weights, scales, biases).
+            w_down_q = (
+                mx.zeros((lowrank, hcd // 4), dtype=mx.uint32),
+                mx.zeros((lowrank, hcd // 64), dtype=dtype),
+                mx.zeros((lowrank, hcd // 64), dtype=dtype),
+            )
+            w_inj_q = (
+                mx.zeros((hc, hcd // 4), dtype=mx.uint32),
+                mx.zeros((hc, hcd // 64), dtype=dtype),
+                mx.zeros((hc, hcd // 64), dtype=dtype),
+            )
+            w_up_q = (
+                mx.zeros((hcd, lowrank // 4), dtype=mx.uint32),
+                mx.zeros((hcd, lowrank // 64), dtype=dtype),
+                mx.zeros((hcd, lowrank // 64), dtype=dtype),
+            )
+            pack_with_inj = (
+                mx.concatenate([w_down_q[0], w_inj_q[0]], axis=0),
+                mx.concatenate([w_down_q[1], w_inj_q[1]], axis=0),
+                mx.concatenate([w_down_q[2], w_inj_q[2]], axis=0),
+                w_up_q[0],
+                w_up_q[1],
+                w_up_q[2],
+            )
+            pack_no_inj = (
+                w_down_q[0],
+                w_down_q[1],
+                w_down_q[2],
+                w_up_q[0],
+                w_up_q[1],
+                w_up_q[2],
             )
 
-            # Q8/g64 packed [w_down; w_inject] quantized_matmul CPU parity (M = 17..64)
-            if rows >= 24:
-                w_down_q, w_down_s, w_down_b = mx.quantize(w_down, group_size=64, bits=8)
-                w_inj_q, w_inj_s, w_inj_b = mx.quantize(w_inject, group_size=64, bits=8)
-                w_up_q, w_up_s, w_up_b = mx.quantize(w_up, group_size=64, bits=8)
-                w1_q = mx.concatenate([w_down_q, w_inj_q], axis=0)
-                w1_s = mx.concatenate([w_down_s, w_inj_s], axis=0)
-                w1_b = mx.concatenate([w_down_b, w_inj_b], axis=0)
+            # All-one norm weights except column 0 across the 4 streams = [1, delta, -1, 0].
+            nw_np = np.ones((hc, width), dtype=np.float32)
+            nw_np[:, 0] = np.array([1.0, delta, -1.0, 0.0], dtype=np.float32)
+            norm_w = mx.array(nw_np).astype(dtype).reshape(hcd)
 
-                # Separate Q8 reference vs fused w1[:n_total] wide path
-                q_ref_d = mx.quantized_matmul(normed, w_down_q, w_down_s, w_down_b, transpose=True, group_size=64, bits=8)
-                q_ref_i = mx.quantized_matmul(normed, w_inj_q, w_inj_s, w_inj_b, transpose=True, group_size=64, bits=8)
-                q_wide_1 = mx.quantized_matmul(normed, w1_q, w1_s, w1_b, transpose=True, group_size=64, bits=8)
-                q_wide_nomix = mx.quantized_matmul(normed, w1_q[:lowrank], w1_s[:lowrank], w1_b[:lowrank], transpose=True, group_size=64, bits=8)
-                mx.eval(q_ref_d, q_ref_i, q_wide_1, q_wide_nomix)
-                assert bool(mx.array_equal(mx.view(q_wide_1[:, :lowrank], mx.uint16), mx.view(q_ref_d, mx.uint16)).item())
-                assert bool(mx.array_equal(mx.view(q_wide_1[:, lowrank:], mx.uint16), mx.view(q_ref_i, mx.uint16)).item())
-                assert bool(mx.array_equal(mx.view(q_wide_nomix, mx.uint16), mx.view(q_ref_d, mx.uint16)).item())
+            for rows in WIDTHS_Q8_WIDE:
+                x = mx.ones((rows, hcd), dtype=dtype)
 
-                q_up = mx.quantized_matmul(got_mix_in, w_up_q, w_up_s, w_up_b, transpose=True, group_size=64, bits=8)
-                mx.eval(q_up)
-                assert tuple(q_up.shape) == (rows, hcd) and q_up.dtype == dtype
+                # With injection
+                ref_m, ref_w, ref_i = _stock_hc_q8_cpu(
+                    x, norm_w, w_down_q, w_up_q, w_inj_q, hc=hc, width=width, eps=eps
+                )
+                got_m, got_w, got_i = hc_verify_read_q8.hc_verify_read_q8(
+                    x, norm_w, pack_with_inj,
+                    hc=hc, hidden=width, lowrank=lowrank, eps=eps, sigmoid=tbl,
+                )
+                # Without injection (final mixer)
+                ref_fm, _, _ = _stock_hc_q8_cpu(
+                    x, norm_w, w_down_q, w_up_q, None, hc=hc, width=width, eps=eps
+                )
+                got_fm = hc_verify_read_q8.hc_final_mix_q8(
+                    x, norm_w, pack_no_inj,
+                    hc=hc, hidden=width, lowrank=lowrank, eps=eps, sigmoid=tbl,
+                )
+                mx.eval(ref_m, ref_w, ref_i, got_m, got_w, got_i, ref_fm, got_fm)
+
+                # Stock and wide path MUST both yield exact 0 at column 0 (never 2^-12 or 2^-15).
+                assert bool(mx.all(ref_m[:, 0] == 0).item())
+                assert bool(mx.all(got_m[:, 0] == 0).item())
+                assert bool(mx.all(got_fm[:, 0] == 0).item())
+                assert bool(mx.array_equal(mx.view(ref_m, mx.uint16), mx.view(got_m, mx.uint16)).item()), (
+                    f"mixed bit diff for {dtype} ({width}/{lowrank}) M={rows}"
+                )
+                assert bool(mx.array_equal(mx.view(ref_w, mx.uint16), mx.view(got_w, mx.uint16)).item())
+                assert bool(mx.array_equal(mx.view(ref_i, mx.uint16), mx.view(got_i, mx.uint16)).item()), (
+                    f"inject bit diff for {dtype} ({width}/{lowrank}) M={rows}"
+                )
+                assert bool(mx.array_equal(mx.view(ref_fm, mx.uint16), mx.view(got_fm, mx.uint16)).item()), (
+                    f"final_mix bit diff for {dtype} ({width}/{lowrank}) M={rows}"
+                )
+
+
+def test_hc_probe_case_q8_enforces_bit_equality_for_wide_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _probe_case_q8 rejects even a 1-ULP wide rounding drift (cannot pass via 2.5% RMS)."""
+    hc, width, lowrank = 4, 128, 64
+    hcd = hc * width
+    dtype = mx.bfloat16
+
+    mod = nn.Module()
+    mod.hc_count = hc
+    mod.hidden_size = width
+    norm = nn.Module()
+    norm.group_size = width
+    norm.weight = mx.ones((hcd,), dtype=dtype)
+    norm.eps = 1e-6
+    mod.hc_norm = norm
+    mod.input_mix_weight_down = nn.QuantizedLinear(hcd, lowrank, bias=False, group_size=64, bits=8, mode="affine")
+    mod.input_mix_weight_up = nn.QuantizedLinear(lowrank, hcd, bias=False, group_size=64, bits=8, mode="affine")
+    mod.block_inject_weight = nn.QuantizedLinear(hcd, hc, bias=False, group_size=64, bits=8, mode="affine")
+    for proj in (mod.input_mix_weight_down, mod.input_mix_weight_up, mod.block_inject_weight):
+        proj.scales = proj.scales.astype(dtype)
+        proj.biases = proj.biases.astype(dtype)
+    dummy_pack = (
+        mx.zeros((lowrank + hc, hcd // 4), dtype=mx.uint32),
+        mx.ones((lowrank + hc, hcd // 64), dtype=dtype),
+        mx.zeros((lowrank + hc, hcd // 64), dtype=dtype),
+        mx.zeros((hcd, lowrank // 4), dtype=mx.uint32),
+        mx.ones((hcd, lowrank // 64), dtype=dtype),
+        mx.zeros((hcd, lowrank // 64), dtype=dtype),
+    )
+
+    ref_mixed = mx.ones((1, 24, width), dtype=dtype)
+    ref_written = mx.ones((1, 24, hcd), dtype=dtype)
+    ref_inject = mx.ones((1, 24, hc), dtype=dtype)
+    monkeypatch.setattr(
+        hc_verify_read,
+        "_stock_read",
+        lambda module, ctx, x, blk, gates, pending: (ref_mixed, ref_written, ref_inject),
+    )
+
+    # Inject a tiny 2^-12 error on one element (well below 2.5% RMS, MUST fail bit-check).
+    drifted_np = np.ones((24, width), dtype=np.float32)
+    drifted_np[0, 0] = 1.0 + 2.0**-7  # 1 BF16 ULP
+    drifted_mixed = mx.array(drifted_np).astype(dtype)
+    monkeypatch.setattr(
+        hc_verify_read_q8,
+        "hc_verify_read_q8",
+        lambda *a, **kw: (drifted_mixed, ref_written.reshape(24, hcd), ref_inject.reshape(24, hc)),
+    )
+    err = hc_verify_read._probe_case_q8(mod, dummy_pack, 24, False, seed=42)
+    assert err is not None and "differs" in err
+
+    # Exact match passes.
+    monkeypatch.setattr(
+        hc_verify_read_q8,
+        "hc_verify_read_q8",
+        lambda *a, **kw: (ref_mixed.reshape(24, width), ref_written.reshape(24, hcd), ref_inject.reshape(24, hc)),
+    )
+    assert hc_verify_read._probe_case_q8(mod, dummy_pack, 24, False, seed=42) is None
 
 
 def test_moe_wide_router_shared_qmm_cpu_shapes_and_parity() -> None:
@@ -1110,3 +1366,255 @@ def test_wide_dispatch_routing_for_m17_to_m64(monkeypatch: pytest.MonkeyPatch) -
     assert ext["extended"] == 1
     assert getattr(blk, moe_grouped_verify._ATTR) == (1, 4, 8, 16, 24, 32, 48, 64)
     assert getattr(blk, "_mtplx_moe_staged_nax_ok") is True
+
+
+def test_moe_grouped_verify_install_rejects_stock_mismatch_even_if_unsorted_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Class-A install() MUST reject a failed stock comparison even when unsorted gather matches."""
+    monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
+    monkeypatch.setattr(launch_cuts, "declined", lambda *a, **kw: None)
+    monkeypatch.setattr(moe_grouped_verify, "_block_contract_reason", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        moe_grouped_verify,
+        "packing_of",
+        lambda blk: moe_grouped_verify.BARE_SPEED,
+    )
+    monkeypatch.setattr(
+        moe_grouped_verify,
+        "geometry_of",
+        lambda blk, layer=None: moe_grouped_verify.GroupedMoeGeometry(
+            64, 16, 4, 32, 32, 4, True
+        ),
+    )
+    monkeypatch.setattr(moe_grouped_verify, "_stream_dtype_of", lambda blk: mx.bfloat16)
+    monkeypatch.setattr(moe_grouped_verify, "_prime_routed_views", lambda blk: None)
+    monkeypatch.setattr(
+        moe_grouped_verify,
+        "_run_in_context",
+        lambda ctx, fn, *args: fn(*args),
+    )
+
+    def _stock_ref(block, x, hyper, inject):
+        return mx.ones_like(x)
+
+    def _unsorted_ref(block, x, hyper, inject):
+        m = int(x.shape[1])
+        if m <= 16:
+            return mx.ones_like(x)
+        # Close to stock (passes _lut4_outputs_close), 1 BF16 ULP away from stock!
+        arr = np.ones(x.shape, dtype=np.float32)
+        arr[0, 0, 0] = 1.0 + 2.0**-7
+        return mx.array(arr).astype(x.dtype)
+
+    def _cand_forward(block, x, hyper=None, inject=None, **kw):
+        # Matches unsorted bit-for-bit, fails stock at M > 16!
+        return _unsorted_ref(block, x, hyper, inject)
+
+    monkeypatch.setattr(moe_grouped_verify, "_stock_block_forward", _stock_ref)
+    monkeypatch.setattr(moe_grouped_verify, "_stock_block_forward_unsorted", _unsorted_ref)
+    monkeypatch.setattr(moe_grouped_verify, "forward", _cand_forward)
+
+    # Mixed 16 + wide rows: only M=16 may pass; M=17..64 MUST be declined with diagnostic note.
+    blk = SimpleNamespace()
+    layer = SimpleNamespace(mlp=blk)
+    rep = moe_grouped_verify.install([layer], rows=(16, 17, 24, 32, 48, 64), down_mode="grouped")
+    assert rep["bound"] == 1
+    assert getattr(blk, moe_grouped_verify._ATTR) == (16,)
+    assert rep["bound_rows"] == (16,)
+    pdecl = rep.get("partial_rows_declined") or {}
+    for m in (17, 24, 32, 48, 64):
+        assert any(
+            f"bit mismatch at M={m} (grouped)" in msg
+            and "diagnostic: matches unsorted gather_qmm only, not stock" in msg
+            for msg in pdecl
+        ), f"Missing diagnostic failure for M={m}: {pdecl}"
+
+    # Pure M > 16 rows where stock fails and unsorted matches: bound MUST be 0!
+    blk2 = SimpleNamespace()
+    layer2 = SimpleNamespace(mlp=blk2)
+    rep2 = moe_grouped_verify.install([layer2], rows=(17, 24, 32, 48, 64), down_mode="grouped")
+    assert rep2["bound"] == 0
+    assert getattr(blk2, moe_grouped_verify._ATTR) is None
+    assert any(
+        "diagnostic: matches unsorted gather_qmm only, not stock" in msg
+        for msg in (rep2.get("declined") or {})
+    )
+
+    # extend() on an already-bound layer preserves (16,) and refuses to promote stock mismatches!
+    ext_fail = moe_grouped_verify.extend([layer], rows=(17, 24), down_mode="grouped")
+    assert ext_fail["extended"] == 0
+    assert getattr(blk, moe_grouped_verify._ATTR) == (16,)
+    assert any(
+        "diagnostic: matches unsorted gather_qmm only, not stock" in msg
+        for msg in (ext_fail.get("declined") or {})
+    )
+
+
+def test_runtime_and_stage3_accept_m17_to_m64(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify runtime.py and qwen4_m4_stage3.py bind, extend, and dispatch M=17, 24, 32, 48, 64."""
+    assert stage3_mod.MOE_GROUPED_VERIFY_ROWS == tuple(range(1, 17))
+    assert stage3_mod.MOE_GROUPED_VERIFY_MAX_ROWS == 64
+
+    monkeypatch.delenv("MTPLX_QWEN4_MOE_COALESCED", raising=False)
+    monkeypatch.delenv("MTPLX_QWEN4_MOE_COALESCED_DOWN", raising=False)
+    monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
+    monkeypatch.setattr(stage3_mod, "install_draft_row_layer", lambda text_m: {"bound": False})
+
+    install_calls: list[tuple[int, tuple[int, ...], str]] = []
+    extend_calls: list[tuple[int, tuple[int, ...], str]] = []
+
+    def _fake_install(layers, *, rows=(4,), down_mode="auto", proofs=None):
+        rows_t = tuple(int(r) for r in rows)
+        install_calls.append((len(layers), rows_t, str(down_mode)))
+        for ly in layers:
+            b = getattr(ly, "mlp", ly)
+            setattr(b, moe_grouped_verify._ATTR, rows_t)
+            setattr(b, moe_grouped_verify._DTYPE_ATTR, mx.bfloat16)
+            setattr(b, moe_grouped_verify._DOWN_MODE_ATTR, str(down_mode))
+        return {
+            "cut": moe_grouped_verify.CUT,
+            "layers": len(layers),
+            "bound": len(layers),
+            "rows": rows_t,
+            "bound_rows": rows_t,
+            "down_mode": str(down_mode),
+            "declined": {},
+        }
+
+    def _fake_extend(layers, *, rows=(), down_mode=None, proofs=None):
+        rows_t = tuple(int(r) for r in rows)
+        extend_calls.append((len(layers), rows_t, str(down_mode)))
+        for ly in layers:
+            b = getattr(ly, "mlp", ly)
+            prev = tuple(getattr(b, moe_grouped_verify._ATTR, None) or ())
+            setattr(b, moe_grouped_verify._ATTR, tuple(sorted(set(prev) | set(rows_t))))
+        return {
+            "cut": moe_grouped_verify.CUT,
+            "layers": len(layers),
+            "asked": rows_t,
+            "extended": len(layers),
+            "declined": {},
+        }
+
+    monkeypatch.setattr(moe_grouped_verify, "install", _fake_install)
+    monkeypatch.setattr(moe_grouped_verify, "extend", _fake_extend)
+
+    # 1. runtime.py: fast 1..16 boot install -> on-demand extend for 17, 24, 32, 48, 64
+    layers = [SimpleNamespace(mlp=SimpleNamespace(switch_mlp=object())) for _ in range(2)]
+    text_m = SimpleNamespace(model=SimpleNamespace(layers=layers))
+    rt = SimpleNamespace(model=SimpleNamespace(language_model=text_m))
+
+    rep = runtime_mod._install_qwen4_moe_grouped_verify(rt)
+    assert rep is not None and rep["bound"] == 2
+    assert install_calls == [(2, tuple(range(1, 17)), "auto")]
+
+    ext = runtime_mod.extend_qwen4_moe_grouped_verify(rt, (17, 24, 32, 48, 64, 65))
+    assert ext is not None and ext["extended"] == 2
+    assert extend_calls == [(2, (17, 24, 32, 48, 64), "auto")]
+    for ly in layers:
+        for m in (17, 24, 32, 48, 64):
+            assert moe_grouped_verify.serves(ly.mlp, m, mx.bfloat16) is True
+        assert moe_grouped_verify.serves(ly.mlp, 65, mx.bfloat16) is False
+    assert set((17, 24, 32, 48, 64)).issubset(set(rt.qwen4_moe_coalesced_report["bound_rows"]))
+
+    # Repeat extend is an O(1) no-op (already_covered)
+    ext_again = runtime_mod.extend_qwen4_moe_grouped_verify(rt, (17, 24, 32, 48, 64))
+    assert ext_again is not None and ext_again.get("already_covered") is True
+    assert len(extend_calls) == 1
+
+    # Direct inner-model extend also works (for batching/server callers without runtime wrapper)
+    ext_inner = runtime_mod.extend_qwen4_moe_grouped_verify(text_m.model, (32, 48))
+    assert ext_inner is not None and ext_inner.get("already_covered") is True
+
+    # Calling _install_qwen4_moe_grouped_verify on an already-bound runtime with new wide rows extends
+    ext_via_install = runtime_mod._install_qwen4_moe_grouped_verify(rt, rows=(20, 40))
+    assert ext_via_install is not None and len(extend_calls) == 2
+    assert extend_calls[-1] == (2, (20, 40), "auto")
+    assert {20, 40}.issubset(set(rt.qwen4_moe_coalesced_report["bound_rows"]))
+
+    # Explicit wide rows at install time also accepted up to 64
+    install_calls.clear()
+    layers2 = [SimpleNamespace(mlp=SimpleNamespace(switch_mlp=object()))]
+    rt2 = SimpleNamespace(
+        model=SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(layers=layers2)))
+    )
+    rep2 = runtime_mod._install_qwen4_moe_grouped_verify(rt2, rows=(1, 17, 24, 32, 48, 64, 65))
+    assert rep2 is not None and install_calls == [(1, (1, 17, 24, 32, 48, 64), "auto")]
+
+    # 2. qwen4_m4_stage3.py: all 4 lifted guards accept M = 17, 24, 32, 48, 64 and reject 65
+    forward_seen: list[int] = []
+
+    def _fake_forward(block, x, hyper=None, inject=None, **kw):
+        rows = int(x.size // x.shape[-1])
+        forward_seen.append(rows)
+        if hyper is not None and inject is not None:
+            return mx.zeros_like(hyper)
+        return mx.zeros_like(x)
+
+    monkeypatch.setattr(moe_grouped_verify, "forward", _fake_forward)
+    monkeypatch.setattr(stage3_mod, "resolved_moe_grouped_down_mode", lambda *a, **kw: "grouped")
+
+    # install_moe_grouped_verify extends already-bound layers cleanly without clobbering 1..16
+    extend_calls.clear()
+    s3_layer = SimpleNamespace(
+        mlp=SimpleNamespace(
+            _mtplx_moe_grouped_verify=tuple(range(1, 17)),
+            _mtplx_moe_grouped_down_mode="auto",
+            _mtplx_moe_grouped_dtype=mx.bfloat16,
+        )
+    )
+    s3_rep = stage3_mod.install_moe_grouped_verify([s3_layer], rows=(17, 24, 32, 48, 64), down_mode="auto")
+    assert s3_rep["extended"] == 1
+    assert set((1, 16, 17, 24, 32, 48, 64)).issubset(set(s3_layer.mlp._mtplx_moe_grouped_verify))
+
+    # 2a. _try_moe_grouped_verify_block (line 771)
+    wide_rows = (17, 24, 32, 48, 64)
+    blk = SimpleNamespace(
+        _mtplx_moe_grouped_verify=wide_rows,
+        _mtplx_moe_grouped_dtype=mx.bfloat16,
+        _mtplx_moe_grouped_down_mode="auto",
+    )
+    for m in wide_rows:
+        out = stage3_mod._try_moe_grouped_verify_block(blk, mx.zeros((1, m, 32), dtype=mx.bfloat16), m)
+        assert out is not None and tuple(out.shape) == (1, m, 32)
+    assert stage3_mod._try_moe_grouped_verify_block(blk, mx.zeros((1, 65, 32), dtype=mx.bfloat16), 65) is None
+    assert forward_seen == list(wide_rows)
+
+    # 2b. All 3 DecoderLayer subclasses (lines 824, 925, 1046)
+    def _make_stub_layer(cls):
+        obj = cls.__new__(cls)
+        nn.Module.__init__(obj)
+        obj.is_linear = False
+        obj.mlp = SimpleNamespace(
+            _mtplx_moe_grouped_verify=wide_rows,
+            _mtplx_moe_grouped_dtype=mx.bfloat16,
+            _mtplx_moe_grouped_down_mode="auto",
+        )
+        obj.attn_hyper_connection = lambda h, pending=None: (
+            mx.zeros((h.shape[0], h.shape[1], 32), dtype=h.dtype),
+            h,
+            mx.ones((h.shape[0], h.shape[1], 4), dtype=h.dtype),
+        )
+        obj.self_attn = lambda mixed, cache: mixed
+        obj.mlp_hyper_connection = lambda h, pending=None: (
+            mx.zeros((h.shape[0], h.shape[1], 32), dtype=h.dtype),
+            h,
+            mx.ones((h.shape[0], h.shape[1], 4), dtype=h.dtype),
+        )
+        return obj
+
+    for cls in (
+        stage3_mod._M4RoutedDownResidualTailDecoderLayer,
+        stage3_mod._DraftRowDecoderLayer,
+        stage3_mod._M4PairedRoutedGluResidualTailDecoderLayer,
+    ):
+        forward_seen.clear()
+        ly = _make_stub_layer(cls)
+        for m in wide_rows:
+            h = mx.zeros((1, m, 128), dtype=mx.bfloat16)
+            out = cls.__call__(
+                ly, h, input_ids=mx.zeros((1, m), dtype=mx.int32), ssm_mask=None, cache=None
+            )
+            assert tuple(out.shape) == (1, m, 128)
+        assert forward_seen == list(wide_rows), f"{cls.__name__} did not route {wide_rows}: {forward_seen}"

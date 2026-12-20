@@ -594,6 +594,7 @@ _UP_SOURCE = r"""
 # - _UP_MIX_FROM_RAW_SOURCE fuses standalone sigmoid(up_raw) * normed,
 #   +0-seeded ascending stream reduction, and * (1 / HC).
 _DOWN_GATE_INJECT_SOURCE = r"""
+    #pragma clang fp contract(off)
     const uint idx = thread_position_in_grid.x;
     const uint down_total = (uint)(ROWS * LOWRANK);
     if (idx < down_total) {
@@ -614,6 +615,7 @@ _DOWN_GATE_INJECT_SOURCE = r"""
 """
 
 _UP_MIX_FROM_RAW_SOURCE = r"""
+    #pragma clang fp contract(off)
     const uint idx = thread_position_in_grid.x;
     const uint total = (uint)(ROWS * D);
     if (idx >= total) {
@@ -1773,7 +1775,12 @@ def _probe_case_q8(
 ) -> Optional[str]:
     """Probe pre-quantized affine 8b/g64 fused read against the stock quantized chain."""
 
-    from mtplx.kernels.hc_verify_read_q8 import hc_final_mix_q8, hc_verify_read_q8
+    from mtplx.kernels.hc_verify_read_q8 import (
+        _SMALL_MAX_ROWS as _Q8_SMALL_MAX_ROWS,
+        hc_final_mix_q8,
+        hc_verify_read_q8,
+        is_prequantized_q8_g64_linear,
+    )
 
     geom = _prequant_q8_geometry(module)
     if geom is None:
@@ -1781,8 +1788,15 @@ def _probe_case_q8(
     hc, width, lowrank = geom
     dtype = module.hc_norm.weight.dtype
     hcd = hc * width
+    is_wide = int(rows) > _Q8_SMALL_MAX_ROWS
     keys = mx.random.split(mx.random.key(seed), 3)
-    x = (mx.random.normal((1, rows, hcd), key=keys[0]) * 1.5).astype(dtype)
+    if is_wide and width > 8:
+        # Include 8 -0.0 columns per stream so signed-zero stream reduction is proved too.
+        x = (mx.random.normal((1, rows, hc, width - 8), key=keys[0]) * 1.5).astype(dtype)
+        x = mx.concatenate([mx.zeros((1, rows, hc, 8), dtype=dtype) * -1.0, x], axis=-1)
+        x = x.reshape(1, rows, hcd)
+    else:
+        x = (mx.random.normal((1, rows, hcd), key=keys[0]) * 1.5).astype(dtype)
     block = (mx.random.normal((1, rows, width), key=keys[1]) * 1.0).astype(dtype)
     gates = mx.random.uniform(0.0, 2.0, (1, rows, hc), key=keys[2]).astype(dtype)
     combine = "block_inject_weight" in module
@@ -1794,6 +1808,7 @@ def _probe_case_q8(
 
     blk_2d = block.reshape(rows, width) if pending else None
     inj_2d = gates.reshape(rows, hc) if pending else None
+    tbl = sigmoid_table(dtype) if is_wide else None
     if combine:
         mixed, written, inject = hc_verify_read_q8(
             x.reshape(rows, hcd),
@@ -1805,6 +1820,7 @@ def _probe_case_q8(
             eps=float(module.hc_norm.eps),
             pending_block_out=blk_2d,
             pending_inject=inj_2d,
+            sigmoid=tbl,
         )
     else:
         mixed = hc_final_mix_q8(
@@ -1817,6 +1833,7 @@ def _probe_case_q8(
             eps=float(module.hc_norm.eps),
             pending_block_out=blk_2d,
             pending_inject=inj_2d,
+            sigmoid=tbl,
         )
         written, inject = x.reshape(rows, hcd), None
 
@@ -1824,6 +1841,26 @@ def _probe_case_q8(
     if combine:
         assert inject is not None
         pairs.append(("inject", ref_inject.reshape(rows, hc), inject))
+    wide_exact = (
+        is_wide
+        and is_prequantized_q8_g64_linear(module.input_mix_weight_down)
+        and is_prequantized_q8_g64_linear(module.input_mix_weight_up)
+        and (not combine or is_prequantized_q8_g64_linear(module.block_inject_weight))
+    )
+    if wide_exact:
+        exact_pairs = list(pairs)
+        if combine and pending:
+            exact_pairs.append(("written stream", ref_written.reshape(rows, hcd), written))
+        checks = [mx.array_equal(_bits(want), _bits(got)) for _name, want, got in exact_pairs]
+        mx.eval(*checks)
+        for (name, _want, _got), same in zip(exact_pairs, checks):
+            if not bool(same.item()):
+                chain = "compiled stock chain" if context == COMPILED else f"stock chain ({context})"
+                return (
+                    f"prequant 8b/g64 {name} differs from the {chain} at {rows} rows "
+                    f"({'with' if pending else 'without'} a pending write)"
+                )
+        return None
     for name, want, got in pairs:
         wf = want.astype(mx.float32)
         gf = got.astype(mx.float32)
@@ -1920,6 +1957,7 @@ def install(
     q8_geometry = _prequant_q8_geometry(reader)
     if q8_geometry is not None and _prequant_q8_geometry(mixer) == q8_geometry:
         from mtplx.kernels.hc_verify_read_q8 import (
+            _SMALL_MAX_ROWS as _Q8_SMALL_MAX_ROWS,
             hc_verify_q8_requant_enabled,
             hc_verify_q8_supported,
             prepare_q8_verify_pack,
@@ -1943,6 +1981,18 @@ def install(
         except Exception as exc:
             return _off(f"{type(exc).__name__}: {exc}", failure=True)
         cases = 0
+        if any(w > _Q8_SMALL_MAX_ROWS for w in widths):
+            cases += 1
+            _COUNTS["probe_cases"] += 1
+            try:
+                tbl_err = _table_check(dtype)
+            except Exception as exc:
+                tbl_err = f"{type(exc).__name__}: {exc}"
+            if tbl_err is not None:
+                return _off(tbl_err, failure=True)
+        else:
+            # Pre-warm the sigmoid LUT outside any trace so later wide extend() stays trace-safe.
+            sigmoid_table(dtype)
         seed = 20260929
         for width in widths:
             for mod, pack, pending in (
@@ -2084,6 +2134,7 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
         else (1 if context == EAGER_PLAIN else EAGER_MAX_ROWS)
     )
     seed = 20261110 + 1000 * CONTEXTS.index(context)
+    q8_wide_table_checked = False
     for width in asked:
         if width in context_rows(context, q8=bool(_STATE["prequant_q8"])):
             continue
@@ -2097,30 +2148,40 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
         reason = None
         if _STATE["prequant_q8"]:
             from mtplx.kernels.hc_verify_read_q8 import (
+                _SMALL_MAX_ROWS as _Q8_SMALL_MAX_ROWS,
                 hc_verify_q8_requant_enabled,
                 prepare_q8_verify_pack,
             )
 
-            allow_rq = hc_verify_q8_requant_enabled()
-            reader_pack = getattr(reader, "_q8_verify_pack", None) or prepare_q8_verify_pack(
-                reader, allow_requant=allow_rq
-            )
-            mixer_pack = getattr(mixer, "_q8_verify_pack", None) or prepare_q8_verify_pack(
-                mixer, allow_requant=allow_rq
-            )
-            for module, pack, pending in (
-                (reader, reader_pack, False),
-                (reader, reader_pack, True),
-                (mixer, mixer_pack, False),
-            ):
+            if width > _Q8_SMALL_MAX_ROWS and not q8_wide_table_checked:
                 _COUNTS["probe_cases"] += 1
-                seed += 1
                 try:
-                    reason = _probe_case_q8(module, pack, width, pending, seed, context)
+                    reason = _table_check(_STATE["dtype"])
                 except Exception as exc:
                     reason = f"{type(exc).__name__}: {exc}"
-                if reason is not None:
-                    break
+                if reason is None:
+                    q8_wide_table_checked = True
+            if reason is None:
+                allow_rq = hc_verify_q8_requant_enabled()
+                reader_pack = getattr(reader, "_q8_verify_pack", None) or prepare_q8_verify_pack(
+                    reader, allow_requant=allow_rq
+                )
+                mixer_pack = getattr(mixer, "_q8_verify_pack", None) or prepare_q8_verify_pack(
+                    mixer, allow_requant=allow_rq
+                )
+                for module, pack, pending in (
+                    (reader, reader_pack, False),
+                    (reader, reader_pack, True),
+                    (mixer, mixer_pack, False),
+                ):
+                    _COUNTS["probe_cases"] += 1
+                    seed += 1
+                    try:
+                        reason = _probe_case_q8(module, pack, width, pending, seed, context)
+                    except Exception as exc:
+                        reason = f"{type(exc).__name__}: {exc}"
+                    if reason is not None:
+                        break
         else:
             if width == 1:
                 from mtplx.models.qwen4_exp import _fused_hc_enabled, _fused_hc_v3_enabled

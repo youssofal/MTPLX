@@ -8891,10 +8891,10 @@ def _stock_block_forward_unsorted(
     hyper: Optional[mx.array] = None,
     inject: Optional[mx.array] = None,
 ) -> mx.array:
-    """Exact stock affine MoE reference using unsorted FP32-accumulated ``gather_qmm``.
+    """Diagnostic-only unsorted FP32-accumulated ``gather_qmm`` MoE reference.
 
-    Matches ``SparseMoeBlock`` mathematically while keeping ``sorted_indices=False``
-    at ``M > 16`` (where stock switches to tiled ``gather_qmm_rhs`` at ``P >= 64``).
+    Used strictly to annotate Class-A mismatch diagnostics at ``M > 16`` (where
+    stock ``SparseMoeBlock`` sorts at ``P >= 64``); never used to approve rows.
     """
 
     from mtplx.attention_math import attention_gate
@@ -9135,17 +9135,20 @@ def install(
                             row_failures[m] = f"lut4_lm mismatch at M={m} ({down_mode}): {tol_err}"
                             continue
                     elif not launch_cuts.bits_equal(want, got):
-                        matched_unsorted = False
+                        diag = ""
                         if m > 16 and _lut4_outputs_close(want, got, dtype) is None:
-                            want_unsorted = _run_in_context(
-                                launch_cuts.COMPILED,
-                                lambda a, b, c: _stock_block_forward_unsorted(block, a, b, c),
-                                x, hyper, inject,
-                            )
-                            matched_unsorted = launch_cuts.bits_equal(want_unsorted, got)
-                        if not matched_unsorted:
-                            row_failures[m] = f"bit mismatch at M={m} ({down_mode})"
-                            continue
+                            try:
+                                want_unsorted = _run_in_context(
+                                    launch_cuts.COMPILED,
+                                    lambda a, b, c: _stock_block_forward_unsorted(block, a, b, c),
+                                    x, hyper, inject,
+                                )
+                                if launch_cuts.bits_equal(want_unsorted, got):
+                                    diag = " (diagnostic: matches unsorted gather_qmm only, not stock)"
+                            except Exception:  # noqa: BLE001
+                                pass
+                        row_failures[m] = f"bit mismatch at M={m} ({down_mode}){diag}"
+                        continue
                 except Exception as exc:  # noqa: BLE001
                     row_failures[m] = f"{type(exc).__name__}: {exc}"
                     continue
@@ -9255,6 +9258,8 @@ def extend(
     if not layers_t or not asked or not launch_cuts.on_gpu():
         return report
 
+    saved_report = dict(_REPORT)
+    common_bound_rows: set[int] | None = None
     for index, layer in enumerate(layers_t):
         block = getattr(layer, "mlp", layer)
         existing = tuple(getattr(block, _ATTR, None) or ())
@@ -9262,6 +9267,9 @@ def extend(
             continue
         missing = tuple(r for r in asked if r not in existing)
         if not missing:
+            common_bound_rows = (
+                set(existing) if common_bound_rows is None else (common_bound_rows & set(existing))
+            )
             continue
         eff_mode = str(down_mode if down_mode is not None else getattr(block, _DOWN_MODE_ATTR, "auto"))
         prev_snax = bool(getattr(block, "_mtplx_moe_staged_nax_ok", False))
@@ -9272,7 +9280,10 @@ def extend(
         setattr(
             block,
             "_mtplx_moe_staged_nax_ok",
-            bool(prev_snax and (not added or getattr(block, "_mtplx_moe_staged_nax_ok", False))),
+            bool(prev_snax and not sub.get("staged_nax_declined")),
+        )
+        common_bound_rows = (
+            set(merged) if common_bound_rows is None else (common_bound_rows & set(merged))
         )
         if added:
             report["extended"] += 1
@@ -9280,6 +9291,13 @@ def extend(
             report["declined"][k_why] = report["declined"].get(k_why, 0) + cnt
         for k_why, cnt in (sub.get("partial_rows_declined") or {}).items():
             report["declined"][k_why] = report["declined"].get(k_why, 0) + cnt
+    if saved_report:
+        _REPORT.clear()
+        _REPORT.update(saved_report)
+        if common_bound_rows is not None and int(_REPORT.get("layers") or 0) == len(layers_t):
+            merged_common = tuple(sorted(common_bound_rows))
+            _REPORT["bound_rows"] = merged_common
+            _REPORT["rows"] = tuple(sorted(set(_REPORT.get("rows") or ()) | set(merged_common)))
     return report
 
 

@@ -272,11 +272,31 @@ def _apply_small_mac_ple_nocache_default(total_memory_bytes: int | None = None) 
     return enabled
 
 
-def _install_qwen4_moe_grouped_verify(runtime: Any, *, proofs=None) -> dict[str, Any] | None:
+def _qwen4_moe_layers(runtime_or_model: Any) -> tuple[Any, ...]:
+    model = getattr(runtime_or_model, "model", runtime_or_model)
+    text_m = getattr(model, "language_model", model)
+    inner_m = getattr(text_m, "model", text_m)
+    layers_m = getattr(inner_m, "layers", ())
+    return tuple(
+        layer
+        for layer in layers_m
+        if getattr(getattr(layer, "mlp", None), "switch_mlp", None) is not None
+    )
+
+
+def _install_qwen4_moe_grouped_verify(
+    runtime: Any,
+    *,
+    proofs=None,
+    rows: tuple[int, ...] | None = None,
+) -> dict[str, Any] | None:
     """Install ``moe_grouped_verify`` across all Qwen4 MoE layers without env gating.
 
     Runs by default across bare ``mtplx serve``, ``mtplx start``, and app
-    launches unless ``MTPLX_QWEN4_MOE_COALESCED`` explicitly opts out. Logs a
+    launches unless ``MTPLX_QWEN4_MOE_COALESCED`` explicitly opts out. Keeps
+    boot-time proving fast at ``M=1..16`` when ``rows`` is omitted; wider
+    widths up to ``moe_grouped_verify.MAX_ROWS`` (64) can be bound directly via
+    ``rows`` or on demand via :func:`extend_qwen4_moe_grouped_verify`. Logs a
     loud warning whenever any Qwen4 MoE layer declines binding.
     """
 
@@ -291,22 +311,32 @@ def _install_qwen4_moe_grouped_verify(runtime: Any, *, proofs=None) -> dict[str,
     from .kernels import moe_grouped_verify
 
     text_m = getattr(runtime.model, "language_model", runtime.model)
-    inner_m = getattr(text_m, "model", text_m)
-    layers_m = getattr(inner_m, "layers", ())
-    moe_layers_m = tuple(
-        layer
-        for layer in layers_m
-        if getattr(getattr(layer, "mlp", None), "switch_mlp", None) is not None
-    )
+    moe_layers_m = _qwen4_moe_layers(runtime)
     coalesced_report: dict[str, Any] | None = None
     if moe_layers_m:
-        target_rows = tuple(range(1, 17))
+        if rows is None:
+            target_rows = tuple(range(1, 17))
+        else:
+            target_rows = tuple(
+                sorted(
+                    {
+                        int(r)
+                        for r in rows
+                        if moe_grouped_verify.MIN_ROWS <= int(r) <= moe_grouped_verify.MAX_ROWS
+                    }
+                )
+            )
+            if not target_rows:
+                return None
         down_mode = (
             os.environ.get("MTPLX_QWEN4_MOE_COALESCED_DOWN", "auto")
             .strip()
             .lower()
             or "auto"
         )
+        runtime._mtplx_moe_grouped_down_mode = down_mode
+        if proofs is not None:
+            runtime._mtplx_moe_grouped_proofs = proofs
         existing = getattr(runtime, "qwen4_moe_coalesced_report", None)
         already_covered = (
             isinstance(existing, dict)
@@ -315,8 +345,26 @@ def _install_qwen4_moe_grouped_verify(runtime: Any, *, proofs=None) -> dict[str,
             and str(existing.get("down_mode") or "") == down_mode
             and set(target_rows).issubset(set(existing.get("rows") or ()))
         )
+        can_extend = (
+            not already_covered
+            and isinstance(existing, dict)
+            and int(existing.get("layers") or 0) == len(moe_layers_m)
+            and int(existing.get("bound") or 0) == len(moe_layers_m)
+            and str(existing.get("down_mode") or "") == down_mode
+            and all(getattr(layer.mlp, moe_grouped_verify._ATTR, None) for layer in moe_layers_m)
+        )
         if already_covered:
             coalesced_report = existing
+        elif can_extend:
+            ext_report = extend_qwen4_moe_grouped_verify(
+                runtime,
+                target_rows,
+                down_mode=down_mode,
+                proofs=proofs,
+            )
+            coalesced_report = existing
+            if isinstance(coalesced_report, dict) and isinstance(ext_report, dict):
+                coalesced_report["last_extend"] = ext_report
         else:
             coalesced_report = moe_grouped_verify.install(
                 moe_layers_m,
@@ -420,6 +468,97 @@ def _install_qwen4_moe_grouped_verify(runtime: Any, *, proofs=None) -> dict[str,
 
             runtime.qwen4_draft_row_report = install_draft_row_layer(text_m)
     return coalesced_report
+
+
+def extend_qwen4_moe_grouped_verify(
+    runtime_or_model: Any,
+    rows: Any,
+    *,
+    down_mode: str | None = None,
+    proofs=None,
+) -> dict[str, Any] | None:
+    """Prove and append wider widths (up to ``MAX_ROWS=64``) on bound Qwen4 MoE layers.
+
+    Keeps boot-time proving fast at ``M=1..16`` while letting batched verify
+    callers prove ``17..64`` on demand via ``moe_grouped_verify.extend()``
+    before tracing, without re-proving already-bound widths.
+    """
+
+    raw_coalesced = os.environ.get("MTPLX_QWEN4_MOE_COALESCED")
+    if raw_coalesced is not None and raw_coalesced.strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return None
+    from .kernels import moe_grouped_verify
+
+    moe_layers_m = _qwen4_moe_layers(runtime_or_model)
+    if not moe_layers_m:
+        return None
+    asked = tuple(
+        sorted(
+            {
+                int(r)
+                for r in rows
+                if moe_grouped_verify.MIN_ROWS <= int(r) <= moe_grouped_verify.MAX_ROWS
+            }
+        )
+    )
+    if not asked:
+        return None
+    bound_layers = tuple(
+        layer
+        for layer in moe_layers_m
+        if getattr(layer.mlp, moe_grouped_verify._ATTR, None)
+    )
+    if not bound_layers:
+        return None
+    missing = tuple(
+        r
+        for r in asked
+        if any(
+            r not in (getattr(layer.mlp, moe_grouped_verify._ATTR, None) or ())
+            for layer in bound_layers
+        )
+    )
+    if not missing:
+        return {
+            "cut": moe_grouped_verify.CUT,
+            "layers": len(bound_layers),
+            "asked": asked,
+            "extended": 0,
+            "declined": {},
+            "already_covered": True,
+        }
+    eff_mode = (
+        down_mode
+        if down_mode is not None
+        else getattr(runtime_or_model, "_mtplx_moe_grouped_down_mode", None)
+    )
+    eff_proofs = (
+        proofs
+        if proofs is not None
+        else getattr(runtime_or_model, "_mtplx_moe_grouped_proofs", None)
+    )
+    ext_kwargs: dict[str, Any] = {"rows": missing}
+    if eff_mode is not None:
+        ext_kwargs["down_mode"] = eff_mode
+    if eff_proofs is not None:
+        ext_kwargs["proofs"] = eff_proofs
+    ext_report = moe_grouped_verify.extend(bound_layers, **ext_kwargs)
+    existing = getattr(runtime_or_model, "qwen4_moe_coalesced_report", None)
+    if isinstance(existing, dict) and ext_report.get("extended"):
+        common: set[int] | None = None
+        for layer in bound_layers:
+            b_rows = set(getattr(layer.mlp, moe_grouped_verify._ATTR, None) or ())
+            common = b_rows if common is None else (common & b_rows)
+        if common is not None:
+            merged_rows = tuple(sorted(common))
+            existing["bound_rows"] = merged_rows
+            existing["rows"] = tuple(sorted(set(existing.get("rows") or ()) | set(merged_rows)))
+    return ext_report
 
 
 def _legacy_draft_row_skip_reason(
