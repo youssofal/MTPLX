@@ -23905,6 +23905,15 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _lookup_chain_counts(stats: Mapping[str, Any]) -> dict[str, Any]:
+    # The short lookup chain bypasses the draft head independently of context copy.
+    chain = stats.get("v3_lookup_chain")
+    if not isinstance(chain, Mapping) or not chain.get("rounds"):
+        return {}
+    fields = ("rounds", "drafted_tokens", "accepted_tokens", "prompt_hits", "self_hits")
+    return {"v3_lookup_chain": {key: chain[key] for key in fields if key in chain}}
+
+
 def _metrics_envelope(
     *,
     stats: dict[str, Any],
@@ -24026,6 +24035,7 @@ def _metrics_envelope(
         "context_copy_active": bool(stats.get("context_copy_active") or False),
         "context_copy_probes": int(stats.get("context_copy_probes") or 0),
         "context_copy_rounds": int(stats.get("context_copy_rounds") or 0),
+        **_lookup_chain_counts(stats),
         "context_copy_drafted_tokens": int(
             stats.get("context_copy_drafted_tokens") or 0
         ),
@@ -41152,6 +41162,7 @@ def _memory_stop_message(memory_stop: Mapping[str, Any]) -> str:
 def _public_mtplx_stats(generated: dict[str, Any]) -> dict[str, Any]:
     stats = generated.get("stats") or {}
     public = {key: stats[key] for key in PUBLIC_MTPLX_STATS_KEYS if key in stats}
+    public.update(_lookup_chain_counts(stats))
     if stats.get("repetition_stop_triggered"):
         # Exactness law: a repetition-guard stop must be distinguishable
         # from a natural "stop" in every eval arm. Stamped only when it
