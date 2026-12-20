@@ -739,11 +739,7 @@ class _Runner:
         if self.aux:
             stages["ssd_gathers"] = 1
             if runtime.fast_step_enabled():
-                if is_ar:
-                    with mx.stream(mx.cpu):
-                        ar_ids = mx.contiguous(cursor[:, :1])
-                else:
-                    ar_ids = None
+                ar_ids = mx.contiguous(cursor[:, :1], stream=mx.cpu) if is_ar else None
                 completed, resume = self._ssd_step(
                     geometry,
                     context,
@@ -988,8 +984,7 @@ class _Runner:
                     inputs.append(resume.pop())
                 else:
                     t_bridge = time.perf_counter_ns()
-                    with mx.stream(mx.cpu):
-                        ar_ids_sep = mx.contiguous(cursor[:, :1])
+                    ar_ids_sep = mx.contiguous(cursor[:, :1], stream=mx.cpu)
                     inputs.append(self._gather(ar_ids_sep, target))
                     bridge_ns = time.perf_counter_ns() - t_bridge
                     stages["sep_bridge_ns"] = stages.get("sep_bridge_ns", 0) + bridge_ns

@@ -5816,8 +5816,7 @@ class SessionBank:
                 pass
 
         def _fetch() -> Any:
-            with mx.stream(mx.cpu):
-                return lookup(lookup_tokens, **kw)
+            return lookup(lookup_tokens, **kw)
 
         return _fetch
 
@@ -5913,8 +5912,7 @@ class SessionBank:
                 kw["excluded_entry_ids"] = excl_near
 
         def _fetch() -> Any:
-            with mx.stream(mx.cpu):
-                return lookup(tokens, **kw)
+            return lookup(tokens, **kw)
 
         return _fetch
 
