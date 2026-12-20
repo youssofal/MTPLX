@@ -428,7 +428,34 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
             replacement += 2 * self.context_rows
         elif serial:
             replacement = max(replacement + serial_rows, live_rows + 2 * serial_rows)
-        return max(replacement, completion) * self.bytes_per_row + (len(slots) + int(serial)) * self.fixed_bytes
+        paged_peak = max(replacement, completion) * self.bytes_per_row + (len(slots) + int(serial)) * self.fixed_bytes
+        # Until the driver has physically committed a paged cohort, any >=2 live
+        # decoding slots still occupy a rectangular BatchedQSACache while a
+        # sharing follower prefills; keep that live rectangle funded alongside
+        # pending prefill work so growth cannot bypass drain before merge.
+        already_paged = any(
+            isinstance(getattr(s, "metadata", None), dict)
+            and bool(s.metadata.get("_qwen4_paged_cohort"))
+            for s in slots
+        )
+        if not already_paged:
+            rect_decoding = [
+                s for s in slots if int(getattr(s, "remaining_prefill_tokens", 0) or 0) == 0
+            ]
+            if len(rect_decoding) >= 2:
+                prefilling = [
+                    s for s in slots if int(getattr(s, "remaining_prefill_tokens", 0) or 0) > 0
+                ]
+                rect_live = Qwen4BatchCapacity.peak(
+                    self,
+                    rect_decoding,
+                    serial=serial,
+                    serial_rows=serial_rows,
+                    draining=draining,
+                )
+                prefill_bytes = sum(self.slot_reserved_bytes(s) for s in prefilling)
+                paged_peak = max(paged_peak, rect_live + prefill_bytes)
+        return paged_peak
 
     def transition_peak(
         self,

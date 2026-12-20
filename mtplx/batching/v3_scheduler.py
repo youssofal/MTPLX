@@ -2882,13 +2882,12 @@ class V3ContinuousScheduler:
             and bool(s.metadata.get("_qwen4_paged_cohort"))
             for s in active
         )
-        unverified_only = (
-            not already_established
-            and admitted_slot is not None
-            and isinstance(admitted_slot.metadata, dict)
-            and bool(admitted_slot.metadata.get("_cow_pending_prefix_tokens"))
-        )
-        if already_established or not unverified_only:
+        # Only propagate _qwen4_paged_cohort when the driver has already physically
+        # committed a PagedBatchedQSACache (via sync_qwen4_driver_layout). Never
+        # pre-mark an unmerged rectangular cohort paged during prefill validation,
+        # because cancelling the newcomer before merge would leave the live
+        # rectangle underpriced as paged.
+        if already_established:
             for s in active:
                 if isinstance(s.metadata, dict):
                     s.metadata["_qwen4_paged_cohort"] = True
