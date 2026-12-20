@@ -1803,10 +1803,11 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
             mode = _resolve_server_compute_mode(args)
             attn_quant = resolved_attn_quant
             if mode == ComputeMode.LOSSLESS and attn_quant in {"auto", "exact"}:
-                # Keep default lossless strictly exact: never stamp HC_VERIFY_Q8/Q4.
+                # Keep default lossless strictly exact: never stamp HC_VERIFY_Q8/Q4 or INT8 KV.
                 stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
                 stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q4", None)
                 stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE", None)
+                stamp.pop("MTPLX_QSA_KV_INT8", None)
             elif mode in {ComputeMode.SMODE_STANDARD, ComputeMode.SMODE_EXTREME}:
                 smode_stamp = smode_env_stamp(
                     family,
@@ -6504,12 +6505,24 @@ class ServerState:
                 _plan_metal_limit if _plan_metal_explicit else None
             ),
         )
+        _plan_compute_mode_wire = (
+            self.compute_mode.wire_name
+            if hasattr(self.compute_mode, "wire_name")
+            else str(getattr(self, "compute_mode", "lossless") or "lossless")
+        )
+        _plan_kv_layout = _default_kv_layout_for_compute_mode(
+            self.compute_mode,
+            family=_model_family_for_state(self),
+        )
+        _plan_kv_mode = _kv_mode_for_memory_plan(self.compute_mode, _plan_kv_layout)
         _plan_inputs: dict[str, Any] = {
             "total_ram_bytes": _plan_resolved_limits["total_ram_bytes"],
             "model_weights_bytes": _plan_weights_bytes,
             "ngram_table_streamed_bytes": _plan_table_streamed_bytes,
             "kv_bytes_per_token": _plan_kv_bytes_per_token,
             "kv_quantization": _effective_paged_kv_quantization(),
+            "compute_mode": _plan_compute_mode_wire,
+            "kv_mode": _plan_kv_mode,
             "model_max_context": int(self.model_context_window_max),
             "memory_budget_bytes": _plan_resolved_limits["memory_budget_bytes"],
             "usable_bytes_override": _plan_metal_limit,
@@ -6518,7 +6531,11 @@ class ServerState:
             # and the context-linear QSA prefill transient) — issue #393:
             # without them a 262K window was admitted on 128 GB with 2.4x
             # phantom headroom and died at 119 GB with no 507.
-            "aux_bytes_per_token": _plan_aux_from_config(_plan_model_config),
+            "aux_bytes_per_token": _plan_aux_from_config(
+                _plan_model_config,
+                compute_mode=_plan_compute_mode_wire,
+                kv_mode=_plan_kv_mode or "lossless",
+            ),
             # The MTP head's committed history of a non-QSA MTP family: the
             # admission prices it; the fit does not count it yet.
             "mtp_history_bytes_per_token": (
@@ -6585,6 +6602,7 @@ class ServerState:
             )
             _plan_inputs["attention_kv_copy_bytes_per_token"] = self.runtime.attention_kv_copy_bytes_per_token()
             _plan_inputs["kv_quantization"] = "off"
+            _plan_inputs["kv_mode"] = "lossless"
             # Its measured prefill working set is its runtime reserve (not the flat 3 GiB), and
             # those measurements stand as its tight-machine peaks: the warm cache yields fully
             # on a Mac that cannot fund the 1 GiB bank floor.
@@ -6710,6 +6728,10 @@ class ServerState:
         if _bank is not None and hasattr(_bank, "execution_profile_digest"):
             try:
                 _bank.execution_profile_digest = self.execution_profile_digest
+                if hasattr(_bank, "kv_layout"):
+                    _bank.kv_layout = _plan_kv_layout.wire_name
+                if hasattr(_bank, "compute_mode"):
+                    _bank.compute_mode = _plan_compute_mode_wire
             except Exception:
                 pass
         if _bank is not None and hasattr(_bank, "cold_enqueue_dispatch"):
@@ -7256,6 +7278,7 @@ _SERVER_LEVEL_POLICY_COMPONENTS: tuple[str, ...] = (
     "draft_head",
     "vision_attention",
     "qsa_pooled_index",
+    "qsa_kv_quant",
     "mtp_batch_numerics",
     "mtp_batch_route",
     "mtp_batch_config",
@@ -28736,6 +28759,12 @@ def _admission_geometry(state: Any, prefill_width: int | None = None) -> _Admiss
     resident_fn = getattr(runtime, "resident_kv_bytes_per_token", None)
     window_fn = getattr(runtime, "window_cache_bytes", None)
     resident = int(resident_fn()) + aux if callable(resident_fn) else None
+    if resident is None and getattr(plan, "kv_mode", None) == "qsa_sym_int8" and kv_paged < kv_live:
+        # Phase-specific QSA sym-INT8: steady decode / warm restore / handback
+        # keep packed INT8 residency (kv_paged + aux = 4.969 GiB @ 256K), while
+        # live_bytes_per_token keeps dense BF16 (kv_live + aux = 7.922 GiB) so
+        # cold dense prefill peak is never underpriced.
+        resident = kv_paged + aux
     fixed = 0
     if callable(window_fn):
         fixed = int(window_fn() if prefill_width is None else window_fn(prefill_width))
@@ -33344,14 +33373,31 @@ def _compute_server_profile_digest(
         "precision": str(precision or "quality"),
     }
     try:
+        from mtplx import nax_detect
+        from mtplx.backends.family_settings import (
+            TENSOR_UNIT_GPU,
+            smode_kv_quant_explicit_off,
+            smode_qsa_kv_int8_enabled,
+        )
         from mtplx.engine.contracts import ComputeMode
         from mtplx.kernels.qsa_kv_int8_cache import kv_int8_smode_enabled
 
+        _caps = (TENSOR_UNIT_GPU,) if nax_detect.nax_available() else ()
+        _fam_hint = str(backend_id or "").strip().lower()
         if (
             mode != ComputeMode.LOSSLESS
-            and kv_int8_smode_enabled(smode=True)
+            and not smode_kv_quant_explicit_off()
+            and (
+                kv_int8_smode_enabled(smode=True)
+                or smode_qsa_kv_int8_enabled(
+                    _fam_hint,
+                    compute_mode=mode,
+                    capabilities=_caps,
+                )
+            )
         ):
             payload["qsa_kv_quant"] = "sym-int8"
+            payload["kv_layout"] = "qsa_sym_int8"
     except Exception as exc:
         _note_cache_identity_error("profile_digest.qsa_kv_quant", exc)
     if _q8_nax_smode_identity_active(mode):
@@ -35486,15 +35532,70 @@ def _load_optional_v3_scheduler_hook() -> Any | None:
     return None
 
 
-def _default_kv_layout_for_compute_mode(compute_mode: Any) -> Any:
+def _default_kv_layout_for_compute_mode(
+    compute_mode: Any,
+    *,
+    family: str | None = None,
+    route: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Any:
     from mtplx.engine.contracts import ComputeMode, KvLayout, parse_compute_mode
 
     mode = parse_compute_mode(compute_mode)
+    if mode == ComputeMode.LOSSLESS:
+        return KvLayout.TOKEN_MAJOR
+    try:
+        from mtplx import nax_detect
+        from mtplx.backends.family_settings import (
+            TENSOR_UNIT_GPU,
+            _QWEN4_FAMILIES,
+            smode_kv_quant_explicit_off,
+            smode_qsa_kv_int8_enabled,
+        )
+
+        if smode_kv_quant_explicit_off(env=env):
+            return KvLayout.TOKEN_MAJOR
+        fam = str(family or "").strip().lower()
+        if fam in _QWEN4_FAMILIES:
+            caps = (TENSOR_UNIT_GPU,) if nax_detect.nax_available() else ()
+            if smode_qsa_kv_int8_enabled(
+                fam,
+                compute_mode=mode,
+                capabilities=caps,
+                route=route,
+                env=env,
+            ):
+                return KvLayout.QSA_SYM_INT8
+            return KvLayout.TOKEN_MAJOR
+        if "inkling" in fam:
+            return KvLayout.TOKEN_MAJOR
+    except Exception:
+        pass
     if mode == ComputeMode.SMODE_EXTREME:
         return KvLayout.TIERED_ROT_K4V4
     if mode == ComputeMode.SMODE_STANDARD:
         return KvLayout.TIERED_ROT8
     return KvLayout.TOKEN_MAJOR
+
+
+def _kv_mode_for_memory_plan(compute_mode: Any, kv_layout: Any) -> str | None:
+    """Translate resolved server ``kv_layout`` to an explicit ``plan_memory`` ``kv_mode``.
+
+    Returns ``'qsa_sym_int8'`` for packed QSA INT8, ``'lossless'`` whenever the
+    resolved layout is full-width ``token_major`` (so S-Mode with KV quant off
+    or Inkling never gets an unearned rotated-INT8 discount), and ``None`` for
+    generic tiered rotated S-Mode families.
+    """
+    from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+
+    wire = str(getattr(kv_layout, "wire_name", kv_layout) or "").strip().lower()
+    if wire == "qsa_sym_int8":
+        return "qsa_sym_int8"
+    if wire == "token_major":
+        return "lossless"
+    if parse_compute_mode(compute_mode) == ComputeMode.LOSSLESS:
+        return "lossless"
+    return None
 
 
 def _qwen4_concurrent_batch_enabled() -> bool:
@@ -37073,7 +37174,7 @@ class _Qwen4BatchedExecutionDriver:
             mtp_policy = _bank_history_policy(self.state) if has_mtp else "cycle"
         except Exception:
             mtp_policy = "committed" if has_mtp else "cycle"
-        return {
+        identity: dict[str, Any] = {
             "session_id": session_id,
             "hidden_variant": "post_norm",
             "template_hash": gen_kw.get("session_template_hash"),
@@ -37081,6 +37182,29 @@ class _Qwen4BatchedExecutionDriver:
             "draft_head_identity": gen_kw.get("session_draft_head_identity"),
             "policy_fingerprint": gen_kw.get("session_policy_fingerprint"),
         }
+        # The concurrent V3 batch driver operates strictly on full-width dense
+        # BatchedQSACache buffers (token_major). Isolate dense batch lookups
+        # from packed sym-INT8 solo / block-drafter bank entries whenever S-Mode
+        # or explicit V3 layout stamping is active.
+        try:
+            from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+
+            cm = parse_compute_mode(getattr(self.state, "compute_mode", ComputeMode.LOSSLESS))
+            bank = self._resolve_session_bank(slot)
+            if cm != ComputeMode.LOSSLESS or getattr(bank, "kv_layout", None) is not None:
+                identity["kv_layout"] = "token_major"
+        except Exception:
+            pass
+        return identity
+
+    @staticmethod
+    def _cache_has_packed_qsa_int8(cache: Any) -> bool:
+        """True when any layer in ``cache`` carries packed sym-INT8 QSA KV."""
+        return any(
+            getattr(entry, "kv_i8", None) is not None
+            for entry in (cache or ())
+            if entry is not None
+        )
 
     def _retry_cost(
         self, slot: Any, bank: Any, size: int, *, extra_shared_bytes: int = 0
@@ -37273,6 +37397,8 @@ class _Qwen4BatchedExecutionDriver:
         if restored is None:
             return 0
         cache = getattr(restored, "cache", None)
+        if self._cache_has_packed_qsa_int8(cache):
+            return 0
         offsets_ok, cache_off = _all_trimmable_cache_offsets(cache)
         if not offsets_ok or cache_off is None or int(cache_off) <= 0:
             return 0
@@ -37333,6 +37459,12 @@ class _Qwen4BatchedExecutionDriver:
         model_path = str(getattr(runtime, "model_path", "") or "")
         mtp_enabled = bool(getattr(runtime, "mtp_enabled", True))
         near_allowed = self._v3_near_prefix_restore_allowed()
+        lookup_identity = dict(identity)
+        if (
+            "kv_layout" not in lookup_identity
+            and getattr(bank, "kv_layout", None) == "qsa_sym_int8"
+        ):
+            lookup_identity["kv_layout"] = "token_major"
         ram_reuse = 0
         ram_mode = "none"
         ram_source = None
@@ -37353,7 +37485,7 @@ class _Qwen4BatchedExecutionDriver:
                 "near_prefix": near_allowed,
                 "allow_block_prefix": near_allowed,
                 "require_mtp_history": False,
-                **identity,
+                **lookup_identity,
             }
             filtered_sp = {
                 k: v for k, v in sp_kw.items() if _callable_accepts_keyword(shared_plan_fn, k)
@@ -37408,7 +37540,7 @@ class _Qwen4BatchedExecutionDriver:
                     "near_prefix": near_allowed,
                     "require_mtp_history": False,
                     "runtime": runtime,
-                    **identity,
+                    **lookup_identity,
                 }
                 filtered_plan = {
                     k: v for k, v in plan_kw.items() if _callable_accepts_keyword(plan_fn, k)
@@ -37438,7 +37570,7 @@ class _Qwen4BatchedExecutionDriver:
         if not callable(shared_plan_fn):
             cold_probe = getattr(bank, "cold_exact_prefix_len", None)
             if callable(cold_probe):
-                eff_policy_fp = identity.get("policy_fingerprint")
+                eff_policy_fp = lookup_identity.get("policy_fingerprint")
                 resolve_v3_id = getattr(bank, "_resolve_v3_identity", None)
                 if callable(resolve_v3_id):
                     try:
@@ -37451,6 +37583,7 @@ class _Qwen4BatchedExecutionDriver:
                             _strict_v3,
                         ) = resolve_v3_id(
                             policy_fingerprint=eff_policy_fp,
+                            kv_layout=lookup_identity.get("kv_layout"),
                             for_write=False,
                         )
                         eff_policy_fp = stamped_fp
@@ -37459,13 +37592,15 @@ class _Qwen4BatchedExecutionDriver:
                 cold_kw: dict[str, Any] = {
                     "model_path": model_path,
                     "mtp_enabled": mtp_enabled,
-                    "hidden_variant": identity.get("hidden_variant"),
-                    "template_hash": identity.get("template_hash"),
-                    "mtp_history_policy": identity.get("mtp_history_policy"),
-                    "draft_head_identity": identity.get("draft_head_identity"),
+                    "hidden_variant": lookup_identity.get("hidden_variant"),
+                    "template_hash": lookup_identity.get("template_hash"),
+                    "mtp_history_policy": lookup_identity.get("mtp_history_policy"),
+                    "draft_head_identity": lookup_identity.get("draft_head_identity"),
                     "policy_fingerprint": eff_policy_fp,
                     "require_mtp_history": False,
                 }
+                if "kv_layout" in lookup_identity:
+                    cold_kw["kv_layout"] = lookup_identity["kv_layout"]
                 filtered_cold = {
                     k: v for k, v in cold_kw.items() if _callable_accepts_keyword(cold_probe, k)
                 }
@@ -37555,11 +37690,11 @@ class _Qwen4BatchedExecutionDriver:
             near_cand_kw: dict[str, Any] = {
                 "model_path": model_path,
                 "mtp_enabled": mtp_enabled,
-                "hidden_variant": identity.get("hidden_variant"),
-                "template_hash": identity.get("template_hash"),
-                "mtp_history_policy": identity.get("mtp_history_policy"),
-                "draft_head_identity": identity.get("draft_head_identity"),
-                "policy_fingerprint": identity.get("policy_fingerprint"),
+                "hidden_variant": lookup_identity.get("hidden_variant"),
+                "template_hash": lookup_identity.get("template_hash"),
+                "mtp_history_policy": lookup_identity.get("mtp_history_policy"),
+                "draft_head_identity": lookup_identity.get("draft_head_identity"),
+                "policy_fingerprint": lookup_identity.get("policy_fingerprint"),
                 "require_mtp_history": False,
                 "require_suffix_token": True,
                 "runtime": runtime,
@@ -37567,6 +37702,8 @@ class _Qwen4BatchedExecutionDriver:
                 "block_min_matched_tokens": int(block_floor),
                 "min_restore_tokens": max(0, int(min_restore)),
             }
+            if "kv_layout" in lookup_identity:
+                near_cand_kw["kv_layout"] = lookup_identity["kv_layout"]
             filtered_near = {
                 k: v for k, v in near_cand_kw.items() if _callable_accepts_keyword(near_fn, k)
             }
@@ -37622,19 +37759,21 @@ class _Qwen4BatchedExecutionDriver:
             )
             if callable(restore_cold_fn):
                 cold_exact_attempted = True
-                rc_policy_fp = identity.get("policy_fingerprint")
+                rc_policy_fp = lookup_identity.get("policy_fingerprint")
                 rc_kw: dict[str, Any] = {
-                    "session_id": identity.get("session_id"),
-                    "hidden_variant": identity.get("hidden_variant"),
-                    "template_hash": identity.get("template_hash"),
-                    "mtp_history_policy": identity.get("mtp_history_policy"),
-                    "draft_head_identity": identity.get("draft_head_identity"),
+                    "session_id": lookup_identity.get("session_id"),
+                    "hidden_variant": lookup_identity.get("hidden_variant"),
+                    "template_hash": lookup_identity.get("template_hash"),
+                    "mtp_history_policy": lookup_identity.get("mtp_history_policy"),
+                    "draft_head_identity": lookup_identity.get("draft_head_identity"),
                     "policy_fingerprint": rc_policy_fp,
                     "cache_factory": self.model.make_cache,
                     "mtp_cache_factory": self.model.make_mtp_cache if slot_has_mtp else None,
                     "require_mtp_history": False,
                     "min_prefix_len": ram_reuse + 1,
                 }
+                if "kv_layout" in lookup_identity:
+                    rc_kw["kv_layout"] = lookup_identity["kv_layout"]
                 if cold_exact_entry_id:
                     rc_kw["entry_id"] = cold_exact_entry_id
                 if restore_cold_exact_fn is None:
@@ -37650,6 +37789,7 @@ class _Qwen4BatchedExecutionDriver:
                                 eff_strict,
                             ) = resolve_v3_id(
                                 policy_fingerprint=rc_policy_fp,
+                                kv_layout=lookup_identity.get("kv_layout"),
                                 for_write=False,
                             )
                             rc_kw["policy_fingerprint"] = eff_fp
@@ -37732,7 +37872,7 @@ class _Qwen4BatchedExecutionDriver:
             return None, 0
         restore_kw: dict[str, Any] = {
             "mode": "clone",
-            **identity,
+            **lookup_identity,
             "cache_factory": self.model.make_cache,
             "mtp_cache_factory": self.model.make_mtp_cache if slot_has_mtp else None,
             # A block-drafted turn banks the complete target
@@ -37745,6 +37885,12 @@ class _Qwen4BatchedExecutionDriver:
             restore_kw["prefer_longer_ssd"] = False
         restored = bank.restore(runtime, keys, **restore_kw)
         if restored is None:
+            return None, 0
+        if self._cache_has_packed_qsa_int8(getattr(restored, "cache", None)):
+            try:
+                bank.last_miss_reason = "kv_layout_mismatch"
+            except Exception:
+                pass
             return None, 0
         restored_mode = str(getattr(restored, "restore_mode", None) or "").strip().lower()
         installed = self._validated_restored_prefix_len(
@@ -37819,12 +37965,18 @@ class _Qwen4BatchedExecutionDriver:
         if len(accepted) <= n or accepted[:n] != as_token_tuple(keys):
             return None
         rt = self.state.runtime
+        lookup_identity = dict(identity)
+        if (
+            "kv_layout" not in lookup_identity
+            and getattr(bank, "kv_layout", None) == "qsa_sym_int8"
+        ):
+            lookup_identity["kv_layout"] = "token_major"
         # Prefer an existing exact-length warm prompt entry (e.g. a prior V3
         # standalone prompt snapshot with full committed MTP history) over
         # trimming a longer answer lease.
         exact = bank.restore_plan(
             keys, near_prefix=False, model_path=str(rt.model_path), mtp_enabled=rt.mtp_enabled,
-            require_mtp_history=False, **identity,
+            require_mtp_history=False, **lookup_identity,
         )["source"]
         if (
             exact is not None
@@ -37835,7 +37987,7 @@ class _Qwen4BatchedExecutionDriver:
             return None
         entry = bank.restore_plan(
             accepted, near_prefix=False, model_path=str(rt.model_path), mtp_enabled=rt.mtp_enabled,
-            require_mtp_history=False, **identity,
+            require_mtp_history=False, **lookup_identity,
         )["source"]
         if entry is None or entry.token_ids != accepted or not _has_valid_boundary_logits(entry, n):
             return None
@@ -37871,6 +38023,8 @@ class _Qwen4BatchedExecutionDriver:
         if result is None:
             return None
         cache, draft, mode, point, hidden = result
+        if self._cache_has_packed_qsa_int8(cache):
+            return None
         if int(point) != n or self._cache_offset(cache) != n:
             return None
         if use_mtp:
@@ -37922,9 +38076,15 @@ class _Qwen4BatchedExecutionDriver:
         if prefetched is not _MISSING_ATTR:
             entry = prefetched
         else:
+            lookup_identity = dict(identity)
+            if (
+                "kv_layout" not in lookup_identity
+                and getattr(bank, "kv_layout", None) == "qsa_sym_int8"
+            ):
+                lookup_identity["kv_layout"] = "token_major"
             find_kw: dict[str, Any] = {
                 "model_path": str(rt.model_path), "mtp_enabled": bool(rt.mtp_enabled),
-                "require_mtp_history": False, "require_no_mtp_history": True, **identity,
+                "require_mtp_history": False, "require_no_mtp_history": True, **lookup_identity,
             }
             if _callable_accepts_keyword(find_fn, "runtime"):
                 find_kw["runtime"] = rt
@@ -37943,6 +38103,8 @@ class _Qwen4BatchedExecutionDriver:
         if result is None:
             return None
         cache, _draft, mode, point, hidden = result
+        if self._cache_has_packed_qsa_int8(cache):
+            return None
         if int(point) != n or self._cache_offset(cache) != n:
             return None
         if callable(getattr(bank, "mark_prefix_hit", None)):
@@ -38528,8 +38690,12 @@ class _Qwen4BatchedExecutionDriver:
         for bank in (cache, mtp_cache):
             for entry in bank or ():
                 if hasattr(entry, "kv") or getattr(entry, "is_batched_qsa", False):
-                    kv = getattr(entry, "kv", entry)
-                    arrays = (kv.keys, kv.values, entry.raw_keys, entry.pooled)
+                    kv_i8 = getattr(entry, "kv_i8", None)
+                    if kv_i8 is not None:
+                        arrays = (*kv_i8.leaves(), entry.raw_keys, entry.pooled)
+                    else:
+                        kv = getattr(entry, "kv", entry)
+                        arrays = (kv.keys, kv.values, entry.raw_keys, entry.pooled)
                 else:
                     arrays = getattr(entry, "state", ())
                 leaves.extend(arr for arr in arrays if arr is not None)
@@ -40703,7 +40869,12 @@ def _init_v3_scheduler_adapter(
         compute_mode = parse_compute_mode(
             getattr(state, "compute_mode", ComputeMode.LOSSLESS)
         )
-        kv_layout = _default_kv_layout_for_compute_mode(compute_mode)
+        _is_qwen4_driver = _qwen4_model_and_lm_for_state(state)[0] is not None
+        kv_layout = _default_kv_layout_for_compute_mode(
+            compute_mode,
+            family=_model_family_for_state(state),
+            route="dense_batch" if _is_qwen4_driver else None,
+        )
         profile_digest = str(getattr(state, "execution_profile_digest", "") or "")
         if not profile_digest:
             profile_digest = _compute_server_profile_digest(
@@ -40771,7 +40942,6 @@ def _init_v3_scheduler_adapter(
         # Qwen4 batched execution driver creates fresh per-slot KV caches in prefill_fn
         # and does not yet restore KV tensors from CowSlotView pages, so COW prefix
         # skipping must stay disabled there to avoid skipping prefill on shared prefixes.
-        _is_qwen4_driver = _qwen4_model_and_lm_for_state(state)[0] is not None
         resolved_hooks = hooks if hooks is not None else _ServerV3SchedulerHooks(state)
         adapter_kwargs: dict[str, Any] = dict(planner_kwargs)
         try:
@@ -43787,15 +43957,31 @@ def _trunk_kv_policy_fingerprint(
         # Entries stored before 2.12.3 may hold another conversation's pooled
         # index keys (#635). Such entries must not seed this build.
         parts.append("qsa_pooled_index=v2")
-    if _model_family_for_state(state) in ("qwen4_exp", "qwen4", "qwen4_moe"):
+    _qsa_fam = _model_family_for_state(state)
+    if _qsa_fam in ("qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text"):
         try:
+            from mtplx import nax_detect
+            from mtplx.backends.family_settings import (
+                TENSOR_UNIT_GPU,
+                smode_kv_quant_explicit_off,
+                smode_qsa_kv_int8_enabled,
+            )
             from mtplx.engine.contracts import ComputeMode, parse_compute_mode
             from mtplx.kernels.qsa_kv_int8_cache import kv_int8_smode_enabled
 
             cm = parse_compute_mode(getattr(state, "compute_mode", ComputeMode.LOSSLESS))
+            _caps = (TENSOR_UNIT_GPU,) if nax_detect.nax_available() else ()
             if (
                 cm != ComputeMode.LOSSLESS
-                and kv_int8_smode_enabled(smode=True)
+                and not smode_kv_quant_explicit_off()
+                and (
+                    kv_int8_smode_enabled(smode=True)
+                    or smode_qsa_kv_int8_enabled(
+                        _qsa_fam,
+                        compute_mode=cm,
+                        capabilities=_caps,
+                    )
+                )
             ):
                 parts.append("qsa_kv_quant=sym-int8")
         except Exception as exc:
@@ -52586,7 +52772,10 @@ def _run_generation_steps(
                 batch_size=1,
                 profile_digest=str(getattr(state, "execution_profile_digest", "") or ""),
                 compute_mode=_gen_compute_mode,
-                kv_layout=_default_kv_layout_for_compute_mode(_gen_compute_mode),
+                kv_layout=_default_kv_layout_for_compute_mode(
+                    _gen_compute_mode,
+                    family=_model_family_for_state(state),
+                ),
                 cancel_event=cancel_event,
                 peer_prefill_limit=getattr(_scheduler, "peer_prefill_limit", None),
                 peer_prefill_yield=_yield_after_read if _adapter and not stream_mode else None,
@@ -69931,12 +70120,16 @@ def _normalize_server_s_mode_argv(raw_args: list[str]) -> list[str]:
         if token == "--":
             out.extend(raw_args[idx:])
             break
-        if token in ("--s-mode", "--shit-mode"):
+        if token in ("--s-mode", "--smode", "--shit-mode"):
             if idx + 1 < total and raw_args[idx + 1].strip().lower() in accepted:
                 out.append(f"--s-mode={raw_args[idx + 1]}")
                 idx += 2
                 continue
             out.append("--s-mode=smode_std")
+            idx += 1
+            continue
+        if token.startswith("--smode="):
+            out.append(f"--s-mode={token[len('--smode='):]}")
             idx += 1
             continue
         if token.startswith("--shit-mode="):
@@ -70221,6 +70414,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     parser.add_argument(
         "--s-mode",
+        "--smode",
         "--shit-mode",
         dest="s_mode",
         nargs="?",

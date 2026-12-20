@@ -142,8 +142,10 @@ from .graphbank import (
 from .native_mlp import set_native_mlp_context
 from .prefill_rungs import draft_history_scope
 from .one_copy import (
+    convert_qsa_buffers_to_int8,
     hand_back_on_raise,
     held_qsa_rows,
+    int8_conversion_bill,
     layers_to_resize,
     lease_return as one_copy_lease_return,
     note_anchor as one_copy_note_anchor,
@@ -516,6 +518,7 @@ def _qwen4_fixed_m4_compiled_verify_requested(
     receipt: dict | None = None,
     capacity_plan: FixedM4CapacityPlan | None = None,
     held_cache: Any | None = None,
+    qsa_kv_int8: bool = False,
 ) -> bool:
     """Construction gate for the shape-specialized physical-M4 verifier.
 
@@ -578,6 +581,7 @@ def _qwen4_fixed_m4_compiled_verify_requested(
         prompt_ids=prompt_ids, receipt=receipt,
         capacity_plan=capacity_plan or FixedM4CapacityPlan.for_request(max_tokens, runtime=rt),
         held_cache=held_cache,
+        qsa_kv_int8=qsa_kv_int8,
     )
     if receipt is not None:
         receipt.update(engaged=fits, reason="admitted" if fits else "memory_gate")
@@ -804,6 +808,7 @@ def _qwen4_fixed_m4_admission(
     receipt: dict,
     capacity_plan: FixedM4CapacityPlan | None = None,
     held_cache: Any | None = None,
+    qsa_kv_int8: bool = False,
 ) -> tuple[bool, int | None]:
     """Admit one request to the compiled fixed-M4 verify lane.
 
@@ -848,6 +853,7 @@ def _qwen4_fixed_m4_admission(
         receipt=receipt,
         capacity_plan=capacity_plan,
         held_cache=held_cache,
+        qsa_kv_int8=qsa_kv_int8,
     )
     return admitted, (vision["rope_delta"] if admitted else None)
 
@@ -867,14 +873,87 @@ def _qwen4_text_args(rt: Any) -> Any:
     return args
 
 
-def _qwen4_fixed_m4_promotion_bytes_per_token(rt: Any) -> int:
+def _fixed_m4_runtime_family(rt: Any, smode_session: Any | None = None) -> str | None:
+    """Resolve the concrete Qwen4 family variant for fixed-M4 policy decisions.
+
+    Uses the resolved S-Mode recipe or the runtime's real text ``model_type``
+    (e.g. ``qwen4_exp`` / ``qwen4_exp_text`` for Flash-Next vs ``qwen4_moe`` /
+    ``qwen4_moe_text`` for Qwen4-35B-A3B). Never collapses Qwen4-35B into
+    Flash-Next through the coarse architecture signature.
+    """
+
+    profile_recipe = getattr(
+        getattr(smode_session, "profile", None), "family_recipe_id", None
+    )
+    if (
+        isinstance(profile_recipe, str)
+        and profile_recipe.strip()
+        and profile_recipe.strip().lower() != "generic_dense"
+    ):
+        return profile_recipe.strip().lower()
+    text_args = _qwen4_text_args(rt)
+    text_model_type = getattr(text_args, "model_type", None)
+    if isinstance(text_model_type, str) and text_model_type.strip():
+        return text_model_type.strip().lower()
+    explicit = getattr(rt, "model_family", None) or getattr(
+        getattr(rt, "backend_descriptor", None), "family", None
+    )
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower()
+    cfg = getattr(rt, "config", None)
+    if isinstance(cfg, dict):
+        text_cfg = cfg.get("text_config")
+        if isinstance(text_cfg, dict) and text_cfg.get("model_type"):
+            return str(text_cfg["model_type"]).strip().lower()
+        if cfg.get("model_type"):
+            return str(cfg["model_type"]).strip().lower()
+    if isinstance(profile_recipe, str) and profile_recipe.strip():
+        return profile_recipe.strip().lower()
+    return None
+
+
+def _resolve_fixed_m4_qsa_kv_int8(
+    rt: Any, smode_session: Any | None
+) -> tuple[bool, str | None]:
+    """Resolve whether fixed-M4 solo S-Mode sym-INT8 QSA KV is active for ``rt``."""
+    if smode_session is None or not bool(
+        getattr(rt, "qwen4_fixed_m4_compiled_verify", False)
+    ):
+        return False, None
+    from . import nax_detect
+    from .backends.family_settings import TENSOR_UNIT_GPU, smode_qsa_kv_int8_enabled
+
+    caps = (TENSOR_UNIT_GPU,) if nax_detect.nax_available() else ()
+    rt_fam = _fixed_m4_runtime_family(rt, smode_session)
+    active = bool(
+        smode_qsa_kv_int8_enabled(
+            rt_fam,
+            compute_mode=getattr(smode_session, "compute_mode", "smode_std"),
+            capabilities=caps,
+            route="fixed_m4_solo",
+        )
+    )
+    try:
+        setattr(smode_session, "qsa_kv_int8_active", active)
+    except Exception:
+        pass
+    return active, rt_fam
+
+
+def _qwen4_fixed_m4_promotion_bytes_per_token(
+    rt: Any,
+    *,
+    qsa_kv_int8: bool = False,
+) -> int:
     """Bytes the fixed-M4 promotion re-materializes per context token.
 
     graphbank.from_qsa_cache pads every QSA layer's keys, values, raw
-    indexer keys and pooled keys into fixed banks: per layer
-    2 x kv_heads x head_dim x bf16 + idx_dim x bf16 + idx_dim x bf16 / ratio
-    (28,416 on the Flash-Next geometry: 12 x (2,048 + 256 + 64)). 0 when
-    the served model does not expose that geometry.
+    indexer keys and pooled keys into fixed banks:
+    - BF16/FP16: 2 x kv_heads x head_dim x 2 + idx_dim x 2 + idx_dim x 2 / ratio
+      (28,416 on Flash-Next: 12 x (2,048 + 256 + 64)).
+    - sym-INT8 S-Mode: 2 x kv_heads x (head_dim + 4) + idx_dim x 2 + idx_dim x 2 / ratio
+      (16,320 on Flash-Next: 12 x (1,040 + 256 + 64)).
+    Returns 0 when the served model does not expose that geometry.
     """
 
     args = _qwen4_text_args(rt)
@@ -886,7 +965,12 @@ def _qwen4_fixed_m4_promotion_bytes_per_token(rt: Any) -> int:
     ratio = max(1, int(getattr(args, "indexer_compress_ratio", 0) or 4))
     if n_qsa <= 0 or kv_heads <= 0 or head_dim <= 0:
         return 0
-    return n_qsa * (2 * kv_heads * head_dim * 2 + idx_dim * 2 + (idx_dim * 2) // ratio)
+    kv_bpt = (
+        2 * kv_heads * (head_dim + 4)
+        if qsa_kv_int8
+        else 2 * kv_heads * head_dim * 2
+    )
+    return n_qsa * (kv_bpt + idx_dim * 2 + (idx_dim * 2) // ratio)
 
 
 def _qwen4_fixed_m4_bank_rows(
@@ -934,6 +1018,8 @@ def _qwen4_fixed_m4_adoption_rows(
 def _qwen4_fixed_m4_promotion_bill(
     rt: Any, prompt_tokens: int, plan: FixedM4CapacityPlan, bank_rows: int,
     held_cache: Any | None, held_rows: int | None, per_token: int,
+    *,
+    qsa_kv_int8: bool = False,
 ) -> tuple[str, int, int]:
     """How the fixed-M4 bank gets its rows: (how, bytes it takes, rows it holds).
 
@@ -958,6 +1044,29 @@ def _qwen4_fixed_m4_promotion_bill(
     """
 
     if held_cache is not None:
+        held_is_i8 = any(
+            getattr(entry, "kv_i8", None) is not None
+            for entry in held_cache
+            if entry is not None
+        )
+        if qsa_kv_int8 and not held_is_i8:
+            # Cold dense prefill -> sym-INT8 converts one QSA layer at a time
+            # and immediately releases each dense layer before allocating the
+            # next (~1 packed layer overlap, ~0.254 GiB at 256K), matching
+            # memory_plan.plan_qsa_kv_phase_peaks.
+            target_rows = (
+                _qwen4_fixed_m4_adoption_rows(rt, prompt_tokens, plan, bank_rows, held_rows)
+                if held_rows is not None
+                else None
+            ) or int(bank_rows)
+            args = _qwen4_text_args(rt)
+            ratio = max(1, int(getattr(args, "indexer_compress_ratio", 0) or 4))
+            i8_quantum = math.lcm(ratio, max(1, int(TensorOffsetQSACache.step)))
+            target_rows = ((int(target_rows) + i8_quantum - 1) // i8_quantum) * i8_quantum
+            peak = int8_conversion_bill(held_cache, target_rows)
+            if peak is not None:
+                return "convert_int8", peak, int(target_rows)
+            return "copied", int(bank_rows) * per_token, int(bank_rows)
         rows = (
             _qwen4_fixed_m4_adoption_rows(rt, prompt_tokens, plan, bank_rows, held_rows)
             if held_rows is not None else None
@@ -1035,22 +1144,32 @@ def _qwen4_fixed_m4_layer_fits(
 def _qwen4_fixed_m4_resize_held(
     rt: Any, cache: Any, plan: FixedM4CapacityPlan, receipt: dict, *,
     session_bank: Any | None, protect_ids: Sequence[int],
+    qsa_kv_int8: bool = False,
 ) -> bool:
-    """Resize the held QSA buffers the admission priced, or keep the request eager.
+    """Resize (or layer-by-layer INT8-convert) held QSA buffers, or keep eager.
 
     Each layer asks for its own new bytes before any of them is allocated
     (``_qwen4_fixed_m4_layer_fits``), so memory taken since the admission
-    stops the resize between layers, and an allocation the memory refuses
-    stops it too. A stopped resize leaves every layer whole, at its old rows
-    or the bank's: the request verifies eagerly, as a refused one always
-    has, and the next request resizes the rest.
+    stops the resize/conversion between layers, and an allocation the memory
+    refuses stops it too. A stopped resize leaves every layer whole, at its
+    old rows or the bank's: the request verifies eagerly, as a refused one
+    always has, and the next request resizes the rest.
     """
 
     restore_failure = _take_restore_resize_failure(cache)
     rows = int(plan.resize_rows or 0)
     if rows <= 0:
         return True
-    if restore_failure is not None and layers_to_resize(cache, rows):
+    convert_i8 = bool(
+        qsa_kv_int8
+        and mx.metal.is_available()
+        and mx.default_device() == mx.gpu
+        and any(
+            getattr(entry, "kv_i8", None) is None
+            for entry in qsa_entries(cache)
+        )
+    )
+    if not convert_i8 and restore_failure is not None and layers_to_resize(cache, rows):
         # The restore's own resize met an allocation the memory refused, this
         # request (``_resize_restored_qsa_buffers``): the turn verifies
         # eagerly, as a failed resize here always has, and the next request
@@ -1067,12 +1186,13 @@ def _qwen4_fixed_m4_resize_held(
         return False
     failure = None
     try:
-        left = resize_qsa_buffers(
-            cache,
-            rows,
-            admit=lambda need: _qwen4_fixed_m4_layer_fits(
-                rt, need, session_bank=session_bank, protect_ids=protect_ids,
-            ),
+        admit_fn = lambda need: _qwen4_fixed_m4_layer_fits(
+            rt, need, session_bank=session_bank, protect_ids=protect_ids,
+        )
+        left = (
+            convert_qsa_buffers_to_int8(cache, rows, admit=admit_fn)
+            if convert_i8
+            else resize_qsa_buffers(cache, rows, admit=admit_fn)
         )
     except Exception as exc:
         # The memory refusing a layer's new buffers while they are written
@@ -1089,7 +1209,15 @@ def _qwen4_fixed_m4_resize_held(
         # back to the system.
         mx.synchronize()
         _mlx_release_allocator_cache()
-        left = layers_to_resize(cache, rows)
+        left = (
+            sum(
+                1
+                for entry in qsa_entries(cache)
+                if getattr(entry, "kv_i8", None) is None
+            )
+            if convert_i8
+            else layers_to_resize(cache, rows)
+        )
         receipt.update(
             engaged=False, reason="memory_gate", resize_layers_left=int(left),
             resize_error=failure,
@@ -1535,6 +1663,7 @@ def _qwen4_fixed_m4_lane_fits(
     prompt_ids: list[int] | None = None, receipt: dict | None = None,
     capacity_plan: FixedM4CapacityPlan | None = None,
     held_cache: Any | None = None,
+    qsa_kv_int8: bool = False,
 ) -> bool:
     """Per-request memory gate for the strict fixed-M4 lane.
 
@@ -1568,7 +1697,11 @@ def _qwen4_fixed_m4_lane_fits(
             f"MTPLX_QWEN4_FIXED_M4_MAX_CONTEXT={ceiling}"
         )
         return False
-    per_token = _qwen4_fixed_m4_promotion_bytes_per_token(rt)
+    per_token = (
+        _qwen4_fixed_m4_promotion_bytes_per_token(rt, qsa_kv_int8=True)
+        if qsa_kv_int8
+        else _qwen4_fixed_m4_promotion_bytes_per_token(rt)
+    )
     if per_token <= 0:
         _announce_qwen4_fixed_m4_skip("promotion geometry unavailable on this runtime")
         return False
@@ -1579,7 +1712,8 @@ def _qwen4_fixed_m4_lane_fits(
     bank_rows = _qwen4_fixed_m4_bank_rows(rt, prompt_tokens, plan)
     held_rows = held_qsa_rows(held_cache) if held_cache is not None else None
     promotion, need, resize_rows = _qwen4_fixed_m4_promotion_bill(
-        rt, prompt_tokens, plan, bank_rows, held_cache, held_rows, per_token
+        rt, prompt_tokens, plan, bank_rows, held_cache, held_rows, per_token,
+        qsa_kv_int8=qsa_kv_int8,
     )
     line = int(limit * _QWEN4_FIXED_M4_PRESSURE_FRACTION)
     live = 0 if promotion == "adopted" else _mlx_live_memory_bytes()
@@ -1590,7 +1724,8 @@ def _qwen4_fixed_m4_lane_fits(
         plan.bucket = 0
         bank_rows = _qwen4_fixed_m4_bank_rows(rt, prompt_tokens, plan)
         promotion, need, resize_rows = _qwen4_fixed_m4_promotion_bill(
-            rt, prompt_tokens, plan, bank_rows, held_cache, held_rows, per_token
+            rt, prompt_tokens, plan, bank_rows, held_cache, held_rows, per_token,
+            qsa_kv_int8=qsa_kv_int8,
         )
     if promotion == "adopted":
         if receipt is not None:
@@ -1605,7 +1740,9 @@ def _qwen4_fixed_m4_lane_fits(
         return True
     if held_cache is not None:
         # Read by the request (_qwen4_fixed_m4_resize_held) once admitted.
-        plan.resize_rows = resize_rows if promotion == "resized" else 0
+        plan.resize_rows = (
+            resize_rows if promotion in ("resized", "convert_int8") else 0
+        )
     if receipt is not None:
         receipt.update(
             live_bytes_before=live,
@@ -16633,6 +16770,160 @@ def _commit_ar_prompt_state(
         }
 
 
+def _commit_mtpk_prompt_prefix(
+    rt: MTPLXRuntime,
+    *,
+    prompt_ids: list[int],
+    bank_commit_ids: list[int],
+    prompt_state: PromptState,
+    session_bank: SessionBank,
+    base_hidden_variant: str | None,
+    session_id: str | None,
+    session_template_hash: str | None,
+    session_draft_head_identity: str | None,
+    session_policy_fingerprint: str | None,
+) -> tuple[dict[str, object], Any]:
+    """Publish the prompt-boundary cache/lease into ``session_bank`` once."""
+    from .session_bank import _MIXED_QSA_KV_LAYOUT, _infer_qsa_payload_kv_layout
+
+    commit_started = time.perf_counter()
+    commit_snapshot_done = commit_started
+    try:
+        if (
+            _infer_qsa_payload_kv_layout(cache=prompt_state.trunk_cache)
+            == _MIXED_QSA_KV_LAYOUT
+        ):
+            # Partial per-layer INT8 conversion left mixed QSA leaf counts:
+            # skip homogeneous bank publication while preserving live layers.
+            put_done = time.perf_counter()
+            return (
+                {
+                    "stored": False,
+                    "mode": "prompt_prefix",
+                    "reason": "mixed_qsa_kv_layout",
+                    "prefix_len": int(len(prompt_ids)),
+                    "nbytes": 0,
+                    "elapsed_s": put_done - commit_started,
+                    "mtp_snapshot_elapsed_s": 0.0,
+                    "put_elapsed_s": put_done - commit_started,
+                    "put_timing": {},
+                    "cached_tokens": int(prompt_state.cached_tokens),
+                    "suffix_tokens": int(prompt_state.suffix_tokens),
+                },
+                None,
+            )
+        # Issue #121 root cause (measured 2026-07-16): this commit is
+        # the PRIMARY store for tool-session turns and it dropped the
+        # recurrent boundaries the prefill captured/inherited. Every
+        # descendant entry was boundary-less, so hybrid-model
+        # near-prefix restores fail-closed (no_snapshot_coverage) and
+        # agent turns pinned on the oldest clean-prefix entry while
+        # skip% decayed (78%->52% over 12 turns in the replay).
+        prompt_boundaries = list(
+            getattr(prompt_state, "gdn_boundaries", None) or []
+        )
+        if one_copy_runtime(rt):
+            # One-copy store: a lease on the live cache plus a recurrent
+            # anchor at the prompt's end. Decode keeps writing into the
+            # leased buffers; a restore of this entry trims the attention
+            # layers and takes the anchor for the recurrent ones
+            # (session_bank._lease_advance), so the post-decode cache can
+            # never serve under the pre-decode prefix.
+            prompt_bank_fields = prompt_lease_fields(
+                prompt_state.trunk_cache,
+                committed_mtp_cache=prompt_state.committed_mtp_cache,
+                hidden=prompt_state.hidden,
+                prompt_len=len(prompt_ids),
+                boundaries=prompt_boundaries,
+                runtime=rt,
+                resumed_at=int(prompt_state.cached_tokens),
+                lease_point=prompt_state.lease_point,
+            )
+        else:
+            # This prompt cache is committed before decode continues and
+            # mutates the same KV/MTP objects. A live reference lease
+            # here can restore a post-decode cache under a pre-decode
+            # token prefix on the next OpenCode turn. Store a real
+            # snapshot or skip; generation-final/postcommit snapshots are
+            # the safe places for live leases.
+            prompt_bank_fields = {
+                "keep_live_ref": False,
+                "mtp_history_snapshot": (
+                    snapshot_cache(prompt_state.committed_mtp_cache)
+                    if prompt_state.committed_mtp_cache is not None
+                    else None
+                ),
+                "mtp_history_cache_ref": None,
+                "gdn_boundaries": prompt_boundaries,
+            }
+        commit_snapshot_done = time.perf_counter()
+        commit_put_timing: dict[str, object] = {}
+        cache_to_bank = _demote_tiered_rot_kv_cache_for_bank(prompt_state.trunk_cache)
+        if cache_to_bank is None:
+            entry = None
+        else:
+            if (
+                cache_to_bank is not prompt_state.trunk_cache
+                and prompt_bank_fields.get("keep_live_ref")
+            ):
+                prompt_bank_fields = dict(prompt_bank_fields, keep_live_ref=False)
+            entry = session_bank.put(
+                runtime=rt,
+                token_ids=list(bank_commit_ids),
+                cache=cache_to_bank,
+                logits=prompt_state.logits,
+                hidden=prompt_state.hidden,
+                hidden_variant=base_hidden_variant,
+                session_id=session_id,
+                template_hash=session_template_hash,
+                mtp_history_policy=prompt_state.mtp_history_policy,
+                draft_head_identity=session_draft_head_identity,
+                policy_fingerprint=session_policy_fingerprint,
+                snapshot_epoch=len(prompt_ids),
+                mtp_snapshot_epoch=len(prompt_ids)
+                if prompt_state.committed_mtp_cache is not None
+                else None,
+                timing_out=commit_put_timing,
+                **prompt_bank_fields,
+            )
+        put_done = time.perf_counter()
+        return (
+            {
+                "stored": entry is not None,
+                "mode": "prompt_prefix",
+                "reason": (
+                    "committed_prompt_prefix"
+                    if entry is not None
+                    else "sessionbank_snapshot_skipped"
+                ),
+                "prefix_len": int(
+                    entry.prefix_len if entry is not None else len(prompt_ids)
+                ),
+                "nbytes": int(entry.nbytes if entry is not None else 0),
+                "elapsed_s": put_done - commit_started,
+                "mtp_snapshot_elapsed_s": commit_snapshot_done - commit_started,
+                "put_elapsed_s": put_done - commit_snapshot_done,
+                "put_timing": commit_put_timing,
+                "cached_tokens": int(prompt_state.cached_tokens),
+                "suffix_tokens": int(prompt_state.suffix_tokens),
+            },
+            entry,
+        )
+    except BaseException as exc:
+        return (
+            {
+                "stored": False,
+                "mode": "prompt_prefix",
+                "reason": f"prompt_prefix_commit_error:{type(exc).__name__}",
+                "elapsed_s": time.perf_counter() - commit_started,
+                "mtp_snapshot_elapsed_s": max(
+                    0.0, commit_snapshot_done - commit_started
+                ),
+            },
+            None,
+        )
+
+
 _BLOCK_DRAFT_RING_CACHE_MAX_ENTRIES = 16
 
 
@@ -21324,6 +21615,12 @@ def generate_mtpk(
     one_copy_rows_target = prefill_rows_target(
         rt, len(prompt_ids), fixed_m4_capacity_plan
     )
+    _qsa_kv_int8_active, _rt_fam = _resolve_fixed_m4_qsa_kv_int8(rt, _smode_session)
+    _defer_prompt_publish_for_int8 = bool(
+        one_copy_runtime(rt)
+        and _qsa_kv_int8_active
+        and session_bank is not None
+    )
     with (
         _prompt_coverage(rt) as _mtp_coverage,
         prefill_rows_scope(one_copy_rows_target),
@@ -21352,7 +21649,9 @@ def generate_mtpk(
             # 10+ minutes, 2026-07-03).
             abort_check=abort_check,
             stable_prefix_len=_stable_prefix_len,
-            store_prefix_snapshot=store_prefix_snapshot,
+            store_prefix_snapshot=(
+                False if _defer_prompt_publish_for_int8 else store_prefix_snapshot
+            ),
             live_handover=live_handover,
         )
     if _smode_session is not None:
@@ -21382,7 +21681,7 @@ def generate_mtpk(
         from mtplx.vision.splice import vision_bank_key_ids
 
         bank_commit_ids = vision_bank_key_ids(prompt_ids, vision_splice) or prompt_ids
-    if (
+    _should_commit_prompt_prefix = bool(
         commit_prompt_state_to_bank
         and session_bank is not None
         and session_id is not None
@@ -21394,117 +21693,25 @@ def generate_mtpk(
             # cancelled answer leaves the conversation where it was.
             or (
                 one_copy_runtime(rt)
-                and str(prompt_state.restore_mode).endswith("reference_lease")
+                and str(getattr(prompt_state, "restore_mode", "") or "").endswith(
+                    "reference_lease"
+                )
             )
         )
-    ):
-        commit_started = time.perf_counter()
-        commit_snapshot_done = commit_started
-        try:
-            # Issue #121 root cause (measured 2026-07-16): this commit is
-            # the PRIMARY store for tool-session turns and it dropped the
-            # recurrent boundaries the prefill captured/inherited. Every
-            # descendant entry was boundary-less, so hybrid-model
-            # near-prefix restores fail-closed (no_snapshot_coverage) and
-            # agent turns pinned on the oldest clean-prefix entry while
-            # skip% decayed (78%->52% over 12 turns in the replay).
-            prompt_boundaries = list(
-                getattr(prompt_state, "gdn_boundaries", None) or []
-            )
-            if one_copy_runtime(rt):
-                # One-copy store: a lease on the live cache plus a recurrent
-                # anchor at the prompt's end. Decode keeps writing into the
-                # leased buffers; a restore of this entry trims the attention
-                # layers and takes the anchor for the recurrent ones
-                # (session_bank._lease_advance), so the post-decode cache can
-                # never serve under the pre-decode prefix.
-                prompt_bank_fields = prompt_lease_fields(
-                    prompt_state.trunk_cache,
-                    committed_mtp_cache=prompt_state.committed_mtp_cache,
-                    hidden=prompt_state.hidden,
-                    prompt_len=len(prompt_ids),
-                    boundaries=prompt_boundaries,
-                    runtime=rt,
-                    resumed_at=int(prompt_state.cached_tokens),
-                    lease_point=prompt_state.lease_point,
-                )
-            else:
-                # This prompt cache is committed before decode continues and
-                # mutates the same KV/MTP objects. A live reference lease
-                # here can restore a post-decode cache under a pre-decode
-                # token prefix on the next OpenCode turn. Store a real
-                # snapshot or skip; generation-final/postcommit snapshots are
-                # the safe places for live leases.
-                prompt_bank_fields = {
-                    "keep_live_ref": False,
-                    "mtp_history_snapshot": (
-                        snapshot_cache(prompt_state.committed_mtp_cache)
-                        if prompt_state.committed_mtp_cache is not None
-                        else None
-                    ),
-                    "mtp_history_cache_ref": None,
-                    "gdn_boundaries": prompt_boundaries,
-                }
-            commit_snapshot_done = time.perf_counter()
-            commit_put_timing: dict[str, object] = {}
-            cache_to_bank = _demote_tiered_rot_kv_cache_for_bank(prompt_state.trunk_cache)
-            if cache_to_bank is None:
-                entry = None
-            else:
-                if (
-                    cache_to_bank is not prompt_state.trunk_cache
-                    and prompt_bank_fields.get("keep_live_ref")
-                ):
-                    prompt_bank_fields = dict(prompt_bank_fields, keep_live_ref=False)
-                entry = session_bank.put(
-                    runtime=rt,
-                    token_ids=list(bank_commit_ids),
-                    cache=cache_to_bank,
-                    logits=prompt_state.logits,
-                    hidden=prompt_state.hidden,
-                    hidden_variant=base_hidden_variant,
-                    session_id=session_id,
-                    template_hash=session_template_hash,
-                    mtp_history_policy=prompt_state.mtp_history_policy,
-                    draft_head_identity=session_draft_head_identity,
-                    policy_fingerprint=session_policy_fingerprint,
-                    snapshot_epoch=len(prompt_ids),
-                    mtp_snapshot_epoch=len(prompt_ids)
-                    if prompt_state.committed_mtp_cache is not None
-                    else None,
-                    timing_out=commit_put_timing,
-                    **prompt_bank_fields,
-                )
-            put_done = time.perf_counter()
-            prompt_prefix_bank_commit = {
-                "stored": entry is not None,
-                "mode": "prompt_prefix",
-                "reason": (
-                    "committed_prompt_prefix"
-                    if entry is not None
-                    else "sessionbank_snapshot_skipped"
-                ),
-                "prefix_len": int(
-                    entry.prefix_len if entry is not None else len(prompt_ids)
-                ),
-                "nbytes": int(entry.nbytes if entry is not None else 0),
-                "elapsed_s": put_done - commit_started,
-                "mtp_snapshot_elapsed_s": commit_snapshot_done - commit_started,
-                "put_elapsed_s": put_done - commit_snapshot_done,
-                "put_timing": commit_put_timing,
-                "cached_tokens": int(prompt_state.cached_tokens),
-                "suffix_tokens": int(prompt_state.suffix_tokens),
-            }
-        except BaseException as exc:
-            prompt_prefix_bank_commit = {
-                "stored": False,
-                "mode": "prompt_prefix",
-                "reason": f"prompt_prefix_commit_error:{type(exc).__name__}",
-                "elapsed_s": time.perf_counter() - commit_started,
-                "mtp_snapshot_elapsed_s": max(
-                    0.0, commit_snapshot_done - commit_started
-                ),
-            }
+    )
+    if _should_commit_prompt_prefix and not _defer_prompt_publish_for_int8:
+        prompt_prefix_bank_commit, _ = _commit_mtpk_prompt_prefix(
+            rt,
+            prompt_ids=prompt_ids,
+            bank_commit_ids=bank_commit_ids,
+            prompt_state=prompt_state,
+            session_bank=session_bank,
+            base_hidden_variant=base_hidden_variant,
+            session_id=session_id,
+            session_template_hash=session_template_hash,
+            session_draft_head_identity=session_draft_head_identity,
+            session_policy_fingerprint=session_policy_fingerprint,
+        )
     cache = prompt_state.trunk_cache
     logits = prompt_state.logits
     hidden = prompt_state.hidden
@@ -21568,22 +21775,85 @@ def generate_mtpk(
         receipt=fixed_m4_admission,
         capacity_plan=fixed_m4_capacity_plan,
         held_cache=prompt_state.trunk_cache if one_copy_runtime(rt) else None,
+        qsa_kv_int8=_qsa_kv_int8_active,
     )
     if qwen4_fixed_m4_compiled_verify:
         if one_copy_runtime(rt):
             fixed_m4_capacity_plan.admit_growth = lambda need: _qwen4_fixed_m4_layer_fits(
                 rt, need, session_bank=session_bank, protect_ids=bank_commit_ids,
             )
-            # Buffers the prefill left at other rows than the bank's become
-            # the bank's own, one layer at a time, before it adopts them.
+            # Buffers the prefill left at other rows (or dense K/V waiting for
+            # S-Mode INT8 conversion) become the bank's own, one layer at a
+            # time, before it adopts them.
             qwen4_fixed_m4_compiled_verify = _qwen4_fixed_m4_resize_held(
                 rt, cache, fixed_m4_capacity_plan, fixed_m4_admission,
                 session_bank=session_bank, protect_ids=bank_commit_ids,
+                qsa_kv_int8=_qsa_kv_int8_active,
             )
         else:
             fixed_m4_capacity_plan.admit_growth = lambda need: _qwen4_fixed_m4_layer_fits(
                 rt, need,
             )
+    if _defer_prompt_publish_for_int8:
+        # One-copy Flash-Next S-Mode INT8 conversion has now settled (before
+        # CompiledVerifyBank install, cancellation handback, or decode writes):
+        # publish once with the actual settled layout so the RAM header,
+        # policy fingerprint, and queued SSD spill job agree.
+        _deferred_store_on_prefill = bool(
+            (
+                _store_on_prefill_env_enabled()
+                if store_prefix_snapshot is None
+                else bool(store_prefix_snapshot)
+            )
+            and int(prompt_state.suffix_tokens or 0) >= _store_on_prefill_min_suffix()
+            and (vision_splice is None or bank_commit_ids is not None)
+        )
+        if _should_commit_prompt_prefix:
+            prompt_prefix_bank_commit, _ = _commit_mtpk_prompt_prefix(
+                rt,
+                prompt_ids=prompt_ids,
+                bank_commit_ids=bank_commit_ids,
+                prompt_state=prompt_state,
+                session_bank=session_bank,
+                base_hidden_variant=base_hidden_variant,
+                session_id=session_id,
+                session_template_hash=session_template_hash,
+                session_draft_head_identity=session_draft_head_identity,
+                session_policy_fingerprint=session_policy_fingerprint,
+            )
+            if _deferred_store_on_prefill:
+                prompt_state.prefill_store_snapshot = {
+                    "stored": False,
+                    "skip_reason": "deferred_to_prompt_prefix",
+                }
+        elif _deferred_store_on_prefill:
+            _prefill_commit, _prefill_entry = _commit_mtpk_prompt_prefix(
+                rt,
+                prompt_ids=prompt_ids,
+                bank_commit_ids=bank_commit_ids,
+                prompt_state=prompt_state,
+                session_bank=session_bank,
+                base_hidden_variant=base_hidden_variant,
+                session_id=session_id,
+                session_template_hash=session_template_hash,
+                session_draft_head_identity=session_draft_head_identity,
+                session_policy_fingerprint=session_policy_fingerprint,
+            )
+            prompt_state.prefill_store_snapshot = _prefill_store_result(
+                _prefill_entry,
+                suffix_tokens=int(prompt_state.suffix_tokens),
+                elapsed_s=float(_prefill_commit.get("elapsed_s") or 0.0),
+                mtp_snapshot_elapsed_s=float(
+                    _prefill_commit.get("mtp_snapshot_elapsed_s") or 0.0
+                ),
+                put_elapsed_s=float(_prefill_commit.get("put_elapsed_s") or 0.0),
+                put_timing=dict(_prefill_commit.get("put_timing") or {}),
+            )
+            if (
+                _prefill_entry is None
+                and _prefill_commit.get("reason") == "mixed_qsa_kv_layout"
+            ):
+                prompt_state.prefill_store_snapshot["reason"] = "mixed_qsa_kv_layout"
     _generic_compiled_verify = (
         verify_strategy in {"capture_commit", "graphbank_capture_commit"}
         or generic_compiled_target_prefix
@@ -21628,6 +21898,7 @@ def generate_mtpk(
             # rotates at offset + delta and its verify step takes the delta
             # as a graph input (the text trace is untouched).
             rope_delta=_dense_rope_delta,
+            qsa_kv_int8=_qsa_kv_int8_active,
         )
         if _compiled_verify_mode != "off"
         and _dense_admitted

@@ -305,6 +305,71 @@ def bank_header_mismatch_reason(
     return None
 
 
+_MIXED_QSA_KV_LAYOUT = "mixed"
+
+
+def _infer_qsa_payload_kv_layout(
+    *,
+    cache: Sequence[Any] | None = None,
+    cache_snapshot: Any | None = None,
+) -> str | None:
+    """Return actual QSA KV layout (``'qsa_sym_int8'``, ``'token_major'``, or ``'mixed'``), or None."""
+    cache_layout: str | None = None
+    if cache is not None:
+        qsa_layers = [
+            entry
+            for entry in cache
+            if entry is not None and hasattr(entry, "kv_i8") and hasattr(entry, "raw_keys")
+        ]
+        if qsa_layers:
+            packed = sum(
+                1 for entry in qsa_layers if getattr(entry, "kv_i8", None) is not None
+            )
+            if packed == len(qsa_layers):
+                cache_layout = "qsa_sym_int8"
+            elif packed == 0:
+                cache_layout = "token_major"
+            else:
+                return _MIXED_QSA_KV_LAYOUT
+    snap_layout: str | None = None
+    if cache_snapshot is not None:
+        states = getattr(cache_snapshot, "states", None) or ()
+        meta_states = getattr(cache_snapshot, "meta_states", None) or ()
+        qsa_i8_found = False
+        qsa_dense_found = False
+        for idx, st in enumerate(states):
+            meta = meta_states[idx] if idx < len(meta_states) else None
+            if (
+                isinstance(meta, (tuple, list))
+                and len(meta) >= 2
+                and str(meta[0]) == "qsa_sym_int8_v1"
+            ):
+                qsa_i8_found = True
+            elif isinstance(st, (tuple, list)) and len(st) == 6:
+                first = st[0]
+                if hasattr(first, "dtype") and first.dtype == mx.int8:
+                    qsa_i8_found = True
+                elif getattr(st[4], "ndim", 0) == 3:
+                    qsa_dense_found = True
+            elif isinstance(st, (tuple, list)) and len(st) == 4:
+                k_leaf, v_leaf, raw_leaf = st[0], st[1], st[2]
+                if (
+                    getattr(k_leaf, "ndim", 0) == 4
+                    and getattr(v_leaf, "ndim", 0) == 4
+                    and getattr(raw_leaf, "ndim", 0) == 3
+                ):
+                    qsa_dense_found = True
+        if qsa_i8_found and qsa_dense_found:
+            return _MIXED_QSA_KV_LAYOUT
+        if qsa_i8_found:
+            snap_layout = "qsa_sym_int8"
+        elif qsa_dense_found:
+            snap_layout = "token_major"
+    if cache_layout is not None and snap_layout is not None and cache_layout != snap_layout:
+        return _MIXED_QSA_KV_LAYOUT
+    return cache_layout or snap_layout
+
+
 def build_bank_policy_fingerprint(
     base_fingerprint: str | None = None,
     *,
@@ -1135,10 +1200,14 @@ def _live_cache_nbytes(cache: list[Any] | None) -> int:
             "cache",
             "raw_keys",
             "pooled",
+            "kv_i8",
         ):
             val = getattr(item, attr, None)
             if val is not None:
-                item_nbytes += _tree_nbytes(val)
+                if attr == "kv_i8":
+                    item_nbytes += int(getattr(val, "nbytes", 0) or 0)
+                else:
+                    item_nbytes += _tree_nbytes(val)
         if item_nbytes == 0:
             kv = getattr(item, "kv", None)
             if kv is not None and kv is not item:
@@ -1806,7 +1875,9 @@ def _lazy_rewind_trimmable_layer(layer: Any, target_offset: int) -> tuple[bool, 
     elif isinstance(raw_meta, dict) and set(raw_meta.keys()) == {"offset"}:
         rewound_meta = {"offset": target_offset}
     elif isinstance(raw_meta, tuple) and len(raw_meta) == 3:
-        if hasattr(layer, "group_size") and hasattr(layer, "bits"):
+        if raw_meta[0] == "qsa_sym_int8_v1":
+            rewound_meta = _clone_tree(raw_meta)
+        elif hasattr(layer, "group_size") and hasattr(layer, "bits"):
             rewound_meta = (str(target_offset), str(raw_meta[1]), str(raw_meta[2]))
         elif hasattr(layer, "step") and hasattr(layer, "mode"):
             rewound_meta = (str(raw_meta[0]), str(target_offset), str(raw_meta[2]))
@@ -1867,6 +1938,36 @@ def _lazy_rewind_trimmable_layer(layer: Any, target_offset: int) -> tuple[bool, 
             keep_nb = min(int(pooled.shape[1]), target_nb)
             new_pooled = None if keep_nb <= 0 else pooled[:, :keep_nb, :]
         return True, (new_k, new_v, new_raw, new_pooled), rewound_meta
+
+    if (
+        isinstance(raw_state, tuple)
+        and len(raw_state) == 6
+        and hasattr(layer, "ratio")
+        and hasattr(layer, "raw_keys")
+    ):
+        k_i8, k_sc, v_i8, v_sc, raw_k, pooled = raw_state
+        ok_ki, new_ki = _slice_kv_leaf_lazy(k_i8, 1, target_offset)
+        ok_ks, new_ks = _slice_kv_leaf_lazy(k_sc, 1, target_offset)
+        ok_vi, new_vi = _slice_kv_leaf_lazy(v_i8, 1, target_offset)
+        ok_vs, new_vs = _slice_kv_leaf_lazy(v_sc, 1, target_offset)
+        if not (ok_ki and ok_ks and ok_vi and ok_vs):
+            return False, None, None
+        if raw_k is None:
+            new_raw = None
+        else:
+            ok_raw, new_raw = _slice_kv_leaf_lazy(raw_k, 1, target_offset)
+            if not ok_raw:
+                return False, None, None
+        ratio = max(1, int(getattr(layer, "ratio", 4) or 4))
+        target_nb = target_offset // ratio
+        if pooled is None or target_nb <= 0:
+            new_pooled = None
+        else:
+            if not isinstance(pooled, mx.array) or pooled.ndim < 2:
+                return False, None, None
+            keep_nb = min(int(pooled.shape[1]), target_nb)
+            new_pooled = None if keep_nb <= 0 else pooled[:, :keep_nb, :]
+        return True, (new_ki, new_ks, new_vi, new_vs, new_raw, new_pooled), rewound_meta
 
     return False, None, None
 
@@ -2072,6 +2173,14 @@ def _restored_cache_reaches_prefix(
                     k = k[0]
                 shape = getattr(k, "shape", None)
                 if shape is not None and len(shape) == 4 and int(shape[2]) < target:
+                    return False
+                if (
+                    len(layer_state) == 6
+                    and shape is not None
+                    and len(shape) == 3
+                    and getattr(k, "dtype", None) == mx.int8
+                    and int(shape[1]) < target
+                ):
                     return False
     return True
 
@@ -3597,6 +3706,39 @@ class SessionBank:
             flush=True,
         )
 
+    def _effective_write_kv_layout(
+        self,
+        *,
+        requested_kv_layout: str | None,
+        bank_schema_version: int | None,
+        execution_profile_digest: str | None,
+        compute_mode: str | None,
+        cache: Sequence[Any] | None = None,
+        cache_snapshot: Any | None = None,
+    ) -> str | None:
+        """Bind published ``kv_layout`` to the actual QSA payload representation."""
+        payload_layout = _infer_qsa_payload_kv_layout(
+            cache=cache,
+            cache_snapshot=cache_snapshot,
+        )
+        if payload_layout is None:
+            return requested_kv_layout
+        if payload_layout == _MIXED_QSA_KV_LAYOUT:
+            return _MIXED_QSA_KV_LAYOUT
+        has_v3_header = (
+            requested_kv_layout is not None
+            or self.kv_layout is not None
+            or self.execution_profile_digest is not None
+            or self.compute_mode is not None
+            or self.strict_schema_version
+            or bank_schema_version is not None
+            or execution_profile_digest is not None
+            or compute_mode is not None
+        )
+        if payload_layout == "qsa_sym_int8" or has_v3_header:
+            return payload_layout
+        return requested_kv_layout
+
     def put(
         self,
         *,
@@ -3636,6 +3778,24 @@ class SessionBank:
         boundary_logits: tuple[int, Any] | None = None,
     ) -> SessionBankEntry | None:
         raw_policy_fp = policy_fingerprint
+        resolved_write_layout = self._effective_write_kv_layout(
+            requested_kv_layout=kv_layout,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            compute_mode=compute_mode,
+            cache=cache,
+        )
+        if resolved_write_layout == _MIXED_QSA_KV_LAYOUT:
+            self.last_put_nbytes = 0
+            self.last_put_skipped_oversized_snapshot = False
+            self.eviction_log.append(
+                {
+                    "reason": "skipped_mixed_qsa_kv_layout",
+                    "session_id": session_id,
+                    "prefix_len": len(token_ids),
+                }
+            )
+            return None
         (
             eff_schema_ver,
             eff_profile_digest,
@@ -3647,7 +3807,7 @@ class SessionBank:
             policy_fingerprint=policy_fingerprint,
             bank_schema_version=bank_schema_version,
             execution_profile_digest=execution_profile_digest,
-            kv_layout=kv_layout,
+            kv_layout=resolved_write_layout,
             compute_mode=compute_mode,
             for_write=True,
         )
@@ -4492,6 +4652,25 @@ class SessionBank:
         boundary_aux_state: dict[int, dict[str, Any]] | None = None,
     ) -> SessionBankEntry | None:
         raw_policy_fp = policy_fingerprint
+        resolved_write_layout = self._effective_write_kv_layout(
+            requested_kv_layout=kv_layout,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            compute_mode=compute_mode,
+            cache=cache_ref,
+            cache_snapshot=cache_snapshot,
+        )
+        if resolved_write_layout == _MIXED_QSA_KV_LAYOUT:
+            self.last_put_nbytes = 0
+            self.last_put_skipped_oversized_snapshot = False
+            self.eviction_log.append(
+                {
+                    "reason": "skipped_mixed_qsa_kv_layout",
+                    "session_id": session_id,
+                    "prefix_len": len(token_ids),
+                }
+            )
+            return None
         (
             eff_schema_ver,
             eff_profile_digest,
@@ -4503,7 +4682,7 @@ class SessionBank:
             policy_fingerprint=policy_fingerprint,
             bank_schema_version=bank_schema_version,
             execution_profile_digest=execution_profile_digest,
-            kv_layout=kv_layout,
+            kv_layout=resolved_write_layout,
             compute_mode=compute_mode,
             for_write=True,
         )
@@ -7994,6 +8173,23 @@ class SessionBank:
                 )
                 return False
             snapshot, mtp_snapshot = rewound
+            snapshot_layout = _infer_qsa_payload_kv_layout(cache_snapshot=snapshot)
+            if snapshot_layout == _MIXED_QSA_KV_LAYOUT or (
+                snapshot_layout is not None
+                and entry.kv_layout is not None
+                and snapshot_layout != str(entry.kv_layout).strip().lower()
+            ):
+                self.eviction_log.append(
+                    {
+                        "reason": "ssd_spill_layout_mismatch",
+                        "session_id": entry.session_id,
+                        "prefix_len": entry.prefix_len,
+                        "token_hash": entry.token_hash,
+                        "entry_kv_layout": entry.kv_layout,
+                        "snapshot_kv_layout": snapshot_layout,
+                    }
+                )
+                return False
             if not self._persistence_generation_current(key, generation):
                 return False
             view = replace(

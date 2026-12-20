@@ -50,6 +50,7 @@ enum class KvLayout : uint8_t {
   kTieredRot8 = 2,
   kTieredRotK5V4 = 3,
   kTieredRotK4V4 = 4,
+  kQsaSymInt8 = 5,
 };
 
 enum class WeightCodec : uint8_t {

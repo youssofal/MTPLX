@@ -141,6 +141,7 @@ class KvLayout(IntEnum):
     TIERED_ROT8 = 2
     TIERED_ROT_K5V4 = 3
     TIERED_ROT_K4V4 = 4
+    QSA_SYM_INT8 = 5
 
     @property
     def wire_name(self) -> str:
@@ -150,6 +151,7 @@ class KvLayout(IntEnum):
             KvLayout.TIERED_ROT8: "tiered_rot8",
             KvLayout.TIERED_ROT_K5V4: "tiered_rot_k5v4",
             KvLayout.TIERED_ROT_K4V4: "tiered_rot_k4v4",
+            KvLayout.QSA_SYM_INT8: "qsa_sym_int8",
         }[self]
 
 

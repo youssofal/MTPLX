@@ -280,6 +280,8 @@ KV_MODE_BYTE_FACTOR: dict[str, float] = {
     "lossless": 1.0,
     "rot_int8": COMPUTE_MODE_KV_FACTOR["smode_std"],
     "rot_k5v4": COMPUTE_MODE_KV_FACTOR["smode_extreme"],
+    # Symmetric INT8 QSA KV (D=256: 256 int8 + 4B fp32 scale vs 512B BF16 = 260/512).
+    "qsa_sym_int8": 260.0 / 512.0,
 }
 
 # Safe OS/driver headroom floors for physical admission:
@@ -476,7 +478,11 @@ def normalize_kv_mode(kv_mode: Any) -> str | None:
         "rot8": "rot_int8",
         "rot_k5v4": "rot_k5v4",
         "tiered_rot_k5v4": "rot_k5v4",
+        "tiered_rot_k4v4": "rot_k5v4",
         "k5v4": "rot_k5v4",
+        "qsa_sym_int8": "qsa_sym_int8",
+        "qsa_int8": "qsa_sym_int8",
+        "sym_int8": "qsa_sym_int8",
     }
     return aliases.get(raw)
 
@@ -506,6 +512,12 @@ def _runtime_kv_quant_disabled(obj: Any) -> bool:
     )
 
 
+def _env_smode_kv_quant_disabled() -> bool:
+    """True when MTPLX_SMODE_KV_QUANT explicitly disables S-Mode KV quantization."""
+    raw = str(os.environ.get("MTPLX_SMODE_KV_QUANT") or "").strip().lower()
+    return raw in {"0", "false", "no", "off", "disabled", "none"}
+
+
 def _resolve_effective_kv_mode(compute_mode: Any, kv_mode: Any = None) -> str:
     """Resolve the effective KV storage mode from ``compute_mode`` and optional ``kv_mode``."""
     if kv_mode is not None:
@@ -524,6 +536,8 @@ def _resolve_effective_kv_mode(compute_mode: Any, kv_mode: Any = None) -> str:
         explicit_kv = normalize_kv_mode(getattr(compute_mode, "kv_mode", None))
         if explicit_kv is not None:
             return explicit_kv
+    elif _env_smode_kv_quant_disabled():
+        return "lossless"
     mode = normalize_compute_mode(compute_mode)
     if mode == "smode_std":
         return "rot_int8"
@@ -552,6 +566,8 @@ def kv_byte_factor_for_mode(
         explicit_kv = normalize_kv_mode(compute_mode.get("kv_mode"))
     elif hasattr(compute_mode, "kv_mode"):
         explicit_kv = normalize_kv_mode(getattr(compute_mode, "kv_mode", None))
+    elif _env_smode_kv_quant_disabled():
+        explicit_kv = "lossless"
     else:
         explicit_kv = None
     mode = normalize_compute_mode(compute_mode)
@@ -729,6 +745,144 @@ def _qsa_mtp_head_layers(config: dict, *, has_mtp: bool | None = None) -> int:
     return 1
 
 
+def qsa_sym_int8_kv_bytes_per_token_from_config(config: dict | None) -> int:
+    """Exact per-token sym-INT8 QSA trunk KV bytes (``2 * n_qsa * Hkv * (D + 4)``).
+
+    On Flash-Next (12 QSA layers, ``Hkv=2``, ``D=256``):
+    ``12 * 2 * 2 * (256 + 4) = 12,480 B/tok`` (vs ``24,576 B/tok`` BF16/FP16).
+    Returns 0 for non-QSA configs.
+    """
+    geo = _qsa_geometry(config)
+    if geo is None:
+        return 0
+    n_qsa, _idx_dim, _ratio, kv_heads, head_dim = geo
+    return int(n_qsa * 2 * kv_heads * (head_dim + 4))
+
+
+@dataclass(frozen=True)
+class QsaKvPhasePeaks:
+    """Phase-specific QSA KV byte peaks (never credit packed INT8 during dense phases).
+
+    Flash-Next S-Mode sym-INT8 @ 262,144 tokens (12 QSA layers, 1 BF16 MTP head):
+    - ``steady_decode_bytes`` / ``warm_restore_bytes`` / ``handback_bytes``:
+      ``(12,480 + 7,872) * 262,144 = 5,335,154,688 B = 4.969 GiB``
+    - ``cold_prefill_bytes``:
+      ``(24,576 + 7,872) * 262,144 = 8,506,048,512 B = 7.922 GiB``
+    - ``cold_prefill_conversion_peak_bytes`` (1-layer INT8 conversion overlap):
+      ``8,506,048,512 + 1,040 * 262,144 = 8,778,678,272 B = 8.176 GiB``
+    - ``dense_batch_bytes`` (concurrent ``lanes > 1``): ``lanes * 7.922 GiB``
+    - ``savings_vs_bf16_bytes``: ``3,170,893,824 B = 2.953 GiB``
+    """
+
+    context_tokens: int
+    lanes: int
+    sym_int8_active: bool
+    trunk_bf16_bytes_per_token: int
+    trunk_int8_bytes_per_token: int
+    aux_and_draft_bytes_per_token: int
+    steady_decode_bytes_per_token: int
+    cold_prefill_bytes_per_token: int
+    layer_conversion_overlap_bytes_per_token: int
+    steady_decode_bytes: int
+    warm_restore_bytes: int
+    handback_bytes: int
+    cold_prefill_bytes: int
+    cold_prefill_conversion_peak_bytes: int
+    dense_batch_bytes: int
+    savings_vs_bf16_bytes: int
+
+    def bytes_for_phase(self, phase: str) -> int:
+        key = str(phase or "steady_decode").strip().lower().replace("-", "_")
+        if key in {"steady_decode", "decode"}:
+            return self.steady_decode_bytes
+        if key == "warm_restore":
+            return self.warm_restore_bytes
+        if key == "handback":
+            return self.handback_bytes
+        if key == "cold_prefill":
+            return self.cold_prefill_bytes
+        if key in {"conversion", "cold_prefill_conversion"}:
+            return self.cold_prefill_conversion_peak_bytes
+        if key in {"dense_batch", "concurrent", "batched"}:
+            return self.dense_batch_bytes
+        raise ValueError(f"unknown QSA KV memory phase: {phase!r}")
+
+    def phase_admitted(self, phase: str, *, available_kv_bytes: int) -> bool:
+        return self.bytes_for_phase(phase) <= max(0, int(available_kv_bytes))
+
+
+def plan_qsa_kv_phase_peaks(
+    config: dict | None,
+    *,
+    context_tokens: int,
+    lanes: int = 1,
+    compute_mode: Any = "smode_std",
+    kv_mode: Any = "qsa_sym_int8",
+    has_mtp: bool | None = None,
+) -> QsaKvPhasePeaks:
+    """Compute honest phase-specific QSA KV byte peaks for ``config``."""
+    ctx = max(0, int(context_tokens))
+    n_lanes = max(1, int(lanes))
+    geo = _qsa_geometry(config)
+    if geo is None or not isinstance(config, dict):
+        return QsaKvPhasePeaks(
+            context_tokens=ctx,
+            lanes=n_lanes,
+            sym_int8_active=False,
+            trunk_bf16_bytes_per_token=0,
+            trunk_int8_bytes_per_token=0,
+            aux_and_draft_bytes_per_token=0,
+            steady_decode_bytes_per_token=0,
+            cold_prefill_bytes_per_token=0,
+            layer_conversion_overlap_bytes_per_token=0,
+            steady_decode_bytes=0,
+            warm_restore_bytes=0,
+            handback_bytes=0,
+            cold_prefill_bytes=0,
+            cold_prefill_conversion_peak_bytes=0,
+            dense_batch_bytes=0,
+            savings_vs_bf16_bytes=0,
+        )
+    n_qsa, _idx_dim, _ratio, kv_heads, head_dim = geo
+    mode = normalize_compute_mode(compute_mode)
+    resolved_kv = normalize_kv_mode(kv_mode) or "lossless"
+    sym_active = mode != "lossless" and resolved_kv == "qsa_sym_int8" and n_lanes == 1
+    trunk_bf16_pt = int(n_qsa * 2 * kv_heads * head_dim * 2)
+    trunk_int8_pt = int(n_qsa * 2 * kv_heads * (head_dim + 4))
+    aux_pt = qsa_aux_bytes_per_token_from_config(
+        config,
+        has_mtp=has_mtp,
+        compute_mode="lossless",
+        kv_mode="lossless",
+    )
+    steady_pt = (trunk_int8_pt if sym_active else trunk_bf16_pt) + aux_pt
+    cold_pt = trunk_bf16_pt + aux_pt
+    layer_conv_pt = int(2 * kv_heads * (head_dim + 4)) if sym_active else 0
+    steady_total = n_lanes * steady_pt * ctx
+    cold_total = n_lanes * cold_pt * ctx
+    conv_peak = cold_total + layer_conv_pt * ctx
+    dense_batch_total = n_lanes * cold_pt * ctx
+    savings = max(0, cold_total - steady_total)
+    return QsaKvPhasePeaks(
+        context_tokens=ctx,
+        lanes=n_lanes,
+        sym_int8_active=sym_active,
+        trunk_bf16_bytes_per_token=trunk_bf16_pt,
+        trunk_int8_bytes_per_token=trunk_int8_pt,
+        aux_and_draft_bytes_per_token=aux_pt,
+        steady_decode_bytes_per_token=steady_pt,
+        cold_prefill_bytes_per_token=cold_pt,
+        layer_conversion_overlap_bytes_per_token=layer_conv_pt,
+        steady_decode_bytes=steady_total,
+        warm_restore_bytes=steady_total,
+        handback_bytes=steady_total,
+        cold_prefill_bytes=cold_total,
+        cold_prefill_conversion_peak_bytes=conv_peak,
+        dense_batch_bytes=dense_batch_total,
+        savings_vs_bf16_bytes=savings,
+    )
+
+
 def qsa_aux_bytes_per_token_from_config(
     config: dict | None,
     *,
@@ -738,13 +892,13 @@ def qsa_aux_bytes_per_token_from_config(
 ) -> int:
     """Per-token QSA bookkeeping the KV term does not cover (issue #393).
 
-    Per QSA layer in Lossless: raw indexer keys (idx_dim x bf16) + pooled block
-    keys (idx_dim x bf16 / ratio) + the fp32-transposed pooled mirror
-    (idx_dim x fp32 / ratio). In S-Mode (``smode_std`` / ``smode_extreme``),
-    the pooled-key mirror compresses to rotated INT8 + per-32 FP16 scale and
-    MTP-head KV scales with the S-Mode KV mode (``rot_int8`` / ``rot_k5v4``).
-    Charges MTP-head QSA/KV ONLY when an MTP head is active.
-    Zero for non-QSA families.
+    Per QSA layer in Lossless and sym-INT8 QSA S-Mode (``qsa_sym_int8``):
+    raw indexer keys (idx_dim x bf16) + pooled block keys (idx_dim x bf16 / ratio)
+    + fp32-transposed pooled mirror (idx_dim x fp32 / ratio), plus full-width
+    BF16 MTP draft-head KV (``draft_head_quant="bf16"``). On Flash-Next
+    (12 QSA + 1 MTP, ``idx_dim=128``, ``ratio=4``, ``Hkv=2``, ``D=256``):
+    ``13 * 448 + 2,048 = 7,872 B/tok``.
+    Charges MTP-head QSA/KV ONLY when an MTP head is active. Zero for non-QSA.
     """
     geo = _qsa_geometry(config)
     if geo is None or not isinstance(config, dict):
@@ -752,7 +906,7 @@ def qsa_aux_bytes_per_token_from_config(
     n_qsa, idx_dim, ratio, kv_heads, head_dim = geo
     mode = normalize_compute_mode(compute_mode)
     resolved_kv = _resolve_effective_kv_mode(compute_mode, kv_mode=kv_mode)
-    if mode == "lossless" and resolved_kv == "lossless":
+    if resolved_kv in ("lossless", "qsa_sym_int8"):
         per_layer = idx_dim * 2 + (idx_dim * 2) // ratio + (idx_dim * 4) // ratio
         kv_factor = 1.0
     else:
@@ -1908,9 +2062,16 @@ def plan_memory(
     quant = str(kv_quantization or "off").strip().lower() or "off"
     mode = normalize_compute_mode(compute_mode)
     resolved_kv_mode = _resolve_effective_kv_mode(compute_mode, kv_mode=kv_mode)
-    factor = kv_byte_factor_for_mode(compute_mode, kv_quantization=quant, kv_mode=kv_mode)
-    kv_effective = max(1, int(kv_per_token * factor))
     n_lanes = max(1, int(lanes))
+    if resolved_kv_mode == "qsa_sym_int8" and (mode == "lossless" or n_lanes > 1):
+        # Lossless and concurrent dense QSA batching never credit packed INT8 KV.
+        resolved_kv_mode = "lossless"
+        kv_effective = kv_per_token
+    else:
+        factor = kv_byte_factor_for_mode(
+            compute_mode, kv_quantization=quant, kv_mode=resolved_kv_mode if kv_mode is not None else None
+        )
+        kv_effective = max(1, int(kv_per_token * factor))
     coarse_vocab = max(0, int(coarse_draft_vocab_bytes))
     block_drafter = max(0, int(block_drafter_bytes))
     ple_pinned_meta = max(0, int(ple_pinned_metadata_bytes))
@@ -2449,6 +2610,8 @@ def _profile_to_config_and_meta(
         raw_mode = model_profile.compute_mode if compute_mode is None else compute_mode
         mode = normalize_compute_mode(raw_mode)
         raw_kv = model_profile.kv_mode if kv_mode is None else kv_mode
+        if raw_kv is None and mode != "lossless" and normalize_kv_mode(model_profile.kv_layout) == "qsa_sym_int8":
+            raw_kv = "qsa_sym_int8"
         kv_runtime_flag = _extract_kv_quant_runtime_enabled(raw_mode)
         kv_mode_explicit = raw_kv is not None and not _runtime_kv_quant_disabled(raw_kv)
         resolved_kv = _resolve_effective_kv_mode(
@@ -2515,6 +2678,8 @@ def _profile_to_config_and_meta(
                 if _runtime_kv_quant_disabled(profile_dict)
                 else profile_dict.get("kv_mode")
             )
+            if raw_kv is None and mode != "lossless" and normalize_kv_mode(profile_dict.get("kv_layout")) == "qsa_sym_int8":
+                raw_kv = "qsa_sym_int8"
         else:
             raw_kv = kv_mode
         kv_mode_explicit = raw_kv is not None and not _runtime_kv_quant_disabled(raw_kv)
@@ -2605,6 +2770,8 @@ def _profile_to_config_and_meta(
             else str(kv_layout_attr)
         )
         raw_kv = getattr(model_profile, "kv_mode", None) if kv_mode is None else kv_mode
+        if raw_kv is None and mode != "lossless" and normalize_kv_mode(kv_layout_str) == "qsa_sym_int8":
+            raw_kv = "qsa_sym_int8"
         kv_runtime_flag = _extract_kv_quant_runtime_enabled(raw_mode)
         kv_mode_explicit = raw_kv is not None and not _runtime_kv_quant_disabled(raw_kv)
         resolved_kv = _resolve_effective_kv_mode(
@@ -2826,6 +2993,7 @@ def plan_unified_admission(
     sparse_crossover_tokens: int | None = None,
     block_drafter_bytes: int | None = None,
     ple_pinned_metadata_bytes: int | None = None,
+    phase: str = "steady_decode",
 ) -> UnifiedAdmissionBudget:
     """Compute one unified physical byte budget for startup, admission, and lanes."""
     config, weights, meta = _profile_to_config_and_meta(
@@ -2862,20 +3030,35 @@ def plan_unified_admission(
         else (dense_kv_bytes_per_token_from_config(config) or DEFAULT_DENSE_KV_BYTES_PER_TOKEN)
     )
     is_qsa = _qsa_geometry(config) is not None
-    # QSA models disable runtime KV quantization (runtime allocates full
-    # BF16/FP16 KV rather than TieredRotKVCache). Charge honest full-width KV
-    # unless a caller explicitly overrides kv_mode or runtime KV quant is ON.
+    phase_norm = str(phase or "steady_decode").strip().lower().replace("-", "_")
+    # QSA models disable runtime tiered rot8 KV quantization unless the
+    # caller explicitly activates sym-INT8 QSA KV in S-Mode solo lanes.
+    # Never credit packed INT8 bytes during Lossless, cold dense prefill,
+    # layer-wise conversion overlap, or dense concurrent batching (lanes > 1).
     effective_kv_mode = resolved_kv_mode
-    if (
+    qsa_conversion_overlap_bytes = 0
+    if is_qsa and effective_kv_mode == "qsa_sym_int8":
+        if mode == "lossless" or n_lanes > 1 or phase_norm in {"cold_prefill", "dense_batch", "concurrent", "batched"}:
+            effective_kv_mode = "lossless"
+        elif phase_norm in {"conversion", "cold_prefill_conversion"}:
+            geo = _qsa_geometry(config)
+            if geo is not None:
+                _n_qsa, _idx_d, _rat, _kv_h, _hd = geo
+                qsa_conversion_overlap_bytes = int(2 * _kv_h * (_hd + 4) * ctx)
+            effective_kv_mode = "lossless"
+    elif (
         (is_qsa or meta.get("kv_quant_runtime_enabled") is False)
         and not meta.get("kv_mode_explicit", False)
         and meta.get("kv_quant_runtime_enabled") is not True
     ):
         effective_kv_mode = "lossless"
-    kv_effective = max(
-        1,
-        int(kv_raw * kv_byte_factor_for_mode(mode, kv_mode=effective_kv_mode)),
-    )
+    if is_qsa and effective_kv_mode == "qsa_sym_int8":
+        kv_effective = max(1, qsa_sym_int8_kv_bytes_per_token_from_config(config))
+    else:
+        kv_effective = max(
+            1,
+            int(kv_raw * kv_byte_factor_for_mode(mode, kv_mode=effective_kv_mode)),
+        )
     qsa_aux_pt = qsa_aux_bytes_per_token_from_config(
         config,
         has_mtp=meta["has_mtp"],
@@ -2949,14 +3132,17 @@ def plan_unified_admission(
         if sparse_crossover_tokens is None
         else sparse_crossover_tokens
     )
-    transient_peak = family_transient_peak_bytes(
-        config,
-        model_weights_bytes=weights,
-        context_tokens=ctx,
-        chunk_size=chunk_size,
-        lanes=n_lanes,
-        fused_qsa_sparse_flash=use_fused_qsa,
-        sparse_crossover_tokens=resolved_sparse_crossover,
+    transient_peak = (
+        family_transient_peak_bytes(
+            config,
+            model_weights_bytes=weights,
+            context_tokens=ctx,
+            chunk_size=chunk_size,
+            lanes=n_lanes,
+            fused_qsa_sparse_flash=use_fused_qsa,
+            sparse_crossover_tokens=resolved_sparse_crossover,
+        )
+        + qsa_conversion_overlap_bytes
     )
 
     total_kv = n_lanes * per_slot_kv
