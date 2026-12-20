@@ -1699,6 +1699,13 @@ def test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar() ->
     )
     # Explicitly verify 48 padded lanes are charged (strictly > 35 real lanes).
     assert res_35 == (2 * 2176 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
+    # Production O(1) drop retains p35._pool_cap == 2240; scheduler retained-pool pricing
+    # carries the physical pool capacity into peak and transition pricing.
+    adapter.scheduler.qwen4_capacity = cap
+    adapter.scheduler.hooks = SimpleNamespace(active_paged_pool_cap=lambda: p35.pool_cap)
+    retained_res_35 = adapter.scheduler._qwen4_peak_locked(slots_35)
+    assert retained_res_35 == (2240 + 2176 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
+    assert retained_res_35 >= (2240 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
 
     # Contiguous Qwen4BatchCapacity also prices 48 padded AR lanes for 35 AR slots!
     rect_cap = Qwen4BatchCapacity(cap.bytes_per_row, cap.fixed_bytes, cap.budget_bytes, cap.context_rows, lambda _p, _s: True)

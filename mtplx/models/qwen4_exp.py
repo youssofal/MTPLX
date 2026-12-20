@@ -8866,6 +8866,39 @@ class PagedBatchedQSACache(BatchedQSACache):
                 total += buf.nbytes
         return total
 
+    @property
+    def live_nbytes(self) -> int:
+        """Resident byte share backing live + scratch pages (excluding retained free-list slack)."""
+        cap = int(self._pool_cap)
+        if cap <= 0:
+            return 0
+        live = min(cap, int(self.total_live_pages) + len(self._scratch_pids))
+        return int(self.nbytes) * live // cap
+
+    @property
+    def compacted_pool_cap(self) -> int:
+        """Pool page capacity after ``compact()``."""
+        live = int(self.total_live_pages)
+        if live <= 0:
+            return 0
+        if self._native_bucketed:
+            return _bucket_pool_cap(live)
+        return live
+
+    @property
+    def reclaimable_free_pages(self) -> int:
+        """Number of backing pages that ``compact()`` can reclaim right now."""
+        return max(0, int(self._pool_cap) - int(self.compacted_pool_cap))
+
+    @property
+    def reclaimable_compact_nbytes(self) -> int:
+        """Byte savings recoverable by calling ``compact()``."""
+        cap = int(self._pool_cap)
+        reclaim = int(self.reclaimable_free_pages)
+        if cap <= 0 or reclaim <= 0:
+            return 0
+        return int(self.nbytes) * reclaim // cap
+
 
 def _merge_arrays_caches(caches: Sequence[ArraysCache]) -> ArraysCache:
     size = len(caches[0].state)
@@ -11972,6 +12005,8 @@ class Attention(nn.Module):
         x: mx.array,
         spans: Sequence[tuple[int, int]],
         caches: Sequence[QSACache],
+        *,
+        rows_targets: Optional[Sequence[int]] = None,
     ) -> mx.array:
         """Packed multi-request QSA: 1x shared QKV/indexer/O GEMMs, per-span attention & cache."""
         B, T_total, _ = x.shape
@@ -11994,18 +12029,24 @@ class Attention(nn.Module):
             idx_rows_all = self.indexer.index_qk_proj(x)
 
         pre_parts: list[mx.array] = []
-        for (s_r, e_r), c_r in zip(spans, caches):
-            idx_r = None if idx_rows_all is None else idx_rows_all[:, s_r:e_r, :]
-            pre_r = self._call_single_pre_o_proj(
-                x[:, s_r:e_r, :],
-                c_r,
-                pre_qkv=(
-                    q_all[:, s_r:e_r, :],
-                    k_all[:, s_r:e_r, :],
-                    v_all[:, s_r:e_r, :],
-                    idx_r,
-                ),
-            )
+        for idx_r, ((s_r, e_r), c_r) in enumerate(zip(spans, caches)):
+            idx_r_arr = None if idx_rows_all is None else idx_rows_all[:, s_r:e_r, :]
+            if rows_targets is not None:
+                row_tgt = max(0, int(rows_targets[idx_r]))
+                row_scope = qsa_rows_target(row_tgt)
+            else:
+                row_scope = contextlib.nullcontext()
+            with row_scope:
+                pre_r = self._call_single_pre_o_proj(
+                    x[:, s_r:e_r, :],
+                    c_r,
+                    pre_qkv=(
+                        q_all[:, s_r:e_r, :],
+                        k_all[:, s_r:e_r, :],
+                        v_all[:, s_r:e_r, :],
+                        idx_r_arr,
+                    ),
+                )
             pre_parts.append(pre_r)
         pre_all = pre_parts[0] if len(pre_parts) == 1 else mx.concatenate(pre_parts, axis=1)
         return _linear(self.o_proj, pre_all)
@@ -16015,6 +16056,7 @@ class PackedPrefillSpan:
     start: int
     end: int
     is_final_chunk: bool = True
+    rows_target: int = 0
 
 
 _DEFERRED_COMBINE_CLS_CACHE: "weakref.WeakKeyDictionary[type, bool]" = (
@@ -16158,6 +16200,7 @@ class DecoderLayer(nn.Module):
         input_ids: mx.array,
         spans: Sequence[tuple[int, int]],
         caches: Sequence[Any],
+        rows_targets: Optional[Sequence[int]] = None,
         pending=None,
         defer_combine: bool = False,
     ):
@@ -16183,7 +16226,9 @@ class DecoderLayer(nn.Module):
         if self.is_linear:
             block_out = self.linear_attn.forward_packed(mixed, spans, caches)
         else:
-            block_out = self.self_attn.forward_packed(mixed, spans, caches)
+            block_out = self.self_attn.forward_packed(
+                mixed, spans, caches, rows_targets=rows_targets
+            )
         mixed, hyper, inject = self.mlp_hyper_connection(
             hyper, pending=(block_out, inject)
         )
@@ -16721,15 +16766,22 @@ class Qwen4ExpTextModel(nn.Module):
         inputs = token_ids_1d.reshape(1, -1)
         t_total = int(inputs.shape[1])
         span_pairs: list[tuple[int, int]] = []
+        rows_targets_list: list[int] = []
         cursor = 0
         for sp in spans:
-            s_r, e_r = (int(sp.start), int(sp.end)) if isinstance(sp, PackedPrefillSpan) else (int(sp[0]), int(sp[1]))
+            if isinstance(sp, PackedPrefillSpan):
+                s_r, e_r = int(sp.start), int(sp.end)
+                rows_targets_list.append(max(0, int(sp.rows_target)))
+            else:
+                s_r, e_r = int(sp[0]), int(sp[1])
+                rows_targets_list.append(0)
             if s_r != cursor or e_r <= s_r or e_r > t_total:
                 raise ValueError(
                     f"Packed prefill spans must be contiguous non-empty covering [0, {t_total}), got {(s_r, e_r)} at cursor {cursor}"
                 )
             span_pairs.append((s_r, e_r))
             cursor = e_r
+        rows_targets = rows_targets_list if any(t > 0 for t in rows_targets_list) else None
         if cursor != t_total or not span_pairs:
             raise ValueError(f"Packed prefill spans cover {cursor} tokens, expected {t_total}")
         if len(caches) != len(span_pairs):
@@ -16781,6 +16833,7 @@ class Qwen4ExpTextModel(nn.Module):
                 input_ids=inputs,
                 spans=span_pairs,
                 caches=layer_caches,
+                rows_targets=rows_targets,
                 pending=pending,
                 defer_combine=can_defer,
             )
@@ -17679,7 +17732,7 @@ class TextModel(nn.Module):
         if is_final is not None and len(is_final) != len(span_pairs):
             raise ValueError(f"is_final length {len(is_final)} != spans length {len(span_pairs)}")
 
-        widened = self.model.forward_packed_prefill(token_ids_1d, span_pairs, caches)
+        widened = self.model.forward_packed_prefill(token_ids_1d, spans, caches)
         final_slots = [idx for idx, fin in enumerate(final_flags) if fin]
         logits_by_span: list[Optional[mx.array]] = [None] * len(span_pairs)
         if final_slots:

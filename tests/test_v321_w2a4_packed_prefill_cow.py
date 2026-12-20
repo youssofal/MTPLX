@@ -612,7 +612,10 @@ def test_scheduler_packs_text_prefills_and_isolates_multimodal_and_solo() -> Non
     assert len(hooks_cont.packed_calls) >= 1
     cont_batch = hooks_cont.packed_calls[0]
     assert cont_batch.has_live_decoders is True
-    assert 512 <= cont_batch.total_token_budget <= 2048
+    assert cont_batch.step_budget_s > 0.0
+    assert cont_batch.min_chunk_tokens <= cont_batch.total_token_budget <= 2048
+    assert callable(cont_batch.estimate_compute_s)
+    assert cont_batch.estimate_compute_s(cont_batch.total_token_budget, 0) <= cont_batch.step_budget_s + 1e-6
 
 
 def test_coordinator_routes_packed_prefill_and_preserves_contexts() -> None:
@@ -883,7 +886,12 @@ def test_ple_file_cache_headroom_caps_session_bank_under_low_available_ram(
 
     # Wire through _apply_ple_file_cache_headroom_to_bank onto a real SessionBank.
     bank = SessionBank(max_bytes=20 * GIB, max_entries=64)
-    state = types.SimpleNamespace()
+    active_slots: dict[str, object] = {}
+    state = types.SimpleNamespace(
+        v3_scheduler=types.SimpleNamespace(
+            scheduler=types.SimpleNamespace(_active=active_slots, hooks=None)
+        )
+    )
     fake_avail = {"bytes": 12 * GIB}
     monkeypatch.setattr(
         openai_mod,
@@ -902,13 +910,57 @@ def test_ple_file_cache_headroom_caps_session_bank_under_low_available_ram(
     assert bank.file_cache_headroom_bytes == applied
     assert bank.to_dict()["file_cache_headroom_bytes"] == applied
 
-    # Simulate bank currently holding 10 GiB -> effective_max_bytes trims to 6 GiB!
+    # Solo / low concurrency (< 8 active slots) preserves base ceiling with zero solo eviction.
     monkeypatch.setattr(SessionBank, "total_nbytes", property(lambda _self: 10 * GIB))
+    assert bank.effective_max_bytes() == 20 * GIB
+
+    # Under high concurrency (>= 8 active slots), bank holding 10 GiB trims ceiling to <= 6 GiB!
+    for idx in range(8):
+        active_slots[f"req-{idx}"] = object()
     assert bank.effective_max_bytes() <= 6 * GIB
 
     # When OS available RAM recovers to 45 GiB, effective_max_bytes restores cleanly.
     fake_avail["bytes"] = 45 * GIB
     assert bank.effective_max_bytes() == 20 * GIB
+
+    # Verify Flash-Next solo / 2-session workload (29.8 GiB streamed table) keeps base 9.9 GiB ceiling.
+    from tests.test_v32_n6_bank_leak_pins_ssd import _ToyRuntime, _make_hybrid_cache
+
+    monkeypatch.undo()
+    for avail_gib in (24, 32, 36, 48):
+        fn_bank = SessionBank(max_bytes=int(17.8 * GIB), per_session_max_bytes=int(8.9 * GIB))
+        fn_bank.dynamic_ceiling_fn = lambda: int(9.9 * GIB)
+        fn_rt = _ToyRuntime(mtp_enabled=False)
+        monkeypatch.setattr(
+            openai_mod,
+            "_read_system_memory",
+            lambda _a=avail_gib: types.SimpleNamespace(available_bytes=int(_a * GIB)),
+        )
+        openai_mod._apply_ple_file_cache_headroom_to_bank(
+            types.SimpleNamespace(),
+            fn_bank,
+            streamed_ple_bytes=int(29.8 * GIB),
+            total_ram_bytes=128 * GIB,
+            model_weights_bytes=int(69.2 * GIB),
+        )
+        for idx in (1, 2):
+            assert (
+                fn_bank.put(
+                    runtime=fn_rt,
+                    token_ids=[idx] * 512,
+                    cache=_make_hybrid_cache(512, rec_tag=1),
+                    logits=mx.ones((1, 12)),
+                    hidden=None,
+                    session_id=f"s{idx}",
+                    nbytes_override=2 * GIB,
+                )
+                is not None
+            )
+        hit = fn_bank.restore(
+            fn_rt, [1] * 513, mode="clone", session_id="s1", require_mtp_history=False
+        )
+        assert len(fn_bank._entries) == 2 and hit is not None
+        assert fn_bank.effective_max_bytes() == int(9.9 * GIB)
 
 
 def test_cow_materialization_guard_sheds_idle_and_skips_under_ple_pressure(
@@ -1415,3 +1467,969 @@ def test_driver_prefill_packed_fn_runs_1x_moe_and_exact_logits() -> None:
             ).item()
         )
         assert diff <= 1e-5, f"Slot {idx} driver packed logit diff {diff:.3e}"
+
+
+# ---------------------------------------------------------------------------
+# 5. R1 Regression Suite: P0 #1-#3 & P1 #4-#9
+# ---------------------------------------------------------------------------
+
+
+def _build_r1_cow_scheduler_fixture(*, packed: bool = True, max_lanes: int = 32):
+    """Build a reduced CPU Qwen4 BF16 Q8 Lossless scheduler + real driver + COW store."""
+    import inspect
+
+    from tests import test_v321_w2a3_native_ar_64lane as ar
+
+    fn = ar.test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge
+    src = (
+        inspect.getsource(fn).split("    # Turn 1:")[0]
+        + "    return sched, driver, bank, cow_store, shared_prefix, _spec\n"
+    )
+    src = (
+        src.replace(
+            "_MiniQwen4CowModel(_tiny_qsa_args(budget=256), dtype=mx.bfloat16)",
+            "_build_mini_qwen4_text_model(dtype=mx.bfloat16, quant_bits=8)",
+        )
+        .replace("% 300", "% 240")
+        .replace("max_lanes=16", f"max_lanes={max_lanes}")
+    )
+    ns = dict(vars(ar), _build_mini_qwen4_text_model=_build_mini_qwen4_text_model)
+    exec(src, ns)
+    sched, driver, bank, cow_store, shared_prefix, spec = ns[fn.__name__]()
+    if packed:
+        sched.hooks._prefill_packed_fn = driver.prefill_packed_fn
+    return sched, driver, bank, cow_store, shared_prefix, spec
+
+
+def test_r1_p0_1_restored_prefix_leader_publishes_and_wakes_followers_under_packed_prefill() -> None:
+    """P0 #1: A warm-restored prefix leader that yields stays on single-slot path through publication."""
+    from unittest.mock import patch
+
+    from tests.test_v32_n4_scheduler_stutter_and_recovery import _FakeClock
+
+    for packed in (False, True):
+        sched, drv, bank, _cow, shared, spec = _build_r1_cow_scheduler_fixture(packed=packed)
+        ids = shared + (14,) * 80
+        ca = drv.model.make_cache()
+        logits = drv.model(mx.array([ids]), cache=ca)
+        mx.eval(logits)
+        assert (
+            bank.put(
+                runtime=drv.state.runtime,
+                token_ids=ids,
+                cache=ca,
+                logits=logits[:, -1:, :],
+                hidden=None,
+                session_id="lead",
+                hidden_variant="post_norm",
+                mtp_history_policy="cycle",
+            )
+            is not None
+        )
+        clock = _FakeClock(start=sched.clock())
+        sched.clock = clock
+        orig_restore = drv._restore_v3_best_prefix
+
+        def _timed_restore(**kw: Any):
+            res = orig_restore(**kw)
+            if kw["slot"].request_id == "lead":
+                clock.advance(0.230)
+            return res
+
+        drv._restore_v3_best_prefix = _timed_restore
+        orig_dec = sched.hooks.decode_microbatch
+
+        def _timed_dec(*a: Any, **kw: Any):
+            res = orig_dec(*a, **kw)
+            clock.advance(0.040)
+            return res
+
+        sched.hooks.decode_microbatch = _timed_dec
+        with patch.object(
+            openai_mod,
+            "time",
+            types.SimpleNamespace(perf_counter=clock, monotonic=clock, time=time.time),
+        ):
+            active = sched.submit(
+                V3RequestSpec(request_id="active", prompt_ids=[91] * 10, max_tokens=12, verify_width=1)
+            )
+            sched.step()
+            lead = sched.submit(spec("lead", "lead", ids + (42,) * 32, out=3))
+            follower = sched.submit(spec("follower", "follow", shared + (98,) * 12, out=2))
+            for _ in range(8):
+                sched.step()
+                if lead.warm_restore_yielded:
+                    break
+            assert lead.warm_restore_yielded and lead.prompt_tokens_done == 600 and lead.is_prefix_leader
+            peer = sched.submit(
+                V3RequestSpec(request_id="peer", prompt_ids=[70] * 32, max_tokens=3, verify_width=1)
+            )
+            for _ in range(80):
+                if not sched.step():
+                    break
+            assert lead.prefix_published is True
+            assert not sched._prefix_waiting
+            assert not sched.has_pending_work()
+            for sl in (active, lead, follower, peer):
+                assert sl.phase.name == "FINISHED" and sl.error is None
+
+
+def test_r1_p0_2_ssd_supersession_late_worker_and_bounded_timeout(tmp_path: Any) -> None:
+    """P0 #2: Plan supersession retires stale ticket cleanly; late worker preserves new metadata; timeouts fall back."""
+    import inspect
+
+    from mtplx.cache_bank.cold_tier import SessionBankColdTier
+    from tests import test_v321_w2a3_native_ar_64lane as ar
+    from tests.test_v32_n6_bank_leak_pins_ssd import CacheSnapshot, _sql_total_hits
+
+    fn = ar.test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge
+    src = inspect.getsource(fn).split("    # Turn 2:")[0] + "    return sched, driver, bank, cow_store, t1_prompts, _spec\n"
+    setup_src = src.replace(
+        "bank = SessionBank(",
+        'bank = SessionBank(cold_tier=cold, execution_profile_digest="cpu", kv_layout="token_major", compute_mode="lossless", ',
+    )
+    cold = SessionBankColdTier(base_dir=tmp_path / "bank", mode="on", max_bytes=128 << 20, min_prefix_tokens=256)
+    drv = None
+    gate = threading.Event()
+    try:
+        ns = dict(vars(ar), cold=cold)
+        exec(setup_src, ns)
+        mx.random.seed(410)
+        sched, drv, bank, _cow, prompts, spec = ns[fn.__name__]()
+        assert cold.flush(timeout_s=5)
+        bank.clear()
+        owner_tid = threading.get_ident()
+        owner_calls: list[Any] = []
+        orig_lookup = cold.lookup
+
+        def _tracked_lookup(*a: Any, **kw: Any):
+            if threading.get_ident() == owner_tid:
+                owner_calls.append(len(a[0]))
+            else:
+                assert gate.wait(timeout=5)
+            return orig_lookup(*a, **kw)
+
+        cold.lookup = _tracked_lookup
+        gate.set()
+
+        sl = sched.submit(spec("sw0", "agent-0", prompts[0] + tuple(range(1, 169)) + (91,) * 200, out=8))
+        sl.slot_id = 30
+        st = Qwen4SlotExecutionState(slot_id=sl.slot_id, request_id=sl.request_id, prompt_len=sl.prompt_len)
+        ident = drv._session_bank_identity(sl)
+
+        # Prefetch completes a 600-token exact match first.
+        assert drv.maybe_prefetch_ssd(sl)
+        old_ticket = drv._ssd_prefetch_inflight[sl.slot_id]
+        assert old_ticket.done.wait(5) and old_ticket.result is not None
+        old_res_ref = weakref.ref(old_ticket.result)
+
+        # Flush a newer 768-token recurrent checkpoint so plan switches full -> partial.
+        c2 = drv.model.make_cache()
+        shared_768 = sl.prompt_ids[:768]
+        _ = drv.model(mx.array([shared_768]), cache=c2)
+        boundary = CacheSnapshot(states=(None, tuple(c2[1].state)), meta_states=(None, None))
+        new_ids = shared_768 + (42,) * 256
+        logits = drv.model(mx.array([new_ids[768:]]), cache=c2)
+        bank.checkpoint_budget_bytes = 16 << 20
+        entry = bank.put(
+            runtime=drv.state.runtime,
+            token_ids=new_ids,
+            cache=c2,
+            logits=logits[:, -1:, :],
+            hidden=None,
+            gdn_boundaries=[(768, boundary, None)],
+            **ident,
+        )
+        assert entry is not None and cold.flush(timeout_s=5)
+        bank.clear()
+
+        res1, n1 = drv._restore_v3_best_prefix(
+            slot=sl,
+            slot_state=st,
+            runtime=drv.state.runtime,
+            keys=sl.prompt_ids,
+            bank=bank,
+            slot_has_mtp=False,
+            identity=ident,
+            allow_async_ssd=True,
+        )
+        assert res1 is drv._SSD_PREFETCH_PENDING and n1 == 0
+        new_ticket = drv._ssd_prefetch_inflight[sl.slot_id]
+        assert new_ticket is not old_ticket and new_ticket.kind == "partial"
+        assert old_ticket.cancelled.is_set()
+        del old_ticket
+        gc.collect()
+        assert old_res_ref() is None, "Superseded SSD ticket payload leaked!"
+
+        assert new_ticket.done.wait(5)
+        res2, n2 = drv._restore_v3_best_prefix(
+            slot=sl,
+            slot_state=st,
+            runtime=drv.state.runtime,
+            keys=sl.prompt_ids,
+            bank=bank,
+            slot_has_mtp=False,
+            identity=ident,
+            allow_async_ssd=True,
+        )
+        assert res2 is not None and n2 == 768
+        assert (bank.ssd_hits, cold.stats()["restore_hits"], _sql_total_hits(cold)) == (1, 1, 1)
+        assert drv.ssd_prefetch_hits == 1
+        assert owner_calls == []
+
+        # Verify late superseded worker never clears metadata of its replacement ticket.
+        late_gate = threading.Event()
+        new_gate = threading.Event()
+        late_started = threading.Event()
+        sl_meta = _make_dummy_slot(45, list(range(1, 200)))
+        t1, _ = drv._start_ssd_prefetch_ticket_with_status(
+            sl_meta,
+            kind="exact",
+            fetch_fn=lambda: (late_started.set(), late_gate.wait(2.0), "old")[2],
+            entry_id="e1",
+        )
+        assert t1 is not None and late_started.wait(2.0)
+        t2, _ = drv._start_ssd_prefetch_ticket_with_status(
+            sl_meta,
+            kind="partial",
+            fetch_fn=lambda: (new_gate.wait(2.0), "new")[1],
+            entry_id="e2",
+        )
+        assert t2 is not None and t1.cancelled.is_set()
+        late_gate.set()
+        assert t1.done.wait(2.0)
+        assert sl_meta.metadata.get("_ssd_prefetch_pending") is True, (
+            "Late superseded worker wiped replacement ticket's _ssd_prefetch_pending!"
+        )
+        new_gate.set()
+        assert t2.done.wait(2.0)
+        assert sl_meta.metadata.get("_ssd_prefetch_pending") is None
+        drv._cancel_ssd_prefetch(45)
+
+        # Verify BOTH async and blocking bounded timeouts expire cleanly to RAM fallback!
+        stall_gate = threading.Event()
+        drv._ssd_prefetch_timeout_s = 0.05
+        sl_t = sched.submit(spec("to0", "agent-0", prompts[0] + (19, 23), out=4))
+        sl_t.slot_id = 51
+        ram_donor = prompts[0][:520]
+        ca_ram = drv.model.make_cache()
+        l_ram = drv.model(mx.array([ram_donor]), cache=ca_ram)
+        assert (
+            bank.put(
+                runtime=drv.state.runtime,
+                token_ids=ram_donor,
+                cache=ca_ram,
+                logits=l_ram[:, -1:, :],
+                hidden=None,
+                **dict(drv._session_bank_identity(sl_t), session_id="ram-fb"),
+            )
+            is not None
+        )
+        gate.clear()
+        st_block = Qwen4SlotExecutionState(
+            slot_id=sl_t.slot_id, request_id=sl_t.request_id, prompt_len=sl_t.prompt_len
+        )
+        # Seed a stalled exact ticket matching plan and test blocking (allow_async_ssd=False) expiry.
+        st_ident = drv._session_bank_identity(sl_t)
+        sp_to = bank.plan_restore(sl_t.prompt_ids, runtime=drv.state.runtime, require_mtp_history=False, **{k: v for k, v in st_ident.items() if k != "session_id"})
+        eid_to = (sp_to.get("ssd_full") or {}).get("entry_id")
+        tk_stall, _ = drv._start_ssd_prefetch_ticket_with_status(
+            sl_t,
+            kind="exact",
+            fetch_fn=lambda: (stall_gate.wait(5.0), None)[1],
+            entry_id=eid_to,
+            min_restore=520,
+        )
+        assert tk_stall is not None
+        t_start = time.monotonic()
+        fb_res, fb_n = drv._restore_v3_best_prefix(
+            slot=sl_t,
+            slot_state=st_block,
+            runtime=drv.state.runtime,
+            keys=sl_t.prompt_ids,
+            bank=bank,
+            slot_has_mtp=False,
+            identity=st_ident,
+            allow_async_ssd=False,
+        )
+        elapsed_block = time.monotonic() - t_start
+        assert elapsed_block < 1.0, f"Blocking SSD wait did not bound timeout ({elapsed_block:.2f}s)"
+        assert fb_res is not None and fb_n == 520 and drv.ssd_prefetch_timeouts >= 1
+        stall_gate.set()
+    finally:
+        gate.set()
+        if drv is not None:
+            ex = drv._ssd_prefetch_executor
+            drv.close_ssd_prefetch()
+            if ex is not None:
+                ex.shutdown(wait=True)
+        cold.close(flush=True)
+
+
+def test_r1_p0_3_mixed_length_packed_prefill_per_span_targets_and_dense_cow_handoff_cap() -> None:
+    """P0 #3: Mixed-length packed batches size each span individually and cap extra dense COW handoffs."""
+    from dataclasses import replace
+
+    sched, drv, bank, cow_store, shared, spec = _build_r1_cow_scheduler_fixture(packed=True)
+    seed = sched.submit(spec("seed", "seed", shared + (87, 92), out=1))
+    sched.run_until_idle(max_steps=50)
+    assert seed.error is None and cow_store.stats()["checkpoints"]
+    bank.clear()
+
+    sched.qwen4_capacity = replace(
+        sched.qwen4_capacity,
+        bytes_per_row=384,
+        fixed_bytes=128 << 10,
+        budget_bytes=64 << 20,
+        growth_guard=lambda _p, _s: True,
+    )
+    orig_fwd = drv.model.forward_packed_prefill
+    captured: list[tuple[list[int], int, int]] = []
+
+    def _tracked(ids: Any, spans: Any, caches: Any, **kw: Any):
+        out = orig_fwd(ids, spans, caches, **kw)
+        qs = [ca[1] for ca in caches]
+        bufs = [b for q in qs for b in (q.kv.keys, q.kv.values, q.raw_keys, q.pooled)]
+        mx.eval(*bufs)
+        captured.append(([int(q.kv.keys.shape[2]) for q in qs], sum(b.nbytes for b in bufs), int(sched._reserved_bytes)))
+        return out
+
+    drv.model.forward_packed_prefill = _tracked
+    seq = [
+        sched.submit(spec(f"m{i}", f"ag{i}", shared + (10 + i,) * n, out=16))
+        for i, n in enumerate([8] * 15 + [32768 - len(shared)])
+    ]
+    sched.step()
+    assert drv.packed_prefill_batches == 1 and len(captured) == 1
+    row_shapes, total_bytes, reserved_bytes = captured[0]
+    assert row_shapes[:15] == [768] * 15 and row_shapes[15] == 32768
+    assert total_bytes <= reserved_bytes, (
+        f"Mixed packed batch allocated {total_bytes} B > reserved {reserved_bytes} B"
+    )
+    for sl in seq:
+        sched.cancel(sl.request_id)
+    sched.step()
+    assert len(drv._slot_single_caches) == 0 and cow_store.stats()["active_leases"] == 0
+
+    # Also verify simultaneous dense COW handoffs are capped when extra copies exceed budget.
+    tight_budget = int(sched._reserved_bytes) + 1  # zero spare room above reserved
+    sched2, drv2, bank2, cow2, shared2, spec2 = _build_r1_cow_scheduler_fixture(packed=True)
+    seed2 = sched2.submit(spec2("seed2", "seed2", shared2 + (87, 92), out=1))
+    sched2.run_until_idle(max_steps=50)
+    assert seed2.error is None and cow2.stats()["checkpoints"]
+    bank2.clear()
+    sched2.qwen4_capacity = replace(
+        sched2.qwen4_capacity,
+        bytes_per_row=384,
+        fixed_bytes=128 << 10,
+        budget_bytes=64 << 20,
+        growth_guard=lambda _p, _s: True,
+    )
+    tight_slots = [sched2.submit(spec2(f"t{i}", f"ta{i}", shared2 + (20 + i,) * 8, out=2)) for i in range(4)]
+    sched2._admit_waiting()
+    # Tighten budget to allow at most 1 extra dense 512-row COW handoff above reservation.
+    one_handoff = 512 * 384
+    sched2.qwen4_capacity = replace(
+        sched2.qwen4_capacity,
+        budget_bytes=int(sched2._reserved_bytes) + one_handoff,
+    )
+    max_sim_dense: list[int] = []
+    orig_fwd2 = drv2.model.forward_packed_prefill
+
+    def _track_dense(ids: Any, spans: Any, caches: Any, **kw: Any):
+        max_sim_dense.append(len(caches))
+        return orig_fwd2(ids, spans, caches, **kw)
+
+    drv2.model.forward_packed_prefill = _track_dense
+    sched2.run_until_idle(max_steps=80)
+    assert all(sl.phase.name == "FINISHED" and sl.error is None for sl in tight_slots)
+    assert max_sim_dense and max(max_sim_dense) <= 2, (
+        f"Expected dense COW handoff cap <= 2 slots/batch, got {max_sim_dense}"
+    )
+    _ = tight_budget
+
+
+def test_r1_p1_4_packed_24_client_warm_restore_keeps_decode_gaps_under_250ms() -> None:
+    """P1 #4: Real packed prefill bridge shares one pause budget across restores/hits/compute (< 250 ms)."""
+    import inspect
+    from collections import Counter
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from mlx_lm.models.cache import ArraysCache, KVCache
+    from mtplx.batching.admission import Qwen4PagedCapacity
+    from tests import test_v32_n4_scheduler_stutter_and_recovery as n
+
+    test_fn = n.test_wide_16_and_24_client_warm_restore_keeps_decode_gaps_under_235ms
+    src = (
+        inspect.getsource(test_fn).split("    # Strict < 250 ms")[0]
+        + "    return cfg_moe, _WideWarmHooks, _moe35b_prefill_s\n"
+    )
+    env = dict(vars(n))
+    exec(src, env)
+    cfg, hooks_cls, cost = env[test_fn.__name__]()
+
+    def _run_case(width: int, *, shared: int, suffix: int, restore_s: float) -> tuple[float, int]:
+        restore_toks = 13674
+        clock = n._FakeClock()
+        h = hooks_cls(clock, 24, verify_width=width)
+        sched = n.V3ContinuousScheduler(
+            config=replace(cfg, enable_cow_prefix=(shared == 13470)),
+            hooks=h,
+            clock=clock,
+        )
+        if shared == 13470:
+            sched.qwen4_capacity = Qwen4PagedCapacity(
+                bytes_per_row=27588,
+                fixed_bytes=199458816,
+                budget_bytes=69424119808,
+                context_rows=1052672,
+                growth_guard=lambda _p, _s: True,
+                has_mtp=True,
+                ar_cutoff_batch=6,
+            )
+        sched.submit(
+            V3RequestSpec(request_id="seed", prompt_ids=tuple(range(restore_toks)), max_tokens=2)
+        )
+        sched.run_until_idle()
+        counts: Counter[str] = Counter()
+
+        class _Synthetic:
+            model = types.SimpleNamespace(
+                embed_tokens=lambda ids: mx.zeros((*ids.shape, 8)), _last_widened=None
+            )
+
+            def make_cache(self):
+                return [KVCache(), ArraysCache(size=2)]
+
+            def __call__(self, x: Any, cache: Any, **_kw: Any):
+                start = int(cache[0].offset)
+                cache[0].offset += int(x.shape[1])
+                clock.advance(cost(int(x.shape[1]), start))
+                return mx.zeros((1, int(x.shape[1]), 16))
+
+            def forward_packed_prefill(self, ids: Any, parts: Any, caches: Any, return_hidden: bool):
+                starts = []
+                for c, p in zip(caches, parts):
+                    starts.append(int(c[0].offset))
+                    c[0].offset += int(p.end - p.start)
+                clock.advance(cost(len(ids), max(starts)))
+                logits = [mx.zeros((1, 1, 16)) if p.is_final_chunk else None for p in parts]
+                if return_hidden:
+                    return logits, [mx.zeros((1, p.end - p.start, 8)) for p in parts]
+                return logits
+
+        model = _Synthetic()
+        state = types.SimpleNamespace(
+            runtime=types.SimpleNamespace(
+                model=model,
+                model_path="qwen4",
+                mtp_enabled=False,
+                qwen4_fixed_m4_compiled_verify=False,
+            ),
+            args=types.SimpleNamespace(
+                generation_mode="ar",
+                preserve_thinking="on",
+                strip_assistant_reasoning_history=False,
+            ),
+            lock=threading.Lock(),
+            sessions=None,
+            session_bank=SessionBank(),
+            v3_scheduler=types.SimpleNamespace(scheduler=sched),
+        )
+        drv = openai_mod._Qwen4BatchedExecutionDriver(state, model, model)
+
+        def _fake_restore(*, slot: Any, **_kw: Any):
+            counts[slot.request_id] += 1
+            c = model.make_cache()
+            c[0].offset = restore_toks
+            clock.advance(restore_s)
+            return (
+                types.SimpleNamespace(
+                    cache=c,
+                    logits=mx.zeros((1, 1, 16)) if suffix == 0 else None,
+                    hidden=None,
+                    mtp_history_cache=None,
+                    entry=types.SimpleNamespace(gdn_boundaries=(), has_recurrent=False),
+                    cache_source="ram",
+                    restore_mode="clone",
+                ),
+                restore_toks,
+            )
+
+        drv._restore_v3_best_prefix = _fake_restore
+        coord = Qwen4ConcurrentBatchCoordinator(
+            prefill_fn=drv.prefill_fn,
+            prefill_packed_fn=drv.prefill_packed_fn,
+            batched_decode_fn=drv.batched_decode_fn,
+            free_slot_state_fn=drv.free_slot_state_fn,
+        )
+        bridge = object.__new__(openai_mod._ServerV3SchedulerHooks)
+        bridge.state = state
+        bridge.qwen4_coordinator = coord
+        bridge.qwen4_driver = drv
+
+        def _note(slot: Any, res: Any):
+            if res.first_token_emitted:
+                h.decode_times.setdefault(slot.request_id, []).append(clock.t)
+            return res
+
+        def _packed_batch(b: Any):
+            r = bridge.prefill_packed_batch(b)
+            for sl in b.slots:
+                if sl.slot_id in r:
+                    _note(sl, r[sl.slot_id])
+            return r
+
+        h.prefill_chunk = lambda slot, **kw: _note(slot, bridge.prefill_chunk(slot, **kw))
+        h.supports_packed_prefill = bridge.supports_packed_prefill
+        h.prefill_packed_batch = _packed_batch
+        slots = [
+            sched.submit(
+                V3RequestSpec(
+                    request_id=f"w_{i}",
+                    shared_prefix_tokens=shared or None,
+                    prompt_ids=[42] * shared + [100 + i] * (restore_toks + suffix - shared),
+                    max_tokens=128,
+                    verify_width=width,
+                    metadata={
+                        "generation_kwargs": {
+                            "commit_prompt_prefix_to_bank": False,
+                            "commit_final_state_to_bank": False,
+                            "capture_final_state": False,
+                        }
+                    },
+                )
+            )
+            for i in range(24)
+        ]
+        with patch.object(
+            openai_mod, "time", types.SimpleNamespace(perf_counter=clock, monotonic=clock)
+        ):
+            sched.run_until_idle()
+        for a in slots:
+            assert a.is_terminal and a.error is None and a.tokens_generated == 128
+            assert counts[a.request_id] == 1
+        gaps = [
+            (b - a) * 1000.0
+            for sl in slots
+            for ts in [h.decode_times[sl.request_id]]
+            for a, b in zip(ts, ts[1:])
+        ]
+        assert gaps and sum(g >= 250.0 for g in gaps) == 0, f"max gap {max(gaps):.2f} ms"
+        return max(gaps), drv.packed_prefill_batches
+
+    for w in (4, 1):
+        max_g, n_packed = _run_case(w, shared=512, suffix=553, restore_s=0.050)
+        assert max_g < 250.0 and n_packed > 0
+        max_g0, _ = _run_case(w, shared=512, suffix=0, restore_s=0.050)
+        assert max_g0 < 250.0
+        max_g13, n_packed13 = _run_case(w, shared=13470, suffix=553, restore_s=0.050)
+        assert max_g13 < 250.0 and n_packed13 > 0
+        max_g5, n_packed5 = _run_case(w, shared=13470, suffix=553, restore_s=0.005)
+        assert max_g5 < 250.0 and n_packed5 > 0
+
+
+def test_r1_p1_5_retained_free_list_pool_priced_honestly_and_compacts_on_deficit() -> None:
+    """P1 #5: Retained free pages in PagedBatchedQSACache never zero newcomer cost and compact on deficit."""
+    import inspect
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from mtplx.models.qwen4_exp import drop_qwen4_batch_slots
+    from mtplx.system_memory import SystemMemory
+    from tests import test_v321_w2a3_native_ar_64lane as ar
+
+    fn = ar.test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar
+    src = inspect.getsource(fn).split("    p35 =")[0] + "    return slots_36, cap, p36, adapter\n"
+    src = src.replace("adapter.config, cfg_35b, 32_768,", "adapter.config, cfg_35b, 1_048_576,")
+    ns = dict(vars(ar))
+    exec(src, ns)
+    slots, cap, p36, ad = ns[fn.__name__]()
+
+    try:
+        pool8 = drop_qwen4_batch_slots([p36], list(range(8)), paged=None)[0]
+        assert pool8.pool_cap == 2240 and pool8.reclaimable_free_pages == 2240 - 512
+        held = pool8.pool_cap * 256 * 2368 * 10
+        new_slot = replace(
+            slots[8],
+            slot_id=99,
+            prompt_ids=(5,) * 16300,
+            cow_view=None,
+            metadata={},
+            reserved_tokens=cap.reserve_rows(16302),
+        )
+        ad.scheduler.qwen4_capacity = cap
+        ad.scheduler.hooks = types.SimpleNamespace(active_paged_pool_cap=lambda: pool8.pool_cap)
+        real_trans_peak = ad.scheduler._qwen4_transition_peak_locked(
+            slots[:8], slots[:8] + [new_slot]
+        )
+        assert real_trans_peak > held + 370 * MIB
+        detach_p = ad.scheduler._qwen4_detach_peak_locked(slots[:8], slots[:8])
+        assert detach_p > cap.detach_peak(slots[:8], slots[:8])
+
+        state = types.SimpleNamespace(
+            metal_memory_caps={"memory_limit_bytes": 90 * GIB},
+            runtime=None,
+            sessions=None,
+            session_bank=None,
+            v3_scheduler=ad,
+        )
+        drv = openai_mod._Qwen4BatchedExecutionDriver(state, types.SimpleNamespace(), types.SimpleNamespace())
+        drv._active_cache = [types.SimpleNamespace(nbytes=held)]
+        line = int(90 * GIB * 0.97)
+        live = line - 128 * MIB
+        mem = SystemMemory(
+            available_bytes=35 * GIB, total_bytes=128 * GIB, level_percent=30, free_bytes=8 * GIB
+        )
+        charged: list[int] = []
+        orig_bill = openai_mod._system_admission_shortfall_bytes
+
+        def _bill(_mem: Any, *, growth_bytes: int, floor: str) -> int:
+            charged.append(int(growth_bytes))
+            return orig_bill(_mem, growth_bytes=growth_bytes, floor=floor)
+
+        with (
+            patch.object(
+                openai_mod,
+                "_mlx_memory_stats_live",
+                return_value={"ok": True, "active_memory_bytes": live, "cache_memory_bytes": 0},
+            ),
+            patch.object(openai_mod, "_read_system_memory", return_value=mem),
+            patch.object(openai_mod, "_system_admission_shortfall_bytes", side_effect=_bill),
+            patch.object(openai_mod, "_release_allocator_pool", return_value=None),
+        ):
+            assert drv.growth_fits(real_trans_peak, new_slot) is False
+            assert charged and charged[0] >= 370 * MIB
+            raw_under = cap.transition_peak(slots[:8], slots[:8] + [new_slot])
+            charged.clear()
+            assert drv.growth_fits(raw_under, new_slot) is False
+            assert charged and charged[0] >= 370 * MIB
+
+        # Deficit compaction shrinks real PagedBatchedQSACache 2240 -> 512 when 1 compacted layer fits.
+        drv_real = openai_mod._Qwen4BatchedExecutionDriver(
+            state, types.SimpleNamespace(), types.SimpleNamespace()
+        )
+        drv_real._active_cache = [pool8]
+        start_pool_bytes = pool8.nbytes
+
+        def _live_stats():
+            delta = start_pool_bytes - drv_real._active_cache[0].nbytes
+            return {
+                "ok": True,
+                "active_memory_bytes": line - 200 * MIB - delta,
+                "cache_memory_bytes": 0,
+            }
+
+        with (
+            patch.object(openai_mod, "_mlx_memory_stats_live", side_effect=_live_stats),
+            patch.object(openai_mod, "_read_system_memory", return_value=mem),
+            patch.object(openai_mod, "_release_allocator_pool", return_value=None),
+        ):
+            drv_real.growth_fits(cap.slot_reserved_bytes(new_slot) + pool8.nbytes, new_slot)
+            assert drv_real._active_cache[0].pool_cap == 512
+    finally:
+        for sl in slots:
+            if sl.cow_view is not None:
+                sl.cow_view.close()
+
+
+def test_r1_p1_6_ssd_saturation_parks_off_owner_and_rejected_candidate_requeues_off_owner(
+    tmp_path: Any,
+) -> None:
+    """P1 #6: Saturated prefetch queue parks pending (0 owner reads); rejected records requeue off-owner."""
+    import inspect
+    from dataclasses import replace
+
+    from mtplx.cache_bank.cold_tier import SessionBankColdTier
+    from tests import test_v321_w2a3_native_ar_64lane as ar
+    from tests.test_v32_n6_bank_leak_pins_ssd import _sql_total_hits
+
+    fn = ar.test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge
+    src = inspect.getsource(fn).split("    # Turn 2:")[0] + "    return sched, driver, bank, cow_store, t1_prompts, _spec\n"
+    setup_src = src.replace(
+        "bank = SessionBank(",
+        'bank = SessionBank(cold_tier=cold, execution_profile_digest="cpu", kv_layout="token_major", compute_mode="lossless", ',
+    )
+    cold = SessionBankColdTier(base_dir=tmp_path / "bank", mode="on", max_bytes=128 << 20, min_prefix_tokens=256)
+    drv = None
+    gate = threading.Event()
+    try:
+        ns = dict(vars(ar), cold=cold)
+        exec(setup_src, ns)
+        mx.random.seed(410)
+        sched, drv, bank, _cow, prompts, spec = ns[fn.__name__]()
+        assert cold.flush(timeout_s=5)
+        bank.clear()
+        owner_tid = threading.get_ident()
+        calls: list[tuple[str, int]] = []
+        orig_lookup = cold.lookup
+
+        def _tracked(*a: Any, **kw: Any):
+            is_worker = threading.get_ident() != owner_tid
+            calls.append(("worker" if is_worker else "OWNER", len(a[0])))
+            if is_worker:
+                assert gate.wait(timeout=5)
+            return orig_lookup(*a, **kw)
+
+        cold.lookup = _tracked
+
+        def _mk(i: int):
+            j = i % 4
+            sl = sched.submit(spec(f"io{i}", f"agent-{j}", prompts[j] + (15, 21, i + 76), out=8))
+            sl.slot_id = i + 30
+            return sl
+
+        def _issue(sl: Any, st: Any | None = None):
+            if st is None:
+                st = Qwen4SlotExecutionState(
+                    slot_id=sl.slot_id, request_id=sl.request_id, prompt_len=sl.prompt_len
+                )
+            return drv._restore_v3_best_prefix(
+                slot=sl,
+                slot_state=st,
+                runtime=drv.state.runtime,
+                keys=sl.prompt_ids,
+                bank=bank,
+                slot_has_mtp=False,
+                identity=drv._session_bank_identity(sl),
+                allow_async_ssd=True,
+            )
+
+        # 1. Queue saturation: occupy 4 tickets, 5th parks pending with 0 OWNER reads.
+        sls = [_mk(i) for i in range(5)]
+        sls[4].prompt_ids = prompts[0][:520] + (44,) * 90
+        for sl in sls[:4]:
+            assert drv.maybe_prefetch_ssd(sl)
+        assert not drv.maybe_prefetch_ssd(sls[4])
+        r5, n5 = _issue(sls[4])
+        assert r5 is drv._SSD_PREFETCH_PENDING and n5 == 0
+        assert not any(who == "OWNER" for who, _ in calls)
+        drv.release_slot(sls[0].slot_id)
+        drv.release_slot(sls[3].slot_id)
+        gate.set()
+        for sid in (sls[1].slot_id, sls[2].slot_id):
+            assert drv._ssd_prefetch_inflight[sid].done.wait(5)
+        assert drv.maybe_prefetch_ssd(sls[4])
+        assert drv._ssd_prefetch_inflight[sls[4].slot_id].done.wait(5)
+        assert [_issue(sl)[1] for sl in (sls[1], sls[2], sls[4])] == [600, 600, 520]
+        assert not any(who == "OWNER" for who, _ in calls)
+        assert (bank.ssd_hits, cold.stats()["restore_hits"], _sql_total_hits(cold)) == (3, 3, 3)
+
+        # 2. Mutated prefetched record (digest or token mismatch): 0 owner reads, 0 premature hits, requeues off-owner!
+        hits_before = (bank.ssd_hits, cold.stats()["restore_hits"], _sql_total_hits(cold))
+        ph_before = drv.ssd_prefetch_hits
+        for kind_i in (0, 1):
+            sl_b = _mk(10 + kind_i)
+            st_b = Qwen4SlotExecutionState(
+                slot_id=sl_b.slot_id, request_id=sl_b.request_id, prompt_len=sl_b.prompt_len
+            )
+            assert drv.maybe_prefetch_ssd(sl_b)
+            tk = drv._ssd_prefetch_inflight[sl_b.slot_id]
+            assert tk.done.wait(5) and tk.result is not None
+            if kind_i == 0:
+                tk.result = replace(
+                    tk.result, metadata={**tk.result.metadata, "execution_profile_digest": "wrong"}
+                )
+            else:
+                tk.result = replace(tk.result, token_ids=(77,) + tk.result.token_ids[1:])
+            res_b, n_b = _issue(sl_b, st_b)
+            assert res_b is drv._SSD_PREFETCH_PENDING and n_b == 0
+            assert (bank.ssd_hits, cold.stats()["restore_hits"], _sql_total_hits(cold)) == hits_before
+            assert drv.ssd_prefetch_hits == ph_before
+            assert not any(who == "OWNER" for who, _ in calls)
+            retry_tk = drv._ssd_prefetch_inflight[sl_b.slot_id]
+            assert retry_tk.done.wait(5)
+            drv.release_slot(sl_b.slot_id)
+    finally:
+        gate.set()
+        if drv is not None:
+            ex = drv._ssd_prefetch_executor
+            drv.close_ssd_prefetch()
+            if ex is not None:
+                ex.shutdown(wait=True)
+        cold.close(flush=True)
+
+
+def test_r1_p1_7_donor_held_across_async_ssd_and_protected_from_headroom_eviction(
+    tmp_path: Any,
+) -> None:
+    """P1 #7: Waiting slot's validated RAM donor stays held across pending async SSD and headroom shrink."""
+    import inspect
+
+    from mtplx.cache_bank.cold_tier import SessionBankColdTier
+    from tests import test_v321_w2a3_native_ar_64lane as ar
+
+    fn = ar.test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge
+    src = inspect.getsource(fn).split("    # Turn 2:")[0] + "    return sched, driver, bank, cow_store, t1_prompts, _spec\n"
+    setup_src = src.replace(
+        "bank = SessionBank(",
+        'bank = SessionBank(cold_tier=cold, execution_profile_digest="cpu", kv_layout="token_major", compute_mode="lossless", ',
+    )
+    cold = SessionBankColdTier(base_dir=tmp_path / "bank", mode="on", max_bytes=128 << 20, min_prefix_tokens=256)
+    drv = None
+    gate = threading.Event()
+    try:
+        ns = dict(vars(ar), cold=cold)
+        exec(setup_src, ns)
+        mx.random.seed(410)
+        sched, drv, bank, _cow, prompts, spec = ns[fn.__name__]()
+        assert cold.flush(timeout_s=5)
+        bank.clear()
+        owner_tid = threading.get_ident()
+        orig_lookup = cold.lookup
+
+        def _failing_ssd(*a: Any, **kw: Any):
+            if threading.get_ident() != owner_tid:
+                assert gate.wait(timeout=5)
+                raise OSError("simulated SSD failure")
+            return orig_lookup(*a, **kw)
+
+        cold.lookup = _failing_ssd
+        sl = sched.submit(spec("don0", "agent-0", prompts[0] + (15, 21, 76), out=8))
+        sl.slot_id = 30
+        ident = drv._session_bank_identity(sl)
+        donor = prompts[0][:520]
+        ca = drv.model.make_cache()
+        logits = drv.model(mx.array([donor]), cache=ca)
+        entry = bank.put(
+            runtime=drv.state.runtime,
+            token_ids=donor,
+            cache=ca,
+            logits=logits[:, -1:, :],
+            hidden=None,
+            **dict(ident, session_id="sibling"),
+        )
+        assert entry is not None and bank.total_nbytes > 0
+        bank.max_bytes = bank.total_nbytes + 1024
+        drv.state.dashboard = types.SimpleNamespace(
+            in_flight=types.SimpleNamespace(session_ids=lambda: {"agent-0", "finishing"})
+        )
+        st = Qwen4SlotExecutionState(slot_id=sl.slot_id, request_id=sl.request_id, prompt_len=sl.prompt_len)
+        prep = drv._prepare_slot_for_prefill(st, sl, allow_async_ssd=True)
+        assert prep["early_result"].yield_to_decode is True
+        assert donor in bank.protected_donor_keys()
+        assert sl.slot_id in drv._active_donor_holds
+
+        q = _make_qsa_cache_with_cow_prefix(_make_shared_cow_pages(1), tail_tokens=12, fill_val=2)
+        assert q.compact_to_parked_tail()
+        assert drv._should_materialize_parked_cow_for_bank([q], bank) is False
+        assert donor in bank._entries
+
+        gate.set()
+        assert drv._ssd_prefetch_inflight[sl.slot_id].done.wait(5)
+        drv._prepare_slot_for_prefill(st, sl, allow_async_ssd=True)
+        assert sl.prefix_restored_tokens == 520
+        assert len(bank.protected_donor_keys()) == 0
+        assert len(drv._active_donor_holds) == 0
+    finally:
+        gate.set()
+        if drv is not None:
+            ex = drv._ssd_prefetch_executor
+            drv.close_ssd_prefetch()
+            if ex is not None:
+                ex.shutdown(wait=True)
+        cold.close(flush=True)
+
+
+def test_r1_p1_8_mid_forward_cancellation_never_emits_or_banks_cancelled_row() -> None:
+    """P1 #8: Cancelling a row during forward_packed_prefill suppresses emit and bank writes with 0 leaks."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _run_arm(arm: str) -> list[list[int]]:
+        sched, drv, bank, cow_store, shared, spec = _build_r1_cow_scheduler_fixture(packed=True)
+        seed = sched.submit(spec("seed", "seed", shared + (87, 92), out=1))
+        sched.run_until_idle(max_steps=50)
+        assert seed.error is None and cow_store.stats()["checkpoints"]
+        bank.clear()
+
+        ids = [shared + (10 + i,) * 8 for i in range(4)]
+        slots = [sched.submit(spec(f"c{i}", f"ag{i}", p, out=3)) for i, p in enumerate(ids)]
+        victim = slots[1]
+        refs: list[weakref.ref] = []
+        cb_calls: list[list[int]] = []
+        orig_fwd = drv.model.forward_packed_prefill
+
+        def _tracked(*a: Any, **kw: Any):
+            res = orig_fwd(*a, **kw)
+            refs.append(weakref.ref(victim.cow_view.lease.checkpoint))
+            if arm == "thread":
+                with ThreadPoolExecutor(1) as ex:
+                    assert ex.submit(sched.cancel, victim.request_id).result(2)
+            elif arm == "event":
+                victim.cancel_event.set()
+            return res
+
+        drv.model.forward_packed_prefill = _tracked
+
+        def _tok_cb(toks: list[int]) -> None:
+            cb_calls.append(toks)
+            if arm == "callback":
+                raise openai_mod._StreamCancelled()
+
+        victim.metadata["token_callback"] = _tok_cb
+        sched.run_until_idle(max_steps=100)
+        cow_store.evict_unreferenced(target_bytes=0)
+        gc.collect()
+        assert drv.packed_prefill_batches >= 1 and all(sl.error is None for sl in slots)
+        assert len(drv._live_slots) == 0 and len(drv._slot_single_caches) == 0
+        assert cow_store.stats()["active_leases"] == 0 and sum(r() is not None for r in refs) == 0
+        if arm in ("thread", "event"):
+            assert victim.emitted_tokens == [] and cb_calls == [] and ids[1] not in bank._entries
+        elif arm == "callback":
+            assert ids[1] not in bank._entries
+        return [sl.emitted_tokens for sl in slots if sl is not victim]
+
+    base = _run_arm("control")
+    for arm in ("thread", "event", "callback"):
+        assert _run_arm(arm) == base
+
+
+def test_r1_p1_9_serial_continuation_preserves_packed_prefill_fallback_receipt() -> None:
+    """P1 #9: Merging packed batch coverage into each slot's persistent _PrefillCoverage preserves declines."""
+    from unittest.mock import patch
+
+    import mtplx.generation as gen
+
+    sched, drv, bank, cow_store, shared, spec = _build_r1_cow_scheduler_fixture(packed=True)
+    seed = sched.submit(spec("seed", "seed", shared + (87, 92), out=1))
+    sched.run_until_idle(max_steps=50)
+    assert seed.error is None and cow_store.stats()["checkpoints"]
+    bank.clear()
+
+    one = sched.submit(spec("one", "one", shared + (72,) * 16, out=3))
+    two = sched.submit(spec("two", "two", shared + (66,) * 384, out=3))
+
+    def _counts(calls: int, miss: int):
+        return ({"gdn_wide": calls}, {"gdn_wide": miss}, {})
+
+    with patch.object(
+        gen,
+        "_prefill_kernel_counts",
+        side_effect=[_counts(0, 0), _counts(1, 1), _counts(1, 1), _counts(2, 1)],
+    ):
+        sched.step()
+        f1: dict[str, Any] = {}
+        openai_mod._add_qwen4_prefill_fields(f1, two.metadata)
+        assert f1["prefill_total_steps"] == 1
+        assert f1["prefill_native_steps"] == 0
+        assert f1["decline_counters"] == {"qwen4_prefill_incomplete": 1}
+        assert f1["prefill_routes"]["custom_kernel_fallbacks"] == {"gdn_wide": 1}
+
+        for _ in range(10):
+            if two.prefill_chunks_run == 2:
+                break
+            sched.step()
+        f2: dict[str, Any] = {}
+        openai_mod._add_qwen4_prefill_fields(f2, two.metadata)
+        assert two.prefill_chunks_run == 2
+        assert f2["prefill_total_steps"] == 2
+        assert f2["prefill_native_steps"] == 1
+        assert f2["decline_counters"] == {"qwen4_prefill_incomplete": 1}
+        assert f2["prefill_routes"]["custom_kernel_fallbacks"] == {"gdn_wide": 1}
+        assert f2["prefill_routes"]["custom_kernel_chunks"] == {"gdn_wide": 2}
+
+    assert one.error is None and two.error is None
+    for sl in (one, two):
+        sched.cancel(sl.request_id)
+    sched.step()

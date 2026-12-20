@@ -5672,6 +5672,7 @@ class SessionBank:
         excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
         rejected_entry_ids_out: set[str] | None = None,
         prefetched_record: Any = _PREFETCH_UNSET,
+        allow_owner_fallback_lookup: bool = True,
     ) -> SessionBankRestore | None:
         """Execute a validated full SSD restore without touching RAM leases.
 
@@ -5720,6 +5721,7 @@ class SessionBank:
             excluded_exact_prefix_lens=excluded_exact_prefix_lens,
             rejected_entry_ids_out=rejected_entry_ids_out,
             prefetched_record=prefetched_record,
+            allow_owner_fallback_lookup=allow_owner_fallback_lookup,
         )
 
     def prepare_cold_exact_prefetch(
@@ -5741,6 +5743,7 @@ class SessionBank:
         require_block_draft_ring: bool = False,
         min_prefix_len: int = 0,
         entry_id: str | None = None,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
     ) -> Callable[[], Any] | None:
         """Build a bank-detached, thread-safe thunk that reads & decodes one full SSD record.
 
@@ -5796,7 +5799,10 @@ class SessionBank:
             kw["kv_layout"] = eff_kv_layout
             kw["compute_mode"] = eff_compute_mode
             kw["strict_v3"] = bool(strict_v3)
-            if entry_id:
+            excl_set = frozenset(str(e) for e in (excluded_entry_ids or ()) if e)
+            if excl_set:
+                kw["excluded_entry_ids"] = excl_set
+            if entry_id and str(entry_id) not in excl_set:
                 kw["preferred_entry_id"] = str(entry_id)
         if require_mtp_history is not None:
             try:
@@ -5839,6 +5845,7 @@ class SessionBank:
         min_restore_tokens: int = 0,
         require_mtp_history: bool | None = None,
         require_suffix_token: bool = False,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
     ) -> Callable[[], Any] | None:
         """Build a bank-detached, thread-safe thunk that reads & decodes one partial SSD boundary."""
         cold = self.cold_tier
@@ -5900,6 +5907,10 @@ class SessionBank:
             kw["kv_layout"] = eff_kv_layout
             kw["compute_mode"] = eff_compute_mode
             kw["strict_v3"] = bool(strict_v3)
+        if excluded_entry_ids and getattr(cold, "SUPPORTS_NEAR_EXCLUDED_ENTRY_IDS", False):
+            excl_near = frozenset(str(e) for e in excluded_entry_ids if e)
+            if excl_near:
+                kw["excluded_entry_ids"] = excl_near
 
         def _fetch() -> Any:
             with mx.stream(mx.cpu):
@@ -6601,6 +6612,8 @@ class SessionBank:
                 )
             )
         cold_tokens = as_token_tuple(record.token_ids)
+        if matched > len(cold_tokens) or matched > len(tokens) or tokens[:matched] != cold_tokens[:matched]:
+            return None
         cold_aux = _ssd_boundary_aux(record)
         cold_pinned = {
             int(p)
@@ -8548,6 +8561,7 @@ class SessionBank:
         excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
         rejected_entry_ids_out: set[str] | None = None,
         prefetched_record: Any = _PREFETCH_UNSET,
+        allow_owner_fallback_lookup: bool = True,
     ) -> SessionBankRestore | None:
         # cache_factory / mtp_cache_factory: the request's cache layout, the same
         # factories restore() hands to its RAM restore.
@@ -8650,10 +8664,12 @@ class SessionBank:
                     self.last_prefix_diagnostic["miss_reason"] = self.last_miss_reason
             self._note_oversized_miss(session_id, token_ids)
 
+        used_prefetched = False
         while True:
             if prefetched_record is not _PREFETCH_UNSET:
                 record = prefetched_record
                 prefetched_record = _PREFETCH_UNSET
+                used_prefetched = True
             else:
                 attempt_kwargs = dict(cold_lookup_kwargs)
                 if supports_row_filters:
@@ -8700,6 +8716,9 @@ class SessionBank:
                     first_fail_reason = reason
                 if rec_id and rejected_entry_ids_out is not None:
                     rejected_entry_ids_out.add(rec_id)
+                if used_prefetched and not allow_owner_fallback_lookup:
+                    _finish_cold_failure(first_fail_reason)
+                    return False
                 if (
                     supports_row_filters
                     and rec_id
@@ -8712,6 +8731,14 @@ class SessionBank:
 
             cold_tokens = as_token_tuple(record.token_ids)
             record_len = len(cold_tokens)
+            if (
+                record_len <= 0
+                or record_len > lookup_len
+                or lookup_tokens[:record_len] != cold_tokens
+            ):
+                if _reject_record("ssd_prefix_token_mismatch"):
+                    continue
+                return None
             if rec_id and rec_id in excluded_ids:
                 if _reject_record("ssd_prefix_excluded"):
                     continue
