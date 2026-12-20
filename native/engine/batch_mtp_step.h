@@ -12,6 +12,9 @@
 
 namespace mtplx_engine::batch_mtp {
 
+inline constexpr int kMaxBatch = 24;
+inline constexpr int kMaxCopyTokens = kMaxBatch * 4;
+
 // SSD execution already needs the draft ids. Hash from their shared buffer,
 // respecting the two-token context and EOS reset even in a partially kept row.
 // No Python/NumPy copy of the ids and no gather for a rejected suffix at commit.
@@ -23,7 +26,7 @@ inline mx::array gather(PleSsdTable& table, const mx::array& ids, const mx::arra
       prev.ndim() != 2 || prev.shape(1) != 2 || prev.shape(0) != ids.shape(0) ||
       mult.size() != 3 || h < 2 || h % 2 || offsets.size() != sizes.size() ||
       *std::min_element(sizes.begin(), sizes.end()) <= 0 ||
-      ids.shape(0) < 1 || ids.shape(0) > 16 || ids.shape(1) < 2 || ids.shape(1) > 4) {
+      ids.shape(0) < 1 || ids.shape(0) > kMaxBatch || ids.shape(1) < 2 || ids.shape(1) > 4) {
     throw std::invalid_argument("MTP SSD n-gram shape mismatch");
   }
   int n = ids.shape(0), width = ids.shape(1);
@@ -62,24 +65,27 @@ inline mx::array gather(PleSsdTable& table, const mx::array& ids, const mx::arra
 inline void overlay(std::vector<mx::array>& draft, int mask, const mx::array& copy,
                     const std::vector<std::vector<int>>& groups, int limit) {
   if (copy.ndim() != 2 || copy.dtype() != mx::int32 || !copy.is_available() ||
-      !copy.flags().row_contiguous || copy.shape(0) < 1 || copy.shape(0) > 16 ||
+      !copy.flags().row_contiguous || copy.shape(0) < 1 || copy.shape(0) > kMaxBatch ||
       copy.shape(1) < 2 || copy.shape(1) > 4)
     throw std::invalid_argument("Invalid copy rows");
   int n = copy.shape(0), width = copy.shape(1);
-  if (mask <= 0 || mask >= (1 << n) || groups.size() > size_t(n) ||
+  const uint32_t umask = static_cast<uint32_t>(mask);
+  const uint32_t full_mask = (uint32_t(1u) << n) - 1u;
+  if (mask <= 0 || (umask & ~full_mask) != 0u || groups.size() > size_t(n) ||
       draft.size() != 5 + 2 * groups.size() * (width - 1))
     throw std::invalid_argument("Invalid mixed draft layout");
   auto candidate = copy.data<int32_t>();
   const auto& tokens = draft[0];
   if (tokens.shape() != copy.shape() || tokens.dtype() != mx::int32 || !tokens.is_available())
     throw std::invalid_argument("Expected completed draft tokens");
-  int32_t ids[64];
+  int32_t ids[kMaxCopyTokens];
   for (int b = 0; b < n; ++b) {
     auto row = tokens.data<int32_t>() + b * tokens.strides(0);
-    if ((mask & (1 << b)) && candidate[b * width] != row[0])
+    const uint32_t bit = uint32_t(1u) << b;
+    if ((umask & bit) && candidate[b * width] != row[0])
       throw std::invalid_argument("Copy anchor mismatch");
     for (int j = 0; j < width; ++j)
-      ids[b * width + j] = mask & (1 << b) ? candidate[b * width + j] : row[j * tokens.strides(1)];
+      ids[b * width + j] = (umask & bit) ? candidate[b * width + j] : row[j * tokens.strides(1)];
   }
   draft[0] = mx::array(ids, {n, width}, mx::int32);
   int pos = 1;
@@ -99,7 +105,7 @@ inline void overlay(std::vector<mx::array>& draft, int mask, const mx::array& co
         int b = rows[i];
         if (b < 0 || b >= n) throw std::invalid_argument("Invalid sparse support row");
         for (int j = 0; j < k; ++j) {
-          if (mask & (1 << b)) {
+          if (umask & (uint32_t(1u) << b)) {
             support[i * k + j] = (ids[b * width + step] + j) % limit;
             mass[i * k + j] = float(j == 0);
           } else {

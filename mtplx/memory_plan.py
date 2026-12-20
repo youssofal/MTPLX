@@ -293,7 +293,7 @@ OS_HEADROOM_FLOOR_32G_BYTES = 4 * GIB
 
 # Default page size for ordinary pre-reserved paged KV buffers (macOS 14-27 baseline).
 DEFAULT_KV_PAGE_SIZE_TOKENS = 256
-MAX_CONCURRENT_LANES = 16
+MAX_CONCURRENT_LANES = 24
 
 # Per-model_type explicit defaults for Qwen4 / Qwen4-MoE / Flash-Next.
 # HF ``save_pretrained`` omits fields equal to class defaults; pricing QSA without these defaults would omit both

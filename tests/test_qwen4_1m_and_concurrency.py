@@ -245,7 +245,7 @@ def test_1m_memory_plan_lane_admission_qwen4_35b_and_flash_next() -> None:
             assert cfg.max_lanes >= 1
         assert cfg_lossless_1m is not None
         assert cfg_lossless_1m.admission_budget is not None
-        assert lanes_128[0] == 16
+        assert lanes_128[0] == 24
         assert lanes_128[3] >= min_128k  # 128K
         assert lanes_128[-1] >= min_1m_lossless  # 1M lossless
         # Lane recommendation must be monotonically non-increasing with context length.

@@ -37453,9 +37453,11 @@ class _Qwen4BatchedExecutionDriver:
         bank: Any,
         slot_has_mtp: bool,
         identity: Mapping[str, Any],
+        min_prefix_tokens: int = 0,
     ) -> tuple[Any | None, int]:
         """Compare usable RAM vs SSD (full and partial) before consuming a lease; return ``(restore, actual_installed_len)``."""
         n = len(keys)
+        floor_len = max(0, int(min_prefix_tokens))
         model_path = str(getattr(runtime, "model_path", "") or "")
         mtp_enabled = bool(getattr(runtime, "mtp_enabled", True))
         near_allowed = self._v3_near_prefix_restore_allowed()
@@ -37734,7 +37736,7 @@ class _Qwen4BatchedExecutionDriver:
         # prefix vs 65,536 SSD checkpoint). On decode/validation failure, fall
         # through cleanly to full SSD / untouched RAM with 0 hit credit.
         near_lookup_ran = False
-        best_non_partial = max(ram_reuse, cold_exact_len)
+        best_non_partial = max(ram_reuse, cold_exact_len, floor_len)
         if near_allowed and cold_partial_len > best_non_partial and callable(near_fn) and n > 1:
             block_sz = max(1, int(getattr(bank, "prefix_block_size", 256) or 256))
             near_floor = min(512, max(block_sz, min(cold_partial_len, 512)))
@@ -37750,7 +37752,8 @@ class _Qwen4BatchedExecutionDriver:
         # into restore_cold_exact and avoid re-decoding the same rejected full
         # payload on fallback.
         cold_exact_attempted = False
-        if cold_exact_len > ram_reuse:
+        cold_floor = max(ram_reuse, floor_len)
+        if cold_exact_len > cold_floor:
             restore_cold_exact_fn = getattr(bank, "restore_cold_exact", None)
             restore_cold_fn = (
                 restore_cold_exact_fn
@@ -37770,7 +37773,7 @@ class _Qwen4BatchedExecutionDriver:
                     "cache_factory": self.model.make_cache,
                     "mtp_cache_factory": self.model.make_mtp_cache if slot_has_mtp else None,
                     "require_mtp_history": False,
-                    "min_prefix_len": ram_reuse + 1,
+                    "min_prefix_len": cold_floor + 1,
                 }
                 if "kv_layout" in lookup_identity:
                     rc_kw["kv_layout"] = lookup_identity["kv_layout"]
@@ -37819,7 +37822,7 @@ class _Qwen4BatchedExecutionDriver:
                     ssd_exact_ok = (ssd_installed < n) or (
                         getattr(ssd_restored, "logits", None) is not None
                     )
-                    if ssd_installed > ram_reuse and ssd_exact_ok:
+                    if ssd_installed > cold_floor and ssd_exact_ok:
                         return ssd_restored, ssd_installed
 
         # 4. Also check shared-prefix / divergent-prompt GDN checkpoints below
@@ -37828,6 +37831,7 @@ class _Qwen4BatchedExecutionDriver:
         # full SSD decode was already attempted and rejected so a malformed
         # complete SSD row is never decoded a second time via near lookup.
         shared_hint = int(getattr(slot, "shared_prefix_tokens", 0) or 0)
+        near_min_restore = max(ram_reuse, floor_len)
         if (
             near_allowed
             and not near_lookup_ran
@@ -37836,6 +37840,7 @@ class _Qwen4BatchedExecutionDriver:
             and n > 1
             and (not plan_ran or ram_reuse < 512)
             and (ram_reuse == 0 or (shared_hint > 0 and ram_reuse < shared_hint))
+            and near_min_restore < n - 1
         ):
             block_sz = max(1, int(getattr(bank, "prefix_block_size", 256) or 256))
             if n > block_sz or (shared_hint > 0 and n > shared_hint):
@@ -37844,7 +37849,7 @@ class _Qwen4BatchedExecutionDriver:
                     max(block_sz, shared_hint) if shared_hint > 0 else block_sz,
                 )
                 sub_floor_hit = _run_near_lookup(
-                    min_restore=ram_reuse,
+                    min_restore=near_min_restore,
                     block_floor=near_floor,
                 )
                 if sub_floor_hit is not None:
@@ -37856,18 +37861,20 @@ class _Qwen4BatchedExecutionDriver:
             near_allowed
             and ram_mode in {"near", "near_prefix"}
             and ram_source is not None
-            and ram_reuse > 0
+            and ram_reuse > floor_len
         ):
             ram_near_hit = _try_install_near_entry(
                 ram_source,
                 ram_reuse,
-                min_installed=0,
+                min_installed=floor_len,
             )
             if ram_near_hit is not None:
                 return ram_near_hit
 
         # 6. Standard validated exact/clone RAM (or cold fallback inside bank.restore).
-        # Avoid re-opening a rejected full SSD row when full SSD was already tried.
+        # Avoid consuming a bank lease when a validated COW prefix is already >= RAM.
+        if floor_len > 0 and plan_ran and ram_reuse <= floor_len:
+            return None, 0
         if cold_exact_attempted and plan_ran and ram_reuse == 0:
             return None, 0
         restore_kw: dict[str, Any] = {
@@ -37901,7 +37908,7 @@ class _Qwen4BatchedExecutionDriver:
                 restored_mode.startswith("near") or restored_mode.startswith("partial")
             ),
         )
-        if installed <= 0:
+        if installed <= floor_len:
             return None, 0
         return restored, installed
 
@@ -38471,6 +38478,61 @@ class _Qwen4BatchedExecutionDriver:
             "verify_width": max((getattr(s, "verify_width", 1) for s in slots), default=1),
         }
 
+    def _cohort_wants_contiguous_for_mtp(self, ids: Sequence[int]) -> bool:
+        """True when native MTP replay requires contiguous BatchedQSACache for ``ids``."""
+        if not ids or not self._has_mtp():
+            return False
+        if self._active_mtp_cache is not None:
+            return True
+        for sid in ids:
+            live_slot = self._live_slots.get(int(sid))
+            if live_slot is not None and self._has_mtp(live_slot):
+                if int(getattr(live_slot, "verify_width", 1) or 1) > 1:
+                    return True
+            if int(sid) in self._slot_single_mtp_caches:
+                return True
+        return False
+
+    def _active_cache_is_paged(self) -> bool:
+        return bool(
+            self._active_cache
+            and any(getattr(e, "is_paged", False) for e in self._active_cache)
+        )
+
+    def _cohort_marked_paged(self, ids: Sequence[int]) -> bool:
+        for sid in ids:
+            live_slot = self._live_slots.get(int(sid))
+            meta = getattr(live_slot, "metadata", None) if live_slot is not None else None
+            if isinstance(meta, Mapping) and bool(meta.get("_qwen4_paged_cohort")):
+                return True
+        return False
+
+    def _scheduler_obj(self) -> Any | None:
+        return getattr(getattr(self.state, "v3_scheduler", None), "scheduler", None)
+
+    def _sync_scheduler_layout_state(self, ids: Sequence[int], *, is_paged: bool) -> None:
+        sched = self._scheduler_obj()
+        sync_fn = getattr(sched, "sync_qwen4_driver_layout", None)
+        if callable(sync_fn):
+            sync_fn(ids, is_paged=is_paged)
+            return
+        if is_paged and len(ids) >= 2:
+            for sid in ids:
+                sl = self._live_slots.get(int(sid))
+                meta = getattr(sl, "metadata", None) if sl is not None else None
+                if isinstance(meta, dict):
+                    meta["_qwen4_paged_cohort"] = True
+
+    def _can_convert_active_to_contiguous(self, ids: Sequence[int]) -> bool:
+        """Guard paged->contiguous conversion before allocating rectangular KV buffers."""
+        if len(ids) < 2:
+            return True
+        sched = self._scheduler_obj()
+        guard_fn = getattr(sched, "can_convert_qwen4_to_contiguous", None)
+        if callable(guard_fn):
+            return bool(guard_fn(ids))
+        return True
+
     def _retain_cohort(self, ids: tuple[int, ...], *, park: bool = False) -> None:
         """Detach paused rows and settle the replacement before crediting memory."""
         from mtplx.models.qwen4_exp import drop_qwen4_batch_slots, extract_qwen4_slot_cache
@@ -38483,7 +38545,7 @@ class _Qwen4BatchedExecutionDriver:
                     continue
                 if getattr(self._live_slots[sid], "metadata", {}).get("memory_stop"):
                     continue
-                row = extract_qwen4_slot_cache(self._active_cache, idx)
+                row = extract_qwen4_slot_cache(self._active_cache, idx, parked=True)
                 self._slot_single_caches[sid] = row
                 detached.extend(row)
                 if self._active_mtp_cache is not None:
@@ -38494,12 +38556,28 @@ class _Qwen4BatchedExecutionDriver:
         if ids:
             keep = [old_ids.index(sid) for sid in ids]
             limits = self._cohort_limits(ids)
-            self._active_cache = drop_qwen4_batch_slots(self._active_cache, keep, **limits)
-            if self._active_mtp_cache is not None:
-                self._active_mtp_cache = drop_qwen4_batch_slots(self._active_mtp_cache, keep, **limits)
+            was_paged = self._active_cache_is_paged()
+            allow_paged = len(ids) >= 2 and not self._cohort_wants_contiguous_for_mtp(ids)
+            if not allow_paged and len(ids) >= 2 and was_paged:
+                if not self._can_convert_active_to_contiguous(ids):
+                    allow_paged = True
+                    self._active_mtp_cache = None
+            self._active_cache = drop_qwen4_batch_slots(
+                self._active_cache, keep, paged=None if allow_paged else False, **limits
+            )
+            if self._active_mtp_cache is not None and not self._active_cache_is_paged():
+                self._active_mtp_cache = drop_qwen4_batch_slots(
+                    self._active_mtp_cache, keep, paged=False, **limits
+                )
+            elif self._active_cache_is_paged():
+                self._active_mtp_cache = None
         else:
             self._active_cache = self._active_mtp_cache = None
         self._active_slot_ids = ids
+        if ids and not park:
+            self._sync_scheduler_layout_state(ids, is_paged=self._active_cache_is_paged())
+        elif ids and self._active_cache_is_paged():
+            self._sync_scheduler_layout_state(ids, is_paged=True)
         # Lazy gathers alone keep the complete source batch alive.
         self._materialize_cache_leaves(detached + (self._active_cache or []), self._active_mtp_cache)
 
@@ -38581,17 +38659,38 @@ class _Qwen4BatchedExecutionDriver:
     def _sync_active_cohort(self, req_ids: tuple[int, ...]) -> None:
         from mtplx.models.qwen4_exp import (
             append_qwen4_slot_caches,
+            drop_qwen4_batch_slots,
             extract_qwen4_slot_cache,
             merge_qwen4_caches,
         )
 
         if self._active_cache is not None and self._active_slot_ids == req_ids:
             if self._active_mtp_cache is None and self._cohort_has_mtp(req_ids):
+                if self._active_cache_is_paged():
+                    if not self._can_convert_active_to_contiguous(req_ids):
+                        return
+                    self._active_cache = drop_qwen4_batch_slots(
+                        self._active_cache,
+                        list(range(len(req_ids))),
+                        paged=False,
+                        **self._cohort_limits(req_ids),
+                    )
+                    self._sync_scheduler_layout_state(req_ids, is_paged=False)
                 mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
-                self._active_mtp_cache = merge_qwen4_caches(mtp_caches, **self._cohort_limits(req_ids))
+                self._active_mtp_cache = merge_qwen4_caches(
+                    mtp_caches, paged=False, **self._cohort_limits(req_ids)
+                )
             return
 
         limits = self._cohort_limits(req_ids)
+        allow_paged_req = len(req_ids) >= 2 and not self._cohort_wants_contiguous_for_mtp(req_ids)
+        cohort_is_paged = len(req_ids) >= 2 and (
+            self._active_cache_is_paged() or self._cohort_marked_paged(req_ids)
+        )
+        if not allow_paged_req and cohort_is_paged:
+            if not self._can_convert_active_to_contiguous(req_ids):
+                allow_paged_req = True
+        paged_arg = False if not allow_paged_req else (True if cohort_is_paged else None)
         if not self._active_slot_ids and req_ids:
             self._cohort_epoch += 1
 
@@ -38602,10 +38701,12 @@ class _Qwen4BatchedExecutionDriver:
             # Fast shrink: every requested slot is already in the active batch.
             if req_set.issubset(old_set):
                 self._retain_cohort(req_ids, park=True)
-                if self._active_mtp_cache is None:
+                if self._active_mtp_cache is None and not self._active_cache_is_paged():
                     if self._cohort_has_mtp(req_ids):
                         mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
-                        self._active_mtp_cache = merge_qwen4_caches(mtp_caches, **limits)
+                        self._active_mtp_cache = merge_qwen4_caches(
+                            mtp_caches, paged=False, **limits
+                        )
                     else:
                         self._prune_unaligned_private_mtp(req_ids)
                 return
@@ -38617,11 +38718,22 @@ class _Qwen4BatchedExecutionDriver:
                 and all(sid in self._slot_single_caches for sid in req_ids[len(old_ids) :])
             ):
                 joining = req_ids[len(old_ids) :]
+                if allow_paged_req and not self._active_cache_is_paged():
+                    self._attach_cow_pages_to_active_batch(old_ids)
+                for sid in joining:
+                    self._attach_leader_published_cow_pages(sid)
                 new_caches = [self._slot_single_caches.pop(sid) for sid in joining]
                 self._active_cache = append_qwen4_slot_caches(
-                    self._active_cache, new_caches, **limits
+                    self._active_cache,
+                    new_caches,
+                    paged=paged_arg,
+                    **limits,
                 )
-                if self._active_mtp_cache is not None:
+                now_paged = self._active_cache_is_paged()
+                if now_paged:
+                    self._active_mtp_cache = None
+                    self._sync_scheduler_layout_state(req_ids, is_paged=True)
+                elif self._active_mtp_cache is not None:
                     if (
                         self._has_mtp()
                         and all(self._slot_live_for_mtp(old_sid) for old_sid in old_ids)
@@ -38632,7 +38744,7 @@ class _Qwen4BatchedExecutionDriver:
                     ):
                         new_mtp = [self._slot_single_mtp_caches.pop(sid) for sid in joining]
                         self._active_mtp_cache = append_qwen4_slot_caches(
-                            self._active_mtp_cache, new_mtp, **limits
+                            self._active_mtp_cache, new_mtp, paged=False, **limits
                         )
                     else:
                         # Preserve existing slots' private MTP caches so mixed AR ticks
@@ -38659,23 +38771,40 @@ class _Qwen4BatchedExecutionDriver:
                         self._active_mtp_cache = None
                 elif self._cohort_has_mtp(req_ids):
                     mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
-                    self._active_mtp_cache = merge_qwen4_caches(mtp_caches, **limits)
+                    self._active_mtp_cache = merge_qwen4_caches(
+                        mtp_caches, paged=False, **limits
+                    )
                 else:
                     self._prune_unaligned_private_mtp(req_ids)
+                if not now_paged and not allow_paged_req:
+                    self._sync_scheduler_layout_state(req_ids, is_paged=False)
                 self._active_slot_ids = req_ids
                 return
 
             # Rebuild only after the old rectangular buffers can be released.
             self._retain_cohort((), park=True)
 
+        for sid in req_ids:
+            self._attach_leader_published_cow_pages(sid)
         caches = [self._slot_single_caches.pop(sid) for sid in req_ids]
-        self._active_cache = merge_qwen4_caches(caches, **limits)
-        if self._cohort_has_mtp(req_ids):
+        self._active_cache = merge_qwen4_caches(
+            caches, paged=paged_arg, **limits
+        )
+        now_paged = self._active_cache_is_paged()
+        if now_paged:
+            self._active_mtp_cache = None
+            self._sync_scheduler_layout_state(req_ids, is_paged=True)
+        elif self._cohort_has_mtp(req_ids):
             mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
-            self._active_mtp_cache = merge_qwen4_caches(mtp_caches, **limits)
+            self._active_mtp_cache = merge_qwen4_caches(
+                mtp_caches, paged=False, **limits
+            )
+            self._sync_scheduler_layout_state(req_ids, is_paged=False)
         else:
             self._prune_unaligned_private_mtp(req_ids)
             self._active_mtp_cache = None
+            if not allow_paged_req:
+                self._sync_scheduler_layout_state(req_ids, is_paged=False)
         self._active_slot_ids = req_ids
 
     @staticmethod
@@ -38689,7 +38818,9 @@ class _Qwen4BatchedExecutionDriver:
         leaves: list[Any] = [a for a in extra if a is not None]
         for bank in (cache, mtp_cache):
             for entry in bank or ():
-                if hasattr(entry, "kv") or getattr(entry, "is_batched_qsa", False):
+                if getattr(entry, "is_paged", False):
+                    arrays = (entry.k_pages, entry.v_pages, entry.raw_pages, entry.pooled_pages)
+                elif hasattr(entry, "kv") or getattr(entry, "is_batched_qsa", False):
                     kv_i8 = getattr(entry, "kv_i8", None)
                     if kv_i8 is not None:
                         arrays = (*kv_i8.leaves(), entry.raw_keys, entry.pooled)
@@ -38701,6 +38832,817 @@ class _Qwen4BatchedExecutionDriver:
                 leaves.extend(arr for arr in arrays if arr is not None)
         if leaves:
             mx.eval(*leaves)
+
+    def _cow_policy_scope_for_slot(self, slot: Any) -> dict[str, Any]:
+        """Compatible execution-policy and scope descriptor matching SessionBank rules."""
+        ident = self._session_bank_identity(slot)
+        gen_kw = slot.metadata.get("generation_kwargs") or {}
+        obs = slot.metadata.get("request_observability") or {}
+        raw_fp = ident.get("policy_fingerprint")
+        norm_fp = raw_fp
+        if raw_fp is not None and str(raw_fp).strip():
+            try:
+                from mtplx.session_bank import _decode_invariant_policy_fingerprint
+
+                cand = _decode_invariant_policy_fingerprint(str(raw_fp).strip())
+                if cand:
+                    norm_fp = str(cand)
+            except Exception:
+                norm_fp = str(raw_fp).strip()
+        scope = gen_kw.get("session_cache_scope") or obs.get("session_cache_scope")
+        return {
+            "policy_fingerprint": norm_fp,
+            "template_hash": ident.get("template_hash"),
+            "draft_head_identity": ident.get("draft_head_identity"),
+            "hidden_variant": ident.get("hidden_variant"),
+            "cache_scope": str(scope).strip() if scope is not None and str(scope).strip() else None,
+        }
+
+    @staticmethod
+    def _cow_token_keys_for_prefix(
+        slot: Any, vision: Any | None, plen: int
+    ) -> tuple[int, ...] | None:
+        """Return validated prefix token keys; reject keyless image-bearing prefixes."""
+        prefix_ids = slot.prompt_ids[:plen]
+        if len(prefix_ids) < plen:
+            return None
+        if vision is not None:
+            pad_id = int(vision.splice.image_pad_token_id)
+            if pad_id in prefix_ids:
+                vkeys = getattr(vision, "keys", None)
+                if vkeys is None or len(vkeys) < plen:
+                    return None
+                return tuple(vkeys[:plen])
+            if type(prefix_ids) is tuple:
+                return prefix_ids
+            return tuple(int(t) for t in prefix_ids)
+        if bool(getattr(slot, "has_image_history", False)):
+            pixel_fps = [
+                fp
+                for fp in (getattr(slot, "media_fingerprints", ()) or ())
+                if not str(fp).startswith("anchor:")
+            ]
+            if not pixel_fps:
+                return None
+        if type(prefix_ids) is tuple:
+            return prefix_ids
+        return tuple(int(t) for t in prefix_ids)
+
+    def _leader_should_publish_cow(
+        self,
+        slot: Any,
+        slot_state: Any,
+        *,
+        shared_plen: int,
+        commit_ok: bool,
+    ) -> bool:
+        """True only when COW publication is permitted and avoids redundant solo snapshots."""
+        from mtplx.batching.v3_scheduler import _slot_cache_bypassed
+
+        if _slot_cache_bypassed(getattr(slot, "metadata", None)):
+            return False
+        if not commit_ok or getattr(slot, "cow_view", None) is None:
+            return False
+        if not bool(slot_state.extra.get("commit_prompt_prefix", True)):
+            return False
+        if bool(slot_state.extra.get("keep_short_prompt", False)):
+            return False
+        plen = int(shared_plen)
+        if plen <= 0 or plen > int(slot.prompt_len):
+            return False
+        # Publish at an explicit shared prefix boundary strictly shorter than the
+        # prompt, OR when at least one live follower is waiting on this flight.
+        # Unshared solo leaders skip creating a second full prompt snapshot.
+        if plen < int(slot.prompt_len):
+            return True
+        waiter = getattr(
+            getattr(getattr(self.state, "v3_scheduler", None), "scheduler", None),
+            "prefix_waiter",
+            None,
+        )
+        ticket = getattr(slot, "prefix_ticket", None)
+        has_followers_fn = getattr(waiter, "flight_has_followers", None)
+        return bool(callable(has_followers_fn) and has_followers_fn(ticket))
+
+    def _recheck_cow_fallback_capacity(self, slot: Any) -> bool:
+        """Re-price and re-guard Qwen4 capacity after a slot drops or changes COW state."""
+        sched = getattr(
+            getattr(self.state, "v3_scheduler", None),
+            "scheduler",
+            None,
+        )
+        recheck = getattr(sched, "recheck_qwen4_slot_capacity", None)
+        if callable(recheck):
+            return bool(recheck(slot))
+        return True
+
+    def _build_qwen4_cow_checkpoint(
+        self,
+        *,
+        slot: Any,
+        cache: list[Any],
+        mtp_cache: list[Any] | None,
+        prefix_tokens: int,
+        logits: Any | None,
+        hidden: Any | None,
+        vision: Any | None,
+        matched_tokens: int,
+        page_size: int = 256,
+    ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]] | None:
+        """Build real immutable paged QSA + recurrent COW checkpoint at exact ``prefix_tokens``."""
+        import mlx.core as mx
+        from mlx_lm.models.cache import ArraysCache
+        from mtplx.batching.v3_scheduler import _slot_cache_bypassed
+        from mtplx.models.qwen4_exp import QSACache
+
+        if _slot_cache_bypassed(getattr(slot, "metadata", None)):
+            return None
+        plen = int(prefix_tokens)
+        pg = max(4, int(page_size))
+        if plen <= 0:
+            return None
+        trunk_off = self._cache_offset(cache)
+        if trunk_off != plen:
+            # Recurrent GDN/conv/PLE state is not rewindable; never publish
+            # a checkpoint whose recurrent frontier disagrees with prefix_tokens.
+            return None
+        keys = self._cow_token_keys_for_prefix(slot, vision, plen)
+        if keys is None or len(keys) < plen:
+            return None
+        if self._v3_boundary_inside_image(keys, plen):
+            return None
+
+        qsa_layers: list[tuple[int, QSACache]] = []
+        rec_layers: list[tuple[int, ArraysCache]] = []
+        for idx, entry in enumerate(cache):
+            if isinstance(entry, QSACache):
+                if getattr(entry, "_cow_parked_tail_only", False):
+                    entry.materialize_if_parked()
+                if (
+                    entry.kv.keys is None
+                    or entry.kv.values is None
+                    or entry.raw_keys is None
+                    or entry.pooled is None
+                    or int(entry.offset) < plen
+                    or int(entry.pooled_len) < (plen // max(1, int(entry.ratio)))
+                    or (pg % max(1, int(entry.ratio))) != 0
+                ):
+                    return None
+                qsa_layers.append((idx, entry))
+            elif isinstance(entry, ArraysCache):
+                rec_layers.append((idx, entry))
+        if not qsa_layers:
+            return None
+
+        mtp_qsa: list[tuple[int, QSACache]] = []
+        mtp_rec: list[tuple[int, ArraysCache]] = []
+        expected_full_mtp = max(0, plen - 1)
+        sid_int = int(getattr(slot, "slot_id", -1) or -1)
+        raw_base = self._slot_mtp_position_bases.get(sid_int)
+        if raw_base is None and mtp_cache:
+            carried = getattr(mtp_cache[0], "_mtplx_mtp_position_base", None)
+            if isinstance(carried, int) and carried >= 0:
+                raw_base = carried
+        mtp_pos_base = max(0, int(raw_base or 0))
+        mtp_off = self._cache_offset(mtp_cache) if mtp_cache is not None else None
+        # Honor the offset + position_base == plen - 1 contract (covers BOTH full
+        # draft history and 128K+ auto-windowed draft history such as 8192 + 122879).
+        mtp_aligned = (
+            mtp_cache is not None
+            and hidden is not None
+            and mtp_off is not None
+            and mtp_off >= 0
+            and (int(mtp_off) + mtp_pos_base) == expected_full_mtp
+            and self._mtp_cache_aligned_with_trunk(
+                cache,
+                mtp_cache,
+                committed_len=plen,
+                position_base=mtp_pos_base if mtp_pos_base > 0 else None,
+            )
+        )
+        mtp_tokens = int(mtp_off) if (mtp_aligned and mtp_off is not None) else 0
+        if mtp_aligned and mtp_cache is not None:
+            for idx, entry in enumerate(mtp_cache):
+                if isinstance(entry, QSACache):
+                    if getattr(entry, "_cow_parked_tail_only", False):
+                        entry.materialize_if_parked()
+                    if mtp_tokens > 0 and (
+                        entry.kv.keys is None
+                        or entry.kv.values is None
+                        or entry.raw_keys is None
+                        or int(entry.offset) < mtp_tokens
+                    ):
+                        mtp_aligned = False
+                        break
+                    mtp_qsa.append((idx, entry))
+                elif isinstance(entry, ArraysCache):
+                    mtp_rec.append((idx, entry))
+        if not mtp_aligned:
+            mtp_qsa = []
+            mtp_rec = []
+            mtp_tokens = 0
+
+        eval_leaves: list[Any] = []
+        n_pages = (plen + pg - 1) // pg
+        page_payloads: list[dict[str, Any]] = []
+        for pidx in range(n_pages):
+            t0 = pidx * pg
+            t1 = min(plen, t0 + pg)
+            n_tok = t1 - t0
+            layer_rows: list[tuple[int, Any, Any, Any, Any]] = []
+            for layer_idx, qsa in qsa_layers:
+                ratio = max(1, int(qsa.ratio))
+                bpp = pg // ratio
+                b0 = pidx * bpp
+                b1 = min(plen // ratio, b0 + bpp)
+                k_sl = mx.array(qsa.kv.keys[0, :, t0:t1, :])
+                v_sl = mx.array(qsa.kv.values[0, :, t0:t1, :])
+                r_sl = mx.array(qsa.raw_keys[0, t0:t1, :])
+                p_sl = mx.array(qsa.pooled[0, b0:b1, :]) if b1 > b0 else None
+                eval_leaves.extend((k_sl, v_sl, r_sl))
+                if p_sl is not None:
+                    eval_leaves.append(p_sl)
+                layer_rows.append((layer_idx, k_sl, v_sl, r_sl, p_sl))
+
+            mtp_rows: list[tuple[int, Any, Any, Any, Any]] = []
+            mt0 = pidx * pg
+            mt1 = min(mtp_tokens, mt0 + pg)
+            if mtp_aligned and mt1 > mt0:
+                for layer_idx, mqsa in mtp_qsa:
+                    ratio = max(1, int(mqsa.ratio))
+                    bpp = pg // ratio
+                    mb0 = pidx * bpp
+                    mb1 = min(mtp_tokens // ratio, mb0 + bpp)
+                    mk_sl = mx.array(mqsa.kv.keys[0, :, mt0:mt1, :])
+                    mv_sl = mx.array(mqsa.kv.values[0, :, mt0:mt1, :])
+                    mr_sl = mx.array(mqsa.raw_keys[0, mt0:mt1, :])
+                    mp_sl = (
+                        mx.array(mqsa.pooled[0, mb0:mb1, :])
+                        if (mqsa.pooled is not None and mb1 > mb0)
+                        else None
+                    )
+                    eval_leaves.extend((mk_sl, mv_sl, mr_sl))
+                    if mp_sl is not None:
+                        eval_leaves.append(mp_sl)
+                    mtp_rows.append((layer_idx, mk_sl, mv_sl, mr_sl, mp_sl))
+            page_payloads.append(
+                {
+                    "kind": "qwen4_qsa_pages_v1",
+                    "page_size": pg,
+                    "valid_tokens": n_tok,
+                    "mtp_valid_tokens": max(0, mt1 - mt0) if mtp_aligned else 0,
+                    "model_layers": tuple(layer_rows),
+                    "mtp_layers": tuple(mtp_rows),
+                }
+            )
+
+        model_recurrent: list[tuple[int, tuple[Any, ...]]] = []
+        for layer_idx, ac in rec_layers:
+            copied = tuple(None if a is None else mx.array(a) for a in ac.state)
+            eval_leaves.extend(a for a in copied if a is not None)
+            model_recurrent.append((layer_idx, copied))
+
+        mtp_recurrent: list[tuple[int, tuple[Any, ...]]] | None = None
+        if mtp_aligned:
+            mtp_recurrent = []
+            for layer_idx, ac in mtp_rec:
+                copied = tuple(None if a is None else mx.array(a) for a in ac.state)
+                eval_leaves.extend(a for a in copied if a is not None)
+                mtp_recurrent.append((layer_idx, copied))
+
+        logits_snap = mx.array(logits.reshape(1, 1, -1)) if logits is not None else None
+        hidden_snap = mx.array(hidden.reshape(1, 1, -1)) if hidden is not None else None
+        if logits_snap is not None:
+            eval_leaves.append(logits_snap)
+        if hidden_snap is not None:
+            eval_leaves.append(hidden_snap)
+        if eval_leaves:
+            mx.eval(*eval_leaves)
+
+        aux_snapshot: dict[str, Any] = {
+            "kind": "qwen4_cow_aux_v1",
+            "matched_prefix_tokens": int(matched_tokens),
+            "prefix_tokens": plen,
+            "page_size": pg,
+            "token_keys": keys if (type(keys) is tuple and len(keys) == plen) else tuple(keys[:plen]),
+            "has_vision": bool(vision is not None),
+            "policy_scope": self._cow_policy_scope_for_slot(slot),
+            "model_recurrent": tuple(model_recurrent),
+            "mtp_recurrent": tuple(mtp_recurrent) if mtp_recurrent is not None else None,
+            "mtp_tokens": int(mtp_tokens) if mtp_aligned else None,
+            "mtp_position_base": int(mtp_pos_base) if mtp_aligned else None,
+            "logits": logits_snap,
+            "hidden": hidden_snap,
+        }
+        return tuple(page_payloads), aux_snapshot
+
+    def _validate_qwen4_cow_candidate(
+        self,
+        *,
+        slot: Any,
+        slot_has_mtp: bool,
+        vision: Any | None,
+        win_tokens: int,
+    ) -> tuple[int, bool]:
+        """Validate a leased COW checkpoint WITHOUT allocating caches or consuming bank leases.
+
+        Returns ``(valid_prefix_len, cow_was_rejected)``. Closes invalid or bypassed
+        ``cow_view`` immediately so callers know to recheck capacity before fallback.
+        """
+        from mtplx.batching.v3_scheduler import _slot_cache_bypassed
+
+        cow_view = getattr(slot, "cow_view", None)
+        lease = getattr(cow_view, "lease", None) if cow_view is not None else None
+        if lease is None or getattr(lease, "released", True):
+            return 0, False
+
+        def _reject() -> tuple[int, bool]:
+            if cow_view is not None:
+                try:
+                    cow_view.close()
+                except Exception:
+                    pass
+                slot.cow_view = None
+            return 0, True
+
+        if _slot_cache_bypassed(getattr(slot, "metadata", None)):
+            return _reject()
+        try:
+            ckpt = lease.checkpoint
+            if not ckpt.verify_integrity():
+                return _reject()
+            aux = ckpt.aux_snapshot
+            if not isinstance(aux, Mapping) or aux.get("kind") != "qwen4_cow_aux_v1":
+                return _reject()
+            prefix_len = int(aux.get("prefix_tokens", 0) or 0)
+            pg = int(aux.get("page_size", 256) or 256)
+            if prefix_len <= 0 or prefix_len > int(slot.prompt_len) or pg <= 0:
+                return _reject()
+            expected_pages = (prefix_len + pg - 1) // pg
+            if len(ckpt.pages) != expected_pages:
+                return _reject()
+            keys = self._cow_token_keys_for_prefix(slot, vision, prefix_len)
+            if keys is None or len(keys) < prefix_len:
+                return _reject()
+            if tuple(keys[:prefix_len]) != tuple(aux.get("token_keys") or ()):
+                return _reject()
+            if self._v3_boundary_inside_image(keys, prefix_len):
+                return _reject()
+            saved_scope = aux.get("policy_scope")
+            if isinstance(saved_scope, Mapping):
+                cur_scope = self._cow_policy_scope_for_slot(slot)
+                for sk in (
+                    "policy_fingerprint",
+                    "template_hash",
+                    "draft_head_identity",
+                    "hidden_variant",
+                    "cache_scope",
+                ):
+                    if saved_scope.get(sk) != cur_scope.get(sk):
+                        return _reject()
+            exact_full = prefix_len >= int(slot.prompt_len)
+            if exact_full and aux.get("logits") is None:
+                return _reject()
+            total_mtp_page_toks = 0
+            for sp in ckpt.pages:
+                pl = sp.read()
+                if not isinstance(pl, Mapping) or pl.get("kind") != "qwen4_qsa_pages_v1":
+                    return _reject()
+                total_mtp_page_toks += int(pl.get("mtp_valid_tokens", 0) or 0)
+
+            if slot_has_mtp:
+                expected_prefix_mtp = max(0, prefix_len - 1)
+                suffix_rows = 0 if exact_full else max(0, int(slot.prompt_len) - prefix_len)
+                max_retained = (
+                    max(0, int(win_tokens) - suffix_rows)
+                    if int(win_tokens) > 0
+                    else expected_prefix_mtp
+                )
+                if max_retained > 0 and expected_prefix_mtp > 0:
+                    # Follower requires aligned draft history from the checkpoint.
+                    # Decline BEFORE credit if draft state is absent or too short!
+                    stored_mtp_tokens = aux.get("mtp_tokens")
+                    stored_pos_base = aux.get("mtp_position_base")
+                    if (
+                        aux.get("mtp_recurrent") is None
+                        or aux.get("hidden") is None
+                        or stored_mtp_tokens is None
+                        or stored_pos_base is None
+                    ):
+                        return _reject()
+                    s_toks = int(stored_mtp_tokens)
+                    s_base = int(stored_pos_base)
+                    required_rows = min(max_retained, expected_prefix_mtp)
+                    if (
+                        s_toks < required_rows
+                        or (s_toks + s_base) != expected_prefix_mtp
+                        or total_mtp_page_toks < s_toks
+                    ):
+                        return _reject()
+                    if int(win_tokens) <= 0 and (s_base != 0 or s_toks != expected_prefix_mtp):
+                        return _reject()
+            return prefix_len, False
+        except Exception as exc:
+            LOGGER.warning("Qwen4 COW candidate rejected for slot %s: %s", slot.slot_id, exc)
+            return _reject()
+
+    def _try_restore_qwen4_cow_prefix(
+        self,
+        *,
+        slot: Any,
+        slot_state: Any,
+        slot_has_mtp: bool,
+        vision: Any | None,
+        win_tokens: int,
+    ) -> tuple[list[Any], list[Any] | None, int, Any | None, Any | None] | None:
+        """Validate and restore an immutable COW prefix checkpoint for ``slot``.
+
+        On any integrity, key, vision, policy, draft-window, or payload failure,
+        closes the invalid ``cow_view`` and returns ``None`` so the caller rechecks
+        capacity and falls back safely without skipping any prompt tokens.
+        """
+        import mlx.core as mx
+        from mlx_lm.models.cache import ArraysCache
+        from mtplx.models.qwen4_exp import PagedQSAPage, QSACache
+
+        valid_len, _ = self._validate_qwen4_cow_candidate(
+            slot=slot,
+            slot_has_mtp=slot_has_mtp,
+            vision=vision,
+            win_tokens=win_tokens,
+        )
+        if valid_len <= 0:
+            return None
+        cow_view = getattr(slot, "cow_view", None)
+        lease = getattr(cow_view, "lease", None) if cow_view is not None else None
+        if lease is None or getattr(lease, "released", True):
+            return None
+
+        def _reject() -> None:
+            if cow_view is not None:
+                try:
+                    cow_view.close()
+                except Exception:
+                    pass
+                slot.cow_view = None
+
+        try:
+            ckpt = lease.checkpoint
+            aux = ckpt.aux_snapshot
+            prefix_len = int(aux.get("prefix_tokens", 0) or 0)
+            pg = int(aux.get("page_size", 256) or 256)
+            expected_pages = (prefix_len + pg - 1) // pg
+            exact_full = prefix_len >= int(slot.prompt_len)
+            logits_snap = aux.get("logits")
+            hidden_snap = aux.get("hidden")
+
+            cache = self.model.make_cache()
+            cid = int(ckpt.checkpoint_id)
+            by_layer: dict[int, list[tuple[int, int, Any, Any, Any, Any]]] = {}
+            mtp_by_layer: dict[int, list[tuple[int, int, Any, Any, Any, Any]]] = {}
+            for sp in ckpt.pages:
+                pl = sp.read()
+                vtok = int(pl.get("valid_tokens", 0) or 0)
+                mvtok = int(pl.get("mtp_valid_tokens", 0) or 0)
+                for layer_idx, k_sl, v_sl, r_sl, p_sl in pl.get("model_layers", ()):
+                    by_layer.setdefault(int(layer_idx), []).append(
+                        (int(sp.physical_page_id), vtok, k_sl, v_sl, r_sl, p_sl)
+                    )
+                for layer_idx, mk_sl, mv_sl, mr_sl, mp_sl in pl.get("mtp_layers", ()):
+                    mtp_by_layer.setdefault(int(layer_idx), []).append(
+                        (int(sp.physical_page_id), mvtok, mk_sl, mv_sl, mr_sl, mp_sl)
+                    )
+
+            for layer_idx, entry in enumerate(cache):
+                if isinstance(entry, QSACache):
+                    parts = by_layer.get(layer_idx)
+                    if not parts or len(parts) != expected_pages:
+                        _reject()
+                        return None
+                    full_cow: list[PagedQSAPage] = []
+                    for phys_pid, vtok, k_sl, v_sl, r_sl, p_sl in parts:
+                        if vtok == pg and p_sl is not None:
+                            full_cow.append(
+                                PagedQSAPage(
+                                    key=(cid, phys_pid),
+                                    page_size=pg,
+                                    valid_tokens=pg,
+                                    keys=k_sl,
+                                    values=v_sl,
+                                    raw_keys=r_sl,
+                                    pooled=p_sl,
+                                )
+                            )
+                        else:
+                            break
+                    if exact_full and full_cow and not slot_has_mtp:
+                        # Exact non-speculative COW hit skips suffix prefill entirely:
+                        # store directly as page-backed tail-only (zero dense prefix copy!).
+                        n_sh = len(full_cow)
+                        tail_parts = parts[n_sh:]
+                        ratio = max(1, int(entry.ratio))
+                        nb_total = prefix_len // ratio
+                        if tail_parts:
+                            k_t = mx.concatenate([p[2] for p in tail_parts], axis=1)[None]
+                            v_t = mx.concatenate([p[3] for p in tail_parts], axis=1)[None]
+                            r_t = mx.concatenate([p[4] for p in tail_parts], axis=0)[None]
+                            p_t_list = [p[5] for p in tail_parts if p[5] is not None]
+                            p_t = (
+                                mx.concatenate(p_t_list, axis=0)[None]
+                                if p_t_list
+                                else mx.zeros(
+                                    (1, 0, int(full_cow[0].pooled.shape[-1])),
+                                    dtype=full_cow[0].pooled.dtype,
+                                )
+                            )
+                        else:
+                            k_t = mx.zeros(
+                                (1, int(full_cow[0].keys.shape[0]), 0, int(full_cow[0].keys.shape[-1])),
+                                dtype=full_cow[0].keys.dtype,
+                            )
+                            v_t = mx.zeros(
+                                (1, int(full_cow[0].values.shape[0]), 0, int(full_cow[0].values.shape[-1])),
+                                dtype=full_cow[0].values.dtype,
+                            )
+                            r_t = mx.zeros(
+                                (1, 0, int(full_cow[0].raw_keys.shape[-1])),
+                                dtype=full_cow[0].raw_keys.dtype,
+                            )
+                            p_t = mx.zeros(
+                                (1, 0, int(full_cow[0].pooled.shape[-1])),
+                                dtype=full_cow[0].pooled.dtype,
+                            )
+                        entry.kv.keys = k_t
+                        entry.kv.values = v_t
+                        entry.kv.offset = prefix_len
+                        entry.raw_keys = r_t
+                        entry.pooled = p_t
+                        entry.pooled_len = nb_total
+                        entry.pooled_f32_t = None
+                        entry._cow_prefix_pages = tuple(full_cow)
+                        entry._cow_parked_tail_only = True
+                    else:
+                        k_cat = mx.concatenate([p[2] for p in parts], axis=1)[None]
+                        v_cat = mx.concatenate([p[3] for p in parts], axis=1)[None]
+                        r_cat = mx.concatenate([p[4] for p in parts], axis=0)[None]
+                        p_slices = [p[5] for p in parts if p[5] is not None]
+                        p_cat = mx.concatenate(p_slices, axis=0)[None] if p_slices else None
+                        entry.state = (k_cat, v_cat, r_cat, p_cat)
+                        entry._cow_prefix_pages = tuple(full_cow) if full_cow else None
+
+            rec_map = dict(aux.get("model_recurrent") or ())
+            for layer_idx, entry in enumerate(cache):
+                if isinstance(entry, ArraysCache):
+                    saved_state = rec_map.get(layer_idx)
+                    if saved_state is None or len(saved_state) != len(entry.state):
+                        _reject()
+                        return None
+                    for s_idx, arr in enumerate(saved_state):
+                        entry[s_idx] = None if arr is None else mx.array(arr)
+
+            mtp_cache: list[Any] | None = None
+            sid = int(slot.slot_id)
+            if slot_has_mtp:
+                expected_prefix_mtp = max(0, prefix_len - 1)
+                suffix_rows = 0 if exact_full else max(0, int(slot.prompt_len) - prefix_len)
+                max_retained = (
+                    max(0, int(win_tokens) - suffix_rows)
+                    if int(win_tokens) > 0
+                    else expected_prefix_mtp
+                )
+                if int(win_tokens) > 0 and max_retained == 0:
+                    # Remaining suffix alone covers the full trailing draft window
+                    # (e.g. short shared prefix before the 128K draft window starts).
+                    _win_start_tok = max(1, int(slot.prompt_len) - int(win_tokens))
+                    mtp_cache = self.model.make_mtp_cache()
+                    slot_state.extra["_mtp_window_start_tok"] = _win_start_tok
+                    if prefix_len < _win_start_tok:
+                        slot_state.extra.pop("_prefill_prev_widened", None)
+                    elif hidden_snap is not None:
+                        slot_state.extra["_prefill_prev_widened"] = mx.contiguous(
+                            hidden_snap.reshape(1, 1, -1)
+                        )
+                    self._set_slot_mtp_position_base(sid, mtp_cache, _win_start_tok - 1)
+                elif expected_prefix_mtp == 0:
+                    mtp_cache = self.model.make_mtp_cache()
+                    if hidden_snap is not None:
+                        slot_state.extra["_prefill_prev_widened"] = mx.contiguous(
+                            hidden_snap.reshape(1, 1, -1)
+                        )
+                    self._set_slot_mtp_position_base(sid, mtp_cache, 0)
+                    slot_state.extra["_mtp_window_start_tok"] = 1
+                else:
+                    stored_mtp_tokens = int(aux.get("mtp_tokens") or 0)
+                    stored_pos_base = int(aux.get("mtp_position_base") or 0)
+                    if (
+                        aux.get("mtp_recurrent") is None
+                        or hidden_snap is None
+                        or (stored_mtp_tokens + stored_pos_base) != expected_prefix_mtp
+                    ):
+                        _reject()
+                        return None
+                    mtp_cache = self.model.make_mtp_cache()
+                    mtp_ok = True
+                    for layer_idx, entry in enumerate(mtp_cache):
+                        if isinstance(entry, QSACache):
+                            mparts = mtp_by_layer.get(layer_idx)
+                            if stored_mtp_tokens > 0:
+                                if not mparts:
+                                    mtp_ok = False
+                                    break
+                                mk_cat = mx.concatenate([p[2] for p in mparts], axis=1)[None]
+                                mv_cat = mx.concatenate([p[3] for p in mparts], axis=1)[None]
+                                mr_cat = mx.concatenate([p[4] for p in mparts], axis=0)[None]
+                                mp_slices = [p[5] for p in mparts if p[5] is not None]
+                                mp_cat = mx.concatenate(mp_slices, axis=0)[None] if mp_slices else None
+                                entry.state = (mk_cat, mv_cat, mr_cat, mp_cat)
+                                if int(entry.offset) != stored_mtp_tokens:
+                                    mtp_ok = False
+                                    break
+                    mrec_map = dict(aux.get("mtp_recurrent") or ())
+                    if mtp_ok:
+                        for layer_idx, entry in enumerate(mtp_cache):
+                            if isinstance(entry, ArraysCache):
+                                saved_state = mrec_map.get(layer_idx)
+                                if saved_state is None or len(saved_state) != len(entry.state):
+                                    mtp_ok = False
+                                    break
+                                for s_idx, arr in enumerate(saved_state):
+                                    entry[s_idx] = None if arr is None else mx.array(arr)
+                    if not mtp_ok:
+                        _reject()
+                        return None
+                    mtp_off_now = self._cache_offset(mtp_cache)
+                    if mtp_off_now is None:
+                        _reject()
+                        return None
+                    if int(win_tokens) > 0 and int(mtp_off_now) > max_retained:
+                        from mtplx.generation import _window_restored_mtp_history_cache
+
+                        mtp_cache, _dropped = _window_restored_mtp_history_cache(
+                            self._window_runtime_shim(),
+                            mtp_cache,
+                            max_rows=max_retained,
+                            mtp_position_mode="cache",
+                        )
+                        mtp_off_now = self._cache_offset(mtp_cache)
+                        if mtp_off_now is None:
+                            _reject()
+                            return None
+                    retained_base = max(0, expected_prefix_mtp - int(mtp_off_now))
+                    if (int(mtp_off_now) + retained_base) != expected_prefix_mtp:
+                        _reject()
+                        return None
+                    self._set_slot_mtp_position_base(sid, mtp_cache, retained_base)
+                    if not self._mtp_cache_aligned_with_trunk(
+                        cache,
+                        mtp_cache,
+                        committed_len=prefix_len,
+                        position_base=retained_base if retained_base > 0 else None,
+                    ):
+                        self._slot_mtp_position_bases.pop(sid, None)
+                        _reject()
+                        return None
+                    slot_state.extra["_prefill_prev_widened"] = mx.contiguous(
+                        hidden_snap.reshape(1, 1, -1)
+                    )
+                    slot_state.extra["_mtp_window_start_tok"] = 1
+
+            return cache, mtp_cache, prefix_len, logits_snap, hidden_snap
+        except Exception as exc:
+            LOGGER.warning("Qwen4 COW prefix restore rejected for slot %s: %s", slot.slot_id, exc)
+            _reject()
+            return None
+
+    def _extract_slot_cow_pages_by_layer(
+        self, sid: int
+    ) -> tuple[dict[int, list[Any]], dict[int, list[Any]], int] | None:
+        """Resolve full immutable COW prefix pages owned or restored by ``sid``."""
+        from mtplx.models.qwen4_exp import PagedQSAPage
+
+        slot = self._live_slots.get(sid)
+        if slot is None:
+            return None
+        meta = getattr(slot, "metadata", None)
+        ckpt = None
+        private_pages: Mapping[int, Any] | None = None
+        if isinstance(meta, Mapping):
+            pub = meta.get("_published_cow_checkpoint")
+            pub_lease = meta.get("_published_cow_lease")
+            if pub is not None and (pub_lease is None or not getattr(pub_lease, "released", True)):
+                ckpt = pub
+        if ckpt is None:
+            cow_view = getattr(slot, "cow_view", None)
+            lease = getattr(cow_view, "lease", None) if cow_view is not None else None
+            if (
+                lease is not None
+                and not getattr(lease, "released", True)
+                and isinstance(meta, Mapping)
+                and bool(meta.get("cow_prefix_hit"))
+            ):
+                ckpt = lease.checkpoint
+                private_pages = getattr(cow_view, "_private_pages", None) or {}
+        if ckpt is None:
+            return None
+        cid = int(ckpt.checkpoint_id)
+        pg = int(ckpt.page_size_tokens)
+        by_layer: dict[int, list[PagedQSAPage]] = {}
+        mtp_by_layer: dict[int, list[PagedQSAPage]] = {}
+        for sp in ckpt.pages:
+            if private_pages and int(sp.page_index) in private_pages:
+                break
+            pl = sp.read()
+            if not isinstance(pl, Mapping) or pl.get("kind") != "qwen4_qsa_pages_v1":
+                return None
+            vtok = int(pl.get("valid_tokens", 0) or 0)
+            mvtok = int(pl.get("mtp_valid_tokens", 0) or 0)
+            if vtok != pg:
+                break
+            for layer_idx, k_sl, v_sl, r_sl, p_sl in pl.get("model_layers", ()):
+                if p_sl is not None:
+                    by_layer.setdefault(int(layer_idx), []).append(
+                        PagedQSAPage(
+                            key=(cid, int(sp.physical_page_id)),
+                            page_size=pg,
+                            valid_tokens=pg,
+                            keys=k_sl,
+                            values=v_sl,
+                            raw_keys=r_sl,
+                            pooled=p_sl,
+                        )
+                    )
+            if mvtok == pg:
+                for layer_idx, mk_sl, mv_sl, mr_sl, mp_sl in pl.get("mtp_layers", ()):
+                    if mp_sl is not None:
+                        mtp_by_layer.setdefault(int(layer_idx), []).append(
+                            PagedQSAPage(
+                                key=(cid, int(sp.physical_page_id)),
+                                page_size=pg,
+                                valid_tokens=pg,
+                                keys=mk_sl,
+                                values=mv_sl,
+                                raw_keys=mr_sl,
+                                pooled=mp_sl,
+                            )
+                        )
+        if not by_layer and not mtp_by_layer:
+            return None
+        return by_layer, mtp_by_layer, pg
+
+    def _attach_cow_pages_to_active_batch(self, active_ids: Sequence[int]) -> None:
+        """Ensure active slots in a contiguous BatchedQSACache carry their COW prefix pages."""
+        from mtplx.models.qwen4_exp import BatchedQSACache
+
+        if not self._active_cache or self._active_cache_is_paged():
+            return
+        for idx, sid in enumerate(active_ids):
+            needs_attach = any(
+                isinstance(entry, BatchedQSACache)
+                and not entry.is_paged
+                and not entry._valid_slot_cow_pages(idx)
+                for entry in self._active_cache
+            )
+            if not needs_attach:
+                continue
+            resolved = self._extract_slot_cow_pages_by_layer(int(sid))
+            if resolved is None:
+                continue
+            by_layer, _, pg = resolved
+            for layer_idx, entry in enumerate(self._active_cache):
+                if (
+                    isinstance(entry, BatchedQSACache)
+                    and not entry.is_paged
+                    and idx < len(entry._slot_cow_prefix_pages)
+                    and not entry._valid_slot_cow_pages(idx)
+                ):
+                    pages = by_layer.get(layer_idx)
+                    if pages and int(entry.offsets[idx]) >= len(pages) * pg:
+                        entry._slot_cow_prefix_pages[idx] = tuple(pages)
+                        entry._slot_cow_prefix_pages[idx] = entry._valid_slot_cow_pages(idx) or None
+
+    def _attach_leader_published_cow_pages(self, sid: int) -> None:
+        """Bind a slot's published or leased immutable COW page keys onto its single cache."""
+        from mtplx.models.qwen4_exp import QSACache
+
+        cache = self._slot_single_caches.get(sid)
+        if cache is None:
+            return
+        resolved = self._extract_slot_cow_pages_by_layer(sid)
+        if resolved is None:
+            return
+        by_layer, mtp_by_layer, pg = resolved
+        for layer_idx, entry in enumerate(cache):
+            if isinstance(entry, QSACache) and not entry._cow_prefix_pages:
+                pages = by_layer.get(layer_idx)
+                if pages and int(entry.offset) >= len(pages) * pg:
+                    entry._cow_prefix_pages = tuple(pages)
+        mtp_cache = self._slot_single_mtp_caches.get(sid)
+        if mtp_cache is not None:
+            for layer_idx, entry in enumerate(mtp_cache):
+                if isinstance(entry, QSACache) and not entry._cow_prefix_pages:
+                    mpages = mtp_by_layer.get(layer_idx)
+                    if mpages and int(entry.offset) >= len(mpages) * pg:
+                        entry._cow_prefix_pages = tuple(mpages)
 
     def _record_coalesced_restore(self, tokens: int) -> None:
         if tokens <= 0:
@@ -38882,16 +39824,47 @@ class _Qwen4BatchedExecutionDriver:
             )
             commit_elapsed_s = max(0.0, time.perf_counter() - commit_started)
 
+        prefix_payloads: Sequence[Any] | None = None
         prefix_aux = None
         if is_unpublished_leader:
             shared_plen = int(getattr(slot, "shared_prefix_tokens", 0) or 0)
             pre_restored = int(getattr(slot, "prefix_restored_tokens", 0) or 0)
-            matched_tokens = (
-                max(0, min(int(slot.prompt_len), shared_plen) - pre_restored)
-                if bank_entry is not None
-                else 0
+            matched_tokens = max(0, min(int(slot.prompt_len), shared_plen) - pre_restored)
+            can_publish_cow = (
+                int(slot.prompt_len) == shared_plen
+                and self._leader_should_publish_cow(
+                    slot,
+                    slot_state,
+                    shared_plen=shared_plen,
+                    commit_ok=commit_prompt_boundary,
+                )
             )
-            prefix_aux = {"matched_prefix_tokens": matched_tokens}
+            cow_pub = None
+            if can_publish_cow:
+                cow_pub = self._build_qwen4_cow_checkpoint(
+                    slot=slot,
+                    cache=cache,
+                    mtp_cache=mtp_cache,
+                    prefix_tokens=shared_plen,
+                    logits=logits_last,
+                    hidden=pw,
+                    vision=vision,
+                    matched_tokens=matched_tokens,
+                )
+            if cow_pub is not None:
+                prefix_payloads, prefix_aux = cow_pub
+            else:
+                prefix_payloads = ()
+                prefix_aux = {"matched_prefix_tokens": matched_tokens if bank_entry is not None else 0}
+
+        if not finished and not self._has_mtp(slot):
+            compacted = False
+            for entry in cache or ():
+                compact_fn = getattr(entry, "compact_to_parked_tail", None)
+                if callable(compact_fn) and compact_fn():
+                    compacted = True
+            if compacted:
+                self._materialize_cache_leaves(cache, None)
 
         total_non_compute = max(0.0, float(non_compute_elapsed_s)) + commit_elapsed_s
         compute_elapsed_s = (
@@ -38903,7 +39876,7 @@ class _Qwen4BatchedExecutionDriver:
             tokens_consumed=int(tokens_consumed),
             done_prefill=True,
             first_token_emitted=first_emitted,
-            prefix_page_payloads=() if is_unpublished_leader else None,
+            prefix_page_payloads=prefix_payloads,
             prefix_aux_snapshot=prefix_aux,
             finished=finished,
             stop_reason=stop_reason,
@@ -38955,8 +39928,12 @@ class _Qwen4BatchedExecutionDriver:
                 and int(slot.prompt_tokens_done) == 0
                 and first_prefill
             ):
+                from mtplx.batching.v3_scheduler import _slot_cache_bypassed
+                from mtplx.engine.contracts import StopReason
+
                 slot_state.extra["_session_restore_attempted"] = True
-                bank = self._resolve_session_bank(slot)
+                cache_bypassed = _slot_cache_bypassed(getattr(slot, "metadata", None))
+                bank = None if cache_bypassed else self._resolve_session_bank(slot)
                 gen_kw = slot.metadata.get("generation_kwargs") or {}
                 if gen_kw.get("vision_splice") is not None:
                     from mtplx.batching.qwen4_vision import VisionPrompt
@@ -38968,11 +39945,15 @@ class _Qwen4BatchedExecutionDriver:
                 slot_state.extra["session_bank"] = bank
                 identity = self._session_bank_identity(slot)
                 slot_state.extra["session_bank_identity"] = identity
-                slot_state.extra["commit_prompt_prefix"] = bool(
-                    gen_kw.get("commit_prompt_prefix_to_bank", True)
+                slot_state.extra["commit_prompt_prefix"] = (
+                    False
+                    if cache_bypassed
+                    else bool(gen_kw.get("commit_prompt_prefix_to_bank", True))
                 )
-                slot_state.extra["commit_final_state"] = bool(
-                    gen_kw.get("commit_final_state_to_bank", True)
+                slot_state.extra["commit_final_state"] = (
+                    False
+                    if cache_bypassed
+                    else bool(gen_kw.get("commit_final_state_to_bank", True))
                 )
                 _gen_capture_final = gen_kw.get("capture_final_state")
                 slot_state.extra["capture_final_state"] = (
@@ -38981,11 +39962,24 @@ class _Qwen4BatchedExecutionDriver:
                     else (bool(_gen_capture_final) and bank is not None)
                 )
                 runtime = getattr(self.state, "runtime", None)
+                # 1. Validate any leased COW prefix WITHOUT allocating or consuming
+                # a SessionBank lease yet, so a longer warm RAM/SSD/retry entry can
+                # ALWAYS beat a shorter COW shared prefix!
+                cow_cand_len, cow_was_rejected = self._validate_qwen4_cow_candidate(
+                    slot=slot,
+                    slot_has_mtp=slot_has_mtp,
+                    vision=vision,
+                    win_tokens=_win_tokens,
+                )
+                # 2. If SessionBank is active and COW is not already a 100% exact
+                # full-prompt hit, check retry + RAM + SSD for a strictly longer
+                # usable state BEFORE installing COW!
                 if (
                     bank is not None
                     and runtime is not None
                     and callable(getattr(bank, "restore", None))
                     and len(slot.prompt_ids) >= 1
+                    and cow_cand_len < int(slot.prompt_len)
                 ):
                     keys = vision.keys if vision is not None else list(slot.prompt_ids)
                     # Short streams skip the standalone prompt write. A retry can
@@ -39052,8 +40046,9 @@ class _Qwen4BatchedExecutionDriver:
                                             max_prompt_len=int(slot.prompt_len),
                                             expected_point=len(keys),
                                         )
-                                        if prefix_len <= 0:
+                                        if prefix_len <= cow_cand_len:
                                             restored = None
+                                            prefix_len = 0
                                         else:
                                             restored_via_retry = True
                                 except Exception as exc:
@@ -39068,8 +40063,9 @@ class _Qwen4BatchedExecutionDriver:
                                             max_prompt_len=int(slot.prompt_len),
                                             expected_point=len(keys),
                                         )
-                                        if prefix_len <= 0:
+                                        if prefix_len <= cow_cand_len:
                                             restored = None
+                                            prefix_len = 0
                                         else:
                                             restored_via_retry = True
                                 except Exception as exc:
@@ -39084,18 +40080,34 @@ class _Qwen4BatchedExecutionDriver:
                                         bank=bank,
                                         slot_has_mtp=slot_has_mtp,
                                         identity=identity,
+                                        min_prefix_tokens=cow_cand_len,
                                     )
                                 except Exception:
                                     restored = None
                                     prefix_len = 0
                     finally:
                         self._active_donor_holds.pop(sid, None)
-                    if restored is not None and prefix_len > 0:
+                    if restored is not None and prefix_len > cow_cand_len:
                         exact_full = prefix_len >= int(slot.prompt_len)
                         can_use = (
                             (not exact_full and prefix_len > 0)
                             or (exact_full and restored.logits is not None)
                         )
+                        if can_use and cow_cand_len > 0 and getattr(slot, "cow_view", None) is not None:
+                            # Switching from shared COW to an unshared bank restore:
+                            # reprice before releasing COW; keep COW if bank won't fit!
+                            saved_cow_view = slot.cow_view
+                            slot.cow_view = None
+                            if self._recheck_cow_fallback_capacity(slot):
+                                try:
+                                    saved_cow_view.close()
+                                except Exception:
+                                    pass
+                                slot.metadata.pop("_cow_pending_prefix_tokens", None)
+                                cow_cand_len = 0
+                            else:
+                                slot.cow_view = saved_cow_view
+                                can_use = False
                         if can_use:
                             cache = restored.cache
                             self._slot_single_caches[sid] = cache
@@ -39238,6 +40250,7 @@ class _Qwen4BatchedExecutionDriver:
                                     # pending token must pass the target once.
                                     slot_state.extra["seed_mtp_at"] = prefix_len
                             slot.prefix_restored_tokens = prefix_len
+                            slot.metadata.pop("_cow_coalesced_pending_tokens", None)
                             if not restored_via_retry:
                                 coalesced_hint = int(
                                     slot.metadata.get("_coalesced_prefix_tokens", 0) or 0
@@ -39270,10 +40283,98 @@ class _Qwen4BatchedExecutionDriver:
                                     cache,
                                     mtp_cache,
                                 )
-                    elif getattr(bank, "last_miss_reason", None):
+                    elif getattr(bank, "last_miss_reason", None) and cow_cand_len <= 0:
                         slot.metadata["cache_miss_reason"] = str(bank.last_miss_reason)
 
+                # 3. Install validated page-backed COW shared prefix if no longer
+                # warm bank restore won above.
+                if cache is None and cow_cand_len > 0:
+                    cow_restored = self._try_restore_qwen4_cow_prefix(
+                        slot=slot,
+                        slot_state=slot_state,
+                        slot_has_mtp=slot_has_mtp,
+                        vision=vision,
+                        win_tokens=_win_tokens,
+                    )
+                    if cow_restored is not None:
+                        cache, mtp_cache, cow_prefix_len, cow_logits, cow_hidden = cow_restored
+                        self._slot_single_caches[sid] = cache
+                        if mtp_cache is not None:
+                            self._slot_single_mtp_caches[sid] = mtp_cache
+                        slot.prefix_restored_tokens = cow_prefix_len
+                        slot.prefix_matched_tokens = cow_prefix_len
+                        slot.prompt_tokens_done = cow_prefix_len
+                        slot.committed_base_offset = cow_prefix_len
+                        slot_state.prompt_tokens_done = cow_prefix_len
+                        slot_state.kv_len = max(slot_state.kv_len, cow_prefix_len)
+                        slot_state.pos_start = max(slot_state.pos_start, cow_prefix_len)
+                        slot.metadata["cow_prefix_hit"] = True
+                        slot.metadata["session_cache_hit"] = True
+                        slot.metadata["session_cache_source"] = "cow_prefix"
+                        slot.metadata["session_restore_mode"] = "cow_paged"
+                        slot.metadata.pop("_cow_pending_prefix_tokens", None)
+                        sched_obj = self._scheduler_obj()
+                        confirm_fn = getattr(sched_obj, "confirm_qwen4_cow_validated", None)
+                        if callable(confirm_fn):
+                            confirm_fn(slot)
+                        coalesced_pending = int(
+                            slot.metadata.pop("_cow_coalesced_pending_tokens", 0) or 0
+                        )
+                        if coalesced_pending > 0:
+                            coalesced_credit = min(cow_prefix_len, coalesced_pending)
+                        cow_exact_full = cow_prefix_len >= int(slot.prompt_len)
+                        slot_state.extra["_restored_exact"] = cow_exact_full
+                        if cow_exact_full and cow_logits is not None:
+                            restored_exact_payload = (
+                                cow_logits,
+                                cow_hidden,
+                                cache,
+                                mtp_cache,
+                            )
+                    else:
+                        cow_was_rejected = True
+
+                # 4. If a previously leased COW attachment failed validation, recheck
+                # capacity + growth_guard BEFORE falling back to unshared/cold buffers!
+                if cache is None and cow_was_rejected:
+                    slot.metadata.pop("_cow_coalesced_pending_tokens", None)
+                    slot.metadata.pop("_cow_pending_prefix_tokens", None)
+                    if not self._recheck_cow_fallback_capacity(slot):
+                        slot.metadata["memory_stop"] = {
+                            "reason": "qwen4_cow_fallback_refused",
+                            "completion_tokens": 0,
+                        }
+                        return V3PrefillStepResult(
+                            tokens_consumed=0,
+                            done_prefill=True,
+                            first_token_emitted=False,
+                            finished=True,
+                            stop_reason=StopReason.MEMORY_STOP,
+                        )
+                elif cache is not None and cow_was_rejected:
+                    # Bank restore succeeded after COW rejection; still recheck capacity!
+                    if not self._recheck_cow_fallback_capacity(slot):
+                        self._slot_single_caches.pop(sid, None)
+                        self._slot_single_mtp_caches.pop(sid, None)
+                        slot.prefix_restored_tokens = 0
+                        slot.prefix_matched_tokens = 0
+                        slot.prompt_tokens_done = 0
+                        slot.committed_base_offset = 0
+                        slot.metadata["memory_stop"] = {
+                            "reason": "qwen4_cow_fallback_refused",
+                            "completion_tokens": 0,
+                        }
+                        return V3PrefillStepResult(
+                            tokens_consumed=0,
+                            done_prefill=True,
+                            first_token_emitted=False,
+                            finished=True,
+                            stop_reason=StopReason.MEMORY_STOP,
+                        )
+
             if cache is None:
+                slot.metadata.pop("_cow_coalesced_pending_tokens", None)
+                slot.metadata.pop("_cow_pending_prefix_tokens", None)
                 cache = self.model.make_cache()
                 self._slot_single_caches[sid] = cache
                 if slot_has_mtp:
@@ -39531,20 +40632,44 @@ class _Qwen4BatchedExecutionDriver:
         compute_elapsed_s = max(
             0.0, (time.perf_counter() - compute_start_s) - commit_elapsed_s
         )
+        prefix_payloads: Sequence[Any] | None = None
         prefix_aux = None
         if leader_hit_boundary:
             pre_restored = int(getattr(slot, "prefix_restored_tokens", 0) or 0)
-            matched_tokens = (
-                max(0, shared_boundary - pre_restored)
-                if bank_entry is not None
-                else 0
+            matched_tokens = max(0, shared_boundary - pre_restored)
+            can_publish_cow = (
+                end == shared_boundary
+                and self._leader_should_publish_cow(
+                    slot,
+                    slot_state,
+                    shared_plen=shared_boundary,
+                    commit_ok=True,
+                )
             )
-            prefix_aux = {"matched_prefix_tokens": matched_tokens}
+            cow_pub = None
+            if can_publish_cow:
+                cow_pub = self._build_qwen4_cow_checkpoint(
+                    slot=slot,
+                    cache=cache,
+                    mtp_cache=mtp_cache,
+                    prefix_tokens=shared_boundary,
+                    logits=logits[:, -1:, :],
+                    hidden=widened[:, -1:, :] if widened is not None else None,
+                    vision=vision,
+                    matched_tokens=matched_tokens,
+                )
+            if cow_pub is not None:
+                prefix_payloads, prefix_aux = cow_pub
+            else:
+                prefix_payloads = ()
+                prefix_aux = {
+                    "matched_prefix_tokens": matched_tokens if bank_entry is not None else 0
+                }
         return V3PrefillStepResult(
             tokens_consumed=len(chunk),
             done_prefill=False,
             first_token_emitted=False,
-            prefix_page_payloads=() if leader_hit_boundary else None,
+            prefix_page_payloads=prefix_payloads,
             prefix_aux_snapshot=prefix_aux,
             finished=False,
             compute_elapsed_s=compute_elapsed_s,
@@ -39628,7 +40753,7 @@ class _Qwen4BatchedExecutionDriver:
         if not self._has_mtp() or self._active_mtp_cache is None:
             return 0
         B = len(slot_states)
-        if B <= 0 or B > 16:
+        if B <= 0 or B > 24:
             return 0
         max_draft_k = 3
         any_multi_remaining = False
@@ -39758,6 +40883,9 @@ class _Qwen4BatchedExecutionDriver:
             )
 
         x = mx.array([[prev_tok]], dtype=mx.int32)
+        for entry in single_cache or ():
+            if getattr(entry, "_cow_parked_tail_only", False):
+                entry.materialize_if_parked()
         prev_widened = st.extra.get("pending_widened")
         with attention_phase("decode"):
             vision = st.extra.get("vision")
@@ -40322,6 +41450,9 @@ class _Qwen4BatchedExecutionDriver:
             if identity.get("mtp_history_policy") == "cycle":
                 slot_mtp_cache = None
             if publish and slot_cache is not None:
+                for entry in slot_cache:
+                    if getattr(entry, "_cow_parked_tail_only", False):
+                        entry.materialize_if_parked()
                 # If the final emitted token has not yet been forwarded through the
                 # trunk (e.g. stopped on MAX_TOKENS after emitting the last sampled
                 # token), advance the extracted single-slot cache by that exact tail
@@ -41046,10 +42177,9 @@ def _init_v3_scheduler_adapter(
                 getattr(getattr(state, "args", None), "verify_core", "native_v3")
                 or "native_v3"
             ),
-            enable_cow_prefix=not _is_qwen4_driver,
-            # C5: Prefix coalescing is safe on Qwen4 with enable_cow_prefix=False:
-            # the leader commits the shared prefix into SessionBank at boundary and
-            # followers wake with prompt_tokens_done=0 to clone real KV+GDN+MTP state.
+            enable_cow_prefix=True,
+            # Real page-backed COW shared prefix on Qwen4 (PagedBatchedQSACache +
+            # Qwen4PagedCapacity with growth_guard); solo B=1 stays contiguous.
             enable_prefix_coalescing=True,
             **adapter_kwargs,
         )
@@ -63384,16 +64514,20 @@ def create_app(state: ServerState) -> FastAPI:
         request_observability["request_session_bank_bypass"] = (
             session_bank_for_generation is None
         )
-        commit_prompt_prefix = _commit_prompt_prefix_for_request(
-            state,
-            prompt_ids=prompt_ids,
-            tools_active=tools_active,
-            keyed_dense_vision=(
-                vision_cache_keying
-                and session_bank_for_generation is not None
-                and request_generation_mode == "mtp"
-                and getattr(vision_splice, "dense_mrope", None) is not None
-            ),
+        commit_prompt_prefix = (
+            False
+            if session_bank_for_generation is None
+            else _commit_prompt_prefix_for_request(
+                state,
+                prompt_ids=prompt_ids,
+                tools_active=tools_active,
+                keyed_dense_vision=(
+                    vision_cache_keying
+                    and session_bank_for_generation is not None
+                    and request_generation_mode == "mtp"
+                    and getattr(vision_splice, "dense_mrope", None) is not None
+                ),
+            )
         )
         if session_source == "claude_code_auxiliary" and not read_only_force_answer_contract_active:
             # Recurring large auxiliary calls reuse one pooled slot via

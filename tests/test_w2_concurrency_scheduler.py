@@ -71,7 +71,7 @@ from mtplx.engine.contracts import (
     StopReason,
     StorageAdmission,
 )
-from mtplx.memory_plan import GIB, ModelMemoryProfile, recommended_max_lanes
+from mtplx.memory_plan import GIB, MAX_CONCURRENT_LANES, ModelMemoryProfile, recommended_max_lanes
 from mtplx.model_scheduler import ModelWorkScheduler
 from mtplx.server.inkling_streams import (
     StreamAdmissionWait,
@@ -327,23 +327,23 @@ def test_planner_priced_lane_cap_scales_by_mac_ram_and_respects_override():
         context_len=16_384,
         device_profile=device_work_profile_for_chip("m4_max"),
     )
-    assert 2 <= cfg_64g.max_lanes <= 16
+    assert 2 <= cfg_64g.max_lanes <= MAX_CONCURRENT_LANES
     assert cfg_64g.max_lanes == recommended_max_lanes(64, heavy_model, 16_384)
 
-    # High-RAM 256 GB Mac -> scales cleanly all the way to B = 16!
+    # High-RAM 256 GB Mac -> scales cleanly all the way to B = MAX_CONCURRENT_LANES (24)!
     cfg_256g = V3SchedulerConfig.from_memory_plan(
         ram_gb=256,
         model_profile=small_model,
         context_len=32_768,
         device_profile=device_work_profile_for_chip("m5_ultra"),
     )
-    assert cfg_256g.max_lanes == 16
+    assert cfg_256g.max_lanes == MAX_CONCURRENT_LANES
     assert cfg_256g.storage_admission is not None
     assert cfg_256g.storage_admission.admitted is True
-    assert cfg_256g.storage_admission.granted_lanes == 16
+    assert cfg_256g.storage_admission.granted_lanes == MAX_CONCURRENT_LANES
     # Verify Contract C5 binary ABI round-trip!
     rt_c5 = StorageAdmission.from_abi(cfg_256g.storage_admission.to_abi())
-    assert rt_c5.granted_lanes == 16
+    assert rt_c5.granted_lanes == MAX_CONCURRENT_LANES
     assert rt_c5.bank_schema_version == BANK_SCHEMA_VERSION
 
     # Explicit override can ONLY lower, NEVER raise above planner cap!
@@ -1459,7 +1459,7 @@ def test_w2_8_server_scheduler_adapter_multithreaded_stress_and_c6_receipt():
             device_profile=device_work_profile_for_chip("m5_max"),
             model_scheduler=model_sched,
         )
-        assert adapter.max_lanes == 16
+        assert adapter.max_lanes == MAX_CONCURRENT_LANES
 
         shared_prefix = list(range(1024))
         futures: dict[str, Any] = {}

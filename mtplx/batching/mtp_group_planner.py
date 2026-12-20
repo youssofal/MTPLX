@@ -45,7 +45,9 @@ def cohort_size_bucket(batch_size: int) -> int:
         return 4
     if b <= 8:
         return 8
-    return 16
+    if b <= 16:
+        return 16
+    return 24
 
 
 @dataclass

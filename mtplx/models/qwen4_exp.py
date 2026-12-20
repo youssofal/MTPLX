@@ -6408,12 +6408,101 @@ class QSACache:
         # Strictly None in default Lossless BF16/FP16 mode and on dense batches.
         self.kv_i8: Any = None
         self._kv_dtype: Any = None
+        self._cow_prefix_pages: Optional[tuple[Any, ...]] = None
+        self._cow_parked_tail_only: bool = False
 
     requires_restore_meta = True
 
     @property
     def uses_kv_int8(self) -> bool:
         return self.kv_i8 is not None
+
+    def materialize_if_parked(self) -> None:
+        """Expand a page-backed parked slot (shared pages + private tail) back to dense buffers."""
+        if not self._cow_parked_tail_only:
+            return
+        pages = self._cow_prefix_pages
+        if not pages:
+            self._cow_parked_tail_only = False
+            return
+        pg = int(pages[0].page_size)
+        bpp = pg // max(1, int(self.ratio))
+        off = int(self.kv.offset)
+        nb = min(int(self.pooled_len), off // max(1, int(self.ratio)))
+        prefix_toks = len(pages) * pg
+        prefix_blks = len(pages) * bpp
+        tail_toks = max(0, off - prefix_toks)
+        tail_blks = max(0, nb - prefix_blks)
+
+        k_parts = [p.keys for p in pages]
+        v_parts = [p.values for p in pages]
+        r_parts = [p.raw_keys for p in pages]
+        p_parts = [p.pooled for p in pages]
+        if tail_toks > 0:
+            if self.kv.keys is not None and int(self.kv.keys.shape[2]) >= tail_toks:
+                k_parts.append(self.kv.keys[0, :, :tail_toks, :])
+            if self.kv.values is not None and int(self.kv.values.shape[2]) >= tail_toks:
+                v_parts.append(self.kv.values[0, :, :tail_toks, :])
+            if self.raw_keys is not None and int(self.raw_keys.shape[1]) >= tail_toks:
+                r_parts.append(self.raw_keys[0, :tail_toks, :])
+        if tail_blks > 0 and self.pooled is not None and int(self.pooled.shape[1]) >= tail_blks:
+            p_parts.append(self.pooled[0, :tail_blks, :])
+
+        self.kv.keys = mx.concatenate(k_parts, axis=1)[None, :, :off, :]
+        self.kv.values = mx.concatenate(v_parts, axis=1)[None, :, :off, :]
+        self.kv.offset = off
+        self.raw_keys = mx.concatenate(r_parts, axis=0)[None, :off, :]
+        self.pooled = mx.concatenate(p_parts, axis=0)[None, :nb, :] if nb > 0 else None
+        self.pooled_len = nb
+        self.pooled_f32_t = None
+        self._reserved_raw_capacity = int(self.raw_keys.shape[1]) if self.raw_keys is not None else 0
+        self._reserved_pooled_capacity = int(self.pooled.shape[1]) if self.pooled is not None else 0
+        self._cow_parked_tail_only = False
+
+    def compact_to_parked_tail(self) -> bool:
+        """Drop redundant dense shared-prefix rows once immutable COW pages are bound."""
+        if self._cow_parked_tail_only or not self._cow_prefix_pages or self.kv_i8 is not None:
+            return False
+        pages = self._cow_prefix_pages
+        pg = int(pages[0].page_size)
+        ratio = max(1, int(self.ratio))
+        bpp = pg // ratio
+        off = int(self.kv.offset)
+        nb = min(int(self.pooled_len), off // ratio)
+        prefix_toks = len(pages) * pg
+        prefix_blks = len(pages) * bpp
+        if prefix_toks <= 0 or prefix_toks > off or prefix_blks > nb:
+            return False
+        if self.kv.keys is None or self.kv.values is None or self.raw_keys is None:
+            return False
+        tail_toks = off - prefix_toks
+        tail_blks = nb - prefix_blks
+        self.kv.keys = (
+            mx.array(self.kv.keys[:, :, prefix_toks:off, :])
+            if tail_toks > 0
+            else mx.zeros((1, int(self.kv.keys.shape[1]), 0, int(self.kv.keys.shape[3])), dtype=self.kv.keys.dtype)
+        )
+        self.kv.values = (
+            mx.array(self.kv.values[:, :, prefix_toks:off, :])
+            if tail_toks > 0
+            else mx.zeros((1, int(self.kv.values.shape[1]), 0, int(self.kv.values.shape[3])), dtype=self.kv.values.dtype)
+        )
+        self.raw_keys = (
+            mx.array(self.raw_keys[:, prefix_toks:off, :])
+            if tail_toks > 0
+            else mx.zeros((1, 0, int(self.raw_keys.shape[2])), dtype=self.raw_keys.dtype)
+        )
+        if self.pooled is not None:
+            self.pooled = (
+                mx.array(self.pooled[:, prefix_blks:nb, :])
+                if tail_blks > 0
+                else mx.zeros((1, 0, int(self.pooled.shape[2])), dtype=self.pooled.dtype)
+            )
+        self.kv.offset = off
+        self.pooled_len = nb
+        self.pooled_f32_t = None
+        self._cow_parked_tail_only = True
+        return True
 
     @property
     def offset(self) -> int:
@@ -6486,6 +6575,8 @@ class QSACache:
         ``kv.offset`` IS the absolute position of ``keys[:, 0]``. After a
         trim or speculative rollback the same positions are overwritten cleanly
         without losing pre-round tail keys or spatial M-RoPE coordinates."""
+        if self._cow_parked_tail_only:
+            self.materialize_if_parked()
         start = self.kv.offset if start_override is None else int(start_override)
         length = int(keys.shape[1])
         end = start + length
@@ -6512,6 +6603,11 @@ class QSACache:
                 grown[:, : self.raw_keys.shape[1], :] = self.raw_keys
             self.raw_keys = grown
         self.raw_keys[:, start:end, :] = keys
+        if self._cow_prefix_pages:
+            pg_sz = self._cow_prefix_pages[0].page_size
+            if start < len(self._cow_prefix_pages) * pg_sz:
+                keep_p = max(0, int(start) // pg_sz)
+                self._cow_prefix_pages = self._cow_prefix_pages[:keep_p] or None
         self.record_position_ids(start, length, positions3=positions3)
 
     def record_position_ids(
@@ -6756,6 +6852,8 @@ class QSACache:
         clears all rejected raw/pooled slots beyond ``base_offset + keep_tokens``.
         Returns the number of trimmed tokens.
         """
+        if self._cow_parked_tail_only:
+            self.materialize_if_parked()
         if not self._spec_stack:
             return 0
         snap = self._spec_stack.pop()
@@ -6818,6 +6916,11 @@ class QSACache:
             from_block=target_pooled if inv_from is None else min(inv_from, target_pooled)
         )
         self._clear_rejected_tail(target_offset, target_pooled)
+        if self._cow_prefix_pages:
+            pg_sz = self._cow_prefix_pages[0].page_size
+            keep_p = max(0, int(target_offset) // pg_sz)
+            if keep_p < len(self._cow_prefix_pages):
+                self._cow_prefix_pages = self._cow_prefix_pages[:keep_p] or None
         if keep_tokens == 0 and target_offset == 0 and not snap.get("had_position_ids", True):
             self.position_ids = None
         _v3_route_count("qsa_atomic_mrope_rollback")
@@ -6890,6 +6993,8 @@ class QSACache:
         return True
 
     def trim(self, n: int) -> int:
+        if self._cow_parked_tail_only:
+            self.materialize_if_parked()
         trimmed = self.kv.trim(n)
         target_offset = int(self.kv.offset)
         # If trimming crosses an active speculative bookmark, restore the saved
@@ -6948,6 +7053,11 @@ class QSACache:
             from_block=self.pooled_len if inv_from is None else min(inv_from, self.pooled_len)
         )
         self._clear_rejected_tail(target_offset, self.pooled_len)
+        if self._cow_prefix_pages:
+            pg_sz = self._cow_prefix_pages[0].page_size
+            keep_p = max(0, int(target_offset) // pg_sz)
+            if keep_p < len(self._cow_prefix_pages):
+                self._cow_prefix_pages = self._cow_prefix_pages[:keep_p] or None
         return trimmed
 
     @property
@@ -6991,6 +7101,8 @@ class QSACache:
 
     @property
     def state(self):
+        if self._cow_parked_tail_only:
+            self.materialize_if_parked()
         off = int(self.kv.offset)
         nb = min(self.pooled_len, off // self.ratio)
         raw = None if self.raw_keys is None else self.raw_keys[:, :off, :]
@@ -7049,10 +7161,12 @@ class QSACache:
         self._spec_stack = []
         self._reserved_raw_capacity = 0 if raw is None else int(raw.shape[1])
         self._reserved_pooled_capacity = 0 if pooled is None else int(pooled.shape[1])
+        self._cow_prefix_pages = None
+        self._cow_parked_tail_only = False
 
 
 class BatchedQSACache:
-    """0-indexed ragged-offset multi-sequence cache for one QSA layer (``B = 1..16``).
+    """0-indexed ragged-offset multi-sequence cache for one QSA layer (``B = 1..24``).
 
     Each active request slot ``b in [0, B)`` stores its live KV tokens at
     ``[0 .. offsets[b] - 1]`` and its pooled indexer blocks at
@@ -7064,6 +7178,7 @@ class BatchedQSACache:
 
     step = 256
     is_batched_qsa = True
+    is_paged = False
 
     def __init__(self, batch_size: int, compress_ratio: int = 4):
         b = int(batch_size)
@@ -7080,6 +7195,32 @@ class BatchedQSACache:
         self.indexer_budget: int = 0
         self.rope_delta: Optional[mx.array] = None
         self._vision_rows = None
+        self._slot_cow_prefix_pages: list[Optional[tuple[Any, ...]]] = [None] * b
+
+    def _valid_slot_cow_pages(self, slot_idx: int) -> tuple[Any, ...]:
+        """Return still-valid full immutable COW prefix pages retained for ``slot_idx``."""
+        if not (0 <= slot_idx < len(self._slot_cow_prefix_pages)):
+            return ()
+        raw = self._slot_cow_prefix_pages[slot_idx]
+        if not raw:
+            return ()
+        off = int(self.offsets[slot_idx])
+        nb = min(int(self.pooled_lens[slot_idx]), off // self.ratio)
+        valid: list[Any] = []
+        for p in raw:
+            pg = int(p.page_size)
+            if pg <= 0 or (pg % self.ratio) != 0:
+                break
+            bpp = pg // self.ratio
+            if (
+                int(p.valid_tokens) == pg
+                and (len(valid) + 1) * pg <= off
+                and (len(valid) + 1) * bpp <= nb
+            ):
+                valid.append(p)
+            else:
+                break
+        return tuple(valid)
 
     def _bind_vision_rows(self, rows) -> None:
         # Prompt tables are immutable. Keep only references across joins,
@@ -7204,6 +7345,8 @@ class BatchedQSACache:
             if t > 0:
                 self.offsets[b] = max(0, self.offsets[b] - t)
                 self.pooled_lens[b] = min(self.pooled_lens[b], self.offsets[b] // self.ratio)
+                if b < len(self._slot_cow_prefix_pages) and self._slot_cow_prefix_pages[b]:
+                    self._slot_cow_prefix_pages[b] = self._valid_slot_cow_pages(b) or None
 
     def is_trimmable(self) -> bool:
         return True
@@ -7216,6 +7359,9 @@ class BatchedQSACache:
         """Merge live prefixes directly into one zero-padded destination per buffer."""
         if not caches:
             raise ValueError("from_single_caches requires at least one QSACache")
+        for c in caches:
+            if getattr(c, "_cow_parked_tail_only", False):
+                c.materialize_if_parked()
         ratio = int(caches[0].ratio)
         previous = existing.batch_size if existing is not None else 0
         batch = cls(previous + len(caches), compress_ratio=ratio)
@@ -7293,6 +7439,16 @@ class BatchedQSACache:
         batch.values = merge("values", batch.offsets, cap)
         batch.raw_keys = merge("raw_keys", batch.offsets, cap)
         batch.pooled = merge("pooled", batch.pooled_lens, cap // ratio)
+        if existing is not None and not isinstance(existing, PagedBatchedQSACache):
+            for b_prev in range(previous):
+                valid_prev = existing._valid_slot_cow_pages(b_prev)
+                if valid_prev:
+                    batch._slot_cow_prefix_pages[b_prev] = valid_prev
+        for i, c in enumerate(caches, previous):
+            raw_cow = getattr(c, "_cow_prefix_pages", None)
+            if raw_cow:
+                batch._slot_cow_prefix_pages[i] = tuple(raw_cow)
+                batch._slot_cow_prefix_pages[i] = batch._valid_slot_cow_pages(i) or None
         return batch
 
     def _batch_cap(self, reserved: int, verify_width: int) -> int:
@@ -7329,6 +7485,9 @@ class BatchedQSACache:
             out.pooled_len = nb
             out.pooled_f32_t = None
         out.indexer_budget = self.indexer_budget
+        cow_pages = self._valid_slot_cow_pages(idx)
+        if cow_pages:
+            out._cow_prefix_pages = cow_pages
         return out
 
     def drop_slots(
@@ -7359,19 +7518,874 @@ class BatchedQSACache:
             out.raw_keys = mx.take(self.raw_keys[:, :cap], idx_arr, axis=0)
         if self.pooled is not None:
             out.pooled = mx.take(self.pooled[:, :cap // self.ratio], idx_arr, axis=0)
+        for new_i, old_i in enumerate(keep):
+            cow_pages = self._valid_slot_cow_pages(old_i)
+            if cow_pages:
+                out._slot_cow_prefix_pages[new_i] = cow_pages
         return out
 
-    def append_single_caches(self, new_caches: Sequence[QSACache], **limits: int) -> "BatchedQSACache":
+    def append_single_caches(
+        self,
+        new_caches: Sequence[QSACache],
+        *,
+        paged: Optional[bool] = None,
+        **limits: int,
+    ) -> "BatchedQSACache":
         """Join newly prefilled single-sequence ``QSACache`` slots into this batched cache."""
 
         if not new_caches:
             return self
+        if paged is True or (paged is None and _should_use_paged_qsa(new_caches, existing=self)):
+            return PagedBatchedQSACache.from_single_caches(new_caches, existing=self, **limits)
         return BatchedQSACache.from_single_caches(new_caches, existing=self, **limits)
 
     @property
     def nbytes(self) -> int:
         total = 0
         for buf in (self.keys, self.values, self.raw_keys, self.pooled):
+            if buf is not None:
+                total += buf.nbytes
+        return total
+
+
+@dataclass(frozen=True)
+class PagedQSAPage:
+    """Immutable physical COW prefix page for one QSA layer (default 256 tokens)."""
+
+    key: tuple[int, int]
+    page_size: int
+    valid_tokens: int
+    keys: mx.array  # [H_kv, page_size, D]
+    values: mx.array  # [H_kv, page_size, D]
+    raw_keys: mx.array  # [page_size, D_idx]
+    pooled: mx.array  # [page_size // ratio, D_idx]
+
+    @property
+    def nbytes(self) -> int:
+        return (
+            int(self.keys.nbytes)
+            + int(self.values.nbytes)
+            + int(self.raw_keys.nbytes)
+            + int(self.pooled.nbytes)
+        )
+
+
+def pack_qsa_cow_pages(
+    cache: QSACache,
+    *,
+    checkpoint_id: int,
+    prefix_tokens: int,
+    page_size: int = 256,
+) -> tuple[PagedQSAPage, ...]:
+    """Snapshot aligned immutable COW prefix pages from a single-slot ``QSACache``.
+
+    Copies full pages ``[0 .. prefix_tokens // page_size)`` into independent
+    tensors so subsequent leader mutations cannot alias published pages.
+    """
+
+    pg = int(page_size)
+    ratio = max(1, int(cache.ratio))
+    if pg <= 0 or (pg % ratio) != 0:
+        raise ValueError(f"QSA page_size {pg} must be a positive multiple of ratio {ratio}")
+    usable = min(int(prefix_tokens), int(cache.offset))
+    full_pages = usable // pg
+    if full_pages <= 0:
+        return ()
+    if cache.kv.keys is None or cache.kv.values is None or cache.raw_keys is None or cache.pooled is None:
+        return ()
+    bpp = pg // ratio
+    if int(cache.pooled_len) < full_pages * bpp:
+        return ()
+    out: list[PagedQSAPage] = []
+    cid = int(checkpoint_id)
+    for pidx in range(full_pages):
+        t0 = pidx * pg
+        t1 = t0 + pg
+        b0 = pidx * bpp
+        b1 = b0 + bpp
+        out.append(
+            PagedQSAPage(
+                key=(cid, pidx),
+                page_size=pg,
+                valid_tokens=pg,
+                keys=mx.array(cache.kv.keys[0, :, t0:t1, :]),
+                values=mx.array(cache.kv.values[0, :, t0:t1, :]),
+                raw_keys=mx.array(cache.raw_keys[0, t0:t1, :]),
+                pooled=mx.array(cache.pooled[0, b0:b1, :]),
+            )
+        )
+    return tuple(out)
+
+
+def attach_qsa_cow_pages(
+    cache: QSACache,
+    pages: Sequence[PagedQSAPage],
+    *,
+    prefix_tokens: int,
+) -> int:
+    """Attach immutable COW prefix pages onto a single-slot ``QSACache`` for suffix prefill.
+
+    Populates the single-slot buffers up to ``aligned_tokens = min(prefix_tokens,
+    full_pages * page_size)`` and records ``cache._cow_prefix_pages`` so merging
+    into a ``B >= 2`` cohort deduplicates shared prefix pages into one physical
+    copy inside ``PagedBatchedQSACache``. Solo ``B = 1`` continues running the
+    untouched contiguous single-sequence path.
+    """
+
+    if not pages or int(prefix_tokens) <= 0:
+        return 0
+    pg = int(pages[0].page_size)
+    ratio = max(1, int(cache.ratio))
+    if pg <= 0 or (pg % ratio) != 0:
+        return 0
+    max_pages = int(prefix_tokens) // pg
+    usable: list[PagedQSAPage] = []
+    for p in pages[:max_pages]:
+        if p.page_size != pg or p.valid_tokens != pg:
+            break
+        usable.append(p)
+    if not usable:
+        return 0
+    aligned_tokens = len(usable) * pg
+    bpp = pg // ratio
+    keys_cat = mx.concatenate([p.keys for p in usable], axis=1)[None]
+    vals_cat = mx.concatenate([p.values for p in usable], axis=1)[None]
+    raw_cat = mx.concatenate([p.raw_keys for p in usable], axis=0)[None]
+    pooled_cat = mx.concatenate([p.pooled for p in usable], axis=0)[None]
+    cache.state = (keys_cat, vals_cat, raw_cat, pooled_cat)
+    cache.pooled_len = len(usable) * bpp
+    cache._cow_prefix_pages = tuple(usable)
+    return aligned_tokens
+
+
+class PagedBatchedQSACache(BatchedQSACache):
+    """Page-table-indexed COW batched QSA cache (``B = 1..24``).
+
+    Stores physical KV and indexer pages in shared pools:
+      - ``k_pages, v_pages``: ``[POOL_CAP, H_kv, P, D]``
+      - ``raw_pages``: ``[POOL_CAP, P, D_idx]``
+      - ``pooled_pages``: ``[POOL_CAP, P // ratio, D_idx]``
+      - ``page_table``: ``[B, MAX_PAGES]`` int32 mapping logical -> physical pages
+
+    Immutable shared COW prefix pages (keyed by ``(checkpoint_id, page_idx)``)
+    exist ONCE in physical memory across all concurrent slots sharing that prefix.
+    Any write or rollback into a shared page copies only that single page to a
+    private mutable physical page (copy-on-write), keeping all other slots and
+    immutable shared pages completely isolated.
+    """
+
+    step = 256
+    is_batched_qsa = True
+    is_paged = True
+
+    def __init__(self, batch_size: int, compress_ratio: int = 4, page_size: int = 256):
+        super().__init__(batch_size, compress_ratio=compress_ratio)
+        pg = int(page_size)
+        if pg <= 0 or (pg % self.ratio) != 0:
+            raise ValueError(f"PagedBatchedQSACache page_size {pg} must be a multiple of ratio {self.ratio}")
+        self.page_size = pg
+        self.bpp = pg // self.ratio
+        self.k_pages: Optional[mx.array] = None
+        self.v_pages: Optional[mx.array] = None
+        self.raw_pages: Optional[mx.array] = None
+        self.pooled_pages: Optional[mx.array] = None
+        self._pool_cap: int = 0
+        self._pool_used: int = 0
+        self._free_pages: list[int] = []
+        self._page_refcounts: list[int] = []
+        self._page_immutable: list[bool] = []
+        self._shared_key_to_pid: dict[tuple[int, int], int] = {}
+        self._pid_to_shared_key: dict[int, tuple[int, int]] = {}
+        self._shared_key_to_page: dict[tuple[int, int], PagedQSAPage] = {}
+        self._slot_pages: list[list[int]] = [[] for _ in range(self.batch_size)]
+        self._page_table_cache: Optional[mx.array] = None
+
+    def _invalidate_page_table(self) -> None:
+        self._page_table_cache = None
+
+    def page_table_array(self) -> mx.array:
+        if self._page_table_cache is not None:
+            return self._page_table_cache
+        max_pages = max((len(p) for p in self._slot_pages), default=0)
+        max_pages = max(1, max_pages)
+        rows: list[list[int]] = []
+        for b in range(self.batch_size):
+            p_list = self._slot_pages[b]
+            pad_pid = p_list[-1] if p_list else 0
+            if len(p_list) < max_pages:
+                rows.append(list(p_list) + [pad_pid] * (max_pages - len(p_list)))
+            else:
+                rows.append(list(p_list))
+        self._page_table_cache = mx.array(rows, dtype=mx.int32)
+        return self._page_table_cache
+
+    def _grow_pool(self, needed_pages: int, *, exact: bool = False) -> None:
+        need = max(1, int(needed_pages))
+        if need <= self._pool_cap:
+            return
+        cur = self._pool_cap
+        if exact or cur <= 0:
+            new_cap = need
+        else:
+            extra = min(max(self.batch_size, 4), 16)
+            new_cap = max(need, cur + extra)
+        if self.k_pages is not None:
+            grown = mx.zeros((new_cap, *self.k_pages.shape[1:]), dtype=self.k_pages.dtype)
+            if cur > 0:
+                grown[:cur] = self.k_pages
+            self.k_pages = grown
+        if self.v_pages is not None:
+            grown = mx.zeros((new_cap, *self.v_pages.shape[1:]), dtype=self.v_pages.dtype)
+            if cur > 0:
+                grown[:cur] = self.v_pages
+            self.v_pages = grown
+        if self.raw_pages is not None:
+            grown = mx.zeros((new_cap, *self.raw_pages.shape[1:]), dtype=self.raw_pages.dtype)
+            if cur > 0:
+                grown[:cur] = self.raw_pages
+            self.raw_pages = grown
+        if self.pooled_pages is not None:
+            grown = mx.zeros((new_cap, *self.pooled_pages.shape[1:]), dtype=self.pooled_pages.dtype)
+            if cur > 0:
+                grown[:cur] = self.pooled_pages
+            self.pooled_pages = grown
+        self._pool_cap = new_cap
+
+    def _ensure_buffer_shapes(
+        self,
+        *,
+        k_sample: Optional[mx.array] = None,
+        v_sample: Optional[mx.array] = None,
+        raw_sample: Optional[mx.array] = None,
+        pooled_sample: Optional[mx.array] = None,
+    ) -> None:
+        cap = max(1, self._pool_cap, self._pool_used)
+        if cap > self._pool_cap:
+            self._grow_pool(cap)
+        if k_sample is not None and self.k_pages is None:
+            hkv = int(k_sample.shape[1]) if k_sample.ndim == 4 else int(k_sample.shape[0])
+            kd = int(k_sample.shape[-1])
+            self.k_pages = mx.zeros((self._pool_cap, hkv, self.page_size, kd), dtype=k_sample.dtype)
+        if v_sample is not None and self.v_pages is None:
+            hkv = int(v_sample.shape[1]) if v_sample.ndim == 4 else int(v_sample.shape[0])
+            vd = int(v_sample.shape[-1])
+            self.v_pages = mx.zeros((self._pool_cap, hkv, self.page_size, vd), dtype=v_sample.dtype)
+        if raw_sample is not None and self.raw_pages is None:
+            d_idx = int(raw_sample.shape[-1])
+            self.raw_pages = mx.zeros((self._pool_cap, self.page_size, d_idx), dtype=raw_sample.dtype)
+        if pooled_sample is not None and self.pooled_pages is None:
+            d_idx = int(pooled_sample.shape[-1])
+            self.pooled_pages = mx.zeros((self._pool_cap, self.bpp, d_idx), dtype=pooled_sample.dtype)
+
+    def _alloc_page(
+        self,
+        *,
+        immutable: bool = False,
+        shared_key: Optional[tuple[int, int]] = None,
+    ) -> int:
+        if self._free_pages:
+            pid = self._free_pages.pop()
+            self._page_refcounts[pid] = 1
+            self._page_immutable[pid] = bool(immutable)
+        else:
+            pid = self._pool_used
+            self._pool_used += 1
+            if self._pool_used > self._pool_cap:
+                self._grow_pool(self._pool_used)
+            self._page_refcounts.append(1)
+            self._page_immutable.append(bool(immutable))
+        if shared_key is not None:
+            self._shared_key_to_pid[shared_key] = pid
+            self._pid_to_shared_key[pid] = shared_key
+        return pid
+
+    def _release_page_ref(self, pid: int) -> None:
+        if pid < 0 or pid >= len(self._page_refcounts):
+            return
+        if self._page_refcounts[pid] <= 0:
+            return
+        self._page_refcounts[pid] -= 1
+        if self._page_refcounts[pid] == 0:
+            self._page_immutable[pid] = False
+            old_key = self._pid_to_shared_key.pop(pid, None)
+            if old_key is not None and self._shared_key_to_pid.get(old_key) == pid:
+                del self._shared_key_to_pid[old_key]
+                self._shared_key_to_page.pop(old_key, None)
+            self._free_pages.append(pid)
+
+    def _copy_page_contents(self, src_pid: int, dst_pid: int) -> None:
+        if self.k_pages is not None:
+            self.k_pages[dst_pid] = self.k_pages[src_pid]
+        if self.v_pages is not None:
+            self.v_pages[dst_pid] = self.v_pages[src_pid]
+        if self.raw_pages is not None:
+            self.raw_pages[dst_pid] = self.raw_pages[src_pid]
+        if self.pooled_pages is not None:
+            self.pooled_pages[dst_pid] = self.pooled_pages[src_pid]
+
+    def _ensure_writable_page(self, b: int, lp: int) -> int:
+        slot_list = self._slot_pages[b]
+        while len(slot_list) <= lp:
+            new_pid = self._alloc_page(immutable=False)
+            slot_list.append(new_pid)
+            self._invalidate_page_table()
+        pid = slot_list[lp]
+        if self._page_immutable[pid] or self._page_refcounts[pid] > 1:
+            new_pid = self._alloc_page(immutable=False)
+            self._copy_page_contents(pid, new_pid)
+            self._release_page_ref(pid)
+            slot_list[lp] = new_pid
+            self._invalidate_page_table()
+            return new_pid
+        return pid
+
+    def write_raw_batched(self, raw: mx.array) -> None:
+        """Write ``raw [B, S, D_idx]`` into per-slot writable pages via COW."""
+
+        b, s, _ = (int(d) for d in raw.shape)
+        if b != self.batch_size:
+            raise ValueError(f"PagedBatchedQSACache expected B={self.batch_size}, got {b}")
+        pg = self.page_size
+        for slot in range(b):
+            t0 = self.offsets[slot]
+            t1 = t0 + s - 1
+            for lp in range(t0 // pg, t1 // pg + 1):
+                self._ensure_writable_page(slot, lp)
+        self._ensure_buffer_shapes(raw_sample=raw)
+        pt = self.page_table_array()
+        pos = mx.array(self.offsets, dtype=mx.int32)[:, None] + mx.arange(s, dtype=mx.int32)[None, :]
+        lp_arr = pos // pg
+        ip_arr = pos - lp_arr * pg
+        b_idx = mx.arange(b, dtype=mx.int32)[:, None]
+        pids = pt[b_idx, lp_arr]
+        self.raw_pages[pids, ip_arr, :] = raw
+
+    def read_raw_blocks_batched(self, blk_ids: mx.array) -> mx.array:
+        """Gather ``[B, max_delta, ratio, D_idx]`` raw indexer keys from physical pages."""
+
+        b = int(blk_ids.shape[0])
+        ratio = self.ratio
+        pg = self.page_size
+        tok_ids = blk_ids[:, :, None] * ratio + mx.arange(ratio, dtype=mx.int32)[None, None, :]
+        lp_arr = tok_ids // pg
+        ip_arr = tok_ids - lp_arr * pg
+        pt = self.page_table_array()
+        b_idx = mx.arange(b, dtype=mx.int32)[:, None, None]
+        pids = pt[b_idx, lp_arr]
+        return self.raw_pages[pids, ip_arr, :]
+
+    def write_pooled_blocks_batched(
+        self,
+        blk_ids_rows: list[list[int]],
+        blk_valid_rows: list[list[bool]],
+        rotated: mx.array,
+    ) -> None:
+        """Scatter only valid newly pooled blocks into per-slot writable pages."""
+
+        src_b: list[int] = []
+        src_d: list[int] = []
+        dst_pid: list[int] = []
+        dst_bp: list[int] = []
+        bpp = self.bpp
+        for b, (row_ids, row_ok) in enumerate(zip(blk_ids_rows, blk_valid_rows)):
+            for d, (blk, ok) in enumerate(zip(row_ids, row_ok)):
+                if not ok:
+                    continue
+                lp = int(blk) // bpp
+                bp = int(blk) - lp * bpp
+                pid = self._ensure_writable_page(b, lp)
+                src_b.append(b)
+                src_d.append(d)
+                dst_pid.append(pid)
+                dst_bp.append(bp)
+        self._ensure_buffer_shapes(pooled_sample=rotated)
+        if not src_b:
+            return
+        self.pooled_pages[
+            mx.array(dst_pid, dtype=mx.int32),
+            mx.array(dst_bp, dtype=mx.int32),
+            :,
+        ] = rotated[
+            mx.array(src_b, dtype=mx.int32),
+            mx.array(src_d, dtype=mx.int32),
+            :,
+        ]
+
+    def update_kv_batched(self, k: mx.array, v: mx.array) -> tuple[mx.array, mx.array]:
+        """Write ``k, v [B, H_kv, S, D]`` into per-slot writable pages and advance offsets."""
+
+        b, hkv, s, _ = (int(d) for d in k.shape)
+        if b != self.batch_size:
+            raise ValueError(f"PagedBatchedQSACache expected B={self.batch_size}, got {b}")
+        pg = self.page_size
+        for slot in range(b):
+            t0 = self.offsets[slot]
+            t1 = t0 + s - 1
+            for lp in range(t0 // pg, t1 // pg + 1):
+                self._ensure_writable_page(slot, lp)
+        self._ensure_buffer_shapes(k_sample=k, v_sample=v)
+        pt = self.page_table_array()
+        pos = mx.array(self.offsets, dtype=mx.int32)[:, None] + mx.arange(s, dtype=mx.int32)[None, :]
+        lp_arr = pos // pg
+        ip_arr = pos - lp_arr * pg
+        b_idx = mx.arange(b, dtype=mx.int32)[:, None]
+        pids = pt[b_idx, lp_arr]  # [B, S]
+        h_idx = mx.arange(hkv, dtype=mx.int32)[None, :, None]
+        self.k_pages[pids[:, None, :], h_idx, ip_arr[:, None, :], :] = k
+        self.v_pages[pids[:, None, :], h_idx, ip_arr[:, None, :], :] = v
+        self.offsets = [off + s for off in self.offsets]
+        return self.k_pages, self.v_pages
+
+    def materialize_dense_kv(self, t_max: int) -> tuple[mx.array, mx.array]:
+        """Gather dense ``[B, H_kv, t_max, D]`` for short-context dense crossover (``<= 2048``)."""
+
+        t_n = max(1, int(t_max))
+        pg = self.page_size
+        t_arr = mx.arange(t_n, dtype=mx.int32)
+        lp = t_arr // pg
+        ip = t_arr - lp * pg
+        pt = self.page_table_array()
+        pids = pt[:, lp]  # [B, t_n]
+        hkv = int(self.k_pages.shape[1])
+        h_idx = mx.arange(hkv, dtype=mx.int32)[None, :, None]
+        k_dense = self.k_pages[pids[:, None, :], h_idx, ip[None, None, :], :]
+        v_dense = self.v_pages[pids[:, None, :], h_idx, ip[None, None, :], :]
+        return k_dense, v_dense
+
+    def materialize_pooled_cpu(self, max_nb: int) -> mx.array:
+        """Gather ``[B, max_nb, D_idx]`` pooled blocks for non-Metal CPU fallback."""
+
+        nb = max(1, int(max_nb))
+        bpp = self.bpp
+        blk = mx.arange(nb, dtype=mx.int32)
+        lp = blk // bpp
+        bp = blk - lp * bpp
+        pt = self.page_table_array()
+        pids = pt[:, lp]
+        return self.pooled_pages[pids, bp[None, :], :]
+
+    def _populate_single_slot(self, slot_idx: int, src: QSACache) -> None:
+        pg = self.page_size
+        bpp = self.bpp
+        off = int(src.offset)
+        nb = min(int(src.pooled_len), off // self.ratio)
+        self.offsets[slot_idx] = off
+        self.pooled_lens[slot_idx] = nb
+        self.indexer_budget = max(self.indexer_budget, int(getattr(src, "indexer_budget", 0)))
+
+        shared_raw = getattr(src, "_cow_prefix_pages", None) or ()
+        n_shared = 0
+        for p in shared_raw:
+            if (
+                p.page_size == pg
+                and p.valid_tokens == pg
+                and (n_shared + 1) * pg <= off
+                and (n_shared + 1) * bpp <= nb
+            ):
+                n_shared += 1
+            else:
+                break
+
+        k_s = src.kv.keys
+        v_s = src.kv.values
+        kv_i8 = getattr(src, "kv_i8", None)
+        if kv_i8 is not None and off > 0:
+            target_dtype = (
+                self.k_pages.dtype
+                if self.k_pages is not None
+                else (
+                    getattr(src, "_kv_dtype", None)
+                    or getattr(src.raw_keys, "dtype", None)
+                    or mx.bfloat16
+                )
+            )
+            if target_dtype not in (mx.bfloat16, mx.float16):
+                target_dtype = mx.bfloat16
+            k_s, v_s = kv_i8.dequant_slice(0, off, target_dtype)
+        r_s = src.raw_keys
+        p_s = src.pooled
+        if n_shared > 0:
+            p0 = shared_raw[0]
+            self._ensure_buffer_shapes(
+                k_sample=p0.keys,
+                v_sample=p0.values,
+                raw_sample=p0.raw_keys,
+                pooled_sample=p0.pooled,
+            )
+        else:
+            self._ensure_buffer_shapes(
+                k_sample=k_s,
+                v_sample=v_s,
+                raw_sample=r_s,
+                pooled_sample=p_s,
+            )
+
+        slot_pages: list[int] = []
+        for idx_p in range(n_shared):
+            pg_obj = shared_raw[idx_p]
+            self._shared_key_to_page.setdefault(pg_obj.key, pg_obj)
+            existing_pid = self._shared_key_to_pid.get(pg_obj.key)
+            if existing_pid is not None:
+                self._page_refcounts[existing_pid] += 1
+                slot_pages.append(existing_pid)
+            else:
+                pid = self._alloc_page(immutable=True, shared_key=pg_obj.key)
+                self._ensure_buffer_shapes(
+                    k_sample=pg_obj.keys,
+                    v_sample=pg_obj.values,
+                    raw_sample=pg_obj.raw_keys,
+                    pooled_sample=pg_obj.pooled,
+                )
+                self.k_pages[pid] = pg_obj.keys
+                self.v_pages[pid] = pg_obj.values
+                self.raw_pages[pid] = pg_obj.raw_keys
+                self.pooled_pages[pid] = pg_obj.pooled
+                slot_pages.append(pid)
+
+        tail_only = bool(getattr(src, "_cow_parked_tail_only", False))
+        prefix_toks = n_shared * pg
+        prefix_blks = n_shared * bpp
+        total_pages = (off + pg - 1) // pg if off > 0 else 1
+        for lp in range(n_shared, total_pages):
+            pid = self._alloc_page(immutable=False)
+            self._ensure_buffer_shapes(
+                k_sample=k_s,
+                v_sample=v_s,
+                raw_sample=r_s,
+                pooled_sample=p_s,
+            )
+            t0 = (lp * pg - prefix_toks) if tail_only else (lp * pg)
+            t1 = min((off - prefix_toks) if tail_only else off, t0 + pg)
+            n_tok = max(0, t1 - t0)
+            if n_tok > 0:
+                if k_s is not None and self.k_pages is not None:
+                    self.k_pages[pid, :, :n_tok, :] = k_s[0, :, t0:t1, :]
+                if v_s is not None and self.v_pages is not None:
+                    self.v_pages[pid, :, :n_tok, :] = v_s[0, :, t0:t1, :]
+                if r_s is not None and self.raw_pages is not None:
+                    self.raw_pages[pid, :n_tok, :] = r_s[0, t0:t1, :]
+            b0 = (lp * bpp - prefix_blks) if tail_only else (lp * bpp)
+            b1 = min((nb - prefix_blks) if tail_only else nb, b0 + bpp)
+            n_blk = max(0, b1 - b0)
+            if n_blk > 0 and p_s is not None and self.pooled_pages is not None:
+                self.pooled_pages[pid, :n_blk, :] = p_s[0, b0:b1, :]
+            slot_pages.append(pid)
+        self._slot_pages[slot_idx] = slot_pages
+        self._invalidate_page_table()
+
+    @classmethod
+    def from_single_caches(
+        cls,
+        caches: Sequence[QSACache],
+        *,
+        existing: Optional[BatchedQSACache] = None,
+        page_size: int = 256,
+        reserved: int = 0,
+        verify_width: int = 1,
+    ) -> "PagedBatchedQSACache":
+        """Build or extend a ``PagedBatchedQSACache`` with shared COW prefix deduplication."""
+
+        if not caches:
+            raise ValueError("PagedBatchedQSACache.from_single_caches requires at least one QSACache")
+        ratio = int(caches[0].ratio)
+        pg = int(getattr(existing, "page_size", page_size)) if existing is not None else int(page_size)
+        previous = existing.batch_size if existing is not None else 0
+        out = cls(previous + len(caches), compress_ratio=ratio, page_size=pg)
+
+        vision_prev = existing._vision_rows if existing is not None else None
+        out._bind_vision_rows(
+            (vision_prev or [None] * previous)
+            + [getattr(c, "_mtplx_vision_rope", None) for c in caches]
+        )
+
+        # Pre-calculate exact page demand so initial builds never over-allocate pool slack.
+        seen_shared: set[tuple[int, int]] = set()
+        needed_pages = 0
+        if existing is not None:
+            out.indexer_budget = existing.indexer_budget
+            if isinstance(existing, PagedBatchedQSACache):
+                out.k_pages = existing.k_pages
+                out.v_pages = existing.v_pages
+                out.raw_pages = existing.raw_pages
+                out.pooled_pages = existing.pooled_pages
+                out._pool_cap = existing._pool_cap
+                out._pool_used = existing._pool_used
+                out._free_pages = list(existing._free_pages)
+                out._page_refcounts = list(existing._page_refcounts)
+                out._page_immutable = list(existing._page_immutable)
+                out._shared_key_to_pid = dict(existing._shared_key_to_pid)
+                out._pid_to_shared_key = dict(existing._pid_to_shared_key)
+                out._shared_key_to_page = dict(existing._shared_key_to_page)
+                out.offsets[:previous] = list(existing.offsets)
+                out.pooled_lens[:previous] = list(existing.pooled_lens)
+                out._slot_pages[:previous] = [list(p) for p in existing._slot_pages]
+                seen_shared.update(out._shared_key_to_pid.keys())
+                needed_pages = out._pool_used - len(out._free_pages)
+            else:
+                bpp_prev = out.bpp
+                for b_prev in range(previous):
+                    off_p = int(existing.offsets[b_prev])
+                    nb_p = min(int(existing.pooled_lens[b_prev]), off_p // ratio)
+                    shared_p = existing._valid_slot_cow_pages(b_prev)
+                    n_shared_p = 0
+                    for p in shared_p:
+                        if (
+                            int(p.page_size) == pg
+                            and int(p.valid_tokens) == pg
+                            and (n_shared_p + 1) * pg <= off_p
+                            and (n_shared_p + 1) * bpp_prev <= nb_p
+                        ):
+                            if p.key not in seen_shared:
+                                seen_shared.add(p.key)
+                                needed_pages += 1
+                            n_shared_p += 1
+                        else:
+                            break
+                    total_p = (off_p + pg - 1) // pg if off_p > 0 else 1
+                    needed_pages += max(0, total_p - n_shared_p)
+
+        bpp = out.bpp
+        for src in caches:
+            off_s = int(src.offset)
+            nb_s = min(int(src.pooled_len), off_s // ratio)
+            shared_raw = getattr(src, "_cow_prefix_pages", None) or ()
+            n_shared = 0
+            for p in shared_raw:
+                if (
+                    p.page_size == pg
+                    and p.valid_tokens == pg
+                    and (n_shared + 1) * pg <= off_s
+                    and (n_shared + 1) * bpp <= nb_s
+                ):
+                    if p.key not in seen_shared:
+                        seen_shared.add(p.key)
+                        needed_pages += 1
+                    n_shared += 1
+                else:
+                    break
+            total_s = (off_s + pg - 1) // pg if off_s > 0 else 1
+            needed_pages += max(0, total_s - n_shared)
+        if needed_pages > out._pool_cap:
+            out._grow_pool(needed_pages, exact=True)
+
+        if existing is not None and not isinstance(existing, PagedBatchedQSACache):
+            for b_prev in range(previous):
+                out._populate_single_slot(b_prev, existing.extract_slot(b_prev))
+
+        for offset_idx, src in enumerate(caches):
+            out._populate_single_slot(previous + offset_idx, src)
+        return out
+
+    def extract_slot(self, slot_idx: int, *, parked: bool = False) -> QSACache:
+        """Extract slot ``slot_idx`` into a standalone ``QSACache`` (tail-only when ``parked=True``)."""
+
+        idx = int(slot_idx)
+        if not (0 <= idx < self.batch_size):
+            raise IndexError(f"slot_idx {idx} out of range [0, {self.batch_size})")
+        out = QSACache(compress_ratio=self.ratio)
+        if self._vision_rows is not None:
+            out._mtplx_vision_rope = self._vision_rows[idx]
+        off = self.offsets[idx]
+        nb = min(self.pooled_lens[idx], off // self.ratio)
+        pids = self._slot_pages[idx]
+        pg = self.page_size
+        bpp = self.bpp
+        if off > 0 and pids:
+            n_pg_tok = (off + pg - 1) // pg
+            used_pids = pids[:n_pg_tok]
+            cow_pages: list[PagedQSAPage] = []
+            for lp, pid in enumerate(used_pids):
+                key = self._pid_to_shared_key.get(pid)
+                if (
+                    key is not None
+                    and self._page_immutable[pid]
+                    and (lp + 1) * pg <= off
+                    and (lp + 1) * bpp <= nb
+                    and self.k_pages is not None
+                    and self.v_pages is not None
+                    and self.raw_pages is not None
+                    and self.pooled_pages is not None
+                ):
+                    existing_page = self._shared_key_to_page.get(key)
+                    if existing_page is not None:
+                        cow_pages.append(existing_page)
+                    else:
+                        pg_obj = PagedQSAPage(
+                            key=key,
+                            page_size=pg,
+                            valid_tokens=pg,
+                            keys=mx.array(self.k_pages[pid]),
+                            values=mx.array(self.v_pages[pid]),
+                            raw_keys=mx.array(self.raw_pages[pid]),
+                            pooled=mx.array(self.pooled_pages[pid]),
+                        )
+                        self._shared_key_to_page[key] = pg_obj
+                        cow_pages.append(pg_obj)
+                else:
+                    break
+            out._cow_prefix_pages = tuple(cow_pages) if cow_pages else None
+            if parked and cow_pages:
+                # Keep parked microbatch slots genuinely page-backed: zero dense
+                # copies of immutable shared prefix rows; extract private tail only.
+                n_shared = len(cow_pages)
+                priv_pids = used_pids[n_shared:]
+                tail_toks = max(0, off - n_shared * pg)
+                tail_blks = max(0, nb - n_shared * bpp)
+                if self.k_pages is not None and self.v_pages is not None:
+                    if tail_toks > 0 and priv_pids:
+                        k_parts = [self.k_pages[p] for p in priv_pids]
+                        v_parts = [self.v_pages[p] for p in priv_pids]
+                        out.kv.keys = mx.concatenate(k_parts, axis=1)[None, :, :tail_toks, :]
+                        out.kv.values = mx.concatenate(v_parts, axis=1)[None, :, :tail_toks, :]
+                    else:
+                        hkv = int(self.k_pages.shape[1])
+                        kd = int(self.k_pages.shape[3])
+                        vd = int(self.v_pages.shape[3])
+                        out.kv.keys = mx.zeros((1, hkv, 0, kd), dtype=self.k_pages.dtype)
+                        out.kv.values = mx.zeros((1, hkv, 0, vd), dtype=self.v_pages.dtype)
+                    out.kv.offset = off
+                if self.raw_pages is not None:
+                    if tail_toks > 0 and priv_pids:
+                        r_parts = [self.raw_pages[p] for p in priv_pids]
+                        out.raw_keys = mx.concatenate(r_parts, axis=0)[None, :tail_toks, :]
+                    else:
+                        d_idx = int(self.raw_pages.shape[2])
+                        out.raw_keys = mx.zeros((1, 0, d_idx), dtype=self.raw_pages.dtype)
+                if self.pooled_pages is not None:
+                    if tail_blks > 0 and priv_pids:
+                        n_priv_blk_pg = (tail_blks + bpp - 1) // bpp
+                        p_parts = [self.pooled_pages[p] for p in priv_pids[:n_priv_blk_pg]]
+                        out.pooled = mx.concatenate(p_parts, axis=0)[None, :tail_blks, :]
+                    else:
+                        d_idx = int(self.pooled_pages.shape[2])
+                        out.pooled = mx.zeros((1, 0, d_idx), dtype=self.pooled_pages.dtype)
+                    out.pooled_len = nb
+                    out.pooled_f32_t = None
+                out._cow_parked_tail_only = True
+            else:
+                if self.k_pages is not None and self.v_pages is not None:
+                    k_parts = [self.k_pages[p] for p in used_pids]
+                    v_parts = [self.v_pages[p] for p in used_pids]
+                    out.kv.keys = mx.concatenate(k_parts, axis=1)[None, :, :off, :]
+                    out.kv.values = mx.concatenate(v_parts, axis=1)[None, :, :off, :]
+                    out.kv.offset = off
+                if self.raw_pages is not None:
+                    r_parts = [self.raw_pages[p] for p in used_pids]
+                    out.raw_keys = mx.concatenate(r_parts, axis=0)[None, :off, :]
+                if nb > 0 and self.pooled_pages is not None:
+                    n_pg_blk = (nb + bpp - 1) // bpp
+                    p_parts = [self.pooled_pages[p] for p in pids[:n_pg_blk]]
+                    out.pooled = mx.concatenate(p_parts, axis=0)[None, :nb, :]
+                    out.pooled_len = nb
+                    out.pooled_f32_t = None
+        out.indexer_budget = self.indexer_budget
+        cow_pages = self._valid_slot_cow_pages(idx)
+        if cow_pages:
+            out._cow_prefix_pages = cow_pages
+        return out
+
+    def drop_slots(
+        self,
+        keep_indices: Sequence[int],
+        *,
+        reserved: int = 0,
+        verify_width: int = 1,
+    ) -> "PagedBatchedQSACache":
+        """Compact pool to retain only physical pages referenced by ``keep_indices``."""
+
+        keep = [int(i) for i in keep_indices]
+        if not keep:
+            raise ValueError("keep_indices must be non-empty")
+        out = PagedBatchedQSACache(len(keep), compress_ratio=self.ratio, page_size=self.page_size)
+        if self._vision_rows is not None:
+            out._bind_vision_rows([self._vision_rows[i] for i in keep])
+        out.offsets = [self.offsets[i] for i in keep]
+        out.pooled_lens = [self.pooled_lens[i] for i in keep]
+        out.indexer_budget = self.indexer_budget
+
+        old_to_new: dict[int, int] = {}
+        ordered_old: list[int] = []
+        new_slot_pages: list[list[int]] = []
+        for old_b in keep:
+            mapped: list[int] = []
+            for old_pid in self._slot_pages[old_b]:
+                new_pid = old_to_new.get(old_pid)
+                if new_pid is None:
+                    new_pid = len(ordered_old)
+                    old_to_new[old_pid] = new_pid
+                    ordered_old.append(old_pid)
+                mapped.append(new_pid)
+            new_slot_pages.append(mapped)
+
+        if ordered_old:
+            idx_arr = mx.array(ordered_old, dtype=mx.int32)
+            if self.k_pages is not None:
+                out.k_pages = mx.take(self.k_pages, idx_arr, axis=0)
+            if self.v_pages is not None:
+                out.v_pages = mx.take(self.v_pages, idx_arr, axis=0)
+            if self.raw_pages is not None:
+                out.raw_pages = mx.take(self.raw_pages, idx_arr, axis=0)
+            if self.pooled_pages is not None:
+                out.pooled_pages = mx.take(self.pooled_pages, idx_arr, axis=0)
+            n_kept = len(ordered_old)
+            out._pool_cap = n_kept
+            out._pool_used = n_kept
+            out._page_refcounts = [0] * n_kept
+            out._page_immutable = [False] * n_kept
+            for new_pid, old_pid in enumerate(ordered_old):
+                out._page_immutable[new_pid] = bool(self._page_immutable[old_pid])
+                skey = self._pid_to_shared_key.get(old_pid)
+                if skey is not None:
+                    out._shared_key_to_pid[skey] = new_pid
+                    out._pid_to_shared_key[new_pid] = skey
+                    saved_pg = self._shared_key_to_page.get(skey)
+                    if saved_pg is not None:
+                        out._shared_key_to_page[skey] = saved_pg
+            for mapped in new_slot_pages:
+                for new_pid in mapped:
+                    out._page_refcounts[new_pid] += 1
+        out._slot_pages = new_slot_pages
+        out._invalidate_page_table()
+        return out
+
+    def append_single_caches(
+        self,
+        new_caches: Sequence[QSACache],
+        *,
+        paged: Optional[bool] = None,
+        **limits: int,
+    ) -> "BatchedQSACache":
+        """Join newly prefilled ``QSACache`` slots, deduplicating shared COW prefix pages."""
+
+        if not new_caches:
+            return self
+        if paged is False:
+            existing_single = [self.extract_slot(b) for b in range(self.batch_size)]
+            return BatchedQSACache.from_single_caches([*existing_single, *new_caches], **limits)
+        return PagedBatchedQSACache.from_single_caches(
+            new_caches, existing=self, page_size=self.page_size, **limits
+        )
+
+    @property
+    def total_live_pages(self) -> int:
+        return sum(1 for rc in self._page_refcounts if rc > 0)
+
+    @property
+    def shared_page_count(self) -> int:
+        return sum(
+            1
+            for pid, rc in enumerate(self._page_refcounts)
+            if rc > 0 and (self._page_immutable[pid] or rc > 1)
+        )
+
+    @property
+    def private_page_count(self) -> int:
+        return self.total_live_pages - self.shared_page_count
+
+    @property
+    def nbytes(self) -> int:
+        total = 0
+        for buf in (self.k_pages, self.v_pages, self.raw_pages, self.pooled_pages):
             if buf is not None:
                 total += buf.nbytes
         return total
@@ -7408,7 +8422,41 @@ def _drop_arrays_cache_slots(cache: ArraysCache, keep_indices: Sequence[int]) ->
     return out
 
 
-def merge_qwen4_caches(caches_per_slot: Sequence[list[Any]], **limits: int) -> list[Any]:
+def _should_use_paged_qsa(
+    caches: Sequence[QSACache],
+    *,
+    existing: Optional[BatchedQSACache] = None,
+    paged: Optional[bool] = None,
+) -> bool:
+    if paged is not None:
+        return bool(paged)
+    existing_count = existing.batch_size if existing is not None else 0
+    if existing_count + len(caches) < 2:
+        return False
+    if isinstance(existing, PagedBatchedQSACache):
+        return True
+    seen_keys: set[tuple[int, int]] = set()
+    if existing is not None:
+        for b_prev in range(existing.batch_size):
+            slot_keys = {p.key for p in existing._valid_slot_cow_pages(b_prev)}
+            if slot_keys & seen_keys:
+                return True
+            seen_keys.update(slot_keys)
+    for c in caches:
+        slot_keys = {p.key for p in (getattr(c, "_cow_prefix_pages", None) or ())}
+        if slot_keys & seen_keys:
+            return True
+        seen_keys.update(slot_keys)
+    return False
+
+
+def merge_qwen4_caches(
+    caches_per_slot: Sequence[list[Any]],
+    *,
+    paged: Optional[bool] = None,
+    page_size: int = 256,
+    **limits: int,
+) -> list[Any]:
     """Merge ``B`` per-slot Qwen4 model/MTP cache lists into one batched cache list."""
 
     if not caches_per_slot:
@@ -7419,7 +8467,14 @@ def merge_qwen4_caches(caches_per_slot: Sequence[list[Any]], **limits: int) -> l
         layer_entries = [slot_cache[layer_idx] for slot_cache in caches_per_slot]
         first = layer_entries[0]
         if isinstance(first, QSACache):
-            merged.append(BatchedQSACache.from_single_caches(layer_entries, **limits))
+            if _should_use_paged_qsa(layer_entries, paged=paged):
+                merged.append(
+                    PagedBatchedQSACache.from_single_caches(
+                        layer_entries, page_size=page_size, **limits
+                    )
+                )
+            else:
+                merged.append(BatchedQSACache.from_single_caches(layer_entries, **limits))
         elif isinstance(first, ArraysCache):
             merged.append(_merge_arrays_caches(layer_entries))
         elif first is None:
@@ -7429,12 +8484,16 @@ def merge_qwen4_caches(caches_per_slot: Sequence[list[Any]], **limits: int) -> l
     return merged
 
 
-def extract_qwen4_slot_cache(batched_cache: list[Any], slot_idx: int) -> list[Any]:
+def extract_qwen4_slot_cache(
+    batched_cache: list[Any], slot_idx: int, *, parked: bool = False
+) -> list[Any]:
     """Extract one slot from a batched Qwen4 cache back into a standalone ``B=1`` cache."""
 
     out: list[Any] = []
     for entry in batched_cache:
-        if isinstance(entry, BatchedQSACache):
+        if isinstance(entry, PagedBatchedQSACache):
+            out.append(entry.extract_slot(slot_idx, parked=parked))
+        elif isinstance(entry, BatchedQSACache):
             out.append(entry.extract_slot(slot_idx))
         elif isinstance(entry, ArraysCache):
             out.append(_extract_arrays_cache_slot(entry, slot_idx))
@@ -7445,15 +8504,35 @@ def extract_qwen4_slot_cache(batched_cache: list[Any], slot_idx: int) -> list[An
     return out
 
 
-def drop_qwen4_batch_slots(batched_cache: list[Any], keep_indices: Sequence[int], **limits: int) -> list[Any]:
+def drop_qwen4_batch_slots(
+    batched_cache: list[Any],
+    keep_indices: Sequence[int],
+    *,
+    paged: Optional[bool] = None,
+    **limits: int,
+) -> list[Any]:
     """Drop finished slots from a batched Qwen4 cache, keeping ``keep_indices``."""
 
+    keep = [int(i) for i in keep_indices]
     out: list[Any] = []
     for entry in batched_cache:
-        if isinstance(entry, BatchedQSACache):
-            out.append(entry.drop_slots(keep_indices, **limits))
+        if isinstance(entry, PagedBatchedQSACache):
+            # Keep an already-paged multi-lane cohort paged across cancellations
+            # and shrinks (len(keep) >= 2) unless contiguous layout was explicitly
+            # requested (paged=False); collapse back to contiguous only for solo B=1.
+            stay_paged = paged is True or (paged is None and len(keep) >= 2)
+            if stay_paged:
+                out.append(entry.drop_slots(keep, **limits))
+            else:
+                out.append(
+                    BatchedQSACache.from_single_caches(
+                        [entry.extract_slot(i) for i in keep], **limits
+                    )
+                )
+        elif isinstance(entry, BatchedQSACache):
+            out.append(entry.drop_slots(keep, **limits))
         elif isinstance(entry, ArraysCache):
-            out.append(_drop_arrays_cache_slots(entry, keep_indices))
+            out.append(_drop_arrays_cache_slots(entry, keep))
         elif entry is None:
             out.append(None)
         else:
@@ -7462,7 +8541,11 @@ def drop_qwen4_batch_slots(batched_cache: list[Any], keep_indices: Sequence[int]
 
 
 def append_qwen4_slot_caches(
-    batched_cache: list[Any], new_slot_caches: Sequence[list[Any]], **limits: int,
+    batched_cache: list[Any],
+    new_slot_caches: Sequence[list[Any]],
+    *,
+    paged: Optional[bool] = None,
+    **limits: int,
 ) -> list[Any]:
     """Join newly prefilled ``B=1`` slot caches into an active batched Qwen4 cache."""
 
@@ -7472,7 +8555,7 @@ def append_qwen4_slot_caches(
     for layer_idx, entry in enumerate(batched_cache):
         new_entries = [slot_cache[layer_idx] for slot_cache in new_slot_caches]
         if isinstance(entry, BatchedQSACache):
-            out.append(entry.append_single_caches(new_entries, **limits))
+            out.append(entry.append_single_caches(new_entries, paged=paged, **limits))
         elif isinstance(entry, ArraysCache):
             out.append(_merge_arrays_caches([entry, *new_entries]))
         elif entry is None:
@@ -9628,11 +10711,14 @@ class QSAIndexer(nn.Module):
                 blk_valid_rows.append(row_ok)
             blk_ids = mx.array(blk_ids_rows, dtype=mx.int32)  # [B, max_delta]
             blk_valid = mx.array(blk_valid_rows, dtype=mx.bool_)  # [B, max_delta]
-            tok_ids = (
-                blk_ids[:, :, None] * ratio + mx.arange(ratio, dtype=mx.int32)[None, None, :]
-            )  # [B, max_delta, ratio]
-            b_idx_3d = mx.arange(B, dtype=mx.int32)[:, None, None]
-            raw_blocks = cache.raw_keys[b_idx_3d, tok_ids, :]  # [B, max_delta, ratio, D]
+            if getattr(cache, "is_paged", False):
+                raw_blocks = cache.read_raw_blocks_batched(blk_ids)
+            else:
+                tok_ids = (
+                    blk_ids[:, :, None] * ratio + mx.arange(ratio, dtype=mx.int32)[None, None, :]
+                )  # [B, max_delta, ratio]
+                b_idx_3d = mx.arange(B, dtype=mx.int32)[:, None, None]
+                raw_blocks = cache.raw_keys[b_idx_3d, tok_ids, :]  # [B, max_delta, ratio, D]
             pooled_new = raw_blocks.astype(mx.float32).mean(axis=2).astype(raw_blocks.dtype)
             pooled_new = self.k_layernorm(pooled_new)
             starts = blk_ids * ratio
@@ -9659,13 +10745,18 @@ class QSAIndexer(nn.Module):
                         _yarn_amplitude(cos, self._rope_attention_scaling),
                         _yarn_amplitude(sin, self._rope_attention_scaling),
                     )[:, 0, :]
-            cache._ensure_pooled_capacity(max_new_nb, pooled_new)
-            b_idx_2d = mx.arange(B, dtype=mx.int32)[:, None]
-            existing = cache.pooled[b_idx_2d, blk_ids, :]
-            cache.pooled[b_idx_2d, blk_ids, :] = mx.where(
-                blk_valid[:, :, None], rotated, existing
-            )
+            if getattr(cache, "is_paged", False):
+                cache.write_pooled_blocks_batched(blk_ids_rows, blk_valid_rows, rotated)
+            else:
+                cache._ensure_pooled_capacity(max_new_nb, pooled_new)
+                b_idx_2d = mx.arange(B, dtype=mx.int32)[:, None]
+                existing = cache.pooled[b_idx_2d, blk_ids, :]
+                cache.pooled[b_idx_2d, blk_ids, :] = mx.where(
+                    blk_valid[:, :, None], rotated, existing
+                )
         cache.pooled_lens = new_nbs
+        if getattr(cache, "is_paged", False):
+            return cache.pooled_pages
         return cache.pooled[:, :max_new_nb, :]
 
     def _call_batched(
@@ -9674,7 +10765,7 @@ class QSAIndexer(nn.Module):
         cache: BatchedQSACache,
         qk_rows: Optional[mx.array],
     ):
-        """Ragged multi-sequence QSA selection for ``B = 1..16`` (AR and MTP verify)."""
+        """Ragged multi-sequence QSA selection for ``B = 1..24`` (AR and MTP verify)."""
 
         B, S, _ = hidden.shape
         cache.indexer_budget = self.block_topk * self.ratio
@@ -9714,7 +10805,33 @@ class QSAIndexer(nn.Module):
         from mtplx.kernels import qsa_verify_select
 
         k_eff = min(self.block_topk, max_nb)
-        if _is_gpu_metal_context() and q.dtype in (mx.bfloat16, mx.float16, mx.float32):
+        if getattr(cache, "is_paged", False):
+            if _is_gpu_metal_context() and q.dtype in (mx.bfloat16, mx.float16, mx.float32):
+                masked = qsa_verify_select.paged_pooled_block_scores(
+                    q,
+                    cache.pooled_pages,
+                    cache.page_table_array(),
+                    pos_arr,
+                    self._score_divisor(),
+                    ratio=self.ratio,
+                    nb=max_nb,
+                )
+                if masked.ndim == 2:
+                    masked = masked[None, :, :]
+            else:
+                pooled_dense = cache.materialize_pooled_cpu(max_nb)
+                pooled_t = mx.swapaxes(pooled_dense.astype(mx.float32), 1, 2)[:, None, :, :]
+                raw = mx.matmul(q.astype(mx.float32), pooled_t)
+                scores = mx.maximum(raw, 0.0).sum(axis=2) / self._score_divisor()
+                nb_q = (positions + 1) // self.ratio
+                blk = mx.arange(max_nb, dtype=mx.int32)[None, None, :]
+                masked = mx.where(
+                    blk < nb_q[:, :, None],
+                    scores,
+                    mx.array(-mx.inf, dtype=mx.float32),
+                )
+                masked = masked - blk.astype(mx.float32) * 1e-12
+        elif _is_gpu_metal_context() and q.dtype in (mx.bfloat16, mx.float16, mx.float32):
             masked = qsa_verify_select.pooled_block_scores(
                 q,
                 pooled,
@@ -10073,6 +11190,50 @@ def _qsa_batched_rows_gather_attention_fallback(
     return out.reshape(B, H_q, S, D)
 
 
+def _qsa_paged_batched_rows_gather_attention_fallback(
+    q: mx.array,
+    k_pages: mx.array,
+    v_pages: mx.array,
+    page_table: mx.array,
+    token_idx: mx.array,
+    token_ok: mx.array,
+    scale: float,
+    *,
+    page_size: int = 256,
+) -> mx.array:
+    """Portable vectorized page-table rows-gather attention for CPU/fallback geometries."""
+
+    B, H_q, S, D = (int(d) for d in q.shape)
+    H_kv = int(k_pages.shape[1])
+    rep = H_q // H_kv
+    pg = int(page_size)
+    max_pages = int(page_table.shape[1])
+    tok_clamped = mx.maximum(token_idx.astype(mx.int32), 0)
+    lp = mx.minimum(tok_clamped // pg, max_pages - 1)
+    ip = tok_clamped - lp * pg
+    b_idx = mx.arange(B, dtype=mx.int32)[:, None, None]
+    pids = mx.maximum(page_table[b_idx, lp], 0)  # [B, S, W]
+    h_idx = mx.arange(H_kv, dtype=mx.int32)[None, :, None, None]
+    k_sel = k_pages[pids[:, None, :, :], h_idx, ip[:, None, :, :], :]  # [B, H_kv, S, W, D]
+    v_sel = v_pages[pids[:, None, :, :], h_idx, ip[:, None, :, :], :]  # [B, H_kv, S, W, D]
+    q_g = q.reshape(B, H_kv, rep, S, 1, D)
+    scores = (
+        mx.matmul(
+            q_g.astype(mx.float32),
+            mx.swapaxes(k_sel.astype(mx.float32), -1, -2)[:, :, None, :, :, :],
+        )
+        * float(scale)
+    )
+    scores = mx.where(
+        token_ok[:, None, None, :, None, :],
+        scores,
+        mx.array(-mx.inf, dtype=mx.float32),
+    )
+    probs = mx.softmax(scores, axis=-1).astype(q.dtype)
+    out = mx.matmul(probs, v_sel[:, :, None, :, :, :])
+    return out.reshape(B, H_q, S, D)
+
+
 class Attention(nn.Module):
     """Gated GQA (qwen3_5 style: double-width q_proj, sigmoid output gate,
     per-head q/k RMSNorm, partial rotary) masked by the QSA indexer.
@@ -10158,7 +11319,7 @@ class Attention(nn.Module):
         return _glue.qsa_rope_installed()
 
     def _call_batched(self, x: mx.array, cache: BatchedQSACache) -> mx.array:
-        """Concurrent ragged-offset batched QSA attention (``B = 1..16``, AR and MTP verify)."""
+        """Concurrent ragged-offset batched QSA attention (``B = 1..24``, AR and MTP verify)."""
 
         B, S, _ = x.shape
         pos_arr = getattr(cache, "compiled_offsets", None)
@@ -10248,7 +11409,19 @@ class Attention(nn.Module):
             _, tok_idx, tok_ok, _ = sel_mask
             from mtplx.kernels import qsa_rows_attend
 
-            if _is_gpu_metal_context() and qsa_rows_attend.batched_geometry_served(
+            if getattr(cache, "is_paged", False):
+                pt = cache.page_table_array()
+                if _is_gpu_metal_context() and qsa_rows_attend.paged_batched_geometry_served(
+                    q, bank_k, pt, tok_idx, self.indexer.ratio, page_size=cache.page_size
+                ):
+                    out = qsa_rows_attend.paged_batched_attention(
+                        q, bank_k, bank_v, pt, tok_idx, tok_ok, self.scale, page_size=cache.page_size
+                    )
+                else:
+                    out = _qsa_paged_batched_rows_gather_attention_fallback(
+                        q, bank_k, bank_v, pt, tok_idx, tok_ok, self.scale, page_size=cache.page_size
+                    )
+            elif _is_gpu_metal_context() and qsa_rows_attend.batched_geometry_served(
                 q, bank_k, tok_idx, self.indexer.ratio
             ):
                 out = qsa_rows_attend.batched_attention(
@@ -10263,6 +11436,11 @@ class Attention(nn.Module):
 
         # Batched dense causal (all slots within QSA budget): use fused Metal
         # ragged-kv_len kernel when geometry matches, else portable SDPA.
+        t_max = max(kv_lens)
+        if getattr(cache, "is_paged", False):
+            dense_k, dense_v = cache.materialize_dense_kv(t_max)
+        else:
+            dense_k, dense_v = bank_k, bank_v
         if (
             _qsa_dense_verify_fused_enabled()
             and 1 <= int(S) <= 16
@@ -10274,20 +11452,19 @@ class Attention(nn.Module):
                 qsa_dense_verify_supported,
             )
 
-            if qsa_dense_verify_supported(q, bank_k, bank_v, gate_heads):
+            if qsa_dense_verify_supported(q, dense_k, dense_v, gate_heads):
                 out = qsa_dense_verify_fused(
                     q,
-                    bank_k,
-                    bank_v,
+                    dense_k,
+                    dense_v,
                     gate_heads,
                     scale=self.scale,
                     kv_len=kv_len_arr,
                 )
                 return _linear(self.o_proj, out)
 
-        t_max = max(kv_lens)
-        k_live = bank_k[:, :, :t_max, :]
-        v_live = bank_v[:, :, :t_max, :]
+        k_live = dense_k[:, :, :t_max, :]
+        v_live = dense_v[:, :, :t_max, :]
         qpos = pos_arr[:, None] + mx.arange(S, dtype=mx.int32)[None, :]  # [B, S]
         tpos = mx.arange(t_max, dtype=mx.int32)[None, None, :]  # [1, 1, t_max]
         mask = (tpos <= qpos[:, :, None])[:, None, :, :]  # [B, 1, S, t_max]
@@ -14139,7 +15316,7 @@ class PLELayer(nn.Module):
             and not self.training
             and _is_gpu_metal_context()
             and hidden.ndim == 3
-            and 1 <= int(hidden.shape[0]) <= 16
+            and 1 <= int(hidden.shape[0]) <= 24
             and 1 <= int(hidden.shape[1]) <= 16
             and hidden.dtype in (mx.bfloat16, mx.float16)
         ):
@@ -14662,12 +15839,12 @@ class Qwen4ExpTextModel(nn.Module):
             if (
                 # S<=4 covers AR decode (S=1) and MTP verify widths (S=2..4,
                 # depth ceiling 3) across solo (B=1) and concurrent cohorts
-                # (B=2..16): each (run, capture, B) compiles once and replays in
+                # (B=2..24): each (run, capture, B) compiles once and replays in
                 # C++, removing ~15-20ms/step of Python graph-build overhead on
                 # concurrent decode rounds while GDN state shapes stay S-invariant.
                 # Prefill and masked/padded forwards stay eager.
                 1 <= h.shape[1] <= 4
-                and 1 <= h.shape[0] <= 16
+                and 1 <= h.shape[0] <= 24
                 and taps is None
                 and ssm_mask is None
                 and _DEFERRED_GDN_PREV_KEEP.get() is None
