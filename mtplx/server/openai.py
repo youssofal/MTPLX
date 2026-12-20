@@ -3236,7 +3236,10 @@ def _resolve_server_memory_plan_inputs(
             else None
         )
         if resolved_wired_limit is None:
-            wl = caps_map.get("system_wired_limit_bytes") or caps_map.get("wired_limit_bytes")
+            # Read only the detected OS/Metal system wired limit (never the MLX
+            # residency cap, which is capped at 160 GiB even on 192 GiB Macs with
+            # a raised 180 GiB iogpu.wired_limit_mb).
+            wl = caps_map.get("system_wired_limit_bytes")
             if isinstance(wl, int) and wl > 0:
                 resolved_wired_limit = int(wl)
 
@@ -5065,6 +5068,8 @@ def _apply_metal_memory_caps(
     ) or _is_headless_max_memory_limit()
     mem_raw = _resolve_memory_limit_env(total_ram)
     wired_raw = os.environ.get("MTPLX_WIRED_LIMIT_BYTES")
+    metal_system_wired = _system_wired_limit_bytes(mx)
+    detected_system_wired = metal_system_wired
     if total_ram is None or total_ram <= 0:
         if not mem_raw and not wired_raw:
             return {"applied": False, "reason": "ram_unknown"}
@@ -5077,9 +5082,40 @@ def _apply_metal_memory_caps(
         # (memory_plan.usable_engine_bytes): 75%, bounded on large
         # unified-memory boxes, and leaving a desktop's apps room from
         # 128 GB up.
-        from mtplx.memory_plan import _ram_share_bytes, usable_engine_bytes
+        from mtplx.memory_plan import (
+            _ram_share_bytes,
+            _resolve_wired_limit_bytes,
+            detect_total_ram_bytes,
+            usable_engine_bytes,
+        )
 
-        default_mem = usable_engine_bytes(total_ram)
+        iogpu_wired = _resolve_wired_limit_bytes(total_ram, None)
+        host_ram = detect_total_ram_bytes()
+        metal_wired_for_ram = (
+            metal_system_wired
+            if (
+                metal_system_wired is not None
+                and metal_system_wired <= total_ram
+                and (
+                    mx_module is not None
+                    or host_ram is None
+                    or int(total_ram) == int(host_ram)
+                )
+            )
+            else None
+        )
+        if iogpu_wired is not None:
+            detected_system_wired = (
+                min(iogpu_wired, metal_wired_for_ram)
+                if metal_wired_for_ram is not None
+                else iogpu_wired
+            )
+        else:
+            detected_system_wired = metal_wired_for_ram
+        default_mem = usable_engine_bytes(
+            total_ram,
+            wired_limit_bytes=detected_system_wired,
+        )
         default_wired = min(
             default_mem,
             max(4 * 1024**3, int(total_ram * 0.60)),
@@ -5124,7 +5160,9 @@ def _apply_metal_memory_caps(
             from mtplx.memory_plan import engine_envelope_bytes
 
             lifted = engine_envelope_bytes(
-                total_ram, resident_floor_bytes=resident_floor
+                total_ram,
+                resident_floor_bytes=resident_floor,
+                wired_limit_bytes=detected_system_wired,
             )
             if lifted > mem_limit:
                 mem_limit = lifted
@@ -5142,14 +5180,15 @@ def _apply_metal_memory_caps(
     if wired_limit > mem_limit:
         wired_limit = mem_limit
         applied["wired_limit_clamped_to_memory_limit"] = True
-    system_wired = _system_wired_limit_bytes(mx)
-    if system_wired is not None and wired_limit > system_wired:
+    if detected_system_wired is not None:
+        applied["system_wired_limit_bytes"] = int(detected_system_wired)
+    if metal_system_wired is not None and wired_limit > metal_system_wired:
         # A refused wired limit wires nothing and leaves the keepalive off
         # (Flash-Next Speed on a stock 96 GB Mac asks for 80.3 GiB of about
         # 72); wire what macOS allows instead.
         applied["wired_limit_requested_bytes"] = int(wired_limit)
-        applied["system_wired_limit_bytes"] = system_wired
-        wired_limit = system_wired
+        applied["system_wired_limit_bytes"] = int(metal_system_wired)
+        wired_limit = metal_system_wired
     # Prefer the new top-level mx.set_memory_limit / mx.set_wired_limit; fall
     # back to the deprecated mx.metal.* names if running on an older MLX.
     try:
@@ -5171,6 +5210,7 @@ def _apply_metal_memory_caps(
             mx, "set_wired_limit", int(wired_limit)
         )
         applied["wired_limit_bytes"] = int(wired_limit)
+        applied["mlx_residency_cap_bytes"] = int(wired_limit)
     except Exception as exc:
         applied["wired_limit_error"] = str(exc)
     if "memory_limit_bytes" not in applied and "wired_limit_bytes" not in applied:

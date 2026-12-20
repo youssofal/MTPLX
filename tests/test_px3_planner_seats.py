@@ -199,7 +199,8 @@ def test_flash_next_96g_catalog_planner_and_fixed_m4_gate_agree():
     assert live + (context + 1_024) * promotion_per_token > old_line
 
 
-def test_flash_next_128g_desktop_seat():
+def test_flash_next_128g_desktop_seat(monkeypatch):
+    monkeypatch.setattr("mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None)
     # G5 (09-29): 90 GiB on a 128 GB desktop (96 GiB before), which still
     # covers Flash-Next's 83.3 GiB resident floor, so the floor does not lift it.
     caps, fit, window = _seat(FLASH_NEXT, 128)
@@ -243,7 +244,8 @@ def test_simulated_96g_seat_plans_like_the_real_one():
     assert plan.context_window_fit == 86_016
 
 
-def test_27b_envelope_never_reads_a_resident_floor():
+def test_27b_envelope_never_reads_a_resident_floor(monkeypatch):
+    monkeypatch.setattr("mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None)
     for ram_gb in (16, 24, 36, 48, 64, 96, 128):
         caps, fit, _window = _seat(DENSE_27B, ram_gb)
         assert caps["memory_limit_source"] == "default"

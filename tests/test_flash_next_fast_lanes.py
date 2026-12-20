@@ -583,7 +583,10 @@ def test_install_moe_grouped_verify_is_idempotent_and_validates_down_mode(monkey
 # ---------------------------------------------------------------------------
 
 
-def test_flash_next_128gb_unified_admission_admits_64k_and_128k_with_sparse_crossover() -> None:
+def test_flash_next_128gb_unified_admission_admits_64k_and_128k_with_sparse_crossover(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr("mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None)
     fn_cfg = _flash_next_config(routed_group=32, shared_bits=8)
     fn_weights = int(77.33 * GIB)
 
@@ -633,7 +636,10 @@ def test_flash_next_128gb_unified_admission_admits_64k_and_128k_with_sparse_cros
     assert tight_96.admitted is False
 
 
-def test_admission_envelope_honors_resident_floor_on_128gb_without_starving_small_macs() -> None:
+def test_admission_envelope_honors_resident_floor_on_128gb_without_starving_small_macs(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr("mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None)
     # Default 128 GB without high resident floor keeps G5 90 GiB / 38 GiB desktop headroom.
     assert mp.admission_envelope_bytes(128 * GIB) == 90 * GIB
     # Model with 92 GiB resident floor gets 96 GiB (75% share, 32 GiB OS headroom),
