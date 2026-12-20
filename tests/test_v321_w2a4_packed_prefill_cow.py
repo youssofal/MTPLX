@@ -13,6 +13,7 @@ import time
 import types
 import weakref
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
@@ -2433,3 +2434,568 @@ def test_r1_p1_9_serial_continuation_preserves_packed_prefill_fallback_receipt()
     for sl in (one, two):
         sched.cancel(sl.request_id)
     sched.step()
+
+
+def test_r2_p0_completed_ssd_replacement_never_parks_slot_after_worker_wakeup(
+    tmp_path: Any,
+) -> None:
+    """R2 P0: Fast worker completion during replacement submission never leaves slot parked."""
+    import inspect
+    import sys
+    from concurrent.futures import Future
+
+    from mtplx.batching.v3_scheduler import V3RequestSpec, V3ServerSchedulerAdapter
+    from mtplx.cache_bank.cold_tier import SessionBankColdTier
+    from mtplx.cache_state import snapshot_untrimmable_cache_lazy as snapshot_recurrent
+    from tests import test_v321_w2a3_native_ar_64lane as ar
+    from tests.test_v32_n6_bank_leak_pins_ssd import _sql_total_hits
+
+    fn = ar.test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge
+    src = (
+        inspect.getsource(fn).split("    # Turn 2:")[0]
+        + "    return sched, driver, bank, cow_store, t1_prompts, _spec\n"
+    )
+    setup_src = src.replace(
+        "bank = SessionBank(",
+        'bank = SessionBank(cold_tier=cold, execution_profile_digest="cpu", kv_layout="token_major", compute_mode="lossless", ',
+    )
+
+    for order in ("fast", "existing_fast", "control"):
+        cold = SessionBankColdTier(
+            base_dir=tmp_path / f"bank-{order}",
+            mode="on",
+            max_bytes=128 << 20,
+            min_prefix_tokens=256,
+        )
+        drv = None
+        try:
+            ns = dict(vars(ar), cold=cold)
+            exec(setup_src, ns)
+            mx.random.seed(410)
+            sched, drv, bank, _cow, prompts, spec = ns[fn.__name__]()
+            assert cold.flush(timeout_s=5)
+            bank.clear()
+
+            bridge = object.__new__(openai_mod._ServerV3SchedulerHooks)
+            bridge.state = drv.state
+            bridge.qwen4_coordinator = sched.hooks
+            bridge.qwen4_driver = drv
+            sched.hooks = bridge
+
+            work: list[Any] = []
+            adapter = V3ServerSchedulerAdapter(
+                config=sched.config,
+                hooks=sched.hooks,
+                model_scheduler=types.SimpleNamespace(
+                    submit_foreground=lambda fn_cb, **_kw: work.append(fn_cb)
+                ),
+            )
+            adapter.scheduler = sched
+            adapter.cow_store = sched.cow_store
+            adapter.prefix_waiter = sched.prefix_waiter
+            drv.state.v3_scheduler = adapter
+
+            future: Future[Any] = Future()
+            active = sched.submit(
+                V3RequestSpec(
+                    request_id=f"decoder-{order}",
+                    prompt_ids=[91] * 10,
+                    max_tokens=8,
+                    verify_width=1,
+                )
+            )
+            assert sched.step() and active.phase.name == "DECODE_READY"
+
+            sl = sched.submit(
+                spec(
+                    f"switch-{order}",
+                    "agent-0",
+                    prompts[0] + tuple(range(1, 169)) + (91,) * 200,
+                    out=3,
+                ),
+                future=future,
+            )
+            assert sched._admit_waiting() and sl.phase.name == "PREFILLING"
+            ident = drv._session_bank_identity(sl)
+
+            # Start and complete the initial 600-token exact prefetch, then publish a
+            # newer 768-token checkpoint so preparation replaces it with a partial ticket
+            # (or in existing_fast, block the existing exact ticket until yield returns).
+            gate = threading.Event()
+            if order == "existing_fast":
+                orig_lookup = cold.lookup
+
+                def _gated_lookup(*a: Any, **kw: Any) -> Any:
+                    assert gate.wait(timeout=5)
+                    return orig_lookup(*a, **kw)
+
+                cold.lookup = _gated_lookup
+            else:
+                gate.set()
+            assert drv.maybe_prefetch_ssd(sl)
+            old_ticket = drv._ssd_prefetch_inflight[sl.slot_id]
+            expected_restored = 600 if order == "existing_fast" else 768
+            if order != "existing_fast":
+                assert old_ticket.done.wait(5) and old_ticket.result is not None
+
+                c2 = drv.model.make_cache()
+                shared = sl.prompt_ids[:768]
+                _ = drv.model(mx.array([shared]), cache=c2)
+                boundary = snapshot_recurrent(c2)
+                new_ids = shared + (42,) * 256
+                logits = drv.model(mx.array([new_ids[768:]]), cache=c2)
+                bank.checkpoint_budget_bytes = 16 << 20
+                entry = bank.put(
+                    runtime=drv.state.runtime,
+                    token_ids=new_ids,
+                    cache=c2,
+                    logits=logits[:, -1:, :],
+                    hidden=None,
+                    gdn_boundaries=[(768, boundary, None)],
+                    **ident,
+                )
+                assert entry is not None and cold.flush(timeout_s=5)
+                bank.clear()
+
+            # Force the worker to finish and clear metadata BEFORE
+            # _prepare_slot_for_prefill handles the returned _SSD_PREFETCH_PENDING.
+            line_no = next(
+                n
+                for n, line in enumerate(
+                    Path(openai_mod.__file__).read_text().splitlines(), 1
+                )
+                if "if restored is self._SSD_PREFETCH_PENDING:" in line
+            )
+            observed: list[tuple[str, bool, Any, bool]] = []
+
+            def _local_trace(frame: Any, event: str, _arg: Any) -> Any:
+                if event == "line" and frame.f_lineno == line_no:
+                    tk = drv._ssd_prefetch_inflight.get(sl.slot_id)
+                    if order == "existing_fast" and tk is old_ticket:
+                        gate.set()
+                        assert tk.done.wait(timeout=5)
+                        observed.append(
+                            (
+                                tk.kind,
+                                tk.done.is_set(),
+                                sl.metadata.get("_ssd_prefetch_pending"),
+                                sl.metadata.get("_ssd_prefetch_deadline_s") is not None,
+                            )
+                        )
+                    elif order == "fast" and tk is not None and tk is not old_ticket and tk.kind == "partial":
+                        assert tk.done.wait(timeout=5)
+                        observed.append(
+                            (
+                                tk.kind,
+                                tk.done.is_set(),
+                                sl.metadata.get("_ssd_prefetch_pending"),
+                                sl.metadata.get("_ssd_prefetch_deadline_s") is not None,
+                            )
+                        )
+                return _local_trace
+
+            def _trace(frame: Any, _event: str, _arg: Any) -> Any:
+                if frame.f_code is drv._prepare_slot_for_prefill.__code__:
+                    return _local_trace
+                return None
+
+            if order in ("fast", "existing_fast"):
+                sys.settrace(_trace)
+            try:
+                if order == "existing_fast":
+                    # Clear pending flag momentarily so the scheduler enters _prepare_slot_for_prefill
+                    # while old_ticket is still in flight, exercising _consume_or_yield_ssd_prefetch.
+                    with drv._prefetch_lock:
+                        sl.metadata.pop("_ssd_prefetch_pending", None)
+                for _ in range(10):
+                    moved = sched.step()
+                    if (
+                        (order == "existing_fast" and observed)
+                        or (order != "existing_fast" and drv.ssd_prefetch_started >= 2)
+                        or not moved
+                    ):
+                        break
+            finally:
+                gate.set()
+                sys.settrace(None)
+
+            if order == "fast":
+                assert observed == [("partial", True, None, False)]
+            elif order == "existing_fast":
+                assert observed == [("exact", True, None, False)]
+            tk = drv._ssd_prefetch_inflight.get(sl.slot_id)
+            if tk is not None:
+                assert tk.done.wait(timeout=5)
+            drv._ssd_prefetch_executor.shutdown(wait=True)
+            assert work, f"expected owner pump wakeup in {order} order"
+            while work:
+                work.pop(0)()
+
+            assert future.done() and future.result().error is None
+            assert active.phase.name == "FINISHED" and sl.phase.name == "FINISHED"
+            assert sl.prefix_restored_tokens == expected_restored
+            assert (
+                bank.ssd_hits,
+                cold.stats()["restore_hits"],
+                _sql_total_hits(cold),
+                drv.ssd_prefetch_hits,
+            ) == (1, 1, 1, 1)
+            assert len(drv._ssd_prefetch_inflight) == 0
+            assert len(bank.protected_donor_keys()) == 0
+            assert len(drv._active_donor_holds) == 0
+        finally:
+            if drv is not None:
+                ex = drv._ssd_prefetch_executor
+                drv.close_ssd_prefetch()
+                if ex is not None:
+                    ex.shutdown(wait=True)
+            cold.close(flush=True)
+
+
+def test_r2_p1_multilayer_paged_compaction_releases_each_old_layer_immediately() -> None:
+    """R2 P1: Layer-by-layer compaction drops each old layer before compacting the next."""
+    import copy
+    import inspect
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from mtplx.system_memory import SystemMemory
+    from tests import test_v321_w2a3_native_ar_64lane as ar
+
+    fn = ar.test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar
+    src = inspect.getsource(fn).split("    p35 =")[0] + "    return slots_36, cap, p36, adapter\n"
+    src = src.replace("adapter.config, cfg_35b, 32_768,", "adapter.config, cfg_35b, 1_048_576,")
+    ns = dict(vars(ar))
+    exec(src, ns)
+    slots, cap, p36, ad = ns[fn.__name__]()
+
+    try:
+        pool = p36.drop_slots(list(range(8)))
+        ad.scheduler.qwen4_capacity = cap
+        state = types.SimpleNamespace(
+            metal_memory_caps={"memory_limit_bytes": 90 * GIB},
+            runtime=None,
+            sessions=None,
+            session_bank=None,
+            v3_scheduler=ad,
+        )
+        drv = openai_mod._Qwen4BatchedExecutionDriver(
+            state, types.SimpleNamespace(), types.SimpleNamespace()
+        )
+        bridge = object.__new__(openai_mod._ServerV3SchedulerHooks)
+        bridge.state = state
+        bridge.qwen4_driver = drv
+        ad.scheduler.hooks = bridge
+
+        new_slot = replace(
+            slots[8],
+            slot_id=99,
+            prompt_ids=(5,) * 16300,
+            cow_view=None,
+            metadata={},
+            reserved_tokens=cap.reserve_rows(16302),
+        )
+        line = int(90 * GIB * openai_mod._PREFILL_ADMISSION_PRESSURE_FRACTION)
+        mem = SystemMemory(
+            available_bytes=35 * GIB, total_bytes=128 * GIB, level_percent=30, free_bytes=8 * GIB
+        )
+        drv._active_cache = [pool]
+        proj = ad.scheduler._qwen4_transition_peak_locked(slots[:8], slots[:8] + [new_slot])
+
+        def _clone_layer(idx: int) -> Any:
+            q = copy.copy(pool)
+            for attr in ("k_pages", "v_pages", "raw_pages", "pooled_pages"):
+                setattr(q, attr, getattr(q, attr) + idx + 1)
+            mx.eval(q.k_pages, q.v_pages, q.raw_pages, q.pooled_pages)
+            return q
+
+        drv._active_cache = [_clone_layer(i) for i in range(10)]
+        old_refs = [weakref.ref(e) for e in drv._active_cache]
+        assert len({id(r().k_pages) for r in old_refs}) == 10
+
+        reclaim_total, transient_one = drv._reclaimable_paged_pool_bytes()
+        compacted_one = pool.nbytes - pool.reclaimable_compact_nbytes
+        assert reclaim_total == 10 * pool.reclaimable_compact_nbytes
+        assert compacted_one < transient_one < 2 * compacted_one
+
+        # Guard refuses compaction when live room cannot cover gather + pad transient scratch.
+        with (
+            patch.object(
+                openai_mod,
+                "_mlx_memory_stats_live",
+                return_value={
+                    "ok": True,
+                    "active_memory_bytes": line - compacted_one,
+                    "cache_memory_bytes": 0,
+                },
+            ),
+            patch.object(openai_mod, "_read_system_memory", return_value=mem),
+            patch.object(openai_mod, "_release_allocator_pool", return_value=None),
+        ):
+            assert drv.growth_fits(proj, new_slot) is False
+            assert all(e.pool_cap == 2240 for e in drv._active_cache)
+
+        # With transient room for 1 layer, each trim drops the compacted layer's old backing
+        # immediately so peak overlap never exceeds 1 layer (old_alive steps 9..0).
+        used0 = sum(r().nbytes for r in old_refs)
+        trims: list[tuple[int, int, int]] = []
+
+        def _overlap_bytes() -> int:
+            live = {
+                id(e): e
+                for e in [*drv._active_cache, *(r() for r in old_refs)]
+                if e is not None
+            }
+            return sum(e.nbytes for e in live.values()) - used0
+
+        def _live_stats() -> dict[str, Any]:
+            return {
+                "ok": True,
+                "active_memory_bytes": line - transient_one + _overlap_bytes(),
+                "cache_memory_bytes": 0,
+            }
+
+        def _record_trim() -> None:
+            done = sum(e.pool_cap == 512 for e in drv._active_cache)
+            alive = sum(r() is not None for r in old_refs)
+            trims.append((done, alive, _overlap_bytes()))
+
+        with (
+            patch.object(openai_mod, "_mlx_memory_stats_live", side_effect=_live_stats),
+            patch.object(openai_mod, "_read_system_memory", return_value=mem),
+            patch.object(openai_mod, "_release_allocator_pool", side_effect=_record_trim),
+        ):
+            drv.growth_fits(proj, new_slot)
+
+        assert len(trims) == 11
+        assert trims[0] == (0, 10, 0)
+        for step_i in range(1, 11):
+            done, alive, extra = trims[step_i]
+            assert done == step_i
+            assert alive == 10 - step_i
+            assert extra == -step_i * pool.reclaimable_compact_nbytes
+        assert sum(r() is not None for r in old_refs) == 0
+        assert [e.pool_cap for e in drv._active_cache] == [512] * 10
+    finally:
+        for sl in slots:
+            if sl.cow_view is not None:
+                sl.cow_view.close()
+
+
+def test_r2_p1_proactive_ssd_prefetch_protects_ram_donor_and_cleans_up_holds(
+    tmp_path: Any,
+) -> None:
+    """R2 P1: Scheduler-initiated SSD prefetch holds its RAM fallback donor and releases cleanly."""
+    import inspect
+    from dataclasses import replace
+
+    from mtplx.cache_bank.cold_tier import SessionBankColdTier
+    from tests import test_v321_w2a3_native_ar_64lane as ar
+
+    fn = ar.test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge
+    src = (
+        inspect.getsource(fn).split("    # Turn 2:")[0]
+        + "    return sched, driver, bank, cow_store, t1_prompts, _spec\n"
+    )
+    setup_src = src.replace(
+        "bank = SessionBank(",
+        'bank = SessionBank(cold_tier=cold, execution_profile_digest="cpu", kv_layout="token_major", compute_mode="lossless", ',
+    )
+
+    def _run_proactive(mode: str) -> None:
+        cold = SessionBankColdTier(
+            base_dir=tmp_path / f"bank-{mode}",
+            mode="on",
+            max_bytes=128 << 20,
+            min_prefix_tokens=256,
+        )
+        owner_tid = threading.get_ident()
+        gate = threading.Event()
+        drv = None
+        try:
+            ns = dict(vars(ar), cold=cold)
+            exec(setup_src, ns)
+            mx.random.seed(410)
+            sched, drv, bank, _cow, prompts, spec = ns[fn.__name__]()
+            assert cold.flush(timeout_s=5)
+            bank.clear()
+
+            calls: list[tuple[str, int, Any]] = []
+            orig_lookup = cold.lookup
+
+            def _tracked(*a: Any, **kw: Any) -> Any:
+                is_worker = threading.get_ident() != owner_tid
+                calls.append(
+                    ("worker" if is_worker else "OWNER", len(a[0]), kw.get("preferred_entry_id"))
+                )
+                if is_worker:
+                    assert gate.wait(timeout=5)
+                if mode == "fail":
+                    raise OSError("simulated SSD failure")
+                return orig_lookup(*a, **kw)
+
+            cold.lookup = _tracked
+            active_spec = replace(
+                spec(f"active-{mode}", "finishing", (73,) * 284, out=3),
+                shared_prefix_tokens=None,
+            )
+            active_spec.metadata["generation_kwargs"].update(
+                commit_prompt_prefix_to_bank=False,
+                commit_final_state_to_bank=True,
+            )
+            active = sched.submit(active_spec)
+            assert sched.step() and active.phase.name == "DECODE_READY"
+
+            target = sched.submit(
+                replace(
+                    spec(f"target-{mode}", "agent-0", prompts[0] + (15, 21, 76), out=3),
+                    shared_prefix_tokens=None,
+                )
+            )
+            donor = prompts[0][:520]
+            ca = drv.model.make_cache()
+            logits = drv.model(mx.array([donor]), cache=ca)
+            entry = bank.put(
+                runtime=drv.state.runtime,
+                token_ids=donor,
+                cache=ca,
+                logits=logits[:, -1:, :],
+                hidden=None,
+                **dict(drv._session_bank_identity(target), session_id="sibling"),
+            )
+            assert entry is not None and bank.total_nbytes > 0
+            bank.max_bytes = bank.total_nbytes + 1024
+
+            if mode == "submit_error":
+                drv._ssd_prefetch_executor = types.SimpleNamespace(
+                    submit=lambda _fn: (_ for _ in ()).throw(RuntimeError("submit failed")),
+                    shutdown=lambda **_kw: None,
+                )
+                assert sched.step()
+                assert len(bank.protected_donor_keys()) == 0
+                assert len(drv._active_donor_holds) == 0
+                assert len(drv._ssd_prefetch_inflight) == 0
+                return
+
+            # Proactive scheduler prefetch starts ticket AND holds the validated RAM donor.
+            assert sched.step()
+            tk = drv._ssd_prefetch_inflight[target.slot_id]
+            assert tk.kind == "exact" and tk.min_restore == 520
+            assert donor in bank.protected_donor_keys()
+            assert target.slot_id in drv._active_donor_holds
+
+            # Finishing peer commits 287 tokens into the nearly full bank; donor survives.
+            for _ in range(6):
+                if active.is_terminal:
+                    break
+                sched.step()
+            assert active.phase.name == "FINISHED" and active.error is None
+            assert active.metadata.get("session_final_state_banked_tokens") == 287
+            assert donor in bank._entries
+
+            if mode == "cancel":
+                assert sched.cancel(target.request_id)
+                sched.run_until_idle(max_steps=15)
+                assert target.phase.name == "CANCELLED"
+                assert len(drv._ssd_prefetch_inflight) == 0
+                assert len(bank.protected_donor_keys()) == 0
+                assert len(drv._active_donor_holds) == 0
+                assert bank.total_nbytes <= bank.max_bytes
+                return
+
+            if mode == "expire":
+                # Expire the parked ticket deterministically while gate remains closed.
+                with drv._prefetch_lock:
+                    tk.started_s = time.monotonic() - float(drv._ssd_prefetch_timeout_s) - 1.0
+                    target.metadata["_ssd_prefetch_deadline_s"] = time.monotonic() - 1.0
+                sched.run_until_idle(max_steps=35)
+                assert target.phase.name == "FINISHED" and target.error is None
+                assert target.prefix_restored_tokens == 520
+                assert target.metadata.get("session_cache_source") == "ram"
+                assert drv.ssd_prefetch_timeouts >= 1
+                assert len(bank.protected_donor_keys()) == 0
+                assert len(drv._active_donor_holds) == 0
+                assert bank.total_nbytes <= bank.max_bytes
+                return
+
+            gate.set()
+            assert tk.done.wait(5)
+            sched.run_until_idle(max_steps=35)
+            assert target.phase.name == "FINISHED" and target.error is None
+            assert len(calls) == 1 and calls[0][0] == "worker"
+            assert len(bank.protected_donor_keys()) == 0
+            assert len(drv._active_donor_holds) == 0
+            assert bank.total_nbytes <= bank.max_bytes
+            if mode == "fail":
+                assert target.prefix_restored_tokens == 520
+                assert target.metadata.get("session_cache_source") == "ram"
+                assert bank.ssd_hits == 0
+            else:
+                assert target.prefix_restored_tokens == 600
+                assert target.metadata.get("session_cache_source") == "ssd"
+                assert bank.ssd_hits == 1
+        finally:
+            gate.set()
+            if drv is not None:
+                ex = drv._ssd_prefetch_executor
+                drv.close_ssd_prefetch()
+                if ex is not None:
+                    ex.shutdown(wait=True)
+            cold.close(flush=True)
+
+    for mode in ("fail", "success", "cancel", "expire", "submit_error"):
+        _run_proactive(mode)
+
+
+def test_r2_post_cancel_prefill_progress_callback_suppressed_in_bridge() -> None:
+    """R2 cleanup: Server bridge suppresses prefill_callback for cancelled packed prefill rows."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _run_arm(arm: str) -> list[list[int]]:
+        sched, drv, bank, cow_store, shared, spec = _build_r1_cow_scheduler_fixture(packed=True)
+        seed = sched.submit(spec("seed", "seed", shared + (87, 92), out=1))
+        sched.run_until_idle(max_steps=50)
+        assert seed.error is None and cow_store.stats()["checkpoints"]
+        bank.clear()
+
+        bridge = object.__new__(openai_mod._ServerV3SchedulerHooks)
+        bridge.state = drv.state
+        bridge.qwen4_coordinator = sched.hooks
+        bridge.qwen4_driver = drv
+        sched.hooks = bridge
+
+        ids = [shared + (10 + i,) * 8 for i in range(4)]
+        slots = [sched.submit(spec(f"p{i}", f"ag{i}", p, out=3)) for i, p in enumerate(ids)]
+        victim = slots[1]
+        orig_fwd = drv.model.forward_packed_prefill
+
+        def _tracked(*a: Any, **kw: Any) -> Any:
+            res = orig_fwd(*a, **kw)
+            if arm == "thread":
+                with ThreadPoolExecutor(1) as ex:
+                    assert ex.submit(sched.cancel, victim.request_id).result(2)
+            elif arm == "event":
+                victim.cancel_event.set()
+            return res
+
+        drv.model.forward_packed_prefill = _tracked
+        progress: list[tuple[str, int, bool]] = []
+        victim.metadata["prefill_callback"] = lambda row: progress.append(
+            (str(row["phase"]), int(row["chunk_size"]), victim.cancel_event.is_set())
+        )
+        if arm == "callback":
+            victim.metadata["token_callback"] = lambda _toks: (_ for _ in ()).throw(
+                openai_mod._StreamCancelled()
+            )
+
+        sched.run_until_idle(max_steps=100)
+        assert drv.packed_prefill_batches >= 1 and all(sl.error is None for sl in slots)
+        if arm == "control":
+            assert progress == [("completed", 8, False)]
+        else:
+            assert progress == [], f"arm {arm} leaked progress callback: {progress}"
+        return [sl.emitted_tokens for sl in slots if sl is not victim]
+
+    base = _run_arm("control")
+    for arm in ("thread", "event", "callback"):
+        assert _run_arm(arm) == base

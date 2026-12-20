@@ -36873,8 +36873,11 @@ class _Qwen4BatchedExecutionDriver:
             return len(self._ssd_prefetch_inflight) < int(self._ssd_prefetch_max_inflight)
 
     def _release_donor_hold_for_slot(self, slot_id: int) -> None:
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
         sid = int(slot_id)
-        with self._lock:
+        with lock:
             holds = getattr(self, "_active_donor_holds", None)
             if holds is not None:
                 holds.pop(sid, None)
@@ -36885,6 +36888,68 @@ class _Qwen4BatchedExecutionDriver:
                 rel()
             except Exception:
                 pass
+
+    def _set_donor_hold_for_slot(
+        self,
+        slot_id: int,
+        bank: Any | None,
+        donor_keys: set[tuple[int, ...]] | frozenset[tuple[int, ...]] | Sequence[tuple[int, ...]] | None,
+    ) -> Any:
+        """Atomically replace donor holds for ``slot_id`` without an unheld gap.
+
+        Returns a fallback context manager when ``bank`` exposes only a plural
+        context-manager hold API instead of ``acquire_donor_hold``.
+        """
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return nullcontext()
+        sid = int(slot_id)
+        normalized = {tuple(int(t) for t in k) for k in (donor_keys or ()) if k}
+        new_bank_releases: list[Callable[[], None]] = []
+        fallback_ctx: Any = nullcontext()
+        if normalized and bank is not None:
+            acquire_single = getattr(bank, "acquire_donor_hold", None)
+            if callable(acquire_single):
+                try:
+                    for donor_key in normalized:
+                        rel = acquire_single(donor_key)
+                        if callable(rel):
+                            new_bank_releases.append(rel)
+                except Exception:
+                    for rel in reversed(new_bank_releases):
+                        try:
+                            rel()
+                        except Exception:
+                            pass
+                    raise
+            else:
+                hold_plural = getattr(bank, "hold_donors", None) or getattr(
+                    bank, "hold_donor_keys", None
+                )
+                if callable(hold_plural):
+                    maybe_ctx = hold_plural(normalized)
+                    if hasattr(maybe_ctx, "__enter__") and hasattr(maybe_ctx, "__exit__"):
+                        fallback_ctx = maybe_ctx
+        with lock:
+            holds = getattr(self, "_active_donor_holds", None)
+            if holds is None:
+                holds = self._active_donor_holds = {}
+            rel_map = getattr(self, "_active_bank_donor_releases", None)
+            if rel_map is None:
+                rel_map = self._active_bank_donor_releases = {}
+            prev_bank_releases = rel_map.pop(sid, None) or []
+            if normalized:
+                holds[sid] = set(normalized)
+                if new_bank_releases:
+                    rel_map[sid] = new_bank_releases
+            else:
+                holds.pop(sid, None)
+        for old_rel in reversed(prev_bank_releases):
+            try:
+                old_rel()
+            except Exception:
+                pass
+        return fallback_ctx
 
     def _ensure_ssd_prefetch_executor(self) -> Any:
         with self._prefetch_lock:
@@ -36897,23 +36962,27 @@ class _Qwen4BatchedExecutionDriver:
                 )
             return self._ssd_prefetch_executor
 
-    def _cancel_ssd_prefetch(self, slot_id: int) -> bool:
+    def _cancel_ssd_prefetch(self, slot_id: int, *, slot: Any = None) -> bool:
+        lock = getattr(self, "_prefetch_lock", None)
+        inflight = getattr(self, "_ssd_prefetch_inflight", None)
+        if lock is None or inflight is None:
+            return False
         sid = int(slot_id)
-        with self._prefetch_lock:
-            ticket = self._ssd_prefetch_inflight.pop(sid, None)
+        live = slot if slot is not None else getattr(self, "_live_slots", {}).get(sid)
+        meta = getattr(live, "metadata", None) if live is not None else None
+        with lock:
+            ticket = inflight.pop(sid, None)
             if ticket is None:
                 return False
             ticket.cancelled.set()
             ticket.clear()
             ticket.done.set()
-            self.ssd_prefetch_cancelled += 1
-        live = getattr(self, "_live_slots", {}).get(sid)
-        meta = getattr(live, "metadata", None) if live is not None else None
-        if isinstance(meta, dict):
-            meta.pop("_ssd_prefetch_pending", None)
-            meta.pop("_ssd_prefetch_deadline_s", None)
-            meta.pop("_ssd_prefetch_waiting_queue", None)
-            meta.pop("_ssd_prefetch_wait_started_s", None)
+            self.ssd_prefetch_cancelled = int(getattr(self, "ssd_prefetch_cancelled", 0) or 0) + 1
+            if isinstance(meta, dict):
+                meta.pop("_ssd_prefetch_pending", None)
+                meta.pop("_ssd_prefetch_deadline_s", None)
+                meta.pop("_ssd_prefetch_waiting_queue", None)
+                meta.pop("_ssd_prefetch_wait_started_s", None)
         self._notify_ssd_prefetch_progress()
         return True
 
@@ -36974,7 +37043,10 @@ class _Qwen4BatchedExecutionDriver:
             excl_fset,
         )
         superseded_old = False
+        saturated = False
         now_mono = time.monotonic()
+        meta = getattr(slot, "metadata", None)
+        timeout_s = max(0.0, float(self._ssd_prefetch_timeout_s or 0.0))
         with self._prefetch_lock:
             existing = self._ssd_prefetch_inflight.get(sid)
             if existing is not None:
@@ -36982,6 +37054,16 @@ class _Qwen4BatchedExecutionDriver:
                     existing.plan_key() == wanted_key
                     and not existing.cancelled.is_set()
                 ):
+                    if not existing.done.is_set() and isinstance(meta, dict):
+                        meta["_ssd_prefetch_pending"] = True
+                        meta.pop("_ssd_prefetch_waiting_queue", None)
+                        meta.pop("_ssd_prefetch_wait_started_s", None)
+                        if timeout_s > 0.0:
+                            meta["_ssd_prefetch_deadline_s"] = (
+                                float(existing.started_s) + timeout_s
+                            )
+                        else:
+                            meta.pop("_ssd_prefetch_deadline_s", None)
                     return existing, "reused"
                 existing.cancelled.set()
                 existing.clear()
@@ -36990,34 +37072,38 @@ class _Qwen4BatchedExecutionDriver:
                 self.ssd_prefetch_cancelled += 1
                 superseded_old = True
             if len(self._ssd_prefetch_inflight) >= int(self._ssd_prefetch_max_inflight):
-                if superseded_old:
-                    ev = getattr(self, "_ssd_prefetch_event", None)
-                    if ev is not None:
-                        ev.set()
-                return None, "saturated"
-            ticket = self._SsdPrefetchTicket(
-                slot_id=sid,
-                request_id=req_id,
-                generation=gen,
-                kind=str(kind),
-                entry_id=entry_id,
-                min_restore=int(min_restore),
-                block_floor=int(block_floor),
-                excluded_entry_ids=excl_fset,
-                started_s=now_mono,
-            )
-            self._ssd_prefetch_inflight[sid] = ticket
-            self.ssd_prefetch_started += 1
-            meta = getattr(slot, "metadata", None)
-            if isinstance(meta, dict):
-                meta["_ssd_prefetch_pending"] = True
-                meta.pop("_ssd_prefetch_waiting_queue", None)
-                meta.pop("_ssd_prefetch_wait_started_s", None)
-                timeout_s = max(0.0, float(self._ssd_prefetch_timeout_s or 0.0))
-                if timeout_s > 0.0:
-                    meta["_ssd_prefetch_deadline_s"] = now_mono + timeout_s
-                else:
+                if superseded_old and isinstance(meta, dict):
+                    meta.pop("_ssd_prefetch_pending", None)
                     meta.pop("_ssd_prefetch_deadline_s", None)
+                    meta.pop("_ssd_prefetch_waiting_queue", None)
+                    meta.pop("_ssd_prefetch_wait_started_s", None)
+                saturated = True
+            else:
+                ticket = self._SsdPrefetchTicket(
+                    slot_id=sid,
+                    request_id=req_id,
+                    generation=gen,
+                    kind=str(kind),
+                    entry_id=entry_id,
+                    min_restore=int(min_restore),
+                    block_floor=int(block_floor),
+                    excluded_entry_ids=excl_fset,
+                    started_s=now_mono,
+                )
+                self._ssd_prefetch_inflight[sid] = ticket
+                self.ssd_prefetch_started += 1
+                if isinstance(meta, dict):
+                    meta["_ssd_prefetch_pending"] = True
+                    meta.pop("_ssd_prefetch_waiting_queue", None)
+                    meta.pop("_ssd_prefetch_wait_started_s", None)
+                    if timeout_s > 0.0:
+                        meta["_ssd_prefetch_deadline_s"] = now_mono + timeout_s
+                    else:
+                        meta.pop("_ssd_prefetch_deadline_s", None)
+        if saturated:
+            if superseded_old:
+                self._notify_ssd_prefetch_progress()
+            return None, "saturated"
 
         ex = self._ensure_ssd_prefetch_executor()
 
@@ -37182,6 +37268,34 @@ class _Qwen4BatchedExecutionDriver:
             if isinstance(ssd_partial_meta, Mapping):
                 cold_partial_len = int(ssd_partial_meta.get("restore_point") or 0)
                 cold_partial_id = str(ssd_partial_meta.get("entry_id") or "") or None
+        plan_donor_keys: set[tuple[int, ...]] = set()
+        for k in sp.get("ram_keys") or ():
+            plan_donor_keys.add(tuple(int(t) for t in k))
+        ram_src = sp.get("ram_source")
+        if ram_src is not None and getattr(ram_src, "token_ids", None):
+            plan_donor_keys.add(tuple(int(t) for t in ram_src.token_ids))
+        sid = int(slot.slot_id)
+
+        def _finish_proactive_ticket(
+            started_ticket: _Qwen4BatchedExecutionDriver._SsdPrefetchTicket | None,
+            status: str,
+        ) -> bool:
+            if started_ticket is not None:
+                if cancel_ev is not None and cancel_ev.is_set():
+                    self._cancel_ssd_prefetch(sid, slot=slot)
+                    self._release_donor_hold_for_slot(sid)
+                    return False
+                if plan_donor_keys:
+                    with self._lock:
+                        existing_holds = set(self._active_donor_holds.get(sid) or ())
+                    self._set_donor_hold_for_slot(sid, bank, existing_holds | plan_donor_keys)
+                if isinstance(meta, dict):
+                    meta["_ssd_prefetch_checked"] = True
+                return True
+            if status in ("cancelled", "error"):
+                self._release_donor_hold_for_slot(sid)
+            return False
+
         best_non_partial = max(ram_reuse, cold_exact_len, cow_floor)
         if near_allowed and cold_partial_len > best_non_partial and n > 1:
             prep_near = getattr(bank, "prepare_cold_near_prefetch", None)
@@ -37205,7 +37319,7 @@ class _Qwen4BatchedExecutionDriver:
                     min_restore_tokens=max(0, int(best_non_partial)),
                 )
                 if callable(fetch_fn):
-                    ticket, _st = self._start_ssd_prefetch_ticket_with_status(
+                    ticket, st = self._start_ssd_prefetch_ticket_with_status(
                         slot,
                         kind="partial",
                         fetch_fn=fetch_fn,
@@ -37213,10 +37327,7 @@ class _Qwen4BatchedExecutionDriver:
                         min_restore=best_non_partial,
                         block_floor=near_floor,
                     )
-                    started = ticket is not None
-                    if started and isinstance(meta, dict):
-                        meta["_ssd_prefetch_checked"] = True
-                    return started
+                    return _finish_proactive_ticket(ticket, st)
         cold_floor = max(ram_reuse, cow_floor)
         if cold_exact_len > cold_floor:
             prep_exact = getattr(bank, "prepare_cold_exact_prefetch", None)
@@ -37235,17 +37346,14 @@ class _Qwen4BatchedExecutionDriver:
                     entry_id=cold_exact_id,
                 )
                 if callable(fetch_fn):
-                    ticket, _st = self._start_ssd_prefetch_ticket_with_status(
+                    ticket, st = self._start_ssd_prefetch_ticket_with_status(
                         slot,
                         kind="exact",
                         fetch_fn=fetch_fn,
                         entry_id=cold_exact_id,
                         min_restore=cold_floor,
                     )
-                    started = ticket is not None
-                    if started and isinstance(meta, dict):
-                        meta["_ssd_prefetch_checked"] = True
-                    return started
+                    return _finish_proactive_ticket(ticket, st)
         if isinstance(meta, dict):
             meta["_ssd_prefetch_checked"] = True
         return False
@@ -37653,53 +37761,54 @@ class _Qwen4BatchedExecutionDriver:
         return cap
 
     def _reclaimable_paged_pool_bytes(self) -> tuple[int, int]:
-        """Return ``(total_reclaimable_bytes, max_single_layer_compacted_bytes)``."""
+        """Return ``(total_reclaimable_bytes, max_single_layer_transient_bytes)``."""
         cache = self._active_cache
         if not cache:
             return 0, 0
         reclaim_total = 0
-        max_layer_compact = 0
+        max_layer_transient = 0
         for entry in cache:
             if entry is None or not hasattr(entry, "reclaimable_compact_nbytes"):
                 continue
             rec = int(getattr(entry, "reclaimable_compact_nbytes", 0) or 0)
             if rec > 0:
                 reclaim_total += rec
-                compacted_sz = max(0, int(getattr(entry, "nbytes", 0) or 0) - rec)
-                max_layer_compact = max(max_layer_compact, compacted_sz)
-        return reclaim_total, max_layer_compact
+                if hasattr(entry, "compact_transient_nbytes"):
+                    transient_sz = int(getattr(entry, "compact_transient_nbytes", 0) or 0)
+                else:
+                    transient_sz = max(0, int(getattr(entry, "nbytes", 0) or 0) - rec) * 2
+                max_layer_transient = max(max_layer_transient, transient_sz)
+        return reclaim_total, max_layer_transient
 
     def compact_active_paged_pool(self) -> int:
-        """Compact retained free pages layer-by-layer under real memory deficit."""
+        """Compact retained free pages layer-by-layer, releasing each old layer immediately."""
         import mlx.core as mx
 
         cache = self._active_cache
         if not cache:
             return 0
         reclaimed_total = 0
-        for idx, entry in enumerate(list(cache)):
+        for idx in range(len(cache)):
+            entry = cache[idx]
             if entry is None or not hasattr(entry, "reclaimable_compact_nbytes"):
+                entry = None
                 continue
             if int(getattr(entry, "reclaimable_free_pages", 0) or 0) <= 0:
+                entry = None
                 continue
             before_bytes = int(getattr(entry, "nbytes", 0) or 0)
             compacted = entry.compact()
-            leaves = [
-                buf
-                for buf in (
-                    getattr(compacted, "k_pages", None),
-                    getattr(compacted, "v_pages", None),
-                    getattr(compacted, "raw_pages", None),
-                    getattr(compacted, "pooled_pages", None),
-                )
-                if buf is not None
-            ]
-            if leaves:
-                mx.eval(*leaves)
+            buf: Any = None
+            for attr in ("k_pages", "v_pages", "raw_pages", "pooled_pages"):
+                buf = getattr(compacted, attr, None)
+                if buf is not None:
+                    mx.eval(buf)
+            buf = None
             cache[idx] = compacted
             after_bytes = int(getattr(compacted, "nbytes", 0) or 0)
             reclaimed_total += max(0, before_bytes - after_bytes)
-            del entry
+            compacted = None
+            entry = None
             _release_allocator_pool()
         return reclaimed_total
 
@@ -38386,6 +38495,38 @@ class _Qwen4BatchedExecutionDriver:
         allow_async_ssd: bool = False,
     ) -> tuple[Any | None, int]:
         """Compare usable RAM vs SSD (full and partial) before consuming a lease; return ``(restore, actual_installed_len)``."""
+        sid_int = int(getattr(slot, "slot_id", 0) or 0)
+        res_obj: Any = None
+        try:
+            res_obj, res_len = self._restore_v3_best_prefix_impl(
+                slot=slot,
+                slot_state=slot_state,
+                runtime=runtime,
+                keys=keys,
+                bank=bank,
+                slot_has_mtp=slot_has_mtp,
+                identity=identity,
+                min_prefix_tokens=min_prefix_tokens,
+                allow_async_ssd=allow_async_ssd,
+            )
+            return res_obj, res_len
+        finally:
+            if res_obj is not self._SSD_PREFETCH_PENDING:
+                self._release_donor_hold_for_slot(sid_int)
+
+    def _restore_v3_best_prefix_impl(
+        self,
+        *,
+        slot: Any,
+        slot_state: Any,
+        runtime: Any,
+        keys: Sequence[int],
+        bank: Any,
+        slot_has_mtp: bool,
+        identity: Mapping[str, Any],
+        min_prefix_tokens: int = 0,
+        allow_async_ssd: bool = False,
+    ) -> tuple[Any | None, int]:
         n = len(keys)
         floor_len = max(0, int(min_prefix_tokens))
         model_path = str(getattr(runtime, "model_path", "") or "")
@@ -38699,33 +38840,39 @@ class _Qwen4BatchedExecutionDriver:
                     stale.clear()
                     stale.done.set()
                     self.ssd_prefetch_cancelled += 1
+                    _clear_slot_ssd_pending_meta()
                     retired = True
                 else:
                     retired = False
             if retired:
-                _clear_slot_ssd_pending_meta()
                 self._notify_ssd_prefetch_progress()
 
         def _handle_queue_saturation() -> bool:
             """Park the slot pending a free prefetch slot until the bounded deadline expires."""
             now_mono = time.monotonic()
-            if isinstance(slot_meta_dict, dict):
-                wait_started = float(
-                    slot_meta_dict.setdefault("_ssd_prefetch_wait_started_s", now_mono)
-                )
-            else:
-                wait_started = now_mono
-            if timeout_s > 0.0 and (now_mono - wait_started) >= timeout_s:
-                _clear_slot_ssd_pending_meta()
-                self.ssd_prefetch_timeouts += 1
-                return False
-            if isinstance(slot_meta_dict, dict):
-                slot_meta_dict["_ssd_prefetch_pending"] = True
-                slot_meta_dict["_ssd_prefetch_waiting_queue"] = True
-                if timeout_s > 0.0:
-                    slot_meta_dict["_ssd_prefetch_deadline_s"] = wait_started + timeout_s
-            self.ssd_prefetch_yields += 1
-            return True
+            with self._prefetch_lock:
+                if isinstance(slot_meta_dict, dict):
+                    wait_started = float(
+                        slot_meta_dict.setdefault("_ssd_prefetch_wait_started_s", now_mono)
+                    )
+                else:
+                    wait_started = now_mono
+                if timeout_s > 0.0 and (now_mono - wait_started) >= timeout_s:
+                    _clear_slot_ssd_pending_meta()
+                    self.ssd_prefetch_timeouts += 1
+                    return False
+                if (
+                    self._ssd_prefetch_inflight.get(sid_int) is None
+                    and isinstance(slot_meta_dict, dict)
+                ):
+                    slot_meta_dict["_ssd_prefetch_pending"] = True
+                    slot_meta_dict["_ssd_prefetch_waiting_queue"] = True
+                    if timeout_s > 0.0:
+                        slot_meta_dict["_ssd_prefetch_deadline_s"] = wait_started + timeout_s
+                    else:
+                        slot_meta_dict.pop("_ssd_prefetch_deadline_s", None)
+                self.ssd_prefetch_yields += 1
+                return True
 
         def _consume_or_yield_ssd_prefetch(
             expected_kind: str,
@@ -38763,11 +38910,13 @@ class _Qwen4BatchedExecutionDriver:
                     ticket.clear()
                     ticket.done.set()
                     self.ssd_prefetch_cancelled += 1
+                    _clear_slot_ssd_pending_meta()
                     retired_stale = True
                 elif ticket.done.is_set():
                     self._ssd_prefetch_inflight.pop(sid_int, None)
                     payload = None if ticket.error is not None else ticket.result
                     ticket.clear()
+                    _clear_slot_ssd_pending_meta()
                     freed_slot = True
                 else:
                     elapsed = max(0.0, now_mono - float(ticket.started_s))
@@ -38778,34 +38927,37 @@ class _Qwen4BatchedExecutionDriver:
                         ticket.done.set()
                         self.ssd_prefetch_cancelled += 1
                         self.ssd_prefetch_timeouts += 1
+                        _clear_slot_ssd_pending_meta()
                         timed_out = True
+                    elif allow_async_ssd:
+                        if isinstance(slot_meta_dict, dict):
+                            slot_meta_dict["_ssd_prefetch_pending"] = True
+                            slot_meta_dict.pop("_ssd_prefetch_waiting_queue", None)
+                            slot_meta_dict.pop("_ssd_prefetch_wait_started_s", None)
+                            if timeout_s > 0.0:
+                                slot_meta_dict["_ssd_prefetch_deadline_s"] = (
+                                    float(ticket.started_s) + timeout_s
+                                )
+                            else:
+                                slot_meta_dict.pop("_ssd_prefetch_deadline_s", None)
+                        self.ssd_prefetch_yields += 1
+                        return "pending", None
             if retired_stale:
-                _clear_slot_ssd_pending_meta()
                 self._notify_ssd_prefetch_progress()
                 return "none", None
             if freed_slot:
-                _clear_slot_ssd_pending_meta()
                 self._notify_ssd_prefetch_progress()
                 return "ready", payload
             if timed_out:
-                _clear_slot_ssd_pending_meta()
                 self._notify_ssd_prefetch_progress()
                 return "expired", None
-            if allow_async_ssd:
-                if isinstance(slot_meta_dict, dict):
-                    slot_meta_dict["_ssd_prefetch_pending"] = True
-                    if timeout_s > 0.0:
-                        slot_meta_dict["_ssd_prefetch_deadline_s"] = (
-                            float(ticket.started_s) + timeout_s
-                        )
-                self.ssd_prefetch_yields += 1
-                return "pending", None
             remaining_wait = (
                 max(0.0, timeout_s - max(0.0, time.monotonic() - float(ticket.started_s)))
                 if timeout_s > 0.0
                 else None
             )
             finished = ticket.done.wait(timeout=remaining_wait)
+            sync_expired = False
             with self._prefetch_lock:
                 if not finished:
                     if self._ssd_prefetch_inflight.get(sid_int) is ticket:
@@ -38816,18 +38968,20 @@ class _Qwen4BatchedExecutionDriver:
                     self.ssd_prefetch_cancelled += 1
                     self.ssd_prefetch_timeouts += 1
                     _clear_slot_ssd_pending_meta()
-                    self._notify_ssd_prefetch_progress()
-                    return "expired", None
-                if self._ssd_prefetch_inflight.get(sid_int) is ticket:
-                    self._ssd_prefetch_inflight.pop(sid_int, None)
-                payload = (
-                    None
-                    if (ticket.cancelled.is_set() or ticket.error is not None)
-                    else ticket.result
-                )
-                ticket.clear()
-            _clear_slot_ssd_pending_meta()
+                    sync_expired = True
+                else:
+                    if self._ssd_prefetch_inflight.get(sid_int) is ticket:
+                        self._ssd_prefetch_inflight.pop(sid_int, None)
+                    payload = (
+                        None
+                        if (ticket.cancelled.is_set() or ticket.error is not None)
+                        else ticket.result
+                    )
+                    ticket.clear()
+                    _clear_slot_ssd_pending_meta()
             self._notify_ssd_prefetch_progress()
+            if sync_expired:
+                return "expired", None
             return "ready", payload
 
         def _build_near_prefetch_fn(
@@ -42080,33 +42234,7 @@ class _Qwen4BatchedExecutionDriver:
                     held_donor_keys = self._resolve_slot_validated_donor_keys(
                         bank, slot, slot_state=slot_state
                     )
-                    prev_bank_releases = self._active_bank_donor_releases.pop(sid, None) or []
-                    new_bank_releases: list[Callable[[], None]] = []
-                    bank_hold_ctx: Any = nullcontext()
-                    if held_donor_keys:
-                        self._active_donor_holds[sid] = set(held_donor_keys)
-                        acquire_single = getattr(bank, "acquire_donor_hold", None)
-                        if callable(acquire_single):
-                            for donor_key in held_donor_keys:
-                                rel = acquire_single(donor_key)
-                                if callable(rel):
-                                    new_bank_releases.append(rel)
-                            self._active_bank_donor_releases[sid] = new_bank_releases
-                        else:
-                            hold_plural = getattr(bank, "hold_donors", None) or getattr(
-                                bank, "hold_donor_keys", None
-                            )
-                            if callable(hold_plural):
-                                maybe_ctx = hold_plural(held_donor_keys)
-                                if hasattr(maybe_ctx, "__enter__") and hasattr(maybe_ctx, "__exit__"):
-                                    bank_hold_ctx = maybe_ctx
-                    else:
-                        self._active_donor_holds.pop(sid, None)
-                    for old_rel in reversed(prev_bank_releases):
-                        try:
-                            old_rel()
-                        except Exception:
-                            pass
+                    bank_hold_ctx = self._set_donor_hold_for_slot(sid, bank, held_donor_keys)
                     keep_donor_holds_for_pending = False
                     try:
                         with bank_hold_ctx:
@@ -42160,13 +42288,14 @@ class _Qwen4BatchedExecutionDriver:
                                 except Exception:
                                     restored = None
                                     prefix_len = 0
+                            elif restored_via_retry:
+                                self._cancel_ssd_prefetch(sid, slot=slot)
                             keep_donor_holds_for_pending = restored is self._SSD_PREFETCH_PENDING
                     finally:
                         if not keep_donor_holds_for_pending:
                             self._release_donor_hold_for_slot(sid)
                     if restored is self._SSD_PREFETCH_PENDING:
                         slot_state.extra["_session_restore_attempted"] = False
-                        slot.metadata["_ssd_prefetch_pending"] = True
                         early_result = V3PrefillStepResult(
                             tokens_consumed=0,
                             done_prefill=False,
@@ -42176,6 +42305,7 @@ class _Qwen4BatchedExecutionDriver:
                             non_compute_elapsed_s=0.0,
                             is_compile_or_io_outlier=True,
                             yield_to_decode=True,
+                            ssd_prefetch_yield=True,
                         )
                         return {
                             "early_result": early_result,
@@ -42383,6 +42513,9 @@ class _Qwen4BatchedExecutionDriver:
                                 )
                     elif getattr(bank, "last_miss_reason", None) and cow_cand_len <= 0:
                         slot.metadata["cache_miss_reason"] = str(bank.last_miss_reason)
+                else:
+                    self._cancel_ssd_prefetch(sid, slot=slot)
+                    self._release_donor_hold_for_slot(sid)
 
                 if cache is None and cow_cand_len > 0:
                     cow_restored = self._try_restore_qwen4_cow_prefix(
@@ -42740,13 +42873,17 @@ class _Qwen4BatchedExecutionDriver:
             item_restore_s = max(0.0, now_after_prep_s - item_start_s)
             elapsed_s = max(0.0, now_after_prep_s - batch_start_s)
             sid = int(slot.slot_id)
+            early_res = prep["early_result"]
             is_ssd_pending = bool(
-                isinstance(slot.metadata, Mapping) and slot.metadata.get("_ssd_prefetch_pending")
+                getattr(early_res, "ssd_prefetch_yield", False)
+                or (
+                    isinstance(slot.metadata, Mapping)
+                    and slot.metadata.get("_ssd_prefetch_pending")
+                )
             )
             if not is_ssd_pending:
                 max_seen_restore_s = max(max_seen_restore_s, item_restore_s)
-            if prep["early_result"] is not None:
-                early_res = prep["early_result"]
+            if early_res is not None:
                 if (
                     not is_ssd_pending
                     and item_restore_s > 0.0
@@ -44418,6 +44555,7 @@ class _Qwen4BatchedExecutionDriver:
             if identity.get("mtp_history_policy") == "cycle":
                 slot_mtp_cache = None
             self._cancel_ssd_prefetch(sid)
+            self._release_donor_hold_for_slot(sid)
             if publish and slot_cache is not None:
                 if not self._should_materialize_parked_cow_for_bank(
                     slot_cache,
@@ -44609,7 +44747,7 @@ class _Qwen4BatchedExecutionDriver:
                         pass
             self._live_slots.pop(sid, None)
             self._pending_retries.pop(sid, None)
-            self._active_donor_holds.pop(sid, None)
+            self._release_donor_hold_for_slot(sid)
             self._slot_mtp_position_bases.pop(sid, None)
             slot_state.extra.clear()
             if not self._live_slots and not self._active_slot_ids:
@@ -44746,11 +44884,20 @@ class _ServerV3SchedulerHooks:
                     s0, token_budget=int(batch.total_token_budget), context=c0
                 )
             }
+        from mtplx.engine.contracts import StopReason
+
         chunk_start_s = time.perf_counter()
         results = self.qwen4_coordinator.prefill_packed_batch(batch)
         for slot in batch.slots:
             res_obj = results.get(int(slot.slot_id))
             if res_obj is None:
+                continue
+            cancel_ev = getattr(slot, "cancel_event", None)
+            if (
+                getattr(res_obj, "stop_reason", None) == StopReason.CANCELLED
+                or bool(getattr(slot, "is_terminal", False))
+                or bool(cancel_ev is not None and cancel_ev.is_set())
+            ):
                 continue
             cb = slot.metadata.get("prefill_callback")
             if not callable(cb):
@@ -44823,6 +44970,13 @@ class _ServerV3SchedulerHooks:
         from mtplx.engine.contracts import StopReason
 
         def _emit_v3_prefill_progress(res_obj: Any, chunk_start_s: float) -> None:
+            cancel_ev = getattr(slot, "cancel_event", None)
+            if (
+                getattr(res_obj, "stop_reason", None) == StopReason.CANCELLED
+                or bool(getattr(slot, "is_terminal", False))
+                or bool(cancel_ev is not None and cancel_ev.is_set())
+            ):
+                return
             cb = slot.metadata.get("prefill_callback")
             if not callable(cb):
                 return

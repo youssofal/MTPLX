@@ -8702,34 +8702,15 @@ class PagedBatchedQSACache(BatchedQSACache):
             use_bucket = self._native_bucketed if bucket_pool is None else bool(bucket_pool)
             target_cap = _bucket_pool_cap(n_kept) if use_bucket else n_kept
             pad_pages = max(0, target_cap - n_kept)
-            if self.k_pages is not None:
-                taken = mx.take(self.k_pages, idx_arr, axis=0)
-                out.k_pages = (
-                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
-                    if pad_pages > 0
-                    else taken
-                )
-            if self.v_pages is not None:
-                taken = mx.take(self.v_pages, idx_arr, axis=0)
-                out.v_pages = (
-                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
-                    if pad_pages > 0
-                    else taken
-                )
-            if self.raw_pages is not None:
-                taken = mx.take(self.raw_pages, idx_arr, axis=0)
-                out.raw_pages = (
-                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
-                    if pad_pages > 0
-                    else taken
-                )
-            if self.pooled_pages is not None:
-                taken = mx.take(self.pooled_pages, idx_arr, axis=0)
-                out.pooled_pages = (
-                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
-                    if pad_pages > 0
-                    else taken
-                )
+            for attr in ("k_pages", "v_pages", "raw_pages", "pooled_pages"):
+                src_buf = getattr(self, attr)
+                if src_buf is not None:
+                    taken = mx.take(src_buf, idx_arr, axis=0)
+                    if pad_pages > 0:
+                        pad_width = [(0, pad_pages)] + [(0, 0)] * (taken.ndim - 1)
+                        setattr(out, attr, mx.pad(taken, pad_width))
+                    else:
+                        setattr(out, attr, taken)
             out._pool_cap = target_cap
             out._pool_used = n_kept
             out._native_bucketed = bool(use_bucket)
@@ -8898,6 +8879,32 @@ class PagedBatchedQSACache(BatchedQSACache):
         if cap <= 0 or reclaim <= 0:
             return 0
         return int(self.nbytes) * reclaim // cap
+
+    @property
+    def compact_transient_nbytes(self) -> int:
+        """Peak extra bytes required while compacting one layer (output + gather/pad scratch)."""
+        cap = int(self._pool_cap)
+        if cap <= 0 or int(self.reclaimable_free_pages) <= 0:
+            return 0
+        live = int(self.total_live_pages)
+        target = int(self.compacted_pool_cap)
+        if target <= 0:
+            return 0
+        pad_pages = max(0, target - live)
+        accum_out = 0
+        peak = 0
+        for buf in (self.k_pages, self.v_pages, self.raw_pages, self.pooled_pages):
+            if buf is None:
+                continue
+            buf_b = int(buf.nbytes)
+            out_b = buf_b * target // cap
+            if pad_pages > 0:
+                taken_b = buf_b * live // cap
+                peak = max(peak, accum_out + taken_b + out_b)
+            else:
+                peak = max(peak, accum_out + out_b)
+            accum_out += out_b
+        return peak
 
 
 def _merge_arrays_caches(caches: Sequence[ArraysCache]) -> ArraysCache:

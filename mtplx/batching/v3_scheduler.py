@@ -689,6 +689,7 @@ class V3PrefillStepResult:
     non_compute_elapsed_s: float = 0.0
     is_compile_or_io_outlier: bool = False
     yield_to_decode: bool = False
+    ssd_prefetch_yield: bool = False
 
 
 @dataclass(frozen=True)
@@ -5701,8 +5702,13 @@ class V3ContinuousScheduler:
                     and consumed == 0
                     and not res.done_prefill
                     and not res.finished
-                    and isinstance(s.metadata, Mapping)
-                    and s.metadata.get("_ssd_prefetch_pending")
+                    and (
+                        bool(getattr(res, "ssd_prefetch_yield", False))
+                        or (
+                            isinstance(s.metadata, Mapping)
+                            and s.metadata.get("_ssd_prefetch_pending")
+                        )
+                    )
                 )
                 is_restore_yield = bool(
                     res.yield_to_decode
@@ -6010,8 +6016,13 @@ class V3ContinuousScheduler:
                 and consumed == 0
                 and not res.done_prefill
                 and not res.finished
-                and isinstance(slot.metadata, Mapping)
-                and slot.metadata.get("_ssd_prefetch_pending")
+                and (
+                    bool(getattr(res, "ssd_prefetch_yield", False))
+                    or (
+                        isinstance(slot.metadata, Mapping)
+                        and slot.metadata.get("_ssd_prefetch_pending")
+                    )
+                )
             )
             is_restore_yield = bool(
                 res.yield_to_decode
@@ -7848,9 +7859,14 @@ class Qwen4ConcurrentBatchCoordinator:
             self.postcommits += 1
 
     def release_slot(self, slot_id: int) -> bool:
+        sid = int(slot_id)
         with self._lock:
-            state = self._slot_states.pop(int(slot_id), None)
+            state = self._slot_states.pop(sid, None)
         if state is None:
+            owner = getattr(self._prefill_fn, "__self__", None)
+            owner_rel = getattr(owner, "release_slot", None)
+            if callable(owner_rel):
+                return bool(owner_rel(sid))
             return False
         try:
             if self._free_slot_state_fn is not None:
