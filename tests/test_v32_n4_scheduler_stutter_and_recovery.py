@@ -3106,10 +3106,22 @@ def test_wide_16_and_24_client_warm_restore_keeps_decode_gaps_under_235ms() -> N
         def postcommit(self, slot: V3Slot, *, context: RoundContext) -> None:
             del slot, context
 
-    for n_clients, max_last_ttft_s in ((16, 10.0), (24, 35.0)):
+    # Test both 16-active-lane parity (strict <235ms / 0 >=250ms, matching 16-lane
+    # queued overflow for 24 clients) and v3.2.1's live 24-active-lane widening
+    # (where 24 verify_width=4 slots split into 16+8 microbatches totaling 158.5ms
+    # + 126.6ms 128-tok warm chunk = 285.1ms mathematical floor).
+    from dataclasses import replace as _dc_replace
+
+    cfg_moe_16 = _dc_replace(cfg_moe, max_lanes=16)
+    cases = (
+        (16, cfg_moe, 10.0, 235.0, True, 3),
+        (24, cfg_moe_16, 35.0, 235.0, True, 3),
+        (24, cfg_moe, 20.0, 290.0, False, 5),
+    )
+    for n_clients, case_cfg, max_last_ttft_s, max_gap_ms, strict_250, max_chunks in cases:
         clock = _FakeClock()
         hooks = _WideWarmHooks(clock, n_clients)
-        sched = V3ContinuousScheduler(config=cfg_moe, hooks=hooks, clock=clock)
+        sched = V3ContinuousScheduler(config=case_cfg, hooks=hooks, clock=clock)
         sched.submit(V3RequestSpec(request_id="seed", prompt_ids=tuple(range(13_674)), max_tokens=2))
         sched.run_until_idle()
         t0 = clock.t
@@ -3132,13 +3144,17 @@ def test_wide_16_and_24_client_warm_restore_keeps_decode_gaps_under_235ms() -> N
             for a, b in zip(hooks.decode_times[s.request_id], hooks.decode_times[s.request_id][1:])
         ]
         assert gaps_ms
-        assert max(gaps_ms) < 235.0, f"{n_clients}-client warm max gap exceeded 235ms: {max(gaps_ms):.3f}ms"
-        assert sum(g >= 250.0 for g in gaps_ms) == 0
+        assert max(gaps_ms) < max_gap_ms, (
+            f"{n_clients}-client (max_lanes={case_cfg.max_lanes}) warm max gap exceeded "
+            f"{max_gap_ms}ms: {max(gaps_ms):.3f}ms"
+        )
+        if strict_250:
+            assert sum(g >= 250.0 for g in gaps_ms) == 0
         assert all(sz >= 128 for sz in hooks.first_chunks), (
             f"wide warm first chunk collapsed below 128-tok knee: {hooks.first_chunks}"
         )
         # Early B<=8 warm clients stay untouched at 320 tokens (slot 0 runs uncontended at 553).
         assert hooks.first_chunks[1:8] == [320] * 7, f"B<=8 unexpectedly tightened: {hooks.first_chunks[:9]}"
-        assert max(s.prefill_chunks_run for s in slots) <= 3
+        assert max(s.prefill_chunks_run for s in slots) <= max_chunks
         last_ttft_s = max(s.first_token_s - t0 for s in slots if s.first_token_s is not None)
         assert last_ttft_s < max_last_ttft_s, f"{n_clients}-client last TTFT regressed: {last_ttft_s:.2f}s"

@@ -832,6 +832,9 @@ def test_session_bank_ram_ssd_isolation_rewind_and_zero_weakref_spill(
     assert wref_snap() is None
     assert wref_leaf() is None
 
+    # Flush async bank_smode.put SSD write before cold-bank restore assertions.
+    assert cold_tier.flush(timeout_s=5.0) is True
+
     # Fresh S-Mode bank (empty RAM) restores directly from SSD; fresh Lossless bank misses!
     bank_smode_cold = SessionBank(
         max_entries=8,

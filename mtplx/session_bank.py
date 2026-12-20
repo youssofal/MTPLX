@@ -3735,7 +3735,23 @@ class SessionBank:
             or execution_profile_digest is not None
             or compute_mode is not None
         )
-        if payload_layout == "qsa_sym_int8" or has_v3_header:
+        if payload_layout == "qsa_sym_int8":
+            return "qsa_sym_int8"
+        # Dense QSA payload ("token_major"): never let a dense payload be mis-stamped as
+        # "qsa_sym_int8", while preserving explicit dense layouts such as "dim_major_v".
+        effective_target = (
+            requested_kv_layout if requested_kv_layout is not None else self.kv_layout
+        )
+        effective_norm = (
+            str(effective_target).strip().lower()
+            if effective_target is not None and str(effective_target).strip()
+            else None
+        )
+        if effective_norm == "qsa_sym_int8":
+            return payload_layout
+        if effective_norm is not None:
+            return requested_kv_layout
+        if has_v3_header:
             return payload_layout
         return requested_kv_layout
 
@@ -8174,10 +8190,15 @@ class SessionBank:
                 return False
             snapshot, mtp_snapshot = rewound
             snapshot_layout = _infer_qsa_payload_kv_layout(cache_snapshot=snapshot)
+            entry_layout_norm = (
+                str(entry.kv_layout).strip().lower()
+                if entry.kv_layout is not None and str(entry.kv_layout).strip()
+                else None
+            )
             if snapshot_layout == _MIXED_QSA_KV_LAYOUT or (
                 snapshot_layout is not None
-                and entry.kv_layout is not None
-                and snapshot_layout != str(entry.kv_layout).strip().lower()
+                and entry_layout_norm is not None
+                and (snapshot_layout == "qsa_sym_int8") != (entry_layout_norm == "qsa_sym_int8")
             ):
                 self.eviction_log.append(
                     {
