@@ -5,15 +5,368 @@ from __future__ import annotations
 from functools import lru_cache
 
 import mlx.core as mx
+import numpy as np
 from mlx_lm.models.cache import ArraysCache
 
 from ..attention_context import attention_phase
 from ..compile_state import compile_trace, compiled_step_body
 from ..engine.site import PagedPageOffsets, RowOffsets
+from ..float32_operand import float32_operand
 from ..kernels import gdn_batched_commit as gdn_commit
 from ..kernels import qsa_pooled_row
 from ..kernels.launch_cuts import traced_body
 from ..models import qwen4_exp as q4
+
+_PAGED_SCATTER_MAX_TG = 256
+_PAGED_FLAT_MAX_INDEX = 0x7FFFFFFF
+
+_PAGED_SCATTER_INDICES_SOURCE = r"""
+    const uint idx = thread_position_in_grid.x;
+    if (idx >= (uint)(BATCH * H_KV * WIDTH)) {
+        return;
+    }
+    const uint w = idx % (uint)WIDTH;
+    const uint bh = idx / (uint)WIDTH;
+    const uint h = bh % (uint)H_KV;
+    const uint b = bh / (uint)H_KV;
+
+    const int base_off = offsets[(size_t)b * (size_t)offsets_strides[0]];
+    const int col = base_off + (int)w;
+    const int lp = col / PAGE_SIZE;
+    const int ip = col - lp * PAGE_SIZE;
+    const int pid0 = write_pid_0[(size_t)b * (size_t)write_pid_0_strides[0]];
+#if HAS_PID1
+    const int base_lp = base_off / PAGE_SIZE;
+    const int pid = (lp == base_lp) ? pid0 : write_pid_1[(size_t)b * (size_t)write_pid_1_strides[0]];
+#else
+    const int pid = pid0;
+#endif
+
+    kv_idx[(size_t)idx] = uint(((size_t)pid * (size_t)H_KV + (size_t)h) * (size_t)PAGE_SIZE + (size_t)ip);
+    if (h == 0u) {
+        raw_idx[(size_t)b * (size_t)WIDTH + (size_t)w] = uint((size_t)pid * (size_t)PAGE_SIZE + (size_t)ip);
+        if (w == 0u) {
+            const int blk = base_off / RATIO;
+            const int bp = blk - (blk / BPP) * BPP;
+            pool_idx[(size_t)b] = uint((size_t)pid0 * (size_t)BPP + (size_t)bp);
+        }
+    }
+"""
+
+_PAGED_POOLED_ROW_SOURCE = r"""
+    const uint lane = thread_position_in_threadgroup.x;
+    const uint b = threadgroup_position_in_grid.y;
+    threadgroup T normed_row[D];
+    const int pid = write_pid_0[(size_t)b * (size_t)write_pid_0_strides[0]];
+    const int off = offsets[(size_t)b * (size_t)offsets_strides[0]];
+    const int blk = off / RATIO;
+    const int bp = blk - (blk / BPP) * BPP;
+    const int start_in_page = bp * RATIO;
+    const int start = blk * RATIO;
+    const int page_cap = int(raw_pages_shape[1]);
+    const int safe_start = max(0, min(start_in_page, max(0, page_cap - RATIO)));
+    const size_t raw_p_off = (size_t)pid * (size_t)raw_pages_strides[0];
+    const size_t raw_t_stride = (size_t)raw_pages_strides[1];
+    const size_t raw_d_stride = (size_t)raw_pages_strides[2];
+    const size_t gamma_stride = (size_t)gamma_strides[0];
+    const size_t freq_stride = (size_t)inv_freq_strides[0];
+
+    T cand[4];
+    float squares = 0.0f;
+    for (uint i = 0; i < 4u; ++i) {
+        const uint d = lane * 4u + i;
+        const size_t d_off = (size_t)d * raw_d_stride;
+#if POOL_SUM == 1
+        float even = 0.0f;
+        float odd = 0.0f;
+        for (int r = 0; r < RATIO; r += 2) {
+            even = float(raw_pages[raw_p_off + (size_t)(safe_start + r) * raw_t_stride + d_off]) + even;
+            odd = float(raw_pages[raw_p_off + (size_t)(safe_start + r + 1) * raw_t_stride + d_off]) + odd;
+        }
+        const float sum = odd + even;
+#else
+        float sum = 0.0f;
+        for (int r = 0; r < RATIO; ++r) {
+            sum = float(raw_pages[raw_p_off + (size_t)(safe_start + r) * raw_t_stride + d_off]) + sum;
+        }
+#endif
+        cand[i] = static_cast<T>(sum * MEAN_SCALE);
+        const float f = float(cand[i]);
+        squares += f * f;
+    }
+    const float first = simd_sum(squares);
+    const float total = simd_sum(lane == 0 ? first : 0.0f);
+    const float inv = metal::precise::rsqrt(metal::precise::divide(total, float(D)) + NORM_EPS);
+    for (uint i = 0; i < 4u; ++i) {
+        const uint d = lane * 4u + i;
+        const T unit = static_cast<T>(float(cand[i]) * inv);
+        normed_row[d] = gamma[(size_t)d * gamma_stride] * unit;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if POOL_DELTA
+    const int pos_i = start + delta[(size_t)b * (size_t)delta_strides[0]];
+#else
+    const int pos_i = start;
+#endif
+    const float position = float(pos_i);
+    for (uint i = 0; i < 4u; ++i) {
+        const uint d = lane * 4u + i;
+        T value = normed_row[d];
+        if (d < 2u * HALF) {
+            const uint j = d < HALF ? d : d - HALF;
+            const float angle = position * inv_freq[(size_t)j * freq_stride];
+#if POOL_AMP
+            const float c = metal::precise::cos(angle) * amp[0];
+            const float s = metal::precise::sin(angle) * amp[0];
+#else
+            const float c = metal::precise::cos(angle);
+            const float s = metal::precise::sin(angle);
+#endif
+            const float a = float(normed_row[d]);
+            const float b_val = d < HALF ? float(-normed_row[d + HALF]) : float(normed_row[j]);
+#if POOL_ROTATION == 1
+            const float rotated = metal::fma(a, c, b_val * s);
+#elif POOL_ROTATION == 2
+            const float rotated = metal::fma(b_val, s, a * c);
+#else
+            const float cos_part = a * c;
+            const float sin_part = b_val * s;
+            const float rotated = cos_part + sin_part;
+#endif
+            value = static_cast<T>(rotated);
+        }
+        row[(size_t)b * (size_t)D + (size_t)d] = value;
+    }
+"""
+
+
+def _paged_scatter_indices_header(
+    batch: int,
+    h_kv: int,
+    width: int,
+    page_size: int,
+    ratio: int,
+    has_pid1: bool,
+) -> tuple[str, int, int]:
+    b, h, w, pg, r = int(batch), int(h_kv), int(width), int(page_size), int(ratio)
+    bpp = pg // r
+    total = b * h * w
+    threads = min(_PAGED_SCATTER_MAX_TG, max(32, ((total + 31) // 32) * 32))
+    grid_x = ((total + threads - 1) // threads) * threads
+    header = (
+        f"#define BATCH {b}\n"
+        f"#define H_KV {h}\n"
+        f"#define WIDTH {w}\n"
+        f"#define PAGE_SIZE {pg}\n"
+        f"#define RATIO {r}\n"
+        f"#define BPP {bpp}\n"
+        f"#define HAS_PID1 {1 if has_pid1 else 0}\n"
+    )
+    return header, grid_x, threads
+
+
+@lru_cache(maxsize=64)
+def _paged_scatter_indices_kernel(
+    batch: int,
+    h_kv: int,
+    width: int,
+    page_size: int,
+    ratio: int,
+    has_pid1: bool,
+):
+    header, grid_x, threads = _paged_scatter_indices_header(
+        batch, h_kv, width, page_size, ratio, has_pid1
+    )
+    inputs = ["offsets", "write_pid_0", "write_pid_1"] if has_pid1 else ["offsets", "write_pid_0"]
+    kernel = mx.fast.metal_kernel(
+        name=f"mtplx_paged_scatter_idx_b{batch}_h{h_kv}_w{width}_p{page_size}_r{ratio}_p1{int(has_pid1)}",
+        input_names=inputs,
+        output_names=["raw_idx", "pool_idx", "kv_idx"],
+        header=header,
+        source=_PAGED_SCATTER_INDICES_SOURCE,
+        ensure_row_contiguous=False,
+    )
+    return kernel, (grid_x, 1, 1), (threads, 1, 1)
+
+
+def paged_scatter_indices_standalone_metal(
+    batch: int,
+    h_kv: int,
+    width: int,
+    page_size: int,
+    ratio: int,
+    *,
+    has_pid1: bool = False,
+) -> tuple[str, tuple[int, int, int], tuple[int, int, int]]:
+    """Emit a standalone compilable ``.metal`` unit and ``(grid, tg)`` for paged scatter indices."""
+
+    header, grid_x, threads = _paged_scatter_indices_header(
+        batch, h_kv, width, page_size, ratio, has_pid1
+    )
+    params = [
+        "    const device int* offsets [[buffer(0)]]",
+        "    const constant size_t* offsets_strides [[buffer(1)]]",
+        "    const device int* write_pid_0 [[buffer(2)]]",
+        "    const constant size_t* write_pid_0_strides [[buffer(3)]]",
+    ]
+    slot = 4
+    if has_pid1:
+        params.append(f"    const device int* write_pid_1 [[buffer({slot})]]")
+        params.append(f"    const constant size_t* write_pid_1_strides [[buffer({slot + 1})]]")
+        slot += 2
+    params.extend([
+        f"    device uint* raw_idx [[buffer({slot})]]",
+        f"    device uint* pool_idx [[buffer({slot + 1})]]",
+        f"    device uint* kv_idx [[buffer({slot + 2})]]",
+        "    uint3 thread_position_in_grid [[thread_position_in_grid]]",
+    ])
+    src = (
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        + header
+        + f"\nkernel void mtplx_paged_scatter_idx_b{batch}_h{h_kv}_w{width}_p{page_size}_r{ratio}_p1{int(has_pid1)}(\n"
+        + ",\n".join(params)
+        + "\n) {\n"
+        + _PAGED_SCATTER_INDICES_SOURCE
+        + "\n}\n"
+    )
+    return src, (grid_x, 1, 1), (threads, 1, 1)
+
+
+def _paged_pooled_row_header(
+    head_dim: int,
+    half: int,
+    ratio: int,
+    bpp: int,
+    eps: float,
+    amp: bool,
+    has_delta: bool,
+    sum_spelling: int,
+    rotation: int,
+) -> str:
+    return (
+        f"#define D {int(head_dim)}u\n"
+        f"#define HALF {int(half)}u\n"
+        f"#define RATIO {int(ratio)}\n"
+        f"#define BPP {int(bpp)}\n"
+        f"#define MEAN_SCALE {1.0 / int(ratio)!r}f\n"
+        f"#define NORM_EPS {float(np.float32(eps))!r}f\n"
+        f"#define POOL_AMP {1 if amp else 0}\n"
+        f"#define POOL_DELTA {1 if has_delta else 0}\n"
+        f"#define POOL_SUM {int(sum_spelling)}\n"
+        f"#define POOL_ROTATION {int(rotation)}\n"
+    )
+
+
+@lru_cache(maxsize=64)
+def _paged_pooled_row_kernel(
+    dtype_name: str,
+    head_dim: int,
+    half: int,
+    ratio: int,
+    bpp: int,
+    eps: float,
+    amp: bool,
+    has_delta: bool,
+    sum_spelling: int,
+    rotation: int,
+):
+    header = _paged_pooled_row_header(
+        head_dim, half, ratio, bpp, eps, amp, has_delta, sum_spelling, rotation
+    )
+    inputs = ["raw_pages", "write_pid_0", "offsets", "gamma", "inv_freq"]
+    if has_delta:
+        inputs.append("delta")
+    if amp:
+        inputs.append("amp")
+    return mx.fast.metal_kernel(
+        name=(
+            f"mtplx_paged_pooled_row_{dtype_name}_d{head_dim}_h{half}_r{ratio}_bpp{bpp}"
+            f"_s{sum_spelling}_o{rotation}{'_d' if has_delta else ''}{'_amp' if amp else ''}"
+        ),
+        input_names=inputs,
+        output_names=["row"],
+        header=header,
+        source=_PAGED_POOLED_ROW_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
+def paged_pooled_row_standalone_metal(
+    dtype: mx.Dtype,
+    *,
+    head_dim: int = 128,
+    half: int = 32,
+    ratio: int = 4,
+    bpp: int = 64,
+    eps: float = 1e-6,
+    amp: bool = False,
+    has_delta: bool = False,
+    sum_spelling: int = 0,
+    rotation: int = 0,
+) -> tuple[str, tuple[int, int, int]]:
+    """Emit a standalone compilable ``.metal`` unit and threadgroup tuple for paged pooled row."""
+
+    dt = "bfloat" if dtype == mx.bfloat16 else "half"
+    header = _paged_pooled_row_header(
+        head_dim, half, ratio, bpp, eps, amp, has_delta, sum_spelling, rotation
+    )
+    params = [
+        f"    const device {dt}* raw_pages [[buffer(0)]]",
+        "    const constant int* raw_pages_shape [[buffer(1)]]",
+        "    const constant size_t* raw_pages_strides [[buffer(2)]]",
+        "    const device int* write_pid_0 [[buffer(3)]]",
+        "    const constant size_t* write_pid_0_strides [[buffer(4)]]",
+        "    const device int* offsets [[buffer(5)]]",
+        "    const constant size_t* offsets_strides [[buffer(6)]]",
+        f"    const device {dt}* gamma [[buffer(7)]]",
+        "    const constant size_t* gamma_strides [[buffer(8)]]",
+        "    const device float* inv_freq [[buffer(9)]]",
+        "    const constant size_t* inv_freq_strides [[buffer(10)]]",
+    ]
+    slot = 11
+    if has_delta:
+        params.append(f"    const device int* delta [[buffer({slot})]]")
+        params.append(f"    const constant size_t* delta_strides [[buffer({slot + 1})]]")
+        slot += 2
+    if amp:
+        params.append(f"    const device float* amp [[buffer({slot})]]")
+        slot += 1
+    params.extend([
+        f"    device {dt}* row [[buffer({slot})]]",
+        "    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]",
+        "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]",
+    ])
+    src = (
+        "#include <metal_stdlib>\n#include <metal_simdgroup>\nusing namespace metal;\n"
+        f"using T = {dt};\n"
+        + header
+        + f"\nkernel void mtplx_paged_pooled_row_{dt}_d{head_dim}_h{half}_r{ratio}_bpp{bpp}(\n"
+        + ",\n".join(params)
+        + "\n) {\n"
+        + _PAGED_POOLED_ROW_SOURCE
+        + "\n}\n"
+    )
+    return src, (32, 1, 1)
+
+
+def _paged_pooled_row_serves(indexer, pooled_pages: mx.array, raw_pages: mx.array, batch_size: int, ratio: int, bpp: int) -> bool:
+    """True when ``_paged_pooled_row_kernel`` matches the proven GPU spelling for this indexer."""
+
+    if not (mx.default_device() == mx.gpu and mx.metal.is_available() and qsa_pooled_row.switched_on()):
+        return False
+    state = qsa_pooled_row._STATE
+    if not state.get("batched_installed") or state.get("batched_spelling") is None:
+        return False
+    if raw_pages.ndim != 3 or pooled_pages.ndim != 3:
+        return False
+    if not (1 <= int(batch_size) <= qsa_pooled_row.MAX_BATCH):
+        return False
+    if pooled_pages.dtype != raw_pages.dtype or raw_pages.dtype not in (mx.bfloat16, mx.float16):
+        return False
+    if int(raw_pages.shape[1]) < int(ratio) or int(raw_pages.shape[1]) != int(bpp) * int(ratio):
+        return False
+    return qsa_pooled_row._geometry(indexer, pooled_pages.dtype) == state.get("geometry")
 
 
 class _GraphCache(q4.BatchedQSACache):
@@ -111,6 +464,7 @@ class _PagedGraphCache(q4.BatchedQSACache):
         write_pid_1=None,
         dense_cap=None,
         arange=None,
+        shared_next_offsets=None,
     ):
         self.k_pages, self.v_pages, self.raw_pages, self.pooled_pages = arrays
         self.batch_size = offsets.size
@@ -126,16 +480,105 @@ class _PagedGraphCache(q4.BatchedQSACache):
         self.compiled_kv_cap = int(dense_cap) if dense_cap is not None else None
         self.arange = arange or lru_cache(None)(mx.arange)
         self.rows = self.arange(offsets.size)
+        self._shared_next_offsets = shared_next_offsets
+        self._writes_done = 0
+        self._cached_scatter = None
 
     def bind_paged_inputs(self, page_table, write_pid_0, write_pid_1=None):
         self.page_table = page_table
         self.write_pid_0 = write_pid_0
         self.write_pid_1 = write_pid_1
+        self._cached_scatter = None
         if self.compiled_kv_cap is None:
             self.compiled_kv_cap = int(page_table.shape[1]) * self.page_size
 
     def page_table_array(self):
         return self.page_table
+
+    def _can_use_flat_scatter(self) -> bool:
+        if (
+            self.k_pages is None
+            or self.v_pages is None
+            or self.raw_pages is None
+            or self.pooled_pages is None
+        ):
+            return False
+        pool_cap = int(self.k_pages.shape[0])
+        h_kv = int(self.k_pages.shape[1])
+        return (
+            pool_cap > 0
+            and h_kv > 0
+            and self.page_size > 0
+            and (pool_cap * h_kv * self.page_size) <= _PAGED_FLAT_MAX_INDEX
+        )
+
+    def _scatter_indices(self, width: int):
+        """Compute & cache flat uint32 scatter indices ``(raw_idx, pool_idx, kv_idx)`` once per layer."""
+
+        w = int(width)
+        cached = self._cached_scatter
+        if cached is not None and cached[0] == w:
+            return cached[1], cached[2], cached[3]
+        h_kv = int(self.k_pages.shape[1])
+        has_pid1 = w > 1 and self.write_pid_1 is not None
+        if mx.default_device() == mx.gpu and mx.metal.is_available():
+            kern, grid, tg = _paged_scatter_indices_kernel(
+                int(self.batch_size), h_kv, w, self.page_size, self.ratio, has_pid1
+            )
+            offs_i32 = (
+                self.compiled_offsets
+                if self.compiled_offsets.dtype == mx.int32
+                else self.compiled_offsets.astype(mx.int32)
+            )
+            p0_i32 = (
+                self.write_pid_0
+                if self.write_pid_0.dtype == mx.int32
+                else self.write_pid_0.astype(mx.int32)
+            )
+            inputs = [offs_i32, p0_i32]
+            if has_pid1:
+                p1_i32 = (
+                    self.write_pid_1
+                    if self.write_pid_1.dtype == mx.int32
+                    else self.write_pid_1.astype(mx.int32)
+                )
+                inputs.append(p1_i32)
+            raw_idx, pool_idx, kv_idx = kern(
+                inputs=inputs,
+                grid=grid,
+                threadgroup=tg,
+                output_shapes=[
+                    (int(self.batch_size) * w,),
+                    (int(self.batch_size),),
+                    (int(self.batch_size) * h_kv * w,),
+                ],
+                output_dtypes=[mx.uint32, mx.uint32, mx.uint32],
+            )
+        else:
+            pg = self.page_size
+            col = self.compiled_offsets[:, None] + self.arange(w)[None, :]
+            lp = col // pg
+            ip = col - lp * pg
+            if not has_pid1:
+                pids = self.write_pid_0[:, None]
+            else:
+                base_lp = self.compiled_offsets // pg
+                pids = mx.where(
+                    lp == base_lp[:, None], self.write_pid_0[:, None], self.write_pid_1[:, None]
+                )
+            pids_u = pids.astype(mx.uint32)
+            ip_u = ip.astype(mx.uint32)
+            pg_u = mx.array(pg, dtype=mx.uint32)
+            bpp_u = mx.array(self.bpp, dtype=mx.uint32)
+            h_kv_u = mx.array(h_kv, dtype=mx.uint32)
+            raw_idx = (pids_u * pg_u + ip_u).reshape(-1)
+            blk = self.compiled_offsets // self.ratio
+            bp = blk - (blk // self.bpp) * self.bpp
+            pool_idx = self.write_pid_0.astype(mx.uint32) * bpp_u + bp.astype(mx.uint32)
+            h_u = self.arange(h_kv).astype(mx.uint32)[None, :, None]
+            kv_idx = ((pids_u[:, None, :] * h_kv_u + h_u) * pg_u + ip_u[:, None, :]).reshape(-1)
+        self._cached_scatter = (w, raw_idx, pool_idx, kv_idx)
+        return raw_idx, pool_idx, kv_idx
 
     def _write_locs(self, width):
         pg = self.page_size
@@ -149,13 +592,91 @@ class _PagedGraphCache(q4.BatchedQSACache):
         return pids, ip
 
     def write_raw_batched(self, raw):
-        pids, ip = self._write_locs(int(raw.shape[1]))
+        width = int(raw.shape[1])
+        if self._can_use_flat_scatter():
+            raw_idx, _, _ = self._scatter_indices(width)
+            d_idx = int(self.raw_pages.shape[-1])
+            flat = self.raw_pages.reshape(-1, d_idx)
+            flat[raw_idx] = raw.reshape(-1, d_idx)
+            self.raw_pages = flat.reshape(self.raw_pages.shape)
+            return
+        pids, ip = self._write_locs(width)
         self.raw_pages[pids, ip, :] = raw
 
     def compiled_pool(self, indexer, width):
-        del width
         r = self.ratio
         bpp = self.bpp
+        shifted = (
+            self.rope_delta is not None
+            and indexer._mrope_axes is not None
+            and q4.vision_qsa_enabled()
+        )
+        if int(width) <= r and _paged_pooled_row_serves(
+            indexer, self.pooled_pages, self.raw_pages, self.batch_size, r, bpp
+        ):
+            head_dim = int(self.raw_pages.shape[-1])
+            inv_freq = indexer._inv_freq
+            half = int(inv_freq.shape[-1])
+            freqs = inv_freq.astype(mx.float32) if inv_freq.dtype != mx.float32 else inv_freq
+            amp_val = float(indexer._rope_attention_scaling)
+            has_amp = amp_val != 1.0
+            spelling = qsa_pooled_row._STATE["batched_spelling"] or (0, 0)
+            kern = _paged_pooled_row_kernel(
+                str(self.raw_pages.dtype).split(".")[-1],
+                head_dim,
+                half,
+                r,
+                bpp,
+                float(indexer.k_layernorm.eps),
+                has_amp,
+                shifted,
+                int(spelling[0]),
+                int(spelling[1]),
+            )
+            p0_i32 = (
+                self.write_pid_0
+                if self.write_pid_0.dtype == mx.int32
+                else self.write_pid_0.astype(mx.int32)
+            )
+            offs_i32 = (
+                self.compiled_offsets
+                if self.compiled_offsets.dtype == mx.int32
+                else self.compiled_offsets.astype(mx.int32)
+            )
+            inputs = [self.raw_pages, p0_i32, offs_i32, indexer.k_layernorm.weight, freqs]
+            if shifted:
+                delta_arr = (
+                    self.rope_delta
+                    if self.rope_delta.dtype == mx.int32
+                    else self.rope_delta.astype(mx.int32)
+                )
+                inputs.append(delta_arr)
+            if has_amp:
+                inputs.append(float32_operand(amp_val))
+            (pooled_row,) = kern(
+                inputs=inputs,
+                template=[("T", self.raw_pages.dtype)],
+                grid=(32, int(self.batch_size), 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(int(self.batch_size), head_dim)],
+                output_dtypes=[self.raw_pages.dtype],
+            )
+            qsa_pooled_row.note_engaged("batched paged bank")
+            if self._can_use_flat_scatter():
+                pool_idx = (
+                    self._cached_scatter[2]
+                    if self._cached_scatter is not None
+                    else self._scatter_indices(int(width))[1]
+                )
+                flat = self.pooled_pages.reshape(-1, head_dim)
+                flat[pool_idx] = pooled_row
+                self.pooled_pages = flat.reshape(self.pooled_pages.shape)
+                return self.pooled_pages
+            block = self.compiled_offsets // r
+            bp = block - (block // bpp) * bpp
+            self.pooled_pages[self.write_pid_0, bp, :] = pooled_row
+            return self.pooled_pages
+
         block = self.compiled_offsets // r
         bp = block - (block // bpp) * bpp
         start_in_page = bp * r
@@ -166,11 +687,6 @@ class _PagedGraphCache(q4.BatchedQSACache):
         ]
         avg = raw.astype(mx.float32).mean(axis=1, keepdims=True).astype(raw.dtype)
         start = block * r
-        shifted = (
-            self.rope_delta is not None
-            and indexer._mrope_axes is not None
-            and q4.vision_qsa_enabled()
-        )
         pos = start + self.rope_delta if shifted else start
         pooled = q4._apply_partial_rope_batched(
             indexer.k_layernorm(avg),
@@ -178,16 +694,47 @@ class _PagedGraphCache(q4.BatchedQSACache):
             indexer._inv_freq,
             indexer._rope_attention_scaling,
         )
+        if self._can_use_flat_scatter():
+            pool_idx = (
+                self._cached_scatter[2]
+                if self._cached_scatter is not None
+                else self._scatter_indices(int(width))[1]
+            )
+            d_idx = int(self.pooled_pages.shape[-1])
+            flat = self.pooled_pages.reshape(-1, d_idx)
+            flat[pool_idx] = pooled[:, 0, :]
+            self.pooled_pages = flat.reshape(self.pooled_pages.shape)
+            return self.pooled_pages
         self.pooled_pages[self.write_pid_0, bp, :] = pooled[:, 0, :]
         return self.pooled_pages
 
     def update_kv_batched(self, k, v):
         width = int(k.shape[2])
-        pids, ip = self._write_locs(width)
-        h_idx = self.arange(int(k.shape[1]))[None, :, None]
-        self.k_pages[pids[:, None, :], h_idx, ip[:, None, :], :] = k
-        self.v_pages[pids[:, None, :], h_idx, ip[:, None, :], :] = v
-        self.compiled_offsets = self.compiled_offsets + width
+        if self._can_use_flat_scatter():
+            _, _, kv_idx = self._scatter_indices(width)
+            d_k = int(self.k_pages.shape[-1])
+            d_v = int(self.v_pages.shape[-1])
+            flat_k = self.k_pages.reshape(-1, d_k)
+            flat_k[kv_idx] = k.reshape(-1, d_k)
+            self.k_pages = flat_k.reshape(self.k_pages.shape)
+            flat_v = self.v_pages.reshape(-1, d_v)
+            flat_v[kv_idx] = v.reshape(-1, d_v)
+            self.v_pages = flat_v.reshape(self.v_pages.shape)
+        else:
+            pids, ip = self._write_locs(width)
+            h_idx = self.arange(int(k.shape[1]))[None, :, None]
+            self.k_pages[pids[:, None, :], h_idx, ip[:, None, :], :] = k
+            self.v_pages[pids[:, None, :], h_idx, ip[:, None, :], :] = v
+        if self._shared_next_offsets is not None and self._writes_done == 0:
+            nxt = self._shared_next_offsets.get(width)
+            if nxt is None:
+                nxt = self.compiled_offsets + width
+                self._shared_next_offsets[width] = nxt
+            self.compiled_offsets = nxt
+        else:
+            self.compiled_offsets = self.compiled_offsets + width
+        self._writes_done += 1
+        self._cached_scatter = None
         return self.k_pages, self.v_pages
 
     def materialize_dense_kv(self, t_max):
@@ -391,6 +938,8 @@ class RoundGraph:
 
     def _unpack_target(self, flat, cursor, arange, *, include_before, write_pid_count):
         target, before, qsa_entries = [], [], []
+        shared_offsets = mx.contiguous(cursor[:, 1])
+        shared_next_offsets: dict[int, mx.array] = {}
         for layer in self.lm.model.layers:
             if layer.is_linear:
                 state = tuple(next(flat) for _ in range(4 if "ple" in layer else 2))
@@ -403,19 +952,20 @@ class RoundGraph:
                 if self.paged_page_size is not None:
                     entry = _PagedGraphCache(
                         leaves,
-                        cursor[:, 1],
+                        shared_offsets,
                         cursor[:, 3],
                         self.blocks,
                         self.ratio,
                         page_size=self.paged_page_size,
                         dense_cap=self.paged_dense_cap,
                         arange=arange,
+                        shared_next_offsets=shared_next_offsets,
                     )
                     qsa_entries.append(entry)
                 else:
                     entry = _GraphCache(
                         leaves,
-                        cursor[:, 1],
+                        shared_offsets,
                         cursor[:, 3],
                         self.blocks,
                         self.ratio,

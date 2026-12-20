@@ -199,7 +199,7 @@ def test_hc_verify_read_serves_matrix_and_m16_invariants(monkeypatch: pytest.Mon
             for m in (1, 8, 15):
                 assert hc_verify_read._engaged_dispatch_count(m, hc_verify_read.COMPILED) == 3
             for m in (16, 24, 32, 48, 64):
-                assert hc_verify_read._engaged_dispatch_count(m, hc_verify_read.COMPILED) == 6
+                assert hc_verify_read._engaged_dispatch_count(m, hc_verify_read.COMPILED) == 5
 
             # Pre-quantized Q8 serves() across M=1..64 for COMPILED and EAGER_VERIFY
             hc_verify_read._STATE.update(
@@ -900,11 +900,31 @@ def _cpu_emulate_hc_wide_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
 
         return _run
 
-    def _down_gate_shim(hc: int, width: int, lowrank: int, eps: float, rows: int, inject: bool):
+    def _down_gate_shim(
+        hc: int,
+        width: int,
+        lowrank: int,
+        eps: float,
+        rows: int,
+        inject: bool,
+        fused_di: bool = False,
+    ):
         def _run(*, inputs, template, output_shapes, output_dtypes, **kw):
             dtype = inputs[0].dtype
             hc_t = mx.array(float(hc), dtype=dtype)
             two_t = mx.array(2.0, dtype=dtype)
+            if inject and fused_di:
+                down_inject_raw, sig = inputs
+                down_raw = down_inject_raw[:, :lowrank]
+                inject_raw = down_inject_raw[:, lowrank : lowrank + hc]
+                fused = sig[: 1 << 16]
+                d_scaled = down_raw / hc_t
+                d_sig = fused[mx.view(d_scaled, mx.uint16).astype(mx.uint32)]
+                mix = d_scaled * d_sig
+                i_scaled = inject_raw / hc_t
+                i_sig = fused[mx.view(i_scaled, mx.uint16).astype(mx.uint32)]
+                inj_out = two_t * i_sig
+                return (mix, inj_out)
             if inject:
                 down_raw, inject_raw, sig = inputs
                 fused = sig[: 1 << 16]
@@ -1281,7 +1301,7 @@ def test_wide_dispatch_routing_for_m17_to_m64(monkeypatch: pytest.MonkeyPatch) -
 
         return _run
 
-    def _fake_tiled(normed, w_down, w_up, w_inject, sigmoid, *, hc, eps):
+    def _fake_tiled(normed, w_down, w_up, w_inject, sigmoid, *, hc, eps, fused_down_inject=True):
         seen_hc.append(int(normed.shape[0]))
         rows = int(normed.shape[0])
         width = int(normed.shape[1]) // hc

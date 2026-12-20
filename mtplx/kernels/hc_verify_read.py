@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections import OrderedDict
 from functools import lru_cache
 from typing import Any, Iterable, Optional
 
@@ -129,7 +130,12 @@ _STATE: dict[str, Any] = {
     "dtype": None,
     "geometry": None,
     "sigmoid": None,
+    "fused_di_disabled": set(),
 }
+#: Cached pre-concatenated ``[w_down; w_inject]`` weights for dense wide reads (M >= 16).
+#: Keyed by ``(id(w_down), id(w_inject))`` -> ``(w_down, w_inject, w_di)``; cleared on reset_state().
+_DOWN_INJECT_CACHE_MAX = 256
+_DOWN_INJECT_CACHE: "OrderedDict[tuple[int, int], tuple[mx.array, mx.array, mx.array]]" = OrderedDict()
 _COUNTS: dict[str, int] = {
     "installs": 0,
     "probe_cases": 0,
@@ -614,6 +620,29 @@ _DOWN_GATE_INJECT_SOURCE = r"""
 #endif
 """
 
+_DOWN_GATE_INJECT_FUSED_SOURCE = r"""
+    #pragma clang fp contract(off)
+    const size_t idx = (size_t)thread_position_in_grid.x;
+    const size_t stride = (size_t)(LOWRANK + HC);
+    const size_t down_total = (size_t)ROWS * (size_t)LOWRANK;
+    if (idx < down_total) {
+        const size_t r = idx / (size_t)LOWRANK;
+        const size_t c = idx - r * (size_t)LOWRANK;
+        const T projected = down_inject_raw[r * stride + c];
+        const T scaled = projected / T(HC);
+        mix[idx] = scaled * hc_sigmoid(scaled, sigmoid);
+    } else {
+        const size_t iidx = idx - down_total;
+        if (iidx < (size_t)ROWS * (size_t)HC) {
+            const size_t r = iidx / (size_t)HC;
+            const size_t c = iidx - r * (size_t)HC;
+            const T logit = down_inject_raw[r * stride + (size_t)LOWRANK + c];
+            const T scaled = logit / T(HC);
+            inject[iidx] = T(2) * hc_sigmoid(scaled, sigmoid);
+        }
+    }
+"""
+
 _UP_MIX_FROM_RAW_SOURCE = r"""
     #pragma clang fp contract(off)
     const uint idx = thread_position_in_grid.x;
@@ -1012,19 +1041,36 @@ def _up_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int, nv: int
 
 
 @lru_cache(maxsize=None)
-def _down_gate_inject_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int, inject: bool):
+def _down_gate_inject_kernel(
+    hc: int,
+    width: int,
+    lowrank: int,
+    eps: float,
+    rows: int,
+    inject: bool,
+    fused_di: bool = False,
+):
+    use_fused = bool(fused_di and inject)
     header = _header(hc, width, lowrank, eps) + _COMMON + (
         f"constant constexpr int ROWS = {rows};\n"
         f"#define HC_HAS_INJECT {1 if inject else 0}\n"
     )
-    inputs = ["down_raw", "inject_raw", "sigmoid"] if inject else ["down_raw", "sigmoid"]
-    outputs = ["mix", "inject"] if inject else ["mix"]
+    if use_fused:
+        inputs = ["down_inject_raw", "sigmoid"]
+        outputs = ["mix", "inject"]
+        source = _DOWN_GATE_INJECT_FUSED_SOURCE
+        name = f"mtplx_hc_verify_down_gate_inj_fused_h{hc}_d{width}_l{lowrank}_r{rows}"
+    else:
+        inputs = ["down_raw", "inject_raw", "sigmoid"] if inject else ["down_raw", "sigmoid"]
+        outputs = ["mix", "inject"] if inject else ["mix"]
+        source = _DOWN_GATE_INJECT_SOURCE
+        name = f"mtplx_hc_verify_down_gate_inj_h{hc}_d{width}_l{lowrank}_r{rows}_i{int(inject)}"
     return mx.fast.metal_kernel(
-        name=f"mtplx_hc_verify_down_gate_inj_h{hc}_d{width}_l{lowrank}_r{rows}_i{int(inject)}",
+        name=name,
         input_names=inputs,
         output_names=outputs,
         header=header,
-        source=_DOWN_GATE_INJECT_SOURCE,
+        source=source,
     )
 
 
@@ -1106,8 +1152,82 @@ def wide_verify_mix(module, up, normed):
     return _wide_mix(up, normed, table)
 
 
-def _tiled_m16_products(normed, w_down, w_up, w_inject, sigmoid, *, hc: int, eps: float):
-    """Wide (16..64 rows) projections using MLX's tiled GEMM + pure-elementwise fused epilogues."""
+def cached_down_inject_arrays() -> list[mx.array]:
+    """Return cached concatenated ``[w_down; w_inject]`` weight buffers for ReplaySite pinning."""
+
+    return [entry[2] for entry in _DOWN_INJECT_CACHE.values()]
+
+
+def _get_down_inject_weight(w_down: mx.array, w_inject: mx.array) -> Optional[mx.array]:
+    """Return cached evaluated ``[w_down; w_inject]`` (never emits a concat inside a compile trace)."""
+
+    key = (id(w_down), id(w_inject))
+    hit = _DOWN_INJECT_CACHE.get(key)
+    if hit is not None and hit[0] is w_down and hit[1] is w_inject:
+        _DOWN_INJECT_CACHE.move_to_end(key)
+        return hit[2]
+    from mtplx.compile_state import in_compiled_step_body
+
+    if in_compiled_step_body():
+        return None
+    try:
+        w_di = mx.concatenate([w_down, w_inject], axis=0)
+        mx.eval(w_di)
+    except ValueError:
+        return None
+    _DOWN_INJECT_CACHE[key] = (w_down, w_inject, w_di)
+    _DOWN_INJECT_CACHE.move_to_end(key)
+    while len(_DOWN_INJECT_CACHE) > _DOWN_INJECT_CACHE_MAX:
+        _DOWN_INJECT_CACHE.popitem(last=False)
+    return w_di
+
+
+def _prime_down_inject_weights(model: Any, extra_models: Iterable[Any] = ()) -> int:
+    """Pre-concatenate and evaluate ``[w_down; w_inject]`` once per dense HC module outside any trace."""
+
+    to_eval: list[mx.array] = []
+    primed = 0
+    for mod in _collect_hc_modules(model, extra_models):
+        if "block_inject_weight" not in mod or _module_geometry(mod) is None:
+            continue
+        w_down = mod.input_mix_weight_down.weight
+        w_inject = mod.block_inject_weight.weight
+        key = (id(w_down), id(w_inject))
+        hit = _DOWN_INJECT_CACHE.get(key)
+        if hit is not None and hit[0] is w_down and hit[1] is w_inject:
+            w_di = hit[2]
+        else:
+            w_di = mx.concatenate([w_down, w_inject], axis=0)
+            _DOWN_INJECT_CACHE[key] = (w_down, w_inject, w_di)
+            to_eval.append(w_di)
+        # Attach to MIXER_ATTR (unused on combine=True modules) so sites.module_weights
+        # and ReplaySite._pin_live pin w_di automatically across all replay sites.
+        object.__setattr__(mod, MIXER_ATTR, w_di)
+        primed += 1
+    if to_eval:
+        mx.eval(*to_eval)
+    while len(_DOWN_INJECT_CACHE) > _DOWN_INJECT_CACHE_MAX:
+        _DOWN_INJECT_CACHE.popitem(last=False)
+    return primed
+
+
+def _tiled_m16_products(
+    normed,
+    w_down,
+    w_up,
+    w_inject,
+    sigmoid,
+    *,
+    hc: int,
+    eps: float,
+    fused_down_inject: bool = True,
+):
+    """Wide (16..64 rows) projections using MLX's tiled GEMM + pure-elementwise fused epilogues.
+
+    When ``w_inject`` is present and ``fused_down_inject`` is enabled, fuses ``w_down`` and
+    ``w_inject`` into one cached ``[w_down; w_inject]`` matmul split directly inside
+    ``_down_gate_inject_kernel`` (5 dispatches/read instead of 6, -80 launches/round).
+    """
 
     rows, hcd = int(normed.shape[0]), int(normed.shape[1])
     width = hcd // hc
@@ -1116,12 +1236,26 @@ def _tiled_m16_products(normed, w_down, w_up, w_inject, sigmoid, *, hc: int, eps
     has_inject = w_inject is not None
 
     normed_3d = normed.reshape(1, rows, hcd)
-    down_raw = mx.matmul(normed_3d, w_down.T).reshape(rows, lowrank)
     total_gate = rows * lowrank + (rows * hc if has_inject else 0)
     gate_grid_x = ((total_gate + _THREADS - 1) // _THREADS) * _THREADS
-    k_gate = _down_gate_inject_kernel(hc, width, lowrank, float(eps), rows, has_inject)
-    if has_inject:
+    w_di = _get_down_inject_weight(w_down, w_inject) if (has_inject and fused_down_inject) else None
+    if has_inject and w_di is not None:
+        di_raw = mx.matmul(normed_3d, w_di.T).reshape(rows, lowrank + hc)
+        k_gate = _down_gate_inject_kernel(
+            hc, width, lowrank, float(eps), rows, True, fused_di=True
+        )
+        mix, inject_out = k_gate(
+            inputs=[di_raw, sigmoid],
+            template=[("T", dtype)],
+            grid=(gate_grid_x, 1, 1),
+            threadgroup=(_THREADS, 1, 1),
+            output_shapes=[(rows, lowrank), (rows, hc)],
+            output_dtypes=[dtype, dtype],
+        )
+    elif has_inject:
+        down_raw = mx.matmul(normed_3d, w_down.T).reshape(rows, lowrank)
         inject_raw = mx.matmul(normed_3d, w_inject.T).reshape(rows, hc)
+        k_gate = _down_gate_inject_kernel(hc, width, lowrank, float(eps), rows, True)
         mix, inject_out = k_gate(
             inputs=[down_raw, inject_raw, sigmoid],
             template=[("T", dtype)],
@@ -1131,6 +1265,8 @@ def _tiled_m16_products(normed, w_down, w_up, w_inject, sigmoid, *, hc: int, eps
             output_dtypes=[dtype, dtype],
         )
     else:
+        down_raw = mx.matmul(normed_3d, w_down.T).reshape(rows, lowrank)
+        k_gate = _down_gate_inject_kernel(hc, width, lowrank, float(eps), rows, False)
         (mix,) = k_gate(
             inputs=[down_raw, sigmoid],
             template=[("T", dtype)],
@@ -1303,6 +1439,7 @@ def read_rows(
     eps: float,
     sigmoid: mx.array,
     plain_inject: bool = False,
+    fused_down_inject: Optional[bool] = None,
 ):
     """One read of ``x`` ``[rows, hc * width]`` in three dispatches.
 
@@ -1358,9 +1495,14 @@ def read_rows(
         raise ValueError("the plain inject gate is a one-row lowering")
 
     if rows >= 16:
+        use_fused_di = (
+            rows not in (_STATE.get("fused_di_disabled") or ())
+            if fused_down_inject is None
+            else bool(fused_down_inject)
+        )
         mixed, inject_out = _tiled_m16_products(
             normed, w_down, w_up, w_inject if has_inject else None, sigmoid,
-            hc=hc, eps=float(eps),
+            hc=hc, eps=float(eps), fused_down_inject=use_fused_di,
         )
         return mixed, written, inject_out
 
@@ -1593,7 +1735,7 @@ def _engaged_dispatch_count(rows: int, context: str) -> int:
     if _STATE["prequant_q8"] or hc_verify_q8_requant_enabled():
         return hc_verify_q8_dispatch_count(rows)
     if rows >= 16:
-        return 6
+        return 6 if rows in (_STATE.get("fused_di_disabled") or ()) else 5
     return 3
 
 
@@ -1701,7 +1843,15 @@ def _stock_read(module: Any, context: str, x, block, gates, pending: bool):
     return out
 
 
-def _probe_case(module: Any, rows: int, pending: bool, seed: int, context: str = COMPILED) -> Optional[str]:
+def _probe_case(
+    module: Any,
+    rows: int,
+    pending: bool,
+    seed: int,
+    context: str = COMPILED,
+    *,
+    fused_down_inject: bool = True,
+) -> Optional[str]:
     """Fused read against the real full-width stock chain of ``context`` on ``module``'s weights."""
 
     hc, width, lowrank = _module_geometry(module)
@@ -1717,6 +1867,8 @@ def _probe_case(module: Any, rows: int, pending: bool, seed: int, context: str =
     block = (mx.random.normal((1, rows, width), key=keys[1]) * 2.0).astype(dtype)
     gates = mx.random.uniform(0.0, 2.0, (1, rows, hc), key=keys[2]).astype(dtype)
     combine = "block_inject_weight" in module
+    if combine and rows >= 16 and fused_down_inject:
+        _get_down_inject_weight(module.input_mix_weight_down.weight, module.block_inject_weight.weight)
 
     # Always compare against the real full-width stock chain for ``rows`` (never
     # sliced GEMV chunks): when MLX switches dense projections to tiled GEMM
@@ -1744,6 +1896,7 @@ def _probe_case(module: Any, rows: int, pending: bool, seed: int, context: str =
             eps=float(module.hc_norm.eps),
             sigmoid=sigmoid_table(dtype),
             plain_inject=context == EAGER_PLAIN,
+            fused_down_inject=fused_down_inject,
         )
     pairs = [("mixed", ref_mixed.reshape(rows, width), mixed)]
     if combine:
@@ -2072,17 +2225,38 @@ def install(
         return _off(reason, failure=True)
 
     seed = 20260929
+    fused_di_disabled: set[int] = set()
+    any_wide_fused = False
     for width in widths:
-        for module, pending in ((reader, False), (reader, True), (mixer, False)):
-            cases += 1
-            _COUNTS["probe_cases"] += 1
-            seed += 1
-            try:
-                reason = _probe_case(module, width, pending, seed)
-            except Exception as exc:  # a build failure or a refused dispatch
-                reason = f"{type(exc).__name__}: {exc}"
-            if reason is not None:
-                return _off(reason, failure=True)
+        try_fused = width >= 16
+        width_reason: Optional[str] = None
+        for fused_flag in ((True, False) if try_fused else (True,)):
+            width_reason = None
+            w_seed = seed
+            for module, pending in ((reader, False), (reader, True), (mixer, False)):
+                cases += 1
+                _COUNTS["probe_cases"] += 1
+                w_seed += 1
+                try:
+                    width_reason = _probe_case(
+                        module, width, pending, w_seed, fused_down_inject=fused_flag
+                    )
+                except Exception as exc:  # a build failure or a refused dispatch
+                    width_reason = f"{type(exc).__name__}: {exc}"
+                if width_reason is not None:
+                    break
+            if width_reason is None:
+                seed = w_seed
+                if try_fused:
+                    if fused_flag:
+                        any_wide_fused = True
+                    else:
+                        fused_di_disabled.add(width)
+                break
+        if width_reason is not None:
+            return _off(width_reason, failure=True)
+    if any_wide_fused:
+        _prime_down_inject_weights(model, extra_models)
 
     _STATE.update(
         installed=True,
@@ -2094,6 +2268,7 @@ def install(
         dtype=dtype,
         geometry=geometry,
         sigmoid=sigmoid_table(dtype),
+        fused_di_disabled=fused_di_disabled,
     )
     print(
         f"[mtplx] hyper-connection verify read on: rows={widths}, dtype={dtype}, "
@@ -2198,15 +2373,30 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
             elif 2 <= width <= _GEMV_WIDE_MAX_ROWS:
                 reason = _gemv_template()[1]
             if reason is None:
-                for module, pending in ((reader, False), (reader, True), (mixer, False)):
-                    _COUNTS["probe_cases"] += 1
-                    seed += 1
-                    try:
-                        reason = _probe_case(module, width, pending, seed, context)
-                    except Exception as exc:  # a build failure or a refused dispatch
-                        reason = f"{type(exc).__name__}: {exc}"
-                    if reason is not None:
+                try_fused = width >= 16 and width not in (_STATE.get("fused_di_disabled") or ())
+                used_fused = False
+                for fused_flag in ((True, False) if try_fused else (False,)):
+                    reason = None
+                    w_seed = seed
+                    for module, pending in ((reader, False), (reader, True), (mixer, False)):
+                        _COUNTS["probe_cases"] += 1
+                        w_seed += 1
+                        try:
+                            reason = _probe_case(
+                                module, width, pending, w_seed, context, fused_down_inject=fused_flag
+                            )
+                        except Exception as exc:  # a build failure or a refused dispatch
+                            reason = f"{type(exc).__name__}: {exc}"
+                        if reason is not None:
+                            break
+                    if reason is None:
+                        seed = w_seed
+                        used_fused = bool(width >= 16 and fused_flag)
+                        if width >= 16 and not fused_flag:
+                            _STATE.setdefault("fused_di_disabled", set()).add(width)
                         break
+                if reason is None and used_fused:
+                    _prime_down_inject_weights(model)
         if reason is None:
             if context == COMPILED:
                 _STATE["rows"] = tuple(sorted((*_STATE["rows"], width)))
@@ -2374,7 +2564,8 @@ def install_mixers(mixers: dict[str, Any]) -> dict:
     for label, module in mixers.items():
         if module is None:
             continue
-        object.__setattr__(module, MIXER_ATTR, None)
+        if "block_inject_weight" not in module:
+            object.__setattr__(module, MIXER_ATTR, None)
         if _fused_hc_enabled():
             why: Optional[str] = _MIXER_OPERATOR_READ
         elif not launch_cuts.serves(MIXER_CUT):
@@ -2407,6 +2598,8 @@ def install_mixers(mixers: dict[str, Any]) -> dict:
 def mixer_row(module: Any, hyper_input: mx.array) -> Optional[mx.array]:
     """A bound mixer's read at one row, or None (every other call: the stock chain)."""
 
+    if "block_inject_weight" in module:
+        return None
     table = module.__dict__.get(MIXER_ATTR)
     if table is None or _PROBING[0]:
         return None
@@ -2463,7 +2656,9 @@ def reset_state() -> None:
         dtype=None,
         geometry=None,
         sigmoid=None,
+        fused_di_disabled=set(),
     )
+    _DOWN_INJECT_CACHE.clear()
     _ENGAGED_ROWS.clear()
     _ENGAGED_EAGER.clear()
 
@@ -2485,6 +2680,7 @@ __all__ = [
     "MIN_ROWS",
     "MIXER_ATTR",
     "MIXER_CUT",
+    "cached_down_inject_arrays",
     "call_context",
     "context_rows",
     "device_route",

@@ -736,13 +736,13 @@ def test_note_engaged_reports_true_dispatch_count(monkeypatch, capsys):
     monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
     hc_verify_read.reset_for_tests()
     try:
-        # Dense unquantized: 3 normally, 6 at compiled M=16 (separate inject projection)
+        # Dense unquantized: 3 normally, 5 at compiled M=16 (fused [w_down; w_inject] projection)
         hc_verify_read.note_engaged(8, hc_verify_read.COMPILED)
         hc_verify_read.note_engaged(16, hc_verify_read.COMPILED)
         hc_verify_read.note_engaged(8, hc_verify_read.EAGER_VERIFY)
         out_dense = capsys.readouterr().out
         assert "at 8 rows (3 dispatches per read)" in out_dense
-        assert "at 16 rows (6 dispatches per read)" in out_dense
+        assert "at 16 rows (5 dispatches per read)" in out_dense
         assert "eager verify forward at 8 rows (3 dispatches per read)" in out_dense
 
         # Pre-quantized Q8: 2 at M=2, 3 at M=8, 4 (or 3 non-NAX) at M=9, 16 (both eager & compiled)

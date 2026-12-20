@@ -125,6 +125,10 @@ _VIEW1_ATTR = "_mtplx_moe_grouped_view1"
 _STAGED_NAX_ROWS_ATTR = "_mtplx_moe_staged_nax_rows"
 _STAGED_NAX_OK_ATTR = "_mtplx_moe_staged_nax_ok"
 _STAGED_NAX_DECLINED_ATTR = "_mtplx_moe_staged_nax_declined"
+_WIDE_FUSED_ROUTE_ROWS_ATTR = "_mtplx_moe_wide_fused_route_rows"
+#: Minimum row width for unlocking FP32-accumulated M5+ NAX grouped MoE in Lossless mode.
+#: Narrow/solo Lossless widths (M <= 16) stay strictly on the exact Class-A fused path.
+LOSSLESS_STAGED_NAX_MIN_ROWS = 17
 
 _ENGAGED: set[tuple[int, str, str]] = set()
 _REPORT: dict[str, Any] = {}
@@ -2313,8 +2317,9 @@ def _route_logits_kernel(
         return kernel, ((total_blocks * 32, 1, 1), (32, 1, 1))
 
     # M >= 2: exact qmv_wide_impl, 1 SG (32 threads) per TG for full GPU core occupancy.
-    # For M > 16, tile M on grid.y with rpy=8 (RV=2) to eliminate register spill.
-    rpy = 8 if r > 16 else r
+    # For M > 16, tile M on grid.y with rpy=16 (vl=4, RV=4) matching M=16 registers while
+    # halving weight L2 traffic and dequant work vs rpy=8.
+    rpy = 16 if r > 16 else r
     y_tiles = (r + rpy - 1) // rpy
     vl = _vec_lanes_for_rows(rpy)
     rv = (rpy + vl - 1) // vl
@@ -2566,13 +2571,20 @@ def route_logits(
     *,
     packing: GroupedMoePacking,
     geom: GroupedMoeGeometry,
+    allow_wide_fused: bool = True,
 ) -> tuple[mx.array, Optional[mx.array]]:
-    """Compute ``(logits [M, E], shared_logits [M] | None)`` in one launch (or QMM for M > 16)."""
+    """Compute ``(logits [M, E], shared_logits [M] | None)`` in one launch (M <= 64 on GPU)."""
 
     rows = int(x.shape[0])
     dtype = x.dtype
     has_sg = gate is not None
-    if rows > 16:
+    use_qmm_wide = rows > 16 and (
+        not allow_wide_fused
+        or rows > MAX_ROWS
+        or mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+    )
+    if use_qmm_wide:
         logits = mx.quantized_matmul(
             x,
             *router,
@@ -2631,13 +2643,25 @@ def route_logits_prerotate(
     *,
     packing: GroupedMoePacking,
     geom: GroupedMoeGeometry,
+    allow_wide_fused: bool = True,
 ) -> tuple[mx.array, Optional[mx.array], mx.array]:
     """Compute ``(logits, shared_logits | None, x_rot_fp16)`` in a single Metal launch."""
 
     rows = int(x.shape[0])
     dtype = x.dtype
-    if rows == 1 or rows > 16:
-        logits, shared_logits = route_logits(x, router, gate, packing=packing, geom=geom)
+    use_unfused = rows == 1 or (
+        rows > 16
+        and (
+            not allow_wide_fused
+            or rows > MAX_ROWS
+            or mx.default_device() != mx.gpu
+            or not mx.metal.is_available()
+        )
+    )
+    if use_unfused:
+        logits, shared_logits = route_logits(
+            x, router, gate, packing=packing, geom=geom, allow_wide_fused=allow_wide_fused
+        )
         return logits, shared_logits, _staged_nax().fwht32_prerotate_rows(x, h32_signs, out_dtype=mx.float16)
     has_sg = gate is not None
     has_signs = h32_signs is not None
@@ -2679,8 +2703,7 @@ def route_logits_prerotate(
     return outs[0], None, outs[1]
 
 
-@lru_cache(maxsize=64)
-def _route_logits_shared_kernel(
+def _route_logits_shared_sources(
     rows: int,
     hidden: int,
     num_experts: int,
@@ -2692,17 +2715,20 @@ def _route_logits_shared_kernel(
     shared_gate_bits: int,
     shared_gate_group: int,
     dtype: Any,
+    *,
     prerotate_h32: bool = False,
     has_h32_signs: bool = False,
-):
-    """Combined router logits + shared gate + shared gate/up + SwiGLU (legacy API)."""
+) -> tuple[str, str, tuple[int, int, int], tuple[int, int, int], list[str], list[str], str]:
+    """Build specialized Metal header, body, grid, TG, and ABI for ``route_logits_shared``."""
 
     r, h, e, si = int(rows), int(hidden), int(num_experts), int(shared_inter)
     rtb, rtg = int(router_bits), int(router_group)
     sb, sg = int(shared_bits), int(shared_group)
     sgb, sgg = int(shared_gate_bits), int(shared_gate_group)
 
-    rpy = 8 if r > 16 else r
+    # Tile M > 16 on grid.y with rpy=16 (vl=4, RV=4, threads=256 <= 704 M1 limit)
+    # matching M=16's register footprint while cutting L2 weight reads 2x vs rpy=8.
+    rpy = 16 if r > 16 else r
     y_tiles = (r + rpy - 1) // rpy
     vl = _vec_lanes_for_rows(rpy)
     rv = (rpy + vl - 1) // vl
@@ -2963,16 +2989,113 @@ def _route_logits_shared_kernel(
     if h32_active:
         output_names.append("x_rot")
     hdr = (_COMMON_HEADER + _FWHT32_INLINE_HDR) if h32_active else _COMMON_HEADER
+    total_blocks = base_blocks + h32_extra_blocks
+    grid = (threads * total_blocks, y_tiles, 1)
+    tg = (threads, 1, 1)
+    return specialize(hdr, dtype), specialize(source, dtype), grid, tg, input_names, output_names, name
+
+
+def route_logits_shared_standalone_metal(
+    rows: int,
+    hidden: int,
+    num_experts: int,
+    shared_inter: int,
+    *,
+    router_bits: int = 8,
+    router_group: int = 64,
+    shared_bits: int = 8,
+    shared_group: int = 64,
+    shared_gate_bits: int = 8,
+    shared_gate_group: int = 64,
+    dtype: Any = mx.bfloat16,
+    prerotate_h32: bool = False,
+    has_h32_signs: bool = False,
+) -> tuple[str, tuple[int, int, int], tuple[int, int, int]]:
+    """Emit a standalone compilable ``.metal`` unit and ``(grid, tg)`` for ``route_logits_shared``."""
+
+    dtype = check_stream_dtype(dtype, "moe_grouped_verify")
+    hdr, body, grid, tg, input_names, output_names, name = _route_logits_shared_sources(
+        rows,
+        hidden,
+        num_experts,
+        shared_inter,
+        router_bits,
+        router_group,
+        shared_bits,
+        shared_group,
+        shared_gate_bits,
+        shared_gate_group,
+        dtype,
+        prerotate_h32=prerotate_h32,
+        has_h32_signs=has_h32_signs,
+    )
+    dt = "bfloat" if dtype == mx.bfloat16 else "half"
+    u32_inputs = {"router_weights", "gate_weights", "gu_weights"}
+    params: list[str] = []
+    slot = 0
+    for nm in input_names:
+        if nm in u32_inputs:
+            params.append(f"    const device uint* {nm} [[buffer({slot})]]")
+        elif nm == "h32_signs":
+            params.append(f"    const device char* {nm} [[buffer({slot})]]")
+        else:
+            params.append(f"    const device {dt}* {nm} [[buffer({slot})]]")
+        slot += 1
+    for nm in output_names:
+        out_t = "half" if nm == "x_rot" else dt
+        params.append(f"    device {out_t}* {nm} [[buffer({slot})]]")
+        slot += 1
+    params.extend([
+        "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]",
+        "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]",
+        "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]",
+    ])
+    src = f"{hdr}\nkernel void {name}(\n" + ",\n".join(params) + "\n) {\n" + body + "\n}\n"
+    return src, grid, tg
+
+
+@lru_cache(maxsize=64)
+def _route_logits_shared_kernel(
+    rows: int,
+    hidden: int,
+    num_experts: int,
+    shared_inter: int,
+    router_bits: int,
+    router_group: int,
+    shared_bits: int,
+    shared_group: int,
+    shared_gate_bits: int,
+    shared_gate_group: int,
+    dtype: Any,
+    prerotate_h32: bool = False,
+    has_h32_signs: bool = False,
+):
+    """Combined router logits + shared gate + shared gate/up + SwiGLU (M = 2..64)."""
+
+    hdr, body, grid, tg, input_names, output_names, name = _route_logits_shared_sources(
+        rows,
+        hidden,
+        num_experts,
+        shared_inter,
+        router_bits,
+        router_group,
+        shared_bits,
+        shared_group,
+        shared_gate_bits,
+        shared_gate_group,
+        dtype,
+        prerotate_h32=prerotate_h32,
+        has_h32_signs=has_h32_signs,
+    )
     kernel = mx.fast.metal_kernel(
         name=name,
         input_names=input_names,
         output_names=output_names,
-        header=specialize(hdr, dtype),
-        source=specialize(source, dtype),
+        header=hdr,
+        source=body,
         ensure_row_contiguous=True,
     )
-    total_blocks = base_blocks + h32_extra_blocks
-    return kernel, ((threads * total_blocks, y_tiles, 1), (threads, 1, 1))
+    return kernel, (grid, tg)
 
 
 def route_logits_shared(
@@ -2984,8 +3107,9 @@ def route_logits_shared(
     *,
     packing: GroupedMoePacking,
     geom: GroupedMoeGeometry,
+    allow_wide_fused: bool = True,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Compute ``(logits [M, E], shared_logits [M], shared_h [M, SI])``."""
+    """Compute ``(logits [M, E], shared_logits [M], shared_h [M, SI])`` in 1 launch (M=2..64 on GPU)."""
 
     rows = int(x.shape[0])
     dtype = x.dtype
@@ -2997,8 +3121,16 @@ def route_logits_shared(
         g, u = mx.split(gu, 2, axis=-1)
         shared_h = (silu_tbl[g.view(mx.uint16)].astype(mx.float32) * u.astype(mx.float32)).astype(dtype)
         return logits, shared_logits, shared_h
-    if rows > 16:
-        logits, shared_logits = route_logits(x, router, gate, packing=packing, geom=geom)
+    use_qmm_wide = rows > 16 and (
+        not allow_wide_fused
+        or rows > MAX_ROWS
+        or mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+    )
+    if use_qmm_wide:
+        logits, shared_logits = route_logits(
+            x, router, gate, packing=packing, geom=geom, allow_wide_fused=False
+        )
         assert shared_logits is not None
         gu = mx.quantized_matmul(
             x, *shared_gu, transpose=True, group_size=packing.shared_group, bits=packing.shared_bits, mode="affine"
@@ -3037,14 +3169,25 @@ def route_logits_shared_prerotate(
     *,
     packing: GroupedMoePacking,
     geom: GroupedMoeGeometry,
+    allow_wide_fused: bool = True,
 ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
-    """Compute ``(logits, shared_logits, shared_h, x_rot_fp16)`` in ONE Metal launch."""
+    """Compute ``(logits, shared_logits, shared_h, x_rot_fp16)`` in ONE Metal launch (M=2..64 on GPU)."""
 
     rows = int(x.shape[0])
     dtype = x.dtype
-    if rows == 1 or rows > 16:
+    use_unfused = rows == 1 or (
+        rows > 16
+        and (
+            not allow_wide_fused
+            or rows > MAX_ROWS
+            or mx.default_device() != mx.gpu
+            or not mx.metal.is_available()
+        )
+    )
+    if use_unfused:
         logits, shared_logits, shared_h = route_logits_shared(
-            x, router, gate, shared_gu, silu_tbl, packing=packing, geom=geom
+            x, router, gate, shared_gu, silu_tbl,
+            packing=packing, geom=geom, allow_wide_fused=allow_wide_fused,
         )
         return logits, shared_logits, shared_h, _staged_nax().fwht32_prerotate_rows(x, h32_signs, out_dtype=mx.float16)
     has_signs = h32_signs is not None
@@ -8072,6 +8215,7 @@ def forward(
     use_one_expert_view: bool = True,
     allow_staged_nax: bool = True,
     force_staged_nax: bool = False,
+    allow_wide_fused_route: Optional[bool] = None,
 ) -> mx.array:
     """Run an MoE block (plus optional hyper-connection residual write).
 
@@ -8210,12 +8354,19 @@ def forward(
         chosen or down_mode, rows, packing, geom, dtype, fuse_res_in_down
     )
 
-    # Staged-dequant Metal 4 NAX MoE verify path (Class C, S-Mode only,
-    # M >= moe_staged_nax.DEFAULT_MIN_ROWS on Apple10/M5+ NAX; M <= 4 and
-    # lossless stay on the exact 3/4-launch fused grouped-verify path).
-    # Requires an explicit passing per-width verdict recorded by install()/extend().
+    # Staged-dequant Metal 4 NAX MoE verify path (Class C on Apple10/M5+ NAX):
+    # - S-Mode: M >= moe_staged_nax.min_rows() (default 5)
+    # - Lossless: high-batch concurrency M >= LOSSLESS_STAGED_NAX_MIN_ROWS (17..64),
+    #   using FP32-accumulated NAX gate+up and down (use_int8_nax=False) only when
+    #   install()/extend() recorded an explicit passing per-width verification verdict.
+    # - M <= 16 Lossless (solo B=1 / B=4 / narrow MTP) stays untouched on the exact
+    #   Class-A fused grouped-verify path; M1-M4 / non-NAX stay on scalar SIMT.
     _snax = _staged_nax()
     _snax_min_rows = _snax.min_rows()
+    _lossless_wide_nax = (
+        rows >= LOSSLESS_STAGED_NAX_MIN_ROWS
+        and _snax.enabled(smode=True)
+    )
     _use_snax = False
     if (
         allow_staged_nax
@@ -8224,7 +8375,11 @@ def forward(
         and (force_staged_nax or _staged_nax_serves_row(block, rows))
         and not has_unfused_shared
     ):
-        if (force_staged_nax and _snax.available() or _snax.enabled()) and _snax.serves(
+        if (
+            (force_staged_nax and _snax.available())
+            or _snax.enabled()
+            or _lossless_wide_nax
+        ) and _snax.serves(
             rows,
             geom.hidden,
             geom.inter,
@@ -8480,6 +8635,11 @@ def forward(
     # - indirect coalesced grouped_routed_glu + grouped_routed_down firing ONLY active experts
     # - exact stride-8 col_reduce_small + inline gated shared_y + HC residual
     if rows > 16:
+        wide_fused_route = (
+            _wide_fused_route_serves_row(block, rows)
+            if allow_wide_fused_route is None
+            else bool(allow_wide_fused_route)
+        )
         if has_shared and sgate_pack is not None and sgu_pack is not None and geom.shared_inter > 0:
             logits, shared_logits, shared_h = route_logits_shared(
                 flat_x,
@@ -8489,10 +8649,16 @@ def forward(
                 silu_tbl,
                 packing=packing,
                 geom=geom,
+                allow_wide_fused=wide_fused_route,
             )
         else:
             logits, shared_logits = route_logits(
-                flat_x, router_pack, sgate_pack, packing=packing, geom=geom
+                flat_x,
+                router_pack,
+                sgate_pack,
+                packing=packing,
+                geom=geom,
+                allow_wide_fused=wide_fused_route,
             )
             shared_h = None
 
@@ -9051,6 +9217,25 @@ def _staged_nax_serves_row(block: Any, rows: int) -> bool:
     return bool(getattr(block, _STAGED_NAX_OK_ATTR, False))
 
 
+def _wide_fused_route_serves_row(block: Any, rows: int) -> bool:
+    """Return True when ``rows > 16`` scalar SIMT fallback may use fused 1-launch ``route_logits_shared``."""
+
+    r = int(rows)
+    if r <= 16:
+        return True
+    approved = getattr(block, _WIDE_FUSED_ROUTE_ROWS_ATTR, None)
+    if approved is not None:
+        return r in approved
+    return True
+
+
+def _existing_wide_fused_route_rows(block: Any) -> frozenset[int]:
+    approved = getattr(block, _WIDE_FUSED_ROUTE_ROWS_ATTR, None)
+    if approved is not None:
+        return frozenset(int(r) for r in approved)
+    return frozenset()
+
+
 def _existing_staged_nax_rows(block: Any, existing_rows: tuple[int, ...]) -> frozenset[int]:
     """Return the set of widths with a passing staged-NAX verdict on ``block``."""
 
@@ -9119,12 +9304,14 @@ def install(
 
         passing_rows: list[int] = []
         staged_nax_rows: set[int] = set()
+        wide_fused_route_rows: set[int] = set()
         snax_failures: dict[int, str] = {}
         packing = None
         geom = None
         dtype = None
         setattr(block, _STAGED_NAX_ROWS_ATTR, frozenset())
         setattr(block, _STAGED_NAX_OK_ATTR, False)
+        setattr(block, _WIDE_FUSED_ROUTE_ROWS_ATTR, frozenset())
 
         if contract_ok_rows:
             packing = packing_of(block)
@@ -9163,6 +9350,7 @@ def install(
                             context=launch_cuts.COMPILED,
                             down_mode=down_mode,
                             allow_staged_nax=False,
+                            allow_wide_fused_route=True,
                         ),
                         x, hyper, inject,
                     )
@@ -9171,21 +9359,51 @@ def install(
                         if tol_err is not None:
                             row_failures[m] = f"lut4_lm mismatch at M={m} ({down_mode}): {tol_err}"
                             continue
-                    elif not launch_cuts.bits_equal(want, got):
-                        diag = ""
-                        if m > 16 and _lut4_outputs_close(want, got, dtype) is None:
-                            try:
-                                want_unsorted = _run_in_context(
-                                    launch_cuts.COMPILED,
-                                    lambda a, b, c: _stock_block_forward_unsorted(block, a, b, c),
-                                    x, hyper, inject,
-                                )
-                                if launch_cuts.bits_equal(want_unsorted, got):
-                                    diag = " (diagnostic: matches unsorted gather_qmm only, not stock)"
-                            except Exception:  # noqa: BLE001
-                                pass
-                        row_failures[m] = f"bit mismatch at M={m} ({down_mode}){diag}"
-                        continue
+                        if m > 16:
+                            wide_fused_route_rows.add(m)
+                    elif launch_cuts.bits_equal(want, got):
+                        if m > 16:
+                            wide_fused_route_rows.add(m)
+                    else:
+                        # At M > 16, stock mx.quantized_matmul may switch router/shared
+                        # to tiled qmm_t (different FP32 K-order from fused qmv_wide).
+                        # Keep the Class-A scalar fallback strictly bit-exact by retrying
+                        # with stock router/shared QMM; M5 NAX (below) still runs fused 1-launch!
+                        passed_fallback = False
+                        if m > 16:
+                            got_fb = _run_in_context(
+                                launch_cuts.COMPILED,
+                                lambda a, b, c: forward(
+                                    block,
+                                    a,
+                                    b,
+                                    c,
+                                    context=launch_cuts.COMPILED,
+                                    down_mode=down_mode,
+                                    allow_staged_nax=False,
+                                    allow_wide_fused_route=False,
+                                ),
+                                x, hyper, inject,
+                            )
+                            if launch_cuts.bits_equal(want, got_fb):
+                                passed_fallback = True
+                            else:
+                                got = got_fb
+                        if not passed_fallback:
+                            diag = ""
+                            if m > 16 and _lut4_outputs_close(want, got, dtype) is None:
+                                try:
+                                    want_unsorted = _run_in_context(
+                                        launch_cuts.COMPILED,
+                                        lambda a, b, c: _stock_block_forward_unsorted(block, a, b, c),
+                                        x, hyper, inject,
+                                    )
+                                    if launch_cuts.bits_equal(want_unsorted, got):
+                                        diag = " (diagnostic: matches unsorted gather_qmm only, not stock)"
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            row_failures[m] = f"bit mismatch at M={m} ({down_mode}){diag}"
+                            continue
                 except Exception as exc:  # noqa: BLE001
                     row_failures[m] = f"{type(exc).__name__}: {exc}"
                     continue
@@ -9235,10 +9453,12 @@ def install(
         if passing_rows:
             bound_rows = tuple(passing_rows)
             bound_snax_rows = frozenset(staged_nax_rows)
+            bound_wfr_rows = frozenset(wide_fused_route_rows)
             setattr(block, _ATTR, bound_rows)
             setattr(block, _STAGED_NAX_ROWS_ATTR, bound_snax_rows)
             setattr(block, _STAGED_NAX_OK_ATTR, bool(bound_snax_rows))
             setattr(block, _STAGED_NAX_DECLINED_ATTR, dict(snax_failures))
+            setattr(block, _WIDE_FUSED_ROUTE_ROWS_ATTR, bound_wfr_rows)
             if snax_failures:
                 sdecl = report.setdefault("staged_nax_declined", {})
                 for fail_why in snax_failures.values():
@@ -9274,6 +9494,7 @@ def install(
             setattr(block, _STAGED_NAX_ROWS_ATTR, frozenset())
             setattr(block, _STAGED_NAX_OK_ATTR, False)
             setattr(block, _STAGED_NAX_DECLINED_ATTR, {})
+            setattr(block, _WIDE_FUSED_ROUTE_ROWS_ATTR, frozenset())
             why = next(iter(row_failures.values()), "no supported rows")
             report["declined"][why] = report["declined"].get(why, 0) + 1
             launch_cuts.declined(CUT, why, at_install=True)
@@ -9319,6 +9540,7 @@ def extend(
             continue
         prev_snax_rows = _existing_staged_nax_rows(block, existing)
         prev_snax_decl = dict(getattr(block, _STAGED_NAX_DECLINED_ATTR, None) or {})
+        prev_wfr_rows = _existing_wide_fused_route_rows(block)
         missing = tuple(r for r in asked if r not in existing)
         if not missing:
             common_bound_rows = (
@@ -9337,8 +9559,10 @@ def extend(
         added = tuple(getattr(block, _ATTR, None) or ())
         added_snax_rows = _existing_staged_nax_rows(block, added)
         added_snax_decl = dict(getattr(block, _STAGED_NAX_DECLINED_ATTR, None) or {})
+        added_wfr_rows = _existing_wide_fused_route_rows(block)
         merged = tuple(sorted(set(existing) | set(added)))
         merged_snax_rows = prev_snax_rows | added_snax_rows
+        merged_wfr_rows = prev_wfr_rows | added_wfr_rows
         merged_snax_decl = {
             m: why for m, why in prev_snax_decl.items() if m not in added_snax_rows
         }
@@ -9347,6 +9571,7 @@ def extend(
         setattr(block, _STAGED_NAX_ROWS_ATTR, merged_snax_rows)
         setattr(block, _STAGED_NAX_OK_ATTR, bool(merged_snax_rows))
         setattr(block, _STAGED_NAX_DECLINED_ATTR, merged_snax_decl)
+        setattr(block, _WIDE_FUSED_ROUTE_ROWS_ATTR, merged_wfr_rows)
         common_bound_rows = (
             set(merged) if common_bound_rows is None else (common_bound_rows & set(merged))
         )
@@ -9479,6 +9704,7 @@ __all__ = [
     "FOLD_ROUTE_MAX_ROWS",
     "GroupedMoeGeometry",
     "GroupedMoePacking",
+    "LOSSLESS_STAGED_NAX_MIN_ROWS",
     "MAX_PAIRS",
     "MAX_ROWS",
     "MAX_TOP_K",
@@ -9514,6 +9740,7 @@ __all__ = [
     "reset_state",
     "route_logits",
     "route_logits_shared",
+    "route_logits_shared_standalone_metal",
     "route_tail_grouped",
     "route_tail_grouped_standalone_metal",
     "routed_uses_fast",

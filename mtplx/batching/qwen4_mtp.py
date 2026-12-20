@@ -370,9 +370,27 @@ def _sidecar(lm):
     return i, table, native, (*params, int(embed.eos_id))
 
 
+def _normalize_target_contiguous(layers, target, *, is_paged: bool) -> None:
+    """Normalize target cache leaves in an isolated frame so no leaf refs linger in run()."""
+    for layer, entry in zip(layers, target):
+        if entry is None:
+            continue
+        if layer.is_linear:
+            leaves = entry.cache
+            for idx, leaf in enumerate(leaves):
+                if leaf is not None:
+                    leaves[idx] = mx.contiguous(leaf)
+        elif not is_paged:
+            for attr in ("keys", "values", "raw_keys", "pooled"):
+                arr = getattr(entry, attr, None)
+                if arr is not None:
+                    setattr(entry, attr, mx.contiguous(arr))
+
+
 def _weights(lm):
     """The single-row verifier also reads the installed recurrent lookup tables."""
     from ..kernels import gdn_rows_fused as rows
+    from ..kernels import hc_verify_read as hc_read
 
     arrays = sites.module_weights(lm)
     dtypes = {
@@ -381,6 +399,7 @@ def _weights(lm):
     }
     for dtype in dtypes:
         arrays.extend((rows.beta_table(dtype), rows.gate_table(dtype, rows.COMPILED)))
+    arrays.extend(hc_read.cached_down_inject_arrays())
     return arrays
 
 
@@ -448,9 +467,13 @@ class _Runner:
             # A one-row survivor lazily builds the draft head's hyper-connection
             # packs after the multi-row site's initial pin. Both tapes must see
             # those weights as pinned from their first one-row recording.
-            if fresh and self.has_mtp_head and stage not in ("ar", "ar_ssd"):
-                head = weakref.ref(self.lm.mtp)
-                site.pin_before_each_recording(lambda: sites.module_weights(head()))
+            if fresh:
+                from ..kernels import hc_verify_read as hc_read
+
+                site.pin_before_each_recording(hc_read.cached_down_inject_arrays)
+                if self.has_mtp_head and stage not in ("ar", "ar_ssd"):
+                    head = weakref.ref(self.lm.mtp)
+                    site.pin_before_each_recording(lambda: sites.module_weights(head()))
             sites_qwen4.ensure_spin_lead()
         return self.sites[stage]
 
@@ -589,21 +612,9 @@ class _Runner:
         if carried is None:
             # Prefill/eager-AR handoffs may carry strided views on linear-state
             # leaves (GDN conv/ssm or PLE conv/ngram) or rectangular QSA banks.
-            # Normalize once at cohort boundary (zero-copy when already
-            # contiguous), keeping the replay strided-input safety fence on.
-            for layer, entry in zip(self.lm.model.layers, target):
-                if entry is None:
-                    continue
-                if layer.is_linear:
-                    leaves = entry.cache
-                    for idx, leaf in enumerate(leaves):
-                        if leaf is not None:
-                            leaves[idx] = mx.contiguous(leaf)
-                elif not is_paged:
-                    for attr in ("keys", "values", "raw_keys", "pooled"):
-                        arr = getattr(entry, attr, None)
-                        if arr is not None:
-                            setattr(entry, attr, mx.contiguous(arr))
+            # Normalize in a helper frame so no loop-variable leaf ref survives
+            # into _ssd_step() and bumps Py_REFCNT > 2 in batch_mtp_step.
+            _normalize_target_contiguous(self.lm.model.layers, target, is_paged=is_paged)
 
         paged_extra: tuple = ()
         paged_spec = None
@@ -728,7 +739,11 @@ class _Runner:
         if self.aux:
             stages["ssd_gathers"] = 1
             if runtime.fast_step_enabled():
-                ar_ids = mx.contiguous(cursor[:, :1]) if is_ar else None
+                if is_ar:
+                    with mx.stream(mx.cpu):
+                        ar_ids = mx.contiguous(cursor[:, :1])
+                else:
+                    ar_ids = None
                 completed, resume = self._ssd_step(
                     geometry,
                     context,
@@ -973,7 +988,9 @@ class _Runner:
                     inputs.append(resume.pop())
                 else:
                     t_bridge = time.perf_counter_ns()
-                    inputs.append(self._gather(mx.contiguous(cursor[:, :1]), target))
+                    with mx.stream(mx.cpu):
+                        ar_ids_sep = mx.contiguous(cursor[:, :1])
+                    inputs.append(self._gather(ar_ids_sep, target))
                     bridge_ns = time.perf_counter_ns() - t_bridge
                     stages["sep_bridge_ns"] = stages.get("sep_bridge_ns", 0) + bridge_ns
                     stages["bridge_share_ns"] = stages.get("bridge_share_ns", 0) + _share(bridge_ns)

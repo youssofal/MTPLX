@@ -1137,13 +1137,16 @@ nb::object batch_mtp_step(
   // when the verifier recycles it. The private leaves list already roots it.
   auto ple = nb::cast<nb::list>(target_cache[ple_layer].attr("cache"));
   if (ple.size() != 4) throw nb::value_error("Invalid MTP history layout");
-  const auto* prev = as_array(ple[3]);
+  const auto* prev = as_array(nb::handle(PyList_GET_ITEM(ple.ptr(), 3)));
   auto shared = [&](size_t j) {
     return j >= leaves.size() || Py_REFCNT(PyList_GET_ITEM(leaves.ptr(), j)) > 2;
   };
-  // Only cache leaves can be donated from Python. The copy verifier gets
-  // five borrowed arguments, then its fresh SSD panel and all cache leaves.
-  // Non-donated paged metadata trails target leaves and must never be clobbered.
+  // Only cache leaves can be donated from Python. The AR SSD verifier gets
+  // three borrowed arguments (cursor, meta, draws), then its fresh SSD panel
+  // (index 3) and target cache leaves (from index 4). The copy verifier gets
+  // five borrowed arguments, then its fresh SSD panel (index 5) and all cache
+  // leaves. Non-donated paged metadata trails target leaves and must never be
+  // clobbered.
   if (draft) {
     for (int i : draft->clobbered_inputs) if (i < 3) return nb::none();
   }
@@ -1151,7 +1154,7 @@ nb::object batch_mtp_step(
   const size_t target_count = leaves.size() - draft_leaves;
   const size_t target_start = ar_mode ? 4 : (copying ? 10 : 4 + draft->outputs.size());
   const size_t target_end = target_start + target_count;
-  const int min_clobber = ar_mode ? 4 : (copying ? 5 : 3);
+  const int min_clobber = ar_mode ? 3 : (copying ? 5 : 3);
   for (int i : verify->clobbered_inputs) {
     if (i < min_clobber) return nb::none();
     if (size_t(i) >= target_end) return nb::none();
@@ -1187,7 +1190,10 @@ nb::object batch_mtp_step(
   {
     nb::gil_scoped_release release;
     std::vector<mx::array> pending;
-    for (auto* a : inputs) if (!a->is_available()) pending.push_back(*a);
+    for (size_t k = 0; k < inputs.size(); ++k) {
+      if (ar_mode && k == 1) continue;
+      if (!inputs[k]->is_available()) pending.push_back(*inputs[k]);
+    }
     for (auto* a : target) if (!a->is_available()) pending.push_back(*a);
     for (auto* a : extra) if (!a->is_available()) pending.push_back(*a);
     if (!meta->is_available()) pending.push_back(*meta);
