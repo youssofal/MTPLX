@@ -1459,27 +1459,32 @@ def test_p0_1_fixed_m4_real_runtime_family_resolution_and_7_leaf_verification(
         dense_verify_default = False
         model = SimpleNamespace(model=SimpleNamespace(layers=[]))
 
-    dense_qsa = _make_qsa_dense_cache(32, capacity=256)
-    gdn = ArraysCache(size=2)
-    gdn[0] = mx.zeros((1, 4, 8), dtype=mx.float32)
-    gdn[1] = mx.zeros((1, 4, 8), dtype=mx.float32)
-    mx.eval(gdn[0], gdn[1])
-    bank = CompiledVerifyBank(_DenseStubRuntime(), max_verify_len=4, capture_backend="stock", qsa_kv_int8=True)
-    bank.permanent_eager = False
-    bank.permanent_eager_reason = None
-    before_declined = int(
-        (launch_cuts._DECLINED.get("qsa_kv_int8_verify") or {}).get(
-            "qsa_kv_int8_promotion_mismatch", 0
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        dense_qsa = _make_qsa_dense_cache(32, capacity=256)
+        gdn = ArraysCache(size=2)
+        gdn[0] = mx.zeros((1, 4, 8), dtype=mx.float32)
+        gdn[1] = mx.zeros((1, 4, 8), dtype=mx.float32)
+        mx.eval(gdn[0], gdn[1])
+        bank = CompiledVerifyBank(_DenseStubRuntime(), max_verify_len=4, capture_backend="stock", qsa_kv_int8=True)
+        bank.permanent_eager = False
+        bank.permanent_eager_reason = None
+        before_declined = int(
+            (launch_cuts._DECLINED.get("qsa_kv_int8_verify") or {}).get(
+                "qsa_kv_int8_promotion_mismatch", 0
+            )
         )
-    )
-    reason = bank._fallback_reason(mx.array([[1, 2, 3, 4]], dtype=mx.int32), [dense_qsa, gdn], True)
-    assert reason == "qsa_kv_int8_promotion_mismatch"
-    after_declined = int(
-        (launch_cuts._DECLINED.get("qsa_kv_int8_verify") or {}).get(
-            "qsa_kv_int8_promotion_mismatch", 0
+        reason = bank._fallback_reason(mx.array([[1, 2, 3, 4]], dtype=mx.int32), [dense_qsa, gdn], True)
+        assert reason == "qsa_kv_int8_promotion_mismatch"
+        after_declined = int(
+            (launch_cuts._DECLINED.get("qsa_kv_int8_verify") or {}).get(
+                "qsa_kv_int8_promotion_mismatch", 0
+            )
         )
-    )
-    assert after_declined == before_declined + 1
+        assert after_declined == before_declined + 1
+    finally:
+        mx.set_default_device(prev_dev)
 
 
 def test_p0_2_honest_payload_layout_stamp_and_zero_silent_zerofill_in_dense_batch(
@@ -2544,3 +2549,377 @@ def test_p1_r2_partial_mixed_qsa_conversion_skips_homogeneous_bank_publication(
             assert qsa_layers[2].kv_i8 is None and qsa_layers[2].kv.keys is not None and qsa_layers[2].offset == 64
     finally:
         mx.set_default_device(prev_dev)
+
+
+# ---------------------------------------------------------------------------
+# 7. Real-GPU causal-mask, multi-step S=4 parity & smode_runtime observability
+# ---------------------------------------------------------------------------
+
+
+def _make_flashnext_attention_args(hidden_size: int = 256) -> qwen4_exp.TextArgs:
+    return qwen4_exp.TextArgs(
+        model_type="qwen4_exp",
+        hidden_size=hidden_size,
+        num_hidden_layers=4,
+        intermediate_size=hidden_size * 2,
+        num_experts=0,
+        num_attention_heads=24,
+        num_key_value_heads=2,
+        head_dim=256,
+        vocab_size=2048,
+        rms_norm_eps=1e-6,
+        rope_theta=10_000_000.0,
+        partial_rotary_factor=0.25,
+        layer_types=[
+            "linear_attention",
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+        ],
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=64,
+        linear_value_head_dim=64,
+        linear_num_key_heads=4,
+        linear_num_value_heads=4,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_compress_ratio=4,
+        indexer_budget=2048,
+        ple_layer_ids=[2],
+        ple_embed_dim=64,
+    )
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+def test_v321_flashnext_int8_kv_zero_future_token_leakage_s4(dtype: mx.Dtype) -> None:
+    """Mutating future tokens t+1..t+3 in a T_q=4 chunk produces exact 0.0 change at token t."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from mtplx.kernels import launch_cuts, qsa_kv_int8_cache as ik
+    from mtplx.kernels.v3_qsa_index import qsa_index_select
+
+    prev_dev = mx.default_device()
+    use_gpu = bool(prev_dev == mx.gpu and mx.metal.is_available())
+    mx.set_default_device(mx.gpu if use_gpu else mx.cpu)
+    try:
+        with ExitStack() as stack:
+            if not use_gpu:
+                stack.enter_context(patch.object(ik, "quantize_kv_sym_int8", new=_quant_kv_sym_int8_cpu))
+                stack.enter_context(patch.object(kva, "quantize_kv_sym_int8", new=_quant_kv_sym_int8_cpu))
+            mx.random.seed(20261220)
+            args = _make_flashnext_attention_args(hidden_size=256)
+            attn = qwen4_exp.Attention(args)
+            attn.set_dtype(dtype)
+            attn.eval()
+            mx.eval(attn.parameters())
+
+            # Verify both dense (prefix=512 <= budget=2048) and sparse (prefix=4096 > budget=2048).
+            for prefix_len in (512, 4096):
+                x_pref = (mx.random.normal((1, prefix_len, 256)) * 0.25).astype(dtype)
+                x_s4 = (mx.random.normal((1, 4, 256)) * 0.25).astype(dtype)
+                mx.eval(x_pref, x_s4)
+
+                def _build_int8_stock_cache() -> QSACache:
+                    c = QSACache(compress_ratio=4)
+                    for s0 in range(0, prefix_len, 512):
+                        _ = attn(x_pref[:, s0 : s0 + 512, :], cache=c)
+                        mx.eval(c.state)
+                    rem = one_copy.convert_qsa_buffers_to_int8([c], prefix_len + 256)
+                    assert rem == 0
+                    assert c.kv_i8 is not None and c.kv.keys is None and c.kv.values is None
+                    return c
+
+                c_base = _build_int8_stock_cache()
+                eng_before = int(launch_cuts.engagement_count("kv_int8_nax_attend"))
+                out_base = attn(x_s4, cache=c_base)
+                mx.eval(out_base)
+                if use_gpu:
+                    assert int(launch_cuts.engagement_count("kv_int8_nax_attend")) == eng_before + 1
+
+                # Mutating suffix tokens [cut:] must leave outputs [:cut] bit-exact (0.0 diff).
+                for cut in (1, 2, 3):
+                    c_mut = _build_int8_stock_cache()
+                    noise = (mx.random.normal((1, 4 - cut, 256)) * 25.0).astype(dtype)
+                    x_mut = mx.concatenate([x_s4[:, :cut, :], x_s4[:, cut:, :] + noise], axis=1)
+                    mx.eval(x_mut)
+                    out_mut = attn(x_mut, cache=c_mut)
+                    mx.eval(out_mut)
+                    prefix_diff = float(
+                        mx.max(mx.abs(out_base[:, :cut, :].astype(mx.float32) - out_mut[:, :cut, :].astype(mx.float32)))
+                    )
+                    suffix_diff = float(
+                        mx.max(mx.abs(out_base[:, cut:, :].astype(mx.float32) - out_mut[:, cut:, :].astype(mx.float32)))
+                    )
+                    assert prefix_diff == 0.0, f"Future token leaked across S=4 chunk (prefix={prefix_len}, cut={cut}): {prefix_diff}"
+                    assert suffix_diff > 0.01, "Adversarial mutation unexpectedly had no effect on mutated positions"
+
+                # Also verify fixed-capacity TensorOffsetQSACache (exact MTP compiled-verify contract).
+                c_stock_a = _build_int8_stock_cache()
+                c_stock_b = _build_int8_stock_cache()
+                plan = FixedM4CapacityPlan(
+                    reserve_tokens=256,
+                    bucket=prefix_len + 256,
+                    indexer_budget=2048,
+                    resize_rows=prefix_len + 256,
+                )
+                c_fix_a = TensorOffsetQSACache.from_qsa_cache(c_stock_a, reserve_tokens=256, capacity_plan=plan, kv_int8=True)
+                c_fix_b = TensorOffsetQSACache.from_qsa_cache(c_stock_b, reserve_tokens=256, capacity_plan=plan, kv_int8=True)
+                x_mut_fix = mx.concatenate([x_s4[:, :1, :], x_s4[:, 1:, :] + mx.array(25.0, dtype=dtype)], axis=1)
+                mx.eval(x_mut_fix)
+                eng_fix0 = int(launch_cuts.engagement_count("kv_int8_nax_attend"))
+                out_fix_a = attn(x_s4, cache=c_fix_a)
+                out_fix_b = attn(x_mut_fix, cache=c_fix_b)
+                mx.eval(out_fix_a, out_fix_b)
+                if use_gpu:
+                    assert int(launch_cuts.engagement_count("kv_int8_nax_attend")) >= eng_fix0 + 2
+                fix_diff = float(
+                    mx.max(mx.abs(out_fix_a[:, :1, :].astype(mx.float32) - out_fix_b[:, :1, :].astype(mx.float32)))
+                )
+                assert fix_diff == 0.0, f"TensorOffsetQSACache future leak (prefix={prefix_len}): {fix_diff}"
+
+            # Verify dense_mask vs _qsa_blocks_to_token_lists exact set equality & 0 duplicates
+            # across all pos_start % 4 phases, including 100% tied pooled blocks.
+            if use_gpu:
+                q_idx = mx.random.normal((1, 4, 4, 128)).astype(dtype)
+                p_rand = mx.random.normal((1, 1030, 128)).astype(dtype)
+                p_tied = mx.repeat(p_rand[:, :1, :], 1030, axis=1)
+                mx.eval(q_idx, p_rand, p_tied)
+                for pooled_case in (p_rand, p_tied):
+                    for pos_start in (4096, 4097, 4098, 4099):
+                        t_tot = pos_start + 4
+                        nb = t_tot // 4
+                        dm = qsa_index_select(
+                            q_idx, pooled_case[:, :nb], pos_start=pos_start, total_tokens=t_tot,
+                            block_topk=512, compress_ratio=4, logical_blocks=nb, mode="dense_mask",
+                        )
+                        bids, bval, _ = qsa_index_select(
+                            q_idx, pooled_case[:, :nb], pos_start=pos_start, total_tokens=t_tot,
+                            block_topk=512, compress_ratio=4, logical_blocks=nb, mode="blocks",
+                        )
+                        tok_idx, tok_ok = qwen4_exp._qsa_blocks_to_token_lists(
+                            bids, bval, pos_start=pos_start, total_tokens=t_tot, compress_ratio=4,
+                        )
+                        mx.eval(dm, tok_idx, tok_ok)
+                        dm_np = np.asarray(dm)[0, 0]
+                        idx_np = np.asarray(tok_idx)
+                        ok_np = np.asarray(tok_ok)
+                        for r in range(4):
+                            dm_set = set(np.nonzero(dm_np[r])[0].tolist())
+                            tl = idx_np[r][ok_np[r]].tolist()
+                            assert len(tl) == len(set(tl)), f"Duplicate token in _qsa_blocks_to_token_lists at pos={pos_start}, r={r}"
+                            assert dm_set == set(tl), f"Mask set mismatch at pos={pos_start}, r={r}"
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+def test_v321_flashnext_int8_kv_multistep_s4_over_4096_kl_bound(dtype: mx.Dtype) -> None:
+    """Multi-step S=4 over prefix=4096 + 256 eval tokens matches Lossless well under 0.002 nats."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    import mlx.nn as nn
+    from mtplx.kernels import launch_cuts, qsa_kv_int8_cache as ik
+
+    prev_dev = mx.default_device()
+    use_gpu = bool(prev_dev == mx.gpu and mx.metal.is_available())
+    mx.set_default_device(mx.gpu if use_gpu else mx.cpu)
+    try:
+        with ExitStack() as stack:
+            if not use_gpu:
+                stack.enter_context(patch.object(ik, "quantize_kv_sym_int8", new=_quant_kv_sym_int8_cpu))
+                stack.enter_context(patch.object(kva, "quantize_kv_sym_int8", new=_quant_kv_sym_int8_cpu))
+            mx.random.seed(20261221)
+            args = _make_flashnext_attention_args(hidden_size=256)
+            model = qwen4_exp.TextModel(args)
+            model.set_dtype(dtype)
+            model.eval()
+            mx.eval(model.parameters())
+
+            prefix_len = 4096
+            eval_len = 256
+            step_size = 4
+            ids = mx.random.randint(0, args.vocab_size, (prefix_len + eval_len,), dtype=mx.int32).tolist()
+            ids_pref = ids[:prefix_len]
+            ids_eval = ids[prefix_len:]
+
+            c_ref = model.make_cache()
+            c_cand = model.make_cache()
+            for s0 in range(0, prefix_len, 512):
+                x = mx.array([ids_pref[s0 : s0 + 512]], dtype=mx.int32)
+                _ = model(x, cache=c_ref, emit_logits=False)
+                mx.eval([c.state for c in c_ref if c is not None])
+                _ = model(x, cache=c_cand, emit_logits=False)
+                mx.eval([c.state for c in c_cand if c is not None])
+
+            rem = one_copy.convert_qsa_buffers_to_int8(c_cand, prefix_len + eval_len + 256)
+            assert rem == 0
+            qsa_cand = one_copy.qsa_entries(c_cand)
+            qsa_ref = one_copy.qsa_entries(c_ref)
+            assert len(qsa_cand) == 1 and qsa_cand[0].kv_i8 is not None
+            assert qsa_cand[0].kv.keys is None and qsa_cand[0].kv.values is None
+
+            eng_before = int(launch_cuts.engagement_count("kv_int8_nax_attend"))
+            kls: list[np.ndarray] = []
+            top1_matches = 0
+            total_toks = 0
+            for s0 in range(0, eval_len, step_size):
+                x = mx.array([ids_eval[s0 : s0 + step_size]], dtype=mx.int32)
+                lr = model(x, cache=c_ref, emit_logits=True)
+                lc = model(x, cache=c_cand, emit_logits=True)
+                lpr = nn.log_softmax(lr[0].astype(mx.float32), axis=-1)
+                lpc = nn.log_softmax(lc[0].astype(mx.float32), axis=-1)
+                mx.eval(lpr, lpc)
+                lpr_np = np.asarray(lpr, dtype=np.float32)
+                lpc_np = np.asarray(lpc, dtype=np.float32)
+                kl = np.maximum(np.sum(np.exp(lpr_np) * (lpr_np - lpc_np), axis=-1), 0.0)
+                kls.append(kl)
+                top1_matches += int(np.sum(np.argmax(lpr_np, axis=-1) == np.argmax(lpc_np, axis=-1)))
+                total_toks += step_size
+            eng_after = int(launch_cuts.engagement_count("kv_int8_nax_attend"))
+
+            expected_steps = eval_len // step_size
+            if use_gpu:
+                assert eng_after - eng_before == expected_steps
+            kl_all = np.concatenate(kls, axis=0)
+            mean_kl = float(np.mean(kl_all))
+            max_kl = float(np.max(kl_all))
+            top1_pct = 100.0 * top1_matches / max(1, total_toks)
+            assert mean_kl < 5e-4, f"Expected mean KL << 0.002 nats ({dtype}), got {mean_kl:.6f}"
+            assert max_kl < 1e-3, f"Expected max KL << 0.002 nats ({dtype}), got {max_kl:.6f}"
+            assert top1_pct >= 97.5, f"Expected top-1 agreement >= 97.5% ({dtype}), got {top1_pct:.2f}%"
+            assert int(qsa_cand[0].offset) == prefix_len + eval_len
+            assert int(qsa_cand[0].pooled_len) == int(qsa_ref[0].pooled_len)
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_v321_smode_runtime_kv_quant_active_qsa_int8_honest_reporting(
+    tmp_path: Path,
+) -> None:
+    """smode_runtime['kv_quant_active'] reports 'qsa-int8' iff Flash-Next INT8 QSA KV engaged."""
+    from mtplx import generation as gen
+    from mtplx.runtime import MTPContract, MTPLXRuntime
+
+    ta_fn = qwen4_exp.TextArgs.from_dict({**FLASH_NEXT_CONFIG, "model_type": "qwen4_exp_text"})
+    rt_fn = MTPLXRuntime(
+        SimpleNamespace(language_model=SimpleNamespace(args=ta_fn)),
+        None,
+        tmp_path / "Qwen3.8-Flash-Next-MTPLX-Bare-Speed",
+        True,
+        MTPContract(),
+    )
+    rt_fn.compute_mode = ComputeMode.SMODE_STANDARD
+    rt_fn.qwen4_fixed_m4_compiled_verify = True
+
+    sess = gen._SModeRequestSession(rt_fn, ComputeMode.SMODE_STANDARD, prompt_len=4096, max_tokens=256)
+    assert sess.qsa_kv_int8_active is False
+    assert sess.receipt()["qsa_kv_int8_active"] is False
+
+    sess.qsa_kv_int8_active = True
+    rec = sess.receipt()
+    assert rec["qsa_kv_int8_active"] is True
+
+    args_smode = SimpleNamespace(paged_kv_quantization="off")
+
+    # 1. Active via v3_smode receipt (settled Flash-Next S-Mode INT8 KV).
+    assert (
+        srv._resolve_smode_kv_quant_active(
+            None, args=args_smode, runtime=None, mode_wire="smode_std", stats={"v3_smode": rec}
+        )
+        == "qsa-int8"
+    )
+
+    # 2. Active via exact Cell 3 Phase 1 fixed_m4_admission convert_int8 / adopted / compiled_verify shape.
+    stats_convert = {
+        "fixed_m4_admission": {
+            "engaged": True,
+            "promotion": "convert_int8",
+            "reason": "admitted",
+        }
+    }
+    assert (
+        srv._resolve_smode_kv_quant_active(
+            None, args=args_smode, runtime=None, mode_wire="smode_std", stats=stats_convert
+        )
+        == "qsa-int8"
+    )
+
+    stats_adopted_int8 = {
+        "fixed_m4_admission": {
+            "engaged": True,
+            "promotion": "adopted",
+            "qsa_kv_int8_active": True,
+            "reason": "admitted",
+        }
+    }
+    assert (
+        srv._resolve_smode_kv_quant_active(
+            None, args=args_smode, runtime=None, mode_wire="smode_std", stats=stats_adopted_int8
+        )
+        == "qsa-int8"
+    )
+
+    stats_cv_sym_int8 = {
+        "graphbank": {
+            "compiled_verify": {
+                "fixed_m4": {"kv_layout": {"mode": "sym_int8", "kv_layout": "qsa_sym_int8"}},
+                "native_engine": {"cut_dispatches": {"kv_int8_nax_attend": 4692}},
+            }
+        }
+    }
+    assert (
+        srv._resolve_smode_kv_quant_active(
+            None, args=args_smode, runtime=None, mode_wire="smode_std", stats=stats_cv_sym_int8
+        )
+        == "qsa-int8"
+    )
+
+    # 3. Lossless NEVER reports 'qsa-int8' even if stale stats are passed.
+    assert (
+        srv._resolve_smode_kv_quant_active(
+            None, args=args_smode, runtime=None, mode_wire="lossless", stats={"v3_smode": rec, **stats_convert}
+        )
+        == "off"
+    )
+
+    # 4. S-Mode with --kv-quant off / dense fixed_m4 / memory_gate refusal reports 'off'.
+    stats_kv_off = {
+        "v3_smode": {**rec, "qsa_kv_int8_active": False, "kv_quant_runtime_enabled": False},
+        "fixed_m4_admission": {
+            "engaged": True,
+            "promotion": "adopted",
+            "qsa_kv_int8_active": False,
+            "reason": "admitted",
+        },
+        "graphbank": {
+            "compiled_verify": {
+                "fixed_m4": {"kv_layout": {"mode": "dense", "kv_layout": "token_major"}},
+                "native_engine": {"cut_dispatches": {}},
+            }
+        },
+    }
+    assert (
+        srv._resolve_smode_kv_quant_active(
+            None, args=args_smode, runtime=None, mode_wire="smode_std", stats=stats_kv_off
+        )
+        == "off"
+    )
+
+    stats_mem_refused = {
+        "v3_smode": {**rec, "qsa_kv_int8_active": False, "kv_quant_runtime_enabled": False},
+        "fixed_m4_admission": {
+            "engaged": False,
+            "promotion": "convert_int8",
+            "qsa_kv_int8_active": False,
+            "reason": "memory_gate",
+        },
+    }
+    assert (
+        srv._resolve_smode_kv_quant_active(
+            None, args=args_smode, runtime=None, mode_wire="smode_std", stats=stats_mem_refused
+        )
+        == "off"
+    )

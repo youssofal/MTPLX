@@ -34131,10 +34131,41 @@ def _has_live_qsa_kv_int8_cache(
     if isinstance(stats, Mapping):
         if stats.get("qsa_kv_int8_active") is True:
             return True
+        f4 = stats.get("fixed_m4_admission")
+        if isinstance(f4, Mapping):
+            if f4.get("qsa_kv_int8_active") is True:
+                return True
+            if f4.get("engaged") is True and f4.get("promotion") == "convert_int8":
+                return True
         cva = stats.get("compiled_verify_admission")
         bd_meta = cva.get("block_drafter") if isinstance(cva, Mapping) else None
         if isinstance(bd_meta, Mapping) and bd_meta.get("qsa_kv_int8_active") is True:
             return True
+        gb = stats.get("graphbank")
+        for cv in (
+            stats.get("compiled_verify"),
+            gb.get("compiled_verify") if isinstance(gb, Mapping) else None,
+        ):
+            if not isinstance(cv, Mapping):
+                continue
+            cv_f4 = cv.get("fixed_m4")
+            kv_lay = cv_f4.get("kv_layout") if isinstance(cv_f4, Mapping) else None
+            if isinstance(kv_lay, Mapping):
+                if (
+                    str(kv_lay.get("mode") or "").strip().lower() == "sym_int8"
+                    or str(kv_lay.get("kv_layout") or "").strip().lower() == "qsa_sym_int8"
+                ):
+                    return True
+            ne = cv.get("native_engine")
+            cuts = ne.get("cut_dispatches") if isinstance(ne, Mapping) else None
+            if isinstance(cuts, Mapping):
+                dispatches = cuts.get("kv_int8_nax_attend")
+                if (
+                    isinstance(dispatches, (int, float))
+                    and not isinstance(dispatches, bool)
+                    and dispatches > 0
+                ):
+                    return True
         lc = stats.get("launch_cuts")
         if isinstance(lc, Mapping):
             engaged = lc.get("engaged") if isinstance(lc.get("engaged"), Mapping) else lc
