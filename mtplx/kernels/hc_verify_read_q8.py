@@ -81,7 +81,8 @@ def hc_verify_q8_requant_enabled() -> bool:
 
 
 MIN_ROWS = 1
-MAX_ROWS = 16
+_SMALL_MAX_ROWS = 16
+MAX_ROWS = 64
 GROUP_SIZE = 64
 BITS = 8
 SUPPORTED_HC = (2, 4, 8)
@@ -93,7 +94,7 @@ def hc_verify_q8_nr2_max_rows() -> int:
 
     Controlled by ``MTPLX_HC_Q8_NR2_MAX_ROWS`` (default ``8``, keeping
     ``NR=2`` and ``unroll2=1`` active across ``M=1..8``). Clamped to
-    ``[0, MAX_ROWS]``.
+    ``[0, _SMALL_MAX_ROWS]`` (``M > 16`` uses the 5-launch wide QMM path).
     """
     raw = os.environ.get(ENV_NR2_MAX_ROWS, "").strip()
     if not raw:
@@ -102,7 +103,7 @@ def hc_verify_q8_nr2_max_rows() -> int:
         val = int(raw)
     except ValueError:
         return DEFAULT_NR2_MAX_ROWS
-    return max(0, min(val, MAX_ROWS))
+    return max(0, min(val, _SMALL_MAX_ROWS))
 
 _NORM_THREADS = 128  # 4 simdgroups, 8 elements/thread via uint4 (1024 elems/chunk)
 _DOWN_SG_PER_TG = 4  # 128 threads/TG (<= 256 for Apple7/M1-M5 compatibility)
@@ -1197,6 +1198,46 @@ _NAX_UP_SOURCE = r"""
 """
 
 
+# ---------------------------------------------------------------------------
+# Wide (M = 17..64) Elementwise Epilogues paired with mx.quantized_matmul
+# (5 launches total, 1x weight DRAM reads, 0 B TG SRAM, M1-M5 & Metal 2.3+ safe)
+# ---------------------------------------------------------------------------
+_WIDE_DOWN_GATE_SOURCE = r"""
+    const uint idx = thread_position_in_grid.x;
+    const uint total = uint(ROWS) * uint(N_TOTAL);
+    if (idx >= total) return;
+    const float v = float(down_raw[idx]) * INV_HC;
+#if HC_HAS_INJECT
+    const uint m = idx / uint(N_TOTAL);
+    const uint col = idx - m * uint(N_TOTAL);
+    if (col < uint(LOWRANK)) {
+        small_out[(size_t)m * LOWRANK + col] = static_cast<T>(v / (1.0f + metal::exp(-v)));
+    } else {
+        inject_out[(size_t)m * HC + (col - uint(LOWRANK))] = static_cast<T>(2.0f / (1.0f + metal::exp(-v)));
+    }
+#else
+    small_out[idx] = static_cast<T>(v / (1.0f + metal::exp(-v)));
+#endif
+"""
+
+_WIDE_UP_MIX_SOURCE = r"""
+    const uint idx = thread_position_in_grid.x;
+    const uint total = uint(ROWS) * uint(D);
+    if (idx >= total) return;
+    const uint m = idx / uint(D);
+    const uint col = idx - m * uint(D);
+    const size_t base = (size_t)m * HCD + col;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        const size_t off = base + (size_t)s * D;
+        const float gate = 1.0f / (1.0f + metal::exp(-float(up_raw[off])));
+        sum = fma(gate, float(normed[off]), sum);
+    }
+    mixed[(size_t)m * D + col] = static_cast<T>(sum * INV_HC);
+"""
+
+
 def _eps_literal(eps: float) -> str:
     return format(float(np.float32(eps)), ".9e") + "f"
 
@@ -1252,7 +1293,7 @@ def hc_verify_q8_nax_min_rows() -> int:
     Controlled by ``MTPLX_HC_Q8_NAX_MIN_ROWS`` (default ``9``, keeping 2-launch
     at ``M=1..2``, portable 3-launch at ``M=3..6``, 3-launch hybrid NAX-up at
     ``M=7..8`` with zero extra launches, and NAX 4-launch at ``M=9..16``).
-    Clamped to ``[MIN_ROWS, MAX_ROWS + 1]``.
+    Clamped to ``[MIN_ROWS, _SMALL_MAX_ROWS + 1]``.
     """
     raw = os.environ.get(ENV_NAX_MIN_ROWS, "").strip()
     if not raw:
@@ -1261,7 +1302,7 @@ def hc_verify_q8_nax_min_rows() -> int:
         val = int(raw)
     except ValueError:
         return DEFAULT_NAX_MIN_ROWS
-    return max(MIN_ROWS, min(val, MAX_ROWS + 1))
+    return max(MIN_ROWS, min(val, _SMALL_MAX_ROWS + 1))
 
 
 def hc_verify_q8_nax_enabled() -> bool:
@@ -1281,6 +1322,8 @@ def _resolve_q8_route(
 ) -> tuple[bool, bool, bool]:
     """Return ``(use_2launch, use_nax_4launch, use_nax_up_3launch)`` for ``rows``."""
     rows_i = int(rows)
+    if rows_i > _SMALL_MAX_ROWS:
+        return (False, False, False)
     if use_2launch is not None:
         return (bool(use_2launch), False, False)
     raw_2l = os.environ.get(ENV_2LAUNCH, "").strip()
@@ -1290,7 +1333,7 @@ def _resolve_q8_route(
         nax_min = hc_verify_q8_nax_min_rows()
         if rows_i >= nax_min:
             return (False, True, False)
-        if nax_min <= MAX_ROWS and rows_i >= DEFAULT_NAX_UP_MIN_ROWS:
+        if nax_min <= _SMALL_MAX_ROWS and rows_i >= DEFAULT_NAX_UP_MIN_ROWS:
             return (False, False, True)
     return (rows_i <= DEFAULT_2LAUNCH_MAX_ROWS, False, False)
 
@@ -1301,6 +1344,8 @@ def hc_verify_q8_dispatch_count(
     use_2launch: Optional[bool] = None,
 ) -> int:
     """Return the exact Metal dispatch count per Q8 verify read for ``rows``."""
+    if int(rows) > _SMALL_MAX_ROWS:
+        return 5
     fused, use_nax, _ = _resolve_q8_route(rows, use_2launch=use_2launch)
     if fused:
         return 2
@@ -1351,7 +1396,7 @@ def hc_verify_q8_supported(
     """Return True when the multi-row 8-bit verify read kernels support this call.
 
     Supports ``hc in (2, 4, 8)``, ``hidden % 64 == 0``, ``lowrank % 64 == 0``,
-    ``1 <= rows <= 16``, and ``dtype in (mx.bfloat16, mx.float16)``, covering
+    ``1 <= rows <= 64``, and ``dtype in (mx.bfloat16, mx.float16)``, covering
     ``Qwen4-35B-A3B`` ``(4, 2048, 256)``, ``Flash-Next`` ``(4, 2560, 320)``,
     and wider dense variants.
     """
@@ -1670,6 +1715,58 @@ def _nax_up_kernel(
         output_names=["mixed"],
         header=header,
         source=_NAX_UP_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _wide_down_gate_kernel(
+    hc: int,
+    lowrank: int,
+    rows: int,
+    has_inject: bool,
+):
+    n_total = lowrank + (hc if has_inject else 0)
+    header = (
+        _HEADER
+        + f"constant constexpr int HC __attribute__((unused)) = {hc};\n"
+        + f"constant constexpr int LOWRANK __attribute__((unused)) = {lowrank};\n"
+        + f"constant constexpr int N_TOTAL = {n_total};\n"
+        + f"constant constexpr int ROWS = {rows};\n"
+        + f"constant constexpr float INV_HC = {1.0 / hc!r}f;\n"
+        + f"#define HC_HAS_INJECT {1 if has_inject else 0}\n"
+    )
+    outputs = ["small_out", "inject_out"] if has_inject else ["small_out"]
+    return mx.fast.metal_kernel(
+        name=f"mtplx_hc_verify_q8_wide_gate_h{hc}_r{lowrank}_m{rows}_i{int(has_inject)}",
+        input_names=["down_raw"],
+        output_names=outputs,
+        header=header,
+        source=_WIDE_DOWN_GATE_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _wide_up_mix_kernel(
+    hc: int,
+    hidden: int,
+    rows: int,
+):
+    header = (
+        _HEADER
+        + f"constant constexpr int HC = {hc};\n"
+        + f"constant constexpr int D = {hidden};\n"
+        + f"constant constexpr int HCD = {hc * hidden};\n"
+        + f"constant constexpr int ROWS = {rows};\n"
+        + f"constant constexpr float INV_HC = {1.0 / hc!r}f;\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_hc_verify_q8_wide_upmix_h{hc}_d{hidden}_m{rows}",
+        input_names=["up_raw", "normed"],
+        output_names=["mixed"],
+        header=header,
+        source=_WIDE_UP_MIX_SOURCE,
         ensure_row_contiguous=True,
     )
 
@@ -2221,6 +2318,126 @@ def _run_verify_q8_nax(
     return mixed_out, stream_out, inject_out
 
 
+def _run_verify_q8_wide(
+    x_2d: mx.array,
+    gamma: mx.array,
+    pack: tuple,
+    *,
+    hyper: mx.array,
+    lead: tuple[int, ...],
+    rows: int,
+    hc: int,
+    hidden: int,
+    lowrank: int,
+    eps_lit: str,
+    dtype: mx.Dtype,
+    pending_block_out: Optional[mx.array],
+    pending_inject: Optional[mx.array],
+    has_inject: bool,
+) -> tuple[mx.array, mx.array, Optional[mx.array]]:
+    """Wide (M = 17..64) 5-launch Q8/g64 path: norm -> QMM(w1) -> gate -> QMM(w2) -> mix."""
+    pending = pending_block_out is not None
+    w1_q, w1_s, w1_b, w2_q, w2_s, w2_b = pack
+    hcd = hc * hidden
+    n_total = lowrank + (hc if has_inject else 0)
+
+    # Launch 1: Grouped RMSNorm (+ optional fused pending residual write)
+    knorm = _norm_kernel(hc, hidden, eps_lit, pending)
+    if pending:
+        assert pending_block_out is not None and pending_inject is not None
+        blk_2d = pending_block_out.reshape((rows, hidden))
+        inj_2d = pending_inject.reshape((rows, hc))
+        written_2d, normed_2d = knorm(
+            inputs=[x_2d, blk_2d, inj_2d, gamma],
+            template=[("T", dtype)],
+            grid=(rows * hc * _NORM_THREADS, 1, 1),
+            threadgroup=(_NORM_THREADS, 1, 1),
+            output_shapes=[(rows, hcd), (rows, hcd)],
+            output_dtypes=[dtype, dtype],
+        )
+        stream_out = written_2d.reshape(hyper.shape)
+    else:
+        (normed_2d,) = knorm(
+            inputs=[x_2d, gamma],
+            template=[("T", dtype)],
+            grid=(rows * hc * _NORM_THREADS, 1, 1),
+            threadgroup=(_NORM_THREADS, 1, 1),
+            output_shapes=[(rows, hcd)],
+            output_dtypes=[dtype],
+        )
+        stream_out = hyper
+
+    # Launch 2: Batched [w_down; w_inject] Q8/g64 quantized matmul (1x weight DRAM read)
+    if int(w1_q.shape[0]) > n_total:
+        w1_q_eff = w1_q[:n_total]
+        w1_s_eff = w1_s[:n_total]
+        w1_b_eff = w1_b[:n_total]
+    else:
+        w1_q_eff, w1_s_eff, w1_b_eff = w1_q, w1_s, w1_b
+    down_raw = mx.quantized_matmul(
+        normed_2d,
+        w1_q_eff,
+        w1_s_eff,
+        w1_b_eff,
+        transpose=True,
+        group_size=GROUP_SIZE,
+        bits=BITS,
+        mode="affine",
+    )
+
+    # Launch 3: Fused elementwise SiLU(down / HC) + optional 2*sigmoid(inject / HC)
+    gate_threads = 128
+    gate_grid = ((rows * n_total + gate_threads - 1) // gate_threads) * gate_threads
+    kgate = _wide_down_gate_kernel(hc, lowrank, rows, has_inject)
+    if has_inject:
+        small_2d, inject_2d = kgate(
+            inputs=[down_raw],
+            template=[("T", dtype)],
+            grid=(gate_grid, 1, 1),
+            threadgroup=(gate_threads, 1, 1),
+            output_shapes=[(rows, lowrank), (rows, hc)],
+            output_dtypes=[dtype, dtype],
+        )
+        inject_out: Optional[mx.array] = inject_2d.reshape((*lead, hc))
+    else:
+        (small_2d,) = kgate(
+            inputs=[down_raw],
+            template=[("T", dtype)],
+            grid=(gate_grid, 1, 1),
+            threadgroup=(gate_threads, 1, 1),
+            output_shapes=[(rows, lowrank)],
+            output_dtypes=[dtype],
+        )
+        inject_out = None
+
+    # Launch 4: Q8/g64 up projection (1x weight DRAM read)
+    up_raw = mx.quantized_matmul(
+        small_2d,
+        w2_q,
+        w2_s,
+        w2_b,
+        transpose=True,
+        group_size=GROUP_SIZE,
+        bits=BITS,
+        mode="affine",
+    )
+
+    # Launch 5: Fused elementwise sigmoid(up_raw) * normed stream mean
+    mix_threads = 256
+    mix_grid = ((rows * hidden + mix_threads - 1) // mix_threads) * mix_threads
+    kmix = _wide_up_mix_kernel(hc, hidden, rows)
+    (mixed_2d,) = kmix(
+        inputs=[up_raw, normed_2d],
+        template=[("T", dtype)],
+        grid=(mix_grid, 1, 1),
+        threadgroup=(mix_threads, 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[dtype],
+    )
+    mixed_out = mixed_2d.reshape((*lead, hidden))
+    return mixed_out, stream_out, inject_out
+
+
 def _run_verify_q8(
     hyper: mx.array,
     norm_w: mx.array,
@@ -2282,6 +2499,24 @@ def _run_verify_q8(
 
     x_2d = hyper.reshape((rows, hcd))
     eps_lit = _eps_literal(eps)
+
+    if rows > _SMALL_MAX_ROWS:
+        return _run_verify_q8_wide(
+            x_2d,
+            gamma,
+            pack,
+            hyper=hyper,
+            lead=lead,
+            rows=rows,
+            hc=hc_i,
+            hidden=hidden_i,
+            lowrank=lowrank_i,
+            eps_lit=eps_lit,
+            dtype=dtype,
+            pending_block_out=pending_block_out,
+            pending_inject=pending_inject,
+            has_inject=has_inject,
+        )
 
     fused, use_nax, use_nax_up = _resolve_q8_route(rows, use_2launch=use_2launch)
     if fused:
