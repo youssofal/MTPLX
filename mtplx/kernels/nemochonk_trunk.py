@@ -1,6 +1,6 @@
 # Copyright 2026 MTPLX Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Three-row affine projections for the Nano attention and feed-forward blocks."""
+"""Three- and four-row affine projections for the Nano attention and feed-forward blocks."""
 
 from functools import cache
 
@@ -10,6 +10,8 @@ from mtplx.attention_context import row_stable_verify_required
 from mtplx.nax_detect import nax_available
 
 
+VERIFY_SHAPES = ((1, 3), (1, 4))
+
 # The 96 dense GDP gates read the original input. Give each one a SIMD group
 # ahead of the quantized work, keeping its three ordered sums of eight dot4s.
 _GATES = r"""
@@ -18,15 +20,15 @@ if (tid < 96 * 32) {
     const uint lane = tid % 32;
     const device vec<T, 4>* inputs = (const device vec<T, 4>*)raw;
     const device vec<T, 4>* matrix = (const device vec<T, 4>*)gate_w;
-    float3 y = 0;
+    vec<float, ROWS> y = 0;
     for (uint base = lane; base < 768; base += 256) {
-        float3 part = 0;
+        vec<float, ROWS> part = 0;
         #pragma unroll
         for (uint j = 0; j < 8; ++j) {
             const uint k = base + 32 * j;
             const float4 w = float4(matrix[768 * channel + k]);
             #pragma unroll
-            for (uint r = 0; r < 3; ++r)
+            for (uint r = 0; r < ROWS; ++r)
                 part[r] += dot(w, float4(inputs[768 * r + k]));
         }
         y += part;
@@ -34,7 +36,7 @@ if (tid < 96 * 32) {
     #pragma unroll
     for (ushort d = 16; d; d >>= 1) y += simd_shuffle_down(y, d);
     if (lane == 0)
-        for (uint r = 0; r < 3; ++r) gates[96 * r + channel] = T(y[r]);
+        for (uint r = 0; r < ROWS; ++r) gates[96 * r + channel] = T(y[r]);
     return;
 }
 tid -= 96 * 32;
@@ -46,7 +48,7 @@ const uint stream = tid & 7;
 const device uint4* codes = (const device uint4*)w;
 const device uint4* activations = (const device uint4*)x;
 constexpr uint blocks = 16 / BITS;  // eight-value blocks per 128-bit load
-float3 y = 0;
+vec<float, ROWS> y = 0;
 #pragma clang loop unroll(disable)
 for (uint g = stream; g < K / 64; g += 8) {
     const uint p = col * (K / 64) + g;
@@ -72,10 +74,10 @@ for (uint g = stream; g < K / 64; g += 8) {
             }
             lo = lo * scale + bias;
             hi = hi * scale + bias;
-            // Each decoded weight feeds all three rows before the next load.
+            // Each decoded weight feeds every row before the next load.
             // Preserve the eight-product FP32 subtotal and its rounding point.
             #pragma unroll
-            for (uint r = 0; r < 3; ++r) {
+            for (uint r = 0; r < ROWS; ++r) {
                 const uint4 v = activations[r * (K / 8) + g * 8 + first + j];
                 const float4 a = float4(as_type<vec<T, 4>>(v.xy));
                 const float4 b = float4(as_type<vec<T, 4>>(v.zw));
@@ -92,17 +94,18 @@ for (uint g = stream; g < K / 64; g += 8) {
 #pragma unroll
 for (ushort d = 4; d; d >>= 1) y += simd_shuffle_down(y, d);
 if (stream == 0)
-    for (uint r = 0; r < 3; ++r) out[N * r + col] = T(y[r]);
+    for (uint r = 0; r < ROWS; ++r) out[N * r + col] = T(y[r]);
 """
 
 
 @cache
-def _kernel(gated):
+def _kernel(rows, gated):
+    body = (_GATES if gated else "") + _AFFINE
     return mx.fast.metal_kernel(
-        name="nc_trunk3_gdp" if gated else "nc_trunk3",
+        name=f"nc_trunk{rows}" + ("_gdp" if gated else ""),
         input_names=["x", "w", "scales", "biases"] + (["raw", "gate_w"] if gated else []),
         output_names=["out", "gates"] if gated else ["out"],
-        source="uint tid = thread_position_in_grid.x;\n" + (_GATES if gated else "") + _AFFINE,
+        source=f"constexpr uint ROWS = {rows};\nuint tid = thread_position_in_grid.x;\n" + body,
     )
 
 
@@ -112,12 +115,13 @@ def _tested_gpu():
 
 
 def supported(x, w, scales, biases, group_size, bits, mode):
-    # This matches the three-row reduction. Greedy verification needs the
+    # Both widths use the same reduction. Greedy verification needs the
     # single-row order enforced by the quantized_matmul hook.
     return (
-        x.shape[:2] == (1, 3) and x.ndim == 3
+        x.shape[:2] in VERIFY_SHAPES and x.ndim == 3
         and not row_stable_verify_required()
         and mode == "affine" and group_size == 64 and bits in (4, 8)
+        and (x.shape[1] == 3 or bits == 4)
         and w.ndim == 2 and w.dtype == mx.uint32
         and (x.shape[-1], w.shape[0]) in (
             (3072, 18432), (3072, 4608), (3072, 4096), (3072, 12288),
@@ -132,12 +136,12 @@ def supported(x, w, scales, biases, group_size, bits, mode):
 
 def project(x, w, scales, biases, bits, *, gates=None):
     """Input is already rotated. Optional gates take (unrotated input, dense weights)."""
-    n = w.shape[0]
+    rows, n = x.shape[1], w.shape[0]
     extra = [] if gates is None else list(gates)
-    return _kernel(gates is not None)(
+    return _kernel(rows, gates is not None)(
         inputs=[x, w, scales, biases, *extra],
         template=[("T", x.dtype), ("K", x.shape[-1]), ("N", n), ("BITS", bits)],
         grid=(8 * n + (3072 if gates is not None else 0), 1, 1), threadgroup=(32, 1, 1),
-        output_shapes=[(1, 3, n)] + ([(1, 3, 96)] if gates is not None else []),
+        output_shapes=[(1, rows, n)] + ([(1, rows, 96)] if gates is not None else []),
         output_dtypes=[x.dtype] * (2 if gates is not None else 1),
     )

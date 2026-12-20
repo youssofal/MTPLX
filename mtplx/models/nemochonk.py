@@ -789,7 +789,7 @@ def _project_rotated(layer: HadamardRotatedQuantizedLinear, x: mx.array) -> mx.a
 
 def _trunk_linear(layer: nn.Module, x: mx.array, *, rotated: bool = False) -> mx.array:
     if (
-        not _NEMOCHONK_REFERENCE_MODE and x.shape[:2] == (1, 3)
+        not _NEMOCHONK_REFERENCE_MODE and x.shape[:2] in nemochonk_trunk.VERIFY_SHAPES
         and type(layer) is HadamardRotatedQuantizedLinear and _signed_h32(layer)
         and nemochonk_trunk.supported(
             x, layer.weight, layer.scales, layer.get("biases"), layer.group_size, layer.bits, layer.mode
@@ -1288,7 +1288,10 @@ def _trunk_packed(
     x: mx.array, spec: tuple[Any, ...], gates: Optional[tuple[Any, ...]] = None,
     *, rotated: Optional[mx.array] = None,
 ) -> tuple[mx.array, Optional[mx.array]]:
-    if not _NEMOCHONK_REFERENCE_MODE and x.shape[:2] == (1, 3) and spec[0] == "h32_qlinear":
+    if (
+        not _NEMOCHONK_REFERENCE_MODE and x.shape[:2] in nemochonk_trunk.VERIFY_SHAPES
+        and spec[0] == "h32_qlinear"
+    ):
         _, w, s, b, signs, gs, bits, mode, block, sign_mode, use_metal = spec
         if (
             use_metal and block == 32 and sign_mode == "sandwich"
