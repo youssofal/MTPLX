@@ -142,8 +142,10 @@ from .graphbank import (
 from .native_mlp import set_native_mlp_context
 from .prefill_rungs import draft_history_scope
 from .one_copy import (
+    convert_qsa_buffers_to_int8,
     hand_back_on_raise,
     held_qsa_rows,
+    int8_conversion_bill,
     layers_to_resize,
     lease_return as one_copy_lease_return,
     note_anchor as one_copy_note_anchor,
@@ -871,6 +873,45 @@ def _qwen4_text_args(rt: Any) -> Any:
     return args
 
 
+def _fixed_m4_runtime_family(rt: Any, smode_session: Any | None = None) -> str | None:
+    """Resolve the concrete Qwen4 family variant for fixed-M4 policy decisions.
+
+    Uses the resolved S-Mode recipe or the runtime's real text ``model_type``
+    (e.g. ``qwen4_exp`` / ``qwen4_exp_text`` for Flash-Next vs ``qwen4_moe`` /
+    ``qwen4_moe_text`` for Qwen4-35B-A3B). Never collapses Qwen4-35B into
+    Flash-Next through the coarse architecture signature.
+    """
+
+    profile_recipe = getattr(
+        getattr(smode_session, "profile", None), "family_recipe_id", None
+    )
+    if (
+        isinstance(profile_recipe, str)
+        and profile_recipe.strip()
+        and profile_recipe.strip().lower() != "generic_dense"
+    ):
+        return profile_recipe.strip().lower()
+    text_args = _qwen4_text_args(rt)
+    text_model_type = getattr(text_args, "model_type", None)
+    if isinstance(text_model_type, str) and text_model_type.strip():
+        return text_model_type.strip().lower()
+    explicit = getattr(rt, "model_family", None) or getattr(
+        getattr(rt, "backend_descriptor", None), "family", None
+    )
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower()
+    cfg = getattr(rt, "config", None)
+    if isinstance(cfg, dict):
+        text_cfg = cfg.get("text_config")
+        if isinstance(text_cfg, dict) and text_cfg.get("model_type"):
+            return str(text_cfg["model_type"]).strip().lower()
+        if cfg.get("model_type"):
+            return str(cfg["model_type"]).strip().lower()
+    if isinstance(profile_recipe, str) and profile_recipe.strip():
+        return profile_recipe.strip().lower()
+    return None
+
+
 def _qwen4_fixed_m4_promotion_bytes_per_token(
     rt: Any,
     *,
@@ -981,8 +1022,22 @@ def _qwen4_fixed_m4_promotion_bill(
             if entry is not None
         )
         if qsa_kv_int8 and not held_is_i8:
-            # Cold dense prefill -> sym-INT8 promotion must quantize into new
-            # INT8 banks while the dense prefill cache is still resident.
+            # Cold dense prefill -> sym-INT8 converts one QSA layer at a time
+            # and immediately releases each dense layer before allocating the
+            # next (~1 packed layer overlap, ~0.254 GiB at 256K), matching
+            # memory_plan.plan_qsa_kv_phase_peaks.
+            target_rows = (
+                _qwen4_fixed_m4_adoption_rows(rt, prompt_tokens, plan, bank_rows, held_rows)
+                if held_rows is not None
+                else None
+            ) or int(bank_rows)
+            args = _qwen4_text_args(rt)
+            ratio = max(1, int(getattr(args, "indexer_compress_ratio", 0) or 4))
+            i8_quantum = math.lcm(ratio, max(1, int(TensorOffsetQSACache.step)))
+            target_rows = ((int(target_rows) + i8_quantum - 1) // i8_quantum) * i8_quantum
+            peak = int8_conversion_bill(held_cache, target_rows)
+            if peak is not None:
+                return "convert_int8", peak, int(target_rows)
             return "copied", int(bank_rows) * per_token, int(bank_rows)
         rows = (
             _qwen4_fixed_m4_adoption_rows(rt, prompt_tokens, plan, bank_rows, held_rows)
@@ -1061,22 +1116,32 @@ def _qwen4_fixed_m4_layer_fits(
 def _qwen4_fixed_m4_resize_held(
     rt: Any, cache: Any, plan: FixedM4CapacityPlan, receipt: dict, *,
     session_bank: Any | None, protect_ids: Sequence[int],
+    qsa_kv_int8: bool = False,
 ) -> bool:
-    """Resize the held QSA buffers the admission priced, or keep the request eager.
+    """Resize (or layer-by-layer INT8-convert) held QSA buffers, or keep eager.
 
     Each layer asks for its own new bytes before any of them is allocated
     (``_qwen4_fixed_m4_layer_fits``), so memory taken since the admission
-    stops the resize between layers, and an allocation the memory refuses
-    stops it too. A stopped resize leaves every layer whole, at its old rows
-    or the bank's: the request verifies eagerly, as a refused one always
-    has, and the next request resizes the rest.
+    stops the resize/conversion between layers, and an allocation the memory
+    refuses stops it too. A stopped resize leaves every layer whole, at its
+    old rows or the bank's: the request verifies eagerly, as a refused one
+    always has, and the next request resizes the rest.
     """
 
     restore_failure = _take_restore_resize_failure(cache)
     rows = int(plan.resize_rows or 0)
     if rows <= 0:
         return True
-    if restore_failure is not None and layers_to_resize(cache, rows):
+    convert_i8 = bool(
+        qsa_kv_int8
+        and mx.metal.is_available()
+        and mx.default_device() == mx.gpu
+        and any(
+            getattr(entry, "kv_i8", None) is None
+            for entry in qsa_entries(cache)
+        )
+    )
+    if not convert_i8 and restore_failure is not None and layers_to_resize(cache, rows):
         # The restore's own resize met an allocation the memory refused, this
         # request (``_resize_restored_qsa_buffers``): the turn verifies
         # eagerly, as a failed resize here always has, and the next request
@@ -1093,12 +1158,13 @@ def _qwen4_fixed_m4_resize_held(
         return False
     failure = None
     try:
-        left = resize_qsa_buffers(
-            cache,
-            rows,
-            admit=lambda need: _qwen4_fixed_m4_layer_fits(
-                rt, need, session_bank=session_bank, protect_ids=protect_ids,
-            ),
+        admit_fn = lambda need: _qwen4_fixed_m4_layer_fits(
+            rt, need, session_bank=session_bank, protect_ids=protect_ids,
+        )
+        left = (
+            convert_qsa_buffers_to_int8(cache, rows, admit=admit_fn)
+            if convert_i8
+            else resize_qsa_buffers(cache, rows, admit=admit_fn)
         )
     except Exception as exc:
         # The memory refusing a layer's new buffers while they are written
@@ -1115,7 +1181,15 @@ def _qwen4_fixed_m4_resize_held(
         # back to the system.
         mx.synchronize()
         _mlx_release_allocator_cache()
-        left = layers_to_resize(cache, rows)
+        left = (
+            sum(
+                1
+                for entry in qsa_entries(cache)
+                if getattr(entry, "kv_i8", None) is None
+            )
+            if convert_i8
+            else layers_to_resize(cache, rows)
+        )
         receipt.update(
             engaged=False, reason="memory_gate", resize_layers_left=int(left),
             resize_error=failure,
@@ -1638,7 +1712,9 @@ def _qwen4_fixed_m4_lane_fits(
         return True
     if held_cache is not None:
         # Read by the request (_qwen4_fixed_m4_resize_held) once admitted.
-        plan.resize_rows = resize_rows if promotion == "resized" else 0
+        plan.resize_rows = (
+            resize_rows if promotion in ("resized", "convert_int8") else 0
+        )
     if receipt is not None:
         receipt.update(
             live_bytes_before=live,
@@ -21587,23 +21663,13 @@ def generate_mtpk(
     # is ever sliced by a tensor offset (_qwen4_vision_compiled_verify_admission
     # names the shapes and settings that stay eager).
     _qsa_kv_int8_active = False
+    _rt_fam = None
     if _smode_session is not None and bool(getattr(rt, "qwen4_fixed_m4_compiled_verify", False)):
         from . import nax_detect
         from .backends.family_settings import TENSOR_UNIT_GPU, smode_qsa_kv_int8_enabled
 
         _caps = (TENSOR_UNIT_GPU,) if nax_detect.nax_available() else ()
-        _rt_fam = getattr(rt, "model_family", None) or getattr(
-            getattr(rt, "backend_descriptor", None), "family", None
-        )
-        if not _rt_fam:
-            _cfg = getattr(rt, "config", None)
-            if isinstance(_cfg, dict):
-                try:
-                    from .backends import signature as _sig
-
-                    _rt_fam = _sig.family(_cfg) or _cfg.get("model_type")
-                except Exception:
-                    _rt_fam = _cfg.get("model_type")
+        _rt_fam = _fixed_m4_runtime_family(rt, _smode_session)
         _qsa_kv_int8_active = bool(
             smode_qsa_kv_int8_enabled(
                 _rt_fam,
@@ -21612,6 +21678,10 @@ def generate_mtpk(
                 route="fixed_m4_solo",
             )
         )
+        try:
+            setattr(_smode_session, "qsa_kv_int8_active", _qsa_kv_int8_active)
+        except Exception:
+            pass
     fixed_m4_admission: dict[str, object] = {}
     qwen4_fixed_m4_compiled_verify, fixed_m4_rope_delta = _qwen4_fixed_m4_admission(
         rt,
@@ -21634,11 +21704,13 @@ def generate_mtpk(
             fixed_m4_capacity_plan.admit_growth = lambda need: _qwen4_fixed_m4_layer_fits(
                 rt, need, session_bank=session_bank, protect_ids=bank_commit_ids,
             )
-            # Buffers the prefill left at other rows than the bank's become
-            # the bank's own, one layer at a time, before it adopts them.
+            # Buffers the prefill left at other rows (or dense K/V waiting for
+            # S-Mode INT8 conversion) become the bank's own, one layer at a
+            # time, before it adopts them.
             qwen4_fixed_m4_compiled_verify = _qwen4_fixed_m4_resize_held(
                 rt, cache, fixed_m4_capacity_plan, fixed_m4_admission,
                 session_bank=session_bank, protect_ids=bank_commit_ids,
+                qsa_kv_int8=_qsa_kv_int8_active,
             )
         else:
             fixed_m4_capacity_plan.admit_growth = lambda need: _qwen4_fixed_m4_layer_fits(

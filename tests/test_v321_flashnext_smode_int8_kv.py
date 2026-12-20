@@ -57,6 +57,7 @@ from mtplx.memory_plan import (
     qsa_aux_bytes_per_token_from_config,
     qsa_sym_int8_kv_bytes_per_token_from_config,
 )
+from mtplx.models import qwen4_exp
 from mtplx.models.qwen4_exp import QSACache
 from mtplx.qwen4_fixed_verify import fixed_m4_native_windows
 from mtplx.server import openai as srv
@@ -1165,13 +1166,14 @@ def test_fixed_m4_promotion_bill_conversion_overlap_vs_warm_int8_adoption() -> N
     dense_held = [_make_qsa_dense_cache(200, capacity=512)]
     int8_held = [_make_qsa_int8_cache(200, capacity=512)]
 
-    # Cold dense prefill -> S-Mode INT8 promotion MUST bill conversion copy (never fake adopt!).
+    # Cold dense prefill -> S-Mode INT8 promotion bills layer-by-layer conversion
+    # overlap (~1 packed INT8 layer, matching memory_plan) rather than 12x full copy.
     how_cold, bill_cold, rows_cold = _qwen4_fixed_m4_promotion_bill(
         rt, 200, plan, 512, dense_held, 512, 16_320, qsa_kv_int8=True
     )
-    assert how_cold == "copied"
+    assert how_cold == "convert_int8"
     assert rows_cold == 512
-    assert bill_cold == 512 * 16_320
+    assert bill_cold == 512 * 1_040
 
     # Warm INT8 cache -> S-Mode INT8 promotion adopts directly with ZERO allocation!
     how_warm, bill_warm, rows_warm = _qwen4_fixed_m4_promotion_bill(
@@ -1365,3 +1367,499 @@ def test_fixed_m4_7_leaf_dispatch_state_refs_restore_and_native_geometry() -> No
     assert receipt["fixed_m4"]["kv_layout"]["leaves_per_layer"] == 7
     assert receipt["fixed_m4"]["kv_layout"]["draft_head_quant"] == "bf16"
 
+
+# ---------------------------------------------------------------------------
+# 6. Round-1 review blocker regressions (P0 #1-#2, P1 #3-#5)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_fixed_m4_real_runtime_family_resolution_and_7_leaf_verification(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Real MTPLXRuntime resolves Flash-Next vs Qwen4-35B cleanly; mismatch declines explicitly."""
+    from mlx_lm.models.cache import ArraysCache
+    from mtplx import generation as gen
+    from mtplx.kernels import launch_cuts
+    from mtplx.runtime import MTPContract, MTPLXRuntime
+
+    ta_fn = qwen4_exp.TextArgs.from_dict({**FLASH_NEXT_CONFIG, "model_type": "qwen4_exp_text"})
+    rt_fn = MTPLXRuntime(
+        SimpleNamespace(language_model=SimpleNamespace(args=ta_fn)),
+        None,
+        tmp_path / "Qwen3.8-Flash-Next-MTPLX-Bare-Speed",
+        True,
+        MTPContract(),
+    )
+    rt_fn.compute_mode = ComputeMode.SMODE_STANDARD
+    rt_fn.qwen4_fixed_m4_compiled_verify = True
+    sess_fn = gen._SModeRequestSession(rt_fn, ComputeMode.SMODE_STANDARD, prompt_len=4096, max_tokens=256)
+    assert gen._fixed_m4_runtime_family(rt_fn, sess_fn) == "qwen4_exp"
+    assert gen._fixed_m4_runtime_family(rt_fn, None) == "qwen4_exp_text"
+    assert (
+        fs.smode_qsa_kv_int8_enabled(
+            gen._fixed_m4_runtime_family(rt_fn, sess_fn),
+            compute_mode=ComputeMode.SMODE_STANDARD,
+            capabilities=(),
+            route="fixed_m4_solo",
+            env={"MTPLX_QSA_KV_INT8": "1"},
+        )
+        is True
+    )
+    assert (
+        fs.smode_qsa_kv_int8_enabled(
+            gen._fixed_m4_runtime_family(rt_fn, sess_fn),
+            compute_mode=ComputeMode.SMODE_STANDARD,
+            capabilities=(fs.TENSOR_UNIT_GPU,),
+            route="fixed_m4_solo",
+            env={"MTPLX_SMODE_KV_QUANT": "off", "MTPLX_QSA_KV_INT8": "0"},
+        )
+        is False
+    )
+
+    # Qwen4-35B-A3B keeps its separate block-drafter policy (never opt into Flash-Next fixed_m4_solo).
+    moe_cfg = {**FLASH_NEXT_CONFIG, "model_type": "qwen4_moe_text", "indexer_head_dim": 256}
+    ta_moe = qwen4_exp.TextArgs.from_dict(moe_cfg)
+    rt_moe = MTPLXRuntime(
+        SimpleNamespace(language_model=SimpleNamespace(args=ta_moe)),
+        None,
+        tmp_path / "Qwen4-35B-A3B-MTPLX-Optimized-Quality",
+        True,
+        MTPContract(),
+    )
+    sess_moe = gen._SModeRequestSession(rt_moe, ComputeMode.SMODE_STANDARD, prompt_len=4096, max_tokens=256)
+    assert gen._fixed_m4_runtime_family(rt_moe, sess_moe) == "qwen4_moe"
+    assert (
+        fs.smode_qsa_kv_int8_enabled(
+            gen._fixed_m4_runtime_family(rt_moe, sess_moe),
+            compute_mode=ComputeMode.SMODE_STANDARD,
+            capabilities=(fs.TENSOR_UNIT_GPU,),
+            route="fixed_m4_solo",
+            env={"MTPLX_QSA_KV_INT8": "auto"},
+        )
+        is False
+    )
+    # Block-drafter route on Qwen4-35B NAX remains enabled.
+    assert (
+        fs.smode_qsa_kv_int8_enabled(
+            "qwen4_moe",
+            compute_mode=ComputeMode.SMODE_STANDARD,
+            capabilities=(fs.TENSOR_UNIT_GPU,),
+            env={"MTPLX_QSA_KV_INT8": "auto"},
+        )
+        is True
+    )
+
+    # Post-promotion 7-leaf verification: dense QSA cache inside qsa_kv_int8=True bank declines explicitly.
+    class _DenseStubRuntime:
+        qwen4_fixed_m4_compiled_verify = False
+        dense_verify_default = False
+        model = SimpleNamespace(model=SimpleNamespace(layers=[]))
+
+    dense_qsa = _make_qsa_dense_cache(32, capacity=256)
+    gdn = ArraysCache(size=2)
+    gdn[0] = mx.zeros((1, 4, 8), dtype=mx.float32)
+    gdn[1] = mx.zeros((1, 4, 8), dtype=mx.float32)
+    mx.eval(gdn[0], gdn[1])
+    bank = CompiledVerifyBank(_DenseStubRuntime(), max_verify_len=4, capture_backend="stock", qsa_kv_int8=True)
+    bank.permanent_eager = False
+    bank.permanent_eager_reason = None
+    before_declined = int(
+        (launch_cuts._DECLINED.get("qsa_kv_int8_verify") or {}).get(
+            "qsa_kv_int8_promotion_mismatch", 0
+        )
+    )
+    reason = bank._fallback_reason(mx.array([[1, 2, 3, 4]], dtype=mx.int32), [dense_qsa, gdn], True)
+    assert reason == "qsa_kv_int8_promotion_mismatch"
+    after_declined = int(
+        (launch_cuts._DECLINED.get("qsa_kv_int8_verify") or {}).get(
+            "qsa_kv_int8_promotion_mismatch", 0
+        )
+    )
+    assert after_declined == before_declined + 1
+
+
+def test_p0_2_honest_payload_layout_stamp_and_zero_silent_zerofill_in_dense_batch(
+    tmp_path: Path,
+) -> None:
+    """Packed INT8 stays isolated from dense batch restore and BatchedQSACache never zero-fills."""
+    bank = SessionBank(
+        max_entries=8,
+        max_bytes=128 * 1024 * 1024,
+        kv_layout="qsa_sym_int8",
+        compute_mode="smode_std",
+        execution_profile_digest="matched",
+    )
+
+    def _factory():
+        return [QSACache(4)]
+
+    rt = SimpleNamespace(
+        model_path=tmp_path / "flash-next",
+        mtp_enabled=True,
+        model=SimpleNamespace(make_cache=_factory, make_mtp_cache=_factory),
+    )
+    state = SimpleNamespace(
+        runtime=rt,
+        args=srv.parse_args(["--model", str(rt.model_path), "--smode"]),
+        compute_mode=ComputeMode.SMODE_STANDARD,
+        template_hash="t",
+        draft_head_identity=None,
+        mtp_batch_lane=None,
+    )
+    driver = srv._Qwen4BatchedExecutionDriver(state, rt.model, SimpleNamespace(mtp=True))
+    slot = SimpleNamespace(
+        slot_id=0,
+        metadata={
+            "session_id": "s-p02",
+            "generation_kwargs": {
+                "session_policy_fingerprint": "template=t;qsa_kv_quant=sym-int8",
+                "generation_mode": "mtp",
+            },
+        },
+        prompt_len=64,
+    )
+    identity = driver._session_bank_identity(slot)
+    assert identity.get("kv_layout") == "token_major"
+
+    toks = list(range(100, 164))
+    live_i8 = _make_qsa_int8_cache(64, capacity=256)
+    handback = TensorOffsetQSACache.from_qsa_cache(live_i8, reserve_tokens=16, kv_int8=True).demote(
+        keep_capacity=True
+    )
+    peer_dense = _make_qsa_dense_cache(64, capacity=256)
+    draft_dense = [_make_qsa_dense_cache(63, capacity=256)]
+
+    # Packed INT8 publication stamps qsa_sym_int8 even when identity requests token_major.
+    packed_entry = bank.put(
+        runtime=rt,
+        token_ids=toks,
+        cache=[handback],
+        logits=mx.zeros((1, 16)),
+        hidden=mx.ones((1, 1, 16)),
+        mtp_history_snapshot=snapshot_cache(draft_dense),
+        **identity,
+    )
+    assert packed_entry is not None
+    assert packed_entry.kv_layout == "qsa_sym_int8"
+
+    # Dense batch restore fails closed to clean cold miss BEFORE crediting prefix tokens.
+    restored, matched = driver._restore_v3_best_prefix(
+        slot=slot,
+        slot_state=SimpleNamespace(extra={}),
+        runtime=rt,
+        keys=toks,
+        bank=bank,
+        slot_has_mtp=True,
+        identity=identity,
+    )
+    assert restored is None and matched == 0
+    # Even without kv_layout in identity, _validated_restored_prefix_len rejects packed kv_i8.
+    fake_restored = SimpleNamespace(cache=[handback], restored_tokens=64, entry=packed_entry)
+    assert (
+        driver._validated_restored_prefix_len(fake_restored, keys=toks, max_prompt_len=64) == 0
+    )
+
+    # Dense 4-leaf publication stamps token_major (never qsa_sym_int8) and restores cleanly.
+    dense_toks = toks + [42]
+    dense_entry = bank.put(
+        runtime=rt,
+        token_ids=dense_toks,
+        cache=[_make_qsa_dense_cache(65, capacity=256)],
+        logits=mx.zeros((1, 16)),
+        hidden=mx.ones((1, 1, 16)),
+        mtp_history_snapshot=snapshot_cache([peer_dense]),
+        **identity,
+    )
+    assert dense_entry is not None
+    assert dense_entry.kv_layout == "token_major"
+    slot_dense = SimpleNamespace(slot_id=1, metadata=slot.metadata, prompt_len=65)
+    r_dense, n_dense = driver._restore_v3_best_prefix(
+        slot=slot_dense,
+        slot_state=SimpleNamespace(extra={}),
+        runtime=rt,
+        keys=dense_toks,
+        bank=bank,
+        slot_has_mtp=True,
+        identity=identity,
+    )
+    assert r_dense is not None and n_dense == 65 and r_dense.cache[0].kv_i8 is None
+
+    # BatchedQSACache initial merge (mixed AND all-packed) + append NEVER zero-fills packed rows.
+    ref_k, ref_v = handback.kv_i8.dequant_slice(0, 64, mx.bfloat16)
+    mx.eval(ref_k, ref_v)
+    merged_mixed = qwen4_exp.BatchedQSACache.from_single_caches([handback, peer_dense])
+    mx.eval(merged_mixed.keys, merged_mixed.values)
+    assert np.allclose(
+        np.asarray(merged_mixed.keys[0:1, :, :64, :].astype(mx.float32)),
+        np.asarray(ref_k.astype(mx.float32)),
+    )
+    assert np.allclose(
+        np.asarray(merged_mixed.values[0:1, :, :64, :].astype(mx.float32)),
+        np.asarray(ref_v.astype(mx.float32)),
+    )
+    assert np.count_nonzero(np.asarray(merged_mixed.keys[1, :, :64, :].astype(mx.float32))) > 0
+
+    merged_all_packed = qwen4_exp.BatchedQSACache.from_single_caches([handback])
+    mx.eval(merged_all_packed.keys, merged_all_packed.values)
+    assert np.count_nonzero(np.asarray(merged_all_packed.keys[0, :, :64, :].astype(mx.float32))) > 0
+    assert np.count_nonzero(np.asarray(merged_all_packed.values[0, :, :64, :].astype(mx.float32))) > 0
+
+    appended = qwen4_exp.BatchedQSACache.from_single_caches([peer_dense]).append_single_caches([handback])
+    mx.eval(appended.keys, appended.values)
+    assert np.allclose(
+        np.asarray(appended.keys[1:2, :, :64, :].astype(mx.float32)),
+        np.asarray(ref_k.astype(mx.float32)),
+    )
+
+
+def test_p1_3_per_layer_conversion_gate_and_no_phantom_kv_discount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """256K fixed-M4 conversion bills 1 layer (~0.254 GiB) and --kv-quant off / Inkling keep full width."""
+    from unittest.mock import patch
+
+    from mtplx import generation as gen, memory_plan as mp, one_copy
+
+    # 1. --smode --kv-quant off & Inkling S-Mode keep full raw KV bytes per token.
+    monkeypatch.setenv("MTPLX_SMODE_KV_QUANT", "off")
+    monkeypatch.setenv("MTPLX_QSA_KV_INT8", "0")
+    for fam, raw_bpt in (("qwen4_exp", 24_576), ("qwen4_moe", 20_480), ("inkling2", 32_768)):
+        layout = srv._default_kv_layout_for_compute_mode(ComputeMode.SMODE_STANDARD, family=fam)
+        assert layout == KvLayout.TOKEN_MAJOR
+        kv_mode = srv._kv_mode_for_memory_plan(ComputeMode.SMODE_STANDARD, layout)
+        assert kv_mode == "lossless"
+        plan = mp.plan_memory(
+            total_ram_bytes=128 * GIB,
+            model_weights_bytes=60 * GIB,
+            kv_bytes_per_token=raw_bpt,
+            kv_quantization="off",
+            compute_mode="smode_std",
+            kv_mode=kv_mode,
+        )
+        assert plan.kv_bytes_per_token_effective == raw_bpt
+        # Even if kv_mode=None is passed under MTPLX_SMODE_KV_QUANT=off, no phantom discount applies.
+        plan_none = mp.plan_memory(
+            total_ram_bytes=128 * GIB,
+            model_weights_bytes=60 * GIB,
+            kv_bytes_per_token=raw_bpt,
+            kv_quantization="off",
+            compute_mode="smode_std",
+            kv_mode=None,
+        )
+        assert plan_none.kv_bytes_per_token_effective == raw_bpt
+
+    # Inkling S-Mode keeps full 32,768 B/tok even without MTPLX_SMODE_KV_QUANT=off.
+    monkeypatch.delenv("MTPLX_SMODE_KV_QUANT", raising=False)
+    monkeypatch.delenv("MTPLX_QSA_KV_INT8", raising=False)
+    ink_layout = srv._default_kv_layout_for_compute_mode(ComputeMode.SMODE_STANDARD, family="inkling2")
+    assert ink_layout == KvLayout.TOKEN_MAJOR
+    ink_kv_mode = srv._kv_mode_for_memory_plan(ComputeMode.SMODE_STANDARD, ink_layout)
+    assert ink_kv_mode == "lossless"
+    ink_plan = mp.plan_memory(
+        total_ram_bytes=128 * GIB,
+        model_weights_bytes=20 * GIB,
+        kv_bytes_per_token=32_768,
+        kv_quantization="off",
+        compute_mode="smode_std",
+        kv_mode=ink_kv_mode,
+    )
+    assert ink_plan.kv_bytes_per_token_effective == 32_768
+
+    # 2. 12-layer 256K conversion gate fits cleanly at 85 GiB live / 90 GiB limit (~0.254 GiB bill).
+    ta = qwen4_exp.TextArgs.from_dict({**FLASH_NEXT_CONFIG, "model_type": "qwen4_exp_text"})
+    rt = SimpleNamespace(
+        model=SimpleNamespace(language_model=SimpleNamespace(args=ta)),
+        metal_memory_limit_bytes=90 * GIB,
+    )
+    plan_m4 = FixedM4CapacityPlan.for_request(1024, runtime=rt)
+    dense_layers = []
+    for _ in range(12):
+        d = _make_qsa_dense_cache(64, capacity=256)
+        d.kv.keys = mx.broadcast_to(mx.array(0, dtype=mx.bfloat16), (1, 2, 262_144, 256))
+        d.kv.values = mx.broadcast_to(mx.array(0, dtype=mx.bfloat16), (1, 2, 262_144, 256))
+        d.kv.offset = 261_120
+        d.raw_keys = mx.broadcast_to(mx.array(0, dtype=mx.bfloat16), (1, 262_144, 128))
+        d.pooled = mx.broadcast_to(mx.array(0, dtype=mx.bfloat16), (1, 65_536, 128))
+        d.pooled_len = 65_280
+        dense_layers.append(d)
+    receipt: dict[str, object] = {}
+    with patch.object(gen, "_mlx_live_memory_bytes", return_value=85 * GIB), \
+         patch.object(gen, "_mlx_release_allocator_cache", return_value=0):
+        ok = gen._qwen4_fixed_m4_lane_fits(
+            rt,
+            prompt_tokens=261_120,
+            receipt=receipt,
+            capacity_plan=plan_m4,
+            held_cache=dense_layers,
+            qsa_kv_int8=True,
+        )
+    assert ok is True
+    assert receipt["promotion"] == "convert_int8"
+    assert receipt["promotion_bytes"] == 262_144 * 1_040
+
+    # 3. convert_qsa_buffers_to_int8 converts one layer at a time and releases dense K/V immediately.
+    live_layers = [_make_qsa_dense_cache(64, capacity=256) for _ in range(3)]
+    seen_dense_released: list[int] = []
+
+    def _fake_quant(k_src, v_src, *, offset, capacity, step, chunk_rows=8192):
+        del k_src, v_src, offset, chunk_rows
+        return SymInt8KVBank.empty(2, capacity, 256, step=step)
+
+    def _admit_check(need: int) -> bool:
+        assert need == 256 * 1_040
+        # Every previously converted layer must already have released its dense keys/values.
+        released_so_far = sum(1 for entry in live_layers if entry.kv.keys is None and entry.kv.values is None)
+        seen_dense_released.append(released_so_far)
+        return True
+
+    with patch.object(one_copy, "_quantize_dense_kv_into_int8_bank", side_effect=_fake_quant):
+        left = one_copy.convert_qsa_buffers_to_int8(live_layers, 256, admit=_admit_check)
+    assert left == 0
+    assert seen_dense_released == [0, 1, 2]
+    assert all(entry.kv_i8 is not None and entry.kv.keys is None and entry.kv.values is None for entry in live_layers)
+
+
+def test_p1_4_warm_int8_suffix_avoids_full_history_dequant_across_cutoffs() -> None:
+    """Warm INT8 suffixes select block/token lists across cutoffs and never dequant_slice(0, T)."""
+    from unittest.mock import patch
+
+    from mtplx.attention_context import attention_phase
+
+    ta = qwen4_exp.TextArgs.from_dict({**FLASH_NEXT_CONFIG, "model_type": "qwen4_exp_text"})
+    index = qwen4_exp.QSAIndexer(ta)
+    with attention_phase("prefill"):
+        # Intermediate suffix (S=64, T=8256: > gather_max_rows=32 and < prefill_floor=32768).
+        cache_mid = _make_qsa_int8_cache(8256)
+        assert index._compiled_mode(decode=False, rows=64, total=8256, last_nb=2064, packed_kv_i8=True) == "prefill_blocks"
+        sel_mid = index._select_eager(
+            mx.ones((1, 64, 4, 128), dtype=mx.bfloat16), 8192, cache_mid, cache_mid.pooled, 8256
+        )
+        assert isinstance(sel_mid, tuple) and sel_mid[0] == "flash_prefill"
+        assert sel_mid[1].shape == (64, 512) and sel_mid[2].shape == (64, 512)
+
+        # Short suffix just past budget (S=16, T=2112: below gather_min_context).
+        cache_short = _make_qsa_int8_cache(2112)
+        assert index._compiled_mode(decode=False, rows=16, total=2112, last_nb=528, packed_kv_i8=True) == "prefill_blocks"
+        sel_short = index._select_eager(
+            mx.ones((1, 16, 4, 128), dtype=mx.bfloat16), 2096, cache_short, cache_short.pooled, 2112
+        )
+        assert isinstance(sel_short, tuple) and sel_short[0] in ("flash_prefill", "gather_rows")
+
+        # Single-token decode past budget (S=1, T=8256) also avoids dense mask.
+        assert index._compiled_mode(decode=True, rows=1, total=8256, last_nb=2064, packed_kv_i8=True) == "blocks"
+        sel_dec = index._select_eager(
+            mx.ones((1, 1, 4, 128), dtype=mx.bfloat16), 8255, cache_mid, cache_mid.pooled, 8256
+        )
+        assert isinstance(sel_dec, tuple) and sel_dec[0] == "flash"
+
+    # Verify QSAAttention.__call__ consumes flash_prefill on packed INT8 via tiled
+    # kv_int8_nax_attend_tokens with ZERO dequant_slice calls in Metal mode.
+    attn_ta = qwen4_exp.TextArgs.from_dict(
+        {
+            **FLASH_NEXT_CONFIG,
+            "model_type": "qwen4_exp_text",
+            "hidden_size": 512,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "indexer_n_heads": 4,
+            "indexer_head_dim": 128,
+            "indexer_compress_ratio": 4,
+            "indexer_budget": 128,
+        }
+    )
+    attn = qwen4_exp.Attention(attn_ta)
+    attn.eval()
+    cache_warm = _make_qsa_int8_cache(256, capacity=512, hkv=2, d=256, idx_dim=128)
+    tok_calls: list[int] = []
+    v3_modes: list[str] = []
+
+    def _fake_attend_tokens(q_tile, *_args, **_kwargs):
+        tok_calls.append(int(q_tile.shape[2]))
+        return mx.zeros_like(q_tile)
+
+    def _forbid_dequant(*_args, **_kwargs):
+        raise AssertionError("warm INT8 suffix must not call full-history dequant_slice")
+
+    def _fake_append(k_new, v_new, offset):
+        del k_new, v_new, offset
+        return cache_warm.kv_i8.leaves()
+
+    def _fake_v3_select(q_in, _pooled, *, block_topk, mode, **_kwargs):
+        v3_modes.append(str(mode))
+        assert mode != "dense_mask", "packed INT8 warm suffix must never request dense_mask"
+        rows = int(q_in.shape[1])
+        return (
+            mx.zeros((rows, int(block_topk)), dtype=mx.int32),
+            mx.ones((rows, int(block_topk)), dtype=mx.bool_),
+            mx.zeros((rows, int(block_topk)), dtype=mx.float32),
+        )
+
+    with attention_phase("prefill"), \
+         patch.object(qwen4_exp, "_is_gpu_metal_context", return_value=True), \
+         patch.object(cache_warm.kv_i8, "append", side_effect=_fake_append), \
+         patch.object(cache_warm.kv_i8, "dequant_slice", side_effect=_forbid_dequant), \
+         patch("mtplx.kernels.v3_qsa_index.qsa_v3_supported", return_value=True), \
+         patch("mtplx.kernels.v3_qsa_index.qsa_index_select", side_effect=_fake_v3_select), \
+         patch("mtplx.kernels.kv_int8_nax_attend.kv_int8_nax_attend_tokens", side_effect=_fake_attend_tokens):
+        x = mx.ones((1, 64, 512), dtype=mx.bfloat16)
+        out = attn(x, cache=cache_warm)
+        mx.eval(out)
+    assert v3_modes == ["blocks"]
+    assert sum(tok_calls) == 64
+    assert all(1 <= tile <= int(kva.MAX_Q_LEN) for tile in tok_calls)
+
+
+def test_p1_5_no_foreign_self_classification_across_models_and_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Inkling Lossless/S-Mode and Qwen4 --kv-quant off never self-classify as foreign."""
+    cases = [
+        ("qwen4_exp", ComputeMode.LOSSLESS, {}),
+        ("qwen4_exp", ComputeMode.SMODE_STANDARD, {"MTPLX_QSA_KV_INT8": "1"}),
+        ("qwen4_exp", ComputeMode.SMODE_STANDARD, {"MTPLX_SMODE_KV_QUANT": "off", "MTPLX_QSA_KV_INT8": "0"}),
+        ("qwen4_moe", ComputeMode.LOSSLESS, {}),
+        ("qwen4_moe", ComputeMode.SMODE_STANDARD, {"MTPLX_QSA_KV_INT8": "auto"}),
+        ("qwen4_moe", ComputeMode.SMODE_STANDARD, {"MTPLX_SMODE_KV_QUANT": "off", "MTPLX_QSA_KV_INT8": "0"}),
+        ("inkling2", ComputeMode.LOSSLESS, {}),
+        ("inkling2", ComputeMode.SMODE_STANDARD, {}),
+        ("inkling2", ComputeMode.SMODE_STANDARD, {"MTPLX_SMODE_KV_QUANT": "off", "MTPLX_QSA_KV_INT8": "0"}),
+    ]
+    for fam, mode, env_map in cases:
+        monkeypatch.delenv("MTPLX_SMODE_KV_QUANT", raising=False)
+        monkeypatch.delenv("MTPLX_QSA_KV_INT8", raising=False)
+        for k, v in env_map.items():
+            monkeypatch.setenv(k, v)
+        model_path = tmp_path / fam
+        rt = SimpleNamespace(
+            model_path=model_path,
+            mtp_enabled=True,
+            backend_id="inkling2_loop" if fam == "inkling2" else "qwen4_exp",
+        )
+        state = SimpleNamespace(
+            runtime=rt,
+            args=srv.parse_args(["--model", str(model_path)]),
+            compute_mode=mode,
+            template_hash="t",
+            draft_head_identity=None,
+            mtp_batch_lane=None,
+        )
+        monkeypatch.setattr(srv, "_model_family_for_state", lambda _st, f=fam: f)
+        layout = srv._default_kv_layout_for_compute_mode(mode, family=fam).wire_name
+        bank = SessionBank(max_entries=4, max_bytes=32 * 1024 * 1024)
+        bank.execution_profile_digest = "matched"
+        bank.kv_layout, bank.compute_mode = layout, mode.wire_name
+        ident = srv._session_bank_server_identity(state)
+        policy = srv._policy_fingerprint(state, thinking_enabled=False)
+        fp = bank._resolve_v3_identity(policy_fingerprint=policy, for_write=True)[4]
+        assert ident.is_foreign(model_path=str(model_path), draft_head_identity=None, policy_fingerprint=fp) is False
+
+        # Cross-mode check on Flash-Next: Lossless server still classifies S-Mode INT8 entry as foreign.
+        if fam == "qwen4_exp" and mode == ComputeMode.SMODE_STANDARD and layout == "qsa_sym_int8":
+            lossless_state = SimpleNamespace(**{**state.__dict__, "compute_mode": ComputeMode.LOSSLESS})
+            lossless_ident = srv._session_bank_server_identity(lossless_state)
+            assert lossless_ident.is_foreign(
+                model_path=str(model_path), draft_head_identity=None, policy_fingerprint=fp
+            ) is True

@@ -1109,6 +1109,7 @@ _QSA_INT8_KV_VALUES = frozenset({"qsa-int8", "qsa_int8", "sym-int8", "sym_int8",
 _DENSE_BATCHED_QSA_ROUTES = frozenset(
     {"batch", "batched", "batched_qsa", "dense_batch", "concurrent", "multi_lane"}
 )
+_FIXED_M4_SOLO_ROUTES = frozenset({"fixed_m4_solo", "fixed_m4"})
 
 
 def smode_kv_quant_explicit_off(
@@ -1136,10 +1137,11 @@ def smode_qsa_kv_int8_enabled(
     Strictly opt-in via S-Mode (default Lossless ALWAYS returns ``False`` even
     when ``MTPLX_QSA_KV_INT8=1`` is set in the environment). Dense batched /
     concurrent multi-lane QSA routes remain full-width BF16/FP16 until a native
-    batched INT8 kernel exists. For Flash-Next (``qwen4_exp``), symmetric INT8
-    QSA KV unlocks in S-Mode across both M5 NAX and M1-M4 portable SIMD lanes
-    while preserving explicit ``--kv-quant off`` / ``MTPLX_QSA_KV_INT8=0`` kill
-    switches.
+    batched INT8 kernel exists. Fixed-M4 solo compiled verification opt-in is
+    restricted to Flash-Next (``qwen4_exp``), preserving Qwen4-35B's separate
+    block-drafter policy. For Flash-Next, symmetric INT8 QSA KV unlocks in
+    S-Mode across both M5 NAX and M1-M4 portable SIMD lanes while honoring
+    explicit ``--kv-quant off`` / ``MTPLX_QSA_KV_INT8=0`` kill switches.
     """
     if not _is_smode(compute_mode):
         return False
@@ -1149,6 +1151,8 @@ def smode_qsa_kv_int8_enabled(
     if route is not None:
         norm_route = str(route).strip().lower().replace("-", "_")
         if norm_route in _DENSE_BATCHED_QSA_ROUTES:
+            return False
+        if norm_route in _FIXED_M4_SOLO_ROUTES and fam not in _FLASH_NEXT_FAMILIES:
             return False
     source = os.environ if env is None else env
     if smode_kv_quant_explicit_off(kv_quant=kv_quant, env=source):

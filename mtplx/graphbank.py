@@ -1392,7 +1392,7 @@ class TensorOffsetQSACache:
     def from_qsa_cache(
         cls, entry: Any, *, reserve_tokens: int, capacity_bucket: int = 0,
         capacity_plan: FixedM4CapacityPlan | None = None, dense_bucket: int = 0,
-        kv_int8: bool = False,
+        kv_int8: bool = False, release_source_kv: bool = False,
     ) -> "TensorOffsetQSACache":
         if capacity_plan is not None:
             reserve_tokens = capacity_plan.reserve_tokens
@@ -1515,13 +1515,19 @@ class TensorOffsetQSACache:
                     )
                     mx.eval(*kv_i8_bank.leaves())
             else:
-                kv_i8_bank = SymInt8KVBank.from_bf16_kv(
-                    entry.kv.keys[:, :, :offset, :],
-                    entry.kv.values[:, :, :offset, :],
+                from .one_copy import _quantize_dense_kv_into_int8_bank
+
+                kv_i8_bank = _quantize_dense_kv_into_int8_bank(
+                    entry.kv.keys,
+                    entry.kv.values,
+                    offset=offset,
                     capacity=raw_capacity,
                     step=kv_step,
                 )
-                mx.eval(*kv_i8_bank.leaves())
+                if release_source_kv:
+                    entry.kv.keys = None
+                    entry.kv.values = None
+                    mx.synchronize()
             kv = TensorOffsetKVCache(None, None, offset, step=kv_step)
         else:
             kv = TensorOffsetKVCache(
@@ -2168,6 +2174,7 @@ def promote_kv_cache_offsets(
                     capacity_bucket=qsa_capacity_bucket,
                     capacity_plan=qsa_capacity_plan,
                     kv_int8=qsa_kv_int8,
+                    release_source_kv=bool(qsa_kv_int8),
                 )
             except (TypeError, ValueError):
                 failures["auxiliary_qsa_state"] = (
@@ -4124,6 +4131,14 @@ class CompiledVerifyBank:
             )
         )
         kv_layout = FixedM4KVLayout.for_entries(qsa_entries)
+        if self.qsa_kv_int8 and (not kv_layout.is_sym_int8 or kv_layout.leaves_per_layer != 7):
+            from .kernels import launch_cuts
+
+            launch_cuts.declined("qsa_kv_int8_verify", "qsa_kv_int8_promotion_mismatch")
+            raise RuntimeError(
+                "qwen4 fixed-M4 requested 7-leaf sym-INT8 KV but promoted "
+                f"{kv_layout.mode} ({kv_layout.leaves_per_layer} leaves/layer)"
+            )
         self._fixed_m4_dispatch = {
             "fn": fn,
             "host": self._program_hosts.get(key),
@@ -8116,6 +8131,26 @@ class CompiledVerifyBank:
         spec, spec_reason = build_verify_state_spec(cache)
         if spec is None:
             return spec_reason or "unsupported_container"
+        if self.qsa_kv_int8:
+            qsa_specs = [
+                (idx, n_leaves)
+                for idx, kind, n_leaves in spec
+                if kind == VERIFY_SPEC_KIND_QSA
+            ]
+            if qsa_specs and any(
+                n_leaves != 7 or getattr(cache[idx], "kv_i8", None) is None
+                for idx, n_leaves in qsa_specs
+            ):
+                from .kernels import launch_cuts
+
+                launch_cuts.declined("qsa_kv_int8_verify", "qsa_kv_int8_promotion_mismatch")
+                if not dry_run:
+                    print(
+                        "[mtplx] WARNING: qsa_kv_int8 requested 7-leaf INT8 promotion "
+                        "but QSA cache stayed dense (5-leaf); declining compiled INT8 verify",
+                        flush=True,
+                    )
+                return "qsa_kv_int8_promotion_mismatch"
         self._spec = spec
         if self.capture_backend == "linear_gdn_from_conv_tape":
             for idx, kind, _n in spec:

@@ -305,6 +305,55 @@ def bank_header_mismatch_reason(
     return None
 
 
+def _infer_qsa_payload_kv_layout(
+    *,
+    cache: Sequence[Any] | None = None,
+    cache_snapshot: Any | None = None,
+) -> str | None:
+    """Return actual QSA KV layout (``'qsa_sym_int8'`` or ``'token_major'``), or None."""
+    if cache is not None:
+        qsa_layers = [
+            entry
+            for entry in cache
+            if entry is not None and hasattr(entry, "kv_i8") and hasattr(entry, "raw_keys")
+        ]
+        if qsa_layers:
+            if all(getattr(entry, "kv_i8", None) is not None for entry in qsa_layers):
+                return "qsa_sym_int8"
+            return "token_major"
+    if cache_snapshot is not None:
+        states = getattr(cache_snapshot, "states", None) or ()
+        meta_states = getattr(cache_snapshot, "meta_states", None) or ()
+        qsa_found = False
+        qsa_i8_all = True
+        for idx, st in enumerate(states):
+            meta = meta_states[idx] if idx < len(meta_states) else None
+            if (
+                isinstance(meta, (tuple, list))
+                and len(meta) >= 2
+                and str(meta[0]) == "qsa_sym_int8_v1"
+            ):
+                qsa_found = True
+            elif isinstance(st, tuple) and len(st) == 6:
+                first = st[0]
+                if hasattr(first, "dtype") and first.dtype == mx.int8:
+                    qsa_found = True
+                else:
+                    qsa_i8_all = False
+            elif isinstance(st, tuple) and len(st) == 4:
+                k_leaf, v_leaf, raw_leaf = st[0], st[1], st[2]
+                if (
+                    getattr(k_leaf, "ndim", 0) == 4
+                    and getattr(v_leaf, "ndim", 0) == 4
+                    and getattr(raw_leaf, "ndim", 0) == 3
+                ):
+                    qsa_found = True
+                    qsa_i8_all = False
+        if qsa_found:
+            return "qsa_sym_int8" if qsa_i8_all else "token_major"
+    return None
+
+
 def build_bank_policy_fingerprint(
     base_fingerprint: str | None = None,
     *,
@@ -3641,6 +3690,37 @@ class SessionBank:
             flush=True,
         )
 
+    def _effective_write_kv_layout(
+        self,
+        *,
+        requested_kv_layout: str | None,
+        bank_schema_version: int | None,
+        execution_profile_digest: str | None,
+        compute_mode: str | None,
+        cache: Sequence[Any] | None = None,
+        cache_snapshot: Any | None = None,
+    ) -> str | None:
+        """Bind published ``kv_layout`` to the actual QSA payload representation."""
+        payload_layout = _infer_qsa_payload_kv_layout(
+            cache=cache,
+            cache_snapshot=cache_snapshot,
+        )
+        if payload_layout is None:
+            return requested_kv_layout
+        has_v3_header = (
+            requested_kv_layout is not None
+            or self.kv_layout is not None
+            or self.execution_profile_digest is not None
+            or self.compute_mode is not None
+            or self.strict_schema_version
+            or bank_schema_version is not None
+            or execution_profile_digest is not None
+            or compute_mode is not None
+        )
+        if payload_layout == "qsa_sym_int8" or has_v3_header:
+            return payload_layout
+        return requested_kv_layout
+
     def put(
         self,
         *,
@@ -3680,6 +3760,13 @@ class SessionBank:
         boundary_logits: tuple[int, Any] | None = None,
     ) -> SessionBankEntry | None:
         raw_policy_fp = policy_fingerprint
+        resolved_write_layout = self._effective_write_kv_layout(
+            requested_kv_layout=kv_layout,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            compute_mode=compute_mode,
+            cache=cache,
+        )
         (
             eff_schema_ver,
             eff_profile_digest,
@@ -3691,7 +3778,7 @@ class SessionBank:
             policy_fingerprint=policy_fingerprint,
             bank_schema_version=bank_schema_version,
             execution_profile_digest=execution_profile_digest,
-            kv_layout=kv_layout,
+            kv_layout=resolved_write_layout,
             compute_mode=compute_mode,
             for_write=True,
         )
@@ -4536,6 +4623,14 @@ class SessionBank:
         boundary_aux_state: dict[int, dict[str, Any]] | None = None,
     ) -> SessionBankEntry | None:
         raw_policy_fp = policy_fingerprint
+        resolved_write_layout = self._effective_write_kv_layout(
+            requested_kv_layout=kv_layout,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            compute_mode=compute_mode,
+            cache=cache_ref,
+            cache_snapshot=cache_snapshot,
+        )
         (
             eff_schema_ver,
             eff_profile_digest,
@@ -4547,7 +4642,7 @@ class SessionBank:
             policy_fingerprint=policy_fingerprint,
             bank_schema_version=bank_schema_version,
             execution_profile_digest=execution_profile_digest,
-            kv_layout=kv_layout,
+            kv_layout=resolved_write_layout,
             compute_mode=compute_mode,
             for_write=True,
         )

@@ -478,6 +478,7 @@ def normalize_kv_mode(kv_mode: Any) -> str | None:
         "rot8": "rot_int8",
         "rot_k5v4": "rot_k5v4",
         "tiered_rot_k5v4": "rot_k5v4",
+        "tiered_rot_k4v4": "rot_k5v4",
         "k5v4": "rot_k5v4",
         "qsa_sym_int8": "qsa_sym_int8",
         "qsa_int8": "qsa_sym_int8",
@@ -511,6 +512,12 @@ def _runtime_kv_quant_disabled(obj: Any) -> bool:
     )
 
 
+def _env_smode_kv_quant_disabled() -> bool:
+    """True when MTPLX_SMODE_KV_QUANT explicitly disables S-Mode KV quantization."""
+    raw = str(os.environ.get("MTPLX_SMODE_KV_QUANT") or "").strip().lower()
+    return raw in {"0", "false", "no", "off", "disabled", "none"}
+
+
 def _resolve_effective_kv_mode(compute_mode: Any, kv_mode: Any = None) -> str:
     """Resolve the effective KV storage mode from ``compute_mode`` and optional ``kv_mode``."""
     if kv_mode is not None:
@@ -529,6 +536,8 @@ def _resolve_effective_kv_mode(compute_mode: Any, kv_mode: Any = None) -> str:
         explicit_kv = normalize_kv_mode(getattr(compute_mode, "kv_mode", None))
         if explicit_kv is not None:
             return explicit_kv
+    elif _env_smode_kv_quant_disabled():
+        return "lossless"
     mode = normalize_compute_mode(compute_mode)
     if mode == "smode_std":
         return "rot_int8"
@@ -557,6 +566,8 @@ def kv_byte_factor_for_mode(
         explicit_kv = normalize_kv_mode(compute_mode.get("kv_mode"))
     elif hasattr(compute_mode, "kv_mode"):
         explicit_kv = normalize_kv_mode(getattr(compute_mode, "kv_mode", None))
+    elif _env_smode_kv_quant_disabled():
+        explicit_kv = "lossless"
     else:
         explicit_kv = None
     mode = normalize_compute_mode(compute_mode)

@@ -7234,9 +7234,47 @@ class BatchedQSACache:
         )
         cap = batch._batch_cap(reserved, verify_width)
 
+        # Never silently leave packed sym-INT8 slots as all-zero dense rows:
+        # dequantize only each packed slot's live prefix [0, live) directly into
+        # the already-priced dense destination (works for mixed and all-packed).
+        packed_kv: dict[int, tuple[mx.array, mx.array]] = {}
+        if any(getattr(c, "kv_i8", None) is not None for c in caches):
+            target_dtype = None
+            if existing is not None and existing.keys is not None:
+                target_dtype = existing.keys.dtype
+            if target_dtype is None:
+                for c in caches:
+                    if getattr(c, "kv_i8", None) is None and c.kv.keys is not None:
+                        target_dtype = c.kv.keys.dtype
+                        break
+            if target_dtype is None:
+                for c in caches:
+                    cand_dt = getattr(c, "_kv_dtype", None) or getattr(c.raw_keys, "dtype", None)
+                    if cand_dt in (mx.bfloat16, mx.float16):
+                        target_dtype = cand_dt
+                        break
+            if target_dtype is None:
+                target_dtype = mx.bfloat16
+            for idx, c in enumerate(caches):
+                kv_i8 = getattr(c, "kv_i8", None)
+                live = int(batch.offsets[previous + idx])
+                if kv_i8 is not None and live > 0:
+                    packed_kv[idx] = kv_i8.dequant_slice(0, live, target_dtype)
+
         def merge(name, lengths, rows):
             old = getattr(existing, name, None)
-            inputs = [getattr(c.kv if name in ("keys", "values") else c, name) for c in caches]
+            if name == "keys":
+                inputs = [
+                    packed_kv[idx][0] if idx in packed_kv else c.kv.keys
+                    for idx, c in enumerate(caches)
+                ]
+            elif name == "values":
+                inputs = [
+                    packed_kv[idx][1] if idx in packed_kv else c.kv.values
+                    for idx, c in enumerate(caches)
+                ]
+            else:
+                inputs = [getattr(c, name) for c in caches]
             sample = old if old is not None else next((a for a in inputs if a is not None), None)
             if sample is None:
                 return None
@@ -8379,10 +8417,11 @@ class QSAIndexer(nn.Module):
         )
         selected = selected & valid  # -inf padding rows never select
 
+        packed_kv_i8 = getattr(cache, "kv_i8", None) is not None
         if (
             S == 1
             and not fixed_capacity
-            and _qsa_flash_enabled()
+            and (_qsa_flash_enabled() or packed_kv_i8)
         ):
             # Flash-skip lane (MTPLX_QSA_FLASH): hand attention the sorted
             # selected BLOCK ids + host-side tail bounds; the block-sparse
@@ -8467,6 +8506,25 @@ class QSAIndexer(nn.Module):
             token_ok = mx.concatenate([blocks_ok, tail_ok], axis=1)
             token_idx = mx.where(token_ok, token_idx, mx.array(0, dtype=mx.int32))
             return ("gather_rows", token_idx, token_ok)
+
+        if not fixed_capacity and packed_kv_i8 and S > 1:
+            # Packed sym-INT8 warm suffix past the selection budget: hand
+            # attention compact per-row block selections so the tiled INT8
+            # consumer runs directly instead of expanding a dense [S, T] mask
+            # and dequantizing the entire prefix history.
+            block_ids = mx.sort(top_idx.astype(mx.int32), axis=-1)
+            block_valid = mx.take_along_axis(
+                valid,
+                block_ids.astype(mx.int64),
+                axis=-1,
+            )
+            block_ids = mx.where(
+                block_valid,
+                block_ids,
+                mx.array(0, dtype=mx.int32),
+            )
+            _qsa_prefill_count("eager_selector")
+            return ("flash_prefill", block_ids, block_valid)
 
         # Blocks -> tokens, plus the visible tail, intersected with causal.
         if S == 1:
@@ -8747,6 +8805,7 @@ class QSAIndexer(nn.Module):
         rows: int,
         total: int,
         last_nb: int,
+        packed_kv_i8: bool = False,
     ) -> str:
         """Choose one fixed-shape graph/output contract on the host."""
 
@@ -8769,6 +8828,8 @@ class QSAIndexer(nn.Module):
             and total >= _qsa_gather_min_context()
         ):
             return "row_tokens"
+        if packed_kv_i8:
+            return "blocks" if decode else "prefill_blocks"
         return "dense_mask"
 
     def _projection_output_matches_dtype(self, dtype: mx.Dtype) -> bool:
@@ -9146,11 +9207,13 @@ class QSAIndexer(nn.Module):
             # again and pools their blocks again, on every route.
             cache.pooled_len = min(cache.pooled_len, cache.kv.offset // self.ratio)
             mtp_win_compiled = _active_mtp_attention_window(int(T), int(S))
+            packed_kv_i8 = getattr(cache, "kv_i8", None) is not None
             compiled_mode = self._compiled_mode(
                 decode=decode,
                 rows=S,
                 total=T,
                 last_nb=last_nb,
+                packed_kv_i8=packed_kv_i8,
             )
             compiled_source = hidden if qk_rows is None else qk_rows
             if self._compiled_route_supported(
@@ -9272,6 +9335,7 @@ class QSAIndexer(nn.Module):
         if last_nb <= self.block_topk:
             return None  # dense == sparse in this regime
 
+        packed_kv_i8 = getattr(cache, "kv_i8", None) is not None
         pooled_backing = cache.pooled
         large_prefill = not decode and _qsa_large_prefill_enabled(S, T)
         if large_prefill and self._prefill_selector_supported(q, pooled):
@@ -9339,6 +9403,21 @@ class QSAIndexer(nn.Module):
                     "row_tokens",
                 )
                 return ("gather_rows", token_idx, token_ok)
+
+            if packed_kv_i8:
+                block_ids, block_valid, _ = self._select_fused(
+                    q,
+                    pos_start,
+                    pooled_backing,
+                    nb_total,
+                    T,
+                    "blocks",
+                )
+                if decode:
+                    tail_start = ((pos_start + 1) // self.ratio) * self.ratio
+                    return ("flash", block_ids[0], tail_start)
+                _qsa_prefill_count("fused_selector")
+                return ("flash_prefill", block_ids, block_valid)
 
             return self._select_fused(
                 q,
@@ -9460,6 +9539,23 @@ class QSAIndexer(nn.Module):
                         rot8_mirror=rot8_adapter,
                     )
                     return ("gather_rows", token_idx, token_ok)
+                if packed_kv_i8:
+                    block_ids, block_valid, _ = qsa_index_select(
+                        q,
+                        pooled_v3,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        block_topk=self.block_topk,
+                        compress_ratio=self.ratio,
+                        logical_blocks=nb_total,
+                        mode="blocks",
+                        rot8_mirror=rot8_adapter,
+                    )
+                    if decode:
+                        tail_start = ((pos_start + 1) // self.ratio) * self.ratio
+                        return ("flash", block_ids[0], tail_start)
+                    _qsa_prefill_count("v3_metal_selector")
+                    return ("flash_prefill", block_ids, block_valid)
                 return qsa_index_select(
                     q,
                     pooled_v3,
@@ -10646,8 +10742,7 @@ class Attention(nn.Module):
                         )
                     launch_cuts.engaged("kv_int8_nax_attend")
                     out = chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=2)
-                    out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
-                    return _linear(self.o_proj, attention_gate(out, gate))
+                    return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
                 sel_mask = _qsa_blocks_to_dense_mask(
                     block_ids,
                     block_valid,
