@@ -3237,7 +3237,10 @@ def _resolve_server_memory_plan_inputs(
             else None
         )
         if resolved_wired_limit is None:
-            wl = caps_map.get("system_wired_limit_bytes") or caps_map.get("wired_limit_bytes")
+            # Read only the detected OS/Metal system wired limit (never the MLX
+            # residency cap, which is capped at 160 GiB even on 192 GiB Macs with
+            # a raised 180 GiB iogpu.wired_limit_mb).
+            wl = caps_map.get("system_wired_limit_bytes")
             if isinstance(wl, int) and wl > 0:
                 resolved_wired_limit = int(wl)
 
@@ -3712,6 +3715,27 @@ def _qwen4_model_type_for_state(state: Any) -> str | None:
     ``backend_id == "qwen4_exp"`` so Flash-Next uses its own Jinja
     ``chat_template.jinja``, ``medium`` agent effort, and ``<tool_response>``
     protocol.
+
+    A pack that ships its own ``chat_template.jinja`` also returns None here
+    (it renders through its Jinja template). Use
+    ``_released_qwen4_model_type_for_state`` for the model identity alone.
+    """
+    found = _released_qwen4_model_type_for_state(state)
+    if found is None:
+        return None
+    if _state_has_own_jinja_chat_template(state):
+        return None
+    return found
+
+
+def _released_qwen4_model_type_for_state(state: Any) -> str | None:
+    """Return the released Qwen4 model_type spelling, independent of the encode path.
+
+    Same detection as ``_qwen4_model_type_for_state`` (Flash-Next
+    ``qwen4_exp*`` still returns None), but a pack-owned
+    ``chat_template.jinja`` does not hide the model type. The reasoning
+    effort ladder is a property of the model, not of the encoder, so
+    ``_uses_qwen4_effort_ladder`` keys on this.
     """
     if state is None:
         return None
@@ -3756,8 +3780,6 @@ def _qwen4_model_type_for_state(state: Any) -> str | None:
         if found is None:
             continue
         if found in _QWEN4_RELEASED_MODEL_TYPE_SPELLINGS:
-            if _state_has_own_jinja_chat_template(state):
-                return None
             return found
         # Explicit Flash-Next spelling (qwen4_exp / qwen4_exp_text): stay on
         # its own Jinja chat template, never hijack into Qwen4 clean-room encoder.
@@ -5047,6 +5069,8 @@ def _apply_metal_memory_caps(
     ) or _is_headless_max_memory_limit()
     mem_raw = _resolve_memory_limit_env(total_ram)
     wired_raw = os.environ.get("MTPLX_WIRED_LIMIT_BYTES")
+    metal_system_wired = _system_wired_limit_bytes(mx)
+    detected_system_wired = metal_system_wired
     if total_ram is None or total_ram <= 0:
         if not mem_raw and not wired_raw:
             return {"applied": False, "reason": "ram_unknown"}
@@ -5059,9 +5083,40 @@ def _apply_metal_memory_caps(
         # (memory_plan.usable_engine_bytes): 75%, bounded on large
         # unified-memory boxes, and leaving a desktop's apps room from
         # 128 GB up.
-        from mtplx.memory_plan import _ram_share_bytes, usable_engine_bytes
+        from mtplx.memory_plan import (
+            _ram_share_bytes,
+            _resolve_wired_limit_bytes,
+            detect_total_ram_bytes,
+            usable_engine_bytes,
+        )
 
-        default_mem = usable_engine_bytes(total_ram)
+        iogpu_wired = _resolve_wired_limit_bytes(total_ram, None)
+        host_ram = detect_total_ram_bytes()
+        metal_wired_for_ram = (
+            metal_system_wired
+            if (
+                metal_system_wired is not None
+                and metal_system_wired <= total_ram
+                and (
+                    mx_module is not None
+                    or host_ram is None
+                    or int(total_ram) == int(host_ram)
+                )
+            )
+            else None
+        )
+        if iogpu_wired is not None:
+            detected_system_wired = (
+                min(iogpu_wired, metal_wired_for_ram)
+                if metal_wired_for_ram is not None
+                else iogpu_wired
+            )
+        else:
+            detected_system_wired = metal_wired_for_ram
+        default_mem = usable_engine_bytes(
+            total_ram,
+            wired_limit_bytes=detected_system_wired,
+        )
         default_wired = min(
             default_mem,
             max(4 * 1024**3, int(total_ram * 0.60)),
@@ -5106,7 +5161,9 @@ def _apply_metal_memory_caps(
             from mtplx.memory_plan import engine_envelope_bytes
 
             lifted = engine_envelope_bytes(
-                total_ram, resident_floor_bytes=resident_floor
+                total_ram,
+                resident_floor_bytes=resident_floor,
+                wired_limit_bytes=detected_system_wired,
             )
             if lifted > mem_limit:
                 mem_limit = lifted
@@ -5124,14 +5181,15 @@ def _apply_metal_memory_caps(
     if wired_limit > mem_limit:
         wired_limit = mem_limit
         applied["wired_limit_clamped_to_memory_limit"] = True
-    system_wired = _system_wired_limit_bytes(mx)
-    if system_wired is not None and wired_limit > system_wired:
+    if detected_system_wired is not None:
+        applied["system_wired_limit_bytes"] = int(detected_system_wired)
+    if metal_system_wired is not None and wired_limit > metal_system_wired:
         # A refused wired limit wires nothing and leaves the keepalive off
         # (Flash-Next Speed on a stock 96 GB Mac asks for 80.3 GiB of about
         # 72); wire what macOS allows instead.
         applied["wired_limit_requested_bytes"] = int(wired_limit)
-        applied["system_wired_limit_bytes"] = system_wired
-        wired_limit = system_wired
+        applied["system_wired_limit_bytes"] = int(metal_system_wired)
+        wired_limit = metal_system_wired
     # Prefer the new top-level mx.set_memory_limit / mx.set_wired_limit; fall
     # back to the deprecated mx.metal.* names if running on an older MLX.
     try:
@@ -5153,6 +5211,7 @@ def _apply_metal_memory_caps(
             mx, "set_wired_limit", int(wired_limit)
         )
         applied["wired_limit_bytes"] = int(wired_limit)
+        applied["mlx_residency_cap_bytes"] = int(wired_limit)
     except Exception as exc:
         applied["wired_limit_error"] = str(exc)
     if "memory_limit_bytes" not in applied and "wired_limit_bytes" not in applied:
@@ -26298,6 +26357,13 @@ def _resolved_reasoning_effort_for_state(state: "ServerState") -> str | None:
     if not bool(getattr(args, "enable_thinking", True)):
         return None
     try:
+        if _uses_qwen4_effort_ladder(state):
+            # Report the served default as a request with no thinking override
+            # gets it: a server default "off" stays "off".
+            resolved = _resolve_qwen4_effort_for_request(
+                state, thinking_enabled=True, allow_client_controls=False
+            )
+            return resolved.effort if resolved is not None else None
         return _reasoning_effort_for_state(
             state,
             thinking_enabled=True,
@@ -60470,11 +60536,18 @@ def _uses_qwen4_effort_ladder(state: Any) -> bool:
     uses the ``qwen3`` codec with ``("xhigh", "medium", "low")`` and default
     ``"xhigh"``): only route ``qwen4_exp*`` to Qwen4's effort ladder when it
     is not explicitly served on a ``qwen3`` effort codec.
+
+    The ladder applies on both encode paths: the clean-room Qwen4 encoder and
+    a pack-owned ``chat_template.jinja``. A pack-owned Jinja gets the ladder
+    only when its family codec speaks the Qwen4 ladder (see
+    ``_own_jinja_pack_uses_qwen4_effort_codec``).
     """
-    mt = _qwen4_model_type_for_state(state)
+    mt = _released_qwen4_model_type_for_state(state)
     if mt is None:
         return False
     if mt not in ("qwen4_exp", "qwen4_exp_text"):
+        if _state_has_own_jinja_chat_template(state):
+            return _own_jinja_pack_uses_qwen4_effort_codec(state)
         return True
     parser = str(getattr(getattr(state, "args", None), "reasoning_parser", "") or "").strip().lower()
     if parser == "qwen4":
@@ -60483,6 +60556,33 @@ def _uses_qwen4_effort_ladder(state: Any) -> bool:
     if codec.parser == "qwen3" and codec.effort_levels:
         return False
     return True
+
+
+def _own_jinja_pack_uses_qwen4_effort_codec(state: Any) -> bool:
+    """Whether a released Qwen4 pack with its own Jinja speaks the Qwen4 ladder.
+
+    The pack template, not the clean-room encoder, reads ``reasoning_effort``.
+    A third-party template can use another effort vocabulary (for example
+    ``medium``), and Qwen4 ladder values would then break its render. So the
+    ladder applies only when the family codec for the state is the Qwen4
+    codec: parser ``qwen4``, or effort levels inside
+    ``QWEN4_EFFORT_LEVELS``.
+
+    This check keys on the model family codec, not on the template text. A
+    pack with a Qwen4 family codec and a template with another effort
+    vocabulary still gets ladder values.
+    """
+    from mtplx.reasoning_effort import QWEN4_EFFORT_LEVELS
+
+    # _reasoning_codec_for_state falls back to the descriptor codec on error.
+    codec = _reasoning_codec_for_state(state)
+    if str(getattr(codec, "parser", "") or "").strip().lower() == "qwen4":
+        return True
+    levels = {
+        str(level).strip().lower()
+        for level in (getattr(codec, "effort_levels", None) or ())
+    }
+    return bool(levels) and levels <= set(QWEN4_EFFORT_LEVELS)
 
 
 def _resolve_qwen4_effort_for_request(
@@ -60583,7 +60683,11 @@ def _reasoning_effort_for_state(
             thinking_enabled=thinking_enabled,
             request_effort=request_effort,
             allow_client_controls=allow_client_controls,
-            explicit_enable_thinking=False if not thinking_enabled else None,
+            # The caller already resolved thinking. Pass it as explicit so an
+            # "off" effort with thinking on resolves to the ladder default,
+            # like the Qwen4 encoder does. A pack template rejects
+            # enable_thinking=true with reasoning_effort="off".
+            explicit_enable_thinking=bool(thinking_enabled),
         )
         return resolved.effort if resolved is not None else None
     if not thinking_enabled:

@@ -52,8 +52,22 @@ class TestWiredLimitAndZeroCopyPricing:
         assert mp.usable_engine_bytes(24 * GIB, wired_limit_bytes=20 * GIB) == 20 * GIB
         assert mp.usable_engine_bytes(24 * GIB, wired_limit_bytes=23 * GIB) == 20 * GIB
 
-        # 128 GB desktop headroom (90 GiB) is preserved even when iogpu.wired_limit_mb is high.
-        assert mp.usable_engine_bytes(128 * GIB, wired_limit_bytes=120 * GIB) == 90 * GIB
+        # Untouched desktop headroom (90/144/192 GiB) is preserved at default wired_limit_mb (0 or <=75%).
+        assert mp.usable_engine_bytes(128 * GIB, wired_limit_bytes=0) == 90 * GIB
+        assert mp.usable_engine_bytes(128 * GIB, wired_limit_bytes=96 * GIB) == 90 * GIB
+        assert mp.usable_engine_bytes(192 * GIB, wired_limit_bytes=0) == 144 * GIB
+        assert mp.usable_engine_bytes(512 * GIB, wired_limit_bytes=0) == 192 * GIB
+        # Option B: raised iogpu.wired_limit_mb (>75% RAM) lifts 128 GB up to RAM - 16 GiB (112 GiB),
+        # while explicit opt-out preserves the 90 GiB cap.
+        assert mp.usable_engine_bytes(128 * GIB, wired_limit_bytes=120 * GIB) == 112 * GIB
+        assert (
+            mp.usable_engine_bytes(
+                128 * GIB,
+                wired_limit_bytes=120 * GIB,
+                allow_raised_wired_uplift=False,
+            )
+            == 90 * GIB
+        )
 
     def test_memory_budget_never_inherits_host_wired_limit(self, monkeypatch):
         monkeypatch.setattr(mp, "detect_total_ram_bytes", lambda: 32 * GIB)

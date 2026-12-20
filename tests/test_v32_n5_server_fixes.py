@@ -382,6 +382,185 @@ def test_v3_init_propagates_explicit_memory_limit_and_headless_max(monkeypatch):
             assert lanes == 7
 
 
+@pytest.mark.parametrize("with_device_info", [True, False])
+def test_192g_raised_wired_180g_preserves_full_176g_budget_and_8_slot_growth(
+    monkeypatch, with_device_info: bool
+):
+    """192 GiB M2 Ultra with raised 180 GiB wired limit keeps full 176 GiB across
+    allocator, startup planning, V3 scheduler, and direct admission (never
+    substituting the 160 GiB MLX residency cap for the 180 GiB system limit).
+    """
+    import mtplx.batching.v3_scheduler as v3_mod
+    import mtplx.memory_plan as mp_mod
+
+    monkeypatch.delenv("MTPLX_MEMORY_LIMIT_BYTES", raising=False)
+    monkeypatch.delenv("MTPLX_WIRED_LIMIT_BYTES", raising=False)
+    monkeypatch.delenv("MTPLX_ALLOW_RAISED_WIRED_UPLIFT", raising=False)
+    monkeypatch.setattr(srv, "_LAST_RESOLVED_HEADLESS_MAX_BYTES", None)
+    monkeypatch.setattr(mp_mod, "detect_total_ram_bytes", lambda: 192 * GIB)
+    monkeypatch.setattr(mp_mod, "detect_iogpu_wired_limit_bytes", lambda: 180 * GIB)
+
+    mlx_calls: list[tuple[str, int]] = []
+    fake_mx = SimpleNamespace(
+        metal=SimpleNamespace(is_available=lambda: True),
+        set_memory_limit=lambda v: mlx_calls.append(("memory", int(v))),
+        set_wired_limit=lambda v: mlx_calls.append(("wired", int(v))),
+    )
+    if with_device_info:
+        fake_mx.device_info = lambda: {"max_recommended_working_set_size": 180 * GIB}
+
+    # Exact Qwen3.8-Flash-Next Bare-Speed BF16 Lossless byte counts + 5.960 GiB pinned.
+    fn_weights = 74_313_157_276
+    ple_pinned = int(5.960 * GIB)
+    resident_floor = fn_weights + srv._resident_floor_margin_bytes(192 * GIB)
+    fn_cfg = {
+        "model_type": "qwen4_exp",
+        "num_hidden_layers": 48,
+        "hidden_size": 2560,
+        "vocab_size": 248320,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "indexer_n_heads": 4,
+        "indexer_head_dim": 128,
+        "indexer_compress_ratio": 4,
+        "layer_types": [
+            "full_attention" if (i + 1) % 4 == 0 else "linear_attention"
+            for i in range(48)
+        ],
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 48,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "mtp_num_hidden_layers": 1,
+    }
+
+    # 1. Allocator: 176 GiB memory limit, 160 GiB MLX residency cap, 180 GiB system wired preserved.
+    caps = srv._apply_metal_memory_caps(
+        mx_module=fake_mx,
+        total_ram_bytes=192 * GIB,
+        minimum_resident_bytes=resident_floor,
+    )
+    assert caps["applied"] is True
+    assert caps["memory_limit_bytes"] == 176 * GIB
+    assert caps["mlx_residency_cap_bytes"] == 160 * GIB
+    assert caps["wired_limit_bytes"] == 160 * GIB
+    assert caps["system_wired_limit_bytes"] == 180 * GIB
+    assert "wired_limit_requested_bytes" not in caps
+    assert mlx_calls == [("memory", 176 * GIB), ("wired", 160 * GIB)]
+
+    # 2. Canonical server memory-plan inputs preserve true 180 GiB system wired limit.
+    state = SimpleNamespace(
+        args=SimpleNamespace(speculation="auto", verify_core="native_v3"),
+        runtime=SimpleNamespace(
+            model_path="/fake/flash-next-bare-speed",
+            backend_id="qwen4_exp",
+            model=None,
+            config=fn_cfg,
+            mtp_enabled=True,
+        ),
+        metal_memory_caps=caps,
+        memory_budget_bytes=None,
+        model_scheduler=None,
+        compute_mode="lossless",
+        execution_profile_digest="epd-192g-m2-ultra",
+        ple_pinned_metadata_bytes=ple_pinned,
+        context_window=262_144,
+        model_id="flash-next-bare-speed",
+    )
+    resolved = srv._resolve_server_memory_plan_inputs(state, ram_bytes=192 * GIB)
+    assert resolved["total_ram_bytes"] == 192 * GIB
+    assert resolved["wired_limit_bytes"] == 180 * GIB
+    assert resolved["resident_floor_bytes"] == resident_floor
+
+    # 3. Startup plan_memory gets 176 GiB usable with 16 GiB OS reserve.
+    startup_plan = mp_mod.plan_memory(
+        total_ram_bytes=resolved["total_ram_bytes"],
+        model_weights_bytes=fn_weights,
+        kv_bytes_per_token=mp_mod.dense_kv_bytes_per_token_from_config(fn_cfg),
+        aux_bytes_per_token=mp_mod.qsa_aux_bytes_per_token_from_config(fn_cfg, has_mtp=True),
+        model_max_context=262_144,
+        usable_bytes_override=caps["memory_limit_bytes"],
+        usable_bytes_explicit=False,
+        resident_floor_bytes=resolved["resident_floor_bytes"],
+        wired_limit_bytes=resolved["wired_limit_bytes"],
+        ple_pinned_metadata_bytes=ple_pinned,
+    )
+    assert startup_plan.usable_bytes == 176 * GIB
+    assert startup_plan.os_headroom_bytes == 16 * GIB
+    state.memory_plan = startup_plan
+
+    # 4. Direct unified admission agrees on 176 GiB usable and 16 GiB OS reserve.
+    profile = mp_mod.ModelMemoryProfile(
+        config=fn_cfg,
+        model_weights_bytes=fn_weights,
+        compute_mode="lossless",
+        kv_layout="token_major",
+        has_mtp=True,
+        ple_pinned_metadata_bytes=ple_pinned,
+    )
+    direct_adm = mp_mod.plan_unified_admission(
+        total_ram_bytes=192 * GIB,
+        model_profile=profile,
+        context_len=32_768,
+        lanes=8,
+        chunk_size=2048,
+        resident_floor_bytes=resident_floor,
+    )
+    assert direct_adm.admitted is True
+    assert direct_adm.usable_engine_bytes == 176 * GIB
+    assert direct_adm.os_headroom_bytes == 16 * GIB
+
+    # 5. Real V3 scheduler adapter on M2 Ultra with stubbed growth guard gets 176 GiB
+    #    and accepts 8 slots x 172,032 reserved rows (85.36 GiB <= ~97.36 GiB budget).
+    monkeypatch.setattr(srv, "_qwen4_model_and_lm_for_state", lambda _s: (object(), object()))
+    m2_ultra = v3_mod.device_work_profile_for_chip("m2_ultra")
+    stub_hooks = SimpleNamespace(
+        qwen4_driver=SimpleNamespace(growth_fits=lambda _peak, _slot: True),
+        qwen4_coordinator=None,
+    )
+    adapter = srv._init_v3_scheduler_adapter(
+        state,
+        ram_bytes=192 * GIB,
+        model_config=fn_cfg,
+        model_weights_bytes=fn_weights,
+        context_len=262_144,
+        hooks=stub_hooks,
+        device_profile=m2_ultra,
+        resident_floor_bytes=resolved["resident_floor_bytes"],
+        ple_pinned_metadata_bytes=ple_pinned,
+    )
+    assert adapter is not None
+    assert adapter.config.admission_budget is not None
+    assert adapter.config.admission_budget.usable_engine_bytes == 176 * GIB
+    assert adapter.config.admission_budget.os_headroom_bytes == 16 * GIB
+    assert adapter.max_lanes >= 8
+    cap = adapter.scheduler.qwen4_capacity
+    assert cap is not None
+
+    slots = []
+    for i in range(8):
+        slot = adapter.scheduler.submit(
+            V3RequestSpec(
+                request_id=f"req-{i}",
+                prompt_ids=[1] * 1024,
+                max_tokens=172_032,
+                verify_width=4,
+            )
+        )
+        slot.reserved_tokens = 172_032
+        slots.append(slot)
+    peak = adapter.scheduler._qwen4_peak_locked(slots)
+    # 8 x 172,032 rows costs ~85.36 GiB; with the full 176 GiB envelope the V3
+    # growth budget is ~97.36 GiB (vs ~81.36 GiB when mis-budgeted at 160 GiB).
+    assert cap.budget_bytes == pytest.approx(97.36 * GIB, abs=0.25 * GIB)
+    assert peak == pytest.approx(85.36 * GIB, abs=0.25 * GIB)
+    assert peak > (cap.budget_bytes - 16 * GIB)
+    assert peak <= cap.budget_bytes
+    assert adapter.scheduler._qwen4_growth_fits(slots, peak, slots[0]) is True
+
+
 def test_v3_init_fails_loudly_instead_of_returning_none(monkeypatch):
     import mtplx.batching.v3_scheduler as v3_mod
 

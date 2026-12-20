@@ -712,7 +712,7 @@ def resolve_ple_pin_policy(
     model_weights_bytes: int | None,
     ngram_path: Path | str | Sequence[Path | str] | None,
     explicit_env: str | bool | None = None,
-    allow_scoped_auto_unpin: bool = False,
+    allow_scoped_auto_unpin: bool = True,
     memory_limit_bytes: int | None = None,
     cache_dir: Path | str | None = None,
     row_file_env: str | Path | None = None,
@@ -724,7 +724,7 @@ def resolve_ple_pin_policy(
     1. Explicit ``MTPLX_PLE_PIN_META`` / ``explicit_env`` override always wins.
     2. Small Macs (``<= 32 GiB``) auto-disable metadata pinning.
     3. Unquantized tables with no scales/biases do not pin metadata.
-    4. When ``allow_scoped_auto_unpin=True``, unpin when
+    4. When ``allow_scoped_auto_unpin=True`` (default after Stage G3), unpin when
        ``source_meta_bytes >= 4 GiB`` and ``total_ram_bytes <= 128 GiB``.
     5. Prewarm reserve tightens when
        ``model_weights_bytes + source_meta_bytes >= 0.55 * total_ram_bytes``;

@@ -97,10 +97,10 @@ ENGINE_RAM_FRACTION = 0.75
 ENGINE_RAM_FLOOR_BYTES = 8 * GIB
 ENGINE_RAM_CAP_BYTES = 192 * GIB
 AUTO_ENGINE_MAX_BYTES = ENGINE_RAM_CAP_BYTES
-# Replay-gated Option B policy switch for raised iogpu.wired_limit_mb (>75% RAM)
-# on >=128 GiB desktops. Stays False until the loaded-desktop replay passes vs
-# the 90 GiB control, preserving untouched G5 defaults and existing regressions.
-DEFAULT_ALLOW_RAISED_WIRED_UPLIFT: bool = False
+# Option B policy switch for raised iogpu.wired_limit_mb (>75% RAM) on
+# >=128 GiB desktops, activated after the loaded-desktop replay passed vs the
+# 90 GiB control. Untouched macOS wired limits still stay at 90/144/192 GiB.
+DEFAULT_ALLOW_RAISED_WIRED_UPLIFT: bool = True
 _MEMORY_LIMIT_MAX_TOKENS = frozenset({"max", "all"})
 _HIGH_MEMORY_BANK_THRESHOLD_BYTES = 96 * GIB
 _HIGH_MEMORY_BANK_MIN_ENTRIES = 64

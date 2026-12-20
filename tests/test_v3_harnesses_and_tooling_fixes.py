@@ -109,6 +109,319 @@ def test_flash_next_model_types_separated_from_released_qwen4(tmp_path: Path):
     assert openai._is_qwen4_state(released_state) is True
 
 
+def _qwen4_own_jinja_state(tmp_path: Path) -> SimpleNamespace:
+    """A released qwen4_moe pack that ships its own chat_template.jinja."""
+    pack = tmp_path / "Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16"
+    pack.mkdir()
+    (pack / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+    (pack / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_moe", "text_config": {"model_type": "qwen4_moe_text"}}),
+        encoding="utf-8",
+    )
+    return SimpleNamespace(
+        args=SimpleNamespace(
+            model=str(pack),
+            model_type=None,
+            reasoning_effort=None,
+            enable_thinking=True,
+            reasoning_parser="qwen4",
+        ),
+        runtime=SimpleNamespace(
+            model_type="qwen4_moe",
+            model_path=pack,
+            config={"model_type": "qwen4_moe"},
+            tokenizer=CaptureTokenizer(),
+        ),
+    )
+
+
+def _qwen4_effort_pair(state: Any, effort: str | None) -> tuple[bool, str | None]:
+    request = openai.ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        reasoning_effort=effort,
+    )
+    thinking = openai._thinking_enabled_for_request(state, request)
+    resolved = openai._reasoning_effort_for_state(
+        state, thinking_enabled=thinking, request_effort=request.reasoning_effort
+    )
+    return thinking, resolved
+
+
+def test_qwen4_own_jinja_pack_keeps_qwen4_effort_ladder(tmp_path: Path):
+    state = _qwen4_own_jinja_state(tmp_path)
+    # The pack still renders through its own Jinja template (encoder choice unchanged) ...
+    assert openai._state_has_own_jinja_chat_template(state) is True
+    assert openai._qwen4_model_type_for_state(state) is None
+    # ... but the model is still Qwen4, so the Qwen4 effort ladder applies.
+    assert openai._released_qwen4_model_type_for_state(state) == "qwen4_moe"
+    assert openai._uses_qwen4_effort_ladder(state) is True
+
+
+@pytest.mark.parametrize("effort", ["none", "off", "disable", "disabled", "NONE"])
+def test_qwen4_own_jinja_pack_off_aliases_turn_thinking_off(tmp_path: Path, effort: str):
+    state = _qwen4_own_jinja_state(tmp_path)
+    thinking, resolved = _qwen4_effort_pair(state, effort)
+    assert thinking is False
+    # The pack template accepts enable_thinking=False only with effort "off" or none.
+    assert resolved == "off"
+
+
+@pytest.mark.parametrize(
+    ("effort", "expected"),
+    [
+        ("low", "low"),
+        ("minimal", "low"),
+        ("medium", "high"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+        ("max", "xhigh"),
+        (None, "high"),
+    ],
+)
+def test_qwen4_own_jinja_pack_thinking_efforts_unchanged(
+    tmp_path: Path, effort: str | None, expected: str
+):
+    state = _qwen4_own_jinja_state(tmp_path)
+    thinking, resolved = _qwen4_effort_pair(state, effort)
+    assert thinking is True
+    assert resolved == expected
+
+
+def test_qwen4_own_jinja_pack_explicit_enable_thinking_false_still_wins(tmp_path: Path):
+    state = _qwen4_own_jinja_state(tmp_path)
+    request = openai.ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        reasoning_effort="low",
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    thinking = openai._thinking_enabled_for_request(state, request)
+    assert thinking is False
+    assert (
+        openai._reasoning_effort_for_state(
+            state, thinking_enabled=thinking, request_effort=request.reasoning_effort
+        )
+        == "off"
+    )
+
+
+def test_flash_next_qwen3_codec_stays_off_qwen4_effort_ladder(tmp_path: Path):
+    from mtplx.profiles import FLASH_NEXT_BARE_SPEED_HF_MODEL_ID
+
+    flash_dir = tmp_path / "Qwen3.8-Flash-Next"
+    flash_dir.mkdir()
+    (flash_dir / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+    exp_state = SimpleNamespace(
+        args=SimpleNamespace(model_type="qwen4_exp"),
+        runtime=SimpleNamespace(
+            backend_id="qwen4_exp",
+            model_path=flash_dir,
+            config={"model_type": "qwen4_exp", "text_config": {"model_type": "qwen4_exp_text"}},
+            tokenizer=CaptureTokenizer(),
+        ),
+    )
+    assert openai._released_qwen4_model_type_for_state(exp_state) is None
+    assert openai._uses_qwen4_effort_ladder(exp_state) is False
+
+    args = openai.parse_args(["--model", FLASH_NEXT_BARE_SPEED_HF_MODEL_ID, "--warmup-tokens", "0"])
+    openai._apply_backend_server_defaults(args, explicit_flags={"model"})
+    state = SimpleNamespace(
+        args=args,
+        runtime=SimpleNamespace(model_path=Path(FLASH_NEXT_BARE_SPEED_HF_MODEL_ID)),
+        model_id=FLASH_NEXT_BARE_SPEED_HF_MODEL_ID,
+    )
+    assert openai._uses_qwen4_effort_ladder(state) is False
+    assert openai._reasoning_effort_for_state(state, thinking_enabled=True) == "xhigh"
+    assert (
+        openai._reasoning_effort_for_state(state, thinking_enabled=True, request_effort="medium")
+        == "medium"
+    )
+    assert (
+        openai._reasoning_effort_for_state(state, thinking_enabled=True, request_effort="low")
+        == "low"
+    )
+    assert openai._reasoning_effort_for_state(state, thinking_enabled=False) is None
+
+
+# Effort block of the shipped Qwen4 pack template (chat_template.jinja lines
+# 94-114), with the system line and the generation prompt of the same file.
+_QWEN4_PACK_EFFORT_TEMPLATE = r"""
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- if enable_thinking is not none and enable_thinking is not boolean -%}
+    {{- raise_exception('Unexpected enable_thinking ' ~ enable_thinking ~ '. Expected true, false or none.') -}}
+{%- endif -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+    {%- if reasoning_effort == 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}
+    {%- endif -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}
+    {%- endif -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}
+{{- '<|im_start|>system\n' + 'Reasoning effort is set to ' + effort + '.' + '<|im_end|>\n' -}}
+{%- for message in messages -%}
+    {{- '<|im_start|>' + message['role'] + '\n' + (message.get('content') or '') + '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {{- '<think>' -}}
+    {%- if effort == 'off' -%}
+        {{- '</think>' -}}
+    {%- endif -%}
+{%- endif -%}
+"""
+
+
+class _Qwen4PackTemplateTokenizer:
+    """Renders the Qwen4 pack effort block with jinja2, like the HF chat-template env."""
+
+    def __init__(self):
+        import jinja2
+        import jinja2.sandbox
+
+        env = jinja2.sandbox.ImmutableSandboxedEnvironment(
+            trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"]
+        )
+
+        def raise_exception(message):
+            raise jinja2.exceptions.TemplateError(message)
+
+        env.globals["raise_exception"] = raise_exception
+        self.chat_template = _QWEN4_PACK_EFFORT_TEMPLATE
+        self._template = env.from_string(_QWEN4_PACK_EFFORT_TEMPLATE)
+
+    def apply_chat_template(self, messages, **kwargs):
+        render_kwargs = {key: value for key, value in kwargs.items() if key != "tokenize"}
+        rendered = self._template.render(messages=messages, **render_kwargs)
+        if kwargs.get("tokenize"):
+            return [ord(char) for char in rendered]
+        return rendered
+
+    def encode(self, text, **_kwargs):
+        return [ord(char) for char in str(text)]
+
+    def decode(self, tokens, **_kwargs):
+        return "".join(chr(int(token)) for token in tokens)
+
+
+@pytest.mark.parametrize(
+    ("effort", "open_think", "directive"),
+    [
+        ("none", False, "Reasoning effort is set to off."),
+        ("off", False, "Reasoning effort is set to off."),
+        ("low", True, "Reasoning effort is set to low."),
+    ],
+)
+def test_qwen4_own_jinja_pack_template_render_off_aliases_close_think(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, effort: str, open_think: bool, directive: str
+):
+    monkeypatch.setenv("MTPLX_CHAT_ENCODE_CACHE", "off")
+    state = _qwen4_own_jinja_state(tmp_path)
+    tokenizer = _Qwen4PackTemplateTokenizer()
+    (Path(state.runtime.model_path) / "chat_template.jinja").write_text(
+        _QWEN4_PACK_EFFORT_TEMPLATE, encoding="utf-8"
+    )
+    state.runtime.tokenizer = tokenizer
+    request = openai.ChatCompletionRequest(
+        model="m", messages=[{"role": "user", "content": "Say hi."}], reasoning_effort=effort
+    )
+    thinking, resolved = _qwen4_effort_pair(state, effort)
+    # The Jinja pack keeps its own template: no clean-room encoder model type.
+    assert openai._qwen4_model_type_for_state(state) is None
+    ids = openai._encode_messages(
+        tokenizer,
+        list(request.messages),
+        enable_thinking=thinking,
+        reasoning_effort=resolved,
+        qwen4_model_type=None,
+    )
+    text = tokenizer.decode(list(ids))
+    tail = text[text.rfind("<|im_start|>assistant") :]
+    assert (tail.rfind("<think>") > tail.rfind("</think>")) is open_think
+    assert directive in text
+    if not open_think:
+        assert "Reasoning effort is set to low" not in text
+
+
+def test_qwen4_own_jinja_pack_enable_thinking_true_with_off_resolves_high(tmp_path: Path):
+    state = _qwen4_own_jinja_state(tmp_path)
+    request = openai.ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        reasoning_effort="off",
+        chat_template_kwargs={"enable_thinking": True},
+    )
+    # The request path (request_policy) calls these two functions. The pair
+    # (True, "off") makes the pack template raise "Conflicting thinking
+    # settings", so the conflict must resolve to the ladder default "high",
+    # like resolve_qwen4_reasoning_effort does for the Qwen4 encoder.
+    thinking = openai._thinking_enabled_for_request(state, request)
+    resolved = openai._reasoning_effort_for_state(
+        state, thinking_enabled=thinking, request_effort=request.reasoning_effort
+    )
+    assert (thinking, resolved) == (True, "high")
+
+
+def test_qwen4_own_jinja_pack_server_default_off_stays_off(tmp_path: Path):
+    state = _qwen4_own_jinja_state(tmp_path)
+    state.args.reasoning_effort = "off"
+    # A server started with --reasoning-effort off serves thinking off ...
+    assert _qwen4_effort_pair(state, None) == (False, "off")
+    # ... and health and settings report the served default "off".
+    assert openai._resolved_reasoning_effort_for_state(state) == "off"
+    # A client effort still overrides the server default.
+    assert _qwen4_effort_pair(state, "low") == (True, "low")
+
+
+def test_qwen4_own_jinja_pack_server_thinking_off(tmp_path: Path):
+    state = _qwen4_own_jinja_state(tmp_path)
+    state.args.enable_thinking = False
+    thinking, resolved = _qwen4_effort_pair(state, None)
+    # The pack template accepts enable_thinking=False only with effort "off" or none.
+    assert (thinking, resolved) == (False, "off")
+    # The served default (health, settings) stays None when the server has thinking off.
+    assert openai._resolved_reasoning_effort_for_state(state) is None
+
+
+def test_qwen4_own_jinja_pack_codex_default_reasoning_level_unchanged(tmp_path: Path):
+    pack = _qwen4_own_jinja_state(tmp_path).runtime.model_path
+    state = _fake_state()
+    state.model_id = "mtplx-qwen4-own-jinja"
+    state.args.model = str(pack)
+    state.args.reasoning_effort = "auto"
+    state.runtime.model_path = pack
+    state.runtime.model_type = "qwen4_moe"
+    state.runtime.config = {"model_type": "qwen4_moe"}
+    assert openai._uses_qwen4_effort_ladder(state) is True
+    client = TestClient(openai.create_app(state))
+    body = client.get("/v1/models", headers={"x-mtplx-client": "codex"}).json()
+    # Ladder default (QWEN4_DEFAULT_EFFORT) and qwen4 codec default are both "high".
+    assert body["models"][0]["default_reasoning_level"] == "high"
+
+
+def test_qwen4_own_jinja_pack_other_effort_codec_keeps_generic_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from mtplx.backends.descriptors import QWEN3_8_REASONING_CODEC, QWEN4_REASONING_CODEC
+
+    state = _qwen4_own_jinja_state(tmp_path)
+    monkeypatch.setattr(openai, "_reasoning_codec_for_state", lambda _state: QWEN4_REASONING_CODEC)
+    assert openai._uses_qwen4_effort_ladder(state) is True
+    # A pack Jinja whose family codec has another effort vocabulary keeps the generic path.
+    monkeypatch.setattr(openai, "_reasoning_codec_for_state", lambda _state: QWEN3_8_REASONING_CODEC)
+    assert openai._uses_qwen4_effort_ladder(state) is False
+
+
 def test_flash_next_keeps_jinja_template_medium_effort_and_tool_response_protocol(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

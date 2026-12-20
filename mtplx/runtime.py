@@ -165,7 +165,7 @@ def _apply_preload_ple_pin_policy(
     *,
     total_memory_bytes: int | None = None,
     memory_limit_bytes: int | None = None,
-    allow_scoped_auto_unpin: bool = False,
+    allow_scoped_auto_unpin: bool = True,
     ple_pin_decision: PlePinDecision | None = None,
 ) -> PlePinDecision:
     """Resolve and publish the load-scoped pre-load PLE pin/layout/prewarm policy.

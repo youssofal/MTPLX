@@ -47,6 +47,14 @@ DENSE_CEILING = {36: 131_072, 48: 131_072, 64: 157_286, 96: 235_929, 128: 314_57
 FLAGSHIP_MAX_CONTEXT = 262_144
 
 
+@pytest.fixture(autouse=True)
+def _untouched_host_wired_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep static machine-matrix pins independent of this host's iogpu.wired_limit_mb."""
+    monkeypatch.setattr(
+        "mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None
+    )
+
+
 def _plan(ram_gib: int, weights: int = SPEED_WEIGHTS, **kwargs):
     kwargs.setdefault("model_max_context", FLAGSHIP_MAX_CONTEXT)
     kwargs.setdefault("dense_decode_ceiling", DENSE_CEILING.get(ram_gib))

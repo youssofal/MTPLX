@@ -116,6 +116,7 @@ def test_apply_metal_memory_caps_preserves_128g_defaults(monkeypatch):
     mx, calls = _fake_mx(top_level=True)
     monkeypatch.delenv("MTPLX_MEMORY_LIMIT_BYTES", raising=False)
     monkeypatch.delenv("MTPLX_WIRED_LIMIT_BYTES", raising=False)
+    monkeypatch.setattr("mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None)
 
     result = openai._apply_metal_memory_caps(
         mx_module=mx,
@@ -405,6 +406,7 @@ def test_wired_limit_under_the_system_limit_is_untouched(monkeypatch):
     mx, calls = _fake_mx(top_level=True, system_wired=96 * GiB)
     monkeypatch.delenv("MTPLX_MEMORY_LIMIT_BYTES", raising=False)
     monkeypatch.delenv("MTPLX_WIRED_LIMIT_BYTES", raising=False)
+    monkeypatch.setattr("mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None)
     floor = int(77.3 * GiB) + openai._resident_floor_margin_bytes(128 * GiB)
 
     result = openai._apply_metal_memory_caps(
@@ -414,9 +416,40 @@ def test_wired_limit_under_the_system_limit_is_untouched(monkeypatch):
     )
 
     assert result["wired_limit_bytes"] == floor
+    assert result["mlx_residency_cap_bytes"] == floor
+    assert result["system_wired_limit_bytes"] == 96 * GiB
     assert "wired_limit_requested_bytes" not in result
     # The 128 GB desktop default (90 GiB, G5) still covers the 83.3 GiB floor.
     assert calls == [("memory", 90 * GiB), ("wired", floor)]
+
+
+def test_apply_metal_memory_caps_preserves_system_wired_separately_from_residency_cap_on_192g(
+    monkeypatch,
+):
+    # 192 GiB Mac with raised 180 GiB iogpu.wired_limit_mb: allocator allows
+    # 176 GiB (16 GiB reserve), MLX residency caps at 160 GiB, and the true
+    # 180 GiB system wired limit is preserved even without clamping.
+    import mtplx.memory_plan as mp
+
+    monkeypatch.delenv("MTPLX_MEMORY_LIMIT_BYTES", raising=False)
+    monkeypatch.delenv("MTPLX_WIRED_LIMIT_BYTES", raising=False)
+    monkeypatch.delenv("MTPLX_ALLOW_RAISED_WIRED_UPLIFT", raising=False)
+    monkeypatch.setattr(mp, "detect_total_ram_bytes", lambda: 192 * GiB)
+    monkeypatch.setattr(mp, "detect_iogpu_wired_limit_bytes", lambda: 180 * GiB)
+
+    for system_wired_arg in (180 * GiB, None):
+        mx, calls = _fake_mx(top_level=True, system_wired=system_wired_arg)
+        result = openai._apply_metal_memory_caps(
+            mx_module=mx,
+            total_ram_bytes=192 * GiB,
+        )
+        assert result["applied"] is True
+        assert result["memory_limit_bytes"] == 176 * GiB
+        assert result["mlx_residency_cap_bytes"] == 160 * GiB
+        assert result["wired_limit_bytes"] == 160 * GiB
+        assert result["system_wired_limit_bytes"] == 180 * GiB
+        assert "wired_limit_requested_bytes" not in result
+        assert calls == [("memory", 176 * GiB), ("wired", 160 * GiB)]
 
 
 def test_parse_metal_memory_size_bytes_matches_memory_plan_iec_suffixes(monkeypatch):
