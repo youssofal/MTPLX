@@ -500,7 +500,7 @@ public final class ForgeOrchestrator: ObservableObject {
             state.step = .verify
 
         case .failed(let code, let phase, let stderrTail):
-            var details = ["Этап \(phase?.rawValue ?? "—") · код выхода \(code.map { String($0) } ?? "—")"]
+            var details = ["Stage \(phase?.rawValue ?? "unknown") · exit code \(code.map { String($0) } ?? "unknown")"]
             if phase == .verify { state.step = .verify }
             if let folder = buildRunDir {
                 let log = URL(fileURLWithPath: folder).appendingPathComponent("family-serve.log")
@@ -522,11 +522,11 @@ public final class ForgeOrchestrator: ObservableObject {
             if !stderrTail.isEmpty { details.append(String(stderrTail.suffix(1200))) }
             let reason = details.joined(separator: "\n")
             if reason.contains("trust-remote-code-required") {
-                details.append("Проверьте нативную поддержку архитектуры и наличие совместимого tokenizer.json.")
+                details.append("Check native architecture support and provide a compatible tokenizer.json.")
             } else if reason.contains("parameters not in model") {
-                details.append("Сверьте структуру весов с загрузчиком и проверьте перенос сегментов PLE.")
+                details.append("Check the checkpoint layout and PLE shard conversion against the loader.")
             } else {
-                details.append("Проверьте журнал запуска и совместимость модели с этой версией MTPLX.")
+                details.append("Check the startup log and model compatibility with this MTPLX version.")
             }
             buildFailure = details.joined(separator: "\n")
             buildPhase = phase

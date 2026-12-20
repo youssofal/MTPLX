@@ -51,9 +51,9 @@ def run(name, prompt, endpoint="chat/completions", **opts):
 
 
 if __name__ == "__main__":
-    run("ru", "Сколько будет 2+2? Ответь словами.")
-    run("code", "Напиши на Python функцию square(x). Только код.")
-    run("thinking", "Вычисли 17*19.")
+    run("arithmetic", "What is 2+2? Answer in words.")
+    run("code", "Write a Python function square(x). Return only code.")
+    run("thinking", "Calculate 17*19.")
     run("json", 'Return {"n":42}', response_format={"type": "json_object"})
     run(
         "tool",
@@ -91,5 +91,5 @@ if __name__ == "__main__":
     )
     run(
         "long",
-        "Запомни число 7812. " + "зелёный лес. " * 1800 + "Какое число в начале?",
+        "Remember the number 7812. " + "green forest. " * 1800 + "Which number came first?",
     )
