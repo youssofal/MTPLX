@@ -1515,6 +1515,190 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         out = self.norm(out, z)
         return _linear(self.out_proj, out.reshape(B, S, -1))
 
+    def _run_recurrence_from_projs(
+        self,
+        qkv: mx.array,
+        b: mx.array,
+        a: mx.array,
+        mask: Optional[mx.array],
+        cache: Optional[Any],
+    ) -> mx.array:
+        """Per-request conv1d + L2-norm + GDN recurrence on pre-projected ``qkv/b/a``."""
+        from mtplx.kernels.gdn_recurrence_wide import gated_delta_update
+
+        B, S, _ = qkv.shape
+        if cache is not None and cache[0] is not None:
+            conv_state = cache[0]
+        else:
+            conv_state = mx.zeros(
+                (B, self.conv_kernel_size - 1, self.conv_dim), dtype=qkv.dtype
+            )
+        if mask is not None:
+            qkv = mx.where(mask[..., None], qkv, 0)
+        conv_input = None
+        if self._fused_conv_norm_applies(B, S, mask, cache):
+            from mtplx.kernels.gdn_conv_norm import fused_gdn_conv_norm
+
+            q_f, k_f, v_f, new_state = fused_gdn_conv_norm(
+                qkv.reshape(-1),
+                conv_state.reshape(self.conv_kernel_size - 1, self.conv_dim),
+                self.conv1d.weight,
+                key_dim=self.key_dim,
+                head_dim=self.head_k_dim,
+            )
+            cache[0] = new_state.reshape(B, self.conv_kernel_size - 1, self.conv_dim)
+            q = q_f.reshape(B, S, self.num_k_heads, self.head_k_dim)
+            k = k_f.reshape(B, S, self.num_k_heads, self.head_k_dim)
+            v = v_f.reshape(B, S, self.num_v_heads, self.head_v_dim)
+            state = cache[1] if cache else None
+        elif self._fused_conv_norm_rows_applies(B, S, mask, cache):
+            from mtplx.kernels import gdn_conv_norm
+
+            q_f, k_f, v_f, new_state = gdn_conv_norm.fused_gdn_conv_norm_rows(
+                qkv.reshape(S, -1),
+                conv_state.reshape(self.conv_kernel_size - 1, self.conv_dim),
+                self.conv1d.weight,
+                key_dim=self.key_dim,
+                head_dim=self.head_k_dim,
+            )
+            cache[0] = new_state.reshape(B, self.conv_kernel_size - 1, self.conv_dim)
+            q = q_f.reshape(B, S, self.num_k_heads, self.head_k_dim)
+            k = k_f.reshape(B, S, self.num_k_heads, self.head_k_dim)
+            v = v_f.reshape(B, S, self.num_v_heads, self.head_v_dim)
+            state = cache[1] if cache else None
+        elif self._prefill_prework_applies(B, S, mask, cache, qkv, conv_state):
+            from mtplx.kernels.gdn_prefill_prework import gdn_prefill_prework
+
+            q, k, v = gdn_prefill_prework(
+                qkv,
+                conv_state,
+                self.conv1d.weight,
+                self.head_k_dim**-0.5,
+                key_dim=self.key_dim,
+                head_dim=self.head_k_dim,
+            )
+            if cache is not None:
+                cache[0] = mx.contiguous(qkv[:, -(self.conv_kernel_size - 1) :, :])
+            state = cache[1] if cache else None
+        else:
+            conv_input = mx.concatenate([conv_state, qkv], axis=1)
+            if cache is not None:
+                n_keep = self.conv_kernel_size - 1
+                if cache.lengths is not None:
+                    ends = mx.clip(cache.lengths, 0, S)
+                    positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+                    cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
+                else:
+                    cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+            conv_out = nn.silu(self.conv1d(conv_input))
+            q, k, v = [
+                t.reshape(B, S, h, d)
+                for t, h, d in zip(
+                    mx.split(conv_out, [self.key_dim, 2 * self.key_dim], -1),
+                    [self.num_k_heads, self.num_k_heads, self.num_v_heads],
+                    [self.head_k_dim, self.head_k_dim, self.head_v_dim],
+                )
+            ]
+            state = cache[1] if cache else None
+            inv_scale = k.shape[-1] ** -0.5
+
+            def _l2norm(x: mx.array) -> mx.array:
+                xf = x.astype(mx.float32)
+                return (
+                    xf * mx.rsqrt((xf * xf).sum(-1, keepdims=True) + 1e-6)
+                ).astype(x.dtype)
+
+            q = inv_scale * _l2norm(q)
+            k = _l2norm(k)
+
+        capture_at = _boundary_capture_offsets(S, B, cache, mask)
+        if capture_at:
+            n_keep = self.conv_kernel_size - 1
+            conv_stream = (
+                conv_input
+                if conv_input is not None
+                else mx.concatenate([conv_state, qkv], axis=1)
+            )
+            pieces = []
+            seg_start = 0
+            for edge in (*capture_at, S):
+                piece, state = gated_delta_update(
+                    q[:, seg_start:edge],
+                    k[:, seg_start:edge],
+                    v[:, seg_start:edge],
+                    a[:, seg_start:edge],
+                    b[:, seg_start:edge],
+                    self.A_log,
+                    self.dt_bias,
+                    state,
+                    None,
+                    use_kernel=not self.training,
+                )
+                pieces.append(piece)
+                if edge < S:
+                    _record_boundary_capture(
+                        cache,
+                        edge,
+                        "gdn",
+                        (mx.contiguous(conv_stream[:, edge : edge + n_keep, :]), state),
+                    )
+                seg_start = edge
+            out = mx.concatenate(pieces, axis=1)
+        else:
+            out, state = gated_delta_update(
+                q,
+                k,
+                v,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                state,
+                mask,
+                use_kernel=not self.training,
+            )
+
+        if cache is not None:
+            cache[1] = state
+            cache.advance(S)
+        return out
+
+    def forward_packed(
+        self,
+        inputs: mx.array,
+        spans: Sequence[tuple[int, int]],
+        caches: Sequence[Optional[Any]],
+    ) -> mx.array:
+        """Packed multi-request GDN: 1x shared input/output GEMMs, per-span recurrence."""
+        B, T_total, _ = inputs.shape
+        if B != 1:
+            raise ValueError(f"GatedDeltaNet.forward_packed expects B=1 packed sequence, got B={B}")
+        fused_in = getattr(self, "in_proj_fused", None)
+        if fused_in is not None:
+            qkv_all, z_all, b_all, a_all = fused_in(inputs)
+            z_all = z_all.reshape(1, T_total, self.num_v_heads, self.head_v_dim)
+        else:
+            qkv_all = _linear(self.in_proj_qkv, inputs)
+            z_all = _linear(self.in_proj_z, inputs).reshape(
+                1, T_total, self.num_v_heads, self.head_v_dim
+            )
+            b_all = self.in_proj_b(inputs)
+            a_all = self.in_proj_a(inputs)
+
+        out_parts: list[mx.array] = []
+        for (s_r, e_r), c_r in zip(spans, caches):
+            out_r = self._run_recurrence_from_projs(
+                qkv_all[:, s_r:e_r, :],
+                b_all[:, s_r:e_r, :],
+                a_all[:, s_r:e_r, :],
+                None,
+                c_r,
+            )
+            out_parts.append(out_r)
+        out_all = out_parts[0] if len(out_parts) == 1 else mx.concatenate(out_parts, axis=1)
+        out_all = self.norm(out_all, z_all)
+        return _linear(self.out_proj, out_all.reshape(1, T_total, -1))
+
     def _fused_conv_norm_applies(self, B, S, mask, cache) -> bool:
         if B != 1 or S != 1 or mask is not None or cache is None:
             return False
@@ -6504,6 +6688,17 @@ class QSACache:
         self._cow_parked_tail_only = True
         return True
 
+    def estimated_materialized_nbytes(self) -> int:
+        """Projected dense byte footprint once any parked COW prefix pages materialize."""
+        total = int(self.nbytes)
+        if not self._cow_parked_tail_only or not self._cow_prefix_pages:
+            return total
+        for page in self._cow_prefix_pages:
+            for buf in (page.keys, page.values, page.raw_keys, page.pooled):
+                if buf is not None:
+                    total += int(buf.nbytes)
+        return total
+
     @property
     def offset(self) -> int:
         return self.kv.offset
@@ -7665,6 +7860,22 @@ def _bucket_pool_cap(needed: int, *, min_bucket: int = 64) -> int:
     return qwen4_paged_pool_cap(needed, min_bucket=min_bucket)
 
 
+def _stable_pool_cap(needed: int, *, native_bucketed: bool = False) -> int:
+    """Stable bucketed pool cap avoiding exact->bucket double-copies on build/join.
+
+    Uses 64-page steps matching ``qwen4_paged_pool_cap`` once ``needed > 32`` or
+    ``native_bucketed`` is set, and small power-of-2 buckets (8, 16, 32) for tiny
+    short-context cohorts so paged pools still stay smaller than dense slabs.
+    """
+    n = max(1, int(needed))
+    if native_bucketed or n > 32:
+        return _bucket_pool_cap(n)
+    cap = 8
+    while cap < n:
+        cap <<= 1
+    return cap
+
+
 def _bucket_max_pages(needed: int, *, min_bucket: int = 16) -> int:
     """Geometrically bucket paged page_table width (16, 32, 64, 128, ...)."""
     n = max(1, int(needed))
@@ -7718,6 +7929,22 @@ class PagedBatchedQSACache(BatchedQSACache):
         self._page_table_bucket_cache: dict[tuple[int, int, tuple[int, ...]], mx.array] = {}
         self._scratch_pids: list[int] = []
         self._native_bucketed: bool = False
+
+    @property
+    def pool_cap(self) -> int:
+        return int(self._pool_cap)
+
+    @property
+    def slot_offsets(self) -> list[int]:
+        return self.offsets
+
+    @property
+    def slot_num_pages(self) -> list[int]:
+        return [len(p) for p in self._slot_pages]
+
+    @property
+    def page_table(self) -> mx.array:
+        return self.page_table_array()
 
     def _invalidate_page_table(self) -> None:
         self._page_table_cache = None
@@ -8316,7 +8543,14 @@ class PagedBatchedQSACache(BatchedQSACache):
             total_s = (off_s + pg - 1) // pg if off_s > 0 else 1
             needed_pages += max(0, total_s - n_shared)
         if needed_pages > out._pool_cap:
-            out._grow_pool(needed_pages, exact=True)
+            use_native_bucket = bool(
+                out._native_bucketed
+                or (existing is not None and isinstance(existing, PagedBatchedQSACache))
+            )
+            target_cap = _stable_pool_cap(needed_pages, native_bucketed=use_native_bucket)
+            if target_cap >= 64:
+                out._native_bucketed = True
+            out._grow_pool(target_cap, exact=True)
 
         if existing is not None and not isinstance(existing, PagedBatchedQSACache):
             for b_prev in range(previous):
@@ -8434,18 +8668,13 @@ class PagedBatchedQSACache(BatchedQSACache):
             out._cow_prefix_pages = cow_pages
         return out
 
-    def drop_slots(
+    def _compact_slots(
         self,
-        keep_indices: Sequence[int],
+        keep: Sequence[int],
         *,
-        reserved: int = 0,
-        verify_width: int = 1,
+        bucket_pool: Optional[bool] = None,
     ) -> "PagedBatchedQSACache":
-        """Compact pool to retain only physical pages referenced by ``keep_indices``."""
-
-        keep = [int(i) for i in keep_indices]
-        if not keep:
-            raise ValueError("keep_indices must be non-empty")
+        """Physically compact pool buffers to retain only pages referenced by ``keep``."""
         out = PagedBatchedQSACache(len(keep), compress_ratio=self.ratio, page_size=self.page_size)
         if self._vision_rows is not None:
             out._bind_vision_rows([self._vision_rows[i] for i in keep])
@@ -8470,39 +8699,21 @@ class PagedBatchedQSACache(BatchedQSACache):
         if ordered_old:
             idx_arr = mx.array(ordered_old, dtype=mx.int32)
             n_kept = len(ordered_old)
-            target_cap = _bucket_pool_cap(n_kept) if self._native_bucketed else n_kept
+            use_bucket = self._native_bucketed if bucket_pool is None else bool(bucket_pool)
+            target_cap = _bucket_pool_cap(n_kept) if use_bucket else n_kept
             pad_pages = max(0, target_cap - n_kept)
-            if self.k_pages is not None:
-                taken = mx.take(self.k_pages, idx_arr, axis=0)
-                out.k_pages = (
-                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
-                    if pad_pages > 0
-                    else taken
-                )
-            if self.v_pages is not None:
-                taken = mx.take(self.v_pages, idx_arr, axis=0)
-                out.v_pages = (
-                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
-                    if pad_pages > 0
-                    else taken
-                )
-            if self.raw_pages is not None:
-                taken = mx.take(self.raw_pages, idx_arr, axis=0)
-                out.raw_pages = (
-                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
-                    if pad_pages > 0
-                    else taken
-                )
-            if self.pooled_pages is not None:
-                taken = mx.take(self.pooled_pages, idx_arr, axis=0)
-                out.pooled_pages = (
-                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
-                    if pad_pages > 0
-                    else taken
-                )
+            for attr in ("k_pages", "v_pages", "raw_pages", "pooled_pages"):
+                src_buf = getattr(self, attr)
+                if src_buf is not None:
+                    taken = mx.take(src_buf, idx_arr, axis=0)
+                    if pad_pages > 0:
+                        pad_width = [(0, pad_pages)] + [(0, 0)] * (taken.ndim - 1)
+                        setattr(out, attr, mx.pad(taken, pad_width))
+                    else:
+                        setattr(out, attr, taken)
             out._pool_cap = target_cap
             out._pool_used = n_kept
-            out._native_bucketed = bool(self._native_bucketed)
+            out._native_bucketed = bool(use_bucket)
             out._page_refcounts = [0] * n_kept
             out._page_immutable = [False] * n_kept
             for new_pid, old_pid in enumerate(ordered_old):
@@ -8518,6 +8729,74 @@ class PagedBatchedQSACache(BatchedQSACache):
                 for new_pid in mapped:
                     out._page_refcounts[new_pid] += 1
         out._slot_pages = new_slot_pages
+        out._invalidate_page_table()
+        return out
+
+    def compact(self, *, bucket_pool: Optional[bool] = None) -> "PagedBatchedQSACache":
+        """Explicitly compact pool backing tensors (for memory-pressure reclaim)."""
+        return self._compact_slots(list(range(self.batch_size)), bucket_pool=bucket_pool)
+
+    def drop_slots(
+        self,
+        keep_indices: Sequence[int],
+        *,
+        reserved: int = 0,
+        verify_width: int = 1,
+        compact: bool = False,
+    ) -> "PagedBatchedQSACache":
+        """Drop finished slots in O(1) via free-list recycling with stable ``pool_cap``.
+
+        Returns dropped slots' private pages to ``_free_pages`` and decrements
+        refcounts on shared COW pages without copying or compacting ``k_pages`` /
+        ``v_pages`` / ``raw_pages`` / ``pooled_pages``. Pass ``compact=True`` (or
+        call ``compact()``) only when explicitly reclaiming memory under pressure.
+        """
+
+        keep = [int(i) for i in keep_indices]
+        if not keep:
+            raise ValueError("keep_indices must be non-empty")
+        if any(i < 0 or i >= self.batch_size for i in keep):
+            raise IndexError(f"keep_indices {keep} out of range [0, {self.batch_size})")
+        if compact:
+            return self._compact_slots(keep)
+
+        out = PagedBatchedQSACache(len(keep), compress_ratio=self.ratio, page_size=self.page_size)
+        if self._vision_rows is not None:
+            out._bind_vision_rows([self._vision_rows[i] for i in keep])
+        out.offsets = [self.offsets[i] for i in keep]
+        out.pooled_lens = [self.pooled_lens[i] for i in keep]
+        out.indexer_budget = self.indexer_budget
+
+        # Reuse backing pool arrays in O(1) with stable _pool_cap (zero tensor copies).
+        out.k_pages = self.k_pages
+        out.v_pages = self.v_pages
+        out.raw_pages = self.raw_pages
+        out.pooled_pages = self.pooled_pages
+        out._pool_cap = self._pool_cap
+        out._pool_used = self._pool_used
+        out._native_bucketed = bool(self._native_bucketed)
+        out._free_pages = list(self._free_pages)
+        out._page_refcounts = list(self._page_refcounts)
+        out._page_immutable = list(self._page_immutable)
+        out._shared_key_to_pid = dict(self._shared_key_to_pid)
+        out._pid_to_shared_key = dict(self._pid_to_shared_key)
+        out._shared_key_to_page = dict(self._shared_key_to_page)
+        out._scratch_pids = list(self._scratch_pids)
+        out._slot_pages = [list(self._slot_pages[i]) for i in keep]
+
+        keep_counts: dict[int, int] = {}
+        for i in keep:
+            keep_counts[i] = keep_counts.get(i, 0) + 1
+        for b in range(self.batch_size):
+            delta = keep_counts.get(b, 0) - 1
+            if delta < 0:
+                for pid in self._slot_pages[b]:
+                    for _ in range(-delta):
+                        out._release_page_ref(pid)
+            elif delta > 0:
+                for pid in self._slot_pages[b]:
+                    if 0 <= pid < len(out._page_refcounts):
+                        out._page_refcounts[pid] += delta
         out._invalidate_page_table()
         return out
 
@@ -8567,6 +8846,65 @@ class PagedBatchedQSACache(BatchedQSACache):
             if buf is not None:
                 total += buf.nbytes
         return total
+
+    @property
+    def live_nbytes(self) -> int:
+        """Resident byte share backing live + scratch pages (excluding retained free-list slack)."""
+        cap = int(self._pool_cap)
+        if cap <= 0:
+            return 0
+        live = min(cap, int(self.total_live_pages) + len(self._scratch_pids))
+        return int(self.nbytes) * live // cap
+
+    @property
+    def compacted_pool_cap(self) -> int:
+        """Pool page capacity after ``compact()``."""
+        live = int(self.total_live_pages)
+        if live <= 0:
+            return 0
+        if self._native_bucketed:
+            return _bucket_pool_cap(live)
+        return live
+
+    @property
+    def reclaimable_free_pages(self) -> int:
+        """Number of backing pages that ``compact()`` can reclaim right now."""
+        return max(0, int(self._pool_cap) - int(self.compacted_pool_cap))
+
+    @property
+    def reclaimable_compact_nbytes(self) -> int:
+        """Byte savings recoverable by calling ``compact()``."""
+        cap = int(self._pool_cap)
+        reclaim = int(self.reclaimable_free_pages)
+        if cap <= 0 or reclaim <= 0:
+            return 0
+        return int(self.nbytes) * reclaim // cap
+
+    @property
+    def compact_transient_nbytes(self) -> int:
+        """Peak extra bytes required while compacting one layer (output + gather/pad scratch)."""
+        cap = int(self._pool_cap)
+        if cap <= 0 or int(self.reclaimable_free_pages) <= 0:
+            return 0
+        live = int(self.total_live_pages)
+        target = int(self.compacted_pool_cap)
+        if target <= 0:
+            return 0
+        pad_pages = max(0, target - live)
+        accum_out = 0
+        peak = 0
+        for buf in (self.k_pages, self.v_pages, self.raw_pages, self.pooled_pages):
+            if buf is None:
+                continue
+            buf_b = int(buf.nbytes)
+            out_b = buf_b * target // cap
+            if pad_pages > 0:
+                taken_b = buf_b * live // cap
+                peak = max(peak, accum_out + taken_b + out_b)
+            else:
+                peak = max(peak, accum_out + out_b)
+            accum_out += out_b
+        return peak
 
 
 def _merge_arrays_caches(caches: Sequence[ArraysCache]) -> ArraysCache:
@@ -11666,6 +12004,67 @@ class Attention(nn.Module):
     def __call__(self, x: mx.array, cache: QSACache) -> mx.array:
         if isinstance(cache, BatchedQSACache):
             return self._call_batched(x, cache)
+        pre = self._call_single_pre_o_proj(x, cache)
+        return None if pre is None else _linear(self.o_proj, pre)
+
+    def forward_packed(
+        self,
+        x: mx.array,
+        spans: Sequence[tuple[int, int]],
+        caches: Sequence[QSACache],
+        *,
+        rows_targets: Optional[Sequence[int]] = None,
+    ) -> mx.array:
+        """Packed multi-request QSA: 1x shared QKV/indexer/O GEMMs, per-span attention & cache."""
+        B, T_total, _ = x.shape
+        if B != 1:
+            raise ValueError(f"Attention.forward_packed expects B=1 packed sequence, got B={B}")
+        fused = getattr(self, "qkv_fused", None)
+        if fused is not None:
+            outs = fused(x)
+            if len(outs) == 4:
+                q_all, k_all, v_all, idx_rows_all = outs
+            else:
+                q_all, k_all, v_all = outs
+                idx_rows_all = None
+        else:
+            q_all = _linear(self.q_proj, x)
+            k_all = _linear(self.k_proj, x)
+            v_all = _linear(self.v_proj, x)
+            idx_rows_all = None
+        if self.indexer is not None and idx_rows_all is None:
+            idx_rows_all = self.indexer.index_qk_proj(x)
+
+        pre_parts: list[mx.array] = []
+        for idx_r, ((s_r, e_r), c_r) in enumerate(zip(spans, caches)):
+            idx_r_arr = None if idx_rows_all is None else idx_rows_all[:, s_r:e_r, :]
+            if rows_targets is not None:
+                row_tgt = max(0, int(rows_targets[idx_r]))
+                row_scope = qsa_rows_target(row_tgt)
+            else:
+                row_scope = contextlib.nullcontext()
+            with row_scope:
+                pre_r = self._call_single_pre_o_proj(
+                    x[:, s_r:e_r, :],
+                    c_r,
+                    pre_qkv=(
+                        q_all[:, s_r:e_r, :],
+                        k_all[:, s_r:e_r, :],
+                        v_all[:, s_r:e_r, :],
+                        idx_r_arr,
+                    ),
+                )
+            pre_parts.append(pre_r)
+        pre_all = pre_parts[0] if len(pre_parts) == 1 else mx.concatenate(pre_parts, axis=1)
+        return _linear(self.o_proj, pre_all)
+
+    def _call_single_pre_o_proj(
+        self,
+        x: mx.array,
+        cache: QSACache,
+        *,
+        pre_qkv: Optional[tuple[mx.array, mx.array, mx.array, Optional[mx.array]]] = None,
+    ) -> Optional[mx.array]:
         B, S, _ = x.shape
         pos_start = cache.offset
         # A fixed-capacity bank (the compiled verify lane) owns its rotary
@@ -11696,30 +12095,38 @@ class Attention(nn.Module):
             and _qsa_draft_rows_wanted(self, x, pos_start + 1)
         )
 
-        fused = getattr(self, "qkv_fused", None)
-        if fused is not None:
-            # One shared-input GEMV replaces q/k/v (+ indexer qk when its
-            # pack precision matches; the v2.10 artifact's 4-bit group-64
-            # indexer can therefore join this dispatch). Row-concat is
-            # bit-exact per row; MTPLX_FUSED_QSA_QKV sanitize fusion.
-            outs = fused(x)
-            if len(outs) == 4:
-                q, k, v, idx_rows = outs
-            else:
-                q, k, v = outs
-                idx_rows = None
+        if pre_qkv is not None:
+            q, k, v, idx_rows = pre_qkv
             sel_mask = (
                 self._indexer_select(x, pos_start, cache, idx_rows, draft_rows)
                 if self.indexer is not None
                 else None
             )
         else:
-            sel_mask = None
-            if self.indexer is not None:
-                sel_mask = self._indexer_select(x, pos_start, cache, None, draft_rows)
-            q = _linear(self.q_proj, x)
-            k = _linear(self.k_proj, x)
-            v = _linear(self.v_proj, x)
+            fused = getattr(self, "qkv_fused", None)
+            if fused is not None:
+                # One shared-input GEMV replaces q/k/v (+ indexer qk when its
+                # pack precision matches; the v2.10 artifact's 4-bit group-64
+                # indexer can therefore join this dispatch). Row-concat is
+                # bit-exact per row; MTPLX_FUSED_QSA_QKV sanitize fusion.
+                outs = fused(x)
+                if len(outs) == 4:
+                    q, k, v, idx_rows = outs
+                else:
+                    q, k, v = outs
+                    idx_rows = None
+                sel_mask = (
+                    self._indexer_select(x, pos_start, cache, idx_rows, draft_rows)
+                    if self.indexer is not None
+                    else None
+                )
+            else:
+                sel_mask = None
+                if self.indexer is not None:
+                    sel_mask = self._indexer_select(x, pos_start, cache, None, draft_rows)
+                q = _linear(self.q_proj, x)
+                k = _linear(self.k_proj, x)
+                v = _linear(self.v_proj, x)
 
         q, gate_heads = mx.split(q.reshape(B, S, self.n_heads, -1), 2, axis=-1)
         gate = gate_heads.reshape(B, S, -1)
@@ -11979,8 +12386,8 @@ class Attention(nn.Module):
                 )
                 launch_cuts.engaged("kv_int8_nax_attend")
                 if fuse_gate:
-                    return _linear(self.o_proj, out.reshape(B, S, -1))
-                return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+                    return out.reshape(B, S, -1)
+                return _attention_epilogue([out], gate_heads, gate, B, S)
             if kv_i8 is not None:
                 sel_mask = qsa_draft_rows.dense_mask(blk_ids, tail_start, int(T), self.indexer.ratio)
             else:
@@ -11991,7 +12398,7 @@ class Attention(nn.Module):
                         q, keys, values, blk_ids, tail_start, int(T), self.scale,
                         ratio=self.indexer.ratio,
                     )
-                    return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+                    return _attention_epilogue([out], gate_heads, gate, B, S)
                 launch_cuts.declined(qsa_draft_rows.CUT, "layout")
                 sel_mask = qsa_draft_rows.dense_mask(blk_ids, tail_start, int(T), self.indexer.ratio)
 
@@ -12029,8 +12436,8 @@ class Attention(nn.Module):
                 )
                 launch_cuts.engaged("kv_int8_nax_attend")
                 if fuse_gate:
-                    return _linear(self.o_proj, out.reshape(B, S, -1))
-                return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+                    return out.reshape(B, S, -1)
+                return _attention_epilogue([out], gate_heads, gate, B, S)
             if kv_i8 is not None:
                 from mtplx.kernels import qsa_draft_rows
 
@@ -12054,7 +12461,7 @@ class Attention(nn.Module):
                         compress_ratio=self.indexer.ratio,
                     )
                     out = out.reshape(B, S, -1)
-                    return _linear(self.o_proj, attention_gate(out, gate))
+                    return attention_gate(out, gate)
                 _note_demotion(
                     "qwen4_kernel_capability_fallback",
                     f"qsa_flash_skip declined Hq={self.n_heads}, Hkv={self.n_kv_heads}, "
@@ -12108,7 +12515,7 @@ class Attention(nn.Module):
                         )
                     launch_cuts.engaged("kv_int8_nax_attend")
                     out = chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=2)
-                    return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+                    return _attention_epilogue([out], gate_heads, gate, B, S)
                 sel_mask = _qsa_blocks_to_dense_mask(
                     block_ids,
                     block_valid,
@@ -12284,7 +12691,7 @@ class Attention(nn.Module):
                 )
                 if out is not None:
                     out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
-                    return _linear(self.o_proj, attention_gate(out, gate))
+                    return attention_gate(out, gate)
 
                 # Static unsupported geometry falls back exactly.  Once the
                 # supported kernel is dispatched, failures propagate instead of
@@ -12345,7 +12752,7 @@ class Attention(nn.Module):
                     )
                     launch_cuts.engaged("kv_int8_nax_attend")
                     if fuse_gate:
-                        return _linear(self.o_proj, out.reshape(B, S, -1))
+                        return out.reshape(B, S, -1)
                 else:
                     tile_rows = max(1, int(MAX_Q_LEN))
                     chunks = [
@@ -12430,7 +12837,7 @@ class Attention(nn.Module):
                 win_causal = (win_idx[None, :] <= qpos_w[:, None])[None, None]
                 out_w = _verify_sdpa(q, k_w, v_w, scale=self.scale, mask=win_causal)
                 out = mx.where(use_win, out_w, out)
-            return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+            return _attention_epilogue([out], gate_heads, gate, B, S)
 
         dense_fused_shortcut = (
             isinstance(sel_mask, tuple)
@@ -12467,8 +12874,8 @@ class Attention(nn.Module):
                 )
                 launch_cuts.engaged("kv_int8_nax_attend")
                 if fuse_gate:
-                    return _linear(self.o_proj, out.reshape(B, S, -1))
-                return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+                    return out.reshape(B, S, -1)
+                return _attention_epilogue([out], gate_heads, gate, B, S)
             tile_rows = max(1, int(MAX_Q_LEN))
             chunks = []
             for s0 in range(0, int(S), tile_rows):
@@ -12491,7 +12898,7 @@ class Attention(nn.Module):
                 )
             launch_cuts.engaged("kv_int8_nax_attend")
             out = chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=2)
-            return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+            return _attention_epilogue([out], gate_heads, gate, B, S)
         if (
             kv_i8 is not None
             and sel_mask is not None
@@ -12523,8 +12930,8 @@ class Attention(nn.Module):
             )
             launch_cuts.engaged("kv_int8_nax_attend")
             if fuse_gate:
-                return _linear(self.o_proj, out.reshape(B, S, -1))
-            return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+                return out.reshape(B, S, -1)
+            return _attention_epilogue([out], gate_heads, gate, B, S)
         if kv_i8 is not None and k is None:
             from mtplx.kernels import launch_cuts
 
@@ -12558,7 +12965,7 @@ class Attention(nn.Module):
                     scale=self.scale,
                     kv_len=kv_live,
                 )
-                return _linear(self.o_proj, out)
+                return out
 
         if sel_mask is not None and sel_mask.ndim == 1:
             # QSA gather lane (decode): the indexer returned the selected
@@ -12612,7 +13019,7 @@ class Attention(nn.Module):
                 _VERIFY_SDPA_AS_PARTS.reset(token)
         else:
             parts = [_verify_sdpa(q, k, v, scale=self.scale, mask=mask)]
-        return _linear(self.o_proj, _attention_epilogue(parts, gate_heads, gate, B, S))
+        return _attention_epilogue(parts, gate_heads, gate, B, S)
 
 
 _MASK64 = (1 << 64) - 1
@@ -15572,6 +15979,92 @@ class PLELayer(nn.Module):
         ple_out = gated + self._short_conv(self.norm_conv(gated), cache, capture)
         return (hidden + ple_out) if add_to_hidden else ple_out
 
+    def forward_packed(
+        self,
+        hidden: mx.array,
+        input_ids: mx.array,
+        spans: Sequence[tuple[int, int]],
+        caches: Sequence[Optional[ArraysCache]],
+        *,
+        add_to_hidden: bool = False,
+    ) -> mx.array:
+        """Packed multi-request PLE: 1x shared projections/gating, per-span n-gram & conv."""
+        B, T_total, _ = hidden.shape
+        if B != 1:
+            raise ValueError(f"PLELayer.forward_packed expects B=1 packed sequence, got B={B}")
+        ple_emb = self.ple_embedding
+        sidecar = getattr(getattr(ple_emb, "ngram_embedding", None), "_sidecar", None)
+        emb: Optional[mx.array] = None
+        if (
+            getattr(ple_emb, "_gpu_ple_table", None) is None
+            and sidecar is not None
+            and os.environ.get("MTPLX_NGRAM_STAGE", "1") != "0"
+        ):
+            try:
+                import numpy as np
+
+                ids_np = np.asarray(input_ids, dtype=np.int64)
+                row_chunks: list[Any] = []
+                new_hists: list[Any] = []
+                for (s_r, e_r), c_r in zip(spans, caches):
+                    ids_r_np = ids_np[:, s_r:e_r]
+                    if c_r is not None and c_r[self.NGRAM_IDX] is not None:
+                        prev_np = np.asarray(c_r[self.NGRAM_IDX], dtype=np.int64)
+                    else:
+                        prev_np = np.full(
+                            (1, int(ple_emb.context_len)),
+                            int(ple_emb.eos_id),
+                            dtype=np.int64,
+                        )
+                    rows_r, new_hist_r = ple_emb._rows_np(ids_r_np, prev_np)
+                    row_chunks.append(rows_r.reshape(-1))
+                    new_hists.append(new_hist_r)
+                flat_all = (
+                    row_chunks[0]
+                    if len(row_chunks) == 1
+                    else np.concatenate(row_chunks, axis=0)
+                )
+                emb = sidecar.gather_np(flat_all).reshape(1, T_total, -1)
+                for c_r, new_hist_r in zip(caches, new_hists):
+                    if c_r is not None:
+                        c_r[self.NGRAM_IDX] = mx.array(new_hist_r)
+            except Exception:
+                emb = None
+        if emb is None:
+            emb_parts = [
+                ple_emb(input_ids[:, s_r:e_r], c_r, self.NGRAM_IDX)
+                for (s_r, e_r), c_r in zip(spans, caches)
+            ]
+            emb = emb_parts[0] if len(emb_parts) == 1 else mx.concatenate(emb_parts, axis=1)
+        emb = emb.astype(hidden.dtype)
+
+        key = self.norm_key(self.key_proj(emb))
+        key = key.reshape(1, T_total, self.hc_count, self.hidden_size)
+        value = self.value_proj(emb)
+        query = self.norm_query(hidden)
+        query = query.reshape(1, T_total, self.hc_count, self.hidden_size)
+        gate = (key * query).sum(axis=-1, keepdims=True) / math.sqrt(self.hidden_size)
+        gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
+        gated = attention_gate(value[..., None, :], gate).reshape(*hidden.shape)
+        normed_gated = self.norm_conv(gated)
+        conv_parts = [
+            self._short_conv(normed_gated[:, s_r:e_r, :], c_r)
+            for (s_r, e_r), c_r in zip(spans, caches)
+        ]
+        conv_all = conv_parts[0] if len(conv_parts) == 1 else mx.concatenate(conv_parts, axis=1)
+        ple_out = gated + conv_all
+        return (hidden + ple_out) if add_to_hidden else ple_out
+
+
+@dataclass(frozen=True)
+class PackedPrefillSpan:
+    """One request's contiguous ``[start, end)`` slice inside a packed ``(1, T_total)`` prefill."""
+
+    start: int
+    end: int
+    is_final_chunk: bool = True
+    rows_target: int = 0
+
 
 _DEFERRED_COMBINE_CLS_CACHE: "weakref.WeakKeyDictionary[type, bool]" = (
     weakref.WeakKeyDictionary()
@@ -15706,6 +16199,73 @@ class DecoderLayer(nn.Module):
             hidden = hidden + self.ple(hidden, input_ids, cache)
         mixed, _hyper, _inject = self.attn_hyper_connection(hidden)
         self.linear_attn(mixed, ssm_mask, cache)
+
+    def forward_packed(
+        self,
+        hidden: mx.array,
+        *,
+        input_ids: mx.array,
+        spans: Sequence[tuple[int, int]],
+        caches: Sequence[Any],
+        rows_targets: Optional[Sequence[int]] = None,
+        pending=None,
+        defer_combine: bool = False,
+    ):
+        """Packed multi-request layer forward: 1x HC/MoE GEMMs, per-span QSA/GDN/PLE."""
+        if "ple" in self:
+            if pending is not None:
+                hidden = _hyper_residual_write(hidden, *pending)
+                pending = None
+                _record_deferred_combine_event("flushes_ple")
+            if type(self.ple) is PLELayer:
+                hidden = self.ple.forward_packed(
+                    hidden, input_ids, spans, caches, add_to_hidden=True
+                )
+            else:
+                parts = [
+                    hidden[:, s_r:e_r, :]
+                    + self.ple(hidden[:, s_r:e_r, :], input_ids[:, s_r:e_r], c_r)
+                    for (s_r, e_r), c_r in zip(spans, caches)
+                ]
+                hidden = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
+
+        mixed, hyper, inject = self.attn_hyper_connection(hidden, pending=pending)
+        if self.is_linear:
+            block_out = self.linear_attn.forward_packed(mixed, spans, caches)
+        else:
+            block_out = self.self_attn.forward_packed(
+                mixed, spans, caches, rows_targets=rows_targets
+            )
+        mixed, hyper, inject = self.mlp_hyper_connection(
+            hyper, pending=(block_out, inject)
+        )
+        if getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
+            rows = int(mixed.size // mixed.shape[-1])
+            if 1 <= rows <= 64:
+                from mtplx.kernels import moe_grouped_verify
+
+                if moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
+                    down_mode = getattr(
+                        self.mlp, "_mtplx_moe_grouped_down_mode", "auto"
+                    )
+                    if defer_combine:
+                        block_out = moe_grouped_verify.forward(
+                            self.mlp,
+                            mixed,
+                            down_mode=down_mode,
+                        )
+                        return hyper, (block_out, inject)
+                    return moe_grouped_verify.forward(
+                        self.mlp,
+                        mixed,
+                        hyper,
+                        inject,
+                        down_mode=down_mode,
+                    )
+        block_out = self.mlp(mixed)
+        if defer_combine:
+            return hyper, (block_out, inject)
+        return _hyper_residual_write(hyper, block_out, inject)
 
 
 def _resolve_split_vocab_spec(split_vocab: Optional[Dict[str, Any]], suffix: str):
@@ -16191,6 +16751,117 @@ class Qwen4ExpTextModel(nn.Module):
         if taps is not None and taps.get("_reduced") and (len(self.layers) - 1) in taps:
             taps[len(self.layers) - 1] = mixed_final
         return mixed_final
+
+    def forward_packed_prefill(
+        self,
+        token_ids_1d: mx.array,
+        spans: Sequence[tuple[int, int] | PackedPrefillSpan],
+        caches: Sequence[Sequence[Any]],
+    ) -> mx.array:
+        """Concatenated multi-request prefill returning pre-mixer widened stream ``[1, T_total, hc*H]``."""
+        if qwen4_opdiet_enabled("rope"):
+            with _rope_table_scope():
+                return self._forward_packed_prefill(token_ids_1d, spans, caches)
+        return self._forward_packed_prefill(token_ids_1d, spans, caches)
+
+    def _forward_packed_prefill(
+        self,
+        token_ids_1d: mx.array,
+        spans: Sequence[tuple[int, int] | PackedPrefillSpan],
+        caches: Sequence[Sequence[Any]],
+    ) -> mx.array:
+        inputs = token_ids_1d.reshape(1, -1)
+        t_total = int(inputs.shape[1])
+        span_pairs: list[tuple[int, int]] = []
+        rows_targets_list: list[int] = []
+        cursor = 0
+        for sp in spans:
+            if isinstance(sp, PackedPrefillSpan):
+                s_r, e_r = int(sp.start), int(sp.end)
+                rows_targets_list.append(max(0, int(sp.rows_target)))
+            else:
+                s_r, e_r = int(sp[0]), int(sp[1])
+                rows_targets_list.append(0)
+            if s_r != cursor or e_r <= s_r or e_r > t_total:
+                raise ValueError(
+                    f"Packed prefill spans must be contiguous non-empty covering [0, {t_total}), got {(s_r, e_r)} at cursor {cursor}"
+                )
+            span_pairs.append((s_r, e_r))
+            cursor = e_r
+        rows_targets = rows_targets_list if any(t > 0 for t in rows_targets_list) else None
+        if cursor != t_total or not span_pairs:
+            raise ValueError(f"Packed prefill spans cover {cursor} tokens, expected {t_total}")
+        if len(caches) != len(span_pairs):
+            raise ValueError(f"Expected {len(span_pairs)} per-request caches, got {len(caches)}")
+        n_layers = len(self.layers)
+        for idx_c, c_list in enumerate(caches):
+            if len(c_list) != n_layers:
+                raise ValueError(f"Cache {idx_c} has {len(c_list)} layers, expected {n_layers}")
+
+        h = mx.tile(self.embed_tokens(inputs), (1, 1, self.args.hc_count))
+        max_kv_offset = max((_cache_kv_offset_int(c) for c in caches), default=0)
+        midloop = _prefill_midloop_eval_layers(t_total, kv_offset=max_kv_offset)
+        midloop_sync = bool(
+            midloop and _prefill_midloop_sync_required(kv_offset=max_kv_offset)
+        )
+        last = n_layers - 1
+        defer_active = (
+            _deferred_combine_enabled()
+            and _is_gpu_metal_context()
+            and h.dtype in (mx.bfloat16, mx.float16)
+            and 1 <= t_total <= 8192
+        )
+        pending = None
+        for index, layer in enumerate(self.layers):
+            layer_caches = [c[index] for c in caches]
+            layer_has_ple = getattr(layer, "ple", None) is not None
+            if pending is not None and (layer_has_ple or not _layer_supports_deferred_combine(layer)):
+                h = _hyper_residual_write(h, *pending)
+                pending = None
+                _record_deferred_combine_event(
+                    "flushes_ple" if layer_has_ple else "flushes_boundary"
+                )
+            next_layer = self.layers[index + 1] if index < last else None
+            next_has_ple = (
+                next_layer is not None and getattr(next_layer, "ple", None) is not None
+            )
+            midloop_flush = bool(midloop and index < last and (index + 1) % midloop == 0)
+            layer_is_base = _layer_supports_deferred_combine(layer)
+            can_defer = (
+                defer_active
+                and layer_is_base
+                and index < last
+                and _layer_supports_deferred_combine(next_layer)
+                and not next_has_ple
+                and not midloop_flush
+            )
+            out_l = layer.forward_packed(
+                h,
+                input_ids=inputs,
+                spans=span_pairs,
+                caches=layer_caches,
+                rows_targets=rows_targets,
+                pending=pending,
+                defer_combine=can_defer,
+            )
+            if can_defer:
+                h, pending = out_l
+            else:
+                h, pending = out_l, None
+            if midloop_flush:
+                flush_fn = mx.eval if midloop_sync else mx.async_eval
+                state_arrs: list[Any] = []
+                for c in caches:
+                    state_arrs.extend(_midloop_state_arrays(c[index + 1 - midloop : index + 1]))
+                flush_fn(h, *state_arrs)
+        if pending is not None:
+            h = _hyper_residual_write(h, *pending)
+            pending = None
+            _record_deferred_combine_event("flushes_final")
+        elif defer_active and self.layers:
+            _record_deferred_combine_event("flushes_final")
+        self._last_widened = h
+        return h
 
     # ---- compiled GDN decode runs ----------------------------------------
     # The qL=1 decode step is CPU-dispatch-bound: ~20.8ms of Python graph
@@ -17042,6 +17713,47 @@ class TextModel(nn.Module):
             return self.model.embed_tokens.as_linear(h)
         return _linear(self.lm_head, h)
 
+    def forward_packed_prefill(
+        self,
+        token_ids_1d: mx.array,
+        spans: Sequence[tuple[int, int] | PackedPrefillSpan],
+        caches: Sequence[Sequence[Any]],
+        *,
+        is_final: Optional[Sequence[bool]] = None,
+        return_hidden: bool = False,
+    ):
+        """Packed multi-request prefill computing LM-head logits ONLY on final-chunk spans.
+
+        Returns ``logits_by_span`` (list of ``[1, 1, V]`` or ``None`` for non-final spans),
+        or ``(logits_by_span, widened_by_span)`` when ``return_hidden=True``.
+        """
+        span_pairs: list[tuple[int, int]] = []
+        final_flags: list[bool] = []
+        for idx, sp in enumerate(spans):
+            if isinstance(sp, PackedPrefillSpan):
+                span_pairs.append((int(sp.start), int(sp.end)))
+                final_flags.append(bool(sp.is_final_chunk) if is_final is None else bool(is_final[idx]))
+            else:
+                span_pairs.append((int(sp[0]), int(sp[1])))
+                final_flags.append(True if is_final is None else bool(is_final[idx]))
+        if is_final is not None and len(is_final) != len(span_pairs):
+            raise ValueError(f"is_final length {len(is_final)} != spans length {len(span_pairs)}")
+
+        widened = self.model.forward_packed_prefill(token_ids_1d, spans, caches)
+        final_slots = [idx for idx, fin in enumerate(final_flags) if fin]
+        logits_by_span: list[Optional[mx.array]] = [None] * len(span_pairs)
+        if final_slots:
+            gather_idx = mx.array([span_pairs[idx][1] - 1 for idx in final_slots], dtype=mx.int32)
+            h_final = mx.take(widened, gather_idx, axis=1)
+            mixed_final = self.model.hyper_connection_mixer(h_final)
+            logits_final = self._head_logits(mixed_final)
+            for out_k, slot_idx in enumerate(final_slots):
+                logits_by_span[slot_idx] = logits_final[:, out_k : out_k + 1, :]
+        if return_hidden:
+            widened_by_span = [widened[:, s_r:e_r, :] for s_r, e_r in span_pairs]
+            return logits_by_span, widened_by_span
+        return logits_by_span
+
     def _mtplx_bind_draft_lm_head(self, head) -> None:
         """Bind the native MTP proposal head once at construction."""
 
@@ -17380,6 +18092,24 @@ class Model(nn.Module):
 
     def make_cache(self):
         return self.language_model.make_cache()
+
+    def forward_packed_prefill(
+        self,
+        token_ids_1d: mx.array,
+        spans: Sequence[tuple[int, int] | PackedPrefillSpan],
+        caches: Sequence[Sequence[Any]],
+        *,
+        is_final: Optional[Sequence[bool]] = None,
+        return_hidden: bool = False,
+    ):
+        """Packed multi-request prefill delegating directly to ``language_model``."""
+        return self.language_model.forward_packed_prefill(
+            token_ids_1d,
+            spans,
+            caches,
+            is_final=is_final,
+            return_hidden=return_hidden,
+        )
 
     @staticmethod
     def _resolve_packed_expert_layout(

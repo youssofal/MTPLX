@@ -3398,3 +3398,221 @@ def test_qwen4_driver_partial_warm_restore_yields_under_budget_and_skips_solo_ti
             assert len(yield_checks) == 1
     finally:
         mx.set_default_device(prev_dev)
+
+
+def test_wide_24_client_real_packed_prefill_keeps_decode_gaps_under_250ms() -> None:
+    """Real packed prefill bridge keeps 24-client decode gaps < 250 ms with nonzero packed batches."""
+    import threading
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import mlx.core as mx
+    from mlx_lm.models.cache import ArraysCache, KVCache
+
+    from mtplx.batching.admission import Qwen4PagedCapacity
+    from mtplx.batching.v3_scheduler import Qwen4ConcurrentBatchCoordinator
+    from mtplx.memory_plan import GIB, ModelMemoryProfile
+    from mtplx.server import openai as srv
+    from mtplx.session_bank import SessionBank
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        def _moe35b_prefill_s(tokens: int, kv_len: int) -> float:
+            depth = 1.0 + (kv_len / 128_000.0) * 0.45
+            return (0.050 + 0.00018 * float(tokens)) * depth
+
+        def _moe35b_decode_s(batch_size: int) -> float:
+            return 0.020 if batch_size <= 1 else (0.016 + 0.0055 * float(batch_size))
+
+        dev_m5 = device_work_profile_for_chip("Apple M5 Max", gpu_cores=40)
+        moe_profile = ModelMemoryProfile(
+            model_weights_bytes=int(36.7 * GIB),
+            block_drafter_bytes=488_131_072,
+            has_mtp=True,
+            config={
+                "model_type": "qwen4_moe",
+                "text_config": {
+                    "model_type": "qwen4_moe_text",
+                    "hidden_size": 2048,
+                    "num_hidden_layers": 40,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "num_experts": 256,
+                    "num_experts_per_tok": 8,
+                },
+            },
+        )
+        cfg_moe = V3SchedulerConfig.from_memory_plan(
+            ram_gb=128,
+            model_profile=moe_profile,
+            context_len=32_768,
+            device_profile=dev_m5,
+            enable_cow_prefix=True,
+        )
+
+        for width in (4, 1):
+            clock = _FakeClock()
+            decode_times: dict[str, list[float]] = {}
+
+            class _PackedDecodeHooks:
+                def decode_microbatch(self, microbatch, *, contexts):
+                    clock.advance(_moe35b_decode_s(len(microbatch.slots)))
+                    out = []
+                    for s in microbatch.slots:
+                        decode_times.setdefault(s.request_id, []).append(clock.t)
+                        gen = min(width, max(1, s.max_tokens - s.tokens_generated))
+                        fin = (s.tokens_generated + gen) >= s.max_tokens
+                        out.append(
+                            V3DecodeStepResult(
+                                slot_id=s.slot_id,
+                                generated_tokens=gen,
+                                accepted_draft_tokens=max(0, gen - 1),
+                                finished=fin,
+                                stop_reason=StopReason.MAX_TOKENS if fin else StopReason.NONE,
+                            )
+                        )
+                    return out
+
+                def postcommit(self, slot, *, context):
+                    return None
+
+            hooks = _PackedDecodeHooks()
+            sched = V3ContinuousScheduler(config=replace(cfg_moe, max_lanes=24), hooks=hooks, clock=clock)
+            sched.qwen4_capacity = Qwen4PagedCapacity(
+                bytes_per_row=27588,
+                fixed_bytes=199458816,
+                budget_bytes=69424119808,
+                context_rows=1052672,
+                growth_guard=lambda _p, _s: True,
+                has_mtp=True,
+                ar_cutoff_batch=6,
+            )
+
+            class _SyntheticModel:
+                model = SimpleNamespace(
+                    embed_tokens=lambda ids: mx.zeros((*ids.shape, 8)), _last_widened=None
+                )
+
+                def make_cache(self):
+                    return [KVCache(), ArraysCache(size=2)]
+
+                def __call__(self, x, cache, **_kw):
+                    start = int(cache[0].offset)
+                    cache[0].offset += int(x.shape[1])
+                    clock.advance(_moe35b_prefill_s(int(x.shape[1]), start))
+                    return mx.zeros((1, int(x.shape[1]), 16))
+
+                def forward_packed_prefill(self, ids, parts, caches, return_hidden):
+                    starts = []
+                    for c, p in zip(caches, parts):
+                        starts.append(int(c[0].offset))
+                        c[0].offset += int(p.end - p.start)
+                    clock.advance(_moe35b_prefill_s(len(ids), max(starts)))
+                    logits = [mx.zeros((1, 1, 16)) if p.is_final_chunk else None for p in parts]
+                    if return_hidden:
+                        return logits, [mx.zeros((1, p.end - p.start, 8)) for p in parts]
+                    return logits
+
+            model = _SyntheticModel()
+            state = SimpleNamespace(
+                runtime=SimpleNamespace(
+                    model=model,
+                    model_path="qwen4",
+                    mtp_enabled=False,
+                    qwen4_fixed_m4_compiled_verify=False,
+                ),
+                args=SimpleNamespace(
+                    generation_mode="ar",
+                    preserve_thinking="on",
+                    strip_assistant_reasoning_history=False,
+                ),
+                lock=threading.Lock(),
+                sessions=None,
+                session_bank=SessionBank(),
+                v3_scheduler=SimpleNamespace(scheduler=sched),
+            )
+            drv = srv._Qwen4BatchedExecutionDriver(state, model, model)
+
+            def _fake_restore(*, slot, **_kw):
+                c = model.make_cache()
+                c[0].offset = 13_674
+                clock.advance(0.050)
+                return (
+                    SimpleNamespace(
+                        cache=c,
+                        logits=None,
+                        hidden=None,
+                        mtp_history_cache=None,
+                        entry=SimpleNamespace(gdn_boundaries=(), has_recurrent=False),
+                        cache_source="ram",
+                        restore_mode="clone",
+                    ),
+                    13_674,
+                )
+
+            drv._restore_v3_best_prefix = _fake_restore
+            coord = Qwen4ConcurrentBatchCoordinator(
+                prefill_fn=drv.prefill_fn,
+                prefill_packed_fn=drv.prefill_packed_fn,
+                batched_decode_fn=drv.batched_decode_fn,
+                free_slot_state_fn=drv.free_slot_state_fn,
+            )
+            bridge = object.__new__(srv._ServerV3SchedulerHooks)
+            bridge.state = state
+            bridge.qwen4_coordinator = coord
+            bridge.qwen4_driver = drv
+
+            def _note(slot, res):
+                if res.first_token_emitted:
+                    decode_times.setdefault(slot.request_id, []).append(clock.t)
+                return res
+
+            def _packed(batch):
+                res_map = bridge.prefill_packed_batch(batch)
+                for sl in batch.slots:
+                    if sl.slot_id in res_map:
+                        _note(sl, res_map[sl.slot_id])
+                return res_map
+
+            hooks.prefill_chunk = lambda slot, **kw: _note(slot, bridge.prefill_chunk(slot, **kw))
+            hooks.supports_packed_prefill = bridge.supports_packed_prefill
+            hooks.prefill_packed_batch = _packed
+
+            slots = [
+                sched.submit(
+                    V3RequestSpec(
+                        request_id=f"pw_{i}",
+                        shared_prefix_tokens=13_470,
+                        prompt_ids=[42] * 13_470 + [100 + i] * (13_674 + 553 - 13_470),
+                        max_tokens=128,
+                        verify_width=width,
+                        metadata={
+                            "generation_kwargs": {
+                                "commit_prompt_prefix_to_bank": False,
+                                "commit_final_state_to_bank": False,
+                                "capture_final_state": False,
+                            }
+                        },
+                    )
+                )
+                for i in range(24)
+            ]
+            with patch.object(
+                srv, "time", SimpleNamespace(perf_counter=clock, monotonic=clock)
+            ):
+                sched.run_until_idle()
+            assert drv.packed_prefill_batches > 0
+            assert all(s.is_terminal and s.error is None and s.tokens_generated == 128 for s in slots)
+            gaps = [
+                (b - a) * 1000.0
+                for s in slots
+                for a, b in zip(decode_times[s.request_id], decode_times[s.request_id][1:])
+            ]
+            assert gaps and sum(g >= 250.0 for g in gaps) == 0, (
+                f"24-client real packed bridge (w={width}) exceeded 250ms: max={max(gaps):.2f}ms"
+            )
+    finally:
+        mx.set_default_device(prev_dev)

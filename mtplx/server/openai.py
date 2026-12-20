@@ -46,7 +46,7 @@ import webbrowser
 from collections import Counter, OrderedDict, deque
 from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
-from dataclasses import asdict, dataclass, is_dataclass, replace
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from enum import Enum
 from pathlib import Path
 from queue import Empty
@@ -4920,6 +4920,86 @@ def _compute_ngram_table_streamed_bytes(model: Any, model_path: Any, gpu_ple_byt
     return max(0, _ngram_table_bytes(model_path) - int(gpu_ple_bytes))
 
 
+def _apply_ple_file_cache_headroom_to_bank(
+    state: Any,
+    bank: Any,
+    *,
+    streamed_ple_bytes: int,
+    total_ram_bytes: int | None = None,
+    model_weights_bytes: int = 0,
+    min_concurrent_slots: int = 8,
+) -> int:
+    """Cap SessionBank RAM budget under high concurrency so macOS keeps OS page cache for streamed PLE.
+
+    Scoped to high concurrency (``live_b >= min_concurrent_slots``, default 8) so
+    solo and low-concurrency workloads (e.g. 1-2 Flash-Next sessions) keep their
+    full ``base_cap`` without unexpected cache evictions.
+    """
+    from mtplx.session_bank import (
+        compute_ple_aware_bank_ceiling_bytes,
+        compute_ple_file_cache_headroom_bytes,
+    )
+
+    reserve = compute_ple_file_cache_headroom_bytes(
+        int(streamed_ple_bytes or 0),
+        total_ram_bytes=total_ram_bytes,
+    )
+    if state is not None:
+        try:
+            state.ple_file_cache_headroom_bytes = int(reserve)
+        except Exception:
+            pass
+    if bank is None:
+        return int(reserve)
+    if hasattr(bank, "file_cache_headroom_bytes"):
+        bank.file_cache_headroom_bytes = int(reserve)
+    if reserve <= 0:
+        return 0
+
+    prev_fn = getattr(bank, "dynamic_ceiling_fn", None)
+    bank_ref = weakref.ref(bank)
+    min_slots = max(0, int(min_concurrent_slots))
+
+    def _ple_aware_dynamic_ceiling() -> int:
+        bank_obj = bank_ref()
+        base_cap = (
+            int(prev_fn())
+            if callable(prev_fn)
+            else (int(bank_obj.max_bytes) if bank_obj is not None else 1)
+        )
+        if bank_obj is None:
+            return base_cap
+        if min_slots > 0:
+            sched = getattr(getattr(state, "v3_scheduler", None), "scheduler", None)
+            active_v3 = len(getattr(sched, "_active", None) or ())
+            driver = getattr(getattr(sched, "hooks", None), "qwen4_driver", None)
+            driver_b = (
+                int(getattr(driver, "live_decoding_count", 0) or 0)
+                if driver is not None
+                else 0
+            )
+            if max(active_v3, driver_b) < min_slots:
+                return base_cap
+        avail_bytes: int | None = None
+        try:
+            sys_mem = _read_system_memory()
+            if sys_mem is not None:
+                avail_bytes = int(sys_mem.available_bytes)
+        except Exception:
+            avail_bytes = None
+        return compute_ple_aware_bank_ceiling_bytes(
+            base_cap,
+            bank_total_bytes=int(getattr(bank_obj, "total_nbytes", 0) or 0),
+            ple_headroom_bytes=reserve,
+            available_bytes=avail_bytes,
+            total_ram_bytes=total_ram_bytes,
+            model_weights_bytes=int(model_weights_bytes or 0),
+        )
+
+    bank.dynamic_ceiling_fn = _ple_aware_dynamic_ceiling
+    return int(reserve)
+
+
 def _detect_total_ram_bytes_for_metal_caps() -> tuple[int | None, str]:
     try:
         import psutil
@@ -6784,6 +6864,13 @@ class ServerState:
         # stream tails: dispatch it to the scheduler's idle lane, where it
         # reads the immutable bank entry on the model owner thread.
         _bank = getattr(self.sessions, "bank", None)
+        self.ple_file_cache_headroom_bytes = _apply_ple_file_cache_headroom_to_bank(
+            self,
+            _bank,
+            streamed_ple_bytes=int(_plan_table_streamed_bytes or 0),
+            total_ram_bytes=_plan_resolved_limits.get("total_ram_bytes"),
+            model_weights_bytes=int(_plan_weights_bytes or 0),
+        )
         if _bank is not None and hasattr(_bank, "execution_profile_digest"):
             try:
                 _bank.execution_profile_digest = self.execution_profile_digest
@@ -36672,6 +36759,45 @@ class _Qwen4BatchedExecutionDriver:
         entry_bytes: int
         shared_bytes: int = 0
 
+    @dataclass
+    class _SsdPrefetchTicket:
+        slot_id: int
+        request_id: str
+        generation: int
+        kind: str  # "exact" | "partial"
+        entry_id: str | None = None
+        min_restore: int = 0
+        block_floor: int = 0
+        excluded_entry_ids: frozenset[str] = field(default_factory=frozenset)
+        started_s: float = field(default_factory=time.monotonic)
+        done: threading.Event = field(default_factory=threading.Event)
+        cancelled: threading.Event = field(default_factory=threading.Event)
+        result: Any = None
+        error: BaseException | None = None
+        elapsed_s: float = 0.0
+
+        def plan_key(
+            self,
+        ) -> tuple[str, int, str, str | None, int, int, frozenset[str]]:
+            return (
+                self.request_id,
+                int(self.generation),
+                str(self.kind),
+                self.entry_id,
+                int(self.min_restore),
+                int(self.block_floor),
+                self.excluded_entry_ids,
+            )
+
+        def clear(self) -> None:
+            self.result = None
+            self.error = None
+
+    _SSD_PREFETCH_PENDING = object()
+    _SSD_PREFETCH_UNSET = object()
+    _ssd_prefetch_timeout_s: float = 10.0
+    ssd_prefetch_timeouts: int = 0
+
     def __init__(self, state: Any, model: Any, lm: Any) -> None:
         from mtplx.batching.mtp_group_planner import MtpGroupPlanner
 
@@ -36685,6 +36811,7 @@ class _Qwen4BatchedExecutionDriver:
         self._queued_final_checkpoints: dict[int, _Qwen4BatchedExecutionDriver._RetryCost] = {}
         self._queued_final_seq: int = 0
         self._active_donor_holds: dict[int, set[tuple[int, ...]]] = {}
+        self._active_bank_donor_releases: dict[int, list[Callable[[], None]]] = {}
         self._slot_single_caches: dict[int, list[Any]] = {}
         self._slot_single_mtp_caches: dict[int, list[Any]] = {}
         self._slot_mtp_position_bases: dict[int, int] = {}
@@ -36705,6 +36832,531 @@ class _Qwen4BatchedExecutionDriver:
         self._seen_ar_fallback_warnings: set[str] = set()
         self.session_bank_hits: int = 0
         self.session_bank_commits: int = 0
+        self.packed_prefill_batches: int = 0
+        self.packed_prefill_slots: int = 0
+        self.cow_materialize_skipped_headroom: int = 0
+        self._prefetch_lock = threading.Lock()
+        self._ssd_prefetch_inflight: dict[int, _Qwen4BatchedExecutionDriver._SsdPrefetchTicket] = {}
+        self._ssd_prefetch_executor: Any = None
+        self._ssd_prefetch_max_inflight: int = 4
+        self._ssd_prefetch_timeout_s: float = 10.0
+        self._ssd_prefetch_event = threading.Event()
+        self.ssd_prefetch_started: int = 0
+        self.ssd_prefetch_hits: int = 0
+        self.ssd_prefetch_cancelled: int = 0
+        self.ssd_prefetch_yields: int = 0
+        self.ssd_prefetch_timeouts: int = 0
+
+    def _notify_ssd_prefetch_progress(self) -> None:
+        ev = getattr(self, "_ssd_prefetch_event", None)
+        if ev is not None:
+            ev.set()
+        v3_adapter = getattr(getattr(self, "state", None), "v3_scheduler", None)
+        notify = getattr(v3_adapter, "notify_work_available", None)
+        if callable(notify):
+            try:
+                notify()
+            except Exception:
+                pass
+
+    def wait_ssd_prefetch(self, timeout_s: float = 0.05) -> bool:
+        ev = getattr(self, "_ssd_prefetch_event", None)
+        if ev is None:
+            return False
+        fired = ev.wait(timeout=max(0.0, float(timeout_s)))
+        if fired:
+            ev.clear()
+        return fired
+
+    def has_ssd_prefetch_capacity(self) -> bool:
+        with self._prefetch_lock:
+            return len(self._ssd_prefetch_inflight) < int(self._ssd_prefetch_max_inflight)
+
+    def _release_donor_hold_for_slot(self, slot_id: int) -> None:
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        sid = int(slot_id)
+        with lock:
+            holds = getattr(self, "_active_donor_holds", None)
+            if holds is not None:
+                holds.pop(sid, None)
+            rel_map = getattr(self, "_active_bank_donor_releases", None)
+            releases = rel_map.pop(sid, None) if rel_map is not None else None
+        for rel in reversed(releases or ()):
+            try:
+                rel()
+            except Exception:
+                pass
+
+    def _set_donor_hold_for_slot(
+        self,
+        slot_id: int,
+        bank: Any | None,
+        donor_keys: set[tuple[int, ...]] | frozenset[tuple[int, ...]] | Sequence[tuple[int, ...]] | None,
+    ) -> Any:
+        """Atomically replace donor holds for ``slot_id`` without an unheld gap.
+
+        Returns a fallback context manager when ``bank`` exposes only a plural
+        context-manager hold API instead of ``acquire_donor_hold``.
+        """
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return nullcontext()
+        sid = int(slot_id)
+        normalized = {tuple(int(t) for t in k) for k in (donor_keys or ()) if k}
+        new_bank_releases: list[Callable[[], None]] = []
+        fallback_ctx: Any = nullcontext()
+        if normalized and bank is not None:
+            acquire_single = getattr(bank, "acquire_donor_hold", None)
+            if callable(acquire_single):
+                try:
+                    for donor_key in normalized:
+                        rel = acquire_single(donor_key)
+                        if callable(rel):
+                            new_bank_releases.append(rel)
+                except Exception:
+                    for rel in reversed(new_bank_releases):
+                        try:
+                            rel()
+                        except Exception:
+                            pass
+                    raise
+            else:
+                hold_plural = getattr(bank, "hold_donors", None) or getattr(
+                    bank, "hold_donor_keys", None
+                )
+                if callable(hold_plural):
+                    maybe_ctx = hold_plural(normalized)
+                    if hasattr(maybe_ctx, "__enter__") and hasattr(maybe_ctx, "__exit__"):
+                        fallback_ctx = maybe_ctx
+        with lock:
+            holds = getattr(self, "_active_donor_holds", None)
+            if holds is None:
+                holds = self._active_donor_holds = {}
+            rel_map = getattr(self, "_active_bank_donor_releases", None)
+            if rel_map is None:
+                rel_map = self._active_bank_donor_releases = {}
+            prev_bank_releases = rel_map.pop(sid, None) or []
+            if normalized:
+                holds[sid] = set(normalized)
+                if new_bank_releases:
+                    rel_map[sid] = new_bank_releases
+            else:
+                holds.pop(sid, None)
+        for old_rel in reversed(prev_bank_releases):
+            try:
+                old_rel()
+            except Exception:
+                pass
+        return fallback_ctx
+
+    def _ensure_ssd_prefetch_executor(self) -> Any:
+        with self._prefetch_lock:
+            if self._ssd_prefetch_executor is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                self._ssd_prefetch_executor = ThreadPoolExecutor(
+                    max_workers=2,
+                    thread_name_prefix="mtplx-ssd-prefetch",
+                )
+            return self._ssd_prefetch_executor
+
+    def _cancel_ssd_prefetch(self, slot_id: int, *, slot: Any = None) -> bool:
+        lock = getattr(self, "_prefetch_lock", None)
+        inflight = getattr(self, "_ssd_prefetch_inflight", None)
+        if lock is None or inflight is None:
+            return False
+        sid = int(slot_id)
+        live = slot if slot is not None else getattr(self, "_live_slots", {}).get(sid)
+        meta = getattr(live, "metadata", None) if live is not None else None
+        with lock:
+            ticket = inflight.pop(sid, None)
+            if ticket is None:
+                return False
+            ticket.cancelled.set()
+            ticket.clear()
+            ticket.done.set()
+            self.ssd_prefetch_cancelled = int(getattr(self, "ssd_prefetch_cancelled", 0) or 0) + 1
+            if isinstance(meta, dict):
+                meta.pop("_ssd_prefetch_pending", None)
+                meta.pop("_ssd_prefetch_deadline_s", None)
+                meta.pop("_ssd_prefetch_waiting_queue", None)
+                meta.pop("_ssd_prefetch_wait_started_s", None)
+        self._notify_ssd_prefetch_progress()
+        return True
+
+    def close_ssd_prefetch(self) -> None:
+        with self._prefetch_lock:
+            tickets = list(self._ssd_prefetch_inflight.values())
+            self._ssd_prefetch_inflight.clear()
+            for ticket in tickets:
+                ticket.cancelled.set()
+                ticket.clear()
+                ticket.done.set()
+            ex = self._ssd_prefetch_executor
+            self._ssd_prefetch_executor = None
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                rel_map = getattr(self, "_active_bank_donor_releases", None)
+                held_sids = list(rel_map.keys()) if rel_map else []
+                holds = getattr(self, "_active_donor_holds", None)
+                if holds is not None:
+                    holds.clear()
+            for sid in held_sids:
+                self._release_donor_hold_for_slot(sid)
+        ev = getattr(self, "_ssd_prefetch_event", None)
+        if ev is not None:
+            ev.set()
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+
+    def _start_ssd_prefetch_ticket_with_status(
+        self,
+        slot: Any,
+        *,
+        kind: str,
+        fetch_fn: Callable[[], Any],
+        entry_id: str | None = None,
+        min_restore: int = 0,
+        block_floor: int = 0,
+        excluded_entry_ids: frozenset[str] = frozenset(),
+    ) -> tuple[_SsdPrefetchTicket | None, str]:
+        sid = int(slot.slot_id)
+        req_id = str(getattr(slot, "request_id", "") or "")
+        gen = int(getattr(slot, "generation", 0) or 0)
+        cancel_ev = getattr(slot, "cancel_event", None)
+        if cancel_ev is not None and cancel_ev.is_set():
+            return None, "cancelled"
+        excl_fset = frozenset(str(e) for e in (excluded_entry_ids or ()) if e)
+        wanted_key = (
+            req_id,
+            gen,
+            str(kind),
+            entry_id,
+            int(min_restore),
+            int(block_floor),
+            excl_fset,
+        )
+        superseded_old = False
+        saturated = False
+        now_mono = time.monotonic()
+        meta = getattr(slot, "metadata", None)
+        timeout_s = max(0.0, float(self._ssd_prefetch_timeout_s or 0.0))
+        with self._prefetch_lock:
+            existing = self._ssd_prefetch_inflight.get(sid)
+            if existing is not None:
+                if (
+                    existing.plan_key() == wanted_key
+                    and not existing.cancelled.is_set()
+                ):
+                    if not existing.done.is_set() and isinstance(meta, dict):
+                        meta["_ssd_prefetch_pending"] = True
+                        meta.pop("_ssd_prefetch_waiting_queue", None)
+                        meta.pop("_ssd_prefetch_wait_started_s", None)
+                        if timeout_s > 0.0:
+                            meta["_ssd_prefetch_deadline_s"] = (
+                                float(existing.started_s) + timeout_s
+                            )
+                        else:
+                            meta.pop("_ssd_prefetch_deadline_s", None)
+                    return existing, "reused"
+                existing.cancelled.set()
+                existing.clear()
+                existing.done.set()
+                self._ssd_prefetch_inflight.pop(sid, None)
+                self.ssd_prefetch_cancelled += 1
+                superseded_old = True
+            if len(self._ssd_prefetch_inflight) >= int(self._ssd_prefetch_max_inflight):
+                if superseded_old and isinstance(meta, dict):
+                    meta.pop("_ssd_prefetch_pending", None)
+                    meta.pop("_ssd_prefetch_deadline_s", None)
+                    meta.pop("_ssd_prefetch_waiting_queue", None)
+                    meta.pop("_ssd_prefetch_wait_started_s", None)
+                saturated = True
+            else:
+                ticket = self._SsdPrefetchTicket(
+                    slot_id=sid,
+                    request_id=req_id,
+                    generation=gen,
+                    kind=str(kind),
+                    entry_id=entry_id,
+                    min_restore=int(min_restore),
+                    block_floor=int(block_floor),
+                    excluded_entry_ids=excl_fset,
+                    started_s=now_mono,
+                )
+                self._ssd_prefetch_inflight[sid] = ticket
+                self.ssd_prefetch_started += 1
+                if isinstance(meta, dict):
+                    meta["_ssd_prefetch_pending"] = True
+                    meta.pop("_ssd_prefetch_waiting_queue", None)
+                    meta.pop("_ssd_prefetch_wait_started_s", None)
+                    if timeout_s > 0.0:
+                        meta["_ssd_prefetch_deadline_s"] = now_mono + timeout_s
+                    else:
+                        meta.pop("_ssd_prefetch_deadline_s", None)
+        if saturated:
+            if superseded_old:
+                self._notify_ssd_prefetch_progress()
+            return None, "saturated"
+
+        ex = self._ensure_ssd_prefetch_executor()
+
+        def _worker() -> None:
+            started = time.perf_counter()
+            val: Any = None
+            err: BaseException | None = None
+            try:
+                if not ticket.cancelled.is_set() and not (
+                    cancel_ev is not None and cancel_ev.is_set()
+                ):
+                    val = fetch_fn()
+            except BaseException as exc:
+                err = exc
+            elapsed = max(0.0, time.perf_counter() - started)
+            with self._prefetch_lock:
+                aborted = ticket.cancelled.is_set() or (
+                    cancel_ev is not None and cancel_ev.is_set()
+                )
+                is_current = self._ssd_prefetch_inflight.get(sid) is ticket
+                if aborted or not is_current:
+                    val = None
+                    err = None
+                    ticket.clear()
+                    if is_current:
+                        self._ssd_prefetch_inflight.pop(sid, None)
+                        if isinstance(meta, dict):
+                            meta.pop("_ssd_prefetch_pending", None)
+                            meta.pop("_ssd_prefetch_deadline_s", None)
+                else:
+                    ticket.result = val
+                    ticket.error = err
+                    ticket.elapsed_s = elapsed
+                    if isinstance(meta, dict):
+                        meta.pop("_ssd_prefetch_pending", None)
+                        meta.pop("_ssd_prefetch_deadline_s", None)
+                ticket.done.set()
+            self._notify_ssd_prefetch_progress()
+
+        try:
+            ex.submit(_worker)
+        except Exception:
+            with self._prefetch_lock:
+                if self._ssd_prefetch_inflight.get(sid) is ticket:
+                    self._ssd_prefetch_inflight.pop(sid, None)
+                ticket.cancelled.set()
+                ticket.clear()
+                ticket.done.set()
+                self.ssd_prefetch_cancelled += 1
+                if isinstance(meta, dict):
+                    meta.pop("_ssd_prefetch_pending", None)
+                    meta.pop("_ssd_prefetch_deadline_s", None)
+            self._notify_ssd_prefetch_progress()
+            return None, "error"
+        return ticket, "started"
+
+    def _start_ssd_prefetch_ticket(
+        self,
+        slot: Any,
+        *,
+        kind: str,
+        fetch_fn: Callable[[], Any],
+        entry_id: str | None = None,
+        min_restore: int = 0,
+        block_floor: int = 0,
+        excluded_entry_ids: frozenset[str] = frozenset(),
+    ) -> _SsdPrefetchTicket | None:
+        ticket, _status = self._start_ssd_prefetch_ticket_with_status(
+            slot,
+            kind=kind,
+            fetch_fn=fetch_fn,
+            entry_id=entry_id,
+            min_restore=min_restore,
+            block_floor=block_floor,
+            excluded_entry_ids=excluded_entry_ids,
+        )
+        return ticket
+
+    def maybe_prefetch_ssd(self, slot: Any) -> bool:
+        """Non-blocking owner-thread check: kick off off-owner SSD decode if SSD beats RAM/COW."""
+        from mtplx.batching.v3_scheduler import _slot_cache_bypassed
+
+        if slot is None or slot.is_terminal:
+            return False
+        cancel_ev = getattr(slot, "cancel_event", None)
+        if cancel_ev is not None and cancel_ev.is_set():
+            return False
+        meta = getattr(slot, "metadata", None)
+        if isinstance(meta, dict) and meta.get("_ssd_prefetch_checked"):
+            return False
+        if _slot_cache_bypassed(meta):
+            if isinstance(meta, dict):
+                meta["_ssd_prefetch_checked"] = True
+            return False
+        if int(getattr(slot, "prompt_tokens_done", 0) or 0) > 0:
+            if isinstance(meta, dict):
+                meta["_ssd_prefetch_checked"] = True
+            return False
+        bank = self._resolve_session_bank(slot)
+        runtime = getattr(self.state, "runtime", None)
+        if bank is None or runtime is None:
+            return False
+        cold_tier = getattr(bank, "cold_tier", None)
+        if cold_tier is None or not bool(getattr(cold_tier, "restorable", False)):
+            if isinstance(meta, dict):
+                meta["_ssd_prefetch_checked"] = True
+            return False
+        shared_plan_fn = getattr(bank, "plan_restore", None)
+        if not callable(shared_plan_fn):
+            if isinstance(meta, dict):
+                meta["_ssd_prefetch_checked"] = True
+            return False
+        keys = self._v3_slot_prompt_bank_keys(slot)
+        n = len(keys)
+        if n <= 0:
+            if isinstance(meta, dict):
+                meta["_ssd_prefetch_checked"] = True
+            return False
+        identity = self._session_bank_identity(slot)
+        lookup_identity = dict(identity)
+        if (
+            "kv_layout" not in lookup_identity
+            and getattr(bank, "kv_layout", None) == "qsa_sym_int8"
+        ):
+            lookup_identity["kv_layout"] = "token_major"
+        near_allowed = self._v3_near_prefix_restore_allowed()
+        model_path = str(getattr(runtime, "model_path", "") or "")
+        mtp_enabled = bool(getattr(runtime, "mtp_enabled", True))
+        sp_kw: dict[str, Any] = {
+            "runtime": runtime,
+            "model_path": model_path,
+            "mtp_enabled": mtp_enabled,
+            "near_prefix": near_allowed,
+            "allow_block_prefix": near_allowed,
+            "require_mtp_history": False,
+            **lookup_identity,
+        }
+        filtered_sp = {
+            k: v for k, v in sp_kw.items() if _callable_accepts_keyword(shared_plan_fn, k)
+        }
+        try:
+            sp = shared_plan_fn(keys, **filtered_sp) or {}
+        except Exception:
+            return False
+        ram_reuse = int(sp.get("ram_reuse_tokens") or 0)
+        cow_floor = int((meta or {}).get("_cow_pending_prefix_tokens", 0) or 0)
+        ssd_full_meta = sp.get("ssd_full")
+        cold_exact_len = (
+            int(ssd_full_meta.get("restore_point") or 0)
+            if isinstance(ssd_full_meta, Mapping)
+            else 0
+        )
+        cold_exact_id = (
+            str(ssd_full_meta.get("entry_id") or "") or None
+            if isinstance(ssd_full_meta, Mapping)
+            else None
+        )
+        cold_partial_len = 0
+        cold_partial_id: str | None = None
+        if near_allowed:
+            ssd_partial_meta = sp.get("ssd_partial")
+            if isinstance(ssd_partial_meta, Mapping):
+                cold_partial_len = int(ssd_partial_meta.get("restore_point") or 0)
+                cold_partial_id = str(ssd_partial_meta.get("entry_id") or "") or None
+        plan_donor_keys: set[tuple[int, ...]] = set()
+        for k in sp.get("ram_keys") or ():
+            plan_donor_keys.add(tuple(int(t) for t in k))
+        ram_src = sp.get("ram_source")
+        if ram_src is not None and getattr(ram_src, "token_ids", None):
+            plan_donor_keys.add(tuple(int(t) for t in ram_src.token_ids))
+        sid = int(slot.slot_id)
+
+        def _finish_proactive_ticket(
+            started_ticket: _Qwen4BatchedExecutionDriver._SsdPrefetchTicket | None,
+            status: str,
+        ) -> bool:
+            if started_ticket is not None:
+                if cancel_ev is not None and cancel_ev.is_set():
+                    self._cancel_ssd_prefetch(sid, slot=slot)
+                    self._release_donor_hold_for_slot(sid)
+                    return False
+                if plan_donor_keys:
+                    with self._lock:
+                        existing_holds = set(self._active_donor_holds.get(sid) or ())
+                    self._set_donor_hold_for_slot(sid, bank, existing_holds | plan_donor_keys)
+                if isinstance(meta, dict):
+                    meta["_ssd_prefetch_checked"] = True
+                return True
+            if status in ("cancelled", "error"):
+                self._release_donor_hold_for_slot(sid)
+            return False
+
+        best_non_partial = max(ram_reuse, cold_exact_len, cow_floor)
+        if near_allowed and cold_partial_len > best_non_partial and n > 1:
+            prep_near = getattr(bank, "prepare_cold_near_prefetch", None)
+            if callable(prep_near):
+                block_sz = max(1, int(getattr(bank, "prefix_block_size", 256) or 256))
+                near_floor = min(512, max(block_sz, min(cold_partial_len, 512)))
+                fetch_fn = prep_near(
+                    keys,
+                    model_path=model_path,
+                    mtp_enabled=mtp_enabled,
+                    hidden_variant=lookup_identity.get("hidden_variant"),
+                    template_hash=lookup_identity.get("template_hash"),
+                    mtp_history_policy=lookup_identity.get("mtp_history_policy"),
+                    draft_head_identity=lookup_identity.get("draft_head_identity"),
+                    policy_fingerprint=lookup_identity.get("policy_fingerprint"),
+                    kv_layout=lookup_identity.get("kv_layout"),
+                    require_mtp_history=False,
+                    require_suffix_token=True,
+                    allow_block_prefix=True,
+                    block_min_matched_tokens=int(near_floor),
+                    min_restore_tokens=max(0, int(best_non_partial)),
+                )
+                if callable(fetch_fn):
+                    ticket, st = self._start_ssd_prefetch_ticket_with_status(
+                        slot,
+                        kind="partial",
+                        fetch_fn=fetch_fn,
+                        entry_id=cold_partial_id,
+                        min_restore=best_non_partial,
+                        block_floor=near_floor,
+                    )
+                    return _finish_proactive_ticket(ticket, st)
+        cold_floor = max(ram_reuse, cow_floor)
+        if cold_exact_len > cold_floor:
+            prep_exact = getattr(bank, "prepare_cold_exact_prefetch", None)
+            if callable(prep_exact):
+                fetch_fn = prep_exact(
+                    runtime,
+                    keys,
+                    hidden_variant=lookup_identity.get("hidden_variant"),
+                    template_hash=lookup_identity.get("template_hash"),
+                    mtp_history_policy=lookup_identity.get("mtp_history_policy"),
+                    draft_head_identity=lookup_identity.get("draft_head_identity"),
+                    policy_fingerprint=lookup_identity.get("policy_fingerprint"),
+                    kv_layout=lookup_identity.get("kv_layout"),
+                    require_mtp_history=False,
+                    min_prefix_len=cold_floor + 1,
+                    entry_id=cold_exact_id,
+                )
+                if callable(fetch_fn):
+                    ticket, st = self._start_ssd_prefetch_ticket_with_status(
+                        slot,
+                        kind="exact",
+                        fetch_fn=fetch_fn,
+                        entry_id=cold_exact_id,
+                        min_restore=cold_floor,
+                    )
+                    return _finish_proactive_ticket(ticket, st)
+        if isinstance(meta, dict):
+            meta["_ssd_prefetch_checked"] = True
+        return False
 
     @property
     def live_decoding_count(self) -> int:
@@ -36889,7 +37541,7 @@ class _Qwen4BatchedExecutionDriver:
         if bank is None:
             return set()
         union_keys: set[tuple[int, ...]] = set()
-        for held in self._active_donor_holds.values():
+        for held in getattr(self, "_active_donor_holds", {}).values():
             union_keys.update(held)
         seen_slots: set[tuple[str, Any]] = set()
         slots_to_check: list[Any] = []
@@ -37097,6 +37749,109 @@ class _Qwen4BatchedExecutionDriver:
         except Exception:
             pass
 
+    def active_paged_pool_cap(self) -> int:
+        """Actual physical backing page count of the active PagedBatchedQSACache, or 0."""
+        cache = self._active_cache
+        if not cache:
+            return 0
+        cap = 0
+        for entry in cache:
+            if entry is not None and hasattr(entry, "reclaimable_compact_nbytes"):
+                cap = max(cap, int(getattr(entry, "pool_cap", 0) or 0))
+        return cap
+
+    def _reclaimable_paged_pool_bytes(self) -> tuple[int, int]:
+        """Return ``(total_reclaimable_bytes, max_single_layer_transient_bytes)``."""
+        cache = self._active_cache
+        if not cache:
+            return 0, 0
+        reclaim_total = 0
+        max_layer_transient = 0
+        for entry in cache:
+            if entry is None or not hasattr(entry, "reclaimable_compact_nbytes"):
+                continue
+            rec = int(getattr(entry, "reclaimable_compact_nbytes", 0) or 0)
+            if rec > 0:
+                reclaim_total += rec
+                if hasattr(entry, "compact_transient_nbytes"):
+                    transient_sz = int(getattr(entry, "compact_transient_nbytes", 0) or 0)
+                else:
+                    transient_sz = max(0, int(getattr(entry, "nbytes", 0) or 0) - rec) * 2
+                max_layer_transient = max(max_layer_transient, transient_sz)
+        return reclaim_total, max_layer_transient
+
+    def compact_active_paged_pool(self) -> int:
+        """Compact retained free pages layer-by-layer, releasing each old layer immediately."""
+        import mlx.core as mx
+
+        cache = self._active_cache
+        if not cache:
+            return 0
+        reclaimed_total = 0
+        for idx in range(len(cache)):
+            entry = cache[idx]
+            if entry is None or not hasattr(entry, "reclaimable_compact_nbytes"):
+                entry = None
+                continue
+            if int(getattr(entry, "reclaimable_free_pages", 0) or 0) <= 0:
+                entry = None
+                continue
+            before_bytes = int(getattr(entry, "nbytes", 0) or 0)
+            compacted = entry.compact()
+            buf: Any = None
+            for attr in ("k_pages", "v_pages", "raw_pages", "pooled_pages"):
+                buf = getattr(compacted, attr, None)
+                if buf is not None:
+                    mx.eval(buf)
+            buf = None
+            cache[idx] = compacted
+            after_bytes = int(getattr(compacted, "nbytes", 0) or 0)
+            reclaimed_total += max(0, before_bytes - after_bytes)
+            compacted = None
+            entry = None
+            _release_allocator_pool()
+        return reclaimed_total
+
+    def _newcomer_private_prefill_floor_bytes(self, slot: Any) -> int:
+        """Private KV/index allocation a newcomer must fund before merging into a paged pool."""
+        if slot is None:
+            return 0
+        sid = int(getattr(slot, "slot_id", 0) or 0)
+        active_ids = getattr(self, "_active_slot_ids", ()) or ()
+        single_caches = getattr(self, "_slot_single_caches", None) or {}
+        if sid > 0 and (sid in active_ids or sid in single_caches):
+            return 0
+        sched = self._scheduler_obj()
+        capacity = getattr(sched, "qwen4_capacity", None) if sched is not None else None
+        if capacity is not None:
+            try:
+                return max(0, int(capacity.slot_reserved_bytes(slot)))
+            except Exception:
+                pass
+        res_bytes = int(getattr(slot, "reserved_bytes", 0) or 0)
+        if res_bytes > 0:
+            return res_bytes
+        res_toks = int(getattr(slot, "reserved_tokens", 0) or 0)
+        active_cache = getattr(self, "_active_cache", None)
+        if res_toks > 0 and active_cache:
+            paged_entries = [
+                e
+                for e in active_cache
+                if e is not None
+                and hasattr(e, "reclaimable_compact_nbytes")
+                and int(getattr(e, "pool_cap", 0) or 0) > 0
+            ]
+            if paged_entries:
+                pg = max(4, int(getattr(paged_entries[0], "page_size", 256) or 256))
+                bpr = sum(
+                    int(getattr(e, "nbytes", 0) or 0)
+                    // max(1, int(getattr(e, "pool_cap", 1) or 1) * pg)
+                    for e in paged_entries
+                )
+                if bpr > 0:
+                    return res_toks * bpr
+        return 0
+
     def growth_fits(self, peak_bytes: int, slot: Any, *, checkpoint_bytes: int = 0) -> bool:
         """Owner only, at admission and page boundaries. Never charge held KV twice."""
         state = self.state
@@ -37104,17 +37859,34 @@ class _Qwen4BatchedExecutionDriver:
             return True
         if _pressure_abort_requested(state):
             return False
-        banks = (
-            self._active_cache, self._active_mtp_cache,
-            *self._slot_single_caches.values(), *self._slot_single_mtp_caches.values(),
-        )
-        held = sum(int(getattr(entry, "nbytes", 0)) for bank in banks if bank for entry in bank)
-        need = max(0, peak_bytes - held) + checkpoint_bytes
+
+        def _held_bytes() -> int:
+            banks = (
+                self._active_cache, self._active_mtp_cache,
+                *self._slot_single_caches.values(), *self._slot_single_mtp_caches.values(),
+            )
+            return sum(int(getattr(entry, "nbytes", 0)) for bank in banks if bank for entry in bank)
+
+        held = _held_bytes()
+        min_newcomer = 0 if checkpoint_bytes else self._newcomer_private_prefill_floor_bytes(slot)
+        # Retained free pages inside an active PagedBatchedQSACache cannot fund
+        # a newcomer's separate private prefill allocation before merge.
+        need = max(0, peak_bytes - held, min_newcomer) + checkpoint_bytes
         # MLX already counts private copies. Only the matrix views still
         # shared with a prefilled slot or queued final state need extra space on first write.
         need += self._pending_shared_first_write_bytes()
         limit = int(state.metal_memory_caps["memory_limit_bytes"])
         line = int(limit * _PREFILL_ADMISSION_PRESSURE_FRACTION)
+
+        def _live_room_bytes() -> int:
+            stats = _mlx_memory_stats_live()
+            if failure := _allocator_reading_failure(stats):
+                raise _AllocatorReadingError(failure)
+            cache = int(stats.get("cache_memory_bytes") or 0)
+            live, _ = _footprint_floor(
+                state, limit=limit, allocator_bytes=int(stats["active_memory_bytes"]) + cache
+            )
+            return line - (live - cache)
 
         def shortfall() -> int:
             stats = _mlx_memory_stats_live()
@@ -37137,6 +37909,27 @@ class _Qwen4BatchedExecutionDriver:
             if deficit > 0:
                 _release_allocator_pool()
                 deficit = shortfall()
+            if deficit > 0:
+                reclaimable_pool, max_layer_compact = self._reclaimable_paged_pool_bytes()
+                if (
+                    reclaimable_pool > 0
+                    and max_layer_compact <= max(0, _live_room_bytes())
+                    and _system_admission_shortfall_bytes(
+                        _read_system_memory(),
+                        growth_bytes=max_layer_compact,
+                        floor="abort",
+                    )
+                    == 0
+                ):
+                    reclaimed = self.compact_active_paged_pool()
+                    if reclaimed > 0:
+                        held = _held_bytes()
+                        adjusted_peak = max(0, peak_bytes - reclaimed)
+                        need = (
+                            max(0, adjusted_peak - held, min_newcomer)
+                            + self._pending_shared_first_write_bytes()
+                        )
+                        deficit = shortfall()
             if deficit > 0:
                 bank = self._resolve_session_bank(slot)
                 if callable(getattr(bank, "shrink_for_admission", None)) and bank.total_nbytes >= deficit:
@@ -37708,8 +38501,41 @@ class _Qwen4BatchedExecutionDriver:
         slot_has_mtp: bool,
         identity: Mapping[str, Any],
         min_prefix_tokens: int = 0,
+        allow_async_ssd: bool = False,
     ) -> tuple[Any | None, int]:
         """Compare usable RAM vs SSD (full and partial) before consuming a lease; return ``(restore, actual_installed_len)``."""
+        sid_int = int(getattr(slot, "slot_id", 0) or 0)
+        res_obj: Any = None
+        try:
+            res_obj, res_len = self._restore_v3_best_prefix_impl(
+                slot=slot,
+                slot_state=slot_state,
+                runtime=runtime,
+                keys=keys,
+                bank=bank,
+                slot_has_mtp=slot_has_mtp,
+                identity=identity,
+                min_prefix_tokens=min_prefix_tokens,
+                allow_async_ssd=allow_async_ssd,
+            )
+            return res_obj, res_len
+        finally:
+            if res_obj is not self._SSD_PREFETCH_PENDING:
+                self._release_donor_hold_for_slot(sid_int)
+
+    def _restore_v3_best_prefix_impl(
+        self,
+        *,
+        slot: Any,
+        slot_state: Any,
+        runtime: Any,
+        keys: Sequence[int],
+        bank: Any,
+        slot_has_mtp: bool,
+        identity: Mapping[str, Any],
+        min_prefix_tokens: int = 0,
+        allow_async_ssd: bool = False,
+    ) -> tuple[Any | None, int]:
         n = len(keys)
         floor_len = max(0, int(min_prefix_tokens))
         model_path = str(getattr(runtime, "model_path", "") or "")
@@ -37727,6 +38553,7 @@ class _Qwen4BatchedExecutionDriver:
         cold_exact_len = 0
         cold_exact_entry_id: str | None = None
         cold_partial_len = 0
+        cold_partial_entry_id: str | None = None
         plan_ran = False
 
         # 1. Prefer N6's shared stamped plan_restore (resolves bank execution
@@ -37787,6 +38614,8 @@ class _Qwen4BatchedExecutionDriver:
                     cand_partial = int(sp.get("reuse_tokens") or 0)
                 if 0 < cand_partial < n and not self._v3_boundary_inside_image(keys, cand_partial):
                     cold_partial_len = cand_partial
+                    if isinstance(ssd_partial_meta, Mapping):
+                        cold_partial_entry_id = str(ssd_partial_meta.get("entry_id") or "") or None
         else:
             plan_fn = getattr(bank, "restore_plan", None)
             if callable(plan_fn):
@@ -37940,6 +38769,8 @@ class _Qwen4BatchedExecutionDriver:
             *,
             min_restore: int,
             block_floor: int,
+            prefetched_cold_near: Any = self._SSD_PREFETCH_UNSET,
+            excluded_entry_ids: frozenset[str] = frozenset(),
         ) -> tuple[Any, int] | None:
             if not near_allowed or not callable(near_fn) or n <= 1:
                 return None
@@ -37960,6 +38791,10 @@ class _Qwen4BatchedExecutionDriver:
             }
             if "kv_layout" in lookup_identity:
                 near_cand_kw["kv_layout"] = lookup_identity["kv_layout"]
+            if excluded_entry_ids:
+                near_cand_kw["excluded_entry_ids"] = excluded_entry_ids
+            if prefetched_cold_near is not self._SSD_PREFETCH_UNSET:
+                near_cand_kw["prefetched_cold_near"] = prefetched_cold_near
             filtered_near = {
                 k: v for k, v in near_cand_kw.items() if _callable_accepts_keyword(near_fn, k)
             }
@@ -37985,29 +38820,361 @@ class _Qwen4BatchedExecutionDriver:
                         return installed_hit
             return None
 
+        sid_int = int(getattr(slot, "slot_id", 0) or 0)
+        req_id_str = str(getattr(slot, "request_id", "") or "")
+        gen_int = int(getattr(slot, "generation", 0) or 0)
+        slot_meta_dict = getattr(slot, "metadata", None)
+        rejected_ids: set[str] = slot_state.extra.setdefault("_ssd_rejected_entry_ids", set())
+        exhausted_kinds: dict[str, tuple[str | None, int]] = slot_state.extra.setdefault(
+            "_ssd_exhausted_kinds", {}
+        )
+        expired_kinds: set[str] = slot_state.extra.setdefault("_ssd_expired_kinds", set())
+        timeout_s = max(0.0, float(self._ssd_prefetch_timeout_s or 0.0))
+
+        def _clear_slot_ssd_pending_meta() -> None:
+            if isinstance(slot_meta_dict, dict):
+                slot_meta_dict.pop("_ssd_prefetch_pending", None)
+                slot_meta_dict.pop("_ssd_prefetch_deadline_s", None)
+                slot_meta_dict.pop("_ssd_prefetch_waiting_queue", None)
+                slot_meta_dict.pop("_ssd_prefetch_wait_started_s", None)
+
+        def _retire_unused_ticket_for_slot() -> None:
+            with self._prefetch_lock:
+                stale = self._ssd_prefetch_inflight.get(sid_int)
+                if stale is None:
+                    return
+                if stale.request_id == req_id_str and stale.generation == gen_int:
+                    self._ssd_prefetch_inflight.pop(sid_int, None)
+                    stale.cancelled.set()
+                    stale.clear()
+                    stale.done.set()
+                    self.ssd_prefetch_cancelled += 1
+                    _clear_slot_ssd_pending_meta()
+                    retired = True
+                else:
+                    retired = False
+            if retired:
+                self._notify_ssd_prefetch_progress()
+
+        def _handle_queue_saturation() -> bool:
+            """Park the slot pending a free prefetch slot until the bounded deadline expires."""
+            now_mono = time.monotonic()
+            with self._prefetch_lock:
+                if isinstance(slot_meta_dict, dict):
+                    wait_started = float(
+                        slot_meta_dict.setdefault("_ssd_prefetch_wait_started_s", now_mono)
+                    )
+                else:
+                    wait_started = now_mono
+                if timeout_s > 0.0 and (now_mono - wait_started) >= timeout_s:
+                    _clear_slot_ssd_pending_meta()
+                    self.ssd_prefetch_timeouts += 1
+                    return False
+                if (
+                    self._ssd_prefetch_inflight.get(sid_int) is None
+                    and isinstance(slot_meta_dict, dict)
+                ):
+                    slot_meta_dict["_ssd_prefetch_pending"] = True
+                    slot_meta_dict["_ssd_prefetch_waiting_queue"] = True
+                    if timeout_s > 0.0:
+                        slot_meta_dict["_ssd_prefetch_deadline_s"] = wait_started + timeout_s
+                    else:
+                        slot_meta_dict.pop("_ssd_prefetch_deadline_s", None)
+                self.ssd_prefetch_yields += 1
+                return True
+
+        def _consume_or_yield_ssd_prefetch(
+            expected_kind: str,
+            *,
+            entry_id: str | None,
+            min_restore: int,
+            block_floor: int,
+            excluded_entry_ids: frozenset[str],
+        ) -> tuple[str, Any]:
+            """Check in-flight off-owner SSD prefetch ticket for ``slot``.
+
+            Returns ``("none", None)``, ``("pending", None)``, ``("expired", None)``,
+            or ``("ready", payload)``. Atomically retires superseded or expired tickets.
+            """
+            wanted_key = (
+                req_id_str,
+                gen_int,
+                str(expected_kind),
+                entry_id,
+                int(min_restore),
+                int(block_floor),
+                excluded_entry_ids,
+            )
+            retired_stale = False
+            freed_slot = False
+            timed_out = False
+            now_mono = time.monotonic()
+            with self._prefetch_lock:
+                ticket = self._ssd_prefetch_inflight.get(sid_int)
+                if ticket is None:
+                    return "none", None
+                if ticket.plan_key() != wanted_key or ticket.cancelled.is_set():
+                    self._ssd_prefetch_inflight.pop(sid_int, None)
+                    ticket.cancelled.set()
+                    ticket.clear()
+                    ticket.done.set()
+                    self.ssd_prefetch_cancelled += 1
+                    _clear_slot_ssd_pending_meta()
+                    retired_stale = True
+                elif ticket.done.is_set():
+                    self._ssd_prefetch_inflight.pop(sid_int, None)
+                    payload = None if ticket.error is not None else ticket.result
+                    ticket.clear()
+                    _clear_slot_ssd_pending_meta()
+                    freed_slot = True
+                else:
+                    elapsed = max(0.0, now_mono - float(ticket.started_s))
+                    if timeout_s > 0.0 and elapsed >= timeout_s:
+                        self._ssd_prefetch_inflight.pop(sid_int, None)
+                        ticket.cancelled.set()
+                        ticket.clear()
+                        ticket.done.set()
+                        self.ssd_prefetch_cancelled += 1
+                        self.ssd_prefetch_timeouts += 1
+                        _clear_slot_ssd_pending_meta()
+                        timed_out = True
+                    elif allow_async_ssd:
+                        if isinstance(slot_meta_dict, dict):
+                            slot_meta_dict["_ssd_prefetch_pending"] = True
+                            slot_meta_dict.pop("_ssd_prefetch_waiting_queue", None)
+                            slot_meta_dict.pop("_ssd_prefetch_wait_started_s", None)
+                            if timeout_s > 0.0:
+                                slot_meta_dict["_ssd_prefetch_deadline_s"] = (
+                                    float(ticket.started_s) + timeout_s
+                                )
+                            else:
+                                slot_meta_dict.pop("_ssd_prefetch_deadline_s", None)
+                        self.ssd_prefetch_yields += 1
+                        return "pending", None
+            if retired_stale:
+                self._notify_ssd_prefetch_progress()
+                return "none", None
+            if freed_slot:
+                self._notify_ssd_prefetch_progress()
+                return "ready", payload
+            if timed_out:
+                self._notify_ssd_prefetch_progress()
+                return "expired", None
+            remaining_wait = (
+                max(0.0, timeout_s - max(0.0, time.monotonic() - float(ticket.started_s)))
+                if timeout_s > 0.0
+                else None
+            )
+            finished = ticket.done.wait(timeout=remaining_wait)
+            sync_expired = False
+            with self._prefetch_lock:
+                if not finished:
+                    if self._ssd_prefetch_inflight.get(sid_int) is ticket:
+                        self._ssd_prefetch_inflight.pop(sid_int, None)
+                    ticket.cancelled.set()
+                    ticket.clear()
+                    ticket.done.set()
+                    self.ssd_prefetch_cancelled += 1
+                    self.ssd_prefetch_timeouts += 1
+                    _clear_slot_ssd_pending_meta()
+                    sync_expired = True
+                else:
+                    if self._ssd_prefetch_inflight.get(sid_int) is ticket:
+                        self._ssd_prefetch_inflight.pop(sid_int, None)
+                    payload = (
+                        None
+                        if (ticket.cancelled.is_set() or ticket.error is not None)
+                        else ticket.result
+                    )
+                    ticket.clear()
+                    _clear_slot_ssd_pending_meta()
+            self._notify_ssd_prefetch_progress()
+            if sync_expired:
+                return "expired", None
+            return "ready", payload
+
+        def _build_near_prefetch_fn(
+            *,
+            min_restore: int,
+            block_floor: int,
+            excluded: frozenset[str],
+        ) -> Callable[[], Any] | None:
+            prep_near = getattr(bank, "prepare_cold_near_prefetch", None)
+            if not callable(prep_near):
+                return None
+            pn_kw: dict[str, Any] = {
+                "model_path": model_path,
+                "mtp_enabled": mtp_enabled,
+                "hidden_variant": lookup_identity.get("hidden_variant"),
+                "template_hash": lookup_identity.get("template_hash"),
+                "mtp_history_policy": lookup_identity.get("mtp_history_policy"),
+                "draft_head_identity": lookup_identity.get("draft_head_identity"),
+                "policy_fingerprint": lookup_identity.get("policy_fingerprint"),
+                "kv_layout": lookup_identity.get("kv_layout"),
+                "require_mtp_history": False,
+                "require_suffix_token": True,
+                "allow_block_prefix": True,
+                "block_min_matched_tokens": int(block_floor),
+                "min_restore_tokens": max(0, int(min_restore)),
+            }
+            if excluded and _callable_accepts_keyword(prep_near, "excluded_entry_ids"):
+                pn_kw["excluded_entry_ids"] = excluded
+            return prep_near(keys, **pn_kw)
+
+        def _build_exact_prefetch_fn(
+            *,
+            min_restore: int,
+            entry_id: str | None,
+            excluded: frozenset[str],
+        ) -> Callable[[], Any] | None:
+            prep_exact = getattr(bank, "prepare_cold_exact_prefetch", None)
+            if not callable(prep_exact):
+                return None
+            pe_kw: dict[str, Any] = {
+                "hidden_variant": lookup_identity.get("hidden_variant"),
+                "template_hash": lookup_identity.get("template_hash"),
+                "mtp_history_policy": lookup_identity.get("mtp_history_policy"),
+                "draft_head_identity": lookup_identity.get("draft_head_identity"),
+                "policy_fingerprint": lookup_identity.get("policy_fingerprint"),
+                "kv_layout": lookup_identity.get("kv_layout"),
+                "require_mtp_history": False,
+                "min_prefix_len": int(min_restore) + 1,
+                "entry_id": entry_id,
+            }
+            if excluded and _callable_accepts_keyword(prep_exact, "excluded_entry_ids"):
+                pe_kw["excluded_entry_ids"] = excluded
+            return prep_exact(runtime, keys, **pe_kw)
+
         # 2. Winning partial SSD checkpoint beats both RAM and full SSD even
         # when RAM already covers shared_prefix_tokens (e.g. 4,096 system
         # prefix vs 65,536 SSD checkpoint). On decode/validation failure, fall
         # through cleanly to full SSD / untouched RAM with 0 hit credit.
         near_lookup_ran = False
         best_non_partial = max(ram_reuse, cold_exact_len, floor_len)
-        if near_allowed and cold_partial_len > best_non_partial and callable(near_fn) and n > 1:
+        partial_sig = (cold_partial_entry_id, int(best_non_partial))
+        if (
+            near_allowed
+            and cold_partial_len > best_non_partial
+            and callable(near_fn)
+            and n > 1
+            and "partial" not in expired_kinds
+            and exhausted_kinds.get("partial") != partial_sig
+        ):
             block_sz = max(1, int(getattr(bank, "prefix_block_size", 256) or 256))
             near_floor = min(512, max(block_sz, min(cold_partial_len, 512)))
-            near_lookup_ran = True
-            partial_hit = _run_near_lookup(
+            excl_partial = frozenset(rejected_ids)
+            eff_partial_id = (
+                None
+                if (cold_partial_entry_id and cold_partial_entry_id in excl_partial)
+                else cold_partial_entry_id
+            )
+            pref_state, pref_payload = _consume_or_yield_ssd_prefetch(
+                "partial",
+                entry_id=eff_partial_id,
                 min_restore=best_non_partial,
                 block_floor=near_floor,
+                excluded_entry_ids=excl_partial,
             )
-            if partial_hit is not None:
-                return partial_hit
+            if pref_state == "pending":
+                return self._SSD_PREFETCH_PENDING, 0
+            if pref_state == "expired":
+                expired_kinds.add("partial")
+            else:
+                skip_partial_sync = False
+                if pref_state == "none" and allow_async_ssd:
+                    fetch_near = _build_near_prefetch_fn(
+                        min_restore=best_non_partial,
+                        block_floor=near_floor,
+                        excluded=excl_partial,
+                    )
+                    if callable(fetch_near):
+                        ticket_p, st_p = self._start_ssd_prefetch_ticket_with_status(
+                            slot,
+                            kind="partial",
+                            fetch_fn=fetch_near,
+                            entry_id=eff_partial_id,
+                            min_restore=best_non_partial,
+                            block_floor=near_floor,
+                            excluded_entry_ids=excl_partial,
+                        )
+                        if ticket_p is not None:
+                            self.ssd_prefetch_yields += 1
+                            return self._SSD_PREFETCH_PENDING, 0
+                        if st_p == "saturated":
+                            if _handle_queue_saturation():
+                                return self._SSD_PREFETCH_PENDING, 0
+                            expired_kinds.add("partial")
+                            skip_partial_sync = True
+                if not skip_partial_sync:
+                    near_lookup_ran = True
+                    partial_hit = _run_near_lookup(
+                        min_restore=best_non_partial,
+                        block_floor=near_floor,
+                        prefetched_cold_near=(
+                            pref_payload
+                            if pref_state == "ready"
+                            else self._SSD_PREFETCH_UNSET
+                        ),
+                        excluded_entry_ids=excl_partial,
+                    )
+                    if partial_hit is not None:
+                        if pref_state == "ready" and (
+                            getattr(partial_hit[0], "ssd_cache_hit", False)
+                            or str(getattr(partial_hit[0], "cache_source", "")) == "ssd"
+                        ):
+                            self.ssd_prefetch_hits += 1
+                        _retire_unused_ticket_for_slot()
+                        return partial_hit
+                    if pref_state == "ready":
+                        bad_near_id = str(
+                            getattr(getattr(pref_payload, "record", None), "entry_id", "")
+                            or ""
+                        )
+                        if (
+                            bad_near_id
+                            and bad_near_id not in rejected_ids
+                            and allow_async_ssd
+                            and getattr(
+                                getattr(bank, "cold_tier", None),
+                                "SUPPORTS_NEAR_EXCLUDED_ENTRY_IDS",
+                                False,
+                            )
+                        ):
+                            rejected_ids.add(bad_near_id)
+                            next_excl = frozenset(rejected_ids)
+                            retry_near = _build_near_prefetch_fn(
+                                min_restore=best_non_partial,
+                                block_floor=near_floor,
+                                excluded=next_excl,
+                            )
+                            if callable(retry_near):
+                                t_retry, st_retry = self._start_ssd_prefetch_ticket_with_status(
+                                    slot,
+                                    kind="partial",
+                                    fetch_fn=retry_near,
+                                    entry_id=None,
+                                    min_restore=best_non_partial,
+                                    block_floor=near_floor,
+                                    excluded_entry_ids=next_excl,
+                                )
+                                if t_retry is not None:
+                                    self.ssd_prefetch_yields += 1
+                                    return self._SSD_PREFETCH_PENDING, 0
+                                if st_retry == "saturated" and _handle_queue_saturation():
+                                    return self._SSD_PREFETCH_PENDING, 0
+                        exhausted_kinds["partial"] = partial_sig
 
         # 3. Winning complete SSD prefix beats RAM; carry its winning entry_id
         # into restore_cold_exact and avoid re-decoding the same rejected full
         # payload on fallback.
         cold_exact_attempted = False
         cold_floor = max(ram_reuse, floor_len)
-        if cold_exact_len > cold_floor:
+        exact_sig = (cold_exact_entry_id, int(cold_floor))
+        if (
+            cold_exact_len > cold_floor
+            and "exact" not in expired_kinds
+            and exhausted_kinds.get("exact") != exact_sig
+        ):
             restore_cold_exact_fn = getattr(bank, "restore_cold_exact", None)
             restore_cold_fn = (
                 restore_cold_exact_fn
@@ -38015,69 +39182,162 @@ class _Qwen4BatchedExecutionDriver:
                 or getattr(bank, "_restore_cold", None)
             )
             if callable(restore_cold_fn):
-                cold_exact_attempted = True
-                rc_policy_fp = lookup_identity.get("policy_fingerprint")
-                rc_kw: dict[str, Any] = {
-                    "session_id": lookup_identity.get("session_id"),
-                    "hidden_variant": lookup_identity.get("hidden_variant"),
-                    "template_hash": lookup_identity.get("template_hash"),
-                    "mtp_history_policy": lookup_identity.get("mtp_history_policy"),
-                    "draft_head_identity": lookup_identity.get("draft_head_identity"),
-                    "policy_fingerprint": rc_policy_fp,
-                    "cache_factory": self.model.make_cache,
-                    "mtp_cache_factory": self.model.make_mtp_cache if slot_has_mtp else None,
-                    "require_mtp_history": False,
-                    "min_prefix_len": cold_floor + 1,
-                }
-                if "kv_layout" in lookup_identity:
-                    rc_kw["kv_layout"] = lookup_identity["kv_layout"]
-                if cold_exact_entry_id:
-                    rc_kw["entry_id"] = cold_exact_entry_id
-                if restore_cold_exact_fn is None:
-                    resolve_v3_id = getattr(bank, "_resolve_v3_identity", None)
-                    if callable(resolve_v3_id):
-                        try:
-                            (
-                                eff_sv,
-                                eff_pd,
-                                eff_kvl,
-                                eff_cm,
-                                eff_fp,
-                                eff_strict,
-                            ) = resolve_v3_id(
-                                policy_fingerprint=rc_policy_fp,
-                                kv_layout=lookup_identity.get("kv_layout"),
-                                for_write=False,
+                excl_exact = frozenset(rejected_ids)
+                eff_exact_id = (
+                    None
+                    if (cold_exact_entry_id and cold_exact_entry_id in excl_exact)
+                    else cold_exact_entry_id
+                )
+                pref_state, pref_record = _consume_or_yield_ssd_prefetch(
+                    "exact",
+                    entry_id=eff_exact_id,
+                    min_restore=cold_floor,
+                    block_floor=0,
+                    excluded_entry_ids=excl_exact,
+                )
+                if pref_state == "pending":
+                    return self._SSD_PREFETCH_PENDING, 0
+                if pref_state == "expired":
+                    expired_kinds.add("exact")
+                else:
+                    skip_exact_sync = False
+                    if pref_state == "none" and allow_async_ssd:
+                        fetch_exact = _build_exact_prefetch_fn(
+                            min_restore=cold_floor,
+                            entry_id=eff_exact_id,
+                            excluded=excl_exact,
+                        )
+                        if callable(fetch_exact):
+                            ticket_e, st_e = self._start_ssd_prefetch_ticket_with_status(
+                                slot,
+                                kind="exact",
+                                fetch_fn=fetch_exact,
+                                entry_id=eff_exact_id,
+                                min_restore=cold_floor,
+                                excluded_entry_ids=excl_exact,
                             )
-                            rc_kw["policy_fingerprint"] = eff_fp
-                            rc_kw["bank_schema_version"] = eff_sv
-                            rc_kw["execution_profile_digest"] = eff_pd
-                            rc_kw["kv_layout"] = eff_kvl
-                            rc_kw["compute_mode"] = eff_cm
-                            rc_kw["strict_v3"] = eff_strict
+                            if ticket_e is not None:
+                                self.ssd_prefetch_yields += 1
+                                return self._SSD_PREFETCH_PENDING, 0
+                            if st_e == "saturated":
+                                if _handle_queue_saturation():
+                                    return self._SSD_PREFETCH_PENDING, 0
+                                expired_kinds.add("exact")
+                                skip_exact_sync = True
+                    if not skip_exact_sync:
+                        cold_exact_attempted = True
+                        rejected_now: set[str] = set()
+                        rc_policy_fp = lookup_identity.get("policy_fingerprint")
+                        rc_kw: dict[str, Any] = {
+                            "session_id": lookup_identity.get("session_id"),
+                            "hidden_variant": lookup_identity.get("hidden_variant"),
+                            "template_hash": lookup_identity.get("template_hash"),
+                            "mtp_history_policy": lookup_identity.get("mtp_history_policy"),
+                            "draft_head_identity": lookup_identity.get("draft_head_identity"),
+                            "policy_fingerprint": rc_policy_fp,
+                            "cache_factory": self.model.make_cache,
+                            "mtp_cache_factory": self.model.make_mtp_cache if slot_has_mtp else None,
+                            "require_mtp_history": False,
+                            "min_prefix_len": cold_floor + 1,
+                            "excluded_entry_ids": excl_exact,
+                            "rejected_entry_ids_out": rejected_now,
+                        }
+                        if "kv_layout" in lookup_identity:
+                            rc_kw["kv_layout"] = lookup_identity["kv_layout"]
+                        if eff_exact_id:
+                            rc_kw["entry_id"] = eff_exact_id
+                        if pref_state == "ready":
+                            rc_kw["prefetched_record"] = pref_record
+                            if allow_async_ssd:
+                                rc_kw["allow_owner_fallback_lookup"] = False
+                        if restore_cold_exact_fn is None:
+                            resolve_v3_id = getattr(bank, "_resolve_v3_identity", None)
+                            if callable(resolve_v3_id):
+                                try:
+                                    (
+                                        eff_sv,
+                                        eff_pd,
+                                        eff_kvl,
+                                        eff_cm,
+                                        eff_fp,
+                                        eff_strict,
+                                    ) = resolve_v3_id(
+                                        policy_fingerprint=rc_policy_fp,
+                                        kv_layout=lookup_identity.get("kv_layout"),
+                                        for_write=False,
+                                    )
+                                    rc_kw["policy_fingerprint"] = eff_fp
+                                    rc_kw["bank_schema_version"] = eff_sv
+                                    rc_kw["execution_profile_digest"] = eff_pd
+                                    rc_kw["kv_layout"] = eff_kvl
+                                    rc_kw["compute_mode"] = eff_cm
+                                    rc_kw["strict_v3"] = eff_strict
+                                except Exception:
+                                    pass
+                        filtered_rc = {
+                            k: v
+                            for k, v in rc_kw.items()
+                            if _callable_accepts_keyword(restore_cold_fn, k)
+                        }
+                        try:
+                            ssd_restored = restore_cold_fn(runtime, keys, **filtered_rc)
                         except Exception:
-                            pass
-                filtered_rc = {
-                    k: v
-                    for k, v in rc_kw.items()
-                    if _callable_accepts_keyword(restore_cold_fn, k)
-                }
-                try:
-                    ssd_restored = restore_cold_fn(runtime, keys, **filtered_rc)
-                except Exception:
-                    ssd_restored = None
-                if ssd_restored is not None:
-                    ssd_installed = self._validated_restored_prefix_len(
-                        ssd_restored,
-                        keys=keys,
-                        max_prompt_len=int(slot.prompt_len),
-                        is_full_restore=True,
-                    )
-                    ssd_exact_ok = (ssd_installed < n) or (
-                        getattr(ssd_restored, "logits", None) is not None
-                    )
-                    if ssd_installed > cold_floor and ssd_exact_ok:
-                        return ssd_restored, ssd_installed
+                            ssd_restored = None
+                        if ssd_restored is not None:
+                            ssd_installed = self._validated_restored_prefix_len(
+                                ssd_restored,
+                                keys=keys,
+                                max_prompt_len=int(slot.prompt_len),
+                                is_full_restore=True,
+                            )
+                            ssd_exact_ok = (ssd_installed < n) or (
+                                getattr(ssd_restored, "logits", None) is not None
+                            )
+                            if ssd_installed > cold_floor and ssd_exact_ok:
+                                if pref_state == "ready":
+                                    self.ssd_prefetch_hits += 1
+                                _retire_unused_ticket_for_slot()
+                                return ssd_restored, ssd_installed
+                        if pref_state == "ready":
+                            if pref_record is not None:
+                                bad_rec_id = str(getattr(pref_record, "entry_id", "") or "")
+                                if bad_rec_id:
+                                    rejected_now.add(bad_rec_id)
+                            new_rejections = rejected_now - rejected_ids
+                            rejected_ids.update(rejected_now)
+                            if (
+                                new_rejections
+                                and allow_async_ssd
+                                and getattr(
+                                    getattr(bank, "cold_tier", None),
+                                    "SUPPORTS_EXACT_ROW_FILTERS",
+                                    False,
+                                )
+                            ):
+                                next_excl_e = frozenset(rejected_ids)
+                                retry_exact = _build_exact_prefetch_fn(
+                                    min_restore=cold_floor,
+                                    entry_id=None,
+                                    excluded=next_excl_e,
+                                )
+                                if callable(retry_exact):
+                                    t_re, st_re = self._start_ssd_prefetch_ticket_with_status(
+                                        slot,
+                                        kind="exact",
+                                        fetch_fn=retry_exact,
+                                        entry_id=None,
+                                        min_restore=cold_floor,
+                                        excluded_entry_ids=next_excl_e,
+                                    )
+                                    if t_re is not None:
+                                        self.ssd_prefetch_yields += 1
+                                        return self._SSD_PREFETCH_PENDING, 0
+                                    if st_re == "saturated" and _handle_queue_saturation():
+                                        return self._SSD_PREFETCH_PENDING, 0
+                            exhausted_kinds["exact"] = exact_sig
+
+        # Retire any superseded/unused prefetch ticket before returning RAM/none.
+        _retire_unused_ticket_for_slot()
 
         # 4. Also check shared-prefix / divergent-prompt GDN checkpoints below
         # the default 512-token block-prefix floor (e.g. a 320-token coalesced
@@ -38105,6 +39365,9 @@ class _Qwen4BatchedExecutionDriver:
                 sub_floor_hit = _run_near_lookup(
                     min_restore=near_min_restore,
                     block_floor=near_floor,
+                    prefetched_cold_near=(
+                        None if allow_async_ssd else self._SSD_PREFETCH_UNSET
+                    ),
                 )
                 if sub_floor_hit is not None:
                     return sub_floor_hit
@@ -38144,6 +39407,10 @@ class _Qwen4BatchedExecutionDriver:
             bank.restore, "prefer_longer_ssd"
         ):
             restore_kw["prefer_longer_ssd"] = False
+        if (allow_async_ssd or cold_exact_attempted or plan_ran) and _callable_accepts_keyword(
+            bank.restore, "allow_cold_fallback"
+        ):
+            restore_kw["allow_cold_fallback"] = False
         restored = bank.restore(runtime, keys, **restore_kw)
         if restored is None:
             return None, 0
@@ -38436,14 +39703,14 @@ class _Qwen4BatchedExecutionDriver:
         """Idempotently drop a slot's KV/MTP cache and active tracking (e.g. cancel-after-prefill)."""
 
         sid = int(slot_id)
-        removed = False
+        removed = self._cancel_ssd_prefetch(sid)
+        self._release_donor_hold_for_slot(sid)
         with self._lock:
             if self._slot_single_caches.pop(sid, None) is not None:
                 removed = True
             if self._slot_single_mtp_caches.pop(sid, None) is not None:
                 removed = True
             self._pending_retries.pop(sid, None)
-            self._active_donor_holds.pop(sid, None)
             self._slot_mtp_position_bases.pop(sid, None)
             if self._active_cache is not None and sid in self._active_slot_ids:
                 removed = True
@@ -40728,22 +41995,160 @@ class _Qwen4BatchedExecutionDriver:
             non_compute_elapsed_s=total_non_compute,
         )
 
-    def prefill_fn(
+    def _has_live_decoders_for_async_ssd(self) -> bool:
+        if self._active_slot_ids:
+            return True
+        sched_obj = self._scheduler_obj()
+        if sched_obj is not None:
+            if getattr(sched_obj, "_decode_ready", None):
+                return True
+            ext_fn = getattr(sched_obj, "_has_external_decode_locked", None)
+            if callable(ext_fn):
+                try:
+                    return bool(ext_fn())
+                except Exception:
+                    pass
+        return False
+
+    def _should_materialize_parked_cow_for_bank(
+        self,
+        slot_cache: Sequence[Any],
+        bank: Any | None,
+        *,
+        slot_ref: Any | None = None,
+    ) -> bool:
+        """Check PLE file-cache & SessionBank headroom BEFORE expanding a parked COW slot.
+
+        Prevents finishing high-B COW slots from blindly materializing redundant ~300 MB
+        unshared prefix copies that starve macOS's OS page cache holding the SSD-streamed
+        PLE n-gram table and trigger NVMe pagein storms / Level-4 pressure trims.
+        """
+        has_parked = any(
+            getattr(entry, "_cow_parked_tail_only", False)
+            for entry in (slot_cache or ())
+            if entry is not None
+        )
+        if not has_parked or bank is None:
+            return True
+        est_bytes = 0
+        for entry in slot_cache:
+            if entry is None:
+                continue
+            est_fn = getattr(entry, "estimated_materialized_nbytes", None)
+            if callable(est_fn):
+                est_bytes += int(est_fn())
+            else:
+                est_bytes += int(getattr(entry, "nbytes", 0) or 0)
+        if est_bytes <= 0:
+            return True
+
+        eff_max_fn = getattr(bank, "effective_max_bytes", None)
+        eff_cap = (
+            int(eff_max_fn())
+            if callable(eff_max_fn)
+            else int(getattr(bank, "max_bytes", 0) or 0)
+        )
+        cur_bank = int(getattr(bank, "total_nbytes", 0) or 0)
+        ple_reserve = int(
+            getattr(self.state, "ple_file_cache_headroom_bytes", 0)
+            or getattr(bank, "file_cache_headroom_bytes", 0)
+            or 0
+        )
+        live_b = max(len(self._live_slots), len(self._active_slot_ids))
+
+        def _shed_idle_bank(target_bytes: int) -> bool:
+            shrink_fn = getattr(bank, "shrink_to_bytes", None)
+            if not callable(shrink_fn):
+                return False
+            try:
+                in_flight = _in_flight_session_ids(self.state)
+            except Exception:
+                in_flight = set()
+            slot_sid = self._v3_slot_session_id(slot_ref)
+            if slot_sid:
+                in_flight = set(in_flight) | {slot_sid}
+            protected_donor_keys = self._collect_outstanding_donor_keys(bank, slot_ref)
+            target_clamped = max(0, int(target_bytes))
+            needed_shed = max(
+                0, int(getattr(bank, "total_nbytes", 0) or 0) - target_clamped
+            )
+            if needed_shed <= 0:
+                return True
+            reclaim_fn = getattr(bank, "reclaimable_nbytes", None)
+            if callable(reclaim_fn):
+                try:
+                    rec_kw: dict[str, Any] = {"keep_session_ids": in_flight}
+                    if _callable_accepts_keyword(reclaim_fn, "protect_keys"):
+                        rec_kw["protect_keys"] = protected_donor_keys
+                    reclaimable = int(reclaim_fn(**rec_kw) or 0)
+                    if reclaimable < needed_shed:
+                        # Optional parked COW expansion must never evict idle
+                        # entries if it still cannot fit without taking protected
+                        # sessions or waiting requests' validated donors.
+                        return False
+                except Exception:
+                    pass
+            shrink_kw: dict[str, Any] = {
+                "reason": "high_b_cow_headroom",
+                "protect_session_ids": in_flight,
+            }
+            if _callable_accepts_keyword(shrink_fn, "protect_keys"):
+                shrink_kw["protect_keys"] = protected_donor_keys
+            try:
+                shrink_fn(target_clamped, **shrink_kw)
+            except Exception:
+                return False
+            return True
+
+        if eff_cap > 0 and (cur_bank + est_bytes) > eff_cap:
+            if not _shed_idle_bank(max(0, eff_cap - est_bytes)):
+                return False
+            cur_bank = int(getattr(bank, "total_nbytes", 0) or 0)
+            eff_cap = (
+                int(eff_max_fn())
+                if callable(eff_max_fn)
+                else int(getattr(bank, "max_bytes", 0) or 0)
+            )
+            if eff_cap > 0 and (cur_bank + est_bytes) > eff_cap:
+                return False
+
+        if live_b >= 8 and ple_reserve > 0:
+            gib = 1024**3
+            try:
+                sys_mem = _read_system_memory()
+            except Exception:
+                sys_mem = None
+            if sys_mem is not None:
+                min_avail_needed = ple_reserve + est_bytes + 2 * gib
+                if int(sys_mem.available_bytes) < min_avail_needed:
+                    deficit = min_avail_needed - int(sys_mem.available_bytes)
+                    if not _shed_idle_bank(max(0, cur_bank - deficit)):
+                        return False
+                    try:
+                        sys_mem_after = _read_system_memory()
+                    except Exception:
+                        sys_mem_after = sys_mem
+                    if (
+                        sys_mem_after is not None
+                        and int(sys_mem_after.available_bytes) < min_avail_needed
+                    ):
+                        return False
+        return True
+
+    def _prepare_slot_for_prefill(
         self,
         slot_state: Any,
         slot: Any,
-        token_budget: int,
-        context: Any,
-    ) -> Any:
+        *,
+        allow_async_ssd: bool = False,
+    ) -> dict[str, Any]:
+        """Run first-entry SessionBank/COW/async-SSD restore or fetch active single cache."""
         import mlx.core as mx
-        from mtplx.attention_context import attention_phase
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
 
-        prefill_fn_start_s = time.perf_counter()
         sid = int(slot.slot_id)
         vision = slot_state.extra.get("vision")
         first_prefill = not slot_state.extra.get("_session_restore_attempted")
-        # A zero count distinguishes a target-only Qwen4 turn from other V3 drivers.
         slot.metadata.setdefault("qwen4_drafted_tokens", 0)
         pf = slot.metadata.setdefault("qwen4_prefill", {"prefill_total_steps": 0, "prefill_native_steps": 0})
         coverage = slot_state.extra.get("prefill_coverage")
@@ -40759,13 +42164,13 @@ class _Qwen4BatchedExecutionDriver:
         _win_tokens = int(slot_state.extra.get("_mtp_window_tokens") or 0)
         restored_exact_payload: tuple[Any, Any | None, list[Any], list[Any] | None] | None = None
         coalesced_credit = 0
+        early_result: Any | None = None
         with self._lock:
             self._live_slots[sid] = slot
             slot_has_mtp = self._has_mtp(slot)
             cache = self._slot_single_caches.get(sid)
             mtp_cache = self._slot_single_mtp_caches.get(sid) if slot_has_mtp else None
 
-            # Attempt SessionBank prefix restore once before allocating a cold cache.
             if (
                 cache is None
                 and int(slot.prompt_tokens_done) == 0
@@ -40805,18 +42210,12 @@ class _Qwen4BatchedExecutionDriver:
                     else (bool(_gen_capture_final) and bank is not None)
                 )
                 runtime = getattr(self.state, "runtime", None)
-                # 1. Validate any leased COW prefix WITHOUT allocating or consuming
-                # a SessionBank lease yet, so a longer warm RAM/SSD/retry entry can
-                # ALWAYS beat a shorter COW shared prefix!
                 cow_cand_len, cow_was_rejected = self._validate_qwen4_cow_candidate(
                     slot=slot,
                     slot_has_mtp=slot_has_mtp,
                     vision=vision,
                     win_tokens=_win_tokens,
                 )
-                # 2. If SessionBank is active and COW is not already a 100% exact
-                # full-prompt hit, check retry + RAM + SSD for a strictly longer
-                # usable state BEFORE installing COW!
                 if (
                     bank is not None
                     and runtime is not None
@@ -40825,8 +42224,6 @@ class _Qwen4BatchedExecutionDriver:
                     and cow_cand_len < int(slot.prompt_len)
                 ):
                     keys = vision.keys if vision is not None else list(slot.prompt_ids)
-                    # Short streams skip the standalone prompt write. A retry can
-                    # instead use the prompt checkpoint in its accepted answer.
                     request = slot.metadata.get("request_observability") or {}
                     can_peek_session = (
                         bool(identity["session_id"])
@@ -40843,40 +42240,11 @@ class _Qwen4BatchedExecutionDriver:
                     restored = None
                     restored_via_retry = False
                     prefix_len = 0
-                    # Resolve and hold all validated donor keys (pixel-keyed, exact/near,
-                    # and retry checkpoints) through the entire clone/restore phase so
-                    # concurrent admission/growth checks cannot evict our donors.
                     held_donor_keys = self._resolve_slot_validated_donor_keys(
                         bank, slot, slot_state=slot_state
                     )
-                    if held_donor_keys:
-                        self._active_donor_holds[sid] = set(held_donor_keys)
-                    bank_hold_ctx: Any = nullcontext()
-                    if held_donor_keys:
-                        hold_plural = getattr(bank, "hold_donors", None) or getattr(
-                            bank, "hold_donor_keys", None
-                        )
-                        if callable(hold_plural):
-                            maybe_ctx = hold_plural(held_donor_keys)
-                            if hasattr(maybe_ctx, "__enter__") and hasattr(maybe_ctx, "__exit__"):
-                                bank_hold_ctx = maybe_ctx
-                        else:
-                            acquire_single = getattr(bank, "acquire_donor_hold", None)
-                            if callable(acquire_single):
-                                @contextmanager
-                                def _multi_donor_hold(keys_to_hold: set[tuple[int, ...]]):
-                                    releases = []
-                                    try:
-                                        for donor_key in keys_to_hold:
-                                            rel = acquire_single(donor_key)
-                                            if callable(rel):
-                                                releases.append(rel)
-                                        yield
-                                    finally:
-                                        for rel in reversed(releases):
-                                            rel()
-
-                                bank_hold_ctx = _multi_donor_hold(set(held_donor_keys))
+                    bank_hold_ctx = self._set_donor_hold_for_slot(sid, bank, held_donor_keys)
+                    keep_donor_holds_for_pending = False
                     try:
                         with bank_hold_ctx:
                             if slot_has_mtp and can_peek_session:
@@ -40924,12 +42292,40 @@ class _Qwen4BatchedExecutionDriver:
                                         slot_has_mtp=slot_has_mtp,
                                         identity=identity,
                                         min_prefix_tokens=cow_cand_len,
+                                        allow_async_ssd=allow_async_ssd,
                                     )
                                 except Exception:
                                     restored = None
                                     prefix_len = 0
+                            elif restored_via_retry:
+                                self._cancel_ssd_prefetch(sid, slot=slot)
+                            keep_donor_holds_for_pending = restored is self._SSD_PREFETCH_PENDING
                     finally:
-                        self._active_donor_holds.pop(sid, None)
+                        if not keep_donor_holds_for_pending:
+                            self._release_donor_hold_for_slot(sid)
+                    if restored is self._SSD_PREFETCH_PENDING:
+                        slot_state.extra["_session_restore_attempted"] = False
+                        early_result = V3PrefillStepResult(
+                            tokens_consumed=0,
+                            done_prefill=False,
+                            first_token_emitted=False,
+                            finished=False,
+                            compute_elapsed_s=0.0,
+                            non_compute_elapsed_s=0.0,
+                            is_compile_or_io_outlier=True,
+                            yield_to_decode=True,
+                            ssd_prefetch_yield=True,
+                        )
+                        return {
+                            "early_result": early_result,
+                            "cache": None,
+                            "mtp_cache": None,
+                            "vision": vision,
+                            "slot_has_mtp": slot_has_mtp,
+                            "pf": pf,
+                            "coverage": coverage,
+                            "first_prefill": first_prefill,
+                        }
                     if restored is not None and prefix_len > cow_cand_len:
                         exact_full = prefix_len >= int(slot.prompt_len)
                         can_use = (
@@ -40946,8 +42342,6 @@ class _Qwen4BatchedExecutionDriver:
                             ):
                                 cow_cand_len = 0
                             else:
-                                # Switching from shared COW to an unshared bank restore:
-                                # reprice before releasing COW; keep COW if bank won't fit!
                                 saved_cow_view = slot.cow_view
                                 slot.cow_view = None
                                 if self._recheck_cow_fallback_capacity(slot):
@@ -41001,9 +42395,6 @@ class _Qwen4BatchedExecutionDriver:
                                     if _win_tokens > 0:
                                         max_retained = max(0, _win_tokens - suffix_rows)
                                         if max_retained == 0:
-                                            # Remaining suffix alone covers the full
-                                            # trailing draft window: reset draft cache
-                                            # and prefill only the trailing window.
                                             _win_start_tok = max(
                                                 1, int(slot.prompt_len) - _win_tokens
                                             )
@@ -41088,9 +42479,6 @@ class _Qwen4BatchedExecutionDriver:
                                             )
                                         slot_state.extra["_mtp_window_start_tok"] = 1
                                 elif not exact_full:
-                                    # Seed the head with the new suffix. The first
-                                    # new target row supplies the missing hidden
-                                    # state. Never claim the earlier draft rows.
                                     start_tok = max(prefix_len + 1, int(slot.prompt_len) - _win_tokens if _win_tokens else 1)
                                     mtp_cache = self.model.make_mtp_cache()
                                     self._slot_single_mtp_caches[sid] = mtp_cache
@@ -41098,8 +42486,6 @@ class _Qwen4BatchedExecutionDriver:
                                     self._set_slot_mtp_position_base(sid, mtp_cache, start_tok - 1)
                                     slot.metadata["v3_mtp_history_start"] = start_tok
                                 else:
-                                    # Exact hit without a widened row. The first
-                                    # pending token must pass the target once.
                                     slot_state.extra["seed_mtp_at"] = prefix_len
                             slot.prefix_restored_tokens = prefix_len
                             slot.metadata.pop("_cow_coalesced_pending_tokens", None)
@@ -41107,7 +42493,6 @@ class _Qwen4BatchedExecutionDriver:
                                 coalesced_hint = int(
                                     slot.metadata.get("_coalesced_prefix_tokens", 0) or 0
                                 )
-                                # A longer hit already belonged to this follower.
                                 if coalesced_hint > 0 and prefix_len == slot.shared_prefix_tokens:
                                     coalesced_credit = min(prefix_len, coalesced_hint)
                             slot.prefix_matched_tokens = prefix_len
@@ -41137,9 +42522,10 @@ class _Qwen4BatchedExecutionDriver:
                                 )
                     elif getattr(bank, "last_miss_reason", None) and cow_cand_len <= 0:
                         slot.metadata["cache_miss_reason"] = str(bank.last_miss_reason)
+                else:
+                    self._cancel_ssd_prefetch(sid, slot=slot)
+                    self._release_donor_hold_for_slot(sid)
 
-                # 3. Install validated page-backed COW shared prefix if no longer
-                # warm bank restore won above.
                 if cache is None and cow_cand_len > 0:
                     cow_restored = self._try_restore_qwen4_cow_prefix(
                         slot=slot,
@@ -41186,8 +42572,6 @@ class _Qwen4BatchedExecutionDriver:
                     else:
                         cow_was_rejected = True
 
-                # 4. If a previously leased COW attachment failed validation, recheck
-                # capacity + growth_guard BEFORE falling back to unshared/cold buffers!
                 if cache is None and cow_was_rejected:
                     slot.metadata.pop("_cow_coalesced_pending_tokens", None)
                     slot.metadata.pop("_cow_pending_prefix_tokens", None)
@@ -41196,7 +42580,7 @@ class _Qwen4BatchedExecutionDriver:
                             "reason": "qwen4_cow_fallback_refused",
                             "completion_tokens": 0,
                         }
-                        return V3PrefillStepResult(
+                        early_result = V3PrefillStepResult(
                             tokens_consumed=0,
                             done_prefill=True,
                             first_token_emitted=False,
@@ -41204,7 +42588,6 @@ class _Qwen4BatchedExecutionDriver:
                             stop_reason=StopReason.MEMORY_STOP,
                         )
                 elif cache is not None and cow_was_rejected:
-                    # Bank restore succeeded after COW rejection; still recheck capacity!
                     if not self._recheck_cow_fallback_capacity(slot):
                         self._slot_single_caches.pop(sid, None)
                         self._slot_single_mtp_caches.pop(sid, None)
@@ -41216,7 +42599,7 @@ class _Qwen4BatchedExecutionDriver:
                             "reason": "qwen4_cow_fallback_refused",
                             "completion_tokens": 0,
                         }
-                        return V3PrefillStepResult(
+                        early_result = V3PrefillStepResult(
                             tokens_consumed=0,
                             done_prefill=True,
                             first_token_emitted=False,
@@ -41224,7 +42607,7 @@ class _Qwen4BatchedExecutionDriver:
                             stop_reason=StopReason.MEMORY_STOP,
                         )
 
-            if cache is None:
+            if early_result is None and cache is None:
                 slot.metadata.pop("_cow_coalesced_pending_tokens", None)
                 slot.metadata.pop("_cow_pending_prefix_tokens", None)
                 cache = self.model.make_cache()
@@ -41234,15 +42617,25 @@ class _Qwen4BatchedExecutionDriver:
                     self._slot_single_mtp_caches[sid] = mtp_cache
         if coalesced_credit > 0:
             self._record_coalesced_restore(coalesced_credit)
+        if early_result is not None:
+            return {
+                "early_result": early_result,
+                "cache": cache,
+                "mtp_cache": mtp_cache,
+                "vision": vision,
+                "slot_has_mtp": slot_has_mtp,
+                "pf": pf,
+                "coverage": coverage,
+                "first_prefill": first_prefill,
+            }
         if vision is not None and first_prefill:
             vision.bind(slot, cache)
-
         if restored_exact_payload is not None:
             r_logits, r_hidden, r_cache, r_mtp = restored_exact_payload
             if (slot_state.extra.get("session_bank_identity") or {}).get("mtp_history_policy") == "cycle":
                 slot_state.extra["prompt_boundary_logits"] = r_logits.reshape(1, -1)
             logits_1d = r_logits.reshape(-1)
-            return self._emit_prefill_first_token(
+            early_result = self._emit_prefill_first_token(
                 slot=slot,
                 slot_state=slot_state,
                 logits_row=logits_1d,
@@ -41253,9 +42646,17 @@ class _Qwen4BatchedExecutionDriver:
                 tokens_consumed=0,
                 commit_prompt_boundary=False,
             )
+            return {
+                "early_result": early_result,
+                "cache": r_cache,
+                "mtp_cache": r_mtp,
+                "vision": vision,
+                "slot_has_mtp": slot_has_mtp,
+                "pf": pf,
+                "coverage": coverage,
+                "first_prefill": first_prefill,
+            }
 
-        # Cold prefill (or trunk-only restore): resolve QSA 128K+ auto-window
-        # start once per slot so V3 skips early prompt rows for the MTP head.
         if "_mtp_window_start_tok" not in slot_state.extra:
             _win_start_tok = (
                 max(1, int(slot.prompt_len) - _win_tokens)
@@ -41267,6 +42668,656 @@ class _Qwen4BatchedExecutionDriver:
                 self._set_slot_mtp_position_base(
                     sid, mtp_cache, max(0, _win_start_tok - 1)
                 )
+
+        return {
+            "early_result": None,
+            "cache": cache,
+            "mtp_cache": mtp_cache,
+            "vision": vision,
+            "slot_has_mtp": slot_has_mtp,
+            "pf": pf,
+            "coverage": coverage,
+            "first_prefill": first_prefill,
+        }
+
+    def _update_slot_mtp_history_after_prefill(
+        self,
+        *,
+        sid: int,
+        slot_state: Any,
+        mtp_cache: list[Any] | None,
+        widened: Any | None,
+        x: Any,
+        start: int,
+        end: int,
+        embedded: Any | None = None,
+    ) -> None:
+        import mlx.core as mx
+
+        if mtp_cache is None or widened is None:
+            return
+        _win_start_tok = int(slot_state.extra.get("_mtp_window_start_tok", 1) or 1)
+        if _win_start_tok > 1 and end <= _win_start_tok:
+            if end == _win_start_tok:
+                slot_state.extra["_prefill_prev_widened"] = mx.contiguous(
+                    widened[:, -1:, :]
+                )
+            return
+        prev_w = slot_state.extra.get("_prefill_prev_widened")
+        if prev_w is not None:
+            w_seq = mx.concatenate([prev_w, widened[:, :-1, :]], axis=1)
+            tok_seq = x
+            tok_abs_start = start
+        elif int(x.shape[1]) > 1:
+            w_seq = widened[:, :-1, :]
+            tok_seq = x[:, 1:]
+            tok_abs_start = start + 1
+        else:
+            w_seq = None
+            tok_seq = None
+            tok_abs_start = start + 1
+        if (
+            w_seq is not None
+            and tok_seq is not None
+            and _win_start_tok > 1
+            and tok_abs_start < _win_start_tok
+        ):
+            drop = _win_start_tok - tok_abs_start
+            if drop >= int(tok_seq.shape[1]):
+                w_seq = None
+                tok_seq = None
+            elif drop > 0:
+                w_seq = w_seq[:, drop:, :]
+                tok_seq = tok_seq[:, drop:]
+        if w_seq is not None and tok_seq is not None and int(tok_seq.shape[1]) > 0:
+            cur_base = self._slot_mtp_position_bases.get(sid, 0)
+            if cur_base > 0:
+                self._tag_mtp_position_base(mtp_cache, cur_base)
+            tok_emb = (
+                self.lm.model.embed_tokens(tok_seq)
+                if embedded is None
+                else embedded[:, -tok_seq.shape[1] :, :]
+            )
+            self.lm.mtp.fuse_and_run_history(w_seq, tok_emb, mtp_cache)
+        slot_state.extra["_prefill_prev_widened"] = mx.contiguous(
+            widened[:, -1:, :]
+        )
+
+    def prefill_packed_fn(
+        self,
+        entries: tuple[tuple[Any, Any, Any], ...],
+        batch: Any,
+    ) -> dict[int, Any]:
+        """Packed multi-request text-only prefill sharing 1x MoE weight reads across K slots."""
+        import mlx.core as mx
+        from mtplx.attention_context import attention_phase
+        from mtplx.batching.v3_scheduler import V3PrefillStepResult
+        from mtplx.models.qwen4_exp import PackedPrefillSpan
+
+        packed_fwd = getattr(self.model, "forward_packed_prefill", None)
+        if not callable(packed_fwd) or len(entries) < 2:
+            st0, sl0, ctx0 = entries[0]
+            return {
+                int(sl0.slot_id): self.prefill_fn(
+                    st0, sl0, int(batch.total_token_budget), ctx0
+                )
+            }
+
+        results: dict[int, Any] = {}
+        compute_items: list[dict[str, Any]] = []
+        total_budget = max(1, int(batch.total_token_budget))
+        tokens_allocated = 0
+        has_live_decoders = bool(getattr(batch, "has_live_decoders", False))
+        step_budget_s = (
+            max(0.0, float(getattr(batch, "step_budget_s", 0.0) or 0.0))
+            if has_live_decoders
+            else 0.0
+        )
+        min_chunk_tokens = max(1, int(getattr(batch, "min_chunk_tokens", 1) or 1))
+        est_compute_fn = getattr(batch, "estimate_compute_s", None)
+        max_toks_fn = getattr(batch, "max_tokens_for_budget", None)
+        max_seen_restore_s = max(0.0, float(getattr(batch, "est_restore_s", 0.0) or 0.0))
+        cur_max_kv = 0
+        batch_start_s = time.perf_counter()
+
+        def _dense_cow_rows_for_cache(single_cache: Sequence[Any] | None) -> int:
+            if not single_cache:
+                return 0
+            for entry in single_cache:
+                if entry is None:
+                    continue
+                if bool(getattr(entry, "_cow_parked_tail_only", False)):
+                    return 0
+                pages = getattr(entry, "_cow_prefix_pages", None)
+                if pages:
+                    pg = max(4, int(getattr(pages[0], "page_size", 256) or 256))
+                    return len(pages) * pg
+            return 0
+
+        def _pending_cow_handoff_rows(cand_slot: Any) -> int:
+            cow_view = getattr(cand_slot, "cow_view", None)
+            lease = getattr(cow_view, "lease", None) if cow_view is not None else None
+            if lease is None or getattr(lease, "released", True):
+                return 0
+            ckpt = getattr(lease, "checkpoint", None)
+            if ckpt is None:
+                return 0
+            pg = max(4, int(getattr(ckpt, "page_size_tokens", 256) or 256))
+            shared_toks = int(getattr(ckpt, "prefix_tokens", 0) or 0)
+            if shared_toks <= 0 or shared_toks >= int(getattr(cand_slot, "prompt_len", 0) or 0):
+                return 0
+            return (shared_toks // pg) * pg
+
+        def _dense_cow_handoff_fits(cand_slot: Any) -> bool:
+            cand_sid = int(cand_slot.slot_id)
+            if cand_sid in self._slot_single_caches:
+                return True
+            cand_rows = _pending_cow_handoff_rows(cand_slot)
+            if cand_rows <= 0:
+                return True
+            sched = self._scheduler_obj()
+            capacity = getattr(sched, "qwen4_capacity", None) if sched is not None else None
+            if capacity is None:
+                return True
+            live_rows = [
+                r
+                for r in (
+                    _dense_cow_rows_for_cache(c)
+                    for c in self._slot_single_caches.values()
+                )
+                if r > 0
+            ]
+            if not live_rows:
+                return True
+            all_rows = [*live_rows, cand_rows]
+            # Paged admission funds one dense shared-prefix handoff (max(all_rows)).
+            # Gate any simultaneous extra dense copies against funded budget & headroom.
+            extra_rows = sum(all_rows) - max(all_rows)
+            if extra_rows <= 0:
+                return True
+            extra_bytes = extra_rows * int(capacity.bytes_per_row)
+            base_res = int(getattr(sched, "_reserved_bytes", 0) or 0)
+            planned_peak = base_res + extra_bytes
+            if planned_peak > int(capacity.budget_bytes):
+                return False
+            guard = getattr(capacity, "growth_guard", None)
+            if callable(guard) and not bool(guard(planned_peak, cand_slot)):
+                return False
+            return True
+
+        for slot_state, slot, context in entries:
+            if tokens_allocated >= total_budget:
+                break
+            if slot.is_terminal or slot.cancel_event.is_set():
+                continue
+            if compute_items and not _dense_cow_handoff_fits(slot):
+                continue
+            if has_live_decoders and step_budget_s > 0.0 and (results or compute_items):
+                elapsed_before_s = max(0.0, time.perf_counter() - batch_start_s)
+                if elapsed_before_s >= step_budget_s - 1e-6:
+                    break
+                needs_restore = (
+                    int(slot.prompt_tokens_done) == 0
+                    and not slot_state.extra.get("_session_restore_attempted")
+                )
+                pred_restore_s = max_seen_restore_s if needs_restore else 0.0
+                cur_fwd_s = (
+                    float(est_compute_fn(tokens_allocated, cur_max_kv))
+                    if (compute_items and callable(est_compute_fn))
+                    else 0.0
+                )
+                if compute_items:
+                    if elapsed_before_s + pred_restore_s + cur_fwd_s > step_budget_s + 1e-6:
+                        break
+                else:
+                    if elapsed_before_s + pred_restore_s > step_budget_s + 1e-6:
+                        break
+            item_start_s = time.perf_counter()
+            prep = self._prepare_slot_for_prefill(
+                slot_state,
+                slot,
+                allow_async_ssd=True,
+            )
+            now_after_prep_s = time.perf_counter()
+            item_restore_s = max(0.0, now_after_prep_s - item_start_s)
+            elapsed_s = max(0.0, now_after_prep_s - batch_start_s)
+            sid = int(slot.slot_id)
+            early_res = prep["early_result"]
+            is_ssd_pending = bool(
+                getattr(early_res, "ssd_prefetch_yield", False)
+                or (
+                    isinstance(slot.metadata, Mapping)
+                    and slot.metadata.get("_ssd_prefetch_pending")
+                )
+            )
+            if not is_ssd_pending:
+                max_seen_restore_s = max(max_seen_restore_s, item_restore_s)
+            if early_res is not None:
+                if (
+                    not is_ssd_pending
+                    and item_restore_s > 0.0
+                    and float(getattr(early_res, "non_compute_elapsed_s", 0.0) or 0.0) <= 0.0
+                ):
+                    early_res = replace(
+                        early_res, non_compute_elapsed_s=item_restore_s
+                    )
+                results[sid] = early_res
+                if has_live_decoders and step_budget_s > 0.0 and not is_ssd_pending:
+                    cur_fwd_s = (
+                        float(est_compute_fn(tokens_allocated, cur_max_kv))
+                        if (compute_items and callable(est_compute_fn))
+                        else 0.0
+                    )
+                    if elapsed_s + cur_fwd_s >= step_budget_s - 1e-6:
+                        break
+                    if not compute_items and (elapsed_s + max_seen_restore_s) > step_budget_s + 1e-6:
+                        break
+                continue
+            if prep["vision"] is not None:
+                # Defensive guard: never mix multimodal slots into packed text prefill.
+                if not compute_items:
+                    results[sid] = self.prefill_fn(
+                        slot_state, slot, total_budget - tokens_allocated, context
+                    )
+                    return results
+                continue
+
+            start = int(slot.prompt_tokens_done)
+            rem = max(0, int(slot.prompt_len) - start)
+            take = min(rem, total_budget - tokens_allocated)
+            if take <= 0:
+                results[sid] = V3PrefillStepResult(
+                    tokens_consumed=0,
+                    done_prefill=True,
+                    first_token_emitted=False,
+                    finished=False,
+                )
+                continue
+
+            just_restored_partial = bool(
+                prep["first_prefill"]
+                and int(getattr(slot, "prefix_restored_tokens", 0) or 0) > 0
+            )
+            if has_live_decoders and step_budget_s > 0.0:
+                new_max_kv = max(cur_max_kv, start)
+                rem_budget_s = max(0.0, step_budget_s - elapsed_s)
+                if not compute_items:
+                    fit_toks = (
+                        int(max_toks_fn(rem_budget_s, new_max_kv))
+                        if callable(max_toks_fn)
+                        else take
+                    )
+                    eff_take = min(take, max(min(rem, min_chunk_tokens), fit_toks))
+                    if just_restored_partial:
+                        should_yield_fn = getattr(context, "should_yield_after_restore", None)
+                        should_yield = (
+                            callable(should_yield_fn)
+                            and bool(should_yield_fn(elapsed_s, eff_take, start))
+                        ) or (
+                            callable(max_toks_fn)
+                            and fit_toks < min(rem, min_chunk_tokens)
+                            and elapsed_s > 0.010
+                        )
+                        if should_yield:
+                            results[sid] = V3PrefillStepResult(
+                                tokens_consumed=0,
+                                done_prefill=False,
+                                first_token_emitted=False,
+                                finished=False,
+                                compute_elapsed_s=0.0,
+                                non_compute_elapsed_s=item_restore_s,
+                                yield_to_decode=True,
+                            )
+                            return results
+                    elif results and callable(est_compute_fn):
+                        if elapsed_s + float(est_compute_fn(eff_take, new_max_kv)) > step_budget_s + 1e-6:
+                            break
+                    take = eff_take
+                else:
+                    max_total = (
+                        int(max_toks_fn(rem_budget_s, new_max_kv))
+                        if callable(max_toks_fn)
+                        else total_budget
+                    )
+                    max_add = max(0, max_total - tokens_allocated)
+                    exceeds = max_add <= 0 or (
+                        callable(est_compute_fn)
+                        and (
+                            elapsed_s
+                            + float(est_compute_fn(tokens_allocated + min(take, max_add), new_max_kv))
+                            > step_budget_s + 1e-6
+                        )
+                    )
+                    if exceeds:
+                        if just_restored_partial:
+                            results[sid] = V3PrefillStepResult(
+                                tokens_consumed=0,
+                                done_prefill=False,
+                                first_token_emitted=False,
+                                finished=False,
+                                compute_elapsed_s=0.0,
+                                non_compute_elapsed_s=item_restore_s,
+                                yield_to_decode=True,
+                            )
+                        break
+                    take = min(take, max_add)
+            elif just_restored_partial and has_live_decoders and not compute_items:
+                should_yield_fn = getattr(context, "should_yield_after_restore", None)
+                if callable(should_yield_fn) and should_yield_fn(
+                    elapsed_s, take, start
+                ):
+                    results[sid] = V3PrefillStepResult(
+                        tokens_consumed=0,
+                        done_prefill=False,
+                        first_token_emitted=False,
+                        finished=False,
+                        compute_elapsed_s=0.0,
+                        non_compute_elapsed_s=item_restore_s,
+                        yield_to_decode=True,
+                    )
+                    return results
+
+            end = start + take
+            sys_end = slot_state.extra.get("_system_segment_end")
+            if sys_end is None:
+                try:
+                    from mtplx.checkpoint_anchors import system_segment_end
+
+                    sys_end = int(system_segment_end(slot.prompt_ids) or 0)
+                except Exception:
+                    sys_end = 0
+                slot_state.extra["_system_segment_end"] = sys_end
+            if sys_end > start and sys_end < end:
+                end = sys_end
+            chunk = [int(t) for t in slot.prompt_ids[start:end]]
+            if not chunk:
+                continue
+
+            compute_items.append(
+                {
+                    "sid": sid,
+                    "slot_state": slot_state,
+                    "slot": slot,
+                    "context": context,
+                    "cache": prep["cache"],
+                    "mtp_cache": prep["mtp_cache"],
+                    "pf": prep["pf"],
+                    "coverage": prep["coverage"],
+                    "start": start,
+                    "end": end,
+                    "sys_end": sys_end,
+                    "chunk": chunk,
+                    "is_final": end >= int(slot.prompt_len),
+                    "restore_s": item_restore_s,
+                }
+            )
+            tokens_allocated += len(chunk)
+            cur_max_kv = max(cur_max_kv, start)
+            if has_live_decoders and step_budget_s > 0.0 and callable(est_compute_fn):
+                if elapsed_s + float(est_compute_fn(tokens_allocated, cur_max_kv)) >= step_budget_s - 1e-6:
+                    break
+
+        if not compute_items:
+            return results
+
+        if len(compute_items) == 1:
+            item = compute_items[0]
+            sid = item["sid"]
+            single_res = self.prefill_fn(
+                item["slot_state"],
+                item["slot"],
+                len(item["chunk"]),
+                item["context"],
+            )
+            if item["restore_s"] > 0.0:
+                single_res = replace(
+                    single_res,
+                    non_compute_elapsed_s=max(
+                        0.0, float(getattr(single_res, "non_compute_elapsed_s", 0.0) or 0.0)
+                    )
+                    + item["restore_s"],
+                )
+            results[sid] = single_res
+            return results
+
+        flat_ids: list[int] = []
+        spans: list[PackedPrefillSpan] = []
+        caches_list: list[list[Any]] = []
+        cursor = 0
+        need_any_widened = False
+        for item in compute_items:
+            chunk = item["chunk"]
+            flat_ids.extend(chunk)
+            # Each span carries its own individual reserved row target so one
+            # long prompt never inflates short peers' KV or indexer buffers.
+            item_rows_target = (
+                ((int(item["slot"].prompt_len) + 255) // 256) * 256
+                if getattr(item["slot"], "reserved_tokens", 0)
+                else 0
+            )
+            spans.append(
+                PackedPrefillSpan(
+                    start=cursor,
+                    end=cursor + len(chunk),
+                    is_final_chunk=bool(item["is_final"]),
+                    rows_target=item_rows_target,
+                )
+            )
+            cursor += len(chunk)
+            caches_list.append(item["cache"])
+            if item["mtp_cache"] is not None or item["is_final"]:
+                need_any_widened = True
+
+        token_ids_1d = mx.array(flat_ids, dtype=mx.int32)
+
+        compute_start_s = time.perf_counter()
+        from mtplx.engine.contracts import StopReason
+        from mtplx.generation import _PrefillCoverage, _record_process_prefill_steps
+
+        batch_coverage = _PrefillCoverage()
+        with attention_phase("prefill"):
+            with batch_coverage.forward():
+                if need_any_widened:
+                    logits_by_span, widened_by_span = packed_fwd(
+                        token_ids_1d,
+                        spans,
+                        caches_list,
+                        return_hidden=True,
+                    )
+                else:
+                    logits_by_span = packed_fwd(
+                        token_ids_1d,
+                        spans,
+                        caches_list,
+                        return_hidden=False,
+                    )
+                    widened_by_span = [None] * len(compute_items)
+
+            warn_slots: list[int] = []
+            warn_routes: Any = None
+            for item, widened_i in zip(compute_items, widened_by_span):
+                sid = item["sid"]
+                slot = item["slot"]
+                pf = item["pf"]
+                slot_cov = item["coverage"]
+                was_all_native = int(slot_cov.total_steps) == int(slot_cov.native_steps)
+                # Merge the packed batch's kernel route deltas into each
+                # participating slot's persistent _PrefillCoverage so later
+                # serial continuations never overwrite or erase a packed decline.
+                for bucket_name, bucket_vals in batch_coverage.routes.items():
+                    dest = slot_cov.routes.setdefault(bucket_name, {})
+                    for route_key, delta in bucket_vals.items():
+                        if delta:
+                            dest[route_key] = int(dest.get(route_key, 0)) + int(delta)
+                slot_cov.total_steps += int(batch_coverage.total_steps)
+                slot_cov.native_steps += int(batch_coverage.native_steps)
+                slot_cov.last_native = bool(batch_coverage.last_native)
+                pf["prefill_total_steps"] = int(slot_cov.total_steps)
+                pf["prefill_native_steps"] = int(slot_cov.native_steps)
+                warmup = bool((slot.metadata.get("request_observability") or {}).get("warmup"))
+                if not batch_coverage.last_native and was_all_native:
+                    warn_slots.append(sid)
+                    warn_routes = slot_cov.routes
+                _record_process_prefill_steps(
+                    int(batch_coverage.last_native), 1, qwen4=True, warmup=warmup
+                )
+                cancel_ev = getattr(slot, "cancel_event", None)
+                if (
+                    item["mtp_cache"] is not None
+                    and widened_i is not None
+                    and not bool(getattr(slot, "is_terminal", False))
+                    and not bool(cancel_ev is not None and cancel_ev.is_set())
+                ):
+                    x_i = mx.array([item["chunk"]], dtype=mx.int32)
+                    self._update_slot_mtp_history_after_prefill(
+                        sid=sid,
+                        slot_state=item["slot_state"],
+                        mtp_cache=item["mtp_cache"],
+                        widened=widened_i,
+                        x=x_i,
+                        start=item["start"],
+                        end=item["end"],
+                    )
+            if warn_slots:
+                LOGGER.warning(
+                    "Qwen4 packed prefill incomplete on slots %s: %s",
+                    warn_slots,
+                    warn_routes,
+                )
+
+        self.packed_prefill_batches += 1
+        self.packed_prefill_slots += len(compute_items)
+
+        # Evaluate ALL spans' outputs + caches together in ONE fused mx.eval so the
+        # shared trunk / MoE graph executes strictly once across all K requests.
+        packed_eval_leaves: list[Any] = []
+        for idx_i, item in enumerate(compute_items):
+            logits_i = logits_by_span[idx_i]
+            widened_i = widened_by_span[idx_i]
+            if logits_i is not None:
+                packed_eval_leaves.append(logits_i)
+            if widened_i is not None and (item["is_final"] or item["mtp_cache"] is not None):
+                packed_eval_leaves.append(widened_i[:, -1:, :])
+            for c_list in (item["cache"], item["mtp_cache"]):
+                if not c_list:
+                    continue
+                for entry in c_list:
+                    if entry is None:
+                        continue
+                    for leaf in getattr(entry, "state", ()) or ():
+                        if leaf is not None:
+                            packed_eval_leaves.append(leaf)
+        if packed_eval_leaves:
+            mx.eval(*packed_eval_leaves)
+
+        for idx_i, item in enumerate(compute_items):
+            sid = item["sid"]
+            slot = item["slot"]
+            slot_state = item["slot_state"]
+            cache = item["cache"]
+            mtp_cache = item["mtp_cache"]
+            widened_i = widened_by_span[idx_i]
+            logits_i = logits_by_span[idx_i]
+            cancel_ev = getattr(slot, "cancel_event", None)
+            if bool(getattr(slot, "is_terminal", False)) or bool(
+                cancel_ev is not None and cancel_ev.is_set()
+            ):
+                results[sid] = V3PrefillStepResult(
+                    tokens_consumed=0,
+                    done_prefill=False,
+                    first_token_emitted=False,
+                    finished=True,
+                    stop_reason=StopReason.CANCELLED,
+                    compute_elapsed_s=max(0.0, time.perf_counter() - compute_start_s),
+                    non_compute_elapsed_s=item["restore_s"],
+                )
+                continue
+            if item["is_final"] and logits_i is not None:
+                if mtp_cache is not None:
+                    final_mtp_off = self._cache_offset(mtp_cache)
+                    if final_mtp_off is not None:
+                        final_base = self._slot_mtp_position_bases.get(sid)
+                        if final_base is None:
+                            final_base = max(
+                                0, max(0, int(slot.prompt_len) - 1) - int(final_mtp_off)
+                            )
+                        self._set_slot_mtp_position_base(sid, mtp_cache, final_base)
+                results[sid] = self._emit_prefill_first_token(
+                    slot=slot,
+                    slot_state=slot_state,
+                    logits_row=logits_i[0, -1, :],
+                    logits_last=logits_i[:, -1:, :],
+                    widened_last=widened_i[:, -1:, :] if widened_i is not None else None,
+                    cache=cache,
+                    mtp_cache=mtp_cache,
+                    tokens_consumed=len(item["chunk"]),
+                    commit_prompt_boundary=not bool(slot_state.extra.get("_restored_exact")),
+                    compute_start_s=compute_start_s,
+                    non_compute_elapsed_s=item["restore_s"],
+                )
+            else:
+                mid_bank = slot_state.extra.get("session_bank")
+                mid_extra_eval: list[Any] = []
+                end = item["end"]
+                sys_end = item["sys_end"]
+                if mid_bank is not None and end > 0:
+                    existing_b = slot_state.extra.get("prompt_gdn_boundaries") or ()
+                    last_ckpt_pos = max((int(r[0]) for r in existing_b if r), default=0)
+                    if (sys_end > 0 and end == sys_end) or (end - last_ckpt_pos >= 4096):
+                        mid_hidden = (
+                            mx.contiguous(widened_i[:, -1:, :])
+                            if (widened_i is not None and mtp_cache is not None)
+                            else None
+                        )
+                        self._capture_v3_gdn_checkpoint(
+                            slot,
+                            slot_state,
+                            position=end,
+                            cache=cache,
+                            hidden=mid_hidden,
+                            bank=mid_bank,
+                            logits_contig=None,
+                            vision=None,
+                            extra_leaves=mid_extra_eval,
+                            is_prompt_end=False,
+                        )
+                self._materialize_cache_leaves(cache, mtp_cache, mid_extra_eval)
+                results[sid] = V3PrefillStepResult(
+                    tokens_consumed=len(item["chunk"]),
+                    done_prefill=False,
+                    first_token_emitted=False,
+                    finished=False,
+                    compute_elapsed_s=max(0.0, time.perf_counter() - compute_start_s),
+                    non_compute_elapsed_s=item["restore_s"],
+                )
+        return results
+
+    def prefill_fn(
+        self,
+        slot_state: Any,
+        slot: Any,
+        token_budget: int,
+        context: Any,
+    ) -> Any:
+        import mlx.core as mx
+        from mtplx.attention_context import attention_phase
+        from mtplx.batching.v3_scheduler import V3PrefillStepResult
+
+        prefill_fn_start_s = time.perf_counter()
+        sid = int(slot.slot_id)
+        prep = self._prepare_slot_for_prefill(
+            slot_state,
+            slot,
+            allow_async_ssd=self._has_live_decoders_for_async_ssd(),
+        )
+        if prep["early_result"] is not None:
+            return prep["early_result"]
+        cache = prep["cache"]
+        mtp_cache = prep["mtp_cache"]
+        vision = prep["vision"]
+        pf = prep["pf"]
+        coverage = prep["coverage"]
+        first_prefill = prep["first_prefill"]
 
         start = int(slot.prompt_tokens_done)
         end = min(int(slot.prompt_len), start + max(1, int(token_budget)))
@@ -41408,6 +43459,21 @@ class _Qwen4BatchedExecutionDriver:
                         widened[:, -1:, :]
                     )
 
+        cancel_ev = getattr(slot, "cancel_event", None)
+        if bool(getattr(slot, "is_terminal", False)) or bool(
+            cancel_ev is not None and cancel_ev.is_set()
+        ):
+            from mtplx.engine.contracts import StopReason
+
+            return V3PrefillStepResult(
+                tokens_consumed=0,
+                done_prefill=False,
+                first_token_emitted=False,
+                finished=True,
+                stop_reason=StopReason.CANCELLED,
+                compute_elapsed_s=max(0.0, time.perf_counter() - compute_start_s),
+                non_compute_elapsed_s=restore_non_compute_s,
+            )
         done_prefill = end >= int(slot.prompt_len)
         if done_prefill:
             if mtp_cache is not None:
@@ -42497,6 +44563,18 @@ class _Qwen4BatchedExecutionDriver:
             slot_mtp_cache = self._slot_single_mtp_caches.pop(sid, None)
             if identity.get("mtp_history_policy") == "cycle":
                 slot_mtp_cache = None
+            self._cancel_ssd_prefetch(sid)
+            self._release_donor_hold_for_slot(sid)
+            if publish and slot_cache is not None:
+                if not self._should_materialize_parked_cow_for_bank(
+                    slot_cache,
+                    bank,
+                    slot_ref=slot_ref,
+                ):
+                    publish = False
+                    self.cow_materialize_skipped_headroom += 1
+                    if slot_ref is not None and isinstance(getattr(slot_ref, "metadata", None), dict):
+                        slot_ref.metadata["session_cow_materialize_skipped"] = "ple_or_bank_headroom"
             if publish and slot_cache is not None:
                 for entry in slot_cache:
                     if getattr(entry, "_cow_parked_tail_only", False):
@@ -42678,7 +44756,7 @@ class _Qwen4BatchedExecutionDriver:
                         pass
             self._live_slots.pop(sid, None)
             self._pending_retries.pop(sid, None)
-            self._active_donor_holds.pop(sid, None)
+            self._release_donor_hold_for_slot(sid)
             self._slot_mtp_position_bases.pop(sid, None)
             slot_state.extra.clear()
             if not self._live_slots and not self._active_slot_ids:
@@ -42697,6 +44775,7 @@ def _build_qwen4_concurrent_coordinator(
         driver = _Qwen4BatchedExecutionDriver(state, model, lm)
         coord = Qwen4ConcurrentBatchCoordinator(
             prefill_fn=driver.prefill_fn,
+            prefill_packed_fn=driver.prefill_packed_fn,
             batched_decode_fn=driver.batched_decode_fn,
             free_slot_state_fn=driver.free_slot_state_fn,
         )
@@ -42779,6 +44858,116 @@ class _ServerV3SchedulerHooks:
             return self.qwen4_coordinator.resolve_decode_widths(cohort)
         return None
 
+    @property
+    def supports_packed_prefill(self) -> bool:
+        if self.qwen4_driver is not None and self.qwen4_coordinator is not None:
+            return callable(getattr(self.qwen4_driver.model, "forward_packed_prefill", None))
+        return False
+
+    def maybe_prefetch_ssd(self, slot: Any) -> bool:
+        if self.qwen4_driver is not None:
+            return bool(self.qwen4_driver.maybe_prefetch_ssd(slot))
+        return False
+
+    def wait_ssd_prefetch(self, timeout_s: float = 0.05) -> bool:
+        if self.qwen4_driver is not None:
+            return bool(self.qwen4_driver.wait_ssd_prefetch(timeout_s))
+        return False
+
+    def has_ssd_prefetch_capacity(self) -> bool:
+        if self.qwen4_driver is not None:
+            return bool(self.qwen4_driver.has_ssd_prefetch_capacity())
+        return True
+
+    def active_paged_pool_cap(self) -> int:
+        if self.qwen4_driver is not None:
+            return int(self.qwen4_driver.active_paged_pool_cap())
+        return 0
+
+    def prefill_packed_batch(self, batch: Any) -> dict[int, Any]:
+        if self.qwen4_coordinator is None:
+            s0 = batch.slots[0]
+            c0 = batch.contexts[0]
+            return {
+                int(s0.slot_id): self.prefill_chunk(
+                    s0, token_budget=int(batch.total_token_budget), context=c0
+                )
+            }
+        from mtplx.engine.contracts import StopReason
+
+        chunk_start_s = time.perf_counter()
+        results = self.qwen4_coordinator.prefill_packed_batch(batch)
+        for slot in batch.slots:
+            res_obj = results.get(int(slot.slot_id))
+            if res_obj is None:
+                continue
+            cancel_ev = getattr(slot, "cancel_event", None)
+            if (
+                getattr(res_obj, "stop_reason", None) == StopReason.CANCELLED
+                or bool(getattr(slot, "is_terminal", False))
+                or bool(cancel_ev is not None and cancel_ev.is_set())
+            ):
+                continue
+            cb = slot.metadata.get("prefill_callback")
+            if not callable(cb):
+                continue
+            now_s = time.perf_counter()
+            started_s = float(
+                slot.metadata.setdefault("_v3_prefill_started_s", chunk_start_s)
+            )
+            prompt_tokens = max(0, int(slot.prompt_len))
+            consumed = max(0, int(res_obj.tokens_consumed))
+            processed = min(prompt_tokens, max(0, int(slot.prompt_tokens_done)) + consumed)
+            cached_tokens = min(
+                prompt_tokens,
+                max(0, int(getattr(slot, "prefix_restored_tokens", 0) or 0)),
+            )
+            new_prefill_tokens = max(0, prompt_tokens - cached_tokens)
+            computed_tokens = max(0, processed - cached_tokens)
+            chunk_elapsed_s = max(0.0, now_s - chunk_start_s)
+            elapsed_s = max(0.0, now_s - started_s)
+            done_prefill = bool(getattr(res_obj, "done_prefill", False)) or (
+                prompt_tokens > 0 and processed >= prompt_tokens
+            )
+            payload: dict[str, Any] = {
+                "phase": "completed" if done_prefill else "chunk",
+                "tokens_total": prompt_tokens,
+                "tokens_done": processed,
+                "cached_tokens": cached_tokens,
+                "new_prefill_tokens": new_prefill_tokens,
+                "chunk_size": consumed,
+                "elapsed_s": elapsed_s,
+                "started_s": started_s,
+                "prompt_tokens": prompt_tokens,
+                "processed_tokens": processed,
+                "chunk_tokens": consumed,
+            }
+            if not done_prefill:
+                payload["chunk_elapsed_s"] = chunk_elapsed_s
+                if consumed > 0 and chunk_elapsed_s > 0.0:
+                    payload["chunk_prefill_tok_s"] = consumed / chunk_elapsed_s
+            else:
+                cache_hit = bool(slot.metadata.get("session_cache_hit", False)) or cached_tokens > 0
+                cache_source = str(
+                    slot.metadata.get("session_cache_source")
+                    or ("ram" if cache_hit else "none")
+                )
+                payload["cache_hit"] = cache_hit
+                payload["cache_source"] = cache_source
+                if computed_tokens > 0 and elapsed_s > 0.0:
+                    rate = computed_tokens / elapsed_s
+                    payload["prefill_tok_s"] = rate
+                    payload["prefill_wall_tok_s"] = rate
+            try:
+                cb(payload)
+            except _StreamCancelled:
+                ev = getattr(slot, "cancel_event", None)
+                if ev is not None and callable(getattr(ev, "set", None)):
+                    ev.set()
+            except Exception:
+                pass
+        return results
+
     def prefill_chunk(
         self,
         slot: Any,
@@ -42790,6 +44979,13 @@ class _ServerV3SchedulerHooks:
         from mtplx.engine.contracts import StopReason
 
         def _emit_v3_prefill_progress(res_obj: Any, chunk_start_s: float) -> None:
+            cancel_ev = getattr(slot, "cancel_event", None)
+            if (
+                getattr(res_obj, "stop_reason", None) == StopReason.CANCELLED
+                or bool(getattr(slot, "is_terminal", False))
+                or bool(cancel_ev is not None and cancel_ev.is_set())
+            ):
+                return
             cb = slot.metadata.get("prefill_callback")
             if not callable(cb):
                 return

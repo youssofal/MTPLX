@@ -689,6 +689,7 @@ class V3PrefillStepResult:
     non_compute_elapsed_s: float = 0.0
     is_compile_or_io_outlier: bool = False
     yield_to_decode: bool = False
+    ssd_prefetch_yield: bool = False
 
 
 @dataclass(frozen=True)
@@ -719,6 +720,42 @@ class MicrobatchPlan:
     @property
     def batch_size(self) -> int:
         return len(self.slots)
+
+
+@dataclass(frozen=True)
+class PackedPrefillBatch:
+    """One packed multi-request text-only prefill batch sharing 1x MoE weight reads."""
+
+    slots: tuple["V3Slot", ...]
+    contexts: tuple[RoundContext, ...]
+    total_token_budget: int
+    has_live_decoders: bool = False
+    adaptive_cap: int = 0
+    step_budget_s: float = 0.0
+    est_restore_s: float = 0.0
+    min_chunk_tokens: int = 1
+    estimate_compute_s: Callable[[int, int], float] | None = None
+    max_tokens_for_budget: Callable[[float, int], int] | None = None
+
+    @property
+    def batch_size(self) -> int:
+        return len(self.slots)
+
+
+def _slot_is_multimodal(slot: "V3Slot") -> bool:
+    """True when ``slot`` carries image/multimodal inputs (must stay on single-slot path)."""
+    if bool(getattr(slot, "has_image_history", False)):
+        return True
+    if _resolve_slot_image_pad_id(slot) is not None:
+        return True
+    meta = getattr(slot, "metadata", None)
+    if isinstance(meta, Mapping):
+        if meta.get("has_images") or meta.get("is_multimodal"):
+            return True
+        gen_kw = meta.get("generation_kwargs")
+        if isinstance(gen_kw, Mapping) and gen_kw.get("vision_splice") is not None:
+            return True
+    return False
 
 
 class V3SchedulerHooks(Protocol):
@@ -2004,6 +2041,9 @@ class V3SchedulerStats:
     hol_bypasses: int = 0
     prefill_preemptions: int = 0
     prefill_chunks: int = 0
+    packed_prefill_batches: int = 0
+    packed_prefill_slots: int = 0
+    packed_prefill_tokens: int = 0
     prefill_stall_overruns: int = 0
     max_active_decode_prefill_chunk_s: float = 0.0
     decode_rounds: int = 0
@@ -2074,6 +2114,9 @@ class V3SchedulerStats:
             "hol_bypasses": self.hol_bypasses,
             "prefill_preemptions": self.prefill_preemptions,
             "prefill_chunks": self.prefill_chunks,
+            "packed_prefill_batches": self.packed_prefill_batches,
+            "packed_prefill_slots": self.packed_prefill_slots,
+            "packed_prefill_tokens": self.packed_prefill_tokens,
             "prefill_stall_overruns": self.prefill_stall_overruns,
             "max_active_decode_prefill_chunk_s": round(self.max_active_decode_prefill_chunk_s, 6),
             "decode_rounds": self.decode_rounds,
@@ -2588,6 +2631,7 @@ class V3ContinuousScheduler:
                 did_work = True
             if self._admit_waiting(decode_only=decode_only):
                 did_work = True
+            self._kick_waiting_ssd_prefetches()
 
             # Drain postcommit first if nothing is ready to compute, or piggyback cleanly
             action = self._choose_next_action(
@@ -2625,31 +2669,87 @@ class V3ContinuousScheduler:
             if not moved:
                 if not self.has_pending_work():
                     return steps
+                wait_fn = getattr(self.hooks, "wait_ssd_prefetch", None)
+                if callable(wait_fn) and self._has_ssd_pending_prefill():
+                    delay = self.next_pressure_retry_delay_s()
+                    wait_s = 0.05 if delay is None else max(0.005, min(0.1, float(delay)))
+                    wait_fn(wait_s)
+                    continue
                 # No slot could move despite pending work -> prevent infinite loop.
                 raise RuntimeError("V3ContinuousScheduler stalled with pending work")
         raise RuntimeError(f"V3ContinuousScheduler did not become idle in {max_steps} steps")
 
-    def next_pressure_retry_delay_s(self) -> float | None:
-        """Return seconds until the next empty-machine soft-pressure retry, or None."""
+    def _slot_is_ssd_pending_locked(self, slot: V3Slot, now_mono: float) -> bool:
+        meta = slot.metadata
+        if not isinstance(meta, Mapping) or not meta.get("_ssd_prefetch_pending"):
+            return False
+        if meta.get("_ssd_prefetch_waiting_queue"):
+            has_cap = getattr(self.hooks, "has_ssd_prefetch_capacity", None)
+            if callable(has_cap) and bool(has_cap()):
+                return False
+        deadline = meta.get("_ssd_prefetch_deadline_s")
+        if deadline is not None:
+            try:
+                if now_mono >= float(deadline):
+                    return False
+            except (TypeError, ValueError):
+                pass
+        return True
+
+    def _has_ssd_pending_prefill(self) -> bool:
+        now_mono = time.monotonic()
         with self._lock:
-            if (
-                self._shutdown or self._active or self._serial_peer
-                or self._pending_slot_releases or not self._waiting
-                or self._pressure_wait_deadline_s is None
-            ):
+            return any(
+                not s.is_terminal
+                and not s.cancel_event.is_set()
+                and self._slot_is_ssd_pending_locked(s, now_mono)
+                for s in self._prefill
+            )
+
+    def next_pressure_retry_delay_s(self) -> float | None:
+        """Return seconds until the next pressure retry or parked SSD prefetch deadline, or None."""
+        now_mono = time.monotonic()
+        with self._lock:
+            if self._shutdown:
                 return None
-            if any(slot.cancel_event.is_set() for slot in self._waiting):
-                return 0.0
-            retries = []
-            for s in self._waiting:
-                if s.request_id in self._soft_pressure_retries:
-                    due_at = self._soft_retry_due_at_locked(s)
-                    retries.append(
-                        due_at
-                        if due_at is not None
-                        else self._soft_pressure_retries[s.request_id][2]
+            delays: list[float] = []
+            if (
+                not self._active
+                and not self._serial_peer
+                and not self._pending_slot_releases
+                and self._waiting
+                and self._pressure_wait_deadline_s is not None
+            ):
+                if any(slot.cancel_event.is_set() for slot in self._waiting):
+                    return 0.0
+                retries = []
+                for s in self._waiting:
+                    if s.request_id in self._soft_pressure_retries:
+                        due_at = self._soft_retry_due_at_locked(s)
+                        retries.append(
+                            due_at
+                            if due_at is not None
+                            else self._soft_pressure_retries[s.request_id][2]
+                        )
+                delays.append(
+                    max(
+                        0.0,
+                        float(min((*retries, self._pressure_wait_deadline_s)))
+                        - float(self.clock()),
                     )
-            return max(0.0, float(min((*retries, self._pressure_wait_deadline_s))) - float(self.clock()))
+                )
+            for s in self._prefill:
+                if s.is_terminal or s.cancel_event.is_set():
+                    continue
+                meta = s.metadata
+                if isinstance(meta, Mapping) and meta.get("_ssd_prefetch_pending"):
+                    deadline = meta.get("_ssd_prefetch_deadline_s")
+                    if deadline is not None:
+                        try:
+                            delays.append(max(0.0, float(deadline) - now_mono))
+                        except (TypeError, ValueError):
+                            pass
+            return min(delays) if delays else None
 
     def has_pending_work(self) -> bool:
         with self._lock:
@@ -2961,10 +3061,140 @@ class V3ContinuousScheduler:
             self._notify_terminals(terminals)
         return woke
 
+    def _active_paged_pool_cap_locked(self) -> int:
+        fn = getattr(self.hooks, "active_paged_pool_cap", None)
+        if callable(fn):
+            try:
+                return max(0, int(fn() or 0))
+            except Exception:
+                return 0
+        return 0
+
     def _qwen4_peak_locked(self, slots: list[V3Slot]) -> int:
-        return self.qwen4_capacity.peak(
+        capacity = self.qwen4_capacity
+        base = capacity.peak(
             slots, serial=self._serial_peer, serial_rows=self._serial_rows, draining=self._draining,
         )
+        if isinstance(capacity, Qwen4PagedCapacity) and slots:
+            actual_cap = self._active_paged_pool_cap_locked()
+            if actual_cap > 0:
+                is_paged, _ = capacity._uses_paged_layout(slots)
+                if is_paged:
+                    _, shared_pages, private_pages = capacity._dedup_rows(slots)
+                    est_cap = capacity._paged_pool_cap(
+                        slots, shared_pages=shared_pages, private_pages=private_pages
+                    )
+                    if actual_cap > est_cap:
+                        pg = max(4, int(capacity.page_size_tokens))
+                        base += (actual_cap - est_cap) * pg * capacity.bytes_per_row
+        return base
+
+    def _qwen4_transition_peak_locked(
+        self,
+        before_slots: list[V3Slot],
+        after_slots: list[V3Slot],
+        *,
+        serial: bool = False,
+        serial_rows: int = 0,
+        draining: Any = None,
+    ) -> int:
+        capacity = self.qwen4_capacity
+        base = capacity.transition_peak(
+            before_slots,
+            after_slots,
+            serial=serial,
+            serial_rows=serial_rows,
+            draining=draining,
+        )
+        if (
+            isinstance(capacity, Qwen4PagedCapacity)
+            and before_slots
+            and after_slots
+            and draining is None
+        ):
+            actual_cap = self._active_paged_pool_cap_locked()
+            if actual_cap > 0:
+                was_paged, _ = capacity._uses_paged_layout(before_slots)
+                will_be_paged, after_shared = capacity._uses_paged_layout(after_slots)
+                if was_paged:
+                    pg = max(4, int(capacity.page_size_tokens))
+                    _, old_shared, old_priv = capacity._dedup_rows(before_slots)
+                    est_old_cap = capacity._paged_pool_cap(
+                        before_slots, shared_pages=old_shared, private_pages=old_priv
+                    )
+                    real_old_cap = max(est_old_cap, actual_cap)
+                    before_lanes = capacity._effective_batch_lanes(before_slots)
+                    after_lanes = capacity._effective_batch_lanes(after_slots)
+                    fixed_lanes = max(before_lanes, after_lanes)
+                    before_ids = {id(s) for s in before_slots}
+                    new_slots = [s for s in after_slots if id(s) not in before_ids]
+                    serial_extra_rows = (
+                        (2 * capacity.context_rows)
+                        if (serial and not serial_rows)
+                        else (serial_rows if serial else 0)
+                    )
+                    # Retained free pages inside the active paged pool cannot fund a
+                    # newcomer's separate private prefill cache before merge.
+                    prefill_peak = (
+                        ((real_old_cap + old_shared) * pg + serial_extra_rows)
+                        * capacity.bytes_per_row
+                        + sum(capacity.slot_reserved_bytes(s) for s in new_slots)
+                        + (before_lanes + int(serial)) * capacity.fixed_bytes
+                    )
+                    if will_be_paged:
+                        _, new_shared, new_priv = capacity._dedup_rows(after_slots)
+                        new_cap = capacity._paged_pool_cap(
+                            after_slots, shared_pages=new_shared, private_pages=new_priv
+                        )
+                        new_handoff = max(
+                            (len(capacity._slot_pages(s)[0] & after_shared) for s in after_slots),
+                            default=0,
+                        )
+                        if new_cap > real_old_cap:
+                            merge_rows = (
+                                (real_old_cap + new_cap + max(old_shared, new_shared) + new_handoff)
+                                * pg
+                                + serial_extra_rows
+                            )
+                            merge_peak = (
+                                merge_rows * capacity.bytes_per_row
+                                + (fixed_lanes + int(serial)) * capacity.fixed_bytes
+                            )
+                        else:
+                            merge_peak = prefill_peak
+                    else:
+                        old_rows = (real_old_cap + old_shared) * pg
+                        new_rows = after_lanes * max(
+                            (int(getattr(s, "reserved_tokens", 0) or 0) for s in after_slots),
+                            default=0,
+                        )
+                        merge_peak = (
+                            (old_rows + new_rows + serial_extra_rows) * capacity.bytes_per_row
+                            + (fixed_lanes + int(serial)) * capacity.fixed_bytes
+                        )
+                    base = max(base, prefill_peak, merge_peak)
+        return base
+
+    def _qwen4_detach_peak_locked(
+        self, slots: list[V3Slot], merged: list[V3Slot]
+    ) -> int:
+        capacity = self.qwen4_capacity
+        base = capacity.detach_peak(slots, merged)
+        if isinstance(capacity, Qwen4PagedCapacity) and merged:
+            actual_cap = self._active_paged_pool_cap_locked()
+            if actual_cap > 0:
+                is_paged, _ = capacity._uses_paged_layout(merged)
+                merged_is_paged = any(
+                    isinstance(getattr(s, "metadata", None), dict)
+                    and bool(s.metadata.get("_qwen4_paged_cohort"))
+                    for s in merged
+                )
+                if is_paged and merged_is_paged:
+                    est_cap = capacity._paged_pool_cap(merged)
+                    if actual_cap > est_cap:
+                        pg = max(4, int(capacity.page_size_tokens))
+                        base += (actual_cap - est_cap) * pg * capacity.bytes_per_row
+        return base
 
     def _qwen4_growth_fits(self, slots: list[V3Slot], peak: int, slot: V3Slot) -> bool:
         capacity = self.qwen4_capacity
@@ -3092,8 +3322,11 @@ class V3ContinuousScheduler:
             if from_paged:
                 pg = max(4, int(capacity.page_size_tokens))
                 _, old_shared, old_priv = capacity._dedup_rows(active)
-                old_pool_cap = capacity._paged_pool_cap(
-                    active, shared_pages=old_shared, private_pages=old_priv
+                old_pool_cap = max(
+                    capacity._paged_pool_cap(
+                        active, shared_pages=old_shared, private_pages=old_priv
+                    ),
+                    self._active_paged_pool_cap_locked(),
                 )
                 old_pool_rows = (old_pool_cap + old_shared) * pg
                 target_lanes = capacity._effective_batch_lanes(target)
@@ -3839,7 +4072,7 @@ class V3ContinuousScheduler:
                         slots = [*active_before, slot]
                         peak = self._qwen4_peak_locked(slots)
                         guard_peak = (
-                            capacity.transition_peak(
+                            self._qwen4_transition_peak_locked(
                                 active_before,
                                 slots,
                                 serial=self._serial_peer,
@@ -4907,7 +5140,10 @@ class V3ContinuousScheduler:
         )
         drr_threshold = 4 * max(1, int(self.config.prefill_drr_quantum_tokens))
 
-        def _score(slot: V3Slot) -> tuple[int, bool, int, tuple[int, int], float, int]:
+        def _score(slot: V3Slot) -> tuple[bool, int, bool, int, tuple[int, int], float, int]:
+            ssd_pending = bool(
+                isinstance(slot.metadata, Mapping) and slot.metadata.get("_ssd_prefetch_pending")
+            )
             prio = -self._eff_prio_locked(slot)
             drr_overdue = (not has_live_decode) and slot.prefill_deficit_tokens >= drr_threshold
             waiters = (
@@ -4920,7 +5156,7 @@ class V3ContinuousScheduler:
                 rem_key = (1, eff_rem) if eff_rem <= chunk else ((eff_rem + chunk - 1) // chunk, 0)
             else:
                 rem_key = (eff_rem, 0)
-            return (prio, not drr_overdue, 0 if waiters > 0 else 1, rem_key, slot.submitted_s, slot.slot_id)
+            return (ssd_pending, prio, not drr_overdue, 0 if waiters > 0 else 1, rem_key, slot.submitted_s, slot.slot_id)
 
         return min(candidates, key=_score)
 
@@ -4964,7 +5200,22 @@ class V3ContinuousScheduler:
             self._prefill = [s for s in self._prefill if not s.is_terminal]
             self._decode_ready = [s for s in self._decode_ready if not s.is_terminal]
             self._postcommit = deque(s for s in self._postcommit if not s.is_terminal)
-            live_prefill = [s for s in self._prefill if not s.cancel_event.is_set()]
+            live_prefill_all = [s for s in self._prefill if not s.cancel_event.is_set()]
+            now_mono = time.monotonic()
+            ready_prefill = [
+                s
+                for s in live_prefill_all
+                if not self._slot_is_ssd_pending_locked(s, now_mono)
+            ]
+            has_parked_ssd = len(ready_prefill) < len(live_prefill_all)
+            can_park_ssd = has_parked_ssd and callable(
+                getattr(self.hooks, "wait_ssd_prefetch", None)
+            )
+            live_prefill = (
+                ready_prefill
+                if (ready_prefill or can_park_ssd)
+                else live_prefill_all
+            )
             now_check = self.clock()
             live_decode = [
                 s for s in self._decode_ready
@@ -5011,7 +5262,7 @@ class V3ContinuousScheduler:
                 self._fast_track_time_since_decode_s = 0.0
                 self._fast_track_debt_streak = 0
             if not has_prefill and not has_v3_decode:
-                if self._prefill:
+                if any(s.cancel_event.is_set() for s in self._prefill):
                     return "prefill"
                 if any(s.cancel_event.is_set() for s in self._decode_ready):
                     return "decode"
@@ -5115,6 +5366,485 @@ class V3ContinuousScheduler:
         candidates = self._eligible_prefill_candidates_locked(live_prefill, has_live_decode=has_live_decode)
         return self._pick_prefill_candidate_locked(candidates or live_prefill, has_live_decode=has_live_decode)
 
+    def _kick_waiting_ssd_prefetches(self) -> None:
+        """Non-blocking background SSD restore prefetch for waiting prefill slots."""
+        prefetch_fn = getattr(self.hooks, "maybe_prefetch_ssd", None)
+        if not callable(prefetch_fn):
+            return
+        with self._lock:
+            if not self._prefill or self._draining is not None:
+                return
+            has_live_decode = self._has_any_active_decoder_locked()
+            queued_waiters = [
+                s
+                for s in self._prefill
+                if not s.is_terminal
+                and not s.cancel_event.is_set()
+                and s.prompt_tokens_done == 0
+                and isinstance(s.metadata, Mapping)
+                and s.metadata.get("_ssd_prefetch_waiting_queue")
+            ]
+            if not has_live_decode and len(self._prefill) < 2 and not queued_waiters:
+                return
+            has_cap = getattr(self.hooks, "has_ssd_prefetch_capacity", None)
+            if callable(has_cap) and not bool(has_cap()):
+                return
+            fresh_candidates = [
+                s
+                for s in self._prefill
+                if not s.is_terminal
+                and not s.cancel_event.is_set()
+                and s.prompt_tokens_done == 0
+                and s.prefill_chunks_run == 0
+                and not _slot_is_multimodal(s)
+                and s not in queued_waiters
+                and not (isinstance(s.metadata, Mapping) and s.metadata.get("_ssd_prefetch_checked"))
+            ]
+            candidates = (queued_waiters + fresh_candidates)[:4]
+        for cand in candidates:
+            try:
+                prefetch_fn(cand)
+            except Exception:
+                pass
+
+    def _plan_packed_prefill_batch_locked(
+        self,
+        primary_slot: V3Slot,
+        *,
+        has_live_decoders: bool,
+    ) -> PackedPrefillBatch | None:
+        """Pack >= 2 eligible text-only prefill slots into one shared-MoE batch."""
+        if self._draining is not None:
+            return None
+        packed_hook = getattr(self.hooks, "prefill_packed_batch", None)
+        if not callable(packed_hook):
+            return None
+        supports_packed = getattr(self.hooks, "supports_packed_prefill", None)
+        if supports_packed is not None and not bool(
+            supports_packed() if callable(supports_packed) else supports_packed
+        ):
+            return None
+
+        def _is_packable(slot: V3Slot) -> bool:
+            if slot.is_terminal or slot.cancel_event.is_set():
+                return False
+            if _slot_is_multimodal(slot):
+                return False
+            # Keep every unpublished prefix leader on the single-slot path through
+            # publication (including after a restore yield) so leader completion,
+            # failure, and cancellation always wake waiting followers.
+            if slot.is_prefix_leader and not slot.prefix_published:
+                return False
+            return True
+
+        if not _is_packable(primary_slot):
+            return None
+
+        live_prefill = [s for s in self._prefill if _is_packable(s)]
+        if len(live_prefill) < 2:
+            return None
+        eligible = (
+            list(self._eligible_prefill_candidates_locked(live_prefill, has_live_decode=has_live_decoders))
+            if has_live_decoders
+            else live_prefill
+        )
+        pack_pool = [s for s in eligible if _is_packable(s)]
+        if primary_slot not in pack_pool:
+            pack_pool.insert(0, primary_slot)
+        if len(pack_pool) < 2:
+            return None
+
+        # Order: primary_slot first, then ready peers ahead of SSD-pending peers by priority/SRPT.
+        peers = [s for s in pack_pool if s is not primary_slot]
+        peers.sort(
+            key=lambda s: (
+                bool(isinstance(s.metadata, Mapping) and s.metadata.get("_ssd_prefetch_pending")),
+                -self._eff_prio_locked(s),
+                self._eff_rem_locked(s),
+                s.submitted_s,
+                s.slot_id,
+            )
+        )
+        max_slots = 16 if has_live_decoders else 32
+        chosen_slots = tuple([primary_slot, *peers][:max_slots])
+        if len(chosen_slots) < 2:
+            return None
+
+        max_kv = max(int(s.prompt_tokens_done) for s in chosen_slots)
+        dev_cap = self.config.device_profile.prefill_chunk_tokens_for_context(
+            0,
+            kv_len=max_kv,
+            requested_chunk_cap=self.config.prefill_chunk_tokens,
+        )
+        upper_packed = min(2048, max(128, int(dev_cap)))
+        step_budget_s = 0.0
+        est_restore_s = 0.0
+        min_chunk_tokens = 1
+        estimate_compute_fn: Callable[[int, int], float] | None = None
+        max_tokens_fn: Callable[[float, int], int] | None = None
+        if not has_live_decoders:
+            total_budget = upper_packed
+            adaptive_cap = 0
+        else:
+            # Share one elapsed-time budget across preparation, exact hits,
+            # predicted packed compute, and the active decode round so live
+            # decoders stay below the 250 ms pause limit.
+            has_ext = self._has_external_decode_locked()
+            n_v3 = 0
+            if self._decode_ready:
+                now = self.clock()
+                n_v3 = sum(
+                    1
+                    for s in self._decode_ready
+                    if self._is_decode_slot_runnable_locked(s, now)
+                )
+            v3_rd = float(self._last_decode_time_s) if n_v3 > 0 else 0.0
+            if n_v3 >= _WIDE_DECODE_MIN_DECODERS and v3_rd <= 0.0:
+                v3_rd = _WIDE_DECODE_MIN_ROUND_S
+            ext_rd = float(self._ewma_external_decode_round_s or 0.0) if has_ext else 0.0
+            dec_rd = (v3_rd + 2.0 * ext_rd) if (n_v3 > 0 and has_ext) else max(v3_rd, ext_rd)
+            target_s = float(self.config.active_decode_target_stall_s)
+            wide_budget_s = max(0.0, _WIDE_DECODE_COMBINED_STALL_BUDGET_S - dec_rd)
+            if target_s > 0.0:
+                step_budget_s = min(target_s, wide_budget_s)
+            else:
+                step_budget_s = wide_budget_s
+            fixed_s = max(0.0, float(self._ewma_prefill_fixed_s))
+            if (
+                self._ewma_affine_samples == 0
+                and target_s > _SMOOTH_STREAM_GAP_THRESHOLD_S
+            ):
+                fixed_s = max(fixed_s, _WIDE_DECODE_DEFAULT_MOE_FIXED_FLOOR_S)
+            ewma_rate = (
+                float(self._ewma_prefill_s_per_tok)
+                if (
+                    self._ewma_prefill_s_per_tok is not None
+                    and self._ewma_prefill_s_per_tok > 1e-9
+                )
+                else 0.0
+            )
+            init_rate_fn = self._initial_prefill_s_per_tok_locked
+
+            def _rate_for_kv(kv_l: int) -> float:
+                if ewma_rate > 1e-9:
+                    return ewma_rate
+                return max(1e-9, float(init_rate_fn(kv_len=max(0, int(kv_l)))))
+
+            def _estimate_compute_s(toks: int, kv_l: int) -> float:
+                t_n = max(0, int(toks))
+                if t_n <= 0:
+                    return 0.0
+                return fixed_s + float(t_n) * _rate_for_kv(kv_l)
+
+            def _max_tokens_for_budget(avail_s: float, kv_l: int) -> int:
+                marg = float(avail_s) - fixed_s
+                if marg <= 0.0:
+                    return 0
+                raw = int(math.floor(marg / _rate_for_kv(kv_l)))
+                if raw >= 128:
+                    aligned = (raw // 64) * 64
+                elif raw >= 32:
+                    aligned = (raw // 16) * 16
+                else:
+                    aligned = raw
+                return max(0, min(upper_packed, aligned))
+
+            min_chunk_tokens = min(
+                upper_packed,
+                max(1, int(self.config.active_decode_min_prefill_chunk_tokens)),
+            )
+            fitted_budget = _max_tokens_for_budget(step_budget_s, max_kv)
+            total_budget = max(min_chunk_tokens, min(upper_packed, fitted_budget))
+            adaptive_cap = total_budget
+            est_restore_s = (
+                min(
+                    _WIDE_DECODE_MAX_RESTORE_MARGIN_S,
+                    max(0.0, float(self._ewma_first_chunk_non_compute_s)),
+                )
+                if self._ewma_first_chunk_non_compute_s is not None
+                else 0.0
+            )
+            estimate_compute_fn = _estimate_compute_s
+            max_tokens_fn = _max_tokens_for_budget
+
+        batch_n = len(chosen_slots)
+        contexts: list[RoundContext] = []
+        for s in chosen_slots:
+            rsi = s.build_round_slot_input(
+                batch_size=batch_n,
+                page_size_tokens=self.config.page_size_tokens,
+            )
+            contexts.append(
+                RoundContext(
+                    slot_id=s.slot_id,
+                    generation=s.generation,
+                    request_id=s.request_id,
+                    phase="prefill",
+                    prefill_len=s.prompt_len,
+                    prefill_done=s.prompt_tokens_done,
+                    request_width=min(max(1, s.remaining_prefill_tokens), total_budget),
+                    batch_size=batch_n,
+                    microbatch_index=0,
+                    microbatch_count=1,
+                    microbatch_rows=total_budget,
+                    profile_digest=s.execution_profile_digest,
+                    compute_mode=s.compute_mode,
+                    bank_schema_version=s.bank_schema_version,
+                    kv_layout=s.kv_layout,
+                    rng=s.rng,
+                    cancel_event=s.cancel_event,
+                    cb_work_cap=self.config.device_profile.max_work_units_per_cb,
+                    slot_input=rsi,
+                    should_yield_after_restore=lambda restore_s, suffix_toks, kv_l, _slot=s: (
+                        self.should_yield_after_partial_restore(
+                            restore_s, suffix_toks, kv_len=kv_l, slot=_slot
+                        )
+                    ),
+                )
+            )
+        return PackedPrefillBatch(
+            slots=chosen_slots,
+            contexts=tuple(contexts),
+            total_token_budget=int(total_budget),
+            has_live_decoders=bool(has_live_decoders),
+            adaptive_cap=int(adaptive_cap),
+            step_budget_s=float(step_budget_s),
+            est_restore_s=float(est_restore_s),
+            min_chunk_tokens=int(min_chunk_tokens),
+            estimate_compute_s=estimate_compute_fn,
+            max_tokens_for_budget=max_tokens_fn,
+        )
+
+    def _run_packed_prefill_batch(
+        self,
+        batch: PackedPrefillBatch,
+        *,
+        had_debt_before: bool,
+        has_live_decoders: bool,
+        chosen_prio: int,
+        was_forced: bool,
+    ) -> bool:
+        """Execute one packed multi-request prefill batch and settle all touched slots."""
+        before_state = {
+            int(s.slot_id): (
+                int(s.prefix_restored_tokens),
+                int(s.prefix_matched_tokens),
+                bool(s.prefill_chunks_run == 0 and not s.warm_restore_yielded),
+            )
+            for s in batch.slots
+        }
+        started = self.clock()
+        try:
+            with batch_round_context_scope(batch.contexts):
+                results_map = self.hooks.prefill_packed_batch(batch)
+        except BaseException as exc:
+            _detach_exception_traceback(exc)
+            fail_now = self.clock()
+            terminals_err: list[V3Slot] = []
+            with self._lock:
+                if self._has_any_active_decoder_locked():
+                    dt_err = max(0.0, fail_now - started)
+                    self._charge_prefill_debt_locked(
+                        dt_err,
+                        now=fail_now,
+                        slot=batch.slots[0],
+                        used_fast_track=had_debt_before,
+                        record_overrun=True,
+                    )
+                for s in batch.slots:
+                    if s.is_terminal:
+                        self._remove_from_phase_queues_locked(s)
+                        if int(s.slot_id) >= 0 and s not in self._pending_slot_releases:
+                            self._pending_slot_releases.append(s)
+                    elif s.cancel_event.is_set():
+                        self._release_active_slot_locked(
+                            s,
+                            phase=RequestPhase.CANCELLED,
+                            stop_reason=StopReason.CANCELLED,
+                            now=fail_now,
+                        )
+                        terminals_err.append(s)
+                    else:
+                        s.error = exc
+                        self._release_active_slot_locked(
+                            s,
+                            phase=RequestPhase.FAILED,
+                            stop_reason=StopReason.ERROR,
+                            now=fail_now,
+                        )
+                        terminals_err.append(s)
+            if terminals_err:
+                self._notify_terminals(terminals_err)
+            return True
+
+        ended = self.clock()
+        terminals: list[V3Slot] = []
+        settled_work = False
+        with self._lock:
+            dt = max(0.0, ended - started)
+            total_consumed = 0
+            computed_slots = 0
+            any_done = False
+            any_yield = False
+            any_ssd_pending_only = True
+            total_non_compute = 0.0
+            compute_vals: list[float] = []
+            any_outlier = False
+
+            for s in batch.slots:
+                res = results_map.get(int(s.slot_id)) if isinstance(results_map, Mapping) else None
+                if res is None:
+                    continue
+                before_restored, before_matched, _was_first = before_state[int(s.slot_id)]
+                consumed = max(0, int(res.tokens_consumed))
+                is_ssd_pending_yield = bool(
+                    res.yield_to_decode
+                    and consumed == 0
+                    and not res.done_prefill
+                    and not res.finished
+                    and (
+                        bool(getattr(res, "ssd_prefetch_yield", False))
+                        or (
+                            isinstance(s.metadata, Mapping)
+                            and s.metadata.get("_ssd_prefetch_pending")
+                        )
+                    )
+                )
+                is_restore_yield = bool(
+                    res.yield_to_decode
+                    and consumed == 0
+                    and not res.done_prefill
+                    and not res.finished
+                    and not is_ssd_pending_yield
+                )
+                if not is_ssd_pending_yield:
+                    any_ssd_pending_only = False
+                if res.yield_to_decode:
+                    any_yield = True
+                if res.is_compile_or_io_outlier:
+                    any_outlier = True
+                if not is_ssd_pending_yield and _was_first and not res.is_compile_or_io_outlier:
+                    nc_dt = float(res.non_compute_elapsed_s or 0.0)
+                    if math.isfinite(nc_dt) and nc_dt >= 0.0:
+                        clamped_nc = min(_WIDE_DECODE_MAX_RESTORE_MARGIN_S, nc_dt)
+                        if self._ewma_first_chunk_non_compute_s is None:
+                            self._ewma_first_chunk_non_compute_s = clamped_nc
+                        else:
+                            self._ewma_first_chunk_non_compute_s = (
+                                0.7 * self._ewma_first_chunk_non_compute_s + 0.3 * clamped_nc
+                            )
+                if res.compute_elapsed_s is not None:
+                    compute_vals.append(max(0.0, float(res.compute_elapsed_s)))
+                total_non_compute += max(0.0, float(res.non_compute_elapsed_s or 0.0))
+
+                restored_delta = max(0, int(s.prefix_restored_tokens) - before_restored)
+                matched_delta = max(0, int(s.prefix_matched_tokens) - before_matched)
+                if restored_delta > 0:
+                    self.stats.prefix_restored_tokens += restored_delta
+                if matched_delta > 0:
+                    self.stats.prefix_matched_tokens += matched_delta
+                if consumed > 0 or restored_delta > 0 or res.done_prefill or res.first_token_emitted or res.finished:
+                    settled_work = True
+                s.prompt_tokens_done = min(s.prompt_len, s.prompt_tokens_done + consumed)
+                if is_restore_yield:
+                    s.warm_restore_yielded = True
+                elif not is_ssd_pending_yield and (consumed > 0 or res.done_prefill or res.finished):
+                    s.prefill_chunks_run += 1
+                    self.stats.prefill_chunks += 1
+                if consumed > 0:
+                    total_consumed += consumed
+                    computed_slots += 1
+                    self.stats.prefix_recomputed_tokens += consumed
+                    if s.cow_view is not None:
+                        s.cow_view.append_tail_tokens(consumed)
+                if res.first_token_emitted and s.first_token_s is None:
+                    s.first_token_s = ended
+                    self.stats.record_ttft(s.ttft_s or 0.0)
+                if res.done_prefill or res.finished or s.remaining_prefill_tokens == 0:
+                    any_done = True
+
+                if s.is_terminal:
+                    self._remove_from_phase_queues_locked(s)
+                    if int(s.slot_id) >= 0 and s not in self._pending_slot_releases:
+                        self._pending_slot_releases.append(s)
+                elif s.cancel_event.is_set() or res.stop_reason == StopReason.CANCELLED:
+                    s.cancel_event.set()
+                    self._release_active_slot_locked(
+                        s,
+                        phase=RequestPhase.CANCELLED,
+                        stop_reason=StopReason.CANCELLED,
+                        now=ended,
+                    )
+                    terminals.append(s)
+                elif res.finished:
+                    s.stop_reason = res.stop_reason
+                    self._remove_from_phase_queues_locked(s)
+                    s.phase = RequestPhase.POSTCOMMIT
+                    self._postcommit.append(s)
+                elif res.done_prefill or s.remaining_prefill_tokens == 0:
+                    self._remove_from_phase_queues_locked(s)
+                    s.phase = RequestPhase.DECODE_READY
+                    s.last_decode_s = ended
+                    self._decode_ready.append(s)
+
+            if computed_slots >= 2:
+                self.stats.packed_prefill_batches += 1
+                self.stats.packed_prefill_slots += computed_slots
+                self.stats.packed_prefill_tokens += total_consumed
+
+            if self._has_any_active_decoder_locked():
+                if not any_ssd_pending_only:
+                    self._charge_prefill_debt_locked(
+                        dt,
+                        now=ended,
+                        slot=batch.slots[0],
+                        used_fast_track=had_debt_before,
+                        record_overrun=True,
+                        done_prefill=any_done,
+                    )
+                hit_budget = bool(
+                    not any_ssd_pending_only
+                    and batch.step_budget_s > 0.0
+                    and (
+                        total_consumed > 0
+                        or dt >= batch.step_budget_s * 0.5
+                        or (
+                            isinstance(results_map, Mapping)
+                            and len(results_map) < len(batch.slots)
+                        )
+                    )
+                )
+                if any_yield or hit_budget:
+                    self._decode_yield_requested = True
+
+            if total_consumed > 0:
+                compute_dt_est = max(compute_vals) if compute_vals else None
+                self._update_prefill_ewma_locked(
+                    consumed=total_consumed,
+                    chunk_cap=batch.adaptive_cap if has_live_decoders else 0,
+                    wall_dt=dt,
+                    compute_elapsed_s=compute_dt_est,
+                    non_compute_elapsed_s=total_non_compute,
+                    is_compile_or_io_outlier=any_outlier,
+                    is_clipped_tail=bool(total_consumed < batch.total_token_budget),
+                    done_prefill=any_done,
+                    request_id=batch.slots[0].request_id,
+                )
+                if self._draining is None:
+                    self._update_prefill_fairness_locked(
+                        batch.slots[0],
+                        chosen_prio=chosen_prio,
+                        was_forced=was_forced,
+                        consumed=total_consumed,
+                        had_live_decoders=has_live_decoders,
+                    )
+
+        if settled_work:
+            progress_heartbeat.tick()
+        if terminals:
+            self._notify_terminals(terminals)
+        return True
+
     def _run_one_prefill_chunk(self) -> bool:
         with self._lock:
             pre = self._next_prefill_slot
@@ -5136,58 +5866,71 @@ class V3ContinuousScheduler:
             chosen_prio = self._eff_prio_locked(slot)
             was_forced = self._draining is None and self._prefill_bypass_streak >= max(1, int(self.config.max_prefill_bypass_chunks))
             had_debt_before = self._decode_due_s > 1e-6
-            remaining = slot.remaining_prefill_tokens
-            kv_start = slot.prompt_tokens_done
             has_live_decoders = self._has_external_decode_locked() or any(
                 not s.is_terminal and not s.cancel_event.is_set()
                 for s in self._decode_ready
             )
-            token_budget, adaptive_cap = self._plan_prefill_chunk_tokens_locked(
+            packed_batch = self._plan_packed_prefill_batch_locked(
                 slot,
                 has_live_decoders=has_live_decoders,
             )
-            full_uncontended_cap = (
-                0
-                if has_live_decoders
-                else self.config.device_profile.prefill_chunk_tokens_for_context(
-                    0,
-                    kv_len=kv_start,
-                    requested_chunk_cap=self.config.prefill_chunk_tokens,
+            if packed_batch is None:
+                remaining = slot.remaining_prefill_tokens
+                kv_start = slot.prompt_tokens_done
+                token_budget, adaptive_cap = self._plan_prefill_chunk_tokens_locked(
+                    slot,
+                    has_live_decoders=has_live_decoders,
                 )
-            )
-            if remaining > 0 and token_budget <= 0:
-                token_budget = 1
-
-            rsi = slot.build_round_slot_input(
-                batch_size=1,
-                page_size_tokens=self.config.page_size_tokens,
-            )
-            was_first_entry = slot.prefill_chunks_run == 0 and not slot.warm_restore_yielded
-            ctx = RoundContext(
-                slot_id=slot.slot_id,
-                generation=slot.generation,
-                request_id=slot.request_id,
-                phase="prefill",
-                prefill_len=slot.prompt_len,
-                prefill_done=slot.prompt_tokens_done,
-                request_width=token_budget,
-                batch_size=1,
-                microbatch_index=0,
-                microbatch_count=1,
-                microbatch_rows=token_budget,
-                profile_digest=slot.execution_profile_digest,
-                compute_mode=slot.compute_mode,
-                bank_schema_version=slot.bank_schema_version,
-                kv_layout=slot.kv_layout,
-                rng=slot.rng,
-                cancel_event=slot.cancel_event,
-                cb_work_cap=self.config.device_profile.max_work_units_per_cb,
-                slot_input=rsi,
-                should_yield_after_restore=lambda restore_s, suffix_toks, kv_l, _slot=slot: (
-                    self.should_yield_after_partial_restore(
-                        restore_s, suffix_toks, kv_len=kv_l, slot=_slot
+                full_uncontended_cap = (
+                    0
+                    if has_live_decoders
+                    else self.config.device_profile.prefill_chunk_tokens_for_context(
+                        0,
+                        kv_len=kv_start,
+                        requested_chunk_cap=self.config.prefill_chunk_tokens,
                     )
-                ),
+                )
+                if remaining > 0 and token_budget <= 0:
+                    token_budget = 1
+
+                rsi = slot.build_round_slot_input(
+                    batch_size=1,
+                    page_size_tokens=self.config.page_size_tokens,
+                )
+                was_first_entry = slot.prefill_chunks_run == 0 and not slot.warm_restore_yielded
+                ctx = RoundContext(
+                    slot_id=slot.slot_id,
+                    generation=slot.generation,
+                    request_id=slot.request_id,
+                    phase="prefill",
+                    prefill_len=slot.prompt_len,
+                    prefill_done=slot.prompt_tokens_done,
+                    request_width=token_budget,
+                    batch_size=1,
+                    microbatch_index=0,
+                    microbatch_count=1,
+                    microbatch_rows=token_budget,
+                    profile_digest=slot.execution_profile_digest,
+                    compute_mode=slot.compute_mode,
+                    bank_schema_version=slot.bank_schema_version,
+                    kv_layout=slot.kv_layout,
+                    rng=slot.rng,
+                    cancel_event=slot.cancel_event,
+                    cb_work_cap=self.config.device_profile.max_work_units_per_cb,
+                    slot_input=rsi,
+                    should_yield_after_restore=lambda restore_s, suffix_toks, kv_l, _slot=slot: (
+                        self.should_yield_after_partial_restore(
+                            restore_s, suffix_toks, kv_len=kv_l, slot=_slot
+                        )
+                    ),
+                )
+        if packed_batch is not None:
+            return self._run_packed_prefill_batch(
+                packed_batch,
+                had_debt_before=had_debt_before,
+                has_live_decoders=has_live_decoders,
+                chosen_prio=chosen_prio,
+                was_forced=was_forced,
             )
 
         before_restored = int(slot.prefix_restored_tokens)
@@ -5268,26 +6011,41 @@ class V3ContinuousScheduler:
         with self._lock:
             dt = max(0.0, ended - started)
             consumed = max(0, int(res.tokens_consumed))
+            is_ssd_pending_yield = bool(
+                res.yield_to_decode
+                and consumed == 0
+                and not res.done_prefill
+                and not res.finished
+                and (
+                    bool(getattr(res, "ssd_prefetch_yield", False))
+                    or (
+                        isinstance(slot.metadata, Mapping)
+                        and slot.metadata.get("_ssd_prefetch_pending")
+                    )
+                )
+            )
             is_restore_yield = bool(
                 res.yield_to_decode
                 and consumed == 0
                 and not res.done_prefill
                 and not res.finished
+                and not is_ssd_pending_yield
             )
             if self._has_any_active_decoder_locked():
-                self._charge_prefill_debt_locked(
-                    dt,
-                    now=ended,
-                    slot=slot,
-                    used_fast_track=had_debt_before,
-                    record_overrun=True,
-                    done_prefill=bool(
-                        res.done_prefill
-                        or res.finished
-                        or (slot.prompt_tokens_done + consumed >= slot.prompt_len)
-                    ),
-                )
-                if is_restore_yield:
+                if not is_ssd_pending_yield:
+                    self._charge_prefill_debt_locked(
+                        dt,
+                        now=ended,
+                        slot=slot,
+                        used_fast_track=had_debt_before,
+                        record_overrun=True,
+                        done_prefill=bool(
+                            res.done_prefill
+                            or res.finished
+                            or (slot.prompt_tokens_done + consumed >= slot.prompt_len)
+                        ),
+                    )
+                if is_restore_yield or is_ssd_pending_yield:
                     self._decode_yield_requested = True
             restored_delta = max(0, int(slot.prefix_restored_tokens) - before_restored)
             matched_delta = max(0, int(slot.prefix_matched_tokens) - before_matched)
@@ -5301,7 +6059,7 @@ class V3ContinuousScheduler:
             slot.prompt_tokens_done = min(slot.prompt_len, slot.prompt_tokens_done + consumed)
             if is_restore_yield:
                 slot.warm_restore_yielded = True
-            else:
+            elif not is_ssd_pending_yield:
                 slot.prefill_chunks_run += 1
                 self.stats.prefill_chunks += 1
             self.stats.prefix_recomputed_tokens += consumed
@@ -5373,6 +6131,7 @@ class V3ContinuousScheduler:
                 # Publish immutable shared checkpoint as soon as leader reaches boundary!
                 if (
                     not is_restore_yield
+                    and not is_ssd_pending_yield
                     and slot.is_prefix_leader
                     and not slot.prefix_published
                     and slot.prefix_ticket is not None
@@ -5494,7 +6253,7 @@ class V3ContinuousScheduler:
         assert capacity is not None and owner is not None
         slots = list(self._active.values())
         merged = self._qwen4_merged_slots_locked(slots)
-        detach = capacity.detach_peak(slots, merged)
+        detach = self._qwen4_detach_peak_locked(slots, merged)
         failed_live_peak: int | None = None
         hard_refusal = False
 
@@ -5615,7 +6374,7 @@ class V3ContinuousScheduler:
             return joining, False, join_peak
         merged = self._qwen4_merged_slots_locked(active)
         join_peak = (
-            capacity.transition_peak(
+            self._qwen4_transition_peak_locked(
                 merged,
                 active,
                 serial=self._serial_peer,
@@ -5859,7 +6618,7 @@ class V3ContinuousScheduler:
                 candidates = candidates + [s for s in self._prefill if not s.cancel_event.is_set()]
             owner = min(candidates, key=lambda s: (s.needs_growth, s.reserved_tokens))
             retry = self._draining is not owner and len(self._active) > 1
-            detach = capacity.detach_peak(slots, merged)
+            detach = self._qwen4_detach_peak_locked(slots, merged)
             if not retry or not self._try_grow_locked(
                 [owner] if owner.needs_growth else [], owner=owner, detach=detach,
             ):
@@ -6873,18 +7632,25 @@ class Qwen4ConcurrentBatchCoordinator:
             [tuple[Qwen4SlotExecutionState, ...], MicrobatchPlan, tuple[RoundContext, ...]],
             list[V3DecodeStepResult],
         ],
+        prefill_packed_fn: Callable[
+            [tuple[tuple[Qwen4SlotExecutionState, V3Slot, RoundContext], ...], PackedPrefillBatch],
+            dict[int, V3PrefillStepResult],
+        ]
+        | None = None,
         alloc_slot_state_fn: Callable[[V3Slot], Qwen4SlotExecutionState] | None = None,
         free_slot_state_fn: Callable[[Qwen4SlotExecutionState], None] | None = None,
         rollback_slot_fn: Callable[[Qwen4SlotExecutionState, int], None] | None = None,
     ) -> None:
         self._prefill_fn = prefill_fn
         self._batched_decode_fn = batched_decode_fn
+        self._prefill_packed_fn = prefill_packed_fn
         self._alloc_slot_state_fn = alloc_slot_state_fn
         self._free_slot_state_fn = free_slot_state_fn
         self._rollback_slot_fn = rollback_slot_fn
         self._lock = threading.RLock()
         self._slot_states: dict[int, Qwen4SlotExecutionState] = {}
         self.prefill_calls: int = 0
+        self.packed_prefill_calls: int = 0
         self.shared_weight_steps: int = 0
         self.total_user_tokens: int = 0
         self.effective_weight_reads_saved: int = 0
@@ -6958,6 +7724,84 @@ class Qwen4ConcurrentBatchCoordinator:
                 state.prefill_done = True
         return res
 
+    @property
+    def supports_packed_prefill(self) -> bool:
+        return self._prefill_packed_fn is not None
+
+    def maybe_prefetch_ssd(self, slot: V3Slot) -> bool:
+        owner = getattr(self._prefill_fn, "__self__", None)
+        fn = getattr(owner, "maybe_prefetch_ssd", None)
+        if callable(fn):
+            return bool(fn(slot))
+        return False
+
+    def wait_ssd_prefetch(self, timeout_s: float = 0.05) -> bool:
+        owner = getattr(self._prefill_fn, "__self__", None)
+        fn = getattr(owner, "wait_ssd_prefetch", None)
+        if callable(fn):
+            return bool(fn(timeout_s))
+        return False
+
+    def has_ssd_prefetch_capacity(self) -> bool:
+        owner = getattr(self._prefill_fn, "__self__", None)
+        fn = getattr(owner, "has_ssd_prefetch_capacity", None)
+        if callable(fn):
+            return bool(fn())
+        return True
+
+    def active_paged_pool_cap(self) -> int:
+        owner = getattr(self._prefill_fn, "__self__", None)
+        fn = getattr(owner, "active_paged_pool_cap", None)
+        if callable(fn):
+            return max(0, int(fn() or 0))
+        return 0
+
+    def prefill_packed_batch(
+        self,
+        batch: PackedPrefillBatch,
+    ) -> dict[int, V3PrefillStepResult]:
+        if self._prefill_packed_fn is None:
+            s0 = batch.slots[0]
+            c0 = batch.contexts[0]
+            return {
+                int(s0.slot_id): self.prefill_chunk(
+                    s0, token_budget=batch.total_token_budget, context=c0
+                )
+            }
+        entries: list[tuple[Qwen4SlotExecutionState, V3Slot, RoundContext]] = []
+        for slot, ctx in zip(batch.slots, batch.contexts):
+            st = self._get_or_alloc_state(slot)
+            if slot.prompt_tokens_done > st.prompt_tokens_done:
+                st.prompt_tokens_done = slot.prompt_tokens_done
+                st.kv_len = max(st.kv_len, slot.prompt_tokens_done)
+                st.pos_start = max(st.pos_start, slot.prompt_tokens_done)
+            entries.append((st, slot, ctx))
+
+        results = self._prefill_packed_fn(tuple(entries), batch)
+        n_computed = 0
+        with self._lock:
+            self.prefill_calls += 1
+            self.packed_prefill_calls += 1
+            for st, slot, _ctx in entries:
+                res = results.get(int(slot.slot_id))
+                if res is None:
+                    continue
+                if slot.prompt_tokens_done > st.prompt_tokens_done:
+                    st.prompt_tokens_done = slot.prompt_tokens_done
+                    st.kv_len = max(st.kv_len, slot.prompt_tokens_done)
+                    st.pos_start = max(st.pos_start, slot.prompt_tokens_done)
+                consumed = max(0, int(res.tokens_consumed))
+                if consumed > 0:
+                    n_computed += 1
+                st.prompt_tokens_done = min(st.prompt_len, st.prompt_tokens_done + consumed)
+                st.kv_len += consumed
+                st.pos_start = st.kv_len
+                if res.done_prefill or st.prompt_tokens_done >= st.prompt_len:
+                    st.prefill_done = True
+            if n_computed > 1:
+                self.effective_weight_reads_saved += n_computed - 1
+        return results
+
     def decode_microbatch(
         self,
         microbatch: MicrobatchPlan,
@@ -7015,9 +7859,14 @@ class Qwen4ConcurrentBatchCoordinator:
             self.postcommits += 1
 
     def release_slot(self, slot_id: int) -> bool:
+        sid = int(slot_id)
         with self._lock:
-            state = self._slot_states.pop(int(slot_id), None)
+            state = self._slot_states.pop(sid, None)
         if state is None:
+            owner = getattr(self._prefill_fn, "__self__", None)
+            owner_rel = getattr(owner, "release_slot", None)
+            if callable(owner_rel):
+                return bool(owner_rel(sid))
             return False
         try:
             if self._free_slot_state_fn is not None:

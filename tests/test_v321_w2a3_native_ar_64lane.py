@@ -1664,16 +1664,26 @@ def test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar() ->
     )
 
     p35 = p36.drop_slots(list(range(35)))
-    assert p35._pool_cap == qwen4_paged_pool_cap(2172) == 2176, (
-        f"Expected bounded 2176 shrink pool cap (never 4096!), got {p35._pool_cap}"
-    )
+    # O(1) free-list drop_slots reuses backing buffers with stable pool_cap (zero copy!).
+    assert p35.k_pages is p36.k_pages
+    assert p35._pool_cap == 2240
+    assert len(p35._free_pages) == 62
+    assert p35.total_live_pages == 2172
     p35.ensure_tail_pages_writable(1, bucket_pool=True, pad_batch=48)
-    assert p35._pool_cap == 2176  # 1 scratch page fits inside 2176 with ZERO extra growth!
+    assert p35._pool_cap == 2240  # O(1) drop stays pinned with ZERO reallocation!
 
-    # Project physical overlapping pools + store + handoff + 48 padded AR linear lanes!
+    # Explicit pressure compaction still shrinks cleanly to bounded 2176 (never 4096!).
+    p35_compact = p35.compact()
+    assert p35_compact._pool_cap == qwen4_paged_pool_cap(2172) == 2176, (
+        f"Expected bounded 2176 compacted pool cap (never 4096!), got {p35_compact._pool_cap}"
+    )
+    p35_compact.ensure_tail_pages_writable(1, bucket_pool=True, pad_batch=48)
+    assert p35_compact._pool_cap == 2176  # 1 scratch page fits inside 2176 with ZERO extra growth!
+
+    # Project physical overlapping pools (under explicit compaction) + store + handoff + 48 padded AR linear lanes!
     assert qwen4_ar_bucket_lanes(36) == 48 and qwen4_ar_bucket_lanes(35) == 48
     physical_shrink_peak = (
-        (p36._pool_cap + p35._pool_cap + 2 + 2) * 256 * cap.bytes_per_row
+        (p36._pool_cap + p35_compact._pool_cap + 2 + 2) * 256 * cap.bytes_per_row
         + 48 * cap.fixed_bytes
     )
     res_36 = cap.peak(slots_36)
@@ -1689,6 +1699,13 @@ def test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar() ->
     )
     # Explicitly verify 48 padded lanes are charged (strictly > 35 real lanes).
     assert res_35 == (2 * 2176 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
+    # Production O(1) drop retains p35._pool_cap == 2240; scheduler retained-pool pricing
+    # carries the physical pool capacity into peak and transition pricing.
+    adapter.scheduler.qwen4_capacity = cap
+    adapter.scheduler.hooks = SimpleNamespace(active_paged_pool_cap=lambda: p35.pool_cap)
+    retained_res_35 = adapter.scheduler._qwen4_peak_locked(slots_35)
+    assert retained_res_35 == (2240 + 2176 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
+    assert retained_res_35 >= (2240 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
 
     # Contiguous Qwen4BatchCapacity also prices 48 padded AR lanes for 35 AR slots!
     rect_cap = Qwen4BatchCapacity(cap.bytes_per_row, cap.fixed_bytes, cap.budget_bytes, cap.context_rows, lambda _p, _s: True)
