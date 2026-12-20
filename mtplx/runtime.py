@@ -2145,10 +2145,12 @@ def _load_nemochonk_runtime(
     # Install Class-B lossless 4-bit draft-only shortlist head (+ exact top-64 rerank)
     # on large-vocab (262K) Nano checkpoints so MTP draft steps read ~403 MB instead of
     # 1.61 GB per step (target verify always uses full output.weight).
+    import mlx.nn as _nn
+
     if (
         mtp_enabled
         and int(args.vocab_size) >= 65536
-        and isinstance(model.lm_head, nn.Linear)
+        and isinstance(model.lm_head, _nn.Linear)
         and (_os.environ.get("MTPLX_NEMOCHONK_DRAFT_SHORTLIST", "1").strip().lower() not in {"0", "off", "false", "no"})
     ):
         shortlist = model.install_draft_shortlist_head(bits=4, group_size=64, shortlist_k=64)
