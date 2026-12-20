@@ -1598,7 +1598,13 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
                     "[forge] source is already MLX; body dtype follows the source "
                     "weights (fp16 request applies only to fresh conversions)"
                 )
-            _mirror_model_tree(source_path, destination)
+            from .forge_ple import prepare_mirror
+            from .forge_qwen4_exp import Qwen4ForgeError
+
+            try:
+                repacked_ple = prepare_mirror(source_path, destination, _mirror_model_tree)
+            except Qwen4ForgeError as exc:
+                raise ForgeError(f"Qwen4 MLX conversion failed: {exc}", code=2) from exc
             _write_progress(run, "convert", progress=1.0, label="to_mlx", finished=True)
         elif str(probe.get("recommended_backend") or "") == "inkling2_loop":
             raise ForgeError(
@@ -1670,7 +1676,7 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
                 else recipe
             )
             _calibrate_sidecar(
-                source_path,
+                destination if mirrored_mlx and repacked_ple else source_path,
                 destination,
                 recipe=sidecar_recipe,
                 run=run,
@@ -1782,6 +1788,7 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
         if isinstance(calibration, dict):
             calibration_diagnostic = str(calibration.get("diagnostic") or "").strip() or None
         _patch_config_for_mtp_contract(destination, mtp_contract)
+        _write_verify(run, [])
         rows = _run_verify(
             destination,
             run,

@@ -499,8 +499,36 @@ public final class ForgeOrchestrator: ObservableObject {
             buildWorkerRunning = false
             state.step = .verify
 
-        case .failed(_, let phase, let stderrTail):
-            buildFailure = stderrTail.isEmpty ? tr("Forge build failed.") : stderrTail
+        case .failed(let code, let phase, let stderrTail):
+            var details = ["Stage \(phase?.rawValue ?? "unknown") · exit code \(code.map { String($0) } ?? "unknown")"]
+            if phase == .verify { state.step = .verify }
+            if let folder = buildRunDir {
+                let log = URL(fileURLWithPath: folder).appendingPathComponent("family-serve.log")
+                if phase == .verify, let file = try? FileHandle(forReadingFrom: log) {
+                    defer { try? file.close() }
+                    let end = (try? file.seekToEnd()) ?? 0
+                    try? file.seek(toOffset: end > 65536 ? end - 65536 : 0)
+                    let text = String(decoding: (try? file.read(upToCount: 65536)) ?? Data(), as: UTF8.self)
+                    if let cause = text.split(separator: "\n").last(where: {
+                        $0.contains("Error:") || $0.contains("trust-remote-code-required")
+                    }) {
+                        details.append(String(cause.prefix(600)))
+                    }
+                    details.append(log.path)
+                } else {
+                    details.append(folder)
+                }
+            }
+            if !stderrTail.isEmpty { details.append(String(stderrTail.suffix(1200))) }
+            let reason = details.joined(separator: "\n")
+            if reason.contains("trust-remote-code-required") {
+                details.append("Check native architecture support and provide a compatible tokenizer.json.")
+            } else if reason.contains("parameters not in model") {
+                details.append("Check the checkpoint layout and PLE shard conversion against the loader.")
+            } else {
+                details.append("Check the startup log and model compatibility with this MTPLX version.")
+            }
+            buildFailure = details.joined(separator: "\n")
             buildPhase = phase
             isBuilding = false
             buildWorkerRunning = false
