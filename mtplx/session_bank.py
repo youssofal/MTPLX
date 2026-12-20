@@ -2944,6 +2944,66 @@ class QueuedPersistenceCancelError(RuntimeError):
         )
 
 
+_PREFETCH_UNSET = object()
+
+
+def compute_ple_file_cache_headroom_bytes(
+    streamed_table_bytes: int,
+    total_ram_bytes: int | None = None,
+) -> int:
+    """OS page-cache headroom reserved so macOS never evicts an SSD-streamed PLE table.
+
+    On a 128 GiB Mac with an 11.9 GiB streamed PLE n-gram table, reserves >= 14 GiB
+    so wired allocations + SessionBank RAM never starve ``file_backed_bytes`` and
+    trigger NVMe pagein storms or Level-4 pressure trims.
+    """
+    streamed = max(0, int(streamed_table_bytes or 0))
+    if streamed <= 0:
+        return 0
+    gib = 1024**3
+    target = max(14 * gib, streamed + 2 * gib) if streamed >= 8 * gib else (streamed + 2 * gib)
+    if total_ram_bytes is not None and int(total_ram_bytes) > 0:
+        target = min(target, max(0, int(total_ram_bytes) // 4))
+    return int(target)
+
+
+def compute_ple_aware_bank_ceiling_bytes(
+    base_ceiling_bytes: int,
+    *,
+    bank_total_bytes: int,
+    ple_headroom_bytes: int,
+    available_bytes: int | None = None,
+    total_ram_bytes: int | None = None,
+    model_weights_bytes: int = 0,
+    min_floor_bytes: int = 512 * 1024**2,
+) -> int:
+    """Tighten SessionBank RAM ceiling to preserve OS file-cache headroom for streamed PLE."""
+    cap = max(1, int(base_ceiling_bytes))
+    reserve = max(0, int(ple_headroom_bytes or 0))
+    if reserve <= 0:
+        return cap
+    gib = 1024**3
+    floor = max(1, min(cap, int(min_floor_bytes)))
+    if (
+        total_ram_bytes is not None
+        and int(total_ram_bytes) > 0
+        and int(model_weights_bytes or 0) > 0
+    ):
+        os_reserve = min(16 * gib, max(4 * gib, int(total_ram_bytes) // 8))
+        static_cap = max(
+            floor,
+            int(total_ram_bytes) - int(model_weights_bytes) - reserve - os_reserve,
+        )
+        cap = min(cap, static_cap)
+    if available_bytes is not None:
+        # Keep available_bytes (free + file_backed) >= ple_headroom_bytes + 2 GiB
+        # so file_backed_bytes stays comfortably above the streamed PLE table.
+        avail_margin = int(available_bytes) - (reserve + 2 * gib)
+        live_cap = max(floor, int(bank_total_bytes) + avail_margin)
+        cap = min(cap, live_cap)
+    return max(1, int(cap))
+
+
 class SessionBank:
     """In-memory exact prefix table for warm target prefill."""
 
@@ -3067,6 +3127,7 @@ class SessionBank:
         self.dynamic_ceiling_fn: Callable[[], int] | None = None
         self.last_dynamic_ceiling_bytes: int | None = None
         self.dynamic_ceiling_errors: int = 0
+        self.file_cache_headroom_bytes: int = 0
         # MTPLX_SESSION_BANK_PROTECTED_TERMINAL, resolved ONCE here so a bank keeps
         # one eviction policy for its whole life (see the gate's docstring).
         self.protect_newest_extending: bool = _protected_terminal_enabled()
@@ -5610,6 +5671,7 @@ class SessionBank:
         excluded_entry_ids: set[str] | frozenset[str] | None = None,
         excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
         rejected_entry_ids_out: set[str] | None = None,
+        prefetched_record: Any = _PREFETCH_UNSET,
     ) -> SessionBankRestore | None:
         """Execute a validated full SSD restore without touching RAM leases.
 
@@ -5657,7 +5719,193 @@ class SessionBank:
             excluded_entry_ids=excluded_entry_ids,
             excluded_exact_prefix_lens=excluded_exact_prefix_lens,
             rejected_entry_ids_out=rejected_entry_ids_out,
+            prefetched_record=prefetched_record,
         )
+
+    def prepare_cold_exact_prefetch(
+        self,
+        runtime: MTPLXRuntime,
+        token_ids: list[int] | tuple[int, ...],
+        *,
+        hidden_variant: str | None = None,
+        template_hash: str | None = None,
+        mtp_history_policy: str | None = None,
+        draft_head_identity: str | None = None,
+        policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
+        bank_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        require_mtp_history: bool | None = None,
+        require_block_draft_ring: bool = False,
+        min_prefix_len: int = 0,
+        entry_id: str | None = None,
+    ) -> Callable[[], Any] | None:
+        """Build a bank-detached, thread-safe thunk that reads & decodes one full SSD record.
+
+        Must be called on the owner thread; the returned thunk holds ZERO references to
+        ``SessionBank`` or ``runtime`` and may run safely on a background worker thread.
+        """
+        cold = self.cold_tier
+        if cold is None:
+            return None
+        lookup = getattr(cold, "lookup", None)
+        if not callable(lookup):
+            return None
+        (
+            eff_schema_ver,
+            eff_profile_digest,
+            eff_kv_layout,
+            eff_compute_mode,
+            eff_policy_fp,
+            strict_v3,
+        ) = self._resolve_v3_identity(
+            policy_fingerprint=policy_fingerprint,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            kv_layout=kv_layout,
+            compute_mode=compute_mode,
+            for_write=False,
+        )
+        lookup_tokens = as_token_tuple(token_ids)
+        model_path = str(getattr(runtime, "model_path", "") or "")
+        mtp_enabled = bool(getattr(runtime, "mtp_enabled", True))
+        kw: dict[str, Any] = {
+            "model_path": model_path,
+            "mtp_enabled": mtp_enabled,
+            "hidden_variant": hidden_variant,
+            "template_hash": template_hash,
+            "mtp_history_policy": mtp_history_policy,
+            "draft_head_identity": draft_head_identity,
+            "policy_fingerprint": eff_policy_fp,
+        }
+        if trunk_fingerprint is not None and getattr(cold, "SUPPORTS_TRUNK_FINGERPRINT", False):
+            kw["trunk_fingerprint"] = trunk_fingerprint
+        if int(min_prefix_len) > 0 and getattr(cold, "SUPPORTS_MIN_PREFIX_LEN", False):
+            kw["min_prefix_len"] = int(min_prefix_len)
+        if getattr(cold, "SUPPORTS_DEFERRED_HIT_ACCOUNTING", False):
+            kw["defer_hit_accounting"] = True
+        if bool(getattr(cold, "SUPPORTS_EXACT_ROW_FILTERS", False)):
+            kw["require_block_draft_ring"] = bool(require_block_draft_ring)
+            kw["has_runtime_block_draft_ring"] = _runtime_has_block_draft_ring(
+                runtime, lookup_tokens
+            )
+            kw["expected_schema_version"] = eff_schema_ver
+            kw["execution_profile_digest"] = eff_profile_digest
+            kw["kv_layout"] = eff_kv_layout
+            kw["compute_mode"] = eff_compute_mode
+            kw["strict_v3"] = bool(strict_v3)
+            if entry_id:
+                kw["preferred_entry_id"] = str(entry_id)
+        if require_mtp_history is not None:
+            try:
+                sig = inspect.signature(lookup)
+                if "require_mtp_history" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                ):
+                    kw["require_mtp_history"] = bool(require_mtp_history)
+            except (TypeError, ValueError):
+                pass
+
+        def _fetch() -> Any:
+            with mx.stream(mx.cpu):
+                return lookup(lookup_tokens, **kw)
+
+        return _fetch
+
+    def prepare_cold_near_prefetch(
+        self,
+        token_ids: list[int] | tuple[int, ...],
+        *,
+        max_token_gap: int = 8,
+        min_matched_tokens: int = 64,
+        block_size: int = DEFAULT_PREFIX_BLOCK_SIZE,
+        block_min_matched_tokens: int = DEFAULT_BLOCK_PREFIX_MIN_MATCH_TOKENS,
+        allow_block_prefix: bool = True,
+        model_path: str | None = None,
+        mtp_enabled: bool | None = None,
+        hidden_variant: str | None = None,
+        template_hash: str | None = None,
+        mtp_history_policy: str | None = None,
+        draft_head_identity: str | None = None,
+        policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
+        bank_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        min_restore_tokens: int = 0,
+        require_mtp_history: bool | None = None,
+        require_suffix_token: bool = False,
+    ) -> Callable[[], Any] | None:
+        """Build a bank-detached, thread-safe thunk that reads & decodes one partial SSD boundary."""
+        cold = self.cold_tier
+        if cold is None or model_path is None or mtp_enabled is None:
+            return None
+        if not block_prefix_restore_enabled():
+            return None
+        lookup = getattr(cold, "lookup_prefix_boundary", None)
+        if not callable(lookup):
+            return None
+        (
+            eff_schema_ver,
+            eff_profile_digest,
+            eff_kv_layout,
+            eff_compute_mode,
+            eff_policy_fp,
+            strict_v3,
+        ) = self._resolve_v3_identity(
+            policy_fingerprint=policy_fingerprint,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            kv_layout=kv_layout,
+            compute_mode=compute_mode,
+            for_write=False,
+        )
+        tokens = as_token_tuple(token_ids)
+        gap_limit = max(0, int(max_token_gap))
+        min_match = max(1, int(min_matched_tokens))
+        block = max(1, int(block_size))
+        block_min_match = max(block, int(block_min_matched_tokens))
+        floor = max(0, int(min_restore_tokens))
+        kw: dict[str, Any] = {
+            "model_path": str(model_path),
+            "mtp_enabled": bool(mtp_enabled),
+            "hidden_variant": hidden_variant,
+            "template_hash": template_hash,
+            "mtp_history_policy": mtp_history_policy,
+            "draft_head_identity": draft_head_identity,
+            "policy_fingerprint": eff_policy_fp,
+            "max_token_gap": gap_limit,
+            "min_matched_tokens": min_match,
+            "block_size": block,
+            "block_min_matched_tokens": block_min_match,
+            "allow_block_prefix": bool(allow_block_prefix),
+        }
+        if floor > 0 and getattr(cold, "SUPPORTS_MIN_RESTORE_POINT", False):
+            kw["min_restore_point"] = floor
+        if trunk_fingerprint is not None and getattr(cold, "SUPPORTS_TRUNK_FINGERPRINT", False):
+            kw["trunk_fingerprint"] = trunk_fingerprint
+        if getattr(cold, "SUPPORTS_DEFERRED_HIT_ACCOUNTING", False):
+            kw["defer_hit_accounting"] = True
+        if require_mtp_history is not None and getattr(cold, "SUPPORTS_REQUIRE_MTP_HISTORY", False):
+            kw["require_mtp_history"] = bool(require_mtp_history)
+        if getattr(cold, "SUPPORTS_REQUIRE_SUFFIX_TOKEN", False):
+            kw["require_suffix_token"] = bool(require_suffix_token)
+        if getattr(cold, "SUPPORTS_EXACT_ROW_FILTERS", False):
+            kw["expected_schema_version"] = eff_schema_ver
+            kw["execution_profile_digest"] = eff_profile_digest
+            kw["kv_layout"] = eff_kv_layout
+            kw["compute_mode"] = eff_compute_mode
+            kw["strict_v3"] = bool(strict_v3)
+
+        def _fetch() -> Any:
+            with mx.stream(mx.cpu):
+                return lookup(tokens, **kw)
+
+        return _fetch
 
     def near_prefix_candidates(
         self,
@@ -5687,6 +5935,7 @@ class SessionBank:
         can_resume_without_suffix: Callable[[SessionBankEntry], bool] | None = None,
         excluded_entry_ids: set[str] | frozenset[str] | None = None,
         excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+        prefetched_cold_near: Any = _PREFETCH_UNSET,
     ) -> list[tuple[SessionBankEntry, int]]:
         """Return entries whose divergence can be restored from a safe boundary.
 
@@ -6103,6 +6352,7 @@ class SessionBank:
             require_suffix_token=bool(require_suffix_token),
             excluded_entry_ids=excluded_entry_ids,
             excluded_exact_prefix_lens=excluded_exact_prefix_lens,
+            prefetched_cold_near=prefetched_cold_near,
         )
         if cold_match is not None:
             cold_entry, cold_matched = cold_match
@@ -6226,6 +6476,7 @@ class SessionBank:
         require_suffix_token: bool = False,
         excluded_entry_ids: set[str] | frozenset[str] | None = None,
         excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+        prefetched_cold_near: Any = _PREFETCH_UNSET,
     ) -> tuple[SessionBankEntry, int] | None:
         if self.cold_tier is None:
             return None
@@ -6280,22 +6531,25 @@ class SessionBank:
                 lookup_kwargs["excluded_exact_prefix_lens"] = frozenset(
                     excluded_exact_prefix_lens
                 )
-        result = lookup(
-            tokens,
-            model_path=model_path,
-            mtp_enabled=bool(mtp_enabled),
-            hidden_variant=hidden_variant,
-            template_hash=template_hash,
-            mtp_history_policy=mtp_history_policy,
-            draft_head_identity=draft_head_identity,
-            policy_fingerprint=policy_fingerprint,
-            max_token_gap=max_token_gap,
-            min_matched_tokens=min_matched_tokens,
-            block_size=block_size,
-            block_min_matched_tokens=block_min_matched_tokens,
-            allow_block_prefix=allow_block_prefix,
-            **lookup_kwargs,
-        )
+        if prefetched_cold_near is not _PREFETCH_UNSET:
+            result = prefetched_cold_near
+        else:
+            result = lookup(
+                tokens,
+                model_path=model_path,
+                mtp_enabled=bool(mtp_enabled),
+                hidden_variant=hidden_variant,
+                template_hash=template_hash,
+                mtp_history_policy=mtp_history_policy,
+                draft_head_identity=draft_head_identity,
+                policy_fingerprint=policy_fingerprint,
+                max_token_gap=max_token_gap,
+                min_matched_tokens=min_matched_tokens,
+                block_size=block_size,
+                block_min_matched_tokens=block_min_matched_tokens,
+                allow_block_prefix=allow_block_prefix,
+                **lookup_kwargs,
+            )
         if result is None:
             cold_miss = getattr(self.cold_tier, "last_miss_reason", None)
             if cold_miss == CacheMissReason.SCHEMA_VERSION_MISMATCH.value:
@@ -7530,6 +7784,7 @@ class SessionBank:
             "effective_max_bytes": self.effective_max_bytes(),
             "dynamic_ceiling_bytes": self.last_dynamic_ceiling_bytes,
             "dynamic_ceiling_errors": self.dynamic_ceiling_errors,
+            "file_cache_headroom_bytes": int(self.file_cache_headroom_bytes),
             # Engagement receipt for MTPLX_SESSION_BANK_PROTECTED_TERMINAL: a lane
             # that reads flat in an A/B must still be able to prove it ran.
             "protect_newest_extending": bool(self.protect_newest_extending),
@@ -8292,6 +8547,7 @@ class SessionBank:
         excluded_entry_ids: set[str] | frozenset[str] | None = None,
         excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
         rejected_entry_ids_out: set[str] | None = None,
+        prefetched_record: Any = _PREFETCH_UNSET,
     ) -> SessionBankRestore | None:
         # cache_factory / mtp_cache_factory: the request's cache layout, the same
         # factories restore() hands to its RAM restore.
@@ -8395,27 +8651,31 @@ class SessionBank:
             self._note_oversized_miss(session_id, token_ids)
 
         while True:
-            attempt_kwargs = dict(cold_lookup_kwargs)
-            if supports_row_filters:
-                if preferred_id:
-                    attempt_kwargs["preferred_entry_id"] = preferred_id
-                if excluded_ids:
-                    attempt_kwargs["excluded_entry_ids"] = frozenset(excluded_ids)
-                elif excluded_lens and supports_rejected_ids_out:
-                    attempt_kwargs["excluded_exact_prefix_lens"] = excluded_lens
-                if supports_rejected_ids_out and rejected_entry_ids_out is not None:
-                    attempt_kwargs["rejected_entry_ids_out"] = rejected_entry_ids_out
-            record = lookup(
-                token_ids,
-                model_path=str(runtime.model_path),
-                mtp_enabled=bool(runtime.mtp_enabled),
-                hidden_variant=hidden_variant,
-                template_hash=template_hash,
-                mtp_history_policy=mtp_history_policy,
-                draft_head_identity=draft_head_identity,
-                policy_fingerprint=policy_fingerprint,
-                **attempt_kwargs,
-            )
+            if prefetched_record is not _PREFETCH_UNSET:
+                record = prefetched_record
+                prefetched_record = _PREFETCH_UNSET
+            else:
+                attempt_kwargs = dict(cold_lookup_kwargs)
+                if supports_row_filters:
+                    if preferred_id:
+                        attempt_kwargs["preferred_entry_id"] = preferred_id
+                    if excluded_ids:
+                        attempt_kwargs["excluded_entry_ids"] = frozenset(excluded_ids)
+                    elif excluded_lens and supports_rejected_ids_out:
+                        attempt_kwargs["excluded_exact_prefix_lens"] = excluded_lens
+                    if supports_rejected_ids_out and rejected_entry_ids_out is not None:
+                        attempt_kwargs["rejected_entry_ids_out"] = rejected_entry_ids_out
+                record = lookup(
+                    token_ids,
+                    model_path=str(runtime.model_path),
+                    mtp_enabled=bool(runtime.mtp_enabled),
+                    hidden_variant=hidden_variant,
+                    template_hash=template_hash,
+                    mtp_history_policy=mtp_history_policy,
+                    draft_head_identity=draft_head_identity,
+                    policy_fingerprint=policy_fingerprint,
+                    **attempt_kwargs,
+                )
             if record is None:
                 # Read the miss reason through the cheap accessor: stats() is the
                 # observability surface and may schedule a store reconciliation
