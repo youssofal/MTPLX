@@ -70,6 +70,28 @@ def stream(path, header, spans):
                     size -= len(chunk)
 
 
+def prepare_mirror(source, destination, mirror):
+    """Publish the Qwen4 mirror only after all compatibility checks pass."""
+    config = source / "config.json"
+    if (
+        not config.is_file()
+        or json.loads(config.read_text()).get("model_type") != "qwen4_moe"
+    ):
+        mirror(source, destination)
+        return False
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    require(not destination.exists(), "Destination already exists")
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".forge-") as tmp:
+        stage = Path(tmp) / "pack"
+        mirror(source, stage)
+        try:
+            repacked = normalize(stage)
+        except (KeyError, TypeError, ValueError, IndexError, OverflowError) as exc:
+            raise Qwen4ForgeError(f"Invalid Qwen4 checkpoint metadata: {exc}") from exc
+        stage.rename(destination)
+        return bool(repacked)
+
+
 def normalize(root):
     config = root / "config.json"
     cfg = json.loads(config.read_text())
@@ -197,6 +219,7 @@ def normalize(root):
             src.rename(stage / src.name)
     shift_norms(root)
     archive_source_manifest(root)
+    return True
 
 
 def archive_source_manifest(root):
@@ -246,8 +269,11 @@ def shift_norms(root):
             dst = Path(tmp) / src.name
             shutil.copyfile(src, dst)
             with dst.open("r+b") as f:
-                header = json.loads(f.read(int.from_bytes(f.read(8), "little")))
+                size = int.from_bytes(f.read(8), "little")
+                require(0 < size <= 100000000, "Invalid RMS shard header")
+                header = json.loads(f.read(size))
                 base = f.tell()
+                payload_size = dst.stat().st_size - base
                 for key, spec in header.items():
                     if not key.startswith(
                         ("language_model.", "mtp.")
@@ -255,6 +281,10 @@ def shift_norms(root):
                         continue
                     require(spec["dtype"] == "BF16" and len(spec["shape"]) == 1, key)
                     a, b = spec["data_offsets"]
+                    require(
+                        0 <= a < b <= payload_size and b - a == 2 * spec["shape"][0],
+                        key,
+                    )
                     f.seek(base + a)
                     data = f.read(b - a)
                     if key in probes:
