@@ -1723,6 +1723,9 @@ def _run_m24_decoder_probe(
     *,
     case: str,
     lut: bool,
+    proofs: Any = None,
+    ref_fault: tuple[str, str, bool] | None = None,
+    cand_fault: tuple[str, bool] | None = None,
 ) -> dict[str, Any]:
     """Run real extend_qwen4_moe_grouped_verify + DecoderLayer(defer_combine=True) on CPU."""
     from mtplx import runtime as runtime_mod
@@ -1735,8 +1738,13 @@ def _run_m24_decoder_probe(
     block = lay.mlp
     assert moe_grouped_verify._block_contract_reason(block, lay, rows=24) is None
     rt = SimpleNamespace(layers=[lay])
+    if proofs is not None:
+        rt._mtplx_moe_grouped_proofs = proofs
     checks: list[dict[str, Any]] = []
     seen_inputs: list[tuple[Any, ...]] = []
+    ref_calls: list[str] = []
+    ref_fault_tripped = False
+    cand_fault_tripped = False
     raw_views = moe_grouped_verify._cached_routed_views
     orig_run_in_ctx = moe_grouped_verify._run_in_context
 
@@ -1746,8 +1754,16 @@ def _run_m24_decoder_probe(
             return _hyper_residual_write(hyper, blk, inj) if hyper is not None else blk
 
     def _ref(blk: Any, x: mx.array, hyper: Any, inj: Any) -> mx.array:
+        nonlocal ref_fault_tripped
+        kind = "raw" if hyper is None else "combined"
+        ref_calls.append(kind)
         if case == "stock_error":
             raise RuntimeError("unrelated stock failure")
+        if ref_fault is not None:
+            point, msg, persistent = ref_fault
+            if kind == point and (persistent or not ref_fault_tripped):
+                ref_fault_tripped = True
+                raise RuntimeError(msg)
         return _value(x, hyper, inj, 0.025)
 
     def _capture(context: str, fn: Any, *inputs: Any) -> mx.array:
@@ -1755,8 +1771,14 @@ def _run_m24_decoder_probe(
         return orig_run_in_ctx(context, fn, *inputs)
 
     def _route(x: mx.array, *a: Any, allow_wide_fused: bool = True, **kw: Any) -> tuple[mx.array, None, mx.array]:
+        nonlocal cand_fault_tripped
         assert cpu_default() == mx.cpu
         checks.append(dict(fused=allow_wide_fused))
+        if cand_fault is not None and allow_wide_fused:
+            msg, persistent = cand_fault
+            if persistent or not cand_fault_tripped:
+                cand_fault_tripped = True
+                raise RuntimeError(msg)
         if case in ("compile_affine", "compile_lut4") and allow_wide_fused:
             raise RuntimeError("controlled wide route compile refusal")
         if case == "gpu_exec_fault" and allow_wide_fused:
@@ -1835,6 +1857,7 @@ def _run_m24_decoder_probe(
             rt.qwen4_moe_coalesced_report = dict(layers=1, bound=1, rows=(16,))
             rep = runtime_mod.extend_qwen4_moe_grouped_verify(rt, (24,))
             probe_checks = list(checks)
+            probe_ref_calls = list(ref_calls)
 
             probe_x = seen_inputs[0][0] if seen_inputs else mx.ones((1, 24, 2048), dtype=dt)
             x = mx.concatenate([probe_x.reshape(24, 1, 2048)] * 4, axis=-1)
@@ -1842,7 +1865,7 @@ def _run_m24_decoder_probe(
                 actual = lay(x, input_ids=None, ssm_mask=None, cache=None, defer_combine=True)[1][0]
                 mx.eval(actual)
             deferred_err = None
-            if case != "stock_error":
+            if case != "stock_error" and ref_fault is None:
                 deferred_err = moe_grouped_verify._lut4_outputs_close(
                     _ref(block, x[:, :, :2048], None, None), actual, dt
                 )
@@ -1853,6 +1876,7 @@ def _run_m24_decoder_probe(
                 "staged_rows": set(getattr(block, moe_grouped_verify._STAGED_NAX_ROWS_ATTR)),
                 "wfr_rows": set(getattr(block, moe_grouped_verify._WIDE_FUSED_ROUTE_ROWS_ATTR)),
                 "probes": probe_checks,
+                "reference_calls": probe_ref_calls,
                 "live_route": checks[len(probe_checks)] if not block.fallback else None,
                 "served": sorted(routes.used),
                 "stock_calls": block.fallback,
@@ -2022,3 +2046,196 @@ def test_hc_verify_read_public_signature_preserved_and_override_scoped() -> None
         with hc_verify_read._fused_down_inject_override(True):
             raise RuntimeError("boom")
     assert hc_verify_read._FUSED_DI_OVERRIDE.get() is None
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("cached", [False, True], ids=["uncached", "disk_proofs"])
+def test_lut4_proof_cache_reference_fault_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    dtype: mx.Dtype,
+    cached: bool,
+) -> None:
+    """R2 P1: LUT4 reference failures with disk ProofCache enabled MUST fail closed without router retry."""
+    from mtplx.kernels.first_use import ProofCache
+
+    cmd_msg = "[METAL] Command buffer execution failed: Impacting Interactivity"
+    unrelated_msg = "unrelated stock failure"
+
+    def _make_proofs(tag: str) -> ProofCache | None:
+        if not cached:
+            return None
+        return ProofCache({"fixture": f"r2-{tag}-{dtype}"}, tmp_path / tag)
+
+    # 1. One-shot command-buffer error in combined LUT4 reference (direct proof_fault.py repro).
+    proofs_cmd = _make_proofs("cmd-combined")
+    res_cmd = _run_m24_decoder_probe(
+        monkeypatch,
+        dtype,
+        case="clean",
+        lut=True,
+        proofs=proofs_cmd,
+        ref_fault=("combined", cmd_msg, False),
+    )
+    assert res_cmd["reference_calls"] == ["combined"]
+    assert res_cmd["bound"] == [16]
+    assert res_cmd["served"] == []
+    assert res_cmd["stock_calls"] == 1
+    assert any(cmd_msg in why for why in res_cmd["report"]["declined"]), res_cmd["report"]
+    assert not any("lut4_lm mismatch" in why for why in res_cmd["report"]["declined"])
+    assert res_cmd["report"]["wide_fused_route_declined"] == {}
+    if proofs_cmd is not None:
+        assert proofs_cmd.directory is not None
+        assert list(proofs_cmd.directory.glob("moe_lut4-*.json")) == []
+
+    # 2. Persistent command-buffer error in combined LUT4 reference stops after 1 call (no split retry).
+    res_persist = _run_m24_decoder_probe(
+        monkeypatch,
+        dtype,
+        case="clean",
+        lut=True,
+        proofs=_make_proofs("cmd-persistent"),
+        ref_fault=("combined", cmd_msg, True),
+    )
+    assert res_persist["reference_calls"] == ["combined"]
+    assert res_persist["bound"] == [16]
+    assert res_persist["served"] == []
+    assert res_persist["stock_calls"] == 1
+    assert any(cmd_msg in why for why in res_persist["report"]["declined"])
+    assert not any("lut4_lm mismatch" in why for why in res_persist["report"]["declined"])
+    assert res_persist["report"]["wide_fused_route_declined"] == {}
+
+    # 3. One-shot unrelated error in combined LUT4 reference fails closed after 1 call.
+    res_unrel = _run_m24_decoder_probe(
+        monkeypatch,
+        dtype,
+        case="clean",
+        lut=True,
+        proofs=_make_proofs("unrelated"),
+        ref_fault=("combined", unrelated_msg, False),
+    )
+    assert res_unrel["reference_calls"] == ["combined"]
+    assert res_unrel["bound"] == [16]
+    assert res_unrel["served"] == []
+    assert res_unrel["stock_calls"] == 1
+    assert any(unrelated_msg in why for why in res_unrel["report"]["declined"])
+    assert res_unrel["report"]["wide_fused_route_declined"] == {}
+
+    # 4. One-shot command-buffer error in raw LUT4 reference fails closed (never retries split route).
+    res_raw = _run_m24_decoder_probe(
+        monkeypatch,
+        dtype,
+        case="clean",
+        lut=True,
+        proofs=_make_proofs("cmd-raw"),
+        ref_fault=("raw", cmd_msg, False),
+    )
+    assert res_raw["reference_calls"] == ["combined", "raw"]
+    assert res_raw["bound"] == [16]
+    assert res_raw["served"] == []
+    assert res_raw["stock_calls"] == 1
+    assert any(cmd_msg in why for why in res_raw["report"]["declined"])
+    assert res_raw["report"]["wide_fused_route_declined"] == {}
+
+    if cached:
+        # 5. Re-probing with the same in-memory ProofCache after an Incomplete hit stays fail-closed.
+        assert proofs_cmd is not None
+        res_memo = _run_m24_decoder_probe(
+            monkeypatch,
+            dtype,
+            case="clean",
+            lut=True,
+            proofs=proofs_cmd,
+        )
+        assert res_memo["reference_calls"] == []
+        assert res_memo["bound"] == [16]
+        assert res_memo["served"] == []
+        assert res_memo["stock_calls"] == 1
+        assert any(cmd_msg in why for why in res_memo["report"]["declined"])
+        assert not any("lut4_lm mismatch" in why for why in res_memo["report"]["declined"])
+        assert res_memo["report"]["wide_fused_route_declined"] == {}
+
+        # 6. Genuine fused-router LUT4 mismatch and compile refusal still retry unfused cleanly with ProofCache.
+        res_mm = _run_m24_decoder_probe(
+            monkeypatch, dtype, case="lut_mismatch", lut=True, proofs=_make_proofs("lut-mm")
+        )
+        assert res_mm["bound"] == [16, 24]
+        assert 24 not in res_mm["wfr_rows"]
+        assert 24 not in res_mm["staged_rows"]
+        assert res_mm["served"] == [moe_grouped_verify.CUT]
+        assert res_mm["stock_calls"] == 0
+        assert res_mm["deferred_error"] is None
+        assert res_mm["live_route"] == {"fused": False, "staged": False, "residual": False}
+        assert res_mm["report"]["declined"] == {}
+        assert any(
+            "lut4_lm mismatch" in msg for msg in res_mm["report"]["wide_fused_route_declined"]
+        )
+
+        res_cmp = _run_m24_decoder_probe(
+            monkeypatch, dtype, case="compile_lut4", lut=True, proofs=_make_proofs("compile-lut4")
+        )
+        assert res_cmp["bound"] == [16, 24]
+        assert 24 not in res_cmp["wfr_rows"]
+        assert 24 not in res_cmp["staged_rows"]
+        assert res_cmp["served"] == [moe_grouped_verify.CUT]
+        assert res_cmp["stock_calls"] == 0
+        assert res_cmp["deferred_error"] is None
+        assert res_cmp["live_route"] == {"fused": False, "staged": False, "residual": False}
+        assert res_cmp["report"]["declined"] == {}
+        assert any(
+            "controlled wide route compile refusal" in msg
+            for msg in res_cmp["report"]["wide_fused_route_declined"]
+        )
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+def test_wide_fused_router_rejects_allocation_and_unrelated_candidate_faults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dtype: mx.Dtype
+) -> None:
+    """R2 P1: Candidate retries allow only recognized router build refusals, excluding allocation/unrelated faults."""
+    from mtplx.kernels.first_use import ProofCache
+
+    # Direct predicate unit checks.
+    for recoverable in (
+        RuntimeError("controlled wide route compile refusal"),
+        RuntimeError("[metal::Device] Thread group size (1024) is greater than the maximum allowed (896)"),
+        RuntimeError("[metal::Device] Unable to build metal library from source"),
+        RuntimeError("[metal::Device] Unable to load kernel mtplx_moe_route_logits_shared"),
+        RuntimeError("Failed to create compute pipeline state"),
+        RuntimeError("Metal shader compilation failed"),
+    ):
+        assert moe_grouped_verify._is_recoverable_wide_fused_route_exc(recoverable) is True
+
+    for non_recoverable in (
+        RuntimeError("[metal::malloc] Resource limit (499000) exceeded."),
+        RuntimeError("[metal::malloc] Attempting to allocate 8589934592 bytes which is greater than the maximum allowed buffer size"),
+        RuntimeError("Insufficient Memory"),
+        RuntimeError("kIOGPUCommandBufferCallbackErrorOutOfMemory"),
+        MemoryError("out of memory"),
+        RuntimeError("[METAL] Command buffer execution failed: Impacting Interactivity"),
+        RuntimeError("unrelated candidate failure"),
+        ValueError("shape mismatch"),
+    ):
+        assert moe_grouped_verify._is_recoverable_wide_fused_route_exc(non_recoverable) is False
+
+    # End-to-end decoder probe: one-shot resource-limit & unrelated candidate errors fail closed
+    # across affine and LUT4 (with disk ProofCache enabled), never binding M=24.
+    alloc_msg = "[metal::malloc] Resource limit (499000) exceeded."
+    unrel_msg = "unrelated candidate failure"
+    for is_lut, tag in ((False, "affine"), (True, "lut4")):
+        for fault_name, msg in (("alloc", alloc_msg), ("unrelated", unrel_msg)):
+            proofs = ProofCache({"fixture": f"cand-{tag}-{fault_name}-{dtype}"}, tmp_path / f"{tag}-{fault_name}") if is_lut else None
+            res = _run_m24_decoder_probe(
+                monkeypatch,
+                dtype,
+                case="clean",
+                lut=is_lut,
+                proofs=proofs,
+                cand_fault=(msg, False),
+            )
+            assert res["bound"] == [16], (tag, fault_name, res["report"])
+            assert res["served"] == []
+            assert res["stock_calls"] == 1
+            assert len(res["probes"]) == 1 and res["probes"][0]["fused"] is True
+            assert any(msg in why for why in res["report"]["declined"]), res["report"]
+            assert res["report"]["wide_fused_route_declined"] == {}

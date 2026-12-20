@@ -9188,6 +9188,7 @@ def _run_in_context(context: str, fn, *args):
 def _lut4_check(block, x, hyper, inject, proofs, key):
     """Run every candidate. Reuse only a successful comparison of these exact bytes."""
     from hashlib import sha256
+    from mtplx.kernels.first_use import Incomplete
 
     reference = None
     inputs = None
@@ -9199,21 +9200,35 @@ def _lut4_check(block, x, hyper, inject, proofs, key):
 
     def check(lane, got):
         nonlocal inputs
+        raised: BaseException | None = None
 
         def compare():
-            nonlocal reference
-            if reference is None:
-                reference = _lut4_block_reference(block, x, hyper, inject)
-                mx.eval(reference)
-            error = _lut4_outputs_close(reference, got, x.dtype)
+            nonlocal reference, raised
+            try:
+                if reference is None:
+                    ref = _lut4_block_reference(block, x, hyper, inject)
+                    mx.eval(ref)
+                    reference = ref
+                error = _lut4_outputs_close(reference, got, x.dtype)
+            except Exception as exc:  # noqa: BLE001
+                raised = exc
+                return None, Incomplete(f"{type(exc).__name__}: {exc}")
             return (None, error) if error else (True, None)
 
         if proofs is None or proofs.directory is None:
-            return compare()[1]
+            _, reason = compare()
+            if raised is not None:
+                raise raised
+            return reason
         if inputs is None:
             inputs = tuple(digest(a) for a in (x, hyper, inject) if a is not None)
         shape = (key, lane, inputs, got.shape, str(got.dtype), digest(got))
-        return proofs.decide("moe_lut4", shape, compare)[1]
+        plan, reason = proofs.decide("moe_lut4", shape, compare)
+        if raised is not None:
+            raise raised
+        if plan is None and isinstance(reason, Incomplete):
+            raise RuntimeError(reason.removeprefix("RuntimeError: "))
+        return reason
 
     return check
 
@@ -9258,25 +9273,45 @@ def _existing_staged_nax_rows(block: Any, existing_rows: tuple[int, ...]) -> fro
     return frozenset()
 
 
+_WIDE_FUSED_ROUTE_BUILD_MARKERS = (
+    "unable to build metal library",
+    "unable to load kernel",
+    "unable to load function",
+    "metal library",
+    "compute pipeline",
+    "pipeline",
+    "thread group size",
+    "threadgroup",
+    "compile",
+    "compilation",
+)
+
+
 def _is_recoverable_wide_fused_route_exc(exc: BaseException) -> bool:
-    """Return True for recoverable wide fused-router build/compile refusals, False for execution faults."""
+    """Return True only for recognized wide fused-router compile/pipeline/TG build refusals."""
 
     if not isinstance(exc, (RuntimeError, ValueError)):
         return False
+    from mtplx.errors import is_allocation_failure
+
+    if is_allocation_failure(exc):
+        return False
     msg = str(exc).lower()
-    return not any(
+    if any(
         tok in msg
         for tok in (
             "command buffer",
             "execution failed",
             "timed out",
+            "timeout",
             "gpu fault",
             "page fault",
             "device removed",
-            "out of memory",
             "metal abort",
         )
-    )
+    ):
+        return False
+    return any(tok in msg for tok in _WIDE_FUSED_ROUTE_BUILD_MARKERS)
 
 
 def _clone_report_snapshot(src: dict[str, Any]) -> dict[str, Any]:
