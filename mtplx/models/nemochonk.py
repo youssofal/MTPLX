@@ -3862,7 +3862,7 @@ class DraftShortlistLMHead(nn.Module):
         cand_ids, exact_logits = self.draft_top_candidates(hidden, top_k=top_k)
         lead = hidden.shape[:-1]
         flat_n = int(hidden.size) // int(hidden.shape[-1])
-        out = mx.full((flat_n, self.vocab_size), -1e30, dtype=mx.float32)
+        out = mx.full((flat_n, self.vocab_size), float("-inf"), dtype=mx.float32)
         out = mx.put_along_axis(
             out,
             cand_ids.reshape(flat_n, -1),
@@ -3958,14 +3958,17 @@ def _compute_lm_head_logits(
 
     if unemb_logits_in_fp32:
         # Quantized / rotated affine heads accumulate internally in FP32 inside MLX's
-        # native BF16/FP16 NAX & wide QMV kernels; keep activations in scales.dtype so
-        # we never drop to the slow FP32 scalar QMV path, then widen output to FP32.
-        scales = _module_tensor(lm_head, "scales")
-        if isinstance(scales, mx.array) and scales.dtype in (mx.bfloat16, mx.float16):
-            h_in = h if h.dtype == scales.dtype else h.astype(scales.dtype)
-            return lm_head(h_in).astype(mx.float32)
-        if isinstance(lm_head, NemoChonkMXFP8Linear) and h.dtype in (mx.bfloat16, mx.float16):
-            return lm_head(h).astype(mx.float32)
+        # native BF16/FP16 NAX & wide QMV kernels on Metal GPU; keep activations in
+        # scales.dtype there so we never drop to the slow FP32 scalar QMV path, then
+        # widen output to FP32. On CPU (or explicit reference mode), MLX's BF16
+        # quantized_matmul accumulates in BF16, so preserve the exact FP32 input path.
+        if not _NEMOCHONK_REFERENCE_MODE and mx.default_device() != mx.cpu:
+            scales = _module_tensor(lm_head, "scales")
+            if isinstance(scales, mx.array) and scales.dtype in (mx.bfloat16, mx.float16):
+                h_in = h if h.dtype == scales.dtype else h.astype(scales.dtype)
+                return lm_head(h_in).astype(mx.float32)
+            if isinstance(lm_head, NemoChonkMXFP8Linear) and h.dtype in (mx.bfloat16, mx.float16):
+                return lm_head(h).astype(mx.float32)
         return lm_head(h.astype(mx.float32)).astype(mx.float32)
 
     return lm_head(h)

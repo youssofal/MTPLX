@@ -1126,7 +1126,7 @@ def test_class_b_draft_shortlist_lm_head_exact_rerank(shortlist_bits: int) -> No
     ecand_np = np.array(exact_cand_logits)
     for t in range(2):
         ids_t = cids_np[0, t]
-        # Exact scalar FP64 dot-product comparison proves zero -1e30 cancellation!
+        # Exact scalar FP64 dot-product comparison proves zero masked-lane cancellation!
         h_np = np.array(h, dtype=np.float64)[0, t]
         w_np = np.array(model.lm_head.weight, dtype=np.float64)[ids_t]
         exact_f64 = w_np @ h_np
@@ -1135,7 +1135,7 @@ def test_class_b_draft_shortlist_lm_head_exact_rerank(shortlist_bits: int) -> No
         np.testing.assert_allclose(sparse_np[0, t, ids_t], full_np[0, t, ids_t], atol=2e-3, rtol=2e-3)
         mask = np.ones(args.vocab_size, dtype=bool)
         mask[ids_t] = False
-        assert np.all(sparse_np[0, t, mask] == np.float32(-1e30))
+        assert np.all(sparse_np[0, t, mask] == np.float32("-inf"))
 
     # Also verify DraftShortlistLMHead works on an H32_in-rotated Q8 lm_head!
     lm_dense = model.lm_head.weight.astype(mx.float32)

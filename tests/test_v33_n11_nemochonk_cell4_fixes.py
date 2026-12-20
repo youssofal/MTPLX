@@ -2333,8 +2333,9 @@ def test_r2_p1_rotated_h32_head_recall_and_shortlist_exact_rerank(
     bs_cids_np = np.asarray(bs_cids)
     assert sum(int(bs_ref_top1[i] in bs_cids_np[i]) for i in range(16)) == 16
 
-    # Verify _compute_lm_head_logits feeds native BF16/FP16 activations into quantized H32 lm_head
-    # (never widening h to FP32 before quantized_matmul) while returning FP32 logits.
+    # Verify _compute_lm_head_logits preserves exact FP32 input on CPU (avoiding CPU BF16
+    # accumulator drift) and feeds native BF16/FP16 scales.dtype activations on Metal GPU,
+    # while always returning FP32 logits.
     seen_lm_dtypes: list[mx.Dtype] = []
     orig_rot_call = HadamardRotatedQuantizedLinear.__call__
 
@@ -2347,8 +2348,33 @@ def test_r2_p1_rotated_h32_head_recall_and_shortlist_exact_rerank(
         out_os_f32 = _compute_lm_head_logits(rot_lm, rows, unemb_logits_in_fp32=True)
         out_bs_f32 = _compute_lm_head_logits(bs_rot_lm, rows, unemb_logits_in_fp32=True)
         mx.eval(out_os_f32, out_bs_f32)
-    assert seen_lm_dtypes == [dtype, dtype]
+    expected_dt = mx.float32 if mx.default_device() == mx.cpu else dtype
+    assert seen_lm_dtypes == [expected_dt, expected_dt]
     assert out_os_f32.dtype == mx.float32 and out_bs_f32.dtype == mx.float32
+
+    if mx.default_device() == mx.cpu:
+        from mtplx.models.nemochonk import nemochonk_reference_mode
+
+        gpu_seen_dtypes: list[mx.Dtype] = []
+
+        def _spy_gpu_rot_call(self_mod, x_in):
+            gpu_seen_dtypes.append(x_in.dtype)
+            return mx.zeros((x_in.shape[0], 1), dtype=dtype, stream=mx.cpu)
+
+        with pytest.MonkeyPatch.context() as mp_gpu:
+            mp_gpu.setattr(mx, "default_device", lambda: mx.gpu)
+            mp_gpu.setattr(HadamardRotatedQuantizedLinear, "__call__", _spy_gpu_rot_call)
+            out_os_gpu = _compute_lm_head_logits(rot_lm, rows, unemb_logits_in_fp32=True)
+            out_bs_gpu = _compute_lm_head_logits(bs_rot_lm, rows, unemb_logits_in_fp32=True)
+            with nemochonk_reference_mode(True):
+                out_ref_gpu = _compute_lm_head_logits(rot_lm, rows, unemb_logits_in_fp32=True)
+            mx.eval(out_os_gpu, out_bs_gpu, out_ref_gpu)
+        assert gpu_seen_dtypes == [dtype, dtype, mx.float32]
+        assert (
+            out_os_gpu.dtype == mx.float32
+            and out_bs_gpu.dtype == mx.float32
+            and out_ref_gpu.dtype == mx.float32
+        )
 
     # 2. Opt-Quality BF16/FP16 dense lm_head with DraftShortlistLMHead -> exact reranked topk_candidates
     #    AND DFlash2 non-causal output_drafts=5 slices 15->5 rows identically to full[:5]!
@@ -3375,3 +3401,312 @@ def test_r3_item3_dflash_tap_mode_env_precedence_cache_isolation_and_drafted_tok
     assert res_br.eager_verify_rounds == 0 and res_sm.eager_verify_rounds == 0
     monkeypatch.delenv("MTPLX_NEMOCHONK_DFLASH_TAP_MODE", raising=False)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFT_WIDTH", raising=False)
+
+
+def test_r5_p1_shortlist_scatter_neginf_mask_and_empty_sentinel() -> None:
+    """R5 P1 #1: -inf shortlist padding blocks all--inf & Metal (-1, -inf) empty rows with 0 syncs."""
+    from mtplx import generation, graphbank
+    from mtplx.attention_context import current_model_forward_kind
+    from mtplx.models.nemochonk import DraftShortlistLMHead, nemochonk_reference_mode
+    from mtplx.runtime import MTPContract, MTPLXRuntime
+    from mtplx.sampling import NonFiniteLogitsError, SamplerConfig
+
+    class _TinyTok:
+        eos_token_id = 0
+        eos_token_ids = {0}
+
+        def encode(self, text: str) -> list[int]:
+            return [3, 9, 1, 5]
+
+        def decode(self, ids: list[int], **_kw: Any) -> str:
+            return " ".join(str(i) for i in ids)
+
+    args = _tiny_nano_args(
+        pattern="M-*E", vocab_size=256, mtp_layers=1, experts_format="mxfp4"
+    )
+    greedy_cfg = SamplerConfig(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0)
+    sampled_cfg = SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
+    verify_calls: list[list[int]] = []
+    in_verify = False
+    orig_bank_verify = graphbank.CompiledVerifyBank.forward_ar_capture
+
+    def _record_verify(fn, self_obj, tokens_arr, *v_args, **v_kw):
+        nonlocal in_verify
+        outer = not in_verify and current_model_forward_kind() == "target_verify"
+        if outer:
+            in_verify = True
+            verify_calls.append([int(x) for x in np.asarray(tokens_arr).reshape(-1).tolist()])
+        try:
+            return fn(self_obj, tokens_arr, *v_args, **v_kw) if self_obj is not None else fn(tokens_arr, *v_args, **v_kw)
+        finally:
+            if outer:
+                in_verify = False
+
+    def _spy_bank_verify(self_bank, tokens_arr, *v_args, **v_kw):
+        return _record_verify(orig_bank_verify, self_bank, tokens_arr, *v_args, **v_kw)
+
+    def _build_rt(seed: int = 917, *, const_col0: bool = False) -> tuple[Any, Any]:
+        model = _make_random_nano(args, seed=seed, dtype=mx.bfloat16)
+        if const_col0:
+            # One input channel has the same positive coefficient on every vocab row so a
+            # -inf weight in mtp_norm drives every reranked shortlist logit to -inf.
+            model.lm_head.weight = mx.concatenate(
+                [
+                    mx.full((args.vocab_size, 1), 0.125, dtype=mx.bfloat16),
+                    model.lm_head.weight[:, 1:],
+                ],
+                axis=-1,
+            )
+        shortlist = model.install_draft_shortlist_head(bits=4, group_size=64, shortlist_k=64)
+        mx.eval(model.parameters(), shortlist.parameters())
+        rt = MTPLXRuntime(
+            model,
+            _TinyTok(),
+            pathlib.Path("."),
+            True,
+            MTPContract(),
+            backend_id="nemochonk",
+            config={},
+            compiled_verify_default=False,
+        )
+        orig_forward_ar = rt.forward_ar
+        orig_forward_ar_capture = rt.forward_ar_capture
+
+        def _spy_forward_ar(tokens_arr, *v_args, **v_kw):
+            return _record_verify(orig_forward_ar, None, tokens_arr, *v_args, **v_kw)
+
+        def _spy_forward_ar_capture(tokens_arr, *v_args, **v_kw):
+            return _record_verify(orig_forward_ar_capture, None, tokens_arr, *v_args, **v_kw)
+
+        rt.forward_ar = _spy_forward_ar  # type: ignore[method-assign]
+        rt.forward_ar_capture = _spy_forward_ar_capture  # type: ignore[method-assign]
+        return model, rt
+
+    # (a) Weight-only -inf injection in mtp_norm -> all shortlist logits are -inf -> must raise
+    #     NonFiniteLogitsError BEFORE verify (never verifying placeholder token 64!).
+    model_inf, rt_inf = _build_rt(seed=917, const_col0=True)
+    w_norm = model_inf.mtp.mtp_norm.weight
+    model_inf.mtp.mtp_norm.weight = w_norm.at[0].add(mx.array(float("-inf"), dtype=w_norm.dtype))
+    mx.eval(model_inf.mtp.mtp_norm.weight)
+    with (
+        nemochonk_reference_mode(),
+        patch.object(graphbank.CompiledVerifyBank, "forward_ar_capture", _spy_bank_verify),
+    ):
+        for dep, max_toks in ((1, 2), (3, 2)):
+            verify_calls.clear()
+            with pytest.raises(NonFiniteLogitsError):
+                generation.generate_mtpk(
+                    rt_inf,
+                    [3, 9, 1, 5],
+                    max_tokens=max_toks,
+                    sampler=greedy_cfg,
+                    draft_sampler=greedy_cfg,
+                    speculative_depth=dep,
+                    seed=42,
+                    stop_token_ids=set(),
+                )
+            assert verify_calls == [], f"Faulty all--inf row reached verify: {verify_calls}"
+
+    # (b) Metal's empty-shortlist sentinel (cand_ids=-1, scores=-inf) must raise
+    #     NonFiniteLogitsError across depth=1, depth=3 1-step tail, and sampled target
+    #     (never proposing token 0!).
+    _model_s, rt_s = _build_rt(seed=917)
+    orig_top = DraftShortlistLMHead.draft_top_candidates
+
+    def _metal_empty_top(self_head, hidden, **kw):
+        ids, vals = orig_top(self_head, hidden, **kw)
+        return mx.full(ids.shape, -1, dtype=mx.int32), mx.full(vals.shape, float("-inf"), dtype=mx.float32)
+
+    with (
+        nemochonk_reference_mode(),
+        patch.object(graphbank.CompiledVerifyBank, "forward_ar_capture", _spy_bank_verify),
+        patch.object(DraftShortlistLMHead, "draft_top_candidates", _metal_empty_top),
+    ):
+        for tgt_cfg, dep, max_toks in (
+            (greedy_cfg, 1, 4),
+            (greedy_cfg, 3, 2),
+            (sampled_cfg, 1, 4),
+        ):
+            verify_calls.clear()
+            with pytest.raises(NonFiniteLogitsError):
+                generation.generate_mtpk(
+                    rt_s,
+                    [3, 9, 1, 5],
+                    max_tokens=max_toks,
+                    sampler=tgt_cfg,
+                    draft_sampler=greedy_cfg,
+                    speculative_depth=dep,
+                    seed=42,
+                    stop_token_ids=set(),
+                )
+            assert verify_calls == [], f"Metal empty sentinel reached verify: {verify_calls}"
+
+    # (c) Healthy and partially masked rows produce exact expected proposals with ZERO extra
+    #     mx.eval host syncs inside DraftShortlistLMHead.__call__.
+    model_ok, rt_ok = _build_rt(seed=917)
+    h_probe = (mx.random.normal((1, 2, args.hidden_size)) * 0.3).astype(mx.bfloat16)
+    mx.eval(h_probe)
+    eval_calls = 0
+    orig_eval = mx.eval
+
+    def _count_eval(*e_args, **e_kw):
+        nonlocal eval_calls
+        eval_calls += 1
+        return orig_eval(*e_args, **e_kw)
+
+    with pytest.MonkeyPatch.context() as mp_eval:
+        mp_eval.setattr(mx, "eval", _count_eval)
+        scattered = model_ok._draft_shortlist_head(h_probe)
+    assert eval_calls == 0, f"DraftShortlistLMHead.__call__ triggered {eval_calls} host syncs"
+    orig_eval(scattered)
+
+    forced_proposals: list[int] = []
+
+    def _partially_masked_top(self_head, hidden, **kw):
+        ids, vals = orig_top(self_head, hidden, **kw)
+        masked_vals = mx.where(
+            mx.arange(vals.shape[-1]) == 0,
+            vals,
+            mx.full(vals.shape, float("-inf"), dtype=vals.dtype),
+        )
+        orig_eval(ids)
+        forced_proposals.append(int(np.asarray(ids).reshape(-1)[0]))
+        return ids, masked_vals
+
+    with (
+        nemochonk_reference_mode(),
+        patch.object(graphbank.CompiledVerifyBank, "forward_ar_capture", _spy_bank_verify),
+    ):
+        verify_calls.clear()
+        res_healthy = generation.generate_mtpk(
+            rt_ok,
+            [3, 9, 1, 5],
+            max_tokens=4,
+            sampler=greedy_cfg,
+            draft_sampler=greedy_cfg,
+            speculative_depth=1,
+            seed=42,
+            stop_token_ids=set(),
+        )
+        assert len(res_healthy.tokens) == 4 and len(verify_calls) > 0
+
+        verify_calls.clear()
+        with patch.object(
+            DraftShortlistLMHead, "draft_top_candidates", _partially_masked_top
+        ):
+            res_partial = generation.generate_mtpk(
+                rt_ok,
+                [3, 9, 1, 5],
+                max_tokens=4,
+                sampler=greedy_cfg,
+                draft_sampler=greedy_cfg,
+                speculative_depth=1,
+                seed=42,
+                stop_token_ids=set(),
+            )
+        assert len(res_partial.tokens) == 4
+        assert len(verify_calls) == len(forced_proposals) and len(verify_calls) > 0
+        for v_row, expected_tok in zip(verify_calls, forced_proposals):
+            assert v_row[-1] == expected_tok
+
+
+def test_r5_p1_quantized_rotated_lm_head_cpu_fp32_reference_precision() -> None:
+    """R5 P1 #2: CPU _compute_lm_head_logits keeps exact FP32 precision on BF16/FP16 rotated heads."""
+    prev_dev = mx.default_device()
+    if prev_dev != mx.cpu:
+        mx.set_default_device(mx.cpu)
+    try:
+        _run_cpu_ref_precision_checks()
+    finally:
+        if prev_dev != mx.cpu:
+            mx.set_default_device(prev_dev)
+
+
+def _run_cpu_ref_precision_checks() -> None:
+    from mtplx.models.nemochonk import _compute_lm_head_logits
+    from mtplx.quant_hadamard import (
+        HadamardRotatedQuantizedLinear,
+        fwht_block,
+        make_incoherence_signs,
+    )
+
+    assert mx.default_device() == mx.cpu
+    dim, vocab = 512, 256
+    h32 = np.ones((1, 1), dtype=np.float32)
+    for _ in range(5):
+        h32 = np.block([[h32, h32], [h32, -h32]])
+    inv_sqrt32 = np.float32(1.0 / np.sqrt(32.0))
+    signs = make_incoherence_signs(dim, seed="nemochonk:h32:output", dtype=mx.int8)
+    signs_np = np.asarray(signs.astype(mx.float32))
+
+    def _ref_rotate_f32(x_arr: mx.array) -> np.ndarray:
+        a = np.asarray(x_arr.astype(mx.float32)) * signs_np
+        y = (a.reshape(-1, 32) @ h32).reshape(a.shape) * inv_sqrt32
+        return y * signs_np
+
+    for dt in (mx.bfloat16, mx.float16):
+        for bits in (8, 4):
+            rng = np.random.default_rng(131 + bits)
+            x0 = rng.standard_normal((24, dim), dtype=np.float32)
+            x = mx.array(x0 / np.sqrt((x0 * x0).mean(-1, keepdims=True) + 1e-5)).astype(dt)
+            w = mx.array(
+                rng.standard_normal((vocab, dim), dtype=np.float32) * np.float32(4.0 / np.sqrt(dim))
+            )
+            w_rot = fwht_block(w.astype(dt), 32, signs, sign_mode="sandwich", use_metal=False)
+            dense = nn.Linear(dim, vocab, bias=False)
+            dense.weight = w_rot
+            inner = nn.QuantizedLinear.from_linear(dense, group_size=64, bits=bits, mode="affine")
+            head = HadamardRotatedQuantizedLinear(
+                inner, 32, signs, sign_mode="sandwich", use_metal=False
+            )
+            mx.eval(head.parameters())
+
+            # Independent FP32 affine unpack + FP32 signed H32 matmul reference.
+            codes = np.asarray(head.weight)[:, :, None]
+            codes = (
+                (codes >> np.arange(0, 32, bits, dtype=np.uint32)) & ((1 << bits) - 1)
+            ).reshape(vocab, dim // 64, 64).astype(np.float32)
+            scales_np = np.asarray(head.scales.astype(mx.float32))
+            biases_np = np.asarray(head.biases.astype(mx.float32))
+            w_ref = (codes * scales_np[:, :, None] + biases_np[:, :, None]).reshape(vocab, dim)
+            ref_logits = _ref_rotate_f32(x) @ w_ref.T
+            ref_top1 = ref_logits.argmax(axis=-1)
+
+            for m in (1, 4, 6):
+                chunks = [
+                    _compute_lm_head_logits(head, xx[None], unemb_logits_in_fp32=True)
+                    for xx in mx.split(x, len(x) // m, axis=0)
+                ]
+                got_mx = mx.concatenate(chunks, axis=1)[0]
+                mx.eval(got_mx)
+                assert got_mx.dtype == mx.float32
+                got = np.asarray(got_mx)
+                assert np.isfinite(got).all()
+                rmse = float(np.sqrt(np.mean((got - ref_logits) ** 2)))
+                misses = int((got.argmax(axis=-1) != ref_top1).sum())
+                assert misses == 0, f"CPU top-1 misses={misses} for dt={dt} bits={bits} m={m}"
+                assert rmse <= 1e-4, f"CPU rmse={rmse} > 1e-4 for dt={dt} bits={bits} m={m}"
+
+            # Controlled near-tie separation [1, 1 + 1/4096] across two affine groups.
+            q_tie = nn.QuantizedLinear(dim, 64, group_size=64, bits=bits, bias=False)
+            w_tie = np.zeros((64, dim * bits // 32), dtype=np.uint32)
+            w_tie[0:2, 0] = 1
+            w_tie[1, 64 * bits // 32] = 1
+            sc_tie = np.full((64, dim // 64), 0.125, dtype=np.float32)
+            sc_tie[:, 1] = 0.125 / 4096.0
+            q_tie.weight = mx.array(w_tie)
+            q_tie.scales = mx.array(sc_tie).astype(dt)
+            q_tie.biases = mx.zeros(sc_tie.shape, dtype=dt)
+            tie_head = HadamardRotatedQuantizedLinear(
+                q_tie, 32, signs, sign_mode="sandwich", use_metal=False
+            )
+            x_tie = mx.array(signs_np * signs_np[::32].repeat(32)).reshape(1, 1, -1).astype(dt)
+            tie_logits = _compute_lm_head_logits(tie_head, x_tie, unemb_logits_in_fp32=True)
+            mx.eval(tie_logits)
+            tie_np = np.asarray(tie_logits)[0, 0]
+            expected_pair = np.array(
+                [np.sqrt(32.0) * 0.125, np.sqrt(32.0) * 0.125 * (1.0 + 1.0 / 4096.0)],
+                dtype=np.float32,
+            )
+            np.testing.assert_allclose(tie_np[:2], expected_pair, atol=2e-7)
+            assert int(np.argmax(tie_np)) == 1
