@@ -88,7 +88,7 @@ def _io_is_bf16(dtype: mx.Dtype) -> int:
 def _as_u16_contiguous(arr: mx.array, dtype: mx.Dtype) -> mx.array:
     if arr.dtype != dtype:
         arr = arr.astype(dtype)
-    return mx.contiguous(arr).view(mx.uint16)
+    return arr.view(mx.uint16)
 
 
 @lru_cache(maxsize=2)
@@ -269,7 +269,7 @@ def lm_head_f32(
 
     if not force_tiled:
         v_tgs = (V + 3) // 4
-        m_tgs = (M + 3) // 4
+        m_tgs = (M + 15) // 16
         logits = _kernel_lm_head_decode()(
             inputs=[x_u16, w_u16, params],
             grid=(v_tgs * 128, m_tgs, 1),
@@ -380,7 +380,7 @@ def lm_head_shortlist_q24(
     tile_vals, tile_ids = _kernel_shortlist_tile()(
         inputs=[
             _as_u16_contiguous(x.reshape(M, K), dtype),
-            mx.contiguous(w_packed),
+            w_packed,
             _as_u16_contiguous(scales, dtype),
             _as_u16_contiguous(biases, dtype),
             tile_params,
@@ -441,7 +441,11 @@ def lm_head_exact_rerank(
         inputs=[
             _as_u16_contiguous(x.reshape(M, K), dtype),
             _as_u16_contiguous(weight_full, dtype),
-            mx.contiguous(cand_ids.reshape(M, R).astype(mx.int32)),
+            (
+                cand_ids.reshape(M, R)
+                if cand_ids.dtype == mx.int32
+                else cand_ids.reshape(M, R).astype(mx.int32)
+            ),
             params,
         ],
         grid=(r_tgs * 128, M, 1),

@@ -141,6 +141,7 @@ def module_weights(module: Any) -> list:
                 "_mtplx_smode_q4_gu_pack",
                 "_mtplx_smode_q4_down_pack",
                 "_v3_pack",
+                "_mtplx_packed_arrays",
                 "_mtplx_hc_mixer_row",
                 "_inv_freq",
                 "_mrope_axes",
@@ -154,6 +155,12 @@ def module_weights(module: Any) -> list:
                 elif hasattr(pack, "nbytes") and id(pack) not in seen:
                     seen.add(id(pack))
                     arrays.append(pack)
+            shortlist = getattr(sub, "_draft_shortlist_head", None)
+            if shortlist is not None and hasattr(shortlist, "parameters"):
+                for _sname, sval in tree_flatten(shortlist.parameters()):
+                    if hasattr(sval, "nbytes") and id(sval) not in seen:
+                        seen.add(id(sval))
+                        arrays.append(sval)
     return arrays
 
 

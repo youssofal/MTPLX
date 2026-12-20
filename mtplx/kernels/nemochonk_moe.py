@@ -6,7 +6,8 @@ Wraps ``native/kernels/v3/nemochonk_moe.metal`` through ``mx.fast.metal_kernel``
 
   - :func:`moe_router_topk` : ``NORMALIZED_SIGMOID`` + score/logit load-balancing bias top-k.
   - :func:`moe_build_paired_worklist` : Zero-sync, atomic-free expert deduplication across
-    ``1..8`` decode/verify rows (packs up to 4 rows sharing an expert into 1 weight read!).
+    ``1..32`` decode/verify rows (packs up to 4 rows sharing an expert into 1 weight read!).
+  - :func:`moe_build_panel_tiles` : Compact active-tile worklist eliminating empty CSR panel TGs.
   - :func:`moe_mxfp4_up_act` : Fused ``mxUp`` + tanh-clamped ``ReLU^2`` + vectorized ``e2m1``
     unpack + paired-expert dedup (decode/verify) & dual-path CSR panel (M5 NAX MPP / M1-M4 SIMD).
   - :func:`moe_mxfp4_down` : Fused ``mxDown`` + vectorized ``e2m1`` unpack + paired-expert dedup
@@ -14,6 +15,8 @@ Wraps ``native/kernels/v3/nemochonk_moe.metal`` through ``mx.fast.metal_kernel``
   - :func:`moe_weighted_sum_rmsnorm` : Fused router-weighted aggregation + post-aggregation
     learned latent RMSNorm (exact Mistral Latent MoE order!).
   - :func:`moe_mxfp4_latent_forward` : Complete routed latent MoE block ``768 -> 4096 -> 768``.
+  - :func:`mxfp8_dynamic_act_round` : Single-launch OCP MXFP8 UE8M0 E4M3fn activation round-trip.
+  - :func:`clamped_relu2_metal` : Single-launch elementwise clamped squared ReLU.
 """
 
 from __future__ import annotations
@@ -28,13 +31,16 @@ import mlx.core as mx
 from mtplx import nax_detect
 
 __all__ = [
+    "clamped_relu2_metal",
     "moe_build_csr_gpu",
     "moe_build_paired_worklist",
+    "moe_build_panel_tiles",
     "moe_mxfp4_down",
     "moe_mxfp4_latent_forward",
     "moe_mxfp4_up_act",
     "moe_router_topk",
     "moe_weighted_sum_rmsnorm",
+    "mxfp8_dynamic_act_round",
     "reset_route_counters",
     "route_counters",
     "shader_path",
@@ -48,14 +54,20 @@ _V3_SHADER_DIR = (
 )
 _STANDALONE_MARKER = "// --- MTPLX_STANDALONE_ENTRY_POINTS ---"
 
+_PAIRED_MAX_ROWS = 32
+_PAIRED_MAX_PICKS = 320
+
 _ROUTE_COUNTERS: dict[str, int] = {
     "moe_router_topk": 0,
     "moe_paired_worklist": 0,
+    "moe_panel_tiles": 0,
     "moe_up_act_paired": 0,
     "moe_down_paired": 0,
     "moe_panel_mpp": 0,
     "moe_panel_simd": 0,
     "moe_weighted_sum_rmsnorm": 0,
+    "mxfp8_dynamic_act_round": 0,
+    "clamped_relu2_metal": 0,
 }
 
 
@@ -90,28 +102,22 @@ def _io_is_bf16(dtype: mx.Dtype) -> int:
 def _as_u16_contiguous(arr: mx.array, dtype: mx.Dtype) -> mx.array:
     if arr.dtype != dtype:
         arr = arr.astype(dtype)
-    return mx.contiguous(arr).view(mx.uint16)
+    return arr.view(mx.uint16)
+
+
+def _as_scales_u8(w_scales: mx.array) -> mx.array:
+    return w_scales if w_scales.dtype == mx.uint8 else w_scales.astype(mx.uint8)
 
 
 def _as_mxfp4_u32(w_packed: mx.array) -> mx.array:
     """Accept either native uint8 [E, N, K/2] or MLX uint32 [E, N, K/8] zero-copy as uint32."""
     if w_packed.dtype == mx.uint32:
-        return mx.contiguous(w_packed)
+        return w_packed
     if w_packed.dtype == mx.uint8:
         E, N, K2 = (int(v) for v in w_packed.shape)
         if K2 % 4 != 0:
             raise ValueError(f"MXFP4 packed byte dim {K2} must be a multiple of 4")
         return mx.contiguous(w_packed).view(mx.uint32).reshape(E, N, K2 // 4)
-    raise TypeError(f"Expected uint8 or uint32 packed MXFP4 weights, got {w_packed.dtype}")
-
-
-def _as_mxfp4_u8(w_packed: mx.array) -> mx.array:
-    """Accept either native uint8 [E, N, K/2] or MLX uint32 [E, N, K/8] zero-copy as uint8."""
-    if w_packed.dtype == mx.uint8:
-        return mx.contiguous(w_packed)
-    if w_packed.dtype == mx.uint32:
-        E, N, K8 = (int(v) for v in w_packed.shape)
-        return mx.contiguous(w_packed).view(mx.uint8).reshape(E, N, K8 * 4)
     raise TypeError(f"Expected uint8 or uint32 packed MXFP4 weights, got {w_packed.dtype}")
 
 
@@ -293,6 +299,21 @@ def _kernel_weighted_sum_rmsnorm():
     )
 
 
+@lru_cache(maxsize=1)
+def _kernel_build_panel_tiles():
+    return mx.fast.metal_kernel(
+        name="nc_moe_build_panel_tiles",
+        input_names=["expert_offsets", "params"],
+        output_names=["tile_expert_id", "tile_m_start"],
+        header=_load_moe_header(True),
+        source="""
+          nemochonk_moe::moe_build_panel_tiles_impl(
+              expert_offsets, tile_expert_id, tile_m_start,
+              params[0], params[1], thread_index_in_threadgroup);
+        """,
+    )
+
+
 @lru_cache(maxsize=2)
 def _kernel_mxfp4_panel(force_simd: bool):
     suffix = "simd" if force_simd else "mpp"
@@ -300,10 +321,12 @@ def _kernel_mxfp4_panel(force_simd: bool):
         name=f"nc_moe_mxfp4_panel_{suffix}",
         input_names=[
             "x_in",
-            "w_packed",
+            "w_packed_u32",
             "w_scales",
             "sorted_picks",
             "expert_offsets",
+            "tile_expert_id",
+            "tile_m_start",
             "router_weights",
             "params",
         ],
@@ -321,11 +344,13 @@ def _kernel_mxfp4_panel(force_simd: bool):
           desc.clamp_scale_bits = params[6];
           desc.inv_clamp_scale_bits = params[7];
           desc.io_is_bf16 = params[8];
-          desc._pad0 = 0u;
+          desc.max_tiles = params[9];
           nemochonk_moe::moe_mxfp4_panel_impl(
-              tg, x_in, w_packed, w_scales,
-              sorted_picks, expert_offsets, router_weights, out, desc,
-              threadgroup_position_in_grid,
+              tg, x_in, w_packed_u32, w_scales,
+              sorted_picks, expert_offsets, tile_expert_id, tile_m_start,
+              router_weights, out, desc,
+              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
+              thread_index_in_threadgroup,
               simdgroup_index_in_threadgroup,
               thread_index_in_simdgroup);
         """,
@@ -342,6 +367,47 @@ def _kernel_csr_offsets():
         source="""
           nemochonk_moe::moe_csr_offsets_impl(
               sorted_experts, expert_offsets, params[0], params[1], thread_position_in_grid.x);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_mxfp8_act_round():
+    return mx.fast.metal_kernel(
+        name="nc_mxfp8_dynamic_act_round",
+        input_names=["x_in", "params"],
+        output_names=["x_out"],
+        header=_load_moe_header(True),
+        source="""
+          nemochonk_moe::Mxfp8ActRoundDesc desc;
+          desc.num_groups = params[0];
+          desc.group_size = params[1];
+          desc.io_is_bf16 = params[2];
+          desc._pad0 = 0u;
+          nemochonk_moe::mxfp8_dynamic_act_round_impl(
+              x_in, x_out, desc,
+              threadgroup_position_in_grid.x,
+              simdgroup_index_in_threadgroup,
+              thread_index_in_simdgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_clamped_relu2():
+    return mx.fast.metal_kernel(
+        name="nc_clamped_relu2",
+        input_names=["x_in", "params"],
+        output_names=["x_out"],
+        header=_load_moe_header(True),
+        source="""
+          nemochonk_moe::ClampedRelu2Desc desc;
+          desc.total_elems = params[0];
+          desc.clamp_scale_bits = params[1];
+          desc.inv_clamp_scale_bits = params[2];
+          desc.flags = params[3];
+          nemochonk_moe::clamped_relu2_elem_impl(
+              x_in, x_out, desc, thread_position_in_grid.x);
         """,
     )
 
@@ -391,16 +457,18 @@ def moe_router_topk(
             )
         if router_biases.size != E:
             raise ValueError(f"router_biases size {router_biases.size} != E={E}")
-        bias_f32 = (
-            router_biases if router_biases.dtype == mx.float32 else router_biases.astype(mx.float32)
+        bias_buf = (
+            router_biases.reshape(E)
+            if router_biases.dtype == mx.float32
+            else router_biases.astype(mx.float32).reshape(E)
         )
-        bias_buf = mx.contiguous(bias_f32.reshape(E))
     else:
         bias_buf = mx.zeros((1,), dtype=mx.float32)
-    logits_f32 = (
-        router_logits if router_logits.dtype == mx.float32 else router_logits.astype(mx.float32)
+    logits_buf = (
+        router_logits.reshape(T, E)
+        if router_logits.dtype == mx.float32
+        else router_logits.astype(mx.float32).reshape(T, E)
     )
-    logits_buf = mx.contiguous(logits_f32.reshape(T, E))
     params = mx.array(
         [
             T,
@@ -426,14 +494,21 @@ def moe_router_topk(
 def moe_build_paired_worklist(
     topk_ids: mx.array,
 ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
-    """Build GPU paired-expert worklist deduplicating repeated experts across 1..8 rows."""
+    """Build GPU paired-expert worklist deduplicating repeated experts across 1..32 rows."""
     T, top_k = int(topk_ids.shape[0]), int(topk_ids.shape[1])
     max_items = T * top_k
-    if max_items > 128:
-        raise ValueError(f"Paired worklist supports T * top_k <= 128, got {max_items}")
+    if max_items > _PAIRED_MAX_PICKS:
+        raise ValueError(
+            f"Paired worklist supports T * top_k <= {_PAIRED_MAX_PICKS}, got {max_items}"
+        )
     params = mx.array([T, top_k, max_items], dtype=mx.uint32)
+    ids_i32 = (
+        topk_ids.reshape(max_items)
+        if topk_ids.dtype == mx.int32
+        else topk_ids.reshape(max_items).astype(mx.int32)
+    )
     w_eid, w_cnt, w_rows, w_picks = _kernel_paired_worklist()(
-        inputs=[mx.contiguous(topk_ids.reshape(max_items).astype(mx.int32)), params],
+        inputs=[ids_i32, params],
         grid=(128, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(max_items,), (max_items,), (max_items, 4), (max_items, 4)],
@@ -441,6 +516,27 @@ def moe_build_paired_worklist(
     )
     _ROUTE_COUNTERS["moe_paired_worklist"] += 1
     return w_eid, w_cnt, w_rows, w_picks
+
+
+def moe_build_panel_tiles(
+    expert_offsets: mx.array,
+    num_experts: int,
+    total_picks: int,
+) -> tuple[mx.array, mx.array]:
+    """Build compact active-tile worklist ``(tile_expert_id, tile_m_start)`` for CSR panel."""
+    E = int(num_experts)
+    P = int(total_picks)
+    max_tiles = max(1, min(P, E + (P // 32)))
+    params = mx.array([E, max_tiles], dtype=mx.uint32)
+    tile_eid, tile_m = _kernel_build_panel_tiles()(
+        inputs=[expert_offsets, params],
+        grid=(64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(max_tiles,), (max_tiles,)],
+        output_dtypes=[mx.int32, mx.uint32],
+    )
+    _ROUTE_COUNTERS["moe_panel_tiles"] += 1
+    return tile_eid, tile_m
 
 
 def moe_build_csr_gpu(
@@ -469,7 +565,7 @@ def moe_build_csr_gpu(
 
 def _run_mxfp4_panel(
     x_in: mx.array,
-    w_packed_u8: mx.array,
+    w_packed_u32: mx.array,
     w_scales_u8: mx.array,
     topk_ids: mx.array,
     *,
@@ -480,19 +576,30 @@ def _run_mxfp4_panel(
     router_weights: Optional[mx.array],
     use_mpp: Optional[bool],
     csr: Optional[tuple[mx.array, mx.array]] = None,
+    panel_tiles: Optional[tuple[mx.array, mx.array]] = None,
 ) -> mx.array:
     dtype = x_in.dtype
     io_bf16 = _io_is_bf16(dtype)
     T, top_k = int(topk_ids.shape[0]), int(topk_ids.shape[1])
-    E, N, packed_k = (int(v) for v in w_packed_u8.shape)
-    K = packed_k * 2
+    E, N, words_k = (int(v) for v in w_packed_u32.shape)
+    K = words_k * 8
     P = T * top_k
     sorted_picks, expert_offsets = (
         csr if csr is not None else moe_build_csr_gpu(topk_ids, E)
     )
+    tile_eid, tile_m = (
+        panel_tiles
+        if panel_tiles is not None
+        else moe_build_panel_tiles(expert_offsets, E, P)
+    )
+    max_tiles = int(tile_eid.shape[0])
     apply_rw = router_weights is not None
     rw_buf = (
-        mx.contiguous(router_weights.reshape(P).astype(mx.float32))
+        (
+            router_weights.reshape(P)
+            if router_weights.dtype == mx.float32
+            else router_weights.reshape(P).astype(mx.float32)
+        )
         if apply_rw
         else mx.zeros((1,), dtype=mx.float32)
     )
@@ -515,22 +622,24 @@ def _run_mxfp4_panel(
             _float_to_u32(clamp_scale),
             _float_to_u32(1.0 / clamp_scale),
             io_bf16,
+            max_tiles,
         ],
         dtype=mx.uint32,
     )
     n_tiles = (N + 63) // 64
-    max_m_tiles = max(1, (T + 31) // 32)
     out_u16 = _kernel_mxfp4_panel(force_simd)(
         inputs=[
             _as_u16_contiguous(x_in, dtype),
-            w_packed_u8,
-            mx.contiguous(w_scales_u8.astype(mx.uint8)),
+            w_packed_u32,
+            _as_scales_u8(w_scales_u8),
             sorted_picks,
             expert_offsets,
+            tile_eid,
+            tile_m,
             rw_buf,
             params,
         ],
-        grid=(n_tiles * 128, max_m_tiles, E),
+        grid=(n_tiles * 128, max_tiles, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(T, top_k, N)],
         output_dtypes=[mx.uint16],
@@ -552,18 +661,18 @@ def moe_mxfp4_up_act(
     force_panel: bool = False,
     worklist: Optional[tuple[mx.array, mx.array, mx.array, mx.array]] = None,
     csr: Optional[tuple[mx.array, mx.array]] = None,
+    panel_tiles: Optional[tuple[mx.array, mx.array]] = None,
 ) -> mx.array:
     """MXFP4 ``mxUp`` (768 -> 4096) with fused tanh-clamped ``ReLU^2`` activation."""
     dtype = x.dtype
     io_bf16 = _io_is_bf16(dtype)
-    w_u8 = _as_mxfp4_u8(w1_packed)
-    sc_u8 = mx.contiguous(w1_scales.astype(mx.uint8))
+    w_u32 = _as_mxfp4_u32(w1_packed)
+    sc_u8 = _as_scales_u8(w1_scales)
     T, top_k = int(topk_ids.shape[0]), int(topk_ids.shape[1])
-    E, N, packed_k = (int(v) for v in w_u8.shape)
-    K = packed_k * 2
+    E, N, words_k = (int(v) for v in w_u32.shape)
+    K = words_k * 8
 
-    if not force_panel and T <= 8 and (T * top_k) <= 128:
-        w_u32 = _as_mxfp4_u32(w1_packed)
+    if not force_panel and T <= _PAIRED_MAX_ROWS and (T * top_k) <= _PAIRED_MAX_PICKS:
         w_eid, w_cnt, w_rows, w_picks = (
             worklist if worklist is not None else moe_build_paired_worklist(topk_ids)
         )
@@ -606,7 +715,7 @@ def moe_mxfp4_up_act(
 
     return _run_mxfp4_panel(
         x.reshape(T, K),
-        w_u8,
+        w_u32,
         sc_u8,
         topk_ids,
         x_per_pick=False,
@@ -616,6 +725,7 @@ def moe_mxfp4_up_act(
         router_weights=None,
         use_mpp=use_mpp,
         csr=csr,
+        panel_tiles=panel_tiles,
     )
 
 
@@ -630,25 +740,29 @@ def moe_mxfp4_down(
     force_panel: bool = False,
     worklist: Optional[tuple[mx.array, mx.array, mx.array, mx.array]] = None,
     csr: Optional[tuple[mx.array, mx.array]] = None,
+    panel_tiles: Optional[tuple[mx.array, mx.array]] = None,
 ) -> mx.array:
     """MXFP4 ``mxDown`` (4096 -> 768) with paired-expert dedup & dual-path NAX/SIMD panel."""
     dtype = h_act.dtype
     io_bf16 = _io_is_bf16(dtype)
-    w_u8 = _as_mxfp4_u8(w2_packed)
-    sc_u8 = mx.contiguous(w2_scales.astype(mx.uint8))
+    w_u32 = _as_mxfp4_u32(w2_packed)
+    sc_u8 = _as_scales_u8(w2_scales)
     T, top_k = int(topk_ids.shape[0]), int(topk_ids.shape[1])
-    E, N, packed_k = (int(v) for v in w_u8.shape)
-    K = packed_k * 2
+    E, N, words_k = (int(v) for v in w_u32.shape)
+    K = words_k * 8
 
-    if not force_panel and T <= 8 and (T * top_k) <= 128:
-        w_u32 = _as_mxfp4_u32(w2_packed)
+    if not force_panel and T <= _PAIRED_MAX_ROWS and (T * top_k) <= _PAIRED_MAX_PICKS:
         w_eid, w_cnt, _w_rows, w_picks = (
             worklist if worklist is not None else moe_build_paired_worklist(topk_ids)
         )
         max_items = T * top_k
         apply_rw = router_weights is not None
         rw_buf = (
-            mx.contiguous(router_weights.reshape(max_items).astype(mx.float32))
+            (
+                router_weights.reshape(max_items)
+                if router_weights.dtype == mx.float32
+                else router_weights.reshape(max_items).astype(mx.float32)
+            )
             if apply_rw
             else mx.zeros((1,), dtype=mx.float32)
         )
@@ -679,7 +793,7 @@ def moe_mxfp4_down(
 
     return _run_mxfp4_panel(
         h_act.reshape(T * top_k, K),
-        w_u8,
+        w_u32,
         sc_u8,
         topk_ids,
         x_per_pick=True,
@@ -689,6 +803,7 @@ def moe_mxfp4_down(
         router_weights=router_weights,
         use_mpp=use_mpp,
         csr=csr,
+        panel_tiles=panel_tiles,
     )
 
 
@@ -704,10 +819,15 @@ def moe_weighted_sum_rmsnorm(
     io_bf16 = _io_is_bf16(dtype)
     T, top_k, D = (int(v) for v in y_picks.shape)
     params = mx.array([T, top_k, D, _float_to_u32(eps), io_bf16], dtype=mx.uint32)
+    rw_buf = (
+        router_weights.reshape(T, top_k)
+        if router_weights.dtype == mx.float32
+        else router_weights.reshape(T, top_k).astype(mx.float32)
+    )
     out_u16 = _kernel_weighted_sum_rmsnorm()(
         inputs=[
             _as_u16_contiguous(y_picks, dtype),
-            mx.contiguous(router_weights.reshape(T, top_k).astype(mx.float32)),
+            rw_buf,
             _as_u16_contiguous(latent_norm_weight.reshape(D), dtype),
             params,
         ],
@@ -739,10 +859,11 @@ def moe_mxfp4_latent_forward(
     """Complete routed MXFP4 Latent MoE block (``768 -> 4096 -> 768`` + post-agg RMSNorm).
 
     Automatically dispatches:
-      - ``T <= 8`` (decode & ``d=3`` MTP / DFlash2 verify): single paired-expert worklist
-        shared across ``mxUp + clamped_relu2`` and ``mxDown`` -> fused ``weighted_sum_rmsnorm``.
-      - ``T > 8`` (prefill / wide batch): single CSR shared across dual-path NAX/SIMD panels
+      - ``T <= 32`` and ``T * top_k <= 320`` (decode, ``d=3`` MTP & ``M=16`` DFlash2 verify):
+        single paired-expert worklist shared across ``mxUp + clamped_relu2`` and ``mxDown``
         -> fused ``weighted_sum_rmsnorm``.
+      - ``T > 32`` (prefill / wide batch): single CSR + compact active-tile worklist shared
+        across dual-path NAX/SIMD panels -> fused ``weighted_sum_rmsnorm``.
     """
     lead_shape = z_latent.shape[:-1]
     D = int(z_latent.shape[-1])
@@ -754,7 +875,7 @@ def moe_mxfp4_latent_forward(
     wts_2d = topk_weights.reshape(T, top_k)
     z_2d = z_latent.reshape(T, D)
 
-    if not force_panel and T <= 8 and (T * top_k) <= 128:
+    if not force_panel and T <= _PAIRED_MAX_ROWS and (T * top_k) <= _PAIRED_MAX_PICKS:
         worklist = moe_build_paired_worklist(ids_2d)
         h_act = moe_mxfp4_up_act(
             z_2d,
@@ -775,6 +896,7 @@ def moe_mxfp4_latent_forward(
     else:
         E = int(w1_packed.shape[0])
         csr = moe_build_csr_gpu(ids_2d, E)
+        panel_tiles = moe_build_panel_tiles(csr[1], E, T * top_k)
         h_act = moe_mxfp4_up_act(
             z_2d,
             w1_packed,
@@ -785,6 +907,7 @@ def moe_mxfp4_latent_forward(
             use_mpp=use_mpp,
             force_panel=True,
             csr=csr,
+            panel_tiles=panel_tiles,
         )
         y_picks = moe_mxfp4_down(
             h_act,
@@ -794,7 +917,75 @@ def moe_mxfp4_latent_forward(
             use_mpp=use_mpp,
             force_panel=True,
             csr=csr,
+            panel_tiles=panel_tiles,
         )
 
     out_2d = moe_weighted_sum_rmsnorm(y_picks, wts_2d, latent_norm_weight, eps=eps)
     return out_2d.reshape(*lead_shape, D)
+
+
+def mxfp8_dynamic_act_round(
+    x: mx.array,
+    *,
+    group_size: int = 32,
+) -> mx.array:
+    """Single-launch bit-exact OCP MXFP8 UE8M0 E4M3fn dynamic activation round-trip."""
+    dtype = x.dtype
+    io_bf16 = _io_is_bf16(dtype)
+    gs = int(group_size)
+    if gs <= 0 or (gs % 32) != 0:
+        raise ValueError(f"group_size must be a positive multiple of 32, got {gs}")
+    dim = int(x.shape[-1])
+    if dim % gs != 0:
+        raise ValueError(f"Last dim {dim} must be divisible by group_size={gs}")
+    total_elems = int(x.size)
+    if total_elems == 0:
+        return x
+    num_groups = total_elems // gs
+    params = mx.array([num_groups, gs, io_bf16], dtype=mx.uint32)
+    num_tgs = (num_groups + 3) // 4
+    out_u16 = _kernel_mxfp8_act_round()(
+        inputs=[_as_u16_contiguous(x.reshape(total_elems), dtype), params],
+        grid=(num_tgs * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(total_elems,)],
+        output_dtypes=[mx.uint16],
+    )[0]
+    _ROUTE_COUNTERS["mxfp8_dynamic_act_round"] += 1
+    return out_u16.view(dtype).reshape(x.shape)
+
+
+def clamped_relu2_metal(
+    x: mx.array,
+    *,
+    clamp_scale: float = 16.0,
+    round_clamped_io: bool = True,
+) -> mx.array:
+    """Single-launch elementwise tanh-clamped squared ReLU for dense/shared FFNs."""
+    dtype = x.dtype
+    io_bf16 = _io_is_bf16(dtype)
+    total_elems = int(x.size)
+    if total_elems == 0:
+        return x
+    scale = float(clamp_scale)
+    flags = (1 if round_clamped_io else 0) | (2 if io_bf16 else 0)
+    params = mx.array(
+        [
+            total_elems,
+            _float_to_u32(scale),
+            _float_to_u32(1.0 / scale),
+            flags,
+        ],
+        dtype=mx.uint32,
+    )
+    tg = 256
+    grid_x = ((total_elems + tg - 1) // tg) * tg
+    out_u16 = _kernel_clamped_relu2()(
+        inputs=[_as_u16_contiguous(x.reshape(total_elems), dtype), params],
+        grid=(grid_x, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(total_elems,)],
+        output_dtypes=[mx.uint16],
+    )[0]
+    _ROUTE_COUNTERS["clamped_relu2_metal"] += 1
+    return out_u16.view(dtype).reshape(x.shape)

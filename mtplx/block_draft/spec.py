@@ -37,6 +37,7 @@ SUPPORTED_TAP_MODES: frozenset[str] = frozenset(
     {
         "layer_output",
         "block_readout",
+        "readout_norm",
         "next_attn_hc",
         "stream_mean",
     }

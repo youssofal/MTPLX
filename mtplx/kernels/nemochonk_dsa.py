@@ -109,7 +109,7 @@ def _io_is_bf16(dtype: mx.Dtype) -> int:
 def _as_u16_contiguous(arr: mx.array, dtype: mx.Dtype) -> mx.array:
     if arr.dtype != dtype:
         arr = arr.astype(dtype)
-    return mx.contiguous(arr).view(mx.uint16)
+    return arr.view(mx.uint16)
 
 
 def _validate_kv_len(physical_rows: int, kv_len: Optional[int], *, name: str) -> int:
@@ -586,10 +586,10 @@ def dsa_indexer_scores(
     q_tgs = (Q + 7) // 8
     scores = _kernel_dsa_indexer_scores()(
         inputs=[
-            mx.contiguous(q_fp8),
-            mx.contiguous(weights_scaled.astype(mx.float32)),
-            mx.contiguous(k_idx_cache),
-            mx.contiguous(q_positions.reshape(Q).astype(mx.int32)),
+            q_fp8,
+            weights_scaled if weights_scaled.dtype == mx.float32 else weights_scaled.astype(mx.float32),
+            k_idx_cache,
+            q_positions.reshape(Q) if q_positions.dtype == mx.int32 else q_positions.reshape(Q).astype(mx.int32),
             params,
         ],
         grid=(k_tgs * 128, q_tgs, 1),
@@ -622,8 +622,8 @@ def dsa_topk_select(
     params = mx.array([Q, eff_kv, k_val, score_stride], dtype=mx.uint32)
     indices = _kernel_dsa_topk_select()(
         inputs=[
-            mx.contiguous(scores.astype(mx.float32)),
-            mx.contiguous(q_positions.reshape(Q).astype(mx.int32)),
+            scores if scores.dtype == mx.float32 else scores.astype(mx.float32),
+            q_positions.reshape(Q) if q_positions.dtype == mx.int32 else q_positions.reshape(Q).astype(mx.int32),
             params,
         ],
         grid=(Q * 128, 1, 1),
@@ -744,14 +744,18 @@ def dsa_sparse_mqa_decode(
     sm_scale = (1.0 / math.sqrt(float(D))) if softmax_scale is None else float(softmax_scale)
 
     if kv_is_fp8:
-        kv_fp8_buf = mx.contiguous(kv_cache)
+        kv_fp8_buf = kv_cache
         kv_f16_buf = mx.zeros((1,), dtype=mx.uint16)
     else:
         kv_fp8_buf = mx.zeros((1,), dtype=mx.uint8)
         kv_f16_buf = _as_u16_contiguous(kv_cache.reshape(physical_rows, 512), dtype)
 
     topk_buf = (
-        mx.contiguous(topk_indices.reshape(Q, topk).astype(mx.int32))
+        (
+            topk_indices.reshape(Q, topk)
+            if topk_indices.dtype == mx.int32
+            else topk_indices.reshape(Q, topk).astype(mx.int32)
+        )
         if use_topk
         else mx.zeros((1,), dtype=mx.int32)
     )
@@ -780,7 +784,7 @@ def dsa_sparse_mqa_decode(
             kv_fp8_buf,
             kv_f16_buf,
             topk_buf,
-            mx.contiguous(q_positions.reshape(Q).astype(mx.int32)),
+            q_positions.reshape(Q) if q_positions.dtype == mx.int32 else q_positions.reshape(Q).astype(mx.int32),
             params,
         ],
         grid=(sp * 256, Q, 1),
@@ -839,14 +843,18 @@ def dsa_sparse_mqa_prefill(
     sm_scale = (1.0 / math.sqrt(float(D))) if softmax_scale is None else float(softmax_scale)
 
     if kv_is_fp8:
-        kv_fp8_buf = mx.contiguous(kv_cache)
+        kv_fp8_buf = kv_cache
         kv_f16_buf = mx.zeros((1,), dtype=mx.uint16)
     else:
         kv_fp8_buf = mx.zeros((1,), dtype=mx.uint8)
         kv_f16_buf = _as_u16_contiguous(kv_cache.reshape(physical_rows, 512), dtype)
 
     topk_buf = (
-        mx.contiguous(topk_indices.reshape(Q, topk).astype(mx.int32))
+        (
+            topk_indices.reshape(Q, topk)
+            if topk_indices.dtype == mx.int32
+            else topk_indices.reshape(Q, topk).astype(mx.int32)
+        )
         if use_topk
         else mx.zeros((1,), dtype=mx.int32)
     )
@@ -872,7 +880,7 @@ def dsa_sparse_mqa_prefill(
             kv_fp8_buf,
             kv_f16_buf,
             topk_buf,
-            mx.contiguous(q_positions.reshape(Q).astype(mx.int32)),
+            q_positions.reshape(Q) if q_positions.dtype == mx.int32 else q_positions.reshape(Q).astype(mx.int32),
             params,
         ],
         grid=(Q * 128, 1, 1),
@@ -896,9 +904,9 @@ def dsa_sparse_mqa_attend(
     use_mpp: Optional[bool] = None,
     split_kv: Optional[int] = None,
 ) -> mx.array:
-    """Auto-dispatching 16:1 d=256 NoPE MQA (split-KV decode for Q<=8, MMA prefill for Q>8)."""
+    """Auto-dispatching 16:1 d=256 NoPE MQA (split-KV decode for Q<=16, MMA prefill for Q>16)."""
     Q = int(q.shape[0])
-    if Q <= 8:
+    if Q <= 16:
         return dsa_sparse_mqa_decode(
             q,
             kv_cache,

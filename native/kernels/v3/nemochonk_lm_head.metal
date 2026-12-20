@@ -151,9 +151,11 @@ struct ShortlistMergeTgStorage {
 };                                         // Total = 4,128 B (4.03 KiB <= 18 KiB)
 
 // ---------------------------------------------------------------------------
-// Impl 1a: Vectorized BF16/FP16 -> FP32 LM Head Decode/Verify (M = 1..8)
-// Reuses each vocab row weight load across up to 4 query rows simultaneously!
-// Grid: ceil(V / 4) x ceil(M / 4) x 1, TG: 128 threads (4 SGs = 4 vocab rows).
+// Impl 1a: Vectorized BF16/FP16 -> FP32 LM Head Decode/Verify (M = 1..16)
+// Reuses each vocab row weight load across up to 16 query rows simultaneously
+// (1 pass over 1.61 GB output.weight at M=16 DFlash2 verify instead of 4x!)
+// while preserving 100% exact FP32 accumulation identical to M=1.
+// Grid: ceil(V / 4) x ceil(M / 16) x 1, TG: 128 threads (4 SGs = 4 vocab rows).
 // ---------------------------------------------------------------------------
 template <typename PtrX, typename PtrW>
 inline void lm_head_f32_decode_impl(
@@ -165,16 +167,58 @@ inline void lm_head_f32_decode_impl(
     uint sg,
     uint lane) {
   const uint32_t v = tgid.x * 4u + sg;
-  const uint32_t m_base = tgid.y * 4u;
+  const uint32_t m_base = tgid.y * 16u;
   if (v >= desc.V || m_base >= desc.M || desc.K == 0u) {
     return;
   }
-  const uint32_t m_valid = min(4u, desc.M - m_base);
+  const uint32_t m_valid = min(16u, desc.M - m_base);
   const bool is_bf16 = (desc.io_is_bf16 != 0u);
   const uint64_t w_row_off = uint64_t(v) * uint64_t(desc.K);
 
-  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  // 32 lanes x 4 elements = 128 elements per K step.
+  if (m_valid <= 4u) {
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t k0 = 0u; k0 < desc.K; k0 += 128u) {
+      const uint32_t k_lane = k0 + lane * 4u;
+      if (k_lane + 4u <= desc.K) {
+        const float4 wv = float4(
+            nc_load16(w_in, w_row_off + uint64_t(k_lane + 0u), is_bf16),
+            nc_load16(w_in, w_row_off + uint64_t(k_lane + 1u), is_bf16),
+            nc_load16(w_in, w_row_off + uint64_t(k_lane + 2u), is_bf16),
+            nc_load16(w_in, w_row_off + uint64_t(k_lane + 3u), is_bf16));
+        for (uint32_t r = 0u; r < m_valid; ++r) {
+          const uint64_t x_off = uint64_t(m_base + r) * uint64_t(desc.K) + uint64_t(k_lane);
+          const float4 xv = float4(
+              nc_load16(x_in, x_off + 0u, is_bf16),
+              nc_load16(x_in, x_off + 1u, is_bf16),
+              nc_load16(x_in, x_off + 2u, is_bf16),
+              nc_load16(x_in, x_off + 3u, is_bf16));
+          acc[r] += dot(xv, wv);
+        }
+      } else {
+        for (uint32_t k = k_lane; k < desc.K && k < k_lane + 4u; ++k) {
+          const float wv = nc_load16(w_in, w_row_off + uint64_t(k), is_bf16);
+          for (uint32_t r = 0u; r < m_valid; ++r) {
+            const float xv = nc_load16(x_in, uint64_t(m_base + r) * uint64_t(desc.K) + uint64_t(k), is_bf16);
+            acc[r] = fma(xv, wv, acc[r]);
+          }
+        }
+      }
+    }
+    for (uint32_t r = 0u; r < m_valid; ++r) {
+      const float sum = simd_sum(acc[r]);
+      if (lane == 0u) {
+        logits_out[uint64_t(m_base + r) * uint64_t(desc.V) + uint64_t(v)] = sum;
+      }
+    }
+    return;
+  }
+
+  float acc[16];
+  #pragma unroll
+  for (uint32_t r = 0u; r < 16u; ++r) {
+    acc[r] = 0.0f;
+  }
+  // 32 lanes x 4 elements = 128 elements per K step; each weight load serves up to 16 rows.
   for (uint32_t k0 = 0u; k0 < desc.K; k0 += 128u) {
     const uint32_t k_lane = k0 + lane * 4u;
     if (k_lane + 4u <= desc.K) {

@@ -7047,6 +7047,18 @@ class CompiledVerifyBank:
                 compiled_captures_flat=captures_flat,
                 length=int(length),
             )
+        recording_histories = None
+        if native is not None and native.kind == "record" and self._spec:
+            nc_gdp_leaves = []
+            for idx, kind, _n in self._spec:
+                if kind == VERIFY_SPEC_KIND_NEMOCHONK_GDP:
+                    entry = cache[idx]
+                    if getattr(entry, "ssm_state", None) is not None:
+                        nc_gdp_leaves.append(entry.ssm_state)
+                    if getattr(entry, "conv_state", None) is not None:
+                        nc_gdp_leaves.append(entry.conv_state)
+            if nc_gdp_leaves:
+                recording_histories = nc_gdp_leaves
         self._mirror_commit(cache, state_out)
         self._commit_nemochonk_step(cache, captures_flat, int(length))
         if self._commit_compiled_captures is not None:
@@ -7076,6 +7088,7 @@ class CompiledVerifyBank:
             # A recorded or checked call closes here, after MLX was free to
             # write its state in place; a native call closes its times.
             native.finish(outputs)
+        del recording_histories
         t_finish = time.perf_counter()
         self._note_dispatch_stages(
             native is not None and native.native,

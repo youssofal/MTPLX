@@ -94,6 +94,7 @@ from .kernels.launch_cuts import capture_forward, counted_request, trace_forward
 from . import compact_vocab_guard as _compact_vocab_guard
 from . import draft_shortlist as _draft_shortlist
 from . import draft_program as _draft_program
+from . import nemochonk_draft_program as _nc_draft_program
 from . import qwen4_draft_device_chain as _qwen4_sampled_chain
 from . import qwen4_draft_program as _qwen4_draft_program
 from . import qwen4_mtp_advance as _qwen4_mtp_advance
@@ -20671,6 +20672,7 @@ def generate_mtpk(
             mtp_history_materialize_every > 0
             and mtp_history_tokens_since_materialize >= mtp_history_materialize_every
         )
+        _nc_draft_program.ensure_mtp_cache_capacity(mtp_cache, len(token_ids))
         elapsed = _append_mtp_history(
             rt,
             mtp_cache,
@@ -21733,6 +21735,20 @@ def generate_mtpk(
         )
         if _q35_draft_site is not None and callable(getattr(_q35_draft_site, "snapshot", None)):
             _draft_site_base = _q35_draft_site.snapshot()
+    _nemochonk_draft_prog = (
+        _nc_draft_program.for_request(rt)
+        if mtp_cache_policy == "persistent"
+        and _mtp_history_uses_committed_cache(mtp_history_policy)
+        and mtp_position_mode == "cache"
+        else None
+    )
+    if (
+        _draft_site_base is None
+        and _nemochonk_draft_prog is not None
+        and _nemochonk_draft_prog.site is not None
+        and callable(getattr(_nemochonk_draft_prog.site, "snapshot", None))
+    ):
+        _draft_site_base = _nemochonk_draft_prog.site.snapshot()
     _draft_program_blockers = [
         _dp_name
         for _dp_name, _dp_blocked in (
@@ -25536,14 +25552,22 @@ def generate_mtpk(
                 mtp_cache, _serial_draft_end - _serial_draft_start
             )
         _serial_dp_site = (
-            _qwen35_draft_site(create=True)
-            if _serial_draft_end > _serial_draft_start
-            and (
-                _full_step is not None
-                or (draft_program is not None and _draft_program.native_enabled())
-                or (_q35_hybrid_draft and getattr(rt, "_mtplx_exact_draft", None) is not None)
+            _nemochonk_draft_prog.site
+            if (
+                _serial_draft_end > _serial_draft_start
+                and _nemochonk_draft_prog is not None
+                and _nemochonk_draft_prog.site is not None
             )
-            else None
+            else (
+                _qwen35_draft_site(create=True)
+                if _serial_draft_end > _serial_draft_start
+                and (
+                    _full_step is not None
+                    or (draft_program is not None and _draft_program.native_enabled())
+                    or (_q35_hybrid_draft and getattr(rt, "_mtplx_exact_draft", None) is not None)
+                )
+                else None
+            )
         )
         if _serial_dp_site is not None and _draft_site_base is None and (
             _full_step is not None or _q35_hybrid_draft
@@ -25641,6 +25665,20 @@ def generate_mtpk(
                     if _full_result is not None:
                         _runtime_count(rt, "draft_mtp_calls")
                         program_step = _draft_program.DraftStep(*_full_result, None, None)
+                elif (
+                    program_step is None
+                    and _nemochonk_draft_prog is not None
+                    and step_mtp_cache is mtp_cache
+                    and draft_position_offset is None
+                ):
+                    _nc_step = _nemochonk_draft_prog.step(
+                        draft_hidden,
+                        int(next_token),
+                        step_mtp_cache,
+                        committed=len(tokens),
+                    )
+                    if _nc_step is not None:
+                        program_step = _draft_program.DraftStep(_nc_step[0], _nc_step[1], None, None)
                 if program_step is not None:
                     draft_logits, draft_hidden_next = program_step.logits, program_step.hidden
                 else:
@@ -28212,6 +28250,7 @@ def generate_mtpk(
         # may have installed a cache with a lazy prefill append; the session
         # bank snapshots this cache next and a warm turn resumes it.
         mtp_history_final_settle_time_s += settle_mtp_history(mtp_history_cache)
+        _nc_draft_program.demote_mtp_cache(mtp_history_cache)
 
     if isinstance(adaptive_policy, _adaptive_ev_depth.AdaptiveEVDepthController):
         adaptive_policy.commit_to_seed_cache()
@@ -28270,7 +28309,11 @@ def generate_mtpk(
                 if count - int(_draft_program_before["declined"].get(reason, 0))
             },
         }
-        _ds_for_rep = _qwen35_draft_site(create=_draft_site_base is not None)
+        _ds_for_rep = (
+            _nemochonk_draft_prog.site
+            if (_nemochonk_draft_prog is not None and _nemochonk_draft_prog.site is not None)
+            else _qwen35_draft_site(create=_draft_site_base is not None)
+        )
         if _ds_for_rep is not None and callable(getattr(_ds_for_rep, "report", None)):
             # The draft step's replay site: steps replayed, recorded, checked.
             compiled_verify_report["draft_program"]["native_engine"] = _ds_for_rep.report(

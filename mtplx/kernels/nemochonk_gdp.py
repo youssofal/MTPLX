@@ -104,7 +104,11 @@ def _io_is_bf16(dtype: mx.Dtype) -> int:
 def _as_u16_contiguous(arr: mx.array, dtype: mx.Dtype) -> mx.array:
     if arr.dtype != dtype:
         arr = arr.astype(dtype)
-    return mx.contiguous(arr).view(mx.uint16)
+    return arr.view(mx.uint16)
+
+
+def _as_f32(arr: mx.array) -> mx.array:
+    return arr if arr.dtype == mx.float32 else arr.astype(mx.float32)
 
 
 @lru_cache(maxsize=1)
@@ -454,8 +458,8 @@ def gdp_gates(
         inputs=[
             _as_u16_contiguous(decay_logits, dtype),
             _as_u16_contiguous(beta_logits, dtype),
-            mx.contiguous(a_log.astype(mx.float32)),
-            mx.contiguous(dt_bias.astype(mx.float32)),
+            _as_f32(a_log),
+            _as_f32(dt_bias),
             params,
         ],
         grid=(max(grid_x, tg), 1, 1),
@@ -607,12 +611,12 @@ def gdp_householder_h3(
     dv_tiles = (Dv + 3) // 4
     y_out, s_out, snaps = _kernel_gdp_householder_h3()(
         inputs=[
-            mx.contiguous(s_in.astype(mx.float32)),
+            _as_f32(s_in),
             _as_u16_contiguous(q, dtype),
             _as_u16_contiguous(k, dtype),
             _as_u16_contiguous(v, dtype),
-            mx.contiguous(decay.astype(mx.float32)),
-            mx.contiguous(beta.astype(mx.float32)),
+            _as_f32(decay),
+            _as_f32(beta),
             params,
         ],
         grid=(B * Hv * 128, dv_tiles, 1),
@@ -666,7 +670,11 @@ def gdp_rollback_o1(
     if isinstance(n_accepted, int):
         n_acc_arr = mx.full((B,), n_accepted, dtype=mx.int32)
     else:
-        n_acc_arr = mx.contiguous(n_accepted.reshape(B).astype(mx.int32))
+        n_acc_arr = (
+            n_accepted.reshape(B)
+            if n_accepted.dtype == mx.int32
+            else n_accepted.reshape(B).astype(mx.int32)
+        )
 
     s_elem_count = Hv * Dv * Dk
     s_vec4 = (s_elem_count + 3) // 4
@@ -737,7 +745,7 @@ def gdp_gated_norm(
     num_tgs = (total_groups + 3) // 4
     out_u16 = _kernel_gdp_gated_norm()(
         inputs=[
-            mx.contiguous(y.astype(mx.float32)),
+            _as_f32(y),
             _as_u16_contiguous(gate, dtype),
             _as_u16_contiguous(norm_weight.reshape(-1), dtype),
             params,
@@ -760,6 +768,7 @@ def gdp_fused_step(
     dt_bias: mx.array,
     norm_weight: mx.array,
     *,
+    packed_gates: Optional[mx.array] = None,
     n_qk_heads: int = 24,
     n_v_heads: int = 24,
     qk_head_dim: int = 128,
@@ -770,10 +779,13 @@ def gdp_fused_step(
     lower_bound: Optional[float] = None,
     capture_rollback: bool = False,
 ) -> dict[str, Optional[mx.array]]:
-    """End-to-end 6-in-1 fused GDP step directly consuming packed ``[B, T, C_total]``.
+    """End-to-end 6-in-1 (or 4-in-1 + 2-in-1) fused GDP step consuming packed projections.
 
     Packed channel layout:
-      ``[q (Hk*Dk) | k (Hk*H*Dk) | v (Hv*H*Dv) | o_gate (Hv*Dv) | decay (Hv) | beta (Hv*H)]``
+      - 6-in-1 (``packed_gates is None``): ``packed_proj`` has
+        ``[q (Hk*Dk) | k (Hk*H*Dk) | v (Hv*H*Dv) | o_gate (Hv*Dv) | decay (Hv) | beta (Hv*H)]``
+      - 4+2 (``packed_gates is not None``): ``packed_proj`` has ``[q | k | v | o_gate]``
+        and ``packed_gates`` has ``[decay (Hv) | beta (Hv*H)]`` (e.g. quantized trunk + dense gates).
     Zero intermediate tensor slices or copies on the hot path.
     """
     q_dim = n_qk_heads * qk_head_dim
@@ -781,12 +793,26 @@ def gdp_fused_step(
     v_dim = n_v_heads * num_householder * v_head_dim
     c_qkv = q_dim + k_dim + v_dim
     out_dim = n_v_heads * v_head_dim
-    decay_off = c_qkv + out_dim
-    beta_off = decay_off + n_v_heads
     c_total = int(packed_proj.shape[-1])
-    expected_min = beta_off + n_v_heads * num_householder
-    if c_total < expected_min:
-        raise ValueError(f"packed_proj width {c_total} < expected {expected_min}")
+    if packed_gates is None:
+        decay_off = c_qkv + out_dim
+        beta_off = decay_off + n_v_heads
+        expected_min = beta_off + n_v_heads * num_householder
+        if c_total < expected_min:
+            raise ValueError(f"packed_proj width {c_total} < expected {expected_min}")
+        gates_src = packed_proj
+        gates_stride = c_total
+    else:
+        expected_qkvg = c_qkv + out_dim
+        if c_total < expected_qkvg:
+            raise ValueError(f"packed_proj width {c_total} < expected {expected_qkvg}")
+        decay_off = 0
+        beta_off = n_v_heads
+        gates_src = packed_gates
+        gates_stride = int(packed_gates.shape[-1])
+        expected_gates = n_v_heads + n_v_heads * num_householder
+        if gates_stride < expected_gates:
+            raise ValueError(f"packed_gates width {gates_stride} < expected {expected_gates}")
 
     q, k, v, conv_state_out, conv_hist = gdp_conv_silu_split(
         packed_proj,
@@ -800,16 +826,16 @@ def gdp_fused_step(
         capture_history=capture_rollback,
     )
     decay, beta = gdp_gates(
-        packed_proj,
-        packed_proj,
+        gates_src,
+        gates_src,
         a_log,
         dt_bias,
         num_householder=num_householder,
         lower_bound=lower_bound,
         n_v_heads=n_v_heads,
-        decay_stride_t=c_total,
+        decay_stride_t=gates_stride,
         decay_offset=decay_off,
-        beta_stride_t=c_total,
+        beta_stride_t=gates_stride,
         beta_offset=beta_off,
     )
     y_f32, s_out, snaps = gdp_householder_h3(
@@ -875,7 +901,7 @@ def wide_residual_read_norm(
     out_u16 = _kernel_wide_read_norm()(
         inputs=[
             _as_u16_contiguous(x_streams.reshape(N, S, H), dtype),
-            mx.contiguous(read_logit.reshape(S).astype(mx.float32)),
+            _as_f32(read_logit.reshape(S)),
             nw_u16,
             params,
         ],
@@ -911,8 +937,8 @@ def wide_residual_read2_norm(
     out_a, out_b = _kernel_wide_read2_norm()(
         inputs=[
             _as_u16_contiguous(x_streams.reshape(N, S, H), dtype),
-            mx.contiguous(read_logit_a.reshape(S).astype(mx.float32)),
-            mx.contiguous(read_logit_b.reshape(S).astype(mx.float32)),
+            _as_f32(read_logit_a.reshape(S)),
+            _as_f32(read_logit_b.reshape(S)),
             _as_u16_contiguous(norm_weight_a.reshape(H), dtype),
             _as_u16_contiguous(norm_weight_b.reshape(H), dtype),
             params,
@@ -962,8 +988,8 @@ def wide_residual_write(
             _as_u16_contiguous(x_streams.reshape(N, S, H), dtype),
             _as_u16_contiguous(update.reshape(N, H), dtype),
             extra_u16,
-            mx.contiguous(write_logit.reshape(S).astype(mx.float32)),
-            mx.contiguous(retention_logit.reshape(S).astype(mx.float32)),
+            _as_f32(write_logit.reshape(S)),
+            _as_f32(retention_logit.reshape(S)),
             params,
         ],
         grid=(grid_x, N, 1),
@@ -1029,9 +1055,9 @@ def wide_residual_write_read_norm(
             _as_u16_contiguous(x_streams.reshape(N, S, H), dtype),
             _as_u16_contiguous(update.reshape(N, H), dtype),
             extra_u16,
-            mx.contiguous(write_logit.reshape(S).astype(mx.float32)),
-            mx.contiguous(retention_logit.reshape(S).astype(mx.float32)),
-            mx.contiguous(next_read_logit.reshape(S).astype(mx.float32)),
+            _as_f32(write_logit.reshape(S)),
+            _as_f32(retention_logit.reshape(S)),
+            _as_f32(next_read_logit.reshape(S)),
             nw_u16,
             params,
         ],

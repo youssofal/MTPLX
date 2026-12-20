@@ -5750,6 +5750,40 @@ class ServerState:
             ),
         )
         self.v3_scheduler_hook = _load_optional_v3_scheduler_hook()
+        self.nemochonk_smode_hooks: dict[str, int] | None = None
+        if (
+            self.compute_mode.wire_name != "lossless"
+            and self.runtime is not None
+            and getattr(self.runtime, "backend_id", None) == "nemochonk"
+        ):
+            _nc_model = getattr(self.runtime, "model", None)
+            _nc_text = getattr(_nc_model, "language_model", _nc_model)
+            if callable(getattr(_nc_text, "install_smode_hooks", None)):
+                from mtplx.backends.family_settings import (
+                    TENSOR_UNIT_GPU as _NC_TENSOR_UNIT_GPU,
+                    nemochonk_smode_levers as _nc_smode_levers,
+                )
+                from mtplx.models.nemochonk import NemoChonkSModeConfig
+
+                _nc_caps = (_NC_TENSOR_UNIT_GPU,) if _qwen4_tensor_unit_gpu() else ()
+                _nc_levers = _nc_smode_levers(
+                    compute_mode=self.compute_mode,
+                    capabilities=_nc_caps,
+                )
+                if _nc_levers.get("enabled"):
+                    _nc_cfg = NemoChonkSModeConfig(
+                        dense_trunk_quant=str(
+                            _nc_levers.get("dense_trunk_verify_packs") or "none"
+                        ),
+                        output_weight_q8=bool(_nc_levers.get("q8_output_weight", False)),
+                    )
+                    self.nemochonk_smode_hooks = _nc_text.install_smode_hooks(_nc_cfg)
+                    _startup_line(
+                        "[5/6] Mistral 5 Nano S-Mode hooks active: "
+                        f"dense={_nc_cfg.dense_trunk_quant} "
+                        f"({self.nemochonk_smode_hooks.get('dense_trunk_quantized', 0)} layers), "
+                        f"output_q8={bool(self.nemochonk_smode_hooks.get('output_weight_q8', 0))}"
+                    )
         self.block_drafter_active = False
         self.block_drafter_path: str | None = None
         self.block_drafter_loaded_bytes: int = 0

@@ -2480,33 +2480,40 @@ def _nemochonk_on_device_accept(
         decision = mx.stack([mx.array(0, dtype=mx.int32), next_tok], axis=0)
         return decision, mx.zeros((0,), dtype=mx.float32), finite_ok
 
-    ver = verify_fn(
-        logits_f32[:drafts],
-        q_ids,
-        q_probs,
+    # Single full-vocab probability pass across all drafts + bonus row (avoids
+    # materializing [drafts, V] q_full, diff, and residual_probs buffers).
+    p_all = apply_fn(
+        logits_f32[: drafts + 1],
         temperature=temp,
         top_p=top_p,
         min_p=min_p,
         top_k=top_k,
     )
-    p_full = ver["target_probs"]
-    q_full = ver["draft_full_probs"]
-    residual_probs = ver["residual_probs"]
-
-    p_bonus = apply_fn(
-        logits_f32[drafts : drafts + 1],
-        temperature=temp,
-        top_p=top_p,
-        min_p=min_p,
-        top_k=top_k,
-    )[0]
+    p_bonus = p_all[drafts]
 
     d_ids = draft_ids.reshape(drafts).astype(mx.int32)
     valid_d = mx.logical_and(d_ids >= 0, d_ids < vocab)
     safe_d = mx.where(valid_d, d_ids, mx.zeros_like(d_ids))
     rows_idx = mx.arange(drafts, dtype=mx.int32)
-    p_tok = mx.where(valid_d, p_full[rows_idx, safe_d], mx.zeros((drafts,), dtype=mx.float32))
-    q_tok = mx.where(valid_d, q_full[rows_idx, safe_d], mx.zeros((drafts,), dtype=mx.float32))
+    p_tok = mx.where(valid_d, p_all[rows_idx, safe_d], mx.zeros((drafts,), dtype=mx.float32))
+
+    # Normalize sparse draft distributions on [drafts, W] directly and gather q(d_i).
+    q_ids_i32 = q_ids.reshape(drafts, -1).astype(mx.int32)
+    q_probs_f32 = mx.maximum(q_probs.reshape(drafts, -1).astype(mx.float32), mx.array(0.0, dtype=mx.float32))
+    valid_q = mx.logical_and(q_ids_i32 >= 0, q_ids_i32 < vocab)
+    q_w = mx.where(valid_q, q_probs_f32, mx.zeros_like(q_probs_f32))
+    q_sum = mx.sum(q_w, axis=-1, keepdims=True)
+    q_w = mx.where(
+        q_sum > 0.0,
+        q_w / mx.maximum(q_sum, mx.array(1e-30, dtype=mx.float32)),
+        q_w,
+    )
+    match_d = mx.logical_and(valid_q, q_ids_i32 == d_ids[:, None])
+    q_tok = mx.where(
+        valid_d,
+        mx.sum(mx.where(match_d, q_w, mx.zeros_like(q_w)), axis=-1),
+        mx.zeros((drafts,), dtype=mx.float32),
+    )
 
     ratio = mx.minimum(
         mx.array(1.0, dtype=mx.float32),
@@ -2523,9 +2530,26 @@ def _nemochonk_on_device_accept(
     positions = mx.arange(drafts, dtype=mx.int32)
     accepted = mx.min(mx.where(rejected, positions, mx.array(drafts, dtype=mx.int32)))
 
+    # Materialize residual distribution ONLY for the single first-rejected row (15x less DRAM).
     rej_row = mx.minimum(accepted, mx.array(drafts - 1, dtype=mx.int32))
+    p_rej = p_all[rej_row]
+    q_ids_rej = q_ids_i32[rej_row]
+    q_w_rej = q_w[rej_row]
+    valid_rej = valid_q[rej_row]
+    safe_q_rej = mx.where(valid_rej, q_ids_rej, mx.zeros_like(q_ids_rej))
+    q_row_full = mx.zeros((vocab,), dtype=mx.float32).at[safe_q_rej].add(
+        mx.where(valid_rej, q_w_rej, mx.zeros_like(q_w_rej))
+    )
+    diff_rej = mx.maximum(p_rej - q_row_full, mx.array(0.0, dtype=mx.float32))
+    diff_sum = mx.sum(diff_rej)
+    res_rej = mx.where(
+        diff_sum > 0.0,
+        diff_rej / mx.maximum(diff_sum, mx.array(1e-30, dtype=mx.float32)),
+        p_rej,
+    )
+
     is_bonus = accepted == drafts
-    draw_probs = mx.where(is_bonus, p_bonus, residual_probs[rej_row])
+    draw_probs = mx.where(is_bonus, p_bonus, res_rej)
     next_tok = _mlx_sample_full_vocab_row(draw_probs, us)
     decision = mx.stack([accepted.astype(mx.int32), next_tok], axis=0)
     return decision, alpha.astype(mx.float32), finite_ok
@@ -7318,10 +7342,23 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         # recording. Keep them alive until the trace closes so input writes
         # stay stable. KV banks and the large recurrent matrices can still donate.
         recording_histories = None
-        if use_deferred_gdn and ticket is not None and ticket.kind == "record":
-            recording_histories = [self.cache[idx].cache[0] for idx, _ in self._deferred_gdn_specs]
-            if use_deferred_ple:
-                recording_histories.extend(self.cache[spec[0]].cache[2] for spec in self._deferred_ple_specs)
+        if ticket is not None and ticket.kind == "record":
+            if use_deferred_gdn:
+                recording_histories = [self.cache[idx].cache[0] for idx, _ in self._deferred_gdn_specs]
+                if use_deferred_ple:
+                    recording_histories.extend(self.cache[spec[0]].cache[2] for spec in self._deferred_ple_specs)
+            elif self.is_nemochonk:
+                # Hold GDP ssm_state + conv_state buffers alive until recording
+                # finishes so MLX never recycles them as larger scratch slabs
+                # (fixes `writes past the array of inputs` & copy churn).
+                recording_histories = []
+                for idx, kind, _n in self._state_plan:
+                    if kind == "nemochonk_gdp":
+                        entry = self.cache[idx]
+                        if getattr(entry, "ssm_state", None) is not None:
+                            recording_histories.append(entry.ssm_state)
+                        if getattr(entry, "conv_state", None) is not None:
+                            recording_histories.append(entry.conv_state)
         _rebind_live_cache(self.cache, self._state_plan, state_out)
         if self.is_nemochonk:
             new_offset = int(self.length) + int(width)

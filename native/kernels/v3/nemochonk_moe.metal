@@ -34,7 +34,7 @@ using namespace mtplx;
 namespace nemochonk_moe {
 
 constant constexpr uint32_t kMaxPairRows = 4u;
-constant constexpr uint32_t kMaxWorklistPicks = 128u;
+constant constexpr uint32_t kMaxWorklistPicks = 320u;
 constant constexpr uint32_t kPanelBM = 32u;
 constant constexpr uint32_t kPanelBN = 64u;
 constant constexpr uint32_t kPanelBK = 32u;   // Exactly 1 MXFP4 scale group!
@@ -190,7 +190,21 @@ struct MoePanelDesc {
   uint32_t clamp_scale_bits;
   uint32_t inv_clamp_scale_bits;
   uint32_t io_is_bf16;
+  uint32_t max_tiles;            // compact active tile worklist capacity
+};
+
+struct Mxfp8ActRoundDesc {
+  uint32_t num_groups;           // total_elems / group_size
+  uint32_t group_size;           // multiple of 32 (32 for OCP MXFP8)
+  uint32_t io_is_bf16;
   uint32_t _pad0;
+};
+
+struct ClampedRelu2Desc {
+  uint32_t total_elems;
+  uint32_t clamp_scale_bits;
+  uint32_t inv_clamp_scale_bits;
+  uint32_t flags;                // bit 0: round_clamped_io; bit 1: io_is_bf16
 };
 
 // Threadgroup storage for router top-k (4.2 KiB <= 18 KiB).
@@ -344,9 +358,9 @@ inline void moe_build_paired_worklist_impl(
     thread const MoeWorklistDesc& desc,
     uint lid) {
   const uint32_t P = min(desc.T * desc.top_k, kMaxWorklistPicks);
-  if (lid < P) {
-    tg.ids[lid] = topk_ids[lid];
-    tg.used[lid] = 0u;
+  for (uint32_t p = lid; p < P; p += 128u) {
+    tg.ids[p] = topk_ids[p];
+    tg.used[p] = 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -721,36 +735,83 @@ inline void moe_weighted_sum_rmsnorm_impl(
 }
 
 // ---------------------------------------------------------------------------
-// Impl 6: Dual-Path CSR-Bucketed Grouped MXFP4 Panel (M5 NAX MPP + M1-M4 SIMD)
+// Impl 6a: Compact Active-Tile Worklist for CSR Panel (zero empty expert TGs!)
+// Scans expert_offsets[0..E] once and emits only non-empty (expert_id, m_start)
+// 32-row tiles (at most min(P, E + P / 32) tiles instead of ceil(T/32) * E!).
+// Grid: 1 x 1 x 1, TG: 64 threads.
+// ---------------------------------------------------------------------------
+template <typename PtrOff>
+inline void moe_build_panel_tiles_impl(
+    PtrOff expert_offsets,
+    device int32_t* tile_expert_id,
+    device uint32_t* tile_m_start,
+    uint32_t E,
+    uint32_t max_tiles,
+    uint lid) {
+  if (lid != 0u) {
+    return;
+  }
+  uint32_t out_t = 0u;
+  for (uint32_t e = 0u; e < E; ++e) {
+    const uint32_t beg = expert_offsets[e];
+    const uint32_t end = expert_offsets[e + 1u];
+    if (end <= beg) {
+      continue;
+    }
+    const uint32_t cnt = end - beg;
+    for (uint32_t m0 = 0u; m0 < cnt && out_t < max_tiles; m0 += kPanelBM) {
+      tile_expert_id[out_t] = int32_t(e);
+      tile_m_start[out_t] = m0;
+      out_t += 1u;
+    }
+  }
+  for (uint32_t t = out_t; t < max_tiles; ++t) {
+    tile_expert_id[t] = -1;
+    tile_m_start[t] = 0u;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Impl 6b: Dual-Path Compact-Tile Grouped MXFP4 Panel (M5 NAX MPP + M1-M4 SIMD)
 //   - BM = 32, BN = 64, BK = 32 (= 1 exact MXFP4 scale group!)
+//   - Compact active-tile worklist eliminates ~95% empty prefill TGs.
+//   - Coalesced uint32_t weight loads (2 loads/thread = 8x fewer weight loads!).
 //   - E2M1 weights are exact half-integers in [-6, 6] (zero loss in half!).
 //   - X tiles are row-normalized per 32-elem K-slice so half MMA preserves full FP32 range.
 //   - E8M0 scale * x_tile_scale applied in FP32 outside inner matmul!
-// Grid: ceil(N / 64) x max_m_tiles x num_experts, TG: 128 threads (4 SGs, <= 704 M1 limit).
+// Grid: ceil(N / 64) x max_tiles x 1, TG: 128 threads (4 SGs, <= 704 M1 limit).
 // ---------------------------------------------------------------------------
-template <typename PtrX, typename PtrW, typename PtrSc,
-          typename PtrPicks, typename PtrOff, typename PtrRW>
+template <typename PtrX, typename PtrW32, typename PtrSc,
+          typename PtrPicks, typename PtrOff, typename PtrTEid, typename PtrTM, typename PtrRW>
 inline void moe_mxfp4_panel_impl(
     threadgroup MoeMxfp4PanelTgStorage& tg,
     PtrX x_in,
-    PtrW w_packed,
+    PtrW32 w_packed_u32,
     PtrSc w_scales,
     PtrPicks sorted_picks,
     PtrOff expert_offsets,
+    PtrTEid tile_expert_id,
+    PtrTM tile_m_start,
     PtrRW router_weights,
     device uint16_t* out,
     thread const MoePanelDesc& desc,
-    uint3 tgid,
+    uint2 tgid,
+    uint lid,
     uint sg,
     uint lane) {
-  const uint32_t expert_id = tgid.z;
-  if (expert_id >= desc.num_experts || desc.top_k == 0u || desc.K == 0u) {
+  const uint32_t tile_idx = tgid.y;
+  if (tile_idx >= desc.max_tiles || desc.top_k == 0u || desc.K == 0u) {
     return;
   }
+  const int32_t raw_eid = tile_expert_id[tile_idx];
+  if (raw_eid < 0 || uint32_t(raw_eid) >= desc.num_experts) {
+    return;
+  }
+  const uint32_t expert_id = uint32_t(raw_eid);
   const uint32_t exp_begin = expert_offsets[expert_id];
   const uint32_t exp_end = expert_offsets[expert_id + 1u];
   const uint32_t exp_count = (exp_end > exp_begin) ? (exp_end - exp_begin) : 0u;
-  const uint32_t m_tile_start = tgid.y * kPanelBM;
+  const uint32_t m_tile_start = tile_m_start[tile_idx];
   if (m_tile_start >= exp_count) {
     return;
   }
@@ -769,12 +830,12 @@ inline void moe_mxfp4_panel_impl(
 
   const uint32_t m_valid = min(kPanelBM, exp_count - m_tile_start);
   const uint32_t n_valid = min(kPanelBN, desc.N - n_tile_start);
-  const uint32_t packed_k = desc.K >> 1;
+  const uint32_t words_k = desc.K >> 3;  // K / 8 uint32 words per row
   const uint32_t num_groups = desc.K >> 5;
   const uint32_t total_picks = desc.num_rows * desc.top_k;
 
   const uint64_t w_expert_base =
-      uint64_t(expert_id) * uint64_t(desc.N) * uint64_t(packed_k);
+      uint64_t(expert_id) * uint64_t(desc.N) * uint64_t(words_k);
   const uint64_t sc_expert_base =
       uint64_t(expert_id) * uint64_t(desc.N) * uint64_t(num_groups);
 
@@ -817,6 +878,7 @@ inline void moe_mxfp4_panel_impl(
 
   for (uint32_t k0 = 0u; k0 < desc.K; k0 += kPanelBK) {
     const uint32_t g = k0 >> 5;
+    const uint32_t w_k0 = g << 2;  // 4 uint32 words per 32-element K group
 
     // 1. Load & power-of-two rescale X tile [32, 32] into half (zero mantissa rounding!).
     #pragma unroll
@@ -844,28 +906,40 @@ inline void moe_mxfp4_panel_impl(
       }
     }
 
-    // 2. Unpack MXFP4 E2M1 nibbles (exact in half!) + load per-group UE8M0 scale.
+    // 2. Coalesced uint32_t MXFP4 unpack: 64 rows x 4 words = 256 words / 128 threads = 2 loads/thread!
     #pragma unroll
-    for (uint32_t r = 0u; r < 16u; ++r) {
-      const uint32_t local_n = sg * 16u + r;
-      half w_val = half(0.0f);
-      if (local_n < n_valid) {
+    for (uint32_t it = 0u; it < 2u; ++it) {
+      const uint32_t w_flat = lid + it * 128u;
+      const uint32_t local_n = w_flat >> 2;        // 0..63
+      const uint32_t word_in_row = w_flat & 3u;    // 0..3 (8 cols each)
+      const uint32_t dst_base = local_n * kPanelBK + (word_in_row << 3);
+      if (local_n < n_valid && (w_k0 + word_in_row) < words_k) {
         const uint32_t gn = n_tile_start + local_n;
-        const uint32_t gk = k0 + lane;
-        if (gk < desc.K) {
-          const uint8_t packed_byte =
-              w_packed[w_expert_base + uint64_t(gn) * uint64_t(packed_k) + uint64_t(gk >> 1)];
-          const uint8_t nib = ((gk & 1u) == 0u) ? (packed_byte & 0x0Fu) : (packed_byte >> 4);
-          w_val = kE2M1LutF16[nib];
+        const uint32_t word =
+            w_packed_u32[w_expert_base + uint64_t(gn) * uint64_t(words_k) + uint64_t(w_k0 + word_in_row)];
+        tg.w[dst_base + 0u] = kE2M1LutF16[word & 0x0Fu];
+        tg.w[dst_base + 1u] = kE2M1LutF16[(word >> 4) & 0x0Fu];
+        tg.w[dst_base + 2u] = kE2M1LutF16[(word >> 8) & 0x0Fu];
+        tg.w[dst_base + 3u] = kE2M1LutF16[(word >> 12) & 0x0Fu];
+        tg.w[dst_base + 4u] = kE2M1LutF16[(word >> 16) & 0x0Fu];
+        tg.w[dst_base + 5u] = kE2M1LutF16[(word >> 20) & 0x0Fu];
+        tg.w[dst_base + 6u] = kE2M1LutF16[(word >> 24) & 0x0Fu];
+        tg.w[dst_base + 7u] = kE2M1LutF16[(word >> 28) & 0x0Fu];
+      } else {
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+          tg.w[dst_base + j] = half(0.0f);
         }
-        if (lane == 0u) {
-          const uint64_t sc_idx = sc_expert_base + uint64_t(gn) * uint64_t(num_groups) + uint64_t(g);
-          tg.w_scale[local_n] = e8m0_to_f32(w_scales[sc_idx]);
-        }
-      } else if (lane == 0u) {
-        tg.w_scale[local_n] = 0.0f;
       }
-      tg.w[local_n * kPanelBK + lane] = w_val;
+    }
+    if (lid < kPanelBN) {
+      if (lid < n_valid) {
+        const uint32_t gn = n_tile_start + lid;
+        const uint64_t sc_idx = sc_expert_base + uint64_t(gn) * uint64_t(num_groups) + uint64_t(g);
+        tg.w_scale[lid] = e8m0_to_f32(w_scales[sc_idx]);
+      } else {
+        tg.w_scale[lid] = 0.0f;
+      }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -996,6 +1070,122 @@ inline void moe_csr_offsets_impl(
   expert_offsets[gid] = lo;
 }
 
+// ---------------------------------------------------------------------------
+// Impl 8: Single-Launch OCP MXFP8 Dynamic Activation Round-Trip (group_size=32)
+// Bit-exact match to quantize_fp8_e4m3_group + dequantize_fp8_e4m3_group (UE8M0
+// pow2 scale + IEEE E4M3fn round-to-nearest-even incl. subnormal carry 0x08).
+// Eliminates ~25 MLX elementwise launches per MXFP8 linear (~2,500 launches/rd!).
+// Grid: ceil(num_groups / 4) * 128 x 1 x 1, TG: 128 threads (4 SGs = 4 groups).
+// ---------------------------------------------------------------------------
+template <typename PtrX>
+inline void mxfp8_dynamic_act_round_impl(
+    PtrX x_in,
+    device uint16_t* x_out,
+    thread const Mxfp8ActRoundDesc& desc,
+    uint tgid_x,
+    uint sg,
+    uint lane) {
+  const uint32_t g = tgid_x * 4u + sg;
+  if (g >= desc.num_groups || desc.group_size == 0u) {
+    return;
+  }
+  const bool is_bf16 = (desc.io_is_bf16 != 0u);
+  const uint64_t base = uint64_t(g) * uint64_t(desc.group_size);
+
+  if (desc.group_size == 32u) {
+    const float xf = nc_load16(x_in, base + uint64_t(lane), is_bf16);
+    const float amax = simd_max(fabs(xf));
+    const float raw = amax * (1.0f / 448.0f);
+    const uint32_t sc_bits = (as_type<uint32_t>(raw) + 0x007FFFFFu) & 0x7F800000u;
+    const float scale = (amax <= 0.0f) ? 0.0f : as_type<float>(sc_bits);
+    const float inv_scale = (scale == 0.0f) ? 0.0f : (1.0f / scale);
+    const float scaled = clamp(xf * inv_scale, -448.0f, 448.0f);
+
+    const uint32_t sign = (scaled < 0.0f) ? 0x80u : 0u;
+    const float abs_val = fabs(scaled);
+    const uint32_t sub_code = min(uint32_t(rint(abs_val * 512.0f)), 8u);
+    const uint32_t f_bits = as_type<uint32_t>(abs_val);
+    const int32_t f_exp = int32_t((f_bits >> 23) & 0xFFu) - 127;
+    const uint32_t f_mant = f_bits & 0x7FFFFFu;
+    const uint32_t lsb = (f_mant >> 20) & 1u;
+    const uint32_t rounded = f_mant + 0x7FFFFu + lsb;
+    const uint32_t carry = (rounded >> 23) & 1u;
+    const uint32_t m3 = (rounded >> 20) & 0x7u;
+    const int32_t e4_raw = f_exp + 7 + int32_t(carry);
+    const uint32_t e4 = uint32_t(e4_raw < 1 ? 1 : (e4_raw > 15 ? 15 : e4_raw));
+    const uint32_t norm_code = min((e4 << 3) | m3, 0x7Eu);
+    const uint32_t code = sign | ((abs_val >= (1.0f / 64.0f)) ? norm_code : sub_code);
+
+    const uint32_t ce = (code >> 3) & 0xFu;
+    const uint32_t cm = code & 0x7u;
+    const float mag = (ce == 0u)
+                          ? (float(cm) * (1.0f / 512.0f))
+                          : ((1.0f + float(cm) * 0.125f) * as_type<float>((ce + 120u) << 23));
+    const float deq = (((code & 0x80u) != 0u) ? -mag : mag) * scale;
+    nc_store16(x_out, base + uint64_t(lane), deq, is_bf16);
+    return;
+  }
+
+  // General path for arbitrary group_size > 32 (e.g. 64, 128).
+  float local_max = 0.0f;
+  for (uint32_t i = lane; i < desc.group_size; i += 32u) {
+    local_max = max(local_max, fabs(nc_load16(x_in, base + uint64_t(i), is_bf16)));
+  }
+  const float amax = simd_max(local_max);
+  const float raw = amax * (1.0f / 448.0f);
+  const uint32_t sc_bits = (as_type<uint32_t>(raw) + 0x007FFFFFu) & 0x7F800000u;
+  const float scale = (amax <= 0.0f) ? 0.0f : as_type<float>(sc_bits);
+  const float inv_scale = (scale == 0.0f) ? 0.0f : (1.0f / scale);
+  for (uint32_t i = lane; i < desc.group_size; i += 32u) {
+    const float xf = nc_load16(x_in, base + uint64_t(i), is_bf16);
+    const float scaled = clamp(xf * inv_scale, -448.0f, 448.0f);
+    const uint32_t sign = (scaled < 0.0f) ? 0x80u : 0u;
+    const float abs_val = fabs(scaled);
+    const uint32_t sub_code = min(uint32_t(rint(abs_val * 512.0f)), 8u);
+    const uint32_t f_bits = as_type<uint32_t>(abs_val);
+    const int32_t f_exp = int32_t((f_bits >> 23) & 0xFFu) - 127;
+    const uint32_t f_mant = f_bits & 0x7FFFFFu;
+    const uint32_t lsb = (f_mant >> 20) & 1u;
+    const uint32_t rounded = f_mant + 0x7FFFFu + lsb;
+    const uint32_t carry = (rounded >> 23) & 1u;
+    const uint32_t m3 = (rounded >> 20) & 0x7u;
+    const int32_t e4_raw = f_exp + 7 + int32_t(carry);
+    const uint32_t e4 = uint32_t(e4_raw < 1 ? 1 : (e4_raw > 15 ? 15 : e4_raw));
+    const uint32_t norm_code = min((e4 << 3) | m3, 0x7Eu);
+    const uint32_t code = sign | ((abs_val >= (1.0f / 64.0f)) ? norm_code : sub_code);
+
+    const uint32_t ce = (code >> 3) & 0xFu;
+    const uint32_t cm = code & 0x7u;
+    const float mag = (ce == 0u)
+                          ? (float(cm) * (1.0f / 512.0f))
+                          : ((1.0f + float(cm) * 0.125f) * as_type<float>((ce + 120u) << 23));
+    const float deq = (((code & 0x80u) != 0u) ? -mag : mag) * scale;
+    nc_store16(x_out, base + uint64_t(i), deq, is_bf16);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Impl 9: Single-Launch Elementwise Clamped ReLU^2 for Dense/Shared FFNs
+// Grid: ceil(total_elems / 256) * 256 x 1 x 1, TG: 256 threads.
+// ---------------------------------------------------------------------------
+template <typename PtrX>
+inline void clamped_relu2_elem_impl(
+    PtrX x_in,
+    device uint16_t* x_out,
+    thread const ClampedRelu2Desc& desc,
+    uint gid) {
+  if (gid >= desc.total_elems) {
+    return;
+  }
+  const bool round_clamped = (desc.flags & 1u) != 0u;
+  const bool is_bf16 = (desc.flags & 2u) != 0u;
+  const float clamp_scale = as_type<float>(desc.clamp_scale_bits);
+  const float inv_clamp_scale = as_type<float>(desc.inv_clamp_scale_bits);
+  const float xf = nc_load16(x_in, uint64_t(gid), is_bf16);
+  const float y = clamped_relu2(xf, clamp_scale, inv_clamp_scale, round_clamped, is_bf16);
+  nc_store16(x_out, uint64_t(gid), y, is_bf16);
+}
+
 }  // namespace nemochonk_moe
 
 // --- MTPLX_STANDALONE_ENTRY_POINTS ---
@@ -1084,23 +1274,37 @@ kernel void nemochonk_moe_weighted_sum_rmsnorm(
       tg_sg_sum, y_picks, router_weights, norm_weight, out, d, tgid_x, lid, sg, lane);
 }
 
+kernel void nemochonk_moe_build_panel_tiles(
+    const device uint32_t* expert_offsets [[buffer(0)]],
+    device int32_t* tile_expert_id [[buffer(1)]],
+    device uint32_t* tile_m_start [[buffer(2)]],
+    constant uint2& em [[buffer(3)]],
+    uint lid [[thread_index_in_threadgroup]]) {
+  nemochonk_moe::moe_build_panel_tiles_impl(
+      expert_offsets, tile_expert_id, tile_m_start, em.x, em.y, lid);
+}
+
 kernel void nemochonk_moe_mxfp4_panel(
     const device uint16_t* x_in [[buffer(0)]],
-    const device uint8_t* w_packed [[buffer(1)]],
+    const device uint32_t* w_packed_u32 [[buffer(1)]],
     const device uint8_t* w_scales [[buffer(2)]],
     const device uint32_t* sorted_picks [[buffer(3)]],
     const device uint32_t* expert_offsets [[buffer(4)]],
-    const device float* router_weights [[buffer(5)]],
-    device uint16_t* out [[buffer(6)]],
-    constant nemochonk_moe::MoePanelDesc& desc [[buffer(7)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
+    const device int32_t* tile_expert_id [[buffer(5)]],
+    const device uint32_t* tile_m_start [[buffer(6)]],
+    const device float* router_weights [[buffer(7)]],
+    device uint16_t* out [[buffer(8)]],
+    constant nemochonk_moe::MoePanelDesc& desc [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup nemochonk_moe::MoeMxfp4PanelTgStorage tg;
   nemochonk_moe::MoePanelDesc d = desc;
   nemochonk_moe::moe_mxfp4_panel_impl(
-      tg, x_in, w_packed, w_scales, sorted_picks, expert_offsets, router_weights,
-      out, d, tgid, sg, lane);
+      tg, x_in, w_packed_u32, w_scales, sorted_picks, expert_offsets,
+      tile_expert_id, tile_m_start, router_weights,
+      out, d, tgid, lid, sg, lane);
 }
 
 kernel void nemochonk_moe_csr_offsets(
@@ -1109,4 +1313,24 @@ kernel void nemochonk_moe_csr_offsets(
     constant uint2& ep [[buffer(2)]],
     uint gid [[thread_position_in_grid]]) {
   nemochonk_moe::moe_csr_offsets_impl(sorted_experts, expert_offsets, ep.x, ep.y, gid);
+}
+
+kernel void nemochonk_mxfp8_act_round(
+    const device uint16_t* x_in [[buffer(0)]],
+    device uint16_t* x_out [[buffer(1)]],
+    constant nemochonk_moe::Mxfp8ActRoundDesc& desc [[buffer(2)]],
+    uint tgid_x [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  nemochonk_moe::Mxfp8ActRoundDesc d = desc;
+  nemochonk_moe::mxfp8_dynamic_act_round_impl(x_in, x_out, d, tgid_x, sg, lane);
+}
+
+kernel void nemochonk_clamped_relu2(
+    const device uint16_t* x_in [[buffer(0)]],
+    device uint16_t* x_out [[buffer(1)]],
+    constant nemochonk_moe::ClampedRelu2Desc& desc [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  nemochonk_moe::ClampedRelu2Desc d = desc;
+  nemochonk_moe::clamped_relu2_elem_impl(x_in, x_out, d, gid);
 }

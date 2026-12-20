@@ -139,6 +139,9 @@ class NemoChonkKernelHooks:
     wide_residual_read_norm: Optional[Callable[..., mx.array]] = None
     wide_residual_read2_norm: Optional[Callable[..., tuple[mx.array, mx.array]]] = None
     wide_residual_write: Optional[Callable[..., mx.array]] = None
+    wide_residual_write_read_norm: Optional[
+        Callable[..., tuple[mx.array, mx.array]]
+    ] = None
     gdp_fused_step: Optional[Callable[..., dict[str, Optional[mx.array]]]] = None
     gdp_gates: Optional[Callable[..., tuple[mx.array, mx.array]]] = None
     gdp_conv_silu_split: Optional[
@@ -157,7 +160,10 @@ class NemoChonkKernelHooks:
     dsa_indexer_select_topk: Optional[Callable[..., mx.array]] = None
     dsa_sparse_mqa_attend: Optional[Callable[..., mx.array]] = None
     moe_router_topk: Optional[Callable[..., tuple[mx.array, mx.array]]] = None
+    moe_router_logits_f32: Optional[Callable[..., mx.array]] = None
     moe_mxfp4_latent_forward: Optional[Callable[..., mx.array]] = None
+    mxfp8_dynamic_act_round: Optional[Callable[..., mx.array]] = None
+    clamped_relu2: Optional[Callable[..., mx.array]] = None
     lm_head_f32: Optional[Callable[..., mx.array]] = None
     lm_head_shortlist_q24: Optional[Callable[..., tuple[mx.array, mx.array]]] = None
     lm_head_exact_rerank: Optional[Callable[..., mx.array]] = None
@@ -264,6 +270,7 @@ def build_nemochonk_kernel_hooks(
         wide_residual_read_norm=getattr(m_gdp, "wide_residual_read_norm", None),
         wide_residual_read2_norm=getattr(m_gdp, "wide_residual_read2_norm", None),
         wide_residual_write=getattr(m_gdp, "wide_residual_write", None),
+        wide_residual_write_read_norm=getattr(m_gdp, "wide_residual_write_read_norm", None),
         gdp_fused_step=getattr(m_gdp, "gdp_fused_step", None),
         gdp_gates=getattr(m_gdp, "gdp_gates", None),
         gdp_conv_silu_split=getattr(m_gdp, "gdp_conv_silu_split", None),
@@ -278,7 +285,10 @@ def build_nemochonk_kernel_hooks(
         dsa_indexer_select_topk=getattr(m_dsa, "dsa_indexer_select_topk", None),
         dsa_sparse_mqa_attend=getattr(m_dsa, "dsa_sparse_mqa_attend", None),
         moe_router_topk=getattr(m_moe, "moe_router_topk", None),
+        moe_router_logits_f32=getattr(m_lm, "lm_head_f32", None),
         moe_mxfp4_latent_forward=getattr(m_moe, "moe_mxfp4_latent_forward", None),
+        mxfp8_dynamic_act_round=getattr(m_moe, "mxfp8_dynamic_act_round", None),
+        clamped_relu2=getattr(m_moe, "clamped_relu2_metal", None),
         lm_head_f32=getattr(m_lm, "lm_head_f32", None),
         lm_head_shortlist_q24=getattr(m_lm, "lm_head_shortlist_q24", None),
         lm_head_exact_rerank=getattr(m_lm, "lm_head_exact_rerank", None),
@@ -761,6 +771,13 @@ class ModelArgs(BaseModelArgs):
 def clamped_relu2(x: mx.array, clamp_scale: float = 16.0) -> mx.array:
     """Apply tanh-clamped squared ReLU preserving NaN and BF16 rounding point."""
     scale = float(clamp_scale)
+    hooks = get_nemochonk_kernels()
+    if (
+        hooks.clamped_relu2 is not None
+        and _hooks_can_run_native(hooks)
+        and x.dtype in (mx.bfloat16, mx.float16)
+    ):
+        return hooks.clamped_relu2(x, clamp_scale=scale, round_clamped_io=True)
     clamped = (scale * mx.tanh(x.astype(mx.float32) * (1.0 / scale))).astype(x.dtype)
     relu = mx.where(mx.isnan(clamped), clamped, mx.maximum(clamped, 0.0))
     return relu * relu
@@ -924,6 +941,202 @@ def quantize_weight_to_mxfp8(
     return packed_u32, e8m0
 
 
+def _mxfp8_prepare_act(
+    x: mx.array, *, group_size: int, dynamic_act: bool, on_cpu: bool
+) -> mx.array:
+    if not dynamic_act:
+        return x.astype(mx.float32) if (on_cpu and x.dtype != mx.float32) else x
+    if not on_cpu and x.dtype in (mx.bfloat16, mx.float16):
+        hooks = get_nemochonk_kernels()
+        if hooks.mxfp8_dynamic_act_round is not None and _hooks_can_run_native(hooks):
+            return hooks.mxfp8_dynamic_act_round(x, group_size=group_size)
+    matmul_dtype = mx.float32 if on_cpu else x.dtype
+    q_act, s_act = quantize_fp8_e4m3_group(x, group_size=group_size)
+    return dequantize_fp8_e4m3_group(
+        q_act, s_act, group_size=group_size, dtype=matmul_dtype
+    )
+
+
+class _PackBox:
+    """Private slot-only cache holder invisible to ``nn.Module.parameters()``."""
+
+    __slots__ = ("key", "plan", "conv_key", "conv_w")
+
+    def __init__(self) -> None:
+        self.key: Any = None
+        self.plan: Any = None
+        self.conv_key: Any = None
+        self.conv_w: Optional[mx.array] = None
+
+    def collect_arrays(self) -> tuple[mx.array, ...]:
+        out: list[mx.array] = []
+        if self.conv_w is not None:
+            out.append(self.conv_w)
+        plan = self.plan
+        if isinstance(plan, tuple):
+            for item in plan:
+                if isinstance(item, mx.array):
+                    out.append(item)
+                elif isinstance(item, tuple):
+                    for sub in item:
+                        if isinstance(sub, mx.array):
+                            out.append(sub)
+        return tuple(out)
+
+
+def _linear_group_key(modules: Sequence[nn.Module]) -> tuple[Any, ...]:
+    parts: list[Any] = []
+    for m in modules:
+        bias = m.get("bias") if isinstance(m, nn.Module) else None
+        parts.append(
+            (
+                id(m),
+                type(m),
+                id(getattr(m, "weight", None)),
+                id(getattr(m, "scales", None)),
+                id(getattr(m, "biases", None)),
+                id(bias),
+                getattr(m, "dynamic_act", None),
+                getattr(m, "group_size", None),
+                getattr(m, "bits", None),
+                getattr(m, "mode", None),
+            )
+        )
+    return tuple(parts)
+
+
+def _try_pack_linears(
+    modules: Sequence[nn.Module],
+    *,
+    eval_and_alias: bool = False,
+) -> Optional[tuple[Any, ...]]:
+    """Pack a homogeneous sequence of bias-free linears into a single matmul spec.
+
+    When ``eval_and_alias=True``, evaluates the concatenated tensor once and re-slices
+    each constituent module's ``weight``/``scales``/``biases`` as zero-copy views into
+    the packed buffer so steady-state extra RAM is 0 bytes.
+    """
+    if len(modules) < 2:
+        return None
+    m0 = modules[0]
+    t0 = type(m0)
+
+    if t0 is nn.Linear:
+        if any(type(m) is not nn.Linear or m.get("bias") is not None for m in modules):
+            return None
+        w0 = m0.weight
+        if any(m.weight.dtype != w0.dtype or m.weight.shape[1] != w0.shape[1] for m in modules):
+            return None
+        packed_w = mx.concatenate([m.weight for m in modules], axis=0)
+        if eval_and_alias:
+            mx.eval(packed_w)
+            row = 0
+            for m in modules:
+                n_r = int(m.weight.shape[0])
+                m.weight = packed_w[row : row + n_r]
+                row += n_r
+        return ("linear", packed_w)
+
+    if t0 is NemoChonkMXFP8Linear:
+        if any(
+            type(m) is not NemoChonkMXFP8Linear
+            or m.group_size != m0.group_size
+            or m.bits != m0.bits
+            or m.mode != m0.mode
+            or m.dynamic_act != m0.dynamic_act
+            or m.input_dims != m0.input_dims
+            for m in modules
+        ):
+            return None
+        packed_w = mx.concatenate([m.weight for m in modules], axis=0)
+        packed_s = mx.concatenate([m.scales for m in modules], axis=0)
+        if eval_and_alias:
+            mx.eval(packed_w, packed_s)
+            row = 0
+            for m in modules:
+                n_r = int(m.weight.shape[0])
+                m.weight = packed_w[row : row + n_r]
+                m.scales = packed_s[row : row + n_r]
+                row += n_r
+        return ("mxfp8", packed_w, packed_s, m0.group_size, m0.bits, m0.mode, m0.dynamic_act)
+
+    if t0 is nn.QuantizedLinear:
+        has_biases = m0.get("biases") is not None
+        if any(
+            type(m) is not nn.QuantizedLinear
+            or m.get("bias") is not None
+            or m.group_size != m0.group_size
+            or m.bits != m0.bits
+            or m.mode != m0.mode
+            or (m.get("biases") is not None) != has_biases
+            or m.weight.shape[1] != m0.weight.shape[1]
+            for m in modules
+        ):
+            return None
+        packed_w = mx.concatenate([m.weight for m in modules], axis=0)
+        packed_s = mx.concatenate([m.scales for m in modules], axis=0)
+        packed_b = (
+            mx.concatenate([m.biases for m in modules], axis=0) if has_biases else None
+        )
+        if eval_and_alias:
+            if packed_b is not None:
+                mx.eval(packed_w, packed_s, packed_b)
+            else:
+                mx.eval(packed_w, packed_s)
+            row = 0
+            for m in modules:
+                n_r = int(m.weight.shape[0])
+                m.weight = packed_w[row : row + n_r]
+                m.scales = packed_s[row : row + n_r]
+                if packed_b is not None:
+                    m.biases = packed_b[row : row + n_r]
+                row += n_r
+        return ("qlinear", packed_w, packed_s, packed_b, m0.group_size, m0.bits, m0.mode)
+
+    return None
+
+
+def _run_packed_linear(x: mx.array, spec: tuple[Any, ...]) -> mx.array:
+    kind = spec[0]
+    if kind == "linear":
+        return x @ spec[1].T
+    if kind == "mxfp8":
+        _, packed_w, packed_s, gs, bits, mode, dyn_act = spec
+        on_cpu = mx.default_device() == mx.cpu
+        x_in = _mxfp8_prepare_act(x, group_size=gs, dynamic_act=dyn_act, on_cpu=on_cpu)
+        out = mx.quantized_matmul(
+            x_in,
+            packed_w,
+            scales=packed_s,
+            biases=None,
+            transpose=True,
+            group_size=gs,
+            bits=bits,
+            mode=mode,
+        )
+        return out.astype(x.dtype) if out.dtype != x.dtype else out
+    if kind == "qlinear":
+        _, packed_w, packed_s, packed_b, gs, bits, mode = spec
+        on_cpu = mx.default_device() == mx.cpu
+        x_in = (
+            x.astype(mx.float32)
+            if (on_cpu and mode in ("mxfp4", "nvfp4", "mxfp8") and x.dtype != mx.float32)
+            else x
+        )
+        out = mx.quantized_matmul(
+            x_in,
+            packed_w,
+            scales=packed_s,
+            biases=packed_b,
+            transpose=True,
+            group_size=gs,
+            bits=bits,
+            mode=mode,
+        )
+        return out.astype(x.dtype) if out.dtype != x.dtype else out
+    raise ValueError(f"Unsupported packed linear kind: {kind!r}")
+
+
 class NemoChonkMXFP8Linear(nn.Module):
     """OCP MXFP8 linear consuming Mistral's 112 ``qscale_weight`` pairs (block_size_in=32).
 
@@ -962,14 +1175,9 @@ class NemoChonkMXFP8Linear(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         on_cpu = mx.default_device() == mx.cpu
-        matmul_dtype = mx.float32 if on_cpu else x.dtype
-        if self.dynamic_act:
-            q_act, s_act = quantize_fp8_e4m3_group(x, group_size=self.group_size)
-            x_in = dequantize_fp8_e4m3_group(
-                q_act, s_act, group_size=self.group_size, dtype=matmul_dtype
-            )
-        else:
-            x_in = x.astype(mx.float32) if (on_cpu and x.dtype != mx.float32) else x
+        x_in = _mxfp8_prepare_act(
+            x, group_size=self.group_size, dynamic_act=self.dynamic_act, on_cpu=on_cpu
+        )
         out = mx.quantized_matmul(
             x_in,
             self.weight,
@@ -1103,6 +1311,34 @@ class WideResidualConnection(WideResidualReadout):
             + update.astype(mx.float32)[:, :, None, :] * w
         )
         return updated.astype(streams.dtype)
+
+    def write_read_norm(
+        self,
+        streams: mx.array,
+        update: mx.array,
+        next_readout: "WideResidualReadout",
+        next_norm: nn.RMSNorm,
+    ) -> tuple[mx.array, mx.array]:
+        """Fused 1-pass write back to streams + next sublayer read + RMSNorm."""
+        hooks = get_nemochonk_kernels()
+        if (
+            hooks.wide_residual_write_read_norm is not None
+            and _hooks_can_run_native(hooks)
+            and streams.dtype in (mx.bfloat16, mx.float16)
+        ):
+            return hooks.wide_residual_write_read_norm(
+                streams,
+                update,
+                self.write_logit,
+                self.retention_logit,
+                next_readout.read_logit,
+                next_norm.weight,
+                max_forget=self.max_forget,
+                eps=float(next_norm.eps),
+                round_read_factors=True,
+            )
+        updated = self.write(streams, update)
+        return updated, next_readout.read_normed(updated, next_norm)
 
 
 # ---------------------------------------------------------------------------
@@ -1253,8 +1489,8 @@ class NemoChonkGDPCache:
                 conv_history=self.conv_history,
                 conv_state_len=state_len,
             )
-            self.ssm_state = mx.contiguous(s_out)
-            self.conv_state = mx.contiguous(conv_out) if conv_out is not None else None
+            self.ssm_state = s_out
+            self.conv_state = conv_out if conv_out is not None else None
         else:
             # Always detach with mx.contiguous so history buffer can be freed immediately.
             self.ssm_state = mx.contiguous(self.ssm_snapshots[:, k])
@@ -1756,7 +1992,22 @@ class NemoChonkDSACache:
         self._offset = keep
         self.idx_offset = min(self.idx_offset, keep)
         if self._offset_arr is not None:
-            self._offset_arr = mx.array(keep, dtype=mx.int32)
+            updated_inplace = False
+            try:
+                from ..engine import runtime as _eng_rt
+
+                native_mod = getattr(_eng_rt, "_NATIVE", None)
+                writer = (
+                    getattr(native_mod, "write_scalar_inplace", None)
+                    if native_mod is not None
+                    else None
+                )
+                if writer is not None and writer(self._offset_arr, (int(keep),)):
+                    updated_inplace = True
+            except Exception:
+                pass
+            if not updated_inplace:
+                self._offset_arr = mx.array(keep, dtype=mx.int32)
         return drop
 
     def bytes_per_token(self) -> int:
@@ -1825,6 +2076,53 @@ class NemoChonkGDPAttention(nn.Module):
         self.A_log = mx.zeros((self.n_v_heads,), dtype=mx.float32)
         self.dt_bias = mx.zeros((self.n_v_heads,), dtype=mx.float32)
         self.o_norm = mx.ones((self.output_dim,), dtype=mx.float32)
+        self._pack_box = _PackBox()
+
+    def _get_conv_w(self, *, eval_and_alias: bool = False) -> mx.array:
+        ckey = (id(self.q_conv1d), id(self.k_conv1d), id(self.v_conv1d))
+        if self._pack_box.conv_key == ckey and self._pack_box.conv_w is not None:
+            return self._pack_box.conv_w
+        conv_w = mx.concatenate([self.q_conv1d, self.k_conv1d, self.v_conv1d], axis=0)
+        if eval_and_alias:
+            mx.eval(conv_w)
+            self.q_conv1d = conv_w[: self.q_dim]
+            self.k_conv1d = conv_w[self.q_dim : self.q_dim + self.k_dim]
+            self.v_conv1d = conv_w[self.q_dim + self.k_dim :]
+            ckey = (id(self.q_conv1d), id(self.k_conv1d), id(self.v_conv1d))
+        self._pack_box.conv_key = ckey
+        self._pack_box.conv_w = conv_w
+        return conv_w
+
+    def _get_packed_plan(self, *, eval_and_alias: bool = False) -> tuple[Any, ...]:
+        projs = (self.wq, self.wk, self.wv, self.wo_gate, self.w_decay, self.w_beta)
+        key = _linear_group_key(projs)
+        if self._pack_box.key == key and self._pack_box.plan is not None:
+            return self._pack_box.plan
+        spec6 = _try_pack_linears(projs, eval_and_alias=eval_and_alias)
+        if spec6 is not None:
+            plan: tuple[Any, ...] = ("6in1", spec6)
+        else:
+            spec4 = _try_pack_linears(projs[:4], eval_and_alias=eval_and_alias)
+            spec2 = _try_pack_linears(projs[4:], eval_and_alias=eval_and_alias)
+            if spec4 is not None and spec2 is not None:
+                plan = ("4plus2", spec4, spec2)
+            else:
+                plan = ("unpacked",)
+        if eval_and_alias:
+            key = _linear_group_key(projs)
+        self._pack_box.key = key
+        self._pack_box.plan = plan
+        return plan
+
+    def pack_fused_projections(self, *, eval_and_alias: bool = True) -> str:
+        """Pack matched GDP projections + conv weights with zero steady-state RAM overhead."""
+        self._get_conv_w(eval_and_alias=eval_and_alias)
+        plan = self._get_packed_plan(eval_and_alias=eval_and_alias)
+        return str(plan[0])
+
+    @property
+    def _mtplx_packed_arrays(self) -> tuple[mx.array, ...]:
+        return self._pack_box.collect_arrays()
 
     def _causal_conv1d_silu_split(
         self,
@@ -1857,9 +2155,9 @@ class NemoChonkGDPAttention(nn.Module):
                 capture_history=capture_rollback,
             )
             if cache is not None:
-                cache.conv_state = mx.contiguous(new_state)
+                cache.conv_state = new_state
                 cache.conv_history = (
-                    mx.contiguous(history) if (capture_rollback and history is not None) else None
+                    history if (capture_rollback and history is not None) else None
                 )
             return q, k, v
 
@@ -1927,22 +2225,41 @@ class NemoChonkGDPAttention(nn.Module):
         capture_rollback: bool = False,
     ) -> mx.array:
         B, T, _ = x.shape
-        q_raw = self.wq(x)
-        k_raw = self.wk(x)
-        v_raw = self.wv(x)
-        gate = self.wo_gate(x)
-        decay_raw = self.w_decay(x)
-        beta_flat = self.w_beta(x)
-
+        plan = self._get_packed_plan(eval_and_alias=False)
+        plan_kind = plan[0]
+        conv_w = self._get_conv_w(eval_and_alias=False)
         state_len = self.conv_kernel_size - 1
-        conv_w = mx.concatenate([self.q_conv1d, self.k_conv1d, self.v_conv1d], axis=0)
+
+        if plan_kind == "6in1":
+            packed_proj = _run_packed_linear(x, plan[1])
+            packed_gates: Optional[mx.array] = None
+            proj_dtype = packed_proj.dtype
+        elif plan_kind == "4plus2":
+            packed_proj = _run_packed_linear(x, plan[1])
+            packed_gates = _run_packed_linear(x, plan[2])
+            proj_dtype = packed_proj.dtype
+        else:
+            q_raw = self.wq(x)
+            k_raw = self.wk(x)
+            v_raw = self.wv(x)
+            gate = self.wo_gate(x)
+            decay_raw = self.w_decay(x)
+            beta_flat = self.w_beta(x)
+            packed_proj = None
+            packed_gates = None
+            proj_dtype = q_raw.dtype
+
         if cache is not None and cache.conv_state is not None:
             prev_conv_state = cache.conv_state
         else:
-            prev_conv_state = mx.zeros((B, state_len, self.conv_dim), dtype=q_raw.dtype)
+            prev_conv_state = mx.zeros((B, state_len, self.conv_dim), dtype=proj_dtype)
 
         if cache is not None and cache.ssm_state is not None:
-            state = cache.ssm_state.astype(mx.float32)
+            state = (
+                cache.ssm_state
+                if cache.ssm_state.dtype == mx.float32
+                else cache.ssm_state.astype(mx.float32)
+            )
         else:
             state = mx.zeros(
                 (B, self.n_v_heads, self.v_head_dim, self.qk_head_dim),
@@ -1950,18 +2267,30 @@ class NemoChonkGDPAttention(nn.Module):
             )
 
         hooks = get_nemochonk_kernels()
-        # Preferred fast path: N9's 6-in-1 gdp_fused_step in exact
-        # [q | k | v | o_gate | decay | beta] order, retaining both rollback buffers.
+        # Preferred fast path: N9's 6-in-1 (or 4+2) gdp_fused_step with zero concat copies.
         if (
             hooks.gdp_fused_step is not None
             and _hooks_can_run_native(hooks)
-            and q_raw.dtype in (mx.bfloat16, mx.float16)
+            and proj_dtype in (mx.bfloat16, mx.float16)
             and self.qk_head_dim <= 256
         ):
-            packed_proj = mx.concatenate(
-                [q_raw, k_raw, v_raw, gate, decay_raw, beta_flat],
-                axis=-1,
-            )
+            if packed_proj is None:
+                packed_proj = mx.concatenate(
+                    [q_raw, k_raw, v_raw, gate, decay_raw, beta_flat],
+                    axis=-1,
+                )
+            fused_kwargs: dict[str, Any] = {
+                "n_qk_heads": self.n_qk_heads,
+                "n_v_heads": self.n_v_heads,
+                "qk_head_dim": self.qk_head_dim,
+                "v_head_dim": self.v_head_dim,
+                "num_householder": self.num_householder,
+                "eps": self.rms_norm_eps,
+                "lower_bound": self.decay_lower_bound,
+                "capture_rollback": capture_rollback,
+            }
+            if packed_gates is not None:
+                fused_kwargs["packed_gates"] = packed_gates
             fused = hooks.gdp_fused_step(
                 packed_proj,
                 prev_conv_state,
@@ -1970,18 +2299,12 @@ class NemoChonkGDPAttention(nn.Module):
                 self.A_log,
                 self.dt_bias,
                 self.o_norm,
-                n_qk_heads=self.n_qk_heads,
-                n_v_heads=self.n_v_heads,
-                qk_head_dim=self.qk_head_dim,
-                v_head_dim=self.v_head_dim,
-                num_householder=self.num_householder,
-                eps=self.rms_norm_eps,
-                lower_bound=self.decay_lower_bound,
-                capture_rollback=capture_rollback,
+                **fused_kwargs,
             )
             if cache is not None:
-                cache.ssm_state = mx.contiguous(fused["s_out"])
-                cache.conv_state = mx.contiguous(fused["conv_state_out"])
+                # Native Metal outputs are freshly allocated contiguous buffers.
+                cache.ssm_state = fused["s_out"]
+                cache.conv_state = fused["conv_state_out"]
                 cache.offset += T
                 if capture_rollback:
                     cache.ssm_snapshots = fused["state_snapshots"]
@@ -1991,7 +2314,24 @@ class NemoChonkGDPAttention(nn.Module):
                     cache.commit_rollback_window()
             return self.wo(fused["out"])
 
-        mixed_qkv = mx.concatenate([q_raw, k_raw, v_raw], axis=-1)
+        if plan_kind == "6in1":
+            assert packed_proj is not None
+            c_qkv = self.conv_dim
+            c_gate = c_qkv + self.output_dim
+            c_dec = c_gate + self.n_v_heads
+            mixed_qkv = packed_proj[:, :, :c_qkv]
+            gate = packed_proj[:, :, c_qkv:c_gate]
+            decay_raw = packed_proj[:, :, c_gate:c_dec]
+            beta_flat = packed_proj[:, :, c_dec:]
+        elif plan_kind == "4plus2":
+            assert packed_proj is not None and packed_gates is not None
+            c_qkv = self.conv_dim
+            mixed_qkv = packed_proj[:, :, :c_qkv]
+            gate = packed_proj[:, :, c_qkv : c_qkv + self.output_dim]
+            decay_raw = packed_gates[:, :, : self.n_v_heads]
+            beta_flat = packed_gates[:, :, self.n_v_heads :]
+        else:
+            mixed_qkv = mx.concatenate([q_raw, k_raw, v_raw], axis=-1)
         q, k, v = self._causal_conv1d_silu_split(
             mixed_qkv,
             conv_w,
@@ -2338,6 +2678,27 @@ class NemoChonkDSAAttention(nn.Module):
             if has_indexer
             else None
         )
+        self._pack_box = _PackBox()
+
+    def _get_packed_qkv(self, *, eval_and_alias: bool = False) -> Optional[tuple[Any, ...]]:
+        projs = (self.wq, self.wk, self.wv)
+        key = _linear_group_key(projs)
+        if self._pack_box.key == key:
+            return self._pack_box.plan
+        spec3 = _try_pack_linears(projs, eval_and_alias=eval_and_alias)
+        if eval_and_alias:
+            key = _linear_group_key(projs)
+        self._pack_box.key = key
+        self._pack_box.plan = spec3
+        return spec3
+
+    def pack_fused_projections(self, *, eval_and_alias: bool = True) -> bool:
+        """Pack matched DSA Q/K/V projections with zero steady-state RAM overhead."""
+        return self._get_packed_qkv(eval_and_alias=eval_and_alias) is not None
+
+    @property
+    def _mtplx_packed_arrays(self) -> tuple[mx.array, ...]:
+        return self._pack_box.collect_arrays()
 
     def __call__(
         self,
@@ -2358,9 +2719,18 @@ class NemoChonkDSAAttention(nn.Module):
             else mx.arange(int(offset), int(offset) + T, dtype=mx.int32)
         )
 
-        q = self.wq(x).reshape(B, T, self.n_heads, self.head_dim)
-        k_new = self.wk(x).reshape(B, T, self.n_kv_heads * self.head_dim)
-        v_new = self.wv(x).reshape(B, T, self.n_kv_heads * self.head_dim)
+        qkv_spec = self._get_packed_qkv(eval_and_alias=False)
+        if qkv_spec is not None:
+            qkv = _run_packed_linear(x, qkv_spec)
+            q_dim = self.n_heads * self.head_dim
+            kv_dim = self.n_kv_heads * self.head_dim
+            q = qkv[:, :, :q_dim].reshape(B, T, self.n_heads, self.head_dim)
+            k_new = qkv[:, :, q_dim : q_dim + kv_dim]
+            v_new = qkv[:, :, q_dim + kv_dim :]
+        else:
+            q = self.wq(x).reshape(B, T, self.n_heads, self.head_dim)
+            k_new = self.wk(x).reshape(B, T, self.n_kv_heads * self.head_dim)
+            v_new = self.wv(x).reshape(B, T, self.n_kv_heads * self.head_dim)
 
         topk_indices = shared_topk_indices
         if self.indexer is not None:
@@ -2674,12 +3044,21 @@ class NemoChonkLatentMoE(nn.Module):
 
     def _route(self, router_input: mx.array) -> tuple[mx.array, mx.array]:
         # Force FP32 router logits and bias arithmetic to match training numerics.
+        hooks = get_nemochonk_kernels()
         if isinstance(self.gate, nn.Linear):
-            logits = router_input.astype(mx.float32) @ self.gate.weight.astype(mx.float32).T
+            n_rows = int(router_input.size) // max(1, int(router_input.shape[-1]))
+            if (
+                hooks.moe_router_logits_f32 is not None
+                and _hooks_can_run_native(hooks)
+                and self.gate.weight.dtype in (mx.bfloat16, mx.float16)
+                and n_rows <= 32
+            ):
+                logits = hooks.moe_router_logits_f32(router_input, self.gate.weight)
+            else:
+                logits = router_input.astype(mx.float32) @ self.gate.weight.astype(mx.float32).T
         else:
             logits = self.gate(router_input).astype(mx.float32)
         k = min(self.top_k, self.num_experts)
-        hooks = get_nemochonk_kernels()
         if hooks.moe_router_topk is not None and _hooks_can_run_native(hooks):
             topk_ids, topk_weights = hooks.moe_router_topk(
                 logits,
@@ -2831,17 +3210,28 @@ class NemoChonkBlock(nn.Module):
                     clamp_scale=args.squared_relu_tanh_clamp_scale,
                 )
 
-    def __call__(
+    def _forward_core(
         self,
         streams: mx.array,
         cache: Optional[NemoChonkGDPCache | NemoChonkDSACache] = None,
         *,
         capture_rollback: bool = False,
         shared_topk_indices: Optional[mx.array] = None,
-    ) -> tuple[mx.array, Optional[mx.array]]:
-        # Pre-attention reads (optionally fused via wide_residual_read2_norm for shortcut MoE).
+        precomputed_attn_in: Optional[mx.array] = None,
+        next_readout: Optional[WideResidualReadout] = None,
+        next_norm: Optional[nn.RMSNorm] = None,
+    ) -> tuple[mx.array, Optional[mx.array], Optional[mx.array]]:
+        # Pre-attention reads (reusing fused precomputed_attn_in from prior block when present).
         shortcut_in: Optional[mx.array] = None
-        if isinstance(self.mlp, NemoChonkLatentMoE) and self.mlp.has_shortcut:
+        if precomputed_attn_in is not None:
+            attn_in = precomputed_attn_in
+            if isinstance(self.mlp, NemoChonkLatentMoE) and self.mlp.has_shortcut:
+                assert self.mlp.shortcut_wide_residual is not None
+                assert self.mlp.shortcut_norm is not None
+                shortcut_in = self.mlp.shortcut_wide_residual.read_normed(
+                    streams, self.mlp.shortcut_norm
+                )
+        elif isinstance(self.mlp, NemoChonkLatentMoE) and self.mlp.has_shortcut:
             assert self.mlp.shortcut_wide_residual is not None
             assert self.mlp.shortcut_norm is not None
             hooks = get_nemochonk_kernels()
@@ -2884,21 +3274,49 @@ class NemoChonkBlock(nn.Module):
                 attn_in, cache=dsa_cache, shared_topk_indices=shared_topk_indices
             )
 
-        streams = self.attention_wide_residual.write(streams, attn_out)
-
+        next_in: Optional[mx.array] = None
         if self.mlp is not None:
             assert self.ffn_wide_residual is not None
             assert self.post_attention_layernorm is not None
-            ffn_in = self.ffn_wide_residual.read_normed(
-                streams, self.post_attention_layernorm
+            # Single-pass fused attention writeback + FFN pre-norm read.
+            streams, ffn_in = self.attention_wide_residual.write_read_norm(
+                streams, attn_out, self.ffn_wide_residual, self.post_attention_layernorm
             )
             if isinstance(self.mlp, NemoChonkLatentMoE):
                 routed_in = shortcut_in if shortcut_in is not None else ffn_in
                 ffn_out = self.mlp(ffn_in, routed_in, routed_in)
             else:
                 ffn_out = self.mlp(ffn_in)
-            streams = self.ffn_wide_residual.write(streams, ffn_out)
+            if next_readout is not None and next_norm is not None:
+                streams, next_in = self.ffn_wide_residual.write_read_norm(
+                    streams, ffn_out, next_readout, next_norm
+                )
+            else:
+                streams = self.ffn_wide_residual.write(streams, ffn_out)
+        else:
+            if next_readout is not None and next_norm is not None:
+                streams, next_in = self.attention_wide_residual.write_read_norm(
+                    streams, attn_out, next_readout, next_norm
+                )
+            else:
+                streams = self.attention_wide_residual.write(streams, attn_out)
 
+        return streams, out_topk, next_in
+
+    def __call__(
+        self,
+        streams: mx.array,
+        cache: Optional[NemoChonkGDPCache | NemoChonkDSACache] = None,
+        *,
+        capture_rollback: bool = False,
+        shared_topk_indices: Optional[mx.array] = None,
+    ) -> tuple[mx.array, Optional[mx.array]]:
+        streams, out_topk, _ = self._forward_core(
+            streams,
+            cache=cache,
+            capture_rollback=capture_rollback,
+            shared_topk_indices=shared_topk_indices,
+        )
         return streams, out_topk
 
 
@@ -3273,10 +3691,16 @@ class NemoChonkModel(nn.Module):
     ) -> mx.array:
         if tap_mode == "stream_mean":
             return mx.mean(streams.astype(mx.float32), axis=-2).astype(streams.dtype)
+        if tap_mode == "raw_block_readout":
+            if block_idx == len(self.layers) - 1:
+                return self.wide_residual_readout.read(streams)
+            return self.layers[block_idx + 1].attention_wide_residual.read(streams)
         if tap_mode == "final_readout" or block_idx == len(self.layers) - 1:
-            return self.wide_residual_readout.read(streams)
-        # Default "block_readout" / "next_attn_hc": post-block wide-residual readout.
-        return self.layers[block_idx + 1].attention_wide_residual.read(streams)
+            return self.wide_residual_readout.read_normed(streams, self.norm)
+        # Exact post-block normed readout ("block_readout" / "readout_norm" / "next_attn_hc"):
+        # matches the RMS-normalized mixer input of block (idx + 1) and h_final at last block.
+        nxt = self.layers[block_idx + 1]
+        return nxt.attention_wide_residual.read_normed(streams, nxt.input_layernorm)
 
     def __call__(
         self,
@@ -3305,17 +3729,40 @@ class NemoChonkModel(nn.Module):
             if taps is not None
             else set()
         )
+        use_fused_tap = tap_mode in ("block_readout", "readout_norm", "next_attn_hc")
+        num_layers = len(self.layers)
+        next_attn_in: Optional[mx.array] = None
+        h_final: Optional[mx.array] = None
 
         for idx, (layer, layer_cache) in enumerate(zip(self.layers, layer_caches)):
-            streams, last_dsa_topk = layer(
+            if idx + 1 < num_layers:
+                nxt_layer = self.layers[idx + 1]
+                nxt_readout: WideResidualReadout = nxt_layer.attention_wide_residual
+                nxt_norm: nn.RMSNorm = nxt_layer.input_layernorm
+            else:
+                nxt_readout = self.wide_residual_readout
+                nxt_norm = self.norm
+            streams, last_dsa_topk, fused_next = layer._forward_core(
                 streams,
                 cache=layer_cache,
                 capture_rollback=capture_rollback,
                 shared_topk_indices=last_dsa_topk if layer.spec.mixer_type == "dsa" else None,
+                precomputed_attn_in=next_attn_in,
+                next_readout=nxt_readout,
+                next_norm=nxt_norm,
             )
+            if idx + 1 < num_layers:
+                next_attn_in = fused_next
+            else:
+                h_final = fused_next
             if idx in tap_set and taps is not None:
-                taps[idx] = self._block_tap_readout(idx, streams, tap_mode)
+                if use_fused_tap and fused_next is not None:
+                    taps[idx] = fused_next
+                else:
+                    taps[idx] = self._block_tap_readout(idx, streams, tap_mode)
 
+        if h_final is not None:
+            return h_final
         return self.wide_residual_readout.read_normed(streams, self.norm)
 
 
@@ -3742,6 +4189,8 @@ class Model(nn.Module):
                 self.lm_head = nn.QuantizedLinear.from_linear(
                     self.lm_head, group_size=gs, bits=8, mode="affine"
                 )
+                if self._draft_shortlist_head is not None:
+                    self._draft_shortlist_head._target_lm_head = self.lm_head
                 stats["output_weight_q8"] = 1
 
         if cfg.mtp_fp8_kv and self.mtp is not None:
@@ -3749,7 +4198,31 @@ class Model(nn.Module):
                 mtp_layer.self_attn.fp8_kv_cache = True
             stats["mtp_fp8_kv"] = len(self.mtp.layers)
 
+        self.pack_fused_projections(eval_and_alias=True)
         return stats
+
+    def pack_fused_projections(self, *, eval_and_alias: bool = True) -> dict[str, int]:
+        """Pack matched GDP (6-in-1 / 4+2) and DSA (3-in-1 QKV) projections zero-overhead."""
+        gdp_6in1 = 0
+        gdp_4plus2 = 0
+        dsa_3in1 = 0
+        for layer in self.model.layers:
+            attn = layer.self_attn
+            if isinstance(attn, NemoChonkGDPAttention):
+                mode = attn.pack_fused_projections(eval_and_alias=eval_and_alias)
+                if mode == "6in1":
+                    gdp_6in1 += 1
+                elif mode == "4plus2":
+                    gdp_4plus2 += 1
+            elif isinstance(attn, NemoChonkDSAAttention):
+                if attn.pack_fused_projections(eval_and_alias=eval_and_alias):
+                    dsa_3in1 += 1
+        if self.mtp is not None:
+            for mtp_layer in self.mtp.layers:
+                if isinstance(mtp_layer.self_attn, NemoChonkDSAAttention):
+                    if mtp_layer.self_attn.pack_fused_projections(eval_and_alias=eval_and_alias):
+                        dsa_3in1 += 1
+        return {"gdp_6in1": gdp_6in1, "gdp_4plus2": gdp_4plus2, "dsa_3in1": dsa_3in1}
 
     # -- Online H32_in Rotation & Quantized Pack Preparation ----------------
 
@@ -4116,7 +4589,9 @@ class Model(nn.Module):
 
     def load_weights(self, file_or_weights, strict: bool = True):
         self.prepare_quantized_modules(file_or_weights, strict=strict)
-        return super().load_weights(file_or_weights, strict=strict)
+        res = super().load_weights(file_or_weights, strict=strict)
+        self.pack_fused_projections(eval_and_alias=True)
+        return res
 
 
 def _resolve_model_slot(root: Any, dotted_path: str) -> tuple[Any, str | int, Any] | None:
