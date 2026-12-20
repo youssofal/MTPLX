@@ -1537,12 +1537,16 @@ def _normalize_s_mode_argv(raw_args: list[str]) -> list[str]:
         if token == "--":
             out.extend(raw_args[idx:])
             break
-        if token in ("--s-mode", "--shit-mode"):
+        if token in ("--s-mode", "--smode", "--shit-mode"):
             if idx + 1 < total and raw_args[idx + 1].strip().lower() in _S_MODE_VALUE_LITERALS:
                 out.append(f"--s-mode={raw_args[idx + 1]}")
                 idx += 2
                 continue
             out.append("--s-mode=smode_std")
+            idx += 1
+            continue
+        if token.startswith("--smode="):
+            out.append(f"--s-mode={token[len('--smode='):]}")
             idx += 1
             continue
         if token.startswith("--shit-mode="):
@@ -1574,6 +1578,7 @@ def _add_compute_mode_args(
         _add_advanced_argument(
             target,
             "--s-mode",
+            "--smode",
             "--shit-mode",
             dest="s_mode",
             nargs="?",
@@ -1587,6 +1592,7 @@ def _add_compute_mode_args(
         _add_concise_argument(
             target,
             "--s-mode",
+            "--smode",
             "--shit-mode",
             dest="s_mode",
             nargs="?",

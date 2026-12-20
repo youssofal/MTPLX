@@ -767,6 +767,7 @@ class _ResumableSpillCodec(TreeCodec):
         self._written_state = None
         self._claimed_digests = None
         self._path.clear()
+        self._seq_axis_override = None
         self.should_abort = None
         self.on_unit = None
 
@@ -778,15 +779,24 @@ class _ResumableSpillCodec(TreeCodec):
         chunk_shape: tuple[int, ...],
         start: int,
         end: int,
+        *,
+        axis: int = 2,
     ) -> tuple[Any, ...] | None:
         if len(structural_path) < 2:
             return None
         section = structural_path[0]
         if section not in ("cache_snapshot", "mtp_history_snapshot"):
             return None
-        if len(full_shape) != 4:
+        if axis == 2:
+            if len(full_shape) != 4:
+                return None
+            full_seq_len = int(full_shape[2])
+        elif axis == 1:
+            if len(full_shape) not in (2, 3):
+                return None
+            full_seq_len = int(full_shape[1])
+        else:
             return None
-        full_seq_len = int(full_shape[2])
         n_tokens = len(self._token_ids)
         if section == "cache_snapshot":
             if full_seq_len not in (n_tokens, n_tokens - 1):
@@ -977,13 +987,28 @@ class _ResumableSpillCodec(TreeCodec):
             self._path.append(root_tag)
         try:
             if isinstance(value, tuple):
+                from .codec import _is_qsa_sym_int8_state_tuple
+
+                is_qsa_i8 = _is_qsa_sym_int8_state_tuple(value)
+                prev_axis = self._seq_axis_override
                 items = []
-                for idx, item in enumerate(value):
-                    self._path.append(idx)
-                    try:
-                        items.append(self.encode(item))
-                    finally:
-                        self._path.pop()
+                try:
+                    for idx, item in enumerate(value):
+                        if is_qsa_i8:
+                            self._seq_axis_override = 1 if idx < 5 else None
+                        self._path.append(idx)
+                        try:
+                            items.append(self.encode(item))
+                        finally:
+                            self._path.pop()
+                finally:
+                    self._seq_axis_override = prev_axis
+                if is_qsa_i8:
+                    return {
+                        "kind": "tuple",
+                        "qsa_layout": "qsa_sym_int8_v1",
+                        "items": items,
+                    }
                 return {"kind": "tuple", "items": items}
             if isinstance(value, list):
                 items = []
@@ -1022,31 +1047,43 @@ class _ResumableSpillCodec(TreeCodec):
         self._check_abort()
         dtype = _dtype_name(value.dtype)
         shape = [int(dim) for dim in value.shape]
-        if len(shape) >= 3 and shape[2] >= self.block_size * 2:
-            return self._encode_tensor_blocks(value, dtype=dtype, shape=shape)
+        seq_axis = self._seq_axis_override
+        if seq_axis is not None:
+            if seq_axis < len(shape) and shape[seq_axis] >= self.block_size * 2:
+                return self._encode_tensor_blocks(
+                    value, dtype=dtype, shape=shape, axis=seq_axis
+                )
+        elif len(shape) >= 3 and shape[2] >= self.block_size * 2:
+            return self._encode_tensor_blocks(value, dtype=dtype, shape=shape, axis=2)
         name = f"tensor_{self._next_tensor_id:08d}"
         self._next_tensor_id += 1
         shape_key = tuple(shape)
         resumed = self._try_resume_blob(name, dtype, shape_key, None, None)
         if resumed is not None:
-            return {
+            out_spec: dict[str, Any] = {
                 "kind": "tensor",
                 "name": name,
                 "dtype": dtype,
                 "shape": shape,
                 "nbytes": int(resumed["nbytes"]),
             }
+            if seq_axis is not None:
+                out_spec["seq_axis"] = int(seq_axis)
+            return out_spec
         raw = self._tensor_bytes(value, shape)
         self.tensors[name] = raw
         self._record_written_blob(name, dtype, shape_key, None, None)
         self._check_abort()
-        return {
+        out_spec = {
             "kind": "tensor",
             "name": name,
             "dtype": dtype,
             "shape": shape,
             "nbytes": len(raw),
         }
+        if seq_axis is not None:
+            out_spec["seq_axis"] = int(seq_axis)
+        return out_spec
 
     def _encode_tensor_blocks(
         self,
@@ -1054,8 +1091,9 @@ class _ResumableSpillCodec(TreeCodec):
         *,
         dtype: str,
         shape: list[int],
+        axis: int = 2,
     ) -> dict[str, Any]:
-        axis = 2
+        axis = int(axis)
         blocks: list[dict[str, Any]] = []
         total = 0
         resumed_since_check = 0
@@ -1073,6 +1111,7 @@ class _ResumableSpillCodec(TreeCodec):
                 shape_key,
                 int(start),
                 int(end),
+                axis=axis,
             )
             resumed = self._try_resume_blob(
                 name,

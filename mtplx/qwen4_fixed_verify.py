@@ -1716,13 +1716,23 @@ def fixed_m4_native_windows(
     base = first_state
     w = int(width)
     for kind, _entry, n_leaves in state_plan:
-        if kind == qsa_kind and int(n_leaves) == 5:
-            offset = base + 2
-            specs = (
-                (base, 2, offset, w),      # keys [1, heads, capacity, dim]
-                (base + 1, 2, offset, w),  # values
-                (base + 3, 1, offset, w),  # raw index keys [1, capacity, dim]
-            )
+        if kind == qsa_kind and int(n_leaves) in (5, 7):
+            if int(n_leaves) == 7:
+                offset = base + 4
+                specs = (
+                    (base, 1, offset, w),      # k_i8 [heads, capacity, dim]
+                    (base + 1, 1, offset, w),  # k_sc [heads, capacity]
+                    (base + 2, 1, offset, w),  # v_i8 [heads, capacity, dim]
+                    (base + 3, 1, offset, w),  # v_sc [heads, capacity]
+                    (base + 5, 1, offset, w),  # raw index keys [1, capacity, dim]
+                )
+            else:
+                offset = base + 2
+                specs = (
+                    (base, 2, offset, w),      # keys [1, heads, capacity, dim]
+                    (base + 1, 2, offset, w),  # values
+                    (base + 3, 1, offset, w),  # raw index keys [1, capacity, dim]
+                )
             if first_output is None:
                 windows.extend(specs)
             else:

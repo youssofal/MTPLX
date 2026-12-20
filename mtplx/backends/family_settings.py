@@ -1097,10 +1097,18 @@ ENV_SMODE_HC_VERIFY_Q4: str = "MTPLX_SMODE_HC_VERIFY_Q4"
 
 _SMODE_FALSY = frozenset({"0", "false", "no", "off", "disabled", "none"})
 _SMODE_LOSSLESS_MODES = frozenset({"", "lossless", "none", "0", "off", "false"})
-_QWEN4_FAMILIES = frozenset({"qwen4", "qwen4_moe", "qwen4_exp"})
-_MOE_A8_FAMILIES = frozenset({"qwen4_moe", "qwen4_exp", "qwen3_5_moe"})
+_FLASH_NEXT_FAMILIES = frozenset({"qwen4_exp", "qwen4_exp_text"})
+_QWEN4_FAMILIES = frozenset(
+    {"qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"}
+)
+_MOE_A8_FAMILIES = frozenset(
+    {"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen3_5_moe"}
+)
 _ROT8_KV_VALUES = frozenset({"q8", "rot8", "rot-int8", "rot_int8", "int8"})
-_QSA_INT8_KV_VALUES = frozenset({"qsa-int8", "qsa_int8", "sym-int8", "sym_int8"})
+_QSA_INT8_KV_VALUES = frozenset({"qsa-int8", "qsa_int8", "sym-int8", "sym_int8", "qsa_sym_int8"})
+_DENSE_BATCHED_QSA_ROUTES = frozenset(
+    {"batch", "batched", "batched_qsa", "dense_batch", "concurrent", "multi_lane"}
+)
 
 
 def smode_kv_quant_explicit_off(
@@ -1120,14 +1128,28 @@ def smode_qsa_kv_int8_enabled(
     compute_mode: Any | None = "smode_std",
     kv_quant: str | None = None,
     capabilities: Iterable[str] = (),
+    route: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> bool:
-    """True when symmetric INT8 QSA KV (Class C) is active in opt-in S-Mode."""
+    """True when symmetric INT8 QSA KV (Class C) is active in opt-in S-Mode.
+
+    Strictly opt-in via S-Mode (default Lossless ALWAYS returns ``False`` even
+    when ``MTPLX_QSA_KV_INT8=1`` is set in the environment). Dense batched /
+    concurrent multi-lane QSA routes remain full-width BF16/FP16 until a native
+    batched INT8 kernel exists. For Flash-Next (``qwen4_exp``), symmetric INT8
+    QSA KV unlocks in S-Mode across both M5 NAX and M1-M4 portable SIMD lanes
+    while preserving explicit ``--kv-quant off`` / ``MTPLX_QSA_KV_INT8=0`` kill
+    switches.
+    """
     if not _is_smode(compute_mode):
         return False
     fam = str(family or "").strip().lower()
     if fam not in _QWEN4_FAMILIES:
         return False
+    if route is not None:
+        norm_route = str(route).strip().lower().replace("-", "_")
+        if norm_route in _DENSE_BATCHED_QSA_ROUTES:
+            return False
     source = os.environ if env is None else env
     if smode_kv_quant_explicit_off(kv_quant=kv_quant, env=source):
         return False
@@ -1140,6 +1162,8 @@ def smode_qsa_kv_int8_enabled(
         kv_quant if kv_quant is not None else source.get(ENV_SMODE_KV_QUANT, "")
     ).strip().lower()
     if raw_kv in _QSA_INT8_KV_VALUES:
+        return True
+    if fam in _FLASH_NEXT_FAMILIES:
         return True
     have = frozenset(capabilities)
     return TENSOR_UNIT_GPU in have
@@ -1293,7 +1317,7 @@ def smode_env_stamp(
             stamp["MTPLX_NAX_VERIFY_INT8"] = "1"
         if fam in _QWEN4_FAMILIES and not _env_explicit_off(source, "MTPLX_QSA_NAX_SPLIT_VERIFY"):
             stamp["MTPLX_QSA_NAX_SPLIT_VERIFY"] = "1"
-        if fam in _QWEN4_FAMILIES:
+        if fam in _QWEN4_FAMILIES and fam not in _FLASH_NEXT_FAMILIES:
             raw_qsa_kv = str(source.get("MTPLX_QSA_KV_INT8") or "").strip()
             if kv_explicit_off:
                 if not raw_qsa_kv:
@@ -1343,6 +1367,16 @@ def smode_env_stamp(
             if (fam in {"qwen4_moe", "qwen4_moe_text"} and TENSOR_UNIT_GPU in have)
             else "4"
         )
+
+    # Flash-Next S-Mode unlocks symmetric INT8 QSA KV on M1-M5 (Metal 4.0 MPP
+    # on M5 and portable SIMD on M1-M4); default Lossless never hits this path.
+    if fam in _FLASH_NEXT_FAMILIES:
+        raw_qsa_kv = str(source.get("MTPLX_QSA_KV_INT8") or "").strip()
+        if kv_explicit_off:
+            if not raw_qsa_kv:
+                stamp["MTPLX_QSA_KV_INT8"] = "0"
+        elif not _env_explicit_off(source, "MTPLX_QSA_KV_INT8") and not raw_qsa_kv:
+            stamp["MTPLX_QSA_KV_INT8"] = "1"
 
     # Qwen4 QSA uses symmetric INT8 KV via MTPLX_QSA_KV_INT8 (Class C, default "auto" on
     # tensor-unit GPUs with kill switch MTPLX_SMODE_KV_QUANT=off). Never stamp dead "q8"

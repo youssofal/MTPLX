@@ -1803,10 +1803,11 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
             mode = _resolve_server_compute_mode(args)
             attn_quant = resolved_attn_quant
             if mode == ComputeMode.LOSSLESS and attn_quant in {"auto", "exact"}:
-                # Keep default lossless strictly exact: never stamp HC_VERIFY_Q8/Q4.
+                # Keep default lossless strictly exact: never stamp HC_VERIFY_Q8/Q4 or INT8 KV.
                 stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
                 stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q4", None)
                 stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE", None)
+                stamp.pop("MTPLX_QSA_KV_INT8", None)
             elif mode in {ComputeMode.SMODE_STANDARD, ComputeMode.SMODE_EXTREME}:
                 smode_stamp = smode_env_stamp(
                     family,
@@ -6504,12 +6505,28 @@ class ServerState:
                 _plan_metal_limit if _plan_metal_explicit else None
             ),
         )
+        _plan_compute_mode_wire = (
+            self.compute_mode.wire_name
+            if hasattr(self.compute_mode, "wire_name")
+            else str(getattr(self, "compute_mode", "lossless") or "lossless")
+        )
+        _plan_kv_layout = _default_kv_layout_for_compute_mode(
+            self.compute_mode,
+            family=_model_family_for_state(self),
+        )
+        _plan_kv_mode = (
+            "qsa_sym_int8"
+            if getattr(_plan_kv_layout, "wire_name", "") == "qsa_sym_int8"
+            else None
+        )
         _plan_inputs: dict[str, Any] = {
             "total_ram_bytes": _plan_resolved_limits["total_ram_bytes"],
             "model_weights_bytes": _plan_weights_bytes,
             "ngram_table_streamed_bytes": _plan_table_streamed_bytes,
             "kv_bytes_per_token": _plan_kv_bytes_per_token,
             "kv_quantization": _effective_paged_kv_quantization(),
+            "compute_mode": _plan_compute_mode_wire,
+            "kv_mode": _plan_kv_mode,
             "model_max_context": int(self.model_context_window_max),
             "memory_budget_bytes": _plan_resolved_limits["memory_budget_bytes"],
             "usable_bytes_override": _plan_metal_limit,
@@ -6518,7 +6535,11 @@ class ServerState:
             # and the context-linear QSA prefill transient) — issue #393:
             # without them a 262K window was admitted on 128 GB with 2.4x
             # phantom headroom and died at 119 GB with no 507.
-            "aux_bytes_per_token": _plan_aux_from_config(_plan_model_config),
+            "aux_bytes_per_token": _plan_aux_from_config(
+                _plan_model_config,
+                compute_mode=_plan_compute_mode_wire,
+                kv_mode=_plan_kv_mode or "lossless",
+            ),
             # The MTP head's committed history of a non-QSA MTP family: the
             # admission prices it; the fit does not count it yet.
             "mtp_history_bytes_per_token": (
@@ -6710,6 +6731,10 @@ class ServerState:
         if _bank is not None and hasattr(_bank, "execution_profile_digest"):
             try:
                 _bank.execution_profile_digest = self.execution_profile_digest
+                if hasattr(_bank, "kv_layout"):
+                    _bank.kv_layout = _plan_kv_layout.wire_name
+                if hasattr(_bank, "compute_mode"):
+                    _bank.compute_mode = _plan_compute_mode_wire
             except Exception:
                 pass
         if _bank is not None and hasattr(_bank, "cold_enqueue_dispatch"):
@@ -7256,6 +7281,8 @@ _SERVER_LEVEL_POLICY_COMPONENTS: tuple[str, ...] = (
     "draft_head",
     "vision_attention",
     "qsa_pooled_index",
+    "qsa_kv_quant",
+    "kv_layout",
     "mtp_batch_numerics",
     "mtp_batch_route",
     "mtp_batch_config",
@@ -28736,6 +28763,12 @@ def _admission_geometry(state: Any, prefill_width: int | None = None) -> _Admiss
     resident_fn = getattr(runtime, "resident_kv_bytes_per_token", None)
     window_fn = getattr(runtime, "window_cache_bytes", None)
     resident = int(resident_fn()) + aux if callable(resident_fn) else None
+    if resident is None and getattr(plan, "kv_mode", None) == "qsa_sym_int8" and kv_paged < kv_live:
+        # Phase-specific QSA sym-INT8: steady decode / warm restore / handback
+        # keep packed INT8 residency (kv_paged + aux = 4.969 GiB @ 256K), while
+        # live_bytes_per_token keeps dense BF16 (kv_live + aux = 7.922 GiB) so
+        # cold dense prefill peak is never underpriced.
+        resident = kv_paged + aux
     fixed = 0
     if callable(window_fn):
         fixed = int(window_fn() if prefill_width is None else window_fn(prefill_width))
@@ -33344,14 +33377,26 @@ def _compute_server_profile_digest(
         "precision": str(precision or "quality"),
     }
     try:
+        from mtplx import nax_detect
+        from mtplx.backends.family_settings import (
+            TENSOR_UNIT_GPU,
+            smode_qsa_kv_int8_enabled,
+        )
         from mtplx.engine.contracts import ComputeMode
         from mtplx.kernels.qsa_kv_int8_cache import kv_int8_smode_enabled
 
-        if (
-            mode != ComputeMode.LOSSLESS
-            and kv_int8_smode_enabled(smode=True)
+        _caps = (TENSOR_UNIT_GPU,) if nax_detect.nax_available() else ()
+        _fam_hint = str(backend_id or "").strip().lower()
+        if mode != ComputeMode.LOSSLESS and (
+            kv_int8_smode_enabled(smode=True)
+            or smode_qsa_kv_int8_enabled(
+                _fam_hint,
+                compute_mode=mode,
+                capabilities=_caps,
+            )
         ):
             payload["qsa_kv_quant"] = "sym-int8"
+            payload["kv_layout"] = "qsa_sym_int8"
     except Exception as exc:
         _note_cache_identity_error("profile_digest.qsa_kv_quant", exc)
     if _q8_nax_smode_identity_active(mode):
@@ -35486,10 +35531,33 @@ def _load_optional_v3_scheduler_hook() -> Any | None:
     return None
 
 
-def _default_kv_layout_for_compute_mode(compute_mode: Any) -> Any:
+def _default_kv_layout_for_compute_mode(
+    compute_mode: Any,
+    *,
+    family: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Any:
     from mtplx.engine.contracts import ComputeMode, KvLayout, parse_compute_mode
 
     mode = parse_compute_mode(compute_mode)
+    if mode != ComputeMode.LOSSLESS and family:
+        try:
+            from mtplx import nax_detect
+            from mtplx.backends.family_settings import (
+                TENSOR_UNIT_GPU,
+                smode_qsa_kv_int8_enabled,
+            )
+
+            caps = (TENSOR_UNIT_GPU,) if nax_detect.nax_available() else ()
+            if smode_qsa_kv_int8_enabled(
+                family,
+                compute_mode=mode,
+                capabilities=caps,
+                env=env,
+            ):
+                return KvLayout.QSA_SYM_INT8
+        except Exception:
+            pass
     if mode == ComputeMode.SMODE_EXTREME:
         return KvLayout.TIERED_ROT_K4V4
     if mode == ComputeMode.SMODE_STANDARD:
@@ -40677,7 +40745,10 @@ def _init_v3_scheduler_adapter(
         compute_mode = parse_compute_mode(
             getattr(state, "compute_mode", ComputeMode.LOSSLESS)
         )
-        kv_layout = _default_kv_layout_for_compute_mode(compute_mode)
+        kv_layout = _default_kv_layout_for_compute_mode(
+            compute_mode,
+            family=_model_family_for_state(state),
+        )
         profile_digest = str(getattr(state, "execution_profile_digest", "") or "")
         if not profile_digest:
             profile_digest = _compute_server_profile_digest(
@@ -43761,17 +43832,31 @@ def _trunk_kv_policy_fingerprint(
         # Entries stored before 2.12.3 may hold another conversation's pooled
         # index keys (#635). Such entries must not seed this build.
         parts.append("qsa_pooled_index=v2")
-    if _model_family_for_state(state) in ("qwen4_exp", "qwen4", "qwen4_moe"):
+    _qsa_fam = _model_family_for_state(state)
+    if _qsa_fam in ("qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text"):
         try:
+            from mtplx import nax_detect
+            from mtplx.backends.family_settings import (
+                TENSOR_UNIT_GPU,
+                smode_qsa_kv_int8_enabled,
+            )
             from mtplx.engine.contracts import ComputeMode, parse_compute_mode
             from mtplx.kernels.qsa_kv_int8_cache import kv_int8_smode_enabled
 
             cm = parse_compute_mode(getattr(state, "compute_mode", ComputeMode.LOSSLESS))
-            if (
-                cm != ComputeMode.LOSSLESS
-                and kv_int8_smode_enabled(smode=True)
+            _caps = (TENSOR_UNIT_GPU,) if nax_detect.nax_available() else ()
+            if cm != ComputeMode.LOSSLESS and (
+                kv_int8_smode_enabled(smode=True)
+                or smode_qsa_kv_int8_enabled(
+                    _qsa_fam,
+                    compute_mode=cm,
+                    capabilities=_caps,
+                )
             ):
                 parts.append("qsa_kv_quant=sym-int8")
+                parts.append("kv_layout=qsa_sym_int8")
+            else:
+                parts.append("kv_layout=token_major")
         except Exception as exc:
             _note_cache_identity_error("session_cache_key.qsa_kv_quant", exc)
         try:
@@ -52560,7 +52645,10 @@ def _run_generation_steps(
                 batch_size=1,
                 profile_digest=str(getattr(state, "execution_profile_digest", "") or ""),
                 compute_mode=_gen_compute_mode,
-                kv_layout=_default_kv_layout_for_compute_mode(_gen_compute_mode),
+                kv_layout=_default_kv_layout_for_compute_mode(
+                    _gen_compute_mode,
+                    family=_model_family_for_state(state),
+                ),
                 cancel_event=cancel_event,
                 peer_prefill_limit=getattr(_scheduler, "peer_prefill_limit", None),
                 peer_prefill_yield=_yield_after_read if _adapter and not stream_mode else None,
@@ -69905,12 +69993,16 @@ def _normalize_server_s_mode_argv(raw_args: list[str]) -> list[str]:
         if token == "--":
             out.extend(raw_args[idx:])
             break
-        if token in ("--s-mode", "--shit-mode"):
+        if token in ("--s-mode", "--smode", "--shit-mode"):
             if idx + 1 < total and raw_args[idx + 1].strip().lower() in accepted:
                 out.append(f"--s-mode={raw_args[idx + 1]}")
                 idx += 2
                 continue
             out.append("--s-mode=smode_std")
+            idx += 1
+            continue
+        if token.startswith("--smode="):
+            out.append(f"--s-mode={token[len('--smode='):]}")
             idx += 1
             continue
         if token.startswith("--shit-mode="):
@@ -70195,6 +70287,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     parser.add_argument(
         "--s-mode",
+        "--smode",
         "--shit-mode",
         dest="s_mode",
         nargs="?",

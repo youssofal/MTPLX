@@ -516,6 +516,7 @@ def _qwen4_fixed_m4_compiled_verify_requested(
     receipt: dict | None = None,
     capacity_plan: FixedM4CapacityPlan | None = None,
     held_cache: Any | None = None,
+    qsa_kv_int8: bool = False,
 ) -> bool:
     """Construction gate for the shape-specialized physical-M4 verifier.
 
@@ -578,6 +579,7 @@ def _qwen4_fixed_m4_compiled_verify_requested(
         prompt_ids=prompt_ids, receipt=receipt,
         capacity_plan=capacity_plan or FixedM4CapacityPlan.for_request(max_tokens, runtime=rt),
         held_cache=held_cache,
+        qsa_kv_int8=qsa_kv_int8,
     )
     if receipt is not None:
         receipt.update(engaged=fits, reason="admitted" if fits else "memory_gate")
@@ -804,6 +806,7 @@ def _qwen4_fixed_m4_admission(
     receipt: dict,
     capacity_plan: FixedM4CapacityPlan | None = None,
     held_cache: Any | None = None,
+    qsa_kv_int8: bool = False,
 ) -> tuple[bool, int | None]:
     """Admit one request to the compiled fixed-M4 verify lane.
 
@@ -848,6 +851,7 @@ def _qwen4_fixed_m4_admission(
         receipt=receipt,
         capacity_plan=capacity_plan,
         held_cache=held_cache,
+        qsa_kv_int8=qsa_kv_int8,
     )
     return admitted, (vision["rope_delta"] if admitted else None)
 
@@ -867,14 +871,20 @@ def _qwen4_text_args(rt: Any) -> Any:
     return args
 
 
-def _qwen4_fixed_m4_promotion_bytes_per_token(rt: Any) -> int:
+def _qwen4_fixed_m4_promotion_bytes_per_token(
+    rt: Any,
+    *,
+    qsa_kv_int8: bool = False,
+) -> int:
     """Bytes the fixed-M4 promotion re-materializes per context token.
 
     graphbank.from_qsa_cache pads every QSA layer's keys, values, raw
-    indexer keys and pooled keys into fixed banks: per layer
-    2 x kv_heads x head_dim x bf16 + idx_dim x bf16 + idx_dim x bf16 / ratio
-    (28,416 on the Flash-Next geometry: 12 x (2,048 + 256 + 64)). 0 when
-    the served model does not expose that geometry.
+    indexer keys and pooled keys into fixed banks:
+    - BF16/FP16: 2 x kv_heads x head_dim x 2 + idx_dim x 2 + idx_dim x 2 / ratio
+      (28,416 on Flash-Next: 12 x (2,048 + 256 + 64)).
+    - sym-INT8 S-Mode: 2 x kv_heads x (head_dim + 4) + idx_dim x 2 + idx_dim x 2 / ratio
+      (16,320 on Flash-Next: 12 x (1,040 + 256 + 64)).
+    Returns 0 when the served model does not expose that geometry.
     """
 
     args = _qwen4_text_args(rt)
@@ -886,7 +896,12 @@ def _qwen4_fixed_m4_promotion_bytes_per_token(rt: Any) -> int:
     ratio = max(1, int(getattr(args, "indexer_compress_ratio", 0) or 4))
     if n_qsa <= 0 or kv_heads <= 0 or head_dim <= 0:
         return 0
-    return n_qsa * (2 * kv_heads * head_dim * 2 + idx_dim * 2 + (idx_dim * 2) // ratio)
+    kv_bpt = (
+        2 * kv_heads * (head_dim + 4)
+        if qsa_kv_int8
+        else 2 * kv_heads * head_dim * 2
+    )
+    return n_qsa * (kv_bpt + idx_dim * 2 + (idx_dim * 2) // ratio)
 
 
 def _qwen4_fixed_m4_bank_rows(
@@ -934,6 +949,8 @@ def _qwen4_fixed_m4_adoption_rows(
 def _qwen4_fixed_m4_promotion_bill(
     rt: Any, prompt_tokens: int, plan: FixedM4CapacityPlan, bank_rows: int,
     held_cache: Any | None, held_rows: int | None, per_token: int,
+    *,
+    qsa_kv_int8: bool = False,
 ) -> tuple[str, int, int]:
     """How the fixed-M4 bank gets its rows: (how, bytes it takes, rows it holds).
 
@@ -958,6 +975,15 @@ def _qwen4_fixed_m4_promotion_bill(
     """
 
     if held_cache is not None:
+        held_is_i8 = any(
+            getattr(entry, "kv_i8", None) is not None
+            for entry in held_cache
+            if entry is not None
+        )
+        if qsa_kv_int8 and not held_is_i8:
+            # Cold dense prefill -> sym-INT8 promotion must quantize into new
+            # INT8 banks while the dense prefill cache is still resident.
+            return "copied", int(bank_rows) * per_token, int(bank_rows)
         rows = (
             _qwen4_fixed_m4_adoption_rows(rt, prompt_tokens, plan, bank_rows, held_rows)
             if held_rows is not None else None
@@ -1535,6 +1561,7 @@ def _qwen4_fixed_m4_lane_fits(
     prompt_ids: list[int] | None = None, receipt: dict | None = None,
     capacity_plan: FixedM4CapacityPlan | None = None,
     held_cache: Any | None = None,
+    qsa_kv_int8: bool = False,
 ) -> bool:
     """Per-request memory gate for the strict fixed-M4 lane.
 
@@ -1568,7 +1595,11 @@ def _qwen4_fixed_m4_lane_fits(
             f"MTPLX_QWEN4_FIXED_M4_MAX_CONTEXT={ceiling}"
         )
         return False
-    per_token = _qwen4_fixed_m4_promotion_bytes_per_token(rt)
+    per_token = (
+        _qwen4_fixed_m4_promotion_bytes_per_token(rt, qsa_kv_int8=True)
+        if qsa_kv_int8
+        else _qwen4_fixed_m4_promotion_bytes_per_token(rt)
+    )
     if per_token <= 0:
         _announce_qwen4_fixed_m4_skip("promotion geometry unavailable on this runtime")
         return False
@@ -1579,7 +1610,8 @@ def _qwen4_fixed_m4_lane_fits(
     bank_rows = _qwen4_fixed_m4_bank_rows(rt, prompt_tokens, plan)
     held_rows = held_qsa_rows(held_cache) if held_cache is not None else None
     promotion, need, resize_rows = _qwen4_fixed_m4_promotion_bill(
-        rt, prompt_tokens, plan, bank_rows, held_cache, held_rows, per_token
+        rt, prompt_tokens, plan, bank_rows, held_cache, held_rows, per_token,
+        qsa_kv_int8=qsa_kv_int8,
     )
     line = int(limit * _QWEN4_FIXED_M4_PRESSURE_FRACTION)
     live = 0 if promotion == "adopted" else _mlx_live_memory_bytes()
@@ -1590,7 +1622,8 @@ def _qwen4_fixed_m4_lane_fits(
         plan.bucket = 0
         bank_rows = _qwen4_fixed_m4_bank_rows(rt, prompt_tokens, plan)
         promotion, need, resize_rows = _qwen4_fixed_m4_promotion_bill(
-            rt, prompt_tokens, plan, bank_rows, held_cache, held_rows, per_token
+            rt, prompt_tokens, plan, bank_rows, held_cache, held_rows, per_token,
+            qsa_kv_int8=qsa_kv_int8,
         )
     if promotion == "adopted":
         if receipt is not None:
@@ -21553,6 +21586,32 @@ def generate_mtpk(
     # request's rotary delta next to its logical offset, so no position table
     # is ever sliced by a tensor offset (_qwen4_vision_compiled_verify_admission
     # names the shapes and settings that stay eager).
+    _qsa_kv_int8_active = False
+    if _smode_session is not None and bool(getattr(rt, "qwen4_fixed_m4_compiled_verify", False)):
+        from . import nax_detect
+        from .backends.family_settings import TENSOR_UNIT_GPU, smode_qsa_kv_int8_enabled
+
+        _caps = (TENSOR_UNIT_GPU,) if nax_detect.nax_available() else ()
+        _rt_fam = getattr(rt, "model_family", None) or getattr(
+            getattr(rt, "backend_descriptor", None), "family", None
+        )
+        if not _rt_fam:
+            _cfg = getattr(rt, "config", None)
+            if isinstance(_cfg, dict):
+                try:
+                    from .backends import signature as _sig
+
+                    _rt_fam = _sig.family(_cfg) or _cfg.get("model_type")
+                except Exception:
+                    _rt_fam = _cfg.get("model_type")
+        _qsa_kv_int8_active = bool(
+            smode_qsa_kv_int8_enabled(
+                _rt_fam,
+                compute_mode=getattr(_smode_session, "compute_mode", "smode_std"),
+                capabilities=_caps,
+                route="fixed_m4_solo",
+            )
+        )
     fixed_m4_admission: dict[str, object] = {}
     qwen4_fixed_m4_compiled_verify, fixed_m4_rope_delta = _qwen4_fixed_m4_admission(
         rt,
@@ -21568,6 +21627,7 @@ def generate_mtpk(
         receipt=fixed_m4_admission,
         capacity_plan=fixed_m4_capacity_plan,
         held_cache=prompt_state.trunk_cache if one_copy_runtime(rt) else None,
+        qsa_kv_int8=_qsa_kv_int8_active,
     )
     if qwen4_fixed_m4_compiled_verify:
         if one_copy_runtime(rt):
@@ -21628,6 +21688,7 @@ def generate_mtpk(
             # rotates at offset + delta and its verify step takes the delta
             # as a graph input (the text trace is untouched).
             rope_delta=_dense_rope_delta,
+            qsa_kv_int8=_qsa_kv_int8_active,
         )
         if _compiled_verify_mode != "off"
         and _dense_admitted

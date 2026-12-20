@@ -124,6 +124,25 @@ def qsa_buffers_short(cache: Any, rows: int) -> bool:
 
     rows = int(rows)
     for entry in qsa_entries(cache):
+        blocks = rows // max(1, int(entry.ratio))
+        kv_i8 = getattr(entry, "kv_i8", None)
+        if kv_i8 is not None:
+            leaves = (kv_i8.k_i8, kv_i8.k_sc, kv_i8.v_i8, kv_i8.v_sc, entry.raw_keys, entry.pooled)
+            if any(leaf is None for leaf in leaves):
+                return True
+            if (
+                min(
+                    int(kv_i8.k_i8.shape[1]),
+                    int(kv_i8.k_sc.shape[1]),
+                    int(kv_i8.v_i8.shape[1]),
+                    int(kv_i8.v_sc.shape[1]),
+                    int(entry.raw_keys.shape[1]),
+                )
+                < rows
+                or int(entry.pooled.shape[1]) < blocks
+            ):
+                return True
+            continue
         kv = getattr(entry, "kv", None)
         leaves = (
             getattr(kv, "keys", None), getattr(kv, "values", None),
@@ -132,7 +151,6 @@ def qsa_buffers_short(cache: Any, rows: int) -> bool:
         if any(leaf is None for leaf in leaves):
             return True
         keys, values, raw, pooled = leaves
-        blocks = rows // max(1, int(entry.ratio))
         if (
             min(int(keys.shape[2]), int(values.shape[2]), int(raw.shape[1])) < rows
             or int(pooled.shape[1]) < blocks
@@ -215,7 +233,23 @@ def _resizable(cache: Any) -> list[Any] | None:
     if not entries:
         return None
     for entry in entries:
-        if not isinstance(entry, QSACache) or any(
+        if not isinstance(entry, QSACache):
+            return None
+        kv_i8 = getattr(entry, "kv_i8", None)
+        if kv_i8 is not None:
+            if any(
+                leaf is None
+                for leaf in (
+                    kv_i8.k_i8,
+                    kv_i8.k_sc,
+                    kv_i8.v_i8,
+                    kv_i8.v_sc,
+                    entry.raw_keys,
+                    entry.pooled,
+                )
+            ):
+                return None
+        elif any(
             leaf is None
             for leaf in (entry.kv.keys, entry.kv.values, entry.raw_keys, entry.pooled)
         ):
@@ -226,19 +260,31 @@ def _resizable(cache: Any) -> list[Any] | None:
 def _resized_buffers(entry: Any, rows: int) -> list[tuple[str, Any, int, int]]:
     """(name, buffer, row axis, rows) for each buffer of ``entry`` not at the bank's rows.
 
-    Keys, values and raw index keys take ``rows`` rows and the pooled index
-    keys one block per ``ratio`` of them, as in the bank. A resize never cuts
-    into the rows a layer holds. Its pooled blocks are the ones its keys
-    cover: a count past them (#592: a restore below a longer entry's end
+    Keys, values (or sym-INT8 bank leaves) and raw index keys take ``rows`` rows
+    and the pooled index keys one block per ``ratio`` of them, as in the bank. A
+    resize never cuts into the rows a layer holds. Its pooled blocks are the ones
+    its keys cover: a count past them (#592: a restore below a longer entry's end
     handed over that entry's count) names no rows of this conversation.
     """
 
     rows = int(rows)
     offset = int(entry.kv.offset)
     ratio = max(1, int(entry.ratio))
+    kv_i8 = getattr(entry, "kv_i8", None)
+    if kv_i8 is not None:
+        kv_wanted = (
+            ("k_i8", kv_i8.k_i8, 1, rows, offset),
+            ("k_sc", kv_i8.k_sc, 1, rows, offset),
+            ("v_i8", kv_i8.v_i8, 1, rows, offset),
+            ("v_sc", kv_i8.v_sc, 1, rows, offset),
+        )
+    else:
+        kv_wanted = (
+            ("keys", entry.kv.keys, 2, rows, offset),
+            ("values", entry.kv.values, 2, rows, offset),
+        )
     wanted = (
-        ("keys", entry.kv.keys, 2, rows, offset),
-        ("values", entry.kv.values, 2, rows, offset),
+        *kv_wanted,
         ("raw_keys", entry.raw_keys, 1, rows, offset),
         ("pooled", entry.pooled, 1, rows // ratio, min(int(entry.pooled_len), offset // ratio)),
     )
@@ -286,6 +332,14 @@ def _resize_layer(entry: Any, rows: int) -> None:
             value = mx.asarray(value, copy=True)
         resized[name] = value
     mx.eval(*resized.values())
+    if "k_i8" in resized:
+        entry.kv_i8.k_i8 = resized["k_i8"]
+    if "k_sc" in resized:
+        entry.kv_i8.k_sc = resized["k_sc"]
+    if "v_i8" in resized:
+        entry.kv_i8.v_i8 = resized["v_i8"]
+    if "v_sc" in resized:
+        entry.kv_i8.v_sc = resized["v_sc"]
     if "keys" in resized:
         entry.kv.keys = resized["keys"]
     if "values" in resized:

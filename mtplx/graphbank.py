@@ -18,7 +18,7 @@ import weakref
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache, partial
-from typing import Any, Callable
+from typing import Any, Callable, Literal, Sequence
 
 import mlx.core as mx
 
@@ -36,6 +36,141 @@ from .rope_origin import RotaryOrigin, as_rope_delta, stamp_rope_delta
 # stays on the eager verifier for the life of the process.
 _FIXED_M4_LANE: dict[str, Any] = {"proven": False, "retired": None}
 _MISSING = object()
+
+
+@dataclass(frozen=True)
+class FixedM4KVLayout:
+    """Frozen KV leaf layout descriptor for Qwen4 fixed-M4 compiled verify.
+
+    Default Lossless runs 5-leaf BF16/FP16 (`keys, values, offset, raw_keys,
+    pooled`). Opt-in S-Mode symmetric INT8 QSA runs 7-leaf (`k_i8, k_sc,
+    v_i8, v_sc, offset, raw_keys, pooled`) while keeping the MTP draft head
+    in full-width BF16 (`draft_head_quant="bf16"`).
+    """
+
+    mode: Literal["bf16", "sym_int8"]
+    leaves_per_layer: Literal[5, 7]
+    adopt_in_place: bool
+    draft_head_quant: Literal["bf16"] = "bf16"
+    codec_schema_version: int = 5
+    execution_identity: str = ""
+
+    def __post_init__(self) -> None:
+        if self.mode == "bf16":
+            if self.leaves_per_layer != 5:
+                raise ValueError(
+                    f"FixedM4KVLayout mode='bf16' requires leaves_per_layer=5, got {self.leaves_per_layer}"
+                )
+        elif self.mode == "sym_int8":
+            if self.leaves_per_layer != 7:
+                raise ValueError(
+                    f"FixedM4KVLayout mode='sym_int8' requires leaves_per_layer=7, got {self.leaves_per_layer}"
+                )
+        else:
+            raise ValueError(f"unsupported FixedM4KVLayout mode: {self.mode!r}")
+        if self.draft_head_quant != "bf16":
+            raise ValueError(
+                f"FixedM4KVLayout requires draft_head_quant='bf16', got {self.draft_head_quant!r}"
+            )
+        if not self.execution_identity:
+            object.__setattr__(
+                self,
+                "execution_identity",
+                f"qwen4_fixed_m4:{self.mode}:v{int(self.codec_schema_version)}",
+            )
+
+    @property
+    def is_sym_int8(self) -> bool:
+        return self.mode == "sym_int8"
+
+    @property
+    def offset_leaf_index(self) -> int:
+        return 4 if self.is_sym_int8 else 2
+
+    @property
+    def leaf_names(self) -> tuple[str, ...]:
+        if self.is_sym_int8:
+            return ("k_i8", "k_sc", "v_i8", "v_sc", "offset", "raw_keys", "pooled")
+        return ("keys", "values", "offset", "raw_keys", "pooled")
+
+    @property
+    def kv_layout_wire_name(self) -> str:
+        return "qsa_sym_int8" if self.is_sym_int8 else "token_major"
+
+    @classmethod
+    def bf16(
+        cls,
+        *,
+        adopt_in_place: bool = True,
+        codec_schema_version: int = 5,
+        execution_identity: str = "",
+    ) -> "FixedM4KVLayout":
+        return cls(
+            mode="bf16",
+            leaves_per_layer=5,
+            adopt_in_place=bool(adopt_in_place),
+            draft_head_quant="bf16",
+            codec_schema_version=int(codec_schema_version),
+            execution_identity=execution_identity,
+        )
+
+    @classmethod
+    def sym_int8(
+        cls,
+        *,
+        adopt_in_place: bool = True,
+        codec_schema_version: int = 5,
+        execution_identity: str = "",
+    ) -> "FixedM4KVLayout":
+        return cls(
+            mode="sym_int8",
+            leaves_per_layer=7,
+            adopt_in_place=bool(adopt_in_place),
+            draft_head_quant="bf16",
+            codec_schema_version=int(codec_schema_version),
+            execution_identity=execution_identity,
+        )
+
+    @classmethod
+    def for_entries(
+        cls,
+        qsa_entries: Sequence[Any],
+        *,
+        codec_schema_version: int = 5,
+        execution_identity: str = "",
+    ) -> "FixedM4KVLayout":
+        i8_flags = [getattr(entry, "kv_i8", None) is not None for entry in qsa_entries]
+        if any(i8_flags) and not all(i8_flags):
+            raise ValueError("mixed BF16 and sym-INT8 QSA KV layers in fixed-M4 bank")
+        if all(i8_flags) and i8_flags:
+            adopted = all(
+                getattr(entry, "promotion", None) in ("adopted_int8", "adopted")
+                for entry in qsa_entries
+            )
+            return cls.sym_int8(
+                adopt_in_place=adopted,
+                codec_schema_version=codec_schema_version,
+                execution_identity=execution_identity,
+            )
+        adopted = bool(qsa_entries) and all(
+            getattr(entry, "promotion", None) == "adopted" for entry in qsa_entries
+        )
+        return cls.bf16(
+            adopt_in_place=adopted,
+            codec_schema_version=codec_schema_version,
+            execution_identity=execution_identity,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "leaves_per_layer": self.leaves_per_layer,
+            "adopt_in_place": self.adopt_in_place,
+            "draft_head_quant": self.draft_head_quant,
+            "codec_schema_version": self.codec_schema_version,
+            "execution_identity": self.execution_identity,
+            "kv_layout": self.kv_layout_wire_name,
+        }
 
 
 def fixed_m4_lane_retired_reason() -> str | None:
@@ -1033,6 +1168,31 @@ class TensorOffsetKVCache(RotaryOrigin):
         return entry
 
 
+def _qsa_entry_state_leaves(entry: Any) -> list[Any]:
+    """Return QSA fixed-M4 state leaves, tolerating 5-leaf test stubs."""
+    leaves = getattr(entry, "state_leaves", None)
+    if leaves is not None:
+        return list(leaves)
+    return [*entry.kv.cache, entry.raw_keys, entry.pooled]
+
+
+def _qsa_entry_set_state_leaves(entry: Any, leaves: Any) -> None:
+    """Rebind QSA fixed-M4 state leaves, tolerating 5-leaf test stubs."""
+    setter = getattr(entry, "set_state_leaves", None)
+    if callable(setter):
+        setter(leaves)
+        return
+    entry.kv.cache[0] = leaves[0]
+    entry.kv.cache[1] = leaves[1]
+    entry.kv.cache[2] = leaves[2]
+    entry.raw_keys = leaves[3]
+    entry.pooled = leaves[4]
+    rollback = getattr(entry.kv, "rollback_state", None)
+    if rollback is not None:
+        for slot in range(len(rollback)):
+            rollback[slot] = None
+
+
 class TensorOffsetQSACache:
     """Fixed-capacity Qwen4 QSA state for compiled target verification.
 
@@ -1249,7 +1409,12 @@ class TensorOffsetQSACache:
         ratio = max(1, int(entry.ratio))
         if entry.raw_keys is None or entry.pooled is None:
             raise ValueError("QSA index state is empty")
-        if entry.kv.keys is None or entry.kv.values is None:
+        entry_kv_i8 = getattr(entry, "kv_i8", None)
+        if entry_kv_i8 is not None and not kv_int8:
+            raise ValueError(
+                "QSA cache carries sym-INT8 KV state, which cannot be promoted into a lossless BF16/FP16 fixed bank"
+            )
+        if entry_kv_i8 is None and (entry.kv.keys is None or entry.kv.values is None):
             raise ValueError("QSA attention state is empty")
 
         from .models.qwen4_exp import (
@@ -1286,31 +1451,52 @@ class TensorOffsetQSACache:
             dense_bucket=dense_bucket,
         )
         use_kv_i8 = False
-        kv_dtype = getattr(entry.kv.keys, "dtype", None)
-        if kv_int8 and mx.metal.is_available() and mx.default_device() == mx.gpu:
-            from .kernels.kv_int8_nax_attend import SUPPORTED_HEAD_DIMS
+        direct_i8_adopt = False
+        if entry_kv_i8 is not None:
+            use_kv_i8 = True
+            kv_dtype = getattr(entry, "_kv_dtype", None) or getattr(
+                entry.raw_keys, "dtype", None
+            )
+        else:
+            kv_dtype = getattr(entry.kv.keys, "dtype", None)
+            if kv_int8 and mx.metal.is_available() and mx.default_device() == mx.gpu:
+                from .kernels.kv_int8_nax_attend import SUPPORTED_HEAD_DIMS
 
-            k_src = entry.kv.keys
-            v_src = entry.kv.values
-            if (
-                k_src.ndim == 4
-                and tuple(k_src.shape) == tuple(v_src.shape)
-                and int(k_src.shape[0]) == 1
-                and int(k_src.shape[3]) in SUPPORTED_HEAD_DIMS
-                and k_src.dtype in (mx.bfloat16, mx.float16)
-                and v_src.dtype == k_src.dtype
-            ):
-                use_kv_i8 = True
+                k_src = entry.kv.keys
+                v_src = entry.kv.values
+                if (
+                    k_src.ndim == 4
+                    and tuple(k_src.shape) == tuple(v_src.shape)
+                    and int(k_src.shape[0]) == 1
+                    and int(k_src.shape[3]) in SUPPORTED_HEAD_DIMS
+                    and k_src.dtype in (mx.bfloat16, mx.float16)
+                    and v_src.dtype == k_src.dtype
+                ):
+                    use_kv_i8 = True
 
-        adopted = None if use_kv_i8 else cls.adoptable_rows(
-            entry, raw_capacity, kv_step=kv_step, rows_gather=rows_gather,
-            bucket=capacity_bucket,
-        )
-        if adopted is not None:
-            raw_capacity = adopted
         if use_kv_i8:
             i8_quantum = math.lcm(ratio, max(1, int(kv_step)))
             raw_capacity = ((raw_capacity + i8_quantum - 1) // i8_quantum) * i8_quantum
+
+        if entry_kv_i8 is not None:
+            adopted = cls.adoptable_rows(
+                entry, raw_capacity, kv_step=kv_step, rows_gather=rows_gather,
+                bucket=capacity_bucket,
+            )
+            if adopted is not None and adopted % math.lcm(ratio, max(1, int(kv_step))) == 0:
+                raw_capacity = adopted
+                direct_i8_adopt = True
+            else:
+                adopted = None
+        elif not use_kv_i8:
+            adopted = cls.adoptable_rows(
+                entry, raw_capacity, kv_step=kv_step, rows_gather=rows_gather,
+                bucket=capacity_bucket,
+            )
+            if adopted is not None:
+                raw_capacity = adopted
+        else:
+            adopted = None
         pooled_capacity = raw_capacity // ratio
 
         # Allocate the admitted width directly. Growing on the KV step and
@@ -1319,13 +1505,23 @@ class TensorOffsetQSACache:
         if use_kv_i8:
             from .kernels.qsa_kv_int8_cache import SymInt8KVBank
 
-            kv_i8_bank = SymInt8KVBank.from_bf16_kv(
-                entry.kv.keys[:, :, :offset, :],
-                entry.kv.values[:, :, :offset, :],
-                capacity=raw_capacity,
-                step=kv_step,
-            )
-            mx.eval(*kv_i8_bank.leaves())
+            if entry_kv_i8 is not None:
+                if direct_i8_adopt:
+                    kv_i8_bank = entry_kv_i8
+                else:
+                    kv_i8_bank = entry_kv_i8.with_capacity(
+                        raw_capacity,
+                        valid_len=min(offset, int(entry_kv_i8.capacity)),
+                    )
+                    mx.eval(*kv_i8_bank.leaves())
+            else:
+                kv_i8_bank = SymInt8KVBank.from_bf16_kv(
+                    entry.kv.keys[:, :, :offset, :],
+                    entry.kv.values[:, :, :offset, :],
+                    capacity=raw_capacity,
+                    step=kv_step,
+                )
+                mx.eval(*kv_i8_bank.leaves())
             kv = TensorOffsetKVCache(None, None, offset, step=kv_step)
         else:
             kv = TensorOffsetKVCache(
@@ -1398,9 +1594,17 @@ class TensorOffsetQSACache:
             ),
         )
         bank.promotion = (
-            "quantized_int8"
-            if use_kv_i8
-            else ("adopted" if adopted is not None else "copied")
+            "adopted_int8"
+            if direct_i8_adopt
+            else (
+                "copied_int8"
+                if (use_kv_i8 and entry_kv_i8 is not None)
+                else (
+                    "quantized_int8"
+                    if use_kv_i8
+                    else ("adopted" if adopted is not None else "copied")
+                )
+            )
         )
         return bank
 
@@ -1408,19 +1612,33 @@ class TensorOffsetQSACache:
     def held_rows(entry: Any) -> int | None:
         """Rows a stock QSA cache's attention and raw index buffers all hold.
 
-        None when a buffer is missing or the three row-indexed buffers
-        (keys, values, raw index keys) disagree. The pooled buffer is not
-        consulted: it is small, and a short suffix that completes no block
-        leaves it at its previous size. The admission checks it separately
-        (``one_copy.qsa_buffers_short``) and resizes a short one before the
-        bank adopts the others.
+        Supports both dense BF16/FP16 ``entry.kv.keys/values`` and sym-INT8
+        ``entry.kv_i8``. None when a buffer is missing or the row-indexed
+        buffers disagree. The pooled buffer is checked separately by
+        ``one_copy.qsa_buffers_short``.
         """
 
+        raw = getattr(entry, "raw_keys", None)
+        if raw is None:
+            return None
+        kv_i8 = getattr(entry, "kv_i8", None)
+        if kv_i8 is not None:
+            leaves = (kv_i8.k_i8, kv_i8.k_sc, kv_i8.v_i8, kv_i8.v_sc)
+            if any(leaf is None for leaf in leaves):
+                return None
+            rows = int(kv_i8.k_i8.shape[1])
+            if (
+                int(kv_i8.k_sc.shape[1]) != rows
+                or int(kv_i8.v_i8.shape[1]) != rows
+                or int(kv_i8.v_sc.shape[1]) != rows
+                or int(raw.shape[1]) != rows
+            ):
+                return None
+            return rows
         kv = getattr(entry, "kv", None)
         keys = getattr(kv, "keys", None)
         values = getattr(kv, "values", None)
-        raw = getattr(entry, "raw_keys", None)
-        if keys is None or values is None or raw is None:
+        if keys is None or values is None:
             return None
         rows = int(keys.shape[2])
         if int(values.shape[2]) != rows or int(raw.shape[1]) != rows:
@@ -1736,7 +1954,13 @@ class TensorOffsetQSACache:
             return raw_dt
         return mx.bfloat16
 
-    def demote(self, *, compact: bool = True, keep_capacity: bool = False):
+    def demote(
+        self,
+        *,
+        compact: bool = True,
+        keep_capacity: bool = False,
+        dequantize: bool = False,
+    ):
         """Hand the state back as a stock ``QSACache``.
 
         The rotary delta does not travel: keys and pooled keys are stored
@@ -1748,8 +1972,9 @@ class TensorOffsetQSACache:
         the dense width, no compaction copy): the one-copy conversation store
         keeps them as the conversation's only copy, and the next request's
         prefill writes into them in place and its bank adopts them again.
-        Stock readers only ever read the valid rows below the offset, so the
-        extra rows change nothing they compute.
+        When ``self.kv_i8`` is active, demotion preserves the sym-INT8 bank
+        directly (zero BF16/FP16 dequant copy!) unless ``dequantize=True`` is
+        explicitly requested for parity reference inspection.
         """
 
         from .models.qwen4_exp import QSACache
@@ -1759,7 +1984,12 @@ class TensorOffsetQSACache:
         entry.indexer_budget = self.indexer_budget
         if keep_capacity:
             entry.kv.step = self.kv.step
-            if self.kv_i8 is not None:
+            if self.kv_i8 is not None and not dequantize:
+                entry.kv_i8 = self.kv_i8
+                entry._kv_dtype = self._resolved_kv_dtype()
+                entry.kv.keys = None
+                entry.kv.values = None
+            elif self.kv_i8 is not None:
                 valid = min(int(offset), int(self.kv_i8.capacity))
                 k_dq, v_dq = self.kv_i8.dequant_slice(0, valid, self._resolved_kv_dtype())
                 k_full = self._fixed_bank(k_dq, self.capacity, 2)
@@ -1791,7 +2021,16 @@ class TensorOffsetQSACache:
                     ),
                 ),
             )
-        if self.kv_i8 is not None:
+        if self.kv_i8 is not None and not dequantize:
+            target_rows = self.dense_capacity
+            valid = min(int(offset), int(target_rows), int(self.kv_i8.capacity))
+            entry.kv_i8 = self.kv_i8.with_capacity(target_rows, valid_len=valid)
+            entry._kv_dtype = self._resolved_kv_dtype()
+            entry.kv.step = self.kv.step
+            entry.kv.keys = None
+            entry.kv.values = None
+            entry.kv.offset = int(offset)
+        elif self.kv_i8 is not None:
             target_rows = self.attention_capacity(1)
             valid = min(int(offset), int(target_rows), int(self.kv_i8.capacity))
             k_dq, v_dq = self.kv_i8.dequant_slice(0, valid, self._resolved_kv_dtype())
@@ -2366,9 +2605,8 @@ def build_verify_state_spec(cache: Any) -> tuple[list[tuple[int, str, int]] | No
         if entry is None:
             continue
         if isinstance(entry, TensorOffsetQSACache):
-            if getattr(entry, "kv_i8", None) is not None:
-                return None, "unsupported_container:TensorOffsetQSACache[kv_i8]"
-            spec.append((idx, VERIFY_SPEC_KIND_QSA, 5))
+            n_leaves = 7 if getattr(entry, "kv_i8", None) is not None else 5
+            spec.append((idx, VERIFY_SPEC_KIND_QSA, n_leaves))
             continue
         if isinstance(entry, TensorOffsetKVCache) or (
             TensorOffsetVllmMetalPagedKVCache is not None
@@ -3345,9 +3583,11 @@ class CompiledVerifyBank:
         capacity_plan: FixedM4CapacityPlan | None = None,
         abort_check: Callable[[], bool] | None = None,
         primary_width: int | None = None,
+        qsa_kv_int8: bool = False,
     ) -> None:
         self.runtime = runtime
         self.abort_check = abort_check
+        self.qsa_kv_int8 = bool(qsa_kv_int8)
         # The request's own verify width (its drafts plus the bonus row), or
         # None. At a 64K dense view only that width is recorded and priced
         # (``dense_causal_attention.secondary_long_width``).
@@ -3883,6 +4123,7 @@ class CompiledVerifyBank:
                 + self.speculative_headroom
             )
         )
+        kv_layout = FixedM4KVLayout.for_entries(qsa_entries)
         self._fixed_m4_dispatch = {
             "fn": fn,
             "host": self._program_hosts.get(key),
@@ -3890,6 +4131,7 @@ class CompiledVerifyBank:
             "aux_route": aux_route,
             "aux_inputs": aux_inputs,
             "kv_gather": kv_gather,
+            "kv_layout": kv_layout,
             "state_plan": state_plan,
             "state_leaves": sum(n for _kind, _entry, n in state_plan),
             "capture_plan": tuple(capture_plan),
@@ -4577,15 +4819,7 @@ class CompiledVerifyBank:
         pending: list[Any] = []
         for kind, entry, n_leaves in dispatch["state_plan"]:
             if kind == VERIFY_SPEC_KIND_QSA:
-                state_in.extend(
-                    (
-                        entry.kv.cache[0],
-                        entry.kv.cache[1],
-                        entry.kv.cache[2],
-                        entry.raw_keys,
-                        entry.pooled,
-                    )
-                )
+                state_in.extend(_qsa_entry_state_leaves(entry))
                 pending.append(entry.kv.cache[2])
             else:
                 state_in.extend(entry.cache[:n_leaves])
@@ -4754,13 +4988,7 @@ class CompiledVerifyBank:
         state_pos = 0
         for kind, entry, n_leaves in dispatch["state_plan"]:
             if kind == VERIFY_SPEC_KIND_QSA:
-                entry.kv.cache[0] = state_out[state_pos]
-                entry.kv.cache[1] = state_out[state_pos + 1]
-                entry.kv.cache[2] = state_out[state_pos + 2]
-                entry.raw_keys = state_out[state_pos + 3]
-                entry.pooled = state_out[state_pos + 4]
-                for slot in range(len(entry.kv.rollback_state)):
-                    entry.kv.rollback_state[slot] = None
+                _qsa_entry_set_state_leaves(entry, state_out[state_pos : state_pos + n_leaves])
             else:
                 for slot in range(n_leaves):
                     entry.cache[slot] = state_out[state_pos + slot]
@@ -4949,12 +5177,17 @@ class CompiledVerifyBank:
         )
         ple_flag = bool(_ple_fast_decode_enabled())
         qsa_fused_flag = bool(_qsa_dense_verify_fused_enabled())
+        qsa_i8_flag = any(
+            getattr(entry, "kv_i8", None) is not None
+            for entry in dispatch["qsa_entries"]
+        )
         route_tags = tuple(
             tag
             for tag, on in (
                 ("deferred_gdn", deferred_flag),
                 ("ple_fast", ple_flag),
                 ("qsa_dense_fused", qsa_fused_flag),
+                ("qsa_kv_int8", qsa_i8_flag),
             )
             if on
         )
@@ -5177,11 +5410,18 @@ class CompiledVerifyBank:
         import numpy as np
 
         entry = dispatch["qsa_entries"][0]
-        keys = entry.kv.cache[0]
-        mx.eval(keys)
-        address = int(
-            np.asarray(keys.view(mx.uint16), copy=False).__array_interface__["data"][0]
-        )
+        if getattr(entry, "kv_i8", None) is not None:
+            keys = entry.kv_i8.k_i8
+            mx.eval(keys)
+            address = int(
+                np.asarray(keys.view(mx.uint8), copy=False).__array_interface__["data"][0]
+            )
+        else:
+            keys = entry.kv.cache[0]
+            mx.eval(keys)
+            address = int(
+                np.asarray(keys.view(mx.uint16), copy=False).__array_interface__["data"][0]
+            )
         previous = dispatch.get("_probe_key_address")
         dispatch["_probe_key_address"] = address
         self.stats["fixed_m4_kv_bank_probes"] = (
@@ -5207,22 +5447,13 @@ class CompiledVerifyBank:
 
         import numpy as np
 
-        names = ("kv0", "kv1", "kv2", "raw_keys", "pooled")
+        names_dense = ("kv0", "kv1", "kv2", "raw_keys", "pooled")
+        names_i8 = ("k_i8", "k_sc", "v_i8", "v_sc", "kv2", "raw_keys", "pooled")
         leaves: list[tuple[str, Any]] = []
         for kind, entry, n_leaves in dispatch["state_plan"]:
             if kind == VERIFY_SPEC_KIND_QSA:
-                leaves.extend(
-                    zip(
-                        names,
-                        (
-                            entry.kv.cache[0],
-                            entry.kv.cache[1],
-                            entry.kv.cache[2],
-                            entry.raw_keys,
-                            entry.pooled,
-                        ),
-                    )
-                )
+                leaf_names = names_i8 if getattr(entry, "kv_i8", None) is not None else names_dense
+                leaves.extend(zip(leaf_names, _qsa_entry_state_leaves(entry)))
             else:
                 leaves.extend(("gdn", entry.cache[slot]) for slot in range(n_leaves))
         mx.eval([leaf for _name, leaf in leaves if leaf is not None])
@@ -5473,6 +5704,13 @@ class CompiledVerifyBank:
                 ("deferred_gdn", deferred_gdn_active),
                 ("ple_fast", bool(_ple_fast_decode_enabled())),
                 ("qsa_dense_fused", bool(_qsa_dense_verify_fused_enabled())),
+                (
+                    "qsa_kv_int8",
+                    any(
+                        getattr(entry, "kv_i8", None) is not None
+                        for entry in dispatch["qsa_entries"]
+                    ),
+                ),
             )
             if on
         )
@@ -5543,13 +5781,7 @@ class CompiledVerifyBank:
         state_pos = 0
         for kind, entry, n_leaves in dispatch["state_plan"]:
             if kind == VERIFY_SPEC_KIND_QSA:
-                entry.kv.cache[0] = state_out[state_pos]
-                entry.kv.cache[1] = state_out[state_pos + 1]
-                entry.kv.cache[2] = state_out[state_pos + 2]
-                entry.raw_keys = state_out[state_pos + 3]
-                entry.pooled = state_out[state_pos + 4]
-                for slot in range(len(entry.kv.rollback_state)):
-                    entry.kv.rollback_state[slot] = None
+                _qsa_entry_set_state_leaves(entry, state_out[state_pos : state_pos + int(n_leaves)])
             else:
                 for slot in range(n_leaves):
                     entry.cache[slot] = state_out[state_pos + slot]
@@ -6040,13 +6272,7 @@ class CompiledVerifyBank:
         saved: list[tuple[Any, str, tuple, tuple, tuple]] = []
         for kind, entry, n_leaves in dispatch["state_plan"]:
             if kind == VERIFY_SPEC_KIND_QSA:
-                leaves = (
-                    entry.kv.cache[0],
-                    entry.kv.cache[1],
-                    entry.kv.cache[2],
-                    entry.raw_keys,
-                    entry.pooled,
-                )
+                leaves = tuple(_qsa_entry_state_leaves(entry))
                 rollback = tuple(entry.kv.rollback_state)
             else:
                 leaves = tuple(entry.cache[:n_leaves])
@@ -6062,9 +6288,7 @@ class CompiledVerifyBank:
     def _restore_fixed_m4_state(saved: list[tuple[Any, str, tuple, tuple, tuple]]) -> None:
         for entry, kind, leaves, rollback, captured in saved:
             if kind == VERIFY_SPEC_KIND_QSA:
-                entry.kv.cache[0], entry.kv.cache[1], entry.kv.cache[2] = leaves[:3]
-                entry.raw_keys = leaves[3]
-                entry.pooled = leaves[4]
+                _qsa_entry_set_state_leaves(entry, leaves)
                 for slot, value in enumerate(rollback):
                     entry.kv.rollback_state[slot] = value
             else:
@@ -6224,15 +6448,7 @@ class CompiledVerifyBank:
         leaves: list[Any] = []
         for kind, entry, n_leaves in self._fixed_m4_dispatch["state_plan"]:
             if kind == VERIFY_SPEC_KIND_QSA:
-                leaves.extend(
-                    (
-                        entry.kv.cache[0],
-                        entry.kv.cache[1],
-                        entry.kv.cache[2],
-                        entry.raw_keys,
-                        entry.pooled,
-                    )
-                )
+                leaves.extend(_qsa_entry_state_leaves(entry))
             else:
                 leaves.extend(entry.cache[:n_leaves])
         return leaves
@@ -6249,7 +6465,7 @@ class CompiledVerifyBank:
         clone = self._parity2_clone_cache(cache, 0)
         for idx, entry in enumerate(clone):
             if isinstance(entry, TensorOffsetQSACache):
-                clone[idx] = entry.demote()
+                clone[idx] = entry.demote(dequantize=True)
         leaves: list[mx.array] = []
         for entry in clone:
             if entry is None:
@@ -6391,30 +6607,70 @@ class CompiledVerifyBank:
                     entry.kv.keys, entry.kv.values, None, entry.raw_keys, entry.pooled
                 )
                 reference_offset = int(entry.kv.offset)
-                candidate_offset = int(candidate_state[pos + 2].item())
-                offsets.append((f"{prefix}.2", reference_offset, candidate_offset))
-                for leaf_idx, axis in ((0, 2), (1, 2), (3, 1), (4, 1)):
-                    ref = reference[leaf_idx]
-                    cand = candidate_state[pos + leaf_idx]
-                    name = f"{prefix}.{leaf_idx}"
-                    divisor = int(entry.ratio) if leaf_idx == 4 else 1
-                    ref_rows = reference_offset // divisor
-                    cand_rows = candidate_offset // divisor
-                    if ref.shape[axis] < ref_rows or cand.shape[axis] < cand_rows:
-                        storage_shortfalls[name] = {
-                            "reason": "live_storage_shortfall",
-                            "reference_storage_rows": int(ref.shape[axis]),
-                            "reference_live_rows": ref_rows,
-                            "candidate_storage_rows": int(cand.shape[axis]),
-                            "candidate_live_rows": cand_rows,
-                        }
-                    ref_index = [slice(None)] * ref.ndim
-                    cand_index = [slice(None)] * cand.ndim
-                    ref_index[axis] = slice(0, ref_rows)
-                    cand_index[axis] = slice(0, cand_rows)
-                    pairs.append(
-                        (name, ref[tuple(ref_index)], cand[tuple(cand_index)])
+                if n_leaves == 7:
+                    candidate_offset = int(candidate_state[pos + 4].item())
+                    offsets.append((f"{prefix}.4", reference_offset, candidate_offset))
+                    cand_rows_kv = min(candidate_offset, int(candidate_state[pos].shape[1]))
+                    ref_dt = entry.kv.keys.dtype
+                    k_cand = (
+                        candidate_state[pos][:, :cand_rows_kv, :].astype(mx.float32)
+                        * candidate_state[pos + 1][:, :cand_rows_kv, None]
+                    ).astype(ref_dt)[None, :, :, :]
+                    v_cand = (
+                        candidate_state[pos + 2][:, :cand_rows_kv, :].astype(mx.float32)
+                        * candidate_state[pos + 3][:, :cand_rows_kv, None]
+                    ).astype(ref_dt)[None, :, :, :]
+                    cand_views = (
+                        (0, 2, k_cand, 1),
+                        (1, 2, v_cand, 1),
+                        (3, 1, candidate_state[pos + 5], 1),
+                        (4, 1, candidate_state[pos + 6], int(entry.ratio)),
                     )
+                    for leaf_idx, axis, cand_leaf, divisor in cand_views:
+                        ref = reference[leaf_idx]
+                        name = f"{prefix}.{leaf_idx}"
+                        ref_rows = reference_offset // divisor
+                        cand_rows = candidate_offset // divisor
+                        if ref.shape[axis] < ref_rows or cand_leaf.shape[axis] < cand_rows:
+                            storage_shortfalls[name] = {
+                                "reason": "live_storage_shortfall",
+                                "reference_storage_rows": int(ref.shape[axis]),
+                                "reference_live_rows": ref_rows,
+                                "candidate_storage_rows": int(cand_leaf.shape[axis]),
+                                "candidate_live_rows": cand_rows,
+                            }
+                        ref_index = [slice(None)] * ref.ndim
+                        cand_index = [slice(None)] * cand_leaf.ndim
+                        ref_index[axis] = slice(0, ref_rows)
+                        cand_index[axis] = slice(0, cand_rows)
+                        pairs.append(
+                            (name, ref[tuple(ref_index)], cand_leaf[tuple(cand_index)])
+                        )
+                else:
+                    candidate_offset = int(candidate_state[pos + 2].item())
+                    offsets.append((f"{prefix}.2", reference_offset, candidate_offset))
+                    for leaf_idx, axis in ((0, 2), (1, 2), (3, 1), (4, 1)):
+                        ref = reference[leaf_idx]
+                        cand = candidate_state[pos + leaf_idx]
+                        name = f"{prefix}.{leaf_idx}"
+                        divisor = int(entry.ratio) if leaf_idx == 4 else 1
+                        ref_rows = reference_offset // divisor
+                        cand_rows = candidate_offset // divisor
+                        if ref.shape[axis] < ref_rows or cand.shape[axis] < cand_rows:
+                            storage_shortfalls[name] = {
+                                "reason": "live_storage_shortfall",
+                                "reference_storage_rows": int(ref.shape[axis]),
+                                "reference_live_rows": ref_rows,
+                                "candidate_storage_rows": int(cand.shape[axis]),
+                                "candidate_live_rows": cand_rows,
+                            }
+                        ref_index = [slice(None)] * ref.ndim
+                        cand_index = [slice(None)] * cand.ndim
+                        ref_index[axis] = slice(0, ref_rows)
+                        cand_index[axis] = slice(0, cand_rows)
+                        pairs.append(
+                            (name, ref[tuple(ref_index)], cand[tuple(cand_index)])
+                        )
             else:
                 for leaf_idx in range(n_leaves):
                     pairs.append(
@@ -7593,6 +7849,11 @@ class CompiledVerifyBank:
                 "deferred_gdn": bool(dispatch.get("deferred_gdn")),
                 "deferred_gdn_rounds": int(dispatch.get("deferred_rounds", 0)),
                 "deferred_gdn_flushes": int(dispatch.get("deferred_flushes", 0)),
+                "kv_layout": (
+                    dispatch["kv_layout"].to_dict()
+                    if isinstance(dispatch.get("kv_layout"), FixedM4KVLayout)
+                    else None
+                ),
             }
         native_site = getattr(self, "_native_site", None)
         if native_site is not None:
@@ -7791,6 +8052,7 @@ class CompiledVerifyBank:
             class_bound=dense,
             dense_answer_rows=answer_rows,
             new_dense_answer=dense and self._spec is None,
+            qsa_kv_int8=self.qsa_kv_int8,
         )
         if dense:
             dense_entries = [entry for entry in cache if isinstance(entry, TensorOffsetKVCache)]
@@ -7929,7 +8191,7 @@ class CompiledVerifyBank:
             meta = (
                 (int(entry.block_size), int(entry.num_blocks))
                 if hasattr(entry, "num_blocks")
-                else ()
+                else (("kv_i8", True) if getattr(entry, "kv_i8", None) is not None else ())
             )
             signature.append((id(entry), type(entry).__name__, meta))
         return tuple(signature)
@@ -7953,6 +8215,17 @@ class CompiledVerifyBank:
                     entry.kv.cache[2],
                     step=entry.kv.step,
                 )
+                twin_i8 = None
+                if getattr(entry, "kv_i8", None) is not None:
+                    from .kernels.qsa_kv_int8_cache import SymInt8KVBank
+
+                    twin_i8 = SymInt8KVBank(
+                        entry.kv_i8.k_i8,
+                        entry.kv_i8.k_sc,
+                        entry.kv_i8.v_i8,
+                        entry.kv_i8.v_sc,
+                        step=entry.kv_i8.step,
+                    )
                 twin = TensorOffsetQSACache(
                     kv,
                     entry.raw_keys,
@@ -7968,6 +8241,8 @@ class CompiledVerifyBank:
                     dense_bucket=entry.dense_bucket,
                     dense_capacity=entry.dense_capacity,
                     indexer_budget=entry.indexer_budget,
+                    kv_i8=twin_i8,
+                    kv_dtype=getattr(entry, "_kv_dtype", None),
                 )
             elif kind == VERIFY_SPEC_KIND_FULL_ATTN:
                 # The twin carries the request's rotary origin like every
@@ -8215,13 +8490,7 @@ class CompiledVerifyBank:
             for idx, kind, n_leaves in spec:
                 entry = shadow[idx]
                 if kind == VERIFY_SPEC_KIND_QSA:
-                    entry.kv.cache[0] = state_in[pos]
-                    entry.kv.cache[1] = state_in[pos + 1]
-                    entry.kv.cache[2] = state_in[pos + 2]
-                    entry.raw_keys = state_in[pos + 3]
-                    entry.pooled = state_in[pos + 4]
-                    for slot in range(len(entry.kv.rollback_state)):
-                        entry.kv.rollback_state[slot] = None
+                    entry.set_state_leaves(state_in[pos : pos + n_leaves])
                     # The rotary origin is re-seeded like every other leaf:
                     # the traced input for an image request, None on the text
                     # trace, never whatever the twin held before.
@@ -8414,13 +8683,7 @@ class CompiledVerifyBank:
         for idx, kind, n_leaves in self._spec or []:
             entry = cache[idx]
             if kind == VERIFY_SPEC_KIND_QSA:
-                entry.kv.cache[0] = state_out[pos]
-                entry.kv.cache[1] = state_out[pos + 1]
-                entry.kv.cache[2] = state_out[pos + 2]
-                entry.raw_keys = state_out[pos + 3]
-                entry.pooled = state_out[pos + 4]
-                for slot in range(len(entry.kv.rollback_state)):
-                    entry.kv.rollback_state[slot] = None
+                entry.set_state_leaves(state_out[pos : pos + n_leaves])
             elif kind == VERIFY_SPEC_KIND_FULL_ATTN:
                 for slot in range(n_leaves):
                     entry.cache[slot] = state_out[pos + slot]
@@ -8448,12 +8711,9 @@ class CompiledVerifyBank:
             if entry is None:
                 continue
             if isinstance(entry, TensorOffsetQSACache):
-                for slot in range(len(entry.kv.cache)):
-                    entry.kv.cache[slot] = None
+                entry.clear_shadow_leaves()
                 for slot in range(len(entry.kv.rollback_state)):
                     entry.kv.rollback_state[slot] = None
-                entry.raw_keys = None
-                entry.pooled = None
                 # A twin holds the traced delta after a trace; like the other
                 # slots it is re-seeded from the inputs before any read.
                 entry.rope_delta = None
@@ -8667,6 +8927,17 @@ class CompiledVerifyBank:
                     _copy_state_leaf(entry.kv.cache[2]),
                     step=entry.kv.step,
                 )
+                twin_i8 = None
+                if getattr(entry, "kv_i8", None) is not None:
+                    from .kernels.qsa_kv_int8_cache import SymInt8KVBank
+
+                    twin_i8 = SymInt8KVBank(
+                        _copy_state_leaf(entry.kv_i8.k_i8),
+                        _copy_state_leaf(entry.kv_i8.k_sc),
+                        _copy_state_leaf(entry.kv_i8.v_i8),
+                        _copy_state_leaf(entry.kv_i8.v_sc),
+                        step=entry.kv_i8.step,
+                    )
                 twin = TensorOffsetQSACache(
                     kv,
                     _copy_state_leaf(entry.raw_keys),
@@ -8684,6 +8955,8 @@ class CompiledVerifyBank:
                     dense_bucket=entry.dense_bucket,
                     dense_capacity=entry.dense_capacity,
                     indexer_budget=entry.indexer_budget,
+                    kv_i8=twin_i8,
+                    kv_dtype=getattr(entry, "_kv_dtype", None),
                 )
             elif kind == VERIFY_SPEC_KIND_FULL_ATTN:
                 # No rotary delta on the reference leg, on purpose: the eager

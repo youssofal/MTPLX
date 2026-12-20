@@ -14,9 +14,10 @@ import numpy as np
 from mtplx.cache_state import CacheSnapshot
 
 # v3 added interior recurrent boundaries; v4 adds optional reply_fold_snapshots
-# and preserves mixed int/str keys inside boundary_aux_state. Legacy v3 specs
-# without codec_version or reply_fold_snapshots decode cleanly.
-CODEC_SCHEMA_VERSION = 4
+# and preserves mixed int/str keys inside boundary_aux_state; v5 adds axis-1
+# sequence blocking and partial-prefix decode for 6-leaf sym-INT8 QSA KV layers.
+# Legacy v3/v4 specs without codec_version or qsa_layout decode cleanly.
+CODEC_SCHEMA_VERSION = 5
 LEGACY_CODEC_SCHEMA_VERSION = 3
 
 
@@ -143,20 +144,41 @@ def _mix32(bits: Any) -> Any:
     return h ^ (h >> mx.array(16, dtype=mx.uint32))
 
 
-def content_fingerprints(value: Any, *, rows: int | None = None) -> list[int] | None:
+def _is_qsa_sym_int8_state_tuple(value: Any) -> bool:
+    """True when ``value`` is a 6-leaf sym-INT8 ``QSACache.state`` tuple."""
+    if not isinstance(value, tuple) or len(value) != 6:
+        return False
+    k_i8, k_sc, v_i8, v_sc, _raw, _pooled = value
+    return (
+        isinstance(k_i8, mx.array)
+        and isinstance(k_sc, mx.array)
+        and isinstance(v_i8, mx.array)
+        and isinstance(v_sc, mx.array)
+        and k_i8.ndim == 3
+        and v_i8.ndim == 3
+        and k_sc.ndim == 2
+        and v_sc.ndim == 2
+        and k_i8.dtype == mx.int8
+        and v_i8.dtype == mx.int8
+        and k_sc.dtype == mx.float32
+        and v_sc.dtype == mx.float32
+        and tuple(int(d) for d in k_i8.shape[:2]) == tuple(int(d) for d in k_sc.shape)
+        and tuple(int(d) for d in v_i8.shape[:2]) == tuple(int(d) for d in v_sc.shape)
+        and int(k_i8.shape[1]) == int(v_i8.shape[1])
+    )
+
+
+def content_fingerprints(
+    value: Any,
+    *,
+    rows: int | None = None,
+    axis: int = 2,
+) -> list[int] | None:
     """64-bit content fingerprints of a tensor, computed on the GPU.
 
     With ``rows`` set, one fingerprint per consecutive ``rows``-slice along
-    axis 2 (only full slices; the caller passes the full-block prefix);
-    without it, one fingerprint for the whole tensor. The fingerprint reads
-    the raw bits (an unsigned view, so -0.0/+0.0 and NaN payloads differ)
-    and folds them into two position-weighted sums modulo 2**32: one linear,
-    one over the bits after a non-linear 32-bit mixer. Integer arithmetic
-    makes it exact and order-independent; a single changed element always
-    changes the linear sum (odd weights). The mixer replaces an earlier
-    squared-bits term that was blind to sign flips (b*b == (-b)*(-b) for the
-    top bit), so an even number of float32 sign flips collided. Returns None for dtypes without a same-size unsigned
-    view (e.g. 8-byte types), which then take the normal copy path.
+    ``axis`` (default axis 2; axis 1 for sym-INT8 QSA KV leaves); without it,
+    one fingerprint for the whole tensor.
     """
     view_dtype = _UINT_VIEW_BY_ITEMSIZE.get(int(value.dtype.size))
     if view_dtype is None:
@@ -166,16 +188,15 @@ def content_fingerprints(value: Any, *, rows: int | None = None) -> list[int] | 
         blocks = 1
         flat = value.reshape(1, -1)
     else:
-        if len(shape) < 3 or rows <= 0 or shape[2] % rows:
+        ax = int(axis)
+        if ax < 0 or ax >= len(shape) or rows <= 0 or shape[ax] % rows:
             return None
-        blocks = shape[2] // rows
+        blocks = shape[ax] // rows
         if blocks == 0:
             return []
-        inner = rows
-        for dim in shape[3:]:
-            inner *= dim
-        flat = value.reshape(shape[0], shape[1], blocks, inner)
-        flat = flat.transpose(2, 0, 1, 3).reshape(blocks, -1)
+        outer = int(math.prod(shape[:ax])) if ax > 0 else 1
+        inner = rows * (int(math.prod(shape[ax + 1 :])) if ax + 1 < len(shape) else 1)
+        flat = value.reshape(outer, blocks, inner).transpose(1, 0, 2).reshape(blocks, -1)
     bits = flat.view(view_dtype).astype(mx.uint32)
     width = int(bits.shape[1])
     index = mx.arange(width, dtype=mx.uint32)
@@ -223,6 +244,7 @@ class TreeCodec:
         # report the longest one. A stall is then named by its own counters
         # instead of being inferred from a watchdog line.
         self.on_unit = on_unit
+        self._seq_axis_override: int | None = None
 
     def _materialize(self, kind: str, array: Any) -> bytes:
         """One bounded unit: evaluate ``array``, copy it to host bytes, report
@@ -245,11 +267,17 @@ class TreeCodec:
         self._check_abort()
         return raw
 
-    def _fingerprints(self, value: Any, *, rows: int | None) -> list[int] | None:
+    def _fingerprints(
+        self,
+        value: Any,
+        *,
+        rows: int | None,
+        axis: int = 2,
+    ) -> list[int] | None:
         """One bounded unit like _materialize: a single GPU reduction over
         ``value``, reported to on_unit, followed by the abort check."""
         started = time.perf_counter()
-        fps = content_fingerprints(value, rows=rows)
+        fps = content_fingerprints(value, rows=rows, axis=axis)
         observer = self.on_unit
         if observer is not None:
             try:
@@ -292,6 +320,20 @@ class TreeCodec:
         if isinstance(value, mx.array):
             return self._encode_tensor(value)
         if isinstance(value, tuple):
+            if _is_qsa_sym_int8_state_tuple(value):
+                prev_axis = self._seq_axis_override
+                items = []
+                try:
+                    for idx, item in enumerate(value):
+                        self._seq_axis_override = 1 if idx < 5 else None
+                        items.append(self.encode(item))
+                finally:
+                    self._seq_axis_override = prev_axis
+                return {
+                    "kind": "tuple",
+                    "qsa_layout": "qsa_sym_int8_v1",
+                    "items": items,
+                }
             return {"kind": "tuple", "items": [self.encode(item) for item in value]}
         if isinstance(value, list):
             return {"kind": "list", "items": [self.encode(item) for item in value]}
@@ -312,8 +354,14 @@ class TreeCodec:
         # slice of bounded size.
         dtype = _dtype_name(value.dtype)
         shape = [int(dim) for dim in value.shape]
-        if len(shape) >= 3 and shape[2] >= self.block_size * 2:
-            return self._encode_tensor_blocks(value, dtype=dtype, shape=shape)
+        seq_axis = self._seq_axis_override
+        if seq_axis is not None:
+            if seq_axis < len(shape) and shape[seq_axis] >= self.block_size * 2:
+                return self._encode_tensor_blocks(
+                    value, dtype=dtype, shape=shape, axis=seq_axis
+                )
+        elif len(shape) >= 3 and shape[2] >= self.block_size * 2:
+            return self._encode_tensor_blocks(value, dtype=dtype, shape=shape, axis=2)
         name = f"tensor_{self._next_tensor_id:08d}"
         self._next_tensor_id += 1
         if (
@@ -328,22 +376,28 @@ class TreeCodec:
                 hit = self.reuse.get(key)
                 if hit is not None:
                     self.reused[name] = dict(hit)
-                    return {
+                    out_spec: dict[str, Any] = {
                         "kind": "tensor",
                         "name": name,
                         "dtype": dtype,
                         "shape": list(shape),
                         "nbytes": int(hit["nbytes"]),
                     }
+                    if seq_axis is not None:
+                        out_spec["seq_axis"] = int(seq_axis)
+                    return out_spec
         raw = self._tensor_bytes(value, shape)
         self.tensors[name] = raw
-        return {
+        out_spec = {
             "kind": "tensor",
             "name": name,
             "dtype": dtype,
             "shape": [int(dim) for dim in value.shape],
             "nbytes": len(raw),
         }
+        if seq_axis is not None:
+            out_spec["seq_axis"] = int(seq_axis)
+        return out_spec
 
     def _tensor_bytes(self, value: Any, shape: list[int]) -> bytes:
         """Row-major bytes of a tensor stored as ONE blob, captured in units
@@ -383,8 +437,9 @@ class TreeCodec:
         *,
         dtype: str,
         shape: list[int],
+        axis: int = 2,
     ) -> dict[str, Any]:
-        axis = 2
+        axis = int(axis)
         blocks: list[dict[str, Any]] = []
         total = 0
         block_fps: list[int] | None = None
@@ -394,7 +449,7 @@ class TreeCodec:
                 slices = [slice(None)] * len(shape)
                 slices[axis] = slice(0, full)
                 block_fps = self._fingerprints(
-                    value[tuple(slices)], rows=self.block_size
+                    value[tuple(slices)], rows=self.block_size, axis=axis
                 )
         for start in range(0, shape[axis], self.block_size):
             # No check here: _encode_tensor checked before the first block and
@@ -511,7 +566,7 @@ class _StagingTreeCodec(TreeCodec):
         buf_idx = len(self.buffers)
         self.buffers.append(raw)
         self.total_nbytes += len(raw)
-        return {
+        spec: dict[str, Any] = {
             "kind": "staged_tensor",
             "buf_idx": buf_idx,
             "dtype": dtype,
@@ -519,6 +574,9 @@ class _StagingTreeCodec(TreeCodec):
             "itemsize": itemsize,
             "nbytes": len(raw),
         }
+        if self._seq_axis_override is not None:
+            spec["seq_axis"] = int(self._seq_axis_override)
+        return spec
 
 
 def _normalize_reply_fold_map(
@@ -720,8 +778,16 @@ def encode_staged_payload(
         dtype = str(node["dtype"])
         shape = [int(dim) for dim in node["shape"]]
         itemsize = int(node["itemsize"])
-        if len(shape) >= 3 and shape[2] >= block_size * 2:
-            axis = 2
+        seq_axis_override = node.get("seq_axis")
+        block_axis: int | None = None
+        if seq_axis_override is not None:
+            ax = int(seq_axis_override)
+            if ax < len(shape) and shape[ax] >= block_size * 2:
+                block_axis = ax
+        elif len(shape) >= 3 and shape[2] >= block_size * 2:
+            block_axis = 2
+        if block_axis is not None:
+            axis = block_axis
             seq_len = shape[axis]
             outer = int(math.prod(shape[:axis]))
             inner = int(itemsize * math.prod(shape[axis + 1 :]))
@@ -777,13 +843,16 @@ def encode_staged_payload(
         tensors[name] = raw
         if consume:
             buffers[buf_idx] = None
-        return {
+        out_spec = {
             "kind": "tensor",
             "name": name,
             "dtype": dtype,
             "shape": shape,
             "nbytes": len(raw),
         }
+        if seq_axis_override is not None:
+            out_spec["seq_axis"] = int(seq_axis_override)
+        return out_spec
 
     def _walk_node(node: Any) -> Any:
         if not isinstance(node, dict):
@@ -792,10 +861,13 @@ def encode_staged_payload(
         if kind == "staged_tensor":
             return _slice_staged_tensor(node)
         if kind in {"tuple", "list"}:
-            return {
+            out = {
                 "kind": kind,
                 "items": [_walk_node(item) for item in node.get("items", ())],
             }
+            if "qsa_layout" in node:
+                out["qsa_layout"] = str(node["qsa_layout"])
+            return out
         if kind == "dict":
             return {
                 "kind": "dict",
@@ -1066,10 +1138,12 @@ def decode_payload_prefix(
             prefix_len=cache_prefix_len,
         ),
         # Restoring a partial tensor state must not reinstate the original
-        # full-prefix offset.  Real attention cache state setters derive the
+        # full-prefix offset. Real attention cache state setters derive the
         # offset from the truncated tensors; recurrent meta is restored from
-        # the selected boundary below.
-        meta_states=_none_tree_like(cache_spec["meta_states"]),
+        # the selected boundary below. Sym-INT8 QSA meta carries only
+        # (tag, dtype_name, step) with no offset, so preserve it across
+        # partial restores to keep BF16 vs FP16 intact.
+        meta_states=_prefix_meta_states_like(cache_spec["meta_states"], read_tensor),
     )
     mtp_spec = spec.get("mtp_history_snapshot")
     mtp_history_snapshot = None
@@ -1331,6 +1405,22 @@ def _none_tree_like(spec: Any) -> Any:
     return None
 
 
+def _prefix_meta_states_like(spec: Any, read_tensor: Callable[[str], bytes]) -> Any:
+    """Blank offset-bearing layer meta_states to ``None`` while preserving
+    offset-free layout tags like ``qsa_sym_int8_v1`` across partial restores."""
+    kind = spec.get("kind") if isinstance(spec, dict) else None
+    if kind not in {"tuple", "list"}:
+        return None
+    out = []
+    for item in spec.get("items") or []:
+        vals = _flat_string_sequence(item)
+        if vals and vals[0] == "qsa_sym_int8_v1":
+            out.append(decode_tree(item, read_tensor))
+        else:
+            out.append(None)
+    return tuple(out) if kind == "tuple" else out
+
+
 def _decode_cache_states_prefix(
     states_spec: Any,
     boundary_states_spec: Any,
@@ -1369,9 +1459,18 @@ def _decode_tree_prefix(
 ) -> Any:
     kind = spec.get("kind") if isinstance(spec, dict) else None
     if kind == "tuple":
+        items = spec.get("items") or []
+        if spec.get("qsa_layout") == "qsa_sym_int8_v1" and prefix_len is not None and len(items) == 6:
+            decoded_items = [
+                _decode_tree_prefix(items[idx], read_tensor, prefix_len=prefix_len)
+                for idx in range(5)
+            ]
+            pooled_item = None if int(prefix_len) <= 0 else decode_tree(items[5], read_tensor)
+            decoded_items.append(pooled_item)
+            return tuple(decoded_items)
         return tuple(
             _decode_tree_prefix(item, read_tensor, prefix_len=prefix_len)
-            for item in spec.get("items") or []
+            for item in items
         )
     if kind == "list":
         return [
@@ -1388,6 +1487,15 @@ def _decode_tree_prefix(
         return _decode_tensor_blocks(
             spec, read_tensor, prefix_len=prefix_len
         )
+    if kind == "tensor" and prefix_len is not None and "seq_axis" in spec:
+        arr = _decode_tensor(spec, read_tensor)
+        axis = int(spec["seq_axis"])
+        limit = max(0, int(prefix_len))
+        if axis < int(arr.ndim) and int(arr.shape[axis]) > limit:
+            slices = [slice(None)] * int(arr.ndim)
+            slices[axis] = slice(0, limit)
+            arr = arr[tuple(slices)]
+        return arr
     return decode_tree(spec, read_tensor)
 
 
@@ -1493,7 +1601,13 @@ def _decode_tensor_blocks(
         shape = tuple(int(dim) for dim in spec.get("shape") or [])
         if limit is not None and axis < len(shape):
             shape = (*shape[:axis], min(limit, shape[axis]), *shape[axis + 1 :])
-        return mx.zeros(shape)
+        dtype_name = str(spec.get("dtype", "float32"))
+        empty_dtype = (
+            mx.bfloat16
+            if dtype_name == "bfloat16"
+            else _NUMPY_TO_MLX_DTYPE.get(dtype_name, mx.float32)
+        )
+        return mx.zeros(shape, dtype=empty_dtype)
     arr = mx.concatenate(chunks, axis=axis)
     shape = tuple(int(dim) for dim in spec.get("shape") or [])
     if limit is not None and axis < len(shape):

@@ -6404,6 +6404,16 @@ class QSACache:
         # materializes the pending capacity with the actual projected dtype.
         self._reserved_raw_capacity = 0
         self._reserved_pooled_capacity = 0
+        # Optional symmetric INT8 KV bank (SymInt8KVBank) for S-Mode QSA layers.
+        # Strictly None in default Lossless BF16/FP16 mode and on dense batches.
+        self.kv_i8: Any = None
+        self._kv_dtype: Any = None
+
+    requires_restore_meta = True
+
+    @property
+    def uses_kv_int8(self) -> bool:
+        return self.kv_i8 is not None
 
     @property
     def offset(self) -> int:
@@ -6865,7 +6875,12 @@ class QSACache:
             else mx.take(tree_positions3, idx_arr, axis=-1)
         )
         self.write_raw(sel_raw, positions3=sel_pos3)
-        self.kv.update_and_fetch(sel_k, sel_v)
+        if self.kv_i8 is not None:
+            pos0 = int(self.kv.offset)
+            self.kv_i8.append(sel_k, sel_v, pos0)
+            self.kv.offset = pos0 + int(sel_k.shape[2])
+        else:
+            self.kv.update_and_fetch(sel_k, sel_v)
         if indexer is not None:
             indexer._extend_pooled(self, int(self.kv.offset))
         _v3_route_count("qsa_atomic_path_commit")
@@ -6937,30 +6952,83 @@ class QSACache:
 
     @property
     def nbytes(self) -> int:
-        total = self.kv.nbytes
+        total = self.kv.nbytes + (self.kv_i8.nbytes if self.kv_i8 is not None else 0)
         for buffer in (self.raw_keys, self.pooled, self.pooled_f32_t):
             if buffer is not None:
                 total += buffer.nbytes
         return total
 
     @property
+    def meta_state(self) -> tuple[str, ...] | None:
+        if self.kv_i8 is None:
+            return None
+        dtype_name = "float16" if self._kv_dtype == mx.float16 else "bfloat16"
+        return ("qsa_sym_int8_v1", dtype_name, str(int(self.step)))
+
+    @meta_state.setter
+    def meta_state(self, value: Any) -> None:
+        if value is None:
+            self._kv_dtype = None
+            return
+        if not isinstance(value, (tuple, list)) or len(value) < 2:
+            raise ValueError(f"invalid QSACache.meta_state: {value!r}")
+        tag = str(value[0])
+        if tag != "qsa_sym_int8_v1":
+            raise ValueError(f"unsupported QSACache.meta_state tag: {tag!r}")
+        dtype_name = str(value[1]).strip().lower()
+        if dtype_name == "float16":
+            self._kv_dtype = mx.float16
+        elif dtype_name == "bfloat16":
+            self._kv_dtype = mx.bfloat16
+        else:
+            raise ValueError(f"unsupported QSACache INT8 kv_dtype: {dtype_name!r}")
+        if len(value) >= 3:
+            step = int(value[2])
+            if step >= 1:
+                self.step = step
+                if self.kv_i8 is not None:
+                    self.kv_i8.step = step
+
+    @property
     def state(self):
-        off = self.kv.offset
+        off = int(self.kv.offset)
         nb = min(self.pooled_len, off // self.ratio)
         raw = None if self.raw_keys is None else self.raw_keys[:, :off, :]
         pooled = None if self.pooled is None or nb == 0 else self.pooled[:, :nb, :]
+        if self.kv_i8 is not None:
+            return (
+                self.kv_i8.k_i8[:, :off, :],
+                self.kv_i8.k_sc[:, :off],
+                self.kv_i8.v_i8[:, :off, :],
+                self.kv_i8.v_sc[:, :off],
+                raw,
+                pooled,
+            )
         return (*self.kv.state, raw, pooled)
 
     @state.setter
     def state(self, v):
-        if len(v) != 4:
+        if len(v) == 6:
+            from mtplx.kernels.qsa_kv_int8_cache import SymInt8KVBank
+
+            k_i8, k_sc, v_i8, v_sc, raw, pooled = v
+            self.kv_i8 = SymInt8KVBank(k_i8, k_sc, v_i8, v_sc, step=self.step)
+            self.kv.keys = None
+            self.kv.values = None
+            self.kv.offset = int(k_i8.shape[1])
+            if self._kv_dtype is None:
+                self._kv_dtype = raw.dtype if isinstance(raw, mx.array) else mx.bfloat16
+        elif len(v) == 4:
+            keys, values, raw, pooled = v
+            self.kv_i8 = None
+            self._kv_dtype = None
+            self.kv.state = (keys, values)
+        else:
             raise ValueError(
-                "QSACache.state expects (keys, values, raw_keys, pooled); got "
-                f"{len(v)} leaves — a session snapshot from an older build; "
-                "drop it and re-prefill"
+                "QSACache.state expects 4 dense leaves (keys, values, raw_keys, pooled) "
+                "or 6 sym-INT8 leaves (k_i8, k_sc, v_i8, v_sc, raw_keys, pooled); got "
+                f"{len(v)} leaves"
             )
-        keys, values, raw, pooled = v
-        self.kv.state = (keys, values)
         self.raw_keys = raw
         self.pooled = pooled
         # The valid pooled blocks are those the restored KV covers. A snapshot
@@ -6971,10 +7039,9 @@ class QSACache:
         self.pooled_len = (
             0
             if pooled is None
-            else min(pooled.shape[1], self.kv.offset // self.ratio)
+            else min(pooled.shape[1], int(self.kv.offset) // self.ratio)
         )
         # Derived mirror: rebuilt lazily on the first pooled_f32_view read.
-        # Restored snapshots stay 4-leaf — the state contract is unchanged.
         self.pooled_f32_t = None
         self._invalidate_rot8_adapters(from_block=0)
         self.position_ids = None
@@ -9813,6 +9880,67 @@ def _qsa_blocks_to_dense_mask(
     return ((token_selected | tail) & causal)[None, None]
 
 
+def _qsa_blocks_to_token_lists(
+    block_ids: mx.array,
+    block_valid: mx.array,
+    *,
+    pos_start: int,
+    total_tokens: int,
+    compress_ratio: int,
+) -> tuple[mx.array, mx.array]:
+    """Expand per-row block selections + causal tail into ``(tok_idx, tok_ok)``."""
+    rows = int(block_ids.shape[0])
+    ratio = max(1, int(compress_ratio))
+    logical_blocks = int(total_tokens) // ratio
+    qpos = mx.arange(int(pos_start), int(pos_start) + rows, dtype=mx.int32)
+    complete_for_row = (qpos + 1) // ratio
+    in_range = (
+        (block_ids >= 0)
+        & (block_ids < logical_blocks)
+        & (block_ids < complete_for_row[:, None])
+    )
+    valid_blk = block_valid.astype(mx.bool_) & in_range
+    sub = mx.arange(ratio, dtype=mx.int32)
+    blk_tok = (
+        block_ids[:, :, None].astype(mx.int32) * ratio + sub[None, None, :]
+    ).reshape(rows, -1)
+    blk_ok = mx.repeat(valid_blk, ratio, axis=1) & (blk_tok <= qpos[:, None])
+    tail_start = complete_for_row * ratio
+    tail_tok = tail_start[:, None] + sub[None, :]
+    tail_ok = (tail_tok <= qpos[:, None]) & (tail_tok < int(total_tokens))
+    tok_idx = mx.concatenate([blk_tok, tail_tok], axis=1)
+    tok_ok = mx.concatenate([blk_ok, tail_ok], axis=1)
+    safe_idx = mx.where(tok_ok, tok_idx, mx.zeros_like(tok_idx))
+    return safe_idx, tok_ok
+
+
+def _qsa_single_row_blocks_to_token_lists(
+    blk_ids: mx.array,
+    tail_start: int,
+    total_tokens: int,
+    compress_ratio: int,
+) -> tuple[mx.array, mx.array]:
+    """Expand a 1D block-id vector + trailing ``[tail_start, total_tokens)`` to ``[1, K]``."""
+    ratio = max(1, int(compress_ratio))
+    t_start = max(0, min(int(tail_start), int(total_tokens)))
+    max_blk = t_start // ratio
+    flat_blk = blk_ids.reshape(-1).astype(mx.int32)
+    valid_blk = (flat_blk >= 0) & (flat_blk < max_blk)
+    sub = mx.arange(ratio, dtype=mx.int32)
+    blk_tok = (flat_blk[:, None] * ratio + sub[None, :]).reshape(1, -1)
+    blk_ok = mx.repeat(valid_blk, ratio, axis=0).reshape(1, -1)
+    if t_start < int(total_tokens):
+        tail_tok = mx.arange(t_start, int(total_tokens), dtype=mx.int32).reshape(1, -1)
+        tail_ok = mx.ones_like(tail_tok, dtype=mx.bool_)
+        tok_idx = mx.concatenate([blk_tok, tail_tok], axis=1)
+        tok_ok = mx.concatenate([blk_ok, tail_ok], axis=1)
+    else:
+        tok_idx = blk_tok
+        tok_ok = blk_ok
+    safe_idx = mx.where(tok_ok, tok_idx, mx.zeros_like(tok_idx))
+    return safe_idx, tok_ok
+
+
 def _qsa_batched_rows_gather_attention_fallback(
     q: mx.array,
     bank_k: mx.array,
@@ -10239,15 +10367,23 @@ class Attention(nn.Module):
             # A fixed bank's leaves are inputs and outputs of every compiled
             # replay, so they never build a backlog; see the helper.
             k = _after_index_block_writes(k, cache)
-        kv_i8 = getattr(cache, "kv_i8", None) if fixed else None
+        kv_i8 = getattr(cache, "kv_i8", None)
         if kv_i8 is not None:
+            if not fixed and hasattr(cache, "_growth_rows"):
+                need_rows = int(pos_start) + int(S)
+                if need_rows > kv_i8.capacity:
+                    target_cap = cache._growth_rows(need_rows, kv_i8.capacity, 0)
+                    cache.kv_i8 = kv_i8.with_capacity(target_cap, valid_len=int(pos_start))
+                    kv_i8 = cache.kv_i8
             kv_i8.append(k, v, pos_start)
             cache.kv.offset = pos_start + S
+            if not fixed and hasattr(cache, "_kv_dtype"):
+                cache._kv_dtype = k.dtype
             if _QSA_HISTORY_ONLY.get():
                 # Draft-head history append: the cache holds this chunk now, and
                 # the caller evaluates the cache arrays instead of an output.
                 return None
-            T = int(cache.capacity)
+            T = int(cache.capacity) if fixed else int(cache.kv.offset)
             k = None
             v = None
         else:
@@ -10359,16 +10495,43 @@ class Attention(nn.Module):
             from mtplx.kernels import launch_cuts, qsa_draft_rows
 
             _, blk_ids, tail_start = sel_mask
-            keys, values = cache.kv.keys, cache.kv.values
-            if qsa_draft_rows.serves(q, keys, values, int(T)):
-                launch_cuts.engaged(qsa_draft_rows.CUT)
-                out = qsa_draft_rows.attention(
-                    q, keys, values, blk_ids, tail_start, int(T), self.scale,
-                    ratio=self.indexer.ratio,
+            if kv_i8 is not None and B == 1 and int(S) == 1 and not self.training and _is_gpu_metal_context():
+                from mtplx.kernels.kv_int8_nax_attend import kv_int8_nax_attend_tokens
+
+                tok_idx, tok_ok = _qsa_single_row_blocks_to_token_lists(
+                    blk_ids, int(tail_start), int(T), self.indexer.ratio
                 )
+                fuse_gate = gate_heads is not None and gate_heads.dtype == q.dtype
+                out = kv_int8_nax_attend_tokens(
+                    q,
+                    kv_i8.k_i8,
+                    kv_i8.k_sc,
+                    kv_i8.v_i8,
+                    kv_i8.v_sc,
+                    tok_idx,
+                    tok_ok,
+                    scale=self.scale,
+                    kv_len=pos_start,
+                    kv_len_bias=S,
+                    gate=gate_heads if fuse_gate else None,
+                )
+                launch_cuts.engaged("kv_int8_nax_attend")
+                if fuse_gate:
+                    return _linear(self.o_proj, out.reshape(B, S, -1))
                 return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
-            launch_cuts.declined(qsa_draft_rows.CUT, "layout")
-            sel_mask = qsa_draft_rows.dense_mask(blk_ids, tail_start, int(T), self.indexer.ratio)
+            if kv_i8 is not None:
+                sel_mask = qsa_draft_rows.dense_mask(blk_ids, tail_start, int(T), self.indexer.ratio)
+            else:
+                keys, values = cache.kv.keys, cache.kv.values
+                if qsa_draft_rows.serves(q, keys, values, int(T)):
+                    launch_cuts.engaged(qsa_draft_rows.CUT)
+                    out = qsa_draft_rows.attention(
+                        q, keys, values, blk_ids, tail_start, int(T), self.scale,
+                        ratio=self.indexer.ratio,
+                    )
+                    return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+                launch_cuts.declined(qsa_draft_rows.CUT, "layout")
+                sel_mask = qsa_draft_rows.dense_mask(blk_ids, tail_start, int(T), self.indexer.ratio)
 
         if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "flash":
             # Block-sparse flash attention over the indexer's exact visible
@@ -10381,31 +10544,61 @@ class Attention(nn.Module):
             )
 
             _, blk_idx, tail_start = sel_mask
-            q_row = q.reshape(self.n_heads, self.head_dim)
-            if qsa_flash_skip_supported(
-                q_row,
-                cache.kv.keys,
-                cache.kv.values,
-                compress_ratio=self.indexer.ratio,
-            ):
-                out = qsa_flash_skip(
+            if kv_i8 is not None and B == 1 and int(S) == 1 and not self.training and _is_gpu_metal_context():
+                from mtplx.kernels import launch_cuts
+                from mtplx.kernels.kv_int8_nax_attend import kv_int8_nax_attend_tokens
+
+                tok_idx, tok_ok = _qsa_single_row_blocks_to_token_lists(
+                    blk_idx, int(tail_start), int(T), self.indexer.ratio
+                )
+                fuse_gate = gate_heads is not None and gate_heads.dtype == q.dtype
+                out = kv_int8_nax_attend_tokens(
+                    q,
+                    kv_i8.k_i8,
+                    kv_i8.k_sc,
+                    kv_i8.v_i8,
+                    kv_i8.v_sc,
+                    tok_idx,
+                    tok_ok,
+                    scale=self.scale,
+                    kv_len=pos_start,
+                    kv_len_bias=S,
+                    gate=gate_heads if fuse_gate else None,
+                )
+                launch_cuts.engaged("kv_int8_nax_attend")
+                if fuse_gate:
+                    return _linear(self.o_proj, out.reshape(B, S, -1))
+                return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+            if kv_i8 is not None:
+                from mtplx.kernels import qsa_draft_rows
+
+                sel_mask = qsa_draft_rows.dense_mask(blk_idx, tail_start, int(T), self.indexer.ratio)
+            else:
+                q_row = q.reshape(self.n_heads, self.head_dim)
+                if qsa_flash_skip_supported(
                     q_row,
                     cache.kv.keys,
                     cache.kv.values,
-                    blk_idx,
-                    T,
-                    tail_start,
-                    self.scale,
                     compress_ratio=self.indexer.ratio,
+                ):
+                    out = qsa_flash_skip(
+                        q_row,
+                        cache.kv.keys,
+                        cache.kv.values,
+                        blk_idx,
+                        T,
+                        tail_start,
+                        self.scale,
+                        compress_ratio=self.indexer.ratio,
+                    )
+                    out = out.reshape(B, S, -1)
+                    return _linear(self.o_proj, attention_gate(out, gate))
+                _note_demotion(
+                    "qwen4_kernel_capability_fallback",
+                    f"qsa_flash_skip declined Hq={self.n_heads}, Hkv={self.n_kv_heads}, "
+                    f"HD={self.head_dim}, ratio={self.indexer.ratio}",
                 )
-                out = out.reshape(B, S, -1)
-                return _linear(self.o_proj, attention_gate(out, gate))
-            _note_demotion(
-                "qwen4_kernel_capability_fallback",
-                f"qsa_flash_skip declined Hq={self.n_heads}, Hkv={self.n_kv_heads}, "
-                f"HD={self.head_dim}, ratio={self.indexer.ratio}",
-            )
-            sel_mask = None
+                sel_mask = None
 
         if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "flash_prefill":
             # Large-S prefill consumes compact per-row block selections
@@ -10418,119 +10611,181 @@ class Attention(nn.Module):
             )
 
             _, block_ids, block_valid = sel_mask
-            if os.environ.get("MTPLX_QWEN4_PREFILL_SELECT_STATS"):
-                # Diagnostic only (mtplx.kernels.prefill_select_stats): how
-                # much neighbouring rows' selections overlap.  Never a speed run.
-                from mtplx.kernels import prefill_select_stats
-
-                prefill_select_stats.note(
-                    block_ids, block_valid, pos_start=pos_start, total_tokens=T
-                )
-
-            def _qsa_flash_supported() -> bool:
-                if not _qsa_prefill_flash_attention_enabled(S, T):
-                    return False
-                from mtplx.kernels import qsa_nax_half2
-
-                if qsa_nax_half2.qsa_nax_half2_supported(
-                    q,
-                    cache.kv.keys,
-                    cache.kv.values,
-                    compress_ratio=self.indexer.ratio,
-                    check_device=True,
-                ):
-                    return True
-                return bool(
-                    qsa_prefill_flash_supported(
-                        q,
-                        cache.kv.keys,
-                        cache.kv.values,
-                        block_ids,
-                        block_valid,
-                        pos_start=pos_start,
-                        total_tokens=T,
-                        scale=self.scale,
-                        compress_ratio=self.indexer.ratio,
+            if kv_i8 is not None:
+                if B == 1 and not self.training and _is_gpu_metal_context():
+                    from mtplx.kernels import launch_cuts
+                    from mtplx.kernels.kv_int8_nax_attend import (
+                        MAX_Q_LEN,
+                        kv_int8_nax_attend_tokens,
                     )
-                )
 
-            def _qsa_flash_call():
-                if os.environ.get("MTPLX_QWEN4_PREFILL_SPARSE_GROUPS"):
-                    # Groups of neighbouring rows from the union of their
-                    # blocks (mtplx.kernels.prefill_sparse_groups, class C,
-                    # off unless the switch names a group size); it declines
-                    # with None and the per-row kernel below serves.
-                    from mtplx.kernels import prefill_sparse_groups
-
-                    grouped = prefill_sparse_groups.attend(
-                        q,
-                        cache.kv.keys,
-                        cache.kv.values,
-                        block_ids,
-                        block_valid,
-                        pos_start=pos_start,
-                        total_tokens=T,
-                        scale=self.scale,
-                    )
-                    if grouped is not None:
-                        return grouped
-                if os.environ.get("MTPLX_QWEN4_PREFILL_ATTENTION_DUMP"):
-                    # Diagnostic only: write this call's inputs for an offline
-                    # comparison of the lanes (mtplx.kernels.qsa_prefill_dump).
-                    from mtplx.kernels import qsa_prefill_dump
-
-                    qsa_prefill_dump.write(
-                        q,
-                        cache.kv.keys,
-                        cache.kv.values,
-                        block_ids,
-                        block_valid,
-                        pos_start=pos_start,
-                        total_tokens=T,
-                        scale=self.scale,
-                    )
-                from mtplx.kernels import qsa_nax_half2, qsa_rows_attend
-
-                if qsa_nax_half2.qsa_nax_half2_supported(
-                    q,
-                    cache.kv.keys,
-                    cache.kv.values,
-                    compress_ratio=self.indexer.ratio,
-                    check_device=True,
-                ):
-                    return qsa_nax_half2.qsa_nax_half2(
-                        q,
-                        cache.kv.keys,
-                        cache.kv.values,
-                        block_ids,
-                        block_valid,
-                        pos_start=pos_start,
-                        total_tokens=T,
-                        scale=self.scale,
-                        compress_ratio=self.indexer.ratio,
-                        paired=qsa_rows_attend.paired_prefill_override(),
-                    )
-                return qsa_prefill_flash(
-                    q,
-                    cache.kv.keys,
-                    cache.kv.values,
+                    chunks: list[mx.array] = []
+                    tile_rows = max(1, int(MAX_Q_LEN))
+                    for s0 in range(0, int(S), tile_rows):
+                        s1 = min(int(S), s0 + tile_rows)
+                        tok_idx, tok_ok = _qsa_blocks_to_token_lists(
+                            block_ids[s0:s1],
+                            block_valid[s0:s1],
+                            pos_start=int(pos_start) + s0,
+                            total_tokens=int(T),
+                            compress_ratio=self.indexer.ratio,
+                        )
+                        chunks.append(
+                            kv_int8_nax_attend_tokens(
+                                q[:, :, s0:s1, :],
+                                kv_i8.k_i8,
+                                kv_i8.k_sc,
+                                kv_i8.v_i8,
+                                kv_i8.v_sc,
+                                tok_idx,
+                                tok_ok,
+                                scale=self.scale,
+                                kv_len=int(T),
+                                kv_len_bias=0,
+                            )
+                        )
+                    launch_cuts.engaged("kv_int8_nax_attend")
+                    out = chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=2)
+                    out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
+                    return _linear(self.o_proj, attention_gate(out, gate))
+                sel_mask = _qsa_blocks_to_dense_mask(
                     block_ids,
                     block_valid,
-                    pos_start=pos_start,
-                    total_tokens=T,
-                    scale=self.scale,
+                    pos_start=int(pos_start),
+                    total_tokens=int(T),
                     compress_ratio=self.indexer.ratio,
                 )
+            else:
+                if os.environ.get("MTPLX_QWEN4_PREFILL_SELECT_STATS"):
+                    # Diagnostic only (mtplx.kernels.prefill_select_stats): how
+                    # much neighbouring rows' selections overlap.  Never a speed run.
+                    from mtplx.kernels import prefill_select_stats
 
-            def _qsa_direct_supported() -> bool:
-                if not _qsa_prefill_direct_attention_enabled(S, T):
-                    return False
-                from mtplx.kernels.qsa_prefill_direct import (
-                    qsa_prefill_direct_supported,
-                )
+                    prefill_select_stats.note(
+                        block_ids, block_valid, pos_start=pos_start, total_tokens=T
+                    )
 
-                return bool(
-                    qsa_prefill_direct_supported(
+                def _qsa_flash_supported() -> bool:
+                    if not _qsa_prefill_flash_attention_enabled(S, T):
+                        return False
+                    from mtplx.kernels import qsa_nax_half2
+
+                    if qsa_nax_half2.qsa_nax_half2_supported(
+                        q,
+                        cache.kv.keys,
+                        cache.kv.values,
+                        compress_ratio=self.indexer.ratio,
+                        check_device=True,
+                    ):
+                        return True
+                    return bool(
+                        qsa_prefill_flash_supported(
+                            q,
+                            cache.kv.keys,
+                            cache.kv.values,
+                            block_ids,
+                            block_valid,
+                            pos_start=pos_start,
+                            total_tokens=T,
+                            scale=self.scale,
+                            compress_ratio=self.indexer.ratio,
+                        )
+                    )
+
+                def _qsa_flash_call():
+                    if os.environ.get("MTPLX_QWEN4_PREFILL_SPARSE_GROUPS"):
+                        # Groups of neighbouring rows from the union of their
+                        # blocks (mtplx.kernels.prefill_sparse_groups, class C,
+                        # off unless the switch names a group size); it declines
+                        # with None and the per-row kernel below serves.
+                        from mtplx.kernels import prefill_sparse_groups
+
+                        grouped = prefill_sparse_groups.attend(
+                            q,
+                            cache.kv.keys,
+                            cache.kv.values,
+                            block_ids,
+                            block_valid,
+                            pos_start=pos_start,
+                            total_tokens=T,
+                            scale=self.scale,
+                        )
+                        if grouped is not None:
+                            return grouped
+                    if os.environ.get("MTPLX_QWEN4_PREFILL_ATTENTION_DUMP"):
+                        # Diagnostic only: write this call's inputs for an offline
+                        # comparison of the lanes (mtplx.kernels.qsa_prefill_dump).
+                        from mtplx.kernels import qsa_prefill_dump
+
+                        qsa_prefill_dump.write(
+                            q,
+                            cache.kv.keys,
+                            cache.kv.values,
+                            block_ids,
+                            block_valid,
+                            pos_start=pos_start,
+                            total_tokens=T,
+                            scale=self.scale,
+                        )
+                    from mtplx.kernels import qsa_nax_half2, qsa_rows_attend
+
+                    if qsa_nax_half2.qsa_nax_half2_supported(
+                        q,
+                        cache.kv.keys,
+                        cache.kv.values,
+                        compress_ratio=self.indexer.ratio,
+                        check_device=True,
+                    ):
+                        return qsa_nax_half2.qsa_nax_half2(
+                            q,
+                            cache.kv.keys,
+                            cache.kv.values,
+                            block_ids,
+                            block_valid,
+                            pos_start=pos_start,
+                            total_tokens=T,
+                            scale=self.scale,
+                            compress_ratio=self.indexer.ratio,
+                            paired=qsa_rows_attend.paired_prefill_override(),
+                        )
+                    return qsa_prefill_flash(
+                        q,
+                        cache.kv.keys,
+                        cache.kv.values,
+                        block_ids,
+                        block_valid,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        scale=self.scale,
+                        compress_ratio=self.indexer.ratio,
+                    )
+
+                def _qsa_direct_supported() -> bool:
+                    if not _qsa_prefill_direct_attention_enabled(S, T):
+                        return False
+                    from mtplx.kernels.qsa_prefill_direct import (
+                        qsa_prefill_direct_supported,
+                    )
+
+                    return bool(
+                        qsa_prefill_direct_supported(
+                            q,
+                            k,
+                            v,
+                            block_ids,
+                            block_valid,
+                            pos_start=pos_start,
+                            total_tokens=T,
+                            scale=self.scale,
+                            compress_ratio=self.indexer.ratio,
+                            block_topk=self.indexer.block_topk,
+                        )
+                    )
+
+                def _qsa_direct_call():
+                    from mtplx.kernels.qsa_prefill_direct import qsa_prefill_direct
+
+                    out = qsa_prefill_direct(
                         q,
                         k,
                         v,
@@ -10542,61 +10797,44 @@ class Attention(nn.Module):
                         compress_ratio=self.indexer.ratio,
                         block_topk=self.indexer.block_topk,
                     )
+                    return out
+
+                def _qsa_gather_call():
+                    return _qsa_prefill_gather_attention(
+                        q,
+                        cache.kv.keys,
+                        cache.kv.values,
+                        block_ids,
+                        block_valid,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        compress_ratio=self.indexer.ratio,
+                        scale=self.scale,
+                        tile_rows=_qsa_prefill_gather_tile_rows(),
+                    )
+
+                out = _qsa_prefill_dispatch_tier(
+                    flash_supported=_qsa_flash_supported,
+                    flash_call=_qsa_flash_call,
+                    direct_supported=_qsa_direct_supported,
+                    direct_call=_qsa_direct_call,
+                    gather_enabled=_qsa_prefill_gather_enabled(),
+                    gather_call=_qsa_gather_call,
                 )
+                if out is not None:
+                    out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
+                    return _linear(self.o_proj, attention_gate(out, gate))
 
-            def _qsa_direct_call():
-                from mtplx.kernels.qsa_prefill_direct import qsa_prefill_direct
-
-                out = qsa_prefill_direct(
-                    q,
-                    k,
-                    v,
+                # Static unsupported geometry falls back exactly.  Once the
+                # supported kernel is dispatched, failures propagate instead of
+                # being hidden behind a dense retry.
+                sel_mask = _qsa_blocks_to_dense_mask(
                     block_ids,
                     block_valid,
                     pos_start=pos_start,
                     total_tokens=T,
-                    scale=self.scale,
                     compress_ratio=self.indexer.ratio,
-                    block_topk=self.indexer.block_topk,
                 )
-                return out
-
-            def _qsa_gather_call():
-                return _qsa_prefill_gather_attention(
-                    q,
-                    cache.kv.keys,
-                    cache.kv.values,
-                    block_ids,
-                    block_valid,
-                    pos_start=pos_start,
-                    total_tokens=T,
-                    compress_ratio=self.indexer.ratio,
-                    scale=self.scale,
-                    tile_rows=_qsa_prefill_gather_tile_rows(),
-                )
-
-            out = _qsa_prefill_dispatch_tier(
-                flash_supported=_qsa_flash_supported,
-                flash_call=_qsa_flash_call,
-                direct_supported=_qsa_direct_supported,
-                direct_call=_qsa_direct_call,
-                gather_enabled=_qsa_prefill_gather_enabled(),
-                gather_call=_qsa_gather_call,
-            )
-            if out is not None:
-                out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
-                return _linear(self.o_proj, attention_gate(out, gate))
-
-            # Static unsupported geometry falls back exactly.  Once the
-            # supported kernel is dispatched, failures propagate instead of
-            # being hidden behind a dense retry.
-            sel_mask = _qsa_blocks_to_dense_mask(
-                block_ids,
-                block_valid,
-                pos_start=pos_start,
-                total_tokens=T,
-                compress_ratio=self.indexer.ratio,
-            )
 
         if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "gather_rows":
             # Rows-gather lane (S>1): each verify/pipeline row reads only
@@ -10618,31 +10856,68 @@ class Attention(nn.Module):
             )
             from mtplx.kernels import qsa_nax_half2, qsa_nax_split_verify
 
-            if kv_i8 is not None:
+            if kv_i8 is not None and _is_gpu_metal_context():
                 from mtplx.kernels import launch_cuts
-                from mtplx.kernels.kv_int8_nax_attend import kv_int8_nax_attend_tokens
-
-                fuse_gate = (
-                    mtp_win_gather_ctx is None
-                    and gate_heads is not None
-                    and gate_heads.dtype == q.dtype
+                from mtplx.kernels.kv_int8_nax_attend import (
+                    MAX_Q_LEN,
+                    kv_int8_nax_attend_tokens,
                 )
-                out = kv_int8_nax_attend_tokens(
+
+                if int(S) <= int(MAX_Q_LEN):
+                    fuse_gate = (
+                        mtp_win_gather_ctx is None
+                        and gate_heads is not None
+                        and gate_heads.dtype == q.dtype
+                    )
+                    out = kv_int8_nax_attend_tokens(
+                        q,
+                        kv_i8.k_i8,
+                        kv_i8.k_sc,
+                        kv_i8.v_i8,
+                        kv_i8.v_sc,
+                        tok_idx,
+                        tok_ok,
+                        scale=self.scale,
+                        kv_len=pos_start,
+                        kv_len_bias=S,
+                        gate=gate_heads if fuse_gate else None,
+                    )
+                    launch_cuts.engaged("kv_int8_nax_attend")
+                    if fuse_gate:
+                        return _linear(self.o_proj, out.reshape(B, S, -1))
+                else:
+                    tile_rows = max(1, int(MAX_Q_LEN))
+                    chunks = [
+                        kv_int8_nax_attend_tokens(
+                            q[:, :, s0 : min(int(S), s0 + tile_rows), :],
+                            kv_i8.k_i8,
+                            kv_i8.k_sc,
+                            kv_i8.v_i8,
+                            kv_i8.v_sc,
+                            tok_idx[s0 : min(int(S), s0 + tile_rows)],
+                            tok_ok[s0 : min(int(S), s0 + tile_rows)],
+                            scale=self.scale,
+                            kv_len=pos_start,
+                            kv_len_bias=S,
+                        )
+                        for s0 in range(0, int(S), tile_rows)
+                    ]
+                    launch_cuts.engaged("kv_int8_nax_attend")
+                    out = chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=2)
+            elif kv_i8 is not None:
+                from mtplx.kernels import launch_cuts
+
+                launch_cuts.declined("kv_int8_nax_attend", "non_metal_gather_rows")
+                k, v = kv_i8.dequant_slice(0, int(T), q.dtype)
+                out = _qsa_rows_gather_attention(
                     q,
-                    kv_i8.k_i8,
-                    kv_i8.k_sc,
-                    kv_i8.v_i8,
-                    kv_i8.v_sc,
+                    k,
+                    v,
                     tok_idx,
                     tok_ok,
-                    scale=self.scale,
-                    kv_len=pos_start,
-                    kv_len_bias=S,
-                    gate=gate_heads if fuse_gate else None,
+                    self.scale,
+                    _qsa_rows_gather_kv_route(cache, S),
                 )
-                launch_cuts.engaged("kv_int8_nax_attend")
-                if fuse_gate:
-                    return _linear(self.o_proj, out.reshape(B, S, -1))
             elif (
                 isinstance(bank_k, mx.array)
                 and isinstance(bank_v, mx.array)
@@ -10707,30 +10982,54 @@ class Attention(nn.Module):
             kv_i8 is not None
             and sel_mask is None
             and B == 1
-            and 1 <= int(S) <= 16
+            and int(S) >= 1
             and not self.training
             and _is_gpu_metal_context()
         ):
             from mtplx.kernels import launch_cuts
-            from mtplx.kernels.kv_int8_nax_attend import kv_int8_nax_attend
+            from mtplx.kernels.kv_int8_nax_attend import MAX_Q_LEN, kv_int8_nax_attend
 
-            fuse_gate = gate_heads is not None and gate_heads.dtype == q.dtype
-            out = kv_int8_nax_attend(
-                q,
-                kv_i8.k_i8,
-                kv_i8.k_sc,
-                kv_i8.v_i8,
-                kv_i8.v_sc,
-                scale=self.scale,
-                kv_len=pos_start,
-                kv_len_bias=S,
-                causal=(S > 1),
-                anchor_pos=pos_start,
-                gate=gate_heads if fuse_gate else None,
-            )
+            if int(S) <= int(MAX_Q_LEN):
+                fuse_gate = gate_heads is not None and gate_heads.dtype == q.dtype
+                out = kv_int8_nax_attend(
+                    q,
+                    kv_i8.k_i8,
+                    kv_i8.k_sc,
+                    kv_i8.v_i8,
+                    kv_i8.v_sc,
+                    scale=self.scale,
+                    kv_len=pos_start,
+                    kv_len_bias=S,
+                    causal=(S > 1),
+                    anchor_pos=pos_start,
+                    gate=gate_heads if fuse_gate else None,
+                )
+                launch_cuts.engaged("kv_int8_nax_attend")
+                if fuse_gate:
+                    return _linear(self.o_proj, out.reshape(B, S, -1))
+                return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+            tile_rows = max(1, int(MAX_Q_LEN))
+            chunks = []
+            for s0 in range(0, int(S), tile_rows):
+                s1 = min(int(S), s0 + tile_rows)
+                tile_len = s1 - s0
+                tile_pos = pos_start + s0
+                chunks.append(
+                    kv_int8_nax_attend(
+                        q[:, :, s0:s1, :],
+                        kv_i8.k_i8,
+                        kv_i8.k_sc,
+                        kv_i8.v_i8,
+                        kv_i8.v_sc,
+                        scale=self.scale,
+                        kv_len=tile_pos,
+                        kv_len_bias=tile_len,
+                        causal=True,
+                        anchor_pos=tile_pos,
+                    )
+                )
             launch_cuts.engaged("kv_int8_nax_attend")
-            if fuse_gate:
-                return _linear(self.o_proj, out.reshape(B, S, -1))
+            out = chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=2)
             return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
         if (
             kv_i8 is not None
