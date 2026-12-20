@@ -138,9 +138,12 @@ struct ShortlistMergeTgStorage {
 };
 
 struct ShortlistTileTgStorage {
-  float x_sum[2][kShortlistMaxGroups];
+  // The generic scan finishes all group sums before the pre-sort barrier.
+  union {
+    float x_sum[2][kShortlistMaxGroups];
+    ShortlistMergeTgStorage merge;
+  };
   float scores[2][kShortlistVTile];
-  ShortlistMergeTgStorage merge;
 };
 
 static_assert(sizeof(ShortlistTileTgStorage) <= kMoePanelMaxTgBytes,
@@ -255,40 +258,69 @@ inline void lm_head_f32_decode_impl(
 }
 
 #if MTPLX_HAS_METAL4_MPP && MTPLX_HAS_BFLOAT
-// Nano verify router [M, 3072] x [512, 3072]^T. One SIMD group per 16 experts.
-// Keep the tiled head's exact FP32 accumulator and K order. Splitting K or
-// switching to a SIMD reduction can move a near tie across the top-k boundary.
+// Nano verify router [M, 3072] x [512, 3072]^T, 16 experts per TG.
+// Four loader SIMD groups each fetch one 32-wide slice of the next panel.
+// A fifth consumes the previous panel in K order with one FP32 accumulator.
+// Splitting K or changing the reduction can flip a near tie at rank ten.
+struct RouterPanels {
+  uint4 x[2][4][64];
+  uint4 w[2][4][64];
+};
+static_assert(sizeof(RouterPanels) <= kMoePanelMaxTgBytes, "router panels exceed 18 KiB");
+
 template <typename T>
 inline void lm_head_f32_router_impl(
+    threadgroup RouterPanels& tg,
     const device T* x_in,
     const device T* w_in,
     device float* logits_out,
     uint rows,
-    uint group) {
-  constexpr int K = 3072;
+    uint group,
+    uint sg,
+    uint lane) {
+  constexpr uint K = 3072;
   const uint v0 = group * 16u;
   constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
       16, 16, 32, false, true, false,
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
   mpp::tensor_ops::matmul2d<desc, execution_simdgroup> mm;
-  using X = extents<int, K, dynamic_extent>;
-  using W = extents<int, K, 16>;
-  auto x = tensor<device T, X, tensor_inline>(const_cast<device T*>(x_in), X(int(rows)));
-  auto w = tensor<device T, W, tensor_inline>(const_cast<device T*>(w_in + v0 * K), W());
-  auto a = mm.get_left_input_cooperative_tensor<T, T, float>();
-  auto b = mm.get_right_input_cooperative_tensor<T, T, float>();
-  auto acc = mm.get_destination_cooperative_tensor<
-      remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+  using Tile = tensor<threadgroup T, extents<int, 32, 16>, tensor_inline>;
+  auto acc = mm.template get_destination_cooperative_tensor<Tile, Tile, float>();
   #pragma unroll
   for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
     if (acc.is_valid_element(i)) acc[i] = 0.0f;
   }
-  #pragma clang loop unroll_count(4)
-  for (int k = 0; k < K; k += 32) {
-    a.load(x.template slice<32, dynamic_extent>(k, 0));
-    b.load(w.template slice<32, 16>(k, 0));
-    mm.run(a, b, acc);
+
+  const device T* w = w_in + v0 * K;
+  const uint row = lane / 4u;
+  constexpr uint panels = K / 128u;
+  for (uint p = 0; p <= panels; ++p) {
+    if (sg < 4u && p < panels) {
+      // Each lane moves eight adjacent elements. M <= 8, so the upper
+      // activation rows are always padding and need no device reads.
+      const uint i = row * K + p * 128u + sg * 32u + (lane % 4u) * 8u;
+      // Vector loads without assuming a 16-byte-aligned input view.
+      uint4 lo, hi, a = uint4(0u);
+      __builtin_memcpy(&lo, w + i, sizeof(lo));
+      __builtin_memcpy(&hi, w + i + 8u * K, sizeof(hi));
+      if (row < rows) __builtin_memcpy(&a, x_in + i, sizeof(a));
+      tg.w[p & 1u][sg][lane] = lo;
+      tg.w[p & 1u][sg][lane + 32u] = hi;
+      tg.x[p & 1u][sg][lane] = a;
+      tg.x[p & 1u][sg][lane + 32u] = uint4(0u);
+    }
+    if (sg == 4u && p != 0u) {
+      const uint src = (p - 1u) & 1u;
+      #pragma unroll
+      for (uint k = 0; k < 4; ++k) {
+        Tile a(reinterpret_cast<threadgroup T*>(tg.x[src][k]), extents<int, 32, 16>());
+        Tile b(reinterpret_cast<threadgroup T*>(tg.w[src][k]), extents<int, 32, 16>());
+        mm.run(a, b, acc);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+  if (sg != 4u) return;
   #pragma unroll
   for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
     if (!acc.is_valid_element(i)) continue;
@@ -676,6 +708,58 @@ inline Candidate nc_candidate(float value, uint id) {
              ? Candidate{value, int32_t(id)} : Candidate{-INFINITY, -1};
 }
 
+// One Q4 query, 3072 columns, groups of 64. Each SIMD group owns 64
+// contiguous tokens. A lane keeps two adjacent scores through the sort,
+// without staging scores in shared memory or waiting for the other groups.
+template <bool BF16, typename PtrX, typename PtrWQ, typename PtrSc, typename PtrBi>
+inline float2 nc_scan_q4_single(
+    threadgroup float* x_sum, PtrX x, PtrWQ w, PtrSc scales, PtrBi biases,
+    uint v_base, uint sg, uint lane) {
+  constexpr uint groups = 3072u / 64u, words = 3072u / 8u;
+  for (uint g = sg; g < groups; g += 4u) {
+    const uint i = g * 64u + lane;
+    const float s = simd_sum(nc_load16(x, i, BF16) + nc_load16(x, i + 32u, BF16));
+    if (lane == 0u) x_sum[g] = s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float sum0 = x_sum[lane];
+  const float sum1 = lane < 16u ? x_sum[lane + 32u] : 0.0f;
+
+  float2 pair = 0.0f;
+  for (uint i = 0u; i < 16u; ++i) {
+    const uint64_t row = v_base + 64u * sg + 4u * i;
+    const uint64_t meta = row * groups;
+    float4 acc = 0.0f;
+    #pragma clang loop unroll_count(2)
+    for (uint wi = lane; wi < words; wi += 32u) {
+      ushort4 lo, hi;
+      __builtin_memcpy(&lo, x + 8u * wi, sizeof(lo));
+      __builtin_memcpy(&hi, x + 8u * wi + 4u, sizeof(hi));
+      const float4 a = BF16 ? as_type<float4>(uint4(lo) << 16u) : float4(as_type<half4>(lo));
+      const float4 b = BF16 ? as_type<float4>(uint4(hi) << 16u) : float4(as_type<half4>(hi));
+      #pragma unroll
+      for (uint r = 0u; r < 4u; ++r) {
+        // Split all four bytes together, then restore the original dot order.
+        const uint word = w[(row + r) * words + wi];
+        const float4 e = float4(as_type<uchar4>(word & 0x0f0f0f0fu));
+        const float4 o = float4(as_type<uchar4>((word >> 4u) & 0x0f0f0f0fu));
+        const float dot8 = dot(float4(e.x, o.x, e.y, o.y), a)
+                         + dot(float4(e.z, o.z, e.w, o.w), b);
+        acc[r] = fma(nc_load16(scales, meta + r * groups + (wi >> 3u), BF16), dot8, acc[r]);
+      }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      const uint64_t g = meta + r * groups + lane;
+      float bias = fma(nc_load16(biases, g, BF16), sum0, 0.0f);
+      if (lane < 16u) bias = fma(nc_load16(biases, g + 32u, BF16), sum1, bias);
+      acc[r] = simd_sum(acc[r] + bias);
+    }
+    if ((lane >> 1u) == i) pair = (lane & 1u) ? acc.zw : acc.xy;
+  }
+  return pair;
+}
+
 // Share each activation vector across neighboring vocabulary rows. During
 // block drafting, also share each decoded weight across two queries. The
 // lane-to-word mapping, FP32 dots, FMA order and bias reduction are unchanged.
@@ -794,26 +878,42 @@ inline void lm_head_shortlist_q24_tile_impl(
     return;
   }
   const uint queries = min(2u, desc.M - m);
-  if (desc.bits == 4u) {
-    if (queries == 2u) {
-      nc_scan_tile<4, 2>(tg, x_in, w_packed, scales, biases, desc, m, v_base, sg, lane);
-    } else {
-      nc_scan_tile<4, 1>(tg, x_in, w_packed, scales, biases, desc, m, v_base, sg, lane);
-    }
-  } else if (queries == 2u) {
-    nc_scan_tile<2, 2>(tg, x_in, w_packed, scales, biases, desc, m, v_base, sg, lane);
-  } else {
-    nc_scan_tile<2, 1>(tg, x_in, w_packed, scales, biases, desc, m, v_base, sg, lane);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
   const uint count = min(kShortlistVTile, desc.V - v_base);
+  const bool single = queries == 1u && desc.bits == 4u && desc.K == 3072u &&
+                      desc.group_size == 64u && count == kShortlistVTile;
+  float2 pair;
+  if (single) {
+    // This path skips the pre-sort barrier. Its sums use the spare
+    // score buffer so early finishers can safely start merging.
+    const auto x = x_in + uint64_t(m) * desc.K;
+    pair = desc.io_is_bf16
+        ? nc_scan_q4_single<true>(tg.scores[0], x, w_packed, scales, biases, v_base, sg, lane)
+        : nc_scan_q4_single<false>(tg.scores[0], x, w_packed, scales, biases, v_base, sg, lane);
+  } else {
+    if (desc.bits == 4u) {
+      if (queries == 2u) {
+        nc_scan_tile<4, 2>(tg, x_in, w_packed, scales, biases, desc, m, v_base, sg, lane);
+      } else {
+        nc_scan_tile<4, 1>(tg, x_in, w_packed, scales, biases, desc, m, v_base, sg, lane);
+      }
+    } else if (queries == 2u) {
+      nc_scan_tile<2, 2>(tg, x_in, w_packed, scales, biases, desc, m, v_base, sg, lane);
+    } else {
+      nc_scan_tile<2, 1>(tg, x_in, w_packed, scales, biases, desc, m, v_base, sg, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
   const uint R = min(desc.top_r, kShortlistMaxR);
-  const uint i = sg * 64u + lane;
+  const uint i = sg * 64u + (single ? 2u * lane : lane);
+  const uint j = i + (single ? 1u : 32u);
   for (uint q = 0u; q < queries; ++q) {
-    const Candidate a = nc_candidate(i < count ? tg.scores[q][i] : -INFINITY, v_base + i);
-    const Candidate b = nc_candidate(i + 32u < count ? tg.scores[q][i + 32u] : -INFINITY,
-                                     v_base + i + 32u);
+    if (!single) {
+      pair.x = i < count ? tg.scores[q][i] : -INFINITY;
+      pair.y = j < count ? tg.scores[q][j] : -INFINITY;
+    }
+    const Candidate a = nc_candidate(pair.x, v_base + i);
+    const Candidate b = nc_candidate(pair.y, v_base + j);
     const Ranked64 best = nc_reduce_lists(tg.merge, nc_sort64(a, b, lane), sg, lane);
     if (sg == 0u) {
       const uint64_t dst = (uint64_t(m + q) * desc.num_tiles + tgid.x) * R + lane;
@@ -827,6 +927,14 @@ inline void lm_head_shortlist_q24_tile_impl(
       }
     }
   }
+}
+
+// Rank by the flat position in the sorted tiles. This resolves equal scores
+// by ascending token ID both across tiles and within each tile.
+template <typename PtrVals>
+inline Candidate nc_tile_entry(PtrVals vals, uint64_t src, int base, uint rank, uint R) {
+  const uint pos = uint(base) + rank;
+  return nc_candidate(base >= 0 && rank < R ? vals[src + pos] : -INFINITY, pos);
 }
 
 // One group per query. Rank tile heads in registers in four independent streams,
@@ -849,9 +957,9 @@ inline void lm_head_shortlist_merge_impl(
   for (uint base = sg * 64u; base < desc.num_tiles; base += 256u) {
     const uint i = base + lane;
     const uint64_t offset = src + uint64_t(i) * R;
-    const Candidate a = nc_candidate(i < desc.num_tiles ? tile_vals[offset] : -INFINITY, i);
+    const Candidate a = nc_candidate(i < desc.num_tiles ? tile_vals[offset] : -INFINITY, i * R);
     const Candidate b = nc_candidate(i + 32u < desc.num_tiles ? tile_vals[offset + 32u * R]
-                                                             : -INFINITY, i + 32u);
+                                                             : -INFINITY, (i + 32u) * R);
     const Ranked64 chunk = nc_sort64(a, b, lane);
     best = base < 256u ? chunk : nc_keep64(best, nc_reverse(chunk.second), nc_reverse(chunk.first), lane);
   }
@@ -860,31 +968,32 @@ inline void lm_head_shortlist_merge_impl(
     return;
   }
 
-  uint first_pos = 0u, second_pos = 0u;
-  for (uint rank = 0u; rank < R; ++rank) {
-    const bool first = nc_better(best.first, best.second);
-    const Candidate head = first ? best.first : best.second;
-    const float value = simd_max(head.value);
-    const int32_t winner = simd_min(head.value == value && head.id >= 0 ? head.id : 0x7fffffff);
-    if (winner == 0x7fffffff) {
-      if (lane == 0u) {
-        out_ids[dst + rank] = -1;
-        out_vals[dst + rank] = -INFINITY;
-      }
-    } else if (head.id == winner) {
-      const uint pos = first ? first_pos : second_pos;
-      const uint64_t idx = src + uint64_t(winner) * R + pos;
-      out_ids[dst + rank] = tile_ids[idx];
-      out_vals[dst + rank] = head.value;
-      const Candidate next = nc_candidate(pos + 1u < R ? tile_vals[idx + 1u] : -INFINITY,
-                                          uint(winner));
-      if (first) {
-        best.first = next;
-        ++first_pos;
-      } else {
-        best.second = next;
-        ++second_pos;
-      }
+  // Only a tile whose runner-up beats the current cutoff can contribute
+  // another token. Merge its entire sorted tail at once, excluding the head.
+  Candidate a = nc_tile_entry(tile_vals, src, best.first.id, 1u, R);
+  Candidate b = nc_tile_entry(tile_vals, src, best.second.id, 1u, R);
+  for (uint i = 1u; i < R; ++i) {
+    const Candidate next = nc_better(a, b) ? a : b;
+    const float peak = simd_max(next.value);
+    const uint winner = simd_min(next.value == peak ? uint(next.id) : ~0u);
+    const Candidate end = R <= 32u ? best.first : best.second;
+    const ushort last = ushort((R - 1u) & 31u);
+    const Candidate cutoff = {simd_shuffle(end.value, last), simd_shuffle(end.id, last)};
+    if (winner == ~0u || !nc_better(Candidate{peak, int(winner)}, cutoff)) break;
+    if (uint(a.id) == winner) a = {-INFINITY, -1};
+    if (uint(b.id) == winner) b = {-INFINITY, -1};
+    const int base = int(winner - 1u);
+    best = nc_keep64(best, nc_tile_entry(tile_vals, src, base, 64u - lane, R),
+                     nc_tile_entry(tile_vals, src, base, 32u - lane, R), lane);
+  }
+
+  #pragma unroll
+  for (uint j = 0u; j < 2u; ++j) {
+    const uint rank = lane + j * 32u;
+    if (rank < R) {
+      const Candidate c = j == 0u ? best.first : best.second;
+      out_ids[dst + rank] = c.id < 0 ? -1 : tile_ids[src + uint(c.id)];
+      out_vals[dst + rank] = c.value;
     }
   }
 }
@@ -967,20 +1076,24 @@ kernel void nemochonk_lm_head_f32_decode(
 }
 
 #if MTPLX_HAS_METAL4_MPP && MTPLX_HAS_BFLOAT
+// 32 threadgroups of 160 threads (four loaders and one accumulator).
 kernel void nemochonk_lm_head_f32_router(
     const device uint16_t* x_in [[buffer(0)]],
     const device uint16_t* w_in [[buffer(1)]],
     device float* logits_out [[buffer(2)]],
     constant nemochonk_lm::LmHeadDesc& desc [[buffer(3)]],
-    uint group [[threadgroup_position_in_grid]]) {
+    uint group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup nemochonk_lm::RouterPanels tg;
   if (desc.io_is_bf16) {
     nemochonk_lm::lm_head_f32_router_impl(
-        reinterpret_cast<const device bfloat*>(x_in), reinterpret_cast<const device bfloat*>(w_in),
-        logits_out, desc.M, group);
+        tg, reinterpret_cast<const device bfloat*>(x_in), reinterpret_cast<const device bfloat*>(w_in),
+        logits_out, desc.M, group, sg, lane);
   } else {
     nemochonk_lm::lm_head_f32_router_impl(
-        reinterpret_cast<const device half*>(x_in), reinterpret_cast<const device half*>(w_in),
-        logits_out, desc.M, group);
+        tg, reinterpret_cast<const device half*>(x_in), reinterpret_cast<const device half*>(w_in),
+        logits_out, desc.M, group, sg, lane);
   }
 }
 #endif

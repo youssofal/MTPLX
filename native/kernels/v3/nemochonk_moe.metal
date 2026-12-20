@@ -454,8 +454,44 @@ inline __attribute__((always_inline)) void moe_build_paired_worklist_impl(
   }
 }
 
-// Nano verify: one SIMD group per 512-expert row, all rows in a single TG.
-// Keep the same iterative argmax, lowest-ID tie break and rank-order sum.
+// Two or three verify rows fit in one SIMD group. One lane per pick, one
+// bit per equal ID. Since each row picks an expert at most once, the mask
+// contains at most three picks and always fits a single four-slot job.
+inline void moe_compact_router_picks(
+    threadgroup MoeWorklistTgStorage& tg, uint n,
+    device int* experts, device uint* counts, device int* rows, device int* picks,
+    uint sg, uint lane) {
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg != 0u) return;
+  const int expert = lane < n ? tg.ids[lane] : -1;
+  uint mask = 0u;
+  #pragma unroll
+  for (ushort i = 0; i < 30; ++i) {
+    mask |= expert == simd_shuffle(expert, i) ? 1u << i : 0u;
+  }
+  const uint leader = uint(expert >= 0 && ctz(mask) == lane);
+  const uint dst = simd_prefix_exclusive_sum(leader);
+  const uint total = simd_sum(leader);
+  if (leader) {
+    uint rest = mask & (mask - 1u);
+    const uint second = rest ? ctz(rest) : 0u;
+    rest &= rest - 1u;
+    const uint4 group = uint4(lane, second, rest ? ctz(rest) : 0u, 0u);
+    experts[dst] = expert;
+    counts[dst] = popcount(mask);
+    reinterpret_cast<device int4*>(rows)[dst] = int4(group / 10u);
+    reinterpret_cast<device int4*>(picks)[dst] = int4(group);
+  }
+  if (lane >= total && lane < n) {
+    experts[lane] = -1;
+    counts[lane] = 0u;
+    reinterpret_cast<device int4*>(rows)[lane] = int4(0);
+    reinterpret_cast<device int4*>(picks)[lane] = int4(0);
+  }
+}
+
+// Nano verify: one SIMD group per row. Reduce keys only, then fetch the
+// unbiased scores of the ten winners together. Keep rank-order summation.
 template <typename PtrLogit, typename PtrBias>
 inline void moe_route_paired_impl(
     threadgroup MoeWorklistTgStorage& tg, PtrLogit logits, PtrBias bias,
@@ -463,41 +499,51 @@ inline void moe_route_paired_impl(
     device int* work_expert_id, device uint* work_count,
     device int* work_rows, device int* work_picks,
     thread const MoeRouterDesc& desc, uint sg, uint lane) {
-  float2 candidates[16];
+  float keys[16];
   #pragma unroll
   for (uint j = 0; j < 16; ++j) {
     const uint e = j * 32u + lane;
-    candidates[j] = nc_router_candidate(float(logits[sg * 512u + e]), bias, e, desc);
+    keys[j] = nc_router_candidate(float(logits[sg * 512u + e]), bias, e, desc).x;
+  }
+  uint id = 512u;
+  for (uint k = 0; k < desc.top_k; ++k) {
+    float4 best = float4(-INFINITY);
+    #pragma unroll
+    for (uint j = 0; j < 16; j += 4) {
+      best = max(best, float4(keys[j], keys[j + 1], keys[j + 2], keys[j + 3]));
+    }
+    const float peak = simd_max(max(max(best.x, best.y), max(best.z, best.w)));
+    // ctz picks the first matching stripe. simd_min breaks cross-lane
+    // ties by full expert ID, without stealing any bits from the key.
+    uint hits = 1u << 16;
+    #pragma unroll
+    for (uint j = 0; j < 16; ++j) {
+      hits |= keys[j] == peak ? 1u << j : 0u;
+    }
+    const uint winner = simd_min(ctz(hits) * 32u + lane);
+    if (lane == k && peak > -INFINITY) id = winner;
+    #pragma unroll
+    for (uint j = 0; j < 16; ++j) {
+      if (winner == j * 32u + lane) keys[j] = -INFINITY;
+    }
   }
   const uint dst = sg * desc.top_k + lane;
-  float selected = 0.0f, denom = 0.0f;
+  const float selected = id < 512u
+      ? nc_router_candidate(float(logits[sg * 512u + id]), bias, id, desc).y : 0.0f;
+  float denom = 0.0f;
   for (uint k = 0; k < desc.top_k; ++k) {
-    float2 best = float2(-INFINITY, 0.0f);
-    uint id = 512u;
-    #pragma unroll
-    for (uint j = 0; j < 16; ++j) {
-      if (candidates[j].x > best.x) {
-        best = candidates[j];
-        id = j * 32u + lane;
-      }
-    }
-    const float peak = simd_max(best.x);
-    const uint winner = simd_min(best.x == peak ? id : 512u);
-    const float score = simd_shuffle(best.y, ushort(winner & 31u));
-    denom += score;
-    if (lane == k) {
-      tg.ids[dst] = winner < 512u ? int(winner) : -1;
-      topk_ids[dst] = tg.ids[dst];
-      selected = score;
-    }
-    #pragma unroll
-    for (uint j = 0; j < 16; ++j) {
-      if (winner == j * 32u + lane) candidates[j].x = -INFINITY;
-    }
+    denom += simd_shuffle(selected, ushort(k));
   }
   if (lane < desc.top_k) {
+    tg.ids[dst] = id < 512u ? int(id) : -1;
+    topk_ids[dst] = tg.ids[dst];
     const float scale = as_type<float>(desc.routed_scale_bits);
     topk_weights[dst] = selected * (denom > 0.0f ? scale / denom : 0.0f);
+  }
+  if (desc.T <= 3u) {
+    moe_compact_router_picks(tg, desc.T * 10u, work_expert_id, work_count,
+                             work_rows, work_picks, sg, lane);
+    return;
   }
   const MoeWorklistDesc work = {desc.T, desc.top_k, desc.T * desc.top_k, 0u};
   moe_build_paired_worklist_impl<true>(
@@ -748,9 +794,62 @@ inline void moe_mxfp4_paired_dispatch(
       out, router_weights, p3, out_n, acc3, row_valid, k_lane, desc);
 }
 
+template <bool BF>
+inline float nc_up_dot(uint4 raw, float4 lo, float4 hi) {
+  float4 u, v;
+  NcLoadX8<BF>::decode(raw, u, v);
+  return dot(u, lo) + dot(v, hi);
+}
+
+// Expand equal-position nibbles in both halfwords in parallel, then restore
+// the original channel order for both FP32 dot products.
+template <uint Rows, bool BF>
+inline __attribute__((always_inline)) void nc_up_word(
+    uint word, const device uint4* x, uint4 src, thread float4& sum) {
+  const uint4 pair = uint4(word) >> uint4(0, 4, 8, 12);
+  const uint4 bits = ((pair << 9) & 0x0e000e00u) | ((pair << 12) & 0x80008000u);
+  const float4 a = float4(as_type<half4>(bits.xy) * half(16384.f));
+  const float4 b = float4(as_type<half4>(bits.zw) * half(16384.f));
+  const float4 lo = float4(a.xz, b.xz), hi = float4(a.yw, b.yw);
+  sum.x += nc_up_dot<BF>(x[src.x], lo, hi);
+  if (Rows > 1) sum.y += nc_up_dot<BF>(x[src.y], lo, hi);
+  if (Rows > 2) sum.z += nc_up_dot<BF>(x[src.z], lo, hi);
+  if (Rows > 3) sum.w += nc_up_dot<BF>(x[src.w], lo, hi);
+}
+
+// Nano W1 has three stripes of eight scale groups. The four explicit words
+// keep the compiler from indexing a temporary array in the inner loop.
+template <uint Rows, bool BF, typename PtrSc, typename PtrRows, typename PtrPicks>
+inline void nc_up_768(
+    const device uint4* x, const device uint4* w, PtrSc scales,
+    PtrRows rows, PtrPicks picks, device ushort* out,
+    thread const MoePairedDesc& desc, uint eid, uint n, uint lane) {
+  const uint base = (eid * 4096u + n) * 24u;
+  const uint4 src = uint4(rows[0], rows[1], rows[2], rows[3]) * 96u;
+  float4 acc = 0.0f;
+  #pragma clang loop unroll(disable)
+  for (uint g = lane; g < 24u; g += 8u) {
+    const uint4 group = w[base + g];
+    const float scale = e8m0_to_f32(scales[base + g]);
+    const device uint4* stripe = x + g * 4u;
+    float4 sum = 0.0f;
+    nc_up_word<Rows, BF>(group.x, stripe, src, sum);
+    nc_up_word<Rows, BF>(group.y, stripe + 1, src, sum);
+    nc_up_word<Rows, BF>(group.z, stripe + 2, src, sum);
+    nc_up_word<Rows, BF>(group.w, stripe + 3, src, sum);
+    acc = fma(float4(scale), sum, acc);
+  }
+  const device float* unused = nullptr;
+  #pragma unroll
+  for (uint r = 0; r < Rows; ++r) {
+    nc_paired_store_one<BF, false, PtrSc>(
+        out, unused, uint(picks[r]), n, acc[r], true, lane, desc);
+  }
+}
+
 // Impl 3: Fused MXFP4 mxUp + Tanh-Clamped ReLU^2 (Paired-Expert Deduplicated)
 // Grid: ceil(N / 16) x max_work_items x 1, TG: 128 threads (4 SGs, <= 704 M1 limit).
-template <typename PtrX, typename PtrW32, typename PtrSc,
+template <bool Narrow = false, bool BF = false, typename PtrX, typename PtrW32, typename PtrSc,
           typename PtrWEid, typename PtrWCnt, typename PtrWRows, typename PtrWPicks>
 inline void moe_mxfp4_up_act_paired_impl(
     PtrX x_in,
@@ -780,6 +879,16 @@ inline void moe_mxfp4_up_act_paired_impl(
   const uint32_t out_n = tg_n_base + sg * 4u + sg_row;
   const device uint4* x_u128 = reinterpret_cast<const device uint4*>(x_in);
   const device uint4* w_u128 = reinterpret_cast<const device uint4*>(w_packed_u32);
+  if (Narrow) {
+    const auto rows = work_rows + work_idx * kMaxPairRows;
+    const auto picks = work_picks + work_idx * kMaxPairRows;
+    switch (n_rows) {
+      case 1: return nc_up_768<1, BF>(x_u128, w_u128, w_scales, rows, picks, h_out, desc, eid, out_n, k_lane);
+      case 2: return nc_up_768<2, BF>(x_u128, w_u128, w_scales, rows, picks, h_out, desc, eid, out_n, k_lane);
+      case 3: return nc_up_768<3, BF>(x_u128, w_u128, w_scales, rows, picks, h_out, desc, eid, out_n, k_lane);
+      default: return nc_up_768<4, BF>(x_u128, w_u128, w_scales, rows, picks, h_out, desc, eid, out_n, k_lane);
+    }
+  }
   const device float* unused_rw = nullptr;
 
   if (desc.io_is_bf16 != 0u) {
@@ -988,12 +1097,30 @@ inline void moe_build_panel_tiles_impl(
 // Impl 6b: Dual-Path Compact-Tile Grouped MXFP4 Panel (M5 NAX MPP + M1-M4 SIMD)
 //   - BM = 32, BN = 64, BK = 32 (= 1 exact MXFP4 scale group!)
 //   - Compact active-tile worklist eliminates ~95% empty prefill TGs.
-//   - Coalesced uint32_t weight loads (2 loads/thread = 8x fewer weight loads!).
+//   - MPP prefetches two contiguous packed words per lane for the next group.
 //   - E2M1 weights are exact half-integers in [-6, 6] (zero loss in half!).
 //   - X tiles are row-normalized per 32-elem K-slice so half MMA preserves full FP32 range.
 //   - E8M0 scale * x_tile_scale applied in FP32 outside inner matmul!
 // Grid: ceil(N / 64) x max_tiles x 1, TG: 128 threads (4 SGs, <= 704 M1 limit).
 // ---------------------------------------------------------------------------
+#if MTPLX_HAS_METAL4_MPP
+struct MoePanelSlice {
+  uint4 x;
+  uint2 w;
+  uchar exponent;
+};
+
+template <typename X, typename W, typename S>
+inline MoePanelSlice nc_panel_slice(X x, W w, S scales, uint g) {
+  MoePanelSlice slice = {};
+  // Sliced inputs need not have vector alignment. Null rows are tile padding.
+  if (x) __builtin_memcpy(&slice.x, x + g * kPanelBK, sizeof(slice.x));
+  if (w) __builtin_memcpy(&slice.w, w + g * 4u, sizeof(slice.w));
+  if (scales) slice.exponent = scales[g];
+  return slice;
+}
+#endif
+
 template <typename PtrX, typename PtrW32, typename PtrSc,
           typename PtrPicks, typename PtrOff, typename PtrTEid, typename PtrTM, typename PtrRW>
 inline void moe_mxfp4_panel_impl(
@@ -1056,6 +1183,25 @@ inline void moe_mxfp4_panel_impl(
   const uint32_t sg_n = sg & 1u;  // 0 or 1 -> cols [sg_n*32, sg_n*32 + 32)
 
 #if MTPLX_HAS_METAL4_MPP
+  // Four adjacent lanes stage one 32-channel row. Its input address is
+  // invariant across all K groups, even when the expert tile is partial.
+  const uint x_m = sg * 8u + (lane >> 2);
+  const uint x_col = (lane & 3u) * 8u;
+  const uint x_pick = x_m < m_valid ? sorted_picks[exp_begin + m_tile_start + x_m] : total_picks;
+  const uint x_row = x_per_pick ? x_pick : x_pick / desc.top_k;
+  const uint64_t x_base = uint64_t(x_row) * desc.K + x_col;
+
+  // Two lanes share one weight row. The first also supplies its exponent.
+  const uint w_n = lid >> 1;
+  const uint w_half = lid & 1u;
+  const uint64_t w_row = n_tile_start + w_n;
+  const auto x_src = x_pick < total_picks ? x_in + x_base : nullptr;
+  const auto w_src = w_n < n_valid
+      ? w_packed_u32 + w_expert_base + w_row * words_k + w_half * 2u : nullptr;
+  const auto sc_src = w_n < n_valid && !w_half
+      ? w_scales + sc_expert_base + w_row * num_groups : nullptr;
+  auto next = nc_panel_slice(x_src, w_src, sc_src, 0u);
+
   constexpr auto matmul_desc = mpp::tensor_ops::matmul2d_descriptor(
       16, 32, 32,
       /*transpose_left=*/false,
@@ -1091,9 +1237,45 @@ inline void moe_mxfp4_panel_impl(
 
   for (uint32_t k0 = 0u; k0 < desc.K; k0 += kPanelBK) {
     const uint32_t g = k0 >> 5;
+#if !MTPLX_HAS_METAL4_MPP
     const uint32_t w_k0 = g << 2;  // 4 uint32 words per 32-element K group
+#endif
 
     // 1. Load & power-of-two rescale X tile [32, 32] into half (zero mantissa rounding!).
+#if MTPLX_HAS_METAL4_MPP
+    // Keep only packed inputs live across the product. Defer exponent
+    // conversion until use so none of the next reads are on this stage's path.
+    const auto slice = next;
+    if (g + 1u < num_groups) next = nc_panel_slice(x_src, w_src, sc_src, g + 1u);
+    const uint4 raw = slice.x;
+    float4 lo, hi;
+    float x_scale = 1.0f, inv_x = 1.0f;
+    if (is_bf16) {
+      NcLoadX8<true>::decode(raw, lo, hi);
+      const float4 a = max(fabs(lo), fabs(hi));
+      float peak = max(max(a.x, a.y), max(a.z, a.w));
+      peak = max(peak, simd_shuffle_xor(peak, 1u));
+      peak = max(peak, simd_shuffle_xor(peak, 2u));
+      nc_pow2_scale_pair(peak, x_scale, inv_x);
+    } else {
+      NcLoadX8<false>::decode(raw, lo, hi);
+    }
+    threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&tg.x[x_m * kPanelBK + x_col]);
+    dst[0] = half4(lo * inv_x);
+    dst[1] = half4(hi * inv_x);
+    if (x_col == 0u) {
+      tg.x_scale[x_m] = x_scale;
+    }
+
+    // 2. Each lane writes 16 consecutive E2M1 values into the same tile.
+    threadgroup half4* wd = reinterpret_cast<threadgroup half4*>(&tg.w[lid * 16u]);
+    const ushort4 packed = as_type<ushort4>(slice.w);
+    wd[0] = unpack_e2m1_u16_half4(packed.x);
+    wd[1] = unpack_e2m1_u16_half4(packed.y);
+    wd[2] = unpack_e2m1_u16_half4(packed.z);
+    wd[3] = unpack_e2m1_u16_half4(packed.w);
+    if (!w_half) tg.w_scale[w_n] = w_n < n_valid ? e8m0_to_f32(slice.exponent) : 0.0f;
+#else
     #pragma unroll
     for (uint32_t r = 0u; r < 8u; ++r) {
       const uint32_t local_m = sg * 8u + r;
@@ -1147,20 +1329,24 @@ inline void moe_mxfp4_panel_impl(
         tg.w_scale[lid] = 0.0f;
       }
     }
+#endif
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // 3. Hardware MMA tile + exact FP32 E8M0 * x_scale accumulation.
 #if MTPLX_HAS_METAL4_MPP
-    mm.run(tA_sg, tB_sg, ct_tile);
-    #pragma unroll
-    for (uint16_t i = 0u; i < ct_acc.get_capacity(); ++i) {
-      if (ct_acc.is_valid_element(i)) {
-        const auto coord = ct_acc.get_multidimensional_index(i);
-        const uint32_t local_n = sg_n * 32u + uint32_t(coord[0]);
-        const uint32_t local_m = sg_m * 16u + uint32_t(coord[1]);
-        const float tile_scale = tg.x_scale[local_m] * tg.w_scale[local_n];
-        ct_acc[i] = fma(tile_scale, ct_tile[i], ct_acc[i]);
+    // A padded SIMD group still stages data and participates in both barriers.
+    if (sg_m * 16u < m_valid && sg_n * 32u < n_valid) {
+      mm.run(tA_sg, tB_sg, ct_tile);
+      #pragma unroll
+      for (uint16_t i = 0u; i < ct_acc.get_capacity(); ++i) {
+        if (ct_acc.is_valid_element(i)) {
+          const auto coord = ct_acc.get_multidimensional_index(i);
+          const uint32_t local_n = sg_n * 32u + uint32_t(coord[0]);
+          const uint32_t local_m = sg_m * 16u + uint32_t(coord[1]);
+          const float tile_scale = tg.x_scale[local_m] * tg.w_scale[local_n];
+          ct_acc[i] = fma(tile_scale, ct_tile[i], ct_acc[i]);
+        }
       }
     }
 #else

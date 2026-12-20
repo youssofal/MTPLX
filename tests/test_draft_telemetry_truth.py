@@ -244,6 +244,22 @@ def test_consecutive_requests_mirror_target_without_pinning(monkeypatch):
         assert "target_mirror" in stats["draft_sampler_policy_source"]
 
 
+def test_nano_default_draft_inherits_native_min_p_unless_pinned(monkeypatch):
+    monkeypatch.delenv("MTPLX_DRAFT_TEMPERATURE_SCALE", raising=False)
+    launch = SamplerConfig(temperature=1.0, top_p=1.0, top_k=0)
+    target = SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
+    state = SimpleNamespace(runtime=SimpleNamespace(backend_id="nemochonk"), draft_sampler=launch)
+
+    def resolve():
+        return openai._resolve_draft_sampler_for_request(
+            state, request_draft_sampler=None, target_temperature=1.0, target_sampler=target
+        )
+
+    assert resolve() == target
+    state.draft_sampler_pinned = True
+    assert resolve() == launch
+
+
 def test_consecutive_requests_launch_draft_desync_sequence(monkeypatch):
     """Launch draft sampler present: 1.0 -> 0.6 -> 0 (greedy coupled) -> 1.0
     with telemetry equal to the engine object each time."""

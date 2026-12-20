@@ -2665,7 +2665,8 @@ def _nemochonk_on_device_accept(
 
     Returns lazy ``(decision [2] int32, alpha [D] float32, finite_ok bool)``.
     """
-    apply_fn, verify_fn = _nemochonk_sampling_fns()
+    from ..nemochonk_draft_program import NATIVE_SAMPLER, native_min_p_probs
+
     logits_f32 = target_logits_2d.astype(mx.float32)
     vocab = int(logits_f32.shape[-1])
     drafts = int(draft_ids.shape[0])
@@ -2675,29 +2676,27 @@ def _nemochonk_on_device_accept(
     min_p = float(sampler.min_p)
     top_k = int(sampler.top_k)
 
-    if drafts == 0:
-        p_row = apply_fn(
-            logits_f32[:1],
+    # Share the MTP filter on Nano's native sampler. The maximum always
+    # survives min_p, so no per-row argmax or full-vocabulary ID mask is needed.
+    rows = logits_f32[: drafts + 1]
+    if (temp, top_p, min_p, top_k) == NATIVE_SAMPLER:
+        p_all = native_min_p_probs(rows)
+    else:
+        apply_fn, _ = _nemochonk_sampling_fns()
+        p_all = apply_fn(
+            rows,
             temperature=temp,
             top_p=top_p,
             min_p=min_p,
             top_k=top_k,
-        )[0]
+        )
+    if drafts == 0:
         next_tok = _mlx_sample_full_vocab_row(
-            p_row, u_sample.reshape(-1)[0].astype(mx.float32)
+            p_all[0], u_sample.reshape(-1)[0].astype(mx.float32)
         )
         decision = mx.stack([mx.array(0, dtype=mx.int32), next_tok], axis=0)
         return decision, mx.zeros((0,), dtype=mx.float32), finite_ok
 
-    # Single full-vocab probability pass across all drafts + bonus row (avoids
-    # materializing [drafts, V] q_full, diff, and residual_probs buffers).
-    p_all = apply_fn(
-        logits_f32[: drafts + 1],
-        temperature=temp,
-        top_p=top_p,
-        min_p=min_p,
-        top_k=top_k,
-    )
     p_bonus = p_all[drafts]
 
     d_ids = draft_ids.reshape(drafts).astype(mx.int32)
@@ -7964,11 +7963,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 cls_name = type(entry).__name__
                 if cls_name == "NemoChonkGDPCache":
                     if keep < verified:
-                        entry.rollback_to(keep)
-                        if isinstance(entry.ssm_state, mx.array):
-                            entry.ssm_state = private_copy(entry.ssm_state)
-                        if isinstance(entry.conv_state, mx.array):
-                            entry.conv_state = private_copy(entry.conv_state)
+                        # Metal rollback already returns two private, offset-zero buffers.
+                        entry.rollback_to(keep, detach_slice=private_copy)
                     else:
                         entry.commit_rollback_window()
                 elif cls_name == "NemoChonkDSACache":

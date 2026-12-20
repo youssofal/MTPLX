@@ -96,6 +96,7 @@ from mtplx.mtp_batch_numerics import (
     normalize_mtp_batch_numerics,
 )
 from mtplx.backends.descriptors import (
+    NEMOCHONK_SAMPLER_DEFAULTS,
     BackendDescriptor,
     ReasoningCodec,
     assistant_target_distribution_choices,
@@ -50023,7 +50024,8 @@ def _resolve_draft_sampler_for_request(
     visible per request instead of silent.
     """
 
-    inkling = getattr(getattr(state, "runtime", None), "backend_id", None) == "inkling2_loop"
+    backend_id = getattr(getattr(state, "runtime", None), "backend_id", None)
+    inkling = backend_id == "inkling2_loop"
     pinned = bool(getattr(state, "draft_sampler_pinned", False))
     if request_draft_sampler is not None:
         resolved = request_draft_sampler
@@ -50036,7 +50038,15 @@ def _resolve_draft_sampler_for_request(
         source = policy = "inkling_argmax"
     else:
         base = getattr(state, "draft_sampler", None)
-        if base is None:
+        # Nano's launcher carries only temperature, top-p and top-k. Restore
+        # the native min-p so small tails cannot force host normalization.
+        if base is None or (
+            backend_id == "nemochonk"
+            and not pinned
+            and not getattr(state, "draft_temperature_curve", None)
+            and target_sampler == SamplerConfig(**NEMOCHONK_SAMPLER_DEFAULTS.to_dict())
+            and base == replace(target_sampler, min_p=0.0)
+        ):
             resolved = target_sampler
             source = "target_mirror"
             policy = "target_mirror"

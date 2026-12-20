@@ -47,8 +47,10 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.base import BaseModelArgs
 
+from mtplx.kernels import nemochonk_trunk
 from mtplx.quant_hadamard import (
     HadamardRotatedQuantizedLinear,
+    fwht32_pair,
     fwht_block,
     has_active_hadamard_modules,
     install_hadamard_wrappers,
@@ -785,6 +787,20 @@ def _project_rotated(layer: HadamardRotatedQuantizedLinear, x: mx.array) -> mx.a
     )
 
 
+def _trunk_linear(layer: nn.Module, x: mx.array, *, rotated: bool = False) -> mx.array:
+    if (
+        not _NEMOCHONK_REFERENCE_MODE and x.shape[:2] == (1, 3)
+        and type(layer) is HadamardRotatedQuantizedLinear and _signed_h32(layer)
+        and nemochonk_trunk.supported(
+            x, layer.weight, layer.scales, layer.get("biases"), layer.group_size, layer.bits, layer.mode
+        )
+    ):
+        if not rotated:
+            x = fwht_block(x, 32, layer.hadamard_in_signs)
+        return nemochonk_trunk.project(x, layer.weight, layer.scales, layer.biases, layer.bits)[0]
+    return _project_rotated(layer, x) if rotated else layer(x)
+
+
 def clamped_relu2(x: mx.array, clamp_scale: float = 16.0) -> mx.array:
     """Apply tanh-clamped squared ReLU preserving NaN and BF16 rounding point."""
     scale = float(clamp_scale)
@@ -1185,7 +1201,9 @@ def _try_pack_linears(
     return None
 
 
-def _run_packed_linear(x: mx.array, spec: tuple[Any, ...]) -> mx.array:
+def _run_packed_linear(
+    x: mx.array, spec: tuple[Any, ...], *, rotated: Optional[mx.array] = None,
+) -> mx.array:
     kind = spec[0]
     if kind == "linear":
         return x @ spec[1].T
@@ -1239,7 +1257,7 @@ def _run_packed_linear(x: mx.array, spec: tuple[Any, ...]) -> mx.array:
         ) = spec
         from mtplx.quant_hadamard import fwht_block
 
-        x_rot = fwht_block(
+        x_rot = rotated if rotated is not None else fwht_block(
             x,
             block_size,
             h_signs,
@@ -1264,6 +1282,29 @@ def _run_packed_linear(x: mx.array, spec: tuple[Any, ...]) -> mx.array:
         )
         return out.astype(x.dtype) if out.dtype != x.dtype else out
     raise ValueError(f"Unsupported packed linear kind: {kind!r}")
+
+
+def _trunk_packed(
+    x: mx.array, spec: tuple[Any, ...], gates: Optional[tuple[Any, ...]] = None,
+    *, rotated: Optional[mx.array] = None,
+) -> tuple[mx.array, Optional[mx.array]]:
+    if not _NEMOCHONK_REFERENCE_MODE and x.shape[:2] == (1, 3) and spec[0] == "h32_qlinear":
+        _, w, s, b, signs, gs, bits, mode, block, sign_mode, use_metal = spec
+        if (
+            use_metal and block == 32 and sign_mode == "sandwich"
+            and nemochonk_trunk.supported(x, w, s, b, gs, bits, mode)
+        ):
+            if rotated is None:
+                rotated = fwht_block(x, block, signs)
+            if (
+                gates is not None and gates[0] == "linear" and gates[1].dtype == x.dtype
+                and gates[1].shape == (96, 3072) and x.shape[-1] == 3072 and w.shape[0] == 18432
+            ):
+                out, gate = nemochonk_trunk.project(rotated, w, s, b, bits, gates=(x, gates[1]))
+                return out, gate
+            out = nemochonk_trunk.project(rotated, w, s, b, bits)[0]
+            return out, _run_packed_linear(x, gates) if gates is not None else None
+    return _run_packed_linear(x, spec, rotated=rotated), _run_packed_linear(x, gates) if gates is not None else None
 
 
 class NemoChonkMXFP8Linear(nn.Module):
@@ -1591,8 +1632,13 @@ class NemoChonkGDPCache:
         self.conv_history = None
         self.last_step_tokens = 0
 
-    def rollback_to(self, accepted_tokens: int) -> None:
-        """O(1) rollback to state after ``accepted_tokens`` (``0 <= k <= last_step_tokens``)."""
+    def rollback_to(
+        self,
+        accepted_tokens: int,
+        *,
+        detach_slice: Callable[[mx.array], mx.array] = mx.contiguous,
+    ) -> None:
+        """Restore a verified prefix. Only reference slices can alias the capture."""
         if self.ssm_snapshots is None or self.conv_history is None:
             raise RuntimeError(
                 "GDP cache rollback requested without captured verify snapshots"
@@ -1621,10 +1667,9 @@ class NemoChonkGDPCache:
             self.ssm_state = s_out
             self.conv_state = conv_out if conv_out is not None else None
         else:
-            # Always detach with mx.contiguous so history buffer can be freed immediately.
-            self.ssm_state = mx.contiguous(self.ssm_snapshots[:, k])
+            self.ssm_state = detach_slice(self.ssm_snapshots[:, k])
             if state_len > 0:
-                self.conv_state = mx.contiguous(self.conv_history[:, k : k + state_len, :])
+                self.conv_state = detach_slice(self.conv_history[:, k : k + state_len, :])
         self.offset -= rejected
         self.commit_rollback_window()
 
@@ -2355,6 +2400,7 @@ class NemoChonkGDPAttention(nn.Module):
         cache: Optional[NemoChonkGDPCache] = None,
         *,
         capture_rollback: bool = False,
+        rotated_qkv: Optional[mx.array] = None,
     ) -> mx.array:
         B, T, _ = x.shape
         plan = self._get_packed_plan(eval_and_alias=False)
@@ -2363,12 +2409,11 @@ class NemoChonkGDPAttention(nn.Module):
         state_len = self.conv_kernel_size - 1
 
         if plan_kind == "6in1":
-            packed_proj = _run_packed_linear(x, plan[1])
+            packed_proj = _run_packed_linear(x, plan[1], rotated=rotated_qkv)
             packed_gates: Optional[mx.array] = None
             proj_dtype = packed_proj.dtype
         elif plan_kind == "4plus2":
-            packed_proj = _run_packed_linear(x, plan[1])
-            packed_gates = _run_packed_linear(x, plan[2])
+            packed_proj, packed_gates = _trunk_packed(x, plan[1], plan[2], rotated=rotated_qkv)
             proj_dtype = packed_proj.dtype
         else:
             q_raw = self.wq(x)
@@ -2447,7 +2492,7 @@ class NemoChonkGDPAttention(nn.Module):
                 else:
                     cache.commit_rollback_window()
             if "rotated_out" in fused:
-                return _project_rotated(self.wo, fused["rotated_out"])
+                return _trunk_linear(self.wo, fused["rotated_out"], rotated=True)
             return self.wo(fused["out"])
 
         if plan_kind == "6in1":
@@ -2627,15 +2672,17 @@ class NemoChonkDSAIndexer(nn.Module):
         cache: Optional[NemoChonkDSACache],
         *,
         offset: int | mx.array,
+        q_positions: Optional[mx.array] = None,
     ) -> tuple[Optional[mx.array], mx.array]:
         """Compute top-k indices ``[B, T, K]`` (-1 padded) using tiled N9 selection when active."""
         B, T, _ = x.shape
         hooks = get_nemochonk_kernels()
-        q_positions = (
-            offset.astype(mx.int32) + mx.arange(T, dtype=mx.int32)
-            if isinstance(offset, mx.array)
-            else mx.arange(int(offset), int(offset) + T, dtype=mx.int32)
-        )
+        if q_positions is None:
+            q_positions = (
+                offset.astype(mx.int32) + mx.arange(T, dtype=mx.int32)
+                if isinstance(offset, mx.array)
+                else mx.arange(int(offset), int(offset) + T, dtype=mx.int32)
+            )
         use_native_idx = (
             self.fp8_indexer
             and self.n_heads == 4
@@ -2843,6 +2890,7 @@ class NemoChonkDSAAttention(nn.Module):
         cache: Optional[NemoChonkDSACache] = None,
         *,
         shared_topk_indices: Optional[mx.array] = None,
+        rotated_qkv: Optional[mx.array] = None,
     ) -> tuple[mx.array, Optional[mx.array]]:
         B, T, _ = x.shape
         offset: int | mx.array = (
@@ -2853,7 +2901,7 @@ class NemoChonkDSAAttention(nn.Module):
 
         qkv_spec = self._get_packed_qkv(eval_and_alias=False)
         if qkv_spec is not None:
-            qkv = _run_packed_linear(x, qkv_spec)
+            qkv, _ = _trunk_packed(x, qkv_spec, rotated=rotated_qkv)
             q_dim = self.n_heads * self.head_dim
             kv_dim = self.n_kv_heads * self.head_dim
             q = qkv[:, :, :q_dim].reshape(B, T, self.n_heads, self.head_dim)
@@ -2863,10 +2911,6 @@ class NemoChonkDSAAttention(nn.Module):
             q = self.wq(x).reshape(B, T, self.n_heads, self.head_dim)
             k_new = self.wk(x).reshape(B, T, self.n_kv_heads * self.head_dim)
             v_new = self.wv(x).reshape(B, T, self.n_kv_heads * self.head_dim)
-
-        topk_indices = shared_topk_indices
-        if self.indexer is not None:
-            _, topk_indices = self.indexer(x, cache, offset=offset)
 
         hooks = get_nemochonk_kernels()
         use_native_mqa = (
@@ -2888,6 +2932,19 @@ class NemoChonkDSAAttention(nn.Module):
             prepared_q, rows, q_positions, next_offset = hooks.dsa_prepare_qkv(
                 qkv, offset, amax_floor=_DEFAULT_INDEXER_AMAX_FLOOR
             )
+        else:
+            q_positions = (
+                offset.astype(mx.int32) + mx.arange(T, dtype=mx.int32)
+                if isinstance(offset, mx.array)
+                else mx.arange(int(offset), int(offset) + T, dtype=mx.int32)
+            )
+
+        # The index and KV rows must both be written at the old device offset.
+        topk_indices = shared_topk_indices
+        if self.indexer is not None:
+            _, topk_indices = self.indexer(x, cache, offset=offset, q_positions=q_positions)
+        if prepared_q is not None:
+            assert cache is not None
             kv_buf, L = cache._append_tensor_kv_rows(rows, next_offset)
         elif cache is not None:
             kv_buf, L = cache.append_kv(k_new, v_new)
@@ -2921,12 +2978,6 @@ class NemoChonkDSAAttention(nn.Module):
             kv_buf = mx.concatenate([k_new, v_new], axis=-1)
             L = T
 
-        if prepared_q is None:
-            q_positions = (
-                offset.astype(mx.int32) + mx.arange(T, dtype=mx.int32)
-                if isinstance(offset, mx.array)
-                else mx.arange(int(offset), int(offset) + T, dtype=mx.int32)
-            )
         if use_native_mqa:
             assert hooks.dsa_sparse_mqa_attend is not None
             out_parts: list[mx.array] = []
@@ -2999,7 +3050,7 @@ class NemoChonkDSAAttention(nn.Module):
                 probs = mx.softmax(scores, axis=-1)
                 attn_out = mx.einsum("bthk,btkd->bthd", probs, v_sel).astype(x.dtype)
 
-        return self.wo(attn_out.reshape(B, T, self.n_heads * self.head_dim)), topk_indices
+        return _trunk_linear(self.wo, attn_out.reshape(B, T, self.n_heads * self.head_dim)), topk_indices
 
 
 # ---------------------------------------------------------------------------
@@ -3017,7 +3068,7 @@ class NemoChonkDenseFFN(nn.Module):
         self.w2 = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
-        h = self.w1(x)
+        h = _trunk_linear(self.w1, x)
         down = self.w2
         if self.clamp_scale == 16.0 and _signed_h32(down):
             hooks = get_nemochonk_kernels()
@@ -3027,7 +3078,7 @@ class NemoChonkDenseFFN(nn.Module):
                 and h.dtype in (mx.bfloat16, mx.float16)
             ):
                 rotated = hooks.clamped_relu2_h32(h, down.hadamard_in_signs)
-                return _project_rotated(down, rotated)
+                return _trunk_linear(down, rotated, rotated=True)
         return down(clamped_relu2(h, self.clamp_scale))
 
 
@@ -3261,14 +3312,18 @@ class NemoChonkLatentMoE(nn.Module):
 
     def project_branches(
         self, ffn_input: mx.array, router_input: mx.array, down_proj_input: Optional[mx.array] = None,
+        *, rotated_down: Optional[mx.array] = None,
     ) -> tuple[mx.array, mx.array]:
         B, T, D = ffn_input.shape
         N = B * T
         dp_in = router_input if down_proj_input is None else down_proj_input
 
         r_flat = router_input.reshape(N, D)
-        dp_flat = dp_in.reshape(N, D)
-        z = self.routed_expert_down_proj(dp_flat)  # [N, D_lat]
+        down = self.routed_expert_down_proj
+        z = (
+            down(dp_in.reshape(N, D)) if rotated_down is None
+            else _project_rotated(down, rotated_down.reshape(N, D))
+        )
 
         hooks = get_nemochonk_kernels()
         used_fused_norm = False
@@ -3487,16 +3542,34 @@ class NemoChonkBlock(nn.Module):
                 streams, self.input_layernorm
             )
 
+        # Only the packed mixer and latent projection use the rotated copies.
+        # Gates, sparse indexing, routing and taps still see the original bits.
+        rotated_qkv = rotated_down = None
+        if (
+            shortcut_in is not None and isinstance(self.mlp, NemoChonkLatentMoE)
+            and attn_in.shape == shortcut_in.shape and attn_in.dtype == shortcut_in.dtype
+            and attn_in.shape[-1] == 3072 and 0 < attn_in.size <= 6 * 3072
+            and attn_in.dtype in (mx.bfloat16, mx.float16)
+            and self.self_attn._pack_box.plan is not None
+            and self.self_attn._pack_box.plan[0] != "unpacked"
+            and _signed_h32(self.self_attn.wq) and _signed_h32(self.mlp.routed_expert_down_proj)
+            and not _NEMOCHONK_REFERENCE_MODE and _gpu_metal_active()
+        ):
+            rotated_qkv, rotated_down = fwht32_pair(
+                attn_in, self.self_attn.wq.hadamard_in_signs,
+                shortcut_in, self.mlp.routed_expert_down_proj.hadamard_in_signs,
+            )
+
         out_topk: Optional[mx.array] = shared_topk_indices
         if isinstance(self.self_attn, NemoChonkGDPAttention):
             gdp_cache = cache if isinstance(cache, NemoChonkGDPCache) else None
             attn_out = self.self_attn(
-                attn_in, cache=gdp_cache, capture_rollback=capture_rollback
+                attn_in, cache=gdp_cache, capture_rollback=capture_rollback, rotated_qkv=rotated_qkv
             )
         else:
             dsa_cache = cache if isinstance(cache, NemoChonkDSACache) else None
             attn_out, out_topk = self.self_attn(
-                attn_in, cache=dsa_cache, shared_topk_indices=shared_topk_indices
+                attn_in, cache=dsa_cache, shared_topk_indices=shared_topk_indices, rotated_qkv=rotated_qkv
             )
 
         shared_update = None
@@ -3509,8 +3582,10 @@ class NemoChonkBlock(nn.Module):
             )
             if isinstance(self.mlp, NemoChonkLatentMoE):
                 routed_in = shortcut_in if shortcut_in is not None else ffn_in
-                if next_shortcut is not None:
-                    ffn_out, shared_update = self.mlp.project_branches(ffn_in, routed_in)
+                if next_shortcut is not None or rotated_down is not None:
+                    ffn_out, shared_update = self.mlp.project_branches(
+                        ffn_in, routed_in, rotated_down=rotated_down
+                    )
                 else:
                     ffn_out = self.mlp(ffn_in, routed_in)
             else:
@@ -3523,24 +3598,28 @@ class NemoChonkBlock(nn.Module):
             if shared_update is not None:
                 update = update + shared_update
             return writer.write(streams, update), out_topk, (None, None)
-        if next_shortcut is not None:
-            read = next_shortcut.shortcut_wide_residual
-            norm = next_shortcut.shortcut_norm
-            assert read is not None and norm is not None
+        if next_shortcut is not None or shared_update is not None:
+            shortcut = None
+            if next_shortcut is not None:
+                read = next_shortcut.shortcut_wide_residual
+                norm = next_shortcut.shortcut_norm
+                assert read is not None and norm is not None
+                if norm.eps == next_norm.eps:
+                    shortcut = (read.read_logit, norm.weight)
             hooks = get_nemochonk_kernels()
             if (
                 hooks.wide_residual_write_read_norm is not None
                 and _hooks_can_run_native(hooks)
                 and streams.dtype in (mx.bfloat16, mx.float16)
-                and norm.eps == next_norm.eps
+                and (next_shortcut is None or shortcut is not None)
             ):
-                streams, attn, shortcut = hooks.wide_residual_write_read_norm(
+                outputs = hooks.wide_residual_write_read_norm(
                     streams, update, writer.write_logit, writer.retention_logit,
                     next_readout.read_logit, next_norm.weight,
                     max_forget=writer.max_forget, eps=next_norm.eps,
-                    shortcut=(read.read_logit, norm.weight), shared_update=shared_update,
+                    shortcut=shortcut, shared_update=shared_update,
                 )
-                return streams, out_topk, (attn, shortcut)
+                return outputs[0], out_topk, (outputs[1], outputs[2] if shortcut is not None else None)
         if shared_update is not None:
             update = update + shared_update
         streams, attn = writer.write_read_norm(streams, update, next_readout, next_norm)

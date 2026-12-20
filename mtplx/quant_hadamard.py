@@ -166,6 +166,42 @@ def _simd_fwht32_snippet(var: str) -> str:
     return "\n        ".join(lines)
 
 
+@lru_cache(maxsize=1)
+def _fwht32_pair_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_fwht32_pair",
+        input_names=["a", "sa", "b", "sb"],
+        output_names=["ya", "yb"],
+        source=f"""
+            const uint col = thread_position_in_grid.x;
+            const size_t i = size_t(thread_position_in_grid.y) * WIDTH + col;
+            const bool second = thread_position_in_grid.z != 0;
+            const uint lane = thread_index_in_simdgroup;
+            const float sign = float((second ? sb : sa)[col]);
+            float v = float((second ? b : a)[i]) * sign;
+            {_simd_fwht32_snippet("v")}
+            (second ? yb : ya)[i] = T(v * 0.17677669529663687f * sign);
+        """,
+    )
+
+
+def fwht32_pair(a: mx.array, sa: mx.array, b: mx.array, sb: mx.array) -> tuple[mx.array, mx.array]:
+    """Two independent signed H32 transforms in one grid, with no stack or split copies."""
+    width = a.shape[-1] if a.shape else 0
+    if (
+        a.shape != b.shape or a.dtype != b.dtype or not a.size or not width or width % 32
+        or sa.shape != (width,) or sb.shape != (width,) or sa.dtype != sb.dtype
+        or not _can_use_metal_fwht(a, sa)
+    ):
+        raise ValueError("Expected matching Metal H32 panels and one sign per column")
+    ya, yb = _fwht32_pair_kernel()(
+        inputs=[a, sa, b, sb], template=[("T", a.dtype), ("WIDTH", width)],
+        grid=(width, a.size // width, 2), threadgroup=(min(256, width), 1, 1),
+        output_shapes=[a.shape, b.shape], output_dtypes=[a.dtype, b.dtype],
+    )
+    return ya, yb
+
+
 @lru_cache(maxsize=None)
 def _fwht_metal_kernel(
     block_size: int,
@@ -1427,6 +1463,7 @@ __all__ = [
     "SUPPORTED_QUANT_BITS",
     "SUPPORTED_SIGN_MODES",
     "affine_wls_quantize",
+    "fwht32_pair",
     "fwht_block",
     "fwht_block_mlx",
     "fwht_threadgroup_size",

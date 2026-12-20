@@ -41,6 +41,8 @@ Core guarantees
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 import os
 from typing import Any
@@ -75,6 +77,17 @@ _STATS: dict[str, int] = {
     "self_checks_failed": 0,
 }
 _VERIFIED_CLASSES: dict[tuple[Any, ...], bool] = {}
+_SHARED_SHAPES = ContextVar("mtplx_qproduct_shared_shapes", default=False)
+
+
+@contextmanager
+def shared_projection_shapes():
+    """Trace aligned projections with one pipeline per lane and panel layout."""
+    token = _SHARED_SHAPES.set(True)
+    try:
+        yield
+    finally:
+        _SHARED_SHAPES.reset(token)
 
 # Clean-room Metal header: mirrors MLX 0.32.2 one-row qmv / qmv_fast lane
 # arithmetic with peeled compile-time CHUNK unrolling and quad-streaming.
@@ -248,11 +261,12 @@ inline float lane_term(
 // MODE == 1: quad-streaming (4 elements at a time, lowest register footprint).
 // MODE == 0: full-block unpack (all VPT weights unpacked before iterating CHUNK).
 template <
-    int CHUNK, int MODE, int NR, int K, int N, int BITS, int G, int VPT,
+    int CHUNK, int MODE, int NR, int BITS, int G, int VPT,
     bool WIDE, bool ALIGNED_N, typename T, typename O, typename S,
     typename XPtr, typename WPtr, typename SPtr, typename BPtr
 >
 inline void run_chunk(
+    int K, int N,
     XPtr x_chunk,
     const thread WPtr* w_row_base,
     const thread SPtr* s_row_base,
@@ -262,7 +276,7 @@ inline void run_chunk(
     uint lane
 ) {
     constexpr int BLOCK = VPT * 32;
-    constexpr int NB = K / BLOCK;
+    const int NB = K / BLOCK;
     constexpr int WPL = VPT * BITS / 32;
     constexpr int W_STEP = BLOCK * BITS / 32;
     constexpr int G_STEP = BLOCK / G;
@@ -436,9 +450,8 @@ inline void run_chunk(
 
 _SOURCE = r"""
     constexpr uint NSG = THREADS / 32;
-    constexpr int WPR = K * BITS / 32;
-    constexpr int GPR = K / G;
-    constexpr bool ALIGNED_N = (N % (NSG * NR) == 0);
+    const int WPR = K * BITS / 32;
+    const int GPR = K / G;
 
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
@@ -470,8 +483,9 @@ _SOURCE = r"""
     for (uint c = 0; c < N_FULL; ++c) {
         const uint rc = c * uint(RCH);
         mtplx_qwen4_qproduct::run_chunk<
-            RCH, MODE, NR, K, N, BITS, G, VPT, WIDE, ALIGNED_N, T, O, S
+            RCH, MODE, NR, BITS, G, VPT, WIDE, ALIGNED_N, T, O, S
         >(
+            K, N,
             x + size_t(rc) * K + lane_col,
             w_row_base,
             s_row_base,
@@ -484,8 +498,9 @@ _SOURCE = r"""
     if constexpr (REM > 0) {
         constexpr uint rc = N_FULL * uint(RCH);
         mtplx_qwen4_qproduct::run_chunk<
-            int(REM), MODE, NR, K, N, BITS, G, VPT, WIDE, ALIGNED_N, T, O, S
+            int(REM), MODE, NR, BITS, G, VPT, WIDE, ALIGNED_N, T, O, S
         >(
+            K, N,
             x + size_t(rc) * K + lane_col,
             w_row_base,
             s_row_base,
@@ -498,13 +513,20 @@ _SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=1)
-def _kernel():
+@lru_cache(maxsize=2)
+def _kernel(shared: bool = False):
+    # MLX binds the shape of the packed matrix as inline bytes. The recorded
+    # launch retains its dimensions and grid even when the pipeline is shared.
+    dimensions = (
+        "const int N = codes_shape[0]; const int K = codes_shape[1] * (32 / BITS); "
+        "constexpr bool ALIGNED_N = true;"
+        if shared else "constexpr bool ALIGNED_N = (N % ((THREADS / 32) * NR) == 0);"
+    )
     return mx.fast.metal_kernel(
-        name="mtplx_qwen4_qproduct",
+        name="mtplx_qwen4_qproduct_shared" if shared else "mtplx_qwen4_qproduct",
         input_names=["x", "codes", "scales", "biases"],
         output_names=["out"],
-        source=_SOURCE,
+        source=dimensions + _SOURCE,
         header=_HEADER,
     )
 
@@ -879,11 +901,13 @@ def qproduct_matmul(
     rows_per_group = (threads_i // 32) * nr_i
     out_dtype = mx.float32 if widen else x.dtype
 
-    # Guarantee row-major contiguous layout for the Metal kernel; mx.contiguous is
-    # a zero-launch no-op on already-contiguous tensors inside mx.compile/ReplaySite.
-    x2 = mx.contiguous(x).reshape(rows, k)
-
-    out = _kernel()(
+    shared = _SHARED_SHAPES.get() and n % rows_per_group == 0
+    # On Nano's shared trace, let metal_kernel enforce row contiguity. An
+    # explicit contiguous can copy a packed activation just because its
+    # recycled allocation is oversized, changing the recorded launches.
+    x2 = (x if shared else mx.contiguous(x)).reshape(rows, k)
+    kernel = _kernel(True) if shared else _kernel()
+    out = kernel(
         inputs=[x2, weight, scales, biases],
         template=[
             ("T", x2.dtype),
@@ -891,8 +915,7 @@ def qproduct_matmul(
             ("S", scales.dtype),
             ("WIDE", bool(widen)),
             ("W", rows),
-            ("K", k),
-            ("N", n),
+            *([] if shared else [("K", k), ("N", n)]),
             ("BITS", bits_i),
             ("G", gs_i),
             ("VPT", vpt),

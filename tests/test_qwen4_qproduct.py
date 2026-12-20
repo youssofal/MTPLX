@@ -25,6 +25,7 @@ from mtplx.kernels.qwen4_qproduct import (
     reset_stats,
     select_launch_config,
     self_check_class,
+    shared_projection_shapes,
     shape_has_any_fenced_win,
     shape_wins_fence,
     stats,
@@ -273,6 +274,34 @@ def test_qwen4_shapes_bit_exact_and_row_stable(
                 assert _bit_equal(got[:, r : r + 1, :], ref), (
                     f"bit mismatch for ({n}x{k}, b{bits}, g{group_size}, {dtype}) at M={m}, row={r}"
                 )
+
+
+@needs_metal
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_compiled_projection_shares_pipeline_across_matrix_shapes(bits, dtype):
+    # Same lane and panel layout, different K and N in the same recording.
+    layers = [_make_qlinear(n, k, bits=bits, group_size=64, dtype=dtype)
+              for n, k in ((512, 3072), (3072, 1536))]
+
+    @mx.compile
+    def pair(x, y):
+        with shared_projection_shapes():
+            return qproduct_linear(x, layers[0]), qproduct_linear(y, layers[1])
+
+    for rows in (3, 6):
+        inputs = [(mx.random.normal((rows, k), key=mx.random.key(k)) * 0.25).astype(dtype)
+                  for k in (3072, 1536)]
+        outputs = pair(*inputs)
+        for got, inp, layer in zip(outputs, inputs, layers, strict=True):
+            assert _bit_equal(got, qproduct_linear(inp, layer))
+            assert _bit_equal(got, mx.concatenate([layer(inp[i:i + 1]) for i in range(rows)]))
+
+        # Same values in oversized packed storage and a genuinely strided view.
+        packed = mx.concatenate([inputs[0], inputs[0]])[:rows]
+        strided = mx.contiguous(inputs[1].T).T
+        for got, ref in zip(pair(packed, strided), outputs, strict=True):
+            assert _bit_equal(got, ref)
 
 
 @needs_metal

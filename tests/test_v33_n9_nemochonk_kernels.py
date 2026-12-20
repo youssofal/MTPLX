@@ -540,6 +540,22 @@ def test_wide_residual_3stream_parity(dtype: mx.Dtype) -> None:
     for actual, expected in zip(combined, split, strict=True):
         assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
 
+    # Single-read blocks also round the shared sum. The two H32 inputs use
+    # different signs and retain the raw mixer/shortcut tensors for routing.
+    single = nc_gdp.wide_residual_write_read_norm(
+        streams, upd, write_l, ret_l, read_la, nw_a, shared_update=extra,
+    )
+    for actual, expected in zip(single, split[:2], strict=True):
+        assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+
+    from mtplx.quant_hadamard import fwht32_pair, fwht_block
+
+    sa, sb = (mx.array(rng.choice([-1, 1], H), dtype=mx.int8) for _ in range(2))
+    pair = fwht32_pair(combined[1], sa, combined[2], sb)
+    separate = fwht_block(split[1], 32, sa), fwht_block(split[2], 32, sb)
+    for actual, expected in zip(pair, separate, strict=True):
+        assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+
     mx.eval(out_r, ref_a, out_2a, out_2b, ref_b, out_w, ref_w, out_fw, out_fn, ref_fn)
     tol = 3e-2 if dtype == mx.bfloat16 else 4e-3
     assert float(mx.max(mx.abs(out_r.astype(mx.float32) - ref_a.astype(mx.float32)))) < tol
@@ -1464,6 +1480,8 @@ def test_nemochonk_gpu_micro_latencies() -> None:
 @pytest.mark.parametrize("bits", [4, 8])
 def test_verify_ffn_matches_rotated_split_projections(dtype: mx.Dtype, bits: int) -> None:
     from mlx import nn
+    from mtplx.attention_context import row_stable_verify
+    from mtplx.kernels import nemochonk_trunk
     from mtplx.models.nemochonk import NemoChonkDenseFFN, clamped_relu2
     from mtplx.quant_hadamard import HadamardRotatedQuantizedLinear
 
@@ -1477,6 +1495,12 @@ def test_verify_ffn_matches_rotated_split_projections(dtype: mx.Dtype, bits: int
         setattr(ffn, attr, HadamardRotatedQuantizedLinear(q, signs=signs))
     for rows in (1, 3, 4, 6, 16):
         x = mx.random.normal((1, rows, 3072)).astype(dtype)
+        if rows == 3:
+            layer = ffn.w1
+            with row_stable_verify(True):
+                assert not nemochonk_trunk.supported(
+                    x, layer.weight, layer.scales, layer.biases, layer.group_size, bits, layer.mode
+                )
         expected = ffn.w2(clamped_relu2(ffn.w1(x)))
         before = nc_moe.route_counters()["clamped_relu2_h32"]
         result = ffn(x)

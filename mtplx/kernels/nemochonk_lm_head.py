@@ -144,8 +144,10 @@ def _kernel_lm_head_router():
         output_names=["logits_out"],
         header=_load_lm_header(False),
         source="""
+          threadgroup nemochonk_lm::RouterPanels tg;
           nemochonk_lm::lm_head_f32_router_impl(
-              x_in, w_in, logits_out, x_in_shape[0], threadgroup_position_in_grid.x);
+              tg, x_in, w_in, logits_out, x_in_shape[0], threadgroup_position_in_grid.x,
+              simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         """,
     )
 
@@ -285,8 +287,8 @@ def lm_head_f32(
         x_rows = x.reshape(M, K)
         logits = _kernel_lm_head_router()(
             inputs=[x_rows if x.dtype == dtype else x_rows.astype(dtype), weight],
-            grid=(V // 16 * 32, 1, 1),
-            threadgroup=(32, 1, 1),
+            grid=(V // 16 * 160, 1, 1),
+            threadgroup=(160, 1, 1),
             output_shapes=[(M, V)],
             output_dtypes=[mx.float32],
         )[0]

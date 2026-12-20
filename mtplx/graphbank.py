@@ -8384,8 +8384,17 @@ class CompiledVerifyBank:
             from mtplx.kernels import launch_cuts
             capture_routes = (launch_cuts.capture_forward() if launch_cuts.counts_hybrid(live.runtime)
                               else contextlib.nullcontext())
+            projections = contextlib.nullcontext()
+            if getattr(live.runtime, "backend_id", None) == "nemochonk":
+                from .attention_context import row_stable_verify_required
+
+                if row_stable_verify_required():
+                    from .kernels.qwen4_qproduct import shared_projection_shapes
+
+                    projections = shared_projection_shapes()
             try:
-                with attention_phase("decode_verify"), compiled_step_body(), causal, deferred_scope, capture_routes as routes:
+                with (attention_phase("decode_verify"), compiled_step_body(), causal,
+                      deferred_scope, projections, capture_routes as routes):
                     result = live._runtime_forward(
                         input_ids,
                         cache=shadow,

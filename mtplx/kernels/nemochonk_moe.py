@@ -251,7 +251,7 @@ def _kernel_up_act_paired():
           desc.io_is_bf16 = params[9];
           desc._pad0 = 0u;
           desc._pad1 = 0u;
-          nemochonk_moe::moe_mxfp4_up_act_paired_impl(
+          nemochonk_moe::moe_mxfp4_up_act_paired_impl<NC_NARROW, NC_BF16>(
               x_in, w_packed, w_scales,
               work_expert_id, work_count, work_rows, work_picks, h_out, desc,
               uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
@@ -771,7 +771,12 @@ def moe_mxfp4_up_act(
             dtype=mx.uint32,
         )
         n_tgs = (N + 15) // 16
+        narrow = (
+            T in (1, 3) and (E, N, K, top_k) == (512, 4096, 768, 10)
+            and nax_detect.nax_available()
+        )
         out_u16 = _kernel_up_act_paired()(
+            template=[("NC_NARROW", narrow), ("NC_BF16", bool(io_bf16))],
             inputs=[
                 _as_u16_contiguous(x.reshape(T, K), dtype),
                 w_u32,

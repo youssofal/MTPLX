@@ -1783,11 +1783,16 @@ def room_for_check_copies(need: int) -> bool:
 _room_for_relocated_banks = room_for_check_copies
 
 
-def _changed_chunks(before: mx.array, after: mx.array, window: list[int]) -> list[int]:
-    """Chunks whose digest differs, outside ``window``."""
+def _chunk_changes(bank: _Bank, array: mx.array) -> mx.array:
+    """Keep the comparison lazy so all banks can finish in one submission."""
+    from . import digest as _digest
 
-    differs = mx.any(before != after, axis=1)
-    mx.eval(differs)
+    return mx.any(bank.before != _digest.digest(array), axis=1)
+
+
+def _changed_chunks(differs: mx.array, window: list[int]) -> list[int]:
+    """Chunks whose evaluated digest flags differ, outside ``window``."""
+
     skip = set(window)
     return [index for index, flag in enumerate(differs.tolist()) if flag and index not in skip]
 
@@ -2977,10 +2982,10 @@ class ReplaySite:
             # shorter than recorded, the replay wrote into ``produced`` and left
             # ``live`` untouched; capture the replay's window and digest from
             # ``produced`` so the bit check compares what the replay actually wrote.
-            after.append(_digest.digest(produced))
+            after.append(_chunk_changes(bank, produced))
             windows.append(_digest.chunk_copy(produced, bank.chunks))
             if grown:
-                live_after.append((bank, _digest.digest(live)))
+                live_after.append((bank, _chunk_changes(bank, live)))
             for out in bank.small:
                 smalls.append((bank, out, private_copy(replayed[out])))
         mx.eval(
@@ -2992,11 +2997,11 @@ class ReplaySite:
         outside = ""
         for bank, now, rows in zip(plan.banks.values(), after, windows):
             bank.native_window = rows
-            changed = _changed_chunks(bank.before, now, bank.chunks)
+            changed = _changed_chunks(now, bank.chunks)
             if changed and not outside:
                 outside = f"input {bank.index}: chunks {changed[:4]} outside rows {bank.chunks[:4]}"
         for bank, live_now in live_after:
-            changed = _changed_chunks(bank.before, live_now, bank.chunks)
+            changed = _changed_chunks(live_now, bank.chunks)
             if changed and not outside:
                 outside = f"input {bank.index}: live chunks {changed[:4]} outside rows {bank.chunks[:4]}"
         for bank, out, copy in smalls:
@@ -3407,16 +3412,22 @@ class ReplaySite:
         if difference is not None:
             return difference
         engine = self._engine
+        # The replay's writes have already passed the live-bank fence. Check
+        # the reference windows and digests together, keeping only flags.
+        checks = []
         for bank in plan.banks.values():
             mlx_bank = outputs[bank.output]
             # The chunks are of a bank laid out row by row, as the replay's was.
             flags = int(engine.describe([mlx_bank])[0].flags) if engine is not None else 0
             if not _digest.supported(mlx_bank) or not flags & 2:
                 return {"output": bank.output, "why": "bank layout", "flags": flags}
-            after = _digest.digest(mlx_bank)
             rows = _digest.chunk_copy(mlx_bank, bank.chunks)
-            mx.eval(after, rows)
-            if not bool(mx.array_equal(rows, bank.native_window).item()):
+            checks.append((_chunk_changes(bank, mlx_bank), mx.array_equal(rows, bank.native_window)))
+        if checks:
+            mx.eval(*(flag for pair in checks for flag in pair))
+        for bank, (after, equal) in zip(plan.banks.values(), checks):
+            if not bool(equal.item()):
+                rows = _digest.chunk_copy(outputs[bank.output], bank.chunks)
                 differing = mx.sum(rows != bank.native_window)
                 mx.eval(differing)
                 return {
@@ -3425,7 +3436,7 @@ class ReplaySite:
                     "elements": int(rows.size),
                     "elements_differing": int(differing.item()),
                 }
-            changed = _changed_chunks(bank.before, after, bank.chunks)
+            changed = _changed_chunks(after, bank.chunks)
             if changed:
                 # MLX wrote this bank outside the rows the caller named: the
                 # call writes more than its windows say, and nothing proves
