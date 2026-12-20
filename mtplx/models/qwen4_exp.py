@@ -6269,7 +6269,7 @@ def _qsa_stock_rows_gather_kv(
 def _qsa_rows_gather_kv_route(cache: Any, rows: int) -> Any:
     """Select the construction-bound gather only for its physical M=4 lane."""
 
-    if int(rows) == 4:
+    if int(rows) == 4 and cache.rows_gather_kv_m4 is not None:
         return cache.rows_gather_kv_m4
     return _qsa_stock_rows_gather_kv
 

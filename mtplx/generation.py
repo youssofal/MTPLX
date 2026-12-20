@@ -5511,6 +5511,7 @@ class _SModeRequestSession:
             profile=self.profile,
         )
         self.tiered_kv_adapters: dict[int, _SModeTieredRotKVCacheAdapter] = {}
+        self.qsa_kv_int8_active: bool = False
         if (self.prompt_len + self.max_tokens) <= int(self.profile.kv_crossover_tokens):
             from .smode.profile import record_smode_short_turn_bypass
 
@@ -6172,6 +6173,7 @@ class _SModeRequestSession:
             "speculation_strategy": str(getattr(self.profile, "speculation_strategy", "")),
             "kv_quant_runtime_enabled": bool(getattr(self.profile, "kv_quant_runtime_enabled", False)),
             "kv_quant_runtime_policy": str(getattr(self.profile, "kv_quant_runtime_policy", "")),
+            "qsa_kv_int8_active": bool(getattr(self, "qsa_kv_int8_active", False)),
             "vision_precision": str(self.profile.vision_precision),
             "vision_tower_untouched": (
                 "untouched" in str(self.profile.vision_precision).lower()
@@ -19929,6 +19931,10 @@ def generate_ar(
     emit_trace(force=True, final=True)
     if _smode_session is not None:
         _smode_session.compress_gdn_states_dv(cache, stage="post_decode")
+        _smode_session.qsa_kv_int8_active = any(
+            getattr(entry, "kv_i8", None) is not None
+            for entry in qsa_entries(cache)
+        )
     _ar_pf_native, _ar_pf_total, _ar_prefill_routes = _prompt_prefill_receipt(
         prompt_state, _ar_coverage, _ar_gdn_wide_before
     )
@@ -30890,6 +30896,54 @@ def generate_mtpk(
         "proposal_sources": dict(_v3_verifier_stats["proposal_sources"]),
     }
     _v3_moe_receipt = _v3_moe_panel_receipt(_v3_moe_stats, _v3_moe_base)
+    _cv_fixed_m4 = (
+        compiled_verify_report.get("fixed_m4")
+        if isinstance(compiled_verify_report, Mapping)
+        else None
+    )
+    _cv_kv_layout = (
+        _cv_fixed_m4.get("kv_layout")
+        if isinstance(_cv_fixed_m4, Mapping)
+        else None
+    )
+    _cv_native = (
+        compiled_verify_report.get("native_engine")
+        if isinstance(compiled_verify_report, Mapping)
+        else None
+    )
+    _cv_cuts = (
+        _cv_native.get("cut_dispatches")
+        if isinstance(_cv_native, Mapping)
+        else None
+    )
+    _cv_i8_dispatches = (
+        int(_cv_cuts.get("kv_int8_nax_attend") or 0)
+        if isinstance(_cv_cuts, Mapping)
+        else 0
+    )
+    _cache_has_kv_i8 = any(
+        getattr(entry, "kv_i8", None) is not None
+        for entry in qsa_entries(cache)
+    )
+    _settled_qsa_kv_int8_active = bool(
+        _qsa_kv_int8_active
+        and (
+            (
+                isinstance(_cv_kv_layout, Mapping)
+                and str(_cv_kv_layout.get("mode") or "").strip().lower() == "sym_int8"
+            )
+            or _cv_i8_dispatches > 0
+            or _cache_has_kv_i8
+            or (
+                fixed_m4_admission.get("engaged") is True
+                and fixed_m4_admission.get("promotion") in {"convert_int8", "adopted", "copied"}
+            )
+        )
+    )
+    if _smode_session is not None:
+        _smode_session.qsa_kv_int8_active = _settled_qsa_kv_int8_active
+    if fixed_m4_admission:
+        fixed_m4_admission["qsa_kv_int8_active"] = _settled_qsa_kv_int8_active
     _v3_smode_receipt = (
         _smode_session.receipt(_v3_verifier_receipt)
         if _smode_session is not None
