@@ -2757,3 +2757,387 @@ def test_moe_30ms_solo_decoder_keeps_p95_under_80ms_and_stalled_owner_wakes() ->
     clock_stall.advance(0.50)
     assert sched_stall.step() is True
     assert len(hooks_stall.chunks) == 2
+
+    # Part C: Cold replacement arriving before an empty step must not inherit
+    # the cancelled slot's 690 ms smooth-cold target for 23 turns.
+    clock_rep = _FakeClock()
+    hooks_rep = _SoloMoEHooks(clock_rep)
+    sched_rep = V3ContinuousScheduler(config=cfg_moe, hooks=hooks_rep, clock=clock_rep)
+    for _ in range(8):
+        sched_rep.record_external_prefill(2048 * 0.00018, tokens=2048)
+    sched_rep.record_external_decode(solo_rd)
+    sched_rep.submit(V3RequestSpec(request_id="old_cold", prompt_ids=tuple(range(12_349)), max_tokens=48))
+    assert sched_rep.step() is True
+    assert sched_rep._smooth_cold_due_s == pytest.approx(23 * solo_rd, abs=1e-4)
+    sched_rep.cancel("old_cold")
+    new_cold = sched_rep.submit(
+        V3RequestSpec(request_id="new_cold", prompt_ids=tuple(range(12_349)), max_tokens=48)
+    )
+    # Normal debt (~107.6 ms) clears in 4 x 30 ms turns (120 ms), far below 23 turns (690 ms).
+    for _ in range(4):
+        clock_rep.advance(solo_rd)
+        sched_rep.record_external_decode(solo_rd)
+    assert sched_rep.step() is True
+    assert new_cold.prompt_tokens_done >= 128, "replacement cold reader inherited stale smooth target"
+
+
+def test_mixed_solo_repayment_cannot_starve_runnable_v3_peer_decoders() -> None:
+    """External solo decode repayment must never starve runnable V3 peers across multi-reader waves."""
+    from types import SimpleNamespace
+    from mtplx.memory_plan import GIB, ModelMemoryProfile
+    from mtplx.server import openai as srv
+
+    def _moe35b_prefill_s(tokens: int, kv_len: int) -> float:
+        depth = 1.0 + (kv_len / 128_000.0) * 0.45
+        return (0.050 + 0.00018 * float(tokens)) * depth
+
+    def _moe35b_decode_s(batch_size: int) -> float:
+        return 0.020 if batch_size <= 1 else (0.016 + 0.0055 * float(batch_size))
+
+    dev_m5 = device_work_profile_for_chip("Apple M5 Max", gpu_cores=40)
+    moe_config = {
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 2048,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "full_attention_interval": 4,
+            "indexer_n_heads": 4,
+            "indexer_head_dim": 128,
+        },
+    }
+    moe_profile = ModelMemoryProfile(
+        model_weights_bytes=int(36.7 * GIB),
+        block_drafter_bytes=488_131_072,
+        has_mtp=True,
+        config=moe_config,
+    )
+    cfg_moe = V3SchedulerConfig.from_memory_plan(
+        ram_gb=128,
+        model_profile=moe_profile,
+        context_len=32_768,
+        device_profile=dev_m5,
+        enable_cow_prefix=False,
+    )
+
+    class _MixedHooks:
+        def __init__(
+            self,
+            clock: _FakeClock,
+            *,
+            cached_by_req: dict[str, int] | None = None,
+            restore_s_by_req: dict[str, float] | None = None,
+        ) -> None:
+            self.clock = clock
+            self.cached_by_req = dict(cached_by_req or {})
+            self.restore_s_by_req = dict(restore_s_by_req or {})
+            self.suspended_solo = True
+            self.suspended_solo_unread = 0
+            self.suspended_solo_rows = 0
+            self.prefill_log: list[tuple[str, int, float]] = []
+            self.decode_times: dict[str, list[float]] = {}
+
+        def prefill_chunk(
+            self, slot: V3Slot, *, token_budget: int, context: RoundContext
+        ) -> V3PrefillStepResult:
+            del context
+            rid = slot.request_id
+            non_compute = 0.0
+            if rid in self.cached_by_req and slot.prompt_tokens_done == 0:
+                restored = self.cached_by_req.pop(rid)
+                slot.prompt_tokens_done = min(slot.prompt_len, restored)
+                slot.prefix_restored_tokens = restored
+                non_compute = self.restore_s_by_req.pop(rid, 0.0)
+            rem = slot.remaining_prefill_tokens
+            take = min(rem, max(1, int(token_budget))) if rem > 0 else 0
+            compute_dt = _moe35b_prefill_s(take, slot.prompt_tokens_done) if take > 0 else 0.004
+            wall_dt = compute_dt + non_compute
+            self.clock.advance(wall_dt)
+            self.prefill_log.append((rid, take, wall_dt))
+            done = (slot.prompt_tokens_done + take) >= slot.prompt_len
+            if done:
+                self.decode_times.setdefault(rid, []).append(self.clock.t)
+            return V3PrefillStepResult(
+                tokens_consumed=take,
+                done_prefill=done,
+                first_token_emitted=done,
+                finished=False,
+                compute_elapsed_s=compute_dt,
+                non_compute_elapsed_s=non_compute,
+            )
+
+        def decode_microbatch(
+            self, microbatch: Any, *, contexts: tuple[RoundContext, ...]
+        ) -> list[V3DecodeStepResult]:
+            del contexts
+            self.clock.advance(_moe35b_decode_s(microbatch.batch_size))
+            out: list[V3DecodeStepResult] = []
+            for s in microbatch.slots:
+                self.decode_times.setdefault(s.request_id, []).append(self.clock.t)
+                gen = min(2, max(1, s.max_tokens - s.tokens_generated))
+                fin = (s.tokens_generated + gen) >= s.max_tokens
+                out.append(
+                    V3DecodeStepResult(
+                        slot_id=s.slot_id,
+                        generated_tokens=gen,
+                        finished=fin,
+                        stop_reason=StopReason.MAX_TOKENS if fin else StopReason.NONE,
+                    )
+                )
+            return out
+
+        def postcommit(self, slot: V3Slot, *, context: RoundContext) -> None:
+            del slot, context
+
+    def _run_mixed_cold(readers: int, rd: float, length: int) -> tuple[int, float, float]:
+        clock = _FakeClock()
+        hooks = _MixedHooks(clock)
+        adapter = V3ServerSchedulerAdapter(config=cfg_moe, hooks=hooks, clock=clock)
+        sched = adapter.scheduler
+        state = SimpleNamespace(
+            v3_scheduler=adapter,
+            model_scheduler=None,
+            runtime=SimpleNamespace(model=None),
+        )
+        sched.qwen4_capacity = Qwen4BatchCapacity.from_plan(
+            cfg_moe, moe_config, 1_048_576, growth_guard=lambda *_: True
+        )
+        hooks.suspended_solo_rows = sched.qwen4_capacity.solo_rows(71, 24, 0)
+        for _ in range(8):
+            sched.record_external_prefill(0.00018 * 2048, tokens=2048)
+
+        active = sched.submit(
+            V3RequestSpec(request_id="active", prompt_ids=[2] * 128, max_tokens=384, verify_width=4)
+        )
+        for _ in range(6):
+            clock.advance(rd)
+            assert srv._maybe_yield_serial_to_v3_step(state, decode_elapsed_s=rd) == 1
+        assert active.last_decode_s == clock.t and active.tokens_generated > 0
+
+        t0 = clock.t
+        before_gen = active.tokens_generated
+        before_reads = len(hooks.prefill_log)
+        for j in range(readers):
+            sched.submit(
+                V3RequestSpec(request_id=f"r{j}", prompt_ids=[10 + j] * length, max_tokens=48, verify_width=4)
+            )
+        for _ in range(200):
+            clock.advance(rd)
+            assert srv._maybe_yield_serial_to_v3_step(state, decode_elapsed_s=rd) == 1
+            if active.tokens_generated > before_gen:
+                break
+        assert active.tokens_generated > before_gen and active.error is None
+        first_reads = len(hooks.prefill_log) - before_reads
+        first_wait_ms = (clock.t - t0) * 1000.0
+
+        # Continue running steady state to confirm no delayed starvation wave.
+        for _ in range(60):
+            if active.is_terminal:
+                break
+            clock.advance(rd)
+            srv._maybe_yield_serial_to_v3_step(state, decode_elapsed_s=rd)
+        act_ts = [t for t in hooks.decode_times["active"] if t >= t0]
+        steady_max_ms = max((b - a) * 1000.0 for a, b in zip(act_ts, act_ts[1:]))
+        return first_reads, first_wait_ms, steady_max_ms
+
+    for readers, rd, length in (
+        (14, 0.030, 4096),
+        (14, 0.030, 12_349),
+        (6, 0.040, 4096),
+    ):
+        reads, wait_ms, steady_ms = _run_mixed_cold(readers, rd, length)
+        assert reads == 1, f"{readers}x{length}@{rd*1000:.0f}ms ran {reads} reads before V3 decode"
+        assert wait_ms <= 190.0, f"{readers}x{length}@{rd*1000:.0f}ms waited {wait_ms:.1f}ms (>190ms)"
+        assert steady_ms < 235.0, f"{readers}x{length}@{rd*1000:.0f}ms steady max {steady_ms:.1f}ms"
+
+    # Mixed 6 warm arrivals (13,674 cached, 553 new, 50 ms restore) + 16.5 ms solo + V3 peer.
+    clock_w = _FakeClock()
+    cached_w = {f"w{j}": 13_674 for j in range(6)}
+    hooks_w = _MixedHooks(
+        clock_w,
+        cached_by_req=cached_w,
+        restore_s_by_req={k: 0.050 for k in cached_w},
+    )
+    adapter_w = V3ServerSchedulerAdapter(config=cfg_moe, hooks=hooks_w, clock=clock_w)
+    sched_w = adapter_w.scheduler
+    state_w = SimpleNamespace(
+        v3_scheduler=adapter_w,
+        model_scheduler=None,
+        runtime=SimpleNamespace(model=None),
+    )
+    sched_w.qwen4_capacity = Qwen4BatchCapacity.from_plan(
+        cfg_moe, moe_config, 1_048_576, growth_guard=lambda *_: True
+    )
+    hooks_w.suspended_solo_rows = sched_w.qwen4_capacity.solo_rows(71, 24, 0)
+    for _ in range(8):
+        sched_w.record_external_prefill(0.00018 * 2048, tokens=2048)
+
+    active_w = sched_w.submit(
+        V3RequestSpec(request_id="active", prompt_ids=[2] * 128, max_tokens=384, verify_width=4)
+    )
+    for _ in range(6):
+        clock_w.advance(0.0165)
+        srv._maybe_yield_serial_to_v3_step(state_w, decode_elapsed_s=0.0165)
+    t0_w = clock_w.t
+    warms = [
+        sched_w.submit(
+            V3RequestSpec(request_id=f"w{j}", prompt_ids=[10 + j] * 14_227, max_tokens=384, verify_width=4)
+        )
+        for j in range(6)
+    ]
+    for _ in range(600):
+        if all(w.first_token_s is not None for w in warms):
+            break
+        clock_w.advance(0.0165)
+        srv._maybe_yield_serial_to_v3_step(state_w, decode_elapsed_s=0.0165)
+    assert all(w.first_token_s is not None and w.error is None for w in warms)
+    assert active_w.error is None
+    warm_gaps_ms = [
+        (b - a) * 1000.0
+        for ts in hooks_w.decode_times.values()
+        for a, b in zip([t for t in ts if t >= t0_w], [t for t in ts if t >= t0_w][1:])
+    ]
+    assert warm_gaps_ms
+    assert max(warm_gaps_ms) < 235.0, f"mixed 6-warm max gap regressed: {max(warm_gaps_ms):.1f}ms"
+
+
+def test_wide_16_and_24_client_warm_restore_keeps_decode_gaps_under_235ms() -> None:
+    """16- and 24-client warm restores tighten first-read chunk width above the 128-tok knee to stay < 235 ms."""
+    from mtplx.memory_plan import GIB, ModelMemoryProfile
+
+    def _moe35b_prefill_s(tokens: int, kv_len: int) -> float:
+        depth = 1.0 + (kv_len / 128_000.0) * 0.45
+        return (0.050 + 0.00018 * float(tokens)) * depth
+
+    def _moe35b_decode_s(batch_size: int) -> float:
+        return 0.020 if batch_size <= 1 else (0.016 + 0.0055 * float(batch_size))
+
+    dev_m5 = device_work_profile_for_chip("Apple M5 Max", gpu_cores=40)
+    moe_profile = ModelMemoryProfile(
+        model_weights_bytes=int(36.7 * GIB),
+        block_drafter_bytes=488_131_072,
+        has_mtp=True,
+        config={
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+            },
+        },
+    )
+    cfg_moe = V3SchedulerConfig.from_memory_plan(
+        ram_gb=128,
+        model_profile=moe_profile,
+        context_len=32_768,
+        device_profile=dev_m5,
+        enable_cow_prefix=False,
+    )
+
+    class _WideWarmHooks:
+        def __init__(self, clock: _FakeClock, n_clients: int) -> None:
+            self.clock = clock
+            self.cached_by_req = {f"w_{i}": 13_674 for i in range(n_clients)}
+            self.restore_s_by_req = {f"w_{i}": 0.050 for i in range(n_clients)}
+            self.first_chunks: list[int] = []
+            self.decode_times: dict[str, list[float]] = {}
+
+        def prefill_chunk(
+            self, slot: V3Slot, *, token_budget: int, context: RoundContext
+        ) -> V3PrefillStepResult:
+            del context
+            rid = slot.request_id
+            non_compute = 0.0
+            is_first_warm = rid in self.cached_by_req and slot.prompt_tokens_done == 0
+            if is_first_warm:
+                restored = self.cached_by_req.pop(rid)
+                slot.prompt_tokens_done = min(slot.prompt_len, restored)
+                slot.prefix_restored_tokens = restored
+                non_compute = self.restore_s_by_req.pop(rid, 0.0)
+            rem = slot.remaining_prefill_tokens
+            take = min(rem, max(1, int(token_budget))) if rem > 0 else 0
+            compute_dt = _moe35b_prefill_s(take, slot.prompt_tokens_done) if take > 0 else 0.004
+            self.clock.advance(compute_dt + non_compute)
+            if is_first_warm:
+                self.first_chunks.append(take)
+            done = (slot.prompt_tokens_done + take) >= slot.prompt_len
+            if done:
+                self.decode_times.setdefault(rid, []).append(self.clock.t)
+            return V3PrefillStepResult(
+                tokens_consumed=take,
+                done_prefill=done,
+                first_token_emitted=done,
+                finished=False,
+                compute_elapsed_s=compute_dt,
+                non_compute_elapsed_s=non_compute,
+            )
+
+        def decode_microbatch(
+            self, microbatch: Any, *, contexts: tuple[RoundContext, ...]
+        ) -> list[V3DecodeStepResult]:
+            del contexts
+            self.clock.advance(_moe35b_decode_s(microbatch.batch_size))
+            out: list[V3DecodeStepResult] = []
+            for s in microbatch.slots:
+                self.decode_times.setdefault(s.request_id, []).append(self.clock.t)
+                gen = min(2, max(1, s.max_tokens - s.tokens_generated))
+                fin = (s.tokens_generated + gen) >= s.max_tokens
+                out.append(
+                    V3DecodeStepResult(
+                        slot_id=s.slot_id,
+                        generated_tokens=gen,
+                        finished=fin,
+                        stop_reason=StopReason.MAX_TOKENS if fin else StopReason.NONE,
+                    )
+                )
+            return out
+
+        def postcommit(self, slot: V3Slot, *, context: RoundContext) -> None:
+            del slot, context
+
+    for n_clients, max_last_ttft_s in ((16, 10.0), (24, 35.0)):
+        clock = _FakeClock()
+        hooks = _WideWarmHooks(clock, n_clients)
+        sched = V3ContinuousScheduler(config=cfg_moe, hooks=hooks, clock=clock)
+        sched.submit(V3RequestSpec(request_id="seed", prompt_ids=tuple(range(13_674)), max_tokens=2))
+        sched.run_until_idle()
+        t0 = clock.t
+        slots = [
+            sched.submit(
+                V3RequestSpec(
+                    request_id=f"w_{i}",
+                    prompt_ids=[100 + i] * 14_227,
+                    max_tokens=384,
+                    verify_width=4,
+                )
+            )
+            for i in range(n_clients)
+        ]
+        sched.run_until_idle()
+        assert all(s.first_token_s is not None and s.error is None for s in slots)
+        gaps_ms = [
+            (b - a) * 1000.0
+            for s in slots
+            for a, b in zip(hooks.decode_times[s.request_id], hooks.decode_times[s.request_id][1:])
+        ]
+        assert gaps_ms
+        assert max(gaps_ms) < 235.0, f"{n_clients}-client warm max gap exceeded 235ms: {max(gaps_ms):.3f}ms"
+        assert sum(g >= 250.0 for g in gaps_ms) == 0
+        assert all(sz >= 128 for sz in hooks.first_chunks), (
+            f"wide warm first chunk collapsed below 128-tok knee: {hooks.first_chunks}"
+        )
+        # Early B<=8 warm clients stay untouched at 320 tokens (slot 0 runs uncontended at 553).
+        assert hooks.first_chunks[1:8] == [320] * 7, f"B<=8 unexpectedly tightened: {hooks.first_chunks[:9]}"
+        assert max(s.prefill_chunks_run for s in slots) <= 3
+        last_ttft_s = max(s.first_token_s - t0 for s in slots if s.first_token_s is not None)
+        assert last_ttft_s < max_last_ttft_s, f"{n_clients}-client last TTFT regressed: {last_ttft_s:.2f}s"
