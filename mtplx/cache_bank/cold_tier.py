@@ -7,6 +7,7 @@ import atexit
 from bisect import bisect_right
 import hashlib
 from collections import Counter, OrderedDict, deque
+from contextlib import closing
 import json
 import logging
 import os
@@ -1485,8 +1486,14 @@ class SessionBankColdTier:
         self._boundary_index_cache_max = 4096
         self._boundary_index_lock = threading.Lock()
         # In-memory lightweight manifest metadata cache (no token_ids_json blobs)
-        # validated against SQLite's File Change Counter + WAL stat so repeated
-        # candidate scans never re-walk multi-MB token overflow pages.
+        # validated via a retained read-only SQLite observer connection using
+        # PRAGMA data_version (never raw open()/close() on the live DB file,
+        # which drops process-wide POSIX fcntl locks on macOS).
+        self._manifest_observer_lock = threading.Lock()
+        self._manifest_observer_conn: sqlite3.Connection | None = None
+        self._manifest_observer_dev: int | None = None
+        self._manifest_observer_ino: int | None = None
+        self._manifest_observer_epoch = 0
         self._manifest_meta_lock = threading.Lock()
         self._manifest_meta_sig: tuple[Any, ...] | None = None
         self._manifest_meta_by_model: dict[tuple[str, int], tuple[dict[str, Any], ...]] = {}
@@ -4106,6 +4113,7 @@ class SessionBankColdTier:
         self.flush(timeout_s=10.0)
         timestamp = time.strftime("%Y%m%d-%H%M%S")
         with self._base_lock:
+            self._close_manifest_observer(clear_cache=True)
             source = self.base_dir
             archive_path = source.with_name(f"{source.name}-archive-{timestamp}")
             if source.exists():
@@ -4163,6 +4171,7 @@ class SessionBankColdTier:
         with self._spill_checkpoints_lock:
             self._spill_checkpoints.clear()
             self._block_spill_cache.clear()
+        self._close_manifest_observer(clear_cache=True)
 
     @staticmethod
     def _entry_identity(entry: Any) -> dict[str, Any]:
@@ -6304,35 +6313,127 @@ class SessionBankColdTier:
             )
         return compatible
 
-    def _manifest_file_signature(self) -> tuple[Any, ...]:
-        """Fast (~10 us) coherence signature over SQLite File Change Counter, Schema Cookie & WAL."""
-        p = str(self._manifest_path)
-        try:
-            st = os.stat(p)
-            fd = os.open(p, os.O_RDONLY)
+    def _close_manifest_observer_locked(self) -> None:
+        conn = self._manifest_observer_conn
+        self._manifest_observer_conn = None
+        self._manifest_observer_dev = None
+        self._manifest_observer_ino = None
+        self._manifest_observer_epoch += 1
+        if conn is not None:
             try:
-                hdr = os.pread(fd, 44, 0)
-            finally:
-                os.close(fd)
-            chg = hdr[24:28] if len(hdr) >= 28 else b""
-            sch = hdr[40:44] if len(hdr) >= 44 else b""
-        except OSError:
-            return (None,)
-        wal_p = p + "-wal"
-        try:
-            wst = os.stat(wal_p)
-            wal_sig: Any = (wst.st_ino, wst.st_size, wst.st_mtime_ns)
-        except OSError:
-            wal_sig = None
-        return (
-            self._store_generation,
-            st.st_ino,
-            st.st_size,
-            st.st_mtime_ns,
-            chg,
-            sch,
-            wal_sig,
+                conn.close()
+            except Exception:
+                pass
+
+    def _close_manifest_observer(self, *, clear_cache: bool = True) -> None:
+        with self._manifest_observer_lock:
+            self._close_manifest_observer_locked()
+        if clear_cache:
+            with self._manifest_meta_lock:
+                self._manifest_meta_sig = None
+                self._manifest_meta_by_model = {}
+
+    def _ensure_manifest_observer_locked(
+        self, st_dev: int, st_ino: int
+    ) -> sqlite3.Connection | None:
+        conn = self._manifest_observer_conn
+        if (
+            conn is not None
+            and self._manifest_observer_dev == st_dev
+            and self._manifest_observer_ino == st_ino
+        ):
+            return conn
+        self._close_manifest_observer_locked()
+        p = str(self._manifest_path)
+        new_conn = sqlite3.connect(
+            p,
+            timeout=30.0,
+            isolation_level=None,
+            check_same_thread=False,
         )
+        try:
+            new_conn.row_factory = sqlite3.Row
+            new_conn.execute("PRAGMA query_only = ON")
+            st_after = os.stat(p)
+        except (OSError, sqlite3.Error):
+            try:
+                new_conn.close()
+            except Exception:
+                pass
+            return None
+        if int(st_after.st_dev) != st_dev or int(st_after.st_ino) != st_ino:
+            try:
+                new_conn.close()
+            except Exception:
+                pass
+            return None
+        self._manifest_observer_conn = new_conn
+        self._manifest_observer_dev = st_dev
+        self._manifest_observer_ino = st_ino
+        self._manifest_observer_epoch += 1
+        return new_conn
+
+    def _manifest_file_signature(self) -> tuple[Any, ...]:
+        """Fast (~3 us) lock-safe coherence signature via retained SQLite PRAGMA data_version."""
+        p = str(self._manifest_path)
+        with self._manifest_observer_lock:
+            try:
+                st = os.stat(p)
+            except OSError:
+                if self._manifest_observer_conn is not None:
+                    self._close_manifest_observer_locked()
+                return (None,)
+            st_dev = int(st.st_dev)
+            st_ino = int(st.st_ino)
+            try:
+                conn = self._ensure_manifest_observer_locked(st_dev, st_ino)
+                if conn is None:
+                    return (None,)
+                row = conn.execute("PRAGMA data_version").fetchone()
+                if row is None:
+                    return (None,)
+                data_version = int(row[0])
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "locked" not in msg and "busy" not in msg:
+                    self._close_manifest_observer_locked()
+                return (None,)
+            except sqlite3.Error:
+                self._close_manifest_observer_locked()
+                return (None,)
+            return (
+                int(self._store_generation),
+                int(self._manifest_observer_epoch),
+                st_dev,
+                st_ino,
+                data_version,
+            )
+
+    def _fetch_manifest_meta_rows(self) -> list[sqlite3.Row]:
+        sql = (
+            f"SELECT {_CANDIDATE_META_COLUMNS} FROM entries "
+            "ORDER BY prefix_len DESC, last_access_s DESC"
+        )
+        p = str(self._manifest_path)
+        with self._manifest_observer_lock:
+            try:
+                st = os.stat(p)
+                conn = self._ensure_manifest_observer_locked(int(st.st_dev), int(st.st_ino))
+            except (OSError, sqlite3.Error):
+                conn = None
+            if conn is not None:
+                try:
+                    return conn.execute(sql).fetchall()
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if "locked" not in msg and "busy" not in msg:
+                        self._close_manifest_observer_locked()
+                    raise
+                except sqlite3.Error:
+                    self._close_manifest_observer_locked()
+                    raise
+        with closing(self._connect()) as conn:
+            return conn.execute(sql).fetchall()
 
     def _manifest_rows_for_model(
         self, *, model_path: str, mtp_enabled: bool
@@ -6343,11 +6444,7 @@ class SessionBankColdTier:
         with self._manifest_meta_lock:
             if sig != (None,) and self._manifest_meta_sig == sig:
                 return self._manifest_meta_by_model.get(key, ())
-        with self._connect() as conn:
-            raw_rows = conn.execute(
-                f"SELECT {_CANDIDATE_META_COLUMNS} FROM entries "
-                "ORDER BY prefix_len DESC, last_access_s DESC"
-            ).fetchall()
+        raw_rows = self._fetch_manifest_meta_rows()
         base_dir_str = str(self.base_dir)
         by_model: dict[tuple[str, int], list[dict[str, Any]]] = {}
         for r in raw_rows:
@@ -6363,8 +6460,17 @@ class SessionBankColdTier:
         sig_after = self._manifest_file_signature()
         if sig_after != (None,) and sig_after == sig:
             with self._manifest_meta_lock:
-                self._manifest_meta_sig = sig_after
-                self._manifest_meta_by_model = frozen
+                cur_sig = self._manifest_meta_sig
+                if cur_sig is None or (
+                    sig_after[0] >= cur_sig[0]
+                    and sig_after[1] >= cur_sig[1]
+                    and (
+                        sig_after[:2] > cur_sig[:2]
+                        or (cur_sig[:4] == sig_after[:4] and sig_after[4] >= cur_sig[4])
+                    )
+                ):
+                    self._manifest_meta_sig = sig_after
+                    self._manifest_meta_by_model = frozen
         return frozen.get(key, ())
 
     def _candidate_rows(

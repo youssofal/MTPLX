@@ -696,6 +696,7 @@ class V3PrefillStepResult:
     is_compile_or_io_outlier: bool = False
     yield_to_decode: bool = False
     ssd_prefetch_yield: bool = False
+    cow_handoff_deferred: bool = False
 
 
 @dataclass(frozen=True)
@@ -2363,6 +2364,7 @@ class V3ContinuousScheduler:
         self._fast_track_time_since_decode_s: float = 0.0
         self._fast_track_debt_streak: int = 0
         self._next_prefill_slot: V3Slot | None = None
+        self._cow_deferred_slot_ids: set[int] = set()
         self._shutdown = False
 
         # Multi-queue non-HOL state
@@ -2834,6 +2836,7 @@ class V3ContinuousScheduler:
             self._fast_track_time_since_decode_s = 0.0
             self._fast_track_debt_streak = 0
             self._next_prefill_slot = None
+            self._cow_deferred_slot_ids.clear()
             self._set_drain_owner_locked(None)
             self._clear_pressure_wait_locked()
             self._step_soft_probes_used = 0
@@ -4781,6 +4784,7 @@ class V3ContinuousScheduler:
                 self._smooth_cold_slot_id = None
             self._prefill_since_decode = False
             self._decode_yield_requested = False
+            self._cow_deferred_slot_ids.clear()
             self._last_prefill_s = 0.0
             self._fast_track_time_since_decode_s = 0.0
             self._fast_track_debt_streak = 0
@@ -5190,6 +5194,17 @@ class V3ContinuousScheduler:
                 other.prefill_deficit_tokens += quantum if consumed >= 64 else consumed
         self._prefill_bypass_streak = 0 if (was_forced or not bypassed_other) else self._prefill_bypass_streak + 1
 
+    def _slot_dense_cow_handoff_fits_locked(self, slot: V3Slot) -> bool:
+        if int(slot.slot_id) in self._cow_deferred_slot_ids:
+            return False
+        fn = getattr(self.hooks, "dense_cow_handoff_fits", None)
+        if callable(fn):
+            try:
+                return bool(fn(slot))
+            except Exception:
+                return True
+        return True
+
     def _choose_next_action(self, *, after_prefill: bool = False) -> str:
         """Choose between prefill chunk, decode microbatch, or postcommit (non-HOL)."""
         with self._lock:
@@ -5228,6 +5243,12 @@ class V3ContinuousScheduler:
                 if (ready_prefill or can_park_ssd)
                 else live_prefill_all
             )
+            affordable_prefill = [
+                s for s in live_prefill if self._slot_dense_cow_handoff_fits_locked(s)
+            ]
+            has_cow_blocked_prefill = len(affordable_prefill) < len(live_prefill)
+            if has_cow_blocked_prefill:
+                live_prefill = affordable_prefill
             now_check = self.clock()
             live_decode = [
                 s for s in self._decode_ready
@@ -5261,7 +5282,7 @@ class V3ContinuousScheduler:
                 self._external_debt_started_s = None
                 self._fast_track_time_since_decode_s = 0.0
                 self._fast_track_debt_streak = 0
-            elif not has_prefill and not has_external_decode:
+            elif not has_prefill and not has_cow_blocked_prefill and not has_external_decode:
                 # V3-only decode with no waiting prefills clears stale debt.
                 self._decode_due_s = 0.0
                 self._smooth_cold_due_s = 0.0
@@ -5374,6 +5395,11 @@ class V3ContinuousScheduler:
         live_prefill = [s for s in self._prefill if not s.cancel_event.is_set()]
         if not live_prefill:
             return self._prefill[0]
+        affordable = [
+            s for s in live_prefill if self._slot_dense_cow_handoff_fits_locked(s)
+        ]
+        if affordable:
+            live_prefill = affordable
         has_live_decode = self._has_any_active_decoder_locked()
         candidates = self._eligible_prefill_candidates_locked(live_prefill, has_live_decode=has_live_decode)
         return self._pick_prefill_candidate_locked(candidates or live_prefill, has_live_decode=has_live_decode)
@@ -5445,6 +5471,8 @@ class V3ContinuousScheduler:
             if slot.is_terminal or slot.cancel_event.is_set():
                 return False
             if _slot_is_multimodal(slot):
+                return False
+            if not self._slot_dense_cow_handoff_fits_locked(slot):
                 return False
             # Only keep an unpublished prefix leader on the single-slot path when
             # followers are actively waiting on it OR when COW prefix publication
@@ -5842,8 +5870,15 @@ class V3ContinuousScheduler:
                 had_any_result = True
                 before_restored, before_matched, _was_first = before_state[int(s.slot_id)]
                 consumed = max(0, int(res.tokens_consumed))
+                is_cow_deferred_yield = bool(
+                    getattr(res, "cow_handoff_deferred", False)
+                    and consumed == 0
+                    and not res.done_prefill
+                    and not res.finished
+                )
                 is_ssd_pending_yield = bool(
-                    res.yield_to_decode
+                    not is_cow_deferred_yield
+                    and res.yield_to_decode
                     and consumed == 0
                     and not res.done_prefill
                     and not res.finished
@@ -5855,20 +5890,23 @@ class V3ContinuousScheduler:
                         )
                     )
                 )
+                is_zero_work_defer = is_ssd_pending_yield or is_cow_deferred_yield
                 is_restore_yield = bool(
                     res.yield_to_decode
                     and consumed == 0
                     and not res.done_prefill
                     and not res.finished
-                    and not is_ssd_pending_yield
+                    and not is_zero_work_defer
                 )
-                if not is_ssd_pending_yield:
+                if is_cow_deferred_yield:
+                    self._cow_deferred_slot_ids.add(int(s.slot_id))
+                if not is_zero_work_defer:
                     any_ssd_pending_only = False
                 if res.yield_to_decode:
                     any_yield = True
                 if res.is_compile_or_io_outlier:
                     any_outlier = True
-                if not is_ssd_pending_yield and _was_first and not res.is_compile_or_io_outlier:
+                if not is_zero_work_defer and _was_first and not res.is_compile_or_io_outlier:
                     nc_dt = float(res.non_compute_elapsed_s or 0.0)
                     if math.isfinite(nc_dt) and nc_dt >= 0.0:
                         clamped_nc = min(_WIDE_DECODE_MAX_RESTORE_MARGIN_S, nc_dt)
@@ -5878,7 +5916,7 @@ class V3ContinuousScheduler:
                             self._ewma_first_chunk_non_compute_s = (
                                 0.7 * self._ewma_first_chunk_non_compute_s + 0.3 * clamped_nc
                             )
-                if res.compute_elapsed_s is not None:
+                if not is_zero_work_defer and res.compute_elapsed_s is not None:
                     compute_vals.append(max(0.0, float(res.compute_elapsed_s)))
                 total_non_compute += max(0.0, float(res.non_compute_elapsed_s or 0.0))
 
@@ -5893,7 +5931,7 @@ class V3ContinuousScheduler:
                 s.prompt_tokens_done = min(s.prompt_len, s.prompt_tokens_done + consumed)
                 if is_restore_yield:
                     s.warm_restore_yielded = True
-                elif not is_ssd_pending_yield and (consumed > 0 or res.done_prefill or res.finished):
+                elif not is_zero_work_defer and (consumed > 0 or res.done_prefill or res.finished):
                     s.prefill_chunks_run += 1
                     self.stats.prefill_chunks += 1
                 if consumed > 0:
@@ -5930,7 +5968,7 @@ class V3ContinuousScheduler:
                 else:
                     if (
                         not is_restore_yield
-                        and not is_ssd_pending_yield
+                        and not is_zero_work_defer
                         and s.is_prefix_leader
                         and not s.prefix_published
                         and s.prefix_ticket is not None
@@ -6013,6 +6051,9 @@ class V3ContinuousScheduler:
                 )
                 if any_yield or hit_budget:
                     self._decode_yield_requested = True
+
+            if settled_work or terminals:
+                self._cow_deferred_slot_ids.clear()
 
             if total_consumed > 0:
                 compute_dt_est = max(compute_vals) if compute_vals else None
@@ -6233,8 +6274,15 @@ class V3ContinuousScheduler:
         with self._lock:
             dt = max(0.0, ended - started)
             consumed = max(0, int(res.tokens_consumed))
+            is_cow_deferred_yield = bool(
+                getattr(res, "cow_handoff_deferred", False)
+                and consumed == 0
+                and not res.done_prefill
+                and not res.finished
+            )
             is_ssd_pending_yield = bool(
-                res.yield_to_decode
+                not is_cow_deferred_yield
+                and res.yield_to_decode
                 and consumed == 0
                 and not res.done_prefill
                 and not res.finished
@@ -6246,15 +6294,18 @@ class V3ContinuousScheduler:
                     )
                 )
             )
+            is_zero_work_defer = is_ssd_pending_yield or is_cow_deferred_yield
             is_restore_yield = bool(
                 res.yield_to_decode
                 and consumed == 0
                 and not res.done_prefill
                 and not res.finished
-                and not is_ssd_pending_yield
+                and not is_zero_work_defer
             )
+            if is_cow_deferred_yield:
+                self._cow_deferred_slot_ids.add(int(slot.slot_id))
             if self._has_any_active_decoder_locked():
-                if not is_ssd_pending_yield:
+                if not is_zero_work_defer:
                     self._charge_prefill_debt_locked(
                         dt,
                         now=ended,
@@ -6269,6 +6320,13 @@ class V3ContinuousScheduler:
                     )
                 if is_restore_yield or is_ssd_pending_yield:
                     self._decode_yield_requested = True
+                elif is_cow_deferred_yield and not any(
+                    not s.is_terminal
+                    and not s.cancel_event.is_set()
+                    and self._slot_dense_cow_handoff_fits_locked(s)
+                    for s in self._prefill
+                ):
+                    self._decode_yield_requested = True
             restored_delta = max(0, int(slot.prefix_restored_tokens) - before_restored)
             matched_delta = max(0, int(slot.prefix_matched_tokens) - before_matched)
             if restored_delta > 0:
@@ -6281,7 +6339,7 @@ class V3ContinuousScheduler:
             slot.prompt_tokens_done = min(slot.prompt_len, slot.prompt_tokens_done + consumed)
             if is_restore_yield:
                 slot.warm_restore_yielded = True
-            elif not is_ssd_pending_yield:
+            elif not is_zero_work_defer:
                 slot.prefill_chunks_run += 1
                 self.stats.prefill_chunks += 1
             self.stats.prefix_recomputed_tokens += consumed
@@ -6317,90 +6375,95 @@ class V3ContinuousScheduler:
                 )
                 terminals.append(slot)
             else:
-                if was_first_entry and not res.is_compile_or_io_outlier:
-                    nc_dt = float(res.non_compute_elapsed_s)
-                    if math.isfinite(nc_dt) and nc_dt >= 0.0:
-                        clamped_nc = min(_WIDE_DECODE_MAX_RESTORE_MARGIN_S, nc_dt)
-                        if self._ewma_first_chunk_non_compute_s is None:
-                            self._ewma_first_chunk_non_compute_s = clamped_nc
+                if settled_work:
+                    self._cow_deferred_slot_ids.clear()
+                if is_cow_deferred_yield:
+                    pass
+                else:
+                    if was_first_entry and not res.is_compile_or_io_outlier:
+                        nc_dt = float(res.non_compute_elapsed_s)
+                        if math.isfinite(nc_dt) and nc_dt >= 0.0:
+                            clamped_nc = min(_WIDE_DECODE_MAX_RESTORE_MARGIN_S, nc_dt)
+                            if self._ewma_first_chunk_non_compute_s is None:
+                                self._ewma_first_chunk_non_compute_s = clamped_nc
+                            else:
+                                self._ewma_first_chunk_non_compute_s = (
+                                    0.7 * self._ewma_first_chunk_non_compute_s + 0.3 * clamped_nc
+                                )
+                    unseparated_ssd = (
+                        was_first_entry
+                        and isinstance(slot.metadata, Mapping)
+                        and slot.metadata.get("session_cache_source") == "ssd"
+                    )
+                    planned_full_cap = adaptive_cap if has_live_decoders else full_uncontended_cap
+                    self._update_prefill_ewma_locked(
+                        consumed=consumed,
+                        chunk_cap=adaptive_cap if has_live_decoders else 0,
+                        wall_dt=dt,
+                        compute_elapsed_s=res.compute_elapsed_s,
+                        non_compute_elapsed_s=res.non_compute_elapsed_s,
+                        is_compile_or_io_outlier=res.is_compile_or_io_outlier,
+                        unseparated_ssd_restore=unseparated_ssd,
+                        is_clipped_tail=bool(planned_full_cap > 0 and consumed < planned_full_cap),
+                        done_prefill=bool(res.done_prefill),
+                        request_id=slot.request_id,
+                    )
+                    if self._draining is None:
+                        self._update_prefill_fairness_locked(
+                            slot, chosen_prio=chosen_prio, was_forced=was_forced,
+                            consumed=consumed, had_live_decoders=has_live_decoders,
+                        )
+                    # Publish immutable shared checkpoint as soon as leader reaches boundary!
+                    if (
+                        not is_restore_yield
+                        and not is_ssd_pending_yield
+                        and slot.is_prefix_leader
+                        and not slot.prefix_published
+                        and slot.prefix_ticket is not None
+                        and slot.prompt_tokens_done >= slot.shared_prefix_tokens
+                    ):
+                        slot.prefix_published = True
+                        page_size = self.config.page_size_tokens
+                        n_pages = (
+                            (slot.shared_prefix_tokens + page_size - 1) // page_size
+                            if slot.shared_prefix_tokens > 0
+                            else 0
+                        )
+                        if res.prefix_page_payloads is not None:
+                            payloads: Sequence[Any] = res.prefix_page_payloads
+                        elif self._driver_manages_cow_cursor():
+                            # Never fabricate placeholder bytes(page_size) pages on real
+                            # QSA/Qwen4 drivers: empty payloads wake followers safely
+                            # without polluting cow_store.
+                            payloads = ()
+                        elif slot.cow_view is not None:
+                            payloads = [
+                                slot.cow_view.read_page(i)
+                                if i < slot.cow_view.total_page_count
+                                else bytes(page_size)
+                                for i in range(n_pages)
+                            ]
                         else:
-                            self._ewma_first_chunk_non_compute_s = (
-                                0.7 * self._ewma_first_chunk_non_compute_s + 0.3 * clamped_nc
-                            )
-                unseparated_ssd = (
-                    was_first_entry
-                    and isinstance(slot.metadata, Mapping)
-                    and slot.metadata.get("session_cache_source") == "ssd"
-                )
-                planned_full_cap = adaptive_cap if has_live_decoders else full_uncontended_cap
-                self._update_prefill_ewma_locked(
-                    consumed=consumed,
-                    chunk_cap=adaptive_cap if has_live_decoders else 0,
-                    wall_dt=dt,
-                    compute_elapsed_s=res.compute_elapsed_s,
-                    non_compute_elapsed_s=res.non_compute_elapsed_s,
-                    is_compile_or_io_outlier=res.is_compile_or_io_outlier,
-                    unseparated_ssd_restore=unseparated_ssd,
-                    is_clipped_tail=bool(planned_full_cap > 0 and consumed < planned_full_cap),
-                    done_prefill=bool(res.done_prefill),
-                    request_id=slot.request_id,
-                )
-                if self._draining is None:
-                    self._update_prefill_fairness_locked(
-                        slot, chosen_prio=chosen_prio, was_forced=was_forced,
-                        consumed=consumed, had_live_decoders=has_live_decoders,
-                    )
-                # Publish immutable shared checkpoint as soon as leader reaches boundary!
-                if (
-                    not is_restore_yield
-                    and not is_ssd_pending_yield
-                    and slot.is_prefix_leader
-                    and not slot.prefix_published
-                    and slot.prefix_ticket is not None
-                    and slot.prompt_tokens_done >= slot.shared_prefix_tokens
-                ):
-                    slot.prefix_published = True
-                    page_size = self.config.page_size_tokens
-                    n_pages = (
-                        (slot.shared_prefix_tokens + page_size - 1) // page_size
-                        if slot.shared_prefix_tokens > 0
-                        else 0
-                    )
-                    if res.prefix_page_payloads is not None:
-                        payloads: Sequence[Any] = res.prefix_page_payloads
-                    elif self._driver_manages_cow_cursor():
-                        # Never fabricate placeholder bytes(page_size) pages on real
-                        # QSA/Qwen4 drivers: empty payloads wake followers safely
-                        # without polluting cow_store.
-                        payloads = ()
-                    elif slot.cow_view is not None:
-                        payloads = [
-                            slot.cow_view.read_page(i)
-                            if i < slot.cow_view.total_page_count
-                            else bytes(page_size)
-                            for i in range(n_pages)
-                        ]
-                    else:
-                        payloads = [bytes(page_size) for _ in range(n_pages)]
-                    vis_epoch = self._visibility_epoch
-                    self._visibility_epoch += 1
-                    publish_leader_args = (
-                        slot.prefix_ticket,
-                        payloads,
-                        res.prefix_aux_snapshot,
-                        vis_epoch,
-                    )
+                            payloads = [bytes(page_size) for _ in range(n_pages)]
+                        vis_epoch = self._visibility_epoch
+                        self._visibility_epoch += 1
+                        publish_leader_args = (
+                            slot.prefix_ticket,
+                            payloads,
+                            res.prefix_aux_snapshot,
+                            vis_epoch,
+                        )
 
-                if res.finished:
-                    slot.stop_reason = res.stop_reason
-                    self._remove_from_phase_queues_locked(slot)
-                    slot.phase = RequestPhase.POSTCOMMIT
-                    self._postcommit.append(slot)
-                elif res.done_prefill or slot.remaining_prefill_tokens == 0:
-                    self._remove_from_phase_queues_locked(slot)
-                    slot.phase = RequestPhase.DECODE_READY
-                    slot.last_decode_s = ended
-                    self._decode_ready.append(slot)
+                    if res.finished:
+                        slot.stop_reason = res.stop_reason
+                        self._remove_from_phase_queues_locked(slot)
+                        slot.phase = RequestPhase.POSTCOMMIT
+                        self._postcommit.append(slot)
+                    elif res.done_prefill or slot.remaining_prefill_tokens == 0:
+                        self._remove_from_phase_queues_locked(slot)
+                        slot.phase = RequestPhase.DECODE_READY
+                        slot.last_decode_s = ended
+                        self._decode_ready.append(slot)
 
         if settled_work:
             progress_heartbeat.tick()
@@ -7063,6 +7126,7 @@ class V3ContinuousScheduler:
             self._prefill_since_decode = False
             self._v3_decode_due_after_prefill = False
             self._decode_yield_requested = False
+            self._cow_deferred_slot_ids.clear()
             self._last_prefill_s = 0.0
             self._fast_track_time_since_decode_s = 0.0
             self._fast_track_debt_streak = 0
@@ -7163,6 +7227,7 @@ class V3ContinuousScheduler:
         self._drain_last_turn.pop(slot.slot_id, None)
         if self._next_prefill_slot is slot:
             self._next_prefill_slot = None
+        self._cow_deferred_slot_ids.clear()
         if isinstance(slot.metadata, dict):
             slot.metadata.pop("_qwen4_paged_cohort", None)
         if len(self._active) <= 1:
@@ -7182,7 +7247,14 @@ class V3ContinuousScheduler:
                 (guarded and phase != RequestPhase.FINISHED)
                 or not self._qwen4_growth_fits(peers, self._qwen4_peak_locked(peers), peers[0])
             ):
-                owner = min(peers, key=lambda s: (s.needs_growth, s.reserved_tokens))
+                owner = min(
+                    peers,
+                    key=lambda s: (
+                        not self._slot_dense_cow_handoff_fits_locked(s),
+                        s.needs_growth,
+                        s.reserved_tokens,
+                    ),
+                )
                 owner.metadata["v3_capacity_drain"] = True
                 self._set_drain_owner_locked(owner, resume=guarded, checked_epoch=None)
                 drain_rechecked = not (guarded and phase != RequestPhase.FINISHED)
@@ -7195,7 +7267,14 @@ class V3ContinuousScheduler:
             ):
                 peers = list(self._active.values())
                 guarded = self.qwen4_capacity.growth_guard is not None
-                owner = min(peers, key=lambda s: (s.needs_growth, s.reserved_tokens))
+                owner = min(
+                    peers,
+                    key=lambda s: (
+                        not self._slot_dense_cow_handoff_fits_locked(s),
+                        s.needs_growth,
+                        s.reserved_tokens,
+                    ),
+                )
                 owner.metadata["v3_capacity_drain"] = True
                 self._set_drain_owner_locked(owner, resume=guarded, checked_epoch=None)
                 self._refresh_qwen4_reservation_locked()
@@ -7984,6 +8063,13 @@ class Qwen4ConcurrentBatchCoordinator:
         if callable(fn):
             return max(0, int(fn() or 0))
         return 0
+
+    def dense_cow_handoff_fits(self, slot: V3Slot) -> bool:
+        owner = getattr(self._prefill_fn, "__self__", None)
+        fn = getattr(owner, "dense_cow_handoff_fits", None)
+        if callable(fn):
+            return bool(fn(slot))
+        return True
 
     def prefill_packed_batch(
         self,

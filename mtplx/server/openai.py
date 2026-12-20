@@ -42936,6 +42936,85 @@ class _Qwen4BatchedExecutionDriver:
             widened[:, -1:, :]
         )
 
+    @staticmethod
+    def _dense_cow_rows_for_cache(single_cache: Sequence[Any] | None) -> int:
+        if not single_cache:
+            return 0
+        for entry in single_cache:
+            if entry is None:
+                continue
+            if bool(getattr(entry, "_cow_parked_tail_only", False)):
+                return 0
+            pages = getattr(entry, "_cow_prefix_pages", None)
+            if pages:
+                pg = max(4, int(getattr(pages[0], "page_size", 256) or 256))
+                return len(pages) * pg
+        return 0
+
+    def _pending_cow_handoff_rows(self, cand_slot: Any) -> int:
+        cow_view = getattr(cand_slot, "cow_view", None)
+        lease = getattr(cow_view, "lease", None) if cow_view is not None else None
+        if lease is None or getattr(lease, "released", True):
+            return 0
+        ckpt = getattr(lease, "checkpoint", None)
+        if ckpt is None:
+            return 0
+        pg = max(4, int(getattr(ckpt, "page_size_tokens", 256) or 256))
+        shared_toks = int(getattr(ckpt, "prefix_tokens", 0) or 0)
+        if shared_toks <= 0 or (
+            shared_toks >= int(getattr(cand_slot, "prompt_len", 0) or 0)
+            and not self._has_mtp(cand_slot)
+        ):
+            return 0
+        return (shared_toks // pg) * pg
+
+    def _dense_cow_handoff_fits(self, cand_slot: Any) -> bool:
+        """True when ``cand_slot`` can safely restore a dense COW prefix within budget.
+
+        Counts every currently retained dense single-slot copy (including yielded,
+        in-flight prefill, and not-yet-merged decode slots) against the single
+        shared handoff funded by paged admission, preserving already-restored
+        slots and zero-copy exact hits.
+        """
+        cand_sid = int(cand_slot.slot_id)
+        if cand_sid in self._slot_single_caches:
+            return True
+        cand_rows = self._pending_cow_handoff_rows(cand_slot)
+        if cand_rows <= 0:
+            return True
+        sched = self._scheduler_obj()
+        capacity = getattr(sched, "qwen4_capacity", None) if sched is not None else None
+        if capacity is None:
+            return True
+        live_rows = [
+            r
+            for r in (
+                self._dense_cow_rows_for_cache(c)
+                for c in tuple(self._slot_single_caches.values())
+            )
+            if r > 0
+        ]
+        if not live_rows:
+            return True
+        all_rows = [*live_rows, cand_rows]
+        # Paged admission funds one dense shared-prefix handoff (max(all_rows)).
+        # Gate any simultaneous extra dense copies against funded budget & headroom.
+        extra_rows = sum(all_rows) - max(all_rows)
+        if extra_rows <= 0:
+            return True
+        extra_bytes = extra_rows * int(capacity.bytes_per_row)
+        base_res = int(getattr(sched, "_reserved_bytes", 0) or 0)
+        planned_peak = base_res + extra_bytes
+        if planned_peak > int(capacity.budget_bytes):
+            return False
+        guard = getattr(capacity, "growth_guard", None)
+        if callable(guard) and not bool(guard(planned_peak, cand_slot)):
+            return False
+        return True
+
+    def dense_cow_handoff_fits(self, cand_slot: Any) -> bool:
+        return self._dense_cow_handoff_fits(cand_slot)
+
     def prefill_packed_fn(
         self,
         entries: tuple[tuple[Any, Any, Any], ...],
@@ -42974,81 +43053,13 @@ class _Qwen4BatchedExecutionDriver:
         cur_max_kv = 0
         batch_start_s = time.perf_counter()
 
-        def _dense_cow_rows_for_cache(single_cache: Sequence[Any] | None) -> int:
-            if not single_cache:
-                return 0
-            for entry in single_cache:
-                if entry is None:
-                    continue
-                if bool(getattr(entry, "_cow_parked_tail_only", False)):
-                    return 0
-                pages = getattr(entry, "_cow_prefix_pages", None)
-                if pages:
-                    pg = max(4, int(getattr(pages[0], "page_size", 256) or 256))
-                    return len(pages) * pg
-            return 0
-
-        def _pending_cow_handoff_rows(cand_slot: Any) -> int:
-            cow_view = getattr(cand_slot, "cow_view", None)
-            lease = getattr(cow_view, "lease", None) if cow_view is not None else None
-            if lease is None or getattr(lease, "released", True):
-                return 0
-            ckpt = getattr(lease, "checkpoint", None)
-            if ckpt is None:
-                return 0
-            pg = max(4, int(getattr(ckpt, "page_size_tokens", 256) or 256))
-            shared_toks = int(getattr(ckpt, "prefix_tokens", 0) or 0)
-            if shared_toks <= 0 or (
-                shared_toks >= int(getattr(cand_slot, "prompt_len", 0) or 0)
-                and not self._has_mtp(cand_slot)
-            ):
-                return 0
-            return (shared_toks // pg) * pg
-
-        def _dense_cow_handoff_fits(cand_slot: Any) -> bool:
-            cand_sid = int(cand_slot.slot_id)
-            if cand_sid in self._slot_single_caches:
-                return True
-            cand_rows = _pending_cow_handoff_rows(cand_slot)
-            if cand_rows <= 0:
-                return True
-            sched = self._scheduler_obj()
-            capacity = getattr(sched, "qwen4_capacity", None) if sched is not None else None
-            if capacity is None:
-                return True
-            live_rows = [
-                r
-                for r in (
-                    _dense_cow_rows_for_cache(c)
-                    for c in self._slot_single_caches.values()
-                )
-                if r > 0
-            ]
-            if not live_rows:
-                return True
-            all_rows = [*live_rows, cand_rows]
-            # Paged admission funds one dense shared-prefix handoff (max(all_rows)).
-            # Gate any simultaneous extra dense copies against funded budget & headroom.
-            extra_rows = sum(all_rows) - max(all_rows)
-            if extra_rows <= 0:
-                return True
-            extra_bytes = extra_rows * int(capacity.bytes_per_row)
-            base_res = int(getattr(sched, "_reserved_bytes", 0) or 0)
-            planned_peak = base_res + extra_bytes
-            if planned_peak > int(capacity.budget_bytes):
-                return False
-            guard = getattr(capacity, "growth_guard", None)
-            if callable(guard) and not bool(guard(planned_peak, cand_slot)):
-                return False
-            return True
-
         for entry_idx, (slot_state, slot, context) in enumerate(entries):
             if tokens_allocated >= total_budget:
                 break
             has_more_entries = (entry_idx + 1) < len(entries)
             if slot.is_terminal or slot.cancel_event.is_set():
                 continue
-            if not _dense_cow_handoff_fits(slot):
+            if not self._dense_cow_handoff_fits(slot):
                 continue
             if has_live_decoders and step_budget_s > 0.0 and (results or compute_items):
                 elapsed_before_s = max(0.0, time.perf_counter() - batch_start_s)
@@ -43570,6 +43581,18 @@ class _Qwen4BatchedExecutionDriver:
 
         prefill_fn_start_s = time.perf_counter()
         sid = int(slot.slot_id)
+        if not self._dense_cow_handoff_fits(slot):
+            return V3PrefillStepResult(
+                tokens_consumed=0,
+                done_prefill=False,
+                first_token_emitted=False,
+                finished=False,
+                compute_elapsed_s=0.0,
+                non_compute_elapsed_s=0.0,
+                is_compile_or_io_outlier=True,
+                yield_to_decode=True,
+                cow_handoff_deferred=True,
+            )
         prep = self._prepare_slot_for_prefill(
             slot_state,
             slot,
@@ -45156,6 +45179,15 @@ class _ServerV3SchedulerHooks:
             return int(self.qwen4_driver.active_paged_pool_cap())
         return 0
 
+    def dense_cow_handoff_fits(self, slot: Any) -> bool:
+        if self.qwen4_driver is not None:
+            return bool(self.qwen4_driver.dense_cow_handoff_fits(slot))
+        if self.qwen4_coordinator is not None:
+            fn = getattr(self.qwen4_coordinator, "dense_cow_handoff_fits", None)
+            if callable(fn):
+                return bool(fn(slot))
+        return True
+
     def prefill_packed_batch(self, batch: Any) -> dict[int, Any]:
         if self.qwen4_coordinator is None:
             s0 = batch.slots[0]
@@ -45176,6 +45208,7 @@ class _ServerV3SchedulerHooks:
             cancel_ev = getattr(slot, "cancel_event", None)
             if (
                 getattr(res_obj, "stop_reason", None) == StopReason.CANCELLED
+                or bool(getattr(res_obj, "cow_handoff_deferred", False))
                 or bool(getattr(slot, "is_terminal", False))
                 or bool(cancel_ev is not None and cancel_ev.is_set())
             ):
@@ -45254,6 +45287,7 @@ class _ServerV3SchedulerHooks:
             cancel_ev = getattr(slot, "cancel_event", None)
             if (
                 getattr(res_obj, "stop_reason", None) == StopReason.CANCELLED
+                or bool(getattr(res_obj, "cow_handoff_deferred", False))
                 or bool(getattr(slot, "is_terminal", False))
                 or bool(cancel_ev is not None and cancel_ev.is_set())
             ):

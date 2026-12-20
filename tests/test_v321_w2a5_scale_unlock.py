@@ -1275,3 +1275,422 @@ def test_w2a5_r1_recurrent_has_resident_prefix_requires_exact_checkpoint_no_lazy
     bank_lazy._insert_entry(lazy_entry)
     assert bank_lazy.has_resident_prefix(shared) is False
     assert lazy_calls[0] == 0
+
+
+def test_w2a5_r2_single_slot_image_followup_respects_dense_cow_handoff_budget() -> None:
+    """R2 P0 #1: single-slot image follow-ups share the dense COW affordability guard."""
+    from mtplx.vision.splice import VisionSplice
+    from tests.test_v321_w2a4_packed_prefill_cow import _build_r1_cow_scheduler_fixture
+    from tests.test_v32_n4_scheduler_stutter_and_recovery import _FakeClock
+
+    def _retained_dense_rows(drv: Any) -> list[int]:
+        rows: list[int] = []
+        for c in drv._slot_single_caches.values():
+            for entry in c:
+                if entry is None:
+                    continue
+                if bool(getattr(entry, "_cow_parked_tail_only", False)):
+                    break
+                pages = getattr(entry, "_cow_prefix_pages", None)
+                if pages:
+                    pg = max(4, int(getattr(pages[0], "page_size", 256) or 256))
+                    rows.append(len(pages) * pg)
+                    break
+        return rows
+
+    for n_decoders, max_lanes in ((16, 24), (24, 32)):
+        sched, drv, bank, cow, shared, spec = _build_r1_cow_scheduler_fixture(
+            packed=True, max_lanes=max_lanes
+        )
+        seed = sched.submit(spec("seed", "seed", shared + (87, 92), out=1))
+        sched.run_until_idle(max_steps=50)
+        assert seed.error is None and cow.stats()["checkpoints"]
+        bank.clear()
+
+        sched.qwen4_capacity = replace(
+            sched.qwen4_capacity,
+            bytes_per_row=384,
+            fixed_bytes=128 << 10,
+            budget_bytes=64 << 20,
+            growth_guard=lambda _p, _s: True,
+        )
+        leaders = [
+            sched.submit(
+                spec(f"active{i}", f"active{i}", shared + (60 + i,) * 8, out=40)
+            )
+            for i in range(n_decoders)
+        ]
+        sched._admit_waiting()
+        sched._run_one_prefill_chunk()
+        assert len(sched._decode_ready) == n_decoders
+        assert sched.step()
+        assert len(sched._decode_ready) == n_decoders
+
+        sched.config = replace(
+            sched.config,
+            active_decode_min_prefill_chunk_tokens=128,
+            active_decode_target_stall_s=0.12,
+            prefill_chunk_tokens=2048,
+        )
+        sched._ewma_prefill_fixed_s = 0.050
+        sched._ewma_prefill_s_per_tok = 0.00018
+        sched._last_decode_time_s = 0.105
+
+        coord = sched.hooks
+        bridge = object.__new__(openai_mod._ServerV3SchedulerHooks)
+        bridge.state = drv.state
+        bridge.qwen4_coordinator = coord
+        bridge.qwen4_driver = drv
+        packed_seen_ids: list[list[str]] = []
+
+        class _ServerHooksProxy:
+            def __getattr__(self, key: str) -> Any:
+                return getattr(coord, key)
+
+            def prefill_chunk(self, *args: Any, **kwargs: Any) -> Any:
+                return bridge.prefill_chunk(*args, **kwargs)
+
+            def prefill_packed_batch(self, batch: Any, *args: Any, **kwargs: Any) -> Any:
+                packed_seen_ids.append([s.request_id for s in batch.slots])
+                return bridge.prefill_packed_batch(batch, *args, **kwargs)
+
+        sched.hooks = _ServerHooksProxy()
+
+        slots = []
+        for i in range(8):
+            vision = i == 1
+            tail = (
+                (20 + i,) * 550
+                if not vision
+                else (20 + i,) * 530 + (250,) * 16 + (16,) * 4
+            )
+            req = spec(f"t{i}", f"s{i}", shared + tail, out=2)
+            req.metadata["tool_append"] = not vision
+            req.metadata["request_observability"].update(
+                live_frontier_result_turn=True,
+                request_message_roles=["user", "assistant", "tool"]
+                + (["user"] if vision else []),
+                system_prefix_tokens=520,
+                request_session_prefix_diagnostic={
+                    "exact_prefix_match": False,
+                    "matched_prefix_len": 520,
+                },
+            )
+            if vision:
+                splice = VisionSplice(
+                    image_pad_token_id=250,
+                    embeddings=mx.ones((16, 128), dtype=mx.bfloat16),
+                    image_digests=(123 + i,),
+                    pad_counts=(16,),
+                )
+                req.metadata["generation_kwargs"]["vision_splice"] = splice
+                req = replace(
+                    req,
+                    has_image_history=True,
+                    media_fingerprints=openai_mod._v3_media_fingerprints_for_request(
+                        req.metadata["generation_kwargs"],
+                        req.metadata["request_observability"],
+                        text_only_prefix=True,
+                    ),
+                )
+            slots.append(sched.submit(req))
+
+        sched._admit_waiting()
+        tight_budget = int(sched._reserved_bytes)
+        sched.qwen4_capacity = replace(sched.qwen4_capacity, budget_bytes=tight_budget)
+        clock = _FakeClock(start=sched.clock())
+        sched.clock = clock
+        prev_restore = drv._try_restore_qwen4_cow_prefix
+
+        def _timed_restore(**kw: Any) -> Any:
+            out = prev_restore(**kw)
+            clock.advance(0.050)
+            return out
+
+        drv._try_restore_qwen4_cow_prefix = _timed_restore  # type: ignore[method-assign]
+
+        with patch.object(
+            openai_mod,
+            "time",
+            types.SimpleNamespace(perf_counter=clock, monotonic=clock, time=time.time),
+        ):
+            # Step 1: funded text row restores and yields; direct single-slot call on
+            # blocked image row MUST defer cleanly without allocating a second dense copy.
+            assert sched.step()
+            assert len(_retained_dense_rows(drv)) == 1
+            assert slots[0].warm_restore_yielded is True
+            img_slot = slots[1]
+            assert bridge.dense_cow_handoff_fits(img_slot) is False
+            direct_res = drv.prefill_fn(
+                coord._get_or_alloc_state(img_slot),
+                img_slot,
+                256,
+                types.SimpleNamespace(),
+            )
+            assert direct_res.cow_handoff_deferred is True
+            assert direct_res.tokens_consumed == 0
+            assert len(_retained_dense_rows(drv)) == 1
+            assert img_slot.warm_restore_yielded is False
+
+            # Zero-copy exact non-MTP hit remains immediately affordable even at 0 margin.
+            exact_probe = types.SimpleNamespace(
+                slot_id=9999,
+                prompt_len=len(shared),
+                cow_view=img_slot.cow_view,
+                verify_width=1,
+                metadata={},
+            )
+            assert drv.dense_cow_handoff_fits(exact_probe) is True
+
+            # Existing growth_guard denial is also enforced when budget_bytes has headroom.
+            saved_cap = sched.qwen4_capacity
+            sched.qwen4_capacity = replace(
+                saved_cap,
+                budget_bytes=tight_budget + (8 << 20),
+                growth_guard=lambda _p, _s: False,
+            )
+            assert drv.dense_cow_handoff_fits(img_slot) is False
+            sched.qwen4_capacity = saved_cap
+
+            # Run all 8 waiters (7 text + 1 image follow-up) to completion.
+            for _ in range(400):
+                if all(s.is_terminal for s in slots):
+                    break
+                assert sched.step()
+                dense_now = _retained_dense_rows(drv)
+                if tight_budget - int(sched._reserved_bytes) <= 0:
+                    assert len(dense_now) <= 1, f"Zero-margin dense copies > 1: {dense_now}"
+                if len(dense_now) > 1:
+                    extra_rows = sum(dense_now) - max(dense_now)
+                    extra_bytes = extra_rows * int(sched.qwen4_capacity.bytes_per_row)
+                    assert int(sched._reserved_bytes) + extra_bytes <= tight_budget, (
+                        f"Unfunded dense copies retained: rows={dense_now} "
+                        f"reserved={sched._reserved_bytes} extra={extra_bytes} budget={tight_budget}"
+                    )
+
+        assert all(s.is_terminal and s.error is None and s.tokens_generated == 2 for s in slots)
+        assert slots[1].metadata.get("session_cache_source") == "cow_prefix"
+        assert all("t1" not in batch_ids for batch_ids in packed_seen_ids)
+
+        for sl in [*leaders, *slots]:
+            if not sl.is_terminal:
+                sched.cancel(sl.request_id)
+        sched.step()
+        assert cow.stats()["active_leases"] == 0
+
+
+def test_w2a5_r2_cold_tier_retained_data_version_preserves_sqlite_locks_and_visibility(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P1 #2: retained PRAGMA data_version observer preserves SQLite locks & external visibility."""
+    import os
+    import sqlite3
+    import subprocess
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    shared = tuple(range(1, 301))
+    toks = shared + (777,) * 40
+    q_partial = shared + (888,) * 60
+    q_exact = toks + (99,)
+
+    def _open_cold(path: Path) -> SessionBankColdTier:
+        ct = SessionBankColdTier(
+            base_dir=path, mode="on", max_bytes=256 * MIB, min_prefix_tokens=64
+        )
+        for th in threading.enumerate():
+            if th.name == "mtplx-sessionbank-orphan-cleanup":
+                th.join(15.0)
+        return ct
+
+    def _partial(ct: SessionBankColdTier) -> dict[str, Any] | None:
+        return ct.best_partial_prefix_metadata(
+            q_partial,
+            min_restore_point=250,
+            min_matched_tokens=64,
+            block_min_matched_tokens=64,
+            model_path="qwen4-35b",
+            mtp_enabled=False,
+            require_mtp_history=False,
+        )
+
+    def _exact(ct: SessionBankColdTier) -> dict[str, Any] | None:
+        return ct.best_exact_prefix_metadata(
+            q_exact,
+            model_path="qwen4-35b",
+            mtp_enabled=False,
+            require_mtp_history=False,
+            verify_payload=False,
+        )
+
+    def _points(ct: SessionBankColdTier) -> tuple[int | None, int | None]:
+        return ((_exact(ct) or {}).get("restore_point"), (_partial(ct) or {}).get("restore_point"))
+
+    ext_hits_code = (
+        "import sqlite3, sys\n"
+        "conn = sqlite3.connect(sys.argv[1], timeout=0.05)\n"
+        "try:\n"
+        "    with conn:\n"
+        "        conn.execute('UPDATE entries SET hits = hits + 2')\n"
+        "    print('committed')\n"
+        "except sqlite3.OperationalError as exc:\n"
+        "    print('blocked', str(exc))\n"
+        "finally:\n"
+        "    conn.close()\n"
+    )
+    ext_model_code = (
+        "import sqlite3, sys\n"
+        "conn = sqlite3.connect(sys.argv[1])\n"
+        "with conn:\n"
+        "    conn.execute('UPDATE entries SET model_path = ?', (sys.argv[2],))\n"
+        "conn.close()\n"
+    )
+
+    # 1) Overlapping local writer + local probe + external writer in BOTH DELETE and WAL modes.
+    for arm in (
+        "partial_delete",
+        "exact_delete",
+        "cold_miss_delete",
+        "partial_wal",
+        "exact_wal",
+        "cold_miss_wal",
+    ):
+        ct = _open_cold(tmp_path / f"lock_{arm}")
+        orig_connect = ct._connect
+        try:
+            entry = _make_recurrent_entry(toks, [128, 256, 288])
+            eid = ct.entry_id_for(entry)
+            assert ct.put_entry(entry) and ct.flush(timeout_s=12.0)
+            db = ct._manifest_path
+
+            def _hits() -> int:
+                with closing(orig_connect()) as rconn:
+                    return int(rconn.execute("SELECT hits FROM entries").fetchone()[0])
+
+            with closing(orig_connect()) as keep:
+                if arm.endswith("_wal"):
+                    assert keep.execute("PRAGMA journal_mode=wal").fetchone()[0] == "wal"
+                if "cold_miss" not in arm:
+                    assert _points(ct) == (340, 288)
+                    assert ct._manifest_meta_sig is not None
+                assert _hits() == 0
+
+                ready, release = threading.Event(), threading.Event()
+                trace_errors: list[str] = []
+
+                def _trace(sql: str) -> None:
+                    if sql == "COMMIT":
+                        ready.set()
+                        if not release.wait(10.0):
+                            trace_errors.append("trace timeout")
+
+                def _traced_connect() -> sqlite3.Connection:
+                    conn = orig_connect()
+                    if threading.current_thread().name.startswith("r2-writer"):
+                        conn.set_trace_callback(_trace)
+                    return conn
+
+                ct._connect = _traced_connect  # type: ignore[method-assign]
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="r2-writer") as ex:
+                    fut = ex.submit(ct.record_accepted_restore, eid)
+                    try:
+                        assert ready.wait(4.0)
+                        if arm.startswith("exact"):
+                            assert (_exact(ct) or {}).get("restore_point") == 340
+                        else:
+                            assert (_partial(ct) or {}).get("restore_point") == 288
+                        ext_out = subprocess.run(
+                            [sys.executable, "-I", "-S", "-B", "-c", ext_hits_code, str(db)],
+                            capture_output=True,
+                            text=True,
+                            timeout=5.0,
+                            check=True,
+                        ).stdout.strip()
+                        mid_hits = _hits()
+                    finally:
+                        release.set()
+                    fut.result(timeout=5.0)
+                    assert not trace_errors
+                assert ext_out.startswith("blocked"), f"External writer bypassed lock in {arm}: {ext_out}"
+                assert mid_hits == 0
+                assert _hits() == 1
+                assert keep.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        finally:
+            ct._connect = orig_connect  # type: ignore[method-assign]
+            ct.close(flush=True)
+            assert ct._manifest_observer_conn is None
+
+    # 2) External cross-process & independent local commits + inode replacement (DELETE & WAL, 0 payload opens).
+    payload_opens: list[str] = []
+    real_open = builtins.open
+    real_read_text = Path.read_text
+
+    def _spy_open(file: Any, *args: Any, **kwargs: Any):
+        if str(file).endswith("payload.json"):
+            payload_opens.append(str(file))
+        return real_open(file, *args, **kwargs)
+
+    def _spy_read_text(self_p: Path, *args: Any, **kwargs: Any) -> str:
+        if self_p.name == "payload.json":
+            payload_opens.append(str(self_p))
+        return real_read_text(self_p, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _spy_open)
+    monkeypatch.setattr(Path, "read_text", _spy_read_text)
+
+    for mode in ("delete", "wal"):
+        ct = _open_cold(tmp_path / f"vis_{mode}")
+        try:
+            assert ct.put_entry(_make_recurrent_entry(toks, [128, 256, 288])) and ct.flush(
+                timeout_s=12.0
+            )
+            db = ct._manifest_path
+            with closing(sqlite3.connect(db)) as wc:
+                assert wc.execute(f"PRAGMA journal_mode={mode}").fetchone()[0] == mode
+                wc.execute("PRAGMA wal_autocheckpoint=0")
+                if mode == "wal":
+                    wc.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                assert _points(ct) == (340, 288)
+                payload_opens.clear()
+                for k in range(4):
+                    target_model = ("qwen4-35c", "qwen4-35b")[k % 2]
+                    old_sig = ct._manifest_file_signature()
+                    st_before = db.stat()
+                    if k < 2:
+                        subprocess.run(
+                            [sys.executable, "-I", "-S", "-B", "-c", ext_model_code, str(db), target_model],
+                            timeout=5.0,
+                            check=True,
+                        )
+                    else:
+                        wc.execute("UPDATE entries SET model_path = ?", (target_model,))
+                        # Uncommitted write stays invisible.
+                        assert _points(ct) == ((340, 288) if k % 2 == 0 else (None, None))
+                        wc.commit()
+                    if mode == "delete":
+                        os.utime(db, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+                    new_sig = ct._manifest_file_signature()
+                    assert new_sig != old_sig and new_sig[4] != old_sig[4]
+                    assert _points(ct) == ((None, None) if k % 2 == 0 else (340, 288))
+                assert payload_opens == []
+
+            # Clean inode replacement resets observer and refreshes metadata with 0 payload opens.
+            tmp_db = db.with_name("manifest.sqlite.replacement")
+            with closing(sqlite3.connect(db)) as src, closing(sqlite3.connect(tmp_db)) as dst:
+                src.backup(dst)
+                with dst:
+                    dst.execute("UPDATE entries SET model_path = 'replaced-model'")
+            old_sig = ct._manifest_file_signature()
+            for sidecar in (db.with_name("manifest.sqlite-wal"), db.with_name("manifest.sqlite-shm")):
+                if sidecar.exists():
+                    sidecar.unlink()
+            os.replace(tmp_db, db)
+            new_sig = ct._manifest_file_signature()
+            assert new_sig != old_sig and new_sig[1] > old_sig[1]
+            assert _points(ct) == (None, None)
+            assert payload_opens == []
+        finally:
+            ct.close(flush=True)
+            assert ct._manifest_observer_conn is None
