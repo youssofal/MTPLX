@@ -44,11 +44,11 @@ BLOCK_DRAFTER_RING_KV_BYTES = 64 * 1024 * 1024
 BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY: dict[str, int] = {
     "qwen4_moe": int(0.85 * GIB),
     "qwen4_moe_text": int(0.85 * GIB),
-    "nemochonk": int(0.80 * GIB),
-    "nemochonk_text": int(0.80 * GIB),
-    "nemochonk_mtp": int(0.80 * GIB),
-    "mistral_large5": int(0.80 * GIB),
-    "mistral_large5_text": int(0.80 * GIB),
+    "nemochonk": int(1.85 * GIB),
+    "nemochonk_text": int(1.85 * GIB),
+    "nemochonk_mtp": int(1.85 * GIB),
+    "mistral_large5": int(1.85 * GIB),
+    "mistral_large5_text": int(1.85 * GIB),
     "inkling2_loop": int(1.0 * GIB),
     "inkling2_loop_text": int(1.0 * GIB),
     "inkling2": int(1.0 * GIB),
@@ -57,6 +57,31 @@ BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY: dict[str, int] = {
     "qwen3_8_27b": int(1.25 * GIB),
 }
 DEFAULT_BLOCK_DRAFTER_BYTES = int(0.85 * GIB)
+
+_DRAFTER_REVISION_MARKERS: frozenset[str] = frozenset(
+    {
+        "mtplx_block_drafter_version",
+        "draft_block_causal_version",
+        "last_write_refine_version",
+        "selected_prefix_bridge.independent_write_version",
+        "selected_prefix_bridge.terminal_disabled_version",
+    }
+)
+
+
+def default_block_drafter_quant_bits(family: str) -> int | None:
+    """Shared default on-the-fly quantization bits for unquantized block drafters.
+
+    Mistral 5 Nano (``nemochonk*`` / ``mistral_large5*``) keeps BF16 weights by
+    default (``None``) so on-the-fly Q4 quantization never degrades acceptance;
+    Inkling defaults to 8-bit; other families default to 4-bit.
+    """
+    norm = str(family or "").strip().lower().replace("-", "_")
+    if norm.startswith(("nemochonk", "mistral_large5")):
+        return None
+    if norm.startswith("inkling"):
+        return 8
+    return 4
 
 
 def parse_memory_limit_bytes(raw: str | None) -> int | None:
@@ -1114,23 +1139,25 @@ def _estimate_drafter_dir_resident_bytes(
         return raw_total
 
     is_inkling = family.startswith("inkling")
+    default_bits = default_block_drafter_quant_bits(family)
     env_bits_raw = (
         os.environ.get("MTPLX_INKLING_DFLASH2_BITS")
         if is_inkling
         else os.environ.get("MTPLX_BLOCK_DRAFTER_BITS")
     )
+    target_bits: int | None
     if env_bits_raw is not None:
         norm = str(env_bits_raw).strip().lower()
-        if norm in {"0", "16", "bf16", "fp16", "off", "false", "no", "none"}:
-            return raw_total
-        try:
-            target_bits = int(norm)
-        except ValueError:
-            target_bits = 8 if is_inkling else 4
-        if target_bits not in (2, 3, 4, 6, 8):
-            return raw_total
+        if norm in {"0", "16", "bf16", "fp16", "fp32", "off", "false", "no", "none"}:
+            target_bits = None
+        else:
+            try:
+                parsed_bits = int(norm)
+            except ValueError:
+                parsed_bits = default_bits
+            target_bits = parsed_bits if parsed_bits in (2, 3, 4, 6, 8) else None
     else:
-        target_bits = 8 if is_inkling else 4
+        target_bits = default_bits
 
     group_size = 64
     if not is_inkling:
@@ -1165,58 +1192,104 @@ def _estimate_drafter_dir_resident_bytes(
             dtype = str(meta.get("dtype") or "")
             shape = meta.get("shape") or []
             clean_name = name.removeprefix("model.")
-            if is_inkling:
-                quantizable = (
-                    dtype in ("BF16", "F16", "F32")
-                    and len(shape) == 2
-                    and clean_name.endswith(".weight")
-                    and not any(
-                        tok in clean_name
-                        for tok in ("candidate_selector", "embed", "norm", "lm_head")
-                    )
-                    and int(shape[-1]) >= group_size
-                    and int(shape[-1]) % group_size == 0
-                )
-            else:
-                mod_path = (
-                    clean_name[: -len(".weight")]
-                    if clean_name.endswith(".weight")
-                    else ""
-                )
-                is_backbone = (
-                    mod_path == "fc"
-                    or ".self_attn." in mod_path
-                    or ".mlp." in mod_path
-                )
-                quantizable = (
-                    dtype in ("BF16", "F16", "F32")
-                    and len(shape) == 2
-                    and bool(mod_path)
-                    and is_backbone
-                    and not any(
-                        tok in mod_path
-                        for tok in (
-                            "attention_conv",
-                            "mlp_conv",
-                            "bridge",
-                            "candidate_selector",
-                            "selector",
-                            "embed",
-                            "norm",
-                            "lm_head",
+            if (
+                clean_name in _DRAFTER_REVISION_MARKERS
+                or clean_name == "selected_prefix_bridge.out.weight"
+            ):
+                continue
+            quantizable = False
+            if target_bits is not None:
+                if is_inkling:
+                    quantizable = (
+                        dtype in ("BF16", "F16", "F32")
+                        and len(shape) == 2
+                        and clean_name.endswith(".weight")
+                        and not any(
+                            tok in clean_name
+                            for tok in ("candidate_selector", "embed", "norm", "lm_head")
                         )
+                        and int(shape[-1]) >= group_size
+                        and int(shape[-1]) % group_size == 0
                     )
-                    and int(shape[-1]) >= group_size
-                    and int(shape[-1]) % group_size == 0
-                )
-            if quantizable:
+                else:
+                    mod_path = (
+                        clean_name[: -len(".weight")]
+                        if clean_name.endswith(".weight")
+                        else ""
+                    )
+                    is_backbone = (
+                        mod_path == "fc"
+                        or ".self_attn." in mod_path
+                        or ".mlp." in mod_path
+                    )
+                    quantizable = (
+                        dtype in ("BF16", "F16", "F32")
+                        and len(shape) == 2
+                        and bool(mod_path)
+                        and is_backbone
+                        and not any(
+                            tok in mod_path
+                            for tok in (
+                                "attention_conv",
+                                "mlp_conv",
+                                "bridge",
+                                "candidate_selector",
+                                "selector",
+                                "embed",
+                                "norm",
+                                "lm_head",
+                            )
+                        )
+                        and int(shape[-1]) >= group_size
+                        and int(shape[-1]) % group_size == 0
+                    )
+            if quantizable and target_bits is not None:
                 out_dim, in_dim = int(shape[0]), int(shape[1])
                 packed = out_dim * ((in_dim * target_bits + 7) // 8)
                 scales_biases = 2 * out_dim * (in_dim // group_size) * 2
                 estimated += packed + scales_biases
+            elif dtype in ("BF16", "F16", "F32") and isinstance(shape, list):
+                numel = 1
+                for dim in shape:
+                    numel *= max(0, int(dim))
+                estimated += 2 * numel
             else:
                 estimated += max(0, nbytes)
     return estimated if (parsed_any and estimated > 0) else raw_total
+
+
+def _explicit_q4_draft_head_extra_bytes(config: dict | None) -> int:
+    """Extra bytes for an explicitly constructed standalone 4-bit draft ``lm_head``.
+
+    Charged ONCE only when ``MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS=4`` requests a
+    dedicated 4-bit head AND no resident shortlist head is already borrowed
+    (avoiding double-charging Nano's ``DraftShortlistLMHead``).
+    """
+    if not isinstance(config, dict):
+        return 0
+    raw = (os.environ.get("MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS") or "").strip().lower()
+    if raw not in {"4", "q4", "1", "on", "true", "yes"}:
+        return 0
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    if bool(text.get("tie_word_embeddings", config.get("tie_word_embeddings", False))):
+        return 0
+    vocab_size = int(text.get("vocab_size") or config.get("vocab_size") or 0)
+    hidden_size = int(text.get("hidden_size") or text.get("dim") or config.get("hidden_size") or 0)
+    if vocab_size < 65536 or hidden_size <= 0 or (hidden_size % 64) != 0:
+        return 0
+    if _is_nemochonk_config(config):
+        sl_raw = (os.environ.get("MTPLX_NEMOCHONK_DRAFT_SHORTLIST") or "1").strip().lower()
+        sl_on = sl_raw not in {"0", "false", "no", "off", "none"}
+        quant = config.get("quantization") or config.get("quantization_config") or {}
+        lm_quant = None
+        if isinstance(quant, dict):
+            lm_quant = quant.get("lm_head") or quant.get("output") or quant.get("language_model.lm_head")
+        if sl_on and lm_quant is None and not isinstance(quant.get("bits") if isinstance(quant, dict) else None, int):
+            # Dense BF16/FP16 Nano borrows DraftShortlistLMHead zero-copy.
+            return 0
+    packed = vocab_size * ((hidden_size * 4 + 7) // 8)
+    scales_biases = 2 * vocab_size * (hidden_size // 64) * 2
+    return packed + scales_biases
 
 
 _BLOCK_DRAFTER_UNBOUNDED_MIN_CAP = 256
@@ -1402,19 +1475,20 @@ def block_drafter_weights_bytes(
     if loaded_weights_bytes is not None and int(loaded_weights_bytes) > 0:
         return int(loaded_weights_bytes)
     family = _block_drafter_family_from_config(config)
+    extra_head = _explicit_q4_draft_head_extra_bytes(config)
     if drafter_path is not None:
         try:
             root = Path(drafter_path).expanduser()
             if root.is_dir():
                 estimated = _estimate_drafter_dir_resident_bytes(root, family=family)
                 if estimated is not None and estimated > 0:
-                    return estimated
+                    return estimated + extra_head
         except OSError:
             pass
     default_total = BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY.get(
         family, DEFAULT_BLOCK_DRAFTER_BYTES
     )
-    return max(0, default_total - BLOCK_DRAFTER_RING_KV_BYTES)
+    return max(0, default_total - BLOCK_DRAFTER_RING_KV_BYTES) + extra_head
 
 
 def block_drafter_memory_bytes(
@@ -1461,16 +1535,17 @@ def block_drafter_memory_bytes(
     if loaded_weights_bytes is not None and int(loaded_weights_bytes) > 0:
         return int(loaded_weights_bytes) + ring
     family = _block_drafter_family_from_config(config)
+    extra_head = _explicit_q4_draft_head_extra_bytes(config)
     if drafter_path is not None:
         try:
             root = Path(drafter_path).expanduser()
             if root.is_dir():
                 estimated = _estimate_drafter_dir_resident_bytes(root, family=family)
                 if estimated is not None and estimated > 0:
-                    return estimated + ring
+                    return estimated + extra_head + ring
         except OSError:
             pass
-    return BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY.get(family, DEFAULT_BLOCK_DRAFTER_BYTES)
+    return BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY.get(family, DEFAULT_BLOCK_DRAFTER_BYTES) + extra_head
 
 
 def os_headroom_floor_bytes(

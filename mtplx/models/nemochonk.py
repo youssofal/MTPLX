@@ -944,17 +944,20 @@ def quantize_weight_to_mxfp8(
     return packed_u32, e8m0
 
 
-def _mxfp8_prepare_act(
-    x: mx.array, *, group_size: int, dynamic_act: bool, on_cpu: bool
-) -> mx.array:
-    if not dynamic_act:
-        return x.astype(mx.float32) if (on_cpu and x.dtype != mx.float32) else x
-    if os.environ.get("MTPLX_NEMOCHONK_MXFP8_ACT_ROUND", "1").strip().lower() in {
+def nemochonk_mxfp8_act_round_enabled() -> bool:
+    """True when checkpoint-declared MXFP8 dynamic activation rounding is enabled."""
+    return os.environ.get("MTPLX_NEMOCHONK_MXFP8_ACT_ROUND", "1").strip().lower() not in {
         "0",
         "off",
         "false",
         "no",
-    }:
+    }
+
+
+def _mxfp8_prepare_act(
+    x: mx.array, *, group_size: int, dynamic_act: bool, on_cpu: bool
+) -> mx.array:
+    if not dynamic_act or not nemochonk_mxfp8_act_round_enabled():
         return x.astype(mx.float32) if (on_cpu and x.dtype != mx.float32) else x
     if not on_cpu and x.dtype in (mx.bfloat16, mx.float16):
         hooks = get_nemochonk_kernels()
@@ -998,6 +1001,7 @@ def _linear_group_key(modules: Sequence[nn.Module]) -> tuple[Any, ...]:
     parts: list[Any] = []
     for m in modules:
         bias = m.get("bias") if isinstance(m, nn.Module) else None
+        h_signs = m.get("hadamard_in_signs") if isinstance(m, nn.Module) else None
         parts.append(
             (
                 id(m),
@@ -1006,10 +1010,13 @@ def _linear_group_key(modules: Sequence[nn.Module]) -> tuple[Any, ...]:
                 id(getattr(m, "scales", None)),
                 id(getattr(m, "biases", None)),
                 id(bias),
+                id(h_signs),
                 getattr(m, "dynamic_act", None),
                 getattr(m, "group_size", None),
                 getattr(m, "bits", None),
                 getattr(m, "mode", None),
+                getattr(m, "block_size", None),
+                getattr(m, "sign_mode", None),
             )
         )
     return tuple(parts)
@@ -1103,6 +1110,64 @@ def _try_pack_linears(
                 row += n_r
         return ("qlinear", packed_w, packed_s, packed_b, m0.group_size, m0.bits, m0.mode)
 
+    if hasattr(m0, "hadamard_in_signs") and hasattr(m0, "weight") and hasattr(m0, "scales"):
+        has_biases = m0.get("biases") is not None
+        s0 = m0["hadamard_in_signs"]
+        if any(
+            type(m) is not t0
+            or m.get("bias") is not None
+            or not hasattr(m, "hadamard_in_signs")
+            or m.group_size != m0.group_size
+            or m.bits != m0.bits
+            or m.mode != m0.mode
+            or getattr(m, "block_size", None) != getattr(m0, "block_size", None)
+            or getattr(m, "sign_mode", None) != getattr(m0, "sign_mode", None)
+            or bool(getattr(m, "use_metal", True)) != bool(getattr(m0, "use_metal", True))
+            or (m.get("biases") is not None) != has_biases
+            or m["weight"].shape[1] != m0["weight"].shape[1]
+            for m in modules
+        ):
+            return None
+        for m in modules[1:]:
+            sm = m["hadamard_in_signs"]
+            if sm is not s0:
+                if sm.shape != s0.shape or sm.dtype != s0.dtype:
+                    return None
+                if not bool(mx.all(sm == s0).item()):
+                    return None
+        packed_w = mx.concatenate([m["weight"] for m in modules], axis=0)
+        packed_s = mx.concatenate([m["scales"] for m in modules], axis=0)
+        packed_b = (
+            mx.concatenate([m["biases"] for m in modules], axis=0) if has_biases else None
+        )
+        if eval_and_alias:
+            if packed_b is not None:
+                mx.eval(packed_w, packed_s, packed_b)
+            else:
+                mx.eval(packed_w, packed_s)
+            row = 0
+            for m in modules:
+                n_r = int(m["weight"].shape[0])
+                m["weight"] = packed_w[row : row + n_r]
+                m["scales"] = packed_s[row : row + n_r]
+                if packed_b is not None:
+                    m["biases"] = packed_b[row : row + n_r]
+                m["hadamard_in_signs"] = s0
+                row += n_r
+        return (
+            "h32_qlinear",
+            packed_w,
+            packed_s,
+            packed_b,
+            s0,
+            int(m0.group_size),
+            int(m0.bits),
+            str(m0.mode),
+            int(getattr(m0, "block_size", 32) or 32),
+            str(getattr(m0, "sign_mode", "sandwich")),
+            bool(getattr(m0, "use_metal", True)),
+        )
+
     return None
 
 
@@ -1132,6 +1197,46 @@ def _run_packed_linear(x: mx.array, spec: tuple[Any, ...]) -> mx.array:
             x.astype(mx.float32)
             if (on_cpu and mode in ("mxfp4", "nvfp4", "mxfp8") and x.dtype != mx.float32)
             else x
+        )
+        out = mx.quantized_matmul(
+            x_in,
+            packed_w,
+            scales=packed_s,
+            biases=packed_b,
+            transpose=True,
+            group_size=gs,
+            bits=bits,
+            mode=mode,
+        )
+        return out.astype(x.dtype) if out.dtype != x.dtype else out
+    if kind == "h32_qlinear":
+        (
+            _,
+            packed_w,
+            packed_s,
+            packed_b,
+            h_signs,
+            gs,
+            bits,
+            mode,
+            block_size,
+            sign_mode,
+            use_metal,
+        ) = spec
+        from mtplx.quant_hadamard import fwht_block
+
+        x_rot = fwht_block(
+            x,
+            block_size,
+            h_signs,
+            sign_mode=sign_mode,
+            use_metal=use_metal,
+        )
+        on_cpu = mx.default_device() == mx.cpu
+        x_in = (
+            x_rot.astype(mx.float32)
+            if (on_cpu and mode in ("mxfp4", "nvfp4", "mxfp8") and x_rot.dtype != mx.float32)
+            else x_rot
         )
         out = mx.quantized_matmul(
             x_in,
@@ -3723,6 +3828,45 @@ def _compute_lm_head_logits(
 # ---------------------------------------------------------------------------
 
 
+NEMOCHONK_DFLASH_TAP_MODES: frozenset[str] = frozenset(
+    {
+        "block_readout",
+        "readout_norm",
+        "next_attn_hc",
+        "final_readout",
+        "raw_block_readout",
+        "raw_final_readout",
+        "stream_mean",
+    }
+)
+
+
+def resolve_nemochonk_dflash_tap_mode(explicit: str | None = None) -> str:
+    """Resolve active Nano DFlash2 tap mode (default ``block_readout``).
+
+    Honors an explicit argument first, then diagnostic env
+    ``MTPLX_NEMOCHONK_DFLASH_TAP_MODE`` when set to one of
+    ``NEMOCHONK_DFLASH_TAP_MODES``.
+    """
+    if explicit is not None:
+        norm = str(explicit).strip().lower()
+        if norm in NEMOCHONK_DFLASH_TAP_MODES:
+            return norm
+        raise ValueError(
+            f"Unsupported NemoChonk DFlash2 tap_mode={explicit!r}; "
+            f"expected one of {sorted(NEMOCHONK_DFLASH_TAP_MODES)}"
+        )
+    env_raw = (os.environ.get("MTPLX_NEMOCHONK_DFLASH_TAP_MODE") or "").strip().lower()
+    if env_raw:
+        if env_raw in NEMOCHONK_DFLASH_TAP_MODES:
+            return env_raw
+        raise ValueError(
+            f"Unsupported MTPLX_NEMOCHONK_DFLASH_TAP_MODE={env_raw!r}; "
+            f"expected one of {sorted(NEMOCHONK_DFLASH_TAP_MODES)}"
+        )
+    return "block_readout"
+
+
 class NemoChonkModel(nn.Module):
     """40-block wide-residual hybrid GDP/DSA/Latent-MoE decoder trunk."""
 
@@ -3743,6 +3887,8 @@ class NemoChonkModel(nn.Module):
     ) -> mx.array:
         if tap_mode == "stream_mean":
             return mx.mean(streams.astype(mx.float32), axis=-2).astype(streams.dtype)
+        if tap_mode == "raw_final_readout":
+            return self.wide_residual_readout.read(streams)
         if tap_mode == "raw_block_readout":
             if block_idx == len(self.layers) - 1:
                 return self.wide_residual_readout.read(streams)

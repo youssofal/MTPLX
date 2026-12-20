@@ -199,22 +199,49 @@ class _BlockDraftAborted(Exception):
     """Internal control-flow signal when ``abort_check()`` fires during prefill."""
 
 
+_Q4_DRAFT_HEAD_OWNED_BYTES_ATTR = "_mtplx_q4_draft_head_owned_bytes"
+_Q4_DRAFT_HEAD_SHORTLIST_ATTR = "_mtplx_shortlist_head"
+
+
 class _QuantizedDraftTargetHead(TargetHead):
     """TargetHead borrowing a full-vocab 4-bit draft-only LM head copy.
 
     Target verify keeps the untouched original LM head; only drafter proposal
     scoring uses the faster full-vocab 4-bit projection (preserving 100%
-    target vocabulary coverage and Class A/B lossless target exactness).
+    target vocabulary coverage, optional H32 input rotation, exact BF16
+    shortlist reranking when attached, and Class A/B lossless target exactness).
     """
 
-    def __init__(self, text_model: Any, draft_lm_head: Any) -> None:
+    def __init__(
+        self,
+        text_model: Any,
+        draft_lm_head: Any,
+        *,
+        shortlist_head: Any | None = None,
+    ) -> None:
         super().__init__(text_model)
         self._draft_lm_head = draft_lm_head
+        self._shortlist_head = shortlist_head
 
     def logits(self, rows: mx.array) -> mx.array:
         head = self._draft_lm_head
         target_dt = self._head_stream_dtype(head, rows.dtype)
         rows_in = rows if rows.dtype == target_dt else rows.astype(target_dt)
+        has_h32 = hasattr(head, "hadamard_in_signs")
+        if has_h32:
+            from ..quant_hadamard import fwht_block
+
+            rows_proj = fwht_block(
+                rows_in,
+                int(getattr(head, "block_size", 32) or 32),
+                head["hadamard_in_signs"],
+                sign_mode=str(getattr(head, "sign_mode", "sandwich")),
+                use_metal=bool(getattr(head, "use_metal", True)),
+            )
+            if rows_proj.dtype != target_dt:
+                rows_proj = rows_proj.astype(target_dt)
+        else:
+            rows_proj = rows_in
         if (
             getattr(head, "bits", 0) == 4
             and hasattr(head, "weight")
@@ -230,7 +257,7 @@ class _QuantizedDraftTargetHead(TargetHead):
             gs = int(getattr(head, "group_size", 64) or 64)
             eff_min_rows = 5 if os.environ.get(ENV_NAX_MIN_ROWS) is None else None
             if nax_q4_supported(
-                rows_in,
+                rows_proj,
                 head.weight,
                 head.scales,
                 head.biases,
@@ -239,16 +266,72 @@ class _QuantizedDraftTargetHead(TargetHead):
                 mode=str(getattr(head, "mode", "affine") or "affine"),
                 min_rows=eff_min_rows,
             ):
-                return nax_q4_matmul(
-                    rows_in, head.weight, head.scales, head.biases, group_size=gs
+                out = nax_q4_matmul(
+                    rows_proj, head.weight, head.scales, head.biases, group_size=gs
                 )
+                if has_h32 and "bias" in head:
+                    out = out + head["bias"]
+                return out
+        if has_h32:
+            out = mx.quantized_matmul(
+                rows_proj,
+                head["weight"],
+                scales=head["scales"],
+                biases=head.get("biases"),
+                transpose=True,
+                group_size=int(getattr(head, "group_size", 64) or 64),
+                bits=int(getattr(head, "bits", 4) or 4),
+                mode=str(getattr(head, "mode", "affine") or "affine"),
+            )
+            if "bias" in head:
+                out = out + head["bias"]
+            return out
         return head(rows_in)
+
+    def topk_candidates(self, rows: mx.array, k: int) -> tuple[mx.array, mx.array]:
+        """Exact top-``k`` candidate IDs and FP32 logits via shortlist exact rerank when attached."""
+        shortlist = self._shortlist_head
+        if shortlist is None:
+            row_logits = self.logits(rows)
+            ids = mx.argpartition(-row_logits.astype(mx.float32), kth=int(k) - 1, axis=-1)[
+                :, : int(k)
+            ]
+            vals = mx.take_along_axis(row_logits, ids, axis=-1).astype(mx.float32)
+            return ids.astype(mx.int32), vals
+        target_dt = self._head_stream_dtype(self._draft_lm_head, rows.dtype)
+        rows_in = rows if rows.dtype == target_dt else rows.astype(target_dt)
+        vocab = int(
+            getattr(shortlist, "vocab_size", 0)
+            or getattr(self._draft_lm_head, "weight").shape[0]
+        )
+        base_r = max(int(k) * 2, int(getattr(shortlist, "shortlist_k", 32) or 32))
+        if int(k) <= 64:
+            shortlist_r = min(max(int(k), min(base_r, 64)), vocab)
+        else:
+            shortlist_r = min(base_r, vocab)
+        cand_ids, exact_logits = shortlist.draft_top_candidates(rows_in, top_k=shortlist_r)
+        exact_f32 = exact_logits.astype(mx.float32)
+        if int(cand_ids.shape[-1]) <= int(k):
+            return cand_ids.astype(mx.int32), exact_f32
+        local = mx.argpartition(-exact_f32, kth=int(k) - 1, axis=-1)[:, : int(k)]
+        top_ids = mx.take_along_axis(cand_ids, local, axis=-1).astype(mx.int32)
+        top_vals = mx.take_along_axis(exact_f32, local, axis=-1).astype(mx.float32)
+        return top_ids, top_vals
 
     def pinned_arrays(self) -> list[mx.array]:
         arrays = super().pinned_arrays()
         seen = {id(a) for a in arrays}
-        for attr in ("weight", "scales", "biases", "bias"):
-            val = getattr(self._draft_lm_head, attr, None)
+        for attr in ("weight", "scales", "biases", "bias", "hadamard_in_signs"):
+            val = (
+                self._draft_lm_head.get(attr)
+                if isinstance(self._draft_lm_head, dict)
+                else getattr(self._draft_lm_head, attr, None)
+            )
+            if val is None and hasattr(self._draft_lm_head, "__getitem__"):
+                try:
+                    val = self._draft_lm_head[attr]
+                except Exception:
+                    val = None
             if isinstance(val, mx.array) and id(val) not in seen:
                 seen.add(id(val))
                 arrays.append(val)
@@ -314,14 +397,15 @@ def _get_or_build_q4_draft_lm_head(
             existing_pack[2],
             group_size=int(existing_pack[3]),
         )
+        object.__setattr__(head_q4, _Q4_DRAFT_HEAD_OWNED_BYTES_ATTR, 0)
         try:
             object.__setattr__(rt, _DRAFT_LM_HEAD_Q4_ATTR, head_q4)
         except Exception:
             setattr(rt, _DRAFT_LM_HEAD_Q4_ATTR, head_q4)
         return head_q4
     # Reuse Nano's already-resident 4-bit DraftShortlistLMHead zero-copy so DFlash2
-    # propose scores against 403 MB instead of the full 1.61 GB output.weight while
-    # target verify stays 100% exact on full output.weight.
+    # propose scores against 403 MB (with exact BF16 top-R reranking) instead of
+    # the full 1.61 GB output.weight while target verify stays 100% exact.
     shortlist = getattr(text_model, "_draft_shortlist_head", None)
     if (
         shortlist is not None
@@ -337,6 +421,8 @@ def _get_or_build_q4_draft_lm_head(
             shortlist.shortlist_biases,
             group_size=int(shortlist.group_size),
         )
+        object.__setattr__(head_q4, _Q4_DRAFT_HEAD_OWNED_BYTES_ATTR, 0)
+        object.__setattr__(head_q4, _Q4_DRAFT_HEAD_SHORTLIST_ATTR, shortlist)
         try:
             object.__setattr__(rt, _DRAFT_LM_HEAD_Q4_ATTR, head_q4)
         except Exception:
@@ -396,6 +482,19 @@ def _get_or_build_q4_draft_lm_head(
     mx.eval(q_w, q_s, q_b)
     del qw_parts, qs_parts, qb_parts
     head_q4 = _wrap_q4_lm_head(q_w, q_s, q_b, group_size=64)
+    if hasattr(lm, "hadamard_in_signs"):
+        from ..quant_hadamard import HadamardRotatedQuantizedLinear
+
+        head_q4 = HadamardRotatedQuantizedLinear(
+            head_q4,
+            block_size=int(getattr(lm, "block_size", 32) or 32),
+            signs=lm["hadamard_in_signs"],
+            sign_mode=str(getattr(lm, "sign_mode", "sandwich")),
+            use_metal=bool(getattr(lm, "use_metal", True)),
+        )
+        head_q4.freeze()
+    owned_bytes = int(q_w.nbytes + q_s.nbytes + q_b.nbytes)
+    object.__setattr__(head_q4, _Q4_DRAFT_HEAD_OWNED_BYTES_ATTR, owned_bytes)
     try:
         object.__setattr__(rt, _DRAFT_LM_HEAD_Q4_ATTR, head_q4)
     except Exception:
@@ -1083,12 +1182,14 @@ def load_or_cached_block_drafter(
     resolved = Path(path).expanduser().resolve()
     text_model = _text_model_of(rt)
     is_nemochonk = _is_nemochonk_model(text_model)
-    # Keep BF16 Nano block drafters (~700 MB) un-quantized by default so on-the-fly
+    from ..memory_plan import default_block_drafter_quant_bits
+
+    # Keep BF16 Nano block drafters (~1.84 GB) un-quantized by default so on-the-fly
     # Q4 re-quantization never degrades tok/rd; pre-quantized drafters keep their
     # on-disk quantization and explicit quant_bits / MTPLX_BLOCK_DRAFTER_BITS win.
     effective_bits = resolve_quant_bits(
         quant_bits,
-        default_bits=(None if is_nemochonk else 4),
+        default_bits=default_block_drafter_quant_bits("nemochonk" if is_nemochonk else ""),
         respect_env=True,
     )
     effective_group_size = resolve_quant_group_size(
@@ -1201,13 +1302,17 @@ def load_or_cached_block_drafter(
         _get_or_build_q4_draft_lm_head(
             rt,
             text_model,
-            reuse_only=(not explicit_q4_draft_head and not is_nemochonk),
+            reuse_only=(not explicit_q4_draft_head),
         )
         if use_q4_draft_head
         else None
     )
     head: TargetHead = (
-        _QuantizedDraftTargetHead(text_model, draft_q4_lm)
+        _QuantizedDraftTargetHead(
+            text_model,
+            draft_q4_lm,
+            shortlist_head=getattr(draft_q4_lm, _Q4_DRAFT_HEAD_SHORTLIST_ATTR, None),
+        )
         if draft_q4_lm is not None
         else TargetHead(text_model)
     )
@@ -1250,7 +1355,12 @@ def load_or_cached_block_drafter(
     )
     drafter_rt.producer_identity = _hashlib.sha256(_prod_payload.encode("utf-8")).hexdigest()[:24]
     try:
-        resident_bytes = int(drafter_parameter_bytes(drafter))
+        owned_q4_head_bytes = (
+            int(getattr(draft_q4_lm, _Q4_DRAFT_HEAD_OWNED_BYTES_ATTR, 0) or 0)
+            if draft_q4_lm is not None
+            else 0
+        )
+        resident_bytes = int(drafter_parameter_bytes(drafter)) + owned_q4_head_bytes
     except Exception:
         resident_bytes = 0
     drafter_rt.resident_bytes = resident_bytes
@@ -3258,11 +3368,12 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
 
         args = getattr(self.text_model, "args", None)
         self.is_nemochonk = _is_nemochonk_model(self.text_model)
-        self.tap_mode: str | None = (
-            tap_mode
-            if tap_mode is not None
-            else ("block_readout" if self.is_nemochonk else None)
-        )
+        if self.is_nemochonk:
+            from ..models.nemochonk import resolve_nemochonk_dflash_tap_mode
+
+            self.tap_mode: str | None = resolve_nemochonk_dflash_tap_mode(tap_mode)
+        else:
+            self.tap_mode = tap_mode
         self.hc_count = int(getattr(args, "hc_count", 1) or 1)
         self.is_widened = (self.hc_count > 1) and not self.is_nemochonk
         self.hidden_size = int(
@@ -10403,6 +10514,32 @@ def generate_block_draft(
                             propose_width = depth_ctrl.propose_width_for(verify_width)
                         else:
                             propose_width = verify_width if causal_drafter else int(spec.block_size)
+                        # On non-causal drafters (e.g. Nano DFlash2, block_size=16) with
+                        # verify_width < propose_width, run full 16-row attention for exact
+                        # bidirectional context, then slice BEFORE lm_head so we project only
+                        # the draft rows actually verified (15 -> 5 rows at M=6 = 3x faster).
+                        _need_extra_probe = bool(
+                            depth_ctrl is not None
+                            and len(getattr(depth_ctrl, "candidates", ())) > 1
+                        )
+                        propose_out_drafts: int | None = (
+                            min(
+                                propose_width - 1,
+                                verify_width if _need_extra_probe else verify_width - 1,
+                            )
+                            if (
+                                not causal_drafter
+                                and propose_width > verify_width
+                                and not tree_active
+                                and verify_width >= 2
+                            )
+                            else None
+                        )
+                        _prop_rng_width = (
+                            propose_out_drafts + 1
+                            if propose_out_drafts is not None
+                            else propose_width
+                        )
 
                         t0 = time.perf_counter()
                         want_anchor_prefetch = bool(adapter._has_ssd_ple)
@@ -10429,7 +10566,7 @@ def generate_block_draft(
                             and _const_nf_w
                             and (max_tokens - len(tokens)) > 1
                         )
-                        _pre_pw = propose_width
+                        _pre_pw = _prop_rng_width
                         _pre_vw = verify_width
                         _propose_hk_ran = False
 
@@ -10556,7 +10693,7 @@ def generate_block_draft(
                                     return None, None, None
                                 if (
                                     nf_prefetched_rng is not None
-                                    and nf_prefetched_rng[0] == propose_width
+                                    and nf_prefetched_rng[0] == _prop_rng_width
                                     and nf_prefetched_rng[1] == verify_width
                                     and nf_prefetched_rng[2] == _want_fa_now
                                 ):
@@ -10565,7 +10702,7 @@ def generate_block_draft(
                                     return u_p, u_a, u_s
                                 nf_prefetched_rng = None
                                 u_p = mx.array(
-                                    rng.random(propose_width - 1).astype(np.float32),
+                                    rng.random(_prop_rng_width - 1).astype(np.float32),
                                     dtype=mx.float32,
                                 )
                                 u_a = (
@@ -10632,6 +10769,7 @@ def generate_block_draft(
                                             candidates=candidates_arg,
                                             quiet=propose_quiet,
                                             block_size_override=propose_width,
+                                            output_drafts=propose_out_drafts,
                                             on_submitted=(_propose_housekeeping if _pass_prop_hk else None),
                                             should_stop=abort_check,
                                         )
@@ -10652,6 +10790,7 @@ def generate_block_draft(
                                             candidates=candidates_arg,
                                             quiet=propose_quiet,
                                             block_size_override=propose_width,
+                                            output_drafts=propose_out_drafts,
                                             on_submitted=_propose_housekeeping,
                                             should_stop=abort_check,
                                         )
@@ -10664,6 +10803,7 @@ def generate_block_draft(
                                             candidates=candidates_arg,
                                             quiet=propose_quiet,
                                             block_size_override=propose_width,
+                                            output_drafts=propose_out_drafts,
                                         )
                                 else:
                                     drafter_rt.observe(
@@ -10685,6 +10825,7 @@ def generate_block_draft(
                                             candidates=candidates_arg,
                                             quiet=propose_quiet,
                                             block_size_override=propose_width,
+                                            output_drafts=propose_out_drafts,
                                             on_submitted=(_propose_housekeeping if _pass_prop_hk else None),
                                             should_stop=abort_check,
                                         )
@@ -10703,6 +10844,7 @@ def generate_block_draft(
                                             candidates=candidates_arg,
                                             quiet=propose_quiet,
                                             block_size_override=propose_width,
+                                            output_drafts=propose_out_drafts,
                                             on_submitted=_propose_housekeeping,
                                             should_stop=abort_check,
                                         )
@@ -10713,6 +10855,7 @@ def generate_block_draft(
                                             candidates=candidates_arg,
                                             quiet=propose_quiet,
                                             block_size_override=propose_width,
+                                            output_drafts=propose_out_drafts,
                                         )
                             elif _use_device_chain:
                                 u_prop_arr, u_acc_round, u_smp_round = _draw_chain_rng()
@@ -10730,6 +10873,7 @@ def generate_block_draft(
                                     candidates=candidates_arg,
                                     quiet=propose_quiet,
                                     block_size_override=propose_width,
+                                    output_drafts=propose_out_drafts,
                                     on_submitted=(_propose_housekeeping if _pass_prop_hk else None),
                                     should_stop=abort_check,
                                 )
@@ -10749,6 +10893,7 @@ def generate_block_draft(
                                         candidates=candidates_arg,
                                         quiet=propose_quiet,
                                         block_size_override=propose_width,
+                                        output_drafts=propose_out_drafts,
                                         on_submitted=_propose_housekeeping,
                                         should_stop=abort_check,
                                     )
@@ -10759,6 +10904,7 @@ def generate_block_draft(
                                         candidates=candidates_arg,
                                         quiet=propose_quiet,
                                         block_size_override=propose_width,
+                                        output_drafts=propose_out_drafts,
                                     )
                             if pending_commit_fn is not None:
                                 _flush_pending_commit()

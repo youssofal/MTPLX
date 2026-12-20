@@ -225,7 +225,6 @@ def _kernel_gdp_householder_h3_prefill():
         output_names=["y_out", "s_out"],
         header=_load_gdp_header(),
         source="""
-          threadgroup nemochonk_gdp::GdpPrefillTgStorage tg;
           nemochonk_gdp::GdpStepDesc desc;
           desc.B = params[0];
           desc.T = params[1];
@@ -240,7 +239,7 @@ def _kernel_gdp_householder_h3_prefill():
           desc.io_is_bf16 = params[10];
           desc._pad0 = 0u;
           nemochonk_gdp::gdp_householder_h3_prefill_impl(
-              tg, s_in, q_buf, k_buf, v_buf, decay_buf, beta_buf,
+              s_in, q_buf, k_buf, v_buf, decay_buf, beta_buf,
               y_out, s_out, desc,
               uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
               simdgroup_index_in_threadgroup,

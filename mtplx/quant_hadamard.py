@@ -213,20 +213,25 @@ def _fwht_metal_kernel(
         store_lines.append(f"out[base + {off}ul] = T({expr});")
 
     source = f"""
-        uint block_id = thread_position_in_grid.x >> 5;
-        uint total_blocks = meta[0];
+        const uint dim = uint(x_shape[x_ndim - 1]);
+        const uint blocks_per_row = dim / {block_size}u;
+        size_t total_elems = 1ul;
+        for (int _d = 0; _d < x_ndim; ++_d) {{
+            total_elems *= size_t(x_shape[_d]);
+        }}
+        const uint total_blocks = uint(total_elems / size_t({block_size}));
+        const uint block_id = thread_position_in_grid.x >> 5;
         if (block_id >= total_blocks) {{
             return;
         }}
-        uint blocks_per_row = meta[1];
-        uint lane = thread_index_in_simdgroup;
-        size_t base = size_t(block_id) * size_t({block_size}) + size_t(lane);
+        const uint lane = thread_index_in_simdgroup;
+        const size_t base = size_t(block_id) * size_t({block_size}) + size_t(lane);
         {chr(10).join("        " + line for line in load_lines)}
         {chr(10).join("        " + line for line in butterfly_lines)}
         {chr(10).join("        " + line for line in store_lines)}
     """
 
-    input_names = ["x", "signs", "meta"] if has_signs else ["x", "meta"]
+    input_names = ["x", "signs"] if has_signs else ["x"]
     name = (
         f"mtplx_fwht_b{block_size}_s{int(has_signs)}"
         f"_pre{int(apply_pre)}_post{int(apply_post)}"
@@ -344,10 +349,8 @@ def fwht_block(
     tg = fwht_threadgroup_size(total_blocks)
     raw_threads = total_blocks * 32
     grid_x = ((raw_threads + tg - 1) // tg) * tg
-    meta = mx.array([total_blocks, blocks_per_row], dtype=mx.uint32)
 
-    flat_x = x.reshape(num_rows, dim)
-    inputs: list[Any] = [flat_x, signs, meta] if has_signs else [flat_x, meta]
+    inputs: list[Any] = [x, signs] if has_signs else [x]
     template: list[tuple[str, Any]] = [("T", x.dtype)]
     if has_signs:
         template.append(("S", signs.dtype))
@@ -357,10 +360,26 @@ def fwht_block(
         template=template,
         grid=(grid_x, 1, 1),
         threadgroup=(tg, 1, 1),
-        output_shapes=[flat_x.shape],
+        output_shapes=[orig_shape],
         output_dtypes=[x.dtype],
     )
-    return out.reshape(orig_shape)
+    return out
+
+
+def h32_fwht_rows(
+    x: mx.array,
+    signs: mx.array | None = None,
+    *,
+    sign_mode: str = "sandwich",
+    use_metal: bool = True,
+) -> mx.array:
+    """Single-dispatch zero-TG-memory H32 Walsh-Hadamard transform along axis ``-1``.
+
+    Uses 32 SIMD lanes per 32-element block via pure ``simd_shuffle_xor`` register
+    butterflies (zero threadgroup memory, zero auxiliary ``meta`` allocation,
+    ``TG <= 256``, BF16/FP16/FP32 Class A exact).
+    """
+    return fwht_block(x, 32, signs, sign_mode=sign_mode, use_metal=use_metal)
 
 
 def rotate_diagonal_imatrix(imatrix: mx.array, block_size: int) -> mx.array:

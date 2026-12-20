@@ -320,6 +320,7 @@ class NemoChonkDraftProgram:
         should_stop: Callable[[], bool] | None = None,
         draft_sampler: Any = None,
         return_distribution: bool = False,
+        wants_metrics: bool = True,
     ) -> tuple[Any, ...] | None:
         """Run one compiled/native MTP draft step; returns ``None`` if ineligible.
 
@@ -508,15 +509,15 @@ class NemoChonkDraftProgram:
                     c_ids_1d = cand_ids.reshape(-1).astype(mx.int32)
                     c_vals_1d = logits.reshape(-1).astype(mx.float32)
                     logits = full_logits.at[0, 0, c_ids_1d].set(c_vals_1d)
-                else:
-                    # Compute compact top2_margin directly from the already-evaluated shortlist logits.
+                elif wants_metrics:
+                    # Compute compact top2_margin directly from the already-evaluated shortlist logits
+                    # only when an adaptive policy actually requests draft metrics.
                     vals_f32 = logits.reshape(-1)
                     if vals_f32.dtype != mx.float32:
                         vals_f32 = vals_f32.astype(mx.float32)
                     if int(vals_f32.shape[0]) >= 2:
                         import numpy as _np
 
-                        mx.eval(vals_f32)
                         arr = _np.asarray(vals_f32, dtype=_np.float32)
                         if _np.isfinite(arr).any():
                             top2 = _np.sort(arr)[-2:]
@@ -526,6 +527,404 @@ class NemoChonkDraftProgram:
                     logits[:, -1, :][0], draft_sampler
                 )
         return logits, next_hidden, draft_dist, draft_metrics
+
+    def _get_rollout_program(
+        self,
+        entries: list[NemoChonkDSACache],
+        hidden_dtype: mx.Dtype,
+        depth: int,
+        use_shortlist: bool,
+        *,
+        sampled: bool,
+        sampler_sig: tuple[float, float, float, int],
+        vocab_size: int,
+    ) -> tuple[Callable[..., tuple[mx.array, ...]], dict[str, Any]]:
+        cap_sig = tuple(
+            (int(e.capacity), bool(e.idx_k_cache is not None), bool(e.fp8_kv_cache))
+            for e in entries
+        )
+        key = (
+            "rollout",
+            int(depth),
+            cap_sig,
+            str(hidden_dtype),
+            bool(use_shortlist),
+            bool(sampled),
+            sampler_sig if sampled else (),
+            int(vocab_size),
+        )
+        cached = self._compiled_programs.get(key)
+        if cached is not None:
+            self._compiled_programs.move_to_end(key)
+            return cached
+
+        text_model = self.text_model
+        leaf_counts = tuple(3 if e.idx_k_cache is not None else 2 for e in entries)
+        host: dict[str, Any] = {
+            "shadow": [_make_shadow_twin(e) for e in entries],
+            "leaf_counts": leaf_counts,
+        }
+        temp, top_p, min_p, top_k = sampler_sig
+        shortlist_r = min(64, max(1, int(vocab_size)))
+
+        def draft_rollout(
+            hidden_3d: mx.array,
+            tok_2d: mx.array,
+            *rest: mx.array,
+        ) -> tuple[mx.array, ...]:
+            if sampled:
+                u_arr = rest[0]
+                state_in = rest[1:]
+            else:
+                u_arr = None
+                state_in = rest
+            shadow: list[NemoChonkDSACache] = host["shadow"]
+            pos = 0
+            for twin, n_leaves in zip(shadow, leaf_counts):
+                twin.set_state_leaves(state_in[pos : pos + n_leaves])
+                pos += n_leaves
+
+            if sampled:
+                from .block_draft.serve_loop import (
+                    _mlx_sample_full_vocab_row,
+                    _nemochonk_sampling_fns,
+                )
+
+                apply_fn, _ = _nemochonk_sampling_fns()
+
+            cur_h = hidden_3d
+            cur_tok = tok_2d
+            tok_out_list: list[mx.array] = []
+            cids_list: list[mx.array] = []
+            cprobs_list: list[mx.array] = []
+            shortlist = getattr(text_model, "_draft_shortlist_head", None) if use_shortlist else None
+
+            with attention_phase("ar_decode"), compiled_step_body():
+                for step_i in range(int(depth)):
+                    if shortlist is not None:
+                        next_h = text_model.mtp.forward_hidden(
+                            cur_h,
+                            cur_tok,
+                            text_model.model.embed_tokens,
+                            cache=shadow,
+                        )
+                        c_ids, c_logits = shortlist.draft_top_candidates(next_h)
+                        c_ids_1d = c_ids.reshape(-1).astype(mx.int32)
+                        c_logits_1d = c_logits.reshape(-1).astype(mx.float32)
+                    else:
+                        step_logits, next_h = text_model.mtp_forward(
+                            cur_h,
+                            cur_tok,
+                            mtp_cache=shadow,
+                            return_hidden=True,
+                        )
+                        row_l = step_logits.reshape(-1).astype(mx.float32)
+                        if sampled:
+                            if vocab_size <= shortlist_r:
+                                c_ids_1d = mx.arange(vocab_size, dtype=mx.int32)
+                                c_logits_1d = row_l
+                            else:
+                                c_ids_1d = mx.argpartition(
+                                    -row_l, kth=shortlist_r - 1
+                                )[:shortlist_r].astype(mx.int32)
+                                c_logits_1d = row_l[c_ids_1d]
+                        else:
+                            c_ids_1d = None
+                            c_logits_1d = row_l
+
+                    if sampled:
+                        assert u_arr is not None and c_ids_1d is not None
+                        probs_1d = apply_fn(
+                            c_logits_1d[None, :],
+                            temperature=float(temp),
+                            top_p=float(top_p),
+                            min_p=float(min_p),
+                            top_k=int(top_k),
+                        )[0]
+                        pick_local = _mlx_sample_full_vocab_row(probs_1d, u_arr[step_i])
+                        tok_i = c_ids_1d[pick_local].astype(mx.int32)
+                        cids_list.append(c_ids_1d)
+                        cprobs_list.append(probs_1d)
+                    else:
+                        if c_ids_1d is not None:
+                            pick_local = mx.argmax(c_logits_1d, axis=-1).astype(mx.int32)
+                            tok_i = c_ids_1d[pick_local].astype(mx.int32)
+                        else:
+                            tok_i = mx.argmax(c_logits_1d, axis=-1).astype(mx.int32)
+
+                    tok_out_list.append(tok_i)
+                    cur_h = next_h[:, -1:, :]
+                    cur_tok = tok_i.reshape(1, 1)
+
+            state_out: list[mx.array] = []
+            for twin in shadow:
+                state_out.extend(twin.state_leaves)
+            toks_1d = mx.stack(tok_out_list, axis=0)
+            if sampled:
+                cids_2d = mx.stack(cids_list, axis=0)
+                cprobs_2d = mx.stack(cprobs_list, axis=0)
+                return (toks_1d, cids_2d, cprobs_2d, cur_h, *state_out)
+            return (toks_1d, cur_h, *state_out)
+
+        compiled_fn = mx.compile(draft_rollout)
+        while len(self._compiled_programs) >= _MAX_COMPILED:
+            self._compiled_programs.popitem(last=False)
+        entry_val = (compiled_fn, host)
+        self._compiled_programs[key] = entry_val
+        return entry_val
+
+    def rollout(
+        self,
+        draft_hidden: mx.array,
+        primary_token: int,
+        mtp_cache: Any,
+        depth: int,
+        *,
+        committed: int = 0,
+        should_stop: Callable[[], bool] | None = None,
+        draft_sampler: Any = None,
+        uniforms: Sequence[float] | None = None,
+        return_distributions: bool = False,
+    ) -> tuple[list[int], list[Any], mx.array] | None:
+        """Run all ``depth`` MTP draft steps inside ONE compiled/native CB.
+
+        Eliminates intermediate host syncs between draft steps 0..depth-1 while
+        keeping 2/2 mutable DSA KV/index cache banks updated in place via
+        ``StateWindow(..., rows=depth, ...)`` and returning exact Class B compact
+        ``SparseDistribution`` proposals for the verifier.
+        """
+        n_depth = int(depth)
+        if n_depth < 2 or not _is_nemochonk_mtp_cache(mtp_cache):
+            return None
+        entries: list[NemoChonkDSACache] = list(mtp_cache)
+        if any(e.kv_cache is None for e in entries):
+            return None
+
+        promoted_or_grew = False
+        for e in entries:
+            needed = int(e.offset) + max(16, n_depth + 4)
+            if e._offset_arr is None:
+                target_cap = _next_bucket(needed, int(e.capacity))
+                e.promote_tensor_offset(target_cap)
+                promoted_or_grew = True
+            elif int(e.offset) + n_depth > int(e.capacity):
+                target_cap = _next_bucket(needed, int(e.capacity))
+                e.ensure_capacity(target_cap)
+                promoted_or_grew = True
+        if promoted_or_grew:
+            leaves_to_eval = [leaf for e in entries for leaf in e.state_leaves]
+            if leaves_to_eval:
+                mx.eval(*leaves_to_eval)
+            del leaves_to_eval
+            _ensure_offset_zero_leaves(entries)
+
+        hidden_3d = (
+            draft_hidden[:, -1:, :]
+            if draft_hidden.ndim == 3 and int(draft_hidden.shape[1]) != 1
+            else (
+                draft_hidden.reshape(1, 1, -1)
+                if draft_hidden.ndim != 3
+                else draft_hidden
+            )
+        )
+        tok_2d = _write_i32_slot(self._scalar_slots, "draft_tok", (1, 1), int(primary_token))
+        state_in: list[mx.array] = []
+        leaf_counts: list[int] = []
+        for e in entries:
+            e_leaves = e.state_leaves
+            state_in.extend(e_leaves)
+            leaf_counts.append(len(e_leaves))
+            del e_leaves
+
+        shortlist_head = getattr(self.text_model, "_draft_shortlist_head", None)
+        use_shortlist = shortlist_head is not None
+        vocab_size = int(
+            getattr(shortlist_head, "vocab_size", 0)
+            or getattr(getattr(self.text_model, "args", None), "vocab_size", 0)
+            or (
+                int(self.text_model.lm_head.weight.shape[0])
+                if hasattr(getattr(self.text_model, "lm_head", None), "weight")
+                else 0
+            )
+        )
+        if vocab_size <= 0:
+            return None
+
+        draft_temp = float(getattr(draft_sampler, "temperature", 0.0) or 0.0) if draft_sampler is not None else 0.0
+        sampled = draft_temp > 0.0
+        if sampled:
+            if uniforms is None or len(uniforms) < n_depth:
+                return None
+            sampler_sig = (
+                round(draft_temp, 6),
+                round(float(getattr(draft_sampler, "top_p", 1.0) or 1.0), 6),
+                round(float(getattr(draft_sampler, "min_p", 0.0) or 0.0), 6),
+                int(getattr(draft_sampler, "top_k", 0) or 0),
+            )
+            u_arr = mx.array([float(uniforms[i]) for i in range(n_depth)], dtype=mx.float32)
+            inputs = [hidden_3d, tok_2d, u_arr, *state_in]
+            in_pos = 3
+            out_pos = 4
+        else:
+            sampler_sig = (0.0, 1.0, 0.0, 0)
+            inputs = [hidden_3d, tok_2d, *state_in]
+            in_pos = 2
+            out_pos = 2
+        del state_in
+
+        fn, host = self._get_rollout_program(
+            entries,
+            hidden_3d.dtype,
+            n_depth,
+            use_shortlist,
+            sampled=sampled,
+            sampler_sig=sampler_sig,
+            vocab_size=vocab_size,
+        )
+
+        cap_sig = tuple(
+            (int(e.capacity), bool(e.idx_k_cache is not None), bool(e.fp8_kv_cache))
+            for e in entries
+        )
+        family = (
+            "rollout",
+            n_depth,
+            len(entries),
+            str(hidden_3d.dtype),
+            bool(use_shortlist),
+            bool(sampled),
+            sampler_sig if sampled else (),
+        )
+        geometry = (*family, cap_sig)
+
+        windows: list[StateWindow] = []
+        cur_in = in_pos
+        cur_out = out_pos
+        for n_leaves in leaf_counts:
+            if n_leaves == 3:
+                offset_idx = cur_in + 2
+                windows.append((cur_in, 1, offset_idx, n_depth, cur_out))
+                windows.append((cur_in + 1, 1, offset_idx, n_depth, cur_out + 1))
+            elif n_leaves == 2:
+                offset_idx = cur_in + 1
+                windows.append((cur_in, 1, offset_idx, n_depth, cur_out))
+            cur_in += n_leaves
+            cur_out += n_leaves
+
+        site = self._site
+        can_native = bool(
+            site is not None
+            and self._native_enabled
+            and not site.declined()
+        )
+        ticket = None
+        if can_native and site is not None:
+            quiet = site.quiet_start(int(committed), family)
+            if site.plan(geometry, quiet=quiet, family=family):
+                ticket = site.begin(
+                    geometry,
+                    inputs,
+                    extra_refs=1,
+                    quiet=quiet,
+                    planned=True,
+                    windows=windows or None,
+                    kin=family,
+                    should_stop=should_stop,
+                )
+
+        if ticket is not None and ticket.native:
+            outputs = ticket.outputs
+            self.native_steps += 1
+        else:
+            shadow: list[NemoChonkDSACache] = host["shadow"]
+            for twin in shadow:
+                twin.clear_shadow_leaves()
+            try:
+                outputs = fn(*inputs)
+            except Exception as exc:
+                if ticket is not None:
+                    ticket.abandon(f"exception:{type(exc).__name__}", repr(exc)[:200])
+                raise
+            finally:
+                for twin in shadow:
+                    twin.clear_shadow_leaves()
+            self.compiled_steps += 1
+
+        del inputs
+        if sampled:
+            toks_1d = outputs[0]
+            cids_2d = outputs[1]
+            cprobs_2d = outputs[2]
+            last_hidden = outputs[3]
+            state_out = outputs[4:]
+        else:
+            toks_1d = outputs[0]
+            cids_2d = None
+            cprobs_2d = None
+            last_hidden = outputs[1]
+            state_out = outputs[2:]
+
+        pos = 0
+        for e, n_leaves in zip(entries, leaf_counts):
+            e.set_state_leaves(state_out[pos : pos + n_leaves])
+            e._offset = int(e._offset) + n_depth
+            if e.idx_k_cache is not None:
+                e.idx_offset = int(e.idx_offset) + n_depth
+            pos += n_leaves
+        del state_out
+
+        if ticket is not None:
+            ticket.finish(outputs)
+        else:
+            mx.eval(*outputs)
+        del outputs
+
+        counter = getattr(self.rt, "_count", None)
+        if callable(counter):
+            for _ in range(n_depth):
+                counter("draft_mtp_calls")
+
+        import numpy as _np
+        from .sampling import SparseDistribution
+
+        toks_list = [int(t) for t in _np.asarray(toks_1d, dtype=_np.int32).tolist()]
+        dists: list[Any] = []
+        if return_distributions:
+            if sampled and cids_2d is not None and cprobs_2d is not None:
+                cids_np = _np.asarray(cids_2d, dtype=_np.int64)
+                cprobs_np = _np.asarray(cprobs_2d, dtype=_np.float64)
+                for i in range(n_depth):
+                    row_ids = cids_np[i]
+                    row_p = cprobs_np[i]
+                    pos_mask = _np.isfinite(row_p) & (row_p > 0.0)
+                    if not _np.any(pos_mask):
+                        dists.append(
+                            SparseDistribution(
+                                token_ids=_np.array([toks_list[i]], dtype=_np.int64),
+                                probs=_np.array([1.0], dtype=_np.float64),
+                                vocab_size=vocab_size,
+                            )
+                        )
+                    else:
+                        dists.append(
+                            SparseDistribution(
+                                token_ids=row_ids[pos_mask],
+                                probs=row_p[pos_mask],
+                                vocab_size=vocab_size,
+                            )
+                        )
+            else:
+                for tok_v in toks_list:
+                    dists.append(
+                        SparseDistribution(
+                            token_ids=_np.array([tok_v], dtype=_np.int64),
+                            probs=_np.array([1.0], dtype=_np.float64),
+                            vocab_size=vocab_size,
+                        )
+                    )
+        else:
+            dists = [None] * n_depth
+        return toks_list, dists, last_hidden
 
 
 def for_request(

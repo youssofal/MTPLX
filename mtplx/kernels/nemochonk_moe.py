@@ -986,12 +986,16 @@ def moe_mxfp4_latent_forward(
 ) -> mx.array:
     """Complete routed MXFP4 Latent MoE block (``768 -> 4096 -> 768`` + post-agg RMSNorm).
 
-    By default routes through native MLX ``mx.gather_qmm(..., mode="mxfp4")``
-    (unsorted ``fp_gather_qmv_fast`` for ``T * top_k < 64`` decode/verify, expert-sorted
-    M5 NAX / M1-M4 tiled ``gather_qmm`` for ``T * top_k >= 64`` wide verify & prefill),
-    combined with fused Metal ``clamped_relu2`` and fused post-aggregation learned
-    latent RMSNorm. ``force_panel=True`` or ``use_gather_qmm=False`` selects the custom
-    Metal paired/panel kernels explicitly.
+    On Apple Silicon GPU defaults to our fused custom Metal kernels:
+    - Decode/verify (``T <= 32, T * top_k <= 320``): deduplicated paired-expert
+      MXFP4 kernels (``moe_build_paired_worklist`` + fused ``moe_mxfp4_up_act`` +
+      ``moe_mxfp4_down`` + ``moe_weighted_sum_rmsnorm``).
+    - Prefill / wide batch (``T > 32``): fused M5 NAX MPP / M1-M4 SIMD compact-tile
+      CSR panel kernels (fusing ``clamped_relu2`` in registers with zero
+      intermediate ``[T, K, 4096]`` DRAM spill).
+    On CPU (when Metal is unavailable or ``mx.default_device() == mx.cpu``) or
+    when ``use_gather_qmm=True`` is requested explicitly, routes through
+    ``mx.gather_qmm(..., mode="mxfp4")``.
     """
     lead_shape = z_latent.shape[:-1]
     D = int(z_latent.shape[-1])
@@ -1003,7 +1007,12 @@ def moe_mxfp4_latent_forward(
     wts_2d = topk_weights.reshape(T, top_k)
     z_2d = z_latent.reshape(T, D)
 
-    want_gather_qmm = (not force_panel) if use_gather_qmm is None else bool(use_gather_qmm)
+    on_gpu = mx.metal.is_available() and mx.default_device() == mx.gpu
+    want_gather_qmm = (
+        (not on_gpu and not force_panel)
+        if use_gather_qmm is None
+        else bool(use_gather_qmm)
+    )
     if want_gather_qmm:
         out_2d = _moe_mxfp4_gather_qmm_forward(
             z_2d,

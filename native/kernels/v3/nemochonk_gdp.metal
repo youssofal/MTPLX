@@ -493,25 +493,15 @@ inline void gdp_householder_h3_impl(
   }
 }
 
-// Threadgroup storage for chunked GDP H=3 prefill (4 tokens x (3 K + 1 Q) x 128 F32 = 8 KiB).
-struct GdpPrefillTgStorage {
-  float k_norm[4u * 3u * 128u];   // 6,144 B
-  float q_norm[4u * 128u];        // 2,048 B
-};                                // Total = 8,192 B (8.0 KiB <= 18 KiB)
-
-static_assert(sizeof(GdpPrefillTgStorage) <= kMoePanelMaxTgBytes,
-              "GdpPrefillTgStorage exceeded 18 KiB ceiling");
-
 // ---------------------------------------------------------------------------
-// Impl 3b: Chunked Vectorized GDP H=3 Prefill (T >= 32, Dk == 128, H <= 3)
-// Stages 4 tokens of L2-normalized K & scaled Q cooperatively across the 4 SGs
-// (4x fewer K/Q DRAM loads and L2-norm reductions per TG!) and holds S in a
-// coalesced float4 per lane. Zero change to T <= 16 decode/verify path above.
+// Impl 3b: Barrier-Free Vectorized GDP H=3 Prefill (T >= 32, Dk == 128, H <= 3)
+// Holds the full 128-element state row in coalesced float4 registers across 32
+// SIMD lanes with ZERO threadgroup memory and ZERO threadgroup barriers (maximizing
+// GPU occupancy; L1 caches the tiny 256 B K/Q vectors shared across all 4 SGs).
 // ---------------------------------------------------------------------------
 template <typename PtrS, typename PtrQ, typename PtrK, typename PtrV,
           typename PtrDec, typename PtrBet>
 inline void gdp_householder_h3_prefill_impl(
-    threadgroup GdpPrefillTgStorage& tg,
     PtrS s_in,
     PtrQ q_buf,
     PtrK k_buf,
@@ -527,10 +517,10 @@ inline void gdp_householder_h3_prefill_impl(
   const uint32_t head_flat = tgid.x;
   const uint32_t total_heads = desc.B * desc.Hv;
   const uint32_t dv = tgid.y * 4u + sg;
-  if (head_flat >= total_heads || desc.Hv == 0u || desc.Hk == 0u || desc.Dk != 128u || desc.H > 3u) {
+  if (head_flat >= total_heads || dv >= desc.Dv || desc.Hv == 0u || desc.Hk == 0u || desc.Dk != 128u ||
+      desc.H > 3u) {
     return;
   }
-  const bool active_dv = (dv < desc.Dv);
 
   const uint32_t b = head_flat / desc.Hv;
   const uint32_t hv = head_flat - b * desc.Hv;
@@ -545,12 +535,8 @@ inline void gdp_householder_h3_prefill_impl(
   const uint64_t s_head_stride = uint64_t(desc.Hv) * uint64_t(desc.Dv) * 128u;
   const uint64_t s_row_off =
       uint64_t(b) * s_head_stride + (uint64_t(hv) * uint64_t(desc.Dv) + uint64_t(dv)) * 128u;
-
-  float4 s4 = float4(0.0f);
-  if (active_dv) {
-    const uint64_t s_base = s_row_off + uint64_t(lane) * 4u;
-    s4 = float4(s_in[s_base + 0u], s_in[s_base + 1u], s_in[s_base + 2u], s_in[s_base + 3u]);
-  }
+  const uint64_t s_base = s_row_off + uint64_t(lane) * 4u;
+  float4 s4 = float4(s_in[s_base + 0u], s_in[s_base + 1u], s_in[s_base + 2u], s_in[s_base + 3u]);
 
   const uint64_t q_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hk) * 128u;
   const uint64_t k_batch_off =
@@ -561,82 +547,56 @@ inline void gdp_householder_h3_prefill_impl(
   const uint64_t bet_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hv) * uint64_t(desc.H);
   const uint64_t y_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hv) * uint64_t(desc.Dv);
 
-  threadgroup float4* tg_k4 = reinterpret_cast<threadgroup float4*>(&tg.k_norm[0]);
-  threadgroup float4* tg_q4 = reinterpret_cast<threadgroup float4*>(&tg.q_norm[0]);
+  const uint64_t lane_off4 = uint64_t(lane) * 4u;
 
-  for (uint32_t t0 = 0u; t0 < desc.T; t0 += 4u) {
-    const uint32_t t_cnt = min(4u, desc.T - t0);
+  for (uint32_t t = 0u; t < desc.T; ++t) {
+    const float dec = decay_buf[dec_batch_off + uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)];
+    s4 *= dec;
 
-    // Cooperative K/Q staging: SG `sg` loads & L2-normalizes token `t0 + sg` ONCE for all 4 SGs.
-    if (sg < t_cnt) {
-      const uint32_t t = t0 + sg;
-      const uint64_t k_tok_head =
-          k_batch_off + (uint64_t(t) * uint64_t(desc.Hk) + uint64_t(hk)) * uint64_t(desc.H) * 128u;
-      for (uint32_t h = 0u; h < desc.H; ++h) {
-        const uint64_t k_off = k_tok_head + uint64_t(h) * 128u + uint64_t(lane) * 4u;
-        float4 kv = float4(
-            nc_load16(k_buf, k_off + 0u, is_bf16),
-            nc_load16(k_buf, k_off + 1u, is_bf16),
-            nc_load16(k_buf, k_off + 2u, is_bf16),
-            nc_load16(k_buf, k_off + 3u, is_bf16));
-        if (do_l2norm) {
-          const float inv_kn = rsqrt(simd_sum(dot(kv, kv)) + l2_eps);
-          kv *= inv_kn;
-        }
-        tg_k4[(sg * 3u + h) * 32u + lane] = kv;
+    const uint64_t k_tok_head =
+        k_batch_off + (uint64_t(t) * uint64_t(desc.Hk) + uint64_t(hk)) * uint64_t(desc.H) * 128u;
+    const uint64_t v_tok_head =
+        v_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.H) * uint64_t(desc.Dv);
+    const uint64_t bet_tok_head =
+        bet_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.H);
+
+    for (uint32_t h = 0u; h < desc.H; ++h) {
+      const uint64_t k_off = k_tok_head + uint64_t(h) * 128u + lane_off4;
+      float4 k4 = float4(
+          nc_load16(k_buf, k_off + 0u, is_bf16),
+          nc_load16(k_buf, k_off + 1u, is_bf16),
+          nc_load16(k_buf, k_off + 2u, is_bf16),
+          nc_load16(k_buf, k_off + 3u, is_bf16));
+      if (do_l2norm) {
+        k4 *= rsqrt(simd_sum(dot(k4, k4)) + l2_eps);
       }
-
-      const uint64_t q_off =
-          q_batch_off + (uint64_t(t) * uint64_t(desc.Hk) + uint64_t(hk)) * 128u + uint64_t(lane) * 4u;
-      float4 qv = float4(
-          nc_load16(q_buf, q_off + 0u, is_bf16),
-          nc_load16(q_buf, q_off + 1u, is_bf16),
-          nc_load16(q_buf, q_off + 2u, is_bf16),
-          nc_load16(q_buf, q_off + 3u, is_bf16));
-      const float q_fac = do_l2norm ? (rsqrt(simd_sum(dot(qv, qv)) + l2_eps) * q_scale) : q_scale;
-      tg_q4[sg * 32u + lane] = qv * q_fac;
+      const float v_hat = simd_sum(dot(s4, k4));
+      const float v_target =
+          nc_load16(v_buf, v_tok_head + uint64_t(h) * uint64_t(desc.Dv) + uint64_t(dv), is_bf16);
+      const float bet = beta_buf[bet_tok_head + uint64_t(h)];
+      const float delta = bet * (v_target - v_hat);
+      s4 = fma(delta, k4, s4);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (active_dv) {
-      for (uint32_t dt = 0u; dt < t_cnt; ++dt) {
-        const uint32_t t = t0 + dt;
-        const float dec = decay_buf[dec_batch_off + uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)];
-        s4 *= dec;
-
-        const uint64_t v_tok_head =
-            v_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.H) * uint64_t(desc.Dv);
-        const uint64_t bet_tok_head =
-            bet_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.H);
-
-        for (uint32_t h = 0u; h < desc.H; ++h) {
-          const float4 k4 = tg_k4[(dt * 3u + h) * 32u + lane];
-          const float v_hat = simd_sum(dot(s4, k4));
-          const float v_target =
-              nc_load16(v_buf, v_tok_head + uint64_t(h) * uint64_t(desc.Dv) + uint64_t(dv), is_bf16);
-          const float bet = beta_buf[bet_tok_head + uint64_t(h)];
-          const float delta = bet * (v_target - v_hat);
-          s4 = fma(delta, k4, s4);
-        }
-
-        const float4 q4 = tg_q4[dt * 32u + lane];
-        const float y_val = simd_sum(dot(s4, q4));
-        if (lane == 0u) {
-          y_out[y_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.Dv) +
-                uint64_t(dv)] = y_val;
-        }
-      }
+    const uint64_t q_off =
+        q_batch_off + (uint64_t(t) * uint64_t(desc.Hk) + uint64_t(hk)) * 128u + lane_off4;
+    float4 q4 = float4(
+        nc_load16(q_buf, q_off + 0u, is_bf16),
+        nc_load16(q_buf, q_off + 1u, is_bf16),
+        nc_load16(q_buf, q_off + 2u, is_bf16),
+        nc_load16(q_buf, q_off + 3u, is_bf16));
+    const float q_fac = do_l2norm ? (rsqrt(simd_sum(dot(q4, q4)) + l2_eps) * q_scale) : q_scale;
+    const float y_val = simd_sum(dot(s4, q4)) * q_fac;
+    if (lane == 0u) {
+      y_out[y_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.Dv) +
+            uint64_t(dv)] = y_val;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  if (active_dv) {
-    const uint64_t s_base = s_row_off + uint64_t(lane) * 4u;
-    s_out[s_base + 0u] = s4.x;
-    s_out[s_base + 1u] = s4.y;
-    s_out[s_base + 2u] = s4.z;
-    s_out[s_base + 3u] = s4.w;
-  }
+  s_out[s_base + 0u] = s4.x;
+  s_out[s_base + 1u] = s4.y;
+  s_out[s_base + 2u] = s4.z;
+  s_out[s_base + 3u] = s4.w;
 }
 
 // ---------------------------------------------------------------------------
@@ -1342,10 +1302,9 @@ kernel void nemochonk_gdp_householder_h3_prefill(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup nemochonk_gdp::GdpPrefillTgStorage tg;
   nemochonk_gdp::GdpStepDesc d = desc;
   nemochonk_gdp::gdp_householder_h3_prefill_impl(
-      tg, s_in, q_buf, k_buf, v_buf, decay_buf, beta_buf,
+      s_in, q_buf, k_buf, v_buf, decay_buf, beta_buf,
       y_out, s_out, d, tgid, sg, lane);
 }
 

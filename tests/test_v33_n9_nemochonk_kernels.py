@@ -1120,7 +1120,7 @@ def test_lm_head_f32_and_class_b_lossless_shortlist(dtype: mx.Dtype) -> None:
         and out_simd.dtype == mx.float32
     )
     assert float(mx.max(mx.abs(out_dec - ref_dec))) < 2e-4
-    assert float(mx.max(mx.abs(out_wide - ref_tile))) < 5e-3
+    assert float(mx.max(mx.abs(out_wide - ref_tile))) < 2e-4
     assert float(mx.max(mx.abs(out_mpp - ref_tile))) < 5e-3
     assert float(mx.max(mx.abs(out_simd - ref_tile))) < 5e-3
 
@@ -1142,8 +1142,11 @@ def test_lm_head_f32_and_class_b_lossless_shortlist(dtype: mx.Dtype) -> None:
     logits_m9_simd = nc_lm.lm_head_f32(x9_cmp, w_cmp, use_mpp=False, force_tiled=True)
     mx.eval(logits_m1, logits_m9, logits_m9_mpp, logits_m9_simd)
     rc_lm = nc_lm.route_counters()
-    assert rc_lm["lm_head_f32_decode"] == 1
-    assert (rc_lm["lm_head_f32_tiled_mpp"] + rc_lm["lm_head_f32_tiled_simd"]) == 3
+    expect_auto_tiled = nax_detect.nax_available() or dtype == mx.float16
+    assert rc_lm["lm_head_f32_decode"] == (1 if expect_auto_tiled else 2)
+    assert (rc_lm["lm_head_f32_tiled_mpp"] + rc_lm["lm_head_f32_tiled_simd"]) == (
+        3 if expect_auto_tiled else 2
+    )
     assert float(logits_m1[0, 0]) == 1.0001220703125 and float(logits_m1[0, 1]) == 1.0
     assert float(mx.max(mx.abs(logits_m9 - logits_m1))) == 0.0
     assert np.all(np.argmax(np.array(logits_m9), axis=-1) == 0)
@@ -1395,7 +1398,7 @@ def test_nemochonk_gpu_micro_latencies() -> None:
     # Assert all route counters engaged cleanly and latencies are finite & fast
     assert nc_gdp.route_counters()["gdp_rollback_o1"] > 0
     assert nc_dsa.route_counters()["dsa_topk_select"] > 0
-    assert nc_moe.route_counters()["moe_gather_qmm_unsorted"] > 0
+    assert nc_moe.route_counters()["moe_up_act_paired"] > 0
     assert nc_lm.route_counters()["shortlist_q2"] > 0
     assert gdp_rb_ms < 2.0, f"O(1) rollback unexpectedly slow: {gdp_rb_ms:.3f} ms"
     assert gdp_h3_t4_ms > 0.0 and dsa_idx_ms > 0.0 and dsa_mqa_ms > 0.0

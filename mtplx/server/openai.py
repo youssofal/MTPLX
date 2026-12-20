@@ -33365,24 +33365,33 @@ def _compute_server_profile_digest(
         payload["q8_nax_matmul"] = "v1"
     if _moe_staged_nax_smode_identity_active(mode):
         payload["moe_staged_nax"] = "v1"
-    if str(backend_id or "").strip().lower() == "nemochonk" and mode != ComputeMode.LOSSLESS:
+    if str(backend_id or "").strip().lower() == "nemochonk":
         try:
-            from mtplx.backends.family_settings import (
-                TENSOR_UNIT_GPU as _NC_TENSOR_UNIT_GPU,
-                nemochonk_smode_levers as _nc_smode_levers,
-            )
+            from mtplx.models.nemochonk import nemochonk_mxfp8_act_round_enabled
 
-            _nc_caps = (_NC_TENSOR_UNIT_GPU,) if _qwen4_tensor_unit_gpu() else ()
-            _nc_levers = _nc_smode_levers(compute_mode=mode, capabilities=_nc_caps)
-            if _nc_levers.get("enabled"):
-                payload["nemochonk_dense_trunk_quant"] = str(
-                    _nc_levers.get("dense_trunk_verify_packs") or "none"
-                )
-                payload["nemochonk_output_weight_q8"] = bool(
-                    _nc_levers.get("q8_output_weight", False)
-                )
+            payload["nemochonk_mxfp8_act_round"] = bool(
+                nemochonk_mxfp8_act_round_enabled()
+            )
         except Exception as exc:
-            _note_cache_identity_error("profile_digest.nemochonk_smode", exc)
+            _note_cache_identity_error("profile_digest.nemochonk_mxfp8_act_round", exc)
+        if mode != ComputeMode.LOSSLESS:
+            try:
+                from mtplx.backends.family_settings import (
+                    TENSOR_UNIT_GPU as _NC_TENSOR_UNIT_GPU,
+                    nemochonk_smode_levers as _nc_smode_levers,
+                )
+
+                _nc_caps = (_NC_TENSOR_UNIT_GPU,) if _qwen4_tensor_unit_gpu() else ()
+                _nc_levers = _nc_smode_levers(compute_mode=mode, capabilities=_nc_caps)
+                if _nc_levers.get("enabled"):
+                    payload["nemochonk_dense_trunk_quant"] = str(
+                        _nc_levers.get("dense_trunk_verify_packs") or "none"
+                    )
+                    payload["nemochonk_output_weight_q8"] = bool(
+                        _nc_levers.get("q8_output_weight", False)
+                    )
+            except Exception as exc:
+                _note_cache_identity_error("profile_digest.nemochonk_smode", exc)
     encoded = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")
@@ -34838,7 +34847,10 @@ def _compute_stage_native_metrics(
             process_declines = native_health.get("decline_counters") or {}
             _add_decline("qwen4_prefill_incomplete", process_declines.get("qwen4_prefill_incomplete"))
             for _pf_reason, _pf_cnt in process_declines.items():
-                if str(_pf_reason).startswith("nemochonk_"):
+                if (
+                    str(_pf_reason).startswith("nemochonk_")
+                    or str(_pf_reason) == "host_dense_sampling_fallback"
+                ):
                     _add_decline(_pf_reason, _pf_cnt)
         if prefill_total == 0:
             raw_nh_pf_total = native_health.get("prefill_total_steps")

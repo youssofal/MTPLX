@@ -1926,3 +1926,642 @@ def test_dsa_bitwise_e4m3_multitg_topk_mxfp8_act_round_and_gdp_prefill_routing(
             )
         assert gdp_routes == ["decode", "decode", "decode", "prefill", "prefill"]
         assert nemochonk_gdp.route_counters()["gdp_householder_h3_prefill"] == 2
+
+
+# ---------------------------------------------------------------------------
+# I. R2 P0 #1: Lookup/ccopy compiled bank route, 0 dense NumPy copy,
+#    host-read decline surfaced to request + /health, finite-status guard
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p0_lookup_ccopy_compiled_bank_zero_dense_copy_and_finite_guard(
+    monkeypatch,
+) -> None:
+    import numpy as np
+    from unittest.mock import patch
+
+    import mtplx.generation as generation
+    from mtplx.engine import sites as engine_sites
+    from mtplx.sampling import NonFiniteLogitsError, SamplerConfig, SparseDistribution
+    from mtplx.server import openai as srv
+
+    mx.set_default_device(mx.cpu)
+
+    # 1. Finite-status guard rejects NaN, +Inf, and all-masked (-Inf) target rows.
+    vocab_small = 128
+    q_one = SparseDistribution(
+        token_ids=np.array([7], dtype=np.int64),
+        probs=np.array([1.0], dtype=np.float64),
+        vocab_size=vocab_small,
+    )
+    cfg_samp = SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        bad_row = np.full((2, vocab_small), bad_val if bad_val == float("-inf") else 0.0, dtype=np.float32)
+        if bad_val != float("-inf"):
+            bad_row[0, 3] = bad_val
+        with pytest.raises(NonFiniteLogitsError):
+            generation._nemochonk_mtp_on_device_accept(
+                mx.array(bad_row, dtype=mx.float32),
+                [7],
+                [q_one],
+                cfg_samp,
+                [0.0],
+                [0.5, 0.5],
+                need_bonus=True,
+            )
+
+    # 2. Repeated-4-token prompt (61, 62, 63, 64) on 262,144 vocab with T=1.0, min_p=0.005:
+    #    ZERO eager lookup/ccopy declines AND ZERO full-vocab NumPy copies!
+    vocab_262k = 262_144
+    hidden_d = 16
+    pattern = [61, 62, 63, 64]
+    prompt_ids = pattern * 12
+
+    def _peaked_logits(tokens_2d: mx.array) -> mx.array:
+        toks = [int(t) for t in np.asarray(tokens_2d).reshape(-1).tolist()]
+        rows = []
+        for t in toks:
+            nxt = pattern[(pattern.index(t) + 1) % 4] if t in pattern else 61
+            row = mx.full((vocab_262k,), -20.0, dtype=mx.float32)
+            row = row.at[nxt].add(mx.array(32.0, dtype=mx.float32))
+            rows.append(row)
+        return mx.stack(rows, axis=0)[None, :, :]
+
+    class _FakeCacheEntry:
+        def __init__(self) -> None:
+            self.offset = 0
+
+        def trim(self, n: int) -> int:
+            self.offset = max(0, self.offset - int(n))
+            return int(n)
+
+    class _FakeNanoRuntime:
+        backend_id = "nemochonk"
+        mtp_enabled = True
+        dense_verify_default = False
+        model_path = None
+        config = {"model_type": "nemochonk"}
+        raw_config = {"model_type": "nemochonk"}
+        model = SimpleNamespace(
+            args=SimpleNamespace(model_type="nemochonk", vocab_size=vocab_262k, hidden_size=hidden_d)
+        )
+        tokenizer = SimpleNamespace(
+            decode=lambda ids, **kw: " ".join(str(i) for i in ids),
+            eos_token_id=None,
+            eos_token_ids=set(),
+        )
+        contract = SimpleNamespace(
+            concat_order="hidden_then_embed",
+            hidden_variant="final",
+            mtp_hidden_variant="final",
+            mtp_history_policy="cycle",
+        )
+
+        def __init__(self) -> None:
+            self.eager_capture_calls = 0
+
+        def make_cache(self):
+            return [_FakeCacheEntry()]
+
+        def make_mtp_cache(self):
+            return [_FakeCacheEntry()]
+
+        def forward_ar(self, input_ids, *, cache=None, return_hidden=False, **kw):
+            t_len = int(input_ids.shape[1])
+            if cache:
+                cache[0].offset += t_len
+            logits = _peaked_logits(input_ids)
+            if return_hidden:
+                return logits, mx.zeros((1, t_len, hidden_d), dtype=mx.float32)
+            return logits
+
+        def forward_ar_capture(self, input_ids, *, cache=None, return_hidden=True, **kw):
+            self.eager_capture_calls += 1
+            logits, hidden = self.forward_ar(input_ids, cache=cache, return_hidden=True)
+            return logits, hidden, None
+
+        def draft_mtp(self, hidden, input_ids, *, mtp_cache=None, return_hidden=False, **kw):
+            logits = _peaked_logits(input_ids)
+            if return_hidden:
+                return logits, mx.zeros((1, int(input_ids.shape[1]), hidden_d), dtype=mx.float32)
+            return logits
+
+    class _FakeCompiledBank:
+        def __init__(self, rt) -> None:
+            self.rt = rt
+            self.max_verify_len = 4
+            self.primary_width = 4
+            self.calls = 0
+            self.widths: list[int] = []
+            self.parity = False
+            self.parity2 = False
+            self._native_last = True
+            self.last_fallback_reason: str | None = None
+            self.stats: dict[str, Any] = {
+                "calls": 0,
+                "compiled_calls": 0,
+                "traces": 0,
+                "fallback_calls": 0,
+                "copy_rounds_offered": 0,
+            }
+
+        def forward_ar_capture(self, input_ids, *, cache=None, return_hidden=True, **kw):
+            self.calls += 1
+            self.stats["calls"] += 1
+            self.stats["compiled_calls"] += 1
+            self.widths.append(int(input_ids.shape[1]))
+            logits, hidden = self.rt.forward_ar(input_ids, cache=cache, return_hidden=True)
+            return logits, hidden, None
+
+        def last_dispatch_route(self, default_route: str = "compiled_verify") -> str:
+            return default_route
+
+        def flush_deferred_gdn(self, cache) -> None:
+            return None
+
+        def can_defer_gdn_commit(self) -> bool:
+            return False
+
+        def dispatch_committed_state(self) -> bool:
+            return False
+
+        def fixed_m4_capacity_receipt(self) -> dict[str, Any]:
+            return {}
+
+        def reserve_fixed_m4_round(self, *a, **kw) -> None:
+            return None
+
+        def reserve_fixed_m4_window(self, *a, **kw) -> None:
+            return None
+
+        def prewarm_extended_lengths(self, *a, **kw) -> None:
+            return None
+
+        def set_step_read(self, *a, **kw) -> None:
+            return None
+
+        def take_step_read(self, *a, **kw):
+            return None
+
+        def set_abort_check(self, *a, **kw) -> None:
+            return None
+
+        def demote(self, *a, **kw) -> None:
+            return None
+
+        def to_dict(self) -> dict[str, Any]:
+            return dict(self.stats)
+
+        def report(self) -> dict[str, Any]:
+            return {"calls": self.calls, "fallback_calls": 0}
+
+    rt = _FakeNanoRuntime()
+    fake_bank = _FakeCompiledBank(rt)
+    generation.reset_host_dense_distribution_fallback_count()
+    engine_sites.reset_prefill_steps()
+
+    orig_asarray = np.asarray
+    large_copies: list[int] = []
+
+    def _guarded_asarray(a, dtype=None, *args, **kwargs):
+        arr = orig_asarray(a, dtype=dtype, *args, **kwargs)
+        if arr.size >= 65_536 and np.issubdtype(arr.dtype, np.floating):
+            large_copies.append(int(arr.size))
+        return arr
+
+    monkeypatch.delenv("MTPLX_CCOPY_BANK_ROUTE", raising=False)
+    monkeypatch.delenv("MTPLX_V3_LOOKUP", raising=False)
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "on")
+    monkeypatch.setenv("MTPLX_NEMOCHONK_DRAFT_PROGRAM", "0")
+    with (
+        patch.object(generation, "CompiledVerifyBank", return_value=fake_bank),
+        patch.object(generation.np, "asarray", side_effect=_guarded_asarray),
+    ):
+        out = generation.generate_mtpk(
+            rt,
+            prompt_ids,
+            max_tokens=12,
+            speculative_depth=3,
+            sampler=cfg_samp,
+            seed=7,
+            speculation_mode="mtp",
+        )
+
+    assert len(out.tokens) == 12
+    assert rt.eager_capture_calls == 0, "Lookup/ccopy must NOT fall back to eager rt.forward_ar_capture"
+    assert fake_bank.calls > 0
+    assert all(w <= 4 for w in fake_bank.widths), f"Expected aligned widths <= 4, got {fake_bank.widths}"
+    assert large_copies == [], f"Unexpected full-vocab NumPy copies: {large_copies}"
+    assert generation.host_dense_distribution_fallback_count() == 0
+    assert "v3_lookup_block" not in out.stats.decline_counters
+    assert "ccopy_block" not in out.stats.decline_counters
+
+    # 3. Forced host dense fallback increments per-request decline_counters AND /health summary!
+    generation.reset_host_dense_distribution_fallback_count()
+    engine_sites.reset_prefill_steps()
+    before_nc = generation._snapshot_nemochonk_declines()
+    before_hd = generation.host_dense_distribution_fallback_count()
+    flat_65k = mx.zeros((65_536,), dtype=mx.float32)
+    mx.eval(flat_65k)
+    _ = generation._distribution_from_mlx_logits(
+        flat_65k, SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.0)
+    )
+    deltas = generation._delta_request_declines(before_nc, before_hd)
+    assert deltas.get("host_dense_sampling_fallback") == 1
+    recorded = generation._record_process_prefill_steps(0, 0, extra_declines=deltas)
+    assert recorded.get("host_dense_sampling_fallback") == 1
+    nh = engine_sites.process_report()
+    assert nh.get("prefill_decline_counters", {}).get("host_dense_sampling_fallback") == 1
+    assert nh.get("decline_counters", {}).get("host_dense_sampling_fallback") == 1
+    summary = srv._compute_stage_native_metrics(nh)
+    assert summary["decline_counters"].get("host_dense_sampling_fallback") == 1
+
+
+# ---------------------------------------------------------------------------
+# J. R2 P1 #2 + B7c: Rotated H32 proposal head recall (16/16 BF16+FP16),
+#    Opt-Quality exact BF16 shortlist rerank, and DFlash2 15->5 row slicing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_r2_p1_rotated_h32_head_recall_and_shortlist_exact_rerank(
+    dtype: mx.Dtype, tmp_path: Path, monkeypatch
+) -> None:
+    import numpy as np
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    from mtplx.block_draft import serve_loop as sl
+    from mtplx.block_draft.model import BlockDrafter, TargetHead
+    from mtplx.block_draft.runtime import FastBlockDrafterRuntime, StaticContextRing
+    from mtplx.block_draft.spec import spec_from_config
+    from mtplx.models.nemochonk import DraftShortlistLMHead, Model
+    from mtplx.quant_hadamard import (
+        HadamardRotatedQuantizedLinear,
+        fwht_block,
+        h32_fwht_rows,
+        make_incoherence_signs,
+    )
+
+    mx.set_default_device(mx.cpu)
+
+    # 1. Synthetic 65,536-row H32-rotated 8-bit lm_head (Opt-Speed layout) in BF16 & FP16:
+    #    both default TargetHead AND explicit Q4 H32 draft head MUST achieve 16/16 top-32 recall!
+    vocab_big = 65_536
+    dim = 64
+    rng = np.random.default_rng(710)
+    w_dense = mx.array(rng.standard_normal((vocab_big, dim)).astype(np.float32) * 0.08).astype(dtype)
+    signs = make_incoherence_signs(dim, seed="test-opt-speed-lm-head", dtype=mx.int8)
+    w_rot = fwht_block(w_dense, 32, signs, sign_mode="sandwich", use_metal=False)
+    lin_q8 = nn.Linear(dim, vocab_big, bias=False)
+    lin_q8.weight = w_rot
+    q8_mod = nn.QuantizedLinear.from_linear(lin_q8, group_size=64, bits=8, mode="affine")
+    rot_lm = HadamardRotatedQuantizedLinear(
+        q8_mod, block_size=32, signs=signs, sign_mode="sandwich", use_metal=False
+    )
+    mx.eval(rot_lm.parameters())
+
+    rows = mx.array(rng.standard_normal((16, dim)).astype(np.float32) * 0.5).astype(dtype)
+    ref_logits = rot_lm(rows).astype(mx.float32)
+    ref_top1 = np.asarray(mx.argmax(ref_logits, axis=-1), dtype=np.int64)
+
+    # Default reuse_only=True on rotated head -> returns None (uses TargetHead directly, 0 extra RAM, 16/16).
+    rt_rot = SimpleNamespace(
+        model=SimpleNamespace(
+            lm_head=rot_lm,
+            model=SimpleNamespace(embed_tokens=nn.Embedding(vocab_big, dim)),
+            args=SimpleNamespace(tie_word_embeddings=False, vocab_size=vocab_big, hidden_size=dim),
+        ),
+        backend_id="nemochonk",
+    )
+    assert sl._get_or_build_q4_draft_lm_head(rt_rot, rt_rot.model, reuse_only=True) is None
+    th_default = TargetHead(rt_rot.model)
+    def_logits = th_default.logits(rows).astype(mx.float32)
+    def_top32 = np.argpartition(-np.asarray(def_logits), 31, axis=-1)[:, :32]
+    assert sum(int(ref_top1[i] in def_top32[i]) for i in range(16)) == 16
+
+    # Explicit reuse_only=False -> wraps 4-bit head in HadamardRotatedQuantizedLinear -> 16/16 recall!
+    q4_rot = sl._get_or_build_q4_draft_lm_head(rt_rot, rt_rot.model, reuse_only=False)
+    assert isinstance(q4_rot, HadamardRotatedQuantizedLinear)
+    assert getattr(q4_rot, sl._Q4_DRAFT_HEAD_OWNED_BYTES_ATTR, 0) > 0
+    q4_th = sl._QuantizedDraftTargetHead(rt_rot.model, q4_rot)
+    q4_logits = q4_th.logits(rows).astype(mx.float32)
+    q4_top32 = np.argpartition(-np.asarray(q4_logits), 31, axis=-1)[:, :32]
+    hits_16 = sum(int(ref_top1[i] in q4_top32[i]) for i in range(16))
+    assert hits_16 == 16, f"Expected 16/16 top-32 recall on {dtype} H32 Q4 head, got {hits_16}/16"
+    assert any(arr is rot_lm["hadamard_in_signs"] for arr in q4_th.pinned_arrays())
+
+    # Verify h32_fwht_rows matches fwht_block identically.
+    np.testing.assert_allclose(
+        np.asarray(h32_fwht_rows(rows, signs, use_metal=False).astype(mx.float32)),
+        np.asarray(fwht_block(rows, 32, signs, use_metal=False).astype(mx.float32)),
+        atol=1e-5,
+    )
+
+    # 2. Opt-Quality BF16/FP16 dense lm_head with DraftShortlistLMHead -> exact reranked topk_candidates
+    #    AND DFlash2 non-causal output_drafts=5 slices 15->5 rows identically to full[:5]!
+    args_m = _tiny_nano_args(pattern="M-*E", mtp_layers=1)
+    model = Model(args_m)
+    model.lm_head.weight = (mx.random.normal(model.lm_head.weight.shape) * 0.05).astype(dtype)
+    mx.eval(model.parameters())
+    shortlist = DraftShortlistLMHead(model.lm_head, bits=4, group_size=64, shortlist_k=32)
+    model._draft_shortlist_head = shortlist
+    mx.eval(shortlist.parameters())
+
+    rt_optq = SimpleNamespace(model=model, backend_id="nemochonk", make_cache=model.make_cache)
+    q4_sl = sl._get_or_build_q4_draft_lm_head(rt_optq, model, reuse_only=True)
+    assert q4_sl is not None
+    assert getattr(q4_sl, sl._Q4_DRAFT_HEAD_OWNED_BYTES_ATTR, -1) == 0
+    assert getattr(q4_sl, sl._Q4_DRAFT_HEAD_SHORTLIST_ATTR, None) is shortlist
+    th_sl = sl._QuantizedDraftTargetHead(model, q4_sl, shortlist_head=shortlist)
+    h_probe = (mx.random.normal((5, args_m.hidden_size)) * 0.5).astype(dtype)
+    c_ids, c_vals = th_sl.topk_candidates(h_probe, 32)
+    full_exact = h_probe.astype(mx.float32) @ model.lm_head.weight.astype(mx.float32).T
+    mx.eval(c_ids, c_vals, full_exact)
+    gathered = mx.take_along_axis(full_exact, c_ids, axis=-1)
+    np.testing.assert_allclose(np.asarray(c_vals), np.asarray(gathered), atol=1e-4, rtol=1e-4)
+
+    # Non-causal DFlash2 output_drafts=5 vs full 15 rows -> identical first 5 rows!
+    dr_cfg = {
+        "model_type": "qwen3",
+        "hidden_size": args_m.hidden_size,
+        "intermediate_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "num_hidden_layers": 1,
+        "num_target_layers": 2,
+        "vocab_size": args_m.vocab_size,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "layer_types": ["full_attention"],
+        "dflash_config": {
+            "block_size": 16,
+            "mask_token_id": args_m.vocab_size - 1,
+            "tap_mode": "block_readout",
+            "target_layer_ids": [0, 1],
+        },
+    }
+    dr = BlockDrafter(spec_from_config(dr_cfg))
+    dr.update(tree_unflatten([(k, v.astype(dtype)) for k, v in tree_flatten(dr.parameters())]))
+    mx.eval(dr.parameters())
+    dr_rt = FastBlockDrafterRuntime(dr, th_sl)
+    ring = StaticContextRing(
+        num_layers=dr.spec.num_layers,
+        num_kv_heads=dr.spec.num_kv_heads,
+        head_dim=dr.spec.head_dim,
+        capacity=64,
+        bounded=False,
+        dtype=dtype,
+    )
+    taps_4 = (mx.random.normal((4, 2 * args_m.hidden_size)) * 0.1).astype(dtype)
+    dr_rt.observe(ring, taps_4, position=0)
+    prop_full = dr_rt.propose(ring, anchor=3, candidates=16)
+    prop_5 = dr_rt.propose(ring, anchor=3, candidates=16, output_drafts=5)
+    assert prop_full.candidates.shape == (15, 16)
+    assert prop_5.candidates.shape == (5, 16)
+    np.testing.assert_array_equal(prop_5.candidates, prop_full.candidates[:5])
+    np.testing.assert_allclose(prop_5.transitions, prop_full.transitions[:5], atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# K. R2 P1 #4 + B6/B7/B8: MXFP8 act-round digest isolation, MoE GPU default,
+#    MTP 3-chunk prefill alignment, H32 linear packing, MTP rollout, tap modes
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
+    import numpy as np
+    from unittest.mock import patch
+
+    import mtplx.generation as generation
+    from mtplx import nax_detect
+    from mtplx.kernels import nemochonk_lm_head, nemochonk_moe
+    from mtplx.models.nemochonk import (
+        Model,
+        _run_packed_linear,
+        _try_pack_linears,
+        resolve_nemochonk_dflash_tap_mode,
+    )
+    from mtplx.nemochonk_draft_program import NemoChonkDraftProgram
+    from mtplx.quant_hadamard import HadamardRotatedQuantizedLinear, make_incoherence_signs
+    from mtplx.sampling import SamplerConfig
+    from mtplx.server import openai as srv
+
+    mx.set_default_device(mx.cpu)
+
+    # 1. P1 #4: MTPLX_NEMOCHONK_MXFP8_ACT_ROUND MUST isolate server profile digest
+    #    in BOTH Lossless and S-Mode (rejecting cross-setting SSD cache restores).
+    for mode_name in ("lossless", "s-mode"):
+        monkeypatch.setenv("MTPLX_NEMOCHONK_MXFP8_ACT_ROUND", "1")
+        d_on = srv._compute_server_profile_digest(
+            model_path="/models/nano",
+            backend_id="nemochonk",
+            compute_mode=mode_name,
+        )
+        monkeypatch.setenv("MTPLX_NEMOCHONK_MXFP8_ACT_ROUND", "0")
+        d_off = srv._compute_server_profile_digest(
+            model_path="/models/nano",
+            backend_id="nemochonk",
+            compute_mode=mode_name,
+        )
+        assert d_on != d_off, f"Profile digest failed to isolate MXFP8_ACT_ROUND in {mode_name}"
+    monkeypatch.delenv("MTPLX_NEMOCHONK_MXFP8_ACT_ROUND", raising=False)
+
+    # 2. MoE GPU default routes T<=32 to paired Metal kernel and T>32 to fused CSR panel (0 gather_qmm spill!).
+    routed_moe: list[str] = []
+    with (
+        patch.object(nemochonk_moe.mx, "default_device", return_value=mx.gpu),
+        patch.object(nemochonk_moe.mx.metal, "is_available", return_value=True),
+        patch.object(
+            nemochonk_moe,
+            "moe_build_paired_worklist",
+            side_effect=lambda ids: (mx.zeros((1,), mx.int32),) * 4,
+        ),
+        patch.object(
+            nemochonk_moe,
+            "moe_build_csr_gpu",
+            side_effect=lambda ids, E: (mx.zeros((1,), mx.int32), mx.zeros((E + 1,), mx.int32)),
+        ),
+        patch.object(
+            nemochonk_moe,
+            "moe_build_panel_tiles",
+            side_effect=lambda *a, **kw: (mx.zeros((1,), mx.int32), mx.zeros((1,), mx.int32)),
+        ),
+        patch.object(
+            nemochonk_moe,
+            "moe_mxfp4_up_act",
+            side_effect=lambda z, *a, **kw: (
+                routed_moe.append("panel" if kw.get("force_panel") else "paired")
+                or mx.zeros((int(z.shape[0]), 2, 32), dtype=z.dtype)
+            ),
+        ),
+        patch.object(
+            nemochonk_moe,
+            "moe_mxfp4_down",
+            side_effect=lambda h, *a, **kw: mx.zeros((int(h.shape[0]), 2, 32), dtype=h.dtype),
+        ),
+        patch.object(
+            nemochonk_moe,
+            "moe_weighted_sum_rmsnorm",
+            side_effect=lambda y, *a, **kw: mx.zeros((int(y.shape[0]), 32), dtype=y.dtype),
+        ),
+    ):
+        w_dummy = mx.zeros((4, 32, 4), dtype=mx.uint32)
+        s_dummy = mx.full((4, 32, 1), 127, dtype=mx.uint8)
+        nw = mx.ones((32,), dtype=mx.bfloat16)
+        nemochonk_moe.moe_mxfp4_latent_forward(
+            mx.zeros((4, 32), dtype=mx.bfloat16),
+            w_dummy,
+            s_dummy,
+            w_dummy,
+            s_dummy,
+            mx.zeros((4, 2), dtype=mx.int32),
+            mx.full((4, 2), 0.5, dtype=mx.float32),
+            nw,
+        )
+        nemochonk_moe.moe_mxfp4_latent_forward(
+            mx.zeros((64, 32), dtype=mx.bfloat16),
+            w_dummy,
+            s_dummy,
+            w_dummy,
+            s_dummy,
+            mx.zeros((64, 2), dtype=mx.int32),
+            mx.full((64, 2), 0.5, dtype=mx.float32),
+            nw,
+        )
+    assert routed_moe == ["paired", "panel"]
+
+    # 3. LM-head auto-tiling keeps non-NAX BF16 on exact direct FP32 GEMV while tiling FP16 & NAX BF16.
+    lm_routes: list[str] = []
+
+    def _stub_lm(tag: str):
+        def _factory(*a, **kw):
+            def _run(**rkw):
+                lm_routes.append(tag)
+                return [mx.zeros(sh, dtype=dt) for sh, dt in zip(rkw["output_shapes"], rkw["output_dtypes"])]
+            return _run
+        return _factory
+
+    with (
+        patch.object(nemochonk_lm_head, "_kernel_lm_head_decode", side_effect=_stub_lm("decode")),
+        patch.object(nemochonk_lm_head, "_kernel_lm_head_tiled", side_effect=_stub_lm("tiled")),
+    ):
+        with patch.object(nax_detect, "nax_available", return_value=False):
+            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.bfloat16), mx.zeros((64, 64), mx.bfloat16))
+            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.float16), mx.zeros((64, 64), mx.float16))
+        with patch.object(nax_detect, "nax_available", return_value=True):
+            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.bfloat16), mx.zeros((64, 64), mx.bfloat16))
+    assert lm_routes == ["decode", "tiled", "tiled"]
+
+    # 4. MTP 4,241-token Nano prefill runs in exactly 3 chunks [2048, 2048, 145] with exact 4,240 MTP history!
+    chunk_lens: list[int] = []
+    hist_tokens_seen: list[int] = []
+    emit_flags: list[bool] = []
+
+    class _StubPrefillRT:
+        backend_id = "nemochonk"
+        model = SimpleNamespace(args=SimpleNamespace(model_type="nemochonk"))
+
+        def make_cache(self):
+            return [SimpleNamespace(offset=0)]
+
+        def make_mtp_cache(self):
+            return [SimpleNamespace(offset=0)]
+
+        def forward_ar(self, chunk_arr, *, cache=None, return_hidden=True, emit_logits=True, logits_keep=None, **kw):
+            L = int(chunk_arr.shape[1])
+            chunk_lens.append(L)
+            emit_flags.append(bool(emit_logits))
+            h = mx.arange(L, dtype=mx.float32).reshape(1, L, 1)
+            out_l = mx.zeros((1, 1 if (emit_logits and logits_keep == 1) else L, 16), dtype=mx.float32)
+            return out_l, h
+
+    def _fake_append_mtp(rt, mtp_cache, hidden_chunk, token_ids, **kw):
+        assert int(hidden_chunk.shape[1]) == len(token_ids)
+        hist_tokens_seen.extend(int(t) for t in token_ids)
+        return 0.0
+
+    prompt_4241 = list(range(100, 100 + 4241))
+    with patch.object(generation, "_append_mtp_history", side_effect=_fake_append_mtp):
+        _c, logits_out, hidden_out, _mc, _t1, _t2, _base = (
+            generation._prefill_committed_mtp_history_streaming(
+                _StubPrefillRT(),
+                prompt_4241,
+                prefill_chunk_size=2048,
+            )
+        )
+    assert chunk_lens == [2048, 2048, 145]
+    assert emit_flags == [False, False, True]
+    assert hist_tokens_seen == prompt_4241[1:]
+    assert tuple(logits_out.shape) == (1, 16)
+    assert tuple(hidden_out.shape) == (1, 1, 1)
+
+    # 5. HadamardRotatedQuantizedLinear packing ("h32_qlinear") matches separate calls bit-for-bit!
+    shared_signs = make_incoherence_signs(64, seed="gdp-shared-in", dtype=mx.int8)
+    h32_mods = []
+    for out_d in (32, 64, 32, 64):
+        lin = nn.Linear(64, out_d, bias=False)
+        lin.weight = (mx.random.normal((out_d, 64)) * 0.1).astype(mx.bfloat16)
+        qlin = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=8, mode="affine")
+        h32_mods.append(
+            HadamardRotatedQuantizedLinear(
+                qlin, block_size=32, signs=shared_signs, sign_mode="sandwich", use_metal=False
+            )
+        )
+    x_h32 = (mx.random.normal((1, 4, 64)) * 0.5).astype(mx.bfloat16)
+    ref_cat = mx.concatenate([m(x_h32) for m in h32_mods], axis=-1)
+    spec_h32 = _try_pack_linears(h32_mods, eval_and_alias=True)
+    assert spec_h32 is not None and spec_h32[0] == "h32_qlinear"
+    packed_out = _run_packed_linear(x_h32, spec_h32)
+    mx.eval(ref_cat, packed_out)
+    np.testing.assert_allclose(
+        np.asarray(packed_out.astype(mx.float32)),
+        np.asarray(ref_cat.astype(mx.float32)),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+    # 6. NemoChonkDraftProgram.rollout runs d=3 in ONE compiled call (greedy + sampled) with exact cache offsets!
+    args_r = _tiny_nano_args(pattern="M-*E", mtp_layers=1)
+    m_r = Model(args_r)
+    mx.eval(m_r.parameters())
+    rt_r = SimpleNamespace(model=m_r, backend_id="nemochonk")
+    dp = NemoChonkDraftProgram(rt_r, native=False)
+    mtp_cache = m_r.make_mtp_cache()
+    h0 = mx.zeros((1, 1, args_r.hidden_size), dtype=mx.float32)
+    # Seed 1 prompt token in mtp_cache so kv_cache is initialized.
+    _ = m_r.mtp_forward(h0, mx.array([[1]], dtype=mx.int32), mtp_cache=mtp_cache, return_hidden=True)
+    mx.eval(*mtp_cache[0].state_leaves)
+    off_before = int(mtp_cache[0].offset)
+    res_g = dp.rollout(h0, 2, mtp_cache, 3, draft_sampler=SamplerConfig(temperature=0.0))
+    assert res_g is not None
+    toks_g, dists_g, h_last_g = res_g
+    assert len(toks_g) == 3 and len(dists_g) == 3
+    assert int(mtp_cache[0].offset) == off_before + 3
+    assert tuple(h_last_g.shape) == (1, 1, args_r.hidden_size)
+    res_s = dp.rollout(
+        h0,
+        2,
+        mtp_cache,
+        3,
+        draft_sampler=SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005),
+        uniforms=[0.2, 0.5, 0.8],
+        return_distributions=True,
+    )
+    assert res_s is not None
+    toks_s, dists_s, _ = res_s
+    assert len(toks_s) == 3 and all(d is not None for d in dists_s)
+    assert int(mtp_cache[0].offset) == off_before + 6
+
+    # 7. All 5 tap_modes + MTPLX_NEMOCHONK_DFLASH_TAP_MODE resolution work cleanly!
+    monkeypatch.delenv("MTPLX_NEMOCHONK_DFLASH_TAP_MODE", raising=False)
+    assert resolve_nemochonk_dflash_tap_mode() == "block_readout"
+    for tmode in ("next_attn_hc", "final_readout", "raw_block_readout", "raw_final_readout", "stream_mean"):
+        monkeypatch.setenv("MTPLX_NEMOCHONK_DFLASH_TAP_MODE", tmode)
+        assert resolve_nemochonk_dflash_tap_mode() == tmode
+        taps_out: dict[int, Any] = {0: None, 1: None}
+        _ = m_r.model(mx.array([[1, 2, 3]], dtype=mx.int32), taps=taps_out, tap_mode=tmode)
+        mx.eval(taps_out[0], taps_out[1])
+        assert tuple(taps_out[0].shape) == (1, 3, args_r.hidden_size)
+        assert tuple(taps_out[1].shape) == (1, 3, args_r.hidden_size)
+    monkeypatch.delenv("MTPLX_NEMOCHONK_DFLASH_TAP_MODE", raising=False)

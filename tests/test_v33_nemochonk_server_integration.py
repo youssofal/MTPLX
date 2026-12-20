@@ -939,14 +939,14 @@ def test_memory_plan_exact_nemochonk_geometry_and_128gb_fit() -> None:
         assert gdn_state_bytes_from_config(cfg) == 28_409_856
         # 1L d=3 MTP (1,024 BF16 KV + 132 FP8 indexer) = 1,156 B/tok
         assert mtp_history_bytes_per_token_from_config(cfg) == 1_156
-        assert block_drafter_memory_bytes(cfg) == int(0.80 * GIB)
+        assert block_drafter_memory_bytes(cfg) == int(1.85 * GIB)
 
     drafter_bytes = (
         block_drafter_weights_bytes(raw_cfg, drafter_path=REAL_DFLASH2_SNAPSHOT)
         if REAL_DFLASH2_SNAPSHOT.is_dir()
         else block_drafter_weights_bytes(raw_cfg)
     )
-    assert 600 * 1024**2 <= drafter_bytes <= 1_100 * 1024**2
+    assert 1_600 * 1024**2 <= drafter_bytes <= 2_100 * 1024**2
 
     # 128 GB Mac with 63.29 GB Opt-Quality Nano + DFlash2 plans full 1M context cleanly!
     weights_bytes = int(63.29 * 1000**3)
@@ -1823,19 +1823,30 @@ def test_nemochonk_explicit_weight_only_unified_admission_across_contexts(
     def _q4_g64(out_d: int, in_d: int) -> int:
         return out_d * (in_d * 4 // 8) + 2 * out_d * (in_d // 64) * 2
 
-    expected_synth = (
+    # Nano defaults to BF16 (unquantized) block drafter weights; MTPLX_BLOCK_DRAFTER_BITS=4
+    # switches both load and pre-load memory admission to 4-bit group-64 pricing.
+    expected_synth_bf16 = sum(shp[0] * shp[1] * 2 for _dt, shp in tensors.values())
+    expected_synth_q4 = (
         _q4_g64(3072, 15360)
         + _q4_g64(3072, 3072)
         + 1536 * 3072 * 2
         + 1536 * 3072 * 2
         + 3072 * 3072 * 2
     )
-    assert block_drafter_weights_bytes(cfg, drafter_path=synth_dir, active=True) == expected_synth
+    assert block_drafter_weights_bytes(cfg, drafter_path=synth_dir, active=True) == expected_synth_bf16
+    monkeypatch.setenv("MTPLX_BLOCK_DRAFTER_BITS", "4")
+    assert block_drafter_weights_bytes(cfg, drafter_path=synth_dir, active=True) == expected_synth_q4
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_BITS", raising=False)
 
-    wt = 780_773_888
+    wt_bf16 = 1_843_440_128
+    wt_q4 = 780_773_888
     bd_path = REAL_DFLASH2_SNAPSHOT if REAL_DFLASH2_SNAPSHOT.is_dir() else None
     if bd_path is not None:
-        assert block_drafter_weights_bytes(cfg, drafter_path=bd_path, active=True) == wt
+        assert block_drafter_weights_bytes(cfg, drafter_path=bd_path, active=True) == wt_bf16
+        monkeypatch.setenv("MTPLX_BLOCK_DRAFTER_BITS", "4")
+        assert block_drafter_weights_bytes(cfg, drafter_path=bd_path, active=True) == wt_q4
+        monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_BITS", raising=False)
+    wt = wt_bf16
 
     weights_bytes = int(63.29 * 1000**3)
     profile = ModelMemoryProfile(
@@ -1894,6 +1905,31 @@ def test_nemochonk_explicit_weight_only_unified_admission_across_contexts(
     tap_4k = block_drafter_prefill_transient_bytes(cfg, chunk_size=4096, drafter_path=bd_path)
     assert tap_4k == 2 * tap_2k
     assert adm_c4k.transient_peak_bytes - adm_c2k.transient_peak_bytes >= (tap_4k - tap_2k)
+
+    # 96 GiB / 851,968-token pre-load admission replay (no live block_drafter_bytes override):
+    # honest BF16 drafter pricing rejects DFlash2 ring and selects explicit MTP fallback!
+    adm_96_dflash = plan_unified_admission(
+        total_ram_bytes=96 * GIB,
+        model_profile=cfg,
+        model_weights_bytes=weights_bytes,
+        context_len=851_968,
+        drafter_path=bd_path,
+        include_block_drafter_ring=True,
+    )
+    adm_96_mtp = plan_unified_admission(
+        total_ram_bytes=96 * GIB,
+        model_profile=cfg,
+        model_weights_bytes=weights_bytes,
+        context_len=851_968,
+        drafter_path=bd_path,
+        include_block_drafter_ring=False,
+    )
+    assert adm_96_dflash.admitted is False
+    assert adm_96_mtp.admitted is True
+    assert adm_96_mtp.block_drafter_ring_bytes == 0
+    if bd_path is not None:
+        assert adm_96_dflash.block_drafter_bytes == wt_bf16
+        assert adm_96_mtp.block_drafter_bytes == wt_bf16
 
     # MTP fallback with resident drafter weights excludes ring + tap while keeping weights.
     adm_mtp_res = plan_unified_admission(

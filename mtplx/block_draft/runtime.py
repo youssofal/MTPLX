@@ -1471,6 +1471,7 @@ class FastBlockDrafterRuntime:
         ring_dtype: mx.Dtype,
         *,
         block_size_override: int | None = None,
+        output_drafts: int | None = None,
     ):
         spec = self.spec
         drafter = self.drafter
@@ -1490,6 +1491,11 @@ class FastBlockDrafterRuntime:
             if not all(layer.causal for layer in spec.layers):
                 raise ValueError("block_size_override requires a causal block drafter")
             drafts_per_block = block_size - 1
+        out_drafts = drafts_per_block if output_drafts is None else int(output_drafts)
+        if out_drafts < 1 or out_drafts > drafts_per_block:
+            raise ValueError(
+                f"output_drafts={out_drafts} out of range [1, {drafts_per_block}]"
+            )
         vocab_size = self._effective_vocab_size()
 
         mask_ids = self._get_or_pin(
@@ -1798,7 +1804,7 @@ class FastBlockDrafterRuntime:
                     else:
                         x, residual = next_norm(out), out
 
-            rows = x[0, 1:]
+            rows = x[0, 1 : 1 + out_drafts]
 
             def _select_topk(row_logits: mx.array, k: int) -> tuple[mx.array, mx.array]:
                 if _metal_topk_ready and _metal_topk_mod is not None and _metal_topk_mod.supported(row_logits, k):
@@ -1823,17 +1829,19 @@ class FastBlockDrafterRuntime:
                     )
                 if full_vocab_arange is not None:
                     local_ids = mx.broadcast_to(
-                        full_vocab_arange[None, :], (drafts_per_block, vocab_size)
+                        full_vocab_arange[None, :], (out_drafts, vocab_size)
                     )
                     unary = mx.take_along_axis(logits, local_ids, axis=-1).astype(mx.float32)
                 else:
                     local_ids, unary = _select_topk(logits, width)
                 candidate_ids = compact_ids[local_ids]
+            elif full_vocab_arange is None and hasattr(target, "topk_candidates"):
+                candidate_ids, unary = target.topk_candidates(rows, width)
             else:
                 logits = target.logits(rows)
                 if full_vocab_arange is not None:
                     candidate_ids = mx.broadcast_to(
-                        full_vocab_arange[None, :], (drafts_per_block, vocab_size)
+                        full_vocab_arange[None, :], (out_drafts, vocab_size)
                     )
                     unary = mx.take_along_axis(logits, candidate_ids, axis=-1).astype(mx.float32)
                 else:
@@ -1850,7 +1858,7 @@ class FastBlockDrafterRuntime:
                     stash, senders, target.rows(candidate_ids), drafter.norm
                 )
             else:
-                table = mx.broadcast_to(unary[:, None, :], (drafts_per_block, width, width))
+                table = mx.broadcast_to(unary[:, None, :], (out_drafts, width, width))
             return candidate_ids.astype(mx.int32), table.astype(mx.float32)
 
         return propose_step
@@ -1863,6 +1871,7 @@ class FastBlockDrafterRuntime:
         ring_dtype: mx.Dtype,
         propose_block_size: int | None = None,
         observe_rows: int | None = None,
+        output_drafts: int | None = None,
     ):
         """Pure-MLX fused ``observe(observe_rows) + propose + greedy chain walk``.
 
@@ -1885,6 +1894,7 @@ class FastBlockDrafterRuntime:
             block_size if propose_block_size is None else int(propose_block_size)
         )
         drafts_per_block = p_block_size - 1
+        out_drafts = drafts_per_block if output_drafts is None else int(output_drafts)
 
         row_offsets = self._get_or_pin(
             ("arange_i32", n_obs),
@@ -1900,7 +1910,11 @@ class FastBlockDrafterRuntime:
         )
 
         propose_step = self._build_propose_callable(
-            layer_caps, width, ring_dtype, block_size_override=p_block_size
+            layer_caps,
+            width,
+            ring_dtype,
+            block_size_override=p_block_size,
+            output_drafts=out_drafts,
         )
         use_fused_kv = (
             self._fused_kernels_enabled
@@ -1975,7 +1989,7 @@ class FastBlockDrafterRuntime:
             else:
                 draft_toks: list[mx.array] = []
                 sender = zero_i32
-                for row in range(drafts_per_block):
+                for row in range(out_drafts):
                     table_row = table[row]
                     cand_row = candidate_ids[row]
                     row_logits = table_row[0] if row == 0 else table_row[sender]
@@ -1996,6 +2010,7 @@ class FastBlockDrafterRuntime:
         ring_dtype: mx.Dtype,
         propose_block_size: int | None = None,
         observe_rows: int | None = None,
+        output_drafts: int | None = None,
     ):
         """Pure-MLX fused ``observe(observe_rows) + propose + sampled chain walk``.
 
@@ -2027,7 +2042,11 @@ class FastBlockDrafterRuntime:
         }
 
         propose_step = self._build_propose_callable(
-            layer_caps, width, ring_dtype, block_size_override=p_block_size
+            layer_caps,
+            width,
+            ring_dtype,
+            block_size_override=p_block_size,
+            output_drafts=output_drafts,
         )
         use_fused_kv = (
             self._fused_kernels_enabled
@@ -2115,6 +2134,7 @@ class FastBlockDrafterRuntime:
         width: int,
         ring_dtype: mx.Dtype,
         propose_block_size: int,
+        output_drafts: int | None = None,
     ):
         """Pure-MLX fused ``observe(observe_rows) + propose`` returning ``(cand_ids, table, *ring_kv)``."""
 
@@ -2133,7 +2153,11 @@ class FastBlockDrafterRuntime:
         }
 
         propose_step = self._build_propose_callable(
-            layer_caps, width, ring_dtype, block_size_override=int(propose_block_size)
+            layer_caps,
+            width,
+            ring_dtype,
+            block_size_override=int(propose_block_size),
+            output_drafts=output_drafts,
         )
         use_fused_kv = (
             self._fused_kernels_enabled
@@ -2209,11 +2233,21 @@ class FastBlockDrafterRuntime:
         ring_dtype: mx.Dtype,
         compiled: bool,
         block_size_override: int | None = None,
+        output_drafts: int | None = None,
     ):
         p_block = int(self.spec.block_size if block_size_override is None else block_size_override)
+        out_d = p_block - 1 if output_drafts is None else int(output_drafts)
         layer_caps = self._normalize_ring_caps(ring_cap)
         cap_key = self._ring_cap_key(layer_caps)
-        key = (int(observe_rows), cap_key, int(width), str(ring_dtype), bool(compiled), p_block)
+        key = (
+            int(observe_rows),
+            cap_key,
+            int(width),
+            str(ring_dtype),
+            bool(compiled),
+            p_block,
+            out_d,
+        )
         fn = self._obs_propose_fns.get(key)
         if fn is None:
             raw = self._build_observe_propose_callable(
@@ -2222,6 +2256,7 @@ class FastBlockDrafterRuntime:
                 width=int(width),
                 ring_dtype=ring_dtype,
                 propose_block_size=p_block,
+                output_drafts=out_d,
             )
             fn = mx.compile(raw) if compiled else raw
             self._obs_propose_fns[key] = fn
@@ -2237,12 +2272,14 @@ class FastBlockDrafterRuntime:
         ring_dtype: mx.Dtype,
         block_size_override: int | None = None,
         sampler_params_len: int = 3,
+        output_drafts: int | None = None,
     ):
         p_block = int(self.spec.block_size if block_size_override is None else block_size_override)
+        out_d = p_block - 1 if output_drafts is None else int(output_drafts)
         layer_caps = self._normalize_ring_caps(ring_cap)
         cap_key = self._ring_cap_key(layer_caps)
         mode_tag = "g" if greedy else ("s4" if int(sampler_params_len) >= 4 else "s")
-        key = (mode_tag, int(observe_rows), cap_key, int(width), str(ring_dtype), p_block)
+        key = (mode_tag, int(observe_rows), cap_key, int(width), str(ring_dtype), p_block, out_d)
         fn = self._obs_propose_chain_fns.get(key)
         if fn is None:
             if greedy:
@@ -2252,6 +2289,7 @@ class FastBlockDrafterRuntime:
                     ring_dtype=ring_dtype,
                     propose_block_size=p_block,
                     observe_rows=int(observe_rows),
+                    output_drafts=out_d,
                 )
 
                 def _wrap_greedy(prev_taps: mx.array, *rest: mx.array):
@@ -2266,6 +2304,7 @@ class FastBlockDrafterRuntime:
                     ring_dtype=ring_dtype,
                     propose_block_size=p_block,
                     observe_rows=int(observe_rows),
+                    output_drafts=out_d,
                 )
 
                 def _wrap_sampled(prev_taps: mx.array, *rest: mx.array):
@@ -2284,6 +2323,7 @@ class FastBlockDrafterRuntime:
         width: int,
         ring_dtype: mx.Dtype,
         block_size_override: int | None = None,
+        output_drafts: int | None = None,
     ):
         """Pure-MLX ``propose + on-device chain walk`` without ring mutation."""
 
@@ -2291,7 +2331,11 @@ class FastBlockDrafterRuntime:
         layer_caps = self._normalize_ring_caps(ring_cap)
         p_block = int(spec.block_size if block_size_override is None else block_size_override)
         propose_step = self._build_propose_callable(
-            layer_caps, width, ring_dtype, block_size_override=p_block
+            layer_caps,
+            width,
+            ring_dtype,
+            block_size_override=p_block,
+            output_drafts=output_drafts,
         )
         is_independent = spec.head is ProposalHead.INDEPENDENT
 
@@ -2362,12 +2406,14 @@ class FastBlockDrafterRuntime:
         compiled: bool,
         block_size_override: int | None = None,
         sampler_params_len: int = 3,
+        output_drafts: int | None = None,
     ):
         p_block = int(self.spec.block_size if block_size_override is None else block_size_override)
+        out_d = p_block - 1 if output_drafts is None else int(output_drafts)
         layer_caps = self._normalize_ring_caps(ring_cap)
         cap_key = self._ring_cap_key(layer_caps)
         mode_tag = "g" if greedy else ("s4" if int(sampler_params_len) >= 4 else "s")
-        key = (mode_tag, cap_key, int(width), str(ring_dtype), bool(compiled), p_block)
+        key = (mode_tag, cap_key, int(width), str(ring_dtype), bool(compiled), p_block, out_d)
         fn = self._propose_chain_fns.get(key)
         if fn is None:
             raw = self._build_propose_chain_callable(
@@ -2376,6 +2422,7 @@ class FastBlockDrafterRuntime:
                 width=int(width),
                 ring_dtype=ring_dtype,
                 block_size_override=p_block,
+                output_drafts=out_d,
             )
             fn = mx.compile(raw) if compiled else raw
             self._propose_chain_fns[key] = fn
@@ -2392,6 +2439,7 @@ class FastBlockDrafterRuntime:
         candidates: int | None = None,
         quiet: bool = False,
         block_size_override: int | None = None,
+        output_drafts: int | None = None,
         on_submitted: Callable[[], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> tuple[mx.array, list[int], mx.array | None, mx.array | None]:
@@ -2402,6 +2450,7 @@ class FastBlockDrafterRuntime:
         p_block = int(
             self.spec.block_size if block_size_override is None else block_size_override
         )
+        out_d = p_block - 1 if output_drafts is None else int(output_drafts)
         if not greedy and (uniforms is None or sampler_params is None):
             raise ValueError("propose_chain(greedy=False) requires uniforms and sampler_params")
 
@@ -2454,6 +2503,11 @@ class FastBlockDrafterRuntime:
             str(ring.dtype),
             bool(self._compact_head is not None),
             p_block,
+            *(
+                (out_d,)
+                if out_d != (p_block - 1)
+                else ()
+            ),
         )
         family = geometry[:5]
         submitted_ran = False
@@ -2499,6 +2553,7 @@ class FastBlockDrafterRuntime:
                 compiled=True,
                 block_size_override=p_block,
                 sampler_params_len=sp_len,
+                output_drafts=out_d,
             )
             try:
                 outputs = fn(*inputs)
@@ -2518,6 +2573,7 @@ class FastBlockDrafterRuntime:
                 compiled=False,
                 block_size_override=p_block,
                 sampler_params_len=sp_len,
+                output_drafts=out_d,
             )
             outputs = fn(*inputs)
             self.propose_eager += 1
@@ -2557,6 +2613,7 @@ class FastBlockDrafterRuntime:
         candidates: int | None = None,
         quiet: bool = False,
         block_size_override: int | None = None,
+        output_drafts: int | None = None,
         on_submitted: Callable[[], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> tuple[mx.array, list[int], mx.array | None, mx.array | None]:
@@ -2564,7 +2621,7 @@ class FastBlockDrafterRuntime:
 
         Eliminates host ``np.array(table)`` copy, Python ``draft_chain`` softmax/RNG,
         and ``q_ids``/``q_probs`` re-upload between propose and verify on split SSD runs.
-        Returns ``(block_ids_mx [1, p_block], block_tokens, cand_ids_mx, q_probs_mx)``.
+        Returns ``(block_ids_mx [1, out_drafts + 1], block_tokens, cand_ids_mx, q_probs_mx)``.
         """
 
         started = time.perf_counter()
@@ -2572,6 +2629,7 @@ class FastBlockDrafterRuntime:
         p_block = int(
             self.spec.block_size if block_size_override is None else block_size_override
         )
+        out_d = p_block - 1 if output_drafts is None else int(output_drafts)
         n_obs = int(prev_taps_3d.shape[0] if prev_taps_3d.ndim == 2 else prev_taps_3d.shape[1])
         n_layers = int(ring.num_layers)
         if not greedy and (uniforms is None or sampler_params is None):
@@ -2599,6 +2657,7 @@ class FastBlockDrafterRuntime:
                 candidates=candidates,
                 quiet=quiet,
                 block_size_override=block_size_override,
+                output_drafts=out_d,
                 on_submitted=on_submitted,
                 should_stop=should_stop,
             )
@@ -2669,6 +2728,11 @@ class FastBlockDrafterRuntime:
             n_obs,
             int(prev_taps_3d.ndim),
             str(prev_taps_3d.dtype),
+            *(
+                (out_d,)
+                if out_d != (p_block - 1)
+                else ()
+            ),
         )
         family = geometry[:5]
         submitted_ran = False
@@ -2719,6 +2783,7 @@ class FastBlockDrafterRuntime:
                     ring_dtype=ring.dtype,
                     block_size_override=p_block,
                     sampler_params_len=sp_len,
+                    output_drafts=out_d,
                 )
                 try:
                     outputs = fn(*inputs)
@@ -2777,6 +2842,7 @@ class FastBlockDrafterRuntime:
         candidates: int | None = None,
         quiet: bool = False,
         block_size_override: int | None = None,
+        output_drafts: int | None = None,
         on_submitted: Callable[[], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> BlockProposal:
@@ -2787,6 +2853,7 @@ class FastBlockDrafterRuntime:
         p_block = int(
             self.spec.block_size if block_size_override is None else block_size_override
         )
+        out_d = p_block - 1 if output_drafts is None else int(output_drafts)
         n_obs = int(prev_taps_3d.shape[0] if prev_taps_3d.ndim == 2 else prev_taps_3d.shape[1])
         n_layers = int(ring.num_layers)
         if not ring.fits_fused_observe(prev_pos, n_obs):
@@ -2806,6 +2873,7 @@ class FastBlockDrafterRuntime:
                 candidates=candidates,
                 quiet=quiet,
                 block_size_override=block_size_override,
+                output_drafts=out_d,
                 on_submitted=on_submitted,
                 should_stop=should_stop,
             )
@@ -2856,6 +2924,11 @@ class FastBlockDrafterRuntime:
             bool(self._compact_head is not None),
             p_block,
             n_obs,
+            *(
+                (out_d,)
+                if out_d != (p_block - 1)
+                else ()
+            ),
         )
         family = geometry[:5]
         submitted_ran = False
@@ -2905,6 +2978,7 @@ class FastBlockDrafterRuntime:
                     ring_dtype=ring.dtype,
                     compiled=True,
                     block_size_override=p_block,
+                    output_drafts=out_d,
                 )
                 try:
                     outputs = fn(*inputs)
@@ -2923,6 +2997,7 @@ class FastBlockDrafterRuntime:
                     ring_dtype=ring.dtype,
                     compiled=False,
                     block_size_override=p_block,
+                    output_drafts=out_d,
                 )
                 outputs = fn(*inputs)
                 self.propose_eager += 1
@@ -2967,15 +3042,21 @@ class FastBlockDrafterRuntime:
         *,
         compiled: bool,
         block_size_override: int | None = None,
+        output_drafts: int | None = None,
     ):
         p_block = int(self.spec.block_size if block_size_override is None else block_size_override)
+        out_d = p_block - 1 if output_drafts is None else int(output_drafts)
         layer_caps = self._normalize_ring_caps(ring_cap)
         cap_key = self._ring_cap_key(layer_caps)
-        key = (cap_key, int(width), str(ring_dtype), bool(compiled), p_block)
+        key = (cap_key, int(width), str(ring_dtype), bool(compiled), p_block, out_d)
         fn = self._propose_fns.get(key)
         if fn is None:
             raw = self._build_propose_callable(
-                layer_caps, width, ring_dtype, block_size_override=p_block
+                layer_caps,
+                width,
+                ring_dtype,
+                block_size_override=p_block,
+                output_drafts=out_d,
             )
             fn = mx.compile(raw) if compiled else raw
             self._propose_fns[key] = fn
@@ -2989,6 +3070,7 @@ class FastBlockDrafterRuntime:
         candidates: int | None = None,
         quiet: bool = False,
         block_size_override: int | None = None,
+        output_drafts: int | None = None,
         on_submitted: Callable[[], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> BlockProposal:
@@ -2999,6 +3081,7 @@ class FastBlockDrafterRuntime:
         p_block = int(
             self.spec.block_size if block_size_override is None else block_size_override
         )
+        out_d = p_block - 1 if output_drafts is None else int(output_drafts)
 
         dirty: list[mx.array] = []
         anchor_id_arr, d1 = _write_i32_slot(self._scalar_i32_slots, "anchor", (1, 1), (int(anchor),))
@@ -3030,6 +3113,11 @@ class FastBlockDrafterRuntime:
             str(ring.dtype),
             bool(self._compact_head is not None),
             p_block,
+            *(
+                (out_d,)
+                if out_d != (p_block - 1)
+                else ()
+            ),
         )
         family = geometry[:4]
         submitted_ran = False
@@ -3074,6 +3162,7 @@ class FastBlockDrafterRuntime:
                 ring.dtype,
                 compiled=True,
                 block_size_override=p_block,
+                output_drafts=out_d,
             )
             try:
                 outputs = fn(*inputs)
@@ -3094,6 +3183,7 @@ class FastBlockDrafterRuntime:
                 ring.dtype,
                 compiled=False,
                 block_size_override=p_block,
+                output_drafts=out_d,
             )
             candidate_ids, table = fn(*inputs)
             mx.eval(candidate_ids, table)

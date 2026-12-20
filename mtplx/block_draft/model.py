@@ -195,6 +195,16 @@ class TargetHead:
                 bits=head.bits,
                 mode=getattr(head, "mode", "affine"),
             )
+            if hasattr(head, "hadamard_in_signs"):
+                from mtplx.quant_hadamard import fwht_block, inverse_sign_mode
+
+                dense = fwht_block(
+                    dense.astype(mx.float32),
+                    int(getattr(head, "block_size", 32) or 32),
+                    head["hadamard_in_signs"],
+                    sign_mode=inverse_sign_mode(str(getattr(head, "sign_mode", "sandwich"))),
+                    use_metal=bool(getattr(head, "use_metal", True)),
+                )
         else:
             dense = head.weight[token_ids]
         return dense.astype(mx.float32)

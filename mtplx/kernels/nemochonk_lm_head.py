@@ -272,7 +272,15 @@ def lm_head_f32(
     x_u16 = _as_u16_contiguous(x.reshape(M, K), dtype)
     w_u16 = _as_u16_contiguous(weight, dtype)
 
-    use_tiled = (M >= 2) if force_tiled is None else bool(force_tiled)
+    want_mpp = nax_detect.nax_available() if use_mpp is None else bool(use_mpp)
+    # Auto-tile M >= 2 only when hardware MMA matches input dtype natively without
+    # FP16 staging loss (M5 NAX MPP supports native BF16 & FP16; M1-M4 SIMD MMA
+    # supports native FP16). Non-NAX BF16 stays on direct FP32 GEMV (< 2e-4 exact).
+    use_tiled = (
+        ((M >= 2) and (want_mpp or io_bf16 == 0))
+        if force_tiled is None
+        else bool(force_tiled)
+    )
     if not use_tiled:
         v_tgs = (V + 3) // 4
         m_tgs = (M + 15) // 16
@@ -285,7 +293,6 @@ def lm_head_f32(
         )[0]
         _ROUTE_COUNTERS["lm_head_f32_decode"] += 1
     else:
-        want_mpp = nax_detect.nax_available() if use_mpp is None else bool(use_mpp)
         force_simd = not want_mpp
         v_tgs = (V + 63) // 64
         m_tgs = (M + 15) // 16

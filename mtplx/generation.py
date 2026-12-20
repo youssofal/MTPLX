@@ -12207,6 +12207,17 @@ def _snapshot_nemochonk_declines() -> dict[str, int]:
     return {str(key): int(val or 0) for key, val in raw.items()}
 
 
+def _delta_request_declines(
+    before_nemochonk: Mapping[str, int],
+    before_host_dense: int,
+) -> dict[str, int]:
+    deltas = _delta_nemochonk_declines(before_nemochonk)
+    host_dense_diff = int(host_dense_distribution_fallback_count()) - int(before_host_dense)
+    if host_dense_diff > 0:
+        deltas["host_dense_sampling_fallback"] = host_dense_diff
+    return deltas
+
+
 def _delta_nemochonk_declines(before: Mapping[str, int]) -> dict[str, int]:
     after = _snapshot_nemochonk_declines()
     deltas: dict[str, int] = {}
@@ -13763,14 +13774,44 @@ def _prefill_committed_mtp_history_streaming(
         if shape_boundaries
         else None
     )
-    mtp_streaming_spans, _inforward_edges = _prefill_boundary_plan(
-        len(body),
-        capture_boundaries=shape_boundaries,
-        inforward=_inforward_hooks is not None,
-        tail_interval=_gdn_boundary_tail_interval(),
-        mandatory_edges=_cold_edges,
-        chunk_size=prefill_chunk_size,
+    # On Nano text prompts without in-forward/mandatory boundary cuts, avoid
+    # shattering 4K+ prompts into geometric tail fragments + a separate 1-token
+    # 512-expert final pass: stream fixed chunk-sized spans across all N prompt
+    # tokens (e.g. [2048, 2048, 145] for 4,241 tokens), emitting final logits on
+    # the last chunk with logits_keep=1 and feeding the exact N-1 shifted pairs
+    # into MTP history.
+    _nc_unified_prefill = bool(
+        _is_nemochonk_runtime(rt)
+        and vision_splice is None
+        and _inforward_hooks is None
+        and not _cold_edges
     )
+    if _nc_unified_prefill:
+        _eff_chunk = max(
+            1,
+            int(
+                prefill_chunk_size
+                if prefill_chunk_size is not None
+                else _prefill_chunk_size(len(prompt_ids))
+            ),
+        )
+        mtp_streaming_spans = [
+            (s, min(len(prompt_ids), s + _eff_chunk))
+            for s in range(0, len(prompt_ids), _eff_chunk)
+        ]
+        _inforward_edges = ()
+        body_array = mx.array([prompt_ids])
+    else:
+        mtp_streaming_spans, _inforward_edges = _prefill_boundary_plan(
+            len(body),
+            capture_boundaries=shape_boundaries,
+            inforward=_inforward_hooks is not None,
+            tail_interval=_gdn_boundary_tail_interval(),
+            mandatory_edges=_cold_edges,
+            chunk_size=prefill_chunk_size,
+        )
+    unified_final_logits: mx.array | None = None
+    unified_final_hidden: mx.array | None = None
     # A wide read's per-chunk width and pool handback (behind its switch,
     # mtplx.server.prefill_safety.PrefillWidthSteps); None keeps the plan.
     _width_steps = getattr(abort_check, "prefill_width_steps", None)
@@ -13781,18 +13822,29 @@ def _prefill_committed_mtp_history_streaming(
     # stalls totalling 2,313 ms with the GPU fully idle.
     from .batching.v3_scheduler import owner_prefill_spans
 
-    with _ple_prefill_lookahead_scope(rt, body, mtp_streaming_spans) as lookahead:
+    _span_tokens = prompt_ids if _nc_unified_prefill else body
+    with _ple_prefill_lookahead_scope(rt, _span_tokens, mtp_streaming_spans) as lookahead:
         _chunk_trace = _prefill_chunk_trace_enabled()
-        reads = owner_prefill_spans(mtp_streaming_spans, body, vision_splice, lookahead)
+        reads = owner_prefill_spans(mtp_streaming_spans, _span_tokens, vision_splice, lookahead)
         for start, end in _stepped_prefill_spans(reads, _width_steps):
             _iter_started = time.perf_counter()
             _check_postcommit_abort(abort_check)
             chunk_array = body_array[:, start:end]
             chunk_len = end - start
+            is_final_chunk = _nc_unified_prefill and (end == len(prompt_ids))
+            hist_count = (
+                max(0, min(end, len(prompt_ids) - 1) - start)
+                if _nc_unified_prefill
+                else chunk_len
+            )
             token_start_index = cursor + 1
-            token_end_index = token_start_index + chunk_len
-            needs_history_hidden = (
-                history_window_tokens is None or token_end_index > history_start_token_index
+            token_end_index = token_start_index + hist_count
+            needs_history_hidden = is_final_chunk or (
+                hist_count > 0
+                and (
+                    history_window_tokens is None
+                    or token_end_index > history_start_token_index
+                )
             )
             chunk_embeddings = None
             if vision_splice is not None:
@@ -13810,13 +13862,22 @@ def _prefill_committed_mtp_history_streaming(
                 ) as _capture_rows,
             ):
                 if needs_history_hidden:
+                    _fwd_kwargs: dict[str, Any] = {
+                        "cache": cache,
+                        "return_hidden": True,
+                        "hidden_variant": base_hidden_variant,
+                        "emit_logits": (
+                            bool(is_final_chunk)
+                            if _nc_unified_prefill
+                            else (not final_logits_only)
+                        ),
+                        "input_embeddings": chunk_embeddings,
+                    }
+                    if is_final_chunk:
+                        _fwd_kwargs["logits_keep"] = 1
                     logits_chunk, hidden_chunk = rt.forward_ar(
                         chunk_array,
-                        cache=cache,
-                        return_hidden=True,
-                        hidden_variant=base_hidden_variant,
-                        emit_logits=not final_logits_only,
-                        input_embeddings=chunk_embeddings,
+                        **_fwd_kwargs,
                     )
                 else:
                     hidden_chunk = None
@@ -13880,8 +13941,8 @@ def _prefill_committed_mtp_history_streaming(
                     pass
             _check_postcommit_abort(abort_check)
 
-            if hidden_chunk is not None:
-                token_ids = prompt_ids[token_start_index : token_start_index + chunk_len]
+            if hidden_chunk is not None and hist_count > 0:
+                token_ids = prompt_ids[token_start_index : token_start_index + hist_count]
                 slice_start = max(0, history_start_token_index - token_start_index)
                 if slice_start < len(token_ids):
                     sliced_token_ids = token_ids[slice_start:]
@@ -13945,9 +14006,14 @@ def _prefill_committed_mtp_history_streaming(
             _inforward_s = time.perf_counter() - _inforward_started
             del _captured
             cursor += chunk_len
-            boundary_hidden = (
-                hidden_chunk[:, -1:, :] if hidden_chunk is not None else None
-            )
+            if is_final_chunk:
+                unified_final_logits = logits_chunk
+                unified_final_hidden = hidden_chunk[:, -1:, :]
+                boundary_hidden = None
+            else:
+                boundary_hidden = (
+                    hidden_chunk[:, -1:, :] if hidden_chunk is not None else None
+                )
             del hidden_chunk
             del logits_chunk
             _cleanup_s = (
@@ -13957,7 +14023,7 @@ def _prefill_committed_mtp_history_streaming(
             )
             target_forward_time += _cleanup_s
             _boundary_started = time.perf_counter()
-            if capture_boundaries:
+            if capture_boundaries and not is_final_chunk:
                 _capture_gdn_boundary(
                     gdn_boundary_sink, cursor, cache, hidden_last=boundary_hidden
                 )
@@ -13976,20 +14042,25 @@ def _prefill_committed_mtp_history_streaming(
             if _yield_prefill_chunk_to_higher_priority():
                 _check_postcommit_abort(abort_check)
 
-    started = time.perf_counter()
-    _check_postcommit_abort(abort_check)
-    with _trunk_prefill_phase():
-        logits, hidden = rt.forward_ar(
-            mx.array([[prompt_ids[-1]]]),
-            cache=cache,
-            return_hidden=True,
-            hidden_variant=base_hidden_variant,
-            emit_logits=True,
-            logits_keep=1 if final_logits_only else None,
-        )
-    _eval(logits, hidden)
-    _final_token_s = time.perf_counter() - started
-    target_forward_time += _final_token_s
+    if unified_final_logits is not None and unified_final_hidden is not None:
+        logits = unified_final_logits
+        hidden = unified_final_hidden
+        _final_token_s = 0.0
+    else:
+        started = time.perf_counter()
+        _check_postcommit_abort(abort_check)
+        with _trunk_prefill_phase():
+            logits, hidden = rt.forward_ar(
+                mx.array([[prompt_ids[-1]]]),
+                cache=cache,
+                return_hidden=True,
+                hidden_variant=base_hidden_variant,
+                emit_logits=True,
+                logits_keep=1 if final_logits_only else None,
+            )
+        _eval(logits, hidden)
+        _final_token_s = time.perf_counter() - started
+        target_forward_time += _final_token_s
     _repage_s = _maybe_repage_target_prefill_cache(rt, cache)
     target_forward_time += _repage_s
     if _width_steps is not None:
@@ -15408,11 +15479,11 @@ def _nemochonk_mtp_on_device_accept(
     draft_probs: Sequence[Any],
     sampler: SamplerConfig,
     u_accept: Sequence[float],
-    u_sample: float,
+    u_sample: float | Sequence[float],
     *,
     need_bonus: bool,
 ) -> tuple[int, int | None, int | None, list[float]]:
-    """On-device full-vocab MTP accept + residual/bonus draw via N9 ``nemochonk_lm_head``."""
+    """On-device full-vocab MTP/copy accept + residual/bonus draw via N9 ``nemochonk_lm_head``."""
     from .block_draft.serve_loop import (
         _mlx_sample_full_vocab_row,
         _nemochonk_sampling_fns,
@@ -15421,17 +15492,38 @@ def _nemochonk_mtp_on_device_accept(
     drafts = len(draft_tokens)
     vocab = int(accept_logits_2d.shape[-1])
     n_rows = drafts + (1 if need_bonus else 0)
+    logits_f32 = accept_logits_2d[:n_rows].astype(mx.float32)
     apply_fn, _ = _nemochonk_sampling_fns()
     p_all = apply_fn(
-        accept_logits_2d[:n_rows].astype(mx.float32),
+        logits_f32,
         temperature=float(sampler.temperature),
         top_p=float(sampler.top_p),
         min_p=float(sampler.min_p),
         top_k=int(sampler.top_k),
     )
+    row_max = mx.max(logits_f32, axis=-1)
+    p_row_sum = mx.sum(p_all, axis=-1)
+    row_bad = (
+        mx.any(mx.isnan(logits_f32), axis=-1)
+        | mx.any(logits_f32 == float("inf"), axis=-1)
+        | mx.isneginf(row_max)
+        | mx.any(~mx.isfinite(p_all), axis=-1)
+        | (~mx.isfinite(p_row_sum))
+        | (p_row_sum <= 0.0)
+    )
     p_draft = p_all[:drafts]
 
+    d_ids = mx.array([int(t) for t in draft_tokens], dtype=mx.int32)
+    rows_idx = mx.arange(drafts, dtype=mx.int32)
+    p_tok = p_draft[rows_idx, d_ids]
+    eps = mx.array(1e-30, dtype=mx.float32)
+    zero = mx.array(0.0, dtype=mx.float32)
+    one = mx.array(1.0, dtype=mx.float32)
+
     all_sparse = all(isinstance(dq, SparseDistribution) for dq in draft_probs[:drafts])
+    q_ids_mx: mx.array | None = None
+    q_probs_mx: mx.array | None = None
+    q_full: mx.array | None = None
     if all_sparse:
         # Keep draft proposals 100% compact on-device: transfer only [drafts, max_w]
         # shortlist IDs and probabilities instead of building dense [vocab] NumPy rows.
@@ -15450,13 +15542,7 @@ def _nemochonk_mtp_on_device_accept(
                 q_probs_np[ri, :k_r] = v_probs
         q_ids_mx = mx.array(q_ids_np, dtype=mx.int32)
         q_probs_mx = mx.array(q_probs_np, dtype=mx.float32)
-        q_row_idx = mx.broadcast_to(
-            mx.arange(drafts, dtype=mx.int32).reshape(drafts, 1),
-            (drafts, max_w),
-        )
-        q_full = mx.zeros((drafts, vocab), dtype=mx.float32).at[q_row_idx, q_ids_mx].add(
-            q_probs_mx
-        )
+        q_tok = mx.sum(mx.where(q_ids_mx == d_ids[:, None], q_probs_mx, zero), axis=-1)
     else:
         q_rows_mx: list[mx.array] = []
         for dq in draft_probs[:drafts]:
@@ -15473,33 +15559,49 @@ def _nemochonk_mtp_on_device_accept(
             else:
                 q_rows_mx.append(mx.array(np.asarray(dq, dtype=np.float32), dtype=mx.float32))
         q_full = mx.stack(q_rows_mx, axis=0)
+        q_tok = q_full[rows_idx, d_ids]
 
-    d_ids = mx.array([int(t) for t in draft_tokens], dtype=mx.int32)
-    rows_idx = mx.arange(drafts, dtype=mx.int32)
-    p_tok = p_draft[rows_idx, d_ids]
-    q_tok = q_full[rows_idx, d_ids]
-    eps = mx.array(1e-30, dtype=mx.float32)
-    zero = mx.array(0.0, dtype=mx.float32)
-    one = mx.array(1.0, dtype=mx.float32)
     ratio = mx.minimum(one, p_tok / mx.maximum(q_tok, eps))
-    alpha = mx.where(q_tok > 0.0, ratio, mx.where(p_tok > 0.0, one, zero))
-
-    residual = mx.maximum(p_draft - q_full, zero)
-    res_sum = mx.sum(residual, axis=-1, keepdims=True)
-    residual = mx.where(res_sum > 0.0, residual / mx.maximum(res_sum, eps), p_draft)
+    alpha_raw = mx.where(q_tok > 0.0, ratio, mx.where(p_tok > 0.0, one, zero))
+    alpha = mx.where(row_bad[:drafts] | (~mx.isfinite(alpha_raw)), zero, alpha_raw)
 
     ua = mx.array([float(v) for v in u_accept], dtype=mx.float32)
-    us = mx.array(float(u_sample), dtype=mx.float32)
-    rejected = ua > alpha
+    rejected = row_bad[:drafts] | (ua >= alpha)
     positions = mx.arange(drafts, dtype=mx.int32)
     accepted_n = mx.min(mx.where(rejected, positions, mx.array(drafts, dtype=mx.int32)))
     rej_row = mx.minimum(accepted_n, mx.array(drafts - 1, dtype=mx.int32))
-    if need_bonus:
-        draw_probs = mx.where(accepted_n == drafts, p_all[drafts], residual[rej_row])
+    if isinstance(u_sample, (int, float, np.floating)):
+        us = mx.array(float(u_sample), dtype=mx.float32)
     else:
-        draw_probs = residual[rej_row]
+        u_smp_vals = [float(v) for v in u_sample]
+        u_smp_arr = mx.array(u_smp_vals, dtype=mx.float32)
+        u_idx = mx.minimum(accepted_n, mx.array(max(0, len(u_smp_vals) - 1), dtype=mx.int32))
+        us = u_smp_arr[u_idx]
+
+    if all_sparse:
+        assert q_ids_mx is not None and q_probs_mx is not None
+        q_rej = mx.zeros((vocab,), dtype=mx.float32).at[q_ids_mx[rej_row]].add(q_probs_mx[rej_row])
+    else:
+        assert q_full is not None
+        q_rej = q_full[rej_row]
+    p_rej = p_draft[rej_row]
+    res_row = mx.maximum(p_rej - q_rej, zero)
+    res_sum = mx.sum(res_row)
+    res_probs = mx.where(res_sum > 0.0, res_row / mx.maximum(res_sum, eps), p_rej)
+    if need_bonus:
+        draw_probs = mx.where(accepted_n == drafts, p_all[drafts], res_probs)
+    else:
+        draw_probs = res_probs
     next_tok = _mlx_sample_full_vocab_row(draw_probs, us)
-    mx.eval(accepted_n, next_tok, alpha)
+    mx.eval(accepted_n, next_tok, alpha, row_bad)
+
+    row_bad_list = [bool(v) for v in np.asarray(row_bad, dtype=np.bool_).tolist()]
+    if any(row_bad_list):
+        bad_idx = row_bad_list.index(True)
+        bad_row_np = np.asarray(logits_f32[bad_idx], dtype=np.float32)
+        raise non_finite_logits_error(
+            bad_row_np, f"nemochonk_mtp_on_device_accept[row={bad_idx}]"
+        )
 
     acc_int = int(accepted_n.item())
     tok_int = int(next_tok.item())
@@ -16727,6 +16829,7 @@ def _maybe_generate_block_draft(
     _bd_gdn_wide_before = _snapshot_gdn_wide_recurrence()
     _bd_pf_custom_before = _snapshot_prefill_custom_kernels()
     _bd_nemochonk_declines_before = _snapshot_nemochonk_declines()
+    _bd_host_dense_before = host_dense_distribution_fallback_count()
     try:
         bd = generate_block_draft(
             rt,
@@ -16944,7 +17047,9 @@ def _maybe_generate_block_draft(
         prefill_routes=_bd_prefill_routes,
     )
     _bd_family_name = _default_lossless_block_drafter_family_name(rt)
-    _bd_nemochonk_deltas = _delta_nemochonk_declines(_bd_nemochonk_declines_before)
+    _bd_nemochonk_deltas = _delta_request_declines(
+        _bd_nemochonk_declines_before, _bd_host_dense_before
+    )
     _bd_pf_declines = _record_process_prefill_steps(
         _bd_pf_native,
         _bd_pf_total,
@@ -17366,6 +17471,7 @@ def generate_ar(
     # --generation-mode ar.
     _prompt_state_started = time.perf_counter()
     _ar_nemochonk_declines_before = _snapshot_nemochonk_declines()
+    _ar_host_dense_before = host_dense_distribution_fallback_count()
     with (
         _prompt_coverage(rt) as _ar_coverage,
         _smode_session.prefill_w4a8_scope()
@@ -17807,7 +17913,9 @@ def generate_ar(
         verify_total_rounds=0,
     )
     _ar_is_nemochonk = _is_nemochonk_runtime(rt)
-    _ar_nemochonk_deltas = _delta_nemochonk_declines(_ar_nemochonk_declines_before)
+    _ar_nemochonk_deltas = _delta_request_declines(
+        _ar_nemochonk_declines_before, _ar_host_dense_before
+    )
     _ar_declines = _record_process_prefill_steps(
         _ar_pf_native,
         _ar_pf_total,
@@ -19490,6 +19598,7 @@ def generate_mtpk(
         rt, len(prompt_ids), fixed_m4_capacity_plan
     )
     _mtp_nemochonk_declines_before = _snapshot_nemochonk_declines()
+    _mtp_host_dense_before = host_dense_distribution_fallback_count()
     with (
         _prompt_coverage(rt) as _mtp_coverage,
         prefill_rows_scope(one_copy_rows_target),
@@ -21255,8 +21364,11 @@ def generate_mtpk(
     )
     ccopy_rounds = ccopy_drafted = ccopy_accepted = 0
     copy_bank_enabled = _env_truthy("MTPLX_CCOPY_BANK_ROUTE")
-    if ccopy_active and _ccopy_capture_lane and "MTPLX_CCOPY_BANK_ROUTE" not in os.environ:
-        copy_bank_enabled = routed_verify or bool(getattr(rt, "dense_verify_default", False))
+    if _ccopy_capture_lane and "MTPLX_CCOPY_BANK_ROUTE" not in os.environ:
+        if _nemochonk_verify:
+            copy_bank_enabled = True
+        elif ccopy_active:
+            copy_bank_enabled = routed_verify or bool(getattr(rt, "dense_verify_default", False))
     ccopy_probes = ccopy_blocks_accepted = ccopy_suspensions = 0
     ccopy_capacity_growths = 0
     ccopy_disabled_reason = None
@@ -22648,6 +22760,18 @@ def generate_mtpk(
                     # systematic; an empty result falls through to the normal
                     # MTP round (#186 phase 3).
                     _cc_block = _cc_block[: constraint.validate_prefix(_cc_block)]
+                if (
+                    _nemochonk_verify
+                    and _cc_block
+                    and copy_bank_enabled
+                    and compiled_verify_bank is not None
+                ):
+                    _nc_cc_max_d = max(
+                        1,
+                        int(getattr(compiled_verify_bank, "max_verify_len", 4) or 4) - 1,
+                    )
+                    if len(_cc_block) > _nc_cc_max_d:
+                        _cc_block = _cc_block[:_nc_cc_max_d]
             _cc_bank_route = (
                 _cc_block
                 and compiled_verify_bank is not None
@@ -22803,9 +22927,31 @@ def generate_mtpk(
                     # the MTP verify path: the emitted stream follows the
                     # target sampling distribution exactly at any temperature.
                     _uniform_stream.sync()
-                    _cc_nacc, _cc_correction = _point_mass_block_accept(
-                        _cc_accept[0], _cc_block, sampler, rng
-                    )
+                    if _nemochonk_verify:
+                        _cc_vocab = int(_cc_accept.shape[-1])
+                        _cc_point_probs = [
+                            SparseDistribution(
+                                token_ids=np.array([int(t)], dtype=np.int64),
+                                probs=np.array([1.0], dtype=np.float64),
+                                vocab_size=_cc_vocab,
+                            )
+                            for t in _cc_block
+                        ]
+                        _cc_u_acc = [float(rng.random()) for _ in range(len(_cc_block))]
+                        _cc_u_smp = float(rng.random())
+                        _cc_nacc, _cc_correction, _, _ = _nemochonk_mtp_on_device_accept(
+                            _cc_accept[0],
+                            _cc_block,
+                            _cc_point_probs,
+                            sampler,
+                            _cc_u_acc,
+                            _cc_u_smp,
+                            need_bonus=False,
+                        )
+                    else:
+                        _cc_nacc, _cc_correction = _point_mass_block_accept(
+                            _cc_accept[0], _cc_block, sampler, rng
+                        )
                 # An accepted stop token ends the response: never accept, commit,
                 # or select state past it (mirrors the MTP acceptance loop's stop
                 # break). Every downstream boundary — capture-commit trim, the
@@ -23159,9 +23305,31 @@ def generate_mtpk(
                             break
                 else:
                     _uniform_stream.sync()
-                    _cb_nacc, _cb_correction = _point_mass_block_accept(
-                        _cb_accept[0], _cb_block, sampler, rng
-                    )
+                    if _nemochonk_verify:
+                        _cb_vocab = int(_cb_accept.shape[-1])
+                        _cb_point_probs = [
+                            SparseDistribution(
+                                token_ids=np.array([int(t)], dtype=np.int64),
+                                probs=np.array([1.0], dtype=np.float64),
+                                vocab_size=_cb_vocab,
+                            )
+                            for t in _cb_block
+                        ]
+                        _cb_u_acc = [float(rng.random()) for _ in range(len(_cb_block))]
+                        _cb_u_smp = float(rng.random())
+                        _cb_nacc, _cb_correction, _, _ = _nemochonk_mtp_on_device_accept(
+                            _cb_accept[0],
+                            _cb_block,
+                            _cb_point_probs,
+                            sampler,
+                            _cb_u_acc,
+                            _cb_u_smp,
+                            need_bonus=False,
+                        )
+                    else:
+                        _cb_nacc, _cb_correction = _point_mass_block_accept(
+                            _cb_accept[0], _cb_block, sampler, rng
+                        )
                 for _cb_i in range(_cb_nacc):
                     if _is_stop(int(_cb_block[_cb_i]), stop_token_ids):
                         _cb_nacc = _cb_i + 1
@@ -23364,6 +23532,22 @@ def generate_mtpk(
                         _lc_block = _lc_block[:3]
                     elif (1 + len(_lc_block)) not in _lc_fixed_m4_widths:
                         _lc_block = []
+                elif (
+                    _nemochonk_verify
+                    and _lc_block
+                    and copy_bank_enabled
+                    and compiled_verify_bank is not None
+                ):
+                    # Align lookup chain length to the compiled verify bank's
+                    # live family (T <= max_verify_len, primary T=4 for d=3) so
+                    # lookup rounds reuse the native compiled verify bank with
+                    # zero eager fallbacks.
+                    _nc_lc_max_d = max(
+                        1,
+                        int(getattr(compiled_verify_bank, "max_verify_len", 4) or 4) - 1,
+                    )
+                    if len(_lc_block) > _nc_lc_max_d:
+                        _lc_block = _lc_block[:_nc_lc_max_d]
                 if _lc_block:
                     if (
                         _round_lane is not None
@@ -23622,44 +23806,111 @@ def generate_mtpk(
                         _v3_grammar_route_counts[str(_lc_g_receipt.get("route", "unknown"))] += 1
                     else:
                         _lc_accept = _lc_logits
-                    _lc_tree = _V3SpeculativeTree.from_chain(
-                        int(primary),
-                        _lc_block,
-                        proposal_source=_V3ProposalSource.LOOKUP_COPY,
-                        is_copy=True,
-                        selected_before_draw=True,
-                        temperature=float(sampler.temperature),
-                        top_p=float(sampler.top_p),
-                        top_k=int(sampler.top_k),
+                    _lc_use_nemochonk_device_verify = (
+                        _nemochonk_verify
+                        and sampler.temperature > 0
+                        and not _penalties_active
+                        and (_v3_relaxed_policy is None or not _v3_relaxed_policy.enabled)
                     )
                     _uniform_stream.sync()
                     _lc_rng_seed = int(rng.integers(0, 2**31 - 1)) if sampler.temperature > 0 else int(seed)
-                    _lc_base_off = len(prompt_ids) + len(tokens) - 1
-                    _lc_slot_in = _V3RoundSlotInput(
-                        slot_id=0,
-                        generation=step + 1,
-                        width=int(_lc_T),
-                        kept_count=int(_lc_T),
-                        offset=_lc_base_off,
-                        committed_base_offset=_lc_base_off,
-                        rope_delta=int(_dense_rope_delta or 0),
-                        max_output_tokens=int(max_tokens),
-                        emitted_tokens=len(tokens),
-                        sampled=bool(sampler.temperature > 0),
-                        has_grammar=constraint is not None,
-                        has_image_history=vision_splice is not None,
-                        lookup_copy_active=True,
-                        rng=_V3RngCounter(seed=_lc_rng_seed, position=len(tokens), draw=0),
-                    )
-                    _lc_res = _v3_verifier.verify_tree(
-                        _lc_tree,
-                        _lc_accept[0],
-                        _lc_slot_in,
-                        sampler,
-                        stop_token_ids=frozenset(int(t) for t in stop_token_ids),
-                        omit_bonus=_omit_bonus_enabled,
-                    )
-                    _record_v3_verify_telemetry(_lc_res, source_name="lookup_copy")
+                    if _lc_use_nemochonk_device_verify:
+                        from .fast_sampling import philox_uniform_f64_scalar as _lc_philox_u64
+
+                        _lc_base_pos = len(tokens)
+                        _lc_d = len(_lc_block)
+                        _lc_need_bonus = bool(
+                            not _omit_bonus_enabled and int(_lc_accept.shape[1]) >= _lc_d + 1
+                        )
+                        _lc_u_acc = [
+                            _lc_philox_u64(_lc_rng_seed, _lc_base_pos + _i, 0)
+                            for _i in range(_lc_d)
+                        ]
+                        _lc_u_smp = [
+                            _lc_philox_u64(
+                                _lc_rng_seed,
+                                _lc_base_pos + _i,
+                                1 if _i < _lc_d else 0,
+                            )
+                            for _i in range(_lc_d + (1 if _lc_need_bonus else 0))
+                        ]
+                        _lc_vocab = int(_lc_accept.shape[-1])
+                        _lc_point_probs = [
+                            SparseDistribution(
+                                token_ids=np.array([int(t)], dtype=np.int64),
+                                probs=np.array([1.0], dtype=np.float64),
+                                vocab_size=_lc_vocab,
+                            )
+                            for t in _lc_block
+                        ]
+                        _lc_nacc_raw, _lc_corr_raw, _lc_bonus_raw, _ = (
+                            _nemochonk_mtp_on_device_accept(
+                                _lc_accept[0],
+                                _lc_block,
+                                _lc_point_probs,
+                                sampler,
+                                _lc_u_acc,
+                                _lc_u_smp,
+                                need_bonus=_lc_need_bonus,
+                            )
+                        )
+                        _lc_acc = [int(t) for t in _lc_block[:_lc_nacc_raw]]
+                        if _omit_bonus_enabled and _lc_nacc_raw > 0:
+                            _lc_raw_next = None
+                        elif _lc_nacc_raw < _lc_d:
+                            _lc_raw_next = _lc_corr_raw
+                        else:
+                            _lc_raw_next = _lc_bonus_raw
+                        _v3_verifier_stats["rounds"] += 1
+                        _v3_verifier_stats["proposal_sources"]["lookup_copy"] += 1
+                        _v3_verifier_stats["exact_accepts"] += int(_lc_nacc_raw)
+                    else:
+                        _lc_tree = _V3SpeculativeTree.from_chain(
+                            int(primary),
+                            _lc_block,
+                            proposal_source=_V3ProposalSource.LOOKUP_COPY,
+                            is_copy=True,
+                            selected_before_draw=True,
+                            temperature=float(sampler.temperature),
+                            top_p=float(sampler.top_p),
+                            top_k=int(sampler.top_k),
+                        )
+                        _lc_base_off = len(prompt_ids) + len(tokens) - 1
+                        _lc_slot_in = _V3RoundSlotInput(
+                            slot_id=0,
+                            generation=step + 1,
+                            width=int(_lc_T),
+                            kept_count=int(_lc_T),
+                            offset=_lc_base_off,
+                            committed_base_offset=_lc_base_off,
+                            rope_delta=int(_dense_rope_delta or 0),
+                            max_output_tokens=int(max_tokens),
+                            emitted_tokens=len(tokens),
+                            sampled=bool(sampler.temperature > 0),
+                            has_grammar=constraint is not None,
+                            has_image_history=vision_splice is not None,
+                            lookup_copy_active=True,
+                            rng=_V3RngCounter(seed=_lc_rng_seed, position=len(tokens), draw=0),
+                        )
+                        _lc_res = _v3_verifier.verify_tree(
+                            _lc_tree,
+                            _lc_accept[0],
+                            _lc_slot_in,
+                            sampler,
+                            stop_token_ids=frozenset(int(t) for t in stop_token_ids),
+                            omit_bonus=_omit_bonus_enabled,
+                        )
+                        _record_v3_verify_telemetry(_lc_res, source_name="lookup_copy")
+                        _lc_acc = [int(t) for t in _lc_res.accepted_tokens]
+                        # v3_verifier stores the drawn bonus/correction in bonus_token_id
+                        # even when it hits EOS or max_tokens (where pending_input_token_id
+                        # is intentionally None); check bonus_token_id first so final/EOS
+                        # tokens are never silently dropped.
+                        _lc_raw_next = (
+                            _lc_res.commit.bonus_token_id
+                            if _lc_res.commit.bonus_token_id is not None
+                            else _lc_res.commit.pending_input_token_id
+                        )
                     elapsed_verify = time.perf_counter() - started_forward
                     verify_forward_time += elapsed_verify
                     verify_time += elapsed_verify
@@ -23671,7 +23922,6 @@ def generate_mtpk(
                         proposal_source="lookup_copy",
                         grammar_masked_native=_lc_g_native,
                     )
-                    _lc_acc = [int(t) for t in _lc_res.accepted_tokens]
                     # Clamp accepted drafts at first stop token and remaining max_tokens
                     # BEFORE committing cache so cache offset never overshoots emitted tokens.
                     _lc_room = max(0, int(max_tokens) - len(tokens))
@@ -23748,15 +23998,6 @@ def generate_mtpk(
                     if _lc_finished:
                         stop_origin = "lookup_copy"
                     _lc_next_tok: int | None = None
-                    # v3_verifier stores the drawn bonus/correction in bonus_token_id
-                    # even when it hits EOS or max_tokens (where pending_input_token_id
-                    # is intentionally None); check bonus_token_id first so final/EOS
-                    # tokens are never silently dropped.
-                    _lc_raw_next = (
-                        _lc_res.commit.bonus_token_id
-                        if _lc_res.commit.bonus_token_id is not None
-                        else _lc_res.commit.pending_input_token_id
-                    )
                     _lc_cand_next = -1 if _lc_raw_next is None else int(_lc_raw_next)
                     if (
                         not _lc_finished
@@ -25646,7 +25887,76 @@ def generate_mtpk(
         )
         if _serial_draft_start < _serial_draft_end:
             _uniform_stream.sync()
-        for depth_index in range(_serial_draft_start, _serial_draft_end):
+        _nc_rolled_out = False
+        if (
+            _nemochonk_draft_prog is not None
+            and _serial_draft_start == 0
+            and _serial_draft_end >= 2
+            and mtp_cache_policy == "persistent"
+            and mtp_cache is not None
+            and mtp_position_offset_for_cache(mtp_cache) is None
+            and not adapter_ensemble_q
+            and draft_program is None
+            and _full_step is None
+            and not combine_greedy_draft_read
+            and not target_prefix_verify
+            and not correction_cache_enabled
+            and mtp_topk_reranker is None
+            and not _draft_conf_needed
+            and draft_margin_threshold is None
+            and not wants_policy_metrics
+            and _frspec_legacy_ids is None
+            and mtp_corrector is None
+            and not online_hidden_enabled
+            and a3b_target_prefix_route is None
+            and constraint is None
+            and not _steer_active
+            and float(getattr(draft_sampler, "presence_penalty", 0.0) or 0.0) == 0.0
+            and float(getattr(draft_sampler, "frequency_penalty", 0.0) or 0.0) == 0.0
+            and float(getattr(draft_sampler, "repetition_penalty", 1.0) or 1.0) == 1.0
+            and not getattr(draft_sampler, "logit_bias", None)
+        ):
+            _nc_roll_started = time.perf_counter()
+            _nc_roll_u = (
+                [float(rng.random()) for _ in range(_serial_draft_end)]
+                if float(getattr(draft_sampler, "temperature", 0.0) or 0.0) > 0.0
+                else None
+            )
+            _nc_roll_res = _nemochonk_draft_prog.rollout(
+                draft_hidden,
+                int(next_token),
+                mtp_cache,
+                _serial_draft_end,
+                committed=len(tokens),
+                draft_sampler=draft_sampler,
+                uniforms=_nc_roll_u,
+                return_distributions=(sampler.temperature > 0),
+            )
+            if _nc_roll_res is not None:
+                _nc_roll_toks, _nc_roll_dists, _nc_roll_h = _nc_roll_res
+                _nc_roll_elapsed = time.perf_counter() - _nc_roll_started
+                draft_time += _nc_roll_elapsed
+                _per_step_elapsed = _nc_roll_elapsed / max(1, len(_nc_roll_toks))
+                for _ri, (_rtok, _rdist) in enumerate(zip(_nc_roll_toks, _nc_roll_dists)):
+                    draft_tokens.append(int(_rtok))
+                    draft_probs.append(_rdist)
+                    draft_cache_keys.append(None)
+                    drafted += 1
+                    drafted_by_depth[_ri] += 1
+                    if _need_draft_events:
+                        event["drafts"].append(
+                            {
+                                "depth": _ri + 1,
+                                "token": int(_rtok),
+                                "timing_s": {"draft": _per_step_elapsed},
+                                "mtp_corrector": None,
+                            }
+                        )
+                draft_hidden = _nc_roll_h
+                next_token = int(_nc_roll_toks[-1])
+                _serial_draft_steps = 1
+                _nc_rolled_out = True
+        for depth_index in ([] if _nc_rolled_out else range(_serial_draft_start, _serial_draft_end)):
             _serial_draft_steps += 1
             source_token = int(next_token)
             step_mtp_cache = (
@@ -25762,6 +26072,7 @@ def generate_mtpk(
                             committed=len(tokens),
                             draft_sampler=draft_sampler,
                             return_distribution=True,
+                            wants_metrics=wants_policy_metrics,
                         )
                         if _nc_step is not None:
                             program_step = _draft_program.DraftStep(
@@ -28648,7 +28959,9 @@ def generate_mtpk(
         prompt_state, _mtp_coverage, _mtp_gdn_wide_before
     )
     _mtp_is_nemochonk = _is_nemochonk_runtime(rt)
-    _mtp_nemochonk_deltas = _delta_nemochonk_declines(_mtp_nemochonk_declines_before)
+    _mtp_nemochonk_deltas = _delta_request_declines(
+        _mtp_nemochonk_declines_before, _mtp_host_dense_before
+    )
     for _pfk, _pfv in _record_process_prefill_steps(
         _prefill_native_steps,
         _prefill_total_steps,
