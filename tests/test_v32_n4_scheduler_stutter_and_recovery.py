@@ -2259,3 +2259,301 @@ def test_r2_p1_owner_prefill_spans_bounds_oversized_images_and_keeps_small_image
     assert small_spans[1] == (30, 78)  # whole [30, 50) image intact, width == 48 <= 48
     assert all(b - a <= 48 for a, b in small_spans)
     assert not any(30 < b < 50 for _, b in small_spans)
+
+
+# =====================================================================
+# 8. Sparse MoE hardware knee: zero 16-tok collapse, Pi B=4, B=8 & 12K stutter
+# =====================================================================
+
+
+def test_moe_35b_prefill_knee_prevents_tiny_chunk_collapse_starvation_and_stutter() -> None:
+    """Deterministic M5 Max 35B MoE CPU replay modeled on hardware Cell 1 telemetry.
+
+    Models the observed 35B MoE prefill curve (~50 ms fixed routed-expert weight-read
+    floor + marginal token compute slope) and verifies:
+    1. Sparse MoE planner configs select the MoE hardware-knee floor (>= 128 tok),
+       while dense model configs preserve the 16-tok floor and 40 ms target stall.
+    2. Two-point affine EWMA learns the ~50 ms fixed floor cleanly (including after
+       uncontended wide chunks and with separated restore/commit non-compute time)
+       without ever spiraling chunks down to 16 tokens.
+    3. B=4 with 3 waiting 26.5K prompts + 1 active decoder finishes all 3 waiting
+       prefillers in < 15 s simulated TTFT (zero 195 s starvation) with 0 freezes >= 250 ms.
+    4. Cold 12K peer stutter against a streaming solo decoder keeps inter-token
+       p95 <= 80 ms, 0 freezes >= 250 ms, and chunks >= 128 tokens throughout.
+    5. Concurrent B=8 warm follow-up wave (553 new tokens) completes in <= 3 chunks
+       per slot with p95 TTFT < 4.0 s and no counterbalance throughput collapse.
+    """
+    import math
+    from mtplx.memory_plan import ModelMemoryProfile
+
+    def _pct(vals: list[float], p: float) -> float:
+        assert vals
+        ordered = sorted(vals)
+        idx = min(len(ordered) - 1, max(0, int(math.ceil((p / 100.0) * len(ordered))) - 1))
+        return ordered[idx]
+
+    def _moe35b_prefill_s(tokens: int, kv_len: int) -> float:
+        # M5 Max 35B MoE curve: ~50 ms fixed weight-read floor + ~0.18 ms/tok marginal slope.
+        depth = 1.0 + (kv_len / 128_000.0) * 0.45
+        return (0.050 + 0.00018 * float(tokens)) * depth
+
+    def _moe35b_decode_s(batch_size: int) -> float:
+        return 0.020 if batch_size <= 1 else (0.016 + 0.0055 * float(batch_size))
+
+    dev_m5 = device_work_profile_for_chip("Apple M5 Max", gpu_cores=40)
+    moe_profile = ModelMemoryProfile(
+        model_weights_bytes=int(36.7 * GIB),
+        config={
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+            },
+        },
+    )
+    dense_profile = ModelMemoryProfile(
+        model_weights_bytes=int(16.0 * GIB),
+        config={
+            "model_type": "qwen3_5",
+            "hidden_size": 4096,
+            "num_hidden_layers": 32,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+        },
+    )
+
+    # (1) Sparse MoE vs dense defaults from V3SchedulerConfig.from_memory_plan.
+    cfg_moe = V3SchedulerConfig.from_memory_plan(
+        ram_gb=128,
+        model_profile=moe_profile,
+        context_len=32_768,
+        device_profile=dev_m5,
+        enable_cow_prefix=False,
+        enable_prefix_coalescing=True,
+    )
+    cfg_dense = V3SchedulerConfig.from_memory_plan(
+        ram_gb=128,
+        model_profile=dense_profile,
+        context_len=32_768,
+        device_profile=dev_m5,
+        enable_cow_prefix=False,
+        enable_prefix_coalescing=True,
+    )
+    assert cfg_moe.active_decode_min_prefill_chunk_tokens >= 128
+    assert cfg_moe.active_decode_prefill_chunk_tokens == 320
+    assert cfg_moe.active_decode_target_stall_s >= 0.120
+    assert cfg_dense.active_decode_min_prefill_chunk_tokens == 16
+    assert cfg_dense.active_decode_target_stall_s == pytest.approx(0.040)
+
+    class _MoEReplayHooks:
+        def __init__(
+            self,
+            clock: _FakeClock,
+            *,
+            cached_by_req: dict[str, int] | None = None,
+            restore_s_by_req: dict[str, float] | None = None,
+            solo_active: bool = False,
+        ) -> None:
+            self.clock = clock
+            self.cached_by_req = dict(cached_by_req or {})
+            self.restore_s_by_req = dict(restore_s_by_req or {})
+            self.suspended_solo = solo_active
+            self.suspended_solo_unread = 0
+            self.prefill_log: list[tuple[str, int, int, float, float]] = []
+            self.decode_times: dict[str, list[float]] = {}
+
+        def prefill_chunk(
+            self, slot: V3Slot, *, token_budget: int, context: RoundContext
+        ) -> V3PrefillStepResult:
+            del context
+            rid = slot.request_id
+            non_compute = 0.0
+            if rid in self.cached_by_req and slot.prompt_tokens_done == 0:
+                restored = self.cached_by_req.pop(rid)
+                slot.prompt_tokens_done = min(slot.prompt_len, restored)
+                slot.prefix_restored_tokens = restored
+                non_compute = self.restore_s_by_req.pop(rid, 0.0)
+            rem = slot.remaining_prefill_tokens
+            take = min(rem, max(1, int(token_budget))) if rem > 0 else 0
+            kv = slot.prompt_tokens_done
+            compute_dt = _moe35b_prefill_s(take, kv) if take > 0 else 0.004
+            wall_dt = compute_dt + non_compute
+            self.clock.advance(wall_dt)
+            self.prefill_log.append((rid, take, kv, compute_dt, wall_dt))
+            done = (slot.prompt_tokens_done + take) >= slot.prompt_len
+            if done:
+                self.decode_times.setdefault(rid, []).append(self.clock.t)
+            return V3PrefillStepResult(
+                tokens_consumed=take,
+                done_prefill=done,
+                first_token_emitted=done,
+                finished=False,
+                compute_elapsed_s=compute_dt,
+                non_compute_elapsed_s=non_compute,
+            )
+
+        def decode_microbatch(
+            self, microbatch: Any, *, contexts: tuple[RoundContext, ...]
+        ) -> list[V3DecodeStepResult]:
+            del contexts
+            self.clock.advance(_moe35b_decode_s(microbatch.batch_size))
+            out: list[V3DecodeStepResult] = []
+            for s in microbatch.slots:
+                self.decode_times.setdefault(s.request_id, []).append(self.clock.t)
+                gen = min(2, max(1, s.max_tokens - s.tokens_generated))
+                fin = (s.tokens_generated + gen) >= s.max_tokens
+                out.append(
+                    V3DecodeStepResult(
+                        slot_id=s.slot_id,
+                        generated_tokens=gen,
+                        finished=fin,
+                        stop_reason=StopReason.MAX_TOKENS if fin else StopReason.NONE,
+                    )
+                )
+            return out
+
+        def postcommit(self, slot: V3Slot, *, context: RoundContext) -> None:
+            del slot, context
+
+    # (2) Direct V3SchedulerConfig (even with default min=16, target=40ms) learns fixed_s
+    #     from the MoE affine curve and stops collapsing to 16 tokens!
+    clock_aff = _FakeClock()
+    cfg_direct = V3SchedulerConfig(
+        max_lanes=8,
+        device_profile=dev_m5,
+        prefill_chunk_tokens=4096,
+        active_decode_prefill_chunk_tokens=512,
+        active_decode_target_stall_s=0.040,
+        active_decode_min_prefill_chunk_tokens=16,
+        enable_cow_prefix=False,
+    )
+    sched_aff = V3ContinuousScheduler(config=cfg_direct, hooks=_MoEReplayHooks(clock_aff), clock=clock_aff)
+    with sched_aff._lock:
+        # Uncontended 4096-tok chunk followed by contended 128-tok interior chunk.
+        sched_aff._update_prefill_ewma_locked(
+            consumed=4096, chunk_cap=0, wall_dt=_moe35b_prefill_s(4096, 0), request_id="lead",
+        )
+        sched_aff._update_prefill_ewma_locked(
+            consumed=128, chunk_cap=128, wall_dt=_moe35b_prefill_s(128, 0), request_id="peer",
+        )
+        learned_fixed = sched_aff._ewma_prefill_fixed_s
+        next_cap = sched_aff._active_decode_prefill_chunk_tokens_locked(0, kv_len=0)
+    assert learned_fixed >= 0.040, f"expected learned MoE fixed floor >= 40ms, got {learned_fixed*1000:.1f}ms"
+    assert next_cap >= 128, f"expected MoE affine knee >= 128 tok even on direct config, got {next_cap}"
+
+    # (3) B=4 with 1 active decoder + 3 waiting 26.5K Pi prefillers (shared 26.2K system prompt):
+    #     all 3 waiting prefillers finish in < 15 s simulated TTFT with chunks >= 128 and 0 freezes >= 250 ms.
+    clock_pi = _FakeClock()
+    shared_sys = tuple(range(26_257))
+    hooks_pi = _MoEReplayHooks(
+        clock_pi,
+        cached_by_req={"pi_1": 26_257, "pi_2": 26_257},
+        restore_s_by_req={"pi_1": 0.040, "pi_2": 0.040},
+    )
+    sched_pi = V3ContinuousScheduler(config=cfg_moe, hooks=hooks_pi, clock=clock_pi)
+    dec_pi = sched_pi.submit(V3RequestSpec(request_id="pi_dec0", prompt_ids=tuple(range(128)), max_tokens=4000))
+    while dec_pi.phase != RequestPhase.DECODE_READY:
+        sched_pi.step()
+    sched_pi.step()
+    t0_pi = clock_pi.t
+    pi_peers = [
+        sched_pi.submit(
+            V3RequestSpec(
+                request_id="pi_0",
+                prompt_ids=shared_sys + tuple(range(100_000, 100_301)),
+                max_tokens=80,
+                shared_prefix_tokens=26_257,
+            )
+        ),
+        sched_pi.submit(
+            V3RequestSpec(
+                request_id="pi_1",
+                prompt_ids=shared_sys + tuple(range(200_000, 200_293)),
+                max_tokens=80,
+                shared_prefix_tokens=26_257,
+            )
+        ),
+        sched_pi.submit(
+            V3RequestSpec(
+                request_id="pi_2",
+                prompt_ids=shared_sys + tuple(range(300_000, 300_298)),
+                max_tokens=80,
+                shared_prefix_tokens=26_257,
+            )
+        ),
+    ]
+    while any(p.first_token_s is None for p in pi_peers):
+        sched_pi.step()
+    pi_ttfts = [p.first_token_s - t0_pi for p in pi_peers if p.first_token_s is not None]
+    pi0_chunks = [take for rid, take, _, _, _ in hooks_pi.prefill_log if rid == "pi_0"]
+    dec_pi_ts = [t for t in hooks_pi.decode_times["pi_dec0"] if t >= t0_pi]
+    dec_pi_gaps_ms = [(dec_pi_ts[i] - dec_pi_ts[i - 1]) * 1000.0 for i in range(1, len(dec_pi_ts))]
+    assert len(pi_ttfts) == 3
+    assert max(pi_ttfts) < 15.0, f"waiting Pi prefillers starved past 15s: {pi_ttfts}"
+    assert all(sz >= 128 for sz in pi0_chunks[:-1]), f"MoE interior chunk collapsed below 128: {pi0_chunks[:10]}"
+    assert all(g < 250.0 for g in dec_pi_gaps_ms), f"decoder froze >= 250ms: max={max(dec_pi_gaps_ms):.1f}ms"
+
+    # (4) 12K cold peer stutter against streaming solo decoder (16.5 ms/round, seeded from 32K solo):
+    #     chunks stay >= 128 tok, inter-token p95 <= 80 ms, 0 freezes >= 250 ms.
+    clock_st = _FakeClock()
+    hooks_st = _MoEReplayHooks(clock_st, solo_active=True)
+    sched_st = V3ContinuousScheduler(config=cfg_moe, hooks=hooks_st, clock=clock_st)
+    for _ in range(8):
+        sched_st.record_external_prefill(2048 * 0.00018, tokens=2048)
+    t0_st = clock_st.t
+    peer_12k = sched_st.submit(
+        V3RequestSpec(request_id="peer_12k", prompt_ids=tuple(range(12_349)), max_tokens=48)
+    )
+    solo_rd = 0.0165
+    solo_ts = [clock_st.t]
+    for _ in range(690):
+        clock_st.advance(solo_rd)
+        solo_ts.append(clock_st.t)
+        sched_st.record_external_decode(solo_rd)
+        sched_st.step()
+    hooks_st.suspended_solo = False
+    while peer_12k.first_token_s is None:
+        sched_st.step()
+    assert peer_12k.first_token_s is not None
+    overlap_gaps_ms = [
+        (solo_ts[i] - solo_ts[i - 1]) * 1000.0
+        for i in range(1, len(solo_ts))
+        if solo_ts[i - 1] <= peer_12k.first_token_s
+    ]
+    st_chunks = [take for rid, take, _, _, _ in hooks_st.prefill_log if rid == "peer_12k"]
+    assert all(sz >= 128 for sz in st_chunks[:-1]), f"12K peer collapsed below 128 tok: {st_chunks[:10]}"
+    assert _pct(overlap_gaps_ms, 95) <= 80.0, f"stutter p95 exceeded 80ms: {_pct(overlap_gaps_ms, 95):.1f}ms"
+    assert all(g < 250.0 for g in overlap_gaps_ms), f"stutter freeze >= 250ms: max={max(overlap_gaps_ms):.1f}ms"
+    assert (peer_12k.first_token_s - t0_st) < 18.0, f"12K peer TTFT regressed: {peer_12k.first_token_s - t0_st:.2f}s"
+
+    # (5) B=8 warm concurrency wave (553 new tok @ 13.7K KV, with 80 ms RAM restore overhead):
+    #     chunks never collapse to 16 (<= 3 chunks/slot), p95 TTFT < 4.0 s (vs 21 s collapse!).
+    clock_b8 = _FakeClock()
+    cached_b8 = {f"b8_{i}": 13_674 for i in range(8)}
+    hooks_b8 = _MoEReplayHooks(
+        clock_b8,
+        cached_by_req=cached_b8,
+        restore_s_by_req={k: 0.050 for k in cached_b8},
+    )
+    sched_b8 = V3ContinuousScheduler(config=cfg_moe, hooks=hooks_b8, clock=clock_b8)
+    sched_b8.submit(V3RequestSpec(request_id="seed", prompt_ids=tuple(range(13_674)), max_tokens=2))
+    sched_b8.run_until_idle()
+    t0_b8 = clock_b8.t
+    b8_slots = [
+        sched_b8.submit(V3RequestSpec(request_id=f"b8_{i}", prompt_ids=tuple(range(14_227)), max_tokens=384))
+        for i in range(8)
+    ]
+    sched_b8.run_until_idle()
+    b8_ttfts = [s.first_token_s - t0_b8 for s in b8_slots if s.first_token_s is not None]
+    assert len(b8_ttfts) == 8
+    assert max(s.prefill_chunks_run for s in b8_slots) <= 3, (
+        f"553-tok warm wave fragmented past 3 chunks: {[s.prefill_chunks_run for s in b8_slots]}"
+    )
+    assert _pct(b8_ttfts, 95) < 4.0, f"B=8 p95 TTFT regressed: {_pct(b8_ttfts, 95):.2f}s"

@@ -38560,6 +38560,8 @@ class _Qwen4BatchedExecutionDriver:
         mtp_cache: list[Any] | None,
         tokens_consumed: int,
         commit_prompt_boundary: bool,
+        compute_start_s: float | None = None,
+        non_compute_elapsed_s: float = 0.0,
     ) -> Any:
         import mlx.core as mx
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
@@ -38693,12 +38695,14 @@ class _Qwen4BatchedExecutionDriver:
             and stop_reason != StopReason.CANCELLED
         )
         bank_entry = None
+        commit_elapsed_s = 0.0
         if (
             commit_prompt_boundary
             and bank is not None
             and (not finished or is_unpublished_leader)
             and slot_state.extra.get("commit_prompt_prefix", True)
         ):
+            commit_started = time.perf_counter()
             bank_entry = self._commit_slot_cache_to_bank(
                 bank=bank,
                 identity=slot_state.extra.get("session_bank_identity") or {},
@@ -38710,6 +38714,7 @@ class _Qwen4BatchedExecutionDriver:
                 position_base=self._slot_mtp_position_bases.get(int(slot.slot_id)),
                 gdn_boundaries=slot_state.extra.get("prompt_gdn_boundaries") or None,
             )
+            commit_elapsed_s = max(0.0, time.perf_counter() - commit_started)
 
         prefix_aux = None
         if is_unpublished_leader:
@@ -38722,6 +38727,12 @@ class _Qwen4BatchedExecutionDriver:
             )
             prefix_aux = {"matched_prefix_tokens": matched_tokens}
 
+        total_non_compute = max(0.0, float(non_compute_elapsed_s)) + commit_elapsed_s
+        compute_elapsed_s = (
+            max(0.0, (time.perf_counter() - float(compute_start_s)) - commit_elapsed_s)
+            if (compute_start_s is not None and int(tokens_consumed) > 0)
+            else None
+        )
         return V3PrefillStepResult(
             tokens_consumed=int(tokens_consumed),
             done_prefill=True,
@@ -38730,6 +38741,8 @@ class _Qwen4BatchedExecutionDriver:
             prefix_aux_snapshot=prefix_aux,
             finished=finished,
             stop_reason=stop_reason,
+            compute_elapsed_s=compute_elapsed_s,
+            non_compute_elapsed_s=total_non_compute,
         )
 
     def prefill_fn(
@@ -38744,6 +38757,7 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
 
         del context
+        prefill_fn_start_s = time.perf_counter()
         sid = int(slot.slot_id)
         vision = slot_state.extra.get("vision")
         first_prefill = not slot_state.extra.get("_session_restore_attempted")
@@ -39180,6 +39194,8 @@ class _Qwen4BatchedExecutionDriver:
             from mtplx.models.qwen4_exp import qsa_rows_target
 
             rows_scope = qsa_rows_target(((slot.prompt_len + 255) // 256) * 256)
+        compute_start_s = time.perf_counter()
+        restore_non_compute_s = max(0.0, compute_start_s - prefill_fn_start_s)
         with attention_phase("prefill"):
             embedded = vision.embeddings(self.lm.model.embed_tokens, x, chunk) if vision is not None else None
             from mtplx.generation import _record_process_prefill_steps
@@ -39268,6 +39284,8 @@ class _Qwen4BatchedExecutionDriver:
                 mtp_cache=mtp_cache,
                 tokens_consumed=len(chunk),
                 commit_prompt_boundary=not bool(slot_state.extra.get("_restored_exact")),
+                compute_start_s=compute_start_s,
+                non_compute_elapsed_s=restore_non_compute_s,
             )
         # C5: When a prefix leader reaches its shared prefix boundary mid-prompt,
         # commit the shared prefix snapshot to SessionBank immediately so coalesced
@@ -39310,6 +39328,7 @@ class _Qwen4BatchedExecutionDriver:
                     extra_leaves=mid_extra_eval,
                     is_prompt_end=False,
                 )
+        commit_elapsed_s = 0.0
         if (
             leader_hit_boundary
             and end == shared_boundary
@@ -39326,6 +39345,7 @@ class _Qwen4BatchedExecutionDriver:
             if leader_hidden is not None:
                 extra_eval.append(leader_hidden)
             self._materialize_cache_leaves(cache, mtp_cache, extra_eval)
+            commit_started = time.perf_counter()
             bank_entry = self._commit_slot_cache_to_bank(
                 bank=mid_bank,
                 identity=slot_state.extra.get("session_bank_identity") or {},
@@ -39337,10 +39357,14 @@ class _Qwen4BatchedExecutionDriver:
                 position_base=self._slot_mtp_position_bases.get(sid),
                 gdn_boundaries=slot_state.extra.get("prompt_gdn_boundaries") or None,
             )
+            commit_elapsed_s = max(0.0, time.perf_counter() - commit_started)
         elif mid_extra_eval:
             self._materialize_cache_leaves(cache, mtp_cache, [logits, *mid_extra_eval])
         else:
             mx.eval(logits)
+        compute_elapsed_s = max(
+            0.0, (time.perf_counter() - compute_start_s) - commit_elapsed_s
+        )
         prefix_aux = None
         if leader_hit_boundary:
             pre_restored = int(getattr(slot, "prefix_restored_tokens", 0) or 0)
@@ -39357,6 +39381,8 @@ class _Qwen4BatchedExecutionDriver:
             prefix_page_payloads=() if leader_hit_boundary else None,
             prefix_aux_snapshot=prefix_aux,
             finished=False,
+            compute_elapsed_s=compute_elapsed_s,
+            non_compute_elapsed_s=restore_non_compute_s + commit_elapsed_s,
         )
 
     def _slot_has_aligned_mtp_locked(self, sid: int) -> bool:

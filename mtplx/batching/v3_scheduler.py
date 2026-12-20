@@ -115,6 +115,21 @@ DEFAULT_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS: int = 512
 DEFAULT_ACTIVE_DECODE_TARGET_STALL_S: float = 0.040
 #: Minimum adaptive prefill chunk floor while decoders are active (below 64 so slow prompts stay <= 50 ms).
 DEFAULT_ACTIVE_DECODE_MIN_PREFILL_CHUNK_TOKENS: int = 16
+#: Sparse MoE active-decode prefill floor: below 128 tokens a routed MoE forward still
+#: reads most expert weights (~50 ms fixed floor), slashing prefill throughput ~10-17x
+#: without lowering stall below the hardware floor.
+DEFAULT_MOE_ACTIVE_DECODE_MIN_PREFILL_CHUNK_TOKENS: int = 128
+#: Sparse MoE active-decode chunk cap (bounds single-chunk + GDN checkpoint well below 250 ms).
+DEFAULT_MOE_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS: int = 320
+#: Sparse MoE active-decode target stall (s) clearing the ~50-60 ms expert weight floor.
+DEFAULT_MOE_ACTIVE_DECODE_TARGET_STALL_S: float = 0.145
+#: Smooth-stream decode pacing when a lone long cold prefill chunk exceeds the 80 ms gap budget
+#: (23 rounds => <4.5% prefill gaps even with fencepost & round-time jitter, keeping p95 <= 80 ms).
+_SMOOTH_STREAM_DECODE_ROUNDS: int = 23
+_SMOOTH_STREAM_GAP_THRESHOLD_S: float = 0.075
+_SMOOTH_STREAM_MAX_DECODE_ROUND_S: float = 0.045
+#: Proportional multi-prefiller GPU time-share cap (preserves steady decode progress).
+_MAX_PROPORTIONAL_PREFILL_TIME_SHARE: float = 0.80
 #: Threshold above which an active-decode prefill chunk is reported as a stall overrun.
 DEFAULT_PREFILL_STALL_OVERRUN_THRESHOLD_S: float = 0.050
 #: Bounded multiplier above max_decode_pause_s for proportional slow-chunk debt repayment.
@@ -961,6 +976,26 @@ def _lookup_attr_or_key(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
+def _is_sparse_moe_profile(model_profile: Any) -> bool:
+    """Return True when ``model_profile`` describes a sparse routed MoE model."""
+    seen: list[Any] = []
+    queue: list[Any] = [model_profile]
+    while queue:
+        obj = queue.pop()
+        if obj is None or any(obj is s for s in seen):
+            continue
+        seen.append(obj)
+        for key in ("num_experts", "num_local_experts", "n_routed_experts"):
+            val = _lookup_attr_or_key(obj, key, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 1:
+                return True
+        for nested_key in ("config", "text_config"):
+            nested = _lookup_attr_or_key(obj, nested_key, None)
+            if nested is not None:
+                queue.append(nested)
+    return False
+
+
 def _filter_supported_kwargs(
     fn: Callable[..., Any], kwargs: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -1680,11 +1715,56 @@ class V3SchedulerConfig:
         )
         # Keep enable_cow_prefix=False on QSA/Qwen4 in v3.2.0 until paged sparse QSA lands.
         effective_cow_prefix = False if budget.is_qsa else bool(enable_cow_prefix)
+        is_sparse_moe = _is_sparse_moe_profile(model_profile)
+        raw_active_chunk = effective_planner_kwargs.pop("active_decode_prefill_chunk_tokens", None)
+        raw_active_min = effective_planner_kwargs.pop("active_decode_min_prefill_chunk_tokens", None)
+        raw_active_target = effective_planner_kwargs.pop("active_decode_target_stall_s", None)
+        raw_overrun = effective_planner_kwargs.pop("prefill_stall_overrun_threshold_s", None)
+        active_chunk_cap = (
+            int(raw_active_chunk)
+            if raw_active_chunk is not None
+            else (
+                min(effective_prefill_chunk, DEFAULT_MOE_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS)
+                if is_sparse_moe
+                else DEFAULT_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS
+            )
+        )
+        active_min_chunk = (
+            int(raw_active_min)
+            if raw_active_min is not None
+            else (
+                min(effective_prefill_chunk, DEFAULT_MOE_ACTIVE_DECODE_MIN_PREFILL_CHUNK_TOKENS)
+                if is_sparse_moe
+                else DEFAULT_ACTIVE_DECODE_MIN_PREFILL_CHUNK_TOKENS
+            )
+        )
+        active_target_stall = (
+            float(raw_active_target)
+            if raw_active_target is not None
+            else (
+                DEFAULT_MOE_ACTIVE_DECODE_TARGET_STALL_S
+                if is_sparse_moe
+                else DEFAULT_ACTIVE_DECODE_TARGET_STALL_S
+            )
+        )
+        stall_overrun_threshold = (
+            float(raw_overrun)
+            if raw_overrun is not None
+            else (
+                max(DEFAULT_PREFILL_STALL_OVERRUN_THRESHOLD_S, active_target_stall * 1.25)
+                if is_sparse_moe
+                else DEFAULT_PREFILL_STALL_OVERRUN_THRESHOLD_S
+            )
+        )
         return cls(
             max_lanes=effective_lanes,
             max_rows_per_microbatch=min(MAX_MICROBATCH_ROWS, dev.max_decode_rows_per_cb),
             device_profile=dev,
             prefill_chunk_tokens=effective_prefill_chunk,
+            active_decode_prefill_chunk_tokens=active_chunk_cap,
+            active_decode_target_stall_s=active_target_stall,
+            active_decode_min_prefill_chunk_tokens=active_min_chunk,
+            prefill_stall_overrun_threshold_s=stall_overrun_threshold,
             total_kv_budget_bytes=live_kv_budget,
             kv_bytes_per_token=kv_pt,
             full_width_kv_bytes_per_token=full_width_kv_pt,
@@ -2089,6 +2169,7 @@ class V3ContinuousScheduler:
         self._last_prefill_slot_id: int | None = None
         self._last_decode_time_s = 0.0
         self._decode_due_s = 0.0
+        self._smooth_cold_due_s = 0.0
         self._prefill_since_decode = False
         self._prefill_bypass_streak = 0
         self._last_prefill_s = 0.0
@@ -2100,6 +2181,7 @@ class V3ContinuousScheduler:
         self._ewma_outlier_streak: int = 0
         self._external_debt_started_s: float | None = None
         self._last_external_decode_s: float = 0.0
+        self._ewma_external_decode_round_s: float | None = None
         self._fast_track_time_since_decode_s: float = 0.0
         self._fast_track_debt_streak: int = 0
         self._next_prefill_slot: V3Slot | None = None
@@ -2478,6 +2560,7 @@ class V3ContinuousScheduler:
             self._decode_ready.clear()
             self._postcommit.clear()
             self._decode_due_s = 0.0
+            self._smooth_cold_due_s = 0.0
             self._prefill_since_decode = False
             self._prefill_bypass_streak = 0
             self._last_prefill_s = 0.0
@@ -3643,14 +3726,18 @@ class V3ContinuousScheduler:
         if target_s <= 0.0:
             return upper
         fixed_s = max(0.0, float(fixed_s))
-        if fixed_s < target_s:
-            marginal_budget_s = target_s - fixed_s
-        else:
-            # Fixed per-chunk floor alone exceeds target_s: cap marginal token
-            # compute cleanly so we minimize stall without a tiny-chunk death spiral.
-            pause_bound = float(self.config.max_decode_pause_s)
-            headroom_s = max(0.0, pause_bound - fixed_s) if pause_bound > 0.0 else target_s
-            marginal_budget_s = min(target_s, max(0.010, headroom_s))
+        pause_bound = float(self.config.max_decode_pause_s)
+        headroom_s = max(0.0, pause_bound - fixed_s) if pause_bound > 0.0 else target_s
+        target_marginal = max(0.0, target_s - fixed_s)
+        # Keep chunk sizing smooth across fixed_s == target_s and protect the
+        # efficiency knee (marginal compute >= 0.75 * fixed_s within pause_bound)
+        # so fixed-floor MoE models never collapse into tiny-chunk spirals.
+        knee_marginal = min(headroom_s, 0.75 * fixed_s) if fixed_s > 0.0 else 0.0
+        marginal_budget_s = max(target_marginal, knee_marginal)
+        if fixed_s >= target_s:
+            marginal_budget_s = max(
+                marginal_budget_s, min(target_s, max(0.010, headroom_s))
+            )
 
         raw_toks = int(math.floor(marginal_budget_s / rate))
         floor = min(upper, max(1, int(self.config.active_decode_min_prefill_chunk_tokens)))
@@ -3801,18 +3888,20 @@ class V3ContinuousScheduler:
             prev_n, prev_dt = prev[0], prev[1]
             prev_rid = prev[2] if len(prev) >= 3 else None
             same_source = request_id is None or prev_rid is None or request_id == prev_rid
-            if same_source:
+            wide_interior_span = (
+                abs(consumed - prev_n) >= 64
+                and max(consumed, prev_n) >= 2 * min(consumed, prev_n)
+            )
+            if same_source or wide_interior_span:
                 dn = float(consumed - prev_n)
                 ddt = float(compute_dt - prev_dt)
                 raw_slope = ddt / dn
-                big_avg_rate = (
-                    (compute_dt / float(consumed))
-                    if consumed >= prev_n
-                    else (prev_dt / float(prev_n))
-                )
-                # Require a credible marginal slope (>= 50% of the larger chunk's avg
-                # rate) so noisy 2-point fits cannot dump ~95% of compute_dt into fixed_s.
-                credible_slope = raw_slope > 1e-9 and raw_slope >= 0.5 * big_avg_rate
+                # Bound against the chip's physical token-rate ceiling (0.25x initial
+                # s/tok prior, e.g. ~12.8K tok/s on M5 Max) so real MoE fixed weight
+                # floors (>50% of small-chunk time) learn fixed_s cleanly while noisy
+                # ~0.03 ms/tok spikes still get rejected.
+                min_physical_slope = 0.25 * self._initial_prefill_s_per_tok_locked()
+                credible_slope = raw_slope > 1e-9 and raw_slope >= min_physical_slope
                 threshold = float(self.config.prefill_stall_overrun_threshold_s)
                 expected_dt = (
                     cur_fixed + float(consumed) * cur_rate
@@ -3844,9 +3933,7 @@ class V3ContinuousScheduler:
                         )
                         cur_w = self._active_decode_chunk_for_model_locked(cur_rate, cur_fixed, upper)
                         cand_w = self._active_decode_chunk_for_model_locked(cand_rate, cand_fixed, upper)
-                        widens_after_overrun = cand_w > cur_w or (
-                            cand_rate < cur_rate and cand_fixed > cur_fixed
-                        )
+                        widens_after_overrun = cand_w > cur_w
                     if not widens_after_overrun:
                         self._ewma_prefill_s_per_tok = cand_rate
                         self._ewma_prefill_fixed_s = cand_fixed
@@ -3914,15 +4001,26 @@ class V3ContinuousScheduler:
             if not math.isfinite(dt) or dt <= 0.0:
                 return float(self._decode_due_s)
             self._decode_due_s = max(0.0, self._decode_due_s - dt)
+            self._smooth_cold_due_s = max(0.0, self._smooth_cold_due_s - dt)
+            if self._smooth_cold_due_s <= 1e-6:
+                self._smooth_cold_due_s = 0.0
             self._prefill_since_decode = False
             self._last_prefill_s = 0.0
             self._fast_track_time_since_decode_s = 0.0
             self._fast_track_debt_streak = 0
             self._last_external_decode_s = self.clock()
+            clamped_rd = max(0.004, min(0.250, dt))
+            if self._ewma_external_decode_round_s is None:
+                self._ewma_external_decode_round_s = clamped_rd
+            else:
+                self._ewma_external_decode_round_s = (
+                    0.7 * self._ewma_external_decode_round_s + 0.3 * clamped_rd
+                )
             self.stats.external_decode_rounds += 1
             self.stats.external_decode_time_s += dt
             if self._decode_due_s <= 1e-6:
                 self._decode_due_s = 0.0
+            if self._decode_due_s <= 1e-6 and self._smooth_cold_due_s <= 1e-6:
                 self._external_debt_started_s = None
             return float(self._decode_due_s)
 
@@ -3985,14 +4083,44 @@ class V3ContinuousScheduler:
         limit = self.config.max_decode_pause_s
         return limit if share <= 0 else min(limit, max(0.0, elapsed_s * (1 - share) / share))
 
-    def _prefill_debt_s(self, elapsed_s: float) -> float:
+    def _prefill_debt_s(self, elapsed_s: float, *, share: float | None = None) -> float:
         # Proportional decode payback for active decoders, uncapped past
         # max_decode_pause_s up to the bounded anti-starvation ceiling max_decode_debt_s.
-        share = self.config.prefill_time_share
+        eff_share = float(self.config.prefill_time_share if share is None else share)
         cap = float(self.config.max_decode_debt_s)
-        if share <= 0.0:
+        if eff_share <= 0.0:
             return cap
-        return min(cap, max(0.0, float(elapsed_s) * (1.0 - share) / share))
+        return min(cap, max(0.0, float(elapsed_s) * (1.0 - eff_share) / eff_share))
+
+    def _active_prefill_and_decode_counts_locked(
+        self,
+        *,
+        now: float,
+        slot: V3Slot | None = None,
+    ) -> tuple[int, int]:
+        n_prefill = sum(
+            1 for s in self._prefill if not s.is_terminal and not s.cancel_event.is_set()
+        )
+        if (
+            slot is not None
+            and slot.is_prefix_leader
+            and not slot.prefix_published
+            and slot.prefix_key is not None
+        ):
+            n_prefill += max(0, int(self.prefix_waiter.follower_count(slot.prefix_key)))
+        n_v3_decode = sum(
+            1 for s in self._decode_ready if self._is_decode_slot_runnable_locked(s, now)
+        )
+        n_decode = n_v3_decode + (1 if self._has_external_decode_locked() else 0)
+        return max(1, n_prefill), n_decode
+
+    def _active_decode_round_s_locked(self, *, now: float) -> float:
+        has_v3 = any(
+            self._is_decode_slot_runnable_locked(s, now) for s in self._decode_ready
+        )
+        if not has_v3 and self._has_external_decode_locked():
+            return float(self._ewma_external_decode_round_s or 0.0)
+        return float(self._last_decode_time_s)
 
     def decode_steps_for_prefill(self, elapsed_s: float) -> int:
         """Estimate a bounded number of owner turns after a serial prompt read."""
@@ -4028,6 +4156,7 @@ class V3ContinuousScheduler:
         slot: V3Slot | None = None,
         used_fast_track: bool = False,
         record_overrun: bool = False,
+        done_prefill: bool = False,
     ) -> None:
         self._prefill_since_decode = True
         self._last_prefill_s = dt
@@ -4035,8 +4164,41 @@ class V3ContinuousScheduler:
         if used_fast_track and self._decode_due_s > 1e-6:
             self._fast_track_debt_streak += 1
         debt_cap = float(self.config.max_decode_debt_s)
-        self._decode_due_s = min(debt_cap, self._decode_due_s + self._prefill_debt_s(dt))
-        if self._decode_due_s > 1e-6:
+        n_prefill, n_decode = self._active_prefill_and_decode_counts_locked(now=now, slot=slot)
+        base_share = float(self.config.prefill_time_share)
+        if base_share > 0.0 and n_prefill > 1 and n_prefill > n_decode:
+            eff_share = min(
+                _MAX_PROPORTIONAL_PREFILL_TIME_SHARE,
+                max(base_share, float(n_prefill) / float(n_prefill + max(1, n_decode))),
+            )
+        else:
+            eff_share = base_share
+        debt_add = self._prefill_debt_s(dt, share=eff_share)
+        self._decode_due_s = min(debt_cap, self._decode_due_s + debt_add)
+        # When a lone long cold prompt's hardware-floor chunk exceeds the 80 ms
+        # single-round smoothness budget against a single fast-streaming decoder,
+        # space its next cold chunk by >=21 decode rounds so inter-token p95 stays
+        # <= 80 ms WITHOUT blocking incoming short/warm fast-track follow-ups or
+        # multi-prefiller concurrency.
+        if (
+            not done_prefill
+            and n_prefill == 1
+            and n_decode == 1
+            and float(self.config.active_decode_target_stall_s) > 0.0
+            and slot is not None
+            and (int(slot.prompt_len) - int(slot.prefix_restored_tokens))
+            > int(self.config.short_prefill_fast_track_tokens)
+        ):
+            dec_rd = self._active_decode_round_s_locked(now=now)
+            if (
+                0.0 < dec_rd <= _SMOOTH_STREAM_MAX_DECODE_ROUND_S
+                and (float(dt) + dec_rd) > _SMOOTH_STREAM_GAP_THRESHOLD_S
+            ):
+                smooth_debt = min(debt_cap, float(_SMOOTH_STREAM_DECODE_ROUNDS) * dec_rd)
+                self._smooth_cold_due_s = max(self._smooth_cold_due_s, smooth_debt)
+        else:
+            self._smooth_cold_due_s = 0.0
+        if self._decode_due_s > 1e-6 or self._smooth_cold_due_s > 1e-6:
             # Anchor finite next-read deadline to most recent prefill progress so we
             # never stack a second chunk immediately and always wake after deadline_s of stall.
             self._external_debt_started_s = now
@@ -4167,7 +4329,8 @@ class V3ContinuousScheduler:
     def _eligible_prefill_candidates_locked(self, live_prefill: Sequence[V3Slot], *, has_live_decode: bool) -> Sequence[V3Slot]:
         if not live_prefill or self._draining is not None:
             return live_prefill
-        if has_live_decode and self._decode_due_s > 1e-6:
+        smooth_hold = len(live_prefill) == 1 and self._smooth_cold_due_s > 1e-6
+        if has_live_decode and (self._decode_due_s > 1e-6 or smooth_hold):
             override_due = self._prefill_bypass_streak >= max(1, int(self.config.max_prefill_bypass_chunks))
             if override_due and any(not self._is_fast_track_prefill_locked(s) for s in live_prefill):
                 return ()
@@ -4262,8 +4425,11 @@ class V3ContinuousScheduler:
             has_post = bool(self._postcommit)
             if not has_prefill:
                 self._prefill_bypass_streak = 0
+            if len(live_prefill) > 1:
+                self._smooth_cold_due_s = 0.0
             if not has_any_decode:
                 self._decode_due_s = 0.0
+                self._smooth_cold_due_s = 0.0
                 self._prefill_since_decode = False
                 self._last_prefill_s = 0.0
                 self._external_debt_started_s = None
@@ -4272,6 +4438,7 @@ class V3ContinuousScheduler:
             elif not has_prefill and not has_external_decode:
                 # V3-only decode with no waiting prefills clears stale debt.
                 self._decode_due_s = 0.0
+                self._smooth_cold_due_s = 0.0
                 self._prefill_since_decode = False
                 self._last_prefill_s = 0.0
                 self._fast_track_time_since_decode_s = 0.0
@@ -4294,7 +4461,9 @@ class V3ContinuousScheduler:
                 candidates = self._eligible_prefill_candidates_locked(live_prefill, has_live_decode=True)
                 if not candidates:
                     deadline_s = float(self.config.external_prefill_deadline_s)
-                    if self._decode_due_s > 1e-6 and self._external_debt_started_s is None:
+                    if (
+                        self._decode_due_s > 1e-6 or self._smooth_cold_due_s > 1e-6
+                    ) and self._external_debt_started_s is None:
                         self._external_debt_started_s = now
                     deadline_due = (
                         deadline_s > 0.0
@@ -4508,6 +4677,7 @@ class V3ContinuousScheduler:
 
         with self._lock:
             dt = max(0.0, ended - started)
+            consumed = max(0, int(res.tokens_consumed))
             if self._has_any_active_decoder_locked():
                 self._charge_prefill_debt_locked(
                     dt,
@@ -4515,8 +4685,12 @@ class V3ContinuousScheduler:
                     slot=slot,
                     used_fast_track=had_debt_before,
                     record_overrun=True,
+                    done_prefill=bool(
+                        res.done_prefill
+                        or res.finished
+                        or (slot.prompt_tokens_done + consumed >= slot.prompt_len)
+                    ),
                 )
-            consumed = max(0, int(res.tokens_consumed))
             settled_work = bool(
                 consumed > 0 or res.done_prefill or res.first_token_emitted or res.finished
             )
@@ -5139,8 +5313,12 @@ class V3ContinuousScheduler:
             self.stats.total_decode_time_s += round_elapsed_s
             self._last_decode_time_s = round_elapsed_s
             self._decode_due_s = max(0.0, self._decode_due_s - round_elapsed_s)
+            self._smooth_cold_due_s = max(0.0, self._smooth_cold_due_s - round_elapsed_s)
+            if self._smooth_cold_due_s <= 1e-6:
+                self._smooth_cold_due_s = 0.0
             if self._decode_due_s <= 1e-6:
                 self._decode_due_s = 0.0
+            if self._decode_due_s <= 1e-6 and self._smooth_cold_due_s <= 1e-6:
                 self._external_debt_started_s = None
             self._prefill_since_decode = False
             self._last_prefill_s = 0.0
