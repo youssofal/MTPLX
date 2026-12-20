@@ -998,7 +998,11 @@ def test_qwen4_cache_growth_refused_emits_explicit_memory_stop() -> None:
 # =====================================================================
 
 
-def test_rolling_capacity_fixed_commitments_explicit_limits_and_24_clients() -> None:
+def test_rolling_capacity_fixed_commitments_explicit_limits_and_24_clients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Keep default-wired assertions independent of this host's iogpu.wired_limit_mb.
+    monkeypatch.setattr("mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None)
     # Realistic Qwen4-35B-A3B QSA profile (473 MB block drafter, 2.384 GiB PLE pin).
     bd_bytes = 473 * MIB
     ple_bytes = int(2.384 * GIB)
