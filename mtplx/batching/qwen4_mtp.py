@@ -261,6 +261,31 @@ def request_stats(slot):
     }
 
 
+def _template_specs(template, batch_size):
+    """Extract contiguous dummy-shape metadata from a contiguous or paged trunk template."""
+    if getattr(template, "is_paged", False):
+        kp = getattr(template, "k_pages", None)
+        vp = getattr(template, "v_pages", None)
+        rp = getattr(template, "raw_pages", None)
+        if kp is None or vp is None or rp is None:
+            return None
+        return (
+            (int(batch_size), int(kp.shape[1]), 0, int(kp.shape[-1])), kp.dtype,
+            (int(batch_size), int(vp.shape[1]), 0, int(vp.shape[-1])), vp.dtype,
+            (int(batch_size), 0, int(rp.shape[-1])), rp.dtype,
+        )
+    ks = getattr(template, "keys", None)
+    vs = getattr(template, "values", None)
+    rs = getattr(template, "raw_keys", None)
+    if ks is None or vs is None or rs is None:
+        return None
+    return (
+        (int(batch_size), int(ks.shape[1]), 0, int(ks.shape[-1])), ks.dtype,
+        (int(batch_size), int(vs.shape[1]), 0, int(vs.shape[-1])), vs.dtype,
+        (int(batch_size), 0, int(rs.shape[-1])), rs.dtype,
+    )
+
+
 def _reserve(cache, layers, end, *, template=None):
     """At cohort changes and capacity edges only. Never reserve the context ceiling."""
     for entry, layer in zip(cache, layers, strict=True):
@@ -269,19 +294,34 @@ def _reserve(cache, layers, end, *, template=None):
         idx = layer.self_attn.indexer
         if idx is None:
             return False
-        source = entry
         if entry.keys is None or entry.raw_keys is None:
-            # An exact trunk-only restore starts the draft bank at zero.
-            # Use the matching trunk layer for shapes, never its contents.
-            if (template is None or entry.max_offset or entry.keys is not None
-                    or entry.raw_keys is not None or template.keys.shape[1] != layer.self_attn.n_kv_heads
-                    or template.keys.shape[-1] != layer.self_attn.head_dim
-                    or template.raw_keys.shape[-1] != idx.head_dim):
+            # An exact trunk-only restore or post-AR refresh starts the draft bank at zero.
+            # Read shapes and dtypes from either contiguous or paged trunk caches, never contents.
+            if (
+                template is None
+                or entry.max_offset
+                or entry.keys is not None
+                or entry.raw_keys is not None
+            ):
                 return False
-            source = template
+            spec = _template_specs(template, entry.batch_size)
+            if spec is None:
+                return False
+            k_shape, k_dtype, v_shape, v_dtype, raw_shape, raw_dtype = spec
+            if (
+                k_shape[1] != layer.self_attn.n_kv_heads
+                or k_shape[-1] != layer.self_attn.head_dim
+                or raw_shape[-1] != idx.head_dim
+            ):
+                return False
+            k_src = mx.zeros(k_shape, dtype=k_dtype)
+            v_src = mx.zeros(v_shape, dtype=v_dtype)
+            raw_src = mx.zeros(raw_shape, dtype=raw_dtype)
+        else:
+            k_src, v_src, raw_src = entry.keys, entry.values, entry.raw_keys
         entry.indexer_budget = idx.ratio * idx.block_topk
-        entry._ensure_kv_capacity(end, source.keys, source.values)
-        entry._ensure_raw_capacity(end, source.raw_keys)
+        entry._ensure_kv_capacity(end, k_src, v_src)
+        entry._ensure_raw_capacity(end, raw_src)
         entry._ensure_pooled_capacity((end + idx.ratio - 1) // idx.ratio, entry.raw_keys)
         if any(p != o // idx.ratio for o, p in zip(entry.offsets, entry.pooled_lens)):
             idx._extend_pooled_batched(entry, entry.offsets)
@@ -415,21 +455,23 @@ class _Runner:
         return self.sites[stage]
 
     def _decline(self, slots, reason, *, depth=1):
+        is_ar = int(depth) == 0
         if reason not in self.seen:
             self.seen.add(reason)
             _LOG.warning(
                 "Qwen4 %s batch using uncompiled path B=%d reason=%s",
-                "AR" if depth == 0 else "MTP", len(slots), reason,
+                "AR" if is_ar else "MTP", len(slots), reason,
             )
-        if depth == 0:
+        if is_ar:
             refuse_stages = ("ar_ssd",) if self.aux else ("ar",)
         else:
             refuse_stages = ("draft", "verify") if self.aux else ("round",)
         for stage in refuse_stages:
             self._site(stage).refuse(reason)
+        keys = ("rounds", "ar_rounds", "decline." + reason) if is_ar else ("rounds", "decline." + reason)
         for slot in slots:
             receipt = slot.metadata.setdefault("qwen4_mtp_receipt", {})
-            for key in ("rounds", "decline." + reason):
+            for key in keys:
                 receipt[key] = receipt.get(key, 0) + 1
 
     def _execute(self, stage, geometry, program, inputs, draft, target, stages, *, extra_inputs=()):

@@ -278,8 +278,6 @@ inline nb::tuple publish(nb::tuple states, nb::tuple slots, nb::list target, nb:
       extra["pending_widened"] = nb::cast(std::move(rows[i]));
       if (k == 0) {
         extra["mtp_hidden_stale"] = true;
-      } else if (extra.contains("mtp_hidden_stale")) {
-        extra["mtp_hidden_stale"] = false;
       }
       if (reason && (!get(extra, "session_bank").is_none() ||
                      nb::cast<bool>(extra.attr("get")("capture_final_state", false)))) {

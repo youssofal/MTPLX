@@ -604,7 +604,7 @@ def test_gdn_rows_forward_cpu_prefill_and_state_dtype_guards(monkeypatch) -> Non
                 assert gdn_rows_fused.forward(dummy, x, qkv, z, a, b, None, cache_bad_state) is None
             assert launch_cuts.report()[gdn_rows_fused.CUT]["declined"].get("the delta state is not float32", 0) == 0
 
-        # Direct rows_step enforces stock_conv=True and live B=2..16, S=1..4 for B > 1.
+        # Direct rows_step enforces stock_conv=True and live B=2..64, S=1..4 for B > 1.
         conv_w = mx.zeros((8192, 4), dtype=mx.bfloat16)
         a_log = mx.zeros((32,), dtype=mx.float32)
         dt_bias = mx.zeros((32,), dtype=mx.bfloat16)
@@ -616,7 +616,7 @@ def test_gdn_rows_forward_cpu_prefill_and_state_dtype_guards(monkeypatch) -> Non
                 mx.zeros((4, 32, 128, 128), dtype=mx.float32), norm_w,
                 eps=1e-6, context=gdn_rows_fused.COMPILED, threads=512, stock_conv=False,
             )
-        for bad_b, bad_s in ((4, 5), (25, 4)):
+        for bad_b, bad_s in ((4, 5), (65, 4)):
             with pytest.raises(ValueError, match="unsupported batched gdn_rows shape"):
                 gdn_rows_fused.rows_step(
                     mx.zeros((bad_b, bad_s, 8192), dtype=mx.bfloat16),

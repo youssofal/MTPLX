@@ -353,6 +353,7 @@ class MtpGroupPlanner:
         self._pooled: dict[int, dict[int, DepthStats]] = {}
         self._pooled_by_mode: dict[tuple[int, str], dict[int, DepthStats]] = {}
         self._cohorts: OrderedDict[tuple[int, str | None, Any], dict[int, DepthStats]] = OrderedDict()
+        self._mtp_fresh_since_park_check: set[tuple[str, int, str | None]] = set()
         self.priced_observations: int = 0
         self.excluded_first_ticks: int = 0
 
@@ -395,6 +396,39 @@ class MtpGroupPlanner:
         while len(self._cohorts) > _MAX_TRACKED_COHORTS:
             self._cohorts.popitem(last=False)
         return table
+
+    def prefers_ar(
+        self,
+        batch_size: int,
+        *,
+        cohort_key: Any | None = None,
+        mode_key: str | None = None,
+        model_id: str | None = None,
+        ar_cutoff_batch: int | None = None,
+    ) -> bool:
+        """Read-only peek: True when the planner prefers ``depth=0`` AR for ``batch_size``."""
+        b = int(batch_size)
+        if b < 5:
+            return False
+        eff_model = self.model_id if model_id is None else str(model_id)
+        eff_cutoff = self.ar_cutoff_batch if ar_cutoff_batch is None else int(ar_cutoff_batch)
+        bucket = cohort_size_bucket(b)
+        with self._lock:
+            if self.park_memory.is_parked(eff_model, b):
+                return True
+            table = self._cohort_table_locked(bucket, cohort_key, mode_key=mode_key)
+            if eff_cutoff is not None and b >= eff_cutoff:
+                if table[0].trials < 1.0 or all(table[k].trials < 1.0 for k in (1, 2, 3)):
+                    return True
+                best_mtp = max(
+                    (table[k].tokens_per_second for k in (1, 2, 3) if table[k].trials >= 1.0),
+                    default=0.0,
+                )
+                return table[0].tokens_per_second >= best_mtp
+            if table[0].trials >= 1.0 and all(table[k].trials >= 1.0 for k in (1, 2, 3)):
+                best_mtp = max(table[k].tokens_per_second for k in (1, 2, 3))
+                return table[0].tokens_per_second > best_mtp
+            return False
 
     def choose_depth(
         self,
@@ -531,6 +565,9 @@ class MtpGroupPlanner:
                     slot_emitted=slot_emitted,
                     wall_ms=w_ms,
                 )
+            fresh_key = (eff_model, bucket, norm_mode)
+            if k > 0:
+                self._mtp_fresh_since_park_check.add(fresh_key)
             ar_tps = pooled[0].tokens_per_second
             if pooled[0].trials >= 1.0 and ar_tps > 0.0:
                 tried_mtp = [
@@ -538,12 +575,19 @@ class MtpGroupPlanner:
                     for d in (1, 2, 3)
                     if pooled[d].trials >= 1.0 and pooled[d].tokens_per_second > 0.0
                 ]
-                if tried_mtp:
+                # Require fresh positive-depth MTP evidence to set or renew a park:
+                # pure AR ticks while parked strictly decrement remaining_steps.
+                can_compare = (k > 0) or (
+                    fresh_key in self._mtp_fresh_since_park_check
+                    and not self.park_memory.is_parked(eff_model, b)
+                )
+                if tried_mtp and can_compare:
                     best_mtp = max(tried_mtp)
                     if best_mtp < self.park_memory.ratio_threshold * ar_tps or best_mtp >= ar_tps:
                         self.park_memory.record_comparison(
                             eff_model, b, mtp_tok_s=best_mtp, ar_tok_s=ar_tps
                         )
+                        self._mtp_fresh_since_park_check.discard(fresh_key)
             self.priced_observations += 1
         return True
 

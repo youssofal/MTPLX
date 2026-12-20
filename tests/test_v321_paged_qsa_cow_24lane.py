@@ -842,10 +842,13 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
 
     paged_peak = cap.peak(slots_24)
     rect_peak = rect_cap.peak(slots_24)
-    # Honest paged peak: 2x (128 shared + 96 private + 16 bounded pool slack)
+    # Honest paged peak: 2x bucketed pool cap (qwen4_paged_pool_cap(128 shared + 96 private) = 256)
     # + 128 CowPrefixStore pages + 128 single active prefill-handoff buffer
     # + 24 * fixed_bytes (GDN/PLE recurrent state charged PER LANE!).
-    expected_paged_peak = (2 * (128 + 24 * 4 + 16) + 128 + 128) * 256 * cap.bytes_per_row + 24 * cap.fixed_bytes
+    from mtplx.batching.admission import qwen4_paged_pool_cap
+
+    expected_pool_cap = qwen4_paged_pool_cap(128 + 24 * 4)
+    expected_paged_peak = (2 * expected_pool_cap + 128 + 128) * 256 * cap.bytes_per_row + 24 * cap.fixed_bytes
     assert paged_peak == expected_paged_peak
     assert paged_peak < rect_peak / 4, f"Expected >4x COW peak savings, got paged={paged_peak} rect={rect_peak}"
     assert paged_peak <= cap.budget_bytes, (
@@ -1720,13 +1723,14 @@ def test_r2_p0_1_staggered_ar_join_and_cancel_shrink_layout_pricing_parity() -> 
     assert cap._uses_paged_layout(list(s2._active.values()))[0] is True
     assert s2._reserved_bytes < before_reserved <= cap.budget_bytes
 
-    # Cancel lane 6 too (0 shared COW pages remain across 22 survivors): still stays paged & drops reservation!
+    # Cancel lane 6 too (0 shared COW pages remain across 22 survivors): still stays paged & bounded!
+    # Both 23 and 22 lanes sit in the same 24-lane AR bucket & 64-page pool quantum, so reservation stays <= reserved_23.
     reserved_23 = s2._reserved_bytes
     assert s2.cancel("6")
     _advance(s2, dr2, 22)
     assert dr2._active_cache[0].is_paged and isinstance(dr2._active_cache[0], PagedBatchedQSACache)
     assert cap._uses_paged_layout(list(s2._active.values()))[0] is True
-    assert s2._reserved_bytes < reserved_23 <= cap.budget_bytes
+    assert s2._reserved_bytes <= reserved_23 <= cap.budget_bytes
 
     # Guard prevents unfunded paged -> contiguous conversion on the 22-lane ragged cohort.
     assert s2.can_convert_qwen4_to_contiguous(dr2._active_slot_ids) is False
@@ -1971,10 +1975,13 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
     assert max_rect_sym <= cap_sym.budget_bytes and max_res_sym <= cap_sym.budget_bytes
     assert len(dr_sym._active_slot_ids) == 24 and dr_sym._active_cache[0].is_paged
 
-    # 3. R3 prefill-cancel and 1-token completion variants (23 x 38,912 live rectangle).
+    # 3. R3 prefill-cancel and 1-token completion variants (23 x 38,912 live rectangle, padded to AR bucket 24).
     #    Place budget strictly between 2,048-tok (3,072 rows) and 4,096-tok (5,120 rows)
-    #    headroom above the 23 x 38,912 rectangle, well below the 39,936 growth step.
-    r3_rect_23 = 2 * 23 * 38_912 * cap_sym.bytes_per_row + 23 * cap_sym.fixed_bytes
+    #    headroom above the bucketed 23-slot rectangle, well below the 39,936 growth step.
+    from mtplx.batching.admission import qwen4_ar_bucket_lanes
+
+    r3_lanes_23 = qwen4_ar_bucket_lanes(23)
+    r3_rect_23 = 2 * r3_lanes_23 * 38_912 * cap_sym.bytes_per_row + r3_lanes_23 * cap_sym.fixed_bytes
     r3_budget = r3_rect_23 + cap_sym.fixed_bytes + 4096 * cap_sym.bytes_per_row
     for exit_mode in ("cancel", "one_token"):
         s3, dr3, cap3, _ = _setup(budget_override=r3_budget)

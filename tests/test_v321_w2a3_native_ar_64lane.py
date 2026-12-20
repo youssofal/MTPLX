@@ -1074,3 +1074,681 @@ def test_runner_end_to_end_bucketed_ar_on_paged_cow_cache() -> None:
         np.testing.assert_array_equal(_bf16_bits(paged_qsa.v_pages[pid]), sv)
         np.testing.assert_array_equal(_bf16_bits(paged_qsa.raw_pages[pid]), sr)
         np.testing.assert_array_equal(_bf16_bits(paged_qsa.pooled_pages[pid]), sp)
+
+
+# ---------------------------------------------------------------------------
+# 6. Astra R1 Regressions (P0 #1, P1 #2, P1 #3, P1 #4, P1 #5)
+# ---------------------------------------------------------------------------
+
+
+def _build_live_cpu_driver_with_runner(
+    *,
+    seed: int = 404,
+    page_budget: int = 16,
+    ar_cutoff_batch: int | None = None,
+) -> tuple[Any, Any, Any, Any]:
+    """Construct a real _Qwen4BatchedExecutionDriver wired to compiled _engine on CPU."""
+    from collections import OrderedDict
+
+    eng = _load_w2a3_engine()
+    assert eng is not None and getattr(eng, "BATCH_MTP_MAX_BATCH", 0) >= 64, (
+        "Fresh 64-lane _engine build required (set W2A3_TEST_ENGINE_SO)"
+    )
+    lm = _build_mini_qwen4_lm(seed=seed, page_budget=page_budget)
+    state = SimpleNamespace(
+        model=lm,
+        lm=lm,
+        model_id="qwen4-mini-cpu",
+        runtime=None,
+        sessions=None,
+        allow_swap=True,
+        v3_scheduler=None,
+        args=SimpleNamespace(generation_mode="mtp"),
+    )
+    driver = openai_mod._Qwen4BatchedExecutionDriver(state, lm, lm)
+    if ar_cutoff_batch is not None:
+        driver.mtp_planner.ar_cutoff_batch = int(ar_cutoff_batch)
+
+    class _StubSite:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.last_decline = "cpu_test"
+            self.refused: list[str] = []
+
+        def plan(self, *_a, **_kw) -> bool:
+            return False
+
+        def refuse(self, reason: str) -> None:
+            self.refused.append(reason)
+
+    stub_sites = {
+        "ar": _StubSite("qwen4.batch.ar"),
+        "round": _StubSite("qwen4.batch.round"),
+        "draft": _StubSite("qwen4.batch.draft"),
+        "verify": _StubSite("qwen4.batch.verify"),
+    }
+    runner = _Runner.__new__(_Runner)
+    runner.lm = lm
+    runner.seen = set()
+    runner.programs = OrderedDict()
+    runner.sites = stub_sites
+    runner.disabled = None
+    runner.aux = None
+    runner.has_mtp_head = True
+    runner.copy_limit = 0
+    runner.shadow = False
+    runner.native = eng
+    driver._batch_mtp_runner = runner
+    return driver, lm, runner, stub_sites
+
+
+def _prefill_mini_slot(
+    driver: Any,
+    lm: Any,
+    sid: int,
+    *,
+    prompt_len: int = 9,
+    sampler: Any = None,
+    verify_width: int = 4,
+    max_tokens: int = 32,
+    with_mtp: bool = True,
+) -> tuple[Any, Any]:
+    """Prefill one slot's trunk + aligned MTP cache on the mini Qwen4 LM."""
+    prompt = tuple(5 + ((sid * 3 + i) % 40) for i in range(prompt_len))
+    trunk = lm.make_cache()
+    x_p = mx.array([list(prompt)], dtype=mx.int32)
+    _ = lm(x_p, cache=trunk)
+    widened = lm.model._last_widened
+    mx.eval(widened)
+    if with_mtp:
+        mtp_c = lm.make_mtp_cache()
+        if prompt_len > 1:
+            tok_emb = lm.model.embed_tokens(x_p[:, 1:])
+            lm.mtp.fuse_and_run_history(widened[:, :-1, :], tok_emb, mtp_c)
+            mx.eval(mtp_c[0].kv.keys, mtp_c[0].kv.values, mtp_c[0].raw_keys, mtp_c[0].pooled)
+        driver._slot_single_mtp_caches[sid] = mtp_c
+        driver._set_slot_mtp_position_base(sid, mtp_c, 0)
+    driver._slot_single_caches[sid] = trunk
+    st, sl = _make_slot_and_state(
+        sid,
+        prompt_ids=prompt,
+        pending_token=int(prompt[-1]),
+        tokens_generated=1,
+        max_tokens=max_tokens,
+        verify_width=verify_width,
+        sampler=sampler,
+        pending_widened=mx.contiguous(widened[:, -1:, :]),
+    )
+    st.extra["committed_tokens"] = list(prompt)
+    driver._live_slots[sid] = sl
+    return st, sl
+
+
+def test_r1_p0_1_presence_penalty_isolates_one_slot_and_runs_7_peers_native_ar(caplog) -> None:
+    """R1 P0 #1: B=8 with 1 presence-penalty slot isolates 1 slot, runs 7 peers in compiled AR, logs & counts decline."""
+    import logging
+
+    driver, lm, runner, stub_sites = _build_live_cpu_driver_with_runner(
+        seed=405, ar_cutoff_batch=6
+    )
+    states: list[Any] = []
+    slots: list[Any] = []
+    for sid in range(1, 9):
+        sampler = (
+            SamplerConfig(temperature=0.7, top_p=0.95, top_k=20, presence_penalty=0.2)
+            if sid == 8
+            else SamplerConfig(temperature=0.7, top_p=0.95, top_k=20)
+        )
+        st, sl = _prefill_mini_slot(driver, lm, sid, prompt_len=9, sampler=sampler, verify_width=4)
+        states.append(st)
+        slots.append(sl)
+
+    mb = SimpleNamespace(slots=tuple(slots))
+    with caplog.at_level(logging.WARNING, logger="mtplx.server.openai"):
+        for step in range(2):
+            res = driver.batched_decode_fn(tuple(states), mb, ())
+            assert len(res) == 8
+            for sl, r in zip(slots, res):
+                sl.tokens_generated += r.generated_tokens
+                sl.decode_rounds_run += 1
+
+    # Exactly 1 isolated slot per step (NOT 0, NOT all 8!) and 7 peers on compiled native AR!
+    assert driver.isolated_ar_slot_steps == 2
+    assert driver.ar_batched_steps == 2
+    assert driver.mtp_batched_steps == 0
+    assert any(k[1] == 0 for k in runner.programs), "7 eligible peers must compile & run depth=0 AR program"
+    for b in range(7):
+        rcpt = slots[b].metadata.get("qwen4_mtp_receipt", {})
+        assert rcpt.get("ar_rounds") == 2
+        assert rcpt.get("ar_bucket_8") == 2
+        assert "decline.presence_penalty" not in rcpt
+    # Isolated penalty slot carries honest AR decline receipt (0 phantom drafts!) and site refusal.
+    pen_rcpt = slots[7].metadata.get("qwen4_mtp_receipt", {})
+    assert pen_rcpt.get("decline.presence_penalty") == 2
+    assert pen_rcpt.get("ar_rounds") == 2
+    assert request_stats(slots[7])["draft_total_rounds"] == 0
+    assert driver.decline_counters.get("presence_penalty") == 2
+    assert stub_sites["ar"].refused == ["presence_penalty", "presence_penalty"]
+    assert any("presence_penalty" in rec.message for rec in caplog.records)
+
+    # Subgroup depth-0 path (openai.py:41391): 6 MTP-eligible slots + 1 trunk-only vw=1 slot
+    # when prefer_native_ar is False (ar_cutoff=8) and planner picks depth=0 for the 6-peer subgroup
+    # runs all 6 peers on compiled native AR (NOT 6 eager single-slot calls)!
+    drv2, lm2, runner2, _ = _build_live_cpu_driver_with_runner(seed=406, ar_cutoff_batch=8)
+    sts7, sls7 = [], []
+    for sid in range(1, 8):
+        st, sl = _prefill_mini_slot(
+            drv2,
+            lm2,
+            sid,
+            prompt_len=9,
+            sampler=SamplerConfig(temperature=0.0),
+            verify_width=1 if sid == 7 else 4,
+            with_mtp=(sid != 7),
+        )
+        sts7.append(st)
+        sls7.append(sl)
+    orig_choose = drv2._choose_mtp_depth_locked
+    drv2._choose_mtp_depth_locked = lambda sts, sls, mk: 0 if len(sts) == 6 else orig_choose(sts, sls, mk)  # type: ignore[method-assign]
+    res7 = drv2.batched_decode_fn(tuple(sts7), SimpleNamespace(slots=tuple(sls7)), ())
+    assert len(res7) == 7
+    assert drv2.isolated_ar_slot_steps == 1, "Only the 1 trunk-only slot should run isolated AR"
+    assert drv2.ar_batched_steps == 1, "6-peer depth-0 subgroup must run compiled native AR"
+    assert any(k[1] == 0 for k in runner2.programs)
+
+
+def test_r1_p1_2_stale_mtp_8_to_5_to_2_and_park_memory_expiry() -> None:
+    """R1 P1 #2: 8 -> 5 -> 2 & 8 -> 2 refresh stale draft history cleanly; ParkMemory never renews on AR ticks."""
+    eng = _load_w2a3_engine()
+    assert eng is not None and getattr(eng, "BATCH_MTP_MAX_BATCH", 0) >= 64
+
+    # 1. Native batch_mtp_publish(k > 0) MUST NOT prematurely clear mtp_hidden_stale!
+    st_chk, sl_chk = _make_slot_and_state(1, pending_widened=mx.zeros((1, 1, 8), dtype=mx.bfloat16))
+    st_chk.extra["mtp_hidden_stale"] = True
+    pkt_k2 = mx.array([[1, 2, 2, 0, 15, 14, 15, -1]], dtype=mx.int32)
+    hid_k2 = mx.zeros((1, 1, 8), dtype=mx.bfloat16)
+    lgt_k2 = mx.zeros((1, 2, 16), dtype=mx.float32)
+    mx.eval(pkt_k2, hid_k2, lgt_k2)
+    from mtplx.batching.v3_scheduler import V3DecodeStepResult
+
+    reasons = (StopReason.NONE, StopReason.EOS, StopReason.MAX_TOKENS, StopReason.CANCELLED)
+    eng.batch_mtp_publish(
+        (st_chk,), (sl_chk,), [], [], pkt_k2, hid_k2, lgt_k2, V3DecodeStepResult, reasons, {}, 0, 1
+    )
+    assert st_chk.extra["mtp_hidden_stale"] is True, "batch_mtp.h must never clear mtp_hidden_stale"
+
+    # 2. Full 8 -> 5 -> 2 lifecycle: 2 AR steps at B=8 -> 3 released -> sampled MTP at B=5 -> 3 released -> B=2!
+    driver, lm, _, _ = _build_live_cpu_driver_with_runner(seed=407, ar_cutoff_batch=6)
+    states8, slots8 = [], []
+    for sid in range(1, 9):
+        st, sl = _prefill_mini_slot(
+            driver,
+            lm,
+            sid,
+            prompt_len=9,
+            sampler=SamplerConfig(temperature=0.7, top_p=0.95, top_k=20),
+            verify_width=4,
+        )
+        states8.append(st)
+        slots8.append(sl)
+
+    # 2 native AR steps at B=8 -> trunk offset 9 -> 11, mtp_hidden_stale=True on all 8 slots.
+    for _ in range(2):
+        res8 = driver.batched_decode_fn(tuple(states8), SimpleNamespace(slots=tuple(slots8)), ())
+        assert len(res8) == 8
+        for sl, r in zip(slots8, res8):
+            sl.tokens_generated += r.generated_tokens
+            sl.decode_rounds_run += 1
+    assert driver.ar_batched_steps == 2
+    assert driver.mtp_batched_steps == 0
+    assert driver._active_mtp_cache is None
+    assert all(st.extra.get("mtp_hidden_stale") is True for st in states8)
+    assert driver._active_cache[lm.model.fa_idx].offsets == [11] * 8
+
+    # Release 3 slots (6, 7, 8) -> B=5! Sampled MTP resumes with depth > 0 and MUST refresh at B=5!
+    for idx_rel in (5, 6, 7):
+        driver.release_slot(slots8[idx_rel].slot_id)
+    states5, slots5 = tuple(states8[:5]), tuple(slots8[:5])
+    res5 = driver.batched_decode_fn(states5, SimpleNamespace(slots=slots5), ())
+    assert len(res5) == 5
+    for sl, r in zip(slots5, res5):
+        sl.tokens_generated += r.generated_tokens
+        sl.decode_rounds_run += 1
+    assert driver.mtp_batched_steps == 1
+    assert all(st.extra.get("mtp_hidden_stale") is False for st in states5)
+    assert driver._active_mtp_cache is not None
+    trunk5 = driver._active_cache[lm.model.fa_idx]
+    draft5 = driver._active_mtp_cache[0]
+    for i, sl in enumerate(slots5):
+        base_i = driver._slot_mtp_position_bases[sl.slot_id]
+        assert base_i == 10, f"Expected post-AR refresh base=10, got {base_i}"
+        assert draft5.offsets[i] + base_i == trunk5.offsets[i] - 1, (
+            f"B=5 slot {sl.slot_id} misaligned: trunk={trunk5.offsets[i]} draft={draft5.offsets[i]} base={base_i}"
+        )
+
+    # Release 3 more slots (3, 4, 5) -> B=2! Both survivors stay aligned and pass the banking check!
+    for idx_rel in (2, 3, 4):
+        driver.release_slot(slots5[idx_rel].slot_id)
+    states2, slots2 = states5[:2], slots5[:2]
+    res2 = driver.batched_decode_fn(states2, SimpleNamespace(slots=slots2), ())
+    assert len(res2) == 2
+    assert driver.mtp_batched_steps == 2
+    trunk2 = driver._active_cache[lm.model.fa_idx]
+    draft2 = driver._active_mtp_cache[0]
+    for i, sl in enumerate(slots2):
+        base_i = driver._slot_mtp_position_bases[sl.slot_id]
+        assert base_i == 10
+        assert draft2.offsets[i] + base_i == trunk2.offsets[i] - 1
+        # Banking alignment check on extracted single-slot trunk & draft caches MUST pass!
+        from mtplx.models.qwen4_exp import extract_qwen4_slot_cache
+
+        s_trunk = extract_qwen4_slot_cache(driver._active_cache, i)
+        s_draft = extract_qwen4_slot_cache(driver._active_mtp_cache, i)
+        assert driver._mtp_cache_aligned_with_trunk(
+            s_trunk, s_draft, position_base=base_i
+        ) is True
+
+    # 3. Direct 8 -> 2 also refreshes cleanly with base=10!
+    drv_d, lm_d, _, _ = _build_live_cpu_driver_with_runner(seed=408, ar_cutoff_batch=6)
+    sts_d, sls_d = [], []
+    for sid in range(1, 9):
+        st, sl = _prefill_mini_slot(drv_d, lm_d, sid, prompt_len=9, sampler=SamplerConfig(temperature=0.0), verify_width=4)
+        sts_d.append(st)
+        sls_d.append(sl)
+    for _ in range(2):
+        r8 = drv_d.batched_decode_fn(tuple(sts_d), SimpleNamespace(slots=tuple(sls_d)), ())
+        for sl, r in zip(sls_d, r8):
+            sl.tokens_generated += r.generated_tokens
+            sl.decode_rounds_run += 1
+    for sid in range(3, 9):
+        drv_d.release_slot(sid)
+    _ = drv_d.batched_decode_fn(tuple(sts_d[:2]), SimpleNamespace(slots=tuple(sls_d[:2])), ())
+    assert drv_d.mtp_batched_steps == 1
+    for i, sl in enumerate(sls_d[:2]):
+        base_i = drv_d._slot_mtp_position_bases[sl.slot_id]
+        assert base_i == 10
+        assert drv_d._active_mtp_cache[0].offsets[i] + base_i == drv_d._active_cache[lm_d.model.fa_idx].offsets[i] - 1
+
+    # 4. ParkMemory MUST expire cleanly after min_steps without renewing on AR-only observations!
+    planner = MtpGroupPlanner(
+        model_id="qwen4-35b-q4",
+        ar_cutoff_batch=8,
+        park_memory=ParkMemory(min_steps=128, max_steps=4096),
+    )
+    planner.observe(0, batch_size=6, drafted=0, accepted=0, wall_ms=10.0, completion_tokens=5, mode_key="sampled")
+    planner.observe(1, batch_size=6, drafted=6, accepted=0, wall_ms=15.0, completion_tokens=5, mode_key="sampled")
+    snap0 = planner.park_memory.snapshot()[("qwen4-35b-q4", 8)]
+    assert snap0["remaining_steps"] == 128 and snap0["park_duration"] == 128 and snap0["park_count"] == 1
+
+    # 128 pure AR ticks decrement remaining_steps from 128 -> 0 without renewing!
+    for step in range(128):
+        assert planner.choose_depth(6, 3, mode_key="sampled") == 0
+        planner.observe(0, batch_size=6, drafted=0, accepted=0, wall_ms=10.0, completion_tokens=6 + step, mode_key="sampled")
+    assert planner.park_memory.is_parked("qwen4-35b-q4", 6) is False
+    snap_after_128 = planner.park_memory.snapshot()[("qwen4-35b-q4", 8)]
+    assert snap_after_128["remaining_steps"] == 0
+    assert snap_after_128["park_count"] == 1
+
+    # 4,200 additional AR-only observations MUST NEVER renew the park!
+    for step in range(4200):
+        planner.observe(0, batch_size=6, drafted=0, accepted=0, wall_ms=10.0, completion_tokens=200 + step, mode_key="sampled")
+    assert planner.park_memory.is_parked("qwen4-35b-q4", 6) is False
+    snap_after_4200 = planner.park_memory.snapshot()[("qwen4-35b-q4", 8)]
+    assert snap_after_4200["remaining_steps"] == 0
+    assert snap_after_4200["park_count"] == 1
+
+    # Fresh positive-depth MTP failure DOES renew with exponential backoff (128 -> 256, park_count=2)!
+    planner.observe(1, batch_size=6, drafted=6, accepted=0, wall_ms=15.0, completion_tokens=5000, mode_key="sampled")
+    assert planner.park_memory.is_parked("qwen4-35b-q4", 6) is True
+    snap_renewed = planner.park_memory.snapshot()[("qwen4-35b-q4", 8)]
+    assert snap_renewed["park_duration"] == 256
+    assert snap_renewed["remaining_steps"] == 256
+    assert snap_renewed["park_count"] == 2
+
+
+def test_r1_p1_3_pre_partition_ar_width_24_and_64_and_paged_empty_draft_reserve() -> None:
+    """R1 P1 #3: B=24 and B=64 width-4 waves resolve to W=1 BEFORE partitioning; paged empty draft reserve works."""
+    from mtplx.batching.qwen4_mtp import _reserve
+    from mtplx.batching.v3_scheduler import (
+        MAX_MICROBATCH_ROWS,
+        Qwen4ConcurrentBatchCoordinator,
+        V3ContinuousScheduler,
+        V3DecodeStepResult,
+        V3PrefillStepResult,
+        V3RequestSpec,
+        V3SchedulerConfig,
+        device_work_profile_for_chip,
+    )
+
+    m5_max = device_work_profile_for_chip("m5_max")
+    for wave_n in (24, 64):
+        seen_batches: list[tuple[int, int]] = []
+
+        # Minimal real driver with MtpGroupPlanner (ar_cutoff=8) + stub decode recording batch shapes.
+        drv = object.__new__(openai_mod._Qwen4BatchedExecutionDriver)
+        drv._lock = threading.RLock()
+        drv._cohort_epoch = 1
+        drv._live_slots = {}
+        drv._active_slot_ids = ()
+        drv._active_cache = None
+        drv._active_mtp_cache = None
+        drv._slot_single_mtp_caches = {}
+        drv.mtp_planner = MtpGroupPlanner(model_id="qwen4-35b-q4", ar_cutoff_batch=8)
+        drv._has_mtp = lambda slot=None: True  # type: ignore[method-assign]
+
+        def _prefill_fn(st: Any, slot: Any, budget: int, _ctx: Any) -> V3PrefillStepResult:
+            take = min(slot.remaining_prefill_tokens, budget)
+            return V3PrefillStepResult(
+                tokens_consumed=take,
+                done_prefill=(slot.prompt_tokens_done + take >= slot.prompt_len),
+            )
+
+        def _decode_fn(sts: tuple[Any, ...], mb: Any, _ctxs: tuple[Any, ...]) -> list[V3DecodeStepResult]:
+            seen_batches.append((len(mb.slots), int(mb.total_rows)))
+            return [
+                V3DecodeStepResult(
+                    slot_id=s.slot_id,
+                    generated_tokens=1,
+                    finished=(s.tokens_generated + 1 >= s.max_tokens),
+                    stop_reason=StopReason.MAX_TOKENS if s.tokens_generated + 1 >= s.max_tokens else StopReason.NONE,
+                )
+                for s in mb.slots
+            ]
+
+        drv.prefill_fn = _prefill_fn  # type: ignore[method-assign]
+        drv.batched_decode_fn = _decode_fn  # type: ignore[method-assign]
+
+        # Bind method on drv instance so Qwen4ConcurrentBatchCoordinator finds owner via __self__.
+        class _BoundDriver(openai_mod._Qwen4BatchedExecutionDriver):
+            pass
+
+        drv.__class__ = _BoundDriver
+        _BoundDriver._test_decode = lambda self, sts, mb, ctxs: _decode_fn(sts, mb, ctxs)
+        coord = Qwen4ConcurrentBatchCoordinator(
+            prefill_fn=_prefill_fn,
+            batched_decode_fn=drv._test_decode,
+        )
+        cfg = V3SchedulerConfig(
+            max_lanes=64,
+            max_rows_per_microbatch=MAX_MICROBATCH_ROWS,
+            device_profile=m5_max,
+            prefill_chunk_tokens=512,
+            total_kv_budget_bytes=64 * mp.GIB,
+            kv_bytes_per_token=1024,
+            fixed_slot_bytes=1024,
+            enable_cow_prefix=False,
+            enable_prefix_coalescing=False,
+        )
+        sched = V3ContinuousScheduler(config=cfg, hooks=coord)
+        for i in range(wave_n):
+            sched.submit(
+                V3RequestSpec(
+                    request_id=f"w{wave_n}-{i}",
+                    prompt_ids=(10 + i,) * 32,
+                    max_tokens=64,
+                    verify_width=4,  # default speculative width=4!
+                )
+            )
+        # Complete all prefills first, then run 2 full decode rounds.
+        while sched._waiting or sched._prefill:
+            assert sched.step()
+        seen_batches.clear()
+        for _ in range(2):
+            assert sched._run_decode_round()
+        assert seen_batches == [(wave_n, wave_n), (wave_n, wave_n)], (
+            f"Expected ONE contiguous {wave_n}-lane AR batch per round (no 16/8 or 4x16 split), got {seen_batches}"
+        )
+        assert sched.stats.microbatch_splits == 0
+
+    # Small speculative cohort (B=4, verify_width=4) stays W=4 (total_rows=16).
+    drv_small = object.__new__(openai_mod._Qwen4BatchedExecutionDriver)
+    drv_small._lock = threading.RLock()
+    drv_small._cohort_epoch = 1
+    drv_small._live_slots = {}
+    drv_small._active_mtp_cache = None
+    drv_small._slot_single_mtp_caches = {}
+    drv_small.mtp_planner = MtpGroupPlanner(model_id="qwen4-35b-q4", ar_cutoff_batch=8)
+    drv_small._has_mtp = lambda slot=None: True  # type: ignore[method-assign]
+    small_slots = [_make_slot_and_state(i + 1, verify_width=4)[1] for i in range(4)]
+    w_small = drv_small.resolve_decode_widths(small_slots)
+    assert all(v == 4 for v in w_small.values())
+
+    # Storage alignment: MTP-capable slots at B=24 (>= ar_cutoff) MUST NOT force contiguous storage!
+    for sid in range(1, 25):
+        drv_small._live_slots[sid] = _make_slot_and_state(sid, verify_width=4)[1]
+    assert drv_small._cohort_wants_contiguous_for_mtp(tuple(range(1, 25))) is False
+    assert drv_small._cohort_wants_contiguous_for_mtp((1, 2, 3, 4)) is True
+
+    # Paged empty draft reservation: _reserve with a PagedBatchedQSACache template MUST succeed
+    # without AttributeError and allocate exact draft batch_size (NOT POOL_CAP)!
+    lm = _build_mini_qwen4_lm(seed=409, page_budget=16)
+    paged_lead = PagedBatchedQSACache(4, compress_ratio=4, page_size=16)
+    paged_lead.k_pages = mx.zeros((64, 2, 16, 32), dtype=mx.bfloat16)
+    paged_lead.v_pages = mx.zeros((64, 2, 16, 32), dtype=mx.bfloat16)
+    paged_lead.raw_pages = mx.zeros((64, 16, 32), dtype=mx.bfloat16)
+    paged_lead.pooled_pages = mx.zeros((64, 4, 32), dtype=mx.bfloat16)
+    paged_lead._pool_cap = 64
+    empty_draft = [BatchedQSACache(4, compress_ratio=4)]
+    assert empty_draft[0].keys is None and empty_draft[0].raw_keys is None
+    assert _reserve(empty_draft, lm.mtp.layers, 64, template=paged_lead) is True
+    assert empty_draft[0].keys is not None and empty_draft[0].keys.shape[0] == 4
+    assert empty_draft[0].keys.shape[1] == 2 and empty_draft[0].keys.shape[3] == 32
+    assert empty_draft[0].raw_keys.shape[0] == 4 and empty_draft[0].raw_keys.shape[2] == 32
+    assert empty_draft[0].keys.dtype == mx.bfloat16
+
+
+def test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar() -> None:
+    """R1 P1 #4: 36 -> 35 slots @ 16,300 tok bounded pool cap + padded 48-lane AR pricing stays <= budget."""
+    from mtplx.batching.admission import (
+        Qwen4BatchCapacity,
+        Qwen4PagedCapacity,
+        qwen4_ar_bucket_lanes,
+        qwen4_paged_pool_cap,
+    )
+    from mtplx.batching.cow_prefix import CowPrefixStore, CowSlotView, PrefixIdentityKey
+    from mtplx.batching.state import RequestPriority
+    from mtplx.batching.v3_scheduler import (
+        V3CohortKey,
+        V3ServerSchedulerAdapter,
+        V3Slot,
+        device_work_profile_for_chip,
+    )
+    from mtplx.engine.contracts import BANK_SCHEMA_VERSION, ComputeMode, KvLayout, RngCounter
+
+    cfg_35b = {
+        "model_type": "qwen4_exp",
+        "hidden_size": 2560,
+        "num_hidden_layers": 40,
+        "full_attention_interval": 4,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "vocab_size": 248_320,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 48,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 128,
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "num_nextn_predict_layers": 1,
+    }
+    adapter = V3ServerSchedulerAdapter.from_memory_plan(
+        ram_gb=128,
+        model_profile=cfg_35b,
+        context_len=32_768,
+        model_weights_bytes=36 * mp.GIB,  # Opt-Quality BF16
+        hooks=SimpleNamespace(),
+        device_profile=device_work_profile_for_chip("m5_max"),
+        enable_cow_prefix=True,
+    )
+    cap = Qwen4BatchCapacity.from_plan(
+        adapter.config, cfg_35b, 32_768, growth_guard=lambda _p, _s: True, ar_cutoff_batch=6
+    )
+    assert isinstance(cap, Qwen4PagedCapacity)
+
+    # 36 -> 35 slots, 16,300 tokens each, 2 shared 256-token pages (2,234 -> 2,172 live pages).
+    store = CowPrefixStore(max_bytes=4 * mp.GIB)
+    ident = PrefixIdentityKey(
+        execution_profile_digest="prof-optq",
+        bank_schema_version=BANK_SCHEMA_VERSION,
+        compute_mode=ComputeMode.LOSSLESS,
+        kv_layout=KvLayout.TOKEN_MAJOR,
+        prefix_tokens=512,
+        token_prefix_hash="shared-2pg",
+    )
+    store.publish(ident, [bytes(16), bytes(16)], page_size_tokens=256)
+    slots_36: list[V3Slot] = []
+    for i in range(36):
+        lease = store.acquire_lease(ident, slot_id=i + 1, generation=1)
+        assert lease is not None
+        cv = CowSlotView(
+            slot_id=i + 1,
+            generation=1,
+            execution_profile_digest="prof-optq",
+            bank_schema_version=BANK_SCHEMA_VERSION,
+            compute_mode=ComputeMode.LOSSLESS,
+            kv_layout=KvLayout.TOKEN_MAJOR,
+            page_size_tokens=256,
+            lease=lease,
+        )
+        slots_36.append(
+            V3Slot(
+                slot_id=i + 1,
+                generation=1,
+                request_id=f"optq-{i}",
+                prompt_ids=(1,) * 16_300,
+                max_tokens=64,
+                verify_width=1,
+                priority=RequestPriority.NORMAL,
+                cohort_key=V3CohortKey(
+                    model_id="qwen4-35b-optq",
+                    compute_mode=ComputeMode.LOSSLESS,
+                    kv_layout=KvLayout.TOKEN_MAJOR,
+                    verify_core="native_v3",
+                    execution_profile_digest="prof-optq",
+                ),
+                execution_profile_digest="prof-optq",
+                compute_mode=ComputeMode.LOSSLESS,
+                kv_layout=KvLayout.TOKEN_MAJOR,
+                bank_schema_version=BANK_SCHEMA_VERSION,
+                rng=RngCounter(seed=i + 1),
+                cancel_event=threading.Event(),
+                submitted_s=0.0,
+                cow_view=cv,
+                reserved_tokens=cap.reserve_rows(16_300 + 2),
+                metadata={"_qwen4_paged_cohort": True},
+            )
+        )
+    slots_35 = slots_36[:35]
+
+    # Verify reduced-channel physical PagedBatchedQSACache across 36 -> 35 shrink with pad_batch=48!
+    p36 = PagedBatchedQSACache(36, compress_ratio=4, page_size=256)
+    p36.k_pages = mx.zeros((2234, 1, 256, 1), dtype=mx.bfloat16)
+    p36.v_pages = mx.zeros((2234, 1, 256, 1), dtype=mx.bfloat16)
+    p36.raw_pages = mx.zeros((2234, 256, 1), dtype=mx.bfloat16)
+    p36.pooled_pages = mx.zeros((2234, 64, 1), dtype=mx.bfloat16)
+    p36._pool_cap = 2234
+    p36._pool_used = 2234
+    p36._page_refcounts = [36, 36] + [1] * 2232
+    p36._page_immutable = [True, True] + [False] * 2232
+    p36.offsets = [16_300] * 36
+    p36.pooled_lens = [16_300 // 4] * 36
+    p36._slot_pages = [[0, 1] + list(range(2 + b * 62, 2 + (b + 1) * 62)) for b in range(36)]
+    p36.ensure_tail_pages_writable(1, bucket_pool=True, pad_batch=48)
+    assert p36._pool_cap == qwen4_paged_pool_cap(2234 + 1) == 2240, (
+        f"Expected bounded 2240 pool cap (never 4096!), got {p36._pool_cap}"
+    )
+
+    p35 = p36.drop_slots(list(range(35)))
+    assert p35._pool_cap == qwen4_paged_pool_cap(2172) == 2176, (
+        f"Expected bounded 2176 shrink pool cap (never 4096!), got {p35._pool_cap}"
+    )
+    p35.ensure_tail_pages_writable(1, bucket_pool=True, pad_batch=48)
+    assert p35._pool_cap == 2176  # 1 scratch page fits inside 2176 with ZERO extra growth!
+
+    # Project physical overlapping pools + store + handoff + 48 padded AR linear lanes!
+    assert qwen4_ar_bucket_lanes(36) == 48 and qwen4_ar_bucket_lanes(35) == 48
+    physical_shrink_peak = (
+        (p36._pool_cap + p35._pool_cap + 2 + 2) * 256 * cap.bytes_per_row
+        + 48 * cap.fixed_bytes
+    )
+    res_36 = cap.peak(slots_36)
+    res_35 = cap.peak(slots_35)
+    trans_36_35 = cap.transition_peak(slots_36, slots_35)
+
+    assert res_36 >= physical_shrink_peak, (
+        f"Reservation at 36 ({res_36 / mp.GIB:.2f} GiB) must cover physical shrink peak ({physical_shrink_peak / mp.GIB:.2f} GiB)"
+    )
+    assert trans_36_35 >= physical_shrink_peak
+    assert res_36 <= cap.budget_bytes and trans_36_35 <= cap.budget_bytes, (
+        f"Bounded 36->35 AR must stay within 128 GB budget ({cap.budget_bytes / mp.GIB:.2f} GiB)"
+    )
+    # Explicitly verify 48 padded lanes are charged (strictly > 35 real lanes).
+    assert res_35 == (2 * 2176 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
+
+    # Contiguous Qwen4BatchCapacity also prices 48 padded AR lanes for 35 AR slots!
+    rect_cap = Qwen4BatchCapacity(cap.bytes_per_row, cap.fixed_bytes, cap.budget_bytes, cap.context_rows, lambda _p, _s: True)
+    assert rect_cap.peak(slots_35) == 2 * 48 * slots_35[0].reserved_tokens * cap.bytes_per_row + 48 * cap.fixed_bytes
+
+    for s in slots_36:
+        if s.cow_view is not None:
+            s.cow_view.close()
+
+
+def test_r1_p1_5_health_sites_ar_verify_accounting_and_early_ar_refusal() -> None:
+    """R1 P1 #5: sites.py classifies qwen4.batch.ar / ar_ssd as verify-only; early AR refusal has 0 phantom drafts."""
+    from mtplx.engine import sites
+
+    assert sites._classify_site_stage("qwen4.batch.ar") == "verify"
+    assert sites._classify_site_stage("qwen4.batch.ar_ssd") == "verify"
+    assert sites._classify_site_stage("qwen4.batch.round") == "round"
+
+    for ar_site_name in ("qwen4.batch.ar", "qwen4.batch.ar_ssd"):
+        agg = sites.aggregate_stage_counts(
+            {
+                "qwen4.batch.round": {"calls": 4, "native": 4, "fallback": {}},
+                ar_site_name: {"calls": 8, "native": 5, "fallback": {"cpu_test": 3}},
+            }
+        )
+        assert agg["draft_native_rounds"] == 4
+        assert agg["draft_total_rounds"] == 4
+        assert agg["draft_native_pct"] == 100.0
+        assert agg["verify_native_rounds"] == 9
+        assert agg["verify_total_rounds"] == 12
+        assert agg["verify_native_pct"] == 75.0
+        assert agg["native_round_pct"] == 75.0
+        assert agg["decline_counters"] == {"cpu_test": 3}
+
+    # Early AR refusal via _Runner._decline(..., depth=0) MUST record ar_rounds and 0 phantom draft attempts!
+    class _RecSite:
+        def __init__(self) -> None:
+            self.reasons: list[str] = []
+
+        def refuse(self, reason: str) -> None:
+            self.reasons.append(reason)
+
+    ar_site = _RecSite()
+    runner = _Runner.__new__(_Runner)
+    runner.seen = set()
+    runner.aux = None
+    runner.sites = {"ar": ar_site}
+    _, sl = _make_slot_and_state(1)
+    sl.decode_rounds_run = 3
+    for _ in range(3):
+        runner._decline((sl,), "unbound_cache", depth=0)
+    assert ar_site.reasons == ["unbound_cache"] * 3
+    rcpt = sl.metadata["qwen4_mtp_receipt"]
+    assert rcpt["rounds"] == 3
+    assert rcpt["ar_rounds"] == 3
+    assert rcpt["decline.unbound_cache"] == 3
+    st_out = request_stats(sl)
+    assert st_out["draft_total_rounds"] == 0, "Early AR refusal must NEVER become a phantom draft attempt"
+    assert st_out["ar_total_rounds"] == 3
+    assert st_out["ar_native_rounds"] == 0
+    assert st_out["verify_total_rounds"] == 3
+    assert st_out["verify_native_rounds"] == 0
+    assert st_out["decline_counters"] == {"decline.unbound_cache": 3}

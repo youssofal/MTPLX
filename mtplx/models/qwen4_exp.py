@@ -7659,12 +7659,10 @@ def attach_qsa_cow_pages(
 
 
 def _bucket_pool_cap(needed: int, *, min_bucket: int = 64) -> int:
-    """Geometrically bucket paged pool capacity (64, 128, 256, 512, ...)."""
-    n = max(1, int(needed))
-    cap = max(1, int(min_bucket))
-    while cap < n:
-        cap <<= 1
-    return cap
+    """Round paged pool capacity up in bounded 64-page steps (matching admission pricing)."""
+    from mtplx.batching.admission import qwen4_paged_pool_cap
+
+    return qwen4_paged_pool_cap(needed, min_bucket=min_bucket)
 
 
 def _bucket_max_pages(needed: int, *, min_bucket: int = 16) -> int:
@@ -7878,7 +7876,7 @@ class PagedBatchedQSACache(BatchedQSACache):
             new_cap = need
         else:
             extra = min(max(self.batch_size, 4), 16)
-            new_cap = max(need, cur + extra)
+            new_cap = min(_bucket_pool_cap(need), max(need, cur + extra))
         if self.k_pages is not None:
             grown = mx.zeros((new_cap, *self.k_pages.shape[1:]), dtype=self.k_pages.dtype)
             if cur > 0:
@@ -8471,17 +8469,40 @@ class PagedBatchedQSACache(BatchedQSACache):
 
         if ordered_old:
             idx_arr = mx.array(ordered_old, dtype=mx.int32)
-            if self.k_pages is not None:
-                out.k_pages = mx.take(self.k_pages, idx_arr, axis=0)
-            if self.v_pages is not None:
-                out.v_pages = mx.take(self.v_pages, idx_arr, axis=0)
-            if self.raw_pages is not None:
-                out.raw_pages = mx.take(self.raw_pages, idx_arr, axis=0)
-            if self.pooled_pages is not None:
-                out.pooled_pages = mx.take(self.pooled_pages, idx_arr, axis=0)
             n_kept = len(ordered_old)
-            out._pool_cap = n_kept
+            target_cap = _bucket_pool_cap(n_kept) if self._native_bucketed else n_kept
+            pad_pages = max(0, target_cap - n_kept)
+            if self.k_pages is not None:
+                taken = mx.take(self.k_pages, idx_arr, axis=0)
+                out.k_pages = (
+                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
+                    if pad_pages > 0
+                    else taken
+                )
+            if self.v_pages is not None:
+                taken = mx.take(self.v_pages, idx_arr, axis=0)
+                out.v_pages = (
+                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
+                    if pad_pages > 0
+                    else taken
+                )
+            if self.raw_pages is not None:
+                taken = mx.take(self.raw_pages, idx_arr, axis=0)
+                out.raw_pages = (
+                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
+                    if pad_pages > 0
+                    else taken
+                )
+            if self.pooled_pages is not None:
+                taken = mx.take(self.pooled_pages, idx_arr, axis=0)
+                out.pooled_pages = (
+                    mx.concatenate([taken, mx.zeros((pad_pages, *taken.shape[1:]), dtype=taken.dtype)], axis=0)
+                    if pad_pages > 0
+                    else taken
+                )
+            out._pool_cap = target_cap
             out._pool_used = n_kept
+            out._native_bucketed = bool(self._native_bucketed)
             out._page_refcounts = [0] * n_kept
             out._page_immutable = [False] * n_kept
             for new_pid, old_pid in enumerate(ordered_old):
@@ -8496,11 +8517,6 @@ class PagedBatchedQSACache(BatchedQSACache):
             for mapped in new_slot_pages:
                 for new_pid in mapped:
                     out._page_refcounts[new_pid] += 1
-            if self._native_bucketed:
-                out._native_bucketed = True
-                target_cap = _bucket_pool_cap(n_kept)
-                if target_cap > out._pool_cap:
-                    out._grow_pool(target_cap, exact=True)
         out._slot_pages = new_slot_pages
         out._invalidate_page_table()
         return out
