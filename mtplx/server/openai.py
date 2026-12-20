@@ -38331,6 +38331,46 @@ class _Qwen4BatchedExecutionDriver:
                 return True
         return False
 
+    def _active_cache_is_paged(self) -> bool:
+        return bool(
+            self._active_cache
+            and any(getattr(e, "is_paged", False) for e in self._active_cache)
+        )
+
+    def _cohort_marked_paged(self, ids: Sequence[int]) -> bool:
+        for sid in ids:
+            live_slot = self._live_slots.get(int(sid))
+            meta = getattr(live_slot, "metadata", None) if live_slot is not None else None
+            if isinstance(meta, Mapping) and bool(meta.get("_qwen4_paged_cohort")):
+                return True
+        return False
+
+    def _scheduler_obj(self) -> Any | None:
+        return getattr(getattr(self.state, "v3_scheduler", None), "scheduler", None)
+
+    def _sync_scheduler_layout_state(self, ids: Sequence[int], *, is_paged: bool) -> None:
+        sched = self._scheduler_obj()
+        sync_fn = getattr(sched, "sync_qwen4_driver_layout", None)
+        if callable(sync_fn):
+            sync_fn(ids, is_paged=is_paged)
+            return
+        if is_paged and len(ids) >= 2:
+            for sid in ids:
+                sl = self._live_slots.get(int(sid))
+                meta = getattr(sl, "metadata", None) if sl is not None else None
+                if isinstance(meta, dict):
+                    meta["_qwen4_paged_cohort"] = True
+
+    def _can_convert_active_to_contiguous(self, ids: Sequence[int]) -> bool:
+        """Guard paged->contiguous conversion before allocating rectangular KV buffers."""
+        if len(ids) < 2:
+            return True
+        sched = self._scheduler_obj()
+        guard_fn = getattr(sched, "can_convert_qwen4_to_contiguous", None)
+        if callable(guard_fn):
+            return bool(guard_fn(ids))
+        return True
+
     def _retain_cohort(self, ids: tuple[int, ...], *, park: bool = False) -> None:
         """Detach paused rows and settle the replacement before crediting memory."""
         from mtplx.models.qwen4_exp import drop_qwen4_batch_slots, extract_qwen4_slot_cache
@@ -38354,17 +38394,28 @@ class _Qwen4BatchedExecutionDriver:
         if ids:
             keep = [old_ids.index(sid) for sid in ids]
             limits = self._cohort_limits(ids)
+            was_paged = self._active_cache_is_paged()
             allow_paged = len(ids) >= 2 and not self._cohort_wants_contiguous_for_mtp(ids)
+            if not allow_paged and len(ids) >= 2 and was_paged:
+                if not self._can_convert_active_to_contiguous(ids):
+                    allow_paged = True
+                    self._active_mtp_cache = None
             self._active_cache = drop_qwen4_batch_slots(
                 self._active_cache, keep, paged=None if allow_paged else False, **limits
             )
-            if self._active_mtp_cache is not None:
+            if self._active_mtp_cache is not None and not self._active_cache_is_paged():
                 self._active_mtp_cache = drop_qwen4_batch_slots(
                     self._active_mtp_cache, keep, paged=False, **limits
                 )
+            elif self._active_cache_is_paged():
+                self._active_mtp_cache = None
         else:
             self._active_cache = self._active_mtp_cache = None
         self._active_slot_ids = ids
+        if ids and not park:
+            self._sync_scheduler_layout_state(ids, is_paged=self._active_cache_is_paged())
+        elif ids and self._active_cache_is_paged():
+            self._sync_scheduler_layout_state(ids, is_paged=True)
         # Lazy gathers alone keep the complete source batch alive.
         self._materialize_cache_leaves(detached + (self._active_cache or []), self._active_mtp_cache)
 
@@ -38453,13 +38504,16 @@ class _Qwen4BatchedExecutionDriver:
 
         if self._active_cache is not None and self._active_slot_ids == req_ids:
             if self._active_mtp_cache is None and self._cohort_has_mtp(req_ids):
-                if any(getattr(e, "is_paged", False) for e in self._active_cache):
+                if self._active_cache_is_paged():
+                    if not self._can_convert_active_to_contiguous(req_ids):
+                        return
                     self._active_cache = drop_qwen4_batch_slots(
                         self._active_cache,
                         list(range(len(req_ids))),
                         paged=False,
                         **self._cohort_limits(req_ids),
                     )
+                    self._sync_scheduler_layout_state(req_ids, is_paged=False)
                 mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
                 self._active_mtp_cache = merge_qwen4_caches(
                     mtp_caches, paged=False, **self._cohort_limits(req_ids)
@@ -38468,6 +38522,13 @@ class _Qwen4BatchedExecutionDriver:
 
         limits = self._cohort_limits(req_ids)
         allow_paged_req = len(req_ids) >= 2 and not self._cohort_wants_contiguous_for_mtp(req_ids)
+        cohort_is_paged = len(req_ids) >= 2 and (
+            self._active_cache_is_paged() or self._cohort_marked_paged(req_ids)
+        )
+        if not allow_paged_req and cohort_is_paged:
+            if not self._can_convert_active_to_contiguous(req_ids):
+                allow_paged_req = True
+        paged_arg = False if not allow_paged_req else (True if cohort_is_paged else None)
         if not self._active_slot_ids and req_ids:
             self._cohort_epoch += 1
 
@@ -38478,7 +38539,7 @@ class _Qwen4BatchedExecutionDriver:
             # Fast shrink: every requested slot is already in the active batch.
             if req_set.issubset(old_set):
                 self._retain_cohort(req_ids, park=True)
-                if self._active_mtp_cache is None:
+                if self._active_mtp_cache is None and not self._active_cache_is_paged():
                     if self._cohort_has_mtp(req_ids):
                         mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
                         self._active_mtp_cache = merge_qwen4_caches(
@@ -38495,16 +38556,22 @@ class _Qwen4BatchedExecutionDriver:
                 and all(sid in self._slot_single_caches for sid in req_ids[len(old_ids) :])
             ):
                 joining = req_ids[len(old_ids) :]
+                if allow_paged_req and not self._active_cache_is_paged():
+                    self._attach_cow_pages_to_active_batch(old_ids)
                 for sid in joining:
                     self._attach_leader_published_cow_pages(sid)
                 new_caches = [self._slot_single_caches.pop(sid) for sid in joining]
                 self._active_cache = append_qwen4_slot_caches(
                     self._active_cache,
                     new_caches,
-                    paged=None if allow_paged_req else False,
+                    paged=paged_arg,
                     **limits,
                 )
-                if self._active_mtp_cache is not None:
+                now_paged = self._active_cache_is_paged()
+                if now_paged:
+                    self._active_mtp_cache = None
+                    self._sync_scheduler_layout_state(req_ids, is_paged=True)
+                elif self._active_mtp_cache is not None:
                     if (
                         self._has_mtp()
                         and all(self._slot_live_for_mtp(old_sid) for old_sid in old_ids)
@@ -38547,6 +38614,8 @@ class _Qwen4BatchedExecutionDriver:
                     )
                 else:
                     self._prune_unaligned_private_mtp(req_ids)
+                if not now_paged and not allow_paged_req:
+                    self._sync_scheduler_layout_state(req_ids, is_paged=False)
                 self._active_slot_ids = req_ids
                 return
 
@@ -38557,16 +38626,23 @@ class _Qwen4BatchedExecutionDriver:
             self._attach_leader_published_cow_pages(sid)
         caches = [self._slot_single_caches.pop(sid) for sid in req_ids]
         self._active_cache = merge_qwen4_caches(
-            caches, paged=None if allow_paged_req else False, **limits
+            caches, paged=paged_arg, **limits
         )
-        if self._cohort_has_mtp(req_ids):
+        now_paged = self._active_cache_is_paged()
+        if now_paged:
+            self._active_mtp_cache = None
+            self._sync_scheduler_layout_state(req_ids, is_paged=True)
+        elif self._cohort_has_mtp(req_ids):
             mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
             self._active_mtp_cache = merge_qwen4_caches(
                 mtp_caches, paged=False, **limits
             )
+            self._sync_scheduler_layout_state(req_ids, is_paged=False)
         else:
             self._prune_unaligned_private_mtp(req_ids)
             self._active_mtp_cache = None
+            if not allow_paged_req:
+                self._sync_scheduler_layout_state(req_ids, is_paged=False)
         self._active_slot_ids = req_ids
 
     @staticmethod
@@ -38631,6 +38707,8 @@ class _Qwen4BatchedExecutionDriver:
                 if vkeys is None or len(vkeys) < plen:
                     return None
                 return tuple(vkeys[:plen])
+            if type(prefix_ids) is tuple:
+                return prefix_ids
             return tuple(int(t) for t in prefix_ids)
         if bool(getattr(slot, "has_image_history", False)):
             pixel_fps = [
@@ -38640,6 +38718,8 @@ class _Qwen4BatchedExecutionDriver:
             ]
             if not pixel_fps:
                 return None
+        if type(prefix_ids) is tuple:
+            return prefix_ids
         return tuple(int(t) for t in prefix_ids)
 
     def _leader_should_publish_cow(
@@ -38878,7 +38958,7 @@ class _Qwen4BatchedExecutionDriver:
             "matched_prefix_tokens": int(matched_tokens),
             "prefix_tokens": plen,
             "page_size": pg,
-            "token_keys": tuple(keys[:plen]),
+            "token_keys": keys if (type(keys) is tuple and len(keys) == plen) else tuple(keys[:plen]),
             "has_vision": bool(vision is not None),
             "policy_scope": self._cow_policy_scope_for_slot(slot),
             "model_recurrent": tuple(model_recurrent),
@@ -39268,44 +39348,63 @@ class _Qwen4BatchedExecutionDriver:
             _reject()
             return None
 
-    def _attach_leader_published_cow_pages(self, sid: int) -> None:
-        """Bind a leader slot's published immutable COW page keys onto its single cache."""
-        from mtplx.models.qwen4_exp import PagedQSAPage, QSACache
+    def _extract_slot_cow_pages_by_layer(
+        self, sid: int
+    ) -> tuple[dict[int, list[Any]], dict[int, list[Any]], int] | None:
+        """Resolve full immutable COW prefix pages owned or restored by ``sid``."""
+        from mtplx.models.qwen4_exp import PagedQSAPage
 
         slot = self._live_slots.get(sid)
         if slot is None:
-            return
+            return None
         meta = getattr(slot, "metadata", None)
-        pub = meta.get("_published_cow_checkpoint") if isinstance(meta, Mapping) else None
-        if pub is None:
-            return
-        cache = self._slot_single_caches.get(sid)
-        if cache is None:
-            return
-        cid = int(pub.checkpoint_id)
-        pg = int(pub.page_size_tokens)
+        ckpt = None
+        private_pages: Mapping[int, Any] | None = None
+        if isinstance(meta, Mapping):
+            pub = meta.get("_published_cow_checkpoint")
+            pub_lease = meta.get("_published_cow_lease")
+            if pub is not None and (pub_lease is None or not getattr(pub_lease, "released", True)):
+                ckpt = pub
+        if ckpt is None:
+            cow_view = getattr(slot, "cow_view", None)
+            lease = getattr(cow_view, "lease", None) if cow_view is not None else None
+            if (
+                lease is not None
+                and not getattr(lease, "released", True)
+                and isinstance(meta, Mapping)
+                and bool(meta.get("cow_prefix_hit"))
+            ):
+                ckpt = lease.checkpoint
+                private_pages = getattr(cow_view, "_private_pages", None) or {}
+        if ckpt is None:
+            return None
+        cid = int(ckpt.checkpoint_id)
+        pg = int(ckpt.page_size_tokens)
         by_layer: dict[int, list[PagedQSAPage]] = {}
         mtp_by_layer: dict[int, list[PagedQSAPage]] = {}
-        for sp in pub.pages:
+        for sp in ckpt.pages:
+            if private_pages and int(sp.page_index) in private_pages:
+                break
             pl = sp.read()
             if not isinstance(pl, Mapping) or pl.get("kind") != "qwen4_qsa_pages_v1":
-                return
+                return None
             vtok = int(pl.get("valid_tokens", 0) or 0)
             mvtok = int(pl.get("mtp_valid_tokens", 0) or 0)
-            if vtok == pg:
-                for layer_idx, k_sl, v_sl, r_sl, p_sl in pl.get("model_layers", ()):
-                    if p_sl is not None:
-                        by_layer.setdefault(int(layer_idx), []).append(
-                            PagedQSAPage(
-                                key=(cid, int(sp.physical_page_id)),
-                                page_size=pg,
-                                valid_tokens=pg,
-                                keys=k_sl,
-                                values=v_sl,
-                                raw_keys=r_sl,
-                                pooled=p_sl,
-                            )
+            if vtok != pg:
+                break
+            for layer_idx, k_sl, v_sl, r_sl, p_sl in pl.get("model_layers", ()):
+                if p_sl is not None:
+                    by_layer.setdefault(int(layer_idx), []).append(
+                        PagedQSAPage(
+                            key=(cid, int(sp.physical_page_id)),
+                            page_size=pg,
+                            valid_tokens=pg,
+                            keys=k_sl,
+                            values=v_sl,
+                            raw_keys=r_sl,
+                            pooled=p_sl,
                         )
+                    )
             if mvtok == pg:
                 for layer_idx, mk_sl, mv_sl, mr_sl, mp_sl in pl.get("mtp_layers", ()):
                     if mp_sl is not None:
@@ -39320,6 +39419,52 @@ class _Qwen4BatchedExecutionDriver:
                                 pooled=mp_sl,
                             )
                         )
+        if not by_layer and not mtp_by_layer:
+            return None
+        return by_layer, mtp_by_layer, pg
+
+    def _attach_cow_pages_to_active_batch(self, active_ids: Sequence[int]) -> None:
+        """Ensure active slots in a contiguous BatchedQSACache carry their COW prefix pages."""
+        from mtplx.models.qwen4_exp import BatchedQSACache
+
+        if not self._active_cache or self._active_cache_is_paged():
+            return
+        for idx, sid in enumerate(active_ids):
+            needs_attach = any(
+                isinstance(entry, BatchedQSACache)
+                and not entry.is_paged
+                and not entry._valid_slot_cow_pages(idx)
+                for entry in self._active_cache
+            )
+            if not needs_attach:
+                continue
+            resolved = self._extract_slot_cow_pages_by_layer(int(sid))
+            if resolved is None:
+                continue
+            by_layer, _, pg = resolved
+            for layer_idx, entry in enumerate(self._active_cache):
+                if (
+                    isinstance(entry, BatchedQSACache)
+                    and not entry.is_paged
+                    and idx < len(entry._slot_cow_prefix_pages)
+                    and not entry._valid_slot_cow_pages(idx)
+                ):
+                    pages = by_layer.get(layer_idx)
+                    if pages and int(entry.offsets[idx]) >= len(pages) * pg:
+                        entry._slot_cow_prefix_pages[idx] = tuple(pages)
+                        entry._slot_cow_prefix_pages[idx] = entry._valid_slot_cow_pages(idx) or None
+
+    def _attach_leader_published_cow_pages(self, sid: int) -> None:
+        """Bind a slot's published or leased immutable COW page keys onto its single cache."""
+        from mtplx.models.qwen4_exp import QSACache
+
+        cache = self._slot_single_caches.get(sid)
+        if cache is None:
+            return
+        resolved = self._extract_slot_cow_pages_by_layer(sid)
+        if resolved is None:
+            return
+        by_layer, mtp_by_layer, pg = resolved
         for layer_idx, entry in enumerate(cache):
             if isinstance(entry, QSACache) and not entry._cow_prefix_pages:
                 pages = by_layer.get(layer_idx)
@@ -39778,6 +39923,7 @@ class _Qwen4BatchedExecutionDriver:
                                     saved_cow_view.close()
                                 except Exception:
                                     pass
+                                slot.metadata.pop("_cow_pending_prefix_tokens", None)
                                 cow_cand_len = 0
                             else:
                                 slot.cow_view = saved_cow_view
@@ -39986,6 +40132,11 @@ class _Qwen4BatchedExecutionDriver:
                         slot.metadata["session_cache_hit"] = True
                         slot.metadata["session_cache_source"] = "cow_prefix"
                         slot.metadata["session_restore_mode"] = "cow_paged"
+                        slot.metadata.pop("_cow_pending_prefix_tokens", None)
+                        sched_obj = self._scheduler_obj()
+                        confirm_fn = getattr(sched_obj, "confirm_qwen4_cow_validated", None)
+                        if callable(confirm_fn):
+                            confirm_fn(slot)
                         coalesced_pending = int(
                             slot.metadata.pop("_cow_coalesced_pending_tokens", 0) or 0
                         )
@@ -40007,6 +40158,7 @@ class _Qwen4BatchedExecutionDriver:
                 # capacity + growth_guard BEFORE falling back to unshared/cold buffers!
                 if cache is None and cow_was_rejected:
                     slot.metadata.pop("_cow_coalesced_pending_tokens", None)
+                    slot.metadata.pop("_cow_pending_prefix_tokens", None)
                     if not self._recheck_cow_fallback_capacity(slot):
                         slot.metadata["memory_stop"] = {
                             "reason": "qwen4_cow_fallback_refused",
@@ -40042,6 +40194,7 @@ class _Qwen4BatchedExecutionDriver:
 
             if cache is None:
                 slot.metadata.pop("_cow_coalesced_pending_tokens", None)
+                slot.metadata.pop("_cow_pending_prefix_tokens", None)
                 cache = self.model.make_cache()
                 self._slot_single_caches[sid] = cache
                 if slot_has_mtp:

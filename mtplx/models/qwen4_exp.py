@@ -7128,6 +7128,32 @@ class BatchedQSACache:
         self.indexer_budget: int = 0
         self.rope_delta: Optional[mx.array] = None
         self._vision_rows = None
+        self._slot_cow_prefix_pages: list[Optional[tuple[Any, ...]]] = [None] * b
+
+    def _valid_slot_cow_pages(self, slot_idx: int) -> tuple[Any, ...]:
+        """Return still-valid full immutable COW prefix pages retained for ``slot_idx``."""
+        if not (0 <= slot_idx < len(self._slot_cow_prefix_pages)):
+            return ()
+        raw = self._slot_cow_prefix_pages[slot_idx]
+        if not raw:
+            return ()
+        off = int(self.offsets[slot_idx])
+        nb = min(int(self.pooled_lens[slot_idx]), off // self.ratio)
+        valid: list[Any] = []
+        for p in raw:
+            pg = int(p.page_size)
+            if pg <= 0 or (pg % self.ratio) != 0:
+                break
+            bpp = pg // self.ratio
+            if (
+                int(p.valid_tokens) == pg
+                and (len(valid) + 1) * pg <= off
+                and (len(valid) + 1) * bpp <= nb
+            ):
+                valid.append(p)
+            else:
+                break
+        return tuple(valid)
 
     def _bind_vision_rows(self, rows) -> None:
         # Prompt tables are immutable. Keep only references across joins,
@@ -7252,6 +7278,8 @@ class BatchedQSACache:
             if t > 0:
                 self.offsets[b] = max(0, self.offsets[b] - t)
                 self.pooled_lens[b] = min(self.pooled_lens[b], self.offsets[b] // self.ratio)
+                if b < len(self._slot_cow_prefix_pages) and self._slot_cow_prefix_pages[b]:
+                    self._slot_cow_prefix_pages[b] = self._valid_slot_cow_pages(b) or None
 
     def is_trimmable(self) -> bool:
         return True
@@ -7306,6 +7334,16 @@ class BatchedQSACache:
         batch.values = merge("values", batch.offsets, cap)
         batch.raw_keys = merge("raw_keys", batch.offsets, cap)
         batch.pooled = merge("pooled", batch.pooled_lens, cap // ratio)
+        if existing is not None and not isinstance(existing, PagedBatchedQSACache):
+            for b_prev in range(previous):
+                valid_prev = existing._valid_slot_cow_pages(b_prev)
+                if valid_prev:
+                    batch._slot_cow_prefix_pages[b_prev] = valid_prev
+        for i, c in enumerate(caches, previous):
+            raw_cow = getattr(c, "_cow_prefix_pages", None)
+            if raw_cow:
+                batch._slot_cow_prefix_pages[i] = tuple(raw_cow)
+                batch._slot_cow_prefix_pages[i] = batch._valid_slot_cow_pages(i) or None
         return batch
 
     def _batch_cap(self, reserved: int, verify_width: int) -> int:
@@ -7342,6 +7380,9 @@ class BatchedQSACache:
             out.pooled_len = nb
             out.pooled_f32_t = None
         out.indexer_budget = self.indexer_budget
+        cow_pages = self._valid_slot_cow_pages(idx)
+        if cow_pages:
+            out._cow_prefix_pages = cow_pages
         return out
 
     def drop_slots(
@@ -7372,6 +7413,10 @@ class BatchedQSACache:
             out.raw_keys = mx.take(self.raw_keys[:, :cap], idx_arr, axis=0)
         if self.pooled is not None:
             out.pooled = mx.take(self.pooled[:, :cap // self.ratio], idx_arr, axis=0)
+        for new_i, old_i in enumerate(keep):
+            cow_pages = self._valid_slot_cow_pages(old_i)
+            if cow_pages:
+                out._slot_cow_prefix_pages[new_i] = cow_pages
         return out
 
     def append_single_caches(
@@ -7385,7 +7430,7 @@ class BatchedQSACache:
 
         if not new_caches:
             return self
-        if paged is True or (paged is None and _should_use_paged_qsa(new_caches)):
+        if paged is True or (paged is None and _should_use_paged_qsa(new_caches, existing=self)):
             return PagedBatchedQSACache.from_single_caches(new_caches, existing=self, **limits)
         return BatchedQSACache.from_single_caches(new_caches, existing=self, **limits)
 
@@ -7958,9 +8003,27 @@ class PagedBatchedQSACache(BatchedQSACache):
                 seen_shared.update(out._shared_key_to_pid.keys())
                 needed_pages = out._pool_used - len(out._free_pages)
             else:
+                bpp_prev = out.bpp
                 for b_prev in range(previous):
                     off_p = int(existing.offsets[b_prev])
-                    needed_pages += (off_p + pg - 1) // pg if off_p > 0 else 1
+                    nb_p = min(int(existing.pooled_lens[b_prev]), off_p // ratio)
+                    shared_p = existing._valid_slot_cow_pages(b_prev)
+                    n_shared_p = 0
+                    for p in shared_p:
+                        if (
+                            int(p.page_size) == pg
+                            and int(p.valid_tokens) == pg
+                            and (n_shared_p + 1) * pg <= off_p
+                            and (n_shared_p + 1) * bpp_prev <= nb_p
+                        ):
+                            if p.key not in seen_shared:
+                                seen_shared.add(p.key)
+                                needed_pages += 1
+                            n_shared_p += 1
+                        else:
+                            break
+                    total_p = (off_p + pg - 1) // pg if off_p > 0 else 1
+                    needed_pages += max(0, total_p - n_shared_p)
 
         bpp = out.bpp
         for src in caches:
@@ -8097,6 +8160,9 @@ class PagedBatchedQSACache(BatchedQSACache):
                     out.pooled_len = nb
                     out.pooled_f32_t = None
         out.indexer_budget = self.indexer_budget
+        cow_pages = self._valid_slot_cow_pages(idx)
+        if cow_pages:
+            out._cow_prefix_pages = cow_pages
         return out
 
     def drop_slots(
@@ -8238,19 +8304,30 @@ def _drop_arrays_cache_slots(cache: ArraysCache, keep_indices: Sequence[int]) ->
 
 
 def _should_use_paged_qsa(
-    caches: Sequence[QSACache], *, paged: Optional[bool] = None
+    caches: Sequence[QSACache],
+    *,
+    existing: Optional[BatchedQSACache] = None,
+    paged: Optional[bool] = None,
 ) -> bool:
     if paged is not None:
         return bool(paged)
-    if len(caches) < 2:
+    existing_count = existing.batch_size if existing is not None else 0
+    if existing_count + len(caches) < 2:
         return False
+    if isinstance(existing, PagedBatchedQSACache):
+        return True
     seen_keys: set[tuple[int, int]] = set()
-    for c in caches:
-        for p in getattr(c, "_cow_prefix_pages", None) or ():
-            key = p.key
-            if key in seen_keys:
+    if existing is not None:
+        for b_prev in range(existing.batch_size):
+            slot_keys = {p.key for p in existing._valid_slot_cow_pages(b_prev)}
+            if slot_keys & seen_keys:
                 return True
-            seen_keys.add(key)
+            seen_keys.update(slot_keys)
+    for c in caches:
+        slot_keys = {p.key for p in (getattr(c, "_cow_prefix_pages", None) or ())}
+        if slot_keys & seen_keys:
+            return True
+        seen_keys.update(slot_keys)
     return False
 
 
@@ -8321,18 +8398,10 @@ def drop_qwen4_batch_slots(
     out: list[Any] = []
     for entry in batched_cache:
         if isinstance(entry, PagedBatchedQSACache):
-            stay_paged = paged is True
-            if paged is None and len(keep) >= 2:
-                # Stay paged only if at least one physical page remains shared across >= 2 survivors.
-                seen_pids: set[int] = set()
-                for idx_b in keep:
-                    for pid in entry._slot_pages[idx_b]:
-                        if pid in seen_pids:
-                            stay_paged = True
-                            break
-                        seen_pids.add(pid)
-                    if stay_paged:
-                        break
+            # Keep an already-paged multi-lane cohort paged across cancellations
+            # and shrinks (len(keep) >= 2) unless contiguous layout was explicitly
+            # requested (paged=False); collapse back to contiguous only for solo B=1.
+            stay_paged = paged is True or (paged is None and len(keep) >= 2)
             if stay_paged:
                 out.append(entry.drop_slots(keep, **limits))
             else:

@@ -1559,3 +1559,205 @@ def test_r1_p1_4_5_6_bypass_scope_vision_bank_priority_single_credit_and_sub_ms_
     assert payload_digest(mx.array([0x3F80], dtype=mx.uint16).view(mx.bfloat16)) != payload_digest(
         mx.array([0x3F81], dtype=mx.uint16).view(mx.bfloat16)
     )
+
+
+def test_r2_p0_1_staggered_ar_join_and_cancel_shrink_layout_pricing_parity() -> None:
+    """Staggered AR joins and cancellation shrinks keep physical layout and capacity pricing 1:1."""
+    import time
+    from mtplx.batching.cow_prefix import _fast_seal_digest, _freeze_and_seal_fast
+    from mtplx.batching.v3_scheduler import Qwen4ConcurrentBatchCoordinator
+    from mtplx.server.openai import _Qwen4BatchedExecutionDriver
+
+    cfg = _qwen4_35b_profile()
+    profile = ModelMemoryProfile(
+        config=cfg,
+        model_weights_bytes=22 * GIB,
+        compute_mode="lossless",
+        has_mtp=True,
+    )
+    dev = device_work_profile_for_chip("Apple M5 Max")
+    scfg = V3SchedulerConfig.from_memory_plan(
+        ram_gb=128,
+        model_profile=profile,
+        context_len=32_768,
+        device_profile=dev,
+        enable_cow_prefix=True,
+    )
+    guard_calls: list[tuple[int, str]] = []
+
+    def _fits(peak: int, slot: Any) -> bool:
+        guard_calls.append((int(peak), str(slot.request_id)))
+        return peak <= scfg.total_kv_budget_bytes
+
+    cap = Qwen4BatchCapacity.from_plan(scfg, cfg, 1_048_576, growth_guard=_fits)
+    assert isinstance(cap, Qwen4PagedCapacity)
+
+    class _TinyARModel:
+        model = SimpleNamespace(fa_idx=0, _last_widened=None, _ple_stage_idxs=())
+        mtp = None
+
+        def make_cache(self) -> list[Any]:
+            return [QSACache(4)]
+
+        def __call__(self, x: mx.array, cache: list[Any]) -> mx.array:
+            q = cache[0]
+            if isinstance(q, BatchedQSACache):
+                a = mx.ones((q.batch_size, 1, 1, 1), dtype=mx.bfloat16)
+                q.write_raw_batched(a[:, 0])
+                q.update_kv_batched(a, a)
+                mx.eval(
+                    *(
+                        [q.k_pages, q.v_pages, q.raw_pages]
+                        if q.is_paged
+                        else [q.keys, q.values, q.raw_keys]
+                    )
+                )
+            else:
+                n = q.offset + x.shape[1]
+                a = mx.ones((1, 1, n, 1), dtype=mx.bfloat16)
+                q.state = (a, a, a[:, 0], a[:, 0, : n // 4])
+            return mx.broadcast_to(mx.array([0.0, 0.0, 1.0, 0.0]), (*x.shape, 4))
+
+    def _setup() -> tuple[V3ContinuousScheduler, _Qwen4BatchedExecutionDriver]:
+        guard_calls.clear()
+        tiny = _TinyARModel()
+        st = SimpleNamespace(
+            model=tiny,
+            lm=tiny,
+            runtime=None,
+            sessions=None,
+            allow_swap=False,
+            v3_scheduler=None,
+            args=SimpleNamespace(generation_mode="ar"),
+        )
+        dr = _Qwen4BatchedExecutionDriver(st, tiny, tiny)
+        hooks = Qwen4ConcurrentBatchCoordinator(
+            prefill_fn=dr.prefill_fn,
+            batched_decode_fn=dr.batched_decode_fn,
+            free_slot_state_fn=dr.free_slot_state_fn,
+        )
+        sched = V3ContinuousScheduler(config=scfg, hooks=hooks, release_slot_fn=dr.release_slot)
+        sched.qwen4_capacity = cap
+        st.v3_scheduler = SimpleNamespace(scheduler=sched)
+        return sched, dr
+
+    def _submit(sched: V3ContinuousScheduler, j: int, n: int, shared: bool) -> V3Slot:
+        tokens = ((1,) * 512 + (10 + j,) * (n - 512)) if shared else (10 + j,) * n
+        return sched.submit(
+            V3RequestSpec(
+                request_id=str(j),
+                prompt_ids=tokens,
+                verify_width=1,
+                max_tokens=4096,
+                shared_prefix_tokens=512 if shared else None,
+                metadata={
+                    "session_id": str(j),
+                    "sampler": None,
+                    "generation_kwargs": {
+                        "generation_mode": "ar",
+                        "session_bank": None,
+                        "commit_prompt_prefix_to_bank": shared,
+                        "commit_final_state_to_bank": False,
+                    },
+                },
+            )
+        )
+
+    def _advance(sched: V3ContinuousScheduler, dr: _Qwen4BatchedExecutionDriver, width: int) -> None:
+        for _ in range(3000):
+            sched.step()
+            if len(dr._active_slot_ids) == width:
+                assert all(x.emitted_tokens and not x.error for x in sched._active.values())
+                return
+            if any(x.error for x in sched._finished.values()):
+                break
+        raise AssertionError([(x.request_id, x.phase, str(x.error)) for x in sched._finished.values()])
+
+    # 1. Staggered AR join: 131K leader followed one-by-one by 23 x 4K followers sharing 512 tokens.
+    s1, dr1 = _setup()
+    for j in range(24):
+        sl = _submit(s1, j, 131_072 if j == 0 else 4096, True)
+        _advance(s1, dr1, j + 1)
+        assert sl.prefix_restored_tokens == (512 if j else 0)
+        assert s1._reserved_bytes <= cap.budget_bytes
+        active_now = list(s1._active.values())
+        qsa = dr1._active_cache[0]
+        priced_paged = cap._uses_paged_layout(active_now)[0]
+        if j == 0:
+            assert not qsa.is_paged and not priced_paged
+        else:
+            assert qsa.is_paged and isinstance(qsa, PagedBatchedQSACache)
+            assert priced_paged is True
+            assert qsa.shared_page_count == 2
+            assert guard_calls[-1][0] <= cap.budget_bytes
+
+    # 2. Cancellation of last shared pair inside a 24-lane paged cohort (24 -> 23 -> 22 -> 1 -> 2).
+    s2, dr2 = _setup()
+    for i in range(8):
+        _submit(s2, i, 512, True)
+    _advance(s2, dr2, 8)
+    assert dr2._active_cache[0].is_paged
+    for i in range(6):
+        assert s2.cancel(str(i))
+    _advance(s2, dr2, 2)
+    assert dr2._active_cache[0].is_paged
+    for j in range(8, 30):
+        _submit(s2, j, 131_072 if j == 8 else 4096, False)
+        _advance(s2, dr2, j - 5)
+    assert dr2._active_cache[0].shared_page_count == 2
+    before_reserved = s2._reserved_bytes
+    assert before_reserved <= cap.budget_bytes
+
+    # Cancel lane 7: survivors (23 lanes: 1x 131K + 22x 4K/512) MUST stay paged with strictly lower reservation!
+    assert s2.cancel("7")
+    _advance(s2, dr2, 23)
+    assert dr2._active_cache[0].is_paged and isinstance(dr2._active_cache[0], PagedBatchedQSACache)
+    assert cap._uses_paged_layout(list(s2._active.values()))[0] is True
+    assert s2._reserved_bytes < before_reserved <= cap.budget_bytes
+
+    # Cancel lane 6 too (0 shared COW pages remain across 22 survivors): still stays paged & drops reservation!
+    reserved_23 = s2._reserved_bytes
+    assert s2.cancel("6")
+    _advance(s2, dr2, 22)
+    assert dr2._active_cache[0].is_paged and isinstance(dr2._active_cache[0], PagedBatchedQSACache)
+    assert cap._uses_paged_layout(list(s2._active.values()))[0] is True
+    assert s2._reserved_bytes < reserved_23 <= cap.budget_bytes
+
+    # Guard prevents unfunded paged -> contiguous conversion on the 22-lane ragged cohort.
+    assert s2.can_convert_qwen4_to_contiguous(dr2._active_slot_ids) is False
+
+    # Cancel down to 1 solo survivor (131K): cleanly collapses back to contiguous BatchedQSACache.
+    for k in range(9, 30):
+        assert s2.cancel(str(k))
+    _advance(s2, dr2, 1)
+    assert not dr2._active_cache[0].is_paged and type(dr2._active_cache[0]) is BatchedQSACache
+    assert cap._uses_paged_layout(list(s2._active.values()))[0] is False
+    assert s2._reserved_bytes <= cap.budget_bytes
+
+    # Subsequent unrelated follower on that solo survivor prices rectangularly and stays contiguous.
+    _submit(s2, 99, 4096, False)
+    _advance(s2, dr2, 2)
+    assert not dr2._active_cache[0].is_paged and type(dr2._active_cache[0]) is BatchedQSACache
+    assert cap._uses_paged_layout(list(s2._active.values()))[0] is False
+    assert s2._reserved_bytes <= cap.budget_bytes
+
+    # 3. Staggered join on the real miniature BF16 QSA attention fixture (8 x 600 tokens, 512 shared).
+    s3, dr3, _ = _make_mini_driver_env()
+    shared_512 = tuple((i * 11 + 5) % 400 + 1 for i in range(512))
+    for j in range(8):
+        prompt = shared_512 + tuple(((j + 3) * 19 + k) % 400 + 1 for k in range(88))
+        sl = s3.submit(_driver_spec(f"stag-bf16-{j}", prompt, sfx=512, out=16))
+        _advance(s3, dr3, j + 1)
+        assert sl.prefix_restored_tokens == (512 if j else 0)
+        if j >= 1:
+            assert dr3._active_cache[0].is_paged
+            assert dr3._active_cache[0].shared_page_count == 2
+
+    # 4. Bulk integer tuple sealing stays fast at 128K and matches _fast_seal_digest identically.
+    toks_128k = tuple(i % 1000 for i in range(131_072))
+    t0 = time.perf_counter()
+    frozen, nbytes, seal_hex, has_mut = _freeze_and_seal_fast({"token_keys": toks_128k})
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 25.0, f"128K token_keys seal too slow: {elapsed_ms:.2f} ms"
+    assert has_mut is False and nbytes == 131_072 * 8
+    assert _fast_seal_digest(frozen) == seal_hex

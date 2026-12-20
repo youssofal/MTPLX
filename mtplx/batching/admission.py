@@ -236,6 +236,24 @@ class Qwen4BatchCapacity:
             replacement = max(replacement + serial_rows, live + 2 * serial_rows)
         return max(replacement, completion) * self.bytes_per_row + (len(slots) + int(serial)) * self.fixed_bytes
 
+    def transition_peak(
+        self,
+        before_slots: list[Any],
+        after_slots: list[Any],
+        *,
+        serial: bool = False,
+        serial_rows: int = 0,
+        draining: Any = None,
+    ) -> int:
+        """Peak bytes during a cohort membership or layout transition."""
+        del before_slots
+        return self.peak(
+            after_slots,
+            serial=serial,
+            serial_rows=serial_rows,
+            draining=draining,
+        )
+
 
 @dataclass(frozen=True)
 class Qwen4PagedCapacity(Qwen4BatchCapacity):
@@ -300,7 +318,7 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
         return shared_keys, private_pages, total_pages
 
     def _uses_paged_layout(self, slots: list[Any]) -> tuple[bool, set[tuple[int, int]]]:
-        """True iff the driver will build ``PagedBatchedQSACache`` for ``slots``."""
+        """True iff the driver will build or retain ``PagedBatchedQSACache`` for ``slots``."""
         if len(slots) < 2:
             return False, set()
         # Speculative MTP cohorts execute on contiguous BatchedQSACache for native
@@ -313,7 +331,17 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
             for k in s_keys:
                 key_counts[k] = key_counts.get(k, 0) + 1
         shared = {k for k, cnt in key_counts.items() if cnt >= 2}
-        return bool(shared), shared
+        if shared:
+            return True, shared
+        # Keep an already-paged multi-lane non-speculative cohort paged across
+        # cancellations/shrinks so surviving lanes never rebuild an unfunded rectangle.
+        if any(
+            isinstance(getattr(s, "metadata", None), dict)
+            and bool(s.metadata.get("_qwen4_paged_cohort"))
+            for s in slots
+        ):
+            return True, set()
+        return False, set()
 
     def slot_reserved_bytes(self, slot: Any) -> int:
         pg = max(4, int(self.page_size_tokens))
@@ -401,3 +429,57 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
         elif serial:
             replacement = max(replacement + serial_rows, live_rows + 2 * serial_rows)
         return max(replacement, completion) * self.bytes_per_row + (len(slots) + int(serial)) * self.fixed_bytes
+
+    def transition_peak(
+        self,
+        before_slots: list[Any],
+        after_slots: list[Any],
+        *,
+        serial: bool = False,
+        serial_rows: int = 0,
+        draining: Any = None,
+    ) -> int:
+        """Price steady-state peak plus old/new layout overlap across contiguous<->paged switches."""
+        after_peak = self.peak(
+            after_slots,
+            serial=serial,
+            serial_rows=serial_rows,
+            draining=draining,
+        )
+        if not before_slots or not after_slots or draining is not None:
+            return after_peak
+        was_paged, _ = self._uses_paged_layout(before_slots)
+        will_be_paged, after_shared = self._uses_paged_layout(after_slots)
+        if was_paged == will_be_paged:
+            return after_peak
+        pg = max(4, int(self.page_size_tokens))
+        if not was_paged and will_be_paged:
+            old_rows = len(before_slots) * max(
+                (int(getattr(s, "reserved_tokens", 0) or 0) for s in before_slots),
+                default=0,
+            )
+            _, new_shared, new_priv = self._dedup_rows(after_slots)
+            new_slack = min(max(len(after_slots), 4), 16)
+            new_handoff = max(
+                (len(self._slot_pages(s)[0] & after_shared) for s in after_slots),
+                default=0,
+            )
+            new_rows = (new_shared + new_priv + new_slack + new_shared + new_handoff) * pg
+        else:
+            _, old_shared, old_priv = self._dedup_rows(before_slots)
+            old_slack = min(max(len(before_slots), 4), 16)
+            old_rows = (old_shared + old_priv + old_slack + old_shared) * pg
+            new_rows = len(after_slots) * max(
+                (int(getattr(s, "reserved_tokens", 0) or 0) for s in after_slots),
+                default=0,
+            )
+        overlap_rows = old_rows + new_rows
+        if serial and not serial_rows:
+            overlap_rows += 2 * self.context_rows
+        elif serial:
+            overlap_rows += serial_rows
+        overlap_bytes = (
+            overlap_rows * self.bytes_per_row
+            + (len(after_slots) + int(serial)) * self.fixed_bytes
+        )
+        return max(after_peak, overlap_bytes)

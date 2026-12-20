@@ -20,11 +20,13 @@ module load time) so CPU admission tests and server components import cleanly.
 
 from __future__ import annotations
 
+import array
 from collections import OrderedDict
 import copy
 from dataclasses import dataclass, field
 import hashlib
 import struct
+import sys
 import threading
 import time
 from types import MappingProxyType
@@ -59,10 +61,17 @@ def compute_token_prefix_hash(
     identical surrogate token IDs but different pixel payloads hash distinctly.
     """
     hasher = hashlib.sha256()
-    tokens = tuple(int(tok) for tok in token_ids)
-    hasher.update(struct.pack("<Q", len(tokens)))
-    if tokens:
-        hasher.update(struct.pack(f"<{len(tokens)}q", *tokens))
+    n_tok = len(token_ids)
+    hasher.update(struct.pack("<Q", n_tok))
+    if n_tok:
+        try:
+            buf = array.array("q", token_ids)
+            if sys.byteorder != "little":
+                buf.byteswap()
+            hasher.update(buf)
+        except (TypeError, OverflowError):
+            tokens = tuple(int(tok) for tok in token_ids)
+            hasher.update(struct.pack(f"<{len(tokens)}q", *tokens))
     hasher.update(struct.pack("<Q", len(media_fingerprints)))
     for fp in media_fingerprints:
         encoded = str(fp).encode("utf-8")
@@ -326,6 +335,21 @@ def payload_digest(value: Any) -> str:
 _PACK_QSA_ROW = struct.Struct("<qQQQQQ").pack
 
 
+def _fast_seal_int_tuple(val: tuple[Any, ...], parts: list[bytes]) -> tuple[int, bool]:
+    """Bulk-encode an immutable tuple of 64-bit ints in C via ``array('q')``."""
+    n = len(val)
+    if n < 8 or type(val[0]) is not int:
+        return 0, False
+    try:
+        buf = array.array("q", val)
+    except (TypeError, OverflowError):
+        return 0, False
+    if sys.byteorder != "little":
+        buf.byteswap()
+    parts.append(b"LI" + struct.pack("<I", n) + hashlib.sha256(buf).digest())
+    return 8 * n, True
+
+
 def _fast_seal_mlx_layer_rows(rows: tuple[Any, ...], parts: list[bytes]) -> tuple[int, bool]:
     """Fast flat-loop nbytes + immutable identity/version seal for QSA layer tuples.
 
@@ -461,6 +485,10 @@ def _freeze_and_seal_fast(value: Any) -> tuple[Any, int, str, bool]:
                 if ok:
                     return val, fast_nb
                 del parts[snap_len:]
+            elif len(val) >= 8 and type(val[0]) is int:
+                fast_nb, ok = _fast_seal_int_tuple(val, parts)
+                if ok:
+                    return val, fast_nb
             append(f"L{len(val)}:".encode("ascii"))
             total = 0
             out_items: list[Any] = []
@@ -557,6 +585,10 @@ def _fast_seal_digest(value: Any) -> str:
                 if ok:
                     return
                 del parts[snap_len:]
+            elif len(val) >= 8 and type(val[0]) is int:
+                _, ok = _fast_seal_int_tuple(val, parts)
+                if ok:
+                    return
             parts.append(f"L{len(val)}:".encode("ascii"))
             for item in val:
                 _walk(item)

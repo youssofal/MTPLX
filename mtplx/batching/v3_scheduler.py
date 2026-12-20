@@ -81,7 +81,12 @@ from ..memory_plan import (
     plan_unified_admission,
     recommended_max_lanes,
 )
-from .admission import QWEN4_SOLO_GROWTH_ROWS, Qwen4BatchCapacity, qwen4_capacity_rows
+from .admission import (
+    QWEN4_SOLO_GROWTH_ROWS,
+    Qwen4BatchCapacity,
+    Qwen4PagedCapacity,
+    qwen4_capacity_rows,
+)
 from .buckets import V3CohortKey
 from .cow_prefix import (
     CowPrefixStore,
@@ -1989,6 +1994,7 @@ _TRANSIENT_FINISHED_METADATA_KEYS: tuple[str, ...] = (
     "generation_kwargs",
     "_published_cow_checkpoint",
     "_published_cow_lease",
+    "_qwen4_paged_cohort",
 )
 _CANCELLED_OR_FAILED_METADATA_KEYS: tuple[str, ...] = (
     "_final_state",
@@ -2851,6 +2857,129 @@ class V3ContinuousScheduler:
         self._deferred_peak_bytes = peak if self._serial_peer and peak > budget else 0
         self._reserved_bytes = budget if self._deferred_peak_bytes else peak
 
+    def _sync_qwen4_paged_cohort_locked(
+        self, *, admitted_slot: V3Slot | None = None
+    ) -> None:
+        """Keep per-slot paged cohort flags aligned with Qwen4PagedCapacity layout."""
+        capacity = self.qwen4_capacity
+        if not isinstance(capacity, Qwen4PagedCapacity):
+            return
+        active = list(self._active.values())
+        if len(active) <= 1:
+            for s in active:
+                if isinstance(s.metadata, dict):
+                    s.metadata.pop("_qwen4_paged_cohort", None)
+            return
+        uses_paged, _ = capacity._uses_paged_layout(active)
+        if not uses_paged:
+            for s in active:
+                if isinstance(s.metadata, dict):
+                    s.metadata.pop("_qwen4_paged_cohort", None)
+            return
+        already_established = any(
+            s is not admitted_slot
+            and isinstance(s.metadata, dict)
+            and bool(s.metadata.get("_qwen4_paged_cohort"))
+            for s in active
+        )
+        unverified_only = (
+            not already_established
+            and admitted_slot is not None
+            and isinstance(admitted_slot.metadata, dict)
+            and bool(admitted_slot.metadata.get("_cow_pending_prefix_tokens"))
+        )
+        if already_established or not unverified_only:
+            for s in active:
+                if isinstance(s.metadata, dict):
+                    s.metadata["_qwen4_paged_cohort"] = True
+
+    def sync_qwen4_driver_layout(self, slot_ids: Sequence[int], *, is_paged: bool) -> None:
+        """Mirror committed driver QSA cache layout onto active slots under scheduler lock."""
+        with self._lock:
+            capacity = self.qwen4_capacity
+            if not isinstance(capacity, Qwen4PagedCapacity):
+                return
+            active = list(self._active.values())
+            if len(active) <= 1:
+                for s in active:
+                    if isinstance(s.metadata, dict):
+                        s.metadata.pop("_qwen4_paged_cohort", None)
+                self._refresh_qwen4_reservation_locked()
+                return
+            id_set = {int(i) for i in slot_ids}
+            if is_paged and len(id_set) >= 2:
+                for s in active:
+                    if isinstance(s.metadata, dict):
+                        s.metadata["_qwen4_paged_cohort"] = True
+            elif not is_paged and len(id_set) >= 2:
+                for s in active:
+                    if int(s.slot_id) in id_set and isinstance(s.metadata, dict):
+                        s.metadata.pop("_qwen4_paged_cohort", None)
+            self._refresh_qwen4_reservation_locked()
+
+    def confirm_qwen4_cow_validated(self, slot: V3Slot) -> None:
+        """Commit paged cohort state once a slot's COW checkpoint passes validation."""
+        with self._lock:
+            if isinstance(slot.metadata, dict):
+                slot.metadata.pop("_cow_pending_prefix_tokens", None)
+            self._sync_qwen4_paged_cohort_locked()
+            if self.qwen4_capacity is not None:
+                self._refresh_qwen4_reservation_locked()
+
+    def can_convert_qwen4_to_contiguous(self, slot_ids: Sequence[int]) -> bool:
+        """Guard any paged->contiguous layout conversion before allocating rectangular KV."""
+        with self._lock:
+            capacity = self.qwen4_capacity
+            if not isinstance(capacity, Qwen4PagedCapacity):
+                return True
+            id_set = {int(i) for i in slot_ids}
+            active = list(self._active.values())
+            target = [s for s in active if int(s.slot_id) in id_set]
+            if len(target) < 2:
+                return True
+            pg = max(4, int(capacity.page_size_tokens))
+            old_live_rows, old_shared, _ = capacity._dedup_rows(active)
+            old_slack = min(max(len(active), 4), 16)
+            old_pool_rows = old_live_rows + (old_slack + old_shared) * pg
+            rect_rows = len(target) * max(
+                (int(getattr(s, "reserved_tokens", 0) or 0) for s in target),
+                default=0,
+            )
+            overlap_rows = old_pool_rows + rect_rows
+            if self._serial_peer and not self._serial_rows:
+                overlap_rows += 2 * capacity.context_rows
+            elif self._serial_peer:
+                overlap_rows += self._serial_rows
+            overlap_peak = (
+                overlap_rows * capacity.bytes_per_row
+                + (len(active) + int(self._serial_peer)) * capacity.fixed_bytes
+            )
+            rect_peak = Qwen4BatchCapacity.peak(
+                capacity,
+                active,
+                serial=self._serial_peer,
+                serial_rows=self._serial_rows,
+                draining=self._draining,
+            )
+            need_peak = max(overlap_peak, rect_peak)
+            if need_peak > capacity.budget_bytes:
+                return False
+            if capacity.growth_guard is None:
+                return True
+            guard_peak = need_peak
+            if self._serial_peer:
+                unread = getattr(self.hooks, "suspended_solo_unread", 0)
+                pending = min(
+                    self._serial_rows or capacity.context_rows,
+                    unread + QWEN4_SOLO_GROWTH_ROWS,
+                )
+                guard_peak = max(
+                    guard_peak,
+                    Qwen4BatchCapacity.peak(capacity, active, draining=self._draining)
+                    + pending * capacity.bytes_per_row,
+                )
+            return bool(capacity.growth_guard(guard_peak, target[0]))
+
     def recheck_qwen4_slot_capacity(self, slot: V3Slot) -> bool:
         """Re-price and re-guard active Qwen4 capacity after a slot changes COW/bank layout."""
         with self._lock:
@@ -2861,6 +2990,23 @@ class V3ContinuousScheduler:
             if slot not in slots:
                 slots.append(slot)
             prev_rows = int(slot.reserved_tokens or 0)
+            prev_paged_flags = [
+                (s, s.metadata.get("_qwen4_paged_cohort") if isinstance(s.metadata, dict) else None)
+                for s in slots
+            ]
+            if isinstance(capacity, Qwen4PagedCapacity):
+                others = [s for s in slots if s is not slot]
+                others_paged = len(others) >= 2 and any(
+                    isinstance(s.metadata, dict) and bool(s.metadata.get("_qwen4_paged_cohort"))
+                    for s in others
+                )
+                if not others_paged:
+                    if isinstance(slot.metadata, dict):
+                        slot.metadata.pop("_qwen4_paged_cohort", None)
+                    if len(others) <= 1:
+                        for s in others:
+                            if isinstance(s.metadata, dict):
+                                s.metadata.pop("_qwen4_paged_cohort", None)
             needed_rows = capacity.reserve_rows(
                 int(slot.prompt_len) + int(slot.verify_width) + 1
             )
@@ -2868,7 +3014,14 @@ class V3ContinuousScheduler:
             peak = self._qwen4_peak_locked(slots)
             if not self._qwen4_growth_fits(slots, peak, slot):
                 slot.reserved_tokens = prev_rows
+                for s, flag in prev_paged_flags:
+                    if isinstance(s.metadata, dict):
+                        if flag is None:
+                            s.metadata.pop("_qwen4_paged_cohort", None)
+                        else:
+                            s.metadata["_qwen4_paged_cohort"] = flag
                 return False
+            self._sync_qwen4_paged_cohort_locked()
             self._refresh_qwen4_reservation_locked()
             slot.reserved_bytes = capacity.slot_reserved_bytes(slot)
             return True
@@ -3515,9 +3668,21 @@ class V3ContinuousScheduler:
                     if capacity is not None:
                         slot.reserved_tokens = capacity.reserve_rows(slot.prompt_len + slot.verify_width + 1)
                         alone_bytes = max(0 if live_growth else alone_bytes, capacity.peak([slot]))
-                        slots = [*self._active.values(), slot]
+                        active_before = list(self._active.values())
+                        slots = [*active_before, slot]
                         peak = self._qwen4_peak_locked(slots)
-                        req_bytes = peak - self._reserved_bytes
+                        guard_peak = (
+                            capacity.transition_peak(
+                                active_before,
+                                slots,
+                                serial=self._serial_peer,
+                                serial_rows=self._serial_rows,
+                                draining=self._draining,
+                            )
+                            if active_before
+                            else peak
+                        )
+                        req_bytes = guard_peak - self._reserved_bytes
                     rem_budget = self.remaining_budget_bytes()
                     if ceiling is not None:
                         rem_budget = ceiling if rem_budget is None else min(ceiling, rem_budget)
@@ -3534,7 +3699,7 @@ class V3ContinuousScheduler:
                                 self.stats.transient_soft_retries += 1
                             elif not busy_machine and deadline_expired:
                                 self._step_soft_probes_used += 1
-                            pressure = not self._qwen4_growth_fits(slots, peak, slot)
+                            pressure = not self._qwen4_growth_fits(slots, guard_peak, slot)
                     else:
                         pressure = False
                     if impossible or over_budget or pressure:
@@ -3727,6 +3892,9 @@ class V3ContinuousScheduler:
                         slot.cow_view.generation = slot.generation
 
                     self._active[slot.request_id] = slot
+                    if capacity is not None:
+                        self._sync_qwen4_paged_cohort_locked(admitted_slot=slot)
+                        self._refresh_qwen4_reservation_locked()
                     self.stats.admitted += 1
                     self.stats.peak_active_lanes = max(
                         self.stats.peak_active_lanes,
@@ -5446,6 +5614,12 @@ class V3ContinuousScheduler:
         self._drain_last_turn.pop(slot.slot_id, None)
         if self._next_prefill_slot is slot:
             self._next_prefill_slot = None
+        if isinstance(slot.metadata, dict):
+            slot.metadata.pop("_qwen4_paged_cohort", None)
+        if len(self._active) <= 1:
+            for survivor in self._active.values():
+                if isinstance(survivor.metadata, dict):
+                    survivor.metadata.pop("_qwen4_paged_cohort", None)
         drain_rechecked = False
         if self._draining is slot:
             self._set_drain_owner_locked(None)
@@ -5465,6 +5639,17 @@ class V3ContinuousScheduler:
                 drain_rechecked = not (guarded and phase != RequestPhase.FINISHED)
         if self.qwen4_capacity is not None:
             self._refresh_qwen4_reservation_locked()
+            if (
+                self._draining is None
+                and self._active
+                and self._reserved_bytes > self.qwen4_capacity.budget_bytes
+            ):
+                peers = list(self._active.values())
+                guarded = self.qwen4_capacity.growth_guard is not None
+                owner = min(peers, key=lambda s: (s.needs_growth, s.reserved_tokens))
+                owner.metadata["v3_capacity_drain"] = True
+                self._set_drain_owner_locked(owner, resume=guarded, checked_epoch=None)
+                self._refresh_qwen4_reservation_locked()
         else:
             self._reserved_bytes = max(0, self._reserved_bytes - slot.reserved_bytes)
         slot.reserved_bytes = 0
