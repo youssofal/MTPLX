@@ -293,7 +293,7 @@ OS_HEADROOM_FLOOR_32G_BYTES = 4 * GIB
 
 # Default page size for ordinary pre-reserved paged KV buffers (macOS 14-27 baseline).
 DEFAULT_KV_PAGE_SIZE_TOKENS = 256
-MAX_CONCURRENT_LANES = 24
+MAX_CONCURRENT_LANES = 64
 
 # Per-model_type explicit defaults for Qwen4 / Qwen4-MoE / Flash-Next.
 # HF ``save_pretrained`` omits fields equal to class defaults; pricing QSA without these defaults would omit both
@@ -3235,6 +3235,18 @@ def plan_unified_admission(
     )
 
 
+def _ram_tier_max_lanes(ram_gb: float) -> int:
+    """Keep 8-32 GB Macs conservative while allowing 64-512 GB Macs up to 32..64 lanes."""
+    gb = float(ram_gb)
+    if gb <= 16.0:
+        return 8
+    if gb <= 32.0:
+        return 16
+    if gb <= 64.0:
+        return 32
+    return MAX_CONCURRENT_LANES
+
+
 def recommended_max_lanes(
     ram_gb: int | float,
     model_profile: Any,
@@ -3269,7 +3281,7 @@ def recommended_max_lanes(
     Returns ``0`` when even a single lane does not fit.
     """
     total_ram = int(float(ram_gb) * GIB)
-    cap = max(1, min(MAX_CONCURRENT_LANES, int(max_lanes_cap)))
+    cap = max(1, min(MAX_CONCURRENT_LANES, int(max_lanes_cap), _ram_tier_max_lanes(float(ram_gb))))
     resolved_fused_qsa = fused_qsa_sparse_flash
     if (
         resolved_fused_qsa is None

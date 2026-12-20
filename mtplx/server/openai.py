@@ -36570,7 +36570,10 @@ class _Qwen4BatchedExecutionDriver:
         self._cohort_epoch: int = 0
         self._hc_extended_widths: set[int] = set()
         self._warmed_mtp_shapes: set[tuple[int, str, int]] = set()
-        self.mtp_planner = MtpGroupPlanner()
+        self.mtp_planner = MtpGroupPlanner(
+            model_id=self._planner_model_id(),
+            ar_cutoff_batch=self._default_ar_cutoff_batch(),
+        )
         self.ar_batched_steps: int = 0
         self.mtp_batched_steps: int = 0
         self.isolated_ar_slot_steps: int = 0
@@ -38493,6 +38496,138 @@ class _Qwen4BatchedExecutionDriver:
                 return True
         return False
 
+    def _planner_model_id(self) -> str:
+        state = getattr(self, "state", None)
+        mid = getattr(state, "model_id", None)
+        if mid:
+            return str(mid)
+        lm = getattr(self, "lm", None)
+        args = getattr(lm, "args", None)
+        mt = getattr(args, "model_type", None)
+        return str(mt) if mt else "qwen4"
+
+    def _default_ar_cutoff_batch(self) -> int:
+        """Default native AR batch cutoff: ``B >= 8`` (Q4 experts) or ``B >= 6`` (Q8/higher)."""
+        lm = getattr(self, "lm", None)
+        inner = getattr(lm, "model", None)
+        layers = getattr(inner, "layers", None) or ()
+        for layer in layers:
+            mlp = getattr(layer, "mlp", None)
+            sw = getattr(mlp, "switch_mlp", None)
+            if sw is not None:
+                for proj_name in ("gate_proj", "down_proj", "up_proj"):
+                    proj = getattr(sw, proj_name, None)
+                    bits = getattr(proj, "bits", None)
+                    if isinstance(bits, int) and bits > 0:
+                        return 8 if bits <= 4 else 6
+        qcfg = getattr(getattr(lm, "args", None), "quantization", None)
+        if not isinstance(qcfg, Mapping):
+            rt = getattr(getattr(self, "state", None), "runtime", None)
+            mcfg = getattr(rt, "model_config", None)
+            if isinstance(mcfg, Mapping):
+                qcfg = mcfg.get("quantization")
+        if isinstance(qcfg, Mapping):
+            for key, val in qcfg.items():
+                if "switch_mlp" in str(key) and isinstance(val, Mapping):
+                    bits = val.get("bits")
+                    if isinstance(bits, int) and bits > 0:
+                        return 8 if bits <= 4 else 6
+            top_bits = qcfg.get("bits")
+            if isinstance(top_bits, int) and top_bits > 0:
+                return 8 if top_bits <= 4 else 6
+        return 6
+
+    def _unpad_ar_active_cache_locked(self) -> None:
+        if not self._active_cache:
+            return
+        from mtplx.batching.qwen4_mtp import unpad_ar_target_cache
+
+        unpad_ar_target_cache(self._active_cache, len(self._active_slot_ids))
+
+    def _refresh_stale_mtp_slots_locked(
+        self,
+        slot_states: tuple[Any, ...],
+        slots: Sequence[Any],
+    ) -> None:
+        """Refresh draft MTP caches for slots marked ``mtp_hidden_stale`` after native AR."""
+        if not any(bool(st.extra.get("mtp_hidden_stale")) for st in slot_states):
+            return
+        self._unpad_ar_active_cache_locked()
+        active_ids = self._active_slot_ids
+        active_offsets = (
+            self._active_trunk_offsets(self._active_cache, len(active_ids))
+            if self._active_cache is not None and active_ids
+            else None
+        )
+        offset_by_sid: dict[int, int] = {}
+        if active_offsets is not None:
+            for idx, sid in enumerate(active_ids):
+                offset_by_sid[int(sid)] = int(active_offsets[idx])
+        dropped_active_mtp = False
+        for st, slot in zip(slot_states, slots):
+            if not st.extra.get("mtp_hidden_stale"):
+                continue
+            sid = int(st.slot_id)
+            st.extra["mtp_hidden_stale"] = False
+            if sid in active_ids and self._active_mtp_cache is not None:
+                self._active_mtp_cache = None
+                dropped_active_mtp = True
+            trunk_off = offset_by_sid.get(sid)
+            if trunk_off is None:
+                single = self._slot_single_caches.get(sid)
+                if single is not None:
+                    trunk_off = self._cache_offset(single)
+            if (
+                self._has_mtp(slot)
+                and st.extra.get("pending_widened") is not None
+                and trunk_off is not None
+                and int(trunk_off) > 0
+                and hasattr(self.model, "make_mtp_cache")
+            ):
+                fresh_mtp = self.model.make_mtp_cache()
+                self._slot_single_mtp_caches[sid] = fresh_mtp
+                self._set_slot_mtp_position_base(sid, fresh_mtp, max(0, int(trunk_off) - 1))
+            else:
+                self._slot_single_mtp_caches.pop(sid, None)
+                self._slot_mtp_position_bases.pop(sid, None)
+        if (
+            (dropped_active_mtp or self._active_mtp_cache is None)
+            and self._active_cache is not None
+            and active_ids == tuple(int(st.slot_id) for st in slot_states)
+        ):
+            self._sync_active_cohort(active_ids)
+
+    def _can_run_native_batched_ar_locked(
+        self,
+        slot_states: tuple[Any, ...],
+        slots: Sequence[Any],
+    ) -> bool:
+        """True when native compiled bucketed AR (``qwen4.batch.ar``/``ar_ssd``) can serve ``slots``."""
+        B = len(slot_states)
+        if B < 1 or B > 64 or self._active_cache is None:
+            return False
+        if not _qwen4_batch_mtp_enabled():
+            return False
+        for st, slot in zip(slot_states, slots):
+            if not self._is_gpu_batched_sampleable(slot):
+                return False
+            remaining = int(slot.max_tokens) - int(slot.tokens_generated)
+            if remaining < 1:
+                return False
+            stop_ids = st.extra.get("stop_token_ids") or ()
+            if int(st.extra["pending_token"]) in stop_ids:
+                return False
+        return True
+
+    def _decode_batched_ar_native(
+        self,
+        slot_states: tuple[Any, ...],
+        microbatch: Any,
+    ) -> list[Any] | None:
+        from mtplx.batching.qwen4_mtp import decode
+
+        return decode(self, slot_states, microbatch.slots, 0)
+
     def _active_cache_is_paged(self) -> bool:
         return bool(
             self._active_cache
@@ -38718,6 +38853,7 @@ class _Qwen4BatchedExecutionDriver:
                 and all(sid in self._slot_single_caches for sid in req_ids[len(old_ids) :])
             ):
                 joining = req_ids[len(old_ids) :]
+                self._unpad_ar_active_cache_locked()
                 if allow_paged_req and not self._active_cache_is_paged():
                     self._attach_cow_pages_to_active_batch(old_ids)
                 for sid in joining:
@@ -40753,7 +40889,7 @@ class _Qwen4BatchedExecutionDriver:
         if not self._has_mtp() or self._active_mtp_cache is None:
             return 0
         B = len(slot_states)
-        if B <= 0 or B > 24:
+        if B <= 0 or B > 64:
             return 0
         max_draft_k = 3
         any_multi_remaining = False
@@ -40785,13 +40921,18 @@ class _Qwen4BatchedExecutionDriver:
         all_greedy = all(self._is_pure_greedy(slot) for slot in slots)
         mode_key = "greedy" if all_greedy else "sampled"
         batch_size = len(slot_states)
-        # Eligibility decides whether to speculate. Once admitted, adapt the
-        # positive depth only. The eager AR path cannot warm a replay program.
+        # Keep B=1..4 speculative MTP/DFlash2 completely untouched (min_depth=1).
+        # At B >= 5, lift min_depth to 0 when native compiled bucketed AR is eligible
+        # so ParkMemory and the Q8/Q4 AR cutoff can switch cleanly to depth=0 W=1.
         skip_probe = 0.45 if (all_greedy and batch_size <= 4) else None
+        allow_native_ar = (
+            batch_size >= 5
+            and self._can_run_native_batched_ar_locked(slot_states, slots)
+        )
         return self.mtp_planner.choose_depth(
             batch_size=batch_size,
             max_depth=max_k,
-            min_depth=1,
+            min_depth=0 if allow_native_ar else 1,
             cohort_key=self._cohort_epoch,
             mode_key=mode_key,
             skip_lower_probe_accept=skip_probe,
@@ -41181,9 +41322,26 @@ class _Qwen4BatchedExecutionDriver:
         del contexts
         req_ids = tuple(int(st.slot_id) for st in slot_states)
         with self._lock:
+            # Refresh stale MTP draft caches when returning to small speculative batches (B <= 4).
+            if len(slot_states) <= 4 and any(
+                bool(st.extra.get("mtp_hidden_stale")) for st in slot_states
+            ):
+                self._refresh_stale_mtp_slots_locked(slot_states, microbatch.slots)
+
+            # Skip mixed-cohort MTP/AR splitting when the batch already targets native AR.
+            ar_cutoff = getattr(self.mtp_planner, "ar_cutoff_batch", None)
+            prefer_native_ar = (
+                len(slot_states) >= 5
+                and (
+                    (ar_cutoff is not None and len(slot_states) >= int(ar_cutoff))
+                    or self.mtp_planner.park_memory.is_parked(
+                        self.mtp_planner.model_id, len(slot_states)
+                    )
+                )
+            )
             # Partition mixed cohorts BEFORE merging so 1 trunk-only / penalty / vw<2
             # slot cannot drop an entire MTP-eligible majority cohort to S=1 AR.
-            if self._has_mtp() and len(slot_states) >= 2:
+            if self._has_mtp() and len(slot_states) >= 2 and not prefer_native_ar:
                 mtp_idx: list[int] = []
                 ar_idx: list[int] = []
                 for idx_s, (st_s, slot_s) in enumerate(zip(slot_states, microbatch.slots)):
@@ -41244,14 +41402,25 @@ class _Qwen4BatchedExecutionDriver:
                     return merged_ar
 
             self._sync_active_cohort(req_ids)
+            if len(slot_states) <= 4 and any(
+                bool(st.extra.get("mtp_hidden_stale")) for st in slot_states
+            ):
+                self._refresh_stale_mtp_slots_locked(slot_states, microbatch.slots)
 
             max_mtp_k = self._max_eligible_mtp_depth(slot_states, microbatch)
             draft_k = self._choose_mtp_depth_locked(
                 slot_states, microbatch.slots, max_mtp_k
             )
             if draft_k >= 1:
+                self._unpad_ar_active_cache_locked()
                 return self._decode_batched_mtp(slot_states, microbatch, draft_k)
 
+            if self._can_run_native_batched_ar_locked(slot_states, microbatch.slots):
+                completed_ar = self._decode_batched_ar_native(slot_states, microbatch)
+                if completed_ar is not None:
+                    return completed_ar
+
+            self._unpad_ar_active_cache_locked()
             step_started = time.perf_counter()
             B = len(slot_states)
             min_decode_rounds = min(

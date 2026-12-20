@@ -417,7 +417,7 @@ def test_gdn_rows_batched_live_bounds_m1_to_m5(
 ) -> None:
     assert threads <= M1_MAX_THREADS_PER_THREADGROUP
     assert gdn_rows_fused.threadgroup_memory_bytes(rows, 128) <= 32 * 1024
-    expected = (2 <= rows <= 16) if batch == 1 else (2 <= batch <= 24 and 1 <= rows <= 4)
+    expected = (2 <= rows <= 16) if batch == 1 else (2 <= batch <= 64 and 1 <= rows <= 4)
     assert gdn_rows_fused.batch_bounds_supported(batch, rows, hv, hk, 128, threads=threads) is expected
 
 
@@ -426,9 +426,10 @@ def test_gdn_rows_batched_live_bounds_rejects_invalid() -> None:
     assert gdn_rows_fused.MAX_ROWS == 16
     assert gdn_rows_fused.MIN_BATCHED_ROWS == 1
     assert gdn_rows_fused.MAX_BATCHED_ROWS == 4
-    assert gdn_rows_fused.MAX_BATCH == 24
+    assert gdn_rows_fused.MAX_BATCH == 64
     assert not gdn_rows_fused.batch_bounds_supported(0, 4, 32, 16, 128)
-    assert not gdn_rows_fused.batch_bounds_supported(25, 4, 32, 16, 128)
+    assert gdn_rows_fused.batch_bounds_supported(25, 4, 32, 16, 128)
+    assert gdn_rows_fused.batch_bounds_supported(64, 4, 32, 16, 128)
     assert not gdn_rows_fused.batch_bounds_supported(65, 4, 32, 16, 128)
     assert not gdn_rows_fused.batch_bounds_supported(4, 0, 32, 16, 128)
     assert not gdn_rows_fused.batch_bounds_supported(4, 5, 32, 16, 128)

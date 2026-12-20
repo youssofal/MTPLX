@@ -319,7 +319,8 @@ def test_m1_threadgroup_cap_and_64bit_grid_geometry_up_to_24_lanes() -> None:
     assert gdn_rows_fused.THREADS <= M1_MAX_TG_THREADS
     assert gdn_rows_fused.batch_bounds_supported(24, 4, 48, 16, 128, threads=512)
     assert gdn_rows_fused.batch_bounds_supported(24, 4, 48, 16, 128, threads=256)
-    assert not gdn_rows_fused.batch_bounds_supported(25, 4, 48, 16, 128, threads=512)
+    assert gdn_rows_fused.batch_bounds_supported(64, 4, 48, 16, 128, threads=512)
+    assert not gdn_rows_fused.batch_bounds_supported(65, 4, 48, 16, 128, threads=512)
 
 
 # ---------------------------------------------------------------------------
@@ -956,33 +957,37 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
 
 def test_full_stack_24_lane_widening_and_small_mac_preservation() -> None:
     """Verify every widened constant, native C++ header, microbatch split, and small-Mac bound."""
-    assert MAX_CONCURRENT_LANES == 24
-    assert qsa_rows_attend.MAX_BATCH == 24
-    assert gdn_rows_fused.MAX_BATCH == 24
+    assert MAX_CONCURRENT_LANES == 64
+    assert qsa_rows_attend.MAX_BATCH == 64
+    assert gdn_rows_fused.MAX_BATCH == 64
     assert ple_fast_decode.DEFAULT_MAX_BATCH_FAST_ROWS == 6144
     assert ple_fast_decode.ple_fast_decode_batched_eligible(24, 16, 16) is True
     assert ple_fast_decode.ple_fast_decode_batched_eligible(25, 16, 16) is False
     assert cohort_size_bucket(16) == 16
     assert cohort_size_bucket(17) == 24
     assert cohort_size_bucket(24) == 24
+    assert cohort_size_bucket(32) == 32
+    assert cohort_size_bucket(48) == 48
+    assert cohort_size_bucket(64) == 64
 
     bank = v3_gqa_paged_attend.PagedKvBank(num_pages=4, kv_heads=2, page_size=16, head_dim=64)
     assert bank.max_slots == 24
 
-    # Native C++ headers widened to kMaxBatch = 24 & kMaxCopyTokens = 96 (zero ids[64] overflow traps!).
+    # Native C++ headers widened to kMaxBatch = 64 & kMaxCopyTokens = 256 (zero ids[64] overflow traps!).
     step_h = (REPO_ROOT / "native/engine/batch_mtp_step.h").read_text(encoding="utf-8")
     mtp_h = (REPO_ROOT / "native/engine/batch_mtp.h").read_text(encoding="utf-8")
     copy_h = (REPO_ROOT / "native/engine/batch_mtp_copy.h").read_text(encoding="utf-8")
-    assert "kMaxBatch = 24" in step_h
+    assert "kMaxBatch = 64" in step_h
     assert "kMaxCopyTokens = kMaxBatch * 4" in step_h
     assert "ids[kMaxCopyTokens]" in step_h and "ids[64]" not in step_h
     assert "std::array<int32_t, kMaxCopyTokens> ids" in copy_h and "64> ids" not in copy_h
     for name, text in (("batch_mtp_step.h", step_h), ("batch_mtp.h", mtp_h), ("batch_mtp_copy.h", copy_h)):
         assert not re.search(r"\b(?:n|shape\(0\))\s*>\s*16\b", text), f"Stale >16 cap in {name}"
 
-    # Planner scales cleanly to 24 on 128 GB M5 Max while keeping 16 GB / 24 GB Macs tightly bounded.
+    # Planner scales cleanly above 48 (up to 64) on 128 GB M5 Max while keeping 16 GB / 24 GB Macs tightly bounded.
     prof_35b = ModelMemoryProfile(model_weights_bytes=22 * GIB, config=_qwen4_35b_profile())
-    assert recommended_max_lanes(128, prof_35b, 32_768) == 24
+    assert recommended_max_lanes(128, prof_35b, 32_768) >= 48
+    assert recommended_max_lanes(128, prof_35b, 16_384) == 64
     small_prof = ModelMemoryProfile(model_weights_bytes=12 * GIB, config=_qwen4_35b_profile())
     assert recommended_max_lanes(16, small_prof, 16_384) <= 1
 
