@@ -493,13 +493,17 @@ def test_serves_and_gate_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
         dtype=mx.bfloat16,
     )
 
-    # Row boundaries M=0..18
-    for m in range(0, 19):
-        want = 2 <= m <= 16
+    # Row boundaries M=0..66 (MAX_ROWS=64, MAX_PAIRS=640)
+    for m in (0, 1, 2, 4, 8, 16, 17, 24, 32, 48, 64, 65, 66):
+        want = 2 <= m <= 64
         assert _snax.serves(m, **base) is want, f"rows={m}"
 
-    # top_k and pairs boundaries
+    # top_k and pairs boundaries (MAX_PAIRS=640)
     assert _snax.serves(16, **{**base, "top_k": 16}) is True
+    assert _snax.serves(40, **{**base, "top_k": 16}) is True
+    assert _snax.serves(41, **{**base, "top_k": 16}) is False
+    assert _snax.serves(64, **{**base, "top_k": 10}) is True
+    assert _snax.serves(64, **{**base, "top_k": 11}) is False
     assert _snax.serves(16, **{**base, "top_k": 17}) is False
     assert _snax.serves(4, **{**base, "top_k": 0}) is False
     assert _snax.serves(4, **{**base, "top_k": 1}) is True
@@ -756,8 +760,14 @@ def test_indirect_grid_validation_and_unified_min_rows(
         _snax.down_col_tiles(96)
     with pytest.raises(ValueError):
         _snax.standalone_gate_up_glu_metal(2048, 512, 8, rows=1)
+    assert "r_off < cnt; r_off += 16u" in _snax.standalone_gate_up_glu_metal(2048, 512, 8, rows=64)
     with pytest.raises(ValueError):
-        _snax.standalone_gate_up_glu_metal(2048, 512, 8, rows=17)
+        _snax.standalone_gate_up_glu_metal(2048, 512, 8, rows=65)
+    # Retain fused-down cap (DOWN_FUSED_MAX_ROWS=16, DOWN_FUSED_MAX_PAIRS=256).
+    assert _snax.DOWN_FUSED_MAX_ROWS == 16
+    assert _snax.DOWN_FUSED_MAX_PAIRS == 256
+    with pytest.raises(ValueError, match=r"rows must be in \[2, 16\]"):
+        _snax.standalone_down_fused_metal(17, 2048, 512, 8)
 
     m, h, ni, tk = 8, 128, 64, 2
     x_rot = mx.zeros((m, h), dtype=mx.float16)
@@ -827,6 +837,8 @@ def test_tg_memory_and_threadgroup_budgets(monkeypatch: pytest.MonkeyPatch) -> N
     for r in (2, 5, 8, 12, 16):
         assert _snax.tg_memory_bytes("down_fused", metal4=True, rows=r) <= _snax.MAX_TG_BYTES
         assert _snax.tg_memory_bytes("down_fused", metal4=False, rows=r) <= _snax.MAX_TG_BYTES
+    with pytest.raises(ValueError, match="down_fused rows"):
+        _snax.tg_memory_bytes("down_fused", metal4=True, rows=17)
 
     for m4 in (False, True):
         for oh in (False, True):
@@ -1814,6 +1826,8 @@ def test_gpu_end_to_end_forward_m1_to_m16_and_indirect_replay(
             assert rep["bound"] == 1, f"{label} install failed: {rep}"
             assert rep["shared_fused"] == (1 if has_sh else 0), f"{label} shared_fused mismatch: {rep}"
             assert bool(getattr(blk, "_mtplx_moe_staged_nax_ok", False)) == _snax.available()
+            staged_rows = getattr(blk, _mgv._STAGED_NAX_ROWS_ATTR, frozenset())
+            assert bool(staged_rows) == _snax.available()
 
             for m in (1, 4, 5, 8, 12, 16):
                 x = mx.array((rng.standard_normal((1, m, h_dim)) * 0.4).astype(np.float32)).astype(dt)
@@ -1833,8 +1847,12 @@ def test_gpu_end_to_end_forward_m1_to_m16_and_indirect_replay(
                         np.array(mx.view(y_fused, mx.uint16)),
                     ), f"{label} M={m}: auto drifted from fused"
                     assert "moe_staged_nax" not in routes.used
-                elif _snax.available():
+                elif _snax.available() and m in inst_rows:
                     assert "moe_staged_nax" in routes.used, f"{label} M={m}: expected moe_staged_nax engaged"
+                elif _snax.available():
+                    assert "moe_staged_nax" not in routes.used, (
+                        f"{label} M={m}: unproved width must not engage moe_staged_nax"
+                    )
 
                 if rm == "lut4_lm" or dm == "lut4_lm":
                     ref = _mgv._lut4_block_reference(blk, x, hyper, inject)
@@ -1860,7 +1878,16 @@ def test_gpu_end_to_end_forward_m1_to_m16_and_indirect_replay(
 
                     def _step(a, b, c):
                         with smode_nax_verify_scope(True):
-                            return [_mgv.forward(blk, a, b, c, down_mode="auto")]
+                            return [
+                                _mgv.forward(
+                                    blk,
+                                    a,
+                                    b,
+                                    c,
+                                    down_mode="auto",
+                                    force_staged_nax=(m_rep not in inst_rows),
+                                )
+                            ]
 
                     eager_out = _step(xr, hr, ir_in)
                     mx.eval(eager_out)

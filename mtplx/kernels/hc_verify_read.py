@@ -70,20 +70,19 @@ import numpy as np
 ENV = "MTPLX_QWEN4_HC_VERIFY_READ"
 ENV_ROW_REUSE = "MTPLX_QWEN4_HC_VERIFY_ROW_REUSE"
 
-#: Rows the read serves: verify windows up to 16 rows. The kernels themselves
-#: (and pre-quantized affine 8b/g64 or opt-in 4b verify packs) handle 1..16
-#: rows without extra threadgroup memory. For dense unquantized mixers, MLX
-#: 0.32.2 runs ``GemvWide`` up to 15 rows and transitions to tiled GEMM at 16+
-#: rows (different accumulation order, 1-ULP rounding). At compiled width 16,
-#: ``read_rows`` dispatches MLX's own ``mx.matmul`` for ``down``/``up`` paired
-#: with fused bit-exact gate/inject/mix epilogue kernels (5 launches vs 11
-#: stock, Class A bit-identical for both FP16 and BF16); eager dense 16 is
-#: deterministically capped at 15 rows by ``extend()`` before probing to match
-#: existing eager-verify contracts, while pre-quantized Q8 admits 16 in all contexts.
-#: One row keeps its own lanes (the 8-bit v3 read, or the library's one-vector gemv).
+#: Rows the read serves: verify windows up to 64 rows. For dense unquantized
+#: mixers, MLX 0.32.2 runs ``GemvWide`` up to 15 rows (3 launches, Class A
+#: bit-identical) and transitions to tiled GEMM at 16+ rows. For ``rows >= 16``
+#: (16..64, compiled and eager verify), ``read_rows`` dispatches MLX's own
+#: tiled ``mx.matmul`` paired with pure-elementwise fused gate/inject/mix
+#: epilogue kernels (5-6 launches vs 11-13 stock, zero register spill, Class A
+#: bit-identical across FP16 and BF16). Pre-quantized Q8 admits 1..64 in all
+#: contexts. One row keeps its own lanes (the 8-bit v3 read, or the library's
+#: one-vector gemv).
 MIN_ROWS = 1
-MAX_ROWS = 16
-_COMPILED_WIDE_GEMV_MAX_ROWS = 16
+MAX_ROWS = 64
+_GEMV_WIDE_MAX_ROWS = 15
+_COMPILED_WIDE_GEMV_MAX_ROWS = 64
 
 #: Where a read runs (``launch_cuts.CONTEXTS``).  The kernels are the same in
 #: all three; what differs is the inject gate's lowering: fused in a compiled
@@ -98,9 +97,8 @@ from mtplx.kernels.launch_cuts import (  # noqa: E402 - beside the constants the
     call_context,
 )
 _EAGER_PHASE = {EAGER_VERIFY: "decode_verify", EAGER_PLAIN: "ar_decode"}
-#: Eager verify upper row bound (<= 16 rows; dense unquantized eager verify is
-#: capped at 15 rows by ``extend()`` before probing; ``EAGER_PLAIN`` stays 1 row).
-EAGER_MAX_ROWS = 16
+#: Eager verify upper row bound (<= 64 rows; ``EAGER_PLAIN`` stays 1 row).
+EAGER_MAX_ROWS = 64
 
 #: Threads per threadgroup for all three kernels (issue #400: at most 256).
 _THREADS = 256
@@ -588,41 +586,36 @@ _UP_SOURCE = r"""
 """
 
 
-# Compiled 16-row tiled-GEMM epilogues (Class A bit-exact against MLX's
-# tiled GEMM parent at M=16 for both FP16 and BF16):
-# - _DOWN_GATE_INJECT_SOURCE fuses silu(down_raw / HC) with the small HC-row
-#   inject projection (GemvWide, 32 lanes/row) + 2 * sigmoid(logit / HC).
+# Wide (M >= 16, up to 64 rows) tiled-GEMM epilogues (Class A bit-exact against
+# MLX's tiled GEMM parent across both FP16 and BF16, compiled and eager verify):
+# - _DOWN_GATE_INJECT_SOURCE is pure elementwise: silu(down_raw / HC) and
+#   (when HC_HAS_INJECT == 1) 2 * sigmoid(inject_raw / HC), M-unbounded with
+#   zero GemvWide register pressure and zero TG SRAM.
 # - _UP_MIX_FROM_RAW_SOURCE fuses standalone sigmoid(up_raw) * normed,
 #   +0-seeded ascending stream reduction, and * (1 / HC).
 _DOWN_GATE_INJECT_SOURCE = r"""
-    const uint block = threadgroup_position_in_grid.y;
-    if (block < GATE_BLOCKS) {
-        const uint idx = block * 128u + thread_position_in_threadgroup.x;
-        if (idx < (uint)(ROWS * LOWRANK)) {
-            const T projected = down_raw[idx];
-            const T scaled = projected / T(HC);
-            mix[idx] = scaled * hc_sigmoid(scaled, sigmoid);
-        }
-    } else if (INJECT) {
-        const uint sg = simdgroup_index_in_threadgroup;
-        const uint lane = thread_index_in_simdgroup;
-        const device T* no_bias = nullptr;
-        const uint iblock = block - GATE_BLOCKS;
-        GemvWide<T, NV, 32>::run(
-            w_inject, normed, no_bias, inject_raw, HCD, HC, ROWS, HCD, HCD,
-            1.0f, 0.0f, 0, 0, uint3(0, iblock, 0), uint3(1, INJECT_BLOCKS, 1), sg, lane);
-        const int out_row = (int)iblock * 4 + (int)sg;
-        if (lane == 0 && out_row < HC) {
-            for (int r = 0; r < ROWS; ++r) {
-                const T logit = inject_raw[(size_t)r * HC + out_row];
-                const T scaled = logit / T(HC);
-                inject[(size_t)r * HC + out_row] = T(2) * hc_sigmoid(scaled, sigmoid);
-            }
+    #pragma clang fp contract(off)
+    const uint idx = thread_position_in_grid.x;
+    const uint down_total = (uint)(ROWS * LOWRANK);
+    if (idx < down_total) {
+        const T projected = down_raw[idx];
+        const T scaled = projected / T(HC);
+        mix[idx] = scaled * hc_sigmoid(scaled, sigmoid);
+    }
+#if HC_HAS_INJECT
+    else {
+        const uint iidx = idx - down_total;
+        if (iidx < (uint)(ROWS * HC)) {
+            const T logit = inject_raw[iidx];
+            const T scaled = logit / T(HC);
+            inject[iidx] = T(2) * hc_sigmoid(scaled, sigmoid);
         }
     }
+#endif
 """
 
 _UP_MIX_FROM_RAW_SOURCE = r"""
+    #pragma clang fp contract(off)
     const uint idx = thread_position_in_grid.x;
     const uint total = (uint)(ROWS * D);
     if (idx >= total) {
@@ -735,7 +728,7 @@ def row_reuse_enabled() -> bool:
 
 def _effective_nv(rows: int, *, reuse: Optional[bool] = None) -> int:
     use_reuse = row_reuse_enabled() if reuse is None else bool(reuse)
-    if use_reuse and 2 <= int(rows) <= MAX_ROWS:
+    if use_reuse and 2 <= int(rows) <= 16:
         return int(rows)
     return _passes(rows)[1]
 
@@ -759,13 +752,13 @@ def _eps_literal(eps: float) -> str:
 
 def _header(hc: int, width: int, lowrank: int, eps: float) -> str:
     return (
-        f"constant constexpr int HC = {hc};\n"
-        f"constant constexpr int D = {width};\n"
-        f"constant constexpr int HCD = {hc * width};\n"
-        f"constant constexpr int LOWRANK = {lowrank};\n"
-        f"constant constexpr float NORM_EPS = {_eps_literal(eps)};\n"
-        f"constant constexpr float INV_HC = {1.0 / hc!r}f;\n"
-        f"constant constexpr uint SIMDGROUPS = {_SIMDGROUPS}u;\n"
+        f"constant constexpr int HC __attribute__((unused)) = {hc};\n"
+        f"constant constexpr int D __attribute__((unused)) = {width};\n"
+        f"constant constexpr int HCD __attribute__((unused)) = {hc * width};\n"
+        f"constant constexpr int LOWRANK __attribute__((unused)) = {lowrank};\n"
+        f"constant constexpr float NORM_EPS __attribute__((unused)) = {_eps_literal(eps)};\n"
+        f"constant constexpr float INV_HC __attribute__((unused)) = {1.0 / hc!r}f;\n"
+        f"constant constexpr uint SIMDGROUPS __attribute__((unused)) = {_SIMDGROUPS}u;\n"
     )
 
 
@@ -847,7 +840,7 @@ def down_split_parts(hc: int, width: int, lowrank: int, rows: int) -> int:
     r = int(rows)
     hcd = int(hc) * int(width)
     lr = int(lowrank)
-    if r < 2 or r >= MAX_ROWS:
+    if r < 2 or r > _GEMV_WIDE_MAX_ROWS:
         return 0
     if hcd % (4 * 32 * 8) != 0:
         return 0
@@ -1019,19 +1012,17 @@ def _up_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int, nv: int
 
 
 @lru_cache(maxsize=None)
-def _down_gate_inject_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int, inject: bool, nv: int):
-    gate_blocks = (rows * lowrank + _GEMV_THREADS - 1) // _GEMV_THREADS
-    header = _header(hc, width, lowrank, eps) + _COMMON + _gemv_source() + (
+def _down_gate_inject_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int, inject: bool):
+    header = _header(hc, width, lowrank, eps) + _COMMON + (
         f"constant constexpr int ROWS = {rows};\n"
-        f"constant constexpr int NV = {nv};\n"
-        f"constant constexpr uint GATE_BLOCKS = {gate_blocks}u;\n"
-        f"constant constexpr uint INJECT_BLOCKS = {(hc + 3) // 4}u;\n"
-        f"constant constexpr bool INJECT = {'true' if inject else 'false'};\n"
+        f"#define HC_HAS_INJECT {1 if inject else 0}\n"
     )
+    inputs = ["down_raw", "inject_raw", "sigmoid"] if inject else ["down_raw", "sigmoid"]
+    outputs = ["mix", "inject"] if inject else ["mix"]
     return mx.fast.metal_kernel(
-        name=f"mtplx_hc_verify_down_gate_inj_h{hc}_d{width}_l{lowrank}_r{rows}_nv{nv}_i{int(inject)}",
-        input_names=["down_raw", "normed", "w_inject", "sigmoid"],
-        output_names=["mix", "inject", "inject_raw"],
+        name=f"mtplx_hc_verify_down_gate_inj_h{hc}_d{width}_l{lowrank}_r{rows}_i{int(inject)}",
+        input_names=inputs,
+        output_names=outputs,
         header=header,
         source=_DOWN_GATE_INJECT_SOURCE,
     )
@@ -1116,7 +1107,7 @@ def wide_verify_mix(module, up, normed):
 
 
 def _tiled_m16_products(normed, w_down, w_up, w_inject, sigmoid, *, hc: int, eps: float):
-    """Compiled 16-row projections using MLX's own tiled GEMM + fused epilogues."""
+    """Wide (16..64 rows) projections using MLX's tiled GEMM + pure-elementwise fused epilogues."""
 
     rows, hcd = int(normed.shape[0]), int(normed.shape[1])
     width = hcd // hc
@@ -1124,20 +1115,31 @@ def _tiled_m16_products(normed, w_down, w_up, w_inject, sigmoid, *, hc: int, eps
     dtype = normed.dtype
     has_inject = w_inject is not None
 
-    down_raw = mx.matmul(normed.reshape(1, rows, hcd), w_down.T).reshape(rows, lowrank)
-    gate_blocks = (rows * lowrank + _GEMV_THREADS - 1) // _GEMV_THREADS
-    blocks = gate_blocks + ((hc + 3) // 4 if has_inject else 0)
-    nv = _effective_nv(rows)
-    mix, inject_out, _inject_raw = _down_gate_inject_kernel(
-        hc, width, lowrank, float(eps), rows, has_inject, nv
-    )(
-        inputs=[down_raw, normed, w_inject if has_inject else w_down, sigmoid],
-        template=[("T", dtype)],
-        grid=(_GEMV_THREADS, blocks, 1),
-        threadgroup=(_GEMV_THREADS, 1, 1),
-        output_shapes=[(rows, lowrank), (rows, hc), (rows, hc)],
-        output_dtypes=[dtype] * 3,
-    )
+    normed_3d = normed.reshape(1, rows, hcd)
+    down_raw = mx.matmul(normed_3d, w_down.T).reshape(rows, lowrank)
+    total_gate = rows * lowrank + (rows * hc if has_inject else 0)
+    gate_grid_x = ((total_gate + _THREADS - 1) // _THREADS) * _THREADS
+    k_gate = _down_gate_inject_kernel(hc, width, lowrank, float(eps), rows, has_inject)
+    if has_inject:
+        inject_raw = mx.matmul(normed_3d, w_inject.T).reshape(rows, hc)
+        mix, inject_out = k_gate(
+            inputs=[down_raw, inject_raw, sigmoid],
+            template=[("T", dtype)],
+            grid=(gate_grid_x, 1, 1),
+            threadgroup=(_THREADS, 1, 1),
+            output_shapes=[(rows, lowrank), (rows, hc)],
+            output_dtypes=[dtype, dtype],
+        )
+    else:
+        (mix,) = k_gate(
+            inputs=[down_raw, sigmoid],
+            template=[("T", dtype)],
+            grid=(gate_grid_x, 1, 1),
+            threadgroup=(_THREADS, 1, 1),
+            output_shapes=[(rows, lowrank)],
+            output_dtypes=[dtype],
+        )
+        inject_out = None
 
     up_raw = mx.matmul(mix.reshape(1, rows, lowrank), w_up.T).reshape(rows, hcd)
     total = rows * width
@@ -1150,7 +1152,7 @@ def _tiled_m16_products(normed, w_down, w_up, w_inject, sigmoid, *, hc: int, eps
         output_shapes=[(rows, width)],
         output_dtypes=[dtype],
     )
-    return mixed, (inject_out if has_inject else None)
+    return mixed, inject_out
 
 
 def one_row_supported(hc: int, width: int, lowrank: int) -> bool:
@@ -1355,7 +1357,7 @@ def read_rows(
     if plain_inject:
         raise ValueError("the plain inject gate is a one-row lowering")
 
-    if rows == 16 and call_context() == COMPILED:
+    if rows >= 16:
         mixed, inject_out = _tiled_m16_products(
             normed, w_down, w_up, w_inject if has_inject else None, sigmoid,
             hc=hc, eps=float(eps),
@@ -1590,8 +1592,8 @@ def _engaged_dispatch_count(rows: int, context: str) -> int:
 
     if _STATE["prequant_q8"] or hc_verify_q8_requant_enabled():
         return hc_verify_q8_dispatch_count(rows)
-    if context == COMPILED and rows == 16:
-        return 5
+    if rows >= 16:
+        return 6
     return 3
 
 
@@ -1773,7 +1775,12 @@ def _probe_case_q8(
 ) -> Optional[str]:
     """Probe pre-quantized affine 8b/g64 fused read against the stock quantized chain."""
 
-    from mtplx.kernels.hc_verify_read_q8 import hc_final_mix_q8, hc_verify_read_q8
+    from mtplx.kernels.hc_verify_read_q8 import (
+        _SMALL_MAX_ROWS as _Q8_SMALL_MAX_ROWS,
+        hc_final_mix_q8,
+        hc_verify_read_q8,
+        is_prequantized_q8_g64_linear,
+    )
 
     geom = _prequant_q8_geometry(module)
     if geom is None:
@@ -1781,8 +1788,15 @@ def _probe_case_q8(
     hc, width, lowrank = geom
     dtype = module.hc_norm.weight.dtype
     hcd = hc * width
+    is_wide = int(rows) > _Q8_SMALL_MAX_ROWS
     keys = mx.random.split(mx.random.key(seed), 3)
-    x = (mx.random.normal((1, rows, hcd), key=keys[0]) * 1.5).astype(dtype)
+    if is_wide and width > 8:
+        # Include 8 -0.0 columns per stream so signed-zero stream reduction is proved too.
+        x = (mx.random.normal((1, rows, hc, width - 8), key=keys[0]) * 1.5).astype(dtype)
+        x = mx.concatenate([mx.zeros((1, rows, hc, 8), dtype=dtype) * -1.0, x], axis=-1)
+        x = x.reshape(1, rows, hcd)
+    else:
+        x = (mx.random.normal((1, rows, hcd), key=keys[0]) * 1.5).astype(dtype)
     block = (mx.random.normal((1, rows, width), key=keys[1]) * 1.0).astype(dtype)
     gates = mx.random.uniform(0.0, 2.0, (1, rows, hc), key=keys[2]).astype(dtype)
     combine = "block_inject_weight" in module
@@ -1794,6 +1808,7 @@ def _probe_case_q8(
 
     blk_2d = block.reshape(rows, width) if pending else None
     inj_2d = gates.reshape(rows, hc) if pending else None
+    tbl = sigmoid_table(dtype) if is_wide else None
     if combine:
         mixed, written, inject = hc_verify_read_q8(
             x.reshape(rows, hcd),
@@ -1805,6 +1820,7 @@ def _probe_case_q8(
             eps=float(module.hc_norm.eps),
             pending_block_out=blk_2d,
             pending_inject=inj_2d,
+            sigmoid=tbl,
         )
     else:
         mixed = hc_final_mix_q8(
@@ -1817,6 +1833,7 @@ def _probe_case_q8(
             eps=float(module.hc_norm.eps),
             pending_block_out=blk_2d,
             pending_inject=inj_2d,
+            sigmoid=tbl,
         )
         written, inject = x.reshape(rows, hcd), None
 
@@ -1824,6 +1841,26 @@ def _probe_case_q8(
     if combine:
         assert inject is not None
         pairs.append(("inject", ref_inject.reshape(rows, hc), inject))
+    wide_exact = (
+        is_wide
+        and is_prequantized_q8_g64_linear(module.input_mix_weight_down)
+        and is_prequantized_q8_g64_linear(module.input_mix_weight_up)
+        and (not combine or is_prequantized_q8_g64_linear(module.block_inject_weight))
+    )
+    if wide_exact:
+        exact_pairs = list(pairs)
+        if combine and pending:
+            exact_pairs.append(("written stream", ref_written.reshape(rows, hcd), written))
+        checks = [mx.array_equal(_bits(want), _bits(got)) for _name, want, got in exact_pairs]
+        mx.eval(*checks)
+        for (name, _want, _got), same in zip(exact_pairs, checks):
+            if not bool(same.item()):
+                chain = "compiled stock chain" if context == COMPILED else f"stock chain ({context})"
+                return (
+                    f"prequant 8b/g64 {name} differs from the {chain} at {rows} rows "
+                    f"({'with' if pending else 'without'} a pending write)"
+                )
+        return None
     for name, want, got in pairs:
         wf = want.astype(mx.float32)
         gf = got.astype(mx.float32)
@@ -1920,6 +1957,7 @@ def install(
     q8_geometry = _prequant_q8_geometry(reader)
     if q8_geometry is not None and _prequant_q8_geometry(mixer) == q8_geometry:
         from mtplx.kernels.hc_verify_read_q8 import (
+            _SMALL_MAX_ROWS as _Q8_SMALL_MAX_ROWS,
             hc_verify_q8_requant_enabled,
             hc_verify_q8_supported,
             prepare_q8_verify_pack,
@@ -1943,6 +1981,18 @@ def install(
         except Exception as exc:
             return _off(f"{type(exc).__name__}: {exc}", failure=True)
         cases = 0
+        if any(w > _Q8_SMALL_MAX_ROWS for w in widths):
+            cases += 1
+            _COUNTS["probe_cases"] += 1
+            try:
+                tbl_err = _table_check(dtype)
+            except Exception as exc:
+                tbl_err = f"{type(exc).__name__}: {exc}"
+            if tbl_err is not None:
+                return _off(tbl_err, failure=True)
+        else:
+            # Pre-warm the sigmoid LUT outside any trace so later wide extend() stays trace-safe.
+            sigmoid_table(dtype)
         seed = 20260929
         for width in widths:
             for mod, pack, pending in (
@@ -2007,9 +2057,10 @@ def install(
         return _off(f"{dtype} mixers (the kernels serve bfloat16 and float16)")
     if not (_module_dtypes_match(reader, dtype) and _module_dtypes_match(mixer, dtype)):
         return _off("mixed-dtype hyper-connection weights")
-    _source, why = _gemv_template()
-    if _source is None:
-        return _off(why)
+    if any(2 <= w <= _GEMV_WIDE_MAX_ROWS for w in widths):
+        _source, why = _gemv_template()
+        if _source is None:
+            return _off(why)
 
     cases = 1
     _COUNTS["probe_cases"] += 1
@@ -2080,13 +2131,10 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
     top = (
         _COMPILED_WIDE_GEMV_MAX_ROWS
         if context == COMPILED
-        else (
-            1
-            if context == EAGER_PLAIN
-            else (EAGER_MAX_ROWS if _STATE["prequant_q8"] else 15)
-        )
+        else (1 if context == EAGER_PLAIN else EAGER_MAX_ROWS)
     )
     seed = 20261110 + 1000 * CONTEXTS.index(context)
+    q8_wide_table_checked = False
     for width in asked:
         if width in context_rows(context, q8=bool(_STATE["prequant_q8"])):
             continue
@@ -2100,30 +2148,40 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
         reason = None
         if _STATE["prequant_q8"]:
             from mtplx.kernels.hc_verify_read_q8 import (
+                _SMALL_MAX_ROWS as _Q8_SMALL_MAX_ROWS,
                 hc_verify_q8_requant_enabled,
                 prepare_q8_verify_pack,
             )
 
-            allow_rq = hc_verify_q8_requant_enabled()
-            reader_pack = getattr(reader, "_q8_verify_pack", None) or prepare_q8_verify_pack(
-                reader, allow_requant=allow_rq
-            )
-            mixer_pack = getattr(mixer, "_q8_verify_pack", None) or prepare_q8_verify_pack(
-                mixer, allow_requant=allow_rq
-            )
-            for module, pack, pending in (
-                (reader, reader_pack, False),
-                (reader, reader_pack, True),
-                (mixer, mixer_pack, False),
-            ):
+            if width > _Q8_SMALL_MAX_ROWS and not q8_wide_table_checked:
                 _COUNTS["probe_cases"] += 1
-                seed += 1
                 try:
-                    reason = _probe_case_q8(module, pack, width, pending, seed, context)
+                    reason = _table_check(_STATE["dtype"])
                 except Exception as exc:
                     reason = f"{type(exc).__name__}: {exc}"
-                if reason is not None:
-                    break
+                if reason is None:
+                    q8_wide_table_checked = True
+            if reason is None:
+                allow_rq = hc_verify_q8_requant_enabled()
+                reader_pack = getattr(reader, "_q8_verify_pack", None) or prepare_q8_verify_pack(
+                    reader, allow_requant=allow_rq
+                )
+                mixer_pack = getattr(mixer, "_q8_verify_pack", None) or prepare_q8_verify_pack(
+                    mixer, allow_requant=allow_rq
+                )
+                for module, pack, pending in (
+                    (reader, reader_pack, False),
+                    (reader, reader_pack, True),
+                    (mixer, mixer_pack, False),
+                ):
+                    _COUNTS["probe_cases"] += 1
+                    seed += 1
+                    try:
+                        reason = _probe_case_q8(module, pack, width, pending, seed, context)
+                    except Exception as exc:
+                        reason = f"{type(exc).__name__}: {exc}"
+                    if reason is not None:
+                        break
         else:
             if width == 1:
                 from mtplx.models.qwen4_exp import _fused_hc_enabled, _fused_hc_v3_enabled
@@ -2137,6 +2195,8 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
                     reason = f"the one-row kernels do not serve hc {hc}, low rank {lowrank}"
                 else:
                     reason = _gemv1_template()[1]
+            elif 2 <= width <= _GEMV_WIDE_MAX_ROWS:
+                reason = _gemv_template()[1]
             if reason is None:
                 for module, pending in ((reader, False), (reader, True), (mixer, False)):
                     _COUNTS["probe_cases"] += 1
