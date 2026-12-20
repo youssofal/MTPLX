@@ -61,6 +61,8 @@ from __future__ import annotations
 import os
 import re
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any, Iterable, Optional
 
@@ -147,6 +149,19 @@ _ENGAGED_ROWS: set[int] = set()
 _ENGAGED_EAGER: set[tuple[str, int]] = set()
 #: True while a probe evaluates the stock chain: no read is served then.
 _PROBING = [False]
+#: Private probe/test override for wide fused ``[w_down; w_inject]`` dispatch (keeps ``read_rows`` public API stable).
+_FUSED_DI_OVERRIDE: ContextVar[Optional[bool]] = ContextVar(
+    "hc_verify_read_fused_di_override", default=None
+)
+
+
+@contextmanager
+def _fused_down_inject_override(enabled: Optional[bool]):
+    token = _FUSED_DI_OVERRIDE.set(enabled)
+    try:
+        yield
+    finally:
+        _FUSED_DI_OVERRIDE.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -1439,7 +1454,6 @@ def read_rows(
     eps: float,
     sigmoid: mx.array,
     plain_inject: bool = False,
-    fused_down_inject: Optional[bool] = None,
 ):
     """One read of ``x`` ``[rows, hc * width]`` in three dispatches.
 
@@ -1495,10 +1509,11 @@ def read_rows(
         raise ValueError("the plain inject gate is a one-row lowering")
 
     if rows >= 16:
+        override = _FUSED_DI_OVERRIDE.get()
         use_fused_di = (
             rows not in (_STATE.get("fused_di_disabled") or ())
-            if fused_down_inject is None
-            else bool(fused_down_inject)
+            if override is None
+            else bool(override)
         )
         mixed, inject_out = _tiled_m16_products(
             normed, w_down, w_up, w_inject if has_inject else None, sigmoid,
@@ -1883,7 +1898,7 @@ def _probe_case(
     from mtplx.compile_state import compiled_step_body
 
     probe_ctx = compiled_step_body() if context == COMPILED else nullcontext()
-    with probe_ctx:
+    with probe_ctx, _fused_down_inject_override(fused_down_inject):
         mixed, written, inject = read_rows(
             x.reshape(rows, hcd),
             module.hc_norm.weight,
@@ -1896,7 +1911,6 @@ def _probe_case(
             eps=float(module.hc_norm.eps),
             sigmoid=sigmoid_table(dtype),
             plain_inject=context == EAGER_PLAIN,
-            fused_down_inject=fused_down_inject,
         )
     pairs = [("mixed", ref_mixed.reshape(rows, width), mixed)]
     if combine:

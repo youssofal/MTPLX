@@ -710,19 +710,21 @@ def test_hc_verify_read_fused_down_inject_bit_exact_and_dispatch_cut(
         mx.eval(exp_mixed, exp_written, exp_inj)
 
         # Compare fused 5-dispatch path bit-for-bit against BOTH 6-dispatch hc_verify_read AND stock math!
-        ref_mixed, ref_written, ref_inj = hc_verify_read.read_rows(
-            x, norm_w, w_down, w_up, w_inject, p_out, p_inj,
-            hc=hc, eps=1e-6, sigmoid=sig, fused_down_inject=False,
-        )
+        with hc_verify_read._fused_down_inject_override(False):
+            ref_mixed, ref_written, ref_inj = hc_verify_read.read_rows(
+                x, norm_w, w_down, w_up, w_inject, p_out, p_inj,
+                hc=hc, eps=1e-6, sigmoid=sig,
+            )
         mx.eval(ref_mixed, ref_written, ref_inj)
 
         # Reset counters before fused call.
         calls.clear()
         mm_shapes.clear()
-        got_mixed, got_written, got_inj = hc_verify_read.read_rows(
-            x, norm_w, w_down, w_up, w_inject, p_out, p_inj,
-            hc=hc, eps=1e-6, sigmoid=sig, fused_down_inject=True,
-        )
+        with hc_verify_read._fused_down_inject_override(True):
+            got_mixed, got_written, got_inj = hc_verify_read.read_rows(
+                x, norm_w, w_down, w_up, w_inject, p_out, p_inj,
+                hc=hc, eps=1e-6, sigmoid=sig,
+            )
         mx.eval(got_mixed, got_written, got_inj)
 
         # Bit-exact parity vs 6-dispatch path on BOTH BF16 & FP16 (mixed, written, inject)!
@@ -1050,8 +1052,13 @@ def test_lossless_m5_nax_gate_fail_closed_and_m1_m4_fallback(
     monkeypatch.delenv(moe_staged_nax.ENV_MOE_STAGED_NAX, raising=False)
     monkeypatch.delenv(moe_staged_nax.ENV_MOE_STAGED_NAX_MIN_ROWS, raising=False)
     monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
-    monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(
+        mx.fast,
+        "metal_kernel",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no GPU")),
+    )
     monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
     monkeypatch.setattr(moe_staged_nax, "available", lambda: True)
     monkeypatch.setattr(moe_staged_nax, "serves", lambda *a, **kw: True)
@@ -1233,7 +1240,7 @@ def test_lossless_m5_nax_gate_fail_closed_and_m1_m4_fallback(
 
         # 5. Non-NAX Mac (M1-M4 / MTPLX_FORCE_GPU_FAMILY_FALLBACK=1) disables Lossless M5 NAX!
         monkeypatch.undo()
-        monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
+        monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
         monkeypatch.setattr(mx.metal, "is_available", lambda: True)
         monkeypatch.setenv(nax_detect.FORCE_FALLBACK_ENV, "1")
         assert moe_staged_nax.available() is False
@@ -1630,3 +1637,388 @@ def test_offline_air_paged_scatter_and_pooled_row_kernels() -> None:
                     )
                     compiled += 1
     assert compiled >= 50
+
+
+# ---------------------------------------------------------------------------
+# 5. R1 review fixes: Lossless raw expert output probe, wide router fallback,
+#    and hc_verify_read.read_rows public signature lock
+# ---------------------------------------------------------------------------
+
+
+def _build_qwen4_hc_decoder_layer_fixture(dt: mx.Dtype, *, lut: bool) -> Any:
+    """Build a synthetic Qwen4 DecoderLayer with HC + 256-expert MoE (shape-only, CPU-safe)."""
+    from mtplx.models.qwen4_exp import DecoderLayer
+
+    h, ni, k, e = 2048, 512, 8, 256
+
+    def _affine(*shape: int) -> SimpleNamespace:
+        o = (*shape[:-1], shape[-1] // 64)
+        return SimpleNamespace(
+            mode="affine",
+            bits=8,
+            group_size=64,
+            weight=mx.zeros((*shape[:-1], shape[-1] // 4), mx.uint32),
+            scales=mx.ones(o, dt),
+            biases=mx.zeros(o, dt),
+        )
+
+    class _CountingBlock:
+        fallback = 0
+
+        def __call__(self, x: mx.array) -> mx.array:
+            self.fallback += 1
+            return x
+
+    block = _CountingBlock()
+    block.num_experts = e
+    block.top_k = k
+    block.gate = _affine(e, h)
+    block.shared_expert_gate = _affine(1, h)
+    shared = _affine(2 * ni, h)
+    block.shared_expert = SimpleNamespace(
+        gu_weight=shared.weight,
+        gu_scales=shared.scales,
+        gu_biases=shared.biases,
+        mode="affine",
+        bits=8,
+        group_size=64,
+        down_proj=_affine(h, ni),
+    )
+    sw = SimpleNamespace(
+        mode=("lut4_lm" if lut else "affine"),
+        bits=(4 if lut else 8),
+        group_size=(32 if lut else 64),
+    )
+    dn = _affine(1, h, ni)
+    for key in ("weight", "scales", "biases"):
+        arr = getattr(dn, key)
+        setattr(dn, key, mx.broadcast_to(arr, (e, *arr.shape[1:])))
+    sw.down_proj = dn
+    sw.gu_scales = mx.broadcast_to(mx.ones((), dt), (e, 2 * ni, h // sw.group_size))
+    if lut:
+        sw.gu_lut4_weight = mx.broadcast_to(mx.zeros((), mx.uint32), (e, 2 * ni, h // 8))
+    else:
+        sw.gu_weight = mx.broadcast_to(mx.zeros((), mx.uint32), (e, 2 * ni, h // 4))
+        sw.gu_biases = sw.gu_scales
+    block.switch_mlp = sw
+
+    layer = DecoderLayer.__new__(DecoderLayer)
+    layer._no_grad = set()
+    layer._training = False
+    layer.is_linear = False
+
+    def _hc(x: mx.array, pending: Any = None) -> tuple[mx.array, mx.array, mx.array]:
+        return x[:, :, :h], x, mx.ones((*x.shape[:2], 4), dt)
+
+    layer.attn_hyper_connection = _hc
+    layer.mlp_hyper_connection = _hc
+    layer.self_attn = lambda x, c: x
+    layer.mlp = block
+    return layer
+
+
+def _run_m24_decoder_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    dt: mx.Dtype,
+    *,
+    case: str,
+    lut: bool,
+) -> dict[str, Any]:
+    """Run real extend_qwen4_moe_grouped_verify + DecoderLayer(defer_combine=True) on CPU."""
+    from mtplx import runtime as runtime_mod
+    from mtplx.models.qwen4_exp import _hyper_residual_write
+
+    cpu_default = mx.default_device
+    assert cpu_default() == mx.cpu
+
+    lay = _build_qwen4_hc_decoder_layer_fixture(dt, lut=lut)
+    block = lay.mlp
+    assert moe_grouped_verify._block_contract_reason(block, lay, rows=24) is None
+    rt = SimpleNamespace(layers=[lay])
+    checks: list[dict[str, Any]] = []
+    seen_inputs: list[tuple[Any, ...]] = []
+    raw_views = moe_grouped_verify._cached_routed_views
+    orig_run_in_ctx = moe_grouped_verify._run_in_context
+
+    def _value(x: mx.array, hyper: Any, inj: Any, factor: float) -> mx.array:
+        blk = (x * factor).astype(x.dtype)
+        with compiled_step_body():
+            return _hyper_residual_write(hyper, blk, inj) if hyper is not None else blk
+
+    def _ref(blk: Any, x: mx.array, hyper: Any, inj: Any) -> mx.array:
+        if case == "stock_error":
+            raise RuntimeError("unrelated stock failure")
+        return _value(x, hyper, inj, 0.025)
+
+    def _capture(context: str, fn: Any, *inputs: Any) -> mx.array:
+        seen_inputs.append(inputs)
+        return orig_run_in_ctx(context, fn, *inputs)
+
+    def _route(x: mx.array, *a: Any, allow_wide_fused: bool = True, **kw: Any) -> tuple[mx.array, None, mx.array]:
+        assert cpu_default() == mx.cpu
+        checks.append(dict(fused=allow_wide_fused))
+        if case in ("compile_affine", "compile_lut4") and allow_wide_fused:
+            raise RuntimeError("controlled wide route compile refusal")
+        if case == "gpu_exec_fault" and allow_wide_fused:
+            raise RuntimeError("[METAL] Command buffer execution failed: GPU timeout")
+        if case == "lut_persistent_mismatch":
+            scale = 1.0
+        elif case in ("affine_mismatch", "lut_mismatch") and allow_wide_fused:
+            scale = 1.0
+        else:
+            scale = 0.025
+        y = x * scale
+        if case == "router_outlier" and allow_wide_fused:
+            y = mx.where(mx.arange(x.shape[0])[:, None] == 0, y * 1.5, y)
+        return y, None, mx.zeros((x.shape[0], 512), dt)
+
+    def _tail(logits: mx.array, *a: Any, **kw: Any) -> tuple[None, mx.array, None, SimpleNamespace]:
+        groups = SimpleNamespace(
+            unique_experts=None,
+            pair_indices=None,
+            pair_offsets=None,
+            num_unique=None,
+            indirect_grid=None,
+        )
+        return None, logits, None, groups
+
+    def _snax_down(x: mx.array, *a: Any, **kw: Any) -> mx.array:
+        assert kw["out_dtype"] == mx.float32 and kw["use_int8_nax"] is False
+        return x
+
+    def _reduce(y: mx.array, scores: mx.array, shared: Any, hyper: Any, inject: Any, **kw: Any) -> mx.array:
+        snax = not kw.get("exact_col_reduce", False)
+        checks[-1].update(staged=snax, residual=hyper is not None)
+        factor = 1.1 if (snax and case in ("residual_mask", "lut4_residual_mask")) else 1.0
+        if hyper is not None:
+            scores = scores.reshape(1, -1, 2048)
+        return _value(scores, hyper, inject, factor)
+
+    def _first(x: mx.array, *a: Any, **kw: Any) -> mx.array:
+        return x
+
+    with monkeypatch.context() as mp:
+        mp.delenv(moe_staged_nax.ENV_MOE_STAGED_NAX, raising=False)
+        mp.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
+        mp.setattr(mx, "default_device", lambda: mx.gpu)
+        mp.setattr(mx.metal, "is_available", lambda: True)
+        mp.setattr(moe_staged_nax, "available", lambda: True)
+        mp.setattr(
+            mx.fast,
+            "metal_kernel",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no GPU")),
+        )
+        for name, stub in {
+            "_run_in_context": _capture,
+            "_stock_block_forward": _ref,
+            "_lut4_block_reference": _ref,
+            "_prime_routed_views": lambda b: None,
+            "_cached_routed_views": lambda b, **kw: raw_views(b, use_one_expert_view=False),
+            "_tables_for_context": lambda *a: (None, None),
+            "route_logits_shared": _route,
+            "route_logits_shared_prerotate": lambda x, *a, **kw: (*_route(x, *a, **kw), x),
+            "route_tail_grouped": _tail,
+            "grouped_routed_glu": _first,
+            "grouped_routed_down": _first,
+            "reduce_precomputed_shared_residual": _reduce,
+        }.items():
+            mp.setattr(moe_grouped_verify, name, stub)
+        mp.setattr(moe_staged_nax, "moe_staged_nax_gate_up_glu", _first)
+        mp.setattr(moe_staged_nax, "moe_staged_nax_down", _snax_down)
+        mp.setattr(mx, "quantized_matmul", _first)
+
+        saved_report = dict(moe_grouped_verify._REPORT)
+        try:
+            setattr(block, moe_grouped_verify._ATTR, (16,))
+            setattr(block, moe_grouped_verify._DTYPE_ATTR, dt)
+            setattr(block, moe_grouped_verify._STAGED_NAX_ROWS_ATTR, frozenset())
+            rt.qwen4_moe_coalesced_report = dict(layers=1, bound=1, rows=(16,))
+            rep = runtime_mod.extend_qwen4_moe_grouped_verify(rt, (24,))
+            probe_checks = list(checks)
+
+            probe_x = seen_inputs[0][0] if seen_inputs else mx.ones((1, 24, 2048), dtype=dt)
+            x = mx.concatenate([probe_x.reshape(24, 1, 2048)] * 4, axis=-1)
+            with launch_cuts.capture_forward() as routes:
+                actual = lay(x, input_ids=None, ssm_mask=None, cache=None, defer_combine=True)[1][0]
+                mx.eval(actual)
+            deferred_err = None
+            if case != "stock_error":
+                deferred_err = moe_grouped_verify._lut4_outputs_close(
+                    _ref(block, x[:, :, :2048], None, None), actual, dt
+                )
+            return {
+                "report": rep,
+                "block": block,
+                "bound": list(getattr(block, moe_grouped_verify._ATTR)),
+                "staged_rows": set(getattr(block, moe_grouped_verify._STAGED_NAX_ROWS_ATTR)),
+                "wfr_rows": set(getattr(block, moe_grouped_verify._WIDE_FUSED_ROUTE_ROWS_ATTR)),
+                "probes": probe_checks,
+                "live_route": checks[len(probe_checks)] if not block.fallback else None,
+                "served": sorted(routes.used),
+                "stock_calls": block.fallback,
+                "deferred_error": deferred_err,
+            }
+        finally:
+            moe_grouped_verify._REPORT.clear()
+            moe_grouped_verify._REPORT.update(saved_report)
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+def test_lossless_wide_staged_nax_raw_expert_probe_rejects_residual_masked_errors(
+    monkeypatch: pytest.MonkeyPatch, dtype: mx.Dtype
+) -> None:
+    """P1 #1: M=24 Lossless staged NAX verifies raw expert output before residual across BF16 & FP16."""
+    # 1. 10% staged-only error masked by HC residual MUST be rejected by the raw expert probe.
+    res_mask = _run_m24_decoder_probe(monkeypatch, dtype, case="residual_mask", lut=False)
+    assert res_mask["bound"] == [16, 24]
+    assert 24 not in res_mask["staged_rows"]
+    assert res_mask["served"] == [moe_grouped_verify.CUT]
+    assert res_mask["stock_calls"] == 0
+    assert res_mask["deferred_error"] is None
+    assert res_mask["live_route"] == {"fused": True, "staged": False, "residual": False}
+    assert any(
+        "raw expert output" in msg for msg in res_mask["report"]["staged_nax_declined"]
+    ), res_mask["report"]["staged_nax_declined"]
+    # Verify both combined (residual=True) and raw (residual=False) staged probes executed.
+    assert any(p.get("staged") and p.get("residual") is True for p in res_mask["probes"])
+    assert any(p.get("staged") and p.get("residual") is False for p in res_mask["probes"])
+
+    # 2. 50% one-row outlier in wide fused router fails scalar fused check (retries unfused)
+    #    AND fails staged NAX raw check instead of sneaking past via residual magnitude.
+    res_out = _run_m24_decoder_probe(monkeypatch, dtype, case="router_outlier", lut=False)
+    assert res_out["bound"] == [16, 24]
+    assert 24 not in res_out["staged_rows"]
+    assert 24 not in res_out["wfr_rows"]
+    assert res_out["served"] == [moe_grouped_verify.CUT]
+    assert res_out["stock_calls"] == 0
+    assert res_out["deferred_error"] is None
+    assert res_out["live_route"] == {"fused": False, "staged": False, "residual": False}
+    assert any(
+        "raw expert output" in msg for msg in res_out["report"]["staged_nax_declined"]
+    ), res_out["report"]["staged_nax_declined"]
+    assert res_out["report"]["wide_fused_route_declined"]
+
+    # 3. Bare-Speed LUT4 10% staged-only error AND 50% one-row router outlier masked by HC residual
+    #    are both caught on raw checks, falling back to verified scalar / unfused router!
+    res_lut_mask = _run_m24_decoder_probe(monkeypatch, dtype, case="lut4_residual_mask", lut=True)
+    assert res_lut_mask["bound"] == [16, 24]
+    assert 24 not in res_lut_mask["staged_rows"]
+    assert res_lut_mask["served"] == [moe_grouped_verify.CUT]
+    assert res_lut_mask["stock_calls"] == 0
+    assert res_lut_mask["deferred_error"] is None
+    assert any(
+        "raw expert output" in msg for msg in res_lut_mask["report"]["staged_nax_declined"]
+    ), res_lut_mask["report"]["staged_nax_declined"]
+
+    res_lut_out = _run_m24_decoder_probe(monkeypatch, dtype, case="router_outlier", lut=True)
+    assert res_lut_out["bound"] == [16, 24]
+    assert 24 not in res_lut_out["staged_rows"]
+    assert 24 not in res_lut_out["wfr_rows"]
+    assert res_lut_out["served"] == [moe_grouped_verify.CUT]
+    assert res_lut_out["stock_calls"] == 0
+    assert res_lut_out["deferred_error"] is None
+    assert res_lut_out["live_route"] == {"fused": False, "staged": False, "residual": False}
+    assert any(
+        "raw expert output" in msg for msg in res_lut_out["report"]["wide_fused_route_declined"]
+    ), res_lut_out["report"]["wide_fused_route_declined"]
+    assert any(
+        "raw expert output" in msg for msg in res_lut_out["report"]["staged_nax_declined"]
+    ), res_lut_out["report"]["staged_nax_declined"]
+
+    # 4. Healthy M=24 Lossless layer passes BOTH combined & raw probes and serves moe_staged_nax.
+    res_ok = _run_m24_decoder_probe(monkeypatch, dtype, case="clean", lut=False)
+    assert res_ok["bound"] == [16, 24]
+    assert 24 in res_ok["staged_rows"]
+    assert 24 in res_ok["wfr_rows"]
+    assert res_ok["served"] == [moe_grouped_verify.CUT, "moe_staged_nax"]
+    assert res_ok["stock_calls"] == 0
+    assert res_ok["deferred_error"] is None
+    assert res_ok["live_route"] == {"fused": True, "staged": True, "residual": False}
+    assert res_ok["report"]["staged_nax_declined"] == {}
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+def test_wide_fused_router_fallback_on_lut4_mismatch_and_compile_refusal(
+    monkeypatch: pytest.MonkeyPatch, dtype: mx.Dtype
+) -> None:
+    """P1 #2: M=24 fused-router LUT4 mismatch and compile refusal fall back to scalar/split router."""
+    # 1. Bare-Speed LUT4 fused-router mismatch retries unfused router and keeps grouped MoE active.
+    res_lut = _run_m24_decoder_probe(monkeypatch, dtype, case="lut_mismatch", lut=True)
+    assert res_lut["bound"] == [16, 24]
+    assert 24 not in res_lut["wfr_rows"]
+    assert 24 not in res_lut["staged_rows"]
+    assert res_lut["served"] == [moe_grouped_verify.CUT]
+    assert res_lut["stock_calls"] == 0
+    assert res_lut["deferred_error"] is None
+    assert res_lut["live_route"] == {"fused": False, "staged": False, "residual": False}
+    assert res_lut["report"]["declined"] == {}
+    assert any(
+        "lut4_lm mismatch" in msg for msg in res_lut["report"]["wide_fused_route_declined"]
+    ), res_lut["report"]["wide_fused_route_declined"]
+
+    # 2. Recoverable fused-router compile refusal (affine & LUT4) retries unfused router cleanly.
+    for case_name, is_lut in (("compile_affine", False), ("compile_lut4", True)):
+        res_cmp = _run_m24_decoder_probe(monkeypatch, dtype, case=case_name, lut=is_lut)
+        assert res_cmp["bound"] == [16, 24]
+        assert 24 not in res_cmp["wfr_rows"]
+        assert 24 not in res_cmp["staged_rows"]
+        assert res_cmp["served"] == [moe_grouped_verify.CUT]
+        assert res_cmp["stock_calls"] == 0
+        assert res_cmp["deferred_error"] is None
+        assert res_cmp["live_route"] == {"fused": False, "staged": False, "residual": False}
+        assert res_cmp["report"]["declined"] == {}
+        assert any(
+            "controlled wide route compile refusal" in msg
+            for msg in res_cmp["report"]["wide_fused_route_declined"]
+        ), res_cmp["report"]["wide_fused_route_declined"]
+
+    # 3. Negative controls: unrelated stock failure, submitted GPU execution fault, and persistent
+    #    LUT4 mismatch MUST still fail closed and surface in report["declined"].
+    res_stock = _run_m24_decoder_probe(monkeypatch, dtype, case="stock_error", lut=False)
+    assert res_stock["bound"] == [16]
+    assert res_stock["stock_calls"] == 1
+    assert any("unrelated stock failure" in msg for msg in res_stock["report"]["declined"])
+    assert res_stock["probes"] == []
+
+    res_gpu = _run_m24_decoder_probe(monkeypatch, dtype, case="gpu_exec_fault", lut=False)
+    assert res_gpu["bound"] == [16]
+    assert res_gpu["stock_calls"] == 1
+    assert any("Command buffer execution failed" in msg for msg in res_gpu["report"]["declined"])
+    assert len(res_gpu["probes"]) == 1 and res_gpu["probes"][0]["fused"] is True
+
+    res_persist = _run_m24_decoder_probe(
+        monkeypatch, dtype, case="lut_persistent_mismatch", lut=True
+    )
+    assert res_persist["bound"] == [16]
+    assert res_persist["stock_calls"] == 1
+    assert any("lut4_lm mismatch at M=24" in msg for msg in res_persist["report"]["declined"])
+
+
+def test_hc_verify_read_public_signature_preserved_and_override_scoped() -> None:
+    """Test #3: hc_verify_read.read_rows preserves its locked public signature and private override resets."""
+    import inspect
+
+    assert list(inspect.signature(hc_verify_read.read_rows).parameters.keys()) == [
+        "x",
+        "gamma",
+        "w_down",
+        "w_up",
+        "w_inject",
+        "block_out",
+        "inject",
+        "hc",
+        "eps",
+        "sigmoid",
+        "plain_inject",
+    ]
+    assert hc_verify_read._FUSED_DI_OVERRIDE.get() is None
+    with hc_verify_read._fused_down_inject_override(False):
+        assert hc_verify_read._FUSED_DI_OVERRIDE.get() is False
+        with hc_verify_read._fused_down_inject_override(True):
+            assert hc_verify_read._FUSED_DI_OVERRIDE.get() is True
+        assert hc_verify_read._FUSED_DI_OVERRIDE.get() is False
+    assert hc_verify_read._FUSED_DI_OVERRIDE.get() is None
+    with pytest.raises(RuntimeError, match="boom"):
+        with hc_verify_read._fused_down_inject_override(True):
+            raise RuntimeError("boom")
+    assert hc_verify_read._FUSED_DI_OVERRIDE.get() is None

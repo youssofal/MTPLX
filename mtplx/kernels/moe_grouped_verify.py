@@ -126,6 +126,7 @@ _STAGED_NAX_ROWS_ATTR = "_mtplx_moe_staged_nax_rows"
 _STAGED_NAX_OK_ATTR = "_mtplx_moe_staged_nax_ok"
 _STAGED_NAX_DECLINED_ATTR = "_mtplx_moe_staged_nax_declined"
 _WIDE_FUSED_ROUTE_ROWS_ATTR = "_mtplx_moe_wide_fused_route_rows"
+_WIDE_FUSED_ROUTE_DECLINED_ATTR = "_mtplx_moe_wide_fused_route_declined"
 #: Minimum row width for unlocking FP32-accumulated M5+ NAX grouped MoE in Lossless mode.
 #: Narrow/solo Lossless widths (M <= 16) stay strictly on the exact Class-A fused path.
 LOSSLESS_STAGED_NAX_MIN_ROWS = 17
@@ -8395,6 +8396,7 @@ def forward(
             _use_snax = True
 
     if _use_snax:
+        snax_wide_fused = True if allow_wide_fused_route is None else bool(allow_wide_fused_route)
         need_in_h32 = bool(packing.routed_mode == "lut4_lm" and packing.routed_h32)
         shared_h = None
         # Launch 1: router logits + shared gate + shared gate/up/SwiGLU (+ fused FWHT-32 x_rot).
@@ -8409,6 +8411,7 @@ def forward(
                     rgu_signs,
                     packing=packing,
                     geom=geom,
+                    allow_wide_fused=snax_wide_fused,
                 )
             else:
                 logits, shared_logits, shared_h = route_logits_shared(
@@ -8419,6 +8422,7 @@ def forward(
                     silu_tbl,
                     packing=packing,
                     geom=geom,
+                    allow_wide_fused=snax_wide_fused,
                 )
                 x_in = flat_x
         else:
@@ -8430,10 +8434,16 @@ def forward(
                     rgu_signs,
                     packing=packing,
                     geom=geom,
+                    allow_wide_fused=snax_wide_fused,
                 )
             else:
                 logits, shared_logits = route_logits(
-                    flat_x, router_pack, sgate_pack, packing=packing, geom=geom
+                    flat_x,
+                    router_pack,
+                    sgate_pack,
+                    packing=packing,
+                    geom=geom,
+                    allow_wide_fused=snax_wide_fused,
                 )
                 x_in = flat_x
             if has_shared and sgu_pack is not None:
@@ -9248,9 +9258,30 @@ def _existing_staged_nax_rows(block: Any, existing_rows: tuple[int, ...]) -> fro
     return frozenset()
 
 
+def _is_recoverable_wide_fused_route_exc(exc: BaseException) -> bool:
+    """Return True for recoverable wide fused-router build/compile refusals, False for execution faults."""
+
+    if not isinstance(exc, (RuntimeError, ValueError)):
+        return False
+    msg = str(exc).lower()
+    return not any(
+        tok in msg
+        for tok in (
+            "command buffer",
+            "execution failed",
+            "timed out",
+            "gpu fault",
+            "page fault",
+            "device removed",
+            "out of memory",
+            "metal abort",
+        )
+    )
+
+
 def _clone_report_snapshot(src: dict[str, Any]) -> dict[str, Any]:
     snap = dict(src)
-    for key in ("declined", "partial_rows_declined", "staged_nax_declined"):
+    for key in ("declined", "partial_rows_declined", "staged_nax_declined", "wide_fused_route_declined"):
         if isinstance(snap.get(key), dict):
             snap[key] = dict(snap[key])
     return snap
@@ -9306,12 +9337,14 @@ def install(
         staged_nax_rows: set[int] = set()
         wide_fused_route_rows: set[int] = set()
         snax_failures: dict[int, str] = {}
+        wfr_failures: dict[int, str] = {}
         packing = None
         geom = None
         dtype = None
         setattr(block, _STAGED_NAX_ROWS_ATTR, frozenset())
         setattr(block, _STAGED_NAX_OK_ATTR, False)
         setattr(block, _WIDE_FUSED_ROUTE_ROWS_ATTR, frozenset())
+        setattr(block, _WIDE_FUSED_ROUTE_DECLINED_ATTR, {})
 
         if contract_ok_rows:
             packing = packing_of(block)
@@ -9330,45 +9363,90 @@ def install(
                 else:
                     hyper, inject = None, None
                 try:
+                    check_raw = None
                     if packing.has_lut4:
                         check = _lut4_check(
                             block, x, hyper, inject, proofs, (index, m, packing, geom, down_mode)
                         )
+                        if has_hc and m > 16:
+                            check_raw = _lut4_check(
+                                block, x, None, None, proofs, (index, m, packing, geom, down_mode, "raw")
+                            )
                     else:
                         want = _run_in_context(
                             launch_cuts.COMPILED,
                             lambda a, b, c: _stock_block_forward(block, a, b, c),
                             x, hyper, inject,
                         )
-                    got = _run_in_context(
-                        launch_cuts.COMPILED,
-                        lambda a, b, c: forward(
-                            block,
-                            a,
-                            b,
-                            c,
-                            context=launch_cuts.COMPILED,
-                            down_mode=down_mode,
-                            allow_staged_nax=False,
-                            allow_wide_fused_route=True,
-                        ),
-                        x, hyper, inject,
-                    )
-                    if packing.has_lut4:
-                        tol_err = check("grouped", got)
-                        if tol_err is not None:
-                            row_failures[m] = f"lut4_lm mismatch at M={m} ({down_mode}): {tol_err}"
-                            continue
-                        if m > 16:
-                            wide_fused_route_rows.add(m)
-                    elif launch_cuts.bits_equal(want, got):
-                        if m > 16:
-                            wide_fused_route_rows.add(m)
-                    else:
-                        # At M > 16, stock mx.quantized_matmul may switch router/shared
-                        # to tiled qmm_t (different FP32 K-order from fused qmv_wide).
-                        # Keep the Class-A scalar fallback strictly bit-exact by retrying
-                        # with stock router/shared QMM; M5 NAX (below) still runs fused 1-launch!
+                    wide_fused_err: Optional[str] = None
+                    got = None
+                    try:
+                        got = _run_in_context(
+                            launch_cuts.COMPILED,
+                            lambda a, b, c: forward(
+                                block,
+                                a,
+                                b,
+                                c,
+                                context=launch_cuts.COMPILED,
+                                down_mode=down_mode,
+                                allow_staged_nax=False,
+                                allow_wide_fused_route=True,
+                            ),
+                            x, hyper, inject,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        if m > 16 and _is_recoverable_wide_fused_route_exc(exc):
+                            wide_fused_err = f"{type(exc).__name__}: {exc}"
+                        else:
+                            raise
+
+                    if wide_fused_err is None:
+                        assert got is not None
+                        if packing.has_lut4:
+                            tol_err = check("grouped", got)
+                            if tol_err is None and check_raw is not None:
+                                try:
+                                    got_raw = _run_in_context(
+                                        launch_cuts.COMPILED,
+                                        lambda a: forward(
+                                            block,
+                                            a,
+                                            None,
+                                            None,
+                                            context=launch_cuts.COMPILED,
+                                            down_mode=down_mode,
+                                            allow_staged_nax=False,
+                                            allow_wide_fused_route=True,
+                                        ),
+                                        x,
+                                    )
+                                except Exception as exc:  # noqa: BLE001
+                                    if _is_recoverable_wide_fused_route_exc(exc):
+                                        wide_fused_err = f"{type(exc).__name__}: {exc}"
+                                    else:
+                                        raise
+                                else:
+                                    raw_tol_err = check_raw("grouped_raw", got_raw)
+                                    if raw_tol_err is not None:
+                                        tol_err = f"raw expert output {raw_tol_err}"
+                            if wide_fused_err is None:
+                                if tol_err is None:
+                                    if m > 16:
+                                        wide_fused_route_rows.add(m)
+                                else:
+                                    wide_fused_err = f"lut4_lm mismatch: {tol_err}"
+                        elif launch_cuts.bits_equal(want, got):
+                            if m > 16:
+                                wide_fused_route_rows.add(m)
+                        else:
+                            wide_fused_err = "bit mismatch"
+
+                    if wide_fused_err is not None:
+                        # At M > 16, wide fused route_logits_shared / route_logits may
+                        # diverge from stock tiled qmm_t (on affine or lut4_lm) or hit a
+                        # recoverable Metal build refusal. Retry the verified split/QMM
+                        # router on the exact same inputs before abandoning grouped MoE.
                         passed_fallback = False
                         if m > 16:
                             got_fb = _run_in_context(
@@ -9385,24 +9463,58 @@ def install(
                                 ),
                                 x, hyper, inject,
                             )
-                            if launch_cuts.bits_equal(want, got_fb):
+                            if packing.has_lut4:
+                                fb_err = check("grouped_unfused_route", got_fb)
+                                if fb_err is None and check_raw is not None:
+                                    got_fb_raw = _run_in_context(
+                                        launch_cuts.COMPILED,
+                                        lambda a: forward(
+                                            block,
+                                            a,
+                                            None,
+                                            None,
+                                            context=launch_cuts.COMPILED,
+                                            down_mode=down_mode,
+                                            allow_staged_nax=False,
+                                            allow_wide_fused_route=False,
+                                        ),
+                                        x,
+                                    )
+                                    fb_raw_err = check_raw("grouped_unfused_route_raw", got_fb_raw)
+                                    if fb_raw_err is not None:
+                                        fb_err = f"raw expert output {fb_raw_err}"
+                                if fb_err is None:
+                                    passed_fallback = True
+                                else:
+                                    wide_fused_err = f"lut4_lm mismatch: {fb_err}"
+                            elif launch_cuts.bits_equal(want, got_fb):
                                 passed_fallback = True
                             else:
                                 got = got_fb
-                        if not passed_fallback:
-                            diag = ""
-                            if m > 16 and _lut4_outputs_close(want, got, dtype) is None:
-                                try:
-                                    want_unsorted = _run_in_context(
-                                        launch_cuts.COMPILED,
-                                        lambda a, b, c: _stock_block_forward_unsorted(block, a, b, c),
-                                        x, hyper, inject,
-                                    )
-                                    if launch_cuts.bits_equal(want_unsorted, got):
-                                        diag = " (diagnostic: matches unsorted gather_qmm only, not stock)"
-                                except Exception:  # noqa: BLE001
-                                    pass
-                            row_failures[m] = f"bit mismatch at M={m} ({down_mode}){diag}"
+                        if passed_fallback:
+                            wfr_failures[m] = (
+                                f"wide_fused_route declined at M={m} ({down_mode}): {wide_fused_err}"
+                            )
+                        else:
+                            if packing.has_lut4:
+                                row_failures[m] = (
+                                    f"lut4_lm mismatch at M={m} ({down_mode}): "
+                                    f"{wide_fused_err.removeprefix('lut4_lm mismatch: ')}"
+                                )
+                            else:
+                                diag = ""
+                                if m > 16 and got is not None and _lut4_outputs_close(want, got, dtype) is None:
+                                    try:
+                                        want_unsorted = _run_in_context(
+                                            launch_cuts.COMPILED,
+                                            lambda a, b, c: _stock_block_forward_unsorted(block, a, b, c),
+                                            x, hyper, inject,
+                                        )
+                                        if launch_cuts.bits_equal(want_unsorted, got):
+                                            diag = " (diagnostic: matches unsorted gather_qmm only, not stock)"
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                                row_failures[m] = f"bit mismatch at M={m} ({down_mode}){diag}"
                             continue
                 except Exception as exc:  # noqa: BLE001
                     row_failures[m] = f"{type(exc).__name__}: {exc}"
@@ -9436,6 +9548,7 @@ def install(
                                     down_mode=down_mode,
                                     allow_staged_nax=True,
                                     force_staged_nax=True,
+                                    allow_wide_fused_route=True,
                                 ),
                                 x, hyper, inject,
                             )
@@ -9443,6 +9556,51 @@ def install(
                                 check("staged_nax", got_snax)
                                 if packing.has_lut4 else _lut4_outputs_close(want, got_snax, dtype)
                             )
+                            # In wide Lossless (M >= LOSSLESS_STAGED_NAX_MIN_ROWS), DecoderLayer
+                            # defaults to defer_combine=True and requests raw expert output
+                            # (hyper=None, inject=None). Verify the raw output BEFORE adding
+                            # the residual so residual magnitude cannot mask a real BF16/FP16
+                            # discrepancy or fused-router outlier.
+                            if (
+                                snax_err is None
+                                and has_hc
+                                and m >= LOSSLESS_STAGED_NAX_MIN_ROWS
+                            ):
+                                got_snax_raw = _run_in_context(
+                                    launch_cuts.COMPILED,
+                                    lambda a: forward(
+                                        block,
+                                        a,
+                                        None,
+                                        None,
+                                        context=launch_cuts.COMPILED,
+                                        down_mode=down_mode,
+                                        allow_staged_nax=True,
+                                        force_staged_nax=True,
+                                        allow_wide_fused_route=True,
+                                    ),
+                                    x,
+                                )
+                                if packing.has_lut4:
+                                    if check_raw is None:
+                                        check_raw = _lut4_check(
+                                            block,
+                                            x,
+                                            None,
+                                            None,
+                                            proofs,
+                                            (index, m, packing, geom, down_mode, "raw"),
+                                        )
+                                    raw_err = check_raw("staged_nax_raw", got_snax_raw)
+                                else:
+                                    want_raw = _run_in_context(
+                                        launch_cuts.COMPILED,
+                                        lambda a: _stock_block_forward(block, a, None, None),
+                                        x,
+                                    )
+                                    raw_err = _lut4_outputs_close(want_raw, got_snax_raw, dtype)
+                                if raw_err is not None:
+                                    snax_err = f"raw expert output {raw_err}"
                             if snax_err is not None:
                                 snax_failures[m] = f"staged_nax mismatch at M={m}: {snax_err}"
                             else:
@@ -9459,10 +9617,16 @@ def install(
             setattr(block, _STAGED_NAX_OK_ATTR, bool(bound_snax_rows))
             setattr(block, _STAGED_NAX_DECLINED_ATTR, dict(snax_failures))
             setattr(block, _WIDE_FUSED_ROUTE_ROWS_ATTR, bound_wfr_rows)
+            setattr(block, _WIDE_FUSED_ROUTE_DECLINED_ATTR, dict(wfr_failures))
             if snax_failures:
                 sdecl = report.setdefault("staged_nax_declined", {})
                 for fail_why in snax_failures.values():
                     sdecl[fail_why] = sdecl.get(fail_why, 0) + 1
+                    launch_cuts.declined(CUT, fail_why, at_install=True)
+            if wfr_failures:
+                wdecl = report.setdefault("wide_fused_route_declined", {})
+                for fail_why in wfr_failures.values():
+                    wdecl[fail_why] = wdecl.get(fail_why, 0) + 1
                     launch_cuts.declined(CUT, fail_why, at_install=True)
             if row_failures:
                 pdecl = report.setdefault("partial_rows_declined", {})
@@ -9495,6 +9659,7 @@ def install(
             setattr(block, _STAGED_NAX_OK_ATTR, False)
             setattr(block, _STAGED_NAX_DECLINED_ATTR, {})
             setattr(block, _WIDE_FUSED_ROUTE_ROWS_ATTR, frozenset())
+            setattr(block, _WIDE_FUSED_ROUTE_DECLINED_ATTR, {})
             why = next(iter(row_failures.values()), "no supported rows")
             report["declined"][why] = report["declined"].get(why, 0) + 1
             launch_cuts.declined(CUT, why, at_install=True)
@@ -9526,6 +9691,7 @@ def extend(
         "extended": 0,
         "declined": {},
         "staged_nax_declined": {},
+        "wide_fused_route_declined": {},
     }
     if not layers_t or not asked or not launch_cuts.on_gpu():
         return report
@@ -9541,6 +9707,7 @@ def extend(
         prev_snax_rows = _existing_staged_nax_rows(block, existing)
         prev_snax_decl = dict(getattr(block, _STAGED_NAX_DECLINED_ATTR, None) or {})
         prev_wfr_rows = _existing_wide_fused_route_rows(block)
+        prev_wfr_decl = dict(getattr(block, _WIDE_FUSED_ROUTE_DECLINED_ATTR, None) or {})
         missing = tuple(r for r in asked if r not in existing)
         if not missing:
             common_bound_rows = (
@@ -9560,6 +9727,7 @@ def extend(
         added_snax_rows = _existing_staged_nax_rows(block, added)
         added_snax_decl = dict(getattr(block, _STAGED_NAX_DECLINED_ATTR, None) or {})
         added_wfr_rows = _existing_wide_fused_route_rows(block)
+        added_wfr_decl = dict(getattr(block, _WIDE_FUSED_ROUTE_DECLINED_ATTR, None) or {})
         merged = tuple(sorted(set(existing) | set(added)))
         merged_snax_rows = prev_snax_rows | added_snax_rows
         merged_wfr_rows = prev_wfr_rows | added_wfr_rows
@@ -9567,11 +9735,16 @@ def extend(
             m: why for m, why in prev_snax_decl.items() if m not in added_snax_rows
         }
         merged_snax_decl.update(added_snax_decl)
+        merged_wfr_decl = {
+            m: why for m, why in prev_wfr_decl.items() if m not in added_wfr_rows
+        }
+        merged_wfr_decl.update(added_wfr_decl)
         setattr(block, _ATTR, merged)
         setattr(block, _STAGED_NAX_ROWS_ATTR, merged_snax_rows)
         setattr(block, _STAGED_NAX_OK_ATTR, bool(merged_snax_rows))
         setattr(block, _STAGED_NAX_DECLINED_ATTR, merged_snax_decl)
         setattr(block, _WIDE_FUSED_ROUTE_ROWS_ATTR, merged_wfr_rows)
+        setattr(block, _WIDE_FUSED_ROUTE_DECLINED_ATTR, merged_wfr_decl)
         common_bound_rows = (
             set(merged) if common_bound_rows is None else (common_bound_rows & set(merged))
         )
@@ -9589,6 +9762,10 @@ def extend(
         for k_why, cnt in (sub.get("staged_nax_declined") or {}).items():
             report["staged_nax_declined"][k_why] = (
                 report["staged_nax_declined"].get(k_why, 0) + cnt
+            )
+        for k_why, cnt in (sub.get("wide_fused_route_declined") or {}).items():
+            report["wide_fused_route_declined"][k_why] = (
+                report["wide_fused_route_declined"].get(k_why, 0) + cnt
             )
     if common_bound_rows is not None:
         report["bound_rows"] = tuple(sorted(common_bound_rows))
@@ -9614,6 +9791,11 @@ def extend(
                 for k_why, cnt in report["staged_nax_declined"].items():
                     sdecl[k_why] = sdecl.get(k_why, 0) + cnt
                 _REPORT["staged_nax_declined"] = sdecl
+            if report["wide_fused_route_declined"]:
+                wdecl = dict(_REPORT.get("wide_fused_route_declined") or {})
+                for k_why, cnt in report["wide_fused_route_declined"].items():
+                    wdecl[k_why] = wdecl.get(k_why, 0) + cnt
+                _REPORT["wide_fused_route_declined"] = wdecl
     else:
         _REPORT.clear()
         _REPORT.update(_clone_report_snapshot(report))
