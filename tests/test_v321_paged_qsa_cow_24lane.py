@@ -1761,3 +1761,278 @@ def test_r2_p0_1_staggered_ar_join_and_cancel_shrink_layout_pricing_parity() -> 
     assert elapsed_ms < 25.0, f"128K token_keys seal too slow: {elapsed_ms:.2f} ms"
     assert has_mut is False and nbytes == 131_072 * 8
     assert _fast_seal_digest(frozen) == seal_hex
+
+
+def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
+    """Pre-merge rectangular floor and decode-join guard close R3/R4 bursts across all interleavings."""
+    from dataclasses import replace as dc_replace
+    from mtplx.batching.v3_scheduler import Qwen4ConcurrentBatchCoordinator
+    from mtplx.memory_plan import dense_kv_bytes_per_token_from_config
+    from mtplx.server.openai import _Qwen4BatchedExecutionDriver
+
+    cfg = _qwen4_35b_profile()
+    bpt = dense_kv_bytes_per_token_from_config(cfg)
+    assert bpt == 20_480
+    profile = ModelMemoryProfile(
+        config=cfg,
+        model_weights_bytes=22 * GIB,
+        compute_mode="lossless",
+        has_mtp=True,
+    )
+    dev = device_work_profile_for_chip("Apple M5 Max")
+    base_scfg = V3SchedulerConfig.from_memory_plan(
+        ram_gb=128,
+        model_profile=profile,
+        context_len=32_768,
+        device_profile=dev,
+        enable_cow_prefix=True,
+    )
+    # Match the installed Optimized-Quality BF16 + block-drafter M5 Max 128 GiB KV budget (~49.120 GiB).
+    budget_49g = int(49.120 * GIB)
+    scfg = dc_replace(base_scfg, total_kv_budget_bytes=budget_49g)
+
+    class _TinyARModel:
+        model = SimpleNamespace(fa_idx=0, _last_widened=None, _ple_stage_idxs=())
+        mtp = None
+
+        def make_cache(self) -> list[Any]:
+            return [QSACache(4)]
+
+        def __call__(self, x: mx.array, cache: list[Any]) -> mx.array:
+            q = cache[0]
+            if isinstance(q, BatchedQSACache):
+                a = mx.ones((q.batch_size, 1, 1, 1), dtype=mx.bfloat16)
+                q.write_raw_batched(a[:, 0])
+                q.update_kv_batched(a, a)
+                mx.eval(
+                    *(
+                        [q.k_pages, q.v_pages, q.raw_pages]
+                        if q.is_paged
+                        else [q.keys, q.values, q.raw_keys]
+                    )
+                )
+            else:
+                n = q.offset + x.shape[1]
+                a = mx.ones((1, 1, n, 1), dtype=mx.bfloat16)
+                q.state = (a, a, a[:, 0], a[:, 0, : n // 4])
+            return mx.broadcast_to(mx.array([0.0, 0.0, 1.0, 0.0]), (*x.shape, 4))
+
+    def _setup(
+        *, allow_fn: Any = None, budget_override: int | None = None
+    ) -> tuple[V3ContinuousScheduler, _Qwen4BatchedExecutionDriver, Qwen4PagedCapacity, list[tuple[int, str]]]:
+        guard_calls: list[tuple[int, str]] = []
+        run_scfg = scfg if budget_override is None else dc_replace(scfg, total_kv_budget_bytes=budget_override)
+
+        def _fits(peak: int, slot: Any) -> bool:
+            guard_calls.append((int(peak), str(slot.request_id)))
+            if allow_fn is not None and not allow_fn(int(peak), slot):
+                return False
+            return peak <= run_scfg.total_kv_budget_bytes
+
+        cap = Qwen4BatchCapacity.from_plan(run_scfg, cfg, 1_048_576, growth_guard=_fits)
+        assert isinstance(cap, Qwen4PagedCapacity)
+        tiny = _TinyARModel()
+        st = SimpleNamespace(
+            model=tiny,
+            lm=tiny,
+            runtime=None,
+            sessions=None,
+            allow_swap=False,
+            v3_scheduler=None,
+            args=SimpleNamespace(generation_mode="ar"),
+        )
+        dr = _Qwen4BatchedExecutionDriver(st, tiny, tiny)
+        hooks = Qwen4ConcurrentBatchCoordinator(
+            prefill_fn=dr.prefill_fn,
+            batched_decode_fn=dr.batched_decode_fn,
+            free_slot_state_fn=dr.free_slot_state_fn,
+        )
+        sched = V3ContinuousScheduler(config=run_scfg, hooks=hooks, release_slot_fn=dr.release_slot)
+        sched.qwen4_capacity = cap
+        st.v3_scheduler = SimpleNamespace(scheduler=sched)
+        return sched, dr, cap, guard_calls
+
+    def _submit(
+        sched: V3ContinuousScheduler,
+        j: int,
+        n: int,
+        shared: bool,
+        *,
+        max_tokens: int = 4096,
+    ) -> V3Slot:
+        tokens = ((1,) * 512 + (10 + j,) * (n - 512)) if shared else (10 + j,) * n
+        return sched.submit(
+            V3RequestSpec(
+                request_id=str(j),
+                prompt_ids=tokens,
+                verify_width=1,
+                max_tokens=max_tokens,
+                shared_prefix_tokens=512 if shared else None,
+                metadata={
+                    "session_id": str(j),
+                    "sampler": None,
+                    "generation_kwargs": {
+                        "generation_mode": "ar",
+                        "session_bank": None,
+                        "commit_prompt_prefix_to_bank": shared,
+                        "commit_final_state_to_bank": False,
+                    },
+                },
+            )
+        )
+
+    def _advance(sched: V3ContinuousScheduler, dr: _Qwen4BatchedExecutionDriver, width: int) -> None:
+        for _ in range(3000):
+            sched.step()
+            if len(dr._active_slot_ids) == width:
+                assert all(x.emitted_tokens and not x.error for x in sched._active.values())
+                return
+            if any(x.error for x in sched._finished.values()):
+                break
+        raise AssertionError([(x.request_id, x.phase, str(x.error)) for x in sched._finished.values()])
+
+    # 1. R4 burst (8,192 and 131,072 sharing follower variants):
+    #    131K leader in decode + sharing follower prefilling (not paged_committed) +
+    #    22 unrelated 512-token requests submitted together.
+    for follower_len, max_pre_merge_active in (
+        (8192, 8),
+        (131_072, 7),
+    ):
+        s, dr, cap, _ = _setup()
+        _submit(s, 0, 131_072, True)
+        _advance(s, dr, 1)
+        f = _submit(s, 1, follower_len, True)
+        for _ in range(10):
+            s.step()
+            if f.prefix_restored_tokens:
+                break
+        assert f.prefix_restored_tokens == 512 and f.remaining_prefill_tokens > 0
+        for j in range(2, 24):
+            _submit(s, j, 512, False)
+        s.step()
+        # Unrelated admission MUST halt within budget while paged layout is uncommitted.
+        assert len(s._active) <= max_pre_merge_active
+        assert len(s._waiting) >= 24 - max_pre_merge_active
+        assert s._reserved_bytes <= cap.budget_bytes
+
+        max_rect_kv = 0
+        max_reserved = s._reserved_bytes
+        for _ in range(2500):
+            s.step()
+            if dr._active_cache is not None and not dr._active_cache[0].is_paged:
+                z = dr._active_cache[0]
+                max_rect_kv = max(max_rect_kv, z.keys.shape[0] * z.keys.shape[2] * bpt)
+            max_reserved = max(max_reserved, s._reserved_bytes)
+            if len(dr._active_slot_ids) == 24 and dr._active_cache[0].is_paged:
+                break
+
+        assert max_rect_kv <= cap.budget_bytes
+        assert max_reserved <= cap.budget_bytes
+        # Once sharing follower merges and commits PagedBatchedQSACache, queued peers join paged.
+        assert len(dr._active_slot_ids) == 24
+        assert dr._active_cache[0].is_paged and isinstance(dr._active_cache[0], PagedBatchedQSACache)
+        assert dr._active_cache[0].shared_page_count == 2
+        active_final = list(s._active.values())
+        rect_final = Qwen4BatchCapacity.peak(cap, active_final)
+        assert s._reserved_bytes == cap.peak(active_final)
+        assert s._reserved_bytes < cap.budget_bytes // 2
+        assert s._reserved_bytes < rect_final // 4
+        assert not s._draining
+
+    # 2. Symmetric empty-decode_ready burst (131K + 8192 sharing + 22 unrelated all prefilling together).
+    s_sym, dr_sym, cap_sym, _ = _setup()
+    _submit(s_sym, 100, 1024, True)
+    _advance(s_sym, dr_sym, 1)
+    assert s_sym.cancel("100")
+    for _ in range(5):
+        s_sym.step()
+    assert len(s_sym._active) == 0 and len(dr_sym._active_slot_ids) == 0
+    _submit(s_sym, 0, 131_072, True)
+    _submit(s_sym, 1, 8192, True)
+    for j in range(2, 24):
+        _submit(s_sym, j, 512, False)
+    s_sym.step()
+    assert len(s_sym._active) <= 8 and len(s_sym._waiting) >= 16
+    max_rect_sym = 0
+    max_res_sym = s_sym._reserved_bytes
+    for _ in range(2500):
+        s_sym.step()
+        if dr_sym._active_cache is not None and not dr_sym._active_cache[0].is_paged:
+            z = dr_sym._active_cache[0]
+            max_rect_sym = max(max_rect_sym, z.keys.shape[0] * z.keys.shape[2] * bpt)
+        max_res_sym = max(max_res_sym, s_sym._reserved_bytes)
+        if len(dr_sym._active_slot_ids) == 24 and dr_sym._active_cache[0].is_paged:
+            break
+    assert max_rect_sym <= cap_sym.budget_bytes and max_res_sym <= cap_sym.budget_bytes
+    assert len(dr_sym._active_slot_ids) == 24 and dr_sym._active_cache[0].is_paged
+
+    # 3. R3 prefill-cancel and 1-token completion variants (23 x 38,912 live rectangle).
+    #    Place budget strictly between 2,048-tok (3,072 rows) and 4,096-tok (5,120 rows)
+    #    headroom above the 23 x 38,912 rectangle, well below the 39,936 growth step.
+    r3_rect_23 = 2 * 23 * 38_912 * cap_sym.bytes_per_row + 23 * cap_sym.fixed_bytes
+    r3_budget = r3_rect_23 + cap_sym.fixed_bytes + 4096 * cap_sym.bytes_per_row
+    for exit_mode in ("cancel", "one_token"):
+        s3, dr3, cap3, _ = _setup(budget_override=r3_budget)
+        for j in range(23):
+            _submit(s3, j, 38_720 if j == 0 else 4096, j == 0)
+            _advance(s3, dr3, j + 1)
+        assert not dr3._active_cache[0].is_paged
+        assert s3._reserved_bytes <= cap3.budget_bytes
+        # Exact 4,096-token sharing follower queues before restore.
+        f_exact = _submit(s3, 23, 4096, True)
+        s3.step()
+        assert len(s3._active) == 23 and len(s3._waiting) == 1 and f_exact.prefix_restored_tokens == 0
+        assert s3.cancel("23")
+        s3.step()
+
+        # 2,048-token follower fits alongside live rectangle, restores 512, then exits pre-merge.
+        f_exit = _submit(s3, 24, 2048, True, max_tokens=1 if exit_mode == "one_token" else 4096)
+        for _ in range(10):
+            s3.step()
+            if f_exit.prefix_restored_tokens:
+                break
+        assert f_exit.prefix_restored_tokens == 512
+        if exit_mode == "cancel":
+            assert f_exit.remaining_prefill_tokens > 0
+            assert s3.cancel("24")
+            s3.step()
+        else:
+            for _ in range(40):
+                s3.step()
+                if f_exit.is_terminal:
+                    break
+            assert f_exit.is_terminal and f_exit.tokens_generated == 1
+
+        assert len(s3._active) == 23 and not dr3._active_cache[0].is_paged
+        assert sum(bool(x.metadata.get("_qwen4_paged_cohort")) for x in s3._active.values()) == 0
+        assert s3._reserved_bytes <= cap3.budget_bytes
+        # Crossing the next growth boundary (38,912 -> 39,936, ~50.109 GiB) must drain cleanly.
+        for _ in range(250):
+            s3.step()
+            z = dr3._active_cache[0]
+            if s3._draining is not None or z.is_paged or z.max_offset > 38_912:
+                break
+        assert s3._draining is not None and not dr3._active_cache[0].is_paged
+        assert s3._reserved_bytes <= cap3.budget_bytes
+
+    # 4. Belt-and-suspenders _reserve_decode_locked guard against unbudgeted pre-merge rectangular join.
+    allow_live = {"ok": True}
+    s4, dr4, _, _ = _setup(allow_fn=lambda peak, _slot: allow_live["ok"])
+    _submit(s4, 0, 131_072, True)
+    _advance(s4, dr4, 1)
+    f4 = _submit(s4, 1, 8192, True)
+    u4 = _submit(s4, 2, 512, False)
+    for _ in range(20):
+        s4.step()
+        if u4.remaining_prefill_tokens == 0 and u4.slot_id not in dr4._active_slot_ids:
+            break
+    assert u4.remaining_prefill_tokens == 0 and f4.remaining_prefill_tokens > 0
+    with s4._lock:
+        s4._reserved_bytes = 8 * GIB
+        allow_live["ok"] = False
+        deferred = s4._reserve_decode_locked(list(s4._decode_ready))
+        assert [x.request_id for x in deferred] == ["0"]
+        # Once no live prefiller remains, refusing the rectangular join enters drain rather than deadlocking.
+        f4.cancel_event.set()
+        drained = s4._reserve_decode_locked(list(s4._decode_ready))
+        assert len(drained) <= 1 and s4._draining is not None

@@ -2906,13 +2906,19 @@ class V3ContinuousScheduler:
                 self._refresh_qwen4_reservation_locked()
                 return
             id_set = {int(i) for i in slot_ids}
+            was_paged = any(
+                isinstance(s.metadata, dict) and bool(s.metadata.get("_qwen4_paged_cohort"))
+                for s in active
+            )
             if is_paged and len(id_set) >= 2:
                 for s in active:
                     if isinstance(s.metadata, dict):
                         s.metadata["_qwen4_paged_cohort"] = True
+                if not was_paged:
+                    self._release_epoch += 1
             elif not is_paged and len(id_set) >= 2:
                 for s in active:
-                    if int(s.slot_id) in id_set and isinstance(s.metadata, dict):
+                    if isinstance(s.metadata, dict):
                         s.metadata.pop("_qwen4_paged_cohort", None)
             self._refresh_qwen4_reservation_locked()
 
@@ -5119,8 +5125,63 @@ class V3ContinuousScheduler:
         self._drain_recheck_interval = min(_QWEN4_DRAIN_MAX_RECHECK_ROUNDS, max(_QWEN4_DRAIN_TURN_ROUNDS, self._drain_recheck_interval * 2))
         return None
 
+    def _qwen4_pre_merge_join_peak_locked(
+        self, cohort: list[V3Slot]
+    ) -> tuple[list[V3Slot], bool, int]:
+        """Price a pre-merge decode membership change before allocating rectangular/paged KV."""
+        capacity = self.qwen4_capacity
+        if not isinstance(capacity, Qwen4PagedCapacity) or len(cohort) < 2:
+            return [], False, 0
+        active = list(self._active.values())
+        if any(
+            isinstance(s.metadata, dict) and bool(s.metadata.get("_qwen4_paged_cohort"))
+            for s in active
+        ):
+            return [], True, 0
+        merged_ids = getattr(self.hooks, "merged_slot_ids", None)
+        if merged_ids is not None:
+            merged_set = {int(i) for i in merged_ids}
+            joining = [s for s in cohort if int(s.slot_id) not in merged_set]
+        else:
+            joining = [s for s in cohort if s.decode_rounds_run == 0]
+        if not joining:
+            return [], False, 0
+        cohort_uses_paged, _ = capacity._uses_paged_layout(cohort)
+        if not cohort_uses_paged:
+            cohort_id_set = {id(s) for s in cohort}
+            other_active = [s for s in active if id(s) not in cohort_id_set]
+            join_peak = (
+                Qwen4BatchCapacity.peak(
+                    capacity,
+                    cohort,
+                    serial=self._serial_peer,
+                    serial_rows=self._serial_rows,
+                    draining=None,
+                )
+                + sum(capacity.slot_reserved_bytes(s) for s in other_active)
+            )
+            return joining, False, join_peak
+        merged = self._qwen4_merged_slots_locked(active)
+        join_peak = (
+            capacity.transition_peak(
+                merged,
+                active,
+                serial=self._serial_peer,
+                serial_rows=self._serial_rows,
+                draining=None,
+            )
+            if merged
+            else self._qwen4_peak_locked(active)
+        )
+        return joining, True, join_peak
+
     def _try_grow_locked(
-        self, growing: list[V3Slot], *, owner: V3Slot | None = None, detach: int = 0,
+        self,
+        growing: list[V3Slot],
+        *,
+        owner: V3Slot | None = None,
+        detach: int = 0,
+        join_cohort: list[V3Slot] | None = None,
     ) -> bool:
         capacity = self.qwen4_capacity
         assert capacity is not None
@@ -5129,6 +5190,9 @@ class V3ContinuousScheduler:
         for s in growing:
             s.reserved_tokens = max(s.reserved_tokens, capacity.reserve_rows(s.total_context_tokens + s.verify_width))
         peak = capacity.peak(slots, draining=owner) if owner is not None else self._qwen4_peak_locked(slots)
+        if owner is None and join_cohort is not None:
+            _, _, join_peak = self._qwen4_pre_merge_join_peak_locked(join_cohort)
+            peak = max(peak, join_peak)
         if self._qwen4_growth_fits(slots, max(detach, peak), owner or growing[0]):
             self._reserved_bytes = peak
             for s in growing:
@@ -5274,9 +5338,50 @@ class V3ContinuousScheduler:
             growing = ready if self._drain_resume or self._draining.needs_growth else []
         else:
             growing = [s for s in ready if s.needs_growth]
+        cohort = ready[: self.config.max_lanes]
+        joining: list[V3Slot] = []
+        cohort_uses_paged = False
+        join_peak = 0
+        if self._draining is None and len(cohort) >= 2:
+            joining, cohort_uses_paged, join_peak = self._qwen4_pre_merge_join_peak_locked(cohort)
         if not growing:
-            return ready
-        if self._try_grow_locked(growing):
+            if not joining or (
+                join_peak <= self._reserved_bytes and join_peak <= capacity.budget_bytes
+            ):
+                return ready
+            active = list(self._active.values())
+            if self._qwen4_growth_fits(active, join_peak, joining[0]):
+                self._reserved_bytes = max(self._reserved_bytes, join_peak)
+                return ready
+            if not cohort_uses_paged:
+                joining_ids = {id(s) for s in joining}
+                existing_ready = [s for s in cohort if id(s) not in joining_ids]
+                cohort_ids = {id(s) for s in cohort}
+                has_live_prefill = any(
+                    id(s) not in cohort_ids
+                    and s.remaining_prefill_tokens > 0
+                    and not s.cancel_event.is_set()
+                    for s in active
+                )
+                if existing_ready and has_live_prefill:
+                    if len(existing_ready) == 1:
+                        return existing_ready
+                    existing_ids = {id(s) for s in existing_ready}
+                    other_for_existing = [s for s in active if id(s) not in existing_ids]
+                    existing_peak = (
+                        Qwen4BatchCapacity.peak(
+                            capacity,
+                            existing_ready,
+                            serial=self._serial_peer,
+                            serial_rows=self._serial_rows,
+                            draining=None,
+                        )
+                        + sum(capacity.slot_reserved_bytes(s) for s in other_for_existing)
+                    )
+                    if existing_peak <= capacity.budget_bytes:
+                        return existing_ready
+            growing = joining
+        elif self._try_grow_locked(growing, join_cohort=cohort if joining else None):
             self._drain_resume = False
             return ready
         if self._serial_peer:
@@ -6350,6 +6455,12 @@ class Qwen4ConcurrentBatchCoordinator:
     def active_slot_ids(self) -> tuple[int, ...]:
         with self._lock:
             return tuple(sorted(self._slot_states.keys()))
+
+    @property
+    def merged_slot_ids(self) -> tuple[int, ...] | None:
+        owner = getattr(self._batched_decode_fn, "__self__", None)
+        ids = getattr(owner, "_active_slot_ids", None)
+        return tuple(ids) if ids is not None else None
 
     def prefill_chunk(
         self,
