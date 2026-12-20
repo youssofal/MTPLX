@@ -122,6 +122,8 @@ _GEOM_ATTR = "_mtplx_moe_grouped_geom"
 _DTYPE_ATTR = "_mtplx_moe_grouped_dtype"
 _DOWN_MODE_ATTR = "_mtplx_moe_grouped_down_mode"
 _VIEW1_ATTR = "_mtplx_moe_grouped_view1"
+_STAGED_NAX_ROWS_ATTR = "_mtplx_moe_staged_nax_rows"
+_STAGED_NAX_OK_ATTR = "_mtplx_moe_staged_nax_ok"
 
 _ENGAGED: set[tuple[int, str, str]] = set()
 _REPORT: dict[str, Any] = {}
@@ -8210,7 +8212,7 @@ def forward(
     # Staged-dequant Metal 4 NAX MoE verify path (Class C, S-Mode only,
     # M >= moe_staged_nax.DEFAULT_MIN_ROWS on Apple10/M5+ NAX; M <= 4 and
     # lossless stay on the exact 3/4-launch fused grouped-verify path).
-    # Requires an explicit passing per-layer verdict recorded by install().
+    # Requires an explicit passing per-width verdict recorded by install()/extend().
     _snax = _staged_nax()
     _snax_min_rows = _snax.min_rows()
     _use_snax = False
@@ -8218,7 +8220,7 @@ def forward(
         allow_staged_nax
         and rows >= _snax_min_rows
         and down_mode == "auto"
-        and (force_staged_nax or bool(getattr(block, "_mtplx_moe_staged_nax_ok", False)))
+        and (force_staged_nax or _staged_nax_serves_row(block, rows))
         and not has_unfused_shared
     ):
         if (force_staged_nax and _snax.available() or _snax.enabled()) and _snax.serves(
@@ -9039,6 +9041,35 @@ def _lut4_check(block, x, hyper, inject, proofs, key):
     return check
 
 
+def _staged_nax_serves_row(block: Any, rows: int) -> bool:
+    """Return True iff ``block`` has a passing staged-NAX verdict for ``rows``."""
+
+    staged_rows = getattr(block, _STAGED_NAX_ROWS_ATTR, None)
+    if staged_rows is not None:
+        return int(rows) in staged_rows
+    return bool(getattr(block, _STAGED_NAX_OK_ATTR, False))
+
+
+def _existing_staged_nax_rows(block: Any, existing_rows: tuple[int, ...]) -> frozenset[int]:
+    """Return the set of widths with a passing staged-NAX verdict on ``block``."""
+
+    staged_rows = getattr(block, _STAGED_NAX_ROWS_ATTR, None)
+    if staged_rows is not None:
+        return frozenset(int(r) for r in staged_rows)
+    if bool(getattr(block, _STAGED_NAX_OK_ATTR, False)):
+        snax_min = _staged_nax().min_rows()
+        return frozenset(int(r) for r in existing_rows if int(r) >= snax_min)
+    return frozenset()
+
+
+def _clone_report_snapshot(src: dict[str, Any]) -> dict[str, Any]:
+    snap = dict(src)
+    for key in ("declined", "partial_rows_declined", "staged_nax_declined"):
+        if isinstance(snap.get(key), dict):
+            snap[key] = dict(snap[key])
+    return snap
+
+
 def install(
     layers,
     *,
@@ -9072,6 +9103,7 @@ def install(
         return report
 
     common_bound_rows: set[int] | None = None
+    common_staged_nax_rows: set[int] | None = None
     for index, layer in enumerate(layers_t):
         block = getattr(layer, "mlp", layer)
         has_hc = getattr(layer, "mlp_hyper_connection", None) is not None
@@ -9085,18 +9117,22 @@ def install(
                 contract_ok_rows.append(m)
 
         passing_rows: list[int] = []
+        staged_nax_rows: set[int] = set()
+        snax_failures: dict[int, str] = {}
         packing = None
         geom = None
         dtype = None
-        snax_probed = False
-        snax_ok = True
-        snax_fail_why: Optional[str] = None
-        setattr(block, "_mtplx_moe_staged_nax_ok", False)
+        setattr(block, _STAGED_NAX_ROWS_ATTR, frozenset())
+        setattr(block, _STAGED_NAX_OK_ATTR, False)
 
         if contract_ok_rows:
             packing = packing_of(block)
             geom = geometry_of(block, layer=layer)
             dtype = _stream_dtype_of(block)
+            has_unfused_shared = (
+                not bool(packing.has_shared)
+                and getattr(block, "shared_expert", None) is not None
+            )
             for m in contract_ok_rows:
                 keys = mx.random.split(mx.random.key(6100 + index * 19 + m), 3)
                 x = (mx.random.normal((1, m, geom.hidden), key=keys[0]) * 2.0).astype(dtype)
@@ -9153,7 +9189,7 @@ def install(
                     row_failures[m] = f"{type(exc).__name__}: {exc}"
                     continue
                 passing_rows.append(m)
-                if down_mode == "auto" and snax_ok:
+                if down_mode == "auto" and not has_unfused_shared:
                     try:
                         _snax = _staged_nax()
                         _snax_min = _snax.min_rows()
@@ -9170,7 +9206,6 @@ def install(
                             down_group=packing.eff_routed_down_group,
                             dtype=dtype,
                         ):
-                            snax_probed = True
                             got_snax = _run_in_context(
                                 launch_cuts.COMPILED,
                                 lambda a, b, c: forward(
@@ -9190,20 +9225,23 @@ def install(
                                 if packing.has_lut4 else _lut4_outputs_close(want, got_snax, dtype)
                             )
                             if snax_err is not None:
-                                snax_ok = False
-                                snax_fail_why = f"staged_nax mismatch at M={m}: {snax_err}"
+                                snax_failures[m] = f"staged_nax mismatch at M={m}: {snax_err}"
+                            else:
+                                staged_nax_rows.add(m)
                     except Exception as exc:  # noqa: BLE001
-                        snax_ok = False
-                        snax_fail_why = f"staged_nax probe {type(exc).__name__}: {exc}"
+                        snax_failures[m] = f"staged_nax probe {type(exc).__name__}: {exc}"
 
         if passing_rows:
             bound_rows = tuple(passing_rows)
+            bound_snax_rows = frozenset(staged_nax_rows)
             setattr(block, _ATTR, bound_rows)
-            setattr(block, "_mtplx_moe_staged_nax_ok", bool(snax_probed and snax_ok))
-            if snax_fail_why is not None:
+            setattr(block, _STAGED_NAX_ROWS_ATTR, bound_snax_rows)
+            setattr(block, _STAGED_NAX_OK_ATTR, bool(bound_snax_rows))
+            if snax_failures:
                 sdecl = report.setdefault("staged_nax_declined", {})
-                sdecl[snax_fail_why] = sdecl.get(snax_fail_why, 0) + 1
-                launch_cuts.declined(CUT, snax_fail_why, at_install=True)
+                for fail_why in snax_failures.values():
+                    sdecl[fail_why] = sdecl.get(fail_why, 0) + 1
+                    launch_cuts.declined(CUT, fail_why, at_install=True)
             if row_failures:
                 pdecl = report.setdefault("partial_rows_declined", {})
                 for fail_why in row_failures.values():
@@ -9220,20 +9258,29 @@ def install(
                 if common_bound_rows is None
                 else (common_bound_rows & set(bound_rows))
             )
+            common_staged_nax_rows = (
+                set(bound_snax_rows)
+                if common_staged_nax_rows is None
+                else (common_staged_nax_rows & set(bound_snax_rows))
+            )
             if packing.has_shared:
                 report["shared_fused"] += 1
             else:
                 report["shared_fallback"] += 1
         else:
             setattr(block, _ATTR, None)
+            setattr(block, _STAGED_NAX_ROWS_ATTR, frozenset())
+            setattr(block, _STAGED_NAX_OK_ATTR, False)
             why = next(iter(row_failures.values()), "no supported rows")
             report["declined"][why] = report["declined"].get(why, 0) + 1
             launch_cuts.declined(CUT, why, at_install=True)
 
     if common_bound_rows is not None:
         report["bound_rows"] = tuple(sorted(common_bound_rows))
+    if common_staged_nax_rows is not None:
+        report["staged_nax_rows"] = tuple(sorted(common_staged_nax_rows))
     _REPORT.clear()
-    _REPORT.update(report)
+    _REPORT.update(_clone_report_snapshot(report))
     return report
 
 
@@ -9254,36 +9301,49 @@ def extend(
         "asked": asked,
         "extended": 0,
         "declined": {},
+        "staged_nax_declined": {},
     }
     if not layers_t or not asked or not launch_cuts.on_gpu():
         return report
 
-    saved_report = dict(_REPORT)
+    saved_report = _clone_report_snapshot(_REPORT) if _REPORT else {}
     common_bound_rows: set[int] | None = None
+    common_staged_nax_rows: set[int] | None = None
     for index, layer in enumerate(layers_t):
         block = getattr(layer, "mlp", layer)
         existing = tuple(getattr(block, _ATTR, None) or ())
         if not existing:
             continue
+        prev_snax_rows = _existing_staged_nax_rows(block, existing)
         missing = tuple(r for r in asked if r not in existing)
         if not missing:
             common_bound_rows = (
                 set(existing) if common_bound_rows is None else (common_bound_rows & set(existing))
             )
+            common_staged_nax_rows = (
+                set(prev_snax_rows)
+                if common_staged_nax_rows is None
+                else (common_staged_nax_rows & set(prev_snax_rows))
+            )
             continue
         eff_mode = str(down_mode if down_mode is not None else getattr(block, _DOWN_MODE_ATTR, "auto"))
-        prev_snax = bool(getattr(block, "_mtplx_moe_staged_nax_ok", False))
+        if hasattr(block, _STAGED_NAX_ROWS_ATTR):
+            setattr(block, _STAGED_NAX_ROWS_ATTR, None)
         sub = install([layer], rows=missing, down_mode=eff_mode, proofs=proofs)
         added = tuple(getattr(block, _ATTR, None) or ())
+        added_snax_rows = _existing_staged_nax_rows(block, added)
         merged = tuple(sorted(set(existing) | set(added)))
+        merged_snax_rows = prev_snax_rows | added_snax_rows
         setattr(block, _ATTR, merged)
-        setattr(
-            block,
-            "_mtplx_moe_staged_nax_ok",
-            bool(prev_snax and not sub.get("staged_nax_declined")),
-        )
+        setattr(block, _STAGED_NAX_ROWS_ATTR, merged_snax_rows)
+        setattr(block, _STAGED_NAX_OK_ATTR, bool(merged_snax_rows))
         common_bound_rows = (
             set(merged) if common_bound_rows is None else (common_bound_rows & set(merged))
+        )
+        common_staged_nax_rows = (
+            set(merged_snax_rows)
+            if common_staged_nax_rows is None
+            else (common_staged_nax_rows & set(merged_snax_rows))
         )
         if added:
             report["extended"] += 1
@@ -9291,13 +9351,37 @@ def extend(
             report["declined"][k_why] = report["declined"].get(k_why, 0) + cnt
         for k_why, cnt in (sub.get("partial_rows_declined") or {}).items():
             report["declined"][k_why] = report["declined"].get(k_why, 0) + cnt
+        for k_why, cnt in (sub.get("staged_nax_declined") or {}).items():
+            report["staged_nax_declined"][k_why] = (
+                report["staged_nax_declined"].get(k_why, 0) + cnt
+            )
+    if common_bound_rows is not None:
+        report["bound_rows"] = tuple(sorted(common_bound_rows))
+    if common_staged_nax_rows is not None:
+        report["staged_nax_rows"] = tuple(sorted(common_staged_nax_rows))
     if saved_report:
         _REPORT.clear()
         _REPORT.update(saved_report)
-        if common_bound_rows is not None and int(_REPORT.get("layers") or 0) == len(layers_t):
-            merged_common = tuple(sorted(common_bound_rows))
-            _REPORT["bound_rows"] = merged_common
-            _REPORT["rows"] = tuple(sorted(set(_REPORT.get("rows") or ()) | set(merged_common)))
+        if int(_REPORT.get("layers") or 0) == len(layers_t):
+            if common_bound_rows is not None:
+                merged_common = tuple(sorted(common_bound_rows))
+                _REPORT["bound_rows"] = merged_common
+                _REPORT["rows"] = tuple(sorted(set(_REPORT.get("rows") or ()) | set(merged_common)))
+            if common_staged_nax_rows is not None:
+                _REPORT["staged_nax_rows"] = tuple(sorted(common_staged_nax_rows))
+            if report["declined"]:
+                pdecl = dict(_REPORT.get("partial_rows_declined") or {})
+                for k_why, cnt in report["declined"].items():
+                    pdecl[k_why] = pdecl.get(k_why, 0) + cnt
+                _REPORT["partial_rows_declined"] = pdecl
+            if report["staged_nax_declined"]:
+                sdecl = dict(_REPORT.get("staged_nax_declined") or {})
+                for k_why, cnt in report["staged_nax_declined"].items():
+                    sdecl[k_why] = sdecl.get(k_why, 0) + cnt
+                _REPORT["staged_nax_declined"] = sdecl
+    else:
+        _REPORT.clear()
+        _REPORT.update(_clone_report_snapshot(report))
     return report
 
 

@@ -399,6 +399,13 @@ def _install_qwen4_moe_grouped_verify(
                     bound_rows,
                     partial_rows,
                 )
+            staged_decl = coalesced_report.get("staged_nax_declined") or {}
+            if staged_decl:
+                logger.warning(
+                    "[mtplx] WARNING: moe_grouped_verify declined staged NAX on "
+                    "Qwen4 MoE layer(s) (staged_nax_declined=%s)",
+                    staged_decl,
+                )
             if bound < total:
                 declined = coalesced_report.get("declined") or {}
                 warn_msg = (
@@ -530,6 +537,7 @@ def extend_qwen4_moe_grouped_verify(
             "asked": asked,
             "extended": 0,
             "declined": {},
+            "staged_nax_declined": {},
             "already_covered": True,
         }
     eff_mode = (
@@ -549,15 +557,44 @@ def extend_qwen4_moe_grouped_verify(
         ext_kwargs["proofs"] = eff_proofs
     ext_report = moe_grouped_verify.extend(bound_layers, **ext_kwargs)
     existing = getattr(runtime_or_model, "qwen4_moe_coalesced_report", None)
-    if isinstance(existing, dict) and ext_report.get("extended"):
-        common: set[int] | None = None
-        for layer in bound_layers:
-            b_rows = set(getattr(layer.mlp, moe_grouped_verify._ATTR, None) or ())
-            common = b_rows if common is None else (common & b_rows)
-        if common is not None:
-            merged_rows = tuple(sorted(common))
-            existing["bound_rows"] = merged_rows
-            existing["rows"] = tuple(sorted(set(existing.get("rows") or ()) | set(merged_rows)))
+    if isinstance(existing, dict):
+        if ext_report.get("extended"):
+            common: set[int] | None = None
+            common_staged: set[int] | None = None
+            for layer in bound_layers:
+                b_rows = set(getattr(layer.mlp, moe_grouped_verify._ATTR, None) or ())
+                common = b_rows if common is None else (common & b_rows)
+                s_rows = set(
+                    moe_grouped_verify._existing_staged_nax_rows(
+                        layer.mlp, tuple(sorted(b_rows))
+                    )
+                )
+                common_staged = (
+                    s_rows if common_staged is None else (common_staged & s_rows)
+                )
+            if common is not None:
+                merged_rows = tuple(sorted(common))
+                existing["bound_rows"] = merged_rows
+                existing["rows"] = tuple(
+                    sorted(set(existing.get("rows") or ()) | set(merged_rows))
+                )
+            if common_staged is not None:
+                existing["staged_nax_rows"] = tuple(sorted(common_staged))
+        if ext_report.get("declined"):
+            pdecl = existing.setdefault("partial_rows_declined", {})
+            for k_why, cnt in (ext_report.get("declined") or {}).items():
+                pdecl[k_why] = pdecl.get(k_why, 0) + cnt
+        if ext_report.get("staged_nax_declined"):
+            sdecl = existing.setdefault("staged_nax_declined", {})
+            for k_why, cnt in (ext_report.get("staged_nax_declined") or {}).items():
+                sdecl[k_why] = sdecl.get(k_why, 0) + cnt
+            logger.warning(
+                "[mtplx] WARNING: moe_grouped_verify extend declined staged NAX on "
+                "Qwen4 MoE layer(s) (asked=%s, staged_nax_declined=%s)",
+                missing,
+                ext_report["staged_nax_declined"],
+            )
+        existing["last_extend"] = ext_report
     return ext_report
 
 

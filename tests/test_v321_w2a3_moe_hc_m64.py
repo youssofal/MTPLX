@@ -1618,3 +1618,266 @@ def test_runtime_and_stage3_accept_m17_to_m64(monkeypatch: pytest.MonkeyPatch) -
             )
             assert tuple(out.shape) == (1, m, 128)
         assert forward_seen == list(wide_rows), f"{cls.__name__} did not route {wide_rows}: {forward_seen}"
+
+
+def test_moe_staged_nax_per_width_eligibility_and_honest_decline_reporting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #1 reproducer: failed wide staged-NAX probe on layer 0 at M=24 keeps M=8 staged,
+    preserves subsequent M=32 staged, and surfaces staged_nax_declined everywhere."""
+    geom = moe_grouped_verify.GroupedMoeGeometry(
+        hidden=2048,
+        num_experts=256,
+        top_k=8,
+        inter=512,
+        shared_inter=512,
+        hc_count=4,
+        norm_topk_prob=True,
+    )
+    packing = moe_grouped_verify.BARE_SPEED
+    dtype = mx.bfloat16
+
+    def _make_bare_speed_block(layer_id: int) -> Any:
+        # Tag rdown weight[0, 0, 0] with layer_id so real forward() routes unambiguously on CPU.
+        tag_w = mx.full((1, 1, 1), layer_id, dtype=mx.uint32)
+        dummy_s = mx.ones((1, 1, 1), dtype=dtype)
+        dummy_b = mx.zeros((1, 1, 1), dtype=dtype)
+        sdown_w = mx.zeros((geom.hidden, geom.shared_inter // 8), dtype=mx.uint32)
+        sdown_s = mx.zeros((geom.hidden, geom.shared_inter // 64), dtype=dtype)
+        sdown_b = mx.zeros((geom.hidden, geom.shared_inter // 64), dtype=dtype)
+        gate = SimpleNamespace(weight=tag_w, scales=dummy_s, biases=dummy_b, mode="affine")
+        sgate = SimpleNamespace(weight=tag_w, scales=dummy_s, biases=dummy_b, mode="affine")
+        shared = SimpleNamespace(
+            gu_weight=tag_w,
+            gu_scales=dummy_s,
+            gu_biases=dummy_b,
+            down_proj=SimpleNamespace(weight=sdown_w, scales=sdown_s, biases=sdown_b),
+        )
+        sw = SimpleNamespace(
+            gu_weight=tag_w,
+            gu_scales=dummy_s,
+            gu_biases=dummy_b,
+            down_proj=SimpleNamespace(weight=tag_w, scales=dummy_s, biases=dummy_b),
+        )
+        return SimpleNamespace(
+            layer_id=layer_id,
+            gate=gate,
+            shared_expert_gate=sgate,
+            shared_expert=shared,
+            switch_mlp=sw,
+        )
+
+    def _dummy_groups(rows: int) -> moe_grouped_verify.ExpertGroups:
+        pairs = rows * geom.top_k
+        return moe_grouped_verify.ExpertGroups(
+            unique_experts=mx.zeros((pairs,), dtype=mx.uint32),
+            pair_offsets=mx.zeros((pairs + 1,), dtype=mx.uint32),
+            pair_indices=mx.zeros((pairs,), dtype=mx.uint32),
+            num_unique=mx.array([1], dtype=mx.uint32),
+            indirect_grid=mx.array([16, 1, 1, 32, 1, 1], dtype=mx.uint32),
+        )
+
+    monkeypatch.delenv("MTPLX_QWEN4_MOE_COALESCED", raising=False)
+    monkeypatch.delenv("MTPLX_QWEN4_MOE_COALESCED_DOWN", raising=False)
+    monkeypatch.delenv(moe_staged_nax.ENV_MOE_STAGED_NAX, raising=False)
+    monkeypatch.delenv(moe_staged_nax.ENV_MOE_STAGED_NAX_MIN_ROWS, raising=False)
+    monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
+    monkeypatch.setattr(stage3_mod, "install_draft_row_layer", lambda text_m: {"bound": False})
+    monkeypatch.setattr(moe_grouped_verify, "_block_contract_reason", lambda *a, **kw: None)
+    monkeypatch.setattr(moe_grouped_verify, "packing_of", lambda blk: packing)
+    monkeypatch.setattr(moe_grouped_verify, "geometry_of", lambda blk, **kw: geom)
+    monkeypatch.setattr(moe_grouped_verify, "_stream_dtype_of", lambda blk: dtype)
+    monkeypatch.setattr(moe_grouped_verify, "_prime_routed_views", lambda blk: None)
+    monkeypatch.setattr(
+        moe_grouped_verify,
+        "_cached_routed_views",
+        lambda blk, **kw: (
+            (blk.switch_mlp.gu_weight, blk.switch_mlp.gu_scales, blk.switch_mlp.gu_biases),
+            (blk.switch_mlp.down_proj.weight, blk.switch_mlp.down_proj.scales, blk.switch_mlp.down_proj.biases),
+        ),
+    )
+    monkeypatch.setattr(
+        moe_grouped_verify,
+        "_tables_for_context",
+        lambda dt, ctx: (mx.zeros((1,), dtype=dt), mx.zeros((1,), dtype=dt)),
+    )
+    monkeypatch.setattr(moe_grouped_verify, "_run_in_context", lambda ctx, fn, *args: fn(*args))
+    monkeypatch.setattr(moe_grouped_verify, "_stock_block_forward", lambda blk, x, h, i: mx.ones_like(x))
+    monkeypatch.setattr(moe_staged_nax, "available", lambda: True)
+    monkeypatch.setattr(moe_staged_nax, "enabled", lambda *, smode=False: True)
+    monkeypatch.setattr(moe_staged_nax, "serves", lambda *a, **kw: True)
+
+    # Leaf kernel stubs so real moe_grouped_verify.forward() executes its full dispatch tree on CPU.
+    def _stub_route_logits(flat_x, *a, **kw):
+        m = int(flat_x.shape[0])
+        return mx.zeros((m, geom.num_experts), dtype=dtype), mx.zeros((m,), dtype=dtype)
+
+    def _stub_route_logits_shared(flat_x, *a, **kw):
+        m = int(flat_x.shape[0])
+        return (
+            mx.zeros((m, geom.num_experts), dtype=dtype),
+            mx.zeros((m,), dtype=dtype),
+            mx.zeros((m, geom.shared_inter), dtype=dtype),
+        )
+
+    def _stub_route_tail(logits, *a, **kw):
+        m = int(logits.shape[0])
+        return (
+            mx.zeros((m, geom.top_k), dtype=mx.uint32),
+            mx.ones((m, geom.top_k), dtype=dtype),
+            mx.ones((m,), dtype=dtype),
+            _dummy_groups(m),
+        )
+
+    def _stub_route_tail_with_shared(logits, *a, **kw):
+        eids, scores, sf, grp = _stub_route_tail(logits, *a, **kw)
+        m = int(logits.shape[0])
+        return eids, scores, sf, grp, mx.zeros((m, geom.hidden), dtype=dtype)
+
+    def _stub_folded_route(flat_x, *a, **kw):
+        m = int(flat_x.shape[0])
+        return (
+            mx.zeros((m, geom.top_k, geom.inter), dtype=dtype),
+            mx.zeros((m, geom.top_k), dtype=mx.uint32),
+            mx.ones((m, geom.top_k), dtype=dtype),
+            mx.zeros((m, geom.shared_inter), dtype=dtype),
+            mx.ones((m,), dtype=dtype),
+        )
+
+    def _stub_grouped_glu(flat_x, *a, **kw):
+        m = int(flat_x.shape[0])
+        return mx.zeros((m, geom.top_k, geom.inter), dtype=dtype)
+
+    def _stub_grouped_glu_shared(flat_x, *a, **kw):
+        m = int(flat_x.shape[0])
+        return mx.zeros((m, geom.top_k, geom.inter), dtype=dtype), mx.zeros((m, geom.shared_inter), dtype=dtype)
+
+    def _stub_grouped_down(routed_h, *a, **kw):
+        m = int(routed_h.shape[0])
+        return mx.ones((m, geom.top_k, geom.hidden), dtype=dtype)
+
+    def _stub_fused_down(routed_h, *a, **kw):
+        m = int(routed_h.shape[0])
+        return mx.ones((m, geom.hidden), dtype=dtype)
+
+    def _stub_reduce(down_buf, *a, **kw):
+        m = int(down_buf.shape[0])
+        # Propagate staged NAX down_buf value when passed as float32 (detects layer 0 M=24 failure).
+        if down_buf.dtype == mx.float32:
+            return down_buf[:, 0, :].astype(dtype)
+        return mx.ones((m, geom.hidden), dtype=dtype)
+
+    fail_staged_targets: set[tuple[int, int]] = set()
+
+    def _stub_snax_gu(x_in, *a, **kw):
+        m = int(x_in.shape[0])
+        return mx.zeros((m * geom.top_k, geom.inter), dtype=dtype)
+
+    def _stub_snax_down_fused(h_grouped, rdown_w, *a, rows: int, **kw):
+        lid = int(rdown_w[0, 0, 0].item())
+        val = 5.0 if (lid, int(rows)) in fail_staged_targets else 1.0
+        return mx.full((int(rows), geom.hidden), val, dtype=dtype)
+
+    def _stub_snax_down(h_grouped, rdown_w, *a, rows: int, out_dtype=mx.float32, **kw):
+        lid = int(rdown_w[0, 0, 0].item())
+        val = 5.0 if (lid, int(rows)) in fail_staged_targets else 1.0
+        return mx.full((int(rows), geom.top_k, geom.hidden), val, dtype=out_dtype)
+
+    monkeypatch.setattr(moe_grouped_verify, "route_logits", _stub_route_logits)
+    monkeypatch.setattr(moe_grouped_verify, "route_logits_shared", _stub_route_logits_shared)
+    monkeypatch.setattr(moe_grouped_verify, "route_tail_grouped", _stub_route_tail)
+    monkeypatch.setattr(moe_grouped_verify, "route_tail_grouped_with_shared_down", _stub_route_tail_with_shared)
+    monkeypatch.setattr(moe_grouped_verify, "folded_route_glu_shared", _stub_folded_route)
+    monkeypatch.setattr(moe_grouped_verify, "grouped_routed_glu", _stub_grouped_glu)
+    monkeypatch.setattr(moe_grouped_verify, "grouped_routed_glu_shared", _stub_grouped_glu_shared)
+    monkeypatch.setattr(moe_grouped_verify, "grouped_routed_down", _stub_grouped_down)
+    monkeypatch.setattr(moe_grouped_verify, "fused_routed_down_shared", _stub_fused_down)
+    monkeypatch.setattr(moe_grouped_verify, "reduce_shared_residual", _stub_reduce)
+    monkeypatch.setattr(moe_grouped_verify, "reduce_precomputed_shared_residual", _stub_reduce)
+    monkeypatch.setattr(moe_staged_nax, "moe_staged_nax_gate_up_glu", _stub_snax_gu)
+    monkeypatch.setattr(moe_staged_nax, "moe_staged_nax_down_fused", _stub_snax_down_fused)
+    monkeypatch.setattr(moe_staged_nax, "moe_staged_nax_down", _stub_snax_down)
+
+    def _used_staged(blk: Any, m: int) -> bool:
+        x = mx.ones((1, m, geom.hidden), dtype=dtype)
+        with launch_cuts.capture_forward() as routes:
+            out = moe_grouped_verify.forward(blk, x, down_mode="auto")
+            mx.eval(out)
+        assert moe_grouped_verify.CUT in routes.used
+        return "moe_staged_nax" in routes.used
+
+    saved_report = dict(moe_grouped_verify._REPORT)
+    try:
+        moe_grouped_verify.reset_state()
+        blk0 = _make_bare_speed_block(0)
+        blk1 = _make_bare_speed_block(1)
+        layers = [SimpleNamespace(mlp=blk0), SimpleNamespace(mlp=blk1)]
+        text_m = SimpleNamespace(model=SimpleNamespace(layers=layers))
+        rt = SimpleNamespace(model=SimpleNamespace(language_model=text_m))
+
+        # 1. Boot install across M=1..16: both blocks pass exact (1..16) and staged NAX (5..16).
+        rep = runtime_mod._install_qwen4_moe_grouped_verify(rt)
+        assert rep is not None and rep["bound"] == 2
+        assert rep["bound_rows"] == tuple(range(1, 17))
+        assert rep["staged_nax_rows"] == tuple(range(5, 17))
+        assert not rep.get("staged_nax_declined")
+        assert getattr(blk0, moe_grouped_verify._STAGED_NAX_ROWS_ATTR) == frozenset(range(5, 17))
+        assert getattr(blk1, moe_grouped_verify._STAGED_NAX_ROWS_ATTR) == frozenset(range(5, 17))
+        assert _used_staged(blk0, 8) is True
+        assert _used_staged(blk1, 8) is True
+
+        # 2. Force ONLY layer 0's staged NAX probe to fail at M=24 during extend().
+        fail_staged_targets.add((0, 24))
+        ext24 = runtime_mod.extend_qwen4_moe_grouped_verify(rt, (24,))
+        assert ext24 is not None
+        assert ext24["extended"] == 2
+        assert ext24["declined"] == {}
+        assert ext24["bound_rows"] == tuple(range(1, 17)) + (24,)
+        assert ext24["staged_nax_rows"] == tuple(range(5, 17))
+        # Honest staged-NAX decline surfaced in extend() return, _REPORT, AND runtime report!
+        sdecl_ext = ext24["staged_nax_declined"]
+        assert len(sdecl_ext) == 1 and sum(sdecl_ext.values()) == 1
+        assert any("staged_nax mismatch at M=24:" in k for k in sdecl_ext), sdecl_ext
+        assert moe_grouped_verify._REPORT["staged_nax_declined"] == sdecl_ext
+        assert rt.qwen4_moe_coalesced_report["staged_nax_declined"] == sdecl_ext
+        assert moe_grouped_verify._REPORT["staged_nax_rows"] == tuple(range(5, 17))
+        assert rt.qwen4_moe_coalesced_report["staged_nax_rows"] == tuple(range(5, 17))
+        # Layer 0 keeps narrow staged eligibility (M=5..16, incl. M=8) while M=24 runs exact.
+        assert getattr(blk0, moe_grouped_verify._STAGED_NAX_ROWS_ATTR) == frozenset(range(5, 17))
+        assert getattr(blk1, moe_grouped_verify._STAGED_NAX_ROWS_ATTR) == frozenset(range(5, 17)) | {24}
+        assert _used_staged(blk0, 8) is True
+        assert _used_staged(blk0, 24) is False
+        assert _used_staged(blk1, 8) is True
+        assert _used_staged(blk1, 24) is True
+
+        # 3. Subsequent passing width M=32 is admitted independently on layer 0 without re-enabling M=24.
+        ext32 = runtime_mod.extend_qwen4_moe_grouped_verify(rt, (32,))
+        assert ext32 is not None
+        assert ext32["extended"] == 2
+        assert ext32["declined"] == {}
+        assert ext32["staged_nax_declined"] == {}
+        assert ext32["staged_nax_rows"] == tuple(range(5, 17)) + (32,)
+        assert getattr(blk0, moe_grouped_verify._STAGED_NAX_ROWS_ATTR) == frozenset(range(5, 17)) | {32}
+        assert getattr(blk1, moe_grouped_verify._STAGED_NAX_ROWS_ATTR) == frozenset(range(5, 17)) | {24, 32}
+        # Prior M=24 staged rejection stays preserved in both _REPORT and runtime report!
+        assert moe_grouped_verify._REPORT["staged_nax_declined"] == sdecl_ext
+        assert rt.qwen4_moe_coalesced_report["staged_nax_declined"] == sdecl_ext
+        assert _used_staged(blk0, 8) is True
+        assert _used_staged(blk0, 24) is False
+        assert _used_staged(blk0, 32) is True
+        assert _used_staged(blk1, 8) is True
+        assert _used_staged(blk1, 24) is True
+        assert _used_staged(blk1, 32) is True
+
+        # 4. Single-call install() with mixed pass/fail/pass widths isolates M=24 without disabling M=8 or M=32.
+        blk_single = _make_bare_speed_block(0)
+        rep_single = moe_grouped_verify.install([SimpleNamespace(mlp=blk_single)], rows=(1, 8, 24, 32), down_mode="auto")
+        assert rep_single["bound"] == 1
+        assert getattr(blk_single, moe_grouped_verify._STAGED_NAX_ROWS_ATTR) == frozenset({8, 32})
+        assert any("staged_nax mismatch at M=24:" in k for k in rep_single["staged_nax_declined"])
+        assert _used_staged(blk_single, 8) is True
+        assert _used_staged(blk_single, 24) is False
+        assert _used_staged(blk_single, 32) is True
+    finally:
+        moe_grouped_verify.reset_state()
+        moe_grouped_verify._REPORT.update(saved_report)

@@ -306,7 +306,7 @@ def install_moe_grouped_verify(
             b_rows = set(getattr(getattr(layer, "mlp", layer), "_mtplx_moe_grouped_verify", None) or ())
             common_rows = b_rows if common_rows is None else (common_rows & b_rows)
         merged_rows = tuple(sorted(common_rows or ()))
-        return {
+        out = {
             "cut": moe_grouped_verify.CUT,
             "layers": len(layers_t),
             "bound": len(layers_t),
@@ -317,6 +317,11 @@ def install_moe_grouped_verify(
             "declined": dict(ext_report.get("declined") or {}),
             "extended": int(ext_report.get("extended") or 0),
         }
+        if ext_report.get("staged_nax_declined"):
+            out["staged_nax_declined"] = dict(ext_report["staged_nax_declined"])
+        if "staged_nax_rows" in ext_report:
+            out["staged_nax_rows"] = tuple(ext_report["staged_nax_rows"])
+        return out
     report = moe_grouped_verify.install(layers_t, rows=req_rows, down_mode=mode)
     report["resolved_down_mode"] = resolved_mode
     return report
