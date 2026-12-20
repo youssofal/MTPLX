@@ -912,6 +912,34 @@ def _fixed_m4_runtime_family(rt: Any, smode_session: Any | None = None) -> str |
     return None
 
 
+def _resolve_fixed_m4_qsa_kv_int8(
+    rt: Any, smode_session: Any | None
+) -> tuple[bool, str | None]:
+    """Resolve whether fixed-M4 solo S-Mode sym-INT8 QSA KV is active for ``rt``."""
+    if smode_session is None or not bool(
+        getattr(rt, "qwen4_fixed_m4_compiled_verify", False)
+    ):
+        return False, None
+    from . import nax_detect
+    from .backends.family_settings import TENSOR_UNIT_GPU, smode_qsa_kv_int8_enabled
+
+    caps = (TENSOR_UNIT_GPU,) if nax_detect.nax_available() else ()
+    rt_fam = _fixed_m4_runtime_family(rt, smode_session)
+    active = bool(
+        smode_qsa_kv_int8_enabled(
+            rt_fam,
+            compute_mode=getattr(smode_session, "compute_mode", "smode_std"),
+            capabilities=caps,
+            route="fixed_m4_solo",
+        )
+    )
+    try:
+        setattr(smode_session, "qsa_kv_int8_active", active)
+    except Exception:
+        pass
+    return active, rt_fam
+
+
 def _qwen4_fixed_m4_promotion_bytes_per_token(
     rt: Any,
     *,
@@ -16742,6 +16770,160 @@ def _commit_ar_prompt_state(
         }
 
 
+def _commit_mtpk_prompt_prefix(
+    rt: MTPLXRuntime,
+    *,
+    prompt_ids: list[int],
+    bank_commit_ids: list[int],
+    prompt_state: PromptState,
+    session_bank: SessionBank,
+    base_hidden_variant: str | None,
+    session_id: str | None,
+    session_template_hash: str | None,
+    session_draft_head_identity: str | None,
+    session_policy_fingerprint: str | None,
+) -> tuple[dict[str, object], Any]:
+    """Publish the prompt-boundary cache/lease into ``session_bank`` once."""
+    from .session_bank import _MIXED_QSA_KV_LAYOUT, _infer_qsa_payload_kv_layout
+
+    commit_started = time.perf_counter()
+    commit_snapshot_done = commit_started
+    try:
+        if (
+            _infer_qsa_payload_kv_layout(cache=prompt_state.trunk_cache)
+            == _MIXED_QSA_KV_LAYOUT
+        ):
+            # Partial per-layer INT8 conversion left mixed QSA leaf counts:
+            # skip homogeneous bank publication while preserving live layers.
+            put_done = time.perf_counter()
+            return (
+                {
+                    "stored": False,
+                    "mode": "prompt_prefix",
+                    "reason": "mixed_qsa_kv_layout",
+                    "prefix_len": int(len(prompt_ids)),
+                    "nbytes": 0,
+                    "elapsed_s": put_done - commit_started,
+                    "mtp_snapshot_elapsed_s": 0.0,
+                    "put_elapsed_s": put_done - commit_started,
+                    "put_timing": {},
+                    "cached_tokens": int(prompt_state.cached_tokens),
+                    "suffix_tokens": int(prompt_state.suffix_tokens),
+                },
+                None,
+            )
+        # Issue #121 root cause (measured 2026-07-16): this commit is
+        # the PRIMARY store for tool-session turns and it dropped the
+        # recurrent boundaries the prefill captured/inherited. Every
+        # descendant entry was boundary-less, so hybrid-model
+        # near-prefix restores fail-closed (no_snapshot_coverage) and
+        # agent turns pinned on the oldest clean-prefix entry while
+        # skip% decayed (78%->52% over 12 turns in the replay).
+        prompt_boundaries = list(
+            getattr(prompt_state, "gdn_boundaries", None) or []
+        )
+        if one_copy_runtime(rt):
+            # One-copy store: a lease on the live cache plus a recurrent
+            # anchor at the prompt's end. Decode keeps writing into the
+            # leased buffers; a restore of this entry trims the attention
+            # layers and takes the anchor for the recurrent ones
+            # (session_bank._lease_advance), so the post-decode cache can
+            # never serve under the pre-decode prefix.
+            prompt_bank_fields = prompt_lease_fields(
+                prompt_state.trunk_cache,
+                committed_mtp_cache=prompt_state.committed_mtp_cache,
+                hidden=prompt_state.hidden,
+                prompt_len=len(prompt_ids),
+                boundaries=prompt_boundaries,
+                runtime=rt,
+                resumed_at=int(prompt_state.cached_tokens),
+                lease_point=prompt_state.lease_point,
+            )
+        else:
+            # This prompt cache is committed before decode continues and
+            # mutates the same KV/MTP objects. A live reference lease
+            # here can restore a post-decode cache under a pre-decode
+            # token prefix on the next OpenCode turn. Store a real
+            # snapshot or skip; generation-final/postcommit snapshots are
+            # the safe places for live leases.
+            prompt_bank_fields = {
+                "keep_live_ref": False,
+                "mtp_history_snapshot": (
+                    snapshot_cache(prompt_state.committed_mtp_cache)
+                    if prompt_state.committed_mtp_cache is not None
+                    else None
+                ),
+                "mtp_history_cache_ref": None,
+                "gdn_boundaries": prompt_boundaries,
+            }
+        commit_snapshot_done = time.perf_counter()
+        commit_put_timing: dict[str, object] = {}
+        cache_to_bank = _demote_tiered_rot_kv_cache_for_bank(prompt_state.trunk_cache)
+        if cache_to_bank is None:
+            entry = None
+        else:
+            if (
+                cache_to_bank is not prompt_state.trunk_cache
+                and prompt_bank_fields.get("keep_live_ref")
+            ):
+                prompt_bank_fields = dict(prompt_bank_fields, keep_live_ref=False)
+            entry = session_bank.put(
+                runtime=rt,
+                token_ids=list(bank_commit_ids),
+                cache=cache_to_bank,
+                logits=prompt_state.logits,
+                hidden=prompt_state.hidden,
+                hidden_variant=base_hidden_variant,
+                session_id=session_id,
+                template_hash=session_template_hash,
+                mtp_history_policy=prompt_state.mtp_history_policy,
+                draft_head_identity=session_draft_head_identity,
+                policy_fingerprint=session_policy_fingerprint,
+                snapshot_epoch=len(prompt_ids),
+                mtp_snapshot_epoch=len(prompt_ids)
+                if prompt_state.committed_mtp_cache is not None
+                else None,
+                timing_out=commit_put_timing,
+                **prompt_bank_fields,
+            )
+        put_done = time.perf_counter()
+        return (
+            {
+                "stored": entry is not None,
+                "mode": "prompt_prefix",
+                "reason": (
+                    "committed_prompt_prefix"
+                    if entry is not None
+                    else "sessionbank_snapshot_skipped"
+                ),
+                "prefix_len": int(
+                    entry.prefix_len if entry is not None else len(prompt_ids)
+                ),
+                "nbytes": int(entry.nbytes if entry is not None else 0),
+                "elapsed_s": put_done - commit_started,
+                "mtp_snapshot_elapsed_s": commit_snapshot_done - commit_started,
+                "put_elapsed_s": put_done - commit_snapshot_done,
+                "put_timing": commit_put_timing,
+                "cached_tokens": int(prompt_state.cached_tokens),
+                "suffix_tokens": int(prompt_state.suffix_tokens),
+            },
+            entry,
+        )
+    except BaseException as exc:
+        return (
+            {
+                "stored": False,
+                "mode": "prompt_prefix",
+                "reason": f"prompt_prefix_commit_error:{type(exc).__name__}",
+                "elapsed_s": time.perf_counter() - commit_started,
+                "mtp_snapshot_elapsed_s": max(
+                    0.0, commit_snapshot_done - commit_started
+                ),
+            },
+            None,
+        )
+
+
 _BLOCK_DRAFT_RING_CACHE_MAX_ENTRIES = 16
 
 
@@ -21433,6 +21615,12 @@ def generate_mtpk(
     one_copy_rows_target = prefill_rows_target(
         rt, len(prompt_ids), fixed_m4_capacity_plan
     )
+    _qsa_kv_int8_active, _rt_fam = _resolve_fixed_m4_qsa_kv_int8(rt, _smode_session)
+    _defer_prompt_publish_for_int8 = bool(
+        one_copy_runtime(rt)
+        and _qsa_kv_int8_active
+        and session_bank is not None
+    )
     with (
         _prompt_coverage(rt) as _mtp_coverage,
         prefill_rows_scope(one_copy_rows_target),
@@ -21461,7 +21649,9 @@ def generate_mtpk(
             # 10+ minutes, 2026-07-03).
             abort_check=abort_check,
             stable_prefix_len=_stable_prefix_len,
-            store_prefix_snapshot=store_prefix_snapshot,
+            store_prefix_snapshot=(
+                False if _defer_prompt_publish_for_int8 else store_prefix_snapshot
+            ),
             live_handover=live_handover,
         )
     if _smode_session is not None:
@@ -21491,7 +21681,7 @@ def generate_mtpk(
         from mtplx.vision.splice import vision_bank_key_ids
 
         bank_commit_ids = vision_bank_key_ids(prompt_ids, vision_splice) or prompt_ids
-    if (
+    _should_commit_prompt_prefix = bool(
         commit_prompt_state_to_bank
         and session_bank is not None
         and session_id is not None
@@ -21503,117 +21693,25 @@ def generate_mtpk(
             # cancelled answer leaves the conversation where it was.
             or (
                 one_copy_runtime(rt)
-                and str(prompt_state.restore_mode).endswith("reference_lease")
+                and str(getattr(prompt_state, "restore_mode", "") or "").endswith(
+                    "reference_lease"
+                )
             )
         )
-    ):
-        commit_started = time.perf_counter()
-        commit_snapshot_done = commit_started
-        try:
-            # Issue #121 root cause (measured 2026-07-16): this commit is
-            # the PRIMARY store for tool-session turns and it dropped the
-            # recurrent boundaries the prefill captured/inherited. Every
-            # descendant entry was boundary-less, so hybrid-model
-            # near-prefix restores fail-closed (no_snapshot_coverage) and
-            # agent turns pinned on the oldest clean-prefix entry while
-            # skip% decayed (78%->52% over 12 turns in the replay).
-            prompt_boundaries = list(
-                getattr(prompt_state, "gdn_boundaries", None) or []
-            )
-            if one_copy_runtime(rt):
-                # One-copy store: a lease on the live cache plus a recurrent
-                # anchor at the prompt's end. Decode keeps writing into the
-                # leased buffers; a restore of this entry trims the attention
-                # layers and takes the anchor for the recurrent ones
-                # (session_bank._lease_advance), so the post-decode cache can
-                # never serve under the pre-decode prefix.
-                prompt_bank_fields = prompt_lease_fields(
-                    prompt_state.trunk_cache,
-                    committed_mtp_cache=prompt_state.committed_mtp_cache,
-                    hidden=prompt_state.hidden,
-                    prompt_len=len(prompt_ids),
-                    boundaries=prompt_boundaries,
-                    runtime=rt,
-                    resumed_at=int(prompt_state.cached_tokens),
-                    lease_point=prompt_state.lease_point,
-                )
-            else:
-                # This prompt cache is committed before decode continues and
-                # mutates the same KV/MTP objects. A live reference lease
-                # here can restore a post-decode cache under a pre-decode
-                # token prefix on the next OpenCode turn. Store a real
-                # snapshot or skip; generation-final/postcommit snapshots are
-                # the safe places for live leases.
-                prompt_bank_fields = {
-                    "keep_live_ref": False,
-                    "mtp_history_snapshot": (
-                        snapshot_cache(prompt_state.committed_mtp_cache)
-                        if prompt_state.committed_mtp_cache is not None
-                        else None
-                    ),
-                    "mtp_history_cache_ref": None,
-                    "gdn_boundaries": prompt_boundaries,
-                }
-            commit_snapshot_done = time.perf_counter()
-            commit_put_timing: dict[str, object] = {}
-            cache_to_bank = _demote_tiered_rot_kv_cache_for_bank(prompt_state.trunk_cache)
-            if cache_to_bank is None:
-                entry = None
-            else:
-                if (
-                    cache_to_bank is not prompt_state.trunk_cache
-                    and prompt_bank_fields.get("keep_live_ref")
-                ):
-                    prompt_bank_fields = dict(prompt_bank_fields, keep_live_ref=False)
-                entry = session_bank.put(
-                    runtime=rt,
-                    token_ids=list(bank_commit_ids),
-                    cache=cache_to_bank,
-                    logits=prompt_state.logits,
-                    hidden=prompt_state.hidden,
-                    hidden_variant=base_hidden_variant,
-                    session_id=session_id,
-                    template_hash=session_template_hash,
-                    mtp_history_policy=prompt_state.mtp_history_policy,
-                    draft_head_identity=session_draft_head_identity,
-                    policy_fingerprint=session_policy_fingerprint,
-                    snapshot_epoch=len(prompt_ids),
-                    mtp_snapshot_epoch=len(prompt_ids)
-                    if prompt_state.committed_mtp_cache is not None
-                    else None,
-                    timing_out=commit_put_timing,
-                    **prompt_bank_fields,
-                )
-            put_done = time.perf_counter()
-            prompt_prefix_bank_commit = {
-                "stored": entry is not None,
-                "mode": "prompt_prefix",
-                "reason": (
-                    "committed_prompt_prefix"
-                    if entry is not None
-                    else "sessionbank_snapshot_skipped"
-                ),
-                "prefix_len": int(
-                    entry.prefix_len if entry is not None else len(prompt_ids)
-                ),
-                "nbytes": int(entry.nbytes if entry is not None else 0),
-                "elapsed_s": put_done - commit_started,
-                "mtp_snapshot_elapsed_s": commit_snapshot_done - commit_started,
-                "put_elapsed_s": put_done - commit_snapshot_done,
-                "put_timing": commit_put_timing,
-                "cached_tokens": int(prompt_state.cached_tokens),
-                "suffix_tokens": int(prompt_state.suffix_tokens),
-            }
-        except BaseException as exc:
-            prompt_prefix_bank_commit = {
-                "stored": False,
-                "mode": "prompt_prefix",
-                "reason": f"prompt_prefix_commit_error:{type(exc).__name__}",
-                "elapsed_s": time.perf_counter() - commit_started,
-                "mtp_snapshot_elapsed_s": max(
-                    0.0, commit_snapshot_done - commit_started
-                ),
-            }
+    )
+    if _should_commit_prompt_prefix and not _defer_prompt_publish_for_int8:
+        prompt_prefix_bank_commit, _ = _commit_mtpk_prompt_prefix(
+            rt,
+            prompt_ids=prompt_ids,
+            bank_commit_ids=bank_commit_ids,
+            prompt_state=prompt_state,
+            session_bank=session_bank,
+            base_hidden_variant=base_hidden_variant,
+            session_id=session_id,
+            session_template_hash=session_template_hash,
+            session_draft_head_identity=session_draft_head_identity,
+            session_policy_fingerprint=session_policy_fingerprint,
+        )
     cache = prompt_state.trunk_cache
     logits = prompt_state.logits
     hidden = prompt_state.hidden
@@ -21662,26 +21760,6 @@ def generate_mtpk(
     # request's rotary delta next to its logical offset, so no position table
     # is ever sliced by a tensor offset (_qwen4_vision_compiled_verify_admission
     # names the shapes and settings that stay eager).
-    _qsa_kv_int8_active = False
-    _rt_fam = None
-    if _smode_session is not None and bool(getattr(rt, "qwen4_fixed_m4_compiled_verify", False)):
-        from . import nax_detect
-        from .backends.family_settings import TENSOR_UNIT_GPU, smode_qsa_kv_int8_enabled
-
-        _caps = (TENSOR_UNIT_GPU,) if nax_detect.nax_available() else ()
-        _rt_fam = _fixed_m4_runtime_family(rt, _smode_session)
-        _qsa_kv_int8_active = bool(
-            smode_qsa_kv_int8_enabled(
-                _rt_fam,
-                compute_mode=getattr(_smode_session, "compute_mode", "smode_std"),
-                capabilities=_caps,
-                route="fixed_m4_solo",
-            )
-        )
-        try:
-            setattr(_smode_session, "qsa_kv_int8_active", _qsa_kv_int8_active)
-        except Exception:
-            pass
     fixed_m4_admission: dict[str, object] = {}
     qwen4_fixed_m4_compiled_verify, fixed_m4_rope_delta = _qwen4_fixed_m4_admission(
         rt,
@@ -21716,6 +21794,66 @@ def generate_mtpk(
             fixed_m4_capacity_plan.admit_growth = lambda need: _qwen4_fixed_m4_layer_fits(
                 rt, need,
             )
+    if _defer_prompt_publish_for_int8:
+        # One-copy Flash-Next S-Mode INT8 conversion has now settled (before
+        # CompiledVerifyBank install, cancellation handback, or decode writes):
+        # publish once with the actual settled layout so the RAM header,
+        # policy fingerprint, and queued SSD spill job agree.
+        _deferred_store_on_prefill = bool(
+            (
+                _store_on_prefill_env_enabled()
+                if store_prefix_snapshot is None
+                else bool(store_prefix_snapshot)
+            )
+            and int(prompt_state.suffix_tokens or 0) >= _store_on_prefill_min_suffix()
+            and (vision_splice is None or bank_commit_ids is not None)
+        )
+        if _should_commit_prompt_prefix:
+            prompt_prefix_bank_commit, _ = _commit_mtpk_prompt_prefix(
+                rt,
+                prompt_ids=prompt_ids,
+                bank_commit_ids=bank_commit_ids,
+                prompt_state=prompt_state,
+                session_bank=session_bank,
+                base_hidden_variant=base_hidden_variant,
+                session_id=session_id,
+                session_template_hash=session_template_hash,
+                session_draft_head_identity=session_draft_head_identity,
+                session_policy_fingerprint=session_policy_fingerprint,
+            )
+            if _deferred_store_on_prefill:
+                prompt_state.prefill_store_snapshot = {
+                    "stored": False,
+                    "skip_reason": "deferred_to_prompt_prefix",
+                }
+        elif _deferred_store_on_prefill:
+            _prefill_commit, _prefill_entry = _commit_mtpk_prompt_prefix(
+                rt,
+                prompt_ids=prompt_ids,
+                bank_commit_ids=bank_commit_ids,
+                prompt_state=prompt_state,
+                session_bank=session_bank,
+                base_hidden_variant=base_hidden_variant,
+                session_id=session_id,
+                session_template_hash=session_template_hash,
+                session_draft_head_identity=session_draft_head_identity,
+                session_policy_fingerprint=session_policy_fingerprint,
+            )
+            prompt_state.prefill_store_snapshot = _prefill_store_result(
+                _prefill_entry,
+                suffix_tokens=int(prompt_state.suffix_tokens),
+                elapsed_s=float(_prefill_commit.get("elapsed_s") or 0.0),
+                mtp_snapshot_elapsed_s=float(
+                    _prefill_commit.get("mtp_snapshot_elapsed_s") or 0.0
+                ),
+                put_elapsed_s=float(_prefill_commit.get("put_elapsed_s") or 0.0),
+                put_timing=dict(_prefill_commit.get("put_timing") or {}),
+            )
+            if (
+                _prefill_entry is None
+                and _prefill_commit.get("reason") == "mixed_qsa_kv_layout"
+            ):
+                prompt_state.prefill_store_snapshot["reason"] = "mixed_qsa_kv_layout"
     _generic_compiled_verify = (
         verify_strategy in {"capture_commit", "graphbank_capture_commit"}
         or generic_compiled_target_prefix

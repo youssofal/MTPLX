@@ -305,12 +305,16 @@ def bank_header_mismatch_reason(
     return None
 
 
+_MIXED_QSA_KV_LAYOUT = "mixed"
+
+
 def _infer_qsa_payload_kv_layout(
     *,
     cache: Sequence[Any] | None = None,
     cache_snapshot: Any | None = None,
 ) -> str | None:
-    """Return actual QSA KV layout (``'qsa_sym_int8'`` or ``'token_major'``), or None."""
+    """Return actual QSA KV layout (``'qsa_sym_int8'``, ``'token_major'``, or ``'mixed'``), or None."""
+    cache_layout: str | None = None
     if cache is not None:
         qsa_layers = [
             entry
@@ -318,14 +322,21 @@ def _infer_qsa_payload_kv_layout(
             if entry is not None and hasattr(entry, "kv_i8") and hasattr(entry, "raw_keys")
         ]
         if qsa_layers:
-            if all(getattr(entry, "kv_i8", None) is not None for entry in qsa_layers):
-                return "qsa_sym_int8"
-            return "token_major"
+            packed = sum(
+                1 for entry in qsa_layers if getattr(entry, "kv_i8", None) is not None
+            )
+            if packed == len(qsa_layers):
+                cache_layout = "qsa_sym_int8"
+            elif packed == 0:
+                cache_layout = "token_major"
+            else:
+                return _MIXED_QSA_KV_LAYOUT
+    snap_layout: str | None = None
     if cache_snapshot is not None:
         states = getattr(cache_snapshot, "states", None) or ()
         meta_states = getattr(cache_snapshot, "meta_states", None) or ()
-        qsa_found = False
-        qsa_i8_all = True
+        qsa_i8_found = False
+        qsa_dense_found = False
         for idx, st in enumerate(states):
             meta = meta_states[idx] if idx < len(meta_states) else None
             if (
@@ -333,25 +344,30 @@ def _infer_qsa_payload_kv_layout(
                 and len(meta) >= 2
                 and str(meta[0]) == "qsa_sym_int8_v1"
             ):
-                qsa_found = True
-            elif isinstance(st, tuple) and len(st) == 6:
+                qsa_i8_found = True
+            elif isinstance(st, (tuple, list)) and len(st) == 6:
                 first = st[0]
                 if hasattr(first, "dtype") and first.dtype == mx.int8:
-                    qsa_found = True
-                else:
-                    qsa_i8_all = False
-            elif isinstance(st, tuple) and len(st) == 4:
+                    qsa_i8_found = True
+                elif getattr(st[4], "ndim", 0) == 3:
+                    qsa_dense_found = True
+            elif isinstance(st, (tuple, list)) and len(st) == 4:
                 k_leaf, v_leaf, raw_leaf = st[0], st[1], st[2]
                 if (
                     getattr(k_leaf, "ndim", 0) == 4
                     and getattr(v_leaf, "ndim", 0) == 4
                     and getattr(raw_leaf, "ndim", 0) == 3
                 ):
-                    qsa_found = True
-                    qsa_i8_all = False
-        if qsa_found:
-            return "qsa_sym_int8" if qsa_i8_all else "token_major"
-    return None
+                    qsa_dense_found = True
+        if qsa_i8_found and qsa_dense_found:
+            return _MIXED_QSA_KV_LAYOUT
+        if qsa_i8_found:
+            snap_layout = "qsa_sym_int8"
+        elif qsa_dense_found:
+            snap_layout = "token_major"
+    if cache_layout is not None and snap_layout is not None and cache_layout != snap_layout:
+        return _MIXED_QSA_KV_LAYOUT
+    return cache_layout or snap_layout
 
 
 def build_bank_policy_fingerprint(
@@ -3707,6 +3723,8 @@ class SessionBank:
         )
         if payload_layout is None:
             return requested_kv_layout
+        if payload_layout == _MIXED_QSA_KV_LAYOUT:
+            return _MIXED_QSA_KV_LAYOUT
         has_v3_header = (
             requested_kv_layout is not None
             or self.kv_layout is not None
@@ -3767,6 +3785,17 @@ class SessionBank:
             compute_mode=compute_mode,
             cache=cache,
         )
+        if resolved_write_layout == _MIXED_QSA_KV_LAYOUT:
+            self.last_put_nbytes = 0
+            self.last_put_skipped_oversized_snapshot = False
+            self.eviction_log.append(
+                {
+                    "reason": "skipped_mixed_qsa_kv_layout",
+                    "session_id": session_id,
+                    "prefix_len": len(token_ids),
+                }
+            )
+            return None
         (
             eff_schema_ver,
             eff_profile_digest,
@@ -4631,6 +4660,17 @@ class SessionBank:
             cache=cache_ref,
             cache_snapshot=cache_snapshot,
         )
+        if resolved_write_layout == _MIXED_QSA_KV_LAYOUT:
+            self.last_put_nbytes = 0
+            self.last_put_skipped_oversized_snapshot = False
+            self.eviction_log.append(
+                {
+                    "reason": "skipped_mixed_qsa_kv_layout",
+                    "session_id": session_id,
+                    "prefix_len": len(token_ids),
+                }
+            )
+            return None
         (
             eff_schema_ver,
             eff_profile_digest,
@@ -8133,6 +8173,23 @@ class SessionBank:
                 )
                 return False
             snapshot, mtp_snapshot = rewound
+            snapshot_layout = _infer_qsa_payload_kv_layout(cache_snapshot=snapshot)
+            if snapshot_layout == _MIXED_QSA_KV_LAYOUT or (
+                snapshot_layout is not None
+                and entry.kv_layout is not None
+                and snapshot_layout != str(entry.kv_layout).strip().lower()
+            ):
+                self.eviction_log.append(
+                    {
+                        "reason": "ssd_spill_layout_mismatch",
+                        "session_id": entry.session_id,
+                        "prefix_len": entry.prefix_len,
+                        "token_hash": entry.token_hash,
+                        "entry_kv_layout": entry.kv_layout,
+                        "snapshot_kv_layout": snapshot_layout,
+                    }
+                )
+                return False
             if not self._persistence_generation_current(key, generation):
                 return False
             view = replace(

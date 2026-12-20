@@ -1863,3 +1863,681 @@ def test_p1_5_no_foreign_self_classification_across_models_and_modes(
             assert lossless_ident.is_foreign(
                 model_path=str(model_path), draft_head_identity=None, policy_fingerprint=fp
             ) is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Round-2 review P1 regressions (deferred one-copy lease & mixed QSA guard)
+# ---------------------------------------------------------------------------
+
+
+def _quant_kv_sym_int8_cpu(k: mx.array, v: mx.array) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    return tuple(
+        mx.array(arr)
+        for tensor in (k, v)
+        for arr in kva.quantize_sym_int8_np(np.asarray(tensor[0].astype(mx.float32)))
+    )
+
+
+def test_p1_r2_deferred_prompt_lease_int8_cancel_and_ssd_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Cold one-copy Flash-Next S-Mode defers prompt lease until after INT8 conversion settles.
+
+    Covers the real generate_mtpk production order on both BF16 and FP16:
+    cold prompt -> INT8 conversion -> single prompt lease commit -> compiled
+    verify -> _StreamCancelled handback -> queued SSD spill -> fresh RAM & SSD
+    packed retry restores 640 trunk and 639 draft rows with 0 dense V3 hits.
+    Also verifies declined conversion publishes token_major and long cold
+    prompts with commit_prompt_state_to_bank=False publish via deferred prefill
+    store.
+    """
+    from unittest.mock import patch
+
+    from mlx_lm.models.cache import ArraysCache
+
+    from mtplx import generation as gen
+    from mtplx.kernels import qsa_kv_int8_cache as ik
+    from mtplx.qwen4_fixed_verify import _no_ngram_aux
+    from mtplx.runtime import MTPContract
+    from mtplx.sampling import SamplerConfig
+    from mtplx.session_bank import (
+        _infer_qsa_payload_kv_layout,
+        parse_bank_header_from_fingerprint,
+    )
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        monkeypatch.setenv("MTPLX_QSA_KV_INT8", "1")
+        monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "on")
+        monkeypatch.setenv("MTPLX_ONE_COPY", "1")
+
+        ta = qwen4_exp.TextArgs.from_dict({**FLASH_NEXT_CONFIG, "model_type": "qwen4_exp_text"})
+        model_dir = tmp_path / "Qwen3.8-Flash-Next-MTPLX-Bare-Speed"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "config.json").write_text(
+            json.dumps({"text_config": {**FLASH_NEXT_CONFIG, "model_type": "qwen4_exp_text"}})
+        )
+
+        class _LiveRuntime:
+            prepare_compiled_verify_aux = _no_ngram_aux
+            _mtplx_capture_layout = ()
+            _mtplx_capture_extra_layout = ((1, ("conv_states", "states")),)
+            qwen4_fixed_m4_compiled_verify = True
+            dense_verify_default = False
+            model_path = model_dir
+            mtp_enabled = True
+            compute_mode = ComputeMode.SMODE_STANDARD
+            metal_memory_limit_bytes = 90 * GIB
+            tokenizer = SimpleNamespace(decode=lambda toks: "", eos_token_ids=set())
+            a3b_compiled_target_prefix_factory = None
+            a3b_whole_moe_installed = False
+            qwen4_relaxed_draft_ties = False
+            contract = MTPContract()
+
+            def __init__(self) -> None:
+                self.model = SimpleNamespace(
+                    language_model=SimpleNamespace(
+                        args=ta,
+                        model=SimpleNamespace(layers=[]),
+                        make_cache=self.make_cache,
+                        make_mtp_cache=self.make_mtp_cache,
+                    ),
+                    make_cache=self.make_cache,
+                    make_mtp_cache=self.make_mtp_cache,
+                )
+
+            def make_cache(self):
+                return [QSACache(4), ArraysCache(size=2)]
+
+            def make_mtp_cache(self):
+                return [QSACache(4)]
+
+            def forward_ar_capture(
+                self,
+                input_ids: mx.array,
+                *,
+                cache: list[object],
+                return_hidden: bool = True,
+                hidden_variant: str | None = None,
+                capture_backend: str | None = None,
+                compiled_aux: object | None = None,
+            ):
+                del return_hidden, hidden_variant, capture_backend, compiled_aux
+                s_len = int(input_ids.shape[1])
+                qsa = cache[0]
+                gdn = cache[1]
+                pos = qsa.kv.offset
+                ki_new = mx.zeros((qsa.kv_i8.hkv, s_len, qsa.kv_i8.head_dim), dtype=mx.int8) + mx.array(7, dtype=mx.int8)
+                ks_new = mx.ones((qsa.kv_i8.hkv, s_len), dtype=mx.float32) * 0.25
+                vi_new = mx.zeros((qsa.kv_i8.hkv, s_len, qsa.kv_i8.head_dim), dtype=mx.int8) - mx.array(5, dtype=mx.int8)
+                vs_new = mx.ones((qsa.kv_i8.hkv, s_len), dtype=mx.float32) * 0.5
+                qsa.kv_i8.k_i8 = mx.slice_update(qsa.kv_i8.k_i8, ki_new, pos, axes=(1,))
+                qsa.kv_i8.k_sc = mx.slice_update(qsa.kv_i8.k_sc, ks_new, pos, axes=(1,))
+                qsa.kv_i8.v_i8 = mx.slice_update(qsa.kv_i8.v_i8, vi_new, pos, axes=(1,))
+                qsa.kv_i8.v_sc = mx.slice_update(qsa.kv_i8.v_sc, vs_new, pos, axes=(1,))
+                qsa.raw_keys = mx.slice_update(
+                    qsa.raw_keys,
+                    mx.ones((1, s_len, int(qsa.raw_keys.shape[2])), dtype=qsa.raw_keys.dtype),
+                    pos,
+                    axes=(1,),
+                )
+                qsa.kv.offset = pos + s_len
+                gdn[0] = gdn[0] + mx.array(1.0, dtype=gdn[0].dtype)
+                gdn[1] = gdn[1] + mx.array(0.5, dtype=gdn[1].dtype)
+                logits = mx.zeros((1, s_len, 16), dtype=mx.float32) + mx.sum(qsa.kv_i8.k_sc[:, :1])
+                logits = logits.at[0, :, 2].add(mx.array(5.0, dtype=mx.float32))
+                hidden = mx.zeros((1, s_len, 8), dtype=mx.float32) + mx.sum(gdn[0])
+                captures = {
+                    1: {
+                        "conv_states": mx.zeros((1, s_len, 4), dtype=mx.float32),
+                        "states": mx.zeros((1, s_len, 4), dtype=mx.float32),
+                    }
+                }
+                return logits, hidden, captures
+
+            def draft_mtp(
+                self,
+                hidden_states: mx.array,
+                token_ids: mx.array,
+                *,
+                mtp_cache: list[object],
+                return_hidden: bool = True,
+                **_kwargs: object,
+            ):
+                del hidden_states, token_ids, return_hidden
+                if mtp_cache and hasattr(mtp_cache[0], "kv"):
+                    mtp_cache[0].kv.offset = int(mtp_cache[0].kv.offset) + 1
+                logits = mx.zeros((1, 1, 16), dtype=mx.float32)
+                logits = logits.at[0, 0, 2].add(mx.array(5.0, dtype=mx.float32))
+                hidden = mx.ones((1, 1, 8), dtype=mx.float32)
+                return logits, hidden
+
+            def update_mtp_cache(
+                self,
+                hidden_states: mx.array,
+                token_ids: mx.array,
+                *,
+                mtp_cache: list[object],
+                **_kwargs: object,
+            ):
+                if mtp_cache and hasattr(mtp_cache[0], "kv"):
+                    mtp_cache[0].kv.offset = int(mtp_cache[0].kv.offset) + int(token_ids.shape[1])
+                return hidden_states
+
+        rt = _LiveRuntime()
+        cold = SessionBankColdTier(
+            base_dir=tmp_path / "ssd",
+            mode="on",
+            max_bytes=128 * 1024 * 1024,
+            min_prefix_tokens=16,
+        )
+
+        def _mkbank(layout: str) -> SessionBank:
+            return SessionBank(
+                max_entries=8,
+                max_bytes=128 * 1024 * 1024,
+                execution_profile_digest="matched",
+                kv_layout=layout,
+                compute_mode="smode_std",
+                cold_tier=cold,
+            )
+
+        def _build_cold_trunk(n_rows: int, kv_dtype: mx.Dtype) -> list[object]:
+            gdn = ArraysCache(size=2)
+            gdn[0] = mx.zeros((1, 4, 8), dtype=mx.float32)
+            gdn[1] = mx.zeros((1, 4, 8), dtype=mx.float32)
+            mx.eval(gdn[0], gdn[1])
+            return [_make_qsa_dense_cache(n_rows, capacity=1024, kv_dtype=kv_dtype), gdn]
+
+        for idx, kv_dtype in enumerate((mx.bfloat16, mx.float16)):
+            bank = _mkbank("qsa_sym_int8")
+            n_prompt = 640
+            toks = list(range(100 + idx * 1000, 100 + idx * 1000 + n_prompt))
+            pre = _build_cold_trunk(n_prompt, kv_dtype)
+            draft = [_make_qsa_dense_cache(n_prompt - 1, capacity=1024, kv_dtype=kv_dtype)]
+            logits = mx.zeros((1, 16), dtype=mx.float32)
+            logits = logits.at[0, 3].add(mx.array(5.0, dtype=mx.float32))
+            hidden = mx.ones((1, 1, 8), dtype=mx.float32)
+            mx.eval(logits, hidden)
+            policy_fp = "template=t;qsa_kv_quant=sym-int8"
+            session_id = f"s-r2-{idx}"
+            jobs: list[object] = []
+            bank.cold_enqueue_dispatch = jobs.append
+
+            seen_store_prefix_arg: list[object] = []
+            seen_events: list[str] = []
+            installed_banks: list[CompiledVerifyBank] = []
+
+            def _fake_restore_or_prefill(*_a, **kw):
+                seen_store_prefix_arg.append(kw.get("store_prefix_snapshot"))
+                return gen.PromptState(
+                    token_prefix=tuple(toks),
+                    trunk_cache=pre,
+                    logits=logits,
+                    hidden=hidden,
+                    committed_mtp_cache=draft,
+                    mtp_history_policy="committed",
+                    mtp_history_window_tokens=n_prompt - 1,
+                    mtp_history_position_base=0,
+                    prompt_eval_time_s=0.01,
+                    prompt_mtp_history_time_s=0.0,
+                    cache_restore_time_s=0.0,
+                    cached_tokens=0,
+                    suffix_tokens=n_prompt,
+                    cache_hit=False,
+                    cache_source="cold",
+                    cache_miss_reason="cold",
+                    restore_mode="cold",
+                    gdn_boundaries=[],
+                    lease_point=None,
+                )
+
+            def _convert_in_production_order(
+                _rt,
+                cache_arg,
+                plan_arg,
+                receipt_arg,
+                *,
+                session_bank=None,
+                protect_ids=(),
+                qsa_kv_int8=False,
+            ):
+                del _rt, session_bank, protect_ids
+                seen_events.append("convert")
+                # Must hold prompt lease publication until after conversion settles.
+                assert len(bank._entries) == 0, "prompt lease published before INT8 conversion"
+                assert len(jobs) == 0, "SSD spill queued before INT8 conversion"
+                assert qsa_kv_int8 is True
+                assert plan_arg.resize_rows and receipt_arg.get("promotion") == "convert_int8"
+                with (
+                    patch.object(ik, "quantize_kv_sym_int8", new=_quant_kv_sym_int8_cpu),
+                    patch.object(kva, "quantize_kv_sym_int8", new=_quant_kv_sym_int8_cpu),
+                ):
+                    assert one_copy.convert_qsa_buffers_to_int8(cache_arg, plan_arg.resize_rows) == 0
+                return True
+
+            orig_install = CompiledVerifyBank.install_fixed_m4
+
+            def _wrapped_install(self_cv, cache_arg, **kw):
+                seen_events.append("install")
+                # Prompt lease must already be published once with qsa_sym_int8 before decode/install.
+                assert len(bank._entries) == 1
+                assert len(jobs) == 1
+                entry = next(iter(bank._entries.values()))
+                assert entry.live_ref_only and entry.cache_ref is pre
+                assert entry.kv_layout == "qsa_sym_int8"
+                assert parse_bank_header_from_fingerprint(entry.policy_fingerprint).kv_layout == "qsa_sym_int8"
+                assert entry.lease_kv_offset == n_prompt
+                assert entry.lease_mtp_offset == n_prompt - 1
+                installed_banks.append(self_cv)
+                return orig_install(self_cv, cache_arg, **kw)
+
+            cb_calls = {"n": 0}
+
+            def _cancel_after_first_verify_round(_new_tokens):
+                cb_calls["n"] += 1
+                if cb_calls["n"] >= 2:
+                    raise srv._StreamCancelled()
+
+            with (
+                patch.object(gen, "restore_or_prefill_prompt_state", side_effect=_fake_restore_or_prefill),
+                patch.object(gen, "_mlx_live_memory_bytes", return_value=85 * GIB),
+                patch.object(gen, "_qwen4_fixed_m4_resize_held", side_effect=_convert_in_production_order),
+                patch.object(CompiledVerifyBank, "install_fixed_m4", _wrapped_install),
+            ):
+                with pytest.raises(srv._StreamCancelled):
+                    gen.generate_mtpk(
+                        rt,
+                        toks,
+                        max_tokens=64,
+                        sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+                        speculative_depth=3,
+                        verify_strategy="batched",
+                        token_callback=_cancel_after_first_verify_round,
+                        session_bank=bank,
+                        session_id=session_id,
+                        session_policy_fingerprint=policy_fp,
+                        commit_prompt_state_to_bank=True,
+                        compute_mode=ComputeMode.SMODE_STANDARD,
+                    )
+
+            assert seen_store_prefix_arg == [False]
+            assert seen_events == ["convert", "install"]
+            assert len(installed_banks) == 1
+            cv = installed_banks[0]
+            assert cv.stats["compiled_calls"] == 1
+            assert cv.stats["fallback_calls"] == 0
+            assert pre[0].kv_i8 is not None
+            assert pre[0].offset > n_prompt
+            assert _infer_qsa_payload_kv_layout(cache=pre) == "qsa_sym_int8"
+
+            # Queued SSD spill runs once and writes the matching qsa_sym_int8 record.
+            assert len(jobs) == 1
+            assert jobs.pop()() is True
+
+            restore_kw = dict(
+                session_id=session_id,
+                policy_fingerprint=policy_fp,
+                mtp_history_policy="committed",
+                hidden_variant="post_norm",
+            )
+            assert bank.plan_restore(
+                tuple(toks),
+                runtime=rt,
+                policy_fingerprint=policy_fp,
+                mtp_history_policy="committed",
+                hidden_variant="post_norm",
+            )["ram_reuse_tokens"] == n_prompt
+
+            # Dense V3 batch driver sees 0 RAM hits and 0 SSD hits before packed retry.
+            srv_state = SimpleNamespace(
+                runtime=rt,
+                args=srv.parse_args(["--model", str(model_dir), "--smode"]),
+                compute_mode=rt.compute_mode,
+                template_hash="t",
+                draft_head_identity=None,
+                mtp_batch_lane=None,
+            )
+            driver = srv._Qwen4BatchedExecutionDriver(srv_state, rt.model, SimpleNamespace(mtp=True))
+            slot = SimpleNamespace(
+                slot_id=0,
+                metadata={
+                    "session_id": session_id,
+                    "generation_kwargs": {
+                        "session_policy_fingerprint": policy_fp,
+                        "generation_mode": "mtp",
+                    },
+                },
+                prompt_len=n_prompt,
+            )
+            dense_identity = driver._session_bank_identity(slot)
+            assert dense_identity["kv_layout"] == "token_major"
+
+            dense_cold_bank = _mkbank("qsa_sym_int8")
+            rs_cold, rn_cold = driver._restore_v3_best_prefix(
+                slot=slot,
+                slot_state=SimpleNamespace(extra={}),
+                runtime=rt,
+                keys=toks,
+                bank=dense_cold_bank,
+                slot_has_mtp=True,
+                identity=dense_identity,
+            )
+            assert (rs_cold, rn_cold) == (None, 0)
+            assert dense_cold_bank.ssd_hits == 0
+
+            rs_ram, rn_ram = driver._restore_v3_best_prefix(
+                slot=slot,
+                slot_state=SimpleNamespace(extra={}),
+                runtime=rt,
+                keys=toks,
+                bank=bank,
+                slot_has_mtp=True,
+                identity=dense_identity,
+            )
+            assert (rs_ram, rn_ram) == (None, 0)
+            assert bank.ram_hits == 0
+
+            # Direct token_major bank misses with 0 hits.
+            tm_bank = _mkbank("token_major")
+            assert tm_bank.restore(rt, tuple(toks), mode="reference", **restore_kw) is None
+            assert tm_bank.ssd_hits == 0
+
+            # Fresh SSD packed retry restores 640 trunk (INT8) + 639 draft rows.
+            ssd_bank = _mkbank("qsa_sym_int8")
+            ssd_ret = ssd_bank.restore(rt, tuple(toks), mode="reference", **restore_kw)
+            assert ssd_ret is not None
+            assert ssd_ret.ssd_cache_hit is True
+            assert ssd_ret.cache[0].kv_i8 is not None and ssd_ret.cache[0].offset == n_prompt
+            assert ssd_ret.mtp_history_cache is not None and ssd_ret.mtp_history_cache[0].offset == n_prompt - 1
+
+            # Resident RAM packed retry restores 640 trunk (INT8) + 639 draft rows.
+            ram_ret = bank.restore(rt, tuple(toks), mode="reference", **restore_kw)
+            assert ram_ret is not None
+            assert ram_ret.ssd_cache_hit is False
+            assert ram_ret.cache[0].kv_i8 is not None and ram_ret.cache[0].offset == n_prompt
+            assert ram_ret.mtp_history_cache is not None and ram_ret.mtp_history_cache[0].offset == n_prompt - 1
+
+        # Declined conversion (compiled verify off) publishes normally as dense token_major.
+        monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "off")
+        declined_bank = _mkbank("qsa_sym_int8")
+        declined_toks = list(range(9000, 9640))
+        declined_pre = _build_cold_trunk(640, mx.bfloat16)
+        declined_draft = [_make_qsa_dense_cache(639, capacity=1024, kv_dtype=mx.bfloat16)]
+        declined_logits = mx.zeros((1, 16), dtype=mx.float32)
+        declined_logits = declined_logits.at[0, 4].add(mx.array(5.0, dtype=mx.float32))
+        declined_hidden = mx.ones((1, 1, 8), dtype=mx.float32)
+        mx.eval(declined_logits, declined_hidden)
+
+        def _fake_declined_prefill(*_a, **_kw):
+            return gen.PromptState(
+                token_prefix=tuple(declined_toks),
+                trunk_cache=declined_pre,
+                logits=declined_logits,
+                hidden=declined_hidden,
+                committed_mtp_cache=declined_draft,
+                mtp_history_policy="committed",
+                mtp_history_window_tokens=639,
+                mtp_history_position_base=0,
+                prompt_eval_time_s=0.01,
+                prompt_mtp_history_time_s=0.0,
+                cache_restore_time_s=0.0,
+                cached_tokens=0,
+                suffix_tokens=640,
+                cache_hit=False,
+                cache_source="cold",
+                cache_miss_reason="cold",
+                restore_mode="cold",
+                gdn_boundaries=[],
+                lease_point=None,
+            )
+
+        with patch.object(gen, "restore_or_prefill_prompt_state", side_effect=_fake_declined_prefill):
+            out_declined = gen.generate_mtpk(
+                rt,
+                declined_toks,
+                max_tokens=1,
+                sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+                speculative_depth=3,
+                verify_strategy="batched",
+                session_bank=declined_bank,
+                session_id="s-declined",
+                session_policy_fingerprint="template=t;qsa_kv_quant=sym-int8",
+                commit_prompt_state_to_bank=True,
+                compute_mode=ComputeMode.SMODE_STANDARD,
+            )
+        assert out_declined.stats.session_prompt_prefix_bank_commit["stored"] is True
+        declined_entry = next(iter(declined_bank._entries.values()))
+        assert declined_entry.kv_layout == "token_major"
+        assert parse_bank_header_from_fingerprint(declined_entry.policy_fingerprint).kv_layout == "token_major"
+        assert declined_pre[0].kv_i8 is None
+
+        # Long cold prompt (>= 1024) with commit_prompt_state_to_bank=False uses deferred prefill store.
+        monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "on")
+        long_bank = _mkbank("qsa_sym_int8")
+        long_jobs: list[object] = []
+        long_bank.cold_enqueue_dispatch = long_jobs.append
+        long_toks = list(range(20000, 21024))
+        long_pre = _build_cold_trunk(1024, mx.bfloat16)
+        long_draft = [_make_qsa_dense_cache(1023, capacity=1024, kv_dtype=mx.bfloat16)]
+
+        def _fake_long_prefill(*_a, **kw):
+            assert kw.get("store_prefix_snapshot") is False
+            return gen.PromptState(
+                token_prefix=tuple(long_toks),
+                trunk_cache=long_pre,
+                logits=declined_logits,
+                hidden=declined_hidden,
+                committed_mtp_cache=long_draft,
+                mtp_history_policy="committed",
+                mtp_history_window_tokens=1023,
+                mtp_history_position_base=0,
+                prompt_eval_time_s=0.01,
+                prompt_mtp_history_time_s=0.0,
+                cache_restore_time_s=0.0,
+                cached_tokens=0,
+                suffix_tokens=1024,
+                cache_hit=False,
+                cache_source="cold",
+                cache_miss_reason="cold",
+                restore_mode="cold",
+                gdn_boundaries=[],
+                lease_point=None,
+            )
+
+        def _convert_long(_rt, cache_arg, plan_arg, _receipt, **_kw):
+            assert len(long_bank._entries) == 0 and len(long_jobs) == 0
+            with (
+                patch.object(ik, "quantize_kv_sym_int8", new=_quant_kv_sym_int8_cpu),
+                patch.object(kva, "quantize_kv_sym_int8", new=_quant_kv_sym_int8_cpu),
+            ):
+                assert one_copy.convert_qsa_buffers_to_int8(cache_arg, plan_arg.resize_rows) == 0
+            return True
+
+        with (
+            patch.object(gen, "restore_or_prefill_prompt_state", side_effect=_fake_long_prefill),
+            patch.object(gen, "_mlx_live_memory_bytes", return_value=85 * GIB),
+            patch.object(gen, "_qwen4_fixed_m4_resize_held", side_effect=_convert_long),
+        ):
+            out_long = gen.generate_mtpk(
+                rt,
+                long_toks,
+                max_tokens=1,
+                sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+                speculative_depth=3,
+                verify_strategy="batched",
+                session_bank=long_bank,
+                session_id="s-long",
+                session_policy_fingerprint="template=t;qsa_kv_quant=sym-int8",
+                commit_prompt_state_to_bank=False,
+                store_prefix_snapshot=None,
+                compute_mode=ComputeMode.SMODE_STANDARD,
+            )
+        assert out_long.stats.session_prefill_store["stored"] is True
+        assert len(long_bank._entries) == 1
+        long_entry = next(iter(long_bank._entries.values()))
+        assert long_entry.kv_layout == "qsa_sym_int8"
+        assert parse_bank_header_from_fingerprint(long_entry.policy_fingerprint).kv_layout == "qsa_sym_int8"
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_p1_r2_partial_mixed_qsa_conversion_skips_homogeneous_bank_publication(
+    tmp_path: Path,
+) -> None:
+    """Partial [6, 4, 4] QSA INT8 conversion skips homogeneous bank publication and keeps live layers."""
+    from unittest.mock import patch
+
+    from mlx_lm.models.cache import ArraysCache
+
+    from mtplx import generation as gen
+    from mtplx.kernels import qsa_kv_int8_cache as ik
+    from mtplx.session_bank import _MIXED_QSA_KV_LAYOUT, _infer_qsa_payload_kv_layout
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        for idx, kv_dtype in enumerate((mx.bfloat16, mx.float16)):
+            gdn = ArraysCache(size=2)
+            gdn[0] = mx.zeros((1, 4, 8), dtype=mx.float32)
+            gdn[1] = mx.zeros((1, 4, 8), dtype=mx.float32)
+            mx.eval(gdn[0], gdn[1])
+            qsa_layers = [_make_qsa_dense_cache(64, capacity=256, kv_dtype=kv_dtype) for _ in range(3)]
+            live_cache: list[object] = [*qsa_layers, gdn]
+
+            # Stop per-layer admission after layer 0 of 3 -> leaf counts [6, 4, 4].
+            admit_calls = {"n": 0}
+
+            def _admit_only_first(_need: int) -> bool:
+                admit_calls["n"] += 1
+                return admit_calls["n"] == 1
+
+            with (
+                patch.object(ik, "quantize_kv_sym_int8", new=_quant_kv_sym_int8_cpu),
+                patch.object(kva, "quantize_kv_sym_int8", new=_quant_kv_sym_int8_cpu),
+            ):
+                left = one_copy.convert_qsa_buffers_to_int8(live_cache, 256, admit=_admit_only_first)
+            assert left == 2
+            assert [len(layer.state) for layer in qsa_layers] == [6, 4, 4]
+
+            # Layout inference detects mixed payloads on both live caches and CacheSnapshots.
+            assert _infer_qsa_payload_kv_layout(cache=live_cache) == _MIXED_QSA_KV_LAYOUT
+            mixed_snap = snapshot_cache(live_cache)
+            assert _infer_qsa_payload_kv_layout(cache_snapshot=mixed_snap) == _MIXED_QSA_KV_LAYOUT
+
+            rt = SimpleNamespace(
+                model_path=tmp_path / f"flash-next-mixed-{idx}",
+                mtp_enabled=True,
+                qwen4_fixed_m4_compiled_verify=True,
+            )
+            toks = list(range(500 + idx * 100, 564 + idx * 100))
+            logits = mx.ones((1, 16), dtype=mx.float32)
+            hidden = mx.ones((1, 1, 8), dtype=mx.float32)
+            cold = SessionBankColdTier(
+                base_dir=tmp_path / f"ssd-mixed-{idx}",
+                mode="on",
+                max_bytes=64 * 1024 * 1024,
+                min_prefix_tokens=16,
+            )
+
+            for bank_layout, v3_kwargs in (
+                (
+                    "qsa_sym_int8",
+                    {"execution_profile_digest": "matched", "kv_layout": "qsa_sym_int8", "compute_mode": "smode_std"},
+                ),
+                (
+                    "token_major",
+                    {"execution_profile_digest": "matched", "kv_layout": "token_major", "compute_mode": "smode_std"},
+                ),
+                (None, {}),
+            ):
+                bank = SessionBank(
+                    max_entries=8,
+                    max_bytes=64 * 1024 * 1024,
+                    cold_tier=cold,
+                    **v3_kwargs,
+                )
+                jobs: list[object] = []
+                bank.cold_enqueue_dispatch = jobs.append
+
+                assert (
+                    bank.put(
+                        runtime=rt,
+                        token_ids=toks,
+                        cache=live_cache,
+                        logits=logits,
+                        hidden=hidden,
+                        session_id=f"mix-{idx}-{bank_layout}",
+                        policy_fingerprint="template=t;qsa_kv_quant=sym-int8",
+                        keep_live_ref=True,
+                    )
+                    is None
+                )
+                assert (
+                    bank.put_snapshot(
+                        runtime=rt,
+                        token_ids=toks,
+                        cache_snapshot=mixed_snap,
+                        logits=logits,
+                        hidden=hidden,
+                        session_id=f"mix-snap-{idx}-{bank_layout}",
+                        policy_fingerprint="template=t;qsa_kv_quant=sym-int8",
+                    )
+                    is None
+                )
+                assert len(bank._entries) == 0
+                assert len(jobs) == 0
+                assert any(
+                    rec.get("reason") == "skipped_mixed_qsa_kv_layout"
+                    for rec in bank.eviction_log
+                )
+
+            # _commit_mtpk_prompt_prefix also skips cleanly before anchor allocation.
+            commit_bank = SessionBank(
+                max_entries=8,
+                max_bytes=64 * 1024 * 1024,
+                execution_profile_digest="matched",
+                kv_layout="qsa_sym_int8",
+                compute_mode="smode_std",
+                cold_tier=cold,
+            )
+            commit_jobs: list[object] = []
+            commit_bank.cold_enqueue_dispatch = commit_jobs.append
+            prompt_state = SimpleNamespace(
+                trunk_cache=live_cache,
+                committed_mtp_cache=[_make_qsa_dense_cache(63, capacity=256, kv_dtype=kv_dtype)],
+                hidden=hidden,
+                logits=logits,
+                mtp_history_policy="committed",
+                gdn_boundaries=[],
+                suffix_tokens=64,
+                cached_tokens=0,
+                lease_point=None,
+            )
+            receipt, entry = gen._commit_mtpk_prompt_prefix(
+                rt,
+                prompt_ids=toks,
+                bank_commit_ids=toks,
+                prompt_state=prompt_state,
+                session_bank=commit_bank,
+                base_hidden_variant="post_norm",
+                session_id=f"mix-commit-{idx}",
+                session_template_hash=None,
+                session_draft_head_identity=None,
+                session_policy_fingerprint="template=t;qsa_kv_quant=sym-int8",
+            )
+            assert entry is None
+            assert receipt["stored"] is False
+            assert receipt["reason"] == "mixed_qsa_kv_layout"
+            assert len(commit_bank._entries) == 0
+            assert len(commit_jobs) == 0
+
+            # Valid live layers [6, 4, 4] remain intact for the running request.
+            assert [len(layer.state) for layer in qsa_layers] == [6, 4, 4]
+            assert qsa_layers[0].kv_i8 is not None and qsa_layers[0].offset == 64
+            assert qsa_layers[1].kv_i8 is None and qsa_layers[1].kv.keys is not None and qsa_layers[1].offset == 64
+            assert qsa_layers[2].kv_i8 is None and qsa_layers[2].kv.keys is not None and qsa_layers[2].offset == 64
+    finally:
+        mx.set_default_device(prev_dev)
