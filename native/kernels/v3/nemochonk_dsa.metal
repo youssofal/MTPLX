@@ -185,6 +185,32 @@ inline void nc_pow2_scale_pair(float amax, thread float& scale, thread float& in
   inv_scale = as_type<float>(uint32_t(127 - e) << 23);
 }
 
+// Direct bitwise FP8 E4M3FN -> IEEE FP16 (256/256 bit-exact to kFp8E4M3Lut, zero LUT indirection).
+inline half fp8_e4m3_to_half(uint32_t b) {
+  const uint32_t sign = (b & 0x80u) << 8;
+  const uint32_t mag = b & 0x7Fu;
+  if (mag == 0x7Fu) {
+    return as_type<half>(uint16_t(sign | 0x7E00u));
+  }
+  if ((mag & 0x78u) != 0u) {
+    return as_type<half>(uint16_t(sign | ((mag + 0x40u) << 7)));
+  }
+  const half val = half(mag) * half(0.001953125f);
+  return as_type<half>(uint16_t(sign | as_type<uint16_t>(val)));
+}
+
+inline half4 fp8x4_to_half4(uint32_t w) {
+  return half4(
+      fp8_e4m3_to_half(w & 0xFFu),
+      fp8_e4m3_to_half((w >> 8) & 0xFFu),
+      fp8_e4m3_to_half((w >> 16) & 0xFFu),
+      fp8_e4m3_to_half((w >> 24) & 0xFFu));
+}
+
+inline uint32_t nc_load_u32_aligned(const device uint8_t* ptr, uint64_t byte_off) {
+  return reinterpret_cast<const device uint32_t*>(ptr)[byte_off >> 2];
+}
+
 template <typename PtrU8>
 inline float nc_read_f32_le(PtrU8 ptr, uint64_t byte_off) {
   const uint32_t b0 = uint32_t(ptr[byte_off]);
@@ -302,6 +328,17 @@ struct DsaTopkDesc {
   uint32_t score_stride;
 };
 
+struct DsaTopkPartDesc {
+  uint32_t Q;
+  uint32_t kv_len;
+  uint32_t topk;
+  uint32_t score_stride;
+  uint32_t split_k;
+  uint32_t shift;
+  uint32_t num_bins;
+  uint32_t is_first_pass;
+};
+
 struct DsaMqaDecodeDesc {
   uint32_t Q;
   uint32_t Hq;
@@ -339,21 +376,55 @@ struct DsaMqaPrefillDesc {
   uint32_t _pad0;
 };
 
-// Threadgroup storage for atomic-free radix top-k (8.6 KiB <= 18 KiB).
+// Threadgroup storage for 256-thread atomic-free register-4-bit radix top-k (720 B <= 18 KiB).
 struct DsaTopkTgStorage {
-  uint32_t hist[128u * 16u];  // 8,192 B (per-thread 4-bit histogram, ZERO atomics)
+  uint32_t sg_hist[8u * 16u]; //   512 B (8 simdgroups x 16 bins, ZERO atomics!)
   uint32_t bin_totals[16u];   //    64 B
-  uint32_t gt_cnt[128u];      //   512 B
-  uint32_t eq_cnt[128u];      //   512 B
+  uint32_t gt_cnt[16u];       //    64 B (8 SG counts + 8 SG exclusive offsets)
+  uint32_t eq_cnt[16u];       //    64 B
   uint32_t scalar[4u];        //    16 B
-};                            // Total = 9,296 B (9.08 KiB <= 18 KiB)
+};                            // Total = 720 B (0.70 KiB <= 18 KiB)
 
-// Threadgroup storage for FP8 indexer Q-tile reuse (4.3 KiB <= 18 KiB).
+static_assert(sizeof(DsaTopkTgStorage) <= kMoePanelMaxTgBytes,
+              "DsaTopkTgStorage exceeded 18 KiB ceiling");
+
+// Threadgroup storage for multi-TG atomic-free 8-bit parallel histogram (16.0 KiB <= 18 KiB).
+// Transposed [256 bins][32 lanes] -> ZERO SRAM bank conflicts, ZERO atomics, 1-SG lockstep!
+struct DsaTopkPartHistTgStorage {
+  uint16_t hist[256u * 32u];  // 16,384 B (holds up to 65,535/lane = 2M elems/TG)
+};
+
+static_assert(sizeof(DsaTopkPartHistTgStorage) <= kMoePanelMaxTgBytes,
+              "DsaTopkPartHistTgStorage exceeded 18 KiB ceiling");
+
+// Threadgroup storage for multi-TG 8-bit bin reduction (1.02 KiB <= 18 KiB).
+struct DsaTopkReduceTgStorage {
+  uint32_t bins[256u];        // 1,024 B
+  uint32_t scalar[4u];        //    16 B
+};
+
+static_assert(sizeof(DsaTopkReduceTgStorage) <= kMoePanelMaxTgBytes,
+              "DsaTopkReduceTgStorage exceeded 18 KiB ceiling");
+
+// Threadgroup storage for multi-TG partition count & gather (160 B <= 18 KiB).
+struct DsaTopkPartGatherTgStorage {
+  uint32_t gt_cnt[16u];       //    64 B
+  uint32_t eq_cnt[16u];       //    64 B
+  uint32_t scalar[8u];        //    32 B
+};
+
+static_assert(sizeof(DsaTopkPartGatherTgStorage) <= kMoePanelMaxTgBytes,
+              "DsaTopkPartGatherTgStorage exceeded 18 KiB ceiling");
+
+// Threadgroup storage for unpacked half FP8 indexer Q-tile reuse (8.16 KiB <= 18 KiB).
 struct DsaIndexerTgStorage {
-  uint8_t q_tile[kIdxQTile * kIdxNumHeads * kIdxHeadDim];  // 4,096 B
+  half q_tile[kIdxQTile * kIdxNumHeads * kIdxHeadDim];     // 8,192 B (unpacked once as half4!)
   float w_tile[kIdxQTile * kIdxNumHeads];                  //   128 B
   int32_t q_pos[kIdxQTile];                                //    32 B
-};                                                         // Total = 4,256 B
+};                                                         // Total = 8,352 B (8.16 KiB <= 18 KiB)
+
+static_assert(sizeof(DsaIndexerTgStorage) <= kMoePanelMaxTgBytes,
+              "DsaIndexerTgStorage exceeded 18 KiB ceiling");
 
 // Threadgroup storage for 16:1 d=256 MQA decode BK=4 KV tile (8 KiB <= 18 KiB).
 struct DsaMqaDecodeTgStorage {
@@ -732,10 +803,13 @@ inline void dsa_indexer_scores_impl(
     return;
   }
 
-  // Stage q_fp8 [q_valid, 4, 128] and weights_scaled [q_valid, 4] into TG memory once.
-  const uint32_t q_bytes = q_valid * kIdxNumHeads * kIdxHeadDim;
-  for (uint32_t i = lid; i < q_bytes; i += 128u) {
-    tg.q_tile[i] = q_fp8[uint64_t(q_base) * uint64_t(kIdxNumHeads * kIdxHeadDim) + uint64_t(i)];
+  // Stage & unpack q_fp8 [q_valid, 4, 128] ONCE as half4 into TG SRAM (32-bit coalesced loads).
+  const uint32_t q_words = (q_valid * kIdxNumHeads * kIdxHeadDim) >> 2;
+  const uint64_t q_byte_base = uint64_t(q_base) * uint64_t(kIdxNumHeads * kIdxHeadDim);
+  threadgroup half4* q_h4_base = reinterpret_cast<threadgroup half4*>(&tg.q_tile[0]);
+  for (uint32_t w = lid; w < q_words; w += 128u) {
+    const uint32_t packed = nc_load_u32_aligned(q_fp8, q_byte_base + uint64_t(w) * 4u);
+    q_h4_base[w] = fp8x4_to_half4(packed);
   }
   if (lid < q_valid * kIdxNumHeads) {
     tg.w_tile[lid] = weights_scaled[uint64_t(q_base) * uint64_t(kIdxNumHeads) + uint64_t(lid)];
@@ -743,7 +817,8 @@ inline void dsa_indexer_scores_impl(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // Each of the 4 simdgroups streams keys k_base + sg, k_base + sg + 4, ...
-  // Loading each 132-byte key ONCE from DRAM and reusing across all q_valid queries!
+  // Each lane loads 4 contiguous FP8 bytes in ONE coalesced 128B cache-line read,
+  // unpacks directly via bitwise fp8x4_to_half4 (0 LUT reads), and computes float4 dots!
   for (uint32_t kk = sg; kk < k_valid; kk += 4u) {
     const uint32_t k_idx = k_base + kk;
     if (int32_t(k_idx) > max_q_pos) {
@@ -756,13 +831,10 @@ inline void dsa_indexer_scores_impl(
     }
 
     const uint64_t row_byte = uint64_t(k_idx) * uint64_t(kIdxFp8RowBytes);
-    float k_reg[4];
-    #pragma unroll
-    for (uint32_t c = 0u; c < 4u; ++c) {
-      const uint32_t d = c * 32u + lane;
-      k_reg[c] = kFp8E4M3Lut[k_idx_cache[row_byte + uint64_t(d)]];
-    }
-    const float k_scale = nc_read_f32_le(k_idx_cache, row_byte + uint64_t(kIdxHeadDim));
+    const uint32_t k_word = nc_load_u32_aligned(k_idx_cache, row_byte + uint64_t(lane) * 4u);
+    const float4 kf = float4(fp8x4_to_half4(k_word));
+    const float k_scale =
+        as_type<float>(nc_load_u32_aligned(k_idx_cache, row_byte + uint64_t(kIdxHeadDim)));
 
     for (uint32_t qi = 0u; qi < q_valid; ++qi) {
       if (int32_t(k_idx) > tg.q_pos[qi]) {
@@ -774,16 +846,10 @@ inline void dsa_indexer_scores_impl(
       float total_score = 0.0f;
       #pragma unroll
       for (uint32_t h = 0u; h < kIdxNumHeads; ++h) {
-        const uint32_t q_off = (qi * kIdxNumHeads + h) * kIdxHeadDim;
-        float dot_lane = 0.0f;
-        #pragma unroll
-        for (uint32_t c = 0u; c < 4u; ++c) {
-          const uint32_t d = c * 32u + lane;
-          const float qv = kFp8E4M3Lut[tg.q_tile[q_off + d]];
-          dot_lane = fma(qv, k_reg[c], dot_lane);
-        }
-        const float dot = simd_sum(dot_lane);
-        const float relu_dot = (dot > 0.0f) ? dot : 0.0f;
+        const uint32_t q_h4_off = (qi * kIdxNumHeads + h) * 32u;
+        const float dot_lane = dot(float4(q_h4_base[q_h4_off + lane]), kf);
+        const float d = simd_sum(dot_lane);
+        const float relu_dot = (d > 0.0f) ? d : 0.0f;
         total_score = fma(tg.w_tile[qi * kIdxNumHeads + h], relu_dot, total_score);
       }
       if (lane == 0u) {
@@ -795,9 +861,10 @@ inline void dsa_indexer_scores_impl(
 }
 
 // ---------------------------------------------------------------------------
-// Impl 6: Single-Launch 100% Atomic-Free Exact Radix Top-K Selection
-// Grid: Q x 1 x 1, TG: 128 threads (4 simdgroups).
-// Guarantees exact top-k with deterministic smallest-index tie breaking.
+// Impl 6: Single-Launch 100% Atomic-Free Coalesced Exact Radix Top-K Selection
+// Grid: Q x 1 x 1, TG: 256 threads (8 simdgroups, <= 704 M1 safe).
+// 8 passes x 4 bits with register-resident per-lane counts (0 TG writes in scan)
+// and simd_sum reduction + deterministic smallest-index ties.
 // ---------------------------------------------------------------------------
 template <typename PtrScore, typename PtrQPos>
 inline void dsa_topk_select_impl(
@@ -821,7 +888,7 @@ inline void dsa_topk_select_impl(
 
   // Fast dense path: all valid causal tokens fit within topk.
   if (valid_len <= desc.topk) {
-    for (uint32_t j = lid; j < desc.topk; j += 128u) {
+    for (uint32_t j = lid; j < desc.topk; j += 256u) {
       topk_indices[out_base + uint64_t(j)] = (j < valid_len) ? int32_t(j) : -1;
     }
     return;
@@ -830,35 +897,40 @@ inline void dsa_topk_select_impl(
   const uint32_t row_stride =
       (desc.score_stride >= desc.kv_len) ? desc.score_stride : desc.kv_len;
   const uint64_t row_off = uint64_t(qi) * uint64_t(row_stride);
-  const uint32_t chunk = (valid_len + 127u) >> 7;
-  const uint32_t j_start = lid * chunk;
-  const uint32_t j_end = min(valid_len, j_start + chunk);
 
   uint32_t prefix_val = 0u;
   uint32_t prefix_mask = 0u;
   uint32_t remaining = desc.topk;
 
-  // 8 passes x 4 bits = full exact 32-bit IEEE-754 order-preserving radix selection.
+  // 8 passes x 4 bits = full exact 32-bit IEEE-754 order-preserving radix selection (0 atomics).
   for (uint32_t pass = 0u; pass < 8u; ++pass) {
     const uint32_t shift = 28u - pass * 4u;
-    const uint32_t my_base = lid * 16u;
+    uint32_t local_cnt[16];
     #pragma unroll
     for (uint32_t b = 0u; b < 16u; ++b) {
-      tg.hist[my_base + b] = 0u;
+      local_cnt[b] = 0u;
     }
-    for (uint32_t j = j_start; j < j_end; ++j) {
+    for (uint32_t j = lid; j < valid_len; j += 256u) {
       const uint32_t ord = float_to_ord(scores[row_off + uint64_t(j)]);
       if ((ord & prefix_mask) == prefix_val) {
         const uint32_t bin = (ord >> shift) & 0xFu;
-        tg.hist[my_base + bin] += 1u;
+        local_cnt[bin] += 1u;
+      }
+    }
+    #pragma unroll
+    for (uint32_t b = 0u; b < 16u; ++b) {
+      const uint32_t s_tot = simd_sum(local_cnt[b]);
+      if (lane == 0u) {
+        tg.sg_hist[sg * 16u + b] = s_tot;
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (lid < 16u) {
       uint32_t sum_b = 0u;
-      for (uint32_t t = 0u; t < 128u; ++t) {
-        sum_b += tg.hist[t * 16u + lid];
+      #pragma unroll
+      for (uint32_t s = 0u; s < 8u; ++s) {
+        sum_b += tg.sg_hist[s * 16u + lid];
       }
       tg.bin_totals[lid] = sum_b;
     }
@@ -887,8 +959,10 @@ inline void dsa_topk_select_impl(
 
   const uint32_t thresh = prefix_val;
 
-  // Deterministic atomic-free gather: strictly greater elements first, then exact ties in
-  // ascending index order up to exact topk.
+  // Deterministic gather in ascending index order across 256 threads (ZERO global atomics).
+  const uint32_t chunk = (valid_len + 255u) >> 8;
+  const uint32_t j_start = lid * chunk;
+  const uint32_t j_end = min(valid_len, j_start + chunk);
   uint32_t c_gt = 0u;
   uint32_t c_eq = 0u;
   for (uint32_t j = j_start; j < j_end; ++j) {
@@ -900,7 +974,6 @@ inline void dsa_topk_select_impl(
     }
   }
 
-  // Two-level simd exclusive prefix sum across 128 threads (ZERO atomics).
   const uint32_t sg_excl_gt = simd_prefix_exclusive_sum(c_gt);
   const uint32_t sg_excl_eq = simd_prefix_exclusive_sum(c_eq);
   if (lane == 31u) {
@@ -912,11 +985,11 @@ inline void dsa_topk_select_impl(
   if (lid == 0u) {
     uint32_t run_gt = 0u;
     uint32_t run_eq = 0u;
-    for (uint32_t s = 0u; s < 4u; ++s) {
+    for (uint32_t s = 0u; s < 8u; ++s) {
       const uint32_t g = tg.gt_cnt[s];
       const uint32_t e = tg.eq_cnt[s];
-      tg.gt_cnt[4u + s] = run_gt;
-      tg.eq_cnt[4u + s] = run_eq;
+      tg.gt_cnt[8u + s] = run_gt;
+      tg.eq_cnt[8u + s] = run_eq;
       run_gt += g;
       run_eq += e;
     }
@@ -926,8 +999,303 @@ inline void dsa_topk_select_impl(
 
   const uint32_t total_gt = tg.scalar[2];
   const uint32_t eq_quota = (desc.topk > total_gt) ? (desc.topk - total_gt) : 0u;
-  uint32_t pos_gt = tg.gt_cnt[4u + sg] + sg_excl_gt;
-  uint32_t pos_eq = tg.eq_cnt[4u + sg] + sg_excl_eq;
+  uint32_t pos_gt = tg.gt_cnt[8u + sg] + sg_excl_gt;
+  uint32_t pos_eq = tg.eq_cnt[8u + sg] + sg_excl_eq;
+
+  for (uint32_t j = j_start; j < j_end; ++j) {
+    const uint32_t ord = float_to_ord(scores[row_off + uint64_t(j)]);
+    if (ord > thresh) {
+      if (pos_gt < desc.topk) {
+        topk_indices[out_base + uint64_t(pos_gt)] = int32_t(j);
+        pos_gt += 1u;
+      }
+    } else if (ord == thresh) {
+      if (pos_eq < eq_quota) {
+        topk_indices[out_base + uint64_t(total_gt + pos_eq)] = int32_t(j);
+        pos_eq += 1u;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Impl 6b: Multi-TG 100% Atomic-Free Parallel 8-Bit Radix Top-K (32K-1M context!)
+// Fans each query across split_k <= 32 TGs (up to 128 TGs at Q=4 -> saturates
+// all 40 M5 Max cores!). Each part_hist TG runs 1 lockstep 32-lane simdgroup
+// over transposed [256 bins][32 lanes] uint16_t SRAM (0 bank conflicts, 0 atomics).
+// ---------------------------------------------------------------------------
+template <typename PtrScore, typename PtrQPos, typename PtrState>
+inline void dsa_topk_part_hist_impl(
+    threadgroup DsaTopkPartHistTgStorage& tg,
+    PtrScore scores,
+    PtrQPos q_positions,
+    PtrState state_in,
+    device uint32_t* part_hist,
+    thread const DsaTopkPartDesc& desc,
+    uint2 tgid,
+    uint lid) {
+  const uint32_t s = tgid.x;
+  const uint32_t qi = tgid.y;
+  if (s >= desc.split_k || qi >= desc.Q || desc.num_bins != 256u || lid >= 32u) {
+    return;
+  }
+  const uint32_t lane = lid;
+  for (uint32_t b = 0u; b < 256u; ++b) {
+    tg.hist[b * 32u + lane] = 0u;
+  }
+
+  const int32_t q_pos = q_positions[qi];
+  const uint32_t valid_len =
+      (q_pos < 0) ? 0u : min(desc.kv_len, uint32_t(q_pos) + 1u);
+  if (valid_len > desc.topk) {
+    const uint32_t part_chunk = (valid_len + desc.split_k - 1u) / desc.split_k;
+    const uint32_t p_start = s * part_chunk;
+    const uint32_t p_end = min(valid_len, p_start + part_chunk);
+    const uint32_t row_stride =
+        (desc.score_stride >= desc.kv_len) ? desc.score_stride : desc.kv_len;
+    const uint64_t row_off = uint64_t(qi) * uint64_t(row_stride);
+    const uint32_t prefix_val = (desc.is_first_pass != 0u) ? 0u : state_in[qi * 4u + 0u];
+    const uint32_t prefix_mask = (desc.is_first_pass != 0u) ? 0u : state_in[qi * 4u + 1u];
+
+    for (uint32_t j = p_start + lane; j < p_end; j += 32u) {
+      const uint32_t ord = float_to_ord(scores[row_off + uint64_t(j)]);
+      if (desc.is_first_pass != 0u || (ord & prefix_mask) == prefix_val) {
+        const uint32_t bin = (ord >> desc.shift) & 0xFFu;
+        tg.hist[bin * 32u + lane] += 1u;
+      }
+    }
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint64_t dst =
+      (uint64_t(qi) * uint64_t(desc.split_k) + uint64_t(s)) * 256u;
+  for (uint32_t b = lane; b < 256u; b += 32u) {
+    uint32_t sum_b = 0u;
+    const uint32_t row_b = b * 32u;
+    #pragma unroll
+    for (uint32_t l = 0u; l < 32u; ++l) {
+      sum_b += uint32_t(tg.hist[row_b + l]);
+    }
+    part_hist[dst + uint64_t(b)] = sum_b;
+  }
+}
+
+template <typename PtrHist, typename PtrState>
+inline void dsa_topk_reduce_pass_impl(
+    threadgroup DsaTopkReduceTgStorage& tg,
+    PtrHist part_hist,
+    PtrState state_in,
+    device uint32_t* state_out,
+    thread const DsaTopkPartDesc& desc,
+    uint tgid_x,
+    uint lid) {
+  const uint32_t qi = tgid_x;
+  if (qi >= desc.Q || desc.num_bins == 0u) {
+    return;
+  }
+  const uint64_t q_base = uint64_t(qi) * uint64_t(desc.split_k) * uint64_t(desc.num_bins);
+  for (uint32_t b = lid; b < desc.num_bins; b += 256u) {
+    uint32_t sum_b = 0u;
+    for (uint32_t s = 0u; s < desc.split_k; ++s) {
+      sum_b += part_hist[q_base + uint64_t(s) * uint64_t(desc.num_bins) + uint64_t(b)];
+    }
+    tg.bins[b] = sum_b;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (lid == 0u) {
+    const uint32_t prefix_val = (desc.is_first_pass != 0u) ? 0u : state_in[qi * 4u + 0u];
+    const uint32_t prefix_mask = (desc.is_first_pass != 0u) ? 0u : state_in[qi * 4u + 1u];
+    uint32_t rem = (desc.is_first_pass != 0u) ? desc.topk : state_in[qi * 4u + 2u];
+    uint32_t chosen = 0u;
+    for (int32_t b = int32_t(desc.num_bins) - 1; b >= 0; --b) {
+      const uint32_t cnt = tg.bins[uint32_t(b)];
+      if (cnt >= rem) {
+        chosen = uint32_t(b);
+        break;
+      }
+      rem -= cnt;
+    }
+    const uint32_t bin_mask = desc.num_bins - 1u;
+    state_out[qi * 4u + 0u] = prefix_val | (chosen << desc.shift);
+    state_out[qi * 4u + 1u] = prefix_mask | (bin_mask << desc.shift);
+    state_out[qi * 4u + 2u] = rem;
+    state_out[qi * 4u + 3u] = 0u;
+  }
+}
+
+template <typename PtrScore, typename PtrQPos, typename PtrState>
+inline void dsa_topk_part_count_impl(
+    threadgroup DsaTopkPartGatherTgStorage& tg,
+    PtrScore scores,
+    PtrQPos q_positions,
+    PtrState state_in,
+    device uint32_t* part_gt,
+    device uint32_t* part_eq,
+    thread const DsaTopkPartDesc& desc,
+    uint2 tgid,
+    uint lid,
+    uint sg,
+    uint lane) {
+  const uint32_t s = tgid.x;
+  const uint32_t qi = tgid.y;
+  if (s >= desc.split_k || qi >= desc.Q) {
+    return;
+  }
+  const int32_t q_pos = q_positions[qi];
+  const uint32_t valid_len =
+      (q_pos < 0) ? 0u : min(desc.kv_len, uint32_t(q_pos) + 1u);
+  const uint64_t out_idx = uint64_t(qi) * uint64_t(desc.split_k) + uint64_t(s);
+  if (valid_len <= desc.topk) {
+    if (lid == 0u) {
+      part_gt[out_idx] = 0u;
+      part_eq[out_idx] = 0u;
+    }
+    return;
+  }
+
+  const uint32_t part_chunk = (valid_len + desc.split_k - 1u) / desc.split_k;
+  const uint32_t p_start = s * part_chunk;
+  const uint32_t p_end = min(valid_len, p_start + part_chunk);
+  const uint32_t row_stride =
+      (desc.score_stride >= desc.kv_len) ? desc.score_stride : desc.kv_len;
+  const uint64_t row_off = uint64_t(qi) * uint64_t(row_stride);
+  const uint32_t thresh = state_in[qi * 4u + 0u];
+
+  uint32_t c_gt = 0u;
+  uint32_t c_eq = 0u;
+  for (uint32_t j = p_start + lid; j < p_end; j += 256u) {
+    const uint32_t ord = float_to_ord(scores[row_off + uint64_t(j)]);
+    if (ord > thresh) {
+      c_gt += 1u;
+    } else if (ord == thresh) {
+      c_eq += 1u;
+    }
+  }
+  const uint32_t sg_gt = simd_sum(c_gt);
+  const uint32_t sg_eq = simd_sum(c_eq);
+  if (lane == 0u) {
+    tg.gt_cnt[sg] = sg_gt;
+    tg.eq_cnt[sg] = sg_eq;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lid == 0u) {
+    uint32_t tot_gt = 0u;
+    uint32_t tot_eq = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+      tot_gt += tg.gt_cnt[i];
+      tot_eq += tg.eq_cnt[i];
+    }
+    part_gt[out_idx] = tot_gt;
+    part_eq[out_idx] = tot_eq;
+  }
+}
+
+template <typename PtrScore, typename PtrQPos, typename PtrState, typename PtrCnt>
+inline void dsa_topk_part_gather_impl(
+    threadgroup DsaTopkPartGatherTgStorage& tg,
+    PtrScore scores,
+    PtrQPos q_positions,
+    PtrState state_in,
+    PtrCnt part_gt,
+    PtrCnt part_eq,
+    device int32_t* topk_indices,
+    thread const DsaTopkPartDesc& desc,
+    uint2 tgid,
+    uint lid,
+    uint sg,
+    uint lane) {
+  const uint32_t s = tgid.x;
+  const uint32_t qi = tgid.y;
+  if (s >= desc.split_k || qi >= desc.Q || desc.topk == 0u) {
+    return;
+  }
+  const int32_t q_pos = q_positions[qi];
+  const uint32_t valid_len =
+      (q_pos < 0) ? 0u : min(desc.kv_len, uint32_t(q_pos) + 1u);
+  const uint64_t out_base = uint64_t(qi) * uint64_t(desc.topk);
+
+  if (valid_len <= desc.topk) {
+    if (s == 0u) {
+      for (uint32_t j = lid; j < desc.topk; j += 256u) {
+        topk_indices[out_base + uint64_t(j)] = (j < valid_len) ? int32_t(j) : -1;
+      }
+    }
+    return;
+  }
+
+  // Compute global partition write offsets and total_gt in 1 simd prefix sum (split_k <= 32).
+  if (sg == 0u) {
+    const uint64_t q_off = uint64_t(qi) * uint64_t(desc.split_k);
+    const uint32_t pg = (lane < desc.split_k) ? part_gt[q_off + uint64_t(lane)] : 0u;
+    const uint32_t pe = (lane < desc.split_k) ? part_eq[q_off + uint64_t(lane)] : 0u;
+    const uint32_t excl_g = simd_prefix_exclusive_sum(pg);
+    const uint32_t excl_e = simd_prefix_exclusive_sum(pe);
+    const uint32_t tot_g = simd_sum(pg);
+    if (lane == s) {
+      tg.scalar[0] = excl_g;
+      tg.scalar[1] = excl_e;
+      tg.scalar[2] = tot_g;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint32_t base_gt = tg.scalar[0];
+  const uint32_t base_eq = tg.scalar[1];
+  const uint32_t total_gt = tg.scalar[2];
+  const uint32_t eq_quota = (desc.topk > total_gt) ? (desc.topk - total_gt) : 0u;
+
+  const uint32_t part_chunk = (valid_len + desc.split_k - 1u) / desc.split_k;
+  const uint32_t p_start = s * part_chunk;
+  const uint32_t p_end = min(valid_len, p_start + part_chunk);
+  if (p_start >= p_end) {
+    return;
+  }
+
+  const uint32_t p_len = p_end - p_start;
+  const uint32_t t_chunk = (p_len + 255u) >> 8;
+  const uint32_t j_start = p_start + lid * t_chunk;
+  const uint32_t j_end = min(p_end, j_start + t_chunk);
+  const uint32_t row_stride =
+      (desc.score_stride >= desc.kv_len) ? desc.score_stride : desc.kv_len;
+  const uint64_t row_off = uint64_t(qi) * uint64_t(row_stride);
+  const uint32_t thresh = state_in[qi * 4u + 0u];
+
+  uint32_t c_gt = 0u;
+  uint32_t c_eq = 0u;
+  for (uint32_t j = j_start; j < j_end; ++j) {
+    const uint32_t ord = float_to_ord(scores[row_off + uint64_t(j)]);
+    if (ord > thresh) {
+      c_gt += 1u;
+    } else if (ord == thresh) {
+      c_eq += 1u;
+    }
+  }
+
+  const uint32_t sg_excl_gt = simd_prefix_exclusive_sum(c_gt);
+  const uint32_t sg_excl_eq = simd_prefix_exclusive_sum(c_eq);
+  if (lane == 31u) {
+    tg.gt_cnt[sg] = sg_excl_gt + c_gt;
+    tg.eq_cnt[sg] = sg_excl_eq + c_eq;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (lid == 0u) {
+    uint32_t run_gt = 0u;
+    uint32_t run_eq = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+      const uint32_t g = tg.gt_cnt[i];
+      const uint32_t e = tg.eq_cnt[i];
+      tg.gt_cnt[8u + i] = run_gt;
+      tg.eq_cnt[8u + i] = run_eq;
+      run_gt += g;
+      run_eq += e;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint32_t pos_gt = base_gt + tg.gt_cnt[8u + sg] + sg_excl_gt;
+  uint32_t pos_eq = base_eq + tg.eq_cnt[8u + sg] + sg_excl_eq;
 
   for (uint32_t j = j_start; j < j_end; ++j) {
     const uint32_t ord = float_to_ord(scores[row_off + uint64_t(j)]);
@@ -1786,6 +2154,69 @@ kernel void nemochonk_dsa_topk_select(
   nemochonk_dsa::DsaTopkDesc d = desc;
   nemochonk_dsa::dsa_topk_select_impl(
       tg, scores, q_positions, topk_indices, d, tgid_x, lid, sg, lane);
+}
+
+kernel void nemochonk_dsa_topk_part_hist(
+    const device float* scores [[buffer(0)]],
+    const device int32_t* q_positions [[buffer(1)]],
+    const device uint32_t* state_in [[buffer(2)]],
+    device uint32_t* part_hist [[buffer(3)]],
+    constant nemochonk_dsa::DsaTopkPartDesc& desc [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]]) {
+  threadgroup nemochonk_dsa::DsaTopkPartHistTgStorage tg;
+  nemochonk_dsa::DsaTopkPartDesc d = desc;
+  nemochonk_dsa::dsa_topk_part_hist_impl(
+      tg, scores, q_positions, state_in, part_hist, d, tgid, lid);
+}
+
+kernel void nemochonk_dsa_topk_reduce_pass(
+    const device uint32_t* part_hist [[buffer(0)]],
+    const device uint32_t* state_in [[buffer(1)]],
+    device uint32_t* state_out [[buffer(2)]],
+    constant nemochonk_dsa::DsaTopkPartDesc& desc [[buffer(3)]],
+    uint tgid_x [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]]) {
+  threadgroup nemochonk_dsa::DsaTopkReduceTgStorage tg;
+  nemochonk_dsa::DsaTopkPartDesc d = desc;
+  nemochonk_dsa::dsa_topk_reduce_pass_impl(
+      tg, part_hist, state_in, state_out, d, tgid_x, lid);
+}
+
+kernel void nemochonk_dsa_topk_part_count(
+    const device float* scores [[buffer(0)]],
+    const device int32_t* q_positions [[buffer(1)]],
+    const device uint32_t* state_in [[buffer(2)]],
+    device uint32_t* part_gt [[buffer(3)]],
+    device uint32_t* part_eq [[buffer(4)]],
+    constant nemochonk_dsa::DsaTopkPartDesc& desc [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup nemochonk_dsa::DsaTopkPartGatherTgStorage tg;
+  nemochonk_dsa::DsaTopkPartDesc d = desc;
+  nemochonk_dsa::dsa_topk_part_count_impl(
+      tg, scores, q_positions, state_in, part_gt, part_eq, d, tgid, lid, sg, lane);
+}
+
+kernel void nemochonk_dsa_topk_part_gather(
+    const device float* scores [[buffer(0)]],
+    const device int32_t* q_positions [[buffer(1)]],
+    const device uint32_t* state_in [[buffer(2)]],
+    const device uint32_t* part_gt [[buffer(3)]],
+    const device uint32_t* part_eq [[buffer(4)]],
+    device int32_t* topk_indices [[buffer(5)]],
+    constant nemochonk_dsa::DsaTopkPartDesc& desc [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup nemochonk_dsa::DsaTopkPartGatherTgStorage tg;
+  nemochonk_dsa::DsaTopkPartDesc d = desc;
+  nemochonk_dsa::dsa_topk_part_gather_impl(
+      tg, scores, q_positions, state_in, part_gt, part_eq, topk_indices,
+      d, tgid, lid, sg, lane);
 }
 
 kernel void nemochonk_dsa_sparse_mqa_decode(

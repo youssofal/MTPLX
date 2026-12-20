@@ -37,6 +37,7 @@ import gc
 import importlib
 import logging
 import math
+import os
 import re
 from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
@@ -162,6 +163,7 @@ class NemoChonkKernelHooks:
     moe_router_topk: Optional[Callable[..., tuple[mx.array, mx.array]]] = None
     moe_router_logits_f32: Optional[Callable[..., mx.array]] = None
     moe_mxfp4_latent_forward: Optional[Callable[..., mx.array]] = None
+    moe_weighted_sum_rmsnorm: Optional[Callable[..., mx.array]] = None
     mxfp8_dynamic_act_round: Optional[Callable[..., mx.array]] = None
     clamped_relu2: Optional[Callable[..., mx.array]] = None
     lm_head_f32: Optional[Callable[..., mx.array]] = None
@@ -287,6 +289,7 @@ def build_nemochonk_kernel_hooks(
         moe_router_topk=getattr(m_moe, "moe_router_topk", None),
         moe_router_logits_f32=getattr(m_lm, "lm_head_f32", None),
         moe_mxfp4_latent_forward=getattr(m_moe, "moe_mxfp4_latent_forward", None),
+        moe_weighted_sum_rmsnorm=getattr(m_moe, "moe_weighted_sum_rmsnorm", None),
         mxfp8_dynamic_act_round=getattr(m_moe, "mxfp8_dynamic_act_round", None),
         clamped_relu2=getattr(m_moe, "clamped_relu2_metal", None),
         lm_head_f32=getattr(m_lm, "lm_head_f32", None),
@@ -945,6 +948,13 @@ def _mxfp8_prepare_act(
     x: mx.array, *, group_size: int, dynamic_act: bool, on_cpu: bool
 ) -> mx.array:
     if not dynamic_act:
+        return x.astype(mx.float32) if (on_cpu and x.dtype != mx.float32) else x
+    if os.environ.get("MTPLX_NEMOCHONK_MXFP8_ACT_ROUND", "1").strip().lower() in {
+        "0",
+        "off",
+        "false",
+        "no",
+    }:
         return x.astype(mx.float32) if (on_cpu and x.dtype != mx.float32) else x
     if not on_cpu and x.dtype in (mx.bfloat16, mx.float16):
         hooks = get_nemochonk_kernels()
@@ -2939,12 +2949,15 @@ class NemoChonkSwitchLinear(nn.Module):
         x: mx.array,
         indices: mx.array,
         sorted_indices: bool = False,
+        *,
+        lhs_indices: Optional[mx.array] = None,
     ) -> mx.array:
         if self.mode == "dense":
             # mx.gather_mm expects rhs shape [E, K, N].
             return mx.gather_mm(
                 x,
                 self.weight.swapaxes(-1, -2),
+                lhs_indices=lhs_indices,
                 rhs_indices=indices,
                 sorted_indices=sorted_indices,
             )
@@ -2954,6 +2967,7 @@ class NemoChonkSwitchLinear(nn.Module):
             self.weight,
             self.scales,
             biases,
+            lhs_indices=lhs_indices,
             rhs_indices=indices,
             transpose=True,
             group_size=self.group_size,
@@ -3132,13 +3146,51 @@ class NemoChonkLatentMoE(nn.Module):
                 and hooks.moe_mxfp4_latent_forward is None
             ):
                 _record_native_decline("moe_mxfp4_reference", "Using reference MXFP4 MoE path")
-            # [N, 1, 1, D_lat] -> [N, K, 1, I] -> [N, K, 1, D_lat]
-            h1 = self.w1(z[:, None, None, :], topk_ids)
-            act = clamped_relu2(h1, self.clamp_scale)
-            h2 = self.w2(act, topk_ids)[:, :, 0, :]  # [N, K, D_lat]
-            routed_sum = mx.sum(
-                h2.astype(mx.float32) * topk_weights[:, :, None], axis=1
-            ).astype(z.dtype)
+            # Route wide batches (N * top_k >= 64) through expert-sorted gather_qmm/gather_mm
+            # so Hadamard/affine/MXFP4/dense MoE packs all unlock NAX tiled throughput!
+            k_active = int(topk_ids.shape[-1])
+            can_sorted = (
+                (N * k_active) >= 64
+                and isinstance(self.w1, NemoChonkSwitchLinear)
+                and isinstance(self.w2, NemoChonkSwitchLinear)
+            )
+            if can_sorted:
+                flat_ids = topk_ids.reshape(-1)
+                order = mx.argsort(flat_ids)
+                inv_order = mx.argsort(order)
+                sorted_ids = flat_ids[order]
+                row_map = (order // k_active).astype(mx.uint32)
+                h1 = self.w1(
+                    z[:, None, None, :],
+                    sorted_ids,
+                    sorted_indices=True,
+                    lhs_indices=row_map,
+                )
+                act = clamped_relu2(h1, self.clamp_scale)
+                h2_sorted = self.w2(act, sorted_ids, sorted_indices=True)
+                h2 = h2_sorted[inv_order].reshape(N, k_active, int(z.shape[-1]))
+            else:
+                # [N, 1, 1, D_lat] -> [N, K, 1, I] -> [N, K, 1, D_lat]
+                h1 = self.w1(z[:, None, None, :], topk_ids)
+                act = clamped_relu2(h1, self.clamp_scale)
+                h2 = self.w2(act, topk_ids)[:, :, 0, :]  # [N, K, D_lat]
+            if (
+                self.routed_expert_norm is not None
+                and hooks.moe_weighted_sum_rmsnorm is not None
+                and _hooks_can_run_native(hooks)
+                and h2.dtype in (mx.bfloat16, mx.float16)
+            ):
+                routed_sum = hooks.moe_weighted_sum_rmsnorm(
+                    h2,
+                    topk_weights,
+                    self.routed_expert_norm.weight,
+                    eps=float(self.routed_expert_norm.eps),
+                )
+                used_fused_norm = True
+            else:
+                routed_sum = mx.sum(
+                    h2.astype(mx.float32) * topk_weights[:, :, None], axis=1
+                ).astype(z.dtype)
 
         # EXACT VERIFIED ORDER: learned latent RMSNorm AFTER weighted aggregation
         # (skipped when N9 moe_mxfp4_latent_forward already applied it).
@@ -4199,6 +4251,11 @@ class Model(nn.Module):
             stats["mtp_fp8_kv"] = len(self.mtp.layers)
 
         self.pack_fused_projections(eval_and_alias=True)
+        # Materialize all newly quantized weights/scales/biases immediately on the
+        # caller's stream so zero lazy cross-thread stream nodes can leak into worker evals.
+        mx.eval(self.parameters())
+        if self._draft_shortlist_head is not None:
+            mx.eval(self._draft_shortlist_head.parameters())
         return stats
 
     def pack_fused_projections(self, *, eval_and_alias: bool = True) -> dict[str, int]:
@@ -4285,7 +4342,10 @@ class Model(nn.Module):
             if str(self.args.mtplx_precision_variant or "").lower() == "fp16"
             else mx.bfloat16
         )
-        dynamic_act = bool((self.args.quantization or {}).get("qdynamic_act", True))
+        # Only enable dynamic MXFP8 activation rounding on layers with MXFP8 scales
+        # when checkpoint quantization config explicitly requests qdynamic_act=True.
+        q_cfg = self.args.quantization if isinstance(self.args.quantization, Mapping) else {}
+        dynamic_act = bool(q_cfg.get("qdynamic_act", False))
 
         weight_map: dict[str, mx.array] = {}
         if isinstance(weights, Mapping):

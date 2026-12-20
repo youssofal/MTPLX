@@ -11139,6 +11139,22 @@ def _logits_to_numpy(logits: mx.array) -> np.ndarray:
     return arr.reshape(-1)
 
 
+_HOST_DENSE_DISTRIBUTION_FALLBACKS: int = 0
+_HOST_DENSE_DISTRIBUTION_WARNED_KEYS: set[tuple[int, float, float, int, float]] = set()
+
+
+def host_dense_distribution_fallback_count() -> int:
+    """Count of full-vocab host NumPy logit conversions in ``_distribution_from_mlx_logits``."""
+    return int(_HOST_DENSE_DISTRIBUTION_FALLBACKS)
+
+
+def reset_host_dense_distribution_fallback_count() -> None:
+    """Reset the host dense distribution fallback counter (tests only)."""
+    global _HOST_DENSE_DISTRIBUTION_FALLBACKS
+    _HOST_DENSE_DISTRIBUTION_FALLBACKS = 0
+    _HOST_DENSE_DISTRIBUTION_WARNED_KEYS.clear()
+
+
 def _distribution_from_mlx_logits(
     logits: mx.array,
     config: SamplerConfig,
@@ -11146,11 +11162,34 @@ def _distribution_from_mlx_logits(
     token_counts: Mapping[int, int] | None = None,
     penalty_overlay: Mapping[int, float] | None = None,
 ) -> np.ndarray | SparseDistribution:
+    global _HOST_DENSE_DISTRIBUTION_FALLBACKS
     sparse = sparse_distribution_from_mlx_logits(
         logits, config, token_counts=token_counts, penalty_overlay=penalty_overlay
     )
     if sparse is not None:
         return sparse
+    vocab_n = int(logits.shape[-1]) if getattr(logits, "ndim", 0) >= 1 else 0
+    _HOST_DENSE_DISTRIBUTION_FALLBACKS += 1
+    if vocab_n >= 65536 and config.temperature > 0:
+        warn_key = (
+            vocab_n,
+            round(float(config.temperature), 4),
+            round(float(config.top_p), 4),
+            int(config.top_k or 0),
+            round(float(getattr(config, "min_p", 0.0) or 0.0), 6),
+        )
+        if warn_key not in _HOST_DENSE_DISTRIBUTION_WARNED_KEYS:
+            _HOST_DENSE_DISTRIBUTION_WARNED_KEYS.add(warn_key)
+            logging.getLogger(__name__).warning(
+                "[mtplx] host full-vocab NumPy sampling fallback engaged "
+                "(vocab=%d, T=%.3f, top_p=%.3f, top_k=%d, min_p=%.5f, count=%d)",
+                vocab_n,
+                float(config.temperature),
+                float(config.top_p),
+                int(config.top_k or 0),
+                float(getattr(config, "min_p", 0.0) or 0.0),
+                _HOST_DENSE_DISTRIBUTION_FALLBACKS,
+            )
     return dense_distribution_from_logits(
         _logits_to_numpy(logits),
         config,
@@ -15392,19 +15431,48 @@ def _nemochonk_mtp_on_device_accept(
     )
     p_draft = p_all[:drafts]
 
-    q_rows_mx: list[mx.array] = []
-    for dq in draft_probs[:drafts]:
-        if isinstance(dq, SparseDistribution):
-            dense = np.zeros((vocab,), dtype=np.float32)
-            ids_np = np.asarray(dq.token_ids, dtype=np.int64)
-            probs_np = np.asarray(dq.probs, dtype=np.float32)
-            valid = (ids_np >= 0) & (ids_np < vocab)
+    all_sparse = all(isinstance(dq, SparseDistribution) for dq in draft_probs[:drafts])
+    if all_sparse:
+        # Keep draft proposals 100% compact on-device: transfer only [drafts, max_w]
+        # shortlist IDs and probabilities instead of building dense [vocab] NumPy rows.
+        max_w = max(1, max(int(dq.token_ids.shape[0]) for dq in draft_probs[:drafts]))
+        q_ids_np = np.zeros((drafts, max_w), dtype=np.int32)
+        q_probs_np = np.zeros((drafts, max_w), dtype=np.float32)
+        for ri, dq in enumerate(draft_probs[:drafts]):
+            ids_r = np.asarray(dq.token_ids, dtype=np.int64)
+            probs_r = np.asarray(dq.probs, dtype=np.float32)
+            valid = (ids_r >= 0) & (ids_r < vocab)
             if np.any(valid):
-                np.add.at(dense, ids_np[valid], probs_np[valid])
-            q_rows_mx.append(mx.array(dense, dtype=mx.float32))
-        else:
-            q_rows_mx.append(mx.array(np.asarray(dq, dtype=np.float32), dtype=mx.float32))
-    q_full = mx.stack(q_rows_mx, axis=0)
+                v_ids = ids_r[valid].astype(np.int32)
+                v_probs = probs_r[valid]
+                k_r = int(v_ids.shape[0])
+                q_ids_np[ri, :k_r] = v_ids
+                q_probs_np[ri, :k_r] = v_probs
+        q_ids_mx = mx.array(q_ids_np, dtype=mx.int32)
+        q_probs_mx = mx.array(q_probs_np, dtype=mx.float32)
+        q_row_idx = mx.broadcast_to(
+            mx.arange(drafts, dtype=mx.int32).reshape(drafts, 1),
+            (drafts, max_w),
+        )
+        q_full = mx.zeros((drafts, vocab), dtype=mx.float32).at[q_row_idx, q_ids_mx].add(
+            q_probs_mx
+        )
+    else:
+        q_rows_mx: list[mx.array] = []
+        for dq in draft_probs[:drafts]:
+            if isinstance(dq, SparseDistribution):
+                ids_r = np.asarray(dq.token_ids, dtype=np.int64)
+                probs_r = np.asarray(dq.probs, dtype=np.float32)
+                valid = (ids_r >= 0) & (ids_r < vocab)
+                row_q = mx.zeros((vocab,), dtype=mx.float32)
+                if np.any(valid):
+                    row_q = row_q.at[mx.array(ids_r[valid].astype(np.int32), dtype=mx.int32)].add(
+                        mx.array(probs_r[valid], dtype=mx.float32)
+                    )
+                q_rows_mx.append(row_q)
+            else:
+                q_rows_mx.append(mx.array(np.asarray(dq, dtype=np.float32), dtype=mx.float32))
+        q_full = mx.stack(q_rows_mx, axis=0)
 
     d_ids = mx.array([int(t) for t in draft_tokens], dtype=mx.int32)
     rows_idx = mx.arange(drafts, dtype=mx.int32)
@@ -25671,14 +25739,45 @@ def generate_mtpk(
                     and step_mtp_cache is mtp_cache
                     and draft_position_offset is None
                 ):
-                    _nc_step = _nemochonk_draft_prog.step(
-                        draft_hidden,
-                        int(next_token),
-                        step_mtp_cache,
-                        committed=len(tokens),
+                    _nc_want_dist = bool(
+                        sampler.temperature > 0
+                        and draft_sampler.temperature > 0
+                        and not combine_greedy_draft_read
+                        and not target_prefix_verify
+                        and not correction_cache_enabled
+                        and mtp_topk_reranker is None
+                        and not _draft_conf_needed
+                        and draft_margin_threshold is None
+                        and _frspec_legacy_ids is None
+                        and float(getattr(draft_sampler, "presence_penalty", 0.0) or 0.0) == 0.0
+                        and float(getattr(draft_sampler, "frequency_penalty", 0.0) or 0.0) == 0.0
+                        and float(getattr(draft_sampler, "repetition_penalty", 1.0) or 1.0) == 1.0
+                        and not getattr(draft_sampler, "logit_bias", None)
                     )
-                    if _nc_step is not None:
-                        program_step = _draft_program.DraftStep(_nc_step[0], _nc_step[1], None, None)
+                    if _nc_want_dist:
+                        _nc_step = _nemochonk_draft_prog.step(
+                            draft_hidden,
+                            int(next_token),
+                            step_mtp_cache,
+                            committed=len(tokens),
+                            draft_sampler=draft_sampler,
+                            return_distribution=True,
+                        )
+                        if _nc_step is not None:
+                            program_step = _draft_program.DraftStep(
+                                _nc_step[0], _nc_step[1], _nc_step[3], _nc_step[2]
+                            )
+                    else:
+                        _nc_step = _nemochonk_draft_prog.step(
+                            draft_hidden,
+                            int(next_token),
+                            step_mtp_cache,
+                            committed=len(tokens),
+                        )
+                        if _nc_step is not None:
+                            program_step = _draft_program.DraftStep(
+                                _nc_step[0], _nc_step[1], None, None
+                            )
                 if program_step is not None:
                     draft_logits, draft_hidden_next = program_step.logits, program_step.hidden
                 else:

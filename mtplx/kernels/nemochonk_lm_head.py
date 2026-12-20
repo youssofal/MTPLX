@@ -246,9 +246,14 @@ def lm_head_f32(
     weight: mx.array,
     *,
     use_mpp: Optional[bool] = None,
-    force_tiled: bool = False,
+    force_tiled: Optional[bool] = None,
 ) -> mx.array:
-    """Fused BF16/FP16 -> FP32 LM head (0 B FP32 weight copy)."""
+    """Fused BF16/FP16 -> FP32 LM head (0 B FP32 weight copy).
+
+    Automatically routes ``M >= 2`` (MTP/DFlash2 verify and prefill) through the
+    tiled M5 NAX MPP / M1-M4 SIMD MMA kernel while keeping ``M == 1`` decode on
+    direct FP32 GEMV (explicit ``force_tiled=True/False`` always overrides).
+    """
     if weight.ndim != 2:
         raise ValueError(f"Expected 2D weight [V, K], got {weight.shape}")
     dtype = weight.dtype
@@ -267,7 +272,8 @@ def lm_head_f32(
     x_u16 = _as_u16_contiguous(x.reshape(M, K), dtype)
     w_u16 = _as_u16_contiguous(weight, dtype)
 
-    if not force_tiled:
+    use_tiled = (M >= 2) if force_tiled is None else bool(force_tiled)
+    if not use_tiled:
         v_tgs = (V + 3) // 4
         m_tgs = (M + 15) // 16
         logits = _kernel_lm_head_decode()(
@@ -391,20 +397,14 @@ def lm_head_shortlist_q24(
         output_dtypes=[mx.float32, mx.int32],
     )
 
-    if num_tiles <= 4096:
-        merge_params = mx.array([M, num_tiles, R], dtype=mx.uint32)
-        out_ids, out_vals = _kernel_shortlist_merge()(
-            inputs=[tile_vals, tile_ids, merge_params],
-            grid=(M * 128, 1, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(M, R), (M, R)],
-            output_dtypes=[mx.int32, mx.float32],
-        )
-    else:
-        # Fallback for > 1M vocab size
-        order = mx.argsort(-tile_vals, axis=-1)[:, :R]
-        out_ids = mx.take_along_axis(tile_ids, order, axis=-1).astype(mx.int32)
-        out_vals = mx.take_along_axis(tile_vals, order, axis=-1).astype(mx.float32)
+    merge_params = mx.array([M, num_tiles, R], dtype=mx.uint32)
+    out_ids, out_vals = _kernel_shortlist_merge()(
+        inputs=[tile_vals, tile_ids, merge_params],
+        grid=(M * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(M, R), (M, R)],
+        output_dtypes=[mx.int32, mx.float32],
+    )
 
     _ROUTE_COUNTERS["shortlist_q2" if bits == 2 else "shortlist_q4"] += 1
     return out_ids.reshape(*lead_shape, R), out_vals.reshape(*lead_shape, R)

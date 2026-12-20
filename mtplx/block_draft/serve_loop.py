@@ -319,34 +319,71 @@ def _get_or_build_q4_draft_lm_head(
         except Exception:
             setattr(rt, _DRAFT_LM_HEAD_Q4_ATTR, head_q4)
         return head_q4
+    # Reuse Nano's already-resident 4-bit DraftShortlistLMHead zero-copy so DFlash2
+    # propose scores against 403 MB instead of the full 1.61 GB output.weight while
+    # target verify stays 100% exact on full output.weight.
+    shortlist = getattr(text_model, "_draft_shortlist_head", None)
+    if (
+        shortlist is not None
+        and int(getattr(shortlist, "bits", 0) or 0) == 4
+        and int(getattr(shortlist, "group_size", 0) or 0) in (32, 64)
+        and isinstance(getattr(shortlist, "shortlist_weight", None), mx.array)
+        and isinstance(getattr(shortlist, "shortlist_scales", None), mx.array)
+        and isinstance(getattr(shortlist, "shortlist_biases", None), mx.array)
+    ):
+        head_q4 = _wrap_q4_lm_head(
+            shortlist.shortlist_weight,
+            shortlist.shortlist_scales,
+            shortlist.shortlist_biases,
+            group_size=int(shortlist.group_size),
+        )
+        try:
+            object.__setattr__(rt, _DRAFT_LM_HEAD_Q4_ATTR, head_q4)
+        except Exception:
+            setattr(rt, _DRAFT_LM_HEAD_Q4_ATTR, head_q4)
+        return head_q4
     if reuse_only:
         return None
-    if not hasattr(lm, "weight") or not hasattr(lm, "scales"):
-        return None
-    bits = int(getattr(lm, "bits", 0) or 0)
-    gs = int(getattr(lm, "group_size", 0) or 0)
-    mode = str(getattr(lm, "mode", "affine") or "affine").lower()
-    if bits < 8 or gs not in (32, 64) or mode != "affine":
+    if not hasattr(lm, "weight"):
         return None
     w = lm.weight
     if not isinstance(w, mx.array) or w.ndim != 2 or int(w.shape[0]) < 65536:
         return None
-    scales = lm.scales
-    biases = getattr(lm, "biases", None)
+    has_scales = hasattr(lm, "scales") and isinstance(getattr(lm, "scales", None), mx.array)
+    if has_scales:
+        bits = int(getattr(lm, "bits", 0) or 0)
+        gs = int(getattr(lm, "group_size", 0) or 0)
+        mode = str(getattr(lm, "mode", "affine") or "affine").lower()
+        if bits < 8 or gs not in (32, 64) or mode != "affine":
+            return None
+        scales = lm.scales
+        biases = getattr(lm, "biases", None)
+    else:
+        # Dense BF16/FP16 full-vocab LM head (e.g. Nano without MTP shortlist).
+        if w.dtype not in (mx.bfloat16, mx.float16) or (int(w.shape[1]) % 64) != 0:
+            return None
+        bits = 16
+        gs = 64
+        mode = "dense"
+        scales = None
+        biases = None
     total_rows = int(w.shape[0])
     qw_parts: list[mx.array] = []
     qs_parts: list[mx.array] = []
     qb_parts: list[mx.array] = []
     for row_start in range(0, total_rows, _Q4_LM_HEAD_QUANT_CHUNK_ROWS):
         row_end = min(total_rows, row_start + _Q4_LM_HEAD_QUANT_CHUNK_ROWS)
-        dense_chunk = mx.dequantize(
-            w[row_start:row_end],
-            scales[row_start:row_end],
-            biases[row_start:row_end] if biases is not None else None,
-            group_size=gs,
-            bits=bits,
-            mode=mode,
-        )
+        if has_scales:
+            dense_chunk = mx.dequantize(
+                w[row_start:row_end],
+                scales[row_start:row_end],
+                biases[row_start:row_end] if biases is not None else None,
+                group_size=gs,
+                bits=bits,
+                mode=mode,
+            )
+        else:
+            dense_chunk = w[row_start:row_end]
         cw, cs, cb = mx.quantize(dense_chunk, group_size=64, bits=4, mode="affine")
         mx.eval(cw, cs, cb)
         del dense_chunk
@@ -1044,9 +1081,14 @@ def load_or_cached_block_drafter(
     """
 
     resolved = Path(path).expanduser().resolve()
+    text_model = _text_model_of(rt)
+    is_nemochonk = _is_nemochonk_model(text_model)
+    # Keep BF16 Nano block drafters (~700 MB) un-quantized by default so on-the-fly
+    # Q4 re-quantization never degrades tok/rd; pre-quantized drafters keep their
+    # on-disk quantization and explicit quant_bits / MTPLX_BLOCK_DRAFTER_BITS win.
     effective_bits = resolve_quant_bits(
         quant_bits,
-        default_bits=4,
+        default_bits=(None if is_nemochonk else 4),
         respect_env=True,
     )
     effective_group_size = resolve_quant_group_size(
@@ -1059,7 +1101,6 @@ def load_or_cached_block_drafter(
         if effective_bits is not None
         else False
     )
-    text_model = _text_model_of(rt)
     if use_compact_head is None:
         compact_flag = _env_flag(_COMPACT_HEAD_ENV, default=True)
     else:
@@ -1158,7 +1199,9 @@ def load_or_cached_block_drafter(
     use_q4_draft_head = (compact_head is None) and (not forbid_q4_draft_head)
     draft_q4_lm = (
         _get_or_build_q4_draft_lm_head(
-            rt, text_model, reuse_only=not explicit_q4_draft_head
+            rt,
+            text_model,
+            reuse_only=(not explicit_q4_draft_head and not is_nemochonk),
         )
         if use_q4_draft_head
         else None
@@ -8664,12 +8707,21 @@ def generate_block_draft(
     parsed_env_cands, _ = _parse_depth_candidates_env(int(spec.block_size))
     from .. import nax_detect as _nax_detect
 
+    is_nemochonk_target = _is_nemochonk_model(_text_model_of(rt))
     non_nax_default_m4 = bool(
         explicit_draft_width is None
         and not adaptive_width_on
         and parsed_env_cands is None
         and not _nax_detect.nax_available()
         and int(spec.block_size) >= 4
+    )
+    nemochonk_default_m6 = bool(
+        explicit_draft_width is None
+        and not adaptive_width_on
+        and parsed_env_cands is None
+        and not non_nax_default_m4
+        and is_nemochonk_target
+        and int(spec.block_size) > 6
     )
     tree_active = tree_mode_enabled(default=False)
     tree_budget_req: int | None = resolve_tree_budget() if tree_active else None
@@ -8694,9 +8746,13 @@ def generate_block_draft(
             [4]
             if non_nax_default_m4
             else (
-                [int(c) for c in default_depth_candidates(int(spec.block_size))]
-                if int(spec.block_size) >= 2
-                else [int(spec.block_size)]
+                [6]
+                if nemochonk_default_m6
+                else (
+                    [int(c) for c in default_depth_candidates(int(spec.block_size))]
+                    if int(spec.block_size) >= 2
+                    else [int(spec.block_size)]
+                )
             )
         )
     )
@@ -8712,6 +8768,8 @@ def generate_block_draft(
             return int(explicit_draft_width)
         if non_nax_default_m4:
             return 4
+        if nemochonk_default_m6:
+            return 6
         return int(spec.block_size)
 
     def _dominant_block_width(counts: Mapping[int, int]) -> int | None:
@@ -9347,17 +9405,21 @@ def generate_block_draft(
         and not adaptive_width_on
         and parsed_env_cands is None
         and not adapter.is_widened
+        and not adapter.is_nemochonk
         and smode_session is not None
         and int(spec.block_size) >= 6
         and _env_flag(_DYNAMIC_WIDTH_ENV, default=True)
     )
     default_pin_m4 = dense_smode_default_m4 or non_nax_default_m4
+    default_pin_width: int | None = (
+        4 if default_pin_m4 else (6 if nemochonk_default_m6 else None)
+    )
     dynamic_width_on = (
         explicit_draft_width is None
         and (
             (adaptive_width_on and int(spec.block_size) >= 4)
             or env_depth_cands_on
-            or default_pin_m4
+            or default_pin_width is not None
             or (
                 int(spec.block_size) >= 6
                 and adapter.is_widened
@@ -9390,7 +9452,7 @@ def generate_block_draft(
         depth_ctrl = CausalDepthController(
             shared_stats,
             block_size=int(spec.block_size),
-            candidates=(4,) if default_pin_m4 else None,
+            candidates=(default_pin_width,) if default_pin_width is not None else None,
             fused_round=can_fused_round,
         )
         if (
@@ -9406,11 +9468,11 @@ def generate_block_draft(
                 0, int(depth_ctrl._min_dwell_rounds) - 4
             )
     elif dynamic_width_on and (
-        adaptive_width_on or env_depth_cands_on or default_pin_m4
+        adaptive_width_on or env_depth_cands_on or default_pin_width is not None
     ):
         ema_width_sel = AcceptanceEmaWidthSelector(
             block_size=int(spec.block_size),
-            candidates=(4,) if default_pin_m4 else None,
+            candidates=(default_pin_width,) if default_pin_width is not None else None,
             base_m4_ms=prior_base_m4_ms,
             per_row_ms=prior_per_row_ms,
         )
@@ -10857,6 +10919,13 @@ def generate_block_draft(
                                 and tuple(gpu_block_ids_mx.shape) == (1, verify_width)
                             ):
                                 verify_accept_kwargs["input_ids_override"] = gpu_block_ids_mx
+                            elif (
+                                gpu_block_ids_mx is not None
+                                and gpu_block_ids_mx.ndim == 2
+                                and int(gpu_block_ids_mx.shape[0]) == 1
+                                and int(gpu_block_ids_mx.shape[1]) > verify_width
+                            ):
+                                verify_accept_kwargs["input_ids_override"] = gpu_block_ids_mx[:, :verify_width]
                         _ver_on_submit = (
                             _flush_pending_post
                             if (overlap_submit_on and pending_post is not None)

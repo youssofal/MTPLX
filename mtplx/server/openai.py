@@ -5777,7 +5777,11 @@ class ServerState:
                         ),
                         output_weight_q8=bool(_nc_levers.get("q8_output_weight", False)),
                     )
-                    self.nemochonk_smode_hooks = _nc_text.install_smode_hooks(_nc_cfg)
+                    self.nemochonk_smode_hooks = self.model_scheduler.submit_foreground(
+                        _nc_text.install_smode_hooks,
+                        _nc_cfg,
+                        batch_key="startup.nemochonk_smode_hooks",
+                    ).result()
                     _startup_line(
                         "[5/6] Mistral 5 Nano S-Mode hooks active: "
                         f"dense={_nc_cfg.dense_trunk_quant} "
@@ -33325,7 +33329,7 @@ def _compute_server_profile_digest(
     attention_quant: str | None = None,
 ) -> str:
     """Deterministic SHA-256 profile digest binding model + immutable compute mode."""
-    from mtplx.engine.contracts import ABI_VERSION, BANK_SCHEMA_VERSION, parse_compute_mode
+    from mtplx.engine.contracts import ABI_VERSION, BANK_SCHEMA_VERSION, ComputeMode, parse_compute_mode
 
     mode = parse_compute_mode(compute_mode)
     raw_attn = str(attention_quant).strip().lower().replace("_", "-") if attention_quant is not None else ""
@@ -33361,6 +33365,24 @@ def _compute_server_profile_digest(
         payload["q8_nax_matmul"] = "v1"
     if _moe_staged_nax_smode_identity_active(mode):
         payload["moe_staged_nax"] = "v1"
+    if str(backend_id or "").strip().lower() == "nemochonk" and mode != ComputeMode.LOSSLESS:
+        try:
+            from mtplx.backends.family_settings import (
+                TENSOR_UNIT_GPU as _NC_TENSOR_UNIT_GPU,
+                nemochonk_smode_levers as _nc_smode_levers,
+            )
+
+            _nc_caps = (_NC_TENSOR_UNIT_GPU,) if _qwen4_tensor_unit_gpu() else ()
+            _nc_levers = _nc_smode_levers(compute_mode=mode, capabilities=_nc_caps)
+            if _nc_levers.get("enabled"):
+                payload["nemochonk_dense_trunk_quant"] = str(
+                    _nc_levers.get("dense_trunk_verify_packs") or "none"
+                )
+                payload["nemochonk_output_weight_q8"] = bool(
+                    _nc_levers.get("q8_output_weight", False)
+                )
+        except Exception as exc:
+            _note_cache_identity_error("profile_digest.nemochonk_smode", exc)
     encoded = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")

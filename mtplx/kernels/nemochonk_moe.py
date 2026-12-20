@@ -65,6 +65,8 @@ _ROUTE_COUNTERS: dict[str, int] = {
     "moe_down_paired": 0,
     "moe_panel_mpp": 0,
     "moe_panel_simd": 0,
+    "moe_gather_qmm_unsorted": 0,
+    "moe_gather_qmm_sorted": 0,
     "moe_weighted_sum_rmsnorm": 0,
     "mxfp8_dynamic_act_round": 0,
     "clamped_relu2_metal": 0,
@@ -840,6 +842,131 @@ def moe_weighted_sum_rmsnorm(
     return out_u16.view(dtype)
 
 
+_GATHER_QMM_SORT_THRESHOLD = 64
+
+
+def _clamped_relu2_dispatch(
+    x: mx.array,
+    *,
+    clamp_scale: float,
+    round_clamped_io: bool,
+    on_gpu: bool,
+) -> mx.array:
+    if on_gpu and x.dtype in (mx.bfloat16, mx.float16):
+        return clamped_relu2_metal(
+            x, clamp_scale=clamp_scale, round_clamped_io=round_clamped_io
+        )
+    scale = float(clamp_scale)
+    clamped = scale * mx.tanh(x.astype(mx.float32) * (1.0 / scale))
+    if round_clamped_io:
+        clamped = clamped.astype(x.dtype)
+    relu = mx.maximum(clamped, 0.0)
+    return (relu * relu).astype(x.dtype)
+
+
+def _moe_mxfp4_gather_qmm_forward(
+    z_2d: mx.array,
+    w1_packed: mx.array,
+    w1_scales: mx.array,
+    w2_packed: mx.array,
+    w2_scales: mx.array,
+    ids_2d: mx.array,
+    wts_2d: mx.array,
+    latent_norm_weight: mx.array,
+    *,
+    clamp_scale: float = 16.0,
+    round_clamped_io: bool = True,
+    eps: float = 1e-5,
+) -> mx.array:
+    """Native MLX ``mx.gather_qmm(..., mode='mxfp4')`` Latent MoE with fused act & post-agg RMSNorm."""
+    T, D = int(z_2d.shape[0]), int(z_2d.shape[1])
+    top_k = int(ids_2d.shape[1])
+    w1_u32 = _as_mxfp4_u32(w1_packed)
+    w1_sc = _as_scales_u8(w1_scales)
+    w2_u32 = _as_mxfp4_u32(w2_packed)
+    w2_sc = _as_scales_u8(w2_scales)
+    ids_u32 = ids_2d if ids_2d.dtype == mx.uint32 else ids_2d.astype(mx.uint32)
+    on_gpu = bool(mx.metal.is_available() and mx.default_device() == mx.gpu)
+
+    if (T * top_k) >= _GATHER_QMM_SORT_THRESHOLD:
+        flat_ids = ids_u32.reshape(-1)
+        order = mx.argsort(flat_ids)
+        inv_order = mx.argsort(order)
+        sorted_ids = flat_ids[order]
+        row_map = (order // top_k).astype(mx.uint32)
+        h1 = mx.gather_qmm(
+            z_2d[:, None, None, :],
+            w1_u32,
+            w1_sc,
+            None,
+            lhs_indices=row_map,
+            rhs_indices=sorted_ids,
+            transpose=True,
+            group_size=32,
+            bits=4,
+            mode="mxfp4",
+            sorted_indices=True,
+        )
+        act = _clamped_relu2_dispatch(
+            h1, clamp_scale=clamp_scale, round_clamped_io=round_clamped_io, on_gpu=on_gpu
+        )
+        h2_sorted = mx.gather_qmm(
+            act,
+            w2_u32,
+            w2_sc,
+            None,
+            rhs_indices=sorted_ids,
+            transpose=True,
+            group_size=32,
+            bits=4,
+            mode="mxfp4",
+            sorted_indices=True,
+        )
+        y_picks = h2_sorted[inv_order].reshape(T, top_k, D)
+        _ROUTE_COUNTERS["moe_gather_qmm_sorted"] += 1
+    else:
+        h1 = mx.gather_qmm(
+            z_2d[:, None, None, :],
+            w1_u32,
+            w1_sc,
+            None,
+            rhs_indices=ids_u32,
+            transpose=True,
+            group_size=32,
+            bits=4,
+            mode="mxfp4",
+            sorted_indices=False,
+        )
+        act = _clamped_relu2_dispatch(
+            h1, clamp_scale=clamp_scale, round_clamped_io=round_clamped_io, on_gpu=on_gpu
+        )
+        y_picks = mx.gather_qmm(
+            act,
+            w2_u32,
+            w2_sc,
+            None,
+            rhs_indices=ids_u32,
+            transpose=True,
+            group_size=32,
+            bits=4,
+            mode="mxfp4",
+            sorted_indices=False,
+        )[:, :, 0, :]
+        _ROUTE_COUNTERS["moe_gather_qmm_unsorted"] += 1
+
+    if on_gpu and y_picks.dtype in (mx.bfloat16, mx.float16):
+        return moe_weighted_sum_rmsnorm(y_picks, wts_2d, latent_norm_weight, eps=eps)
+    routed = mx.sum(
+        y_picks.astype(mx.float32) * wts_2d.astype(mx.float32)[:, :, None], axis=1
+    ).astype(z_2d.dtype)
+    nw = (
+        latent_norm_weight.reshape(D)
+        if latent_norm_weight.dtype == routed.dtype
+        else latent_norm_weight.reshape(D).astype(routed.dtype)
+    )
+    return mx.fast.rms_norm(routed, nw, float(eps))
+
+
 def moe_mxfp4_latent_forward(
     z_latent: mx.array,
     w1_packed: mx.array,
@@ -855,15 +982,16 @@ def moe_mxfp4_latent_forward(
     eps: float = 1e-5,
     use_mpp: Optional[bool] = None,
     force_panel: bool = False,
+    use_gather_qmm: Optional[bool] = None,
 ) -> mx.array:
     """Complete routed MXFP4 Latent MoE block (``768 -> 4096 -> 768`` + post-agg RMSNorm).
 
-    Automatically dispatches:
-      - ``T <= 32`` and ``T * top_k <= 320`` (decode, ``d=3`` MTP & ``M=16`` DFlash2 verify):
-        single paired-expert worklist shared across ``mxUp + clamped_relu2`` and ``mxDown``
-        -> fused ``weighted_sum_rmsnorm``.
-      - ``T > 32`` (prefill / wide batch): single CSR + compact active-tile worklist shared
-        across dual-path NAX/SIMD panels -> fused ``weighted_sum_rmsnorm``.
+    By default routes through native MLX ``mx.gather_qmm(..., mode="mxfp4")``
+    (unsorted ``fp_gather_qmv_fast`` for ``T * top_k < 64`` decode/verify, expert-sorted
+    M5 NAX / M1-M4 tiled ``gather_qmm`` for ``T * top_k >= 64`` wide verify & prefill),
+    combined with fused Metal ``clamped_relu2`` and fused post-aggregation learned
+    latent RMSNorm. ``force_panel=True`` or ``use_gather_qmm=False`` selects the custom
+    Metal paired/panel kernels explicitly.
     """
     lead_shape = z_latent.shape[:-1]
     D = int(z_latent.shape[-1])
@@ -874,6 +1002,23 @@ def moe_mxfp4_latent_forward(
     ids_2d = topk_ids.reshape(T, top_k)
     wts_2d = topk_weights.reshape(T, top_k)
     z_2d = z_latent.reshape(T, D)
+
+    want_gather_qmm = (not force_panel) if use_gather_qmm is None else bool(use_gather_qmm)
+    if want_gather_qmm:
+        out_2d = _moe_mxfp4_gather_qmm_forward(
+            z_2d,
+            w1_packed,
+            w1_scales,
+            w2_packed,
+            w2_scales,
+            ids_2d,
+            wts_2d,
+            latent_norm_weight,
+            clamp_scale=clamp_scale,
+            round_clamped_io=round_clamped_io,
+            eps=eps,
+        )
+        return out_2d.reshape(*lead_shape, D)
 
     if not force_panel and T <= _PAIRED_MAX_ROWS and (T * top_k) <= _PAIRED_MAX_PICKS:
         worklist = moe_build_paired_worklist(ids_2d)

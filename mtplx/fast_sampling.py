@@ -1197,6 +1197,195 @@ def _serial_row_distribution(
     return SparseDistribution(kept_ids, kept_probs, vocab_size)
 
 
+_TOP_K0_PROBE_CAP = 512
+_TOP_K0_WIDE_CAP = 8192
+
+
+def sparse_distribution_from_compact_candidates(
+    cand_ids: mx.array,
+    cand_logits: mx.array,
+    config: SamplerConfig,
+    vocab_size: int,
+) -> SparseDistribution | None:
+    """Build an exact ``SparseDistribution`` from compact on-device shortlist candidates.
+
+    Transfers only ``K`` candidate IDs and logits (e.g. ``K=64``, 512 bytes)
+    instead of the full vocabulary row, supporting ``top_k=0``, ``top_p``,
+    and ``min_p > 0`` with exact host-reference probability semantics.
+    """
+    if config.temperature <= 0:
+        return None
+    ids_1d = cand_ids.reshape(-1)
+    vals_1d = cand_logits.reshape(-1).astype(mx.float32)
+    mx.eval(ids_1d, vals_1d)
+    ids_np = np.asarray(ids_1d, dtype=np.int64)
+    vals_np = np.asarray(vals_1d, dtype=np.float64)
+    if ids_np.size == 0:
+        return None
+    valid = (ids_np >= 0) & (ids_np < int(vocab_size))
+    if not np.any(valid):
+        return None
+    ids_np = ids_np[valid]
+    vals_np = vals_np[valid]
+    if not np.isfinite(vals_np).any() or np.isnan(vals_np).any() or np.isposinf(vals_np).any():
+        return None
+
+    # Deduplicate any repeated shortlist IDs conservatively by keeping the highest logit.
+    order = np.lexsort((ids_np, -vals_np))
+    ids_np = ids_np[order]
+    vals_np = vals_np[order]
+    if ids_np.size > 1:
+        _, first_idx = np.unique(ids_np, return_index=True)
+        if first_idx.size < ids_np.size:
+            keep_u = np.zeros(ids_np.shape[0], dtype=bool)
+            keep_u[first_idx] = True
+            ids_np = ids_np[keep_u]
+            vals_np = vals_np[keep_u]
+
+    scaled = vals_np / float(config.temperature)
+    shifted = scaled - float(scaled[0])
+    raw_probs = np.exp(shifted)
+    total_raw = float(raw_probs.sum())
+    if not np.isfinite(total_raw) or total_raw <= 0.0:
+        return None
+    probs = raw_probs / total_raw
+
+    top_p = float(config.top_p)
+    if 0.0 < top_p < 1.0:
+        cum_before = np.concatenate(([0.0], np.cumsum(probs[:-1], dtype=np.float64)))
+        probs = np.where(cum_before < top_p, probs, 0.0)
+        probs[0] = raw_probs[0] / total_raw
+
+    top_k = int(config.top_k or 0)
+    if 0 < top_k < probs.shape[0]:
+        probs[top_k:] = 0.0
+
+    min_p = float(getattr(config, "min_p", 0.0) or 0.0)
+    if min_p > 0.0:
+        p_max = float(probs.max())
+        if p_max > 0.0:
+            probs = np.where(probs >= min_p * p_max, probs, 0.0)
+            if not np.any(probs > 0.0):
+                probs[0] = 1.0
+
+    return _serial_row_distribution(ids_np, probs, int(vocab_size))
+
+
+def _device_top_k0_sparse_distribution(
+    penalized: mx.array,
+    config: SamplerConfig,
+) -> SparseDistribution | None:
+    """On-device exact sparse distribution for ``top_k <= 0`` (e.g. ``min_p > 0``).
+
+    Avoids copying full 262K FP32 logit rows to NumPy by counting the active
+    support on-device and transferring only the top ``K`` candidates (``<= 512``
+    common case, widened up to 8192 for flat tails). Returns ``None`` on
+    non-finite rows (so host raises ``NonFiniteLogitsError``) or genuinely
+    dense supports exceeding ``_TOP_K0_WIDE_CAP``.
+    """
+    row = penalized.reshape(-1).astype(mx.float32)
+    vocab_size = int(row.shape[-1])
+    if vocab_size <= 0:
+        return None
+
+    temperature = float(config.temperature)
+    min_p = float(getattr(config, "min_p", 0.0) or 0.0)
+    top_p = float(config.top_p)
+    top_p_active = 0.0 < top_p < 1.0
+
+    scaled = row * (1.0 / temperature)
+    max_s = mx.max(scaled)
+    bad = mx.logical_or(
+        mx.any(mx.isnan(row)),
+        mx.logical_or(mx.isposinf(max_s), mx.isneginf(max_s)),
+    )
+    shifted = scaled - max_s
+    exp_s = mx.exp(shifted)
+    if min_p > 0.0:
+        # Tokens failing exp(s - max_s) < min_p cannot survive min_p (even after
+        # top_p renormalization, since p_max is invariant to tail pruning).
+        # Include a small 1-ULP safety cushion so float32 vs float64 boundary
+        # comparisons never drop a borderline candidate before exact float64 filtering.
+        thresh_f32 = mx.array(min_p * (1.0 - 1e-5), dtype=mx.float32)
+        keep_mask = exp_s >= thresh_f32
+    else:
+        keep_mask = exp_s > 0.0
+    n_keep = mx.sum(keep_mask.astype(mx.int32))
+    k_probe = min(_TOP_K0_PROBE_CAP, vocab_size)
+    if k_probe < vocab_size:
+        cand_idx = mx.argpartition(-scaled, kth=k_probe - 1)[:k_probe]
+    else:
+        cand_idx = mx.arange(vocab_size, dtype=mx.uint32)
+    cand_raw = row[cand_idx]
+    if top_p_active:
+        log_z = mx.logsumexp(scaled, axis=-1)
+        mx.eval(bad, n_keep, max_s, cand_idx, cand_raw, log_z)
+        log_z_f64 = float(log_z.item())
+    else:
+        mx.eval(bad, n_keep, max_s, cand_idx, cand_raw)
+        log_z_f64 = 0.0
+
+    if bool(bad.item()):
+        return None
+
+    kept_cnt = int(n_keep.item())
+    if kept_cnt <= 0:
+        return None
+    if kept_cnt > k_probe:
+        probe_covers_top_p = False
+        if top_p_active:
+            probe_vals_np = np.asarray(cand_raw, dtype=np.float64) / temperature
+            probe_probs = np.exp(probe_vals_np - log_z_f64)
+            probe_mass_before_last = float(np.sum(probe_probs) - float(np.min(probe_probs)))
+            probe_covers_top_p = (
+                np.isfinite(probe_mass_before_last) and probe_mass_before_last >= top_p
+            )
+        if not probe_covers_top_p:
+            if kept_cnt > min(_TOP_K0_WIDE_CAP, vocab_size):
+                if not top_p_active:
+                    return None
+                k_wide = min(_TOP_K0_WIDE_CAP, vocab_size)
+            else:
+                k_wide = min(kept_cnt, vocab_size)
+            if k_wide < vocab_size:
+                cand_idx = mx.argpartition(-scaled, kth=k_wide - 1)[:k_wide]
+            else:
+                cand_idx = mx.arange(vocab_size, dtype=mx.uint32)
+            cand_raw = row[cand_idx]
+            mx.eval(cand_idx, cand_raw)
+            if top_p_active and kept_cnt > k_wide:
+                wide_vals_np = np.asarray(cand_raw, dtype=np.float64) / temperature
+                wide_probs = np.exp(wide_vals_np - log_z_f64)
+                wide_mass_before_last = float(np.sum(wide_probs) - float(np.min(wide_probs)))
+                if not (np.isfinite(wide_mass_before_last) and wide_mass_before_last >= top_p):
+                    return None
+
+    ids_np = np.asarray(cand_idx, dtype=np.int64)
+    vals_np = np.asarray(cand_raw, dtype=np.float64) / temperature
+    order = np.lexsort((ids_np, -vals_np))
+    ids_np = ids_np[order]
+    vals_np = vals_np[order]
+
+    max_v = float(vals_np[0])
+    if top_p_active:
+        probs = np.exp(vals_np - log_z_f64)
+        cum_before = np.concatenate(([0.0], np.cumsum(probs[:-1], dtype=np.float64)))
+        probs = np.where(cum_before < top_p, probs, 0.0)
+        if probs[0] <= 0.0:
+            probs[0] = 1.0
+    else:
+        probs = np.exp(vals_np - max_v)
+
+    if min_p > 0.0:
+        p_max = float(probs.max())
+        if p_max > 0.0:
+            probs = np.where(probs >= min_p * p_max, probs, 0.0)
+            if not np.any(probs > 0.0):
+                probs[0] = 1.0
+
+    return _serial_row_distribution(ids_np, probs, vocab_size)
+
+
 def sparse_distribution_from_mlx_logits(
     logits: mx.array,
     config: SamplerConfig,
@@ -1204,21 +1393,21 @@ def sparse_distribution_from_mlx_logits(
     token_counts: Mapping[int, int] | None = None,
     penalty_overlay: Mapping[int, float] | None = None,
 ) -> SparseDistribution | None:
-    """Return an exact sparse distribution for top-p then top-k sampling.
+    """Return an exact sparse distribution for top-p, top-k, and min-p sampling.
 
-    The Qwen coding sampler uses `top_k=20`, so the final support can never be
-    larger than 20 tokens. Selection and RNG ordering match the dense host
-    reference; mass is the serial lane's device float32 numerics
-    (see ``_device_serial_support_arrays``).
+    For ``top_k > 0`` (e.g. Qwen ``top_k=20``), selection and RNG ordering match
+    the dense host reference on the serial device lane. For ``top_k <= 0`` (e.g.
+    Mistral 5 Nano ``top_k=0, min_p=0.005``), filters support on-device without
+    copying full 262K logit rows to NumPy.
 
     ``token_counts`` (completion tokens seen so far, scoped by the caller) applies
     the additive presence/frequency penalty to the raw logits BEFORE the
-    temperature divide — a no-op (same array) when penalties are 0.
+    temperature divide (a no-op when penalties are 0).
     ``penalty_overlay`` is the Loop Guard's sparse steering map, applied at the
     same raw-logit stage.
     """
 
-    if config.temperature <= 0 or config.top_k <= 0:
+    if config.temperature <= 0:
         return None
 
     penalized = apply_penalties_mlx(
@@ -1228,11 +1417,17 @@ def sparse_distribution_from_mlx_logits(
         config.frequency_penalty,
         penalty_overlay=penalty_overlay,
     )
+    if config.top_k <= 0:
+        return _device_top_k0_sparse_distribution(penalized, config)
+
     row = penalized.astype(mx.float32)
     # The read takes the row as the model made it and casts it itself.
     token_rows, prob_rows, vocab_size = _device_serial_support_arrays(penalized, config)
     dist = _serial_row_distribution(token_rows[0], prob_rows[0], vocab_size)
     if dist is not None:
+        min_p = float(getattr(config, "min_p", 0.0) or 0.0)
+        if min_p > 0.0:
+            dist = min_p_filter(dist, min_p)
         return dist
     # Non-finite mass (NaN/inf logits): the host reference raises
     # NonFiniteLogitsError with the row's census.

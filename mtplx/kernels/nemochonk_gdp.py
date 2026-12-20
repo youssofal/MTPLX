@@ -62,6 +62,7 @@ _ROUTE_COUNTERS: dict[str, int] = {
     "gdp_gates": 0,
     "gdp_conv_silu_split": 0,
     "gdp_householder_h3": 0,
+    "gdp_householder_h3_prefill": 0,
     "gdp_prefill_token_step": 0,
     "gdp_rollback_o1": 0,
     "gdp_gated_norm": 0,
@@ -209,6 +210,38 @@ def _kernel_gdp_householder_h3():
           nemochonk_gdp::gdp_householder_h3_impl(
               s_in, q_buf, k_buf, v_buf, decay_buf, beta_buf,
               y_out, s_out, state_snapshots, desc,
+              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
+              simdgroup_index_in_threadgroup,
+              thread_index_in_simdgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_gdp_householder_h3_prefill():
+    return mx.fast.metal_kernel(
+        name="nc_gdp_householder_h3_prefill",
+        input_names=["s_in", "q_buf", "k_buf", "v_buf", "decay_buf", "beta_buf", "params"],
+        output_names=["y_out", "s_out"],
+        header=_load_gdp_header(),
+        source="""
+          threadgroup nemochonk_gdp::GdpPrefillTgStorage tg;
+          nemochonk_gdp::GdpStepDesc desc;
+          desc.B = params[0];
+          desc.T = params[1];
+          desc.Hv = params[2];
+          desc.Hk = params[3];
+          desc.Dv = params[4];
+          desc.Dk = params[5];
+          desc.H = params[6];
+          desc.flags = params[7];
+          desc.l2_eps_bits = params[8];
+          desc.q_scale_bits = params[9];
+          desc.io_is_bf16 = params[10];
+          desc._pad0 = 0u;
+          nemochonk_gdp::gdp_householder_h3_prefill_impl(
+              tg, s_in, q_buf, k_buf, v_buf, decay_buf, beta_buf,
+              y_out, s_out, desc,
               uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
               simdgroup_index_in_threadgroup,
               thread_index_in_simdgroup);
@@ -609,6 +642,25 @@ def gdp_householder_h3(
     )
     snap_shape = (B, T + 1, Hv, Dv, Dk) if capture_snapshots else (1,)
     dv_tiles = (Dv + 3) // 4
+    if T >= 32 and not capture_snapshots and Dk == 128 and H <= 3:
+        y_out, s_out = _kernel_gdp_householder_h3_prefill()(
+            inputs=[
+                _as_f32(s_in),
+                _as_u16_contiguous(q, dtype),
+                _as_u16_contiguous(k, dtype),
+                _as_u16_contiguous(v, dtype),
+                _as_f32(decay),
+                _as_f32(beta),
+                params,
+            ],
+            grid=(B * Hv * 128, dv_tiles, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+        _ROUTE_COUNTERS["gdp_householder_h3"] += 1
+        _ROUTE_COUNTERS["gdp_householder_h3_prefill"] += 1
+        return y_out, s_out, None
     y_out, s_out, snaps = _kernel_gdp_householder_h3()(
         inputs=[
             _as_f32(s_in),

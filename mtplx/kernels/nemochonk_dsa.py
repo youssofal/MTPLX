@@ -71,6 +71,7 @@ _ROUTE_COUNTERS: dict[str, int] = {
     "dsa_kv_fp8_quant": 0,
     "dsa_indexer_scores": 0,
     "dsa_topk_select": 0,
+    "dsa_topk_select_multi_tg": 0,
     "dsa_sparse_mqa_decode": 0,
     "dsa_sparse_mqa_decode_splitk": 0,
     "dsa_sparse_mqa_prefill_mpp": 0,
@@ -328,6 +329,114 @@ def _kernel_dsa_topk_select():
           nemochonk_dsa::dsa_topk_select_impl(
               tg, scores, q_positions, topk_indices, desc,
               threadgroup_position_in_grid.x,
+              thread_index_in_threadgroup,
+              simdgroup_index_in_threadgroup,
+              thread_index_in_simdgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_dsa_topk_part_hist():
+    return mx.fast.metal_kernel(
+        name="nc_dsa_topk_part_hist",
+        input_names=["scores", "q_positions", "state_in", "params"],
+        output_names=["part_hist"],
+        header=_load_dsa_header(True),
+        source="""
+          threadgroup nemochonk_dsa::DsaTopkPartHistTgStorage tg;
+          nemochonk_dsa::DsaTopkPartDesc desc;
+          desc.Q = params[0];
+          desc.kv_len = params[1];
+          desc.topk = params[2];
+          desc.score_stride = params[3];
+          desc.split_k = params[4];
+          desc.shift = params[5];
+          desc.num_bins = params[6];
+          desc.is_first_pass = params[7];
+          nemochonk_dsa::dsa_topk_part_hist_impl(
+              tg, scores, q_positions, state_in, part_hist, desc,
+              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
+              thread_index_in_threadgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_dsa_topk_reduce_pass():
+    return mx.fast.metal_kernel(
+        name="nc_dsa_topk_reduce_pass",
+        input_names=["part_hist", "state_in", "params"],
+        output_names=["state_out"],
+        header=_load_dsa_header(True),
+        source="""
+          threadgroup nemochonk_dsa::DsaTopkReduceTgStorage tg;
+          nemochonk_dsa::DsaTopkPartDesc desc;
+          desc.Q = params[0];
+          desc.kv_len = params[1];
+          desc.topk = params[2];
+          desc.score_stride = params[3];
+          desc.split_k = params[4];
+          desc.shift = params[5];
+          desc.num_bins = params[6];
+          desc.is_first_pass = params[7];
+          nemochonk_dsa::dsa_topk_reduce_pass_impl(
+              tg, part_hist, state_in, state_out, desc,
+              threadgroup_position_in_grid.x,
+              thread_index_in_threadgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_dsa_topk_part_count():
+    return mx.fast.metal_kernel(
+        name="nc_dsa_topk_part_count",
+        input_names=["scores", "q_positions", "state_in", "params"],
+        output_names=["part_gt", "part_eq"],
+        header=_load_dsa_header(True),
+        source="""
+          threadgroup nemochonk_dsa::DsaTopkPartGatherTgStorage tg;
+          nemochonk_dsa::DsaTopkPartDesc desc;
+          desc.Q = params[0];
+          desc.kv_len = params[1];
+          desc.topk = params[2];
+          desc.score_stride = params[3];
+          desc.split_k = params[4];
+          desc.shift = 0u;
+          desc.num_bins = 0u;
+          desc.is_first_pass = 0u;
+          nemochonk_dsa::dsa_topk_part_count_impl(
+              tg, scores, q_positions, state_in, part_gt, part_eq, desc,
+              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
+              thread_index_in_threadgroup,
+              simdgroup_index_in_threadgroup,
+              thread_index_in_simdgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_dsa_topk_part_gather():
+    return mx.fast.metal_kernel(
+        name="nc_dsa_topk_part_gather",
+        input_names=["scores", "q_positions", "state_in", "part_gt", "part_eq", "params"],
+        output_names=["topk_indices"],
+        header=_load_dsa_header(True),
+        source="""
+          threadgroup nemochonk_dsa::DsaTopkPartGatherTgStorage tg;
+          nemochonk_dsa::DsaTopkPartDesc desc;
+          desc.Q = params[0];
+          desc.kv_len = params[1];
+          desc.topk = params[2];
+          desc.score_stride = params[3];
+          desc.split_k = params[4];
+          desc.shift = 0u;
+          desc.num_bins = 0u;
+          desc.is_first_pass = 0u;
+          nemochonk_dsa::dsa_topk_part_gather_impl(
+              tg, scores, q_positions, state_in, part_gt, part_eq, topk_indices, desc,
+              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
               thread_index_in_threadgroup,
               simdgroup_index_in_threadgroup,
               thread_index_in_simdgroup);
@@ -607,8 +716,15 @@ def dsa_topk_select(
     *,
     topk: int = 2048,
     kv_len: Optional[int] = None,
+    split_k: Optional[int] = None,
 ) -> mx.array:
-    """Single-launch 100% atomic-free exact radix top-k selection ``[Q, topk]`` (int32)."""
+    """Exact radix top-k selection ``[Q, topk]`` (int32), 100% atomic-free.
+
+    Uses multi-TG parallel 8-bit radix reduction (up to 32 TGs per query)
+    for long-context decode/verify (``Q < 32`` and ``kv_len > 4096``) and
+    single-launch 256-thread coalesced 4-bit register radix selection for
+    short contexts or wide prefills.
+    """
     if scores.ndim != 2:
         raise ValueError(f"Expected 2D scores [Q, score_stride], got {scores.shape}")
     Q = int(scores.shape[0])
@@ -619,15 +735,67 @@ def dsa_topk_select(
         raise ValueError(f"topk must be >= 0, got {k_val}")
     if Q == 0 or k_val == 0 or eff_kv == 0:
         return mx.full((Q, k_val), -1, dtype=mx.int32)
+    scores_f32 = scores if scores.dtype == mx.float32 else scores.astype(mx.float32)
+    q_pos_i32 = (
+        q_positions.reshape(Q)
+        if q_positions.dtype == mx.int32
+        else q_positions.reshape(Q).astype(mx.int32)
+    )
+
+    if split_k is not None:
+        eff_split = max(1, min(32, int(split_k)))
+    elif Q < 32 and eff_kv > 4096 and eff_kv > k_val:
+        eff_split = min(32, max(2, (eff_kv + 2047) // 2048))
+    else:
+        eff_split = 1
+
+    if eff_split > 1 and eff_kv > k_val:
+        state = mx.zeros((Q, 4), dtype=mx.uint32)
+        for pass_idx, shift in enumerate((24, 16, 8, 0)):
+            num_bins = 256
+            p_arr = mx.array(
+                [Q, eff_kv, k_val, score_stride, eff_split, shift, num_bins, 1 if pass_idx == 0 else 0],
+                dtype=mx.uint32,
+            )
+            part_hist = _kernel_dsa_topk_part_hist()(
+                inputs=[scores_f32, q_pos_i32, state, p_arr],
+                grid=(eff_split * 32, Q, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(Q, eff_split, num_bins)],
+                output_dtypes=[mx.uint32],
+            )[0]
+            state = _kernel_dsa_topk_reduce_pass()(
+                inputs=[part_hist, state, p_arr],
+                grid=(Q * 256, 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(Q, 4)],
+                output_dtypes=[mx.uint32],
+            )[0]
+
+        g_params = mx.array([Q, eff_kv, k_val, score_stride, eff_split], dtype=mx.uint32)
+        part_gt, part_eq = _kernel_dsa_topk_part_count()(
+            inputs=[scores_f32, q_pos_i32, state, g_params],
+            grid=(eff_split * 256, Q, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(Q, eff_split), (Q, eff_split)],
+            output_dtypes=[mx.uint32, mx.uint32],
+        )
+        indices = _kernel_dsa_topk_part_gather()(
+            inputs=[scores_f32, q_pos_i32, state, part_gt, part_eq, g_params],
+            grid=(eff_split * 256, Q, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(Q, k_val)],
+            output_dtypes=[mx.int32],
+        )[0]
+        _ROUTE_COUNTERS["dsa_topk_select"] += 1
+        _ROUTE_COUNTERS["dsa_topk_select_multi_tg"] += 1
+        return indices
+
     params = mx.array([Q, eff_kv, k_val, score_stride], dtype=mx.uint32)
     indices = _kernel_dsa_topk_select()(
-        inputs=[
-            scores if scores.dtype == mx.float32 else scores.astype(mx.float32),
-            q_positions.reshape(Q) if q_positions.dtype == mx.int32 else q_positions.reshape(Q).astype(mx.int32),
-            params,
-        ],
-        grid=(Q * 128, 1, 1),
-        threadgroup=(128, 1, 1),
+        inputs=[scores_f32, q_pos_i32, params],
+        grid=(Q * 256, 1, 1),
+        threadgroup=(256, 1, 1),
         output_shapes=[(Q, k_val)],
         output_dtypes=[mx.int32],
     )[0]

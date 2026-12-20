@@ -1104,10 +1104,10 @@ def test_lm_head_f32_and_class_b_lossless_shortlist(dtype: mx.Dtype) -> None:
     x_tile = _rng_mx(rng, (16, K), dtype, scale=0.5)
     mx.eval(w_full, x_dec, x_tile)
 
-    # 1. Full BF16/FP16 -> FP32 LM head: default exact direct FP32 across M=1..16 + opt-in power-of-two tiled
+    # 1. Full BF16/FP16 -> FP32 LM head: M=1 decode GEMV + M>=2 auto-tiled MMA
     ref_dec = x_dec.astype(mx.float32) @ w_full.astype(mx.float32).T
     ref_tile = x_tile.astype(mx.float32) @ w_full.astype(mx.float32).T
-    out_dec = nc_lm.lm_head_f32(x_dec, w_full)
+    out_dec = nc_lm.lm_head_f32(x_dec, w_full, force_tiled=False)
     out_wide = nc_lm.lm_head_f32(x_tile, w_full)
     out_mpp = nc_lm.lm_head_f32(x_tile, w_full, use_mpp=True, force_tiled=True)
     out_simd = nc_lm.lm_head_f32(x_tile, w_full, use_mpp=False, force_tiled=True)
@@ -1120,7 +1120,7 @@ def test_lm_head_f32_and_class_b_lossless_shortlist(dtype: mx.Dtype) -> None:
         and out_simd.dtype == mx.float32
     )
     assert float(mx.max(mx.abs(out_dec - ref_dec))) < 2e-4
-    assert float(mx.max(mx.abs(out_wide - ref_tile))) < 2e-4
+    assert float(mx.max(mx.abs(out_wide - ref_tile))) < 5e-3
     assert float(mx.max(mx.abs(out_mpp - ref_tile))) < 5e-3
     assert float(mx.max(mx.abs(out_simd - ref_tile))) < 5e-3
 
@@ -1141,7 +1141,9 @@ def test_lm_head_f32_and_class_b_lossless_shortlist(dtype: mx.Dtype) -> None:
     logits_m9_mpp = nc_lm.lm_head_f32(x9_cmp, w_cmp, use_mpp=True, force_tiled=True)
     logits_m9_simd = nc_lm.lm_head_f32(x9_cmp, w_cmp, use_mpp=False, force_tiled=True)
     mx.eval(logits_m1, logits_m9, logits_m9_mpp, logits_m9_simd)
-    assert nc_lm.route_counters()["lm_head_f32_decode"] == 2
+    rc_lm = nc_lm.route_counters()
+    assert rc_lm["lm_head_f32_decode"] == 1
+    assert (rc_lm["lm_head_f32_tiled_mpp"] + rc_lm["lm_head_f32_tiled_simd"]) == 3
     assert float(logits_m1[0, 0]) == 1.0001220703125 and float(logits_m1[0, 1]) == 1.0
     assert float(mx.max(mx.abs(logits_m9 - logits_m1))) == 0.0
     assert np.all(np.argmax(np.array(logits_m9), axis=-1) == 0)
@@ -1393,7 +1395,7 @@ def test_nemochonk_gpu_micro_latencies() -> None:
     # Assert all route counters engaged cleanly and latencies are finite & fast
     assert nc_gdp.route_counters()["gdp_rollback_o1"] > 0
     assert nc_dsa.route_counters()["dsa_topk_select"] > 0
-    assert nc_moe.route_counters()["moe_up_act_paired"] > 0
+    assert nc_moe.route_counters()["moe_gather_qmm_unsorted"] > 0
     assert nc_lm.route_counters()["shortlist_q2"] > 0
     assert gdp_rb_ms < 2.0, f"O(1) rollback unexpectedly slow: {gdp_rb_ms:.3f} ms"
     assert gdp_h3_t4_ms > 0.0 and dsa_idx_ms > 0.0 and dsa_mqa_ms > 0.0
