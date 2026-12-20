@@ -12,6 +12,7 @@ import os
 import queue
 import shutil
 import sqlite3
+import stat as stat_mod
 import tempfile
 import threading
 import time
@@ -514,6 +515,71 @@ _ROW_TOKENS_MEMO_MAX_TOKENS = 32_000_000
 # Ranked SSD rows a prefix lookup opens before it gives up: each refusal
 # costs only its payload.json read.
 _PREFIX_BOUNDARY_ROWS_TRIED = 4
+
+
+def _extract_gdn_boundary_positions_from_entry(entry: Any) -> tuple[list[int], list[int]]:
+    """Extract sorted unique positive GDN boundary positions and hidden-carrying subset."""
+    all_pos: set[int] = set()
+    hidden_pos: set[int] = set()
+    for record in (getattr(entry, "gdn_boundaries", None) or ()):
+        if not record:
+            continue
+        try:
+            pos = int(record[0])
+        except (IndexError, TypeError, ValueError):
+            continue
+        if pos <= 0:
+            continue
+        all_pos.add(pos)
+        if len(record) > 2 and record[2] is not None:
+            hidden_pos.add(pos)
+    return sorted(all_pos), sorted(hidden_pos)
+
+
+def _extract_gdn_boundary_positions_from_payload_spec(
+    payload_spec: dict[str, Any] | None,
+) -> tuple[list[int], list[int]]:
+    """Extract sorted unique positive GDN boundary positions and hidden-carrying subset from payload_spec."""
+    if not isinstance(payload_spec, dict):
+        return [], []
+    all_pos: set[int] = set()
+    hidden_pos: set[int] = set()
+    for record in payload_spec.get("gdn_boundaries") or ():
+        if not isinstance(record, dict):
+            continue
+        try:
+            pos = int(record.get("tokens", 0))
+        except (TypeError, ValueError):
+            continue
+        if pos <= 0:
+            continue
+        all_pos.add(pos)
+        hidden_node = record.get("hidden_last")
+        if isinstance(hidden_node, dict) and hidden_node.get("kind") not in (None, "none"):
+            hidden_pos.add(pos)
+    return sorted(all_pos), sorted(hidden_pos)
+
+
+def _boundary_pos_at_or_below(
+    positions: Sequence[int],
+    prefix_len: int,
+    *,
+    token_ids: Sequence[int] | None = None,
+) -> int | None:
+    """Return the newest boundary position in ``positions`` at or below ``prefix_len``."""
+    from mtplx.vision.splice import inside_image
+
+    limit = int(prefix_len)
+    best: int | None = None
+    for raw_pos in positions:
+        pos = int(raw_pos)
+        if (
+            0 < pos <= limit
+            and (best is None or pos > best)
+            and (token_ids is None or not inside_image(token_ids, pos))
+        ):
+            best = pos
+    return best
 
 
 def _payload_boundary_at_or_below(
@@ -1339,6 +1405,14 @@ class SessionBankColdTier:
         self._row_tokens_memo: dict[str, tuple[str, array | tuple[int, ...]]] = {}
         self._row_tokens_memo_tokens = 0
         self._row_tokens_memo_lock = threading.Lock()
+        # (entry_id, payload_mtime_ns) -> (has_recurrent, all_boundaries, hidden_boundaries, has_mtp_history)
+        # Eliminates repeated 1+ MB payload.json disk scans during partial-prefix probes.
+        self._boundary_index_cache: OrderedDict[
+            tuple[str, int],
+            tuple[bool, tuple[int, ...], tuple[int, ...], bool],
+        ] = OrderedDict()
+        self._boundary_index_cache_max = 4096
+        self._boundary_index_lock = threading.Lock()
         self._stop = threading.Event()
         self._base_lock = threading.RLock()
         self._disk_usage_lock = threading.Lock()
@@ -1492,6 +1566,11 @@ class SessionBankColdTier:
     @property
     def restorable(self) -> bool:
         return self.mode == "on"
+
+    @property
+    def store_generation(self) -> int:
+        """Monotonic mutation epoch bumped only on cold entry commit, eviction, or archive."""
+        return self._generation_now()
 
     def put_entry(
         self,
@@ -2118,6 +2197,11 @@ class SessionBankColdTier:
             metadata["nbytes"] = max(
                 int(metadata.get("nbytes", 0) or 0), int(written_state["logical"])
             )
+            all_bpos, hid_bpos = _extract_gdn_boundary_positions_from_payload_spec(payload_spec)
+            metadata["has_recurrent"] = bool(payload_spec.get("has_recurrent", False))
+            metadata["gdn_boundary_positions"] = all_bpos
+            metadata["gdn_boundary_hidden_positions"] = hid_bpos
+            metadata["gdn_boundary_count"] = len(all_bpos)
             payload = {
                 "format_version": COLD_TIER_FORMAT_VERSION,
                 "metadata": metadata,
@@ -2857,50 +2941,25 @@ class SessionBankColdTier:
                 )
                 if upper_bound < effective_floor or upper_bound < 2:
                     continue
-                entry_dir = self.base_dir / str(row["entry_dir"])
-                payload_path = entry_dir / "payload.json"
-                if not payload_path.is_file():
-                    continue
-                try:
-                    payload = json.loads(payload_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                if not isinstance(payload, dict):
-                    continue
-                payload_meta = (
-                    payload.get("metadata")
-                    if isinstance(payload.get("metadata"), dict)
-                    else None
+                bidx = self._row_boundary_index(
+                    row,
+                    expected_schema_version=expected_schema_version,
+                    execution_profile_digest=execution_profile_digest,
+                    kv_layout=kv_layout,
+                    compute_mode=compute_mode,
+                    eff_strict_v3=eff_strict_v3,
+                    require_hidden=need_committed,
                 )
-                if (
-                    bank_header_mismatch_reason(
-                        payload_meta.get("policy_fingerprint")
-                        if (payload_meta and "policy_fingerprint" in payload_meta)
-                        else row["policy_fingerprint"],
-                        metadata=payload_meta,
-                        expected_schema_version=expected_schema_version,
-                        execution_profile_digest=execution_profile_digest,
-                        kv_layout=kv_layout,
-                        compute_mode=compute_mode,
-                        strict_v3=eff_strict_v3,
-                    )
-                    is not None
-                ):
+                if bidx is None:
                     continue
-                payload_spec = payload.get("payload_spec")
-                if not isinstance(payload_spec, dict) or not isinstance(
-                    payload_spec.get("cache_snapshot"), dict
-                ):
+                has_recurrent, all_boundaries, hidden_boundaries, has_mtp_history = bidx
+                if need_committed and not has_mtp_history:
                     continue
-                if need_committed and payload_spec.get("mtp_history_snapshot") is None:
-                    continue
-                has_recurrent = bool(payload_spec.get("has_recurrent", False))
                 if has_recurrent:
-                    boundary = _payload_boundary_at_or_below(
-                        payload_spec,
+                    boundary = _boundary_pos_at_or_below(
+                        hidden_boundaries if need_committed else all_boundaries,
                         upper_bound,
                         token_ids=tokens,
-                        require_hidden=need_committed,
                     )
                     if boundary is None:
                         continue
@@ -3995,6 +4054,7 @@ class SessionBankColdTier:
             identity=block_identity,
         )
         nbytes = int(max(int(getattr(entry, "nbytes", 0) or 0), int(payload_nbytes)))
+        gdn_positions, gdn_hidden_positions = _extract_gdn_boundary_positions_from_entry(entry)
         return {
             "entry_id": entry_id,
             "format_version": COLD_TIER_FORMAT_VERSION,
@@ -4021,7 +4081,9 @@ class SessionBankColdTier:
             ),
             "capabilities": sorted({str(item) for item in capabilities}),
             "has_recurrent": bool(getattr(entry, "has_recurrent", False)),
-            "gdn_boundary_count": len(getattr(entry, "gdn_boundaries", None) or []),
+            "gdn_boundary_count": len(gdn_positions),
+            "gdn_boundary_positions": gdn_positions,
+            "gdn_boundary_hidden_positions": gdn_hidden_positions,
             "nbytes": nbytes,
             "block_size": self.block_size,
             "block_hashes": block_hashes,
@@ -4243,6 +4305,15 @@ class SessionBankColdTier:
         tensor_blobs.update(
             {name: dict(blob) for name, blob in pending.reused_blobs.items()}
         )
+        all_bpos, hid_bpos = _extract_gdn_boundary_positions_from_payload_spec(payload_spec)
+        pending.metadata["has_recurrent"] = bool(
+            payload_spec.get("has_recurrent", False)
+            if isinstance(payload_spec, dict)
+            else pending.metadata.get("has_recurrent", False)
+        )
+        pending.metadata["gdn_boundary_positions"] = all_bpos
+        pending.metadata["gdn_boundary_hidden_positions"] = hid_bpos
+        pending.metadata["gdn_boundary_count"] = len(all_bpos)
         payload = {
             "format_version": COLD_TIER_FORMAT_VERSION,
             "metadata": pending.metadata,
@@ -4790,6 +4861,12 @@ class SessionBankColdTier:
                 temp_dir.rename(final_dir)
                 renamed = True
                 metadata["entry_dir"] = str(final_dir.relative_to(self.base_dir))
+                try:
+                    metadata["payload_mtime_ns"] = int(
+                        (final_dir / "payload.json").stat().st_mtime_ns
+                    )
+                except OSError:
+                    metadata.pop("payload_mtime_ns", None)
                 self._insert_manifest(metadata)
             except (OSError, sqlite3.Error) as exc:
                 try:
@@ -6110,10 +6187,163 @@ class SessionBankColdTier:
         return tokens
 
     def _forget_row_tokens(self, entry_id: str) -> None:
+        eid = str(entry_id)
         with self._row_tokens_memo_lock:
-            old = self._row_tokens_memo.pop(str(entry_id), None)
+            old = self._row_tokens_memo.pop(eid, None)
             if old is not None:
                 self._row_tokens_memo_tokens -= len(old[1])
+        self._forget_boundary_index(eid)
+
+    def _forget_boundary_index(self, entry_id: str) -> None:
+        eid = str(entry_id)
+        with self._boundary_index_lock:
+            stale_keys = [k for k in self._boundary_index_cache if k[0] == eid]
+            for k in stale_keys:
+                self._boundary_index_cache.pop(k, None)
+
+    def _store_boundary_index(
+        self,
+        entry_id: str,
+        mtime_ns: int,
+        value: tuple[bool, tuple[int, ...], tuple[int, ...], bool],
+    ) -> None:
+        eid = str(entry_id)
+        key = (eid, int(mtime_ns))
+        with self._boundary_index_lock:
+            stale_keys = [k for k in self._boundary_index_cache if k[0] == eid and k != key]
+            for k in stale_keys:
+                self._boundary_index_cache.pop(k, None)
+            self._boundary_index_cache[key] = value
+            self._boundary_index_cache.move_to_end(key)
+            while len(self._boundary_index_cache) > self._boundary_index_cache_max:
+                self._boundary_index_cache.popitem(last=False)
+
+    def _row_boundary_index(
+        self,
+        row: sqlite3.Row,
+        *,
+        expected_schema_version: int | None,
+        execution_profile_digest: str | None,
+        kv_layout: str | None,
+        compute_mode: str | None,
+        eff_strict_v3: bool,
+        require_hidden: bool = False,
+    ) -> tuple[bool, tuple[int, ...], tuple[int, ...], bool] | None:
+        """Return ``(has_recurrent, all_boundaries, hidden_boundaries, has_mtp_history)``
+        without opening ``payload.json`` when indexed in memory or ``manifest.sqlite``.
+
+        Legacy rows missing manifest columns (or rows whose ``payload.json`` mtime
+        changed on disk) read ``payload.json`` once, cache under ``(entry_id, mtime_ns)``,
+        and lazily backfill ``manifest.sqlite``.
+        """
+        from mtplx.session_bank import bank_header_mismatch_reason
+
+        entry_id = str(row["entry_id"])
+        payload_path_str = os.path.join(
+            str(self.base_dir), str(row["entry_dir"]), "payload.json"
+        )
+        try:
+            st = os.stat(payload_path_str)
+        except OSError:
+            return None
+        if not stat_mod.S_ISREG(st.st_mode):
+            return None
+        mtime_ns = int(st.st_mtime_ns)
+        cache_key = (entry_id, mtime_ns)
+        with self._boundary_index_lock:
+            hit = self._boundary_index_cache.get(cache_key)
+            if hit is not None:
+                self._boundary_index_cache.move_to_end(cache_key)
+                return hit
+
+        row_keys = set(row.keys())
+        pos_json = row["gdn_boundary_positions_json"] if "gdn_boundary_positions_json" in row_keys else None
+        hid_json = (
+            row["gdn_boundary_hidden_positions_json"]
+            if "gdn_boundary_hidden_positions_json" in row_keys
+            else None
+        )
+        has_rec_raw = row["has_recurrent"] if "has_recurrent" in row_keys else None
+        stored_mtime = row["payload_mtime_ns"] if "payload_mtime_ns" in row_keys else None
+        mtime_matches = stored_mtime is None or int(stored_mtime) == mtime_ns
+        if (
+            pos_json is not None
+            and has_rec_raw is not None
+            and mtime_matches
+            and (not require_hidden or hid_json is not None)
+        ):
+            try:
+                all_pos = tuple(sorted({int(x) for x in json.loads(str(pos_json)) if int(x) > 0}))
+                hid_pos = (
+                    tuple(sorted({int(x) for x in json.loads(str(hid_json)) if int(x) > 0}))
+                    if hid_json is not None
+                    else ()
+                )
+            except (TypeError, ValueError):
+                all_pos = None  # type: ignore[assignment]
+                hid_pos = ()
+            if all_pos is not None:
+                has_rec = bool(int(has_rec_raw))
+                has_mtp = row["mtp_snapshot_epoch"] is not None
+                val = (has_rec, all_pos, hid_pos, has_mtp)
+                self._store_boundary_index(entry_id, mtime_ns, val)
+                return val
+
+        # Legacy or externally modified row: read payload.json once and backfill manifest.sqlite.
+        try:
+            payload = json.loads(Path(payload_path_str).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        payload_meta = (
+            payload.get("metadata")
+            if isinstance(payload.get("metadata"), dict)
+            else None
+        )
+        if (
+            bank_header_mismatch_reason(
+                payload_meta.get("policy_fingerprint")
+                if (payload_meta and "policy_fingerprint" in payload_meta)
+                else row["policy_fingerprint"],
+                metadata=payload_meta,
+                expected_schema_version=expected_schema_version,
+                execution_profile_digest=execution_profile_digest,
+                kv_layout=kv_layout,
+                compute_mode=compute_mode,
+                strict_v3=eff_strict_v3,
+            )
+            is not None
+        ):
+            return None
+        payload_spec = payload.get("payload_spec")
+        if not isinstance(payload_spec, dict) or not isinstance(
+            payload_spec.get("cache_snapshot"), dict
+        ):
+            return None
+        has_rec = bool(payload_spec.get("has_recurrent", False))
+        all_pos_list, hid_pos_list = _extract_gdn_boundary_positions_from_payload_spec(payload_spec)
+        has_mtp = payload_spec.get("mtp_history_snapshot") is not None
+        val = (has_rec, tuple(all_pos_list), tuple(hid_pos_list), has_mtp)
+        self._store_boundary_index(entry_id, mtime_ns, val)
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE entries SET has_recurrent = ?, "
+                    "gdn_boundary_positions_json = ?, "
+                    "gdn_boundary_hidden_positions_json = ?, "
+                    "payload_mtime_ns = ? WHERE entry_id = ?",
+                    (
+                        1 if has_rec else 0,
+                        json.dumps(all_pos_list, separators=(",", ":")),
+                        json.dumps(hid_pos_list, separators=(",", ":")),
+                        mtime_ns,
+                        entry_id,
+                    ),
+                )
+        except sqlite3.Error:
+            pass
+        return val
 
     def _candidate_rows_for_prefix_boundary(
         self,
@@ -6200,7 +6430,11 @@ class SessionBankColdTier:
                     created_at_s REAL NOT NULL,
                     last_access_s REAL NOT NULL,
                     hits INTEGER NOT NULL DEFAULT 0,
-                    format_version INTEGER NOT NULL
+                    format_version INTEGER NOT NULL,
+                    has_recurrent INTEGER,
+                    gdn_boundary_positions_json TEXT,
+                    gdn_boundary_hidden_positions_json TEXT,
+                    payload_mtime_ns INTEGER
                 )
                 """
             )
@@ -6213,6 +6447,10 @@ class SessionBankColdTier:
             self._ensure_column(conn, "entries", "logical_nbytes", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "entries", "physical_nbytes", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "entries", "deduped_nbytes", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "entries", "has_recurrent", "INTEGER")
+            self._ensure_column(conn, "entries", "gdn_boundary_positions_json", "TEXT")
+            self._ensure_column(conn, "entries", "gdn_boundary_hidden_positions_json", "TEXT")
+            self._ensure_column(conn, "entries", "payload_mtime_ns", "INTEGER")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_entries_token_hash "
                 "ON entries(token_hash)"
@@ -6499,7 +6737,18 @@ class SessionBankColdTier:
                 self._disk_usage_cache["disk_usage_stale"] = True
 
     def _insert_manifest(self, metadata: dict[str, Any]) -> None:
-        self._forget_row_tokens(str(metadata["entry_id"]))
+        entry_id = str(metadata["entry_id"])
+        self._forget_row_tokens(entry_id)
+        has_rec = bool(metadata.get("has_recurrent", False))
+        all_bpos = sorted({int(x) for x in (metadata.get("gdn_boundary_positions") or ()) if int(x) > 0})
+        hid_bpos = sorted(
+            {int(x) for x in (metadata.get("gdn_boundary_hidden_positions") or ()) if int(x) > 0}
+        )
+        payload_mtime_ns = (
+            int(metadata["payload_mtime_ns"])
+            if metadata.get("payload_mtime_ns") is not None
+            else None
+        )
         with self._connect() as conn:
             conn.execute(
                 """
@@ -6511,11 +6760,13 @@ class SessionBankColdTier:
                     session_id, snapshot_epoch, mtp_snapshot_epoch, capabilities_json,
                     block_size, block_hashes_json, entry_dir, nbytes,
                     logical_nbytes, physical_nbytes, deduped_nbytes,
-                    created_at_s, last_access_s, hits, format_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at_s, last_access_s, hits, format_version,
+                    has_recurrent, gdn_boundary_positions_json,
+                    gdn_boundary_hidden_positions_json, payload_mtime_ns
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    metadata["entry_id"],
+                    entry_id,
                     metadata["token_hash"],
                     int(metadata["prefix_len"]),
                     json.dumps(metadata["token_ids"], separators=(",", ":")),
@@ -6542,6 +6793,21 @@ class SessionBankColdTier:
                     time.time(),
                     0,
                     COLD_TIER_FORMAT_VERSION,
+                    1 if has_rec else 0,
+                    json.dumps(all_bpos, separators=(",", ":")),
+                    json.dumps(hid_bpos, separators=(",", ":")),
+                    payload_mtime_ns,
+                ),
+            )
+        if payload_mtime_ns is not None:
+            self._store_boundary_index(
+                entry_id,
+                payload_mtime_ns,
+                (
+                    has_rec,
+                    tuple(all_bpos),
+                    tuple(hid_bpos),
+                    metadata.get("mtp_snapshot_epoch") is not None,
                 ),
             )
 

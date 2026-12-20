@@ -2973,11 +2973,18 @@ def compute_ple_aware_bank_ceiling_bytes(
     bank_total_bytes: int,
     ple_headroom_bytes: int,
     available_bytes: int | None = None,
+    resident_footprint_bytes: int | None = None,
+    memory_limit_bytes: int | None = None,
     total_ram_bytes: int | None = None,
     model_weights_bytes: int = 0,
     min_floor_bytes: int = 512 * 1024**2,
 ) -> int:
-    """Tighten SessionBank RAM ceiling to preserve OS file-cache headroom for streamed PLE."""
+    """Tighten SessionBank RAM ceiling to preserve OS file-cache headroom for streamed PLE.
+
+    Uses process physical footprint (``resident_footprint_bytes``) against the real
+    RAM/memory-limit envelope when provided because macOS ``available_bytes`` counts
+    purgeable PLE file-cache pages as available and misses PLE starvation storms.
+    """
     cap = max(1, int(base_ceiling_bytes))
     reserve = max(0, int(ple_headroom_bytes or 0))
     if reserve <= 0:
@@ -2995,6 +3002,26 @@ def compute_ple_aware_bank_ceiling_bytes(
             int(total_ram_bytes) - int(model_weights_bytes) - reserve - os_reserve,
         )
         cap = min(cap, static_cap)
+    if resident_footprint_bytes is not None and int(resident_footprint_bytes) > 0:
+        envelopes: list[int] = []
+        if (
+            memory_limit_bytes is not None
+            and not isinstance(memory_limit_bytes, bool)
+            and int(memory_limit_bytes) > 0
+        ):
+            envelopes.append(int(memory_limit_bytes))
+        if (
+            total_ram_bytes is not None
+            and not isinstance(total_ram_bytes, bool)
+            and int(total_ram_bytes) > 0
+        ):
+            fp_os_reserve = min(36 * gib, max(8 * gib, int(int(total_ram_bytes) * 0.28)))
+            envelopes.append(max(0, int(total_ram_bytes) - fp_os_reserve))
+        if envelopes:
+            fp_ceiling = max(0, min(envelopes) - reserve - 2 * gib)
+            fp_margin = fp_ceiling - int(resident_footprint_bytes)
+            fp_cap = max(floor, int(bank_total_bytes) + fp_margin)
+            cap = min(cap, fp_cap)
     if available_bytes is not None:
         # Keep available_bytes (free + file_backed) >= ple_headroom_bytes + 2 GiB
         # so file_backed_bytes stays comfortably above the streamed PLE table.
@@ -3322,6 +3349,22 @@ class SessionBank:
 
     def __len__(self) -> int:
         return len(self._entries)
+
+    def has_resident_prefix(self, token_ids: Sequence[int]) -> bool:
+        """True when an exact or covering RAM-resident snapshot already covers ``token_ids``."""
+        prefix = tuple(int(t) for t in token_ids)
+        if not prefix:
+            return False
+        if prefix in self._entries:
+            return True
+        plen = len(prefix)
+        for key, entry in list(self._entries.items()):
+            if len(key) >= plen and key[:plen] == prefix:
+                if not getattr(entry, "has_recurrent", False):
+                    return True
+                if entry.recurrent_boundary_at_or_below(plen) is not None:
+                    return True
+        return False
 
     @property
     def total_nbytes(self) -> int:
@@ -5451,6 +5494,23 @@ class SessionBank:
             "exact_length": int(exact_len) == len(tokens),
         }
 
+    @property
+    def cold_tier_epoch(self) -> int:
+        """Monotonic epoch of the backing SSD cold tier (bumps only on cold commit/evict)."""
+        cold = self.cold_tier
+        if cold is None:
+            return 0
+        gen = getattr(cold, "store_generation", None)
+        if isinstance(gen, int):
+            return gen
+        gen_fn = getattr(cold, "_generation_now", None)
+        if callable(gen_fn):
+            try:
+                return int(gen_fn())
+            except Exception:
+                return 0
+        return 0
+
     def plan_restore(
         self,
         token_ids: list[int] | tuple[int, ...] | None,
@@ -5477,6 +5537,8 @@ class SessionBank:
         block_size: int = DEFAULT_PREFIX_BLOCK_SIZE,
         block_min_matched_tokens: int = DEFAULT_BLOCK_PREFIX_MIN_MATCH_TOKENS,
         allow_block_prefix: bool = True,
+        cow_reuse_tokens: int = 0,
+        min_partial_remaining_tokens: int = 0,
     ) -> dict[str, Any]:
         """Compare usable RAM vs SSD (full and partial) restore positions
         BEFORE consuming any lease or reading any SSD tensor blobs.
@@ -5551,12 +5613,18 @@ class SessionBank:
                 require_block_draft_ring=require_block_draft_ring,
                 has_runtime_block_draft_ring=has_runtime_block_draft_ring,
             )
-            if near_prefix and block_prefix_restore_enabled():
+            ram_or_cow_reuse = max(ram_reuse, max(0, int(cow_reuse_tokens or 0)))
+            remaining_after_ram = max(0, len(token_ids) - ram_or_cow_reuse)
+            skip_partial_small_tail = (
+                int(min_partial_remaining_tokens or 0) > 0
+                and remaining_after_ram < int(min_partial_remaining_tokens)
+            )
+            if near_prefix and not skip_partial_small_tail and block_prefix_restore_enabled():
                 partial_probe = getattr(
                     self.cold_tier, "best_partial_prefix_metadata", None
                 )
                 partial_floor = max(
-                    ram_reuse + 1,
+                    ram_or_cow_reuse + 1,
                     int(ssd_full["restore_point"]) + 1 if ssd_full is not None else 0,
                 )
                 if callable(partial_probe) and partial_floor < len(token_ids):

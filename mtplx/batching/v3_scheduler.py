@@ -141,6 +141,12 @@ _MAX_PROPORTIONAL_PREFILL_TIME_SHARE: float = 0.80
 #: Combined stall budget (prefill + restore margin + wide decode round) on sparse
 #: MoE when decode rounds are wide, leaving >=20 ms hardware headroom below 250 ms.
 _WIDE_DECODE_COMBINED_STALL_BUDGET_S: float = 0.225
+#: Burst packed-prefill step ceiling (s) for wide concurrent waves (B > 24 with
+#: >= 4 waiting prefillers): pays ONE shared ~50 ms MoE weight-read floor across
+#: 1,024-2,048 packed tokens (~180-320 ms) instead of 8-16 serial B=1 chunks.
+_BURST_PACKED_STEP_BUDGET_S: float = 0.320
+_BURST_PACKED_MIN_WAITING: int = 4
+_BURST_PACKED_WIDE_CONCURRENCY: int = 24
 _WIDE_DECODE_MIN_DECODERS: int = 8
 _WIDE_DECODE_MIN_ROUND_S: float = 0.055
 _WIDE_DECODE_DEFAULT_RESTORE_MARGIN_S: float = 0.050
@@ -734,6 +740,7 @@ class PackedPrefillBatch:
     step_budget_s: float = 0.0
     est_restore_s: float = 0.0
     min_chunk_tokens: int = 1
+    per_slot_token_cap: int = 0
     estimate_compute_s: Callable[[int, int], float] | None = None
     max_tokens_for_budget: Callable[[float, int], int] | None = None
 
@@ -2068,6 +2075,10 @@ class V3SchedulerStats:
     ttft_samples_s: list[float] = field(default_factory=list)
 
     @property
+    def packed_prefill_slots_total(self) -> int:
+        return self.packed_prefill_slots
+
+    @property
     def mean_batch_size(self) -> float:
         if self.microbatches_executed <= 0:
             return 0.0
@@ -2116,6 +2127,7 @@ class V3SchedulerStats:
             "prefill_chunks": self.prefill_chunks,
             "packed_prefill_batches": self.packed_prefill_batches,
             "packed_prefill_slots": self.packed_prefill_slots,
+            "packed_prefill_slots_total": self.packed_prefill_slots,
             "packed_prefill_tokens": self.packed_prefill_tokens,
             "prefill_stall_overruns": self.prefill_stall_overruns,
             "max_active_decode_prefill_chunk_s": round(self.max_active_decode_prefill_chunk_s, 6),
@@ -5389,6 +5401,7 @@ class V3ContinuousScheduler:
             has_cap = getattr(self.hooks, "has_ssd_prefetch_capacity", None)
             if callable(has_cap) and not bool(has_cap()):
                 return
+            has_neg_probe = getattr(self.hooks, "slot_has_cached_ssd_negative_probe", None)
             fresh_candidates = [
                 s
                 for s in self._prefill
@@ -5399,9 +5412,12 @@ class V3ContinuousScheduler:
                 and not _slot_is_multimodal(s)
                 and s not in queued_waiters
                 and not (isinstance(s.metadata, Mapping) and s.metadata.get("_ssd_prefetch_checked"))
+                and not (callable(has_neg_probe) and bool(has_neg_probe(s)))
             ]
             candidates = (queued_waiters + fresh_candidates)[:4]
         for cand in candidates:
+            if callable(has_cap) and not bool(has_cap()):
+                break
             try:
                 prefetch_fn(cand)
             except Exception:
@@ -5430,11 +5446,27 @@ class V3ContinuousScheduler:
                 return False
             if _slot_is_multimodal(slot):
                 return False
-            # Keep every unpublished prefix leader on the single-slot path through
-            # publication (including after a restore yield) so leader completion,
-            # failure, and cancellation always wake waiting followers.
+            # Only keep an unpublished prefix leader on the single-slot path when
+            # followers are actively waiting on it OR when COW prefix publication
+            # needs to build/publish its shared prefix checkpoint first. Unique
+            # Turn-1/Turn-2 requests (0 followers, no unreached COW boundary) are
+            # registered as 0-follower leaders by prefix coalescing and MUST pack
+            # freely (their prefix_ticket is completed/cancelled in
+            # _run_packed_prefill_batch).
             if slot.is_prefix_leader and not slot.prefix_published:
-                return False
+                waiters = (
+                    self.prefix_waiter.follower_count(slot.prefix_key)
+                    if slot.prefix_key is not None
+                    else 0
+                )
+                if waiters > 0:
+                    return False
+                if (
+                    self.config.enable_cow_prefix
+                    and 0 < slot.shared_prefix_tokens < slot.prompt_len
+                    and slot.prompt_tokens_done < slot.shared_prefix_tokens
+                ):
+                    return False
             return True
 
         if not _is_packable(primary_slot):
@@ -5443,9 +5475,32 @@ class V3ContinuousScheduler:
         live_prefill = [s for s in self._prefill if _is_packable(s)]
         if len(live_prefill) < 2:
             return None
+        has_ext = self._has_external_decode_locked() if has_live_decoders else False
+        n_v3 = 0
+        if has_live_decoders and self._decode_ready:
+            now = self.clock()
+            n_v3 = sum(
+                1
+                for s in self._decode_ready
+                if self._is_decode_slot_runnable_locked(s, now)
+            )
+        total_concurrency = n_v3 + len(live_prefill)
+        wide_burst = bool(
+            has_live_decoders
+            and not has_ext
+            and total_concurrency > _BURST_PACKED_WIDE_CONCURRENCY
+        )
+        multi_agent_burst = bool(
+            wide_burst
+            or (
+                has_live_decoders
+                and not has_ext
+                and len(live_prefill) >= _BURST_PACKED_MIN_WAITING
+            )
+        )
         eligible = (
             list(self._eligible_prefill_candidates_locked(live_prefill, has_live_decode=has_live_decoders))
-            if has_live_decoders
+            if (has_live_decoders and not multi_agent_burst)
             else live_prefill
         )
         pack_pool = [s for s in eligible if _is_packable(s)]
@@ -5454,19 +5509,45 @@ class V3ContinuousScheduler:
         if len(pack_pool) < 2:
             return None
 
-        # Order: primary_slot first, then ready peers ahead of SSD-pending peers by priority/SRPT.
+        def _slot_ready_for_compute(s: V3Slot) -> bool:
+            return bool(s.prompt_tokens_done > 0 or s.warm_restore_yielded)
+
+        def _slot_ssd_pending(s: V3Slot) -> bool:
+            return bool(isinstance(s.metadata, Mapping) and s.metadata.get("_ssd_prefetch_pending"))
+
+        # Order: already-restored peers ahead of unrestored peers (and SSD-pending last)
+        # so multi-slot compute packs at 0 ms restore overhead instead of stalling behind
+        # an unrestored slot's warm-restore yield.
+        primary_prio = self._eff_prio_locked(primary_slot)
         peers = [s for s in pack_pool if s is not primary_slot]
         peers.sort(
             key=lambda s: (
-                bool(isinstance(s.metadata, Mapping) and s.metadata.get("_ssd_prefetch_pending")),
+                _slot_ssd_pending(s),
+                not _slot_ready_for_compute(s),
                 -self._eff_prio_locked(s),
                 self._eff_rem_locked(s),
                 s.submitted_s,
                 s.slot_id,
             )
         )
+        ordered_candidates = [primary_slot, *peers]
+        if not _slot_ready_for_compute(primary_slot) and not _slot_ssd_pending(primary_slot):
+            ready_same_or_higher = [
+                s
+                for s in peers
+                if _slot_ready_for_compute(s)
+                and not _slot_ssd_pending(s)
+                and self._eff_prio_locked(s) >= primary_prio
+            ]
+            if len(ready_same_or_higher) >= 2:
+                promoted_ids = {int(s.slot_id) for s in ready_same_or_higher}
+                ordered_candidates = [
+                    *ready_same_or_higher,
+                    primary_slot,
+                    *(s for s in peers if int(s.slot_id) not in promoted_ids),
+                ]
         max_slots = 16 if has_live_decoders else 32
-        chosen_slots = tuple([primary_slot, *peers][:max_slots])
+        chosen_slots = tuple(ordered_candidates[:max_slots])
         if len(chosen_slots) < 2:
             return None
 
@@ -5486,18 +5567,15 @@ class V3ContinuousScheduler:
             total_budget = upper_packed
             adaptive_cap = 0
         else:
-            # Share one elapsed-time budget across preparation, exact hits,
-            # predicted packed compute, and the active decode round so live
-            # decoders stay below the 250 ms pause limit.
-            has_ext = self._has_external_decode_locked()
-            n_v3 = 0
-            if self._decode_ready:
-                now = self.clock()
-                n_v3 = sum(
-                    1
-                    for s in self._decode_ready
-                    if self._is_decode_slot_runnable_locked(s, now)
-                )
+            # Share ONE fixed MoE weight-read floor across K packed slots while
+            # matching the pacing regime to concurrency:
+            # - Low concurrency (<= 3 waiting) or external solo decoder: strict
+            #   low-stutter pacing (p95 <= 80 ms, 0 freezes >= 250 ms).
+            # - Moderate burst (>= 4 waiting, total <= 24): full < 225 ms combined
+            #   budget (lifts off single-slot target_s while staying < 250 ms).
+            # - Wide wave (>= 4 waiting, total > 24, e.g. B=32/48/64): 320 ms
+            #   packed step budget so 4..16 slots pack 1,024-2,048 tokens with 1x
+            #   MoE read instead of collapsing into serial B=1 chunks.
             v3_rd = float(self._last_decode_time_s) if n_v3 > 0 else 0.0
             if n_v3 >= _WIDE_DECODE_MIN_DECODERS and v3_rd <= 0.0:
                 v3_rd = _WIDE_DECODE_MIN_ROUND_S
@@ -5505,8 +5583,14 @@ class V3ContinuousScheduler:
             dec_rd = (v3_rd + 2.0 * ext_rd) if (n_v3 > 0 and has_ext) else max(v3_rd, ext_rd)
             target_s = float(self.config.active_decode_target_stall_s)
             wide_budget_s = max(0.0, _WIDE_DECODE_COMBINED_STALL_BUDGET_S - dec_rd)
-            if target_s > 0.0:
-                step_budget_s = min(target_s, wide_budget_s)
+            waiting_pack_count = len(pack_pool)
+            if wide_burst:
+                step_budget_s = max(wide_budget_s, _BURST_PACKED_STEP_BUDGET_S)
+            elif has_ext or waiting_pack_count < _BURST_PACKED_MIN_WAITING:
+                if target_s > 0.0:
+                    step_budget_s = min(target_s, wide_budget_s)
+                else:
+                    step_budget_s = wide_budget_s
             else:
                 step_budget_s = wide_budget_s
             fixed_s = max(0.0, float(self._ewma_prefill_fixed_s))
@@ -5567,6 +5651,14 @@ class V3ContinuousScheduler:
             estimate_compute_fn = _estimate_compute_s
             max_tokens_fn = _max_tokens_for_budget
 
+        # Fair per-slot slice cap prevents slot 0 from swallowing total_budget and
+        # collapsing the batch to a serial B=1 fallback while still allowing short
+        # suffixes to finish cleanly inside the packed batch.
+        per_slot_cap = 0
+        if len(chosen_slots) >= 2 and total_budget >= 64:
+            target_k = min(len(chosen_slots), 4 if total_budget >= 512 else 2)
+            per_slot_cap = max(32, int(total_budget) // max(2, int(target_k)))
+
         batch_n = len(chosen_slots)
         contexts: list[RoundContext] = []
         for s in chosen_slots:
@@ -5611,6 +5703,7 @@ class V3ContinuousScheduler:
             step_budget_s=float(step_budget_s),
             est_restore_s=float(est_restore_s),
             min_chunk_tokens=int(min_chunk_tokens),
+            per_slot_token_cap=int(per_slot_cap),
             estimate_compute_s=estimate_compute_fn,
             max_tokens_for_budget=max_tokens_fn,
         )
@@ -5641,6 +5734,8 @@ class V3ContinuousScheduler:
             _detach_exception_traceback(exc)
             fail_now = self.clock()
             terminals_err: list[V3Slot] = []
+            cancel_leader_tickets_err: list[PrefixWaitTicket] = []
+            fail_leader_tickets_err: list[PrefixWaitTicket] = []
             with self._lock:
                 if self._has_any_active_decoder_locked():
                     dt_err = max(0.0, fail_now - started)
@@ -5657,6 +5752,12 @@ class V3ContinuousScheduler:
                         if int(s.slot_id) >= 0 and s not in self._pending_slot_releases:
                             self._pending_slot_releases.append(s)
                     elif s.cancel_event.is_set():
+                        if (
+                            s.is_prefix_leader
+                            and not s.prefix_published
+                            and s.prefix_ticket is not None
+                        ):
+                            cancel_leader_tickets_err.append(s.prefix_ticket)
                         self._release_active_slot_locked(
                             s,
                             phase=RequestPhase.CANCELLED,
@@ -5665,6 +5766,12 @@ class V3ContinuousScheduler:
                         )
                         terminals_err.append(s)
                     else:
+                        if (
+                            s.is_prefix_leader
+                            and not s.prefix_published
+                            and s.prefix_ticket is not None
+                        ):
+                            fail_leader_tickets_err.append(s.prefix_ticket)
                         s.error = exc
                         self._release_active_slot_locked(
                             s,
@@ -5673,12 +5780,20 @@ class V3ContinuousScheduler:
                             now=fail_now,
                         )
                         terminals_err.append(s)
+            for ticket in cancel_leader_tickets_err:
+                self.prefix_waiter.cancel_leader(ticket, reason="leader_cancelled")
+            for ticket in fail_leader_tickets_err:
+                self.prefix_waiter.fail_leader(ticket, exc, promote_next=True)
             if terminals_err:
                 self._notify_terminals(terminals_err)
             return True
 
         ended = self.clock()
         terminals: list[V3Slot] = []
+        cancel_leader_tickets: list[PrefixWaitTicket] = []
+        publish_leader_calls: list[
+            tuple[V3Slot, PrefixWaitTicket, Sequence[Any], Mapping[str, Any] | None, int]
+        ] = []
         settled_work = False
         with self._lock:
             dt = max(0.0, ended - started)
@@ -5769,6 +5884,12 @@ class V3ContinuousScheduler:
                         self._pending_slot_releases.append(s)
                 elif s.cancel_event.is_set() or res.stop_reason == StopReason.CANCELLED:
                     s.cancel_event.set()
+                    if (
+                        s.is_prefix_leader
+                        and not s.prefix_published
+                        and s.prefix_ticket is not None
+                    ):
+                        cancel_leader_tickets.append(s.prefix_ticket)
                     self._release_active_slot_locked(
                         s,
                         phase=RequestPhase.CANCELLED,
@@ -5776,16 +5897,56 @@ class V3ContinuousScheduler:
                         now=ended,
                     )
                     terminals.append(s)
-                elif res.finished:
-                    s.stop_reason = res.stop_reason
-                    self._remove_from_phase_queues_locked(s)
-                    s.phase = RequestPhase.POSTCOMMIT
-                    self._postcommit.append(s)
-                elif res.done_prefill or s.remaining_prefill_tokens == 0:
-                    self._remove_from_phase_queues_locked(s)
-                    s.phase = RequestPhase.DECODE_READY
-                    s.last_decode_s = ended
-                    self._decode_ready.append(s)
+                else:
+                    if (
+                        not is_restore_yield
+                        and not is_ssd_pending_yield
+                        and s.is_prefix_leader
+                        and not s.prefix_published
+                        and s.prefix_ticket is not None
+                        and s.prompt_tokens_done >= s.shared_prefix_tokens
+                    ):
+                        s.prefix_published = True
+                        page_size = self.config.page_size_tokens
+                        n_pages = (
+                            (s.shared_prefix_tokens + page_size - 1) // page_size
+                            if s.shared_prefix_tokens > 0
+                            else 0
+                        )
+                        if res.prefix_page_payloads is not None:
+                            payloads: Sequence[Any] = res.prefix_page_payloads
+                        elif self._driver_manages_cow_cursor():
+                            payloads = ()
+                        elif s.cow_view is not None:
+                            payloads = [
+                                s.cow_view.read_page(i)
+                                if i < s.cow_view.total_page_count
+                                else bytes(page_size)
+                                for i in range(n_pages)
+                            ]
+                        else:
+                            payloads = [bytes(page_size) for _ in range(n_pages)]
+                        vis_epoch = self._visibility_epoch
+                        self._visibility_epoch += 1
+                        publish_leader_calls.append(
+                            (
+                                s,
+                                s.prefix_ticket,
+                                payloads,
+                                res.prefix_aux_snapshot,
+                                vis_epoch,
+                            )
+                        )
+                    if res.finished:
+                        s.stop_reason = res.stop_reason
+                        self._remove_from_phase_queues_locked(s)
+                        s.phase = RequestPhase.POSTCOMMIT
+                        self._postcommit.append(s)
+                    elif res.done_prefill or s.remaining_prefill_tokens == 0:
+                        self._remove_from_phase_queues_locked(s)
+                        s.phase = RequestPhase.DECODE_READY
+                        s.last_decode_s = ended
+                        self._decode_ready.append(s)
 
             if computed_slots >= 2:
                 self.stats.packed_prefill_batches += 1
@@ -5841,6 +6002,31 @@ class V3ContinuousScheduler:
 
         if settled_work:
             progress_heartbeat.tick()
+        for ticket in cancel_leader_tickets:
+            self.prefix_waiter.cancel_leader(ticket, reason="leader_cancelled")
+        for s_pub, leader_ticket, payloads, aux_snap, vis_epoch in publish_leader_calls:
+            published_ckpt = self.prefix_waiter.complete_leader(
+                leader_ticket,
+                page_payloads=payloads,
+                page_size_tokens=self.config.page_size_tokens,
+                aux_snapshot=aux_snap,
+                visibility_epoch=vis_epoch,
+                defer_coalesce_credit=self._driver_manages_cow_cursor(),
+            )
+            if published_ckpt is not None:
+                with self._lock:
+                    if (
+                        not s_pub.is_terminal
+                        and s_pub.request_id in self._active
+                        and s_pub.phase != RequestPhase.POSTCOMMIT
+                    ):
+                        leader_lease = self.cow_store.acquire_lease_for_checkpoint(
+                            published_ckpt,
+                            slot_id=s_pub.slot_id,
+                            generation=s_pub.generation,
+                        )
+                        s_pub.metadata["_published_cow_lease"] = leader_lease
+                        s_pub.metadata["_published_cow_checkpoint"] = published_ckpt
         if terminals:
             self._notify_terminals(terminals)
         return True
@@ -7748,6 +7934,13 @@ class Qwen4ConcurrentBatchCoordinator:
         if callable(fn):
             return bool(fn())
         return True
+
+    def slot_has_cached_ssd_negative_probe(self, slot: V3Slot) -> bool:
+        owner = getattr(self._prefill_fn, "__self__", None)
+        fn = getattr(owner, "slot_has_cached_ssd_negative_probe", None)
+        if callable(fn):
+            return bool(fn(slot))
+        return False
 
     def active_paged_pool_cap(self) -> int:
         owner = getattr(self._prefill_fn, "__self__", None)

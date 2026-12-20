@@ -4987,11 +4987,29 @@ def _apply_ple_file_cache_headroom_to_bank(
                 avail_bytes = int(sys_mem.available_bytes)
         except Exception:
             avail_bytes = None
+        fp_bytes: int | None = None
+        try:
+            fp_val = phys_footprint_bytes()
+            if isinstance(fp_val, int) and fp_val > 0:
+                fp_bytes = int(fp_val)
+        except Exception:
+            fp_bytes = None
+        caps = getattr(state, "metal_memory_caps", None)
+        mem_limit_val = (
+            caps.get("memory_limit_bytes") if isinstance(caps, Mapping) else None
+        )
+        mem_limit_bytes = (
+            int(mem_limit_val)
+            if isinstance(mem_limit_val, int) and not isinstance(mem_limit_val, bool) and mem_limit_val > 0
+            else None
+        )
         return compute_ple_aware_bank_ceiling_bytes(
             base_cap,
             bank_total_bytes=int(getattr(bank_obj, "total_nbytes", 0) or 0),
             ple_headroom_bytes=reserve,
             available_bytes=avail_bytes,
+            resident_footprint_bytes=fp_bytes,
+            memory_limit_bytes=mem_limit_bytes,
             total_ram_bytes=total_ram_bytes,
             model_weights_bytes=int(model_weights_bytes or 0),
         )
@@ -36837,6 +36855,7 @@ class _Qwen4BatchedExecutionDriver:
         self.cow_materialize_skipped_headroom: int = 0
         self._prefetch_lock = threading.Lock()
         self._ssd_prefetch_inflight: dict[int, _Qwen4BatchedExecutionDriver._SsdPrefetchTicket] = {}
+        self._ssd_prefetch_neg_cache: dict[int, tuple[int, int]] = {}
         self._ssd_prefetch_executor: Any = None
         self._ssd_prefetch_max_inflight: int = 4
         self._ssd_prefetch_timeout_s: float = 10.0
@@ -36871,6 +36890,45 @@ class _Qwen4BatchedExecutionDriver:
     def has_ssd_prefetch_capacity(self) -> bool:
         with self._prefetch_lock:
             return len(self._ssd_prefetch_inflight) < int(self._ssd_prefetch_max_inflight)
+
+    @staticmethod
+    def _cold_tier_epoch_for_bank(bank: Any | None) -> int:
+        if bank is None:
+            return 0
+        epoch = getattr(bank, "cold_tier_epoch", None)
+        if isinstance(epoch, int):
+            return epoch
+        cold = getattr(bank, "cold_tier", None)
+        if cold is None:
+            return 0
+        gen = getattr(cold, "store_generation", None)
+        if isinstance(gen, int):
+            return gen
+        gen_fn = getattr(cold, "_generation_now", None)
+        if callable(gen_fn):
+            try:
+                return int(gen_fn())
+            except Exception:
+                return 0
+        return 0
+
+    @property
+    def packed_prefill_slots_total(self) -> int:
+        return int(self.packed_prefill_slots)
+
+    def slot_has_cached_ssd_negative_probe(self, slot: Any) -> bool:
+        if slot is None:
+            return False
+        lock = getattr(self, "_prefetch_lock", None)
+        neg_cache = getattr(self, "_ssd_prefetch_neg_cache", None)
+        if lock is None or not neg_cache:
+            return False
+        bank = self._resolve_session_bank(slot)
+        cold_epoch = self._cold_tier_epoch_for_bank(bank)
+        sid = int(slot.slot_id)
+        slot_gen = int(getattr(slot, "generation", 0) or 0)
+        with lock:
+            return neg_cache.get(sid) == (slot_gen, cold_epoch)
 
     def _release_donor_hold_for_slot(self, slot_id: int) -> None:
         lock = getattr(self, "_lock", None)
@@ -36971,6 +37029,9 @@ class _Qwen4BatchedExecutionDriver:
         live = slot if slot is not None else getattr(self, "_live_slots", {}).get(sid)
         meta = getattr(live, "metadata", None) if live is not None else None
         with lock:
+            neg_cache = getattr(self, "_ssd_prefetch_neg_cache", None)
+            if neg_cache is not None:
+                neg_cache.pop(sid, None)
             ticket = inflight.pop(sid, None)
             if ticket is None:
                 return False
@@ -36990,6 +37051,9 @@ class _Qwen4BatchedExecutionDriver:
         with self._prefetch_lock:
             tickets = list(self._ssd_prefetch_inflight.values())
             self._ssd_prefetch_inflight.clear()
+            neg_cache = getattr(self, "_ssd_prefetch_neg_cache", None)
+            if neg_cache is not None:
+                neg_cache.clear()
             for ticket in tickets:
                 ticket.cancelled.set()
                 ticket.clear()
@@ -37202,6 +37266,14 @@ class _Qwen4BatchedExecutionDriver:
             if isinstance(meta, dict):
                 meta["_ssd_prefetch_checked"] = True
             return False
+        sid = int(slot.slot_id)
+        slot_gen = int(getattr(slot, "generation", 0) or 0)
+        # Check inflight capacity & duplicate ticket BEFORE touching SessionBank / cold_tier!
+        with self._prefetch_lock:
+            if sid in self._ssd_prefetch_inflight:
+                return False
+            if len(self._ssd_prefetch_inflight) >= int(self._ssd_prefetch_max_inflight):
+                return False
         bank = self._resolve_session_bank(slot)
         runtime = getattr(self.state, "runtime", None)
         if bank is None or runtime is None:
@@ -37216,12 +37288,32 @@ class _Qwen4BatchedExecutionDriver:
             if isinstance(meta, dict):
                 meta["_ssd_prefetch_checked"] = True
             return False
+        cold_epoch = self._cold_tier_epoch_for_bank(bank)
+        neg_cache = getattr(self, "_ssd_prefetch_neg_cache", None)
+        if neg_cache is None:
+            neg_cache = self._ssd_prefetch_neg_cache = {}
+        with self._prefetch_lock:
+            if neg_cache.get(sid) == (slot_gen, cold_epoch):
+                return False
         keys = self._v3_slot_prompt_bank_keys(slot)
         n = len(keys)
         if n <= 0:
             if isinstance(meta, dict):
                 meta["_ssd_prefetch_checked"] = True
             return False
+        cow_floor = int((meta or {}).get("_cow_pending_prefix_tokens", 0) or 0)
+        cow_view = getattr(slot, "cow_view", None)
+        cow_lease = getattr(cow_view, "lease", None) if cow_view is not None else None
+        if cow_lease is not None and not getattr(cow_lease, "released", True):
+            cow_ckpt = getattr(cow_lease, "checkpoint", None)
+            if cow_ckpt is not None:
+                cow_floor = max(cow_floor, int(getattr(cow_ckpt, "prefix_tokens", 0) or 0))
+        cow_floor_fn = getattr(self, "_slot_cow_prefix_floor", None)
+        if callable(cow_floor_fn):
+            try:
+                cow_floor = max(cow_floor, int(cow_floor_fn(slot) or 0))
+            except Exception:
+                pass
         identity = self._session_bank_identity(slot)
         lookup_identity = dict(identity)
         if (
@@ -37230,14 +37322,17 @@ class _Qwen4BatchedExecutionDriver:
         ):
             lookup_identity["kv_layout"] = "token_major"
         near_allowed = self._v3_near_prefix_restore_allowed()
+        allow_partial_probe = bool(near_allowed and (n - cow_floor) >= 256)
         model_path = str(getattr(runtime, "model_path", "") or "")
         mtp_enabled = bool(getattr(runtime, "mtp_enabled", True))
         sp_kw: dict[str, Any] = {
             "runtime": runtime,
             "model_path": model_path,
             "mtp_enabled": mtp_enabled,
-            "near_prefix": near_allowed,
-            "allow_block_prefix": near_allowed,
+            "near_prefix": allow_partial_probe,
+            "allow_block_prefix": allow_partial_probe,
+            "cow_reuse_tokens": cow_floor,
+            "min_partial_remaining_tokens": 256,
             "require_mtp_history": False,
             **lookup_identity,
         }
@@ -37249,7 +37344,8 @@ class _Qwen4BatchedExecutionDriver:
         except Exception:
             return False
         ram_reuse = int(sp.get("ram_reuse_tokens") or 0)
-        cow_floor = int((meta or {}).get("_cow_pending_prefix_tokens", 0) or 0)
+        ram_or_cow_reuse = max(ram_reuse, cow_floor)
+        remaining_after_ram = max(0, n - ram_or_cow_reuse)
         ssd_full_meta = sp.get("ssd_full")
         cold_exact_len = (
             int(ssd_full_meta.get("restore_point") or 0)
@@ -37263,7 +37359,7 @@ class _Qwen4BatchedExecutionDriver:
         )
         cold_partial_len = 0
         cold_partial_id: str | None = None
-        if near_allowed:
+        if allow_partial_probe and remaining_after_ram >= 256:
             ssd_partial_meta = sp.get("ssd_partial")
             if isinstance(ssd_partial_meta, Mapping):
                 cold_partial_len = int(ssd_partial_meta.get("restore_point") or 0)
@@ -37274,7 +37370,6 @@ class _Qwen4BatchedExecutionDriver:
         ram_src = sp.get("ram_source")
         if ram_src is not None and getattr(ram_src, "token_ids", None):
             plan_donor_keys.add(tuple(int(t) for t in ram_src.token_ids))
-        sid = int(slot.slot_id)
 
         def _finish_proactive_ticket(
             started_ticket: _Qwen4BatchedExecutionDriver._SsdPrefetchTicket | None,
@@ -37285,19 +37380,27 @@ class _Qwen4BatchedExecutionDriver:
                     self._cancel_ssd_prefetch(sid, slot=slot)
                     self._release_donor_hold_for_slot(sid)
                     return False
+                with self._prefetch_lock:
+                    neg_cache.pop(sid, None)
                 if plan_donor_keys:
                     with self._lock:
                         existing_holds = set(self._active_donor_holds.get(sid) or ())
                     self._set_donor_hold_for_slot(sid, bank, existing_holds | plan_donor_keys)
                 if isinstance(meta, dict):
                     meta["_ssd_prefetch_checked"] = True
+                    meta.pop("_ssd_prefetch_neg_epoch", None)
                 return True
             if status in ("cancelled", "error"):
                 self._release_donor_hold_for_slot(sid)
             return False
 
         best_non_partial = max(ram_reuse, cold_exact_len, cow_floor)
-        if near_allowed and cold_partial_len > best_non_partial and n > 1:
+        if (
+            allow_partial_probe
+            and remaining_after_ram >= 256
+            and cold_partial_len > best_non_partial
+            and n > 1
+        ):
             prep_near = getattr(bank, "prepare_cold_near_prefetch", None)
             if callable(prep_near):
                 block_sz = max(1, int(getattr(bank, "prefix_block_size", 256) or 256))
@@ -37354,8 +37457,10 @@ class _Qwen4BatchedExecutionDriver:
                         min_restore=cold_floor,
                     )
                     return _finish_proactive_ticket(ticket, st)
+        with self._prefetch_lock:
+            neg_cache[sid] = (slot_gen, cold_epoch)
         if isinstance(meta, dict):
-            meta["_ssd_prefetch_checked"] = True
+            meta["_ssd_prefetch_neg_epoch"] = cold_epoch
         return False
 
     @property
@@ -42100,7 +42205,38 @@ class _Qwen4BatchedExecutionDriver:
                 return False
             return True
 
+        shared_cow_resident = False
+        if live_b >= 8 and slot_ref is not None:
+            shared_len = 0
+            cow_view = getattr(slot_ref, "cow_view", None)
+            lease = getattr(cow_view, "lease", None) if cow_view is not None else None
+            ckpt = (
+                getattr(lease, "checkpoint", None)
+                if (lease is not None and not getattr(lease, "released", True))
+                else None
+            )
+            if ckpt is not None:
+                shared_len = int(getattr(ckpt, "prefix_tokens", 0) or 0)
+            if shared_len <= 0:
+                shared_len = int(getattr(slot_ref, "shared_prefix_tokens", 0) or 0)
+            prompt_ids = getattr(slot_ref, "prompt_ids", None)
+            if shared_len > 0 and prompt_ids is not None and len(prompt_ids) >= shared_len:
+                has_res_fn = getattr(bank, "has_resident_prefix", None)
+                if callable(has_res_fn):
+                    try:
+                        shared_cow_resident = bool(has_res_fn(prompt_ids[:shared_len]))
+                    except Exception:
+                        shared_cow_resident = False
+                else:
+                    entries_map = getattr(bank, "_entries", None)
+                    if isinstance(entries_map, Mapping):
+                        shared_cow_resident = (
+                            tuple(int(t) for t in prompt_ids[:shared_len]) in entries_map
+                        )
+
         if eff_cap > 0 and (cur_bank + est_bytes) > eff_cap:
+            if shared_cow_resident:
+                return False
             if not _shed_idle_bank(max(0, eff_cap - est_bytes)):
                 return False
             cur_bank = int(getattr(bank, "total_nbytes", 0) or 0)
@@ -42118,6 +42254,63 @@ class _Qwen4BatchedExecutionDriver:
                 sys_mem = _read_system_memory()
             except Exception:
                 sys_mem = None
+            # Gate on real process physical footprint + projected materialization + PLE
+            # headroom against the real RAM/memory-limit envelope (NOT macOS available_bytes
+            # alone, which falsely counts purgeable PLE file-cache pages as available).
+            caps = getattr(self.state, "metal_memory_caps", None)
+            caps_map = caps if isinstance(caps, Mapping) else {}
+            mem_limit = caps_map.get("memory_limit_bytes")
+            if not (isinstance(mem_limit, int) and not isinstance(mem_limit, bool) and mem_limit > 0):
+                rt_lim = getattr(getattr(self.state, "runtime", None), "metal_memory_limit_bytes", None)
+                mem_limit = (
+                    int(rt_lim)
+                    if isinstance(rt_lim, int) and not isinstance(rt_lim, bool) and rt_lim > 0
+                    else None
+                )
+            total_ram = caps_map.get("total_ram_bytes")
+            if not (isinstance(total_ram, int) and not isinstance(total_ram, bool) and total_ram > 0):
+                sm_total = getattr(sys_mem, "total_bytes", None) if sys_mem is not None else None
+                total_ram = (
+                    int(sm_total)
+                    if isinstance(sm_total, int) and not isinstance(sm_total, bool) and sm_total > 0
+                    else None
+                )
+            envelopes: list[int] = []
+            if mem_limit is not None:
+                envelopes.append(int(mem_limit))
+            if total_ram is not None:
+                fp_os_reserve = min(36 * gib, max(8 * gib, int(int(total_ram) * 0.28)))
+                envelopes.append(max(0, int(total_ram) - fp_os_reserve))
+            ram_envelope = min(envelopes) if envelopes else 0
+            fp_ceiling = max(0, ram_envelope - ple_reserve - 2 * gib) if ram_envelope > 0 else 0
+            try:
+                footprint = phys_footprint_bytes()
+            except Exception:
+                footprint = None
+            if shared_cow_resident:
+                if eff_cap > 0 and (cur_bank + est_bytes) > (eff_cap * 3) // 4:
+                    return False
+                if (
+                    fp_ceiling > 0
+                    and isinstance(footprint, int)
+                    and footprint > 0
+                    and (int(footprint) + min(live_b, 8) * est_bytes) > fp_ceiling
+                ):
+                    return False
+            if fp_ceiling > 0 and isinstance(footprint, int) and footprint > 0:
+                if (int(footprint) + est_bytes) > fp_ceiling:
+                    deficit = (int(footprint) + est_bytes) - fp_ceiling
+                    if not _shed_idle_bank(max(0, cur_bank - deficit)):
+                        return False
+                    try:
+                        footprint_after = phys_footprint_bytes()
+                    except Exception:
+                        footprint_after = footprint
+                    if (
+                        not isinstance(footprint_after, int)
+                        or (int(footprint_after) + est_bytes) > fp_ceiling
+                    ):
+                        return False
             if sys_mem is not None:
                 min_avail_needed = ple_reserve + est_bytes + 2 * gib
                 if int(sys_mem.available_bytes) < min_avail_needed:
@@ -42774,6 +42967,7 @@ class _Qwen4BatchedExecutionDriver:
             else 0.0
         )
         min_chunk_tokens = max(1, int(getattr(batch, "min_chunk_tokens", 1) or 1))
+        per_slot_cap = max(0, int(getattr(batch, "per_slot_token_cap", 0) or 0))
         est_compute_fn = getattr(batch, "estimate_compute_s", None)
         max_toks_fn = getattr(batch, "max_tokens_for_budget", None)
         max_seen_restore_s = max(0.0, float(getattr(batch, "est_restore_s", 0.0) or 0.0))
@@ -42845,9 +43039,10 @@ class _Qwen4BatchedExecutionDriver:
                 return False
             return True
 
-        for slot_state, slot, context in entries:
+        for entry_idx, (slot_state, slot, context) in enumerate(entries):
             if tokens_allocated >= total_budget:
                 break
+            has_more_entries = (entry_idx + 1) < len(entries)
             if slot.is_terminal or slot.cancel_event.is_set():
                 continue
             if compute_items and not _dense_cow_handoff_fits(slot):
@@ -42924,7 +43119,19 @@ class _Qwen4BatchedExecutionDriver:
 
             start = int(slot.prompt_tokens_done)
             rem = max(0, int(slot.prompt_len) - start)
-            take = min(rem, total_budget - tokens_allocated)
+            rem_budget = max(0, total_budget - tokens_allocated)
+            take = min(rem, rem_budget)
+            if per_slot_cap > 0 and has_more_entries and take > per_slot_cap:
+                # Allow a short Turn-2 suffix within 1.5x per_slot_cap to finish
+                # cleanly in one step while keeping room for at least one peer.
+                min_peer_room = min(64, per_slot_cap)
+                if (
+                    rem <= int(per_slot_cap * 1.5)
+                    and (compute_items or (rem_budget - rem) >= min_peer_room)
+                ):
+                    take = rem
+                else:
+                    take = per_slot_cap
             if take <= 0:
                 results[sid] = V3PrefillStepResult(
                     tokens_consumed=0,
@@ -42968,7 +43175,7 @@ class _Qwen4BatchedExecutionDriver:
                                 non_compute_elapsed_s=item_restore_s,
                                 yield_to_decode=True,
                             )
-                            return results
+                            continue
                     elif results and callable(est_compute_fn):
                         if elapsed_s + float(est_compute_fn(eff_take, new_max_kv)) > step_budget_s + 1e-6:
                             break
@@ -42979,13 +43186,23 @@ class _Qwen4BatchedExecutionDriver:
                         if callable(max_toks_fn)
                         else total_budget
                     )
+                    eff_step_budget_s = step_budget_s
+                    if elapsed_s <= 0.005 and min_chunk_tokens > 0:
+                        floor_total = min(total_budget, min_chunk_tokens)
+                        if floor_total > max_total:
+                            max_total = floor_total
+                        if callable(est_compute_fn):
+                            eff_step_budget_s = max(
+                                eff_step_budget_s,
+                                float(est_compute_fn(floor_total, new_max_kv)),
+                            )
                     max_add = max(0, max_total - tokens_allocated)
                     exceeds = max_add <= 0 or (
                         callable(est_compute_fn)
                         and (
                             elapsed_s
                             + float(est_compute_fn(tokens_allocated + min(take, max_add), new_max_kv))
-                            > step_budget_s + 1e-6
+                            > eff_step_budget_s + 1e-6
                         )
                     )
                     if exceeds:
@@ -44878,6 +45095,13 @@ class _ServerV3SchedulerHooks:
         if self.qwen4_driver is not None:
             return bool(self.qwen4_driver.has_ssd_prefetch_capacity())
         return True
+
+    def slot_has_cached_ssd_negative_probe(self, slot: Any) -> bool:
+        if self.qwen4_driver is not None:
+            fn = getattr(self.qwen4_driver, "slot_has_cached_ssd_negative_probe", None)
+            if callable(fn):
+                return bool(fn(slot))
+        return False
 
     def active_paged_pool_cap(self) -> int:
         if self.qwen4_driver is not None:

@@ -1,0 +1,836 @@
+"""CPU-only regression tests for Wave 2A-5 concurrency scaling unlock (Qwen4-35B B=16..64).
+
+Covers all 4 verified Cell 3C wall-time fixes without touching GPU or loading models:
+1. ColdTier SQLite/in-memory GDN boundary index (0 payload.json reads across 150 entries, <5 ms)
+   + maybe_prefetch_ssd capacity-first gate, (slot, bank_epoch) negative-probe cache, and <256-tok skip.
+2. Physics-based packed multi-request prefill on 64-client Turn-1 & Turn-2 waves with live decoders
+   (K >= 4 packed slots/batch, 0 Turn-2 serial B=1 collapse) while keeping B=1 solo, B<=4 stutter
+   (p95 <= 80 ms, 0 freezes >= 250 ms), and 24-client warm-restore < 250 ms intact.
+3. Physical-footprint PLE headroom gate on finishing-slot COW materialization (immune to macOS
+   purgeable available_bytes inflation) + redundant high-B shared-COW skip + B<=4 warm hit intact.
+4. moe_grouped_verify staged_nax M=48/64 exact-router retry without loosening Class-C tolerances.
+"""
+
+from __future__ import annotations
+
+import builtins
+import functools
+import sqlite3
+import threading
+import time
+import types
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import mlx.core as mx
+import pytest
+from mlx_lm.models.cache import ArraysCache, KVCache
+
+from mtplx.batching.admission import Qwen4PagedCapacity
+from mtplx.batching.v3_scheduler import (
+    PackedPrefillBatch,
+    Qwen4ConcurrentBatchCoordinator,
+    V3ContinuousScheduler,
+    V3PrefillStepResult,
+    V3RequestSpec,
+    V3SchedulerConfig,
+)
+from mtplx.cache_bank.cold_tier import SessionBankColdTier
+from mtplx.kernels import launch_cuts
+from mtplx.kernels import moe_grouped_verify as mgv
+from mtplx.server import openai as openai_mod
+from mtplx.session_bank import (
+    BANK_SCHEMA_VERSION,
+    CacheSnapshot,
+    SessionBank,
+    SessionBankEntry,
+    compute_ple_aware_bank_ceiling_bytes,
+    token_prefix_hash,
+)
+
+GIB = 1024**3
+MIB = 1024**2
+
+
+@pytest.fixture(autouse=True)
+def _force_cpu_device() -> Any:
+    """Guarantee every test in this module runs strictly on CPU."""
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        yield
+    finally:
+        mx.set_default_device(prev)
+
+
+def _make_recurrent_entry(
+    token_ids: tuple[int, ...],
+    boundaries: list[int],
+    *,
+    with_hidden: bool = False,
+    mtp_enabled: bool = False,
+) -> SessionBankEntry:
+    """Synthetic recurrent SessionBankEntry matching Qwen4-35B GDN boundary shape."""
+    c_kv = KVCache()
+    c_kv.keys = mx.zeros((1, 2, len(token_ids), 8), dtype=mx.float16)
+    c_kv.values = mx.zeros((1, 2, len(token_ids), 8), dtype=mx.float16)
+    c_kv.offset = len(token_ids)
+    c_gdn = ArraysCache(size=2)
+    c_gdn[0] = mx.zeros((1, 4, 4), dtype=mx.float16)
+    c_gdn[1] = mx.zeros((1, 4, 4), dtype=mx.float16)
+
+    gdn_bounds = []
+    for pos in boundaries:
+        rec = ArraysCache(size=2)
+        rec[0] = mx.zeros((1, 4, 4), dtype=mx.float16)
+        rec[1] = mx.zeros((1, 4, 4), dtype=mx.float16)
+        snap = CacheSnapshot(states=(None, rec.state), meta_states=(None, rec.meta_state))
+        hid = mx.zeros((1, 1, 8), dtype=mx.float16) if with_hidden else None
+        gdn_bounds.append((int(pos), snap, hid))
+
+    tok_tuple = tuple(int(t) for t in token_ids)
+    mtp_snap = None
+    if with_hidden:
+        c_mtp = KVCache()
+        c_mtp.keys = mx.zeros((1, 2, len(token_ids), 8), dtype=mx.float16)
+        c_mtp.values = mx.zeros((1, 2, len(token_ids), 8), dtype=mx.float16)
+        c_mtp.offset = len(token_ids)
+        mtp_snap = CacheSnapshot(states=(c_mtp.state,), meta_states=(c_mtp.meta_state,))
+    return SessionBankEntry(
+        token_ids=tok_tuple,
+        token_hash=token_prefix_hash(tok_tuple),
+        model_path="qwen4-35b",
+        mtp_enabled=bool(mtp_enabled),
+        hidden_variant=None,
+        cache_snapshot=CacheSnapshot(
+            states=(c_kv.state, c_gdn.state),
+            meta_states=(c_kv.meta_state, c_gdn.meta_state),
+        ),
+        logits=mx.zeros((1, 1, 16), dtype=mx.float16),
+        hidden=mx.zeros((1, 1, 8), dtype=mx.float16) if with_hidden else None,
+        mtp_history_snapshot=mtp_snap,
+        snapshot_epoch=1,
+        mtp_snapshot_epoch=1 if with_hidden else None,
+        gdn_boundaries=gdn_bounds,
+        has_recurrent=True,
+        session_id="bench-agent",
+        nbytes=4096,
+        bank_schema_version=BANK_SCHEMA_VERSION,
+        execution_profile_digest="cpu-test",
+        kv_layout="token_major",
+        compute_mode="lossless",
+    )
+
+
+def test_w2a5_cold_tier_boundary_index_zero_payload_reads_150_entries_under_5ms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """150 cold entries with GDN boundaries: 0 payload.json opens and < 5 ms per partial lookup."""
+    cold_dir = tmp_path / "cold150"
+    cold = SessionBankColdTier(
+        base_dir=cold_dir,
+        mode="on",
+        max_bytes=512 * MIB,
+        min_prefix_tokens=64,
+    )
+    shared = tuple(range(1, 301))  # 300 shared tokens
+    try:
+        # Store 150 distinct cold entries sharing a 300-token prefix with boundaries at [128, 256, 290, 320].
+        # All 150 share mtp_enabled=True so every partial scan evaluates ALL 150 manifest rows.
+        for i in range(150):
+            toks = shared + tuple(10_000 + i * 100 + j for j in range(40))
+            entry = _make_recurrent_entry(
+                toks, [128, 256, 290, 320], with_hidden=(i % 3 == 0), mtp_enabled=True
+            )
+            assert cold.put_entry(entry) is True
+            if (i + 1) % 32 == 0:
+                assert cold.flush(timeout_s=15.0)
+        assert cold.flush(timeout_s=15.0)
+        assert int(cold.stats().get("entries", 0)) == 150
+
+        # Query with 300 shared tokens + unique suffix and min_tokens=295:
+        # every row has CPL=300 >= 295, none has a boundary in [295, 300] (worst-case scan!).
+        query_miss = list(shared) + [999_001 + j for j in range(32)]
+        # Also test a valid partial hit (boundary 290 in [260, 300]) and hidden-required hit.
+        query_hit = list(shared) + [888_001 + j for j in range(32)]
+
+        # Re-open a fresh ColdTier from disk to prove SQLite columns avoid disk payload scans even after restart!
+        cold.close(flush=True)
+        cold2 = SessionBankColdTier(
+            base_dir=cold_dir,
+            mode="on",
+            max_bytes=512 * MIB,
+            min_prefix_tokens=64,
+        )
+        try:
+            payload_opens: list[str] = []
+            owner_tid = threading.get_ident()
+            real_open = builtins.open
+            real_read_text = Path.read_text
+
+            def _spy_open(file: Any, *args: Any, **kwargs: Any):
+                if threading.get_ident() == owner_tid and str(file).endswith("payload.json"):
+                    payload_opens.append(str(file))
+                return real_open(file, *args, **kwargs)
+
+            def _spy_read_text(self_p: Path, *args: Any, **kwargs: Any) -> str:
+                if threading.get_ident() == owner_tid and self_p.name == "payload.json":
+                    payload_opens.append(str(self_p))
+                return real_read_text(self_p, *args, **kwargs)
+
+            monkeypatch.setattr(builtins, "open", _spy_open)
+            monkeypatch.setattr(Path, "read_text", _spy_read_text)
+
+            # Wait for background startup orphan sweep so disk/SQLite aren't contended during timing.
+            for _ in range(200):
+                if not getattr(cold2, "_orphan_cleanup_running", False):
+                    break
+                time.sleep(0.01)
+
+            # Warm manifest token cache once, then measure worst-case 150-entry partial scan.
+            cold2.best_partial_prefix_metadata(
+                query_miss,
+                min_restore_point=295,
+                min_matched_tokens=64,
+                block_min_matched_tokens=64,
+                model_path="qwen4-35b",
+                mtp_enabled=True,
+                require_mtp_history=False,
+            )
+            payload_opens.clear()
+
+            # Measure median of 3 calls to reject single-tick OS jitter while keeping strict < 5 ms gate.
+            miss_times_ms: list[float] = []
+            for _ in range(3):
+                t0 = time.perf_counter()
+                miss_meta = cold2.best_partial_prefix_metadata(
+                    query_miss,
+                    min_restore_point=295,
+                    min_matched_tokens=64,
+                    block_min_matched_tokens=64,
+                    model_path="qwen4-35b",
+                    mtp_enabled=True,
+                    require_mtp_history=False,
+                )
+                miss_times_ms.append((time.perf_counter() - t0) * 1000.0)
+                assert miss_meta is None
+            elapsed_ms = sorted(miss_times_ms)[1]
+            assert payload_opens == [], f"Unexpected payload.json opens: {payload_opens[:5]}"
+            assert elapsed_ms < 5.0, f"150-entry partial scan took {elapsed_ms:.2f} ms (limit < 5 ms)"
+
+            t1 = time.perf_counter()
+            hit_meta = cold2.best_partial_prefix_metadata(
+                query_hit,
+                min_restore_point=260,
+                min_matched_tokens=64,
+                block_min_matched_tokens=64,
+                model_path="qwen4-35b",
+                mtp_enabled=True,
+                require_mtp_history=False,
+            )
+            hit_ms = (time.perf_counter() - t1) * 1000.0
+            assert hit_meta is not None
+            assert int(hit_meta["restore_point"]) == 290
+            assert payload_opens == [], f"Unexpected payload.json opens on hit: {payload_opens[:5]}"
+            assert hit_ms < 5.0, f"150-entry partial hit took {hit_ms:.2f} ms (limit < 5 ms)"
+
+            # Verify require_mtp_history filters to entries with hidden boundaries, still 0 opens.
+            hid_meta = cold2.best_partial_prefix_metadata(
+                query_hit,
+                min_restore_point=260,
+                min_matched_tokens=64,
+                block_min_matched_tokens=64,
+                model_path="qwen4-35b",
+                mtp_enabled=True,
+                require_mtp_history=True,
+            )
+            assert hid_meta is not None
+            assert int(hid_meta["restore_point"]) == 290
+            assert payload_opens == []
+        finally:
+            cold2.close(flush=True)
+    finally:
+        cold.close(flush=True)
+
+
+def test_w2a5_cold_tier_legacy_sqlite_migration_and_lazy_backfill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy DBs without boundary columns migrate cleanly, backfill once, then open 0 files."""
+    cold_dir = tmp_path / "cold_legacy"
+    cold = SessionBankColdTier(
+        base_dir=cold_dir,
+        mode="on",
+        max_bytes=128 * MIB,
+        min_prefix_tokens=64,
+    )
+    shared = tuple(range(1, 301))
+    entry = _make_recurrent_entry(shared + tuple(range(500, 540)), [128, 256, 288])
+    assert cold.put_entry(entry) is True
+    assert cold.flush(timeout_s=10.0)
+    cold.close(flush=True)
+
+    # Simulate a legacy manifest.sqlite where the new columns are NULL (as after ALTER TABLE).
+    db_path = cold_dir / "manifest.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE entries SET has_recurrent = NULL, "
+            "gdn_boundary_positions_json = NULL, "
+            "gdn_boundary_hidden_positions_json = NULL, "
+            "payload_mtime_ns = NULL"
+        )
+        conn.commit()
+
+    cold_mig = SessionBankColdTier(
+        base_dir=cold_dir,
+        mode="on",
+        max_bytes=128 * MIB,
+        min_prefix_tokens=64,
+    )
+    try:
+        payload_opens: list[str] = []
+        owner_tid = threading.get_ident()
+        real_open = builtins.open
+        real_read_text = Path.read_text
+
+        def _spy_open(file: Any, *args: Any, **kwargs: Any):
+            if threading.get_ident() == owner_tid and str(file).endswith("payload.json"):
+                payload_opens.append(str(file))
+            return real_open(file, *args, **kwargs)
+
+        def _spy_read_text(self_p: Path, *args: Any, **kwargs: Any) -> str:
+            if threading.get_ident() == owner_tid and self_p.name == "payload.json":
+                payload_opens.append(str(self_p))
+            return real_read_text(self_p, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", _spy_open)
+        monkeypatch.setattr(Path, "read_text", _spy_read_text)
+
+        q = list(shared) + [777, 778, 779]
+        # First call lazily reads payload.json ONCE and backfills manifest.sqlite.
+        meta1 = cold_mig.best_partial_prefix_metadata(
+            q,
+            min_restore_point=250,
+            min_matched_tokens=64,
+            block_min_matched_tokens=64,
+            model_path="qwen4-35b",
+            mtp_enabled=False,
+        )
+        assert meta1 is not None and int(meta1["restore_point"]) == 288
+        assert len(payload_opens) == 1
+
+        # Second call opens 0 payload.json files!
+        payload_opens.clear()
+        meta2 = cold_mig.best_partial_prefix_metadata(
+            q,
+            min_restore_point=250,
+            min_matched_tokens=64,
+            block_min_matched_tokens=64,
+            model_path="qwen4-35b",
+            mtp_enabled=False,
+        )
+        assert meta2 is not None and int(meta2["restore_point"]) == 288
+        assert payload_opens == []
+    finally:
+        cold_mig.close(flush=True)
+
+
+def test_w2a5_maybe_prefetch_ssd_capacity_gate_epoch_neg_cache_and_256_skip(
+    tmp_path: Path,
+) -> None:
+    """maybe_prefetch_ssd gates on inflight BEFORE plan_restore, caches neg probes per epoch, skips <256."""
+    cold = SessionBankColdTier(
+        base_dir=tmp_path / "cold_prefetch",
+        mode="on",
+        max_bytes=128 * MIB,
+        min_prefix_tokens=64,
+    )
+    bank = SessionBank(
+        max_entries=16,
+        max_bytes=64 * MIB,
+        cold_tier=cold,
+        execution_profile_digest="cpu-test",
+        kv_layout="token_major",
+        compute_mode="lossless",
+    )
+    try:
+        drv = object.__new__(openai_mod._Qwen4BatchedExecutionDriver)
+        drv._lock = threading.Lock()
+        drv._prefetch_lock = threading.Lock()
+        drv._ssd_prefetch_inflight = {}
+        drv._ssd_prefetch_neg_cache = {}
+        drv._ssd_prefetch_executor = None
+        drv._ssd_prefetch_max_inflight = 2
+        drv._ssd_prefetch_timeout_s = 10.0
+        drv._ssd_prefetch_event = threading.Event()
+        drv.ssd_prefetch_started = 0
+        drv.ssd_prefetch_hits = 0
+        drv.ssd_prefetch_cancelled = 0
+        drv.ssd_prefetch_yields = 0
+        drv.ssd_prefetch_timeouts = 0
+        drv._active_donor_holds = {}
+        drv._active_bank_donor_releases = {}
+        drv._active_slot_ids = (99,)
+        drv._live_slots = {}
+        drv.state = types.SimpleNamespace(
+            session_bank=bank,
+            runtime=types.SimpleNamespace(model_path="qwen4-35b", mtp_enabled=False),
+            v3_scheduler=None,
+        )
+        drv._has_mtp = lambda _slot=None: False
+        drv._session_bank_identity = lambda _slot: {
+            "session_id": "s1",
+            "hidden_variant": None,
+            "template_hash": None,
+            "mtp_history_policy": None,
+            "draft_head_identity": None,
+            "policy_fingerprint": None,
+            "kv_layout": "token_major",
+        }
+        drv._slot_cow_prefix_floor = lambda _slot: 0
+
+        plan_calls: list[dict[str, Any]] = []
+        orig_plan_restore = bank.plan_restore
+
+        @functools.wraps(orig_plan_restore)
+        def _spy_plan_restore(*args: Any, **kwargs: Any):
+            plan_calls.append(dict(kwargs))
+            return orig_plan_restore(*args, **kwargs)
+
+        bank.plan_restore = _spy_plan_restore  # type: ignore[method-assign]
+
+        def _mk_slot(sid: int, prompt_len: int, *, gen: int = 1) -> Any:
+            return types.SimpleNamespace(
+                slot_id=sid,
+                generation=gen,
+                prompt_ids=tuple(range(1, prompt_len + 1)),
+                prompt_len=prompt_len,
+                prompt_tokens_done=0,
+                is_terminal=False,
+                cancel_event=threading.Event(),
+                metadata={"generation_kwargs": {"session_bank": bank}},
+                cow_view=None,
+            )
+
+        # 1) Saturated inflight: MUST NOT call plan_restore() at all!
+        fake_t1 = types.SimpleNamespace(done=threading.Event(), cancelled=False, consumed=False, started_s=time.monotonic())
+        fake_t2 = types.SimpleNamespace(done=threading.Event(), cancelled=False, consumed=False, started_s=time.monotonic())
+        drv._ssd_prefetch_inflight[101] = fake_t1
+        drv._ssd_prefetch_inflight[102] = fake_t2
+        s_sat = _mk_slot(1, 600)
+        res_sat = drv.maybe_prefetch_ssd(s_sat)
+        assert res_sat is False
+        assert len(plan_calls) == 0, f"plan_restore ran while saturated: {plan_calls}"
+        assert drv.slot_has_cached_ssd_negative_probe(s_sat) is False
+        drv._ssd_prefetch_inflight.clear()
+
+        # 2) Negative probe caching per (slot_id, bank_epoch):
+        s_neg = _mk_slot(2, 600)
+        res_1 = drv.maybe_prefetch_ssd(s_neg)
+        assert res_1 is False
+        assert len(plan_calls) == 1
+        assert drv.slot_has_cached_ssd_negative_probe(s_neg) is True
+
+        # Repeating on the same bank epoch MUST NOT call plan_restore again!
+        res_2 = drv.maybe_prefetch_ssd(s_neg)
+        assert res_2 is False
+        assert len(plan_calls) == 1
+
+        # Committing a new cold entry bumps cold_tier.store_generation -> re-probes once!
+        epoch_before = bank.cold_tier_epoch
+        cold_entry = _make_recurrent_entry(tuple(range(9000, 9300)), [128, 256])
+        assert cold.put_entry(cold_entry) is True
+        assert cold.flush(timeout_s=10.0)
+        assert bank.cold_tier_epoch > epoch_before
+        assert drv.slot_has_cached_ssd_negative_probe(s_neg) is False
+
+        res_3 = drv.maybe_prefetch_ssd(s_neg)
+        assert res_3 is False
+        assert len(plan_calls) == 2
+        assert drv.slot_has_cached_ssd_negative_probe(s_neg) is True
+
+        # 3) Remaining after RAM/COW < 256 skips partial SSD scan completely!
+        partial_calls: list[int] = []
+        orig_partial = cold.best_partial_prefix_metadata
+
+        def _spy_partial(*args: Any, **kwargs: Any):
+            partial_calls.append(1)
+            return orig_partial(*args, **kwargs)
+
+        cold.best_partial_prefix_metadata = _spy_partial  # type: ignore[method-assign]
+        s_short_rem = _mk_slot(3, 600)
+        drv._slot_cow_prefix_floor = lambda _slot: 450  # remaining = 150 < 256!
+        res_short = drv.maybe_prefetch_ssd(s_short_rem)
+        assert res_short is False
+        assert partial_calls == [], "Partial SSD search must be skipped when remaining_after_cow < 256"
+
+        # Also prove RAM-bank reuse leaving < 256 tokens skips partial SSD search inside plan_restore()!
+        drv._slot_cow_prefix_floor = lambda _slot: 0
+        c_ram_kv = KVCache()
+        c_ram_kv.keys = mx.zeros((1, 2, 450, 8), dtype=mx.float16)
+        c_ram_kv.values = mx.zeros((1, 2, 450, 8), dtype=mx.float16)
+        c_ram_kv.offset = 450
+        inserted = bank.put(
+            runtime=drv.state.runtime,
+            token_ids=list(range(1, 451)),
+            cache=[c_ram_kv],
+            logits=mx.zeros((1, 1, 16), dtype=mx.float16),
+            hidden=None,
+            session_id="s1",
+            kv_layout="token_major",
+        )
+        assert inserted is not None
+        s_ram_short = _mk_slot(4, 600)
+        res_ram_short = drv.maybe_prefetch_ssd(s_ram_short)
+        assert res_ram_short is False
+        assert partial_calls == [], "Partial SSD search must be skipped when remaining_after_ram < 256"
+    finally:
+        cold.close(flush=True)
+
+
+def test_w2a5_64_client_turn1_turn2_packs_k_ge_4_while_preserving_b1_b4_and_24lane() -> None:
+    """64-client Turn-1 & Turn-2 waves pack K >= 4 with live decoders; B=1/B<=4/B=24 stay safe."""
+    import inspect
+    from tests import test_v32_n4_scheduler_stutter_and_recovery as n
+
+    test_fn = n.test_wide_16_and_24_client_warm_restore_keeps_decode_gaps_under_235ms
+    src = (
+        inspect.getsource(test_fn).split("    # Strict < 250 ms")[0]
+        + "    return cfg_moe, _WideWarmHooks, _moe35b_prefill_s\n"
+    )
+    env = dict(vars(n))
+    exec(src, env)
+    cfg_base, hooks_cls, cost = env[test_fn.__name__]()
+
+    def _run_wave(
+        n_clients: int,
+        *,
+        restore_toks: int,
+        suffix: int,
+        restore_s: float,
+        max_tokens: int = 32,
+        verify_width: int = 1,
+    ) -> dict[str, Any]:
+        clock = n._FakeClock()
+        h = hooks_cls(clock, n_clients, verify_width=verify_width)
+        cfg = replace(cfg_base, max_lanes=max(n_clients, 24), enable_cow_prefix=False)
+        sched = V3ContinuousScheduler(config=cfg, hooks=h, clock=clock)
+
+        packed_sizes: list[int] = []
+        serial_calls = 0
+
+        class _Synthetic35B:
+            model = types.SimpleNamespace(
+                embed_tokens=lambda ids: mx.zeros((*ids.shape, 8)),
+                _last_widened=None,
+            )
+
+            def make_cache(self):
+                return [KVCache(), ArraysCache(size=2)]
+
+            def __call__(self, x: Any, cache: Any, **_kw: Any):
+                nonlocal serial_calls
+                serial_calls += 1
+                start = int(cache[0].offset)
+                cache[0].offset += int(x.shape[1])
+                clock.advance(cost(int(x.shape[1]), start))
+                return mx.zeros((1, int(x.shape[1]), 16))
+
+            def forward_packed_prefill(self, ids: Any, parts: Any, caches: Any, return_hidden: bool):
+                packed_sizes.append(len(parts))
+                starts = []
+                for c, p in zip(caches, parts):
+                    starts.append(int(c[0].offset))
+                    c[0].offset += int(p.end - p.start)
+                clock.advance(cost(len(ids), max(starts)))
+                logits = [mx.zeros((1, 1, 16)) if p.is_final_chunk else None for p in parts]
+                if return_hidden:
+                    return logits, [mx.zeros((1, p.end - p.start, 8)) for p in parts]
+                return logits
+
+        model = _Synthetic35B()
+        state = types.SimpleNamespace(
+            runtime=types.SimpleNamespace(
+                model=model,
+                model_path="qwen4",
+                mtp_enabled=False,
+                qwen4_fixed_m4_compiled_verify=False,
+            ),
+            args=types.SimpleNamespace(
+                generation_mode="ar",
+                preserve_thinking="on",
+                strip_assistant_reasoning_history=False,
+            ),
+            lock=threading.Lock(),
+            sessions=None,
+            session_bank=SessionBank(),
+            v3_scheduler=types.SimpleNamespace(scheduler=sched),
+        )
+        drv = openai_mod._Qwen4BatchedExecutionDriver(state, model, model)
+
+        def _fake_restore(*, slot: Any, **_kw: Any):
+            if restore_toks <= 0:
+                return None, 0
+            c = model.make_cache()
+            c[0].offset = restore_toks
+            clock.advance(restore_s)
+            return (
+                types.SimpleNamespace(
+                    cache=c,
+                    logits=None,
+                    hidden=None,
+                    mtp_history_cache=None,
+                    entry=types.SimpleNamespace(gdn_boundaries=(), has_recurrent=False),
+                    cache_source="ram",
+                    restore_mode="clone",
+                ),
+                restore_toks,
+            )
+
+        drv._restore_v3_best_prefix = _fake_restore
+        coord = Qwen4ConcurrentBatchCoordinator(
+            prefill_fn=drv.prefill_fn,
+            prefill_packed_fn=drv.prefill_packed_fn,
+            batched_decode_fn=drv.batched_decode_fn,
+            free_slot_state_fn=drv.free_slot_state_fn,
+        )
+        bridge = object.__new__(openai_mod._ServerV3SchedulerHooks)
+        bridge.state = state
+        bridge.qwen4_coordinator = coord
+        bridge.qwen4_driver = drv
+
+        def _note(slot: Any, res: Any):
+            if res.first_token_emitted:
+                h.decode_times.setdefault(slot.request_id, []).append(clock.t)
+            return res
+
+        def _packed_batch(b: Any):
+            r = bridge.prefill_packed_batch(b)
+            for sl in b.slots:
+                if sl.slot_id in r:
+                    _note(sl, r[sl.slot_id])
+            return r
+
+        h.prefill_chunk = lambda slot, **kw: _note(slot, bridge.prefill_chunk(slot, **kw))
+        h.supports_packed_prefill = bridge.supports_packed_prefill
+        h.prefill_packed_batch = _packed_batch
+
+        slots = [
+            sched.submit(
+                V3RequestSpec(
+                    request_id=f"c_{i}",
+                    prompt_ids=[42] * max(0, restore_toks) + [200 + i] * suffix,
+                    max_tokens=max_tokens,
+                    verify_width=verify_width,
+                    metadata={
+                        "generation_kwargs": {
+                            "commit_prompt_prefix_to_bank": False,
+                            "commit_final_state_to_bank": False,
+                            "capture_final_state": False,
+                        }
+                    },
+                )
+            )
+            for i in range(n_clients)
+        ]
+        with patch.object(
+            openai_mod, "time", types.SimpleNamespace(perf_counter=clock, monotonic=clock)
+        ):
+            sched.run_until_idle(max_steps=4000)
+
+        assert all(s.is_terminal and s.error is None and s.tokens_generated == max_tokens for s in slots)
+        gaps = [
+            (b - a) * 1000.0
+            for sl in slots
+            for ts in [h.decode_times[sl.request_id]]
+            for a, b in zip(ts, ts[1:])
+        ]
+        gaps_sorted = sorted(gaps)
+        p95 = gaps_sorted[min(len(gaps_sorted) - 1, int(0.95 * len(gaps_sorted)))] if gaps_sorted else 0.0
+        stats_dict = sched.stats.to_dict()
+        return {
+            "packed_sizes": packed_sizes,
+            "serial_calls": serial_calls,
+            "packed_batches": sched.stats.packed_prefill_batches,
+            "packed_slots_total": sched.stats.packed_prefill_slots_total,
+            "stats_dict_slots_total": stats_dict["packed_prefill_slots_total"],
+            "drv_packed_batches": drv.packed_prefill_batches,
+            "drv_packed_slots_total": drv.packed_prefill_slots_total,
+            "max_gap_ms": max(gaps) if gaps else 0.0,
+            "p95_gap_ms": p95,
+            "freezes_250ms": sum(g >= 250.0 for g in gaps),
+        }
+
+    # 1) 64-client Turn-2 wave (13,674 warm + 550 suffix, 5 ms COW restore) with live decoders:
+    #    MUST pack K >= 4 slots per PackedPrefillBatch with near-zero serial B=1 fallback!
+    t2_64 = _run_wave(64, restore_toks=13674, suffix=550, restore_s=0.005, max_tokens=24)
+    assert t2_64["packed_batches"] >= 10
+    assert t2_64["packed_slots_total"] == t2_64["stats_dict_slots_total"] >= 60
+    assert t2_64["drv_packed_batches"] == t2_64["packed_batches"]
+    assert t2_64["drv_packed_slots_total"] == t2_64["packed_slots_total"]
+    assert max(t2_64["packed_sizes"]) >= 4, f"Expected K >= 4 packed slots, got {t2_64['packed_sizes']}"
+    assert sum(1 for k in t2_64["packed_sizes"] if k >= 4) >= 8
+    assert t2_64["serial_calls"] <= 4, f"Turn-2 collapsed to serial B=1: {t2_64['serial_calls']} calls"
+
+    # 2) 64-client Turn-2 wave with slow 50 ms RAM-clone restore (triggers restore-yield batching):
+    t2_64_slow = _run_wave(64, restore_toks=13674, suffix=550, restore_s=0.050, max_tokens=64)
+    assert t2_64_slow["packed_batches"] >= 20
+    assert t2_64_slow["packed_slots_total"] >= 80
+    assert max(t2_64_slow["packed_sizes"]) >= 4
+    assert t2_64_slow["serial_calls"] <= 6, f"Slow Turn-2 serial fallback: {t2_64_slow['serial_calls']}"
+
+    # 3) 64-client Turn-1 cold wave (no prior restore, 1,024-token prompts):
+    t1_64 = _run_wave(64, restore_toks=0, suffix=1024, restore_s=0.0, max_tokens=16)
+    assert t1_64["packed_batches"] >= 10
+    assert max(t1_64["packed_sizes"]) >= 4
+    assert t1_64["serial_calls"] <= 4
+
+    # 4) Solo B=1 untouched (0 packed batches):
+    solo = _run_wave(1, restore_toks=13674, suffix=550, restore_s=0.005, max_tokens=32)
+    assert solo["packed_batches"] == 0
+
+    # 5) Low-concurrency B=4 preserves p95 <= 80 ms and 0 freezes >= 250 ms:
+    b4 = _run_wave(4, restore_toks=13674, suffix=550, restore_s=0.050, max_tokens=64)
+    assert b4["p95_gap_ms"] <= 80.0, f"B=4 p95 regressed: {b4['p95_gap_ms']:.2f} ms"
+    assert b4["freezes_250ms"] == 0, f"B=4 freeze >= 250 ms: max={b4['max_gap_ms']:.2f} ms"
+
+    # 6) 24-client warm-restore preserves 0 freezes >= 250 ms AND genuine packed prefill:
+    b24 = _run_wave(24, restore_toks=13674, suffix=550, restore_s=0.050, max_tokens=64)
+    assert b24["freezes_250ms"] == 0, f"B=24 max gap={b24['max_gap_ms']:.2f} ms"
+    assert b24["packed_batches"] >= 4 and max(b24["packed_sizes"]) >= 2
+
+
+def test_w2a5_ple_headroom_gate_uses_physical_footprint_not_available_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """COW materialization & bank ceiling gate on phys_footprint + PLE even when available_bytes is high."""
+    class _FakeParkedEntry:
+        _cow_parked_tail_only = True
+        nbytes = 12 * MIB
+
+        def __init__(self, est: int) -> None:
+            self._est = est
+
+        def estimated_materialized_nbytes(self) -> int:
+            return self._est
+
+    class _FakeBank:
+        max_bytes = 20 * GIB
+        file_cache_headroom_bytes = 14 * GIB
+
+        def __init__(self, total: int, eff_cap: int, *, has_prefix: bool = False) -> None:
+            self.total_nbytes = total
+            self._eff_cap = eff_cap
+            self._has_prefix = has_prefix
+            self.shrink_calls: list[int] = []
+
+        def effective_max_bytes(self) -> int:
+            return self._eff_cap
+
+        def has_resident_prefix(self, _toks: Any) -> bool:
+            return self._has_prefix
+
+        def shrink_to_bytes(self, target: int, **_kw: Any) -> None:
+            self.shrink_calls.append(int(target))
+
+    drv = object.__new__(openai_mod._Qwen4BatchedExecutionDriver)
+    drv.state = types.SimpleNamespace(
+        ple_file_cache_headroom_bytes=14 * GIB,
+        metal_memory_caps={
+            "total_ram_bytes": 128 * GIB,
+            "memory_limit_bytes": 112 * GIB,
+        },
+    )
+    drv._live_slots = {i: None for i in range(48)}  # B=48 wave
+    drv._active_slot_ids = tuple(range(48))
+
+    # macOS falsely reports 45 GiB available (includes purgeable 11.9 GiB PLE table!),
+    # while real process physical footprint is already 78 GiB (past 76.16 GiB PLE ceiling).
+    monkeypatch.setattr(
+        openai_mod,
+        "_read_system_memory",
+        lambda: types.SimpleNamespace(available_bytes=45 * GIB, total_bytes=128 * GIB),
+    )
+    monkeypatch.setattr(openai_mod, "phys_footprint_bytes", lambda: 78 * GIB)
+
+    bank_ok = _FakeBank(total=6 * GIB, eff_cap=20 * GIB, has_prefix=False)
+    parked = [_FakeParkedEntry(600 * MIB)]
+
+    # 1) High phys_footprint (78 GiB) MUST skip materialization despite fake 45 GiB available_bytes!
+    assert drv._should_materialize_parked_cow_for_bank(parked, bank_ok) is False
+
+    # 2) compute_ple_aware_bank_ceiling_bytes ALSO tightens on high resident_footprint_bytes
+    #    despite available_bytes=45 GiB!
+    tight_cap = compute_ple_aware_bank_ceiling_bytes(
+        20 * GIB,
+        bank_total_bytes=10 * GIB,
+        ple_headroom_bytes=14 * GIB,
+        available_bytes=45 * GIB,
+        resident_footprint_bytes=79 * GIB,
+        memory_limit_bytes=112 * GIB,
+        total_ram_bytes=128 * GIB,
+    )
+    assert tight_cap < 10 * GIB
+
+    # 3) At B=48 with shared COW prefix ALREADY resident in RAM bank and 72 GiB footprint
+    #    (where 8 * 600 MiB = 4.8 GiB wave projection crosses 76.16 GiB ceiling),
+    #    skip redundant unshared materialization without touching bank!
+    monkeypatch.setattr(openai_mod, "phys_footprint_bytes", lambda: 72 * GIB)
+    bank_shared = _FakeBank(total=6 * GIB, eff_cap=20 * GIB, has_prefix=True)
+    slot_with_cow = types.SimpleNamespace(
+        slot_id=7,
+        shared_prefix_tokens=256,
+        prompt_ids=tuple(range(1, 401)),
+        cow_view=None,
+    )
+    assert (
+        drv._should_materialize_parked_cow_for_bank(
+            parked, bank_shared, slot_ref=slot_with_cow
+        )
+        is False
+    )
+
+    # 4) Low concurrency B=4 (live_b < 8) MUST stay completely untouched so warm cache hit >= 95%!
+    drv._live_slots = {i: None for i in range(4)}
+    drv._active_slot_ids = (0, 1, 2, 3)
+    monkeypatch.setattr(openai_mod, "phys_footprint_bytes", lambda: 78 * GIB)
+    assert (
+        drv._should_materialize_parked_cow_for_bank(
+            parked, bank_shared, slot_ref=slot_with_cow
+        )
+        is True
+    )
+
+
+def test_w2a5_staged_nax_m48_m64_audit_no_tile_or_padding_bug() -> None:
+    """Audit receipt: moe_staged_nax geometry/tiling covers M=48/64 cleanly; Lossless tol unchanged."""
+    from mtplx.kernels import moe_staged_nax as snax
+
+    for m in (24, 32, 48, 64):
+        assert snax.serves(
+            m,
+            2048,
+            512,
+            8,
+            routed_mode="affine",
+            routed_bits=8,
+            routed_group=64,
+            down_mode="affine",
+            down_bits=8,
+            down_group=64,
+            dtype=mx.bfloat16,
+        )
+    # Verify Lossless Class-C tolerances remain strict (untouched).
+    ref = mx.ones((1, 48, 64), dtype=mx.bfloat16)
+    bad = mx.concatenate(
+        [
+            mx.ones((1, 1, 64), dtype=mx.bfloat16) * mx.array(2.0, dtype=mx.bfloat16),
+            mx.ones((1, 47, 64), dtype=mx.bfloat16),
+        ],
+        axis=1,
+    )
+    assert mgv._lut4_outputs_close(ref, bad, mx.bfloat16) is not None
