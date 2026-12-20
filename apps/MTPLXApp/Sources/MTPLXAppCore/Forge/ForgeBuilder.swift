@@ -624,7 +624,14 @@ public struct ForgeBuilder: Sendable {
                     if process.terminationStatus == 2 && invalidChoice {
                         continuation.yield(.backendNotAvailable)
                     } else {
-                        if let outcome = Self.readBuildOutcome(in: runDir) {
+                        if var outcome = Self.readBuildOutcome(in: runDir) {
+                            let log = runDir.appendingPathComponent("family-serve.log")
+                            let path = FileManager.default.fileExists(atPath: log.path) ? log.path : runDir.path
+                            outcome.diagnostic = [
+                                "Verify · exit \(process.terminationStatus)",
+                                outcome.diagnostic ?? String(tail.suffix(600)),
+                                path
+                            ].joined(separator: "\n")
                             continuation.yield(.speedGateFailed(outcome, stderrTail: tail))
                         } else {
                             continuation.yield(.failed(

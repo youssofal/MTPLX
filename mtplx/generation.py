@@ -18445,6 +18445,13 @@ def generate_mtpk(
     _compiled_verify_mode = compiled_verify_mode(rt if adaptive_width_policy is None else None)
     if routed_verify and "MTPLX_COMPILED_VERIFY" not in os.environ:
         _compiled_verify_mode = "on"
+    if (_compiled_verify_mode == "on" and
+            type(rt.model).__module__ == "mtplx.models.qwen4_exp"):
+        from .graphbank import _compiled_verify_pack_refusal
+        # A refused bank cannot install a fixed-M4 graph. Keep native MTP
+        # with the eager target verifier for mixed-width projections.
+        if _compiled_verify_pack_refusal(rt):
+            _compiled_verify_mode = "off"
     base_hidden_variant = _resolve_runtime_base_hidden_variant(rt, base_hidden_variant)
     mtp_hidden_variant = _resolve_runtime_mtp_hidden_variant(rt, mtp_hidden_variant)
     requested_speculative_depth = int(speculative_depth)

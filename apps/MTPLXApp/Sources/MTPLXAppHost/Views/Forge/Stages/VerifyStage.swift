@@ -231,13 +231,22 @@ struct VerifyStage: View {
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(Brand.warning)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(tr("Converted, not accelerated"))
+                    Text(outcome.diagnostic?.contains("native_round_pct") == true
+                         ? tr("Converted, Metal V3 verification failed")
+                         : tr("Converted, not accelerated"))
                         .font(.system(.title3, design: .rounded).weight(.semibold))
                         .foregroundStyle(Brand.typeHi)
                     Text(outcome.message)
                         .font(.system(size: 12))
                         .foregroundStyle(Brand.typeSecondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if let diagnostic = outcome.diagnostic {
+                        Text(diagnostic).font(.caption.monospaced()).textSelection(.enabled)
+                        if diagnostic.contains("native_round_pct") {
+                            Text(tr("Use the converted folder with eager verification or choose a pack with supported Metal V3 quantization."))
+                                .font(.caption)
+                        }
+                    }
                 }
                 Spacer(minLength: 0)
             }
