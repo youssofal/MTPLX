@@ -9,7 +9,7 @@ from mlx_lm.models.cache import ArraysCache
 
 from ..attention_context import attention_phase
 from ..compile_state import compile_trace, compiled_step_body
-from ..engine.site import RowOffsets
+from ..engine.site import PagedPageOffsets, RowOffsets
 from ..kernels import gdn_batched_commit as gdn_commit
 from ..kernels import qsa_pooled_row
 from ..kernels.launch_cuts import traced_body
@@ -439,7 +439,7 @@ class RoundGraph:
         arange = lru_cache(None)(mx.arange)
         flat = iter(rest)
         target, _ = self._unpack_target(flat, cursor, arange, include_before=False, write_pid_count=1)
-        ids = cursor[:, :1]
+        ids = mx.contiguous(cursor[:, :1])
         with attention_phase("decode"), q4.compiled_verify_ple_scope(aux):
             try:
                 logits, wide = self.lm(ids, cache=target, return_hidden=True)
@@ -451,7 +451,10 @@ class RoundGraph:
         nxt = mx.contiguous(wide[:, :1, :])
         out = [packet, positions, nxt, logits]
         for layer, cache in zip(self.lm.model.layers, target):
-            out.extend(cache.cache if layer.is_linear else cache.leaves())
+            if layer.is_linear:
+                out.extend(mx.contiguous(leaf) for leaf in cache.cache)
+            else:
+                out.extend(cache.leaves())
         return tuple(out)
 
     def draft(self, cursor, hidden, draws, *banks):
@@ -539,8 +542,6 @@ class RoundGraph:
 
     def _windows(self, stage):
         """Exact KV, raw and pooled write ranges in the flattened graph ABI."""
-        if self.paged_page_size is not None:
-            return []
         supports = 1 + self.depth * sum(n for _, n in self.groups)
         src = {
             "draft": 3,
@@ -571,12 +572,27 @@ class RoundGraph:
             bank(2, shift, self.depth + 1 - shift, max(2, self.depth) if stage == "round" else 1)
             src += 4
             dst += 4
+        paged_qsa: list[tuple[int, int]] = []
         for layer in self.lm.model.layers:
             if not layer.is_linear:
-                bank(1, 0, self.depth + 1, 1)
+                if self.paged_page_size is not None:
+                    paged_qsa.append((src, dst))
+                else:
+                    bank(1, 0, self.depth + 1, 1)
             leaves = 2 if layer.is_linear and "ple" not in layer else 4
             src += leaves
             dst += leaves
+        if self.paged_page_size is not None:
+            extra_start = src
+            is_ar = stage in ("ar", "ar_ssd")
+            stride_p = 2 if is_ar else 3
+            for q_idx, (q_src, q_dst) in enumerate(paged_qsa):
+                w0_idx = extra_start + q_idx * stride_p + 1
+                kv_pids = PagedPageOffsets((w0_idx,) if is_ar else (w0_idx, w0_idx + 1))
+                pool_pids = PagedPageOffsets((w0_idx,))
+                for i in range(3):
+                    windows.append((q_src + i, 0, kv_pids, 1, q_dst + i))
+                windows.append((q_src + 3, 0, pool_pids, 1, q_dst + 3))
         return windows
 
     def compile(self, stage):

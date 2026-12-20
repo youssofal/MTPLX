@@ -2248,3 +2248,579 @@ def test_session_bank_identity_preserves_explicit_dense_layout_and_isolates_int8
     assert _probe_identity(ComputeMode.SMODE_STANDARD, "qsa_sym_int8").get("kv_layout") == "token_major"
     assert _probe_identity(ComputeMode.SMODE_STANDARD, None).get("kv_layout") == "token_major"
     assert "kv_layout" not in _probe_identity(ComputeMode.LOSSLESS, None)
+
+
+# ---------------------------------------------------------------------------
+# 11. P0 #1: Zero strided_inputs declines across B=8..64 (ar & ar_ssd, dense & paged)
+# ---------------------------------------------------------------------------
+
+
+def _make_mini_qwen4_ple_lm(seed: int = 17, *, page_budget: int = 16) -> TextModel:
+    mx.random.seed(seed)
+    args = TextArgs(
+        model_type="qwen4",
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        intermediate_size=128,
+        num_experts=0,
+        layer_types=["linear_attention", "full_attention"],
+        full_attention_interval=2,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_conv_kernel_dim=4,
+        hc_count=2,
+        hc_lowrank=16,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=32,
+        indexer_compress_ratio=4,
+        indexer_budget=page_budget,
+        ple_layer_ids=[1],
+        ple_embed_dim=32,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        ngram_vocab_size_base=64,
+        make_ngram_vocab_size_divisible_by=16,
+        tie_word_embeddings=False,
+    )
+    lm = TextModel(args)
+    lm.set_dtype(mx.bfloat16)
+    mx.eval(lm.parameters())
+    return lm
+
+
+@pytest.mark.parametrize("is_paged", [False, True])
+@pytest.mark.parametrize("batch_size", [8, 16, 24, 32, 48, 64])
+def test_ar_and_ar_ssd_zero_strided_inputs_across_buckets(
+    is_paged: bool, batch_size: int
+) -> None:
+    """Every input to qwen4.batch.ar and ar_ssd stays row-contiguous across multi-round feedback."""
+    from mtplx.engine import runtime as eng_runtime
+    from mtplx.engine.site import PagedPageOffsets, ReplaySite
+
+    eng = eng_runtime.engine()
+    lm = _make_mini_qwen4_ple_lm()
+    assert lm.model._ple_stage_idxs == [0]
+
+    # Prefill 16 tokens once so shared COW pages and PLE conv/ngram states are populated.
+    base_c = lm.make_cache()
+    x0 = mx.array([[10 + i for i in range(16)]], dtype=mx.int32)
+    lm(x0, cache=base_c)
+    mx.eval(
+        base_c[1].kv.keys,
+        base_c[1].kv.values,
+        base_c[1].raw_keys,
+        base_c[1].pooled,
+        *base_c[0].cache,
+    )
+    cow_pages = (
+        pack_qsa_cow_pages(base_c[1], checkpoint_id=1, page_size=16, prefix_tokens=16)
+        if is_paged
+        else ()
+    )
+
+    # Exercise both exact bucket sizes and padded cohorts (n_real = batch_size - 1 -> bucket).
+    n_real = batch_size - 1 if batch_size in (8, 48) else batch_size
+    singles = []
+    for _b in range(n_real):
+        c = lm.make_cache()
+        if is_paged:
+            attach_qsa_cow_pages(c[1], cow_pages, prefix_tokens=16)
+        else:
+            c[1].state = tuple(mx.array(a) for a in base_c[1].state)
+        for j, leaf in enumerate(base_c[0].cache):
+            c[0][j] = mx.array(leaf)
+        singles.append(c)
+
+    target = merge_qwen4_caches(singles, paged=is_paged, page_size=16)
+    qsa = target[1]
+    qsa.indexer_budget = 16
+    if is_paged:
+        assert isinstance(qsa, PagedBatchedQSACache)
+        wp = qsa.ensure_tail_pages_writable(1, bucket_pool=True, pad_batch=batch_size)
+        pt = qsa.replay_page_table(bucket_pages=True, pad_batch=batch_size)
+        extra = (pt, wp)
+        graph = RoundGraph(
+            lm,
+            0,
+            tuple(None for _ in range(batch_size)),
+            0,
+            0,
+            paged_page_size=16,
+            paged_dense_cap=32,
+        )
+    else:
+        qsa._ensure_kv_capacity(32, qsa.keys, qsa.values)
+        qsa._ensure_raw_capacity(32, qsa.raw_keys)
+        qsa._ensure_pooled_capacity(8, qsa.raw_keys)
+        extra = ()
+        graph = RoundGraph(lm, 0, tuple(None for _ in range(batch_size)), 0, 0)
+
+    _ensure_ar_padded_target(
+        target, lm.model.layers, n_real, batch_size, is_paged=is_paged, eos_id=0
+    )
+
+    for stage in ("ar", "ar_ssd"):
+        fn, windows = graph.compile(stage)
+        assert len(windows) == 4
+        if is_paged:
+            for w_idx, w_axis, w_off, w_rows, w_dst in windows:
+                assert w_axis == 0 and w_rows == 1
+                assert isinstance(w_off, PagedPageOffsets)
+                assert w_dst >= 4 and w_idx >= 3
+
+        cursor_rows = [
+            [20 + (b % 50), 16, 0, 0] if b < n_real else [0, 4 * (b - n_real), 0, 0]
+            for b in range(batch_size)
+        ]
+        meta_rows = [[16, 1, 0] if b < n_real else [0, 0, -1] for b in range(batch_size)]
+        cursor = mx.array(cursor_rows, dtype=mx.int32)
+        meta = mx.array(meta_rows, dtype=mx.int32)
+        draws = mx.zeros((batch_size, 3, 1), dtype=mx.float32)
+        aux = mx.zeros((batch_size, 1, 32), dtype=mx.bfloat16)
+        lin = [mx.array(a) for a in target[0].cache]
+        qsa_leaves = (
+            [mx.array(qsa.k_pages), mx.array(qsa.v_pages), mx.array(qsa.raw_pages), mx.array(qsa.pooled_pages)]
+            if is_paged
+            else [mx.array(qsa.keys), mx.array(qsa.values), mx.array(qsa.raw_keys), mx.array(qsa.pooled)]
+        )
+
+        # Three chained rounds: round 2 and round 3 consume round 1/2 outputs directly.
+        for rnd in range(3):
+            inputs = (
+                [cursor, meta, draws]
+                + ([aux] if stage == "ar_ssd" else [])
+                + lin
+                + qsa_leaves
+                + list(extra)
+            )
+            mx.eval(*inputs)
+            assert ReplaySite._strided(eng, inputs) is False, (
+                f"ReplaySite._strided flagged paged={is_paged} B={batch_size} stage={stage} round={rnd}"
+            )
+            for idx, ref in enumerate(eng.describe(inputs)):
+                assert int(ref.flags) & 2, (
+                    f"Non-row-contiguous input[{idx}] for paged={is_paged} B={batch_size} "
+                    f"stage={stage} round={rnd}: shape={ref.shape} strides={ref.strides} flags={ref.flags}"
+                )
+            if is_paged and rnd == 0:
+                # Confirm PagedPageOffsets covers ONLY writable pages (never shared COW page 0).
+                shared_pid = qsa._shared_key_to_pid[(1, 0)]
+                for w_idx, _w_axis, w_off, _w_rows, _w_dst in windows:
+                    assert isinstance(w_off, PagedPageOffsets)
+                    bank = inputs[w_idx]
+                    chunks = w_off.chunks(inputs, tuple(bank.shape), int(bank.dtype.size))
+                    assert len(chunks) > 0
+                    # Writable pids never include the immutable shared COW prefix page.
+                    for p_in in w_off.pid_indices:
+                        assert shared_pid not in inputs[p_in].tolist()
+            outs = fn(*inputs)
+            mx.eval(*outs)
+            cursor = outs[1]
+            lin = list(outs[4:8])
+            qsa_leaves = list(outs[8:12])
+
+
+def test_paged_in_place_window_plan_keeps_all_paged_banks_zero_copy() -> None:
+    """PagedPageOffsets lets ReplaySite._in_place_plan keep paged KV pools in place (0 verify_memory)."""
+    from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR
+    from mtplx.engine.site import PagedPageOffsets, ReplaySite
+
+    k_pages = mx.zeros((64, 2, 16, 32), dtype=mx.bfloat16)
+    v_pages = mx.zeros((64, 2, 16, 32), dtype=mx.bfloat16)
+    raw_pages = mx.zeros((64, 16, 32), dtype=mx.bfloat16)
+    pooled_pages = mx.zeros((64, 4, 32), dtype=mx.bfloat16)
+    pt = mx.zeros((8, 16), dtype=mx.int32)
+    w0 = mx.array([2, 3, 4, 5, 6, 7, 8, 9], dtype=mx.int32)
+    mx.eval(k_pages, v_pages, raw_pages, pooled_pages, pt, w0)
+
+    inputs = [k_pages, v_pages, raw_pages, pooled_pages, pt, w0]
+    in_specs = [
+        ArrayIR(i, 0, tuple(a.shape), str(a.dtype), tuple(1 for _ in a.shape), int(a.nbytes), int(a.size), 3)
+        for i, a in enumerate(inputs)
+    ]
+    out_specs = in_specs[:4]
+    ir = ProgramIR(
+        name="paged_test",
+        buffers=[BufferIR(i, "input", int(a.nbytes), index=i, clobbered=(i < 4)) for i, a in enumerate(inputs)],
+        steps=[],
+        inputs=in_specs,
+        outputs=out_specs,
+        output_alias={0: 0, 1: 1, 2: 2, 3: 3},
+    )
+    entry = SimpleNamespace(ir=ir, clobbered=(0, 1, 2, 3))
+    site = ReplaySite("test.paged.window")
+    fake_engine = SimpleNamespace(describe=lambda xs: xs, mark_tail=lambda *_a, **_kw: None)
+    pids = PagedPageOffsets((5,))
+    windows = [(i, 0, pids, 1, i) for i in range(4)]
+
+    plan = site._in_place_plan(fake_engine, entry, inputs, windows)
+    assert plan is not None
+    assert set(plan.banks.keys()) == {0, 1, 2, 3}
+    # Shared pages 0 and 1 live in chunk 0 when page_bytes >= 32768; verify with 256-token pages.
+    big_k = mx.zeros((16, 2, 256, 256), dtype=mx.bfloat16)  # 256 KiB / page = 8 chunks / page
+    big_w0 = mx.array([4, 5], dtype=mx.int32)
+    mx.eval(big_k, big_w0)
+    chunks = PagedPageOffsets((1,)).chunks([big_k, big_w0], tuple(big_k.shape), int(big_k.dtype.size))
+    # Pages 4 and 5 occupy chunks [32..39] and [40..47]; shared pages 0..3 (chunks 0..31) untouched!
+    assert chunks == list(range(32, 48))
+
+    # _replay_inputs with keep=(0, 1, 2, 3) charges 0 bytes to admit -> never hits verify_memory!
+    admit_calls: list[int] = []
+    replay_in = site._replay_inputs(
+        fake_engine, entry, inputs, lambda need: admit_calls.append(need) or False, keep=tuple(plan.banks)
+    )
+    assert replay_in is not None and admit_calls == []
+
+
+# ---------------------------------------------------------------------------
+# 12. Item #3 (Astra R1): Compiled & eager draft history B * K width proofs
+# ---------------------------------------------------------------------------
+
+
+def test_draft_history_width_proof_compiled_and_eager(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both compiled _maybe_extend_verify_widths and eager draft repair prove B * K widths."""
+    from mtplx import runtime as rt_mod
+    from mtplx.server.openai import _Qwen4BatchedExecutionDriver
+
+    hc_calls: list[int] = []
+    moe_calls: list[tuple[Any, tuple[int, ...]]] = []
+
+    def _fake_extend_moe(target: Any, widths: Any, **_kw: Any) -> None:
+        moe_calls.append((target, tuple(int(w) for w in widths)))
+
+    monkeypatch.setattr(rt_mod, "extend_qwen4_moe_grouped_verify", _fake_extend_moe)
+
+    # 1. Compiled runner: B=7, K=3 must prove trunk 28 AND draft widths (7, 21) for both HC & MoE.
+    runner = object.__new__(_Runner)
+    mtp_mod = SimpleNamespace(name="mtp_head")
+    lm_mod = SimpleNamespace(name="lm_trunk", mtp=mtp_mod)
+    runner.lm = lm_mod
+    runner.has_mtp_head = True
+    fake_rt = SimpleNamespace(_mtplx_moe_grouped_down_mode="auto", _mtplx_moe_grouped_proofs={})
+    fake_driver = SimpleNamespace(
+        state=SimpleNamespace(runtime=fake_rt),
+        _maybe_extend_hc_verify_width=lambda rows: hc_calls.append(int(rows)),
+    )
+
+    runner._maybe_extend_verify_widths(fake_driver, 7, 3)
+    assert hc_calls == [28, 7, 21]
+    assert moe_calls == [(fake_rt, (28,)), (mtp_mod, (7, 21))]
+
+    # B=6, K=3 -> trunk 24, draft (6, 18); B=7, K=2 -> trunk 21, draft (7, 14).
+    hc_calls.clear()
+    moe_calls.clear()
+    runner._maybe_extend_verify_widths(fake_driver, 6, 3)
+    assert hc_calls == [24, 6, 18]
+    assert moe_calls == [(fake_rt, (24,)), (mtp_mod, (6, 18))]
+
+    hc_calls.clear()
+    moe_calls.clear()
+    runner._maybe_extend_verify_widths(fake_driver, 7, 2)
+    assert hc_calls == [21, 7, 14]
+    assert moe_calls == [(fake_rt, (21,)), (mtp_mod, (7, 14))]
+
+    # 2. Eager batched MTP draft repair path at B * max_acc calls BOTH HC and draft MoE extend!
+    # Verify exact driver methods and source wiring at the fuse_and_run_history repair call.
+    drv = object.__new__(_Qwen4BatchedExecutionDriver)
+    drv.lm = lm_mod
+    drv.state = SimpleNamespace(runtime=fake_rt)
+    drv._hc_extended_widths = set()
+    moe_calls.clear()
+    drv._maybe_extend_moe_verify_width(21, include_mtp=True)
+    assert moe_calls == [(mtp_mod, (21,))]
+    src = (REPO_ROOT / "mtplx/server/openai.py").read_text(encoding="utf-8")
+    idx = src.index("self.lm.mtp.fuse_and_run_history(w_adv, tok_emb_adv, self._active_mtp_cache)")
+    window = src[idx - 500 : idx]
+    assert "hist_rows = B * max_acc" in window
+    assert "self._maybe_extend_hc_verify_width(hist_rows)" in window
+    assert "self._maybe_extend_moe_verify_width(hist_rows, include_mtp=True)" in window
+
+
+# ---------------------------------------------------------------------------
+# 13. P0 #2: Turn-2 COW activation on SessionBank restore + Tier-2 high-B shed
+# ---------------------------------------------------------------------------
+
+
+def test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge() -> None:
+    """When SessionBank beats a COW shared prefix on Turn 2, slots keep COW pages and merge paged."""
+    from mtplx.batching.admission import Qwen4PagedCapacity
+    from mtplx.batching.cow_prefix import CowPrefixStore
+    from mtplx.batching.prefix_waiter import MtplxPrefixWaiter
+    from mtplx.batching.v3_scheduler import (
+        Qwen4ConcurrentBatchCoordinator,
+        V3ContinuousScheduler,
+        V3RequestSpec,
+        V3SchedulerConfig,
+    )
+    from mtplx.engine.contracts import ComputeMode, KvLayout
+    from mtplx.session_bank import SessionBank
+    from mtplx.server.openai import _Qwen4BatchedExecutionDriver
+    from tests.test_v321_paged_qsa_cow_24lane import _MiniQwen4CowModel, _tiny_qsa_args
+
+    mini = _MiniQwen4CowModel(_tiny_qsa_args(budget=256), dtype=mx.bfloat16)
+    bank = SessionBank(max_entries=32, max_bytes=128 << 20, checkpoint_budget_bytes=0)
+    cow_store = CowPrefixStore(max_bytes=128 << 20)
+    waiter = MtplxPrefixWaiter(cow_store=cow_store)
+    state = SimpleNamespace(
+        model=mini,
+        lm=mini,
+        runtime=SimpleNamespace(model=mini, model_path="qwen4", mtp_enabled=False, make_cache=mini.make_cache),
+        args=SimpleNamespace(preserve_thinking="on", generation_mode="ar"),
+        sessions=None,
+        allow_swap=True,
+        metal_memory_caps={"memory_limit_bytes": 64 << 30},
+        session_bank=bank,
+        v3_cow_prefix_store=cow_store,
+        v3_scheduler=None,
+    )
+    driver = _Qwen4BatchedExecutionDriver(state, mini, mini)
+    coord = Qwen4ConcurrentBatchCoordinator(
+        prefill_fn=driver.prefill_fn,
+        batched_decode_fn=driver.batched_decode_fn,
+        free_slot_state_fn=driver.free_slot_state_fn,
+    )
+    cap = Qwen4PagedCapacity(
+        bytes_per_row=2048,
+        fixed_bytes=4096,
+        budget_bytes=64 << 30,
+        context_rows=8192,
+        growth_guard=None,
+        page_size_tokens=256,
+        has_mtp=False,
+        ar_cutoff_batch=6,
+    )
+    cfg = V3SchedulerConfig(
+        max_lanes=16,
+        prefill_chunk_tokens=300,
+        active_decode_prefill_chunk_tokens=300,
+        total_kv_budget_bytes=64 << 30,
+        kv_bytes_per_token=2048,
+        enable_prefix_coalescing=True,
+        enable_cow_prefix=True,
+        page_size_tokens=256,
+        min_coalesce_prefix_tokens=256,
+        compute_mode=ComputeMode.LOSSLESS,
+        kv_layout=KvLayout.TOKEN_MAJOR,
+    )
+    sched = V3ContinuousScheduler(
+        config=cfg,
+        hooks=coord,
+        cow_store=cow_store,
+        prefix_waiter=waiter,
+        release_slot_fn=driver.release_slot,
+    )
+    sched.qwen4_capacity = cap
+    state.v3_scheduler = SimpleNamespace(scheduler=sched)
+
+    # Shared 520-token system prefix (2 full 256-token pages + 8-token partial) + unique per-agent Turn 1 & Turn 2 tails.
+    shared_prefix = tuple((i * 11 + 5) % 300 + 1 for i in range(520))
+
+    def _spec(req_id: str, sid: str, prompt: tuple[int, ...], out: int = 2) -> V3RequestSpec:
+        return V3RequestSpec(
+            request_id=req_id,
+            prompt_ids=prompt,
+            max_tokens=out,
+            verify_width=1,
+            shared_prefix_tokens=520,
+            metadata={
+                "session_id": sid,
+                "generation_kwargs": {
+                    "session_bank": bank,
+                    "session_id": sid,
+                    "generation_mode": "ar",
+                    "commit_prompt_prefix_to_bank": True,
+                    "commit_final_state_to_bank": True,
+                },
+                "request_observability": {"policy_fingerprint": "stable"},
+            },
+        )
+
+    # Turn 1: 4 concurrent agents establish the 520-token COW checkpoint AND each saves a 600-token Turn 1 bank entry.
+    t1_prompts = {
+        i: shared_prefix + tuple((i * 37 + j * 3 + 13) % 300 + 1 for j in range(80))
+        for i in range(4)
+    }
+    for i in range(4):
+        sched.submit(_spec(f"t1-{i}", f"agent-{i}", t1_prompts[i], out=2))
+    sched.run_until_idle(max_steps=100)
+    assert cow_store.stats()["checkpoints"] >= 1
+
+    # Turn 2: each agent sends its Turn 1 prompt + 100 new Turn 2 tokens (700 total).
+    # SessionBank has a longer match (600 > 520 COW), so SessionBank wins with zero Turn 1 recompute,
+    # AND every Turn 2 agent MUST retain the 2 shared COW prefix pages so PagedBatchedQSACache deduplicates!
+    t2_slots = []
+    for i in range(4):
+        p2 = t1_prompts[i] + tuple((i * 53 + j * 5 + 29) % 300 + 1 for j in range(100))
+        t2_slots.append(sched.submit(_spec(f"t2-{i}", f"agent-{i}", p2, out=8)))
+
+    # Step until all 4 Turn-2 slots are admitted, prefilled, and merged into decode!
+    saw_paged_shared = False
+    for _ in range(120):
+        sched.step()
+        if driver._active_cache is not None and isinstance(driver._active_cache[0], PagedBatchedQSACache):
+            pg_cache = driver._active_cache[0]
+            if pg_cache.batch_size == 4 and pg_cache.shared_page_count == 2:
+                # 2 shared COW pages + 4 * 1 private tail page = 6 live pages (vs 12 unshared)!
+                assert pg_cache.total_live_pages <= 6
+                saw_paged_shared = True
+        if all(s.phase.value == "finished" for s in t2_slots):
+            break
+
+    assert all(s.phase.value == "finished" for s in t2_slots)
+    assert saw_paged_shared, "Turn 2 SessionBank restores failed to activate shared-page PagedBatchedQSACache!"
+    for s in t2_slots:
+        assert s.prefix_restored_tokens >= 600
+        assert s.metadata.get("session_cache_source") == "ram"
+        assert s.metadata.get("cow_prefix_shared_pages") is True
+        # Lease cleanly released on finish (zero retention leak).
+        assert s.cow_view is None
+    # All leases returned to 0 refcount in CowPrefixStore!
+    assert cow_store.stats()["active_leases"] == 0
+
+
+def test_growth_fits_tier2_sheds_decoding_sessions_under_high_b_deficit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When idle bank entries cannot cover a decode growth deficit, Tier 2 sheds already-decoding V3 entries."""
+    from mtplx.batching.state import RequestPhase
+    from mtplx.server.openai import _Qwen4BatchedExecutionDriver
+
+    state = SimpleNamespace(
+        runtime=None,
+        args=SimpleNamespace(),
+        allow_swap=False,
+        metal_memory_caps={"memory_limit_bytes": 100_000},
+        sessions=SimpleNamespace(_sessions={}),
+    )
+    drv = object.__new__(_Qwen4BatchedExecutionDriver)
+    drv.state = state
+    drv.lm = SimpleNamespace(mtp=None)
+    drv.model = SimpleNamespace()
+    drv._active_cache = None
+    drv._active_mtp_cache = None
+    drv._slot_single_caches = {}
+    drv._slot_single_mtp_caches = {}
+    drv._pending_retries = {}
+    drv._queued_final_checkpoints = {}
+    drv._active_donor_holds = {}
+    drv._live_slots = {}
+
+    # Two sessions actively decoding (prompt_tokens_done == prompt_len) + one session waiting/prefilling.
+    dec_a = SimpleNamespace(
+        slot_id=1,
+        request_id="r-a",
+        prompt_ids=(1, 2, 3),
+        prompt_len=3,
+        prompt_tokens_done=3,
+        phase=RequestPhase.DECODING,
+        metadata={"session_id": "dec-a", "generation_kwargs": {}},
+    )
+    dec_b = SimpleNamespace(
+        slot_id=2,
+        request_id="r-b",
+        prompt_ids=(4, 5, 6),
+        prompt_len=3,
+        prompt_tokens_done=3,
+        phase=RequestPhase.DECODE_READY,
+        metadata={"session_id": "dec-b", "generation_kwargs": {}},
+    )
+    pf_c = SimpleNamespace(
+        slot_id=3,
+        request_id="r-c",
+        prompt_ids=(7, 8, 9),
+        prompt_len=3,
+        prompt_tokens_done=0,
+        phase=RequestPhase.PREFILLING,
+        metadata={"session_id": "pf-c", "generation_kwargs": {}},
+    )
+    sched = SimpleNamespace(
+        _waiting=[],
+        _prefix_waiting=[],
+        _prefill=[pf_c],
+        _decode_ready=[],
+        _postcommit=[],
+        _draining=None,
+        _active={1: dec_a, 2: dec_b, 3: pf_c},
+    )
+    state.v3_scheduler = SimpleNamespace(scheduler=sched)
+
+    price_log: list[dict[str, Any]] = []
+    shrink_log: list[dict[str, Any]] = []
+
+    class _Bank:
+        total_nbytes = 40_000
+
+        def restore_plan(self, token_ids: Any, **_kw: Any) -> dict[str, Any]:
+            t = tuple(int(x) for x in token_ids)
+            if t == (7, 8, 9):
+                return {"keys": {(7, 8, 9)}, "reuse_tokens": 3, "source": SimpleNamespace(token_ids=(7, 8, 9)), "mode": "exact"}
+            return {"keys": set(), "reuse_tokens": 0, "source": None, "mode": "none"}
+
+        def reclaimable_nbytes(
+            self, *, keep_session_ids: Any = (), protect_tokens: Any = None, protect_keys: Any = None
+        ) -> int:
+            keep = set(keep_session_ids)
+            price_log.append(
+                {"keep": keep, "protect_tokens": protect_tokens, "protect_keys": set(protect_keys or ())}
+            )
+            # Idle bank holds 0 bytes; dec-a and dec-b each hold 15_000 bytes; pf-c holds 10_000.
+            total = 0
+            if "dec-a" not in keep:
+                total += 15_000
+            if "dec-b" not in keep:
+                total += 15_000
+            if "pf-c" not in keep and (7, 8, 9) not in (protect_keys or ()):
+                total += 10_000
+            return total
+
+        def shrink_for_admission(
+            self,
+            target: int,
+            *,
+            protect_tokens: Any = None,
+            protect_keys: Any = None,
+            protect_session_ids: Any = None,
+            reason: str = "",
+        ) -> tuple[int, int]:
+            shrink_log.append(
+                {
+                    "target": target,
+                    "keep": set(protect_session_ids or ()),
+                    "protect_tokens": protect_tokens,
+                    "protect_keys": set(protect_keys or ()),
+                    "reason": reason,
+                }
+            )
+            return (0, 2)
+
+    bank = _Bank()
+    state.session_bank = bank
+    monkeypatch.setattr(openai_mod, "_in_flight_session_ids", lambda _s: {"dec-a", "dec-b", "pf-c"})
+    # Initial deficit > 0 (active=95_000 vs line~85_000), after Tier 2 shrink drops to 50_000.
+    active_seq = iter([95_000, 95_000, 50_000])
+    monkeypatch.setattr(
+        openai_mod,
+        "_mlx_memory_stats_live",
+        lambda: {"ok": True, "active_memory_bytes": next(active_seq), "cache_memory_bytes": 0},
+    )
+    monkeypatch.setattr(openai_mod, "phys_footprint_bytes", lambda: 0)
+    monkeypatch.setattr(openai_mod, "_read_system_memory", lambda: None)
+    monkeypatch.setattr(openai_mod, "_release_allocator_pool", lambda: None)
+
+    assert drv.growth_fits(10_000, dec_a) is True
+    # Tier 1 saw all 3 busy (0 reclaimable); Tier 2 dropped dec-a & dec-b while keeping pf-c & pf-c's donor!
+    assert len(price_log) == 2
+    assert price_log[0]["keep"] == {"dec-a", "dec-b", "pf-c"}
+    assert price_log[1]["keep"] == {"pf-c"}
+    assert (7, 8, 9) in price_log[1]["protect_keys"]
+    assert len(shrink_log) == 1
+    assert shrink_log[0]["reason"] == "qwen4_batch_growth_decode_shed"
+    assert shrink_log[0]["keep"] == {"pf-c"}
+    assert (7, 8, 9) in shrink_log[0]["protect_keys"]

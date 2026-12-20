@@ -1704,7 +1704,7 @@ class GpuResidentPLETable:
                 else input_ids.astype(prev.dtype)
             )
         token_window = mx.concatenate([prev, ids], axis=1)
-        new_hist = token_window[:, -self.context_len :]
+        new_hist = mx.contiguous(token_window[:, -self.context_len :])
         emb = self.gather_window(
             token_window, out_dtype=out_dtype, flatten_heads=flatten_heads
         )

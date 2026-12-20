@@ -2020,18 +2020,18 @@ def test_batch_mtp_extends_moe_grouped_verify_trunk_and_draft_before_trace(monke
         ("trunk", (64,), None, None),
     ]
 
-    # 2. Wide MTP (depth > 0): trunk extends B*(1+depth), draft extends B with runtime mode/proofs!
+    # 2. Wide MTP (depth > 0): trunk extends B*(1+depth), draft extends both B and B*depth!
     hc_calls.clear()
     moe_calls.clear()
-    bm._maybe_extend_verify_widths(driver, 8, 2)   # trunk=24, draft=8
-    bm._maybe_extend_verify_widths(driver, 16, 1)  # trunk=32, draft=16
-    bm._maybe_extend_verify_widths(driver, 16, 3)  # trunk=64, draft=16
-    assert hc_calls == [24, 8, 32, 16, 64, 16]
+    bm._maybe_extend_verify_widths(driver, 8, 2)   # trunk=24, draft=(8, 16)
+    bm._maybe_extend_verify_widths(driver, 16, 1)  # trunk=32, draft=(16,)
+    bm._maybe_extend_verify_widths(driver, 16, 3)  # trunk=64, draft=(16, 48)
+    assert hc_calls == [24, 8, 16, 32, 16, 64, 16, 48]
     assert moe_calls == [
         ("trunk", (24,), None, None),
-        ("draft", (8,), "hybrid", "fake-proofs"),
+        ("draft", (8, 16), "hybrid", "fake-proofs"),
         ("trunk", (32,), None, None),
         ("draft", (16,), "hybrid", "fake-proofs"),
         ("trunk", (64,), None, None),
-        ("draft", (16,), "hybrid", "fake-proofs"),
+        ("draft", (16, 48), "hybrid", "fake-proofs"),
     ]

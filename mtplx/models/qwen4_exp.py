@@ -14735,9 +14735,10 @@ class NGramEmbedding(nn.Module):
                     (B, self.context_len), self.eos_id, dtype=mx.int64
                 )
             if cache is not None:
-                cache[state_idx] = mx.concatenate([prev, ids], axis=1)[
-                    :, -self.context_len :
-                ]
+                if _S >= self.context_len:
+                    cache[state_idx] = mx.contiguous(ids[:, -self.context_len :])
+                else:
+                    cache[state_idx] = mx.concatenate([prev[:, _S:], ids], axis=1)
             return compiled
         staged = getattr(self, "_staged", None)
         if staged is not None:
@@ -14796,7 +14797,7 @@ class NGramEmbedding(nn.Module):
                 prev = mx.full((B, self.context_len), self.eos_id, dtype=mx.int64)
         history = mx.concatenate([prev, ids], axis=1)
         if cache is not None:
-            cache[state_idx] = history[:, -self.context_len :]
+            cache[state_idx] = mx.contiguous(history[:, -self.context_len :])
 
         shifted = [self._shift_ignore_eos(history, s) for s in range(self.ngram_size)]
         blocks = []
@@ -15274,7 +15275,7 @@ class PLELayer(nn.Module):
                     ),
                 )
         if cache is not None:
-            cache[self.CONV_IDX] = window[:, -self.conv_state_len :, :]
+            cache[self.CONV_IDX] = mx.contiguous(window[:, -self.conv_state_len :, :])
         out = mx.conv1d(
             window,
             self.conv_weight,
@@ -15393,7 +15394,7 @@ class PLELayer(nn.Module):
                         _record_boundary_capture(cache, edge, "ple", (empty, ngram_tail))
                 if cache is not None and state_len > 0:
                     if S >= state_len:
-                        cache[self.CONV_IDX] = gvn[:, -state_len:, :]
+                        cache[self.CONV_IDX] = mx.contiguous(gvn[:, -state_len:, :])
                     else:
                         base_state = (
                             prev_state
@@ -15460,7 +15461,7 @@ class PLELayer(nn.Module):
                     ),
                 )
         if cache is not None and self.conv_state_len > 0:
-            cache[self.CONV_IDX] = window[:, -self.conv_state_len :, :]
+            cache[self.CONV_IDX] = mx.contiguous(window[:, -self.conv_state_len :, :])
         K = int(self.conv_kernel_size)
         D = int(self.conv_dilation)
         taps = tuple(window[:, k * D : k * D + S, :] for k in range(K))

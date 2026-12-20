@@ -586,11 +586,24 @@ class _Runner:
         binding.carried = None
         if binding.image_tail and binding.in_image_block(lead):
             return self._decline(slots, "image_tail", depth=depth)
-        if carried is None and self.lm.model._ple_stage_idxs:
-            # AR retains strided views of [old, new]. Normalize just the two
-            # short PLE tails at handoff, leaving the replay safety fence on.
-            ple = target[self.lm.model._ple_stage_idxs[0]]
-            ple[2], ple[3] = mx.contiguous(ple[2]), mx.contiguous(ple[3])
+        if carried is None:
+            # Prefill/eager-AR handoffs may carry strided views on linear-state
+            # leaves (GDN conv/ssm or PLE conv/ngram) or rectangular QSA banks.
+            # Normalize once at cohort boundary (zero-copy when already
+            # contiguous), keeping the replay strided-input safety fence on.
+            for layer, entry in zip(self.lm.model.layers, target):
+                if entry is None:
+                    continue
+                if layer.is_linear:
+                    leaves = entry.cache
+                    for idx, leaf in enumerate(leaves):
+                        if leaf is not None:
+                            leaves[idx] = mx.contiguous(leaf)
+                elif not is_paged:
+                    for attr in ("keys", "values", "raw_keys", "pooled"):
+                        arr = getattr(entry, attr, None)
+                        if arr is not None:
+                            setattr(entry, attr, mx.contiguous(arr))
 
         paged_extra: tuple = ()
         paged_spec = None
@@ -848,15 +861,20 @@ class _Runner:
     def _maybe_extend_verify_widths(self, driver, batch_size: int, depth: int) -> None:
         """Prove HC and grouped MoE widths (up to M=64) on trunk + draft head before tracing."""
         trunk_rows = int(batch_size) * (1 + int(depth))
-        draft_rows = int(batch_size) if int(depth) > 0 and self.has_mtp_head else 0
+        draft_widths = (
+            tuple(dict.fromkeys((int(batch_size), int(batch_size) * int(depth))))
+            if int(depth) > 0 and self.has_mtp_head
+            else ()
+        )
         if driver is not None:
             if trunk_rows >= 2:
                 driver._maybe_extend_hc_verify_width(trunk_rows)
-            if draft_rows >= 2 and draft_rows != trunk_rows:
-                driver._maybe_extend_hc_verify_width(draft_rows)
+            for w in draft_widths:
+                if w >= 2 and w != trunk_rows:
+                    driver._maybe_extend_hc_verify_width(w)
         rt = getattr(getattr(driver, "state", None), "runtime", None)
         trunk_target = rt if rt is not None else self.lm
-        if trunk_rows >= 1 or draft_rows >= 1:
+        if trunk_rows >= 1 or draft_widths:
             from .. import runtime as _rt_mod
         if trunk_rows >= 1:
             try:
@@ -867,20 +885,20 @@ class _Runner:
                     trunk_rows,
                     exc,
                 )
-        if draft_rows >= 1:
+        if draft_widths:
             try:
                 eff_mode = getattr(rt, "_mtplx_moe_grouped_down_mode", None)
                 eff_proofs = getattr(rt, "_mtplx_moe_grouped_proofs", None)
                 _rt_mod.extend_qwen4_moe_grouped_verify(
                     self.lm.mtp,
-                    (draft_rows,),
+                    draft_widths,
                     down_mode=eff_mode,
                     proofs=eff_proofs,
                 )
             except Exception as exc:
                 _LOG.warning(
-                    "Qwen4 MoE grouped verify draft extend failed at M=%d: %s",
-                    draft_rows,
+                    "Qwen4 MoE grouped verify draft extend failed at M=%s: %s",
+                    draft_widths,
                     exc,
                 )
 

@@ -107,10 +107,46 @@ class RowOffsets(NamedTuple):
         return sorted(found)
 
 
+class PagedPageOffsets(NamedTuple):
+    """Int32[B] physical page indices written along axis 0 of a paged KV pool.
+
+    ``pid_indices`` names the input indices holding ``write_pid_0`` (and
+    optionally ``write_pid_1`` for multi-token verify windows). Every other
+    physical page in the pool (including all immutable shared COW prefix
+    pages) is verified unmodified by GPU chunk digest.
+    """
+
+    pid_indices: tuple[int, ...]
+
+    def chunks(self, inputs: list, shape: tuple[int, ...], itemsize: int) -> list[int]:
+        from .digest import CHUNK_BYTES
+
+        if len(shape) < 2 or not self.pid_indices:
+            raise ValueError("invalid paged write window")
+        pool_cap = int(shape[0])
+        page_bytes = int(itemsize) * math.prod(int(d) for d in shape[1:])
+        if page_bytes <= 0:
+            return []
+        found: set[int] = set()
+        for idx in self.pid_indices:
+            pids = inputs[int(idx)]
+            if pids.dtype != mx.int32 or pids.ndim != 1:
+                raise ValueError("invalid paged write pid input")
+            view = memoryview(pids)
+            for b in range(int(pids.shape[0])):
+                pid = int(view[b])
+                if pid < 0 or pid >= pool_cap:
+                    raise ValueError("paged write pid outside pool")
+                lo = pid * page_bytes
+                hi = (pid + 1) * page_bytes
+                found.update(range(lo // CHUNK_BYTES, (hi - 1) // CHUNK_BYTES + 1))
+        return sorted(found)
+
+
 # Input, axis (or a pair of adjacent axes: rows of a physical page bank),
 # offset input, rows, and optionally the corresponding state output.
-StateWindow = (tuple[int, int | tuple[int, int], int | RowOffsets, int]
-               | tuple[int, int | tuple[int, int], int | RowOffsets, int, int])
+StateWindow = (tuple[int, int | tuple[int, int], int | RowOffsets | PagedPageOffsets, int]
+               | tuple[int, int | tuple[int, int], int | RowOffsets | PagedPageOffsets, int, int])
 
 REPLAY_ENV = "MTPLX_NATIVE_ENGINE_REPLAY"  # "0": record, build and dump; never replay
 # "1": per-step GPU times, once per key, into the dump folder; "forms": that,
@@ -2889,9 +2925,18 @@ class ReplaySite:
             index, axis, offset, rows = window[:4]
             state_output = window[4] if len(window) == 5 else None
             index = int(index)
-            start_index = offset.index if isinstance(offset, RowOffsets) else int(offset)
-            if index not in clobbered or not 0 <= start_index < len(inputs):
-                continue
+            if isinstance(offset, PagedPageOffsets):
+                if (
+                    index not in clobbered
+                    or not offset.pid_indices
+                    or any(not 0 <= int(i) < len(inputs) for i in offset.pid_indices)
+                ):
+                    continue
+                start_index = -1
+            else:
+                start_index = offset.index if isinstance(offset, RowOffsets) else int(offset)
+                if index not in clobbered or not 0 <= start_index < len(inputs):
+                    continue
             # The allocator may recycle this buffer for another layer's
             # identically shaped bank. That recording can still replay, but
             # its whole-bank copy would overwrite the reference's live history.
@@ -2927,7 +2972,12 @@ class ReplaySite:
                 shape = (*shape[:first], shape[first] * shape[second], *shape[second + 1:])
                 axis = first
             size = int(array.dtype.size)
-            if isinstance(offset, RowOffsets):
+            if isinstance(offset, PagedPageOffsets):
+                key = offset, shape, size
+                if key not in batched:
+                    batched[key] = offset.chunks(inputs, shape, size)
+                chunks = batched[key]
+            elif isinstance(offset, RowOffsets):
                 key = offset, shape, size, axis, rows
                 if key not in batched:
                     batched[key] = offset.chunks(inputs[start_index], shape, size, axis, rows)

@@ -36937,6 +36937,70 @@ class _Qwen4BatchedExecutionDriver:
                         protected_sids.add(str(sid))
         return waiting_sids - protected_sids
 
+    def _v3_decoding_only_session_ids(
+        self, scheduler: Any, candidate_slot: Any
+    ) -> set[str]:
+        """V3 sessions strictly in active decode (already restored; safe for emergency Tier-2 shed)."""
+        if scheduler is None:
+            return set()
+        if (
+            bool(getattr(_SERIAL_V3_YIELD_TLS, "in_yield", False))
+            or int(getattr(_SERIAL_V3_YIELD_TLS, "suspended_solo_depth", 0) or 0) > 0
+        ):
+            return set()
+        active_map = getattr(scheduler, "_active", None)
+        if not active_map:
+            return set()
+        active_items = (
+            list(active_map.values())
+            if isinstance(active_map, Mapping)
+            else list(active_map)
+        )
+        non_decode_sids: set[str] = set()
+        for attr in ("_waiting", "_prefix_waiting", "_prefill", "_postcommit"):
+            q = getattr(scheduler, attr, None)
+            if not q:
+                continue
+            items = q.values() if isinstance(q, Mapping) else q
+            for item in list(items):
+                sid = self._v3_slot_session_id(item)
+                if sid:
+                    non_decode_sids.add(sid)
+        draining = getattr(scheduler, "_draining", None)
+        if draining is not None:
+            sid = self._v3_slot_session_id(draining)
+            if sid:
+                non_decode_sids.add(sid)
+        sessions_mgr = getattr(self.state, "sessions", None)
+        for s in (getattr(sessions_mgr, "_sessions", None) or {}).values():
+            if getattr(s, "pending_postcommit", False):
+                sid = getattr(s, "session_id", None)
+                if sid:
+                    non_decode_sids.add(str(sid))
+        decode_sids: set[str] = set()
+        for item in active_items:
+            sid = self._v3_slot_session_id(item)
+            if not sid:
+                continue
+            phase_name = str(getattr(getattr(item, "phase", None), "name", "") or "").upper()
+            p_len = int(getattr(item, "prompt_len", 0) or 0)
+            p_done = int(getattr(item, "prompt_tokens_done", 0) or 0)
+            if phase_name in ("DECODE_READY", "DECODING") and p_len > 0 and p_done >= p_len:
+                decode_sids.add(sid)
+            else:
+                non_decode_sids.add(sid)
+        if candidate_slot is not None:
+            cand_sid = self._v3_slot_session_id(candidate_slot)
+            if cand_sid:
+                c_phase = str(
+                    getattr(getattr(candidate_slot, "phase", None), "name", "") or ""
+                ).upper()
+                c_len = int(getattr(candidate_slot, "prompt_len", 0) or 0)
+                c_done = int(getattr(candidate_slot, "prompt_tokens_done", 0) or 0)
+                if not (c_phase in ("DECODE_READY", "DECODING") and c_len > 0 and c_done >= c_len):
+                    non_decode_sids.add(cand_sid)
+        return decode_sids - non_decode_sids
+
     def _pending_shared_first_write_bytes(self) -> int:
         total = 0
         for sid, cost in list(self._pending_retries.items()):
@@ -37031,59 +37095,110 @@ class _Qwen4BatchedExecutionDriver:
                     protected_donor_keys = self._collect_outstanding_donor_keys(bank, slot)
                     candidate_protect_tokens = self._v3_slot_prompt_bank_keys(slot)
                     price = getattr(bank, "reclaimable_nbytes", None)
-                    can_reclaim = True
-                    if callable(price):
-                        if _callable_accepts_keyword(price, "protect_keys"):
-                            reclaimable = int(
-                                price(
-                                    keep_session_ids=busy,
-                                    protect_tokens=candidate_protect_tokens,
-                                    protect_keys=protected_donor_keys,
-                                )
-                                or 0
-                            )
-                        else:
-                            reclaimable = int(
-                                price(
-                                    keep_session_ids=busy,
-                                    protect_tokens=candidate_protect_tokens,
-                                )
-                                or 0
-                            )
-                            entries_map = getattr(bank, "_entries", None)
-                            if isinstance(entries_map, Mapping) and protected_donor_keys:
-                                base_protected = (
-                                    set(bank.restore_source_keys(candidate_protect_tokens))
-                                    if (
-                                        candidate_protect_tokens
-                                        and callable(getattr(bank, "restore_source_keys", None))
+
+                    def _try_bank_shrink(
+                        keep_sids: set[str],
+                        donor_keys: set[tuple[int, ...]],
+                        protect_toks: Any,
+                        shrink_reason: str,
+                    ) -> bool:
+                        nonlocal deficit
+                        if bank.total_nbytes < deficit:
+                            return False
+                        can_reclaim = True
+                        if callable(price):
+                            if _callable_accepts_keyword(price, "protect_keys"):
+                                reclaimable = int(
+                                    price(
+                                        keep_session_ids=keep_sids,
+                                        protect_tokens=protect_toks,
+                                        protect_keys=donor_keys,
                                     )
-                                    else set()
+                                    or 0
                                 )
-                                for ek in set(protected_donor_keys) - base_protected:
-                                    entry = entries_map.get(ek)
-                                    if entry is None:
-                                        continue
-                                    esid = getattr(entry, "session_id", None)
-                                    if esid and str(esid) in busy:
-                                        continue
-                                    reclaimable -= int(getattr(entry, "held_nbytes", 0) or 0)
-                                reclaimable = max(0, reclaimable)
-                        can_reclaim = reclaimable >= deficit
-                    if can_reclaim:
+                            else:
+                                reclaimable = int(
+                                    price(
+                                        keep_session_ids=keep_sids,
+                                        protect_tokens=protect_toks,
+                                    )
+                                    or 0
+                                )
+                                entries_map = getattr(bank, "_entries", None)
+                                if isinstance(entries_map, Mapping) and donor_keys:
+                                    base_protected = (
+                                        set(bank.restore_source_keys(protect_toks))
+                                        if (
+                                            protect_toks
+                                            and callable(getattr(bank, "restore_source_keys", None))
+                                        )
+                                        else set()
+                                    )
+                                    for ek in set(donor_keys) - base_protected:
+                                        entry = entries_map.get(ek)
+                                        if entry is None:
+                                            continue
+                                        esid = getattr(entry, "session_id", None)
+                                        if esid and str(esid) in keep_sids:
+                                            continue
+                                        reclaimable -= int(getattr(entry, "held_nbytes", 0) or 0)
+                                    reclaimable = max(0, reclaimable)
+                            can_reclaim = reclaimable >= deficit
+                        if not can_reclaim:
+                            return False
                         shrink_kw: dict[str, Any] = {
-                            "protect_tokens": candidate_protect_tokens,
-                            "protect_session_ids": busy,
-                            "reason": "qwen4_batch_growth",
+                            "protect_tokens": protect_toks,
+                            "protect_session_ids": keep_sids,
+                            "reason": shrink_reason,
                         }
                         if _callable_accepts_keyword(bank.shrink_for_admission, "protect_keys"):
-                            shrink_kw["protect_keys"] = protected_donor_keys
+                            shrink_kw["protect_keys"] = donor_keys
                         bank.shrink_for_admission(
                             bank.total_nbytes - deficit,
                             **shrink_kw,
                         )
                         _release_allocator_pool()
                         deficit = shortfall()
+                        return True
+
+                    _try_bank_shrink(
+                        busy,
+                        protected_donor_keys,
+                        candidate_protect_tokens,
+                        "qwen4_batch_growth",
+                    )
+                    if deficit > 0 and scheduler is not None and bank.total_nbytes >= deficit:
+                        # Emergency Tier 2: when idle bank entries cannot cover a real
+                        # growth deficit (would otherwise 507 live streams), allow
+                        # shedding already-restored V3 decoding sessions' obsolete RAM
+                        # snapshots while still protecting all waiting/prefill donors.
+                        decoding_only = self._v3_decoding_only_session_ids(scheduler, slot)
+                        emergency_busy = busy - decoding_only
+                        if emergency_busy != busy:
+                            c_phase = str(
+                                getattr(getattr(slot, "phase", None), "name", "") or ""
+                            ).upper()
+                            c_done = int(getattr(slot, "prompt_tokens_done", 0) or 0)
+                            c_len = int(getattr(slot, "prompt_len", 0) or 0)
+                            cand_already_decoding = (
+                                c_phase in ("DECODE_READY", "DECODING")
+                                and c_len > 0
+                                and c_done >= c_len
+                            )
+                            t2_donors = (
+                                self._collect_outstanding_donor_keys(bank, None)
+                                if cand_already_decoding
+                                else protected_donor_keys
+                            )
+                            t2_protect_toks = (
+                                None if cand_already_decoding else candidate_protect_tokens
+                            )
+                            _try_bank_shrink(
+                                emergency_busy,
+                                t2_donors,
+                                t2_protect_toks,
+                                "qwen4_batch_growth_decode_shed",
+                            )
         except Exception as exc:
             _note_guard_health(state, where="qwen4_batch_growth", error=exc)
             LOGGER.warning("Qwen4 cache growth check failed: %s", exc)
@@ -40086,7 +40201,7 @@ class _Qwen4BatchedExecutionDriver:
                 lease is not None
                 and not getattr(lease, "released", True)
                 and isinstance(meta, Mapping)
-                and bool(meta.get("cow_prefix_hit"))
+                and bool(meta.get("cow_prefix_hit") or meta.get("cow_prefix_shared_pages"))
             ):
                 ckpt = lease.checkpoint
                 private_pages = getattr(cow_view, "_private_pages", None) or {}
@@ -40136,6 +40251,129 @@ class _Qwen4BatchedExecutionDriver:
         if not by_layer and not mtp_by_layer:
             return None
         return by_layer, mtp_by_layer, pg
+
+    def _attach_validated_cow_prefix_to_restored_cache(
+        self,
+        *,
+        slot: Any,
+        restored: Any,
+        cow_cand_len: int,
+        prefix_len: int,
+        exact_full: bool,
+    ) -> bool:
+        """Bind validated immutable COW prefix pages onto a longer SessionBank restore.
+
+        Preserves both zero-recompute warm SessionBank prefix reuse (e.g. Turn 2
+        agent history) and shared physical COW prefix deduplication inside
+        ``PagedBatchedQSACache`` without touching reference-leased bank objects.
+        """
+        from mtplx.models.qwen4_exp import PagedQSAPage, QSACache
+
+        if cow_cand_len <= 0 or prefix_len <= cow_cand_len:
+            return False
+        if getattr(restored, "is_reference_lease", False):
+            return False
+        if "reference_lease" in str(getattr(restored, "restore_mode", "") or ""):
+            return False
+        cow_view = getattr(slot, "cow_view", None)
+        lease = getattr(cow_view, "lease", None) if cow_view is not None else None
+        if lease is None or getattr(lease, "released", True):
+            return False
+        cache = getattr(restored, "cache", None)
+        if not cache:
+            return False
+        try:
+            ckpt = lease.checkpoint
+            aux = ckpt.aux_snapshot
+            pg = int(aux.get("page_size", 256) or 256)
+            if pg <= 0 or cow_cand_len < pg:
+                return False
+            cid = int(ckpt.checkpoint_id)
+            by_layer: dict[int, list[PagedQSAPage]] = {}
+            n_full_pages = 0
+            for sp in ckpt.pages:
+                pl = sp.read()
+                if not isinstance(pl, Mapping) or pl.get("kind") != "qwen4_qsa_pages_v1":
+                    return False
+                vtok = int(pl.get("valid_tokens", 0) or 0)
+                if vtok != pg:
+                    break
+                layer_rows = pl.get("model_layers", ())
+                if not layer_rows:
+                    return False
+                for layer_idx, k_sl, v_sl, r_sl, p_sl in layer_rows:
+                    if p_sl is None:
+                        return False
+                    by_layer.setdefault(int(layer_idx), []).append(
+                        PagedQSAPage(
+                            key=(cid, int(sp.physical_page_id)),
+                            page_size=pg,
+                            valid_tokens=pg,
+                            keys=k_sl,
+                            values=v_sl,
+                            raw_keys=r_sl,
+                            pooled=p_sl,
+                        )
+                    )
+                n_full_pages += 1
+            if n_full_pages <= 0 or n_full_pages * pg > cow_cand_len:
+                return False
+
+            layer_pages: list[tuple[QSACache, tuple[PagedQSAPage, ...]]] = []
+            for layer_idx, entry in enumerate(cache):
+                if not isinstance(entry, QSACache):
+                    continue
+                pages = by_layer.get(layer_idx)
+                if not pages or len(pages) != n_full_pages:
+                    return False
+                p0 = pages[0]
+                ratio = max(1, int(entry.ratio))
+                if (
+                    getattr(entry, "kv_i8", None) is not None
+                    or entry.kv.keys is None
+                    or entry.kv.values is None
+                    or entry.raw_keys is None
+                    or entry.pooled is None
+                    or (pg % ratio) != 0
+                    or int(entry.offset) < n_full_pages * pg
+                    or int(entry.pooled_len) < n_full_pages * (pg // ratio)
+                    or entry.kv.keys.dtype != p0.keys.dtype
+                    or entry.kv.values.dtype != p0.values.dtype
+                    or entry.raw_keys.dtype != p0.raw_keys.dtype
+                    or entry.pooled.dtype != p0.pooled.dtype
+                    or int(entry.kv.keys.shape[1]) != int(p0.keys.shape[0])
+                    or int(entry.kv.keys.shape[-1]) != int(p0.keys.shape[-1])
+                    or int(entry.kv.values.shape[1]) != int(p0.values.shape[0])
+                    or int(entry.kv.values.shape[-1]) != int(p0.values.shape[-1])
+                    or int(entry.raw_keys.shape[-1]) != int(p0.raw_keys.shape[-1])
+                    or int(entry.pooled.shape[-1]) != int(p0.pooled.shape[-1])
+                ):
+                    return False
+                layer_pages.append((entry, tuple(pages)))
+            if not layer_pages:
+                return False
+
+            for entry, pages_tuple in layer_pages:
+                entry._cow_prefix_pages = pages_tuple
+                if exact_full:
+                    entry.compact_to_parked_tail()
+            tail_delta = int(prefix_len) - int(getattr(cow_view, "total_tokens", cow_cand_len))
+            if tail_delta > 0:
+                cow_view.append_tail_tokens(tail_delta)
+            slot.metadata["cow_prefix_shared_pages"] = True
+            slot.metadata.pop("_cow_pending_prefix_tokens", None)
+            sched_obj = self._scheduler_obj()
+            confirm_fn = getattr(sched_obj, "confirm_qwen4_cow_validated", None)
+            if callable(confirm_fn):
+                confirm_fn(slot)
+            return True
+        except Exception as exc:
+            LOGGER.warning(
+                "Qwen4 COW prefix attachment onto SessionBank restore skipped for slot %s: %s",
+                slot.slot_id,
+                exc,
+            )
+            return False
 
     def _attach_cow_pages_to_active_batch(self, active_ids: Sequence[int]) -> None:
         """Ensure active slots in a contiguous BatchedQSACache carry their COW prefix pages."""
@@ -40642,20 +40880,29 @@ class _Qwen4BatchedExecutionDriver:
                             or (exact_full and restored.logits is not None)
                         )
                         if can_use and cow_cand_len > 0 and getattr(slot, "cow_view", None) is not None:
-                            # Switching from shared COW to an unshared bank restore:
-                            # reprice before releasing COW; keep COW if bank won't fit!
-                            saved_cow_view = slot.cow_view
-                            slot.cow_view = None
-                            if self._recheck_cow_fallback_capacity(slot):
-                                try:
-                                    saved_cow_view.close()
-                                except Exception:
-                                    pass
-                                slot.metadata.pop("_cow_pending_prefix_tokens", None)
+                            if self._attach_validated_cow_prefix_to_restored_cache(
+                                slot=slot,
+                                restored=restored,
+                                cow_cand_len=cow_cand_len,
+                                prefix_len=prefix_len,
+                                exact_full=exact_full,
+                            ):
                                 cow_cand_len = 0
                             else:
-                                slot.cow_view = saved_cow_view
-                                can_use = False
+                                # Switching from shared COW to an unshared bank restore:
+                                # reprice before releasing COW; keep COW if bank won't fit!
+                                saved_cow_view = slot.cow_view
+                                slot.cow_view = None
+                                if self._recheck_cow_fallback_capacity(slot):
+                                    try:
+                                        saved_cow_view.close()
+                                    except Exception:
+                                        pass
+                                    slot.metadata.pop("_cow_pending_prefix_tokens", None)
+                                    cow_cand_len = 0
+                                else:
+                                    slot.cow_view = saved_cow_view
+                                    can_use = False
                         if can_use:
                             cache = restored.cache
                             self._slot_single_caches[sid] = cache
@@ -41726,6 +41973,9 @@ class _Qwen4BatchedExecutionDriver:
             trim_qwen4_batch_qsa_slots(self._active_mtp_cache, [K - 1] * B)
         max_acc = max(eff_accepts)
         if max_acc > 0:
+            hist_rows = B * max_acc
+            self._maybe_extend_hc_verify_width(hist_rows)
+            self._maybe_extend_moe_verify_width(hist_rows, include_mtp=True)
             w_adv = widened_all[:, :max_acc, :]
             tok_adv = draft_mat[:, :max_acc]
             tok_emb_adv = self.lm.model.embed_tokens(tok_adv)
