@@ -2448,6 +2448,14 @@ def test_moe_35b_prefill_knee_prevents_tiny_chunk_collapse_starvation_and_stutte
     assert learned_fixed >= 0.040, f"expected learned MoE fixed floor >= 40ms, got {learned_fixed*1000:.1f}ms"
     assert next_cap >= 128, f"expected MoE affine knee >= 128 tok even on direct config, got {next_cap}"
 
+    # Physical boundary for sparse MoE prefill pacing:
+    # - 1 decoder + 1 background prefiller: smooth pacing keeps inter-token p95 <= 80 ms
+    #   and max < 250 ms (0 freezes).
+    # - Multi-reader wave (n_prefill >= 2, e.g. 4-client Pi / 8..24-client concurrency):
+    #   on Qwen4-35B MoE every 128..320-tok chunk costs ~70-107 ms (shrinking below 128 tok
+    #   collapses prefill throughput, and inserting 23 decode rounds per chunk across a wave
+    #   would push waiting TTFT past 35-40 s). Multi-reader waves therefore enforce
+    #   max < 250 ms (0 freezes, steady ~7-8 updates/s) and fast wall-clock TTFT (< 15 s).
     # (3) B=4 with 1 active decoder + 3 waiting 26.5K Pi prefillers (shared 26.2K system prompt):
     #     all 3 waiting prefillers finish in < 15 s simulated TTFT with chunks >= 128 and 0 freezes >= 250 ms.
     clock_pi = _FakeClock()
@@ -2557,3 +2565,195 @@ def test_moe_35b_prefill_knee_prevents_tiny_chunk_collapse_starvation_and_stutte
         f"553-tok warm wave fragmented past 3 chunks: {[s.prefill_chunks_run for s in b8_slots]}"
     )
     assert _pct(b8_ttfts, 95) < 4.0, f"B=8 p95 TTFT regressed: {_pct(b8_ttfts, 95):.2f}s"
+
+
+def test_dense_prefill_meeting_80ms_budget_keeps_existing_debt_policy() -> None:
+    """Dense 4K prompt with 37.5 ms chunks + 40 ms decode (77.5 ms <= 80 ms) must never trigger MoE smooth debt."""
+    from mtplx.memory_plan import GIB, ModelMemoryProfile
+
+    dev_m5 = device_work_profile_for_chip("Apple M5 Max", gpu_cores=40)
+    dense_profile = ModelMemoryProfile(
+        model_weights_bytes=int(16.0 * GIB),
+        has_mtp=True,
+        config={
+            "model_type": "qwen3_5",
+            "hidden_size": 5120,
+            "num_hidden_layers": 64,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+        },
+    )
+    cfg_dense = V3SchedulerConfig.from_memory_plan(
+        ram_gb=128,
+        model_profile=dense_profile,
+        context_len=32_768,
+        device_profile=dev_m5,
+        enable_cow_prefix=False,
+    )
+    assert cfg_dense.active_decode_target_stall_s == pytest.approx(0.040)
+
+    clock = _FakeClock()
+    hooks = _ControllableHooks(clock, prefill_s_per_1k=0.60, decode_s=0.040)
+    sched = V3ContinuousScheduler(config=cfg_dense, hooks=hooks, clock=clock)
+
+    dec = sched.submit(V3RequestSpec(request_id="dense_dec", prompt_ids=tuple(range(128)), max_tokens=2000))
+    sched.step()
+    sched.step()
+    assert dec.phase == RequestPhase.DECODE_READY
+    assert dec.tokens_generated >= 1
+
+    t0 = clock.t
+    dec_ts = [t0]
+    peer = sched.submit(V3RequestSpec(request_id="dense_4k", prompt_ids=tuple(range(4096)), max_tokens=48))
+    prefill_done_s: float | None = None
+    max_smooth_due_s = 0.0
+    for _ in range(10_000):
+        before = dec.tokens_generated
+        sched.step()
+        max_smooth_due_s = max(max_smooth_due_s, float(sched._smooth_cold_due_s))
+        if prefill_done_s is None and peer.remaining_prefill_tokens == 0:
+            prefill_done_s = clock.t - t0
+        if dec.tokens_generated != before:
+            dec_ts.append(clock.t)
+        if peer.first_token_s is not None:
+            break
+
+    assert peer.error is None
+    assert peer.first_token_s is not None
+    assert prefill_done_s is not None
+    gaps_ms = [(dec_ts[i] - dec_ts[i - 1]) * 1000.0 for i in range(1, len(dec_ts))]
+    assert gaps_ms
+    assert max_smooth_due_s == 0.0, f"dense model should never charge MoE smooth debt: {max_smooth_due_s}"
+    assert sum(g >= 80.0 for g in gaps_ms) == 0, f"unexpected >=80ms dense gaps: max={max(gaps_ms):.2f}ms"
+    assert max(gaps_ms) <= 78.0, f"dense gap regressed: max={max(gaps_ms):.2f}ms"
+    assert prefill_done_s == pytest.approx(4.92, abs=0.25), (
+        f"dense 4K prefill regressed past ~4.92s baseline: {prefill_done_s:.2f}s"
+    )
+    assert (peer.first_token_s - t0) == pytest.approx(4.96, abs=0.25), (
+        f"dense 4K first token regressed past ~4.96s baseline: {peer.first_token_s - t0:.2f}s"
+    )
+
+
+def test_moe_30ms_solo_decoder_keeps_p95_under_80ms_and_stalled_owner_wakes() -> None:
+    """30 ms solo MoE decoder keeps p95 <= 80 ms on a 12,349-tok cold peer while stalled owners still wake <= 1.0 s."""
+    import math
+    from mtplx.memory_plan import GIB, ModelMemoryProfile
+
+    def _pct(vals: list[float], p: float) -> float:
+        assert vals
+        ordered = sorted(vals)
+        idx = min(len(ordered) - 1, max(0, int(math.ceil((p / 100.0) * len(ordered))) - 1))
+        return ordered[idx]
+
+    def _moe35b_prefill_s(tokens: int, kv_len: int) -> float:
+        depth = 1.0 + (kv_len / 128_000.0) * 0.45
+        return (0.050 + 0.00018 * float(tokens)) * depth
+
+    dev_m5 = device_work_profile_for_chip("Apple M5 Max", gpu_cores=40)
+    moe_profile = ModelMemoryProfile(
+        model_weights_bytes=int(36.7 * GIB),
+        has_mtp=True,
+        config={
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+            },
+        },
+    )
+    cfg_moe = V3SchedulerConfig.from_memory_plan(
+        ram_gb=128,
+        model_profile=moe_profile,
+        context_len=32_768,
+        device_profile=dev_m5,
+        enable_cow_prefix=False,
+    )
+
+    class _SoloMoEHooks:
+        def __init__(self, clock: _FakeClock) -> None:
+            self.clock = clock
+            self.suspended_solo = True
+            self.suspended_solo_unread = 0
+            self.chunks: list[int] = []
+
+        def prefill_chunk(
+            self, slot: V3Slot, *, token_budget: int, context: RoundContext
+        ) -> V3PrefillStepResult:
+            del context
+            take = min(slot.remaining_prefill_tokens, max(1, int(token_budget)))
+            dt = _moe35b_prefill_s(take, slot.prompt_tokens_done)
+            self.clock.advance(dt)
+            self.chunks.append(take)
+            done = (slot.prompt_tokens_done + take) >= slot.prompt_len
+            return V3PrefillStepResult(
+                tokens_consumed=take,
+                done_prefill=done,
+                first_token_emitted=done,
+                finished=False,
+                compute_elapsed_s=dt,
+                non_compute_elapsed_s=0.0,
+            )
+
+        def decode_microbatch(self, microbatch: Any, *, contexts: tuple[RoundContext, ...]) -> list[V3DecodeStepResult]:
+            del microbatch, contexts
+            return []
+
+        def postcommit(self, slot: V3Slot, *, context: RoundContext) -> None:
+            del slot, context
+
+    # Part A: Continuous 30 ms solo decoder + 12,349-tok cold MoE peer -> p95 == 30 ms <= 80 ms.
+    clock = _FakeClock()
+    hooks = _SoloMoEHooks(clock)
+    sched = V3ContinuousScheduler(config=cfg_moe, hooks=hooks, clock=clock)
+    for _ in range(8):
+        sched.record_external_prefill(2048 * 0.00018, tokens=2048)
+
+    solo_rd = 0.030
+    t0 = clock.t
+    peer = sched.submit(V3RequestSpec(request_id="moe_12k_30ms", prompt_ids=tuple(range(12_349)), max_tokens=48))
+    ts = [t0]
+    for _ in range(5000):
+        clock.advance(solo_rd)
+        ts.append(clock.t)
+        if peer.first_token_s is not None:
+            break
+        sched.record_external_decode(solo_rd)
+        sched.step()
+
+    assert peer.error is None
+    assert peer.first_token_s is not None
+    gaps_ms = [(ts[i] - ts[i - 1]) * 1000.0 for i in range(1, len(ts))]
+    assert all(sz >= 128 for sz in hooks.chunks[:-1]), f"MoE chunk collapsed below 128 tok: {hooks.chunks[:10]}"
+    assert _pct(gaps_ms, 95) <= 80.0, f"30ms solo MoE p95 exceeded 80ms: {_pct(gaps_ms, 95):.3f}ms"
+    assert _pct(gaps_ms, 95) == pytest.approx(30.0, abs=0.5), f"expected 30ms p95, got {_pct(gaps_ms, 95):.3f}ms"
+    assert max(gaps_ms) < 250.0, f"30ms solo MoE froze >= 250ms: max={max(gaps_ms):.1f}ms"
+    assert (peer.first_token_s - t0) < 35.0, f"30ms solo MoE peer starved: {peer.first_token_s - t0:.2f}s"
+
+    # Part B: Stalled 30 ms solo owner still wakes waiting prefiller within <= 1.0 s.
+    clock_stall = _FakeClock()
+    hooks_stall = _SoloMoEHooks(clock_stall)
+    sched_stall = V3ContinuousScheduler(config=cfg_moe, hooks=hooks_stall, clock=clock_stall)
+    for _ in range(8):
+        sched_stall.record_external_prefill(2048 * 0.00018, tokens=2048)
+    sched_stall.record_external_decode(solo_rd)
+    sched_stall.submit(V3RequestSpec(request_id="stalled_peer", prompt_ids=tuple(range(12_349)), max_tokens=48))
+    assert sched_stall.step() is True
+    assert len(hooks_stall.chunks) == 1
+    assert sched_stall._smooth_cold_due_s == pytest.approx(23 * solo_rd, abs=1e-4)
+
+    # At 0.50 s without decode progress, smooth pacing is still holding (not cut short at 0.48 s).
+    clock_stall.advance(0.50)
+    assert sched_stall.step() is False
+    assert len(hooks_stall.chunks) == 1
+
+    # By 1.00 s total stall (<= 1.0 s bound), external deadline wakes the prefiller.
+    clock_stall.advance(0.50)
+    assert sched_stall.step() is True
+    assert len(hooks_stall.chunks) == 2

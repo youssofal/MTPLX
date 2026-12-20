@@ -123,11 +123,14 @@ DEFAULT_MOE_ACTIVE_DECODE_MIN_PREFILL_CHUNK_TOKENS: int = 128
 DEFAULT_MOE_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS: int = 320
 #: Sparse MoE active-decode target stall (s) clearing the ~50-60 ms expert weight floor.
 DEFAULT_MOE_ACTIVE_DECODE_TARGET_STALL_S: float = 0.145
-#: Smooth-stream decode pacing when a lone long cold prefill chunk exceeds the 80 ms gap budget
-#: (23 rounds => <4.5% prefill gaps even with fencepost & round-time jitter, keeping p95 <= 80 ms).
+#: Smooth-stream decode pacing when a lone long cold MoE prefill chunk exceeds the 80 ms gap
+#: budget (23 rounds => <4.5% prefill gaps even with fencepost & round-time jitter, keeping p95 <= 80 ms).
 _SMOOTH_STREAM_DECODE_ROUNDS: int = 23
-_SMOOTH_STREAM_GAP_THRESHOLD_S: float = 0.075
+_SMOOTH_STREAM_GAP_THRESHOLD_S: float = 0.080
 _SMOOTH_STREAM_MAX_DECODE_ROUND_S: float = 0.045
+#: Upper smooth-debt cap (s) so 20-45 ms solo decoders still keep p95 <= 80 ms while
+#: a stalled external owner wakes within <= 1.0 s.
+_SMOOTH_STREAM_MAX_DEBT_S: float = 0.90
 #: Proportional multi-prefiller GPU time-share cap (preserves steady decode progress).
 _MAX_PROPORTIONAL_PREFILL_TIME_SHARE: float = 0.80
 #: Threshold above which an active-decode prefill chunk is reported as a stall overrun.
@@ -2170,6 +2173,7 @@ class V3ContinuousScheduler:
         self._last_decode_time_s = 0.0
         self._decode_due_s = 0.0
         self._smooth_cold_due_s = 0.0
+        self._smooth_cold_target_s = 0.0
         self._prefill_since_decode = False
         self._prefill_bypass_streak = 0
         self._last_prefill_s = 0.0
@@ -2561,6 +2565,7 @@ class V3ContinuousScheduler:
             self._postcommit.clear()
             self._decode_due_s = 0.0
             self._smooth_cold_due_s = 0.0
+            self._smooth_cold_target_s = 0.0
             self._prefill_since_decode = False
             self._prefill_bypass_streak = 0
             self._last_prefill_s = 0.0
@@ -4004,6 +4009,7 @@ class V3ContinuousScheduler:
             self._smooth_cold_due_s = max(0.0, self._smooth_cold_due_s - dt)
             if self._smooth_cold_due_s <= 1e-6:
                 self._smooth_cold_due_s = 0.0
+                self._smooth_cold_target_s = 0.0
             self._prefill_since_decode = False
             self._last_prefill_s = 0.0
             self._fast_track_time_since_decode_s = 0.0
@@ -4175,16 +4181,18 @@ class V3ContinuousScheduler:
             eff_share = base_share
         debt_add = self._prefill_debt_s(dt, share=eff_share)
         self._decode_due_s = min(debt_cap, self._decode_due_s + debt_add)
-        # When a lone long cold prompt's hardware-floor chunk exceeds the 80 ms
+        # When a lone long cold sparse-MoE prompt's hardware-floor chunk exceeds the 80 ms
         # single-round smoothness budget against a single fast-streaming decoder,
-        # space its next cold chunk by >=21 decode rounds so inter-token p95 stays
-        # <= 80 ms WITHOUT blocking incoming short/warm fast-track follow-ups or
-        # multi-prefiller concurrency.
+        # space its next cold chunk by >=23 decode rounds so inter-token p95 stays
+        # <= 80 ms WITHOUT delaying dense models (whose target stall <= 80 ms),
+        # blocking short/warm fast-track follow-ups, or hurting multi-prefiller waves.
+        smooth_charged = False
         if (
             not done_prefill
+            and debt_cap > 0.0
             and n_prefill == 1
             and n_decode == 1
-            and float(self.config.active_decode_target_stall_s) > 0.0
+            and float(self.config.active_decode_target_stall_s) > _SMOOTH_STREAM_GAP_THRESHOLD_S
             and slot is not None
             and (int(slot.prompt_len) - int(slot.prefix_restored_tokens))
             > int(self.config.short_prefill_fast_track_tokens)
@@ -4192,12 +4200,16 @@ class V3ContinuousScheduler:
             dec_rd = self._active_decode_round_s_locked(now=now)
             if (
                 0.0 < dec_rd <= _SMOOTH_STREAM_MAX_DECODE_ROUND_S
-                and (float(dt) + dec_rd) > _SMOOTH_STREAM_GAP_THRESHOLD_S
+                and (float(dt) + dec_rd) > _SMOOTH_STREAM_GAP_THRESHOLD_S + 1e-6
             ):
-                smooth_debt = min(debt_cap, float(_SMOOTH_STREAM_DECODE_ROUNDS) * dec_rd)
+                smooth_cap = max(debt_cap, _SMOOTH_STREAM_MAX_DEBT_S)
+                smooth_debt = min(smooth_cap, float(_SMOOTH_STREAM_DECODE_ROUNDS) * dec_rd)
                 self._smooth_cold_due_s = max(self._smooth_cold_due_s, smooth_debt)
-        else:
+                self._smooth_cold_target_s = self._smooth_cold_due_s
+                smooth_charged = True
+        if not smooth_charged:
             self._smooth_cold_due_s = 0.0
+            self._smooth_cold_target_s = 0.0
         if self._decode_due_s > 1e-6 or self._smooth_cold_due_s > 1e-6:
             # Anchor finite next-read deadline to most recent prefill progress so we
             # never stack a second chunk immediately and always wake after deadline_s of stall.
@@ -4425,11 +4437,13 @@ class V3ContinuousScheduler:
             has_post = bool(self._postcommit)
             if not has_prefill:
                 self._prefill_bypass_streak = 0
-            if len(live_prefill) > 1:
+            if len(live_prefill) != 1:
                 self._smooth_cold_due_s = 0.0
+                self._smooth_cold_target_s = 0.0
             if not has_any_decode:
                 self._decode_due_s = 0.0
                 self._smooth_cold_due_s = 0.0
+                self._smooth_cold_target_s = 0.0
                 self._prefill_since_decode = False
                 self._last_prefill_s = 0.0
                 self._external_debt_started_s = None
@@ -4439,6 +4453,7 @@ class V3ContinuousScheduler:
                 # V3-only decode with no waiting prefills clears stale debt.
                 self._decode_due_s = 0.0
                 self._smooth_cold_due_s = 0.0
+                self._smooth_cold_target_s = 0.0
                 self._prefill_since_decode = False
                 self._last_prefill_s = 0.0
                 self._fast_track_time_since_decode_s = 0.0
@@ -4465,6 +4480,10 @@ class V3ContinuousScheduler:
                         self._decode_due_s > 1e-6 or self._smooth_cold_due_s > 1e-6
                     ) and self._external_debt_started_s is None:
                         self._external_debt_started_s = now
+                        self._smooth_cold_target_s = self._smooth_cold_due_s
+                    if deadline_s > 0.0 and self._smooth_cold_due_s > 1e-6:
+                        smooth_target = max(self._smooth_cold_target_s, self._smooth_cold_due_s)
+                        deadline_s = max(deadline_s, min(1.0, smooth_target + 0.05))
                     deadline_due = (
                         deadline_s > 0.0
                         and self._external_debt_started_s is not None
@@ -5316,6 +5335,7 @@ class V3ContinuousScheduler:
             self._smooth_cold_due_s = max(0.0, self._smooth_cold_due_s - round_elapsed_s)
             if self._smooth_cold_due_s <= 1e-6:
                 self._smooth_cold_due_s = 0.0
+                self._smooth_cold_target_s = 0.0
             if self._decode_due_s <= 1e-6:
                 self._decode_due_s = 0.0
             if self._decode_due_s <= 1e-6 and self._smooth_cold_due_s <= 1e-6:
