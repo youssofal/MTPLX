@@ -42968,6 +42968,23 @@ class _Qwen4BatchedExecutionDriver:
             return 0
         return (shared_toks // pg) * pg
 
+    def _retained_dense_cow_rows(self) -> list[int]:
+        return [
+            r
+            for r in (
+                self._dense_cow_rows_for_cache(c)
+                for c in tuple(self._slot_single_caches.values())
+            )
+            if r > 0
+        ]
+
+    def retained_extra_dense_cow_rows(self) -> int:
+        """Dense COW prefix rows retained beyond the single handoff funded by paged capacity."""
+        live_rows = self._retained_dense_cow_rows()
+        if len(live_rows) <= 1:
+            return 0
+        return sum(live_rows) - max(live_rows)
+
     def _dense_cow_handoff_fits(self, cand_slot: Any) -> bool:
         """True when ``cand_slot`` can safely restore a dense COW prefix within budget.
 
@@ -42986,14 +43003,7 @@ class _Qwen4BatchedExecutionDriver:
         capacity = getattr(sched, "qwen4_capacity", None) if sched is not None else None
         if capacity is None:
             return True
-        live_rows = [
-            r
-            for r in (
-                self._dense_cow_rows_for_cache(c)
-                for c in tuple(self._slot_single_caches.values())
-            )
-            if r > 0
-        ]
+        live_rows = self._retained_dense_cow_rows()
         if not live_rows:
             return True
         all_rows = [*live_rows, cand_rows]
@@ -43003,7 +43013,16 @@ class _Qwen4BatchedExecutionDriver:
         if extra_rows <= 0:
             return True
         extra_bytes = extra_rows * int(capacity.bytes_per_row)
-        base_res = int(getattr(sched, "_reserved_bytes", 0) or 0)
+        deferred_peak = int(getattr(sched, "_deferred_peak_bytes", 0) or 0)
+        included_extra = max(
+            0, int(getattr(sched, "_retained_extra_dense_bytes", 0) or 0)
+        )
+        raw_res = (
+            deferred_peak
+            if deferred_peak > 0
+            else int(getattr(sched, "_reserved_bytes", 0) or 0)
+        )
+        base_res = max(0, raw_res - included_extra)
         planned_peak = base_res + extra_bytes
         if planned_peak > int(capacity.budget_bytes):
             return False
@@ -45187,6 +45206,15 @@ class _ServerV3SchedulerHooks:
             if callable(fn):
                 return bool(fn(slot))
         return True
+
+    def retained_extra_dense_cow_rows(self) -> int:
+        if self.qwen4_driver is not None:
+            return max(0, int(self.qwen4_driver.retained_extra_dense_cow_rows()))
+        if self.qwen4_coordinator is not None:
+            fn = getattr(self.qwen4_coordinator, "retained_extra_dense_cow_rows", None)
+            if callable(fn):
+                return max(0, int(fn() or 0))
+        return 0
 
     def prefill_packed_batch(self, batch: Any) -> dict[int, Any]:
         if self.qwen4_coordinator is None:

@@ -2326,6 +2326,7 @@ class V3ContinuousScheduler:
         self._release_epoch = 0
         self._visibility_epoch = 1
         self._reserved_bytes = 0
+        self._retained_extra_dense_bytes = 0
         self.qwen4_capacity: Qwen4BatchCapacity | None = None
         self._serial_peer = False
         self._serial_rows = 0
@@ -2837,6 +2838,7 @@ class V3ContinuousScheduler:
             self._fast_track_debt_streak = 0
             self._next_prefill_slot = None
             self._cow_deferred_slot_ids.clear()
+            self._retained_extra_dense_bytes = 0
             self._set_drain_owner_locked(None)
             self._clear_pressure_wait_locked()
             self._step_soft_probes_used = 0
@@ -3085,16 +3087,43 @@ class V3ContinuousScheduler:
                 return 0
         return 0
 
+    def _retained_extra_dense_cow_bytes_locked(
+        self, slots: Sequence[V3Slot] | None = None
+    ) -> int:
+        capacity = self.qwen4_capacity
+        if not isinstance(capacity, Qwen4PagedCapacity):
+            return 0
+        if slots is not None and (
+            not slots or not capacity._uses_paged_layout(list(slots))[0]
+        ):
+            return 0
+        fn = getattr(self.hooks, "retained_extra_dense_cow_rows", None)
+        if callable(fn):
+            try:
+                return max(0, int(fn() or 0)) * int(capacity.bytes_per_row)
+            except Exception:
+                return 0
+        return 0
+
+    def _sync_retained_extra_dense_cow_locked(self) -> None:
+        if self.qwen4_capacity is None:
+            return
+        cur_extra = self._retained_extra_dense_cow_bytes_locked(
+            list(self._active.values())
+        )
+        if cur_extra != self._retained_extra_dense_bytes:
+            self._refresh_qwen4_reservation_locked()
+
     def _qwen4_peak_locked(self, slots: list[V3Slot]) -> int:
         capacity = self.qwen4_capacity
         base = capacity.peak(
             slots, serial=self._serial_peer, serial_rows=self._serial_rows, draining=self._draining,
         )
         if isinstance(capacity, Qwen4PagedCapacity) and slots:
-            actual_cap = self._active_paged_pool_cap_locked()
-            if actual_cap > 0:
-                is_paged, _ = capacity._uses_paged_layout(slots)
-                if is_paged:
+            is_paged, _ = capacity._uses_paged_layout(slots)
+            if is_paged:
+                actual_cap = self._active_paged_pool_cap_locked()
+                if actual_cap > 0:
                     _, shared_pages, private_pages = capacity._dedup_rows(slots)
                     est_cap = capacity._paged_pool_cap(
                         slots, shared_pages=shared_pages, private_pages=private_pages
@@ -3102,6 +3131,7 @@ class V3ContinuousScheduler:
                     if actual_cap > est_cap:
                         pg = max(4, int(capacity.page_size_tokens))
                         base += (actual_cap - est_cap) * pg * capacity.bytes_per_row
+                base += self._retained_extra_dense_cow_bytes_locked()
         return base
 
     def _qwen4_transition_peak_locked(
@@ -3188,6 +3218,13 @@ class V3ContinuousScheduler:
                             + (fixed_lanes + int(serial)) * capacity.fixed_bytes
                         )
                     base = max(base, prefill_peak, merge_peak)
+        if isinstance(capacity, Qwen4PagedCapacity):
+            extra_dense = self._retained_extra_dense_cow_bytes_locked()
+            if extra_dense > 0 and (
+                (before_slots and capacity._uses_paged_layout(before_slots)[0])
+                or (after_slots and capacity._uses_paged_layout(after_slots)[0])
+            ):
+                base += extra_dense
         return base
 
     def _qwen4_detach_peak_locked(
@@ -3196,19 +3233,20 @@ class V3ContinuousScheduler:
         capacity = self.qwen4_capacity
         base = capacity.detach_peak(slots, merged)
         if isinstance(capacity, Qwen4PagedCapacity) and merged:
-            actual_cap = self._active_paged_pool_cap_locked()
-            if actual_cap > 0:
-                is_paged, _ = capacity._uses_paged_layout(merged)
-                merged_is_paged = any(
-                    isinstance(getattr(s, "metadata", None), dict)
-                    and bool(s.metadata.get("_qwen4_paged_cohort"))
-                    for s in merged
-                )
-                if is_paged and merged_is_paged:
+            is_paged, _ = capacity._uses_paged_layout(merged)
+            merged_is_paged = any(
+                isinstance(getattr(s, "metadata", None), dict)
+                and bool(s.metadata.get("_qwen4_paged_cohort"))
+                for s in merged
+            )
+            if is_paged and merged_is_paged:
+                actual_cap = self._active_paged_pool_cap_locked()
+                if actual_cap > 0:
                     est_cap = capacity._paged_pool_cap(merged)
                     if actual_cap > est_cap:
                         pg = max(4, int(capacity.page_size_tokens))
                         base += (actual_cap - est_cap) * pg * capacity.bytes_per_row
+                base += self._retained_extra_dense_cow_bytes_locked()
         return base
 
     def _qwen4_growth_fits(self, slots: list[V3Slot], peak: int, slot: V3Slot) -> bool:
@@ -3221,14 +3259,24 @@ class V3ContinuousScheduler:
             # The allocator sees only the resident part of the solo prompt.
             unread = getattr(self.hooks, "suspended_solo_unread", 0)
             pending = min(self._serial_rows or capacity.context_rows, unread + QWEN4_SOLO_GROWTH_ROWS)
-            peak = capacity.peak(slots, draining=self._draining) + pending * capacity.bytes_per_row
+            base_serial = (
+                capacity.peak(slots, draining=self._draining)
+                + self._retained_extra_dense_cow_bytes_locked(slots)
+            )
+            peak = base_serial + pending * capacity.bytes_per_row
         return capacity.growth_guard(peak, slot)
 
     def _refresh_qwen4_reservation_locked(self) -> None:
-        peak = self._qwen4_peak_locked(list(self._active.values()))
+        active = list(self._active.values())
+        prev_extra = self._retained_extra_dense_bytes
+        cur_extra = self._retained_extra_dense_cow_bytes_locked(active)
+        peak = self._qwen4_peak_locked(active)
         # A serial request can take the owner between V3 rounds, even during
         # a drain. Park until it returns if the next replacement cannot fit.
         budget = self.qwen4_capacity.budget_bytes
+        self._retained_extra_dense_bytes = cur_extra
+        if cur_extra < prev_extra:
+            self._release_epoch += 1
         self._deferred_peak_bytes = peak if self._serial_peer and peak > budget else 0
         self._reserved_bytes = budget if self._deferred_peak_bytes else peak
 
@@ -3358,6 +3406,7 @@ class V3ContinuousScheduler:
                 overlap_peak = (
                     overlap_rows * capacity.bytes_per_row
                     + (fixed_lanes + int(self._serial_peer)) * capacity.fixed_bytes
+                    + self._retained_extra_dense_cow_bytes_locked()
                 )
                 all_rect_peak = Qwen4BatchCapacity.peak(
                     capacity,
@@ -3838,6 +3887,7 @@ class V3ContinuousScheduler:
                 self._clear_empty_pressure_deadline_locked()
                 if capacity is not None:
                     self._refresh_qwen4_reservation_locked()
+            self._sync_retained_extra_dense_cow_locked()
             if self._draining is not None or self._deferred_peak_bytes or self._has_pending_slot_releases_locked():
                 return False
             # If the machine just became empty while soft-retried waiters remain,
@@ -4102,7 +4152,10 @@ class V3ContinuousScheduler:
                     if ceiling is not None:
                         rem_budget = ceiling if rem_budget is None else min(ceiling, rem_budget)
                     impossible = ceiling is not None and (alone_bytes > ceiling or ceiling <= 0)
-                    over_budget = rem_budget is not None and req_bytes > rem_budget
+                    over_budget = (
+                        (rem_budget is not None and req_bytes > rem_budget)
+                        or (capacity is not None and guard_peak > capacity.budget_bytes)
+                    )
                     # A live check may evict idle tool prefixes. Only try it
                     # when the request can pass every static limit.
                     if capacity is not None and not impossible and not over_budget:
@@ -6054,6 +6107,7 @@ class V3ContinuousScheduler:
 
             if settled_work or terminals:
                 self._cow_deferred_slot_ids.clear()
+            self._sync_retained_extra_dense_cow_locked()
 
             if total_consumed > 0:
                 compute_dt_est = max(compute_vals) if compute_vals else None
@@ -6464,6 +6518,7 @@ class V3ContinuousScheduler:
                         slot.phase = RequestPhase.DECODE_READY
                         slot.last_decode_s = ended
                         self._decode_ready.append(slot)
+            self._sync_retained_extra_dense_cow_locked()
 
         if settled_work:
             progress_heartbeat.tick()
@@ -6547,17 +6602,20 @@ class V3ContinuousScheduler:
             if (solo_peak := capacity.peak(slots)) <= capacity.budget_bytes:
                 self._set_drain_owner_locked(None)
                 self._reserved_bytes = solo_peak
+                self._retained_extra_dense_bytes = 0
                 self._release_epoch += 1
                 return ready
         rejoin_growing = [s for s in ready if s.needs_growth]
         prev_rows = [s.reserved_tokens for s in rejoin_growing]
         for s in rejoin_growing:
             s.reserved_tokens = max(s.reserved_tokens, capacity.reserve_rows(s.total_context_tokens + s.verify_width))
-        rejoin_peak = capacity.peak(slots)
+        rejoin_extra = self._retained_extra_dense_cow_bytes_locked(slots)
+        rejoin_peak = capacity.peak(slots) + rejoin_extra
         need_rejoin = max(detach, rejoin_peak)
         if self._qwen4_growth_fits(slots, need_rejoin, rejoin_growing[0] if rejoin_growing else ready[0]):
             self._set_drain_owner_locked(None)
             self._reserved_bytes = rejoin_peak
+            self._retained_extra_dense_bytes = rejoin_extra
             for s in rejoin_growing:
                 s.reserved_bytes = capacity.slot_reserved_bytes(s)
             self._release_epoch += 1
@@ -6584,7 +6642,11 @@ class V3ContinuousScheduler:
                 )
                 if target:
                     cand.reserved_tokens = max(old_rows, capacity.reserve_rows(target))
-                need_peak = max(detach, capacity.peak(slots, draining=cand))
+                need_peak = max(
+                    detach,
+                    capacity.peak(slots, draining=cand)
+                    + self._retained_extra_dense_cow_bytes_locked(slots),
+                )
                 if need_peak > capacity.budget_bytes or (failed_live_peak is not None and need_peak >= failed_live_peak):
                     cand.reserved_tokens = old_rows
                     continue
@@ -6685,12 +6747,18 @@ class V3ContinuousScheduler:
         previous = [s.reserved_tokens for s in growing]
         for s in growing:
             s.reserved_tokens = max(s.reserved_tokens, capacity.reserve_rows(s.total_context_tokens + s.verify_width))
-        peak = capacity.peak(slots, draining=owner) if owner is not None else self._qwen4_peak_locked(slots)
+        cur_extra = self._retained_extra_dense_cow_bytes_locked(slots)
+        peak = (
+            (capacity.peak(slots, draining=owner) + cur_extra)
+            if owner is not None
+            else self._qwen4_peak_locked(slots)
+        )
         if owner is None and join_cohort is not None:
             _, _, join_peak = self._qwen4_pre_merge_join_peak_locked(join_cohort)
             peak = max(peak, join_peak)
         if self._qwen4_growth_fits(slots, max(detach, peak), owner or growing[0]):
             self._reserved_bytes = peak
+            self._retained_extra_dense_bytes = cur_extra
             for s in growing:
                 s.reserved_bytes = capacity.slot_reserved_bytes(s)
             return True
@@ -6848,6 +6916,10 @@ class V3ContinuousScheduler:
             active = list(self._active.values())
             if self._qwen4_growth_fits(active, join_peak, joining[0]):
                 self._reserved_bytes = max(self._reserved_bytes, join_peak)
+                if cohort_uses_paged:
+                    self._retained_extra_dense_bytes = (
+                        self._retained_extra_dense_cow_bytes_locked(active)
+                    )
                 return ready
             if not cohort_uses_paged:
                 joining_ids = {id(s) for s in joining}
@@ -7132,6 +7204,7 @@ class V3ContinuousScheduler:
             self._fast_track_debt_streak = 0
             if self._draining is not None and self._draining in cohort:
                 self._drain_owner_rounds += 1
+            self._sync_retained_extra_dense_cow_locked()
 
         if terminals:
             self._notify_terminals(terminals)
@@ -7280,6 +7353,7 @@ class V3ContinuousScheduler:
                 self._refresh_qwen4_reservation_locked()
         else:
             self._reserved_bytes = max(0, self._reserved_bytes - slot.reserved_bytes)
+            self._retained_extra_dense_bytes = 0
         slot.reserved_bytes = 0
         if slot.cow_view is not None:
             slot.cow_view.close()
@@ -7355,6 +7429,8 @@ class V3ContinuousScheduler:
                         hook_rel(int(slot.slot_id))
                     except Exception:
                         pass
+        with self._lock:
+            self._sync_retained_extra_dense_cow_locked()
         return True
 
     def _record_finished_locked(self, slot: V3Slot) -> None:
@@ -8070,6 +8146,13 @@ class Qwen4ConcurrentBatchCoordinator:
         if callable(fn):
             return bool(fn(slot))
         return True
+
+    def retained_extra_dense_cow_rows(self) -> int:
+        owner = getattr(self._prefill_fn, "__self__", None)
+        fn = getattr(owner, "retained_extra_dense_cow_rows", None)
+        if callable(fn):
+            return max(0, int(fn() or 0))
+        return 0
 
     def prefill_packed_batch(
         self,

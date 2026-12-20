@@ -940,13 +940,21 @@ def test_w2a5_r1_yielded_dense_cow_handoff_respects_tight_budget_and_advances() 
                 break
             sched.step()
             dense_now = _retained_dense_rows()
-            if len(dense_now) > 1:
-                extra_rows = sum(dense_now) - max(dense_now)
-                extra_bytes = extra_rows * int(sched.qwen4_capacity.bytes_per_row)
-                assert int(sched._reserved_bytes) + extra_bytes <= tight_budget, (
-                    f"Unfunded dense copies retained: rows={dense_now} "
-                    f"reserved={sched._reserved_bytes} extra={extra_bytes} budget={tight_budget}"
-                )
+            active_vals = list(sched._active.values())
+            base_peak = (
+                sched.qwen4_capacity.peak(active_vals, draining=sched._draining)
+                if active_vals
+                else 0
+            )
+            extra_bytes = (
+                (sum(dense_now) - max(dense_now)) * int(sched.qwen4_capacity.bytes_per_row)
+                if len(dense_now) > 1
+                else 0
+            )
+            assert base_peak + extra_bytes <= tight_budget and int(sched._reserved_bytes) <= tight_budget, (
+                f"Unfunded dense copies retained: rows={dense_now} "
+                f"base={base_peak} reserved={sched._reserved_bytes} extra={extra_bytes} budget={tight_budget}"
+            )
         assert all(s.is_terminal and s.error is None for s in slots)
 
     for sl in [*leaders, *slots]:
@@ -1458,15 +1466,23 @@ def test_w2a5_r2_single_slot_image_followup_respects_dense_cow_handoff_budget() 
                     break
                 assert sched.step()
                 dense_now = _retained_dense_rows(drv)
-                if tight_budget - int(sched._reserved_bytes) <= 0:
+                active_vals = list(sched._active.values())
+                base_peak = (
+                    sched.qwen4_capacity.peak(active_vals, draining=sched._draining)
+                    if active_vals
+                    else 0
+                )
+                extra_bytes = (
+                    (sum(dense_now) - max(dense_now)) * int(sched.qwen4_capacity.bytes_per_row)
+                    if len(dense_now) > 1
+                    else 0
+                )
+                if tight_budget - base_peak <= 0:
                     assert len(dense_now) <= 1, f"Zero-margin dense copies > 1: {dense_now}"
-                if len(dense_now) > 1:
-                    extra_rows = sum(dense_now) - max(dense_now)
-                    extra_bytes = extra_rows * int(sched.qwen4_capacity.bytes_per_row)
-                    assert int(sched._reserved_bytes) + extra_bytes <= tight_budget, (
-                        f"Unfunded dense copies retained: rows={dense_now} "
-                        f"reserved={sched._reserved_bytes} extra={extra_bytes} budget={tight_budget}"
-                    )
+                assert base_peak + extra_bytes <= tight_budget and int(sched._reserved_bytes) <= tight_budget, (
+                    f"Unfunded dense copies retained: rows={dense_now} "
+                    f"base={base_peak} reserved={sched._reserved_bytes} extra={extra_bytes} budget={tight_budget}"
+                )
 
         assert all(s.is_terminal and s.error is None and s.tokens_generated == 2 for s in slots)
         assert slots[1].metadata.get("session_cache_source") == "cow_prefix"
@@ -1694,3 +1710,357 @@ def test_w2a5_r2_cold_tier_retained_data_version_preserves_sqlite_locks_and_visi
         finally:
             ct.close(flush=True)
             assert ct._manifest_observer_conn is None
+
+
+def test_w2a5_r3_staggered_admission_accounts_for_retained_extra_dense_cow_copies() -> None:
+    """R3 P0: split 4+4 and 8+1 staggered arrivals charge retained extra dense COW copies once."""
+    from mtplx.vision.splice import VisionSplice
+    from tests.test_v321_w2a4_packed_prefill_cow import _build_r1_cow_scheduler_fixture
+    from tests.test_v32_n4_scheduler_stutter_and_recovery import _FakeClock
+
+    def _retained_dense_rows(drv: Any) -> list[int]:
+        rows: list[int] = []
+        for c in drv._slot_single_caches.values():
+            for entry in c:
+                if entry is None:
+                    continue
+                if bool(getattr(entry, "_cow_parked_tail_only", False)):
+                    break
+                pages = getattr(entry, "_cow_prefix_pages", None)
+                if pages:
+                    pg = max(4, int(getattr(pages[0], "page_size", 256) or 256))
+                    rows.append(len(pages) * pg)
+                    break
+        return rows
+
+    def _make_followup(
+        spec: Any,
+        shared: tuple[int, ...],
+        idx: int,
+        *,
+        vision: bool = False,
+        req_id: str | None = None,
+        out_tokens: int = 2,
+    ) -> Any:
+        tail = (
+            (20 + idx,) * 530 + (250,) * 16 + (16,) * 4
+            if vision
+            else (20 + idx,) * 550
+        )
+        rid = req_id or f"t{idx}"
+        req = spec(rid, f"s_{rid}", shared + tail, out=out_tokens)
+        req.metadata["tool_append"] = not vision
+        req.metadata["request_observability"].update(
+            live_frontier_result_turn=True,
+            request_message_roles=["user", "assistant", "tool"]
+            + (["user"] if vision else []),
+            system_prefix_tokens=520,
+            request_session_prefix_diagnostic={
+                "exact_prefix_match": False,
+                "matched_prefix_len": 520,
+            },
+        )
+        if vision:
+            splice = VisionSplice(
+                image_pad_token_id=250,
+                embeddings=mx.ones((16, 128), dtype=mx.bfloat16),
+                image_digests=(123 + idx,),
+                pad_counts=(16,),
+            )
+            req.metadata["generation_kwargs"]["vision_splice"] = splice
+            req = replace(
+                req,
+                has_image_history=True,
+                media_fingerprints=openai_mod._v3_media_fingerprints_for_request(
+                    req.metadata["generation_kwargs"],
+                    req.metadata["request_observability"],
+                    text_only_prefix=True,
+                ),
+            )
+        return req
+
+    def _run_staggered(
+        *,
+        first: int,
+        late_extra: bool,
+        max_lanes: int,
+        budget: int,
+        growth_guard: Any,
+        cap_budget_override: int | None = None,
+        followup_out: int = 2,
+        advance_decode_clock: bool = False,
+    ) -> dict[str, Any]:
+        sched, drv, bank, cow, shared, spec = _build_r1_cow_scheduler_fixture(
+            packed=True, max_lanes=max_lanes
+        )
+        seed = sched.submit(spec("seed", "seed", shared + (87, 92), out=1))
+        sched.run_until_idle(max_steps=50)
+        assert seed.error is None and cow.stats()["checkpoints"]
+        bank.clear()
+
+        cap_budget = budget if cap_budget_override is None else cap_budget_override
+        sched.qwen4_capacity = replace(
+            sched.qwen4_capacity,
+            bytes_per_row=384,
+            fixed_bytes=128 << 10,
+            budget_bytes=cap_budget,
+            growth_guard=growth_guard,
+        )
+        sched.config = replace(sched.config, total_kv_budget_bytes=cap_budget)
+        leaders = [
+            sched.submit(
+                spec(f"active{i}", f"active{i}", shared + (60 + i,) * 8, out=40)
+            )
+            for i in range(16)
+        ]
+        sched._admit_waiting()
+        sched._run_one_prefill_chunk()
+        assert len(sched._decode_ready) == 16
+        assert sched.step()
+        assert len(sched._decode_ready) == 16
+
+        sched.config = replace(
+            sched.config,
+            active_decode_min_prefill_chunk_tokens=128,
+            active_decode_target_stall_s=0.12,
+            prefill_chunk_tokens=2048,
+        )
+        sched._ewma_prefill_fixed_s = 0.050
+        sched._ewma_prefill_s_per_tok = 0.00018
+        sched._last_decode_time_s = 0.105
+
+        coord = sched.hooks
+        bridge = object.__new__(openai_mod._ServerV3SchedulerHooks)
+        bridge.state = drv.state
+        bridge.qwen4_coordinator = coord
+        bridge.qwen4_driver = drv
+        packed_seen: list[list[str]] = []
+        serial_seen: list[str] = []
+
+        clock = _FakeClock(start=sched.clock())
+        sched.clock = clock
+
+        class _ServerHooksProxy:
+            def __getattr__(self, key: str) -> Any:
+                return getattr(coord, key)
+
+            def dense_cow_handoff_fits(self, slot: Any) -> bool:
+                return bridge.dense_cow_handoff_fits(slot)
+
+            def retained_extra_dense_cow_rows(self) -> int:
+                return bridge.retained_extra_dense_cow_rows()
+
+            def prefill_chunk(self, slot: Any, *args: Any, **kwargs: Any) -> Any:
+                res = bridge.prefill_chunk(slot, *args, **kwargs)
+                serial_seen.append(slot.request_id)
+                return res
+
+            def prefill_packed_batch(self, batch: Any, *args: Any, **kwargs: Any) -> Any:
+                packed_seen.append([s.request_id for s in batch.slots])
+                return bridge.prefill_packed_batch(batch, *args, **kwargs)
+
+            def decode_microbatch(self, mb: Any, *args: Any, **kwargs: Any) -> Any:
+                out = coord.decode_microbatch(mb, *args, **kwargs)
+                if advance_decode_clock:
+                    clock.advance(0.105)
+                return out
+
+        sched.hooks = _ServerHooksProxy()
+
+        slots = [
+            sched.submit(
+                _make_followup(
+                    spec,
+                    shared,
+                    i,
+                    vision=(i == 1),
+                    out_tokens=followup_out,
+                )
+            )
+            for i in range(first)
+        ]
+        sched._admit_waiting()
+
+        prev_restore = drv._try_restore_qwen4_cow_prefix
+
+        def _timed_restore(**kw: Any) -> Any:
+            before = _retained_dense_rows(drv)
+            out = prev_restore(**kw)
+            assert out is not None
+            entry = out[0][1]
+            added = (
+                0
+                if bool(getattr(entry, "_cow_parked_tail_only", False))
+                else sum(int(p.page_size) for p in getattr(entry, "_cow_prefix_pages", ()))
+            )
+            all_rows = [*before, added]
+            extra_b = (sum(all_rows) - max(all_rows, default=0)) * 384
+            active_now = list(sched._active.values())
+            base_now = sched.qwen4_capacity.peak(active_now, draining=sched._draining)
+            assert base_now + extra_b <= budget, (
+                f"Restore exceeded budget: base={base_now} extra={extra_b} budget={budget}"
+            )
+            clock.advance(0.050)
+            return out
+
+        drv._try_restore_qwen4_cow_prefix = _timed_restore  # type: ignore[method-assign]
+
+        late_id = "late" if late_extra else "t7"
+        unfunded_steps = 0
+        max_dense_at_zero_margin = 0
+        max_packed_width = 0
+        admitted_late_step: int | None = None
+        done_at_late_admit: int | None = None
+
+        with patch.object(
+            openai_mod,
+            "time",
+            types.SimpleNamespace(perf_counter=clock, monotonic=clock, time=time.time),
+        ):
+            for step in range(1, 501):
+                if step == 2:
+                    if late_extra:
+                        slots.append(
+                            sched.submit(
+                                _make_followup(
+                                    spec,
+                                    shared,
+                                    9,
+                                    vision=False,
+                                    req_id="late",
+                                    out_tokens=followup_out,
+                                )
+                            )
+                        )
+                    else:
+                        for j in range(first, 8):
+                            slots.append(
+                                sched.submit(
+                                    _make_followup(
+                                        spec,
+                                        shared,
+                                        j,
+                                        vision=False,
+                                        out_tokens=followup_out,
+                                    )
+                                )
+                            )
+                assert sched.step(), f"Scheduler stalled at step {step}"
+                assert not any(s.error for s in [*leaders, *slots])
+                dense_now = _retained_dense_rows(drv)
+                extra_rows = (sum(dense_now) - max(dense_now)) if len(dense_now) > 1 else 0
+                assert drv.retained_extra_dense_cow_rows() == extra_rows
+                assert bridge.retained_extra_dense_cow_rows() == extra_rows
+                extra_bytes = extra_rows * int(sched.qwen4_capacity.bytes_per_row)
+                active_vals = list(sched._active.values())
+                base_peak = (
+                    sched.qwen4_capacity.peak(active_vals, draining=sched._draining)
+                    if active_vals
+                    else 0
+                )
+                if active_vals and sched.qwen4_capacity._uses_paged_layout(active_vals)[0]:
+                    assert int(sched._retained_extra_dense_bytes) == extra_bytes
+                    assert int(sched._reserved_bytes) >= base_peak + extra_bytes
+                if base_peak + extra_bytes > budget or int(sched._reserved_bytes) > budget:
+                    unfunded_steps += 1
+                if budget - base_peak == 0:
+                    max_dense_at_zero_margin = max(max_dense_at_zero_margin, len(dense_now))
+                if admitted_late_step is None and late_id in sched._active:
+                    admitted_late_step = step
+                    done_at_late_admit = sum(sl.is_terminal for sl in [*leaders, *slots])
+                if all(sl.is_terminal for sl in [*leaders, *slots]):
+                    break
+
+        assert all(
+            sl.phase.name == "FINISHED"
+            and sl.prompt_tokens_done == 1070
+            and sl.tokens_generated == followup_out
+            for sl in slots
+        )
+        assert all(
+            sl.phase.name == "FINISHED" and sl.tokens_generated == 40
+            for sl in leaders
+        )
+        assert all(sl.metadata.get("session_cache_source") == "cow_prefix" for sl in slots)
+        assert slots[1].metadata.get("v3_vision_rows") == 16
+        assert all("t1" not in ids for ids in packed_seen) and packed_seen
+        assert "t1" in serial_seen
+        assert not sched.has_pending_work()
+        assert cow.stats()["active_leases"] == 0
+        assert not drv._slot_single_caches
+        max_packed_width = max((len(ids) for ids in packed_seen), default=0)
+        return {
+            "unfunded_steps": unfunded_steps,
+            "max_dense_at_zero_margin": max_dense_at_zero_margin,
+            "max_packed_width": max_packed_width,
+            "admitted_late_step": admitted_late_step,
+            "done_at_late_admit": done_at_late_admit,
+        }
+
+    # 1) Split 4 + 4 without growth callback and with R2 growth callback (64 -> 128 page bucket):
+    for guard in (None, lambda _p, _s: True):
+        r44 = _run_staggered(
+            first=4,
+            late_extra=False,
+            max_lanes=24,
+            budget=28_704_768,
+            growth_guard=guard,
+        )
+        assert r44["unfunded_steps"] == 0
+        assert r44["max_dense_at_zero_margin"] <= 1
+        assert r44["admitted_late_step"] is not None and r44["admitted_late_step"] > 2
+        assert r44["max_packed_width"] >= 3
+
+    # 2) Split 8 + 1 crossing 24 -> 32 lane bucket (with and without growth callback):
+    for guard in (None, lambda _p, _s: True):
+        r81 = _run_staggered(
+            first=8,
+            late_extra=True,
+            max_lanes=32,
+            budget=29_753_344,
+            growth_guard=guard,
+        )
+        assert r81["unfunded_steps"] == 0
+        assert r81["max_dense_at_zero_margin"] <= 1
+        assert r81["admitted_late_step"] is not None and r81["admitted_late_step"] > 2
+        assert r81["max_packed_width"] >= 4
+
+    # 3) Live growth_guard denying combined peak + retained extra dense bytes under extra static budget:
+    r_guard = _run_staggered(
+        first=8,
+        late_extra=True,
+        max_lanes=32,
+        budget=29_753_344,
+        cap_budget_override=29_753_344 + (8 << 20),
+        growth_guard=lambda peak, _s: peak <= 29_753_344,
+        advance_decode_clock=True,
+    )
+    assert r_guard["unfunded_steps"] == 0
+    assert r_guard["admitted_late_step"] is not None and r_guard["admitted_late_step"] > 2
+
+    # 4) Immediate admission as soon as retained extra dense charge drops (while 0 active peers finished):
+    r_imm = _run_staggered(
+        first=8,
+        late_extra=True,
+        max_lanes=32,
+        budget=29_753_344,
+        growth_guard=None,
+        followup_out=40,
+        advance_decode_clock=True,
+    )
+    assert r_imm["unfunded_steps"] == 0
+    assert r_imm["admitted_late_step"] is not None and r_imm["admitted_late_step"] > 2
+    assert r_imm["done_at_late_admit"] == 0, (
+        f"Late waiter waited for slot completion instead of extra dense drop: {r_imm}"
+    )
+
+    # 5) Exact-hit and parked-tail caches stay exempt from retained_extra_dense_cow_rows().
+    drv_unit = object.__new__(openai_mod._Qwen4BatchedExecutionDriver)
+    pg_stub = (types.SimpleNamespace(page_size=256), types.SimpleNamespace(page_size=256))
+    dense_a = [types.SimpleNamespace(_cow_prefix_pages=pg_stub, _cow_parked_tail_only=False)]
+    dense_b = [types.SimpleNamespace(_cow_prefix_pages=pg_stub, _cow_parked_tail_only=False)]
+    parked_or_exact = [types.SimpleNamespace(_cow_prefix_pages=pg_stub, _cow_parked_tail_only=True)]
+    drv_unit._slot_single_caches = {1: dense_a, 2: parked_or_exact}
+    assert drv_unit.retained_extra_dense_cow_rows() == 0
+    drv_unit._slot_single_caches[3] = dense_b
+    assert drv_unit.retained_extra_dense_cow_rows() == 512
