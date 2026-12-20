@@ -124,6 +124,7 @@ _DOWN_MODE_ATTR = "_mtplx_moe_grouped_down_mode"
 _VIEW1_ATTR = "_mtplx_moe_grouped_view1"
 _STAGED_NAX_ROWS_ATTR = "_mtplx_moe_staged_nax_rows"
 _STAGED_NAX_OK_ATTR = "_mtplx_moe_staged_nax_ok"
+_STAGED_NAX_DECLINED_ATTR = "_mtplx_moe_staged_nax_declined"
 
 _ENGAGED: set[tuple[int, str, str]] = set()
 _REPORT: dict[str, Any] = {}
@@ -9237,6 +9238,7 @@ def install(
             setattr(block, _ATTR, bound_rows)
             setattr(block, _STAGED_NAX_ROWS_ATTR, bound_snax_rows)
             setattr(block, _STAGED_NAX_OK_ATTR, bool(bound_snax_rows))
+            setattr(block, _STAGED_NAX_DECLINED_ATTR, dict(snax_failures))
             if snax_failures:
                 sdecl = report.setdefault("staged_nax_declined", {})
                 for fail_why in snax_failures.values():
@@ -9271,6 +9273,7 @@ def install(
             setattr(block, _ATTR, None)
             setattr(block, _STAGED_NAX_ROWS_ATTR, frozenset())
             setattr(block, _STAGED_NAX_OK_ATTR, False)
+            setattr(block, _STAGED_NAX_DECLINED_ATTR, {})
             why = next(iter(row_failures.values()), "no supported rows")
             report["declined"][why] = report["declined"].get(why, 0) + 1
             launch_cuts.declined(CUT, why, at_install=True)
@@ -9315,6 +9318,7 @@ def extend(
         if not existing:
             continue
         prev_snax_rows = _existing_staged_nax_rows(block, existing)
+        prev_snax_decl = dict(getattr(block, _STAGED_NAX_DECLINED_ATTR, None) or {})
         missing = tuple(r for r in asked if r not in existing)
         if not missing:
             common_bound_rows = (
@@ -9332,11 +9336,17 @@ def extend(
         sub = install([layer], rows=missing, down_mode=eff_mode, proofs=proofs)
         added = tuple(getattr(block, _ATTR, None) or ())
         added_snax_rows = _existing_staged_nax_rows(block, added)
+        added_snax_decl = dict(getattr(block, _STAGED_NAX_DECLINED_ATTR, None) or {})
         merged = tuple(sorted(set(existing) | set(added)))
         merged_snax_rows = prev_snax_rows | added_snax_rows
+        merged_snax_decl = {
+            m: why for m, why in prev_snax_decl.items() if m not in added_snax_rows
+        }
+        merged_snax_decl.update(added_snax_decl)
         setattr(block, _ATTR, merged)
         setattr(block, _STAGED_NAX_ROWS_ATTR, merged_snax_rows)
         setattr(block, _STAGED_NAX_OK_ATTR, bool(merged_snax_rows))
+        setattr(block, _STAGED_NAX_DECLINED_ATTR, merged_snax_decl)
         common_bound_rows = (
             set(merged) if common_bound_rows is None else (common_bound_rows & set(merged))
         )

@@ -2185,3 +2185,66 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     assert type(dr_m4._active_cache[0]) is BatchedQSACache
     assert dr_m4._active_mtp_cache is not None
     assert type(dr_m4._active_mtp_cache[0]) is BatchedQSACache
+
+    # 5. R3 P1 cancel race & active drain owner MUST refuse multi-slot dense conversion!
+    for cancel_target in ("long", "short"):
+        sched_r, dr_r, _cap_r = _build_env()
+        for i in range(7):
+            _submit_req(sched_r, f"r768-{i}", 768, shared=True, sampler=s_pen_base)
+        _prefill_all_unmerged(sched_r, 7)
+        _submit_req(sched_r, "r-81900", 81_900, shared=True, sampler=s_pen_base)
+        _prefill_all_unmerged(sched_r, 8)
+        all_eight = tuple(sched_r._decode_ready)
+        all_eight_ids = tuple(int(s.slot_id) for s in all_eight)
+        # Simulate second-thread cancel_request removing the slot from scheduler._active
+        # before the driver releases the cancelled slot's cache.
+        victim = "r-81900" if cancel_target == "long" else "r768-0"
+        assert sched_r.cancel(victim) is True
+        assert sched_r.can_convert_qwen4_to_contiguous(all_eight_ids, from_paged=False) is False
+        assert sched_r.can_convert_qwen4_to_contiguous(all_eight_ids, from_paged=True) is False
+        # Even syncing the still-selected 8-slot cohort must keep it paged (zero dense rectangle!).
+        dr_r._sync_active_cohort(all_eight_ids)
+        assert dr_r._active_cache is not None
+        assert isinstance(dr_r._active_cache[0], PagedBatchedQSACache)
+        assert dr_r._active_mtp_cache is None
+
+    # 2-slot cancel edge case: requesting 2 IDs where 1 was cancelled leaves len(target)==1,
+    # and the missing-ID check MUST fire before the short-target return!
+    sched_2, _dr_2, _cap_2 = _build_env()
+    _submit_req(sched_2, "two-a", 768, shared=True, sampler=s_pen_base)
+    _submit_req(sched_2, "two-b", 768, shared=True, sampler=s_pen_base)
+    _prefill_all_unmerged(sched_2, 2)
+    two_ids = tuple(int(s.slot_id) for s in sched_2._decode_ready)
+    assert sched_2.can_convert_qwen4_to_contiguous(two_ids, from_paged=False) is True
+    # Active drain owner must also refuse multi-slot dense conversion while allowing single-slot.
+    with sched_2._lock:
+        sched_2._set_drain_owner_locked(sched_2._decode_ready[0])
+    assert sched_2.can_convert_qwen4_to_contiguous(two_ids, from_paged=False) is False
+    assert sched_2.can_convert_qwen4_to_contiguous((two_ids[0],), from_paged=False) is True
+    with sched_2._lock:
+        sched_2._set_drain_owner_locked(None)
+    assert sched_2.cancel("two-b") is True
+    assert sched_2.can_convert_qwen4_to_contiguous(two_ids, from_paged=False) is False
+    assert sched_2.can_convert_qwen4_to_contiguous((two_ids[0],), from_paged=False) is True
+
+
+def test_session_bank_identity_preserves_explicit_dense_layout_and_isolates_int8():
+    """R1 polish: preserve explicit dense read tag (dim_major_v) while isolating qsa_sym_int8."""
+    from mtplx.engine.contracts import ComputeMode
+    from mtplx.server.openai import _Qwen4BatchedExecutionDriver
+
+    def _probe_identity(compute_mode, bank_kv_layout):
+        drv = object.__new__(_Qwen4BatchedExecutionDriver)
+        bank = SimpleNamespace(kv_layout=bank_kv_layout)
+        drv.state = SimpleNamespace(compute_mode=compute_mode, session_bank=bank)
+        drv._has_mtp = lambda _slot: False
+        slot = SimpleNamespace(metadata={"session_id": "s1", "generation_kwargs": {}})
+        return drv._session_bank_identity(slot)
+
+    assert _probe_identity(ComputeMode.LOSSLESS, "dim_major_v").get("kv_layout") == "dim_major_v"
+    assert _probe_identity(ComputeMode.SMODE_STANDARD, "dim_major_v").get("kv_layout") == "dim_major_v"
+    assert _probe_identity(ComputeMode.LOSSLESS, "token_major").get("kv_layout") == "token_major"
+    assert _probe_identity(ComputeMode.LOSSLESS, "qsa_sym_int8").get("kv_layout") == "token_major"
+    assert _probe_identity(ComputeMode.SMODE_STANDARD, "qsa_sym_int8").get("kv_layout") == "token_major"
+    assert _probe_identity(ComputeMode.SMODE_STANDARD, None).get("kv_layout") == "token_major"
+    assert "kv_layout" not in _probe_identity(ComputeMode.LOSSLESS, None)

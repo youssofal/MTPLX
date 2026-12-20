@@ -363,8 +363,17 @@ def _install_qwen4_moe_grouped_verify(
                 proofs=proofs,
             )
             coalesced_report = existing
-            if isinstance(coalesced_report, dict) and isinstance(ext_report, dict):
-                coalesced_report["last_extend"] = ext_report
+            if (
+                isinstance(coalesced_report, dict)
+                and isinstance(ext_report, dict)
+                and (
+                    coalesced_report is not getattr(runtime, "qwen4_moe_coalesced_report", None)
+                    or ext_report.get("already_covered")
+                )
+            ):
+                coalesced_report["last_extend"] = moe_grouped_verify._clone_report_snapshot(
+                    ext_report
+                )
         else:
             coalesced_report = moe_grouped_verify.install(
                 moe_layers_m,
@@ -594,7 +603,7 @@ def extend_qwen4_moe_grouped_verify(
                 missing,
                 ext_report["staged_nax_declined"],
             )
-        existing["last_extend"] = ext_report
+        existing["last_extend"] = moe_grouped_verify._clone_report_snapshot(ext_report)
     return ext_report
 
 

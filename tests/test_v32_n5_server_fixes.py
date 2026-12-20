@@ -553,8 +553,15 @@ def test_192g_raised_wired_180g_preserves_full_176g_budget_and_8_slot_growth(
         slots.append(slot)
     peak = adapter.scheduler._qwen4_peak_locked(slots)
     # 8 x 172,032 rows costs ~85.36 GiB; with the full 176 GiB envelope the V3
-    # growth budget is ~97.36 GiB (vs ~81.36 GiB when mis-budgeted at 160 GiB).
-    assert cap.budget_bytes == pytest.approx(97.36 * GIB, abs=0.25 * GIB)
+    # growth budget is ~95.86 GiB at 64 lanes (vs ~79.86 GiB when mis-budgeted at 160 GiB).
+    expected_budget = (
+        176 * GIB
+        - fn_weights
+        - ple_pinned
+        - adapter.config.admission_budget.transient_peak_bytes
+    )
+    assert cap.budget_bytes == expected_budget
+    assert cap.budget_bytes == pytest.approx(95.86 * GIB, abs=0.25 * GIB)
     assert peak == pytest.approx(85.36 * GIB, abs=0.25 * GIB)
     assert peak > (cap.budget_bytes - 16 * GIB)
     assert peak <= cap.budget_bytes

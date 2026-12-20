@@ -845,6 +845,45 @@ class _Runner:
         self.native.batch_mtp_install(payload, len(payload) - 4, draft)
         return None, payload[:-4]
 
+    def _maybe_extend_verify_widths(self, driver, batch_size: int, depth: int) -> None:
+        """Prove HC and grouped MoE widths (up to M=64) on trunk + draft head before tracing."""
+        trunk_rows = int(batch_size) * (1 + int(depth))
+        draft_rows = int(batch_size) if int(depth) > 0 and self.has_mtp_head else 0
+        if driver is not None:
+            if trunk_rows >= 2:
+                driver._maybe_extend_hc_verify_width(trunk_rows)
+            if draft_rows >= 2 and draft_rows != trunk_rows:
+                driver._maybe_extend_hc_verify_width(draft_rows)
+        rt = getattr(getattr(driver, "state", None), "runtime", None)
+        trunk_target = rt if rt is not None else self.lm
+        if trunk_rows >= 1 or draft_rows >= 1:
+            from .. import runtime as _rt_mod
+        if trunk_rows >= 1:
+            try:
+                _rt_mod.extend_qwen4_moe_grouped_verify(trunk_target, (trunk_rows,))
+            except Exception as exc:
+                _LOG.warning(
+                    "Qwen4 MoE grouped verify trunk extend failed at M=%d: %s",
+                    trunk_rows,
+                    exc,
+                )
+        if draft_rows >= 1:
+            try:
+                eff_mode = getattr(rt, "_mtplx_moe_grouped_down_mode", None)
+                eff_proofs = getattr(rt, "_mtplx_moe_grouped_proofs", None)
+                _rt_mod.extend_qwen4_moe_grouped_verify(
+                    self.lm.mtp,
+                    (draft_rows,),
+                    down_mode=eff_mode,
+                    proofs=eff_proofs,
+                )
+            except Exception as exc:
+                _LOG.warning(
+                    "Qwen4 MoE grouped verify draft extend failed at M=%d: %s",
+                    draft_rows,
+                    exc,
+                )
+
     def _separate(
         self,
         driver,
@@ -881,8 +920,7 @@ class _Runner:
         program = self.programs.get(trace_key)
         if program is None:
             t_compile = time.perf_counter_ns()
-            if driver is not None:
-                driver._maybe_extend_hc_verify_width(len(keys) * (1 + depth))
+            self._maybe_extend_verify_widths(driver, len(keys), depth)
             graph = RoundGraph(
                 self.lm,
                 depth,

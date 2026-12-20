@@ -727,7 +727,7 @@ def test_nax_default_routing_and_fallback_switches(monkeypatch):
 
 
 def test_note_engaged_reports_true_dispatch_count(monkeypatch, capsys):
-    """Verify eager and compiled note_engaged logs match exact 2/3/4/5 dispatch counts."""
+    """Verify eager and compiled note_engaged logs match exact 2/3/4/6 dispatch counts."""
     has_nax = hc_verify_q8_nax_enabled()
     monkeypatch.delenv(ENV_2LAUNCH, raising=False)
     monkeypatch.delenv(ENV_NAX, raising=False)
@@ -736,13 +736,13 @@ def test_note_engaged_reports_true_dispatch_count(monkeypatch, capsys):
     monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
     hc_verify_read.reset_for_tests()
     try:
-        # Dense unquantized: 3 normally, 5 at compiled M=16
+        # Dense unquantized: 3 normally, 6 at compiled M=16 (separate inject projection)
         hc_verify_read.note_engaged(8, hc_verify_read.COMPILED)
         hc_verify_read.note_engaged(16, hc_verify_read.COMPILED)
         hc_verify_read.note_engaged(8, hc_verify_read.EAGER_VERIFY)
         out_dense = capsys.readouterr().out
         assert "at 8 rows (3 dispatches per read)" in out_dense
-        assert "at 16 rows (5 dispatches per read)" in out_dense
+        assert "at 16 rows (6 dispatches per read)" in out_dense
         assert "eager verify forward at 8 rows (3 dispatches per read)" in out_dense
 
         # Pre-quantized Q8: 2 at M=2, 3 at M=8, 4 (or 3 non-NAX) at M=9, 16 (both eager & compiled)
@@ -985,7 +985,7 @@ def test_dense_hc_verify_read_m16_compiled_bit_exact(args, dtype):
         np.testing.assert_array_equal(_bits(got_fs), _bits(stk_s))
         assert got_fj is None
 
-    # install + extend(COMPILED) admits M=16 with zero declines; EAGER_VERIFY still declines dense 16
+    # install + extend(COMPILED) and extend(EAGER_VERIFY) both admit M=16 with zero declines
     layer = SimpleNamespace(attn_hyper_connection=reader, mlp_hyper_connection=reader)
     fake_model = SimpleNamespace(layers=[layer], hyper_connection_mixer=mixer)
     hc_verify_read.reset_for_tests()
@@ -994,7 +994,7 @@ def test_dense_hc_verify_read_m16_compiled_bit_exact(args, dtype):
         ext_c = hc_verify_read.extend(fake_model, (12, 16), hc_verify_read.COMPILED)
         assert 16 in ext_c["added"] and not ext_c["declined"], f"ext_c={ext_c}"
         ext_e = hc_verify_read.extend(fake_model, (12, 16), hc_verify_read.EAGER_VERIFY)
-        assert 12 in ext_e["added"] and 16 in ext_e["declined"], f"ext_e={ext_e}"
+        assert 12 in ext_e["added"] and 16 in ext_e["added"] and not ext_e["declined"], f"ext_e={ext_e}"
     finally:
         hc_verify_read.reset_for_tests()
 

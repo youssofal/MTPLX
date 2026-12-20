@@ -245,15 +245,15 @@ def test_1m_memory_plan_lane_admission_qwen4_35b_and_flash_next() -> None:
             assert cfg.max_lanes >= 1
         assert cfg_lossless_1m is not None
         assert cfg_lossless_1m.admission_budget is not None
-        assert lanes_128[0] == 24
+        assert lanes_128[0] == 64
         assert lanes_128[3] >= min_128k  # 128K
         assert lanes_128[-1] >= min_1m_lossless  # 1M lossless
         # Lane recommendation must be monotonically non-increasing with context length.
         assert lanes_128 == sorted(lanes_128, reverse=True)
 
         # Default QSA S-Mode keeps runtime tiered KV quant OFF, so admission
-        # must charge honest full-width KV while compressing QSA aux state and
-        # refusing any lane count that exceeds the 90 GiB envelope.
+        # charges honest full-width KV and equal auxiliary/per-slot bytes
+        # unless compressed KV (kv_mode="rot_int8") is explicitly requested.
         cfg_smode_1m = V3SchedulerConfig.from_memory_plan(
             ram_gb=128,
             model_profile=prof,
@@ -268,11 +268,11 @@ def test_1m_memory_plan_lane_admission_qwen4_35b_and_flash_next() -> None:
         )
         assert (
             cfg_smode_1m.admission_budget.qsa_aux_bytes_per_token
-            < cfg_lossless_1m.admission_budget.qsa_aux_bytes_per_token
+            == cfg_lossless_1m.admission_budget.qsa_aux_bytes_per_token
         )
         assert (
             cfg_smode_1m.admission_budget.per_slot_bytes
-            < cfg_lossless_1m.admission_budget.per_slot_bytes
+            == cfg_lossless_1m.admission_budget.per_slot_bytes
         )
         assert cfg_smode_1m.planner_recommended_lanes == lanes_128[-1]
         over_smode_1m = plan_unified_admission(

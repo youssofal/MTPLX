@@ -1878,6 +1878,160 @@ def test_moe_staged_nax_per_width_eligibility_and_honest_decline_reporting(
         assert _used_staged(blk_single, 8) is True
         assert _used_staged(blk_single, 24) is False
         assert _used_staged(blk_single, 32) is True
+
+        # 5. R3 polish: mutating caller's returned extend dict does not alias runtime last_extend,
+        # and Stage 3 reuse preserves both staged_nax_rows and prior staged_nax_declined even after
+        # another module (e.g. draft head) overwrote global _REPORT.
+        saved_last_ext = dict(rt.qwen4_moe_coalesced_report["last_extend"])
+        ext32["declined"]["synthetic_caller_mutation"] = 99
+        ext32["staged_nax_declined"]["synthetic_caller_mutation"] = 99
+        assert "synthetic_caller_mutation" not in rt.qwen4_moe_coalesced_report["last_extend"]["declined"]
+        assert "synthetic_caller_mutation" not in rt.qwen4_moe_coalesced_report["last_extend"]["staged_nax_declined"]
+        assert rt.qwen4_moe_coalesced_report["last_extend"] == saved_last_ext
+
+        # Also check _install_qwen4_moe_grouped_verify extend path doesn't alias caller's dict
+        ext_via_install = runtime_mod._install_qwen4_moe_grouped_verify(rt, rows=(8, 24, 32, 48))
+        assert ext_via_install is rt.qwen4_moe_coalesced_report
+        assert 48 in rt.qwen4_moe_coalesced_report["bound_rows"]
+
+        # Overwrite global _REPORT (simulating a separate 1-layer draft head install), then reuse Stage 3
+        moe_grouped_verify._REPORT.clear()
+        moe_grouped_verify._REPORT.update({"cut": moe_grouped_verify.CUT, "layers": 1, "bound": 1})
+        s3_reuse = stage3_mod.install_moe_grouped_verify(layers, rows=(8, 24, 32), down_mode="auto")
+        assert s3_reuse["reused_existing_binding"] is True
+        assert s3_reuse["staged_nax_rows"] == tuple(range(5, 17)) + (32, 48)
+        assert s3_reuse.get("staged_nax_declined") == sdecl_ext
     finally:
         moe_grouped_verify.reset_state()
         moe_grouped_verify._REPORT.update(saved_report)
+
+
+@pytest.mark.parametrize("bits", [4, 8], ids=["q4", "q8"])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+def test_decoder_layer_dispatches_moe_grouped_verify_m17_to_m64(monkeypatch, bits: int, dtype: mx.Dtype):
+    """Production DecoderLayer dispatches moe_grouped_verify (NOT stock argsort+gather_qmm) at M=17..64."""
+    from mtplx.models.qwen4_exp import DecoderLayer
+
+    layer = DecoderLayer.__new__(DecoderLayer)
+    # Bypass nn.Module.__init__; populate only what DecoderLayer.__call__ touches.
+    layer._no_grad = set()
+    layer._training = False
+    layer.is_linear = False
+
+    def _hc(h, pending=None):
+        mixed = h[:, :, :8]
+        inject = mx.ones((h.shape[0], h.shape[1], 1), dtype=dtype)
+        return mixed, h, inject
+
+    layer.attn_hyper_connection = _hc
+    layer.self_attn = lambda mixed, cache: mx.zeros_like(mixed)
+    layer.mlp_hyper_connection = _hc
+
+    class _FailOnStockMlp:
+        def __init__(self):
+            self._mtplx_moe_grouped_verify = (1, 2, 4, 8, 16, 17, 24, 32, 48, 64)
+            self._mtplx_moe_grouped_dtype = dtype
+            self._mtplx_moe_grouped_down_mode = "auto"
+            self._mtplx_moe_grouped_packing = SimpleNamespace(
+                routed_bits=bits, routed_group=64, has_shared=True
+            )
+
+        def __call__(self, x):
+            raise AssertionError(
+                f"DecoderLayer bailed out to stock mlp/gather_qmm at shape={x.shape} bits={bits} dtype={dtype}"
+            )
+
+    layer.mlp = _FailOnStockMlp()
+
+    dispatched: list[tuple[int, mx.Dtype, bool]] = []
+
+    def _record_forward(block, x, hyper=None, inject=None, *, down_mode="auto"):
+        rows = int(x.size // x.shape[-1])
+        dispatched.append((rows, x.dtype, hyper is None))
+        return mx.zeros_like(x if hyper is None else hyper)
+
+    monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
+    monkeypatch.setattr(moe_grouped_verify, "forward", _record_forward)
+
+    for m in (17, 24, 32, 48, 64):
+        hidden = mx.ones((m, 1, 16), dtype=dtype)
+        out = DecoderLayer.__call__(
+            layer,
+            hidden,
+            input_ids=None,
+            ssm_mask=None,
+            cache=None,
+            defer_combine=False,
+        )
+        assert out.shape == hidden.shape
+        out_defer = DecoderLayer.__call__(
+            layer,
+            hidden,
+            input_ids=None,
+            ssm_mask=None,
+            cache=None,
+            defer_combine=True,
+        )
+        assert isinstance(out_defer, tuple) and len(out_defer) == 2
+
+    expected = [
+        item
+        for m in (17, 24, 32, 48, 64)
+        for item in ((m, dtype, False), (m, dtype, True))
+    ]
+    assert dispatched == expected
+
+
+def test_batch_mtp_extends_moe_grouped_verify_trunk_and_draft_before_trace(monkeypatch):
+    """_Runner proves grouped MoE on BOTH trunk and draft head alongside HC for AR 24..64 & wide MTP."""
+    from mtplx.batching.qwen4_mtp import _Runner
+
+    bm = object.__new__(_Runner)
+    bm.has_mtp_head = True
+    trunk_lm = SimpleNamespace(model=SimpleNamespace(layers=[]), mtp=SimpleNamespace(layers=[]))
+    bm.lm = trunk_lm
+    fake_rt = SimpleNamespace(
+        model=trunk_lm,
+        _mtplx_moe_grouped_down_mode="hybrid",
+        _mtplx_moe_grouped_proofs="fake-proofs",
+    )
+    hc_calls: list[int] = []
+    driver = SimpleNamespace(
+        state=SimpleNamespace(runtime=fake_rt),
+        _maybe_extend_hc_verify_width=lambda rows: hc_calls.append(int(rows)),
+    )
+    moe_calls: list[tuple[str, tuple[int, ...], Any, Any]] = []
+
+    def _stub_extend(target, rows, *, down_mode=None, proofs=None):
+        who = "trunk" if target is fake_rt else ("draft" if target is trunk_lm.mtp else "other")
+        moe_calls.append((who, tuple(int(r) for r in rows), down_mode, proofs))
+        return {"extended": 1}
+
+    monkeypatch.setattr(runtime_mod, "extend_qwen4_moe_grouped_verify", _stub_extend)
+
+    # 1. Bucketed AR widths (depth=0): trunk extends 24, 32, 48, 64; draft untouched.
+    for bucket in (24, 32, 48, 64):
+        bm._maybe_extend_verify_widths(driver, bucket, 0)
+    assert hc_calls == [24, 32, 48, 64]
+    assert moe_calls == [
+        ("trunk", (24,), None, None),
+        ("trunk", (32,), None, None),
+        ("trunk", (48,), None, None),
+        ("trunk", (64,), None, None),
+    ]
+
+    # 2. Wide MTP (depth > 0): trunk extends B*(1+depth), draft extends B with runtime mode/proofs!
+    hc_calls.clear()
+    moe_calls.clear()
+    bm._maybe_extend_verify_widths(driver, 8, 2)   # trunk=24, draft=8
+    bm._maybe_extend_verify_widths(driver, 16, 1)  # trunk=32, draft=16
+    bm._maybe_extend_verify_widths(driver, 16, 3)  # trunk=64, draft=16
+    assert hc_calls == [24, 8, 32, 16, 64, 16]
+    assert moe_calls == [
+        ("trunk", (24,), None, None),
+        ("draft", (8,), "hybrid", "fake-proofs"),
+        ("trunk", (32,), None, None),
+        ("draft", (16,), "hybrid", "fake-proofs"),
+        ("trunk", (64,), None, None),
+        ("draft", (16,), "hybrid", "fake-proofs"),
+    ]

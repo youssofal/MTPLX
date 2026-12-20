@@ -3060,6 +3060,10 @@ class V3ContinuousScheduler:
             id_set = {int(i) for i in slot_ids}
             active = list(self._active.values())
             target = [s for s in active if int(s.slot_id) in id_set]
+            if len(id_set) >= 2 and (
+                len(target) != len(id_set) or self._draining is not None
+            ):
+                return False
             if len(target) < 2:
                 return True
             other_active = [s for s in active if int(s.slot_id) not in id_set]

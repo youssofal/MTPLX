@@ -273,28 +273,37 @@ def install_moe_grouped_verify(
         and getattr(getattr(layer, "mlp", layer), "_mtplx_moe_grouped_down_mode", None) == mode
         for layer in layers_t
     ):
-        bound_rows = tuple(
-            sorted(
-                set(
-                    getattr(
-                        getattr(layers_t[0], "mlp", layers_t[0]),
-                        "_mtplx_moe_grouped_verify",
-                        req_rows,
-                    )
-                    or req_rows
-                )
+        common_rows: set[int] | None = None
+        common_staged: set[int] | None = None
+        staged_decl: dict[str, int] = {}
+        for layer in layers_t:
+            blk = getattr(layer, "mlp", layer)
+            b_rows = set(getattr(blk, "_mtplx_moe_grouped_verify", None) or ())
+            common_rows = b_rows if common_rows is None else (common_rows & b_rows)
+            s_rows = set(
+                moe_grouped_verify._existing_staged_nax_rows(blk, tuple(sorted(b_rows)))
             )
-        )
-        return {
+            common_staged = s_rows if common_staged is None else (common_staged & s_rows)
+            for why in (
+                getattr(blk, moe_grouped_verify._STAGED_NAX_DECLINED_ATTR, None) or {}
+            ).values():
+                staged_decl[why] = staged_decl.get(why, 0) + 1
+        bound_rows = tuple(sorted(common_rows or req_rows))
+        out = {
             "cut": moe_grouped_verify.CUT,
             "layers": len(layers_t),
             "bound": len(layers_t),
             "rows": bound_rows,
+            "bound_rows": bound_rows,
             "down_mode": mode,
             "resolved_down_mode": resolved_mode,
             "declined": {},
+            "staged_nax_rows": tuple(sorted(common_staged or ())),
             "reused_existing_binding": True,
         }
+        if staged_decl:
+            out["staged_nax_declined"] = staged_decl
+        return out
     if layers_t and all(
         getattr(getattr(layer, "mlp", layer), "_mtplx_moe_grouped_verify", None)
         and getattr(getattr(layer, "mlp", layer), "_mtplx_moe_grouped_down_mode", None) == mode
@@ -302,9 +311,15 @@ def install_moe_grouped_verify(
     ):
         ext_report = moe_grouped_verify.extend(layers_t, rows=req_rows, down_mode=mode)
         common_rows: set[int] | None = None
+        staged_decl: dict[str, int] = {}
         for layer in layers_t:
-            b_rows = set(getattr(getattr(layer, "mlp", layer), "_mtplx_moe_grouped_verify", None) or ())
+            blk = getattr(layer, "mlp", layer)
+            b_rows = set(getattr(blk, "_mtplx_moe_grouped_verify", None) or ())
             common_rows = b_rows if common_rows is None else (common_rows & b_rows)
+            for why in (
+                getattr(blk, moe_grouped_verify._STAGED_NAX_DECLINED_ATTR, None) or {}
+            ).values():
+                staged_decl[why] = staged_decl.get(why, 0) + 1
         merged_rows = tuple(sorted(common_rows or ()))
         out = {
             "cut": moe_grouped_verify.CUT,
@@ -317,7 +332,9 @@ def install_moe_grouped_verify(
             "declined": dict(ext_report.get("declined") or {}),
             "extended": int(ext_report.get("extended") or 0),
         }
-        if ext_report.get("staged_nax_declined"):
+        if staged_decl:
+            out["staged_nax_declined"] = staged_decl
+        elif ext_report.get("staged_nax_declined"):
             out["staged_nax_declined"] = dict(ext_report["staged_nax_declined"])
         if "staged_nax_rows" in ext_report:
             out["staged_nax_rows"] = tuple(ext_report["staged_nax_rows"])

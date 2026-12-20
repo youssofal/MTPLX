@@ -37254,15 +37254,25 @@ class _Qwen4BatchedExecutionDriver:
             "policy_fingerprint": gen_kw.get("session_policy_fingerprint"),
         }
         # The concurrent V3 batch driver operates strictly on full-width dense
-        # BatchedQSACache buffers (token_major). Isolate dense batch lookups
-        # from packed sym-INT8 solo / block-drafter bank entries whenever S-Mode
-        # or explicit V3 layout stamping is active.
+        # BatchedQSACache buffers. Isolate dense batch lookups from packed
+        # sym-INT8 solo / block-drafter bank entries while preserving any
+        # explicit dense bank layout tag such as ``dim_major_v``.
         try:
             from mtplx.engine.contracts import ComputeMode, parse_compute_mode
 
             cm = parse_compute_mode(getattr(self.state, "compute_mode", ComputeMode.LOSSLESS))
             bank = self._resolve_session_bank(slot)
-            if cm != ComputeMode.LOSSLESS or getattr(bank, "kv_layout", None) is not None:
+            raw_bank_layout = getattr(bank, "kv_layout", None)
+            bank_layout = (
+                str(raw_bank_layout).strip().lower()
+                if raw_bank_layout is not None and str(raw_bank_layout).strip()
+                else None
+            )
+            if bank_layout == "qsa_sym_int8":
+                identity["kv_layout"] = "token_major"
+            elif bank_layout is not None:
+                identity["kv_layout"] = bank_layout
+            elif cm != ComputeMode.LOSSLESS:
                 identity["kv_layout"] = "token_major"
         except Exception:
             pass
@@ -38537,6 +38547,32 @@ class _Qwen4BatchedExecutionDriver:
                 ):
                     if rows not in hc_verify_read.context_rows(ctx_name):
                         hc_verify_read.extend(self.lm.model, (rows,), ctx_name)
+        except Exception:
+            pass
+
+    def _maybe_extend_moe_verify_width(
+        self, rows: int, *, include_mtp: bool = False
+    ) -> None:
+        if rows < 1:
+            return
+        try:
+            from mtplx import runtime as _rt_mod
+
+            rt = getattr(self.state, "runtime", None)
+            if include_mtp:
+                mtp_m = getattr(self.lm, "mtp", None)
+                if mtp_m is not None:
+                    _rt_mod.extend_qwen4_moe_grouped_verify(
+                        mtp_m,
+                        (rows,),
+                        down_mode=getattr(rt, "_mtplx_moe_grouped_down_mode", None),
+                        proofs=getattr(rt, "_mtplx_moe_grouped_proofs", None),
+                    )
+            else:
+                _rt_mod.extend_qwen4_moe_grouped_verify(
+                    rt if rt is not None else self.lm,
+                    (rows,),
+                )
         except Exception:
             pass
 
@@ -41535,6 +41571,8 @@ class _Qwen4BatchedExecutionDriver:
                 microbatch.slots, slot_states, count=K, channel=0
             )
         )
+        self._maybe_extend_hc_verify_width(B)
+        self._maybe_extend_moe_verify_width(B, include_mtp=True)
         with attention_phase("decode"):
             for j in range(K):
                 tok_emb = self.lm.model.embed_tokens(cur_tok)
@@ -41556,6 +41594,7 @@ class _Qwen4BatchedExecutionDriver:
         verify_ids = mx.concatenate([base_tok_mx, draft_mat], axis=1)  # [B, 1 + K]
 
         self._maybe_extend_hc_verify_width(B * (1 + K))
+        self._maybe_extend_moe_verify_width(B * (1 + K))
         snaps = snapshot_qwen4_batch_states(self._active_cache)
         cap_tok = _VERIFY_CAPTURE.set(True)
         try:
@@ -41950,6 +41989,9 @@ class _Qwen4BatchedExecutionDriver:
         prev_widened_list = [st.extra.get("pending_widened") for st in slot_states]
         if any(bool(st.extra.get("mtp_hidden_stale")) for st in slot_states):
             self._active_mtp_cache = None
+        if B >= 2:
+            self._maybe_extend_hc_verify_width(B)
+            self._maybe_extend_moe_verify_width(B)
         with attention_phase("decode"):
             logits = self.model(x, cache=self._active_cache)  # [B, 1, V]
             widened = getattr(self.lm.model, "_last_widened", None)
