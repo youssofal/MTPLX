@@ -288,6 +288,40 @@ class _QuantizedDraftTargetHead(TargetHead):
             return out
         return head(rows_in)
 
+    def _screen_block(self, rows: mx.array, count: int) -> tuple[mx.array, mx.array] | None:
+        """Share a single Q4 vocabulary sweep across a block of proposals."""
+        if count > 64:
+            return None
+        from ..kernels import metal_topk_logprobs as topk
+        from ..kernels.nax_verify_qmm import ENV_NAX_MIN_ROWS, nax_q4_matmul, nax_q4_supported
+        from ..models.nemochonk import DraftShortlistLMHead, _gather_exact_lm_head_rows
+
+        head = self._shortlist_head
+        if not isinstance(head, DraftShortlistLMHead) or head.bits != 4:
+            return None
+        weights = (head.shortlist_weight, head.shortlist_scales, head.shortlist_biases)
+        if not nax_q4_supported(
+            rows,
+            *weights,
+            group_size=head.group_size,
+            min_rows=5 if os.environ.get(ENV_NAX_MIN_ROWS) is None else None,
+        ):
+            return None
+        # Keep H32 activations and gathered weights in the same basis. The
+        # matrix result only selects candidates, even on a shared Q4 head.
+        x = head._rotate_input(rows)
+        coarse = nax_q4_matmul(x, *weights, group_size=head.group_size)
+        if not topk.supported(coarse, count) or not topk.probe_supported():
+            return None
+        ids, _, _ = topk.fused_topk_logprobs_with_logits(coarse, count)
+        target = head._target_lm_head
+        exact_rows = _gather_exact_lm_head_rows(target, ids, keep_rotated=head._rotated)
+        scores = mx.sum(x.astype(mx.float32)[:, None, :] * exact_rows, axis=-1)
+        bias = getattr(target, "bias", None)
+        if bias is not None:
+            scores = scores + bias[ids].astype(mx.float32)
+        return ids, scores
+
     def topk_candidates(self, rows: mx.array, k: int) -> tuple[mx.array, mx.array]:
         """Exact top-``k`` candidate IDs and FP32 logits via shortlist exact rerank when attached."""
         shortlist = self._shortlist_head
@@ -309,7 +343,18 @@ class _QuantizedDraftTargetHead(TargetHead):
             shortlist_r = min(max(int(k), min(base_r, 64)), vocab)
         else:
             shortlist_r = min(base_r, vocab)
-        cand_ids, exact_logits = shortlist.draft_top_candidates(rows_in, top_k=shortlist_r)
+        screened = self._screen_block(rows_in, shortlist_r)
+        if screened is not None:
+            cand_ids, exact_logits = screened
+        elif (
+            getattr(shortlist, "_exact_aliases_shortlist", False)
+            and int(k) <= 64
+            and mx.default_device() == mx.gpu
+        ):
+            # The scalar merge on shared weights already has exact FP32 scores.
+            return shortlist.draft_top_candidates(rows_in, top_k=int(k))
+        else:
+            cand_ids, exact_logits = shortlist.draft_top_candidates(rows_in, top_k=shortlist_r)
         exact_f32 = exact_logits.astype(mx.float32)
         if int(cand_ids.shape[-1]) <= int(k):
             return cand_ids.astype(mx.int32), exact_f32

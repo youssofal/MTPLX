@@ -45,6 +45,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mtplx import nax_detect
 from mtplx.kernels import (
     nemochonk_dsa as nc_dsa,
     nemochonk_gdp as nc_gdp,
@@ -468,6 +469,16 @@ def test_gdp_householder_h3_order_rollback_prefill_and_fused_step(dtype: mx.Dtyp
         nw_full,
         capture_rollback=True,
     )
+    from mtplx.quant_hadamard import fwht_block
+
+    signs = mx.array(rng.choice([-1, 1], out_dim_full), dtype=mx.int8)
+    rotated = nc_gdp.gdp_fused_step(
+        packed_full, conv_st_full, s0_full, conv_w_full, a_log_full, dt_b_full, nw_full,
+        capture_rollback=True, output_signs=signs,
+    )
+    expected = fwht_block(res["out"], 32, signs)
+    assert mx.array_equal(rotated["rotated_out"].view(mx.uint16), expected.view(mx.uint16)).item()
+    assert mx.array_equal(rotated["state_snapshots"], res["state_snapshots"]).item()
     mx.eval(res["out"], res["s_out"], res["conv_state_out"], res["state_snapshots"], res["conv_history"])
     assert res["out"].shape == (1, 4, out_dim_full)
     assert res["state_snapshots"].shape == (1, 5, 24, 64, 128)
@@ -518,6 +529,16 @@ def test_wide_residual_3stream_parity(dtype: mx.Dtype) -> None:
     h_next = mx.sum(ref_w.astype(mx.float32) * f_b[None, :, None], axis=1).astype(dtype).astype(mx.float32)
     inv_n = mx.rsqrt(mx.mean(h_next * h_next, axis=-1, keepdims=True) + 1e-5)
     ref_fn = (h_next * inv_n * nw_b.astype(mx.float32)[None, :]).astype(dtype)
+
+    # The shared expert add must round before the residual write.
+    combined = nc_gdp.wide_residual_write_read_norm(
+        streams, upd, write_l, ret_l, read_la, nw_a, shortcut=(read_lb, nw_b), shared_update=extra,
+    )
+    split = nc_gdp.wide_residual_write_read_norm(
+        streams, upd + extra, write_l, ret_l, read_la, nw_a, shortcut=(read_lb, nw_b),
+    )
+    for actual, expected in zip(combined, split, strict=True):
+        assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
 
     mx.eval(out_r, ref_a, out_2a, out_2b, ref_b, out_w, ref_w, out_fw, out_fn, ref_fn)
     tol = 3e-2 if dtype == mx.bfloat16 else 4e-3
@@ -883,6 +904,13 @@ def test_dsa_sparse_mqa_decode_and_dual_path_mma_prefill(dtype: mx.Dtype) -> Non
     q = _rng_mx(rng, (Q, 16, 256), dtype, scale=0.6)
     q_pos = mx.array([kv_len - Q + i for i in range(Q)], dtype=mx.int32)
 
+    packed = mx.concatenate([q.reshape(Q, -1), k_raw[-Q:], v_raw[-Q:]], axis=-1)[None, ...]
+    prepared, rows, positions, end = nc_dsa.dsa_prepare_qkv(packed, mx.array(kv_len - Q))
+    assert mx.array_equal(prepared.view(mx.uint16), q.view(mx.uint16)).item()
+    assert mx.array_equal(rows[0], kv_fp8[-Q:]).item()
+    assert mx.array_equal(positions, q_pos).item()
+    assert end.item() == kv_len
+
     # Synthetic valid causal sparse top-2048 indices per query
     topk_np = np.full((Q, topk), -1, dtype=np.int32)
     for qi in range(Q):
@@ -986,6 +1014,13 @@ def test_moe_router_and_mxfp4_latent_all_paths(dtype: mx.Dtype) -> None:
     logits_f32 = mx.array(rng.standard_normal((T_r, E_r)).astype(np.float32) * 1.5, dtype=mx.float32)
     biases = mx.array(rng.uniform(-0.3, 0.3, size=(E_r,)).astype(np.float32))
     ids_m, wts_m = nc_moe.moe_router_topk(logits_f32, biases, top_k=top_k, routed_scale=3.16, bias_space="score")
+    ids, weights, groups = nc_moe.moe_router_topk(
+        logits_f32, biases, top_k=top_k, routed_scale=3.16, bias_space="score", paired=True
+    )
+    assert mx.array_equal(ids, ids_m).item()
+    assert mx.array_equal(weights, wts_m).item()
+    for actual, expected in zip(groups, nc_moe.moe_build_paired_worklist(ids_m), strict=True):
+        assert mx.array_equal(actual, expected).item()
     scores_r = mx.sigmoid(logits_f32)
     keys_r = scores_r + biases[None, :]
     order = mx.argsort(-keys_r, axis=-1)[:, :top_k].astype(mx.int32)
@@ -1072,6 +1107,15 @@ def test_moe_router_and_mxfp4_latent_all_paths(dtype: mx.Dtype) -> None:
         out_paired = nc_moe.moe_mxfp4_latent_forward(
             z, w1_q_u8, w1_s, w2_q_u8, w2_s, t_ids, t_wts, norm_w
         )
+        if M == 4:
+            from mtplx.quant_hadamard import fwht_block
+
+            signs = mx.where(mx.arange(D_lat) % 5 == 0, -1, 1).astype(mx.int8)
+            rotated = nc_moe.moe_mxfp4_latent_forward(
+                z, w1_q_u8, w1_s, w2_q_u8, w2_s, t_ids, t_wts, norm_w, output_signs=signs
+            )
+            expected = fwht_block(out_paired, 32, signs)
+            assert mx.array_equal(rotated.view(mx.uint16), expected.view(mx.uint16)).item()
         # Path B: M5 NAX MPP panel (using uint32 MLX layout zero-copy)
         out_mpp = nc_moe.moe_mxfp4_latent_forward(
             z, w1_q_u32, w1_s, w2_q_u32, w2_s, t_ids, t_wts, norm_w, use_mpp=True, force_panel=True
@@ -1414,3 +1458,28 @@ def test_nemochonk_gpu_micro_latencies() -> None:
         f"lm_f32(32K)={lm_full_ms:.3f}ms "
         f"lm_q2_rerank(32K)={lm_q2_ms:.3f}ms"
     )
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("bits", [4, 8])
+def test_verify_ffn_matches_rotated_split_projections(dtype: mx.Dtype, bits: int) -> None:
+    from mlx import nn
+    from mtplx.models.nemochonk import NemoChonkDenseFFN, clamped_relu2
+    from mtplx.quant_hadamard import HadamardRotatedQuantizedLinear
+
+    mx.random.seed(393)
+    ffn = NemoChonkDenseFFN(3072, 4096)
+    for attr in ("w1", "w2"):
+        linear = getattr(ffn, attr)
+        linear.set_dtype(dtype)
+        q = nn.QuantizedLinear.from_linear(linear, group_size=64, bits=bits)
+        signs = mx.where(mx.arange(linear.weight.shape[1]) % 3 == 0, -1, 1).astype(mx.int8)
+        setattr(ffn, attr, HadamardRotatedQuantizedLinear(q, signs=signs))
+    for rows in (1, 3, 4, 6, 16):
+        x = mx.random.normal((1, rows, 3072)).astype(dtype)
+        expected = ffn.w2(clamped_relu2(ffn.w1(x)))
+        before = nc_moe.route_counters()["clamped_relu2_h32"]
+        result = ffn(x)
+        mx.eval(result, expected)
+        assert nc_moe.route_counters()["clamped_relu2_h32"] == before + 1
+        assert mx.array_equal(result.view(mx.uint16), expected.view(mx.uint16)).item()

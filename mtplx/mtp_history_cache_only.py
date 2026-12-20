@@ -15,9 +15,9 @@ the cache gets the same bits and the rest of the layer is never dispatched.
 No model code changes (Flash-Next does the same inside its own head, commit
 9760a15c).
 
-Prefill phase only, and only for plain mlx-lm ``KVCache`` entries (the head's
-own cache as ``make_mtp_cache`` builds it); any other cache kind, decode, and
-every caller outside a prefill loop keep evaluating the hidden.
+Plain mlx-lm KVCache uses this path during prefill. Nano's single draft layer
+also uses it for committed decode history. Its state includes the index cache
+and, when present, an on-device position. Both must advance with the KV cache.
 
 On by default: the cache is bit-identical to the full layer pass and the first
 draft step after the prompt is unchanged (tests/test_mtp_history_cache_only.py),
@@ -39,14 +39,21 @@ def mtp_history_cache_only_enabled() -> bool:
     return os.environ.get(ENV, "").strip().lower() not in {"0", "false", "no", "off"}
 
 
-def mtp_history_cache_arrays(mtp_cache: Any) -> list | None:
-    """The arrays a history append leaves on ``mtp_cache``, or None when some
-    entry is not a plain ``KVCache`` (the caller then evaluates the hidden)."""
-
-    from mlx_lm.models.cache import KVCache
+def mtp_history_cache_arrays(mtp_cache: Any, *, nano: bool = False) -> list | None:
+    """Return the complete set of cache writes, or fall back to the full head."""
 
     if not mtp_cache:
         return None
+    if nano:
+        from .models.nemochonk import NemoChonkDSACache
+
+        entry = mtp_cache[0]
+        if len(mtp_cache) == 1 and type(entry) is NemoChonkDSACache and entry.kv_cache is not None:
+            return entry.state_leaves
+        return None
+
+    from mlx_lm.models.cache import KVCache
+
     arrays: list = []
     for entry in mtp_cache:
         if type(entry) is not KVCache or entry.keys is None or entry.values is None:

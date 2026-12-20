@@ -6,9 +6,8 @@ Wraps ``native/kernels/v3/nemochonk_lm_head.metal`` through ``mx.fast.metal_kern
 
   - :func:`lm_head_f32` : Fused BF16/FP16 -> FP32 LM head honoring
     ``unemb_logits_in_fp32: true`` with 0 B FP32 weight copy (-3.22 GB RAM!).
-    Uses exact direct FP32-accumulating GEMV across all widths (M = 1..N) for
-    exact target verification, with opt-in power-of-two rescaled MMA tiling
-    (``force_tiled=True``).
+    Uses direct GEMV for decode and native matrix multiplication for
+    verification where supported, including a small-output Nano router.
   - :func:`lm_head_shortlist_q24` : Draft-only 2-bit / 4-bit affine vocab scan
     + atomic-free global top-R merge (R = 32 default).
   - :func:`lm_head_exact_rerank` : Exact FP32 rerank of ONLY the top-R shortlist
@@ -53,6 +52,7 @@ _SHORTLIST_V_TILE = 256
 
 _ROUTE_COUNTERS: dict[str, int] = {
     "lm_head_f32_decode": 0,
+    "lm_head_f32_router_mpp": 0,
     "lm_head_f32_tiled_mpp": 0,
     "lm_head_f32_tiled_simd": 0,
     "shortlist_q2": 0,
@@ -136,6 +136,20 @@ def _kernel_lm_head_decode():
     )
 
 
+@lru_cache(maxsize=1)
+def _kernel_lm_head_router():
+    return mx.fast.metal_kernel(
+        name="nc_lm_head_f32_router_mpp",
+        input_names=["x_in", "w_in"],
+        output_names=["logits_out"],
+        header=_load_lm_header(False),
+        source="""
+          nemochonk_lm::lm_head_f32_router_impl(
+              x_in, w_in, logits_out, x_in_shape[0], threadgroup_position_in_grid.x);
+        """,
+    )
+
+
 @lru_cache(maxsize=2)
 def _kernel_lm_head_tiled(force_simd: bool):
     suffix = "simd" if force_simd else "mpp"
@@ -181,7 +195,6 @@ def _kernel_shortlist_tile():
           nemochonk_lm::lm_head_shortlist_q24_tile_impl(
               tg, x_in, w_packed, scales, biases, tile_vals, tile_ids, desc,
               uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
-              thread_index_in_threadgroup,
               simdgroup_index_in_threadgroup,
               thread_index_in_simdgroup);
         """,
@@ -199,13 +212,12 @@ def _kernel_shortlist_merge():
           threadgroup nemochonk_lm::ShortlistMergeTgStorage tg;
           nemochonk_lm::ShortlistMergeDesc desc;
           desc.M = params[0];
-          desc.num_tiles = params[1];
-          desc.top_r = params[2];
+          desc.num_tiles = params[6];
+          desc.top_r = params[5];
           desc._pad0 = 0u;
           nemochonk_lm::lm_head_shortlist_merge_impl(
               tg, tile_vals, tile_ids, out_ids, out_vals, desc,
               threadgroup_position_in_grid.x,
-              thread_index_in_threadgroup,
               simdgroup_index_in_threadgroup,
               thread_index_in_simdgroup);
         """,
@@ -268,11 +280,22 @@ def lm_head_f32(
         M *= int(dim)
     if M == 0 or V == 0:
         return mx.zeros((*lead_shape, V), dtype=mx.float32)
+    want_mpp = nax_detect.nax_available() if use_mpp is None else bool(use_mpp)
+    if force_tiled is None and want_mpp and 2 <= M <= 8 and V == 512 and K == 3072:
+        x_rows = x.reshape(M, K)
+        logits = _kernel_lm_head_router()(
+            inputs=[x_rows if x.dtype == dtype else x_rows.astype(dtype), weight],
+            grid=(V // 16 * 32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(M, V)],
+            output_dtypes=[mx.float32],
+        )[0]
+        _ROUTE_COUNTERS["lm_head_f32_router_mpp"] += 1
+        return logits.reshape(*lead_shape, V)
+
     params = mx.array([M, V, K, io_bf16], dtype=mx.uint32)
     x_u16 = _as_u16_contiguous(x.reshape(M, K), dtype)
     w_u16 = _as_u16_contiguous(weight, dtype)
-
-    want_mpp = nax_detect.nax_available() if use_mpp is None else bool(use_mpp)
     # Auto-tile M >= 2 only when hardware MMA matches input dtype natively without
     # FP16 staging loss (M5 NAX MPP supports native BF16 & FP16; M1-M4 SIMD MMA
     # supports native FP16). Non-NAX BF16 stays on direct FP32 GEMV (< 2e-4 exact).
@@ -398,15 +421,14 @@ def lm_head_shortlist_q24(
             _as_u16_contiguous(biases, dtype),
             tile_params,
         ],
-        grid=(num_tiles * 128, M, 1),
+        grid=(num_tiles * 128, (M + 1) // 2, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(M, num_tiles * R), (M, num_tiles * R)],
         output_dtypes=[mx.float32, mx.int32],
     )
 
-    merge_params = mx.array([M, num_tiles, R], dtype=mx.uint32)
     out_ids, out_vals = _kernel_shortlist_merge()(
-        inputs=[tile_vals, tile_ids, merge_params],
+        inputs=[tile_vals, tile_ids, tile_params],
         grid=(M * 128, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(M, R), (M, R)],

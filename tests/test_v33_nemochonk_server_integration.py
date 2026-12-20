@@ -280,7 +280,9 @@ def _write_tiny_nano_checkpoint(
 # ---------------------------------------------------------------------------
 
 
-def test_daemon_parser_live_settings_and_mistral_think_split(tmp_path: Path) -> None:
+def test_daemon_parser_live_settings_and_mistral_think_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from mtplx.artifacts import inspect_model
     from mtplx.backends import descriptors as de
     from mtplx.cli import build_parser
@@ -302,9 +304,20 @@ def test_daemon_parser_live_settings_and_mistral_think_split(tmp_path: Path) -> 
     assert cli_serve.reasoning_parser == "mistral_think"
     assert cli_serve.min_p == pytest.approx(0.005)
 
-    # Public serve defaults inject family sampler defaults including min_p=0.005 and top_k=0
-    args = SimpleNamespace(model=str(snap), max_response_tokens=None)
-    _apply_backend_serve_defaults(args, inspection)
+    # All public launchers share this decision. An explicit third draft still wins.
+    from mtplx import nax_detect
+
+    with monkeypatch.context() as patch:
+        patch.setattr(nax_detect, "nax_available", lambda: True)
+        args = SimpleNamespace(model=str(snap), max_response_tokens=None)
+        _apply_backend_serve_defaults(args, inspection)
+        assert args.depth == 2
+        assert not nax_detect.lossless_default_dflash2_eligible("nemochonk", total_ram_bytes=128 << 30)
+        pinned = SimpleNamespace(model=str(snap), depth=3, _cli_flags={"depth"})
+        _apply_backend_serve_defaults(pinned, inspection)
+        assert pinned.depth == 3
+        patch.setattr(nax_detect, "nax_available", lambda: False)
+        assert nax_detect.lossless_default_dflash2_eligible("nemochonk", total_ram_bytes=128 << 30)
     assert args.reasoning_parser == "mistral_think"
     assert args.min_p == pytest.approx(de.NEMOCHONK_SAMPLER_DEFAULTS.min_p)
     assert args.top_k == 0
@@ -1456,6 +1469,8 @@ def test_nemochonk_96gb_1m_preadmission_reaches_mtp_fallback(
     from mtplx.tokenizers.tekken_v15 import TekkenV15Tokenizer
     from tests.test_server_openai import _fake_state
 
+    # Exercise auto admission on the Macs where Nano normally loads the sidecar.
+    monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1")
     if REAL_NANO_SNAPSHOT.is_dir() and REAL_DFLASH2_SNAPSHOT.is_dir():
         snap = REAL_NANO_SNAPSHOT
         cfg = rt_mod.load_config(snap)
@@ -1660,7 +1675,9 @@ def test_nemochonk_unbounded_ring_supersession_and_session_eviction(tmp_path: Pa
 
     model = _init_random_model(_tiny_args(hybrid_layer_pattern="M-*E"), seed=131)
     st = _fake_state()
-    st.args = args = s.parse_args(["--model", str(snap), "--warmup-tokens", "0"])
+    st.args = args = s.parse_args(
+        ["--model", str(snap), "--warmup-tokens", "0", "--speculation", "block-drafter"]
+    )
     st.profile = profiles.get_profile(args.profile)
     st.context_window = st.model_context_window_max = 1_048_576
     st.runtime = rt = rt_mod.MTPLXRuntime(

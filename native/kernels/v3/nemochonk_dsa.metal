@@ -376,14 +376,14 @@ struct DsaMqaPrefillDesc {
   uint32_t _pad0;
 };
 
-// Threadgroup storage for 256-thread atomic-free register-4-bit radix top-k (720 B <= 18 KiB).
+// Each lane owns a column of the candidate cache, so compaction needs no atomics.
 struct DsaTopkTgStorage {
+  uint32_t candidates[16u * 256u];
   uint32_t sg_hist[8u * 16u]; //   512 B (8 simdgroups x 16 bins, ZERO atomics!)
-  uint32_t bin_totals[16u];   //    64 B
   uint32_t gt_cnt[16u];       //    64 B (8 SG counts + 8 SG exclusive offsets)
   uint32_t eq_cnt[16u];       //    64 B
   uint32_t scalar[4u];        //    16 B
-};                            // Total = 720 B (0.70 KiB <= 18 KiB)
+};
 
 static_assert(sizeof(DsaTopkTgStorage) <= kMoePanelMaxTgBytes,
               "DsaTopkTgStorage exceeded 18 KiB ceiling");
@@ -427,7 +427,7 @@ static_assert(sizeof(DsaIndexerTgStorage) <= kMoePanelMaxTgBytes,
               "DsaIndexerTgStorage exceeded 18 KiB ceiling");
 
 // Threadgroup storage for 16:1 d=256 MQA decode BK=4 KV tile (8 KiB <= 18 KiB).
-struct DsaMqaDecodeTgStorage {
+struct alignas(16) DsaMqaDecodeTgStorage {
   float k_tile[4u * kMqaHeadDim];  // 4,096 B
   float v_tile[4u * kMqaHeadDim];  // 4,096 B
 };                                 // Total = 8,192 B (8.0 KiB <= 18 KiB)
@@ -627,6 +627,11 @@ inline void dsa_indexer_q_quant_impl(
   }
 }
 
+// Standalone callers can scatter. The graph emits contiguous rows, so
+// the destination slot is just a base plus the local token number.
+inline int32_t dsa_slot(const device int32_t* slots, uint t) { return slots[t]; }
+inline int32_t dsa_slot(uint base, uint t) { return int32_t(base + t); }
+
 // ---------------------------------------------------------------------------
 // Impl 3: Fused Indexer K LayerNorm + FP8 Quant -> 132 B/tok Cache
 // Grid: ceil(T / 4) x 1 x 1, TG: 128 threads (4 tokens per TG, 1 SG per token).
@@ -646,7 +651,7 @@ inline void dsa_indexer_k_norm_write_impl(
   if (t >= desc.T || desc.head_dim != kIdxHeadDim) {
     return;
   }
-  const int32_t slot = slot_mapping[t];
+  const int32_t slot = dsa_slot(slot_mapping, t);
   if (slot < 0) {
     return;
   }
@@ -717,7 +722,7 @@ inline void dsa_kv_fp8_write_impl(
   if (t >= desc.T || desc.head_dim != kMqaHeadDim) {
     return;
   }
-  const int32_t slot = slot_mapping[t];
+  const int32_t slot = dsa_slot(slot_mapping, t);
   if (slot < 0) {
     return;
   }
@@ -863,8 +868,8 @@ inline void dsa_indexer_scores_impl(
 // ---------------------------------------------------------------------------
 // Impl 6: Single-Launch 100% Atomic-Free Coalesced Exact Radix Top-K Selection
 // Grid: Q x 1 x 1, TG: 256 threads (8 simdgroups, <= 704 M1 safe).
-// 8 passes x 4 bits with register-resident per-lane counts (0 TG writes in scan)
-// and simd_sum reduction + deterministic smallest-index ties.
+// Keep matching keys on chip as the radix narrows. Larger rows can split the
+// stable gather across threadgroups using only the final threshold.
 // ---------------------------------------------------------------------------
 template <typename PtrScore, typename PtrQPos>
 inline void dsa_topk_select_impl(
@@ -876,7 +881,8 @@ inline void dsa_topk_select_impl(
     uint tgid_x,
     uint lid,
     uint sg,
-    uint lane) {
+    uint lane,
+    bool threshold_only = false) {
   const uint32_t qi = tgid_x;
   if (qi >= desc.Q || desc.topk == 0u) {
     return;
@@ -888,6 +894,13 @@ inline void dsa_topk_select_impl(
 
   // Fast dense path: all valid causal tokens fit within topk.
   if (valid_len <= desc.topk) {
+    if (threshold_only) {
+      // The split gather handles dense rows and padding directly.
+      if (lid < 4u) {
+        topk_indices[qi * 4u + lid] = 0;
+      }
+      return;
+    }
     for (uint32_t j = lid; j < desc.topk; j += 256u) {
       topk_indices[out_base + uint64_t(j)] = (j < valid_len) ? int32_t(j) : -1;
     }
@@ -901,6 +914,8 @@ inline void dsa_topk_select_impl(
   uint32_t prefix_val = 0u;
   uint32_t prefix_mask = 0u;
   uint32_t remaining = desc.topk;
+  uint32_t n = (valid_len + 255u - lid) >> 8;
+  bool cached = false;
 
   // 8 passes x 4 bits = full exact 32-bit IEEE-754 order-preserving radix selection (0 atomics).
   for (uint32_t pass = 0u; pass < 8u; ++pass) {
@@ -910,12 +925,24 @@ inline void dsa_topk_select_impl(
     for (uint32_t b = 0u; b < 16u; ++b) {
       local_cnt[b] = 0u;
     }
-    for (uint32_t j = lid; j < valid_len; j += 256u) {
-      const uint32_t ord = float_to_ord(scores[row_off + uint64_t(j)]);
+    uint32_t retained = 0u;
+    for (uint32_t j = 0u; j < n; ++j) {
+      const uint32_t idx = j * 256u + lid;
+      const uint32_t ord = cached ? tg.candidates[idx] : float_to_ord(scores[row_off + idx]);
       if ((ord & prefix_mask) == prefix_val) {
+        // Until all matches fit, rescan the original stripe. Once cached,
+        // retained <= j makes the in-place update safe for every lane.
+        if (retained < 16u) {
+          tg.candidates[retained * 256u + lid] = ord;
+        }
+        ++retained;
         const uint32_t bin = (ord >> shift) & 0xFu;
         local_cnt[bin] += 1u;
       }
+    }
+    if (retained <= 16u) {
+      cached = true;
+      n = retained;
     }
     #pragma unroll
     for (uint32_t b = 0u; b < 16u; ++b) {
@@ -926,29 +953,18 @@ inline void dsa_topk_select_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (lid < 16u) {
+    if (sg == 0u) {
+      const uint32_t bin = 15u - (lane & 15u);
       uint32_t sum_b = 0u;
       #pragma unroll
       for (uint32_t s = 0u; s < 8u; ++s) {
-        sum_b += tg.sg_hist[s * 16u + lid];
+        sum_b += tg.sg_hist[s * 16u + bin];
       }
-      tg.bin_totals[lid] = sum_b;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (lid == 0u) {
-      uint32_t chosen = 0u;
-      uint32_t rem = remaining;
-      for (int32_t b = 15; b >= 0; --b) {
-        const uint32_t cnt = tg.bin_totals[uint32_t(b)];
-        if (cnt >= rem) {
-          chosen = uint32_t(b);
-          break;
-        }
-        rem -= cnt;
+      const uint32_t above = simd_prefix_exclusive_sum(sum_b);
+      if (lane < 16u && above < remaining && remaining <= above + sum_b) {
+        tg.scalar[0] = bin;
+        tg.scalar[1] = remaining - above;
       }
-      tg.scalar[0] = chosen;
-      tg.scalar[1] = rem;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -958,6 +974,12 @@ inline void dsa_topk_select_impl(
   }
 
   const uint32_t thresh = prefix_val;
+  if (threshold_only) {
+    if (lid < 4u) {
+      topk_indices[qi * 4u + lid] = as_type<int32_t>(uint4(thresh, prefix_mask, remaining, 0u)[lid]);
+    }
+    return;
+  }
 
   // Deterministic gather in ascending index order across 256 threads (ZERO global atomics).
   const uint32_t chunk = (valid_len + 255u) >> 8;
@@ -1380,13 +1402,14 @@ inline void dsa_sparse_mqa_decode_impl(
   // Process selected KV slots in BK = 4 tiles collaboratively across all 256 threads.
   for (uint32_t s0 = s_begin; s0 < s_end; s0 += 4u) {
     const uint32_t n_tile = min(4u, s_end - s0);
-    int32_t slots[4];
-    for (uint32_t kk = 0u; kk < n_tile; ++kk) {
-      int32_t idx = use_topk ? topk_indices[topk_row_off + uint64_t(s0 + kk)] : int32_t(s0 + kk);
-      if (idx < 0 || idx > q_pos || uint32_t(idx) >= desc.kv_len) {
-        idx = -1;
+    // Read the four adjacent picks together. Each pair of simdgroups stages
+    // one row, then all heads consume the same valid rows in selection order.
+    int32_t pick = -1;
+    if (lane < n_tile) {
+      const int32_t idx = use_topk ? topk_indices[topk_row_off + s0 + lane] : int32_t(s0 + lane);
+      if (uint32_t(idx) < valid_kv) {
+        pick = idx;
       }
-      slots[kk] = idx;
     }
 
     // Collaboratively load and dequantize K and V for all valid slots in this 4-token tile.
@@ -1394,26 +1417,25 @@ inline void dsa_sparse_mqa_decode_impl(
     const uint32_t kk_load = lid >> 6;          // 0..3
     const uint32_t dim_base = (lid & 63u) * 4u; // 0..252 (aligned to 4, inside single 128-grp)
     const uint32_t grp = dim_base >> 7;         // 0 or 1
-    if (kk_load < n_tile && slots[kk_load] >= 0) {
-      const uint32_t slot = uint32_t(slots[kk_load]);
+    const int32_t slot = simd_shuffle(pick, ushort(kk_load));
+    if (slot >= 0) {
+      const uint32_t tile_off = kk_load * kMqaHeadDim + dim_base;
       if (kv_is_fp8) {
         const uint64_t row_byte = uint64_t(slot) * uint64_t(kKvFp8RowBytes);
-        const float k_sc = nc_read_f32_le(kv_fp8_cache, row_byte + 512u + uint64_t(grp) * 4u);
-        const float v_sc = nc_read_f32_le(kv_fp8_cache, row_byte + 520u + uint64_t(grp) * 4u);
-        #pragma unroll
-        for (uint32_t i = 0u; i < 4u; ++i) {
-          const uint32_t d = dim_base + i;
-          tg.k_tile[kk_load * kMqaHeadDim + d] = kFp8E4M3Lut[kv_fp8_cache[row_byte + uint64_t(d)]] * k_sc;
-          tg.v_tile[kk_load * kMqaHeadDim + d] =
-              kFp8E4M3Lut[kv_fp8_cache[row_byte + 256u + uint64_t(d)]] * v_sc;
-        }
+        const uint64_t sc = row_byte + 512u + grp * 4u;
+        const float k_sc = as_type<float>(nc_load_u32_aligned(kv_fp8_cache, sc));
+        const float v_sc = as_type<float>(nc_load_u32_aligned(kv_fp8_cache, sc + 8u));
+        const uint32_t k = nc_load_u32_aligned(kv_fp8_cache, row_byte + dim_base);
+        const uint32_t v = nc_load_u32_aligned(kv_fp8_cache, row_byte + 256u + dim_base);
+        *reinterpret_cast<threadgroup float4*>(&tg.k_tile[tile_off]) = float4(fp8x4_to_half4(k)) * k_sc;
+        *reinterpret_cast<threadgroup float4*>(&tg.v_tile[tile_off]) = float4(fp8x4_to_half4(v)) * v_sc;
       } else {
         const uint64_t row_u16 = uint64_t(slot) * 512u;
         #pragma unroll
         for (uint32_t i = 0u; i < 4u; ++i) {
           const uint32_t d = dim_base + i;
-          tg.k_tile[kk_load * kMqaHeadDim + d] = nc_load16(kv_f16_cache, row_u16 + uint64_t(d), is_bf16);
-          tg.v_tile[kk_load * kMqaHeadDim + d] =
+          tg.k_tile[tile_off + i] = nc_load16(kv_f16_cache, row_u16 + uint64_t(d), is_bf16);
+          tg.v_tile[tile_off + i] =
               nc_load16(kv_f16_cache, row_u16 + 256u + uint64_t(d), is_bf16);
         }
       }
@@ -1421,7 +1443,7 @@ inline void dsa_sparse_mqa_decode_impl(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint32_t kk = 0u; kk < n_tile; ++kk) {
-      if (slots[kk] < 0) {
+      if (simd_shuffle(pick, ushort(kk)) < 0) {
         continue;
       }
       const uint32_t tile_off = kk * kMqaHeadDim;

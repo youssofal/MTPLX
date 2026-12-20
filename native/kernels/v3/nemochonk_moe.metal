@@ -159,6 +159,17 @@ inline float clamped_relu2(
   return r * r;
 }
 
+// Round the producer result before the signed transform, as on a stored tensor.
+inline float nc_signed_h32(float x, float sign, uint lane, bool bf) {
+  float value = nc_round_io(x, bf) * sign;
+  #pragma unroll
+  for (uint bit = 1; bit < 32; bit <<= 1) {
+    const float other = simd_shuffle_xor(value, bit);
+    value = (lane & bit) ? other - value : value + other;
+  }
+  return (value * 0.17677669529663687f) * sign;
+}
+
 // Descriptor structs
 struct MoeRouterDesc {
   uint32_t T;
@@ -242,7 +253,7 @@ struct MoeRouterTgStorage {
 // Threadgroup storage for atomic-free paired-expert worklist builder.
 struct MoeWorklistTgStorage {
   int32_t ids[kMaxWorklistPicks];
-  uint8_t used[kMaxWorklistPicks];
+  uint32_t leaders[kMaxWorklistPicks / 32u];
 };
 
 // Threadgroup storage for MXFP4 grouped panel (M5 NAX MPP & M1-M4 Portable SIMD).
@@ -270,6 +281,17 @@ static_assert(sizeof(MoeMxfp4PanelTgStorage) <= kMoePanelMaxTgBytes,
 // Impl 1: NORMALIZED_SIGMOID Router + Score-Space Load-Balancing Bias Top-K
 // Grid: T x 1 x 1, TG: 128 threads (4 simdgroups).
 // ---------------------------------------------------------------------------
+template <typename PtrBias>
+inline float2 nc_router_candidate(float logit, PtrBias bias, uint e,
+                                  thread const MoeRouterDesc& desc) {
+  const float score = 1.0f / (1.0f + exp(-logit));
+  float key = score;
+  if (desc.has_bias) {
+    key = (desc.bias_in_logit_space ? logit : score) + float(bias[e]);
+  }
+  return float2(key, score);
+}
+
 template <typename PtrLogit, typename PtrBias>
 inline void moe_router_topk_impl(
     threadgroup MoeRouterTgStorage& tg,
@@ -286,21 +308,14 @@ inline void moe_router_topk_impl(
   if (t >= desc.T || desc.E == 0u || desc.E > 1024u || desc.top_k == 0u || desc.top_k > 32u) {
     return;
   }
-  const bool has_bias = (desc.has_bias != 0u);
-  const bool bias_logit = (desc.bias_in_logit_space != 0u);
   const float routed_scale = as_type<float>(desc.routed_scale_bits);
   const uint64_t row_off = uint64_t(t) * uint64_t(desc.E);
 
   for (uint32_t e = lid; e < desc.E; e += 128u) {
     const float logit = float(router_logits[row_off + uint64_t(e)]);
-    const float score = 1.0f / (1.0f + exp(-logit));
-    float key = score;
-    if (has_bias) {
-      const float b = float(router_biases[e]);
-      key = bias_logit ? (logit + b) : (score + b);
-    }
-    tg.scores[e] = score;
-    tg.keys[e] = key;
+    const float2 candidate = nc_router_candidate(logit, router_biases, e, desc);
+    tg.scores[e] = candidate.y;
+    tg.keys[e] = candidate.x;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -365,12 +380,11 @@ inline void moe_router_topk_impl(
 }
 
 // ---------------------------------------------------------------------------
-// Impl 2: Zero-Sync, Atomic-Free Paired-Expert Worklist Builder (T <= 8 verify rows)
-// Deduplicates repeated expert IDs into work items of up to 4 rows per expert.
-// Grid: 1 x 1 x 1, TG: 128 threads.
-// ---------------------------------------------------------------------------
-template <typename PtrIds>
-inline void moe_build_paired_worklist_impl(
+// Impl 2: Occurrences 1, 5, 9, ... of each expert start a job. Compact the
+// leaders in pick order so both projections see the same dense prefix.
+// One TG. The fused router already has the picks in shared memory.
+template <bool Routed = false, typename PtrIds>
+inline __attribute__((always_inline)) void moe_build_paired_worklist_impl(
     threadgroup MoeWorklistTgStorage& tg,
     PtrIds topk_ids,
     device int32_t* work_expert_id,
@@ -378,61 +392,118 @@ inline void moe_build_paired_worklist_impl(
     device int32_t* work_rows,
     device int32_t* work_picks,
     thread const MoeWorklistDesc& desc,
-    uint lid) {
-  const uint32_t P = min(desc.T * desc.top_k, kMaxWorklistPicks);
-  for (uint32_t p = lid; p < P; p += 128u) {
-    tg.ids[p] = topk_ids[p];
-    tg.used[p] = 0u;
+    uint sg,
+    uint lane) {
+  const uint P = min(desc.T * desc.top_k, kMaxWorklistPicks);
+  const uint chunks = (P + 31u) / 32u;
+  const uint tid = sg * 32u + lane;
+  const uint groups = Routed ? desc.T : 4u;
+  if (!Routed) {
+    for (uint p = tid; p < P; p += 128u) {
+      tg.ids[p] = int(topk_ids[p]);
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if (lid == 0u) {
-    uint32_t out_w = 0u;
-    for (uint32_t p = 0u; p < P; ++p) {
-      if (tg.used[p] != 0u) {
-        continue;
-      }
-      const int32_t eid = tg.ids[p];
-      if (eid < 0) {
-        tg.used[p] = 1u;
-        continue;
-      }
-      // Pack up to 4 picks targeting the same expert into one work item.
-      uint32_t cnt = 0u;
-      int32_t rows_buf[kMaxPairRows] = {0, 0, 0, 0};
-      int32_t picks_buf[kMaxPairRows] = {0, 0, 0, 0};
-      for (uint32_t q = p; q < P && cnt < kMaxPairRows; ++q) {
-        if (tg.used[q] == 0u && tg.ids[q] == eid) {
-          tg.used[q] = 1u;
-          rows_buf[cnt] = int32_t(q / desc.top_k);
-          picks_buf[cnt] = int32_t(q);
-          cnt += 1u;
-        }
-      }
-      if (out_w < desc.max_items) {
-        work_expert_id[out_w] = eid;
-        work_count[out_w] = cnt;
-        #pragma unroll
-        for (uint32_t r = 0u; r < kMaxPairRows; ++r) {
-          work_rows[out_w * kMaxPairRows + r] = rows_buf[r];
-          work_picks[out_w * kMaxPairRows + r] = picks_buf[r];
-        }
-        out_w += 1u;
-      }
+  const uint bit = 1u << lane;
+  for (uint c = sg; c < chunks; c += groups) {
+    const uint p = c * 32u + lane;
+    const int eid = p < P ? tg.ids[p] : -1;
+    uint rank = 0u;
+    for (uint q = 0u; q < min(p, P); ++q) {
+      rank += uint(tg.ids[q] == eid);
     }
-    for (uint32_t w = out_w; w < desc.max_items; ++w) {
-      work_expert_id[w] = -1;
-      work_count[w] = 0u;
-      #pragma unroll
-      for (uint32_t r = 0u; r < kMaxPairRows; ++r) {
-        work_rows[w * kMaxPairRows + r] = 0;
-        work_picks[w * kMaxPairRows + r] = 0;
-      }
+    const bool leader = eid >= 0 && rank % kMaxPairRows == 0u;
+    const uint mask = simd_sum(leader ? bit : 0u);
+    if (lane == 0u) tg.leaders[c] = mask;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint size = lane < chunks ? popcount(tg.leaders[lane]) : 0u;
+  const uint base = simd_prefix_exclusive_sum(size);
+  const uint total = simd_sum(size);
+  for (uint c = sg; c < chunks; c += groups) {
+    const uint mask = tg.leaders[c];
+    const uint dst = simd_shuffle(base, ushort(c)) + popcount(mask & (bit - 1u));
+    if ((mask & bit) == 0u || dst >= desc.max_items) continue;
+
+    const uint p = c * 32u + lane;
+    const int eid = tg.ids[p];
+    uint count = 1u;
+    uint4 picks = uint4(p, 0u, 0u, 0u);
+    for (uint q = p + 1u; q < P && count < kMaxPairRows; ++q) {
+      if (tg.ids[q] == eid) picks[count++] = q;
+    }
+    work_expert_id[dst] = eid;
+    work_count[dst] = count;
+    const uint4 rows = picks / desc.top_k;
+    #pragma unroll
+    for (uint i = 0u; i < kMaxPairRows; ++i) {
+      work_rows[dst * kMaxPairRows + i] = int(rows[i]);
+      work_picks[dst * kMaxPairRows + i] = int(picks[i]);
+    }
+  }
+  for (uint dst = total + tid; dst < desc.max_items; dst += groups * 32u) {
+    work_expert_id[dst] = -1;
+    work_count[dst] = 0u;
+    #pragma unroll
+    for (uint i = 0u; i < kMaxPairRows; ++i) {
+      work_rows[dst * kMaxPairRows + i] = 0;
+      work_picks[dst * kMaxPairRows + i] = 0;
     }
   }
 }
 
-// ---------------------------------------------------------------------------
+// Nano verify: one SIMD group per 512-expert row, all rows in a single TG.
+// Keep the same iterative argmax, lowest-ID tie break and rank-order sum.
+template <typename PtrLogit, typename PtrBias>
+inline void moe_route_paired_impl(
+    threadgroup MoeWorklistTgStorage& tg, PtrLogit logits, PtrBias bias,
+    device int* topk_ids, device float* topk_weights,
+    device int* work_expert_id, device uint* work_count,
+    device int* work_rows, device int* work_picks,
+    thread const MoeRouterDesc& desc, uint sg, uint lane) {
+  float2 candidates[16];
+  #pragma unroll
+  for (uint j = 0; j < 16; ++j) {
+    const uint e = j * 32u + lane;
+    candidates[j] = nc_router_candidate(float(logits[sg * 512u + e]), bias, e, desc);
+  }
+  const uint dst = sg * desc.top_k + lane;
+  float selected = 0.0f, denom = 0.0f;
+  for (uint k = 0; k < desc.top_k; ++k) {
+    float2 best = float2(-INFINITY, 0.0f);
+    uint id = 512u;
+    #pragma unroll
+    for (uint j = 0; j < 16; ++j) {
+      if (candidates[j].x > best.x) {
+        best = candidates[j];
+        id = j * 32u + lane;
+      }
+    }
+    const float peak = simd_max(best.x);
+    const uint winner = simd_min(best.x == peak ? id : 512u);
+    const float score = simd_shuffle(best.y, ushort(winner & 31u));
+    denom += score;
+    if (lane == k) {
+      tg.ids[dst] = winner < 512u ? int(winner) : -1;
+      topk_ids[dst] = tg.ids[dst];
+      selected = score;
+    }
+    #pragma unroll
+    for (uint j = 0; j < 16; ++j) {
+      if (winner == j * 32u + lane) candidates[j].x = -INFINITY;
+    }
+  }
+  if (lane < desc.top_k) {
+    const float scale = as_type<float>(desc.routed_scale_bits);
+    topk_weights[dst] = selected * (denom > 0.0f ? scale / denom : 0.0f);
+  }
+  const MoeWorklistDesc work = {desc.T, desc.top_k, desc.T * desc.top_k, 0u};
+  moe_build_paired_worklist_impl<true>(
+      tg, topk_ids, work_expert_id, work_count, work_rows, work_picks, work, sg, lane);
+}
+
 // Impl 3 & 4 Shared Core: High-Occupancy Zero-Alloca Paired MXFP4 Sub-Warp GEMV
 // 8-lane sub-warps (4 output rows/SG = 16 output rows/TG, 0 B TG SRAM, 0 barriers):
 //   - Each lane loads 1 full MXFP4 group (uint4 = 16 B = 32 weights) -> 128 B
@@ -782,7 +853,8 @@ inline void moe_weighted_sum_rmsnorm_impl(
     uint tgid_x,
     uint lid,
     uint sg,
-    uint lane) {
+    uint lane,
+    const device int8_t* signs = nullptr) {
   const uint32_t t = tgid_x;
   if (t >= desc.T || desc.D == 0u || desc.top_k == 0u) {
     return;
@@ -829,7 +901,9 @@ inline void moe_weighted_sum_rmsnorm_impl(
       const uint32_t d = lid + s * kNormThreads;
       if (d < desc.D) {
         const float gamma = nc_load16(norm_weight, uint64_t(d), is_bf16);
-        nc_store16(out, out_base + uint64_t(d), acc_reg[s] * inv_rms * gamma, is_bf16);
+        float value = acc_reg[s] * inv_rms * gamma;
+        if (signs) value = nc_signed_h32(value, float(signs[d]), lane, is_bf16);
+        nc_store16(out, out_base + uint64_t(d), value, is_bf16);
       }
     }
     return;
@@ -1345,11 +1419,12 @@ kernel void nemochonk_moe_build_paired_worklist(
     device int32_t* work_rows [[buffer(3)]],
     device int32_t* work_picks [[buffer(4)]],
     constant nemochonk_moe::MoeWorklistDesc& desc [[buffer(5)]],
-    uint lid [[thread_index_in_threadgroup]]) {
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
   threadgroup nemochonk_moe::MoeWorklistTgStorage tg;
   nemochonk_moe::MoeWorklistDesc d = desc;
   nemochonk_moe::moe_build_paired_worklist_impl(
-      tg, topk_ids, work_expert_id, work_count, work_rows, work_picks, d, lid);
+      tg, topk_ids, work_expert_id, work_count, work_rows, work_picks, d, sg, lane);
 }
 
 kernel void nemochonk_moe_mxfp4_up_act_paired(

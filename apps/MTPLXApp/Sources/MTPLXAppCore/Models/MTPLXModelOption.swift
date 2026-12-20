@@ -1845,7 +1845,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
         let cacheLookupPath = Self.canonicalFolderPath(trimmed) ?? trimmed
         if let cacheRepoID = Self.hfCacheRepoID(fromPath: cacheLookupPath) {
-            return officialCatalog.contains(where: { $0.matchesOfficialIdentifier(cacheRepoID) })
+            return allCatalogModels.contains(where: { $0.matchesOfficialIdentifier(cacheRepoID) })
         }
 
         let expanded = Self.expand(trimmed)
@@ -1855,7 +1855,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             || FileManager.default.fileExists(atPath: expanded)
 
         if !isLocalPath {
-            return officialCatalog.contains(where: { $0.matchesOfficialIdentifier(trimmed) })
+            return allCatalogModels.contains(where: { $0.matchesOfficialIdentifier(trimmed) })
         }
 
         let pathString = Self.canonicalFolderPath(trimmed) ?? expanded
@@ -1870,7 +1870,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         }
         let normalizedPath = Self.normalized(pathString)
         let canonicalPath = Self.normalized(ModelLibrary.canonicalURL(for: pathString).path)
-        for option in officialCatalog {
+        for option in allCatalogModels {
             if let matchedCandidate = option.localCandidates.first(where: { candidate in
                 let expandedCandidate = Self.expand(candidate)
                 if Self.normalized(expandedCandidate) == normalizedPath {
@@ -1891,7 +1891,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let folderName = URL(fileURLWithPath: pathString).lastPathComponent
         if folderName.contains("--") {
             let normalizedFolderName = Self.normalized(folderName)
-            if officialCatalog.contains(where: {
+            if allCatalogModels.contains(where: {
                 Self.normalized($0.hfModelID) == normalizedFolderName
                     && matchesOfficialForLocalDirectory($0, false)
             }) {
@@ -1909,7 +1909,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if let source = Self.readJSONObject(at: url.appendingPathComponent(".mtplx-source.json").path),
            let repoID = Self.stringValue(source["repo_id"]),
            !repoID.isEmpty,
-           officialCatalog.contains(where: {
+           allCatalogModels.contains(where: {
                $0.matchesOfficialIdentifier(repoID) && matchesOfficialForLocalDirectory($0, false)
            })
         {
@@ -1919,7 +1919,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             for key in ["repo_id", "public_model_id", "id", "pack_id", "display_name", "name"] {
                 if let candidate = Self.stringValue(stamp[key]),
                    !candidate.isEmpty,
-                   officialCatalog.contains(where: {
+                   allCatalogModels.contains(where: {
                        $0.matchesOfficialIdentifier(candidate) && matchesOfficialForLocalDirectory($0, true)
                    })
                 {
@@ -1949,7 +1949,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 Self.stringValue(runtime.rawJSON["served_model_id"]),
                 Self.stringValue(runtime.rawJSON["model_id"]),
             ].compactMap({ $0 }) where !candidate.isEmpty {
-                if officialCatalog.contains(where: {
+                if allCatalogModels.contains(where: {
                     $0.matchesOfficialIdentifier(candidate) && matchesOfficialForLocalDirectory($0, true)
                 }) {
                     return true

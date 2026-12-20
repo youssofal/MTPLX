@@ -15,13 +15,14 @@
 //   4. nemochonk_gdp_rollback_o1         : Single-launch O(1) rollback of both FP32 state S
 //                                          and contiguous conv_state across batched lanes.
 //   5. nemochonk_gdp_gated_norm          : Fused Mamba2 output SiLU gate THEN grouped RMSNorm.
+//      nemochonk_gdp_verify              : Single-dispatch Nano decode and verify (T=1..6).
 //   6. nemochonk_wide_residual_read_norm : Single-pass register-cached 3-stream independent
 //                                          sigmoid read (+ optional RMSNorm) & dual-read.
 //   7. nemochonk_wide_residual_write     : Fused 3-stream learned retention + gated writeback
 //                                          (with optional extra_update & fused next-read).
 //
 // Portability: compiles cleanly under -std=macos-metal2.3, metal3.1, and metal4.0
-// with -Wall -Werror, zero global atomics, <= 256 threads/TG (M1 704-thread safe),
+// with -Wall -Werror, zero global atomics, <= 512 threads/TG (M1 704-thread safe),
 // and zero-copy uint16_t views for both BF16 (M3-M5) and FP16 (M1-M2).
 
 #include "mtplx_v3_common.h"
@@ -129,10 +130,13 @@ struct WideResidualWriteDesc {
 };
 
 // Address-space agnostic 16-bit / FP32 scalar readers.
+inline float nc_decode16(uint16_t raw, bool is_bf16) {
+  return is_bf16 ? bf16_bits_to_f32(raw) : float(as_type<half>(raw));
+}
+
 template <typename Ptr>
 inline float nc_load16(Ptr ptr, uint64_t idx, bool is_bf16) {
-  const uint16_t raw = ptr[idx];
-  return is_bf16 ? bf16_bits_to_f32(raw) : float(as_type<half>(raw));
+  return nc_decode16(ptr[idx], is_bf16);
 }
 
 inline void nc_store16(device uint16_t* ptr, uint64_t idx, float val, bool is_bf16) {
@@ -168,6 +172,12 @@ inline float nc_softplus(float x) {
   return log(1.0f + exp(x));
 }
 
+inline float nc_decay(float x, float a_log, bool bounded, uint lower_bits) {
+  float log_decay = -exp(a_log) * nc_softplus(x);
+  if (bounded) log_decay = max(log_decay, as_type<float>(lower_bits));
+  return exp(log_decay);
+}
+
 // ---------------------------------------------------------------------------
 // Impl 1: Fused GDP Gates (softplus log-decay + exp + sigmoid beta)
 // Grid: ceil((B * T * Hv) / 128) x 1 x 1, TG: 128 threads.
@@ -194,12 +204,7 @@ inline void gdp_gates_impl(
                          uint64_t(desc.decay_offset) + uint64_t(hv);
   const float d_raw = nc_load16(decay_logits, d_idx, is_bf16);
   const float x = d_raw + float(dt_bias[hv]);
-  float log_decay = -exp(float(a_log[hv])) * nc_softplus(x);
-  if (desc.has_lower_bound != 0u) {
-    const float lb = as_type<float>(desc.lower_bound_bits);
-    log_decay = max(log_decay, lb);
-  }
-  decay_out[gid] = exp(log_decay);
+  decay_out[gid] = nc_decay(x, float(a_log[hv]), desc.has_lower_bound, desc.lower_bound_bits);
 
   const uint64_t b_in_base = uint64_t(bt) * uint64_t(desc.beta_stride_t) +
                              uint64_t(desc.beta_offset) + uint64_t(hv) * uint64_t(desc.H);
@@ -681,7 +686,8 @@ inline void gdp_gated_norm_impl(
     thread const GdpGatedNormDesc& desc,
     uint tgid_x,
     uint sg,
-    uint lane) {
+    uint lane,
+    const device int8_t* signs = nullptr) {
   const uint32_t group_idx = tgid_x * 4u + sg;
   const uint32_t total_groups = desc.B * desc.T * desc.Hv;
   if (group_idx >= total_groups || desc.Hv == 0u || desc.Dv == 0u) {
@@ -718,7 +724,20 @@ inline void gdp_gated_norm_impl(
       const uint32_t d = c * 32u + lane;
       if (d < desc.Dv) {
         const float gamma = nc_load16(norm_weight, w_base + uint64_t(d), is_bf16);
-        nc_store16(out, y_base + uint64_t(d), gated[c] * inv_rms * gamma, is_bf16);
+        float value = gated[c] * inv_rms * gamma;
+        // Each 64-channel Nano head consists of two independent H32 blocks.
+        // Keep the original norm rounding boundary before the butterflies.
+        if (signs) {
+          const float sign = float(signs[d]);
+          value = nc_round_io(value, is_bf16) * sign;
+          #pragma unroll
+          for (uint bit = 1; bit < 32; bit <<= 1) {
+            const float other = simd_shuffle_xor(value, bit);
+            value = (lane & bit) ? other - value : value + other;
+          }
+          value = value * 0.17677669529663687f * sign;
+        }
+        nc_store16(out, y_base + uint64_t(d), value, is_bf16);
       }
     }
     return;
@@ -737,6 +756,151 @@ inline void gdp_gated_norm_impl(
     const float gate_v = nc_load16(gate_in, g_base + uint64_t(d), is_bf16);
     const float gamma = nc_load16(norm_weight, w_base + uint64_t(d), is_bf16);
     nc_store16(out, y_base + uint64_t(d), yv * nc_silu(gate_v) * inv_rms * gamma, is_bf16);
+  }
+}
+
+// Nano decode/verify. One threadgroup per (batch, head), 16 SIMD groups
+// with four value rows each. Only the convolution inputs and FP32 states
+// cross the dispatch boundary for rollback. Scratch is private to the head.
+struct GdpVerifyRow {
+  float qkv[704];  // Q[128], K[3,128], V[3,64]
+  float y[64];
+  float4 gates;    // decay, beta[3]
+  float q_scale;
+};
+
+// Inline the MLX template flags so decode drops every history/snapshot store.
+template <typename PtrX, typename PtrG, typename PtrA, typename PtrDt,
+          typename PtrW, typename PtrSt, typename PtrN, typename PtrP>
+__attribute__((always_inline)) inline void gdp_verify_impl(
+    PtrX proj, PtrG gates, PtrA a_log, PtrDt dt_bias, PtrW weights,
+    PtrSt conv_in, PtrN norm, const device float* s_in, PtrP params,
+    device uint16_t* out, device uint16_t* conv_out, device float* s_out,
+    device uint16_t* history, device float* snapshots,
+    threadgroup GdpVerifyRow* rows, bool bf16, bool capture,
+    uint2 group, uint sg, uint lane, const device int8_t* signs = nullptr) {
+  constexpr uint heads = 24, channels = heads * 704, state_size = heads * 64 * 128;
+  const uint h = group.x, b = group.y, tid = sg * 32 + lane;
+  const uint steps = params[0], stride = params[1], gate_stride = params[2];
+  const uint decay_offset = params[3], eps_bits = params[4];
+  const float l2_eps = as_type<float>(params[5]);
+
+  // Stream each channel through a three-sample window. Keep raw bits for
+  // the cache and round SiLU exactly where the split kernels store Q/K/V.
+  for (uint i = tid; i < 704; i += 512) {
+    const uint c = i < 128 ? h * 128 + i :
+                   i < 512 ? heads * 128 + h * 384 + i - 128 :
+                             heads * 512 + h * 192 + i - 512;
+    const uint st = b * 3 * channels + c;
+    const uint hist = b * (steps + 3) * channels + c;
+    ushort3 window;
+    float4 w;
+    #pragma unroll
+    for (uint j = 0; j < 3; ++j) {
+      window[j] = conv_in[st + j * channels];
+      if (capture) history[hist + j * channels] = window[j];
+    }
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) w[j] = nc_load16(weights, c * 4 + j, bf16);
+    for (uint t = 0; t < steps; ++t) {
+      const ushort x = proj[(b * steps + t) * stride + c];
+      if (capture) history[hist + (t + 3) * channels] = x;
+      const ushort4 taps(window, x);
+      float acc = 0.0f;
+      #pragma unroll
+      for (uint j = 0; j < 4; ++j) acc = fma(nc_decode16(taps[j], bf16), w[j], acc);
+      rows[t].qkv[i] = nc_round_io(nc_silu(acc), bf16);
+      window = taps.yzw;
+    }
+    #pragma unroll
+    for (uint j = 0; j < 3; ++j) conv_out[st + j * channels] = window[j];
+  }
+  if (tid < steps) {
+    const uint base = (b * steps + tid) * gate_stride + decay_offset;
+    const bool gate_bf16 = params[8] != 0;
+    const float x = nc_load16(gates, base + h, gate_bf16) + dt_bias[h];
+    float4 g;
+    g.x = nc_decay(x, a_log[h], params[6], params[7]);
+    #pragma unroll
+    for (uint j = 0; j < 3; ++j)
+      g[j + 1] = nc_sigmoid(nc_load16(gates, base + heads + 3 * h + j, gate_bf16));
+    rows[tid].gates = g;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Each Q/K norm is shared by all 64 rows. Preserve the original FP32
+  // reduction order (lane + 32*j) and apply Q's scale only after its dot.
+  for (uint i = sg; i < steps * 4; i += 16) {
+    threadgroup float* x = rows[i / 4].qkv + (i % 4) * 128 + lane;
+    float sq = 0.0f;
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) sq = fma(x[j * 32], x[j * 32], sq);
+    const float inv = rsqrt(simd_sum(sq) + l2_eps);
+    if (i % 4 == 0) {
+      if (lane == 0) rows[i / 4].q_scale = inv * kInvSqrt128;
+    } else {
+      #pragma unroll
+      for (uint j = 0; j < 4; ++j) x[j * 32] *= inv;
+    }
+  }
+
+  const uint dv = 4 * sg;
+  const uint offset = (h * 64 + dv) * 128 + lane;
+  const uint state = b * state_size + offset;
+  const uint snap = b * (steps + 1) * state_size + offset;
+  float4 s[4];  // four K stripes, each a vector of independent value rows
+  #pragma unroll
+  for (uint j = 0; j < 4; ++j) {
+    #pragma unroll
+    for (uint r = 0; r < 4; ++r) {
+      const uint d = r * 128 + j * 32;
+      s[j][r] = s_in[state + d];
+      if (capture) snapshots[snap + d] = s[j][r];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint t = 0; t < steps; ++t) {
+    const float4 g = rows[t].gates;
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) s[j] *= g.x;
+    #pragma unroll
+    for (uint u = 0; u < 3; ++u) {
+      threadgroup const float* k = rows[t].qkv + (u + 1) * 128 + lane;
+      threadgroup const float* v = rows[t].qkv + 512 + u * 64 + dv;
+      float4 pred = 0.0f;
+      #pragma unroll
+      for (uint j = 0; j < 4; ++j) pred = fma(s[j], k[j * 32], pred);
+      const float4 delta = g[u + 1] * (float4(v[0], v[1], v[2], v[3]) - simd_sum(pred));
+      #pragma unroll
+      for (uint j = 0; j < 4; ++j) s[j] = fma(delta, k[j * 32], s[j]);
+    }
+    float4 y = 0.0f;
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) y = fma(s[j], rows[t].qkv[j * 32 + lane], y);
+    y = simd_sum(y) * rows[t].q_scale;
+    if (lane == 0) {
+      #pragma unroll
+      for (uint r = 0; r < 4; ++r) rows[t].y[dv + r] = y[r];
+    }
+    if (capture) {
+      #pragma unroll
+      for (uint j = 0; j < 4; ++j)
+        for (uint r = 0; r < 4; ++r)
+          snapshots[snap + (t + 1) * state_size + r * 128 + j * 32] = s[j][r];
+    }
+  }
+  // Keep the committed state independent of the transient rollback buffers.
+  #pragma unroll
+  for (uint j = 0; j < 4; ++j)
+    for (uint r = 0; r < 4; ++r) s_out[state + r * 128 + j * 32] = s[j][r];
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < steps) {
+    const uint bt = b * steps + sg;
+    const GdpGatedNormDesc desc = {1, 1, 1, 64, eps_bits, uint(bf16), 0, 0};
+    gdp_gated_norm_impl(rows[sg].y, proj + bt * stride + channels + h * 64,
+                        norm + h * 64, out + (bt * heads + h) * 64, desc, 0, 0, lane,
+                        signs ? signs + h * 64 : nullptr);
   }
 }
 
@@ -1234,6 +1398,76 @@ inline void wide_residual_write_read_norm_impl(
   }
 }
 
+// Nano decode/verify: keep the 256-lane reduction order of the individual
+// reads. Each lane owns 12 columns and both mixers use the exact stored bits.
+// The single-input specialization drops the second mixer and its output.
+template <uint Reads, bool AddShared, typename PtrX, typename PtrU, typename PtrW, typename PtrR,
+          typename PtrA, typename PtrB, typename PtrNorm, typename PtrP>
+__attribute__((always_inline)) inline void wide_nano_inputs_impl(
+    PtrX streams, PtrU update, PtrU shared, PtrW write_logit, PtrR retention_logit,
+    PtrA read_a, PtrNorm norm_a, device ushort* out_a,
+    PtrB read_b, PtrNorm norm_b, device ushort* out_b,
+    PtrP params, device ushort* written, threadgroup float* sums,
+    bool bf16, uint row, uint tid, uint sg, uint lane) {
+  constexpr uint width = 3072, slots = width / kWidePreThreads;
+  const float max_forget = as_type<float>(params[0]);
+  const float eps = as_type<float>(params[1]);
+  float w[3], r[3], f[Reads][3];
+  #pragma unroll
+  for (uint s = 0; s < 3; ++s) {
+    w[s] = 2.0f * nc_sigmoid(write_logit[s]);
+    r[s] = 1.0f - max_forget * nc_sigmoid(-retention_logit[s]);
+    #pragma unroll
+    for (uint j = 0; j < Reads; ++j)
+      f[j][s] = nc_round_io(nc_sigmoid(j == 0 ? read_a[s] : read_b[s]), bf16);
+  }
+
+  float mixed[Reads][slots], sq[Reads] = {};
+  #pragma unroll
+  for (uint i = 0; i < slots; ++i) {
+    const uint d = tid + i * kWidePreThreads;
+    float u = nc_load16(update, row * width + d, bf16);
+    // Match the rounded sum of the routed and shared expert branches.
+    if (AddShared)
+      u = nc_round_io(u + nc_load16(shared, row * width + d, bf16), bf16);
+    float acc[Reads] = {};
+    #pragma unroll
+    for (uint s = 0; s < 3; ++s) {
+      const uint idx = (row * 3 + s) * width + d;
+      const float v = fma(w[s], u, r[s] * nc_load16(streams, idx, bf16));
+      const ushort bits = bf16 ? f32_to_bf16_bits(v) : as_type<ushort>(half(v));
+      written[idx] = bits;
+      const float stored = nc_decode16(bits, bf16);
+      #pragma unroll
+      for (uint j = 0; j < Reads; ++j) acc[j] = fma(f[j][s], stored, acc[j]);
+    }
+    #pragma unroll
+    for (uint j = 0; j < Reads; ++j) {
+      mixed[j][i] = nc_round_io(acc[j], bf16);
+      sq[j] = fma(mixed[j][i], mixed[j][i], sq[j]);
+    }
+  }
+  #pragma unroll
+  for (uint j = 0; j < Reads; ++j) {
+    const float partial = simd_sum(sq[j]);
+    if (lane == 0) sums[j * kWidePreNumSGs + sg] = partial;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // Each SIMD group can finish the same eight partials without a second barrier.
+  #pragma unroll
+  for (uint j = 0; j < Reads; ++j) {
+    const float total = simd_sum(lane < kWidePreNumSGs ? sums[j * kWidePreNumSGs + lane] : 0.0f);
+    // Match the standalone runtime division, including fast-math rounding.
+    const float inv = rsqrt(total / float(params[2]) + eps);
+    #pragma unroll
+    for (uint i = 0; i < slots; ++i) {
+      const uint d = tid + i * kWidePreThreads;
+      const float gamma = nc_load16(j == 0 ? norm_a : norm_b, d, bf16);
+      nc_store16(j == 0 ? out_a : out_b, row * width + d, mixed[j][i] * inv * gamma, bf16);
+    }
+  }
+}
+
 }  // namespace nemochonk_gdp
 
 // --- MTPLX_STANDALONE_ENTRY_POINTS ---
@@ -1332,6 +1566,30 @@ kernel void nemochonk_gdp_gated_norm(
     uint lane [[thread_index_in_simdgroup]]) {
   nemochonk_gdp::GdpGatedNormDesc d = desc;
   nemochonk_gdp::gdp_gated_norm_impl(y_in, gate_in, norm_weight, out, d, tgid_x, sg, lane);
+}
+
+kernel void nemochonk_gdp_verify(
+    const device uint16_t* proj [[buffer(0)]],
+    const device uint16_t* gates [[buffer(1)]],
+    const device float* a_log [[buffer(2)]],
+    const device float* dt_bias [[buffer(3)]],
+    const device uint16_t* weights [[buffer(4)]],
+    const device uint16_t* conv_in [[buffer(5)]],
+    const device uint16_t* norm [[buffer(6)]],
+    const device float* s_in [[buffer(7)]],
+    constant uint* params [[buffer(8)]],
+    device uint16_t* out [[buffer(9)]],
+    device uint16_t* conv_out [[buffer(10)]],
+    device float* s_out [[buffer(11)]],
+    device uint16_t* history [[buffer(12)]],
+    device float* snapshots [[buffer(13)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup nemochonk_gdp::GdpVerifyRow rows[6];
+  nemochonk_gdp::gdp_verify_impl(
+      proj, gates, a_log, dt_bias, weights, conv_in, norm, s_in, params,
+      out, conv_out, s_out, history, snapshots, rows, params[9], params[10], group, sg, lane);
 }
 
 kernel void nemochonk_wide_residual_read_norm(

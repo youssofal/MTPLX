@@ -72,6 +72,7 @@ from mtplx.quant_hadamard import (
     hadamard_quantize_affine,
     make_incoherence_signs,
 )
+from mtplx.mtp_history_cache_only import mtp_history_cache_arrays
 
 
 def _tiny_args(**overrides) -> ModelArgs:
@@ -632,7 +633,14 @@ def test_mixed_pattern_forward_chunked_prefill_taps_and_mtp_d3() -> None:
     mtp_cache = model.make_mtp_cache()
     assert len(mtp_cache) == 1 and mtp_cache[0].fp8_kv_cache is False
     # Prime MTP with prefix hidden[0..T-2] and next tokens ids[1..T-1].
-    _ = model.mtp_update_cache(hidden_single[:, :-1, :], ids[:, 1:], mtp_cache=mtp_cache)
+    full_cache = model.make_mtp_cache()
+    mx.eval(model.mtp_update_cache(hidden_single[:, :-1, :], ids[:, 1:], mtp_cache=full_cache))
+    model.mtp_update_cache(hidden_single[:, :-1, :], ids[:, 1:], mtp_cache=mtp_cache)
+    leaves = mtp_history_cache_arrays(mtp_cache, nano=True)
+    assert leaves is not None
+    mx.eval(*leaves)
+    for actual, reference in zip(leaves, full_cache[0].state_leaves, strict=True):
+        assert mx.array_equal(actual, reference).item()
     draft_ids, draft_logits = model.mtp_draft_rollout(
         hidden_single[:, -1:, :],
         ids[:, -1:],

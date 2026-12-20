@@ -14517,9 +14517,10 @@ def _append_mtp_history(
         )
     if _env_truthy("MTPLX_LAZY_MTP_HISTORY_APPEND") and not force_eval:
         return time.perf_counter() - started
+    nano_history = getattr(rt, "backend_id", None) == "nemochonk"
     cache_arrays = (
-        mtp_history_cache_arrays(mtp_cache)
-        if phase == "prefill" and mtp_history_cache_only_enabled()
+        mtp_history_cache_arrays(mtp_cache, nano=nano_history)
+        if (phase == "prefill" or nano_history) and mtp_history_cache_only_enabled()
         else None
     )
     if cache_arrays is not None:
@@ -15486,10 +15487,94 @@ def _default_lossless_block_drafter_family_name(rt: Any) -> str | None:
     return None
 
 
+def _nemochonk_accept_arrays(
+    logits_f32: mx.array,
+    d_ids: mx.array,
+    q_ids: mx.array | None,
+    q_probs: mx.array,
+    ua: mx.array,
+    us: mx.array,
+    sampler_sig: tuple[float, float, float, int],
+    need_bonus: bool,
+    device_proposals: bool = False,
+) -> tuple[mx.array, ...]:
+    """Run acceptance and the single residual or bonus draw as one MLX graph."""
+    from .block_draft.serve_loop import _mlx_sample_full_vocab_row, _nemochonk_sampling_fns
+
+    drafts = int(d_ids.size)
+    vocab = int(logits_f32.shape[-1])
+    if sampler_sig == _nc_draft_program.NATIVE_SAMPLER:
+        p_all = _nc_draft_program.native_min_p_probs(logits_f32)
+    else:
+        temperature, top_p, min_p, top_k = sampler_sig
+        apply_fn, _ = _nemochonk_sampling_fns()
+        p_all = apply_fn(
+            logits_f32, temperature=temperature, top_p=top_p, min_p=min_p, top_k=top_k
+        )
+    row_max = mx.max(logits_f32, axis=-1)
+    p_row_sum = mx.sum(p_all, axis=-1)
+    row_bad = (
+        mx.any(mx.isnan(logits_f32) | (logits_f32 == float("inf")), axis=-1)
+        | mx.isneginf(row_max)
+        # Any non-finite probability also makes the row sum non-finite.
+        | (~mx.isfinite(p_row_sum))
+        | (p_row_sum <= 0.0)
+    )
+    p_draft = p_all[:drafts]
+
+    rows_idx = mx.arange(drafts, dtype=mx.int32)
+    p_tok = p_draft[rows_idx, d_ids]
+    eps = mx.array(1e-30, dtype=mx.float32)
+    zero = mx.array(0.0, dtype=mx.float32)
+    one = mx.array(1.0, dtype=mx.float32)
+
+    if device_proposals:
+        # The rollout checked all 64 probabilities before returning its tokens.
+        q_probs, q_tok = _nc_draft_program.proposal64(d_ids, q_ids, q_probs)
+        draft_q_bad = ~mx.isfinite(q_tok)
+    else:
+        if q_ids is not None:
+            q_tok = mx.sum(mx.where(q_ids == d_ids[:, None], q_probs, zero), axis=-1)
+        else:
+            q_tok = q_probs[rows_idx, d_ids]
+        draft_q_bad = (~mx.isfinite(q_tok)) | mx.any(~mx.isfinite(q_probs), axis=-1)
+    ratio = mx.minimum(one, p_tok / mx.maximum(q_tok, eps))
+    alpha_raw = mx.where(
+        draft_q_bad,
+        zero,
+        mx.where(q_tok > 0.0, ratio, mx.where(p_tok > 0.0, one, zero)),
+    )
+    alpha = mx.where(row_bad[:drafts] | draft_q_bad | (~mx.isfinite(alpha_raw)), zero, alpha_raw)
+
+    rejected = row_bad[:drafts] | draft_q_bad | (ua >= alpha)
+    accepted_n = mx.min(mx.where(rejected, rows_idx, mx.array(drafts, dtype=mx.int32)))
+    rej_row = mx.minimum(accepted_n, mx.array(drafts - 1, dtype=mx.int32))
+    if us.ndim:
+        us = us[mx.minimum(accepted_n, mx.array(int(us.size) - 1, dtype=mx.int32))]
+
+    if q_ids is not None:
+        q_rej = mx.zeros((vocab,), dtype=mx.float32).at[q_ids[rej_row]].add(q_probs[rej_row])
+    else:
+        q_rej = q_probs[rej_row]
+    p_rej = p_draft[rej_row]
+    res_row = mx.maximum(p_rej - q_rej, zero)
+    res_sum = mx.sum(res_row)
+    res_probs = mx.where(res_sum > 0.0, res_row / mx.maximum(res_sum, eps), p_rej)
+    if need_bonus:
+        draw_probs = mx.where(accepted_n == drafts, p_all[drafts], res_probs)
+    else:
+        draw_probs = res_probs
+    next_tok = _mlx_sample_full_vocab_row(draw_probs, us)
+    return accepted_n, next_tok, alpha, row_bad, draft_q_bad
+
+
+_nemochonk_compiled_accept = mx.compile(_nemochonk_accept_arrays)
+
+
 def _nemochonk_mtp_on_device_accept(
     accept_logits_2d: mx.array,
     draft_tokens: Sequence[int],
-    draft_probs: Sequence[Any],
+    draft_probs: Sequence[Any] | _nc_draft_program.DeviceProposals,
     sampler: SamplerConfig,
     u_accept: Sequence[float],
     u_sample: float | Sequence[float],
@@ -15497,66 +15582,38 @@ def _nemochonk_mtp_on_device_accept(
     need_bonus: bool,
 ) -> tuple[int, int | None, int | None, list[float]]:
     """On-device full-vocab MTP/copy accept + residual/bonus draw via N9 ``nemochonk_lm_head``."""
-    from .block_draft.serve_loop import (
-        _mlx_sample_full_vocab_row,
-        _nemochonk_sampling_fns,
-    )
-
     drafts = len(draft_tokens)
     vocab = int(accept_logits_2d.shape[-1])
     n_rows = drafts + (1 if need_bonus else 0)
     logits_f32 = accept_logits_2d[:n_rows].astype(mx.float32)
-    apply_fn, _ = _nemochonk_sampling_fns()
-    p_all = apply_fn(
-        logits_f32,
-        temperature=float(sampler.temperature),
-        top_p=float(sampler.top_p),
-        min_p=float(sampler.min_p),
-        top_k=int(sampler.top_k),
+    sampler_sig = (
+        float(sampler.temperature),
+        float(sampler.top_p),
+        float(sampler.min_p),
+        int(sampler.top_k),
     )
-    row_max = mx.max(logits_f32, axis=-1)
-    p_row_sum = mx.sum(p_all, axis=-1)
-    row_bad = (
-        mx.any(mx.isnan(logits_f32), axis=-1)
-        | mx.any(logits_f32 == float("inf"), axis=-1)
-        | mx.isneginf(row_max)
-        | mx.any(~mx.isfinite(p_all), axis=-1)
-        | (~mx.isfinite(p_row_sum))
-        | (p_row_sum <= 0.0)
-    )
-    p_draft = p_all[:drafts]
-
-    d_ids = mx.array([int(t) for t in draft_tokens], dtype=mx.int32)
-    rows_idx = mx.arange(drafts, dtype=mx.int32)
-    p_tok = p_draft[rows_idx, d_ids]
-    eps = mx.array(1e-30, dtype=mx.float32)
-    zero = mx.array(0.0, dtype=mx.float32)
-    one = mx.array(1.0, dtype=mx.float32)
-
-    all_sparse = all(isinstance(dq, SparseDistribution) for dq in draft_probs[:drafts])
-    q_ids_mx: mx.array | None = None
-    q_probs_mx: mx.array | None = None
-    q_full: mx.array | None = None
-    if all_sparse:
-        # Keep draft proposals 100% compact on-device: transfer only [drafts, max_w]
-        # shortlist IDs and probabilities instead of building dense [vocab] NumPy rows.
-        max_w = max(1, max(int(dq.token_ids.shape[0]) for dq in draft_probs[:drafts]))
+    accept = _nemochonk_accept_arrays
+    q_ids_mx = None
+    device_proposals = isinstance(draft_probs, _nc_draft_program.DeviceProposals)
+    if device_proposals:
+        d_ids_mx, q_ids_mx, q_probs_mx = draft_probs
+        accept = _nemochonk_compiled_accept
+    elif all(isinstance(dq, SparseDistribution) for dq in draft_probs[:drafts]):
+        max_w = max(int(dq.token_ids.size) for dq in draft_probs[:drafts])
+        # A varying number of min-p survivors must not create a new graph
+        # each round. Bound compilation to Nano's native 1..3-token chain.
+        if drafts <= 3 and max_w <= 64 and sampler_sig == _nc_draft_program.NATIVE_SAMPLER:
+            max_w = 64
+            accept = _nemochonk_compiled_accept
         q_ids_np = np.zeros((drafts, max_w), dtype=np.int32)
         q_probs_np = np.zeros((drafts, max_w), dtype=np.float32)
         for ri, dq in enumerate(draft_probs[:drafts]):
-            ids_r = np.asarray(dq.token_ids, dtype=np.int64)
-            probs_r = np.asarray(dq.probs, dtype=np.float32)
-            valid = (ids_r >= 0) & (ids_r < vocab)
-            if np.any(valid):
-                v_ids = ids_r[valid].astype(np.int32)
-                v_probs = probs_r[valid]
-                k_r = int(v_ids.shape[0])
-                q_ids_np[ri, :k_r] = v_ids
-                q_probs_np[ri, :k_r] = v_probs
+            valid = (dq.token_ids >= 0) & (dq.token_ids < vocab)
+            ids = dq.token_ids[valid]
+            q_ids_np[ri, : ids.size] = ids
+            q_probs_np[ri, : ids.size] = dq.probs[valid]
         q_ids_mx = mx.array(q_ids_np, dtype=mx.int32)
         q_probs_mx = mx.array(q_probs_np, dtype=mx.float32)
-        q_tok = mx.sum(mx.where(q_ids_mx == d_ids[:, None], q_probs_mx, zero), axis=-1)
-        q_row_bad = mx.any(~mx.isfinite(q_probs_mx), axis=-1)
     else:
         q_rows_mx: list[mx.array] = []
         for dq in draft_probs[:drafts]:
@@ -15574,50 +15631,21 @@ def _nemochonk_mtp_on_device_accept(
                 q_rows_mx.append(dq.astype(mx.float32))
             else:
                 q_rows_mx.append(mx.array(np.asarray(dq, dtype=np.float32), dtype=mx.float32))
-        q_full = mx.stack(q_rows_mx, axis=0)
-        q_tok = q_full[rows_idx, d_ids]
-        q_row_bad = mx.any(~mx.isfinite(q_full), axis=-1)
-
-    draft_q_bad = (~mx.isfinite(q_tok)) | q_row_bad
-    ratio = mx.minimum(one, p_tok / mx.maximum(q_tok, eps))
-    alpha_raw = mx.where(
-        draft_q_bad,
-        zero,
-        mx.where(q_tok > 0.0, ratio, mx.where(p_tok > 0.0, one, zero)),
+        q_probs_mx = mx.stack(q_rows_mx, axis=0)
+    accepted_n, next_tok, alpha, row_bad, draft_q_bad = accept(
+        logits_f32,
+        d_ids_mx if device_proposals else mx.array(draft_tokens, dtype=mx.int32),
+        q_ids_mx,
+        q_probs_mx,
+        mx.array(u_accept, dtype=mx.float32),
+        mx.array(u_sample, dtype=mx.float32),
+        sampler_sig,
+        need_bonus,
+        device_proposals,
     )
-    alpha = mx.where(row_bad[:drafts] | draft_q_bad | (~mx.isfinite(alpha_raw)), zero, alpha_raw)
-
-    ua = mx.array([float(v) for v in u_accept], dtype=mx.float32)
-    rejected = row_bad[:drafts] | draft_q_bad | (ua >= alpha)
-    positions = mx.arange(drafts, dtype=mx.int32)
-    accepted_n = mx.min(mx.where(rejected, positions, mx.array(drafts, dtype=mx.int32)))
-    rej_row = mx.minimum(accepted_n, mx.array(drafts - 1, dtype=mx.int32))
-    if isinstance(u_sample, (int, float, np.floating)):
-        us = mx.array(float(u_sample), dtype=mx.float32)
-    else:
-        u_smp_vals = [float(v) for v in u_sample]
-        u_smp_arr = mx.array(u_smp_vals, dtype=mx.float32)
-        u_idx = mx.minimum(accepted_n, mx.array(max(0, len(u_smp_vals) - 1), dtype=mx.int32))
-        us = u_smp_arr[u_idx]
-
-    if all_sparse:
-        assert q_ids_mx is not None and q_probs_mx is not None
-        q_rej = mx.zeros((vocab,), dtype=mx.float32).at[q_ids_mx[rej_row]].add(q_probs_mx[rej_row])
-    else:
-        assert q_full is not None
-        q_rej = q_full[rej_row]
-    p_rej = p_draft[rej_row]
-    res_row = mx.maximum(p_rej - q_rej, zero)
-    res_sum = mx.sum(res_row)
-    res_probs = mx.where(res_sum > 0.0, res_row / mx.maximum(res_sum, eps), p_rej)
-    if need_bonus:
-        draw_probs = mx.where(accepted_n == drafts, p_all[drafts], res_probs)
-    else:
-        draw_probs = res_probs
-    next_tok = _mlx_sample_full_vocab_row(draw_probs, us)
     mx.eval(accepted_n, next_tok, alpha, row_bad, draft_q_bad)
 
-    row_bad_list = [bool(v) for v in np.asarray(row_bad, dtype=np.bool_).tolist()]
+    row_bad_list = row_bad.tolist()
     if any(row_bad_list):
         bad_idx = row_bad_list.index(True)
         bad_row = logits_f32[bad_idx]
@@ -15630,10 +15658,10 @@ def _nemochonk_mtp_on_device_accept(
             inf_count=int(inf_c.item()),
             vocab_size=vocab,
         )
-    draft_q_bad_list = [bool(v) for v in np.asarray(draft_q_bad, dtype=np.bool_).tolist()]
+    draft_q_bad_list = draft_q_bad.tolist()
     if any(draft_q_bad_list):
         bad_idx = draft_q_bad_list.index(True)
-        bad_dq = draft_probs[bad_idx]
+        bad_dq = q_probs_mx[bad_idx] if device_proposals else draft_probs[bad_idx]
         if isinstance(bad_dq, mx.array):
             nan_c = mx.sum(mx.isnan(bad_dq))
             inf_c = mx.sum(mx.isinf(bad_dq))
@@ -15656,7 +15684,7 @@ def _nemochonk_mtp_on_device_accept(
 
     acc_int = int(accepted_n.item())
     tok_int = int(next_tok.item())
-    alpha_list = [float(v) for v in np.asarray(alpha, dtype=np.float32).tolist()]
+    alpha_list = alpha.tolist()
     if acc_int < drafts:
         return acc_int, tok_int, None, alpha_list
     return acc_int, None, (tok_int if need_bonus else None), alpha_list
@@ -22386,6 +22414,24 @@ def generate_mtpk(
     _omit_bonus_enabled = _omit_speculative_bonus_enabled()
     _batched_greedy_accept_enabled = _env_enabled_default_on("MTPLX_BATCHED_GREEDY_ACCEPT")
     _v3_verifier_env_enabled = _env_truthy("MTPLX_V3_VERIFIER")
+    _nc_sampled_accept = (
+        _nemochonk_verify
+        and sampler.temperature > 0
+        and not _penalties_active
+        and constraint is None
+        and not online_correction_cache
+        and not _QWEN4_BLOCK_VERIFY
+    )
+    # Only this verifier can consume raw device rows. The alternate verifier
+    # and proposal telemetry still need the host distributions.
+    _nc_keep_device_rows = (
+        _nc_sampled_accept
+        and _forkev is None
+        and not _v3_verifier_env_enabled
+        and _resolved_compute_mode != _V3ComputeMode.SMODE_EXTREME
+        and (sampler.temperature, sampler.top_p, sampler.min_p, sampler.top_k)
+        == _nc_draft_program.NATIVE_SAMPLER
+    )
     _v3_native_grammar_cb = _env_truthy("MTPLX_V3_NATIVE_GRAMMAR_CB")
     _v3_grammar_route_counts: Counter[str] = Counter()
     _pending_greedy_primary: tuple[Any, int] | None = None
@@ -26004,6 +26050,7 @@ def generate_mtpk(
         if _serial_draft_start < _serial_draft_end:
             _uniform_stream.sync()
         _nc_rolled_out = False
+        _nc_device_q = None
         if (
             _nemochonk_draft_prog is not None
             and _serial_draft_start == 0
@@ -26047,15 +26094,20 @@ def generate_mtpk(
                 draft_sampler=draft_sampler,
                 uniforms=_nc_roll_u,
                 return_distributions=(sampler.temperature > 0),
+                device_proposals=_nc_keep_device_rows and _serial_draft_end <= 3,
             )
             if _nc_roll_res is not None:
                 _nc_roll_toks, _nc_roll_dists, _nc_roll_h = _nc_roll_res
                 _nc_roll_elapsed = time.perf_counter() - _nc_roll_started
                 draft_time += _nc_roll_elapsed
                 _per_step_elapsed = _nc_roll_elapsed / max(1, len(_nc_roll_toks))
-                for _ri, (_rtok, _rdist) in enumerate(zip(_nc_roll_toks, _nc_roll_dists)):
+                if isinstance(_nc_roll_dists, _nc_draft_program.DeviceProposals):
+                    _nc_device_q = _nc_roll_dists
+                else:
+                    draft_probs.extend(_nc_roll_dists)
+                del _nc_roll_res, _nc_roll_dists
+                for _ri, _rtok in enumerate(_nc_roll_toks):
                     draft_tokens.append(int(_rtok))
-                    draft_probs.append(_rdist)
                     draft_cache_keys.append(None)
                     drafted += 1
                     drafted_by_depth[_ri] += 1
@@ -27150,17 +27202,15 @@ def generate_mtpk(
         rejection_correction: int | None = None
         started_accept = time.perf_counter()
         _nemochonk_full_vocab_accept = (
-            _is_nemochonk_runtime(rt)
-            and sampler.temperature > 0
+            _nc_sampled_accept
             and target_prefix_tokens is None
-            and not _penalties_active
             and not _steer_active
-            and constraint is None
-            and not online_correction_cache
-            and not _QWEN4_BLOCK_VERIFY
             and len(draft_tokens) > 0
             and int(accept_logits.shape[1]) >= len(draft_tokens)
-            and all(dq is not None for dq in draft_probs[: len(draft_tokens)])
+            and (
+                _nc_device_q is not None
+                or all(dq is not None for dq in draft_probs[: len(draft_tokens)])
+            )
         )
         if (
             sampler.temperature > 0
@@ -27405,7 +27455,9 @@ def generate_mtpk(
                 }
             _host_accept_drafts = []
         elif _nemochonk_full_vocab_accept and _host_accept_drafts:
-            _nc_drafts = [int(t) for t in _host_accept_drafts]
+            _nc_drafts = _host_accept_drafts if _nc_device_q is not None else [
+                int(t) for t in _host_accept_drafts
+            ]
             _nc_need_bonus = bool(
                 bonus_distribution_row_needed
                 and int(accept_logits.shape[1]) >= len(_nc_drafts) + 1
@@ -27415,7 +27467,7 @@ def generate_mtpk(
             _nc_nacc, _nc_corr, _nc_bonus, _nc_alphas = _nemochonk_mtp_on_device_accept(
                 accept_logits[0],
                 _nc_drafts,
-                draft_probs[: len(_nc_drafts)],
+                _nc_device_q if _nc_device_q is not None else draft_probs,
                 sampler,
                 _nc_u_acc,
                 _nc_u_smp,

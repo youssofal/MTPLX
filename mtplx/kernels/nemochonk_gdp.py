@@ -67,10 +67,12 @@ _ROUTE_COUNTERS: dict[str, int] = {
     "gdp_rollback_o1": 0,
     "gdp_gated_norm": 0,
     "gdp_fused_step": 0,
+    "gdp_verify": 0,
     "wide_residual_read_norm": 0,
     "wide_residual_read2_norm": 0,
     "wide_residual_write": 0,
     "wide_residual_write_read_norm": 0,
+    "wide_residual_write_read2_norm": 0,
 }
 
 
@@ -299,6 +301,26 @@ def _kernel_gdp_gated_norm():
     )
 
 
+@lru_cache(maxsize=2)
+def _kernel_gdp_verify(rotate: bool = False):
+    return mx.fast.metal_kernel(
+        name="nc_gdp_verify",
+        input_names=[
+            "proj", "gates", "a_log", "dt_bias", "weights", "conv_in", "norm", "s_in", "params",
+        ] + (["signs"] if rotate else []),
+        output_names=["out", "conv_out", "s_out", "history", "snapshots"],
+        header=_load_gdp_header(),
+        source=f"""
+          threadgroup nemochonk_gdp::GdpVerifyRow rows[6];
+          nemochonk_gdp::gdp_verify_impl(
+              proj, gates, a_log, dt_bias, weights, conv_in, norm, s_in, params,
+              out, conv_out, s_out, history, snapshots, rows, IO_BF16, CAPTURE,
+              threadgroup_position_in_grid.xy, simdgroup_index_in_threadgroup,
+              thread_index_in_simdgroup, {"signs" if rotate else "nullptr"});
+        """,
+    )
+
+
 @lru_cache(maxsize=1)
 def _kernel_wide_read_norm():
     return mx.fast.metal_kernel(
@@ -431,6 +453,29 @@ def _kernel_wide_write_read_norm():
               thread_index_in_threadgroup,
               simdgroup_index_in_threadgroup,
               thread_index_in_simdgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=4)
+def _kernel_wide_nano_inputs(dual: bool, add_shared: bool):
+    # The single-read specialization compiles away all uses of the second set.
+    reads = 2 if dual else 1
+    second = "shortcut_logit, shortcut_weight, shortcut_out" if dual else "read_logit, norm, out"
+    return mx.fast.metal_kernel(
+        name="nc_wide_residual_write_read2_norm" if dual else "nc_wide_residual_write_read_norm_nano",
+        input_names=[
+            "streams", "update", "write_logit", "retention_logit", "read_logit", "norm", "params",
+        ] + (["shortcut_logit", "shortcut_weight"] if dual else []) + (["shared"] if add_shared else []),
+        output_names=["written", "out"] + (["shortcut_out"] if dual else []),
+        header=_load_gdp_header(),
+        source=f"""
+          threadgroup float sums[{reads} * nemochonk_gdp::kWidePreNumSGs];
+          nemochonk_gdp::wide_nano_inputs_impl<{reads}, {int(add_shared)}>(
+              streams, update, {"shared" if add_shared else "update"}, write_logit, retention_logit,
+              read_logit, norm, out, {second}, params, written, sums,
+              IO_BF16, threadgroup_position_in_grid.x,
+              thread_index_in_threadgroup, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         """,
     )
 
@@ -820,6 +865,7 @@ def gdp_fused_step(
     norm_weight: mx.array,
     *,
     packed_gates: Optional[mx.array] = None,
+    output_signs: Optional[mx.array] = None,
     n_qk_heads: int = 24,
     n_v_heads: int = 24,
     qk_head_dim: int = 128,
@@ -865,6 +911,54 @@ def gdp_fused_step(
         if gates_stride < expected_gates:
             raise ValueError(f"packed_gates width {gates_stride} < expected {expected_gates}")
 
+    B, T, _ = packed_proj.shape
+    if (
+        1 <= T <= 6
+        and (n_qk_heads, n_v_heads, qk_head_dim, v_head_dim, num_householder) == (24, 24, 128, 64, 3)
+        and conv_weight.shape == (c_qkv, 4)
+        and conv_state.shape == (B, 3, c_qkv)
+        and s_in.shape == (B, 24, 64, 128)
+        and gates_src.shape == (B, T, gates_stride)
+    ):
+        dtype = packed_proj.dtype
+        proj = _as_u16_contiguous(packed_proj, dtype)
+        gates = proj if packed_gates is None else _as_u16_contiguous(gates_src, gates_src.dtype)
+        params = mx.array(
+            [
+                T, c_total, gates_stride, decay_off, _float_to_u32(eps), _float_to_u32(l2_eps),
+                int(lower_bound is not None), _float_to_u32(lower_bound or 0.0),
+                _io_is_bf16(gates_src.dtype),
+            ],
+            dtype=mx.uint32,
+        )
+        if output_signs is not None and (output_signs.shape != (out_dim,) or output_signs.dtype != mx.int8):
+            raise ValueError("Expected one int8 sign per GDP output channel")
+        out, conv, state, history, snapshots = _kernel_gdp_verify(output_signs is not None)(
+            inputs=[
+                proj, gates, _as_f32(a_log), _as_f32(dt_bias),
+                _as_u16_contiguous(conv_weight, dtype), _as_u16_contiguous(conv_state, dtype),
+                _as_u16_contiguous(norm_weight, dtype), _as_f32(s_in), params,
+            ] + ([output_signs] if output_signs is not None else []),
+            template=[("IO_BF16", bool(_io_is_bf16(dtype))), ("CAPTURE", capture_rollback)],
+            grid=(24 * 512, B, 1),
+            threadgroup=(512, 1, 1),
+            output_shapes=[
+                (B, T, out_dim), conv_state.shape, s_in.shape,
+                (B, T + 3, c_qkv) if capture_rollback else (1,),
+                (B, T + 1, 24, 64, 128) if capture_rollback else (1,),
+            ],
+            output_dtypes=[mx.uint16, mx.uint16, mx.float32, mx.uint16, mx.float32],
+        )
+        _ROUTE_COUNTERS["gdp_fused_step"] += 1
+        _ROUTE_COUNTERS["gdp_verify"] += 1
+        return {
+            "rotated_out" if output_signs is not None else "out": out.view(dtype),
+            "s_out": state,
+            "conv_state_out": conv.view(dtype),
+            "state_snapshots": snapshots if capture_rollback else None,
+            "conv_history": history.view(dtype) if capture_rollback else None,
+        }
+
     q, k, v, conv_state_out, conv_hist = gdp_conv_silu_split(
         packed_proj,
         conv_state,
@@ -908,7 +1002,6 @@ def gdp_fused_step(
         gate_stride_t=c_total,
         gate_offset=c_qkv,
     )
-    B, T = int(packed_proj.shape[0]), int(packed_proj.shape[1])
     _ROUTE_COUNTERS["gdp_fused_step"] += 1
     return {
         "out": out.reshape(B, T, out_dim),
@@ -1065,8 +1158,10 @@ def wide_residual_write_read_norm(
     eps: float = 1e-5,
     round_weights: bool = False,
     round_read_factors: bool = True,
-) -> tuple[mx.array, mx.array]:
-    """Single-pass fused residual write + next-sublayer read (+ optional RMSNorm)."""
+    shortcut: Optional[tuple[mx.array, mx.array]] = None,
+    shared_update: Optional[mx.array] = None,
+) -> tuple[mx.array, mx.array] | tuple[mx.array, mx.array, mx.array]:
+    """Write and read the next input. A shortcut (logit, norm weight) adds a third output."""
     dtype = x_streams.dtype
     io_bf16 = _io_is_bf16(dtype)
     lead_shape = x_streams.shape[:-2]
@@ -1076,6 +1171,41 @@ def wide_residual_write_read_norm(
         N *= int(dim)
     has_extra = extra_update is not None
     apply_norm = next_norm_weight is not None
+    if (
+        (S, H) == (3, 3072) and N <= 32 and next_norm_weight is not None
+        and not has_extra and not round_weights and round_read_factors
+    ):
+        dual = shortcut is not None
+        inputs = [
+            _as_u16_contiguous(x_streams, dtype), _as_u16_contiguous(update.reshape(N, H), dtype),
+            _as_f32(write_logit.reshape(S)), _as_f32(retention_logit.reshape(S)),
+            _as_f32(next_read_logit.reshape(S)), _as_u16_contiguous(next_norm_weight.reshape(H), dtype),
+            mx.array([_float_to_u32(max_forget), _float_to_u32(eps), H], dtype=mx.uint32),
+        ]
+        shapes = [x_streams.shape, (*lead_shape, H)]
+        if shortcut is not None:
+            logit, weight = shortcut
+            inputs.extend([_as_f32(logit.reshape(S)), _as_u16_contiguous(weight.reshape(H), dtype)])
+            shapes.append((*lead_shape, H))
+        if shared_update is not None:
+            inputs.append(_as_u16_contiguous(shared_update.reshape(N, H), dtype))
+        outputs = _kernel_wide_nano_inputs(dual, shared_update is not None)(
+            inputs=inputs,
+            template=[("IO_BF16", bool(io_bf16))],
+            grid=(N * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=shapes,
+            output_dtypes=[mx.uint16] * len(shapes),
+        )
+        written, next_in = outputs[0].view(dtype), outputs[1].view(dtype)
+        if dual:
+            _ROUTE_COUNTERS["wide_residual_write_read2_norm"] += 1
+            return written, next_in, outputs[2].view(dtype)
+        _ROUTE_COUNTERS["wide_residual_write_read_norm"] += 1
+        return written, next_in
+
+    if shared_update is not None:
+        update = update + shared_update
     flags = (1 if has_extra else 0) | (2 if round_weights else 0)
     read_flags = (1 if apply_norm else 0) | (2 if round_read_factors else 0)
     extra_u16 = (
@@ -1118,7 +1248,10 @@ def wide_residual_write_read_norm(
         output_dtypes=[mx.uint16, mx.uint16],
     )
     _ROUTE_COUNTERS["wide_residual_write_read_norm"] += 1
-    return (
-        x_out_u16.view(dtype).reshape(*lead_shape, S, H),
-        next_u16.view(dtype).reshape(*lead_shape, H),
-    )
+    written = x_out_u16.view(dtype).reshape(*lead_shape, S, H)
+    next_in = next_u16.view(dtype).reshape(*lead_shape, H)
+    if shortcut is not None:
+        return written, next_in, wide_residual_read_norm(
+            written, *shortcut, eps=eps, round_factors=round_read_factors
+        )
+    return written, next_in

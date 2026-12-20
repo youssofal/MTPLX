@@ -2698,6 +2698,8 @@ def test_r3_p1_shared_shortlist_and_opt_speed_q4_head_admission_boundaries(
     from mtplx import block_draft as bd_pkg, engine_session, generation, memory_plan as mp
     from mtplx.sampling import SamplerConfig
 
+    # Automatic block drafting is the non-tensor-unit default for this family.
+    monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1")
     monkeypatch.delenv("MTPLX_NEMOCHONK_DRAFT_SHORTLIST", raising=False)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS", raising=False)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_BITS", raising=False)
@@ -3129,10 +3131,13 @@ def test_r3_p1_mtp_draft_nan_finite_guard_rollout_step_and_accept() -> None:
     dp_fault = NemoChonkDraftProgram(rt_fault, native=False)
 
     # Depth=3 sampled rollout must raise NonFiniteLogitsError (never point-mass token 0!).
-    with pytest.raises(NonFiniteLogitsError):
-        dp_fault.rollout(
-            h0, 2, _seed_cache(), 3, draft_sampler=sampled_cfg, uniforms=[0.2, 0.5, 0.8], return_distributions=True
-        )
+    for device_rows in (False, True):
+        with pytest.raises(NonFiniteLogitsError):
+            dp_fault.rollout(
+                h0, 2, _seed_cache(), 3, draft_sampler=sampled_cfg,
+                uniforms=[0.2, 0.5, 0.8], return_distributions=True,
+                device_proposals=device_rows,
+            )
     # Depth=3 greedy rollout must also raise NonFiniteLogitsError.
     with pytest.raises(NonFiniteLogitsError):
         dp_fault.rollout(h0, 2, _seed_cache(), 3, draft_sampler=greedy_cfg, return_distributions=True)

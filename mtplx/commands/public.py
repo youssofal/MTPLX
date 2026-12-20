@@ -1861,6 +1861,11 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
         and getattr(args, "depth", None) in (None, 3)
     ):
         args.depth = draft_semantics.default
+        if descriptor.backend_id == "nemochonk":
+            from mtplx.nax_detect import nax_available
+
+            if nax_available():
+                args.depth = 2
     # Injected-default provenance (same contract as
     # _apply_qwen36_35b_optimized_speed_defaults): the family draft values
     # below must reach the daemon as the launch draft sampler even when the

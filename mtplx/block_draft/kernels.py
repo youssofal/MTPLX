@@ -151,8 +151,8 @@ _RING_GQA_SRC = r"""
     }
 
     if (sg == 0u) {
-        const uint b_limit0 = (CAUSAL != 0) ? (q_row0 + 1u) : uint(BLOCK_SIZE);
-        const uint b_limit1 = has_r1 ? ((CAUSAL != 0) ? (q_row1 + 1u) : uint(BLOCK_SIZE)) : 0u;
+        const uint b_limit0 = (CAUSAL != 0) ? (q_row0 + 1u) : uint(BLOCK_KV_ROWS);
+        const uint b_limit1 = has_r1 ? ((CAUSAL != 0) ? (q_row1 + 1u) : uint(BLOCK_KV_ROWS)) : 0u;
         const uint b_max = max(b_limit0, b_limit1);
         for (uint b = 0u; b < b_max; ++b) {
             const uint b_base = (b * uint(NUM_KV_HEADS) + kv_head) * uint(HEAD_DIM);
@@ -793,7 +793,7 @@ _RING_GQA_SHARED4_SRC = r"""
     }
 
     if (sg == 0u) {
-        const uint b_limit = (CAUSAL != 0) ? (q_row + 1u) : uint(BLOCK_SIZE);
+        const uint b_limit = (CAUSAL != 0) ? (q_row + 1u) : uint(BLOCK_KV_ROWS);
         for (uint b = 0u; b < b_limit; ++b) {
             const uint bb = (b * uint(NUM_KV_HEADS) + kv_head) * HEAD_DIM + d0;
             const float4 kf = float4(as_type<vec<T, 4>>(*(const device uint2*)(block_k + bb)));
@@ -1375,7 +1375,7 @@ def _build_ring_gqa_split_source(scale_log2_lit: str, *, bm: int, split_out: boo
         if (w_min > tile_win_start) tile_win_start = w_min;
     }}
     const uint32_t n_ring = (r_end > tile_win_start) ? uint32_t(r_end - tile_win_start) : 0u;
-    const uint32_t total_keys = n_ring + uint32_t(BLOCK_SIZE);
+    const uint32_t total_keys = n_ring + uint32_t(BLOCK_KV_ROWS);
     const uint32_t total_tiles = (total_keys + 31u) >> 5u;
 
     const uint32_t tile_lo = (split_idx * total_tiles) / uint32_t(NSPLIT);
@@ -1544,7 +1544,7 @@ def _build_ring_gqa_split_source(scale_log2_lit: str, *, bm: int, split_out: boo
             tile_win_max_off = (max_wc > tile_win_start) ? uint32_t(max_wc - tile_win_start) : 0u;
         }}
     }}
-    const uint32_t my_c_hi = n_ring + ((CAUSAL != 0) ? (my_q_row + 1u) : uint32_t(BLOCK_SIZE));
+    const uint32_t my_c_hi = n_ring + ((CAUSAL != 0) ? (my_q_row + 1u) : uint32_t(BLOCK_KV_ROWS));
 
     float my_m = {_RING_GQA_NEG_FLT_MAX_LIT};
     float my_l = 0.0f;
@@ -1762,7 +1762,7 @@ def _build_ring_gqa_split_source(scale_log2_lit: str, *, bm: int, split_out: boo
                     win_off[g] = (wc > tile_win_start) ? uint32_t(wc - tile_win_start) : 0u;
                 }}
             }}
-            c_hi[g] = n_ring + ((CAUSAL != 0) ? (qr + 1u) : uint32_t(BLOCK_SIZE));
+            c_hi[g] = n_ring + ((CAUSAL != 0) ? (qr + 1u) : uint32_t(BLOCK_KV_ROWS));
         }} else {{
             qv[g] = float4(0.0f);
         }}
@@ -2061,6 +2061,7 @@ def ring_gqa_offline_kernel_specs(
                                 ("int", "NUM_KV_HEADS"),
                                 ("int", "GQA_RATIO"),
                                 ("int", "BLOCK_SIZE"),
+                                ("int", "BLOCK_KV_ROWS"),
                                 ("int", "RING_CAP"),
                                 ("int", "WINDOW"),
                                 ("int", "CAUSAL"),
@@ -2071,6 +2072,7 @@ def ring_gqa_offline_kernel_specs(
                                 str(num_heads),
                                 str(num_kv_heads),
                                 str(gqa),
+                                str(m),
                                 str(m),
                                 str(ring_cap),
                                 str(win),
@@ -2110,6 +2112,7 @@ def ring_gqa_offline_kernel_specs(
                                         ("int", "NUM_KV_HEADS"),
                                         ("int", "GQA_RATIO"),
                                         ("int", "BLOCK_SIZE"),
+                                        ("int", "BLOCK_KV_ROWS"),
                                         ("int", "RING_CAP"),
                                         ("int", "WINDOW"),
                                         ("int", "CAUSAL"),
@@ -2120,6 +2123,7 @@ def ring_gqa_offline_kernel_specs(
                                         str(num_heads),
                                         str(num_kv_heads),
                                         str(gqa),
+                                        str(m),
                                         str(m),
                                         "16",  # also exercises RING_CAP < 32 wrap path
                                         str(win),
@@ -2221,7 +2225,7 @@ def _ring_gqa_split_dispatch(
     n_splits = choose_ring_gqa_splits(
         ring_cap,
         window if window > 0 else None,
-        block_size,
+        int(block_k.shape[1]),
         num_kv_heads,
         row_tiles,
     )
@@ -2233,6 +2237,7 @@ def _ring_gqa_split_dispatch(
         ("NUM_KV_HEADS", num_kv_heads),
         ("GQA_RATIO", gqa_ratio),
         ("BLOCK_SIZE", block_size),
+        ("BLOCK_KV_ROWS", int(block_k.shape[1])),
         ("RING_CAP", ring_cap),
         ("WINDOW", window),
         ("CAUSAL", 1 if causal else 0),
@@ -2294,9 +2299,12 @@ def ring_gqa_attention(
     causal: bool,
     scale: float | None = None,
 ) -> mx.array:
-    """FlashAttention over circular ``(ring_k, ring_v)`` + ``(block_k, block_v)``."""
+    """Attend a prefix of block queries to the ring and the full block K/V."""
 
     block_size = int(q.shape[1])
+    block_kv_rows = int(block_k.shape[1])
+    if block_size > block_kv_rows or block_kv_rows != int(block_v.shape[1]):
+        raise ValueError("block queries must be a prefix of matching key and value rows")
     num_heads = int(q.shape[2])
     head_dim = int(q.shape[3])
     num_kv_heads = int(ring_k.shape[1])
@@ -2357,6 +2365,7 @@ def ring_gqa_attention(
                 ("NUM_KV_HEADS", num_kv_heads),
                 ("GQA_RATIO", gqa_ratio),
                 ("BLOCK_SIZE", block_size),
+                ("BLOCK_KV_ROWS", block_kv_rows),
                 ("RING_CAP", ring_cap),
                 ("WINDOW", 0 if window is None else int(window)),
                 ("CAUSAL", 1 if causal else 0),
@@ -2377,6 +2386,7 @@ def ring_gqa_attention(
             ("GQA_RATIO", gqa_ratio),
             ("HEAD_DIM", head_dim),
             ("BLOCK_SIZE", block_size),
+            ("BLOCK_KV_ROWS", block_kv_rows),
             ("RING_CAP", ring_cap),
             ("WINDOW", 0 if window is None else int(window)),
             ("CAUSAL", 1 if causal else 0),

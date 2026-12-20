@@ -170,11 +170,15 @@ def lossless_default_dflash2_eligible(
       Adaptive (4, 8) on M5+),
     - ``inkling2_loop`` / ``inkling2`` / ``inkling``: >= 32 GiB (adaptive tree
       budget capped at hw_cap=8 on M1-M4 and 16 on M5+),
+    - Nano: >= 48 GiB on M1-M4. Tensor-unit Macs default to embedded MTP.
     - fallback when ``family`` is ``None``: >= 36 GiB.
     """
     if family is not None:
         norm = str(family).strip().lower().replace("-", "_")
         if norm not in LOSSLESS_DFLASH2_FAMILIES:
+            return False
+        # Keep the sidecar available for explicit block drafting.
+        if norm in {"nemochonk", "nemochonk_text", "nemochonk_mtp", "mistral_large5"} and nax_available():
             return False
     min_ram = lossless_default_dflash2_min_ram_bytes(family)
     from mtplx.memory_plan import effective_planning_ram_bytes

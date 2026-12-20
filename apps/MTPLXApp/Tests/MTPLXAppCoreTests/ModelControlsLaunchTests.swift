@@ -484,6 +484,36 @@ final class ModelControlsLaunchTests: XCTestCase {
 
     // MARK: Sampler
 
+    func testNanoLeavesModelDefaultsToTheEngineOnEveryTarget() throws {
+        let fake = try makeExecutable()
+        let builder = builder(fake)
+        var config = MTPLXAppConfiguration(
+            executablePath: fake.path, model: "Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed"
+        )
+        for target in LaunchTarget.allCases {
+            let command = try builder.buildServeCommand(configuration: config, target: target)
+            let args = command.arguments
+            for flag in ["--unsafe-force-unverified", "--tool-prompt-mode", "--chat-template-profile", "--reasoning-parser",
+                         "--temperature", "--top-p", "--top-k", "--min-p", "--draft-temperature",
+                         "--draft-top-p", "--draft-top-k", "--depth", "--speculation"] {
+                XCTAssertFalse(args.contains(flag), "\(flag) for \(target.rawValue)")
+            }
+            XCTAssertNil(command.environment["MTPLX_TOOL_PROMPT_MODE"], target.rawValue)
+            XCTAssertNil(command.environment["MTPLX_CHAT_TEMPLATE_PROFILE"], target.rawValue)
+            XCTAssertEqual(value("--scheduler-mode", in: args), target == .other ? "ar_batch" : "serial", target.rawValue)
+            XCTAssertEqual(value("--ssd-session-cache", in: args), target == .benchmark ? "off" : "on", target.rawValue)
+            let adaptive = target == .pi || target == .hermes
+            XCTAssertEqual(value("--adaptive-policy", in: args), adaptive ? "expected_value" : nil, target.rawValue)
+        }
+
+        config.setModelControlsMode(.advanced)
+        config.draftDepth = 1
+        config.selectSpeculation(.blockDrafter)
+        let pinned = try builder.buildServeCommand(configuration: config, target: .openCode, hasOptionalDrafter: true)
+        XCTAssertEqual(value("--depth", in: pinned.arguments), "1")
+        XCTAssertEqual(value("--speculation", in: pinned.arguments), "block-drafter")
+    }
+
     /// Qwen 4 and Qwen 3.8 sample at 1.0 / 0.95 / 20 from every harness.
     /// The value is either sent as exactly that or left to the engine,
     /// which owns the same triple; no harness preset may bring 0.6 or a

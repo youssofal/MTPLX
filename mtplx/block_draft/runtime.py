@@ -1645,6 +1645,16 @@ class FastBlockDrafterRuntime:
                 rope_base=float(attn.rope_base),
                 use_rope=bool(getattr(attn, "use_rope", True)),
             )
+            # Only the last attention can drop queries. Every earlier output
+            # still feeds bidirectional keys. Keep all block K/V and the anchor
+            # for the causal convolutions on the way to the proposal head.
+            if (
+                index == spec.num_layers - 1
+                and spec.head is ProposalHead.PAIRWISE
+                and out_drafts < drafts_per_block
+            ):
+                q_rows = q_rows[:, : out_drafts + 1]
+                residual = residual[:, : out_drafts + 1]
             attn_ctx = ring_gqa_attention(
                 q_rows,
                 ctx_k,

@@ -17,8 +17,9 @@ on CPU or during cold recording/verification calls).
 from __future__ import annotations
 
 from collections import OrderedDict
+from functools import lru_cache
 import os
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, NamedTuple, Sequence
 
 import mlx.core as mx
 
@@ -36,6 +37,148 @@ _BASE_BUCKET = 1024
 _STEP_BUCKET = 4096
 _MAX_COMPILED = 16
 _FALSY = frozenset({"0", "off", "false", "no"})
+NATIVE_SAMPLER = (1.0, 1.0, 0.005, 0)  # temperature, top_p, min_p, top_k
+# The launcher's family draft inherits temperature/top-p/top-k only.
+_PICK64_SAMPLERS = (NATIVE_SAMPLER, (1.0, 1.0, 0.0, 0))
+
+
+class DeviceProposals(NamedTuple):
+    """Evaluated Nano rollout outputs, borrowed until this round's accept."""
+
+    tokens: mx.array
+    ids: mx.array
+    probs: mx.array
+
+
+def native_min_p_probs(logits: mx.array) -> mx.array:
+    """Nano's FP32 filter for compiled draft and verify graphs.
+
+    The maximum always passes min_p <= 1, so there is no argmax or ID mask
+    to build. Keep the original softmax and reductions, including the FP32
+    probability-space cutoff. Invalid rows still reach the mass checks.
+    """
+    raw = mx.softmax(logits - mx.max(logits, axis=-1, keepdims=True), axis=-1)
+    cutoff = mx.max(raw, axis=-1, keepdims=True) * NATIVE_SAMPLER[2]
+    kept = mx.where(raw < cutoff, 0.0, raw)
+    return kept / mx.maximum(mx.sum(kept, axis=-1, keepdims=True), 1e-30)
+
+
+@lru_cache(maxsize=1)
+def _pick64_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_nc_pick64",
+        input_names=["ids", "probs", "cdf", "uniforms"],
+        output_names=["token"],
+        source="""
+            // First positive hit wins. If u rounds up to the end of the
+            // CDF, reverse ranks 64..127 select the last positive entry.
+            const uint lane = thread_index_in_simdgroup;
+            uint rank = 128u;
+            bool exact = true;
+            for (uint i = lane; i < 64u; i += 32u) {
+                // For an unfiltered draft, smaller tails can change NumPy's
+                // FP64 sum. Keep the host reference for those rounds.
+                const uint bits = as_type<uint>(probs[i]);
+                exact &= bits == 0u || (bits >= as_type<uint>(0x1p-29f)
+                                     && bits <= as_type<uint>(1.0f));
+                if (probs[i] > 0.0f)
+                    rank = min(rank, cdf[i] > uniforms[STEP] ? i : 127u - i);
+            }
+            const uint best = simd_min(rank);
+            const bool ok = simd_all(exact) && best < 128u;
+            if (lane == 0u) {
+                const int pick = ids[best < 64u ? best : (best < 128u ? 127u - best : 0u)];
+                // A failed shortlist returns -1. Complementing it directly
+                // would mark token zero as validated.
+                const int safe = max(pick, 0);
+                token[0] = safe;
+                token[1] = ok && pick >= 0 ? pick : ~safe;
+            }
+        """,
+    )
+
+
+def _pick64(
+    ids: mx.array, probs: mx.array, uniforms: mx.array, step: int, *, checked: bool = False
+) -> mx.array:
+    """Optionally return both the embedding ID and a sign-tagged ID for the verifier."""
+    # Keep MLX's normalization and prefix sum order even at a CDF boundary.
+    cdf = mx.cumsum(probs / mx.maximum(mx.sum(probs), 1e-30), axis=0)
+    (token,) = _pick64_kernel()(
+        inputs=[ids, probs, cdf, uniforms],
+        template=[("STEP", step)],
+        grid=(32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(2,)],
+        output_dtypes=[mx.int32],
+    )
+    return token if checked else token[0]
+
+
+@lru_cache(maxsize=1)
+def _proposal64_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_nc_proposal64",
+        input_names=["tokens", "ids", "probs"],
+        output_names=["normalized", "selected"],
+        source="""
+            const uint row = threadgroup_position_in_grid.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint base = row * 64u + lane;
+            // pick64 checked that each FP32 weight is an integer multiple
+            // of 2^-52. Sum two 26-bit limbs without losing a bit.
+            const ulong pair = ulong(probs[base] * 0x1p52f)
+                             + ulong(probs[base + 32u] * 0x1p52f);
+            const long total = (long(simd_sum(uint(pair >> 26))) << 26)
+                             + simd_sum(uint(pair & 0x3ffffffu));
+            const long delta = (1l << 52) - total;
+            float picked = 0.0f;
+            for (uint i = base; i < base + 64u; i += 32u) {
+                float q = probs[i];
+                if (q > 0.0f && delta != 0) {
+                    // Divide by the near-unit sum as p + p*(1-s)/s. Only
+                    // the small correction needs a product. Half-ulp units
+                    // also cover values that cross a power of two.
+                    const uint bits = as_type<uint>(q);
+                    const long sig = long((bits & 0x7fffffu) | 0x800000u) << 1;
+                    const long correction = sig * delta;
+                    const long step = correction / total;
+                    long whole = sig + step;
+                    long rem = correction - step * total;
+                    if (rem < 0) { --whole; rem += total; }
+                    const uint shift = uint(whole >= (1l << 24)) + uint(whole >= (1l << 25));
+                    const long m = whole >> shift;
+                    const long denom = total << shift;
+                    const long twice_rem = (rem + (whole - (m << shift)) * total) << 1;
+                    // FP64 has 29 extra bits. Within half an FP64 ulp of the
+                    // FP32 midpoint, the first rounding makes this an even tie.
+                    const long band = denom >> 29;
+                    const bool up = twice_rem > denom + band
+                                 || (twice_rem >= denom - band && (m & 1l));
+                    const uint exponent = (bits >> 23) + shift - 2u;
+                    q = as_type<float>((exponent << 23) + uint(m) + uint(up));
+                }
+                normalized[i] = q;
+                if (ids[i] == tokens[row]) picked += q;
+            }
+            const float mass = simd_sum(picked);
+            if (lane == 0u) selected[row] = mass;
+        """,
+    )
+
+
+def proposal64(tokens: mx.array, ids: mx.array, probs: mx.array) -> tuple[mx.array, mx.array]:
+    """Normalize and gather q(token) together inside the compiled acceptance graph."""
+    if ids.shape != probs.shape or probs.shape != (tokens.size, 64):
+        raise ValueError("Expected one 64-candidate proposal row per token")
+    normalized, selected = _proposal64_kernel()(
+        inputs=[tokens, ids, probs],
+        grid=(32 * tokens.size, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[probs.shape, tokens.shape],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    return normalized, selected
 
 
 def _env_enabled(name: str, *, default: bool = True) -> bool:
@@ -739,17 +882,29 @@ class NemoChonkDraftProgram:
                             c_ids_1d = None
                             c_logits_1d = row_l
 
+                    checked_tok = None
                     if sampled:
                         assert u_arr is not None and c_ids_1d is not None
-                        probs_1d = apply_fn(
-                            c_logits_1d[None, :],
-                            temperature=float(temp),
-                            top_p=float(top_p),
-                            min_p=float(min_p),
-                            top_k=int(top_k),
-                        )[0]
-                        pick_local = _mlx_sample_full_vocab_row(probs_1d, u_arr[step_i])
-                        tok_i = c_ids_1d[pick_local].astype(mx.int32)
+                        if sampler_sig == NATIVE_SAMPLER:
+                            probs_1d = native_min_p_probs(c_logits_1d[None, :])[0]
+                        else:
+                            probs_1d = apply_fn(
+                                c_logits_1d[None, :],
+                                temperature=temp,
+                                top_p=top_p,
+                                min_p=min_p,
+                                top_k=top_k,
+                            )[0]
+                        if (
+                            sampler_sig in _PICK64_SAMPLERS
+                            and probs_1d.size == 64
+                            and mx.default_device() == mx.gpu
+                        ):
+                            pick = _pick64(c_ids_1d, probs_1d, u_arr, step_i, checked=True)
+                            tok_i, checked_tok = pick[0], pick[1]
+                        else:
+                            pick_local = _mlx_sample_full_vocab_row(probs_1d, u_arr[step_i])
+                            tok_i = c_ids_1d[pick_local].astype(mx.int32)
                         cids_list.append(c_ids_1d)
                         cprobs_list.append(probs_1d)
                     else:
@@ -765,7 +920,7 @@ class NemoChonkDraftProgram:
                         else:
                             tok_i = mx.argmax(c_logits_1d, axis=-1).astype(mx.int32)
 
-                    tok_out_list.append(tok_i)
+                    tok_out_list.append(tok_i if checked_tok is None else checked_tok)
                     cur_h = next_h[:, -1:, :]
                     cur_tok = tok_i.reshape(1, 1)
 
@@ -799,13 +954,15 @@ class NemoChonkDraftProgram:
         draft_sampler: Any = None,
         uniforms: Sequence[float] | None = None,
         return_distributions: bool = False,
-    ) -> tuple[list[int], list[Any], mx.array] | None:
+        device_proposals: bool = False,
+    ) -> tuple[list[int], list[Any] | DeviceProposals, mx.array] | None:
         """Run all ``depth`` MTP draft steps inside ONE compiled/native CB.
 
         Eliminates intermediate host syncs between draft steps 0..depth-1 while
         keeping 2/2 mutable DSA KV/index cache banks updated in place via
         ``StateWindow(..., rows=depth, ...)`` and returning exact Class B compact
-        ``SparseDistribution`` proposals for the verifier.
+        proposals for the verifier. Only the native verifier can consume raw
+        device rows. All other callers retain the SparseDistribution contract.
         """
         n_depth = int(depth)
         if n_depth < 2 or not _is_nemochonk_mtp_cache(mtp_cache):
@@ -1000,6 +1157,19 @@ class NemoChonkDraftProgram:
             for _ in range(n_depth):
                 counter("draft_mtp_calls")
 
+        toks_list = toks_1d.tolist()
+        if (
+            device_proposals
+            and return_distributions
+            and sampler_sig in _PICK64_SAMPLERS
+            and mx.default_device() == mx.gpu
+            and cids_2d is not None
+            and cprobs_2d is not None
+            and cprobs_2d.shape == (n_depth, 64)
+            and min(toks_list) >= 0
+        ):
+            return toks_list, DeviceProposals(toks_1d, cids_2d, cprobs_2d), last_hidden
+
         import numpy as _np
         from .sampling import (
             NonFiniteLogitsError,
@@ -1007,12 +1177,13 @@ class NemoChonkDraftProgram:
             non_finite_logits_error,
         )
 
-        toks_list = [int(t) for t in _np.asarray(toks_1d, dtype=_np.int32).tolist()]
         dists: list[Any] = []
         if sampled and cids_2d is not None and cprobs_2d is not None:
             cids_np = _np.asarray(cids_2d, dtype=_np.int64)
             cprobs_np = _np.asarray(cprobs_2d, dtype=_np.float64)
             for i in range(n_depth):
+                if toks_list[i] < 0:  # pick64 requested the original FP64 path.
+                    toks_list[i] = ~toks_list[i]
                 row_ids = cids_np[i]
                 row_p = cprobs_np[i]
                 if not _np.all(_np.isfinite(row_p)):
@@ -1020,8 +1191,7 @@ class NemoChonkDraftProgram:
                         row_p, f"nemochonk_draft_program.rollout[step={i}]"
                     )
                 pos_mask = row_p > 0.0
-                total = float(row_p[pos_mask].sum()) if _np.any(pos_mask) else 0.0
-                if not _np.any(pos_mask) or not _np.isfinite(total) or total <= 0.0:
+                if not _np.any(pos_mask):
                     raise NonFiniteLogitsError(
                         f"non-finite or empty compact proposal mass in nemochonk_draft_program.rollout[step={i}]",
                         nan_count=int(_np.isnan(row_p).sum()),
@@ -1029,6 +1199,7 @@ class NemoChonkDraftProgram:
                         vocab_size=vocab_size,
                     )
                 if return_distributions:
+                    # SparseDistribution already checks and normalizes the sum.
                     dists.append(
                         SparseDistribution(
                             token_ids=row_ids[pos_mask],

@@ -13,7 +13,7 @@ with zero full-history BF16 KV expansion and zero global atomics:
   - :func:`dsa_indexer_k_norm_quant` : Fused K LayerNorm + FP8 quant -> ``[T, 132]`` uint8.
   - :func:`dsa_kv_fp8_quant` : Fused K/V group-128 FP8 quant -> ``[T, 528]`` uint8.
   - :func:`dsa_indexer_scores` : Tiled ``H=4 d=128`` FP8 Lightning indexer w/ early causal skip.
-  - :func:`dsa_topk_select` : Single-launch atomic-free exact radix ``topk=2048`` selection.
+  - :func:`dsa_topk_select` : Atomic-free exact radix ``topk=2048`` selection.
   - :func:`dsa_indexer_select_topk` : Q-tiled streaming top-k selection (bounded workspace).
   - :func:`dsa_sparse_mqa_decode` : ``16:1 d=256`` NoPE sparse/dense MQA decode + lock-free split-KV.
   - :func:`dsa_sparse_mqa_prefill` : Dual-path MMA prefill (M5 Metal 4.0 MPP + M1-M4 SIMD).
@@ -41,6 +41,7 @@ __all__ = [
     "dsa_indexer_scores",
     "dsa_indexer_select_topk",
     "dsa_kv_fp8_quant",
+    "dsa_prepare_qkv",
     "dsa_layernorm",
     "dsa_sparse_mqa_attend",
     "dsa_sparse_mqa_decode",
@@ -244,7 +245,7 @@ def _kernel_dsa_indexer_q_quant():
 def _kernel_dsa_indexer_k_norm_write():
     return mx.fast.metal_kernel(
         name="nc_dsa_indexer_k_norm_write",
-        input_names=["k_in", "ln_weight", "ln_bias", "slot_mapping", "params"],
+        input_names=["k_in", "ln_weight", "ln_bias", "params"],
         output_names=["k_idx_cache"],
         header=_load_dsa_header(True),
         source="""
@@ -256,7 +257,7 @@ def _kernel_dsa_indexer_k_norm_write():
           desc.io_is_bf16 = params[4];
           desc._pad0 = 0u;
           nemochonk_dsa::dsa_indexer_k_norm_write_impl(
-              k_in, ln_weight, ln_bias, slot_mapping, k_idx_cache, desc,
+              k_in, ln_weight, ln_bias, 0u, k_idx_cache, desc,
               threadgroup_position_in_grid.x,
               simdgroup_index_in_threadgroup,
               thread_index_in_simdgroup);
@@ -268,7 +269,7 @@ def _kernel_dsa_indexer_k_norm_write():
 def _kernel_dsa_kv_fp8_write():
     return mx.fast.metal_kernel(
         name="nc_dsa_kv_fp8_write",
-        input_names=["k_in", "v_in", "slot_mapping", "params"],
+        input_names=["k_in", "v_in", "params"],
         output_names=["kv_cache"],
         header=_load_dsa_header(True),
         source="""
@@ -278,10 +279,41 @@ def _kernel_dsa_kv_fp8_write():
           desc.amax_floor_bits = params[2];
           desc.io_is_bf16 = params[3];
           nemochonk_dsa::dsa_kv_fp8_write_impl(
-              k_in, v_in, slot_mapping, kv_cache, desc,
+              k_in, v_in, 0u, kv_cache, desc,
               threadgroup_position_in_grid.x,
               simdgroup_index_in_threadgroup,
               thread_index_in_simdgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_dsa_prepare_qkv():
+    return mx.fast.metal_kernel(
+        name="nc_dsa_prepare_qkv",
+        input_names=["qkv_in", "start", "params"],
+        output_names=["q_out", "kv_rows", "positions", "next_offset"],
+        header=_load_dsa_header(True),
+        source="""
+          const uint t = threadgroup_position_in_grid.y;
+          const uint group = threadgroup_position_in_grid.x;
+          const device uint16_t* row = qkv_in + t * 4608u;
+          if (group < 8u) {
+            // Eight groups copy the 16 query heads without converting any bits.
+            const uint i = group * 128u + thread_index_in_threadgroup;
+            reinterpret_cast<device ushort4*>(q_out)[t * 1024u + i] =
+                reinterpret_cast<const device ushort4*>(row)[i];
+          } else {
+            // The existing four SIMD groups see one contiguous K/V pair.
+            nemochonk_dsa::DsaKvWriteDesc desc = {1u, 256u, params[1], params[2]};
+            nemochonk_dsa::dsa_kv_fp8_write_impl(
+                row + 4096u, row + 4352u, t, kv_rows, desc, 0u,
+                simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            if (thread_index_in_threadgroup == 0u) {
+              positions[t] = start + int(t);
+              if (t == 0u) next_offset[0] = start + int(params[0]);
+            }
+          }
         """,
     )
 
@@ -331,7 +363,7 @@ def _kernel_dsa_topk_select():
               threadgroup_position_in_grid.x,
               thread_index_in_threadgroup,
               simdgroup_index_in_threadgroup,
-              thread_index_in_simdgroup);
+              thread_index_in_simdgroup, params[4] > 1u);
         """,
     )
 
@@ -615,7 +647,6 @@ def dsa_indexer_k_norm_quant(
     T, head_dim = int(k.shape[0]), int(k.shape[1])
     if head_dim != 128:
         raise ValueError(f"Expected indexer k [T, 128], got {k.shape}")
-    slot_mapping = mx.arange(T, dtype=mx.int32)
     params = mx.array(
         [T, head_dim, _float_to_u32(eps), _float_to_u32(amax_floor), io_bf16],
         dtype=mx.uint32,
@@ -626,7 +657,6 @@ def dsa_indexer_k_norm_quant(
             _as_u16_contiguous(k, dtype),
             _as_u16_contiguous(ln_weight.reshape(head_dim), dtype),
             _as_u16_contiguous(ln_bias.reshape(head_dim), dtype),
-            slot_mapping,
             params,
         ],
         grid=(num_tgs * 128, 1, 1),
@@ -650,13 +680,11 @@ def dsa_kv_fp8_quant(
     T, head_dim = int(k.shape[0]), int(k.shape[1])
     if head_dim != 256 or v.shape != (T, 256):
         raise ValueError(f"Expected k, v [T, 256], got {k.shape} and {v.shape}")
-    slot_mapping = mx.arange(T, dtype=mx.int32)
     params = mx.array([T, head_dim, _float_to_u32(amax_floor), io_bf16], dtype=mx.uint32)
     rows = _kernel_dsa_kv_fp8_write()(
         inputs=[
             _as_u16_contiguous(k, dtype),
             _as_u16_contiguous(v, dtype),
-            slot_mapping,
             params,
         ],
         grid=(T * 128, 1, 1),
@@ -666,6 +694,25 @@ def dsa_kv_fp8_quant(
     )[0]
     _ROUTE_COUNTERS["dsa_kv_fp8_quant"] += 1
     return rows
+
+
+def dsa_prepare_qkv(
+    qkv: mx.array, offset: mx.array, *, amax_floor: float = 1e-10,
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Prepare packed single-sequence Q, FP8 rows and both device positions."""
+    T = int(qkv.shape[1])
+    if qkv.shape != (1, T, 4608) or offset.shape != () or offset.dtype != mx.int32:
+        raise ValueError("Expected packed [1, T, 4608] QKV and a scalar int32 offset")
+    params = mx.array([T, _float_to_u32(amax_floor), _io_is_bf16(qkv.dtype)], dtype=mx.uint32)
+    q, rows, positions, next_offset = _kernel_dsa_prepare_qkv()(
+        inputs=[qkv.view(mx.uint16), offset, params],
+        grid=(9 * 128, T, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(T, 16, 256), (1, T, KV_FP8_ROW_BYTES), (T,), ()],
+        output_dtypes=[mx.uint16, mx.uint8, mx.int32, mx.int32],
+    )
+    _ROUTE_COUNTERS["dsa_kv_fp8_quant"] += 1
+    return q.view(qkv.dtype), rows, positions, next_offset
 
 
 def dsa_indexer_scores(
@@ -720,10 +767,9 @@ def dsa_topk_select(
 ) -> mx.array:
     """Exact radix top-k selection ``[Q, topk]`` (int32), 100% atomic-free.
 
-    Uses multi-TG parallel 8-bit radix reduction (up to 32 TGs per query)
-    for long-context decode/verify (``Q < 32`` and ``kv_len > 4096``) and
-    single-launch 256-thread coalesced 4-bit register radix selection for
-    short contexts or wide prefills.
+    Short rows and wide prefills select and gather in one launch. For longer
+    decode/verify rows the stable gather runs in parallel partitions. Above
+    64K the threshold search itself also splits across threadgroups.
     """
     if scores.ndim != 2:
         raise ValueError(f"Expected 2D scores [Q, score_stride], got {scores.shape}")
@@ -749,7 +795,24 @@ def dsa_topk_select(
     else:
         eff_split = 1
 
-    if eff_split > 1 and eff_kv > k_val:
+    if eff_kv <= k_val:
+        eff_split = 1
+    params = mx.array([Q, eff_kv, k_val, score_stride, eff_split], dtype=mx.uint32)
+    if eff_split == 1 or eff_kv <= 65536:
+        # One group per row through 64K (at most 256 keys per lane).
+        # For split gathers, emit the same four-word state as the last radix pass.
+        selected = _kernel_dsa_topk_select()(
+            inputs=[scores_f32, q_pos_i32, params],
+            grid=(Q * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(Q, k_val if eff_split == 1 else 4)],
+            output_dtypes=[mx.int32],
+        )[0]
+        if eff_split == 1:
+            _ROUTE_COUNTERS["dsa_topk_select"] += 1
+            return selected
+        state = selected.view(mx.uint32)
+    else:
         state = mx.zeros((Q, 4), dtype=mx.uint32)
         for pass_idx, shift in enumerate((24, 16, 8, 0)):
             num_bins = 256
@@ -772,34 +835,22 @@ def dsa_topk_select(
                 output_dtypes=[mx.uint32],
             )[0]
 
-        g_params = mx.array([Q, eff_kv, k_val, score_stride, eff_split], dtype=mx.uint32)
-        part_gt, part_eq = _kernel_dsa_topk_part_count()(
-            inputs=[scores_f32, q_pos_i32, state, g_params],
-            grid=(eff_split * 256, Q, 1),
-            threadgroup=(256, 1, 1),
-            output_shapes=[(Q, eff_split), (Q, eff_split)],
-            output_dtypes=[mx.uint32, mx.uint32],
-        )
-        indices = _kernel_dsa_topk_part_gather()(
-            inputs=[scores_f32, q_pos_i32, state, part_gt, part_eq, g_params],
-            grid=(eff_split * 256, Q, 1),
-            threadgroup=(256, 1, 1),
-            output_shapes=[(Q, k_val)],
-            output_dtypes=[mx.int32],
-        )[0]
-        _ROUTE_COUNTERS["dsa_topk_select"] += 1
-        _ROUTE_COUNTERS["dsa_topk_select_multi_tg"] += 1
-        return indices
-
-    params = mx.array([Q, eff_kv, k_val, score_stride], dtype=mx.uint32)
-    indices = _kernel_dsa_topk_select()(
-        inputs=[scores_f32, q_pos_i32, params],
-        grid=(Q * 256, 1, 1),
+    part_gt, part_eq = _kernel_dsa_topk_part_count()(
+        inputs=[scores_f32, q_pos_i32, state, params],
+        grid=(eff_split * 256, Q, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(Q, eff_split), (Q, eff_split)],
+        output_dtypes=[mx.uint32, mx.uint32],
+    )
+    indices = _kernel_dsa_topk_part_gather()(
+        inputs=[scores_f32, q_pos_i32, state, part_gt, part_eq, params],
+        grid=(eff_split * 256, Q, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(Q, k_val)],
         output_dtypes=[mx.int32],
     )[0]
     _ROUTE_COUNTERS["dsa_topk_select"] += 1
+    _ROUTE_COUNTERS["dsa_topk_select_multi_tg"] += 1
     return indices
 
 
@@ -915,7 +966,9 @@ def dsa_sparse_mqa_decode(
         kv_fp8_buf = kv_cache
         kv_f16_buf = mx.zeros((1,), dtype=mx.uint16)
     else:
-        kv_fp8_buf = mx.zeros((1,), dtype=mx.uint8)
+        # The packed row loader takes a device pointer. MLX binds smaller
+        # placeholders in constant memory, even on the 16-bit draft path.
+        kv_fp8_buf = mx.zeros((8,), dtype=mx.uint8)
         kv_f16_buf = _as_u16_contiguous(kv_cache.reshape(physical_rows, 512), dtype)
 
     topk_buf = (
