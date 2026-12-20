@@ -502,13 +502,28 @@ class NemoChonkDraftProgram:
                 draft_dist = sparse_distribution_from_compact_candidates(
                     cand_ids, logits, draft_sampler, vocab_size
                 )
-                if draft_dist is None and vocab_size > 0:
-                    # Keep returned logits full-vocab whenever compact sampling declines
-                    # (e.g. non-finite logits) so host fallback sees true vocab indices.
-                    full_logits = mx.full((1, 1, vocab_size), -1e30, dtype=mx.float32)
-                    c_ids_1d = cand_ids.reshape(-1).astype(mx.int32)
-                    c_vals_1d = logits.reshape(-1).astype(mx.float32)
-                    logits = full_logits.at[0, 0, c_ids_1d].set(c_vals_1d)
+                if draft_dist is None:
+                    import numpy as _np
+                    from .sampling import NonFiniteLogitsError, non_finite_logits_error
+
+                    c_vals_np = _np.asarray(
+                        logits.reshape(-1).astype(mx.float32), dtype=_np.float32
+                    )
+                    if (
+                        c_vals_np.size == 0
+                        or not _np.isfinite(c_vals_np).any()
+                        or _np.isnan(c_vals_np).any()
+                        or _np.isposinf(c_vals_np).any()
+                    ):
+                        raise non_finite_logits_error(
+                            c_vals_np, "nemochonk_draft_program.step"
+                        )
+                    raise NonFiniteLogitsError(
+                        "non-finite or empty compact proposal mass in nemochonk_draft_program.step",
+                        nan_count=int(_np.isnan(c_vals_np).sum()),
+                        inf_count=int(_np.isinf(c_vals_np).sum()),
+                        vocab_size=vocab_size or int(c_vals_np.size),
+                    )
                 elif wants_metrics:
                     # Compute compact top2_margin directly from the already-evaluated shortlist logits
                     # only when an adaptive policy actually requests draft metrics.
@@ -597,6 +612,7 @@ class NemoChonkDraftProgram:
             tok_out_list: list[mx.array] = []
             cids_list: list[mx.array] = []
             cprobs_list: list[mx.array] = []
+            bad_list: list[mx.array] = []
             shortlist = getattr(text_model, "_draft_shortlist_head", None) if use_shortlist else None
 
             with attention_phase("ar_decode"), compiled_step_body():
@@ -646,6 +662,12 @@ class NemoChonkDraftProgram:
                         cids_list.append(c_ids_1d)
                         cprobs_list.append(probs_1d)
                     else:
+                        step_bad = (
+                            mx.any(mx.isnan(c_logits_1d))
+                            | mx.any(c_logits_1d == float("inf"))
+                            | mx.isneginf(mx.max(c_logits_1d))
+                        )
+                        bad_list.append(step_bad)
                         if c_ids_1d is not None:
                             pick_local = mx.argmax(c_logits_1d, axis=-1).astype(mx.int32)
                             tok_i = c_ids_1d[pick_local].astype(mx.int32)
@@ -664,7 +686,8 @@ class NemoChonkDraftProgram:
                 cids_2d = mx.stack(cids_list, axis=0)
                 cprobs_2d = mx.stack(cprobs_list, axis=0)
                 return (toks_1d, cids_2d, cprobs_2d, cur_h, *state_out)
-            return (toks_1d, cur_h, *state_out)
+            bad_1d = mx.stack(bad_list, axis=0)
+            return (toks_1d, bad_1d, cur_h, *state_out)
 
         compiled_fn = mx.compile(draft_rollout)
         while len(self._compiled_programs) >= _MAX_COMPILED:
@@ -769,7 +792,7 @@ class NemoChonkDraftProgram:
             sampler_sig = (0.0, 1.0, 0.0, 0)
             inputs = [hidden_3d, tok_2d, *state_in]
             in_pos = 2
-            out_pos = 2
+            out_pos = 3
         del state_in
 
         fn, host = self._get_rollout_program(
@@ -855,14 +878,16 @@ class NemoChonkDraftProgram:
             toks_1d = outputs[0]
             cids_2d = outputs[1]
             cprobs_2d = outputs[2]
+            bad_1d = None
             last_hidden = outputs[3]
             state_out = outputs[4:]
         else:
             toks_1d = outputs[0]
             cids_2d = None
             cprobs_2d = None
-            last_hidden = outputs[1]
-            state_out = outputs[2:]
+            bad_1d = outputs[1]
+            last_hidden = outputs[2]
+            state_out = outputs[3:]
 
         pos = 0
         for e, n_leaves in zip(entries, leaf_counts):
@@ -885,35 +910,53 @@ class NemoChonkDraftProgram:
                 counter("draft_mtp_calls")
 
         import numpy as _np
-        from .sampling import SparseDistribution
+        from .sampling import (
+            NonFiniteLogitsError,
+            SparseDistribution,
+            non_finite_logits_error,
+        )
 
         toks_list = [int(t) for t in _np.asarray(toks_1d, dtype=_np.int32).tolist()]
         dists: list[Any] = []
-        if return_distributions:
-            if sampled and cids_2d is not None and cprobs_2d is not None:
-                cids_np = _np.asarray(cids_2d, dtype=_np.int64)
-                cprobs_np = _np.asarray(cprobs_2d, dtype=_np.float64)
-                for i in range(n_depth):
-                    row_ids = cids_np[i]
-                    row_p = cprobs_np[i]
-                    pos_mask = _np.isfinite(row_p) & (row_p > 0.0)
-                    if not _np.any(pos_mask):
-                        dists.append(
-                            SparseDistribution(
-                                token_ids=_np.array([toks_list[i]], dtype=_np.int64),
-                                probs=_np.array([1.0], dtype=_np.float64),
-                                vocab_size=vocab_size,
-                            )
+        if sampled and cids_2d is not None and cprobs_2d is not None:
+            cids_np = _np.asarray(cids_2d, dtype=_np.int64)
+            cprobs_np = _np.asarray(cprobs_2d, dtype=_np.float64)
+            for i in range(n_depth):
+                row_ids = cids_np[i]
+                row_p = cprobs_np[i]
+                if not _np.all(_np.isfinite(row_p)):
+                    raise non_finite_logits_error(
+                        row_p, f"nemochonk_draft_program.rollout[step={i}]"
+                    )
+                pos_mask = row_p > 0.0
+                total = float(row_p[pos_mask].sum()) if _np.any(pos_mask) else 0.0
+                if not _np.any(pos_mask) or not _np.isfinite(total) or total <= 0.0:
+                    raise NonFiniteLogitsError(
+                        f"non-finite or empty compact proposal mass in nemochonk_draft_program.rollout[step={i}]",
+                        nan_count=int(_np.isnan(row_p).sum()),
+                        inf_count=int(_np.isinf(row_p).sum()),
+                        vocab_size=vocab_size,
+                    )
+                if return_distributions:
+                    dists.append(
+                        SparseDistribution(
+                            token_ids=row_ids[pos_mask],
+                            probs=row_p[pos_mask],
+                            vocab_size=vocab_size,
                         )
-                    else:
-                        dists.append(
-                            SparseDistribution(
-                                token_ids=row_ids[pos_mask],
-                                probs=row_p[pos_mask],
-                                vocab_size=vocab_size,
-                            )
-                        )
-            else:
+                    )
+            if not return_distributions:
+                dists = [None] * n_depth
+        else:
+            if bad_1d is not None:
+                bad_np = _np.asarray(bad_1d, dtype=_np.bool_)
+                if bool(_np.any(bad_np)):
+                    bad_step = int(_np.flatnonzero(bad_np)[0])
+                    raise NonFiniteLogitsError(
+                        f"non-finite logits in nemochonk_draft_program.rollout[step={bad_step}]",
+                        vocab_size=vocab_size,
+                    )
+            if return_distributions:
                 for tok_v in toks_list:
                     dists.append(
                         SparseDistribution(
@@ -922,8 +965,8 @@ class NemoChonkDraftProgram:
                             vocab_size=vocab_size,
                         )
                     )
-        else:
-            dists = [None] * n_depth
+            else:
+                dists = [None] * n_depth
         return toks_list, dists, last_hidden
 
 

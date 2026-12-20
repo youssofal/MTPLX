@@ -15543,6 +15543,7 @@ def _nemochonk_mtp_on_device_accept(
         q_ids_mx = mx.array(q_ids_np, dtype=mx.int32)
         q_probs_mx = mx.array(q_probs_np, dtype=mx.float32)
         q_tok = mx.sum(mx.where(q_ids_mx == d_ids[:, None], q_probs_mx, zero), axis=-1)
+        q_row_bad = mx.any(~mx.isfinite(q_probs_mx), axis=-1)
     else:
         q_rows_mx: list[mx.array] = []
         for dq in draft_probs[:drafts]:
@@ -15560,13 +15561,19 @@ def _nemochonk_mtp_on_device_accept(
                 q_rows_mx.append(mx.array(np.asarray(dq, dtype=np.float32), dtype=mx.float32))
         q_full = mx.stack(q_rows_mx, axis=0)
         q_tok = q_full[rows_idx, d_ids]
+        q_row_bad = mx.any(~mx.isfinite(q_full), axis=-1)
 
+    draft_q_bad = (~mx.isfinite(q_tok)) | q_row_bad
     ratio = mx.minimum(one, p_tok / mx.maximum(q_tok, eps))
-    alpha_raw = mx.where(q_tok > 0.0, ratio, mx.where(p_tok > 0.0, one, zero))
-    alpha = mx.where(row_bad[:drafts] | (~mx.isfinite(alpha_raw)), zero, alpha_raw)
+    alpha_raw = mx.where(
+        draft_q_bad,
+        zero,
+        mx.where(q_tok > 0.0, ratio, mx.where(p_tok > 0.0, one, zero)),
+    )
+    alpha = mx.where(row_bad[:drafts] | draft_q_bad | (~mx.isfinite(alpha_raw)), zero, alpha_raw)
 
     ua = mx.array([float(v) for v in u_accept], dtype=mx.float32)
-    rejected = row_bad[:drafts] | (ua >= alpha)
+    rejected = row_bad[:drafts] | draft_q_bad | (ua >= alpha)
     positions = mx.arange(drafts, dtype=mx.int32)
     accepted_n = mx.min(mx.where(rejected, positions, mx.array(drafts, dtype=mx.int32)))
     rej_row = mx.minimum(accepted_n, mx.array(drafts - 1, dtype=mx.int32))
@@ -15593,7 +15600,7 @@ def _nemochonk_mtp_on_device_accept(
     else:
         draw_probs = res_probs
     next_tok = _mlx_sample_full_vocab_row(draw_probs, us)
-    mx.eval(accepted_n, next_tok, alpha, row_bad)
+    mx.eval(accepted_n, next_tok, alpha, row_bad, draft_q_bad)
 
     row_bad_list = [bool(v) for v in np.asarray(row_bad, dtype=np.bool_).tolist()]
     if any(row_bad_list):
@@ -15601,6 +15608,19 @@ def _nemochonk_mtp_on_device_accept(
         bad_row_np = np.asarray(logits_f32[bad_idx], dtype=np.float32)
         raise non_finite_logits_error(
             bad_row_np, f"nemochonk_mtp_on_device_accept[row={bad_idx}]"
+        )
+    draft_q_bad_list = [bool(v) for v in np.asarray(draft_q_bad, dtype=np.bool_).tolist()]
+    if any(draft_q_bad_list):
+        bad_idx = draft_q_bad_list.index(True)
+        bad_q_arr = (
+            q_probs_mx[bad_idx]
+            if (all_sparse and q_probs_mx is not None)
+            else q_full[bad_idx]
+        )
+        assert bad_q_arr is not None
+        raise non_finite_logits_error(
+            np.asarray(bad_q_arr, dtype=np.float32),
+            f"nemochonk_mtp_on_device_accept.draft_probs[row={bad_idx}]",
         )
 
     acc_int = int(accepted_n.item())
@@ -15862,6 +15882,7 @@ def resolve_block_drafter_request_lane(
                     block_drafter_has_unbounded_layers as _bd_has_unbounded,
                     block_drafter_weights_bytes as _bd_weights_bytes,
                     plan_unified_admission as _plan_unified,
+                    resolve_nemochonk_draft_head_layout as _resolve_nano_head_layout,
                 )
 
                 _rt_cfg = getattr(rt, "config", None) or getattr(rt, "raw_config", None)
@@ -15873,6 +15894,21 @@ def resolve_block_drafter_request_lane(
                         else 0
                     )
                     if _ram_bytes and _w_bytes > 0:
+                        _rt_model = getattr(rt, "model", None)
+                        _rt_mtp = bool(getattr(rt, "mtp_enabled", False))
+                        _nano_head = _resolve_nano_head_layout(
+                            _rt_cfg,
+                            model=_rt_model,
+                            mtp_enabled=_rt_mtp,
+                        )
+                        _coarse_kwargs = (
+                            {
+                                "include_coarse_draft_vocab": _nano_head.shared_shortlist_active,
+                                "coarse_draft_vocab_bits": _nano_head.shared_shortlist_bits,
+                            }
+                            if _nano_head.is_nemochonk
+                            else {}
+                        )
                         _bd_loaded_bytes = int(
                             getattr(rt, "block_drafter_bytes", 0) or 0
                         ) or None
@@ -15881,6 +15917,8 @@ def resolve_block_drafter_request_lane(
                             drafter_path=drafter_path,
                             loaded_weights_bytes=_bd_loaded_bytes,
                             active=True,
+                            mtp_enabled=_rt_mtp,
+                            model=_rt_model,
                         )
                         _actual_chunk = (
                             int(prefill_chunk_tokens)
@@ -15896,6 +15934,7 @@ def resolve_block_drafter_request_lane(
                             chunk_size=_actual_chunk,
                             block_drafter_bytes=_bd_weights,
                             drafter_path=drafter_path,
+                            **_coarse_kwargs,
                         )
                         if not _bd_adm.admitted:
                             _mtp_adm = _plan_unified(
@@ -15906,6 +15945,7 @@ def resolve_block_drafter_request_lane(
                                 chunk_size=_actual_chunk,
                                 block_drafter_bytes=int(_bd_loaded_bytes or 0),
                                 include_block_drafter_ring=False,
+                                **_coarse_kwargs,
                             )
                             if _mtp_adm.admitted:
                                 _bd_fallback_reason = "block_draft_memory_fallback_mtp"

@@ -615,20 +615,39 @@ def _nemochonk_geometry(config: dict | None) -> dict[str, int | bool] | None:
     mtp_cfg = text.get("mtp") if isinstance(text.get("mtp"), dict) else (
         config.get("mtp") if isinstance(config.get("mtp"), dict) else None
     )
+    raw_top_mtp = text.get("mtp_num_layers", config.get("mtp_num_layers"))
     if mtp_cfg is None:
-        mtp_layers = 0
-        mtp_fp8_kv = False
-        mtp_fp8_idx = True
-        mtp_idx_dim = dsa_idx_dim
+        mtp_layers = max(0, int(raw_top_mtp or 0))
+        mtp_fp8_kv = bool(
+            text.get("mtp_dsa_fp8_kv_cache", config.get("mtp_dsa_fp8_kv_cache", False))
+        )
+        mtp_fp8_idx = bool(
+            text.get("mtp_dsa_fp8_indexer", config.get("mtp_dsa_fp8_indexer", True))
+        )
+        mtp_idx_dim = int(
+            text.get("mtp_dsa_index_head_dim")
+            or config.get("mtp_dsa_index_head_dim")
+            or dsa_idx_dim
+        )
     else:
-        mtp_layers = max(
-            0,
-            int(
+        raw_mtp_layers = (
+            raw_top_mtp
+            if raw_top_mtp is not None
+            else (
                 mtp_cfg.get("n_layers")
                 if mtp_cfg.get("n_layers") is not None
-                else (mtp_cfg.get("num_hidden_layers") or 0)
-            ),
+                else (
+                    mtp_cfg.get("num_hidden_layers")
+                    if mtp_cfg.get("num_hidden_layers") is not None
+                    else (
+                        mtp_cfg.get("num_layers")
+                        if mtp_cfg.get("num_layers") is not None
+                        else 1
+                    )
+                )
+            )
         )
+        mtp_layers = max(0, int(raw_mtp_layers or 0))
         mtp_dsa = mtp_cfg.get("dsa") if isinstance(mtp_cfg.get("dsa"), dict) else {}
         mtp_fp8_kv = bool(mtp_dsa.get("fp8_kv_cache", False))
         mtp_fp8_idx = bool(mtp_dsa.get("fp8_indexer", True))
@@ -1052,8 +1071,14 @@ def coarse_draft_vocab_bytes_from_config(
     if not enabled or not isinstance(config, dict):
         return 0
     text, _ = _resolved_text_config(config)
-    vocab = int(text.get("vocab_size") or 0)
-    hidden = int(text.get("hidden_size") or 0)
+    vocab = int(text.get("vocab_size") or config.get("vocab_size") or 0)
+    hidden = int(
+        text.get("hidden_size")
+        or text.get("dim")
+        or config.get("hidden_size")
+        or config.get("dim")
+        or 0
+    )
     if vocab <= 0 or hidden <= 0:
         return 0
     b = max(1, int(bits))
@@ -1258,15 +1283,294 @@ def _estimate_drafter_dir_resident_bytes(
     return estimated if (parsed_any and estimated > 0) else raw_total
 
 
-def _explicit_q4_draft_head_extra_bytes(config: dict | None) -> int:
+_NEMOCHONK_OUTPUT_KEYS: tuple[str, ...] = (
+    "output.weight",
+    "output",
+    "lm_head",
+    "lm_head.weight",
+    "language_model.lm_head",
+    "language_model.lm_head.weight",
+)
+
+
+@dataclass(frozen=True)
+class NemoChonkDraftHeadLayout:
+    """Single source of truth for Nano output layout, shortlist, and Q4 draft head bytes."""
+
+    is_nemochonk: bool = False
+    output_is_dense: bool = False
+    output_bits: int | None = None
+    output_group_size: int | None = None
+    output_mode: str = "dense"
+    mtp_enabled: bool = False
+    shortlist_env_enabled: bool = False
+    shared_shortlist_active: bool = False
+    shared_shortlist_bytes: int = 0
+    shared_shortlist_bits: int = 4
+    shared_shortlist_group_size: int = 64
+    standalone_q4_head_bytes: int = 0
+
+
+def _lookup_mapping_keys(mapping: Any, keys: tuple[str, ...]) -> tuple[bool, Any]:
+    if not isinstance(mapping, Mapping):
+        return False, None
+    for key in keys:
+        if key in mapping:
+            return True, mapping[key]
+    return False, None
+
+
+def resolve_nemochonk_draft_head_layout(
+    config: dict | None,
+    *,
+    model: Any | None = None,
+    mtp_enabled: bool | None = None,
+    pre_install: bool = False,
+) -> NemoChonkDraftHeadLayout:
+    """Resolve Nano output precision, MTP enablement, shared shortlist, and explicit Q4 head once.
+
+    - Checks live ``model.lm_head`` / ``model._draft_shortlist_head`` when loaded, or
+      ``mtplx_nemochonk_precision["output.weight"]``, generic ``quantization``, and
+      ``hadamard`` metadata before load.
+    - Charges Nano's default 4-bit group-64 ``DraftShortlistLMHead`` (452,984,832 B on
+      262,144 x 3,072) ONCE to the target (shared zero-copy by DFlash2).
+    - Charges an independently built 4-bit projection (e.g. Optimized-Speed Q8 rotated
+      output with ``MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS=4``) to the drafter ONLY, and
+      0 for Bare-Speed whose output is already 4-bit.
+    """
+    if not _is_nemochonk_config(config):
+        return NemoChonkDraftHeadLayout()
+    assert isinstance(config, dict)
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    text_model = getattr(model, "language_model", model) if model is not None else None
+    m_args = getattr(text_model, "args", None) if text_model is not None else None
+
+    tied = bool(
+        text.get(
+            "tie_word_embeddings",
+            text.get(
+                "tied_embeddings",
+                config.get(
+                    "tie_word_embeddings",
+                    config.get(
+                        "tied_embeddings",
+                        getattr(m_args, "tie_word_embeddings", False),
+                    ),
+                ),
+            ),
+        )
+    )
+    vocab_size = int(
+        text.get("vocab_size")
+        or config.get("vocab_size")
+        or getattr(m_args, "vocab_size", 0)
+        or 0
+    )
+    hidden_size = int(
+        text.get("hidden_size")
+        or text.get("dim")
+        or config.get("hidden_size")
+        or config.get("dim")
+        or getattr(m_args, "hidden_size", 0)
+        or 0
+    )
+
+    if not tied and vocab_size >= 65536 and hidden_size > 0 and (hidden_size % 64) == 0:
+        packed_row = (hidden_size * 4 + 7) // 8
+        meta_row = (hidden_size // 64) * 4
+        q4_g64_bytes = vocab_size * (packed_row + meta_row)
+    else:
+        q4_g64_bytes = 0
+
+    if mtp_enabled is not None:
+        mtp_on = bool(mtp_enabled)
+    elif text_model is not None and hasattr(text_model, "mtp"):
+        mtp_on = getattr(text_model, "mtp", None) is not None
+    else:
+        nano_geo = _nemochonk_geometry(config)
+        mtp_on = bool(nano_geo is not None and int(nano_geo["mtp_layers"]) > 0)
+
+    sl_raw = (os.environ.get("MTPLX_NEMOCHONK_DRAFT_SHORTLIST") or "1").strip().lower()
+    sl_env_on = sl_raw not in {"0", "false", "no", "off", "none"}
+
+    output_is_dense = True
+    output_bits: int | None = 16
+    output_group_size: int | None = None
+    output_mode = "dense"
+    shared_bits = 4
+    shared_gs = 64
+
+    live_lm = getattr(text_model, "lm_head", None) if text_model is not None else None
+    if live_lm is not None:
+        has_scales = hasattr(live_lm, "scales") and getattr(live_lm, "scales", None) is not None
+        is_rotated = hasattr(live_lm, "hadamard_in_signs")
+        if has_scales:
+            output_is_dense = False
+            raw_bits = int(getattr(live_lm, "bits", 0) or 0)
+            raw_gs = int(getattr(live_lm, "group_size", 0) or 0)
+            output_bits = raw_bits if raw_bits > 0 else None
+            output_group_size = raw_gs if raw_gs > 0 else None
+            output_mode = str(getattr(live_lm, "mode", "affine") or "affine").lower()
+        elif is_rotated:
+            output_is_dense = False
+            output_bits = 16
+            output_group_size = None
+            output_mode = "rotated_dense"
+        else:
+            is_plain_linear = hasattr(live_lm, "weight") and any(
+                cls.__name__ == "Linear" for cls in type(live_lm).__mro__
+            )
+            output_is_dense = bool(is_plain_linear)
+            output_bits = 16 if output_is_dense else None
+            output_group_size = None
+            output_mode = "dense" if output_is_dense else type(live_lm).__name__.lower()
+
+        if pre_install:
+            shared_shortlist_active = bool(
+                mtp_on and sl_env_on and output_is_dense and q4_g64_bytes > 0
+            )
+            shared_shortlist_bytes = q4_g64_bytes if shared_shortlist_active else 0
+        else:
+            live_sl = getattr(text_model, "_draft_shortlist_head", None)
+            if live_sl is not None:
+                shared_shortlist_active = True
+                shared_bits = int(getattr(live_sl, "bits", 4) or 4)
+                shared_gs = int(getattr(live_sl, "group_size", 64) or 64)
+                live_bytes = sum(
+                    int(getattr(arr, "nbytes", 0) or 0)
+                    for arr in (
+                        getattr(live_sl, "shortlist_weight", None),
+                        getattr(live_sl, "shortlist_scales", None),
+                        getattr(live_sl, "shortlist_biases", None),
+                    )
+                    if arr is not None
+                )
+                shared_shortlist_bytes = (
+                    live_bytes
+                    if live_bytes > 0
+                    else coarse_draft_vocab_bytes_from_config(
+                        config,
+                        bits=shared_bits,
+                        group_size=shared_gs,
+                        enabled=True,
+                    )
+                )
+            else:
+                shared_shortlist_active = False
+                shared_shortlist_bytes = 0
+    else:
+        pmap = (
+            config.get("mtplx_nemochonk_precision")
+            or text.get("mtplx_nemochonk_precision")
+        )
+        found_p, p_spec = _lookup_mapping_keys(pmap, _NEMOCHONK_OUTPUT_KEYS)
+        if found_p and isinstance(p_spec, Mapping):
+            output_is_dense = False
+            output_mode = str(p_spec.get("mode", "affine") or "affine").lower()
+            output_bits = int(p_spec.get("bits", 8) or 8)
+            default_gs = 32 if output_mode in ("mxfp8", "mxfp4") else 64
+            output_group_size = int(p_spec.get("group_size", default_gs) or default_gs)
+        else:
+            quant = (
+                config.get("quantization")
+                or config.get("quantization_config")
+                or text.get("quantization")
+                or text.get("quantization_config")
+            )
+            if isinstance(quant, Mapping):
+                found_q, lm_q = _lookup_mapping_keys(quant, _NEMOCHONK_OUTPUT_KEYS)
+                if found_q and isinstance(lm_q, Mapping):
+                    output_is_dense = False
+                    output_mode = str(
+                        lm_q.get("mode", quant.get("mode", "affine")) or "affine"
+                    ).lower()
+                    output_bits = int(lm_q.get("bits", quant.get("bits", 8)) or 8)
+                    output_group_size = int(
+                        lm_q.get("group_size", quant.get("group_size", 64)) or 64
+                    )
+                elif found_q and lm_q is False:
+                    output_is_dense = True
+                elif isinstance(quant.get("bits"), int):
+                    output_is_dense = False
+                    output_mode = str(quant.get("mode", "affine") or "affine").lower()
+                    output_bits = int(quant["bits"])
+                    output_group_size = int(quant.get("group_size", 64) or 64)
+
+        if output_is_dense:
+            hadamard = config.get("hadamard") or text.get("hadamard")
+            if isinstance(hadamard, Mapping):
+                found_h, _ = _lookup_mapping_keys(
+                    hadamard.get("modules"), _NEMOCHONK_OUTPUT_KEYS
+                )
+                if found_h:
+                    output_is_dense = False
+                    output_mode = "rotated_dense"
+
+        shared_shortlist_active = bool(
+            mtp_on and sl_env_on and output_is_dense and q4_g64_bytes > 0
+        )
+        shared_shortlist_bytes = q4_g64_bytes if shared_shortlist_active else 0
+
+    head_bits_raw = (
+        os.environ.get("MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS") or ""
+    ).strip().lower()
+    want_explicit_q4_head = head_bits_raw in {"4", "q4", "1", "on", "true", "yes"}
+    can_build_standalone_q4 = bool(
+        output_is_dense
+        or (
+            output_mode == "affine"
+            and output_bits is not None
+            and output_bits >= 8
+            and output_group_size in (32, 64)
+        )
+    )
+    standalone_q4_head_bytes = (
+        q4_g64_bytes
+        if (
+            want_explicit_q4_head
+            and q4_g64_bytes > 0
+            and not shared_shortlist_active
+            and can_build_standalone_q4
+        )
+        else 0
+    )
+
+    return NemoChonkDraftHeadLayout(
+        is_nemochonk=True,
+        output_is_dense=output_is_dense,
+        output_bits=output_bits,
+        output_group_size=output_group_size,
+        output_mode=output_mode,
+        mtp_enabled=mtp_on,
+        shortlist_env_enabled=sl_env_on,
+        shared_shortlist_active=shared_shortlist_active,
+        shared_shortlist_bytes=shared_shortlist_bytes,
+        shared_shortlist_bits=shared_bits,
+        shared_shortlist_group_size=shared_gs,
+        standalone_q4_head_bytes=standalone_q4_head_bytes,
+    )
+
+
+def _explicit_q4_draft_head_extra_bytes(
+    config: dict | None,
+    *,
+    mtp_enabled: bool | None = None,
+    model: Any | None = None,
+) -> int:
     """Extra bytes for an explicitly constructed standalone 4-bit draft ``lm_head``.
 
-    Charged ONCE only when ``MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS=4`` requests a
-    dedicated 4-bit head AND no resident shortlist head is already borrowed
-    (avoiding double-charging Nano's ``DraftShortlistLMHead``).
+    Charged ONCE to the drafter only when ``MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS=4``
+    requests a dedicated 4-bit head AND no resident shortlist head is already
+    borrowed (avoiding double-charging Nano's ``DraftShortlistLMHead``) AND the
+    output layout supports 4-bit conversion (e.g. dense or >=8-bit affine, never
+    already-4-bit Bare-Speed).
     """
     if not isinstance(config, dict):
         return 0
+    if _is_nemochonk_config(config):
+        return resolve_nemochonk_draft_head_layout(
+            config, model=model, mtp_enabled=mtp_enabled
+        ).standalone_q4_head_bytes
     raw = (os.environ.get("MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS") or "").strip().lower()
     if raw not in {"4", "q4", "1", "on", "true", "yes"}:
         return 0
@@ -1277,16 +1581,6 @@ def _explicit_q4_draft_head_extra_bytes(config: dict | None) -> int:
     hidden_size = int(text.get("hidden_size") or text.get("dim") or config.get("hidden_size") or 0)
     if vocab_size < 65536 or hidden_size <= 0 or (hidden_size % 64) != 0:
         return 0
-    if _is_nemochonk_config(config):
-        sl_raw = (os.environ.get("MTPLX_NEMOCHONK_DRAFT_SHORTLIST") or "1").strip().lower()
-        sl_on = sl_raw not in {"0", "false", "no", "off", "none"}
-        quant = config.get("quantization") or config.get("quantization_config") or {}
-        lm_quant = None
-        if isinstance(quant, dict):
-            lm_quant = quant.get("lm_head") or quant.get("output") or quant.get("language_model.lm_head")
-        if sl_on and lm_quant is None and not isinstance(quant.get("bits") if isinstance(quant, dict) else None, int):
-            # Dense BF16/FP16 Nano borrows DraftShortlistLMHead zero-copy.
-            return 0
     packed = vocab_size * ((hidden_size * 4 + 7) // 8)
     scales_biases = 2 * vocab_size * (hidden_size // 64) * 2
     return packed + scales_biases
@@ -1468,6 +1762,8 @@ def block_drafter_weights_bytes(
     drafter_path: str | os.PathLike[str] | None = None,
     loaded_weights_bytes: int | None = None,
     active: bool = True,
+    mtp_enabled: bool | None = None,
+    model: Any | None = None,
 ) -> int:
     """Resident weight bytes ONLY (charged once across all lanes) for a block drafter."""
     if not active:
@@ -1475,7 +1771,9 @@ def block_drafter_weights_bytes(
     if loaded_weights_bytes is not None and int(loaded_weights_bytes) > 0:
         return int(loaded_weights_bytes)
     family = _block_drafter_family_from_config(config)
-    extra_head = _explicit_q4_draft_head_extra_bytes(config)
+    extra_head = _explicit_q4_draft_head_extra_bytes(
+        config, mtp_enabled=mtp_enabled, model=model
+    )
     if drafter_path is not None:
         try:
             root = Path(drafter_path).expanduser()
@@ -1500,6 +1798,8 @@ def block_drafter_memory_bytes(
     ring_kv_bytes: int = BLOCK_DRAFTER_RING_KV_BYTES,
     context_len: int | None = None,
     chunk_size: int = 2048,
+    mtp_enabled: bool | None = None,
+    model: Any | None = None,
 ) -> int:
     """Resident bytes for an active DFlash2 / block drafter (weights + ring KV).
 
@@ -1521,6 +1821,8 @@ def block_drafter_memory_bytes(
             drafter_path=drafter_path,
             loaded_weights_bytes=loaded_weights_bytes,
             active=True,
+            mtp_enabled=mtp_enabled,
+            model=model,
         )
         ring = block_drafter_ring_bytes(
             config, context_len=int(context_len), drafter_path=drafter_path
@@ -1535,7 +1837,9 @@ def block_drafter_memory_bytes(
     if loaded_weights_bytes is not None and int(loaded_weights_bytes) > 0:
         return int(loaded_weights_bytes) + ring
     family = _block_drafter_family_from_config(config)
-    extra_head = _explicit_q4_draft_head_extra_bytes(config)
+    extra_head = _explicit_q4_draft_head_extra_bytes(
+        config, mtp_enabled=mtp_enabled, model=model
+    )
     if drafter_path is not None:
         try:
             root = Path(drafter_path).expanduser()
@@ -2594,6 +2898,7 @@ def bank_dynamic_ceiling(
     ceiling = (
         plan.usable_bytes
         - plan.model_weights_bytes
+        - int(getattr(plan, "coarse_draft_vocab_bytes", 0))
         - int(getattr(plan, "block_drafter_bytes", 0))
         - reserve
         - max(0, int(working_set_bytes))
@@ -3146,20 +3451,56 @@ def plan_unified_admission(
         else gdn_undo_snapshot_bytes_from_config(config, compute_mode=mode, speculative=use_undo)
     )
 
-    use_coarse = (
-        meta["has_coarse_draft_vocab"]
-        if include_coarse_draft_vocab is None
-        else bool(include_coarse_draft_vocab)
+    nano_head = resolve_nemochonk_draft_head_layout(
+        config,
+        mtp_enabled=meta["has_mtp"],
     )
-    coarse_bits = (
-        int(meta["coarse_draft_vocab_bits"])
-        if coarse_draft_vocab_bits is None
-        else int(coarse_draft_vocab_bits)
-    )
+    if include_coarse_draft_vocab is None:
+        if meta["has_coarse_draft_vocab"]:
+            use_coarse = True
+            coarse_bits = (
+                int(meta["coarse_draft_vocab_bits"])
+                if coarse_draft_vocab_bits is None
+                else int(coarse_draft_vocab_bits)
+            )
+            coarse_gs = int(meta["coarse_draft_vocab_group_size"])
+        elif nano_head.shared_shortlist_active:
+            use_coarse = True
+            coarse_bits = (
+                int(nano_head.shared_shortlist_bits)
+                if coarse_draft_vocab_bits is None
+                else int(coarse_draft_vocab_bits)
+            )
+            coarse_gs = int(nano_head.shared_shortlist_group_size)
+        else:
+            use_coarse = False
+            coarse_bits = (
+                int(meta["coarse_draft_vocab_bits"])
+                if coarse_draft_vocab_bits is None
+                else int(coarse_draft_vocab_bits)
+            )
+            coarse_gs = int(meta["coarse_draft_vocab_group_size"])
+    else:
+        use_coarse = bool(include_coarse_draft_vocab)
+        default_bits = (
+            int(nano_head.shared_shortlist_bits)
+            if nano_head.is_nemochonk and not meta["has_coarse_draft_vocab"]
+            else int(meta["coarse_draft_vocab_bits"])
+        )
+        coarse_bits = (
+            default_bits
+            if coarse_draft_vocab_bits is None
+            else int(coarse_draft_vocab_bits)
+        )
+        coarse_gs = (
+            int(nano_head.shared_shortlist_group_size)
+            if nano_head.is_nemochonk and not meta["has_coarse_draft_vocab"]
+            else int(meta["coarse_draft_vocab_group_size"])
+        )
     coarse_vocab_bytes = coarse_draft_vocab_bytes_from_config(
         config,
         bits=coarse_bits,
-        group_size=int(meta["coarse_draft_vocab_group_size"]),
+        group_size=coarse_gs,
         enabled=use_coarse,
     )
 
@@ -3221,7 +3562,10 @@ def plan_unified_admission(
             bd_active = True
         elif resolved_drafter_path is not None or drafter_spec is not None:
             resolved_bd_bytes = block_drafter_weights_bytes(
-                config, drafter_path=resolved_drafter_path, active=True
+                config,
+                drafter_path=resolved_drafter_path,
+                active=True,
+                mtp_enabled=meta["has_mtp"],
             )
             bd_active = resolved_bd_bytes > 0
         else:

@@ -2565,3 +2565,559 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
         assert tuple(taps_out[0].shape) == (1, 3, args_r.hidden_size)
         assert tuple(taps_out[1].shape) == (1, 3, args_r.hidden_size)
     monkeypatch.delenv("MTPLX_NEMOCHONK_DFLASH_TAP_MODE", raising=False)
+
+
+# ---------------------------------------------------------------------------
+# J. Round 3 Review Closures (Shared Shortlist Pricing, MTP NaN Guard, Tap Env)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_p1_shared_shortlist_and_opt_speed_q4_head_admission_boundaries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """P1 #1: single-source Nano output/shortlist layout + exact R3 admission boundaries."""
+    from mtplx import block_draft as bd_pkg, engine_session, generation, memory_plan as mp
+    from mtplx.sampling import SamplerConfig
+
+    monkeypatch.delenv("MTPLX_NEMOCHONK_DRAFT_SHORTLIST", raising=False)
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS", raising=False)
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_BITS", raising=False)
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_GROUP_SIZE", raising=False)
+
+    expected_shortlist_bytes = 452_984_832  # 262,144 x 3,072 4-bit g64 (402,653,184 + 50,331,648)
+    wt_bf16 = 1_843_440_128
+    wt_q4 = 780_773_888
+    opt_quality_files = 63_290_582_542
+    opt_speed_files = 59_262_241_004
+
+    base_nano_cfg: dict[str, Any] = {
+        "model_type": "nemochonk",
+        "dim": 3072,
+        "vocab_size": 262144,
+        "head_dim": 256,
+        "n_kv_heads": 1,
+        "max_position_embeddings": 1_048_576,
+        "hybrid_layer_pattern": (
+            "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+        ),
+        "dsa": {"n_heads": 4, "head_dim": 128, "topk": 2048, "fp8_kv_cache": True, "fp8_indexer": True},
+        "gdp": {
+            "n_qk_heads": 24,
+            "n_v_heads": 24,
+            "qk_head_dim": 128,
+            "v_head_dim": 64,
+            "conv_kernel_size": 4,
+            "num_householder": 3,
+        },
+        "mtp": {
+            "n_layers": 1,
+            "depth": 3,
+            "dsa": {"n_heads": 4, "head_dim": 128, "topk": 2048, "fp8_kv_cache": False, "fp8_indexer": True},
+        },
+        "quantization": {
+            "block_size_in": 32,
+            "block_size_out": 1,
+            "qdynamic_act": True,
+            "qformat_act": "fp8_e4m3",
+            "qformat_weight": "fp8_e4m3",
+        },
+    }
+    opt_speed_cfg = {
+        **base_nano_cfg,
+        "hidden_size": 3072,
+        "mtplx_nemochonk_precision": {
+            "output.weight": {
+                "bits": 8,
+                "group_size": 64,
+                "hadamard_block": 32,
+                "mode": "affine",
+                "sign_mode": "sandwich",
+                "sign_seed": "nemochonk:h32:output",
+            }
+        },
+    }
+    bare_speed_cfg = {
+        **base_nano_cfg,
+        "hidden_size": 3072,
+        "mtplx_nemochonk_precision": {
+            "output.weight": {
+                "bits": 4,
+                "group_size": 64,
+                "hadamard_block": 32,
+                "mode": "affine",
+                "sign_mode": "sandwich",
+                "sign_seed": "nemochonk:h32:output",
+            }
+        },
+    }
+
+    # 1. Shared helper resolves all 3 Nano pack layouts + shortlist/Q4 head charges cleanly.
+    assert mp.coarse_draft_vocab_bytes_from_config(base_nano_cfg, bits=4) == expected_shortlist_bytes
+    lay_oq = mp.resolve_nemochonk_draft_head_layout(base_nano_cfg, mtp_enabled=True)
+    assert lay_oq.output_is_dense is True
+    assert lay_oq.shared_shortlist_active is True
+    assert lay_oq.shared_shortlist_bytes == expected_shortlist_bytes
+    assert lay_oq.standalone_q4_head_bytes == 0
+
+    monkeypatch.setenv("MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS", "4")
+    # Opt-Quality borrows shared shortlist zero-copy -> never double-charged on drafter!
+    lay_oq_q4 = mp.resolve_nemochonk_draft_head_layout(base_nano_cfg, mtp_enabled=True)
+    assert lay_oq_q4.shared_shortlist_bytes == expected_shortlist_bytes
+    assert lay_oq_q4.standalone_q4_head_bytes == 0
+    # Opt-Speed (8-bit rotated output) has no shared shortlist; explicit Q4 head charges drafter only!
+    lay_os_q4 = mp.resolve_nemochonk_draft_head_layout(opt_speed_cfg, mtp_enabled=True)
+    assert lay_os_q4.output_is_dense is False
+    assert lay_os_q4.output_bits == 8
+    assert lay_os_q4.shared_shortlist_active is False
+    assert lay_os_q4.shared_shortlist_bytes == 0
+    assert lay_os_q4.standalone_q4_head_bytes == expected_shortlist_bytes
+    # Bare-Speed (already 4-bit output) cannot take Q4 conversion -> 0 on both target & drafter!
+    lay_bs_q4 = mp.resolve_nemochonk_draft_head_layout(bare_speed_cfg, mtp_enabled=True)
+    assert lay_bs_q4.output_is_dense is False
+    assert lay_bs_q4.output_bits == 4
+    assert lay_bs_q4.shared_shortlist_bytes == 0
+    assert lay_bs_q4.standalone_q4_head_bytes == 0
+    # Opt-Quality with shortlist explicitly disabled charges standalone Q4 head to drafter only.
+    monkeypatch.setenv("MTPLX_NEMOCHONK_DRAFT_SHORTLIST", "0")
+    lay_oq_nosl_q4 = mp.resolve_nemochonk_draft_head_layout(base_nano_cfg, mtp_enabled=True)
+    assert lay_oq_nosl_q4.shared_shortlist_bytes == 0
+    assert lay_oq_nosl_q4.standalone_q4_head_bytes == expected_shortlist_bytes
+    monkeypatch.delenv("MTPLX_NEMOCHONK_DRAFT_SHORTLIST", raising=False)
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS", raising=False)
+
+    # Post-load live model with _draft_shortlist_head reports exact live bytes even if env changes.
+    live_stub = SimpleNamespace(
+        lm_head=nn.Linear(64, 65536, bias=False),
+        _draft_shortlist_head=SimpleNamespace(
+            bits=4,
+            group_size=64,
+            shortlist_weight=mx.zeros((65536, 8), dtype=mx.uint32),
+            shortlist_scales=mx.zeros((65536, 1), dtype=mx.bfloat16),
+            shortlist_biases=mx.zeros((65536, 1), dtype=mx.bfloat16),
+        ),
+    )
+    monkeypatch.setenv("MTPLX_NEMOCHONK_DRAFT_SHORTLIST", "0")
+    lay_live = mp.resolve_nemochonk_draft_head_layout(base_nano_cfg, model=live_stub, mtp_enabled=True)
+    assert lay_live.shared_shortlist_active is True
+    assert lay_live.shared_shortlist_bytes == 65536 * (32 + 2 + 2)
+    monkeypatch.delenv("MTPLX_NEMOCHONK_DRAFT_SHORTLIST", raising=False)
+
+    # Synthetic drafter dir matching real Nano DFlash2 geometry (4 sliding 4096 + 1 unbounded).
+    fake_drafter = tmp_path / "nano_dflash2"
+    fake_drafter.mkdir()
+    (fake_drafter / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["DFlash2DraftModel"],
+                "hidden_size": 3072,
+                "num_hidden_layers": 5,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "vocab_size": 262144,
+                "dflash_config": {
+                    "block_size": 16,
+                    "target_layer_ids": [0, 9, 19, 29, 39],
+                    "layer_types": [
+                        "sliding_attention",
+                        "sliding_attention",
+                        "sliding_attention",
+                        "sliding_attention",
+                        "full_attention",
+                    ],
+                    "sliding_window": 4096,
+                    "tap_mode": "block_readout",
+                    "selector_top_k": 32,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _fake_est(_root: pathlib.Path, *, family: str) -> int:
+        bits_raw = (os.environ.get("MTPLX_BLOCK_DRAFTER_BITS") or "").strip().lower()
+        return wt_q4 if bits_raw == "4" else wt_bf16
+
+    sampler = SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
+    boundaries = [
+        # (name, cfg, file_bytes, ram_gib, env_overrides, ctx, exp_proj, exp_usable, exp_shared, exp_bd)
+        (
+            "opt_quality_bf16_96g_786k",
+            base_nano_cfg,
+            opt_quality_files,
+            96,
+            {},
+            786_432,
+            77_745_255_438,
+            77_309_411_328,
+            expected_shortlist_bytes,
+            wt_bf16,
+        ),
+        (
+            "opt_quality_q4_96g_852k",
+            base_nano_cfg,
+            opt_quality_files,
+            96,
+            {"MTPLX_BLOCK_DRAFTER_BITS": "4"},
+            851_968,
+            77_372_814_350,
+            77_309_411_328,
+            expected_shortlist_bytes,
+            wt_q4,
+        ),
+        (
+            "opt_speed_bf16_q4head_92g_872k",
+            opt_speed_cfg,
+            opt_speed_files,
+            92,
+            {"MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS": "4"},
+            872_448,
+            74_538_948_332,
+            74_088_185_856,
+            0,
+            wt_bf16 + expected_shortlist_bytes,
+        ),
+    ]
+
+    with (
+        patch.object(mp, "_estimate_drafter_dir_resident_bytes", side_effect=_fake_est),
+        patch.object(bd_pkg, "resolve_block_drafter_path", return_value=fake_drafter),
+        patch.object(generation, "_effective_prefill_ram_bytes", side_effect=lambda: int(os.environ["MTPLX_MEMORY_BUDGET"])),
+    ):
+        for _label, cfg_i, files_i, ram_gib, env_i, ctx_i, exp_proj, exp_usable, exp_shared, exp_bd in boundaries:
+            with patch.dict(
+                os.environ,
+                {
+                    **env_i,
+                    "MTPLX_MEMORY_BUDGET": str(ram_gib * mp.GIB),
+                },
+                clear=False,
+            ), patch.object(engine_session, "model_weights_bytes", return_value=files_i):
+                bd_est = mp.block_drafter_weights_bytes(
+                    cfg_i, drafter_path=fake_drafter, active=True, mtp_enabled=True
+                )
+                assert bd_est == exp_bd
+                adm_bd = mp.plan_unified_admission(
+                    total_ram_bytes=ram_gib * mp.GIB,
+                    model_profile=cfg_i,
+                    model_weights_bytes=files_i,
+                    context_len=ctx_i,
+                    chunk_size=generation._prefill_chunk_size(ctx_i),
+                    block_drafter_bytes=bd_est,
+                    drafter_path=fake_drafter,
+                    include_block_drafter_ring=True,
+                )
+                adm_mtp = mp.plan_unified_admission(
+                    total_ram_bytes=ram_gib * mp.GIB,
+                    model_profile=cfg_i,
+                    model_weights_bytes=files_i,
+                    context_len=ctx_i,
+                    chunk_size=generation._prefill_chunk_size(ctx_i),
+                    block_drafter_bytes=0,
+                    drafter_path=fake_drafter,
+                    include_block_drafter_ring=False,
+                )
+                assert adm_bd.total_projected_peak_bytes == exp_proj
+                assert adm_bd.usable_engine_bytes == exp_usable
+                assert adm_bd.coarse_draft_vocab_bytes == exp_shared
+                assert adm_bd.block_drafter_bytes == exp_bd
+                assert adm_bd.admitted is False
+                # MTP alone still fits while keeping the target shortlist charged once!
+                assert adm_mtp.coarse_draft_vocab_bytes == exp_shared
+                assert adm_mtp.admitted is True
+
+                rt_stub = SimpleNamespace(
+                    model_path=tmp_path,
+                    backend_id="nemochonk",
+                    model=SimpleNamespace(args=ModelArgs.from_dict(cfg_i)),
+                    config=cfg_i,
+                    mtp_enabled=True,
+                    block_drafter_bytes=0,
+                )
+                dec_pre = generation.resolve_block_drafter_request_lane(
+                    rt_stub,
+                    prompt_len=ctx_i - 128,
+                    max_tokens=128,
+                    speculation_mode="auto",
+                    mode="mtp",
+                    sampler=sampler,
+                )
+                assert dec_pre.active is False
+                assert dec_pre.executed_speculation_mode == "mtp"
+                assert dec_pre.fallback_reason == "block_draft_memory_fallback_mtp"
+
+                rt_stub.block_drafter_bytes = exp_bd
+                dec_post = generation.resolve_block_drafter_request_lane(
+                    rt_stub,
+                    prompt_len=ctx_i - 128,
+                    max_tokens=128,
+                    speculation_mode="auto",
+                    mode="mtp",
+                    sampler=sampler,
+                )
+                assert dec_post.active is False
+                assert dec_post.executed_speculation_mode == "mtp"
+                assert dec_post.fallback_reason == "block_draft_memory_fallback_mtp"
+
+    # Server plan_memory + bank_dynamic_ceiling deduct shared shortlist once.
+    plan_no_sl = mp.plan_memory(
+        total_ram_bytes=128 * mp.GIB,
+        model_weights_bytes=opt_quality_files,
+        kv_bytes_per_token=5_280,
+        fixed_cache_bytes=28_409_856,
+        model_max_context=1_048_576,
+    )
+    plan_with_sl = mp.plan_memory(
+        total_ram_bytes=128 * mp.GIB,
+        model_weights_bytes=opt_quality_files,
+        coarse_draft_vocab_bytes=expected_shortlist_bytes,
+        kv_bytes_per_token=5_280,
+        fixed_cache_bytes=28_409_856,
+        model_max_context=1_048_576,
+    )
+    assert plan_with_sl.coarse_draft_vocab_bytes == expected_shortlist_bytes
+    assert (
+        plan_no_sl.bank_idle_max_bytes - plan_with_sl.bank_idle_max_bytes
+        == expected_shortlist_bytes
+    )
+    assert (
+        mp.bank_dynamic_ceiling(plan_no_sl, 0) - mp.bank_dynamic_ceiling(plan_with_sl, 0)
+        == expected_shortlist_bytes
+    )
+
+
+def test_r3_p1_mtp_draft_nan_finite_guard_rollout_step_and_accept() -> None:
+    """P1 #2: NaN in MTP norm raises NonFiniteLogitsError at d=3 and d=1; malformed q rejected."""
+    from mtplx import generation
+    from mtplx.nemochonk_draft_program import NemoChonkDraftProgram
+    from mtplx.sampling import NonFiniteLogitsError, SamplerConfig, SparseDistribution
+
+    args = _tiny_nano_args(
+        pattern="M-*E", vocab_size=256, mtp_layers=1, experts_format="mxfp4"
+    )
+    model = _make_random_nano(args, seed=911, dtype=mx.bfloat16)
+    shortlist = model.install_draft_shortlist_head(bits=4, group_size=64, shortlist_k=64)
+    mx.eval(model.parameters(), shortlist.parameters())
+
+    rt = SimpleNamespace(model=model, backend_id="nemochonk")
+    dp = NemoChonkDraftProgram(rt, native=False)
+    sampled_cfg = SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
+    greedy_cfg = SamplerConfig(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0)
+    h0 = (mx.random.normal((1, 1, args.hidden_size)) * 0.2).astype(mx.bfloat16)
+
+    def _seed_cache() -> list[Any]:
+        c = model.make_mtp_cache()
+        _ = model.mtp_forward(h0, mx.array([[1]], dtype=mx.int32), mtp_cache=c, return_hidden=True)
+        mx.eval(*c[0].state_leaves)
+        return c
+
+    # 1. Healthy baseline: greedy point mass and sampled depth=3/depth=1 remain 100% green.
+    c_ok = _seed_cache()
+    res_g = dp.rollout(h0, 2, c_ok, 3, draft_sampler=greedy_cfg, return_distributions=True)
+    assert res_g is not None
+    toks_g, dists_g, _ = res_g
+    assert len(toks_g) == 3
+    assert all(
+        isinstance(d, SparseDistribution) and d.probability(t) == 1.0
+        for d, t in zip(dists_g, toks_g)
+    )
+    res_s = dp.rollout(
+        h0, 2, _seed_cache(), 3, draft_sampler=sampled_cfg, uniforms=[0.2, 0.5, 0.8], return_distributions=True
+    )
+    assert res_s is not None and len(res_s[0]) == 3
+    step_ok = dp.step(h0, 2, _seed_cache(), draft_sampler=sampled_cfg, return_distribution=True)
+    assert step_ok is not None and isinstance(step_ok[2], SparseDistribution)
+
+    # 2a. Runtime NaN hidden input through ALREADY-compiled dp must raise NonFiniteLogitsError.
+    h_nan = h0.at[0, 0, 0].add(mx.array(float("nan"), dtype=h0.dtype))
+    mx.eval(h_nan)
+    with pytest.raises(NonFiniteLogitsError):
+        dp.rollout(
+            h_nan, 2, _seed_cache(), 3, draft_sampler=sampled_cfg, uniforms=[0.2, 0.5, 0.8], return_distributions=True
+        )
+    with pytest.raises(NonFiniteLogitsError):
+        dp.rollout(h_nan, 2, _seed_cache(), 3, draft_sampler=greedy_cfg, return_distributions=True)
+    with pytest.raises(NonFiniteLogitsError):
+        dp.step(h_nan, 2, _seed_cache(), draft_sampler=sampled_cfg, return_distribution=True)
+
+    # 2b. Inject a single NaN into MTP final norm only (target trunk stays 100% finite),
+    #     matching the R3 server fault-injection replay.
+    target_logits = model(mx.array([[3, 9, 1, 5]], dtype=mx.int32))
+    assert bool(mx.all(mx.isfinite(target_logits)).item())
+    w_norm = model.mtp.mtp_norm.weight
+    model.mtp.mtp_norm.weight = w_norm.at[0].add(mx.array(float("nan"), dtype=w_norm.dtype))
+    mx.eval(model.mtp.mtp_norm.weight)
+    rt_fault = SimpleNamespace(model=model, backend_id="nemochonk")
+    dp_fault = NemoChonkDraftProgram(rt_fault, native=False)
+
+    # Depth=3 sampled rollout must raise NonFiniteLogitsError (never point-mass token 0!).
+    with pytest.raises(NonFiniteLogitsError):
+        dp_fault.rollout(
+            h0, 2, _seed_cache(), 3, draft_sampler=sampled_cfg, uniforms=[0.2, 0.5, 0.8], return_distributions=True
+        )
+    # Depth=3 greedy rollout must also raise NonFiniteLogitsError.
+    with pytest.raises(NonFiniteLogitsError):
+        dp_fault.rollout(h0, 2, _seed_cache(), 3, draft_sampler=greedy_cfg, return_distributions=True)
+    # Depth=1 compact step must raise NonFiniteLogitsError cleanly (NOT AttributeError on .at.set!).
+    with pytest.raises(NonFiniteLogitsError):
+        dp_fault.step(h0, 2, _seed_cache(), draft_sampler=sampled_cfg, return_distribution=True)
+
+    # 3. Malformed dense draft probabilities (NaN, +inf, -inf) must raise NonFiniteLogitsError
+    #    in _nemochonk_mtp_on_device_accept BEFORE the <= 0 ratio fallback branch!
+    good_logits = mx.array([[0.0, 1.0, 2.0], [0.0, 1.0, 2.0]], dtype=mx.float32)
+    for bad_val in (float("nan"), float("inf"), -float("inf")):
+        with pytest.raises(NonFiniteLogitsError):
+            generation._nemochonk_mtp_on_device_accept(
+                good_logits,
+                [1],
+                [np.array([0.0, bad_val, 1.0], dtype=np.float32)],
+                sampled_cfg,
+                [0.5],
+                0.5,
+                need_bonus=True,
+            )
+    # Valid partially masked target row remains usable.
+    acc_ok, corr_ok, bonus_ok, alphas_ok = generation._nemochonk_mtp_on_device_accept(
+        mx.array([[0.0, 0.0, -float("inf")], [0.0, 1.0, -float("inf")]], dtype=mx.float32),
+        [1],
+        [SparseDistribution.one_hot(1, 3)],
+        sampled_cfg,
+        [0.5],
+        0.5,
+        need_bonus=True,
+    )
+    assert acc_ok in (0, 1) and len(alphas_ok) == 1
+    assert (corr_ok is not None) or (bonus_ok is not None)
+
+
+def test_r3_item3_dflash_tap_mode_env_precedence_cache_isolation_and_drafted_tokens(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """Item #3: env overrides spec.tap_mode, caches isolate modes in-process, drafted_tokens exact."""
+    from mtplx import nax_detect
+    from mtplx.block_draft import serve_loop as bd_serve_loop
+    from mtplx.block_draft.chain import Sampler
+    from mtplx.block_draft.model import BlockDrafter
+    from mtplx.block_draft.spec import spec_from_config
+    from mtplx.models.nemochonk import nemochonk_reference_mode, resolve_nemochonk_dflash_tap_mode
+    from tests.test_v33_n8_nemochonk_dflash2 import _nano_dflash2_config
+
+    # 1. Env override precedence over explicit spec.tap_mode while leaving unset default intact.
+    monkeypatch.delenv("MTPLX_NEMOCHONK_DFLASH_TAP_MODE", raising=False)
+    assert resolve_nemochonk_dflash_tap_mode() == "block_readout"
+    assert resolve_nemochonk_dflash_tap_mode("block_readout") == "block_readout"
+    assert resolve_nemochonk_dflash_tap_mode("final_readout") == "final_readout"
+    monkeypatch.setenv("MTPLX_NEMOCHONK_DFLASH_TAP_MODE", "stream_mean")
+    assert resolve_nemochonk_dflash_tap_mode("block_readout") == "stream_mean"
+    monkeypatch.setenv("MTPLX_NEMOCHONK_DFLASH_TAP_MODE", "invalid_tap_mode")
+    with pytest.raises(ValueError):
+        resolve_nemochonk_dflash_tap_mode("block_readout")
+    monkeypatch.delenv("MTPLX_NEMOCHONK_DFLASH_TAP_MODE", raising=False)
+
+    # 2. In-process back-to-back generate_block_draft on the SAME rt (WITHOUT clearing caches!)
+    #    with spec.tap_mode == "block_readout" honors MTPLX_NEMOCHONK_DFLASH_TAP_MODE, isolates
+    #    compiled verify keys, and reports honest drafted_tokens = rounds * (verify_width - 1).
+    args = _tiny_nano_args(
+        pattern="M-*E", vocab_size=256, mtp_layers=1, experts_format="mxfp4"
+    )
+    model = _make_random_nano(args, seed=726, dtype=mx.bfloat16)
+    shortlist = model.install_draft_shortlist_head(bits=4, group_size=64, shortlist_k=64)
+    mx.eval(model.parameters(), shortlist.parameters())
+
+    d_cfg = _nano_dflash2_config(
+        vocab_size=256, block_size=16, target_layer_ids=[0, 1], num_target_layers=2
+    )
+    d_cfg["dflash_config"]["selector_top_k"] = 32
+    d_cfg["dflash_config"]["tap_mode"] = "block_readout"
+    drafter = BlockDrafter(spec_from_config(d_cfg))
+    drafter.update(
+        tree_unflatten(
+            [
+                (k, (mx.random.normal(v.shape) * 0.1).astype(mx.bfloat16) if v.ndim > 1 else v.astype(mx.bfloat16))
+                for k, v in tree_flatten(drafter.parameters())
+            ]
+        )
+    )
+    mx.eval(drafter.parameters())
+
+    rt = SimpleNamespace(
+        model=model,
+        backend_id="nemochonk",
+        make_cache=model.make_cache,
+        tokenizer=SimpleNamespace(decode=lambda toks, **kw: "decoded"),
+        model_path=tmp_path,
+    )
+    with (
+        patch.object(bd_serve_loop, "load_block_drafter", return_value=drafter),
+        patch.object(nax_detect, "nax_available", return_value=False),
+    ):
+        drafter_rt = bd_serve_loop.load_or_cached_block_drafter(rt, tmp_path)
+
+    seen_verify_keys: list[tuple[Any, Any]] = []
+
+    class _StubVerifySite:
+        _geometries: dict[Any, Any] = {}
+        last_decline: str | None = None
+
+        def declined(self) -> bool:
+            return False
+
+        def quiet_start(self, committed: int, family: Any) -> bool:
+            return False
+
+        def plan(self, geometry: Any, *, quiet: bool = False, family: Any = None, **_kw: Any) -> bool:
+            seen_verify_keys.append((family, geometry))
+            return False
+
+    stub_site = _StubVerifySite()
+    sampler = Sampler(temperature=1.0, top_k=0, top_p=1.0, min_p=0.005)
+    monkeypatch.setenv("MTPLX_BLOCK_DRAFT_WIDTH", "6")
+    with (
+        nemochonk_reference_mode(),
+        patch.object(bd_serve_loop, "_gpu_native_verify_device_ready", return_value=True),
+        patch.object(bd_serve_loop, "_verify_site", return_value=stub_site),
+    ):
+        monkeypatch.setenv("MTPLX_NEMOCHONK_DFLASH_TAP_MODE", "block_readout")
+        res_br = bd_serve_loop.generate_block_draft(
+            rt,
+            [4, 9, 14, 19],
+            drafter_rt=drafter_rt,
+            sampler=sampler,
+            max_tokens=9,
+            seed=42,
+            stop_token_ids=(),
+            native_verify=True,
+        )
+        monkeypatch.setenv("MTPLX_NEMOCHONK_DFLASH_TAP_MODE", "stream_mean")
+        res_sm = bd_serve_loop.generate_block_draft(
+            rt,
+            [4, 9, 14, 19],
+            drafter_rt=drafter_rt,
+            sampler=sampler,
+            max_tokens=9,
+            seed=42,
+            stop_token_ids=(),
+            native_verify=True,
+        )
+
+    assert res_br.extra["tap_capture_mode"] == "block_readout"
+    assert res_sm.extra["tap_capture_mode"] == "stream_mean"
+    # Verify width 6 => 5 drafts/round (NOT block_size=16 => 15 drafts/round).
+    assert res_br.block_size == 16
+    assert res_br.rounds > 0 and res_sm.rounds > 0
+    assert res_br.extra["drafted_tokens"] == res_br.rounds * 5
+    assert res_sm.extra["drafted_tokens"] == res_sm.rounds * 5
+    # Both modes ran on the SAME rt without cache clearing and stored distinct compiled keys!
+    comp_cache = getattr(rt, "_mtplx_block_draft_compiled_programs", {})
+    modes_in_compiled_keys = {k[3] for k in comp_cache}
+    assert {"block_readout", "stream_mean"}.issubset(modes_in_compiled_keys)
+    # ReplaySite block_draft.verify family/geometry keys isolate modes too!
+    modes_in_site_families = {fam[2] for fam, _geom in seen_verify_keys}
+    geoms_by_mode = {fam[2]: geom for fam, geom in seen_verify_keys}
+    assert {"block_readout", "stream_mean"}.issubset(modes_in_site_families)
+    assert geoms_by_mode["block_readout"] != geoms_by_mode["stream_mean"]
+    assert res_br.compiled_verify_rounds == res_br.rounds
+    assert res_sm.compiled_verify_rounds == res_sm.rounds
+    assert res_br.eager_verify_rounds == 0 and res_sm.eager_verify_rounds == 0
+    monkeypatch.delenv("MTPLX_NEMOCHONK_DFLASH_TAP_MODE", raising=False)
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFT_WIDTH", raising=False)

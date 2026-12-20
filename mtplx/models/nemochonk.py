@@ -3844,24 +3844,25 @@ NEMOCHONK_DFLASH_TAP_MODES: frozenset[str] = frozenset(
 def resolve_nemochonk_dflash_tap_mode(explicit: str | None = None) -> str:
     """Resolve active Nano DFlash2 tap mode (default ``block_readout``).
 
-    Honors an explicit argument first, then diagnostic env
-    ``MTPLX_NEMOCHONK_DFLASH_TAP_MODE`` when set to one of
-    ``NEMOCHONK_DFLASH_TAP_MODES``.
+    Honors diagnostic env ``MTPLX_NEMOCHONK_DFLASH_TAP_MODE`` first when
+    explicitly set to one of ``NEMOCHONK_DFLASH_TAP_MODES`` (so in-process
+    probes override a drafter spec's declared ``tap_mode``), then ``explicit``,
+    and defaults to ``"block_readout"`` when unset.
     """
-    if explicit is not None:
-        norm = str(explicit).strip().lower()
-        if norm in NEMOCHONK_DFLASH_TAP_MODES:
-            return norm
-        raise ValueError(
-            f"Unsupported NemoChonk DFlash2 tap_mode={explicit!r}; "
-            f"expected one of {sorted(NEMOCHONK_DFLASH_TAP_MODES)}"
-        )
     env_raw = (os.environ.get("MTPLX_NEMOCHONK_DFLASH_TAP_MODE") or "").strip().lower()
     if env_raw:
         if env_raw in NEMOCHONK_DFLASH_TAP_MODES:
             return env_raw
         raise ValueError(
             f"Unsupported MTPLX_NEMOCHONK_DFLASH_TAP_MODE={env_raw!r}; "
+            f"expected one of {sorted(NEMOCHONK_DFLASH_TAP_MODES)}"
+        )
+    if explicit is not None:
+        norm = str(explicit).strip().lower()
+        if norm in NEMOCHONK_DFLASH_TAP_MODES:
+            return norm
+        raise ValueError(
+            f"Unsupported NemoChonk DFlash2 tap_mode={explicit!r}; "
             f"expected one of {sorted(NEMOCHONK_DFLASH_TAP_MODES)}"
         )
     return "block_readout"

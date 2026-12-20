@@ -6264,6 +6264,8 @@ class ServerState:
                     drafter_path=_plan_bd_path,
                     loaded_weights_bytes=_plan_bd_loaded,
                     active=True,
+                    mtp_enabled=bool(getattr(self.runtime, "mtp_enabled", False)),
+                    model=getattr(self.runtime, "model", None),
                 )
                 _plan_inputs["block_drafter_ring_bytes_per_token"] = _bd_ring_pt
                 _plan_inputs["block_drafter_ring_fixed_bytes"] = _bd_ring_fixed
@@ -6277,16 +6279,29 @@ class ServerState:
                     drafter_path=_plan_bd_path,
                     loaded_weights_bytes=_plan_bd_loaded,
                     active=True,
+                    mtp_enabled=bool(getattr(self.runtime, "mtp_enabled", False)),
+                    model=getattr(self.runtime, "model", None),
                 )
         if getattr(self.runtime, "backend_id", None) == "nemochonk":
             from mtplx.memory_plan import (
                 gdn_state_bytes_from_config as _plan_gdp_state_from_config,
+                resolve_nemochonk_draft_head_layout as _plan_nano_head_layout,
             )
 
+            _nano_plan_cfg = _plan_model_config or getattr(self.runtime, "config", None)
             _plan_inputs["fixed_cache_bytes"] = int(
-                _plan_gdp_state_from_config(_plan_model_config)
+                _plan_gdp_state_from_config(_nano_plan_cfg)
             )
             _plan_inputs["kv_quantization"] = "off"
+            _nano_head = _plan_nano_head_layout(
+                _nano_plan_cfg,
+                model=getattr(self.runtime, "model", None),
+                mtp_enabled=bool(getattr(self.runtime, "mtp_enabled", False)),
+            )
+            if _nano_head.shared_shortlist_bytes > 0:
+                _plan_inputs["coarse_draft_vocab_bytes"] = int(
+                    _nano_head.shared_shortlist_bytes
+                )
         if getattr(self.runtime, "backend_id", None) == "inkling2_loop":
             # Its block drafter keeps one growing KV. Each sliding visit keeps its own ring.
             draft = self.runtime.draft_footprint
@@ -28970,7 +28985,10 @@ def _admission_geometry(
         ),
         flat_transient_bytes=flat,
         attention_kv_copy_bytes_per_token=int(getattr(plan, "attention_kv_copy_bytes_per_token", 0) or 0),
-        weights_bytes=int(getattr(plan, "model_weights_bytes", 0) or 0),
+        weights_bytes=(
+            int(getattr(plan, "model_weights_bytes", 0) or 0)
+            + int(getattr(plan, "coarse_draft_vocab_bytes", 0) or 0)
+        ),
         resident_bytes_per_token=resident,
         resident_fixed_bytes=fixed,
         prefill_fixed_bytes=prefill_fixed,
@@ -39441,6 +39459,12 @@ def _init_v3_scheduler_adapter(
             _profile_bd_bytes = int(
                 getattr(_plan_for_profile, "block_drafter_bytes", 0) or 0
             )
+        _plan_coarse_bytes = int(
+            getattr(_plan_for_profile, "coarse_draft_vocab_bytes", 0) or 0
+        )
+        _is_nano_profile = (
+            getattr(getattr(state, "runtime", None), "backend_id", None) == "nemochonk"
+        )
         mem_profile = ModelMemoryProfile(
             config=cfg,
             model_weights_bytes=weights,
@@ -39448,6 +39472,8 @@ def _init_v3_scheduler_adapter(
             kv_layout=kv_layout.wire_name,
             profile_digest=profile_digest,
             has_mtp=bool(getattr(getattr(state, "runtime", None), "mtp_enabled", False)),
+            has_coarse_draft_vocab=bool(_plan_coarse_bytes > 0),
+            coarse_draft_vocab_bits=(4 if (_is_nano_profile and _plan_coarse_bytes > 0) else 3),
             block_drafter_bytes=_profile_bd_bytes,
             drafter_path=(
                 str(_bd_path_for_profile)
