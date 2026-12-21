@@ -65,6 +65,7 @@ from mtplx.hf_loader import (
     resolve_model_path,
     safe_model_name,
     scrub_transfer_marker_for_restored,
+    use_system_trust_store,
 )
 from mtplx.version import __version__ as ENGINE_VERSION
 
@@ -526,6 +527,7 @@ def fetch_models_manifest(url: str | None = None) -> dict[str, Any] | None:
     callers fall back to the Hub or report unknown.
     """
 
+    use_system_trust_store()
     target = url or models_manifest_url()
     try:
         request = urllib.request.Request(
@@ -725,6 +727,8 @@ def check_model_updates(
 ) -> list[ModelUpdateStatus]:
     """Compare every tracked cached pack against its published revision."""
 
+    # Metadata clients must inherit system trust before their SSL context is cached.
+    use_system_trust_store()
     if manifest == "auto":
         manifest = fetch_models_manifest()
     rows: list[ModelUpdateStatus] = []
@@ -880,6 +884,8 @@ def update_cached_model(
     remote revisions match.
     """
 
+    # Waiting until pull_model() is too late for the metadata requests below.
+    use_system_trust_store()
     normalized_repairs = normalize_repair_files(repair_files)
     repair_set = set(normalized_repairs)
     repo_id = repo_id_from_model_ref(model_ref) or model_ref

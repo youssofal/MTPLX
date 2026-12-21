@@ -3131,8 +3131,8 @@ def use_system_trust_store() -> dict[str, Any]:
     keychain and not in ``certifi``, so every download fails verification
     while curl works (#495). ``truststore`` hands verification to the system
     (Security.framework on macOS), which is what pip has done since 24.2. It
-    is used when it is installed and never required: MTPLX does not depend on
-    it, so nothing changes for anyone who has not installed it.
+    is installed by default on macOS and remains optional on other platforms.
+    If it is unavailable, the existing Python trust configuration is retained.
 
     Deliberately not done: building a CA bundle from ``security
     find-certificate``. That dumps every certificate in a keychain whatever

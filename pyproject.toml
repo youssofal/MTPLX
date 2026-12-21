@@ -19,6 +19,8 @@ authors = [{name = "Youssof Altoukhi", email = "business@youssofal.com"}]
 dependencies = [
   "fastapi>=0.136",
   "huggingface-hub>=0.36",
+  # Use macOS keychain trust for managed corporate CAs in app and CLI downloads.
+  "truststore>=0.10.5; sys_platform == 'darwin'",
   # Structured output (json_schema, json_object, strict tool calls) is a core
   # serving feature across the Mac app, Homebrew, and pip installs. Keeping
   # llguidance only in [server] caused `brew upgrade mtplx` and plain
