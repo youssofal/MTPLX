@@ -20,6 +20,7 @@ certificates an administrator marked as untrusted.
 
 from __future__ import annotations
 
+import json
 import ssl
 import sys
 import types
@@ -100,6 +101,62 @@ def test_the_operating_systems_trust_store_is_used_when_truststore_is_installed(
 
     assert first["active"] is True and second["active"] is True
     assert calls == ["inject"], "injecting twice would stack SSLContext patches"
+
+
+@pytest.mark.parametrize("operation", ["check", "update"])
+@pytest.mark.parametrize("manifest", ["auto", None, {"schema": 1, "models": {}}])
+@pytest.mark.parametrize("system_trust", [True, False])
+def test_model_updates_initialize_trust_before_metadata(
+    monkeypatch, fresh_trust_state, tmp_path, operation, manifest, system_trust
+):
+    from mtplx import model_updates
+
+    calls = _fake_truststore(monkeypatch)
+    if not system_trust:
+        monkeypatch.setenv("MTPLX_SYSTEM_TRUST", "0")
+    expected_calls = ["inject"] if system_trust else []
+    pack = tmp_path / "owner--pack"
+    pack.mkdir()
+    (pack / "config.json").write_text("{}")
+    (pack / hf_loader.SOURCE_MARKER_FILE).write_text(
+        json.dumps({"repo_id": "owner/pack", "resolved_sha": "old"})
+    )
+
+    def fetch_manifest():
+        assert calls == expected_calls, "manifest request must respect system trust"
+
+    class MetadataReached(Exception):
+        pass
+
+    def query_snapshot(*args, **kwargs):
+        assert calls == expected_calls, "Hub client must respect system trust"
+        raise MetadataReached
+
+    monkeypatch.setattr(model_updates, "fetch_models_manifest", fetch_manifest)
+    monkeypatch.setattr(model_updates, "_query_repo_snapshot", query_snapshot)
+    with pytest.raises(MetadataReached):
+        if operation == "check":
+            model_updates.check_model_updates(cache_dir=tmp_path, manifest=manifest)
+        else:
+            model_updates.update_cached_model(
+                "owner/pack", cache_dir=tmp_path, manifest=manifest
+            )
+
+
+def test_manifest_fetch_initializes_system_trust(monkeypatch, fresh_trust_state):
+    import io
+
+    from mtplx import model_updates
+
+    calls = _fake_truststore(monkeypatch)
+    manifest = {"schema": 1, "models": {}}
+
+    def urlopen(*args, **kwargs):
+        assert calls == ["inject"], "standalone manifest fetch must use system trust"
+        return io.BytesIO(json.dumps(manifest).encode())
+
+    monkeypatch.setattr(model_updates.urllib.request, "urlopen", urlopen)
+    assert model_updates.fetch_models_manifest() == manifest
 
 
 def test_without_the_package_nothing_changes(monkeypatch, fresh_trust_state):
