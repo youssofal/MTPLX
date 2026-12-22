@@ -2821,6 +2821,10 @@ def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
     ctx_int = max(0, int(ctx or 0))
     gen = _prefill_watchdog_gpu_gen() if _watchdog_prefill_enabled() else 0
     if 0 < gen <= 14:
+        if ctx_int >= 196608:
+            # 512 still trips the M2 watchdog near the full window (#422);
+            # 256 passed reliably at 180K and 262K on M2 Ultra.
+            return 256
         if ctx_int >= 98304:
             return 512
         if ctx_int >= 65536:
@@ -3000,8 +3004,12 @@ def _prefill_chunk_size(context_tokens: int | None = None) -> int:
             else _sustained_prefill_layout(context_tokens)
         )
         if layout == "contiguous_dense_decode":
-            return max(1, _env_int("MTPLX_PREFILL_CHUNK_SIZE_DENSE", _DEFAULT_PREFILL_CHUNK_ROWS))
-        return max(1, _env_int("MTPLX_PREFILL_CHUNK_SIZE_REPAGE", _DEFAULT_PREFILL_CHUNK_ROWS))
+            width = max(1, _env_int("MTPLX_PREFILL_CHUNK_SIZE_DENSE", _DEFAULT_PREFILL_CHUNK_ROWS))
+        else:
+            width = max(1, _env_int("MTPLX_PREFILL_CHUNK_SIZE_REPAGE", _DEFAULT_PREFILL_CHUNK_ROWS))
+        # The layout widths are a plan, not a hardware ceiling: the sustained
+        # stamp (2,048) used to bypass the watchdog step-down below entirely.
+        return min(width, _auto_default_prefill_chunk_size(context_tokens))
     try:
         return max(1, int(raw))
     except ValueError:
