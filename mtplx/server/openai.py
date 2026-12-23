@@ -38504,14 +38504,15 @@ class _Qwen4BatchedExecutionDriver:
 
     def _v3_slot_prompt_bank_keys(
         self, slot: Any, *, slot_state: Any = None
-    ) -> list[int]:
+    ) -> Sequence[int]:
         if slot is None:
             return []
         if slot_state is not None:
             vision = slot_state.extra.get("vision")
             if vision is not None and getattr(vision, "keys", None):
                 return [int(t) for t in vision.keys]
-        raw = [int(t) for t in (getattr(slot, "prompt_ids", ()) or ())]
+        # One object for all questions about this prompt: the bank then compares it with each chat once.
+        raw = as_token_tuple(getattr(slot, "prompt_ids", ()) or ())
         if not raw:
             return []
         meta = getattr(slot, "metadata", None) or {}
@@ -38535,6 +38536,38 @@ class _Qwen4BatchedExecutionDriver:
 
         return bool(_near_prefix_restore_enabled() and block_prefix_restore_enabled())
 
+    def _ram_restore_plan(
+        self, bank: Any, slot: Any, keys: Sequence[int], *, near_prefix: bool
+    ) -> dict[str, Any] | None:
+        """What a restore of ``keys`` for ``slot`` would take from RAM. None: this bank cannot say."""
+        plan_fn = getattr(bank, "restore_plan", None)
+        if not callable(plan_fn):
+            return None
+        asked = {"near_prefix": near_prefix, "require_mtp_history": False, **self._session_bank_identity(slot)}
+        rt = getattr(self.state, "runtime", None)
+        if rt is not None:
+            asked["model_path"] = str(getattr(rt, "model_path", "") or "")
+            asked["mtp_enabled"] = bool(getattr(rt, "mtp_enabled", True))
+            asked["runtime"] = rt
+        try:
+            return plan_fn(keys, **{k: v for k, v in asked.items() if _callable_accepts_keyword(plan_fn, k)}) or {}
+        except Exception:
+            LOGGER.warning("Qwen4 group: the saved chats could not say what they hold of a prompt", exc_info=True)
+            return {}
+
+    def saved_prefix_tokens(self, slot: Any) -> int:
+        """Tokens of the prompt a restore would find in RAM right now."""
+        from mtplx.batching.v3_scheduler import _slot_cache_bypassed
+
+        if _slot_cache_bypassed(slot.metadata):
+            return 0
+        keys = self._v3_slot_prompt_bank_keys(slot)
+        plan = self._ram_restore_plan(
+            self._resolve_session_bank(slot), slot, keys, near_prefix=self._v3_near_prefix_restore_allowed()
+        )
+        saved = int((plan or {}).get("reuse_tokens") or 0)
+        return 0 if self._v3_boundary_inside_image(keys, saved) else saved
+
     def _resolve_slot_validated_donor_keys(
         self, bank: Any, slot: Any, *, slot_state: Any = None
     ) -> set[tuple[int, ...]]:
@@ -38549,24 +38582,8 @@ class _Qwen4BatchedExecutionDriver:
         identity = self._session_bank_identity(slot)
         sid_str = identity.get("session_id")
         near_allowed = self._v3_near_prefix_restore_allowed()
-        plan_fn = getattr(bank, "restore_plan", None)
-        if callable(plan_fn):
-            plan_kw: dict[str, Any] = {
-                "near_prefix": near_allowed,
-                "require_mtp_history": False,
-                **identity,
-            }
-            if rt is not None:
-                plan_kw["model_path"] = str(getattr(rt, "model_path", "") or "")
-                plan_kw["mtp_enabled"] = bool(getattr(rt, "mtp_enabled", True))
-                plan_kw["runtime"] = rt
-            filtered_kw = {
-                k: v for k, v in plan_kw.items() if _callable_accepts_keyword(plan_fn, k)
-            }
-            try:
-                plan = plan_fn(keys, **filtered_kw) or {}
-            except Exception:
-                plan = {}
+        plan = self._ram_restore_plan(bank, slot, keys, near_prefix=near_allowed)
+        if plan is not None:
             for k in plan.get("keys") or ():
                 donor_keys.add(tuple(int(t) for t in k))
             source = plan.get("source")
@@ -38596,28 +38613,8 @@ class _Qwen4BatchedExecutionDriver:
                 accepted = getattr(session, "committed_token_ids", ()) or ()
                 if len(accepted) > n and tuple(int(t) for t in accepted[:n]) == tuple(keys):
                     accepted_tuple = tuple(int(t) for t in accepted)
-                    if callable(plan_fn):
-                        retry_kw: dict[str, Any] = {
-                            "near_prefix": False,
-                            "require_mtp_history": False,
-                            **identity,
-                        }
-                        if rt is not None:
-                            retry_kw["model_path"] = str(getattr(rt, "model_path", "") or "")
-                            retry_kw["mtp_enabled"] = bool(getattr(rt, "mtp_enabled", True))
-                            retry_kw["runtime"] = rt
-                        filtered_retry = {
-                            k: v
-                            for k, v in retry_kw.items()
-                            if _callable_accepts_keyword(plan_fn, k)
-                        }
-                        try:
-                            retry_src = (plan_fn(accepted_tuple, **filtered_retry) or {}).get("source")
-                        except Exception:
-                            retry_src = None
-                        if retry_src is not None and tuple(getattr(retry_src, "token_ids", ()) or ()) == accepted_tuple:
-                            donor_keys.add(accepted_tuple)
-                    else:
+                    retry = self._ram_restore_plan(bank, slot, accepted_tuple, near_prefix=False)
+                    if retry is None or tuple(getattr(retry.get("source"), "token_ids", ()) or ()) == accepted_tuple:
                         donor_keys.add(accepted_tuple)
         # AR exact boundary retry donor.
         find_ar = getattr(bank, "exact_boundary_ram_candidate", None)
@@ -43363,7 +43360,7 @@ class _Qwen4BatchedExecutionDriver:
                     and len(slot.prompt_ids) >= 1
                     and cow_cand_len < int(slot.prompt_len)
                 ):
-                    keys = vision.keys if vision is not None else list(slot.prompt_ids)
+                    keys = vision.keys if vision is not None else as_token_tuple(slot.prompt_ids)
                     request = slot.metadata.get("request_observability") or {}
                     can_peek_session = (
                         bool(identity["session_id"])
@@ -43992,17 +43989,12 @@ class _Qwen4BatchedExecutionDriver:
         return None
 
     @staticmethod
-    def _layer_slices(holder: dict[str, Any], context: Any) -> Any:
-        """Where this reader's forwards pause. Kept between chunks: it knows what a layer costs."""
+    def _layer_slices(context: Any) -> Any:
+        """Where this reader's next forward pauses."""
         from mtplx.batching.layer_slices import LayerSlices
 
-        slices = holder.get("layer_slices")
-        if slices is None:
-            budget_s = getattr(context, "read_budget_s", None)
-            if budget_s is None:
-                return None
-            slices = holder["layer_slices"] = LayerSlices(budget_s)
-        return slices
+        costs = getattr(context, "read_costs", None)
+        return LayerSlices(context.read_budget_s, costs) if costs is not None else None
 
     @staticmethod
     def _restore_held_writers(context: Any, seconds: float) -> bool:
@@ -44160,7 +44152,7 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.generation import _PrefillCoverage, _record_process_prefill_steps
 
         batch_coverage = _PrefillCoverage()
-        slices = self._layer_slices(compute_items[0]["slot_state"].extra, compute_items[0]["context"])
+        slices = self._layer_slices(compute_items[0]["context"])
         with attention_phase("prefill"):
             with sliced_by(slices), batch_coverage.forward():
                 logits_by_span = yield from self.model.forward_packed_prefill(
@@ -44457,7 +44449,7 @@ class _Qwen4BatchedExecutionDriver:
             with (
                 rows_scope,
                 (vision.scope() if vision is not None else nullcontext()),
-                sliced_by(self._layer_slices(slot_state.extra, context)),
+                sliced_by(self._layer_slices(context)),
                 coverage.forward(),
             ):
                 # Only a chunk that somebody samples or banks from needs the vocabulary head.
@@ -45870,9 +45862,9 @@ class _ServerV3SchedulerHooks:
         return bool(getattr(_SERIAL_V3_YIELD_TLS, "in_yield", False)) and self.suspended_solo_unread <= 0
 
     @property
-    def prompt_layers(self) -> int:
-        """Layers a prompt chunk can pause between."""
-        return len(self.qwen4_driver.model.layers) if self.qwen4_driver is not None else 1
+    def prompt_layers(self) -> tuple[float, ...]:
+        """The layers a prompt chunk can pause after, each by what it probably costs. Empty: it cannot pause."""
+        return self.qwen4_driver.lm.model.prompt_layers if self.qwen4_driver is not None else ()
 
     @property
     def suspended_solo_session_id(self) -> str | None:
@@ -45935,6 +45927,9 @@ class _ServerV3SchedulerHooks:
             if callable(fn):
                 return bool(fn(slot))
         return False
+
+    def saved_prefix_tokens(self, slot: Any) -> int:
+        return self.qwen4_driver.saved_prefix_tokens(slot) if self.qwen4_driver is not None else 0
 
     def dense_cow_handoff_fits(self, slot: Any) -> bool:
         if self.qwen4_driver is not None:
@@ -56599,7 +56594,7 @@ def _run_v3_scheduler_generation_dispatched(
     roles = request_observability.get("request_message_roles")
     spec = V3RequestSpec(
         request_id=req_id,
-        prompt_ids=tuple(int(t) for t in prompt_ids),
+        prompt_ids=as_token_tuple(prompt_ids),
         max_tokens=max(1, int(response_max)),
         verify_width=verify_width,
         priority=_v3_request_priority_for_kwargs(kwargs),
@@ -58122,6 +58117,9 @@ def _run_generation_steps(
             # check when the forwards are done.
             _outer_prefill_callback = prefill_callback
 
+            def _unread() -> int:
+                return max(0, len(prompt_ids) - (prefill_system_guard.tokens_done or 0))
+
             def _yield_after_read(
                 elapsed_s: float,
                 *,
@@ -58144,17 +58142,19 @@ def _run_generation_steps(
                     live_decode_sink=_active_yield_sinks["live"],
                     route_tape_sink=_active_yield_sinks["tape"],
                     prefill_elapsed_s=elapsed_s,
-                    prefill_remaining=max(0, len(prompt_ids) - (prefill_system_guard.tokens_done or 0)),
+                    prefill_remaining=_unread(),
                     solo_session_id=session_id,
                 )
 
-            # A solo prompt pauses between layers while the group writes. The pause is a full
-            # turn for the group, taken inside this prompt's own forward.
+            # A solo prompt pauses between layers while the group writes, or while a shorter prompt
+            # waits there. The pause is a full turn for the group, inside this prompt's own forward.
             from mtplx.batching.layer_slices import LayerSlices, sliced_by
 
             _v3_scheduler = getattr(getattr(state, "v3_scheduler", None), "scheduler", None)
             _layer_slices = (
-                LayerSlices(_v3_scheduler.read_budget_s, turn=_yield_after_read)
+                LayerSlices(
+                    lambda: _v3_scheduler.read_budget_s(_unread()), _v3_scheduler.read_costs, turn=_yield_after_read
+                )
                 if _v3_scheduler is not None and not stream_mode
                 else None
             )

@@ -199,6 +199,18 @@ def attention_phase(phase: str | None) -> Iterator[None]:
         _ATTENTION_PHASE.reset(token)
 
 
+@contextmanager
+def prefill_paused() -> Iterator[None]:
+    """Others run while a prompt forward waits between two layers. Its evaluated half needs no buffer rule."""
+    from .engine import buffer_limits as _buffer_limits
+
+    _buffer_limits.prefill_exit()
+    try:
+        yield
+    finally:
+        _buffer_limits.prefill_enter()
+
+
 _BUFFER_LIMITS: list = []
 
 

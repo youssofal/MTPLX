@@ -16,7 +16,7 @@ import pytest
 
 from mtplx.batching import layer_slices
 from mtplx.batching.admission import Qwen4PagedCapacity
-from mtplx.batching.layer_slices import LayerSlices, run_to_end, sliced_by
+from mtplx.batching.layer_slices import LayerCosts, LayerSlices, run_to_end, sliced_by
 from mtplx.batching.state import RequestPhase
 from mtplx.batching.v3_scheduler import (
     Qwen4ConcurrentBatchCoordinator,
@@ -73,11 +73,10 @@ class Machine:
             batched_decode_fn=self.driver.batched_decode_fn,
             free_slot_state_fn=self.driver.free_slot_state_fn,
         )
-        self.coordinator.prompt_layers = 40  # so that a chunk is as wide as on the real model
+        self.coordinator.prompt_layers = (1.0,) * 40  # so that a chunk is as wide as on the real model
+        self.coordinator.saved_prefix_tokens = self.driver.saved_prefix_tokens
         self.sched = V3ContinuousScheduler(
-            config=V3SchedulerConfig(
-                max_lanes=32, prefill_chunk_tokens=width, enable_cow_prefix=False, enable_prefix_coalescing=False
-            ),
+            config=V3SchedulerConfig(max_lanes=32, prefill_chunk_tokens=width),
             hooks=self.coordinator,
             clock=lambda: self.now,
             release_slot_fn=self.driver.release_slot,
@@ -138,11 +137,11 @@ class Machine:
             session_id=name, hidden_variant="post_norm", mtp_history_policy="cycle",
         )
 
-    def ask(self, name, ids, out=4, on_token=None):
+    def ask(self, name, ids, out=4, on_token=None, shared=None):
         self.sent[name] = []
         return self.sched.submit(
             V3RequestSpec(
-                request_id=name, prompt_ids=tuple(ids), max_tokens=out, verify_width=1,
+                request_id=name, prompt_ids=tuple(ids), max_tokens=out, verify_width=1, shared_prefix_tokens=shared,
                 metadata={
                     "session_id": name,
                     "token_callback": on_token or (lambda tokens: self.sent[name].append(self.now)),
@@ -230,6 +229,33 @@ def test_cached_agents_that_return_together_do_not_wait_for_each_other(machine):
     assert max(max(gaps(m.sent[f"a{i}"])) for i in range(6)) <= 0.110
 
 
+def test_agents_with_the_same_saved_start_read_their_own_parts_together(machine):
+    m = machine(width=2048, restore_s=0.005)
+    rules = prompt(2, 300)
+    m.writer()
+    m.save("rules", rules)
+    slots = [m.ask(f"a{i}", rules + prompt(10 + i, 200), shared=300) for i in range(4)]
+    m.finish(*slots)
+    assert m.forwards[1:] == [4 * 200]
+    assert max(gaps(m.sent["writer"])) <= 0.110
+
+
+def test_a_few_new_tokens_do_not_wait_for_another_agents_long_read(machine):
+    m = machine(width=2048, restore_s=0.005)
+    rules, history = prompt(2, 300), prompt(4, 400)
+    m.writer()
+    m.save("rules", rules)
+    m.save("short", rules + history)
+    long = m.ask("long", rules + prompt(3, 1500), shared=300)
+    m.run(lambda: m.sched._reads_in_flight)
+    arrived = m.now
+    short = m.ask("short", rules + history + prompt(5, 30), shared=300)
+    m.finish(short, long)
+    assert short.known_uncached_tokens == 30
+    assert m.sent["short"][0] - arrived <= 0.250
+    assert m.sent["short"][0] < m.sent["long"][0]
+
+
 def test_a_row_of_restores_does_not_add_up_to_one_long_pause(machine):
     m = machine(restore_s=0.018, round_s=0.100)
     m.writer()
@@ -279,6 +305,25 @@ def test_a_slow_mac_gets_to_read_what_it_has_restored(machine):
     for i in range(8):
         m.save(f"a{i}", prompt(20 + i, 80))
     m.finish(*[m.ask(f"a{i}", prompt(20 + i, 80) + prompt(60 + i, 20), out=2) for i in range(8)])
+
+
+def test_two_newcomers_with_different_prompts_read_one_after_the_other_beside_a_writer(machine):
+    """The shorter one first and at full share, then the longer one. Their shared read pauses like any other."""
+
+    def waits(writing):
+        m = machine(round_s=0.030)
+        if writing:
+            m.writer()
+        arrived = m.now
+        slots = m.ask("long", prompt(3, 3000), out=2), m.ask("short", prompt(2, 1200), out=2)
+        m.finish(*slots)
+        return m.sent["short"][0] - arrived, m.sent["long"][0] - arrived, m.sent.get("writer", ())
+
+    short_alone, long_alone, _ = waits(writing=False)
+    short, long, written = waits(writing=True)
+    assert short < long
+    assert short <= 2.0 * short_alone and long <= 2.0 * long_alone
+    assert max(gaps(written)) <= 0.100
 
 
 # ------------------------------------------------------------- A cancelled agent stays away
@@ -484,16 +529,14 @@ def test_a_solo_prompt_counts_its_own_kernels_once_and_nobody_elses(monkeypatch)
 
     def forward():
         slices = layer_slices.current_slices()
-        slices.begin(64, ["layer"] * 4)
+        slices.begin(64, [1.0] * 4)
         for index in range(4):
             stats["calls"] += 1
             if slices.ends_at(index):
-                slices.close()
-                yield
-                slices.reopen()
+                yield from slices.pause()
 
     coverage = _PrefillCoverage()
-    with sliced_by(LayerSlices(lambda: 1e-9, turn=the_group_writes)), coverage.forward():
+    with sliced_by(LayerSlices(lambda: 1e-9, LayerCosts(1e-6), turn=the_group_writes)), coverage.forward():
         run_to_end(forward())
     assert stats["calls"] == 4 + 3 * 5
     assert coverage.routes["gdn_wide_recurrence"]["calls"] == 4

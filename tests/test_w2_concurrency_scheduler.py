@@ -103,7 +103,7 @@ class VirtualClock:
 class DeterministicV3Hooks:
     """Pure-CPU test hooks verifying RoundContext isolation, batch widths, and timing."""
 
-    prompt_layers = 40
+    prompt_layers = (1.0,) * 40
 
     def __init__(
         self,

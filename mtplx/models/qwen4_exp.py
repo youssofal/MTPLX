@@ -16805,8 +16805,14 @@ class Qwen4ExpTextModel(nn.Module):
         slices = current_slices()
         if slices is None or current_attention_phase() != "prefill" or in_compiled_step_body():
             return None
-        slices.begin(rows, [layer.is_linear for layer in self.layers])
+        slices.begin(rows, self.prompt_layers)
         return slices
+
+    @property
+    def prompt_layers(self) -> tuple[float, ...]:
+        """What each layer of a prompt chunk probably costs: an attention layer about two recurrent ones."""
+
+        return tuple(1.0 if layer.is_linear else 2.0 for layer in self.layers)
 
     def _maybe_extend_hc_batched_verify(self, dtype: Any, total_rows: int) -> None:
         if (
@@ -17030,9 +17036,7 @@ class Qwen4ExpTextModel(nn.Module):
                             taps[index] = h
                     if pause:
                         mx.eval(h, *_midloop_state_arrays(cache[slices.first : index + 1]))
-                        slices.close()
-                        yield
-                        slices.reopen()
+                        yield from slices.pause()
                     elif midloop_flush:
                         flush_fn = mx.eval if midloop_sync else mx.async_eval
                         flush_fn(
@@ -17166,9 +17170,7 @@ class Qwen4ExpTextModel(nn.Module):
                     state_arrs.extend(_midloop_state_arrays(c[first : index + 1]))
                 if pause:
                     mx.eval(h, *state_arrs)
-                    slices.close()
-                    yield
-                    slices.reopen()
+                    yield from slices.pause()
                 else:
                     (mx.eval if midloop_sync else mx.async_eval)(h, *state_arrs)
         if pending is not None:
