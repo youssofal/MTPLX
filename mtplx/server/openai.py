@@ -36207,7 +36207,9 @@ class _Qwen4ConcurrencyGate:
             # only HTTP/dashboard counts exceed 1 (e.g. an overlapping CPU-fast-path
             # title call or a background aux call entering enter_background()), wait
             # up to wait_s so transient aux calls finish without demoting DFlash2.
-            if self.waiting > 0 or _has_confirmed_peer():
+            # A logit bias, a repetition penalty or min_p enters alone too: the shared rounds
+            # apply them compiled and draft, the solo lane writes plainly, stepped by Python.
+            if kwargs.get("client_controls") or self.waiting > 0 or _has_confirmed_peer():
                 self.active_v3 += 1
                 self._cond.notify_all()
                 return True

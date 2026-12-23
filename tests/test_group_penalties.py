@@ -194,6 +194,8 @@ def test_the_words_in_a_group_are_those_of_the_stream_alone(name, plain) -> None
     for one in (group, alone):
         one.join(4, plain=plain, sampler=sampler)
         one.streams[4][0].extra["stop_token_ids"] = set()
+        # At a temperature a drafted word also depends on how many drafts its round had.
+        one.driver._choose_mtp_depth_locked = lambda states, slots, most: most
     want = _word_by_word(alone, 4, 40)
     group.rounds(rounds)
     alone.rounds(rounds)
@@ -206,6 +208,7 @@ def test_the_words_in_a_group_are_those_of_the_stream_alone(name, plain) -> None
     apart = _Group()
     for sid in (1, 2, 3):
         apart.join(sid)
+    apart.driver._choose_mtp_depth_locked = lambda states, slots, most: most
     apart.rounds(rounds)
     assert {sid: group.said[sid] for sid in (1, 2, 3)} == apart.said
     if not plain:  # one round for all four, not two
@@ -227,3 +230,18 @@ def test_every_stream_of_a_group_can_have_penalties(streams) -> None:
         want = _word_by_word(alone, sid, 40)
         if streams > 8:
             assert group.said[sid] == want[:len(group.said[sid])]
+
+
+def test_an_agent_alone_with_a_bias_or_min_p_takes_the_shared_rounds() -> None:
+    """Its own lane writes plainly, every word stepped by Python. The shared rounds draft, for one agent too."""
+    adapter = SimpleNamespace(max_lanes=4, scheduler=None)
+    state = SimpleNamespace(_http_active_generation_requests=1)
+    for controls, joins in ({"min_p": 0.05}, True), ({"repetition_penalty": 1.1}, True), ({}, False), (None, False):
+        gate = server._Qwen4ConcurrencyGate()
+        assert gate.enter_if_concurrent(state, adapter, {"client_controls": controls}) is joins
+        assert gate.active_v3 == int(joins) and gate.waiting == 0
+    # What only the lane of one agent can do still goes there, and one lane means one lane.
+    for only in ({"constraint_spec": object()}, {"background_request": True}, {"thinking_guard": object()}):
+        assert not server._Qwen4ConcurrencyGate().enter_if_concurrent(state, adapter, {"client_controls": {"min_p": 0.05}, **only})
+    alone = SimpleNamespace(max_lanes=1, scheduler=None)
+    assert not server._Qwen4ConcurrencyGate().enter_if_concurrent(state, alone, {"client_controls": {"min_p": 0.05}})
