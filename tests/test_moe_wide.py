@@ -119,6 +119,29 @@ def test_only_rounds_of_several_streams_take_the_wide_step(monkeypatch, streams,
     assert got == ("wide" if wide else "exact")
 
 
+@pytest.mark.parametrize("streams, words, runs", [(24, 1, [16, 8]), (32, 1, [16, 16]), (8, 5, [16, 16, 8]), (16, 1, [16]), (1, 24, None)])
+def test_a_group_of_a_size_nobody_has_checked_runs_sixteen_rows_at_a_time(monkeypatch, streams, words, runs):
+    from mtplx.models.qwen4_exp import DecoderLayer
+
+    ran = []
+
+    def forward(block, x, hyper=None, inject=None, *, down_mode):
+        ran.append(x.size // x.shape[-1])
+        return x + 1 if hyper is None else hyper + inject * (x + 1)
+
+    monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
+    monkeypatch.setattr(mg, "forward", forward)
+    block = SimpleNamespace(**{mg._ATTR: tuple(range(1, 17)), mg._DTYPE_ATTR: mx.float32})
+    x, hyper, inject = (normal((streams, words, 4), seed) for seed in range(3))
+    got = DecoderLayer._grouped_experts(SimpleNamespace(mlp=block), x, hyper, inject, False, streams=streams)
+    raw = DecoderLayer._grouped_experts(SimpleNamespace(mlp=block), x, hyper, inject, True, streams=streams)
+    if runs is None:  # one agent's prompt piece: the way it always went
+        assert got is raw is None and not ran
+        return
+    assert ran == runs * 2
+    assert mx.array_equal(got, hyper + inject * (x + 1)) and mx.array_equal(raw[1][0], x + 1)
+
+
 def test_prompts_read_together_keep_the_kernels_they_have_alone():
     from mtplx.models.qwen4_exp import DecoderLayer
 

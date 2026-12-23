@@ -41123,29 +41123,21 @@ class _Qwen4BatchedExecutionDriver:
         except Exception:
             pass
 
-    def _maybe_extend_moe_verify_width(
-        self, rows: int, *, include_mtp: bool = False
-    ) -> None:
-        if rows < 1:
+    def _maybe_extend_draft_moe_width(self, rows: int) -> None:
+        """The draft head's one expert layer. The trunk's are the idle server's to check (``group_rehearsal``)."""
+        mtp_m = getattr(self.lm, "mtp", None)
+        if rows < 1 or mtp_m is None:
             return
         try:
             from mtplx import runtime as _rt_mod
 
             rt = getattr(self.state, "runtime", None)
-            if include_mtp:
-                mtp_m = getattr(self.lm, "mtp", None)
-                if mtp_m is not None:
-                    _rt_mod.extend_qwen4_moe_grouped_verify(
-                        mtp_m,
-                        (rows,),
-                        down_mode=getattr(rt, "_mtplx_moe_grouped_down_mode", None),
-                        proofs=getattr(rt, "_mtplx_moe_grouped_proofs", None),
-                    )
-            else:
-                _rt_mod.extend_qwen4_moe_grouped_verify(
-                    rt if rt is not None else self.lm,
-                    (rows,),
-                )
+            _rt_mod.extend_qwen4_moe_grouped_verify(
+                mtp_m,
+                (rows,),
+                down_mode=getattr(rt, "_mtplx_moe_grouped_down_mode", None),
+                proofs=getattr(rt, "_mtplx_moe_grouped_proofs", None),
+            )
         except Exception:
             pass
 
@@ -44970,7 +44962,7 @@ class _Qwen4BatchedExecutionDriver:
             )
         )
         self._maybe_extend_hc_verify_width(B)
-        self._maybe_extend_moe_verify_width(B, include_mtp=True)
+        self._maybe_extend_draft_moe_width(B)
         with attention_phase("decode"):
             for j in range(K):
                 tok_emb = self.lm.model.embed_tokens(cur_tok)
@@ -44992,7 +44984,6 @@ class _Qwen4BatchedExecutionDriver:
         verify_ids = mx.concatenate([base_tok_mx, draft_mat], axis=1)  # [B, 1 + K]
 
         self._maybe_extend_hc_verify_width(B * (1 + K))
-        self._maybe_extend_moe_verify_width(B * (1 + K))
         snaps = snapshot_qwen4_batch_states(self._active_cache)
         cap_tok = _VERIFY_CAPTURE.set(True)
         try:
@@ -45126,7 +45117,7 @@ class _Qwen4BatchedExecutionDriver:
         if max_acc > 0:
             hist_rows = B * max_acc
             self._maybe_extend_hc_verify_width(hist_rows)
-            self._maybe_extend_moe_verify_width(hist_rows, include_mtp=True)
+            self._maybe_extend_draft_moe_width(hist_rows)
             w_adv = widened_all[:, :max_acc, :]
             tok_adv = draft_mat[:, :max_acc]
             tok_emb_adv = self.lm.model.embed_tokens(tok_adv)
@@ -45400,7 +45391,6 @@ class _Qwen4BatchedExecutionDriver:
             self._active_mtp_cache = None
         if B >= 2:
             self._maybe_extend_hc_verify_width(B)
-            self._maybe_extend_moe_verify_width(B)
         with attention_phase("decode"):
             logits = self.model(x, cache=self._active_cache)  # [B, 1, V]
             widened = getattr(self.lm.model, "_last_widened", None)

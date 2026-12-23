@@ -98,6 +98,63 @@ def test_a_group_in_another_script_is_rehearsed_with_every_word(fake_engine, mon
     assert drafted[0] == {False} and drafted[-4:] == [{True}] * 4 and drafted == sorted(drafted, key=lambda full: full == {True})
 
 
+@pytest.fixture
+def size_checks(monkeypatch):
+    """40 expert layers whose check takes 0.2 s each on a stand-in clock. Returns (runtime, clock, checks that ran)."""
+
+    from mtplx.kernels import launch_cuts, moe_grouped_verify
+
+    now, ran = [0.0], []
+    layers = [SimpleNamespace(mlp=SimpleNamespace(switch_mlp=object(), number=i)) for i in range(40)]
+    for layer in layers:
+        setattr(layer.mlp, moe_grouped_verify._ATTR, tuple(range(1, 17)))  # what the load proves
+
+    def install(one, *, rows, **_):
+        [layer] = one
+        now[0] += 0.2
+        ran.extend((layer.mlp.number, r) for r in rows)
+        setattr(layer.mlp, moe_grouped_verify._ATTR, tuple(r for r in rows if (layer.mlp.number, r) != (7, 24)))
+        return {}
+
+    monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
+    monkeypatch.setattr(moe_grouped_verify, "install", install)
+    return SimpleNamespace(model=SimpleNamespace(layers=layers)), now, ran
+
+
+def test_a_request_never_waits_for_more_than_one_layer_of_a_size_check(fake_engine, size_checks) -> None:
+    runtime, now, ran = size_checks
+    state, driver = _server(_build_mini_qwen4_lm(), lanes=64)
+    state.runtime = runtime
+    waits, arrivals = [], [1.7, 5.0, 9.1, 9.2, 20.3, 31.9]
+    for arrival in arrivals:
+        now[0] = max(now[0], arrival - 1.0)
+        assert gr.run(state, lambda: now[0] >= arrival) is False
+        waits.append(now[0] - arrival)
+    assert max(waits) <= 0.2 + 1e-9, waits
+    assert gr.run(state, lambda: False) is True
+    # Every size a group of more than 16 can have, on every layer, once: also the one a layer refused.
+    assert sorted(ran) == sorted((layer, rows) for layer in range(40) for rows in (24, 32, 48, 64))
+    assert gr.run(state, lambda: False) is True and len(ran) == 160
+
+
+def test_a_group_whose_size_is_not_checked_yet_takes_another_step(size_checks) -> None:
+    from mtplx.kernels import moe_grouped_verify
+    from mtplx.runtime import extend_qwen4_moe_grouped_verify
+
+    runtime, _, ran = size_checks
+    runner = object.__new__(qwen4_mtp._Runner)
+    runner.lm = SimpleNamespace(model=runtime.model)
+    assert runner._in_pieces(24, 24) and runner._in_pieces(32, 32)
+    assert not runner._in_pieces(16, 16) and not runner._in_pieces(1, 24)  # one agent's prompt never gets here
+    asked = iter([False] * 30 + [True])
+    assert extend_qwen4_moe_grouped_verify(runtime, (24,), should_stop=lambda: next(asked))["stopped"]
+    assert len(ran) == 30 and runner._in_pieces(24, 24)  # ten layers to go
+    assert "stopped" not in extend_qwen4_moe_grouped_verify(runtime, (24,), should_stop=lambda: False)
+    assert len(ran) == 40 and not runner._in_pieces(24, 24) and runner._in_pieces(32, 32)
+    refused = runtime.model.layers[7].mlp
+    assert not moe_grouped_verify.serves(refused, 24) and moe_grouped_verify.serves_in_pieces(refused, 24)
+
+
 def test_a_long_chat_is_laid_out_without_its_memory() -> None:
     state, driver = _server(_build_mini_qwen4_lm())
     stage, _, _ = gr._group(driver, gr._agent(driver), 2, 32_768, None)
