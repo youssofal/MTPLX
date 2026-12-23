@@ -108,3 +108,39 @@ def test_the_server_keeps_drafting_when_the_block_drafter_is_loaded() -> None:
     assert plain(SimpleNamespace(runtime=rt, block_drafter_active=False), controls) is True
     assert plain(SimpleNamespace(runtime=rt, block_drafter_active=True), controls) is False
     assert plain(SimpleNamespace(runtime=rt, block_drafter_active=False), None) is False
+
+
+def test_a_server_wide_min_p_holds_for_a_client_that_sends_none(monkeypatch) -> None:
+    # ``mtplx serve --min-p 0.05``: the first word obeyed, then the model's own heads
+    # drafted words the cutoff forbids, because only a min_p in the request was looked at.
+    monkeypatch.setenv("MTPLX_BATCH_TARGET_ARRAYS", "1")  # the reader Qwen launches use
+    from mtplx.server.openai import _generation_params
+    from tests.test_penalty_request_wiring import _params_state
+    from tests.tiny_mtpk import tiny_mtpk_runtime
+
+    forbidden = 1  # drafted every time, and 4.5 % as likely as the best word
+    row = mx.array((0.0, -3.1, -20.0, -20.0), dtype=mx.float32)
+
+    def drawn(client: dict | None) -> set[int]:
+        _, sampler, _ = _generation_params(
+            _params_state(min_p=0.05, temperature=1.0, top_p=1.0),
+            prompt_token_count=1,
+            max_tokens=8,
+            temperature=None,
+            top_p=None,
+            top_k=None,
+            client_controls=client,
+        )
+        seen: set[int] = set()
+        for seed in range(40):
+            rt, model = tiny_mtpk_runtime(mtp_token=forbidden)
+            model._logits = lambda n: mx.broadcast_to(row[None, None], (1, n, 4))
+            out = gen.generate_mtpk(
+                rt, [3], max_tokens=8, sampler=sampler, seed=seed, stop_token_ids=set(), speculation_mode="mtp",
+                speculative_depth=3, mtp_history_policy="committed", verify_strategy="capture_commit",
+            )
+            seen |= {int(t) for t in out.tokens}
+        return seen
+
+    assert drawn(None) == {0}
+    assert drawn({"min_p": 0.0}) == {0, forbidden}  # a client's own zero wins, and the test can see it
