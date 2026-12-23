@@ -128,6 +128,7 @@ from .graphbank import (
     SpecDecodeGraphBank,
     TensorOffsetQSACache,
     _float32_gdn_key_scale_head_dim,
+    _compiled_verify_pack_refusal,
     _float32_gdn_key_scale_why,
     cache_array_tree,
     compiled_verify_mode,
@@ -566,6 +567,14 @@ def _qwen4_fixed_m4_compiled_verify_requested(
         if receipt is not None:
             receipt["reason"] = "float32_gdn_key_scale"
         _note_demotion("fixed_m4_lane_skipped", _float32_gdn_key_scale_why(head_k_dim))
+        return False
+    pack_refusal = None if compiled_mode == "parity2" else _compiled_verify_pack_refusal(rt)
+    if pack_refusal is not None:
+        # The same rule once more: the bank refuses these weight widths, and
+        # an installed lane that is refused fails the request.
+        if receipt is not None:
+            receipt["reason"] = pack_refusal
+        _note_demotion("fixed_m4_lane_skipped", _FIXED_M4_PACK_WIDTH_SKIP_REASON)
         return False
     _retired = _fixed_m4_lane_retired_reason()
     if _retired is not None:
@@ -1634,6 +1643,10 @@ def qwen4_wide_prefill_chunk_tokens(
     return granted
 
 
+_FIXED_M4_PACK_WIDTH_SKIP_REASON = (
+    "this pack's weights are not 4-bit or 8-bit, the only widths the compiled "
+    "verifier is proven on: drafts are checked by the slower eager verifier"
+)
 _FIXED_M4_RETIRED_SKIP_REASON = (
     "the compiled verifier failed to dispatch on this GPU earlier in this "
     "process and was retired; see the fixed_m4_dispatch_retired reason"
