@@ -451,6 +451,34 @@ def test_chats_that_are_let_go_make_the_pool_smaller(driver) -> None:
     assert driver._resting_pools[0]() is kept._pool and kept._pool.pool_cap == 4 and _same(kept, _bank(1000, 10))
 
 
+def test_saved_chats_give_their_memory_back_whoever_has_written_since(driver) -> None:
+    for sid in (1, 2, 3):
+        driver.arrive(sid, 20_000)
+    driver._sync_active_cohort((1, 2, 3))
+    driver._retain_cohort((), park=True)
+    driver._live_slots.clear()
+    first, second, third = (
+        (driver._slot_single_caches.pop(sid), driver._slot_single_mtp_caches.pop(sid)) for sid in (1, 2, 3))
+    home = [first[0][0]._pool, first[0][2]._pool, first[1][0]._pool]
+    held = sum(pool.nbytes for pool in home)
+    # Somebody else writes alone, on rows of his own, and the store lets a chat of the old group go.
+    driver.arrive(4, 20_000)
+    driver._sync_active_cohort((4,))
+    assert not driver._active_cache_is_paged()
+    del second
+    gc.collect()
+    assert driver.spare_page_bytes() > 0.3 * held
+    # He ends too, so the last group is another one now.
+    driver._retain_cohort((), park=True)
+    del third
+    gc.collect()
+    assert driver.spare_page_bytes() > 0.6 * held
+    assert driver.compact_active_paged_pool() > 0.6 * held and driver.spare_page_bytes() == 0
+    assert [pool.pool_cap for pool in home] == [79] * 3
+    assert _same(first[0][0], _bank(20_000, 10)) and _same(first[0][2], _bank(20_000, 11))
+    assert _same(first[1][0], _bank(19_999, 101))
+
+
 def test_shared_pages_stay_shared_while_a_chat_is_away_and_when_it_comes_back(driver) -> None:
     for sid in (1, 2, 3):
         driver.arrive(sid, 1000)
