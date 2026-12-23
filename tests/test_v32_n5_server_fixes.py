@@ -47,6 +47,7 @@ import mtplx.engine_session as engine_session
 import mtplx.pi as pi_mod
 import mtplx.server.openai as srv
 from tests.prompt_doubles import read_in_one_go
+from mtplx.batching.layer_slices import LayerCosts
 from mtplx.batching.state import RequestPhase
 from mtplx.batching.v3_scheduler import (
     Qwen4SlotExecutionState,
@@ -3290,7 +3291,9 @@ def test_reverse_prefill_feedback_and_suspended_solo_session_id(monkeypatch):
             decode_samples.append(dt)
             return 0.0
 
-        def read_budget_s(self) -> float:
+        read_costs = LayerCosts(1e-6)
+
+        def read_budget_s(self, unread: int = 0) -> float:
             return 0.0
 
         def has_waiting_read(self) -> bool:

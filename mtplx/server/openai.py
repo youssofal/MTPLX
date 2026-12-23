@@ -43971,17 +43971,12 @@ class _Qwen4BatchedExecutionDriver:
         return None
 
     @staticmethod
-    def _layer_slices(holder: dict[str, Any], context: Any) -> Any:
-        """Where this reader's forwards pause. Kept between chunks: it knows what a layer costs."""
+    def _layer_slices(context: Any) -> Any:
+        """Where this reader's next forward pauses."""
         from mtplx.batching.layer_slices import LayerSlices
 
-        slices = holder.get("layer_slices")
-        if slices is None:
-            budget_s = getattr(context, "read_budget_s", None)
-            if budget_s is None:
-                return None
-            slices = holder["layer_slices"] = LayerSlices(budget_s)
-        return slices
+        costs = getattr(context, "read_costs", None)
+        return LayerSlices(context.read_budget_s, costs) if costs is not None else None
 
     @staticmethod
     def _restore_held_writers(context: Any, seconds: float) -> bool:
@@ -44139,7 +44134,7 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.generation import _PrefillCoverage, _record_process_prefill_steps
 
         batch_coverage = _PrefillCoverage()
-        slices = self._layer_slices(compute_items[0]["slot_state"].extra, compute_items[0]["context"])
+        slices = self._layer_slices(compute_items[0]["context"])
         with attention_phase("prefill"):
             with sliced_by(slices), batch_coverage.forward():
                 logits_by_span = yield from self.model.forward_packed_prefill(
@@ -44436,7 +44431,7 @@ class _Qwen4BatchedExecutionDriver:
             with (
                 rows_scope,
                 (vision.scope() if vision is not None else nullcontext()),
-                sliced_by(self._layer_slices(slot_state.extra, context)),
+                sliced_by(self._layer_slices(context)),
                 coverage.forward(),
             ):
                 # Only a chunk that somebody samples or banks from needs the vocabulary head.
@@ -45849,9 +45844,9 @@ class _ServerV3SchedulerHooks:
         return bool(getattr(_SERIAL_V3_YIELD_TLS, "in_yield", False)) and self.suspended_solo_unread <= 0
 
     @property
-    def prompt_layers(self) -> int:
-        """Layers a prompt chunk can pause between."""
-        return len(self.qwen4_driver.model.layers) if self.qwen4_driver is not None else 1
+    def prompt_layers(self) -> tuple[float, ...]:
+        """The layers a prompt chunk can pause after, each by what it probably costs. Empty: it cannot pause."""
+        return self.qwen4_driver.lm.model.prompt_layers if self.qwen4_driver is not None else ()
 
     @property
     def suspended_solo_session_id(self) -> str | None:
@@ -58101,6 +58096,9 @@ def _run_generation_steps(
             # check when the forwards are done.
             _outer_prefill_callback = prefill_callback
 
+            def _unread() -> int:
+                return max(0, len(prompt_ids) - (prefill_system_guard.tokens_done or 0))
+
             def _yield_after_read(
                 elapsed_s: float,
                 *,
@@ -58123,17 +58121,19 @@ def _run_generation_steps(
                     live_decode_sink=_active_yield_sinks["live"],
                     route_tape_sink=_active_yield_sinks["tape"],
                     prefill_elapsed_s=elapsed_s,
-                    prefill_remaining=max(0, len(prompt_ids) - (prefill_system_guard.tokens_done or 0)),
+                    prefill_remaining=_unread(),
                     solo_session_id=session_id,
                 )
 
-            # A solo prompt pauses between layers while the group writes. The pause is a full
-            # turn for the group, taken inside this prompt's own forward.
+            # A solo prompt pauses between layers while the group writes, or while a shorter prompt
+            # waits there. The pause is a full turn for the group, inside this prompt's own forward.
             from mtplx.batching.layer_slices import LayerSlices, sliced_by
 
             _v3_scheduler = getattr(getattr(state, "v3_scheduler", None), "scheduler", None)
             _layer_slices = (
-                LayerSlices(_v3_scheduler.read_budget_s, turn=_yield_after_read)
+                LayerSlices(
+                    lambda: _v3_scheduler.read_budget_s(_unread()), _v3_scheduler.read_costs, turn=_yield_after_read
+                )
                 if _v3_scheduler is not None and not stream_mode
                 else None
             )

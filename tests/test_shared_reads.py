@@ -16,7 +16,7 @@ import pytest
 
 from mtplx.batching import layer_slices
 from mtplx.batching.admission import Qwen4PagedCapacity
-from mtplx.batching.layer_slices import LayerSlices, run_to_end, sliced_by
+from mtplx.batching.layer_slices import LayerCosts, LayerSlices, run_to_end, sliced_by
 from mtplx.batching.state import RequestPhase
 from mtplx.batching.v3_scheduler import (
     Qwen4ConcurrentBatchCoordinator,
@@ -73,7 +73,7 @@ class Machine:
             batched_decode_fn=self.driver.batched_decode_fn,
             free_slot_state_fn=self.driver.free_slot_state_fn,
         )
-        self.coordinator.prompt_layers = 40  # so that a chunk is as wide as on the real model
+        self.coordinator.prompt_layers = (1.0,) * 40  # so that a chunk is as wide as on the real model
         self.sched = V3ContinuousScheduler(
             config=V3SchedulerConfig(
                 max_lanes=32, prefill_chunk_tokens=width, enable_cow_prefix=False, enable_prefix_coalescing=False
@@ -281,6 +281,25 @@ def test_a_slow_mac_gets_to_read_what_it_has_restored(machine):
     m.finish(*[m.ask(f"a{i}", prompt(20 + i, 80) + prompt(60 + i, 20), out=2) for i in range(8)])
 
 
+def test_two_newcomers_with_different_prompts_read_one_after_the_other_beside_a_writer(machine):
+    """The shorter one first and at full share, then the longer one. Their shared read pauses like any other."""
+
+    def waits(writing):
+        m = machine(round_s=0.030)
+        if writing:
+            m.writer()
+        arrived = m.now
+        slots = m.ask("long", prompt(3, 3000), out=2), m.ask("short", prompt(2, 1200), out=2)
+        m.finish(*slots)
+        return m.sent["short"][0] - arrived, m.sent["long"][0] - arrived, m.sent.get("writer", ())
+
+    short_alone, long_alone, _ = waits(writing=False)
+    short, long, written = waits(writing=True)
+    assert short < long
+    assert short <= 2.0 * short_alone and long <= 2.0 * long_alone
+    assert max(gaps(written)) <= 0.100
+
+
 # ------------------------------------------------------------- A cancelled agent stays away
 
 
@@ -484,16 +503,14 @@ def test_a_solo_prompt_counts_its_own_kernels_once_and_nobody_elses(monkeypatch)
 
     def forward():
         slices = layer_slices.current_slices()
-        slices.begin(64, ["layer"] * 4)
+        slices.begin(64, [1.0] * 4)
         for index in range(4):
             stats["calls"] += 1
             if slices.ends_at(index):
-                slices.close()
-                yield
-                slices.reopen()
+                yield from slices.pause()
 
     coverage = _PrefillCoverage()
-    with sliced_by(LayerSlices(lambda: 1e-9, turn=the_group_writes)), coverage.forward():
+    with sliced_by(LayerSlices(lambda: 1e-9, LayerCosts(1e-6), turn=the_group_writes)), coverage.forward():
         run_to_end(forward())
     assert stats["calls"] == 4 + 3 * 5
     assert coverage.routes["gdn_wide_recurrence"]["calls"] == 4
