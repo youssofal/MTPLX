@@ -33,7 +33,6 @@ namespace nemochonk_moe {
 
 constant constexpr uint32_t kMaxPairRows = 4u;
 constant constexpr uint32_t kMaxWorklistPicks = 320u;
-constant constexpr uint32_t kPanelRows = 64u;  // rows a tensor unit tile serves from one read of an expert
 constant constexpr uint32_t kNormThreads = 256u;
 constant constexpr uint32_t kNormNumSGs = 8u;
 
@@ -641,9 +640,9 @@ inline void nc_prompt_output(
 }
 
 // Grid: N / 16 x tiles, 128 threads.
-template <bool BF, bool Coded, uint K, uint N, bool Act, typename PtrX, typename PtrW, typename PtrSc>
+template <bool BF, bool Coded, uint K, uint N, bool Act, typename PtrX, typename PtrW, typename PtrSc, typename PtrTiles>
 inline void moe_prompt_rows_impl(
-    PtrX x_in, PtrW weights, PtrSc scales, const device int* tiles, device ushort* out,
+    PtrX x_in, PtrW weights, PtrSc scales, PtrTiles tiles, device ushort* out,
     float clamp_scale, bool round_clamped, uint2 tgid, uint sg, uint simd_lane) {
   const int expert = tiles[tgid.y * 3u];
   const uint lane = simd_lane & 7u, n = tgid.x * 16u + sg * 4u + (simd_lane >> 3);
@@ -965,10 +964,13 @@ inline void nc_unpack_word(threadgroup bfloat4* dst, uint word, float4 lo_scale,
 
 inline float nc_unit_scale(uchar exponent) { return e8m0_to_f32(exponent) * kE2M1Unit; }
 
-template <uint K, uint N, bool Coded, bool Columns, bool Act, bool ByPick, typename X, typename PtrW, typename PtrSc>
+constant constexpr uint32_t kPanelRows = 64u;  // rows a tile serves from one read of an expert
+
+template <uint K, uint N, bool Coded, bool Columns, bool Act, bool ByPick, typename X, typename PtrW, typename PtrSc,
+          typename PtrTiles, typename PtrPicks>
 inline void moe_prompt_panel_impl(
     threadgroup bfloat* staged, threadgroup float* scales, const device X* x, PtrW weights, PtrSc exponents,
-    const device int* tiles, const device uint* picks, device ushort* out, float clamp_scale, bool round_clamped,
+    PtrTiles tiles, PtrPicks picks, device ushort* out, float clamp_scale, bool round_clamped,
     uint2 tgid, uint sg, uint lane) {
   constexpr bool BF = metal::is_same_v<X, bfloat>;
   const int expert = tiles[tgid.y * 3u];
