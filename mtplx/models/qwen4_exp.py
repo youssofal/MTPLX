@@ -7814,7 +7814,8 @@ class HeldQSACache(QSACache):
         other.__class__ = HeldQSACache
         other._hold(self._pool, self._pids, int(self.kv.offset))
         other.pooled_len, other.indexer_budget = self.pooled_len, self.indexer_budget
-        other._cow_prefix_pages = self._cow_prefix_pages
+        other._cow_prefix_pages = self._cow_prefix_pages  # so it shares them again when it joins
+        other._came_back = True
 
     def __getattr__(self, name: str) -> Any:
         if name not in ("raw_keys", "pooled") or "_pool" not in self.__dict__:
