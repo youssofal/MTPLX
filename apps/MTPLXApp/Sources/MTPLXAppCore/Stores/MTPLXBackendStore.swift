@@ -5346,8 +5346,9 @@ public final class MTPLXBackendStore: ObservableObject {
     /// What Start needs to know about the selected model's files, found
     /// off the main thread: the window keeps drawing while folders are read.
     private enum SelectedModelFiles: Sendable {
-        /// Complete at the selected path, or nothing the app can download.
-        case ready
+        /// Complete at the selected path, with what is wrong inside its
+        /// weight files if anything is; or nothing the app can download.
+        case ready(damage: ModelPackIntegrityReport?)
         /// A complete copy in one of the model folders.
         case installed(at: String)
         case missing(MTPLXModelOption)
@@ -5364,7 +5365,10 @@ public final class MTPLXBackendStore: ObservableObject {
             if FileManager.default.fileExists(atPath: selectedPath),
                MTPLXModelOption.hasCompleteInstall(at: selectedPath)
             {
-                return .ready
+                // The model list may still be showing this pack as its
+                // folder looks (the launch after an update). The one pack
+                // Start loads is verified here, headers included.
+                return .ready(damage: MTPLXModelOption.brokenPackReport(at: selectedPath))
             }
             let library = configuration.modelLibrary
             let option = MTPLXModelOption.pickerCatalog(
@@ -5373,7 +5377,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 modelLibrary: library
             ).first(where: { $0.matches(configuration.model) })
                 ?? MTPLXModelOption.customHuggingFaceModel(repoID: configuration.model)
-            guard let option else { return .ready }
+            guard let option else { return .ready(damage: nil) }
             if let installedPath = option.installedLocalPath(in: library) {
                 return .installed(at: installedPath)
             }
@@ -5388,7 +5392,8 @@ public final class MTPLXBackendStore: ObservableObject {
     ) async -> Bool {
         let option: MTPLXModelOption
         switch await Self.selectedModelFiles(for: configuration) {
-        case .ready:
+        case .ready(let damage):
+            if let damage { setPackIntegrityReport(damage, forPath: damage.directory) }
             return false
         case .installed(let installedPath):
             // Settings may have changed while the files were read: move the

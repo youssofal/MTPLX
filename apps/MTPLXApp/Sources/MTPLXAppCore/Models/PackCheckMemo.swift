@@ -14,6 +14,13 @@ import Foundation
 // Answers are saved beside the settings file, stamped with the app
 // build, so the first look after a launch costs a directory listing per
 // pack instead of a full verification. A new build verifies everything once.
+//
+// That one verification takes seconds with twenty packs, and it falls on the
+// launch after an install or an update, when the model list is the first
+// thing pressed. So the list is drawn first from a guess (`guessing`): what
+// the build before this one remembered about the same files, or a look at
+// the folder. The full checks run behind it and replace the guesses; Start
+// never guesses.
 
 public enum PackCheckMemo {
     private struct Entry: Codable {
@@ -28,6 +35,8 @@ public enum PackCheckMemo {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var entries: [String: Entry] = [:]
+    /// What another build of the app remembered: good for a guess only.
+    nonisolated(unsafe) private static var earlier: [String: Entry] = [:]
     nonisolated(unsafe) private static var storedLocation: URL?
     nonisolated(unsafe) private static var changed = false
 
@@ -42,12 +51,19 @@ public enum PackCheckMemo {
                 .flatMap { try? JSONDecoder().decode(File.self, from: $0) }
             lock.withLock {
                 storedLocation = newValue
-                if let saved, saved.build == build {
+                guard let saved else { return }
+                if saved.build == build {
                     entries.merge(saved.entries) { current, _ in current }
+                } else {
+                    earlier = saved.entries
                 }
             }
         }
     }
+
+    /// True while the calling task draws a first list: a question nobody
+    /// has answered for the folder's files gets `guess` and nothing is kept.
+    @TaskLocal public static var guessing = false
 
     /// The remembered answer to `question` about the folder, or `compute()`
     /// when the folder's files changed since it was given. A folder that
@@ -57,14 +73,24 @@ public enum PackCheckMemo {
     public static func answer(
         _ question: String,
         directory: String,
+        guess: (() -> Bool)? = nil,
         compute: () -> Bool
     ) -> Bool {
+        let guess = guessing ? guess : nil
+        if let guess {
+            // A folder nobody remembers is not even listed for a guess.
+            let known = lock.withLock { entries[directory] != nil || earlier[directory] != nil }
+            if !known { return guess() }
+        }
         guard let fingerprint = fingerprint(of: directory) else { return compute() }
         let remembered: Bool? = lock.withLock {
-            guard let entry = entries[directory], entry.fingerprint == fingerprint else { return nil }
+            if let entry = entries[directory], entry.fingerprint == fingerprint,
+               let answer = entry.answers[question] { return answer }
+            guard guess != nil, let entry = earlier[directory], entry.fingerprint == fingerprint else { return nil }
             return entry.answers[question]
         }
         if let remembered { return remembered }
+        if let guess { return guess() }
         let answer = compute()
         guard answer || everyFileOpens(in: directory, descend: true) else { return false }
         lock.withLock {
@@ -92,6 +118,7 @@ public enum PackCheckMemo {
     static func reset() {
         lock.withLock {
             entries = [:]
+            earlier = [:]
             changed = false
         }
     }
@@ -176,6 +203,8 @@ enum SmallJSONMemo {
     private static let mostFiles = 512
     private static let lock = NSLock()
     nonisolated(unsafe) private static var entries: [String: Entry] = [:]
+    /// What another build of the app remembered: good for a guess only.
+    nonisolated(unsafe) private static var earlier: [String: Entry] = [:]
 
     static func object(at path: String, read: (String) -> [String: Any]?) -> [String: Any]? {
         var info = stat()

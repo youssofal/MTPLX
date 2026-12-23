@@ -1485,7 +1485,54 @@ struct ModelPickerOverlay: View, Equatable {
             await previous?.value
             guard !Task.isCancelled else { return }
             let downloader = backend.modelDownloader
-            let (rows, references) = await Task.detached(priority: .userInitiated) {
+            if preparedRows.isEmpty {
+                // Nothing was ever listed (the first launch after an install
+                // or an update): draw the folders as they look, at once.
+                // The checked list below takes its place row for row.
+                let (rows, references) = await Self.pickerRows(signature, downloader: downloader, guessing: true)
+                guard !Task.isCancelled else { return }
+                show(rows, references: references, signature: signature)
+            }
+            let (rows, references) = await Self.pickerRows(signature, downloader: downloader, guessing: false)
+            guard !Task.isCancelled else { return }
+            show(rows, references: references, signature: signature)
+            for row in rows {
+                if let report = row.localIntegrityReport {
+                    backend.setPackIntegrityReport(report, forPath: report.directory)
+                } else if let path = row.installedPath {
+                    backend.setPackIntegrityReport(nil, forPath: path)
+                }
+            }
+        }
+    }
+
+    private func show(
+        _ rows: [ModelPickerPreparedOption],
+        references: [String: String],
+        signature: ModelPickerCatalogSignature
+    ) {
+        // An unchanged list is not written again: nothing redraws.
+        if preparedRows != rows { preparedRows = rows }
+        if removalReferences != references { removalReferences = references }
+        preparedRowsSignature = signature
+        guard presented else { return }
+        if headerVisible {
+            rowsVisibleCount = rows.count + 1
+        } else {
+            startEnterChoreography(rowCount: rows.count + 1)
+        }
+    }
+
+    /// The list's rows, read off the main thread. Guessed: each pack as its
+    /// folder looks (see `PackCheckMemo.guessing`), nothing kept. Checked:
+    /// every pack verified, weight-file headers included, and remembered.
+    private nonisolated static func pickerRows(
+        _ signature: ModelPickerCatalogSignature,
+        downloader: ModelDownloader,
+        guessing: Bool
+    ) async -> ([ModelPickerPreparedOption], [String: String]) {
+        await Task.detached(priority: .userInitiated) {
+            PackCheckMemo.$guessing.withValue(guessing) {
                 let rows = MTPLXModelOption.pickerCatalog(
                     customModels: signature.customModels,
                     currentModel: signature.currentModel,
@@ -1509,29 +1556,10 @@ struct ModelPickerOverlay: View, Equatable {
                         cacheRoot: cacheRoot
                     )
                 }
-                PackCheckMemo.save()
+                if !guessing { PackCheckMemo.save() }
                 return (rows, references)
-            }.value
-
-            guard !Task.isCancelled else { return }
-            // An unchanged list is not written again: nothing redraws.
-            if preparedRows != rows { preparedRows = rows }
-            if removalReferences != references { removalReferences = references }
-            preparedRowsSignature = signature
-            for row in rows {
-                if let report = row.localIntegrityReport {
-                    backend.setPackIntegrityReport(report, forPath: report.directory)
-                } else if let path = row.installedPath {
-                    backend.setPackIntegrityReport(nil, forPath: path)
-                }
             }
-            guard presented else { return }
-            if headerVisible {
-                rowsVisibleCount = rows.count + 1
-            } else {
-                startEnterChoreography(rowCount: rows.count + 1)
-            }
-        }
+        }.value
     }
 
     /// Once per app run, on the first open. The chip and memory come from
@@ -1648,6 +1676,9 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
                 at: effectiveInstalledPath,
                 expectedRepoID: expectedRepoID
             )
+        } else if PackCheckMemo.guessing {
+            // A guessed row reports no damage; the checked row does.
+            brokenReport = nil
         } else {
             brokenReport = option.localBrokenInstallReport(
                 in: modelLibrary,
