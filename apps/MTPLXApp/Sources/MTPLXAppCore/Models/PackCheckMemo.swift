@@ -18,9 +18,10 @@ import Foundation
 // That one verification takes seconds with twenty packs, and it falls on the
 // launch after an install or an update, when the model list is the first
 // thing pressed. So the list is drawn first from a guess (`guessing`): what
-// the build before this one remembered about the same files, or a look at
-// the folder. The full checks run behind it and replace the guesses; Start
-// never guesses.
+// the build before this one remembered about the same files, or, coming
+// from a version that kept no such memory, which folders its last scan
+// found a complete pack in (`ModelFolderIndex`). The full checks run behind
+// it and replace the guesses; Start never guesses.
 
 public enum PackCheckMemo {
     private struct Entry: Codable {
@@ -64,6 +65,12 @@ public enum PackCheckMemo {
     /// True while the calling task draws a first list: a question nobody
     /// has answered for the folder's files gets `guess` and nothing is kept.
     @TaskLocal public static var guessing = false
+
+    /// Whether there is anything to draw a first list from. On a Mac that
+    /// never ran the app there is not, and the list waits for the check.
+    public static var canGuess: Bool {
+        lock.withLock { !entries.isEmpty || !earlier.isEmpty } || ModelFolderIndex.remembersAnything
+    }
 
     /// The remembered answer to `question` about the folder, or `compute()`
     /// when the folder's files changed since it was given. A folder that

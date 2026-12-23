@@ -32,11 +32,41 @@ public enum ModelFolderIndex {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var storedLocation: URL?
+    /// The folders of every remembered pack, read once per location and
+    /// dropped when the index is written.
+    nonisolated(unsafe) private static var rememberedPaths: Set<String>?
 
     /// Where the index lives; nil means nothing is recorded or read.
     public static var location: URL? {
         get { lock.withLock { storedLocation } }
-        set { lock.withLock { storedLocation = newValue } }
+        set {
+            lock.withLock {
+                storedLocation = newValue
+                rememberedPaths = nil
+            }
+        }
+    }
+
+    /// Whether the last scan, by this version of the app or the one before,
+    /// found a complete pack in this folder. It is what the first model
+    /// list after an install or an update is drawn from, while the packs
+    /// are verified again behind it (`PackCheckMemo.guessing`).
+    public static func remembersPack(at directory: String) -> Bool {
+        paths().contains(ModelLibrary.canonicalURL(for: directory).path)
+    }
+
+    /// Whether anything is remembered at all. Nothing is on a Mac that
+    /// never ran the app: there the list waits for the real check.
+    public static var remembersAnything: Bool { !paths().isEmpty }
+
+    private static func paths() -> Set<String> {
+        lock.withLock {
+            if let rememberedPaths { return rememberedPaths }
+            let entries = storedLocation.map { Array(read($0).folders.values.joined()) } ?? []
+            let found = Set(entries.map { ModelLibrary.canonicalURL(for: $0.path).path })
+            rememberedPaths = found
+            return found
+        }
     }
 
     static func read(_ url: URL) -> File {
@@ -77,6 +107,7 @@ public enum ModelFolderIndex {
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true
         )
         try? data.write(to: url, options: [.atomic])
+        lock.withLock { rememberedPaths = nil }
     }
 
     /// Packs remembered in the folders of `library` that are not connected.
