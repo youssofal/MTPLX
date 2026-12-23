@@ -50,6 +50,44 @@ def test_draft_reuses_only_the_last_snapshot(supports, dtype):
     assert ir.steps[2].bindings == [(0, 0, 0, "r")]
 
 
+def test_three_drafts_write_one_bank_with_or_without_page_inputs():
+    """MLX copies the bank before the second and the third row; both copies go."""
+
+    bank = ArrayIR(0, 0, (2, 1, 8, 4), "bfloat16", (32, 32, 4, 1), 128, 64, 3)
+    empty = replace(bank, buffer=-1)
+    scatter = "scatterbfloat16uint32_none_1_updc_true_nwork1_int"
+
+    def copy(a, b):
+        return _step("vn_copybfloat16bfloat16", (0, a, 0, "r"), (1, b, 0, "w"), inline=[(2, (64).to_bytes(4, "little"))])
+
+    def recorded(page_inputs):
+        return ProgramIR(
+            "draft", [BufferIR(0, "input", 128, 3, True), BufferIR(1, "temp", 128), BufferIR(2, "output", 128, 7)],
+            [_step(scatter, (2, 0, 0, "w")), _step("attend", (0, 0, 0, "r")),
+             copy(0, 1), _step(scatter, (2, 1, 0, "w")), _step("attend", (0, 1, 0, "r")),
+             copy(1, 2), _step(scatter, (2, 2, 0, "w")), _step("attend", (0, 2, 0, "r"))],
+            [empty] * 3 + [bank] + [empty] * (3 + page_inputs),
+            [empty] * 7 + [replace(bank, buffer=2)] + [empty] * 3,
+        )
+
+    for page_inputs in (0, 3):
+        ir = recorded(page_inputs)
+        reuse_draft_banks(ir)
+        assert ir.check() == [] and ir.output_alias == {7: 3} and [b.id for b in ir.buffers] == [0]
+        assert [s.kernel_name[:7] for s in ir.steps] == ["scatter", "attend"] * 3
+        assert all(b == 0 for s in ir.steps for _, b, _, _ in s.bindings)
+        assert [s.barrier_before for s in ir.steps] == [False, False, True, False, True, False]
+        reuse_draft_banks(ir)  # a second pass finds nothing left to do
+        assert len(ir.steps) == 6
+
+    # Somebody still reads the bank as the second row left it: that copy stays, the first one goes.
+    ir = recorded(3)
+    ir.steps.append(_step("gather", (0, 1, 0, "r")))
+    reuse_draft_banks(ir)
+    assert ir.check() == [] and not ir.output_alias
+    assert [s.kernel_name[:7] for s in ir.steps] == ["scatter", "attend", "scatter", "attend", "vn_copy", "scatter", "attend", "gather"]
+
+
 def _recurrent_ir():
     state = ArrayIR(0, 0, (2, 1, 1, 32), "float32", (32, 32, 32, 1), 256, 64, 3)
     meta = pack("<9I", 2, 3, 1, 1, 32, 1, 65, 3, 15) + b"padding"

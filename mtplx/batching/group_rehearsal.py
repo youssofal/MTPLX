@@ -59,7 +59,7 @@ def _agent(driver: Any) -> tuple[list[Any], list[Any], mx.array]:
     from ..models.qwen4_exp import qwen4_cache_arrays
 
     lm = driver.lm
-    ids = mx.array([rehearsal.invented_tokens(_PROMPT)], dtype=mx.int32)
+    ids = mx.array([rehearsal.invented_tokens(_PROMPT)], dtype=mx.int32) % int(lm.args.vocab_size)
     cache, head = driver.model.make_cache(), driver.model.make_mtp_cache()
     with attention_phase("prefill"):
         _, wide = lm(ids, cache=cache, return_hidden=True, emit_logits=False)
@@ -80,7 +80,7 @@ def _group(driver: Any, agent: tuple, agents: int, chat: int, sampler: SamplerCo
         if getattr(entry, "is_paged", False) and chat > 2_048:
             entry.repeat_first_page(chat // entry.page_size - 2)
     stops = driver._resolve_stop_ids(SimpleNamespace(metadata={}))
-    token = rehearsal.invented_tokens(_PROMPT + 1)[-1]
+    token = rehearsal.invented_tokens(_PROMPT + 1)[-1] % int(driver.lm.args.vocab_size)
     slots = tuple(
         SimpleNamespace(
             slot_id=i, prompt_ids=(), metadata={"sampler": sampler}, rng=SimpleNamespace(seed=i), rope_delta=0,

@@ -81,3 +81,43 @@ def test_a_paged_head_drafts_what_a_rectangle_drafts(lengths, depth) -> None:
     for a, b in zip(banks, paged_banks):
         for x, y in zip(a, b):
             np.testing.assert_allclose(x, y, atol=1e-5)
+
+
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the engine replays on the GPU")
+@pytest.mark.parametrize("rows", [40, 9], ids=["block scores", "short"])
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_a_draft_on_pages_is_served_by_the_engine_and_keeps_its_program_when_the_pool_grows(rows, depth) -> None:
+    from mtplx.batching.qwen4_mtp import _Runner
+    from mtplx.sampling import SamplerConfig
+
+    lm, n, width = _build_mini_qwen4_lm(page_budget=16), 3, depth + 1
+    runner = _Runner(lm)
+    assert runner.disabled is None
+    head = q4.merge_qwen4_caches([[_single(rows - i, 20 + i, mx.bfloat16)] for i in range(n)], paged=True, page_size=PAGE)[0]
+    head.indexer_budget = 16
+    law = (SamplerConfig(temperature=1.0, top_k=20, top_p=0.95),) * n
+    long, key, served = rows > 16, None, []
+    hidden = mx.random.normal((n, 1, lm.args.hidden_size * lm.args.hc_count)).astype(mx.bfloat16)
+    for step in range(9):
+        if step == 6:
+            head._grow_pool(head.pool_cap + 64, exact=True)
+            head.settle()
+        first, second = head.ensure_tail_pages_writable(width, bucket_pool=True)
+        table = head.replay_page_table()
+        if key is None:
+            blocks = int(table.shape[1]) * head.bpp if long else 0
+            program = RoundGraph(
+                lm, depth, law, blocks, blocks, paged_page_size=PAGE, paged_dense_cap=2 * PAGE,
+                draft_dense_cap=min(int(table.shape[1]) * PAGE, 16 + PAGE),
+            ).compile("draft")
+            key = ((False, 1.0, 20, 0.95, 0.0),) * n, depth, blocks, blocks, "trunk", int(table.shape[1]), False, 4, False
+        cursor = mx.array([[7 + i, 0, o, 0] for i, o in enumerate(head.offsets)], dtype=mx.int32)
+        stages = {}
+        runner._execute("draft", key, program, [cursor, hidden, mx.random.uniform(shape=(n, 3, width))], [head], None, stages,
+                        extra_inputs=(table, first, second))
+        served.append(stages["draft_replay"])
+        head.offsets = [o + 1 for o in head.offsets]
+        head.pooled_lens = [o // 4 for o in head.offsets]
+    site = runner.sites["draft"]
+    assert served[-1] == 1 and sum(served) >= 5, (served, site.report())
+    assert served[6:] == [1, 1, 1], "a pool that grows keeps its program"

@@ -608,6 +608,10 @@ class _PagedGraphCache(q4.BatchedQSACache):
 
     def write_raw_batched(self, raw):
         width = int(raw.shape[1])
+        if self._writes_done:
+            # A draft's next row: the last one's block key reads this bank first. Left to the end,
+            # it would keep the bank of that row alive, and the whole bank would be copied.
+            raw = mx.depends(raw, [self.pooled_pages])
         if self._can_use_flat_scatter():
             raw_idx, _, _ = self._scatter_indices(width)
             d_idx = int(self.raw_pages.shape[-1])

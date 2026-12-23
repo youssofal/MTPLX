@@ -1193,6 +1193,8 @@ nb::object batch_mtp_step(
     groups = nb::cast<std::vector<std::vector<int>>>(proposals[2]);
     limit = nb::cast<int>(proposals[3]);
   }
+  // A draft head on pages reads its page table and its two tail pages too, the last three extras.
+  const size_t head_pages = draft && batch_mtp::is_paged_entry(draft_cache[0]) ? 3 : 0;
   batch_mtp::Step step;
   {
     nb::gil_scoped_release release;
@@ -1216,7 +1218,7 @@ nb::object batch_mtp_step(
           [&](std::vector<mx::array>& proposed) {
             if (copy) batch_mtp::overlay(proposed, mask, *copy, groups, limit);
             return gather(proposed[0]);
-          }, extra, batch_mtp::is_paged_entry(draft_cache[0]) ? 3 : 0);
+          }, extra, head_pages);
     }
   }
   auto& out = step.outputs;

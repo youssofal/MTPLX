@@ -1839,7 +1839,7 @@ class Ticket:
 
     __slots__ = ("site", "entry", "kind", "native", "outputs", "reason",
                  "_replayed", "_described", "_started", "_key", "_sample", "_returned",
-                 "_pristine", "_in_place", "_record_roots")
+                 "_pristine", "_in_place", "_record_roots", "_constants")
 
     def __init__(self, site: "ReplaySite", entry: _Entry | None, kind: str, reason: str) -> None:
         self.site = site
@@ -1851,6 +1851,7 @@ class Ticket:
         self._replayed: list | None = None
         self._described: list | None = None
         self._record_roots: tuple = ()
+        self._constants = 0  # operands pinned when this recording began
         self._started = 0.0
         self._key: Any = None
         self._sample: tuple | None = None
@@ -2742,11 +2743,14 @@ class ReplaySite:
         if pending:
             self._say("pin", f"{len(pending)} arrays not evaluated yet were not pinned", limit=1)
 
-    def _pin_grown(self, engine: Any) -> None:
-        for source in self._pin_live:
-            arrays = [a for a in source() if a is not None]
-            if arrays:
-                engine.pin(arrays)
+    def _live_operands(self) -> list:
+        return [a for source in self._pin_live for a in source() if a is not None]
+
+    def _pin_grown(self, engine: Any) -> int:
+        arrays = self._live_operands()
+        if arrays:
+            engine.pin(arrays)
+        return len(arrays)
 
     def _begin_record(self, engine: Any, key: Any, entry: _Entry, inputs: list) -> Ticket:
         ticket = Ticket(self, entry, "record", RECORDING)
@@ -2754,7 +2758,7 @@ class ReplaySite:
         ticket._started = time.perf_counter()
         try:
             self._ensure_pinned(engine)
-            self._pin_grown(engine)
+            ticket._constants = self._pin_grown(engine)
             self._settle(engine, inputs)
             ticket._described = engine.describe(inputs)
             engine.record_begin(label=f"{self.name}:{entry.digest}", inputs=ticket._described)
@@ -3436,6 +3440,10 @@ class ReplaySite:
         elapsed = time.perf_counter() - ticket._started
         if ticket.kind == "record":
             self.counters["record_s"] += elapsed
+            if len(self._live_operands()) != ticket._constants and replay_allowed():
+                # The call traced the step and made constants on the way. Taken now, the program would
+                # hold a snapshot of them; from the next call on they are pinned like the weights.
+                return
             self._take_recording(engine, ticket, entry, ir)
             return
         self.counters["verify_s"] += elapsed
@@ -3723,6 +3731,14 @@ class ReplaySite:
         """
 
         if ir is not None and entry.pages and replay_allowed():
+            if self._transform_recording is not None and not self._pages_in_place(ir, entry.pages):
+                # A step that writes a bank several times copies it in between. The site's own
+                # pass takes such copies out (it runs again, for nothing, when the program is sealed).
+                try:
+                    self._transform_recording(ir)
+                except Exception as exc:  # noqa: BLE001
+                    self._refuse(entry, "record_transform", repr(exc))
+                    return
             if self._pages_in_place(ir, entry.pages):
                 ir.page_inputs = entry.pages
                 if entry.state == "candidate" and [ir.inputs[i].shape for i in entry.pages] != [
