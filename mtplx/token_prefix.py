@@ -16,6 +16,8 @@ except ImportError:  # pragma: no cover - stdlib-only environments
 
 # Fallback chunk size for mixed/custom sequence types.
 _PREFIX_COMPARE_CHUNK = 512
+# Two slices of this many tokens stay in the processor's first cache.
+_SAME_SEQ_PIECE = 2048
 
 
 def _common_array_run_len(
@@ -69,30 +71,19 @@ def _common_same_seq_run_len(
     right_start: int,
     limit: int,
 ) -> int:
-    """Fast C-level equality + binary search when both inputs are ``list`` or both ``tuple``."""
-    if limit <= 0 or left[left_start] != right[right_start]:
-        return 0
-    probe = min(64, limit)
-    if left[left_start : left_start + probe] != right[right_start : right_start + probe]:
-        for idx in range(1, probe):
-            if left[left_start + idx] != right[right_start + idx]:
-                return idx
-        return probe
-    if probe == limit:
-        return limit
-    if left[left_start + probe : left_start + limit] == right[right_start + probe : right_start + limit]:
-        return limit
-    lo, hi = probe, limit - 1
-    while hi - lo > 32:
+    """Piece by piece in C, so a difference near the start ends it and no long copy is made."""
+    lo, hi = 0, min(64, limit)
+    while left[left_start + lo : left_start + hi] == right[right_start + lo : right_start + hi]:
+        if hi >= limit:
+            return limit
+        lo, hi = hi, min(hi + _SAME_SEQ_PIECE, limit)
+    while hi - lo > 1:  # the first difference is in [lo, hi)
         mid = (lo + hi) >> 1
-        if left[left_start + lo : left_start + mid + 1] == right[right_start + lo : right_start + mid + 1]:
-            lo = mid + 1
+        if left[left_start + lo : left_start + mid] == right[right_start + lo : right_start + mid]:
+            lo = mid
         else:
             hi = mid
-    for idx in range(lo, hi + 1):
-        if left[left_start + idx] != right[right_start + idx]:
-            return idx
-    return hi + 1
+    return lo
 
 
 def common_prefix_len(left: Sequence[int], right: Sequence[int]) -> int:

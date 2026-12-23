@@ -81,6 +81,7 @@ from ..memory_plan import (
     plan_unified_admission,
     recommended_max_lanes,
 )
+from ..token_ids import as_token_tuple
 from .admission import (
     QWEN4_SOLO_GROWTH_ROWS,
     Qwen4BatchCapacity,
@@ -2344,7 +2345,7 @@ class V3ContinuousScheduler:
     ) -> V3Slot:
         """Enqueue a new request spec into the unified scheduler (thread-safe)."""
         now = self.clock()
-        prompt = tuple(int(t) for t in spec.prompt_ids)
+        prompt = as_token_tuple(spec.prompt_ids)
         ev = spec.cancel_event if spec.cancel_event is not None else threading.Event()
         mode = (
             parse_compute_mode(spec.compute_mode)

@@ -38483,14 +38483,15 @@ class _Qwen4BatchedExecutionDriver:
 
     def _v3_slot_prompt_bank_keys(
         self, slot: Any, *, slot_state: Any = None
-    ) -> list[int]:
+    ) -> Sequence[int]:
         if slot is None:
             return []
         if slot_state is not None:
             vision = slot_state.extra.get("vision")
             if vision is not None and getattr(vision, "keys", None):
                 return [int(t) for t in vision.keys]
-        raw = [int(t) for t in (getattr(slot, "prompt_ids", ()) or ())]
+        # One object for all questions about this prompt: the bank then compares it with each chat once.
+        raw = as_token_tuple(getattr(slot, "prompt_ids", ()) or ())
         if not raw:
             return []
         meta = getattr(slot, "metadata", None) or {}
@@ -38530,6 +38531,7 @@ class _Qwen4BatchedExecutionDriver:
         try:
             return plan_fn(keys, **{k: v for k, v in asked.items() if _callable_accepts_keyword(plan_fn, k)}) or {}
         except Exception:
+            LOGGER.warning("Qwen4 group: the saved chats could not say what they hold of a prompt", exc_info=True)
             return {}
 
     def saved_prefix_tokens(self, slot: Any) -> int:
@@ -43337,7 +43339,7 @@ class _Qwen4BatchedExecutionDriver:
                     and len(slot.prompt_ids) >= 1
                     and cow_cand_len < int(slot.prompt_len)
                 ):
-                    keys = vision.keys if vision is not None else list(slot.prompt_ids)
+                    keys = vision.keys if vision is not None else as_token_tuple(slot.prompt_ids)
                     request = slot.metadata.get("request_observability") or {}
                     can_peek_session = (
                         bool(identity["session_id"])
@@ -56571,7 +56573,7 @@ def _run_v3_scheduler_generation_dispatched(
     roles = request_observability.get("request_message_roles")
     spec = V3RequestSpec(
         request_id=req_id,
-        prompt_ids=tuple(int(t) for t in prompt_ids),
+        prompt_ids=as_token_tuple(prompt_ids),
         max_tokens=max(1, int(response_max)),
         verify_width=verify_width,
         priority=_v3_request_priority_for_kwargs(kwargs),
