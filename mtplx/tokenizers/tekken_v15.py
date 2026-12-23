@@ -196,6 +196,8 @@ class TekkenV15EncodedChat:
     sampling_defaults: dict[str, Any] = field(
         default_factory=lambda: dict(NEMOCHONK_NATIVE_SAMPLING_DEFAULTS)
     )
+    # What PieceMemo copied of this prompt and what it tokenized.
+    reuse: dict[str, int] = field(default_factory=dict)
 
 
 class TekkenV15Tokenizer:
@@ -532,11 +534,12 @@ class TekkenV15Tokenizer:
         # Tekken v15 prompts end directly at [/INST] or [/TOOL_RESULTS] for generation
         # (the model emits [THINK]...[/THINK] or direct text/tool calls on its own).
         _ = add_generation_prompt
-        ids, starts = self._prompts.encode(pieces)
+        ids, starts, reuse = self._prompts.encode(pieces)
         return TekkenV15EncodedChat(
             token_ids=ids,
             reasoning_effort=effort,
             image_token_positions=tuple(starts[at] for at in image_pieces),
+            reuse=reuse,
         )
 
     def apply_chat_template(

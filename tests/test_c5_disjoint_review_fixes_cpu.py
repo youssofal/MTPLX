@@ -924,6 +924,7 @@ def test_optional_drafter_hub_precheck_passes_bounded_timeout_and_falls_back(
         },
     )
     monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 128 << 30)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)  # a Mac told to stay offline does not ask at all
     monkeypatch.setattr(hf_loader, "use_system_trust_store", lambda: None)
     monkeypatch.setattr(hf_loader, "_query_repo_snapshot", _fake_query)
 
