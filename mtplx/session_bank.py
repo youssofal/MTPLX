@@ -10171,6 +10171,9 @@ class SessionBank:
         rows: list[Any],
         draft: list[Any],
     ) -> None:
+        # Views are made here and read later, by a restore or by the SSD writer. Either may run
+        # on another thread, and a stream belongs to the thread that made it.
+        mx.eval([leaf for state in (*rows, *draft) for leaf in state if leaf is not None])
         shared_nbytes = _tree_nbytes(rows) + _tree_nbytes(draft)
         if draft and entry.live_ref_only and entry.mtp_history_cache_ref is not None:
             _point_layers_at(entry.mtp_history_cache_ref, range(len(draft)), draft)
