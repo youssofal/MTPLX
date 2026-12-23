@@ -34,16 +34,15 @@ class Walk:
     each width as an answer's first round and after each other width. ``drafted`` starts
     with the one a fresh answer takes first; the walk proves what that answer needs, then
     the widths a returning chat opens with or an answer ends with. ``copied`` widths check
-    text copied from the prompt: no draft step, but one follows. ``until``
-    (``time.perf_counter``) ends it early.
+    text copied from the prompt, without a draft step: ``next`` gives them as negative
+    numbers. ``until`` (``time.perf_counter``) ends it early.
     """
 
     def __init__(self, drafted: Sequence[int], copied: Sequence[int] = (), until: float | None = None) -> None:
         self.until = until
-        self.drafted = drafted = tuple(dict.fromkeys(int(w) for w in drafted))
+        drafted = tuple(dict.fromkeys(int(w) for w in drafted))
         first, *others = drafted
-        pairs = [(None, first), (first, first)]
-        pairs += [pair for w in copied if w not in drafted for pair in ((first, int(w)), (int(w), first))]
+        pairs = [(None, first), (first, first), *((-int(w), -int(w)) for w in copied)]
         pairs += [*((a, b) for a in drafted for b in drafted), *((None, b) for b in others)]
         self.left: dict[tuple[int | None, int], int] = dict.fromkeys(pairs, PAIR_ROUNDS)
         self.unproved: list[tuple[int | None, int]] = []
@@ -60,11 +59,8 @@ class Walk:
 
         if not self.left or (self.until is not None and time.perf_counter() > self.until):
             return None
-        last = None if self.opening else self._last
-        here = [b for a, b in self.left if a == last]
-        if here:
-            return last if last in here else here[0]
-        return next((a for a, _b in self.left), None)
+        before, width = next(iter(self.left))
+        return width if before is None or before == self._last else before
 
     def saw(self, width: int, compiled: bool) -> None:
         pair, self._last = (None if self.opening else self._last, int(width)), int(width)

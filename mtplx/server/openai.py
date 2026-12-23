@@ -59531,16 +59531,18 @@ class _BackgroundWarmup:
         if step["kind"] == "lane":
             lane = next(s for s in _rehearsal.STEPS if s.name == step["name"])
             return bool(lane.run(self.state, stop.is_set))
-        prompt, splice = _rehearsal.invented_tokens(16), None
+        rows, splice = int(step["rows"]), None
+        # Nano reads this prompt itself, in pieces of up to 256: a short and a long one, and
+        # past 2,048 tokens in the other kind of attention. The 35B lays out its own.
+        prompt = _rehearsal.invented_tokens(300 if rows <= 2048 else 2048 + 300)
         if step["kind"] == "picture":
             spec = _server_vision_spec(self.state)
             picture = [spec.vision_start_token_id, spec.image_token_id, spec.vision_end_token_id]
             prompt, splice = _materialize_vision_splice(
-                self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:]]
+                self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:16]]
             )
         # As long as a chat gets before it opens on the next size: the rehearsal's own
-        # prompt (generation.SHORT_ENDS) and 1,024 tokens of answer still have to fit.
-        rows = int(step["rows"])
+        # prompt (280 tokens) and 1,024 of answer still have to fit.
         with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1400)) as rehearsal:
             generated = _idle_generation(
                 self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice
@@ -59709,9 +59711,9 @@ def _prewarm_gqa_packed_pipelines() -> bool:
 
 
 #: Enough to prove what a first answer runs on, so that a message sent the moment the
-#: server is ready finds it (1.6 s on an M5 Max). The first start after an update builds its
-#: kernels too: it stops here and goes on while idle.
-START_REHEARSAL_S = 2.0
+#: server is ready finds it (1.0 s for the 35B, 1.6 s for Nano on an M5 Max). The first start
+#: after an update builds its kernels too: it stops here and goes on while idle.
+START_REHEARSAL_S = 3.0
 
 
 def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
@@ -59736,10 +59738,11 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         def warm() -> dict[str, Any]:
             # With the block drafter and on Nano the work goes into the programs a first
             # answer runs on; the idle server proves the rest.
+            # Nano reads this prompt itself: more than 32 rows use other kernels than fewer.
             with _rehearsal.rehearsing(0, seconds=START_REHEARSAL_S) if rehearse else nullcontext() as guard:
                 return _run_generation(
                     state,
-                    prompt_ids,
+                    _rehearsal.invented_tokens(256 + 24) if rehearse else prompt_ids,
                     max_tokens=None if rehearse else warmup_tokens,
                     temperature=state.args.temperature,
                     top_p=state.args.top_p,
@@ -59747,6 +59750,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                     seed=0,
                     request_observability={"warmup": True},
                     cancel_event=guard,
+                    prefill_chunk_tokens=256 if rehearse else None,
                 )
 
         generated = _submit_foreground_model_work(state, warm, batch_key="startup.warmup").result()
