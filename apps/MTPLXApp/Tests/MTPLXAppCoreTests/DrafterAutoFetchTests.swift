@@ -218,6 +218,28 @@ final class DrafterAutoFetchTests: XCTestCase {
         )
     }
 
+    func testASlowerDrafterIsNeverOfferedAsTheFasterOne() throws {
+        func state(_ json: String) throws -> FasterDrafterState? {
+            let drafter = try JSONDecoder().decode(OptionalDrafterInfo.self, from: Data(json.utf8))
+            let row = ModelUpdateInfo(repoID: "x/y", path: "/packs/y", state: "up-to-date", optionalDrafter: drafter)
+            return FasterDrafterState.resolve(check: row, transfer: nil, status: nil)
+        }
+        XCTAssertNil(try state(#"{"available": true, "default_in_lossless": false, "default_in_s_mode": false}"#))
+        XCTAssertNotNil(try state(#"{"available": true, "default_in_lossless": false, "default_in_s_mode": true}"#))
+        // An engine that does not say.
+        XCTAssertNotNil(try state(#"{"available": true}"#))
+    }
+
+    func testTheEnginesNoteIsReadAndAnyOtherShapeIsNothingToSay() throws {
+        func note(_ json: String) throws -> String? {
+            try JSONDecoder().decode(DrafterHealth.self, from: Data(json.utf8)).note
+        }
+        XCTAssertEqual(try note(#"{"wanted": "block-drafter", "using": "mtp", "note": "It is downloading now."}"#), "It is downloading now.")
+        XCTAssertNil(try note(#"{"wanted": "mtp", "note": null}"#))
+        XCTAssertNil(try note(#"{"note": 3}"#))
+        XCTAssertNil(try note("[]"))
+    }
+
     // MARK: (b) Offline or an error fails open
 
     func testAFailedInstallFailsOpenWithTheReason() async throws {

@@ -57,15 +57,12 @@ public enum DrafterAutoFetch {
 
     /// Whether the launch of `configuration` should fetch a drafter first.
     /// Reads the saved choice, the engine's answer and the pack's folder: no
-    /// subprocess and no network. The chip and the memory are the engine's
-    /// business, so they are not read here.
+    /// subprocess and no network.
     ///
     /// - Parameter checkRow: the pack's `optional_drafter` from the last
     ///   update check: the engine's answer for this model on this Mac.
     public static func decision(
         configuration: MTPLXAppConfiguration,
-        chipGeneration _: Int? = nil,
-        memoryBytes _: UInt64 = 0,
         checkRow: OptionalDrafterInfo? = nil
     ) -> Decision {
         let speculation = configuration.effectiveSpeculationMode

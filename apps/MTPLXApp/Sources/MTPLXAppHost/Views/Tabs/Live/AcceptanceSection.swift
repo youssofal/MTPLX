@@ -31,6 +31,8 @@ struct AcceptanceSection: View {
         let smoothedMetrics: SmoothedMetrics
         let drafterLane: DrafterLaneReadout?
         let blockDrafterActive: Bool
+        /// Why the block drafter is not drafting, in the engine's words.
+        let drafterNote: String?
         let hasInFlight: Bool
     }
 
@@ -60,6 +62,7 @@ struct AcceptanceSection: View {
                 blockDrafterActive: BlockDrafterReadout.blockDrafterIsDrafting(
                     health: backend.health, settings: backend.settings, latest: nil
                 ),
+                drafterNote: backend.health?.drafter?.note,
                 hasInFlight: !backend.inFlight.isEmpty
             )
         })
@@ -110,6 +113,12 @@ struct AcceptanceSection: View {
         VStack(alignment: .leading, spacing: 12) {
             header(meanAcceptance: resolved.meanAcceptance, hasRows: !rows.isEmpty)
                 .lineLimit(1)
+            if isRunning, let note = changes.value.drafterNote {
+                Text(verbatim: note)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Brand.textHighlight.opacity(0.75))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if backend.observedCompletionCount > 0, !rows.isEmpty {
                 if rows.count > Self.visibleRows {

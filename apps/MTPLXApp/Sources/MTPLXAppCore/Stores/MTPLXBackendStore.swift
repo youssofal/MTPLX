@@ -2631,19 +2631,14 @@ public final class MTPLXBackendStore: ObservableObject {
         }
     }
 
-    /// Fetches the pack's block drafter before a launch that would draft
-    /// with it and finds none on disk (`DrafterAutoFetch`): Default mode on
-    /// Apple Silicon Macs meeting the family's memory floor, or S-Mode on any
-    /// Mac. It never fails the launch: offline, an error or a Stop leave the
-    /// engine on the model's own MTP head, exactly as before. Nil when this
-    /// launch has nothing to fetch.
+    /// Fetches the pack's block drafter before a launch that drafts with it
+    /// and finds none on disk; the engine says which launches do
+    /// (`DrafterAutoFetch`). It never fails the launch: offline, an error or
+    /// a Stop leave the engine on the model's own draft heads, and it keeps
+    /// trying while it answers. Nil when this launch has nothing to fetch.
     @discardableResult
     func installDrafterIfLaunchUsesIt(
-        configuration: MTPLXAppConfiguration,
-        chipGeneration: Int? = DetectedHardware.generationNumber(
-            in: HardwareInspector.detectLocalHardware().chipName
-        ),
-        memoryBytes: UInt64? = nil
+        configuration: MTPLXAppConfiguration
     ) async -> DrafterAutoFetch.Outcome? {
         // A transfer the user started owns the pack until it ends.
         guard modelPackUpdatingRepoID == nil else { return nil }
@@ -2653,8 +2648,6 @@ public final class MTPLXBackendStore: ObservableObject {
         )
         let decision = DrafterAutoFetch.decision(
             configuration: configuration,
-            chipGeneration: chipGeneration,
-            memoryBytes: memoryBytes ?? ProcessInfo.processInfo.physicalMemory,
             checkRow: row?.optionalDrafter
         )
         guard case .fetch(let pack, let drafterFolder) = decision,

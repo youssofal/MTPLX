@@ -1531,6 +1531,8 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     public var declineCounters: DeclineCounters?
     /// What the daemon actually runs under the selected mode (`smode_runtime`).
     public var smodeRuntime: SModeRuntimeHealth?
+    /// Which drafter it should use and what it does about a missing one.
+    public var drafter: DrafterHealth?
 
     /// Detailed `/health` `"native_engine"` report from `mtplx/engine/sites.py`.
     public struct NativeEngineHealthPayload: Codable, Equatable, Sendable {
@@ -1997,6 +1999,26 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         case verifyNativePct = "verify_native_pct"
         case declineCounters = "decline_counters"
         case smodeRuntime = "smode_runtime"
+        case drafter
+    }
+}
+
+/// `/health` `"drafter"`. Any other shape reads as nothing to say.
+public struct DrafterHealth: Codable, Equatable, Sendable {
+    /// One plain sentence while the block drafter this engine should use
+    /// does not draft; nil when all is well.
+    public var note: String?
+
+    enum CodingKeys: String, CodingKey {
+        case note
+    }
+
+    public init(note: String? = nil) {
+        self.note = note
+    }
+
+    public init(from decoder: Decoder) {
+        note = try? decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(String.self, forKey: .note)
     }
 }
 
