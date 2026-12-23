@@ -276,9 +276,9 @@ def scan_metal_source(rel_path: str, src: str) -> list[ThreadgroupSite]:
 def scan_repo_threadgroups(root: pathlib.Path = ROOT) -> list[ThreadgroupSite]:
     sites: list[ThreadgroupSite] = []
     for path in sorted(root.rglob("*")):
-        if not path.is_file() or any(part in SKIP_DIRS for part in path.parts) or belongs_to_a_module(path):
-            continue
         rel = path.relative_to(root).as_posix()
+        if not path.is_file() or not SKIP_DIRS.isdisjoint(rel.split("/")) or belongs_to_a_module(path):
+            continue
         if path.suffix == ".py":
             sites.extend(scan_python_source(rel, module_source(path)))
         elif path.suffix in METAL_EXTS:

@@ -294,7 +294,7 @@ def _iter_repo_sources() -> list[pathlib.Path]:
         if not base.exists():
             continue
         for path in sorted(base.rglob("*")):
-            if not path.is_file() or any(part in SKIP_DIRS for part in path.parts):
+            if not path.is_file() or not SKIP_DIRS.isdisjoint(path.relative_to(ROOT).parts):
                 continue
             if (path.suffix == ".py" or path.suffix in NATIVE_EXTS) and not belongs_to_a_module(path):
                 out.append(path)
