@@ -257,8 +257,103 @@ def test_a_small_chat_does_not_keep_a_large_pool(driver) -> None:
     driver._retain_cohort((2,))
     driver._retain_cohort((), park=True)
     kept = driver._slot_single_caches[2][0]
-    assert type(kept) is q4.QSACache and kept.kv.keys.shape[2] == q4.bank_rows(300)
-    assert _same(kept, _bank(300, 20))
+    assert kept._pool.pool_cap == 64
+    driver._live_slots.clear()
+    driver._trim_pools(idle=True)  # the model's thread has had nothing to do for a second
+    assert kept._pool.pool_cap == 2 and kept.nbytes == kept._pool.nbytes and _same(kept, _bank(300, 20))
+
+
+def test_a_chat_that_comes_back_alone_copies_only_itself_and_waits_once(driver, cost) -> None:
+    for sid in (1, 2, 3, 4):
+        driver.arrive(sid, 3000)
+    driver._sync_active_cohort((1, 2, 3, 4))
+    driver._retain_cohort((), park=True)
+    chats = {sid: driver._slot_single_caches[sid] for sid in (1, 2, 3, 4)}
+    cost.waits = 0
+    q4.bring_chats_home(chats[1], driver._slot_single_mtp_caches[1])
+    assert cost.waits == 1 and type(chats[1][0]) is type(chats[1][2]) is q4.QSACache
+    assert all(isinstance(chats[sid][at], q4.HeldQSACache) for sid in (2, 3, 4) for at in (0, 2))
+    assert all(_same(chats[sid][2], _bank(3000, 10 * sid + 1)) for sid in (1, 2, 3, 4))
+
+
+def test_the_last_agent_does_not_keep_the_memory_of_those_that_were_cancelled(driver, monkeypatch) -> None:
+    now = [100.0]
+    monkeypatch.setattr(server.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(q4, "_REGROUP_IN_FLIGHT_BYTES", 1)  # a layer between two rounds
+    for sid in (1, 2, 3, 4):
+        driver.arrive(sid, 14_000)
+    driver._sync_active_cohort((1, 2, 3, 4))
+    group = [driver._active_cache[0], driver._active_cache[2], driver._active_mtp_cache[0]]
+    held = sum(pool.nbytes for pool in group)
+    for sid in (2, 3, 4):
+        driver.release_slot(sid)
+    writer = [driver._active_cache[0], driver._active_cache[2], driver._active_mtp_cache[0]]
+
+    def rounds(n):
+        for _ in range(n):
+            driver._trim_pools()
+        return [pool.pool_cap for pool in writer]
+
+    assert rounds(3) == [256, 256, 256]  # another agent may come for them
+    now[0] += driver.SPARE_PAGES_WAIT_S
+    driver._live_slots[5] = SimpleNamespace(slot_id=5)  # and one is on its way, so they stay
+    assert rounds(3) == [256, 256, 256]
+    del driver._live_slots[5]
+    rounds(1)
+    now[0] += driver.SPARE_PAGES_WAIT_S
+    assert [rounds(1), rounds(1), rounds(1)] == [[64, 256, 256], [64, 64, 256], [64, 64, 64]]
+    assert 4 * sum(pool.nbytes for pool in writer) == held
+    assert _same(writer[0].extract_slot(0), _bank(14_000, 10)) and _same(writer[1].extract_slot(0), _bank(14_000, 11))
+    writer[0].ensure_tail_pages_writable(4)
+
+
+def test_a_chat_dropped_while_its_pool_moves_gives_back_its_own_pages(driver, monkeypatch) -> None:
+    for sid in (1, 2, 3, 4):
+        driver.arrive(sid, 2000)
+    driver._sync_active_cohort((1, 2, 3, 4))
+    driver.release_slot(1)  # its pages are free, so the pool can be made smaller
+    driver._retain_cohort((3, 4), park=True)
+    saved, pool = driver._slot_single_caches.pop(2), driver._active_cache[0]
+    take_back = q4.PagedBatchedQSACache._take_back_pages
+
+    def then_dropped_on_another_thread(self):
+        take_back(self)
+        saved.clear()
+        gc.collect()
+
+    monkeypatch.setattr(q4.PagedBatchedQSACache, "_take_back_pages", then_dropped_on_another_thread)
+    pool.shrink()
+    monkeypatch.undo()
+    pool._take_back_pages()
+    live = [pid for pids in pool._slot_pages for pid in pids]
+    assert not set(live) & set(pool._free_pages) and all(pool._page_refcounts[pid] == 1 for pid in live)
+    assert _same(pool.extract_slot(0), _bank(2000, 30)) and _same(pool.extract_slot(1), _bank(2000, 40))
+
+
+def test_a_chat_is_written_to_the_ssd_from_its_pages_one_layer_at_a_time(driver) -> None:
+    from mtplx import session_bank
+    from mtplx.cache_bank.codec import TreeCodec
+
+    for sid in (1, 2):
+        driver.arrive(sid, 3000)
+    driver._sync_active_cohort((1, 2))
+    driver._retain_cohort((1,), park=True)
+    chat, group = driver._slot_single_caches.pop(2), driver._active_cache[0]
+    view = session_bank._held_for_writing(chat)
+    want = session_bank.snapshot_cache_lazy_hybrid(_context(3000, 2))
+    # The writer has a hold of its own: what becomes of the chat meanwhile does not reach it.
+    chat[0].trim(1000)
+    q4.bring_chats_home(chat)
+    del chat
+    ours, plain = TreeCodec(block_size=256), TreeCodec(block_size=256)
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    spec = ours.encode(view.states)
+    assert mx.get_peak_memory() - before < 1.5 * view.states[0].nbytes
+    assert spec == plain.encode(want.states) and dict(ours.tensors) == dict(plain.tensors)
+    assert group.total_live_pages == 24
+    del view
+    assert group.total_live_pages == 12
 
 
 def test_a_cancelled_or_forgotten_chat_frees_its_pages_at_once(driver) -> None:
@@ -325,13 +420,13 @@ def test_chats_that_are_let_go_make_the_pool_smaller(driver) -> None:
     del driver._slot_single_caches[2]
     assert driver._reclaimable_paged_pool_bytes()[0] > before // 4
     assert driver.compact_active_paged_pool() > before // 4 and driver.held_pools().group == 128
-    # Everybody gone: the pool stays as long as the chats in it fill it, and goes when they do not.
+    # Everybody gone: the pool stays the home of the chats in it, and shrinks to them when memory is needed.
     driver._retain_cohort((), park=True)
     kept = driver._slot_single_caches[1][0]
     assert isinstance(kept, q4.HeldQSACache) and driver._resting_pools[0]() is kept._pool
     del driver._slot_single_caches[3]
-    driver._reclaimable_paged_pool_bytes()
-    assert type(kept) is q4.QSACache and driver._resting_pools[0]() is None and _same(kept, _bank(1000, 10))
+    assert driver._reclaimable_paged_pool_bytes()[0] > 0 < driver.compact_active_paged_pool()
+    assert driver._resting_pools[0]() is kept._pool and kept._pool.pool_cap == 4 and _same(kept, _bank(1000, 10))
 
 
 def test_shared_pages_stay_shared_while_a_chat_is_away_and_when_it_comes_back(driver) -> None:

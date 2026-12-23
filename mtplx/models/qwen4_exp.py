@@ -47,7 +47,7 @@ import struct
 import sys
 import time
 import weakref
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -7822,6 +7822,12 @@ class HeldQSACache(QSACache):
         other._cow_prefix_pages = self._cow_prefix_pages  # so it shares them again when it joins
         other._came_back = True
 
+    def lend(self) -> "HeldQSACache":
+        """A second hold on the same rows, for a reader that must not see what becomes of this one."""
+
+        self.lend_to(other := QSACache(compress_ratio=self.ratio))
+        return other
+
     def __getattr__(self, name: str) -> Any:
         if name not in ("raw_keys", "pooled") or "_pool" not in self.__dict__:
             raise AttributeError(name)
@@ -7842,16 +7848,23 @@ class HeldQSACache(QSACache):
         self.kv.keys = self.kv.values = self.raw_keys = self.pooled = None
         return pids
 
-    def bring_home(self, *, room: bool = True) -> None:
-        """Copy the rows out of the pool. Settled at once: a pending read would make the group's next write copy the pool."""
+    def copy_out(self, *, room: bool = False) -> QSACache:
+        """The rows in a cache of their own, not computed yet. The pages stay with this one."""
 
-        pool, home = self._pool, QSACache(compress_ratio=self.ratio)
-        pool._copy_rows_out(home, self._pids, int(self.kv.offset), self.pooled_len, room=room)
-        mx.eval(qwen4_cache_arrays(home))
-        pool._given_back.append(self._let_go())
-        self.kv.keys, self.kv.values, self.raw_keys, self.pooled = home.kv.keys, home.kv.values, home.raw_keys, home.pooled
-        if pool._retired:
-            pool.retire()
+        out = QSACache(compress_ratio=self.ratio)
+        self._pool._copy_rows_out(out, self._pids, int(self.kv.offset), self.pooled_len, room=room)
+        return out
+
+    def state_for_writing(self) -> tuple:
+        """This layer's state in arrays of its own. The pages stay with this one."""
+
+        mx.eval(qwen4_cache_arrays(out := self.copy_out()))
+        return out.state
+
+    def bring_home(self, *, room: bool = True) -> None:
+        """Copy the rows out of the pool, which gets its pages back."""
+
+        bring_chats_home([self], room=room)
 
     def hand_over(self) -> list[int]:
         """The pages themselves, for the group that owns this pool."""
@@ -7872,6 +7885,24 @@ class HeldQSACache(QSACache):
     @property
     def nbytes(self) -> int:
         return self._pool.nbytes * len(self._pids) // max(1, self._pool.pool_cap)
+
+
+def bring_chats_home(*caches: Optional[Sequence[Any]], room: bool = True) -> None:
+    """Give every layer of ``caches`` that still lives in a group's page pool rows of its own, all in one go.
+
+    That is one wait for the GPU, and it has to be one: a read that is still pending would make the group's
+    next write copy the whole pool.
+    """
+
+    held = [layer for cache in caches for layer in cache or () if isinstance(layer, HeldQSACache)]
+    if not held:
+        return
+    homes = [layer.copy_out(room=room) for layer in held]
+    mx.eval([a for home in homes for a in qwen4_cache_arrays(home)])
+    for layer, home in zip(held, homes):
+        layer._pool._given_back.append(layer._let_go())
+        layer.kv.keys, layer.kv.values = home.kv.keys, home.kv.values
+        layer.raw_keys, layer.pooled = home.raw_keys, home.pooled
 
 
 @dataclass(frozen=True)
@@ -8111,7 +8142,6 @@ class PagedBatchedQSACache(BatchedQSACache):
         self._native_bucketed: bool = False
         self._held: weakref.WeakSet[HeldQSACache] = weakref.WeakSet()  # chats that left and still have rows here
         self._given_back: deque[tuple[int, ...]] = deque()  # their pages, once they are done with them
-        self._retired: bool = False
 
     @property
     def pool_cap(self) -> int:
@@ -8151,19 +8181,25 @@ class PagedBatchedQSACache(BatchedQSACache):
                 return
 
     def retire(self) -> None:
-        """Nobody writes here any more. The pool stays the home of the chats that left it while they fill
-        most of it, and the next group that one of them joins gets it back."""
+        """Nobody writes here any more. The pool stays the home of the chats that left it, and the next group
+        that one of them joins gets it back."""
 
         self._take_back_pages()
         for pids in self._slot_pages:
             for pid in pids:
                 self._release_page_ref(pid)
         self.batch_size, self.offsets, self.pooled_lens, self._slot_pages, self._vision_rows = 0, [], [], [], None
-        held = list(self._held)
-        self._retired = 4 * self.nbytes <= 5 * sum(chat.nbytes for chat in held)
-        if not self._retired:
-            for chat in held:
-                chat.bring_home()
+
+    def shrink(self, *, tight: bool = False) -> int:
+        """Move the pages in use to a smaller pool, in place, and return the bytes that frees."""
+
+        if self.spare_pages(tight=tight) <= 0:
+            return 0
+        before, made = self.nbytes, self._compact_slots(range(self.batch_size), tight=tight)
+        mx.eval(qwen4_cache_arrays(made))
+        self.__dict__.update(made.__dict__)
+        self._take_over_held(made)
+        return before - self.nbytes
 
     @property
     def slot_offsets(self) -> list[int]:
@@ -8908,9 +8944,11 @@ class PagedBatchedQSACache(BatchedQSACache):
         keep: Sequence[int],
         *,
         bucket_pool: Optional[bool] = None,
+        tight: bool = False,
     ) -> "PagedBatchedQSACache":
-        """Physically compact pool buffers to retain only pages referenced by ``keep``."""
-        out = PagedBatchedQSACache(len(keep), compress_ratio=self.ratio, page_size=self.page_size)
+        """Physically compact pool buffers to retain only pages referenced by ``keep``, or held by chats that left."""
+        out = PagedBatchedQSACache(max(1, len(keep)), compress_ratio=self.ratio, page_size=self.page_size)
+        out.batch_size = len(keep)  # none in a pool that nobody writes in
         if self._vision_rows is not None:
             out._bind_vision_rows([self._vision_rows[i] for i in keep])
         out.offsets = [self.offsets[i] for i in keep]
@@ -8930,8 +8968,9 @@ class PagedBatchedQSACache(BatchedQSACache):
                     ordered_old.append(old_pid)
                 mapped.append(new_pid)
             new_slot_pages.append(mapped)
-        self._take_back_pages()
+        # The list first: a chat that is dropped on another thread from here on has pages of the new pool.
         held = list(self._held)
+        self._take_back_pages()
         for chat in held:
             for old_pid in chat._pids:
                 if old_pid not in old_to_new:
@@ -8941,8 +8980,8 @@ class PagedBatchedQSACache(BatchedQSACache):
         if ordered_old:
             idx_arr = mx.array(ordered_old, dtype=mx.int32)
             n_kept = len(ordered_old)
-            use_bucket = self._native_bucketed if bucket_pool is None else bool(bucket_pool)
-            target_cap = _bucket_pool_cap(n_kept) if use_bucket else n_kept
+            use_bucket = (self._native_bucketed and bool(keep)) if bucket_pool is None else bool(bucket_pool)
+            target_cap = self._cap_for(n_kept, tight) if use_bucket else n_kept
             pad_pages = max(0, target_cap - n_kept)
             for attr in ("k_pages", "v_pages", "raw_pages", "pooled_pages"):
                 src_buf = getattr(self, attr)
@@ -9066,12 +9105,14 @@ class PagedBatchedQSACache(BatchedQSACache):
 
     @property
     def total_live_pages(self) -> int:
-        scratch = set(self._scratch_pids)
-        return sum(
-            1
-            for pid, rc in enumerate(self._page_refcounts)
-            if rc > 0 and pid not in scratch
-        )
+        """Pages somebody still has. Any thread may ask, so chats it dropped count as gone already."""
+
+        counts = self._page_refcounts
+        live = len(counts) - counts.count(0) - len(self._scratch_pids)
+        if self._given_back:
+            back = Counter(pid for pids in list(self._given_back) for pid in pids)
+            live -= sum(pid < len(counts) and counts[pid] == n for pid, n in back.items())
+        return live
 
     @property
     def shared_page_count(self) -> int:
@@ -9102,29 +9143,38 @@ class PagedBatchedQSACache(BatchedQSACache):
         live = min(cap, int(self.total_live_pages) + len(self._scratch_pids))
         return int(self.nbytes) * live // cap
 
+    def _cap_for(self, live: int, tight: bool = False) -> int:
+        """Pages of a pool with ``live`` in use: the next of the usual sizes. ``tight``, when memory is short,
+        leaves only two for each writer to go on in, so that one chat less is always memory back."""
+        if live <= 0:
+            return 0
+        if not (self._native_bucketed and self.batch_size):
+            return live
+        usual = _bucket_pool_cap(live)
+        return min(usual, live + 2 * self.batch_size) if tight else usual
+
     @property
     def compacted_pool_cap(self) -> int:
         """Pool page capacity after ``compact()``."""
-        live = int(self.total_live_pages)
-        if live <= 0:
-            return 0
-        if self._native_bucketed:
-            return _bucket_pool_cap(live)
-        return live
+        return self._cap_for(int(self.total_live_pages))
+
+    def spare_pages(self, *, tight: bool = False) -> int:
+        """Pages that ``shrink`` would give back right now."""
+        return max(0, int(self._pool_cap) - self._cap_for(int(self.total_live_pages), tight))
+
+    def spare_nbytes(self, *, tight: bool = False) -> int:
+        """The bytes of ``spare_pages``."""
+        return int(self.nbytes) * self.spare_pages(tight=tight) // max(1, int(self._pool_cap))
 
     @property
     def reclaimable_free_pages(self) -> int:
         """Number of backing pages that ``compact()`` can reclaim right now."""
-        return max(0, int(self._pool_cap) - int(self.compacted_pool_cap))
+        return self.spare_pages()
 
     @property
     def reclaimable_compact_nbytes(self) -> int:
         """Byte savings recoverable by calling ``compact()``."""
-        cap = int(self._pool_cap)
-        reclaim = int(self.reclaimable_free_pages)
-        if cap <= 0 or reclaim <= 0:
-            return 0
-        return int(self.nbytes) * reclaim // cap
+        return self.spare_nbytes()
 
     @property
     def compact_transient_nbytes(self) -> int:

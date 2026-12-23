@@ -1,5 +1,7 @@
 """CPU regression for the stream's deferred commit of a short Qwen4 V3 turn."""
 
+import gc
+from concurrent.futures import Future
 from contextlib import contextmanager
 from threading import Lock
 from types import SimpleNamespace
@@ -13,6 +15,7 @@ from mtplx.batching.v3_scheduler import (
 )
 from mtplx.checkpoint_anchors import record_nbytes
 from mtplx.engine_session import EngineSessionManager
+from mtplx.models import qwen4_exp as q4
 from mtplx.models.qwen4_exp import ArraysCache, HeldQSACache, QSACache
 from mtplx.server import openai as server
 from mtplx.session_bank import SessionBank, _live_cache_nbytes
@@ -171,13 +174,19 @@ def test_a_chat_that_ends_beside_another_is_saved_by_reference_and_goes_on_exact
         assert driver._active_cache[0].total_live_pages == 2 and entry.held_nbytes >= entry.cache_ref[0].nbytes > 0
         state.sessions.get_or_create("owner").commit(prompt_ids=ids, generated_ids=chat.emitted_tokens, finish_reason="stop")
 
-        # The next turn starts from that page and the draft history's, copies each once, and reads the
-        # answer's last token with its own text.
-        copies, real = [], HeldQSACache.bring_home
-        monkeypatch.setattr(HeldQSACache, "bring_home", lambda self: (copies.append(self), real(self))[1])
+        # The next turn starts from that page and the draft history's, copies each once and both in one go, and
+        # reads the answer's last token with its own text.
+        copies, real = [], q4.bring_chats_home
+
+        def bring(*caches, room=True):
+            if held := [layer for cache in caches for layer in cache or () if isinstance(layer, HeldQSACache)]:
+                copies.append(held)
+            real(*caches, room=room)
+
+        monkeypatch.setattr(q4, "bring_chats_home", bring)
         more = ids + chat.emitted_tokens + [6, 7]
         follow, _ = prefill(3, more)
-        assert copies == [driver._slot_single_caches[3][0], *driver._slot_single_mtp_caches[3]]
+        assert copies == [[driver._slot_single_caches[3][0], *driver._slot_single_mtp_caches[3]]]
         assert all(isinstance(kept, HeldQSACache) for kept in (entry.cache_ref[0], *entry.mtp_history_cache_ref))
         assert follow.prefix_restored_tokens == len(ids) and model.calls == [*read, 3]
         warm, cold = driver._slot_single_caches[3], model.make_cache()
@@ -251,3 +260,64 @@ def test_partial_trunk_restore_keeps_shifted_draft_without_unusable_retry():
         assert driver._slot_has_aligned_mtp_locked(2) and driver._slot_mtp_position_bases[2] > 0
         assert "prompt_gdn_boundaries" not in state.extra
         assert "prompt_boundary_logits" not in state.extra
+
+
+@pytest.mark.parametrize("ssd", [False, True])
+def test_one_saved_chat_goes_when_one_is_enough(ssd, monkeypatch):
+    """The store trims itself by what the engine holds beside it. A chat that lives in the group's pages gives them
+    back only when the pool shrinks, and until then the ceiling saw the others as too many as well."""
+
+    monkeypatch.setattr(server, "_commit_prompt_prefix_for_request", lambda *_a, **_k: False)
+    with _stream() as (driver, bank, prefill, _ids, _):
+        state, wide = driver.state, 64
+        state.v3_scheduler.scheduler.max_lanes = 8
+        driver.model.model.embed_tokens = lambda x: mx.broadcast_to(x[..., None].astype(mx.bfloat16), (*x.shape, wide))
+        prompts = {s: [s] * 3999 + [2] for s in (1, 2, 3, 4)}
+        slots = {s: prefill(s, prompts[s], owner=f"chat{s}") for s in prompts}
+        driver._sync_active_cohort(tuple(prompts))
+        jobs = []
+        if ssd:
+            bank.cold_tier = SimpleNamespace(
+                enabled=True, min_prefix_tokens=512, SUPPORTS_SPILL_DEADLINE=True, spill_entry=lambda *_a, **_k: True)
+            bank.cold_enqueue_dispatch = lambda job: (jobs.append(job), Future())[1]
+        for s in (2, 3, 4):
+            slot, st = slots.pop(s)
+            slot.emitted_tokens.clear()  # it ended with a stop token
+            driver.free_slot_state_fn(st)
+            assert server._store_generation_final_history_snapshot(
+                state, session_id=f"chat{s}", prompt_ids=prompts[s], messages=[], assistant_content="a",
+                generated={"tokens": [], "_final_state": slot.metadata.pop("_final_state")}, thinking_enabled=False,
+                policy_fingerprint="policy", prompt_vision_splice=None,
+            )["stored"]
+        del slot, st
+        entries = {e.session_id: e for e in bank._entries.values()}
+        assert len(entries) == 3 and all(isinstance(e.cache_ref[0], HeldQSACache) for e in entries.values())
+        want = {s: [a + 0 for a in entries[f"chat{s}"].cache_ref[0].lend().state_for_writing()[:2]] for s in (2, 3, 4)}
+        one = entries["chat2"].held_nbytes
+        del entries
+        gc.collect()
+        mx.eval(want)
+        mx.clear_cache()
+        full, held = mx.get_active_memory(), bank.total_nbytes
+        # The engine is over its plan by a third of a chat.
+        bank.dynamic_ceiling_fn = lambda: held - one // 3 - (
+            (mx.get_active_memory() - bank.total_nbytes) - (full - held))
+        queued = len(jobs)
+        bank._evict_if_needed()
+        gc.collect()
+        assert sorted(e.session_id for e in bank._entries.values()) == ["chat3", "chat4"]
+        if ssd:
+            # It waits for its write where it is, and nobody else goes meanwhile.
+            view, = (ref() for ref in bank._persistence_pending.values() if ref().evicted_lease is not None)
+            assert len(jobs) == queued + 1 and isinstance(view.cache_snapshot.states[0], HeldQSACache)
+            assert mx.get_active_memory() <= full * 1.01
+            assert all(mx.array_equal(a, b) for a, b in zip(view.cache_snapshot.states[0].state_for_writing(), want[2]))
+            del view
+            jobs[-1]()
+            gc.collect()
+        assert mx.get_active_memory() < full - 0.8 * one  # all but the two pages the writer goes on in
+        for s in (3, 4):
+            kept = next(e for e in bank._entries.values() if e.session_id == f"chat{s}").cache_ref[0]
+            assert isinstance(kept, HeldQSACache)
+            assert all(mx.array_equal(a, b) for a, b in zip(kept.state_for_writing(), want[s]))
+        assert driver._active_cache[0].extract_slot(0).offset == 4000
