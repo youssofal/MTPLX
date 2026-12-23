@@ -38827,6 +38827,7 @@ class _Qwen4BatchedExecutionDriver:
             try:
                 near_res = restore_near_fn(runtime, source_entry, int(target_pos), **near_kw)
             except Exception:
+                LOGGER.warning("Qwen4 group restore: copying a saved prefix raised", exc_info=True)
                 near_res = None
             if near_res is None:
                 return None
@@ -39490,6 +39491,20 @@ class _Qwen4BatchedExecutionDriver:
                 ram_reuse,
                 min_installed=floor_len,
             )
+            if ram_near_hit is None:
+                # The best match can be a conversation that is still being written and
+                # refuse the copy. An older entry with the same prefix serves just as well.
+                refused = getattr(bank, "last_miss_reason", None)
+                ram_near_hit = _run_near_lookup(
+                    min_restore=floor_len,
+                    block_floor=512,
+                    prefetched_cold_near=None if allow_async_ssd else self._SSD_PREFETCH_UNSET,
+                )
+                LOGGER.warning(
+                    "Qwen4 group restore: the best saved prefix (%d of %d tokens) could not be installed (%s); %s",
+                    ram_reuse, n, refused,
+                    f"used another with {ram_near_hit[1]} tokens" if ram_near_hit else "reading the prompt again",
+                )
             if ram_near_hit is not None:
                 return ram_near_hit
 
