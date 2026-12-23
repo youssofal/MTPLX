@@ -60,9 +60,10 @@ def test_three_drafts_write_one_bank_with_or_without_page_inputs():
     def copy(a, b):
         return _step("vn_copybfloat16bfloat16", (0, a, 0, "r"), (1, b, 0, "w"), inline=[(2, (64).to_bytes(4, "little"))])
 
-    def recorded(page_inputs):
+    def recorded(page_inputs, lengths=(128, 160, 144)):  # a free buffer may be a little too long
         return ProgramIR(
-            "draft", [BufferIR(0, "input", 128, 3, True), BufferIR(1, "temp", 128), BufferIR(2, "output", 128, 7)],
+            "draft", [BufferIR(0, "input", lengths[0], 3, True), BufferIR(1, "temp", lengths[1]),
+                      BufferIR(2, "output", lengths[2], 7)],
             [_step(scatter, (2, 0, 0, "w")), _step("attend", (0, 0, 0, "r")),
              copy(0, 1), _step(scatter, (2, 1, 0, "w")), _step("attend", (0, 1, 0, "r")),
              copy(1, 2), _step(scatter, (2, 2, 0, "w")), _step("attend", (0, 2, 0, "r"))],
@@ -70,8 +71,8 @@ def test_three_drafts_write_one_bank_with_or_without_page_inputs():
             [empty] * 7 + [replace(bank, buffer=2)] + [empty] * 3,
         )
 
-    for page_inputs in (0, 3):
-        ir = recorded(page_inputs)
+    for page_inputs, lengths in ((0, (128, 160, 144)), (3, (160, 128, 128))):
+        ir = recorded(page_inputs, lengths)
         reuse_draft_banks(ir)
         assert ir.check() == [] and ir.output_alias == {7: 3} and [b.id for b in ir.buffers] == [0]
         assert [s.kernel_name[:7] for s in ir.steps] == ["scatter", "attend"] * 3
@@ -116,6 +117,7 @@ def _recurrent_ir():
 
 def test_recurrent_commit_reuses_only_unobserved_private_post_state():
     ir = _recurrent_ir()
+    ir.buffer(1).nbytes, ir.buffer(4).nbytes = 288, 272  # free buffers a little too long
     producer, commit = ir.steps
     meta = ir.buffer(2).data
     # A snapshot reader, a reused constant or an overlapping destination

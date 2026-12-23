@@ -48,12 +48,13 @@ def _write_in_place(ir: ProgramIR, banks) -> None:
 def _drop_bank_copy(ir: ProgramIR, i: int, o: int) -> bool:
     src, dst = ir.inputs[i], ir.outputs[o]
     a = src.buffer
+    # A recorded length may be more than the array's: the library hands out a free buffer a little too long.
     views = Counter(array.buffer for array in ir.inputs + ir.outputs)
     buffers = {b.id: b for b in ir.buffers}
     if (a < 0 or views[a] != 1 or i in ir.output_alias.values() or o in ir.output_alias
             or buffers[a].role != "input" or not buffers[a].clobbered or src.offset
             or not src.flags & 2 or src.dtype not in ("float16", "bfloat16")
-            or dst != replace(src, buffer=dst.buffer) or buffers[a].nbytes != src.nbytes
+            or dst != replace(src, buffer=dst.buffer) or buffers[a].nbytes < src.nbytes
             or not 0 < src.data_size < 2**32):
         return False
     old = _uses(ir, [a])[a]
@@ -73,7 +74,7 @@ def _drop_bank_copy(ir: ProgramIR, i: int, o: int) -> bool:
     b = copy.bindings[1][1]
     last = b == dst.buffer
     if (copy.bindings != [(0, a, 0, "r"), (1, b, 0, "w")] or views[b] != int(last)
-            or buffers[b].role != ("output" if last else "temp") or buffers[b].nbytes != src.nbytes):
+            or buffers[b].role != ("output" if last else "temp") or buffers[b].nbytes < src.nbytes):
         return False
     # Require the exact copy-then-scatter pattern. Carry the ordering
     # edge onto the scatter, including in recorded-barrier mode.
@@ -130,7 +131,7 @@ def reuse_recurrent_state(ir: ProgramIR) -> None:
         before, result = ir.inputs[pre.index], ir.outputs[out.index]
         if (flags != 15 or result.shape != (batch, heads, dv, dk)
                 or before.shape != result.shape or before.dtype != result.dtype
-                or result.offset or not result.flags & 2 or not post.nbytes == out.nbytes == result.nbytes):
+                or result.offset or not result.flags & 2 or min(post.nbytes, out.nbytes) < result.nbytes):
             continue
         # This temporary has exactly one producer and one consumer. The
         # unused post slot gets a read-only binding, never an alias of the
