@@ -41465,6 +41465,12 @@ class _Qwen4BatchedExecutionDriver:
             for idx, sid in enumerate(ids)
         )
 
+    def _pool_pages_ahead(self) -> int:
+        """Pages admission has set aside for everybody admitted, those that still read their prompts included."""
+        price = getattr(getattr(self._scheduler_obj(), "qwen4_capacity", None), "_paged_pool_cap", None)
+        slots = list(self._live_slots.values())
+        return int(price(slots)) if callable(price) and len(slots) >= 2 else 0
+
     def _sync_active_cohort(self, req_ids: tuple[int, ...]) -> None:
         from mtplx.models.qwen4_exp import (
             HeldQSACache,
@@ -41534,8 +41540,9 @@ class _Qwen4BatchedExecutionDriver:
                     sid: self._private_mtp_aligned_for_slot(sid, trunk_cache=self._slot_single_caches[sid])
                     for sid in joining
                 }
+                ahead = self._pool_pages_ahead()
                 [self._active_cache] = self._regroup(
-                    lambda group, *new: append_qwen4_slot_caches(group, new, paged=paged, **limits),
+                    lambda group, *new: append_qwen4_slot_caches(group, new, paged=True, pages_ahead=ahead, **limits),
                     *(self._slot_single_caches.pop(sid) for sid in joining),
                 )
                 prefers_ar = self._cohort_prefers_ar_locked(req_ids)
@@ -41592,8 +41599,9 @@ class _Qwen4BatchedExecutionDriver:
         singles = [self._slot_single_caches.pop(sid) for sid in req_ids]
         pools = [pool() for pool in self._resting_pools] if self._resting_pools else [None] * len(singles[0])
         self._resting_pools = ()
+        room = dict(limits, pages_ahead=self._pool_pages_ahead()) if paged else limits
         [self._active_cache] = regroup_by_layer(
-            lambda pool, *rows: merge_qwen4_caches(rows, paged=paged, pools=pool, **limits), pools, *singles,
+            lambda pool, *rows: merge_qwen4_caches(rows, paged=paged, pools=pool, **room), pools, *singles,
         )
         if paged:
             self._sync_scheduler_layout_state(req_ids, is_paged=True)

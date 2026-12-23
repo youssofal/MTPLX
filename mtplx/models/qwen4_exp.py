@@ -8042,6 +8042,11 @@ def _stable_pool_cap(needed: int, *, native_bucketed: bool = False) -> int:
     return cap
 
 
+# Agents that still read hold their rows themselves until they join, so a pool gets at most this many
+# pages early (about 0.8 GB on the 35B).
+_POOL_AHEAD_PAGES = 128
+
+
 def _bucket_max_pages(needed: int, *, min_bucket: int = 16) -> int:
     """Geometrically bucket paged page_table width (16, 32, 64, 128, ...)."""
     n = max(1, int(needed))
@@ -8661,8 +8666,13 @@ class PagedBatchedQSACache(BatchedQSACache):
         page_size: int = 256,
         reserved: int = 0,
         verify_width: int = 1,
+        pages_ahead: int = 0,
     ) -> "PagedBatchedQSACache":
-        """Build or extend a ``PagedBatchedQSACache`` with shared COW prefix deduplication."""
+        """Build or extend a ``PagedBatchedQSACache`` with shared COW prefix deduplication.
+
+        A pool that has to grow takes ``pages_ahead`` at once, the size everybody admitted will need, so
+        that it is not moved again for each of them. ``_POOL_AHEAD_PAGES`` bounds how early that is.
+        """
 
         if not caches:
             raise ValueError("PagedBatchedQSACache.from_single_caches requires at least one QSACache")
@@ -8752,13 +8762,14 @@ class PagedBatchedQSACache(BatchedQSACache):
         if needed_pages > out._pool_cap and previous == 0 and existing is not None and not any(c in out._held for c in caches):
             # No room in a pool that only departed chats live in: moving it would cost more than a new one.
             existing._take_over_held(out)
-            return cls.from_single_caches(caches, page_size=pg, reserved=reserved, verify_width=verify_width)
+            return cls.from_single_caches(caches, page_size=pg, pages_ahead=pages_ahead)
         if needed_pages > out._pool_cap:
             use_native_bucket = bool(
                 out._native_bucketed
                 or (existing is not None and isinstance(existing, PagedBatchedQSACache))
             )
-            target_cap = _stable_pool_cap(needed_pages, native_bucketed=use_native_bucket)
+            ahead = min(int(pages_ahead), needed_pages + _POOL_AHEAD_PAGES)
+            target_cap = _stable_pool_cap(max(needed_pages, ahead), native_bucketed=use_native_bucket)
             if target_cap >= 64:
                 out._native_bucketed = True
             out._grow_pool(target_cap, exact=True)

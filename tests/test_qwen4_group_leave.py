@@ -143,6 +143,28 @@ def test_an_agent_that_joins_waits_for_nobody_and_moves_nobody(driver, cost) -> 
         assert _same(driver._active_cache[2].extract_slot(at), _bank(driver.lengths[sid], 10 * sid + 1))
 
 
+def test_the_pool_moves_once_for_all_the_agents_that_were_let_in(driver, cost) -> None:
+    from mtplx.batching.admission import qwen4_paged_pool_cap
+
+    price = SimpleNamespace(_paged_pool_cap=lambda slots: qwen4_paged_pool_cap(sum(-(-s.reserved_tokens // 256) for s in slots)))
+    driver.state = SimpleNamespace(v3_scheduler=SimpleNamespace(scheduler=SimpleNamespace(qwen4_capacity=price)))
+    for sid in (1, 2, 3, 4):
+        driver.arrive(sid, 9000)
+    sizes = []
+    for ids in ((1, 2), (1, 2, 3), (1, 2, 3, 4)):
+        cost.waits = 0
+        driver._sync_active_cohort(ids)
+        sizes.append((driver._active_cache[0].pool_cap, cost.waits))
+    assert sizes == [(192, 0), (192, 0), (192, 0)]
+    for at, sid in enumerate((1, 2, 3, 4)):
+        assert _same(driver._active_cache[0].extract_slot(at), _bank(9000, 10 * sid))
+    # A very long prompt is not paid for long before it is there: at most 128 pages early.
+    driver.arrive(5, 14_000)
+    driver.arrive(6, 200_000)
+    driver._sync_active_cohort((1, 2, 3, 4, 5))
+    assert driver._active_cache[0].pool_cap == qwen4_paged_pool_cap(4 * 36 + 55 + 128) == 384
+
+
 def test_one_ends_as_another_joins(driver, cost) -> None:
     for sid in (1, 2, 3):
         driver.arrive(sid, 600)
