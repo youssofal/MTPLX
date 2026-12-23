@@ -137,6 +137,8 @@ def _stream(monkeypatch, text: str, tools: list[dict], **engine):
     # the guard is checked once a batch has drained either way, so it is
     # switched off here to keep the batched cases fast.
     monkeypatch.setenv("MTPLX_STREAM_PACER", "0")
+    # This engine writes 10,000 tokens at once. No client reads that fast on a busy Mac, so it waits for the reader.
+    monkeypatch.setenv("MTPLX_SSE_BACKPRESSURE_TIMEOUT_S", "30")
     state = _fake_state()
     state.runtime.tokenizer = CaptureTokenizer()
     state.args.stream_interval = 1
