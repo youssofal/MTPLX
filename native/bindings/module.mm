@@ -1551,10 +1551,9 @@ NB_MODULE(_engine, m) {
           "outputs"_a, "channels"_a, "uncached"_a, "keep"_a,
           "row_picks"_a, "named"_a)
       .def_prop_ro("mailbox", [](PyExpertBank& self) { return self.bank->mailbox(); })
-      .def("ask", [arrays](PyExpertBank& self, int layer, nb::handle jobs, nb::handle picks,
-                           nb::handle guess, nb::args after) {
-        return expert_ask(
-            self.bank, layer, *as_array(jobs), *as_array(picks), *as_array(guess), arrays(after));
+      .def("ask", [](PyExpertBank& self, int layer, nb::handle jobs, nb::handle picks,
+                     nb::handle guess) {
+        return expert_ask(self.bank, layer, *as_array(jobs), *as_array(picks), *as_array(guess));
       })
       .def("take", [arrays](PyExpertBank& self, int layer, nb::handle asked, nb::args after) {
         return expert_take(self.bank, layer, *as_array(asked), arrays(after));

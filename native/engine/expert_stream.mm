@@ -138,11 +138,6 @@ class ExpertAsk final : public mx::UnaryPrimitive {
     encoder.set_compute_pipeline_state(mail_kernel(stream(), kExpertAskKernel, kAskSource));
     encoder.set_input_array(inputs[0], 0);
     encoder.set_output_array(out, 1);
-    for (size_t i = 4; i < inputs.size(); ++i) {
-      if (!inputs[i].is_available()) {
-        encoder.set_input_array(inputs[i], 2);  // the picks replace it below: only the order counts
-      }
-    }
     encoder.set_input_array(inputs[1], 2);
     encoder.set_input_array(inputs[2], 3);
     encoder.dispatch_threads(MTL::Size(count, 1, 1), MTL::Size(std::min(count, 32), 1, 1));
@@ -226,20 +221,17 @@ mx::array expert_ask(
     int layer,
     const mx::array& jobs,
     const mx::array& picks,
-    const mx::array& guess,
-    const std::vector<mx::array>& after) {
+    const mx::array& guess) {
   if (jobs.size() < 1 || jobs.size() > ExpertBank::kMaxPicks || jobs.ndim() != 1 ||
       jobs.itemsize() != 4 || picks.shape() != jobs.shape() || picks.itemsize() != 4 ||
       guess.shape() != jobs.shape() || guess.itemsize() != 4) {
     throw std::invalid_argument("Expected three rows of up to 320 expert ids, 32-bit integers");
   }
   auto stream = mx::default_stream(mx::default_device());
-  std::vector<mx::array> inputs{
-      mx::contiguous(jobs, false, stream), mx::contiguous(picks, false, stream),
-      mx::contiguous(guess, false, stream), bank->mailbox()};
-  inputs.insert(inputs.end(), after.begin(), after.end());
   return mx::array(
-      jobs.shape(), mx::int32, std::make_shared<ExpertAsk>(stream, bank, layer), std::move(inputs));
+      jobs.shape(), mx::int32, std::make_shared<ExpertAsk>(stream, bank, layer),
+      {mx::contiguous(jobs, false, stream), mx::contiguous(picks, false, stream),
+       mx::contiguous(guess, false, stream), bank->mailbox()});
 }
 
 mx::array expert_take(

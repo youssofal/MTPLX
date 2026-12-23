@@ -239,8 +239,8 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
 // `expert_ask` copies the experts to load, `jobs` (each once, -1 for unused
 // places), `picks` (by row and rank, as many places) and `guess` (the next
 // layer's likely picks, as many places) into the mailbox and raises the event;
-// its result only carries the ordering. The GPU is through with everything in
-// `after` by then: the answer may overwrite the slots it read.
+// its result only carries the ordering. The GPU is through with the pass before
+// by then: the answer may overwrite the slots that one read.
 // `expert_take` waits for the answer and returns [2, places]: the slot of every
 // job and of every pick. Anything in `after` is encoded before the wait.
 mx::array expert_ask(
@@ -248,8 +248,7 @@ mx::array expert_ask(
     int layer,
     const mx::array& jobs,
     const mx::array& picks,
-    const mx::array& guess,
-    const std::vector<mx::array>& after);
+    const mx::array& guess);
 mx::array expert_take(
     const std::shared_ptr<ExpertBank>& bank,
     int layer,

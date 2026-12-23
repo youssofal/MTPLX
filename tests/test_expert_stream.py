@@ -319,20 +319,13 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
     assert stats["ordered_early"] >= stats["ordered_early_right"] > 0  # the second layer's, named by its router early
 
 
-@needs_engine
-@pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_a_long_prompt_read_side_by_side_leaves_the_resident_models_bits(tmp_path, monkeypatch, dtype):
-    """Steps that share one trip through the experts against the whole model reading them one by one."""
-
-    from types import SimpleNamespace
+def _whole_and_streamed(folder: Path, dtype, *, mtp_layers: int = 0) -> tuple:
+    """A tiny Nano with all of its experts in memory, the same one streamed, and the stream."""
 
     from mlx.utils import tree_flatten, tree_unflatten
 
-    from mtplx import generation
     from mtplx.models.nemochonk import Model, ModelArgs
 
-    monkeypatch.setattr(expert_stream, "STEP", 48)
     pattern = "M-M*EMEM*EM-"
     routed = [at for at, kind in enumerate(pattern) if kind == "E"]
     args = ModelArgs(
@@ -340,9 +333,10 @@ def test_a_long_prompt_read_side_by_side_leaves_the_resident_models_bits(tmp_pat
         gdp_n_qk_heads=2, gdp_n_v_heads=4, gdp_qk_head_dim=16, gdp_v_head_dim=16, gdp_num_householder=3,
         num_attention_heads=4, num_key_value_heads=1, head_dim=32, dsa_index_n_heads=2, dsa_index_head_dim=32, dsa_topk=4,
         moe_num_experts=64, moe_num_experts_per_tok=4, moe_latent_dim=32, moe_expert_hidden_dim=64,
-        moe_experts_format="mxfp4", mtp_num_layers=0,
+        moe_experts_format="mxfp4", mtp_num_layers=mtp_layers, mtp_depth=3, mtp_dsa_topk=4,
+        mtp_dsa_index_n_heads=2, mtp_dsa_index_head_dim=32,
     )
-    shards, models = _pack(tmp_path, layers=routed), []
+    shards, models = _pack(folder, layers=routed), []
     for streamed in (False, True):
         mx.random.seed(7)
         model = Model(args)
@@ -352,16 +346,67 @@ def test_a_long_prompt_read_side_by_side_leaves_the_resident_models_bits(tmp_pat
             for name, value in tree_flatten(model.parameters()) if mx.issubdtype(value.dtype, mx.floating)
         ]))
         if streamed:
-            stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [20, 24, 30], uncached=False)
+            stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [20, 24, 30], uncached=False, row_picks=4)
             model.attach_expert_stream(stream)
         else:
             for sublayer in routed:
                 mlp = model.model.layers[args.sublayer_to_block[sublayer]].mlp
                 mlp.w1.weight, mlp.w1.scales, mlp.w2.weight, mlp.w2.scales = _resident(shards, sublayer, 64)
         mx.eval(model.parameters())
-        models.append((model, model.make_cache()))
+        models.append(model)
+    return *models, stream
+
+
+@needs_engine
+@pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_a_chat_through_the_real_loop_gives_the_whole_models_tokens(tmp_path, monkeypatch, dtype, temperature):
+    """Long and short prompts, drafts, checks MLX compiles and checks the engine replays, one request after another."""
+
+    from types import SimpleNamespace
+
+    from mtplx import generation
+    from mtplx.runtime import MTPContract, MTPLXRuntime
+    from mtplx.sampling import SamplerConfig
+
+    monkeypatch.setattr(expert_stream, "STEP", 48)
+    whole, split, stream = _whole_and_streamed(tmp_path, dtype, mtp_layers=1)
+    tokenizer = SimpleNamespace(eos_token_id=0, eos_token_ids={0}, encode=lambda t: [3, 9, 1, 5], decode=lambda ids, **kw: "")
+    sampler, rng = SamplerConfig(temperature, 0.95, 20), np.random.default_rng(3)
+    prompts = [rng.integers(1, 192, count).tolist() for count in (200, 5, 40, 120)]
+
+    def answers(model):
+        rt = MTPLXRuntime(model, tokenizer, tmp_path, True, MTPContract(), backend_id="nemochonk", config={})
+        return [
+            generation.generate_mtpk(
+                rt, prompt, max_tokens=60, sampler=sampler, draft_sampler=sampler, speculative_depth=2, seed=seed,
+                stop_token_ids=set(), verify_strategy="capture_commit", mtp_cache_policy="persistent",
+                mtp_history_policy="committed", mtp_hidden_variant="post_norm",
+            )
+            for seed, prompt in enumerate(prompts)
+        ]
+
+    want, got = answers(whole), answers(split)
+    assert [a.tokens for a in got] == [a.tokens for a in want]
+    assert stream.bank.error() == "" and stream.bank.stats()["misses"] > 0
+    assert sum(a.stats.verify_native_rounds for a in got) > 0, [a.stats.v3_runtime_receipt for a in got]
+
+
+@needs_engine
+@pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_a_long_prompt_read_side_by_side_leaves_the_resident_models_bits(tmp_path, monkeypatch, dtype):
+    """Steps that share one trip through the experts against the whole model reading them one by one."""
+
+    from types import SimpleNamespace
+
+    from mtplx import generation
+
+    monkeypatch.setattr(expert_stream, "STEP", 48)
+    whole, split, stream = _whole_and_streamed(tmp_path, dtype)
+    one, other = whole.make_cache(), split.make_cache()
     tokens = mx.random.randint(0, 192, (1, 200))
-    (whole, one), (split, other) = models
     want = mx.concatenate([whole.model(tokens[:, step], cache=one) for step in expert_stream.ExpertStream.steps(200)], axis=1)
     got = split.model(tokens, cache=other)
     assert mx.array_equal(want.view(mx.uint16), got.view(mx.uint16))

@@ -36,6 +36,7 @@ from typing import Any, Iterator, NamedTuple, Optional, Sequence
 import mlx.core as mx
 import numpy as np
 
+from .compile_state import in_compiled_step_body
 from .engine import runtime as _engine
 from .kernels import nemochonk_moe as _moe
 
@@ -187,8 +188,11 @@ class ExpertStream:
         # What a layer that names no experts ahead says. One array for all, so a recorded round
         # meets it as an input and not as a constant of its own.
         self.nobody = mx.full((_MAX_PICKS,), -1, mx.int32)
-        # Outputs of the last pass that went through the stage: until the GPU has them, it reads there.
+        # Outputs of the last layer that went through the stage: until the GPU has them, it reads there.
         self.on_stage: tuple[mx.array, ...] = ()
+        # What the layers of the last pass gave out. Not a compiled round's: MLX traces that once
+        # and runs it often, and the round after it cannot start before the host has read it.
+        self.running: list[mx.array] = []
         mx.eval(self.arrays, self.nobody)
         self.bank = native.ExpertBank(
             len(table.sublayers), table.experts, table.part_bytes, table.files,
@@ -209,6 +213,14 @@ class ExpertStream:
             for start in range(0, len(chosen), GROUP):
                 group = chosen[start : start + GROUP]
                 self.bank.load(layer, group.tolist(), row[group].tolist(), [])
+
+    def settle(self) -> None:
+        """Before a pass: the GPU is through with the last one's slots and mail."""
+
+        if why := self.bank.error():
+            raise RuntimeError(why)
+        running, self.running = self.running, []
+        mx.eval(running)
 
     def prompt_rows(self) -> int:
         """How much of a long prompt the model is given at once, memory permitting; 0: the usual chunk.
@@ -266,8 +278,7 @@ class LayerExperts:
         self.next: Optional["LayerExperts"] = None
         # How the next routed layer would route from a given state (set by the model).
         self.guess_next: Optional[Any] = None
-        # The last pass's outputs: until the GPU has them, it reads this layer's slots.
-        self.last: tuple[mx.array, ...] = ()
+        self.is_last = index + 1 == len(stream.slots)
         # Steps of a prompt that wait to go through the experts together; None: each on its own.
         self.waiting: Optional[list[tuple]] = None
         self.own = tuple(stream.arrays[4 * index : 4 * index + 4])
@@ -276,8 +287,8 @@ class LayerExperts:
         """``streams``: the state in front of this layer. The next routed layer names most
         of its own experts from it, so their reads start a layer early."""
 
-        if self.index == 0 and (why := self.stream.bank.error()):
-            raise RuntimeError(why)
+        if self.index == 0 and not in_compiled_step_body():
+            self.stream.settle()
         ids, weights = route[0], route[1]
         rows, top_k = ids.shape
         fused = len(route) == 3
@@ -285,13 +296,12 @@ class LayerExperts:
             return Ahead(ids, weights, None, None, None, fused)
         if rows * top_k <= min(_MAX_PICKS, self.slots):
             worklist = route[2] if fused else _moe.moe_build_paired_worklist(ids)
-            picks, after = ids.reshape(-1), self.last
+            picks = ids.reshape(-1)
             if streams is None or self.next is None:
                 guess = self.stream.nobody[: picks.shape[0]]
             else:
                 guess = self.guess_next(streams)[0].reshape(-1)
-                after += self.next.last  # the guess may overwrite that layer's slots
-            asked = self.stream.bank.ask(self.index, worklist[0], picks, guess, *after)
+            asked = self.stream.bank.ask(self.index, worklist[0], picks, guess)
             return Ahead(ids, weights, worklist, asked, None, fused)
         order = mx.argsort(ids.reshape(-1).astype(mx.uint32)).astype(mx.uint32)
         mx.async_eval(ids, order)
@@ -310,7 +320,10 @@ class LayerExperts:
                 z, slots[1].reshape(ahead.ids.shape), ahead.weights, (slots[0], *ahead.worklist[1:]),
                 norm, eps, output_signs, settings,
             )
-            self.last = (out,)
+            if not in_compiled_step_body():
+                self.stream.running.append(out)
+                if self.is_last:  # its mail is read before a compiled round overwrites it
+                    mx.async_eval(self.stream.running)
             return out
         if self.waiting is not None:
             later = _engine.native_module().ExpertLater()
@@ -318,8 +331,6 @@ class LayerExperts:
             return later.array(z)
         if ahead.ids.shape[0] <= 32:
             mx.async_eval(z, *after)
-            mx.eval(self.last)
-            self.last = ()
             return self._split_rows(z, ahead, norm, eps, output_signs, settings)
         picks = self._wide([(z, *after)], ahead, settings)
         return _moe.moe_weighted_sum_rmsnorm(picks, ahead.weights, norm, eps=eps, output_signs=output_signs)
@@ -391,7 +402,7 @@ class LayerExperts:
 
         stream, bank, rows, top_k = self.stream, self.stream.bank, *ahead.ids.shape
         mx.async_eval(*fronts[0])
-        mx.eval(self.last, stream.on_stage)
+        mx.eval(stream.on_stage)
         order = np.array(ahead.order)
         by_expert = np.array(ahead.ids).reshape(-1)[order]
         counts = np.bincount(by_expert, minlength=stream.table.experts)
@@ -472,7 +483,10 @@ class LayerExperts:
                 read = ordered.popleft()
                 bank.await_(self.index, read.names.tolist())
                 outputs.append(run(read.names, read.places, read.arrays))
-        self.last = stream.on_stage = tuple(parts)
+        stream.on_stage = tuple(parts)
+        if self.is_last:  # nothing else makes a compiled round wait for these slots
+            mx.eval(stream.on_stage)
+            stream.on_stage = ()
         back = np.empty(rows * top_k, np.uint32)
         back[np.concatenate(ran)] = np.arange(rows * top_k, dtype=np.uint32)
         return mx.concatenate(parts)[mx.array(back)].reshape(rows, top_k, -1)
