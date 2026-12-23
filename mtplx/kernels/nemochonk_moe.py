@@ -63,8 +63,9 @@ _STANDALONE_MARKER = "// --- MTPLX_STANDALONE_ENTRY_POINTS ---"
 _PAIRED_MAX_ROWS = 32
 _PAIRED_MAX_PICKS = 320
 # Up to here a Mac without tensor units reads a prompt faster with the kernels that write answers:
-# few rows share an expert yet, and they skip the inputs the activation left at zero.
-_ROWS_BEFORE_SORTING = 128
+# few rows share an expert yet, and they skip the inputs the activation left at zero. Below the
+# 256 rows a start rehearses, so that the sorted kernels are built before the first question.
+_ROWS_BEFORE_SORTING = 224
 _Worklist = tuple[mx.array, mx.array, mx.array, mx.array]
 
 _ROUTE_COUNTERS: dict[str, int] = {
