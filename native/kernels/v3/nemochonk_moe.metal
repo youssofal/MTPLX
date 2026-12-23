@@ -654,20 +654,26 @@ inline void moe_mxfp4_rows_impl(
 // quads of channels left to right, two quads to a word, four words to a scale group,
 // groups g = c, c + 8, ... into partial c, then the eight partials as a tree.
 // ---------------------------------------------------------------------------
+inline uint nc_of4(uint4 v, uint i) {
+  return i < 2u ? (i == 0u ? v.x : v.y) : (i == 2u ? v.z : v.w);
+}
+
 struct NcColumnSum {
-  float4 quad_a = 0.0f, quad_b = 0.0f;   // outputs 0 4 1 5 and 2 6 3 7 of the lane's word
+  float4 acc_a = 0.0f, acc_b = 0.0f;     // outputs 0 4 1 5 and 2 6 3 7 of the lane's word
+  float4 sum_a = 0.0f, sum_b = 0.0f;     // the open scale group
+  float4 quad_a = 0.0f, quad_b = 0.0f;   // the open quad of channels
   float4 first_a, first_b;               // finished first quad of a word that has two
-  float4 sum_a = 0.0f, sum_b = 0.0f;
-  uint last = 64u;                       // no channel yet
+  uint last = 255u;                      // no channel yet
   bool two = false;
 
-  // x carries the weights' unit. The product is exact, so fma adds what the row kernel adds.
-  inline __attribute__((always_inline)) void add(uint k, float x, uint word) {
+  // Channel k (0..127) of four scale groups. The product is exact, so fma adds what the
+  // row kernel adds. e0 and e1 hold the exponents of outputs 0..3 and 4..7 for each group.
+  inline __attribute__((always_inline)) void add(uint k, float x, uint word, uint4 e0, uint4 e1) {
     const uint4 bits = nc_e2m1_bits<true>(word);
     const float4 a = float4(as_type<half4>(bits.xy)), b = float4(as_type<half4>(bits.zw));
     const uint moved = k ^ last;
-    last = k;
     if (moved < 4u) {
+      last = k;
       quad_a = fma(a, float4(x), quad_a);
       quad_b = fma(b, float4(x), quad_b);
       return;
@@ -677,13 +683,15 @@ struct NcColumnSum {
       first_b = quad_b;
       two = true;
     } else {
-      close();
+      close_word();
+      if (moved > 31u) close_group(e0, e1);
     }
+    last = k;
     quad_a = a * x;
     quad_b = b * x;
   }
 
-  inline __attribute__((always_inline)) void close() {
+  inline __attribute__((always_inline)) void close_word() {
     if (two) {
       quad_a = first_a + quad_a;
       quad_b = first_b + quad_b;
@@ -692,18 +700,32 @@ struct NcColumnSum {
     sum_a += quad_a;
     sum_b += quad_b;
   }
-};
 
-inline uint nc_next_channel(thread uint& live) {
-  const uint k = ctz(live);  // 32 when none is left
-  live &= live - 1u;
-  return k;
-}
+  // 2^14, the weights' unit, goes back in here.
+  inline __attribute__((always_inline)) void close_group(uint4 e0, uint4 e1) {
+    const uint group = (last >> 5) & 3u;
+    const uint4 lo = (uint4(as_type<uchar4>(nc_of4(e0, group))) + 14u) << 23;
+    const uint4 hi = (uint4(as_type<uchar4>(nc_of4(e1, group))) + 14u) << 23;
+    acc_a = fma(as_type<float4>(uint4(lo.x, hi.x, lo.y, hi.y)), sum_a, acc_a);
+    acc_b = fma(as_type<float4>(uint4(lo.z, hi.z, lo.w, hi.w)), sum_b, acc_b);
+    sum_a = 0.0f;
+    sum_b = 0.0f;
+  }
+
+  inline __attribute__((always_inline)) void close(uint4 e0, uint4 e1) {
+    close_word();
+    close_group(e0, e1);
+    quad_a = 0.0f;
+    quad_b = 0.0f;
+    last = 255u;
+  }
+};
 
 // Grid: N / 256 x picks, 256 threads. SIMD group c sums partial c, lane l its outputs 8 l + i.
 template <bool BF, typename PtrH, typename PtrW, typename PtrS, typename PtrIds>
 inline void moe_mxfp4_down_columns_impl(
     threadgroup float* part,             // 8 partials of 256 outputs
+    threadgroup uint* lists,             // 128 channels for each SIMD group
     PtrH h, PtrW w_cols, PtrS s_cols, PtrIds experts, device uint16_t* y_out,
     uint K, uint N, uint2 tgid, uint lid, uint sg, uint lane) {
   const uint pick = tgid.y, slice = tgid.x, groups = K / 32u;
@@ -713,45 +735,55 @@ inline void moe_mxfp4_down_columns_impl(
   const uint tile = uint(expert) * (N / 256u) + slice;
   const uint line = tile * K * 32u + lane, exponent = tile * groups * 32u + lane, act = pick * K + lane;
   const device uint2* exponents = reinterpret_cast<const device uint2*>(s_cols);
+  threadgroup uint* list = lists + sg * 128u;
 
-  float4 acc_a = 0.0f, acc_b = 0.0f;
+  NcColumnSum sum;
   for (uint g0 = sg; g0 < groups; g0 += 32u) {
-    // Four groups of activations at once, so their reads overlap.
-    ulong raws = as_type<ulong>(ushort4(
-        h[act + g0 * 32u], h[act + (g0 + 8u) * 32u], h[act + (g0 + 16u) * 32u],
-        h[act + (g0 + 24u) * 32u]));
-    for (uint g = g0; g < g0 + 32u; g += 8u, raws >>= 16) {
-      const ushort raw = ushort(raws);
-      uint live = uint(static_cast<simd_vote::vote_t>(simd_ballot(raw != 0u)));
-      if (live == 0u) continue;
-      const float x = (BF ? bf16_bits_to_f32(raw) : float(as_type<half>(raw))) * kE2M1Unit;
-      const uint2 e = exponents[exponent + g * 32u];
-      const uint group = line + g * 1024u;
-      NcColumnSum sum;
-      do {
-        // Four line reads in flight. A slot past the last live channel (32) repeats the
-        // first line and is skipped. Named components: the compiler spills indexed ones.
-        uint4 k;
-        k.x = nc_next_channel(live);
-        k.y = nc_next_channel(live);
-        k.z = nc_next_channel(live);
-        k.w = nc_next_channel(live);
-        const uint4 at = group + select(k, uint4(k.x), k > 31u) * 32u;
-        const uint4 word = uint4(w_cols[at.x], w_cols[at.y], w_cols[at.z], w_cols[at.w]);
-        sum.add(k.x, simd_shuffle(x, ushort(k.x)), word.x);
-        if (k.y < 32u) sum.add(k.y, simd_shuffle(x, ushort(k.y)), word.y);
-        if (k.z < 32u) sum.add(k.z, simd_shuffle(x, ushort(k.z)), word.z);
-        if (k.w < 32u) sum.add(k.w, simd_shuffle(x, ushort(k.w)), word.w);
-      } while (live != 0u);
-      sum.close();
-      const uint4 lo = uint4(as_type<uchar4>(e.x)) << 23, hi = uint4(as_type<uchar4>(e.y)) << 23;
-      acc_a = fma(as_type<float4>(uint4(lo.x, hi.x, lo.y, hi.y)), sum.sum_a, acc_a);
-      acc_b = fma(as_type<float4>(uint4(lo.z, hi.z, lo.w, hi.w)), sum.sum_b, acc_b);
+    // Four scale groups at a time: exponents and activations, all in flight together.
+    const uint4 g = (g0 + uint4(0u, 8u, 16u, 24u)) * 32u;
+    const uint2 ea = exponents[exponent + g.x], eb = exponents[exponent + g.y];
+    const uint2 ec = exponents[exponent + g.z], ed = exponents[exponent + g.w];
+    const uint4 raw = uint4(h[act + g.x], h[act + g.y], h[act + g.z], h[act + g.w]);
+    const uint4 e0 = uint4(ea.x, eb.x, ec.x, ed.x), e1 = uint4(ea.y, eb.y, ec.y, ed.y);
+
+    // The channels in use, in order: activation in the high half, channel in the low.
+    uint count = 0u;
+    #pragma unroll
+    for (uint i = 0; i < 4u; ++i) {
+      const uint live = uint(static_cast<simd_vote::vote_t>(simd_ballot(raw[i] != 0u)));
+      if (raw[i] != 0u) list[count + popcount(live & ((1u << lane) - 1u))] = (raw[i] << 16) | (i * 32u + lane);
+      count += popcount(live);
     }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint n = 0; n < count; n += 8u) {
+      // Eight line reads in flight, across groups. A slot past the end repeats the first.
+      const uint4 na = n + uint4(0u, 1u, 2u, 3u), nb = na + 4u;
+      uint4 a = uint4(list[na.x], list[na.y], list[na.z], list[na.w]);
+      uint4 b = uint4(list[nb.x], list[nb.y], list[nb.z], list[nb.w]);
+      a = select(a, uint4(a.x), na >= count);
+      b = select(b, uint4(a.x), nb >= count);
+      const uint4 ka = a & 127u, kb = b & 127u;
+      const uint4 at = line + (g0 + (ka >> 5) * 8u) * 1024u + (ka & 31u) * 32u;
+      const uint4 bt = line + (g0 + (kb >> 5) * 8u) * 1024u + (kb & 31u) * 32u;
+      const uint4 wa = uint4(w_cols[at.x], w_cols[at.y], w_cols[at.z], w_cols[at.w]);
+      const uint4 wb = uint4(w_cols[bt.x], w_cols[bt.y], w_cols[bt.z], w_cols[bt.w]);
+      const float4 xa = BF ? as_type<float4>(a & 0xffff0000u) : float4(as_type<half4>(ushort4(a >> 16)));
+      const float4 xb = BF ? as_type<float4>(b & 0xffff0000u) : float4(as_type<half4>(ushort4(b >> 16)));
+      sum.add(ka.x, xa.x, wa.x, e0, e1);
+      if (na.y < count) sum.add(ka.y, xa.y, wa.y, e0, e1);
+      if (na.z < count) sum.add(ka.z, xa.z, wa.z, e0, e1);
+      if (na.w < count) sum.add(ka.w, xa.w, wa.w, e0, e1);
+      if (nb.x < count) sum.add(kb.x, xb.x, wb.x, e0, e1);
+      if (nb.y < count) sum.add(kb.y, xb.y, wb.y, e0, e1);
+      if (nb.z < count) sum.add(kb.z, xb.z, wb.z, e0, e1);
+      if (nb.w < count) sum.add(kb.w, xb.w, wb.w, e0, e1);
+    }
+    sum.close(e0, e1);
   }
   threadgroup float4* dst = reinterpret_cast<threadgroup float4*>(part + sg * 256u + lane * 8u);
-  dst[0] = float4(acc_a.xz, acc_b.xz);
-  dst[1] = float4(acc_a.yw, acc_b.yw);
+  dst[0] = float4(sum.acc_a.xz, sum.acc_b.xz);
+  dst[1] = float4(sum.acc_a.yw, sum.acc_b.yw);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const float4 even = float4(part[lid], part[lid + 512u], part[lid + 256u], part[lid + 768u]);
@@ -1502,8 +1534,9 @@ kernel void nemochonk_moe_mxfp4_down_columns(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float part[8 * 256];
+  threadgroup uint lists[8 * 128];
   nemochonk_moe::moe_mxfp4_down_columns_impl<BF>(
-      part, h_in, w_cols, s_cols, experts, y_out, K, N, tgid, lid, sg, lane);
+      part, lists, h_in, w_cols, s_cols, experts, y_out, K, N, tgid, lid, sg, lane);
 }
 
 #define NC_MOE_ROWS(name, BF, K, N, Act) \

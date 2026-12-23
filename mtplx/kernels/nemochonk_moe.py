@@ -248,8 +248,9 @@ def _kernel_down_columns():
         header=_load_moe_header(True),
         source="""
           threadgroup float part[8 * 256];
+          threadgroup uint lists[8 * 128];
           nemochonk_moe::moe_mxfp4_down_columns_impl<BF>(
-              part, h_in, w_cols, s_cols, experts, y_out, K, N,
+              part, lists, h_in, w_cols, s_cols, experts, y_out, K, N,
               threadgroup_position_in_grid.xy, thread_index_in_threadgroup,
               simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         """,
