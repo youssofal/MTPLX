@@ -1681,10 +1681,12 @@ def test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar() ->
     p35_compact.ensure_tail_pages_writable(1, bucket_pool=True, pad_batch=48)
     assert p35_compact._pool_cap == 2176  # 1 scratch page fits inside 2176 with ZERO extra growth!
 
-    # Project physical overlapping pools (under explicit compaction) + store + handoff + 48 padded AR linear lanes!
+    # Pools change one layer at a time: the old pool, one layer of the compacted one, store, handoff
+    # and 48 padded AR linear lanes!
+    one_layer = -(-p35_compact._pool_cap // cap.layers)
     assert qwen4_ar_bucket_lanes(36) == 48 and qwen4_ar_bucket_lanes(35) == 48
     physical_shrink_peak = (
-        (p36._pool_cap + p35_compact._pool_cap + 2 + 2) * 256 * cap.bytes_per_row
+        (p36._pool_cap + one_layer + 2 + 2) * 256 * cap.bytes_per_row
         + 48 * cap.fixed_bytes
     )
     res_36 = cap.peak(slots_36)
@@ -1699,13 +1701,13 @@ def test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar() ->
         f"Bounded 36->35 AR must stay within 128 GB budget ({cap.budget_bytes / mp.GIB:.2f} GiB)"
     )
     # Explicitly verify 48 padded lanes are charged (strictly > 35 real lanes).
-    assert res_35 == (2 * 2176 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
+    assert res_35 == (2176 + one_layer + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
     # Production O(1) drop retains p35._pool_cap == 2240; scheduler retained-pool pricing
     # carries the physical pool capacity into peak and transition pricing.
     adapter.scheduler.qwen4_capacity = cap
     adapter.scheduler.hooks = SimpleNamespace(active_paged_pool_cap=lambda: p35.pool_cap)
     retained_res_35 = adapter.scheduler._qwen4_peak_locked(slots_35)
-    assert retained_res_35 == (2240 + 2176 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
+    assert retained_res_35 == (2240 + one_layer + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
     assert retained_res_35 >= (2240 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
 
     # Contiguous Qwen4BatchCapacity also prices 48 padded AR lanes for 35 AR slots!
