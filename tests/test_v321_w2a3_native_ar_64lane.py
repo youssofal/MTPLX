@@ -26,8 +26,10 @@ import pytest
 from tests.prompt_doubles import read_in_one_go
 from mtplx import memory_plan as mp
 from mtplx.batching.mtp_group_planner import (
+    GROUP_CHECK_ROWS,
     PARK_MAX_STEPS,
     PARK_MIN_STEPS,
+    PLAIN_FROM_STREAMS,
     MtpGroupPlanner,
     ParkMemory,
     cohort_size_bucket,
@@ -648,8 +650,8 @@ def test_park_memory_ar_cutoff_and_stale_refresh() -> None:
         pm.record_comparison("qwen4-35b-q8", 8, mtp_tok_s=80.0, ar_tok_s=100.0)
     assert pm.snapshot()[("qwen4-35b-q8", 8)]["park_duration"] == PARK_MAX_STEPS == 4096
 
-    # 4B. Planner integrates ParkMemory + default AR cutoffs (Q8: B>=6, Q4: B>=8) while
-    # leaving B=1..4 speculative MTP untouched.
+    # 4B. A group drafts while its drafts fit the rows the expert step reads at the low price, on every
+    # pack: three each up to four streams, one each up to eight. From nine it writes plainly.
     def _make_driver_with_bits(bits: int) -> Any:
         drv = object.__new__(openai_mod._Qwen4BatchedExecutionDriver)
         drv._lock = threading.RLock()
@@ -671,7 +673,7 @@ def test_park_memory_ar_cutoff_and_stale_refresh() -> None:
         drv._warmed_mtp_shapes = set()
         drv.mtp_planner = MtpGroupPlanner(
             model_id=drv._planner_model_id(),
-            ar_cutoff_batch=drv._default_ar_cutoff_batch(),
+            ar_cutoff_batch=PLAIN_FROM_STREAMS,
         )
         drv._has_mtp = lambda slot=None: True  # type: ignore[method-assign]
         drv._is_gpu_batched_sampleable = lambda _slot: True  # type: ignore[method-assign]
@@ -680,8 +682,7 @@ def test_park_memory_ar_cutoff_and_stale_refresh() -> None:
 
     drv_q8 = _make_driver_with_bits(8)
     drv_q4 = _make_driver_with_bits(4)
-    assert drv_q8._default_ar_cutoff_batch() == 6
-    assert drv_q4._default_ar_cutoff_batch() == 8
+    assert GROUP_CHECK_ROWS == 16 and PLAIN_FROM_STREAMS == 9
 
     def _mk_batch(n: int):
         pairs = [
@@ -696,24 +697,16 @@ def test_park_memory_ar_cutoff_and_stale_refresh() -> None:
         assert drv_q8._choose_mtp_depth_locked(sts, sls, 3) >= 1
         assert drv_q4._choose_mtp_depth_locked(sts, sls, 3) >= 1
 
-    # Q8 picks depth=0 AR at B >= 6; Q4 keeps speculative at B=6 and picks AR at B >= 8!
-    sts6, sls6 = _mk_batch(6)
-    sts8, sls8 = _mk_batch(8)
-    sts64, sls64 = _mk_batch(64)
-    assert drv_q8._choose_mtp_depth_locked(sts6, sls6, 3) == 0
-    assert drv_q8._choose_mtp_depth_locked(sts8, sls8, 3) == 0
-    assert drv_q8._choose_mtp_depth_locked(sts64, sls64, 3) == 0
-    assert drv_q4._choose_mtp_depth_locked(sts6, sls6, 3) >= 1
-    assert drv_q4._choose_mtp_depth_locked(sts8, sls8, 3) == 0
-    assert drv_q4._choose_mtp_depth_locked(sts64, sls64, 3) == 0
+    for streams, depth in ((4, 3), (5, 2), (6, 1), (8, 1), (9, 0), (64, 0)):
+        sts, sls = _mk_batch(streams)
+        assert drv_q8._choose_mtp_depth_locked(sts, sls, 3) == depth
+        assert drv_q4._choose_mtp_depth_locked(sts, sls, 3) == depth
 
-    # ParkMemory triggered at B=6 on Q4 immediately parks B=6 AND B=7..64.
+    # A slow drafted round teaches the depth, never plain writing: that would cost every stream its draft history.
+    sts6, sls6 = _mk_batch(6)
     drv_q4.mtp_planner.observe(0, batch_size=6, drafted=0, accepted=0, wall_ms=10.0, completion_tokens=5, mode_key="sampled")
     drv_q4.mtp_planner.observe(1, batch_size=6, drafted=6, accepted=1, wall_ms=15.0, completion_tokens=5, mode_key="sampled")
-    assert drv_q4._choose_mtp_depth_locked(sts6, sls6, 3) == 0
-    # B=4 remains speculative!
-    sts4, sls4 = _mk_batch(4)
-    assert drv_q4._choose_mtp_depth_locked(sts4, sls4, 3) >= 1
+    assert drv_q4._choose_mtp_depth_locked(sts6, sls6, 3) == 1
 
     # 4C. Drop from B=8 (native AR with mtp_hidden_stale=True) -> B=2 refreshes MTP cleanly!
     drv = _make_driver_with_bits(8)
@@ -1963,7 +1956,7 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
             args=SimpleNamespace(generation_mode="mtp"),
         )
         dr = openai_mod._Qwen4BatchedExecutionDriver(st, tiny, tiny)
-        assert dr.mtp_planner.ar_cutoff_batch == 8
+        dr.mtp_planner.ar_cutoff_batch = 8  # eight streams write plainly here, whatever the default
         hooks = Qwen4ConcurrentBatchCoordinator(
             prefill_fn=dr.prefill_fn,
             batched_decode_fn=dr.batched_decode_fn,
