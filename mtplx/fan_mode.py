@@ -32,9 +32,10 @@ def fan_mode_requires_max_fans(value: Any) -> bool:
 
 
 def fan_mode_from_args(args: Any) -> str:
-    mode = normalize_fan_mode(getattr(args, "fan_mode", FAN_MODE_DEFAULT))
+    """The mode a command runs with. ``None`` means nobody chose one: Smart."""
+    chosen = getattr(args, "fan_mode", FAN_MODE_DEFAULT)
     if bool(getattr(args, "max", False)):
-        if mode not in {FAN_MODE_DEFAULT, FAN_MODE_MAX}:
+        if normalize_fan_mode(chosen) not in {FAN_MODE_DEFAULT, FAN_MODE_MAX}:
             raise ValueError("--max cannot be combined with --fan-mode")
         return FAN_MODE_MAX
-    return mode
+    return FAN_MODE_SMART if chosen is None else normalize_fan_mode(chosen)
