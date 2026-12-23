@@ -14,7 +14,9 @@ a lane adds its own with ``add``.
 
 from __future__ import annotations
 
+import struct
 import time
+import zlib
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -124,6 +126,17 @@ def invented_tokens(count: int) -> list[int]:
     """Token ids of a chat nobody wrote: ordinary ids in no order that repeats."""
 
     return [1000 + (i * 7919 + (i * i) % 104729) % 20000 for i in range(int(count))]
+
+
+def small_picture(side: int = 64) -> bytes:
+    """A grey square as a PNG file: a picture for the rehearsal of picture chats."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    row = b"\0" + bytes((128, 128, 128)) * side
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(row * side)) + chunk(b"IEND", b""))
 
 
 def stretch(cache: Sequence[Any], context: int) -> int:

@@ -58974,6 +58974,8 @@ def _block_drafter_drafts(state: Any, runtime: Any) -> bool:
 #: then one inside each size the block drafter's bank grows through. A coding client opens
 #: with 10 to 30 thousand tokens, a chat creeps up from below.
 REHEARSAL_CONTEXTS = (0, 12_000, 24_000, 6_000, 3_000)
+#: ... and the lengths of a chat with a picture in it, which runs programs of its own.
+REHEARSAL_PICTURE_CONTEXTS = (0, 2_500, 5_000)
 
 
 def _rehearsal_contexts(state: Any) -> list[int]:
@@ -59082,10 +59084,16 @@ class _BackgroundWarmup:
         self.prompt_ids = [int(token) for token in prompt_ids] or [0]
         # The packed verify pipelines are warmed before ready (_run_startup_warmup):
         # a compile here could not yield to the first request.
+        contexts = _rehearsal_contexts(state)
         self.steps: list[dict[str, Any]] = [
             {"kind": "rehearsal", "context": ctx, "state": "pending", "elapsed_s": 0.0, "yields": 0}
-            for ctx in _rehearsal_contexts(state)
+            for ctx in contexts
         ]
+        if contexts and _server_vision_spec(state) is not None:
+            self.steps += [
+                {"kind": "picture", "context": ctx, "state": "pending", "elapsed_s": 0.0, "yields": 0}
+                for ctx in REHEARSAL_PICTURE_CONTEXTS if ctx <= max(contexts)
+            ]
         self.steps += [
             {"kind": "lane", "name": s.name, "state": "pending", "elapsed_s": 0.0, "yields": 0}
             for s in _rehearsal.STEPS
@@ -59340,8 +59348,17 @@ class _BackgroundWarmup:
         if step["kind"] == "lane":
             lane = next(s for s in _rehearsal.STEPS if s.name == step["name"])
             return bool(lane.run(self.state, stop.is_set))
+        prompt, splice = _rehearsal.invented_tokens(16), None
+        if step["kind"] == "picture":
+            spec = _server_vision_spec(self.state)
+            words = _rehearsal.invented_tokens(max(32, int(step["context"])))
+            prompt, splice = _materialize_vision_splice(
+                self.state,
+                [_rehearsal.small_picture()],
+                [*words[:8], spec.vision_start_token_id, spec.image_token_id, spec.vision_end_token_id, *words[8:]],
+            )
         with _rehearsal.rehearsing(int(step["context"])) as rehearsal:
-            generated = self._ladder_generation(16, max_tokens=16)
+            generated = self._generate(prompt, max_tokens=16, vision_splice=splice)
         step["rounds"] = (generated.get("stats") or {}).get("verify_calls")
         return rehearsal.walk is not None and rehearsal.walk.proved
 
@@ -59383,10 +59400,13 @@ class _BackgroundWarmup:
             if max_tokens is None
             else int(max_tokens)
         )
+        return self._generate(prompt_ids, max_tokens=ladder_max_tokens, seed=seed)
+
+    def _generate(self, prompt_ids: list[int], *, max_tokens: int, seed: int = 0, **more: Any) -> dict[str, Any]:
         return _run_generation(
             self.state,
             prompt_ids,
-            max_tokens=ladder_max_tokens,
+            max_tokens=max_tokens,
             temperature=self.state.args.temperature,
             top_p=self.state.args.top_p,
             top_k=self.state.args.top_k,
@@ -59394,6 +59414,7 @@ class _BackgroundWarmup:
             request_observability={"warmup": True, "warmup_background": True},
             cancel_event=_ForegroundYield(self.state),
             prefill_chunk_tokens=self._warmup_prefill_chunk_tokens(),
+            **more,
         )
 
     def _finish(self, abandoned: bool = False) -> None:

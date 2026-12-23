@@ -12074,14 +12074,9 @@ __all__ = [
 ]
 
 
-def lay_out_rehearsal(
-    rt: Any, drafter_rt: FastBlockDrafterRuntime, rehearsal: Rehearsal
-) -> tuple[list[int], list[Any] | None, int]:
-    """The invented chat of a rehearsal: its tokens, its cache and how many tokens that holds.
-
-    Sets the rehearsal's walk: the widths ``generate_block_draft`` takes for this model on
-    this Mac, the widest first, as a fresh answer does.
-    """
+def start_walk(rt: Any, drafter_rt: FastBlockDrafterRuntime, rehearsal: Rehearsal) -> Walk:
+    """Give a rehearsal its walk: the widths ``generate_block_draft`` takes for this model
+    on this Mac, the widest first, as a fresh answer does."""
 
     block_size = int(drafter_rt.spec.block_size)
     chosen = resolve_explicit_draft_width(block_size, warn=False)
@@ -12096,6 +12091,12 @@ def lay_out_rehearsal(
         widths = rows if one else sorted(default_depth_candidates(block_size), reverse=True)
     until = None if rehearsal.seconds is None else time.perf_counter() + rehearsal.seconds
     rehearsal.walk = Walk(widths, until)
+    return rehearsal.walk
+
+
+def lay_out_rehearsal(rt: Any, rehearsal: Rehearsal) -> tuple[list[int], list[Any] | None, int]:
+    """The invented chat of a rehearsal: its tokens, its cache and how many tokens that holds."""
+
     prompt = invented_tokens(24)
     if rehearsal.context <= len(prompt):
         return prompt, None, 0
