@@ -364,6 +364,7 @@ def test_step_round_preserves_patient_deadline_and_cancellation() -> None:
         eng.encode_early = False
         eng._lose_at = 0
         eng._finished = 0
+        eng._beat_at = float("inf")
         eng._flight_program = None
         return eng
 
@@ -403,6 +404,26 @@ def test_step_round_preserves_patient_deadline_and_cancellation() -> None:
     with pytest.raises(engine_runtime.ReplayLost, match="stopped"):
         eng4.step_round(prog, [], slice_ms=50, limit_ms=30_000, should_stop=lambda: next(checks))
     assert nat4.give_up_calls == 1
+
+
+def test_native_rounds_keep_mlx_memory_on_the_gpu(monkeypatch) -> None:
+    """After 2.5 s without an MLX command macOS unwires the weights, and the next agent to leave waited 190 ms."""
+    import mlx.core as mx
+
+    now, sent = [100.0], []
+    monkeypatch.setattr(engine_runtime, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(mx, "async_eval", lambda *arrays: sent.append(now[0]))
+    eng = engine_runtime.Engine.__new__(engine_runtime.Engine)
+    vars(eng).update(
+        _native=SimpleNamespace(run=lambda *a: ("", []), batch_mtp_step=lambda *a: ("", {}, {}, 0, ())),
+        dispatch="concurrent", barriers="recorded", split=0, _split_explicit=False, min_run=4,
+        copy_inline=False, encode_early=False, _lose_at=0, _finished=0, _beat_at=101.0,
+    )
+    prog = SimpleNamespace(native="p", clobbered_inputs=())
+    for step in range(120):  # 4.8 s of rounds
+        now[0] += 0.04
+        eng.try_run(prog, []) if step % 2 else eng.batch_mtp_step(prog, prog)
+    assert len(sent) == 4 and max(b - a for a, b in zip(sent, sent[1:])) < 1.1
 
 
 # ---------------------------------------------------------------------------
