@@ -38826,6 +38826,16 @@ class _Qwen4BatchedExecutionDriver:
                 near_kw["commit_hit"] = False
             try:
                 near_res = restore_near_fn(runtime, source_entry, int(target_pos), **near_kw)
+                if (
+                    near_res is None
+                    and slot_has_mtp
+                    and _callable_accepts_keyword(restore_near_fn, "restore_mtp")
+                ):
+                    # The draft history can start later than the text: a lone stream keeps
+                    # none, so the first agent to join it begins one there. It only feeds
+                    # the drafter. The model's own state is whole, so take that alone.
+                    near_kw["restore_mtp"] = False
+                    near_res = restore_near_fn(runtime, source_entry, int(target_pos), **near_kw)
             except Exception:
                 LOGGER.warning("Qwen4 group restore: copying a saved prefix raised", exc_info=True)
                 near_res = None
