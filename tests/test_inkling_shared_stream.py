@@ -343,13 +343,14 @@ def test_the_bank_ranks_every_conversations_streams_by_shared_prefix(tmp_path):
         _put(bank, base + [60, 61], "s4")              # shares 29
         assert cold.flush(timeout_s=5.0) is True
         bank.clear()
-        _put(bank, base + [50, 51, 52, 53], "anon-2")  # RAM only, shares 33
         prompt = base + [50, 51, 52, 53, 99]
+        saved = cold.shared_streams(prompt, model_path=str(MODEL), min_shared=20)  # asked now: the writer saves the next one too
+        _put(bank, base + [50, 51, 52, 53], "anon-2")  # RAM only, shares 33
         streams = bank.shared_streams(prompt, model_path=str(MODEL), min_shared=20)
         assert streams == [tuple(base + tail) for tail in ([50, 51, 52, 53], [50, 51, 52], [50], [60, 61])]
         assert bank.shared_streams(prompt, model_path=str(MODEL), min_shared=31) == streams[:2]
         assert bank.shared_streams(prompt, model_path=str(MODEL), min_shared=20, limit=1) == streams[:1]
-        assert cold.shared_streams(prompt, model_path=str(MODEL), min_shared=20) == streams[1:]
+        assert saved == streams[1:]
         assert cold.shared_streams(prompt, model_path="models/other", min_shared=20) == []
         assert bank.shared_streams(prompt[:15], model_path=str(MODEL), min_shared=20) == []
     finally:
