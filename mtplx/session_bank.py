@@ -8159,9 +8159,7 @@ class SessionBank:
                     "compute_mode": entry.compute_mode,
                     "hits": int(entry.hits),
                     "cumulative_hits": int(entry.hits),
-                    "nbytes": int(
-                        entry.held_nbytes if entry.live_ref_only else entry.nbytes
-                    ),
+                    "nbytes": int(entry.held_nbytes),
                     "snapshot_nbytes": int(entry.nbytes),
                     "held_nbytes": int(entry.held_nbytes),
                     "created_at_s": entry.created_at_s,
