@@ -5,8 +5,9 @@
    token seam precedes a screenshot, without breaking divergent-screenshot safety).
 3. Ephemeral tiny Claude Code side requests skip banking & live RAM leases, while
    pooled ``claude_code_auxiliary`` slots keep prompt-prefix banking & live leases.
-4. Proactive pre-prefill memory bank trim above 85% ``phys_footprint_bytes`` with
-   healthy-RAM SSD write-out and restore-source protection.
+4. Proactive pre-prefill memory bank trim above 85% ``phys_footprint_bytes`` once
+   the bank is over its ceiling: only chats the SSD holds whole leave, never a
+   restore source.
 5. Non-streaming ``/v1/messages`` and ``/v1/chat/completions`` stop-sequence
    completions log truthful cache, prefill, memory, and ``/v1/mtplx/prefill_history``
    telemetry instead of None / 0.
@@ -834,6 +835,14 @@ def _healthy_system_memory() -> sm.SystemMemory:
     )
 
 
+def _over_its_ceiling(bank):
+    """The bank holds 1 GiB more than its ceiling, the SSD holds every chat, and nobody wrote in the last minutes."""
+    bank.cold_tier = SimpleNamespace(enabled=True)
+    bank.entry_is_durable = lambda _entry: True
+    bank.effective_max_bytes = lambda: bank.total_nbytes - GIB
+    bank._session_last_active.clear()
+
+
 def test_proactive_bank_trim_fires_above_85pct_with_write_out_and_protects_sources(
     monkeypatch,
 ):
@@ -846,7 +855,6 @@ def test_proactive_bank_trim_fires_above_85pct_with_write_out_and_protects_sourc
     monkeypatch.setattr(oa, "_record_guard_event", lambda _s, _p: None)
 
     manager = _manager()
-    manager.bank.cold_tier = SimpleNamespace(enabled=True)
     # 1) Stale idle anon session (6 GiB) - evictable target
     stale = _put(
         manager.bank,
@@ -883,6 +891,7 @@ def test_proactive_bank_trim_fires_above_85pct_with_write_out_and_protects_sourc
         host_gib=6.0,
     )
     _install(monkeypatch, machine)
+    _over_its_ceiling(manager.bank)
 
     release_calls: list[dict[str, object]] = []
     real_release = manager.release_idle_sessions
@@ -977,7 +986,6 @@ def test_proactive_bank_trim_fires_on_warm_turn_branch_and_honors_env_override(
     monkeypatch.setattr(oa, "_record_guard_event", lambda _s, _p: None)
 
     manager = _manager()
-    manager.bank.cold_tier = SimpleNamespace(enabled=True)
     # Warm prefix for the incoming 100K conversation (exact match)
     warm_prefix = tuple(range(99_000))
     own = _put(
@@ -999,16 +1007,17 @@ def test_proactive_bank_trim_fires_on_warm_turn_branch_and_honors_env_override(
     )
     bank_gib = manager.bank.total_nbytes / GIB
     # Limit = 90 GiB -> 80% = 72 GiB, 97% = 87.3 GiB.
-    # Engine at 81 GiB: cold 100K prompt growth (>6 GiB) crosses 87.3 GiB so
-    # cheap worst-case fails and plan_restore runs; warm 1K suffix fits cleanly
+    # Engine at 79 GiB: cold 100K prompt growth (9.4 GiB) crosses 87.3 GiB so
+    # cheap worst-case fails and plan_restore runs; warm 1K suffix (6.4 GiB) fits
     # under 87.3 GiB (chosen == widths[0]), where proactive trim must still fire!
     machine = _Machine(
         manager.bank,
-        base_gib=81.0 - bank_gib,
+        base_gib=79.0 - bank_gib,
         cache_gib=0.5,
         host_gib=4.0,
     )
     _install(monkeypatch, machine)
+    _over_its_ceiling(manager.bank)
 
     state = _flash_next_state(manager, limit_gib=90)
     prompt = list(warm_prefix) + list(range(2_000_000, 2_001_000))
@@ -1030,17 +1039,12 @@ def test_proactive_bank_trim_fires_on_warm_turn_branch_and_honors_env_override(
     assert machine.cache == 0
 
 
-def test_proactive_bank_trim_protects_named_parents_on_tiny_prompts_and_tight_memory(
-    monkeypatch,
-):
-    """Astra #1 regression (Issue #766):
-    1. Above 85% phys_footprint, a tiny 3-token request must NEVER evict any
-       named parent session (recently active OR older, with or without SSD),
-       while still trimming stale anon-* entries.
-    2. Above 85% phys_footprint, even a large (>= 512-token) request must NEVER
-       evict a recently active named session from _active_session_ids(), and
-       when write_out is False (tight system memory) must restrict proactive
-       trim to anon-* sessions only."""
+def test_proactive_bank_trim_protects_named_parents_on_tiny_prompts(monkeypatch):
+    """Astra #1 regression (Issue #766), above 85% phys_footprint and over the ceiling:
+    1. A tiny 3-token request must NEVER evict any named parent session (recently
+       active OR older), while still trimming stale anon-* entries.
+    2. A large (>= 512-token) request must NEVER evict a recently active named
+       session from _active_session_ids()."""
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL_LAYOUT", "auto")
     monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "auto")
@@ -1049,170 +1053,87 @@ def test_proactive_bank_trim_protects_named_parents_on_tiny_prompts_and_tight_me
     monkeypatch.setattr(sm, "_reader", _healthy_system_memory)
     monkeypatch.setattr(oa, "_record_guard_event", lambda _s, _p: None)
 
-    # Case 1: 3-token side request with write_out=True and NO SSD copy.
     manager = _manager()
-    stale_anon = _put(
-        manager.bank,
-        range(500_000, 500_000 + 200_000),
-        session_id="anon-stale-side",
-        row_bytes=FN_ROW,
-        live_cache=True,
-    )
-    active_parent = _put(
-        manager.bank,
-        range(700_000, 700_000 + 100_000),
-        session_id="cc-parent-active",
-        row_bytes=FN_ROW,
-        live_cache=True,
-    )
-    older_parent = _put(
-        manager.bank,
-        range(850_000, 850_000 + 100_000),
-        session_id="cc-parent-older",
-        row_bytes=FN_ROW,
-        live_cache=True,
-    )
-    manager.bank._touch_session("cc-parent-active")
-    # Expire cc-parent-older from _active_session_ids() to prove len(prompt_ids)<512
-    # protects ALL named sessions (not only recently active ones).
-    manager.bank._session_last_active.pop("cc-parent-older", None)
+
+    def _chat(first, tokens, session_id):
+        return _put(
+            manager.bank,
+            range(first, first + tokens),
+            session_id=session_id,
+            row_bytes=FN_ROW,
+            live_cache=True,
+        )
+
+    stale = [_chat(500_000, 200_000, "anon-stale-1"), _chat(510_000 + 200_000, 200_000, "anon-stale-2")]
+    active_parent = _chat(1_000_000, 100_000, "cc-parent-active")
+    older_parent = _chat(1_200_000, 100_000, "cc-parent-older")
+    older_parent.last_access_s = 0.0  # the oldest goes first, if it may go
 
     bank_gib = manager.bank.total_nbytes / GIB
-    machine = _Machine(
-        manager.bank,
-        base_gib=75.0 - bank_gib,
-        cache_gib=1.0,
-        host_gib=6.0,
-    )
+    machine = _Machine(manager.bank, base_gib=75.0 - bank_gib, cache_gib=1.0, host_gib=6.0)
     _install(monkeypatch, machine)
+    _over_its_ceiling(manager.bank)
+    # Only cc-parent-active is among _active_session_ids(): len(prompt_ids) < 512
+    # protects ALL named sessions, not only the active ones.
+    manager.bank._touch_session("cc-parent-active")
     state = _flash_next_state(manager, limit_gib=90)
 
-    receipt = oa._prefill_admission_shed(
-        state,
-        prompt_ids=[1, 2, 3],
-        session_bank=manager.bank,
-        session_id="anon-tiny-3tok",
-    )
-    assert receipt is not None
-    assert receipt["action"] == "prefill_proactive_bank_trim"
-    assert receipt["proactive_bank_trim"]["anon_only"] is True
-    assert stale_anon.token_ids not in manager.bank._entries
-    assert active_parent.token_ids in manager.bank._entries
-    assert older_parent.token_ids in manager.bank._entries
+    for prompt, anon_only in (([1, 2, 3], True), (list(range(2_000)), False)):
+        receipt = oa._prefill_admission_shed(
+            state,
+            prompt_ids=prompt,
+            session_bank=manager.bank,
+            session_id=f"anon-asks-{len(prompt)}",
+        )
+        assert receipt is not None
+        assert receipt["action"] == "prefill_proactive_bank_trim"
+        assert receipt["proactive_bank_trim"]["anon_only"] is anon_only
+        assert active_parent.token_ids in manager.bank._entries
+        if anon_only:
+            assert older_parent.token_ids in manager.bank._entries
+            assert len([entry for entry in stale if entry.token_ids in manager.bank._entries]) == 1
+        machine.base = int((75.0 - manager.bank.total_nbytes / GIB) * GIB)
+        machine.cache = 1 * GIB
 
-    # Case 2: large (>= 512-token) prompt with SSD enabled (write_out=True) still
-    # protects recently active named sessions from _active_session_ids().
-    manager.bank.cold_tier = SimpleNamespace(enabled=True)
-    stale_anon2 = _put(
-        manager.bank,
-        range(510_000, 510_000 + 200_000),
-        session_id="anon-stale-side-2",
-        row_bytes=FN_ROW,
-        live_cache=True,
-    )
-    manager.bank._touch_session("cc-parent-active")
-    machine.base = int((75.0 - manager.bank.total_nbytes / GIB) * GIB)
-    machine.cache = 1 * GIB
-    receipt2 = oa._prefill_admission_shed(
-        state,
+
+@pytest.mark.parametrize("shortage", ["no_write_out", "no_ssd", "no_quota", "not_on_the_ssd"])
+def test_proactive_bank_trim_drops_nothing_the_ssd_does_not_hold(monkeypatch, shortage):
+    """Astra R2 #5a, R3 #2: the early trim is a courtesy. With memory too tight to
+    write chats out, the SSD store off, its hourly quota spent, or a chat that is
+    not on it yet, no chat loses its only copy, named or not."""
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL_LAYOUT", "auto")
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "auto")
+    monkeypatch.delenv("MTPLX_PROACTIVE_BANK_TRIM_FRACTION", raising=False)
+    monkeypatch.delenv("MTPLX_RELEASE_WRITE_OUT_BEFORE_RELEASE", raising=False)
+    monkeypatch.setattr(sm, "_reader", _healthy_system_memory)
+    monkeypatch.setattr(oa, "_record_guard_event", lambda _s, _p: None)
+
+    manager = _manager()
+    chats = [
+        _put(manager.bank, range(first, first + 200_000), session_id=sid, row_bytes=FN_ROW, live_cache=True)
+        for first, sid in ((500_000, "anon-stale"), (800_000, "cc-parent-inactive"))
+    ]
+    bank_gib = manager.bank.total_nbytes / GIB
+    _install(monkeypatch, _Machine(manager.bank, base_gib=75.0 - bank_gib, cache_gib=1.0, host_gib=6.0))
+    _over_its_ceiling(manager.bank)
+    if shortage == "no_write_out":
+        monkeypatch.setenv("MTPLX_RELEASE_WRITE_OUT_BEFORE_RELEASE", "0")
+    elif shortage == "no_ssd":
+        manager.bank.cold_tier = None
+    elif shortage == "no_quota":
+        manager.bank.cold_tier.remaining_hourly_write_budget_bytes = lambda: 0
+    else:
+        manager.bank.entry_is_durable = lambda _entry: False
+
+    receipt = oa._prefill_admission_shed(
+        _flash_next_state(manager, limit_gib=90),
         prompt_ids=list(range(2_000)),
         session_bank=manager.bank,
         session_id="other-large-session",
     )
-    assert receipt2 is not None
-    assert receipt2["action"] == "prefill_proactive_bank_trim"
-    assert receipt2["proactive_bank_trim"]["anon_only"] is False
-    assert stale_anon2.token_ids not in manager.bank._entries
-    assert active_parent.token_ids in manager.bank._entries
-
-    # Case 3: large (>= 512-token) prompt when write_out=False (tight memory)
-    # restricts proactive trim to anon-* only, sparing even inactive named parents.
-    monkeypatch.setenv("MTPLX_RELEASE_WRITE_OUT_BEFORE_RELEASE", "0")
-    older_parent3 = _put(
-        manager.bank,
-        range(860_000, 860_000 + 100_000),
-        session_id="cc-parent-inactive-tight",
-        row_bytes=FN_ROW,
-        live_cache=True,
-    )
-    manager.bank._session_last_active.pop("cc-parent-inactive-tight", None)
-    stale_anon3 = _put(
-        manager.bank,
-        range(520_000, 520_000 + 200_000),
-        session_id="anon-stale-side-3",
-        row_bytes=FN_ROW,
-        live_cache=True,
-    )
-    machine.base = int((75.0 - manager.bank.total_nbytes / GIB) * GIB)
-    machine.cache = 1 * GIB
-    receipt3 = oa._prefill_admission_shed(
-        state,
-        prompt_ids=list(range(2_000)),
-        session_bank=manager.bank,
-        session_id="other-large-session-tight",
-    )
-    assert receipt3 is not None
-    assert receipt3["action"] == "prefill_proactive_bank_trim"
-    assert receipt3["proactive_bank_trim"]["write_out_before_release"] is False
-    assert receipt3["proactive_bank_trim"]["anon_only"] is True
-    assert stale_anon3.token_ids not in manager.bank._entries
-    assert older_parent3.token_ids in manager.bank._entries
-
-    # Case 4 (Astra R2 #5a): with SSD disabled (cold_tier=None), proactive trim
-    # must set write_out_before_release=False and anon_only=True, sparing even
-    # an inactive 100K named chat so it is never dropped with no SSD copy.
-    monkeypatch.delenv("MTPLX_RELEASE_WRITE_OUT_BEFORE_RELEASE", raising=False)
-    manager.bank.cold_tier = None
-    stale_anon4 = _put(
-        manager.bank,
-        range(530_000, 530_000 + 200_000),
-        session_id="anon-stale-side-4",
-        row_bytes=FN_ROW,
-        live_cache=True,
-    )
-    machine.base = int((75.0 - manager.bank.total_nbytes / GIB) * GIB)
-    machine.cache = 1 * GIB
-    receipt4 = oa._prefill_admission_shed(
-        state,
-        prompt_ids=list(range(2_000)),
-        session_bank=manager.bank,
-        session_id="other-large-session-no-ssd",
-    )
-    assert receipt4 is not None
-    assert receipt4["action"] == "prefill_proactive_bank_trim"
-    assert receipt4["proactive_bank_trim"]["write_out_before_release"] is False
-    assert receipt4["proactive_bank_trim"]["anon_only"] is True
-    assert stale_anon4.token_ids not in manager.bank._entries
-    assert older_parent3.token_ids in manager.bank._entries
-
-    # Case 5 (Astra R3 #2): With SSD enabled but hourly write quota exhausted,
-    # proactive trim must set write_out_before_release=False and anon_only=True,
-    # sparing an idle 100K named chat instead of dropping its sole RAM copy.
-    manager.bank.cold_tier = SimpleNamespace(
-        enabled=True,
-        remaining_hourly_write_budget_bytes=lambda: 0,
-    )
-    stale_anon5 = _put(
-        manager.bank,
-        range(540_000, 540_000 + 200_000),
-        session_id="anon-stale-side-5",
-        row_bytes=FN_ROW,
-        live_cache=True,
-    )
-    machine.base = int((75.0 - manager.bank.total_nbytes / GIB) * GIB)
-    machine.cache = 1 * GIB
-    receipt5 = oa._prefill_admission_shed(
-        state,
-        prompt_ids=list(range(2_000)),
-        session_bank=manager.bank,
-        session_id="other-large-session-quota-out",
-    )
-    assert receipt5 is not None
-    assert receipt5["action"] == "prefill_proactive_bank_trim"
-    assert receipt5["proactive_bank_trim"]["write_out_before_release"] is False
-    assert receipt5["proactive_bank_trim"]["anon_only"] is True
-    assert stale_anon5.token_ids not in manager.bank._entries
-    assert older_parent3.token_ids in manager.bank._entries
+    assert receipt is None
+    assert all(entry.token_ids in manager.bank._entries for entry in chats)
 
 
 def test_batched_ar_skips_ephemeral_prefix_and_keeps_normal_streamed_final_rows(
