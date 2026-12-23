@@ -12,6 +12,7 @@ from mtplx import nax_detect
 from mtplx.kernels import launch_cuts
 from mtplx.kernels import moe_grouped_verify as mg
 from mtplx.kernels import moe_wide
+from mtplx.kernels.first_use import Mismatch, ProofCache
 
 gpu = pytest.mark.skipif(
     mx.default_device() != mx.gpu or not nax_detect.nax_available(), reason="needs a GPU with a matrix unit")
@@ -44,20 +45,65 @@ def test_serves_from_its_first_width_and_only_its_own_type(monkeypatch):
     assert moe_wide.serves(block, 32) and not moe_wide.serves(block, 32, mx.float16)
 
 
-def test_it_is_checked_once_for_each_kind_of_layer_and_never_again_for_a_width(monkeypatch):
-    layers = [SimpleNamespace(mlp=SimpleNamespace(bits=bits)) for bits in (4, 4, 8, 4, 8)]
+@pytest.fixture
+def pack(monkeypatch):
+    """Five layers of two kinds on a Mac with a matrix unit, the step asked for, and a check that ``wrong`` can fail."""
+    layers = [SimpleNamespace(mlp=SimpleNamespace(bits=bits, num_experts=E)) for bits in (4, 4, 8, 4, 8)]
+    monkeypatch.setenv(launch_cuts.ENV, "a,+moe_wide")
     monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
     monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
     monkeypatch.setattr(moe_wide, "_refusal", lambda layer: None)
     monkeypatch.setattr(mg, "geometry_of", lambda block, layer=None: ("same",))
     monkeypatch.setattr(mg, "_stream_dtype_of", lambda block: mx.bfloat16)
     monkeypatch.setattr(mg, "packing_of", lambda block: Packing(block.bits))
-    checked = []
-    proofs = SimpleNamespace(decide=lambda cut, key, prove: checked.append(key) or ((True, None) if "8" not in key else (None, "wrong")))
-    report = moe_wide.install(layers, proofs)
-    assert len(checked) == 2 and report["from_rows"] == {8: 3} and report["declined"] == {"wrong": 2}
-    assert [moe_wide.serves(layer.mlp, 8) for layer in layers] == [True, True, False, True, False]
-    assert moe_wide._first_rows(layers[2].mlp) == 16
+    launch_cuts.reset_for_tests()
+    checked, wrong = [], set()
+    monkeypatch.setattr(moe_wide, "_check", lambda block: checked.append(block.bits) or ((None, Mismatch("far off")) if block.bits in wrong else (True, None)))
+    yield SimpleNamespace(layers=layers, checked=checked, wrong=wrong, install=lambda: moe_wide.install(layers, ProofCache(None, None)))
+    launch_cuts.reset_for_tests()
+
+
+def test_it_is_checked_once_for_each_kind_of_layer_and_never_again_for_a_width(pack, capsys):
+    report = pack.install()
+    assert pack.checked == [4, 8] and report["from_rows"] == {8: 3, 17: 2} and not report["declined"]
+    assert [moe_wide.serves(layer.mlp, 8) for layer in pack.layers] == [True, True, False, True, False]
+    assert all(moe_wide.serves(layer.mlp, 17) for layer in pack.layers)
+    assert launch_cuts.report()[moe_wide.CUT]["proven"] is True and "WARNING" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("wrong, layers", [({8}, 2), ({4, 8}, 5)])
+def test_a_layer_whose_check_fails_keeps_the_present_step_and_says_so(pack, capsys, wrong, layers):
+    pack.wrong |= wrong
+    assert pack.install()["declined"] == {"far off": layers}
+    assert not moe_wide.serves(pack.layers[2].mlp, 64)
+    seen = launch_cuts.report()[moe_wide.CUT]
+    assert seen["declined"] == {"far off": len(wrong)} and seen["proven"] is (len(wrong) == 1)
+    assert f"slower expert step on {layers} of 5 layers: far off" in capsys.readouterr().err
+
+
+def test_a_layer_whose_packing_is_refused_is_counted_and_named(pack, capsys, monkeypatch):
+    monkeypatch.setattr(moe_wide, "_refusal", lambda layer: "no matrix products" if layer.mlp.bits == 8 else None)
+    assert pack.install()["declined"] == {"no matrix products": 2} and pack.checked == [4]
+    assert launch_cuts.report()[moe_wide.CUT]["declined"] == {"no matrix products": 2}
+    assert "slower expert step on 2 of 5 layers: no matrix products" in capsys.readouterr().err
+
+
+def test_a_mac_or_a_model_it_is_not_meant_for_shows_in_health_without_a_warning(pack, capsys, monkeypatch):
+    for layer in pack.layers:
+        layer.mlp.num_experts = 512
+    pack.install()
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
+    pack.install()
+    assert launch_cuts.report()[moe_wide.CUT]["declined"] == {"not timed above 256 experts": 1, "no matrix unit": 1}
+    assert not pack.checked and not any(moe_wide.serves(layer.mlp, 64) for layer in pack.layers) and not capsys.readouterr().err
+
+
+@pytest.mark.parametrize("switch", [None, "0", "a,-moe_wide"])
+def test_it_serves_only_when_the_switch_asks_for_it(pack, monkeypatch, switch):
+    """It rounds differently, so it is no default before the founder's go (``launch_cuts.ADMITTED_BEYOND_A``)."""
+    monkeypatch.delenv(launch_cuts.ENV) if switch is None else monkeypatch.setenv(launch_cuts.ENV, switch)
+    assert not pack.install()["from_rows"] and not pack.checked
+    assert not any(moe_wide.serves(layer.mlp, 64) for layer in pack.layers)
 
 
 @pytest.mark.parametrize("streams, rows, wide", [(1, 16, False), (1, 17, False), (2, 8, True), (16, 16, True)])
@@ -71,6 +117,28 @@ def test_only_rounds_of_several_streams_take_the_wide_step(monkeypatch, streams,
     mixed = mx.zeros((1, rows, 4))
     got = DecoderLayer._grouped_experts(SimpleNamespace(mlp=SimpleNamespace()), mixed, "hyper", "inject", False, streams=streams)
     assert got == ("wide" if wide else "exact")
+
+
+def test_prompts_read_together_keep_the_kernels_they_have_alone():
+    from mtplx.models.qwen4_exp import DecoderLayer
+
+    seen = []
+
+    class Layer(dict):
+        is_linear = True
+        linear_attn = SimpleNamespace(forward_packed=lambda mixed, spans, caches: mixed)
+
+        def attn_hyper_connection(self, hidden, pending=None):
+            return hidden, "hyper", "inject"
+
+        mlp_hyper_connection = attn_hyper_connection
+
+        def _grouped_experts(self, *_, streams):
+            seen.append(streams)
+            return "served"
+
+    out = DecoderLayer.forward_packed(Layer(), mx.zeros((1, 40, 4)), input_ids=mx.zeros((1, 40)), spans=[(0, 20), (20, 40)], caches=[None, None])
+    assert out == "served" and seen == [1]
 
 
 @gpu
