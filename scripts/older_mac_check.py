@@ -3,11 +3,11 @@
 
     python3 older_mac_check.py --model Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16
 
-It starts your installed ``mtplx`` on a free port with its normal defaults, asks for a short answer, one after 8,000
-tokens of Python code and one after 32,000, first with the older-Mac kernels and then without them, twice each, and
-prints a table. About 15 minutes. Close other heavy apps and plug the Mac in. It needs MTPLX 3.2 or newer. On an M1 or
-M2 Ultra it also tries a kernel that is off there until somebody has measured it. It asks the same question four times
-to see that it answers the same way each time.
+It starts your installed ``mtplx`` on a free port with its normal defaults and asks for a short answer, one after 8,000
+tokens of Python code and one after 32,000: with the older-Mac kernels, without them, and with them checking eight
+drafted tokens at a time instead of four, twice each. Then it prints a table. About 20 minutes. Close other heavy apps
+and plug the Mac in. It needs MTPLX 3.2 or newer. On an M1 or M2 Ultra it also tries a kernel that is off there until
+somebody has measured it. It asks the same question four times to see that it answers the same way each time.
 
 The result is one JSON file with numbers only: chip, memory, versions, speeds, round times, kernel names. Prompts are
 built from Python's own source files; no prompt, answer, path or user name is written. Nothing is sent anywhere.
@@ -34,6 +34,7 @@ import time
 from pathlib import Path
 
 SWITCH = "MTPLX_OLDER_GPU_KERNELS"
+ARMS = {"new": "as it ships", "old": "without the older-Mac kernels", "wide": "eight rows a check"}
 #: What the server says about its kernels while it loads, with the reason when one is refused.
 KERNEL_LINES = (r"hyper-connection verify read[^\n]{0,160}|expert rows rotated once[^\n]{0,90}|launch cut \w+ (?:on|off[^\n]{0,160})"
                 r"|\[one-read-rows\][^\n]{0,160}|Block drafter loaded|program \w+ live: \d+ launches|moe_grouped_verify[^\n]{0,200}"
@@ -137,7 +138,9 @@ def visit(args, arm: str, scratch: Path, save) -> None:
         port = probe.getsockname()[1]
     log, console = scratch / f"{time.time_ns()}.jsonl", scratch / f"{time.time_ns()}.log"
     env = {k: v for k, v in os.environ.items() if not k.startswith("MTPLX_")}
-    env.update({"MTPLX_REQUEST_LOG_JSONL": str(log), "PYTHONUNBUFFERED": "1", SWITCH: args.switch if arm == "new" else "0"})
+    env.update({"MTPLX_REQUEST_LOG_JSONL": str(log), "PYTHONUNBUFFERED": "1", SWITCH: "0" if arm == "old" else args.switch})
+    if arm == "wide":
+        env["MTPLX_BLOCK_DRAFT_WIDTH"] = "8"
     command = [args.mtplx, "serve", "--host", "127.0.0.1", "--port", str(port), "--model", args.model, "--yes", "--ssd-session-cache", "off"]
     with console.open("w") as sink:
         server = subprocess.Popen(command, stdout=sink, stderr=subprocess.STDOUT, env=env, start_new_session=True)
@@ -171,7 +174,7 @@ def visit(args, arm: str, scratch: Path, save) -> None:
             save(row)
             first = {}
             phases = row.get("round_phases_ms") or {}
-            print(f"  {arm:3}  {name:9} {row.get('decode_tok_s') or 0:6.1f} tok/s   {phases.get('round') or 0:6.1f} ms a round   "
+            print(f"  {arm:4}  {name:9} {row.get('decode_tok_s') or 0:6.1f} tok/s   {phases.get('round') or 0:6.1f} ms a round   "
                   f"prompt {row.get('prefill_tok_s') or 0:5.0f} tok/s   {error or ''}", flush=True)
     finally:
         os.killpg(server.pid, signal.SIGTERM)
@@ -186,7 +189,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Speed check for M1 and M2 Macs. Numbers only, nothing is sent.")
     parser.add_argument("--model", required=True, help="a model you use with mtplx: a Hugging Face name or a folder")
     parser.add_argument("--mtplx", default=shutil.which("mtplx"), help="the mtplx command (default: the one on your PATH)")
-    parser.add_argument("--order", default="new,old,new,old", help="which kernels each visit uses")
+    parser.add_argument("--order", default="new,old,wide,new,old,wide", help="what each visit runs: " + "; ".join(f"{k} = {v}" for k, v in ARMS.items()))
     parser.add_argument("--tokens", type=int, default=400)
     parser.add_argument("--rest", type=float, default=20, help="seconds to cool before each answer")
     parser.add_argument("--load-minutes", type=float, default=60, help="longest wait for the model, download included")
@@ -206,13 +209,13 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="mtplx-check-") as scratch:
         for arm in args.order.split(","):
-            visit(args, arm.strip(), Path(scratch), save)
-    print("\nprompt        new tok/s   old tok/s   gain")
+            if arm == "wide" and not any(row.get("executed_speculation_mode") == "block-drafter" for row in result["rows"]):
+                continue  # this model drafts with its own heads, which choose their depth themselves
+            visit(args, arm, Path(scratch), save)
+    print("\ntok/s        " + "".join(f"{what:>32}" for what in ARMS.values()))
     for name in prompts():
-        mean = {arm: [r["decode_tok_s"] for r in result["rows"] if r["arm"] == arm and r["prompt"] == name and r.get("decode_tok_s")] for arm in ("new", "old")}
-        if all(mean.values()):
-            new, old = (statistics.fmean(mean[arm]) for arm in ("new", "old"))
-            print(f"{name:12} {new:9.1f} {old:11.1f}   {100 * (new / old - 1):+.0f}%")
+        speeds = {arm: [r["decode_tok_s"] for r in result["rows"] if r["arm"] == arm and r["prompt"] == name and r.get("decode_tok_s")] for arm in ARMS}
+        print(f"{name:13}" + "".join(f"{statistics.fmean(speeds[arm]):32.1f}" if speeds[arm] else f"{'-':>32}" for arm in ARMS))
     steady = {arm: all(row.get("repeats_agree", True) for row in result["rows"] if row["arm"] == arm) for arm in ("new", "old")}
     if steady["old"] and not steady["new"]:
         print("\nWith the new kernels the same question got different answers at temperature 0. Please say so in the issue.")
