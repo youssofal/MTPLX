@@ -25070,7 +25070,9 @@ def generate_mtpk(
         proposal_source: str = "mtp",
         grammar_masked_native: bool = False,
         tree_commit_native: bool = False,
+        accept_declined: str = "",
     ) -> None:
+        """``accept_declined``: why the acceptance behind this check was not a replay, "" when it was."""
         if used_bank and compiled_verify_bank is not None:
             ns = getattr(compiled_verify_bank, "_native_site", None)
             is_native = bool(getattr(compiled_verify_bank, "_native_last", False))
@@ -25094,6 +25096,12 @@ def generate_mtpk(
                             delta_reason = f"native_site:{fb_k}"
                             break
                 _bank_fallback_seen[0] = {str(k): int(v) for k, v in cur_fb.items()}
+            if accept_declined:
+                why = f"native_site:accept:{accept_declined}"
+                if is_native:
+                    is_native, delta_reason = False, why
+                else:  # the check has a reason of its own
+                    _round_coverage.record_decline(why)
             if is_native:
                 _round_coverage.record_round(
                     native=True,
@@ -25350,15 +25358,21 @@ def generate_mtpk(
         == _nc_draft_program.NATIVE_SAMPLER
     )
     # The check can follow the drafts on the GPU when nothing on the host has
-    # to see them first.
+    # to see them first. A trace or the route tape does not: it is told behind the check.
     _nc_check_follows = (
         _nc_keep_device_rows
         and compiled_verify_bank is not None
         and verify_strategy in {"capture_commit", "graphbank_capture_commit"}
-        and not _need_draft_events
+        and not _policy_needs_step_events
         and not _lazy_bonus_verify_enabled()
-        and not trace.enabled
     )
+
+    def _nc_draft_events(drafts: Sequence[int], seconds: float) -> list[dict[str, Any]]:
+        return [
+            {"depth": depth, "token": int(token), "timing_s": {"draft": seconds / len(drafts)}, "mtp_corrector": None}
+            for depth, token in enumerate(drafts, 1)
+        ]
+
     _nc_next_u: list[float] | None = None  # the draws of drafts started a round early
     _v3_native_grammar_cb = _env_truthy("MTPLX_V3_NATIVE_GRAMMAR_CB")
     _v3_grammar_route_counts: Counter[str] = Counter()
@@ -29023,6 +29037,7 @@ def generate_mtpk(
         )
         if _serial_draft_start < _serial_draft_end:
             _uniform_stream.sync()
+        _nc_accept_declined = ""
         _nc_rolled_out = False
         _nc_open = _nc_draws = _nc_accepted = None
         _nc_device_q = None
@@ -29082,7 +29097,6 @@ def generate_mtpk(
                 _nc_roll_toks, _nc_roll_dists, _nc_roll_h = _nc_roll_res
                 _nc_roll_elapsed = time.perf_counter() - _nc_roll_started
                 draft_time += _nc_roll_elapsed
-                _per_step_elapsed = _nc_roll_elapsed / max(1, len(_nc_roll_toks))
                 if isinstance(_nc_roll_dists, _nc_draft_program.DeviceProposals):
                     _nc_device_q = _nc_roll_dists
                 else:
@@ -29093,15 +29107,8 @@ def generate_mtpk(
                     draft_cache_keys.append(None)
                     drafted += 1
                     drafted_by_depth[_ri] += 1
-                    if _need_draft_events:
-                        event["drafts"].append(
-                            {
-                                "depth": _ri + 1,
-                                "token": int(_rtok),
-                                "timing_s": {"draft": _per_step_elapsed},
-                                "mtp_corrector": None,
-                            }
-                        )
+                if _need_draft_events:
+                    event["drafts"] = _nc_draft_events(_nc_roll_toks, _nc_roll_elapsed)
                 draft_hidden = _nc_roll_h
                 next_token = int(_nc_roll_toks[-1])
                 _serial_draft_steps = 1
@@ -29950,7 +29957,7 @@ def generate_mtpk(
             # round, unless the answer can end before they are checked.
             if cycle_depth == speculative_depth and max_tokens - len(tokens) > 2 * (cycle_depth + 1):
                 _nc_next_u = [_uniform_stream.draw() for _ in range(cycle_depth)]
-            _nc_accepted, _nc_lead_s = _nemochonk_draft_prog.accept(
+            _nc_accepted, _nc_lead_s, _nc_accept_declined = _nemochonk_draft_prog.accept(
                 _nemochonk_accept_round, verify_logits, verify_hidden, _nc_open, _nc_draws, cache,
                 committed=len(tokens), should_stop=abort_check,
                 ahead=_nc_next_u and partial(_nc_rollout, uniforms=_nc_next_u),
@@ -29965,6 +29972,8 @@ def generate_mtpk(
                 _nc_accepted = None
                 draft_probs.extend(_nc_open_q)
             next_token = draft_tokens[-1]
+            if _need_draft_events:
+                event["drafts"] = _nc_draft_events(draft_tokens, _nc_lead_s)
             if any(_is_stop(token, stop_token_ids) for token in draft_tokens):
                 bonus_distribution_row_needed = False
                 target_distribution_rows_needed = len(draft_tokens)
@@ -30204,6 +30213,7 @@ def generate_mtpk(
             used_bank=_mtp_used_bank,
             proposal_source="mtp",
             grammar_masked_native=_mtp_g_native,
+            accept_declined=_nc_accept_declined,
         )
         if trace.enabled:
             trace_accounting_started = time.perf_counter()
