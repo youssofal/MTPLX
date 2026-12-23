@@ -41336,51 +41336,43 @@ class _Qwen4BatchedExecutionDriver:
                     meta["_qwen4_paged_cohort"] = True
 
     def _retain_cohort(self, ids: tuple[int, ...], *, park: bool = False) -> None:
-        """Detach paused rows and settle the replacement before crediting memory."""
-        from mtplx.models.qwen4_exp import drop_qwen4_batch_slots, extract_qwen4_slot_cache
+        """Keep ``ids`` writing. The others leave at no cost to them: with ``park`` their contexts stay in
+        the page pool, held by reference, and the little that has to move (recurrent state, draft bank)
+        goes to the GPU in one batch that nobody waits for."""
+        from mtplx.models.qwen4_exp import drop_qwen4_batch_slots, extract_qwen4_slot_cache, start_cache_copies
 
-        old_ids = self._active_slot_ids
-        detached = []
-        parked = [
+        group, drafts, old_ids = self._active_cache, self._active_mtp_cache, self._active_slot_ids
+        leaving = [
             (idx, sid)
             for idx, sid in enumerate(old_ids)
             if park and sid not in ids and sid in self._live_slots
             and not getattr(self._live_slots[sid], "metadata", {}).get("memory_stop")
         ]
-        if self._active_mtp_cache is not None:
-            for idx, sid in parked:
-                draft = extract_qwen4_slot_cache(self._active_mtp_cache, idx)
-                self._tag_mtp_position_base(draft, self._slot_mtp_position_bases.get(sid, 0))
-                self._slot_single_mtp_caches[sid] = draft
-                detached.extend(draft)
         keep = [old_ids.index(sid) for sid in ids]
         limits = self._cohort_limits(ids) if ids else {}
-
-        def leave(group: list[Any]) -> list[Any]:
-            rows = [extract_qwen4_slot_cache(group, idx, parked=True)[0] for idx, _ in parked]
-            return rows + (drop_qwen4_batch_slots(group, keep, **limits) if ids else [])
-
-        made = self._regroup(leave) if ids or parked else []
-        for (_, sid), row in zip(parked, made):
-            self._slot_single_caches[sid] = row
-        if ids:
-            self._active_cache = made[-1]
-            if self._active_mtp_cache is not None:
-                if self._cohort_prefers_ar_locked(ids):
-                    self._active_mtp_cache = None
-                else:
-                    self._active_mtp_cache = drop_qwen4_batch_slots(
-                        self._active_mtp_cache, keep, paged=False, **limits
-                    )
-        else:
-            self._active_cache = self._active_mtp_cache = None
-        self._active_slot_ids = ids
-        if ids and not park:
+        # The group stays installed until everybody's rows are safe: a failure here leaves it as it was.
+        rows = {sid: extract_qwen4_slot_cache(group, idx, parked=True) for idx, sid in leaving}
+        draft_rows = {
+            sid: extract_qwen4_slot_cache(drafts, idx) for idx, sid in leaving
+        } if drafts is not None else {}
+        kept = drop_qwen4_batch_slots(group, keep, **limits) if ids else None
+        kept_drafts = (
+            drop_qwen4_batch_slots(drafts, keep, paged=False, **limits)
+            if ids and drafts is not None and not self._cohort_prefers_ar_locked(ids)
+            else None
+        )
+        start_cache_copies(kept, kept_drafts, *rows.values(), *draft_rows.values())
+        for sid, draft in draft_rows.items():
+            self._tag_mtp_position_base(draft, self._slot_mtp_position_bases.get(sid, 0))
+        self._slot_single_caches.update(rows)
+        self._slot_single_mtp_caches.update(draft_rows)
+        self._active_cache, self._active_mtp_cache, self._active_slot_ids = kept, kept_drafts, ids
+        if not ids:
+            for entry in group or ():
+                if getattr(entry, "is_paged", False):
+                    entry.retire()
+        elif not park or self._active_cache_is_paged():
             self._sync_scheduler_layout_state(ids, is_paged=self._active_cache_is_paged())
-        elif ids and self._active_cache_is_paged():
-            self._sync_scheduler_layout_state(ids, is_paged=True)
-        # Lazy gathers alone keep the complete source batch alive.
-        self._materialize_cache_leaves(detached, self._active_mtp_cache)
 
     def _regroup(self, change: Callable[..., list[Any]], *rows: list[Any]) -> list[list[Any]]:
         """Rebuild the group's cache layer by layer. A failure leaves no half-changed group behind."""
@@ -41469,10 +41461,12 @@ class _Qwen4BatchedExecutionDriver:
 
     def _sync_active_cohort(self, req_ids: tuple[int, ...]) -> None:
         from mtplx.models.qwen4_exp import (
+            HeldQSACache,
             append_qwen4_slot_caches,
             extract_qwen4_slot_cache,
             merge_qwen4_caches,
             regroup_by_layer,
+            start_cache_copies,
         )
 
         if self._active_cache is not None and self._active_slot_ids == req_ids:
@@ -41489,18 +41483,22 @@ class _Qwen4BatchedExecutionDriver:
 
         limits = self._cohort_limits(req_ids)
         # Two or more streams share one page pool, plain or drafting: each pays for its own
-        # length, and one that joins or leaves copies nobody else's context.
-        paged = len(req_ids) >= 2
+        # length, and one that joins or leaves copies nobody else's context. A stream whose
+        # context is in a pool already goes on there alone.
+        paged = len(req_ids) >= 2 or any(
+            isinstance(entry, HeldQSACache) for sid in req_ids for entry in self._slot_single_caches.get(sid, ())
+        )
         if not self._active_slot_ids and req_ids:
             self._cohort_epoch += 1
 
         if self._active_cache is not None:
             old_ids = self._active_slot_ids
-            old_set = set(old_ids)
-            req_set = set(req_ids)
-            # Fast shrink: every requested slot is already in the active batch.
-            if req_set.issubset(old_set):
-                self._retain_cohort(req_ids, park=True)
+            stay = tuple(sid for sid in req_ids if sid in old_ids)
+            if stay and stay != old_ids:
+                # Some leave. Whoever joins in the same step comes after them.
+                self._retain_cohort(stay, park=True)
+                old_ids = stay
+            if stay == req_ids:
                 if (
                     self._active_mtp_cache is None
                     and not self._cohort_prefers_ar_locked(req_ids)
@@ -41535,7 +41533,7 @@ class _Qwen4BatchedExecutionDriver:
                     *(self._slot_single_caches.pop(sid) for sid in joining),
                 )
                 prefers_ar = self._cohort_prefers_ar_locked(req_ids)
-                self._sync_scheduler_layout_state(req_ids, is_paged=True)
+                self._sync_scheduler_layout_state(req_ids, is_paged=self._active_cache_is_paged())
                 if prefers_ar:
                     self._active_mtp_cache = None
                 elif self._active_mtp_cache is not None:
@@ -41576,10 +41574,11 @@ class _Qwen4BatchedExecutionDriver:
                     )
                 else:
                     self._prune_unaligned_private_mtp(req_ids)
+                start_cache_copies(self._active_mtp_cache)
                 self._active_slot_ids = req_ids
                 return
 
-            # Rebuild only after the old rectangular buffers can be released.
+            # Nobody who writes stays: the next group starts from what each of its members holds.
             self._retain_cohort((), park=True)
 
         for sid in req_ids:
@@ -41598,6 +41597,7 @@ class _Qwen4BatchedExecutionDriver:
         else:
             self._prune_unaligned_private_mtp(req_ids)
             self._active_mtp_cache = None
+        start_cache_copies(self._active_mtp_cache)
         self._active_slot_ids = req_ids
 
     @staticmethod
@@ -45248,11 +45248,25 @@ class _Qwen4BatchedExecutionDriver:
         microbatch: Any,
         contexts: tuple[Any, ...],
     ) -> list[Any]:
+        from types import SimpleNamespace
+
         del contexts
         with self._lock:
-            return self._decode_cohort_locked(
-                slot_states, microbatch, allow_sampler_split=True
+            # Whoever writes keeps its place in the group and new ones follow, in whatever order
+            # the scheduler names them: then a join moves nobody else's rows.
+            place = {sid: at for at, sid in enumerate(self._active_slot_ids)}
+            order = sorted(
+                range(len(slot_states)), key=lambda i: place.get(int(slot_states[i].slot_id), len(place))
             )
+            done = self._decode_cohort_locked(
+                tuple(slot_states[i] for i in order),
+                SimpleNamespace(slots=tuple(microbatch.slots[i] for i in order)),
+                allow_sampler_split=True,
+            )
+            results: list[Any] = [None] * len(order)
+            for i, result in zip(order, done, strict=True):
+                results[i] = result
+            return results
 
     def free_slot_state_fn(self, slot_state: Any) -> None:
         import mlx.core as mx
@@ -45294,6 +45308,7 @@ class _Qwen4BatchedExecutionDriver:
                     self._retain_cohort((), park=True)
                 else:
                     self._retain_cohort(tuple(i for i in self._active_slot_ids if i != sid), park=publish)
+            others_write = bool(self._active_slot_ids)
             slot_cache = self._slot_single_caches.pop(sid, None)
             slot_mtp_cache = self._slot_single_mtp_caches.pop(sid, None)
             if identity.get("mtp_history_policy") == "cycle":
@@ -45318,9 +45333,10 @@ class _Qwen4BatchedExecutionDriver:
                 # trunk (e.g. stopped on MAX_TOKENS after emitting the last sampled
                 # token), advance the extracted single-slot cache by that exact tail
                 # so both direct banking and streaming _final_state postcommit cover
-                # 100% of prompt + answer.
+                # 100% of prompt + answer. Not while others write: they would wait for a
+                # pass of the whole model, and the next turn reads that token anyway.
                 target_tokens: list[int] | None = None
-                if slot_ref is not None:
+                if slot_ref is not None and not others_write:
                     target_tokens = [int(t) for t in (getattr(slot_ref, "prompt_ids", ()) or ())] + [
                         int(t) for t in (getattr(slot_ref, "emitted_tokens", ()) or ())
                     ]
@@ -45429,6 +45445,7 @@ class _Qwen4BatchedExecutionDriver:
                             int(t) for t in (getattr(slot_ref, "emitted_tokens", ()) or ())
                         )
                         expected_full = prompt_list + list(emitted_tuple)
+                        unread_tail = len(expected_full) - len(committed_tokens)
                         sr = getattr(slot_ref, "stop_reason", StopReason.NONE)
                         finish_str = "length" if sr == StopReason.MAX_TOKENS else "stop"
                         final_logits_out = (
@@ -45444,7 +45461,10 @@ class _Qwen4BatchedExecutionDriver:
                             for arr in (final_logits_out, last_hidden)
                             if arr is not None
                         ]
-                        self._materialize_cache_leaves(slot_cache, slot_mtp_cache, extra_eval)
+                        if others_write:
+                            mx.async_eval(extra_eval)
+                        else:
+                            self._materialize_cache_leaves(slot_cache, slot_mtp_cache, extra_eval)
                         captured_tokens = list(committed_tokens)
                         if vision is not None:
                             captured_tokens[: len(vision.keys)] = vision.keys
@@ -45457,7 +45477,11 @@ class _Qwen4BatchedExecutionDriver:
                             prompt_boundary_logits=slot_state.extra.get("prompt_boundary_logits"),
                             prompt_block_draft_ring=slot_state.extra.get("prompt_block_draft_ring"),
                             generated_token_ids=emitted_tuple,
-                            safe_to_commit=(committed_tokens == expected_full),
+                            safe_to_commit=(
+                                committed_tokens == expected_full[: len(committed_tokens)]
+                                and (unread_tail == 0 or others_write)
+                            ),
+                            unread_tail_tokens=unread_tail if others_write else 0,
                             finish_reason=finish_str,
                             mtp_history_policy=str(
                                 identity.get("mtp_history_policy") or "cycle"
@@ -50689,7 +50713,8 @@ def _generation_final_postcommit_compatibility(
     trunk_offset = _cache_offset_if_available(
         getattr(final_state, "final_trunk_cache", None)
     )
-    if trunk_offset is not None and int(trunk_offset) != len(final_token_ids):
+    unread_tail = int(getattr(final_state, "unread_tail_tokens", 0) or 0)
+    if trunk_offset is not None and int(trunk_offset) + unread_tail != len(final_token_ids):
         return {
             "safe": False,
             "mode": "unsafe",
@@ -51628,6 +51653,9 @@ def _store_generation_final_history_snapshot(
     bank_token_ids = (
         prompt_boundary_ids if prompt_boundary_ids is not None else (compatibility.get("token_ids") or effective_prompt_ids)
     )
+    unread_tail = int(getattr(final_state, "unread_tail_tokens", 0) or 0)
+    if unread_tail and prompt_boundary_ids is None and not compatibility.get("use_prompt_boundary"):
+        bank_token_ids = bank_token_ids[:-unread_tail]  # what the saved rows cover; the next turn reads the rest
     finish_reply = (
         getattr(final_state, "finish_inkling_reply", None)
         if _bank_backend_id(state) == "inkling2_loop" else None

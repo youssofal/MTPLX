@@ -1,0 +1,322 @@
+"""An agent that joins, pauses or ends costs the others nothing: no wait, no copy of anybody's context."""
+
+from __future__ import annotations
+
+import copy
+import gc
+from types import SimpleNamespace
+
+import mlx.core as mx
+import pytest
+
+from mtplx.batching.v3_scheduler import Qwen4SlotExecutionState
+from mtplx.models import qwen4_exp as q4
+from mtplx.server import openai as server
+
+LAYERS = 3  # attention, recurrent, attention
+
+
+@pytest.fixture(autouse=True)
+def _cpu():
+    with mx.stream(mx.cpu):
+        yield
+
+
+def _bank(rows: int, seed: int) -> q4.QSACache:
+    cache = q4.QSACache(4)
+    keys = mx.random.split(mx.random.key(seed), 4)
+    cap = q4.bank_rows(rows)
+    cache.kv.keys = mx.random.normal((1, 2, cap, 8), key=keys[0]).astype(mx.bfloat16)
+    cache.kv.values = mx.random.normal((1, 2, cap, 8), key=keys[1]).astype(mx.bfloat16)
+    cache.raw_keys = mx.random.normal((1, cap, 4), key=keys[2]).astype(mx.bfloat16)
+    cache.pooled = mx.random.normal((1, cap // 4, 4), key=keys[3]).astype(mx.bfloat16)
+    cache.kv.offset, cache.pooled_len = rows, rows // 4
+    mx.eval(q4.qwen4_cache_arrays(cache))
+    return cache
+
+
+def _recurrent(seed: int) -> q4.ArraysCache:
+    cache = q4.ArraysCache(size=1)
+    cache[0] = mx.full((1, 8), seed)
+    return cache
+
+
+def _context(rows: int, seed: int) -> list:
+    return [_bank(rows, 10 * seed), _recurrent(seed), _bank(rows, 10 * seed + 1)]
+
+
+def _rows(cache: q4.QSACache) -> list[mx.array]:
+    n = int(cache.offset)
+    return [cache.kv.keys[:, :, :n], cache.kv.values[:, :, :n], cache.raw_keys[:, :n], cache.pooled[:, : n // 4]]
+
+
+def _same(got, want) -> bool:
+    return all(bool(mx.array_equal(a, b)) for a, b in zip(_rows(got), _rows(want), strict=True))
+
+
+@pytest.fixture
+def driver(monkeypatch):
+    d = server._Qwen4BatchedExecutionDriver(SimpleNamespace(), None, None)
+    monkeypatch.setattr(d, "_has_mtp", lambda slot=None: True)
+    d.lengths = {}
+
+    def arrive(sid: int, rows: int) -> None:
+        d.lengths[sid] = rows
+        d._live_slots[sid] = SimpleNamespace(slot_id=sid, reserved_tokens=rows + 512, verify_width=4, metadata={})
+        d._slot_single_caches[sid] = _context(rows, sid)
+        d._slot_single_mtp_caches[sid] = [_bank(rows - 1, 100 + sid)]
+
+    d.arrive = arrive
+    return d
+
+
+@pytest.fixture
+def cost(monkeypatch):
+    """How often the group's thread waits for the GPU, and the bytes of attention context written meanwhile."""
+
+    seen = SimpleNamespace(waits=0, written=0)
+    wait, write = mx.eval, mx.array.__setitem__
+
+    def counted_wait(*a):
+        seen.waits += 1
+        wait(*a)
+
+    def counted_write(array, at, new):
+        if getattr(new, "ndim", 0) > 2:
+            seen.written += new.nbytes
+        write(array, at, new)
+
+    monkeypatch.setattr(mx, "eval", counted_wait)
+    monkeypatch.setattr(mx.array, "__setitem__", counted_write)
+    return seen
+
+
+def _pools(driver) -> list[mx.array]:
+    return [a for entry in driver._active_cache if entry is not None and getattr(entry, "is_paged", False)
+            for a in q4.qwen4_cache_arrays(entry)]
+
+
+def test_an_agent_that_ends_costs_the_others_no_wait_and_no_copy(driver, cost) -> None:
+    for sid, rows in ((1, 700), (2, 1500), (3, 300)):
+        driver.arrive(sid, rows)
+    driver._sync_active_cohort((1, 2, 3))
+    before, pages = _pools(driver), [list(p) for p in driver._active_cache[0]._slot_pages]
+    cost.waits = cost.written = 0
+    driver._retain_cohort((1, 3), park=True)
+    assert (cost.waits, cost.written) == (0, 0)
+    assert all(a is b for a, b in zip(_pools(driver), before, strict=True))
+    assert driver._active_cache[0]._slot_pages == [pages[0], pages[2]]
+    assert driver._active_mtp_cache[0].offsets == [699, 299]
+
+    # Its context is all there, and gives its pages back once somebody has read it.
+    left, want = driver._slot_single_caches[2], _context(1500, 2)
+    assert left[0].offset == 1500 and left[0].nbytes > 0 and isinstance(left[0], q4.HeldQSACache)
+    assert _same(left[0], want[0]) and _same(left[2], want[2]) and left[1][0].tolist() == want[1][0].tolist()
+    assert type(left[0]) is q4.QSACache and left[0].kv.keys.shape[2] == q4.bank_rows(1500)
+    group = driver._active_cache[0]
+    group.ensure_tail_pages_writable(4)
+    assert group.total_live_pages == len(pages[0]) + len(pages[2]) and not group._held
+    for at, (sid, rows) in enumerate(((1, 700), (3, 300))):
+        assert _same(group.extract_slot(at), _bank(rows, 10 * sid))
+
+
+def test_an_agent_that_joins_waits_for_nobody_and_moves_nobody(driver, cost) -> None:
+    for sid in (1, 2, 4):
+        driver.arrive(sid, 600)
+    driver._sync_active_cohort((1, 2, 4))
+    pages = [list(p) for p in driver._active_cache[0]._slot_pages]
+    driver.arrive(3, 900)
+    cost.waits = cost.written = 0
+    seen = []
+    driver._decode_cohort_locked = lambda states, batch, **_: (
+        driver._sync_active_cohort(tuple(s.slot_id for s in states)), seen.append([s.slot_id for s in batch.slots]),
+        [f"tokens of {s.slot_id}" for s in states])[-1]
+    slots = [driver._live_slots[sid] for sid in (1, 2, 3, 4)]
+    # The scheduler names the agents by age, and the third one is the last to have read its prompt.
+    done = driver.batched_decode_fn(tuple(slots), SimpleNamespace(slots=tuple(slots)), ())
+    assert done == [f"tokens of {sid}" for sid in (1, 2, 3, 4)] and seen == [[1, 2, 4, 3]]
+    assert cost.waits == 0
+    assert driver._active_cache[0]._slot_pages[:3] == pages and driver._active_slot_ids == (1, 2, 4, 3)
+    own = 2 * sum(a[..., : a.shape[-2] * 900 // q4.bank_rows(900), :].nbytes for a in q4.qwen4_cache_arrays(_bank(900, 1)))
+    assert cost.written <= own * 1.01 + sum(a.nbytes for a in q4.qwen4_cache_arrays(driver._active_mtp_cache[0]))
+    for at, sid in enumerate((1, 2, 4, 3)):
+        assert _same(driver._active_cache[2].extract_slot(at), _bank(driver.lengths[sid], 10 * sid + 1))
+
+
+def test_one_ends_as_another_joins(driver, cost) -> None:
+    for sid in (1, 2, 3):
+        driver.arrive(sid, 600)
+    driver._sync_active_cohort((1, 2, 3))
+    driver.arrive(4, 500)
+    cost.waits = 0
+    driver._sync_active_cohort((1, 3, 4))
+    assert cost.waits == 0 and driver._active_slot_ids == (1, 3, 4)
+    assert isinstance(driver._slot_single_caches[2][0], q4.HeldQSACache)
+    for at, sid in enumerate((1, 3, 4)):
+        assert _same(driver._active_cache[0].extract_slot(at), _bank(driver.lengths[sid], 10 * sid))
+
+
+def test_a_paused_agent_gets_its_own_pages_back(driver, cost) -> None:
+    for sid in (1, 2, 3):
+        driver.arrive(sid, 600)
+    driver._sync_active_cohort((1, 2, 3))
+    pages = list(driver._active_cache[0]._slot_pages[1])
+    driver._sync_active_cohort((1, 3))
+    cost.waits = 0
+    draft = sum(a.nbytes for a in q4.qwen4_cache_arrays(driver._active_mtp_cache[0]))
+    cost.written = 0
+    driver._sync_active_cohort((1, 3, 2))
+    assert cost.waits == 0 and cost.written <= 3 * draft  # the draft bank alone
+    assert driver._active_cache[0]._slot_pages[2] == pages
+    assert not driver._active_cache[0]._held and driver._active_cache[0].total_live_pages == 9
+
+
+def test_the_last_one_writes_on_in_its_pages_and_the_next_one_joins_them(driver, cost) -> None:
+    for sid in (1, 2):
+        driver.arrive(sid, 5000)
+    driver._sync_active_cohort((1, 2))
+    before = _pools(driver)
+    cost.waits = cost.written = 0
+    driver._retain_cohort((2,), park=True)
+    assert (cost.waits, cost.written) == (0, 0) and driver._active_cache_is_paged()
+    assert all(a is b for a, b in zip(_pools(driver), before, strict=True))
+    driver.arrive(3, 200)
+    cost.waits = 0
+    driver._sync_active_cohort((2, 3))
+    assert cost.waits == 0
+    assert _same(driver._active_cache[0].extract_slot(0), _bank(5000, 20))
+
+
+def test_a_group_that_stops_and_starts_again_keeps_its_pool(driver, cost) -> None:
+    for sid in (1, 2, 3):
+        driver.arrive(sid, 5000)
+    driver._sync_active_cohort((1, 2, 3))
+    before, pages = _pools(driver), [list(p) for p in driver._active_cache[0]._slot_pages]
+    cost.waits = 0
+    driver._retain_cohort((), park=True)
+    driver._sync_active_cohort((3, 1, 2))
+    assert cost.waits == 0
+    assert all(a is b for a, b in zip(_pools(driver), before, strict=True))
+    assert driver._active_cache[0]._slot_pages == [pages[2], pages[0], pages[1]]
+
+
+def test_a_small_chat_does_not_keep_a_large_pool(driver) -> None:
+    for sid, rows in ((1, 9000), (2, 300)):
+        driver.arrive(sid, rows)
+    driver._sync_active_cohort((1, 2))
+    del driver._live_slots[1]
+    driver._retain_cohort((2,))
+    driver._retain_cohort((), park=True)
+    kept = driver._slot_single_caches[2][0]
+    assert type(kept) is q4.QSACache and kept.kv.keys.shape[2] == q4.bank_rows(300)
+    assert _same(kept, _bank(300, 20))
+
+
+def test_a_cancelled_or_forgotten_chat_frees_its_pages_at_once(driver) -> None:
+    for sid in (1, 2, 3):
+        driver.arrive(sid, 1000)
+    driver._sync_active_cohort((1, 2, 3))
+    driver.release_slot(2)
+    assert len(driver._active_cache[0]._free_pages) == 4 and not driver._active_cache[0]._held
+    driver._retain_cohort((1,), park=True)
+    assert len(driver._active_cache[0]._free_pages) == 4  # still held for the third
+    del driver._slot_single_caches[3]
+    gc.collect()
+    driver._active_cache[0].ensure_tail_pages_writable(4)
+    assert driver._active_cache[0].total_live_pages == 4
+
+
+def test_a_leave_that_fails_leaves_everybody_where_they_were(driver, monkeypatch) -> None:
+    for sid in (1, 2, 3):
+        driver.arrive(sid, 1000)
+    driver._sync_active_cohort((1, 2, 3))
+    group = driver._active_cache
+
+    def fail(*_a, **_k):
+        raise RuntimeError("no memory")
+
+    monkeypatch.setattr(q4, "_drop_arrays_cache_slots", fail)
+    with pytest.raises(RuntimeError, match="no memory"):
+        driver._retain_cohort((1, 3), park=True)
+    monkeypatch.undo()
+    assert driver._active_cache is group and driver._active_slot_ids == (1, 2, 3)
+    group[0]._take_back_pages()
+    assert group[0]._page_refcounts[: 12] == [1] * 12
+    driver._retain_cohort((1, 3), park=True)
+    assert _same(driver._slot_single_caches[2][0], _bank(1000, 20))
+
+
+def test_a_pool_that_grows_or_shrinks_takes_departed_chats_along(driver) -> None:
+    for sid, rows in ((1, 6000), (2, 3000), (3, 6000)):
+        driver.arrive(sid, rows)
+    driver._sync_active_cohort((1, 2, 3))
+    del driver._live_slots[1]
+    driver._retain_cohort((2, 3))
+    driver._retain_cohort((3,), park=True)
+    group = driver._active_cache[0]
+    assert group.reclaimable_free_pages == 0 or group.compact().pool_cap < group.pool_cap
+    smaller = group.compact(bucket_pool=False)
+    held = driver._slot_single_caches[2][0]
+    assert held._pool is smaller and smaller.pool_cap == 12 + 24
+    smaller._grow_pool(256, exact=True)
+    copied = copy.copy(held)  # a second owner may not free the pages twice
+    assert _same(copied, _bank(3000, 20)) and _same(smaller.extract_slot(0), _bank(6000, 30))
+
+
+def test_shared_pages_stay_shared_while_a_chat_is_away(driver) -> None:
+    for sid in (1, 2, 3):
+        driver.arrive(sid, 1000)
+    shared = {}
+    for layer in (0, 2):
+        prefix = _bank(600, 500 + layer)
+        for sid in (1, 2, 3):
+            mine = driver._slot_single_caches[sid][layer]
+            for a, b in ((mine.kv.keys, prefix.kv.keys), (mine.kv.values, prefix.kv.values)):
+                a[:, :, :512] = b[:, :, :512]
+            mine.raw_keys[:, :512], mine.pooled[:, :128] = prefix.raw_keys[:, :512], prefix.pooled[:, :128]
+        shared[layer] = q4.pack_qsa_cow_pages(prefix, checkpoint_id=9, prefix_tokens=512)
+        for sid in (1, 2, 3):
+            driver._slot_single_caches[sid][layer]._cow_prefix_pages = shared[layer]
+    whole = {sid: [a + 0 for a in _rows(driver._slot_single_caches[sid][0])] for sid in (1, 2, 3)}
+    driver._sync_active_cohort((1, 2, 3))
+    assert driver._active_cache[0].total_live_pages == 2 + 3 * 2
+    driver._retain_cohort((1,), park=True)
+    assert driver._active_cache[0].total_live_pages == 2 + 3 * 2
+    left = driver._slot_single_caches[3][0]
+    assert left._cow_prefix_pages == shared[0]
+    assert all(bool(mx.array_equal(a, b)) for a, b in zip(_rows(left), whole[3], strict=True))
+    left.trim(600)
+    assert len(left._cow_prefix_pages) == 1
+
+
+class _Bank:
+    def put(self, **kw):
+        self.kw = kw
+        return SimpleNamespace(prefix_len=len(kw["token_ids"]))
+
+
+def test_an_answer_that_ends_beside_others_is_saved_without_a_pass_of_the_model(driver, cost, monkeypatch) -> None:
+    from mtplx.engine.contracts import StopReason
+
+    for sid in (1, 2):
+        driver.arrive(sid, 1000)
+        driver._slot_mtp_position_bases[sid] = 0
+    driver._sync_active_cohort((1, 2))
+    driver.model = lambda *a, **k: pytest.fail("the others would wait for this pass")
+    prompt, answer = list(range(990)), list(range(11))
+    slot = driver._live_slots[2]
+    slot.prompt_ids, slot.emitted_tokens, slot.stop_reason, slot.error = tuple(prompt), answer, StopReason.MAX_TOKENS, None
+    state = Qwen4SlotExecutionState(2, "2", len(prompt))
+    state.extra.update(
+        slot_ref=slot, session_bank=_Bank(), commit_final_state=False, capture_final_state=True,
+        committed_tokens=prompt + answer[:-1], last_logits=mx.zeros((1, 1, 16)), pending_widened=mx.zeros((1, 1, 8)),
+        session_bank_identity={"mtp_history_policy": "committed"},
+    )
+    cost.waits = 0
+    driver.free_slot_state_fn(state)
+    assert cost.waits == 0 and driver._active_slot_ids == (1,)
+    final = slot.metadata["_final_state"]
+    assert final.safe_to_commit and final.unread_tail_tokens == 1 and final.generated_token_ids == tuple(answer)
+    assert final.captured_physical_offset == 1000 == len(final.captured_content_token_ids)
+    assert isinstance(final.final_trunk_cache[0], q4.HeldQSACache) and final.final_committed_mtp_cache is not None
+    assert _same(final.final_trunk_cache[2], _bank(1000, 21))
