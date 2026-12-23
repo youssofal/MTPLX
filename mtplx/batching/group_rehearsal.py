@@ -151,7 +151,11 @@ def run(state: Any, should_stop: Callable[[], bool]) -> bool:
         if proved is None:
             return False
         runner.unproved.pop(0)
+        runner.programs.clear()  # the engine has the step: the graph it was recorded from is only weight
         if not proved:
             _LOG.warning("Rounds of %d agents with %d drafts each, chats up to %d tokens: not proved ahead",
                          agents, drafts, chat)
+    if agent is not None:
+        del agent
+        mx.clear_cache()  # the invented groups' memory: up to 32 agents, more than anybody here needs
     return True

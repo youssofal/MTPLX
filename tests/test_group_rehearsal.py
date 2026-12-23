@@ -55,7 +55,7 @@ def fake_engine(monkeypatch):
         return ()
 
     monkeypatch.setattr(qwen4_mtp, "decode", decode)
-    monkeypatch.setattr(qwen4_mtp._Runner, "__init__", lambda self, lm: setattr(self, "disabled", None))
+    monkeypatch.setattr(qwen4_mtp._Runner, "__init__", lambda self, lm: self.__dict__.update(disabled=None, programs={}))
     return ran
 
 
