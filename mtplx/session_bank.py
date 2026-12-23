@@ -4058,7 +4058,6 @@ class SessionBank:
         lease_mtp_offset: int | None = None,
         resumed_at: int | None = None,
         boundary_logits: tuple[int, Any] | None = None,
-        at_rest: bool = False,
     ) -> SessionBankEntry | None:
         raw_policy_fp = policy_fingerprint
         resolved_write_layout = self._effective_write_kv_layout(
@@ -4103,8 +4102,6 @@ class SessionBank:
         # lease_kv_offset / lease_mtp_offset: where the entry's own tokens end
         # in a leased cache that already ran past them (return_lease); by
         # default, where the cache is now.
-        # at_rest: nobody writes into ``cache`` before a restore takes it (a
-        # finished answer of the group lane, whose next turn copies).
         # resumed_at: where the prefill behind this entry resumed a stored
         # conversation. A checkpoint there is kept ahead of the grid: it is
         # where the next turn resumes when this one's message is replaced.
@@ -4626,7 +4623,9 @@ class SessionBank:
                 attention_layers=attention_layers,
                 rows=HistoryRows(lease_rows_nbytes),
                 rows_nbytes=lease_rows_nbytes,
-                at_rest=bool(at_rest),
+                # Only a prompt's lease says where its prefill resumed, and its
+                # answer is written into the same buffers next.
+                at_rest=resumed_at is None,
             )
             # Record the fallback before any evictions caused by this insertion.
             if reason != "one_copy_lease":
@@ -10038,9 +10037,9 @@ class SessionBank:
         buffers here and the old buffers go. Every entry keeps its key and its
         checkpoints and serves the restores it served before.
 
-        A lease that is still being written, or that its chat will write into
-        in place, is never read by others this way: MLX and the compiled steps
-        copy a buffer that somebody else holds before they write.
+        A prompt's lease is never read by others this way: its answer is
+        written into the same buffers, and MLX and the compiled steps copy a
+        buffer that somebody else holds before they write.
         """
 
         session_id = newest.session_id
