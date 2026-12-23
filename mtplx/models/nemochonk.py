@@ -159,6 +159,7 @@ class NemoChonkKernelHooks:
     moe_router_topk: Optional[Callable[..., tuple[mx.array, mx.array]]] = None
     moe_router_logits_f32: Optional[Callable[..., mx.array]] = None
     moe_mxfp4_latent_forward: Optional[Callable[..., mx.array]] = None
+    moe_gpu_layout: Optional[Callable[..., mx.array]] = None
     moe_weighted_sum_rmsnorm: Optional[Callable[..., mx.array]] = None
     mxfp8_dynamic_act_round: Optional[Callable[..., mx.array]] = None
     clamped_relu2: Optional[Callable[..., mx.array]] = None
@@ -287,6 +288,7 @@ def build_nemochonk_kernel_hooks(
         moe_router_topk=getattr(m_moe, "moe_router_topk", None),
         moe_router_logits_f32=getattr(m_lm, "lm_head_f32", None),
         moe_mxfp4_latent_forward=getattr(m_moe, "moe_mxfp4_latent_forward", None),
+        moe_gpu_layout=getattr(m_moe, "moe_gpu_layout", None),
         moe_weighted_sum_rmsnorm=getattr(m_moe, "moe_weighted_sum_rmsnorm", None),
         mxfp8_dynamic_act_round=getattr(m_moe, "mxfp8_dynamic_act_round", None),
         clamped_relu2=getattr(m_moe, "clamped_relu2_metal", None),
@@ -3205,6 +3207,20 @@ class NemoChonkSwitchLinear(nn.Module):
                 rhs_indices=indices,
                 sorted_indices=sorted_indices,
             )
+        if self.weight.ndim == 4:
+            # Stored for the native kernels, so they do the plain multiply too.
+            from mtplx.kernels import nemochonk_moe as kernels
+
+            rows = x.reshape(-1, self.input_dims)
+            if lhs_indices is not None:
+                rows = rows[lhs_indices.reshape(-1)]
+            ids = indices.reshape(rows.shape[0], -1).astype(mx.int32)
+            out = (
+                kernels.moe_mxfp4_up_act(rows, self.weight, self.scales, ids, apply_act=False)
+                if self.weight.shape[-1] == 4
+                else kernels.moe_mxfp4_down(rows, self.weight, self.scales, ids)
+            )
+            return out.reshape(*indices.shape, 1, self.output_dims)
         biases = self.get("biases") if self.mode == "affine" else None
         return moe_sorted_gather.gather_qmm(
             x,
@@ -4945,6 +4961,14 @@ class Model(nn.Module):
                 ):
                     weight_map[item[0]] = item[1]
 
+        # Experts keep the layout they were given: the pack's, or the kernels' own.
+        for path, mod in self.named_modules():
+            if isinstance(mod, NemoChonkSwitchLinear):
+                for leaf in ("weight", "scales"):
+                    given = weight_map.get(f"{path}.{leaf}")
+                    if given is not None and given.ndim == 4:
+                        setattr(mod, leaf, mx.zeros(given.shape, dtype=given.dtype))
+
         def _scale_dtype_for(mod_path: str) -> mx.Dtype:
             sc = weight_map.get(f"{mod_path}.scales")
             if sc is not None and sc.dtype in (mx.float16, mx.bfloat16, mx.float32):
@@ -5157,14 +5181,20 @@ class Model(nn.Module):
                 other_keys.append(raw_key)
 
         # Stack each expert group and immediately pop source tensors to cap RAM.
+        # On the GPU each group is stored the way the expert kernels read it.
+        hooks = get_nemochonk_kernels()
+        gpu_layout = hooks.moe_gpu_layout if _hooks_can_run_native(hooks) else None
         for (owner, proj, leaf), idx_map in sorted(expert_groups.items()):
             num_e = len(idx_map)
             tensors = [weights.pop(idx_map[e]) for e in range(num_e)]
             stacked = mx.stack(tensors, axis=0)
             del tensors
-            if leaf == "weight" and stacked.dtype == mx.uint8:
+            mxfp4 = stacked.dtype == mx.uint8
+            if mxfp4 and leaf == "weight":
                 # OCP MXFP4 packed uint8 [E, N, K//2] -> MLX uint32 [E, N, K//8].
                 stacked = stacked.view(mx.uint32)
+            if mxfp4 and gpu_layout is not None:
+                stacked = gpu_layout(stacked, down=proj == "w2")
             mx.eval(stacked)
 
             target_leaf = "scales" if leaf == "weight_scale" else "weight"

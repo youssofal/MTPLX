@@ -2486,7 +2486,8 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
         assert d_on != d_off, f"Profile digest failed to isolate MXFP8_ACT_ROUND in {mode_name}"
     monkeypatch.delenv("MTPLX_NEMOCHONK_MXFP8_ACT_ROUND", raising=False)
 
-    # 2. MoE GPU default routes T<=32 to paired Metal kernel and T>32 to fused CSR panel (0 gather_qmm spill!).
+    # 2. MoE GPU default routes T<=32 to the row kernels. Wider batches take the CSR panel with tensor
+    #    units and the row kernels, 32 rows at a time, without them (0 gather_qmm spill!).
     routed_moe: list[str] = []
     with (
         patch.object(nemochonk_moe.mx, "default_device", return_value=mx.gpu),
@@ -2538,17 +2539,19 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
             mx.full((4, 2), 0.5, dtype=mx.float32),
             nw,
         )
-        nemochonk_moe.moe_mxfp4_latent_forward(
-            mx.zeros((64, 32), dtype=mx.bfloat16),
-            w_dummy,
-            s_dummy,
-            w_dummy,
-            s_dummy,
-            mx.zeros((64, 2), dtype=mx.int32),
-            mx.full((64, 2), 0.5, dtype=mx.float32),
-            nw,
-        )
-    assert routed_moe == ["paired", "panel"]
+        for tensor_units in (True, False):
+            nemochonk_moe.moe_mxfp4_latent_forward(
+                mx.zeros((64, 32), dtype=mx.bfloat16),
+                w_dummy,
+                s_dummy,
+                w_dummy,
+                s_dummy,
+                mx.zeros((64, 2), dtype=mx.int32),
+                mx.full((64, 2), 0.5, dtype=mx.float32),
+                nw,
+                use_mpp=tensor_units,
+            )
+    assert routed_moe == ["paired", "panel", "paired", "paired"]
 
     # 3. LM-head auto-tiling keeps non-NAX BF16 on exact direct FP32 GEMV while tiling FP16 & NAX BF16.
     lm_routes: list[str] = []
@@ -2567,10 +2570,12 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
     ):
         with patch.object(nax_detect, "nax_available", return_value=False):
             nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.bfloat16), mx.zeros((64, 64), mx.bfloat16))
-            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.float16), mx.zeros((64, 64), mx.float16))
+            # The 512 expert scores stay direct; only a vocabulary fills the 64-wide tiles.
+            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.float16), mx.zeros((512, 64), mx.float16))
+            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.float16), mx.zeros((8192, 64), mx.float16))
         with patch.object(nax_detect, "nax_available", return_value=True):
             nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.bfloat16), mx.zeros((64, 64), mx.bfloat16))
-    assert lm_routes == ["decode", "tiled", "tiled"]
+    assert lm_routes == ["decode", "decode", "tiled", "tiled"]
 
     # 4. MTP 4,241-token Nano prefill runs in exactly 3 chunks [2048, 2048, 145] with exact 4,240 MTP history!
     chunk_lens: list[int] = []
