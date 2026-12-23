@@ -32,7 +32,7 @@ import time
 import zlib
 from pathlib import Path
 
-STEPS = ("chat", "second-turn", "tool", "picture", "long-8k", "long-30k", "copy", "agents", "stop")
+STEPS = ("chat", "second-turn", "tool", "tool-loop", "picture", "long-8k", "long-30k", "copy", "agents", "stop")
 
 # What the app's command builder sets for its chat and coding clients.
 APP_ENV = {
@@ -169,6 +169,11 @@ def session(client: Client, args: argparse.Namespace, picked: tuple[str, ...], s
                       "function": {"name": call["name"], "arguments": call["arguments"]}}]},
                      {"role": "tool", "tool_call_id": call["id"] or "call_1", "content": "Buy milk. Call Anna at noon. Water the plants."}]
             ask("tool-answer", "tool", talk, 400, tools=TOOLS)
+    if "tool-loop" in picked:  # a coding agent: a long chat, then short results, no two of the same length
+        talk = [user(ledger(130, 9000) + "\n\nI will send you short notes. Answer each with one word.")]
+        for k in range(8):
+            turn = ask("tool-loop", "loop", talk, 24)
+            talk += [{"role": "assistant", "content": turn["text"]}, user("Next note." + " One more crate of tea." * k)]
     if "picture" in picked:
         talk = [user([{"type": "image_url", "image_url": {"url": picture()}},
                       {"type": "text", "text": "What shape and colour is in the picture? Two sentences."}])]
@@ -246,10 +251,10 @@ def report(rows: list[dict], steps: list[dict]) -> tuple[list[dict], int]:
                       "prompt_tokens": row.get("prompt_tokens"), "reused": row.get("cached_tokens"), "out": row.get("completion_tokens"),
                       "tok_s": round(number(row.get("decode_tok_s")), 1), "round_ms": (row.get("round_phases_ms") or {}).get("round"),
                       "pressure": row.get("thermal_pressure"), **verdict})
-    print(f"{'step':22}{'prompt':>8}{'reused':>8}{'out':>6}{'tok/s':>7}{'gap ms':>8}   uncompiled of all: prompt, draft, check, plain")
+    print(f"{'step':22}{'prompt':>8}{'reused':>8}{'out':>6}{'first s':>9}{'tok/s':>7}{'gap ms':>8}   uncompiled of all: prompt, draft, check, plain")
     for r in table:
         parts = "  ".join("?" if p in r["unreported"] else f"{r[p][0]}/{r[p][1]}" for p in ("prompt", "draft", "check", "plain"))
-        print(f"{r['step']:22}{r['prompt_tokens'] or 0:>8}{r['reused'] or 0:>8}{r['out'] or 0:>6}{r['tok_s']:>7}{r['gap_ms'] or 0:>8}   {parts}"
+        print(f"{r['step']:22}{r['prompt_tokens'] or 0:>8}{r['reused'] or 0:>8}{r['out'] or 0:>6}{r['first_s'] or 0:>9.2f}{r['tok_s']:>7}{r['gap_ms'] or 0:>8}   {parts}"
               + ("" if r["ok"] else "   " + ", ".join(f"{k}={v}" for k, v in sorted(r["reasons"].items()))))
     return table, bad
 
