@@ -38736,30 +38736,30 @@ class _Qwen4BatchedExecutionDriver:
             restore_near_fn = getattr(bank, "restore_entry_prefix_cache", None)
             if not near_allowed or source_entry is None or not callable(restore_near_fn):
                 return None
-            from mtplx.session_bank import SessionBankRestore
+            from mtplx.session_bank import (
+                SessionBankRestore,
+                _mtp_history_rewindable_to,
+                _recurrent_restore_point,
+            )
 
+            # The draft history can start later than the text: a lone stream keeps none, so
+            # the first agent to join it begins one there. It only feeds the drafter. The
+            # model's own state is whole, so take that alone.
+            with_draft = slot_has_mtp and _mtp_history_rewindable_to(
+                source_entry, _recurrent_restore_point(source_entry, int(target_pos))
+            )
             near_kw: dict[str, Any] = {
                 "mode": "clone",
                 "session_id": identity.get("session_id"),
                 "cache_factory": self.model.make_cache,
-                "mtp_cache_factory": self.model.make_mtp_cache if slot_has_mtp else None,
+                "mtp_cache_factory": self.model.make_mtp_cache if with_draft else None,
             }
-            if not slot_has_mtp and _callable_accepts_keyword(restore_near_fn, "restore_mtp"):
+            if not with_draft and _callable_accepts_keyword(restore_near_fn, "restore_mtp"):
                 near_kw["restore_mtp"] = False
             if _callable_accepts_keyword(restore_near_fn, "commit_hit"):
                 near_kw["commit_hit"] = False
             try:
                 near_res = restore_near_fn(runtime, source_entry, int(target_pos), **near_kw)
-                if (
-                    near_res is None
-                    and slot_has_mtp
-                    and _callable_accepts_keyword(restore_near_fn, "restore_mtp")
-                ):
-                    # The draft history can start later than the text: a lone stream keeps
-                    # none, so the first agent to join it begins one there. It only feeds
-                    # the drafter. The model's own state is whole, so take that alone.
-                    near_kw["restore_mtp"] = False
-                    near_res = restore_near_fn(runtime, source_entry, int(target_pos), **near_kw)
             except Exception:
                 LOGGER.warning("Qwen4 group restore: copying a saved prefix raised", exc_info=True)
                 near_res = None
