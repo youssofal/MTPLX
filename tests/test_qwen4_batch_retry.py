@@ -138,8 +138,12 @@ def test_short_stream_repeat_restores_prompt_and_preserves_answer(image, budget)
         follow, _ = prefill(4, extended, _images(extended, (42,)) if image else None)
         assert follow.prefix_restored_tokens == len(ids) + 4 and model.calls[-1] == 2
         assert driver._slot_has_aligned_mtp_locked(4)
+        # Another chat with the same prompt starts from the same saved state, as a copy of its own.
         new, _ = prefill(5, ids, owner="new")
-        assert new.prefix_restored_tokens == 0 and model.calls[-1] == len(ids)
+        if budget == 0:
+            assert new.prefix_restored_tokens == 0 and model.calls[-1] == len(ids)
+        else:
+            assert new.prefix_restored_tokens == len(ids) and model.calls[-1] == 2
         changed, _ = prefill(6, ids, _images(ids, (43,))) if image else prefill(6, ids, policy="other")
         assert changed.prefix_restored_tokens == 0 and model.calls[-1] == len(ids)
 
