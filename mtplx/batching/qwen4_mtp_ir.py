@@ -22,21 +22,30 @@ def _uses(ir, buffers):
 
 
 def reuse_draft_banks(ir: ProgramIR) -> None:
+    """The draft step alone: its four banks come after three inputs and leave last."""
+    if len(ir.inputs) >= 7 and len(ir.outputs) >= 5:
+        _write_in_place(ir, [(3 + bank, len(ir.outputs) - 4 + bank) for bank in range(4)])
+
+
+def reuse_round_state(ir: ProgramIR) -> None:
+    """Draft, check and repair in one step: the draft banks follow four arrays on both sides."""
+    _write_in_place(ir, [(4 + bank, 4 + bank) for bank in range(4)])
+    reuse_recurrent_state(ir)
+
+
+def _write_in_place(ir: ProgramIR, banks) -> None:
     """Drop a whole-bank copy only when it is the old bank's final read.
 
     The draft writes its first row in place, and MLX copies the bank before each later row.
     Those rows can use that same private bank unless a reader still needs the older snapshot
     (e.g. a delayed gather for the raw index). Never widen the writable set.
     """
-    if len(ir.inputs) < 7 or len(ir.outputs) < 5:
-        return
-    for bank in range(4):
-        while _drop_bank_copy(ir, bank):
+    for i, o in banks:
+        while _drop_bank_copy(ir, i, o):
             pass
 
 
-def _drop_bank_copy(ir: ProgramIR, bank: int) -> bool:
-    i, o = 3 + bank, len(ir.outputs) - 4 + bank
+def _drop_bank_copy(ir: ProgramIR, i: int, o: int) -> bool:
     src, dst = ir.inputs[i], ir.outputs[o]
     a = src.buffer
     views = Counter(array.buffer for array in ir.inputs + ir.outputs)
@@ -52,9 +61,12 @@ def _drop_bank_copy(ir: ProgramIR, bank: int) -> bool:
         return False
     pos = old[-1][0]
     copy = ir.steps[pos]
-    if (copy.kernel_name != "vn_copy" + src.dtype * 2 or len(copy.bindings) != 2
+    # The library's two forms of a whole copy, by size: one element a thread, or four.
+    pairs = "copy" + src.dtype * 2
+    each = {"v_" + pairs: 1, "vn_" + pairs: 4}.get(copy.kernel_name)
+    if (each is None or len(copy.bindings) != 2
             or copy.inline != [(2, src.data_size.to_bytes(4, "little"))]
-            or copy.dispatch[:2] != ("threads", (src.data_size // 4, 1, 1))
+            or copy.dispatch[:2] != ("threads", (src.data_size // each, 1, 1))
             or copy.indirect_grid is not None or copy.mark):
         return False
     # The copy is the bank this row leaves behind: the next row's, or the one returned.
@@ -68,7 +80,7 @@ def _drop_bank_copy(ir: ProgramIR, bank: int) -> bool:
     new = _uses(ir, [b])[b]
     if (len(new) < 2 or new[0][0] != pos or new[1] != (pos + 1, 2, 0, "w")
             or not ir.steps[pos + 1].kernel_name.startswith("scatter" + src.dtype)
-            or any(slot < 0 or rw != "r" for _, slot, _, rw in new[2:])):
+            or any(slot < 0 for _, slot, _, _ in new)):
         return False
     ir.steps[pos + 1].barrier_before = True
     del ir.steps[pos]

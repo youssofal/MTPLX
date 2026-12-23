@@ -7,7 +7,7 @@ import mlx.core as mx
 import pytest
 from site_fakes import FakeEngine
 
-from mtplx.batching.qwen4_mtp_ir import reuse_draft_banks, reuse_recurrent_state
+from mtplx.batching.qwen4_mtp_ir import reuse_draft_banks, reuse_recurrent_state, reuse_round_state
 from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR, StepIR
 from mtplx.engine.site import ReplaySite
 from mtplx.kernels.gdn_batched_commit import COMMIT_KERNEL
@@ -79,6 +79,17 @@ def test_three_drafts_write_one_bank_with_or_without_page_inputs():
         assert [s.barrier_before for s in ir.steps] == [False, False, True, False, True, False]
         reuse_draft_banks(ir)  # a second pass finds nothing left to do
         assert len(ir.steps) == 6
+
+    # In a round that also checks, the repair writes the last bank once more, without a copy.
+    # A small bank is copied one element a thread.
+    ir = recorded(3)
+    for step in (ir.steps[2], ir.steps[5]):
+        step.kernel_name, step.dispatch = "v_copybfloat16bfloat16", ("threads", (64, 1, 1), (32, 1, 1))
+    ir.steps.append(_step(scatter, (2, 2, 0, "w")))
+    ir.inputs, ir.outputs = [empty] * 4 + [bank] + [empty] * 6, [empty] * 4 + [replace(bank, buffer=2)] + [empty] * 6
+    ir.buffer(0).index, ir.buffer(2).index = 4, 4
+    reuse_round_state(ir)
+    assert ir.check() == [] and ir.output_alias == {4: 4} and len(ir.steps) == 7
 
     # Somebody still reads the bank as the second row left it: that copy stays, the first one goes.
     ir = recorded(3)

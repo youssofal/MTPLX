@@ -101,7 +101,7 @@ def test_a_draft_on_pages_is_served_by_the_engine_and_keeps_its_program_when_the
     for step in range(9):
         if step == 6:
             head._grow_pool(head.pool_cap + 64, exact=True)
-            head.settle()
+            mx.eval(q4.qwen4_cache_arrays(head))
         first, second = head.ensure_tail_pages_writable(width, bucket_pool=True)
         table = head.replay_page_table()
         if key is None:

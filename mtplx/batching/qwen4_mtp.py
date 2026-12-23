@@ -18,7 +18,7 @@ from ..engine.contracts import StopReason
 from ..engine.site import room_for_check_copies
 from ..models.qwen4_exp import BatchedQSACache, PagedBatchedQSACache
 from .qwen4_mtp_graph import RoundGraph
-from .qwen4_mtp_ir import reuse_draft_banks, reuse_recurrent_state
+from .qwen4_mtp_ir import reuse_draft_banks, reuse_recurrent_state, reuse_round_state
 from .v3_scheduler import V3DecodeStepResult
 
 _LOG = logging.getLogger(__name__)
@@ -495,7 +495,7 @@ class _Runner:
             transform = (
                 None
                 if stage in ("ar", "ar_ssd")
-                else (reuse_draft_banks if stage == "draft" else reuse_recurrent_state)
+                else {"draft": reuse_draft_banks, "round": reuse_round_state}.get(stage, reuse_recurrent_state)
             )
             site = self.sites[stage] = sites.site_for(
                 self.lm, attribute, "qwen4.batch." + stage,
