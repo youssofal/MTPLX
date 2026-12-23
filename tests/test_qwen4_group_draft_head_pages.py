@@ -110,7 +110,7 @@ def test_a_draft_on_pages_is_served_by_the_engine_and_keeps_its_program_when_the
                 lm, depth, law, blocks, blocks, paged_page_size=PAGE, paged_dense_cap=2 * PAGE,
                 draft_dense_cap=min(int(table.shape[1]) * PAGE, 16 + PAGE),
             ).compile("draft")
-            key = ((False, 1.0, 20, 0.95, 0.0),) * n, depth, blocks, blocks, "trunk", int(table.shape[1]), False, 4, False
+            key = ((False, 1.0, 20, 0.95, 0.0),) * n, depth, blocks, blocks, "trunk", int(table.shape[1]), False, (4, width, False), False
         cursor = mx.array([[7 + i, 0, o, 0] for i, o in enumerate(head.offsets)], dtype=mx.int32)
         stages = {}
         runner._execute("draft", key, program, [cursor, hidden, mx.random.uniform(shape=(n, 3, width))], [head], None, stages,
