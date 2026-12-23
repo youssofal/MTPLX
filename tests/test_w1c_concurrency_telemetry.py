@@ -443,7 +443,7 @@ def test_sse_stream_queue_bounded_backpressure_control_bypass_and_close() -> Non
 # ---------------------------------------------------------------------------
 
 
-def test_max_eligible_mtp_depth_keeps_final_token_slot_in_batch() -> None:
+def test_an_agent_near_its_token_limit_does_not_change_the_groups_step() -> None:
     drv = object.__new__(openai_mod._Qwen4BatchedExecutionDriver)
     drv._active_mtp_cache = [object()]
     drv._has_mtp = lambda slot=None: True  # type: ignore[method-assign]
@@ -467,15 +467,30 @@ def test_max_eligible_mtp_depth_keeps_final_token_slot_in_batch() -> None:
             "stop_token_ids": {0},
         },
     )
-    slot_a = SimpleNamespace(slot_id=1, verify_width=4, max_tokens=100, tokens_generated=10)
-    # Slot B is on its very last token (remaining == 1).
-    slot_b = SimpleNamespace(slot_id=2, verify_width=4, max_tokens=10, tokens_generated=9)
-    mb = SimpleNamespace(slots=(slot_a, slot_b))
-    assert drv._max_eligible_mtp_depth((st_a, st_b), mb) == 3
 
-    # If ALL slots have remaining == 1, MTP is skipped (returns 0).
-    slot_a_last = SimpleNamespace(slot_id=1, verify_width=4, max_tokens=10, tokens_generated=9)
-    assert drv._max_eligible_mtp_depth((st_a, st_b), SimpleNamespace(slots=(slot_a_last, slot_b))) == 0
+    def depth(*left: int) -> int:
+        slots = tuple(SimpleNamespace(slot_id=i + 1, verify_width=4, max_tokens=100, tokens_generated=100 - n) for i, n in enumerate(left))
+        return drv._max_eligible_mtp_depth((st_a, st_b)[: len(left)], SimpleNamespace(slots=slots))
+
+    # Another depth is another compiled step, recorded for one round while everybody waits.
+    assert {depth(a, b) for a in (1, 2, 3, 90) for b in (1, 2, 3, 90)} == {3}
+    assert {depth(n) for n in (1, 2, 3, 90)} == {3}  # the last agent of a group too
+    assert depth(90, 0) == 0
+
+
+def test_the_check_keeps_no_more_than_an_agent_may_still_write() -> None:
+    import mlx.core as mx
+
+    from mtplx.batching.qwen4_mtp_graph import _decide
+
+    ids = mx.array([[50, 1, 2, 3]] * 5)  # the word already written, then three drafts, all accepted
+    left = [1, 2, 3, 4, 90]
+    meta = mx.array([[n, 1, -1] for n in left])
+    keep, packet = _decide(ids, mx.array([3] * 5), mx.array([9] * 5), meta)
+    rows = [[t for t in row[5:] if t >= 0] for row in packet.tolist()]
+    assert rows == [[1], [1, 2], [1, 2, 3], [1, 2, 3, 9], [1, 2, 3, 9]]
+    assert keep.tolist() == [2, 3, 4, 4, 4]  # the word before and what it wrote; a sampled last word is not read yet
+    assert [row[3] for row in packet.tolist()] == [2, 2, 2, 2, 0]  # 2: the limit is reached
 
 
 def test_mtp_group_planner_mode_isolation_and_untried_depths() -> None:
