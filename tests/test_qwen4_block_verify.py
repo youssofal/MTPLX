@@ -330,13 +330,14 @@ def test_the_shipped_law_survives_verbatim_in_the_accept_loop():
     )
     assert "accept_prob = compute_acceptance_probability(\n" in loop
     # ...and their original residual, reached whenever `_bv` is None.
-    assert "residual_distribution(target_p, draft_q), rng" in loop
+    assert "residual_distribution(target_p, draft_q)\n" in loop
     assert "residual_distribution(\n" in loop
     assert "else target_distribution_batch.to_distribution(depth_index)," in loop
     # The accept coin is still drawn once per depth and compared with `<=`,
     # so arming block verification cannot shift the PCG64 stream.
-    assert loop.count("accepted_now = float(rng.random()) <= accept_prob") == 2
-    assert loop.count("rng.random()") == 2
+    assert loop.count("accepted_now = _uniform_stream.draw() <= accept_prob") == 2
+    assert loop.count("_uniform_stream.draw()") == 2
+    assert "rng.random()" not in loop
 
 
 def test_every_block_verification_read_is_guarded():
