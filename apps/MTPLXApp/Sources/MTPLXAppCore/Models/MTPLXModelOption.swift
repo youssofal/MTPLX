@@ -18,6 +18,14 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let path = FileManager.default.fileExists(atPath: explicitPath)
             ? explicitPath : (MTPLXModelOption.option(matching: trimmed)?.installedLocalPath ?? trimmed)
         let directory = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
+        // Asked after every state change while the engine is off; the
+        // answer needs the whole weight index (megabytes for a Nano pack).
+        return PackCheckMemo.answer("vision", directory: directory.path) {
+            declaresVision(at: directory)
+        }
+    }
+
+    private static func declaresVision(at directory: URL) -> Bool {
         let isPair = Self.pathEntryExists(at: directory.appendingPathComponent("mtplx_pair.json"))
         let resolved: (URL, [String: Any])? = isPair
             ? Self.resolvedPairLayout(at: directory).map { ($0.target, $0.targetConfig) }
@@ -1020,6 +1028,15 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     public static func hasCompleteInstall(
         at directory: String,
         expectedRepoID: String? = nil
+    ) -> Bool {
+        PackCheckMemo.answer("complete|\(expectedRepoID ?? "")", directory: directory) {
+            checkCompleteInstall(at: directory, expectedRepoID: expectedRepoID)
+        }
+    }
+
+    private static func checkCompleteInstall(
+        at directory: String,
+        expectedRepoID: String?
     ) -> Bool {
         let fm = FileManager.default
         let url = URL(fileURLWithPath: directory)
@@ -4145,12 +4162,14 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     }
 
     static func readJSONObject(at path: String) -> [String: Any]? {
-        guard let data = FileManager.default.contents(atPath: path),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return nil
+        SmallJSONMemo.object(at: path) { path in
+            guard let data = FileManager.default.contents(atPath: path),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
+                return nil
+            }
+            return json
         }
-        return json
     }
 
     static func stringValue(_ value: Any?) -> String? {

@@ -328,6 +328,27 @@ extension MTPLXModelOption {
     /// closed immediately without allocating unbounded memory.
     static let safetensorsMaxHeaderBytes: UInt64 = 100 * 1024 * 1024
 
+    /// What is wrong with the pack, weight-file headers included, or nil
+    /// when it is intact. An answer is kept until a file in the folder
+    /// changes; a damaged pack is verified again each time so its report
+    /// is current.
+    public static func brokenPackReport(
+        at directory: String,
+        expectedRepoID: String? = nil
+    ) -> ModelPackIntegrityReport? {
+        var broken: ModelPackIntegrityReport?
+        let intact = PackCheckMemo.answer(
+            "intact|\(expectedRepoID ?? "")",
+            directory: Self.expand(directory)
+        ) {
+            let report = verifyPackIntegrity(at: directory, expectedRepoID: expectedRepoID)
+            if !report.isValid { broken = report }
+            return report.isValid
+        }
+        if intact { return nil }
+        return broken ?? verifyPackIntegrity(at: directory, expectedRepoID: expectedRepoID)
+    }
+
     /// Verifies that a local model folder is complete and structurally intact.
     ///
     /// Checks required config/tokenizer/index/sidecar files, `.mtplx-source.json`

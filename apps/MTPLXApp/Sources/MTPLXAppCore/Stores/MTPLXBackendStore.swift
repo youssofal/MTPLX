@@ -551,7 +551,7 @@ public final class MTPLXBackendStore: ObservableObject {
     private let openCodeIntegration: OpenCodeIntegration
     private let piIntegration: PiIntegration
     private let hermesIntegration: HermesIntegration
-    private let modelDownloader: ModelDownloader
+    public let modelDownloader: ModelDownloader
     private let autoTuner: AutoTuner
     private let runtimeUpdateService: MTPLXRuntimeUpdateService
     /// True while a start waits on the runtime install, so a late status

@@ -104,6 +104,8 @@ public struct MTPLXSettingsStore: Sendable {
             if isProductionSettings && !underTest {
                 ModelFolderIndex.location = settingsURL.deletingLastPathComponent()
                     .appendingPathComponent("model-folders-seen.json")
+                PackCheckMemo.location = settingsURL.deletingLastPathComponent()
+                    .appendingPathComponent("pack-checks.json")
             }
         case .off:
             self.sharedModelFoldersURL = nil

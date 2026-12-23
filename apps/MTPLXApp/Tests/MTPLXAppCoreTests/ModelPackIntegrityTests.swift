@@ -146,6 +146,109 @@ final class ModelPackIntegrityTests: XCTestCase {
         XCTAssertEqual(selected.localBrokenInstallReport(in: library)?.repairableRelativeFiles, [shard.lastPathComponent])
     }
 
+    /// The pack checks are remembered against the folder's files. A clean
+    /// pack that then loses, gains or damages a file must be checked again
+    /// on the very next look, before it could be started.
+    func testARememberedCleanPackIsCheckedAgainTheMomentAFileChanges() throws {
+        let repo = "Example/Test-Model"
+        let pack = temporaryDirectory().appendingPathComponent("Example--Remembered", isDirectory: true)
+        let (_, shard2) = try makeHealthyShardedPack(at: pack, includeDrafter: true)
+        func complete() -> Bool { MTPLXModelOption.hasCompleteInstall(at: pack.path, expectedRepoID: repo) }
+        func broken() -> ModelPackIntegrityReport? {
+            MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo)
+        }
+        for _ in 0..<2 {
+            XCTAssertTrue(complete())
+            XCTAssertNil(broken())
+        }
+
+        // A transfer that started again leaves its marker.
+        let marker = pack.appendingPathComponent(".mtplx-transfer.json")
+        try Data("{}".utf8).write(to: marker)
+        XCTAssertFalse(complete())
+        XCTAssertEqual(broken()?.issues.contains { $0.kind == .incompleteTransfer }, true)
+        try FileManager.default.removeItem(at: marker)
+        XCTAssertTrue(complete())
+        XCTAssertNil(broken())
+
+        // A drafter file one folder down is damaged.
+        let drafter = try XCTUnwrap(
+            ["block_drafter", "drafter"].map { pack.appendingPathComponent($0, isDirectory: true) }
+                .first { FileManager.default.fileExists(atPath: $0.path) }
+        )
+        let drafterFile = try XCTUnwrap(
+            FileManager.default.contentsOfDirectory(at: drafter, includingPropertiesForKeys: nil)
+                .first { $0.pathExtension == "safetensors" }
+        )
+        let drafterBytes = try Data(contentsOf: drafterFile)
+        try Data(drafterBytes.prefix(drafterBytes.count / 2)).write(to: drafterFile)
+        XCTAssertNotNil(broken())
+        try drafterBytes.write(to: drafterFile)
+        XCTAssertNil(broken())
+
+        // A weight shard cut short where it lies.
+        let bytes = try Data(contentsOf: shard2)
+        try Data(bytes.prefix(bytes.count / 2)).write(to: shard2)
+        XCTAssertFalse(complete())
+        XCTAssertNotNil(broken())
+        try FileManager.default.removeItem(at: shard2)
+        XCTAssertFalse(complete())
+        XCTAssertNotNil(broken())
+    }
+
+    func testAPackCheckRunsOncePerStateOfTheFolderAndSurvivesARelaunch() throws {
+        let folder = temporaryDirectory().appendingPathComponent("memo", isDirectory: true)
+        let inner = folder.appendingPathComponent("drafter", isDirectory: true)
+        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("config.json")
+        try Data("{}".utf8).write(to: file)
+        var runs = 0
+        func ask() -> Bool {
+            PackCheckMemo.answer("test", directory: folder.path) {
+                runs += 1
+                return true
+            }
+        }
+        XCTAssertTrue(ask())
+        XCTAssertTrue(ask())
+        XCTAssertEqual(runs, 1)
+        try Data("{ }".utf8).write(to: file)
+        _ = ask()
+        XCTAssertEqual(runs, 2, "a rewritten file")
+        try Data(count: 8).write(to: inner.appendingPathComponent("weights.safetensors"))
+        _ = ask()
+        XCTAssertEqual(runs, 3, "a new file one folder down")
+        _ = ask()
+        XCTAssertEqual(runs, 3)
+
+        // Saved, forgotten (a relaunch), loaded: still no second run.
+        let saved = temporaryDirectory().appendingPathComponent("pack-checks.json")
+        PackCheckMemo.location = saved
+        defer { PackCheckMemo.location = nil }
+        try Data("{}".utf8).write(to: folder.appendingPathComponent("tokenizer.json"))
+        _ = ask()
+        XCTAssertEqual(runs, 4)
+        PackCheckMemo.save()
+        PackCheckMemo.reset()
+        PackCheckMemo.location = saved
+        _ = ask()
+        XCTAssertEqual(runs, 4, "the saved answer was not used after a relaunch")
+        try FileManager.default.removeItem(at: file)
+        _ = ask()
+        XCTAssertEqual(runs, 5, "a removed file")
+
+        // A folder that cannot be listed is never remembered.
+        let missing = folder.appendingPathComponent("gone").path
+        var missingRuns = 0
+        for _ in 0..<2 {
+            _ = PackCheckMemo.answer("test", directory: missing) {
+                missingRuns += 1
+                return false
+            }
+        }
+        XCTAssertEqual(missingRuns, 2)
+    }
+
     func testHealthyShardedPackPassesIntegrityVerification() throws {
         let pack = temporaryDirectory().appendingPathComponent("Example--Healthy", isDirectory: true)
         _ = try makeHealthyShardedPack(at: pack, includeDrafter: true)
