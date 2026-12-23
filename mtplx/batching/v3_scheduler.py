@@ -4158,8 +4158,9 @@ class V3ContinuousScheduler:
         layers = max(1, int(getattr(self.hooks, "prompt_layers", 1) or 1))
         run_s = self.read_budget_s()
         if layers > 1:
-            run_s += self._read_since_round_s  # its later pauses are whole ones
-        fit = int(run_s * layers / (_SLOW_LAYER * self._read_s_per_token_locked()))
+            # Its later pauses are whole ones, and its slowest layer has to fit each of them.
+            run_s = (run_s + self._read_since_round_s) / _SLOW_LAYER
+        fit = int(run_s * layers / self._read_s_per_token_locked())
         return max(min(_MIN_READ_TOKENS, full), min(full, _READ_BESIDE_WRITERS_TOKENS, fit // 64 * 64))
 
     def _plan_read_tokens_locked(self, slot: V3Slot, *, writers: bool) -> int:
