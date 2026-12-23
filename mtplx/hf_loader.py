@@ -24,6 +24,7 @@ from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import urlsplit, urlunsplit
 
 from mtplx.artifacts import _hf_repo_id_from_ref
+from mtplx.system_trust import use_system_trust_store
 from mtplx.models.laguna_config import (
     LAGUNA_S_2_1_REPO_ID,
     LAGUNA_S_2_1_REPO_BYTES,
@@ -3124,11 +3125,10 @@ def _classify_pull_error(
             "The secure connection to Hugging Face could not be verified. This "
             "usually means a company proxy inspects HTTPS traffic and signs it "
             "with its own certificate. macOS, Safari and curl trust that "
-            "certificate through the keychain; Python does not read the keychain. "
-            "Ask your IT team for the proxy's root certificate as a .pem file, "
-            "then set SSL_CERT_FILE and REQUESTS_CA_BUNDLE to its path and retry. "
-            "If the Python package `truststore` is installed next to MTPLX, the "
-            "keychain is used automatically and nothing else is needed. "
+            "certificate through the keychain, and MTPLX reads the keychain too, "
+            "so the proxy's root certificate is missing there or not trusted. "
+            "Ask your IT team to install it, or for the certificate as a .pem "
+            "file: set SSL_CERT_FILE and REQUESTS_CA_BUNDLE to its path and retry. "
             # The wrapped error's own text, not the outermost wrapper's: a bug
             # report needs the line that names the certificate problem.
             f"Details: {sanitize_download_text(certificate_failure)}"
@@ -3155,47 +3155,6 @@ def _certificate_verify_failure(exc: BaseException) -> BaseException | None:
             return cursor
         cursor = cursor.__cause__ or cursor.__context__
     return None
-
-
-_SYSTEM_TRUST_STATE: dict[str, Any] = {"attempted": False, "active": False, "reason": None}
-
-
-def use_system_trust_store() -> dict[str, Any]:
-    """Verify TLS through the operating system when ``truststore`` is present.
-
-    Behind a TLS-inspecting proxy the proxy's root certificate is in the macOS
-    keychain and not in ``certifi``, so every download fails verification
-    while curl works (#495). ``truststore`` hands verification to the system
-    (Security.framework on macOS), which is what pip has done since 24.2. It
-    is installed by default on macOS and remains optional on other platforms.
-    If it is unavailable, the existing Python trust configuration is retained.
-
-    Deliberately not done: building a CA bundle from ``security
-    find-certificate``. That dumps every certificate in a keychain whatever
-    its trust setting, so it would trust roots an administrator marked as
-    never trusted.
-
-    ``MTPLX_SYSTEM_TRUST=0`` switches it off. Idempotent: injecting twice would
-    stack the ``ssl.SSLContext`` replacement.
-    """
-
-    state = _SYSTEM_TRUST_STATE
-    if state["attempted"]:
-        return dict(state)
-    state["attempted"] = True
-    raw = os.environ.get("MTPLX_SYSTEM_TRUST", "1").strip().lower()
-    if raw in {"0", "off", "false", "no"}:
-        state["reason"] = "disabled_by_env"
-        return dict(state)
-    try:
-        import truststore
-    except ImportError:
-        state["reason"] = "truststore_not_installed"
-        return dict(state)
-    truststore.inject_into_ssl()
-    state["active"] = True
-    state["reason"] = "truststore"
-    return dict(state)
 
 
 def _hf_cache_blobs_root(canonical_destination: Path) -> Path | None:

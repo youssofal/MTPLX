@@ -7510,7 +7510,10 @@ def main(argv: list[str] | None = None) -> int:
     with _json_parse_errors_context(_has_json_flag_token(raw_args)):
         args = parser.parse_args(raw_args)
     from .config import apply_user_config
+    from .system_trust import use_system_trust_store
 
+    # Before any command opens a connection: a client keeps the certificates it started with.
+    use_system_trust_store()
     try:
         apply_user_config(args)
         return int(args.func(args))

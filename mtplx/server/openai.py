@@ -77100,6 +77100,9 @@ def _startup_api_key_line(args: Any) -> str:
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     validate_server_security_args(args)
+    from mtplx.system_trust import use_system_trust_store
+
+    use_system_trust_store()
     set_stream_stall_deadline_s(getattr(args, "stream_stall_deadline_s", None))
     try:
         apply_memory_limit_setting(getattr(args, "memory_limit", None))

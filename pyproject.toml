@@ -18,7 +18,11 @@ license-files = ["LICENSE", "NOTICE"]
 authors = [{name = "Youssof Altoukhi", email = "business@youssofal.com"}]
 dependencies = [
   "fastapi>=0.136",
-  "huggingface-hub>=0.36",
+  # Downloads, resume and gated models are proven on 1.x, which the app's
+  # engine runs. 2.0 replaced the whole network layer.
+  "huggingface-hub>=0.36,<2",
+  # The AIME benchmark imports it itself.
+  "httpx>=0.27",
   # Use macOS keychain trust for managed corporate CAs in app and CLI downloads.
   "truststore>=0.10.5; sys_platform == 'darwin'",
   # Structured output (json_schema, json_object, strict tool calls) is a core

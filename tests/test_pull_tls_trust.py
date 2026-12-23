@@ -27,7 +27,7 @@ import types
 
 import pytest
 
-from mtplx import hf_loader
+from mtplx import hf_loader, system_trust
 
 
 def _verify_error() -> ssl.SSLCertVerificationError:
@@ -57,7 +57,7 @@ def test_a_certificate_failure_is_explained_wherever_it_sits_in_the_chain(depth)
 
     assert "SSL_CERT_FILE" in message
     assert "proxy" in message.lower()
-    assert "truststore" in message
+    assert "keychain" in message and "SSL_CERT_FILE" in message
     # The raw text stays in, so a bug report still carries it.
     assert "CERTIFICATE_VERIFY_FAILED" in message
 
@@ -76,7 +76,7 @@ def test_other_failures_keep_their_own_message():
 @pytest.fixture
 def fresh_trust_state(monkeypatch):
     monkeypatch.setattr(
-        hf_loader,
+        system_trust,
         "_SYSTEM_TRUST_STATE",
         {"attempted": False, "active": False, "reason": None},
     )
@@ -177,3 +177,50 @@ def test_it_can_be_switched_off(monkeypatch, fresh_trust_state, value):
 
     assert state["active"] is False and state["reason"] == "disabled_by_env"
     assert calls == []
+
+
+def test_every_command_trusts_the_system_before_it_runs(monkeypatch, fresh_trust_state):
+    from mtplx import cli
+
+    calls = _fake_truststore(monkeypatch)
+    seen: list[list[str]] = []
+    real = cli.build_parser
+
+    def parser_with_probe():
+        parser = real()
+        cli._parser_option_maps(parser)[1].choices["status"].set_defaults(
+            func=lambda _args: seen.append(list(calls)) or 0
+        )
+        return parser
+
+    monkeypatch.setattr(cli, "build_parser", parser_with_probe)
+    assert cli.main(["status"]) == 0
+    assert seen == [["inject"]]
+
+
+def test_the_server_trusts_the_system_before_it_loads_a_model(monkeypatch, fresh_trust_state):
+    from mtplx.server import openai
+
+    calls = _fake_truststore(monkeypatch)
+
+    class Reached(Exception):
+        pass
+
+    def load(_args):
+        assert calls == ["inject"]
+        raise Reached
+
+    monkeypatch.setattr(openai, "ServerState", load)
+    with pytest.raises(Reached):
+        openai.main(["--model", "/nowhere/pack"])
+
+
+def test_every_package_the_engine_imports_unguarded_is_declared():
+    """#495, AIME: a package nobody declares is one resolver change away from missing."""
+    import re
+    import tomllib
+    from pathlib import Path
+
+    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]
+    declared = {re.split(r"[<>=!~;\[ ]", line, maxsplit=1)[0].lower() for line in project["dependencies"]}
+    assert {"httpx", "huggingface-hub", "truststore", "pillow", "fastapi"} <= declared
