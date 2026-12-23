@@ -82,6 +82,8 @@ NAMED_ONLY = ("topk_select", "qsa_draft_rows")
 
 
 APPROVED_ATTENTION = {"packed_verify_attention"}
+#: On M1 and M2 alone, so it registers when a model loads there and not on import.
+AT_LOAD = {"one_read_rows"}
 APPROVED_DRAFT = {"compact_draft_vocabulary", "compact_draft_weights", "sampled_draft_chain"}
 
 
@@ -117,7 +119,7 @@ def test_switch_default_is_the_default_set_and_zero_is_none(monkeypatch):
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
     names = _class_a()
     assert DEFAULT_SET | set(NAMED_ONLY) <= set(names)
-    defaults = DEFAULT_SET | APPROVED_ATTENTION | APPROVED_DRAFT
+    defaults = DEFAULT_SET | APPROVED_ATTENTION | APPROVED_DRAFT | AT_LOAD
     assert set(launch_cuts.DEFAULT_ON) == defaults
     for value in (None, "a"):
         if value is not None:
@@ -178,10 +180,10 @@ def test_every_module_that_registers_a_cut_is_a_home():
         if source.name == "__init__.py":
             module = module.parent
         registering.add(".".join(("mtplx", "kernels", *module.parts)))
-    assert registering == set(launch_cuts.HOMES)
+    assert registering == {*launch_cuts.HOMES, *(f"mtplx.kernels.{name}" for name in AT_LOAD)}
     assert len(launch_cuts.HOMES) == len(set(launch_cuts.HOMES))
     launch_cuts.load_all()
-    assert set(launch_cuts.DEFAULT_ON) <= set(launch_cuts.CUTS)
+    assert set(launch_cuts.DEFAULT_ON) <= set(launch_cuts.CUTS) | AT_LOAD
 
 
 def test_a_new_class_a_cut_is_off_until_the_switch_names_it(monkeypatch):

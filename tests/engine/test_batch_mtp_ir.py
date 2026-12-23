@@ -138,21 +138,60 @@ def test_recurrent_commit_reuses_only_unobserved_private_post_state():
     ir.buffer(1).nbytes, ir.buffer(4).nbytes = 288, 272  # free buffers a little too long
     producer, commit = ir.steps
     meta = ir.buffer(2).data
-    # A snapshot reader, a reused constant or an overlapping destination
+    # A snapshot reader, a reused constant or a reader of the result
     # invalidates the transformation. The original program stays intact.
-    for buf in (1, 2, 4):
-        ir.steps.insert(1, _step("observe", (0, buf, 0, "r")))
+    for buf, at in ((1, 1), (2, 1), (4, 2)):
+        ir.steps.insert(at, _step("observe", (0, buf, 0, "r")))
         original = ir.to_obj()
         reuse_recurrent_state(ir)
         assert ir.to_obj() == original
-        ir.steps.pop(1)
+        ir.steps.pop(at)
     reuse_recurrent_state(ir)
     assert ir.check() == [] and not ir.output_alias
-    assert producer.bindings == [(5, 0, 0, "r"), (8, 4, 0, "w")]
+    # The state has an output buffer of its own, just as long as it is.
+    assert [(b.id, b.nbytes, b.index) for b in ir.buffers if b.role == "output"] == [(3, 256, 0), (5, 256, 1)]
+    assert ir.outputs[1].buffer == 5 and producer.bindings == [(5, 0, 0, "r"), (8, 5, 0, "w")]
     assert commit.barrier_before and commit.bindings[8] == (8, 0, 0, "r")
-    assert commit.bindings[12] == (12, 4, 0, "w")
+    assert commit.bindings[12] == (12, 5, 0, "w")
     assert ir.buffer(2).data == meta[:32] + pack("<I", 31) + b"padding"
     assert not ir.buffer(0).clobbered and ir.bytes_by_role()["temp"] == 0
+
+
+def test_every_layers_state_is_written_once_whatever_memory_the_recording_gave_it():
+    """As on the 35B: once layer 0 has committed, layer 1's result goes where layer 0's unsettled
+    state was, and layer 2's where layer 0's old state was."""
+
+    state = ArrayIR(0, 0, (2, 1, 1, 32), "float32", (32, 32, 32, 1), 256, 64, 3)
+    meta = pack("<9I", 2, 3, 1, 1, 32, 1, 65, 3, 15)
+    old, unsettled, consts, new = (0, 1, 2), (3, 4, 5), (6, 7, 8), (9, 3, 0)
+
+    def producer(layer):
+        return _step("custom_kernel_mtplx_gdn_rows_fused_t5", (13, old[layer], 0, "r"), (20, unsettled[layer], 0, "w"))
+
+    def commit(layer):
+        slots = {7: old[layer], 8: unsettled[layer], 10: consts[layer], 12: new[layer]}
+        return _step("custom_kernel_" + COMMIT_KERNEL + "__fp16",
+                     *((i, slots.get(i, 10), 0, "w" if i == 12 else "r") for i in range(13)))
+
+    ir = ProgramIR(
+        "verify",
+        [*(BufferIR(b, "input", 256, b, b == 0) for b in old), BufferIR(3, "output", 256, 1), BufferIR(4, "temp", 256),
+         BufferIR(5, "temp", 256), *(BufferIR(b, "const", 36, data=meta) for b in consts), BufferIR(9, "output", 256, 0),
+         BufferIR(10, "input", 256, 3)],
+        [producer(2), producer(1), producer(0), commit(0), commit(1), commit(2)],
+        [*(replace(state, buffer=b) for b in old), replace(state, buffer=10)], [replace(state, buffer=b) for b in new], {2: 0},
+    )
+    assert ir.check() == []
+    reuse_recurrent_state(ir)
+    assert ir.check() == [] and not ir.output_alias and ir.bytes_by_role()["temp"] == 0
+    assert not any(b.clobbered for b in ir.buffers)
+    homes = [array.buffer for array in ir.outputs]
+    assert len(set(homes)) == 3 and sorted(b.id for b in ir.buffers if b.role == "output") == sorted(homes)
+    for layer in range(3):
+        made, settled = ir.steps[2 - layer], ir.steps[3 + layer]
+        assert made.bindings == [(13, old[layer], 0, "r"), (20, homes[layer], 0, "w")]
+        assert settled.bindings[7][1] == settled.bindings[8][1] == old[layer] and settled.bindings[12][1] == homes[layer]
+        assert ir.buffer(consts[layer]).data[32] == 31
 
 
 @pytest.mark.parametrize("fault", [None, "signature_unstable", "ir_malformed", "bit_mismatch"])
@@ -173,7 +212,7 @@ def test_recurrent_destination_is_chosen_after_stability_and_checked_before_use(
 
         def run(self, program, inputs, **kwargs):
             ir = program["ir"]
-            assert ir.steps[1].bindings[-1] == (8, 4, 0, "w") and ir.buffer(2).data[32] == 31
+            assert ir.steps[1].bindings[-1] == (8, 5, 0, "w") and ir.buffer(2).data[32] == 31
             outputs = super().run(program, inputs, **kwargs)
             if fault == "bit_mismatch":
                 outputs[1] = (outputs[1].view(mx.uint32) ^ 1).view(mx.float32)

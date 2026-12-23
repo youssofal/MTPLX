@@ -19,6 +19,7 @@ CPU-only + offline Metal AIR compiles + small-tensor synthetic MLX parity tests
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
 import re
@@ -877,7 +878,11 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
         for i in range(24)
     ]
     assert cap._uses_paged_layout(spec_slots_24)[0] is True
-    assert cap.peak(spec_slots_24) == paged_peak
+    # Until nine of them write, each brings the draft history of its own prompt, eight of them in one pool.
+    # Once they write plainly none of them holds one.
+    more = (cap.peak(spec_slots_24) - paged_peak) * cap.layers // cap.bytes_per_row
+    assert 24 * spec_slots_24[0].reserved_tokens <= more <= 34 * spec_slots_24[0].reserved_tokens
+    assert dataclasses.replace(cap, draft_base=lambda s: s.reserved_tokens).peak(spec_slots_24) == paged_peak
 
     distinct_hetero = [
         _make_test_slot(

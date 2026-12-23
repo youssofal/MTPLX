@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -24,7 +25,7 @@ from mtplx.batching.v3_scheduler import (
     V3SchedulerConfig,
 )
 from mtplx.kernels import gdn_recurrence_wide
-from mtplx.models.qwen4_exp import TextArgs, TextModel
+from mtplx.models.qwen4_exp import QSACache, TextArgs, TextModel
 from mtplx.server import openai as server
 from mtplx.session_bank import SessionBank
 
@@ -193,9 +194,9 @@ def machine(model, monkeypatch):
 def alone(machine, model):
     """What an agent answers when nobody else is there."""
 
-    def answer(ids):
+    def answer(ids, out=4):
         lone = machine()
-        slot = lone.ask("alone", ids)
+        slot = lone.ask("alone", ids, out=out)
         lone.finish(slot)
         return slot.emitted_tokens
 
@@ -386,6 +387,26 @@ def test_a_first_token_that_fails_does_not_end_the_agents_read_with_it(machine, 
     assert other.phase == RequestPhase.FINISHED and other.emitted_tokens == alone(prompt(6, 250))
 
 
+def test_a_checkpoint_that_fails_ends_only_its_own_agent(machine, alone, monkeypatch):
+    m = machine()
+    capture = m.driver._capture_v3_gdn_checkpoint
+
+    def no_room(slot, *a, **kw):
+        if slot.request_id == "broken":
+            raise MemoryError("no room for the checkpoint")
+        return capture(slot, *a, **kw)
+
+    monkeypatch.setattr(m.driver, "_capture_v3_gdn_checkpoint", no_room)
+    # One stops where its system prompt ends, worth a checkpoint; the other gets its first word from the same forward.
+    monkeypatch.setattr(m.driver, "_system_end", lambda _state, slot: 160 if slot.request_id == "broken" else 0)
+    broken, other = m.ask("broken", prompt(5, 300)), m.ask("other", prompt(6, 250))
+    m.finish(broken, other)
+    assert m.forwards == [160 + 250]
+    assert broken.phase == RequestPhase.FAILED and isinstance(broken.error, MemoryError)
+    assert other.phase == RequestPhase.FINISHED and other.emitted_tokens == alone(prompt(6, 250))
+    assert not m.held()
+
+
 def test_a_shared_forward_that_fails_spares_the_agent_that_was_not_in_it(machine, model, monkeypatch):
     m = machine()
     packed = type(model).forward_packed_prefill
@@ -401,6 +422,30 @@ def test_a_shared_forward_that_fails_spares_the_agent_that_was_not_in_it(machine
     m.finish(*inside, outside)
     assert [slot.phase for slot in inside] == [RequestPhase.FAILED] * 2
     assert outside.phase == RequestPhase.FINISHED and len(outside.emitted_tokens) == 4
+
+
+# ------------------------------------------------------------------ Memory runs short
+
+
+def test_agents_that_take_turns_write_what_they_write_alone(machine, alone):
+    m, room = machine(), [1 << 60]
+    capacity = m.sched.qwen4_capacity = replace(
+        m.sched.qwen4_capacity, layers=11, growth_guard=lambda peak, _slot: peak <= room[0], held_pools=m.driver.held_pools)
+    # Three chats of 24 pages share a pool of 128, and each asks for more room after some 40 words.
+    slots = [m.ask(f"a{i}", prompt(5 + i, 6100), out=60) for i in range(3)]
+    m.run(lambda: all(slot.tokens_generated > 5 for slot in slots))
+    assert m.driver.held_pools().group == 128 and sorted(m.driver.held_pools().streams) == [s.slot_id for s in slots]
+    # Another app takes the rest of the memory: enough is left to split the group, not to grow it.
+    room[0] = capacity.detach_peak(slots, slots)
+    m.run(lambda: m.sched._draining is not None and len(m.driver._active_slot_ids) == 1)
+    paused = [m.driver._slot_single_caches[s.slot_id] for s in slots if s.slot_id not in m.driver._active_slot_ids]
+    assert len(paused) == 2 and all(type(e) is QSACache for cache in paused for e in cache if hasattr(e, "kv"))
+    assert not any(slot.is_terminal for slot in slots)
+    room[0] = 1 << 60
+    m.finish(*slots)
+    for i, slot in enumerate(slots):
+        assert slot.emitted_tokens == alone(prompt(5 + i, 6100), out=60)
+    assert not m.held()
 
 
 # --------------------------------------------------------------- Kernels are counted per prompt

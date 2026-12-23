@@ -182,6 +182,41 @@ def test_one_long_agent_beside_seven_short_ones_pays_for_its_draft_history_once(
     assert grown <= _in_rows(capacity, capacity.peak(slots)) <= 1.05 * grown
 
 
+def test_a_request_that_waits_for_the_disk_takes_nobodys_draft_history_off_the_bill(monkeypatch) -> None:
+    monkeypatch.setattr(q4, "_REGROUP_IN_FLIGHT_BYTES", 0)
+    # Seven write, one waits for the disk and a long chat joins from the cache: nine are active, eight write and draft.
+    driver, slots = _streams([510] * 7 + [130_000, 510])
+    capacity = _capacity(driver, draft_base=driver.draft_base)
+    joined = _rows_at_peak(driver, lambda: driver._sync_active_cohort(tuple(s.slot_id for s in slots[:8])))
+    assert driver.held_pools().draft * 256 >= 130_000
+    assert joined <= _in_rows(capacity, capacity.peak(slots))
+    assert capacity.peak(slots) >= capacity.peak(slots[:8])
+
+
+def test_a_long_plain_agent_that_left_stays_on_the_bill_until_its_pages_are_taken_back() -> None:
+    driver, slots = _streams([510, 510, 510, 190_000, 510, 510])
+    capacity = _capacity(driver, draft_base=driver.draft_base)
+    for slot in slots[3:]:
+        slot.verify_width = 1
+        del driver._slot_single_mtp_caches[slot.slot_id]
+    driver._sync_active_cohort((1, 2, 3))
+    with driver._beside_locked():
+        driver._sync_active_cohort((4, 5, 6))
+    driver.release_slot(4)
+    left = [s for s in slots if s.slot_id != 4]
+
+    def held():
+        return sum(e.nbytes for bank in driver._pool_banks() for e in bank) / ROW_BYTES
+
+    pools, price = driver.held_pools(), _in_rows(capacity, capacity.peak(left))
+    assert pools.beside * 256 >= 190_000 and pools.group <= 64 and pools.plain == (5, 6)
+    assert held() <= price
+    assert driver._reclaimable_paged_pool_bytes()[0] > 0.9 * pools.beside * 256 * TRUNK * ROW_BYTES
+    driver.compact_active_paged_pool()
+    assert driver.held_pools().beside <= 64
+    assert held() <= _in_rows(capacity, capacity.peak(left)) < price / 5
+
+
 # The founder's own four workers.
 WORKERS = (152_000, 70_000, 91_000, 111_000)
 

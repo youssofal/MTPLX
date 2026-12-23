@@ -176,6 +176,7 @@ def test_a_group_kernel_that_is_wrong_or_cannot_run_is_named_and_not_used(tmp_pa
         monkeypatch.setattr(kernel, "PROVEN", set())
         monkeypatch.setattr(kernel, "error", error)
     monkeypatch.setattr(launch_cuts, "_DECLINED", {})
+    monkeypatch.setenv(launch_cuts.ENV, "a,+group_products,+group_attention")
     proofs = ProofCache({"this": "Mac"}, tmp_path)
     report = qwen4_qproduct.install_group_kernels(mx.bfloat16, proofs)
     assert {cut for cut, verdict in report.items() if "refused" not in verdict} == served
@@ -184,10 +185,30 @@ def test_a_group_kernel_that_is_wrong_or_cannot_run_is_named_and_not_used(tmp_pa
     assert proofs.checks == 2
 
 
-def test_a_group_kernel_is_checked_once_and_not_at_every_start(tmp_path, monkeypatch) -> None:
-    from mtplx.kernels import nax_codes, qsa_group_attend
+@pytest.mark.parametrize("switch, served", [
+    (None, set()), ("a,+moe_wide", set()), ("a,+group_products", {"group_products"}),
+    ("a,+moe_wide,+group_products,+group_attention", {"group_products", "group_attention"}),
+])
+def test_a_group_kernel_serves_only_when_the_switch_has_its_name(tmp_path, monkeypatch, switch, served) -> None:
+    """They round differently, so none is a default before the founder's go (``launch_cuts.ADMITTED_BEYOND_A``)."""
+    from mtplx.kernels import launch_cuts, nax_codes, qsa_group_attend
     from mtplx.kernels.first_use import ProofCache
 
+    monkeypatch.delenv(launch_cuts.ENV, raising=False)
+    if switch:
+        monkeypatch.setenv(launch_cuts.ENV, switch)
+    for kernel in (nax_codes, qsa_group_attend):
+        monkeypatch.setattr(kernel, "available", lambda: True)
+        monkeypatch.setattr(kernel, "check", lambda dtype: (0.002, None))
+        monkeypatch.setattr(kernel, "PROVEN", set())
+    assert set(qwen4_qproduct.install_group_kernels(mx.bfloat16, ProofCache({"this": "Mac"}, tmp_path))) == served
+
+
+def test_a_group_kernel_is_checked_once_and_not_at_every_start(tmp_path, monkeypatch) -> None:
+    from mtplx.kernels import launch_cuts, nax_codes, qsa_group_attend
+    from mtplx.kernels.first_use import ProofCache
+
+    monkeypatch.setenv(launch_cuts.ENV, "a,+group_products,+group_attention")
     checks = []
     for kernel in (nax_codes, qsa_group_attend):
         monkeypatch.setattr(kernel, "available", lambda: True)
@@ -252,7 +273,10 @@ def test_a_stream_in_another_script_takes_its_group_back_to_every_word(monkeypat
     sampled, greedy, open_ended = (False, 1.0, 20, 0.95, 0.0), (True, 0.0, 0, 1.0, 0.0), (False, 1.0, 0, 1.0, 0.0)
     assert runner._drafts_short(streams, (sampled, greedy))
     assert not runner._drafts_short(streams, (sampled, open_ended))  # its law needs every word
-    streams[1].extra["committed_tokens"] += [500] * 8
+    for stream in streams:
+        stream.extra["committed_tokens"] += [500] * 12  # a fifth of the window: the rare names of ordinary code
+    assert runner._drafts_short(streams, (sampled, greedy))
+    streams[1].extra["committed_tokens"] += [500] * 40  # another script
     assert not runner._drafts_short(streams, (sampled, greedy))
     streams[1].extra["committed_tokens"] += [5] * 64
     assert runner._drafts_short(streams, (sampled, greedy))
