@@ -17,6 +17,7 @@ import pytest
 from mtplx.compile_state import compiled_step_body
 from mtplx.kernels import hc_verify_read
 from mtplx.models.qwen4_exp import GatedResidual
+from tests.metal_source import module_source
 
 pytestmark = pytest.mark.skipif(
     not mx.metal.is_available(), reason="the kernels are Metal kernels"
@@ -616,7 +617,7 @@ def test_the_projections_call_the_installed_library_template():
     assert source is not None, reason
     assert "struct GemvWide" in source and "static METAL_FUNC void run(" in source
     assert "gemv_wide_do_axpby" not in source  # the bias branch is fixed off
-    module_text = open(hc_verify_read.__file__).read()
+    module_text = module_source(hc_verify_read.__file__)
     assert "simd_shuffle_down" not in module_text
     assert "GemvWide<T, NV, KL_DOWN>::run(" in module_text
 

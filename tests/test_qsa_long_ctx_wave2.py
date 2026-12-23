@@ -54,6 +54,7 @@ from mtplx.kernels import (
     qsa_verify_select as qvs,
     sdpa_nax_flash_dsplit as sdd,
 )
+from tests.metal_source import module_source
 
 ROOT = Path(__file__).resolve().parents[1]
 OWNED_FILES = (
@@ -409,9 +410,9 @@ def test_offline_metal_compile_and_air_no_int8_pv():
 
 def test_static_hygiene_and_policy_gates(monkeypatch):
     for rel in OWNED_FILES:
-        text = (ROOT / rel).read_text(encoding="utf-8")
+        text = module_source(ROOT / rel)
         assert "[&]" not in text, f"capture lambda found in {rel}"
-    kvi8_text = (ROOT / "mtplx/kernels/kv_int8_nax_attend.py").read_text(encoding="utf-8")
+    kvi8_text = module_source(ROOT / "mtplx/kernels/kv_int8_nax_attend.py")
     assert "\u2014" not in kvi8_text
     assert "pv_int8" not in kvi8_text, "INT8xINT8 PV must remain dropped (keep half/bf16 x int8 PV)"
     # Zero const_cast writes to KV cache inputs (only read-only MPP q_tile_ptr views allowed).

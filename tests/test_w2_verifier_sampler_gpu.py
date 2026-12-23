@@ -74,6 +74,7 @@ from mtplx.sampling import (
     distribution_from_logits,
     min_p_filter,
 )
+from tests.metal_source import module_source
 
 
 # ---------------------------------------------------------------------------
@@ -1344,7 +1345,7 @@ def test_law4_clean_room_no_competitor_names_in_owned_files():
     )
     hits: list[str] = []
     for path in owned:
-        text = path.read_text(encoding="utf-8")
+        text = module_source(path)
         for lineno, line in enumerate(text.splitlines(), 1):
             match = forbidden.search(line)
             if match:

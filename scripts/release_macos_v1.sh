@@ -273,6 +273,7 @@ BASE_RUNTIME_WHEEL="$("$NATIVE_BUILD_VENV/bin/python" "$ROOT/native/package.py" 
   --replace --codesign-identity "$CODESIGN_IDENTITY"
 "$NATIVE_BUILD_VENV/bin/python" "$ROOT/native/package.py" check "$BASE_RUNTIME_WHEEL"
 "$NATIVE_BUILD_VENV/bin/python" "$ROOT/native/package.py" check "$NATIVE_RUNTIME_WHEEL"
+"$NATIVE_BUILD_VENV/bin/python" "$ROOT/scripts/check_wheel_shaders.py" "$BASE_RUNTIME_WHEEL" "$NATIVE_RUNTIME_WHEEL"
 "$PYTOOLS_VENV/bin/python" -m twine check "$BASE_RUNTIME_WHEEL" "$NATIVE_RUNTIME_WHEEL"
 
 # Notarization gate: every Mach-O inside the runtime wheel must carry the

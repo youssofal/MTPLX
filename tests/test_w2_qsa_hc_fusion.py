@@ -41,6 +41,8 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from tests.metal_source import module_source
+
 ROOT = Path(__file__).resolve().parents[1]
 
 W2_KERNEL_FILES = (
@@ -100,7 +102,7 @@ def test_w2_clean_room_zero_external_engine_names() -> None:
     patterns = [re.compile(r"\b" + re.escape("".join(parts)) + r"\b", re.IGNORECASE) for parts in _DISALLOWED_NAME_PARTS]
     hits: list[str] = []
     for rel in W2_KERNEL_FILES:
-        text = (ROOT / rel).read_text(encoding="utf-8")
+        text = module_source(ROOT / rel)
         for idx, line in enumerate(text.splitlines(), 1):
             for rx in patterns:
                 if rx.search(line):
@@ -113,7 +115,7 @@ def test_w2_zero_unguarded_m1_thread_ceiling_sites() -> None:
 
     bad = []
     for rel in W2_KERNEL_FILES:
-        src = (ROOT / rel).read_text(encoding="utf-8")
+        src = module_source(ROOT / rel)
         for site in scan_python_source(rel, src):
             if not site.guarded:
                 bad.append(site)
@@ -878,7 +880,7 @@ def test_offline_metal_compile_all_w2_shaders() -> None:
     )
 
     # 9. ple_fast_decode zero-gated_out post-gather sources (both BF16 35B & FP16 48L)
-    ple_src = (ROOT / "mtplx/kernels/ple_fast_decode.py").read_text(encoding="utf-8")
+    ple_src = module_source(ROOT / "mtplx/kernels/ple_fast_decode.py")
     assert '"gate_sig_out", "normed_out"' in ple_src
     assert '"gated_out"' not in ple_src
     for idx_ng, idx_cs, dt_name, tag_sfx in ((3, 4, "bfloat", "bf16"), (5, 6, "half", "f16")):

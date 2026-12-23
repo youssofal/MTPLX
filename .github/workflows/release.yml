@@ -69,6 +69,7 @@ jobs:
       - run: python -m pip install -U pip build twine
       - run: python -m build
       - run: python -m twine check dist/*
+      - run: python scripts/check_wheel_shaders.py dist/*.whl
       - run: scripts/fresh_venv_smoke.sh
       - uses: actions/upload-artifact@v7.0.2
         with:

@@ -52,7 +52,7 @@ ROUTE_ENV = "MTPLX_INKLING_CONV"
 FORMS = ("float", "fused")
 _THREADS = 256
 
-_METAL = mx.metal.is_available()
+_HAS_METAL = mx.metal.is_available()
 _routes: dict[str, int] = {}
 _proofs: dict[tuple, object] = {}
 _proof_seconds: dict[tuple, float] = {}
@@ -377,7 +377,7 @@ def convolve(x, prev, weight, change, tape, add=None, out_dtype=None):
     if route != "candidate":
         _count("stock:" + ("chosen" if route == "stock" else "unknown_route"))
         return None
-    if not _METAL or mx.default_device() != mx.gpu:
+    if not _HAS_METAL or mx.default_device() != mx.gpu:
         _count("stock:not_gpu")
         return None
     if (

@@ -31,6 +31,7 @@ from mtplx.attention_context import attention_phase
 from mtplx.compile_state import compiled_step_body
 from mtplx.kernels import moe_grouped_verify as mgv
 from mtplx.kernels import prefill_moe_tiles as pmt
+from tests.metal_source import module_source
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -328,7 +329,7 @@ def test_clean_room_no_rival_names() -> None:
         "mtplx/kernels/moe_grouped_verify.py",
         "tests/test_moe_verify_schedules.py",
     ):
-        txt = (ROOT / rel).read_text(encoding="utf-8").lower()
+        txt = module_source(ROOT / rel).lower()
         for tok in banned:
             pat = rf"\b{re.escape(tok)}\b" if tok == ("u" + "zu") else re.escape(tok)
             assert re.search(pat, txt) is None, f"disallowed token {tok!r} in {rel}"

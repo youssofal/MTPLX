@@ -32,6 +32,8 @@ import re
 import sys
 from dataclasses import dataclass
 
+from tests.metal_source import belongs_to_a_module, module_source
+
 M1_MAX_THREADS_PER_THREADGROUP = 704
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -274,11 +276,11 @@ def scan_metal_source(rel_path: str, src: str) -> list[ThreadgroupSite]:
 def scan_repo_threadgroups(root: pathlib.Path = ROOT) -> list[ThreadgroupSite]:
     sites: list[ThreadgroupSite] = []
     for path in sorted(root.rglob("*")):
-        if not path.is_file() or any(part in SKIP_DIRS for part in path.parts):
+        if not path.is_file() or any(part in SKIP_DIRS for part in path.parts) or belongs_to_a_module(path):
             continue
         rel = path.relative_to(root).as_posix()
         if path.suffix == ".py":
-            sites.extend(scan_python_source(rel, path.read_text(encoding="utf-8", errors="replace")))
+            sites.extend(scan_python_source(rel, module_source(path)))
         elif path.suffix in METAL_EXTS:
             sites.extend(scan_metal_source(rel, path.read_text(encoding="utf-8", errors="replace")))
     return sorted(sites)

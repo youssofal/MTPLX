@@ -208,7 +208,8 @@ class ProofCache:
             package = Path(__file__).resolve().parents[1]
             roots = [package, Path(mx.__file__).resolve().parent / "include/mlx/backend/metal/kernels"]
             if (package.parent / "pyproject.toml").is_file():
-                roots.extend(package.parent / name for name in ("native/engine", "native/bindings", "native_extensions"))
+                roots.extend(package.parent / name for name in
+                             ("native/engine", "native/bindings", "native/kernels", "native_extensions"))
             if native := os.getenv("MTPLX_NATIVE_ENGINE_MODULE"):
                 roots.append(Path(native))
             identity = {

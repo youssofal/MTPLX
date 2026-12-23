@@ -15,6 +15,8 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
+from tests.metal_source import function_source
+
 
 @pytest.fixture(autouse=True)
 def _force_cpu_stream():
@@ -440,7 +442,7 @@ def test_sdpa_gqa_packed_quant_fixes_d64_d128_bounds_and_unlocks_q4(monkeypatch)
     import inspect
     from mtplx.kernels import sdpa_gqa_packed_quant as sq
 
-    src = inspect.getsource(sq._quant_partials_kernel)
+    src = function_source(sq._quant_partials_kernel)
     # No hardcoded out-of-bounds p4[1] / qbank[7] for D<256.
     assert "if constexpr (qk_per_thread >= 4)" in src
     assert "if constexpr (k_bytes_per_thread == 4)" in src

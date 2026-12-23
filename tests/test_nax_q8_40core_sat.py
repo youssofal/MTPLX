@@ -33,6 +33,7 @@ import pytest
 
 from mtplx import nax_detect
 from mtplx.kernels import nax_q8_matmul as q8
+from tests.metal_source import module_source
 
 _ROOT = Path(__file__).resolve().parents[1]
 _MODULE_PATH = _ROOT / "mtplx/kernels/nax_q8_matmul.py"
@@ -355,7 +356,7 @@ def test_validation_rejects_bad_k_sgs_and_hygiene() -> None:
     )
     banned = [bytes(tok).decode("ascii") for tok in encoded_tokens]
     for path in (_MODULE_PATH, _THIS_PATH):
-        text = path.read_text(encoding="utf-8")
+        text = module_source(path)
         assert "\u2014" not in text, f"Disallowed em dash in {path.name}"
         low = text.lower()
         for word in banned:

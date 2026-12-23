@@ -12,6 +12,7 @@ import pytest
 
 from mtplx.kernels.first_use import ProofCache
 from mtplx.models.inkling import activations, expert_fusion as ef
+from tests.metal_source import module_source
 
 
 def block(mode="nvfp4", rows_dtype=mx.bfloat16, affine=None, router_dtype=mx.float32):
@@ -279,7 +280,7 @@ def test_kernel_headers_end_with_a_newline_and_names_are_unique():
 
 
 def test_quantiser_matches_the_stock_input_rounding_line_for_line():
-    stock = Path(activations.__file__).read_text()
+    stock = module_source(activations.__file__)
     for line in (
         "float a = min(abs(x), 448.0f);",
         "float unit = ldexp(1.0f, max(-9, ilogb(max(a, 0.015625f)) - 3));",
