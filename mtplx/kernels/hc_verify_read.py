@@ -1580,7 +1580,9 @@ def device_route(architecture: Optional[str]) -> tuple[bool, str]:
     generation, klass = int(match.group(1)), match.group(2)
     if generation < 15:
         # M1 and M2 run the products of hc_read_older_gpus, held to half a 16-bit step of the stock chain.
-        ok = klass in {"g", "s"} and hc_read_older_gpus.serves(4, 2048, 256)
+        # A two-die M1 or M2 Ultra has not been measured: its owner can ask for them (scripts/older_mac_check.py does).
+        asked = os.environ.get("MTPLX_OLDER_GPU_KERNELS", "").strip().lower() == "ultra"
+        ok = (klass in {"g", "s"} or (klass == "d" and asked)) and hc_read_older_gpus.serves(4, 2048, 256)
         return ok, "" if ok else f"{architecture}: a two-die GPU nobody has measured, or the older-Mac kernels are off"
     if klass == "d" and generation < 17:
         # The M3 Ultra produced intermittent wrong tokens (#455). A single
