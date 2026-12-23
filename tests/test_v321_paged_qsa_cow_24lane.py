@@ -807,7 +807,7 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
     # Compare rectangular vs paged capacity on 24 Ivan-style streams:
     # 32,768-token shared system/repo prefix (128 full pages) + 512-token private suffix per lane.
     rect_cap = Qwen4BatchCapacity(
-        cap.bytes_per_row, cap.fixed_bytes, cap.budget_bytes, cap.context_rows, _guard
+        cap.bytes_per_row, cap.fixed_bytes, cap.budget_bytes, cap.context_rows, _guard, cap.layers
     )
     store = CowPrefixStore(max_bytes=4 * GIB)
     ident = PrefixIdentityKey(
@@ -845,15 +845,16 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
 
     paged_peak = cap.peak(slots_24)
     rect_peak = rect_cap.peak(slots_24)
-    # Honest paged peak: 2x bucketed pool cap (qwen4_paged_pool_cap(128 shared + 96 private) = 256)
+    # Honest paged peak: bucketed pool cap (qwen4_paged_pool_cap(128 shared + 96 private) = 256)
+    # + the one of its 11 layers that exists twice while it grows (24)
     # + 128 CowPrefixStore pages + 128 single active prefill-handoff buffer
     # + 24 * fixed_bytes (GDN/PLE recurrent state charged PER LANE!).
     from mtplx.batching.admission import qwen4_paged_pool_cap
 
     expected_pool_cap = qwen4_paged_pool_cap(128 + 24 * 4)
-    expected_paged_peak = (2 * expected_pool_cap + 128 + 128) * 256 * cap.bytes_per_row + 24 * cap.fixed_bytes
+    expected_paged_peak = (expected_pool_cap + 24 + 128 + 128) * 256 * cap.bytes_per_row + 24 * cap.fixed_bytes
     assert paged_peak == expected_paged_peak
-    assert paged_peak < rect_peak / 4, f"Expected >4x COW peak savings, got paged={paged_peak} rect={rect_peak}"
+    assert paged_peak < rect_peak / 3, f"Expected >3x COW peak savings, got paged={paged_peak} rect={rect_peak}"
     assert paged_peak <= cap.budget_bytes, (
         f"24 Ivan 32K streams ({paged_peak / GIB:.2f} GiB) must fit inside 128 GB KV budget ({cap.budget_bytes / GIB:.2f} GiB)"
     )
@@ -1848,7 +1849,8 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
                 return False
             return peak <= run_scfg.total_kv_budget_bytes
 
-        cap = Qwen4BatchCapacity.from_plan(run_scfg, cfg, 1_048_576, growth_guard=_fits)
+        # The budgets below are set for a group that holds all its layers twice while it changes.
+        cap = dc_replace(Qwen4BatchCapacity.from_plan(run_scfg, cfg, 1_048_576, growth_guard=_fits), layers=1)
         assert isinstance(cap, Qwen4PagedCapacity)
         tiny = _TinyARModel()
         st = SimpleNamespace(

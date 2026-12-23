@@ -7,6 +7,7 @@ Strictly CPU-only: zero model loads, deterministic fake clocks.
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1267,7 +1268,6 @@ def test_r1_p1_n1_canonical_explicit_limit_bytes_envelope_and_smode_branches(mon
         admitted = base.resident_weights_bytes > 0 and usable > 0 and peak <= usable and os_head >= floor
         surplus = max(0, usable - peak)
         bank = min(BANK_CAP_BYTES, surplus) if admitted else 0
-        from dataclasses import replace
         return replace(
             base,
             admitted=admitted,
@@ -1490,7 +1490,9 @@ def test_r2_p1_fair_due_retry_at_24_clients_and_bounded_empty_expiration() -> No
         enable_cow_prefix=False,
     )
     sched = adapter.scheduler
-    sched.qwen4_capacity = Qwen4BatchCapacity.from_plan(adapter.config, profile, 32_768, growth_guard=_fits)
+    sched.qwen4_capacity = replace(
+        Qwen4BatchCapacity.from_plan(adapter.config, profile, 32_768, growth_guard=_fits), layers=1
+    )
 
     peer = sched.submit(V3RequestSpec(request_id="active", prompt_ids=[1] * 16, max_tokens=2000))
     sched.step()

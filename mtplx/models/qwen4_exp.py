@@ -49,7 +49,7 @@ import weakref
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 import mlx.core as mx
 
@@ -7465,6 +7465,8 @@ class BatchedQSACache:
             new_v[:, :, :cur, :] = self.values
         self.keys = new_k
         self.values = new_v
+        if cur > 0:
+            mx.eval(new_k, new_v)  # the old copy goes before the next layer grows
 
     def _ensure_raw_capacity(self, needed: int, raw: mx.array) -> None:
         cur = 0 if self.raw_keys is None else int(self.raw_keys.shape[1])
@@ -7476,6 +7478,8 @@ class BatchedQSACache:
         if self.raw_keys is not None and cur > 0:
             grown[:, :cur, :] = self.raw_keys
         self.raw_keys = grown
+        if cur > 0:
+            mx.eval(grown)
 
     def _ensure_pooled_capacity(self, needed_blocks: int, blocks: mx.array) -> None:
         cur = 0 if self.pooled is None else int(self.pooled.shape[1])
@@ -8126,6 +8130,8 @@ class PagedBatchedQSACache(BatchedQSACache):
                 grown[:cur] = self.pooled_pages
             self.pooled_pages = grown
         self._pool_cap = new_cap
+        if cur > 0:
+            mx.eval(qwen4_cache_arrays(self))  # the old copy goes before the next layer grows
 
     def _ensure_buffer_shapes(
         self,
@@ -8906,6 +8912,37 @@ class PagedBatchedQSACache(BatchedQSACache):
                 peak = max(peak, accum_out + out_b)
             accum_out += out_b
         return peak
+
+
+def qwen4_cache_arrays(entry: Any) -> list[mx.array]:
+    """Every array one layer of a request's or a group's cache holds."""
+    if getattr(entry, "is_paged", False):
+        arrays = (entry.k_pages, entry.v_pages, entry.raw_pages, entry.pooled_pages)
+    elif hasattr(entry, "kv") or getattr(entry, "is_batched_qsa", False):
+        packed = getattr(entry, "kv_i8", None)
+        kv = getattr(entry, "kv", entry)
+        rows = (kv.keys, kv.values) if packed is None else packed.leaves()
+        arrays = (*rows, entry.raw_keys, entry.pooled)
+    else:
+        arrays = getattr(entry, "state", ())
+    return [a for a in arrays if a is not None]
+
+
+def regroup_by_layer(change: Callable[..., list[Any]], *sources: list[Any]) -> list[list[Any]]:
+    """Rebuild caches one layer at a time and empty ``sources`` on the way.
+
+    ``change`` gets one layer of every source, each as a list of one entry, and returns
+    that layer of every new cache. Its buffers are real before the ones they replace are
+    let go, so requests that join, leave or split a group never hold more than one layer twice.
+    """
+    layers = []
+    for i in range(len(sources[0])):
+        made = change(*([source[i]] for source in sources))
+        mx.eval([a for entry in made for a in qwen4_cache_arrays(entry)])
+        for source in sources:
+            source[i] = None
+        layers.append(made)
+    return [list(cache) for cache in zip(*layers)]
 
 
 def _merge_arrays_caches(caches: Sequence[ArraysCache]) -> ArraysCache:

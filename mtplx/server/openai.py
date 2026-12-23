@@ -40521,32 +40521,39 @@ class _Qwen4BatchedExecutionDriver:
 
         old_ids = self._active_slot_ids
         detached = []
-        if park:
-            for idx, sid in enumerate(old_ids):
-                if sid in ids or sid not in self._live_slots:
-                    continue
-                if getattr(self._live_slots[sid], "metadata", {}).get("memory_stop"):
-                    continue
-                row = extract_qwen4_slot_cache(self._active_cache, idx, parked=True)
-                self._slot_single_caches[sid] = row
-                detached.extend(row)
-                if self._active_mtp_cache is not None:
-                    draft = extract_qwen4_slot_cache(self._active_mtp_cache, idx)
-                    self._tag_mtp_position_base(draft, self._slot_mtp_position_bases.get(sid, 0))
-                    self._slot_single_mtp_caches[sid] = draft
-                    detached.extend(draft)
+        parked = [
+            (idx, sid)
+            for idx, sid in enumerate(old_ids)
+            if park and sid not in ids and sid in self._live_slots
+            and not getattr(self._live_slots[sid], "metadata", {}).get("memory_stop")
+        ]
+        if self._active_mtp_cache is not None:
+            for idx, sid in parked:
+                draft = extract_qwen4_slot_cache(self._active_mtp_cache, idx)
+                self._tag_mtp_position_base(draft, self._slot_mtp_position_bases.get(sid, 0))
+                self._slot_single_mtp_caches[sid] = draft
+                detached.extend(draft)
+        keep = [old_ids.index(sid) for sid in ids]
+        limits = self._cohort_limits(ids) if ids else {}
+        allow_paged = len(ids) >= 2 and not self._cohort_wants_contiguous_for_mtp(ids)
+        if not allow_paged and len(ids) >= 2 and self._active_cache_is_paged():
+            if not self._can_convert_active_to_contiguous(ids):
+                allow_paged = True
+                self._active_mtp_cache = None
+
+        def leave(group: list[Any]) -> list[Any]:
+            rows = [extract_qwen4_slot_cache(group, idx, parked=True)[0] for idx, _ in parked]
+            if ids:
+                rows += drop_qwen4_batch_slots(
+                    group, keep, paged=None if allow_paged else False, **limits
+                )
+            return rows
+
+        made = self._regroup(leave) if ids or parked else []
+        for (_, sid), row in zip(parked, made):
+            self._slot_single_caches[sid] = row
         if ids:
-            keep = [old_ids.index(sid) for sid in ids]
-            limits = self._cohort_limits(ids)
-            was_paged = self._active_cache_is_paged()
-            allow_paged = len(ids) >= 2 and not self._cohort_wants_contiguous_for_mtp(ids)
-            if not allow_paged and len(ids) >= 2 and was_paged:
-                if not self._can_convert_active_to_contiguous(ids):
-                    allow_paged = True
-                    self._active_mtp_cache = None
-            self._active_cache = drop_qwen4_batch_slots(
-                self._active_cache, keep, paged=None if allow_paged else False, **limits
-            )
+            self._active_cache = made[-1]
             if self._active_mtp_cache is not None:
                 if self._active_cache_is_paged() and self._cohort_prefers_ar_locked(ids):
                     self._active_mtp_cache = None
@@ -40562,7 +40569,17 @@ class _Qwen4BatchedExecutionDriver:
         elif ids and self._active_cache_is_paged():
             self._sync_scheduler_layout_state(ids, is_paged=True)
         # Lazy gathers alone keep the complete source batch alive.
-        self._materialize_cache_leaves(detached + (self._active_cache or []), self._active_mtp_cache)
+        self._materialize_cache_leaves(detached, self._active_mtp_cache)
+
+    def _regroup(self, change: Callable[..., list[Any]], *rows: list[Any]) -> list[list[Any]]:
+        """Rebuild the group's cache layer by layer. A failure leaves no half-changed group behind."""
+        from mtplx.models.qwen4_exp import regroup_by_layer
+
+        group, ids = self._active_cache, self._active_slot_ids
+        self._active_cache, self._active_slot_ids = None, ()
+        made = regroup_by_layer(change, group, *rows)
+        self._active_slot_ids = ids
+        return made
 
     @staticmethod
     def _active_trunk_offsets(
@@ -40645,6 +40662,7 @@ class _Qwen4BatchedExecutionDriver:
             drop_qwen4_batch_slots,
             extract_qwen4_slot_cache,
             merge_qwen4_caches,
+            regroup_by_layer,
         )
 
         if self._active_cache is not None and self._active_slot_ids == req_ids:
@@ -40734,12 +40752,13 @@ class _Qwen4BatchedExecutionDriver:
                     self._attach_cow_pages_to_active_batch(old_ids)
                 for sid in joining:
                     self._attach_leader_published_cow_pages(sid)
-                new_caches = [self._slot_single_caches.pop(sid) for sid in joining]
-                self._active_cache = append_qwen4_slot_caches(
-                    self._active_cache,
-                    new_caches,
-                    paged=paged_arg,
-                    **limits,
+                draft_fits = {
+                    sid: self._private_mtp_aligned_for_slot(sid, trunk_cache=self._slot_single_caches[sid])
+                    for sid in joining
+                }
+                [self._active_cache] = self._regroup(
+                    lambda group, *new: append_qwen4_slot_caches(group, new, paged=paged_arg, **limits),
+                    *(self._slot_single_caches.pop(sid) for sid in joining),
                 )
                 now_paged = self._active_cache_is_paged()
                 prefers_ar = self._cohort_prefers_ar_locked(req_ids)
@@ -40751,10 +40770,7 @@ class _Qwen4BatchedExecutionDriver:
                     if (
                         self._has_mtp()
                         and all(self._slot_live_for_mtp(old_sid) for old_sid in old_ids)
-                        and all(
-                            self._private_mtp_aligned_for_slot(sid, trunk_cache=new_caches[j])
-                            for j, sid in enumerate(joining)
-                        )
+                        and all(draft_fits.values())
                     ):
                         new_mtp = [self._slot_single_mtp_caches.pop(sid) for sid in joining]
                         self._active_mtp_cache = append_qwen4_slot_caches(
@@ -40776,10 +40792,8 @@ class _Qwen4BatchedExecutionDriver:
                                 self._slot_single_mtp_caches[old_sid] = extracted_mtp
                                 detached.extend(extracted_mtp)
                         self._materialize_cache_leaves(detached, None)
-                        for j, sid in enumerate(joining):
-                            if sid in self._slot_single_mtp_caches and not self._private_mtp_aligned_for_slot(
-                                sid, trunk_cache=new_caches[j]
-                            ):
+                        for sid in joining:
+                            if not draft_fits[sid]:
                                 self._slot_single_mtp_caches.pop(sid, None)
                                 self._slot_mtp_position_bases.pop(sid, None)
                         self._active_mtp_cache = None
@@ -40800,9 +40814,9 @@ class _Qwen4BatchedExecutionDriver:
 
         for sid in req_ids:
             self._attach_leader_published_cow_pages(sid)
-        caches = [self._slot_single_caches.pop(sid) for sid in req_ids]
-        self._active_cache = merge_qwen4_caches(
-            caches, paged=paged_arg, **limits
+        [self._active_cache] = regroup_by_layer(
+            lambda *rows: merge_qwen4_caches(rows, paged=paged_arg, **limits),
+            *(self._slot_single_caches.pop(sid) for sid in req_ids),
         )
         now_paged = self._active_cache_is_paged()
         prefers_ar = self._cohort_prefers_ar_locked(req_ids)
@@ -40831,22 +40845,12 @@ class _Qwen4BatchedExecutionDriver:
         extra: Sequence[Any] = (),
     ) -> None:
         import mlx.core as mx
+        from mtplx.models.qwen4_exp import qwen4_cache_arrays
 
         leaves: list[Any] = [a for a in extra if a is not None]
         for bank in (cache, mtp_cache):
             for entry in bank or ():
-                if getattr(entry, "is_paged", False):
-                    arrays = (entry.k_pages, entry.v_pages, entry.raw_pages, entry.pooled_pages)
-                elif hasattr(entry, "kv") or getattr(entry, "is_batched_qsa", False):
-                    kv_i8 = getattr(entry, "kv_i8", None)
-                    if kv_i8 is not None:
-                        arrays = (*kv_i8.leaves(), entry.raw_keys, entry.pooled)
-                    else:
-                        kv = getattr(entry, "kv", entry)
-                        arrays = (kv.keys, kv.values, entry.raw_keys, entry.pooled)
-                else:
-                    arrays = getattr(entry, "state", ())
-                leaves.extend(arr for arr in arrays if arr is not None)
+                leaves.extend(qwen4_cache_arrays(entry))
         if leaves:
             mx.eval(*leaves)
 
