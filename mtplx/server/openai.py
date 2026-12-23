@@ -59419,9 +59419,9 @@ class _BackgroundWarmup:
                 self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:]]
             )
         # As long as a chat gets before it opens on the next size: the rehearsal's own
-        # prompt (generation.SHORT_ENDS) and 1,024 tokens of answer still have to fit.
+        # prompt (572 tokens at most) and 1,024 of answer still have to fit.
         rows = int(step["rows"])
-        with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1400)) as rehearsal:
+        with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1600)) as rehearsal:
             generated = _idle_generation(
                 self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice
             )

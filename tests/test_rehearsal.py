@@ -308,7 +308,7 @@ def test_an_idle_rehearsal_reads_a_prompt_that_ends_in_every_width():
     from mtplx.generation import SHORT_ENDS
 
     with rehearsal.rehearsing(0) as idle:
-        assert len(lay_out_rehearsal(None, idle, ())[0]) == sum(SHORT_ENDS)
+        assert len(lay_out_rehearsal(None, idle, ())[0]) == 256 + sum(SHORT_ENDS)
     with rehearsal.rehearsing(0, seconds=2.0) as before_ready:
         assert len(lay_out_rehearsal(None, before_ready, ())[0]) == 24
     with rehearsal.rehearsing(0) as picture:

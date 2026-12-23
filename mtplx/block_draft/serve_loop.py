@@ -4072,9 +4072,9 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             _checkpoint_ends = frozenset(int(e) for _, e in spans)
             if getattr(self, "is_widened", False) and not self._has_ssd_ple and self.vision_splice is None:
                 spans = split_short_end(spans)
-                if rehearsing_now() is not None and total - start_pos == sum(SHORT_ENDS):
-                    spans, end = [], start_pos
-                    for rows in SHORT_ENDS:  # lay_out_rehearsal: one piece of every width
+                if rehearsing_now() is not None and total - start_pos == 256 + sum(SHORT_ENDS):
+                    spans, end = [], start_pos  # the prompt of lay_out_rehearsal
+                    for rows in (256, *SHORT_ENDS):
                         spans.append((end, end + rows))
                         end += rows
             lookahead_ctx: Any = contextlib.nullcontext()
@@ -12124,9 +12124,9 @@ def lay_out_rehearsal(
 
     from ..generation import SHORT_ENDS
 
-    # Idle, the prompt has a piece of every width a prompt can end in. Not before the ready
-    # line: the first start after an update builds the kernels of each.
-    ending = 24 if opening or rehearsal.seconds is not None else sum(SHORT_ENDS)
+    # Idle, the prompt has one ordinary piece and one of every width a prompt can end in.
+    # Not before the ready line: the first start after an update builds the kernels of each.
+    ending = 24 if opening or rehearsal.seconds is not None else 256 + sum(SHORT_ENDS)
     prompt = [*opening, *invented_tokens(ending)]
     if rehearsal.context <= len(prompt):
         return prompt, None, 0
