@@ -847,7 +847,9 @@ def test_passthrough_current_blocks_idle_unload(fake_script, supervisor):
         sup.shutdown()
 
 
-def test_check_fits_uses_usable_engine_budget_not_raw_ram():
+def test_check_fits_uses_usable_engine_budget_not_raw_ram(monkeypatch):
+    # A Mac whose owner raised the GPU memory limit has a larger budget than the ones below.
+    monkeypatch.setattr("mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None)
     # On a 32 GiB Mac, usable_engine_bytes is 24 GiB (75%). A 28 GiB model is
     # below raw 32 GiB RAM but above the 24 GiB usable budget -> must refuse!
     m28 = JitModel("Org/Model28", "/missing/28", 28.0, frozenset({"org/model28"}))
