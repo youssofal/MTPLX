@@ -7853,6 +7853,47 @@ def attach_qsa_cow_pages(
     return aligned_tokens
 
 
+def _page_runs(pids: Sequence[int]) -> list[tuple[int, int, int]]:
+    """``(first position, first page, pages)`` of every stretch of neighbouring pages.
+
+    A context's pages mostly sit side by side, so a stretch moves as one copy.
+    Page by page, an 80K-token context is 13,000 copies.
+    """
+
+    runs: list[tuple[int, int, int]] = []
+    for at, pid in enumerate(pids):
+        if runs and pid == runs[-1][1] + runs[-1][2]:
+            first, start, n = runs[-1]
+            runs[-1] = (first, start, n + 1)
+        else:
+            runs.append((at, pid, 1))
+    return runs
+
+
+def _pages_to_rows(pool: mx.array, pids: Sequence[int]) -> mx.array:
+    """The rows ``[..., T, D]`` that ``pids`` of a pool ``[P, ..., per_page, D]`` hold, copied out of it."""
+
+    lead, (per_page, width) = pool.shape[1:-2], pool.shape[-2:]
+    parts = [mx.moveaxis(pool[pid : pid + n], 0, -3) for _, pid, n in _page_runs(pids)]
+    rows = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=-3)
+    return mx.contiguous(rows).reshape(*lead, len(pids) * per_page, width)
+
+
+def _rows_into_pages(pool: mx.array, pids: Sequence[int], rows: mx.array) -> None:
+    """Write rows ``[..., T, D]`` into ``pids`` of a pool ``[P, ..., per_page, D]``."""
+
+    lead, (per_page, width) = pool.shape[1:-2], pool.shape[-2:]
+    total = int(rows.shape[-2])
+    for at, pid, n in _page_runs(pids[: (total + per_page - 1) // per_page]):
+        start = at * per_page
+        full = min(n, (total - start) // per_page)
+        if full > 0:
+            whole = rows[..., start : start + full * per_page, :].reshape(*lead, full, per_page, width)
+            pool[pid : pid + full] = mx.moveaxis(whole, -3, 0)
+        if full < n:
+            pool[pid + full, ..., : total - start - full * per_page, :] = rows[..., start + full * per_page :, :]
+
+
 def _bucket_pool_cap(needed: int, *, min_bucket: int = 64) -> int:
     """Round paged pool capacity up in bounded 64-page steps (matching admission pricing)."""
     from mtplx.batching.admission import qwen4_paged_pool_cap
@@ -8174,6 +8215,12 @@ class PagedBatchedQSACache(BatchedQSACache):
             self._pid_to_shared_key[pid] = shared_key
         return pid
 
+    def _alloc_private_pages(self, count: int) -> list[int]:
+        """``count`` writable pages, in ascending order so a context lands in few runs."""
+
+        self._free_pages.sort(reverse=True)
+        return sorted(self._alloc_page(immutable=False) for _ in range(count))
+
     def _release_page_ref(self, pid: int) -> None:
         if pid < 0 or pid >= len(self._page_refcounts):
             return
@@ -8417,34 +8464,27 @@ class PagedBatchedQSACache(BatchedQSACache):
                 self.pooled_pages[pid] = pg_obj.pooled
                 slot_pages.append(pid)
 
+        # Rows ahead of the private pages: a parked slot holds only what follows its shared prefix.
         tail_only = bool(getattr(src, "_cow_parked_tail_only", False))
-        prefix_toks = n_shared * pg
-        prefix_blks = n_shared * bpp
+        held_toks, held_blks = (n_shared * pg, n_shared * bpp) if tail_only else (0, 0)
         total_pages = (off + pg - 1) // pg if off > 0 else 1
-        for lp in range(n_shared, total_pages):
-            pid = self._alloc_page(immutable=False)
-            self._ensure_buffer_shapes(
-                k_sample=k_s,
-                v_sample=v_s,
-                raw_sample=r_s,
-                pooled_sample=p_s,
-            )
-            t0 = (lp * pg - prefix_toks) if tail_only else (lp * pg)
-            t1 = min((off - prefix_toks) if tail_only else off, t0 + pg)
-            n_tok = max(0, t1 - t0)
-            if n_tok > 0:
-                if k_s is not None and self.k_pages is not None:
-                    self.k_pages[pid, :, :n_tok, :] = k_s[0, :, t0:t1, :]
-                if v_s is not None and self.v_pages is not None:
-                    self.v_pages[pid, :, :n_tok, :] = v_s[0, :, t0:t1, :]
-                if r_s is not None and self.raw_pages is not None:
-                    self.raw_pages[pid, :n_tok, :] = r_s[0, t0:t1, :]
-            b0 = (lp * bpp - prefix_blks) if tail_only else (lp * bpp)
-            b1 = min((nb - prefix_blks) if tail_only else nb, b0 + bpp)
-            n_blk = max(0, b1 - b0)
-            if n_blk > 0 and p_s is not None and self.pooled_pages is not None:
-                self.pooled_pages[pid, :n_blk, :] = p_s[0, b0:b1, :]
-            slot_pages.append(pid)
+        private = self._alloc_private_pages(total_pages - n_shared)
+        self._ensure_buffer_shapes(
+            k_sample=k_s,
+            v_sample=v_s,
+            raw_sample=r_s,
+            pooled_sample=p_s,
+        )
+        for pool, rows, per_page, end, held in (
+            (self.k_pages, k_s, pg, off, held_toks),
+            (self.v_pages, v_s, pg, off, held_toks),
+            (self.raw_pages, r_s, pg, off, held_toks),
+            (self.pooled_pages, p_s, bpp, nb, held_blks),
+        ):
+            start = n_shared * per_page
+            if rows is not None and pool is not None and end > start:
+                _rows_into_pages(pool, private, rows[0, ..., start - held : end - held, :])
+        slot_pages.extend(private)
         self._slot_pages[slot_idx] = slot_pages
         self._invalidate_page_table()
 
@@ -8617,10 +8657,8 @@ class PagedBatchedQSACache(BatchedQSACache):
                 tail_blks = max(0, nb - n_shared * bpp)
                 if self.k_pages is not None and self.v_pages is not None:
                     if tail_toks > 0 and priv_pids:
-                        k_parts = [self.k_pages[p] for p in priv_pids]
-                        v_parts = [self.v_pages[p] for p in priv_pids]
-                        out.kv.keys = mx.concatenate(k_parts, axis=1)[None, :, :tail_toks, :]
-                        out.kv.values = mx.concatenate(v_parts, axis=1)[None, :, :tail_toks, :]
+                        out.kv.keys = _pages_to_rows(self.k_pages, priv_pids)[None, :, :tail_toks, :]
+                        out.kv.values = _pages_to_rows(self.v_pages, priv_pids)[None, :, :tail_toks, :]
                     else:
                         hkv = int(self.k_pages.shape[1])
                         kd = int(self.k_pages.shape[3])
@@ -8630,16 +8668,16 @@ class PagedBatchedQSACache(BatchedQSACache):
                     out.kv.offset = off
                 if self.raw_pages is not None:
                     if tail_toks > 0 and priv_pids:
-                        r_parts = [self.raw_pages[p] for p in priv_pids]
-                        out.raw_keys = mx.concatenate(r_parts, axis=0)[None, :tail_toks, :]
+                        out.raw_keys = _pages_to_rows(self.raw_pages, priv_pids)[None, :tail_toks, :]
                     else:
                         d_idx = int(self.raw_pages.shape[2])
                         out.raw_keys = mx.zeros((1, 0, d_idx), dtype=self.raw_pages.dtype)
                 if self.pooled_pages is not None:
                     if tail_blks > 0 and priv_pids:
                         n_priv_blk_pg = (tail_blks + bpp - 1) // bpp
-                        p_parts = [self.pooled_pages[p] for p in priv_pids[:n_priv_blk_pg]]
-                        out.pooled = mx.concatenate(p_parts, axis=0)[None, :tail_blks, :]
+                        out.pooled = _pages_to_rows(self.pooled_pages, priv_pids[:n_priv_blk_pg])[
+                            None, :tail_blks, :
+                        ]
                     else:
                         d_idx = int(self.pooled_pages.shape[2])
                         out.pooled = mx.zeros((1, 0, d_idx), dtype=self.pooled_pages.dtype)
@@ -8648,18 +8686,14 @@ class PagedBatchedQSACache(BatchedQSACache):
                 out._cow_parked_tail_only = True
             else:
                 if self.k_pages is not None and self.v_pages is not None:
-                    k_parts = [self.k_pages[p] for p in used_pids]
-                    v_parts = [self.v_pages[p] for p in used_pids]
-                    out.kv.keys = mx.concatenate(k_parts, axis=1)[None, :, :off, :]
-                    out.kv.values = mx.concatenate(v_parts, axis=1)[None, :, :off, :]
+                    out.kv.keys = _pages_to_rows(self.k_pages, used_pids)[None, :, :off, :]
+                    out.kv.values = _pages_to_rows(self.v_pages, used_pids)[None, :, :off, :]
                     out.kv.offset = off
                 if self.raw_pages is not None:
-                    r_parts = [self.raw_pages[p] for p in used_pids]
-                    out.raw_keys = mx.concatenate(r_parts, axis=0)[None, :off, :]
+                    out.raw_keys = _pages_to_rows(self.raw_pages, used_pids)[None, :off, :]
                 if nb > 0 and self.pooled_pages is not None:
                     n_pg_blk = (nb + bpp - 1) // bpp
-                    p_parts = [self.pooled_pages[p] for p in pids[:n_pg_blk]]
-                    out.pooled = mx.concatenate(p_parts, axis=0)[None, :nb, :]
+                    out.pooled = _pages_to_rows(self.pooled_pages, pids[:n_pg_blk])[None, :nb, :]
                     out.pooled_len = nb
                     out.pooled_f32_t = None
         out.indexer_budget = self.indexer_budget
