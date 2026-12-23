@@ -19653,8 +19653,9 @@ def _maybe_generate_block_draft(
             restored_logits=restored_logits,
             restored_ring=restored_ring,
             abort_check=abort_check,
-            capture_final_state=want_final_state,
-            final_state_out=final_state_sink if want_final_state else None,
+            # A rehearsal ends as an answer does, with the step that puts the chat away.
+            capture_final_state=want_final_state or _rehearsing is not None,
+            final_state_out=final_state_sink if want_final_state or _rehearsing is not None else None,
             on_prompt_prefilled=_on_prompt_prefilled if want_prompt_prefill_hook else None,
             on_prompt_ring_ready=(
                 _on_prompt_ring_ready
@@ -25327,6 +25328,8 @@ def generate_mtpk(
             if ccopy_active and copy_bank_enabled and compiled_verify_bank is not None else (),
         )
         stop_token_ids, adaptive_policy, _v3_lookup_active = set(), None, False
+        # It ends as an answer does, with the step that puts the chat away.
+        capture_final_state = capture_final_state or not _rehearsing.context
         _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context)
         _rehearsal.stretch(mtp_history_cache or (), _rehearsing.held)
     while len(tokens) < max_tokens:
