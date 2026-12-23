@@ -19,7 +19,7 @@ import time
 import zlib
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Sequence
 
 #: Rounds one pair of widths may take before the walk leaves it: two warm-up calls, two
@@ -87,6 +87,12 @@ class Rehearsal:
     context: int = 0  # tokens of chat the memory is laid out for
     seconds: float | None = None  # rounds stop after this long, whatever is left to prove
     walk: Walk | None = None  # started by the lane that takes the answer: it knows the widths
+    begun: float = field(default_factory=time.perf_counter)
+
+    def is_set(self) -> bool:
+        """The answer's stop flag: a lane that started no walk would write without end."""
+
+        return self.walk is None and time.perf_counter() - self.begun > 5.0
 
     def start(self, drafted: Sequence[int], copied: Sequence[int] = ()) -> Walk:
         until = None if self.seconds is None else time.perf_counter() + self.seconds

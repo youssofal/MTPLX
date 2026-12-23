@@ -58836,8 +58836,11 @@ class _ForegroundYield:
 
     def __init__(self, state: Any) -> None:
         self._state = state
+        self._rehearsal = _rehearsal.active()
 
     def is_set(self) -> bool:
+        if self._rehearsal is not None and self._rehearsal.is_set():
+            return True
         try:
             return _foreground_model_work_pending(self._state)
         except BaseException:
@@ -59589,7 +59592,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         def warm() -> dict[str, Any]:
             # The same second of work either way: with the block drafter it goes into the
             # programs a first answer runs on, and the idle server proves the rest.
-            with _rehearsal.rehearsing(0, seconds=START_REHEARSAL_S) if rehearse else nullcontext():
+            with _rehearsal.rehearsing(0, seconds=START_REHEARSAL_S) if rehearse else nullcontext() as guard:
                 return _run_generation(
                     state,
                     prompt_ids,
@@ -59599,6 +59602,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                     top_k=state.args.top_k,
                     seed=0,
                     request_observability={"warmup": True},
+                    cancel_event=guard,
                 )
 
         generated = _submit_foreground_model_work(state, warm, batch_key="startup.warmup").result()

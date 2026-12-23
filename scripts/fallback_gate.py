@@ -234,7 +234,7 @@ def report(rows: list[dict], steps: list[dict]) -> tuple[list[dict], int]:
         step["used"] = True
         verdict = judge(row)
         bad += not verdict["ok"]
-        table.append({"step": step.get("step", "request"), "first_s": step.get("first_s"), "gap_ms": step.get("gap_ms"),
+        table.append({"step": step.get("step", "request"), "sent": step.get("sent"), "logged": at, "first_s": step.get("first_s"), "gap_ms": step.get("gap_ms"),
                       "lane": row.get("scheduler_lane") or "alone", "drafter": row.get("generation_mode"),
                       "prompt_tokens": row.get("prompt_tokens"), "reused": row.get("cached_tokens"), "out": row.get("completion_tokens"),
                       "tok_s": round(number(row.get("decode_tok_s")), 1), "round_ms": (row.get("round_phases_ms") or {}).get("round"),
