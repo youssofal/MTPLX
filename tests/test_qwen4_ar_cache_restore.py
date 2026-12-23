@@ -371,12 +371,14 @@ def test_solo_overlap_solo_ar_and_one_copy_exact_replacement(qwen4_cpu_model, se
                 generated={"tokens": list(slot_ex.emitted_tokens), "_final_state": slot_ex.metadata["_final_state"]},
                 thinking_enabled=False, policy_fingerprint=FINGERPRINT, keep_live_ref=True, prompt_vision_splice=None,
             )["stored"] is True
-        assert len(bank_e) == 1
-        rep = next(iter(bank_e._entries.values()))
+        rep = bank_e.longest_prefix([*p_ex, *exp_ex])
         assert rep.prefix_len == len(p_ex) + ANSWER_TOKENS and rep.mtp_history_policy == "cycle"
         if zero_budget:
+            # Without a checkpoint budget the answer's entry cannot serve the prompt again, so the prompt's stays.
+            assert sorted(e.prefix_len for e in bank_e._entries.values()) == [len(p_ex), rep.prefix_len]
             assert not rep.gdn_boundaries and rep.boundary_logits is None
         else:
+            assert len(bank_e) == 1
             assert any(int(r[0]) == len(p_ex) for r in rep.gdn_boundaries)
             assert rep.boundary_logits is not None and int(rep.boundary_logits[0]) == len(p_ex)
             solo_back, _ = _run_solo_ar(rt_e, st_e, bank_e, p_ex, session_id="ex-owner")
@@ -659,15 +661,18 @@ def test_v3_ar_exact_retry_rules_exact_wins_live_ref_ram_only_vision_and_zero_mt
     assert near_calls[0] == 0 and prefix_restore_calls[0] == 0 and cold_reads[0] == 0
     driver.release_slot(2)
 
-    # 3. Shifted tokens (start, middle, end) and mismatched metadata: miss with zero clone/scan.
-    for sid, bad_p, kw in (
-        (3, [(p[0] % 119) + 2, *p[1:]], {}), (4, [*p[:48], (p[48] % 119) + 2, *p[49:]], {}),
-        (5, [*p[:-1], (p[-1] % 119) + 2], {}), (6, p, {"template_hash": "other-tpl"}),
-        (7, p, {"policy_fingerprint": "other-pol"}), (8, p, {"draft_head_identity": "other-head"}),
+    # 3. A changed token (start, middle, end): what came before it may be reused, nothing after it, and
+    # the answer is a cold read's. Mismatched metadata: nothing is reused.
+    for sid, bad_p, shared, kw in (
+        (3, [(p[0] % 119) + 2, *p[1:]], 0, {}), (4, [*p[:48], (p[48] % 119) + 2, *p[49:]], 48, {}),
+        (5, [*p[:-1], (p[-1] % 119) + 2], len(p) - 1, {}), (6, p, 0, {"template_hash": "other-tpl"}),
+        (7, p, 0, {"policy_fingerprint": "other-pol"}), (8, p, 0, {"draft_head_identity": "other-head"}),
     ):
         sl, _ = _v3_prefill(sched, driver, bank, sid, bad_p, "iso-bad", commit_prompt=False, commit_final=False, **kw)
-        assert sl.prefix_restored_tokens == 0 and near_calls[0] == 0 and prefix_restore_calls[0] == 0
+        assert sl.prefix_restored_tokens <= shared
+        assert list(sl.emitted_tokens) == _cold_ar(qwen4_cpu_model, bad_p, max_tokens=1)
         driver.release_slot(sid)
+    near_calls[0] = prefix_restore_calls[0] = 0
 
     # 4. Corrupt/missing/wrong-position boundary_logits and expired entry: miss with zero clone.
     orig_bl, orig_access = entry.boundary_logits, entry.last_access_s

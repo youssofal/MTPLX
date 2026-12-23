@@ -185,7 +185,11 @@ def test_short_retry_burst_prices_pending_slots_and_releases_them(limit, monkeyp
             first.decode_rounds_run += 1  # The first matrix now counts in active memory too.
         else:
             driver.free_slot_state_fn(st)
-        assert kept(5)
+            # The finished answer's state still holds that memory until it is saved.
+            assert not kept(5)
+            assert driver.release_slot(5)
+            del first.metadata["_final_state"]
+        assert kept(6)
 
 
 def test_partial_trunk_restore_keeps_shifted_draft_without_unusable_retry():
