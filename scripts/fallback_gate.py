@@ -274,6 +274,7 @@ def main() -> int:
     p.add_argument("--timeout", type=float, default=240)
     p.add_argument("--json", type=Path)
     p.add_argument("--server-log", type=Path)
+    p.add_argument("--note-kernels", type=Path, help="also write down every kernel's text, for record_kernel_texts.py pack")
     p.add_argument("--log", type=Path, help="judge an existing request log instead of starting a server")
     p.add_argument("--since", type=float, default=0)
     args = p.parse_args()
@@ -295,7 +296,9 @@ def main() -> int:
     env = {k: v for k, v in os.environ.items() if not drop.search(k)}
     env.update(APP_ENV if args.start == "app" else {})
     env.update(dict(pair.split("=", 1) for pair in args.env))
-    command = [args.python, "-m", "mtplx.cli", *argv_for(args, os.path.expanduser(args.model)), *args.flag]
+    recorder = Path(__file__).resolve().with_name("record_kernel_texts.py")
+    cli = [str(recorder), "run", str(args.note_kernels.resolve())] if args.note_kernels else ["-m", "mtplx.cli"]
+    command = [args.python, *cli, *argv_for(args, os.path.expanduser(args.model)), *args.flag]
     log = Path.home() / f".mtplx/logs/request-log-{args.port}.jsonl"
     offset = log.stat().st_size if log.exists() else 0
     sink = args.server_log.open("w") if args.server_log else subprocess.DEVNULL
