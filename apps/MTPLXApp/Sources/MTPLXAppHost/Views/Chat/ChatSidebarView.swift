@@ -180,15 +180,17 @@ struct ChatSidebarView: View {
     private static let relativeDateFormatter: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .short
+        // "now" and "yesterday", not "in 0 sec." and "1 day ago".
+        formatter.dateTimeStyle = .named
         return formatter
     }()
 
     @MainActor
-    private static func relativeDate(_ date: Date) -> String {
+    static func relativeDate(_ date: Date, now: Date = Date()) -> String {
         // Follow the in-app language, not the macOS locale, so the row
         // subtitle matches the rest of the sidebar after a live switch.
         relativeDateFormatter.locale = L10n.language.locale
-        return relativeDateFormatter.localizedString(for: date, relativeTo: Date())
+        return relativeDateFormatter.localizedString(for: min(date, now), relativeTo: now)
     }
 }
 

@@ -681,6 +681,46 @@ final class DaemonReconnectTests: XCTestCase {
         return false
     }
 
+    // MARK: A setting saved while Start reads the model folders
+
+    /// Start reads the model folders off the main thread. A setting saved
+    /// while it does must survive: when the answer comes back Start may
+    /// only move the model from its name to the folder it was found in.
+    @MainActor
+    func testASettingSavedWhileStartReadsTheModelFoldersIsKept() async throws {
+        let daemon = try ReconnectFakeDaemon.make()
+        let fans = FanCallRecorder()
+        var configuration = daemon.configuration(fanMode: .default)
+        // Saved by name; its files are found through the custom model's folder.
+        configuration.model = "Example/CompleteModel"
+        configuration.lastLaunchTarget = ""
+        let store = daemon.makeStore(configuration: configuration, fans: fans)
+        addTeardownBlock { @MainActor in await store.stopDaemon() }
+
+        let start = Task { @MainActor in await store.startDaemon(target: .chat) }
+        // Start records its target and goes straight on to the folders
+        // without letting go of the main thread, so the first look that
+        // finds the target recorded comes before the folders' answer.
+        let deadline = Date().addingTimeInterval(10)
+        while store.configuration.lastLaunchTarget != LaunchTarget.chat.rawValue, Date() < deadline {
+            await Task.yield()
+        }
+        XCTAssertEqual(store.configuration.lastLaunchTarget, LaunchTarget.chat.rawValue)
+        XCTAssertEqual(store.configuration.model, "Example/CompleteModel", "the folders' answer is already in")
+        var changed = store.configuration
+        let chosen = changed.streamSnapshotIntervalMs + 1500
+        changed.streamSnapshotIntervalMs = chosen
+        try store.saveSettings(changed)
+        await start.value
+
+        XCTAssertTrue(
+            store.configuration.model.hasSuffix("/complete-model"),
+            "Start did not find the model's folder, so nothing was written back: \(store.configuration.model)"
+        )
+        XCTAssertEqual(store.configuration.streamSnapshotIntervalMs, chosen)
+        XCTAssertEqual(try daemon.settingsStore.load().streamSnapshotIntervalMs, chosen)
+    }
+
     // MARK: A second start against the app's own daemon
 
     @MainActor

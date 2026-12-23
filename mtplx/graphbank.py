@@ -2098,6 +2098,28 @@ def ensure_eager_window_capacity(cache: Any, window_tokens: int) -> int:
             grown += 1
     return grown
 
+
+#: Nano's eight sparse layers come in two kinds of size: exactly the rows they
+#: read whole (``dense_limit``, 2,048), then whole steps of this many. A new size
+#: has its programs traced and recorded again, rounds on the slow path, so every
+#: chat and the warm-up before it must meet the same few. The kernels visit only
+#: the live rows: spare ones cost memory (83 MiB a step for all eight layers,
+#: where doubling took 0.5 GB in the middle of an answer at 100K) and no time.
+SPARSE_CAPACITY_STEP = 16384
+
+
+def _sparse_capacity(needed: int, dense_limit: int) -> int:
+    if needed <= dense_limit:
+        return dense_limit
+    return -(-needed // SPARSE_CAPACITY_STEP) * SPARSE_CAPACITY_STEP
+
+
+def sparse_rows(context: int, reserve: int = 512) -> int:
+    """Rows Nano's sparse layers open on for a chat of ``context`` tokens."""
+
+    return _sparse_capacity(int(context) + int(reserve), 2048)
+
+
 def promote_kv_cache_offsets(
     cache: Any,
     *,
@@ -2161,34 +2183,20 @@ def promote_kv_cache_offsets(
             if entry.tensor_offset_active:
                 cur_off = int(entry._offset_arr.item())
                 needed = cur_off + int(reserve_tokens)
-                limit = entry.verify_limit or entry.capacity
-                if needed > limit:
+                if needed > entry.capacity:
                     entry._offset = cur_off
                     if entry.idx_k_cache is not None:
                         entry.idx_offset = cur_off
-                    target_cap = max(needed, limit * 2, entry.step)
-                    entry.ensure_capacity(target_cap)
-                    entry.verify_limit = None
+                    entry.ensure_capacity(_sparse_capacity(needed, entry.dense_limit))
                     entry._offset_arr = mx.array(cur_off, dtype=mx.int32)
             else:
-                cur_off = int(entry.offset)
                 grant = (
                     int(initial_reserve_tokens)
                     if initial_reserve_tokens is not None
                     else int(reserve_tokens)
                 )
-                needed = max(cur_off + grant, entry.capacity, entry.step)
-                # Reuse the warm verify shape across short prompts. Dense DSA
-                # chooses splits by rows // 64, then partitions only live rows.
-                # Pad within that class and keep the original growth boundary.
-                rows = needed
-                if (
-                    initial_reserve_tokens is not None
-                    and entry.capacity < needed < entry.dense_limit
-                ):
-                    rows = min((needed // 64 + 1) * 64 - 1, entry.dense_limit)
-                entry.promote_tensor_offset(rows)
-                entry.verify_limit = needed if rows > needed else None
+                needed = max(int(entry.offset) + grant, entry.capacity)
+                entry.promote_tensor_offset(_sparse_capacity(needed, entry.dense_limit))
                 promoted += 1
             continue
         if isinstance(entry, TensorOffsetKVCache):
@@ -5450,6 +5458,7 @@ class CompiledVerifyBank:
                 first_output=2 + self._capture_leaf_count(),
             ),
             lead=lead,
+            own_copies=True,
         )
 
     def _generic_native_site(self):
@@ -7896,7 +7905,7 @@ class CompiledVerifyBank:
                 count += 1
             elif type(entry).__name__ == "NemoChonkDSACache":
                 if getattr(entry, "tensor_offset_active", False):
-                    entry.demote_tensor_offset()
+                    entry.demote_tensor_offset(compact=compact)
                     count += 1
             elif type(entry).__name__ == "NemoChonkGDPCache":
                 entry.commit_rollback_window()

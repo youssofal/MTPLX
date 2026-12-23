@@ -548,11 +548,11 @@ def test_block_draft_nemochonk_compiled_and_native_verify_parity_and_min_p_on_de
     )
     from mtplx.sampling import SparseDistribution
 
-    # Guard against any host NumPy distribution_from_logits fallback on the Nano hot path.
+    # Guard against any fallback to the CPU's sampler on the Nano hot path.
     def _forbid_host_distribution(*_args, **_kwargs):
         raise AssertionError("Nano default sampler must stay on-device without NumPy logits copy")
 
-    monkeypatch.setattr(sl, "distribution_from_logits", _forbid_host_distribution)
+    monkeypatch.setattr("mtplx.generation._distribution_from_mlx_logits", _forbid_host_distribution)
 
     # 1. On-device min_p=0.005 filtering for [0.0, -6.0] -> [1.0, 0.0] with zero host fallback.
     nano_sampler = Sampler(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)

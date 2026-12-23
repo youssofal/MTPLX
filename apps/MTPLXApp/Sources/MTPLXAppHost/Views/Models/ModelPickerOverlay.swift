@@ -104,6 +104,12 @@ struct ModelPickerOverlay: View, Equatable {
     /// twice (opening the menu and the hardware settling land together).
     @State private var preparingSignature: ModelPickerCatalogSignature?
     @State private var detectedHardware: DetectedHardware?
+    /// The update check answers seconds after the first open. Its banner and
+    /// drafter lines sit above and between the rows, so an answer that lands
+    /// while the list is open waits for the next open: a row never moves
+    /// from under the pointer.
+    @State private var holdsUpdateAnswer = false
+    private var shownUpdates: [ModelUpdateInfo] { holdsUpdateAnswer ? [] : modelUpdates }
     /// `mtplx hardware inspect` has answered for this app run.
     @State private var engineHardwareResolved = false
     @State private var hardwareTask: Task<Void, Never>?
@@ -254,36 +260,46 @@ struct ModelPickerOverlay: View, Equatable {
                 // One family needs no heading.
                 let showsHeaders = sections.count > 1
                 let flatItems = ModelPickerListItem.flatten(sections, includeHeaders: showsHeaders)
-                ScrollView(.vertical, showsIndicators: rows.count > 4) {
-                    // Only the rows on screen are built: about five of
-                    // thirty. One flat list, each item a single view.
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(flatItems) { item in
-                            switch item {
-                            case .header(let group):
-                                ModelFamilyHeader(
-                                    title: group.title,
-                                    visible: true,
-                                    motionEnabled: motionEnabled
-                                )
-                                .frame(width: popoverWidth, alignment: .leading)
-                            case .row(let entry, let showDivider):
-                                VStack(alignment: .leading, spacing: 0) {
-                                    modelRow(entry.row, visible: true)
-                                    if showDivider {
-                                        sectionDivider(precedesRow: entry.index + 2)
+                // Opens at the model in use, which can be the last of thirty
+                // rows, and stays where the user scrolls it from there on.
+                ScrollViewReader { list in
+                    let openAtModelInUse = {
+                        if let row = ModelPickerListItem.inUse(flatItems) { list.scrollTo(row, anchor: .center) }
+                    }
+                    ScrollView(.vertical, showsIndicators: rows.count > 4) {
+                        // Only the rows on screen are built: about five of
+                        // thirty. One flat list, each item a single view.
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(flatItems) { item in
+                                switch item {
+                                case .header(let group):
+                                    ModelFamilyHeader(
+                                        title: group.title,
+                                        visible: true,
+                                        motionEnabled: motionEnabled
+                                    )
+                                    .frame(width: popoverWidth, alignment: .leading)
+                                case .row(let entry, let showDivider):
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        modelRow(entry.row, visible: true)
+                                        if showDivider {
+                                            sectionDivider(precedesRow: entry.index + 2)
+                                        }
                                     }
                                 }
                             }
                         }
+                        .frame(width: popoverWidth, alignment: .leading)
                     }
-                    .frame(width: popoverWidth, alignment: .leading)
+                    .frame(height: modelListHeight(
+                        rows: rows.count,
+                        headers: showsHeaders ? sections.count : 0,
+                        drafterLines: rows.filter { drafterState(for: $0) != nil }.count
+                    ))
+                    .onAppear(perform: openAtModelInUse)
+                    // The first open can come before the rows do.
+                    .onChange(of: rows.isEmpty) { openAtModelInUse() }
                 }
-                .frame(height: modelListHeight(
-                    rows: rows.count,
-                    headers: showsHeaders ? sections.count : 0,
-                    drafterLines: rows.filter { drafterState(for: $0) != nil }.count
-                ))
                 if !layout.hidden.isEmpty {
                     // The list's footer: a slim band between two hairlines.
                     sectionDivider(precedesRow: rows.count + 1)
@@ -566,7 +582,7 @@ struct ModelPickerOverlay: View, Equatable {
     /// Packs in the writable folder with something to fetch: a repair (missing
     /// or structurally corrupt files) ahead of an update (a newer revision).
     private var actionablePackChecks: [ModelUpdateInfo] {
-        let actionable = modelUpdates.filter {
+        let actionable = shownUpdates.filter {
             ($0.isUpdateAvailable || isRepairNeeded($0)) && $0.canUpdateInPlace
         }
         return actionable.filter { isRepairNeeded($0) }
@@ -723,7 +739,7 @@ struct ModelPickerOverlay: View, Equatable {
 
     /// The engine's check row for a menu row, when the engine listed it.
     private func checkRow(for row: ModelPickerPreparedOption) -> ModelUpdateInfo? {
-        modelUpdates.checkRow(installedPath: row.installedPath, repoID: row.option.hfModelID)
+        shownUpdates.checkRow(installedPath: row.installedPath, repoID: row.option.hfModelID)
     }
 
     /// What the row's optional faster drafter asks of the user, nil for the
@@ -1435,6 +1451,7 @@ struct ModelPickerOverlay: View, Equatable {
         // The picker always opens on the normal list.
         managing = false
         dropTargetID = nil
+        holdsUpdateAnswer = modelUpdates.isEmpty
         // The last known list is drawn on the click. What changed since
         // (a drive, a download, the selection) lands when the check below
         // returns; only a list that was never prepared waits for it.
@@ -1468,7 +1485,54 @@ struct ModelPickerOverlay: View, Equatable {
             await previous?.value
             guard !Task.isCancelled else { return }
             let downloader = backend.modelDownloader
-            let (rows, references) = await Task.detached(priority: .userInitiated) {
+            if preparedRows.isEmpty {
+                // Nothing was ever listed (the first launch after an install
+                // or an update): draw the folders as they look, at once.
+                // The checked list below takes its place row for row.
+                let (rows, references) = await Self.pickerRows(signature, downloader: downloader, guessing: true)
+                guard !Task.isCancelled else { return }
+                show(rows, references: references, signature: signature)
+            }
+            let (rows, references) = await Self.pickerRows(signature, downloader: downloader, guessing: false)
+            guard !Task.isCancelled else { return }
+            show(rows, references: references, signature: signature)
+            for row in rows {
+                if let report = row.localIntegrityReport {
+                    backend.setPackIntegrityReport(report, forPath: report.directory)
+                } else if let path = row.installedPath {
+                    backend.setPackIntegrityReport(nil, forPath: path)
+                }
+            }
+        }
+    }
+
+    private func show(
+        _ rows: [ModelPickerPreparedOption],
+        references: [String: String],
+        signature: ModelPickerCatalogSignature
+    ) {
+        // An unchanged list is not written again: nothing redraws.
+        if preparedRows != rows { preparedRows = rows }
+        if removalReferences != references { removalReferences = references }
+        preparedRowsSignature = signature
+        guard presented else { return }
+        if headerVisible {
+            rowsVisibleCount = rows.count + 1
+        } else {
+            startEnterChoreography(rowCount: rows.count + 1)
+        }
+    }
+
+    /// The list's rows, read off the main thread. Guessed: each pack as its
+    /// folder looks (see `PackCheckMemo.guessing`), nothing kept. Checked:
+    /// every pack verified, weight-file headers included, and remembered.
+    private nonisolated static func pickerRows(
+        _ signature: ModelPickerCatalogSignature,
+        downloader: ModelDownloader,
+        guessing: Bool
+    ) async -> ([ModelPickerPreparedOption], [String: String]) {
+        await Task.detached(priority: .userInitiated) {
+            PackCheckMemo.$guessing.withValue(guessing) {
                 let rows = MTPLXModelOption.pickerCatalog(
                     customModels: signature.customModels,
                     currentModel: signature.currentModel,
@@ -1492,29 +1556,10 @@ struct ModelPickerOverlay: View, Equatable {
                         cacheRoot: cacheRoot
                     )
                 }
-                PackCheckMemo.save()
+                if !guessing { PackCheckMemo.save() }
                 return (rows, references)
-            }.value
-
-            guard !Task.isCancelled else { return }
-            // An unchanged list is not written again: nothing redraws.
-            if preparedRows != rows { preparedRows = rows }
-            if removalReferences != references { removalReferences = references }
-            preparedRowsSignature = signature
-            for row in rows {
-                if let report = row.localIntegrityReport {
-                    backend.setPackIntegrityReport(report, forPath: report.directory)
-                } else if let path = row.installedPath {
-                    backend.setPackIntegrityReport(nil, forPath: path)
-                }
             }
-            guard presented else { return }
-            if headerVisible {
-                rowsVisibleCount = rows.count + 1
-            } else {
-                startEnterChoreography(rowCount: rows.count + 1)
-            }
-        }
+        }.value
     }
 
     /// Once per app run, on the first open. The chip and memory come from
@@ -1631,6 +1676,9 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
                 at: effectiveInstalledPath,
                 expectedRepoID: expectedRepoID
             )
+        } else if PackCheckMemo.guessing {
+            // A guessed row reports no damage; the checked row does.
+            brokenReport = nil
         } else {
             brokenReport = option.localBrokenInstallReport(
                 in: modelLibrary,
@@ -1762,7 +1810,7 @@ struct ModelPickerSection: Identifiable, Equatable {
 /// Flat single-pass list items for `ScrollView > VStack > ForEach`, avoiding
 /// nested `ForEach` sibling tuples that can leave rows blank inside AppKit's
 /// scroll clip view on macOS 27.
-private enum ModelPickerListItem: Identifiable {
+enum ModelPickerListItem: Identifiable {
     case header(ModelPickerFamilyGroup)
     case row(ModelPickerSection.Entry, showDivider: Bool)
 
@@ -1773,6 +1821,13 @@ private enum ModelPickerListItem: Identifiable {
         case .row(let entry, _):
             return "row.\(entry.id)"
         }
+    }
+
+    /// The row of the model in use, where the list opens.
+    static func inUse(_ items: [ModelPickerListItem]) -> String? {
+        items.first { item in
+            if case .row(let entry, _) = item { entry.row.selected } else { false }
+        }?.id
     }
 
     static func flatten(

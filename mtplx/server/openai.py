@@ -72,6 +72,7 @@ from fastapi.responses import (
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr
 
 from mtplx import progress_heartbeat
+from mtplx import rehearsal as _rehearsal
 from mtplx.a3b_mtp_batch import (
     A3B_MTP_BATCH_MAX_CONTEXT_TOKENS,
     A3BMTPBatchCapacityError,
@@ -23049,6 +23050,9 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     """
     if _STREAM_ROWS.would_drop(record):
         return False
+    warming = getattr(state, "background_warmup", None)
+    if warming is not None and not record.get("warmup"):
+        warming.follow(int(record.get("context_len") or 0))
     record["mtplx_version"] = _mtplx_version
     if _RUNTIME_WHEEL_ID:
         record["runtime_wheel_sha256"] = _RUNTIME_WHEEL_ID
@@ -23074,6 +23078,16 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
         record.setdefault(
             "gqa_packed_kernel_bail_counts", dict(gqa_packed_bail_counts)
         )
+    except Exception:
+        pass
+    try:
+        # M1 and M2: a class of product this GPU refused is read once per row in every check of this request.
+        from ..kernels.one_read_rows import report as _one_read_rows
+
+        if one_read := _one_read_rows():
+            record["one_read_rows"] = one_read
+            if refused := len(one_read["refused"]):
+                record["decline_counters"] = {**(record.get("decline_counters") or {}), "one_read_rows_refused": refused}
     except Exception:
         pass
     try:
@@ -56243,6 +56257,42 @@ def _v3_memory_stop_http_exception(
     )
 
 
+_GROUP_REFUSAL_RETRY = {
+    "exceeds_total_budget": "never_at_this_limit",
+    "zero_admission_budget": "never_at_this_limit",
+    "live_memory_pressure": "after_other_apps_free_memory",
+}
+
+
+def _group_admission_refusal(refusal: Exception, prompt_tokens: int) -> HTTPException:
+    """The group scheduler's refusal, told like the single-stream admission's:
+    what does not fit, and whether waiting helps."""
+
+    detail: dict[str, Any] = {"error": "v3_scheduler_admission_refused", "message": str(refusal)}
+    reason = str(getattr(refusal, "reason", "") or "zero_admission_budget")
+    when = _GROUP_REFUSAL_RETRY.get(reason)
+    if when is not None:  # not a shutdown
+        told = getattr(refusal, "refusal", None)
+        numbers = getattr(refusal, "detail", None) or (told.to_dict() if told is not None else {})
+        need = int(numbers.get("required_bytes") or 0)
+        room = int(numbers.get("remaining_budget_bytes") or 0)
+        detail["code"] = "insufficient_memory"
+        detail["message"] = (
+            f"insufficient memory: this conversation ({prompt_tokens} tokens) needs "
+            f"{_gib_text(need)} beside the model, and there is room for {_gib_text(room)}. "
+            f"{_RETRY_SENTENCES[when]}"
+        )
+        detail["memory"] = {
+            "refusal_reason": reason,
+            "retry_when": when,
+            "retry_can_succeed": when != "never_at_this_limit",
+            "prompt_tokens": int(prompt_tokens),
+            "projected_bytes_after": need,
+            "limit_bytes": room,
+        }
+    return HTTPException(status_code=507, detail=detail)
+
+
 def _run_v3_scheduler_generation_dispatched(
     state: ServerState,
     prompt_ids: list[int],
@@ -56354,13 +56404,7 @@ def _run_v3_scheduler_generation_dispatched(
     try:
         fut = adapter.submit_request(spec)
     except (ZeroBudgetRefusalError, V3AdmissionRefusalError) as refusal_exc:
-        raise HTTPException(
-            status_code=507,
-            detail={
-                "error": "v3_scheduler_admission_refused",
-                "message": str(refusal_exc),
-            },
-        ) from refusal_exc
+        raise _group_admission_refusal(refusal_exc, len(prompt_ids)) from refusal_exc
 
     def _release_cancelled_v3_slot() -> None:
         """Schedule owner-thread drain of cancelled/failed slot KV/MTP state (zero cross-thread MLX)."""
@@ -56489,13 +56533,7 @@ def _run_v3_scheduler_generation_dispatched(
         _release_cancelled_v3_slot()
         raise
     except (ZeroBudgetRefusalError, V3AdmissionRefusalError) as refusal_exc:
-        raise HTTPException(
-            status_code=507,
-            detail={
-                "error": "v3_scheduler_admission_refused",
-                "message": str(refusal_exc),
-            },
-        ) from refusal_exc
+        raise _group_admission_refusal(refusal_exc, len(prompt_ids)) from refusal_exc
     except RuntimeError as rt_exc:
         if "cancelled" in str(rt_exc).lower():
             _release_cancelled_v3_slot()
@@ -58895,8 +58933,16 @@ def _warmup_ladder_contexts(state: Any) -> list[int]:
     return sorted(contexts)
 
 
+def _request_waiting(state: Any) -> bool:
+    """A request is in the server: from its arrival, before its prompt or picture is read."""
+
+    if int(getattr(state, "_http_active_generation_requests", 0) or 0) > 0:
+        return True
+    return _foreground_model_work_pending(state)
+
+
 class _ForegroundYield:
-    """Duck-typed cancel event that trips when foreground work is queued.
+    """Duck-typed cancel event that trips when a request has arrived.
 
     ``_run_generation`` only calls ``.is_set()`` on its ``cancel_event``,
     so this shim plugs warming generations into the existing
@@ -58907,10 +58953,13 @@ class _ForegroundYield:
 
     def __init__(self, state: Any) -> None:
         self._state = state
+        self._rehearsal = _rehearsal.active()
 
     def is_set(self) -> bool:
+        if self._rehearsal is not None and self._rehearsal.is_set():
+            return True
         try:
-            return _foreground_model_work_pending(self._state)
+            return _request_waiting(self._state)
         except BaseException:
             return False
 
@@ -59015,6 +59064,80 @@ def _run_sealed_warmup(
     return last_gen, sealed, native_cnt, attempts
 
 
+def _block_drafter_drafts(state: Any, runtime: Any) -> bool:
+    """Whether a lone answer on this server is drafted by the block drafter."""
+
+    bd_cache = getattr(runtime, "_mtplx_block_drafter_cache", None)
+    if isinstance(bd_cache, Mapping) and any(v is not None for v in bd_cache.values()):
+        return True
+    d2_status = getattr(runtime, "dflash2_status", None)
+    d2_off = isinstance(d2_status, Mapping) and d2_status.get("enabled") is False
+    if (
+        (isinstance(d2_status, Mapping) and d2_status.get("enabled") is True)
+        or (getattr(runtime, "dflash2", None) is not None and not d2_off)
+        or getattr(runtime, "block_drafter", None) is not None
+        or getattr(state, "block_drafter_active", False)
+    ):
+        return True
+    if not _drafter_choice_for_state(state, runtime).uses_block:
+        return False
+    from mtplx.block_draft.serve_loop import (
+        is_block_drafter_disabled_by_env,
+        resolve_block_drafter_path,
+    )
+
+    return (
+        not is_block_drafter_disabled_by_env()
+        and getattr(runtime, "block_drafter_refused", None) is None
+        and resolve_block_drafter_path(getattr(runtime, "model_path", None)) is not None
+    )
+
+
+def _rehearsal_sizes(state: Any) -> tuple[Callable[[int], int], tuple[int, ...]] | None:
+    """How the lane that drafts a lone answer here sizes its memory: the rows a chat of so
+    many tokens gets, and the sizes to rehearse. None: this lane has no rehearsal.
+
+    The sizes come in the order people meet them: a fresh chat, the 10 to 30 thousand
+    tokens a coding client opens with, then what a chat creeps up through.
+    """
+
+    runtime = getattr(state, "runtime", None)
+    try:
+        if _block_drafter_drafts(state, runtime):
+            from mtplx.block_draft.serve_loop import bank_rows
+
+            return bank_rows, (2048, 16384, 32768, 8192, 4096)
+        if (
+            getattr(runtime, "backend_id", None) == "nemochonk"
+            and getattr(runtime, "mtp_enabled", False)
+            and _effective_generation_mode(state, None) != "ar"
+        ):
+            from mtplx.graphbank import sparse_rows
+
+            return sparse_rows, (2048, 16384, 32768)
+    except Exception as exc:  # an odd runtime starts without rehearsals, never not at all
+        LOGGER.warning("No rehearsal on this server: %s", exc)
+    return None
+
+
+def _rehearsal_steps(state: Any, sizes: Sequence[int]) -> list[dict[str, Any]]:
+    """One rehearsal inside each of ``sizes`` that fits this server's window and memory."""
+
+    from mtplx.memory_plan import dense_kv_bytes_per_token_from_config
+    from mtplx.system_memory import read_system_memory
+
+    window = int(getattr(state, "context_window", 0) or 0)
+    row = int(dense_kv_bytes_per_token_from_config(getattr(state.runtime, "config", None)) or 65536)
+    reading = read_system_memory()
+    # The chat, its bank and the drafts' leftovers, out of a quarter of what is free now.
+    room = int(getattr(reading, "available_bytes", 0) or 0) // 4 if reading is not None else 1 << 40
+    return [
+        {"kind": "rehearsal", "rows": int(rows), "state": "pending", "elapsed_s": 0.0, "yields": 0}
+        for rows in sizes
+        if (window <= 0 or rows <= window) and 3 * rows * row <= room
+    ]
+
+
 def _prewarm_qwen4_draft_for_state(
     state: Any,
     *,
@@ -59036,36 +59159,8 @@ def _prewarm_qwen4_draft_for_state(
     )
     if spec_flag in ("off", "block-drafter"):
         return {"ran": False, "reason": f"speculation_{spec_flag}"}
-    bd_cache = getattr(runtime, "_mtplx_block_drafter_cache", None)
-    bd_cache_loaded = isinstance(bd_cache, Mapping) and any(
-        v is not None for v in bd_cache.values()
-    )
-    d2_status = getattr(runtime, "dflash2_status", None)
-    d2_active = (
-        isinstance(d2_status, Mapping) and d2_status.get("enabled") is True
-    ) or (
-        getattr(runtime, "dflash2", None) is not None
-        and not (isinstance(d2_status, Mapping) and d2_status.get("enabled") is False)
-    )
-    if spec_flag == "auto" and (
-        getattr(runtime, "block_drafter", None) is not None
-        or bd_cache_loaded
-        or d2_active
-        or getattr(state, "block_drafter_active", False)
-    ):
+    if spec_flag == "auto" and _block_drafter_drafts(state, runtime):
         return {"ran": False, "reason": "block_drafter_active"}
-    if spec_flag == "auto" and _drafter_choice_for_state(state, runtime).uses_block:
-        from mtplx.block_draft.serve_loop import (
-            is_block_drafter_disabled_by_env,
-            resolve_block_drafter_path,
-        )
-
-        if (
-            not is_block_drafter_disabled_by_env()
-            and getattr(runtime, "block_drafter_refused", None) is None
-            and resolve_block_drafter_path(getattr(runtime, "model_path", None)) is not None
-        ):
-            return {"ran": False, "reason": "block_drafter_active"}
     raw_depth = getattr(args, "depth", None)
     depth = max(1, int(2 if raw_depth is None else raw_depth))
     raw_temp = getattr(args, "temperature", None)
@@ -59101,6 +59196,26 @@ def _prewarm_qwen4_draft_for_state(
     )
 
 
+def _idle_generation(
+    state: Any, prompt_ids: list[int], *, max_tokens: int | None, chunk: int, seed: int = 0, vision_splice: Any = None
+) -> dict[str, Any]:
+    """An answer nobody asked for: it ends when a request arrives and is stored nowhere."""
+
+    return _run_generation(
+        state,
+        prompt_ids,
+        max_tokens=max_tokens,
+        temperature=state.args.temperature,
+        top_p=state.args.top_p,
+        top_k=state.args.top_k,
+        seed=int(seed),
+        request_observability={"warmup": True, "warmup_background": True},
+        cancel_event=_ForegroundYield(state),
+        prefill_chunk_tokens=chunk,
+        vision_splice=vision_splice,
+    )
+
+
 class _BackgroundWarmup:
     """Silent post-ready warming plan executed on the idle model lane.
 
@@ -59130,6 +59245,19 @@ class _BackgroundWarmup:
         # The packed verify pipelines are warmed before ready (_run_startup_warmup):
         # a compile here could not yield to the first request.
         self.steps: list[dict[str, Any]] = []
+        self._rows_of: Callable[[int], int] | None = None
+        if (rehearsed := _rehearsal_sizes(state)) is not None:
+            self._rows_of, sizes = rehearsed
+            self.steps += _rehearsal_steps(state, sizes)
+            if self.steps and _server_vision_spec(state) is not None:
+                # Its rounds run the same programs. What is new to it is the picture tower.
+                self.steps.append({**self.steps[0], "kind": "picture"})
+            if self.steps and status_host.get("first_size_proved"):  # before the ready line
+                self.steps[0]["state"] = "ok"
+        self.steps += [
+            {"kind": "lane", "name": s.name, "state": "pending", "elapsed_s": 0.0, "yields": 0}
+            for s in _rehearsal.STEPS
+        ]
         for ctx in _warmup_ladder_contexts(state):
             self.steps.append(
                 {
@@ -59176,9 +59304,14 @@ class _BackgroundWarmup:
     # the model; the deferral is a timer, never model work, and does not
     # consume the resubmit budget.
     IDLE_GRACE_S = 90.0
+    #: A rehearsal is a second of work, done once, and stops within a round. It waits out
+    #: the pauses in which a coding agent runs its tools, not those in which a person reads.
+    REHEARSAL_GRACE_S = 3.0
 
     @classmethod
-    def _idle_grace_s(cls) -> float:
+    def _idle_grace_s(cls, kind: str = "ladder") -> float:
+        if kind != "ladder":
+            return cls.REHEARSAL_GRACE_S
         raw = str(os.environ.get("MTPLX_WARMUP_IDLE_GRACE_S", "")).strip()
         if raw:
             try:
@@ -59205,7 +59338,7 @@ class _BackgroundWarmup:
         except BaseException:
             pass
         try:
-            return bool(_foreground_model_work_pending(state))
+            return bool(_request_waiting(state))
         except BaseException:
             return False
 
@@ -59252,10 +59385,12 @@ class _BackgroundWarmup:
             self._publish()
 
     def _run_step_inner(self, index: int) -> None:
+        while index < len(self.steps) and self.steps[index]["state"] == "ok":
+            index += 1
         if index >= len(self.steps):
             self._finish()
             return
-        grace = self._idle_grace_s()
+        grace = self._idle_grace_s(str(self.steps[index].get("kind")))
         busy = self._foreground_busy()
         quiet = 0.0 if busy else self._foreground_quiet_for_s()
         if busy or quiet < grace:
@@ -59279,7 +59414,26 @@ class _BackgroundWarmup:
         self._publish()
         started = time.perf_counter()
         yielded = False
-        if index == 0 and not self._draft_prewarm_done:
+        if step["kind"] != "ladder":
+            try:
+                step["proved"] = self._rehearse(step)
+                step["state"] = "ok" if step["proved"] else "incomplete"
+            except _StreamCancelled:
+                yielded = True
+            except BaseException as exc:
+                step["state"] = "failed"
+                step["error"] = f"{type(exc).__name__}: {exc}"
+            step["elapsed_s"] = round(float(step["elapsed_s"]) + time.perf_counter() - started, 3)
+            if yielded or (step["kind"] == "lane" and step["state"] == "incomplete" and self._foreground_busy()):
+                # A request came. What was proved stays proved; the rest waits for the next pause.
+                step["state"], step["yields"] = "yielded", int(step["yields"]) + 1
+                self._publish()
+                self.submit(index)
+                return
+            self._publish()
+            self.submit(index + 1) if index + 1 < len(self.steps) else self._finish()
+            return
+        if not self._draft_prewarm_done:
             try:
                 dp_res = _prewarm_qwen4_draft_for_state(
                     self.state,
@@ -59349,6 +59503,46 @@ class _BackgroundWarmup:
         else:
             self._finish()
 
+    def follow(self, tokens: int) -> None:
+        """A chat has reached ``tokens``: prove the sizes it is in and grows into next."""
+
+        if self._rows_of is None:
+            return
+        here = self._rows_of(int(tokens))
+        known = {step["rows"] for step in self.steps if step["kind"] == "rehearsal"}
+        sizes = [rows for rows in (here, self._rows_of(here)) if rows not in known]
+        ahead = _rehearsal_steps(self.state, sizes) if sizes else []
+        self.steps += ahead
+        if ahead and self.state_label in ("done", "abandoned_busy"):
+            self.state_label = "running"
+            self.submit(len(self.steps) - len(ahead))
+
+    def _rehearse(self, step: dict[str, Any]) -> bool:
+        """Run one rehearsal on the model's thread. True when all it wanted is proved."""
+
+        stop = _ForegroundYield(self.state)
+        if step["kind"] == "lane":
+            lane = next(s for s in _rehearsal.STEPS if s.name == step["name"])
+            return bool(lane.run(self.state, stop.is_set))
+        prompt, splice = _rehearsal.invented_tokens(16), None
+        if step["kind"] == "picture":
+            spec = _server_vision_spec(self.state)
+            picture = [spec.vision_start_token_id, spec.image_token_id, spec.vision_end_token_id]
+            prompt, splice = _materialize_vision_splice(
+                self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:]]
+            )
+        # As long as a chat gets before it opens on the next size.
+        rows = int(step["rows"])
+        with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1100)) as rehearsal:
+            generated = _idle_generation(
+                self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice
+            )
+        step["rounds"] = (generated.get("stats") or {}).get("verify_calls")
+        if rehearsal.context and not rehearsal.held:
+            step["error"] = "this model's memory cannot be laid out for a longer chat"
+            return False
+        return rehearsal.walk is not None and rehearsal.walk.proved
+
     # Warming prefills must yield to real traffic quickly: the
     # foreground-yield abort only fires once per prefill chunk, and the
     # serve-wide 2048-token chunk holds the model lock ~3s per chunk on
@@ -59387,17 +59581,8 @@ class _BackgroundWarmup:
             if max_tokens is None
             else int(max_tokens)
         )
-        return _run_generation(
-            self.state,
-            prompt_ids,
-            max_tokens=ladder_max_tokens,
-            temperature=self.state.args.temperature,
-            top_p=self.state.args.top_p,
-            top_k=self.state.args.top_k,
-            seed=int(seed),
-            request_observability={"warmup": True, "warmup_background": True},
-            cancel_event=_ForegroundYield(self.state),
-            prefill_chunk_tokens=self._warmup_prefill_chunk_tokens(),
+        return _idle_generation(
+            self.state, prompt_ids, max_tokens=ladder_max_tokens, chunk=self._warmup_prefill_chunk_tokens(), seed=seed
         )
 
     def _finish(self, abandoned: bool = False) -> None:
@@ -59427,6 +59612,11 @@ class _BackgroundWarmup:
                                 key: step.get(key)
                                 for key in (
                                     "kind",
+                                    "name",
+                                    "rows",
+                                    "rounds",
+                                    "yields",
+                                    "error",
                                     "context",
                                     "state",
                                     "sealed",
@@ -59510,6 +59700,12 @@ def _prewarm_gqa_packed_pipelines() -> bool:
         return False
 
 
+#: Enough to prove what a first answer runs on, so that a message sent the moment the
+#: server is ready finds it (1.6 s on an M5 Max). The first start after an update builds its
+#: kernels too: it stops here and goes on while idle.
+START_REHEARSAL_S = 2.0
+
+
 def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
     warmup_tokens = int(getattr(state.args, "warmup_tokens", 0) or 0)
     status: dict[str, Any] = {
@@ -59527,20 +59723,27 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
     warmup_heartbeat = _startup_heartbeat("warmup still running", interval_s=5.0)
     try:
         prompt_ids = _encode_prompt(state.runtime.tokenizer, "MTPLX warmup.")
-        generated = _submit_foreground_model_work(
-            state,
-            lambda: _run_generation(
-                state,
-                prompt_ids,
-                max_tokens=warmup_tokens,
-                temperature=state.args.temperature,
-                top_p=state.args.top_p,
-                top_k=state.args.top_k,
-                seed=0,
-                request_observability={"warmup": True},
-            ),
-            batch_key="startup.warmup",
-        ).result()
+        rehearse = _rehearsal_sizes(state) is not None
+
+        def warm() -> dict[str, Any]:
+            # With the block drafter and on Nano the work goes into the programs a first
+            # answer runs on; the idle server proves the rest.
+            with _rehearsal.rehearsing(0, seconds=START_REHEARSAL_S) if rehearse else nullcontext() as guard:
+                made = _run_generation(
+                    state,
+                    prompt_ids,
+                    max_tokens=None if rehearse else warmup_tokens,
+                    temperature=state.args.temperature,
+                    top_p=state.args.top_p,
+                    top_k=state.args.top_k,
+                    seed=0,
+                    request_observability={"warmup": True},
+                    cancel_event=guard,
+                )
+            status["first_size_proved"] = bool(rehearse and guard.walk is not None and guard.walk.proved)
+            return made
+
+        generated = _submit_foreground_model_work(state, warm, batch_key="startup.warmup").result()
     except BaseException as exc:
         status.update(
             {
@@ -59588,7 +59791,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
             # the server accepts requests — so /health readers never race a
             # dict insert; steps replace the value atomically as they run.
             try:
-                warming = _BackgroundWarmup(state, status, prompt_ids)
+                warming = state.background_warmup = _BackgroundWarmup(state, status, prompt_ids)
                 status["extended"] = {
                     "mode": "background",
                     "steps_planned": len(warming.steps),
@@ -59655,9 +59858,9 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
             extended["elapsed_s"] = round(time.perf_counter() - extended_started, 3)
             status["extended"] = extended
         status["elapsed_s"] = time.perf_counter() - started
-    tok_s = status.get("tok_s")
-    tok_s_text = "unknown tok/s" if tok_s is None else f"{float(tok_s):.2f} tok/s"
-    _startup_line(f"[6/6] Warmup complete in {status['elapsed_s']:.1f}s ({tok_s_text})")
+    tok_s = None if rehearse else status.get("tok_s")  # a rehearsal's rounds are no speed
+    speed = "" if tok_s is None else f" ({float(tok_s):.2f} tok/s)"
+    _startup_line(f"[6/6] Warmup complete in {status['elapsed_s']:.1f}s{speed}")
     return status
 
 

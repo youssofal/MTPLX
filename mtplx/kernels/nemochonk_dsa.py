@@ -12,8 +12,8 @@ with zero full-history BF16 KV expansion and zero global atomics:
   - :func:`dsa_indexer_q_quant` : Per-head UE8M0 FP8 Q quant + scaled head weights.
   - :func:`dsa_indexer_k_norm_quant` : Fused K LayerNorm + FP8 quant -> ``[T, 132]`` uint8.
   - :func:`dsa_kv_fp8_quant` : Fused K/V group-128 FP8 quant -> ``[T, 528]`` uint8.
-  - :func:`dsa_indexer_scores` : Tiled ``H=4 d=128`` FP8 Lightning indexer w/ early causal skip.
-  - :func:`dsa_topk_select` : Atomic-free exact radix ``topk=2048`` selection.
+  - :func:`dsa_indexer_scores` : ``H=4 d=128`` FP8 Lightning indexer over the live rows only.
+  - :func:`dsa_topk_select` : Atomic-free exact radix ``topk=2048`` selection, split over every core on long rows.
   - :func:`dsa_indexer_select_topk` : Q-tiled streaming top-k selection (bounded workspace).
   - :func:`dsa_sparse_mqa_decode` : ``16:1 d=256`` NoPE sparse/dense MQA decode + lock-free split-KV.
   - :func:`dsa_sparse_mqa_prefill` : Dual-path MMA prefill (M5 Metal 4.0 MPP + M1-M4 SIMD).
@@ -56,6 +56,8 @@ KV_FP8_ROW_BYTES = 528
 IDX_FP8_ROW_BYTES = 132
 DSA_BYTES_PER_LAYER_PER_TOKEN = KV_FP8_ROW_BYTES + IDX_FP8_ROW_BYTES  # 660 B -> 5,280 B for 8L
 INDEXER_Q_TILE_DEFAULT = 512
+_SCORE_STRIPES = 4096  # kScoreStripes in nemochonk_dsa.metal
+_TOPK_STRIPES = 256  # kTopkStripes in nemochonk_dsa.metal
 
 _PKG_V3_SHADER_DIR = Path(__file__).resolve().parents[1] / "native" / "kernels" / "v3"
 _V3_SHADER_DIR = (
@@ -64,6 +66,10 @@ _V3_SHADER_DIR = (
     else Path(__file__).resolve().parents[2] / "native" / "kernels" / "v3"
 )
 _STANDALONE_MARKER = "// --- MTPLX_STANDALONE_ENTRY_POINTS ---"
+
+# Up to four lists of history, multiplying every query with every row is less work on tensor
+# units than fetching each query's own 2,048 rows.
+_SHARED_MAX_ROWS = 8192
 
 _ROUTE_COUNTERS: dict[str, int] = {
     "dsa_layernorm": 0,
@@ -77,6 +83,7 @@ _ROUTE_COUNTERS: dict[str, int] = {
     "dsa_sparse_mqa_decode_splitk": 0,
     "dsa_sparse_mqa_prefill_mpp": 0,
     "dsa_sparse_mqa_prefill_simd": 0,
+    "dsa_shared_attend": 0,
 }
 
 
@@ -326,22 +333,23 @@ def _kernel_dsa_indexer_scores():
         output_names=["scores_out"],
         header=_load_dsa_header(True),
         source="""
-          threadgroup nemochonk_dsa::DsaIndexerTgStorage tg;
-          nemochonk_dsa::DsaIndexerScoresDesc desc;
-          desc.Q = params[0];
-          desc.kv_len = params[1];
-          desc.n_heads = params[2];
-          desc.head_dim = params[3];
-          desc.k_block = params[4];
-          desc._pad0 = 0u;
-          nemochonk_dsa::dsa_indexer_scores_impl(
-              tg, q_fp8, weights_scaled, k_idx_cache, q_positions, scores_out, desc,
-              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
-              thread_index_in_threadgroup,
+          nemochonk_dsa::DsaIndexerScoresDesc desc = {params[0], params[1], params[2], 0u};
+          nemochonk_dsa::dsa_indexer_scores_impl<ROWS>(
+              q_fp8, weights_scaled, k_idx_cache, q_positions, scores_out, desc,
+              threadgroup_position_in_grid.xy,
               simdgroup_index_in_threadgroup,
               thread_index_in_simdgroup);
         """,
     )
+
+
+_TOPK_DESC = """
+          nemochonk_dsa::DsaTopkDesc desc;
+          desc.Q = params[0];
+          desc.kv_len = params[1];
+          desc.topk = params[2];
+          desc.score_stride = params[3];
+"""
 
 
 @lru_cache(maxsize=1)
@@ -351,96 +359,30 @@ def _kernel_dsa_topk_select():
         input_names=["scores", "q_positions", "params"],
         output_names=["topk_indices"],
         header=_load_dsa_header(True),
-        source="""
+        source=_TOPK_DESC + """
           threadgroup nemochonk_dsa::DsaTopkTgStorage tg;
-          nemochonk_dsa::DsaTopkDesc desc;
-          desc.Q = params[0];
-          desc.kv_len = params[1];
-          desc.topk = params[2];
-          desc.score_stride = params[3];
           nemochonk_dsa::dsa_topk_select_impl(
               tg, scores, q_positions, topk_indices, desc,
               threadgroup_position_in_grid.x,
               thread_index_in_threadgroup,
               simdgroup_index_in_threadgroup,
-              thread_index_in_simdgroup, params[4] > 1u);
+              thread_index_in_simdgroup);
         """,
     )
 
 
 @lru_cache(maxsize=1)
-def _kernel_dsa_topk_part_hist():
+def _kernel_dsa_topk_bracket():
     return mx.fast.metal_kernel(
-        name="nc_dsa_topk_part_hist",
-        input_names=["scores", "q_positions", "state_in", "params"],
-        output_names=["part_hist"],
+        name="nc_dsa_topk_bracket",
+        input_names=["scores", "q_positions", "params"],
+        output_names=["bracket"],
         header=_load_dsa_header(True),
-        source="""
-          threadgroup nemochonk_dsa::DsaTopkPartHistTgStorage tg;
-          nemochonk_dsa::DsaTopkPartDesc desc;
-          desc.Q = params[0];
-          desc.kv_len = params[1];
-          desc.topk = params[2];
-          desc.score_stride = params[3];
-          desc.split_k = params[4];
-          desc.shift = params[5];
-          desc.num_bins = params[6];
-          desc.is_first_pass = params[7];
-          nemochonk_dsa::dsa_topk_part_hist_impl(
-              tg, scores, q_positions, state_in, part_hist, desc,
-              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
-              thread_index_in_threadgroup);
-        """,
-    )
-
-
-@lru_cache(maxsize=1)
-def _kernel_dsa_topk_reduce_pass():
-    return mx.fast.metal_kernel(
-        name="nc_dsa_topk_reduce_pass",
-        input_names=["part_hist", "state_in", "params"],
-        output_names=["state_out"],
-        header=_load_dsa_header(True),
-        source="""
-          threadgroup nemochonk_dsa::DsaTopkReduceTgStorage tg;
-          nemochonk_dsa::DsaTopkPartDesc desc;
-          desc.Q = params[0];
-          desc.kv_len = params[1];
-          desc.topk = params[2];
-          desc.score_stride = params[3];
-          desc.split_k = params[4];
-          desc.shift = params[5];
-          desc.num_bins = params[6];
-          desc.is_first_pass = params[7];
-          nemochonk_dsa::dsa_topk_reduce_pass_impl(
-              tg, part_hist, state_in, state_out, desc,
+        source=_TOPK_DESC + """
+          threadgroup nemochonk_dsa::DsaTopkBracketTgStorage tg;
+          nemochonk_dsa::dsa_topk_bracket_impl(
+              tg, scores, q_positions, bracket, desc,
               threadgroup_position_in_grid.x,
-              thread_index_in_threadgroup);
-        """,
-    )
-
-
-@lru_cache(maxsize=1)
-def _kernel_dsa_topk_part_count():
-    return mx.fast.metal_kernel(
-        name="nc_dsa_topk_part_count",
-        input_names=["scores", "q_positions", "state_in", "params"],
-        output_names=["part_gt", "part_eq"],
-        header=_load_dsa_header(True),
-        source="""
-          threadgroup nemochonk_dsa::DsaTopkPartGatherTgStorage tg;
-          nemochonk_dsa::DsaTopkPartDesc desc;
-          desc.Q = params[0];
-          desc.kv_len = params[1];
-          desc.topk = params[2];
-          desc.score_stride = params[3];
-          desc.split_k = params[4];
-          desc.shift = 0u;
-          desc.num_bins = 0u;
-          desc.is_first_pass = 0u;
-          nemochonk_dsa::dsa_topk_part_count_impl(
-              tg, scores, q_positions, state_in, part_gt, part_eq, desc,
-              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
               thread_index_in_threadgroup,
               simdgroup_index_in_threadgroup,
               thread_index_in_simdgroup);
@@ -449,29 +391,50 @@ def _kernel_dsa_topk_part_count():
 
 
 @lru_cache(maxsize=1)
-def _kernel_dsa_topk_part_gather():
+def _kernel_dsa_topk_collect():
     return mx.fast.metal_kernel(
-        name="nc_dsa_topk_part_gather",
-        input_names=["scores", "q_positions", "state_in", "part_gt", "part_eq", "params"],
+        name="nc_dsa_topk_collect",
+        input_names=["scores", "q_positions", "bracket", "params"],
+        output_names=["tally", "listed"],
+        header=_load_dsa_header(True),
+        source=_TOPK_DESC + """
+          nemochonk_dsa::dsa_topk_collect_impl(
+              scores, q_positions, bracket, tally, listed, desc,
+              threadgroup_position_in_grid.xy, thread_index_in_simdgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_dsa_topk_cut():
+    return mx.fast.metal_kernel(
+        name="nc_dsa_topk_cut",
+        input_names=["scores", "q_positions", "bracket", "tally", "listed", "params"],
+        output_names=["cuts", "slots"],
+        header=_load_dsa_header(True),
+        source=_TOPK_DESC + """
+          threadgroup nemochonk_dsa::DsaTopkCutTgStorage tg;
+          nemochonk_dsa::dsa_topk_cut_impl(
+              tg, scores, q_positions, bracket, tally, listed, cuts, slots, desc,
+              threadgroup_position_in_grid.x,
+              thread_index_in_threadgroup,
+              simdgroup_index_in_threadgroup,
+              thread_index_in_simdgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_dsa_topk_place():
+    return mx.fast.metal_kernel(
+        name="nc_dsa_topk_place",
+        input_names=["scores", "q_positions", "cuts", "slots", "params"],
         output_names=["topk_indices"],
         header=_load_dsa_header(True),
-        source="""
-          threadgroup nemochonk_dsa::DsaTopkPartGatherTgStorage tg;
-          nemochonk_dsa::DsaTopkPartDesc desc;
-          desc.Q = params[0];
-          desc.kv_len = params[1];
-          desc.topk = params[2];
-          desc.score_stride = params[3];
-          desc.split_k = params[4];
-          desc.shift = 0u;
-          desc.num_bins = 0u;
-          desc.is_first_pass = 0u;
-          nemochonk_dsa::dsa_topk_part_gather_impl(
-              tg, scores, q_positions, state_in, part_gt, part_eq, topk_indices, desc,
-              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
-              thread_index_in_threadgroup,
-              simdgroup_index_in_threadgroup,
-              thread_index_in_simdgroup);
+        source=_TOPK_DESC + """
+          nemochonk_dsa::dsa_topk_place_impl(
+              scores, q_positions, cuts, slots, topk_indices, desc,
+              threadgroup_position_in_grid.xy, thread_index_in_simdgroup);
         """,
     )
 
@@ -560,6 +523,52 @@ def _kernel_dsa_mqa_prefill(force_simd: bool):
               thread_index_in_threadgroup,
               simdgroup_index_in_threadgroup,
               thread_index_in_simdgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_dsa_unpack_rows():
+    return mx.fast.metal_kernel(
+        name="nc_dsa_unpack_rows",
+        input_names=["cache", "size"],
+        output_names=["out"],
+        header=_load_dsa_header(True),
+        source="""
+          nemochonk_dsa::dsa_unpack_rows_impl(
+              cache, out, size[0], threadgroup_position_in_grid.x, thread_index_in_simdgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_dsa_allowed_rows():
+    return mx.fast.metal_kernel(
+        name="nc_dsa_allowed_rows",
+        input_names=["picks", "positions", "size"],
+        output_names=["out"],
+        header=_load_dsa_header(True),
+        source=f"""
+          threadgroup atomic_uint bits[{_SHARED_MAX_ROWS // 32}];
+          nemochonk_dsa::dsa_allowed_rows_impl<LISTED>(
+              bits, picks, positions, out, size[2], size[0], size[1],
+              threadgroup_position_in_grid.x, thread_index_in_threadgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_dsa_shared_attend():
+    return mx.fast.metal_kernel(
+        name="nc_dsa_shared_attend",
+        input_names=["q", "kv", "allowed", "size"],
+        output_names=["out"],
+        header=_load_dsa_header(False),
+        source="""
+          threadgroup nemochonk_dsa::DsaSharedTgStorage tg;
+          nemochonk_dsa::dsa_shared_attend_impl(
+              tg, q, kv, allowed, out, size[0], size[1], as_type<float>(uint(SCALE)),
+              threadgroup_position_in_grid.xy, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         """,
     )
 
@@ -715,6 +724,31 @@ def dsa_prepare_qkv(
     return q.view(qkv.dtype), rows, positions, next_offset
 
 
+def _causal_scores(
+    q_fp8: mx.array, weights_scaled: mx.array, k_idx_cache: mx.array, q_positions: mx.array, kv_len: int
+) -> mx.array:
+    """Indexer scores ``[Q, kv_len]``. Entries past each query's own position are left unwritten."""
+    Q = int(q_fp8.shape[0])
+    rows = Q if Q <= 6 else 4  # what one simdgroup holds in registers without spilling
+    min_keys = 8 if Q < 32 else 32  # few rows need many simdgroups, many rows need little setup
+    scores = _kernel_dsa_indexer_scores()(
+        inputs=[
+            q_fp8,
+            weights_scaled if weights_scaled.dtype == mx.float32 else weights_scaled.astype(mx.float32),
+            k_idx_cache,
+            q_positions.reshape(Q) if q_positions.dtype == mx.int32 else q_positions.reshape(Q).astype(mx.int32),
+            mx.array([Q, kv_len, min_keys], dtype=mx.uint32),
+        ],
+        template=[("ROWS", rows)],
+        grid=(_SCORE_STRIPES * 32, -(-Q // rows), 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(Q, kv_len)],
+        output_dtypes=[mx.float32],
+    )[0]
+    _ROUTE_COUNTERS["dsa_indexer_scores"] += 1
+    return scores
+
+
 def dsa_indexer_scores(
     q_fp8: mx.array,
     weights_scaled: mx.array,
@@ -722,9 +756,8 @@ def dsa_indexer_scores(
     q_positions: mx.array,
     *,
     kv_len: Optional[int] = None,
-    k_block: int = 64,
 ) -> mx.array:
-    """Compute tiled H=4 d=128 FP8 Lightning indexer causal scores ``[Q, kv_len]``."""
+    """Causal H=4 d=128 FP8 Lightning indexer scores ``[Q, kv_len]``, ``-inf`` past each query."""
     if q_fp8.dtype != mx.uint8:
         raise TypeError(f"Expected uint8 q_fp8, got {q_fp8.dtype}")
     if q_fp8.ndim != 3 or int(q_fp8.shape[1]) != 4 or int(q_fp8.shape[2]) != 128:
@@ -736,25 +769,9 @@ def dsa_indexer_scores(
     eff_kv = _validate_kv_len(physical_rows, kv_len, name="k_idx_cache")
     if Q == 0 or eff_kv == 0:
         return mx.zeros((Q, eff_kv), dtype=mx.float32)
-    kb = max(16, int(k_block))
-    params = mx.array([Q, eff_kv, 4, 128, kb], dtype=mx.uint32)
-    k_tgs = (eff_kv + kb - 1) // kb
-    q_tgs = (Q + 7) // 8
-    scores = _kernel_dsa_indexer_scores()(
-        inputs=[
-            q_fp8,
-            weights_scaled if weights_scaled.dtype == mx.float32 else weights_scaled.astype(mx.float32),
-            k_idx_cache,
-            q_positions.reshape(Q) if q_positions.dtype == mx.int32 else q_positions.reshape(Q).astype(mx.int32),
-            params,
-        ],
-        grid=(k_tgs * 128, q_tgs, 1),
-        threadgroup=(128, 1, 1),
-        output_shapes=[(Q, eff_kv)],
-        output_dtypes=[mx.float32],
-    )[0]
-    _ROUTE_COUNTERS["dsa_indexer_scores"] += 1
-    return scores
+    scores = _causal_scores(q_fp8, weights_scaled, k_idx_cache, q_positions, eff_kv)
+    seen = mx.arange(eff_kv, dtype=mx.int32) <= q_positions.reshape(Q, 1).astype(mx.int32)
+    return mx.where(seen, scores, mx.array(-mx.inf, dtype=mx.float32))
 
 
 def dsa_topk_select(
@@ -763,13 +780,14 @@ def dsa_topk_select(
     *,
     topk: int = 2048,
     kv_len: Optional[int] = None,
-    split_k: Optional[int] = None,
+    split: Optional[bool] = None,
 ) -> mx.array:
     """Exact radix top-k selection ``[Q, topk]`` (int32), 100% atomic-free.
 
-    Short rows and wide prefills select and gather in one launch. For longer
-    decode/verify rows the stable gather runs in parallel partitions. Above
-    64K the threshold search itself also splits across threadgroups.
+    Short rows select and gather in one launch, one group per row. Long rows are
+    split over every core and each score is read twice: past 4,096 keys for the few
+    rows of a draft or a verify, past 12,288 for the many rows of a prefill.
+    ``split`` forces either route; both return the same indices in the same order.
     """
     if scores.ndim != 2:
         raise ValueError(f"Expected 2D scores [Q, score_stride], got {scores.shape}")
@@ -787,71 +805,49 @@ def dsa_topk_select(
         if q_positions.dtype == mx.int32
         else q_positions.reshape(Q).astype(mx.int32)
     )
-
-    if split_k is not None:
-        eff_split = max(1, min(32, int(split_k)))
-    elif Q < 32 and eff_kv > 4096 and eff_kv > k_val:
-        eff_split = min(32, max(2, (eff_kv + 2047) // 2048))
-    else:
-        eff_split = 1
-
-    if eff_kv <= k_val:
-        eff_split = 1
-    params = mx.array([Q, eff_kv, k_val, score_stride, eff_split], dtype=mx.uint32)
-    if eff_split == 1 or eff_kv <= 65536:
-        # One group per row through 64K (at most 256 keys per lane).
-        # For split gathers, emit the same four-word state as the last radix pass.
-        selected = _kernel_dsa_topk_select()(
+    params = mx.array([Q, eff_kv, k_val, score_stride], dtype=mx.uint32)
+    _ROUTE_COUNTERS["dsa_topk_select"] += 1
+    if split is None:
+        # One group per row leaves most cores idle when rows are few, and reads each
+        # score up to eight times, which many rows only notice once they are long.
+        split = eff_kv > (4096 if Q < 32 else 12288)
+    if not split or eff_kv <= k_val:
+        return _kernel_dsa_topk_select()(
             inputs=[scores_f32, q_pos_i32, params],
             grid=(Q * 256, 1, 1),
             threadgroup=(256, 1, 1),
-            output_shapes=[(Q, k_val if eff_split == 1 else 4)],
+            output_shapes=[(Q, k_val)],
             output_dtypes=[mx.int32],
         )[0]
-        if eff_split == 1:
-            _ROUTE_COUNTERS["dsa_topk_select"] += 1
-            return selected
-        state = selected.view(mx.uint32)
-    else:
-        state = mx.zeros((Q, 4), dtype=mx.uint32)
-        for pass_idx, shift in enumerate((24, 16, 8, 0)):
-            num_bins = 256
-            p_arr = mx.array(
-                [Q, eff_kv, k_val, score_stride, eff_split, shift, num_bins, 1 if pass_idx == 0 else 0],
-                dtype=mx.uint32,
-            )
-            part_hist = _kernel_dsa_topk_part_hist()(
-                inputs=[scores_f32, q_pos_i32, state, p_arr],
-                grid=(eff_split * 32, Q, 1),
-                threadgroup=(32, 1, 1),
-                output_shapes=[(Q, eff_split, num_bins)],
-                output_dtypes=[mx.uint32],
-            )[0]
-            state = _kernel_dsa_topk_reduce_pass()(
-                inputs=[part_hist, state, p_arr],
-                grid=(Q * 256, 1, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[(Q, 4)],
-                output_dtypes=[mx.uint32],
-            )[0]
 
-    part_gt, part_eq = _kernel_dsa_topk_part_count()(
-        inputs=[scores_f32, q_pos_i32, state, params],
-        grid=(eff_split * 256, Q, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(Q, eff_split), (Q, eff_split)],
+    _ROUTE_COUNTERS["dsa_topk_select_multi_tg"] += 1
+    rows = dict(grid=(Q * 256, 1, 1), threadgroup=(256, 1, 1))
+    stripes = dict(grid=(_TOPK_STRIPES * 32, Q, 1), threadgroup=(32, 1, 1))
+    stripe_len = 32 * -(-eff_kv // (32 * _TOPK_STRIPES))
+    bracket = _kernel_dsa_topk_bracket()(
+        inputs=[scores_f32, q_pos_i32, params],
+        output_shapes=[(max(Q, 4), 2)],  # under 8 values MLX binds it differently: a second shader build
+        output_dtypes=[mx.uint32],
+        **rows,
+    )[0]
+    tally, listed = _kernel_dsa_topk_collect()(
+        inputs=[scores_f32, q_pos_i32, bracket, params],
+        output_shapes=[(Q, _TOPK_STRIPES, 4), (Q, _TOPK_STRIPES, stripe_len)],
         output_dtypes=[mx.uint32, mx.uint32],
+        **stripes,
     )
-    indices = _kernel_dsa_topk_part_gather()(
-        inputs=[scores_f32, q_pos_i32, state, part_gt, part_eq, params],
-        grid=(eff_split * 256, Q, 1),
-        threadgroup=(256, 1, 1),
+    cuts, slots = _kernel_dsa_topk_cut()(
+        inputs=[scores_f32, q_pos_i32, bracket, tally, listed, params],
+        output_shapes=[(Q,), (Q, _TOPK_STRIPES, 2)],
+        output_dtypes=[mx.uint32, mx.uint32],
+        **rows,
+    )
+    return _kernel_dsa_topk_place()(
+        inputs=[scores_f32, q_pos_i32, cuts, slots, params],
         output_shapes=[(Q, k_val)],
         output_dtypes=[mx.int32],
+        **stripes,
     )[0]
-    _ROUTE_COUNTERS["dsa_topk_select"] += 1
-    _ROUTE_COUNTERS["dsa_topk_select_multi_tg"] += 1
-    return indices
 
 
 def dsa_indexer_select_topk(
@@ -863,9 +859,8 @@ def dsa_indexer_select_topk(
     kv_len: Optional[int] = None,
     topk: int = 2048,
     q_tile: int = INDEXER_Q_TILE_DEFAULT,
-    k_block: int = 64,
 ) -> mx.array:
-    """Stream FP8 indexer scoring + exact top-k in bounded Q-tiles (<= 32 MB workspace)."""
+    """Stream FP8 indexer scoring + exact top-k in Q-tiles of at most 32 MB of scores."""
     if q_fp8.dtype != mx.uint8:
         raise TypeError(f"Expected uint8 q_fp8, got {q_fp8.dtype}")
     if q_fp8.ndim != 3 or int(q_fp8.shape[1]) != 4 or int(q_fp8.shape[2]) != 128:
@@ -894,21 +889,18 @@ def dsa_indexer_select_topk(
     max_q_for_mem = max(1, (8 * 1024 * 1024) // max(1, eff_kv))
     chunk = min(int(q_tile), max_q_for_mem, Q)
     if chunk >= Q:
-        scores = dsa_indexer_scores(
-            q_fp8, weights_scaled, k_idx_cache, q_positions, kv_len=eff_kv, k_block=k_block
-        )
+        scores = _causal_scores(q_fp8, weights_scaled, k_idx_cache, q_positions, eff_kv)
         return dsa_topk_select(scores, q_positions, topk=k_val, kv_len=eff_kv)
 
     parts: list[mx.array] = []
     for start in range(0, Q, chunk):
         end = min(Q, start + chunk)
-        sc = dsa_indexer_scores(
+        sc = _causal_scores(
             q_fp8[start:end],
             weights_scaled[start:end],
             k_idx_cache,
             q_positions[start:end],
-            kv_len=eff_kv,
-            k_block=k_block,
+            eff_kv,
         )
         parts.append(dsa_topk_select(sc, q_positions[start:end], topk=k_val, kv_len=eff_kv))
     return mx.concatenate(parts, axis=0)
@@ -1029,6 +1021,36 @@ def dsa_sparse_mqa_decode(
     return out_u16.view(dtype)
 
 
+def _shared_attend(
+    q: mx.array, kv_cache: mx.array, positions: mx.array, picks: Optional[mx.array], kv_len: int, scale: float
+) -> mx.array:
+    """The rows each query picked, read once for 32 queries (Impl 10 of the shader)."""
+    Q, missing = int(q.shape[0]), -int(q.shape[0]) % 32
+    rows = (kv_len + 127) // 128 * 128
+    words = rows // 32
+    size = mx.array([kv_len, words, 0 if picks is None else int(picks.shape[1])], dtype=mx.uint32)
+    kv = _kernel_dsa_unpack_rows()(
+        inputs=[kv_cache, size], grid=(rows * 32, 1, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(rows, 512)], output_dtypes=[mx.uint16],
+    )[0]
+    allowed = _kernel_dsa_allowed_rows()(
+        inputs=[mx.zeros((8,), dtype=mx.int32) if picks is None else picks, positions, size],
+        template=[("LISTED", picks is not None)],
+        grid=(Q * 64, 1, 1), threadgroup=(64, 1, 1), output_shapes=[(Q, words)], output_dtypes=[mx.uint32],
+    )[0]
+    if missing:
+        q = mx.concatenate([q, mx.zeros((missing, *q.shape[1:]), dtype=q.dtype)])
+        allowed = mx.concatenate([allowed, mx.zeros((missing, words), dtype=mx.uint32)])
+    out = _kernel_dsa_shared_attend()(
+        inputs=[q, kv.view(mx.bfloat16), allowed, size],
+        template=[("SCALE", _float_to_u32(scale))],
+        grid=((Q + missing) // 32 * 128, 16, 1), threadgroup=(128, 1, 1),
+        output_shapes=[q.shape], output_dtypes=[mx.uint16],
+    )[0]
+    _ROUTE_COUNTERS["dsa_shared_attend"] += 1
+    return out[:Q].view(q.dtype)
+
+
 def dsa_sparse_mqa_prefill(
     q: mx.array,
     kv_cache: mx.array,
@@ -1062,6 +1084,11 @@ def dsa_sparse_mqa_prefill(
     if Q == 0 or eff_kv == 0 or (use_topk and topk == 0):
         return mx.zeros((Q, Hq, D), dtype=dtype)
     sm_scale = (1.0 / math.sqrt(float(D))) if softmax_scale is None else float(softmax_scale)
+    want_mpp = nax_detect.nax_available() if use_mpp is None else bool(use_mpp)
+    q_positions = q_positions.reshape(Q).astype(mx.int32)
+    if want_mpp and kv_is_fp8 and eff_kv <= _SHARED_MAX_ROWS:
+        picks = topk_indices.astype(mx.int32) if use_topk else None
+        return _shared_attend(q, kv_cache, q_positions, picks, eff_kv, sm_scale)
 
     if kv_is_fp8:
         kv_fp8_buf = kv_cache
@@ -1079,7 +1106,6 @@ def dsa_sparse_mqa_prefill(
         if use_topk
         else mx.zeros((1,), dtype=mx.int32)
     )
-    want_mpp = nax_detect.nax_available() if use_mpp is None else bool(use_mpp)
     force_simd = not want_mpp
     params = mx.array(
         [
@@ -1101,7 +1127,7 @@ def dsa_sparse_mqa_prefill(
             kv_fp8_buf,
             kv_f16_buf,
             topk_buf,
-            q_positions.reshape(Q) if q_positions.dtype == mx.int32 else q_positions.reshape(Q).astype(mx.int32),
+            q_positions,
             params,
         ],
         grid=(Q * 128, 1, 1),

@@ -8,8 +8,8 @@ and native sampling ``top_k=0, min_p=0.005``. Stock ``draft_program.py`` assumes
 standard ``KVCache`` + ``top_k > 0`` + ``_text._mtp_core()``, which left Nano
 MTP on 100% eager draft (``draft_native_pct = 0.00%``).
 
-This module compiles each 1-token MTP draft step via ``mx.compile`` over fixed
-power-of-two capacity buckets and replays it through a dedicated
+This module compiles each 1-token MTP draft step via ``mx.compile`` over the main
+model's cache sizes (``graphbank.sparse_rows``) and replays it through a dedicated
 ``ReplaySite("nemochonk.draft")`` on GPU (falling back cleanly to compiled MLX
 on CPU or during cold recording/verification calls).
 """
@@ -28,14 +28,13 @@ from .compile_state import compiled_step_body
 from .engine import runtime as _engine_runtime
 from .engine import sites as _engine_sites
 from .engine.site import ReplaySite, StateWindow, private_copy
+from .graphbank import sparse_rows
 from .models.nemochonk import NemoChonkDSACache
 
 SITE_NAME = "nemochonk.draft"
 _SITE_ATTR = "_mtplx_native_nemochonk_draft_site"
 _ACCEPT_ATTR = "_mtplx_native_nemochonk_accept_site"
 _COMPILED_ATTR = "_mtplx_nemochonk_draft_programs"
-_BASE_BUCKET = 1024
-_STEP_BUCKET = 4096
 _MAX_COMPILED = 16
 _FALSY = frozenset({"0", "off", "false", "no"})
 NATIVE_SAMPLER = (1.0, 1.0, 0.005, 0)  # temperature, top_p, min_p, top_k
@@ -234,13 +233,12 @@ def native_enabled() -> bool:
 
 
 def _next_bucket(needed: int, current_cap: int = 0) -> int:
-    req = max(int(needed), int(current_cap), _BASE_BUCKET)
-    if req <= _STEP_BUCKET:
-        cap = _BASE_BUCKET
-        while cap < req:
-            cap *= 2
-        return cap
-    return ((req + _STEP_BUCKET - 1) // _STEP_BUCKET) * _STEP_BUCKET
+    """Rows for the draft history: the main model's few sizes, so both change together.
+
+    Spare rows cost no time, and a chat that crosses into a new size records a program.
+    """
+
+    return sparse_rows(max(int(needed), int(current_cap)), reserve=0)
 
 
 def _write_i32_slot(
@@ -295,6 +293,12 @@ def accept_site(rt: Any) -> ReplaySite | None:
     if not (mx.default_device() == mx.gpu and mx.metal.is_available()):
         return getattr(rt, _ACCEPT_ATTR, None)
     return _engine_sites.site_for(rt, _ACCEPT_ATTR, "nemochonk.accept", weights=lambda _rt: [], pin_operands=True)
+
+
+def _reason_counted(site: ReplaySite | None, before: dict[str, int]) -> str:
+    """Why ``site`` did not serve a call: the reason it counted since ``before``."""
+    counted = site.counters["fallback"] if site is not None else {}
+    return next((why for why, n in counted.items() if n > before.get(why, 0)), "compiled")
 
 
 def ensure_mtp_cache_capacity(mtp_cache: Any, extra_tokens: int) -> None:
@@ -1166,15 +1170,10 @@ class NemoChonkDraftProgram:
             cur_in += n_leaves
             cur_out += n_leaves
 
-        site = self._site
-        can_native = bool(
-            site is not None
-            and self._native_enabled
-            and not site.declined()
-        )
+        site = self._site if self._native_enabled else None
         ticket = None
-        before = dict(site.counters["fallback"]) if can_native else {}
-        if can_native and site is not None:
+        before = dict(site.counters["fallback"]) if site is not None else {}
+        if site is not None and not site.declined():
             quiet = site.quiet_start(int(committed), family)
             if site.plan(geometry, quiet=quiet, family=family):
                 ticket = site.begin(
@@ -1189,7 +1188,8 @@ class NemoChonkDraftProgram:
                     lead=lead,
                 )
 
-        if ticket is not None and ticket.native:
+        declined = "" if ticket is not None and ticket.native else _reason_counted(site, before)
+        if not declined:
             outputs = ticket.outputs
             self.native_steps += 1
         else:
@@ -1244,10 +1244,6 @@ class NemoChonkDraftProgram:
             )
 
         if unseen or (lead and sampled):
-            declined = ""
-            if ticket is None or not ticket.native:
-                after = site.counters["fallback"] if can_native else {}
-                declined = next((why for why, n in after.items() if n > before.get(why, 0)), "compiled")
             return OpenRollout(window, DeviceProposals(toks_1d, cids_2d, cprobs_2d), read, settle, declined)
         return read()
 
@@ -1352,11 +1348,12 @@ class NemoChonkDraftProgram:
         committed: int,
         should_stop: Callable[[], bool] | None = None,
         ahead: Callable[..., OpenRollout | None] | None = None,
-    ) -> tuple[tuple[mx.array, ...], float]:
+    ) -> tuple[tuple[mx.array, ...], float, str]:
         """Acceptance and the residual or bonus draw behind the check, as a replay.
 
         ``logits`` and the hidden ``rows`` are the check's. Returns
-        ``compiled``'s five results and the GPU seconds of the drafts.
+        ``compiled``'s five results, the GPU seconds of the drafts, and why
+        MLX ran the acceptance ("" for a live program).
         ``uniforms`` holds one draw per draft and the last draw. The recurrent
         layers of ``cache`` are rewound to the kept rows on the way.
 
@@ -1370,6 +1367,7 @@ class NemoChonkDraftProgram:
             inputs += [entry.ssm_snapshots, entry.conv_history]
         key = (tuple(logits.shape), str(logits.dtype), len(rewinds))
         site, ticket = accept_site(self.rt) if self._native_enabled else None, None
+        before = dict(site.counters["fallback"]) if site is not None else {}
         if site is not None and not site.declined():
             quiet = site.quiet_start(int(committed), "accept")
             if site.plan(key, quiet=quiet, family="accept"):
@@ -1377,6 +1375,7 @@ class NemoChonkDraftProgram:
                     key, inputs, quiet=quiet, planned=True, kin="accept", should_stop=should_stop, lead=True
                 )
         native = ticket is not None and ticket.native
+        declined = "" if native else _reason_counted(site, before)
         outputs = ticket.outputs if native else compiled(*inputs)
         if ticket is not None:
             ticket.finish(outputs)
@@ -1394,7 +1393,7 @@ class NemoChonkDraftProgram:
             self._ahead = (rollout, (kept, token))
         for i, entry in enumerate(rewinds):
             entry.rewound = (entry.ssm_snapshots, kept + 1, *outputs[5 + 2 * i : 7 + 2 * i])
-        return tuple(outputs[:5]), drafted_s
+        return tuple(outputs[:5]), drafted_s, declined
 
     def claim(self, kept: int, token: int) -> OpenRollout | None:
         """The drafts ``accept`` started, if they began where this round does."""

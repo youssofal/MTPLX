@@ -46,7 +46,7 @@ final class SettingsPersistenceRegressionTests: XCTestCase {
         if let idx = command.arguments.firstIndex(of: "--fan-mode") {
             XCTAssertEqual(command.arguments[idx + 1], "max")
         }
-        XCTAssertTrue(command.arguments.contains("--require-max-fans"))
+        XCTAssertFalse(command.arguments.contains("--require-max-fans"))
         if let idx = command.arguments.firstIndex(of: "--reasoning") {
             XCTAssertEqual(command.arguments[idx + 1], "on")
         } else {
@@ -206,8 +206,23 @@ final class SettingsPersistenceRegressionTests: XCTestCase {
         try await backend.setFanMode(MTPLXFanMode.max.rawValue)
         XCTAssertEqual(try settingsStore.load().fanMode, "max")
         XCTAssertEqual(try settingsStore.load().overdriveMode, .off)
+        // Max is saved, the fans are not held: the readout says what they
+        // are on and one sentence says why. Never Max on screen.
         XCTAssertEqual(backend.currentFanMode, "smart")
-        XCTAssertNil(backend.fanModeApplyNotice, "no Overdrive notice is ever surfaced")
+        XCTAssertEqual(backend.effectiveFanMode, .smart)
+        XCTAssertEqual(backend.fanModeApplyNotice?.hasPrefix("Max is saved, but MTPLX cannot hold the fans"), true)
+
+        // The helper is set up again (the test's stand-in never touches fans):
+        // the engine takes Max and the sentence goes.
+        fenced.withLock { $0 = false }
+        backend.fanControlSetup = { FanControlSetupResult(ok: true, exitCode: 0, message: "") }
+        await backend.setUpFanControl()
+        XCTAssertEqual(backend.currentFanMode, "max")
+        XCTAssertNil(backend.fanModeApplyNotice)
+        XCTAssertFalse(backend.settingUpFanControl)
+        fenced.withLock { $0 = true }
+        try await backend.setFanMode(MTPLXFanMode.max.rawValue)
+        XCTAssertNotNil(backend.fanModeApplyNotice)
 
         // An engine that applies it live leaves nothing to say.
         fenced.withLock { $0 = false }

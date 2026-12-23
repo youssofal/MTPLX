@@ -11,9 +11,16 @@ import Foundation
 // folders), links followed. A file that is added, removed, grown, truncated
 // or rewritten changes the fingerprint and the check runs again in full.
 //
-// Clean answers are saved beside the settings file, stamped with the app
+// Answers are saved beside the settings file, stamped with the app
 // build, so the first look after a launch costs a directory listing per
 // pack instead of a full verification. A new build verifies everything once.
+//
+// That one verification takes seconds with twenty packs, and it falls on the
+// launch after an install or an update, when the model list is the first
+// thing pressed. So the list is drawn first from a guess (`guessing`): what
+// the build before this one remembered about the same files, or a look at
+// the folder. The full checks run behind it and replace the guesses; Start
+// never guesses.
 
 public enum PackCheckMemo {
     private struct Entry: Codable {
@@ -28,12 +35,14 @@ public enum PackCheckMemo {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var entries: [String: Entry] = [:]
+    /// What another build of the app remembered: good for a guess only.
+    nonisolated(unsafe) private static var earlier: [String: Entry] = [:]
     nonisolated(unsafe) private static var storedLocation: URL?
     nonisolated(unsafe) private static var changed = false
 
     private static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
 
-    /// Where clean answers are saved. Setting it loads what was saved by
+    /// Where answers are saved. Setting it loads what was saved by
     /// this build; nil (tests, a scratch settings file) keeps them in memory.
     public static var location: URL? {
         get { lock.withLock { storedLocation } }
@@ -42,28 +51,48 @@ public enum PackCheckMemo {
                 .flatMap { try? JSONDecoder().decode(File.self, from: $0) }
             lock.withLock {
                 storedLocation = newValue
-                if let saved, saved.build == build {
+                guard let saved else { return }
+                if saved.build == build {
                     entries.merge(saved.entries) { current, _ in current }
+                } else {
+                    earlier = saved.entries
                 }
             }
         }
     }
 
+    /// True while the calling task draws a first list: a question nobody
+    /// has answered for the folder's files gets `guess` and nothing is kept.
+    @TaskLocal public static var guessing = false
+
     /// The remembered answer to `question` about the folder, or `compute()`
     /// when the folder's files changed since it was given. A folder that
-    /// cannot be listed is never remembered.
+    /// cannot be listed is never remembered, nor is a NO from one with a
+    /// file that cannot be opened: a drive hiccuped or a permission is
+    /// wrong, and both are put right without changing a file.
     public static func answer(
         _ question: String,
         directory: String,
+        guess: (() -> Bool)? = nil,
         compute: () -> Bool
     ) -> Bool {
+        let guess = guessing ? guess : nil
+        if let guess {
+            // A folder nobody remembers is not even listed for a guess.
+            let known = lock.withLock { entries[directory] != nil || earlier[directory] != nil }
+            if !known { return guess() }
+        }
         guard let fingerprint = fingerprint(of: directory) else { return compute() }
         let remembered: Bool? = lock.withLock {
-            guard let entry = entries[directory], entry.fingerprint == fingerprint else { return nil }
+            if let entry = entries[directory], entry.fingerprint == fingerprint,
+               let answer = entry.answers[question] { return answer }
+            guard guess != nil, let entry = earlier[directory], entry.fingerprint == fingerprint else { return nil }
             return entry.answers[question]
         }
         if let remembered { return remembered }
+        if let guess { return guess() }
         let answer = compute()
+        guard answer || everyFileOpens(in: directory, descend: true) else { return false }
         lock.withLock {
             if entries[directory]?.fingerprint != fingerprint {
                 entries[directory] = Entry(fingerprint: fingerprint, answers: [:])
@@ -89,7 +118,22 @@ public enum PackCheckMemo {
     static func reset() {
         lock.withLock {
             entries = [:]
+            earlier = [:]
             changed = false
+        }
+    }
+
+    private static func everyFileOpens(in directory: String, descend: Bool) -> Bool {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory) else { return false }
+        return names.allSatisfy { name in
+            let path = directory + "/" + name
+            var info = stat()
+            guard stat(path, &info) == 0 else { return true } // a dangling link: its return changes the fingerprint
+            if info.st_mode & S_IFMT == S_IFDIR { return !descend || everyFileOpens(in: path, descend: false) }
+            let file = open(path, O_RDONLY | O_NONBLOCK)
+            guard file >= 0 else { return false }
+            close(file)
+            return true
         }
     }
 
@@ -152,13 +196,15 @@ enum SmallJSONMemo {
         let size: Int64
         let modifiedSeconds: Int
         let modifiedNanoseconds: Int
-        let object: [String: Any]?
+        let object: [String: Any]
     }
 
     private static let largestKeptBytes: Int64 = 512 * 1024
     private static let mostFiles = 512
     private static let lock = NSLock()
     nonisolated(unsafe) private static var entries: [String: Entry] = [:]
+    /// What another build of the app remembered: good for a guess only.
+    nonisolated(unsafe) private static var earlier: [String: Entry] = [:]
 
     static func object(at path: String, read: (String) -> [String: Any]?) -> [String: Any]? {
         var info = stat()
@@ -172,7 +218,7 @@ enum SmallJSONMemo {
         {
             return kept.object
         }
-        let object = read(path)
+        guard let object = read(path) else { return nil }
         lock.withLock {
             if entries.count >= mostFiles { entries.removeAll(keepingCapacity: true) }
             entries[path] = Entry(

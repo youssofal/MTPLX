@@ -1,0 +1,199 @@
+"""Rehearsals: the round programs people are about to need, proved before they need them.
+
+The native engine learns a step from real calls: the first times a step runs at a size
+the library serves it, about twice as slowly, while the engine records and checks it
+(``engine/site.py``). A rehearsal makes those calls while nobody waits. It runs the
+serving loop itself on an invented chat laid out like one of ``context`` tokens, so the
+programs it leaves behind are the ones a chat of that length asks for.
+
+A rehearsal looks for a waiting request before every round, gives up at once when there
+is one, and goes on where it stopped when the server is idle again: what is proved stays
+proved. The server runs the steps in order (``server/openai.py``, ``_BackgroundWarmup``);
+a lane adds its own with ``add``.
+"""
+
+from __future__ import annotations
+
+import struct
+import time
+import zlib
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterator, Sequence
+
+#: Rounds one pair of widths may take before the walk leaves it: two warm-up calls, two
+#: recordings, two checks and a spare for each of them that meets a held buffer.
+PAIR_ROUNDS = 10
+
+
+class Walk:
+    """Picks the widths of a rehearsal's rounds until each one an answer can take is proved.
+
+    What a round's draft step launches depends on the round before it, so the walk covers
+    each width as an answer's first round and after each other width. ``drafted`` starts
+    with the one a fresh answer takes first; the walk proves what that answer needs, then
+    the widths a returning chat opens with. ``copied`` widths check text copied from the
+    prompt: no draft step, but one follows. ``until`` (``time.perf_counter``) ends it early.
+    """
+
+    def __init__(self, drafted: Sequence[int], copied: Sequence[int] = (), until: float | None = None) -> None:
+        self.until = until
+        drafted = tuple(dict.fromkeys(int(w) for w in drafted))
+        first, *others = drafted
+        pairs = [(None, first), *((a, b) for a in drafted for b in drafted), *((None, b) for b in others)]
+        pairs += [pair for w in copied if w not in drafted for pair in ((first, int(w)), (int(w), first))]
+        self.left: dict[tuple[int | None, int], int] = dict.fromkeys(pairs, PAIR_ROUNDS)
+        self.unproved: list[tuple[int | None, int]] = []
+        self._last: int | None = None
+
+    @property
+    def opening(self) -> bool:
+        """The next round runs as the first of an answer: nothing drafted before it."""
+
+        return next(iter(self.left), (0, 0))[0] is None
+
+    def next(self) -> int | None:
+        """The width of the next round, or None when nothing is left to prove or time is up."""
+
+        if not self.left or (self.until is not None and time.perf_counter() > self.until):
+            return None
+        last = None if self.opening else self._last
+        here = [b for a, b in self.left if a == last]
+        if here:
+            return last if last in here else here[0]
+        return next((a for a, _b in self.left), None)
+
+    def saw(self, width: int, compiled: bool) -> None:
+        pair, self._last = (None if self.opening else self._last, int(width)), int(width)
+        if pair not in self.left:
+            return
+        self.left[pair] -= 1
+        if compiled:
+            del self.left[pair]
+        elif self.left[pair] <= 0:
+            del self.left[pair]
+            self.unproved.append(pair)
+
+    @property
+    def proved(self) -> bool:
+        return not self.left and not self.unproved
+
+
+@dataclass
+class Rehearsal:
+    """One rehearsal on its way through the serving loop."""
+
+    context: int = 0  # tokens of chat the memory is to be laid out for
+    held: int = 0  # tokens it was laid out for: 0 on a lane that keeps it in another form
+    seconds: float | None = None  # rounds stop after this long, whatever is left to prove
+    walk: Walk | None = None  # started by the lane that takes the answer: it knows the widths
+    begun: float = field(default_factory=time.perf_counter)
+
+    def is_set(self) -> bool:
+        """The answer's stop flag: a lane that started no walk would write without end."""
+
+        return self.walk is None and time.perf_counter() - self.begun > 5.0
+
+    def start(self, drafted: Sequence[int], copied: Sequence[int] = ()) -> Walk:
+        until = None if self.seconds is None else time.perf_counter() + self.seconds
+        self.walk = Walk(drafted, copied, until)
+        return self.walk
+
+
+_ACTIVE: ContextVar[Rehearsal | None] = ContextVar("mtplx_rehearsal", default=None)
+
+
+def active() -> Rehearsal | None:
+    """The rehearsal this thread is running, None for everything a user asked for."""
+
+    return _ACTIVE.get()
+
+
+@contextmanager
+def rehearsing(context: int = 0, seconds: float | None = None) -> Iterator[Rehearsal]:
+    rehearsal = Rehearsal(int(context), seconds)
+    token = _ACTIVE.set(rehearsal)
+    try:
+        yield rehearsal
+    finally:
+        _ACTIVE.reset(token)
+
+
+@dataclass(frozen=True)
+class Step:
+    """A lane's own rehearsal. ``run(state, should_stop)`` returns True once all it wants is live."""
+
+    name: str
+    order: int
+    run: Callable[[Any, Callable[[], bool]], bool]
+
+
+STEPS: list[Step] = []
+
+
+def add(name: str, order: int, run: Callable[[Any, Callable[[], bool]], bool]) -> None:
+    STEPS[:] = sorted([s for s in STEPS if s.name != name] + [Step(name, order, run)], key=lambda s: s.order)
+
+
+def invented_tokens(count: int) -> list[int]:
+    """Token ids of a chat nobody wrote: ordinary ids in no order that repeats."""
+
+    return [1000 + (i * 7919 + (i * i) % 104729) % 20000 for i in range(int(count))]
+
+
+def small_picture(side: int = 64) -> bytes:
+    """A grey square as a PNG file: a picture for the rehearsal of picture chats."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    row = b"\0" + bytes((128, 128, 128)) * side
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(row * side)) + chunk(b"IEND", b""))
+
+
+def stretch(cache: Sequence[Any], context: int) -> int:
+    """Lay ``cache``, filled by a few real tokens, out like a chat of ``context`` tokens.
+
+    The rows added repeat the rows there, so every value is one the model made. Returns
+    the tokens the cache now holds, 0 when a layer keeps its history in a form this does
+    not know (nothing is changed then).
+    """
+
+    import mlx.core as mx
+
+    from .models.nemochonk import NemoChonkDSACache, NemoChonkGDPCache
+    from .models.qwen4_exp import QSACache
+
+    def rows(array: Any, axis: int, have: int, want: int) -> Any:
+        return mx.contiguous(mx.take(array, mx.arange(want, dtype=mx.int32) % have, axis=axis))
+
+    def known(entry: Any) -> bool:
+        if isinstance(entry, QSACache):
+            return entry.kv.keys is not None and entry.pooled is not None and entry.pooled_len > 0 and entry.kv_i8 is None
+        return isinstance(entry, NemoChonkGDPCache) or (
+            isinstance(entry, NemoChonkDSACache) and entry.kv_cache is not None and not entry.tensor_offset_active)
+
+    growing = [entry for entry in cache if hasattr(entry, "offset")]
+    have = min((int(entry.offset) for entry in growing), default=0)
+    want = int(context) // 4 * 4  # whole blocks of the attention index
+    if have <= 0 or want <= have or not all(known(entry) for entry in growing):
+        return 0
+    for entry in growing:
+        if isinstance(entry, QSACache):
+            blocks = want // int(entry.ratio)
+            entry.kv.keys, entry.kv.values = (rows(a, 2, have, want) for a in (entry.kv.keys, entry.kv.values))
+            entry.raw_keys = rows(entry.raw_keys, 1, have, want)
+            entry.pooled = rows(entry.pooled, 1, int(entry.pooled_len), blocks)
+            entry.pooled_len, entry.pooled_f32_t, entry.kv.offset = blocks, None, want
+            mx.eval(entry.kv.keys, entry.kv.values, entry.raw_keys, entry.pooled)
+        elif isinstance(entry, NemoChonkDSACache):
+            entry.kv_cache = rows(entry.kv_cache, 1, have, want)
+            if entry.idx_k_cache is not None:
+                entry.idx_k_cache, entry.idx_offset = rows(entry.idx_k_cache, 1, have, want), want
+            entry.offset = want
+            mx.eval([a for a in (entry.kv_cache, entry.idx_k_cache) if a is not None])
+        else:
+            entry.offset = want
+    return want

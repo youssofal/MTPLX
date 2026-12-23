@@ -9038,6 +9038,23 @@ def _lut4_block_reference(
     return block_out
 
 
+def _as_plain_decode(reference, block: Any, x: mx.array, hyper: Optional[mx.array], inject: Optional[mx.array]) -> mx.array:
+    """``reference`` for ``x [1, rows, H]``; on an M1 or M2 in steps of five rows.
+
+    The library runs up to five rows of any size there one by one, as plain decode does. From 6, 10 or 14 rows on it
+    takes a product that rounds each weight to 16 bits first, and then picks another expert than plain decode now and then.
+    """
+
+    rows = int(x.shape[1])
+    if rows <= 5 or not one_read_rows.library_repeats_reads():
+        return reference(block, x, hyper, inject)
+    parts = [
+        reference(block, *(a if a is None else a[:, first : first + 5] for a in (x, hyper, inject)))
+        for first in range(0, rows, 5)
+    ]
+    return mx.concatenate(parts, axis=1)
+
+
 def _lut4_outputs_close(want: mx.array, got: mx.array, dtype: Any) -> Optional[str]:
     """Return None if ``got`` matches ``want`` within strict Class-C ``lut4_lm`` bounds."""
 
@@ -9206,7 +9223,7 @@ def _lut4_check(block, x, hyper, inject, proofs, key):
             nonlocal reference, raised
             try:
                 if reference is None:
-                    ref = _lut4_block_reference(block, x, hyper, inject)
+                    ref = _as_plain_decode(_lut4_block_reference, block, x, hyper, inject)
                     mx.eval(ref)
                     reference = ref
                 error = _lut4_outputs_close(reference, got, x.dtype)
@@ -9410,7 +9427,7 @@ def install(
                     else:
                         want = _run_in_context(
                             launch_cuts.COMPILED,
-                            lambda a, b, c: _stock_block_forward(block, a, b, c),
+                            lambda a, b, c: _as_plain_decode(_stock_block_forward, block, a, b, c),
                             x, hyper, inject,
                         )
                     wide_fused_err: Optional[str] = None

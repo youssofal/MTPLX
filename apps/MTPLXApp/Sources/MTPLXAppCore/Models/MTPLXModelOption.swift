@@ -1023,9 +1023,21 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         at directory: String,
         expectedRepoID: String? = nil
     ) -> Bool {
-        PackCheckMemo.answer("complete|\(expectedRepoID ?? "")", directory: directory) {
+        PackCheckMemo.answer(
+            "complete|\(expectedRepoID ?? "")",
+            directory: directory,
+            guess: { looksInstalled(at: directory) }
+        ) {
             checkCompleteInstall(at: directory, expectedRepoID: expectedRepoID)
         }
+    }
+
+    /// The guess a first list is drawn from: a checkpoint's config is
+    /// there and no transfer was left unfinished. Three file lookups.
+    private static func looksInstalled(at directory: String) -> Bool {
+        let fm = FileManager.default
+        return !fm.fileExists(atPath: directory + "/.mtplx-transfer.json")
+            && (fm.fileExists(atPath: directory + "/config.json") || fm.fileExists(atPath: directory + "/params.json"))
     }
 
     private static func checkCompleteInstall(
@@ -3174,13 +3186,21 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         in library: ModelLibrary = .default
     ) -> MTPLXModelOption? {
         let target = ModelLibrary.canonicalURL(for: folder).path
-        return allCatalogModels.first { option in
+        return catalogInstallLocations(in: library)[target]?.first { $0.packIdentityProblem(at: target) == nil }
+    }
+
+    /// The catalog packs by the folder each would be installed in, links followed.
+    private static func catalogInstallLocations(in library: ModelLibrary) -> [String: [MTPLXModelOption]] {
+        var packs: [String: [MTPLXModelOption]] = [:]
+        for option in allCatalogModels {
             let named = option.hfModelID.replacingOccurrences(of: "/", with: "--")
             let locations = library.directories.map { $0.appendingPathComponent(named, isDirectory: true).path }
                 + option.localCandidates
-            return locations.contains { ModelLibrary.canonicalURL(for: expand($0)).path == target }
-                && option.packIdentityProblem(at: target) == nil
+            for path in Set(locations.map { ModelLibrary.canonicalURL(for: expand($0)).path }) {
+                packs[path, default: []].append(option)
+            }
         }
+        return packs
     }
 
     public static func pickerCatalog(
@@ -3196,11 +3216,19 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         for custom in customModels {
             appendCustom(custom, to: &rows)
         }
+        let locations = catalogInstallLocations(in: modelLibrary)
+        func catalogPack(_ folder: String) -> MTPLXModelOption? {
+            let path = ModelLibrary.canonicalURL(for: folder).path
+            return locations[path]?.first { $0.packIdentityProblem(at: path) == nil }
+        }
         // The model settings.json points at always has a row, even when
         // nothing remembers it yet: a pasted Hugging Face id, or a folder
         // chosen before the app remembered folders. Without the row the
-        // user has to type the path again after every switch away.
+        // user has to type the path again after every switch away. A catalog
+        // pack kept as a link is saved as the folder it points to: its own
+        // row lists it already, under its name.
         if let currentModel,
+           canonicalFolderPath(currentModel).flatMap(catalogPack) == nil,
            let current = customHuggingFaceModel(repoID: currentModel)
                ?? localFolderModel(path: currentModel)
         {
@@ -3224,11 +3252,15 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let discovered = modelLibrary.discoverCompleteModels()
         // Remember what each readable folder holds, so its packs stay listed
         // (as not connected) while its drive is unplugged.
-        ModelFolderIndex.record(library: modelLibrary, discovered: discovered)
+        // A guessed list records nothing: the checked one that follows does.
+        if !PackCheckMemo.guessing {
+            ModelFolderIndex.record(library: modelLibrary, discovered: discovered)
+        }
         for local in discovered {
+            let installed = catalogPack(local.path)
             let listedIndex = listedInstalls[local.path]?.first {
                 rows[$0].packIdentityProblem(at: local.path) == nil
-            }
+            } ?? installed.flatMap { pack in rows.firstIndex { $0.id == pack.id } }
             if let index = listedIndex ?? rows.indices.first(where: {
                 !rows[$0].id.hasPrefix("local:")
                     && rows[$0].matches(local.reference)
@@ -3247,7 +3279,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 )
                 continue
             }
-            if var official = allCatalogModels.first(where: {
+            if var official = installed ?? allCatalogModels.first(where: {
                 $0.matches(local.reference) && $0.packIdentityProblem(at: local.path) == nil
             }) {
                 official.localCandidates = insertLibraryPath(

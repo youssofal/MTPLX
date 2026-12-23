@@ -252,6 +252,7 @@ class _DeterministicThinkingAdapter:
         self.block_size = int(block_size)
         self.hidden_size = 8
         self.is_widened = enable_fused
+        self.is_nemochonk = False
         self._can_compile_verify = enable_fused
         self._deferred_gdn_enabled = enable_fused
         self._has_ssd_ple = False

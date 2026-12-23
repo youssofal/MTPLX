@@ -250,14 +250,20 @@ public final class MTPLXBackendStore: ObservableObject {
     /// Stored on every snapshot, so its clock is always current. Announced
     /// only when something besides the engine's timestamp and uptime
     /// changed: those two differ in every snapshot, and an idle engine
-    /// would otherwise wake every view once a second for nothing.
+    /// would otherwise wake every view once a second for nothing. An idle
+    /// engine still announces itself every 15 seconds, for anything drawn
+    /// from the snapshot's clock; the "12s ago" labels keep their own time
+    /// (`AgeLabel`).
     public private(set) var snapshot: DashboardSnapshot? {
         willSet {
-            if !DashboardSnapshot.sameOffTheClock(snapshot, newValue) {
+            let now = newValue?.ts ?? 0
+            if now - announcedSnapshotTs >= 15 || !DashboardSnapshot.sameOffTheClock(snapshot, newValue) {
+                announcedSnapshotTs = now
                 objectWillChange.send()
             }
         }
     }
+    private var announcedSnapshotTs: Double = 0
     @LiveTelemetryField public private(set) var latest: MetricsLatest?
     /// Most recent valid completed user turn (non-warmup, non-cancelled, non-error).
     @Published public private(set) var lastCompleted: MetricsLatest?
@@ -291,9 +297,15 @@ public final class MTPLXBackendStore: ObservableObject {
     /// Current fan mode reported by the daemon. `nil`
     /// when no fan_mode endpoint has been called yet this session.
     @Published public private(set) var currentFanMode: String? = nil
-    /// Set when the last fan mode choice was saved but the running engine
-    /// could not apply it live. Nil once a choice is applied live.
+    /// Set while Max is the saved choice and the running engine does not
+    /// hold the fans: the fan helper is missing or lost its permission, so
+    /// the model runs and macOS runs the fans. Nil once Max is held, another
+    /// tier is chosen, or the engine stops.
     @Published public private(set) var fanModeApplyNotice: String? = nil
+    /// True while `setUpFanControl` installs the fan helper.
+    @Published public private(set) var settingUpFanControl = false
+    /// Installs the fan helper. Injected by tests, which never touch fans.
+    var fanControlSetup: (@Sendable () async -> FanControlSetupResult)?
     /// Last `/v1/mtplx/thermal/status` response - includes detection
     /// (whether thermalforge is installed) and the underlying fan
     /// summary. UI uses `detection.available` to decide whether to
@@ -1669,6 +1681,7 @@ public final class MTPLXBackendStore: ObservableObject {
         clientHandoffNotice = nil
         portFallbackNotice = nil
         outsideServerNotice = nil
+        fanModeApplyNotice = nil
         if let fallback = activePortFallback {
             // Issue #503: a fallback lives for one launch. The user pressed
             // Play again, so the configured port gets another try (the
@@ -1832,6 +1845,8 @@ public final class MTPLXBackendStore: ObservableObject {
             supersededLaunchID = activeLaunchID
             daemonState = .starting
             startupPhase = .launching
+            // The run before this one is over, and so is its red banner.
+            if case .failed = connectionState { connectionState = .idle }
             activeLaunchID = launchID
             let startupHealth: HealthPayload?
             if let attach = pendingAttach, attach.port == configuration.port {
@@ -5339,8 +5354,9 @@ public final class MTPLXBackendStore: ObservableObject {
     /// What Start needs to know about the selected model's files, found
     /// off the main thread: the window keeps drawing while folders are read.
     private enum SelectedModelFiles: Sendable {
-        /// Complete at the selected path, or nothing the app can download.
-        case ready
+        /// Complete at the selected path, with what is wrong inside its
+        /// weight files if anything is; or nothing the app can download.
+        case ready(damage: ModelPackIntegrityReport?)
         /// A complete copy in one of the model folders.
         case installed(at: String)
         case missing(MTPLXModelOption)
@@ -5357,7 +5373,10 @@ public final class MTPLXBackendStore: ObservableObject {
             if FileManager.default.fileExists(atPath: selectedPath),
                MTPLXModelOption.hasCompleteInstall(at: selectedPath)
             {
-                return .ready
+                // The model list may still be showing this pack as its
+                // folder looks (the launch after an update). The one pack
+                // Start loads is verified here, headers included.
+                return .ready(damage: MTPLXModelOption.brokenPackReport(at: selectedPath))
             }
             let library = configuration.modelLibrary
             let option = MTPLXModelOption.pickerCatalog(
@@ -5366,7 +5385,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 modelLibrary: library
             ).first(where: { $0.matches(configuration.model) })
                 ?? MTPLXModelOption.customHuggingFaceModel(repoID: configuration.model)
-            guard let option else { return .ready }
+            guard let option else { return .ready(damage: nil) }
             if let installedPath = option.installedLocalPath(in: library) {
                 return .installed(at: installedPath)
             }
@@ -5381,14 +5400,15 @@ public final class MTPLXBackendStore: ObservableObject {
     ) async -> Bool {
         let option: MTPLXModelOption
         switch await Self.selectedModelFiles(for: configuration) {
-        case .ready:
+        case .ready(let damage):
+            if let damage { setPackIntegrityReport(damage, forPath: damage.directory) }
             return false
         case .installed(let installedPath):
-            var next = configuration
-            if next.model != installedPath {
-                next.model = installedPath
-                self.configuration = next
-                try? persistConfiguration(next)
+            // Settings may have changed while the files were read: move the
+            // model alone, and only if it is still the one that was asked.
+            if configuration.model != installedPath, self.configuration.model == configuration.model {
+                self.configuration.model = installedPath
+                try? persistConfiguration(self.configuration)
             }
             return false
         case .missing(let missing):
@@ -5894,6 +5914,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 next.pinFansAtMaxOnStart = MTPLXCommandBuilder.fanModePinsMaxFans(modeToPersist)
                 guard isCurrent?() ?? true else { return }
                 try saveSettings(next)
+                if pinsMaxFans { noteWhetherMaxFansAreHeld() }
             }
         } catch {
             guard isCurrent?() ?? true else { return }
@@ -6669,6 +6690,7 @@ public final class MTPLXBackendStore: ObservableObject {
         guard requiresStartupFanRamp(configuration) else { return }
         guard isCurrent() else { return }
         startupPhase = .rampingFans
+        defer { if isCurrent() { noteWhetherMaxFansAreHeld() } }
         try await setFanMode(
             MTPLXFanMode.max.rawValue,
             isCurrent: isCurrent,
@@ -6678,6 +6700,56 @@ public final class MTPLXBackendStore: ObservableObject {
         await refreshThermalStatus(isCurrent: isCurrent)
         guard isCurrent() else { return }
         startupPhase = .ready
+    }
+
+    /// Max was asked of a running engine. When the fans are not held, the
+    /// readout says Default, which is what they are on, and one sentence
+    /// says why. Never Max on screen while macOS runs the fans.
+    private func noteWhetherMaxFansAreHeld() {
+        if let currentFanMode, MTPLXFanMode.normalized(currentFanMode) == .max {
+            fanModeApplyNotice = nil
+            return
+        }
+        // No mode reported would read as the saved one, which is Max.
+        if currentFanMode == nil { currentFanMode = MTPLXFanMode.default.rawValue }
+        fanModeApplyNotice = tr(
+            "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans."
+        )
+    }
+
+    /// Install the fan helper (macOS asks for the password once), then
+    /// put the running engine on the saved Max.
+    public func setUpFanControl() async {
+        guard !settingUpFanControl else { return }
+        guard fanControlSetup != nil || Self.fanHardwareAllowed else { return }
+        settingUpFanControl = true
+        defer { settingUpFanControl = false }
+        let environment = commandBuilder.environment
+        let executablePath = configuration.executablePath
+        let setup = fanControlSetup ?? {
+            await Task.detached(priority: .userInitiated) {
+                do {
+                    let executable = try MTPLXCommandBuilder.resolveInstalledExecutable(
+                        explicitPath: executablePath,
+                        environment: environment
+                    )
+                    return FanControlInstaller(processEnvironment: environment)
+                        .ensureReady(executable: executable, subprocess: SubprocessInterruptBox()) { _ in }
+                } catch {
+                    let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                    return FanControlSetupResult(ok: false, exitCode: nil, message: message)
+                }
+            }.value
+        }
+        let result = await setup()
+        guard result.ok else {
+            fanModeApplyNotice = result.message
+            return
+        }
+        fanModeApplyNotice = nil
+        guard canApplyFanModeLive, requiresStartupFanRamp(configuration) else { return }
+        try? await setFanMode(MTPLXFanMode.max.rawValue, isCurrent: nil, persistSelection: false)
+        noteWhetherMaxFansAreHeld()
     }
 
     private func launchHermesTerminalHandoff(
@@ -7210,7 +7282,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 let merged = Self.mergeLatestValues(existing: latest?.values ?? [:],
                                                     incoming: incoming.values)
                 let mergedLatest = MetricsLatest(values: merged)
-                latest = mergedLatest
+                if latest != mergedLatest { latest = mergedLatest }
                 updateSmoothedMetrics(mergedLatest)
                 if snapshot.inFlight.isEmpty {
                     noteSnapshotCompletionEvidence(mergedLatest)

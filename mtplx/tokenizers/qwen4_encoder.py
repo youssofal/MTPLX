@@ -705,6 +705,14 @@ def _resolve_control_token_id(tokenizer: Any, token: str) -> int:
     raise ValueError(f"Tokenizer has no registered control token ID for {token!r}.")
 
 
+def prepare_encoder(tokenizer: Any) -> None:
+    """Build the clone below ahead of the first prompt, which otherwise waits 0.7 s for it."""
+
+    backend = _fast_tokenizer_backend(tokenizer)
+    if backend is not None:
+        _plain_fast_backend(backend)
+
+
 def _control_token_id_set(tokenizer: Any) -> set[int]:
     ids: set[int] = set()
     for tok in QWEN4_CONTROL_TOKENS:

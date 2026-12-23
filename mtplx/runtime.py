@@ -2426,7 +2426,7 @@ def _load_nemochonk_runtime(
 
     shard_paths = _nemochonk_shard_paths(path)
     slots = expert_stream.slots_for_this_mac(config, shard_paths)
-    tokenizer = _load_tokenizer_resilient(path, config)
+    tokenizer = _tokenizer_beside_the_weights(path, config)
     args = ModelArgs.from_dict(config)
     model = Model(args)
 
@@ -2511,7 +2511,7 @@ def _load_nemochonk_runtime(
     resolved_contract = contract if contract is not None else MTPContract()
     return MTPLXRuntime(
         model,
-        tokenizer,
+        tokenizer(),
         path,
         mtp_enabled,
         resolved_contract,
@@ -2595,7 +2595,7 @@ def _load_base_model(
 
         from .models.laguna_config import laguna_module_quantization
 
-        tokenizer = _load_tokenizer_resilient(path, config)
+        tokenizer = _tokenizer_beside_the_weights(path, config)
         load_kwargs: dict[str, Any] = {
             "get_model_classes": lambda config: model_classes,
         }
@@ -2624,7 +2624,7 @@ def _load_base_model(
             path,
             ple_pin_decision=effective_ple_decision,
         )
-        return model, tokenizer
+        return model, tokenizer()
 
     from mlx_lm.utils import load as mlx_lm_load
 
@@ -2941,6 +2941,36 @@ def restore_qwen3_pretokenizer(
     except Exception as exc:  # noqa: BLE001 - a repair must never block a load
         logger.warning("[tokenizer] pre-tokenizer repair skipped: %s", exc)
         return None
+
+
+def _tokenizer_beside_the_weights(path: Path, config: dict[str, Any]) -> Callable[[], Any]:
+    """Load the tokenizer on its own thread while the weights come off the disk.
+
+    It takes about a second of one core and nothing of the GPU. What the first prompt
+    would otherwise wait for is built there too. Call the result for the tokenizer.
+    """
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not (_signature.is_qwen4(config) or _signature.is_nemochonk(config)):
+        # A pack from elsewhere may bring a tokenizer that does not load: say so before
+        # its weights are read.
+        tokenizer = _load_tokenizer_resilient(path, config)
+        return lambda: tokenizer
+
+    def load() -> Any:
+        tokenizer = _load_tokenizer_resilient(path, config)
+        if getattr(tokenizer, "qwen4_model_type", None):
+            from .tokenizers.qwen4_encoder import prepare_encoder
+
+            prepare_encoder(tokenizer)
+        return tokenizer
+
+    side = ThreadPoolExecutor(1, thread_name_prefix="mtplx-tokenizer")
+    try:
+        return side.submit(load).result
+    finally:
+        side.shutdown(wait=False)
 
 
 def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:

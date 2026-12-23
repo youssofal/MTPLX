@@ -1375,7 +1375,7 @@ struct ActivityTab: View {
                     .foregroundStyle(.tertiary)
                     .monospacedDigit()
             }
-            Text(Format.relative(from: session.ageSeconds))
+            AgeLabel(since: session.lastAccessS)
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .frame(width: 64, alignment: .trailing)
