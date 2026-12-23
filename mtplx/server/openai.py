@@ -59411,16 +59411,18 @@ class _BackgroundWarmup:
         if step["kind"] == "lane":
             lane = next(s for s in _rehearsal.STEPS if s.name == step["name"])
             return bool(lane.run(self.state, stop.is_set))
-        prompt, splice = _rehearsal.invented_tokens(16), None
+        rows, splice = int(step["rows"]), None
+        # Nano reads this prompt itself, in pieces of up to 256: a short and a long one, and
+        # past 2,048 tokens in the other kind of attention. The 35B lays out its own.
+        prompt = _rehearsal.invented_tokens(300 if rows <= 2048 else 2048 + 300)
         if step["kind"] == "picture":
             spec = _server_vision_spec(self.state)
             picture = [spec.vision_start_token_id, spec.image_token_id, spec.vision_end_token_id]
             prompt, splice = _materialize_vision_splice(
-                self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:]]
+                self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:16]]
             )
         # As long as a chat gets before it opens on the next size: the rehearsal's own
         # prompt (572 tokens at most) and 1,024 of answer still have to fit.
-        rows = int(step["rows"])
         with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1600)) as rehearsal:
             generated = _idle_generation(
                 self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice
