@@ -84,3 +84,19 @@ def test_a_row_joining_a_short_ring_keeps_every_row():
 
     assert [row["request_id"] for row in state.last_metrics] == ["a", "b"]
     assert state.metrics_revision == 1
+
+
+def test_packaged_web_dashboard_requests_rows_changed_and_handles_rows_unchanged():
+    """#792: The web dashboard bundle must open /v1/mtplx/metrics/stream with
+    rows=changed and preserve held rows when rows_unchanged is true."""
+    import re
+
+    static_dir = Path(__file__).resolve().parents[1] / "mtplx" / "dashboard" / "_static"
+    index_html = (static_dir / "index.html").read_text(encoding="utf-8")
+    match = re.search(r'src="\./(assets/index-[^"]+\.js)"', index_html)
+    assert match is not None, f"Could not locate bundled JS in {static_dir / 'index.html'}"
+    bundle_path = static_dir / match.group(1)
+    assert bundle_path.is_file(), f"Missing packaged dashboard bundle: {bundle_path}"
+    js = bundle_path.read_text(encoding="utf-8")
+    assert "/v1/mtplx/metrics/stream?rows=changed" in js
+    assert "rows_unchanged" in js
