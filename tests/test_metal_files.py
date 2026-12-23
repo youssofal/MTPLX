@@ -61,11 +61,12 @@ def test_a_module_and_a_metal_file_from_different_builds_are_refused(tmp_path, m
 
 
 @pytest.mark.parametrize("path", PAIRS, ids=lambda path: path.stem)
-def test_each_metal_file_carries_our_licence_and_exactly_what_its_module_asks_for(path):
-    text = path.read_text("utf-8")
+def test_each_metal_file_carries_its_licences_and_exactly_what_its_module_asks_for(path):
+    text, module = path.read_text("utf-8"), path.with_suffix(".py").read_text("utf-8")
     assert text.startswith("// Copyright 2026 MTPLX Contributors\n// SPDX-License-Identifier: Apache-2.0\n")
+    assert set(re.findall(r"Copyright .*", module)) <= set(re.findall(r"Copyright .*", text))
     marked = re.findall(r"^// MARK: - (\S+)$", text, re.M)
-    asked = [node.slice.value for node in ast.walk(ast.parse(path.with_suffix(".py").read_text("utf-8")))
+    asked = [node.slice.value for node in ast.walk(ast.parse(module))
              if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "_METAL"]
     assert sorted(marked) == sorted(metal_beside(str(path))) == sorted(set(asked))
 
