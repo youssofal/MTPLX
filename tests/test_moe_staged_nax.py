@@ -493,17 +493,17 @@ def test_serves_and_gate_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
         dtype=mx.bfloat16,
     )
 
-    # Row boundaries M=0..66 (MAX_ROWS=64, MAX_PAIRS=640)
-    for m in (0, 1, 2, 4, 8, 16, 17, 24, 32, 48, 64, 65, 66):
-        want = 2 <= m <= 64
+    # Row boundaries (MAX_ROWS=128, MAX_PAIRS=1280)
+    for m in (0, 1, 2, 4, 8, 16, 17, 24, 32, 48, 64, 65, 128, 129):
+        want = 2 <= m <= 128
         assert _snax.serves(m, **base) is want, f"rows={m}"
 
-    # top_k and pairs boundaries (MAX_PAIRS=640)
+    # top_k and pairs boundaries
     assert _snax.serves(16, **{**base, "top_k": 16}) is True
-    assert _snax.serves(40, **{**base, "top_k": 16}) is True
-    assert _snax.serves(41, **{**base, "top_k": 16}) is False
-    assert _snax.serves(64, **{**base, "top_k": 10}) is True
-    assert _snax.serves(64, **{**base, "top_k": 11}) is False
+    assert _snax.serves(80, **{**base, "top_k": 16}) is True
+    assert _snax.serves(81, **{**base, "top_k": 16}) is False
+    assert _snax.serves(128, **{**base, "top_k": 10}) is True
+    assert _snax.serves(128, **{**base, "top_k": 11}) is False
     assert _snax.serves(16, **{**base, "top_k": 17}) is False
     assert _snax.serves(4, **{**base, "top_k": 0}) is False
     assert _snax.serves(4, **{**base, "top_k": 1}) is True
@@ -762,7 +762,7 @@ def test_indirect_grid_validation_and_unified_min_rows(
         _snax.standalone_gate_up_glu_metal(2048, 512, 8, rows=1)
     assert "r_off < cnt; r_off += 16u" in _snax.standalone_gate_up_glu_metal(2048, 512, 8, rows=64)
     with pytest.raises(ValueError):
-        _snax.standalone_gate_up_glu_metal(2048, 512, 8, rows=65)
+        _snax.standalone_gate_up_glu_metal(2048, 512, 8, rows=129)
     # Retain fused-down cap (DOWN_FUSED_MAX_ROWS=16, DOWN_FUSED_MAX_PAIRS=256).
     assert _snax.DOWN_FUSED_MAX_ROWS == 16
     assert _snax.DOWN_FUSED_MAX_PAIRS == 256

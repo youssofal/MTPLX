@@ -323,8 +323,8 @@ def test_moe_grouped_verify_supported_and_serves_matrix(monkeypatch: pytest.Monk
 
 
 def test_moe_staged_nax_serves_matrix_and_fused_down_caps() -> None:
-    assert moe_staged_nax.MAX_ROWS == 64
-    assert moe_staged_nax.MAX_PAIRS == 640
+    assert moe_staged_nax.MAX_ROWS == 128
+    assert moe_staged_nax.MAX_PAIRS == 1280
     assert moe_staged_nax.DEFAULT_FUSED_DOWN_MAX_ROWS == 8
     assert moe_staged_nax.DOWN_FUSED_MAX_ROWS == 16
     assert moe_staged_nax.DOWN_FUSED_SLOT_MAX_PAIRS == 128
@@ -339,7 +339,7 @@ def test_moe_staged_nax_serves_matrix_and_fused_down_caps() -> None:
     for rm, rb, rg, dm, db, dg in packings:
         for h, ni, tk in ((2048, 512, 8), (2560, 768, 10)):
             for dtype in (mx.bfloat16, mx.float16):
-                for m in (2, 8, 16, 24, 32, 48, 64):
+                for m in (2, 8, 16, 24, 32, 48, 64, 128):
                     assert moe_staged_nax.serves(
                         m, h, ni, tk,
                         routed_mode=rm, routed_bits=rb, routed_group=rg,
@@ -347,13 +347,13 @@ def test_moe_staged_nax_serves_matrix_and_fused_down_caps() -> None:
                         dtype=dtype,
                     ) is True
                 assert moe_staged_nax.serves(
-                    65, h, ni, tk,
+                    129, h, ni, tk,
                     routed_mode=rm, routed_bits=rb, routed_group=rg,
                     down_mode=dm, down_bits=db, down_group=dg,
                     dtype=dtype,
                 ) is False
                 assert moe_staged_nax.serves(
-                    64, h, ni, 12,
+                    128, h, ni, 12,
                     routed_mode=rm, routed_bits=rb, routed_group=rg,
                     down_mode=dm, down_bits=db, down_group=dg,
                     dtype=dtype,
