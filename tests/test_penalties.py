@@ -11,9 +11,13 @@ yet accept `token_counts`.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import mlx.core as mx
 import numpy as np
+import pytest
 
+import mtplx.generation as gen
 from mtplx.fast_sampling import apply_penalties_mlx, sparse_distribution_from_mlx_logits
 from mtplx.generation import generate_ar, generate_mtpk
 from mtplx.sampling import SamplerConfig, apply_penalties, distribution_from_logits
@@ -84,6 +88,32 @@ def test_apply_penalties_mlx_matches_numpy_reference():
                                   presence_penalty=1.5, frequency_penalty=0.5)
     mx.eval(mlx_out)
     assert np.allclose(np.asarray(mlx_out), ref, atol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("presence,frequency", [(0.01, 0.0), (0.05, 0.0), (0.0, 0.05), (0.3, 0.0)])
+def test_a_small_penalty_breaks_a_tie_on_a_16_bit_row(dtype, presence, frequency):
+    # At 16.875 a BF16 step is 0.125: taken off the 16-bit row, 0.05 vanished,
+    # the seen token kept the tie, and one agent picked another word than the
+    # same agent in a group, whose rows were already 32-bit.
+    row = mx.array([16.875, 16.875, 3.0, -2.0], dtype=dtype)
+    penalized = apply_penalties_mlx(row, {0: 1}, presence, frequency)
+    np.testing.assert_allclose(
+        np.asarray(penalized.astype(mx.float32)),
+        [16.875 - presence - frequency, 16.875, 3.0, -2.0],
+        rtol=0,
+        atol=2e-6,
+    )
+    cfg = SamplerConfig(
+        temperature=0.0, top_p=1.0, top_k=20, presence_penalty=presence, frequency_penalty=frequency
+    )
+    token, _ = gen._sample_from_logits(row, cfg, np.random.default_rng(0), token_counts={0: 1})
+    assert token == 1
+    # The sampled read of the same row has the probabilities of the 64-bit reference.
+    warm = replace(cfg, temperature=1.0)
+    got = sparse_distribution_from_mlx_logits(row, warm, token_counts={0: 1}).to_dense()
+    want = distribution_from_logits(np.array([16.875, 16.875, 3.0, -2.0]), warm, token_counts={0: 1})
+    np.testing.assert_allclose(got, want, rtol=0, atol=1e-6)
 
 
 def test_apply_penalties_mlx_zero_is_exact_noop_identity():

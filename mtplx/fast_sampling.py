@@ -61,6 +61,9 @@ def apply_penalties_mlx(
     token->subtraction map (not clamped; the guard caps it). Returns the same
     array unchanged (no-op) when nothing is active, preserving exactness.
 
+    The penalized row is 32-bit whatever the model's is: at a score of 17 a
+    BF16 step is 0.125, so a 0.05 penalty would vanish and 0.3 become 0.25.
+
     Expects a 1-D logit row (``logits.shape == (vocab,)``); batched callers apply
     it per row (the MTP draft block is a handful of positions, not a hot loop).
     """
@@ -70,6 +73,7 @@ def apply_penalties_mlx(
     overlay_active = bool(penalty_overlay)
     if not counts_active and not overlay_active:
         return logits
+    logits = logits.astype(mx.float32)
     if counts_active:
         ids = np.fromiter(token_counts.keys(), dtype=np.int64, count=len(token_counts))
         counts = np.fromiter(token_counts.values(), dtype=np.float64, count=len(token_counts))
@@ -1287,9 +1291,8 @@ def _device_top_k0_sparse_distribution(
     non-finite rows (so host raises ``NonFiniteLogitsError``) or genuinely
     dense supports exceeding ``_TOP_K0_WIDE_CAP``.
 
-    Penalties come off the widened row, never the model's BF16/FP16 one, where
-    a 0.1 penalty rounds away or doubles. The device's float32 result only
-    picks the candidates; their probabilities use the host's float64 penalty.
+    The device's float32 penalty only picks the candidates; their
+    probabilities use the host's float64 penalty.
     """
     raw = logits.reshape(-1).astype(mx.float32)
     row = apply_penalties_mlx(
