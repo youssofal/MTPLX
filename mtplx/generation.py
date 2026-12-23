@@ -2965,6 +2965,25 @@ def spans_within_gpu_timeout(spans: list[tuple[int, int]], restored: int = 0) ->
     return cut
 
 
+#: Rows of the last piece of a prompt that ``split_short_end`` can leave.
+SHORT_ENDS = (*range(64, 8, -8), *range(8, 0, -1))
+
+
+def split_short_end(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """``spans`` with a last one of 9 to 64 rows read as a multiple of 8 and the rest.
+
+    The 35B's kernels for up to 64 rows are built for their number of rows, and Metal
+    builds them on first use: 0.3 to 0.4 s before the first word, again for every tool
+    result with a length of its own. ``SHORT_ENDS`` makes every length out of 15 widths,
+    and the idle server has met them (``block_draft.serve_loop.lay_out_rehearsal``).
+    """
+
+    if not spans or not 8 < spans[-1][1] - spans[-1][0] <= 64 or not (rest := (spans[-1][1] - spans[-1][0]) % 8):
+        return spans
+    start, end = spans[-1]
+    return [*spans[:-1], (start, end - rest), (end - rest, end)]
+
+
 def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
     """RAM-aware default prefill chunk width when ``MTPLX_PREFILL_CHUNK_SIZE`` is unset.
 
