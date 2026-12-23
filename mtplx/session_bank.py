@@ -4588,8 +4588,11 @@ class SessionBank:
                 or (not cache_has_recurrent and p <= len(tokens))
             }
             lease_rotatable -= lease_pinned
+            # Any other lease (a paged cache too large for a snapshot) refuses
+            # to show its rows, so nobody can read them from it.
+            lease_layers = attention_layers if reason == "one_copy_lease" else ()
             lease_rows_nbytes = (
-                _live_cache_nbytes([cache[index] for index in attention_layers])
+                _live_cache_nbytes([cache[index] for index in lease_layers])
                 + _live_cache_nbytes(mtp_history_cache_ref)
                 + _tree_nbytes(kept_mtp_history)
             )
@@ -4650,7 +4653,7 @@ class SessionBank:
                 lease_mtp_offset=recorded_mtp_offset,
                 lease_kv_offset_is_tensor=recorded_kv_is_tensor,
                 lease_mtp_offset_is_tensor=recorded_mtp_is_tensor,
-                attention_layers=attention_layers,
+                attention_layers=lease_layers,
                 rows=HistoryRows(lease_rows_nbytes),
                 rows_nbytes=lease_rows_nbytes,
                 # Only a prompt's lease says where its prefill resumed, and its
@@ -10102,7 +10105,7 @@ class SessionBank:
         )
         if head is None or not head.attention_layers:
             return
-        head_rows, head_draft = _attention_states(head)
+        head_states: tuple[list[Any], list[Any]] | None = None
         same_history = {id(head.rows)}
         for entry in chat:
             size = entry.prefix_len
@@ -10123,6 +10126,9 @@ class SessionBank:
                 )
             ):
                 continue
+            if head_states is None:
+                head_states = _attention_states(head)
+            head_rows, head_draft = head_states
             own_rows, own_draft = _attention_states(entry)
             rows = [
                 _first_rows(longer, shorter, head.prefix_len, size)
