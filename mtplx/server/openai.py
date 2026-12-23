@@ -35221,6 +35221,7 @@ def build_runtime_receipt(
     prompt_tokens: int = 0,
     cached_tokens: int = 0,
     new_prefill_tokens: int = 0,
+    native_health: Mapping[str, Any] | None = None,
 ) -> Any:
     """Build an authoritative C6 ``RuntimeReceipt`` for /health, /metrics, logs, and CLI."""
     from mtplx.engine.contracts import (
@@ -35278,7 +35279,10 @@ def build_runtime_receipt(
             ),
         )
 
-    native_health = _native_engine_health(state, status=status) if stats is None else None
+    if stats is not None:
+        native_health = None
+    elif native_health is None:
+        native_health = _native_engine_health(state, status=status)
     v3_adapter = getattr(state, "v3_scheduler", None) if state is not None else None
     v3_decode_rounds = 0
     prefix_matched = int(cached_tokens)
@@ -35399,6 +35403,7 @@ def _overlay_honest_receipt_payload(
     stage_metrics: Mapping[str, Any],
     resolved_mode: Any,
     stats: Mapping[str, Any] | None = None,
+    native_health: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Ensure ``RuntimeReceipt`` dict carries all exact INTERFACE.md §2 keys (null at 0)."""
     out = dict(payload)
@@ -35409,7 +35414,7 @@ def _overlay_honest_receipt_payload(
     served = _served_backends_list()
     disp = _extract_dispatch_receipt_metrics(
         stats,
-        _native_engine_health(state) if stats is None else None,
+        (native_health or _native_engine_health(state)) if stats is None else None,
     )
     out.update(
         {
@@ -35448,9 +35453,11 @@ def _overlay_honest_receipt_payload(
     return out
 
 
-def _runtime_receipt_health_fields(state: Any) -> dict[str, Any]:
-    status = _native_engine_status_fields()
-    native_health = _native_engine_health(state, status=status)
+def _runtime_receipt_health_fields(
+    state: Any, native_health: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    if native_health is None:
+        native_health = _native_engine_health(state)
     v3_adapter = getattr(state, "v3_scheduler", None) if state is not None else None
     v3_decode_rounds = 0
     if v3_adapter is not None and hasattr(v3_adapter, "scheduler"):
@@ -35493,13 +35500,14 @@ def _runtime_receipt_health_fields(state: Any) -> dict[str, Any]:
         )
     else:
         session_weighted_pct = stage_metrics["native_round_pct"]
-    receipt = build_runtime_receipt(state)
+    receipt = build_runtime_receipt(state, native_health=native_health)
     payload = _overlay_honest_receipt_payload(
         receipt.to_dict(),
         state=state,
         stage_metrics=stage_metrics,
         resolved_mode=receipt.compute_mode,
         stats=None,
+        native_health=native_health,
     )
     active_routes = list(native_health.get("serves") or [])
     return {
@@ -57403,7 +57411,8 @@ def create_app(state: ServerState) -> FastAPI:
         fan_boost_active = fan_mode in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE) or _smart_fan_boost_active(
             fan_mode, smart_status
         )
-        receipt_fields = _runtime_receipt_health_fields(state)
+        native_health = _native_engine_health(state)
+        receipt_fields = _runtime_receipt_health_fields(state, native_health)
         smode_rt = receipt_fields.get("smode_runtime")
         spec_active = (
             smode_rt.get("speculation_active") if isinstance(smode_rt, Mapping) else None
@@ -57578,7 +57587,7 @@ def create_app(state: ServerState) -> FastAPI:
             "tokenizer_template_hash": state.template_hash,
             "fast_path_env": state.fast_path_env_status,
             "qwen4_install_reports": _qwen4_install_reports(state),
-            "native_engine": _native_engine_health(state),
+            "native_engine": native_health,
             **_native_engine_status_fields(),
             **receipt_fields,
             "profile_env": state.profile_env_status,

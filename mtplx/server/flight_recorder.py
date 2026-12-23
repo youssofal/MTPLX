@@ -47,8 +47,8 @@ from contextlib import suppress
 from typing import Any, Callable
 
 from mtplx import thermal_pressure
-from mtplx.server.chip_energy import own_cpu_joules
 from mtplx.server.flight_history import FlightHistory
+from mtplx.server.chip_energy import own_cpu_joules
 
 _LOG = logging.getLogger(__name__)
 
