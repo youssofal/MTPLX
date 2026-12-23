@@ -149,6 +149,8 @@ def test_the_turns_that_held_one_chat_six_times_hold_it_once():
     newest = held[-1]
     alone = newest.rows_nbytes + newest.lease_aux_nbytes
     assert agents.bank.total_nbytes < 1.25 * alone
+    # The Cache page adds these up.
+    assert sum(row["nbytes"] for row in agents.bank.to_dict()["prefixes"]) == agents.bank.total_nbytes
     for entry in held:  # each still serves its own restore, unchanged
         tokens = states[entry.prefix_len]
         got = agents.restore(tokens + [5, 6])
