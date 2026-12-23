@@ -27,7 +27,7 @@ struct NewMaxToast: View {
                 toastView(info: current)
                     .padding(.top, 56)
                     .padding(.trailing, 18)
-                    .transition(.opacity)
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .allowsHitTesting(false)
@@ -87,7 +87,7 @@ struct NewMaxToast: View {
         let info = ToastInfo(value: value, timestamp: Date())
         let motionEnabled = !backend.configuration.performanceLock && !themeStore.reduceMotionPreference
         if motionEnabled {
-            withAnimation(.easeOut(duration: 0.25)) {
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
                 current = info
             }
         } else {
