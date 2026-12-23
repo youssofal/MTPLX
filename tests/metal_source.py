@@ -34,6 +34,7 @@ def module_source(path) -> str:
 
 def function_source(function) -> str:
     """``inspect.getsource`` with the kernel text written out."""
+    function = inspect.unwrap(function)
     return _in_place(inspect.getsource(function), Path(inspect.getsourcefile(function)))
 
 
