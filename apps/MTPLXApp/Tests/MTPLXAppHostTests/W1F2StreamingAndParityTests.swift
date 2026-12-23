@@ -803,6 +803,38 @@ final class W1F2StreamingAndParityTests: XCTestCase {
         XCTAssertEqual(store.latest?.values["decode_tok_s"]?.doubleValue, 249)
     }
 
+    /// The window shell is mounted on every screen and rebuilds its Model
+    /// controls readout after each wake while the engine runs. If that
+    /// rebuild counted as someone watching the frames, every wake would ask
+    /// for the next one and the frames would never go quiet anywhere.
+    @MainActor
+    func testTheWindowShellsReadoutDoesNotKeepProgressFramesAwake() {
+        let store = makeStore()
+        store.setDaemonStateForTesting(.running)
+        var wakes = 0
+        var rebuilds = 0
+        let observer = store.objectWillChange.sink { wakes += 1 }
+        defer { observer.cancel() }
+        func frame(_ tokS: Double) {
+            let before = wakes
+            store.applyMetricsEventForTesting(progressFrame(tokS))
+            if wakes != before {
+                _ = InferenceParamsSnapshot(backend: store, configuredModelFamily: "qwen4")
+                rebuilds += 1
+            }
+        }
+
+        for index in 0..<4 { frame(100 + Double(index)) }
+        XCTAssertGreaterThan(rebuilds, 0, "the shell never rebuilt, so this would prove nothing")
+        let settled = wakes
+        let silentBefore = store.silentProgressFrameCount
+        for index in 0..<100 { frame(150 + Double(index)) }
+        XCTAssertEqual(wakes, settled, "the shell's own rebuild kept the frames coming")
+        XCTAssertEqual(store.silentProgressFrameCount, silentBefore + 100)
+        // The readout still gets the current frame when a snapshot wakes it.
+        XCTAssertEqual(store.latestAtRest?.values["decode_tok_s"]?.doubleValue, 249)
+    }
+
     /// The live gauge reads the numbers on every pass, so it gets every frame.
     @MainActor
     func testASurfaceThatReadsTheLiveNumbersIsWokenOnEveryFrame() {

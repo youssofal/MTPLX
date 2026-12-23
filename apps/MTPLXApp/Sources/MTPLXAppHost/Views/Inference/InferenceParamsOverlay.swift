@@ -99,7 +99,7 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
         engineUp = backend.daemonState.modelControlsRequireRestart
         cooling = CoolingTierReadout(backend: backend)
         blockDrafter = state == .running || state == .warming
-            ? BlockDrafterReadout(health: backend.health, settings: backend.settings, latest: backend.latest)
+            ? BlockDrafterReadout(health: backend.health, settings: backend.settings, latest: backend.latestAtRest)
             : nil
     }
 }

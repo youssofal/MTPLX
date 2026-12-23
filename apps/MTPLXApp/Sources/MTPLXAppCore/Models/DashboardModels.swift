@@ -2419,6 +2419,15 @@ public struct RetrievalStatus: Codable, Equatable, Sendable {
 }
 
 public struct DashboardSnapshot: Codable, Equatable, Sendable {
+    /// Equal in everything but the engine's own clock (`ts`, `uptimeS`),
+    /// which moves in every snapshot whether or not anything happened.
+    static func sameOffTheClock(_ one: DashboardSnapshot?, _ other: DashboardSnapshot?) -> Bool {
+        guard var one, var other else { return one == nil && other == nil }
+        (one.ts, one.uptimeS) = (0, 0)
+        (other.ts, other.uptimeS) = (0, 0)
+        return one == other
+    }
+
     public var ts: Double
     public var modelId: String
     public var profile: DynamicObject

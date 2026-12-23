@@ -247,7 +247,17 @@ public final class MTPLXBackendStore: ObservableObject {
     /// nil whenever the last probe was answered.
     @Published public private(set) var daemonUnresponsiveFor: TimeInterval?
     @Published public private(set) var capabilities: AppCapabilities?
-    @Published public private(set) var snapshot: DashboardSnapshot?
+    /// Stored on every snapshot, so its clock is always current. Announced
+    /// only when something besides the engine's timestamp and uptime
+    /// changed: those two differ in every snapshot, and an idle engine
+    /// would otherwise wake every view once a second for nothing.
+    public private(set) var snapshot: DashboardSnapshot? {
+        willSet {
+            if !DashboardSnapshot.sameOffTheClock(snapshot, newValue) {
+                objectWillChange.send()
+            }
+        }
+    }
     @LiveTelemetryField public private(set) var latest: MetricsLatest?
     /// Most recent valid completed user turn (non-warmup, non-cancelled, non-error).
     @Published public private(set) var lastCompleted: MetricsLatest?
@@ -343,6 +353,12 @@ public final class MTPLXBackendStore: ObservableObject {
     private var liveWritesAnnounce = true
     /// Progress frames applied without waking the store's observers.
     private(set) var silentProgressFrameCount = 0
+
+    /// The latest progress frame for a reader that redraws on snapshots,
+    /// not on frames. Reading `latest` itself asks for a wake-up on every
+    /// frame; a reader that is always mounted (the window shell) would
+    /// keep that demand open on every screen for as long as the engine runs.
+    public var latestAtRest: MetricsLatest? { _latest.atRest }
 
     fileprivate func noteLiveTelemetryRead() {
         // The store's own event handling reads these fields to merge into
@@ -5382,7 +5398,10 @@ public final class MTPLXBackendStore: ObservableObject {
                 try? persistConfiguration(next)
             }
             return false
+        case .missing(let missing):
+            option = missing
         }
+        let library = configuration.modelLibrary
 
         let destination = modelDownloader.cachedModelPath(
             for: option.hfModelID,
@@ -7150,6 +7169,15 @@ public final class MTPLXBackendStore: ObservableObject {
         }
     }
 
+    private func update<Value: Equatable>(
+        _ field: ReferenceWritableKeyPath<MTPLXBackendStore, Value>,
+        _ value: Value
+    ) {
+        if self[keyPath: field] != value {
+            self[keyPath: field] = value
+        }
+    }
+
     private func apply(snapshot incoming: DashboardSnapshot) {
         let wasApplyingMetricsEvent = applyingMetricsEvent
         applyingMetricsEvent = true
@@ -7195,29 +7223,31 @@ public final class MTPLXBackendStore: ObservableObject {
                 }
             }
         }
-        rolling = snapshot.rolling
-        inFlight = snapshot.inFlight
+        // A snapshot repeats most of what the last one said. Each field is
+        // written, and its observers woken, only when it changed.
+        update(\.rolling, snapshot.rolling)
+        update(\.inFlight, snapshot.inFlight)
         if !snapshot.inFlight.contains(where: Self.hasActivePrefill) {
-            prefillStatus = nil
+            update(\.prefillStatus, nil)
         }
-        sessions = snapshot.sessions
-        sessionBank = snapshot.sessionBank
-        mem = snapshot.mem
-        thermal = snapshot.thermal
-        memoryPressureLevel = snapshot.memoryPressureLevel ?? 0
-        memoryPressureSource = snapshot.memoryPressureSource
-        memoryPlan = snapshot.memoryPlan
-        memoryGuardRecentShed = Self.guardShedRecently(
+        update(\.sessions, snapshot.sessions)
+        update(\.sessionBank, snapshot.sessionBank)
+        update(\.mem, snapshot.mem)
+        update(\.thermal, snapshot.thermal)
+        update(\.memoryPressureLevel, snapshot.memoryPressureLevel ?? 0)
+        update(\.memoryPressureSource, snapshot.memoryPressureSource)
+        update(\.memoryPlan, snapshot.memoryPlan)
+        update(\.memoryGuardRecentShed, Self.guardShedRecently(
             snapshot.memoryGuardEvents,
             now: Date().timeIntervalSince1970
-        )
+        ))
         if daemonState == .running || supervisor.isRunning() {
             adoptDaemonSettings(snapshot.settings, persist: false)
         } else {
             settings = carryableLiveSettingsForCurrentModel() ?? snapshot.settings
             liveSettingsModel = settings == nil ? nil : configuration.model
         }
-        scheduler = snapshot.scheduler
+        update(\.scheduler, snapshot.scheduler)
         // A dashboard snapshot's `latest` is the daemon's most recent
         // completed request, while current request progress lives under
         // `in_flight[].last_progress`. During generation, accepting that
@@ -7913,6 +7943,9 @@ public struct LiveTelemetryField<Value> {
     public var projectedValue: AnyPublisher<Value, Never> {
         subject.eraseToAnyPublisher()
     }
+
+    /// The value, read without counting as someone watching the frames.
+    fileprivate var atRest: Value { subject.value }
 
     @available(*, unavailable, message: "a live telemetry field lives on MTPLXBackendStore")
     public var wrappedValue: Value {
