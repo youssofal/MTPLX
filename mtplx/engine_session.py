@@ -1636,7 +1636,7 @@ class EngineSession:
         }
 
     def resolve_pending_postcommit_for_request(
-        self, prompt_ids: Sequence[int] | None = None
+        self, prompt_ids: Sequence[int] | None = None, *, others_write: bool = False
     ) -> dict[str, Any]:
         """Foreground-request policy for a prior turn's pending postcommit.
 
@@ -1665,7 +1665,9 @@ class EngineSession:
         worker's own 2.0s foreground-pressure self-yield.
 
         Operators restore the old blocking behavior by setting
-        MTPLX_POSTCOMMIT_WAIT_TIMEOUT_S explicitly.
+        MTPLX_POSTCOMMIT_WAIT_TIMEOUT_S explicitly. Not while ``others_write``:
+        the job runs when the model has nothing else to do, so a request that
+        waits for it would wait for every other answer.
 
         Adoption (17 Nov 2026): a RUNNING job whose target the request's
         ``prompt_ids`` start with is the request's own work, already under
@@ -1676,7 +1678,7 @@ class EngineSession:
         off. See ``_postcommit_adoption_enabled``.
         """
         raw = os.environ.get("MTPLX_POSTCOMMIT_WAIT_TIMEOUT_S")
-        if raw is not None and raw.strip():
+        if raw is not None and raw.strip() and not others_write:
             return self.wait_for_pending_postcommit()
         with self._postcommit_lock:
             record = self._pending_postcommit

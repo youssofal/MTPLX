@@ -52901,7 +52901,7 @@ def _merge_response_tail_into_metrics(
             return
 
 
-def _resolve_pending_postcommit(session: Any, prompt_ids: Sequence[int] | None) -> Any:
+def _resolve_pending_postcommit(session: Any, prompt_ids: Sequence[int] | None, state: Any = None) -> Any:
     """The session's policy for the previous turn's running end-of-turn job,
     given this request's prompt where the session takes it: a job building
     that prompt's own prefix is waited for instead of aborted
@@ -52913,7 +52913,9 @@ def _resolve_pending_postcommit(session: Any, prompt_ids: Sequence[int] | None) 
     except (TypeError, ValueError):
         takes_prompt = False
     if takes_prompt:
-        return resolve(prompt_ids=prompt_ids)
+        hub = getattr(state, "inkling_streams", None)
+        others = {"others_write": True} if hub is not None and hub.open_count() else {}
+        return resolve(prompt_ids=prompt_ids, **others)
     return resolve()
 
 
@@ -56450,6 +56452,8 @@ def _install_nano_turns(state: Any, scheduler_config: Any) -> tuple[Any | None, 
     plan = getattr(state, "memory_plan", None)
     if scheduler_config.mode == SchedulerMode.HYPER or not getattr(state.runtime, "mtp_enabled", False):
         return None, "one request at a time: hyper mode, or a pack without its draft heads"
+    if getattr(state.runtime, "dflash2", None) is not None:
+        return None, "one request at a time: a block drafter writes whole answers"
     if plan is None or not getattr(plan, "available", False):
         return None, "one request at a time: the memory plan is unavailable"
     explicit = getattr(state.args, "max_active_requests", None)
@@ -68818,7 +68822,7 @@ def create_app(state: ServerState) -> FastAPI:
                     )
                     ttft_clock.mark("response_tail_wait")
                     early_postcommit_wait = await asyncio.to_thread(
-                        _resolve_pending_postcommit, _pending_session, prompt_ids
+                        _resolve_pending_postcommit, _pending_session, prompt_ids, state
                     )
                 ttft_clock.mark("postcommit_wait")
             # Defect B (2.8 headline): if this conversation's session holds a
@@ -70530,7 +70534,7 @@ def create_app(state: ServerState) -> FastAPI:
                 if response_tail_wait is not None:
                     request_observability["response_tail_wait"] = response_tail_wait
             postcommit_wait_outcome = await asyncio.to_thread(
-                _resolve_pending_postcommit, session, prompt_ids
+                _resolve_pending_postcommit, session, prompt_ids, state
             )
             ttft_clock.mark("postcommit_wait")
             request_observability["postcommit_wait"] = postcommit_wait_outcome

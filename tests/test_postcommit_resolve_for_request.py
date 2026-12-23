@@ -99,3 +99,13 @@ def test_resolve_env_override_restores_bounded_wait(monkeypatch) -> None:
     assert outcome["waited"] is True
     assert outcome["outcome"] == "timeout"
     assert 0.15 <= elapsed < 2.0, f"expected the legacy bounded wait, got {elapsed:.3f}s"
+
+
+def test_a_request_never_waits_for_an_idle_job_while_others_write(monkeypatch) -> None:
+    """The job starts when the model has nothing else to do; the app asks to wait up to 30 s for it."""
+    monkeypatch.setenv("MTPLX_POSTCOMMIT_WAIT_TIMEOUT_S", "30")
+    session = _new_session()
+    session.set_pending_postcommit(Future(), reason="tool_call_history_rewrite", token_count=4_000)
+    t0 = time.monotonic()
+    outcome = session.resolve_pending_postcommit_for_request(others_write=True)
+    assert time.monotonic() - t0 < 0.5 and outcome["outcome"] == "aborted_for_foreground"
