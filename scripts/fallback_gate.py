@@ -297,7 +297,27 @@ def main() -> int:
     began = time.time()
     server = subprocess.Popen(command, env=env, stdout=sink, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd="/", start_new_session=False)
     key = command[command.index("--api-key") + 1] if "--api-key" in command else None
-    client, steps, health = Client(args.port, args.timeout, key), [], {}
+    client, steps, ready, whole = Client(args.port, args.timeout, key), [], None, False
+
+    def verdict() -> int:
+        table, bad = report(read_rows(log, ready, offset), steps)
+        missing = sorted({s["step"] for s in steps} - {r["step"] for r in table})
+        if args.json:
+            args.json.parent.mkdir(parents=True, exist_ok=True)
+            args.json.write_text(json.dumps({"command": command[1:], "ready_s": round(ready - began, 1), "settle_s": args.settle,
+                                             "whole": whole, "rows": table, "steps_without_a_row": missing}, indent=1))
+        if not whole:
+            print("FAIL: cut short, what is above is all that ran")
+        if missing:
+            print("FAIL: no log row for " + ", ".join(missing))
+        if bad:
+            print(f"FAIL: {bad} of {len(table)} requests left the compiled engine")
+        if whole and not bad and not missing:
+            print(f"PASS: {len(table)} requests, every round compiled")
+            return 0
+        return 1
+
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
         while True:
             try:
@@ -311,12 +331,14 @@ def main() -> int:
             time.sleep(0.25)
         ready = time.time()
         client.model = client.get("/v1/models")["data"][0]["id"]
-        print(f"ready after {ready - began:.1f} s: {client.model}, started as {args.start}")
+        print(f"ready after {ready - began:.1f} s: {client.model}, started as {args.start}", flush=True)
         time.sleep(args.settle)
         session(client, args, picked, steps)
-        time.sleep(1.5)
-        health = client.get("/health")
+        time.sleep(1.5)  # the last row reaches the log
+        whole = True
     finally:
+        result = verdict() if ready else 1
+        sys.stdout.flush()
         for sig, wait in ((signal.SIGINT, 25), (signal.SIGTERM, 10), (signal.SIGKILL, 5)):
             if server.poll() is None:
                 server.send_signal(sig)
@@ -324,19 +346,7 @@ def main() -> int:
                     server.wait(wait)
                 except subprocess.TimeoutExpired:
                     continue
-    table, bad = report(read_rows(log, ready, offset), steps)
-    missing = sorted({s["step"] for s in steps} - {r["step"] for r in table})
-    if args.json:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps({"command": command[1:], "ready_s": round(ready - began, 1), "settle_s": args.settle, "rows": table,
-                                         "steps_without_a_row": missing, "warmup": (health.get("warmup") or health.get("startup_warmup"))}, indent=1))
-    if missing:
-        print("FAIL: no log row for " + ", ".join(missing))
-    if bad:
-        print(f"FAIL: {bad} of {len(table)} requests left the compiled engine")
-    if not bad and not missing:
-        print(f"PASS: {len(table)} requests, every round compiled")
-    return 1 if bad or missing else 0
+    return result
 
 
 if __name__ == "__main__":
