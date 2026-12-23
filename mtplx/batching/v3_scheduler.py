@@ -2042,10 +2042,11 @@ class V3SchedulerStats:
 _DEFAULT_MAX_FINISHED_RETAINED = 4096
 
 
+# A cancel drops these from the caller's thread while the owner may be in the middle of a round
+# with the slot. The sampler stays: that round, and the program it may compile, still reads it.
 _TRANSIENT_FINISHED_METADATA_KEYS: tuple[str, ...] = (
     "token_callback",
     "prefill_callback",
-    "sampler",
     "generation_kwargs",
     "_published_cow_checkpoint",
     "_published_cow_lease",
