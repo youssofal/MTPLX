@@ -185,24 +185,79 @@ def test_m1_and_m2_never_widen_past_the_default_chunk(monkeypatch):
         assert gen._auto_default_prefill_chunk_size(4096) == 4096
 
 
-def test_watchdog_restored_suffix_limits_and_span_subdivision(monkeypatch):
-    monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g14s")
-    assert gen._watchdog_restored_suffix_limits(16000) == (None, None)
-    assert gen._watchdog_restored_suffix_limits(32768) == (64, 512)
-    assert gen._watchdog_restored_suffix_limits(65536) == (32, 256)
-    assert gen._watchdog_restored_suffix_limits(104000) == (32, 128)
+def _read_after_restore(monkeypatch, cached, new):
+    """``(settled first, [(first position, rows), ...])`` of the real restored-chat read."""
+    settled, reads = [], []
 
-    monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g15s")
-    assert gen._watchdog_restored_suffix_limits(32768) == (None, None)
-    assert gen._watchdog_restored_suffix_limits(65536) == (128, 1024)
-    assert gen._watchdog_restored_suffix_limits(112800) == (64, 512)
+    def forward_ar(tokens, *, emit_logits=True, **_kwargs):
+        reads.append(int(tokens.shape[1]))
+        return mx.zeros((1, 1, 8), dtype=mx.float32) if emit_logits else None
 
-    monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g17s")
-    assert gen._watchdog_restored_suffix_limits(131072) == (None, None)
+    rt = SimpleNamespace(
+        model=None, model_path=None, mtp_enabled=False, diagnostic_counters={}, forward_ar=forward_ar,
+        repage_target_prefill_cache=lambda cache: False,
+    )
+    monkeypatch.setattr(gen, "_eval_cache_roots", lambda cache: settled.append(len(reads)))
+    restored = SimpleNamespace(
+        cache=[SimpleNamespace(state=())], hidden=None, mtp_history_cache=None, entry=None
+    )
+    gen._prefill_restored_prompt_suffix(
+        rt,
+        restored,
+        list(range(new)),
+        base_hidden_variant="post_norm",
+        mtp_hidden_variant="post_norm",
+        mtp_history_policy="cycle",
+        tokens_total=cached + new,
+        cached_tokens=cached,
+    )
+    first, out = cached, []
+    for rows in reads:
+        out.append((first, rows))
+        first += rows
+    assert first == cached + new
+    return settled[:1] == [0], out
 
-    spans = [(0, 300), (300, 417)]
-    sub = gen._subdivide_prefill_spans(spans, 128)
-    assert sub == [(0, 128), (128, 256), (256, 300), (300, 417)]
+
+def _fresh_rows(position, whole):
+    """Rows a fresh prompt of the same length may read in one go from ``position`` on."""
+    return next(end - start for start, end in gen._iter_prefill_chunk_spans(whole) if start <= position < end)
+
+
+@pytest.mark.parametrize(
+    "arch,cores",
+    [("applegpu_g13s", 32), ("applegpu_g14s", 38), ("applegpu_g14s", 19), ("applegpu_g14d", 76), ("applegpu_g15s", 40)],
+    ids=["m1-max", "m2-max", "m2-pro", "m2-ultra", "m3-max"],
+)
+@pytest.mark.parametrize("cached,new", [(30_000, 30_000), (32_000, 60_000), (60_000, 30_000), (112_861, 4_000)])
+def test_a_restored_chat_reads_new_text_no_wider_than_a_fresh_prompt_there(
+    _as_shipped, monkeypatch, arch, cores, cached, new
+):
+    # The restored read had its own table by saved length: under 32,768 saved
+    # tokens it had no limit, so 30,000 new ones ran 2,048 wide up to 60,000.
+    _as_shipped(arch, cores)
+    _settled, reads = _read_after_restore(monkeypatch, cached, new)
+    for first, rows in reads:
+        assert rows <= _fresh_rows(first, 1_000_000), (first, rows)
+
+
+def test_a_restored_chat_settles_its_copies_first_where_the_time_limit_bites(_as_shipped, monkeypatch):
+    # M2 Max, 417 new tokens after 112,861 restored: a GPU timeout from the lazy copies (#422).
+    _as_shipped("applegpu_g14s", 38)
+    settled, reads = _read_after_restore(monkeypatch, 112_861, 417)
+    assert settled and max(rows for _first, rows in reads) == 256
+    # A short tool result further down still takes one read.
+    settled, reads = _read_after_restore(monkeypatch, 60_000, 417)
+    assert settled and reads == [(60_000, 417)]
+    assert _read_after_restore(monkeypatch, 8_000, 417) == (False, [(8_000, 417)])
+
+
+@pytest.mark.parametrize("arch", ["applegpu_g16s", "applegpu_g17s"], ids=["m4-max", "m5-max"])
+def test_newer_macs_restore_a_chat_as_before(_as_shipped, monkeypatch, arch):
+    _as_shipped(arch, 40)
+    assert _read_after_restore(monkeypatch, 131_072, 417) == (False, [(131_072, 417)])
+    _settled, reads = _read_after_restore(monkeypatch, 131_072, 6_001)
+    assert max(rows for _first, rows in reads) == 2048
 
 
 def test_qwen4_midloop_sync_on_m2_and_async_on_m5(monkeypatch):
