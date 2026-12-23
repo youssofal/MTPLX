@@ -1746,9 +1746,9 @@ def test_tensor_units_round_like_the_ordinary_cores_at_every_width(dtype: mx.Dty
         x8 = x16[:, :8]
         alone = mx.concatenate([trunk.project(trunk.rotate(x16[:, r : r + 1], signs, bits), w, s, b, bits)[0] for r in range(16)], axis=1)
         for rows in (*range(1, 9), 9, 12, 16, 17):
-            for greedy in (False, True):  # a sampled single row is cheaper in MLX; at temperature 0 it needs the bits it has in company
+            for greedy in (False, True):  # one row is cheaper in MLX; temperature 0 must repeat the bits of one-word steps
                 with row_stable_verify(greedy):
-                    assert trunk.supported(mx.zeros((1, rows, k), dtype), w, s, b, 64, bits, "affine") == (rows <= 16 and (rows > 1 or greedy))
+                    assert trunk.supported(mx.zeros((1, rows, k), dtype), w, s, b, 64, bits, "affine") == (1 < rows <= 16 and not greedy)
             if rows <= 16:
                 out = trunk.project(trunk.rotate(x16[:, :rows], signs, bits), w, s, b, bits)[0]
                 assert _same_bits(out, alone[:, :rows]), (k, n, rows)

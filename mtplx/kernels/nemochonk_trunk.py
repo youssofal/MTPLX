@@ -10,8 +10,9 @@ work to the tensor units of an M5. Those take whole bytes at twice the pace of 1
 so x goes in as two bytes a value and the weights as the codes they are stored in. Eight rows
 then cost what one costs; sixteen, a round that several chats share, read the weights once too.
 The error against exact arithmetic is that of ``_AFFINE``; one to four outputs in a hundred round
-the other way. A row gets the same bits at any width, so with the switch on temperature 0 runs
-here too and drafting cannot change its answer.
+the other way. A row gets the same bits at any width.
+
+At temperature 0 a check must repeat the bits of one-word steps, so it stays with ``row_stable_verify``.
 
 Shapes are read at run time, so few pipelines serve every layer, and :func:`prove` checks
 each against exact arithmetic on this Mac when a pack loads.
@@ -394,10 +395,10 @@ def supported(x, w, scales, biases, group_size, bits, mode):
         and x.shape[2] % 64 == 0 and mx.default_device() == mx.gpu
     ):
         return False
-    rows, same_at_any_width = x.shape[1], row_stable_verify_required()  # the second: temperature 0
-    if in_bytes(x.dtype, bits):
-        return rows <= BYTE_ROWS and (rows > 1 or same_at_any_width)  # a sampled single row costs less in MLX
-    return ("affine", x.dtype, bits, rows) in _PROVEN and not same_at_any_width
+    rows = x.shape[1]
+    if row_stable_verify_required():  # temperature 0
+        return False
+    return 1 < rows <= BYTE_ROWS if in_bytes(x.dtype, bits) else ("affine", x.dtype, bits, rows) in _PROVEN
 
 
 def rotate(x, signs, bits):
