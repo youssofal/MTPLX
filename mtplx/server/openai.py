@@ -82,7 +82,7 @@ from mtplx.a3b_mtp_batch import (
 from mtplx.adaptive import AdaptiveDepthPolicy, ExpectedValueDepthPolicy
 from mtplx.attention_context import attention_phase
 from mtplx.cache_state import snapshot_cache
-from mtplx.token_ids import as_token_tuple
+from mtplx.token_ids import as_token_list, as_token_tuple
 from mtplx.one_copy import (
     anchor_nbytes as one_copy_anchor_nbytes,
     one_copy_runtime,
@@ -9628,7 +9628,7 @@ def _session_frontier_ids(token_ids: Sequence[int], splice: Any) -> list[int] | 
     session switch is off.
     """
 
-    ids = list(map(int, token_ids))
+    ids = as_token_list(token_ids)
     if splice is None:
         return ids
     if not _vision_session_frontier_enabled():
@@ -19597,8 +19597,8 @@ def _splice_committed_token_ids(
     from mtplx.token_prefix import common_run_len
     from mtplx.vision.splice import is_image_key
 
-    prompt = list(map(int, prompt_ids))
-    stream = list(map(int, committed))
+    prompt = as_token_list(prompt_ids)
+    stream = as_token_list(committed)
     receipt: dict[str, Any] = {"spans": 0, "tokens_in": 0, "tokens_out": 0}
     if not prompt or not stream:
         if include_stopped_reason:
@@ -19623,7 +19623,8 @@ def _splice_committed_token_ids(
             return None
         return text
 
-    out: list[int] = prompt[:common]
+    out = as_token_list(prompt)
+    del out[common:]
     p = common
     c = common
     spans = 0
@@ -20181,7 +20182,7 @@ def _maybe_canonicalize_committed_reasoning(
         session = sessions.peek(session_id)
     except Exception:
         return None
-    committed = tuple(getattr(session, "committed_token_ids", ()) or ()) if session is not None else ()
+    committed = as_token_tuple(getattr(session, "committed_token_ids", ()) or ())
     committed_source = "session"
     compare_ids: list[int] | None = None
     shared_others: list[tuple[int, ...]] = []
