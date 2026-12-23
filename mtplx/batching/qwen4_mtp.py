@@ -353,8 +353,6 @@ def _blocks(entry, end):
     # Invalid blocks are masked by the live per-row offsets in pooled_block_scores.
     if end // entry.ratio <= entry.indexer_budget // entry.ratio:
         return 0
-    if getattr(entry, "is_paged", False):
-        return _capacity(entry)[1] * int(entry.bpp)
     return int(entry.pooled.shape[1])
 
 
@@ -688,12 +686,13 @@ class _Runner:
                 if any(p != o // idx.ratio for o, p in zip(head.offsets, head.pooled_lens)):
                     idx._extend_pooled_batched(head, head.offsets)
                 wp = head.ensure_tail_pages_writable(width, bucket_pool=True)
-                pt = head.replay_page_table(bucket_pages=True)
+                # The history ends a row before the chat, or starts late. One table width for both keeps
+                # a group on one step there; past 64K tokens the history is a window with its own width.
+                pt = head.page_table_array(min_pages=max_pages if max_pages <= 256 else 64)
+                draft_pages = int(pt.shape[1])
                 paged_extra += (pt, *wp)
-                head_cap = min(
-                    int(pt.shape[1]) * int(head.page_size), int(head.indexer_budget) + int(head.page_size)
-                )
-                binding.draft_cap = _capacity(head)
+                head_cap = min(draft_pages * int(head.page_size), int(head.indexer_budget) + int(head.page_size))
+                binding.draft_cap = "paged", draft_pages
             paged_spec = (int(lead.page_size), dense_cap, head_cap)
             # Not how many pages the pool holds: a row is reached by its page
             # number, and a pool that grows keeps its programs.
@@ -752,6 +751,10 @@ class _Runner:
             )
             mixed = isinstance(candidates, tuple)
             copying = candidates is not None and not mixed
+            if copying and n_real > 1 and self.aux is not None and binding.sparse_rows is not None:
+                # Every agent copies in the same round too rarely for a step of its own, which the
+                # others would wait for: the copied words take the place of the drafts.
+                candidates, mixed, copying = (active_mask, candidates), True, False
 
         if is_paged:
             max_pages_b = int(paged_extra[0].shape[1]) if paged_extra else 1
@@ -762,7 +765,12 @@ class _Runner:
             )
         else:
             blocks = _blocks(lead, end)
-        draft_blocks = 0 if is_ar else _blocks(head, d_end)
+        if is_ar:
+            draft_blocks = 0
+        elif head_paged:  # scored whenever the chat is, so that both cross 2,048 tokens in the same round
+            draft_blocks = draft_pages * int(head.bpp) if blocks else 0
+        else:
+            draft_blocks = _blocks(head, d_end)
         bucket_keys = (
             binding.keys + (binding.keys[0],) * (bucket_n - n_real)
             if (is_ar and bucket_n > n_real)
@@ -1124,10 +1132,6 @@ class _TraceDeclined(Exception):
 
 
 def _capacity(entry):
-    """What of a bank's size is part of a step: a rectangle's rows, a page table's width."""
-
-    if getattr(entry, "is_paged", False):
-        return "paged", int(entry.replay_page_table(bucket_pages=True).shape[1])
     return min(entry.keys.shape[2], entry.raw_keys.shape[1], entry.pooled.shape[1] * entry.ratio)
 
 
