@@ -8653,8 +8653,6 @@ class PagedBatchedQSACache(BatchedQSACache):
 
         if not caches:
             raise ValueError("PagedBatchedQSACache.from_single_caches requires at least one QSACache")
-        if existing is None:
-            existing = next((c._pool for c in caches if isinstance(c, HeldQSACache) and c._pool._retired), None)
         ratio = int(caches[0].ratio)
         pg = int(getattr(existing, "page_size", page_size)) if existing is not None else int(page_size)
         previous = existing.batch_size if existing is not None else 0
@@ -8738,6 +8736,10 @@ class PagedBatchedQSACache(BatchedQSACache):
                     break
             total_s = (off_s + pg - 1) // pg if off_s > 0 else 1
             needed_pages += max(0, total_s - n_shared)
+        if needed_pages > out._pool_cap and previous == 0 and existing is not None and not any(c in out._held for c in caches):
+            # No room in a pool that only departed chats live in: moving it would cost more than a new one.
+            existing._take_over_held(out)
+            return cls.from_single_caches(caches, page_size=pg, reserved=reserved, verify_width=verify_width)
         if needed_pages > out._pool_cap:
             use_native_bucket = bool(
                 out._native_bucketed
@@ -9198,9 +9200,13 @@ def merge_qwen4_caches(
     *,
     paged: Optional[bool] = None,
     page_size: int = 256,
+    pools: Optional[list[Any]] = None,
     **limits: int,
 ) -> list[Any]:
-    """Merge ``B`` per-slot Qwen4 model/MTP cache lists into one batched cache list."""
+    """Merge ``B`` per-slot Qwen4 model/MTP cache lists into one batched cache list.
+
+    ``pools`` names, layer by layer, a page pool that nobody writes in but departed chats still live in.
+    """
 
     if not caches_per_slot:
         raise ValueError("merge_qwen4_caches requires at least one slot cache")
@@ -9213,7 +9219,7 @@ def merge_qwen4_caches(
             if _should_use_paged_qsa(layer_entries, paged=paged):
                 merged.append(
                     PagedBatchedQSACache.from_single_caches(
-                        layer_entries, page_size=page_size, **limits
+                        layer_entries, existing=pools[layer_idx] if pools else None, page_size=page_size, **limits
                     )
                 )
             else:

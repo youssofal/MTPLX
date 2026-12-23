@@ -234,7 +234,7 @@ def _env(*, compute_mode: str = "smode_std", eos_on_input: int | None = None):
         state.sessions.get_or_create(owner).commit(
             prompt_ids=frontier, generated_ids=list(slot.emitted_tokens), finish_reason="stop",
         )
-        return res, tuple(frontier) + tuple(slot.emitted_tokens)
+        return res, (tuple(frontier) + tuple(slot.emitted_tokens))[: res["prefix_len"]]
 
     def bank_solo_block(prompt, splice, owner, gen_tokens: list[int], *, ring_at_final: bool = False):
         """Simulate real solo block-drafter one-copy lease handoff (prompt lease -> P+G1 lease)."""
@@ -357,13 +357,14 @@ def test_solo_block_to_shared_exact_twice_and_return_solo_block_stamped_bank(com
         _, e3_key = env.postcommit(retry2, retry2_st, p_img, s_img, owner)
         env.driver.release_slot(7)
         e3 = env.bank._entries[e3_key]
-        assert e3.mtp_history_cache_ref[0].offset == 4  # G3-1 < G3
+        # It ended beside a stream that still writes, so its last token waits for the next turn.
+        assert e3.prefix_len == len(p_img) + 4 and e3.mtp_history_cache_ref[0].offset == 3
         assert extract_ring_snapshot_from_entry(e3, len(p_img)) is not None
 
         # Continuation extending E3 on V3 preserves post-seed MTP rows cleanly (clone leaves E3 intact).
         p_cont = list(p_img) + list(retry2.emitted_tokens) + [1, 2]
         cont, _, _ = env.prefill(5, p_cont, owner=owner, splice=_images(p_cont, (101, 202)), max_tokens=4, commit_prompt=False)
-        assert cont.prefix_restored_tokens == len(p_img) + 5
+        assert cont.prefix_restored_tokens == len(p_img) + 4
         assert env.driver._slot_has_aligned_mtp_locked(5) and env.driver._slot_single_mtp_caches[5][0].offset == 6
         env.driver.release_slot(5)
 

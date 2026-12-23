@@ -68,6 +68,7 @@ from mtplx.memory_plan import (
 from mtplx.models.qwen4_exp import (
     Attention,
     BatchedQSACache,
+    HeldQSACache,
     PagedBatchedQSACache,
     QSACache,
     TextArgs,
@@ -1244,7 +1245,8 @@ def test_r1_p0_1_rectangular_pricing_parked_page_switch_and_cold_fallback_guard(
     assert dr2._active_cache[0]._pool_used == 128 and dr2._active_cache[0]._pool_cap == 128
     parked = [layer[0] for layer in dr2._slot_single_caches.values()]
     assert len(parked) == 16
-    assert sum(int(z.kv.keys.shape[2]) for z in parked) == 0, "Parked paged lanes must keep 0 dense prefix rows!"
+    # They stay where they are, and the next eight write in the same pool.
+    assert all(isinstance(z, HeldQSACache) and z._pool is dr2._active_cache[0] for z in parked)
     assert len({id(p) for z in parked for p in (z._cow_prefix_pages or ())}) == 128
 
     # 3. Failed COW attachment rechecks growth_guard before falling back to cold prefill!
@@ -1347,7 +1349,7 @@ def test_r1_p0_3_native_mtp_zero_paged_decline_and_128k_draft_window() -> None:
     for cohort_ids in ((1, 2), (1, 2, 3), (1, 3), (1,)):
         dr_m._sync_active_cohort(cohort_ids)
         held = dr_m._active_cache[0]
-        assert type(held) is (PagedBatchedQSACache if len(cohort_ids) > 1 else BatchedQSACache)
+        assert type(held) is PagedBatchedQSACache  # the last one keeps its pages
         assert len(cohort_ids) == 1 or held.shared_page_count == 2
         assert dr_m._active_mtp_cache is not None and type(dr_m._active_mtp_cache[0]) is BatchedQSACache
 
@@ -1740,11 +1742,11 @@ def test_r2_p0_1_staggered_ar_join_and_cancel_shrink_layout_pricing_parity() -> 
     assert cap._uses_paged_layout(list(s2._active.values()))[0] is True
     assert s2._reserved_bytes <= reserved_23 <= cap.budget_bytes
 
-    # Cancel down to 1 solo survivor (131K): cleanly collapses back to contiguous BatchedQSACache.
+    # Cancel down to 1 solo survivor (131K): it writes on in its pages and is priced as one stream.
     for k in range(9, 30):
         assert s2.cancel(str(k))
     _advance(s2, dr2, 1)
-    assert not dr2._active_cache[0].is_paged and type(dr2._active_cache[0]) is BatchedQSACache
+    assert type(dr2._active_cache[0]) is PagedBatchedQSACache and dr2._active_cache[0].total_live_pages < 520
     assert cap._uses_paged_layout(list(s2._active.values()))[0] is False
     assert s2._reserved_bytes <= cap.budget_bytes
 

@@ -37722,6 +37722,8 @@ class _Qwen4BatchedExecutionDriver:
         self._active_slot_ids: tuple[int, ...] = ()
         self._active_cache: list[Any] | None = None
         self._active_mtp_cache: list[Any] | None = None
+        # The page pool of the last group, layer by layer, for as long as chats that left still live in it.
+        self._resting_pools: tuple[Callable[[], Any], ...] = ()
         self._cohort_epoch: int = 0
         self._hc_extended_widths: set[int] = set()
         self._warmed_mtp_shapes: set[tuple[int, str, int]] = set()
@@ -38856,7 +38858,9 @@ class _Qwen4BatchedExecutionDriver:
                 self._active_cache, self._active_mtp_cache,
                 *self._slot_single_caches.values(), *self._slot_single_mtp_caches.values(),
             )
-            return sum(int(getattr(entry, "nbytes", 0)) for bank in banks if bank for entry in bank)
+            # A paused stream may live in a pool, which then counts once.
+            owners = {id(o): o for bank in banks if bank for entry in bank for o in (getattr(entry, "_pool", entry),)}
+            return sum(int(getattr(owner, "nbytes", 0)) for owner in owners.values())
 
         held = _held_bytes()
         min_newcomer = 0 if checkpoint_bytes else self._newcomer_private_prefill_floor_bytes(slot)
@@ -41368,9 +41372,11 @@ class _Qwen4BatchedExecutionDriver:
         self._slot_single_mtp_caches.update(draft_rows)
         self._active_cache, self._active_mtp_cache, self._active_slot_ids = kept, kept_drafts, ids
         if not ids:
-            for entry in group or ():
-                if getattr(entry, "is_paged", False):
-                    entry.retire()
+            # The chats that left keep the pool alive, not the driver.
+            pools = [entry if getattr(entry, "is_paged", False) else None for entry in group or ()]
+            for pool in filter(None, pools):
+                pool.retire()
+            self._resting_pools = tuple(weakref.ref(pool) if pool is not None else (lambda: None) for pool in pools)
         elif not park or self._active_cache_is_paged():
             self._sync_scheduler_layout_state(ids, is_paged=self._active_cache_is_paged())
 
@@ -41583,9 +41589,11 @@ class _Qwen4BatchedExecutionDriver:
 
         for sid in req_ids:
             self._attach_leader_published_cow_pages(sid)
+        singles = [self._slot_single_caches.pop(sid) for sid in req_ids]
+        pools = [pool() for pool in self._resting_pools] if self._resting_pools else [None] * len(singles[0])
+        self._resting_pools = ()
         [self._active_cache] = regroup_by_layer(
-            lambda *rows: merge_qwen4_caches(rows, paged=paged, **limits),
-            *(self._slot_single_caches.pop(sid) for sid in req_ids),
+            lambda pool, *rows: merge_qwen4_caches(rows, paged=paged, pools=pool, **limits), pools, *singles,
         )
         if paged:
             self._sync_scheduler_layout_state(req_ids, is_paged=True)

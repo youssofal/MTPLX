@@ -180,18 +180,19 @@ def test_live_join_pause_and_departure_use_admitted_rows_and_private_storage(mon
                 assert target.slot_num_pages == [1, 16, 32][:i]
                 assert target.k_pages.shape[0] == (32, 64)[i - 2]
             assert driver._active_mtp_cache[0].keys.shape[2] == (2048, 4096, 12288)[i - 1]
+        # The last one writing keeps its pages; the paused ones keep theirs, and lose nothing when read.
         driver._sync_active_cohort((2,))
-        assert driver._active_cache[0].keys.shape[2] == 8192
-        assert driver._active_cache[0].keys[0, 0, :4093, 0].tolist() == list(range(4093))
+        assert driver._active_cache[0].k_pages is target.k_pages and driver._active_cache[0].slot_num_pages == [16]
+        assert driver._active_cache[0].extract_slot(0).kv.keys[0, 0, :4093, 0].tolist() == list(range(4093))
         paused, saved = driver._slot_single_caches[3]
-        assert paused.kv.keys[0, 0, :, 0].tolist() == list(range(8192)) and saved[0][0, 0].item() == 3
+        assert paused.kv.keys[0, 0, :8192, 0].tolist() == list(range(8192)) and saved[0][0, 0].item() == 3
         for a, b in ((paused.kv.keys, target.k_pages), (saved[0], recurrent[0])):
             assert not np.shares_memory(np.asarray(a), np.asarray(b))
         driver._sync_active_cohort((1, 2, 3))
         driver.release_slot(3)
         driver.release_slot(2)
-        assert driver._active_cache[0].keys.shape[2] == 2048
-        assert driver._active_cache[0].keys[0, 0, 255, 0].item() == 255
+        assert driver._active_slot_ids == (1,) and driver._active_cache[0].total_live_pages == 1
+        assert driver._active_cache[0].extract_slot(0).kv.keys[0, 0, 255, 0].item() == 255
         assert driver._active_cache[1][0][0, 0].item() == 1
 
 
@@ -427,10 +428,9 @@ def test_tool_append_gets_one_restore_opportunity_then_obeys_actual_remainder():
 
 
 @pytest.mark.parametrize("with_mtp", [False, True])
-def test_disjoint_turn_rotation_drops_prior_active_buffers_before_merge(monkeypatch, with_mtp):
-    """Prove _retain_cohort((), park=True) frees prior active buffers before merge_qwen4_caches."""
+def test_turns_that_rotate_hold_every_conversation_once(monkeypatch, with_mtp):
+    """Two streams that write by turns stay in one pool: a turn that changes moves the draft bank and nothing else."""
     import gc
-    import weakref
     from types import SimpleNamespace
     import mlx.core as mx
     from mtplx.models.qwen4_exp import ArraysCache, QSACache
@@ -453,23 +453,12 @@ def test_disjoint_turn_rotation_drops_prior_active_buffers_before_merge(monkeypa
         mx.eval(st[0])
         return [qsa(rows), qsa(rows), st]
 
-    row_bytes = (2 + int(with_mtp)) * (2 * 2 * 64 + 64 + 16) * 2
+    row_bytes = (2 * 2 * 64 + 64 + 16) * 2
     driver = _Qwen4BatchedExecutionDriver(SimpleNamespace(), None, None)
     monkeypatch.setattr(driver, "_has_mtp", lambda slot=None: with_mtp)
-    orig_retain = driver._retain_cohort
-    snapshots = []
-
-    def spy_retain(ids, *, park=False):
-        orig_retain(ids, park=park)
-        gc.collect()
-        snapshots.append((ids, driver._active_cache is None, mx.get_active_memory()))
-
-    monkeypatch.setattr(driver, "_retain_cohort", spy_retain)
     with mx.stream(mx.cpu):
-        # Capture unrelated process-wide active MLX memory before constructing this fixture.
         gc.collect()
         baseline_active = mx.get_active_memory()
-
         for sid, rows in ((1, 6352), (2, 8190)):
             driver._live_slots[sid] = SimpleNamespace(reserved_tokens=8192, verify_width=4, metadata={})
             driver._slot_single_caches[sid] = bank(rows)
@@ -477,37 +466,19 @@ def test_disjoint_turn_rotation_drops_prior_active_buffers_before_merge(monkeypa
                 driver._slot_single_mtp_caches[sid] = [qsa(rows - 1)]
         driver._sync_active_cohort((1, 2))
         driver._materialize_cache_leaves(driver._active_cache, driver._active_mtp_cache)
-        driver._sync_active_cohort((1,))  # compact detach: park 2, keep 1@8192
-
-        # Turn rotation (1,)@8192 -> (2,)@12288, advance 2 to worst-case 12288, then rotate back (2,) -> (1,)@8192.
-        driver._live_slots[2].reserved_tokens = 12_288
-        ref_1 = weakref.ref(driver._active_cache[0])
-        driver._sync_active_cohort((2,))
-        assert ref_1() is None
-        assert snapshots[-1][:2] == ((), True)
-        driver._materialize_cache_leaves(driver._active_cache, driver._active_mtp_cache)
-        for layer in driver._active_cache[:-1]:
-            layer.offsets, layer.pooled_lens = [12_288], [3_072]
-        if with_mtp:
-            driver._active_mtp_cache[0].offsets, driver._active_mtp_cache[0].pooled_lens = [12_287], [3_071]
-        del layer
-        driver._slot_single_caches[1] = bank(8192)
-        if with_mtp:
-            driver._slot_single_mtp_caches[1] = [qsa(8191)]
-
+        pool = driver._active_cache[0]
+        pages, buffer = [list(p) for p in pool._slot_pages], pool.k_pages
+        del pool
         gc.collect()
         mx.reset_peak_memory()
-        ref_2 = weakref.ref(driver._active_cache[0])
-        ref_2_mtp = weakref.ref(driver._active_mtp_cache[0]) if with_mtp else None
-        driver._sync_active_cohort((1,))
-        assert ref_2() is None
-        assert ref_2_mtp is None or ref_2_mtp() is None
-        driver._materialize_cache_leaves(driver._active_cache, driver._active_mtp_cache)
-        # Right after _retain_cohort((), park=True), active memory holds only the two parked caches (<= 20480 rows).
-        assert snapshots[-1][:2] == ((), True)
-        assert snapshots[-1][2] - baseline_active <= 20_544 * row_bytes
-        # Full two-phase peak stays within detach_peak (32768 rows), far below the double-counted 40960-row sum.
-        assert mx.get_peak_memory() - baseline_active <= 33_000 * row_bytes
+        for ids in ((1,), (2,), (1,), (2, 1)):
+            driver._sync_active_cohort(ids)
+            driver._materialize_cache_leaves(driver._active_cache, driver._active_mtp_cache)
+            assert driver._active_cache[0].k_pages is buffer
+            assert driver._active_cache[0]._slot_pages == [pages[sid - 1] for sid in ids]
+        # 64 pages of 256 rows in both layers. A draft bank is 8,192 rows a stream: held in the group and on its way out or in.
+        rows = 2 * 64 * 256 + int(with_mtp) * 5 * 8256
+        assert mx.get_peak_memory() - baseline_active <= rows * row_bytes + (1 << 16)
 
 
 _FLASH_ROW_BYTES = 32_604
@@ -1006,7 +977,7 @@ def test_four_long_agents_fit_together_because_only_one_layer_exists_twice():
 
 
 @pytest.mark.parametrize("change", ["join", "leave", "split", "grow"])
-def test_a_group_changes_without_a_second_copy_of_its_conversations(change):
+def test_a_group_changes_without_a_second_copy_of_its_conversations(change, monkeypatch):
     import mlx.core as mx
 
     from mtplx.models import qwen4_exp as m
@@ -1045,6 +1016,7 @@ def test_a_group_changes_without_a_second_copy_of_its_conversations(change):
         mx.eval([a for e in want for a in m.qwen4_cache_arrays(e)])
         mx.eval([a for c in sources for e in c for a in m.qwen4_cache_arrays(e)])
         one_layer = sum(a.nbytes for a in m.qwen4_cache_arrays(want[0]))
+        monkeypatch.setattr(m, "_REGROUP_IN_FLIGHT_BYTES", one_layer // 2)
         del singles
         mx.clear_cache()
         mx.reset_peak_memory()
