@@ -320,6 +320,7 @@ class _WorkItem:
     submitted_behind: dict[str, Any] | None = None
     pinned_bytes: int | Callable[[], int] = 0
     priority: int = PRIORITY_NORMAL
+    bypass_quiet_grace: bool = False
 
 
 class _KeepaliveTurn:
@@ -1074,15 +1075,19 @@ class ModelWorkScheduler:
         cancelled), keeping at most one pending closure per key. The
         superseded future is cancelled; different keys drain
         independently."""
+        immediate = bool(getattr(fn, "immediate_persistence", False))
         return self._submit(
             "idle_persistence",
             fn,
             args=args,
             kwargs=kwargs,
             batch_key=batch_key,
-            earliest_start_s=time.monotonic() + self.idle_grace_s,
+            earliest_start_s=(
+                time.monotonic() if immediate else time.monotonic() + self.idle_grace_s
+            ),
             coalesce_key=coalesce_key,
             pinned_bytes=pinned_bytes,
+            bypass_quiet_grace=immediate,
         )
 
     def cancel_idle_persistence(self, coalesce_key: str) -> int:
@@ -1142,18 +1147,23 @@ class ModelWorkScheduler:
 
     def _enforce_persistence_budget_locked(self, *, keep: _WorkItem) -> None:
         """Cancel the oldest queued jobs that hold memory nothing else holds
-        until the rest fit the budget. The newest job and jobs that pin
-        nothing (their entry is still in the bank) are never dropped."""
+        until the rest fit the budget. The newest job, the newest charged
+        eviction job (so a following zero-byte resident enqueue cannot drop
+        it), and jobs that pin nothing are never dropped."""
 
         budget = self.persistence_max_pending_bytes
         if budget <= 0:
             return
         pinned = [(item, _pinned_bytes(item)) for item in self._persistence]
         total = sum(nbytes for _item, nbytes in pinned)
+        newest_charged = next(
+            (item for item, nbytes in reversed(pinned) if nbytes > 0),
+            None,
+        )
         for item, nbytes in pinned:
             if total <= budget:
                 return
-            if item is keep or nbytes <= 0:
+            if item is keep or item is newest_charged or nbytes <= 0:
                 continue
             self._persistence.remove(item)
             total -= nbytes
@@ -1203,6 +1213,7 @@ class ModelWorkScheduler:
         coalesce_key: str | None = None,
         pinned_bytes: int = 0,
         priority: int = PRIORITY_NORMAL,
+        bypass_quiet_grace: bool = False,
     ) -> Future:
         future: Future = Future()
         with self._condition:
@@ -1239,6 +1250,7 @@ class ModelWorkScheduler:
                     else max(0, int(pinned_bytes or 0))
                 ),
                 priority=normalize_priority(priority),
+                bypass_quiet_grace=bool(bypass_quiet_grace),
             )
             if kind == "foreground":
                 # A request is arriving: its tail postcommit is imminent.
@@ -1296,16 +1308,26 @@ class ModelWorkScheduler:
             self._started_by_batch_key[
                 _batch_key_class(item.batch_key) if item.batch_key else "none"
             ] += 1
+        succeeded = False
         try:
             if isolated_context:
                 result = contextvars.Context().run(item.fn, *item.args, **item.kwargs)
             else:
                 result = item.fn(*item.args, **item.kwargs)
             item.future.set_result(result)
+            succeeded = True
         except BaseException as exc:
             item.future.set_exception(exc)
         finally:
-            progress_heartbeat.tick()
+            # V3 scheduler pumps tick progress_heartbeat strictly after real
+            # settled prefill chunks, decode rounds, and postcommit callbacks.
+            # Never forge ticks on failed items or idle/parked V3 pump wakes.
+            is_v3_pump = isinstance(item.batch_key, str) and (
+                item.batch_key == "v3.scheduler"
+                or item.batch_key.startswith("v3.scheduler.")
+            )
+            if succeeded and not is_v3_pump:
+                progress_heartbeat.tick()
             run_duration_s = max(0.0, time.monotonic() - now)
             with self._condition:
                 self._completed += 1
@@ -1374,6 +1396,23 @@ class ModelWorkScheduler:
             if getattr(_OWNER_SCHEDULER, "scheduler", None) is self:
                 _OWNER_SCHEDULER.scheduler = None
 
+    def _pop_immediate_persistence_locked(
+        self, now: float
+    ) -> tuple[_WorkItem | None, float | None]:
+        """Pop the first ready persistence item that bypasses the quiet grace.
+
+        Runs in its own frame so ``_take_next`` never binds a queued ``_WorkItem``
+        local across ``self._condition.wait()``.
+        """
+        for idx, item in enumerate(self._persistence):
+            if not item.bypass_quiet_grace:
+                continue
+            if now >= item.earliest_start_s:
+                del self._persistence[idx]
+                return item, None
+            return None, item.earliest_start_s
+        return None, None
+
     def _take_next(self) -> _WorkItem | _KeepaliveTurn | None:
         with self._condition:
             while True:
@@ -1392,6 +1431,14 @@ class ModelWorkScheduler:
                     if self._idle[0].earliest_start_s - now <= 0:
                         return self._idle.popleft()
                     wait_until = self._idle[0].earliest_start_s
+                if self._persistence:
+                    imm_item, imm_wait = self._pop_immediate_persistence_locked(now)
+                    if imm_item is not None:
+                        return imm_item
+                    if imm_wait is not None:
+                        wait_until = (
+                            imm_wait if wait_until is None else min(wait_until, imm_wait)
+                        )
                 if self._persistence and (
                     not self._idle or self._persistence_pump_budget > 0
                 ):

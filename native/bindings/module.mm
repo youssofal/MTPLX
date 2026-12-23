@@ -1103,9 +1103,11 @@ nb::object batch_mtp_step(
     PyEngine& self, nb::tuple first, nb::tuple last, nb::tuple context,
     nb::list draft_cache, nb::list target_cache, PyPleSsdTable& table, size_t ple_layer,
     const std::vector<int64_t>& mult, const std::vector<int64_t>& sizes,
-    const std::vector<int64_t>& offsets, int eos, nb::tuple proposals, nb::tuple publish) {
+    const std::vector<int64_t>& offsets, int eos, nb::tuple proposals, nb::tuple publish,
+    nb::tuple extra_inputs = nb::tuple(), uint64_t active_mask = 0ull) {
   auto started = std::chrono::steady_clock::now();
   const bool copying = first.size() == 0;
+  const bool ar_mode = copying && draft_cache.size() == 0;
   if ((!copying && first.size() != 6) || last.size() != 6 || context.size() != 4 ||
       publish.size() != 5 || ple_layer >= target_cache.size() ||
       (copying ? proposals.size() != 1 : proposals.size() && proposals.size() != 4))
@@ -1124,42 +1126,62 @@ nb::object batch_mtp_step(
   auto [draft, dopt] = copying ? decltype(bind(first)){} : bind(first);
   auto [verify, vopt] = bind(last);
   nb::list leaves;
-  batch_mtp::feed(leaves, draft_cache);
-  if (leaves.size() != 4) throw nb::value_error("Invalid MTP draft bank count");
+  size_t draft_leaves = 0;
+  if (!ar_mode) {
+    batch_mtp::feed(leaves, draft_cache);
+    draft_leaves = leaves.size();
+    if (draft_leaves != 4) throw nb::value_error("Invalid MTP draft bank count");
+  }
   batch_mtp::feed(leaves, target_cache);
   // Passing the history itself from Python would count as a third holder
   // when the verifier recycles it. The private leaves list already roots it.
   auto ple = nb::cast<nb::list>(target_cache[ple_layer].attr("cache"));
   if (ple.size() != 4) throw nb::value_error("Invalid MTP history layout");
-  const auto* prev = as_array(ple[3]);
+  const auto* prev = as_array(nb::handle(PyList_GET_ITEM(ple.ptr(), 3)));
   auto shared = [&](size_t j) {
     return j >= leaves.size() || Py_REFCNT(PyList_GET_ITEM(leaves.ptr(), j)) > 2;
   };
-  // Only cache leaves can be donated from Python. The copy verifier gets
-  // five borrowed arguments, then its fresh SSD panel and all cache leaves.
+  // Only cache leaves can be donated from Python. The AR SSD verifier gets
+  // three borrowed arguments (cursor, meta, draws), then its fresh SSD panel
+  // (index 3) and target cache leaves (from index 4). The copy verifier gets
+  // five borrowed arguments, then its fresh SSD panel (index 5) and all cache
+  // leaves. Non-donated paged metadata trails target leaves and must never be
+  // clobbered.
   if (draft) {
     for (int i : draft->clobbered_inputs) if (i < 3) return nb::none();
   }
-  for (int i = 0; i < 4; ++i) if (shared(i)) return nb::none();
-  const size_t target_start = copying ? 10 : 4 + draft->outputs.size();
+  for (size_t i = 0; i < draft_leaves; ++i) if (shared(i)) return nb::none();
+  const size_t target_count = leaves.size() - draft_leaves;
+  const size_t target_start = ar_mode ? 4 : (copying ? 10 : 4 + draft->outputs.size());
+  const size_t target_end = target_start + target_count;
+  const int min_clobber = ar_mode ? 3 : (copying ? 5 : 3);
   for (int i : verify->clobbered_inputs) {
-    if (i < (copying ? 5 : 3)) return nb::none();
-    if (size_t(i) >= target_start && shared(i - target_start + 4))
+    if (i < min_clobber) return nb::none();
+    if (size_t(i) >= target_end) return nb::none();
+    if (size_t(i) >= target_start && shared(i - target_start + draft_leaves))
       return nb::none();
   }
-  batch_mtp::Inputs inputs{as_array(context[0]), as_array(context[1]), as_array(context[3])};
-  const auto* meta = as_array(context[2]);
+  const mx::array* cursor_arr = as_array(context[0]);
+  const mx::array* hidden_arr = ar_mode ? cursor_arr : as_array(context[1]);
+  const mx::array* meta = as_array(context[2]);
+  const mx::array* draws_arr = as_array(context[3]);
+  batch_mtp::Inputs inputs{cursor_arr, hidden_arr, draws_arr};
   batch_mtp::Inputs target;
-  target.reserve(leaves.size() - 4);
+  target.reserve(target_count);
+  const size_t target_input_cap = 3 + draft_leaves;
   for (nb::handle leaf : leaves)
-    (inputs.size() < 7 ? inputs : target).push_back(as_array(leaf));
-  int mask = 0, limit = 0;
+    (inputs.size() < target_input_cap ? inputs : target).push_back(as_array(leaf));
+  batch_mtp::Inputs extra;
+  extra.reserve(extra_inputs.size());
+  for (nb::handle item : extra_inputs) extra.push_back(as_array(item));
+  uint64_t mask = 0ull;
+  int limit = 0;
   const mx::array* copy = nullptr;
   std::vector<std::vector<int>> groups;
   if (copying) {
     copy = as_array(proposals[0]);
   } else if (proposals.size()) {
-    mask = nb::cast<int>(proposals[0]);
+    mask = nb::cast<uint64_t>(proposals[0]);
     copy = as_array(proposals[1]);
     groups = nb::cast<std::vector<std::vector<int>>>(proposals[2]);
     limit = nb::cast<int>(proposals[3]);
@@ -1168,21 +1190,26 @@ nb::object batch_mtp_step(
   {
     nb::gil_scoped_release release;
     std::vector<mx::array> pending;
-    for (auto* a : inputs) if (!a->is_available()) pending.push_back(*a);
+    for (size_t k = 0; k < inputs.size(); ++k) {
+      if (ar_mode && k == 1) continue;
+      if (!inputs[k]->is_available()) pending.push_back(*inputs[k]);
+    }
     for (auto* a : target) if (!a->is_available()) pending.push_back(*a);
+    for (auto* a : extra) if (!a->is_available()) pending.push_back(*a);
     if (!meta->is_available()) pending.push_back(*meta);
+    if (copy && !copy->is_available()) pending.push_back(*copy);
     if (!pending.empty()) mx::eval(std::move(pending));
     auto gather = [&](const mx::array& ids) {
       return batch_mtp::gather(*table.table, ids, *prev, mult, sizes, offsets, eos);
     };
     if (copying) {
-      step = batch_mtp::replay_copy(*self.engine, *verify, vopt, inputs, *meta, target, *copy, gather);
+      step = batch_mtp::replay_copy(*self.engine, *verify, vopt, inputs, *meta, target, *copy, gather, extra);
     } else {
       step = batch_mtp::replay(*self.engine, *draft, *verify, dopt, vopt, inputs, *meta, target,
           [&](std::vector<mx::array>& proposed) {
             if (copy) batch_mtp::overlay(proposed, mask, *copy, groups, limit);
             return gather(proposed[0]);
-          });
+          }, extra);
     }
   }
   auto& out = step.outputs;
@@ -1191,29 +1218,42 @@ nb::object batch_mtp_step(
                           nb::dict(), step.bridge_ns, std::move(out));
   }
   auto move_leaf = [&](int i) { return nb::cast(std::move(out.at(i))); };
-  int end = batch_mtp::install_leaves(4, draft_cache, move_leaf);
+  int end = ar_mode ? 4 : batch_mtp::install_leaves(4, draft_cache, move_leaf);
   if (batch_mtp::install_leaves(end, target_cache, move_leaf) != int(out.size()))
     throw nb::value_error("Invalid MTP verify bank count");
   auto slots = nb::cast<nb::tuple>(publish[1]);
   const uint64_t n_slots = std::max<uint64_t>(1, uint64_t(slots.size()));
   auto share = [&](uint64_t ns) -> int64_t { return int64_t((ns + n_slots / 2) / n_slots); };
   auto stages = nb::cast<nb::dict>(publish[4]);
-  stages[copying ? "copy_rounds" : "draft_replay"] = 1;
-  stages["verify_replay"] = 1;
-  stages["commit_replay"] = 1;
-  stages[copying ? "ssd_copy_step" : "ssd_pair"] = 1;
-  stages[copying ? "ssd_copy_bridge_ns" : "ssd_bridge_ns"] = int64_t(step.bridge_ns);
+  if (ar_mode) {
+    stages["ar_replay"] = 1;
+    stages["verify_replay"] = 1;
+    stages["commit_replay"] = 1;
+    stages["ssd_ar_step"] = 1;
+    stages["ssd_ar_bridge_ns"] = int64_t(step.bridge_ns);
+  } else {
+    stages[copying ? "copy_rounds" : "draft_replay"] = 1;
+    stages["verify_replay"] = 1;
+    stages["commit_replay"] = 1;
+    stages[copying ? "ssd_copy_step" : "ssd_pair"] = 1;
+    stages[copying ? "ssd_copy_bridge_ns" : "ssd_bridge_ns"] = int64_t(step.bridge_ns);
+  }
   const uint64_t step_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now() - started).count());
-  stages[copying ? "ssd_copy_step_ns" : "ssd_pair_ns"] = int64_t(step_ns);
-  // Strictly host-monotonic RunStats intervals (never GPUEndTime fallback).
-  if (!copying) {
+  if (ar_mode) {
+    stages["ssd_ar_step_ns"] = int64_t(step_ns);
+    stages["ssd_ar_verify_ns"] = int64_t(step.verify.wall_ns);
+    stages["ssd_encode_ns"] = int64_t(step.verify.encode_ns);
+    stages["ssd_wait_ns"] = int64_t(step.verify.wait_ns);
+  } else if (!copying) {
+    stages["ssd_pair_ns"] = int64_t(step_ns);
     stages["ssd_draft_ns"] = int64_t(step.draft.wall_ns);
     stages["ssd_verify_ns"] = int64_t(step.verify.wall_ns);
     stages["ssd_encode_ns"] = int64_t(step.draft.encode_ns + step.verify.encode_ns);
     stages["ssd_wait_ns"] = int64_t(step.draft.wait_ns + step.verify.wait_ns);
     stages["draft_share_ns"] = share(step.draft.wall_ns);
   } else {
+    stages["ssd_copy_step_ns"] = int64_t(step_ns);
     stages["ssd_copy_verify_ns"] = int64_t(step.verify.wall_ns);
     stages["ssd_encode_ns"] = int64_t(step.verify.encode_ns);
     stages["ssd_wait_ns"] = int64_t(step.verify.wait_ns);
@@ -1223,7 +1263,7 @@ nb::object batch_mtp_step(
   stages["step_share_ns"] = share(step_ns);
   auto delivered = batch_mtp::publish(nb::cast<nb::tuple>(publish[0]),
       slots, target_cache, draft_cache, out[0], out[2], out[3],
-      publish[2], nb::cast<nb::tuple>(publish[3]), stages, mask);
+      publish[2], nb::cast<nb::tuple>(publish[3]), stages, mask, active_mask);
   return nb::make_tuple("", step.drafted ? stats_dict(step.draft, true) : nb::dict(),
                         stats_dict(step.verify, true), step.bridge_ns,
                         nb::make_tuple(move_leaf(1), move_leaf(2), delivered));
@@ -1439,19 +1479,20 @@ NB_MODULE(_engine, m) {
       "mb"_a = 0);
   // Fails with a TypeError when this module and mlx.core do not share types.
   m.def("abi_probe", [](const mx::array& a) { return (int64_t)a.size(); }, "a"_a);
+  m.attr("BATCH_MTP_MAX_BATCH") = batch_mtp::kMaxBatch;
   m.def("batch_mtp_prepare", &batch_mtp::prepare, "states"_a, "slots"_a, "depth"_a,
-        "target"_a, "draft"_a, "carried"_a.none());
+        "target"_a, "draft"_a, "carried"_a.none(), "bucket_n"_a = 0, "pad_offset_stride"_a = 0);
   m.def("batch_mtp_feed", &batch_mtp::feed);
   m.def("batch_mtp_install", &batch_mtp::install);
   m.def("batch_mtp_publish", &batch_mtp::publish, "states"_a, "slots"_a, "target"_a,
         "draft"_a, "packet"_a, "hidden"_a, "logits"_a, "result_type"_a,
-        "reasons"_a, "stages"_a, "mixed_mask"_a = 0);
+        "reasons"_a, "stages"_a, "mixed_mask"_a = uint64_t(0), "active_mask"_a = uint64_t(0));
   nb::class_<batch_mtp::PromptIndex>(m, "BatchMtpPromptIndex")
       .def(nb::init<nb::tuple>())
       .def("block", &batch_mtp::PromptIndex::block);
   m.def("batch_mtp_copy", &batch_mtp::copy_proposals, "states"_a, "slots"_a, "depth"_a,
         "limit"_a, "shadow"_a, "mixed"_a = false);
-  m.def("batch_mtp_overlay", [](std::vector<mx::array> draft, int mask, const mx::array& copy,
+  m.def("batch_mtp_overlay", [](std::vector<mx::array> draft, uint64_t mask, const mx::array& copy,
                                 const std::vector<std::vector<int>>& groups, int limit) {
     batch_mtp::overlay(draft, mask, copy, groups, limit);
     draft.erase(draft.end() - 4, draft.end());
@@ -2261,8 +2302,14 @@ NB_MODULE(_engine, m) {
         for (auto& r : result.records) records.append(dense_record(r, depth));
         return nb::make_tuple(result.reason, outputs, records, result.executed, stats_dict(result.stats));
       })
-      .def("batch_mtp_step", &batch_mtp_step)
-      .def("batch_mtp_copy_step", &batch_mtp_step)
+      .def("batch_mtp_step", &batch_mtp_step, "first"_a, "last"_a, "context"_a,
+           "draft_cache"_a, "target_cache"_a, "table"_a, "ple_layer"_a, "mult"_a, "sizes"_a,
+           "offsets"_a, "eos"_a, "proposals"_a, "publish"_a,
+           "extra_inputs"_a = nb::tuple(), "active_mask"_a = uint64_t(0))
+      .def("batch_mtp_copy_step", &batch_mtp_step, "first"_a, "last"_a, "context"_a,
+           "draft_cache"_a, "target_cache"_a, "table"_a, "ple_layer"_a, "mult"_a, "sizes"_a,
+           "offsets"_a, "eos"_a, "proposals"_a, "publish"_a,
+           "extra_inputs"_a = nb::tuple(), "active_mask"_a = uint64_t(0))
       .def(
           "step_round",
           [](PyEngine& self,

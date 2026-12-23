@@ -3,6 +3,11 @@ import type { BusEvent, ConnectionState, DashboardSnapshot } from "./types";
 
 const BACKOFF_SEQ_MS = [1000, 2000, 4000, 8000, 16000, 30000];
 
+// Ask the server to omit unchanged request rows (`latest` / `recent`) between
+// updates and periodic refreshes so idle dashboard tabs don't re-download the
+// same history on every snapshot tick (#792).
+export const METRICS_STREAM_URL = "/v1/mtplx/metrics/stream?rows=changed";
+
 export type MetricsStreamHandlers = {
   onSnapshot: (snapshot: DashboardSnapshot) => void;
   onEvent: (event: BusEvent) => void;
@@ -50,7 +55,7 @@ export function startMetricsStream(handlers: MetricsStreamHandlers): MetricsStre
     clearReconnect();
     setState("connecting");
     try {
-      source = new EventSource("/v1/mtplx/metrics/stream");
+      source = new EventSource(METRICS_STREAM_URL);
     } catch (err) {
       console.error("EventSource construction failed", err);
       scheduleReconnect();

@@ -1389,7 +1389,9 @@ def test_r3_p1_block_draft_bypasses_penalties_and_detects_cached_drafter(
         speculation_mode="block-drafter",
     )
 
-    # Item 2: non-zero presence_penalty / frequency_penalty bypass block drafting.
+    # Item 2: non-zero presence_penalty / frequency_penalty now stay on the
+    # block-draft lane (unpenalized draft proposal + exact penalized verify),
+    # so they proceed past the penalty check (hitting no_drafter here).
     for penalty_kw in (
         {"presence_penalty": 0.5},
         {"presence_penalty": -0.25},
@@ -1405,7 +1407,7 @@ def test_r3_p1_block_draft_bypasses_penalties_and_detects_cached_drafter(
             is None
         )
         assert bypass == {
-            "reason": "block_draft_bypass_penalties",
+            "reason": "block_draft_bypass_no_drafter",
             "requested_speculation_mode": "block-drafter",
             "executed_speculation_mode": "mtp",
         }

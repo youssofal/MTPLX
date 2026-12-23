@@ -119,10 +119,10 @@ struct PromptIndex {
 inline nb::object copy_proposals(nb::tuple states, nb::tuple slots, int depth,
                                  int limit, bool shadow, bool mixed) {
   int n = int(slots.size());
-  if (n < 1 || n > 16 || slots.size() != states.size() || depth < 1 || depth > 3)
+  if (n < 1 || n > kMaxBatch || slots.size() != states.size() || depth < 1 || depth > 3)
     throw nb::value_error("MTP copy shape mismatch");
-  std::array<int32_t, 64> ids{};
-  int mask = 0;
+  std::array<int32_t, kMaxCopyTokens> ids{};
+  uint64_t mask = 0ull;
   for (int i = 0; i < n; ++i) {
     auto extra = dict_attr(states[i], "extra");
     auto metadata = dict_attr(slots[i], "metadata");
@@ -147,14 +147,15 @@ inline nb::object copy_proposals(nb::tuple states, nb::tuple slots, int depth,
     if (int added = index.extend(limit)) add(counts, "copy_indexed_tokens", added);
     bool hit = index.find(nb::borrow<nb::list>(committed), nb::cast<int>(extra["pending_token"]),
                           depth, limit, ids.data() + i * (depth + 1));
-    if (hit) mask |= 1 << i;
+    if (hit) mask |= uint64_t(1) << i;
     add(counts, "copy_probes", 1);
     add(counts, hit ? "copy_matches" : "copy_misses", 1);
   }
   if (!mask) return nb::none();
-  if (mask != (1 << n) - 1 || shadow) {
+  const uint64_t full_mask = full_batch_mask(n);
+  if (mask != full_mask || shadow) {
     for (int i = 0; i < n; ++i)
-      if (mask & (1 << i)) add(nb::cast<nb::dict>(slots[i].attr("metadata")["qwen4_mtp_receipt"]),
+      if (mask & (uint64_t(1) << i)) add(nb::cast<nb::dict>(slots[i].attr("metadata")["qwen4_mtp_receipt"]),
                                shadow ? "copy_shadow" : "copy_mixed", 1);
     if (!mixed || shadow) return nb::none();
     return nb::make_tuple(mask, mx::array(ids.data(), {n, depth + 1}, mx::int32));

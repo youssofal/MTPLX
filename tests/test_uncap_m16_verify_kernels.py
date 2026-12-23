@@ -170,17 +170,19 @@ def test_hc_q4_kernel_cache_and_name_distinct_by_nr(monkeypatch: pytest.MonkeyPa
 def test_hc_q8_m16_support_and_nr2_unroll2_default_8(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
     assert hc_verify_read_q8.MIN_ROWS == 1
-    assert hc_verify_read_q8.MAX_ROWS == 16
+    assert hc_verify_read_q8.MAX_ROWS == 64
+    assert hc_verify_read_q8._SMALL_MAX_ROWS == 16
     assert hc_verify_read_q8.DEFAULT_NR2_MAX_ROWS == 8
     assert hc_verify_read_q8.ENV_NR2_MAX_ROWS == "MTPLX_HC_Q8_NR2_MAX_ROWS"
 
     for hc in (2, 4, 8):
-        for rows in (1, 4, 8, 12, 15, 16):
+        for rows in (1, 4, 8, 12, 15, 16, 17, 24, 32, 48, 64):
             for dt in (mx.bfloat16, mx.float16):
                 assert hc_verify_read_q8.hc_verify_q8_supported(hc, 2048, 256, rows, dt)
     assert hc_verify_read_q8.hc_verify_q8_supported(4, 2560, 320, 16, mx.bfloat16)
+    assert hc_verify_read_q8.hc_verify_q8_supported(4, 2560, 320, 64, mx.bfloat16)
     assert not hc_verify_read_q8.hc_verify_q8_supported(4, 2048, 256, 0, mx.bfloat16)
-    assert not hc_verify_read_q8.hc_verify_q8_supported(4, 2048, 256, 17, mx.bfloat16)
+    assert not hc_verify_read_q8.hc_verify_q8_supported(4, 2048, 256, 65, mx.bfloat16)
 
     monkeypatch.delenv(hc_verify_read_q8.ENV_NR2_MAX_ROWS, raising=False)
     monkeypatch.delenv("MTPLX_QWEN4_HC_VERIFY_Q8_NR", raising=False)
@@ -241,9 +243,10 @@ def test_hc_q8_kernel_cache_and_name_distinct_by_nr_and_unroll2(
 
 def test_hc_verify_read_m16_bounds_and_layout(monkeypatch: pytest.MonkeyPatch) -> None:
     assert hc_verify_read.MIN_ROWS == 1
-    assert hc_verify_read.MAX_ROWS == 16
-    assert hc_verify_read._COMPILED_WIDE_GEMV_MAX_ROWS == 16
-    assert hc_verify_read.EAGER_MAX_ROWS == 16
+    assert hc_verify_read.MAX_ROWS == 64
+    assert hc_verify_read._GEMV_WIDE_MAX_ROWS == 15
+    assert hc_verify_read._COMPILED_WIDE_GEMV_MAX_ROWS == 64
+    assert hc_verify_read.EAGER_MAX_ROWS == 64
 
     monkeypatch.delenv(hc_verify_read.ENV_ROW_REUSE, raising=False)
     for rows in (4, 8, 12, 16):

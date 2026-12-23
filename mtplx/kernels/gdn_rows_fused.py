@@ -75,12 +75,12 @@ logger = logging.getLogger(__name__)
 
 CUT = "gdn_rows"
 
-#: Rows the kernel serves (2 to 16 at batch 1; 1 to 4 at batch 2 to 16).
+#: Rows the kernel serves (2 to 16 at batch 1; 1 to 4 at batch 2 to 64).
 MIN_ROWS = 2
 MAX_ROWS = 16
 MIN_BATCHED_ROWS = 1
 MAX_BATCHED_ROWS = 4
-MAX_BATCH = 16
+MAX_BATCH = 64
 _MAX_METAL_GRID_TGS = 65_535
 
 #: Contexts a layer can be bound for.  The eager one-row forward is not here:

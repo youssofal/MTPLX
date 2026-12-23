@@ -22,14 +22,13 @@ from threading import Condition, Event
 import time
 from typing import Any, Callable, Sequence
 
-_LOG = logging.getLogger(__name__)
-
 import mlx.core as mx
 import numpy as np
 from mlx_lm.models.cache import KVCache
 
 from mtplx.attention_context import attention_phase
 from mtplx.context_copy import JoinedTokens
+from mtplx.decode_timing import decode_rate
 from mtplx.engine.site import private_copy
 from mtplx.model_scheduler import current_owner_scheduler
 from mtplx.generation import (
@@ -117,6 +116,8 @@ from .fast.batch_kernels import (
 from .fast.state import BANK_STEP, round_up
 from .protocol import completion_text
 from .runtime import observe_dflash2_prefill
+
+_LOG = logging.getLogger(__name__)
 
 BATCH_DFLASH2_ENV = "MTPLX_INKLING_BATCH_DFLASH2"
 BATCH_DFLASH2_WIDTH_ENV = "MTPLX_INKLING_BATCH_DFLASH2_WIDTH"
@@ -715,7 +716,7 @@ class _BatchSlot:
             elapsed_s=elapsed_s,
             tok_s=len(self.tokens) / max(elapsed_s, 1e-9),
             decode_elapsed_s=decode_s,
-            decode_tok_s=len(self.tokens) / max(decode_s, 1e-9),
+            decode_tok_s=decode_rate(len(self.tokens), decode_s, initial_tokens=0) or 0.0,
             end_to_end_tok_s=len(self.tokens) / max(elapsed_s, 1e-9),
             runtime_mtp_enabled=has_spec,
             draft_head_installed=has_spec,

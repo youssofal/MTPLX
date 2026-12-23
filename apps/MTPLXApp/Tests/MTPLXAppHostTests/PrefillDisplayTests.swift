@@ -1,8 +1,37 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import MTPLXAppCore
 @testable import MTPLXAppHost
 
 final class PrefillDisplayTests: XCTestCase {
+    @MainActor
+    func testPrefillCountdownKeepsTenthsAndCaptionSize() {
+        let previous = L10n.language
+        defer { L10n.activate(previous) }
+        L10n.activate(.english)
+        var sizes: [CGSize] = []
+        for (seconds, expected) in [(32.0, "32.0s"), (32.1, "32.1s"), (0.4, "0.4s")] {
+            let state = PrefillState(
+                phase: "chunk", tokensDone: 100_000, tokensTotal: 132_000,
+                cachedTokens: 90_000, newPrefillTokens: 42_000,
+                prefillTokS: 32_000 / seconds, ssdRestoreS: 1.5
+            )
+            let caption = PrefillTokenCaption(state: state)
+            XCTAssertTrue(caption.progressText.hasSuffix("ETA " + expected), caption.progressText)
+            let dial = GaugeMode.prefill(progress: 0.75, livePrefillTPS: nil, eta: seconds, requestId: nil)
+            XCTAssertEqual(dial.caption, "ETA " + expected + " · 75%")
+            let reread = PrefillReread(recomputeTokens: 32_000, cause: "evicted", etaS: seconds)
+            XCTAssertTrue(CacheExplanation.rereadLine(reread).hasSuffix("about " + expected))
+            let size = NSHostingView(rootView: caption.fixedSize()).fittingSize
+            XCTAssertLessThanOrEqual(size.width, 380)
+            XCTAssertLessThanOrEqual(size.height, 36)
+            sizes.append(size)
+        }
+        XCTAssertEqual(sizes[0], sizes[1])
+        XCTAssertEqual(sizes[1].height, sizes[2].height)
+    }
+
     func testLiveDialUsesMeasuredChunkInsteadOfSetupDilutedRate() throws {
         // Recorded Hermes first chunk: 1.27 seconds of model work after
         // earlier setup made the cumulative wall reading only 296 TPS.

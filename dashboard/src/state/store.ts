@@ -102,6 +102,35 @@ function persistTheme(theme: ThemeName): void {
 
 const THEME_ORDER: ThemeName[] = ["hippo", "river", "light", "mono"];
 
+/**
+ * Keep the previously held request rows (`latest` and `recent`) when the server
+ * sends a lean `rows=changed` snapshot with `rows_unchanged: true`; otherwise
+ * adopt the incoming snapshot's rows verbatim.
+ */
+export function mergeSnapshotRows(
+  prev: Pick<DashboardStore, "latest" | "recent">,
+  snapshot: DashboardSnapshot,
+): {
+  latest: MetricsLatest | null;
+  recent: MetricsLatest[];
+  snapshot: DashboardSnapshot;
+} {
+  if (snapshot.rows_unchanged === true) {
+    return {
+      latest: prev.latest,
+      recent: prev.recent,
+      snapshot: {
+        ...snapshot,
+        latest: prev.latest,
+        recent: prev.recent,
+      },
+    };
+  }
+  const latest = snapshot.latest;
+  const recent = snapshot.recent ?? [];
+  return { latest, recent, snapshot };
+}
+
 export const useDashboardStore = create<DashboardStore>((set, get) => ({
   snapshot: null,
   latest: null,
@@ -151,31 +180,34 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
       }
     });
     const inFlight = snapshot.in_flight ?? [];
-    set((state) => ({
-      snapshot,
-      latest: snapshot.latest,
-      recent: snapshot.recent ?? [],
-      rolling: snapshot.rolling,
-      lifetime: snapshot.lifetime,
-      inFlight,
-      sessionBank: snapshot.session_bank ?? null,
-      sessions: snapshot.sessions ?? null,
-      mem: snapshot.mem,
-      thermal: snapshot.thermal,
-      thermalWhenS: snapshot.thermal_when_s,
-      settings: snapshot.settings,
-      modelId: snapshot.model_id,
-      profileName: snapshot.profile?.name ?? null,
-      contextWindow: snapshot.context_window,
-      machine: snapshot.machine,
-      uptimeS: snapshot.uptime_s,
-      activePrefillByRequest,
-      // A snapshot's `latest` is the last completed request, never the one
-      // decoding now; only progress events carry a current speed. Idle
-      // server, no live reading.
-      liveTokS: inFlight.length > 0 ? state.liveTokS : null,
-      lastSnapshotAtMs: Date.now(),
-    }));
+    set((state) => {
+      const merged = mergeSnapshotRows(state, snapshot);
+      return {
+        snapshot: merged.snapshot,
+        latest: merged.latest,
+        recent: merged.recent,
+        rolling: snapshot.rolling,
+        lifetime: snapshot.lifetime,
+        inFlight,
+        sessionBank: snapshot.session_bank ?? null,
+        sessions: snapshot.sessions ?? null,
+        mem: snapshot.mem,
+        thermal: snapshot.thermal,
+        thermalWhenS: snapshot.thermal_when_s,
+        settings: snapshot.settings,
+        modelId: snapshot.model_id,
+        profileName: snapshot.profile?.name ?? null,
+        contextWindow: snapshot.context_window,
+        machine: snapshot.machine,
+        uptimeS: snapshot.uptime_s,
+        activePrefillByRequest,
+        // A snapshot's `latest` is the last completed request, never the one
+        // decoding now; only progress events carry a current speed. Idle
+        // server, no live reading.
+        liveTokS: inFlight.length > 0 ? state.liveTokS : null,
+        lastSnapshotAtMs: Date.now(),
+      };
+    });
   },
 
   applyEvent: (event) => {

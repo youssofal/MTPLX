@@ -1520,14 +1520,16 @@ def test_reordered_propose_submit_ordering_and_lease_demotion(
     else:
         sl.generate_block_draft(rt, prompt_ids, **common_kw)
         assert created_adapters[0]._pending_verify_finalize is None
-        # Round 2 submitted propose_chain BEFORE finalizing round 1's verify/commit,
-        # and commit ran strictly BEFORE prefetch_anchor!
-        idx_sub2 = events.index("propose_chain_submit:2")
+        # The first proposal that follows a verify (a copied prompt continuation can
+        # open the answer without one) was submitted BEFORE that verify was
+        # finalized, and commit ran strictly BEFORE prefetch_anchor!
+        idx_ver = next(i for i, e in enumerate(events) if e.startswith("verify:"))
+        idx_sub = next(i for i, e in enumerate(events) if e.startswith("propose_chain_submit:") and i > idx_ver)
         idx_fin = events.index("finalize_verify")
-        idx_com = next(i for i, e in enumerate(events) if e.startswith("commit:") and i > idx_sub2)
-        idx_anc = next(i for i, e in enumerate(events) if e.startswith("prefetch_anchor:") and i > idx_sub2)
-        idx_col2 = events.index("propose_chain_collect:2")
-        assert idx_sub2 < idx_fin < idx_com < idx_anc < idx_col2, events
+        idx_com = next(i for i, e in enumerate(events) if e.startswith("commit:") and i > idx_sub)
+        idx_anc = next(i for i, e in enumerate(events) if e.startswith("prefetch_anchor:") and i > idx_sub)
+        idx_col = events.index(events[idx_sub].replace("submit", "collect"))
+        assert idx_ver < idx_sub < idx_fin < idx_com < idx_anc < idx_col, events
         # Anchor prefetch saw the incremented committed length (8 + 2 = 10).
         assert events[idx_anc].endswith("@len=10"), events[idx_anc]
 

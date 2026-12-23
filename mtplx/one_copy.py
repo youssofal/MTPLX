@@ -124,6 +124,25 @@ def qsa_buffers_short(cache: Any, rows: int) -> bool:
 
     rows = int(rows)
     for entry in qsa_entries(cache):
+        blocks = rows // max(1, int(entry.ratio))
+        kv_i8 = getattr(entry, "kv_i8", None)
+        if kv_i8 is not None:
+            leaves = (kv_i8.k_i8, kv_i8.k_sc, kv_i8.v_i8, kv_i8.v_sc, entry.raw_keys, entry.pooled)
+            if any(leaf is None for leaf in leaves):
+                return True
+            if (
+                min(
+                    int(kv_i8.k_i8.shape[1]),
+                    int(kv_i8.k_sc.shape[1]),
+                    int(kv_i8.v_i8.shape[1]),
+                    int(kv_i8.v_sc.shape[1]),
+                    int(entry.raw_keys.shape[1]),
+                )
+                < rows
+                or int(entry.pooled.shape[1]) < blocks
+            ):
+                return True
+            continue
         kv = getattr(entry, "kv", None)
         leaves = (
             getattr(kv, "keys", None), getattr(kv, "values", None),
@@ -132,7 +151,6 @@ def qsa_buffers_short(cache: Any, rows: int) -> bool:
         if any(leaf is None for leaf in leaves):
             return True
         keys, values, raw, pooled = leaves
-        blocks = rows // max(1, int(entry.ratio))
         if (
             min(int(keys.shape[2]), int(values.shape[2]), int(raw.shape[1])) < rows
             or int(pooled.shape[1]) < blocks
@@ -206,6 +224,178 @@ def resize_bill(cache: Any, rows: int) -> int | None:
     return peak
 
 
+def _int8_layer_bytes(entry: Any, rows: int) -> tuple[int, int]:
+    """(new, old) bytes for converting one stock QSA layer to sym-INT8 at ``rows``."""
+
+    rows = int(rows)
+    if getattr(entry, "kv_i8", None) is not None:
+        return _layer_bytes(entry, rows)
+    keys = getattr(getattr(entry, "kv", None), "keys", None)
+    values = getattr(getattr(entry, "kv", None), "values", None)
+    if keys is None or values is None:
+        return 0, 0
+    hkv = int(keys.shape[1])
+    head_dim = int(keys.shape[3])
+    new = 2 * hkv * (head_dim + 4) * rows
+    old = int(keys.nbytes) + int(values.nbytes)
+    offset = int(entry.kv.offset)
+    ratio = max(1, int(entry.ratio))
+    aux_wanted = (
+        ("raw_keys", entry.raw_keys, 1, rows, offset),
+        ("pooled", entry.pooled, 1, rows // ratio, min(int(entry.pooled_len), offset // ratio)),
+    )
+    for name, buffer, axis, target, held in aux_wanted:
+        if int(buffer.shape[axis]) == target:
+            continue
+        if target < held:
+            raise ValueError(f"QSA {name} hold {held} rows; resizing to {target} would cut them")
+        row_bytes = int(buffer.dtype.size)
+        for dim, extent in enumerate(buffer.shape):
+            if dim != axis:
+                row_bytes *= int(extent)
+        new += row_bytes * target
+        old += int(buffer.nbytes)
+    return new, old
+
+
+def int8_conversion_bill(cache: Any, rows: int) -> int | None:
+    """Peak byte increment of layer-by-layer dense-to-INT8 QSA conversion at ``rows``.
+
+    Each dense layer allocates its sym-INT8 bank (plus any resized raw/pooled
+    buffers), evaluates it, and immediately releases its dense K/V before the
+    next layer starts (~0.254 GiB overlap at 256K when raw/pooled already match
+    ``rows``). Returns None when a QSA layer cannot be converted in place.
+    """
+
+    entries = _resizable(cache)
+    if entries is None:
+        return None
+    gained = peak = 0
+    for entry in entries:
+        new, old = _int8_layer_bytes(entry, rows)
+        peak = max(peak, gained + new)
+        gained += new - old
+    return peak
+
+
+def _quantize_dense_kv_into_int8_bank(
+    k_src: Any,
+    v_src: Any,
+    *,
+    offset: int,
+    capacity: int,
+    step: int,
+    chunk_rows: int = 8192,
+) -> Any:
+    """Build a ``SymInt8KVBank`` of exact ``capacity`` without 2x full-layer pad copies."""
+
+    import mlx.core as mx
+
+    from .kernels.qsa_kv_int8_cache import SymInt8KVBank
+
+    hkv = int(k_src.shape[1])
+    head_dim = int(k_src.shape[3])
+    valid = max(0, min(int(offset), int(k_src.shape[2]), int(capacity)))
+    if valid == 0:
+        bank = SymInt8KVBank.empty(hkv, int(capacity), head_dim, step=step)
+        mx.eval(*bank.leaves())
+        return bank
+    if int(capacity) == valid or valid <= int(chunk_rows):
+        bank = SymInt8KVBank.from_bf16_kv(
+            k_src[:, :, :valid, :],
+            v_src[:, :, :valid, :],
+            capacity=int(capacity),
+            step=step,
+        )
+        mx.eval(*bank.leaves())
+        return bank
+    bank = SymInt8KVBank.empty(hkv, int(capacity), head_dim, step=step)
+    mx.eval(*bank.leaves())
+    for start in range(0, valid, int(chunk_rows)):
+        end = min(valid, start + int(chunk_rows))
+        bank.append(k_src[:, :, start:end, :], v_src[:, :, start:end, :], start)
+        mx.eval(*bank.leaves())
+    return bank
+
+
+def _convert_layer_to_int8(entry: Any, rows: int) -> None:
+    """Convert one stock QSA layer to sym-INT8 at ``rows`` and immediately release dense K/V."""
+
+    import mlx.core as mx
+
+    from .graphbank import TensorOffsetQSACache
+
+    if getattr(entry, "kv_i8", None) is not None:
+        _resize_layer(entry, rows)
+        return
+    rows = int(rows)
+    offset = int(entry.kv.offset)
+    ratio = max(1, int(entry.ratio))
+    kv_step = max(1, int(getattr(entry.kv, "step", 256) or 256))
+    k_src = entry.kv.keys
+    v_src = entry.kv.values
+    kv_dtype = getattr(k_src, "dtype", None) or getattr(entry.raw_keys, "dtype", None)
+    bank = _quantize_dense_kv_into_int8_bank(
+        k_src,
+        v_src,
+        offset=offset,
+        capacity=rows,
+        step=kv_step,
+    )
+    resized_aux = {}
+    for name, buffer, axis, target, held in (
+        ("raw_keys", entry.raw_keys, 1, rows, offset),
+        ("pooled", entry.pooled, 1, rows // ratio, min(int(entry.pooled_len), offset // ratio)),
+    ):
+        if int(buffer.shape[axis]) == target:
+            continue
+        if target < held:
+            raise ValueError(f"QSA {name} hold {held} rows; resizing to {target} would cut them")
+        value = TensorOffsetQSACache._fixed_bank(buffer, target, axis)
+        if int(buffer.shape[axis]) > target:
+            value = mx.asarray(value, copy=True)
+        resized_aux[name] = value
+    if resized_aux:
+        mx.eval(*resized_aux.values())
+    entry.kv_i8 = bank
+    entry._kv_dtype = kv_dtype
+    entry.kv.keys = None
+    entry.kv.values = None
+    if "raw_keys" in resized_aux:
+        entry.raw_keys = resized_aux["raw_keys"]
+    if "pooled" in resized_aux:
+        entry.pooled = resized_aux["pooled"]
+        entry.pooled_f32_t = None
+        entry.pooled_len = min(int(entry.pooled_len), offset // ratio)
+    # Wait for the GPU to finish reading the old dense layer buffers so their
+    # memory returns before the next layer allocates its INT8 bank.
+    mx.synchronize()
+
+
+def convert_qsa_buffers_to_int8(
+    cache: Any, rows: int, *, admit: Callable[[int], bool] | None = None,
+) -> int:
+    """Convert every stock QSA layer of ``cache`` to sym-INT8 at ``rows``, one layer at a time.
+
+    Returns how many QSA layers remain unconverted or unresized (0 on full success).
+    """
+
+    entries = _resizable(cache)
+    if entries is None:
+        raise ValueError("this cache has a QSA layer that cannot be converted in place")
+    pending = [
+        entry
+        for entry in entries
+        if getattr(entry, "kv_i8", None) is None or _layer_bytes(entry, rows)[0] > 0
+    ]
+    for done, entry in enumerate(pending):
+        need = _int8_layer_bytes(entry, rows)[0]
+        if need > 0 and admit is not None and not admit(need):
+            return len(pending) - done
+        _convert_layer_to_int8(entry, rows)
+    return 0
+
+
 def _resizable(cache: Any) -> list[Any] | None:
     """The QSA layers of ``cache`` when every one is stock with all its buffers."""
 
@@ -215,7 +405,23 @@ def _resizable(cache: Any) -> list[Any] | None:
     if not entries:
         return None
     for entry in entries:
-        if not isinstance(entry, QSACache) or any(
+        if not isinstance(entry, QSACache):
+            return None
+        kv_i8 = getattr(entry, "kv_i8", None)
+        if kv_i8 is not None:
+            if any(
+                leaf is None
+                for leaf in (
+                    kv_i8.k_i8,
+                    kv_i8.k_sc,
+                    kv_i8.v_i8,
+                    kv_i8.v_sc,
+                    entry.raw_keys,
+                    entry.pooled,
+                )
+            ):
+                return None
+        elif any(
             leaf is None
             for leaf in (entry.kv.keys, entry.kv.values, entry.raw_keys, entry.pooled)
         ):
@@ -226,19 +432,31 @@ def _resizable(cache: Any) -> list[Any] | None:
 def _resized_buffers(entry: Any, rows: int) -> list[tuple[str, Any, int, int]]:
     """(name, buffer, row axis, rows) for each buffer of ``entry`` not at the bank's rows.
 
-    Keys, values and raw index keys take ``rows`` rows and the pooled index
-    keys one block per ``ratio`` of them, as in the bank. A resize never cuts
-    into the rows a layer holds. Its pooled blocks are the ones its keys
-    cover: a count past them (#592: a restore below a longer entry's end
+    Keys, values (or sym-INT8 bank leaves) and raw index keys take ``rows`` rows
+    and the pooled index keys one block per ``ratio`` of them, as in the bank. A
+    resize never cuts into the rows a layer holds. Its pooled blocks are the ones
+    its keys cover: a count past them (#592: a restore below a longer entry's end
     handed over that entry's count) names no rows of this conversation.
     """
 
     rows = int(rows)
     offset = int(entry.kv.offset)
     ratio = max(1, int(entry.ratio))
+    kv_i8 = getattr(entry, "kv_i8", None)
+    if kv_i8 is not None:
+        kv_wanted = (
+            ("k_i8", kv_i8.k_i8, 1, rows, offset),
+            ("k_sc", kv_i8.k_sc, 1, rows, offset),
+            ("v_i8", kv_i8.v_i8, 1, rows, offset),
+            ("v_sc", kv_i8.v_sc, 1, rows, offset),
+        )
+    else:
+        kv_wanted = (
+            ("keys", entry.kv.keys, 2, rows, offset),
+            ("values", entry.kv.values, 2, rows, offset),
+        )
     wanted = (
-        ("keys", entry.kv.keys, 2, rows, offset),
-        ("values", entry.kv.values, 2, rows, offset),
+        *kv_wanted,
         ("raw_keys", entry.raw_keys, 1, rows, offset),
         ("pooled", entry.pooled, 1, rows // ratio, min(int(entry.pooled_len), offset // ratio)),
     )
@@ -286,6 +504,14 @@ def _resize_layer(entry: Any, rows: int) -> None:
             value = mx.asarray(value, copy=True)
         resized[name] = value
     mx.eval(*resized.values())
+    if "k_i8" in resized:
+        entry.kv_i8.k_i8 = resized["k_i8"]
+    if "k_sc" in resized:
+        entry.kv_i8.k_sc = resized["k_sc"]
+    if "v_i8" in resized:
+        entry.kv_i8.v_i8 = resized["v_i8"]
+    if "v_sc" in resized:
+        entry.kv_i8.v_sc = resized["v_sc"]
     if "keys" in resized:
         entry.kv.keys = resized["keys"]
     if "values" in resized:

@@ -679,9 +679,12 @@ def test_nonstream_stop_endpoints_record_honest_decode_tok_s(
     assert resp2.status_code == 200
     row2 = _read_jsonl(log_path)[-1]
     total_tokens = len("Hello ") + len("STOP\n")  # 11 tokens
-    expected_decode = (total_tokens - 1) / 0.5  # 20.0 tok/s
+    # The timestamp of the first batch is the start of the measured interval.
+    expected_decode = len("STOP\n") / 0.5
     expected_e2e = total_tokens / 4.5  # 2.444... tok/s
     assert row2["ttft_s"] == pytest.approx(4.0)
     assert row2["decode_tok_s"] == pytest.approx(expected_decode)
+    assert resp2.json()["mtplx_stats"]["decode_tok_s"] == pytest.approx(expected_decode)
+    assert resp2.json()["timings"]["predicted_per_second"] == pytest.approx(expected_decode)
     assert row2["tok_s"] == pytest.approx(expected_e2e)
     assert row2["request_tok_s"] == pytest.approx(expected_e2e)

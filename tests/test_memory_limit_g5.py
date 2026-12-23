@@ -49,13 +49,15 @@ def _fake_mx():
         (512, 192),  # the 192 GiB cap
     ],
 )
-def test_default_limit_leaves_a_desktop_room_from_128_gb(ram_gib, limit_gib):
+def test_default_limit_leaves_a_desktop_room_from_128_gb(monkeypatch, ram_gib, limit_gib):
+    monkeypatch.setattr("mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None)
     assert usable_engine_bytes(ram_gib * GIB) == limit_gib * GIB
 
 
 def test_metal_caps_and_planner_read_the_same_default(monkeypatch):
     monkeypatch.delenv("MTPLX_MEMORY_LIMIT_BYTES", raising=False)
     monkeypatch.delenv("MTPLX_WIRED_LIMIT_BYTES", raising=False)
+    monkeypatch.setattr("mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None)
     mx, calls = _fake_mx()
 
     caps = openai._apply_metal_memory_caps(mx_module=mx, total_ram_bytes=128 * GIB)
@@ -108,6 +110,7 @@ def test_a_model_larger_than_the_flagship_keeps_the_limit_it_had(
     # The desktop headroom now gives way only back to the 75% rule.
     monkeypatch.delenv("MTPLX_MEMORY_LIMIT_BYTES", raising=False)
     monkeypatch.delenv("MTPLX_WIRED_LIMIT_BYTES", raising=False)
+    monkeypatch.setattr("mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None)
     mx, _calls = _fake_mx()
 
     caps = openai._apply_metal_memory_caps(

@@ -211,6 +211,7 @@ ADVANCED_COMMANDS = {
         ("model architectures", "Architecture support matrix"),
         ("model qa-architectures", "Synthetic MTP architecture compatibility QA"),
         ("model publish-check", "Staging readiness check"),
+        ("optimize-ngram", "Build an optional interleaved SSD n-gram row cache"),
         ("profiles", "List MTPLX runtime profiles"),
         ("setup", "Prepare config and the model cache"),
         ("init", "Initialize MTPLX user config without importing MLX"),
@@ -1397,6 +1398,12 @@ def cmd_gc_public(args: argparse.Namespace) -> int:
     return handler(args)
 
 
+def cmd_optimize_ngram_public(args: argparse.Namespace) -> int:
+    from .commands.public import cmd_optimize_ngram_public as handler
+
+    return handler(args)
+
+
 def cmd_settings_public(args: argparse.Namespace) -> int:
     from .commands.public import cmd_settings_public as handler
 
@@ -1530,12 +1537,16 @@ def _normalize_s_mode_argv(raw_args: list[str]) -> list[str]:
         if token == "--":
             out.extend(raw_args[idx:])
             break
-        if token in ("--s-mode", "--shit-mode"):
+        if token in ("--s-mode", "--smode", "--shit-mode"):
             if idx + 1 < total and raw_args[idx + 1].strip().lower() in _S_MODE_VALUE_LITERALS:
                 out.append(f"--s-mode={raw_args[idx + 1]}")
                 idx += 2
                 continue
             out.append("--s-mode=smode_std")
+            idx += 1
+            continue
+        if token.startswith("--smode="):
+            out.append(f"--s-mode={token[len('--smode='):]}")
             idx += 1
             continue
         if token.startswith("--shit-mode="):
@@ -1567,6 +1578,7 @@ def _add_compute_mode_args(
         _add_advanced_argument(
             target,
             "--s-mode",
+            "--smode",
             "--shit-mode",
             dest="s_mode",
             nargs="?",
@@ -1580,6 +1592,7 @@ def _add_compute_mode_args(
         _add_concise_argument(
             target,
             "--s-mode",
+            "--smode",
             "--shit-mode",
             dest="s_mode",
             nargs="?",
@@ -4036,6 +4049,57 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="Emit machine-readable JSON"
     )
     gc_p.set_defaults(func=cmd_gc_public)
+
+    optimize_ngram_p = sub.add_parser(
+        "optimize-ngram",
+        help="Build an optional bit-exact interleaved SSD cache for an n-gram table",
+        description=(
+            "Build an optional local interleaved n-gram row cache so SSD PLE "
+            "lookups read weights, scales, and biases in one IO span. "
+            "The original model pack stays untouched; caches stored in "
+            "MTPLX_NGRAM_CACHE_DIR or ~/.mtplx/ngram-cache are auto-discovered "
+            "by MTPLX (remove the cache file to revert)."
+        ),
+    )
+    optimize_ngram_p.add_argument(
+        "source",
+        metavar="MODEL_OR_NGRAM_PATH",
+        help="Path to a model directory or ngram-table.safetensors file.",
+    )
+    optimize_ngram_p.add_argument(
+        "--out",
+        "-o",
+        metavar="CACHE_DIR_OR_FILE",
+        default=None,
+        help=(
+            "External cache directory or .safetensors file path for the derived "
+            "interleaved cache (default: MTPLX_NGRAM_CACHE_DIR or "
+            "~/.mtplx/ngram-cache). Must be outside the model directory."
+        ),
+    )
+    optimize_ngram_p.add_argument(
+        "--chunk-rows",
+        type=_positive_int,
+        default=262144,
+        help="Rows processed per bounded-memory chunk (default: 262144).",
+    )
+    optimize_ngram_p.add_argument(
+        "--min-free-gib",
+        type=float,
+        default=60.0,
+        help="Minimum free disk space in GiB required on the output volume (default: 60).",
+    )
+    optimize_ngram_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate source, destination, and disk preflight without writing files.",
+    )
+    optimize_ngram_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON.",
+    )
+    optimize_ngram_p.set_defaults(func=cmd_optimize_ngram_public)
 
     settings_p = sub.add_parser(
         "settings",
@@ -7441,7 +7505,10 @@ def main(argv: list[str] | None = None) -> int:
     with _json_parse_errors_context(_has_json_flag_token(raw_args)):
         args = parser.parse_args(raw_args)
     from .config import apply_user_config
+    from .system_trust import use_system_trust_store
 
+    # Before any command opens a connection: a client keeps the certificates it started with.
+    use_system_trust_store()
     try:
         apply_user_config(args)
         return int(args.func(args))

@@ -198,6 +198,7 @@ public struct AgentCLIIntegration: Sendable {
                 "CLAUDE_CODE_SUBAGENT_MODEL": modelID,
                 "API_TIMEOUT_MS": claudeCodeAPITimeoutMS,
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                "CLAUDE_CODE_GATEWAY_HINT_HEADERS": "1",
                 "ENABLE_TOOL_SEARCH": toolSearch ? claudeCodeToolSearch : "false",
             ]
             if let contextWindow,

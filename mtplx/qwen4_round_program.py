@@ -746,18 +746,16 @@ class Qwen4RoundProgram:
         t_state_start = len(inputs)
         for kind, entry, n_leaves in dispatch["state_plan"]:
             if kind == VERIFY_SPEC_KIND_QSA:
-                inputs.extend(
-                    (
-                        entry.kv.cache[0],
-                        entry.kv.cache[1],
-                        entry.kv.cache[2],
-                        entry.raw_keys,
-                        entry.pooled,
-                    )
-                )
+                inputs.extend(entry.state_leaves)
                 if donate:
-                    entry.kv.cache[0] = None
-                    entry.kv.cache[1] = None
+                    if getattr(entry, "kv_i8", None) is not None:
+                        entry.kv_i8.k_i8 = None
+                        entry.kv_i8.k_sc = None
+                        entry.kv_i8.v_i8 = None
+                        entry.kv_i8.v_sc = None
+                    else:
+                        entry.kv.cache[0] = None
+                        entry.kv.cache[1] = None
                     entry.raw_keys = None
                     entry.pooled = None
             else:
@@ -788,17 +786,29 @@ class Qwen4RoundProgram:
             )
         state_pos = 0
         for kind, _entry, n_leaves in dispatch["state_plan"]:
-            if kind == VERIFY_SPEC_KIND_QSA and n_leaves == 5:
+            if kind == VERIFY_SPEC_KIND_QSA and int(n_leaves) in (5, 7):
                 in_base = t_state_start + state_pos
                 out_base = first_target_state_out + state_pos
-                offset_idx = in_base + 2
-                windows.extend(
-                    (
-                        (in_base, 2, offset_idx, width, out_base),
-                        (in_base + 1, 2, offset_idx, width, out_base + 1),
-                        (in_base + 3, 1, offset_idx, width, out_base + 3),
+                if int(n_leaves) == 7:
+                    offset_idx = in_base + 4
+                    windows.extend(
+                        (
+                            (in_base, 1, offset_idx, width, out_base),
+                            (in_base + 1, 1, offset_idx, width, out_base + 1),
+                            (in_base + 2, 1, offset_idx, width, out_base + 2),
+                            (in_base + 3, 1, offset_idx, width, out_base + 3),
+                            (in_base + 5, 1, offset_idx, width, out_base + 5),
+                        )
                     )
-                )
+                else:
+                    offset_idx = in_base + 2
+                    windows.extend(
+                        (
+                            (in_base, 2, offset_idx, width, out_base),
+                            (in_base + 1, 2, offset_idx, width, out_base + 1),
+                            (in_base + 3, 1, offset_idx, width, out_base + 3),
+                        )
+                    )
             state_pos += int(n_leaves)
 
         from .models.qwen4_exp import _qsa_dense_verify_fused_enabled
@@ -853,11 +863,7 @@ class Qwen4RoundProgram:
                 pos = 0
                 for kind, entry, n_leaves in dispatch["state_plan"]:
                     if kind == VERIFY_SPEC_KIND_QSA:
-                        entry.kv.cache[0] = target_restore[pos]
-                        entry.kv.cache[1] = target_restore[pos + 1]
-                        entry.kv.cache[2] = target_restore[pos + 2]
-                        entry.raw_keys = target_restore[pos + 3]
-                        entry.pooled = target_restore[pos + 4]
+                        entry.set_state_leaves(target_restore[pos : pos + int(n_leaves)])
                     pos += int(n_leaves)
 
         # 7. Consult ReplaySite("qwen4.round") — prefer 1-crossing C++ step_round

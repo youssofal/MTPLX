@@ -108,8 +108,8 @@ def _put(bank: SessionBank, rt, token_ids, session_id: str):
 def test_a_refused_ssd_candidate_is_released_before_the_served_prefill(
     tmp_path, monkeypatch
 ):
-    """The 2026-10-09 shape on a real bank and cold tier: A's spilled whole
-    prefix is decoded and refused, B's entry at the shared opening serves."""
+    """The 2026-10-09 shape on a real bank and cold tier: A's spilled entry is
+    decoded and refused, B's entry at the shared opening serves."""
     monkeypatch.setenv("MTPLX_SESSION_PREFIX_BLOCK_SIZE", "8")
     monkeypatch.setenv("MTPLX_SESSION_BLOCK_PREFIX_MIN_MATCH_TOKENS", "8")
     monkeypatch.setenv("MTPLX_SESSION_NEAR_PREFIX_MIN_MATCH_TOKENS", "4")
@@ -133,6 +133,9 @@ def test_a_refused_ssd_candidate_is_released_before_the_served_prefill(
         def watch(*args, **kwargs):
             found = original(*args, **kwargs)
             if found is not None:
+                # A whole saved prefix is served now; one whose rows cannot be
+                # trimmed back to the restore point still is not.
+                found[0].restore_floor_tokens = len(SPILLED) + 1
                 decoded.append(weakref.ref(found[0]))
                 model.watched.append(decoded[-1])
             return found

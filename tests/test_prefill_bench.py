@@ -4,11 +4,14 @@ import os
 from argparse import Namespace
 from types import SimpleNamespace
 
+import pytest
+
 import mtplx.generation as generation
 import mtplx.runtime as runtime
 from mtplx.prefill_bench import (
     DEFAULT_FINAL_REQUEST,
     _prompt_build_for_context,
+    _row_from_output,
     _token_ids_for_context,
     run_prefill_ladder,
 )
@@ -28,6 +31,21 @@ class _CharTokenizer:
         if add_generation_prompt:
             text += "<assistant>\n"
         return self.encode(text) if tokenize else text
+
+
+@pytest.mark.parametrize(
+    "seconds,rate",
+    [(0.0, 845.0), (0.25, float("inf")), (0.25, float("nan")), (0.25, -20.0)],
+)
+def test_prefill_bench_rejects_invalid_decode_samples(seconds: float, rate: float) -> None:
+    output = SimpleNamespace(
+        tokens=[1, 2],
+        stats={"generated_tokens": 2, "decode_elapsed_s": seconds, "decode_tok_s": rate},
+    )
+    row = _row_from_output(
+        context_tokens=32, output=output, request_started_s=0.0, first_token_s=1.0
+    )
+    assert row["decode_tok_s"] == 0.0
 
 
 def test_prefill_prompt_preserves_coherent_tail() -> None:
@@ -94,6 +112,8 @@ def test_run_prefill_ladder_fake_runtime_records_release_valid_prompt(
             tokens=[101, 102],
             stats={
                 "generated_tokens": 2,
+                "decode_elapsed_s": 0.125,
+                "decode_tok_s": 8.0,
                 "prompt_eval_time_s": 0.5,
                 "elapsed_s": 0.7,
                 "prompt_tps": 512.0,
@@ -189,6 +209,8 @@ def test_run_prefill_ladder_fake_runtime_records_release_valid_prompt(
     assert row["prompt_tail_preserved"] is True
     assert row["prompt_tail_sha256"] == payload["prompt"]["tail_sha256"]
     assert row["generated_tokens"] == 2
+    assert row["decode_elapsed_s"] == 0.125
+    assert row["decode_tok_s"] == 8.0
     assert row["seed"] == 0
     assert row["speculative_depth"] == 2
     assert row["requested_speculative_depth"] == 3

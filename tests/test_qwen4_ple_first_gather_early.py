@@ -478,6 +478,7 @@ def _predict(**stubs):
         "_geometric_tail_edges",
         "_split_spans_at",
         "_merge_small_remainder",
+        "spans_within_gpu_timeout",
     }
     tree = ast.parse(GENERATION_TEXT)
     nodes = [
@@ -505,6 +506,9 @@ def _predict(**stubs):
         "_gdn_boundary_tail_min_rung": lambda: 1024,
         "_gdn_boundary_tail_backoff": lambda: 64,
         "_prefill_min_chunk_rows": lambda: 0,
+        "_gpu_timeout_prefill_steps": lambda: (),
+        "_prefill_chunk_env_is_pinned": lambda: False,
+        "_DEFAULT_PREFILL_CHUNK_ROWS": 2048,
     }
     namespace.update(stubs)
     exec(compile(module, "<generation>", "exec"), namespace)

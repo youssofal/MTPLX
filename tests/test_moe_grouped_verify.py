@@ -238,10 +238,10 @@ def _run_eager(fn, *args):
 
 
 def test_supported_capability_gate():
-    # Qwen4-35B-A3B across all 3 packings, M=1..16, bf16 & fp16
+    # Qwen4-35B-A3B across all 3 packings, M=1..64, bf16 & fp16
     for packing in (mgv.BARE_SPEED, mgv.OPTIMIZED_SPEED, mgv.OPTIMIZED_QUALITY):
         for dtype in (mx.bfloat16, mx.float16):
-            for m in (1, 2, 3, 4, 8, 9, 12, 13, 16):
+            for m in (1, 2, 3, 4, 8, 9, 12, 13, 16, 17, 24, 32, 48, 64):
                 assert mgv.supported(
                     2048, 512, 256, 8, rows=m,
                     routed_bits=packing.routed_bits, routed_group=packing.routed_group,
@@ -249,9 +249,9 @@ def test_supported_capability_gate():
                     dtype=dtype,
                 )
 
-    # Flash-Next (I=640 and I=1024) across M=1..16
+    # Flash-Next (I=640 and I=1024) across M=1..64 (P<=640)
     for inter in (640, 1024):
-        for m in (1, 2, 3, 4, 8, 9, 12, 16):
+        for m in (1, 2, 3, 4, 8, 9, 12, 16, 17, 24, 32, 48, 64):
             assert mgv.supported(
                 2560, inter, 512, 10, rows=m,
                 routed_bits=4, routed_group=32, shared_bits=8, shared_group=64, shared_inter=inter,
@@ -281,9 +281,11 @@ def test_supported_capability_gate():
     assert mgv.can_fold_route(4, 256) is False
     assert mgv.can_fold_route(2, 96) is False
 
-    # Rejected cases
+    # Rejected cases (MAX_ROWS=64, MAX_PAIRS=640)
     assert not mgv.supported(2048, 512, 256, 8, rows=0)
-    assert not mgv.supported(2048, 512, 256, 8, rows=17)
+    assert mgv.supported(2048, 512, 256, 8, rows=64)
+    assert not mgv.supported(2048, 512, 256, 8, rows=65)
+    assert not mgv.supported(2048, 512, 256, 12, rows=64)  # P=768 > MAX_PAIRS=640
     assert not mgv.supported(2048, 512, 256, 0, rows=4)
     assert not mgv.supported(2048, 512, 256, 17, rows=4)
     assert not mgv.supported(2000, 512, 256, 8, rows=4)  # H % 64 != 0

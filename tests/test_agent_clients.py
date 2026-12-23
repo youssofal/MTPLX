@@ -68,6 +68,15 @@ def test_claude_code_keeps_mcp_tools_behind_its_tool_search():
     assert settings["env"]["ENABLE_TOOL_SEARCH"] == "true"
 
 
+def test_claude_code_enables_gateway_hint_headers():
+    # Enables x-claude-code-request-class so auxiliary classifier calls and
+    # mid-session model/effort switches are classified explicitly by the client.
+    plan = _plan("claude-code")
+    assert plan["env"]["CLAUDE_CODE_GATEWAY_HINT_HEADERS"] == "1"
+    settings = json.loads(next(iter(plan["files"].values())))
+    assert settings["env"]["CLAUDE_CODE_GATEWAY_HINT_HEADERS"] == "1"
+
+
 def test_claude_code_tool_search_stays_off_where_the_server_cannot_write_a_loaded_tool():
     # /health says anthropic_tool_search false when the served template does
     # not list tools the way a loaded one is written (Gemma 4, for one):
@@ -744,6 +753,7 @@ def test_claude_desktop_plan_writes_only_mtplx_owned_files(tmp_path):
         base_url=BASE,
         api_key=None,
         model_display_name="Qwen 4 35B-A3B Bare Speed",
+        context_window=1_048_576,
     )
     named_entry = json.loads(
         named["files"][str(library / f"{ac.CLAUDE_DESKTOP_CONFIG_ID}.json")]
@@ -753,7 +763,7 @@ def test_claude_desktop_plan_writes_only_mtplx_owned_files(tmp_path):
             "anthropicFamilyTier": "opus",
             "isFamilyDefault": True,
             "labelOverride": "Qwen 4 35B-A3B Bare Speed",
-            "name": ac.CLAUDE_DESKTOP_MODEL_ALIAS,
+            "name": "claude-opus-5-5",
         }
     ]
     for path in [*plan["files"], *plan["folders"]]:
@@ -781,6 +791,7 @@ def test_claude_desktop_asks_the_app_for_tool_search_unless_the_server_cannot_lo
 
     assert entry()["toolSearchEnabled"] is True
     assert entry(tool_search=False)["toolSearchEnabled"] is False
+    assert entry(context_window=262_144)["inferenceModels"][0]["name"] == "claude-sonnet-4-5"
 
 
 def test_open_desktop_copy_hands_the_servers_tool_search_to_the_claude_app(monkeypatch):
@@ -790,9 +801,10 @@ def test_open_desktop_copy_hands_the_servers_tool_search_to_the_claude_app(monke
     for tool_search in (True, False):
         ac.open_desktop_copy(
             "claude-code", app, base_url=BASE, model_id="mtplx-qwen4-35b-a3b-b4-lm4-g32",
-            context_window=None, api_key=None, tool_search=tool_search,
+            context_window=1_048_576, api_key=None, tool_search=tool_search,
         )
     assert [kw["tool_search"] for kw in seen] == [True, False]
+    assert [kw["context_window"] for kw in seen] == [1_048_576, 1_048_576]
     assert [kw["model_display_name"] for kw in seen] == [
         "Qwen 4 35B-A3B Bare Speed",
         "Qwen 4 35B-A3B Bare Speed",

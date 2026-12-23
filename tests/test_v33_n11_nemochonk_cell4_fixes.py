@@ -3040,15 +3040,16 @@ def test_r3_p1_shared_shortlist_and_opt_speed_q4_head_admission_boundaries(
                 assert dec_post.fallback_reason == "block_draft_memory_fallback_mtp"
 
     # Server plan_memory + bank_dynamic_ceiling deduct shared shortlist once.
+    # At 96 GB: on 128 GB the bank sits at its own cap with and without the shortlist.
     plan_no_sl = mp.plan_memory(
-        total_ram_bytes=128 * mp.GIB,
+        total_ram_bytes=96 * mp.GIB,
         model_weights_bytes=opt_quality_files,
         kv_bytes_per_token=5_280,
         fixed_cache_bytes=28_409_856,
         model_max_context=1_048_576,
     )
     plan_with_sl = mp.plan_memory(
-        total_ram_bytes=128 * mp.GIB,
+        total_ram_bytes=96 * mp.GIB,
         model_weights_bytes=opt_quality_files,
         coarse_draft_vocab_bytes=expected_shortlist_bytes,
         kv_bytes_per_token=5_280,

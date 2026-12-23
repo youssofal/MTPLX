@@ -47,6 +47,14 @@ DENSE_CEILING = {36: 131_072, 48: 131_072, 64: 157_286, 96: 235_929, 128: 314_57
 FLAGSHIP_MAX_CONTEXT = 262_144
 
 
+@pytest.fixture(autouse=True)
+def _untouched_host_wired_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep static machine-matrix pins independent of this host's iogpu.wired_limit_mb."""
+    monkeypatch.setattr(
+        "mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None
+    )
+
+
 def _plan(ram_gib: int, weights: int = SPEED_WEIGHTS, **kwargs):
     kwargs.setdefault("model_max_context", FLAGSHIP_MAX_CONTEXT)
     kwargs.setdefault("dense_decode_ceiling", DENSE_CEILING.get(ram_gib))
@@ -316,10 +324,23 @@ def test_explicit_metal_limit_is_the_engine_budget_both_ways() -> None:
     assert plan.usable_source == "metal_limit"
     assert "engine budget 80.0G (Metal limit)" in describe_plan(plan)
     assert "MTPLX_MEMORY_LIMIT_BYTES" not in " ".join(plan.notes)
+    # Physical OS headroom floor clamps over-RAM explicit limits identically
+    # to admission_envelope_bytes (96 GiB - 12 GiB system reserve = 84 GiB)
+    # so startup never advertises more context than admission permits.
     capped = _plan(
         96, weights=weights, usable_bytes_override=120 * GIB, usable_bytes_explicit=True
     )
-    assert capped.usable_bytes == RAM[96]
+    assert capped.usable_bytes == 84 * GIB
+    assert capped.usable_source == "metal_limit"
+    # Explicit opt-out preserves the legacy raw allocator ceiling.
+    raw_capped = _plan(
+        96,
+        weights=weights,
+        usable_bytes_override=120 * GIB,
+        usable_bytes_explicit=True,
+        enforce_os_headroom_floor=False,
+    )
+    assert raw_capped.usable_bytes == RAM[96]
 
 
 def test_default_metal_limit_stays_under_the_formula() -> None:

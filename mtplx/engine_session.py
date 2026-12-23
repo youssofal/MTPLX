@@ -15,6 +15,7 @@ import secrets
 import subprocess
 import sys
 import time
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,7 +43,8 @@ logger = logging.getLogger(__name__)
 
 _HIGH_MEMORY_SESSION_BANK_THRESHOLD_BYTES = 96 * 1024**3
 _HIGH_MEMORY_PER_SESSION_MAX_BYTES = 24 * 1024**3
-_HIGH_MEMORY_MAX_ENTRIES = 48
+_MIN_AUTO_MAX_ENTRIES = 64
+_HIGH_MEMORY_MAX_ENTRIES = 64
 # Model-aware auto budget (v2, founder ruling 2026-07-05): the RAM cache
 # defaults to half of the RAM that remains after the model weights, so a
 # 128 GB Mac gets a big warm cache while a 32 GB Mac is not handed the old
@@ -105,17 +107,21 @@ def _bank_entries_from_env(name: str, default: int) -> int:
     """Read a SessionBank entry-count override from the environment.
 
     Parses a plain integer (no K/M/G/T suffixes - entry count is a count, not
-    a byte size). Validates that the value is >= 1. On parse error or invalid
-    value, logs a warning and returns the default.
+    a byte size). ``auto`` or empty uses the automatic default. Validates that
+    explicit integer values are >= 1. On parse error or invalid value, logs a
+    warning and returns the default.
     """
     raw = os.environ.get(name)
-    if raw is None or raw == "":
+    if raw is None:
+        return default
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "auto":
         return default
     try:
-        value = int(raw.strip())
+        value = int(cleaned)
     except ValueError:
         logger.warning(
-            "Invalid %s=%r (expected integer >= 1); falling back to default %d",
+            "Invalid %s=%r (expected integer >= 1 or 'auto'); falling back to default %d",
             name,
             raw,
             default,
@@ -130,6 +136,20 @@ def _bank_entries_from_env(name: str, default: int) -> int:
         )
         return default
     return value
+
+
+def _explicit_max_entries_env_set() -> bool:
+    """True when MTPLX_SESSION_BANK_MAX_ENTRIES sets an explicit integer override."""
+    raw = os.environ.get("MTPLX_SESSION_BANK_MAX_ENTRIES")
+    if raw is None:
+        return False
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "auto":
+        return False
+    try:
+        return int(cleaned) >= 1
+    except ValueError:
+        return False
 
 
 def _detect_total_ram_bytes_for_session_bank() -> int | None:
@@ -152,19 +172,21 @@ def _detect_total_ram_bytes_for_session_bank() -> int | None:
     return total if total > 0 else None
 
 
-def _default_max_entries() -> int:
+def _default_max_entries(max_lanes: int | None = None) -> int:
+    lanes = max(0, int(max_lanes or 0))
+    base = max(_MIN_AUTO_MAX_ENTRIES, 3 * lanes)
     total_ram = _detect_total_ram_bytes_for_session_bank()
     if (
         total_ram is not None
         and total_ram >= _HIGH_MEMORY_SESSION_BANK_THRESHOLD_BYTES
     ):
-        return _HIGH_MEMORY_MAX_ENTRIES
-    return DEFAULT_MAX_ENTRIES
+        return max(base, _HIGH_MEMORY_MAX_ENTRIES)
+    return max(base, DEFAULT_MAX_ENTRIES)
 
 
-def _session_bank_max_entries() -> int:
+def _session_bank_max_entries(max_lanes: int | None = None) -> int:
     raw = os.environ.get("MTPLX_SESSION_BANK_MAX_ENTRIES")
-    default = _default_max_entries()
+    default = _default_max_entries(max_lanes=max_lanes)
     if raw is None:
         return default
     return _bank_entries_from_env("MTPLX_SESSION_BANK_MAX_ENTRIES", default)
@@ -518,10 +540,13 @@ IMPLICIT_SESSION_SOURCES = frozenset(
 )
 
 # Claude Code stamps its parent session id on every request, including the
-# side requests it runs next to the main turn. A busy session named this way
-# forks like an inferred one instead of answering 409, unless its holder was
-# cancelled (then it is the same conversation coming back, and it waits).
-FORK_WHEN_BUSY_SESSION_SOURCES = frozenset({"header.x-claude-code-session-id"})
+# side requests it runs next to the main turn, and large auxiliary calls pool
+# onto `<sid>::aux`. A busy session named this way forks like an inferred one
+# instead of answering 409, unless its holder was cancelled (then it is the
+# same conversation coming back, and it waits).
+FORK_WHEN_BUSY_SESSION_SOURCES = frozenset(
+    {"header.x-claude-code-session-id", "claude_code_auxiliary"}
+)
 
 
 # x-claude-code-request-class values that are the conversation itself (see
@@ -568,6 +593,24 @@ def _claude_code_session_id(session_id: str, lowered_headers: Mapping[str, Any])
 _COMMON_PREFIX_REUSE_MIN_TOKENS = 4096
 _COMMON_PREFIX_REUSE_MIN_FRACTION = 0.25
 _COMMON_PREFIX_PROBE_TOKENS = 64
+# Shifted-preamble recovery and large auxiliary pooling for Claude Code:
+# - When a continuing main conversation shifts early preamble tokens (e.g. a
+#   mid-session model/effort switch) without x-claude-code-request-class,
+#   shift-invariant 16-token chunk overlap over both the opening 512-token
+#   instruction head (>= 50%) and committed[:4096] (>= 75%), plus post-preamble
+#   conversation-body continuity (>= 25%, min 4 of 64 sampled chunks past token
+#   4096) once committed >= 8192, keeps it on the named session in-place while
+#   blocking unheadered subagents that only share the tool-schema tail.
+# - Large (>= 4096-token) toolless or explicit auxiliary side calls pool onto
+#   one deterministic `<sid>::aux` slot instead of minting per-call anon clones.
+_CLAUDE_CODE_PREAMBLE_SHIFT_CHUNK_TOKENS = 16
+_CLAUDE_CODE_PREAMBLE_SHIFT_MIN_OVERLAP = 0.75
+_CLAUDE_CODE_PREAMBLE_HEAD_TOKENS = 512
+_CLAUDE_CODE_PREAMBLE_HEAD_MIN_OVERLAP = 0.50
+_CLAUDE_CODE_PREAMBLE_BODY_PROBES = 64
+_CLAUDE_CODE_PREAMBLE_BODY_MIN_FRACTION = 0.25
+_CLAUDE_CODE_PREAMBLE_BODY_MIN_MATCHES = 4
+_CLAUDE_CODE_AUX_POOL_MIN_TOKENS = _COMMON_PREFIX_REUSE_MIN_TOKENS
 # Turn-boundary reuse (#446): a live session's committed stream carries the
 # reasoning it streamed, and clients resend the history without it, so a
 # resent conversation's raw common prefix always ends where one of the
@@ -2201,9 +2244,13 @@ class EngineSessionManager:
         model_weights_bytes: int | None = None,
         memory_plan: Any | None = None,
         checkpoint_budget_bytes: int | None = None,
+        max_lanes: int | None = None,
     ) -> None:
         if idle_ttl_s is None:
             idle_ttl_s = session_bank_idle_ttl_s()
+        self._explicit_max_entries_override = (
+            bank is not None or _explicit_max_entries_env_set()
+        )
         # Byte caps resolve model-aware by default (v2): unset or "auto" env
         # gives the bank half of the RAM surplus left after the model weights
         # (floored 1 GiB, capped 48 GiB), so a 32 GB Mac never inherits the
@@ -2212,14 +2259,14 @@ class EngineSessionManager:
         # MTPLX_SESSION_BANK_PER_SESSION_BYTES, e.g. "16G") keep their exact
         # semantics; per-session is additionally clamped to the bank budget.
         # The entry-count cap stays overridable via
-        # MTPLX_SESSION_BANK_MAX_ENTRIES (plain integer).
+        # MTPLX_SESSION_BANK_MAX_ENTRIES (plain integer or "auto").
         if bank is None:
             resolved_max_bytes, auto_active = resolve_session_bank_max_bytes(
                 model_weights_bytes,
                 memory_plan=memory_plan,
             )
             bank = SessionBank(
-                max_entries=_session_bank_max_entries(),
+                max_entries=_session_bank_max_entries(max_lanes=max_lanes),
                 max_bytes=resolved_max_bytes,
                 per_session_max_bytes=resolve_session_bank_per_session_bytes(
                     resolved_max_bytes,
@@ -2326,17 +2373,40 @@ class EngineSessionManager:
         self._lock = Lock()
         self.last_prefix_diagnostic: dict[str, Any] | None = None
 
+    def align_default_max_entries(self, *, max_lanes: int | None = None) -> int:
+        """Align automatic SessionBank entry ceiling to >= max(64, 3 * max_lanes).
+
+        Respects any explicit smaller numeric MTPLX_SESSION_BANK_MAX_ENTRIES
+        override or caller-supplied bank instance without widening it.
+        """
+        bank = getattr(self, "bank", None)
+        if bank is None:
+            return 0
+        current = int(getattr(bank, "max_entries", 0) or 0)
+        if self._explicit_max_entries_override or _explicit_max_entries_env_set():
+            return current
+        target = _default_max_entries(max_lanes=max_lanes)
+        if target > current and hasattr(bank, "max_entries"):
+            bank.max_entries = int(target)
+            return int(target)
+        return current
+
     def resolve_session_id(
         self,
         *,
-        headers: Mapping[str, str] | None = None,
+        headers: Mapping[str, Any] | None = None,
         metadata: Mapping[str, Any] | None = None,
         user: str | None = None,
         chat_id: str | None = None,
         conversation_id: str | None = None,
         prompt_ids: list[int] | tuple[int, ...] | None = None,
         diagnostic_out: dict[str, Any] | None = None,
+        tools_active: bool | None = None,
+        stream: bool | None = None,
+        max_tokens: int | None = None,
+        thinking_enabled: bool | None = None,
     ) -> tuple[str, str]:
+        del max_tokens, thinking_enabled
         # The caller owns its evidence even while another request resolves
         # during a postcommit wait. The last value is only for health.
         self.last_prefix_diagnostic = None
@@ -2377,14 +2447,32 @@ class EngineSessionManager:
                 if key == "x-claude-code-session-id":
                     session_id = _claude_code_session_id(session_id, lowered_headers)
                     side_reason = self._claude_code_side_request(
-                        session_id, prompt_ids, lowered_headers
+                        session_id,
+                        prompt_ids,
+                        lowered_headers,
+                        tools_active=tools_active,
+                        stream=stream,
                     )
                     if side_reason is not None:
+                        prompt_len = len(prompt_ids) if prompt_ids is not None else 0
+                        pooled_aux = (
+                            prompt_len >= _CLAUDE_CODE_AUX_POOL_MIN_TOKENS
+                            and (
+                                tools_active is False
+                                or side_reason == "request_class_auxiliary"
+                            )
+                        )
+                        side_diag: dict[str, Any] = {
+                            "named_session_id": session_id,
+                            "reason": side_reason,
+                            "ephemeral": prompt_len < _CLAUDE_CODE_AUX_POOL_MIN_TOKENS,
+                        }
+                        if pooled_aux:
+                            side_diag["pooled_auxiliary"] = True
                         if diagnostic_out is not None:
-                            diagnostic_out["claude_code_side_request"] = {
-                                "named_session_id": session_id,
-                                "reason": side_reason,
-                            }
+                            diagnostic_out["claude_code_side_request"] = side_diag
+                        if pooled_aux:
+                            return f"{session_id}::aux", "claude_code_auxiliary"
                         continue
                 elif _is_opencode_request(lowered_headers):
                     side_reason = self._opencode_side_request(
@@ -2677,6 +2765,9 @@ class EngineSessionManager:
         session_id: str,
         prompt_ids: list[int] | tuple[int, ...] | None,
         lowered_headers: Mapping[str, Any],
+        *,
+        tools_active: bool | None = None,
+        stream: bool | None = None,
     ) -> str | None:
         """Why a request named into a Claude Code conversation is not that
         conversation, or None when it is.
@@ -2695,10 +2786,13 @@ class EngineSessionManager:
         ``compaction`` belong to the conversation. Without the header, a
         request that does not share the conversation's first
         _COMMON_PREFIX_REUSE_MIN_TOKENS tokens (its system prompt and tool
-        contract) is resolved by its own prompt, as it was before the header
-        was read. A compacted or rewound conversation keeps those tokens, so
-        it keeps its session; a session shorter than that has nothing to
-        protect and is taken as before.
+        contract) is resolved by its own prompt, unless a streaming tool-bearing
+        turn still satisfies shifted-preamble recovery (>= 50% overlap on the
+        leading 512-token instruction head, >= 75% over committed[:4096], and
+        post-preamble conversation-body continuity when committed >= 8192). A compacted or
+        rewound conversation keeps those tokens, so it keeps its session; a
+        session shorter than that has nothing to protect and is taken as
+        before.
         """
         request_class = (
             str(lowered_headers.get("x-claude-code-request-class") or "")
@@ -2714,7 +2808,16 @@ class EngineSessionManager:
         session = self.peek(session_id)
         if session is None:
             return None
-        return self._outside_conversation_prefix(session, prompt_ids)
+        side_reason = self._outside_conversation_prefix(session, prompt_ids)
+        if side_reason is None:
+            return None
+        if (
+            tools_active is True
+            and stream is not False
+            and self._shifted_conversation_preamble(session, prompt_ids)
+        ):
+            return None
+        return side_reason
 
     @staticmethod
     def _outside_conversation_prefix(
@@ -2732,6 +2835,139 @@ class EngineSessionManager:
         if tuple(int(token) for token in prompt_ids[:span]) == committed[:span]:
             return None
         return "prompt_does_not_share_the_conversation_prefix"
+
+    @staticmethod
+    def _shift_invariant_chunk_overlap(
+        reference: tuple[int, ...],
+        query: tuple[int, ...],
+        *,
+        chunk: int,
+        min_overlap: float,
+    ) -> bool:
+        """True when non-overlapping ``chunk``-token slices of ``query`` hit at
+        least ``min_overlap`` against sliding ``chunk``-token windows of
+        ``reference``, advancing past each matched window so repeated
+        delimiters cannot spoof overlap."""
+        if len(reference) < chunk or len(query) < chunk:
+            return False
+        query_counts = Counter(
+            query[i : i + chunk]
+            for i in range(0, len(query) - chunk + 1, chunk)
+        )
+        total_chunks = (len(query) - chunk) // chunk + 1
+        if total_chunks <= 0:
+            return False
+        needed = math.ceil(total_chunks * min_overlap)
+        matched = 0
+        i = 0
+        limit = len(reference) - chunk + 1
+        while i < limit:
+            shingle = reference[i : i + chunk]
+            remaining = query_counts.get(shingle, 0)
+            if remaining > 0:
+                query_counts[shingle] = remaining - 1
+                matched += 1
+                if matched >= needed:
+                    return True
+                i += chunk
+            else:
+                i += 1
+        return False
+
+    @classmethod
+    def _shifted_conversation_preamble(
+        cls,
+        session: "EngineSession",
+        prompt_ids: list[int] | tuple[int, ...],
+    ) -> bool:
+        """True when ``prompt_ids`` continues ``session`` across a small
+        leading preamble shift (for example a mid-session model or effort
+        switch or ``<system-reminder>`` reorganization).
+
+        Requires all of:
+        1. Leading instruction-head continuity (``[:512]``, >= 50% 16-token
+           shift-invariant chunk overlap) so a subagent starting with a
+           different role/system prompt fails immediately.
+        2. Full preamble continuity (``[:4096]``, >= 75% 16-token
+           shift-invariant chunk overlap) so sharing only the tool-schema tail
+           cannot spoof a match.
+        3. When ``len(committed) >= 8192`` (a real multi-turn conversation),
+           post-preamble conversation-body continuity: sample up to 64
+           evenly-spaced 16-token chunks from ``committed[4096:]`` and verify
+           at least 25% (minimum 4 chunks) appear in ``prompt_ids[4096:]`` in
+           a single O(len) sliding scan.
+        """
+        span = _COMMON_PREFIX_REUSE_MIN_TOKENS
+        chunk = _CLAUDE_CODE_PREAMBLE_SHIFT_CHUNK_TOKENS
+        committed = session.committed_token_ids
+        if len(committed) < span or len(prompt_ids) < span:
+            return False
+        head_span = min(span, _CLAUDE_CODE_PREAMBLE_HEAD_TOKENS)
+        if not cls._shift_invariant_chunk_overlap(
+            committed[:head_span],
+            as_token_tuple(prompt_ids[:head_span]),
+            chunk=chunk,
+            min_overlap=_CLAUDE_CODE_PREAMBLE_HEAD_MIN_OVERLAP,
+        ):
+            return False
+        if not cls._shift_invariant_chunk_overlap(
+            committed[:span],
+            as_token_tuple(prompt_ids[:span]),
+            chunk=chunk,
+            min_overlap=_CLAUDE_CODE_PREAMBLE_SHIFT_MIN_OVERLAP,
+        ):
+            return False
+        if len(committed) >= span + chunk * _CLAUDE_CODE_PREAMBLE_BODY_MIN_MATCHES:
+            # Sample strictly from the final 512 tokens of the committed
+            # conversation (the most recent user/assistant exchange), requiring
+            # >= 50% overlap so even an 8K-32K shared tool schema followed by
+            # 512 unrelated message tokens cannot let a subagent hijack its
+            # parent's named session ID.
+            tail_window = 512
+            tail_start = max(span, len(committed) - tail_window)
+            committed_body = committed[tail_start:]
+            prompt_body = prompt_ids[span:]
+            if len(prompt_body) < chunk:
+                return False
+            n_probes = min(
+                _CLAUDE_CODE_PREAMBLE_BODY_PROBES,
+                len(committed_body) // chunk,
+            )
+            if n_probes < _CLAUDE_CODE_PREAMBLE_BODY_MIN_MATCHES:
+                return False
+            body_max_start = len(committed_body) - chunk
+            if n_probes == 1:
+                probe_starts = (0,)
+            else:
+                probe_starts = tuple(
+                    (k * body_max_start) // (n_probes - 1)
+                    for k in range(n_probes)
+                )
+            probe_counts = Counter(
+                committed_body[pos : pos + chunk] for pos in probe_starts
+            )
+            needed_body = max(
+                _CLAUDE_CODE_PREAMBLE_BODY_MIN_MATCHES,
+                math.ceil(n_probes * 0.50),
+            )
+            first_tokens = {shingle[0] for shingle in probe_counts}
+            matched_body = 0
+            i = 0
+            body_limit = len(prompt_body) - chunk + 1
+            while i < body_limit:
+                if prompt_body[i] in first_tokens:
+                    shingle = as_token_tuple(prompt_body[i : i + chunk])
+                    remaining = probe_counts.get(shingle, 0)
+                    if remaining > 0:
+                        probe_counts[shingle] = remaining - 1
+                        matched_body += 1
+                        if matched_body >= needed_body:
+                            return True
+                        i += chunk
+                        continue
+                i += 1
+            return False
+        return True
 
     def _opencode_side_request(
         self,

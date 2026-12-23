@@ -644,6 +644,17 @@ class MtplxPrefixWaiter:
             self._followers_coalesced += 1
             return follower_ticket
 
+    def flight_has_followers(self, leader_ticket: PrefixWaitTicket | None) -> bool:
+        """Return True iff at least one non-cancelled follower is waiting on ``leader_ticket``."""
+        if leader_ticket is None or leader_ticket.role != PrefixWaitRole.LEADER:
+            return False
+        with self._lock:
+            fkey = leader_ticket.key.flight_key()
+            flight = self._flights.get(fkey)
+            if flight is None or flight.leader.ticket_id != leader_ticket.ticket_id:
+                return False
+            return any(not f.cancel_event.is_set() for f in flight.followers)
+
     def complete_leader(
         self,
         leader_ticket: PrefixWaitTicket,
@@ -653,6 +664,7 @@ class MtplxPrefixWaiter:
         page_size_tokens: int = 256,
         aux_snapshot: Mapping[str, Any] | None = None,
         visibility_epoch: int = 0,
+        defer_coalesce_credit: bool = False,
     ) -> ImmutablePrefixCheckpoint | None:
         """Publish the completed immutable prefix checkpoint and wake coalesced followers."""
         if leader_ticket.role != PrefixWaitRole.LEADER:
@@ -756,7 +768,8 @@ class MtplxPrefixWaiter:
                     )
                 if published is not None:
                     matched = published.prefix_tokens
-                    self._tokens_saved_by_coalescing += max(0, int(matched))
+                    if not defer_coalesce_credit:
+                        self._tokens_saved_by_coalescing += max(0, int(matched))
                 else:
                     # Non-COW completions carry no checkpoint yet; credit saved
                     # tokens only when a woken peer actually consumes shared

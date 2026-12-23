@@ -24,9 +24,9 @@ import os
 import sys
 import time
 import weakref
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -44,12 +44,14 @@ from ..attention_context import (
 )
 from ..cache_state import snapshot_untrimmable_cache_lazy
 from ..compile_state import compiled_step_body
+from ..decode_timing import decode_rate
 from ..engine import runtime as _engine_runtime
 from ..engine import sites as _engine_sites
 from ..engine import sites_qwen4 as _sites_qwen4
 from ..engine.site import ReplaySite, StateWindow, Ticket, load_early, private_copy
 from ..fast_sampling import (
     GREEDY_STEP_READ_PLAN,
+    apply_penalties_mlx,
     sparse_distributions_from_step_read,
     step_read,
     step_read_plan,
@@ -66,8 +68,11 @@ from ..sampling import (
     NonFiniteLogitsError,
     SamplerConfig,
     SparseDistribution,
+    acceptance_probability,
     distribution_from_logits,
     non_finite_logits_error,
+    residual_distribution,
+    sample_from_distribution,
 )
 from ..thinking_guard import ThinkingGuard, ThinkingGuardConfig
 from .chain import (
@@ -877,6 +882,17 @@ def _to_sampler_config(sampler: Sampler | SamplerConfig) -> SamplerConfig:
         top_p=float(sampler.top_p),
         top_k=int(sampler.top_k),
         min_p=float(getattr(sampler, "min_p", 0.0) or 0.0),
+    )
+
+
+def _penalized_sampler_config(
+    sampler: Sampler | SamplerConfig, presence_penalty: float, frequency_penalty: float
+) -> SamplerConfig:
+    """``sampler`` with the request's penalties, keeping every filter it carries (``min_p``)."""
+    return replace(
+        _to_sampler_config(sampler),
+        presence_penalty=float(presence_penalty),
+        frequency_penalty=float(frequency_penalty),
     )
 
 
@@ -4046,8 +4062,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             if self.vision_splice is not None:
                 pad_id = int(self.vision_splice.image_pad_token_id)
                 pads_before = sum(1 for t in prompt_ids[:start_pos] if int(t) == pad_id)
-                if pads_before > 0:
-                    self.vision_splice.cursor += pads_before
+                self.vision_splice.cursor = pads_before
         else:
             self.cache = _make_prefill_cache(self.rt, self.text_model, total)
             start_pos = 0
@@ -4060,6 +4075,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         self.prefill_chunks_logits_dropped = 0
         self.prefill_tap_rows_captured = 0
         self.prefill_tap_rows_skipped = 0
+        self.prefill_peer_paced_chunks = 0
         self.prefill_tokens_completed = int(start_pos)
         tails: dict[int, list[mx.array]] = {layer: [] for layer in self.tap_layers}
         logits: mx.array | None = None
@@ -4076,18 +4092,36 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             progress_heartbeat.tick()
         else:
             chunk_size = _resolve_prefill_chunk_size(total)
-            spans = [
+            from ..generation import spans_within_gpu_timeout
+
+            spans = spans_within_gpu_timeout([
                 (start, min(total, start + chunk_size))
                 for start in range(start_pos, total, chunk_size)
-            ]
+            ])
             lookahead_ctx: Any = contextlib.nullcontext()
             if self._has_ssd_ple and spans:
                 try:
                     from .. import generation
+                    from ..batching.v3_scheduler import current_round_context
+                    from ..ple_prefill_lookahead import enabled as _ple_la_enabled
 
-                    lookahead_ctx = generation._ple_prefill_lookahead_scope(
-                        self.rt, list(prompt_ids), spans
-                    )
+                    # When a V3 peer is ALREADY active before chunk 0 and PLE
+                    # lookahead would eagerly submit the full 4K chunk 0, skip
+                    # arming lookahead so owner_prefill_spans can split chunk 0
+                    # immediately without locking a 4K stall ahead of active peers.
+                    # Uncontended B=1 solo (peer_prefill_limit is None or 0)
+                    # stays 100% untouched.
+                    _skip_la_for_active_peer = False
+                    if _ple_la_enabled():
+                        _peer_limit_fn = getattr(
+                            current_round_context(), "peer_prefill_limit", None
+                        )
+                        if callable(_peer_limit_fn) and int(_peer_limit_fn() or 0) > 0:
+                            _skip_la_for_active_peer = True
+                    if not _skip_la_for_active_peer:
+                        lookahead_ctx = generation._ple_prefill_lookahead_scope(
+                            self.rt, list(prompt_ids), spans
+                        )
                 except Exception:
                     lookahead_ctx = contextlib.nullcontext()
 
@@ -4164,7 +4198,16 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         else float(prefill_started_s)
                     )
                     suffix_total = max(0, int(total) - int(start_pos))
-                    from ..batching.v3_scheduler import owner_prefill_spans
+                    _natural_span_ends = frozenset(int(e) for _, e in spans)
+                    _boundary_capture_ends = _natural_span_ends | frozenset(
+                        int(e) for e in gdn_boundary_edges
+                    )
+                    _tokens_since_clear = 0
+                    _clear_token_cadence = max(1, int(chunk_size)) * 4
+                    from ..batching.v3_scheduler import (
+                        current_round_context,
+                        owner_prefill_spans,
+                    )
 
                     reads = owner_prefill_spans(spans, prompt_ids, self.vision_splice, lookahead)
                     for chunk_idx, (start, end) in enumerate(reads, start=1):
@@ -4271,10 +4314,20 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                     position_base=0,
                                     hidden_chunk=None,
                                 )
-                            if not last and end >= first_safe_end:
+                            if (
+                                not last
+                                and end >= first_safe_end
+                                and int(end) in _boundary_capture_ends
+                            ):
                                 _gen_mod._capture_gdn_boundary(gdn_boundary_sink, end, self.cache)
                         del _captured, _cap_leaves
                         self.prefill_chunks_total += 1
+                        if (
+                            not last
+                            and chunk_len < chunk_size
+                            and int(end) not in _natural_span_ends
+                        ):
+                            self.prefill_peer_paced_chunks += 1
                         if not last:
                             self.prefill_chunks_logits_dropped += 1
                         if not capture_this_chunk:
@@ -4282,10 +4335,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         self.prefill_tap_rows_skipped += chunk_rows_skipped
                         self.prefill_tap_rows_captured += chunk_rows_captured
                         self.prefill_tokens_completed = int(end)
+                        now_s = time.perf_counter()
+                        chunk_elapsed = max(0.0, now_s - chunk_started_s)
                         if prefill_callback is not None:
                             try:
-                                now_s = time.perf_counter()
-                                chunk_elapsed = max(0.0, now_s - chunk_started_s)
                                 elapsed = max(0.0, now_s - phase_start)
                                 new_done = max(0, int(end) - int(start_pos))
                                 chunk_tok_s = (
@@ -4323,7 +4376,17 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                 )
                             except Exception:
                                 pass
-                        if (chunk_idx % 4) == 0:
+                        else:
+                            # Callers without a chunk progress callback (direct/non-callback
+                            # prefill) still yield cleanly to active V3 peers at chunk bounds.
+                            _peer_yield = getattr(
+                                current_round_context(), "peer_prefill_yield", None
+                            )
+                            if callable(_peer_yield):
+                                _peer_yield(chunk_elapsed)
+                        _tokens_since_clear += int(chunk_len)
+                        if _tokens_since_clear >= _clear_token_cadence:
+                            _tokens_since_clear = 0
                             from ..generation import _effective_prefill_ram_bytes
                             from ..memory_plan import usable_engine_bytes
                             from ..server.prefill_safety import should_skip_prefill_cache_clear
@@ -4421,8 +4484,16 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         self,
         *,
         last_token: int | None = None,
+        pre_stop_out: dict[str, Any] | None = None,
     ) -> tuple[list[Any], mx.array | None, mx.array | None]:
         """Flush deferred commits, demote fixed banks to stock caches, and advance ``last_token``.
+
+        When ``pre_stop_out`` is supplied alongside ``last_token`` (terminal-stop
+        path only), snapshots ONLY the fixed-size untrimmable (recurrent/PLE)
+        layers right BEFORE forwarding ``last_token`` (zero full-history KV
+        copy), so callers stripping a trailing stop token (such as reasoning
+        completion repair) can rewind cleanly by 1 token without leaving
+        recurrent state 1 token ahead.
 
         Returns ``(demoted_cache, final_logits_2d, last_tap_2d)`` ready for
         ``session_bank`` storage on subsequent multi-turn requests.
@@ -4457,6 +4528,46 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         self.cache[:] = converted
         demoted = self.cache
         progress_heartbeat.tick()
+
+        if last_token is not None and pre_stop_out is not None:
+            from ..cache_state import snapshot_untrimmable_cache
+            from ..generation import (
+                _cache_has_recurrent_entries,
+                _physical_trimmable_cache_offset,
+            )
+
+            pre_offsets_ok, pre_phys_offset = _physical_trimmable_cache_offset(demoted)
+            pre_has_recurrent = _cache_has_recurrent_entries(demoted)
+            pre_rec_snap = None
+            if pre_has_recurrent:
+                pre_rec_snap = snapshot_untrimmable_cache(demoted)
+                rec_leaves: list[mx.array] = []
+
+                def _collect_mx(val: Any) -> None:
+                    if isinstance(val, mx.array):
+                        rec_leaves.append(val)
+                    elif isinstance(val, (list, tuple)):
+                        for item in val:
+                            _collect_mx(item)
+                    elif isinstance(val, dict):
+                        for item in val.values():
+                            _collect_mx(item)
+
+                for st in pre_rec_snap.states:
+                    if st is not None:
+                        _collect_mx(st)
+                if rec_leaves:
+                    mx.eval(*rec_leaves)
+            pre_stop_out["length"] = int(self.length)
+            pre_stop_out["stop_token_id"] = int(last_token)
+            pre_stop_out["offsets_consistent"] = bool(pre_offsets_ok)
+            pre_stop_out["physical_offset"] = (
+                int(pre_phys_offset)
+                if pre_offsets_ok and pre_phys_offset is not None
+                else (int(self.length) if pre_offsets_ok else None)
+            )
+            pre_stop_out["has_recurrent"] = bool(pre_has_recurrent)
+            pre_stop_out["recurrent_snapshot"] = pre_rec_snap
 
         final_logits: mx.array | None = None
         last_tap: mx.array | None = None
@@ -8204,6 +8315,156 @@ def pack_block_draft_ring_snapshot(
     return snap
 
 
+def _capture_ring_pre_stop_evicted_row(
+    ring: Any,
+    pre_stop_len: int,
+    *,
+    max_rows: int = BLOCK_DRAFT_RING_MAX_PERSIST_ROWS,
+) -> dict[str, Any] | None:
+    """Capture ONLY the single oldest row that observing a terminal stop token would evict.
+
+    Returns ``None`` when observing 1 more row cannot shift the persisted window
+    start (zero work on short prompts). When the ring window is full, copies a
+    single ``[1, num_kv_heads, 1, head_dim]`` slice per drafter layer (~16 KiB)
+    so :func:`derive_pre_stop_ring_snapshot` can reconstruct the exact pre-stop
+    ring without packing two full rings on ordinary turns.
+    """
+    if ring is None or int(pre_stop_len) <= 0:
+        return None
+    keys = getattr(ring, "keys", None)
+    values = getattr(ring, "values", None)
+    if (
+        not isinstance(keys, (list, tuple))
+        or not isinstance(values, (list, tuple))
+        or not keys
+        or len(keys) != len(values)
+    ):
+        return None
+    if any(not isinstance(k, mx.array) or k.ndim != 4 for k in keys) or any(
+        not isinstance(v, mx.array) or v.ndim != 4 for v in values
+    ):
+        return None
+    try:
+        start = int(getattr(ring, "start", 0))
+        end = int(getattr(ring, "end", 0))
+    except (TypeError, ValueError):
+        return None
+    if end != int(pre_stop_len) or end <= start:
+        return None
+    cap = int(keys[0].shape[2])
+    if cap <= 0:
+        return None
+    raw_win = getattr(ring, "window", None)
+    win = int(raw_win) if raw_win is not None and int(raw_win) > 0 else int(max_rows)
+    persist_cap = min(cap, max(1, min(win, int(max_rows))))
+    held = end - start
+    if held < persist_cap:
+        return None
+    evicted_pos = end - persist_cap
+    if evicted_pos < start or evicted_pos >= end:
+        return None
+    circular = bool(
+        hasattr(ring, "capacity") and int(getattr(ring, "capacity", 0) or 0) == cap
+    )
+    evicted_keys = [
+        _ring_slice_logical(k, evicted_pos, evicted_pos + 1, circular=circular)
+        for k in keys
+    ]
+    evicted_values = [
+        _ring_slice_logical(v, evicted_pos, evicted_pos + 1, circular=circular)
+        for v in values
+    ]
+    mx.eval(*evicted_keys, *evicted_values)
+    return {
+        "position": int(evicted_pos),
+        "keys": evicted_keys,
+        "values": evicted_values,
+    }
+
+
+def derive_pre_stop_ring_snapshot(
+    final_ring_snap: Mapping[str, Any] | None,
+    *,
+    pre_stop_len: int,
+    evicted_oldest: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Derive a packed ring snapshot ending cleanly at ``pre_stop_len`` from ``final_ring_snap``.
+
+    Removes the trailing stop-token row (position ``pre_stop_len``) and, when
+    ``evicted_oldest`` carries the single row displaced at ``start - 1``,
+    prepends it so the resulting snapshot is bit-identical to packing the ring
+    before the terminal stop token was observed.
+    """
+    target_end = int(pre_stop_len)
+    if target_end <= 0 or not isinstance(final_ring_snap, Mapping):
+        return None
+    if int(final_ring_snap.get("version") or 0) != 1:
+        return None
+    try:
+        orig_start = int(final_ring_snap["start"])
+        orig_end = int(final_ring_snap["end"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    keys = final_ring_snap.get("keys")
+    values = final_ring_snap.get("values")
+    if (
+        not isinstance(keys, (list, tuple))
+        or not isinstance(values, (list, tuple))
+        or not keys
+        or len(keys) != len(values)
+    ):
+        return None
+    if orig_end == target_end and orig_start < target_end:
+        return dict(final_ring_snap)
+    if orig_end != target_end + 1 or orig_start > target_end:
+        return None
+    keep_tail = target_end - orig_start
+    if keep_tail < 0:
+        return None
+    prepend = False
+    ev_keys: list[mx.array] | None = None
+    ev_values: list[mx.array] | None = None
+    if (
+        isinstance(evicted_oldest, Mapping)
+        and int(evicted_oldest.get("position", -1)) == orig_start - 1
+        and orig_start > 0
+    ):
+        cand_k = evicted_oldest.get("keys")
+        cand_v = evicted_oldest.get("values")
+        if (
+            isinstance(cand_k, (list, tuple))
+            and isinstance(cand_v, (list, tuple))
+            and len(cand_k) == len(keys)
+            and len(cand_v) == len(values)
+        ):
+            prepend = True
+            ev_keys = list(cand_k)
+            ev_values = list(cand_v)
+    new_start = orig_start - 1 if prepend else orig_start
+    if target_end <= new_start:
+        return None
+    new_keys: list[mx.array] = []
+    new_values: list[mx.array] = []
+    for idx, (k, v) in enumerate(zip(keys, values)):
+        k_tail = k[:, :, :keep_tail, :] if keep_tail > 0 else k[:, :, :0, :]
+        v_tail = v[:, :, :keep_tail, :] if keep_tail > 0 else v[:, :, :0, :]
+        if prepend and ev_keys is not None and ev_values is not None:
+            k_out = mx.concatenate([ev_keys[idx], k_tail], axis=2) if keep_tail > 0 else ev_keys[idx]
+            v_out = mx.concatenate([ev_values[idx], v_tail], axis=2) if keep_tail > 0 else ev_values[idx]
+        else:
+            k_out = k_tail
+            v_out = v_tail
+        new_keys.append(private_copy(k_out))
+        new_values.append(private_copy(v_out))
+    mx.eval(*new_keys, *new_values)
+    snap = dict(final_ring_snap)
+    snap["start"] = int(new_start)
+    snap["end"] = int(target_end)
+    snap["keys"] = new_keys
+    snap["values"] = new_values
+    return snap
+
+
 def _packed_ring_covers_length(payload: Any, target_end: int) -> bool:
     """Return True when a packed ring snapshot covers ``target_end`` (> 0)."""
     if not isinstance(payload, Mapping) or int(payload.get("version") or 0) != 1:
@@ -8382,16 +8643,78 @@ def restore_block_draft_ring_snapshot(
     return ring
 
 
+def _dense_dist_from_raw_row(
+    row_1d: mx.array,
+    cfg: SamplerConfig,
+    *,
+    token_counts: Mapping[int, int] | None = None,
+    penalty_overlay: Mapping[int, float] | None = None,
+    where: str = "block_draft.verify",
+) -> np.ndarray:
+    """Host-widened dense target distribution matching ``generation._distribution_from_mlx_logits``.
+
+    Widens raw BF16/FP16/FP32 logits to float32 -> float64 before applying
+    presence/frequency penalties and any steering overlay, preserving Class B
+    support parity with serial AR/MTP when ``top_k <= 0``.
+    """
+    row_f32 = row_1d.reshape(-1).astype(mx.float32)
+    mx.eval(row_f32)
+    row_np = np.asarray(row_f32, dtype=np.float32).astype(np.float64)
+    if np.any(np.isnan(row_np)) or not np.isfinite(float(np.max(row_np))):
+        raise non_finite_logits_error(row_np, where)
+    filtered_overlay: dict[int, float] | None = None
+    if penalty_overlay:
+        vocab = int(row_np.shape[-1])
+        filtered_overlay = {
+            int(tid): float(val)
+            for tid, val in penalty_overlay.items()
+            if 0 <= int(tid) < vocab
+        }
+        if not filtered_overlay:
+            filtered_overlay = None
+    return distribution_from_logits(
+        row_np,
+        cfg,
+        token_counts=token_counts,
+        penalty_overlay=filtered_overlay,
+    )
+
+
 def _sample_single_row(
     logits_1d: mx.array,
     sampler: Sampler,
     rng: np.random.Generator,
     *,
     penalty_overlay: Mapping[int, float] | None = None,
+    token_counts: Mapping[int, int] | None = None,
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
 ) -> int:
     vocab = int(logits_1d.shape[-1])
+    counts_active = bool(token_counts) and (
+        presence_penalty != 0.0 or frequency_penalty != 0.0
+    )
+    if not sampler.greedy and sampler.top_k <= 0 and (counts_active or penalty_overlay):
+        cfg = _penalized_sampler_config(sampler, presence_penalty, frequency_penalty)
+        probs = _dense_dist_from_raw_row(
+            logits_1d,
+            cfg,
+            token_counts=token_counts if counts_active else None,
+            penalty_overlay=penalty_overlay,
+            where="block_draft.steered" if penalty_overlay else "block_draft.prefill",
+        )
+        return int(rng.choice(vocab, p=probs))
+    if counts_active:
+        logits_1d = apply_penalties_mlx(
+            logits_1d.reshape(-1),
+            token_counts,
+            presence_penalty,
+            frequency_penalty,
+        )
     if penalty_overlay:
-        logits_np = np.asarray(logits_1d.astype(mx.float32), dtype=np.float32).copy()
+        logits_np = np.asarray(
+            logits_1d.reshape(-1).astype(mx.float32), dtype=np.float32
+        ).copy()
         if not np.all(np.isfinite(logits_np)):
             raise non_finite_logits_error(logits_np, "block_draft.steered")
         for tid, val in penalty_overlay.items():
@@ -8413,7 +8736,7 @@ def _sample_single_row(
             )
         return int(chosen[0].item())
     if sampler.top_k > 0:
-        row = target_rows(logits_1d[None], sampler)[0]
+        row = target_rows(logits_1d.reshape(1, vocab), sampler)[0]
         return int(rng.choice(row.token_ids, p=row.probs))
     logits_f32 = logits_1d.reshape(1, vocab).astype(mx.float32)
     finite_ok = mx.all(mx.isfinite(logits_f32))
@@ -8516,6 +8839,97 @@ def _accept_verify_step(
             accept_probs = tuple(float(x) for x in alpha.tolist())
             return ChainOutcome(acc_v, next_v, accept_probs)
     return accept_chain(drafts, q_rows, p_rows, rng)
+
+
+def _accept_verify_step_penalized(
+    drafts: list[int],
+    q_rows: list[SparseDistribution],
+    logits: mx.array,
+    sampler: Sampler,
+    rng: np.random.Generator,
+    *,
+    committed_tokens: Sequence[int],
+    presence_penalty: float,
+    frequency_penalty: float,
+) -> ChainOutcome:
+    """Exact per-position speculative accept with presence/frequency penalties.
+
+    The proposal ``q_rows`` is unpenalized; target row ``i`` applies the exact
+    OpenAI count penalties for ``committed_tokens + drafts[:i]``. Evaluates rows
+    lazily and stops at the first rejection so the output law matches penalized
+    autoregressive decoding exactly (Class A greedy / Class B stochastic).
+    """
+    rows_2d = logits[0] if logits.ndim == 3 else logits
+    counts: Counter[int] = Counter(int(t) for t in committed_tokens)
+    accept_probs: list[float] = []
+    cfg = _penalized_sampler_config(sampler, presence_penalty, frequency_penalty)
+
+    def _penalized_row(row_idx: int) -> mx.array:
+        row = rows_2d[row_idx]
+        if counts:
+            return apply_penalties_mlx(row, counts, presence_penalty, frequency_penalty)
+        return row
+
+    def _sparse_dist(row_idx: int) -> SparseDistribution:
+        if sampler.top_k > 0:
+            pen = _penalized_row(row_idx)
+            dist = target_rows(pen[None], sampler)[0]
+            if not np.all(np.isfinite(dist.probs)):
+                raise non_finite_logits_error(
+                    np.asarray(pen.astype(mx.float32)), "block_draft.verify"
+                )
+            return dist
+        raw_row = rows_2d[row_idx]
+        dense = _dense_dist_from_raw_row(
+            raw_row,
+            cfg,
+            token_counts=counts if counts else None,
+            where="block_draft.verify",
+        )
+        nz = np.flatnonzero(dense > 0).astype(np.int64, copy=False)
+        return SparseDistribution(nz, dense[nz], int(dense.shape[-1]))
+
+    if sampler.greedy:
+        for i, d in enumerate(drafts):
+            pen = _penalized_row(i)
+            row_2d = pen.reshape(1, int(pen.shape[-1]))
+            chosen, bad = step_read(row_2d, GREEDY_STEP_READ_PLAN)
+            mx.eval(chosen, bad)
+            if bool(bad[0].item()):
+                raise non_finite_logits_error(
+                    np.asarray(pen.astype(mx.float32)), "block_draft.verify"
+                )
+            best_tok = int(chosen[0].item())
+            if int(d) != best_tok:
+                accept_probs.append(0.0)
+                return ChainOutcome(i, best_tok, tuple(accept_probs))
+            accept_probs.append(1.0)
+            counts[int(d)] += 1
+        bonus_pen = _penalized_row(len(drafts))
+        bonus_2d = bonus_pen.reshape(1, int(bonus_pen.shape[-1]))
+        chosen, bad = step_read(bonus_2d, GREEDY_STEP_READ_PLAN)
+        mx.eval(chosen, bad)
+        if bool(bad[0].item()):
+            raise non_finite_logits_error(
+                np.asarray(bonus_pen.astype(mx.float32)), "block_draft.verify"
+            )
+        return ChainOutcome(len(drafts), int(chosen[0].item()), tuple(accept_probs))
+
+    for i, d in enumerate(drafts):
+        p_row = _sparse_dist(i)
+        q_row = q_rows[i]
+        alpha = acceptance_probability(p_row, q_row, int(d))
+        accept_probs.append(alpha)
+        if rng.random() >= alpha:
+            replacement = residual_distribution(p_row, q_row)
+            return ChainOutcome(
+                i, sample_from_distribution(replacement, rng), tuple(accept_probs)
+            )
+        counts[int(d)] += 1
+    p_bonus = _sparse_dist(len(drafts))
+    return ChainOutcome(
+        len(drafts), sample_from_distribution(p_bonus, rng), tuple(accept_probs)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -8816,6 +9230,9 @@ def generate_block_draft(
     started_all = time.perf_counter()
     spec = drafter_rt.spec
     draft_sampler = _to_sampler(sampler)
+    presence_penalty = float(getattr(sampler, "presence_penalty", 0.0) or 0.0)
+    frequency_penalty = float(getattr(sampler, "frequency_penalty", 0.0) or 0.0)
+    penalties_active = bool(presence_penalty != 0.0 or frequency_penalty != 0.0)
     rng = np.random.default_rng(int(seed))
     guard: ThinkingGuard | None = (
         ThinkingGuard(thinking_guard)
@@ -8885,7 +9302,7 @@ def generate_block_draft(
         and parsed_env_cands is None
         else None
     )
-    tree_active = tree_mode_enabled(default=False)
+    tree_active = tree_mode_enabled(default=False) and not penalties_active
     tree_budget_req: int | None = resolve_tree_budget() if tree_active else None
     tree_max_depth: int | None = resolve_tree_max_depth() if tree_active else None
     tree_lookup_on = tree_lookup_enabled(default=True) if tree_active else False
@@ -9512,7 +9929,10 @@ def generate_block_draft(
     # block_draft.verify. When _gpu_ple_table is attached, _needs_qwen4_sidecar_aux is False.
     can_fused_round = (
         (not tree_active)
-        and (draft_sampler.greedy or can_fused_round_sampled)
+        and (
+            (draft_sampler.greedy and not penalties_active)
+            or can_fused_round_sampled
+        )
         and adapter._can_compile_verify
         and adapter.is_widened
         and adapter._deferred_gdn_enabled
@@ -9526,7 +9946,7 @@ def generate_block_draft(
 
     causal_drafter = all(layer.causal for layer in spec.layers)
     ctx_bucket = "long" if len(prompt_ids) >= 2048 else "short"
-    batched_accept_on = _env_flag(_BATCHED_ACCEPT_ENV, default=True)
+    batched_accept_on = (not penalties_active) and _env_flag(_BATCHED_ACCEPT_ENV, default=True)
     fused_sampled_accept_on = batched_accept_on and _env_flag(
         _FUSED_SAMPLED_ACCEPT_ENV, default=True
     )
@@ -9758,6 +10178,9 @@ def generate_block_draft(
                 draft_sampler,
                 rng,
                 penalty_overlay=overlay,
+                token_counts=Counter(tokens) if (penalties_active and tokens) else None,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
             )
             tokens.append(tok_int)
             if tree_active:
@@ -10242,19 +10665,31 @@ def generate_block_draft(
                                 SparseDistribution(cand_np[i], q_np[i], spec.vocab_size)
                                 for i in range(len(active_drafts))
                             ]
-                            p_rows = (
-                                sparse_distributions_from_step_read(
-                                    read_out,
-                                    sampled_read_plan,
+                            if penalties_active:
+                                outcome = _accept_verify_step_penalized(
+                                    active_drafts,
+                                    active_q_rows,
                                     logits_out,
-                                    sampler_cfg,
+                                    draft_sampler,
+                                    rng,
+                                    committed_tokens=tokens,
+                                    presence_penalty=presence_penalty,
+                                    frequency_penalty=frequency_penalty,
                                 )
-                                if float(draft_sampler.min_p) <= 0.0
-                                else None
-                            )
-                            if p_rows is None:
-                                p_rows = target_rows(logits_out[0], draft_sampler)
-                            outcome = accept_chain(active_drafts, active_q_rows, p_rows, rng)
+                            else:
+                                p_rows = (
+                                    sparse_distributions_from_step_read(
+                                        read_out,
+                                        sampled_read_plan,
+                                        logits_out,
+                                        sampler_cfg,
+                                    )
+                                    if float(draft_sampler.min_p) <= 0.0
+                                    else None
+                                )
+                                if p_rows is None:
+                                    p_rows = target_rows(logits_out[0], draft_sampler)
+                                outcome = accept_chain(active_drafts, active_q_rows, p_rows, rng)
                             accepted = int(outcome.accepted)
                             next_token = int(outcome.next_token)
                     dt_rd = time.perf_counter() - t_rd
@@ -11181,9 +11616,21 @@ def generate_block_draft(
                                     SparseDistribution(cand_fb[i], q_fb[i], spec.vocab_size)
                                     for i in range(len(active_drafts))
                                 ]
-                            outcome = _accept_verify_step(
-                                active_drafts, active_q_rows, step, draft_sampler, rng
-                            )
+                            if penalties_active:
+                                outcome = _accept_verify_step_penalized(
+                                    active_drafts,
+                                    active_q_rows,
+                                    step.logits,
+                                    draft_sampler,
+                                    rng,
+                                    committed_tokens=tokens,
+                                    presence_penalty=presence_penalty,
+                                    frequency_penalty=frequency_penalty,
+                                )
+                            else:
+                                outcome = _accept_verify_step(
+                                    active_drafts, active_q_rows, step, draft_sampler, rng
+                                )
                         dt_ver = time.perf_counter() - t1
                         verify_s += dt_ver
 
@@ -11379,6 +11826,7 @@ def generate_block_draft(
             compress_gdn(adapter.cache, stage="post_decode")
 
     total_s = time.perf_counter() - started_all
+    terminal_stop = bool(stopped and tokens and int(tokens[-1]) in stop_ids)
     if (
         capture_final_state
         and final_state_out is not None
@@ -11388,12 +11836,31 @@ def generate_block_draft(
         and int(adapter.length) == len(prompt_ids) + len(tokens) - 1
     ):
         try:
-            demoted_cache, tail_logits, last_tap = adapter.demote_final_cache(
-                last_token=int(tokens[-1])
-            )
+            _pre_stop_sink: dict[str, Any] | None = {} if terminal_stop else None
+            _demote_fn = adapter.demote_final_cache
+            _demote_kwargs: dict[str, Any] = {"last_token": int(tokens[-1])}
+            if _pre_stop_sink is not None:
+                import inspect as _inspect
+
+                try:
+                    _demote_params = _inspect.signature(_demote_fn).parameters
+                    if "pre_stop_out" in _demote_params or any(
+                        p.kind == _inspect.Parameter.VAR_KEYWORD
+                        for p in _demote_params.values()
+                    ):
+                        _demote_kwargs["pre_stop_out"] = _pre_stop_sink
+                except (TypeError, ValueError):
+                    pass
+            demoted_cache, tail_logits, last_tap = _demote_fn(**_demote_kwargs)
             final_state_out["trunk_cache"] = demoted_cache
             final_state_out["logits"] = tail_logits
             final_state_out["length"] = len(prompt_ids) + len(tokens)
+            if terminal_stop:
+                final_state_out["terminal_stop_token_id"] = int(tokens[-1])
+                if _pre_stop_sink is not None and _pre_stop_sink:
+                    if rounds == 0 and last_logits is not None:
+                        _pre_stop_sink["logits"] = last_logits
+                    final_state_out["pre_stop"] = _pre_stop_sink
             if ring is not None:
                 try:
                     if (
@@ -11425,8 +11892,24 @@ def generate_block_draft(
                         drafter_rt.observe(
                             ring, p_taps[:p_keep], position=p_pos, sync=False
                         )
+                    last_tok_pos = len(prompt_ids) + len(tokens) - 1
+                    if (
+                        terminal_stop
+                        and _pre_stop_sink is not None
+                        and _pre_stop_sink
+                        and int(ring.end) == last_tok_pos
+                    ):
+                        if last_tap is not None:
+                            _evicted_row = _capture_ring_pre_stop_evicted_row(
+                                ring, last_tok_pos
+                            )
+                            if _evicted_row is not None:
+                                _pre_stop_sink["ring_evicted_oldest"] = _evicted_row
+                        else:
+                            _pre_ring_snap = pack_block_draft_ring_snapshot(ring)
+                            if _pre_ring_snap is not None:
+                                _pre_stop_sink["block_draft_ring"] = _pre_ring_snap
                     if last_tap is not None:
-                        last_tok_pos = len(prompt_ids) + len(tokens) - 1
                         if int(ring.end) == last_tok_pos:
                             drafter_rt.observe(
                                 ring,
@@ -11502,12 +11985,8 @@ def generate_block_draft(
         resolved_depth_candidates = [4, 8]
     else:
         resolved_depth_candidates = [int(spec.block_size)]
-    decode_tokens = max(0, generated - 1)
-    tps = (
-        float(decode_tokens) / decode_s
-        if decode_s > 0 and decode_tokens > 0
-        else (float(generated) / total_s if total_s > 0 else 0.0)
-    )
+    # The first token came from the last prefill logits, before decode_started.
+    tps = decode_rate(generated, decode_s, initial_tokens=1) or 0.0
 
     smode_receipt = (
         smode_session.receipt()

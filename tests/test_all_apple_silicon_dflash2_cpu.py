@@ -69,6 +69,7 @@ def _make_fake_widened_causal_harness(
     block_size: int = 8,
 ):
     class _FakeWidenedAdapter:
+        is_nemochonk = False
         is_widened = True
         _can_compile_verify = False
         _deferred_gdn_enabled = False

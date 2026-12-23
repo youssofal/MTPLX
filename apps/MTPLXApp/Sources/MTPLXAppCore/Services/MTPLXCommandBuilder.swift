@@ -357,6 +357,12 @@ public struct MTPLXCommandBuilder: Sendable {
         if let contextWindow = resolved.contextWindow, contextWindow > 0 {
             arguments.append(contentsOf: ["--context-window", String(contextWindow)])
         }
+        if let memoryLimitFlag = MTPLXAppConfiguration.memoryLimitCLIValue(
+            memoryLimitGB: configuration.memoryLimitGB,
+            memoryLimitMax: configuration.memoryLimitMax
+        ) {
+            arguments.append(contentsOf: ["--memory-limit", memoryLimitFlag])
+        }
         // Default (and models without S-Mode support) sends nothing; supported S-Mode sends `--s-mode`.
         arguments.append(contentsOf: resolved.computeMode.cliArguments)
         // The model controls, each as its own flag so the app's launch
@@ -526,6 +532,7 @@ public struct MTPLXCommandBuilder: Sendable {
         environment.merge(
             MTPLXAppConfiguration.memoryOverrideEnvironment(
                 memoryLimitGB: configuration.memoryLimitGB,
+                memoryLimitMax: configuration.memoryLimitMax,
                 allowSwap: configuration.allowSwap
             )
         ) { _, new in new }
@@ -1675,10 +1682,6 @@ private struct TargetPreset {
     static let expectedValueWarmupFullDepthCycles = 4
     static let expectedValueExplorationInterval = 32
 
-    private static let highMemoryThresholdBytes: UInt64 = 96 * 1024 * 1024 * 1024
-    private static let defaultOpenCodeSessionBankMaxEntries = "6"
-    private static let highMemoryOpenCodeSessionBankMaxEntries = "32"
-
     static func physicalMemoryBytes(
         processEnvironment: [String: String]
     ) -> UInt64 {
@@ -1693,9 +1696,7 @@ private struct TargetPreset {
     private static func codingAgentRuntimeEnvironment(
         processEnvironment: [String: String]
     ) -> [String: String] {
-        let highMemory = physicalMemoryBytes(
-            processEnvironment: processEnvironment
-        ) >= highMemoryThresholdBytes
+        _ = processEnvironment
         var environment = [
             // Route only - the MIN_CONTEXT/MIN_Q/MAX_Q overrides (32768/3/5,
             // unmeasured 1.0.0 launch values) are gone so the engine defaults
@@ -1704,9 +1705,10 @@ private struct TargetPreset {
             // threshold recovered 4-6.8x on the reporter's table.
             "MTPLX_VLLM_METAL_PAGED_GQA_SDPA_ROUTE": "async_per_head",
             "MTPLX_SESSION_BLOCK_PREFIX_RESTORE": "1",
-            "MTPLX_SESSION_BANK_MAX_ENTRIES": highMemory
-                ? highMemoryOpenCodeSessionBankMaxEntries
-                : defaultOpenCodeSessionBankMaxEntries,
+            // MTPLX_SESSION_BANK_MAX_ENTRIES is deliberately left to the engine's
+            // automatic policy (aligned across app, `mtplx start`, and `mtplx serve`)
+            // so coding-agent presets never hard-cap concurrent sessions at 6 or 32;
+            // explicit bounded/minimal policies and user overrides still set it.
             "MTPLX_POSTCOMMIT_WAIT_TIMEOUT_S": "30.0",
             "MTPLX_DYNAMIC_PAGED_KV_MAX_INITIAL_NEW_TOKENS": "4096",
             // Model/profile defaults own distribution evaluation and verify

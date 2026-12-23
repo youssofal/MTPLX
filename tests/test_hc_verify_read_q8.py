@@ -183,8 +183,8 @@ def _count_metal_kernels(*outputs: mx.array) -> int:
 
 
 def test_support_predicate_contract():
-    # Primary target geometries across full M=1..15 range
-    for rows in (1, 2, 3, 4, 8, 9, 15):
+    # Primary target geometries across full M=1..64 range
+    for rows in (1, 2, 3, 4, 8, 9, 15, 16, 17, 24, 32, 48, 64):
         for dtype in (mx.bfloat16, mx.float16):
             assert hc_verify_q8_supported(4, 2048, 256, rows, dtype)
             assert hc_verify_q8_supported(4, 2560, 320, rows, dtype)
@@ -193,10 +193,12 @@ def test_support_predicate_contract():
     assert hc_verify_q8_supported(8, 4096, 512, 4, mx.float16)
     assert hc_verify_q8_supported(4, 5120, 640, 1, mx.bfloat16)
 
-    # Unsupported boundaries
+    # Unsupported boundaries (MAX_ROWS=64)
     assert not hc_verify_q8_supported(4, 2048, 256, 0, mx.bfloat16)
     assert hc_verify_q8_supported(4, 2048, 256, 16, mx.bfloat16)
-    assert not hc_verify_q8_supported(4, 2048, 256, 17, mx.bfloat16)
+    assert hc_verify_q8_supported(4, 2048, 256, 17, mx.bfloat16)
+    assert hc_verify_q8_supported(4, 2048, 256, 64, mx.bfloat16)
+    assert not hc_verify_q8_supported(4, 2048, 256, 65, mx.bfloat16)
     assert not hc_verify_q8_supported(3, 2048, 256, 4, mx.bfloat16)
     assert not hc_verify_q8_supported(16, 2048, 256, 4, mx.bfloat16)
     assert not hc_verify_q8_supported(4, 2080, 256, 4, mx.bfloat16)
@@ -592,7 +594,7 @@ def test_validation_errors():
             x, module.hc_norm.weight, pack,
             hc=4, hidden=2048, lowrank=256, pending_block_out=block,
         )
-    x_over = mx.concatenate([x, x, x, x, x[:, :1]], axis=1)  # 17 rows > MAX_ROWS=16
+    x_over = mx.concatenate([x] * 16 + [x[:, :1]], axis=1)  # 65 rows > MAX_ROWS=64
     mx.eval(x_over)
     with pytest.raises(ValueError, match="unsupported"):
         hc_verify_read_q8(
@@ -725,7 +727,7 @@ def test_nax_default_routing_and_fallback_switches(monkeypatch):
 
 
 def test_note_engaged_reports_true_dispatch_count(monkeypatch, capsys):
-    """Verify eager and compiled note_engaged logs match exact 2/3/4/5 dispatch counts."""
+    """Verify eager and compiled note_engaged logs match exact 2/3/4/6 dispatch counts."""
     has_nax = hc_verify_q8_nax_enabled()
     monkeypatch.delenv(ENV_2LAUNCH, raising=False)
     monkeypatch.delenv(ENV_NAX, raising=False)
@@ -734,7 +736,7 @@ def test_note_engaged_reports_true_dispatch_count(monkeypatch, capsys):
     monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
     hc_verify_read.reset_for_tests()
     try:
-        # Dense unquantized: 3 normally, 5 at compiled M=16
+        # Dense unquantized: 3 normally, 5 at compiled M=16 (fused [w_down; w_inject] projection)
         hc_verify_read.note_engaged(8, hc_verify_read.COMPILED)
         hc_verify_read.note_engaged(16, hc_verify_read.COMPILED)
         hc_verify_read.note_engaged(8, hc_verify_read.EAGER_VERIFY)
@@ -983,7 +985,7 @@ def test_dense_hc_verify_read_m16_compiled_bit_exact(args, dtype):
         np.testing.assert_array_equal(_bits(got_fs), _bits(stk_s))
         assert got_fj is None
 
-    # install + extend(COMPILED) admits M=16 with zero declines; EAGER_VERIFY still declines dense 16
+    # install + extend(COMPILED) and extend(EAGER_VERIFY) both admit M=16 with zero declines
     layer = SimpleNamespace(attn_hyper_connection=reader, mlp_hyper_connection=reader)
     fake_model = SimpleNamespace(layers=[layer], hyper_connection_mixer=mixer)
     hc_verify_read.reset_for_tests()
@@ -992,7 +994,7 @@ def test_dense_hc_verify_read_m16_compiled_bit_exact(args, dtype):
         ext_c = hc_verify_read.extend(fake_model, (12, 16), hc_verify_read.COMPILED)
         assert 16 in ext_c["added"] and not ext_c["declined"], f"ext_c={ext_c}"
         ext_e = hc_verify_read.extend(fake_model, (12, 16), hc_verify_read.EAGER_VERIFY)
-        assert 12 in ext_e["added"] and 16 in ext_e["declined"], f"ext_e={ext_e}"
+        assert 12 in ext_e["added"] and 16 in ext_e["added"] and not ext_e["declined"], f"ext_e={ext_e}"
     finally:
         hc_verify_read.reset_for_tests()
 
@@ -1024,11 +1026,11 @@ def test_public_signatures_and_threadgroup_ceilings():
     expected_params = {
         hc_verify_read_q8: [
             "hyper", "norm_w", "pack", "hc", "hidden", "lowrank",
-            "eps", "pending_block_out", "pending_inject", "use_2launch",
+            "eps", "pending_block_out", "pending_inject", "use_2launch", "sigmoid",
         ],
         hc_final_mix_q8: [
             "hyper", "norm_w", "pack", "hc", "hidden", "lowrank",
-            "eps", "pending_block_out", "pending_inject", "use_2launch",
+            "eps", "pending_block_out", "pending_inject", "use_2launch", "sigmoid",
         ],
         prepare_q8_verify_pack: ["module", "check_device", "allow_requant"],
         hc_verify_q8_supported: ["hc", "hidden", "lowrank", "rows", "dtype"],
@@ -1047,8 +1049,13 @@ def test_public_signatures_and_threadgroup_ceilings():
     }
     for fn, names in expected_params.items():
         assert list(inspect.signature(fn).parameters.keys()) == names, fn.__name__
+    for fn in (hc_verify_read_q8, hc_final_mix_q8):
+        sig_p = inspect.signature(fn).parameters["sigmoid"]
+        assert sig_p.kind is inspect.Parameter.KEYWORD_ONLY and sig_p.default is None
     extra = inspect.signature(hc_verify_read.install).parameters["extra_models"]
     assert extra.kind is inspect.Parameter.KEYWORD_ONLY and extra.default == ()
+    assert q8_mod.MAX_ROWS == 64
+    assert q8_mod._SMALL_MAX_ROWS == 16
 
     assert q8_mod._NORM_THREADS <= 256 < 704
     for hc in (2, 4, 8):

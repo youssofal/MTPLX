@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import os
@@ -340,9 +341,11 @@ def test_mtp_batch_finalize_uses_request_elapsed_and_never_touches_mlx(monkeypat
     generated = {
         "request_id": "request-1",
         "tokens": [65],
+        "tok_s": 845.3,
         "stats": {
             "generation_mode": "mtp",
             "scheduler_lane": "mtp_batch",
+            "tok_s": 845.3,
             "decode_elapsed_s": 1.0,
             "request_elapsed_s": 3.0,
             "request_started_s": 10.0,
@@ -373,6 +376,8 @@ def test_mtp_batch_finalize_uses_request_elapsed_and_never_touches_mlx(monkeypat
 
     assert mlx_calls == []
     assert result["text"] == "A"
+    assert result["tok_s"] == result["stats"]["tok_s"] == 0.0
+    assert result["stats"]["decode_tok_s"] is None
     assert result["stats"]["decode_elapsed_s"] == pytest.approx(1.0)
     assert completion_events == [
         {
@@ -653,7 +658,8 @@ def test_qwen4_slot_receipt_does_not_reuse_prior_solo_drafter(
     done = Future()
     done.set_result(SimpleNamespace(
         emitted_tokens=[65, 66, 67, 68, 69], decode_rounds_run=2, accepted_draft_tokens=accepted,
-        metadata={"qwen4_drafted_tokens": drafted},
+        first_token_s=10.0, finished_s=10.5,
+        metadata={"qwen4_drafted_tokens": drafted, "token_times": [10.0, 10.25, 10.25, 10.5, 10.5]},
     ))
     state.v3_scheduler = SimpleNamespace(
         model_scheduler=SimpleNamespace(submit_foreground=lambda: None),
@@ -668,6 +674,7 @@ def test_qwen4_slot_receipt_does_not_reuse_prior_solo_drafter(
         state, [1, 2], response_id="v3", kwargs={"generation_mode": "mtp"}
     )["stats"]
     assert allocator.items() <= stats.items()
+    assert stats["decode_tok_s"] == 8.0  # Four tokens after the first token in 0.5 s.
     assert stats["drafted_tokens"] == drafted
     assert stats["accepted_drafts"] == accepted
     assert stats["rejected_drafts"] == drafted - accepted
@@ -1580,6 +1587,50 @@ def test_metrics_envelope_excludes_ssd_restore_from_decode_timing():
     assert envelope["display_decode_tok_s"] == 12.8
 
 
+@pytest.mark.parametrize("key", ["mode", "generation_mode", "executed_speculation_mode"])
+def test_block_drafter_counts_only_tokens_after_prefill(key: str) -> None:
+    stats = {
+        key: "block-drafter",
+        "generated_tokens": 11,
+        "elapsed_s": 4.0,
+        "prompt_eval_time_s": 1.0,
+        "decode_elapsed_s": 0.5,
+    }
+    assert openai._decode_timing(stats) == (20.0, 0.5)
+    generated = {"completion_tokens": 11, "stats": stats}
+    timings = openai._build_timings(generated)
+    assert timings["predicted_n"] == 11
+    assert timings["predicted_ms"] == 500.0
+    assert timings["predicted_per_second"] == 20.0
+    del stats["decode_elapsed_s"]
+    assert openai._decode_timing(stats) == (10 / 3, 3.0)
+
+
+def test_single_token_has_no_decode_speed_in_footer_or_timings() -> None:
+    state = _fake_state()
+    state.args.stats_footer = True
+    generated = {
+        "completion_tokens": 1,
+        "stats": {
+            "mode": "block-drafter", "generated_tokens": 1,
+            "decode_elapsed_s": 0.001183, "elapsed_s": 0.5,
+        },
+    }
+    assert "tok/s" not in openai._stats_footer_text(state, generated)
+    assert openai._build_timings(generated)["predicted_per_second"] == 0.0
+
+
+@pytest.mark.parametrize("mode", ["block-drafter", "mtp"])
+@pytest.mark.parametrize("seconds", [0.0, -1.0, float("nan"), float("inf"), True, "0.5", "invalid"])
+def test_invalid_decode_interval_cannot_use_setup_time_as_decode(mode: str, seconds: object) -> None:
+    rate, elapsed = openai._decode_timing({
+        "mode": mode, "generated_tokens": 4,
+        "decode_elapsed_s": seconds, "elapsed_s": 1.1, "prompt_eval_time_s": 1.0,
+    })
+    assert rate is None
+    assert elapsed == 0.0
+
+
 def test_decode_timing_preserves_native_prompt_setup_accounting():
     rate, seconds = openai._decode_timing({
         "generated_tokens": 5252,
@@ -1647,6 +1698,90 @@ def test_ar_batch_admits_generic_openai_clients():
         )
         is None
     )
+
+
+def test_mtp_first_cycle_stop_cannot_set_a_decode_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_a3b_mtp_batch_driver import _FakeLane
+    from test_mtp_batch_serving import _job
+
+    from mtplx.server.mtp_batch import MTPBatchGenerationService
+
+    state = _fake_streaming_session_state()
+    service = MTPBatchGenerationService(state, lane=_FakeLane(), auto_schedule=False)
+    now = 100.0
+
+    def decode(tokens: list[int], **_kwargs: object) -> str:
+        # The first row emits 11 and 12 in one cycle. Detokenization takes 10 µs.
+        nonlocal now
+        now += 0.00001
+        return "".join({11: "A", 12: "B"}[token] for token in tokens)
+
+    def dispatch(
+        _state: object, _prompt_ids: list[int], *,
+        token_callback: Callable[[list[int]], None], **_kwargs: object,
+    ) -> dict:
+        nonlocal now
+        now += 1.0
+        job = _job(0)
+        job.token_callback = token_callback
+        result = service.submit(job)
+        service.submit(_job(1))
+        assert service.pump_once()
+        generated = result.result(timeout=1)
+        assert service.snapshot()["target_verify_cycles"] == 1
+        return generated
+
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+    monkeypatch.setattr(state.runtime.tokenizer, "decode", decode)
+    monkeypatch.setattr(openai, "_run_generation_dispatched", dispatch)
+    response = TestClient(create_app(state)).post(
+        "/v1/completions",
+        headers={"x-mtplx-allow-client-controls": "1"},
+        json={"prompt": "hello", "max_tokens": 2, "stop": ["B"]},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["choices"][0]["text"] == "A"
+    assert body["usage"]["completion_tokens"] == 2
+    assert body["mtplx_stats"]["decode_tok_s"] is None
+    assert body["timings"]["predicted_per_second"] == 0.0
+    assert state.last_metrics[-1]["decode_tok_s"] is None
+    assert state.dashboard.rolling.snapshot()["count"] == 0
+
+
+@pytest.mark.parametrize("queue_s,cleanup_s", [(2.0, 0.0), (0.0, 0.5)])
+def test_ar_batch_decode_excludes_queue_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch, queue_s: float, cleanup_s: float
+) -> None:
+    from mtplx.sampling import SamplerConfig
+
+    service = openai._BatchedARGenerationService(_fake_state())
+    now = 100.0
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+    job = openai._BatchedARJob(
+        request_id="ar-timing", prompt_ids=[1], max_tokens=2,
+        sampler=SamplerConfig(temperature=0.0), seed=0, stop_token_ids=set(),
+        token_callback=None, prefill_callback=None, request_observability=None,
+        mtp_disabled_reason=None, generation_limits={},
+    )
+    now += queue_s
+    job.admitted_s = job.prefill_started_s = now
+    now += 1.0
+    job.prefill_done_s = now
+    for token in (65, 66):
+        now += 0.05
+        job.emit_token(token)
+    now += cleanup_s
+    service._complete_job(job, finish_reason="length")
+
+    result = job.future.result(timeout=1)
+    stats = result["stats"]
+    assert stats["elapsed_s"] == pytest.approx(queue_s + 1.1 + cleanup_s)
+    assert stats["queue_wait_s"] == pytest.approx(queue_s)
+    assert stats["prompt_eval_time_s"] == pytest.approx(1.0)
+    assert stats["decode_elapsed_s"] == pytest.approx(0.1)
+    assert stats["decode_tok_s"] == pytest.approx(20.0)
+    assert openai._build_timings(result)["predicted_ms"] == 100.0
 
 
 def test_ar_batch_strips_nonmergeable_history_caches():
@@ -5947,12 +6082,38 @@ def test_stream_cancellation_metric_records_prompt_and_policy_context():
     assert latest["cancellation_reason"] == "client_disconnected"
     assert latest["prompt_tokens"] == 31798
     assert latest["streamed_completion_tokens"] == 0
-    assert latest["decode_tok_s"] == 0.0
+    assert latest["decode_tok_s"] is None
     assert latest["request_tok_s"] == 0.0
-    assert latest["partial_decode_tok_s"] == 0.0
+    assert latest["partial_decode_tok_s"] is None
     assert latest["tool_prompt_mode"] == "native"
     assert latest["tool_contract_active"] is False
     assert state.requests_cancelled == 1
+
+
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("compact", [False, True])
+def test_partial_decode_uses_the_timestamped_token_batches(failed: bool, compact: bool) -> None:
+    state = _fake_streaming_session_state()
+    started = time.perf_counter() - 4.0
+    if compact:
+        progress = openai._DashboardDecodeProgress(state, "partial")
+        progress.on_tokens(4, started + 2, session_id=None)
+        progress.on_tokens(2, started + 2.5, session_id=None)
+        observations = {"progress": progress}
+    else:
+        observations = {"token_times": [started + 2] * 4 + [started + 2.5] * 2}
+    record = openai._record_stream_error_metric if failed else openai._record_stream_cancellation_metric
+    record(
+        state, response_id=f"partial-batches-{failed}-{compact}", session_id=None, prompt_tokens=10,
+        streamed_completion_tokens=6, stream_started_s=started, request_observability={},
+        client_disconnected=False, **observations,
+        **({"error": RuntimeError("failed")} if failed else {"reason": "stream_cancelled"}),
+    )
+    row = state.last_metrics[-1]
+    assert row["ttft_s"] == 2.0
+    assert row["decode_tok_s"] == row["partial_decode_tok_s"] == 4.0
+    assert row["decode_elapsed_s"] == 0.5
+    assert row["request_tok_s"] == 6 / row["request_elapsed_s"]
 
 
 def test_stream_cancellation_metric_keeps_partial_throughput():
@@ -5975,7 +6136,9 @@ def test_stream_cancellation_metric_keeps_partial_throughput():
     assert latest["generated_tokens"] == 120
     assert latest["streamed_completion_tokens"] == 120
     assert latest["request_cancelled"] is True
-    assert latest["decode_tok_s"] > 0.0
+    # Without producer timestamps only the request rate is measurable.
+    assert latest["decode_tok_s"] is None
+    assert latest["decode_elapsed_s"] == 0.0
     assert latest["request_tok_s"] > 0.0
     assert latest["server_tok_s"] > 0.0
     assert latest["partial_decode_tok_s"] == latest["decode_tok_s"]
@@ -6347,6 +6510,8 @@ def test_run_generation_uses_effective_depth_but_preserves_requested_depth(monke
     )
 
     assert captured["speculative_depth"] == 2
+    assert generated["tok_s"] == generated["stats"]["tok_s"] == 0.0
+    assert generated["end_to_end_tok_s"] > 0.0
     assert generated["stats"]["mtp_depth"] == 2
     assert generated["stats"]["requested_mtp_depth"] == 3
     assert generated["stats"]["requested_speculative_depth"] == 3

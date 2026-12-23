@@ -167,6 +167,7 @@ def claude_code_env(
         "CLAUDE_CODE_SUBAGENT_MODEL": model_id,
         "API_TIMEOUT_MS": CLAUDE_CODE_API_TIMEOUT_MS,
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_GATEWAY_HINT_HEADERS": "1",
         "ENABLE_TOOL_SEARCH": CLAUDE_CODE_TOOL_SEARCH if tool_search else "false",
     }
     if context_window and int(context_window) > 0:
@@ -1061,6 +1062,7 @@ def client_copies() -> list[dict[str, Any]]:
 
 CLAUDE_DESKTOP_BUNDLE_ID = "com.anthropic.claudefordesktop"
 CLAUDE_DESKTOP_MODEL_ALIAS = "claude-sonnet-4-5"
+CLAUDE_DESKTOP_1M_MODEL_ALIAS = "claude-opus-5-5"
 # MTPLX's one entry in its own config library.
 CLAUDE_DESKTOP_CONFIG_ID = "6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10"
 
@@ -1100,6 +1102,7 @@ def build_claude_desktop_plan(
     user_data: str | Path | None = None,
     tool_search: bool = True,
     model_display_name: str | None = None,
+    context_window: int | None = None,
 ) -> dict[str, Any]:
     """Claude desktop on MTPLX in its own instance. Not yet run on a model.
 
@@ -1121,7 +1124,12 @@ def build_claude_desktop_plan(
     model_entry: dict[str, Any] = {
         "anthropicFamilyTier": "opus",
         "isFamilyDefault": True,
-        "name": CLAUDE_DESKTOP_MODEL_ALIAS,
+        # Code budgets context from the alias, independently of the picker label.
+        "name": (
+            CLAUDE_DESKTOP_1M_MODEL_ALIAS
+            if (context_window or 0) >= 1_000_000
+            else CLAUDE_DESKTOP_MODEL_ALIAS
+        ),
     }
     label = str(model_display_name or "").strip()
     if label:
@@ -1162,6 +1170,7 @@ def open_claude_desktop(
     app: dict[str, Any] | None = None,
     tool_search: bool = True,
     model_display_name: str | None = None,
+    context_window: int | None = None,
 ) -> dict[str, Any]:
     """Open the Claude app as MTPLX's own instance. Never the user's own
     Claude app, its data folder or ~/.claude. Experimental, not yet run on a
@@ -1178,6 +1187,7 @@ def open_claude_desktop(
         api_key=api_key,
         tool_search=tool_search,
         model_display_name=model_display_name,
+        context_window=context_window,
     )
     for folder in plan["folders"]:
         Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1263,6 +1273,7 @@ def open_desktop_copy(
             app=app,
             tool_search=tool_search,
             model_display_name=resolved_display,
+            context_window=context_window,
         )
     return open_codex_desktop(
         base_url=base_url,

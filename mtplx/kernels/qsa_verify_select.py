@@ -64,7 +64,7 @@ _SINGLE_PASS_IQ_MAX_BYTES = 8192
 #: Verify windows the selection serves (the fixed bank runs verify rows only;
 #: the copy lane's compiled windows are 9 to 25 rows, added by ``extend``).
 MIN_ROWS = 1
-MAX_ROWS = 32
+MAX_ROWS = 64
 
 #: Threads per threadgroup (issue #400: at most 256).
 _THREADS = 256
@@ -212,6 +212,126 @@ _POOLED_SCORES_SOURCE = r"""
             continue;
         }
         const device KT* k_ptr = pooled + (size_t(batch) * cap + blk) * D_DIM;
+#if CACHE_K_REGS
+        float k_reg[D_ITERS];
+        for (uint it = 0u; it < D_ITERS; ++it) {
+            const uint d = it * 32u + lane;
+            k_reg[it] = (d < D_DIM) ? float(qvs_load_scalar_nt(k_ptr + d)) : 0.0f;
+        }
+#endif
+        const float blk_f = float(int(blk));
+        for (uint s = 0u; s < S_ROWS; ++s) {
+            const int qpos = p0 + int(s);
+            const int visible = (qpos >= 0) ? ((qpos + 1) / RATIO) : 0;
+            if (int(blk) >= visible) {
+                if (lane == 0u) {
+                    out[(size_t(batch) * S_ROWS + s) * size_t(nb) + blk] = -INFINITY;
+                }
+                continue;
+            }
+            float total = 0.0f;
+#if STAGE_Q
+            const threadgroup float* q_row = tg_q + (s * HEADS) * D_DIM;
+#else
+            const device QT* q_row = q + ((size_t(batch) * S_ROWS + s) * HEADS) * D_DIM;
+#endif
+            for (uint h = 0u; h < HEADS; ++h) {
+#if STAGE_Q
+                const threadgroup float* q_h = q_row + h * D_DIM;
+#else
+                const device QT* q_h = q_row + size_t(h) * D_DIM;
+#endif
+                float acc = 0.0f;
+                for (uint it = 0u; it < D_ITERS; ++it) {
+                    const uint d = it * 32u + lane;
+                    if (d < D_DIM) {
+#if STAGE_Q
+                        const float qv = q_h[d];
+#else
+                        const float qv = float(q_h[d]);
+#endif
+#if CACHE_K_REGS
+                        acc = metal::fma(qv, k_reg[it], acc);
+#else
+                        acc = metal::fma(qv, float(qvs_load_scalar_nt(k_ptr + d)), acc);
+#endif
+                    }
+                }
+                float dot = simd_sum(acc);
+                if (lane == 0u) {
+                    float relu = metal::isnan(dot) ? dot : (dot > 0.0f ? dot : 0.0f);
+                    total = relu + total;
+                }
+            }
+            if (lane == 0u) {
+#if QSA_DIVIDE == 1
+                float score = metal::fast::divide(total, div_val);
+#elif QSA_DIVIDE == 2
+                float score = total * metal::precise::divide(1.0f, div_val);
+#elif QSA_DIVIDE == 3
+                float score = total * metal::fast::divide(1.0f, div_val);
+#else
+                float score = metal::precise::divide(total, div_val);
+#endif
+#if QSA_FMA_TIE
+                float val = metal::fma(-blk_f, TIE, score);
+#else
+                float val = score - blk_f * TIE;
+#endif
+                out[(size_t(batch) * S_ROWS + s) * size_t(nb) + blk] = val;
+            }
+        }
+    }
+"""
+
+_PAGED_POOLED_SCORES_SOURCE = r"""
+    // Fused BF16/FP16-direct page-table-indexed pooled key scoring + ReLU + head sum + scale + causal mask + tie-break.
+    // q: [B, S, H, D] (QT), pooled_pages: [NUM_PAGES, BLOCKS_PER_PAGE, D] (KT),
+    // page_table: [B, MAX_PAGES] int32, pos: [B] int32, divisor: [1] float32, meta: [1] uint32 (nb).
+    // out: [S, NB] (B==1) or [B, S, NB] (B>1) float32.
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint batch = threadgroup_position_in_grid.y;
+    const uint nb = meta[0];
+    const uint blocks_per_page = pooled_pages_shape[1];
+    const uint max_pages = page_table_shape[1];
+    const uint S_ROWS = q_shape[1];
+    const int p0 = pos[batch];
+    const int max_qpos = p0 + int(S_ROWS) - 1;
+    const int max_visible = (max_qpos >= 0) ? ((max_qpos + 1) / RATIO) : 0;
+    const float div_val = divisor[0];
+    const uint tgs_x = threadgroups_per_grid.x;
+    const uint total_tgs = (nb + BLOCKS_PER_TG - 1u) / BLOCKS_PER_TG;
+
+#if STAGE_Q
+    threadgroup float tg_q[STAGE_Q_ELEMS];
+    const size_t q_batch_base = size_t(batch) * size_t(STAGE_Q_ELEMS);
+    for (uint idx = tid; idx < STAGE_Q_ELEMS; idx += 256u) {
+        tg_q[idx] = float(q[q_batch_base + size_t(idx)]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
+    (void)tid;
+#endif
+
+    for (uint tg_x = threadgroup_position_in_grid.x; tg_x < total_tgs; tg_x += tgs_x) {
+        const uint blk = tg_x * BLOCKS_PER_TG + sg;
+        if (blk >= nb) {
+            continue;
+        }
+        if (int(blk) >= max_visible) {
+            if (lane == 0u) {
+                for (uint s = 0u; s < S_ROWS; ++s) {
+                    out[(size_t(batch) * S_ROWS + s) * size_t(nb) + blk] = -INFINITY;
+                }
+            }
+            continue;
+        }
+        const uint lp = blk / blocks_per_page;
+        const uint bp = blk - lp * blocks_per_page;
+        const uint pp = (lp < max_pages) ? (uint)max(0, page_table[(size_t)batch * max_pages + lp]) : 0u;
+        const device KT* k_ptr = pooled_pages + ((size_t)pp * blocks_per_page + bp) * D_DIM;
 #if CACHE_K_REGS
         float k_reg[D_ITERS];
         for (uint it = 0u; it < D_ITERS; ++it) {
@@ -1515,6 +1635,46 @@ def _pooled_scores_kernel(
     )
 
 
+@lru_cache(maxsize=64)
+def _paged_pooled_scores_kernel(
+    heads: int,
+    head_dim: int,
+    ratio: int,
+    divide: int,
+    fma_tie: bool,
+    stage_q_rows: int = 0,
+    nt_pooled: bool = False,
+):
+    d_iters = max(1, (int(head_dim) + 31) // 32)
+    cache_k_regs = 1 if d_iters <= 8 else 0
+    stage_q = 1 if stage_q_rows > 0 else 0
+    stage_elems = max(1, int(stage_q_rows) * int(heads) * int(head_dim))
+    header = (
+        f"#define QVS_NT_POOLED {1 if nt_pooled else 0}\n"
+        + _NT_HELPER_HEADER
+        + _header(heads, ratio, 1, divide, fma_tie)
+        + f"#define D_DIM {int(head_dim)}u\n"
+        + f"#define D_ITERS {int(d_iters)}u\n"
+        + f"#define BLOCKS_PER_TG {_POOLED_BLOCKS_PER_TG}u\n"
+        + f"#define CACHE_K_REGS {cache_k_regs}\n"
+        + f"#define STAGE_Q {stage_q}\n"
+        + f"#define STAGE_Q_ELEMS {stage_elems}u\n"
+    )
+    sq_tag = f"_sq{stage_q_rows}" if stage_q else ""
+    nt_tag = "_nt" if nt_pooled else ""
+    return mx.fast.metal_kernel(
+        name=(
+            f"mtplx_qsa_verify_paged_pooled_scores_h{heads}_d{head_dim}_r{ratio}_"
+            f"div{divide}{'_fma' if fma_tie else ''}{sq_tag}{nt_tag}"
+        ),
+        input_names=["q", "pooled_pages", "page_table", "pos", "divisor", "meta"],
+        output_names=["out"],
+        header=header,
+        source=_PAGED_POOLED_SCORES_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
 @lru_cache(maxsize=128)
 def _pooled_scores_nax_kernel(
     rows: int,
@@ -1772,6 +1932,72 @@ def pooled_block_scores(
     (out,) = kernel(
         inputs=[q, pooled, _as_batch_positions(pos_start, batch), div_f32.reshape((1,)), meta],
         template=[("QT", q.dtype), ("KT", pooled.dtype)],
+        grid=(grid_tgs_x * _THREADS, batch, 1),
+        threadgroup=(_THREADS, 1, 1),
+        output_shapes=[out_shape],
+        output_dtypes=[mx.float32],
+    )
+    return out
+
+
+def paged_pooled_block_scores(
+    q: mx.array,
+    pooled_pages: mx.array,
+    page_table: mx.array,
+    pos_start: Any,
+    divisor: mx.array,
+    *,
+    ratio: int,
+    nb: int,
+    divide: Optional[int] = None,
+    fma_tie: Optional[bool] = None,
+) -> mx.array:
+    """Page-table-indexed 1-launch pooled key scoring over ``[NUM_PAGES, BPP, D]``."""
+
+    if q.ndim != 4:
+        raise ValueError(f"q must be 4D [B, S, H, D], got {tuple(q.shape)}")
+    if pooled_pages.ndim != 3:
+        raise ValueError(f"pooled_pages must be 3D [NUM_PAGES, BPP, D], got {tuple(pooled_pages.shape)}")
+    if page_table.ndim != 2:
+        raise ValueError(f"page_table must be 2D [B, MAX_PAGES], got {tuple(page_table.shape)}")
+    batch, rows, heads, dim = (int(d) for d in q.shape)
+    _num_pages, bpp, p_dim = (int(d) for d in pooled_pages.shape)
+    max_pages = int(page_table.shape[1])
+    if int(page_table.shape[0]) != batch or p_dim != dim or bpp <= 0:
+        raise ValueError(
+            f"paged_pooled_block_scores shape mismatch: q={tuple(q.shape)}, "
+            f"pooled_pages={tuple(pooled_pages.shape)}, page_table={tuple(page_table.shape)}"
+        )
+    active_nb = int(nb)
+    if not (0 < active_nb <= max_pages * bpp):
+        raise ValueError(f"nb={active_nb} exceeds paged pooled capacity {max_pages * bpp}")
+    if divide is None:
+        divide = int(_STATE["divide"] or 0)
+    if fma_tie is None:
+        fma_tie = bool(_STATE["fma"])
+    out_shape = (rows, active_nb) if batch == 1 else (batch, rows, active_nb)
+    meta = mx.array([active_nb], dtype=mx.uint32)
+    div_f32 = divisor if divisor.dtype == mx.float32 else divisor.astype(mx.float32)
+    pt_i32 = page_table if page_table.dtype == mx.int32 else page_table.astype(mx.int32)
+    total_tgs = (active_nb + _POOLED_BLOCKS_PER_TG - 1) // _POOLED_BLOCKS_PER_TG
+    grid_tgs_x = min(total_tgs, MAX_METAL_GRID_TGS)
+    stage_q_rows = (
+        rows
+        if (active_nb >= 24576 and (rows * heads * dim * 4) <= _POOLED_STAGE_Q_MAX_BYTES)
+        else 0
+    )
+    use_nt = nontemporal_pooled_enabled(active_nb) if active_nb >= 24576 else (
+        nontemporal_pooled_enabled(active_nb)
+        if (os.environ.get(ENV_NONTEMPORAL) or "").strip()
+        else False
+    )
+    kernel = _paged_pooled_scores_kernel(
+        heads, dim, int(ratio), int(divide), bool(fma_tie),
+        stage_q_rows=stage_q_rows, nt_pooled=use_nt,
+    )
+    (out,) = kernel(
+        inputs=[q, pooled_pages, pt_i32, _as_batch_positions(pos_start, batch), div_f32.reshape((1,)), meta],
+        template=[("QT", q.dtype), ("KT", pooled_pages.dtype)],
         grid=(grid_tgs_x * _THREADS, batch, 1),
         threadgroup=(_THREADS, 1, 1),
         output_shapes=[out_shape],

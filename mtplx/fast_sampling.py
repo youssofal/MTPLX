@@ -17,6 +17,7 @@ from .sampling import (
     NonFiniteLogitsError,
     SamplerConfig,
     SparseDistribution,
+    apply_penalties,
     apply_top_p_top_k,
     min_p_filter,
     non_finite_logits_error,
@@ -1272,8 +1273,11 @@ def sparse_distribution_from_compact_candidates(
 
 
 def _device_top_k0_sparse_distribution(
-    penalized: mx.array,
+    logits: mx.array,
     config: SamplerConfig,
+    *,
+    token_counts: Mapping[int, int] | None = None,
+    penalty_overlay: Mapping[int, float] | None = None,
 ) -> SparseDistribution | None:
     """On-device exact sparse distribution for ``top_k <= 0`` (e.g. ``min_p > 0``).
 
@@ -1282,8 +1286,19 @@ def _device_top_k0_sparse_distribution(
     common case, widened up to 8192 for flat tails). Returns ``None`` on
     non-finite rows (so host raises ``NonFiniteLogitsError``) or genuinely
     dense supports exceeding ``_TOP_K0_WIDE_CAP``.
+
+    Penalties come off the widened row, never the model's BF16/FP16 one, where
+    a 0.1 penalty rounds away or doubles. The device's float32 result only
+    picks the candidates; their probabilities use the host's float64 penalty.
     """
-    row = penalized.reshape(-1).astype(mx.float32)
+    raw = logits.reshape(-1).astype(mx.float32)
+    row = apply_penalties_mlx(
+        raw,
+        token_counts,
+        config.presence_penalty,
+        config.frequency_penalty,
+        penalty_overlay=penalty_overlay,
+    )
     vocab_size = int(row.shape[-1])
     if vocab_size <= 0:
         return None
@@ -1292,6 +1307,19 @@ def _device_top_k0_sparse_distribution(
     min_p = float(getattr(config, "min_p", 0.0) or 0.0)
     top_p = float(config.top_p)
     top_p_active = 0.0 < top_p < 1.0
+
+    def scaled_f64(ids: mx.array, values: mx.array) -> np.ndarray:
+        vals = np.asarray(values, dtype=np.float64)
+        if row is not raw:
+            at = {int(token): i for i, token in enumerate(np.asarray(ids))}
+            vals = apply_penalties(
+                vals,
+                {at[t]: c for t, c in (token_counts or {}).items() if t in at},
+                config.presence_penalty,
+                config.frequency_penalty,
+                penalty_overlay={at[t]: v for t, v in (penalty_overlay or {}).items() if t in at},
+            )
+        return vals / temperature
 
     scaled = row * (1.0 / temperature)
     max_s = mx.max(scaled)
@@ -1316,7 +1344,7 @@ def _device_top_k0_sparse_distribution(
         cand_idx = mx.argpartition(-scaled, kth=k_probe - 1)[:k_probe]
     else:
         cand_idx = mx.arange(vocab_size, dtype=mx.uint32)
-    cand_raw = row[cand_idx]
+    cand_raw = raw[cand_idx]
     if top_p_active:
         log_z = mx.logsumexp(scaled, axis=-1)
         mx.eval(bad, n_keep, max_s, cand_idx, cand_raw, log_z)
@@ -1334,7 +1362,7 @@ def _device_top_k0_sparse_distribution(
     if kept_cnt > k_probe:
         probe_covers_top_p = False
         if top_p_active:
-            probe_vals_np = np.asarray(cand_raw, dtype=np.float64) / temperature
+            probe_vals_np = scaled_f64(cand_idx, cand_raw)
             probe_probs = np.exp(probe_vals_np - log_z_f64)
             probe_mass_before_last = float(np.sum(probe_probs) - float(np.min(probe_probs)))
             probe_covers_top_p = (
@@ -1351,17 +1379,17 @@ def _device_top_k0_sparse_distribution(
                 cand_idx = mx.argpartition(-scaled, kth=k_wide - 1)[:k_wide]
             else:
                 cand_idx = mx.arange(vocab_size, dtype=mx.uint32)
-            cand_raw = row[cand_idx]
+            cand_raw = raw[cand_idx]
             mx.eval(cand_idx, cand_raw)
             if top_p_active and kept_cnt > k_wide:
-                wide_vals_np = np.asarray(cand_raw, dtype=np.float64) / temperature
+                wide_vals_np = scaled_f64(cand_idx, cand_raw)
                 wide_probs = np.exp(wide_vals_np - log_z_f64)
                 wide_mass_before_last = float(np.sum(wide_probs) - float(np.min(wide_probs)))
                 if not (np.isfinite(wide_mass_before_last) and wide_mass_before_last >= top_p):
                     return None
 
     ids_np = np.asarray(cand_idx, dtype=np.int64)
-    vals_np = np.asarray(cand_raw, dtype=np.float64) / temperature
+    vals_np = scaled_f64(cand_idx, cand_raw)
     order = np.lexsort((ids_np, -vals_np))
     ids_np = ids_np[order]
     vals_np = vals_np[order]
@@ -1409,6 +1437,10 @@ def sparse_distribution_from_mlx_logits(
 
     if config.temperature <= 0:
         return None
+    if config.top_k <= 0:
+        return _device_top_k0_sparse_distribution(
+            logits, config, token_counts=token_counts, penalty_overlay=penalty_overlay
+        )
 
     penalized = apply_penalties_mlx(
         logits.reshape(-1),
@@ -1417,9 +1449,6 @@ def sparse_distribution_from_mlx_logits(
         config.frequency_penalty,
         penalty_overlay=penalty_overlay,
     )
-    if config.top_k <= 0:
-        return _device_top_k0_sparse_distribution(penalized, config)
-
     row = penalized.astype(mx.float32)
     # The read takes the row as the model made it and casts it itself.
     token_rows, prob_rows, vocab_size = _device_serial_support_arrays(penalized, config)
