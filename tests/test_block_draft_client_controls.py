@@ -1,0 +1,110 @@
+"""The block drafter keeps drafting under a client's min_p, logit_bias and repetition_penalty.
+
+The proposal is unshaped; each checked row is shaped by the code plain decoding uses
+(``ClientControlledDraw``), so the answers follow the same law as plain decoding.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from itertools import product
+from types import SimpleNamespace
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from mtplx import generation as gen
+from mtplx.block_draft import serve_loop as bd_serve
+from mtplx.sampling import SamplerConfig, SparseDistribution, min_p_filter
+from tests.test_penalty_native_draft import _E2E_ROW, _T_TOKENS, _chi_square, _make_stub_block_drafter
+
+PROMPT = [1]
+SHAPE = dict(temperature=0.8, top_p=1.0, top_k=4)
+CASES = {
+    "min_p": dict(min_p=0.55),
+    "min_p without a top-k": dict(min_p=0.55, top_k=0),
+    "logit_bias": dict(logit_bias=((0, 1.5), (2, -2.0))),
+    "repetition_penalty": dict(repetition_penalty=1.9),
+    "everything without a top-k": dict(min_p=0.3, logit_bias=((3, 1.2),), repetition_penalty=1.4, presence_penalty=0.6, top_p=0.9, top_k=0),
+    "everything": dict(min_p=0.3, logit_bias=((3, 1.2),), repetition_penalty=1.4, presence_penalty=0.6, frequency_penalty=0.2),
+}
+
+
+def _plain_law(sampler: SamplerConfig, answer: tuple[int, ...]) -> np.ndarray:
+    """The next token's law in plain decoding, by plain decoding's own functions."""
+    draw = gen.ClientControlledDraw(sampler, PROMPT)
+    for token in answer:
+        draw.observe(token)
+    row = draw.logits(mx.array(_E2E_ROW, dtype=mx.float32))
+    probs = min_p_filter(
+        gen._distribution_from_mlx_logits(row, sampler, token_counts=Counter(answer)), sampler.min_p
+    )
+    return probs.to_dense() if isinstance(probs, SparseDistribution) else np.asarray(probs)
+
+
+def _law(sampler: SamplerConfig) -> dict[tuple[int, ...], float]:
+    return {
+        seq: float(np.prod([_plain_law(sampler, seq[:i])[seq[i]] for i in range(_T_TOKENS)]))
+        for seq in product(range(4), repeat=_T_TOKENS)
+    }
+
+
+def _draft(monkeypatch, sampler: SamplerConfig, *, seed: int, tokens: int, row=(0.0, 1.2, 0.4, 0.1)):
+    drafter_rt, adapter_cls = _make_stub_block_drafter(row, block_size=4)
+    monkeypatch.setattr(bd_serve, "BlockDraftTargetAdapter", lambda *a, **k: adapter_cls(_E2E_ROW))
+    rt = SimpleNamespace(tokenizer=SimpleNamespace(decode=lambda toks, **_: "".join(map(str, toks))))
+    return bd_serve.generate_block_draft(
+        rt, list(PROMPT), drafter_rt=drafter_rt, max_tokens=tokens, sampler=sampler, seed=seed, stop_token_ids=set()
+    )
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_sampled_answers_follow_the_law_of_plain_decoding(monkeypatch, name: str) -> None:
+    sampler, n, rounds = SamplerConfig(**{**SHAPE, **CASES[name]}), 600, 0
+    counts: Counter = Counter()
+    for seed in range(n):
+        out = _draft(monkeypatch, sampler, seed=seed, tokens=_T_TOKENS)
+        counts[tuple(out.tokens)] += 1
+        rounds += int(out.rounds)
+    assert rounds > 0
+    stat, dof = _chi_square(counts, _law(sampler), n)
+    assert stat < 3 * dof, (stat, dof)
+    # The test can see a control that is dropped.
+    stat, dof = _chi_square(counts, _law(SamplerConfig(**SHAPE)), n)
+    assert stat > 5 * dof, (stat, dof)
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_greedy_answers_are_plain_decodings(monkeypatch, name: str) -> None:
+    sampler = SamplerConfig(**{**SHAPE, **CASES[name], "temperature": 0.0})
+    want: list[int] = []
+    draw = gen.ClientControlledDraw(sampler, PROMPT)
+    for _ in range(12):
+        want.append(
+            draw.draw(mx.array(_E2E_ROW, dtype=mx.float32), np.random.default_rng(0), token_counts=Counter(want))
+        )
+    for row in ((0.0, 1.2, 0.4, 0.1), (2.0, 0.0, 0.0, 0.0)):  # a drafter that is often right, and one that is not
+        assert list(_draft(monkeypatch, sampler, seed=0, tokens=12, row=row).tokens) == want
+
+
+def test_an_answer_the_block_drafter_declines_is_decoded_plainly(monkeypatch) -> None:
+    # The loop of the model's own heads never reads these controls, so it may not take the request.
+    monkeypatch.setattr(gen, "_maybe_generate_block_draft", lambda *a, **k: None)
+    monkeypatch.setattr(gen, "generate_ar", lambda rt, prompt, **k: ("plain", k["sampler"].min_p, k["seed"]))
+    from tests.tiny_mtpk import tiny_mtpk_runtime
+
+    out = gen.generate_mtpk(
+        tiny_mtpk_runtime()[0], [0, 1], max_tokens=4, sampler=SamplerConfig(**SHAPE, min_p=0.2), speculative_depth=1, seed=3
+    )
+    assert out == ("plain", 0.2, 3)
+
+
+def test_the_server_keeps_drafting_when_the_block_drafter_is_loaded() -> None:
+    from mtplx.server.openai import _controls_need_plain_decoding as plain
+
+    rt = SimpleNamespace(backend_id=None, model=None, config={"model_type": "qwen4_moe"}, model_path=None)
+    controls = {"min_p": 0.05}
+    assert plain(SimpleNamespace(runtime=rt, block_drafter_active=False), controls) is True
+    assert plain(SimpleNamespace(runtime=rt, block_drafter_active=True), controls) is False
+    assert plain(SimpleNamespace(runtime=rt, block_drafter_active=False), None) is False

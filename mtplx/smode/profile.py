@@ -980,9 +980,6 @@ def build_smode_profile(
     # and GDN compression do not describe its cache, even in S-Mode.
     nano = recipe.recipe_id == "nemochonk"
     if mode == ComputeMode.LOSSLESS or nano:
-        primary, secondary = recipe.primary_speculation, recipe.fallback_speculation
-        if nano and resolved_tier != ChipTier.M5_NAX:
-            primary, secondary = secondary, primary
         return SModeProfile(
             compute_mode=mode,
             model_family=recipe.attention_class if nano else family,
@@ -1010,8 +1007,8 @@ def build_smode_profile(
             relaxed_spec_kl_receipt_required=False,
             vision_precision=vision_prec,
             family_recipe_id=recipe.recipe_id,
-            speculation_strategy=primary,
-            fallback_speculation_strategy=secondary,
+            speculation_strategy=recipe.primary_speculation,
+            fallback_speculation_strategy=recipe.fallback_speculation,
             kv_quant_runtime_enabled=False,
             kv_quant_runtime_policy=(
                 KV_RUNTIME_POLICY_OFF_LOSSLESS if mode == ComputeMode.LOSSLESS

@@ -69,6 +69,7 @@ from ..sampling import (
     SamplerConfig,
     SparseDistribution,
     acceptance_probability,
+    client_controls,
     distribution_from_logits,
     non_finite_logits_error,
     residual_distribution,
@@ -8689,8 +8690,11 @@ def _sample_single_row(
     token_counts: Mapping[int, int] | None = None,
     presence_penalty: float = 0.0,
     frequency_penalty: float = 0.0,
+    controls: Any | None = None,
 ) -> int:
     vocab = int(logits_1d.shape[-1])
+    if controls is not None:
+        logits_1d = controls.logits(logits_1d)
     counts_active = bool(token_counts) and (
         presence_penalty != 0.0 or frequency_penalty != 0.0
     )
@@ -8851,21 +8855,28 @@ def _accept_verify_step_penalized(
     committed_tokens: Sequence[int],
     presence_penalty: float,
     frequency_penalty: float,
+    controls: Any | None = None,
 ) -> ChainOutcome:
-    """Exact per-position speculative accept with presence/frequency penalties.
+    """Exact per-position speculative accept under the request's own row shaping.
 
-    The proposal ``q_rows`` is unpenalized; target row ``i`` applies the exact
-    OpenAI count penalties for ``committed_tokens + drafts[:i]``. Evaluates rows
-    lazily and stops at the first rejection so the output law matches penalized
-    autoregressive decoding exactly (Class A greedy / Class B stochastic).
+    The proposal ``q_rows`` is unshaped; target row ``i`` applies the exact
+    OpenAI count penalties for ``committed_tokens + drafts[:i]``, and with
+    ``controls`` (``generation.ClientControlledDraw``) the client's logit bias
+    and repetition penalty first, by the same code plain decoding uses.
+    Evaluates rows lazily and stops at the first rejection so the output law
+    matches autoregressive decoding exactly (Class A greedy / Class B stochastic).
     """
     rows_2d = logits[0] if logits.ndim == 3 else logits
+    if controls is not None:
+        controls.catch_up(committed_tokens)
     counts: Counter[int] = Counter(int(t) for t in committed_tokens)
     accept_probs: list[float] = []
     cfg = _penalized_sampler_config(sampler, presence_penalty, frequency_penalty)
 
     def _penalized_row(row_idx: int) -> mx.array:
         row = rows_2d[row_idx]
+        if controls is not None:
+            row = controls.logits(row)
         if counts:
             return apply_penalties_mlx(row, counts, presence_penalty, frequency_penalty)
         return row
@@ -8881,7 +8892,7 @@ def _accept_verify_step_penalized(
             return dist
         raw_row = rows_2d[row_idx]
         dense = _dense_dist_from_raw_row(
-            raw_row,
+            raw_row if controls is None else controls.logits(raw_row),
             cfg,
             token_counts=counts if counts else None,
             where="block_draft.verify",
@@ -8905,6 +8916,8 @@ def _accept_verify_step_penalized(
                 return ChainOutcome(i, best_tok, tuple(accept_probs))
             accept_probs.append(1.0)
             counts[int(d)] += 1
+            if controls is not None:
+                controls.observe(int(d))
         bonus_pen = _penalized_row(len(drafts))
         bonus_2d = bonus_pen.reshape(1, int(bonus_pen.shape[-1]))
         chosen, bad = step_read(bonus_2d, GREEDY_STEP_READ_PLAN)
@@ -8926,6 +8939,8 @@ def _accept_verify_step_penalized(
                 i, sample_from_distribution(replacement, rng), tuple(accept_probs)
             )
         counts[int(d)] += 1
+        if controls is not None:
+            controls.observe(int(d))
     p_bonus = _sparse_dist(len(drafts))
     return ChainOutcome(
         len(drafts), sample_from_distribution(p_bonus, rng), tuple(accept_probs)
@@ -9232,7 +9247,23 @@ def generate_block_draft(
     draft_sampler = _to_sampler(sampler)
     presence_penalty = float(getattr(sampler, "presence_penalty", 0.0) or 0.0)
     frequency_penalty = float(getattr(sampler, "frequency_penalty", 0.0) or 0.0)
-    penalties_active = bool(presence_penalty != 0.0 or frequency_penalty != 0.0)
+    # A client's logit bias and repetition penalty shape every row, by plain decoding's own code.
+    controls = None
+    if isinstance(sampler, SamplerConfig) and {"logit_bias", "repetition_penalty"} & set(client_controls(sampler)):
+        from ..generation import ClientControlledDraw
+
+        controls = ClientControlledDraw(sampler, prompt_ids)
+    # Rows this request shapes itself are checked one by one. Nano's compiled round applies min-p.
+    penalties_active = bool(
+        presence_penalty != 0.0
+        or frequency_penalty != 0.0
+        or controls is not None
+        or (
+            draft_sampler.min_p > 0.0
+            and not draft_sampler.greedy
+            and not _is_nemochonk_model(_text_model_of(rt))
+        )
+    )
     rng = np.random.default_rng(int(seed))
     guard: ThinkingGuard | None = (
         ThinkingGuard(thinking_guard)
@@ -9288,23 +9319,19 @@ def generate_block_draft(
                 )
     adaptive_width_on = (explicit_draft_width is None) and adaptive_width_enabled()
     parsed_env_cands, _ = _parse_depth_candidates_env(int(spec.block_size))
-    from .. import nax_detect as _nax_detect
+    from ..drafter_choice import block_rows
+    from ..generation import _drafter_family
 
-    is_nemochonk_target = _is_nemochonk_model(_text_model_of(rt))
-    non_nax_default_m4 = bool(
-        explicit_draft_width is None
+    # One width when the table names one for this model and Mac and the environment names none.
+    table_rows = block_rows(_drafter_family(rt))
+    table_width = (
+        table_rows[0]
+        if len(table_rows) == 1
+        and int(spec.block_size) >= table_rows[0]
+        and explicit_draft_width is None
         and not adaptive_width_on
         and parsed_env_cands is None
-        and not _nax_detect.nax_available()
-        and int(spec.block_size) >= 4
-    )
-    nemochonk_default_m6 = bool(
-        explicit_draft_width is None
-        and not adaptive_width_on
-        and parsed_env_cands is None
-        and not non_nax_default_m4
-        and is_nemochonk_target
-        and int(spec.block_size) > 6
+        else None
     )
     tree_active = tree_mode_enabled(default=False) and not penalties_active
     tree_budget_req: int | None = resolve_tree_budget() if tree_active else None
@@ -9326,16 +9353,12 @@ def generate_block_draft(
         [int(explicit_draft_width)]
         if explicit_draft_width is not None
         else (
-            [4]
-            if non_nax_default_m4
+            [table_width]
+            if table_width is not None
             else (
-                [6]
-                if nemochonk_default_m6
-                else (
-                    [int(c) for c in default_depth_candidates(int(spec.block_size))]
-                    if int(spec.block_size) >= 2
-                    else [int(spec.block_size)]
-                )
+                [int(c) for c in default_depth_candidates(int(spec.block_size))]
+                if int(spec.block_size) >= 2
+                else [int(spec.block_size)]
             )
         )
     )
@@ -9349,11 +9372,7 @@ def generate_block_draft(
                 return round(sum(int(k) * int(v) for k, v in counts.items()) / float(total_r), 2)
         if explicit_draft_width is not None:
             return int(explicit_draft_width)
-        if non_nax_default_m4:
-            return 4
-        if nemochonk_default_m6:
-            return 6
-        return int(spec.block_size)
+        return table_width or int(spec.block_size)
 
     def _dominant_block_width(counts: Mapping[int, int]) -> int | None:
         if not counts:
@@ -9784,7 +9803,7 @@ def generate_block_draft(
     except BaseException:
         _emit_prefill_cancelled()
         raise
-    first_token = _sample_single_row(last_logits, draft_sampler, rng)
+    first_token = _sample_single_row(last_logits, draft_sampler, rng, controls=controls)
     prefill_s = time.perf_counter() - prefill_started
     ttft_s = time.perf_counter() - started_all
     if prefill_callback is not None:
@@ -9979,10 +9998,7 @@ def generate_block_draft(
     )
     # Lossless greedy stays fixed M=block_size (Class A bit-identical to M=1 AR)
     # on M5+ NAX Macs unless MTPLX_BLOCK_DRAFT_WIDTH, MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH,
-    # or MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES overrides.
-    # On M1-M4 (non-NAX) Macs, M=4 stays strictly memory-BW bound while M=8
-    # crosses the SIMD ALU knee, so non-NAX defaults cleanly to static M=4 in
-    # both Lossless and S-Mode and for both greedy (T=0) and sampled (T>0).
+    # MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES or the drafter table names a width.
     # Dense (non-widened) S-Mode defaults to M=4 when depth candidates are unset
     # so 27B-class models avoid ~90 ms/rd fixed M=8 and engage small_batch_dense_verify_scope.
     env_depth_cands_on = parsed_env_cands is not None and int(spec.block_size) >= 4
@@ -9996,10 +10012,7 @@ def generate_block_draft(
         and int(spec.block_size) >= 6
         and _env_flag(_DYNAMIC_WIDTH_ENV, default=True)
     )
-    default_pin_m4 = dense_smode_default_m4 or non_nax_default_m4
-    default_pin_width: int | None = (
-        4 if default_pin_m4 else (6 if nemochonk_default_m6 else None)
-    )
+    default_pin_width = table_width or (4 if dense_smode_default_m4 else None)
     dynamic_width_on = (
         explicit_draft_width is None
         and (
@@ -10191,6 +10204,8 @@ def generate_block_draft(
             if ring is not None and row_tap is not None:
                 drafter_rt.observe(ring, row_tap, position=pos_now, sync=False)
             overlay = guard.overlay_for(tokens) if guard is not None else None
+            if controls is not None:
+                controls.catch_up(tokens)
             tok_int = _sample_single_row(
                 row_logits,
                 draft_sampler,
@@ -10199,6 +10214,7 @@ def generate_block_draft(
                 token_counts=Counter(tokens) if (penalties_active and tokens) else None,
                 presence_penalty=presence_penalty,
                 frequency_penalty=frequency_penalty,
+                controls=controls,
             )
             tokens.append(tok_int)
             if tree_active:
@@ -10693,6 +10709,7 @@ def generate_block_draft(
                                     committed_tokens=tokens,
                                     presence_penalty=presence_penalty,
                                     frequency_penalty=frequency_penalty,
+                                    controls=controls,
                                 )
                             else:
                                 p_rows = (
@@ -11644,6 +11661,7 @@ def generate_block_draft(
                                     committed_tokens=tokens,
                                     presence_penalty=presence_penalty,
                                     frequency_penalty=frequency_penalty,
+                                    controls=controls,
                                 )
                             else:
                                 outcome = _accept_verify_step(

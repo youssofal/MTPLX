@@ -1886,11 +1886,6 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
         )
     ):
         args.depth = draft_semantics.default
-        if descriptor.backend_id == "nemochonk":
-            from mtplx.nax_detect import nax_available
-
-            if nax_available():
-                args.depth = 2
     # Injected-default provenance (same contract as
     # _apply_qwen36_35b_optimized_speed_defaults): the family draft values
     # below must reach the daemon as the launch draft sampler even when the
@@ -8064,25 +8059,6 @@ def _args_smode_active(args: Any) -> bool:
     return text not in {"", "0", "false", "no", "off", "none", "lossless"}
 
 
-def _repo_id_for_drafter_ref(model_ref: str | Path | None) -> str | None:
-    if not model_ref:
-        return None
-    text = str(model_ref).strip()
-    if not text:
-        return None
-    try:
-        if Path(text).expanduser().exists():
-            return None
-    except OSError:
-        pass
-    try:
-        from mtplx.hf_loader import repo_id_from_model_ref
-
-        return repo_id_from_model_ref(text)
-    except Exception:
-        return None
-
-
 def _maybe_auto_fetch_optional_drafter(
     pack_dir: str | Path | None,
     *,
@@ -8096,70 +8072,32 @@ def _maybe_auto_fetch_optional_drafter(
     download_backend: str = "python",
     emit_stderr_note: bool = True,
 ) -> dict[str, Any] | None:
-    """Best-effort offline-safe auto-fetch of the registered optional drafter.
+    """Bring the block drafter with a freshly downloaded or forged pack, where it will be used.
 
-    Never fails or aborts a trunk pull/start: offline or Hub errors log cleanly
-    and leave native MTP active.
+    Never fails the download it belongs to. A pack already on disk without its drafter is the
+    running server's job (``mtplx/server/served_drafter.py``): it answers first and fetches then.
     """
-    if no_drafter or offline or not pack_dir:
-        return None
-    spec_norm = str(speculation or "").strip().lower().replace("_", "-")
-    if spec_norm in {"mtp", "off"}:
-        return None
-    for env_key in ("HF_HUB_OFFLINE", "MTPLX_OFFLINE"):
-        if str(os.environ.get(env_key) or "").strip().lower() in {"1", "true", "yes", "on"}:
-            return None
-    if str(os.environ.get("MTPLX_AUTO_FETCH_DRAFTER") or "").strip().lower() in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }:
+    from mtplx.drafter_choice import choose_drafter
+    from mtplx.server.served_drafter import downloads_allowed
+
+    if no_drafter or offline or not pack_dir or not downloads_allowed():
         return None
     root = Path(pack_dir).expanduser()
     if not root.is_dir():
         return None
     try:
-        from mtplx.model_updates import (
-            _detect_optional_drafter_family,
-            install_optional_drafter,
-            optional_drafter_status,
-        )
+        from mtplx.model_updates import install_optional_drafter, optional_drafter_status
 
         status = optional_drafter_status(root, repo_id=repo_id, check_hf_cache=True)
     except Exception:
         return None
-    if not status or not status.get("available"):
+    if not status or not status.get("available") or status.get("installed"):
         return status
-    if status.get("installed"):
-        return status
-    explicit_bd = spec_norm in {"block-drafter", "block", "dflash2"}
-    if not status.get("default_in_lossless") and not include_smode_only and not explicit_bd:
-        return status
-    if not explicit_bd and (not include_smode_only or status.get("family") == "nemochonk"):
-        try:
-            from mtplx.nax_detect import auto_prefers_embedded_mtp, lossless_default_dflash2_eligible
-
-            family = status.get("family") or _detect_optional_drafter_family(
-                root, repo_id=repo_id
-            )
-            eligible = (
-                not auto_prefers_embedded_mtp(family)
-                if include_smode_only
-                else lossless_default_dflash2_eligible(family)
-            )
-            if not eligible:
-                return {
-                    **status,
-                    "attempted": False,
-                    "skipped_reason": "hardware_ineligible",
-                }
-        except Exception:
-            return {
-                **status,
-                "attempted": False,
-                "skipped_reason": "hardware_ineligible",
-            }
+    choice = choose_drafter(
+        status.get("family"), speculation=speculation, s_mode=include_smode_only
+    )
+    if not choice.uses_block:
+        return {**status, "attempted": False, "skipped_reason": choice.why}
     # One quick, bounded hub round trip before the transfer: an offline,
     # firewalled, or hung-proxy Mac falls back to native MTP within <=5s
     # instead of stalling boot or walking the 8-retry download ladder.
@@ -14124,16 +14062,6 @@ def _cmd_serve_public_impl(args: Any) -> int:
                 json_output=bool(getattr(args, "json", False)),
             )
             return 1
-        if not dry_run:
-            _maybe_auto_fetch_optional_drafter(
-                runtime_model,
-                repo_id=_repo_id_for_drafter_ref(getattr(args, "model", None)),
-                include_smode_only=_args_smode_active(args),
-                no_drafter=bool(getattr(args, "no_drafter", False)),
-                offline=bool(getattr(args, "offline", False)),
-                speculation=getattr(args, "speculation", None),
-                emit_stderr_note=not quiet_json,
-            )
     inspection, gate_exit = _model_gate(
         runtime_model,
         unsafe_force_unverified=bool(getattr(args, "unsafe_force_unverified", False)),
@@ -14616,6 +14544,8 @@ def _cmd_serve_public_impl(args: Any) -> int:
         or "MTPLX_SPECULATION_MODE" not in child_env_base
     ):
         child_env_base["MTPLX_SPECULATION_MODE"] = speculation_mode
+    if bool(getattr(args, "no_drafter", False)) or bool(getattr(args, "offline", False)):
+        child_env_base["MTPLX_AUTO_FETCH_DRAFTER"] = "0"
     if speculation_mode == "block-drafter":
         child_env_base["MTPLX_SPECULATION_MODE_EXPLICIT"] = "1"
     else:
@@ -16022,25 +15952,11 @@ def _quickstart_resolve_model(
         resolve_kwargs["search_dirs"] = search_dirs
     runtime_model, resolve_error = _resolve_runtime_model_path(model, **resolve_kwargs)
     if resolve_error is None:
-        drafter_fetch = _maybe_auto_fetch_optional_drafter(
-            runtime_model,
-            repo_id=_repo_id_for_drafter_ref(model),
-            include_smode_only=include_smode_only,
-            no_drafter=no_drafter,
-            offline=offline,
-            speculation=speculation,
-            emit_stderr_note=True,
-        )
         return runtime_model, {
             "model": model,
             "runtime_model": runtime_model,
             "downloaded": False,
             "download_ref": None,
-            **(
-                {"optional_drafter": drafter_fetch}
-                if isinstance(drafter_fetch, dict) and drafter_fetch.get("attempted")
-                else {}
-            ),
         }
     if not download:
         return None, {
@@ -18766,6 +18682,8 @@ def _with_server_policy_args(
         ("paged_kv_quantization", "off"),
         # V3 runtime control knobs (INTERFACE.md §1): identical defaults across serve and start.
         ("speculation", "auto"),
+        ("no_drafter", False),
+        ("offline", False),
         ("attention_quant", "auto"),
         ("ngram_table", "ssd"),
         # The dial (mtplx/precision.py); None: the server's default, Quality.

@@ -904,7 +904,7 @@ def test_block_drafter_default_lane_active_and_near_prefix_one_copy_lease_retent
     rt = _make_bank_runtime(one_copy=True)
     rt.model_path = str(tmp_path)
 
-    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 64 << 30)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
@@ -1026,7 +1026,7 @@ def test_maybe_generate_block_draft_emits_single_completed_and_live_chunks(
     rt.model.args = SimpleNamespace(model_type="qwen4_moe")
     rt.model.language_model.args.model_type = "qwen4_moe"
     rt.contract = SimpleNamespace(hidden_variant="post_norm", mtp_position_mode="cache")
-    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 64 << 30)
     monkeypatch.setattr("mtplx.block_draft.load_or_cached_block_drafter", lambda r, p: drafter_rt)
 
     events: list[dict[str, Any]] = []
@@ -1067,7 +1067,7 @@ def test_store_retokenized_history_snapshot_passes_trunk_only_for_block_drafter(
 
     rt = _make_bank_runtime(one_copy=False)
     rt.model_path = str(tmp_path)
-    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 64 << 30)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
@@ -1152,7 +1152,7 @@ def test_p1_1_trunk_only_suffix_advance_clears_stale_committed_mtp_cache(
     rt = _make_bank_runtime(one_copy=False)
     rt.model_path = str(tmp_path)
     rt.make_mtp_cache = lambda: [_DummyKVCache(0)]
-    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 64 << 30)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
@@ -1349,7 +1349,7 @@ def test_p1_2_block_draft_admission_credits_60k_trunk_lease_and_admits(
 
     rt = _make_bank_runtime(one_copy=True)
     rt.model_path = str(tmp_path)
-    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 64 << 30)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
@@ -1900,8 +1900,8 @@ def test_p1_6_postcommit_smode_enum_and_generation_mode_32gb_bare_speed(
 
     rt = _make_bank_runtime(one_copy=False)
     rt.model_path = str(tmp_path)
-    # Simulate 32 GiB Mac: Lossless default DFlash2 is INELIGIBLE (<36 GiB floor).
-    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: False)
+    # On a 32 GiB Mac this model drafts with its own heads (the block drafter needs 36).
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 32 << 30)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
 
@@ -2116,7 +2116,7 @@ def _make_64gb_qwen4_admission_env(
     rt = _make_bank_runtime(one_copy=True)
     rt.model_path = str(tmp_path)
     rt.make_mtp_cache = lambda: [_DummyKVCache(0)]
-    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 64 << 30)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
