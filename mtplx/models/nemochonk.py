@@ -47,6 +47,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.base import BaseModelArgs
 
+from mtplx import moe_sorted_gather
 from mtplx.kernels import nemochonk_trunk
 from mtplx.quant_hadamard import (
     HadamardRotatedQuantizedLinear,
@@ -3191,7 +3192,7 @@ class NemoChonkSwitchLinear(nn.Module):
                 sorted_indices=sorted_indices,
             )
         biases = self.get("biases") if self.mode == "affine" else None
-        return mx.gather_qmm(
+        return moe_sorted_gather.gather_qmm(
             x,
             self.weight,
             self.scales,

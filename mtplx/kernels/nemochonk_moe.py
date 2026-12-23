@@ -28,7 +28,7 @@ from typing import Optional
 
 import mlx.core as mx
 
-from mtplx import nax_detect
+from mtplx import moe_sorted_gather, nax_detect
 
 __all__ = [
     "clamped_relu2_metal",
@@ -979,7 +979,7 @@ def _moe_mxfp4_gather_qmm_forward(
         inv_order = mx.argsort(order)
         sorted_ids = flat_ids[order]
         row_map = (order // top_k).astype(mx.uint32)
-        h1 = mx.gather_qmm(
+        h1 = moe_sorted_gather.gather_qmm(
             z_2d[:, None, None, :],
             w1_u32,
             w1_sc,
@@ -995,7 +995,7 @@ def _moe_mxfp4_gather_qmm_forward(
         act = _clamped_relu2_dispatch(
             h1, clamp_scale=clamp_scale, round_clamped_io=round_clamped_io, on_gpu=on_gpu
         )
-        h2_sorted = mx.gather_qmm(
+        h2_sorted = moe_sorted_gather.gather_qmm(
             act,
             w2_u32,
             w2_sc,
