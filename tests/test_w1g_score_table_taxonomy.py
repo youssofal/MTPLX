@@ -92,6 +92,8 @@ def test_compile_lifecycle_counters_do_not_void_candidate() -> None:
             "native_site:verifying": 3,
             "warming": 2,
             "native_site:warming": 1,
+            "native_site:accept:key_new": 1,
+            "native_site:accept:recording": 2,
             "block_draft_propose_compiled": 19,
             "block_draft_verify_compiled": 19,
             # 42 site lifecycle events total -> 54 <= 84 and 54/10000 = 0.54% <= 5%
@@ -167,6 +169,7 @@ def test_conditional_lifecycle_counters_void_when_unbounded() -> None:
         "native_site:resting",
         "refused",
         "native_site:refused:signature_unstable",
+        "native_site:accept:refused:signature_unstable",
         "refused:layout_mismatch",
         "signature_unstable",
         "state_shared",

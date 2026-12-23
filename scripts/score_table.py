@@ -47,17 +47,9 @@ LENGTH_NORM_DIFF_RATIO = 0.10
 # true fallback declines. Unrecognized positive counters fail closed as true
 # fallbacks so new fallback reasons can never hide silently.
 SITE_LIFECYCLE_BASE_KEYS = frozenset({"key_new", "recording", "verifying", "warming"})
+# "accept:" is the acceptance behind a check of Mistral 5 Nano, a program of its own.
 COMPILE_LIFECYCLE_EXACT_KEYS = frozenset(
-    {
-        "key_new",
-        "native_site:key_new",
-        "recording",
-        "native_site:recording",
-        "verifying",
-        "native_site:verifying",
-        "warming",
-        "native_site:warming",
-    }
+    prefix + name for prefix in ("", "native_site:", "native_site:accept:") for name in SITE_LIFECYCLE_BASE_KEYS
 )
 TRUE_FALLBACK_EXACT_KEYS = frozenset(
     {
