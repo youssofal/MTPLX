@@ -13,7 +13,8 @@ Here the rows share one walk over the weights.  Each row keeps the one-row
 product's own arithmetic, lane for lane and in the same order of sums, so
 every bit equals what the library gives on these GPUs today (and what plain
 one-token decode gives).  ``proven`` checks that on the running GPU before the
-first use; a class of product that does not match stays with the library.
+first use; a class of product that does not match stays with the library, with a
+warning, and ``/health`` and every request row name it.
 
 The kernel is written for these chips.  A code becomes a half by placing it
 under the exponent of 1024, two codes per integer step, because an M1 runs an
@@ -43,9 +44,14 @@ import mlx.core as mx
 
 from mtplx import nax_detect
 from mtplx.attention_context import current_attention_phase
+from mtplx.kernels import launch_cuts
 
 log = logging.getLogger(__name__)
 
+SWITCH = "MTPLX_OLDER_GPU_KERNELS"
+#: Its name among the launch cuts.  ``install`` registers it, so a Mac from M3 on never lists it.
+CUT = "one_read_rows"
+_NAME = "mtplx_one_read_rows_"
 #: Rows that share one walk.  More rows run as walks of this many.
 CHUNK = 4
 #: The widest draft check served.
@@ -187,11 +193,11 @@ def library_repeats_reads() -> bool:
     """True on GPU generations 13 and 14 (M1, M2), where the library decodes the weights once per row.
 
     ``MLX_METAL_GPU_ARCH=applegpu_g13s`` rehearses it on a newer Mac, the library's own choice included.
-    ``MTPLX_OLDER_GPU_KERNELS=0`` turns this and ``hc_read_older_gpus`` off, so an owner of such a Mac can time
-    both ways with ``scripts/older_mac_check.py``.
+    ``SWITCH=0`` turns this and ``hc_read_older_gpus`` off, so an owner of such a Mac can time both ways with
+    ``scripts/older_mac_check.py``.
     """
 
-    return os.environ.get("MTPLX_OLDER_GPU_KERNELS", "1").strip() != "0" and _generation() in (13, 14)
+    return _generation() in (13, 14) and os.environ.get(SWITCH, "1").strip() != "0"
 
 
 def _library_rows(k: int, n: int) -> int:
@@ -233,7 +239,7 @@ def walk(
 @lru_cache(maxsize=None)
 def _kernel(bits: int, group: int, k: int, n: int, lane: int, rows: int):
     return mx.fast.metal_kernel(
-        name=f"mtplx_one_read_rows_b{bits}g{group}_{k}x{n}_l{lane}_r{rows}",
+        name=f"{_NAME}b{bits}g{group}_{k}x{n}_l{lane}_r{rows}",
         input_names=["x", "w", "s", "b"],
         output_names=["y"],
         header=HEADER,
@@ -263,20 +269,32 @@ def product(x: mx.array, w: mx.array, scales: mx.array, biases: mx.array, *, bit
 # ------------------------------------------------------------------ the check on this GPU
 
 _LIBRARY = mx.quantized_matmul
-_PROVEN: dict[tuple, bool] = {}
+#: Class of product -> None when its bits are the library's here, else why the library serves it.
+_PROVEN: dict[tuple, str | None] = {}
 _SERVED = {"products": 0}
 
 
-def _same_bits(bits: int, group: int, fast: bool, dtype: mx.Dtype) -> bool:
+def _differs(bits: int, group: int, fast: bool, dtype: mx.Dtype) -> str | None:
+    """None when random rows and sharp rows (which show another order of sums) give the library's one-row bits."""
+
+    from mtplx.kernels.expert_block import products  # it builds on this module
+    from mtplx.kernels.expert_block.geometry import Packing, Product
+
     k, n, rows = 1024, 64 if fast else 60, CHUNK + 1
     keys = mx.random.split(mx.random.key(97 * bits + group), 4)
     w = mx.random.randint(0, 2**32 - 1, (n, k * bits // 32), dtype=mx.uint32, key=keys[0])
     s = (mx.random.normal((n, k // group), key=keys[1]) * 0.01).astype(dtype)
     b = (mx.random.normal((n, k // group), key=keys[2]) * 0.1).astype(dtype)
-    x = mx.contiguous(mx.random.normal((rows, k), key=keys[3]).astype(dtype))
-    one = [_LIBRARY(x[r : r + 1], w, s, b, transpose=True, group_size=group, bits=bits) for r in range(rows)]
-    mine = product(x, w, s, b, bits=bits, group=group)
-    return bool(mx.array_equal(mine.view(mx.uint16), mx.concatenate(one).view(mx.uint16)).item())
+    random = mx.random.normal((rows, k), key=keys[3]).astype(dtype)
+    sharp = products.sharp_rows((w, s, b), Product(k, n, Packing(group, bits)), dtype, rows, 97 * bits + group)
+    for kind, x in (("random", random), ("sharp", sharp)):
+        if x is None:
+            return "no sharp row could be made"
+        x = mx.contiguous(x)
+        one = [_LIBRARY(x[r : r + 1], w, s, b, transpose=True, group_size=group, bits=bits) for r in range(rows)]
+        if not launch_cuts.bits_equal(product(x, w, s, b, bits=bits, group=group), mx.concatenate(one)):
+            return f"{kind} rows give other bits than the library"
+    return None
 
 
 def proven(bits: int, group: int, fast: bool, dtype: mx.Dtype) -> bool:
@@ -285,20 +303,21 @@ def proven(bits: int, group: int, fast: bool, dtype: mx.Dtype) -> bool:
     key = (bits, group, fast, dtype)
     if key not in _PROVEN:
         try:
-            _PROVEN[key] = _same_bits(*key)
+            why = _differs(*key)
         except Exception as exc:  # noqa: BLE001 - a kernel that cannot be built leaves the library serving
-            _PROVEN[key] = False
-            log.warning("[one-read-rows] %s-bit g%s %s: %s", bits, group, dtype, exc)
-        if not _PROVEN[key]:
-            log.warning("[one-read-rows] %s-bit g%s %s fast=%s stays with the library", bits, group, dtype, fast)
-    return _PROVEN[key]
+            why = f"{type(exc).__name__}: {exc}"
+        _PROVEN[key] = why and f"{bits}-bit g{group} {str(dtype).rpartition('.')[2]}{'' if fast else ', uneven size'}: {why}"
+        launch_cuts.model_verdict(CUT, _PROVEN[key])
+        if why:
+            log.warning("[one-read-rows] refused, so a check reads these weights once per row: %s", _PROVEN[key])
+    return _PROVEN[key] is None
 
 
 def serves(bits: int, group: int, k: int, n: int, dtype: mx.Dtype) -> bool:
     """True when several rows of this product should share one read here."""
 
     lane = lanes(bits, k, n)
-    if not lane or group not in _GROUPS or k % group or dtype not in _DTYPES or not library_repeats_reads():
+    if not lane or group not in _GROUPS or k % group or dtype not in _DTYPES or not launch_cuts.requested(CUT):
         return False
     return proven(bits, group, lane == 64 // bits, dtype)
 
@@ -330,20 +349,22 @@ def install() -> bool:
     global _LIBRARY
     if not library_repeats_reads():
         return False
-    if _SERVED.get("installed") is None:
-        _SERVED["installed"] = 1
+    if CUT not in launch_cuts.CUTS:
+        launch_cuts.register(
+            CUT, "A", "M1 and M2: a check of several rows reads the weights once, not once per row", None, replay_markers=(_NAME,)
+        )
         _LIBRARY = mx.quantized_matmul
         mx.quantized_matmul = _quantized_matmul
-        log.info("[one-read-rows] on: a check of several rows reads the weights once (the library reads them per row)")
     return True
 
 
 def report() -> dict[str, Any]:
-    """What is served here, for ``/health`` and the older-Mac check."""
+    """What is served here, for the request rows. Empty from M3 on, where nothing is installed."""
 
+    if CUT not in launch_cuts.CUTS:
+        return {}
     return {
-        "on": _SERVED.get("installed") is not None,
         "products": _SERVED["products"],
-        "proven": sum(_PROVEN.values()),
-        "refused": [f"b{b}g{g} fast={f} {d}" for (b, g, f, d), ok in _PROVEN.items() if not ok],
+        "proven": sum(why is None for why in _PROVEN.values()),
+        "refused": [why for why in _PROVEN.values() if why],
     }

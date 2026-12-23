@@ -23057,6 +23057,16 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     except Exception:
         pass
     try:
+        # M1 and M2: a class of product this GPU refused is read once per row in every check of this request.
+        from ..kernels.one_read_rows import report as _one_read_rows
+
+        if one_read := _one_read_rows():
+            record["one_read_rows"] = one_read
+            if refused := len(one_read["refused"]):
+                record["decline_counters"] = {**(record.get("decline_counters") or {}), "one_read_rows_refused": refused}
+    except Exception:
+        pass
+    try:
         # Prefill kernel routes: prefer the generation's exact per-request delta
         # when supplied so concurrent cancellations cannot steal another
         # request's GDN calls. For partial cancel/error rows lacking a delta,

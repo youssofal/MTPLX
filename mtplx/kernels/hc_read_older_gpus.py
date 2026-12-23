@@ -136,9 +136,9 @@ _UP = r"""
 
 
 def serves(hc: int, width: int, lowrank: int) -> bool:
-    """M1 and M2, for the published shape family: four streams, tiles that divide every side."""
+    """M1 and M2, for four streams.  A lane adds eight columns at a time (the 35B's rank is 256, Flash-Next's 320)."""
 
-    return one_read_rows.library_repeats_reads() and hc == 4 and width % 256 == 0 and lowrank % 256 == 0
+    return one_read_rows.library_repeats_reads() and hc == 4 and width % 8 == 0 and lowrank % 8 == 0
 
 
 @lru_cache(maxsize=None)
