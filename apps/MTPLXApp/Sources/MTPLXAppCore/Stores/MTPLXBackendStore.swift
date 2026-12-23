@@ -5396,11 +5396,11 @@ public final class MTPLXBackendStore: ObservableObject {
         case .ready:
             return false
         case .installed(let installedPath):
-            var next = configuration
-            if next.model != installedPath {
-                next.model = installedPath
-                self.configuration = next
-                try? persistConfiguration(next)
+            // Settings may have changed while the files were read: move the
+            // model alone, and only if it is still the one that was asked.
+            if configuration.model != installedPath, self.configuration.model == configuration.model {
+                self.configuration.model = installedPath
+                try? persistConfiguration(self.configuration)
             }
             return false
         case .missing(let missing):
