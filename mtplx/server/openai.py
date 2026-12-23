@@ -17403,6 +17403,28 @@ def _compact_threshold_chars(env_name: str, legacy_default: int) -> int | None:
     return None
 
 
+def _tool_results_may_be_compacted() -> bool:
+    """Whether any content compactor can run (see _compact_threshold_chars).
+
+    In the default posture none can: no tool result changes, so the
+    transcript pass does not have to parse every old call and result to find
+    out, on every request of a long chat.
+    """
+    mode = _agent_rewrites_mode()
+    return mode == "on" or (
+        mode == "default"
+        and any(
+            _env_int_optional(name) is not None
+            for name in (
+                "MTPLX_TOOL_RESULT_COMPACT_THRESHOLD_CHARS",
+                "MTPLX_ACTIVE_TOOL_RESULT_COMPACT_THRESHOLD_CHARS",
+                "MTPLX_ACTIVE_READ_COMPACT_THRESHOLD_CHARS",
+                "MTPLX_ACTIVE_READ_INSPECTION_COMPACT_THRESHOLD_CHARS",
+            )
+        )
+    )
+
+
 def _repeated_timeout_compaction_enabled() -> bool:
     return _agent_steering_enabled()
 
@@ -18817,6 +18839,8 @@ def _canonicalize_agent_transcript(
         )
     if tools_active:
         source_messages = canonical
+        steering = _agent_steering_enabled()
+        may_compact = _tool_results_may_be_compacted()
         # OpenCode can feed back very large grep/read results. Old raw outputs
         # punish every follow-up, while huge current full-file reads punish
         # multi-tool exploration loops before a final answer exists. Keep
@@ -18829,7 +18853,7 @@ def _canonicalize_agent_transcript(
             _last_user_text(source_messages)
         )
         tool_calls_by_id: dict[str, tuple[str, str, str]] = {}
-        for message in source_messages:
+        for message in source_messages if may_compact else ():
             if str(message.role).lower() != "assistant" or not message.tool_calls:
                 continue
             for tool_call in message.tool_calls:
@@ -18863,7 +18887,9 @@ def _canonicalize_agent_transcript(
         # and use fixed budgets; only the active zone (>= latest assistant
         # step) may use the per-request classification and count-scaled
         # budgets, because it re-prefills anyway.
-        segment_inspection = _segment_inspection_flags(source_messages)
+        segment_inspection = (
+            _segment_inspection_flags(source_messages) if may_compact else []
+        )
         canonical = []
         for index, message in enumerate(source_messages):
             role = str(message.role).lower()
@@ -18875,7 +18901,7 @@ def _canonicalize_agent_transcript(
                 if _message_declares_aborted_assistant_turn(message):
                     stats.skipped_aborted_assistant_messages += 1
                     continue
-                if _agent_steering_enabled() and _looks_like_orphan_chitchat_assistant_turn(
+                if steering and _looks_like_orphan_chitchat_assistant_turn(
                     source_messages, index
                 ):
                     stats.skipped_orphan_chitchat_assistant_messages += 1
@@ -18888,15 +18914,12 @@ def _canonicalize_agent_transcript(
                         # (#282); the managed-client strip flag (OpenCode)
                         # keeps its tuned lane behavior in every mode.
                         (
-                            (
-                                _agent_steering_enabled()
-                                and segment_inspection[index]
-                            )
+                            (steering and segment_inspection[index])
                             or strip_tool_call_preamble_text
                         )
                         if historical
                         else (
-                            (_agent_steering_enabled() and inspection_request)
+                            (steering and inspection_request)
                             or strip_tool_call_preamble_text
                         )
                     )
@@ -18905,7 +18928,7 @@ def _canonicalize_agent_transcript(
                     stats.stripped_tool_preamble_chars += len(content)
                     message = _copy_chat_message(message, content="")
                     content = ""
-                if not message.tool_calls and _agent_steering_enabled():
+                if not message.tool_calls and steering:
                     # Content-heuristic assistant drops are legacy rewrites
                     # (#282): a client-authored message is never discarded on
                     # a text sniff unless MTPLX_AGENT_REWRITES=on.
@@ -18922,7 +18945,7 @@ def _canonicalize_agent_transcript(
                         stats.skipped_stalled_agent_preamble_messages += 1
                         stats.skipped_stalled_agent_preamble_chars += len(content)
                         continue
-            if role == "tool":
+            if role == "tool" and may_compact:
                 text = _content_to_text(message.content)
                 tool_call_id = str(
                     message.tool_call_id
