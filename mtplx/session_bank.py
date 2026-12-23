@@ -321,7 +321,9 @@ def _infer_qsa_payload_kv_layout(
         qsa_layers = [
             entry
             for entry in cache
-            if entry is not None and hasattr(entry, "kv_i8") and hasattr(entry, "raw_keys")
+            # A chat that lives in a group's page pool has them too, and asking would copy it out.
+            if entry is not None and hasattr(entry, "kv_i8")
+            and (hasattr(type(entry), "bring_home") or hasattr(entry, "raw_keys"))
         ]
         if qsa_layers:
             packed = sum(
@@ -2047,10 +2049,15 @@ def _lease_view_snapshot(
         return None
     if anchor is not False and not _snapshot_structurally_valid(anchor[1], cache):
         return None
+    # A chat that still lives in a group's page pool lends its pages; the others give views.
+    lent = {i: layer for i, layer in enumerate(cache) if hasattr(type(layer), "lend_to")}
     try:
-        snapshot = snapshot_cache_lazy_hybrid(cache)
+        snapshot = snapshot_cache_lazy_hybrid([None if i in lent else layer for i, layer in enumerate(cache)])
     except RuntimeError:
         return None
+    if lent:
+        states = tuple(lent.get(i, state) for i, state in enumerate(snapshot.states))
+        snapshot = CacheSnapshot(states=states, meta_states=snapshot.meta_states)
     if anchor is not False:
         states = tuple(
             anchored if anchored is not None else state

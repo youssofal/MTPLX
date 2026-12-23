@@ -688,7 +688,7 @@ def test_w2a5_r1_yielded_dense_cow_handoff_respects_tight_budget_and_advances() 
             for entry in c:
                 if entry is None:
                     continue
-                if bool(getattr(entry, "_cow_parked_tail_only", False)):
+                if getattr(entry, "_cow_parked_tail_only", False) or hasattr(entry, "_pool") or hasattr(entry, "_came_back"):
                     break
                 pages = getattr(entry, "_cow_prefix_pages", None)
                 if pages:
@@ -1072,7 +1072,7 @@ def test_w2a5_r2_single_slot_image_followup_respects_dense_cow_handoff_budget() 
             for entry in c:
                 if entry is None:
                     continue
-                if bool(getattr(entry, "_cow_parked_tail_only", False)):
+                if getattr(entry, "_cow_parked_tail_only", False) or hasattr(entry, "_pool") or hasattr(entry, "_came_back"):
                     break
                 pages = getattr(entry, "_cow_prefix_pages", None)
                 if pages:
@@ -1497,7 +1497,7 @@ def test_w2a5_r3_staggered_admission_accounts_for_retained_extra_dense_cow_copie
             for entry in c:
                 if entry is None:
                     continue
-                if bool(getattr(entry, "_cow_parked_tail_only", False)):
+                if getattr(entry, "_cow_parked_tail_only", False) or hasattr(entry, "_pool") or hasattr(entry, "_came_back"):
                     break
                 pages = getattr(entry, "_cow_prefix_pages", None)
                 if pages:
