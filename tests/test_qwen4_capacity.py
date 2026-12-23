@@ -404,10 +404,9 @@ def test_repeated_solo_reads_repay_decode_then_allow_one_waiting_prompt(read_s):
         calls.clear()
         before = active.tokens_generated
         assert _maybe_yield_serial_to_v3_step(state, prefill_elapsed_s=read_s)
-        assert calls[0] == "decode" and active.tokens_generated > before
-        assert calls.count("cold") + calls.count("tool") <= 1
+        assert calls[0] == calls[-1] == "decode" and active.tokens_generated > before
+        assert calls.count("decode") <= 2 and calls.count("cold") <= 1
     assert tool.prompt_tokens_done == 64 and cold.prompt_tokens_done >= 512
-    assert cold.prompt_tokens_done < cold.prompt_len
 
 
 def test_tool_append_gets_one_restore_opportunity_then_obeys_actual_remainder():
@@ -595,7 +594,6 @@ def _flash_8192_sched(live_limit_box):
         hooks=hooks,
         clock=clock,
         prefill_chunk_tokens=16_384,
-        active_decode_prefill_chunk_tokens=16_384,
     )
     funded = sched.submit(V3RequestSpec(request_id="funded", prompt_ids=[1] * 6203, max_tokens=1200, verify_width=4))
     growing = sched.submit(V3RequestSpec(request_id="growing", prompt_ids=[2] * 8041, max_tokens=380, verify_width=4))
@@ -733,7 +731,6 @@ def test_drain_unguarded_rotation_and_no_proactive_prefill_promotion():
     sched_g, _ = _unit_qwen4_scheduler(
         guard=lambda peak, _s: peak <= limit,
         prefill_chunk_tokens=512,
-        active_decode_prefill_chunk_tokens=512,
     )
     dec = sched_g.submit(V3RequestSpec(request_id="dec", prompt_ids=[1] * 8185, max_tokens=200, verify_width=4))
     _start_merged_decode(sched_g)
@@ -741,6 +738,7 @@ def test_drain_unguarded_rotation_and_no_proactive_prefill_promotion():
     assert sched_g._admit_waiting() and sched_g._run_one_prefill_chunk()
     assert pref.phase == RequestPhase.PREFILLING
     limit = 34_000
+    sched_g._round_due.add("group")
     assert sched_g.step() and sched_g._draining is dec
     for _ in range(_QWEN4_DRAIN_TURN_ROUNDS + 2):
         assert sched_g.step() and sched_g._draining is dec

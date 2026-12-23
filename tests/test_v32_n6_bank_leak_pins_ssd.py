@@ -29,6 +29,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx.cache_bank import cold_tier as ct
 from mtplx.cache_bank.codec import (
     ColdEncodeInterrupted,
@@ -3013,6 +3014,9 @@ def test_r2_p3_exact_logical_kv_offset_validation_qwen4_prefill_driver(
 
         def make_mtp_cache(self):
             return []
+
+        def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+            return read_in_one_go(self, x, cache, input_embeddings)
 
         def __call__(self, x, cache=None, **_kwargs):
             observed["first_token_id"] = int(x[0, 0].item())

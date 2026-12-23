@@ -23,6 +23,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx import memory_plan as mp
 from mtplx.batching.mtp_group_planner import (
     PARK_MAX_STEPS,
@@ -1923,6 +1924,9 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
         def make_mtp_cache(self) -> list[Any]:
             return [QSACache(4)]
 
+        def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+            return read_in_one_go(self, x, cache, input_embeddings)
+
         def __call__(self, x: mx.array, cache: list[Any]) -> mx.array:
             q = cache[0]
             b_sz, t = int(x.shape[0]), int(x.shape[1])
@@ -2616,7 +2620,6 @@ def test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge()
     cfg = V3SchedulerConfig(
         max_lanes=16,
         prefill_chunk_tokens=300,
-        active_decode_prefill_chunk_tokens=300,
         total_kv_budget_bytes=64 << 30,
         kv_bytes_per_token=2048,
         enable_prefix_coalescing=True,

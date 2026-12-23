@@ -32,6 +32,7 @@ import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.admission import Qwen4BatchCapacity, Qwen4PagedCapacity
 from mtplx.batching.cow_prefix import CowPrefixStore, CowSlotView, PrefixIdentityKey
 from mtplx.batching.mtp_group_planner import cohort_size_bucket
@@ -538,6 +539,9 @@ class _MiniQwen4CowModel:
         rec[1] = mx.zeros((1, 4, 8, 8), dtype=mx.float32)
         return [QSACache(compress_ratio=4), rec]
 
+    def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+        return read_in_one_go(self, x, cache, input_embeddings)
+
     def __call__(self, x: mx.array, cache: list[Any], input_embeddings: Any = None) -> mx.array:
         qsa = cache[0]
         rec = cache[1]
@@ -590,7 +594,6 @@ def test_cow_shared_prefix_600_unmaterialized_suffix_tokens_and_isolation() -> N
     cfg = V3SchedulerConfig(
         max_lanes=8,
         prefill_chunk_tokens=300,  # forces 2 chunks across the 600-token suffix!
-        active_decode_prefill_chunk_tokens=300,
         total_kv_budget_bytes=32 * GIB,
         enable_cow_prefix=True,
         enable_prefix_coalescing=True,
@@ -1087,7 +1090,6 @@ def _make_mini_driver_env(
     cfg = V3SchedulerConfig(
         max_lanes=8,
         prefill_chunk_tokens=300,
-        active_decode_prefill_chunk_tokens=300,
         total_kv_budget_bytes=total_kv_budget_bytes,
         enable_cow_prefix=True,
         enable_prefix_coalescing=True,
@@ -1607,6 +1609,9 @@ def test_r2_p0_1_staggered_ar_join_and_cancel_shrink_layout_pricing_parity() -> 
         def make_cache(self) -> list[Any]:
             return [QSACache(4)]
 
+        def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+            return read_in_one_go(self, x, cache, input_embeddings)
+
         def __call__(self, x: mx.array, cache: list[Any]) -> mx.array:
             q = cache[0]
             if isinstance(q, BatchedQSACache):
@@ -1807,6 +1812,9 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
         def make_cache(self) -> list[Any]:
             return [QSACache(4)]
 
+        def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+            return read_in_one_go(self, x, cache, input_embeddings)
+
         def __call__(self, x: mx.array, cache: list[Any]) -> mx.array:
             q = cache[0]
             if isinstance(q, BatchedQSACache):
@@ -1827,10 +1835,12 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
             return mx.broadcast_to(mx.array([0.0, 0.0, 1.0, 0.0]), (*x.shape, 4))
 
     def _setup(
-        *, allow_fn: Any = None, budget_override: int | None = None
+        *, allow_fn: Any = None, budget_override: int | None = None, chunk: int | None = None
     ) -> tuple[V3ContinuousScheduler, _Qwen4BatchedExecutionDriver, Qwen4PagedCapacity, list[tuple[int, str]]]:
         guard_calls: list[tuple[int, str]] = []
         run_scfg = scfg if budget_override is None else dc_replace(scfg, total_kv_budget_bytes=budget_override)
+        if chunk is not None:
+            run_scfg = dc_replace(run_scfg, prefill_chunk_tokens=chunk)
 
         def _fits(peak: int, slot: Any) -> bool:
             guard_calls.append((int(peak), str(slot.request_id)))
@@ -1984,7 +1994,7 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
     r3_rect_23 = 2 * r3_lanes_23 * 38_912 * cap_sym.bytes_per_row + r3_lanes_23 * cap_sym.fixed_bytes
     r3_budget = r3_rect_23 + cap_sym.fixed_bytes + 4096 * cap_sym.bytes_per_row
     for exit_mode in ("cancel", "one_token"):
-        s3, dr3, cap3, _ = _setup(budget_override=r3_budget)
+        s3, dr3, cap3, _ = _setup(budget_override=r3_budget, chunk=1024)
         for j in range(23):
             _submit(s3, j, 38_720 if j == 0 else 4096, j == 0)
             _advance(s3, dr3, j + 1)

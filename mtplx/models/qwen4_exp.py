@@ -70,6 +70,7 @@ from mlx_lm.models.qwen3_next import (
 from mtplx import moe_sorted_gather, nax_detect
 from mtplx.backends import fences as _fences
 from mtplx.attention_context import current_attention_phase
+from mtplx.batching.layer_slices import LayerSlices, current_slices, run_to_end
 from mtplx.compile_state import compiled_step_body, in_compiled_step_body
 from mtplx.kernels import hc_verify_read
 from mtplx.kernels.launch_cuts import traced_body as _launch_cuts_traced_body
@@ -16506,10 +16507,24 @@ class Qwen4ExpTextModel(nn.Module):
         return take_boundary_captures(cache)
 
     def __call__(self, inputs, cache=None, input_embeddings=None, taps=None):
+        return run_to_end(self.forward_steps(inputs, cache, input_embeddings, taps))
+
+    def forward_steps(self, inputs, cache=None, input_embeddings=None, taps=None):
+        """The forward as a generator. It yields only where ``LayerSlices`` pauses a prompt read."""
+
         if qwen4_opdiet_enabled("rope"):
             with _rope_table_scope():
-                return self._forward(inputs, cache, input_embeddings, taps)
-        return self._forward(inputs, cache, input_embeddings, taps)
+                return (yield from self._forward(inputs, cache, input_embeddings, taps))
+        return (yield from self._forward(inputs, cache, input_embeddings, taps))
+
+    def _prompt_slices(self, rows: int) -> LayerSlices | None:
+        """The pauses asked of this forward, or None: only prompt reads pause."""
+
+        slices = current_slices()
+        if slices is None or current_attention_phase() != "prefill" or in_compiled_step_body():
+            return None
+        slices.begin(rows, [layer.is_linear for layer in self.layers])
+        return slices
 
     def _maybe_extend_hc_batched_verify(self, dtype: Any, total_rows: int) -> None:
         if (
@@ -16616,6 +16631,7 @@ class Qwen4ExpTextModel(nn.Module):
                 )
                 last = len(self.layers) - 1
                 total_rows = int(h.shape[0]) * int(h.shape[1])
+                slices = self._prompt_slices(total_rows)
                 defer_active = (
                     _deferred_combine_enabled()
                     and _is_gpu_metal_context()
@@ -16653,7 +16669,8 @@ class Qwen4ExpTextModel(nn.Module):
                         and getattr(next_layer, "ple", None) is not None
                     )
                     capture_needed = taps is not None and index in taps
-                    midloop_flush = bool(
+                    pause = slices is not None and slices.ends_at(index)
+                    midloop_flush = pause or bool(
                         midloop and index < last and (index + 1) % midloop == 0
                     )
                     layer_is_base = _layer_supports_deferred_combine(layer)
@@ -16729,7 +16746,12 @@ class Qwen4ExpTextModel(nn.Module):
                         )
                         if not next_can_reuse:
                             taps[index] = h
-                    if midloop_flush:
+                    if pause:
+                        mx.eval(h, *_midloop_state_arrays(cache[slices.first : index + 1]))
+                        slices.close()
+                        yield
+                        slices.reopen()
+                    elif midloop_flush:
                         flush_fn = mx.eval if midloop_sync else mx.async_eval
                         flush_fn(
                             h, *_midloop_state_arrays(cache[index + 1 - midloop : index + 1])
@@ -16758,11 +16780,14 @@ class Qwen4ExpTextModel(nn.Module):
         spans: Sequence[tuple[int, int] | PackedPrefillSpan],
         caches: Sequence[Sequence[Any]],
     ) -> mx.array:
-        """Concatenated multi-request prefill returning pre-mixer widened stream ``[1, T_total, hc*H]``."""
+        """Concatenated multi-request prefill returning pre-mixer widened stream ``[1, T_total, hc*H]``.
+
+        A generator, like ``forward_steps``.
+        """
         if qwen4_opdiet_enabled("rope"):
             with _rope_table_scope():
-                return self._forward_packed_prefill(token_ids_1d, spans, caches)
-        return self._forward_packed_prefill(token_ids_1d, spans, caches)
+                return (yield from self._forward_packed_prefill(token_ids_1d, spans, caches))
+        return (yield from self._forward_packed_prefill(token_ids_1d, spans, caches))
 
     def _forward_packed_prefill(
         self,
@@ -16805,6 +16830,7 @@ class Qwen4ExpTextModel(nn.Module):
             midloop and _prefill_midloop_sync_required(kv_offset=max_kv_offset)
         )
         last = n_layers - 1
+        slices = self._prompt_slices(t_total)
         defer_active = (
             _deferred_combine_enabled()
             and _is_gpu_metal_context()
@@ -16825,7 +16851,10 @@ class Qwen4ExpTextModel(nn.Module):
             next_has_ple = (
                 next_layer is not None and getattr(next_layer, "ple", None) is not None
             )
-            midloop_flush = bool(midloop and index < last and (index + 1) % midloop == 0)
+            pause = slices is not None and slices.ends_at(index)
+            midloop_flush = pause or bool(
+                midloop and index < last and (index + 1) % midloop == 0
+            )
             layer_is_base = _layer_supports_deferred_combine(layer)
             can_defer = (
                 defer_active
@@ -16849,11 +16878,17 @@ class Qwen4ExpTextModel(nn.Module):
             else:
                 h, pending = out_l, None
             if midloop_flush:
-                flush_fn = mx.eval if midloop_sync else mx.async_eval
+                first = slices.first if pause else index + 1 - midloop
                 state_arrs: list[Any] = []
                 for c in caches:
-                    state_arrs.extend(_midloop_state_arrays(c[index + 1 - midloop : index + 1]))
-                flush_fn(h, *state_arrs)
+                    state_arrs.extend(_midloop_state_arrays(c[first : index + 1]))
+                if pause:
+                    mx.eval(h, *state_arrs)
+                    slices.close()
+                    yield
+                    slices.reopen()
+                else:
+                    (mx.eval if midloop_sync else mx.async_eval)(h, *state_arrs)
         if pending is not None:
             h = _hyper_residual_write(h, *pending)
             pending = None
@@ -17696,6 +17731,18 @@ class TextModel(nn.Module):
         # away 128 times per 262K cold prefill — the #393 audit receipt).
         # taps: see Qwen4ExpTextModel._forward.
         out = self.model(inputs, cache, input_embeddings, taps=taps)
+        return self._head(out, return_hidden, emit_logits, logits_keep)
+
+    def read_steps(self, inputs, cache, *, input_embeddings=None, emit_logits: bool = True):
+        """Read one prompt chunk, pausing where ``LayerSlices`` says.
+
+        Generator form of ``__call__``. Returns the last row's logits, or None for a chunk
+        that only fills the cache.
+        """
+        out = yield from self.model.forward_steps(inputs, cache, input_embeddings)
+        return self._head(out, False, emit_logits, 1)
+
+    def _head(self, out, return_hidden: bool, emit_logits: bool, logits_keep: int):
         if not emit_logits:
             return (None, self.model._last_widened) if return_hidden else None
         if logits_keep:
@@ -17724,7 +17771,7 @@ class TextModel(nn.Module):
     ):
         """Packed multi-request prefill computing LM-head logits ONLY on final-chunk spans.
 
-        Returns ``logits_by_span`` (list of ``[1, 1, V]`` or ``None`` for non-final spans),
+        A generator: it pauses where ``LayerSlices`` says and returns ``logits_by_span`` (list of ``[1, 1, V]`` or ``None`` for non-final spans),
         or ``(logits_by_span, widened_by_span)`` when ``return_hidden=True``.
         """
         span_pairs: list[tuple[int, int]] = []
@@ -17739,7 +17786,7 @@ class TextModel(nn.Module):
         if is_final is not None and len(is_final) != len(span_pairs):
             raise ValueError(f"is_final length {len(is_final)} != spans length {len(span_pairs)}")
 
-        widened = self.model.forward_packed_prefill(token_ids_1d, spans, caches)
+        widened = yield from self.model.forward_packed_prefill(token_ids_1d, spans, caches)
         final_slots = [idx for idx, fin in enumerate(final_flags) if fin]
         logits_by_span: list[Optional[mx.array]] = [None] * len(span_pairs)
         if final_slots:
@@ -18084,6 +18131,11 @@ class Model(nn.Module):
             hidden_variant=hidden_variant,
             emit_logits=emit_logits,
             logits_keep=logits_keep,
+        )
+
+    def read_steps(self, inputs, cache, *, input_embeddings=None, emit_logits: bool = True):
+        return self.language_model.read_steps(
+            inputs, cache, input_embeddings=input_embeddings, emit_logits=emit_logits
         )
 
     @property

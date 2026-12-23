@@ -17,6 +17,7 @@ import mlx.core as mx
 import pytest
 from fastapi import HTTPException
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.v3_scheduler import (
     Qwen4SlotExecutionState, V3ContinuousScheduler, V3RequestSpec, V3SchedulerConfig,
 )
@@ -69,6 +70,9 @@ class _CountingQwen4Model:
     def make_mtp_cache(self):
         self.mtp_cache_allocs += 1
         return [QSACache(4)] if self._allow_mtp_history else []
+
+    def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+        return read_in_one_go(self, x, cache, input_embeddings)
 
     def __call__(self, tokens, cache=None, **kwargs):
         self.forwards.append(int(tokens.shape[1]))

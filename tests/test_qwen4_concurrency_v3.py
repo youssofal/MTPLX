@@ -34,6 +34,7 @@ import mlx.utils
 import numpy as np
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.mtp_group_planner import (
     PRIOR_TRIALS,
     MtpGroupPlanner,
@@ -1905,6 +1906,9 @@ def test_v3_prefill_windows_128k_qsa_mtp_history_and_alignment_gate(monkeypatch)
         def make_mtp_cache(self):
             return [_CountingCache()]
 
+        def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+            return read_in_one_go(self, x, cache, input_embeddings)
+
         def __call__(self, x, cache=None):
             B, S = int(x.shape[0]), int(x.shape[1])
             cache[0].offset += S
@@ -2123,6 +2127,9 @@ def test_gpu_v3_128k_warm_restore_windows_mtp_history_and_preserves_exact_restor
 
         def make_mtp_cache(self):
             return [qwen4_exp.QSACache(compress_ratio=4)]
+
+        def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+            return read_in_one_go(self, x, cache, input_embeddings)
 
         def __call__(self, x, cache=None):
             B, S = int(x.shape[0]), int(x.shape[1])

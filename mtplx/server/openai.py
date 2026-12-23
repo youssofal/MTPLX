@@ -35877,53 +35877,6 @@ def _stream_final_commit_priority(stats: Mapping[str, Any], *, state: Any = None
     return 0
 
 
-def _credit_v3_external_decode_repayment(
-    adapter: Any,
-    scheduler: Any,
-    elapsed_s: float,
-) -> tuple[bool, str | None]:
-    """Credit settled solo decode elapsed time ONCE into N4's debt repayment hook.
-
-    Returns ``(credited, pump_kwarg_name)`` where ``pump_kwarg_name`` is set only
-    when no direct repayment method exists and ``adapter.pump_step`` accepts a
-    settled decode elapsed kwarg. Falls back to decaying ``scheduler._decode_due_s``
-    on pre-N4 schedulers without a dedicated repayment method.
-    """
-    dt = max(0.0, float(elapsed_s or 0.0))
-    if dt <= 0.0:
-        return False, None
-    for target in (scheduler, adapter):
-        if target is None:
-            continue
-        for attr in (
-            "credit_external_decode",
-            "note_external_decode",
-            "record_external_decode",
-            "repay_external_decode",
-            "credit_solo_decode",
-            "note_solo_decode",
-            "record_solo_decode",
-            "repay_decode_debt",
-        ):
-            hook = getattr(target, attr, None)
-            if callable(hook):
-                hook(dt)
-                return True, None
-    pump_step = getattr(adapter, "pump_step", None)
-    if callable(pump_step):
-        for kw_name in ("external_decode_elapsed_s", "decode_elapsed_s"):
-            if _callable_accepts_keyword(pump_step, kw_name):
-                return False, kw_name
-    due = getattr(scheduler, "_decode_due_s", None)
-    if isinstance(due, (int, float)) and due > 0.0:
-        try:
-            scheduler._decode_due_s = max(0.0, float(due) - dt)
-            return True, None
-        except Exception:
-            pass
-    return False, None
-
-
 def _v3_adapter_is_stepwise(state: Any, adapter: Any) -> bool:
     """True when ``adapter.pump_step()`` executes bounded stepwise work (not monolithic ``_run_generation``)."""
     scheduler = getattr(adapter, "scheduler", None)
@@ -36037,23 +35990,13 @@ def _maybe_yield_serial_to_v3_step(
     budget = _serial_v3_yield_steps_per_round() if max_steps is None else max(0, int(max_steps))
     if budget <= 0:
         return 0
-    deadline = None
-    read_after_round = None
-    settled_decode_s = (
-        max(0.0, float(decode_elapsed_s or 0.0))
-        if float(prefill_elapsed_s or 0.0) <= 0.0
-        else 0.0
-    )
-    if prefill_elapsed_s > 0 and max_steps is None and "MTPLX_SERIAL_V3_YIELD_STEPS" not in os.environ:
-        price = getattr(scheduler, "decode_steps_for_prefill", None)
-        if price is not None:
-            budget = price(prefill_elapsed_s)
-            deadline = time.monotonic() + scheduler.config.max_decode_pause_s
-            # A prompt still waiting from a previous turn gets one chance
-            # under normal scheduling after the first decoder advance.
-            if getattr(scheduler, "_prefill", None) and scheduler._decode_ready:
-                read_after_round = scheduler.stats.decode_rounds
-                budget = max(2, budget)
+    after_read = float(prefill_elapsed_s or 0.0) > 0.0
+    rounds_to_go = 0
+    if after_read and max_steps is None and "MTPLX_SERIAL_V3_YIELD_STEPS" not in os.environ:
+        # The solo prompt read a stretch, so the group writes one round. A prompt waiting in the
+        # group shares the reading: its own stretch, and the round that follows it.
+        budget = 8
+        rounds_to_go = 2 if scheduler.has_waiting_read() else 1
     is_owner = getattr(owner_sched, "is_owner_thread", None)
     if callable(is_owner) and not is_owner():
         return 0
@@ -36091,7 +36034,6 @@ def _maybe_yield_serial_to_v3_step(
     rows = getattr(current_round_context(), "solo_reserved_rows", 0)
     _SERIAL_V3_YIELD_TLS.solo_rows = rows() if callable(rows) else rows
     _SERIAL_V3_YIELD_TLS.solo_unread = prefill_remaining
-    _SERIAL_V3_YIELD_TLS.solo_decoding = bool(settled_decode_s > 0.0)
     _SERIAL_V3_YIELD_TLS.solo_session_id = str(solo_session_id) if solo_session_id else None
     _SERIAL_V3_YIELD_TLS.in_yield = True
     try:
@@ -36099,36 +36041,19 @@ def _maybe_yield_serial_to_v3_step(
             set_live_sink(None)
         if set_tape_sink is not None:
             set_tape_sink(None)
-        _decode_credited, _decode_pump_kw = (
-            _credit_v3_external_decode_repayment(adapter, scheduler, settled_decode_s)
-            if settled_decode_s > 0.0
-            else (False, None)
-        )
-        _decode_kw_remaining = settled_decode_s if _decode_pump_kw else 0.0
+        if not after_read and decode_elapsed_s > 0.0:
+            scheduler.record_external_decode(decode_elapsed_s)
+        rounds_before = scheduler.stats.decode_rounds if rounds_to_go else 0
         for _ in range(budget):
             if not has_pending():
                 break
-            if ran and prefill_elapsed_s > 0 and not getattr(scheduler, "_decode_ready", None):
+            if ran and after_read and not getattr(scheduler, "_decode_ready", None):
+                break
+            if rounds_to_go and scheduler.stats.decode_rounds - rounds_before >= rounds_to_go:
                 break
             # Run inside a fresh Context so every model/attention ContextVar
             # belonging to the suspended serial turn stays completely isolated.
-            step_kw: dict[str, Any] = {}
-            if _decode_pump_kw is not None and _decode_kw_remaining > 0.0:
-                step_kw[_decode_pump_kw] = _decode_kw_remaining
-                _decode_kw_remaining = 0.0
-            if deadline is not None:
-                # Never stack two reads or follow an over-budget compile.
-                if ran and time.monotonic() >= deadline:
-                    break
-                share = (
-                    ran == 1 and read_after_round is not None
-                    and scheduler.stats.decode_rounds > read_after_round
-                )
-                step_kw["after_prefill"] = not share
-                step_kw["decode_only"] = bool(ran) and not share
-                progressed = contextvars.Context().run(pump_step, **step_kw)
-            else:
-                progressed = contextvars.Context().run(pump_step, **step_kw)
+            progressed = contextvars.Context().run(pump_step, after_prefill=after_read and not ran)
             if not progressed:
                 break
             ran += 1
@@ -36152,7 +36077,6 @@ def _maybe_yield_serial_to_v3_step(
         _SERIAL_V3_YIELD_TLS.in_yield = False
         _SERIAL_V3_YIELD_TLS.solo_rows = 0
         _SERIAL_V3_YIELD_TLS.solo_unread = 0
-        _SERIAL_V3_YIELD_TLS.solo_decoding = False
         _SERIAL_V3_YIELD_TLS.solo_session_id = None
     return ran
 
@@ -42506,7 +42430,6 @@ class _Qwen4BatchedExecutionDriver:
                             compute_elapsed_s=0.0,
                             non_compute_elapsed_s=0.0,
                             is_compile_or_io_outlier=True,
-                            yield_to_decode=True,
                             ssd_prefetch_yield=True,
                         )
                         return {
@@ -43034,300 +42957,92 @@ class _Qwen4BatchedExecutionDriver:
     def dense_cow_handoff_fits(self, cand_slot: Any) -> bool:
         return self._dense_cow_handoff_fits(cand_slot)
 
+    def _resume_read(self, holder: dict[str, Any], steps: Callable[[], Any]) -> Any | None:
+        """Start the chunk ``holder`` keeps, or continue it. None: it paused for the writers."""
+        from mtplx.batching.layer_slices import PausedRead
+
+        read = holder.pop("read_in_flight", None) or PausedRead(steps())
+        done, result = read.step()
+        if done:
+            return result
+        holder["read_in_flight"] = read
+        return None
+
+    @staticmethod
+    def _layer_slices(holder: dict[str, Any], context: Any) -> Any:
+        """Where this reader's forwards pause. Kept between chunks: it knows what a layer costs."""
+        from mtplx.batching.layer_slices import LayerSlices
+
+        slices = holder.get("layer_slices")
+        if slices is None:
+            budget_s = getattr(context, "read_budget_s", None)
+            if budget_s is None:
+                return None
+            slices = holder["layer_slices"] = LayerSlices(budget_s)
+        return slices
+
+    @staticmethod
+    def _restore_held_writers(context: Any, seconds: float) -> bool:
+        """Whether a restore used up the pause the writers allow, so they get a round before the read."""
+        budget_s = getattr(context, "read_budget_s", None)
+        budget = float(budget_s()) if callable(budget_s) else 0.0
+        return budget > 0.0 and seconds > 0.25 * budget
+
     def prefill_packed_fn(
         self,
         entries: tuple[tuple[Any, Any, Any], ...],
         batch: Any,
-    ) -> dict[int, Any]:
-        """Packed multi-request text-only prefill sharing 1x MoE weight reads across K slots."""
+    ) -> dict[int, Any] | None:
+        """Read several short prompts in one forward, sharing one pass over the expert weights.
+
+        Returns each slot's result, or None while the forward is paused for the writers.
+        """
+        room = max(1, int(batch.total_token_budget))
+        return self._resume_read(batch.in_flight, lambda: self._read_packed(entries, room))
+
+    def _read_packed(self, entries: tuple[tuple[Any, Any, Any], ...], room: int) -> Any:
         import mlx.core as mx
         from mtplx.attention_context import attention_phase
+        from mtplx.batching.layer_slices import sliced_by
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
         from mtplx.models.qwen4_exp import PackedPrefillSpan
 
-        packed_fwd = getattr(self.model, "forward_packed_prefill", None)
-        if not callable(packed_fwd) or len(entries) < 2:
-            st0, sl0, ctx0 = entries[0]
-            return {
-                int(sl0.slot_id): self.prefill_fn(
-                    st0, sl0, int(batch.total_token_budget), ctx0
-                )
-            }
-
         results: dict[int, Any] = {}
         compute_items: list[dict[str, Any]] = []
-        total_budget = max(1, int(batch.total_token_budget))
-        tokens_allocated = 0
-        has_live_decoders = bool(getattr(batch, "has_live_decoders", False))
-        step_budget_s = (
-            max(0.0, float(getattr(batch, "step_budget_s", 0.0) or 0.0))
-            if has_live_decoders
-            else 0.0
-        )
-        min_chunk_tokens = max(1, int(getattr(batch, "min_chunk_tokens", 1) or 1))
-        per_slot_cap = max(0, int(getattr(batch, "per_slot_token_cap", 0) or 0))
-        est_compute_fn = getattr(batch, "estimate_compute_s", None)
-        max_toks_fn = getattr(batch, "max_tokens_for_budget", None)
-        max_seen_restore_s = max(0.0, float(getattr(batch, "est_restore_s", 0.0) or 0.0))
-        cur_max_kv = 0
-        batch_start_s = time.perf_counter()
-
-        for entry_idx, (slot_state, slot, context) in enumerate(entries):
-            if tokens_allocated >= total_budget:
+        for slot_state, slot, context in entries:
+            if room <= 0:
                 break
-            has_more_entries = (entry_idx + 1) < len(entries)
             if slot.is_terminal or slot.cancel_event.is_set():
                 continue
             if not self._dense_cow_handoff_fits(slot):
                 continue
-            if has_live_decoders and step_budget_s > 0.0 and (results or compute_items):
-                elapsed_before_s = max(0.0, time.perf_counter() - batch_start_s)
-                if elapsed_before_s >= step_budget_s - 1e-6:
-                    break
-                needs_restore = (
-                    int(slot.prompt_tokens_done) == 0
-                    and not slot_state.extra.get("_session_restore_attempted")
-                )
-                pred_restore_s = max_seen_restore_s if needs_restore else 0.0
-                cur_fwd_s = (
-                    float(est_compute_fn(tokens_allocated, cur_max_kv))
-                    if (compute_items and callable(est_compute_fn))
-                    else 0.0
-                )
-                if compute_items:
-                    if elapsed_before_s + pred_restore_s + cur_fwd_s > step_budget_s + 1e-6:
-                        if needs_restore and any(
-                            int(s_rem.prompt_tokens_done) > 0
-                            or bool(st_rem.extra.get("_session_restore_attempted"))
-                            for st_rem, s_rem, _ in entries[entry_idx + 1 :]
-                        ):
-                            continue
-                        break
-                else:
-                    if elapsed_before_s + pred_restore_s > step_budget_s + 1e-6:
-                        if needs_restore and any(
-                            int(s_rem.prompt_tokens_done) > 0
-                            or bool(st_rem.extra.get("_session_restore_attempted"))
-                            for st_rem, s_rem, _ in entries[entry_idx + 1 :]
-                        ):
-                            continue
-                        break
-            item_start_s = time.perf_counter()
-            prep = self._prepare_slot_for_prefill(
-                slot_state,
-                slot,
-                allow_async_ssd=True,
-            )
-            now_after_prep_s = time.perf_counter()
-            item_restore_s = max(0.0, now_after_prep_s - item_start_s)
-            elapsed_s = max(0.0, now_after_prep_s - batch_start_s)
             sid = int(slot.slot_id)
+            restore_start_s = time.perf_counter()
+            prep = self._prepare_slot_for_prefill(slot_state, slot, allow_async_ssd=True)
+            restore_s = max(0.0, time.perf_counter() - restore_start_s)
+            if self._restore_held_writers(context, restore_s):
+                yield
             early_res = prep["early_result"]
-            is_ssd_pending = bool(
-                getattr(early_res, "ssd_prefetch_yield", False)
-                or (
-                    isinstance(slot.metadata, Mapping)
-                    and slot.metadata.get("_ssd_prefetch_pending")
-                )
-            )
-            if not is_ssd_pending:
-                max_seen_restore_s = max(max_seen_restore_s, item_restore_s)
             if early_res is not None:
-                if (
-                    not is_ssd_pending
-                    and item_restore_s > 0.0
-                    and float(getattr(early_res, "non_compute_elapsed_s", 0.0) or 0.0) <= 0.0
-                ):
-                    early_res = replace(
-                        early_res, non_compute_elapsed_s=item_restore_s
-                    )
+                if not early_res.ssd_prefetch_yield and float(early_res.non_compute_elapsed_s or 0.0) <= 0.0:
+                    early_res = replace(early_res, non_compute_elapsed_s=restore_s)
                 results[sid] = early_res
-                if has_live_decoders and step_budget_s > 0.0 and not is_ssd_pending:
-                    cur_fwd_s = (
-                        float(est_compute_fn(tokens_allocated, cur_max_kv))
-                        if (compute_items and callable(est_compute_fn))
-                        else 0.0
-                    )
-                    if elapsed_s + cur_fwd_s >= step_budget_s - 1e-6:
-                        break
-                    if not compute_items and (elapsed_s + max_seen_restore_s) > step_budget_s + 1e-6:
-                        break
                 continue
             if prep["vision"] is not None:
-                # Defensive guard: never mix multimodal slots into packed text prefill.
+                # An image prompt reads alone: its positions are not the packed forward's.
                 if not compute_items:
-                    results[sid] = self.prefill_fn(
-                        slot_state, slot, total_budget - tokens_allocated, context
-                    )
+                    results[sid] = yield from self._read_chunk(slot_state, slot, room, context)
                     return results
                 continue
 
             start = int(slot.prompt_tokens_done)
-            rem = max(0, int(slot.prompt_len) - start)
-            rem_budget = max(0, total_budget - tokens_allocated)
-            take = min(rem, rem_budget)
-            if per_slot_cap > 0 and has_more_entries and take > per_slot_cap:
-                # Allow a short Turn-2 suffix within 1.5x per_slot_cap to finish
-                # cleanly in one step while keeping room for at least one peer,
-                # never exceeding rem_budget or starving live 4-way packing.
-                min_peer_room = min(64, per_slot_cap)
-                allow_finish_shortcut = (
-                    rem <= rem_budget
-                    and rem <= int(per_slot_cap * 1.5)
-                    and (compute_items or (rem_budget - rem) >= min_peer_room)
-                )
-                if (
-                    allow_finish_shortcut
-                    and has_live_decoders
-                    and step_budget_s > 0.0
-                    and len(entries) >= 4
-                    and len(compute_items) < 3
-                    and callable(est_compute_fn)
-                ):
-                    rem_slots_to_4 = 3 - len(compute_items)
-                    rem_unrestored = sum(
-                        1
-                        for st_rem, s_rem, _ in entries[
-                            entry_idx + 1 : entry_idx + 1 + rem_slots_to_4
-                        ]
-                        if int(s_rem.prompt_tokens_done) == 0
-                        and not bool(getattr(s_rem, "warm_restore_yielded", False))
-                        and not bool(st_rem.extra.get("_session_restore_attempted"))
-                    )
-                    proj_s = (
-                        elapsed_s
-                        + rem_unrestored * max_seen_restore_s
-                        + float(
-                            est_compute_fn(
-                                tokens_allocated + rem + rem_slots_to_4 * per_slot_cap,
-                                max(cur_max_kv, start),
-                            )
-                        )
-                    )
-                    if proj_s > step_budget_s + 1e-6:
-                        allow_finish_shortcut = False
-                if allow_finish_shortcut:
-                    take = rem
-                else:
-                    take = per_slot_cap
-            if take <= 0:
-                results[sid] = V3PrefillStepResult(
-                    tokens_consumed=0,
-                    done_prefill=True,
-                    first_token_emitted=False,
-                    finished=False,
-                )
-                continue
-
-            just_restored_partial = bool(
-                prep["first_prefill"]
-                and int(getattr(slot, "prefix_restored_tokens", 0) or 0) > 0
-            )
-            if has_live_decoders and step_budget_s > 0.0:
-                new_max_kv = max(cur_max_kv, start)
-                rem_budget_s = max(0.0, step_budget_s - elapsed_s)
-                if not compute_items:
-                    fit_toks = (
-                        int(max_toks_fn(rem_budget_s, new_max_kv))
-                        if callable(max_toks_fn)
-                        else take
-                    )
-                    eff_take = min(take, max(min(rem, min_chunk_tokens), fit_toks))
-                    if just_restored_partial:
-                        should_yield_fn = getattr(context, "should_yield_after_restore", None)
-                        should_yield = (
-                            callable(should_yield_fn)
-                            and bool(should_yield_fn(elapsed_s, eff_take, start))
-                        ) or (
-                            callable(max_toks_fn)
-                            and fit_toks < min(rem, min_chunk_tokens)
-                            and elapsed_s > 0.010
-                        )
-                        if should_yield:
-                            results[sid] = V3PrefillStepResult(
-                                tokens_consumed=0,
-                                done_prefill=False,
-                                first_token_emitted=False,
-                                finished=False,
-                                compute_elapsed_s=0.0,
-                                non_compute_elapsed_s=item_restore_s,
-                                yield_to_decode=True,
-                            )
-                            continue
-                    elif results and callable(est_compute_fn):
-                        if elapsed_s + float(est_compute_fn(eff_take, new_max_kv)) > step_budget_s + 1e-6:
-                            break
-                    take = eff_take
-                else:
-                    max_total = (
-                        int(max_toks_fn(rem_budget_s, new_max_kv))
-                        if callable(max_toks_fn)
-                        else total_budget
-                    )
-                    eff_step_budget_s = step_budget_s
-                    if elapsed_s <= 0.005 and min_chunk_tokens > 0:
-                        floor_total = min(total_budget, min_chunk_tokens)
-                        if floor_total > max_total:
-                            max_total = floor_total
-                        if callable(est_compute_fn):
-                            eff_step_budget_s = max(
-                                eff_step_budget_s,
-                                float(est_compute_fn(floor_total, new_max_kv)),
-                            )
-                    max_add = max(0, max_total - tokens_allocated)
-                    exceeds = max_add <= 0 or (
-                        callable(est_compute_fn)
-                        and (
-                            elapsed_s
-                            + float(est_compute_fn(tokens_allocated + min(take, max_add), new_max_kv))
-                            > eff_step_budget_s + 1e-6
-                        )
-                    )
-                    if exceeds:
-                        if just_restored_partial:
-                            results[sid] = V3PrefillStepResult(
-                                tokens_consumed=0,
-                                done_prefill=False,
-                                first_token_emitted=False,
-                                finished=False,
-                                compute_elapsed_s=0.0,
-                                non_compute_elapsed_s=item_restore_s,
-                                yield_to_decode=True,
-                            )
-                        break
-                    take = min(take, max_add)
-            elif just_restored_partial and has_live_decoders and not compute_items:
-                should_yield_fn = getattr(context, "should_yield_after_restore", None)
-                if callable(should_yield_fn) and should_yield_fn(
-                    elapsed_s, take, start
-                ):
-                    results[sid] = V3PrefillStepResult(
-                        tokens_consumed=0,
-                        done_prefill=False,
-                        first_token_emitted=False,
-                        finished=False,
-                        compute_elapsed_s=0.0,
-                        non_compute_elapsed_s=item_restore_s,
-                        yield_to_decode=True,
-                    )
-                    return results
-
-            end = start + take
-            sys_end = slot_state.extra.get("_system_segment_end")
-            if sys_end is None:
-                try:
-                    from mtplx.checkpoint_anchors import system_segment_end
-
-                    sys_end = int(system_segment_end(slot.prompt_ids) or 0)
-                except Exception:
-                    sys_end = 0
-                slot_state.extra["_system_segment_end"] = sys_end
-            if sys_end > start and sys_end < end:
+            end = min(int(slot.prompt_len), start + room)
+            sys_end = self._system_end(slot_state, slot)
+            if start < sys_end < end:
                 end = sys_end
-            chunk = [int(t) for t in slot.prompt_ids[start:end]]
-            if not chunk:
+            if end <= start:
+                results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=True)
                 continue
-
             compute_items.append(
                 {
                     "sid": sid,
@@ -43341,38 +43056,23 @@ class _Qwen4BatchedExecutionDriver:
                     "start": start,
                     "end": end,
                     "sys_end": sys_end,
-                    "chunk": chunk,
+                    "chunk": [int(t) for t in slot.prompt_ids[start:end]],
                     "is_final": end >= int(slot.prompt_len),
-                    "restore_s": item_restore_s,
+                    "restore_s": restore_s,
                 }
             )
-            tokens_allocated += len(chunk)
-            cur_max_kv = max(cur_max_kv, start)
-            if has_live_decoders and step_budget_s > 0.0 and callable(est_compute_fn):
-                if elapsed_s + float(est_compute_fn(tokens_allocated, cur_max_kv)) >= step_budget_s - 1e-6:
-                    break
+            room -= end - start
 
         if not compute_items:
             return results
-
         if len(compute_items) == 1:
             item = compute_items[0]
-            sid = item["sid"]
-            single_res = self.prefill_fn(
-                item["slot_state"],
-                item["slot"],
-                len(item["chunk"]),
-                item["context"],
+            res = yield from self._read_chunk(
+                item["slot_state"], item["slot"], len(item["chunk"]), item["context"]
             )
-            if item["restore_s"] > 0.0:
-                single_res = replace(
-                    single_res,
-                    non_compute_elapsed_s=max(
-                        0.0, float(getattr(single_res, "non_compute_elapsed_s", 0.0) or 0.0)
-                    )
-                    + item["restore_s"],
-                )
-            results[sid] = single_res
+            results[item["sid"]] = replace(
+                res, non_compute_elapsed_s=float(res.non_compute_elapsed_s or 0.0) + item["restore_s"]
+            )
             return results
 
         flat_ids: list[int] = []
@@ -43410,23 +43110,18 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.generation import _PrefillCoverage, _record_process_prefill_steps
 
         batch_coverage = _PrefillCoverage()
+        slices = self._layer_slices(compute_items[0]["slot_state"].extra, compute_items[0]["context"])
         with attention_phase("prefill"):
-            with batch_coverage.forward():
+            with batch_coverage.forward(), sliced_by(slices):
+                logits_by_span = yield from self.model.forward_packed_prefill(
+                    token_ids_1d,
+                    spans,
+                    caches_list,
+                    return_hidden=need_any_widened,
+                )
+                widened_by_span = [None] * len(compute_items)
                 if need_any_widened:
-                    logits_by_span, widened_by_span = packed_fwd(
-                        token_ids_1d,
-                        spans,
-                        caches_list,
-                        return_hidden=True,
-                    )
-                else:
-                    logits_by_span = packed_fwd(
-                        token_ids_1d,
-                        spans,
-                        caches_list,
-                        return_hidden=False,
-                    )
-                    widened_by_span = [None] * len(compute_items)
+                    logits_by_span, widened_by_span = logits_by_span
 
             warn_slots: list[int] = []
             warn_routes: Any = None
@@ -43587,6 +43282,20 @@ class _Qwen4BatchedExecutionDriver:
                 )
         return results
 
+    @staticmethod
+    def _system_end(slot_state: Any, slot: Any) -> int:
+        """Token where the system prompt ends, a place worth a checkpoint. 0 when unknown."""
+        sys_end = slot_state.extra.get("_system_segment_end")
+        if sys_end is None:
+            try:
+                from mtplx.checkpoint_anchors import system_segment_end
+
+                sys_end = int(system_segment_end(slot.prompt_ids) or 0)
+            except Exception:
+                sys_end = 0
+            slot_state.extra["_system_segment_end"] = sys_end
+        return sys_end
+
     def prefill_fn(
         self,
         slot_state: Any,
@@ -43594,8 +43303,20 @@ class _Qwen4BatchedExecutionDriver:
         token_budget: int,
         context: Any,
     ) -> Any:
+        """Read the next chunk of one prompt, or its next few layers while others write."""
+        from mtplx.batching.v3_scheduler import V3PrefillStepResult
+
+        result = self._resume_read(
+            slot_state.extra, lambda: self._read_chunk(slot_state, slot, token_budget, context)
+        )
+        if result is None:
+            return V3PrefillStepResult(tokens_consumed=0, done_prefill=False, paused=True)
+        return result
+
+    def _read_chunk(self, slot_state: Any, slot: Any, token_budget: int, context: Any) -> Any:
         import mlx.core as mx
         from mtplx.attention_context import attention_phase
+        from mtplx.batching.layer_slices import sliced_by
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
 
         prefill_fn_start_s = time.perf_counter()
@@ -43609,7 +43330,6 @@ class _Qwen4BatchedExecutionDriver:
                 compute_elapsed_s=0.0,
                 non_compute_elapsed_s=0.0,
                 is_compile_or_io_outlier=True,
-                yield_to_decode=True,
                 cow_handoff_deferred=True,
             )
         prep = self._prepare_slot_for_prefill(
@@ -43617,14 +43337,16 @@ class _Qwen4BatchedExecutionDriver:
             slot,
             allow_async_ssd=self._has_live_decoders_for_async_ssd(),
         )
+        restore_non_compute_s = max(0.0, time.perf_counter() - prefill_fn_start_s)
         if prep["early_result"] is not None:
             return prep["early_result"]
+        if self._restore_held_writers(context, restore_non_compute_s):
+            yield
         cache = prep["cache"]
         mtp_cache = prep["mtp_cache"]
         vision = prep["vision"]
         pf = prep["pf"]
         coverage = prep["coverage"]
-        first_prefill = prep["first_prefill"]
 
         start = int(slot.prompt_tokens_done)
         end = min(int(slot.prompt_len), start + max(1, int(token_budget)))
@@ -43635,15 +43357,7 @@ class _Qwen4BatchedExecutionDriver:
             and shared_boundary > start
         ):
             end = min(end, shared_boundary)
-        sys_end = slot_state.extra.get("_system_segment_end")
-        if sys_end is None:
-            try:
-                from mtplx.checkpoint_anchors import system_segment_end
-
-                sys_end = int(system_segment_end(slot.prompt_ids) or 0)
-            except Exception:
-                sys_end = 0
-            slot_state.extra["_system_segment_end"] = sys_end
+        sys_end = self._system_end(slot_state, slot)
         if sys_end > start and sys_end < end:
             keys_for_sys = vision.keys if (vision is not None and getattr(vision, "keys", None)) else slot.prompt_ids
             if not self._v3_boundary_inside_image(keys_for_sys, sys_end):
@@ -43663,32 +43377,6 @@ class _Qwen4BatchedExecutionDriver:
                 finished=False,
             )
 
-        # After a partial warm restore, yield once to active decoding streams if
-        # restore + first suffix chunk would push the decoding cohort past its
-        # pause budget (never yields on solo, cold, exact-hit, or tiny restores).
-        if first_prefill and int(getattr(slot, "prefix_restored_tokens", 0) or 0) > 0:
-            restore_elapsed_s = max(0.0, time.perf_counter() - prefill_fn_start_s)
-            should_yield_fn = getattr(context, "should_yield_after_restore", None)
-            if not callable(should_yield_fn):
-                sched_obj = self._scheduler_obj()
-                sched_fn = getattr(sched_obj, "should_yield_after_partial_restore", None)
-                if callable(sched_fn):
-                    should_yield_fn = lambda r_s, n_tok, kv_l: bool(
-                        sched_fn(r_s, n_tok, kv_len=kv_l, slot=slot)
-                    )
-            if callable(should_yield_fn) and should_yield_fn(
-                restore_elapsed_s, len(chunk), start
-            ):
-                return V3PrefillStepResult(
-                    tokens_consumed=0,
-                    done_prefill=False,
-                    first_token_emitted=False,
-                    finished=False,
-                    compute_elapsed_s=0.0,
-                    non_compute_elapsed_s=restore_elapsed_s,
-                    yield_to_decode=True,
-                )
-
         x = mx.array([chunk], dtype=mx.int32)
         # The planner has already reserved this prompt. Size the single-row
         # cache once instead of doubling its indexer past the reservation.
@@ -43697,19 +43385,34 @@ class _Qwen4BatchedExecutionDriver:
             from mtplx.models.qwen4_exp import qsa_rows_target
 
             rows_scope = qsa_rows_target(((slot.prompt_len + 255) // 256) * 256)
+        done_prefill = end >= int(slot.prompt_len)
+        # C5: a prefix leader at its shared boundary publishes what it has read so far.
+        leader_hit_boundary = (
+            bool(getattr(slot, "is_prefix_leader", False))
+            and not bool(getattr(slot, "prefix_published", False))
+            and shared_boundary > 0
+            and end >= shared_boundary
+        )
         compute_start_s = time.perf_counter()
-        restore_non_compute_s = max(0.0, compute_start_s - prefill_fn_start_s)
         with attention_phase("prefill"):
             embedded = vision.embeddings(self.lm.model.embed_tokens, x, chunk) if vision is not None else None
             from mtplx.generation import _record_process_prefill_steps
 
             # Only the trunk uses image coordinates. Draft history and decode
             # share the draft head's cache-relative positions.
-            with rows_scope, (vision.scope() if vision is not None else nullcontext()), coverage.forward():
-                if embedded is None:
-                    logits = self.model(x, cache=cache)
-                else:
-                    logits = self.model(x, cache=cache, input_embeddings=embedded)
+            with (
+                rows_scope,
+                (vision.scope() if vision is not None else nullcontext()),
+                coverage.forward(),
+                sliced_by(self._layer_slices(slot_state.extra, context)),
+            ):
+                # Only a chunk that somebody samples or banks from needs the vocabulary head.
+                logits = yield from self.model.read_steps(
+                    x,
+                    cache,
+                    input_embeddings=embedded,
+                    emit_logits=done_prefill or leader_hit_boundary,
+                )
             # Only count trunk chunks that used custom Metal without a decline.
             # Tower work, restored prefixes and draft-history reads do not qualify.
             warmup = bool((slot.metadata.get("request_observability") or {}).get("warmup"))
@@ -43719,52 +43422,16 @@ class _Qwen4BatchedExecutionDriver:
             pf["prefill_native_steps"] = coverage.native_steps
             _record_process_prefill_steps(int(coverage.last_native), 1, qwen4=True, warmup=warmup)
             widened = getattr(self.lm.model, "_last_widened", None)
-            if mtp_cache is not None and widened is not None:
-                _win_start_tok = int(slot_state.extra.get("_mtp_window_start_tok", 1) or 1)
-                if _win_start_tok > 1 and end <= _win_start_tok:
-                    if end == _win_start_tok:
-                        slot_state.extra["_prefill_prev_widened"] = mx.contiguous(
-                            widened[:, -1:, :]
-                        )
-                else:
-                    prev_w = slot_state.extra.get("_prefill_prev_widened")
-                    if prev_w is not None:
-                        w_seq = mx.concatenate([prev_w, widened[:, :-1, :]], axis=1)
-                        tok_seq = x
-                        tok_abs_start = start
-                    elif int(x.shape[1]) > 1:
-                        w_seq = widened[:, :-1, :]
-                        tok_seq = x[:, 1:]
-                        tok_abs_start = start + 1
-                    else:
-                        w_seq = None
-                        tok_seq = None
-                        tok_abs_start = start + 1
-                    if (
-                        w_seq is not None
-                        and tok_seq is not None
-                        and _win_start_tok > 1
-                        and tok_abs_start < _win_start_tok
-                    ):
-                        drop = _win_start_tok - tok_abs_start
-                        if drop >= int(tok_seq.shape[1]):
-                            w_seq = None
-                            tok_seq = None
-                        elif drop > 0:
-                            w_seq = w_seq[:, drop:, :]
-                            tok_seq = tok_seq[:, drop:]
-                    if w_seq is not None and tok_seq is not None and int(tok_seq.shape[1]) > 0:
-                        cur_base = self._slot_mtp_position_bases.get(sid, 0)
-                        if cur_base > 0:
-                            self._tag_mtp_position_base(mtp_cache, cur_base)
-                        tok_emb = (
-                            self.lm.model.embed_tokens(tok_seq)
-                            if embedded is None else embedded[:, -tok_seq.shape[1]:, :]
-                        )
-                        self.lm.mtp.fuse_and_run_history(w_seq, tok_emb, mtp_cache)
-                    slot_state.extra["_prefill_prev_widened"] = mx.contiguous(
-                        widened[:, -1:, :]
-                    )
+            self._update_slot_mtp_history_after_prefill(
+                sid=sid,
+                slot_state=slot_state,
+                mtp_cache=mtp_cache,
+                widened=widened,
+                x=x,
+                start=start,
+                end=end,
+                embedded=embedded,
+            )
 
         cancel_ev = getattr(slot, "cancel_event", None)
         if bool(getattr(slot, "is_terminal", False)) or bool(
@@ -43781,7 +43448,6 @@ class _Qwen4BatchedExecutionDriver:
                 compute_elapsed_s=max(0.0, time.perf_counter() - compute_start_s),
                 non_compute_elapsed_s=restore_non_compute_s,
             )
-        done_prefill = end >= int(slot.prompt_len)
         if done_prefill:
             if mtp_cache is not None:
                 final_mtp_off = self._cache_offset(mtp_cache)
@@ -43805,17 +43471,8 @@ class _Qwen4BatchedExecutionDriver:
                 compute_start_s=compute_start_s,
                 non_compute_elapsed_s=restore_non_compute_s,
             )
-        # C5: When a prefix leader reaches its shared prefix boundary mid-prompt,
-        # commit the shared prefix snapshot to SessionBank immediately so coalesced
-        # followers woken by V3ContinuousScheduler restore it on their first step,
-        # and return empty page payloads so non-COW leader completion never poisons
-        # cow_store with placeholder pages.
-        leader_hit_boundary = (
-            bool(getattr(slot, "is_prefix_leader", False))
-            and not bool(getattr(slot, "prefix_published", False))
-            and shared_boundary > 0
-            and end >= shared_boundary
-        )
+        # The leader's prefix goes to the session bank at the boundary, so followers restore it
+        # on their first step. Empty page payloads keep placeholders out of the shared store.
         bank_entry = None
         mid_bank = slot_state.extra.get("session_bank")
         mid_extra_eval: list[Any] = []
@@ -43876,10 +43533,9 @@ class _Qwen4BatchedExecutionDriver:
                 gdn_boundaries=slot_state.extra.get("prompt_gdn_boundaries") or None,
             )
             commit_elapsed_s = max(0.0, time.perf_counter() - commit_started)
-        elif mid_extra_eval:
-            self._materialize_cache_leaves(cache, mtp_cache, [logits, *mid_extra_eval])
         else:
-            mx.eval(logits)
+            last_row = widened[:, -1:, :] if widened is not None else None
+            self._materialize_cache_leaves(cache, mtp_cache, [logits, last_row, *mid_extra_eval])
         compute_elapsed_s = max(
             0.0, (time.perf_counter() - compute_start_s) - commit_elapsed_s
         )
@@ -44835,6 +44491,9 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.engine.contracts import StopReason
 
         sid = int(slot_state.slot_id)
+        read = slot_state.extra.pop("read_in_flight", None)
+        if read is not None:
+            read.close()
         with self._lock:
             slot_ref = slot_state.extra.pop("slot_ref", None)
             vision = slot_state.extra.pop("vision", None)
@@ -45128,8 +44787,14 @@ class _ServerV3SchedulerHooks:
         return getattr(_SERIAL_V3_YIELD_TLS, "solo_unread", 0)
 
     @property
-    def suspended_solo_decoding(self) -> bool:
-        return bool(getattr(_SERIAL_V3_YIELD_TLS, "solo_decoding", False))
+    def external_decoder_active(self) -> bool:
+        """A solo turn that has read its prompt waits for this step to return."""
+        return bool(getattr(_SERIAL_V3_YIELD_TLS, "in_yield", False)) and self.suspended_solo_unread <= 0
+
+    @property
+    def prompt_layers(self) -> int:
+        """Layers a prompt chunk can pause between."""
+        return len(self.qwen4_driver.model.layers) if self.qwen4_driver is not None else 1
 
     @property
     def suspended_solo_session_id(self) -> str | None:
@@ -45216,7 +44881,7 @@ class _ServerV3SchedulerHooks:
                 return max(0, int(fn() or 0))
         return 0
 
-    def prefill_packed_batch(self, batch: Any) -> dict[int, Any]:
+    def prefill_packed_batch(self, batch: Any) -> dict[int, Any] | None:
         if self.qwen4_coordinator is None:
             s0 = batch.slots[0]
             c0 = batch.contexts[0]
@@ -45225,81 +44890,86 @@ class _ServerV3SchedulerHooks:
                     s0, token_budget=int(batch.total_token_budget), context=c0
                 )
             }
+        chunk_start_s = time.perf_counter()
+        for slot in batch.slots:
+            slot.metadata.setdefault("_v3_chunk_started_s", chunk_start_s)
+        results = self.qwen4_coordinator.prefill_packed_batch(batch)
+        if results is None:
+            return None
+        for slot in batch.slots:
+            started_s = slot.metadata.pop("_v3_chunk_started_s", chunk_start_s)
+            res = results.get(int(slot.slot_id))
+            if res is not None:
+                self._report_read(slot, res, started_s)
+        return results
+
+    @staticmethod
+    def _report_read(slot: Any, res: Any, chunk_start_s: float) -> None:
+        """Tell the request's progress callback about a finished chunk."""
         from mtplx.engine.contracts import StopReason
 
-        chunk_start_s = time.perf_counter()
-        results = self.qwen4_coordinator.prefill_packed_batch(batch)
-        for slot in batch.slots:
-            res_obj = results.get(int(slot.slot_id))
-            if res_obj is None:
-                continue
-            cancel_ev = getattr(slot, "cancel_event", None)
-            if (
-                getattr(res_obj, "stop_reason", None) == StopReason.CANCELLED
-                or bool(getattr(res_obj, "cow_handoff_deferred", False))
-                or bool(getattr(slot, "is_terminal", False))
-                or bool(cancel_ev is not None and cancel_ev.is_set())
-            ):
-                continue
-            cb = slot.metadata.get("prefill_callback")
-            if not callable(cb):
-                continue
-            now_s = time.perf_counter()
-            started_s = float(
-                slot.metadata.setdefault("_v3_prefill_started_s", chunk_start_s)
+        cancel_ev = getattr(slot, "cancel_event", None)
+        if (
+            getattr(res, "stop_reason", None) == StopReason.CANCELLED
+            or bool(getattr(res, "cow_handoff_deferred", False))
+            or bool(getattr(slot, "is_terminal", False))
+            or bool(cancel_ev is not None and cancel_ev.is_set())
+        ):
+            return
+        cb = slot.metadata.get("prefill_callback")
+        if not callable(cb):
+            return
+        now_s = time.perf_counter()
+        started_s = float(slot.metadata.setdefault("_v3_prefill_started_s", chunk_start_s))
+        prompt_tokens = max(0, int(slot.prompt_len))
+        consumed = max(0, int(res.tokens_consumed))
+        processed = min(prompt_tokens, max(0, int(slot.prompt_tokens_done)) + consumed)
+        cached_tokens = min(
+            prompt_tokens,
+            max(0, int(getattr(slot, "prefix_restored_tokens", 0) or 0)),
+        )
+        computed_tokens = max(0, processed - cached_tokens)
+        chunk_elapsed_s = max(0.0, now_s - chunk_start_s)
+        elapsed_s = max(0.0, now_s - started_s)
+        done_prefill = bool(getattr(res, "done_prefill", False)) or (
+            prompt_tokens > 0 and processed >= prompt_tokens
+        )
+        payload: dict[str, Any] = {
+            "phase": "completed" if done_prefill else "chunk",
+            "tokens_total": prompt_tokens,
+            "tokens_done": processed,
+            "cached_tokens": cached_tokens,
+            "new_prefill_tokens": max(0, prompt_tokens - cached_tokens),
+            "chunk_size": consumed,
+            "elapsed_s": elapsed_s,
+            "started_s": started_s,
+            # Keep legacy V3 field names for backwards compatibility.
+            "prompt_tokens": prompt_tokens,
+            "processed_tokens": processed,
+            "chunk_tokens": consumed,
+        }
+        if not done_prefill:
+            payload["chunk_elapsed_s"] = chunk_elapsed_s
+            if consumed > 0 and chunk_elapsed_s > 0.0:
+                payload["chunk_prefill_tok_s"] = consumed / chunk_elapsed_s
+        else:
+            cache_hit = bool(slot.metadata.get("session_cache_hit", False)) or cached_tokens > 0
+            payload["cache_hit"] = cache_hit
+            payload["cache_source"] = str(
+                slot.metadata.get("session_cache_source") or ("ram" if cache_hit else "none")
             )
-            prompt_tokens = max(0, int(slot.prompt_len))
-            consumed = max(0, int(res_obj.tokens_consumed))
-            processed = min(prompt_tokens, max(0, int(slot.prompt_tokens_done)) + consumed)
-            cached_tokens = min(
-                prompt_tokens,
-                max(0, int(getattr(slot, "prefix_restored_tokens", 0) or 0)),
-            )
-            new_prefill_tokens = max(0, prompt_tokens - cached_tokens)
-            computed_tokens = max(0, processed - cached_tokens)
-            chunk_elapsed_s = max(0.0, now_s - chunk_start_s)
-            elapsed_s = max(0.0, now_s - started_s)
-            done_prefill = bool(getattr(res_obj, "done_prefill", False)) or (
-                prompt_tokens > 0 and processed >= prompt_tokens
-            )
-            payload: dict[str, Any] = {
-                "phase": "completed" if done_prefill else "chunk",
-                "tokens_total": prompt_tokens,
-                "tokens_done": processed,
-                "cached_tokens": cached_tokens,
-                "new_prefill_tokens": new_prefill_tokens,
-                "chunk_size": consumed,
-                "elapsed_s": elapsed_s,
-                "started_s": started_s,
-                "prompt_tokens": prompt_tokens,
-                "processed_tokens": processed,
-                "chunk_tokens": consumed,
-            }
-            if not done_prefill:
-                payload["chunk_elapsed_s"] = chunk_elapsed_s
-                if consumed > 0 and chunk_elapsed_s > 0.0:
-                    payload["chunk_prefill_tok_s"] = consumed / chunk_elapsed_s
-            else:
-                cache_hit = bool(slot.metadata.get("session_cache_hit", False)) or cached_tokens > 0
-                cache_source = str(
-                    slot.metadata.get("session_cache_source")
-                    or ("ram" if cache_hit else "none")
-                )
-                payload["cache_hit"] = cache_hit
-                payload["cache_source"] = cache_source
-                if computed_tokens > 0 and elapsed_s > 0.0:
-                    rate = computed_tokens / elapsed_s
-                    payload["prefill_tok_s"] = rate
-                    payload["prefill_wall_tok_s"] = rate
-            try:
-                cb(payload)
-            except _StreamCancelled:
-                ev = getattr(slot, "cancel_event", None)
-                if ev is not None and callable(getattr(ev, "set", None)):
-                    ev.set()
-            except Exception:
-                pass
-        return results
+            if computed_tokens > 0 and elapsed_s > 0.0:
+                rate = computed_tokens / elapsed_s
+                payload["prefill_tok_s"] = rate
+                payload["prefill_wall_tok_s"] = rate
+        try:
+            cb(payload)
+        except _StreamCancelled:
+            ev = getattr(slot, "cancel_event", None)
+            if ev is not None and callable(getattr(ev, "set", None)):
+                ev.set()
+        except Exception:
+            pass
 
     def prefill_chunk(
         self,
@@ -45311,89 +44981,16 @@ class _ServerV3SchedulerHooks:
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
         from mtplx.engine.contracts import StopReason
 
-        def _emit_v3_prefill_progress(res_obj: Any, chunk_start_s: float) -> None:
-            cancel_ev = getattr(slot, "cancel_event", None)
-            if (
-                getattr(res_obj, "stop_reason", None) == StopReason.CANCELLED
-                or bool(getattr(res_obj, "cow_handoff_deferred", False))
-                or bool(getattr(slot, "is_terminal", False))
-                or bool(cancel_ev is not None and cancel_ev.is_set())
-            ):
-                return
-            cb = slot.metadata.get("prefill_callback")
-            if not callable(cb):
-                return
-            now_s = time.perf_counter()
-            started_s = float(
-                slot.metadata.setdefault("_v3_prefill_started_s", chunk_start_s)
-            )
-            prompt_tokens = max(0, int(slot.prompt_len))
-            consumed = max(0, int(res_obj.tokens_consumed))
-            processed = min(prompt_tokens, max(0, int(slot.prompt_tokens_done)) + consumed)
-            cached_tokens = min(
-                prompt_tokens,
-                max(0, int(getattr(slot, "prefix_restored_tokens", 0) or 0)),
-            )
-            new_prefill_tokens = max(0, prompt_tokens - cached_tokens)
-            computed_tokens = max(0, processed - cached_tokens)
-            chunk_elapsed_s = max(0.0, now_s - chunk_start_s)
-            elapsed_s = max(0.0, now_s - started_s)
-            done_prefill = bool(getattr(res_obj, "done_prefill", False)) or (
-                prompt_tokens > 0 and processed >= prompt_tokens
-            )
-            payload: dict[str, Any] = {
-                "phase": "completed" if done_prefill else "chunk",
-                "tokens_total": prompt_tokens,
-                "tokens_done": processed,
-                "cached_tokens": cached_tokens,
-                "new_prefill_tokens": new_prefill_tokens,
-                "chunk_size": consumed,
-                "elapsed_s": elapsed_s,
-                "started_s": started_s,
-                # Keep legacy V3 field names for backwards compatibility.
-                "prompt_tokens": prompt_tokens,
-                "processed_tokens": processed,
-                "chunk_tokens": consumed,
-            }
-            if not done_prefill:
-                payload["chunk_elapsed_s"] = chunk_elapsed_s
-                if consumed > 0 and chunk_elapsed_s > 0.0:
-                    payload["chunk_prefill_tok_s"] = consumed / chunk_elapsed_s
-            else:
-                cache_hit = bool(slot.metadata.get("session_cache_hit", False)) or cached_tokens > 0
-                cache_source = str(
-                    slot.metadata.get("session_cache_source")
-                    or ("ram" if cache_hit else "none")
-                )
-                payload["cache_hit"] = cache_hit
-                payload["cache_source"] = cache_source
-                if computed_tokens > 0 and elapsed_s > 0.0:
-                    rate = computed_tokens / elapsed_s
-                    payload["prefill_tok_s"] = rate
-                    payload["prefill_wall_tok_s"] = rate
-            try:
-                cb(payload)
-            except _StreamCancelled:
-                ev = getattr(slot, "cancel_event", None)
-                if ev is not None and callable(getattr(ev, "set", None)):
-                    ev.set()
-            except Exception:
-                pass
-
         runtime = getattr(self.state, "runtime", None)
         step_fn = getattr(runtime, "v3_prefill_chunk", None)
+        if not callable(step_fn) and self.qwen4_coordinator is not None:
+            step_fn = self.qwen4_coordinator.prefill_chunk
         if callable(step_fn):
-            chunk_start_s = time.perf_counter()
+            started_s = slot.metadata.setdefault("_v3_chunk_started_s", time.perf_counter())
             res = step_fn(slot, token_budget=token_budget, context=context)
-            _emit_v3_prefill_progress(res, chunk_start_s)
-            return res
-
-        if self.qwen4_coordinator is not None:
-            chunk_start_s = time.perf_counter()
-            res = self.qwen4_coordinator.prefill_chunk(
-                slot, token_budget=token_budget, context=context
-            )
-            _emit_v3_prefill_progress(res, chunk_start_s)
+            if not res.paused:
+                slot.metadata.pop("_v3_chunk_started_s", None)
+                self._report_read(slot, res, started_s)
             return res
 
         gen_kwargs = dict(slot.metadata.get("generation_kwargs") or {})
@@ -57390,6 +56987,17 @@ def _run_generation_steps(
                     solo_session_id=session_id,
                 )
 
+            # A solo prompt pauses between layers while the group writes. The pause is a full
+            # turn for the group, taken inside this prompt's own forward.
+            from mtplx.batching.layer_slices import LayerSlices, sliced_by
+
+            _v3_scheduler = getattr(getattr(state, "v3_scheduler", None), "scheduler", None)
+            _layer_slices = (
+                LayerSlices(_v3_scheduler.read_budget_s, turn=_yield_after_read)
+                if _v3_scheduler is not None and not stream_mode
+                else None
+            )
+
             _settled_prefill_trimmed = False
 
             def _guarded_prefill_callback(payload: dict[str, Any]) -> None:
@@ -57409,6 +57017,8 @@ def _run_generation_steps(
                     )
                 if not stream_mode:
                     chunk_elapsed = float(payload.get("chunk_elapsed_s") or 0.0)
+                    if _layer_slices is not None:
+                        chunk_elapsed = max(0.0, chunk_elapsed - _layer_slices.take_given_s())
                     chunk_tokens = (
                         max(
                             0,
@@ -57536,6 +57146,7 @@ def _run_generation_steps(
                 round_context_scope(_gen_round_ctx),
                 (_temporary_env(request_env) if not stream_mode else nullcontext()),
                 prefill_chunk_size_override(prefill_chunk_tokens),
+                sliced_by(_layer_slices),
                 _owner_preemption_guard(
                     state,
                     live_decode_sink=_live_decode_sink,

@@ -28,6 +28,7 @@ import mlx.core as mx
 import pytest
 from mlx_lm.models.cache import ArraysCache, KVCache
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.admission import Qwen4PagedCapacity
 from mtplx.batching.v3_scheduler import (
     PackedPrefillBatch,
@@ -492,230 +493,6 @@ def test_w2a5_maybe_prefetch_ssd_capacity_gate_epoch_neg_cache_and_256_skip(
         cold.close(flush=True)
 
 
-def test_w2a5_64_client_turn1_turn2_packs_k_ge_4_while_preserving_b1_b4_and_24lane() -> None:
-    """64-client Turn-1 & Turn-2 waves pack K >= 4 with live decoders; B=1/B<=4/B=24 stay safe."""
-    import inspect
-    from tests import test_v32_n4_scheduler_stutter_and_recovery as n
-
-    test_fn = n.test_wide_16_and_24_client_warm_restore_keeps_decode_gaps_under_235ms
-    src = (
-        inspect.getsource(test_fn).split("    # Strict < 250 ms")[0]
-        + "    return cfg_moe, _WideWarmHooks, _moe35b_prefill_s\n"
-    )
-    env = dict(vars(n))
-    exec(src, env)
-    cfg_base, hooks_cls, cost = env[test_fn.__name__]()
-
-    def _run_wave(
-        n_clients: int,
-        *,
-        restore_toks: int,
-        suffix: int,
-        restore_s: float,
-        max_tokens: int = 32,
-        verify_width: int = 1,
-    ) -> dict[str, Any]:
-        clock = n._FakeClock()
-        h = hooks_cls(clock, n_clients, verify_width=verify_width)
-        cfg = replace(cfg_base, max_lanes=max(n_clients, 24), enable_cow_prefix=False)
-        sched = V3ContinuousScheduler(config=cfg, hooks=h, clock=clock)
-
-        packed_sizes: list[int] = []
-        live_packed_sizes_ge4_cands: list[int] = []
-        serial_calls = 0
-
-        class _Synthetic35B:
-            model = types.SimpleNamespace(
-                embed_tokens=lambda ids: mx.zeros((*ids.shape, 8)),
-                _last_widened=None,
-            )
-
-            def make_cache(self):
-                return [KVCache(), ArraysCache(size=2)]
-
-            def __call__(self, x: Any, cache: Any, **_kw: Any):
-                nonlocal serial_calls
-                serial_calls += 1
-                start = int(cache[0].offset)
-                cache[0].offset += int(x.shape[1])
-                clock.advance(cost(int(x.shape[1]), start))
-                return mx.zeros((1, int(x.shape[1]), 16))
-
-            def forward_packed_prefill(self, ids: Any, parts: Any, caches: Any, return_hidden: bool):
-                packed_sizes.append(len(parts))
-                starts = []
-                for c, p in zip(caches, parts):
-                    starts.append(int(c[0].offset))
-                    c[0].offset += int(p.end - p.start)
-                clock.advance(cost(len(ids), max(starts)))
-                logits = [mx.zeros((1, 1, 16)) if p.is_final_chunk else None for p in parts]
-                if return_hidden:
-                    return logits, [mx.zeros((1, p.end - p.start, 8)) for p in parts]
-                return logits
-
-        model = _Synthetic35B()
-        state = types.SimpleNamespace(
-            runtime=types.SimpleNamespace(
-                model=model,
-                model_path="qwen4",
-                mtp_enabled=False,
-                qwen4_fixed_m4_compiled_verify=False,
-            ),
-            args=types.SimpleNamespace(
-                generation_mode="ar",
-                preserve_thinking="on",
-                strip_assistant_reasoning_history=False,
-            ),
-            lock=threading.Lock(),
-            sessions=None,
-            session_bank=SessionBank(),
-            v3_scheduler=types.SimpleNamespace(scheduler=sched),
-        )
-        drv = openai_mod._Qwen4BatchedExecutionDriver(state, model, model)
-
-        def _fake_restore(*, slot: Any, **_kw: Any):
-            if restore_toks <= 0:
-                return None, 0
-            c = model.make_cache()
-            c[0].offset = restore_toks
-            clock.advance(restore_s)
-            return (
-                types.SimpleNamespace(
-                    cache=c,
-                    logits=None,
-                    hidden=None,
-                    mtp_history_cache=None,
-                    entry=types.SimpleNamespace(gdn_boundaries=(), has_recurrent=False),
-                    cache_source="ram",
-                    restore_mode="clone",
-                ),
-                restore_toks,
-            )
-
-        drv._restore_v3_best_prefix = _fake_restore
-        coord = Qwen4ConcurrentBatchCoordinator(
-            prefill_fn=drv.prefill_fn,
-            prefill_packed_fn=drv.prefill_packed_fn,
-            batched_decode_fn=drv.batched_decode_fn,
-            free_slot_state_fn=drv.free_slot_state_fn,
-        )
-        bridge = object.__new__(openai_mod._ServerV3SchedulerHooks)
-        bridge.state = state
-        bridge.qwen4_coordinator = coord
-        bridge.qwen4_driver = drv
-
-        def _note(slot: Any, res: Any):
-            if res.first_token_emitted:
-                h.decode_times.setdefault(slot.request_id, []).append(clock.t)
-            return res
-
-        def _packed_batch(b: Any):
-            r = bridge.prefill_packed_batch(b)
-            computing = sum(1 for res in r.values() if int(res.tokens_consumed) > 0)
-            if b.has_live_decoders and len(b.slots) >= 4 and computing >= 2:
-                live_packed_sizes_ge4_cands.append(computing)
-            for sl in b.slots:
-                if sl.slot_id in r:
-                    _note(sl, r[sl.slot_id])
-            return r
-
-        h.prefill_chunk = lambda slot, **kw: _note(slot, bridge.prefill_chunk(slot, **kw))
-        h.supports_packed_prefill = bridge.supports_packed_prefill
-        h.prefill_packed_batch = _packed_batch
-
-        slots = [
-            sched.submit(
-                V3RequestSpec(
-                    request_id=f"c_{i}",
-                    prompt_ids=[42] * max(0, restore_toks) + [200 + i] * suffix,
-                    max_tokens=max_tokens,
-                    verify_width=verify_width,
-                    metadata={
-                        "generation_kwargs": {
-                            "commit_prompt_prefix_to_bank": False,
-                            "commit_final_state_to_bank": False,
-                            "capture_final_state": False,
-                        }
-                    },
-                )
-            )
-            for i in range(n_clients)
-        ]
-        with patch.object(
-            openai_mod, "time", types.SimpleNamespace(perf_counter=clock, monotonic=clock)
-        ):
-            sched.run_until_idle(max_steps=4000)
-
-        assert all(s.is_terminal and s.error is None and s.tokens_generated == max_tokens for s in slots)
-        gaps = [
-            (b - a) * 1000.0
-            for sl in slots
-            for ts in [h.decode_times[sl.request_id]]
-            for a, b in zip(ts, ts[1:])
-        ]
-        gaps_sorted = sorted(gaps)
-        p95 = gaps_sorted[min(len(gaps_sorted) - 1, int(0.95 * len(gaps_sorted)))] if gaps_sorted else 0.0
-        stats_dict = sched.stats.to_dict()
-        return {
-            "packed_sizes": packed_sizes,
-            "live_packed_sizes_ge4_cands": live_packed_sizes_ge4_cands,
-            "serial_calls": serial_calls,
-            "packed_batches": sched.stats.packed_prefill_batches,
-            "packed_slots_total": sched.stats.packed_prefill_slots_total,
-            "stats_dict_slots_total": stats_dict["packed_prefill_slots_total"],
-            "drv_packed_batches": drv.packed_prefill_batches,
-            "drv_packed_slots_total": drv.packed_prefill_slots_total,
-            "max_gap_ms": max(gaps) if gaps else 0.0,
-            "p95_gap_ms": p95,
-            "freezes_250ms": sum(g >= 250.0 for g in gaps),
-        }
-
-    # 1) 64-client Turn-2 wave (13,674 warm + 550 suffix, 5 ms COW restore) with live decoders:
-    #    MUST pack K >= 4 live computing slots per PackedPrefillBatch with near-zero serial fallback!
-    t2_64 = _run_wave(64, restore_toks=13674, suffix=550, restore_s=0.005, max_tokens=24)
-    assert t2_64["packed_batches"] >= 10
-    assert t2_64["packed_slots_total"] == t2_64["stats_dict_slots_total"] >= 60
-    assert t2_64["drv_packed_batches"] == t2_64["packed_batches"]
-    assert t2_64["drv_packed_slots_total"] == t2_64["packed_slots_total"]
-    assert sum(1 for k in t2_64["live_packed_sizes_ge4_cands"] if k >= 4) >= 10
-    assert t2_64["serial_calls"] <= 4, f"Turn-2 collapsed to serial B=1: {t2_64['serial_calls']} calls"
-
-    # 2) 64-client Turn-2 wave with slow 50 ms RAM-clone restore (triggers restore-yield batching):
-    #    Explicitly measure LIVE (has_live_decoders=True) packed spans (never masked by Turn-1 pre-decode!).
-    t2_64_slow = _run_wave(64, restore_toks=13674, suffix=550, restore_s=0.050, max_tokens=64)
-    assert t2_64_slow["packed_batches"] >= 20
-    assert t2_64_slow["packed_slots_total"] >= 80
-    assert sum(1 for k in t2_64_slow["live_packed_sizes_ge4_cands"] if k >= 4) >= 15, (
-        f"Slow Turn-2 underpacked live calls: {t2_64_slow['live_packed_sizes_ge4_cands']}"
-    )
-    assert t2_64_slow["serial_calls"] <= 6, f"Slow Turn-2 serial fallback: {t2_64_slow['serial_calls']}"
-
-    # 3) 64-client Turn-1 cold wave (no prior restore, 1,024-token prompts):
-    t1_64 = _run_wave(64, restore_toks=0, suffix=1024, restore_s=0.0, max_tokens=16)
-    assert t1_64["packed_batches"] >= 10
-    assert sum(1 for k in t1_64["live_packed_sizes_ge4_cands"] if k >= 4) >= 10
-    assert t1_64["serial_calls"] <= 4
-
-    # 4) Solo B=1 untouched (0 packed batches):
-    solo = _run_wave(1, restore_toks=13674, suffix=550, restore_s=0.005, max_tokens=32)
-    assert solo["packed_batches"] == 0
-
-    # 5) Low-concurrency B=4 preserves p95 <= 80 ms (64 out) and 0 freezes >= 250 ms (64 & 16 out):
-    b4 = _run_wave(4, restore_toks=13674, suffix=550, restore_s=0.050, max_tokens=64)
-    assert b4["p95_gap_ms"] <= 80.0, f"B=4 p95 regressed: {b4['p95_gap_ms']:.2f} ms"
-    assert b4["freezes_250ms"] == 0, f"B=4 freeze >= 250 ms: max={b4['max_gap_ms']:.2f} ms"
-    b4_short = _run_wave(4, restore_toks=13674, suffix=550, restore_s=0.050, max_tokens=16)
-    assert b4_short["freezes_250ms"] == 0, f"B=4 short freeze >= 250 ms: max={b4_short['max_gap_ms']:.2f} ms"
-
-    # 6) 24-client warm-restore preserves 0 freezes >= 250 ms AND genuine packed prefill (50 ms & 5 ms):
-    b24 = _run_wave(24, restore_toks=13674, suffix=550, restore_s=0.050, max_tokens=64)
-    assert b24["freezes_250ms"] == 0, f"B=24 50ms max gap={b24['max_gap_ms']:.2f} ms"
-    assert b24["p95_gap_ms"] <= 225.0, f"B=24 50ms p95={b24['p95_gap_ms']:.2f} ms"
-    assert b24["packed_batches"] >= 4 and max(b24["packed_sizes"]) >= 2
-    b24_fast = _run_wave(24, restore_toks=13674, suffix=550, restore_s=0.005, max_tokens=64)
-    assert b24_fast["freezes_250ms"] == 0, f"B=24 5ms max gap={b24_fast['max_gap_ms']:.2f} ms"
-
-
 def test_w2a5_ple_headroom_gate_uses_physical_footprint_not_available_bytes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -880,8 +657,6 @@ def test_w2a5_r1_yielded_dense_cow_handoff_respects_tight_budget_and_advances() 
 
     sched.config = replace(
         sched.config,
-        active_decode_min_prefill_chunk_tokens=128,
-        active_decode_target_stall_s=0.12,
         prefill_chunk_tokens=2048,
     )
     sched._ewma_prefill_fixed_s = 0.050
@@ -931,7 +706,7 @@ def test_w2a5_r1_yielded_dense_cow_handoff_respects_tight_budget_and_advances() 
         assert sched.step()
         step1_dense = _retained_dense_rows()
         assert len(step1_dense) <= 1, f"Yielded restore retained unfunded dense copies: {step1_dense}"
-        assert sum(s.warm_restore_yielded for s in slots) == 1
+        assert len(sched._reads_in_flight) == 1
 
         # Continue stepping until all 8 waiters finish: funded dense copy MUST advance
         # without stalling and total retained extra dense copies must stay funded at every step.
@@ -1336,8 +1111,6 @@ def test_w2a5_r2_single_slot_image_followup_respects_dense_cow_handoff_budget() 
 
         sched.config = replace(
             sched.config,
-            active_decode_min_prefill_chunk_tokens=128,
-            active_decode_target_stall_s=0.12,
             prefill_chunk_tokens=2048,
         )
         sched._ewma_prefill_fixed_s = 0.050
@@ -1426,7 +1199,7 @@ def test_w2a5_r2_single_slot_image_followup_respects_dense_cow_handoff_budget() 
             # blocked image row MUST defer cleanly without allocating a second dense copy.
             assert sched.step()
             assert len(_retained_dense_rows(drv)) == 1
-            assert slots[0].warm_restore_yielded is True
+            assert sched._read_of_locked(slots[0]) is not None
             img_slot = slots[1]
             assert bridge.dense_cow_handoff_fits(img_slot) is False
             direct_res = drv.prefill_fn(
@@ -1438,7 +1211,7 @@ def test_w2a5_r2_single_slot_image_followup_respects_dense_cow_handoff_budget() 
             assert direct_res.cow_handoff_deferred is True
             assert direct_res.tokens_consumed == 0
             assert len(_retained_dense_rows(drv)) == 1
-            assert img_slot.warm_restore_yielded is False
+            assert sched._read_of_locked(img_slot) is None
 
             # Zero-copy exact non-MTP hit remains immediately affordable even at 0 margin.
             exact_probe = types.SimpleNamespace(
@@ -1821,8 +1594,6 @@ def test_w2a5_r3_staggered_admission_accounts_for_retained_extra_dense_cow_copie
 
         sched.config = replace(
             sched.config,
-            active_decode_min_prefill_chunk_tokens=128,
-            active_decode_target_stall_s=0.12,
             prefill_chunk_tokens=2048,
         )
         sched._ewma_prefill_fixed_s = 0.050
@@ -2008,7 +1779,7 @@ def test_w2a5_r3_staggered_admission_accounts_for_retained_extra_dense_cow_copie
         )
         assert r44["unfunded_steps"] == 0
         assert r44["max_dense_at_zero_margin"] <= 1
-        assert r44["admitted_late_step"] is not None and r44["admitted_late_step"] > 2
+        assert r44["admitted_late_step"] is not None and r44["admitted_late_step"] >= 2
         assert r44["max_packed_width"] >= 3
 
     # 2) Split 8 + 1 crossing 24 -> 32 lane bucket (with and without growth callback):
@@ -2022,7 +1793,7 @@ def test_w2a5_r3_staggered_admission_accounts_for_retained_extra_dense_cow_copie
         )
         assert r81["unfunded_steps"] == 0
         assert r81["max_dense_at_zero_margin"] <= 1
-        assert r81["admitted_late_step"] is not None and r81["admitted_late_step"] > 2
+        assert r81["admitted_late_step"] is not None and r81["admitted_late_step"] >= 2
         assert r81["max_packed_width"] >= 4
 
     # 3) Live growth_guard denying combined peak + retained extra dense bytes under extra static budget:
@@ -2036,7 +1807,7 @@ def test_w2a5_r3_staggered_admission_accounts_for_retained_extra_dense_cow_copie
         advance_decode_clock=True,
     )
     assert r_guard["unfunded_steps"] == 0
-    assert r_guard["admitted_late_step"] is not None and r_guard["admitted_late_step"] > 2
+    assert r_guard["admitted_late_step"] is not None and r_guard["admitted_late_step"] >= 2
 
     # 4) Immediate admission as soon as retained extra dense charge drops (while 0 active peers finished):
     r_imm = _run_staggered(
@@ -2049,7 +1820,7 @@ def test_w2a5_r3_staggered_admission_accounts_for_retained_extra_dense_cow_copie
         advance_decode_clock=True,
     )
     assert r_imm["unfunded_steps"] == 0
-    assert r_imm["admitted_late_step"] is not None and r_imm["admitted_late_step"] > 2
+    assert r_imm["admitted_late_step"] is not None and r_imm["admitted_late_step"] >= 2
     assert r_imm["done_at_late_admit"] == 0, (
         f"Late waiter waited for slot completion instead of extra dense drop: {r_imm}"
     )

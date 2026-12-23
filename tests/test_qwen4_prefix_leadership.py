@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.cow_prefix import CowPrefixStore
 from mtplx.batching.prefix_waiter import (
     MtplxPrefixWaiter,
@@ -50,6 +51,9 @@ class _RowsModel:
     def history(self, hidden, embeddings, cache):
         assert hidden.shape == embeddings.shape
         cache[0].kv.update_and_fetch(hidden[:, None], embeddings[:, None])
+
+    def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+        return read_in_one_go(self, x, cache, input_embeddings)
 
     def __call__(self, x, cache, input_embeddings=None):
         from mtplx.attention_context import current_attention_phase
@@ -114,7 +118,6 @@ def _v3_env(*, max_lanes: int = 8, prefill_chunk_tokens: int = 4096):
         cfg = V3SchedulerConfig(
             max_lanes=max_lanes,
             prefill_chunk_tokens=prefill_chunk_tokens,
-            active_decode_prefill_chunk_tokens=512,
             total_kv_budget_bytes=1 << 34,
             enable_cow_prefix=False,
             enable_prefix_coalescing=True,

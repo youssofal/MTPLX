@@ -24,8 +24,6 @@ import pytest
 
 from mtplx.batching.mtp_group_planner import MtpGroupPlanner
 from mtplx.batching.v3_scheduler import (
-    DEFAULT_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS,
-    DEFAULT_MAX_DECODE_PAUSE_S,
     DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS,
     V3ContinuousScheduler,
     V3DecodeStepResult,
@@ -186,7 +184,6 @@ def test_cooperative_serial_yield_interleaves_v3_and_isolates_context() -> None:
         config=V3SchedulerConfig(
             max_lanes=4,
             prefill_chunk_tokens=4,
-            active_decode_prefill_chunk_tokens=4,
             enable_cow_prefix=False,
             enable_prefix_coalescing=False,
         ),
@@ -259,7 +256,7 @@ def test_cooperative_serial_yield_isolates_peer_exception() -> None:
             hooks=object(),
         )
 
-        def pump_step(self) -> bool:
+        def pump_step(self, **_kw) -> bool:
             raise RuntimeError("boom")
 
     state = SimpleNamespace(v3_scheduler=_BrokenAdapter(), model_scheduler=None, runtime=None)
@@ -336,9 +333,6 @@ def test_inline_owner_loop_does_not_wedge_on_transient_false_step() -> None:
 
 
 def test_prefill_chunk_capped_when_active_decoders_wait() -> None:
-    assert DEFAULT_MAX_DECODE_PAUSE_S <= 0.15
-    assert DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS <= 1024
-    assert 256 <= DEFAULT_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS <= 1024
 
     now_box = [0.0]
 
@@ -346,11 +340,15 @@ def test_prefill_chunk_capped_when_active_decoders_wait() -> None:
         now_box[0] += 0.01
         return now_box[0]
 
-    hooks = _DummyStepHooks()
+    class _TimedHooks(_DummyStepHooks):
+        def prefill_chunk(self, slot: Any, *, token_budget: int, context: Any) -> V3PrefillStepResult:
+            now_box[0] += token_budget * 0.0005
+            return super().prefill_chunk(slot, token_budget=token_budget, context=context)
+
+    hooks = _TimedHooks()
     cfg = V3SchedulerConfig(
         max_lanes=4,
         prefill_chunk_tokens=2048,
-        active_decode_prefill_chunk_tokens=512,
         enable_cow_prefix=False,
         enable_prefix_coalescing=False,
     )
@@ -366,9 +364,8 @@ def test_prefill_chunk_capped_when_active_decoders_wait() -> None:
     sched.run_until_idle(max_steps=64)
 
     late_budgets = [b for rid, b in hooks.prefill_budgets if rid == "late-long"]
-    # While cold-solo was actively decoding, late-long's chunks were capped <= 512!
-    assert late_budgets[0] <= 512
-    assert any(b == 512 for b in late_budgets)
+    # Beside a writer, a driver that cannot pause between layers reads narrow chunks.
+    assert late_budgets[0] == 256
 
 
 # ---------------------------------------------------------------------------
