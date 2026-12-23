@@ -241,6 +241,45 @@ def test_a_row_of_restores_does_not_add_up_to_one_long_pause(machine):
     assert max(gaps(m.sent["writer"])) <= 0.200  # the round itself takes half of it
 
 
+def test_agents_that_wait_for_the_disk_do_not_hold_up_the_ready_ones(machine):
+    m = machine(restore_s=0.005)
+    m.writer()
+    names = ["ready0", "ready1", "disk0", "disk1", "disk2", "disk3", "disk4"]
+    for i, name in enumerate(names):
+        m.save(name, prompt(20 + i, 80))
+    arrived, restore, lookups = m.now, m.driver._restore_v3_best_prefix, []
+
+    def lookup(**kw):
+        slot = kw["slot"]
+        if slot.request_id.startswith("ready"):
+            return restore(**kw)
+        lookups.append(slot.request_id)
+        m.now += 0.004
+        slot.metadata.update(_ssd_prefetch_pending=True, _ssd_prefetch_deadline_s=time.monotonic() + 1000)
+        return m.driver._SSD_PREFETCH_PENDING, 0
+
+    m.driver._restore_v3_best_prefix = lookup
+    slots = [m.ask(name, prompt(20 + i, 80) + prompt(60 + i, 100)) for i, name in enumerate(names)]
+    m.finish(*slots[:2])
+    assert m.sent["ready0"][0] - arrived <= 0.300
+    assert sorted(lookups) == names[2:]  # once each, not again in every plan
+
+
+def test_a_slow_mac_gets_to_read_what_it_has_restored(machine):
+    m = machine(restore_s=0.005)
+    m.writer()
+    prepare = m.driver._prepare_slot_for_prefill
+
+    def slowly(*a, **kw):
+        m.now += 0.003  # also for an agent that was restored before
+        return prepare(*a, **kw)
+
+    m.driver._prepare_slot_for_prefill = slowly
+    for i in range(8):
+        m.save(f"a{i}", prompt(20 + i, 80))
+    m.finish(*[m.ask(f"a{i}", prompt(20 + i, 80) + prompt(60 + i, 20), out=2) for i in range(8)])
+
+
 # ------------------------------------------------------------- A cancelled agent stays away
 
 

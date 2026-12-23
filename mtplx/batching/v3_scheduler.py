@@ -4526,6 +4526,8 @@ class V3ContinuousScheduler:
             return False
         if self._read_of_locked(slot) is not None:
             return False
+        if self._slot_is_ssd_pending_locked(slot, time.monotonic()):
+            return False  # Looking it up again would only use up the pause the others read in.
         if not self._slot_dense_cow_handoff_fits_locked(slot):
             return False
         # A leader that others wait for reads alone up to the shared boundary and publishes there.

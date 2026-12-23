@@ -42841,12 +42841,13 @@ class _Qwen4BatchedExecutionDriver:
         It never pauses, so no plan outlives a prompt that is cancelled meanwhile. It ends without rows
         when a prompt has nothing left to read, because that one can write now, and when the restores
         have used up the writers' pause. What is restored by then waits with its slot for the next plan.
+        Either way somebody got further, so the forward always comes.
         """
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
 
         results: dict[int, Any] = {}
         rows: list[dict[str, Any]] = []
-        started = time.perf_counter()
+        restoring_s = 0.0
         for slot_state, slot, context in entries:
             if room <= 0:
                 break
@@ -42862,6 +42863,8 @@ class _Qwen4BatchedExecutionDriver:
                 results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, error=exc)
                 return results, []
             restore_s = max(0.0, time.perf_counter() - restore_start_s)
+            if prep["first_prefill"]:
+                restoring_s += restore_s
             result = prep["early_result"]
             if result is None:
                 start = int(slot.prompt_tokens_done)
@@ -42890,7 +42893,7 @@ class _Qwen4BatchedExecutionDriver:
                 )
                 room -= end - start
             results[sid] = result
-            if result.advanced or self._restore_held_writers(context, time.perf_counter() - started):
+            if result.advanced or self._restore_held_writers(context, restoring_s):
                 return results, []
         return results, rows
 
