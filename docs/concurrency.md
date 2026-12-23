@@ -14,7 +14,7 @@ random-number state, stop state, and logical KV ownership.
 
 | Value | Behavior |
 |---|---|
-| `serial` | The default. Requests normally run one at a time. Qwen4 can batch compatible requests automatically and Inkling 2 Mini can share rounds across streams. |
+| `serial` | The default. Requests normally run one at a time. Qwen4 can batch compatible requests automatically and Inkling 2 Mini can share rounds across streams. Mistral 5 Nano answers one request at a time. |
 | `cooperative` | Interleave independently owned request work where the backend supports it |
 | `ar_batch` | Batch target-only autoregressive decode on a compatible backend |
 | `mtp_batch` | Batch native-MTP decode using a model-specific installed MTP lane |
@@ -29,7 +29,7 @@ installed model/backend implementation.
 
 `hyper` is not a concurrency mode: external admission is fixed at 1, and
 simultaneous requests queue FIFO behind the active one with exactly the
-semantics `serial` gives. What distinguishes it is where width goes — when the
+semantics `serial` gives. What distinguishes it is where width goes: when the
 width machinery is installed, batch rows hold self-generated speculative
 branches of the one admitted request, never a second client. At width 1 (the
 current singleton chassis) a request rides the untouched serial generation
@@ -108,6 +108,12 @@ and after a test. An increase at width four means four requests shared
 decode work. For end-to-end aggregate throughput, divide the sum of
 completion tokens by the time from the first submission to the last
 completion, including any time in the queue.
+
+## Mistral 5 Nano
+
+Mistral 5 Nano answers one request at a time. Several agents can use the same
+server, but a request that arrives while another one is answered waits for its
+turn.
 
 ## Backend implementations
 
