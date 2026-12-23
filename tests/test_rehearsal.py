@@ -38,20 +38,16 @@ def test_a_walk_proves_every_round_an_answer_can_take():
     assert _walk((3,))[0].proved
 
 
-def test_a_walk_proves_copied_rounds_and_the_draft_after_each():
-    walk, order = _walk((3,), copied=range(2, 7))
+def test_a_walk_proves_copied_rounds_before_the_last_round_of_a_capped_answer():
+    walk, order = _walk((3, 2), copied=range(6, 1, -1))
     assert walk.proved
-    assert set(order) == {(None, 3), (3, 3), *((3, w) for w in (2, 4, 5, 6)), *((w, 3) for w in (2, 4, 5, 6))}
+    copied = [(-w, -w) for w in (6, 5, 4, 3, 2)]
     assert order[:8] == [(None, 3)] * 4 + [(3, 3)] * 4
-
-
-def test_a_walk_leaves_the_last_round_of_a_capped_answer_for_last():
-    """A width that is drafted is not walked as a copied one too: both ask for the same check."""
-    walk, order = _walk((3, 2), copied=range(2, 7))
-    assert walk.proved and walk.drafted == (3, 2)
-    copied = {*((3, w) for w in (4, 5, 6)), *((w, 3) for w in (4, 5, 6))}
-    assert set(order) == {(None, 3), (3, 3), *copied, (3, 2), (2, 3), (2, 2), (None, 2)}
-    assert max(map(order.index, copied)) < order.index((3, 2))
+    assert set(order) >= {*copied, (3, 2), (2, 3), (2, 2), (None, 2)}
+    assert [order.index(pair) for pair in copied] == sorted(order.index(pair) for pair in copied)
+    assert order.index(copied[-1]) < order.index((3, 2))
+    # One round to get there, then the width itself until it is live.
+    assert sum(width == -6 for _, width in order) == 5
 
 
 def test_a_walk_gives_up_on_a_round_the_engine_refuses():

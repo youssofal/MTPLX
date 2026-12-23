@@ -18247,23 +18247,6 @@ def _nemochonk_mtp_on_device_accept(
     return acc_int, None, (tok_int if need_bonus else None), alpha_list
 
 
-def _meet_nemochonk_accepts(vocab: int, sampler: SamplerConfig, should_stop: Callable[[], bool] | None) -> None:
-    """Rehearse the acceptance of copied and looked-up rounds of one to five tokens.
-
-    Each number of tokens has a graph of its own, with and without the draw behind the last
-    one. The first use of one held an answer for 0.14, 0.5 and 2.5 s.
-    """
-
-    certain = SparseDistribution(token_ids=np.zeros(1, dtype=np.int64), probs=np.ones(1), vocab_size=vocab)
-    for bonus, count in ((bonus, count) for bonus in (True, False) for count in (5, 1, 2, 3, 4)):
-        if should_stop is not None and should_stop():
-            return
-        _nemochonk_mtp_on_device_accept(
-            mx.zeros((count + 1, vocab), dtype=mx.float32), [0] * count, [certain] * count, sampler,
-            [0.5] * count, [0.5] * (count + 1) if bonus else 0.5, need_bonus=bonus,
-        )
-
-
 def _is_nemochonk_runtime(rt: Any) -> bool:
     return _default_lossless_block_drafter_family_name(rt) == "nemochonk"
 
@@ -25437,8 +25420,6 @@ def generate_mtpk(
             if ccopy_active and copy_bank_enabled and compiled_verify_bank is not None else (),
         )
         stop_token_ids, adaptive_policy, _v3_lookup_active = set(), None, False
-        if _nemochonk_verify and _rehearsing.seconds is None:
-            _meet_nemochonk_accepts(int(logits.shape[-1]), sampler, abort_check)
         # It ends as an answer does, with the step that puts the chat away.
         capture_final_state = capture_final_state or not _rehearsing.context
         _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context)
@@ -25450,7 +25431,7 @@ def generate_mtpk(
                 _walk.saw(
                     _walk_width,
                     _walk_now[1] > _walk_mark[1]
-                    and (_walk_now[0] > _walk_mark[0] or _walk_width not in _walk.drafted),
+                    and (_walk_now[0] > _walk_mark[0] or _walk_width < 0),
                 )
             _walk_mark, _walk_width = _walk_now, _walk.next()
             if _walk_width is None:
@@ -25640,7 +25621,7 @@ def generate_mtpk(
                 if len(tokens) >= late_depth_switch_after
                 else late_depth_before
             )
-        if _walk is not None and _walk_width in _walk.drafted:
+        if _walk is not None and _walk_width > 0:
             planned_depth = _walk_width - 1
         planned_depth = max(1, min(int(planned_depth), int(speculative_depth)))
         correction_cache_enabled = online_correction_cache or prompt_correction_cache
@@ -25874,8 +25855,8 @@ def generate_mtpk(
             _cc_block: list[int] = []
             if _walk is not None:
                 _cc_ext = 0
-                if _walk_width not in _walk.drafted:
-                    _cc_block = _rehearsal.invented_tokens(_walk_width - 1)
+                if _walk_width < 0:
+                    _cc_block = _rehearsal.invented_tokens(-_walk_width - 1)
             elif _cc_pos is not None and _cc_ext >= ccopy_min_ext:
                 # Probation: full-size blocks only after the acceptance EMA
                 # proves this content pays (>=2 sampled rounds holding the
@@ -26093,6 +26074,13 @@ def generate_mtpk(
                             _cc_u_smp,
                             need_bonus=False,
                         )
+                        if _walk is not None:
+                            # A looked-up text of this length also draws the token behind it: a
+                            # graph of its own, whose first use held answers for up to 2.5 s.
+                            _nemochonk_mtp_on_device_accept(
+                                _cc_accept[0], _cc_block, _cc_point_probs, sampler, _cc_u_acc,
+                                [_cc_u_smp] * (len(_cc_block) + 1), need_bonus=True,
+                            )
                     else:
                         _cc_nacc, _cc_correction = _point_mass_block_accept(
                             _cc_accept[0], _cc_block, sampler, rng
