@@ -41740,9 +41740,10 @@ class _Qwen4BatchedExecutionDriver:
 
         limits = self._cohort_limits(req_ids)
         # Two or more streams share one page pool, plain or drafting: each pays for its own
-        # length, and one that joins or leaves copies nobody else's context. A stream whose
-        # context is in a pool already goes on there alone.
-        paged = len(req_ids) >= 2 or any(
+        # length, and one that joins or leaves copies nobody else's context. The first of several
+        # starts there while the others still read, and a stream whose context is in a pool already
+        # goes on there alone: their rounds are proved while the server is idle (``group_rehearsal``).
+        paged = len(req_ids) >= 2 or len(self._live_slots) >= 2 or any(
             isinstance(entry, HeldQSACache) for sid in req_ids for entry in self._slot_single_caches.get(sid, ())
         )
         if not self._active_slot_ids and req_ids:

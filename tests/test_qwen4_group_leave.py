@@ -192,6 +192,25 @@ def test_a_newcomer_takes_the_place_of_a_chat_that_left_instead_of_moving_the_po
         assert _same(driver._active_cache[0].extract_slot(at), _bank(4000, 10 * sid))
 
 
+def test_the_first_of_several_starts_where_the_others_will_join_it(driver, cost) -> None:
+    driver.arrive(1, 1000)
+    driver._sync_active_cohort((1,))
+    assert not driver._active_cache_is_paged()  # nobody else is here: its rows stay as they are
+    driver._retain_cohort((), park=False)
+    for sid in (2, 3):
+        driver.arrive(sid, 1000)
+    driver._sync_active_cohort((2,))  # the other one still reads its prompt
+    group, drafts = driver._active_cache[0], driver._active_mtp_cache[0]
+    assert group.is_paged and drafts.is_paged
+    pages = [list(p) for p in group._slot_pages]
+    cost.waits = 0
+    driver._sync_active_cohort((2, 3))
+    assert driver._active_cache[0]._slot_pages[:1] == pages and cost.waits == 0
+    for at, sid in enumerate((2, 3)):
+        assert _same(driver._active_cache[0].extract_slot(at), _bank(1000, 10 * sid))
+        assert _same(driver._active_mtp_cache[0].extract_slot(at), _bank(999, 100 + sid))
+
+
 def test_one_ends_as_another_joins(driver, cost) -> None:
     for sid in (1, 2, 3):
         driver.arrive(sid, 600)
