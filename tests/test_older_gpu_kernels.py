@@ -143,6 +143,21 @@ for dtype in (mx.float16, mx.bfloat16):
             [b.cache_clear() for b in builders]
             got.append(run())
         out["experts"][f"{dtype} rows {rows}"] = [same(a, b) and bool(mx.all(mx.isfinite(b)).item()) and bool(mx.any(b != 0).item()) for a, b in zip(*got)]
+
+# Packs with plain experts: from 3.0 to 3.2.1 the load check refused every check of 2 or more rows here, because the library
+# sums rows one at a time before M3 and the kernel does not. Optimized-Quality and Flash-Next then ran the slow chain.
+import sys
+sys.path.insert(0, "tests")
+from test_moe_grouped_verify import _synthetic_layer
+
+lut.serves, out["plain_experts"] = (lambda rows: False), {}
+[b.cache_clear() for b in builders]
+flash = dict(hidden=2560, num_experts=128, top_k=10, inter=640, shared_inter=640)
+for name, packing, shape in (("quality", moe.OPTIMIZED_QUALITY, {"num_experts": 128}), ("speed", moe.OPTIMIZED_SPEED, {"num_experts": 128}),
+                             ("flash next speed", moe.OPTIMIZED_SPEED, flash), ("flash next bare", moe.BARE_SPEED, flash)):
+    layer, widths = _synthetic_layer(packing, 3, dtype=mx.float16, **shape), (1, 2, 3, 4, 5, 8)
+    report = moe.install([layer], rows=widths)
+    out["plain_experts"][name] = [[rows for rows in widths if not moe.serves(layer.mlp, rows, mx.float16)], str(report.get("partial_rows_declined") or report["declined"])[:300]]
 print("RESULT" + json.dumps(out))
 """
 
@@ -151,7 +166,7 @@ print("RESULT" + json.dumps(out))
 def test_m1_checks_read_the_weights_once_with_the_library_bits():
     env = {k: v for k, v in os.environ.items() if not k.startswith("MTPLX_")}
     env.update(MLX_METAL_GPU_ARCH="applegpu_g13s", MTPLX_FORCE_GPU_FAMILY_FALLBACK="1", PYTHONPATH=str(ROOT))
-    run = subprocess.run([sys.executable, "-c", CHILD], env=env, capture_output=True, text=True, timeout=600)
+    run = subprocess.run([sys.executable, "-c", CHILD], env=env, cwd=ROOT, capture_output=True, text=True, timeout=600)
     assert run.returncode == 0, run.stderr[-3000:]
     out = json.loads(run.stdout.split("RESULT", 1)[1])
     assert out["repeats"] and out["installed"] and out["one_row_untouched"]
@@ -163,6 +178,7 @@ def test_m1_checks_read_the_weights_once_with_the_library_bits():
         row.pop("reason")
         assert all(mine <= 1.02 * stock for mine, stock in row.values()), (dtype, row)
     assert len(out["read"]) == 2 and out["ultra"] is False
+    assert len(out["plain_experts"]) == 4 and not any(refused for refused, _why in out["plain_experts"].values()), out["plain_experts"]
     assert len(out["experts"]) == 8 and all(all(v) for v in out["experts"].values()), out["experts"]
 
 

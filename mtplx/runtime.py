@@ -284,6 +284,19 @@ def _qwen4_moe_layers(runtime_or_model: Any) -> tuple[Any, ...]:
     )
 
 
+def _warn_refused_expert_rows(which: str, report: dict[str, Any]) -> None:
+    """Say it on the console when a width of the fast expert step is refused: such a check runs the slow chain."""
+
+    reasons = report.get("partial_rows_declined") or {}
+    refused = sorted(set(report.get("rows") or ()) - set(report.get("bound_rows") or ()))
+    if reasons and refused:
+        message = (
+            f"[mtplx] WARNING: the fast expert step refused checks of {', '.join(map(str, refused))} rows on the {which} "
+            f"model; they run the slow chain. First of {len(reasons)} reasons: {next(iter(reasons))}"
+        )
+        print(message, file=sys.stderr, flush=True)
+
+
 def _install_qwen4_moe_grouped_verify(
     runtime: Any,
     *,
@@ -400,15 +413,7 @@ def _install_qwen4_moe_grouped_verify(
                 f"down_mode={down_mode}{partial_suffix}",
                 flush=True,
             )
-            if partial_rows:
-                logger.info(
-                    "[mtplx] moe_grouped_verify bound partial row subset on Qwen4 MoE layers "
-                    "(bound=%d/%d, bound_rows=%s, partial_rows_declined=%s)",
-                    bound,
-                    total,
-                    bound_rows,
-                    partial_rows,
-                )
+            _warn_refused_expert_rows("target", coalesced_report)
             staged_decl = coalesced_report.get("staged_nax_declined") or {}
             if staged_decl:
                 logger.warning(
@@ -460,6 +465,7 @@ def _install_qwen4_moe_grouped_verify(
             f"bound={mtp_bound}/{mtp_total} rows=(1..6) down_mode={mtp_down_mode}{mtp_partial_suffix}",
             flush=True,
         )
+        _warn_refused_expert_rows("draft", mtp_coalesced_report)
         if mtp_bound < mtp_total:
             declined = mtp_coalesced_report.get("declined") or {}
             warn_msg = (
