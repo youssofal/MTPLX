@@ -529,8 +529,9 @@ def test_gdn_rows_slot20_abi_and_reuse_recurrent_state_batched(batch: int, hv: i
         out_slot=20,
     )
     reuse_recurrent_state(ir20)
-    assert {b.id for b in ir20.buffers} == {1, 3, 4, 5}
-    assert (20, 3, 0, "w") in ir20.steps[0].bindings
+    # The state goes straight into an output buffer of its own; the unsettled copy and the old place are gone.
+    assert {b.id for b in ir20.buffers} == {1, 4, 5, 6}
+    assert (20, 6, 0, "w") in ir20.steps[0].bindings
     assert ir20.steps[1].bindings[8] == (8, 1, 0, "r")
     assert ir20.steps[1].barrier_before is True
     assert struct.unpack_from("<9I", next(b.data for b in ir20.buffers if b.id == 4))[8] == (15 | 16)
