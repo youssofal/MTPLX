@@ -2106,3 +2106,6 @@
 "Model failed to start: %@" = "모델을 시작하지 못했습니다: %@";
 "MTPLX couldn't load this model. Open Logs for details or pick another model." = "MTPLX가 이 모델을 불러오지 못했습니다. 자세한 내용은 로그를 열거나 다른 모델을 선택하세요.";
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "로컬 전용 파일(%@)에서 모델 무결성 확인에 실패했습니다. 로컬 파일을 수동으로 수정하거나 삭제하거나, 모델 팩을 다시 다운로드하세요.";
+"Fans are not on Max" = "팬이 Max 상태가 아닙니다";
+"Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "Max가 저장되어 있지만 지금은 MTPLX가 팬을 유지할 수 없습니다. 팬 도우미가 없거나 권한을 잃었습니다. 모델은 실행되며 팬은 macOS가 제어합니다.";
+"Set up fan control" = "팬 제어 설정";

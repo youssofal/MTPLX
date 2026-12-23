@@ -1677,7 +1677,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         XCTAssertFalse(command.arguments.contains("--max"))
         XCTAssertTrue(command.arguments.containsInOrder(["--fan-mode", "max"]))
-        XCTAssertTrue(command.arguments.contains("--require-max-fans"))
+        XCTAssertFalse(command.arguments.contains("--require-max-fans"))
         XCTAssertTrue(command.arguments.containsInOrder(["--app-launch-id", "launch-123"]))
         XCTAssertEqual(command.environment["MTPLX_APP_LAUNCH_ID"], "launch-123")
         XCTAssertEqual(

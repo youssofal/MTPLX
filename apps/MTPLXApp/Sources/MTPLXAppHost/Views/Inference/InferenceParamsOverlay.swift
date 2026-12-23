@@ -64,6 +64,7 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
     let dashboardContextWindow: Int?
     let currentFanMode: String?
     let fanModeApplyNotice: String?
+    let settingUpFanControl: Bool
     /// The mode in force: the engine's while it runs, the saved one
     /// otherwise. The app's accent follows it.
     let activeComputeMode: MTPLXComputeMode
@@ -91,6 +92,7 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
         dashboardContextWindow = backend.snapshot?.contextWindow
         currentFanMode = backend.currentFanMode
         fanModeApplyNotice = backend.fanModeApplyNotice
+        settingUpFanControl = backend.settingUpFanControl
         activeComputeMode = backend.activeComputeMode
         hasLocalDrafter = backend.configuredModelHasLocalDrafter
         hasOptionalDrafter = backend.configuredModelHasOptionalDrafter
@@ -874,12 +876,15 @@ struct InferenceParamsOverlay: View, Equatable {
                     .foregroundStyle(Brand.typeTertiary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            // Saved but not applied live: say so instead of reading as verified.
+            // Max saved, fans not held: say so, with the way to get them back.
             if let notice = snapshot.fanModeApplyNotice {
                 Text(notice)
                     .font(.caption2)
                     .foregroundStyle(Brand.warning)
                     .fixedSize(horizontal: false, vertical: true)
+                FanControlSetupButton(running: snapshot.settingUpFanControl) {
+                    Task { await backend.setUpFanControl() }
+                }
             }
         }
     }

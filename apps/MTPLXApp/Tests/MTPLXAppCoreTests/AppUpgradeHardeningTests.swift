@@ -567,9 +567,8 @@ final class AppUpgradeHardeningTests: XCTestCase {
 
     func testFanlessMacNeverSendsRequireMaxFans() throws {
         // A fanless MacBook Air with Max or Overdrive saved (from the
-        // picker, or carried over from an older settings file): the serve
-        // wrapper refuses to load the model under `--require-max-fans`
-        // because the ramp can never be verified.
+        // picker, or carried over from an older settings file) starts on
+        // Default: there is no ramp to ask for.
         let fanless = [MTPLXFanHardware.testFanCountKey: "0"]
         for saved in ["max", "overdrive"] {
             let arguments = try serveArguments(fanMode: saved, environment: fanless)
@@ -590,7 +589,9 @@ final class AppUpgradeHardeningTests: XCTestCase {
         for environment in [[MTPLXFanHardware.testFanCountKey: "2"], [:]] {
             for saved in ["max", "overdrive"] {
                 let arguments = try serveArguments(fanMode: saved, environment: environment)
-                XCTAssertTrue(arguments.contains("--require-max-fans"), "\(saved) \(environment)")
+                // Max is asked for, never required: with the fan helper
+                // missing the engine starts and leaves the fans to macOS.
+                XCTAssertFalse(arguments.contains("--require-max-fans"), "\(saved) \(environment)")
                 XCTAssertEqual(fanModeArgument(arguments), "max", "\(saved) migrates to max fans")
                 XCTAssertFalse(arguments.contains("--overdrive"), "\(saved) never launches --overdrive")
             }

@@ -389,6 +389,17 @@ final class ModelPickerOverlayTests: XCTestCase {
         XCTAssertEqual(layout.listed.filter(\.selected).map(\.id), [rows[0].id])
     }
 
+    func testTheListOpensAtTheModelInUse() throws {
+        let rows = try makeRows(current: "Org/Delta")
+        let items = ModelPickerListItem.flatten(ModelPickerSection.sections(rows), includeHeaders: true)
+        XCTAssertEqual(ModelPickerListItem.inUse(items), "row.\(rows[3].id)")
+        XCTAssertTrue(items.contains { $0.id == "row.\(rows[3].id)" }, "the list scrolls to an id it draws")
+        let none = try makeRows(current: "Somebody/Else")
+        XCTAssertNil(ModelPickerListItem.inUse(
+            ModelPickerListItem.flatten(ModelPickerSection.sections(none), includeHeaders: false)
+        ))
+    }
+
     func testTheNormalListFollowsTheStoredOrder() throws {
         let rows = try makeRows()
         var configuration = MTPLXAppConfiguration()
