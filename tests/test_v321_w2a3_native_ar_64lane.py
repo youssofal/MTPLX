@@ -670,6 +670,7 @@ def test_park_memory_ar_cutoff_and_stale_refresh() -> None:
         drv._slot_single_caches = {}
         drv._slot_single_mtp_caches = {}
         drv._slot_mtp_position_bases = {}
+        drv._draft_gaps = {}
         drv._cohort_epoch = 1
         drv._warmed_mtp_shapes = set()
         drv.mtp_planner = MtpGroupPlanner(
@@ -1227,9 +1228,9 @@ def test_r1_p0_1_presence_penalty_isolates_one_slot_and_runs_7_peers_native_ar(c
     assert stub_sites["ar"].refused == ["presence_penalty", "presence_penalty"]
     assert any("presence_penalty" in rec.message for rec in caplog.records)
 
-    # Subgroup depth-0 path (openai.py:41391): 6 MTP-eligible slots + 1 trunk-only vw=1 slot
-    # when prefer_native_ar is False (ar_cutoff=8) and planner picks depth=0 for the 6-peer subgroup
-    # runs all 6 peers on compiled native AR (NOT 6 eager single-slot calls)!
+    # Subgroup depth-0 path: 6 MTP-eligible slots + 1 trunk-only vw=1 slot. When prefer_native_ar is
+    # False (ar_cutoff=8) and the planner picks depth=0 for the 6-peer subgroup, both parts run the
+    # compiled plain step, each on rows of its own.
     drv2, lm2, runner2, _ = _build_live_cpu_driver_with_runner(seed=406, ar_cutoff_batch=8)
     sts7, sls7 = [], []
     for sid in range(1, 8):
@@ -1248,8 +1249,8 @@ def test_r1_p0_1_presence_penalty_isolates_one_slot_and_runs_7_peers_native_ar(c
     drv2._choose_mtp_depth_locked = lambda sts, sls, mk: 0 if len(sts) == 6 else orig_choose(sts, sls, mk)  # type: ignore[method-assign]
     res7 = drv2.batched_decode_fn(tuple(sts7), SimpleNamespace(slots=tuple(sls7)), ())
     assert len(res7) == 7
-    assert drv2.isolated_ar_slot_steps == 1, "Only the 1 trunk-only slot should run isolated AR"
-    assert drv2.ar_batched_steps == 1, "6-peer depth-0 subgroup must run compiled native AR"
+    assert drv2.isolated_ar_slot_steps == 0, "No slot may run an uncompiled private step"
+    assert drv2.ar_batched_steps == 2, "The 6 peers and the trunk-only slot each run compiled native AR"
     assert any(k[1] == 0 for k in runner2.programs)
 
 

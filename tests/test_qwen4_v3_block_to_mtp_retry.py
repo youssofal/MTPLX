@@ -303,12 +303,12 @@ def test_solo_block_to_shared_exact_twice_and_return_solo_block_stamped_bank(com
 
         ar_before = env.driver.ar_batched_steps
         env.step([(peer1, peer1_st), (retry1, retry1_st)], rounds=1)
-        assert env.driver.isolated_ar_slot_steps == 1 and env.driver.ar_batched_steps == ar_before
+        assert env.driver.isolated_ar_slot_steps == 0 and env.driver.ar_batched_steps == ar_before + 1
         assert peer1.metadata["qwen4_drafted_tokens"] > 0 and retry1.metadata["qwen4_drafted_tokens"] == 0
         assert retry1.metadata["v3_mtp_history_start"] == len(p_img) + 1
         while retry1.tokens_generated < 6:
             env.step([(peer1, peer1_st), (retry1, retry1_st)], rounds=1)
-        assert env.driver.isolated_ar_slot_steps == 1 and env.driver.ar_batched_steps == ar_before
+        assert env.driver.isolated_ar_slot_steps == 0 and env.driver.ar_batched_steps == ar_before + 1
         assert env.driver._active_slot_ids == (2, 3) and env.driver._active_mtp_cache is not None
         assert retry1.metadata["qwen4_drafted_tokens"] > 0
 
@@ -532,14 +532,15 @@ def test_two_simultaneous_cold_rejoins_with_one_warm_peer_keep_peer_in_mtp(monke
 
         ar0 = env.driver.ar_batched_steps
         env.step([(r1, r1_st), (r2, r2_st), (peer, peer_st)], rounds=1)
-        assert env.driver.isolated_ar_slot_steps == 2 and env.driver.ar_batched_steps == ar0
+        # Both seed rounds are one plain step, on rows beside the drafting peer's.
+        assert env.driver.isolated_ar_slot_steps == 0 and env.driver.ar_batched_steps == ar0 + 1
         assert peer.metadata["qwen4_drafted_tokens"] > 0
         assert r1.metadata["qwen4_drafted_tokens"] == 0 and r2.metadata["qwen4_drafted_tokens"] == 0
         assert r1.metadata["v3_mtp_history_start"] == len(p1) + 1
         assert r2.metadata["v3_mtp_history_start"] == len(p2) + 1
 
         env.step([(r1, r1_st), (r2, r2_st), (peer, peer_st)], rounds=1)
-        assert env.driver.isolated_ar_slot_steps == 2 and env.driver._active_mtp_cache is not None
+        assert env.driver.ar_batched_steps == ar0 + 1 and env.driver._active_mtp_cache is not None
         assert len(env.driver._active_slot_ids) == 3
         assert r1.metadata["qwen4_drafted_tokens"] > 0 and r2.metadata["qwen4_drafted_tokens"] > 0
 
