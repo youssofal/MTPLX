@@ -1014,7 +1014,21 @@ def test_session_bank_profile_digest_and_compute_mode_isolation_ram_and_ssd(
     prev_dev = mx.default_device()
     mx.set_default_device(mx.cpu)
     try:
-        runtime = _DummyRuntime()
+        from mlx_lm.models.cache import KVCache
+
+        def _chat_cache(rows: int) -> KVCache:
+            kv = KVCache()
+            kv.update_and_fetch(
+                mx.ones((1, 2, rows, 8), dtype=mx.float16), mx.ones((1, 2, rows, 8), dtype=mx.float16)
+            )
+            mx.eval(kv.keys, kv.values)
+            return kv
+
+        runtime = SimpleNamespace(
+            model_path=Path("models/v3-test-model"),
+            mtp_enabled=False,
+            make_cache=lambda: [KVCache()],
+        )
         digest_lossless = compute_execution_profile_digest(
             model_path="models/v3-test-model",
             kv_layout="dim_major_v",
@@ -1047,11 +1061,10 @@ def test_session_bank_profile_digest_and_compute_mode_isolation_ram_and_ssd(
         entry = bank.put(
             runtime=runtime,
             token_ids=tokens,
-            cache=[_DummyTrimmableKV(len(tokens))],
+            cache=[_chat_cache(len(tokens))],
             logits=None,
             hidden=None,
             session_id="sess-mode",
-            nbytes_override=1024,
         )
         assert entry is not None
 
@@ -1102,14 +1115,6 @@ def test_session_bank_profile_digest_and_compute_mode_isolation_ram_and_ssd(
             block_size=64,
         )
         try:
-            from mlx_lm.models.cache import KVCache
-
-            kv = KVCache()
-            k_arr = mx.ones((1, 2, len(tokens), 8), dtype=mx.float16)
-            v_arr = mx.ones((1, 2, len(tokens), 8), dtype=mx.float16)
-            kv.update_and_fetch(k_arr, v_arr)
-            mx.eval(kv.keys, kv.values)
-
             bank_ssd_lossless = SessionBank(
                 max_entries=4,
                 max_bytes=16 * MIB,
@@ -1120,15 +1125,10 @@ def test_session_bank_profile_digest_and_compute_mode_isolation_ram_and_ssd(
                 kv_layout="dim_major_v",
                 compute_mode="lossless",
             )
-            rt_kv = SimpleNamespace(
-                model_path=Path("models/v3-test-model"),
-                mtp_enabled=False,
-                make_cache=lambda: [KVCache()],
-            )
             e_ssd = bank_ssd_lossless.put(
-                runtime=rt_kv,
+                runtime=runtime,
                 token_ids=tokens,
-                cache=[kv],
+                cache=[_chat_cache(len(tokens))],
                 logits=mx.zeros((1, 8), dtype=mx.float16),
                 hidden=mx.zeros((1, 1, 8), dtype=mx.float16),
                 session_id="sess-ssd",
@@ -1143,7 +1143,7 @@ def test_session_bank_profile_digest_and_compute_mode_isolation_ram_and_ssd(
 
             # Same digest restores from SSD.
             restored_same = bank_ssd_lossless.restore(
-                runtime=rt_kv,
+                runtime=runtime,
                 token_ids=tokens + [999],
                 session_id="sess-ssd",
             )
@@ -1161,7 +1161,7 @@ def test_session_bank_profile_digest_and_compute_mode_isolation_ram_and_ssd(
                 compute_mode="smode_std",
             )
             restored_other = bank_ssd_smode.restore(
-                runtime=rt_kv,
+                runtime=runtime,
                 token_ids=tokens + [999],
                 session_id="sess-ssd",
             )
