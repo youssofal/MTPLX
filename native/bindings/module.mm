@@ -1211,7 +1211,7 @@ nb::object batch_mtp_step(
           [&](std::vector<mx::array>& proposed) {
             if (copy) batch_mtp::overlay(proposed, mask, *copy, groups, limit);
             return gather(proposed[0]);
-          }, extra);
+          }, extra, batch_mtp::is_paged_entry(draft_cache[0]) ? 3 : 0);
     }
   }
   auto& out = step.outputs;

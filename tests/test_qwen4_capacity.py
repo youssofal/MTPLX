@@ -179,7 +179,12 @@ def test_live_join_pause_and_departure_use_admitted_rows_and_private_storage(mon
             else:  # from two on, one pool of everybody's own length: 1 + 16 pages, then 32 more
                 assert target.slot_num_pages == [1, 16, 32][:i]
                 assert target.k_pages.shape[0] == (32, 64)[i - 2]
-            assert driver._active_mtp_cache[0].keys.shape[2] == (2048, 4096, 12288)[i - 1]
+            head = driver._active_mtp_cache[0]
+            if i == 1:
+                assert head.keys.shape[2] == 2048
+            else:  # the draft head's bank follows the same rule, one row behind
+                assert head.slot_num_pages == [1, 16, 32][:i]
+                assert head.k_pages.shape[0] == (32, 64)[i - 2]
         driver._sync_active_cohort((2,))
         assert driver._active_cache[0].keys.shape[2] == 8192
         assert driver._active_cache[0].keys[0, 0, :4093, 0].tolist() == list(range(4093))
