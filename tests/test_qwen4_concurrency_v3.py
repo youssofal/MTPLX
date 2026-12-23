@@ -931,20 +931,19 @@ def test_mtp_group_planner_prior_cap_buckets_and_first_tick_exclusion() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6A. hc_verify_read Qualification (Honest Full-Width Parent, MAX_ROWS == 15)
+# 6A. hc_verify_read Qualification (Honest Full-Width Parent, 2 to MAX_ROWS rows)
 # ---------------------------------------------------------------------------
 
 
 @gpu
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
-@pytest.mark.parametrize("rows", [8, 12, 15])
-def test_gpu_hc_verify_read_qualified_widths_and_honest_decline_above_15(
+@pytest.mark.parametrize("rows", [8, 12, 15, 16, 32, 64])
+def test_gpu_hc_verify_read_qualified_widths_and_honest_decline_above_the_last(
     dtype: Any, rows: int
 ) -> None:
     from mtplx.nax_detect import gpu_architecture
 
-    assert hc_verify_read.MAX_ROWS == 16
-    assert hc_verify_read.EAGER_MAX_ROWS == 16
+    assert rows <= hc_verify_read.EAGER_MAX_ROWS <= hc_verify_read.MAX_ROWS
 
     args = SimpleNamespace(hc_count=4, hidden_size=2560, hc_lowrank=320, rms_norm_eps=1e-6)
     hcd = args.hc_count * args.hidden_size
@@ -976,7 +975,7 @@ def test_gpu_hc_verify_read_qualified_widths_and_honest_decline_above_15(
     gates = mx.random.uniform(0.0, 2.0, (1, rows, args.hc_count), key=k3).astype(dtype)
     mx.eval(x, block, gates)
 
-    # Verify read_rows matches the REAL full-width stock parent BIT-FOR-BIT at rows <= 15!
+    # Verify read_rows matches the REAL full-width stock parent BIT-FOR-BIT.
     got_m, got_w, got_i = hc_verify_read.read_rows(
         x.reshape(rows, hcd),
         reader.hc_norm.weight,
@@ -1008,8 +1007,8 @@ def test_gpu_hc_verify_read_qualified_widths_and_honest_decline_above_15(
         np.array(mx.view(got_i, mx.uint16)), np.array(mx.view(ref_i[0], mx.uint16))
     )
 
-    # Verify extend(..., EAGER_VERIFY) serves qualified widths <= 15 and honestly
-    # declines widths > 15 (where MLX runs tiled Steel GEMM instead of GemvWide).
+    # Verify extend(..., EAGER_VERIFY) proves and serves this width, and honestly
+    # declines what lies above the kernels' range.
     if hc_verify_read.device_route(gpu_architecture())[0]:
         hc_verify_read.reset_for_tests()
         try:
@@ -1023,13 +1022,10 @@ def test_gpu_hc_verify_read_qualified_widths_and_honest_decline_above_15(
             assert ext["added"] == [rows], ext
             assert hc_verify_read.serves(reader, dtype, rows, hc_verify_read.EAGER_VERIFY)
 
-            declined = hc_verify_read.extend(
-                fake_model, (16, 32, 64), hc_verify_read.EAGER_VERIFY
-            )
-            assert declined["added"] == []
-            assert set(declined["declined"]) == {16, 32, 64}
-            for w in (16, 32, 64):
-                assert not hc_verify_read.serves(reader, dtype, w, hc_verify_read.EAGER_VERIFY)
+            above = hc_verify_read.EAGER_MAX_ROWS + 1
+            declined = hc_verify_read.extend(fake_model, (above,), hc_verify_read.EAGER_VERIFY)
+            assert declined["added"] == [] and set(declined["declined"]) == {above}
+            assert not hc_verify_read.serves(reader, dtype, above, hc_verify_read.EAGER_VERIFY)
         finally:
             hc_verify_read.reset_for_tests()
 

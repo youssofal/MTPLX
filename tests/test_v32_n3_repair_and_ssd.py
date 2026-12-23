@@ -3825,6 +3825,7 @@ def test_reverse_prefill_stutter_image_spans_and_idempotent_cursor(monkeypatch: 
 )
 def test_real_cold_tier_rejected_id_seam_no_repeat_decode_and_preserves_distinct_ids(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     lane: str,
     scenario: str,
 ):
@@ -3842,12 +3843,9 @@ def test_real_cold_tier_rejected_id_seam_no_repeat_decode_and_preserves_distinct
     - ``same_len_distinct_id_near`` & ``same_len_distinct_id_exact``: distinct
       entry IDs sharing length 1,024 with the rejected entry remain eligible.
     """
+    import contextlib
     import hashlib
-    import io
     import json
-    import sqlite3
-    import threading
-    import zipfile
     import zlib
     from mlx_lm.models.cache import ArraysCache
     from mtplx.cache_bank import codec, cold_tier as ct
@@ -3900,9 +3898,9 @@ def test_real_cold_tier_rejected_id_seam_no_repeat_decode_and_preserves_distinct
         "draft_head_identity": None,
         "policy_fingerprint": None,
         "mtp_snapshot_epoch": None,
-        "capabilities_json": '["ar_insert"]',
-        "block_hashes_json": "[]",
-        "format_version": ct.COLD_TIER_FORMAT_VERSION,
+        "capabilities": ["ar_insert"],
+        "block_size": 128,
+        "block_hashes": [],
         **identity,
     }
     bad_bounds = (
@@ -3950,51 +3948,37 @@ def test_real_cold_tier_rejected_id_seam_no_repeat_decode_and_preserves_distinct
         )
         rows.append(("e2", ids[:1024], alt_enc))
 
-    cold = object.__new__(ct.SessionBankColdTier)
+    cold = ct.SessionBankColdTier(mode="off", base_dir=tmp_path, min_prefix_tokens=64, block_size=128)
+    cold._ensure_store()
     cold.mode = "on"
-    cold.owner_beat = None
-    cold._stats_lock = threading.Lock()
-    cold._stats = {}
-    cold._row_tokens_memo_lock = threading.Lock()
-    cold._row_tokens_memo = {}
-    cold._row_tokens_memo_tokens = 0
-    db = sqlite3.connect(":memory:")
-    db.row_factory = sqlite3.Row
-    cold._connect = lambda: db
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        for idx, (name, prefix, enc) in enumerate(rows):
-            meta = dict(
-                row_base,
-                entry_id=name,
-                entry_dir=name,
-                prefix_len=len(prefix),
-                snapshot_epoch=len(prefix),
-                token_hash=token_prefix_hash(prefix),
-                token_ids_json=json.dumps(prefix),
-                nbytes=enc.nbytes,
-                hits=0,
-                # Ensure "e" ranks before same-length "e2" so "e" is always tried first.
-                last_access_s=100 - idx,
-            )
-            db.execute("CREATE TABLE IF NOT EXISTS entries (" + ",".join(meta) + ")")
-            db.execute(
-                "INSERT INTO entries VALUES (" + ",".join("?" for _ in meta) + ")",
-                tuple(meta.values()),
-            )
-            blobs = {}
-            for key, data in enc.tensors.items():
-                compressed = zlib.compress(data)
-                digest = hashlib.sha256(compressed).hexdigest()
-                blobs[key] = {"sha256": digest, "encoding": "zlib"}
-                path = f"blobs/{digest[:2]}/{digest}.bin"
-                if path not in zf.namelist():
-                    zf.writestr(path, compressed)
-            zf.writestr(
-                f"{name}/payload.json",
-                json.dumps({"metadata": meta, "payload_spec": enc.spec, "tensor_blobs": blobs}),
-            )
-    cold.base_dir = zipfile.Path(zipfile.ZipFile(buf))
+    for idx, (name, prefix, enc) in enumerate(rows):
+        meta = dict(
+            row_base,
+            entry_id=name,
+            entry_dir=name,
+            prefix_len=len(prefix),
+            snapshot_epoch=len(prefix),
+            token_hash=token_prefix_hash(prefix),
+            token_ids=list(prefix),
+            nbytes=enc.nbytes,
+            created_at_s=1.0,
+        )
+        cold._insert_manifest(meta)
+        with cold._connect() as db:
+            # Ensure "e" ranks before same-length "e2" so "e" is always tried first.
+            db.execute("UPDATE entries SET last_access_s = ? WHERE entry_id = ?", (100 - idx, name))
+        blobs = {}
+        for key, data in enc.tensors.items():
+            compressed = zlib.compress(data)
+            digest = hashlib.sha256(compressed).hexdigest()
+            blobs[key] = {"sha256": digest, "encoding": "zlib"}
+            blob = tmp_path / "blobs" / digest[:2] / f"{digest}.bin"
+            blob.parent.mkdir(parents=True, exist_ok=True)
+            blob.write_bytes(compressed)
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "payload.json").write_text(
+            json.dumps({"metadata": meta, "payload_spec": enc.spec, "tensor_blobs": blobs})
+        )
     bank.cold_tier = cold
 
     restore_row_calls: list[tuple[str, str]] = []
@@ -4094,9 +4078,10 @@ def test_real_cold_tier_rejected_id_seam_no_repeat_decode_and_preserves_distinct
         else:
             raise AssertionError(f"Expected intercept for {lane}/{scenario}")
 
-        hits = dict(db.execute("SELECT entry_id, hits FROM entries").fetchall())
-        assert sum(hits.values()) == bank.ssd_hits == cold._stats.get("restore_hits", 0) == 1
-        assert not cold._stats.get("restore_failures")
+        with contextlib.closing(cold._connect()) as db:
+            hits = {row["entry_id"]: row["hits"] for row in db.execute("SELECT entry_id, hits FROM entries")}
+        assert sum(hits.values()) == bank.ssd_hits == cold.stats()["restore_hits"] == 1
+        assert not cold.stats()["restore_failures"]
         assert captured["empty"] is False
         # Bad entry "e" is ALWAYS full-decoded at most once (on exact lookup only).
         assert full_decodes.count("e") == 1, (restore_row_calls, full_decodes, prefix_decodes)
@@ -4123,4 +4108,4 @@ def test_real_cold_tier_rejected_id_seam_no_repeat_decode_and_preserves_distinct
             assert prefix_decodes == []
             assert hits == {"e": 0, "e2": 1}
     finally:
-        db.close()
+        cold.close()

@@ -27,6 +27,7 @@ Covers Deliverables 1-5 strictly on CPU (zero model loads, zero skips):
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import subprocess
@@ -74,6 +75,28 @@ class _FakeKVCacheLayer:
     def __init__(self, offset: int, nbytes: int = 1024) -> None:
         self.offset = int(offset)
         self.nbytes = int(nbytes)
+
+
+def _open_cold_store(base_dir: Path) -> Any:
+    """A real SSD store in a temp folder, without its writer thread."""
+    from mtplx.cache_bank.cold_tier import SessionBankColdTier
+
+    cold = SessionBankColdTier(mode="off", base_dir=base_dir, min_prefix_tokens=64, block_size=128)
+    cold._ensure_store()
+    cold.mode = "on"
+    return cold
+
+
+def _save_payload(cold: Any, metadata: dict[str, Any], spec: Any) -> None:
+    cold._insert_manifest(metadata)
+    payload = cold.base_dir / metadata["entry_dir"] / "payload.json"
+    payload.parent.mkdir(parents=True)
+    payload.write_text(json.dumps(dict(metadata=metadata, payload_spec=spec)))
+
+
+def _saved_hits(cold: Any, entry_id: str) -> int:
+    with contextlib.closing(cold._connect()) as db:
+        return int(db.execute("SELECT hits FROM entries WHERE entry_id = ?", (entry_id,)).fetchone()[0])
 
 
 class _TinyHybridModel:
@@ -3582,7 +3605,7 @@ def test_v3_memory_stop_routes_to_507_and_stream_error_preserving_text_and_sibli
 # ---------------------------------------------------------------------------
 
 
-def test_v3_winning_partial_ssd_checkpoint_beats_shared_ram_prefix_and_fallback(monkeypatch):
+def test_v3_winning_partial_ssd_checkpoint_beats_shared_ram_prefix_and_fallback(monkeypatch, tmp_path):
     """P1 #1: 65,536 SSD partial checkpoint beats 4,096 shared RAM prefix even when
     RAM covers system_prefix_tokens=4096; corrupted partial falls back to RAM with
     0 hits; winning full SSD carries entry_id and avoids double-decode on rejection."""
@@ -3636,19 +3659,7 @@ def test_v3_winning_partial_ssd_checkpoint_beats_shared_ram_prefix_and_fallback(
                 for fail_partial in (False, True):
                     if fail_partial and draft:
                         continue
-                    with patch.object(SessionBankColdTier, "_ensure_store", lambda self: None):
-                        cold = SessionBankColdTier(
-                            mode="off",
-                            base_dir=Path.cwd() / "virtual-n5-r2-partial",
-                            min_prefix_tokens=64,
-                            block_size=128,
-                        )
-                    db = sqlite3.connect(":memory:")
-                    db.row_factory = sqlite3.Row
-                    cold._connect = lambda _db=db: _db
-                    with patch.object(Path, "mkdir", lambda *a, **kw: None):
-                        cold._ensure_store()
-                    cold.mode = "on"
+                    cold = _open_cold_store(tmp_path / f"partial-{draft}-{fail_partial}")
                     m = _ProbeModel()
                     if draft:
                         m.mtp = SimpleNamespace(fuse_and_run_history=m.history)
@@ -3755,12 +3766,7 @@ def test_v3_winning_partial_ssd_checkpoint_beats_shared_ram_prefix_and_fallback(
                         big, capabilities=["exact", "gdn_boundaries"], payload_nbytes=enc.nbytes
                     )
                     md["entry_dir"] = "entries/" + md["entry_id"]
-                    cold._insert_manifest(md)
-                    payloads = {
-                        cold.base_dir / md["entry_dir"] / "payload.json": json.dumps(
-                            dict(metadata=md, payload_spec=enc.spec)
-                        )
-                    }
+                    _save_payload(cold, md, enc.spec)
                     blobs = {md["entry_id"]: enc.tensors}
                     bank.clear()
                     small = _cache_at(m, 4096, 4096)
@@ -3784,9 +3790,6 @@ def test_v3_winning_partial_ssd_checkpoint_beats_shared_ram_prefix_and_fallback(
                         return _rd(meta, tokens, payload, _bl[meta["entry_id"]].__getitem__, **args)
 
                     cold._decode_restore_row = _decode
-                    isfile = Path.is_file
-                    exists = Path.exists
-                    read_text = Path.read_text
                     if fail_partial:
                         real_restore_near = bank.restore_entry_prefix_cache
 
@@ -3797,29 +3800,17 @@ def test_v3_winning_partial_ssd_checkpoint_beats_shared_ram_prefix_and_fallback(
                             return res
 
                         bank.restore_entry_prefix_cache = _corrupt_near
-                    with (
-                        patch.object(Path, "is_file", lambda p: p in payloads or isfile(p)),
-                        patch.object(Path, "exists", lambda p: p in payloads or exists(p)),
-                        patch.object(
-                            Path,
-                            "read_text",
-                            lambda p, **args: payloads[p] if p in payloads else read_text(p, **args),
-                        ),
-                    ):
-                        try:
-                            driver.prefill_fn(st, slot, 128, None)
-                        except _StopAtForward:
-                            pass
+                    try:
+                        driver.prefill_fn(st, slot, 128, None)
+                    except _StopAtForward:
+                        pass
                     if not fail_partial:
                         assert reads == [(65664, 65536)]
                         assert slot.prefix_restored_tokens == 65536
                         assert m.seen == [(65537, 65536, 65536, 65536)]
                         assert bank.ssd_hits == 1
                         assert cold.stats()["restore_hits"] == 1
-                        sql_hits = db.execute(
-                            "SELECT hits FROM entries WHERE entry_id = ?", (md["entry_id"],)
-                        ).fetchone()[0]
-                        assert int(sql_hits) == 1
+                        assert _saved_hits(cold, md["entry_id"]) == 1
                     else:
                         # Failed SSD partial falls back cleanly to untouched 4,096 RAM lease with 0 SSD hits!
                         assert reads == [(65664, 65536)]
@@ -3827,29 +3818,13 @@ def test_v3_winning_partial_ssd_checkpoint_beats_shared_ram_prefix_and_fallback(
                         assert m.seen == [(4097, 4096, 4096, 4096)]
                         assert bank.ssd_hits == 0
                         assert cold.stats()["restore_hits"] == 0
-                        sql_hits = db.execute(
-                            "SELECT hits FROM entries WHERE entry_id = ?", (md["entry_id"],)
-                        ).fetchone()[0]
-                        assert int(sql_hits) == 0
+                        assert _saved_hits(cold, md["entry_id"]) == 0
                         assert sm.cache_ref is small
                     cold.close()
-                    db.close()
 
             # Part B: Malformed full SSD row decoded ONLY ONCE on fallback to RAM 256 (0 hits)!
             prompt_1152 = list(range(1, 1153))
-            with patch.object(SessionBankColdTier, "_ensure_store", lambda self: None):
-                cold_m = SessionBankColdTier(
-                    mode="off",
-                    base_dir=Path.cwd() / "virtual-n5-r2-malformed",
-                    min_prefix_tokens=64,
-                    block_size=128,
-                )
-            db_m = sqlite3.connect(":memory:")
-            db_m.row_factory = sqlite3.Row
-            cold_m._connect = lambda: db_m
-            with patch.object(Path, "mkdir", lambda *a, **kw: None):
-                cold_m._ensure_store()
-            cold_m.mode = "on"
+            cold_m = _open_cold_store(tmp_path / "malformed")
             mm = _ProbeModel()
             rt_m = SimpleNamespace(
                 model=mm,
@@ -3934,12 +3909,7 @@ def test_v3_winning_partial_ssd_checkpoint_beats_shared_ram_prefix_and_fallback(
                 e_1024, capabilities=["exact"], payload_nbytes=enc_m.nbytes
             )
             md_m["entry_dir"] = "entries/" + md_m["entry_id"]
-            cold_m._insert_manifest(md_m)
-            payloads_m = {
-                cold_m.base_dir / md_m["entry_dir"] / "payload.json": json.dumps(
-                    dict(metadata=md_m, payload_spec=enc_m.spec)
-                )
-            }
+            _save_payload(cold_m, md_m, enc_m.spec)
             blobs_m = {md_m["entry_id"]: enc_m.tensors}
             bank_m.clear()
             small_m = _cache_at(mm, 256, 256)
@@ -3970,34 +3940,18 @@ def test_v3_winning_partial_ssd_checkpoint_beats_shared_ram_prefix_and_fallback(
                 return real_dec_m(meta, tokens, payload, blobs_m[meta["entry_id"]].__getitem__, **args)
 
             cold_m._decode_restore_row = _dec_m
-            isfile = Path.is_file
-            exists = Path.exists
-            read_text = Path.read_text
-            with (
-                patch.object(Path, "is_file", lambda p: p in payloads_m or isfile(p)),
-                patch.object(Path, "exists", lambda p: p in payloads_m or exists(p)),
-                patch.object(
-                    Path,
-                    "read_text",
-                    lambda p, **args: payloads_m[p] if p in payloads_m else read_text(p, **args),
-                ),
-            ):
-                try:
-                    drv_m.prefill_fn(st_m, slot_m, 128, None)
-                except _StopAtForward:
-                    pass
+            try:
+                drv_m.prefill_fn(st_m, slot_m, 128, None)
+            except _StopAtForward:
+                pass
             assert seen_entry_ids == [md_m["entry_id"]]
             assert decode_count[0] == 1  # Never re-decoded a second time on fallback!
             assert slot_m.prefix_restored_tokens == 256
             assert mm.seen == [(257, 256, 256, 256)]
             assert bank_m.ssd_hits == 0
             assert cold_m.stats()["restore_hits"] == 0
-            sql_hits_m = db_m.execute(
-                "SELECT hits FROM entries WHERE entry_id = ?", (md_m["entry_id"],)
-            ).fetchone()[0]
-            assert int(sql_hits_m) == 0
+            assert _saved_hits(cold_m, md_m["entry_id"]) == 0
             cold_m.close()
-            db_m.close()
 
         # Part C: Synthetic bank verification of entry_id + prefer_longer_ssd=False + ssd_partial trigger.
         seen_rce_kw: list[dict[str, Any]] = []
@@ -4362,7 +4316,7 @@ def test_v3_restore_opt_out_controls_uniform_across_plan_near_and_donors(monkeyp
             monkeypatch.delenv(env_key, raising=False)
 
 
-def test_mtp_batch_session_hook_defers_hit_until_accepted(monkeypatch):
+def test_mtp_batch_session_hook_defers_hit_until_accepted(monkeypatch, tmp_path):
     """N6 R3 batch-hook accounting: provisional restore passes commit_hit=False and
     credits mark_prefix_hit ONLY after hidden & history pass fail-closed checks."""
     calls: list[dict[str, Any]] = []
@@ -4481,19 +4435,7 @@ def test_mtp_batch_session_hook_defers_hit_until_accepted(monkeypatch):
         with mx.stream(mx.cpu):
             monkeypatch.setenv("MTPLX_MTP_HISTORY_POLICY", "cycle")
             for case in ("no_history", "no_hidden", "valid"):
-                with patch.object(SessionBankColdTier, "_ensure_store", lambda self: None):
-                    cold = SessionBankColdTier(
-                        mode="off",
-                        base_dir=Path.cwd() / "virtual-n5-r2-batch-hook",
-                        min_prefix_tokens=64,
-                        block_size=128,
-                    )
-                db = sqlite3.connect(":memory:")
-                db.row_factory = sqlite3.Row
-                cold._connect = lambda _db=db: _db
-                with patch.object(Path, "mkdir", lambda *a, **kw: None):
-                    cold._ensure_store()
-                cold.mode = "on"
+                cold = _open_cold_store(tmp_path / case)
                 m = _TinyHybridModel()
 
                 def _make_kv_cache(_m=m):
@@ -4561,12 +4503,7 @@ def test_mtp_batch_session_hook_defers_hit_until_accepted(monkeypatch):
                     entry, capabilities=["exact", "gdn_boundaries"], payload_nbytes=enc.nbytes
                 )
                 md["entry_dir"] = "entries/" + md["entry_id"]
-                cold._insert_manifest(md)
-                payloads = {
-                    cold.base_dir / md["entry_dir"] / "payload.json": json.dumps(
-                        dict(metadata=md, payload_spec=enc.spec)
-                    )
-                }
+                _save_payload(cold, md, enc.spec)
                 blobs = {md["entry_id"]: enc.tensors}
                 bank.clear()
                 bank.cold_tier = cold
@@ -4595,22 +4532,8 @@ def test_mtp_batch_session_hook_defers_hit_until_accepted(monkeypatch):
                     lane=lane_b,
                     request_observability=obs_b,
                 )
-                isfile = Path.is_file
-                exists = Path.exists
-                read_text = Path.read_text
-                with (
-                    patch.object(Path, "is_file", lambda p: p in payloads or isfile(p)),
-                    patch.object(Path, "exists", lambda p: p in payloads or exists(p)),
-                    patch.object(
-                        Path,
-                        "read_text",
-                        lambda p, **a: payloads[p] if p in payloads else read_text(p, **a),
-                    ),
-                ):
-                    got_b = hook_b()
-                sql_h = int(
-                    db.execute("SELECT hits FROM entries WHERE entry_id = ?", (md["entry_id"],)).fetchone()[0]
-                )
+                got_b = hook_b()
+                sql_h = _saved_hits(cold, md["entry_id"])
                 if case == "valid":
                     assert got_b is not None and got_b.restore_point == 768
                     assert obs_b["mtp_batch_session_restore"]["hit"] is True
@@ -4620,4 +4543,3 @@ def test_mtp_batch_session_hook_defers_hit_until_accepted(monkeypatch):
                     assert obs_b["mtp_batch_session_restore"]["hit"] is False
                     assert bank.ssd_hits == 0 and cold.stats()["restore_hits"] == 0 and sql_h == 0
                 cold.close()
-                db.close()
