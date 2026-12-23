@@ -1701,6 +1701,8 @@ def test_smart_fan_without_a_fan_helper_says_so_once_and_stays_out(monkeypatch):
         controller.end_request(turn, wait_for_restore=True)
     assert calls == []
     assert len(said) == 1 and "mtplx max --install" in said[0]
+    # What /health hands the app as smart_fan_last_error.
+    assert controller.status()["last_error"] == "no fan helper installed"
 
 
 def test_soc_temperature_reads_m5_in_process(monkeypatch):

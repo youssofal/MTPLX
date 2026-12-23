@@ -25012,8 +25012,9 @@ DASHBOARD_SNAPSHOT_INTERVAL_MAX_MS = 5000
 DASHBOARD_SNAPSHOT_INTERVAL_IDLE_MIN_MS = 1000
 # A stream opened with rows=changed still sends the request rows this often
 # when no change was noted, so a row updated by a path that does not note it
-# is shown late, never wrong for long.
-DASHBOARD_ROWS_REFRESH_S = 5.0
+# is shown late, never wrong for long. Seldom, because 32 rows are about a
+# megabyte that this process writes and the app reads while a model answers.
+DASHBOARD_ROWS_REFRESH_S = 30.0
 
 
 def _dashboard_snapshot_interval_s(snapshot_interval_ms: int | None) -> float:

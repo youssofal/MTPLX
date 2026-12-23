@@ -3312,6 +3312,7 @@ class SmartFanController:
     def _may_take_the_fans(self) -> bool:
         """False without a fan helper, and while somebody else's setting holds the fans."""
         if not _resolve_live_detection(detect_thermal_control()).get("selected"):
+            self._last_error = "no fan helper installed"
             self._tell_once(
                 "[smart-fan] no fan helper installed, so Apple's fan curve stays. "
                 "`mtplx max --install` adds one."
