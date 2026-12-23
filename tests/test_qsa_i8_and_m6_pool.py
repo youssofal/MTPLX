@@ -41,6 +41,7 @@ from mtplx.kernels import qsa_pooled_row as qpr
 from mtplx.kernels import qsa_verify_select as qvs
 from mtplx.kernels.nax_verify_qmm import smode_nax_verify_scope
 from mtplx.models.qwen4_exp import QSAIndexer, TextArgs
+from tests.metal_source import module_source
 
 ROOT = Path(__file__).resolve().parents[1]
 RATIO = 4
@@ -525,7 +526,7 @@ def test_pooled_nax_smode_gating_4k_launch_cut_and_kill_switch(monkeypatch):
     cap_tok = "[" + "&]"
     em_dash = "\u2014"
     for rel in ("mtplx/kernels/qsa_verify_select.py", "tests/test_qsa_i8_and_m6_pool.py"):
-        text = (ROOT / rel).read_text(encoding="utf-8")
+        text = module_source(ROOT / rel)
         assert cap_tok not in text, rel
         if rel == "tests/test_qsa_i8_and_m6_pool.py":
             assert em_dash not in text, rel

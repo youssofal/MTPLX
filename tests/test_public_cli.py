@@ -16,6 +16,7 @@ import pytest
 
 from mtplx.cli import build_parser, main
 from mtplx.commands import public
+from mtplx.fan_mode import fan_mode_from_args
 from mtplx.profiles import (
     DEFAULT_HF_MODEL_ID,
     DEFAULT_PUBLIC_MODEL_ID,
@@ -638,7 +639,7 @@ def test_opencode_memory_defaults_scale_on_high_memory_darwin(monkeypatch):
 
     public._apply_opencode_memory_env_defaults(env)
 
-    assert env["MTPLX_SESSION_BANK_MAX_ENTRIES"] == "32"
+    assert "MTPLX_SESSION_BANK_MAX_ENTRIES" not in env
     # "auto": the engine budgets half the post-model RAM surplus at startup.
     assert env["MTPLX_SESSION_BANK_MAX_BYTES"] == "auto"
     assert env["MTPLX_SESSION_BANK_PER_SESSION_BYTES"] == "auto"
@@ -663,7 +664,7 @@ def test_opencode_memory_defaults_stay_conservative_below_high_memory(monkeypatc
 
     public._apply_opencode_memory_env_defaults(env)
 
-    assert env["MTPLX_SESSION_BANK_MAX_ENTRIES"] == "6"
+    assert "MTPLX_SESSION_BANK_MAX_ENTRIES" not in env
     assert env["MTPLX_SESSION_BANK_MAX_BYTES"] == "auto"
     assert env["MTPLX_SESSION_BANK_PER_SESSION_BYTES"] == "auto"
     assert "MTPLX_LAZY_TARGET_DISTRIBUTIONS" not in env
@@ -3247,6 +3248,68 @@ def test_tune_default_dry_run_is_not_legacy_models_path(monkeypatch, tmp_path, c
     assert not str(payload["model"]).startswith("models/")
     assert "adaptive speculation" in payload["detail"]
     assert "candidates" not in payload
+
+
+def test_quickstart_keeps_measured_decode_and_excludes_the_initial_batch() -> None:
+    from mtplx.decode_timing import decode_timing, token_span_rate
+
+    stats = {
+        "generated_tokens": 11, "elapsed_s": 4.0, "prompt_eval_time_s": 1.0,
+        "decode_tok_s": 20.0, "decode_elapsed_s": 0.5,
+    }
+    assert decode_timing(stats, initial_tokens=1) == (20.0, 0.5)
+    assert token_span_rate([10.0] * 4 + [10.5] * 2) == 4.0
+    stats.update(decode_elapsed_s=0.0, decode_tok_s=0.0)
+    assert decode_timing(stats, initial_tokens=1)[0] is None
+    stats.update(generated_tokens=1, decode_elapsed_s=0.001183, decode_tok_s=0.0)
+    assert decode_timing(stats, initial_tokens=1)[0] is None
+    line = public._quickstart_stats_line({"stats": stats, "profile": {"name": "test"}})
+    assert "tok/s" not in line
+    assert "s decode" not in line
+
+
+def test_legacy_decode_timing_excludes_restore_and_initial_tokens() -> None:
+    from mtplx.decode_timing import decode_timing
+
+    stats = {
+        "generated_tokens": 11, "elapsed_s": 4.0, "prompt_eval_time_s": 1.0,
+        "cache_restore_time_s": 0.25, "ssd_restore_s": 2.5,
+    }
+    assert decode_timing(stats, initial_tokens=1) == (20.0, 0.5)
+    assert decode_timing({**stats, "decode_elapsed_s": None}, initial_tokens=1) == (None, 0.0)
+
+
+def test_quickstart_display_preserves_unavailable_decode_rate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tokenizer = SimpleNamespace(model_max_length=100, apply_chat_template=lambda *a, **kw: [1])
+    stats = SimpleNamespace(
+        generated_tokens=11, elapsed_s=4.0, prompt_eval_time_s=1.0,
+        decode_elapsed_s=0.0, decode_tok_s=0.0, tok_s=0.0, end_to_end_tok_s=2.75,
+        target_forward_time_s=1.0, repair_time_s=0.0, correction_tokens=0, bonus_tokens=0,
+    )
+
+    def generate(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(text="ok", stats=stats)
+
+    monkeypatch.setitem(
+        sys.modules, "mtplx.generation", SimpleNamespace(generate_ar=generate, generate_mtpk=generate)
+    )
+    monkeypatch.setitem(sys.modules, "mtplx.sampling", SimpleNamespace(SamplerConfig=SimpleNamespace))
+    payload = public._quickstart_generate(
+        rt=SimpleNamespace(tokenizer=tokenizer, model_path=tmp_path),
+        inspection={},
+        profile=SimpleNamespace(to_dict=lambda: {"name": "stable"}),
+        args=SimpleNamespace(no_mtp=True, max_tokens=11, seed=0),
+        prompt="hello",
+        history=[],
+        turn_index=0,
+    )
+
+    assert payload["stats"]["decode_tok_s"] is None
+    line = public._quickstart_stats_line(payload)
+    assert "2.75 total tok/s" in line
+    assert "s decode" not in line
 
 
 def test_quickstart_short_reply_reports_decode_tps():
@@ -6324,7 +6387,9 @@ def test_chat_and_serve_default_to_sustained_mode():
     assert serve_app_args.app_launch_id == "native-123"
     assert serve_args.reasoning is None
     assert serve_args.stock_ar is False
-    assert serve_args.fan_mode == "default"
+    # Nobody chose a fan setting, so a server runs Smart, like the app.
+    assert serve_args.fan_mode is None and fan_mode_from_args(serve_args) == "smart"
+    assert fan_mode_from_args(run_args) == fan_mode_from_args(chat_args) == "default"
     assert serve_max_args.max is True
     assert serve_smart_args.max is False
     assert serve_smart_args.fan_mode == "smart"

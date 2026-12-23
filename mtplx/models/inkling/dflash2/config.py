@@ -135,11 +135,9 @@ def dflash2_load_requested(
 ) -> tuple[bool, str]:
     """Return ``(should_discover, reason)`` for Inkling load-time DFlash2 discovery.
 
-    On all Apple Silicon Macs (M1-M5+) with >= 32 GiB effective RAM, default
-    lossless launches (``speculation=auto``, ``MTPLX_INKLING_DFLASH2``
-    unset/``auto``) discover DFlash2 automatically and fall back cleanly to
-    bundled DSpark when weights are absent/offline. Smaller (< 32 GiB) Macs
-    stay on DSpark in default lossless unless explicitly opted in. Explicit
+    With ``speculation=auto`` and ``MTPLX_INKLING_DFLASH2`` unset, the table in
+    ``mtplx/drafter_choice.py`` decides; bundled DSpark drafts when it says so, or
+    when the DFlash2 weights are not on disk. Explicit
     ``--speculation mtp``/``off`` or ``MTPLX_INKLING_DFLASH2=off`` always
     selects DSpark; ambient/pack-supplied ``MTPLX_SPECULATION_MODE=block-drafter``
     without ``MTPLX_SPECULATION_MODE_EXPLICIT`` remains rejected under lossless.
@@ -178,18 +176,11 @@ def dflash2_load_requested(
                     return True, "speculation_block_drafter"
                 return False, "lossless_requires_smode_or_explicit_opt_in"
 
-    if smode_active:
-        return True, "s_mode"
+    from mtplx.drafter_choice import choose_drafter
 
-    try:
-        from mtplx.nax_detect import lossless_default_dflash2_eligible
-
-        if lossless_default_dflash2_eligible("inkling2_loop"):
-            return True, "lossless_default_dflash2"
-    except Exception:
-        pass
-
-    return False, "lossless_default"
+    if not choose_drafter("inkling2_loop", s_mode=smode_active).uses_block:
+        return False, "lossless_default"
+    return True, "s_mode" if smode_active else "lossless_default_dflash2"
 
 
 def dflash2_dir_has_weights(directory: str | os.PathLike[str]) -> bool:

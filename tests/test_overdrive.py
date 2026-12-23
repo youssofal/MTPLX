@@ -62,6 +62,12 @@ def _isolate_live_fan_controls(monkeypatch, tmp_path):
     monkeypatch.setenv("MTPLX_THERMALFORGE_FORBID_LIVE", "0")
 
 
+@pytest.fixture(autouse=True)
+def _a_cool_mac(monkeypatch):
+    """The governor reads macOS's live heat level; a hot Mac must not fail these tests."""
+    monkeypatch.setattr("mtplx.overdrive._read_cached_thermal_pressure", lambda: "nominal")
+
+
 def _pack_voltage_states(entries: list[tuple[int, int]]) -> bytes:
     return b"".join(struct.pack("<II", freq, volt) for freq, volt in entries)
 

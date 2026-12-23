@@ -99,10 +99,14 @@ public struct DetectedHardware: Equatable, Sendable {
     /// the key the engine's sites use: a family name (`qwen3_6`) or a backend
     /// id (`qwen3_next`) is shared by dense and mixture-of-experts packs alike.
     public func nativeEngineServes(_ option: MTPLXModelOption) -> Bool {
+        nativeEngineActive && nativeEngineServes(NativeEngineClaim(option))
+    }
+
+    public func nativeEngineServes(_ claim: NativeEngineClaim) -> Bool {
         guard nativeEngineActive else { return false }
-        guard let architecture = option.checkpointArchitecture else { return false }
+        guard let architecture = claim.architecture else { return false }
         if architecture == "qwen3_5" {
-            guard let shape = option.denseVerifyShape else { return false }
+            guard let shape = claim.denseShape else { return false }
             return nativeEngineArchitectures.contains(architecture) && nativeEngineDenseShapes.contains(shape)
         }
         return nativeEngineArchitectures.contains(architecture)
@@ -160,5 +164,18 @@ public struct DetectedHardware: Equatable, Sendable {
 
     public var unifiedMemoryGiB: Double {
         Double(unifiedMemoryBytes) / 1_073_741_824.0
+    }
+}
+
+/// What the V3 badge needs to know about a pack. It comes from the pack's
+/// `config.json`, so it is read once when the model list is prepared and
+/// never while a row is drawn.
+public struct NativeEngineClaim: Equatable, Sendable {
+    let architecture: String?
+    let denseShape: [Int]?
+
+    public init(_ option: MTPLXModelOption) {
+        architecture = option.checkpointArchitecture
+        denseShape = architecture == "qwen3_5" ? option.denseVerifyShape : nil
     }
 }

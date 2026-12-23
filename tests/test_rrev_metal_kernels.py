@@ -49,6 +49,7 @@ from mtplx.kernels import (
     v3_qsa_index as qsa_v3,
 )
 from mtplx.models import qwen4_exp as q4
+from tests.metal_source import module_source
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -1836,7 +1837,7 @@ def test_rrev4_metal_offline_compile_and_hygiene() -> None:
     ]
     hits: list[str] = []
     for rel in _EDITED_SOURCE_FILES:
-        text = (ROOT / rel).read_text(encoding="utf-8")
+        text = module_source(ROOT / rel)
         for idx, line in enumerate(text.splitlines(), 1):
             for rx in patterns:
                 if rx.search(line):

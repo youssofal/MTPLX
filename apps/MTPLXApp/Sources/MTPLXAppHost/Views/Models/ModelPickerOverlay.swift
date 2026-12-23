@@ -96,11 +96,20 @@ struct ModelPickerOverlay: View, Equatable {
     @State private var dropTargetID: String?
     @State private var preparedRows: [ModelPickerPreparedOption] = []
     @State private var preparedRowsSignature: ModelPickerCatalogSignature?
+    /// The managed-download name of each installed row, worked out when
+    /// the rows land so that drawing a row reads no folder.
+    @State private var removalReferences: [String: String] = [:]
     @State private var prepareRowsTask: Task<Void, Never>?
     /// The catalog a scan is running for, so the same scan is not started
     /// twice (opening the menu and the hardware settling land together).
     @State private var preparingSignature: ModelPickerCatalogSignature?
     @State private var detectedHardware: DetectedHardware?
+    /// The update check answers seconds after the first open. Its banner and
+    /// drafter lines sit above and between the rows, so an answer that lands
+    /// while the list is open waits for the next open: a row never moves
+    /// from under the pointer.
+    @State private var holdsUpdateAnswer = false
+    private var shownUpdates: [ModelUpdateInfo] { holdsUpdateAnswer ? [] : modelUpdates }
     /// `mtplx hardware inspect` has answered for this app run.
     @State private var engineHardwareResolved = false
     @State private var hardwareTask: Task<Void, Never>?
@@ -135,10 +144,17 @@ struct ModelPickerOverlay: View, Equatable {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .allowsHitTesting(presented)
-        // Nothing is scanned while the menu is closed. It is mounted with
-        // the window, so scanning here walked every model folder and
-        // started a Python subprocess at each launch, for a menu most
-        // launches never open. The first open does both, once.
+        // The list is prepared in the background as soon as the window is
+        // up, so the first click finds it ready. A pack whose files are
+        // unchanged since its last check costs a directory listing
+        // (`PackCheckMemo`); the Python hardware report still waits for the
+        // first open.
+        .task {
+            if detectedHardware == nil {
+                detectedHardware = HardwareInspector.detectLocalHardware()
+            }
+            preparePickerRows()
+        }
         .onDisappear {
             prepareRowsTask?.cancel()
             prepareRowsTask = nil
@@ -146,8 +162,7 @@ struct ModelPickerOverlay: View, Equatable {
             hardwareTask = nil
         }
         .onChange(of: catalogSignature) { _, _ in
-            // A closed menu rescans when it next opens.
-            guard presented else { return }
+            // Open or closed: the next open shows the new selection at once.
             preparePickerRows()
         }
         .onChange(of: modelPackUpdatingRepoID) { previous, current in
@@ -214,8 +229,7 @@ struct ModelPickerOverlay: View, Equatable {
                 .frame(width: popoverWidth)
         }
         .frame(width: popoverWidth, alignment: .leading)
-        .opacity(borderProgress)
-        .scaleEffect(borderProgress > 0 ? 1 : 0.94, anchor: .topLeading)
+        .overlayReveal(borderProgress, anchor: .topLeading)
     }
 
     @ViewBuilder
@@ -247,7 +261,9 @@ struct ModelPickerOverlay: View, Equatable {
                 let showsHeaders = sections.count > 1
                 let flatItems = ModelPickerListItem.flatten(sections, includeHeaders: showsHeaders)
                 ScrollView(.vertical, showsIndicators: rows.count > 4) {
-                    VStack(alignment: .leading, spacing: 0) {
+                    // Only the rows on screen are built: about five of
+                    // thirty. One flat list, each item a single view.
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(flatItems) { item in
                             switch item {
                             case .header(let group):
@@ -258,9 +274,11 @@ struct ModelPickerOverlay: View, Equatable {
                                 )
                                 .frame(width: popoverWidth, alignment: .leading)
                             case .row(let entry, let showDivider):
-                                modelRow(entry.row, visible: true)
-                                if showDivider {
-                                    sectionDivider(precedesRow: entry.index + 2)
+                                VStack(alignment: .leading, spacing: 0) {
+                                    modelRow(entry.row, visible: true)
+                                    if showDivider {
+                                        sectionDivider(precedesRow: entry.index + 2)
+                                    }
                                 }
                             }
                         }
@@ -291,16 +309,7 @@ struct ModelPickerOverlay: View, Equatable {
         // Without this, a flat-stripe fill would render rectangular
         // and clash with the popover's outer corners.
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Brand.raisedSurface)
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .trim(from: 0, to: borderProgress)
-                    .stroke(Brand.separatorStrong, lineWidth: 0.75)
-            }
-            .shadow(color: Brand.shade.opacity(0.55), radius: 18, x: 0, y: 10)
-        )
+        .overlaySurface(cornerRadius: cornerRadius, borderProgress: borderProgress)
     }
 
     @ViewBuilder
@@ -430,9 +439,7 @@ struct ModelPickerOverlay: View, Equatable {
         let arrangement = layout.arrangement
         let isHidden = arrangement.isHidden(row.id)
         let busy = applyingModelID != nil || removingModelID != nil || isTransitioning
-        let removalReference = row.installedPath.flatMap {
-            backend.cachedModelReference(forInstalledPath: $0)
-        }
+        let removalReference = removalReferences[row.id]
         ModelManagerRowView(
             displayName: row.displayName,
             isInstalled: row.isInstalled,
@@ -565,7 +572,7 @@ struct ModelPickerOverlay: View, Equatable {
     /// Packs in the writable folder with something to fetch: a repair (missing
     /// or structurally corrupt files) ahead of an update (a newer revision).
     private var actionablePackChecks: [ModelUpdateInfo] {
-        let actionable = modelUpdates.filter {
+        let actionable = shownUpdates.filter {
             ($0.isUpdateAvailable || isRepairNeeded($0)) && $0.canUpdateInPlace
         }
         return actionable.filter { isRepairNeeded($0) }
@@ -722,7 +729,7 @@ struct ModelPickerOverlay: View, Equatable {
 
     /// The engine's check row for a menu row, when the engine listed it.
     private func checkRow(for row: ModelPickerPreparedOption) -> ModelUpdateInfo? {
-        modelUpdates.checkRow(installedPath: row.installedPath, repoID: row.option.hfModelID)
+        shownUpdates.checkRow(installedPath: row.installedPath, repoID: row.option.hfModelID)
     }
 
     /// What the row's optional faster drafter asks of the user, nil for the
@@ -744,9 +751,7 @@ struct ModelPickerOverlay: View, Equatable {
 
     @ViewBuilder
     private func modelRow(_ row: ModelPickerPreparedOption, visible: Bool) -> some View {
-        let removalReference = row.installedPath.flatMap {
-            backend.cachedModelReference(forInstalledPath: $0)
-        }
+        let removalReference = removalReferences[row.id]
         let liveEngineActive = backend.daemonState != .running || (backend.health?.effectiveNativeEngineActive == true)
         let check = checkRow(for: row)
         ModelRowView(
@@ -756,7 +761,7 @@ struct ModelPickerOverlay: View, Equatable {
             isOnDisconnectedDrive: row.option.isOnDisconnectedDrive,
             needsRepair: check?.isRepairNeeded == true || row.needsLocalRepair,
             repairDetail: row.localIntegrityReport?.summary,
-            servedByNativeEngine: liveEngineActive && (detectedHardware?.nativeEngineServes(row.option) ?? false),
+            servedByNativeEngine: liveEngineActive && (detectedHardware?.nativeEngineServes(row.nativeEngineClaim) ?? false),
             selected: row.selected,
             applying: applyingModelID == row.id,
             removing: removingModelID == row.id,
@@ -1436,10 +1441,13 @@ struct ModelPickerOverlay: View, Equatable {
         // The picker always opens on the normal list.
         managing = false
         dropTargetID = nil
-        if preparedRowsSignature == catalogSignature, !preparedRows.isEmpty {
+        holdsUpdateAnswer = modelUpdates.isEmpty
+        // The last known list is drawn on the click. What changed since
+        // (a drive, a download, the selection) lands when the check below
+        // returns; only a list that was never prepared waits for it.
+        if !preparedRows.isEmpty {
             startEnterChoreography(rowCount: preparedRows.count + 1)
         }
-        // A drive can change while the picker is closed. Show cached rows immediately and reconcile them off-main.
         preparePickerRows()
     }
 
@@ -1466,8 +1474,9 @@ struct ModelPickerOverlay: View, Equatable {
             // Scanning records the folder index. Finish the older scan before letting a newer one write it.
             await previous?.value
             guard !Task.isCancelled else { return }
-            let rows = await Task.detached(priority: .userInitiated) {
-                MTPLXModelOption.pickerCatalog(
+            let downloader = backend.modelDownloader
+            let (rows, references) = await Task.detached(priority: .userInitiated) {
+                let rows = MTPLXModelOption.pickerCatalog(
                     customModels: signature.customModels,
                     currentModel: signature.currentModel,
                     hardware: signature.hardware,
@@ -1481,10 +1490,23 @@ struct ModelPickerOverlay: View, Equatable {
                         modelLibrary: signature.modelLibrary
                     )
                 }
+                let cacheRoot = ModelLibrary.canonicalURL(for: signature.primaryModelDirectory)
+                var references: [String: String] = [:]
+                for row in rows {
+                    guard let path = row.installedPath else { continue }
+                    references[row.id] = downloader.cachedModelReference(
+                        forInstalledPath: path,
+                        cacheRoot: cacheRoot
+                    )
+                }
+                PackCheckMemo.save()
+                return (rows, references)
             }.value
 
             guard !Task.isCancelled else { return }
-            preparedRows = rows
+            // An unchanged list is not written again: nothing redraws.
+            if preparedRows != rows { preparedRows = rows }
+            if removalReferences != references { removalReferences = references }
             preparedRowsSignature = signature
             for row in rows {
                 if let report = row.localIntegrityReport {
@@ -1577,6 +1599,8 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
     var needsLocalRepair: Bool { localIntegrityReport != nil }
     /// The section the row is listed under.
     let familyGroup: ModelPickerFamilyGroup
+    /// What the V3 badge asks of the pack's config, read with the row.
+    let nativeEngineClaim: NativeEngineClaim
 
     init(
         option: MTPLXModelOption,
@@ -1610,12 +1634,10 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
         let expectedRepoID = MTPLXModelOption.normalizedHuggingFaceRepoID(option.hfModelID)
         let brokenReport: ModelPackIntegrityReport?
         if let effectiveInstalledPath {
-            let report = MTPLXModelOption.verifyPackIntegrity(
+            brokenReport = MTPLXModelOption.brokenPackReport(
                 at: effectiveInstalledPath,
-                expectedRepoID: expectedRepoID,
-                verifySafetensorsHeaders: true
+                expectedRepoID: expectedRepoID
             )
-            brokenReport = report.isValid ? nil : report
         } else {
             brokenReport = option.localBrokenInstallReport(
                 in: modelLibrary,
@@ -1632,6 +1654,7 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
         self.resolvedReference = effectiveInstalledPath ?? option.hfModelID
         self.selected = selected
         self.canRemoveFromPicker = isPersistedCustom && installedLocalPath == nil && !selected
+        self.nativeEngineClaim = NativeEngineClaim(option)
         self.familyGroup = ModelPickerFamilyGroup.group(
             displayName: option.displayName,
             reference: option.hfModelID

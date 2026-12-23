@@ -976,7 +976,7 @@ def test_block_draft_prompt_snapshot_and_ring_clone_respect_storage_eligibility(
     monkeypatch.setattr(
         generation,
         "_put_block_draft_ring_cache",
-        lambda rt, key, ring: ring_cache_puts.append((key, ring)),
+        lambda rt, key, ring, session_id=None: ring_cache_puts.append((key, ring)),
     )
     monkeypatch.setattr(generation, "_get_block_draft_ring_cache", lambda rt, key: None)
 

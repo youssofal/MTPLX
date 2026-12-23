@@ -393,12 +393,28 @@ def test_the_spill_skips_a_lease_the_answer_ran_past(monkeypatch):
     bank = SessionBank(max_bytes=1 << 30, per_session_max_bytes=1 << 30)
     spilled = []
     bank.cold_tier = SimpleNamespace(spill_entry=lambda view, **kw: spilled.append(view) or True)
+    # Without a prompt-end recurrent anchor, an advanced hybrid lease cannot be
+    # rewound safely and must still fail closed.
     trunk, mtp = _conversation(40, 64)
-    entry = _prompt_lease(bank, trunk, mtp, list(range(40)))
+    unanchored = bank.put(
+        runtime=RUNTIME, token_ids=list(range(40)), cache=trunk, logits=mx.zeros((1, 16)),
+        hidden=None, keep_live_ref=True, session_id="s", mtp_history_cache_ref=mtp,
+        snapshot_epoch=40, mtp_snapshot_epoch=40,
+    )
     _advance(trunk, mtp, 2)
-    assert bank.run_live_ref_spill(entry.token_ids, entry.snapshot_epoch) is False
+    assert bank.run_live_ref_spill(unanchored.token_ids, unanchored.snapshot_epoch) is False
     assert spilled == []
     assert bank.eviction_log[-1]["reason"] == "ssd_spill_lease_advanced"
+
+    # With a prompt-end recurrent anchor (e.g. a stop-string completion that
+    # skipped generation-final postcommit), the spill rewinds lazily to the
+    # entry's prompt length without mutating the live cache.
+    trunk2, mtp2 = _conversation(40, 64, seed=99)
+    anchored = _prompt_lease(bank, trunk2, mtp2, list(range(100, 140)))
+    _advance(trunk2, mtp2, 2)
+    assert bank.run_live_ref_spill(anchored.token_ids, anchored.snapshot_epoch) is True
+    assert len(spilled) == 1
+    assert trunk2[1].offset == 42 and mtp2[0].offset == 41
 
 
 def test_another_session_gets_a_copy_and_the_owner_keeps_its_lease(monkeypatch):

@@ -99,7 +99,7 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
         engineUp = backend.daemonState.modelControlsRequireRestart
         cooling = CoolingTierReadout(backend: backend)
         blockDrafter = state == .running || state == .warming
-            ? BlockDrafterReadout(health: backend.health, settings: backend.settings, latest: backend.latest)
+            ? BlockDrafterReadout(health: backend.health, settings: backend.settings, latest: backend.latestAtRest)
             : nil
     }
 }
@@ -155,6 +155,16 @@ struct InferenceParamsOverlay: View, Equatable {
     @State private var borderProgress: CGFloat = 0
     @State private var headerVisible: Bool = false
     @State private var rowsVisibleCount: Int = 0
+    /// The sections below the first screenful (reasoning, fans, depth,
+    /// prefill, context window) are built once the reveal has come to
+    /// rest, or the moment a scroll begins if that comes first. The click
+    /// then waits only for what it can show; building all nine sections
+    /// first was most of the delay before the menu appeared.
+    @State private var lowerSectionsBuilt = false
+    @State private var scrollWatch: Any?
+    /// The lower sections' height when last built. It holds their place
+    /// until they arrive, so the scroll bar does not change length.
+    @State private var lowerSectionsHeight: CGFloat = 0
 
     // Sampling drafts - live-mutable, applied immediately on slider
     // release.
@@ -210,6 +220,7 @@ struct InferenceParamsOverlay: View, Equatable {
         let borderProgress: CGFloat
         let headerVisible: Bool
         let rowsVisibleCount: Int
+        let lowerSectionsBuilt: Bool
         let temperature: Double
         let topP: Double
         let topK: Int
@@ -268,8 +279,12 @@ struct InferenceParamsOverlay: View, Equatable {
                     confirmModeChange = true
                 }
                 sModeUnavailableTapped = false
+                lowerSectionsBuilt = false
                 runExitChoreography()
             }
+        }
+        .onChange(of: presented && !lowerSectionsBuilt) { _, waiting in
+            watchForScroll(waiting)
         }
         .alert(applyBarMessage, isPresented: $confirmModeChange) {
             Button(tr("Apply + Restart")) { applyPendingChanges() }
@@ -317,6 +332,7 @@ struct InferenceParamsOverlay: View, Equatable {
             borderProgress: borderProgress,
             headerVisible: headerVisible,
             rowsVisibleCount: rowsVisibleCount,
+            lowerSectionsBuilt: lowerSectionsBuilt,
             temperature: temperature,
             topP: topP,
             topK: topK,
@@ -360,8 +376,7 @@ struct InferenceParamsOverlay: View, Equatable {
                 .frame(width: popoverWidth)
         }
         .frame(width: popoverWidth, alignment: .trailing)
-        .opacity(borderProgress)
-        .scaleEffect(borderProgress > 0 ? 1 : 0.94, anchor: .topTrailing)
+        .overlayReveal(borderProgress, anchor: .topTrailing)
     }
 
     @ViewBuilder
@@ -393,16 +408,25 @@ struct InferenceParamsOverlay: View, Equatable {
                     performanceModeRow
                     sectionDivider(precedesRow: 2)
                     samplingSection
-                    sectionDivider(precedesRow: 3)
-                    reasoningSection
-                    sectionDivider(precedesRow: 4)
-                    fanModeSection
-                    sectionDivider(precedesRow: 5)
-                    depthSection
-                    sectionDivider(precedesRow: 6)
-                    prefillSection
-                    sectionDivider(precedesRow: 7)
-                    contextWindowSection
+                    if lowerSectionsBuilt {
+                        VStack(alignment: .leading, spacing: 0) {
+                            sectionDivider(precedesRow: 3)
+                            reasoningSection
+                            sectionDivider(precedesRow: 4)
+                            fanModeSection
+                            sectionDivider(precedesRow: 5)
+                            depthSection
+                            sectionDivider(precedesRow: 6)
+                            prefillSection
+                            sectionDivider(precedesRow: 7)
+                            contextWindowSection
+                        }
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                            lowerSectionsHeight = height
+                        }
+                    } else {
+                        Color.clear.frame(height: lowerSectionsHeight)
+                    }
                 }
                 .padding(.bottom, 6)
             }
@@ -419,16 +443,7 @@ struct InferenceParamsOverlay: View, Equatable {
             }
             allSettingsFooter
         }
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Brand.raisedSurface)
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .trim(from: 0, to: borderProgress)
-                    .stroke(Brand.separatorStrong, lineWidth: 0.75)
-            }
-            .shadow(color: Brand.shade.opacity(0.55), radius: 18, x: 0, y: 10)
-        )
+        .overlaySurface(cornerRadius: cornerRadius, borderProgress: borderProgress)
     }
 
     /// Cap on the inner scroll area so the whole popover stays bounded
@@ -1968,8 +1983,26 @@ struct InferenceParamsOverlay: View, Equatable {
             rowCount: 8,
             borderProgress: $borderProgress,
             headerVisible: $headerVisible,
-            rowsVisibleCount: $rowsVisibleCount
+            rowsVisibleCount: $rowsVisibleCount,
+            settled: {
+                // The reveal has come to rest: build what is below the
+                // fold now, where it cannot take a frame from it.
+                if presented { lowerSectionsBuilt = true }
+            }
         )
+    }
+
+    /// While the lower sections are still to come, a scroll that begins
+    /// builds them before it moves the list, so it never lands on their
+    /// empty place. The momentum of an earlier flick is not a new scroll.
+    private func watchForScroll(_ waiting: Bool) {
+        if let scrollWatch { NSEvent.removeMonitor(scrollWatch) }
+        scrollWatch = waiting ? NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+            if event.phase == .began || (event.phase.isEmpty && event.momentumPhase.isEmpty) {
+                lowerSectionsBuilt = true
+            }
+            return event
+        } : nil
     }
 
     private func seedDraftsFromCurrentState(keepingMode: Bool = false) {

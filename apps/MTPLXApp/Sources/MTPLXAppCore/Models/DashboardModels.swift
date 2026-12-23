@@ -1531,6 +1531,8 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     public var declineCounters: DeclineCounters?
     /// What the daemon actually runs under the selected mode (`smode_runtime`).
     public var smodeRuntime: SModeRuntimeHealth?
+    /// Which drafter it should use and what it does about a missing one.
+    public var drafter: DrafterHealth?
 
     /// Detailed `/health` `"native_engine"` report from `mtplx/engine/sites.py`.
     public struct NativeEngineHealthPayload: Codable, Equatable, Sendable {
@@ -1997,6 +1999,26 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         case verifyNativePct = "verify_native_pct"
         case declineCounters = "decline_counters"
         case smodeRuntime = "smode_runtime"
+        case drafter
+    }
+}
+
+/// `/health` `"drafter"`. Any other shape reads as nothing to say.
+public struct DrafterHealth: Codable, Equatable, Sendable {
+    /// One plain sentence while the block drafter this engine should use
+    /// does not draft; nil when all is well.
+    public var note: String?
+
+    enum CodingKeys: String, CodingKey {
+        case note
+    }
+
+    public init(note: String? = nil) {
+        self.note = note
+    }
+
+    public init(from decoder: Decoder) {
+        note = try? decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(String.self, forKey: .note)
     }
 }
 
@@ -2419,6 +2441,16 @@ public struct RetrievalStatus: Codable, Equatable, Sendable {
 }
 
 public struct DashboardSnapshot: Codable, Equatable, Sendable {
+    /// Equal in everything but the engine's own clock (`ts`, `uptimeS` and
+    /// the lifetime block's copy of it), which moves in every snapshot
+    /// whether or not anything happened.
+    static func sameOffTheClock(_ one: DashboardSnapshot?, _ other: DashboardSnapshot?) -> Bool {
+        guard var one, var other else { return one == nil && other == nil }
+        (one.ts, one.uptimeS, one.lifetime.uptimeS) = (0, 0, 0)
+        (other.ts, other.uptimeS, other.lifetime.uptimeS) = (0, 0, 0)
+        return one == other
+    }
+
     public var ts: Double
     public var modelId: String
     public var profile: DynamicObject

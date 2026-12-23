@@ -166,9 +166,21 @@ export default function (pi: any) {{
       ([key]) => key.toLowerCase() === "x-mtplx-client",
     )?.[1];
     if (client !== "pi") return;
-    event.headers["x-mtplx-session-id"] = String(
-      ctx.sessionManager.getSessionId(),
-    );
+    if (!ctx?.sessionManager) return;
+    const existingSession = Object.entries(headers).find(
+      ([key]) => key.toLowerCase() === "x-mtplx-session-id",
+    )?.[1];
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (
+      (!existingSession || !String(existingSession).trim()) &&
+      sessionId !== undefined &&
+      sessionId !== null &&
+      String(sessionId).trim() !== ""
+    ) {{
+      event.headers["x-mtplx-session-id"] = String(
+        sessionId,
+      );
+    }}
     const leaf = ctx.sessionManager.getLeafId();
     if (leaf) event.headers["x-mtplx-client-entry-id"] = String(leaf);
   }});

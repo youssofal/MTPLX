@@ -71,6 +71,7 @@ from mtplx.smode.qsa_index_rot8 import (
     qsa_fp32_reference_scores,
     reset_qsa_rot8_caches,
 )
+from tests.metal_source import module_source
 
 
 def _clear_mlx_cache() -> None:
@@ -944,7 +945,7 @@ def test_smode_package_static_hardware_and_cleanroom_invariants() -> None:
     assert actual_files == expected_files, f"Unexpected smode files: {actual_files}"
 
     for p in sorted(smode_dir.glob("*.py")):
-        text = p.read_text(encoding="utf-8")
+        text = module_source(p)
         # Ensure zero global Metal atomics in any inline Metal source
         assert "atomic_" not in text, f"Global atomic found in {p.name}"
         # Ensure zero plain Metal `char` declarations in inline Metal strings

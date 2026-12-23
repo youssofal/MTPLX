@@ -47,7 +47,9 @@ from contextlib import suppress
 from typing import Any, Callable
 
 from mtplx import thermal_pressure
+from mtplx.decode_timing import decode_rate, token_span_rate
 from mtplx.server.flight_history import FlightHistory
+from mtplx.server.chip_energy import own_cpu_joules
 
 _LOG = logging.getLogger(__name__)
 
@@ -96,7 +98,7 @@ _MEM_ENUM_KEYS = frozenset("engine_path compute_mode gen_mode scheduler_mode kv_
 _HARDWARE_KEYS = frozenset(
     "gpu_freq_mhz gpu_active_residency_pct gpu_power_w package_w gpu_cltm_clamped_pct "
     "gpu_temp_avg_c soc_hotspot_temp_c fan_rpm telemetry_age_s "
-    "gpu_total_j cpu_total_j package_total_j".split()
+    "gpu_total_j cpu_total_j package_total_j own_cpu_total_j".split()
 )
 
 
@@ -164,7 +166,8 @@ def _sample_memory(state: Any = None) -> dict[str, Any]:
         energy = state.flight_energy_sample()
         if energy:
             out.update(energy_basis=energy["energy_basis"], cpu_total_j=energy["cpu_energy_joules"],
-                       gpu_total_j=energy["gpu_energy_joules"], package_total_j=energy["energy_joules"])
+                       gpu_total_j=energy["gpu_energy_joules"], package_total_j=energy["energy_joules"],
+                       own_cpu_total_j=own_cpu_joules())
     if (bank := getattr(getattr(state, "sessions", None), "bank", None)) is not None:
         with suppress(Exception):
             if isinstance(raw := getattr(bank, "_entries", None), dict):
@@ -220,6 +223,7 @@ class FlightRecord:
         "prompt_tokens",
         "prefill",
         "decode_started_s",
+        "initial_tokens",
         "last_token_s",
         "gen_tokens",
         "token_times",
@@ -253,6 +257,7 @@ class FlightRecord:
         self.prompt_tokens = prompt_tokens
         self.prefill: dict[str, Any] | None = None
         self.decode_started_s: float | None = None
+        self.initial_tokens = 0
         self.last_token_s: float | None = None
         self.gen_tokens = 0
         self.token_times: deque[float] = deque(maxlen=_TPS_WINDOW)
@@ -267,17 +272,13 @@ class FlightRecord:
         self.request_priority = int(request_priority)
 
     def tps_window(self) -> float:
-        times = list(self.token_times)
-        if len(times) < 2:
-            return 0.0
-        span = times[-1] - times[0]
-        return (len(times) - 1) / span if span > 0 else 0.0
+        return token_span_rate(list(self.token_times)) or 0.0
 
     def tps_avg(self, now_s: float) -> float:
-        if self.decode_started_s is None or self.gen_tokens < 2:
+        if self.decode_started_s is None:
             return 0.0
         span = now_s - self.decode_started_s
-        return (self.gen_tokens - 1) / span if span > 0 else 0.0
+        return decode_rate(self.gen_tokens, span, initial_tokens=self.initial_tokens) or 0.0
 
     def tail_text(self) -> str:
         return "".join(self.tail)[-_TAIL_CHARS:]
@@ -359,7 +360,9 @@ class FlightRecorder:
         dt = event["ts"] - prev["ts"]
         if not 0 < dt <= 2.5:
             return
-        for section, label in (("cpu", "cpu_power_w"), ("gpu", "gpu_power_w"), ("package", "package_w")):
+        # own_cpu_w is macOS's own count for this server alone. The counts of all programs add up to
+        # less than the chip's meter behind cpu_power_w, so the difference is not all other programs.
+        for section, label in (("cpu", "cpu_power_w"), ("own_cpu", "own_cpu_w"), ("gpu", "gpu_power_w"), ("package", "package_w")):
             key = section + "_total_j"
             if key in prev and key in event and event[key] > prev[key]:
                 event[label] = round((event[key] - prev[key]) / dt, 3)
@@ -556,6 +559,8 @@ class FlightRecorder:
             return
         if record.decode_started_s is None:
             record.decode_started_s = timestamp_s
+        if timestamp_s == record.decode_started_s:
+            record.initial_tokens += count
         record.gen_tokens += count
         record.token_times.extend([timestamp_s] * min(count, _TPS_WINDOW))
         record.last_token_s = timestamp_s

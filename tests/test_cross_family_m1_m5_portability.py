@@ -36,6 +36,7 @@ from mtplx.attention_context import attention_phase
 from mtplx.backends import fences
 from mtplx.kernels import gdn_rows_fused, hc_prefill, launch_cuts
 from mtplx.models import qwen35_v3_wiring as wiring
+from tests.metal_source import belongs_to_a_module, module_source
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SKIP_DIRS = frozenset(
@@ -293,9 +294,9 @@ def _iter_repo_sources() -> list[pathlib.Path]:
         if not base.exists():
             continue
         for path in sorted(base.rglob("*")):
-            if not path.is_file() or any(part in SKIP_DIRS for part in path.parts):
+            if not path.is_file() or not SKIP_DIRS.isdisjoint(path.relative_to(ROOT).parts):
                 continue
-            if path.suffix == ".py" or path.suffix in NATIVE_EXTS:
+            if (path.suffix == ".py" or path.suffix in NATIVE_EXTS) and not belongs_to_a_module(path):
                 out.append(path)
     return out
 
@@ -472,7 +473,7 @@ def test_repo_zero_unguarded_metal4_misuses() -> None:
     issues: list[Metal4Issue] = []
     for path in _iter_repo_sources():
         rel = path.relative_to(ROOT).as_posix()
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = module_source(path)
         if path.suffix == ".py":
             issues.extend(scan_metal4_python(rel, text))
         else:
@@ -523,7 +524,7 @@ def test_repo_zero_unguarded_threadgroups_above_m1_704_ceiling() -> None:
     issues: list[ThreadgroupIssue] = []
     for path in _iter_repo_sources():
         rel = path.relative_to(ROOT).as_posix()
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = module_source(path)
         if path.suffix == ".py":
             issues.extend(scan_unguarded_tg_python(rel, text))
         else:

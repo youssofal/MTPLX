@@ -189,11 +189,13 @@ def test_hermes_env_is_the_shared_block_without_the_read_inspection_limits(monke
     assert {k: v for k, v in env.items() if k != "MTPLX_CLIENT"} == opencode
 
 
-@pytest.mark.parametrize(("seat_gib", "entries"), [(16, "6"), (64, "6"), (96, "32"), (128, "32")])
-def test_agent_env_block_scales_bank_entries_with_ram(seat_gib, entries):
+@pytest.mark.parametrize("seat_gib", [16, 64, 96, 128])
+def test_agent_env_block_defers_bank_entries_to_engine_automatic_policy(seat_gib):
     for client in ("opencode", "pi", "hermes"):
         block = ll.agent_env_block(client, seat_gib * ll.GIB)
-        assert block["MTPLX_SESSION_BANK_MAX_ENTRIES"] == entries
+        assert "MTPLX_SESSION_BANK_MAX_ENTRIES" not in block
+        assert block["MTPLX_SESSION_BANK_MAX_BYTES"] == "auto"
+        assert block["MTPLX_SESSION_BANK_PER_SESSION_BYTES"] == "auto"
     assert ll.agent_env_block("chat", seat_gib * ll.GIB) == {}
 
 
@@ -218,6 +220,12 @@ def test_expected_value_on_a_one_depth_family_resolves_to_static_depth_3():
     )["policy"] == "expected_value"
     static = ll.resolve_depth_policy("qwen4_exp", requested_policy="none", requested_depth=5)
     assert static["demoted"] is False and static["depth"] == 5
+
+
+def test_nano_keeps_a_fixed_depth_because_its_round_is_one_submission():
+    resolved = ll.resolve_depth_policy("nemochonk", requested_policy="expected_value", requested_depth=2)
+    assert resolved["policy"] == "none" and resolved["depth"] == 2 and resolved["demoted"]
+    assert "one GPU submission" in resolved["reason"] and "compiled verifier" not in resolved["reason"]
 
 
 def test_the_rule_lifts_by_itself_when_more_widths_are_compiled(monkeypatch):

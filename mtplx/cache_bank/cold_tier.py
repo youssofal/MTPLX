@@ -4,22 +4,30 @@ from __future__ import annotations
 
 from array import array
 import atexit
+from bisect import bisect_right
 import hashlib
 from collections import Counter, OrderedDict, deque
+from contextlib import closing
 import json
 import logging
 import os
 import queue
 import shutil
 import sqlite3
+import stat as stat_mod
 import tempfile
 import threading
 import time
 import weakref
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
+
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover
+    _np = None
 
 from mtplx.cache_state import CacheSnapshot
 from mtplx.checkpoint_anchors import system_prompt_checkpoint_enabled
@@ -31,6 +39,7 @@ from .codec import (
     ColdEncodeInterrupted,
     StagedPayload,
     TreeCodec,
+    _dtype_name,
     build_payload_spec,
     decode_gdn_boundaries,
     decode_payload,
@@ -56,35 +65,38 @@ from .reconcile import (
 logger = logging.getLogger(__name__)
 
 
+def _collect_payload_arrays(
+    value: Any, arrays: list[Any], seen: set[int], mx_array_type: type
+) -> None:
+    if value is None:
+        return
+    if isinstance(value, mx_array_type):
+        obj_id = id(value)
+        if obj_id not in seen:
+            seen.add(obj_id)
+            arrays.append(value)
+        return
+    if isinstance(value, CacheSnapshot):
+        _collect_payload_arrays(value.states, arrays, seen, mx_array_type)
+        _collect_payload_arrays(value.meta_states, arrays, seen, mx_array_type)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_payload_arrays(item, arrays, seen, mx_array_type)
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _collect_payload_arrays(item, arrays, seen, mx_array_type)
+
+
 def _eval_payload_trees(*trees: Any) -> None:
     """Force-evaluate every MLX array reachable from the given trees."""
     import mlx.core as mx
 
     arrays: list[Any] = []
     seen: set[int] = set()
-
-    def collect(value: Any) -> None:
-        if value is None:
-            return
-        if isinstance(value, mx.array):
-            if id(value) not in seen:
-                seen.add(id(value))
-                arrays.append(value)
-            return
-        if isinstance(value, CacheSnapshot):
-            collect(value.states)
-            collect(value.meta_states)
-            return
-        if isinstance(value, (list, tuple)):
-            for item in value:
-                collect(item)
-            return
-        if isinstance(value, dict):
-            for item in value.values():
-                collect(item)
-
     for tree in trees:
-        collect(tree)
+        _collect_payload_arrays(tree, arrays, seen, mx.array)
     if arrays:
         mx.eval(*arrays)
 
@@ -346,8 +358,11 @@ class ColdRestoreRecord:
     # lookup_prefix_boundary); None otherwise.
     prefix_restore_tokens: int | None = None
     pinned_boundary_positions: tuple[int, ...] = ()
+    rotatable_pinned_positions: tuple[int, ...] = ()
     pinned_preamble: bool = False
     boundary_aux_state: dict[int, dict[str, Any]] = field(default_factory=dict)
+    hit_accounting_deferred: bool = False
+    exact_point_taken: bool = False
 
 
 @dataclass(frozen=True)
@@ -473,24 +488,89 @@ def token_hash(token_ids: tuple[int, ...]) -> str:
     return hashlib.sha256(token_id_bytes(token_ids)).hexdigest()
 
 
-def _token_array(token_ids: list[int]) -> array | tuple[int, ...]:
+def _token_array(token_ids: Sequence[int]) -> array | tuple[int, ...]:
     """Token ids as a compact ``array('I')``; a tuple if an id does not fit."""
+    if isinstance(token_ids, array) and token_ids.typecode == "I":
+        return token_ids
     try:
         return array("I", token_ids)
-    except (OverflowError, TypeError):
+    except OverflowError:
         return tuple(int(token) for token in token_ids)
+    except TypeError:
+        as_tuple = tuple(int(token) for token in token_ids)
+        try:
+            return array("I", as_tuple)
+        except OverflowError:
+            return as_tuple
 
 
-def _starts_with(tokens: tuple[int, ...], prefix: array | tuple[int, ...]) -> bool:
-    if len(tokens) < len(prefix):
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in _HEX_CHARS for ch in value)
+    )
+
+
+def _starts_with(
+    tokens: array | tuple[int, ...] | Sequence[int],
+    prefix: array | tuple[int, ...] | Sequence[int],
+) -> bool:
+    plen = len(prefix)
+    if len(tokens) < plen:
         return False
-    head = tokens[: len(prefix)]
+    if plen == 0:
+        return True
+    if tokens[plen - 1] != prefix[plen - 1] or tokens[0] != prefix[0]:
+        return False
+    if (
+        isinstance(tokens, array)
+        and isinstance(prefix, array)
+        and tokens.typecode == prefix.typecode
+    ):
+        if _np is not None:
+            dt = _np.dtype(prefix.typecode)
+            return bool(
+                _np.array_equal(
+                    _np.frombuffer(tokens, dtype=dt, count=plen),
+                    _np.frombuffer(prefix, dtype=dt, count=plen),
+                )
+            )
+        itemsize = prefix.itemsize
+        return (
+            memoryview(tokens).cast("B")[: plen * itemsize].tobytes()
+            == prefix.tobytes()
+        )
+    head = tokens[:plen]
     if isinstance(prefix, array):
         try:
             return array(prefix.typecode, head) == prefix
         except (OverflowError, TypeError):
             return False
+    if isinstance(head, array):
+        try:
+            return head == array(head.typecode, prefix)
+        except (OverflowError, TypeError):
+            return False
     return tuple(head) == tuple(prefix)
+
+
+# Metadata columns selected for candidate scans. Bulky ``token_ids_json`` and
+# ``block_hashes_json`` blobs are omitted here so hot prefix probes never drag
+# megabytes of JSON out of SQLite when rows are pruned or hit the token memo.
+_CANDIDATE_META_COLUMNS = (
+    "entry_id, token_hash, prefix_len, model_path, mtp_enabled, "
+    "hidden_variant, template_hash, mtp_history_policy, draft_head_identity, "
+    "policy_fingerprint, trunk_fingerprint, session_id, snapshot_epoch, "
+    "mtp_snapshot_epoch, capabilities_json, block_size, entry_dir, nbytes, "
+    "logical_nbytes, physical_nbytes, deduped_nbytes, created_at_s, "
+    "last_access_s, hits, format_version, has_recurrent, "
+    "gdn_boundary_positions_json, gdn_boundary_hidden_positions_json, "
+    "payload_mtime_ns"
+)
 
 
 def block_aligned_prefix_len(matched_tokens: int, *, block_size: int) -> int:
@@ -509,18 +589,86 @@ _ROW_TOKENS_MEMO_MAX_TOKENS = 32_000_000
 _PREFIX_BOUNDARY_ROWS_TRIED = 4
 
 
+def _extract_gdn_boundary_positions_from_entry(entry: Any) -> tuple[list[int], list[int]]:
+    """Extract sorted unique positive GDN boundary positions and hidden-carrying subset."""
+    all_pos: set[int] = set()
+    hidden_pos: set[int] = set()
+    for record in (getattr(entry, "gdn_boundaries", None) or ()):
+        if not record:
+            continue
+        try:
+            pos = int(record[0])
+        except (IndexError, TypeError, ValueError):
+            continue
+        if pos <= 0:
+            continue
+        all_pos.add(pos)
+        if len(record) > 2 and record[2] is not None:
+            hidden_pos.add(pos)
+    return sorted(all_pos), sorted(hidden_pos)
+
+
+def _extract_gdn_boundary_positions_from_payload_spec(
+    payload_spec: dict[str, Any] | None,
+) -> tuple[list[int], list[int]]:
+    """Extract sorted unique positive GDN boundary positions and hidden-carrying subset from payload_spec."""
+    if not isinstance(payload_spec, dict):
+        return [], []
+    all_pos: set[int] = set()
+    hidden_pos: set[int] = set()
+    for record in payload_spec.get("gdn_boundaries") or ():
+        if not isinstance(record, dict):
+            continue
+        try:
+            pos = int(record.get("tokens", 0))
+        except (TypeError, ValueError):
+            continue
+        if pos <= 0:
+            continue
+        all_pos.add(pos)
+        hidden_node = record.get("hidden_last")
+        if isinstance(hidden_node, dict) and hidden_node.get("kind") not in (None, "none"):
+            hidden_pos.add(pos)
+    return sorted(all_pos), sorted(hidden_pos)
+
+
+def _boundary_pos_at_or_below(
+    positions: Sequence[int],
+    prefix_len: int,
+    *,
+    token_ids: Sequence[int] | None = None,
+) -> int | None:
+    """Return the newest boundary position in ``positions`` at or below ``prefix_len``."""
+    from mtplx.vision.splice import inside_image
+
+    limit = int(prefix_len)
+    best: int | None = None
+    for raw_pos in positions:
+        pos = int(raw_pos)
+        if (
+            0 < pos <= limit
+            and (best is None or pos > best)
+            and (token_ids is None or not inside_image(token_ids, pos))
+        ):
+            best = pos
+    return best
+
+
 def _payload_boundary_at_or_below(
     payload_spec: dict[str, Any],
     prefix_len: int,
     *,
     token_ids: Sequence[int] | None = None,
+    require_hidden: bool = False,
 ) -> int | None:
     """Return the newest persisted recurrent boundary at or below ``prefix_len``.
 
     This deliberately inspects JSON metadata only.  The matching boundary's
     tensors are decoded later by ``decode_payload_prefix``; no large blob is
     read merely to choose a safe restore point.  When ``token_ids`` is given,
-    any boundary strictly inside a content-keyed image span is skipped.
+    any boundary strictly inside a content-keyed image span is skipped.  When
+    ``require_hidden`` is True (committed MTP history), boundaries persisted
+    without a ``hidden_last`` payload are skipped.
     """
 
     from mtplx.vision.splice import inside_image
@@ -531,6 +679,13 @@ def _payload_boundary_at_or_below(
             tokens = int(record.get("tokens", 0))
         except (AttributeError, TypeError, ValueError):
             continue
+        if require_hidden:
+            hidden_node = record.get("hidden_last")
+            if not isinstance(hidden_node, dict) or hidden_node.get("kind") in (
+                None,
+                "none",
+            ):
+                continue
         if (
             0 < tokens <= int(prefix_len)
             and (best is None or tokens > best)
@@ -563,6 +718,601 @@ def chain_block_hashes(
     return hashes
 
 
+def _rolling_block_prefix_hashes(
+    token_ids: tuple[int, ...], block_size: int
+) -> dict[int, str]:
+    """Rolling SHA-256 of ``token_ids[:end]`` at every block boundary in O(N)."""
+    n = len(token_ids)
+    if n <= 0 or block_size <= 0:
+        return {}
+    data = memoryview(token_id_bytes(token_ids))
+    if len(data) != n * 8:
+        return {}
+    targets = set(range(block_size, n + 1, block_size))
+    targets.add(n)
+    if n > 1:
+        targets.add(n - 1)
+    hasher = hashlib.sha256()
+    out: dict[int, str] = {}
+    pos = 0
+    for end in sorted(targets):
+        if end > pos:
+            hasher.update(data[pos * 8 : end * 8])
+            pos = end
+        out[end] = hasher.hexdigest()
+    return out
+
+
+def _is_rotating_layer_meta(meta: Any) -> bool:
+    """True for sliding-window / rotating KV layer metadata ``(keep, max_size, offset, idx)``."""
+    return (
+        isinstance(meta, (tuple, list))
+        and len(meta) == 4
+        and all(isinstance(v, (str, int)) for v in meta)
+    )
+
+
+def _rotating_layer_indices(meta_states: Any) -> frozenset[int]:
+    """Return layer indices whose metadata marks a rotating cache window."""
+    if not isinstance(meta_states, (tuple, list)):
+        return frozenset()
+    return frozenset(
+        idx
+        for idx, meta in enumerate(meta_states)
+        if _is_rotating_layer_meta(meta)
+    )
+
+
+# Resumed-blob stat cadence between foreground abort checks inside
+# _ResumableSpillCodec._encode_tensor_blocks. Kept tight so a long resumed
+# spill yields within milliseconds when a foreground request arrives.
+_SPILL_RESUMED_BLOB_YIELD_EVERY = 16
+
+
+class _WriteThroughTensors(dict):
+    """Module-scope TreeCodec sink: each tensor's bytes go straight to a blob
+    file (or dedupe against one) and are dropped, never retained.
+
+    Kept at module scope (never a function-local class) so Python's __class__
+    closure cell cannot participate in a reference cycle that pins KV snapshots
+    until cyclic GC runs.
+    """
+
+    def __init__(
+        self,
+        *,
+        tier: "SessionBankColdTier",
+        tensor_blobs: dict[str, dict[str, Any]],
+        written_was_new: dict[str, bool],
+        written_state: dict[str, int],
+        claimed_digests: set[str],
+        should_abort: Callable[[], bool] | None,
+    ) -> None:
+        super().__init__()
+        self._tier: SessionBankColdTier | None = tier
+        self._tensor_blobs: dict[str, dict[str, Any]] | None = tensor_blobs
+        self._written_was_new: dict[str, bool] | None = written_was_new
+        self._written_state: dict[str, int] | None = written_state
+        self._claimed_digests: set[str] | None = claimed_digests
+        self._should_abort = should_abort
+
+    def release_transient_refs(self) -> None:
+        self._tier = None
+        self._tensor_blobs = None
+        self._written_was_new = None
+        self._written_state = None
+        self._claimed_digests = None
+        self._should_abort = None
+
+    def __setitem__(self, name: str, raw: bytes) -> None:  # noqa: N804
+        # Abort, never wait (2026-08-29). This sink runs on the single
+        # model-owner thread (spill_entry runs on the idle lane), and
+        # foreground_busy counts QUEUED work: busy on the encode path means
+        # raise so session_bank re-dispatches for the next idle window.
+        should_abort = self._should_abort
+        if should_abort is not None:
+            try:
+                busy = bool(should_abort())
+            except Exception:
+                busy = False
+            if busy:
+                raise ColdEncodeInterrupted()
+        tier = self._tier
+        assert tier is not None
+        if tier._stop.is_set():
+            raise ColdEncodeInterrupted()
+        digest = hashlib.sha256(raw).hexdigest()
+        assert self._tensor_blobs is not None
+        assert self._written_was_new is not None
+        assert self._written_state is not None
+        assert self._claimed_digests is not None
+        self._tensor_blobs[name] = {"sha256": digest, "nbytes": len(raw)}
+        self._written_state["logical"] += len(raw)
+        # Claim the digest before the blob exists on disk so orphan cleanup
+        # can never take it between write and manifest installation.
+        if digest not in self._claimed_digests:
+            self._claimed_digests.add(digest)
+            tier._claim_inflight(digests={digest})
+        was_new = tier._write_blob(digest, raw)
+        self._written_was_new[name] = bool(was_new)
+        if was_new:
+            self._written_state["physical"] += len(raw)
+        else:
+            self._written_state["deduped_hits"] += 1
+
+
+class _ResumableSpillCodec(TreeCodec):
+    """Module-scope TreeCodec subclass that skips already-flushed blobs on
+    retry and across extending turns of the same conversation.
+
+    Deliberately holds ZERO references to cache_snapshot or mtp_history_snapshot
+    (only precomputed rotating-layer indices and integer object ids for root
+    tagging) and lives at module scope so no closure cycle can retain snapshots
+    after either successful or interrupted spills.
+    """
+
+    def __init__(
+        self,
+        *,
+        tier: "SessionBankColdTier",
+        token_ids: tuple[int, ...],
+        entry_identity_tuple: tuple[Any, ...],
+        block_prefix_hashes: dict[int, str],
+        cache_rotating_layers: frozenset[int],
+        mtp_rotating_layers: frozenset[int],
+        cache_states_id: int,
+        mtp_states_id: int | None,
+        prior_checkpoint: dict[str, dict[str, Any]],
+        current_checkpoint: dict[str, dict[str, Any]],
+        tensor_blobs: dict[str, dict[str, Any]],
+        written_was_new: dict[str, bool],
+        written_state: dict[str, int],
+        claimed_digests: set[str],
+        block_size: int = 256,
+        should_abort: Callable[[], bool] | None = None,
+        on_unit: Callable[[str, float, int], None] | None = None,
+    ) -> None:
+        super().__init__(
+            block_size=block_size,
+            should_abort=should_abort,
+            on_unit=on_unit,
+        )
+        self._tier: SessionBankColdTier | None = tier
+        self._token_ids: tuple[int, ...] = token_ids
+        self._entry_identity_tuple = entry_identity_tuple
+        self._block_prefix_hashes: dict[int, str] | None = block_prefix_hashes
+        self._cache_rotating_layers = cache_rotating_layers
+        self._mtp_rotating_layers = mtp_rotating_layers
+        self._cache_states_id = int(cache_states_id)
+        self._mtp_states_id = mtp_states_id
+        self._prior_checkpoint: dict[str, dict[str, Any]] | None = prior_checkpoint
+        self._current_checkpoint: dict[str, dict[str, Any]] | None = current_checkpoint
+        self._tensor_blobs: dict[str, dict[str, Any]] | None = tensor_blobs
+        self._written_was_new: dict[str, bool] | None = written_was_new
+        self._written_state: dict[str, int] | None = written_state
+        self._claimed_digests: set[str] | None = claimed_digests
+        self._path: list[Any] = []
+        self._top_call_index = 0
+
+    def release_transient_refs(self) -> None:
+        self._tier = None
+        self._token_ids = ()
+        self._block_prefix_hashes = None
+        self._prior_checkpoint = None
+        self._current_checkpoint = None
+        self._tensor_blobs = None
+        self._written_was_new = None
+        self._written_state = None
+        self._claimed_digests = None
+        self._path.clear()
+        self._seq_axis_override = None
+        self.should_abort = None
+        self.on_unit = None
+
+    def _make_block_cache_key(
+        self,
+        structural_path: tuple[Any, ...],
+        full_shape: list[int],
+        dtype: str,
+        chunk_shape: tuple[int, ...],
+        start: int,
+        end: int,
+        *,
+        axis: int = 2,
+    ) -> tuple[Any, ...] | None:
+        if len(structural_path) < 2:
+            return None
+        section = structural_path[0]
+        if section not in ("cache_snapshot", "mtp_history_snapshot"):
+            return None
+        if axis == 2:
+            if len(full_shape) != 4:
+                return None
+            full_seq_len = int(full_shape[2])
+        elif axis == 1:
+            if len(full_shape) not in (2, 3):
+                return None
+            full_seq_len = int(full_shape[1])
+        else:
+            return None
+        n_tokens = len(self._token_ids)
+        if section == "cache_snapshot":
+            if full_seq_len not in (n_tokens, n_tokens - 1):
+                return None
+            rotating_layers = self._cache_rotating_layers
+        else:
+            if full_seq_len != n_tokens - 1:
+                return None
+            rotating_layers = self._mtp_rotating_layers
+        layer_idx = structural_path[1]
+        if isinstance(layer_idx, int) and layer_idx in rotating_layers:
+            return None
+        prefix_hashes = self._block_prefix_hashes
+        prefix_sha = prefix_hashes.get(int(end)) if prefix_hashes is not None else None
+        if prefix_sha is None:
+            return None
+        if section == "mtp_history_snapshot":
+            # Row `end - 1` of the draft history consumes `(hidden[end - 1],
+            # token_ids[end])`, so token_ids[end] must be part of the key.
+            if int(end) >= n_tokens:
+                return None
+            prefix_sha = hashlib.sha256(
+                f"{prefix_sha}:{int(self._token_ids[int(end)])}".encode("ascii")
+            ).hexdigest()
+        return (
+            self._entry_identity_tuple,
+            prefix_sha,
+            structural_path,
+            dtype,
+            chunk_shape,
+            int(start),
+            int(end),
+        )
+
+    def _verify_resume_record(
+        self,
+        name: str,
+        rec: dict[str, Any],
+        *,
+        from_block_cache: bool,
+        block_cache_key: tuple[Any, ...] | None,
+    ) -> dict[str, Any] | None:
+        tier = self._tier
+        assert tier is not None
+        assert self._claimed_digests is not None
+        assert self._tensor_blobs is not None
+        assert self._current_checkpoint is not None
+        assert self._written_state is not None
+        digest = str(rec["sha256"])
+        nbytes = int(rec["nbytes"])
+        # Claim before statting so background orphan cleanup cannot unlink
+        # this blob between the existence check and manifest installation.
+        if digest not in self._claimed_digests:
+            self._claimed_digests.add(digest)
+            tier._claim_inflight(digests={digest})
+        try:
+            st = tier._blob_path(digest).stat()
+        except OSError:
+            if from_block_cache and block_cache_key is not None:
+                tier._drop_block_spill_entry(block_cache_key)
+            return None
+        if int(st.st_size) != nbytes:
+            if from_block_cache and block_cache_key is not None:
+                tier._drop_block_spill_entry(block_cache_key)
+            return None
+        self._tensor_blobs[name] = {"sha256": digest, "nbytes": nbytes}
+        was_new = False if from_block_cache else bool(rec.get("was_new", False))
+        checkpoint_rec = {
+            "dtype": str(rec["dtype"]),
+            "shape": tuple(rec["shape"]),
+            "start": rec.get("start"),
+            "end": rec.get("end"),
+            "sha256": digest,
+            "nbytes": nbytes,
+            "was_new": was_new,
+        }
+        self._current_checkpoint[name] = checkpoint_rec
+        if not from_block_cache and block_cache_key is not None:
+            tier._store_block_spill_entry(
+                block_cache_key, {"sha256": digest, "nbytes": nbytes}
+            )
+        self._written_state["logical"] += nbytes
+        if was_new:
+            self._written_state["physical"] += nbytes
+        else:
+            self._written_state["deduped_hits"] += 1
+        self._written_state["resumed_blobs"] += 1
+        self._written_state["resumed_bytes"] += nbytes
+        return checkpoint_rec
+
+    def _try_resume_blob(
+        self,
+        name: str,
+        dtype: str,
+        shape: tuple[int, ...],
+        start: int | None,
+        end: int | None,
+        *,
+        block_cache_key: tuple[Any, ...] | None = None,
+    ) -> dict[str, Any] | None:
+        tier = self._tier
+        assert tier is not None
+        failed_digest: str | None = None
+        prior = self._prior_checkpoint
+        rec = prior.get(name) if prior is not None else None
+        if (
+            rec is not None
+            and rec.get("dtype") == dtype
+            and rec.get("shape") == shape
+            and rec.get("start") == start
+            and rec.get("end") == end
+        ):
+            verified = self._verify_resume_record(
+                name, rec, from_block_cache=False, block_cache_key=block_cache_key
+            )
+            if verified is not None:
+                return verified
+            failed_digest = str(rec["sha256"])
+        if start is not None and end is not None and block_cache_key is not None:
+            cached = tier._get_block_spill_entry(block_cache_key)
+            if cached is not None:
+                if failed_digest is not None and str(cached["sha256"]) == failed_digest:
+                    tier._drop_block_spill_entry(block_cache_key)
+                    return None
+                return self._verify_resume_record(
+                    name,
+                    {
+                        "dtype": dtype,
+                        "shape": shape,
+                        "start": start,
+                        "end": end,
+                        "sha256": cached["sha256"],
+                        "nbytes": cached["nbytes"],
+                    },
+                    from_block_cache=True,
+                    block_cache_key=block_cache_key,
+                )
+        return None
+
+    def _record_written_blob(
+        self,
+        name: str,
+        dtype: str,
+        shape: tuple[int, ...],
+        start: int | None,
+        end: int | None,
+        *,
+        block_cache_key: tuple[Any, ...] | None = None,
+    ) -> None:
+        assert self._tensor_blobs is not None
+        assert self._current_checkpoint is not None
+        assert self._written_was_new is not None
+        blob_meta = self._tensor_blobs.get(name)
+        if blob_meta is None:
+            return
+        digest = str(blob_meta["sha256"])
+        nbytes = int(blob_meta["nbytes"])
+        self._current_checkpoint[name] = {
+            "dtype": dtype,
+            "shape": shape,
+            "start": start,
+            "end": end,
+            "sha256": digest,
+            "nbytes": nbytes,
+            "was_new": bool(self._written_was_new.get(name, True)),
+        }
+        if start is not None and end is not None and block_cache_key is not None:
+            assert self._tier is not None
+            self._tier._store_block_spill_entry(
+                block_cache_key, {"sha256": digest, "nbytes": nbytes}
+            )
+
+    def encode(self, value: Any) -> Any:
+        is_root = not self._path
+        if is_root:
+            call_idx = self._top_call_index
+            self._top_call_index += 1
+            if call_idx == 0 and id(value) == self._cache_states_id:
+                root_tag: str | None = "cache_snapshot"
+            elif (
+                call_idx == 4
+                and self._mtp_states_id is not None
+                and id(value) == self._mtp_states_id
+            ):
+                root_tag = "mtp_history_snapshot"
+            else:
+                root_tag = None
+            self._path.append(root_tag)
+        try:
+            if isinstance(value, tuple):
+                from .codec import _is_qsa_sym_int8_state_tuple
+
+                is_qsa_i8 = _is_qsa_sym_int8_state_tuple(value)
+                prev_axis = self._seq_axis_override
+                items = []
+                try:
+                    for idx, item in enumerate(value):
+                        if is_qsa_i8:
+                            self._seq_axis_override = 1 if idx < 5 else None
+                        self._path.append(idx)
+                        try:
+                            items.append(self.encode(item))
+                        finally:
+                            self._path.pop()
+                finally:
+                    self._seq_axis_override = prev_axis
+                if is_qsa_i8:
+                    return {
+                        "kind": "tuple",
+                        "qsa_layout": "qsa_sym_int8_v1",
+                        "items": items,
+                    }
+                return {"kind": "tuple", "items": items}
+            if isinstance(value, list):
+                items = []
+                for idx, item in enumerate(value):
+                    self._path.append(idx)
+                    try:
+                        items.append(self.encode(item))
+                    finally:
+                        self._path.pop()
+                return {"kind": "list", "items": items}
+            if isinstance(value, dict):
+                items = []
+                for key, item in value.items():
+                    if not isinstance(key, (str, int, float, bool)):
+                        raise TypeError(
+                            f"unsupported dict key in SessionBank snapshot: {type(key)!r}"
+                        )
+                    self._path.append(("k", key))
+                    try:
+                        enc_key = self.encode(key)
+                    finally:
+                        self._path.pop()
+                    self._path.append(("v", key))
+                    try:
+                        enc_val = self.encode(item)
+                    finally:
+                        self._path.pop()
+                    items.append([enc_key, enc_val])
+                return {"kind": "dict", "items": items}
+            return super().encode(value)
+        finally:
+            if is_root:
+                self._path.pop()
+
+    def _encode_tensor(self, value: Any) -> dict[str, Any]:
+        self._check_abort()
+        dtype = _dtype_name(value.dtype)
+        shape = [int(dim) for dim in value.shape]
+        seq_axis = self._seq_axis_override
+        if seq_axis is not None:
+            if seq_axis < len(shape) and shape[seq_axis] >= self.block_size * 2:
+                return self._encode_tensor_blocks(
+                    value, dtype=dtype, shape=shape, axis=seq_axis
+                )
+        elif len(shape) >= 3 and shape[2] >= self.block_size * 2:
+            return self._encode_tensor_blocks(value, dtype=dtype, shape=shape, axis=2)
+        name = f"tensor_{self._next_tensor_id:08d}"
+        self._next_tensor_id += 1
+        shape_key = tuple(shape)
+        resumed = self._try_resume_blob(name, dtype, shape_key, None, None)
+        if resumed is not None:
+            out_spec: dict[str, Any] = {
+                "kind": "tensor",
+                "name": name,
+                "dtype": dtype,
+                "shape": shape,
+                "nbytes": int(resumed["nbytes"]),
+            }
+            if seq_axis is not None:
+                out_spec["seq_axis"] = int(seq_axis)
+            return out_spec
+        raw = self._tensor_bytes(value, shape)
+        self.tensors[name] = raw
+        self._record_written_blob(name, dtype, shape_key, None, None)
+        self._check_abort()
+        out_spec = {
+            "kind": "tensor",
+            "name": name,
+            "dtype": dtype,
+            "shape": shape,
+            "nbytes": len(raw),
+        }
+        if seq_axis is not None:
+            out_spec["seq_axis"] = int(seq_axis)
+        return out_spec
+
+    def _encode_tensor_blocks(
+        self,
+        value: Any,
+        *,
+        dtype: str,
+        shape: list[int],
+        axis: int = 2,
+    ) -> dict[str, Any]:
+        axis = int(axis)
+        blocks: list[dict[str, Any]] = []
+        total = 0
+        resumed_since_check = 0
+        structural_path = tuple(self._path)
+        for start in range(0, shape[axis], self.block_size):
+            end = min(shape[axis], start + self.block_size)
+            chunk_shape = [*shape[:axis], end - start, *shape[axis + 1 :]]
+            name = f"tensor_{self._next_tensor_id:08d}"
+            self._next_tensor_id += 1
+            shape_key = tuple(chunk_shape)
+            block_cache_key = self._make_block_cache_key(
+                structural_path,
+                shape,
+                dtype,
+                shape_key,
+                int(start),
+                int(end),
+                axis=axis,
+            )
+            resumed = self._try_resume_blob(
+                name,
+                dtype,
+                shape_key,
+                int(start),
+                int(end),
+                block_cache_key=block_cache_key,
+            )
+            if resumed is not None:
+                resumed_since_check += 1
+                if resumed_since_check >= _SPILL_RESUMED_BLOB_YIELD_EVERY:
+                    self._check_abort()
+                    resumed_since_check = 0
+                nbytes = int(resumed["nbytes"])
+                total += nbytes
+                blocks.append(
+                    {
+                        "name": name,
+                        "start": int(start),
+                        "end": int(end),
+                        "shape": chunk_shape,
+                        "nbytes": nbytes,
+                    }
+                )
+                continue
+            resumed_since_check = 0
+            self._check_abort()
+            slices = [slice(None)] * len(shape)
+            slices[axis] = slice(start, end)
+            chunk = value[tuple(slices)]
+            raw = self._materialize("block", chunk)
+            self.tensors[name] = raw
+            self._record_written_blob(
+                name,
+                dtype,
+                shape_key,
+                int(start),
+                int(end),
+                block_cache_key=block_cache_key,
+            )
+            self._check_abort()
+            total += len(raw)
+            blocks.append(
+                {
+                    "name": name,
+                    "start": int(start),
+                    "end": int(end),
+                    "shape": [int(dim) for dim in chunk.shape],
+                    "nbytes": len(raw),
+                }
+            )
+        return {
+            "kind": "tensor_blocks",
+            "dtype": dtype,
+            "shape": shape,
+            "axis": axis,
+            "block_size": self.block_size,
+            "blocks": blocks,
+            "nbytes": total,
+        }
+
+
 class SessionBankColdTier:
     """Async SSD persistence for committed SessionBank snapshots.
 
@@ -582,6 +1332,14 @@ class SessionBankColdTier:
     # before it lets it go, as foreground work with a deadline.
     SUPPORTS_SPILL_DEADLINE = True
     SUPPORTS_TRUNK_FINGERPRINT = True
+    SUPPORTS_MIN_PREFIX_LEN = True
+    SUPPORTS_DEFERRED_HIT_ACCOUNTING = True
+    SUPPORTS_REQUIRE_MTP_HISTORY = True
+    SUPPORTS_REQUIRE_SUFFIX_TOKEN = True
+    SUPPORTS_EXACT_ROW_FILTERS = True
+    SUPPORTS_NEAR_EXCLUDED_ENTRY_IDS = True
+    SUPPORTS_REJECTED_ENTRY_IDS_OUT = True
+    SUPPORTS_DECODE_STREAM = True
 
     def __init__(
         self,
@@ -694,12 +1452,51 @@ class SessionBankColdTier:
         self._block_memos: OrderedDict[str, dict[tuple, dict[str, Any]]] = OrderedDict()
         self._block_memos_lock = threading.Lock()
         self._block_memos_max = 16
+        # Bounded in-memory progress checkpoints for interrupted streaming
+        # spills: maps (entry_id, created_at_s, boundary_positions, block_size)
+        # to {tensor_name: {dtype, shape, start, end, sha256, nbytes, was_new}}
+        # so a retry after ColdEncodeInterrupted verifies and skips already-
+        # flushed content-addressed blobs instead of re-encoding from block 0.
+        self._spill_checkpoints: OrderedDict[
+            tuple[Any, ...], dict[str, dict[str, Any]]
+        ] = OrderedDict()
+        self._spill_checkpoints_lock = threading.Lock()
+        self._spill_checkpoints_max = 8
+        # Bounded cross-turn LRU for block-chunked attention KV blobs: maps
+        # (entry_identity_tuple, block_prefix_token_sha256, structural_path,
+        #  dtype, shape, start, end) -> {"sha256", "nbytes"}
+        # so an extending turn (new entry_id / created_at_s / boundaries) skips
+        # re-encoding shared prefix blocks already written to disk.
+        self._block_spill_cache: OrderedDict[
+            tuple[Any, ...], dict[str, Any]
+        ] = OrderedDict()
+        self._block_spill_cache_max = 131_072
         # entry_id -> (token_hash, parsed token ids) for manifest rows. A row's
         # token list is immutable, so a prefix lookup parses each one once
         # instead of on every request; bounded by total cached tokens.
         self._row_tokens_memo: dict[str, tuple[str, array | tuple[int, ...]]] = {}
         self._row_tokens_memo_tokens = 0
         self._row_tokens_memo_lock = threading.Lock()
+        # (entry_id, payload_mtime_ns) -> (has_recurrent, all_boundaries, hidden_boundaries, has_mtp_history)
+        # Eliminates repeated 1+ MB payload.json disk scans during partial-prefix probes.
+        self._boundary_index_cache: OrderedDict[
+            tuple[str, int],
+            tuple[bool, tuple[int, ...], tuple[int, ...], bool],
+        ] = OrderedDict()
+        self._boundary_index_cache_max = 4096
+        self._boundary_index_lock = threading.Lock()
+        # In-memory lightweight manifest metadata cache (no token_ids_json blobs)
+        # validated via a retained read-only SQLite observer connection using
+        # PRAGMA data_version (never raw open()/close() on the live DB file,
+        # which drops process-wide POSIX fcntl locks on macOS).
+        self._manifest_observer_lock = threading.Lock()
+        self._manifest_observer_conn: sqlite3.Connection | None = None
+        self._manifest_observer_dev: int | None = None
+        self._manifest_observer_ino: int | None = None
+        self._manifest_observer_epoch = 0
+        self._manifest_meta_lock = threading.Lock()
+        self._manifest_meta_sig: tuple[Any, ...] | None = None
+        self._manifest_meta_by_model: dict[tuple[str, int], tuple[dict[str, Any], ...]] = {}
         self._stop = threading.Event()
         self._base_lock = threading.RLock()
         self._disk_usage_lock = threading.Lock()
@@ -754,6 +1551,8 @@ class SessionBankColdTier:
             # restore (ServerIdentity): taken first when room is needed, and
             # foreign entries unused past foreign_max_age_days are expired.
             "corrupt_entries_evicted": 0,
+            "dead_model_path_entries_evicted": 0,
+            "dead_model_path_bytes_evicted": 0,
             "foreign_entries_evicted": 0,
             "foreign_bytes_evicted": 0,
             "foreign_entries_expired": 0,
@@ -802,6 +1601,8 @@ class SessionBankColdTier:
             "staged_encodes_aborted": 0,
             "compressed_blobs_written": 0,
             "compression_bytes_saved": 0,
+            "spill_resumed_blobs": 0,
+            "spill_resumed_bytes": 0,
         }
         self._ensure_store()
         self._writer = threading.Thread(
@@ -850,6 +1651,11 @@ class SessionBankColdTier:
     def restorable(self) -> bool:
         return self.mode == "on"
 
+    @property
+    def store_generation(self) -> int:
+        """Monotonic mutation epoch bumped only on cold entry commit, eviction, or archive."""
+        return self._generation_now()
+
     def put_entry(
         self,
         entry: Any,
@@ -879,6 +1685,7 @@ class SessionBankColdTier:
             for r in (getattr(entry, "gdn_boundaries", None) or [])
         )
         pinned_positions = getattr(entry, "pinned_boundary_positions", None)
+        rotatable_positions = getattr(entry, "rotatable_pinned_positions", None)
         pinned_preamble = bool(getattr(entry, "pinned_preamble", False))
         boundary_aux_state = getattr(entry, "boundary_aux_state", None)
         # Safe two-stage serialization: live MLX arrays NEVER cross onto the
@@ -913,6 +1720,7 @@ class SessionBankColdTier:
                     should_abort=should_abort,
                     on_unit=self._observe_encode_unit,
                     pinned_boundary_positions=pinned_positions,
+                    rotatable_pinned_positions=rotatable_positions,
                     pinned_preamble=pinned_preamble,
                     boundary_aux_state=boundary_aux_state,
                 )
@@ -929,6 +1737,7 @@ class SessionBankColdTier:
                     on_unit=self._observe_encode_unit,
                     reuse=reuse,
                     pinned_boundary_positions=pinned_positions,
+                    rotatable_pinned_positions=rotatable_positions,
                     pinned_preamble=pinned_preamble,
                     boundary_aux_state=boundary_aux_state,
                 )
@@ -1019,6 +1828,15 @@ class SessionBankColdTier:
         (put_entry holds the fully encoded payload in RAM behind a backlog
         budget) and must use :meth:`spill_entry`'s streaming path."""
         return int(self._backlog_budget_bytes)
+
+    def remaining_hourly_write_budget_bytes(self) -> int:
+        """Bytes left in the rolling 1-hour SSD write budget."""
+        now = time.time()
+        with self._stats_lock:
+            while self._written_window and self._written_window[0][0] < now - 3600:
+                self._written_window.popleft()
+            written_last_hour = sum(nbytes for _, nbytes in self._written_window)
+            return max(0, int(self._write_budget_per_hour_bytes) - int(written_last_hour))
 
     def _admit_hourly(self, estimated_nbytes: int) -> bool:
         """The hourly-write-budget half of _admit_write, for writes that
@@ -1136,6 +1954,8 @@ class SessionBankColdTier:
 
         estimated = int(getattr(entry, "nbytes", 0) or 0)
         if estimated <= 0:
+            estimated = int(getattr(entry, "held_nbytes", 0) or 0)
+        if estimated <= 0:
             estimated = int(getattr(entry, "oversized_nbytes", 0) or 0)
         if not self._admit_hourly(estimated):
             return False
@@ -1146,7 +1966,7 @@ class SessionBankColdTier:
         entry_hash_prefix = entry_id[:2]
         final_dir = self.base_dir / "entries" / entry_hash_prefix / entry_id
         entry_dir_rel = f"entries/{entry_hash_prefix}/{entry_id}"
-        self._ensure_disk_usage_snapshot()
+        self._ensure_disk_usage_snapshot(inline=False)
         # This runs on the model-owner thread: it must never walk the store.
         # Orphans that price it over the cap are reclaimed in the background
         # and are not charged to this spill meanwhile.
@@ -1172,7 +1992,7 @@ class SessionBankColdTier:
             self._ensure_store()
             if final_dir.exists():
                 if self._entry_in_manifest(entry_id):
-                    self._touch_entry(entry_id)
+                    self._touch_entry(entry_id, bump_hits=False)
                     return True
                 self._archive_orphan_entry_dir(final_dir, entry_id)
             # A streamed payload's physical size is known only once it is
@@ -1239,6 +2059,54 @@ class SessionBankColdTier:
                 else:
                     self._inflight_blob_hashes[digest] -= 1
 
+    def _get_spill_checkpoint(
+        self, key: tuple[Any, ...]
+    ) -> dict[str, dict[str, Any]]:
+        with self._spill_checkpoints_lock:
+            saved = self._spill_checkpoints.get(key)
+            if saved is None:
+                return {}
+            self._spill_checkpoints.move_to_end(key)
+            return dict(saved)
+
+    def _store_spill_checkpoint(
+        self, key: tuple[Any, ...], progress: dict[str, dict[str, Any]]
+    ) -> None:
+        if not progress:
+            return
+        with self._spill_checkpoints_lock:
+            self._spill_checkpoints[key] = dict(progress)
+            self._spill_checkpoints.move_to_end(key)
+            while len(self._spill_checkpoints) > self._spill_checkpoints_max:
+                self._spill_checkpoints.popitem(last=False)
+
+    def _drop_spill_checkpoint(self, key: tuple[Any, ...]) -> None:
+        with self._spill_checkpoints_lock:
+            self._spill_checkpoints.pop(key, None)
+
+    def _get_block_spill_entry(
+        self, key: tuple[Any, ...]
+    ) -> dict[str, Any] | None:
+        with self._spill_checkpoints_lock:
+            saved = self._block_spill_cache.get(key)
+            if saved is None:
+                return None
+            self._block_spill_cache.move_to_end(key)
+            return dict(saved)
+
+    def _store_block_spill_entry(
+        self, key: tuple[Any, ...], record: dict[str, Any]
+    ) -> None:
+        with self._spill_checkpoints_lock:
+            self._block_spill_cache[key] = dict(record)
+            self._block_spill_cache.move_to_end(key)
+            while len(self._block_spill_cache) > self._block_spill_cache_max:
+                self._block_spill_cache.popitem(last=False)
+
+    def _drop_block_spill_entry(self, key: tuple[Any, ...]) -> None:
+        with self._spill_checkpoints_lock:
+            self._block_spill_cache.pop(key, None)
+
     def _spill_entry_admitted(
         self,
         entry: Any,
@@ -1253,130 +2121,208 @@ class SessionBankColdTier:
         should_abort: Callable[[], bool] | None,
     ) -> bool:
         tensor_blobs: dict[str, dict[str, Any]] = {}
-        written_state = {"logical": 0, "physical": 0, "deduped_hits": 0}
-        tier = self
-
-        class _WriteThroughTensors(dict):
-            """TreeCodec sink: each tensor's bytes go straight to a blob
-            file (or dedupe against one) and are dropped, never retained —
-            this dict stays empty on purpose."""
-
-            def __setitem__(self, name: str, raw: bytes) -> None:  # noqa: N804
-                # Abort, never wait (2026-08-29). This sink runs on the
-                # single model-owner thread (spill_entry runs on the idle
-                # lane), and foreground_busy counts QUEUED work — a request
-                # queued behind this very spill cannot start until the
-                # spill yields the thread, so a _pause_for_foreground here
-                # could never see busy clear: it ran out its full deadline
-                # (600 s of frozen TTFT) before writing anyway. Busy on
-                # the encode path therefore means raise, same contract as
-                # the codec's per-tensor check: nothing restorable is left
-                # behind (payload.json + manifest row land only at the
-                # end) and session_bank re-dispatches the coalesce-keyed
-                # job for the next idle window. The WRITER-thread pause in
-                # _writer_loop keeps waiting on purpose — nothing queues
-                # behind that thread (ac0386d0 decode-theft fix).
-                if should_abort is not None:
-                    try:
-                        busy = bool(should_abort())
-                    except Exception:
-                        busy = False
-                    if busy:
-                        raise ColdEncodeInterrupted()
-                if tier._stop.is_set():
+        written_was_new: dict[str, bool] = {}
+        written_state = {
+            "logical": 0,
+            "physical": 0,
+            "deduped_hits": 0,
+            "resumed_blobs": 0,
+            "resumed_bytes": 0,
+        }
+        def _check_spill_abort() -> None:
+            if self._stop.is_set():
+                raise ColdEncodeInterrupted()
+            if should_abort is not None:
+                try:
+                    busy = bool(should_abort())
+                except Exception:
+                    busy = False
+                if busy:
                     raise ColdEncodeInterrupted()
-                digest = hashlib.sha256(raw).hexdigest()
-                tensor_blobs[name] = {"sha256": digest, "nbytes": len(raw)}
-                written_state["logical"] += len(raw)
-                # Claim the digest before the blob exists on disk so the
-                # orphan cleanup can never take it between write and row.
-                if digest not in claimed_digests:
-                    claimed_digests.add(digest)
-                    tier._claim_inflight(digests={digest})
-                if tier._write_blob(digest, raw):
-                    written_state["physical"] += len(raw)
-                else:
-                    written_state["deduped_hits"] += 1
 
-        codec = TreeCodec(
-            block_size=self.block_size,
-            should_abort=should_abort,
-            on_unit=self._observe_encode_unit,
-        )
-        codec.tensors = _WriteThroughTensors()
+        cache_snapshot = getattr(entry, "cache_snapshot")
+        mtp_history_snapshot = getattr(entry, "mtp_history_snapshot", None)
         boundaries = tuple(
             (int(r[0]), r[1], r[2] if len(r) > 2 else None)
             for r in (getattr(entry, "gdn_boundaries", None) or [])
         )
+        checkpoint_key = (
+            entry_id,
+            getattr(entry, "created_at_s", None),
+            tuple(int(r[0]) for r in boundaries),
+            tuple(sorted(int(k) for k in (getattr(entry, "boundary_aux_state", None) or {}))),
+            int(self.block_size),
+        )
+        policy_fp = getattr(entry, "policy_fingerprint", None)
+        entry_identity_tuple = (
+            str(getattr(entry, "model_path", "")),
+            getattr(entry, "template_hash", None),
+            policy_fp,
+            getattr(entry, "trunk_fingerprint", None) or _derive_trunk_fp(policy_fp),
+            getattr(entry, "bank_schema_version", None),
+            getattr(entry, "execution_profile_digest", None),
+            getattr(entry, "kv_layout", None),
+            getattr(entry, "compute_mode", None),
+            getattr(entry, "mtp_history_policy", None),
+            getattr(entry, "draft_head_identity", None),
+            getattr(entry, "hidden_variant", None),
+            bool(getattr(entry, "mtp_enabled", False)),
+            int(self.block_size),
+        )
+        block_prefix_hashes = _rolling_block_prefix_hashes(token_ids, int(self.block_size))
+        prior_checkpoint = self._get_spill_checkpoint(checkpoint_key)
+        current_checkpoint: dict[str, dict[str, Any]] = {}
+        cache_rotating_layers = _rotating_layer_indices(
+            getattr(cache_snapshot, "meta_states", None)
+        )
+        mtp_rotating_layers = _rotating_layer_indices(
+            getattr(mtp_history_snapshot, "meta_states", None)
+            if mtp_history_snapshot is not None
+            else None
+        )
+        codec: _ResumableSpillCodec | None = _ResumableSpillCodec(
+            tier=self,
+            token_ids=token_ids,
+            entry_identity_tuple=entry_identity_tuple,
+            block_prefix_hashes=block_prefix_hashes,
+            cache_rotating_layers=cache_rotating_layers,
+            mtp_rotating_layers=mtp_rotating_layers,
+            cache_states_id=id(cache_snapshot.states),
+            mtp_states_id=(
+                id(mtp_history_snapshot.states)
+                if mtp_history_snapshot is not None
+                else None
+            ),
+            prior_checkpoint=prior_checkpoint,
+            current_checkpoint=current_checkpoint,
+            tensor_blobs=tensor_blobs,
+            written_was_new=written_was_new,
+            written_state=written_state,
+            claimed_digests=claimed_digests,
+            block_size=self.block_size,
+            should_abort=should_abort,
+            on_unit=self._observe_encode_unit,
+        )
+        write_sink: _WriteThroughTensors | None = _WriteThroughTensors(
+            tier=self,
+            tensor_blobs=tensor_blobs,
+            written_was_new=written_was_new,
+            written_state=written_state,
+            claimed_digests=claimed_digests,
+            should_abort=should_abort,
+        )
+        codec.tensors = write_sink
         try:
+            _check_spill_abort()
             payload_spec = build_payload_spec(
                 codec,
-                cache_snapshot=getattr(entry, "cache_snapshot"),
+                cache_snapshot=cache_snapshot,
                 logits=getattr(entry, "logits"),
                 hidden=getattr(entry, "hidden"),
-                mtp_history_snapshot=getattr(entry, "mtp_history_snapshot", None),
+                mtp_history_snapshot=mtp_history_snapshot,
                 gdn_boundaries=boundaries,
                 has_recurrent=bool(getattr(entry, "has_recurrent", False)),
                 pinned_boundary_positions=getattr(entry, "pinned_boundary_positions", None),
+                rotatable_pinned_positions=getattr(entry, "rotatable_pinned_positions", None),
                 pinned_preamble=bool(getattr(entry, "pinned_preamble", False)),
                 boundary_aux_state=getattr(entry, "boundary_aux_state", None),
             )
         except ColdEncodeInterrupted:
+            if prior_checkpoint or current_checkpoint:
+                merged = dict(prior_checkpoint)
+                merged.update(current_checkpoint)
+                self._store_spill_checkpoint(checkpoint_key, merged)
             self._inc("encode_yields_foreground")
             if raise_on_yield:
                 raise
             return False
         except OSError as exc:
+            self._drop_spill_checkpoint(checkpoint_key)
             # A blob write the disk refused (ENOSPC, EIO). Nothing of this
             # entry is restorable yet; its blobs are orphans for the
             # cleanup, and the copy it was replacing is untouched.
             self._record_write_failure(entry_id, len(token_ids), exc)
             return False
         except Exception as exc:
+            self._drop_spill_checkpoint(checkpoint_key)
             self._inc("skipped_serialize_error")
             logger.warning(
                 "SessionBank SSD spill skipped: %s: %s", type(exc).__name__, exc
             )
             return False
-        if should_abort is not None:
-            # Same fencing rationale as put_entry: the per-tensor evals
-            # above schedule GPU work whose command buffers must drain in
-            # this idle window, not into the next request's decode.
-            try:
-                import mlx.core as _mx
+        finally:
+            if codec is not None:
+                codec.release_transient_refs()
+            if write_sink is not None:
+                write_sink.release_transient_refs()
+            cache_snapshot = None
+            mtp_history_snapshot = None
+            boundaries = ()
+            codec = None
+            write_sink = None
+        try:
+            _check_spill_abort()
+            if should_abort is not None:
+                # Same fencing rationale as put_entry: the per-tensor evals
+                # above schedule GPU work whose command buffers must drain in
+                # this idle window, not into the next request's decode.
+                try:
+                    import mlx.core as _mx
 
-                _mx.synchronize()
-            except Exception:
-                pass
-        metadata["logical_nbytes"] = int(written_state["logical"])
-        metadata["physical_nbytes"] = int(written_state["physical"])
-        metadata["deduped_nbytes"] = max(
-            0, int(written_state["logical"]) - int(written_state["physical"])
-        )
-        metadata["nbytes"] = max(
-            int(metadata.get("nbytes", 0) or 0), int(written_state["logical"])
-        )
-        payload = {
-            "format_version": COLD_TIER_FORMAT_VERSION,
-            "metadata": metadata,
-            "payload_spec": payload_spec,
-            "tensor_names": sorted(tensor_blobs),
-            "tensor_blobs": tensor_blobs,
-        }
-        outcome = self._install_entry(
-            entry_id=entry_id,
-            entry_hash_prefix=entry_hash_prefix,
-            final_dir=final_dir,
-            payload_text=json.dumps(payload, sort_keys=True, separators=(",", ":")),
-            metadata=metadata,
-            prefix_len=len(token_ids),
-        )
+                    _mx.synchronize()
+                except Exception:
+                    pass
+                _check_spill_abort()
+            metadata["logical_nbytes"] = int(written_state["logical"])
+            metadata["physical_nbytes"] = int(written_state["physical"])
+            metadata["deduped_nbytes"] = max(
+                0, int(written_state["logical"]) - int(written_state["physical"])
+            )
+            metadata["nbytes"] = max(
+                int(metadata.get("nbytes", 0) or 0), int(written_state["logical"])
+            )
+            all_bpos, hid_bpos = _extract_gdn_boundary_positions_from_payload_spec(payload_spec)
+            metadata["has_recurrent"] = bool(payload_spec.get("has_recurrent", False))
+            metadata["gdn_boundary_positions"] = all_bpos
+            metadata["gdn_boundary_hidden_positions"] = hid_bpos
+            metadata["gdn_boundary_count"] = len(all_bpos)
+            payload = {
+                "format_version": COLD_TIER_FORMAT_VERSION,
+                "metadata": metadata,
+                "payload_spec": payload_spec,
+                "tensor_names": sorted(tensor_blobs),
+                "tensor_blobs": tensor_blobs,
+            }
+            payload_text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            _check_spill_abort()
+            outcome = self._install_entry(
+                entry_id=entry_id,
+                entry_hash_prefix=entry_hash_prefix,
+                final_dir=final_dir,
+                payload_text=payload_text,
+                metadata=metadata,
+                prefix_len=len(token_ids),
+                on_yield=_check_spill_abort,
+            )
+        except ColdEncodeInterrupted:
+            if prior_checkpoint or current_checkpoint:
+                merged = dict(prior_checkpoint)
+                merged.update(current_checkpoint)
+                self._store_spill_checkpoint(checkpoint_key, merged)
+            self._inc("encode_yields_foreground")
+            if raise_on_yield:
+                raise
+            return False
+        self._drop_spill_checkpoint(checkpoint_key)
         if outcome == _INSTALL_FAILED:
             return False
         if outcome == _INSTALL_PRESENT:
             return True
         self._inc("writes_completed")
         self._inc("spill_writes_completed")
+        if written_state["resumed_blobs"] > 0:
+            self._inc("spill_resumed_blobs", int(written_state["resumed_blobs"]))
+            self._inc("spill_resumed_bytes", int(written_state["resumed_bytes"]))
         with self._stats_lock:
             self._stats["last_write_s"] = time.time()
             self._written_window.append(
@@ -1393,6 +2339,244 @@ class SessionBankColdTier:
         )
         return True
 
+    def record_accepted_restore(
+        self,
+        entry_id: str,
+        *,
+        exact_point_taken: bool = False,
+    ) -> None:
+        """Commit SSD hit telemetry and LRU touch only after the caller accepts a restore."""
+        self._inc("restore_hits")
+        if exact_point_taken:
+            self._inc("prefix_restores_at_exact_point")
+        with self._stats_lock:
+            self._stats["last_restore_s"] = time.time()
+            self._stats["last_miss_reason"] = None
+        if entry_id:
+            self._touch_entry(str(entry_id))
+
+    @staticmethod
+    def _payload_spec_has_aux_key(
+        payload_spec: dict[str, Any], pos: int, key: str
+    ) -> bool:
+        raw_aux = payload_spec.get("boundary_aux_state")
+        if not isinstance(raw_aux, dict):
+            return False
+        node = raw_aux.get(str(int(pos)))
+        if not isinstance(node, dict) or node.get("kind") != "dict":
+            return False
+        for item in node.get("items") or ():
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                continue
+            k_node, v_node = item
+            if (
+                isinstance(k_node, dict)
+                and k_node.get("kind") == "str"
+                and k_node.get("value") == key
+                and isinstance(v_node, dict)
+                and v_node.get("kind") != "none"
+            ):
+                return True
+        return False
+
+    def _inspect_exact_row(
+        self,
+        row: sqlite3.Row,
+        tokens: array | tuple[int, ...],
+        *,
+        min_len: int,
+        hidden_variant: str | None,
+        mtp_history_policy: str | None,
+        require_mtp_history: bool | None,
+        require_block_draft_ring: bool,
+        has_runtime_block_draft_ring: bool,
+        trunk_fingerprint: str | None,
+        draft_head_identity: str | None,
+        expected_schema_version: int | None,
+        execution_profile_digest: str | None,
+        kv_layout: str | None,
+        compute_mode: str | None,
+        eff_strict_v3: bool,
+        verify_payload: bool,
+        require_equal_length_logits: bool,
+        count_corrupt: bool,
+        conn_box: list[sqlite3.Connection | None] | None = None,
+        query_hash_cache: dict[int, str] | None = None,
+        query_q_bytes_box: list[bytes | None] | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None, bool]:
+        """Validate one manifest row (and optionally ``payload.json``) with zero tensor I/O.
+
+        Shared by ``best_exact_prefix_metadata`` (probe) and ``lookup`` (decode)
+        so eligibility rules never drift between planning and execution.
+        Returns ``(info_or_none, miss_reason_or_none, below_floor)``.
+        """
+        from mtplx.session_bank import bank_header_mismatch_reason
+        from mtplx.vision.splice import inside_image
+
+        row_plen = int(row["prefix_len"] or 0)
+        if row_plen <= 0 or row_plen > len(tokens):
+            return None, None, False
+        # On a cold token-memo miss, fast-reject non-matching SHA-256 hashes
+        # before pulling bulky token_ids_json blobs out of SQLite. Matches
+        # still verify exact token equality below.
+        if query_hash_cache is not None and query_q_bytes_box is not None:
+            eid = str(row["entry_id"])
+            row_th = str(row["token_hash"])
+            with self._row_tokens_memo_lock:
+                memo_hit = self._row_tokens_memo.get(eid)
+            if (memo_hit is None or memo_hit[0] != row_th) and _is_sha256_hex(row_th):
+                expected_hash = query_hash_cache.get(row_plen)
+                if expected_hash is None:
+                    q_bytes = query_q_bytes_box[0]
+                    if q_bytes is None:
+                        try:
+                            q_bytes = token_id_bytes(tokens)
+                        except OverflowError:
+                            q_bytes = b""
+                        query_q_bytes_box[0] = q_bytes
+                    if len(q_bytes) >= row_plen * 8:
+                        expected_hash = hashlib.sha256(
+                            q_bytes[: row_plen * 8]
+                        ).hexdigest()
+                        query_hash_cache[row_plen] = expected_hash
+                if expected_hash and row_th != expected_hash:
+                    return None, None, False
+
+        prefix = self._row_token_ids(row, conn_box=conn_box)
+        if not prefix or not _starts_with(tokens, prefix):
+            return None, None, False
+        if min_len > 0 and len(prefix) < min_len:
+            return None, None, True
+        if int(row["format_version"]) != COLD_TIER_FORMAT_VERSION:
+            return None, "ssd_format_mismatch", False
+        epoch = row["mtp_snapshot_epoch"]
+        if epoch is not None and int(epoch) != int(row["snapshot_epoch"]):
+            return None, "ssd_mtp_epoch_mismatch", False
+        if len(prefix) < len(tokens) and inside_image(tokens, len(prefix)):
+            return None, "no_snapshot_coverage", False
+        row_miss = _exact_row_mtp_miss_reason(
+            row,
+            lookup_len=len(tokens),
+            prefix_len=len(prefix),
+            hidden_variant=hidden_variant,
+            mtp_history_policy=mtp_history_policy,
+            require_mtp_history=require_mtp_history,
+            trunk_fingerprint=trunk_fingerprint,
+            draft_head_identity=draft_head_identity,
+        )
+        if row_miss is not None:
+            return None, row_miss, False
+        header_miss = bank_header_mismatch_reason(
+            row["policy_fingerprint"],
+            expected_schema_version=expected_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            kv_layout=kv_layout,
+            compute_mode=compute_mode,
+            strict_v3=eff_strict_v3,
+        )
+        if header_miss is not None:
+            return None, header_miss, False
+        has_recurrent = False
+        has_logits = True
+        has_hidden = True
+        has_mtp_history = row["mtp_snapshot_epoch"] is not None
+        payload: dict[str, Any] | None = None
+        if verify_payload:
+            entry_dir = self.base_dir / str(row["entry_dir"])
+            payload_path = entry_dir / "payload.json"
+            if not payload_path.is_file():
+                if count_corrupt:
+                    self._inc("corrupt_entries")
+                return None, "ssd_payload_missing", False
+            try:
+                loaded = json.loads(payload_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                if count_corrupt:
+                    self._inc("corrupt_entries")
+                return None, "ssd_payload_missing", False
+            if not isinstance(loaded, dict):
+                if count_corrupt:
+                    self._inc("corrupt_entries")
+                return None, "ssd_payload_missing", False
+            payload = loaded
+            payload_meta = (
+                payload.get("metadata")
+                if isinstance(payload.get("metadata"), dict)
+                else None
+            )
+            payload_header_miss = bank_header_mismatch_reason(
+                payload_meta.get("policy_fingerprint")
+                if (payload_meta and "policy_fingerprint" in payload_meta)
+                else row["policy_fingerprint"],
+                metadata=payload_meta,
+                expected_schema_version=expected_schema_version,
+                execution_profile_digest=execution_profile_digest,
+                kv_layout=kv_layout,
+                compute_mode=compute_mode,
+                strict_v3=eff_strict_v3,
+            )
+            if payload_header_miss is not None:
+                return None, payload_header_miss, False
+            payload_spec = payload.get("payload_spec")
+            if not isinstance(payload_spec, dict) or not isinstance(
+                payload_spec.get("cache_snapshot"), dict
+            ):
+                if count_corrupt:
+                    self._inc("corrupt_entries")
+                return None, "ssd_payload_missing", False
+            has_recurrent = bool(payload_spec.get("has_recurrent", False))
+            logits_spec = payload_spec.get("logits")
+            has_logits = (
+                isinstance(logits_spec, dict)
+                and logits_spec.get("kind") != "none"
+            )
+            hidden_spec = payload_spec.get("hidden")
+            has_hidden = (
+                isinstance(hidden_spec, dict)
+                and hidden_spec.get("kind") != "none"
+            )
+            has_mtp_history = payload_spec.get("mtp_history_snapshot") is not None
+            need_mtp_hidden = require_mtp_history is not False
+            need_seed_logits = need_mtp_hidden or len(tokens) <= len(prefix)
+            if hidden_variant is not None and (
+                (need_seed_logits and not has_logits)
+                or (need_mtp_hidden and not has_hidden)
+            ):
+                return None, "ssd_missing_mtp_generation_state", False
+            if not has_mtp_history and _row_requires_committed_mtp(
+                row,
+                mtp_history_policy=mtp_history_policy,
+                require_mtp_history=require_mtp_history,
+                trunk_fingerprint=trunk_fingerprint,
+                draft_head_identity=draft_head_identity,
+            ):
+                return None, "ssd_missing_mtp_history", False
+            if len(tokens) == len(prefix):
+                if require_equal_length_logits and not has_logits:
+                    return None, "no_snapshot_coverage", False
+                if require_block_draft_ring and (
+                    not has_logits
+                    or (
+                        not has_runtime_block_draft_ring
+                        and not self._payload_spec_has_aux_key(
+                            payload_spec, len(prefix), "block_draft_ring"
+                        )
+                    )
+                ):
+                    return None, "no_snapshot_coverage", False
+        return (
+            {
+                "prefix_len": len(prefix),
+                "has_recurrent": has_recurrent,
+                "has_logits": has_logits,
+                "has_hidden": has_hidden,
+                "has_mtp_history": has_mtp_history,
+                "payload": payload,
+            },
+            None,
+            False,
+        )
+
     def lookup(
         self,
         token_ids: list[int] | tuple[int, ...],
@@ -1406,6 +2590,20 @@ class SessionBankColdTier:
         policy_fingerprint: str | None = None,
         trunk_fingerprint: str | None = None,
         require_mtp_history: bool | None = None,
+        require_block_draft_ring: bool = False,
+        has_runtime_block_draft_ring: bool = False,
+        expected_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        strict_v3: bool = False,
+        min_prefix_len: int = 0,
+        preferred_entry_id: str | None = None,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+        rejected_entry_ids_out: set[str] | None = None,
+        defer_hit_accounting: bool = False,
+        decode_stream: Any = None,
     ) -> ColdRestoreRecord | None:
         if self.mode == "off":
             self._set_last_miss("ssd_cache_off")
@@ -1414,12 +2612,24 @@ class SessionBankColdTier:
             self._inc("write_only_skips")
             self._set_last_miss("ssd_cache_write_only")
             return None
-        tokens = tuple(int(token) for token in token_ids)
+        tokens = _token_array(token_ids)
         if not tokens:
             self._set_last_miss("ssd_empty_lookup")
             return None
+        min_len = max(0, int(min_prefix_len))
+        eff_strict_v3 = bool(
+            strict_v3
+            or execution_profile_digest is not None
+            or kv_layout is not None
+            or compute_mode is not None
+        )
         started = time.perf_counter()
         first_ineligible_miss: str | None = None
+        saw_below_floor = False
+        saw_restore_error: str | None = None
+        conn_box: list[sqlite3.Connection | None] = [None]
+        query_hash_cache: dict[int, str] = {}
+        query_q_bytes_box: list[bytes | None] = [None]
         try:
             rows = self._candidate_rows(
                 tokens,
@@ -1432,27 +2642,84 @@ class SessionBankColdTier:
                 policy_fingerprint=policy_fingerprint,
                 trunk_fingerprint=trunk_fingerprint,
             )
+            if excluded_entry_ids:
+                excluded = {str(eid) for eid in excluded_entry_ids if eid}
+                if excluded:
+                    rows = [row for row in rows if str(row["entry_id"]) not in excluded]
+            elif excluded_exact_prefix_lens:
+                excluded_lens = {
+                    int(x) for x in excluded_exact_prefix_lens if int(x) > 0
+                }
+                if excluded_lens:
+                    rows = [
+                        row
+                        for row in rows
+                        if int(row["prefix_len"]) not in excluded_lens
+                    ]
+            if preferred_entry_id:
+                target_id = str(preferred_entry_id)
+                for idx, row in enumerate(rows):
+                    if str(row["entry_id"]) == target_id:
+                        if idx > 0:
+                            rows = [row] + rows[:idx] + rows[idx + 1 :]
+                        break
             need_mtp_hidden = require_mtp_history is not False
             for row in rows:
-                if int(row["format_version"]) == COLD_TIER_FORMAT_VERSION:
-                    epoch = row["mtp_snapshot_epoch"]
-                    if epoch is None or int(epoch) == int(row["snapshot_epoch"]):
-                        row_tokens = self._row_token_ids(row)
-                        if _starts_with(tokens, row_tokens):
-                            row_miss = _exact_row_mtp_miss_reason(
-                                row,
-                                lookup_len=len(tokens),
-                                prefix_len=len(row_tokens),
-                                hidden_variant=hidden_variant,
-                                mtp_history_policy=mtp_history_policy,
-                                require_mtp_history=require_mtp_history,
-                                trunk_fingerprint=trunk_fingerprint,
-                                draft_head_identity=draft_head_identity,
-                            )
-                            if row_miss is not None:
-                                first_ineligible_miss = first_ineligible_miss or row_miss
-                                continue
-                record = self._restore_row(row, tokens, started_s=started)
+                info, row_miss, below_floor = self._inspect_exact_row(
+                    row,
+                    tokens,
+                    min_len=min_len,
+                    hidden_variant=hidden_variant,
+                    mtp_history_policy=mtp_history_policy,
+                    require_mtp_history=require_mtp_history,
+                    require_block_draft_ring=require_block_draft_ring,
+                    has_runtime_block_draft_ring=has_runtime_block_draft_ring,
+                    trunk_fingerprint=trunk_fingerprint,
+                    draft_head_identity=draft_head_identity,
+                    expected_schema_version=expected_schema_version,
+                    execution_profile_digest=execution_profile_digest,
+                    kv_layout=kv_layout,
+                    compute_mode=compute_mode,
+                    eff_strict_v3=eff_strict_v3,
+                    verify_payload=True,
+                    require_equal_length_logits=False,
+                    count_corrupt=True,
+                    conn_box=conn_box,
+                    query_hash_cache=query_hash_cache,
+                    query_q_bytes_box=query_q_bytes_box,
+                )
+                if below_floor:
+                    saw_below_floor = True
+                    continue
+                if info is None:
+                    if row_miss is not None:
+                        first_ineligible_miss = first_ineligible_miss or row_miss
+                    continue
+                # Always defer hit accounting until post-decode eligibility
+                # checks succeed so rejected rows never inflate restore_hits.
+                try:
+                    record = self._restore_row(
+                        row,
+                        tokens,
+                        started_s=started,
+                        defer_hit_accounting=True,
+                        preloaded_payload=info.get("payload"),
+                        decode_stream=decode_stream,
+                    )
+                except Exception as exc:
+                    self._inc("restore_failures")
+                    saw_restore_error = (
+                        saw_restore_error or f"ssd_restore_error:{type(exc).__name__}"
+                    )
+                    if rejected_entry_ids_out is not None and row["entry_id"]:
+                        rejected_entry_ids_out.add(str(row["entry_id"]))
+                    logger.warning(
+                        "SessionBank SSD restore failed for entry_id=%s: %s: %s",
+                        row["entry_id"],
+                        type(exc).__name__,
+                        exc,
+                    )
+                    continue
                 if record is None:
                     continue
                 need_seed_logits = need_mtp_hidden or len(tokens) <= len(record.token_ids)
@@ -1460,6 +2727,8 @@ class SessionBankColdTier:
                     (need_seed_logits and getattr(record, "logits", None) is None)
                     or (need_mtp_hidden and getattr(record, "hidden", None) is None)
                 ):
+                    if rejected_entry_ids_out is not None and record.entry_id:
+                        rejected_entry_ids_out.add(str(record.entry_id))
                     first_ineligible_miss = (
                         first_ineligible_miss or "ssd_missing_mtp_generation_state"
                     )
@@ -1474,18 +2743,432 @@ class SessionBankColdTier:
                         draft_head_identity=draft_head_identity,
                     )
                 ):
+                    if rejected_entry_ids_out is not None and record.entry_id:
+                        rejected_entry_ids_out.add(str(record.entry_id))
                     first_ineligible_miss = (
                         first_ineligible_miss or "ssd_missing_mtp_history"
                     )
                     continue
+                if not defer_hit_accounting:
+                    self.record_accepted_restore(
+                        record.entry_id,
+                        exact_point_taken=bool(record.exact_point_taken),
+                    )
+                    record = replace(record, hit_accounting_deferred=False)
                 return record
         except Exception as exc:
             self._inc("restore_failures")
             self._set_last_miss(f"ssd_restore_error:{type(exc).__name__}")
             logger.warning("SessionBank SSD restore failed: %s: %s", type(exc).__name__, exc)
             return None
+        finally:
+            if conn_box[0] is not None:
+                conn_box[0].close()
+        if saw_restore_error is not None and first_ineligible_miss is None:
+            self._set_last_miss(saw_restore_error)
+            return None
+        if saw_below_floor and first_ineligible_miss is None:
+            self._inc("prefix_lookups_not_better_than_ram")
+            self._set_last_miss("ssd_prefix_not_better_than_ram")
+            return None
         self._inc("restore_misses")
         self._set_last_miss(first_ineligible_miss or "ssd_prefix_miss")
+        return None
+
+    def best_exact_prefix_metadata(
+        self,
+        token_ids: list[int] | tuple[int, ...],
+        *,
+        model_path: str,
+        mtp_enabled: bool,
+        hidden_variant: str | None = None,
+        template_hash: str | None = None,
+        mtp_history_policy: str | None = None,
+        draft_head_identity: str | None = None,
+        policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
+        require_mtp_history: bool | None = None,
+        require_block_draft_ring: bool = False,
+        has_runtime_block_draft_ring: bool = False,
+        min_prefix_len: int = 0,
+        expected_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        strict_v3: bool = False,
+        verify_payload: bool = True,
+    ) -> dict[str, Any] | None:
+        """Zero-tensor-I/O metadata probe for the longest usable complete SSD
+        prefix of ``token_ids``.
+
+        Inspects manifest rows and (when ``verify_payload=True``) ``payload.json``
+        only, never reading tensor blobs or mutating hit/miss counters. Callers
+        use this to compare usable RAM vs SSD positions BEFORE consuming a RAM
+        lease or decoding multi-GB tensors.
+        """
+        if self.mode in {"off", "write-only"}:
+            return None
+        tokens = _token_array(token_ids)
+        if not tokens:
+            return None
+        min_len = max(0, int(min_prefix_len))
+        eff_strict_v3 = bool(
+            strict_v3
+            or execution_profile_digest is not None
+            or kv_layout is not None
+            or compute_mode is not None
+        )
+        conn_box: list[sqlite3.Connection | None] = [None]
+        query_hash_cache: dict[int, str] = {}
+        query_q_bytes_box: list[bytes | None] = [None]
+        try:
+            rows = self._candidate_rows(
+                tokens,
+                model_path=model_path,
+                mtp_enabled=mtp_enabled,
+                hidden_variant=hidden_variant,
+                template_hash=template_hash,
+                mtp_history_policy=mtp_history_policy,
+                draft_head_identity=draft_head_identity,
+                policy_fingerprint=policy_fingerprint,
+                trunk_fingerprint=trunk_fingerprint,
+                min_prefix_len=min_len,
+            )
+            for row in rows:
+                info, _row_miss, _below_floor = self._inspect_exact_row(
+                    row,
+                    tokens,
+                    min_len=min_len,
+                    hidden_variant=hidden_variant,
+                    mtp_history_policy=mtp_history_policy,
+                    require_mtp_history=require_mtp_history,
+                    require_block_draft_ring=require_block_draft_ring,
+                    has_runtime_block_draft_ring=has_runtime_block_draft_ring,
+                    trunk_fingerprint=trunk_fingerprint,
+                    draft_head_identity=draft_head_identity,
+                    expected_schema_version=expected_schema_version,
+                    execution_profile_digest=execution_profile_digest,
+                    kv_layout=kv_layout,
+                    compute_mode=compute_mode,
+                    eff_strict_v3=eff_strict_v3,
+                    verify_payload=verify_payload,
+                    require_equal_length_logits=True,
+                    count_corrupt=False,
+                    conn_box=conn_box,
+                    query_hash_cache=query_hash_cache,
+                    query_q_bytes_box=query_q_bytes_box,
+                )
+                if info is None:
+                    continue
+                prefix_len = int(info["prefix_len"])
+                return {
+                    "entry_id": str(row["entry_id"]),
+                    "token_hash": str(row["token_hash"]),
+                    "prefix_len": prefix_len,
+                    "restore_point": prefix_len,
+                    "has_recurrent": bool(info["has_recurrent"]),
+                    "has_logits": bool(info["has_logits"]),
+                    "has_hidden": bool(info["has_hidden"]),
+                    "has_mtp_history": bool(info["has_mtp_history"]),
+                    "nbytes": int(row["nbytes"] or 0),
+                    "session_id": row["session_id"],
+                    "source": "ssd",
+                    "restore_mode": "full",
+                    "exact_length": prefix_len == len(tokens),
+                }
+        except Exception as exc:
+            logger.warning(
+                "SessionBank SSD exact-prefix metadata probe failed: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+        finally:
+            if conn_box[0] is not None:
+                conn_box[0].close()
+        return None
+
+    def best_partial_prefix_metadata(
+        self,
+        token_ids: list[int] | tuple[int, ...],
+        *,
+        model_path: str,
+        mtp_enabled: bool,
+        hidden_variant: str | None = None,
+        template_hash: str | None = None,
+        mtp_history_policy: str | None = None,
+        draft_head_identity: str | None = None,
+        policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
+        require_mtp_history: bool | None = None,
+        require_block_draft_ring: bool = False,
+        expected_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        strict_v3: bool = False,
+        max_token_gap: int = 8,
+        min_matched_tokens: int = 64,
+        block_size: int = DEFAULT_BLOCK_SIZE,
+        block_min_matched_tokens: int = DEFAULT_COLD_TIER_MIN_PREFIX_TOKENS,
+        allow_block_prefix: bool = True,
+        min_restore_point: int = 0,
+    ) -> dict[str, Any] | None:
+        """Zero-tensor-I/O metadata probe for the best usable partial SSD
+        prefix restore point (only at real recurrent checkpoints for hybrid
+        models, or safe attention boundaries for non-recurrent models).
+
+        Complete rows are selected exclusively by ``best_exact_prefix_metadata``;
+        this probe enforces the same stamped v3 header and committed-MTP
+        eligibility rules and prunes against ``min_restore_point`` before
+        opening any ``payload.json``.
+        """
+        if self.mode in {"off", "write-only"}:
+            return None
+        if not isinstance(token_ids, Sequence):
+            token_ids = tuple(token_ids)
+        query_len = len(token_ids)
+        if query_len < 2:
+            return None
+        gap_limit = max(0, int(max_token_gap))
+        min_match = max(1, int(min_matched_tokens))
+        block = max(1, int(block_size))
+        block_min_match = max(block, int(block_min_matched_tokens))
+        effective_floor = max(0, int(min_restore_point))
+        if effective_floor >= query_len:
+            return None
+        eff_strict_v3 = bool(
+            strict_v3
+            or execution_profile_digest is not None
+            or kv_layout is not None
+            or compute_mode is not None
+        )
+        tokens: array | tuple[int, ...] | None = None
+        conn_box: list[sqlite3.Connection | None] = [None]
+        try:
+            from mtplx.session_bank import bank_header_mismatch_reason
+            from mtplx.vision.splice import (
+                image_key_runs,
+                image_safe_restore_len,
+                inside_image,
+            )
+
+            rows = self._candidate_rows_for_prefix_boundary(
+                model_path=model_path,
+                mtp_enabled=mtp_enabled,
+                hidden_variant=hidden_variant,
+                template_hash=template_hash,
+                mtp_history_policy=mtp_history_policy,
+                draft_head_identity=draft_head_identity,
+                policy_fingerprint=policy_fingerprint,
+                trunk_fingerprint=trunk_fingerprint,
+                min_prefix_len=max(effective_floor + 1, 3),
+            )
+            best: dict[str, Any] | None = None
+            best_key: tuple[int, int, int] = (-1, -1, -1)
+            for row in rows:
+                if int(row["format_version"]) != COLD_TIER_FORMAT_VERSION:
+                    continue
+                epoch = row["mtp_snapshot_epoch"]
+                if epoch is not None and int(epoch) != int(row["snapshot_epoch"]):
+                    continue
+                row_prefix_len = int(row["prefix_len"] or 0)
+                max_possible_rp = min(row_prefix_len - 1, query_len - 1)
+                if max_possible_rp < effective_floor or max_possible_rp < 2:
+                    continue
+                if (
+                    bank_header_mismatch_reason(
+                        row["policy_fingerprint"],
+                        expected_schema_version=expected_schema_version,
+                        execution_profile_digest=execution_profile_digest,
+                        kv_layout=kv_layout,
+                        compute_mode=compute_mode,
+                        strict_v3=eff_strict_v3,
+                    )
+                    is not None
+                ):
+                    continue
+                need_committed = _row_requires_committed_mtp(
+                    row,
+                    mtp_history_policy=mtp_history_policy,
+                    require_mtp_history=require_mtp_history,
+                    trunk_fingerprint=trunk_fingerprint,
+                    draft_head_identity=draft_head_identity,
+                )
+                if need_committed and row["mtp_snapshot_epoch"] is None:
+                    continue
+                # Prune recurrent entries with no indexed boundary in
+                # [effective_floor, max_possible_rp] BEFORE fetching or
+                # comparing full token arrays (0 payload.json opens).
+                bidx = self._row_boundary_index(
+                    row,
+                    expected_schema_version=expected_schema_version,
+                    execution_profile_digest=execution_profile_digest,
+                    kv_layout=kv_layout,
+                    compute_mode=compute_mode,
+                    eff_strict_v3=eff_strict_v3,
+                    require_hidden=need_committed,
+                    allow_disk_read=False,
+                )
+                if bidx is not None:
+                    has_rec_pre, all_b_pre, hid_b_pre, has_mtp_pre = bidx
+                    if need_committed and not has_mtp_pre:
+                        continue
+                    if has_rec_pre:
+                        cand_bounds = hid_b_pre if need_committed else all_b_pre
+                        pos_idx = bisect_right(cand_bounds, max_possible_rp) - 1
+                        if pos_idx < 0 or cand_bounds[pos_idx] < effective_floor:
+                            continue
+                if tokens is None:
+                    tokens = _token_array(token_ids)
+                prefix = self._row_token_ids(row, conn_box=conn_box)
+                if not prefix:
+                    continue
+                raw_matched = common_prefix_len(tokens, prefix)
+                matched = image_safe_restore_len(
+                    tokens, raw_matched, reforwards_last_token=False
+                )
+                if matched <= 0 or matched < effective_floor:
+                    continue
+                cut_before_image = matched != raw_matched
+                gap = len(prefix) - matched
+                is_complete = (
+                    not cut_before_image
+                    and gap == 0
+                    and _starts_with(tokens, prefix)
+                    and not inside_image(tokens, len(prefix))
+                )
+                if is_complete:
+                    # Only best_exact_prefix_metadata may select complete rows.
+                    # Strictly shorter complete prefixes belong to the exact
+                    # probe; for an equal-length prompt declined by the exact
+                    # probe (e.g. missing final logits or missing end
+                    # block-draft ring), only an interior partial restore
+                    # strictly below len(tokens) is admissible.
+                    if len(prefix) < len(tokens):
+                        continue
+                    matched = image_safe_restore_len(
+                        tokens, len(tokens) - 1, reforwards_last_token=False
+                    )
+                    if matched < 2 or matched < effective_floor:
+                        continue
+                    gap = len(prefix) - matched
+                safe_block = min(
+                    block_aligned_prefix_len(matched, block_size=block),
+                    len(prefix),
+                    len(tokens),
+                )
+                if inside_image(tokens, safe_block):
+                    for span_start, span_end in image_key_runs(tokens):
+                        if span_start < safe_block < span_end:
+                            if span_end <= matched:
+                                safe_block = (
+                                    min(matched, span_end + 1)
+                                    if span_end < matched
+                                    else span_end
+                                )
+                            else:
+                                safe_block = span_start
+                            break
+                required_match = min(min_match, max(1, len(prefix) - gap_limit))
+                near_match = (
+                    not cut_before_image
+                    and gap >= 0
+                    and gap <= gap_limit
+                    and matched >= required_match
+                )
+                block_match = (
+                    bool(allow_block_prefix)
+                    and safe_block >= block_min_match
+                    and safe_block >= 2
+                    and safe_block <= matched
+                )
+                if near_match:
+                    candidate_matched = int(matched)
+                    restore_kind = "near_prefix"
+                    exact_point = None
+                elif block_match:
+                    candidate_matched = int(safe_block)
+                    restore_kind = "block_prefix"
+                    exact = image_safe_restore_len(
+                        tokens,
+                        min(int(matched), len(tokens) - 1),
+                        reforwards_last_token=False,
+                    )
+                    exact_point = (
+                        exact
+                        if exact > candidate_matched
+                        and system_prompt_checkpoint_enabled()
+                        else None
+                    )
+                else:
+                    continue
+                upper_bound = min(
+                    max(int(candidate_matched), int(exact_point or 0)),
+                    len(tokens) - 1,
+                )
+                if upper_bound < effective_floor or upper_bound < 2:
+                    continue
+                if bidx is None:
+                    bidx = self._row_boundary_index(
+                        row,
+                        expected_schema_version=expected_schema_version,
+                        execution_profile_digest=execution_profile_digest,
+                        kv_layout=kv_layout,
+                        compute_mode=compute_mode,
+                        eff_strict_v3=eff_strict_v3,
+                        require_hidden=need_committed,
+                        allow_disk_read=True,
+                    )
+                    if bidx is None:
+                        continue
+                has_recurrent, all_boundaries, hidden_boundaries, has_mtp_history = bidx
+                if need_committed and not has_mtp_history:
+                    continue
+                if has_recurrent:
+                    boundary = _boundary_pos_at_or_below(
+                        hidden_boundaries if need_committed else all_boundaries,
+                        upper_bound,
+                        token_ids=tokens,
+                    )
+                    if boundary is None:
+                        continue
+                    restore_point = int(boundary)
+                else:
+                    restore_point = image_safe_restore_len(
+                        tokens, upper_bound, reforwards_last_token=True
+                    )
+                    if restore_point < 2:
+                        continue
+                if restore_point < effective_floor:
+                    continue
+                rank = (restore_point, 0, len(prefix))
+                if rank > best_key:
+                    best_key = rank
+                    effective_floor = max(effective_floor, int(restore_point) + 1)
+                    best = {
+                        "entry_id": str(row["entry_id"]),
+                        "token_hash": str(row["token_hash"]),
+                        "prefix_len": len(prefix),
+                        "restore_point": int(restore_point),
+                        "matched_tokens": int(matched),
+                        "has_recurrent": has_recurrent,
+                        "restore_kind": restore_kind,
+                        "nbytes": int(row["nbytes"] or 0),
+                        "session_id": row["session_id"],
+                        "source": "ssd",
+                        "restore_mode": "partial",
+                        "exact_length": False,
+                    }
+            return best
+        except Exception as exc:
+            logger.warning(
+                "SessionBank SSD partial-prefix metadata probe failed: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+        finally:
+            if conn_box[0] is not None:
+                conn_box[0].close()
         return None
 
     def exact_prefix_len(
@@ -1503,66 +3186,21 @@ class SessionBankColdTier:
         require_mtp_history: bool | None = None,
     ) -> int:
         """Length of the longest stored entry that is a whole prefix of
-        ``token_ids``, read from the manifest alone (no tensor is read).
-
-        The rows are the ones ``lookup`` would try, under the row gates
-        ``_restore_row`` applies before it reads a tensor, and without the
-        rows ``SessionBank._restore_cold`` refuses once read: a request that
-        names a hidden variant needs the entry's final logits and hidden
-        (``ssd_missing_mtp_generation_state``), which a row carries exactly
-        when the bank stamped ``mtp_full`` on it. A probe, not a lookup: no
-        counter and no miss reason change.
-        """
-        if self.mode in {"off", "write-only"}:
-            return 0
-        tokens = tuple(int(token) for token in token_ids)
-        if not tokens:
-            return 0
-        try:
-            rows = self._candidate_rows(
-                tokens,
-                model_path=model_path,
-                mtp_enabled=mtp_enabled,
-                hidden_variant=hidden_variant,
-                template_hash=template_hash,
-                mtp_history_policy=mtp_history_policy,
-                draft_head_identity=draft_head_identity,
-                policy_fingerprint=policy_fingerprint,
-                trunk_fingerprint=trunk_fingerprint,
-            )
-            for row in rows:
-                if int(row["format_version"]) != COLD_TIER_FORMAT_VERSION:
-                    continue
-                epoch = row["mtp_snapshot_epoch"]
-                if epoch is not None and int(epoch) != int(row["snapshot_epoch"]):
-                    continue
-                prefix = tuple(
-                    int(token) for token in json.loads(str(row["token_ids_json"]))
-                )
-                if not (prefix and tokens[: len(prefix)] == prefix):
-                    continue
-                if (
-                    _exact_row_mtp_miss_reason(
-                        row,
-                        lookup_len=len(tokens),
-                        prefix_len=len(prefix),
-                        hidden_variant=hidden_variant,
-                        mtp_history_policy=mtp_history_policy,
-                        require_mtp_history=require_mtp_history,
-                        trunk_fingerprint=trunk_fingerprint,
-                        draft_head_identity=draft_head_identity,
-                    )
-                    is not None
-                ):
-                    continue
-                return len(prefix)
-        except Exception as exc:
-            logger.warning(
-                "SessionBank SSD exact-prefix probe failed: %s: %s",
-                type(exc).__name__,
-                exc,
-            )
-        return 0
+        ``token_ids``, read from the manifest alone (no tensor is read)."""
+        meta = self.best_exact_prefix_metadata(
+            token_ids,
+            model_path=model_path,
+            mtp_enabled=mtp_enabled,
+            hidden_variant=hidden_variant,
+            template_hash=template_hash,
+            mtp_history_policy=mtp_history_policy,
+            draft_head_identity=draft_head_identity,
+            policy_fingerprint=policy_fingerprint,
+            trunk_fingerprint=trunk_fingerprint,
+            require_mtp_history=require_mtp_history,
+            verify_payload=False,
+        )
+        return int(meta["prefix_len"]) if meta is not None else 0
 
     def session_streams(
         self,
@@ -1712,6 +3350,17 @@ class SessionBankColdTier:
         resident_duplicates: dict[str, dict[str, Any]] | None = None,
         min_useful_matched_tokens: int = 0,
         min_restore_point: int = 0,
+        defer_hit_accounting: bool = False,
+        require_mtp_history: bool | None = None,
+        require_suffix_token: bool = False,
+        expected_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        strict_v3: bool = False,
+        excluded_entry_ids: set[str] | frozenset[str] | None = None,
+        excluded_exact_prefix_lens: set[int] | frozenset[int] | None = None,
+        decode_stream: Any = None,
     ) -> ColdPrefixRestoreRecord | None:
         # min_restore_point: the lowest point the caller can restore at. A
         # hybrid row restores at its newest recurrent boundary at or below
@@ -1741,7 +3390,7 @@ class SessionBankColdTier:
             self._inc("write_only_skips")
             self._set_last_miss("ssd_cache_write_only")
             return None
-        tokens = tuple(int(token) for token in token_ids)
+        tokens = _token_array(token_ids)
         if not tokens:
             self._set_last_miss("ssd_empty_lookup")
             return None
@@ -1750,6 +3399,7 @@ class SessionBankColdTier:
         block = max(1, int(block_size))
         block_min_match = max(block, int(block_min_matched_tokens))
         started = time.perf_counter()
+        conn_box: list[sqlite3.Connection | None] = [None]
         try:
             floor = max(0, int(min_useful_matched_tokens))
             rows = self._candidate_rows_for_prefix_boundary(
@@ -1764,29 +3414,155 @@ class SessionBankColdTier:
                 min_prefix_len=floor,
             )
 
+            from mtplx.session_bank import bank_header_mismatch_reason
             from mtplx.vision.splice import (
                 image_key_runs,
                 image_safe_restore_len,
                 inside_image,
             )
 
+            eff_strict_v3 = bool(
+                strict_v3
+                or execution_profile_digest is not None
+                or kv_layout is not None
+                or compute_mode is not None
+            )
+            first_header_miss: str | None = None
+            excluded_ids = {str(eid) for eid in (excluded_entry_ids or ()) if eid}
+            excluded_lens = frozenset(
+                int(x) for x in (excluded_exact_prefix_lens or ()) if int(x) > 0
+            )
+
             def rank_row(
                 row: sqlite3.Row,
             ) -> (
-                tuple[tuple[int, int, int], sqlite3.Row, int, str, int, int | None]
+                tuple[
+                    tuple[int, int, int, int],
+                    sqlite3.Row,
+                    int,
+                    str,
+                    int,
+                    int | None,
+                    bool,
+                    bool,
+                    dict[str, Any] | None,
+                ]
                 | None
             ):
-                prefix = self._row_token_ids(row)
+                nonlocal first_header_miss
+                header_miss = bank_header_mismatch_reason(
+                    row["policy_fingerprint"],
+                    expected_schema_version=expected_schema_version,
+                    execution_profile_digest=execution_profile_digest,
+                    kv_layout=kv_layout,
+                    compute_mode=compute_mode,
+                    strict_v3=eff_strict_v3,
+                )
+                if header_miss is not None:
+                    first_header_miss = first_header_miss or header_miss
+                    return None
+                need_committed = _row_requires_committed_mtp(
+                    row,
+                    mtp_history_policy=mtp_history_policy,
+                    require_mtp_history=require_mtp_history,
+                    trunk_fingerprint=trunk_fingerprint,
+                    draft_head_identity=draft_head_identity,
+                )
+                if need_committed and row["mtp_snapshot_epoch"] is None:
+                    return None
+                prefix = self._row_token_ids(row, conn_box=conn_box)
                 if not prefix:
                     return None
                 raw_matched = common_prefix_len(tokens, prefix)
+                row_id = str(row["entry_id"] or "")
+                if row_id and excluded_ids:
+                    row_exact_rejected = row_id in excluded_ids
+                elif excluded_lens:
+                    row_exact_rejected = (
+                        len(prefix) in excluded_lens and raw_matched == len(prefix)
+                    )
+                else:
+                    row_exact_rejected = False
+                if row_exact_rejected:
+                    # Rejected exact entry: before any tensor reads, allow it to
+                    # compete ONLY at a verified interior recurrent checkpoint
+                    # strictly below its end (and strictly below the prompt end),
+                    # preserving distinct IDs of the same length.
+                    interior_cap = image_safe_restore_len(
+                        tokens,
+                        min(raw_matched, len(prefix) - 1, len(tokens) - 1),
+                        reforwards_last_token=False,
+                    )
+                    if interior_cap < 2 or interior_cap < int(min_restore_point):
+                        return None
+                    try:
+                        entry_dir = self.base_dir / str(row["entry_dir"])
+                        payload_path = entry_dir / "payload.json"
+                        if not payload_path.exists():
+                            return None
+                        rejected_payload = json.loads(
+                            payload_path.read_text(encoding="utf-8")
+                        )
+                    except Exception:
+                        return None
+                    rejected_spec = rejected_payload.get("payload_spec") or {}
+                    if not bool(rejected_spec.get("has_recurrent", False)):
+                        return None
+                    if not payload_supports_prefix_decode(rejected_spec):
+                        return None
+                    interior_b = _payload_boundary_at_or_below(
+                        rejected_spec,
+                        interior_cap,
+                        token_ids=tokens,
+                        require_hidden=need_committed,
+                    )
+                    if (
+                        interior_b is None
+                        or interior_b >= len(prefix)
+                        or interior_b >= len(tokens)
+                        or interior_b < 2
+                        or interior_b < int(min_restore_point)
+                    ):
+                        return None
+                    interior_kind = (
+                        "near_prefix"
+                        if (len(prefix) - int(interior_b)) <= gap_limit
+                        else "block_prefix"
+                    )
+                    return (
+                        (int(interior_b), int(interior_b), int(interior_b), len(prefix)),
+                        row,
+                        int(interior_b),
+                        interior_kind,
+                        len(prefix),
+                        None,
+                        need_committed,
+                        True,
+                        rejected_payload,
+                    )
                 # Never end a match strictly inside an image span (matches RAM
                 # near-prefix rules); a cut back to an image's start is no
                 # tiny gap and falls through to block rules.
                 matched = image_safe_restore_len(
                     tokens, raw_matched, reforwards_last_token=False
                 )
-                cut_before_image = matched != raw_matched
+                equal_len_capped = False
+                if matched == len(tokens) and (
+                    len(prefix) == len(tokens) or require_suffix_token
+                ):
+                    # Equal-length complete retries belong on the exact path
+                    # (lookup()). On the near-prefix path, cap strictly below
+                    # len(tokens) so a valid interior recurrent checkpoint is
+                    # restored instead of promoting equality to full decode.
+                    matched = image_safe_restore_len(
+                        tokens, len(tokens) - 1, reforwards_last_token=False
+                    )
+                    if matched < 2:
+                        return None
+                    equal_len_capped = True
+                cut_before_image = matched != (
+                    len(tokens) - 1 if equal_len_capped else raw_matched
+                )
                 gap = len(prefix) - matched
                 safe_block = min(
                     block_aligned_prefix_len(matched, block_size=block),
@@ -1846,6 +3622,7 @@ class SessionBankColdTier:
                 else:
                     return None
                 row_possible_matched = max(int(candidate_matched), int(exact_point or 0))
+                preloaded_payload: dict[str, Any] | None = None
                 if exact_point is not None:
                     # Inspect payload.json metadata (zero tensor reads) so
                     # ranking uses the row's true achievable exact checkpoint:
@@ -1858,12 +3635,14 @@ class SessionBankColdTier:
                         payload_path = entry_dir / "payload.json"
                         if payload_path.exists():
                             payload = json.loads(payload_path.read_text(encoding="utf-8"))
+                            preloaded_payload = payload
                             payload_spec = payload.get("payload_spec") or {}
                             if bool(payload_spec.get("has_recurrent", False)):
                                 exact_b = _payload_boundary_at_or_below(
                                     payload_spec,
                                     int(exact_point),
                                     token_ids=tokens,
+                                    require_hidden=need_committed,
                                 )
                                 if exact_b is not None:
                                     row_possible_matched = max(
@@ -1885,10 +3664,23 @@ class SessionBankColdTier:
                     restore_kind,
                     len(prefix),
                     exact_point,
+                    need_committed,
+                    False,
+                    preloaded_payload,
                 )
 
             ranked: list[
-                tuple[tuple[int, int, int, int], sqlite3.Row, int, str, int, int | None]
+                tuple[
+                    tuple[int, int, int, int],
+                    sqlite3.Row,
+                    int,
+                    str,
+                    int,
+                    int | None,
+                    bool,
+                    bool,
+                    dict[str, Any] | None,
+                ]
             ] = []
             for row in rows:
                 item = rank_row(row)
@@ -1917,7 +3709,7 @@ class SessionBankColdTier:
                         return None
             if not ranked:
                 self._inc("restore_misses")
-                self._set_last_miss("ssd_prefix_miss")
+                self._set_last_miss(first_header_miss or "ssd_prefix_miss")
                 return None
             ranked.sort(key=lambda item: item[0], reverse=True)
             best_possible_matched = max(
@@ -1951,7 +3743,17 @@ class SessionBankColdTier:
             saw_below_ram_bar = False
             tried_unshadowed = False
             rows_tried = 0
-            for key, row, candidate_matched, restore_kind, prefix_len, exact_point in ranked:
+            for (
+                key,
+                row,
+                candidate_matched,
+                restore_kind,
+                prefix_len,
+                exact_point,
+                need_committed,
+                forbid_complete_full,
+                preloaded_payload,
+            ) in ranked:
                 if rows_tried >= _PREFIX_BOUNDARY_ROWS_TRIED:
                     break
                 row_possible_matched = max(int(key[0]), int(candidate_matched))
@@ -1982,6 +3784,17 @@ class SessionBankColdTier:
                     prefix_restore_tokens=int(candidate_matched),
                     exact_restore_tokens=exact_point,
                     min_restore_point=int(min_restore_point),
+                    defer_hit_accounting=bool(defer_hit_accounting),
+                    require_committed_mtp=bool(need_committed),
+                    require_suffix_token=bool(require_suffix_token),
+                    expected_schema_version=expected_schema_version,
+                    execution_profile_digest=execution_profile_digest,
+                    kv_layout=kv_layout,
+                    compute_mode=compute_mode,
+                    strict_v3=eff_strict_v3,
+                    preloaded_payload=preloaded_payload,
+                    forbid_complete_full=forbid_complete_full,
+                    decode_stream=decode_stream,
                 )
                 if record is not None:
                     return ColdPrefixRestoreRecord(
@@ -2005,6 +3818,9 @@ class SessionBankColdTier:
             self._set_last_miss(f"ssd_restore_error:{type(exc).__name__}")
             logger.warning("SessionBank SSD prefix-boundary restore failed: %s: %s", type(exc).__name__, exc)
             return None
+        finally:
+            if conn_box[0] is not None:
+                conn_box[0].close()
 
     def _shadowed_by_resident_duplicate(
         self,
@@ -2297,6 +4113,7 @@ class SessionBankColdTier:
         self.flush(timeout_s=10.0)
         timestamp = time.strftime("%Y%m%d-%H%M%S")
         with self._base_lock:
+            self._close_manifest_observer(clear_cache=True)
             source = self.base_dir
             archive_path = source.with_name(f"{source.name}-archive-{timestamp}")
             if source.exists():
@@ -2308,6 +4125,9 @@ class SessionBankColdTier:
                 source.rename(candidate)
                 archive_path = candidate
             self._ensure_store()
+        with self._spill_checkpoints_lock:
+            self._spill_checkpoints.clear()
+            self._block_spill_cache.clear()
         with self._stats_lock:
             self._stats["last_archive_path"] = str(archive_path)
         logger.info("SessionBank SSD cache archived to %s", archive_path)
@@ -2348,6 +4168,10 @@ class SessionBankColdTier:
                 self._queue.task_done()
         else:
             self.cancel_pending()
+        with self._spill_checkpoints_lock:
+            self._spill_checkpoints.clear()
+            self._block_spill_cache.clear()
+        self._close_manifest_observer(clear_cache=True)
 
     @staticmethod
     def _entry_identity(entry: Any) -> dict[str, Any]:
@@ -2408,6 +4232,7 @@ class SessionBankColdTier:
             identity=block_identity,
         )
         nbytes = int(max(int(getattr(entry, "nbytes", 0) or 0), int(payload_nbytes)))
+        gdn_positions, gdn_hidden_positions = _extract_gdn_boundary_positions_from_entry(entry)
         return {
             "entry_id": entry_id,
             "format_version": COLD_TIER_FORMAT_VERSION,
@@ -2434,7 +4259,9 @@ class SessionBankColdTier:
             ),
             "capabilities": sorted({str(item) for item in capabilities}),
             "has_recurrent": bool(getattr(entry, "has_recurrent", False)),
-            "gdn_boundary_count": len(getattr(entry, "gdn_boundaries", None) or []),
+            "gdn_boundary_count": len(gdn_positions),
+            "gdn_boundary_positions": gdn_positions,
+            "gdn_boundary_hidden_positions": gdn_hidden_positions,
             "nbytes": nbytes,
             "block_size": self.block_size,
             "block_hashes": block_hashes,
@@ -2612,7 +4439,7 @@ class SessionBankColdTier:
         # the admission gate below can price orphan bytes without walking the
         # store itself. Cold start only: a bank that already has a snapshot
         # pays nothing here. The walk yields to foreground traffic.
-        self._ensure_disk_usage_snapshot()
+        self._ensure_disk_usage_snapshot(inline=False)
         # Phase 0 (no lock): pause-aware block slicing (for CPU-staged writes),
         # optional compression, and digest planning. Running these off-lock
         # avoids blocking foreground SSD lookups, and per-unit foreground pause
@@ -2624,7 +4451,7 @@ class SessionBankColdTier:
             self._ensure_store()
             if final_dir.exists():
                 if self._entry_in_manifest(pending.entry_id):
-                    self._touch_entry(pending.entry_id)
+                    self._touch_entry(pending.entry_id, bump_hits=False)
                     return True
                 self._archive_orphan_entry_dir(final_dir, pending.entry_id)
         if pending.staged is not None:
@@ -2656,6 +4483,15 @@ class SessionBankColdTier:
         tensor_blobs.update(
             {name: dict(blob) for name, blob in pending.reused_blobs.items()}
         )
+        all_bpos, hid_bpos = _extract_gdn_boundary_positions_from_payload_spec(payload_spec)
+        pending.metadata["has_recurrent"] = bool(
+            payload_spec.get("has_recurrent", False)
+            if isinstance(payload_spec, dict)
+            else pending.metadata.get("has_recurrent", False)
+        )
+        pending.metadata["gdn_boundary_positions"] = all_bpos
+        pending.metadata["gdn_boundary_hidden_positions"] = hid_bpos
+        pending.metadata["gdn_boundary_count"] = len(all_bpos)
         payload = {
             "format_version": COLD_TIER_FORMAT_VERSION,
             "metadata": pending.metadata,
@@ -2934,8 +4770,11 @@ class SessionBankColdTier:
         Eviction order (each tier least-recently-used first):
         1. Unrestorable/corrupt entries (wrong format version, mismatched MTP
            epoch, missing/invalid payload.json, or missing referenced blob).
-        2. Foreign entries this server can never restore (see ServerIdentity).
-        3. Healthy own entries (oldest first, so >7-day-unused stale entries
+        2. Foreign entries whose recorded model_path no longer exists on disk
+           (deleted experiment/model directories).
+        3. Foreign entries with zero restore hits (hits == 0).
+        4. Other foreign entries this server can never restore (see ServerIdentity).
+        5. Healthy own entries (oldest first, so >7-day-unused stale entries
            always go before healthy recent sessions).
 
         Called WITHOUT _base_lock. The writer can wait out a foreground
@@ -2957,12 +4796,18 @@ class SessionBankColdTier:
                 conn.execute(
                     "SELECT entry_id, entry_dir, physical_nbytes, nbytes, last_access_s, "
                     "model_path, draft_head_identity, policy_fingerprint, "
-                    "format_version, snapshot_epoch, mtp_snapshot_epoch "
+                    "format_version, snapshot_epoch, mtp_snapshot_epoch, hits "
                     "FROM entries ORDER BY last_access_s ASC"
                 ).fetchall()
             )
-        corrupt_ids = self._corrupt_entry_ids(rows, protect=protect)
-        foreign_ids = self._foreign_entry_ids(rows)
+        identity = self._current_server_identity()
+        corrupt_ids = self._corrupt_entry_ids(
+            rows, protect=protect, on_yield=yield_work
+        )
+        foreign_ids = self._foreign_entry_ids(rows, identity)
+        dead_model_ids = self._dead_model_path_entry_ids(
+            rows, foreign_ids=foreign_ids, identity=identity, on_yield=yield_work
+        )
         if corrupt_ids or foreign_ids:
             # Stable sort: last_access_s ASC holds within each tier, so
             # >7-day-unused stale own entries naturally sort ahead of recent
@@ -2971,9 +4816,11 @@ class SessionBankColdTier:
                 entry_id = str(row["entry_id"])
                 if entry_id in corrupt_ids:
                     return 0
-                if entry_id in foreign_ids:
+                if entry_id in dead_model_ids:
                     return 1
-                return 2
+                if entry_id in foreign_ids:
+                    return 2 if int(row["hits"] or 0) <= 0 else 3
+                return 4
 
             rows.sort(key=_eviction_tier)
         garbage: set[str] = set()
@@ -3001,6 +4848,9 @@ class SessionBankColdTier:
                     elif entry_id in foreign_ids:
                         self._inc("foreign_entries_evicted")
                         self._inc("foreign_bytes_evicted", row_bytes)
+                        if entry_id in dead_model_ids:
+                            self._inc("dead_model_path_entries_evicted")
+                            self._inc("dead_model_path_bytes_evicted", row_bytes)
                 if current + required <= cap:
                     break
             self._delete_unreferenced_blobs(garbage, on_yield=yield_work)
@@ -3146,33 +4996,55 @@ class SessionBankColdTier:
         payload_text: str,
         metadata: dict[str, Any],
         prefix_len: int,
+        on_yield: Callable[[], None] | None = None,
     ) -> str:
         """Install a written entry: its payload directory, then its manifest row.
 
-        The row is the commit point. A restore sees an entry only once its
-        row exists, and a row always names a directory whose payload and
-        blobs are complete. When the disk refuses the payload, the rename or
-        the SQLite write, what this call created is set aside and the store
-        is as it was before the entry was written.
+        Writes ``payload.json`` into a temp directory OFF ``_base_lock`` with
+        foreground yield checks before and after the write, then holds
+        ``_base_lock`` only for the O(1) rename + SQLite commit.
         """
+        if on_yield is not None:
+            on_yield()
+        temp_parent = self.base_dir / "entries" / entry_hash_prefix
+        temp_dir: Path | None = None
+        renamed = False
+        try:
+            temp_parent.mkdir(parents=True, exist_ok=True)
+            temp_dir = Path(
+                tempfile.mkdtemp(prefix=f".{entry_id}.tmp-", dir=temp_parent)
+            )
+            (temp_dir / "payload.json").write_text(payload_text, encoding="utf-8")
+            if on_yield is not None:
+                on_yield()
+        except ColdEncodeInterrupted:
+            if temp_dir is not None:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
+        except OSError as exc:
+            if temp_dir is not None:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            self._record_write_failure(entry_id, prefix_len, exc)
+            return _INSTALL_FAILED
         with self._base_lock:
             if final_dir.exists():
                 if self._entry_in_manifest(entry_id):
-                    self._touch_entry(entry_id)
+                    if temp_dir is not None:
+                        shutil.rmtree(temp_dir, ignore_errors=True)
+                    self._touch_entry(entry_id, bump_hits=False)
                     return _INSTALL_PRESENT
                 self._archive_orphan_entry_dir(final_dir, entry_id)
-            temp_parent = self.base_dir / "entries" / entry_hash_prefix
-            temp_dir: Path | None = None
-            renamed = False
             try:
-                temp_parent.mkdir(parents=True, exist_ok=True)
-                temp_dir = Path(
-                    tempfile.mkdtemp(prefix=f".{entry_id}.tmp-", dir=temp_parent)
-                )
-                (temp_dir / "payload.json").write_text(payload_text, encoding="utf-8")
+                assert temp_dir is not None
                 temp_dir.rename(final_dir)
                 renamed = True
                 metadata["entry_dir"] = str(final_dir.relative_to(self.base_dir))
+                try:
+                    metadata["payload_mtime_ns"] = int(
+                        (final_dir / "payload.json").stat().st_mtime_ns
+                    )
+                except OSError:
+                    metadata.pop("payload_mtime_ns", None)
                 self._insert_manifest(metadata)
             except (OSError, sqlite3.Error) as exc:
                 try:
@@ -3252,13 +5124,24 @@ class SessionBankColdTier:
         rows: list[sqlite3.Row],
         *,
         protect: frozenset[str] = frozenset(),
+        on_yield: Callable[[], None] | None = None,
     ) -> set[str]:
         """Ids of rows that cannot be restored on disk (format/epoch mismatch,
-        missing or unreadable payload.json, or a missing referenced blob)."""
+        missing or unreadable payload.json, or a missing referenced blob).
+
+        Yields between entries and every 64 uncached blob stats so owner-thread
+        cap settlement never stalls foreground requests for seconds.
+        """
         with self._base_lock:
             inflight = set(self._inflight_entry_dirs)
         corrupt: set[str] = set()
+        blob_exists_cache: dict[str, bool] = {}
+        blob_stats_since_yield = 0
         for row in rows:
+            if on_yield is not None:
+                on_yield()
+            if self._stop.is_set():
+                return corrupt
             entry_id = str(row["entry_id"])
             if entry_id in protect:
                 continue
@@ -3293,7 +5176,21 @@ class SessionBankColdTier:
                 missing_blob = False
                 for blob in tensor_blobs.values():
                     sha = blob.get("sha256") if isinstance(blob, dict) else None
-                    if not sha or not self._blob_path(str(sha)).is_file():
+                    if not sha:
+                        missing_blob = True
+                        break
+                    sha_str = str(sha)
+                    exists = blob_exists_cache.get(sha_str)
+                    if exists is None:
+                        blob_stats_since_yield += 1
+                        if on_yield is not None and blob_stats_since_yield >= 64:
+                            on_yield()
+                            blob_stats_since_yield = 0
+                        if self._stop.is_set():
+                            return corrupt
+                        exists = self._blob_path(sha_str).is_file()
+                        blob_exists_cache[sha_str] = exists
+                    if not exists:
                         missing_blob = True
                         break
                 if missing_blob:
@@ -3326,6 +5223,51 @@ class SessionBankColdTier:
             if verdict:
                 foreign.add(str(row["entry_id"]))
         return foreign
+
+    def _dead_model_path_entry_ids(
+        self,
+        rows: list[sqlite3.Row],
+        *,
+        foreign_ids: set[str],
+        identity: ServerIdentity | None = None,
+        on_yield: Callable[[], None] | None = None,
+    ) -> set[str]:
+        """Ids of foreign rows whose recorded filesystem model_path no longer exists.
+
+        Stats each distinct foreign model_path at most once (never touching
+        blobs). Only filesystem-anchored paths (absolute or ``~``-prefixed) are
+        statted so relative logical names are not misclassified, and the active
+        server's own model_path is never considered dead.
+        """
+        if not foreign_ids:
+            return set()
+        own_model = identity.model_path if identity is not None else None
+        path_dead: dict[str, bool] = {}
+        dead: set[str] = set()
+        for row in rows:
+            entry_id = str(row["entry_id"])
+            if entry_id not in foreign_ids:
+                continue
+            raw_mp = str(row["model_path"] or "").strip()
+            if not raw_mp or (own_model and raw_mp == own_model):
+                continue
+            is_dead = path_dead.get(raw_mp)
+            if is_dead is None:
+                if on_yield is not None:
+                    on_yield()
+                if self._stop.is_set():
+                    return dead
+                if raw_mp.startswith("~") or os.path.isabs(raw_mp):
+                    try:
+                        is_dead = not Path(raw_mp).expanduser().exists()
+                    except OSError:
+                        is_dead = False
+                else:
+                    is_dead = False
+                path_dead[raw_mp] = is_dead
+            if is_dead:
+                dead.add(entry_id)
+        return dead
 
     def _expire_foreign_entries(
         self,
@@ -3667,7 +5609,7 @@ class SessionBankColdTier:
             with self._base_lock:
                 if generation != self._generation_now():
                     continue
-                for digest in candidates[index : index + 64]:
+                for digest in candidates[index : index + 16]:
                     if digest in still_referenced or digest in self._inflight_blob_hashes:
                         continue
                     path = self._blob_path(digest)
@@ -3680,7 +5622,7 @@ class SessionBankColdTier:
                         )
                         continue
                     self._prune_empty_parents(path.parent, stop_at=self.base_dir / "blobs")
-                index += 64
+                index += 16
         self._invalidate_disk_usage_cache()
 
     def _orphan_cleanup_is_running(self) -> bool:
@@ -3888,8 +5830,20 @@ class SessionBankColdTier:
         prefix_restore_tokens: int | None = None,
         exact_restore_tokens: int | None = None,
         min_restore_point: int = 0,
+        defer_hit_accounting: bool = False,
+        require_committed_mtp: bool = False,
+        require_suffix_token: bool = False,
+        expected_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        strict_v3: bool = False,
+        preloaded_payload: dict[str, Any] | None = None,
+        forbid_complete_full: bool = False,
+        decode_stream: Any = None,
     ) -> ColdRestoreRecord | None:
         metadata = dict(row)
+        metadata.pop("_payload_path", None)
         token_ids = self._row_token_ids(row)
         if require_exact_prefix and not _starts_with(lookup_tokens, token_ids):
             return None
@@ -3901,12 +5855,42 @@ class SessionBankColdTier:
             self._set_last_miss("ssd_mtp_epoch_mismatch")
             return None
         entry_dir = self.base_dir / str(metadata["entry_dir"])
-        payload_path = entry_dir / "payload.json"
-        if not payload_path.exists():
-            self._inc("corrupt_entries")
-            self._set_last_miss("ssd_payload_missing")
-            return None
-        payload = json.loads(payload_path.read_text(encoding="utf-8"))
+        if preloaded_payload is not None:
+            payload = preloaded_payload
+        else:
+            payload_path = entry_dir / "payload.json"
+            if not payload_path.exists():
+                self._inc("corrupt_entries")
+                self._set_last_miss("ssd_payload_missing")
+                return None
+            payload = json.loads(payload_path.read_text(encoding="utf-8"))
+        if (
+            expected_schema_version is not None
+            or execution_profile_digest is not None
+            or kv_layout is not None
+            or compute_mode is not None
+        ):
+            from mtplx.session_bank import bank_header_mismatch_reason
+
+            payload_meta = (
+                payload.get("metadata")
+                if isinstance(payload.get("metadata"), dict)
+                else None
+            )
+            header_miss = bank_header_mismatch_reason(
+                payload_meta.get("policy_fingerprint")
+                if (payload_meta and "policy_fingerprint" in payload_meta)
+                else metadata.get("policy_fingerprint"),
+                metadata=payload_meta,
+                expected_schema_version=expected_schema_version,
+                execution_profile_digest=execution_profile_digest,
+                kv_layout=kv_layout,
+                compute_mode=compute_mode,
+                strict_v3=strict_v3,
+            )
+            if header_miss is not None:
+                self._set_last_miss(header_miss)
+                return None
         tensor_blobs = dict(payload.get("tensor_blobs") or {})
 
         def tensor_path(name: str) -> Path:
@@ -3959,6 +5943,12 @@ class SessionBankColdTier:
                 prefix_restore_tokens=prefix_restore_tokens,
                 exact_restore_tokens=exact_restore_tokens,
                 min_restore_point=min_restore_point,
+                lookup_tokens=lookup_tokens,
+                defer_hit_accounting=defer_hit_accounting,
+                require_committed_mtp=require_committed_mtp,
+                require_suffix_token=require_suffix_token,
+                forbid_complete_full=forbid_complete_full,
+                decode_stream=decode_stream,
             )
         finally:
             staging.release()
@@ -3976,123 +5966,200 @@ class SessionBankColdTier:
         prefix_restore_tokens: int | None,
         exact_restore_tokens: int | None = None,
         min_restore_point: int,
+        lookup_tokens: tuple[int, ...] = (),
+        defer_hit_accounting: bool = False,
+        require_committed_mtp: bool = False,
+        require_suffix_token: bool = False,
+        forbid_complete_full: bool = False,
+        decode_stream: Any = None,
     ) -> ColdRestoreRecord | None:
         payload_spec = payload["payload_spec"]
+        if require_committed_mtp and payload_spec.get("mtp_history_snapshot") is None:
+            self._set_last_miss("ssd_missing_mtp_history")
+            return None
         partial_restore = (
             prefix_restore_tokens is not None
             and not require_exact_prefix
             and int(prefix_restore_tokens) > 0
         )
         exact_point_taken: int | None = None
+        capped_prefix_taken: int | None = None
+        complete_full_restore = False
         if partial_restore:
-            from mtplx.vision.splice import image_safe_restore_len
+            from mtplx.vision.splice import image_safe_restore_len, inside_image
 
             requested_prefix = int(prefix_restore_tokens)
             has_recurrent = bool(payload_spec.get("has_recurrent", False))
-            if not has_recurrent:
-                requested_prefix = image_safe_restore_len(
-                    token_ids, requested_prefix, reforwards_last_token=True
-                )
-                if requested_prefix < 2 or requested_prefix < int(min_restore_point):
+            # A complete stored SSD prefix strictly shorter than the incoming
+            # prompt (e.g. 314.9K / 229K entry extending into a longer prompt)
+            # carries its own final recurrent & KV state at len(token_ids).
+            # Keep equal-length retries (len(token_ids) == len(lookup_tokens))
+            # off this shortcut: eligible exact retries run on the exact path,
+            # while near-prefix callers need a suffix and must restore an
+            # interior checkpoint strictly below len(lookup_tokens).
+            max_requested = max(requested_prefix, int(exact_restore_tokens or 0))
+            is_complete_prefix = (
+                not forbid_complete_full
+                and bool(lookup_tokens)
+                and len(token_ids) > 0
+                and len(token_ids) < len(lookup_tokens)
+                and max_requested >= len(token_ids)
+                and _starts_with(lookup_tokens, token_ids)
+                and not inside_image(lookup_tokens, len(token_ids))
+            )
+            if is_complete_prefix:
+                if len(token_ids) < int(min_restore_point):
                     self._inc("prefix_restores_below_caller_floor")
                     self._set_last_miss("ssd_prefix_boundary_below_floor")
                     return None
-            boundary_prefix = _payload_boundary_at_or_below(
-                payload_spec, requested_prefix, token_ids=token_ids
-            )
-            if (
-                has_recurrent
-                and exact_restore_tokens is not None
-                and int(exact_restore_tokens) > requested_prefix
-            ):
-                # The lookup's token-exact point, taken only when this row
-                # holds a newer valid recurrent checkpoint (outside image
-                # spans) at or below it than at or below the block edge;
-                # otherwise the edge stands and the restore is unchanged.
-                exact_boundary = _payload_boundary_at_or_below(
-                    payload_spec, int(exact_restore_tokens), token_ids=token_ids
-                )
-                if exact_boundary is not None and (
-                    boundary_prefix is None or exact_boundary > boundary_prefix
-                ):
-                    requested_prefix = int(exact_restore_tokens)
-                    boundary_prefix = exact_boundary
-                    exact_point_taken = requested_prefix
-            if has_recurrent and boundary_prefix is None:
-                from mtplx.session_bank import _boundary_true_restore_enabled
-
-                if _boundary_true_restore_enabled():
-                    # A hybrid entry restores only at a stored recurrent
-                    # boundary at or below the match, tiny gaps included
-                    # (SessionBank.restore_entry_prefix_cache, since
-                    # 2026-09-08). With none, decoding the whole entry only
-                    # fed a candidate the restore refuses: on 2026-10-01 a
-                    # Pi turn sharing its tool definitions with a 131,735-
-                    # token conversation decoded that entry's 4.17 GB on
-                    # every attempt, and it stayed resident through the cold
-                    # prefill that followed, which the engine then refused.
-                    self._inc("prefix_restores_without_boundary")
-                    self._set_last_miss("ssd_prefix_no_recurrent_boundary")
-                    return None
-            if (
-                has_recurrent
-                and boundary_prefix is not None
-                and boundary_prefix < int(min_restore_point)
-            ):
-                # The restore would land below the lowest point the caller
-                # can use (the near lane's floor: its exact prefix in RAM or
-                # on SSD). The lane refused such a candidate only after this
-                # decode, as boundary_not_better.
-                self._inc("prefix_restores_below_caller_floor")
-                self._set_last_miss("ssd_prefix_boundary_below_floor")
-                return None
-            # Cache types whose metadata couples rolling state to their
-            # tensors must use the exact decoder plus trim; so does a hybrid
-            # entry without a boundary when boundary-true restores are off.
-            if (
-                (has_recurrent and boundary_prefix is None)
-                or not payload_supports_prefix_decode(payload_spec)
-            ):
+                if require_committed_mtp:
+                    hidden_spec = payload_spec.get("hidden")
+                    if not isinstance(hidden_spec, dict) or hidden_spec.get("kind") in (
+                        None,
+                        "none",
+                    ):
+                        self._set_last_miss("ssd_missing_mtp_generation_state")
+                        return None
+                complete_full_restore = True
                 decoded = decode_payload(
                     payload_spec,
                     read_tensor,
                     include_gdn_boundaries=include_gdn_boundaries,
+                    stream=decode_stream,
                 )
             else:
-                restore_point = (
-                    int(boundary_prefix)
-                    if boundary_prefix is not None
-                    else requested_prefix
-                )
-                # Non-boundary restores re-forward token N-1 for fresh
-                # logits; boundary restores resume directly at N.
-                cache_prefix_len = (
-                    restore_point
-                    if boundary_prefix is not None
-                    else restore_point - 1
-                )
-                mtp_history_prefix_len = None
-                mtp_spec = payload_spec.get("mtp_history_snapshot")
-                # A committed MTP cache holds prompt_ids[1:], so its useful
-                # prefix is exactly one token shorter than the target-cache
-                # boundary.  This is the 0.28 GiB tail of the user's observed
-                # restore: leave windowed or coupled layouts on the legacy
-                # full-decode-and-trim path, but never hydrate a long
-                # committed-history snapshot merely to trim it immediately.
                 if (
-                    mtp_spec is not None
-                    and str(metadata.get("mtp_history_policy") or "").lower()
-                    == "committed"
-                    and snapshot_supports_prefix_decode(mtp_spec)
+                    bool(lookup_tokens)
+                    and requested_prefix >= len(lookup_tokens)
+                    and (
+                        has_recurrent
+                        or require_suffix_token
+                        or len(token_ids) == len(lookup_tokens)
+                    )
                 ):
-                    mtp_history_prefix_len = max(0, restore_point - 1)
-                decoded = decode_payload_prefix(
+                    requested_prefix = image_safe_restore_len(
+                        lookup_tokens,
+                        len(lookup_tokens) - 1,
+                        reforwards_last_token=not has_recurrent,
+                    )
+                    if requested_prefix < 2 or requested_prefix < int(min_restore_point):
+                        self._inc("prefix_restores_below_caller_floor")
+                        self._set_last_miss("ssd_prefix_boundary_below_floor")
+                        return None
+                    capped_prefix_taken = requested_prefix
+                eff_exact_restore = exact_restore_tokens
+                if (
+                    eff_exact_restore is not None
+                    and bool(lookup_tokens)
+                    and int(eff_exact_restore) >= len(lookup_tokens)
+                    and (
+                        has_recurrent
+                        or require_suffix_token
+                        or len(token_ids) == len(lookup_tokens)
+                    )
+                ):
+                    capped_exact = image_safe_restore_len(
+                        lookup_tokens,
+                        len(lookup_tokens) - 1,
+                        reforwards_last_token=False,
+                    )
+                    eff_exact_restore = capped_exact if capped_exact > requested_prefix else None
+                if not has_recurrent:
+                    requested_prefix = image_safe_restore_len(
+                        token_ids, requested_prefix, reforwards_last_token=True
+                    )
+                    if requested_prefix < 2 or requested_prefix < int(min_restore_point):
+                        self._inc("prefix_restores_below_caller_floor")
+                        self._set_last_miss("ssd_prefix_boundary_below_floor")
+                        return None
+                boundary_prefix = _payload_boundary_at_or_below(
                     payload_spec,
-                    read_tensor,
-                    cache_prefix_len=max(0, cache_prefix_len),
-                    mtp_history_prefix_len=mtp_history_prefix_len,
-                    boundary_prefix_len=boundary_prefix,
+                    requested_prefix,
+                    token_ids=token_ids,
+                    require_hidden=require_committed_mtp,
                 )
+                if (
+                    has_recurrent
+                    and eff_exact_restore is not None
+                    and int(eff_exact_restore) > requested_prefix
+                ):
+                    # The lookup's token-exact point, taken only when this row
+                    # holds a newer valid recurrent checkpoint (outside image
+                    # spans) at or below it than at or below the block edge;
+                    # otherwise the edge stands and the restore is unchanged.
+                    exact_boundary = _payload_boundary_at_or_below(
+                        payload_spec,
+                        int(eff_exact_restore),
+                        token_ids=token_ids,
+                        require_hidden=require_committed_mtp,
+                    )
+                    if exact_boundary is not None and (
+                        boundary_prefix is None or exact_boundary > boundary_prefix
+                    ):
+                        requested_prefix = int(eff_exact_restore)
+                        boundary_prefix = exact_boundary
+                        exact_point_taken = requested_prefix
+                if has_recurrent and boundary_prefix is None:
+                    from mtplx.session_bank import _boundary_true_restore_enabled
+
+                    if _boundary_true_restore_enabled():
+                        self._inc("prefix_restores_without_boundary")
+                        self._set_last_miss("ssd_prefix_no_recurrent_boundary")
+                        return None
+                if (
+                    has_recurrent
+                    and boundary_prefix is not None
+                    and boundary_prefix < int(min_restore_point)
+                ):
+                    self._inc("prefix_restores_below_caller_floor")
+                    self._set_last_miss("ssd_prefix_boundary_below_floor")
+                    return None
+                # Cache types whose metadata couples rolling state to their
+                # tensors must use the exact decoder plus trim; so does a hybrid
+                # entry without a boundary when boundary-true restores are off.
+                if (
+                    (has_recurrent and boundary_prefix is None)
+                    or not payload_supports_prefix_decode(payload_spec)
+                ):
+                    if forbid_complete_full:
+                        self._set_last_miss("ssd_rejected_exact_no_interior_boundary")
+                        return None
+                    decoded = decode_payload(
+                        payload_spec,
+                        read_tensor,
+                        include_gdn_boundaries=include_gdn_boundaries,
+                        stream=decode_stream,
+                    )
+                else:
+                    restore_point = (
+                        int(boundary_prefix)
+                        if boundary_prefix is not None
+                        else requested_prefix
+                    )
+                    # Non-boundary restores re-forward token N-1 for fresh
+                    # logits; boundary restores resume directly at N.
+                    cache_prefix_len = (
+                        restore_point
+                        if boundary_prefix is not None
+                        else restore_point - 1
+                    )
+                    mtp_history_prefix_len = None
+                    mtp_spec = payload_spec.get("mtp_history_snapshot")
+                    if (
+                        mtp_spec is not None
+                        and str(metadata.get("mtp_history_policy") or "").lower()
+                        == "committed"
+                        and snapshot_supports_prefix_decode(mtp_spec)
+                    ):
+                        mtp_history_prefix_len = max(0, restore_point - 1)
+                    decoded = decode_payload_prefix(
+                        payload_spec,
+                        read_tensor,
+                        cache_prefix_len=max(0, cache_prefix_len),
+                        mtp_history_prefix_len=mtp_history_prefix_len,
+                        boundary_prefix_len=boundary_prefix,
+                        stream=decode_stream,
+                    )
         else:
             # Exact-prefix restores never rewind below the stored boundary, so
             # the interior snapshots are decoded lazily as before.
@@ -4100,15 +6167,14 @@ class SessionBankColdTier:
                 payload_spec,
                 read_tensor,
                 include_gdn_boundaries=include_gdn_boundaries,
+                stream=decode_stream,
             )
         restore_s = time.perf_counter() - started_s
-        self._inc("restore_hits")
-        if exact_point_taken is not None:
-            self._inc("prefix_restores_at_exact_point")
-        with self._stats_lock:
-            self._stats["last_restore_s"] = time.time()
-            self._stats["last_miss_reason"] = None
-        self._touch_entry(str(metadata["entry_id"]))
+        if not defer_hit_accounting:
+            self.record_accepted_restore(
+                str(metadata["entry_id"]),
+                exact_point_taken=exact_point_taken is not None,
+            )
         logger.info(
             "SessionBank SSD restored entry_id=%s prefix_len=%d restore_s=%.4f",
             metadata["entry_id"],
@@ -4116,10 +6182,28 @@ class SessionBankColdTier:
             restore_s,
         )
         metadata["capabilities"] = json.loads(str(metadata.get("capabilities_json") or "[]"))
-        metadata["block_hashes"] = json.loads(str(metadata.get("block_hashes_json") or "[]"))
+        if "block_hashes_json" in metadata:
+            metadata["block_hashes"] = json.loads(str(metadata.get("block_hashes_json") or "[]"))
+        else:
+            payload_meta_bh = (
+                (payload.get("metadata") or {}).get("block_hashes")
+                if isinstance(payload.get("metadata"), dict)
+                else None
+            )
+            if isinstance(payload_meta_bh, list):
+                metadata["block_hashes"] = list(payload_meta_bh)
+            else:
+                with self._connect() as conn:
+                    bh_row = conn.execute(
+                        "SELECT block_hashes_json FROM entries WHERE entry_id = ?",
+                        (str(metadata["entry_id"]),),
+                    ).fetchone()
+                metadata["block_hashes"] = (
+                    json.loads(str(bh_row[0] or "[]")) if bh_row is not None else []
+                )
         boundary_loader = (
             None
-            if include_gdn_boundaries or partial_restore
+            if include_gdn_boundaries or (partial_restore and not complete_full_restore)
             else (
                 lambda should_abort=None: decode_gdn_boundaries(
                     payload_spec, read_tensor, should_abort=should_abort
@@ -4145,14 +6229,27 @@ class SessionBankColdTier:
             mtp_history_snapshot_prefix_len=(
                 decoded.mtp_history_snapshot_prefix_len
             ),
-            prefix_restore_tokens=exact_point_taken,
+            prefix_restore_tokens=(
+                len(token_ids)
+                if complete_full_restore
+                else (
+                    exact_point_taken
+                    if exact_point_taken is not None
+                    else capped_prefix_taken
+                )
+            ),
             pinned_boundary_positions=tuple(
                 getattr(decoded, "pinned_boundary_positions", ()) or ()
+            ),
+            rotatable_pinned_positions=tuple(
+                getattr(decoded, "rotatable_pinned_positions", ()) or ()
             ),
             pinned_preamble=bool(getattr(decoded, "pinned_preamble", False)),
             boundary_aux_state=dict(
                 getattr(decoded, "boundary_aux_state", None) or {}
             ),
+            hit_accounting_deferred=bool(defer_hit_accounting),
+            exact_point_taken=exact_point_taken is not None,
         )
 
     @staticmethod
@@ -4216,9 +6313,169 @@ class SessionBankColdTier:
             )
         return compatible
 
+    def _close_manifest_observer_locked(self) -> None:
+        conn = self._manifest_observer_conn
+        self._manifest_observer_conn = None
+        self._manifest_observer_dev = None
+        self._manifest_observer_ino = None
+        self._manifest_observer_epoch += 1
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _close_manifest_observer(self, *, clear_cache: bool = True) -> None:
+        with self._manifest_observer_lock:
+            self._close_manifest_observer_locked()
+        if clear_cache:
+            with self._manifest_meta_lock:
+                self._manifest_meta_sig = None
+                self._manifest_meta_by_model = {}
+
+    def _ensure_manifest_observer_locked(
+        self, st_dev: int, st_ino: int
+    ) -> sqlite3.Connection | None:
+        conn = self._manifest_observer_conn
+        if (
+            conn is not None
+            and self._manifest_observer_dev == st_dev
+            and self._manifest_observer_ino == st_ino
+        ):
+            return conn
+        self._close_manifest_observer_locked()
+        p = str(self._manifest_path)
+        new_conn = sqlite3.connect(
+            p,
+            timeout=30.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        try:
+            new_conn.row_factory = sqlite3.Row
+            new_conn.execute("PRAGMA query_only = ON")
+            st_after = os.stat(p)
+        except (OSError, sqlite3.Error):
+            try:
+                new_conn.close()
+            except Exception:
+                pass
+            return None
+        if int(st_after.st_dev) != st_dev or int(st_after.st_ino) != st_ino:
+            try:
+                new_conn.close()
+            except Exception:
+                pass
+            return None
+        self._manifest_observer_conn = new_conn
+        self._manifest_observer_dev = st_dev
+        self._manifest_observer_ino = st_ino
+        self._manifest_observer_epoch += 1
+        return new_conn
+
+    def _manifest_file_signature(self) -> tuple[Any, ...]:
+        """Fast (~3 us) lock-safe coherence signature via retained SQLite PRAGMA data_version."""
+        p = str(self._manifest_path)
+        with self._manifest_observer_lock:
+            try:
+                st = os.stat(p)
+            except OSError:
+                if self._manifest_observer_conn is not None:
+                    self._close_manifest_observer_locked()
+                return (None,)
+            st_dev = int(st.st_dev)
+            st_ino = int(st.st_ino)
+            try:
+                conn = self._ensure_manifest_observer_locked(st_dev, st_ino)
+                if conn is None:
+                    return (None,)
+                row = conn.execute("PRAGMA data_version").fetchone()
+                if row is None:
+                    return (None,)
+                data_version = int(row[0])
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "locked" not in msg and "busy" not in msg:
+                    self._close_manifest_observer_locked()
+                return (None,)
+            except sqlite3.Error:
+                self._close_manifest_observer_locked()
+                return (None,)
+            return (
+                int(self._store_generation),
+                int(self._manifest_observer_epoch),
+                st_dev,
+                st_ino,
+                data_version,
+            )
+
+    def _fetch_manifest_meta_rows(self) -> list[sqlite3.Row]:
+        sql = (
+            f"SELECT {_CANDIDATE_META_COLUMNS} FROM entries "
+            "ORDER BY prefix_len DESC, last_access_s DESC"
+        )
+        p = str(self._manifest_path)
+        with self._manifest_observer_lock:
+            try:
+                st = os.stat(p)
+                conn = self._ensure_manifest_observer_locked(int(st.st_dev), int(st.st_ino))
+            except (OSError, sqlite3.Error):
+                conn = None
+            if conn is not None:
+                try:
+                    return conn.execute(sql).fetchall()
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if "locked" not in msg and "busy" not in msg:
+                        self._close_manifest_observer_locked()
+                    raise
+                except sqlite3.Error:
+                    self._close_manifest_observer_locked()
+                    raise
+        with closing(self._connect()) as conn:
+            return conn.execute(sql).fetchall()
+
+    def _manifest_rows_for_model(
+        self, *, model_path: str, mtp_enabled: bool
+    ) -> tuple[dict[str, Any], ...]:
+        """Return lightweight cached metadata rows for ``(model_path, mtp_enabled)``."""
+        key = (str(model_path), 1 if mtp_enabled else 0)
+        sig = self._manifest_file_signature()
+        with self._manifest_meta_lock:
+            if sig != (None,) and self._manifest_meta_sig == sig:
+                return self._manifest_meta_by_model.get(key, ())
+        raw_rows = self._fetch_manifest_meta_rows()
+        base_dir_str = str(self.base_dir)
+        by_model: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        for r in raw_rows:
+            d = dict(r)
+            d["_payload_path"] = os.path.join(
+                base_dir_str, str(d["entry_dir"]), "payload.json"
+            )
+            mk = (str(d["model_path"]), int(d["mtp_enabled"]))
+            by_model.setdefault(mk, []).append(d)
+        frozen: dict[tuple[str, int], tuple[dict[str, Any], ...]] = {
+            mk: tuple(items) for mk, items in by_model.items()
+        }
+        sig_after = self._manifest_file_signature()
+        if sig_after != (None,) and sig_after == sig:
+            with self._manifest_meta_lock:
+                cur_sig = self._manifest_meta_sig
+                if cur_sig is None or (
+                    sig_after[0] >= cur_sig[0]
+                    and sig_after[1] >= cur_sig[1]
+                    and (
+                        sig_after[:2] > cur_sig[:2]
+                        or (cur_sig[:4] == sig_after[:4] and sig_after[4] >= cur_sig[4])
+                    )
+                ):
+                    self._manifest_meta_sig = sig_after
+                    self._manifest_meta_by_model = frozen
+        return frozen.get(key, ())
+
     def _candidate_rows(
         self,
-        tokens: tuple[int, ...],
+        tokens: array | tuple[int, ...] | Sequence[int],
         *,
         model_path: str,
         mtp_enabled: bool,
@@ -4228,31 +6485,38 @@ class SessionBankColdTier:
         draft_head_identity: str | None,
         policy_fingerprint: str | None,
         trunk_fingerprint: str | None = None,
-    ) -> list[sqlite3.Row]:
-        query = [
-            "SELECT * FROM entries WHERE model_path = ?",
-            "AND mtp_enabled = ?",
-            "AND prefix_len <= ?",
+        min_prefix_len: int = 0,
+    ) -> list[Any]:
+        max_len = len(tokens)
+        min_len = int(min_prefix_len)
+        hv = str(hidden_variant) if hidden_variant is not None else None
+        th = str(template_hash) if template_hash is not None else None
+        dhi = (
+            str(draft_head_identity)
+            if (trunk_fingerprint is None and draft_head_identity is not None)
+            else None
+        )
+        pfp = (
+            str(policy_fingerprint)
+            if (
+                trunk_fingerprint is None
+                and policy_fingerprint is not None
+                and not _has_decode_only_fp_keys(policy_fingerprint)
+            )
+            else None
+        )
+        rows = [
+            r
+            for r in self._manifest_rows_for_model(
+                model_path=model_path, mtp_enabled=mtp_enabled
+            )
+            if int(r["prefix_len"]) <= max_len
+            and (min_len <= 0 or int(r["prefix_len"]) >= min_len)
+            and (hv is None or r["hidden_variant"] == hv)
+            and (th is None or r["template_hash"] == th)
+            and (dhi is None or r["draft_head_identity"] == dhi)
+            and (pfp is None or r["policy_fingerprint"] == pfp)
         ]
-        params: list[Any] = [str(model_path), 1 if mtp_enabled else 0, len(tokens)]
-        if hidden_variant is not None:
-            query.append("AND hidden_variant = ?")
-            params.append(str(hidden_variant))
-        if template_hash is not None:
-            query.append("AND template_hash = ?")
-            params.append(str(template_hash))
-        if trunk_fingerprint is None:
-            if draft_head_identity is not None:
-                query.append("AND draft_head_identity = ?")
-                params.append(str(draft_head_identity))
-            if policy_fingerprint is not None and not _has_decode_only_fp_keys(
-                policy_fingerprint
-            ):
-                query.append("AND policy_fingerprint = ?")
-                params.append(str(policy_fingerprint))
-        query.append("ORDER BY prefix_len DESC, last_access_s DESC")
-        with self._connect() as conn:
-            rows = list(conn.execute(" ".join(query), params).fetchall())
         return self._filter_rows_by_identity(
             rows,
             mtp_history_policy=mtp_history_policy,
@@ -4261,7 +6525,12 @@ class SessionBankColdTier:
             trunk_fingerprint=trunk_fingerprint,
         )
 
-    def _row_token_ids(self, row: sqlite3.Row) -> array | tuple[int, ...]:
+    def _row_token_ids(
+        self,
+        row: sqlite3.Row,
+        *,
+        conn_box: list[sqlite3.Connection | None] | None = None,
+    ) -> array | tuple[int, ...]:
         """Token ids of a manifest row, parsed once per (entry_id, token_hash).
 
         Held as an ``array('I')`` (4 bytes per id; a tuple of ints costs about
@@ -4276,7 +6545,35 @@ class SessionBankColdTier:
             hit = self._row_tokens_memo.get(entry_id)
             if hit is not None and hit[0] == token_hash:
                 return hit[1]
-        tokens = _token_array(json.loads(str(row["token_ids_json"])))
+        if "token_ids_json" in row.keys():
+            raw_json = row["token_ids_json"]
+        else:
+            conn = conn_box[0] if conn_box is not None else None
+            if conn is None:
+                conn = self._connect()
+                if conn_box is not None:
+                    conn_box[0] = conn
+                    fetched = conn.execute(
+                        "SELECT token_ids_json FROM entries WHERE entry_id = ?",
+                        (entry_id,),
+                    ).fetchone()
+                else:
+                    try:
+                        fetched = conn.execute(
+                            "SELECT token_ids_json FROM entries WHERE entry_id = ?",
+                            (entry_id,),
+                        ).fetchone()
+                    finally:
+                        conn.close()
+            else:
+                fetched = conn.execute(
+                    "SELECT token_ids_json FROM entries WHERE entry_id = ?",
+                    (entry_id,),
+                ).fetchone()
+            if fetched is None:
+                return ()
+            raw_json = fetched[0]
+        tokens = _token_array(json.loads(str(raw_json)))
         with self._row_tokens_memo_lock:
             old = self._row_tokens_memo.pop(entry_id, None)
             if old is not None:
@@ -4287,10 +6584,171 @@ class SessionBankColdTier:
         return tokens
 
     def _forget_row_tokens(self, entry_id: str) -> None:
+        eid = str(entry_id)
         with self._row_tokens_memo_lock:
-            old = self._row_tokens_memo.pop(str(entry_id), None)
+            old = self._row_tokens_memo.pop(eid, None)
             if old is not None:
                 self._row_tokens_memo_tokens -= len(old[1])
+        self._forget_boundary_index(eid)
+        with self._manifest_meta_lock:
+            self._manifest_meta_sig = None
+
+    def _forget_boundary_index(self, entry_id: str) -> None:
+        eid = str(entry_id)
+        with self._boundary_index_lock:
+            stale_keys = [k for k in self._boundary_index_cache if k[0] == eid]
+            for k in stale_keys:
+                self._boundary_index_cache.pop(k, None)
+
+    def _store_boundary_index(
+        self,
+        entry_id: str,
+        mtime_ns: int,
+        value: tuple[bool, tuple[int, ...], tuple[int, ...], bool],
+    ) -> None:
+        eid = str(entry_id)
+        key = (eid, int(mtime_ns))
+        with self._boundary_index_lock:
+            stale_keys = [k for k in self._boundary_index_cache if k[0] == eid and k != key]
+            for k in stale_keys:
+                self._boundary_index_cache.pop(k, None)
+            self._boundary_index_cache[key] = value
+            self._boundary_index_cache.move_to_end(key)
+            while len(self._boundary_index_cache) > self._boundary_index_cache_max:
+                self._boundary_index_cache.popitem(last=False)
+
+    def _row_boundary_index(
+        self,
+        row: sqlite3.Row,
+        *,
+        expected_schema_version: int | None,
+        execution_profile_digest: str | None,
+        kv_layout: str | None,
+        compute_mode: str | None,
+        eff_strict_v3: bool,
+        require_hidden: bool = False,
+        allow_disk_read: bool = True,
+    ) -> tuple[bool, tuple[int, ...], tuple[int, ...], bool] | None:
+        """Return ``(has_recurrent, all_boundaries, hidden_boundaries, has_mtp_history)``
+        without opening ``payload.json`` when indexed in memory or ``manifest.sqlite``.
+
+        Legacy rows missing manifest columns (or rows whose ``payload.json`` mtime
+        changed on disk) read ``payload.json`` once, cache under ``(entry_id, mtime_ns)``,
+        and lazily backfill ``manifest.sqlite``.
+        """
+        from mtplx.session_bank import bank_header_mismatch_reason
+
+        entry_id = str(row["entry_id"])
+        payload_path_str = (
+            row.get("_payload_path") if isinstance(row, dict) else None
+        ) or os.path.join(
+            str(self.base_dir), str(row["entry_dir"]), "payload.json"
+        )
+        try:
+            st = os.stat(payload_path_str)
+        except OSError:
+            return None
+        if not stat_mod.S_ISREG(st.st_mode):
+            return None
+        mtime_ns = int(st.st_mtime_ns)
+        cache_key = (entry_id, mtime_ns)
+        with self._boundary_index_lock:
+            hit = self._boundary_index_cache.get(cache_key)
+            if hit is not None:
+                self._boundary_index_cache.move_to_end(cache_key)
+                return hit
+
+        row_keys = set(row.keys())
+        pos_json = row["gdn_boundary_positions_json"] if "gdn_boundary_positions_json" in row_keys else None
+        hid_json = (
+            row["gdn_boundary_hidden_positions_json"]
+            if "gdn_boundary_hidden_positions_json" in row_keys
+            else None
+        )
+        has_rec_raw = row["has_recurrent"] if "has_recurrent" in row_keys else None
+        stored_mtime = row["payload_mtime_ns"] if "payload_mtime_ns" in row_keys else None
+        mtime_matches = stored_mtime is None or int(stored_mtime) == mtime_ns
+        if (
+            pos_json is not None
+            and has_rec_raw is not None
+            and mtime_matches
+            and (not require_hidden or hid_json is not None)
+        ):
+            try:
+                all_pos = tuple(sorted({int(x) for x in json.loads(str(pos_json)) if int(x) > 0}))
+                hid_pos = (
+                    tuple(sorted({int(x) for x in json.loads(str(hid_json)) if int(x) > 0}))
+                    if hid_json is not None
+                    else ()
+                )
+            except (TypeError, ValueError):
+                all_pos = None  # type: ignore[assignment]
+                hid_pos = ()
+            if all_pos is not None:
+                has_rec = bool(int(has_rec_raw))
+                has_mtp = row["mtp_snapshot_epoch"] is not None
+                val = (has_rec, all_pos, hid_pos, has_mtp)
+                self._store_boundary_index(entry_id, mtime_ns, val)
+                return val
+
+        if not allow_disk_read:
+            return None
+
+        # Legacy or externally modified row: read payload.json once and backfill manifest.sqlite.
+        try:
+            payload = json.loads(Path(payload_path_str).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        payload_meta = (
+            payload.get("metadata")
+            if isinstance(payload.get("metadata"), dict)
+            else None
+        )
+        if (
+            bank_header_mismatch_reason(
+                payload_meta.get("policy_fingerprint")
+                if (payload_meta and "policy_fingerprint" in payload_meta)
+                else row["policy_fingerprint"],
+                metadata=payload_meta,
+                expected_schema_version=expected_schema_version,
+                execution_profile_digest=execution_profile_digest,
+                kv_layout=kv_layout,
+                compute_mode=compute_mode,
+                strict_v3=eff_strict_v3,
+            )
+            is not None
+        ):
+            return None
+        payload_spec = payload.get("payload_spec")
+        if not isinstance(payload_spec, dict) or not isinstance(
+            payload_spec.get("cache_snapshot"), dict
+        ):
+            return None
+        has_rec = bool(payload_spec.get("has_recurrent", False))
+        all_pos_list, hid_pos_list = _extract_gdn_boundary_positions_from_payload_spec(payload_spec)
+        has_mtp = payload_spec.get("mtp_history_snapshot") is not None
+        val = (has_rec, tuple(all_pos_list), tuple(hid_pos_list), has_mtp)
+        self._store_boundary_index(entry_id, mtime_ns, val)
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE entries SET has_recurrent = ?, "
+                    "gdn_boundary_positions_json = ?, "
+                    "gdn_boundary_hidden_positions_json = ?, "
+                    "payload_mtime_ns = ? WHERE entry_id = ?",
+                    (
+                        1 if has_rec else 0,
+                        json.dumps(all_pos_list, separators=(",", ":")),
+                        json.dumps(hid_pos_list, separators=(",", ":")),
+                        mtime_ns,
+                        entry_id,
+                    ),
+                )
+        except sqlite3.Error:
+            pass
+        return val
 
     def _candidate_rows_for_prefix_boundary(
         self,
@@ -4305,36 +6763,37 @@ class SessionBankColdTier:
         trunk_fingerprint: str | None = None,
         min_prefix_len: int = 0,
         max_prefix_len: int | None = None,
-    ) -> list[sqlite3.Row]:
-        query = [
-            "SELECT * FROM entries WHERE model_path = ?",
-            "AND mtp_enabled = ?",
+    ) -> list[Any]:
+        min_len = int(min_prefix_len)
+        max_len = int(max_prefix_len) if max_prefix_len is not None else None
+        hv = str(hidden_variant) if hidden_variant is not None else None
+        th = str(template_hash) if template_hash is not None else None
+        dhi = (
+            str(draft_head_identity)
+            if (trunk_fingerprint is None and draft_head_identity is not None)
+            else None
+        )
+        pfp = (
+            str(policy_fingerprint)
+            if (
+                trunk_fingerprint is None
+                and policy_fingerprint is not None
+                and not _has_decode_only_fp_keys(policy_fingerprint)
+            )
+            else None
+        )
+        rows = [
+            r
+            for r in self._manifest_rows_for_model(
+                model_path=model_path, mtp_enabled=mtp_enabled
+            )
+            if (min_len <= 0 or int(r["prefix_len"]) >= min_len)
+            and (max_len is None or int(r["prefix_len"]) <= max_len)
+            and (hv is None or r["hidden_variant"] == hv)
+            and (th is None or r["template_hash"] == th)
+            and (dhi is None or r["draft_head_identity"] == dhi)
+            and (pfp is None or r["policy_fingerprint"] == pfp)
         ]
-        params: list[Any] = [str(model_path), 1 if mtp_enabled else 0]
-        if min_prefix_len > 0:
-            query.append("AND prefix_len >= ?")
-            params.append(int(min_prefix_len))
-        if max_prefix_len is not None:
-            query.append("AND prefix_len <= ?")
-            params.append(int(max_prefix_len))
-        if hidden_variant is not None:
-            query.append("AND hidden_variant = ?")
-            params.append(str(hidden_variant))
-        if template_hash is not None:
-            query.append("AND template_hash = ?")
-            params.append(str(template_hash))
-        if trunk_fingerprint is None:
-            if draft_head_identity is not None:
-                query.append("AND draft_head_identity = ?")
-                params.append(str(draft_head_identity))
-            if policy_fingerprint is not None and not _has_decode_only_fp_keys(
-                policy_fingerprint
-            ):
-                query.append("AND policy_fingerprint = ?")
-                params.append(str(policy_fingerprint))
-        query.append("ORDER BY prefix_len DESC, last_access_s DESC")
-        with self._connect() as conn:
-            rows = list(conn.execute(" ".join(query), params).fetchall())
         return self._filter_rows_by_identity(
             rows,
             mtp_history_policy=mtp_history_policy,
@@ -4377,7 +6836,11 @@ class SessionBankColdTier:
                     created_at_s REAL NOT NULL,
                     last_access_s REAL NOT NULL,
                     hits INTEGER NOT NULL DEFAULT 0,
-                    format_version INTEGER NOT NULL
+                    format_version INTEGER NOT NULL,
+                    has_recurrent INTEGER,
+                    gdn_boundary_positions_json TEXT,
+                    gdn_boundary_hidden_positions_json TEXT,
+                    payload_mtime_ns INTEGER
                 )
                 """
             )
@@ -4390,6 +6853,10 @@ class SessionBankColdTier:
             self._ensure_column(conn, "entries", "logical_nbytes", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "entries", "physical_nbytes", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "entries", "deduped_nbytes", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "entries", "has_recurrent", "INTEGER")
+            self._ensure_column(conn, "entries", "gdn_boundary_positions_json", "TEXT")
+            self._ensure_column(conn, "entries", "gdn_boundary_hidden_positions_json", "TEXT")
+            self._ensure_column(conn, "entries", "payload_mtime_ns", "INTEGER")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_entries_token_hash "
                 "ON entries(token_hash)"
@@ -4500,8 +6967,9 @@ class SessionBankColdTier:
         )
         return now - float(cached.get("disk_usage_last_scan_s", 0.0) or 0.0) >= interval
 
-    def _ensure_disk_usage_snapshot(self) -> None:
-        """Cold start only: take the first snapshot synchronously (off-lock).
+    def _ensure_disk_usage_snapshot(self, *, inline: bool = True) -> None:
+        """Cold start only: take the first snapshot (synchronously on background
+        writer thread, asynchronously on the model-owner thread when ``inline=False``).
 
         Later writes reuse the snapshot; if a background scan is already
         running the caller proceeds on manifest bytes alone rather than
@@ -4509,6 +6977,9 @@ class SessionBankColdTier:
         """
         with self._disk_usage_lock:
             if self._disk_usage_cache is not None or self._disk_usage_scan_running:
+                return
+            if not inline:
+                self._start_disk_usage_scan_locked()
                 return
             self._disk_usage_scan_running = True
         try:
@@ -4672,7 +7143,18 @@ class SessionBankColdTier:
                 self._disk_usage_cache["disk_usage_stale"] = True
 
     def _insert_manifest(self, metadata: dict[str, Any]) -> None:
-        self._forget_row_tokens(str(metadata["entry_id"]))
+        entry_id = str(metadata["entry_id"])
+        self._forget_row_tokens(entry_id)
+        has_rec = bool(metadata.get("has_recurrent", False))
+        all_bpos = sorted({int(x) for x in (metadata.get("gdn_boundary_positions") or ()) if int(x) > 0})
+        hid_bpos = sorted(
+            {int(x) for x in (metadata.get("gdn_boundary_hidden_positions") or ()) if int(x) > 0}
+        )
+        payload_mtime_ns = (
+            int(metadata["payload_mtime_ns"])
+            if metadata.get("payload_mtime_ns") is not None
+            else None
+        )
         with self._connect() as conn:
             conn.execute(
                 """
@@ -4684,11 +7166,13 @@ class SessionBankColdTier:
                     session_id, snapshot_epoch, mtp_snapshot_epoch, capabilities_json,
                     block_size, block_hashes_json, entry_dir, nbytes,
                     logical_nbytes, physical_nbytes, deduped_nbytes,
-                    created_at_s, last_access_s, hits, format_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at_s, last_access_s, hits, format_version,
+                    has_recurrent, gdn_boundary_positions_json,
+                    gdn_boundary_hidden_positions_json, payload_mtime_ns
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    metadata["entry_id"],
+                    entry_id,
                     metadata["token_hash"],
                     int(metadata["prefix_len"]),
                     json.dumps(metadata["token_ids"], separators=(",", ":")),
@@ -4715,15 +7199,36 @@ class SessionBankColdTier:
                     time.time(),
                     0,
                     COLD_TIER_FORMAT_VERSION,
+                    1 if has_rec else 0,
+                    json.dumps(all_bpos, separators=(",", ":")),
+                    json.dumps(hid_bpos, separators=(",", ":")),
+                    payload_mtime_ns,
+                ),
+            )
+        if payload_mtime_ns is not None:
+            self._store_boundary_index(
+                entry_id,
+                payload_mtime_ns,
+                (
+                    has_rec,
+                    tuple(all_bpos),
+                    tuple(hid_bpos),
+                    metadata.get("mtp_snapshot_epoch") is not None,
                 ),
             )
 
-    def _touch_entry(self, entry_id: str) -> None:
+    def _touch_entry(self, entry_id: str, *, bump_hits: bool = True) -> None:
         with self._connect() as conn:
-            conn.execute(
-                "UPDATE entries SET last_access_s = ?, hits = hits + 1 WHERE entry_id = ?",
-                (time.time(), entry_id),
-            )
+            if bump_hits:
+                conn.execute(
+                    "UPDATE entries SET last_access_s = ?, hits = hits + 1 WHERE entry_id = ?",
+                    (time.time(), entry_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE entries SET last_access_s = ? WHERE entry_id = ?",
+                    (time.time(), entry_id),
+                )
 
     def _inc(self, key: str, amount: int = 1) -> None:
         with self._stats_lock:

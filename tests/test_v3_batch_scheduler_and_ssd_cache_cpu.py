@@ -282,6 +282,7 @@ def test_p0_2_batch_prefill_chunk_width_clamping_and_tail_coalescing(monkeypatch
         prompt_chunk_rows=lambda _n: 512,
         prefill_working_bytes=lambda rows: (low_working_seen.append(int(rows)) or int(rows) * 1024),
         forward_ar=lambda *a, **k: None,
+        drafter=None,
     )
     width, explicit, max_exec = resolve_inkling_batch_prefill_chunk(rt_low, 4096)
     assert (width, explicit, max_exec) == (512, True, 512)
@@ -299,6 +300,7 @@ def test_p0_2_batch_prefill_chunk_width_clamping_and_tail_coalescing(monkeypatch
         return SimpleNamespace(
             trunk_cache=[],
             logits=mx.zeros((1, 1, 16), dtype=mx.float32),
+            hidden=None,
             prompt_eval_time_s=0.001,
             cached_tokens=0,
             suffix_tokens=len(pids),
@@ -363,6 +365,7 @@ def test_p0_2_batch_prefill_chunk_width_clamping_and_tail_coalescing(monkeypatch
         prompt_chunk_rows=lambda _n: 2048,
         prefill_working_bytes=lambda rows: (roomy_working_seen.append(int(rows)) or int(rows) * 1024),
         forward_ar=lambda *a, **k: None,
+        drafter=None,
     )
     w_r, exp_r, max_r = resolve_inkling_batch_prefill_chunk(rt_roomy, 2312)
     assert (w_r, exp_r, max_r) == (2048, False, 2311)

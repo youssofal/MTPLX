@@ -343,6 +343,54 @@ class SymInt8KVBank:
         self.v_sc = mx.concatenate([self.v_sc[:, :keep], zero_sc], axis=1)
         return True
 
+    def with_capacity(
+        self,
+        target_capacity: int,
+        *,
+        valid_len: int | None = None,
+    ) -> SymInt8KVBank:
+        """Return a ``SymInt8KVBank`` holding at least ``valid_len`` rows in exact ``target_capacity``.
+
+        Zero-copy when ``target_capacity == self.capacity`` and no tail truncation is
+        requested; pads once with zeros when growing to a larger bucket capacity.
+        """
+        cap = int(target_capacity)
+        cur = self.capacity
+        keep = cur if valid_len is None else max(0, min(int(valid_len), cur))
+        if cap < keep:
+            raise ValueError(
+                f"target_capacity ({cap}) must be >= valid_len ({keep})"
+            )
+        if cap == cur and keep == cur:
+            return SymInt8KVBank(
+                self.k_i8,
+                self.k_sc,
+                self.v_i8,
+                self.v_sc,
+                step=self.step,
+            )
+        hkv, d = self.hkv, self.head_dim
+        if keep == 0:
+            return SymInt8KVBank.empty(hkv, cap, d, step=self.step)
+        if cap == keep:
+            return SymInt8KVBank(
+                self.k_i8[:, :keep, :],
+                self.k_sc[:, :keep],
+                self.v_i8[:, :keep, :],
+                self.v_sc[:, :keep],
+                step=self.step,
+            )
+        pad = cap - keep
+        zero_i8 = mx.zeros((hkv, pad, d), dtype=mx.int8)
+        zero_sc = mx.zeros((hkv, pad), dtype=mx.float32)
+        return SymInt8KVBank(
+            mx.concatenate([self.k_i8[:, :keep, :], zero_i8], axis=1),
+            mx.concatenate([self.k_sc[:, :keep], zero_sc], axis=1),
+            mx.concatenate([self.v_i8[:, :keep, :], zero_i8], axis=1),
+            mx.concatenate([self.v_sc[:, :keep], zero_sc], axis=1),
+            step=self.step,
+        )
+
     def append(
         self,
         k_new: mx.array,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Callable
@@ -128,6 +129,60 @@ class AdmissionPolicy:
 # This is an allocation quantum, never an answer limit.
 QWEN4_GROWTH_ROWS = 4096
 QWEN4_SOLO_GROWTH_ROWS = 16_384
+QWEN4_PAGED_POOL_STEP = 64
+QWEN4_AR_BATCH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64)
+
+
+def qwen4_ar_bucket_lanes(n: int) -> int:
+    """Compiled bucket width matching ``qwen4_mtp.ar_batch_bucket``."""
+    n_i = max(1, int(n))
+    for bucket in QWEN4_AR_BATCH_BUCKETS:
+        if n_i <= bucket:
+            return bucket
+    return n_i
+
+
+def qwen4_slot_native_ar_sampler_eligible(slot: Any) -> bool:
+    """True when ``slot`` can run in a native batched AR cohort without sampler isolation.
+
+    Mirrors ``_Qwen4BatchedExecutionDriver._is_gpu_batched_sampleable`` plus the
+    remaining-token guard so admission and pre-merge join pricing never count a
+    grammar- or penalty-isolated slot toward ``ar_cutoff_batch``.
+    """
+    if bool(getattr(slot, "has_grammar", False)):
+        return False
+    meta = getattr(slot, "metadata", None)
+    if isinstance(meta, Mapping):
+        if meta.get("grammar") is not None:
+            return False
+        sampler = meta.get("sampler")
+        if sampler is not None:
+            if float(getattr(sampler, "presence_penalty", 0.0) or 0.0) != 0.0:
+                return False
+            if float(getattr(sampler, "frequency_penalty", 0.0) or 0.0) != 0.0:
+                return False
+            if float(getattr(sampler, "repetition_penalty", 1.0) or 1.0) != 1.0:
+                return False
+            if getattr(sampler, "logit_bias", ()) or ():
+                return False
+    max_tok = getattr(slot, "max_tokens", None)
+    if max_tok is not None:
+        tok_gen = int(getattr(slot, "tokens_generated", 0) or 0)
+        if int(max_tok) - tok_gen < 1:
+            return False
+    return True
+
+
+def qwen4_paged_pool_cap(needed_pages: int, *, min_bucket: int = QWEN4_PAGED_POOL_STEP) -> int:
+    """Round paged KV pool capacity up to a bounded 64-page quantum (64, 128, 192, ...).
+
+    Shared single source of truth between ``PagedBatchedQSACache`` and
+    ``Qwen4PagedCapacity`` so pool rounding can never overshoot admitted memory
+    (replacing powers-of-2 doubling that blew 2,234 live pages up to 4,096).
+    """
+    n = max(1, int(needed_pages))
+    step = max(1, int(min_bucket))
+    return ((n + step - 1) // step) * step
 
 
 def qwen4_capacity_rows(needed: int) -> int:
@@ -150,11 +205,13 @@ class Qwen4BatchCapacity:
     budget_bytes: int
     context_rows: int
     growth_guard: Callable[[int, Any], bool] | None = None
+    layers: int = 1  # a group grows and changes one layer at a time, so only one exists twice
 
     @classmethod
     def from_plan(
         cls, config: Any, model_config: dict, context: int, *,
         growth_guard: Callable[[int, Any], bool] | None = None,
+        ar_cutoff_batch: int | None = None,
     ) -> "Qwen4BatchCapacity | None":
         from ..memory_plan import (
             _qsa_geometry, _qsa_mtp_head_layers, dense_kv_bytes_per_token_from_config,
@@ -162,7 +219,7 @@ class Qwen4BatchCapacity:
         )
 
         geometry = _qsa_geometry(model_config)
-        if not geometry or config.enable_cow_prefix or not config.total_kv_budget_bytes:
+        if not geometry or not config.total_kv_budget_bytes:
             return None
         # The live merged cache stores full-width keys, values and indexer
         # buffers even in S-Mode. Include three int32 image coordinates.
@@ -174,8 +231,41 @@ class Qwen4BatchCapacity:
         )
         if context <= 0 or rate <= 0:
             return None
+        ctx_rows = qwen4_capacity_rows(context + 16)
+        has_mtp_layers = _qsa_mtp_head_layers(model_config, has_mtp=True) > 0
+        if bool(getattr(config, "enable_cow_prefix", False)):
+            page_sz = max(4, int(getattr(config, "page_size_tokens", 256) or 256))
+            return Qwen4PagedCapacity(
+                rate,
+                config.fixed_slot_bytes,
+                config.total_kv_budget_bytes,
+                ctx_rows,
+                growth_guard,
+                layers,
+                page_size_tokens=page_sz,
+                has_mtp=has_mtp_layers,
+                ar_cutoff_batch=int(ar_cutoff_batch) if ar_cutoff_batch is not None else None,
+            )
         return cls(rate, config.fixed_slot_bytes, config.total_kv_budget_bytes,
-                   qwen4_capacity_rows(context + 16), growth_guard)
+                   ctx_rows, growth_guard, layers)
+
+    def _effective_batch_lanes(self, slots: list[Any]) -> int:
+        """Physical batch lanes including compiled AR bucket padding when depth=0 can run."""
+        n = len(slots)
+        if n <= 1:
+            return n
+        # Small B=2..4 cohorts where every slot is speculative (verify_width > 1)
+        # run unpadded MTP; B >= 5 or explicit AR (verify_width <= 1) can pad to
+        # QWEN4_AR_BATCH_BUCKETS in _ensure_ar_padded_target.
+        if n <= 4 and all(int(getattr(s, "verify_width", 1) or 1) > 1 for s in slots):
+            return n
+        return qwen4_ar_bucket_lanes(n)
+
+    def reserve_rows(self, needed: int) -> int:
+        return qwen4_capacity_rows(max(1, int(needed)))
+
+    def slot_reserved_bytes(self, slot: Any) -> int:
+        return self.fixed_bytes + self.bytes_per_row * int(getattr(slot, "reserved_tokens", 0) or 0)
 
     def solo_rows(self, prompt: int, answer: int, held: int = 0) -> int:
         """Cover the solo owner's rows, its next growth step and any larger lease."""
@@ -183,15 +273,19 @@ class Qwen4BatchCapacity:
         return max(held, min(rows, self.context_rows))
 
     def detach_peak(self, slots: list[Any], merged: list[Any]) -> int:
-        """The old rectangle survives until every private gather is evaluated."""
-        old = len(merged) * max((s.reserved_tokens for s in merged), default=0)
-        return (old + sum(s.reserved_tokens for s in slots)) * self.bytes_per_row + len(slots) * self.fixed_bytes
+        """The old rectangle leaves layer by layer as its rows become private."""
+        merged_lanes = self._effective_batch_lanes(merged)
+        old = merged_lanes * max((s.reserved_tokens for s in merged), default=0)
+        own = sum(s.reserved_tokens for s in merged)
+        private = sum(s.reserved_tokens for s in slots) - own
+        fixed_lanes = max(len(slots), merged_lanes)
+        return (old + private + -(-own // self.layers)) * self.bytes_per_row + fixed_lanes * self.fixed_bytes
 
     def peak(
         self, slots: list[Any], *, serial: bool = False, serial_rows: int = 0,
         draining: Any = None,
     ) -> int:
-        """Price both old and replacement buffers at committed boundaries."""
+        """Price the group's rows, plus the one layer that exists twice while it changes."""
         if not slots:
             return 0
         rows = [s.reserved_tokens for s in slots]
@@ -199,10 +293,13 @@ class Qwen4BatchCapacity:
             # Peers are compact. Only the owner may grow or publish.
             live = sum(rows)
             replacement = completion = live + draining.reserved_tokens
+            fixed_lanes = len(slots)
         else:
+            lanes = self._effective_batch_lanes(slots)
             longest = max(rows)
-            live = len(slots) * longest
-            replacement = 2 * live
+            live = lanes * longest
+            replacement = live + -(-live // self.layers)
+            fixed_lanes = lanes
             # The server checks real headroom at every growth boundary.
             # Without that guard pre-fund a complete answer for any owner.
             completion = 0 if self.growth_guard else sum(rows) + max(
@@ -215,4 +312,258 @@ class Qwen4BatchCapacity:
             replacement += 2 * self.context_rows
         elif serial:
             replacement = max(replacement + serial_rows, live + 2 * serial_rows)
-        return max(replacement, completion) * self.bytes_per_row + (len(slots) + int(serial)) * self.fixed_bytes
+        return max(replacement, completion) * self.bytes_per_row + (fixed_lanes + int(serial)) * self.fixed_bytes
+
+    def transition_peak(
+        self,
+        before_slots: list[Any],
+        after_slots: list[Any],
+        *,
+        serial: bool = False,
+        serial_rows: int = 0,
+        draining: Any = None,
+    ) -> int:
+        """Peak bytes during a cohort membership or layout transition."""
+        del before_slots
+        return self.peak(
+            after_slots,
+            serial=serial,
+            serial_rows=serial_rows,
+            draining=draining,
+        )
+
+
+@dataclass(frozen=True)
+class Qwen4PagedCapacity(Qwen4BatchCapacity):
+    """What a group costs when its streams share one page pool.
+
+    Two or more streams that run together keep their rows in ``PagedBatchedQSACache``: each pays
+    for the pages of its own length, pages they share are paid once, and the pool changes one
+    layer at a time. On top come the immutable pages of ``CowPrefixStore``, one prefill handoff
+    buffer and each lane's fixed recurrent state. A lone stream keeps a bank of its own.
+    """
+
+    page_size_tokens: int = 256
+    has_mtp: bool = False
+    ar_cutoff_batch: int | None = None
+
+    def reserve_rows(self, needed: int) -> int:
+        pg = max(4, int(self.page_size_tokens))
+        quantum = pg * 4
+        return ((max(1, int(needed)) + quantum - 1) // quantum) * quantum
+
+    def _slot_pages(self, slot: Any) -> tuple[set[tuple[int, int]], int, int]:
+        pg = max(4, int(self.page_size_tokens))
+        prompt_len = max(0, int(getattr(slot, "prompt_len", 0) or 0))
+        verify_w = max(1, int(getattr(slot, "verify_width", 1) or 1))
+        reserved_toks = max(
+            int(getattr(slot, "reserved_tokens", 0) or 0),
+            prompt_len + verify_w,
+        )
+        total_pages = max(1, (reserved_toks + pg - 1) // pg)
+        shared_keys: set[tuple[int, int]] = set()
+        if not bool(getattr(slot, "is_terminal", False)):
+            cow_view = getattr(slot, "cow_view", None)
+            lease = getattr(cow_view, "lease", None) if cow_view is not None else None
+            if lease is not None and not getattr(lease, "released", True):
+                ckpt = lease.checkpoint
+                private_map = getattr(cow_view, "_private_pages", None) or {}
+                cid = int(ckpt.checkpoint_id)
+                for sp in ckpt.pages:
+                    if (
+                        int(sp.token_count) == pg
+                        and int(sp.page_index) not in private_map
+                        and (int(sp.page_index) + 1) * pg <= reserved_toks
+                    ):
+                        shared_keys.add((cid, int(sp.physical_page_id)))
+            else:
+                meta = getattr(slot, "metadata", None)
+                pub = meta.get("_published_cow_checkpoint") if isinstance(meta, dict) else None
+                pub_lease = meta.get("_published_cow_lease") if isinstance(meta, dict) else None
+                lease_ok = pub_lease is None or not getattr(pub_lease, "released", True)
+                if pub is not None and lease_ok:
+                    cid = int(pub.checkpoint_id)
+                    for sp in pub.pages:
+                        if int(sp.token_count) == pg and (int(sp.page_index) + 1) * pg <= reserved_toks:
+                            shared_keys.add((cid, int(sp.physical_page_id)))
+        private_pages = max(1, total_pages - len(shared_keys))
+        return shared_keys, private_pages, total_pages
+
+    @staticmethod
+    def _partition_ar_sampler_slots(
+        slots: list[Any],
+    ) -> tuple[list[Any], list[Any], list[Any]]:
+        """Split ``slots`` into ``(merging_slots, eligible_slots, isolated_slots)``.
+
+        When a cohort mixes sampler-eligible and sampler-ineligible (e.g.
+        presence/frequency penalty or grammar) slots, the driver isolates the
+        ineligible slots onto private ``B=1`` caches before checking AR cutoffs
+        or merging. When all slots are eligible or all are ineligible, no
+        sampler split occurs and ``merging_slots`` is ``slots``.
+        """
+        eligible: list[Any] = []
+        ineligible: list[Any] = []
+        for s in slots:
+            if qwen4_slot_native_ar_sampler_eligible(s):
+                eligible.append(s)
+            else:
+                ineligible.append(s)
+        if eligible and ineligible:
+            return eligible, eligible, ineligible
+        return slots, eligible, []
+
+    def _uses_paged_layout(self, slots: list[Any]) -> tuple[bool, set[tuple[int, int]]]:
+        """Two or more streams that run together share one page pool. Also the pages they share."""
+        merging_slots, _, _ = self._partition_ar_sampler_slots(slots)
+        if len(merging_slots) < 2:
+            return False, set()
+        seen: set[tuple[int, int]] = set()
+        shared: set[tuple[int, int]] = set()
+        for s in merging_slots:
+            keys, _, _ = self._slot_pages(s)
+            shared |= keys & seen
+            seen |= keys
+        return True, shared
+
+    def _paged_pool_cap(
+        self,
+        slots: list[Any],
+        *,
+        shared_pages: int | None = None,
+        private_pages: int | None = None,
+    ) -> int:
+        """Exact physical pool page capacity matching ``PagedBatchedQSACache._bucket_pool_cap``."""
+        if shared_pages is None or private_pages is None:
+            _, shared_pages, private_pages = self._dedup_rows(slots)
+        pg = max(4, int(self.page_size_tokens))
+        bpp = max(1, pg // 4)
+        bucket_lanes = self._effective_batch_lanes(slots)
+        n_pad = max(0, bucket_lanes - len(slots))
+        scratch_pages = (n_pad + bpp - 1) // bpp if n_pad > 0 else 0
+        return qwen4_paged_pool_cap(shared_pages + private_pages + scratch_pages)
+
+    def slot_reserved_bytes(self, slot: Any) -> int:
+        pg = max(4, int(self.page_size_tokens))
+        _, _, total_pages = self._slot_pages(slot)
+        return self.fixed_bytes + self.bytes_per_row * total_pages * pg
+
+    def _dedup_rows(self, slots: list[Any]) -> tuple[int, int, int]:
+        pg = max(4, int(self.page_size_tokens))
+        _, actually_shared = self._uses_paged_layout(slots)
+        _, _, isolated_slots = self._partition_ar_sampler_slots(slots)
+        isolated_ids = {id(s) for s in isolated_slots}
+        private_pages = 0
+        for s in slots:
+            s_keys, _, total_pages = self._slot_pages(s)
+            shared_here = 0 if id(s) in isolated_ids else len(s_keys & actually_shared)
+            private_pages += max(1, total_pages - shared_here)
+        shared_pages = len(actually_shared)
+        live_rows = (shared_pages + private_pages) * pg
+        return live_rows, shared_pages, private_pages
+
+    def detach_peak(self, slots: list[Any], merged: list[Any]) -> int:
+        """Old active pool/rectangle survives until extracted/parked slots settle."""
+        is_paged, actually_shared = self._uses_paged_layout(merged)
+        merged_is_paged = any(
+            isinstance(getattr(s, "metadata", None), dict)
+            and bool(s.metadata.get("_qwen4_paged_cohort"))
+            for s in merged
+        )
+        if not is_paged or not merged_is_paged:
+            return Qwen4BatchCapacity.detach_peak(self, slots, merged)
+        _, shared_pages, private_pages = self._dedup_rows(merged)
+        pg = max(4, int(self.page_size_tokens))
+        old_pool_rows = self._paged_pool_cap(
+            merged, shared_pages=shared_pages, private_pages=private_pages
+        ) * pg
+        parked_private_rows = sum(
+            max(1, self._slot_pages(s)[2] - len(self._slot_pages(s)[0] & actually_shared)) * pg
+            for s in slots
+        )
+        store_rows = shared_pages * pg
+        fixed_lanes = max(len(slots), self._effective_batch_lanes(merged))
+        return (old_pool_rows + parked_private_rows + store_rows) * self.bytes_per_row + fixed_lanes * self.fixed_bytes
+
+    def peak(
+        self,
+        slots: list[Any],
+        *,
+        serial: bool = False,
+        serial_rows: int = 0,
+        draining: Any = None,
+    ) -> int:
+        """What the driver holds: one page pool for a group, a bank of its own for a lone stream."""
+        if not slots:
+            return 0
+        is_paged, actually_shared = self._uses_paged_layout(slots)
+        if not is_paged:
+            return Qwen4BatchCapacity.peak(
+                self, slots, serial=serial, serial_rows=serial_rows, draining=draining
+            )
+        pg = max(4, int(self.page_size_tokens))
+        live_rows, shared_pages, private_pages = self._dedup_rows(slots)
+        pool_cap_pages = self._paged_pool_cap(
+            slots, shared_pages=shared_pages, private_pages=private_pages
+        )
+        store_pages = shared_pages
+        prefill_handoff_pages = max(
+            (len(self._slot_pages(s)[0] & actually_shared) for s in slots),
+            default=0,
+        )
+        if draining is not None:
+            drain_pages = self._slot_pages(draining)[2]
+            replacement = completion = (
+                pool_cap_pages + store_pages + drain_pages
+            ) * pg
+            fixed_lanes = len(slots)
+        else:
+            # The paged pool (exact 64-page quantum incl. AR scratch), the one layer of it
+            # that exists twice while it grows, the CowPrefixStore's immutable pages and
+            # one active prefill/handoff buffer.
+            replacement = (
+                pool_cap_pages
+                + -(-pool_cap_pages // self.layers)
+                + store_pages
+                + prefill_handoff_pages
+            ) * pg
+            if self.has_mtp:
+                # The draft head's one layer is still a rectangle, as long as the longest stream.
+                own = [int(s.reserved_tokens) for s in slots]
+                replacement += -(-(len(own) * max(own) - sum(own)) // self.layers)
+            fixed_lanes = self._effective_batch_lanes(slots)
+            if self.growth_guard:
+                completion = 0
+            else:
+                max_extra = max(
+                    max(
+                        0,
+                        ((int(s.prompt_len) + int(s.max_tokens) + int(s.verify_width) + pg - 1) // pg)
+                        - self._slot_pages(s)[2],
+                    )
+                    * pg
+                    for s in slots
+                )
+                completion = replacement + 2 * max_extra
+        if serial and not serial_rows:
+            replacement += 2 * self.context_rows
+        elif serial:
+            replacement = max(replacement + serial_rows, live_rows + 2 * serial_rows)
+        return max(replacement, completion) * self.bytes_per_row + (fixed_lanes + int(serial)) * self.fixed_bytes
+
+    def transition_peak(
+        self,
+        before_slots: list[Any],
+        after_slots: list[Any],
+        *,
+        serial: bool = False,
+        serial_rows: int = 0,
+        draining: Any = None,
+    ) -> int:
+        """A stream that joins brings a bank of its own, and the pool takes it over layer by layer."""
+        prices = dict(serial=serial, serial_rows=serial_rows, draining=draining)
+        after = self.peak(after_slots, **prices)
+        if not before_slots or not after_slots or draining is not None:
+            return after
+        here = {id(s) for s in before_slots}
+        joining = sum(self.slot_reserved_bytes(s) for s in after_slots if id(s) not in here)
+        return max(after, self.peak(before_slots, **prices) + joining)

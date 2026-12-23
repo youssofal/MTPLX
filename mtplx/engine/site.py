@@ -107,10 +107,46 @@ class RowOffsets(NamedTuple):
         return sorted(found)
 
 
+class PagedPageOffsets(NamedTuple):
+    """Int32[B] physical page indices written along axis 0 of a paged KV pool.
+
+    ``pid_indices`` names the input indices holding ``write_pid_0`` (and
+    optionally ``write_pid_1`` for multi-token verify windows). Every other
+    physical page in the pool (including all immutable shared COW prefix
+    pages) is verified unmodified by GPU chunk digest.
+    """
+
+    pid_indices: tuple[int, ...]
+
+    def chunks(self, inputs: list, shape: tuple[int, ...], itemsize: int) -> list[int]:
+        from .digest import CHUNK_BYTES
+
+        if len(shape) < 2 or not self.pid_indices:
+            raise ValueError("invalid paged write window")
+        pool_cap = int(shape[0])
+        page_bytes = int(itemsize) * math.prod(int(d) for d in shape[1:])
+        if page_bytes <= 0:
+            return []
+        found: set[int] = set()
+        for idx in self.pid_indices:
+            pids = inputs[int(idx)]
+            if pids.dtype != mx.int32 or pids.ndim != 1:
+                raise ValueError("invalid paged write pid input")
+            view = memoryview(pids)
+            for b in range(int(pids.shape[0])):
+                pid = int(view[b])
+                if pid < 0 or pid >= pool_cap:
+                    raise ValueError("paged write pid outside pool")
+                lo = pid * page_bytes
+                hi = (pid + 1) * page_bytes
+                found.update(range(lo // CHUNK_BYTES, (hi - 1) // CHUNK_BYTES + 1))
+        return sorted(found)
+
+
 # Input, axis (or a pair of adjacent axes: rows of a physical page bank),
 # offset input, rows, and optionally the corresponding state output.
-StateWindow = (tuple[int, int | tuple[int, int], int | RowOffsets, int]
-               | tuple[int, int | tuple[int, int], int | RowOffsets, int, int])
+StateWindow = (tuple[int, int | tuple[int, int], int | RowOffsets | PagedPageOffsets, int]
+               | tuple[int, int | tuple[int, int], int | RowOffsets | PagedPageOffsets, int, int])
 
 REPLAY_ENV = "MTPLX_NATIVE_ENGINE_REPLAY"  # "0": record, build and dump; never replay
 # "1": per-step GPU times, once per key, into the dump folder; "forms": that,
@@ -1912,8 +1948,10 @@ class ReplaySite:
         transform_recording: Callable[[ProgramIR], None] | None = None,
         program_limit: int | None = None,
         program_bytes: int | None = None,
+        family_warm_calls: int = _FAMILY_WARM_CALLS,
     ) -> None:
         self.name = str(name)
+        self._family_warm_calls = max(0, int(family_warm_calls))
         self._program_limit_override = (
             max(1, int(program_limit)) if program_limit is not None else None
         )
@@ -2139,6 +2177,9 @@ class ReplaySite:
 
         With ``since`` (a ``snapshot()`` taken at the start of a request) the
         counts are that request's; without it they are the process totals.
+        Only a request's report has the timing percentiles: they sort thousands
+        of samples, and the totals are read by every /health poll and at the
+        start of every request.
         """
 
         now = self.counters
@@ -2210,11 +2251,13 @@ class ReplaySite:
             for name in ("encode_ns", "gpu_ns", "cpu_ns"):
                 report[f"{name[:-3]}_ms_per_run"] = round(delta(name) / native / 1e6, 4)
             report["native_wall_ms_per_run"] = round(delta("native_wall_s") / native * 1e3, 4)
-            timing = self._timing(self._samples, delta("timed"), _NATIVE_COLUMNS)
-            if timing:
+            if since is not None and (
+                timing := self._timing(self._samples, delta("timed"), _NATIVE_COLUMNS)
+            ):
                 report["timing_ms"] = timing
-        timing = self._timing(self._check_samples, delta("check_timed"), _CHECK_COLUMNS)
-        if timing:
+        if since is not None and (
+            timing := self._timing(self._check_samples, delta("check_timed"), _CHECK_COLUMNS)
+        ):
             report["check_timing_ms"] = timing
         for name in ("stability_checked", "stability_not_comparable", "steady_by_kin",
                      "programs_rerecorded", "rechecks", "rests", "copies_settled", "copies_settled_rechecked"):
@@ -2326,8 +2369,8 @@ class ReplaySite:
 
         ``family`` is the caller's name for the geometries that are one step
         at different bank capacities (None: no family). Once one of them has
-        served a live program, a new one waits ``_FAMILY_WARM_CALLS`` calls
-        instead of the warm calls, and its caller's ``quiet`` ends sooner
+        served a live program, a new one waits the site's ``family_warm_calls``
+        (``_FAMILY_WARM_CALLS``) instead of the warm calls, and its caller's ``quiet`` ends sooner
         (``quiet_start``); the rest of its life (two recordings, the seal, the
         first-use bit check) is the same.
         """
@@ -2369,7 +2412,7 @@ class ReplaySite:
             return True
         warm = self._warm_calls()
         if family is not None and family in self._live_families:
-            warm = min(warm, _FAMILY_WARM_CALLS)
+            warm = min(warm, self._family_warm_calls)
         if family is not None and known.calls >= warm and family not in self._warmed_families:
             # From its last warm call on: the caller works out ``quiet`` before
             # it asks, so the call after the warm calls already sees the
@@ -2445,6 +2488,7 @@ class ReplaySite:
         kin: Any = None,
         live_run: Callable | None = None,
         root_nonbanks: bool = False,
+        lead: bool = False,
     ) -> Ticket:
         """Decide which path serves this call.
 
@@ -2492,6 +2536,10 @@ class ReplaySite:
         banks alive until a recording finishes. MLX cannot recycle the parent
         allocation of a previous capture as scratch for the new capture.
 
+        ``lead`` lets a live program return before the GPU has run it: its
+        outputs can be handed to the next replay, which follows it on the GPU
+        (``runtime.Engine.lead``).
+
         Raises ``runtime.ReplayLost`` when a live replay was committed, writes
         into its inputs and gave no outputs: those inputs are of unknown
         content, so no path can serve this call and the caller's request ends
@@ -2520,7 +2568,9 @@ class ReplaySite:
             # rejection, gathered rows) is not part of the function, and an
             # array has its real strides only once it is evaluated.
             before_inputs = time.perf_counter()
-            mx.eval(*inputs)
+            # What a replay still on the GPU hands to this one is not waited for.
+            leads = getattr(engine, "leads", None)
+            mx.eval(*([a for a in inputs if not any(id(a) in made for _, made in leads)] if leads else inputs))
             geometry = key
             key = (key, self._layout_key(engine, inputs))
             inputs_s = time.perf_counter() - before_inputs
@@ -2570,6 +2620,8 @@ class ReplaySite:
             entry.calls += 1
 
         state = entry.state
+        if leads and state != "live":
+            mx.eval(*inputs)  # a recording and its check read them from the host
         if known is not None:
             known.fenced_run = known.fenced_run + 1 if state == "fenced" else 0
         if state == "fenced":
@@ -2624,7 +2676,7 @@ class ReplaySite:
             self._count(MIXED)
             return Ticket(self, entry, "fallback", MIXED)
         return self._begin_native(
-            engine, entry, inputs, extra_refs, started, entered, inputs_s, should_stop, live_run
+            engine, entry, inputs, extra_refs, started, entered, inputs_s, should_stop, live_run, lead
         )
 
     @staticmethod
@@ -2894,9 +2946,18 @@ class ReplaySite:
             index, axis, offset, rows = window[:4]
             state_output = window[4] if len(window) == 5 else None
             index = int(index)
-            start_index = offset.index if isinstance(offset, RowOffsets) else int(offset)
-            if index not in clobbered or not 0 <= start_index < len(inputs):
-                continue
+            if isinstance(offset, PagedPageOffsets):
+                if (
+                    index not in clobbered
+                    or not offset.pid_indices
+                    or any(not 0 <= int(i) < len(inputs) for i in offset.pid_indices)
+                ):
+                    continue
+                start_index = -1
+            else:
+                start_index = offset.index if isinstance(offset, RowOffsets) else int(offset)
+                if index not in clobbered or not 0 <= start_index < len(inputs):
+                    continue
             # The allocator may recycle this buffer for another layer's
             # identically shaped bank. That recording can still replay, but
             # its whole-bank copy would overwrite the reference's live history.
@@ -2932,7 +2993,12 @@ class ReplaySite:
                 shape = (*shape[:first], shape[first] * shape[second], *shape[second + 1:])
                 axis = first
             size = int(array.dtype.size)
-            if isinstance(offset, RowOffsets):
+            if isinstance(offset, PagedPageOffsets):
+                key = offset, shape, size
+                if key not in batched:
+                    batched[key] = offset.chunks(inputs, shape, size)
+                chunks = batched[key]
+            elif isinstance(offset, RowOffsets):
                 key = offset, shape, size, axis, rows
                 if key not in batched:
                     batched[key] = offset.chunks(inputs[start_index], shape, size, axis, rows)
@@ -3144,7 +3210,7 @@ class ReplaySite:
     def _begin_native(
         self, engine: Any, entry: _Entry, inputs: list, extra_refs: int, started: float,
         entered: float, inputs_s: float, should_stop: Callable[[], bool] | None = None,
-        live_run: Callable | None = None,
+        live_run: Callable | None = None, lead: bool = False,
     ) -> Ticket:
         # The watched wait (agent A's executor, module 0.6.0; an older module
         # or a stand-in runs ``try_run``): a slow replay is waited for in
@@ -3155,6 +3221,10 @@ class ReplaySite:
         try:
             if live_run is not None:
                 outputs, illegal, runs, last = live_run(engine, entry.program, inputs, extra_refs)
+            elif lead:
+                # Its times are known when the replay behind it has finished.
+                outputs, illegal = engine.lead(entry.program, inputs, extra_refs=extra_refs, owner=self)
+                last = {}
             elif run is not None:
                 outputs, illegal = run(
                     entry.program, inputs, extra_refs=extra_refs,
@@ -3193,6 +3263,8 @@ class ReplaySite:
                                    f"({detail() if detail is not None else 'no detail'}); MLX serves",
                           limit=3)
             return Ticket(self, entry, "fallback", illegal)
+        if not lead and getattr(engine, "leads", None):
+            engine.finish_leads()
         ticket = Ticket(self, entry, "native", "")
         ticket.outputs = list(outputs)
         try:
@@ -3216,6 +3288,16 @@ class ReplaySite:
         ticket._started = entered
         ticket._returned = now
         return ticket
+
+    def count_lead(self, stats: dict) -> None:
+        """The times of a lead of this site, known once the GPU has finished it."""
+
+        for name in ("encode_ns", "gpu_ns", "cpu_ns"):
+            self.counters[name] += int(stats[name])
+        wall = int(stats["wall_ns"]) + int(stats.get("wait_ns", 0))
+        gpu, encode = int(stats["gpu_ns"]), int(stats["encode_ns"])
+        self._samples.append((wall, gpu, encode, max(0, wall - gpu - encode), 0, 0, 0, 0, wall))
+        self.counters["timed"] += 1
 
     def _count_native(self, entry: _Entry, runs: int, last: dict | None) -> None:
         counters = self.counters

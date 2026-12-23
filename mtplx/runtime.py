@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import inspect as py_inspect
 import json
@@ -29,6 +30,7 @@ from .backends.registry import (
     ModelCompatibilityError,
     engine_version_blocker,
 )
+from .metal_files import broken_install
 from .mtp_adapters import (
     install_saved_mtp_lora_adapter,
     merge_installed_mtp_lora_adapters,
@@ -74,8 +76,20 @@ def _detect_total_system_memory_bytes() -> int | None:
         return None
 
 
-PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES = 32 * 1024**3
-_PLE_PIN_META_ENV = "MTPLX_PLE_PIN_META"
+from .ple_row_gather import (
+    PIN_META_ENV as _PLE_PIN_META_ENV,
+    PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES,
+    PlePinDecision,
+    active_ple_pin_decision,
+    clear_active_ple_pin_decision,
+    resolve_ple_pin_policy,
+    set_active_ple_pin_decision,
+)
+
+_LOAD_SCOPED_PLE_PIN_DECISION: contextvars.ContextVar[PlePinDecision | None] = (
+    contextvars.ContextVar("_LOAD_SCOPED_PLE_PIN_DECISION", default=None)
+)
+
 PLE_NOCACHE_AUTO_ON_RAM_BYTES = 36 * 1024**3
 _PLE_NOCACHE_ENV = "MTPLX_PLE_NOCACHE"
 
@@ -83,25 +97,33 @@ _PLE_NOCACHE_ENV = "MTPLX_PLE_NOCACHE"
 def pin_metadata_enabled(total_memory_bytes: int | None = None) -> bool:
     """Return whether PLE/n-gram scale and bias RAM pinning is enabled.
 
-    Explicit ``MTPLX_PLE_PIN_META`` overrides always win. When unset, auto-OFF
-    on Macs with <= 32 GiB physical RAM so small Macs avoid excess wired memory.
+    Unified onto :func:`mtplx.ple_row_gather.resolve_ple_pin_policy`. Explicit
+    ``MTPLX_PLE_PIN_META`` overrides always win. When unset and an active
+    pre-load :class:`PlePinDecision` is published (with ``total_memory_bytes``
+    not explicitly overridden), returns that decision; otherwise auto-OFF on
+    Macs with ``<= 32 GiB`` physical RAM.
     """
 
     raw = os.environ.get(_PLE_PIN_META_ENV)
     if raw is not None and raw.strip() != "":
-        norm = raw.strip().lower()
-        if norm in {"1", "true", "yes", "on"}:
-            return True
-        if norm in {"0", "false", "no", "off"}:
-            return False
-    total = (
-        _detect_total_system_memory_bytes()
-        if total_memory_bytes is None
-        else int(total_memory_bytes)
-    )
-    if total is not None and total <= PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES:
-        return False
-    return True
+        return resolve_ple_pin_policy(
+            total_ram_bytes=total_memory_bytes,
+            model_weights_bytes=0,
+            ngram_path=None,
+            explicit_env=raw,
+        ).pin_metadata
+    if total_memory_bytes is None:
+        active = active_ple_pin_decision()
+        if active is not None:
+            return bool(active.pin_metadata)
+        total = _detect_total_system_memory_bytes()
+    else:
+        total = int(total_memory_bytes)
+    return resolve_ple_pin_policy(
+        total_ram_bytes=total,
+        model_weights_bytes=0,
+        ngram_path=None,
+    ).pin_metadata
 
 
 def _apply_small_mac_ple_pin_default(total_memory_bytes: int | None = None) -> bool:
@@ -110,10 +132,107 @@ def _apply_small_mac_ple_pin_default(total_memory_bytes: int | None = None) -> b
     raw = os.environ.get(_PLE_PIN_META_ENV)
     if raw is not None and raw.strip() != "":
         return pin_metadata_enabled(total_memory_bytes)
-    enabled = pin_metadata_enabled(total_memory_bytes)
+    total = (
+        _detect_total_system_memory_bytes()
+        if total_memory_bytes is None
+        else int(total_memory_bytes)
+    )
+    enabled = resolve_ple_pin_policy(
+        total_ram_bytes=total,
+        model_weights_bytes=0,
+        ngram_path=None,
+    ).pin_metadata
     if not enabled:
         os.environ[_PLE_PIN_META_ENV] = "0"
     return enabled
+
+
+def _model_weights_bytes_on_disk(model_path: Path) -> int:
+    if not model_path.is_dir():
+        return 0
+    total = 0
+    for sf in model_path.glob("*.safetensors"):
+        if sf.name.startswith("ngram-table"):
+            continue
+        try:
+            total += int(sf.stat().st_size)
+        except OSError:
+            continue
+    return total
+
+
+def _apply_preload_ple_pin_policy(
+    model_path: Path | str,
+    *,
+    total_memory_bytes: int | None = None,
+    memory_limit_bytes: int | None = None,
+    allow_scoped_auto_unpin: bool = True,
+    ple_pin_decision: PlePinDecision | None = None,
+) -> PlePinDecision:
+    """Resolve and publish the load-scoped pre-load PLE pin/layout/prewarm policy.
+
+    Always resolves fresh against current environment variables
+    (``MTPLX_PLE_PIN_META``, ``MTPLX_NGRAM_ROW_FILE``,
+    ``MTPLX_MEMORY_LIMIT_BYTES``), memory limits, and on-disk cache validity
+    unless the caller supplied a load-scoped ``ple_pin_decision`` directly.
+    Never reuses a stale process-global active decision across loads.
+    """
+
+    if ple_pin_decision is not None:
+        return set_active_ple_pin_decision(ple_pin_decision)
+
+    clear_active_ple_pin_decision()
+    path = Path(model_path).expanduser()
+    total = (
+        _detect_total_system_memory_bytes()
+        if total_memory_bytes is None
+        else int(total_memory_bytes)
+    )
+    weights_bytes = _model_weights_bytes_on_disk(path)
+    from .ngram_row_layout import find_model_ngram_source
+
+    has_ngram = path.exists() and find_model_ngram_source(path)["kind"] != "missing"
+    decision = resolve_ple_pin_policy(
+        total_ram_bytes=total,
+        model_weights_bytes=weights_bytes,
+        ngram_path=path if has_ngram else None,
+        allow_scoped_auto_unpin=allow_scoped_auto_unpin,
+        memory_limit_bytes=memory_limit_bytes,
+    )
+    return set_active_ple_pin_decision(decision)
+
+
+def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = py_inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == py_inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            py_inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            py_inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _invoke_post_weight_load(
+    model: Any,
+    path: Path,
+    *,
+    ple_pin_decision: PlePinDecision | None = None,
+) -> None:
+    post_load = getattr(model, "post_weight_load", None)
+    if not callable(post_load):
+        return
+    if ple_pin_decision is not None and _callable_accepts_kwarg(
+        post_load, "ple_pin_decision"
+    ):
+        post_load(path, ple_pin_decision=ple_pin_decision)
+    else:
+        post_load(path)
 
 
 def ple_nocache_enabled(total_memory_bytes: int | None = None) -> bool:
@@ -154,11 +273,44 @@ def _apply_small_mac_ple_nocache_default(total_memory_bytes: int | None = None) 
     return enabled
 
 
-def _install_qwen4_moe_grouped_verify(runtime: Any, *, proofs=None) -> dict[str, Any] | None:
+def _qwen4_moe_layers(runtime_or_model: Any) -> tuple[Any, ...]:
+    model = getattr(runtime_or_model, "model", runtime_or_model)
+    text_m = getattr(model, "language_model", model)
+    inner_m = getattr(text_m, "model", text_m)
+    layers_m = getattr(inner_m, "layers", ())
+    return tuple(
+        layer
+        for layer in layers_m
+        if getattr(getattr(layer, "mlp", None), "switch_mlp", None) is not None
+    )
+
+
+def _warn_refused_expert_rows(which: str, report: dict[str, Any]) -> None:
+    """Say it on the console when a width of the fast expert step is refused: such a check runs the slow chain."""
+
+    reasons = report.get("partial_rows_declined") or {}
+    refused = sorted(set(report.get("rows") or ()) - set(report.get("bound_rows") or ()))
+    if reasons and refused:
+        message = (
+            f"[mtplx] WARNING: the fast expert step refused checks of {', '.join(map(str, refused))} rows on the {which} "
+            f"model; they run the slow chain. First of {len(reasons)} reasons: {next(iter(reasons))}"
+        )
+        print(message, file=sys.stderr, flush=True)
+
+
+def _install_qwen4_moe_grouped_verify(
+    runtime: Any,
+    *,
+    proofs=None,
+    rows: tuple[int, ...] | None = None,
+) -> dict[str, Any] | None:
     """Install ``moe_grouped_verify`` across all Qwen4 MoE layers without env gating.
 
     Runs by default across bare ``mtplx serve``, ``mtplx start``, and app
-    launches unless ``MTPLX_QWEN4_MOE_COALESCED`` explicitly opts out. Logs a
+    launches unless ``MTPLX_QWEN4_MOE_COALESCED`` explicitly opts out. Keeps
+    boot-time proving fast at ``M=1..16`` when ``rows`` is omitted; wider
+    widths up to ``moe_grouped_verify.MAX_ROWS`` (64) can be bound directly via
+    ``rows`` or on demand via :func:`extend_qwen4_moe_grouped_verify`. Logs a
     loud warning whenever any Qwen4 MoE layer declines binding.
     """
 
@@ -170,25 +322,35 @@ def _install_qwen4_moe_grouped_verify(runtime: Any, *, proofs=None) -> dict[str,
         "off",
     }:
         return None
-    from .kernels import moe_grouped_verify
+    from .kernels import moe_grouped_verify, rotated_rows
 
     text_m = getattr(runtime.model, "language_model", runtime.model)
-    inner_m = getattr(text_m, "model", text_m)
-    layers_m = getattr(inner_m, "layers", ())
-    moe_layers_m = tuple(
-        layer
-        for layer in layers_m
-        if getattr(getattr(layer, "mlp", None), "switch_mlp", None) is not None
-    )
+    moe_layers_m = _qwen4_moe_layers(runtime)
     coalesced_report: dict[str, Any] | None = None
     if moe_layers_m:
-        target_rows = tuple(range(1, 17))
+        if rows is None:
+            target_rows = tuple(range(1, 17))
+        else:
+            target_rows = tuple(
+                sorted(
+                    {
+                        int(r)
+                        for r in rows
+                        if moe_grouped_verify.MIN_ROWS <= int(r) <= moe_grouped_verify.MAX_ROWS
+                    }
+                )
+            )
+            if not target_rows:
+                return None
         down_mode = (
             os.environ.get("MTPLX_QWEN4_MOE_COALESCED_DOWN", "auto")
             .strip()
             .lower()
             or "auto"
         )
+        runtime._mtplx_moe_grouped_down_mode = down_mode
+        if proofs is not None:
+            runtime._mtplx_moe_grouped_proofs = proofs
         existing = getattr(runtime, "qwen4_moe_coalesced_report", None)
         already_covered = (
             isinstance(existing, dict)
@@ -197,9 +359,37 @@ def _install_qwen4_moe_grouped_verify(runtime: Any, *, proofs=None) -> dict[str,
             and str(existing.get("down_mode") or "") == down_mode
             and set(target_rows).issubset(set(existing.get("rows") or ()))
         )
+        can_extend = (
+            not already_covered
+            and isinstance(existing, dict)
+            and int(existing.get("layers") or 0) == len(moe_layers_m)
+            and int(existing.get("bound") or 0) == len(moe_layers_m)
+            and str(existing.get("down_mode") or "") == down_mode
+            and all(getattr(layer.mlp, moe_grouped_verify._ATTR, None) for layer in moe_layers_m)
+        )
         if already_covered:
             coalesced_report = existing
+        elif can_extend:
+            ext_report = extend_qwen4_moe_grouped_verify(
+                runtime,
+                target_rows,
+                down_mode=down_mode,
+                proofs=proofs,
+            )
+            coalesced_report = existing
+            if (
+                isinstance(coalesced_report, dict)
+                and isinstance(ext_report, dict)
+                and (
+                    coalesced_report is not getattr(runtime, "qwen4_moe_coalesced_report", None)
+                    or ext_report.get("already_covered")
+                )
+            ):
+                coalesced_report["last_extend"] = moe_grouped_verify._clone_report_snapshot(
+                    ext_report
+                )
         else:
+            rotated_rows.race([layer.mlp for layer in moe_layers_m], target_rows, proofs)  # M1 and M2 only
             coalesced_report = moe_grouped_verify.install(
                 moe_layers_m,
                 rows=target_rows,
@@ -224,14 +414,13 @@ def _install_qwen4_moe_grouped_verify(runtime: Any, *, proofs=None) -> dict[str,
                 f"down_mode={down_mode}{partial_suffix}",
                 flush=True,
             )
-            if partial_rows:
-                logger.info(
-                    "[mtplx] moe_grouped_verify bound partial row subset on Qwen4 MoE layers "
-                    "(bound=%d/%d, bound_rows=%s, partial_rows_declined=%s)",
-                    bound,
-                    total,
-                    bound_rows,
-                    partial_rows,
+            _warn_refused_expert_rows("target", coalesced_report)
+            staged_decl = coalesced_report.get("staged_nax_declined") or {}
+            if staged_decl:
+                logger.warning(
+                    "[mtplx] WARNING: moe_grouped_verify declined staged NAX on "
+                    "Qwen4 MoE layer(s) (staged_nax_declined=%s)",
+                    staged_decl,
                 )
             if bound < total:
                 declined = coalesced_report.get("declined") or {}
@@ -277,6 +466,7 @@ def _install_qwen4_moe_grouped_verify(runtime: Any, *, proofs=None) -> dict[str,
             f"bound={mtp_bound}/{mtp_total} rows=(1..6) down_mode={mtp_down_mode}{mtp_partial_suffix}",
             flush=True,
         )
+        _warn_refused_expert_rows("draft", mtp_coalesced_report)
         if mtp_bound < mtp_total:
             declined = mtp_coalesced_report.get("declined") or {}
             warn_msg = (
@@ -302,6 +492,127 @@ def _install_qwen4_moe_grouped_verify(runtime: Any, *, proofs=None) -> dict[str,
 
             runtime.qwen4_draft_row_report = install_draft_row_layer(text_m)
     return coalesced_report
+
+
+def extend_qwen4_moe_grouped_verify(
+    runtime_or_model: Any,
+    rows: Any,
+    *,
+    down_mode: str | None = None,
+    proofs=None,
+) -> dict[str, Any] | None:
+    """Prove and append wider widths (up to ``MAX_ROWS=64``) on bound Qwen4 MoE layers.
+
+    Keeps boot-time proving fast at ``M=1..16`` while letting batched verify
+    callers prove ``17..64`` on demand via ``moe_grouped_verify.extend()``
+    before tracing, without re-proving already-bound widths.
+    """
+
+    raw_coalesced = os.environ.get("MTPLX_QWEN4_MOE_COALESCED")
+    if raw_coalesced is not None and raw_coalesced.strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return None
+    from .kernels import moe_grouped_verify
+
+    moe_layers_m = _qwen4_moe_layers(runtime_or_model)
+    if not moe_layers_m:
+        return None
+    asked = tuple(
+        sorted(
+            {
+                int(r)
+                for r in rows
+                if moe_grouped_verify.MIN_ROWS <= int(r) <= moe_grouped_verify.MAX_ROWS
+            }
+        )
+    )
+    if not asked:
+        return None
+    bound_layers = tuple(
+        layer
+        for layer in moe_layers_m
+        if getattr(layer.mlp, moe_grouped_verify._ATTR, None)
+    )
+    if not bound_layers:
+        return None
+    missing = tuple(
+        r
+        for r in asked
+        if any(
+            r not in (getattr(layer.mlp, moe_grouped_verify._ATTR, None) or ())
+            for layer in bound_layers
+        )
+    )
+    if not missing:
+        return {
+            "cut": moe_grouped_verify.CUT,
+            "layers": len(bound_layers),
+            "asked": asked,
+            "extended": 0,
+            "declined": {},
+            "staged_nax_declined": {},
+            "already_covered": True,
+        }
+    eff_mode = (
+        down_mode
+        if down_mode is not None
+        else getattr(runtime_or_model, "_mtplx_moe_grouped_down_mode", None)
+    )
+    eff_proofs = (
+        proofs
+        if proofs is not None
+        else getattr(runtime_or_model, "_mtplx_moe_grouped_proofs", None)
+    )
+    ext_kwargs: dict[str, Any] = {"rows": missing}
+    if eff_mode is not None:
+        ext_kwargs["down_mode"] = eff_mode
+    if eff_proofs is not None:
+        ext_kwargs["proofs"] = eff_proofs
+    ext_report = moe_grouped_verify.extend(bound_layers, **ext_kwargs)
+    existing = getattr(runtime_or_model, "qwen4_moe_coalesced_report", None)
+    if isinstance(existing, dict):
+        if ext_report.get("extended"):
+            common: set[int] | None = None
+            common_staged: set[int] | None = None
+            for layer in bound_layers:
+                b_rows = set(getattr(layer.mlp, moe_grouped_verify._ATTR, None) or ())
+                common = b_rows if common is None else (common & b_rows)
+                s_rows = set(
+                    moe_grouped_verify._existing_staged_nax_rows(
+                        layer.mlp, tuple(sorted(b_rows))
+                    )
+                )
+                common_staged = (
+                    s_rows if common_staged is None else (common_staged & s_rows)
+                )
+            if common is not None:
+                merged_rows = tuple(sorted(common))
+                existing["bound_rows"] = merged_rows
+                existing["rows"] = tuple(
+                    sorted(set(existing.get("rows") or ()) | set(merged_rows))
+                )
+            if common_staged is not None:
+                existing["staged_nax_rows"] = tuple(sorted(common_staged))
+        if ext_report.get("declined"):
+            pdecl = existing.setdefault("partial_rows_declined", {})
+            for k_why, cnt in (ext_report.get("declined") or {}).items():
+                pdecl[k_why] = pdecl.get(k_why, 0) + cnt
+        if ext_report.get("staged_nax_declined"):
+            sdecl = existing.setdefault("staged_nax_declined", {})
+            for k_why, cnt in (ext_report.get("staged_nax_declined") or {}).items():
+                sdecl[k_why] = sdecl.get(k_why, 0) + cnt
+            logger.warning(
+                "[mtplx] WARNING: moe_grouped_verify extend declined staged NAX on "
+                "Qwen4 MoE layer(s) (asked=%s, staged_nax_declined=%s)",
+                missing,
+                ext_report["staged_nax_declined"],
+            )
+        existing["last_extend"] = moe_grouped_verify._clone_report_snapshot(ext_report)
+    return ext_report
 
 
 def _legacy_draft_row_skip_reason(
@@ -1029,6 +1340,7 @@ def load(
     proj_quant: str | None = None,
     proj_requant: str | None = None,
     defer_draft_lm_head: bool = False,
+    ple_pin_decision: PlePinDecision | None = None,
 ) -> MTPLXRuntime:
     """Load an MLX model and optionally inject native MTP support.
 
@@ -1041,7 +1353,15 @@ def load(
     that step to their existing startup stage.
     """
     path = Path(model_path)
-    _apply_small_mac_ple_pin_default()
+    # Before anything can take a slower path because a kernel module does not import.
+    if problem := broken_install():
+        raise ModelCompatibilityError(problem)
+    resolved_ple_decision = _apply_preload_ple_pin_policy(
+        path,
+        ple_pin_decision=ple_pin_decision,
+    )
+    if ple_pin_decision is None:
+        _apply_small_mac_ple_pin_default()
     _apply_small_mac_ple_nocache_default()
     # The native executor (mtplx/engine) learns each Metal kernel at the
     # moment MLX compiles it, so its module has to be in the process before
@@ -1050,6 +1370,10 @@ def load(
     from .engine.site import load_early as _load_native_engine_early
 
     _load_native_engine_early()
+    # M1 and M2 only: a check of several rows reads the weights once, not once per row.
+    from .kernels.one_read_rows import install as _install_one_read_rows
+
+    _install_one_read_rows()
     # Before any model can run a forward: mlx-lm's switch layers get the
     # sorted-rows guard and, on tensor-unit GPUs, the row-map SwiGLU route
     # (mtplx.moe_sorted_gather; each a no-op where it cannot apply).
@@ -1163,7 +1487,11 @@ def load(
         tokenizer = _load_tokenizer_resilient(path, config)
         model, _loaded_config = load_model(path)
     else:
-        model, tokenizer = _load_base_model(path, config)
+        _ple_scope_token = _LOAD_SCOPED_PLE_PIN_DECISION.set(resolved_ple_decision)
+        try:
+            model, tokenizer = _load_base_model(path, config)
+        finally:
+            _LOAD_SCOPED_PLE_PIN_DECISION.reset(_ple_scope_token)
     import os as _os
 
     proj_quant = proj_quant or _os.environ.get("MTPLX_PROJ_QUANT") or None
@@ -2249,7 +2577,12 @@ def _model_classes_for_config(config: dict[str, Any]) -> tuple[type, type] | Non
     return Model, ModelArgs
 
 
-def _load_base_model(path: Path, config: dict[str, Any]) -> tuple[Any, Any]:
+def _load_base_model(
+    path: Path,
+    config: dict[str, Any],
+    *,
+    ple_pin_decision: PlePinDecision | None = None,
+) -> tuple[Any, Any]:
     if (
         config.get("architectures") == ["LagunaForCausalLM"]
         and str(config.get("model_type") or "").lower() == "laguna"
@@ -2281,9 +2614,16 @@ def _load_base_model(path: Path, config: dict[str, Any]) -> tuple[Any, Any]:
         model, _loaded_config = load_model(path, **load_kwargs)
         # In-tree models with SSD-resident sidecars (e.g. the qwen4_exp
         # n-gram table) finish wiring here — after weights, before serving.
-        post_load = getattr(model, "post_weight_load", None)
-        if callable(post_load):
-            post_load(path)
+        effective_ple_decision = (
+            ple_pin_decision
+            if ple_pin_decision is not None
+            else _LOAD_SCOPED_PLE_PIN_DECISION.get()
+        )
+        _invoke_post_weight_load(
+            model,
+            path,
+            ple_pin_decision=effective_ple_decision,
+        )
         return model, tokenizer
 
     from mlx_lm.utils import load as mlx_lm_load

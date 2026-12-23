@@ -336,7 +336,10 @@ def test_unfused_gdn_and_attention_projections_use_prefill_linear_helper(monkeyp
     import inspect
 
     gdn_src = inspect.getsource(qwen4_exp.GatedDeltaNet.__call__)
-    attn_src = inspect.getsource(qwen4_exp.Attention.__call__)
+    assert "self._call_single_pre_o_proj(x, cache)" in inspect.getsource(
+        qwen4_exp.Attention.__call__
+    )
+    attn_src = inspect.getsource(qwen4_exp.Attention._call_single_pre_o_proj)
     assert "_linear(self.in_proj_qkv, inputs)" in gdn_src
     assert "_linear(self.in_proj_z, inputs)" in gdn_src
     assert "_linear(self.q_proj, x)" in attn_src

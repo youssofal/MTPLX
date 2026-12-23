@@ -798,6 +798,58 @@ def test_dashboard_record_completion_records_lifetime_and_rolling():
     assert state.dashboard.prefill_history.snapshot()[-1]["prefill_tok_s"] == 900.0
 
 
+def test_first_token_from_prefill_does_not_set_a_decode_record() -> None:
+    state = _fake_state()
+    queue = state.dashboard.bus.subscribe()
+    # A one-token request used to report 1 / 0.001183 = 845.31 tok/s.
+    stats = {
+        "executed_speculation_mode": "block-drafter",
+        "generated_tokens": 1,
+        "prompt_eval_time_s": 0.075212,
+        "decode_elapsed_s": 0.001183,
+        "verify_calls": 0,
+    }
+    envelope = openai._metrics_envelope(
+        stats=stats, prompt_tokens=41, completion_tokens=1,
+        request_elapsed_s=0.565876, token_times=[0.459042], request_started_s=0.0,
+        lock_wait_time_s=0.0, session_id="probe", session_cache_hit=False,
+        cache_miss_reason="new_session", session_restore_mode="cold",
+        mtp_depth=0, generation_limits={},
+    )
+    openai._dashboard_record_completion(state, envelope=envelope, stats=stats)
+
+    assert envelope["decode_tok_s"] is None
+    assert envelope["display_decode_tok_s"] is None
+    assert envelope["request_tok_s"] == pytest.approx(1.76717, abs=0.00001)
+    assert envelope["ttft_s"] == 0.459042
+    assert state.dashboard.lifetime.snapshot()["completion_tokens_total"] == 1
+    assert state.dashboard.prefill_history.snapshot()[-1]["new_prefill_tokens"] == 41
+    assert queue.get_nowait()["kind"] == "completed"
+    assert queue.empty()
+    assert state.dashboard.rolling.snapshot()["count"] == 0
+
+    openai._dashboard_record_completion(
+        state, envelope={"completion_tokens": 101, "decode_tok_s": 100.0}, stats={}
+    )
+    rolling = state.dashboard.rolling.snapshot()
+    assert rolling["count"] == 1
+    assert rolling["mean"] == rolling["sticky_all_time_max"] == 100.0
+    assert queue.get_nowait()["kind"] == "completed"
+    assert queue.get_nowait()["kind"] == "new_max_tps"
+
+
+@pytest.mark.parametrize("tokens,rate", [(1, 845.3), (12, float("inf")), (12, float("nan")), (12, True)])
+def test_dashboard_rejects_invalid_rates_from_legacy_receipts(tokens: int, rate: float) -> None:
+    state = _fake_state()
+    openai._dashboard_record_completion(
+        state,
+        envelope={"completion_tokens": tokens, "decode_tok_s": rate, "display_decode_tok_s": rate},
+        stats={},
+    )
+    assert state.dashboard.rolling.snapshot()["count"] == 0
+    assert state.dashboard.lifetime.snapshot()["requests_total"] == 1
+
+
 def test_dashboard_record_completion_prefers_raw_decode_for_records():
     state = _fake_state()
 

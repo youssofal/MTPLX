@@ -84,6 +84,7 @@ from mtplx.engine.verdict_table import (
 )
 from mtplx.memory_plan import (
     GIB,
+    MAX_CONCURRENT_LANES,
     ModelMemoryProfile,
     admission_envelope_bytes,
     coarse_draft_vocab_bytes_from_config,
@@ -693,7 +694,8 @@ def test_os_headroom_floor_on_8gb_and_16gb_macs() -> None:
     for ram_gb in (32, 64, 128):
         total = ram_gb * GIB
         floor = os_headroom_floor_bytes(total)
-        env = admission_envelope_bytes(total)
+        # 0: not the GPU memory limit the Mac that runs this test was raised to.
+        env = admission_envelope_bytes(total, wired_limit_bytes=0)
         assert floor >= 4 * GIB
         assert env <= total - floor
 
@@ -861,11 +863,11 @@ def test_compute_mode_kv_pricing_lossless_vs_smode() -> None:
         # 32 GB Mac: 35B MoE at 16K fits >= 1 lane
         (32, "moe-35b-q4", 20.0, _moe_35b_config, 16384, 1, 8),
         # 64 GB Mac: Flash-Next at 32K scales multi-lane
-        (64, "flash-next-q4", 22.0, _flash_next_config, 32768, 2, 16),
+        (64, "flash-next-q4", 22.0, _flash_next_config, 32768, 2, MAX_CONCURRENT_LANES),
         # 64 GB Mac: Qwen4 Dense (omitted defaults) at 16K fits multi-lane
-        (64, "qwen4-dense-q4", 18.0, _qwen4_dense_omitted_defaults_config, 16384, 2, 16),
+        (64, "qwen4-dense-q4", 18.0, _qwen4_dense_omitted_defaults_config, 16384, 2, MAX_CONCURRENT_LANES),
         # 128 GB Mac: Qwen4 MoE (omitted defaults) at 32K scales up cleanly
-        (128, "qwen4-moe-q4", 44.0, _qwen4_moe_omitted_defaults_config, 32768, 4, 16),
+        (128, "qwen4-moe-q4", 44.0, _qwen4_moe_omitted_defaults_config, 32768, 4, MAX_CONCURRENT_LANES),
     ],
 )
 def test_recommended_max_lanes_full_hardware_and_model_matrix(
@@ -893,7 +895,7 @@ def test_recommended_max_lanes_full_hardware_and_model_matrix(
             lanes=lanes,
         )
         assert admitted.admitted is True
-        if lanes < 16:
+        if lanes < MAX_CONCURRENT_LANES:
             overflow = plan_unified_admission(
                 total_ram_bytes=ram_gb * GIB,
                 model_profile=profile,
@@ -1012,7 +1014,21 @@ def test_session_bank_profile_digest_and_compute_mode_isolation_ram_and_ssd(
     prev_dev = mx.default_device()
     mx.set_default_device(mx.cpu)
     try:
-        runtime = _DummyRuntime()
+        from mlx_lm.models.cache import KVCache
+
+        def _chat_cache(rows: int) -> KVCache:
+            kv = KVCache()
+            kv.update_and_fetch(
+                mx.ones((1, 2, rows, 8), dtype=mx.float16), mx.ones((1, 2, rows, 8), dtype=mx.float16)
+            )
+            mx.eval(kv.keys, kv.values)
+            return kv
+
+        runtime = SimpleNamespace(
+            model_path=Path("models/v3-test-model"),
+            mtp_enabled=False,
+            make_cache=lambda: [KVCache()],
+        )
         digest_lossless = compute_execution_profile_digest(
             model_path="models/v3-test-model",
             kv_layout="dim_major_v",
@@ -1045,11 +1061,10 @@ def test_session_bank_profile_digest_and_compute_mode_isolation_ram_and_ssd(
         entry = bank.put(
             runtime=runtime,
             token_ids=tokens,
-            cache=[_DummyTrimmableKV(len(tokens))],
+            cache=[_chat_cache(len(tokens))],
             logits=None,
             hidden=None,
             session_id="sess-mode",
-            nbytes_override=1024,
         )
         assert entry is not None
 
@@ -1100,14 +1115,6 @@ def test_session_bank_profile_digest_and_compute_mode_isolation_ram_and_ssd(
             block_size=64,
         )
         try:
-            from mlx_lm.models.cache import KVCache
-
-            kv = KVCache()
-            k_arr = mx.ones((1, 2, len(tokens), 8), dtype=mx.float16)
-            v_arr = mx.ones((1, 2, len(tokens), 8), dtype=mx.float16)
-            kv.update_and_fetch(k_arr, v_arr)
-            mx.eval(kv.keys, kv.values)
-
             bank_ssd_lossless = SessionBank(
                 max_entries=4,
                 max_bytes=16 * MIB,
@@ -1118,15 +1125,10 @@ def test_session_bank_profile_digest_and_compute_mode_isolation_ram_and_ssd(
                 kv_layout="dim_major_v",
                 compute_mode="lossless",
             )
-            rt_kv = SimpleNamespace(
-                model_path=Path("models/v3-test-model"),
-                mtp_enabled=False,
-                make_cache=lambda: [KVCache()],
-            )
             e_ssd = bank_ssd_lossless.put(
-                runtime=rt_kv,
+                runtime=runtime,
                 token_ids=tokens,
-                cache=[kv],
+                cache=[_chat_cache(len(tokens))],
                 logits=mx.zeros((1, 8), dtype=mx.float16),
                 hidden=mx.zeros((1, 1, 8), dtype=mx.float16),
                 session_id="sess-ssd",
@@ -1141,7 +1143,7 @@ def test_session_bank_profile_digest_and_compute_mode_isolation_ram_and_ssd(
 
             # Same digest restores from SSD.
             restored_same = bank_ssd_lossless.restore(
-                runtime=rt_kv,
+                runtime=runtime,
                 token_ids=tokens + [999],
                 session_id="sess-ssd",
             )
@@ -1159,7 +1161,7 @@ def test_session_bank_profile_digest_and_compute_mode_isolation_ram_and_ssd(
                 compute_mode="smode_std",
             )
             restored_other = bank_ssd_smode.restore(
-                runtime=rt_kv,
+                runtime=runtime,
                 token_ids=tokens + [999],
                 session_id="sess-ssd",
             )

@@ -50,6 +50,7 @@ enum class KvLayout : uint8_t {
   kTieredRot8 = 2,
   kTieredRotK5V4 = 3,
   kTieredRotK4V4 = 4,
+  kQsaSymInt8 = 5,
 };
 
 enum class WeightCodec : uint8_t {
@@ -110,6 +111,7 @@ enum class StopReason : uint8_t {
   kGrammarComplete = 6,
   kCancelled = 7,
   kError = 8,
+  kMemoryStop = 9,
 };
 
 enum class StorageBackend : uint8_t {

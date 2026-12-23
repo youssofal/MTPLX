@@ -32,6 +32,7 @@ from .models.nemochonk import NemoChonkDSACache
 
 SITE_NAME = "nemochonk.draft"
 _SITE_ATTR = "_mtplx_native_nemochonk_draft_site"
+_ACCEPT_ATTR = "_mtplx_native_nemochonk_accept_site"
 _COMPILED_ATTR = "_mtplx_nemochonk_draft_programs"
 _BASE_BUCKET = 1024
 _STEP_BUCKET = 4096
@@ -48,6 +49,38 @@ class DeviceProposals(NamedTuple):
     tokens: mx.array
     ids: mx.array
     probs: mx.array
+
+
+class OpenRollout(NamedTuple):
+    """A rollout the GPU is still running, for the verifier that follows it there.
+
+    ``window`` is the check's input: the primary token and every draft.
+    ``proposals`` are what acceptance needs. ``read`` gives what ``rollout``
+    returns without ``lead``, and waits for it. ``settle`` puts the draft
+    history behind the primary once the number of kept drafts before it is
+    known; until then the cache is as it was. ``declined`` says why MLX ran
+    it, "" for a live program.
+    """
+
+    window: mx.array
+    proposals: DeviceProposals
+    read: Callable[[], tuple[list[int], list[Any] | DeviceProposals, mx.array]]
+    settle: Callable[[int], None]
+    declined: str
+
+
+class Behind(NamedTuple):
+    """The last check and what it kept: where a rollout starts.
+
+    The values can still be on the GPU. ``rows`` are all its hidden rows
+    ``[1, depth + 1, D]``, ``window`` its input tokens ``[1, depth + 1]``,
+    ``kept`` how many drafts stand and ``token`` the one drawn behind them.
+    """
+
+    rows: mx.array
+    window: mx.array
+    kept: mx.array
+    token: mx.array
 
 
 def native_min_p_probs(logits: mx.array) -> mx.array:
@@ -257,6 +290,13 @@ def draft_site(rt: Any, *, create: bool = True) -> ReplaySite | None:
     )
 
 
+def accept_site(rt: Any) -> ReplaySite | None:
+    """``ReplaySite("nemochonk.accept")``: the round's last launches."""
+    if not (mx.default_device() == mx.gpu and mx.metal.is_available()):
+        return getattr(rt, _ACCEPT_ATTR, None)
+    return _engine_sites.site_for(rt, _ACCEPT_ATTR, "nemochonk.accept", weights=lambda _rt: [], pin_operands=True)
+
+
 def ensure_mtp_cache_capacity(mtp_cache: Any, extra_tokens: int) -> None:
     """Grow tensor-offset-promoted ``NemoChonkDSACache`` entries before an append."""
     if not mtp_cache or int(extra_tokens) <= 0:
@@ -373,6 +413,8 @@ class NemoChonkDraftProgram:
             tuple[Any, ...], tuple[Any, dict[str, Any]]
         ] = compiled_cache
         self._scalar_slots: dict[Any, mx.array] = {}
+        # The next round's drafts, and the ``(kept, token)`` they start behind.
+        self._ahead: tuple[OpenRollout, tuple[int, int]] | None = None
         self.native_steps: int = 0
         self.compiled_steps: int = 0
         self.fallback_steps: int = 0
@@ -817,8 +859,10 @@ class NemoChonkDraftProgram:
         shortlist_r = min(64, max(1, int(vocab_size)))
 
         def draft_rollout(
-            hidden_3d: mx.array,
-            tok_2d: mx.array,
+            rows_3d: mx.array,
+            checked: mx.array,
+            kept: mx.array,
+            primary: mx.array,
             *rest: mx.array,
         ) -> tuple[mx.array, ...]:
             if sampled:
@@ -841,15 +885,26 @@ class NemoChonkDraftProgram:
 
                 apply_fn, _ = _nemochonk_sampling_fns()
 
-            cur_h = hidden_3d
-            cur_tok = tok_2d
+            cur_h = mx.take(rows_3d, kept, axis=1)[:, None, :]
+            cur_tok = primary.reshape(1, 1)
             tok_out_list: list[mx.array] = []
+            fed: list[mx.array] = [cur_tok]
             cids_list: list[mx.array] = []
             cprobs_list: list[mx.array] = []
             bad_list: list[mx.array] = []
             shortlist = getattr(text_model, "_draft_shortlist_head", None) if use_shortlist else None
 
             with attention_phase("ar_decode"), compiled_step_body():
+                # The rows the last check kept enter the draft layer's history
+                # with the main model's hidden state. Every row is written and
+                # the position then set behind the kept ones, so one program
+                # serves any count: the drafts below overwrite the rest.
+                starts = [twin._offset_arr for twin in shadow]
+                text_model.mtp.forward_hidden(
+                    rows_3d[:, :-1], checked[:, 1:], text_model.model.embed_tokens, cache=shadow
+                )
+                for twin, start in zip(shadow, starts):
+                    twin._offset_arr = start + kept
                 for step_i in range(int(depth)):
                     if shortlist is not None:
                         next_h = text_model.mtp.forward_hidden(
@@ -923,17 +978,22 @@ class NemoChonkDraftProgram:
                     tok_out_list.append(tok_i if checked_tok is None else checked_tok)
                     cur_h = next_h[:, -1:, :]
                     cur_tok = tok_i.reshape(1, 1)
+                    fed.append(cur_tok)
 
             state_out: list[mx.array] = []
-            for twin in shadow:
+            for twin, start in zip(shadow, starts):
+                # Only the primary's own row stands on the main model's hidden
+                # state; the next rollout writes over the drafts' rows.
+                twin._offset_arr = start + kept + 1
                 state_out.extend(twin.state_leaves)
             toks_1d = mx.stack(tok_out_list, axis=0)
+            window = mx.concatenate(fed, axis=1)
             if sampled:
                 cids_2d = mx.stack(cids_list, axis=0)
                 cprobs_2d = mx.stack(cprobs_list, axis=0)
-                return (toks_1d, cids_2d, cprobs_2d, cur_h, *state_out)
+                return (toks_1d, cids_2d, cprobs_2d, cur_h, window, *state_out)
             bad_1d = mx.stack(bad_list, axis=0)
-            return (toks_1d, bad_1d, cur_h, *state_out)
+            return (toks_1d, bad_1d, cur_h, window, *state_out)
 
         compiled_fn = mx.compile(draft_rollout)
         while len(self._compiled_programs) >= _MAX_COMPILED:
@@ -955,7 +1015,9 @@ class NemoChonkDraftProgram:
         uniforms: Sequence[float] | None = None,
         return_distributions: bool = False,
         device_proposals: bool = False,
-    ) -> tuple[list[int], list[Any] | DeviceProposals, mx.array] | None:
+        lead: bool = False,
+        resume: tuple[mx.array, Sequence[int]] | Behind | None = None,
+    ) -> tuple[list[int], list[Any] | DeviceProposals, mx.array] | OpenRollout | None:
         """Run all ``depth`` MTP draft steps inside ONE compiled/native CB.
 
         Eliminates intermediate host syncs between draft steps 0..depth-1 while
@@ -963,22 +1025,39 @@ class NemoChonkDraftProgram:
         ``StateWindow(..., rows=depth, ...)`` and returning exact Class B compact
         proposals for the verifier. Only the native verifier can consume raw
         device rows. All other callers retain the SparseDistribution contract.
+
+        With ``lead`` a sampled rollout returns an :class:`OpenRollout`. A live
+        program returns it as soon as its launches are committed, and the
+        check is encoded while it runs.
+
+        ``resume`` is ``(rows, tokens)`` of the last check, ``depth + 1`` hidden
+        rows and the tokens it kept: the rollout adds them to the draft history
+        itself and starts from the row behind them, so ``draft_hidden`` is not
+        read. Without it the history already holds every kept token. A
+        :class:`Behind` is the same with values the host has not seen; the
+        caller settles the open rollout when it has.
         """
         n_depth = int(depth)
-        if n_depth < 2 or not _is_nemochonk_mtp_cache(mtp_cache):
+        if n_depth < 1 or not _is_nemochonk_mtp_cache(mtp_cache):
             return None
         entries: list[NemoChonkDSACache] = list(mtp_cache)
         if any(e.kv_cache is None for e in entries):
             return None
+        engine = getattr(self._site, "_engine", None)
+        if getattr(engine, "leads", None):
+            engine.finish_leads(self._site)  # an ended request can leave its last one open
 
+        unseen = isinstance(resume, Behind)
         promoted_or_grew = False
         for e in entries:
-            needed = int(e.offset) + max(16, n_depth + 4)
+            needed = int(e.offset) + max(16, 2 * n_depth + 4)
+            if unseen and (e._offset_arr is None or int(e.offset) + 2 * n_depth > int(e.capacity)):
+                return None
             if e._offset_arr is None:
                 target_cap = _next_bucket(needed, int(e.capacity))
                 e.promote_tensor_offset(target_cap)
                 promoted_or_grew = True
-            elif int(e.offset) + n_depth > int(e.capacity):
+            elif int(e.offset) + 2 * n_depth > int(e.capacity):
                 target_cap = _next_bucket(needed, int(e.capacity))
                 e.ensure_capacity(target_cap)
                 promoted_or_grew = True
@@ -989,16 +1068,21 @@ class NemoChonkDraftProgram:
             del leaves_to_eval
             _ensure_offset_zero_leaves(entries)
 
-        hidden_3d = (
-            draft_hidden[:, -1:, :]
-            if draft_hidden.ndim == 3 and int(draft_hidden.shape[1]) != 1
-            else (
-                draft_hidden.reshape(1, 1, -1)
-                if draft_hidden.ndim != 3
-                else draft_hidden
+        kept: Sequence[int] = ()
+        if unseen:
+            start = resume
+        else:
+            if resume is None:
+                row = draft_hidden.reshape(1, -1, draft_hidden.shape[-1])[:, -1:, :]
+                rows_3d = mx.concatenate([row] + [mx.zeros_like(row)] * n_depth, axis=1)
+            else:
+                rows_3d, kept = resume
+            start = Behind(
+                rows_3d,
+                mx.array([[0, *kept, *[0] * (n_depth - len(kept))]], dtype=mx.int32),
+                mx.array(len(kept), dtype=mx.int32),
+                _write_i32_slot(self._scalar_slots, "rollout_tok", (), int(primary_token)),
             )
-        )
-        tok_2d = _write_i32_slot(self._scalar_slots, "draft_tok", (1, 1), int(primary_token))
         state_in: list[mx.array] = []
         leaf_counts: list[int] = []
         for e in entries:
@@ -1033,19 +1117,19 @@ class NemoChonkDraftProgram:
                 int(getattr(draft_sampler, "top_k", 0) or 0),
             )
             u_arr = mx.array([float(uniforms[i]) for i in range(n_depth)], dtype=mx.float32)
-            inputs = [hidden_3d, tok_2d, u_arr, *state_in]
-            in_pos = 3
-            out_pos = 4
+            inputs = [*start, u_arr, *state_in]
+            in_pos = 5
+            out_pos = 5
         else:
             sampler_sig = (0.0, 1.0, 0.0, 0)
-            inputs = [hidden_3d, tok_2d, *state_in]
-            in_pos = 2
-            out_pos = 3
+            inputs = [*start, *state_in]
+            in_pos = 4
+            out_pos = 4
         del state_in
 
         fn, host = self._get_rollout_program(
             entries,
-            hidden_3d.dtype,
+            start.rows.dtype,
             n_depth,
             use_shortlist,
             sampled=sampled,
@@ -1061,7 +1145,7 @@ class NemoChonkDraftProgram:
             "rollout",
             n_depth,
             len(entries),
-            str(hidden_3d.dtype),
+            str(start.rows.dtype),
             bool(use_shortlist),
             bool(sampled),
             sampler_sig if sampled else (),
@@ -1074,11 +1158,11 @@ class NemoChonkDraftProgram:
         for n_leaves in leaf_counts:
             if n_leaves == 3:
                 offset_idx = cur_in + 2
-                windows.append((cur_in, 1, offset_idx, n_depth, cur_out))
-                windows.append((cur_in + 1, 1, offset_idx, n_depth, cur_out + 1))
+                windows.append((cur_in, 1, offset_idx, 2 * n_depth, cur_out))
+                windows.append((cur_in + 1, 1, offset_idx, 2 * n_depth, cur_out + 1))
             elif n_leaves == 2:
                 offset_idx = cur_in + 1
-                windows.append((cur_in, 1, offset_idx, n_depth, cur_out))
+                windows.append((cur_in, 1, offset_idx, 2 * n_depth, cur_out))
             cur_in += n_leaves
             cur_out += n_leaves
 
@@ -1089,6 +1173,7 @@ class NemoChonkDraftProgram:
             and not site.declined()
         )
         ticket = None
+        before = dict(site.counters["fallback"]) if can_native else {}
         if can_native and site is not None:
             quiet = site.quiet_start(int(committed), family)
             if site.plan(geometry, quiet=quiet, family=family):
@@ -1101,6 +1186,7 @@ class NemoChonkDraftProgram:
                     windows=windows or None,
                     kin=family,
                     should_stop=should_stop,
+                    lead=lead,
                 )
 
         if ticket is not None and ticket.native:
@@ -1122,29 +1208,22 @@ class NemoChonkDraftProgram:
             self.compiled_steps += 1
 
         del inputs
-        if sampled:
-            toks_1d = outputs[0]
-            cids_2d = outputs[1]
-            cprobs_2d = outputs[2]
-            bad_1d = None
-            last_hidden = outputs[3]
-            state_out = outputs[4:]
-        else:
-            toks_1d = outputs[0]
-            cids_2d = None
-            cprobs_2d = None
-            bad_1d = outputs[1]
-            last_hidden = outputs[2]
-            state_out = outputs[3:]
+        toks_1d = outputs[0]
+        cids_2d, cprobs_2d = (outputs[1], outputs[2]) if sampled else (None, None)
+        bad_1d = None if sampled else outputs[1]
+        state_out = list(outputs[5 if sampled else 4 :])
+        last_hidden, window = outputs[3 if sampled else 2], outputs[4 if sampled else 3]
 
-        pos = 0
-        for e, n_leaves in zip(entries, leaf_counts):
-            e.set_state_leaves(state_out[pos : pos + n_leaves])
-            e._offset = int(e._offset) + n_depth
-            if e.idx_k_cache is not None:
-                e.idx_offset = int(e.idx_offset) + n_depth
-            pos += n_leaves
-        del state_out
+        def settle(n_kept: int) -> None:
+            for e, n_leaves in zip(entries, leaf_counts):
+                e.set_state_leaves(state_out[:n_leaves])
+                del state_out[:n_leaves]
+                e._offset = int(e._offset) + n_kept + 1
+                if e.idx_k_cache is not None:
+                    e.idx_offset = int(e.idx_offset) + n_kept + 1
+
+        if not unseen:
+            settle(len(kept))
 
         if ticket is not None:
             ticket.finish(outputs)
@@ -1157,11 +1236,40 @@ class NemoChonkDraftProgram:
             for _ in range(n_depth):
                 counter("draft_mtp_calls")
 
+        def read() -> tuple[list[int], list[Any] | DeviceProposals, mx.array]:
+            return NemoChonkDraftProgram._read_rollout(
+                toks_1d, cids_2d, cprobs_2d, bad_1d, last_hidden, vocab_size,
+                return_distributions=return_distributions,
+                device_proposals=device_proposals and sampler_sig in _PICK64_SAMPLERS,
+            )
+
+        if unseen or (lead and sampled):
+            declined = ""
+            if ticket is None or not ticket.native:
+                after = site.counters["fallback"] if can_native else {}
+                declined = next((why for why, n in after.items() if n > before.get(why, 0)), "compiled")
+            return OpenRollout(window, DeviceProposals(toks_1d, cids_2d, cprobs_2d), read, settle, declined)
+        return read()
+
+    @staticmethod
+    def _read_rollout(
+        toks_1d: mx.array,
+        cids_2d: mx.array | None,
+        cprobs_2d: mx.array | None,
+        bad_1d: mx.array | None,
+        last_hidden: mx.array,
+        vocab_size: int,
+        *,
+        return_distributions: bool,
+        device_proposals: bool,
+    ) -> tuple[list[int], list[Any] | DeviceProposals, mx.array]:
+        """The drafts and what each was drawn from, checked."""
         toks_list = toks_1d.tolist()
+        n_depth = len(toks_list)
+        sampled = cids_2d is not None
         if (
             device_proposals
             and return_distributions
-            and sampler_sig in _PICK64_SAMPLERS
             and mx.default_device() == mx.gpu
             and cids_2d is not None
             and cprobs_2d is not None
@@ -1230,6 +1338,79 @@ class NemoChonkDraftProgram:
             else:
                 dists = [None] * n_depth
         return toks_list, dists, last_hidden
+
+
+    def accept(
+        self,
+        compiled: Callable[..., tuple[mx.array, ...]],
+        logits: mx.array,
+        rows: mx.array,
+        drafts: OpenRollout,
+        uniforms: Sequence[float],
+        cache: Sequence[Any],
+        *,
+        committed: int,
+        should_stop: Callable[[], bool] | None = None,
+        ahead: Callable[..., OpenRollout | None] | None = None,
+    ) -> tuple[tuple[mx.array, ...], float]:
+        """Acceptance and the residual or bonus draw behind the check, as a replay.
+
+        ``logits`` and the hidden ``rows`` are the check's. Returns
+        ``compiled``'s five results and the GPU seconds of the drafts.
+        ``uniforms`` holds one draw per draft and the last draw. The recurrent
+        layers of ``cache`` are rewound to the kept rows on the way.
+
+        ``ahead(resume=...)`` is ``rollout`` for the next round. It starts from
+        this acceptance while that is still on the GPU, so the GPU drafts
+        while the host reads this round, and ``claim`` hands the drafts over.
+        """
+        rewinds = [entry for entry in cache if getattr(entry, "rewinds_natively", False)]
+        inputs = [logits, *drafts.proposals, mx.array(list(uniforms), dtype=mx.float32)]
+        for entry in rewinds:
+            inputs += [entry.ssm_snapshots, entry.conv_history]
+        key = (tuple(logits.shape), str(logits.dtype), len(rewinds))
+        site, ticket = accept_site(self.rt) if self._native_enabled else None, None
+        if site is not None and not site.declined():
+            quiet = site.quiet_start(int(committed), "accept")
+            if site.plan(key, quiet=quiet, family="accept"):
+                ticket = site.begin(
+                    key, inputs, quiet=quiet, planned=True, kin="accept", should_stop=should_stop, lead=True
+                )
+        native = ticket is not None and ticket.native
+        outputs = ticket.outputs if native else compiled(*inputs)
+        if ticket is not None:
+            ticket.finish(outputs)
+        else:
+            mx.eval(*outputs)
+        engine = getattr(self._site, "_engine", None)
+        rollout, drafted_s = None, 0.0
+        if engine is not None:
+            drafted_s = engine.finish_leads(self._site)
+            if native and ahead is not None:
+                rollout = ahead(resume=Behind(rows, drafts.window, outputs[0], outputs[1]))
+            engine.finish_leads(site if native else None)
+        kept, token = int(outputs[0].item()), int(outputs[1].item())
+        if rollout is not None:
+            self._ahead = (rollout, (kept, token))
+        for i, entry in enumerate(rewinds):
+            entry.rewound = (entry.ssm_snapshots, kept + 1, *outputs[5 + 2 * i : 7 + 2 * i])
+        return tuple(outputs[:5]), drafted_s
+
+    def claim(self, kept: int, token: int) -> OpenRollout | None:
+        """The drafts ``accept`` started, if they began where this round does."""
+        rollout, start = self._ahead or (None, None)
+        if start != (kept, token):
+            self.drop()
+            return None
+        self._ahead = None
+        rollout.settle(kept)
+        return rollout
+
+    def drop(self) -> None:
+        """Forget them. They wrote only rows behind the end of the draft history."""
+        if self._ahead is not None:
+            self._ahead = None
+            self._site._engine.finish_leads()
 
 
 def for_request(

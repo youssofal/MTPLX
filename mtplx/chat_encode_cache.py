@@ -10,7 +10,7 @@ could even run.
 This cache memoizes the FINAL token ids keyed on every input that affects
 encoding. It is content-keyed (full messages/tools payload hashed), so two
 requests that differ anywhere — including inside image payloads — never
-share an entry. Hits return a copy; entries are immutable tuples.
+share an entry. Hits return a copy.
 
 Env: MTPLX_CHAT_ENCODE_CACHE=off disables; MTPLX_CHAT_ENCODE_CACHE_ENTRIES
 overrides capacity (default 128).
@@ -19,12 +19,13 @@ overrides capacity (default 128).
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import threading
 from array import array
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Callable
 
 
 def _env_flag_on(name: str, default: str = "on") -> bool:
@@ -37,6 +38,10 @@ def _env_flag_on(name: str, default: str = "on") -> bool:
 
 
 class ChatEncodeCache:
+    # Ids are kept as int32 arrays, 4 bytes a token, and bounded in all: as
+    # tuples of Python integers, 64 turns of a 200K-token conversation held 1 GB.
+    MAX_TOKENS = 1 << 22
+
     def __init__(self, max_entries: int | None = None) -> None:
         if max_entries is None:
             try:
@@ -45,7 +50,8 @@ class ChatEncodeCache:
                 max_entries = 128
         self.max_entries = max(1, max_entries)
         self._lock = threading.Lock()
-        self._entries: OrderedDict[str, tuple[tuple[int, ...], dict[str, Any]]] = OrderedDict()
+        self._entries: OrderedDict[str, tuple[array, dict[str, Any]]] = OrderedDict()
+        self._stored_tokens = 0
         self.hits = 0
         self.misses = 0
 
@@ -75,20 +81,30 @@ class ChatEncodeCache:
             self._entries.move_to_end(key)
             self.hits += 1
             ids, observability = entry
-        return list(ids), dict(observability)
+        return ids.tolist(), dict(observability)
 
     def put(self, key: str, ids: list[int], observability: dict[str, Any]) -> None:
-        entry = (tuple(ids), dict(observability))
+        try:
+            entry = (array("i", ids), dict(observability))
+        except OverflowError:
+            return
         with self._lock:
+            previous = self._entries.pop(key, None)
+            if previous is not None:
+                self._stored_tokens -= len(previous[0])
             self._entries[key] = entry
-            self._entries.move_to_end(key)
-            while len(self._entries) > self.max_entries:
-                self._entries.popitem(last=False)
+            self._stored_tokens += len(entry[0])
+            while len(self._entries) > self.max_entries or (
+                self._stored_tokens > self.MAX_TOKENS and len(self._entries) > 1
+            ):
+                _, (dropped, _) = self._entries.popitem(last=False)
+                self._stored_tokens -= len(dropped)
 
     def clear(self) -> int:
         with self._lock:
             cleared = len(self._entries)
             self._entries.clear()
+            self._stored_tokens = 0
             return cleared
 
     def stats(self) -> dict[str, int]:
@@ -119,10 +135,11 @@ class ChatSegmentEncodeMemo:
     count; least recently used entries go first.
 
     Env: MTPLX_CHAT_SEGMENT_MEMO=off disables; MTPLX_CHAT_SEGMENT_MEMO_TOKENS
-    overrides the token budget (default 1,048,576, about 4 MB of ids).
+    overrides the token budget (default 4,194,304, about 16 MB of ids: several
+    agents with long conversations, or one that fills a 1M window).
     """
 
-    DEFAULT_MAX_TOKENS = 1 << 20
+    DEFAULT_MAX_TOKENS = 1 << 22
     MAX_ENTRIES = 4096
 
     def __init__(self, max_tokens: int | None = None) -> None:
@@ -207,3 +224,32 @@ def _env_int(name: str, default: int) -> int:
 
 
 GLOBAL_CHAT_SEGMENT_MEMO = ChatSegmentEncodeMemo()
+
+# A shorter piece is tokenized about as fast as it is looked up.
+_REMEMBERED_MIN_CHARS = 64
+_remembering_serial = itertools.count()
+
+
+def remembering(encode: Callable[[str], list[int]]) -> Callable[[str], list[int]]:
+    """``encode``, remembering the ids of the pieces it has encoded.
+
+    For a tokenizer that never changes once built: its ids depend on the text
+    alone. Agent clients send the whole conversation every turn, and with this
+    only its new pieces are tokenized. All of it, 120K tokens, took 100 ms and
+    more before each first token and again for the save after the answer.
+    """
+
+    tokenizer_key = f"remembering-{next(_remembering_serial)}"
+    memo = GLOBAL_CHAT_SEGMENT_MEMO
+
+    def encode_piece(text: str) -> list[int]:
+        if len(text) < _REMEMBERED_MIN_CHARS or not memo.enabled():
+            return encode(text)
+        key = memo.make_key(tokenizer_key=tokenizer_key, text=text)
+        ids = memo.get(key)
+        if ids is None:
+            ids = encode(text)
+            memo.put(key, ids)
+        return ids
+
+    return encode_piece

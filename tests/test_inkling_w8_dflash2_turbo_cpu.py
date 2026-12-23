@@ -982,12 +982,17 @@ def test_generation_emits_first_token_before_commit_ar_prompt_state_with_untouch
     assert out_a.stats.prompt_eval_time_s == pytest.approx(0.02)
     assert out_a.stats.decode_elapsed_s < 0.025
     assert out_a.stats.elapsed_s >= 0.03
+    # Inkling includes the first draw in its timer, even with a block drafter.
+    from mtplx.server.openai import _decode_timing
+
+    assert _decode_timing(out_a.stats.to_dict())[0] == pytest.approx(out_a.stats.decode_tok_s)
 
     # Scenario B: Abort fires right after token #1 -> prompt state STILL committed cleanly, zero decode steps!
     out_b, events_b, streamed_b, snap_b = _run_scenario(
         emit_first_tok=first_tok, abort_after_first=True, max_tokens=5
     )
     assert out_b.tokens == [first_tok]
+    assert out_b.stats.decode_tok_s == 0.0
     assert streamed_b == [[first_tok]]
     assert snap_b == [len(prompt_ids)]
     assert "commit_prompt_state" in events_b

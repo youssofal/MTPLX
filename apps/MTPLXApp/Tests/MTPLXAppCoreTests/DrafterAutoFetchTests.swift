@@ -7,8 +7,6 @@ import XCTest
 /// finish never stands between the user and a running model. The CLI here is
 /// a shell stand-in: nothing reaches the network, the GPU or a real model.
 final class DrafterAutoFetchTests: XCTestCase {
-    private static let gib: UInt64 = 1 << 30
-
     override func setUp() {
         super.setUp()
         L10n.activate(.english)
@@ -106,15 +104,18 @@ final class DrafterAutoFetchTests: XCTestCase {
 
     private func decision(
         _ configuration: MTPLXAppConfiguration,
-        generation: Int?,
-        gib: UInt64,
         row: OptionalDrafterInfo? = nil
     ) -> DrafterAutoFetch.Decision {
-        DrafterAutoFetch.decision(
-            configuration: configuration,
-            chipGeneration: generation,
-            memoryBytes: gib * Self.gib,
-            checkRow: row
+        DrafterAutoFetch.decision(configuration: configuration, checkRow: row)
+    }
+
+    /// The engine's answer for a pack whose drafter is not on this Mac.
+    private func missing(usedByDefault: Bool = true, in folder: URL? = nil) -> OptionalDrafterInfo {
+        OptionalDrafterInfo(
+            available: true,
+            installed: false,
+            targetPath: folder?.path,
+            defaultInLossless: usedByDefault
         )
     }
 
@@ -127,69 +128,116 @@ final class DrafterAutoFetchTests: XCTestCase {
     private static let inkling = "Youssofal--Inkling-2-Mini-MTPLX-Optimized-Speed"
     private static let qwen4 = "Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed"
     private static let qwen38 = "Youssofal--Qwen3.8-27B-MTPLX-Optimized-Speed"
-    private static let qwen36 = "Youssofal--Qwen3.6-27B-MTPLX-Optimized-Speed"
 
-    // MARK: (a) Default mode on an eligible Mac
+    // MARK: (a) The engine decides, the app follows
 
-    func testNanoAutoSkipsTheUnusedDownloadButHonorsExplicitBlocks() throws {
-        guard #available(macOS 26.2, *) else { return }
+    func testTheAppFollowsTheEnginesAnswerAndNothingElse() async throws {
         let root = temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let pack = try makePack("Youssofal--NemoChonk-Nano-95B-A7B-MTPLX-Bare-Speed", in: root)
-        let row = OptionalDrafterInfo(available: true, installed: false, defaultInLossless: true)
-        for mode in MTPLXComputeMode.allCases {
-            let config = configuration(pack, computeMode: mode)
-            XCTAssertEqual(decision(config, generation: 5, gib: 128, row: row), .skip(.nativeMTPDefault))
-        }
-        let pinned = configuration(pack, computeMode: .smodeStandard, speculation: .blockDrafter)
-        XCTAssertEqual(decision(pinned, generation: 5, gib: 128),
-                       .fetch(pack: pack, drafterFolder: pack.appendingPathComponent("block_drafter", isDirectory: true)))
-    }
+        let pack = try makePack(Self.inkling, in: root)
+        let folder = pack.appendingPathComponent("drafter", isDirectory: true)
+        let row = missing(in: folder)
 
-    func testDefaultModeOnAllAppleSiliconMacsFetchesTheMissingDrafter() async throws {
-        // The upgrader this exists for: a 2.13.3 pack on disk, any Apple
-        // Silicon Mac meeting the family's memory floor (36 GB for Qwen 4,
-        // 32 GB for Inkling), nothing changed in Settings.
-        let root = temporaryDirectory()
-        let inkling = try makePack(Self.inkling, in: root)
-        let qwen4 = try makePack(Self.qwen4, in: root)
-        XCTAssertEqual(MTPLXModelOption.modelFamily(for: qwen4.path), Qwen4Family.moe)
-        XCTAssertEqual(DrafterAutoFetch.defaultModeMinimumGeneration, 1)
-        XCTAssertEqual(DrafterAutoFetch.defaultModeMinimumMemoryBytes, 36 << 30)
-        XCTAssertEqual(DrafterAutoFetch.minimumMemoryBytes(forFamily: Qwen4Family.moe), 36 << 30)
-        XCTAssertEqual(DrafterAutoFetch.minimumMemoryBytes(forFamily: "inkling2"), 32 << 30)
-        XCTAssertEqual(DrafterAutoFetch.minimumMemoryBytes(forFamily: "inkling2_loop"), 32 << 30)
-        XCTAssertEqual(DrafterAutoFetch.minimumMemoryBytes(forFamily: "unknown"), 36 << 30)
-
-        // M1 through M5+ all qualify at their family's memory floor.
-        for generation in [1, 2, 3, 4, 5, 7] {
-            XCTAssertEqual(
-                decision(configuration(inkling), generation: generation, gib: 32),
-                .fetch(pack: inkling, drafterFolder: inkling.appendingPathComponent("drafter", isDirectory: true)),
-                "Inkling M\(generation) 32 GB"
-            )
-            XCTAssertEqual(
-                decision(configuration(qwen4), generation: generation, gib: 36),
-                .fetch(pack: qwen4, drafterFolder: qwen4.appendingPathComponent("block_drafter", isDirectory: true)),
-                "Qwen 4 M\(generation) 36 GB"
-            )
-        }
+        // An untouched launch drafts with it, and it is not here: fetch it.
+        XCTAssertEqual(decision(configuration(pack), row: row), .fetch(pack: pack, drafterFolder: folder))
+        // The engine says an untouched launch does not use it on this Mac
+        // (too little memory, or the model's own heads are faster).
+        XCTAssertEqual(
+            decision(configuration(pack), row: missing(usedByDefault: false, in: folder)),
+            .skip(.leftToTheEngine)
+        )
+        // No answer yet, or no drafter published: the app does not guess.
+        XCTAssertEqual(decision(configuration(pack)), .skip(.leftToTheEngine))
+        XCTAssertEqual(
+            decision(configuration(pack), row: OptionalDrafterInfo(available: false, installed: false)),
+            .skip(.leftToTheEngine)
+        )
+        // Usable from the shared cache.
+        XCTAssertEqual(
+            decision(configuration(pack), row: OptionalDrafterInfo(available: true, installed: true, defaultInLossless: true)),
+            .skip(.drafterInstalled)
+        )
+        // A pack that is not on this Mac.
+        XCTAssertEqual(
+            decision(MTPLXAppConfiguration(model: "SomeOrg/Inkling-2-Mini-Custom-Not-Downloaded"), row: row),
+            .skip(.packNotOnDisk)
+        )
 
         // The fetch runs the delta command and nothing else, then proceeds.
-        let drafterFolder = inkling.appendingPathComponent("drafter", isDirectory: true)
-        let (cli, argvLog) = try installingCLI(in: root, drafterFolder: drafterFolder)
+        let (cli, argvLog) = try installingCLI(in: root, drafterFolder: folder)
         let outcome = await DrafterAutoFetch.fetch(
-            pack: inkling,
-            drafterFolder: drafterFolder,
+            pack: pack,
+            drafterFolder: folder,
             downloader: downloader(cli: cli, home: root)
         )
         XCTAssertEqual(outcome, .installed)
-        XCTAssertEqual(argv(argvLog), ["models --install-drafter \(inkling.path) --progress-json"])
-        XCTAssertTrue(MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: inkling.path))
+        XCTAssertEqual(argv(argvLog), ["models --install-drafter \(pack.path) --progress-json"])
+        XCTAssertTrue(MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: pack.path))
 
         // With the drafter in place the next Play checks one folder and
         // starts: no subprocess, no network.
-        XCTAssertEqual(decision(configuration(inkling), generation: 1, gib: 32), .skip(.drafterInstalled))
+        XCTAssertEqual(decision(configuration(pack), row: row), .skip(.drafterInstalled))
+    }
+
+    func testASavedChoiceAlwaysWins() throws {
+        let root = temporaryDirectory()
+        // Its own heads are faster, so an untouched launch never fetches the
+        // 1.84 GB drafter, in either mode.
+        let nano = try makePack("Youssofal--NemoChonk-Nano-95B-A7B-MTPLX-Bare-Speed", in: root)
+        let folder = nano.appendingPathComponent("block_drafter", isDirectory: true)
+        let row = missing(usedByDefault: false, in: folder)
+        for mode in MTPLXComputeMode.allCases {
+            XCTAssertEqual(decision(configuration(nano, computeMode: mode), row: row), .skip(.leftToTheEngine))
+            // Picked by name, it is fetched.
+            XCTAssertEqual(
+                decision(configuration(nano, computeMode: mode, speculation: .blockDrafter), row: row),
+                .fetch(pack: nano, drafterFolder: folder)
+            )
+        }
+        // The model's own heads, or no drafting, picked where the engine
+        // would use the block drafter: nothing to fetch.
+        let qwen4 = try makePack(Self.qwen4, in: root)
+        for pinned in [MTPLXSpeculationMode.mtp, .off] {
+            for mode in MTPLXComputeMode.allCases {
+                XCTAssertEqual(
+                    decision(configuration(qwen4, computeMode: mode, speculation: pinned), row: missing()),
+                    .skip(.speculationPinned)
+                )
+            }
+        }
+    }
+
+    func testSModeStartsAtOnceAndTheEngineFetches() throws {
+        // The 27B drafts with it in S-Mode only. The engine starts on the
+        // model's own heads, says so, and fetches while it answers.
+        let root = temporaryDirectory()
+        let pack = try makePack(Self.qwen38, in: root)
+        XCTAssertEqual(MTPLXModelOption.modelFamily(for: pack.path), "qwen3_8")
+        XCTAssertEqual(
+            decision(configuration(pack, computeMode: .smodeStandard), row: missing(usedByDefault: false)),
+            .skip(.leftToTheEngine)
+        )
+    }
+
+    func testASlowerDrafterIsNeverOfferedAsTheFasterOne() throws {
+        func state(_ json: String) throws -> FasterDrafterState? {
+            let drafter = try JSONDecoder().decode(OptionalDrafterInfo.self, from: Data(json.utf8))
+            let row = ModelUpdateInfo(repoID: "x/y", path: "/packs/y", state: "up-to-date", optionalDrafter: drafter)
+            return FasterDrafterState.resolve(check: row, transfer: nil, status: nil)
+        }
+        XCTAssertNil(try state(#"{"available": true, "default_in_lossless": false, "default_in_s_mode": false}"#))
+        XCTAssertNotNil(try state(#"{"available": true, "default_in_lossless": false, "default_in_s_mode": true}"#))
+        // An engine that does not say.
+        XCTAssertNotNil(try state(#"{"available": true}"#))
+    }
+
+    func testTheEnginesNoteIsReadAndAnyOtherShapeIsNothingToSay() throws {
+        func note(_ json: String) throws -> String? {
+            try JSONDecoder().decode(DrafterHealth.self, from: Data(json.utf8)).note
+        }
+        XCTAssertEqual(try note(#"{"wanted": "block-drafter", "using": "mtp", "note": "It is downloading now."}"#), "It is downloading now.")
+        XCTAssertNil(try note(#"{"wanted": "mtp", "note": null}"#))
+        XCTAssertNil(try note(#"{"note": 3}"#))
+        XCTAssertNil(try note("[]"))
     }
 
     // MARK: (b) Offline or an error fails open
@@ -213,9 +261,10 @@ final class DrafterAutoFetchTests: XCTestCase {
         XCTAssertFalse(MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: pack.path))
         // Nothing was installed, so the pack still reads as missing its
         // drafter and the engine drafts with the model's own MTP head.
+        let folder = pack.appendingPathComponent("drafter", isDirectory: true)
         XCTAssertEqual(
-            decision(configuration(pack), generation: 5, gib: 48),
-            .fetch(pack: pack, drafterFolder: pack.appendingPathComponent("drafter", isDirectory: true))
+            decision(configuration(pack), row: missing(in: folder)),
+            .fetch(pack: pack, drafterFolder: folder)
         )
     }
 
@@ -281,154 +330,27 @@ final class DrafterAutoFetchTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 10)
     }
 
-    // MARK: (c) Macs and choices that never fetch in Default mode
-
-    func testSmallerMacsUnknownChipsAndPinnedSpeculationNeverFetch() throws {
-        let root = temporaryDirectory()
-        let qwen4 = try makePack(Self.qwen4, in: root)
-        let inkling = try makePack(Self.inkling, in: root)
-
-        // Qwen 4 below 36 GB skips on any generation (including M1..M5).
-        for generation in 1...5 {
-            for memory: UInt64 in [16, 24, 32] {
-                XCTAssertEqual(
-                    decision(configuration(qwen4), generation: generation, gib: memory),
-                    .skip(.macBelowDefaultModeFloor),
-                    "Qwen 4 M\(generation) \(memory) GB"
-                )
-            }
-        }
-        // Inkling below 32 GB skips on any generation (24 GB stays safe on DSpark).
-        for generation in 1...5 {
-            for memory: UInt64 in [16, 24] {
-                XCTAssertEqual(
-                    decision(configuration(inkling), generation: generation, gib: memory),
-                    .skip(.macBelowDefaultModeFloor),
-                    "Inkling M\(generation) \(memory) GB"
-                )
-            }
-        }
-        // A chip the app could not name (or generation < 1) is not assumed to qualify.
-        XCTAssertEqual(decision(configuration(qwen4), generation: nil, gib: 128), .skip(.macBelowDefaultModeFloor))
-        XCTAssertEqual(decision(configuration(qwen4), generation: 0, gib: 128), .skip(.macBelowDefaultModeFloor))
-
-        // Native MTP and Off: the user chose not to draft with it, on any
-        // Mac and in either mode.
-        for pinned in [MTPLXSpeculationMode.mtp, .off] {
-            XCTAssertEqual(
-                decision(configuration(qwen4, speculation: pinned), generation: 5, gib: 128),
-                .skip(.speculationPinned)
-            )
-            XCTAssertEqual(
-                decision(
-                    configuration(qwen4, computeMode: .smodeStandard, speculation: pinned),
-                    generation: 5, gib: 128
-                ),
-                .skip(.speculationPinned)
-            )
-        }
-
-        // A model with no drafter, and a repo id that is not on this Mac.
-        let qwen36 = try makePack(Self.qwen36, in: root)
-        XCTAssertEqual(decision(configuration(qwen36), generation: 5, gib: 128), .skip(.noDrafterForModel))
-        XCTAssertEqual(
-            decision(
-                MTPLXAppConfiguration(model: "SomeOrg/Inkling-2-Mini-Custom-Not-Downloaded"),
-                generation: 5, gib: 128
-            ),
-            .skip(.packNotOnDisk)
-        )
-    }
-
-    // MARK: S-Mode fetches on any Mac
-
-    func testSModeOnQwen38FetchesItsDrafterOnAnyMac() throws {
-        // The 27B's drafter serves S-Mode only. With S-Mode switched on and
-        // no drafter in the pack, the launch used to run Default mode and
-        // say nothing.
-        let root = temporaryDirectory()
-        let pack = try makePack(Self.qwen38, in: root)
-        XCTAssertEqual(MTPLXModelOption.modelFamily(for: pack.path), "qwen3_8")
-        let expected = DrafterAutoFetch.Decision.fetch(
-            pack: pack,
-            drafterFolder: pack.appendingPathComponent("block_drafter", isDirectory: true)
-        )
-
-        // An M2 with 36 GB and an M5 with 128 GB alike.
-        XCTAssertEqual(decision(configuration(pack, computeMode: .smodeStandard), generation: 2, gib: 36), expected)
-        XCTAssertEqual(decision(configuration(pack, computeMode: .smodeStandard), generation: 5, gib: 128), expected)
-        // The block drafter picked by name asks for it too.
-        XCTAssertEqual(decision(configuration(pack, speculation: .blockDrafter), generation: 2, gib: 36), expected)
-
-        // Default mode never fetches it, even on the fastest Mac: Default
-        // mode does not draft with this one.
-        XCTAssertEqual(decision(configuration(pack), generation: 5, gib: 128), .skip(.sModeOnlyDrafter))
-
-        // S-Mode on a small or older Mac fetches the Default-mode drafters
-        // as well: S-Mode drafts with them everywhere.
-        let qwen4 = try makePack(Self.qwen4, in: root)
-        XCTAssertEqual(
-            decision(configuration(qwen4, computeMode: .smodeStandard), generation: 3, gib: 36),
-            .fetch(pack: qwen4, drafterFolder: qwen4.appendingPathComponent("block_drafter", isDirectory: true))
-        )
-    }
-
-    // MARK: The last update check, when there is one
-
-    func testACachedCheckRowWinsOverTheFamilyTable() throws {
-        let root = temporaryDirectory()
-        let pack = try makePack(Self.inkling, in: root)
-        func row(available: Bool = true, installed: Bool = false, defaultMode: Bool = true, target: String? = nil) -> OptionalDrafterInfo {
-            OptionalDrafterInfo(
-                available: available,
-                installed: installed,
-                targetPath: target,
-                defaultInLossless: defaultMode
-            )
-        }
-        // Already usable from the shared cache: nothing to fetch.
-        XCTAssertEqual(
-            decision(configuration(pack), generation: 5, gib: 48, row: row(installed: true)),
-            .skip(.drafterInstalled)
-        )
-        // The engine says this pack has no drafter.
-        XCTAssertEqual(
-            decision(configuration(pack), generation: 5, gib: 48, row: row(available: false)),
-            .skip(.noDrafterForModel)
-        )
-        // The engine says Default mode does not draft with it.
-        XCTAssertEqual(
-            decision(configuration(pack), generation: 5, gib: 48, row: row(defaultMode: false)),
-            .skip(.sModeOnlyDrafter)
-        )
-        // The folder the engine names is the one watched.
-        let target = pack.appendingPathComponent("somewhere-else", isDirectory: true)
-        XCTAssertEqual(
-            decision(configuration(pack), generation: 5, gib: 48, row: row(target: target.path)),
-            .fetch(pack: pack, drafterFolder: target)
-        )
-        // A family this build does not know still fetches when the engine
-        // says a drafter is published and S-Mode is on.
-        let unknown = try makePack("SomeOrg--Future-Model-MTPLX", in: root)
-        XCTAssertEqual(decision(configuration(unknown, computeMode: .smodeStandard), generation: 5, gib: 48), .skip(.noDrafterForModel))
-        guard case .fetch = decision(
-            configuration(unknown, computeMode: .smodeStandard),
-            generation: 5, gib: 48, row: row(defaultMode: false)
-        ) else {
-            return XCTFail("a published drafter the engine reports must be fetched for S-Mode")
-        }
-    }
-
     // MARK: The store, as Play runs it
 
+    /// A store whose last update check carried the engine's answer for `pack`.
     @MainActor
-    private func makeStore(pack: URL, cli: URL, root: URL) -> MTPLXBackendStore {
-        MTPLXBackendStore(
+    private func makeStore(
+        pack: URL, cli: URL, root: URL, drafter: OptionalDrafterInfo?
+    ) async -> MTPLXBackendStore {
+        let row = ModelUpdateInfo(
+            repoID: "Youssofal/\(pack.lastPathComponent)",
+            path: pack.path,
+            state: "up-to-date",
+            optionalDrafter: drafter
+        )
+        let store = MTPLXBackendStore(
             configuration: MTPLXAppConfiguration(model: pack.path),
             settingsStore: MTPLXSettingsStore(settingsURL: root.appendingPathComponent("settings.json")),
             modelDownloader: downloader(cli: cli, home: root),
-            modelUpdateChecker: { [] }
+            modelUpdateChecker: { [row] }
         )
+        await store.refreshModelUpdates(force: true)
+        return store
     }
 
     @MainActor
@@ -439,15 +361,11 @@ final class DrafterAutoFetchTests: XCTestCase {
             in: root,
             drafterFolder: pack.appendingPathComponent("drafter", isDirectory: true)
         )
-        let store = makeStore(pack: pack, cli: cli, root: root)
+        let store = await makeStore(pack: pack, cli: cli, root: root, drafter: missing())
         XCTAssertFalse(store.configuredModelHasLocalDrafter)
         let phaseBefore = store.startupPhase
 
-        let outcome = await store.installDrafterIfLaunchUsesIt(
-            configuration: store.configuration,
-            chipGeneration: 5,
-            memoryBytes: 48 * Self.gib
-        )
+        let outcome = await store.installDrafterIfLaunchUsesIt(configuration: store.configuration)
 
         XCTAssertEqual(outcome, .installed)
         XCTAssertEqual(argv(argvLog).count, 1)
@@ -455,11 +373,7 @@ final class DrafterAutoFetchTests: XCTestCase {
         XCTAssertEqual(store.startupPhase, phaseBefore, "the phase is handed back for the launch")
 
         // Every later Play: the drafter is there, nothing runs.
-        let again = await store.installDrafterIfLaunchUsesIt(
-            configuration: store.configuration,
-            chipGeneration: 5,
-            memoryBytes: 48 * Self.gib
-        )
+        let again = await store.installDrafterIfLaunchUsesIt(configuration: store.configuration)
         XCTAssertNil(again)
         XCTAssertEqual(argv(argvLog).count, 1)
     }
@@ -472,13 +386,9 @@ final class DrafterAutoFetchTests: XCTestCase {
         echo '{"event":"failed","error":"install_drafter_failed","message":"offline"}'
         exit 1
         """)
-        let store = makeStore(pack: pack, cli: cli, root: root)
+        let store = await makeStore(pack: pack, cli: cli, root: root, drafter: missing())
 
-        let first = await store.installDrafterIfLaunchUsesIt(
-            configuration: store.configuration,
-            chipGeneration: 5,
-            memoryBytes: 64 * Self.gib
-        )
+        let first = await store.installDrafterIfLaunchUsesIt(configuration: store.configuration)
         guard case .failedOpen = first else {
             return XCTFail("an offline fetch must fail open, got \(String(describing: first))")
         }
@@ -486,37 +396,27 @@ final class DrafterAutoFetchTests: XCTestCase {
         XCTAssertNotEqual(store.startupPhase, .installingDrafter)
 
         // The next Play in this app run does not pay for it again.
-        let second = await store.installDrafterIfLaunchUsesIt(
-            configuration: store.configuration,
-            chipGeneration: 5,
-            memoryBytes: 64 * Self.gib
-        )
+        let second = await store.installDrafterIfLaunchUsesIt(configuration: store.configuration)
         XCTAssertNil(second)
         XCTAssertEqual(argv(argvLog).count, 1, "one attempt per pack per app run")
     }
 
     @MainActor
-    func testPlayOnAnIneligibleMacRunsNothing() async throws {
+    func testPlayRunsNothingWhenTheEngineDoesNotUseTheDrafter() async throws {
         let root = temporaryDirectory()
         let pack = try makePack(Self.qwen4, in: root)
         let (cli, argvLog) = try installingCLI(
             in: root,
             drafterFolder: pack.appendingPathComponent("block_drafter", isDirectory: true)
         )
-        let store = makeStore(pack: pack, cli: cli, root: root)
-
-        // Unknown chip, Qwen 4 on 32 GB (below 36 GB floor), and Native MTP picked.
-        let unknownChip = await store.installDrafterIfLaunchUsesIt(
-            configuration: store.configuration, chipGeneration: nil, memoryBytes: 128 * Self.gib
-        )
-        let small = await store.installDrafterIfLaunchUsesIt(
-            configuration: store.configuration, chipGeneration: 4, memoryBytes: 32 * Self.gib
-        )
-        let pinned = await store.installDrafterIfLaunchUsesIt(
-            configuration: configuration(pack, speculation: .mtp), chipGeneration: 5, memoryBytes: 128 * Self.gib
-        )
-        XCTAssertNil(unknownChip)
-        XCTAssertNil(small)
+        // Not on this Mac, no answer yet, and the model's own heads picked.
+        for drafter in [missing(usedByDefault: false), nil] {
+            let store = await makeStore(pack: pack, cli: cli, root: root, drafter: drafter)
+            let outcome = await store.installDrafterIfLaunchUsesIt(configuration: store.configuration)
+            XCTAssertNil(outcome)
+        }
+        let store = await makeStore(pack: pack, cli: cli, root: root, drafter: missing())
+        let pinned = await store.installDrafterIfLaunchUsesIt(configuration: configuration(pack, speculation: .mtp))
         XCTAssertNil(pinned)
         XCTAssertFalse(FileManager.default.fileExists(atPath: argvLog.path), "no CLI may run")
         XCTAssertFalse(store.configuredModelHasLocalDrafter)
@@ -540,11 +440,7 @@ final class DrafterAutoFetchTests: XCTestCase {
             defaultInLossless: true
         )
         XCTAssertEqual(
-            decision(configuration(pack), generation: 5, gib: 64),
-            .fetch(pack: pack, drafterFolder: drafterDir)
-        )
-        XCTAssertEqual(
-            decision(configuration(pack), generation: 5, gib: 64, row: staleInstalledRow),
+            decision(configuration(pack), row: staleInstalledRow),
             .fetch(pack: pack, drafterFolder: drafterDir)
         )
         XCTAssertFalse(MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: pack.path))
@@ -573,7 +469,7 @@ final class DrafterAutoFetchTests: XCTestCase {
         )
         XCTAssertEqual(goodOutcome, .installed)
         XCTAssertEqual(
-            decision(configuration(pack), generation: 5, gib: 64, row: staleInstalledRow),
+            decision(configuration(pack), row: staleInstalledRow),
             .skip(.drafterInstalled)
         )
     }
@@ -581,7 +477,6 @@ final class DrafterAutoFetchTests: XCTestCase {
     func testCorruptDrafterWeightHeaderIsNotTreatedAsInstalledByDecisionOrFetch() async throws {
         let root = temporaryDirectory()
         let qwen4 = try makePack(Self.qwen4, in: root)
-        let qwen38 = try makePack(Self.qwen38, in: root)
         let validWeights = try validMinimalSafetensors()
         var corruptHeader = Data(repeating: 0x00, count: validWeights.count)
         // Declare an impossible 8-byte little-endian header length larger than the file.
@@ -614,20 +509,9 @@ final class DrafterAutoFetchTests: XCTestCase {
             targetPath: qwen4Drafter.path,
             defaultInLossless: true
         )
-        // Play decision must fetch ahead of daemon startup with negative row, stale positive row, or no row.
-        XCTAssertEqual(decision(configuration(qwen4), generation: 5, gib: 64), .fetch(pack: qwen4, drafterFolder: qwen4Drafter))
-        XCTAssertEqual(decision(configuration(qwen4), generation: 5, gib: 64, row: negativeRow), .fetch(pack: qwen4, drafterFolder: qwen4Drafter))
-        XCTAssertEqual(decision(configuration(qwen4), generation: 5, gib: 64, row: stalePositiveRow), .fetch(pack: qwen4, drafterFolder: qwen4Drafter))
-
-        // Qwen3.8 27B S-Mode also fetches when the local drafter header is corrupt.
-        let qwen38Drafter = qwen38.appendingPathComponent("block_drafter", isDirectory: true)
-        try FileManager.default.createDirectory(at: qwen38Drafter, withIntermediateDirectories: true)
-        try Data(#"{"model_type":"dflash2"}"#.utf8).write(to: qwen38Drafter.appendingPathComponent("config.json"))
-        try corruptHeader.write(to: qwen38Drafter.appendingPathComponent("model.safetensors"))
-        XCTAssertEqual(
-            decision(configuration(qwen38, computeMode: .smodeStandard), generation: 5, gib: 64),
-            .fetch(pack: qwen38, drafterFolder: qwen38Drafter)
-        )
+        // Play must fetch ahead of the engine's start with a negative row and with a stale positive one.
+        XCTAssertEqual(decision(configuration(qwen4), row: negativeRow), .fetch(pack: qwen4, drafterFolder: qwen4Drafter))
+        XCTAssertEqual(decision(configuration(qwen4), row: stalePositiveRow), .fetch(pack: qwen4, drafterFolder: qwen4Drafter))
 
         // Auto-fetch completion rejects weights whose safetensors header is still corrupt.
         let (badCLI, _) = try makeCLI(in: root, body: """
@@ -655,7 +539,7 @@ final class DrafterAutoFetchTests: XCTestCase {
         XCTAssertTrue(DrafterAutoFetch.hasValidLocalDrafter(atPack: qwen4, repoID: qwen4.path))
         XCTAssertFalse(DrafterAutoFetch.hasCorruptLocalDrafter(atPack: qwen4, repoID: qwen4.path))
         XCTAssertEqual(
-            decision(configuration(qwen4), generation: 5, gib: 64, row: stalePositiveRow),
+            decision(configuration(qwen4), row: stalePositiveRow),
             .skip(.drafterInstalled)
         )
     }

@@ -633,7 +633,7 @@ def _walk():
     return walk, walk + walk[45:50]
 
 
-def _forced_copy_run(rt, lane, *, copy_windows: bool, mode: str = "1"):
+def _forced_copy_run(rt, lane, *, copy_windows: bool, mode: str = "1", max_tokens: int = 96):
     """generate_mtpk where every round is a copy round on the batched lane.
 
     The primary and each copy round's acceptance are forced to continue the
@@ -678,7 +678,7 @@ def _forced_copy_run(rt, lane, *, copy_windows: bool, mode: str = "1"):
         patch.setattr(generation, "_sample_from_logits", primary)
         patch.setattr(generation, "_point_mass_block_accept", accept)
         result = generation.generate_mtpk(
-            rt, list(prompt), max_tokens=96, sampler=NATIVE, draft_sampler=NATIVE,
+            rt, list(prompt), max_tokens=max_tokens, sampler=NATIVE, draft_sampler=NATIVE,
             speculative_depth=3, seed=1234, mtp_cache_policy="persistent",
             mtp_history_policy="committed", verify_strategy="batched",
             stop_token_ids=set(), capture_final_state=True,
@@ -710,8 +710,10 @@ def _copy_routes(result) -> list[tuple[int, str]]:
 def test_generation_replays_ladder_windows_and_matches_the_eager_run(lane):
     _rows_gather(lane)
     rt = _runtime()
-    off, off_rounds = _forced_copy_run(rt, lane, copy_windows=False)
-    on, on_rounds = _forced_copy_run(rt, lane, copy_windows=True)
+    # 77 tokens end on a whole block, so both runs take the same windows. The
+    # tail of a longer answer is cut to a compiled width (the test below).
+    off, off_rounds = _forced_copy_run(rt, lane, copy_windows=False, max_tokens=77)
+    on, on_rounds = _forced_copy_run(rt, lane, copy_windows=True, max_tokens=77)
 
     assert list(on.tokens) == list(off.tokens)
     assert [width for width, _ in on_rounds] == [width for width, _ in off_rounds]
@@ -737,6 +739,17 @@ def test_generation_replays_ladder_windows_and_matches_the_eager_run(lane):
     )
     assert "fixed_m4_copy_windows" not in off.stats.graphbank["compiled_verify"]
     assert on.stats.context_copy_disabled_reason is None
+
+
+@gpu
+def test_the_tail_of_an_answer_is_cut_to_a_compiled_width(lane):
+    _rows_gather(lane)
+    rt = _runtime()
+    off, off_rounds = _forced_copy_run(rt, lane, copy_windows=False)
+    on, on_rounds = _forced_copy_run(rt, lane, copy_windows=True)
+    assert list(on.tokens) == list(off.tokens)
+    assert {width for width, _ in on_rounds} <= LADDER < LADDER | {width for width, _ in off_rounds}
+    assert {route for _, route in _copy_routes(on)} == {"ccopy_bank"}
 
 
 @gpu

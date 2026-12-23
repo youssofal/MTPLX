@@ -217,7 +217,7 @@ def test_replay_site_monotonic_counters_survive_timing_ring_wrap(
     assert delta_rep["compiled_calls"] == 0
     assert delta_rep["eager_calls"] == 0
 
-    full_rep = site.report()
+    full_rep = site.report(since={})
     assert full_rep["native_calls"] == total_native + 4
     assert full_rep["timing_ms"]["samples"] == 8192
 

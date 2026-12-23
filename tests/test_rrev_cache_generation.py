@@ -900,16 +900,17 @@ def test_p1_block_draft_bypass_records_reason_executed_mode_and_warns(
         ({"constraint": object()}, "block_draft_bypass_structured_output", "mtp"),
         ({"first_token_logprobs_top_k": 5}, "block_draft_bypass_logprobs", "mtp"),
         (
+            # The block drafter's check applies a client's controls: they turn nothing off.
             {"sampler": SamplerConfig(temperature=1.0, top_p=0.95, top_k=20, repetition_penalty=1.1)},
-            "block_draft_bypass_client_controls",
+            "block_draft_no_drafter",
             "mtp",
         ),
         ({"repetition_stop": True}, "block_draft_bypass_repetition_stop", "mtp"),
         # ThinkingGuard runs natively inside generate_block_draft (no thinking_guard bypass).
-        ({"thinking_guard": SimpleNamespace(enabled=True)}, "block_draft_bypass_no_drafter", "mtp"),
+        ({"thinking_guard": SimpleNamespace(enabled=True)}, "block_draft_no_drafter", "mtp"),
         ({"loop_guard": True}, "block_draft_bypass_loop_guard", "mtp"),
         ({"mode": "ar"}, "block_draft_bypass_ar_mode", "ar"),
-        ({}, "block_draft_bypass_no_drafter", "mtp"),
+        ({}, "block_draft_no_drafter", "mtp"),
     ]
     for overrides, expected_reason, expected_exec in cases:
         bypass: dict[str, str] = {}
@@ -1368,6 +1369,7 @@ def test_r3_p1_block_draft_bypasses_penalties_and_detects_cached_drafter(
     monkeypatch.setattr(bd_pkg, "resolve_block_drafter_path", lambda _mp: None)
     rt = SimpleNamespace(
         model=SimpleNamespace(),
+        config={"model_type": "qwen4_moe"},
         tokenizer=SimpleNamespace(decode=lambda toks: "ok", eos_token_id=None, pad_token_id=None),
         contract=SimpleNamespace(base_hidden_variant="post_norm"),
         mtp_enabled=True,
@@ -1388,7 +1390,9 @@ def test_r3_p1_block_draft_bypasses_penalties_and_detects_cached_drafter(
         speculation_mode="block-drafter",
     )
 
-    # Item 2: non-zero presence_penalty / frequency_penalty bypass block drafting.
+    # Item 2: non-zero presence_penalty / frequency_penalty now stay on the
+    # block-draft lane (unpenalized draft proposal + exact penalized verify),
+    # so they proceed past the penalty check (hitting no_drafter here).
     for penalty_kw in (
         {"presence_penalty": 0.5},
         {"presence_penalty": -0.25},
@@ -1404,7 +1408,7 @@ def test_r3_p1_block_draft_bypasses_penalties_and_detects_cached_drafter(
             is None
         )
         assert bypass == {
-            "reason": "block_draft_bypass_penalties",
+            "reason": "block_draft_no_drafter",
             "requested_speculation_mode": "block-drafter",
             "executed_speculation_mode": "mtp",
         }
@@ -1421,7 +1425,7 @@ def test_r3_p1_block_draft_bypasses_penalties_and_detects_cached_drafter(
         )
         is None
     )
-    assert neutral_bypass["reason"] == "block_draft_bypass_no_drafter"
+    assert neutral_bypass["reason"] == "block_draft_no_drafter"
 
     # Item 3: automatic S-Mode detects drafters stored in _mtplx_block_drafter_cache.
     rt._mtplx_block_drafter_cache = {("empty",): None}
@@ -1641,8 +1645,10 @@ def test_r3_p1_cancelled_block_prefill_reports_completed_chunks_and_tokens(
             context_window=2048,
             head=SimpleNamespace(value="pairwise"),
             vocab_size=32,
+            layers=(),
         ),
         quantization_info={"bits": 4},
+        _compiled_enabled=False,
     )
     fake_rt = SimpleNamespace(
         model=SimpleNamespace(),

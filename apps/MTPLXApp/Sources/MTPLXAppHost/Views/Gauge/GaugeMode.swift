@@ -104,6 +104,12 @@ enum GaugeMode: Equatable {
         return 0
     }
 
+    /// Only the decode dial has a record marker. Zero is a position on the dial.
+    func stickyMaxFraction(_ speed: Double) -> Double? {
+        guard case .tps = self, speed > 0 else { return nil }
+        return Self.arcFraction(value: speed, tickStops: tickStops)
+    }
+
     /// Piecewise-linear mapping from a value to a 0...1 arc fraction.
     /// Tick labels are evenly spaced around the arc; the needle
     /// linearly interpolates between the two adjacent labels'
@@ -182,7 +188,7 @@ enum GaugeMode: Equatable {
         case .tps: return "decode"
         case let .prefill(progress, _, eta, _):
             let percent = "\(Int((progress * 100).rounded()))%"
-            if let eta { return tr("ETA %@ · %@", Format.duration(eta), percent) }
+            if let eta { return tr("ETA %@ · %@", L10n.prefillETA(eta), percent) }
             return tr("prefilling · %@", percent)
         case .dim: return nil
         case .loading: return nil

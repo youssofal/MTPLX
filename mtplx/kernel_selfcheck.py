@@ -1476,6 +1476,7 @@ def run_kernel_selfcheck(
             (
                 "mtplx.kernel_selfcheck",
                 "mtplx.kernels.sdpa_nax_flash_dsplit",
+                "mtplx.kernels.sdpa_nax_flash",
                 "mtplx.kernels.sdpa_2pass_paged",
                 "mtplx.nax_detect",
             ),
@@ -1493,6 +1494,7 @@ def run_kernel_selfcheck(
             (
                 "mtplx.kernel_selfcheck",
                 "mtplx.kernels.sdpa_nax_flash_dsplit",
+                "mtplx.kernels.sdpa_nax_flash",
                 "mtplx.kernels.sdpa_2pass_paged",
                 "mtplx.nax_detect",
             ),
@@ -1512,6 +1514,7 @@ def run_kernel_selfcheck(
             (
                 "mtplx.kernel_selfcheck",
                 "mtplx.kernels.sdpa_nax_flash_dsplit",
+                "mtplx.kernels.sdpa_nax_flash",
                 "mtplx.kernels.sdpa_2pass_paged",
                 "mtplx.nax_detect",
             ),

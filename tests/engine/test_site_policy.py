@@ -697,10 +697,12 @@ def test_the_report_times_native_calls():
     for phase in ("pre", "inputs", "site", "post", "whole"):
         assert timing[phase]["p95"] >= timing[phase]["p50"] >= 0
     assert timing["whole"]["p50"] >= timing["engine_wall"]["p50"]
-    assert driver.site.report()["timing_ms"]["samples"] == 20
+    assert driver.site.report(since={})["timing_ms"]["samples"] == 20
+    # The totals behind every /health poll must not sort thousands of samples.
+    assert not {"timing_ms", "check_timing_ms"} & set(driver.site.report())
     assert driver.site.report(since=driver.site.snapshot()).get("timing_ms") is None
     # The replay of the first-use check is timed too, apart.
-    check = driver.site.report()["check_timing_ms"]
+    check = driver.site.report(since={})["check_timing_ms"]
     assert check["samples"] == 1 and check["gpu"]["mean"] == 0.005 and "site" not in check
 
 
@@ -710,7 +712,7 @@ def test_shadow_rounds_report_the_replays_times(monkeypatch):
     driver = _Driver(_site(engine))
     for step in range(9):
         driver.call("k", _inputs(step))
-    report = driver.site.report()
+    report = driver.site.report(since={})
     assert report["native"] == 0 and "timing_ms" not in report
     assert report["check_timing_ms"]["samples"] == report["shadow_checks"] + 1 == 6
 

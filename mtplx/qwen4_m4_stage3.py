@@ -112,16 +112,17 @@ def qwen4_m4_routed_glu_enabled() -> bool:
 
 
 #: Coalesced multi-row MoE verify lane (``mtplx.kernels.moe_grouped_verify``):
-#: reads each unique active expert weight ONCE across ``M in [2, 16]`` rows
+#: reads each unique active expert weight ONCE across ``M in [1, 64]`` rows
 #: (1.32x-1.38x MoE speedup on Flash-Next and Qwen4-35B-A3B).
 QWEN4_MOE_COALESCED_ENV = "MTPLX_QWEN4_MOE_COALESCED"
 QWEN4_MOE_COALESCED_DOWN_ENV = "MTPLX_QWEN4_MOE_COALESCED_DOWN"
 _MOE_COALESCED_DOWN_MODES = ("auto", "grouped", "hybrid")
 
-#: Default verified widths for ``moe_grouped_verify``: covers MTP depths 1..7
-#: (M=2..8), copy probation (M=9), tuned copy_lane block_k=12 (M=13),
-#: hc_verify_read_q8 max (M=15), and moe_grouped_verify max (M=16).
+#: Default boot-time verified widths for ``moe_grouped_verify``: keeps initial
+#: boot proving fast across ``M=1..16``, with on-demand ``extend()`` up to
+#: :data:`MOE_GROUPED_VERIFY_MAX_ROWS` (64).
 MOE_GROUPED_VERIFY_ROWS: tuple[int, ...] = tuple(range(1, 17))
+MOE_GROUPED_VERIFY_MAX_ROWS: int = 64
 
 
 def qwen4_moe_coalesced_enabled() -> bool:
@@ -272,28 +273,72 @@ def install_moe_grouped_verify(
         and getattr(getattr(layer, "mlp", layer), "_mtplx_moe_grouped_down_mode", None) == mode
         for layer in layers_t
     ):
-        bound_rows = tuple(
-            sorted(
-                set(
-                    getattr(
-                        getattr(layers_t[0], "mlp", layers_t[0]),
-                        "_mtplx_moe_grouped_verify",
-                        req_rows,
-                    )
-                    or req_rows
-                )
+        common_rows: set[int] | None = None
+        common_staged: set[int] | None = None
+        staged_decl: dict[str, int] = {}
+        for layer in layers_t:
+            blk = getattr(layer, "mlp", layer)
+            b_rows = set(getattr(blk, "_mtplx_moe_grouped_verify", None) or ())
+            common_rows = b_rows if common_rows is None else (common_rows & b_rows)
+            s_rows = set(
+                moe_grouped_verify._existing_staged_nax_rows(blk, tuple(sorted(b_rows)))
             )
-        )
-        return {
+            common_staged = s_rows if common_staged is None else (common_staged & s_rows)
+            for why in (
+                getattr(blk, moe_grouped_verify._STAGED_NAX_DECLINED_ATTR, None) or {}
+            ).values():
+                staged_decl[why] = staged_decl.get(why, 0) + 1
+        bound_rows = tuple(sorted(common_rows or req_rows))
+        out = {
             "cut": moe_grouped_verify.CUT,
             "layers": len(layers_t),
             "bound": len(layers_t),
             "rows": bound_rows,
+            "bound_rows": bound_rows,
             "down_mode": mode,
             "resolved_down_mode": resolved_mode,
             "declined": {},
+            "staged_nax_rows": tuple(sorted(common_staged or ())),
             "reused_existing_binding": True,
         }
+        if staged_decl:
+            out["staged_nax_declined"] = staged_decl
+        return out
+    if layers_t and all(
+        getattr(getattr(layer, "mlp", layer), "_mtplx_moe_grouped_verify", None)
+        and getattr(getattr(layer, "mlp", layer), "_mtplx_moe_grouped_down_mode", None) == mode
+        for layer in layers_t
+    ):
+        ext_report = moe_grouped_verify.extend(layers_t, rows=req_rows, down_mode=mode)
+        common_rows: set[int] | None = None
+        staged_decl: dict[str, int] = {}
+        for layer in layers_t:
+            blk = getattr(layer, "mlp", layer)
+            b_rows = set(getattr(blk, "_mtplx_moe_grouped_verify", None) or ())
+            common_rows = b_rows if common_rows is None else (common_rows & b_rows)
+            for why in (
+                getattr(blk, moe_grouped_verify._STAGED_NAX_DECLINED_ATTR, None) or {}
+            ).values():
+                staged_decl[why] = staged_decl.get(why, 0) + 1
+        merged_rows = tuple(sorted(common_rows or ()))
+        out = {
+            "cut": moe_grouped_verify.CUT,
+            "layers": len(layers_t),
+            "bound": len(layers_t),
+            "rows": merged_rows,
+            "bound_rows": merged_rows,
+            "down_mode": mode,
+            "resolved_down_mode": resolved_mode,
+            "declined": dict(ext_report.get("declined") or {}),
+            "extended": int(ext_report.get("extended") or 0),
+        }
+        if staged_decl:
+            out["staged_nax_declined"] = staged_decl
+        elif ext_report.get("staged_nax_declined"):
+            out["staged_nax_declined"] = dict(ext_report["staged_nax_declined"])
+        if "staged_nax_rows" in ext_report:
+            out["staged_nax_rows"] = tuple(ext_report["staged_nax_rows"])
+        return out
     report = moe_grouped_verify.install(layers_t, rows=req_rows, down_mode=mode)
     report["resolved_down_mode"] = resolved_mode
     return report
@@ -727,7 +772,7 @@ def _moe_grouped_verify_layer_forward(
     pending: Any = None,
     defer_combine: bool = False,
 ) -> Any:
-    """Full decoder layer forward using coalesced ``moe_grouped_verify`` for ``1 <= M <= 16``."""
+    """Full decoder layer forward using coalesced ``moe_grouped_verify`` for ``1 <= M <= 64``."""
 
     from .kernels import moe_grouped_verify
 
@@ -768,7 +813,7 @@ def _moe_grouped_verify_layer_forward(
 
 
 def _try_moe_grouped_verify_block(block: SparseMoeBlock, x: mx.array, rows: int) -> mx.array | None:
-    if 1 <= rows <= 16 and getattr(block, "_mtplx_moe_grouped_verify", None):
+    if 1 <= rows <= MOE_GROUPED_VERIFY_MAX_ROWS and getattr(block, "_mtplx_moe_grouped_verify", None):
         from .kernels import moe_grouped_verify
 
         if moe_grouped_verify.serves(block, rows, x.dtype):
@@ -821,7 +866,7 @@ class _M4RoutedDownResidualTailDecoderLayer(DecoderLayer):
         defer_combine: bool = False,
     ):
         rows = int(hidden.size // hidden.shape[-1])
-        if 1 <= rows <= 16 and getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
+        if 1 <= rows <= MOE_GROUPED_VERIFY_MAX_ROWS and getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
             from .kernels import moe_grouped_verify
 
             if moe_grouped_verify.serves(self.mlp, rows, hidden.dtype):
@@ -922,7 +967,7 @@ class _DraftRowDecoderLayer(DecoderLayer):
 
         rows = int(hidden.size // hidden.shape[-1])
         if (
-            1 <= rows <= 16
+            1 <= rows <= MOE_GROUPED_VERIFY_MAX_ROWS
             and not self.is_linear
             and "ple" not in self
             and getattr(self.mlp, "_mtplx_moe_grouped_verify", None)
@@ -1043,7 +1088,7 @@ class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
                     tap_prev_out=tap_prev_out,
                     pending=pending,
                 )
-        if 1 <= rows <= 16 and getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
+        if 1 <= rows <= MOE_GROUPED_VERIFY_MAX_ROWS and getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
             from .kernels import moe_grouped_verify
 
             if moe_grouped_verify.serves(self.mlp, rows, hidden.dtype):
@@ -1815,6 +1860,7 @@ def install_qwen4_m4_stage3(
 
 
 __all__ = [
+    "MOE_GROUPED_VERIFY_MAX_ROWS",
     "MOE_GROUPED_VERIFY_ROWS",
     "QWEN4_MOE_COALESCED_DOWN_ENV",
     "QWEN4_MOE_COALESCED_ENV",

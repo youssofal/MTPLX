@@ -151,10 +151,12 @@ public struct OptionalDrafterInfo: Codable, Equatable, Sendable {
     /// The drafter folder holds a config and no weights: an interrupted
     /// install. Installing again finishes it.
     public let configOnly: Bool
-    /// The engine drafts with it in Default mode on a Mac that qualifies
-    /// (`default_in_lossless`); false when it serves S-Mode alone, and for
-    /// an engine from before Default mode used a block drafter.
+    /// The engine drafts with it in Default mode on this Mac
+    /// (`default_in_lossless`).
     public let defaultInLossless: Bool
+    /// The engine drafts with it in S-Mode on this Mac (`default_in_s_mode`).
+    /// True for an engine that does not say.
+    public let defaultInSMode: Bool
 
     enum CodingKeys: String, CodingKey {
         case available
@@ -166,6 +168,7 @@ public struct OptionalDrafterInfo: Codable, Equatable, Sendable {
         case targetPath = "target_path"
         case configOnly = "config_only"
         case defaultInLossless = "default_in_lossless"
+        case defaultInSMode = "default_in_s_mode"
     }
 
     public init(
@@ -177,7 +180,8 @@ public struct OptionalDrafterInfo: Codable, Equatable, Sendable {
         targetSubdir: String? = nil,
         targetPath: String? = nil,
         configOnly: Bool = false,
-        defaultInLossless: Bool = false
+        defaultInLossless: Bool = false,
+        defaultInSMode: Bool = true
     ) {
         self.available = available
         self.installed = installed
@@ -188,6 +192,7 @@ public struct OptionalDrafterInfo: Codable, Equatable, Sendable {
         self.targetPath = targetPath
         self.configOnly = configOnly
         self.defaultInLossless = defaultInLossless
+        self.defaultInSMode = defaultInSMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -201,6 +206,7 @@ public struct OptionalDrafterInfo: Codable, Equatable, Sendable {
         targetPath = try container.decodeIfPresent(String.self, forKey: .targetPath)
         configOnly = try container.decodeIfPresent(Bool.self, forKey: .configOnly) ?? false
         defaultInLossless = try container.decodeIfPresent(Bool.self, forKey: .defaultInLossless) ?? false
+        defaultInSMode = try container.decodeIfPresent(Bool.self, forKey: .defaultInSMode) ?? true
     }
 }
 
@@ -279,6 +285,9 @@ public enum FasterDrafterState: Equatable, Sendable {
             if transfer.isStopping { return .stopping }
             return .installing(status: status ?? tr("Preparing…"))
         }
+        // The model's own draft heads are faster here in every mode: a
+        // "faster drafter" would be a slower one.
+        guard drafter.defaultInLossless || drafter.defaultInSMode else { return nil }
         if drafter.installed && !drafterCorrupt { return .installed }
         guard let path = check.path else { return nil }
         guard check.canUpdateInPlace else {

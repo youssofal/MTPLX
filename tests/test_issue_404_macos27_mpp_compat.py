@@ -25,6 +25,8 @@ import os
 import re
 from pathlib import Path
 
+from tests.metal_source import module_source
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # The three sites named in issue #404, plus any future kernel that adopts the
@@ -50,7 +52,7 @@ def test_all_decltype_destination_operands_are_addrspace_stripped() -> None:
 
     checked = 0
     for path in MPP_KERNEL_SOURCES:
-        for args in _destination_calls(path.read_text()):
+        for args in _destination_calls(module_source(path)):
             for operand in args.split(","):
                 operand = operand.strip()
                 if "decltype" not in operand:

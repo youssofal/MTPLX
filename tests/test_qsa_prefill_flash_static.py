@@ -10,9 +10,11 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from tests.metal_source import module_source
+
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "mtplx" / "kernels" / "qsa_prefill_flash.py"
-MODULE_TEXT = MODULE_PATH.read_text(encoding="utf-8")
+MODULE_TEXT = module_source(MODULE_PATH)
 MODULE_TREE = ast.parse(MODULE_TEXT, filename=str(MODULE_PATH))
 
 

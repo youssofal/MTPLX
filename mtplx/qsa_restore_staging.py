@@ -195,29 +195,58 @@ def _inspect_qsa_cache(
         raise QSARestoreStagingError(
             f"cache[{cache_index}] QSA/KV frontier mismatch: {offset} != {kv_offset}"
         )
-    keys = getattr(kv, "keys", None)
-    values = getattr(kv, "values", None)
-    if keys is None or values is None:
-        raise QSARestoreStagingError(
-            f"cache[{cache_index}] has no restored K/V geometry; "
-            "capacity staging requires a non-empty restored prefix"
+    kv_i8 = getattr(cache, "kv_i8", None)
+    if kv_i8 is not None:
+        k_i8_shape = _shape(
+            kv_i8.k_i8,
+            name=f"cache[{cache_index}].kv_i8.k_i8",
+            minimum_rank=3,
         )
-    key_shape = _shape(
-        keys,
-        name=f"cache[{cache_index}].kv.keys",
-        minimum_rank=4,
-    )
-    value_shape = _shape(
-        values,
-        name=f"cache[{cache_index}].kv.values",
-        minimum_rank=4,
-    )
-    if key_shape[:3] != value_shape[:3]:
-        raise QSARestoreStagingError(
-            f"cache[{cache_index}] K/V leading shapes differ: "
-            f"{key_shape} != {value_shape}"
+        v_i8_shape = _shape(
+            kv_i8.v_i8,
+            name=f"cache[{cache_index}].kv_i8.v_i8",
+            minimum_rank=3,
         )
-    kv_physical = key_shape[2]
+        k_sc_shape = _shape(
+            kv_i8.k_sc,
+            name=f"cache[{cache_index}].kv_i8.k_sc",
+            minimum_rank=2,
+        )
+        v_sc_shape = _shape(
+            kv_i8.v_sc,
+            name=f"cache[{cache_index}].kv_i8.v_sc",
+            minimum_rank=2,
+        )
+        if k_i8_shape != v_i8_shape or k_sc_shape != v_sc_shape or k_i8_shape[:2] != k_sc_shape:
+            raise QSARestoreStagingError(
+                f"cache[{cache_index}] sym-INT8 K/V shapes disagree: "
+                f"k_i8={k_i8_shape}, v_i8={v_i8_shape}, k_sc={k_sc_shape}, v_sc={v_sc_shape}"
+            )
+        kv_physical = k_i8_shape[1]
+    else:
+        keys = getattr(kv, "keys", None)
+        values = getattr(kv, "values", None)
+        if keys is None or values is None:
+            raise QSARestoreStagingError(
+                f"cache[{cache_index}] has no restored K/V geometry; "
+                "capacity staging requires a non-empty restored prefix"
+            )
+        key_shape = _shape(
+            keys,
+            name=f"cache[{cache_index}].kv.keys",
+            minimum_rank=4,
+        )
+        value_shape = _shape(
+            values,
+            name=f"cache[{cache_index}].kv.values",
+            minimum_rank=4,
+        )
+        if key_shape[:3] != value_shape[:3]:
+            raise QSARestoreStagingError(
+                f"cache[{cache_index}] K/V leading shapes differ: "
+                f"{key_shape} != {value_shape}"
+            )
+        kv_physical = key_shape[2]
     if kv_physical < offset:
         raise QSARestoreStagingError(
             f"cache[{cache_index}] KV capacity {kv_physical} "
@@ -305,12 +334,14 @@ def _copy_kv_prefix_to_capacity(
     live_rows: int,
     allocate_zeros: QSAZeroFactory,
     name: str,
+    axis: int = 2,
+    minimum_rank: int = 4,
 ) -> Any:
-    old_shape = _shape(array, name=name, minimum_rank=4)
+    old_shape = _shape(array, name=name, minimum_rank=minimum_rank)
     new_shape = list(old_shape)
-    new_shape[2] = target_capacity
+    new_shape[axis] = target_capacity
     promoted = allocate_zeros(tuple(new_shape), array.dtype)
-    got_shape = _shape(promoted, name=f"promoted {name}", minimum_rank=4)
+    got_shape = _shape(promoted, name=f"promoted {name}", minimum_rank=minimum_rank)
     if got_shape != tuple(new_shape):
         raise QSARestoreStagingError(
             f"promoted {name} has shape {got_shape}; expected {tuple(new_shape)}"
@@ -320,7 +351,7 @@ def _copy_kv_prefix_to_capacity(
             f"promoted {name} changed dtype from {array.dtype} to {promoted.dtype}"
         )
     prefix = [slice(None)] * len(old_shape)
-    prefix[2] = slice(0, live_rows)
+    prefix[axis] = slice(0, live_rows)
     prefix_tuple = tuple(prefix)
     promoted[prefix_tuple] = array[prefix_tuple]
     return promoted
@@ -373,24 +404,69 @@ def apply_restored_qsa_stage(
         cache = caches[plan.cache_index]
         kv = cache.kv
         if plan.kv_needs_promotion:
-            # Build and validate both leaves before rebinding either one.  A
-            # bad allocator result cannot split the live K/V pair.
-            new_keys = _copy_kv_prefix_to_capacity(
-                kv.keys,
-                target_capacity=plan.kv_capacity,
-                live_rows=plan.start_offset,
-                allocate_zeros=allocate_zeros,
-                name=f"cache[{plan.cache_index}].kv.keys",
-            )
-            new_values = _copy_kv_prefix_to_capacity(
-                kv.values,
-                target_capacity=plan.kv_capacity,
-                live_rows=plan.start_offset,
-                allocate_zeros=allocate_zeros,
-                name=f"cache[{plan.cache_index}].kv.values",
-            )
-            kv.keys, kv.values = new_keys, new_values
-            kv_promotions += 1
+            kv_i8 = getattr(cache, "kv_i8", None)
+            if kv_i8 is not None:
+                # Build and validate all 4 sym-INT8 leaves before rebinding.
+                new_k_i8 = _copy_kv_prefix_to_capacity(
+                    kv_i8.k_i8,
+                    target_capacity=plan.kv_capacity,
+                    live_rows=plan.start_offset,
+                    allocate_zeros=allocate_zeros,
+                    name=f"cache[{plan.cache_index}].kv_i8.k_i8",
+                    axis=1,
+                    minimum_rank=3,
+                )
+                new_k_sc = _copy_kv_prefix_to_capacity(
+                    kv_i8.k_sc,
+                    target_capacity=plan.kv_capacity,
+                    live_rows=plan.start_offset,
+                    allocate_zeros=allocate_zeros,
+                    name=f"cache[{plan.cache_index}].kv_i8.k_sc",
+                    axis=1,
+                    minimum_rank=2,
+                )
+                new_v_i8 = _copy_kv_prefix_to_capacity(
+                    kv_i8.v_i8,
+                    target_capacity=plan.kv_capacity,
+                    live_rows=plan.start_offset,
+                    allocate_zeros=allocate_zeros,
+                    name=f"cache[{plan.cache_index}].kv_i8.v_i8",
+                    axis=1,
+                    minimum_rank=3,
+                )
+                new_v_sc = _copy_kv_prefix_to_capacity(
+                    kv_i8.v_sc,
+                    target_capacity=plan.kv_capacity,
+                    live_rows=plan.start_offset,
+                    allocate_zeros=allocate_zeros,
+                    name=f"cache[{plan.cache_index}].kv_i8.v_sc",
+                    axis=1,
+                    minimum_rank=2,
+                )
+                kv_i8.k_i8 = new_k_i8
+                kv_i8.k_sc = new_k_sc
+                kv_i8.v_i8 = new_v_i8
+                kv_i8.v_sc = new_v_sc
+                kv_promotions += 1
+            else:
+                # Build and validate both leaves before rebinding either one.  A
+                # bad allocator result cannot split the live K/V pair.
+                new_keys = _copy_kv_prefix_to_capacity(
+                    kv.keys,
+                    target_capacity=plan.kv_capacity,
+                    live_rows=plan.start_offset,
+                    allocate_zeros=allocate_zeros,
+                    name=f"cache[{plan.cache_index}].kv.keys",
+                )
+                new_values = _copy_kv_prefix_to_capacity(
+                    kv.values,
+                    target_capacity=plan.kv_capacity,
+                    live_rows=plan.start_offset,
+                    allocate_zeros=allocate_zeros,
+                    name=f"cache[{plan.cache_index}].kv.values",
+                )
+                kv.keys, kv.values = new_keys, new_values
+                kv_promotions += 1
 
         cache.reserve_indexer_capacity(
             raw_capacity=plan.raw_capacity,

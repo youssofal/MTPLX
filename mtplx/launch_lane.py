@@ -91,10 +91,12 @@ PI_BATCHING_PRESET = "latency"
 SSD_SESSION_CACHE_MAX_SIZE = "auto"
 SSD_SESSION_CACHE_MIN_PREFIX_TOKENS = 512
 
-# Session-bank entries for coding agents: 32 from 96 GiB of RAM, else 6.
+# Session-bank entry cap for coding agents is owned by the engine's automatic
+# policy (engine_session / SessionBank, scaling to >= max(64, 3 * max_lanes) on
+# high-memory Macs) so launcher presets never hard-cap concurrent sessions at 6
+# or 32 below bare `mtplx serve`. Explicit bounded/minimal policies and user
+# overrides still set MTPLX_SESSION_BANK_MAX_ENTRIES directly.
 AGENT_HIGH_MEMORY_THRESHOLD_BYTES = 96 * GIB
-AGENT_BANK_ENTRIES_DEFAULT = "6"
-AGENT_BANK_ENTRIES_HIGH_MEMORY = "32"
 
 ADAPTIVE_NO_EFFECT_REASON = "adaptive depth has no effect on this model yet"
 
@@ -288,6 +290,11 @@ def resolve_depth_policy(
     at the head of every request in the founder's Pi session). The engine
     resolves the request to the static compiled depth and says so. The rule
     is a capability, so it lifts by itself when more widths are compiled.
+
+    A family that lists every depth up to the requested one (Nano: {1, 2, 3})
+    sends its drafts, their check and the acceptance to the GPU together. A
+    policy decides between two drafts, so it would have to split that round
+    and wait, which costs more than the best stopping rule returns.
     """
 
     policy = str(requested_policy or "none").strip().lower() or "none"
@@ -303,15 +310,16 @@ def resolve_depth_policy(
         }
     eligible = sorted(d for d in compiled if depth is None or d <= depth)
     static_depth = eligible[-1] if eligible else depth
+    why = (
+        "a round drafts, checks and accepts in one GPU submission"
+        if depth and compiled.issuperset(range(1, depth + 1))
+        else f"only draft depth {', '.join(str(d) for d in sorted(compiled))} has a compiled verifier"
+    )
     return {
         "policy": "none",
         "depth": static_depth,
         "demoted": True,
-        "reason": (
-            f"{ADAPTIVE_NO_EFFECT_REASON}: only draft depth "
-            f"{', '.join(str(d) for d in sorted(compiled))} has a compiled "
-            f"verifier, so the engine serves static depth {static_depth}"
-        ),
+        "reason": f"{ADAPTIVE_NO_EFFECT_REASON}: {why}, so the engine serves static depth {static_depth}",
         "compiled_verify_depths": sorted(compiled),
     }
 
@@ -324,19 +332,19 @@ def agent_env_block(client: str, memory_bytes: int | None) -> dict[str, str]:
     the app removed them because an explicit export re-arms a compactor that
     rewrote agent transcripts (#282); ``mtplx start hermes`` still exported
     them until this resolver.
+
+    ``MTPLX_SESSION_BANK_MAX_ENTRIES`` is deliberately omitted here so coding
+    agent presets do not override the engine's automatic entry policy across
+    app, ``mtplx start``, and bare ``mtplx serve``; explicit ``bounded`` /
+    ``minimal`` policies and user env overrides still set it directly.
     """
 
     if client not in _AGENT_CLIENTS:
         return {}
-    high_memory = (
-        memory_bytes is not None and int(memory_bytes) >= AGENT_HIGH_MEMORY_THRESHOLD_BYTES
-    )
+    _ = memory_bytes
     env = {
         "MTPLX_VLLM_METAL_PAGED_GQA_SDPA_ROUTE": "async_per_head",
         "MTPLX_SESSION_BLOCK_PREFIX_RESTORE": "1",
-        "MTPLX_SESSION_BANK_MAX_ENTRIES": (
-            AGENT_BANK_ENTRIES_HIGH_MEMORY if high_memory else AGENT_BANK_ENTRIES_DEFAULT
-        ),
         "MTPLX_SESSION_BANK_MAX_BYTES": "auto",
         "MTPLX_SESSION_BANK_PER_SESSION_BYTES": "auto",
         "MTPLX_POSTCOMMIT_WAIT_TIMEOUT_S": "30.0",
@@ -596,8 +604,8 @@ def app_parity_fixture(
 ) -> dict[str, Any]:
     """The compact matrix the Swift test reads (entry point "app").
 
-    Lane values do not depend on the seat; the agent env block does (6 or 32
-    bank entries), so it is carried once per seat.
+    Carries the agent env block per seat so Swift parity tests validate every
+    exported key across all RAM tiers.
     """
 
     rows: list[dict[str, Any]] = []

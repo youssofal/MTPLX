@@ -27,6 +27,8 @@ if __name__ == "__main__" and "--gpu-parity" not in sys.argv:
 import numpy as np
 import pytest
 
+from tests.metal_source import module_source
+
 
 @pytest.fixture(scope="module", autouse=True)
 def _cpu_default_device():
@@ -170,17 +172,19 @@ def test_hc_q4_kernel_cache_and_name_distinct_by_nr(monkeypatch: pytest.MonkeyPa
 def test_hc_q8_m16_support_and_nr2_unroll2_default_8(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
     assert hc_verify_read_q8.MIN_ROWS == 1
-    assert hc_verify_read_q8.MAX_ROWS == 16
+    assert hc_verify_read_q8.MAX_ROWS == 64
+    assert hc_verify_read_q8._SMALL_MAX_ROWS == 16
     assert hc_verify_read_q8.DEFAULT_NR2_MAX_ROWS == 8
     assert hc_verify_read_q8.ENV_NR2_MAX_ROWS == "MTPLX_HC_Q8_NR2_MAX_ROWS"
 
     for hc in (2, 4, 8):
-        for rows in (1, 4, 8, 12, 15, 16):
+        for rows in (1, 4, 8, 12, 15, 16, 17, 24, 32, 48, 64):
             for dt in (mx.bfloat16, mx.float16):
                 assert hc_verify_read_q8.hc_verify_q8_supported(hc, 2048, 256, rows, dt)
     assert hc_verify_read_q8.hc_verify_q8_supported(4, 2560, 320, 16, mx.bfloat16)
+    assert hc_verify_read_q8.hc_verify_q8_supported(4, 2560, 320, 64, mx.bfloat16)
     assert not hc_verify_read_q8.hc_verify_q8_supported(4, 2048, 256, 0, mx.bfloat16)
-    assert not hc_verify_read_q8.hc_verify_q8_supported(4, 2048, 256, 17, mx.bfloat16)
+    assert not hc_verify_read_q8.hc_verify_q8_supported(4, 2048, 256, 65, mx.bfloat16)
 
     monkeypatch.delenv(hc_verify_read_q8.ENV_NR2_MAX_ROWS, raising=False)
     monkeypatch.delenv("MTPLX_QWEN4_HC_VERIFY_Q8_NR", raising=False)
@@ -241,9 +245,10 @@ def test_hc_q8_kernel_cache_and_name_distinct_by_nr_and_unroll2(
 
 def test_hc_verify_read_m16_bounds_and_layout(monkeypatch: pytest.MonkeyPatch) -> None:
     assert hc_verify_read.MIN_ROWS == 1
-    assert hc_verify_read.MAX_ROWS == 16
-    assert hc_verify_read._COMPILED_WIDE_GEMV_MAX_ROWS == 16
-    assert hc_verify_read.EAGER_MAX_ROWS == 16
+    assert hc_verify_read.MAX_ROWS == 64
+    assert hc_verify_read._GEMV_WIDE_MAX_ROWS == 15
+    assert hc_verify_read._COMPILED_WIDE_GEMV_MAX_ROWS == 64
+    assert hc_verify_read.EAGER_MAX_ROWS == 64
 
     monkeypatch.delenv(hc_verify_read.ENV_ROW_REUSE, raising=False)
     for rows in (4, 8, 12, 16):
@@ -866,7 +871,7 @@ def test_offline_metal_compile_qsa_nax_split_verify() -> None:
 def test_hygiene_no_em_dashes_or_metal_capture_lambdas() -> None:
     lambda_re = re.compile(r"\[\s*&")
     for rel in (*OWNED_KERNEL_FILES, "tests/test_uncap_m16_verify_kernels.py"):
-        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        text = module_source(REPO_ROOT / rel)
         assert "\u2014" not in text, f"Found U+2014 em dash in {rel}"
     for label, src in (
         ("hc_q4_l1", hc_verify_read_q4._FUSED_L1_Q4_SOURCE),

@@ -138,7 +138,8 @@ CUT = "qsa_rows_attend"
 RATIO = 4  # tokens per block; equal to the library kernel's rows per thread
 MIN_ROWS = 2
 MAX_ROWS = 32  # the widest rows-gather window the server stamps (copy windows)
-MAX_BATCH = 16
+MAX_BATCH = 64
+DEFAULT_PAGE_SIZE = 256
 MAX_METAL_GRID_TGS = 65535
 _SUPPORTED = (mx.bfloat16, mx.float16)
 
@@ -233,6 +234,85 @@ def _library_templates(loop_barrier: bool = True) -> tuple[Optional[str], Option
     return "\n".join((define, acc, acc_complex, rows, columns)) + "\n", None
 
 
+@lru_cache(maxsize=2)
+def _library_templates_paged(loop_barrier: bool = True) -> tuple[Optional[str], Optional[str]]:
+    """``(source, None)`` with MLX's GEMV/GEMVT templates adapted for page-table-indexed KV.
+
+    Keeps :func:`_library_templates` 100% untouched for the solo ``B=1`` and
+    contiguous paths. Templates the ``mtplx_rows`` and ``mtplx_page_table``
+    pointer parameters so MLX's small-buffer ``constant`` address-space
+    promotion compiles cleanly across Metal 2.3, 3.1, and 4.0.
+    """
+
+    from pathlib import Path
+
+    from mtplx.kernels.hc_verify_read import _balanced_block
+
+    try:
+        root = Path(mx.__file__).resolve().parent / "include"
+        text = (root / _GEMV_HEADER).read_text()
+        define = next(line for line in text.splitlines() if line.startswith("#define MLX_MTL_CONST "))
+        acc = _balanced_block(text, "struct DefaultAccT {")
+        acc_complex = _balanced_block(text, "struct DefaultAccT<complex64_t> {")
+        rows = _balanced_block(text, "struct GEMVKernel {")
+        columns = _balanced_block(text, "struct GEMVTKernel {")
+        rows, found_rows = _SCALAR_PARAMETER.subn(r"const \1 \2", rows)
+        columns, found_columns = _SCALAR_PARAMETER.subn(r"const \1 \2", columns)
+        if found_rows != 6 or found_columns != 6:
+            raise ValueError("the templates' size parameters are not the six these kernels pass")
+        columns = _once(
+            columns,
+            "static METAL_FUNC void run(",
+            "template <typename RowPtr, typename PagePtr>\n  static METAL_FUNC void run(",
+        )
+        columns = _once(
+            columns,
+            "const device T* in_vec [[buffer(1)]],",
+            "const device float* in_vec [[buffer(1)]],\n      RowPtr mtplx_rows,\n      PagePtr mtplx_page_table,\n      const uint mtplx_max_pages,",
+        )
+        columns = _once(
+            columns,
+            "static_cast<AccT>(in_vec[bm + tm])",
+            "static_cast<AccT>(static_cast<T>(in_vec[bm + tm]))",
+            2,
+        )
+        # One page lookup per token, ahead of its columns. Written inside the
+        # column loop the lookup's guarded load is repeated for every element,
+        # which made this read four times as slow as the contiguous one.
+        paged_row = (
+            "const uint mtplx_token = uint(max(0, mtplx_rows[bm + tm]));\n"
+            "          const uint mtplx_page = mtplx_token / PAGE_SIZE;\n"
+            "          const size_t mtplx_pool = mtplx_page < mtplx_max_pages "
+            "? size_t(max(0, mtplx_page_table[mtplx_page])) : size_t(0);\n"
+            "          const device T* mtplx_row = mat + (mtplx_pool * size_t(KV_HEADS) * size_t(PAGE_SIZE) "
+            "+ size_t(mtplx_token % PAGE_SIZE)) * size_t(marix_ld) + out_col;\n"
+        )
+        for head in (
+            "auto vc = static_cast<AccT>(v_coeff[tm]);\n",
+            "for (int tm = 0; tm < TM && bm + tm < in_vec_size; tm++) {\n",
+        ):
+            columns = _once(columns, head, head + "          " + paged_row)
+        columns = _once(
+            columns,
+            "mat[size_t(bm + tm) * marix_ld + out_col + tn]",
+            "mtplx_row[tn]",
+            2,
+        )
+        if not loop_barrier:
+            columns, dropped = _LOOP_BARRIER.subn("", columns)
+            if dropped != 1:
+                raise ValueError("the vector-matrix loop's barrier is not where these kernels expect it")
+        for needle in ("result[tm] += inter[tn] * v_coeff[tn];", "simd_shuffle_down(result[tm], sn)"):
+            if needle not in rows:
+                raise ValueError(f"the matrix-vector template has no {needle!r}")
+        for needle in ("result[tn] += vc * inter[tn];", "simd_shuffle_down(result[tn], SN * sm)"):
+            if needle not in columns:
+                raise ValueError(f"the vector-matrix template has no {needle!r}")
+    except (OSError, ValueError, StopIteration) as exc:
+        return None, f"the installed MLX paged product templates are not usable here ({type(exc).__name__}: {exc})"
+    return "\n".join((define, acc, acc_complex, rows, columns)) + "\n", None
+
+
 def _constants(heads: int, kv_heads: int, rows: int, selected: int, dim: int, score_heads: int = SCORE_HEADS_PER_THREAD) -> str:
     return (
         f"constant constexpr uint HEADS = {heads}u;\n"
@@ -298,7 +378,7 @@ _VALUES_SOURCE = r"""
         uint3(tile, 0, 0), uint3(lane, sg, 0), sg, lane);
 """
 
-# Batched (B = 1..16, rows = 1..32) scores kernel with 64-bit size_t bank offsets.
+# Batched (B = 1..24, rows = 1..32) scores kernel with 64-bit size_t bank offsets.
 _BATCHED_SCORES_SOURCE = r"""
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
@@ -329,7 +409,7 @@ _BATCHED_SCORES_SOURCE = r"""
     }
 """
 
-# Batched (B = 1..16, rows = 1..32) values kernel with 64-bit size_t bank offsets.
+# Batched (B = 1..24, rows = 1..32) values kernel with 64-bit size_t bank offsets.
 _BATCHED_VALUES_SOURCE = r"""
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
@@ -348,6 +428,77 @@ _BATCHED_VALUES_SOURCE = r"""
         values + ((size_t)b * KV_HEADS + kvh) * capacity * DIM,
         probs + (size_t)slot * SELECTED,
         token_idx + ((size_t)b * ROWS + row) * SELECTED,
+        no_bias,
+        out + (size_t)slot * DIM,
+        SELECTED, DIM, DIM, 1.0f, 0.0f, 0, no_memory,
+        uint3(tile, 0, 0), uint3(lane, sg, 0), sg, lane);
+"""
+
+# Paged batched (B = 1..24, rows = 1..32) sparse QSA scores kernel reading
+# directly from shared/private physical pages [NUM_PAGES, KV_HEADS, PAGE_SIZE, DIM]
+# via page_table [B, MAX_PAGES]. Because PAGE_SIZE % RATIO == 0 and every
+# selected QSA block and tail aligns to RATIO = 4, the 4 consecutive tokens
+# starting at ``first`` always reside contiguously inside one physical page.
+# TG = 128 <= 704 (M1-M5 safe), 64-bit size_t indexing, Class A bit-exact.
+_PAGED_BATCHED_SCORES_SOURCE = r"""
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint unit = threadgroup_position_in_grid.y;
+    const uint group = threadgroup_position_in_grid.z;
+    const uint kv_rows = KV_HEADS * ROWS;
+    const uint b = unit / kv_rows;
+    const uint rem = unit - b * kv_rows;
+    const uint kvh = rem / ROWS;
+    const uint row = rem - kvh * ROWS;
+    const int first = int(tile) * 16 + int(sg) * 4;
+    if (first >= SELECTED) {
+        return;
+    }
+    threadgroup float no_memory[1];
+    const device T* no_bias = nullptr;
+    const size_t max_pages = (size_t)page_table_shape[1];
+    const uint token = (uint)max(0, token_idx[((size_t)b * ROWS + row) * SELECTED + first]);
+    const uint lp = token / PAGE_SIZE;
+    const uint ip = token - lp * PAGE_SIZE;
+    const size_t pp = (lp < (uint)max_pages)
+        ? (size_t)max(0, page_table[(size_t)b * max_pages + (size_t)lp])
+        : 0u;
+    const device T* mat =
+        keys + (((pp * (size_t)KV_HEADS + (size_t)kvh) * (size_t)PAGE_SIZE) + (size_t)ip) * (size_t)DIM;
+    for (uint j = 0; j < SCORE_HEADS; ++j) {
+        const uint head = kvh * REP + group * SCORE_HEADS + j;
+        const size_t slot = ((size_t)b * HEADS + head) * ROWS + row;
+        GEMVKernel<T, 4, 1, 1, 32, 4, 4, false>::run(
+            mat, q + slot * DIM, no_bias, scores + slot * SELECTED + first,
+            DIM, 4, DIM, 1.0f, 0.0f, 0, no_memory,
+            uint3(0, 0, 0), uint3(lane, 0, 0), 0u, lane);
+    }
+"""
+
+# Paged batched (B = 1..24, rows = 1..32) sparse QSA values kernel reading
+# directly from [NUM_PAGES, KV_HEADS, PAGE_SIZE, DIM] via page_table [B, MAX_PAGES].
+# TG = 32 * VALUE_SIMDGROUPS (32 <= 704, M1-M5 safe), 64-bit size_t indexing.
+_PAGED_BATCHED_VALUES_SOURCE = r"""
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint slot = threadgroup_position_in_grid.y;
+    const uint head_rows = HEADS * ROWS;
+    const uint b = slot / head_rows;
+    const uint rem = slot - b * head_rows;
+    const uint head = rem / ROWS;
+    const uint row = rem - head * ROWS;
+    const uint kvh = head / REP;
+    threadgroup float no_memory[1];
+    const device T* no_bias = nullptr;
+    const size_t max_pages = (size_t)page_table_shape[1];
+    GEMVTKernel<T, 1, VALUE_BN, 8, 4, 4, VALUE_TN, false>::run(
+        values + (size_t)kvh * (size_t)PAGE_SIZE * (size_t)DIM,
+        probs + (size_t)slot * SELECTED,
+        token_idx + ((size_t)b * ROWS + row) * SELECTED,
+        page_table + (size_t)b * max_pages,
+        (uint)max_pages,
         no_bias,
         out + (size_t)slot * DIM,
         SELECTED, DIM, DIM, 1.0f, 0.0f, 0, no_memory,
@@ -435,6 +586,13 @@ def _library_source(loop_barrier: bool = True) -> str:
     return source
 
 
+def _library_source_paged(loop_barrier: bool = True) -> str:
+    source, reason = _library_templates_paged(loop_barrier)
+    if source is None:
+        raise RuntimeError(reason)
+    return source
+
+
 @lru_cache(maxsize=None)
 def _scores_kernel(heads: int, kv_heads: int, rows: int, selected: int, dim: int, score_heads: int):
     return mx.fast.metal_kernel(
@@ -491,6 +649,66 @@ def _batched_values_kernel(heads: int, kv_heads: int, rows: int, selected: int, 
         output_names=["out"],
         header=header,
         source=_BATCHED_VALUES_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _paged_batched_scores_kernel(
+    heads: int,
+    kv_heads: int,
+    rows: int,
+    selected: int,
+    dim: int,
+    score_heads: int,
+    page_size: int,
+):
+    header = (
+        _constants(heads, kv_heads, rows, selected, dim, score_heads)
+        + f"constant constexpr uint PAGE_SIZE = {int(page_size)}u;\n"
+        + _library_source_paged()
+    )
+    return mx.fast.metal_kernel(
+        name=(
+            f"mtplx_qsa_rows_pbscores_h{heads}_k{kv_heads}_r{rows}_s{selected}_"
+            f"d{dim}_p{score_heads}_pg{int(page_size)}"
+        ),
+        input_names=["q", "keys", "token_idx", "page_table"],
+        output_names=["scores"],
+        header=header,
+        source=_PAGED_BATCHED_SCORES_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _paged_batched_values_kernel(
+    heads: int,
+    kv_heads: int,
+    rows: int,
+    selected: int,
+    dim: int,
+    columns: int,
+    simdgroups: int,
+    page_size: int,
+    loop_barrier: bool = True,
+):
+    header = (
+        _constants(heads, kv_heads, rows, selected, dim)
+        + f"constant constexpr uint PAGE_SIZE = {int(page_size)}u;\n"
+        + f"constant constexpr int VALUE_TN = {columns};\n"
+        + f"constant constexpr int VALUE_BN = {simdgroups};\n"
+        + _library_source_paged(loop_barrier)
+    )
+    return mx.fast.metal_kernel(
+        name=(
+            f"mtplx_qsa_rows_pbvalues_h{heads}_k{kv_heads}_r{rows}_s{selected}_"
+            f"d{dim}_t{columns}_b{simdgroups}_pg{int(page_size)}{'' if loop_barrier else '_nb'}"
+        ),
+        input_names=["probs", "values", "token_idx", "page_table"],
+        output_names=["out"],
+        header=header,
+        source=_PAGED_BATCHED_VALUES_SOURCE,
         ensure_row_contiguous=True,
     )
 
@@ -741,7 +959,7 @@ def batched_scores(
     *,
     heads_per_thread: Optional[int] = None,
 ) -> mx.array:
-    """Batched ``matmul(q, gathered K^T)`` for ``B = 1..16, rows = 1..32``: ``[B, H_kv, rep, S, K]``."""
+    """Batched ``matmul(q, gathered K^T)`` for ``B = 1..24, rows = 1..32``: ``[B, H_kv, rep, S, K]``."""
 
     batch, heads, rows, dim = (int(v) for v in q.shape)
     kv_heads = int(keys.shape[1])
@@ -777,7 +995,7 @@ def batched_values(
     simdgroups: int = VALUE_SIMDGROUPS,
     loop_barrier: bool = True,
 ) -> mx.array:
-    """Batched ``matmul(weights, gathered V)`` for ``B = 1..16, rows = 1..32``: ``[B, H, S, D]``."""
+    """Batched ``matmul(weights, gathered V)`` for ``B = 1..24, rows = 1..32``: ``[B, H, S, D]``."""
 
     batch, kv_heads, _, dim = (int(v) for v in bank.shape)
     rows, selected = int(token_idx.shape[1]), int(token_idx.shape[2])
@@ -790,6 +1008,85 @@ def batched_values(
         )
     (out,) = _batched_values_kernel(heads, kv_heads, rows, selected, dim, columns, simdgroups, loop_barrier)(
         inputs=[probs, bank, token_idx],
+        template=[("T", dtype)],
+        grid=(tgs_x * 32 * simdgroups, tgs_y, 1),
+        threadgroup=(32 * simdgroups, 1, 1),
+        output_shapes=[(batch, heads, rows, dim)],
+        output_dtypes=[dtype],
+    )
+    return out
+
+
+def paged_batched_scores(
+    q: mx.array,
+    k_pages: mx.array,
+    page_table: mx.array,
+    token_idx: mx.array,
+    *,
+    page_size: Optional[int] = None,
+    heads_per_thread: Optional[int] = None,
+) -> mx.array:
+    """Page-table-indexed batched ``matmul(q, gathered K^T)`` for ``B = 1..24, rows = 1..32``."""
+
+    batch, heads, rows, dim = (int(v) for v in q.shape)
+    kv_heads = int(k_pages.shape[1])
+    pg = int(k_pages.shape[2]) if page_size is None else int(page_size)
+    if pg != int(k_pages.shape[2]) or pg < RATIO or pg % RATIO != 0:
+        raise ValueError(f"paged_batched_scores requires page_size % {RATIO} == 0 matching k_pages[2], got {pg} vs {k_pages.shape[2]}")
+    selected = int(token_idx.shape[-1])
+    rep = heads // kv_heads
+    hpt = _score_heads_for_gqa(rep) if heads_per_thread is None else int(heads_per_thread)
+    tgs_x = (selected + 15) // 16
+    tgs_y = batch * kv_heads * rows
+    tgs_z = rep // hpt
+    if max(tgs_x, tgs_y, tgs_z) > MAX_METAL_GRID_TGS:
+        raise ValueError(
+            f"paged_batched_scores grid {(tgs_x, tgs_y, tgs_z)} exceeds Metal 65,535 threadgroup limit"
+        )
+    pt_i32 = page_table if page_table.dtype == mx.int32 else page_table.astype(mx.int32)
+    (out,) = _paged_batched_scores_kernel(heads, kv_heads, rows, selected, dim, hpt, pg)(
+        inputs=[q, k_pages, token_idx, pt_i32],
+        template=[("T", q.dtype)],
+        grid=(tgs_x * 128, tgs_y, tgs_z),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(batch, kv_heads, rep, rows, selected)],
+        output_dtypes=[q.dtype],
+    )
+    return out
+
+
+def paged_batched_values(
+    probs: mx.array,
+    v_pages: mx.array,
+    page_table: mx.array,
+    token_idx: mx.array,
+    *,
+    heads: int,
+    dtype,
+    page_size: Optional[int] = None,
+    columns: int = VALUE_COLUMNS_PER_THREAD,
+    simdgroups: int = VALUE_SIMDGROUPS,
+    loop_barrier: bool = True,
+) -> mx.array:
+    """Page-table-indexed batched ``matmul(weights, gathered V)`` for ``B = 1..24, rows = 1..32``."""
+
+    kv_heads, pg_dim, dim = int(v_pages.shape[1]), int(v_pages.shape[2]), int(v_pages.shape[3])
+    pg = pg_dim if page_size is None else int(page_size)
+    if pg != pg_dim or pg < RATIO or pg % RATIO != 0:
+        raise ValueError(f"paged_batched_values requires page_size % {RATIO} == 0 matching v_pages[2], got {pg} vs {pg_dim}")
+    batch, rows, selected = int(token_idx.shape[0]), int(token_idx.shape[1]), int(token_idx.shape[2])
+    per_group = 4 * columns * simdgroups
+    tgs_x = dim // per_group
+    tgs_y = batch * heads * rows
+    if max(tgs_x, tgs_y) > MAX_METAL_GRID_TGS:
+        raise ValueError(
+            f"paged_batched_values grid {(tgs_x, tgs_y, 1)} exceeds Metal 65,535 threadgroup limit"
+        )
+    pt_i32 = page_table if page_table.dtype == mx.int32 else page_table.astype(mx.int32)
+    (out,) = _paged_batched_values_kernel(
+        heads, kv_heads, rows, selected, dim, columns, simdgroups, pg, loop_barrier
+    )(
+        inputs=[probs, v_pages, token_idx, pt_i32],
         template=[("T", dtype)],
         grid=(tgs_x * 32 * simdgroups, tgs_y, 1),
         threadgroup=(32 * simdgroups, 1, 1),
@@ -830,7 +1127,7 @@ def geometry_served(q: mx.array, keys: mx.array, token_idx: mx.array, ratio: int
 
 
 def batched_geometry_served(q: mx.array, keys: mx.array, token_idx: mx.array, ratio: int) -> bool:
-    """Return True when ``batched_attention`` serves ``B = 1..16, rows = 1..32`` safely."""
+    """Return True when ``batched_attention`` serves ``B = 1..24, rows = 1..32`` safely."""
 
     if q.ndim != 4 or keys.ndim != 4 or token_idx.ndim != 3:
         return False
@@ -861,6 +1158,54 @@ def batched_geometry_served(q: mx.array, keys: mx.array, token_idx: mx.array, ra
         and int(keys.shape[2]) % RATIO == 0
         and int(keys.shape[2]) >= RATIO
         and max(tgs_scores_x, tgs_scores_y, tgs_values_y) <= MAX_METAL_GRID_TGS
+    )
+
+
+def paged_batched_geometry_served(
+    q: mx.array,
+    k_pages: mx.array,
+    page_table: mx.array,
+    token_idx: mx.array,
+    ratio: int,
+    *,
+    page_size: Optional[int] = None,
+) -> bool:
+    """Return True when ``paged_batched_attention`` serves ``B = 1..24, rows = 1..32`` safely."""
+
+    if q.ndim != 4 or k_pages.ndim != 4 or page_table.ndim != 2 or token_idx.ndim != 3:
+        return False
+    batch, heads, rows, dim = (int(v) for v in q.shape)
+    num_pages, kv_heads, pg_dim, k_dim = (int(v) for v in k_pages.shape)
+    pg = pg_dim if page_size is None else int(page_size)
+    selected = int(token_idx.shape[-1])
+    if not (1 <= batch <= MAX_BATCH) or num_pages < 1 or k_dim != dim:
+        return False
+    if int(page_table.shape[0]) != batch or int(page_table.shape[1]) < 1:
+        return False
+    if int(token_idx.shape[0]) != batch or int(token_idx.shape[1]) != rows:
+        return False
+    if kv_heads <= 0 or heads < kv_heads or heads % kv_heads != 0:
+        return False
+    rep = heads // kv_heads
+    hpt = _score_heads_for_gqa(rep)
+    tgs_scores_x = (selected + 15) // 16
+    tgs_scores_y = batch * kv_heads * rows
+    tgs_values_y = batch * heads * rows
+    return (
+        q.dtype in _SUPPORTED
+        and k_pages.dtype == q.dtype
+        and int(ratio) == RATIO
+        and pg == pg_dim
+        and pg >= RATIO
+        and pg % RATIO == 0
+        and 1 <= rows <= MAX_ROWS
+        and rep % hpt == 0
+        and selected % RATIO == 0
+        and selected >= 2 * RATIO
+        and dim % (4 * VALUE_COLUMNS_PER_THREAD * VALUE_SIMDGROUPS) == 0
+        and dim % 128 == 0
+        and max(tgs_scores_x, tgs_scores_y, tgs_values_y) <= MAX_METAL_GRID_TGS
+        and _library_templates_paged()[0] is not None
     )
 
 
@@ -954,11 +1299,11 @@ def batched_attention(
     token_ok: mx.array,
     scale: float,
 ) -> mx.array:
-    """Batched rows-gather attention (``B = 1..16, rows = 1..32``) directly from K/V banks.
+    """Batched rows-gather attention (``B = 1..24, rows = 1..32``) directly from K/V banks.
 
     Eliminates ``[B, H_kv, S, K, D]`` K/V gather copies while matching the
     per-slot stock attention bit-for-bit via MLX's ``GEMVKernel``/``GEMVTKernel``
-    templates and 64-bit ``size_t`` addressing (safe past 1M context x B=16).
+    templates and 64-bit ``size_t`` addressing (safe past 1M context x B=24).
     """
 
     from mtplx.float32_operand import float32_operand
@@ -973,6 +1318,105 @@ def batched_attention(
     )
     probs = mx.softmax(scaled, axis=-1)
     return batched_values(probs, bank_values, token_idx, heads=heads, dtype=q.dtype)
+
+
+def paged_batched_attention(
+    q: mx.array,
+    k_pages: mx.array,
+    v_pages: mx.array,
+    page_table: mx.array,
+    token_idx: mx.array,
+    token_ok: mx.array,
+    scale: float,
+    *,
+    page_size: Optional[int] = None,
+) -> mx.array:
+    """Page-table-indexed batched sparse QSA attention (``B = 1..24, rows = 1..32``).
+
+    Reads directly from shared and private physical pages ``[NUM_PAGES, H_kv, P, D]``
+    using ``page_table [B, MAX_PAGES]`` with zero dense KV gather copies, zero
+    Python hot loops, and Class A bit-exact parity with contiguous ``batched_attention``.
+    Leaves the solo ``B=1`` contiguous path completely untouched.
+    """
+
+    from mtplx.float32_operand import float32_operand
+
+    heads = int(q.shape[1])
+    pg = int(k_pages.shape[2]) if page_size is None else int(page_size)
+    raw = paged_batched_scores(q, k_pages, page_table, token_idx, page_size=pg)
+    scaled = raw.astype(mx.float32) * float32_operand(scale)
+    scaled = mx.where(
+        token_ok[:, None, None, :, :],
+        scaled,
+        mx.array(-mx.inf, dtype=mx.float32),
+    )
+    probs = mx.softmax(scaled, axis=-1)
+    return paged_batched_values(
+        probs,
+        v_pages,
+        page_table,
+        token_idx,
+        heads=heads,
+        dtype=q.dtype,
+        page_size=pg,
+    )
+
+
+def paged_rows_attend_dispatch_geometry(
+    *,
+    batch_size: int,
+    heads: int,
+    kv_heads: int,
+    rows: int,
+    num_pages: int,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    dim: int = 256,
+    topk: int = 512,
+    ratio: int = RATIO,
+) -> dict[str, Any]:
+    """Pure-arithmetic Metal grid, threadgroup, and 64-bit offset audit for paged sparse QSA."""
+
+    b = int(batch_size)
+    h = int(heads)
+    hkv = int(kv_heads)
+    s = int(rows)
+    npages = int(num_pages)
+    pg = int(page_size)
+    d = int(dim)
+    r = int(ratio)
+    selected = int(topk) * r + r
+    rep = h // hkv
+    hpt = _score_heads_for_gqa(rep)
+    per_group = 4 * VALUE_COLUMNS_PER_THREAD * VALUE_SIMDGROUPS
+
+    scores_tgs = ((selected + 15) // 16, b * hkv * s, rep // hpt)
+    values_tgs = (d // per_group, b * h * s, 1)
+    max_tg = max(*scores_tgs, *values_tgs)
+    scores_tg_threads = 128
+    values_tg_threads = 32 * VALUE_SIMDGROUPS
+    max_kv_elem_offset = ((npages - 1) * hkv + (hkv - 1)) * pg * d + (pg - 1) * d + (d - 1)
+    return {
+        "batch_size": b,
+        "heads": h,
+        "kv_heads": hkv,
+        "gqa_ratio": rep,
+        "score_heads_per_thread": hpt,
+        "rows": s,
+        "num_pages": npages,
+        "page_size": pg,
+        "selected_tokens": selected,
+        "scores_tgs": scores_tgs,
+        "values_tgs": values_tgs,
+        "scores_tg_threads": scores_tg_threads,
+        "values_tg_threads": values_tg_threads,
+        "max_tg_threads": max(scores_tg_threads, values_tg_threads),
+        "m1_threadgroup_safe": max(scores_tg_threads, values_tg_threads) <= 704,
+        "max_grid_dim_tgs": max_tg,
+        "within_metal_grid_limit": max_tg <= MAX_METAL_GRID_TGS,
+        "batch_supported": 1 <= b <= MAX_BATCH,
+        "max_kv_element_offset": max_kv_elem_offset,
+        "uses_size_t_offsets": True,
+    }
 
 
 def rows_attend_dispatch_geometry(

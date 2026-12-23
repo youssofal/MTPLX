@@ -57,6 +57,9 @@ from tests.test_dashboard_endpoints import (
     _fake_state,
 )
 
+#: The smallest file that reads as weights: a header without tensors.
+NO_TENSORS = (2).to_bytes(8, "little") + b"{}"
+
 
 def _mock_arch(monkeypatch: pytest.MonkeyPatch, arch: str, *, nax: bool) -> None:
     monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
@@ -675,6 +678,11 @@ class _DummyKVCache:
         return n_trim
 
 
+def _append_rows(cache: _DummyKVCache, rows: int) -> None:
+    cache.keys = cache.values = mx.zeros((1, 2, cache.offset + rows, 8), dtype=mx.float16)
+    cache.offset += rows
+
+
 class _DummyRecurrentCache:
     """Minimal untrimmable GDN-like cache entry for boundary restore tests."""
 
@@ -899,12 +907,12 @@ def test_block_drafter_default_lane_active_and_near_prefix_one_copy_lease_retent
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir()
     (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    (drafter_dir / "model.safetensors").write_bytes(NO_TENSORS)
 
     rt = _make_bank_runtime(one_copy=True)
     rt.model_path = str(tmp_path)
 
-    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 64 << 30)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
@@ -1019,14 +1027,14 @@ def test_maybe_generate_block_draft_emits_single_completed_and_live_chunks(
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir()
     (drafter_dir / "config.json").write_text('{"block_size": 4}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    (drafter_dir / "model.safetensors").write_bytes(NO_TENSORS)
 
     rt, drafter_rt, _, _ = _make_fake_block_draft_env(monkeypatch, chunk_size=8)
     rt.model_path = str(tmp_path)
     rt.model.args = SimpleNamespace(model_type="qwen4_moe")
     rt.model.language_model.args.model_type = "qwen4_moe"
     rt.contract = SimpleNamespace(hidden_variant="post_norm", mtp_position_mode="cache")
-    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 64 << 30)
     monkeypatch.setattr("mtplx.block_draft.load_or_cached_block_drafter", lambda r, p: drafter_rt)
 
     events: list[dict[str, Any]] = []
@@ -1063,11 +1071,11 @@ def test_store_retokenized_history_snapshot_passes_trunk_only_for_block_drafter(
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir()
     (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    (drafter_dir / "model.safetensors").write_bytes(NO_TENSORS)
 
     rt = _make_bank_runtime(one_copy=False)
     rt.model_path = str(tmp_path)
-    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 64 << 30)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
@@ -1147,12 +1155,12 @@ def test_p1_1_trunk_only_suffix_advance_clears_stale_committed_mtp_cache(
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir()
     (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    (drafter_dir / "model.safetensors").write_bytes(NO_TENSORS)
 
     rt = _make_bank_runtime(one_copy=False)
     rt.model_path = str(tmp_path)
     rt.make_mtp_cache = lambda: [_DummyKVCache(0)]
-    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 64 << 30)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
@@ -1183,8 +1191,13 @@ def test_p1_1_trunk_only_suffix_advance_clears_stale_committed_mtp_cache(
     assert entry32 is not None and entry32.mtp_history_snapshot is not None
 
     def fake_prefill_suffix(rt_arg, restored_arg, suffix_arg, **kwargs):
-        assert kwargs["mtp_history_policy"] == "cycle"
-        assert restored_arg.mtp_history_cache is None
+        if kwargs["mtp_history_policy"] == "committed":
+            # An ordinary request may extend an entry through its own history only.
+            assert int(restored_arg.mtp_history_cache[0].offset) == 31
+            _append_rows(restored_arg.mtp_history_cache[0], len(suffix_arg))
+        else:
+            assert kwargs["mtp_history_policy"] == "cycle"
+            assert restored_arg.mtp_history_cache is None
         restored_arg.cache[1].offset += len(suffix_arg)
         return mx.zeros((1, 32), dtype=mx.float32), mx.zeros((1, 1, 16), dtype=mx.float16), 0.01, 0.0
 
@@ -1210,7 +1223,8 @@ def test_p1_1_trunk_only_suffix_advance_clears_stale_committed_mtp_cache(
     assert ps_exact.suffix_tokens == 4
     assert ps_exact.committed_mtp_cache is None
 
-    # Production postcommit writing prompt36 MUST bank mtp_history_snapshot=None and mtp_snapshot_epoch=None.
+    # The idle save extends the chat's newest state, and this one carries the draft history: both grow
+    # together, 35 rows for 36 tokens, never the 31 old rows under the new length.
     monkeypatch.setattr(
         openai_server,
         "_history_ids_for_postcommit",
@@ -1240,9 +1254,8 @@ def test_p1_1_trunk_only_suffix_advance_clears_stale_committed_mtp_cache(
     assert post_res["stored"] is True
     stored36 = bank._entries.get(tuple(prompt36))
     assert stored36 is not None
-    assert stored36.mtp_history_snapshot is None
-    assert stored36.mtp_history_cache_ref is None
-    assert stored36.mtp_snapshot_epoch is None
+    assert [int(rows.shape[2]) for rows in stored36.mtp_history_snapshot.states[0]] == [35, 35]
+    assert stored36.mtp_snapshot_epoch == 36
 
     # Subsequent ordinary committed-MTP request for prompt36 must NOT receive a stale 31-row cache.
     cold_ran: list[int] = []
@@ -1275,9 +1288,10 @@ def test_p1_1_trunk_only_suffix_advance_clears_stale_committed_mtp_cache(
         policy_fingerprint="fp-1",
         store_prefix_snapshot=False,
     )
+    # It starts from the save. Nothing is read again from the start.
     assert ps_ord.committed_mtp_cache is not None
     assert int(ps_ord.committed_mtp_cache[0].offset) == 35
-    assert cold_ran == [36]
+    assert cold_ran == []
 
     # Near-prefix path: 600-token entry with 599-row committed MTP history + boundary at 512 -> 512+4 = 516.
     bank_near = SessionBank(max_bytes=128 * 1024 * 1024, per_session_max_bytes=128 * 1024 * 1024)
@@ -1338,11 +1352,11 @@ def test_p1_2_block_draft_admission_credits_60k_trunk_lease_and_admits(
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir()
     (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    (drafter_dir / "model.safetensors").write_bytes(NO_TENSORS)
 
     rt = _make_bank_runtime(one_copy=True)
     rt.model_path = str(tmp_path)
-    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 64 << 30)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
@@ -1889,12 +1903,12 @@ def test_p1_6_postcommit_smode_enum_and_generation_mode_32gb_bare_speed(
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir()
     (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    (drafter_dir / "model.safetensors").write_bytes(NO_TENSORS)
 
     rt = _make_bank_runtime(one_copy=False)
     rt.model_path = str(tmp_path)
-    # Simulate 32 GiB Mac: Lossless default DFlash2 is INELIGIBLE (<36 GiB floor).
-    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: False)
+    # On a 32 GiB Mac this model drafts with its own heads (the block drafter needs 36).
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 32 << 30)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
 
@@ -2011,6 +2025,80 @@ def test_p1_6_postcommit_smode_enum_and_generation_mode_32gb_bare_speed(
     assert seen_req == [None]
 
 
+@pytest.mark.parametrize("last_turn", ["block drafter", "the model's own heads"])
+def test_the_idle_save_keeps_the_draft_history_a_chat_still_uses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, last_turn: str
+) -> None:
+    """A chat past the block drafter's memory limit (or with a structured answer, or in shared
+    rounds) is drafted by the model's own heads on a block-drafter server. Its idle save dropped
+    their history, so the save was no use to the next turn, which read the chat again."""
+    from mtplx.cache_state import snapshot_cache
+
+    own_heads = last_turn != "block drafter"
+    drafter_dir = tmp_path / "block_drafter"
+    drafter_dir.mkdir()
+    (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
+    mx.save_safetensors(str(drafter_dir / "model.safetensors"), {"w": mx.zeros((1,))})
+    rt = _make_bank_runtime(one_copy=False)
+    rt.model_path = str(tmp_path)
+    rt.make_mtp_cache = lambda: [_DummyKVCache(0)]
+    monkeypatch.setattr("mtplx.generation._block_drafter_requested", lambda *a, **k: True)
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
+
+    saved, history = list(range(100, 612)), [*range(100, 612), 7001, 7002, 7003, 7004]
+    monkeypatch.setattr(openai_server, "_history_ids_for_postcommit", lambda *a, **k: (list(history), None))
+    identity = dict(
+        session_id="chat", template_hash="tmpl-1", mtp_history_policy="committed",
+        draft_head_identity="draft-1", policy_fingerprint="fp-1",
+    )
+    bank = SessionBank(max_bytes=1 << 28, per_session_max_bytes=1 << 28)
+    trunk = [_DummyRecurrentCache(1.5), _DummyKVCache(512)]
+    bank.put(
+        runtime=rt, token_ids=saved, cache=trunk, logits=mx.zeros((1, 32)), hidden=mx.zeros((1, 1, 16)),
+        hidden_variant="post_norm", keep_live_ref=False, snapshot_epoch=512, mtp_snapshot_epoch=512,
+        gdn_boundaries=[(512, snapshot_untrimmable_cache(trunk), None)],
+        mtp_history_snapshot=snapshot_cache([_DummyKVCache(511)]) if own_heads else None, **identity,
+    )
+    read: list[tuple[int, str]] = []
+
+    def suffix(_rt, restored, ids, **kwargs):
+        read.append((len(ids), kwargs["mtp_history_policy"]))
+        _append_rows(restored.cache[1], len(ids))
+        if kwargs["mtp_history_policy"] == "committed":
+            _append_rows(restored.mtp_history_cache[0], len(ids))
+        return mx.zeros((1, 32)), mx.zeros((1, 1, 16)), 0.01, 0.0
+
+    def whole_chat(*args, **kwargs):
+        raise AssertionError("the whole chat was read again")
+
+    monkeypatch.setattr("mtplx.generation._prefill_restored_prompt_suffix", suffix)
+    monkeypatch.setattr("mtplx.generation._prefill_committed_mtp_history_streaming", whole_chat)
+    monkeypatch.setattr("mtplx.generation._prefill_with_hidden_sequence", whole_chat)
+    monkeypatch.setattr("mtplx.generation._prefill", whole_chat)
+    state = SimpleNamespace(
+        runtime=rt, args=SimpleNamespace(generation_mode="mtp", speculation="auto"), compute_mode="lossless",
+        backend_descriptor=SimpleNamespace(mtp_history_policy="committed"), template_hash="tmpl-1",
+        draft_head_identity="draft-1", sessions=SimpleNamespace(bank=bank), lock=threading.Lock(),
+        begin_foreground=lambda: None, end_foreground=lambda: None,
+    )
+    assert openai_server._postcommit_publishes_trunk_only(state, bank.longest_prefix(history)) is not own_heads
+    result = openai_server._store_retokenized_history_snapshot(
+        state, session_id="chat", messages=[], assistant_content="done", thinking_enabled=True,
+        policy_fingerprint="fp-1",
+    )
+    assert result["stored"] is True
+    assert read == [(4, "committed" if own_heads else "cycle")]
+    assert (bank.longest_prefix(history).mtp_history_snapshot is not None) is own_heads
+
+    if own_heads:  # The next turn starts from the save: one new token to read, not 517.
+        read.clear()
+        turn = restore_or_prefill_prompt_state(
+            rt, [*history, 9], base_hidden_variant="post_norm", session_bank=bank, restore_mode="clone",
+            store_prefix_snapshot=False, **identity,
+        )
+        assert (turn.cached_tokens, read) == (516, [(1, "committed")])
+
+
 def test_p2a_fallback_and_unknown_arch_use_safe_256_ceiling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2104,12 +2192,12 @@ def _make_64gb_qwen4_admission_env(
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir(exist_ok=True)
     (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    (drafter_dir / "model.safetensors").write_bytes(NO_TENSORS)
 
     rt = _make_bank_runtime(one_copy=True)
     rt.model_path = str(tmp_path)
     rt.make_mtp_cache = lambda: [_DummyKVCache(0)]
-    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 64 << 30)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")

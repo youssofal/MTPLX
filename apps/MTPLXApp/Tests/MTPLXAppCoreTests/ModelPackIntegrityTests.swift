@@ -146,6 +146,165 @@ final class ModelPackIntegrityTests: XCTestCase {
         XCTAssertEqual(selected.localBrokenInstallReport(in: library)?.repairableRelativeFiles, [shard.lastPathComponent])
     }
 
+    /// The pack checks are remembered against the folder's files. A clean
+    /// pack that then loses, gains or damages a file must be checked again
+    /// on the very next look, before it could be started.
+    func testARememberedCleanPackIsCheckedAgainTheMomentAFileChanges() throws {
+        let repo = "Example/Test-Model"
+        let pack = temporaryDirectory().appendingPathComponent("Example--Remembered", isDirectory: true)
+        let (_, shard2) = try makeHealthyShardedPack(at: pack, includeDrafter: true)
+        func complete() -> Bool { MTPLXModelOption.hasCompleteInstall(at: pack.path, expectedRepoID: repo) }
+        func broken() -> ModelPackIntegrityReport? {
+            MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo)
+        }
+        for _ in 0..<2 {
+            XCTAssertTrue(complete())
+            XCTAssertNil(broken())
+        }
+
+        // A transfer that started again leaves its marker.
+        let marker = pack.appendingPathComponent(".mtplx-transfer.json")
+        try Data("{}".utf8).write(to: marker)
+        XCTAssertFalse(complete())
+        XCTAssertEqual(broken()?.issues.contains { $0.kind == .incompleteTransfer }, true)
+        try FileManager.default.removeItem(at: marker)
+        XCTAssertTrue(complete())
+        XCTAssertNil(broken())
+
+        // A drafter file one folder down is damaged.
+        let drafter = try XCTUnwrap(
+            ["block_drafter", "drafter"].map { pack.appendingPathComponent($0, isDirectory: true) }
+                .first { FileManager.default.fileExists(atPath: $0.path) }
+        )
+        let drafterFile = try XCTUnwrap(
+            FileManager.default.contentsOfDirectory(at: drafter, includingPropertiesForKeys: nil)
+                .first { $0.pathExtension == "safetensors" }
+        )
+        let drafterBytes = try Data(contentsOf: drafterFile)
+        try Data(drafterBytes.prefix(drafterBytes.count / 2)).write(to: drafterFile)
+        XCTAssertNotNil(broken())
+        try drafterBytes.write(to: drafterFile)
+        XCTAssertNil(broken())
+
+        // A weight shard cut short where it lies.
+        let bytes = try Data(contentsOf: shard2)
+        try Data(bytes.prefix(bytes.count / 2)).write(to: shard2)
+        XCTAssertFalse(complete())
+        XCTAssertNotNil(broken())
+        try FileManager.default.removeItem(at: shard2)
+        XCTAssertFalse(complete())
+        XCTAssertNotNil(broken())
+    }
+
+    /// A file that cannot be opened for a moment (a drive that drops out, a
+    /// wrong permission) comes back without having changed. The NO it
+    /// caused must not outlive it, now or after a relaunch.
+    func testAPackThatCouldNotBeReadForAMomentIsNotRememberedAsDamaged() throws {
+        let repo = "Example/Test-Model"
+        let saved = temporaryDirectory().appendingPathComponent("pack-checks.json")
+        PackCheckMemo.location = saved
+        defer { PackCheckMemo.location = nil }
+        for unreadable in ["config.json", "a weight file"] {
+            let pack = temporaryDirectory().appendingPathComponent("Example--Unreadable", isDirectory: true)
+            let (_, shard2) = try makeHealthyShardedPack(at: pack)
+            let file = unreadable == "config.json" ? pack.appendingPathComponent(unreadable) : shard2
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+            XCTAssertNotNil(MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo), unreadable)
+            _ = MTPLXModelOption.hasCompleteInstall(at: pack.path, expectedRepoID: repo)
+            PackCheckMemo.save()
+            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+
+            for relaunched in [false, true] {
+                if relaunched {
+                    PackCheckMemo.reset()
+                    PackCheckMemo.location = saved
+                }
+                XCTAssertTrue(
+                    MTPLXModelOption.hasCompleteInstall(at: pack.path, expectedRepoID: repo),
+                    "\(unreadable), relaunched: \(relaunched)"
+                )
+                XCTAssertNil(
+                    MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo),
+                    "\(unreadable), relaunched: \(relaunched)"
+                )
+            }
+        }
+    }
+
+    /// A NO that was kept is still never shown for a pack that verifies
+    /// clean: here a weight file is damaged and put right with the same
+    /// size and modified time, which the fingerprint cannot see.
+    func testAKeptNoIsNotShownForAPackThatVerifiesClean() throws {
+        let repo = "Example/Test-Model"
+        let pack = temporaryDirectory().appendingPathComponent("Example--Restored", isDirectory: true)
+        let (_, shard2) = try makeHealthyShardedPack(at: pack)
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+        func write(_ data: Data) throws {
+            try data.write(to: shard2)
+            try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: shard2.path)
+        }
+        let healthy = try Data(contentsOf: shard2)
+        var damaged = healthy
+        damaged.replaceSubrange(0..<8, with: Data(repeating: 0xFF, count: 8))
+        try write(damaged)
+        XCTAssertNotNil(MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo))
+        try write(healthy)
+        XCTAssertNil(MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo))
+    }
+
+    func testAPackCheckRunsOncePerStateOfTheFolderAndSurvivesARelaunch() throws {
+        let folder = temporaryDirectory().appendingPathComponent("memo", isDirectory: true)
+        let inner = folder.appendingPathComponent("drafter", isDirectory: true)
+        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("config.json")
+        try Data("{}".utf8).write(to: file)
+        var runs = 0
+        func ask() -> Bool {
+            PackCheckMemo.answer("test", directory: folder.path) {
+                runs += 1
+                return true
+            }
+        }
+        XCTAssertTrue(ask())
+        XCTAssertTrue(ask())
+        XCTAssertEqual(runs, 1)
+        try Data("{ }".utf8).write(to: file)
+        _ = ask()
+        XCTAssertEqual(runs, 2, "a rewritten file")
+        try Data(count: 8).write(to: inner.appendingPathComponent("weights.safetensors"))
+        _ = ask()
+        XCTAssertEqual(runs, 3, "a new file one folder down")
+        _ = ask()
+        XCTAssertEqual(runs, 3)
+
+        // Saved, forgotten (a relaunch), loaded: still no second run.
+        let saved = temporaryDirectory().appendingPathComponent("pack-checks.json")
+        PackCheckMemo.location = saved
+        defer { PackCheckMemo.location = nil }
+        try Data("{}".utf8).write(to: folder.appendingPathComponent("tokenizer.json"))
+        _ = ask()
+        XCTAssertEqual(runs, 4)
+        PackCheckMemo.save()
+        PackCheckMemo.reset()
+        PackCheckMemo.location = saved
+        _ = ask()
+        XCTAssertEqual(runs, 4, "the saved answer was not used after a relaunch")
+        try FileManager.default.removeItem(at: file)
+        _ = ask()
+        XCTAssertEqual(runs, 5, "a removed file")
+
+        // A folder that cannot be listed is never remembered.
+        let missing = folder.appendingPathComponent("gone").path
+        var missingRuns = 0
+        for _ in 0..<2 {
+            _ = PackCheckMemo.answer("test", directory: missing) {
+                missingRuns += 1
+                return false
+            }
+        }
+        XCTAssertEqual(missingRuns, 2)
+    }
+
     func testHealthyShardedPackPassesIntegrityVerification() throws {
         let pack = temporaryDirectory().appendingPathComponent("Example--Healthy", isDirectory: true)
         _ = try makeHealthyShardedPack(at: pack, includeDrafter: true)

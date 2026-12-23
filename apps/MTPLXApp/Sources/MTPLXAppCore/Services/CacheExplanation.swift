@@ -51,8 +51,8 @@ public enum CacheExplanation {
             if let eta = reread.etaS, eta.isFinite, eta >= 0 {
                 sentences.append(
                     rereading
-                        ? tr("Re-reading %@ tokens, about %@", count, duration(eta))
-                        : tr("Reading %@ new tokens, about %@", count, duration(eta))
+                        ? tr("Re-reading %@ tokens, about %@", count, L10n.prefillETA(eta))
+                        : tr("Reading %@ new tokens, about %@", count, L10n.prefillETA(eta))
                 )
             } else {
                 sentences.append(
@@ -237,17 +237,5 @@ public enum CacheExplanation {
 
     static func tokens(_ count: Int) -> String {
         count.formatted(.number.grouping(.automatic))
-    }
-
-    /// The app's duration style (the same localized units as the gauge).
-    static func duration(_ seconds: Double) -> String {
-        if seconds < 60 {
-            return String(format: "%.0fs", locale: L10n.language.locale, max(1, seconds.rounded()))
-        }
-        let total = Int(seconds.rounded())
-        if total < 3600 {
-            return tr("%dm %02ds", total / 60, total % 60)
-        }
-        return tr("%dh %02dm", total / 3600, (total % 3600) / 60)
     }
 }

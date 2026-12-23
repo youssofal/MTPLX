@@ -524,6 +524,8 @@ def test_dense_non_causal_smode_generate_block_draft_runs_m4_not_m8(
     block_size = 8
 
     class _FakeDenseAdapter:
+        is_nemochonk = False
+
         is_widened = False
         _can_compile_verify = False
         _deferred_gdn_enabled = False
@@ -602,7 +604,7 @@ def test_dense_non_causal_smode_generate_block_draft_runs_m4_not_m8(
                 drafts_per_block=block_size - 1,
                 vocab_size=vocab,
                 context_window=None,
-                layers=[SimpleNamespace(causal=False)],
+                layers=[SimpleNamespace(causal=False, window=None)],
                 tap_layers=(1,),
                 target_layer_ids=(1,),
                 hidden_size=8,

@@ -15,7 +15,7 @@ let package = Package(
         // Markdown renderer for settled chat replies. Live generation stays
         // plain text so token streaming does not pay a per-delta parse cost.
         .package(url: "https://github.com/gonzalezreal/swift-markdown-ui", from: "2.4.1"),
-        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.9.2"),
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.11.1"),
     ],
     targets: [
         .target(

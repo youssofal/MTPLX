@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.v3_scheduler import (
     Qwen4SlotExecutionState, V3ContinuousScheduler, V3RequestSpec, V3SchedulerConfig,
 )
@@ -36,6 +37,9 @@ class _Rows:
         assert hidden.shape == embeddings.shape
         kv = cache[0].kv
         kv.update_and_fetch(hidden[:, None], embeddings[:, None])
+
+    def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+        return read_in_one_go(self, x, cache, input_embeddings)
 
     def __call__(self, x, cache, input_embeddings=None):
         self.calls.append(x.shape[1])
@@ -138,8 +142,12 @@ def test_short_stream_repeat_restores_prompt_and_preserves_answer(image, budget)
         follow, _ = prefill(4, extended, _images(extended, (42,)) if image else None)
         assert follow.prefix_restored_tokens == len(ids) + 4 and model.calls[-1] == 2
         assert driver._slot_has_aligned_mtp_locked(4)
+        # Another chat with the same prompt starts from the same saved state, as a copy of its own.
         new, _ = prefill(5, ids, owner="new")
-        assert new.prefix_restored_tokens == 0 and model.calls[-1] == len(ids)
+        if budget == 0:
+            assert new.prefix_restored_tokens == 0 and model.calls[-1] == len(ids)
+        else:
+            assert new.prefix_restored_tokens == len(ids) and model.calls[-1] == 2
         changed, _ = prefill(6, ids, _images(ids, (43,))) if image else prefill(6, ids, policy="other")
         assert changed.prefix_restored_tokens == 0 and model.calls[-1] == len(ids)
 
@@ -181,7 +189,11 @@ def test_short_retry_burst_prices_pending_slots_and_releases_them(limit, monkeyp
             first.decode_rounds_run += 1  # The first matrix now counts in active memory too.
         else:
             driver.free_slot_state_fn(st)
-        assert kept(5)
+            # The finished answer's state still holds that memory until it is saved.
+            assert not kept(5)
+            assert driver.release_slot(5)
+            del first.metadata["_final_state"]
+        assert kept(6)
 
 
 def test_partial_trunk_restore_keeps_shifted_draft_without_unusable_retry():

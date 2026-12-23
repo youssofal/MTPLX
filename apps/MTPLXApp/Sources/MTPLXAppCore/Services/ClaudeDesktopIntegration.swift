@@ -28,7 +28,10 @@ public struct ClaudeDesktopPlan: Equatable, Sendable {
 
 public enum ClaudeDesktopIntegration {
     public static let bundleIdentifier = "com.anthropic.claudefordesktop"
-    static let modelAlias = "claude-sonnet-4-5"
+    // Code budgets context from the alias even when the picker shows a local model.
+    static func modelAlias(contextWindow: Int?) -> String {
+        (contextWindow ?? 0) >= 1_000_000 ? "claude-opus-5-5" : "claude-sonnet-4-5"
+    }
     /// MTPLX's one entry in its own config library.
     static let configID = "6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10"
 
@@ -73,7 +76,8 @@ public enum ClaudeDesktopIntegration {
         apiKey: String?,
         userData: String,
         toolSearch: Bool = true,
-        modelDisplayName: String? = nil
+        modelDisplayName: String? = nil,
+        contextWindow: Int? = nil
     ) -> ClaudeDesktopPlan {
         let library = userData + "-3p/configLibrary"
         var base = baseURL
@@ -90,7 +94,7 @@ public enum ClaudeDesktopIntegration {
         {
             modelLines.append("      \"labelOverride\": \(q(label)),")
         }
-        modelLines.append("      \"name\": \(q(modelAlias))")
+        modelLines.append("      \"name\": \(q(modelAlias(contextWindow: contextWindow)))")
         modelLines.append("    }")
         // json.dumps(entry, indent=2, sort_keys=True)
         let entry = ([
@@ -131,7 +135,8 @@ extension AgentCLIIntegration {
         baseURL: URL,
         apiKey: String?,
         toolSearch: Bool = true,
-        modelDisplayName: String? = nil
+        modelDisplayName: String? = nil,
+        contextWindow: Int? = nil
     ) async -> AgentCLILaunchResult {
         let plan = ClaudeDesktopIntegration.plan(
             appPath: app.path,
@@ -139,7 +144,8 @@ extension AgentCLIIntegration {
             apiKey: apiKey,
             userData: claudeDesktopUserData.path,
             toolSearch: toolSearch,
-            modelDisplayName: modelDisplayName
+            modelDisplayName: modelDisplayName,
+            contextWindow: contextWindow
         )
         let command = plan.argv.map(Self.shellQuote).joined(separator: " ")
         func result(_ action: AgentCLILaunchAction, _ detail: String) -> AgentCLILaunchResult {

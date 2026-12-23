@@ -425,7 +425,7 @@ def test_resolve_shared_hf_cache_bf16_sibling_layout(
     assert old_snap.is_dir()
 
 
-def test_smode_missing_drafter_warns_and_records_decline_while_lossless_is_silent(
+def test_a_missing_drafter_is_recorded_in_default_mode_and_s_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -436,8 +436,12 @@ def test_smode_missing_drafter_warns_and_records_decline_while_lossless_is_silen
 
     empty_fp16 = tmp_path / "NoDrafter-FP16"
     empty_fp16.mkdir()
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 128 << 30)
     rt = SimpleNamespace(
         model=SimpleNamespace(),
+        config={"model_type": "qwen4_moe"},
         tokenizer=SimpleNamespace(decode=lambda toks: "ok", eos_token_id=None, pad_token_id=None),
         contract=SimpleNamespace(base_hidden_variant="post_norm"),
         mtp_enabled=True,
@@ -457,17 +461,15 @@ def test_smode_missing_drafter_warns_and_records_decline_while_lossless_is_silen
         first_token_logprobs_top_k=None,
     )
 
-    # Lossless auto: must return None silently with zero warning and empty bypass_out.
+    # Default mode: this model should draft with the block drafter, so the request says it could not.
     lossless_bypass: dict[str, str] = {}
-    with caplog.at_level(logging.WARNING, logger=gen._FALLBACK_LOGGER.name):
-        assert (
-            gen._maybe_generate_block_draft(
-                rt, [1, 2, 3], smode_session=None, bypass_out=lossless_bypass, **common
-            )
-            is None
+    assert (
+        gen._maybe_generate_block_draft(
+            rt, [1, 2, 3], smode_session=None, bypass_out=lossless_bypass, **common
         )
-    assert lossless_bypass == {}
-    assert caplog.records == []
+        is None
+    )
+    assert lossless_bypass["reason"] == "block_draft_no_drafter"
 
     # Explicit --speculation mtp under S-Mode: user opted out, stay silent.
     mtp_bypass: dict[str, str] = {}
@@ -520,7 +522,7 @@ def test_smode_missing_drafter_warns_and_records_decline_while_lossless_is_silen
         )
     assert any("block_draft_no_drafter=1" in r.getMessage() for r in caplog.records)
 
-    # Lossless explicit --speculation block-drafter preserves legacy bypass counter key.
+    # An explicit --speculation block-drafter records the same reason.
     explicit_bypass: dict[str, str] = {}
     assert (
         gen._maybe_generate_block_draft(
@@ -533,13 +535,14 @@ def test_smode_missing_drafter_warns_and_records_decline_while_lossless_is_silen
         )
         is None
     )
-    assert explicit_bypass["reason"] == "block_draft_bypass_no_drafter"
+    assert explicit_bypass["reason"] == "block_draft_no_drafter"
 
     # P1-7: explicit MTPLX_BLOCK_DRAFTER disable tokens record block_draft_disabled_by_env.
     with_drafter = tmp_path / "HasDrafter-FP16"
     _make_drafter_dir(with_drafter / "block_drafter")
     rt_with = SimpleNamespace(
         model=SimpleNamespace(),
+        config={"model_type": "qwen4_moe"},
         tokenizer=SimpleNamespace(decode=lambda toks: "ok", eos_token_id=None, pad_token_id=None),
         contract=SimpleNamespace(base_hidden_variant="post_norm"),
         mtp_enabled=True,
@@ -607,19 +610,11 @@ def test_smode_cold_vs_warm_request_level_bypass_accounting_parity(
         first_token_logprobs_top_k=None,
     )
 
+    # Penalties, a client's controls and the thinking guard no longer turn the block drafter off.
     cases: list[tuple[dict[str, Any], str]] = [
         ({"constraint": object()}, "block_draft_bypass_structured_output"),
         ({"first_token_logprobs_top_k": 5}, "block_draft_bypass_logprobs"),
-        (
-            {"sampler": SamplerConfig(temperature=1.0, top_p=0.95, top_k=20, min_p=0.1)},
-            "block_draft_bypass_client_controls",
-        ),
-        (
-            {"sampler": SamplerConfig(temperature=1.0, top_p=0.95, top_k=20, presence_penalty=0.5)},
-            "block_draft_bypass_penalties",
-        ),
         ({"repetition_stop": True}, "block_draft_bypass_repetition_stop"),
-        ({"thinking_guard": SimpleNamespace(enabled=True)}, "block_draft_bypass_thinking_guard"),
         ({"loop_guard": True}, "block_draft_bypass_loop_guard"),
     ]
     for overrides, expected_reason in cases:
@@ -725,6 +720,10 @@ def test_generate_mtpk_smode_missing_drafter_increments_decline_counter_and_warn
     empty_fp16 = tmp_path / "NoDrafter-FP16"
     empty_fp16.mkdir()
     rt = _TinyScriptedRuntime(empty_fp16)
+    rt.config = {"model_type": "qwen4_moe"}
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 128 << 30)
 
     with caplog.at_level(logging.WARNING, logger=gen._FALLBACK_LOGGER.name):
         out_lossless = gen.generate_mtpk(
@@ -737,8 +736,7 @@ def test_generate_mtpk_smode_missing_drafter_increments_decline_counter_and_warn
             speculative_depth=2,
             compute_mode="lossless",
         )
-    assert "block_draft_no_drafter" not in out_lossless.stats.decline_counters
-    assert not any("block_draft_no_drafter" in r.getMessage() for r in caplog.records)
+    assert out_lossless.stats.decline_counters.get("block_draft_no_drafter") == 1
 
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger=gen._FALLBACK_LOGGER.name):

@@ -1309,6 +1309,11 @@ _DECLARED_MODULES_LOWERED = {
 _INTREE_CLASS_LOADER_MODEL_TYPES = frozenset(
     {
         "deepseek_v4",
+        "nemochonk",
+        "nemochonk_text",
+        "nemochonk_mtp",
+        "mistral_large5",
+        "mistral_large5_text",
         "qwen4",
         "qwen4_text",
         "qwen4_moe",
@@ -1326,10 +1331,6 @@ _INTREE_DEDICATED_RUNTIME_MODEL_TYPES = frozenset(
     {
         "inkling2_loop",
         "inkling2_loop_text",
-        "nemochonk",
-        "nemochonk_text",
-        "mistral_large5",
-        "mistral_large5_text",
     }
 )
 

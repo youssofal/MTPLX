@@ -298,13 +298,13 @@ def lm_head_f32(
     params = mx.array([M, V, K, io_bf16], dtype=mx.uint32)
     x_u16 = _as_u16_contiguous(x.reshape(M, K), dtype)
     w_u16 = _as_u16_contiguous(weight, dtype)
-    # Auto-tile M >= 2 only when hardware MMA matches input dtype natively without
-    # FP16 staging loss (M5 NAX MPP supports native BF16 & FP16; M1-M4 SIMD MMA
-    # supports native FP16). Non-NAX BF16 stays on direct FP32 GEMV (< 2e-4 exact).
-    # The SIMD tiles are 64 outputs wide: the 512 expert scores would fill eight
-    # threadgroups and leave most GPU cores idle, so small heads stay direct too.
+    # Tile only when hardware MMA matches the input dtype without FP16 staging loss
+    # (M5 tensor units take BF16 and FP16, M1-M4 SIMD MMA takes FP16), and only when
+    # the 64 x 16 tiles fill the GPU: 512 expert scores for a few rows are eight tiles,
+    # which left most cores idle and cost 577 us a layer against 31 for the direct sum.
+    tiles = ((V + 63) // 64) * ((M + 15) // 16)
     use_tiled = (
-        ((M >= 2) and (want_mpp or (io_bf16 == 0 and V >= 8192)))
+        (M >= 2 and tiles >= 64 and (want_mpp or io_bf16 == 0))
         if force_tiled is None
         else bool(force_tiled)
     )

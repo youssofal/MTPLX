@@ -3,6 +3,10 @@
 #import "executor.h"
 #import "ple_ssd.h"
 
+#include "mlx/backend/metal/event.h"
+#include "mlx/ops.h"
+#include "mlx/transforms.h"
+
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -426,6 +430,7 @@ Engine::~Engine() {
     if (flight_.active && flight_.done != nil) {
       flight_left_gpu(wait_floor_ns_);
     }
+    finish_leads_locked();
     if (flight_.retention) {
       flight_.retention->release_all();
     }
@@ -675,7 +680,7 @@ uint64_t Engine::pool_bytes() const {
 uint64_t Engine::release_idle_temporaries() {
   std::lock_guard lock(mutex_);
   // Even a completed submission owns its buffers until it is collected.
-  if (flight_.active || stuck_) {
+  if (flight_.active || !leads_.empty() || stuck_) {
     return 0;
   }
   uint64_t bytes = 0;
@@ -1164,7 +1169,8 @@ std::string Engine::can_run_locked(
     // waiting carries the event of its batch; waiting on that event is the
     // cheapest drain that is always enough, and it costs one status check
     // when there is nothing to wait for.
-    if (drain && !array.is_available()) {
+    // (An open lead's output is ordered before this run by its fence.)
+    if (drain && !array.is_available() && !from_lead(array)) {
       try {
         const_cast<mx::array&>(array).wait();
       } catch (const std::exception&) {
@@ -1564,6 +1570,17 @@ void Engine::encode(
   stats->launches += last - first;
 }
 
+// One fence a pass, reused in a ring: a chain of leads can go on for as long as
+// an answer does, and by then the GPU has long left the pass that had it before.
+id<MTLFence> Engine::fence(size_t index) {
+  constexpr size_t kRing = 4096;
+  index %= kRing;
+  while (fences_.size() <= index) {
+    fences_.push_back([device_ newFence]);
+  }
+  return fences_[index];
+}
+
 void Engine::encode_passes(
     Program& program,
     id<MTLCommandBuffer> buffer,
@@ -1613,13 +1630,8 @@ void Engine::encode_passes(
     // command buffer or across two, so every pass after the first of a run
     // waits on the fence of the pass before it.  MLX does the same.
     const bool chained = end < last || *fence_index > 0 || options.split > 0 || force_chain;
-    if (chained) {
-      if (*fence_index >= fences_.size()) {
-        fences_.push_back([device_ newFence]);
-      }
-      if (*fence_index > 0) {
-        [encoder waitForFence:fences_[*fence_index - 1]];
-      }
+    if (chained && *fence_index > 0) {
+      [encoder waitForFence:fence(*fence_index - 1)];
     }
     {
       AllocScope encode_allocations;
@@ -1627,7 +1639,7 @@ void Engine::encode_passes(
       stats->mallocs_encode += encode_allocations.stop();
     }
     if (chained) {
-      [encoder updateFence:fences_[*fence_index]];
+      [encoder updateFence:fence(*fence_index)];
       *fence_index += 1;
     }
     [encoder endEncoding];
@@ -1656,6 +1668,25 @@ std::string Engine::bind_run(
     count_refusal_locked("engine_stuck");
     return "engine_stuck";
   }
+  if (!leads_.empty()) {
+    // What this run would touch from the host while a lead still runs: its
+    // own seeds, a working buffer that has to grow, a per-launch profile.
+    const bool alone = options.profile || options.null_encoder || options.fill >= 0 ||
+        program.pool_generation != pool_generation_;
+    size_t first = alone ? leads_.size() : 0;
+    for (size_t i = first; i < leads_.size(); ++i) {
+      if (leads_[i].program.get() == &program) {
+        first = i + 1;
+      }
+    }
+    if (first > 0) {
+      std::string failure = finish_leads_locked(first);
+      if (!failure.empty()) {
+        count_refusal_locked("failed");
+        return failure;
+      }
+    }
+  }
   // MLX's queue and ours are not ordered against each other, and a buffer an
   // input views can still be written by MLX work that carries another
   // array's event.  So everything MLX has committed must have run before our
@@ -1675,6 +1706,13 @@ std::string Engine::bind_run(
   if (!reason.empty()) {
     count_refusal_locked(reason);
     return reason;
+  }
+  if (!grow_.empty() && !leads_.empty()) {
+    std::string failure = finish_leads_locked();
+    if (!failure.empty()) {
+      count_refusal_locked("failed");
+      return failure;
+    }
   }
   if (!grow_.empty() && early && !wait_for_mlx(wait_floor_ns_)) {
     // The copy below reads the input's bytes: MLX must have written them.
@@ -1778,7 +1816,7 @@ std::string Engine::commit_run(
   const size_t n_steps = program.steps.size();
   const size_t chunk = options.split > 0 ? (size_t)options.split : n_steps;
   const uint64_t encode_start = now_ns();
-  size_t fence_index = 0;
+  size_t fence_index = chain_fences_;
   const bool hold_back = options.encode_early && !options.skip_drain;
 
   // Detect any in-flight PleSsdTable::stage_async_into tasks writing into this
@@ -1954,8 +1992,12 @@ std::string Engine::commit_run(
       end = ple_wait_step;
     }
     id<MTLCommandBuffer> buffer = [queue_ commandBufferWithUnretainedReferences];
-    encode_passes(program, buffer, s, end, options, &fence_index, stats, has_ple_split);
+    encode_passes(program, buffer, s, end, options, &fence_index, stats, has_ple_split || options.lead);
     if (end == n_steps) {
+      if (options.lead) {
+        void* raw = lead_event_->cast<mx::metal::EventImpl>().mtl_event();
+        [buffer encodeSignalEvent:(__bridge id<MTLSharedEvent>)raw value:lead_seq_];
+      }
       if (use_event) {
         const uint64_t seq = ++done_seq_;
         [buffer encodeSignalEvent:done_event_ value:seq];
@@ -2034,7 +2076,147 @@ std::string Engine::commit_run(
   }
   flight->committed_at = now_ns();
   stats->encode_ns = flight->committed_at - encode_start;
+  if (options.lead) {
+    chain_fences_ = fence_index;
+  }
   return "";
+}
+
+// MLX orders its work against another stream's through an event on the array.
+// Its constructor is not exported, so one is taken from an array it evaluated
+// on a stream of ours; copies of it share the Metal event at any value.
+bool Engine::open_lead_event() {
+  if (lead_event_) {
+    return true;
+  }
+  try {
+    mx::array probe = mx::zeros({1}, mx::float32, mx::new_stream(mx::Device::gpu));
+    mx::async_eval({probe});
+    mx::Event event = probe.event();
+    if (!event.valid()) {
+      return false;
+    }
+    lead_seq_ = event.value();
+    probe.wait();
+    lead_event_ = event;
+  } catch (const std::exception&) {
+    return false;
+  }
+  return true;
+}
+
+bool Engine::from_lead(const mx::array& array) const {
+  return !leads_.empty() && array.event().valid() &&
+      &array.event().cast<mx::metal::EventImpl>() == &lead_event_->cast<mx::metal::EventImpl>();
+}
+
+std::string Engine::lead(
+    std::shared_ptr<Program> program,
+    const std::vector<const mx::array*>& inputs,
+    std::vector<mx::array>* outputs,
+    const RunOptions& asked) {
+  std::lock_guard lock(mutex_);
+  const uint64_t wall_start = now_ns();
+  const uint64_t cpu_start = thread_cpu_ns();
+  RunOptions options = asked;
+  options.lead = true;
+  options.encode_early = false;
+  if (program->steps.empty() || !open_lead_event()) {
+    count_refusal_locked("no_lead");
+    return "no_lead";
+  }
+  std::string failure = bind_run(*program, inputs, options);
+  Lead next;
+  RunStats& stats = next.flight.stats;
+  if (failure.empty()) {
+    next.flight.bound = wait_bound(*program);
+    stats.prepare_ns = now_ns() - wall_start;
+    stats.grown = grown_now_;
+    stats.grown_bytes = grown_now_bytes_;
+    lead_seq_ += 1;
+    @autoreleasepool {
+      failure = commit_run(*program, options, &next.flight, &stats);
+    }
+  }
+  if (!failure.empty()) {
+    release_run(*program);
+    count_refusal_locked(failure.rfind("failed:", 0) == 0 ? "failed" : failure);
+    return failure;
+  }
+  failure = build_outputs(*program, outputs);
+  mx::Event event = *lead_event_;
+  event.set_value(lead_seq_);
+  for (const mx::array& out : *outputs) {
+    out.attach_event(event);
+    out.set_status(mx::array::Status::evaluated);
+  }
+  next.held = std::move(held_);
+  next.held.insert(next.held.end(), outputs->begin(), outputs->end());
+  next.program = std::move(program);
+  Program& run = *next.program;
+  leads_.push_back(std::move(next));
+  if (!failure.empty()) {
+    finish_leads_locked();  // an output could not be made: nothing may be freed under the GPU
+  }
+  release_run(run);
+  if (!leads_.empty()) {
+    RunStats& kept = leads_.back().flight.stats;
+    kept.wall_ns = now_ns() - wall_start;
+    kept.cpu_ns = thread_cpu_ns() - cpu_start;
+  }
+  return failure;
+}
+
+std::string Engine::finish_leads(size_t keep) {
+  std::lock_guard lock(mutex_);
+  return finish_leads_locked(leads_.size() > keep ? leads_.size() - keep : 0);
+}
+
+std::string Engine::finish_leads_locked(size_t count) {
+  std::string failure;
+  count = std::min(count, leads_.size());
+  for (size_t i = 0; i < count; ++i) {
+    Lead& lead = leads_[i];
+    const uint64_t from = now_ns();
+    if (!wait_flight(lead.flight, *lead.program, lead.flight.bound)) {
+      park_leads();
+      stuck_ = true;
+      stuck_buffer_ = lead.flight.last;
+      count_refusal_locked("timeout");
+      failure = "failed:timeout: a lead did not complete";
+      count = leads_.size();
+      break;
+    }
+    lead.flight.woke_at = now_ns();
+    lead.flight.stats.wait_ns = lead.flight.woke_at - from;
+    std::string verdict = flight_verdict(lead.flight, &lead.flight.stats);
+    account_run(*lead.program, lead.flight.stats, verdict);
+    lead_stats_.push_back(lead.flight.stats);
+    if (failure.empty()) {
+      failure = std::move(verdict);
+    }
+  }
+  leads_.erase(leads_.begin(), leads_.begin() + (ptrdiff_t)count);
+  if (leads_.empty()) {
+    chain_fences_ = 0;
+  }
+  return failure;
+}
+
+// The GPU may still be in them: kept with the abandoned run's buffers.
+void Engine::park_leads() {
+  for (Lead& lead : leads_) {
+    for (mx::array& array : lead.held) {
+      parked_held_.push_back(std::move(array));
+    }
+    lead.held.clear();
+    parked_programs_.push_back(lead.program);
+  }
+}
+
+std::vector<RunStats> Engine::take_lead_stats() {
+  std::lock_guard lock(mutex_);
+  return std::exchange(lead_stats_, {});
 }
 
 std::string Engine::finish_early(Program& program, Flight* flight) {
@@ -2379,7 +2561,11 @@ std::string Engine::run(
             failure = "failed:timeout: no completion within " +
                 std::to_string(bound / 1'000'000ull) + " ms";
           } else {
+            const std::string led = finish_leads_locked();
             failure = flight_verdict(flight, &stats);
+            if (failure.empty()) {
+              failure = led;
+            }
           }
         }
       }
@@ -2535,7 +2721,11 @@ std::string Engine::collect(std::vector<mx::array>* outputs, uint64_t timeout_ns
   flight_.woke_at = now_ns();
   flight_.stats.wait_ns += flight_.woke_at - wall_start;
   Program& program = *flight_.program;
+  const std::string led = finish_leads_locked();
   std::string failure = flight_.done == nil ? "" : flight_verdict(flight_, &flight_.stats);
+  if (failure.empty()) {
+    failure = led;
+  }
   const uint64_t outputs_start = now_ns();
   if (failure.empty()) {
     failure = build_outputs(program, outputs);
@@ -2698,6 +2888,9 @@ void Engine::abandon(
     parked_held_.push_back(std::move(array));
   }
   held_.clear();
+  park_leads();
+  leads_.clear();
+  chain_fences_ = 0;
   for (auto& made : fresh_) {
     if (made.ptr() != nullptr) {
       parked_fresh_.push_back(made);

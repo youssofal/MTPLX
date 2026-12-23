@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.cow_prefix import CowPrefixStore
 from mtplx.batching.prefix_waiter import (
     MtplxPrefixWaiter,
@@ -50,6 +51,9 @@ class _RowsModel:
     def history(self, hidden, embeddings, cache):
         assert hidden.shape == embeddings.shape
         cache[0].kv.update_and_fetch(hidden[:, None], embeddings[:, None])
+
+    def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+        return read_in_one_go(self, x, cache, input_embeddings)
 
     def __call__(self, x, cache, input_embeddings=None):
         from mtplx.attention_context import current_attention_phase
@@ -114,7 +118,6 @@ def _v3_env(*, max_lanes: int = 8, prefill_chunk_tokens: int = 4096):
         cfg = V3SchedulerConfig(
             max_lanes=max_lanes,
             prefill_chunk_tokens=prefill_chunk_tokens,
-            active_decode_prefill_chunk_tokens=512,
             total_kv_budget_bytes=1 << 34,
             enable_cow_prefix=False,
             enable_prefix_coalescing=True,
@@ -316,9 +319,9 @@ def test_overlapping_short_retry_and_fresh_peer_keep_private_anchor_isolated():
 
         assert bob1.prefix_restored_tokens == 234
         assert bob1.metadata.get("session_cache_source") == "near_prefix_clone"
-        assert charlie.prefix_restored_tokens == 0
-        assert charlie.metadata["qwen4_prefill"]["prefill_total_steps"] == 1
-        assert env.model.prefill_calls == [234]
+        # Charlie sent the same prompt, so he starts from a copy of the same saved state.
+        assert charlie.prefix_restored_tokens == 234
+        assert env.model.prefill_calls == []
         assert env.sched.prefix_waiter.stats()["tokens_saved_by_coalescing"] == 0
         assert env.sched.cow_store.stats()["checkpoints"] == 0
 
@@ -401,6 +404,79 @@ def test_longer_warm_follower_does_not_claim_the_leaders_work():
         env.sched.run_until_idle(max_steps=100)
         assert follower.prefix_restored_tokens == 380
         assert env.sched.prefix_waiter.stats()["tokens_saved_by_coalescing"] == 0
+
+
+def test_another_saved_prefix_serves_when_the_best_one_refuses(monkeypatch, caplog):
+    """Two agents start together: the best match for the second is the first one's live state.
+
+    When that state refuses to be copied, the older conversation with the same prefix must serve.
+    Reading the shared prompt again cost 13 s and held up every other agent.
+    """
+    shared = [1 + (i % 7) for i in range(640)]
+    with _v3_env() as env:
+        def submit(key, tail):
+            slot = env.sched.submit(
+                env.make_spec(key, shared + tail, session_id=key, tools_active=True, shared_prefix_tokens=640)
+            )
+            env.sched.run_until_idle(max_steps=100)
+            return slot
+
+        submit("one", [10] * 40)
+        submit("two", [11] * 60)
+        copy, refused = env.bank.restore_entry_prefix_cache, []
+
+        def busy(runtime, entry, prefix_len, **kwargs):
+            if not refused:
+                refused.append(entry.token_ids)
+            if entry.token_ids == refused[0]:
+                env.bank.last_miss_reason = "no_snapshot_coverage"
+                return None
+            return copy(runtime, entry, prefix_len, **kwargs)
+
+        monkeypatch.setattr(env.bank, "restore_entry_prefix_cache", busy)
+        env.model.prefill_calls.clear()
+        third = submit("three", [12] * 30)
+
+        assert refused
+        assert third.prefix_restored_tokens == 640
+        assert env.model.prefill_calls == [30]
+        assert "used another with 640 tokens" in caplog.text
+
+
+@pytest.mark.parametrize("from_ssd", [False, True])
+def test_state_saved_after_joining_a_lone_stream_still_serves_the_next_agent(from_ssd, caplog):
+    """The lone stream drafts without the draft head, so its saved state has no draft history.
+
+    The first agent to join starts one at the join. Its own saved state then holds the whole
+    prompt but a short draft history, and refused every other agent the shared prompt. A state
+    from the SSD knows its boundaries only once they are read: the two prompts agree for three
+    tokens past the shared part, which the history covers, but the copy lands before them.
+    """
+    shared = [1 + (i % 7) for i in range(640)]
+    with _v3_env() as env:
+        def submit(key, tail):
+            slot = env.sched.submit(
+                env.make_spec(key, shared + tail, session_id=key, tools_active=True, shared_prefix_tokens=640)
+            )
+            env.sched.run_until_idle(max_steps=100)
+            return slot
+
+        submit("lone", [10] * 40)
+        (lone,) = env.bank._entries.values()
+        lone.mtp_history_snapshot = lone.mtp_snapshot_epoch = None
+
+        assert submit("first", [11] * 60).prefix_restored_tokens == 640
+        env.bank._entries.pop(lone.token_ids)
+        (first,) = env.bank._entries.values()
+        assert first.mtp_history_snapshot is not None
+        if from_ssd:
+            stored, first.gdn_boundaries = first.gdn_boundaries, []
+            first.gdn_boundary_loader = lambda: stored
+
+        env.model.prefill_calls.clear()
+        assert submit("second", [11] * 3 + [12] * 30).prefix_restored_tokens == 640
+        assert env.model.prefill_calls == [33]
+        assert "could not be installed" not in caplog.text
 
 
 def test_eviction_recovers_clean_leadership_without_dummy_cow_poisoning():

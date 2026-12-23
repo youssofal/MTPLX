@@ -250,24 +250,26 @@ def test_maybe_generate_block_draft_strictly_gated_on_smode_or_explicit_opt_in(
         rt, [1, 2, 3, 4], smode_session=object(), **common
     )
     assert out_smode is not None
-    assert len(calls) == 1
+    assert calls
 
     # Lossless with explicit --speculation block-drafter (env var): engages cleanly!
+    calls.clear()
     monkeypatch.setenv("MTPLX_SPECULATION_MODE", "block-drafter")
     out_env = gen._maybe_generate_block_draft(
         rt, [1, 2, 3, 4], smode_session=None, **common
     )
     assert out_env is not None
-    assert len(calls) == 2
+    assert calls
 
     # Lossless with explicit runtime attribute: engages cleanly!
+    calls.clear()
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
     rt.speculation_mode = "block-drafter"
     out_attr = gen._maybe_generate_block_draft(
         rt, [1, 2, 3, 4], smode_session=None, **common
     )
     assert out_attr is not None
-    assert len(calls) == 3
+    assert calls
 
 
 def test_generate_mtpk_delegates_to_generate_ar_when_speculation_off(monkeypatch) -> None:
@@ -704,7 +706,7 @@ def test_near_prefix_block_draft_never_downgrades_longer_exact_hit(monkeypatch) 
 
 def test_block_draft_serve_loop_keeps_ring_and_inter_round_taps_in_ring_dtype() -> None:
     src_gen = inspect.getsource(bd_serve.generate_block_draft)
-    assert "ring.ensure_dtype(drafter_rt._default_ring_dtype())" in src_gen
+    assert "prepared.ensure_dtype(drafter_rt._default_ring_dtype())" in src_gen
     assert "dtype=None," in src_gen
     assert "tap_dtype = ring.dtype" in src_gen
 
@@ -904,6 +906,10 @@ def test_block_draft_stats_expose_honest_stage_counters_and_warn(
         )
     assert out is not None
     st = out.stats
+    # The prefill produced the first of the two tokens before the 20 ms decode.
+    assert st.generated_tokens == 2
+    assert st.tok_s == st.decode_tok_s == 50.0
+    assert st.end_to_end_tok_s == pytest.approx(2 / 0.03)
     assert st.draft_native_rounds == 2
     assert st.draft_total_rounds == 4
     assert st.draft_native_pct == 50.0

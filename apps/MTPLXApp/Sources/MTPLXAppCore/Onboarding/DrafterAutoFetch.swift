@@ -3,35 +3,26 @@ import Foundation
 // MARK: - DrafterAutoFetch
 //
 // The block drafter is a separate, smaller download (0.8 to 3.9 GB). A new
-// `mtplx pull` brings it with the pack. A pack already on disk from an
-// older version has none, and neither does a pack whose S-Mode was switched
-// on later. Without it the engine drafts with the model's own MTP head and
-// says nothing: the upgrader on the fastest Mac kept the slower lane until
-// they found a button in Settings. So the Play that would use the drafter
-// fetches it first.
+// `mtplx pull` brings it with the pack; a pack from an older version has
+// none, and neither does one whose S-Mode was switched on later.
 //
-// Two launches fetch:
-//   - Default mode with speculation on Auto, on any Apple Silicon Mac that
-//     meets the model family's memory floor (36 GB for Qwen 4 35B-A3B, 32 GB
-//     for Inkling 2 Mini), for the packs Default mode drafts with it on.
-//   - S-Mode where it uses the block drafter, or the block drafter picked by name.
-// Native MTP and Off never fetch: the user chose not to draft with it.
+// Which drafter a launch uses is the engine's decision alone
+// (`mtplx/drafter_choice.py`). The app reads the answer from the pack's row
+// of `mtplx models --check --json`, worked out by the engine for this Mac,
+// and only decides whether to show the download before the launch. With no
+// row to read it does not guess: the launch goes on, and the engine starts
+// at once, says that the drafter is missing and fetches it while it answers.
 //
 // It always fails open. Offline, an error, a Stop: the launch goes on and
-// the engine drafts with the model's own MTP head, as it did before.
+// the engine drafts with the model's own heads until the file is there.
 
 public enum DrafterAutoFetch {
     public enum Skip: String, Equatable, Sendable {
-        /// Speculation is Native MTP or Off.
+        /// The user picked the model's own heads, or no drafting.
         case speculationPinned
-        /// Auto uses the model's own MTP head on this Mac.
-        case nativeMTPDefault
-        /// The model's family publishes no block drafter.
-        case noDrafterForModel
-        /// The drafter serves S-Mode only and this launch is Default mode.
-        case sModeOnlyDrafter
-        /// Default mode drafts with it on Apple Silicon Macs meeting the family's memory floor; this Mac is below.
-        case macBelowDefaultModeFloor
+        /// The engine has not said that an untouched launch drafts with it.
+        /// If this one does (S-Mode), the engine starts and fetches by itself.
+        case leftToTheEngine
         /// The model is not a pack folder on this Mac.
         case packNotOnDisk
         case drafterInstalled
@@ -48,110 +39,50 @@ public enum DrafterAutoFetch {
         case failedOpen(String)
     }
 
-    /// Default mode drafts with the block drafter on all Apple Silicon Macs
-    /// (M1 and newer) meeting the model family's memory floor. The engine
-    /// applies the same floors itself.
-    public static let defaultModeMinimumGeneration = 1
-    public static let defaultModeMinimumMemoryBytes: UInt64 = 36 << 30
-
-    /// Minimum unified memory required for Default mode to draft with the
-    /// block drafter for `family` (matches Python
-    /// `lossless_default_dflash2_min_ram_bytes`).
-    public static func minimumMemoryBytes(forFamily family: String) -> UInt64 {
-        switch family.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            .replacingOccurrences(of: "-", with: "_")
-        {
-        case Qwen4Family.moe, "qwen4_moe_text":
-            return 36 << 30
-        case "inkling2", "inkling2_loop", "inkling":
-            return 32 << 30
-        case "nemochonk":
-            return 48 << 30
-        default:
-            return defaultModeMinimumMemoryBytes
-        }
+    /// Where a family's drafter lands inside its pack, for a pack the engine
+    /// has not described yet.
+    struct Published: Equatable {
+        let folder: String
     }
 
-    /// What the engine publishes for a model family: the folder inside the
-    /// pack the drafter lands in, and whether Default mode drafts with it.
-    /// The engine's own registry is the authority; this only decides whether
-    /// a fetch is worth trying, and a try for a pack with no drafter fails
-    /// and the launch goes on.
-    static func published(forFamily family: String) -> (folder: String, defaultMode: Bool)? {
+    static func published(forFamily family: String) -> Published? {
         switch family.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             .replacingOccurrences(of: "-", with: "_")
         {
-        case Qwen4Family.moe, "qwen4_moe_text": return ("block_drafter", true)
-        case "inkling2", "inkling2_loop", "inkling": return ("drafter", true)
-        case "nemochonk": return ("block_drafter", true)
-        case "qwen3_8": return ("block_drafter", false)
+        case Qwen4Family.moe, "qwen4_moe_text", "nemochonk", "qwen3_8": return Published(folder: "block_drafter")
+        case "inkling2", "inkling2_loop", "inkling": return Published(folder: "drafter")
         default: return nil
         }
     }
 
     /// Whether the launch of `configuration` should fetch a drafter first.
-    /// Reads the saved choices and the pack's folder, nothing else: no
+    /// Reads the saved choice, the engine's answer and the pack's folder: no
     /// subprocess and no network.
     ///
     /// - Parameter checkRow: the pack's `optional_drafter` from the last
-    ///   update check, when one is cached. It wins over the family table.
+    ///   update check: the engine's answer for this model on this Mac.
     public static func decision(
         configuration: MTPLXAppConfiguration,
-        chipGeneration: Int?,
-        memoryBytes: UInt64,
         checkRow: OptionalDrafterInfo? = nil
     ) -> Decision {
         let speculation = configuration.effectiveSpeculationMode
         guard speculation != .mtp, speculation != .off else { return .skip(.speculationPinned) }
+        guard let checkRow, checkRow.available,
+              speculation == .blockDrafter || checkRow.defaultInLossless
+        else { return .skip(.leftToTheEngine) }
 
-        let family = MTPLXModelOption.modelFamily(for: configuration.model)
-        // Nano Auto uses embedded MTP in both modes on tensor-unit Macs.
-        // This only avoids an unused download. The engine selects the lane.
-        if #available(macOS 26.2, *), family == "nemochonk", speculation == .auto,
-           let chipGeneration, chipGeneration >= 5 {
-            return .skip(.nativeMTPDefault)
-        }
-        let table = published(forFamily: family)
-        if let checkRow, !checkRow.available { return .skip(.noDrafterForModel) }
-        guard table != nil || checkRow != nil else { return .skip(.noDrafterForModel) }
-        let existingPack = packFolder(for: configuration.model)
-        if checkRow?.installed == true {
-            let corruptLocalDrafter = existingPack.map {
-                hasCorruptLocalDrafter(
-                    atPack: $0,
-                    optionalDrafter: checkRow,
-                    repoID: configuration.model
-                )
-            } ?? false
-            if !corruptLocalDrafter {
-                return .skip(.drafterInstalled)
-            }
-        }
-
-        let sModeAsked = MTPLXComputeMode.normalized(configuration.computeMode).isSMode
-            || speculation == .blockDrafter
-        if !sModeAsked {
-            guard checkRow?.defaultInLossless ?? table?.defaultMode ?? false else {
-                return .skip(.sModeOnlyDrafter)
-            }
-            let minMemoryBytes = minimumMemoryBytes(forFamily: family)
-            guard let chipGeneration,
-                  chipGeneration >= defaultModeMinimumGeneration,
-                  memoryBytes >= minMemoryBytes
-            else { return .skip(.macBelowDefaultModeFloor) }
-        }
-
-        guard let pack = existingPack else { return .skip(.packNotOnDisk) }
-        if hasValidLocalDrafter(
-            atPack: pack,
-            optionalDrafter: checkRow,
-            repoID: configuration.model
-        ) {
+        guard let pack = packFolder(for: configuration.model) else { return .skip(.packNotOnDisk) }
+        let repoID = configuration.model
+        if hasValidLocalDrafter(atPack: pack, optionalDrafter: checkRow, repoID: repoID)
+            || (checkRow.installed && !hasCorruptLocalDrafter(atPack: pack, optionalDrafter: checkRow, repoID: repoID))
+        {
             return .skip(.drafterInstalled)
         }
-        let drafterFolder = checkRow?.targetPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
-            ?? pack.appendingPathComponent(table?.folder ?? "block_drafter", isDirectory: true)
-        return .fetch(pack: pack, drafterFolder: drafterFolder)
+        return .fetch(
+            pack: pack,
+            drafterFolder: MTPLXModelOption.resolveOptionalDrafterTargetURL(
+                forPackAt: pack.path, optionalDrafter: checkRow, repoID: repoID)
+        )
     }
 
     /// True when at least one local optional drafter directory exists inside

@@ -307,17 +307,15 @@ def test_daemon_parser_live_settings_and_mistral_think_split(
     # All public launchers share this decision. An explicit third draft still wins.
     from mtplx import nax_detect
 
-    with monkeypatch.context() as patch:
-        patch.setattr(nax_detect, "nax_available", lambda: True)
-        args = SimpleNamespace(model=str(snap), max_response_tokens=None)
-        _apply_backend_serve_defaults(args, inspection)
-        assert args.depth == 2
-        assert not nax_detect.lossless_default_dflash2_eligible("nemochonk", total_ram_bytes=128 << 30)
-        pinned = SimpleNamespace(model=str(snap), depth=3, _cli_flags={"depth"})
-        _apply_backend_serve_defaults(pinned, inspection)
-        assert pinned.depth == 3
-        patch.setattr(nax_detect, "nax_available", lambda: False)
-        assert nax_detect.lossless_default_dflash2_eligible("nemochonk", total_ram_bytes=128 << 30)
+    for tensor_units in (True, False):
+        with monkeypatch.context() as patch:
+            patch.setattr(nax_detect, "nax_available", lambda t=tensor_units: t)
+            args = SimpleNamespace(model=str(snap), max_response_tokens=None)
+            _apply_backend_serve_defaults(args, inspection)
+            assert args.depth == 2
+            pinned = SimpleNamespace(model=str(snap), depth=3, _cli_flags={"depth"})
+            _apply_backend_serve_defaults(pinned, inspection)
+            assert pinned.depth == 3
     assert args.reasoning_parser == "mistral_think"
     assert args.min_p == pytest.approx(de.NEMOCHONK_SAMPLER_DEFAULTS.min_p)
     assert args.top_k == 0
@@ -380,7 +378,9 @@ def test_daemon_parser_live_settings_and_mistral_think_split(
     [
         ("nemochonk", True, True, "auto", "mtp"),
         ("nemochonk", True, False, "auto", "mtp"),
-        ("nemochonk", False, True, "auto", "block-drafter"),
+        ("nemochonk", False, True, "auto", "mtp"),
+        ("nemochonk", False, False, "auto", "mtp"),
+        ("nemochonk", False, False, "block-drafter", "block-drafter"),
         ("nemochonk", True, True, "block-drafter", "block-drafter"),
         ("nemochonk", False, True, "mtp", "mtp"),
         ("nemochonk", True, True, "off", "off"),
@@ -541,10 +541,6 @@ def test_min_p_inheritance_explicit_zero_and_zero_ar_fallback(
     )
 
     monkeypatch.setattr(
-        "mtplx.nax_detect.lossless_default_dflash2_eligible",
-        lambda family: family in {"qwen4_moe", "nemochonk"},
-    )
-    monkeypatch.setattr(
         "mtplx.block_draft.resolve_block_drafter_path",
         lambda *_a, **_kw: drafter_dir,
     )
@@ -552,7 +548,7 @@ def test_min_p_inheritance_explicit_zero_and_zero_ar_fallback(
     # Nano stays on block-drafter for BOTH default min_p=0.005 and explicit min_p=0.02
     assert generation.block_drafter_request_lane_active(
         nano_rt,
-        speculation_mode="auto",
+        speculation_mode="block-drafter",
         sampler=SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005),
     ) is True
     assert generation.block_drafter_request_lane_active(
@@ -561,24 +557,23 @@ def test_min_p_inheritance_explicit_zero_and_zero_ar_fallback(
         sampler=SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.02),
     ) is True
 
-    # Unrelated controls on Nano (logit_bias, repetition_penalty) still bypass
+    # Its check applies logit_bias and repetition_penalty too, for every family.
     assert generation.block_drafter_request_lane_active(
         nano_rt,
         speculation_mode="block-drafter",
         sampler=SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005, repetition_penalty=1.1),
-    ) is False
+    ) is True
     assert generation.block_drafter_request_lane_active(
         nano_rt,
         speculation_mode="block-drafter",
         sampler=SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, logit_bias=((1, -1.0),)),
-    ) is False
+    ) is True
 
-    # Non-Nano family (qwen4_moe) keeps existing min_p bypass restriction
     assert generation.block_drafter_request_lane_active(
         qwen_rt,
         speculation_mode="block-drafter",
         sampler=SamplerConfig(temperature=1.0, top_p=1.0, top_k=20, min_p=0.005),
-    ) is False
+    ) is True
 
     # Verify _maybe_generate_block_draft does NOT emit block_draft_bypass_client_controls for Nano min_p
     bypass_info: dict[str, str] = {}
@@ -605,7 +600,7 @@ def test_min_p_inheritance_explicit_zero_and_zero_ar_fallback(
     )
     assert out is None
     # Reached drafter path resolution (no_drafter), NOT client_controls bypass!
-    assert bypass_info.get("reason") == "block_draft_bypass_no_drafter"
+    assert bypass_info.get("reason") == "block_draft_no_drafter"
 
 
 # ---------------------------------------------------------------------------
@@ -958,7 +953,7 @@ def test_runtime_load_raw_and_forged_mtp_dflash2_and_route_accounting(tmp_path: 
     )
     lindend_snap.mkdir(parents=True)
     (lindend_snap / "config.json").write_text("{}", encoding="utf-8")
-    (lindend_snap / "model.safetensors").write_bytes(b"1" * 128)
+    (lindend_snap / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
     resolved_fallback = resolve_block_drafter_path(raw_dir, cache_roots=[fake_hf_cache])
     assert resolved_fallback is not None
     assert resolved_fallback.resolve() == lindend_snap.resolve()
@@ -988,6 +983,27 @@ def test_runtime_load_raw_and_forged_mtp_dflash2_and_route_accounting(tmp_path: 
 # ---------------------------------------------------------------------------
 # 5. Memory planner exact Nano geometry & 128 GB Mac full-context fit
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["lossless", "smode_std", "smode_extreme"])
+@pytest.mark.parametrize("family", ["nemochonk", "nemochonk_text", "mistral_large5"])
+def test_the_plan_counts_nanos_cache_at_its_real_size_in_every_mode(family: str, mode: str) -> None:
+    # The cache is 8-bit already. S-Mode's discount for other families turned its
+    # 5,280 bytes a token into 2,904, so a 96 GB Mac promised chats it cannot hold.
+    from mtplx.memory_plan import GIB, plan_memory
+    from mtplx.server import openai as server
+
+    layout = server._default_kv_layout_for_compute_mode(mode, family=family)
+    plan = plan_memory(
+        total_ram_bytes=96 * GIB,
+        model_weights_bytes=60 * GIB,
+        model_max_context=1_048_576,
+        kv_bytes_per_token=5_280,
+        kv_quantization="off",
+        compute_mode=mode,
+        kv_mode=server._kv_mode_for_memory_plan(mode, layout),
+    )
+    assert plan.kv_bytes_per_token_effective == 5_280
 
 
 def test_memory_plan_exact_nemochonk_geometry_and_128gb_fit() -> None:
@@ -1572,7 +1588,9 @@ def test_nemochonk_96gb_1m_preadmission_reaches_mtp_fallback(
 
     tok = TekkenV15Tokenizer.from_file(snap, use_cache=False)
     st = _fake_state()
-    st.args = args = s.parse_args(["--model", str(snap), "--warmup-tokens", "0"])
+    st.args = args = s.parse_args(
+        ["--model", str(snap), "--warmup-tokens", "0", "--speculation", "block-drafter"]
+    )
     st.profile = profiles.get_profile(args.profile)
     st.context_window = st.model_context_window_max = 1_048_576
     st.runtime = rt = rt_mod.MTPLXRuntime(
@@ -1694,7 +1712,7 @@ def test_nemochonk_96gb_1m_preadmission_reaches_mtp_fallback(
         assert dispatch_spy.call_count == 1
         assert dispatch_spy.call_args.kwargs["bypass_out"] == {
             "reason": "block_draft_memory_fallback_mtp",
-            "requested_speculation_mode": "auto",
+            "requested_speculation_mode": "block-drafter",
             "executed_speculation_mode": "mtp",
         }
         receipt = ob["prefill_admission_shed"]

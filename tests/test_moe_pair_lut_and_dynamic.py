@@ -18,6 +18,7 @@ from mtplx import nax_detect
 from mtplx.kernels import moe_grouped_verify as _mgv
 from mtplx.kernels import moe_staged_nax as _snax
 from mtplx.kernels.nax_verify_qmm import smode_nax_verify_scope
+from tests.metal_source import module_source
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _MODULE_PATH = _REPO_ROOT / "mtplx" / "kernels" / "moe_staged_nax.py"
@@ -322,7 +323,7 @@ def test_source_hygiene_no_rival_names_or_em_dash() -> None:
         )
     ]
     for path in (_MODULE_PATH, _THIS_PATH):
-        txt = path.read_text(encoding="utf-8")
+        txt = module_source(path)
         assert "\u2014" not in txt, f"em dash found in {path.name}"
         low = txt.lower()
         for tok in forbidden:

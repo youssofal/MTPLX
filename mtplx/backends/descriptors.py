@@ -16,6 +16,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from mtplx.drafter_choice import DRAFTER_RULES
+
 
 ASSISTANT_MODEL_ATTRS = ("assistant_model", "gemma_assistant_model")
 TARGET_DISTRIBUTION_MODE_ATTRS = (
@@ -473,7 +475,7 @@ QWEN4_MOE_DRAFT_SEMANTICS = DraftSemantics(
     # depth=2 beats depth=3 by +13% to +21% across sampled, greedy, and
     # edit workloads (2026-12-04 M5 Max max-fan measurements: 165-175 tok/s
     # vs 141-156 tok/s at depth=3). Explicit --depth always wins.
-    default=2,
+    default=DRAFTER_RULES["qwen4_moe"].head_drafts,
     minimum=1,
     maximum=5,
     unit="depth",
@@ -1131,7 +1133,9 @@ INKLING_DESCRIPTOR = BackendDescriptor(
     reasoning_codec=ReasoningCodec(parser="qwen3", display_name="Inkling message channels",
                                    default_mode="auto", effort_levels=("none", "minimal", "low", "medium", "high", "xhigh", "max"),
                                    default_effort="high"),
-    draft_semantics=DraftSemantics("depth", "Draft depth", 3, 1, 7, "depth"),
+    draft_semantics=DraftSemantics(
+        "depth", "Draft depth", DRAFTER_RULES["inkling2_loop"].head_drafts, 1, 7, "depth"
+    ),
     kv_quant_policy=KVQuantPolicy(supported=False), default_tool_prompt_mode="native",
     required_tool_prompt_mode="native", required_chat_template_profile="tokenizer",
     context_window_policy=ContextWindowPolicy(maximum=1_048_576, default=32_768, source="inkling2_config"),
@@ -1172,12 +1176,14 @@ NEMOCHONK_DESCRIPTOR = BackendDescriptor(
         effort_levels=("low", "medium", "high", "xhigh"),
         default_effort="high",
     ),
-    draft_semantics=DraftSemantics("depth", "Draft depth", 3, 1, 3, "depth"),
+    draft_semantics=DraftSemantics(
+        "depth", "Draft depth", DRAFTER_RULES["nemochonk"].head_drafts, 1, 3, "depth"
+    ),
     tune_policy=TunePolicy(
         supported=False,
         unsupported_reason=(
-            "Mistral 5 Nano uses built-in d=3 MTP and optional DFlash2 block "
-            "drafting rather than static Qwen depth tuning."
+            "Mistral 5 Nano has three draft heads and a measured default, "
+            "so there is no depth to tune."
         ),
     ),
     kv_quant_policy=KVQuantPolicy(

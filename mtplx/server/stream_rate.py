@@ -85,6 +85,8 @@ class PhaseRateMeter:
         self.min_span_s = float(min_span_s)
         self._points: deque[tuple[float, int]] = deque(maxlen=int(max_points))
         self._total = 0
+        self.initial_tokens = 0
+        self._first_t: float | None = None
         self._last_t: float | None = None
         self._phase: str | None = None
         # (time, cumulative tokens) where the current phase begins.
@@ -106,7 +108,12 @@ class PhaseRateMeter:
         self._total += count
         self._last_t = t
         self._points.append((t, self._total))
-        if self._phase_start is None:
+        if self._first_t is None:
+            self._first_t = t
+        # A producer can split one emission across several callbacks.
+        if t == self._first_t:
+            self.initial_tokens = self._total
+        if self._phase_start is None or t == self._phase_start[0]:
             self._phase_start = (t, self._total)
 
     def note_phase(self, phase: str | None, t: float) -> None:

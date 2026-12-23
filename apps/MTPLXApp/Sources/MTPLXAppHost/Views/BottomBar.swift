@@ -22,15 +22,12 @@ struct NewMaxToast: View {
     }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Color.clear
+        Color.clear.overlay(alignment: .topTrailing) {
             if let current {
                 toastView(info: current)
                     .padding(.top, 56)
                     .padding(.trailing, 18)
-                    .transition(
-                        .move(edge: .top).combined(with: .opacity)
-                    )
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .allowsHitTesting(false)

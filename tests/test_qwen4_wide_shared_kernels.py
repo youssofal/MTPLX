@@ -30,6 +30,7 @@ from mtplx.compile_state import compiled_step_body
 from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR, StepIR
 from mtplx.kernels import gdn_batched_commit, gdn_rows_fused, launch_cuts, qsa_pooled_row
 from mtplx.models import qwen4_exp as q4
+from tests.metal_source import module_source
 
 
 _GPU_ONLY = pytest.mark.skipif(
@@ -409,7 +410,7 @@ def test_gpu_qsa_pooled_row_batched_yarn_bit_exact(dtype) -> None:
 
 
 @pytest.mark.parametrize("hv,hk", [(32, 16), (48, 16)])
-@pytest.mark.parametrize("batch", [1, 2, 4, 8, 16, 17, 64])
+@pytest.mark.parametrize("batch", [1, 2, 4, 8, 16, 20, 24, 25, 64])
 @pytest.mark.parametrize("rows", [1, 2, 4, 5, 8, 16])
 @pytest.mark.parametrize("threads", [512, 256])
 def test_gdn_rows_batched_live_bounds_m1_to_m5(
@@ -417,7 +418,7 @@ def test_gdn_rows_batched_live_bounds_m1_to_m5(
 ) -> None:
     assert threads <= M1_MAX_THREADS_PER_THREADGROUP
     assert gdn_rows_fused.threadgroup_memory_bytes(rows, 128) <= 32 * 1024
-    expected = (2 <= rows <= 16) if batch == 1 else (2 <= batch <= 16 and 1 <= rows <= 4)
+    expected = (2 <= rows <= 16) if batch == 1 else (2 <= batch <= 64 and 1 <= rows <= 4)
     assert gdn_rows_fused.batch_bounds_supported(batch, rows, hv, hk, 128, threads=threads) is expected
 
 
@@ -426,9 +427,10 @@ def test_gdn_rows_batched_live_bounds_rejects_invalid() -> None:
     assert gdn_rows_fused.MAX_ROWS == 16
     assert gdn_rows_fused.MIN_BATCHED_ROWS == 1
     assert gdn_rows_fused.MAX_BATCHED_ROWS == 4
-    assert gdn_rows_fused.MAX_BATCH == 16
+    assert gdn_rows_fused.MAX_BATCH == 64
     assert not gdn_rows_fused.batch_bounds_supported(0, 4, 32, 16, 128)
-    assert not gdn_rows_fused.batch_bounds_supported(17, 4, 32, 16, 128)
+    assert gdn_rows_fused.batch_bounds_supported(25, 4, 32, 16, 128)
+    assert gdn_rows_fused.batch_bounds_supported(64, 4, 32, 16, 128)
     assert not gdn_rows_fused.batch_bounds_supported(65, 4, 32, 16, 128)
     assert not gdn_rows_fused.batch_bounds_supported(4, 0, 32, 16, 128)
     assert not gdn_rows_fused.batch_bounds_supported(4, 5, 32, 16, 128)
@@ -518,7 +520,7 @@ def test_gdn_rows_slot20_abi_and_reuse_recurrent_state_batched(batch: int, hv: i
     assert "bhv / (uint)HV" in gdn_rows_fused._SOURCE_STOCK_CONV
     assert "bhv % (uint)HV" in gdn_rows_fused._SOURCE_STOCK_CONV
     assert not hasattr(gdn_rows_fused, "_sigmoid_op")
-    assert "struct Sigmoid" not in Path(gdn_rows_fused.__file__).read_text(encoding="utf-8")
+    assert "struct Sigmoid" not in module_source(gdn_rows_fused.__file__)
 
     # Inline-SiLU stock-conv (12 inputs -> dstate_out at slot 20) engages reuse.
     ir20 = _make_reuse_ir(
@@ -603,7 +605,7 @@ def test_gdn_rows_forward_cpu_prefill_and_state_dtype_guards(monkeypatch) -> Non
                 assert gdn_rows_fused.forward(dummy, x, qkv, z, a, b, None, cache_bad_state) is None
             assert launch_cuts.report()[gdn_rows_fused.CUT]["declined"].get("the delta state is not float32", 0) == 0
 
-        # Direct rows_step enforces stock_conv=True and live B=2..16, S=1..4 for B > 1.
+        # Direct rows_step enforces stock_conv=True and live B=2..64, S=1..4 for B > 1.
         conv_w = mx.zeros((8192, 4), dtype=mx.bfloat16)
         a_log = mx.zeros((32,), dtype=mx.float32)
         dt_bias = mx.zeros((32,), dtype=mx.bfloat16)
@@ -615,7 +617,7 @@ def test_gdn_rows_forward_cpu_prefill_and_state_dtype_guards(monkeypatch) -> Non
                 mx.zeros((4, 32, 128, 128), dtype=mx.float32), norm_w,
                 eps=1e-6, context=gdn_rows_fused.COMPILED, threads=512, stock_conv=False,
             )
-        for bad_b, bad_s in ((4, 5), (17, 4)):
+        for bad_b, bad_s in ((4, 5), (65, 4)):
             with pytest.raises(ValueError, match="unsupported batched gdn_rows shape"):
                 gdn_rows_fused.rows_step(
                     mx.zeros((bad_b, bad_s, 8192), dtype=mx.bfloat16),

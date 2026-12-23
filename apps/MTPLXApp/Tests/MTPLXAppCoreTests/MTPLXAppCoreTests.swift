@@ -2241,7 +2241,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--app-launch-id", "hermes-launch"]))
         XCTAssertEqual(command.environment["MTPLX_CLIENT"], "hermes")
         XCTAssertEqual(command.environment["MTPLX_VLLM_METAL_PAGED_GQA_SDPA_ROUTE"], "async_per_head")
-        XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"], "32")
+        XCTAssertNil(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"])
     }
 
     func testCommandBuilderHermesHonorsExplicitSchedulingPreset() throws {
@@ -2625,7 +2625,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--preserve-thinking", "auto"]))
         XCTAssertEqual(command.environment["MTPLX_VLLM_METAL_PAGED_GQA_SDPA_ROUTE"], "async_per_head")
         XCTAssertNil(command.environment["MTPLX_VLLM_METAL_PAGED_GQA_SDPA_MIN_CONTEXT"])
-        XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"], "32")
+        XCTAssertNil(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"])
         XCTAssertNil(command.environment["MTPLX_LONG_CONTEXT_MTP_DEPTH_POLICY"])
         XCTAssertNil(command.environment["MTPLX_LONG_CONTEXT_MTP_DEPTH_THRESHOLD"])
         XCTAssertNil(command.environment["MTPLX_LONG_CONTEXT_MTP_DEPTH"])
@@ -2933,7 +2933,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertNil(command.environment["MTPLX_VLLM_METAL_PAGED_GQA_SDPA_MIN_Q"])
         XCTAssertNil(command.environment["MTPLX_VLLM_METAL_PAGED_GQA_SDPA_MAX_Q"])
         XCTAssertEqual(command.environment["MTPLX_SESSION_BLOCK_PREFIX_RESTORE"], "1")
-        XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"], "32")
+        XCTAssertNil(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"])
         // "auto": the engine budgets half the post-model RAM surplus.
         XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_MAX_BYTES"], "auto")
         XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_PER_SESSION_BYTES"], "auto")
@@ -2972,7 +2972,7 @@ final class MTPLXAppCoreTests: XCTestCase {
             launchID: "opencode-launch"
         )
 
-        XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"], "6")
+        XCTAssertNil(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"])
         XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_MAX_BYTES"], "auto")
         XCTAssertEqual(command.environment["MTPLX_SESSION_BANK_PER_SESSION_BYTES"], "auto")
         XCTAssertEqual(command.environment["MTPLX_VLLM_METAL_PAGED_GQA_SDPA_ROUTE"], "async_per_head")
@@ -4987,6 +4987,51 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         XCTAssertEqual(command.environment["MTPLX_MEMORY_LIMIT_BYTES"], "124554051584")
         XCTAssertEqual(command.environment["MTPLX_ALLOW_SWAP"], "1")
+        XCTAssertTrue(command.arguments.containsInOrder(["--memory-limit", "116G"]))
+    }
+
+    func testServeCommandCarriesMemoryLimitMaxAcrossArgvAndEnvironment() throws {
+        let fake = try makeExecutable(named: "mtplx")
+        let builder = MTPLXCommandBuilder(
+            environment: ["PATH": fake.deletingLastPathComponent().path]
+        )
+        let command = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(
+                executablePath: fake.path,
+                model: "/models/qwen",
+                memoryLimitMax: true
+            ),
+            target: .pi,
+            launchID: "memory-max-548"
+        )
+
+        XCTAssertEqual(command.environment["MTPLX_MEMORY_LIMIT_BYTES"], "max")
+        XCTAssertTrue(command.arguments.containsInOrder(["--memory-limit", "max"]))
+        XCTAssertNil(command.environment["MTPLX_SESSION_BANK_MAX_ENTRIES"])
+
+        // Round-trip persistence of memory_limit_max.
+        let url = temporaryDirectory().appendingPathComponent("settings-max.json")
+        let store = MTPLXSettingsStore(settingsURL: url)
+        try store.save(MTPLXAppConfiguration(model: "/models/qwen", memoryLimitMax: true))
+        let reloaded = try store.load()
+        XCTAssertNil(reloaded.memoryLimitGB)
+        XCTAssertTrue(reloaded.memoryLimitMax)
+
+        // Explicit GB takes precedence over memoryLimitMax.
+        let explicitWins = MTPLXAppConfiguration(
+            model: "/models/qwen",
+            memoryLimitGB: 104,
+            memoryLimitMax: true
+        )
+        XCTAssertEqual(explicitWins.memoryLimitGB, 104)
+        XCTAssertFalse(explicitWins.memoryLimitMax)
+        XCTAssertEqual(
+            MTPLXAppConfiguration.memoryLimitCLIValue(
+                memoryLimitGB: explicitWins.memoryLimitGB,
+                memoryLimitMax: explicitWins.memoryLimitMax
+            ),
+            "104G"
+        )
     }
 
     func testServeCommandOmitsMemoryOverridesWhenTheCardIsUntouched() throws {
@@ -5005,6 +5050,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         XCTAssertNil(command.environment["MTPLX_MEMORY_LIMIT_BYTES"])
         XCTAssertNil(command.environment["MTPLX_ALLOW_SWAP"])
+        XCTAssertFalse(command.arguments.contains("--memory-limit"))
     }
 
     func testSettingsStoreRoundTripsConfiguration() throws {
@@ -7551,6 +7597,60 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(kept.ts, lean.ts)
         XCTAssertEqual(full.keepingRows(of: lean), full)
         XCTAssertEqual(lean.keepingRows(of: nil), lean)
+    }
+
+    /// Two snapshots of an idle engine differ only in the engine's clock:
+    /// its timestamp, its uptime and the lifetime block's copy of the
+    /// uptime. That alone must not count as a change, or every view is
+    /// woken once a second for nothing.
+    func testSnapshotsThatDifferOnlyInTheEnginesClockAreTheSameSnapshot() throws {
+        let first = try JSONDecoder().decode(DashboardSnapshot.self, from: Data(Self.snapshotJSON.utf8))
+        var later = first
+        later.ts += 1
+        later.uptimeS += 1
+        later.lifetime.uptimeS += 1
+        XCTAssertNotEqual(first, later)
+        XCTAssertTrue(DashboardSnapshot.sameOffTheClock(first, later))
+        later.activeRequests += 1
+        XCTAssertFalse(DashboardSnapshot.sameOffTheClock(first, later))
+        XCTAssertFalse(DashboardSnapshot.sameOffTheClock(first, nil))
+        XCTAssertTrue(DashboardSnapshot.sameOffTheClock(nil, nil))
+    }
+
+    /// An idle engine as it really reports, after it has served a request:
+    /// all three clocks move in every snapshot and nothing else does. The
+    /// views are woken for the ages they draw from the clock, once in
+    /// fifteen seconds, and at once when something real changes.
+    @MainActor
+    func testAnIdleEnginesSnapshotsWakeTheViewsOnceInFifteenSeconds() throws {
+        var snapshot = try JSONDecoder().decode(DashboardSnapshot.self, from: Data(Self.snapshotJSON.utf8))
+        XCTAssertNotNil(snapshot.latest)
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-idle-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let store = MTPLXBackendStore(
+            configuration: MTPLXAppConfiguration(),
+            settingsStore: MTPLXSettingsStore(settingsURL: folder.appendingPathComponent("settings.json"))
+        )
+        store.setDaemonStateForTesting(.running)
+        func send() {
+            snapshot.ts += 1
+            snapshot.uptimeS += 1
+            snapshot.lifetime.uptimeS += 1
+            store.applyMetricsEventForTesting(.snapshot(snapshot))
+        }
+        for _ in 0..<3 { send() }
+        var wakes = 0
+        let observer = store.objectWillChange.sink { wakes += 1 }
+        defer { observer.cancel() }
+
+        for _ in 0..<60 { send() }
+        XCTAssertEqual(wakes, 4, "one snapshot a second for a minute")
+        XCTAssertEqual(store.snapshot?.ts, snapshot.ts, "the stored snapshot fell behind the engine's clock")
+
+        snapshot.lifetime.requestsTotal += 1
+        send()
+        XCTAssertEqual(wakes, 5, "a real change waited for the clock")
     }
 
     func testWaitingCountRequiresMatchingLiveQwen4Slots() throws {

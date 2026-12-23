@@ -1489,7 +1489,9 @@ def test_mxfp4_gather_qmm_moe_parity_across_decode_verify_and_prefill() -> None:
 
 
 def test_lm_head_auto_tiled_routing_and_two_phase_shortlist_merge_exactness() -> None:
-    # 1. Verify lm_head_f32 auto-routes M == 1 -> decode and M >= 2 -> tiled, with explicit overrides.
+    from mtplx import nax_detect
+
+    # 1. A vocabulary auto-routes M == 1 -> decode and M >= 2 -> tiled, with explicit overrides.
     dispatched: list[str] = []
 
     def _stub_decode():
@@ -1504,8 +1506,9 @@ def test_lm_head_auto_tiled_routing_and_two_phase_shortlist_merge_exactness() ->
             return [mx.zeros(kw["output_shapes"][0], dtype=kw["output_dtypes"][0])]
         return _run
 
-    w = mx.zeros((128, 64), dtype=mx.bfloat16)
+    w = mx.zeros((8192, 64), dtype=mx.bfloat16)
     with (
+        patch.object(nax_detect, "nax_available", return_value=True),
         patch.object(nemochonk_lm_head, "_kernel_lm_head_decode", side_effect=_stub_decode),
         patch.object(nemochonk_lm_head, "_kernel_lm_head_tiled", side_effect=_stub_tiled),
     ):
@@ -1583,7 +1586,7 @@ def test_lm_head_auto_tiled_routing_and_two_phase_shortlist_merge_exactness() ->
 # ---------------------------------------------------------------------------
 
 
-def test_dflash2_bf16_drafter_kept_compact_m6_default_and_q4_draft_head_reuse(
+def test_dflash2_bf16_drafter_kept_four_row_default_and_q4_draft_head_reuse(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from mtplx import nax_detect
@@ -1660,12 +1663,12 @@ def test_dflash2_bf16_drafter_kept_compact_m6_default_and_q4_draft_head_reuse(
     assert int(q4_built.weight.shape[0]) == 65536
     assert big_lm.weight.dtype == mx.bfloat16  # target lm_head untouched!
 
-    # 5. Nano verify width defaults to M=6 on M5 NAX, M=4 on non-NAX, and honors explicit M=16 override!
+    # 5. Nano's block drafter checks four rows on every Mac, and honors an explicit M=16 override.
     monkeypatch.delenv("MTPLX_BLOCK_DRAFT_WIDTH", raising=False)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH", raising=False)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES", raising=False)
     monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
-    res_m6 = sl.generate_block_draft(
+    res_m5 = sl.generate_block_draft(
         rt,
         [1, 2, 3, 4],
         drafter_rt=drafter_rt,
@@ -1674,9 +1677,9 @@ def test_dflash2_bf16_drafter_kept_compact_m6_default_and_q4_draft_head_reuse(
         compiled_verify=False,
         native_verify=False,
     )
-    assert res_m6.quant_bits is None
-    assert res_m6.extra["depth_candidates"] == [6]
-    assert res_m6.extra["active_block_width"] == 6
+    assert res_m5.quant_bits is None
+    assert res_m5.extra["depth_candidates"] == [4]
+    assert res_m5.extra["active_block_width"] == 4
 
     # Non-NAX (M1-M4) stays compact M=4.
     monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
@@ -2568,14 +2571,17 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
         patch.object(nemochonk_lm_head, "_kernel_lm_head_decode", side_effect=_stub_lm("decode")),
         patch.object(nemochonk_lm_head, "_kernel_lm_head_tiled", side_effect=_stub_lm("tiled")),
     ):
-        with patch.object(nax_detect, "nax_available", return_value=False):
-            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.bfloat16), mx.zeros((64, 64), mx.bfloat16))
-            # The 512 expert scores stay direct; only a vocabulary fills the 64-wide tiles.
-            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.float16), mx.zeros((512, 64), mx.float16))
-            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.float16), mx.zeros((8192, 64), mx.float16))
-        with patch.object(nax_detect, "nax_available", return_value=True):
-            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.bfloat16), mx.zeros((64, 64), mx.bfloat16))
-    assert lm_routes == ["decode", "decode", "tiled", "tiled"]
+        def route(rows, outputs, dtype):
+            nemochonk_lm_head.lm_head_f32(mx.zeros((rows, 64), dtype), mx.zeros((outputs, 64), dtype))
+            return lm_routes.pop()
+
+        # The 512 expert scores of a few rows are eight tiles: direct on every Mac. A vocabulary or a long prompt fills the GPU.
+        for tensor_units in (False, True):
+            with patch.object(nax_detect, "nax_available", return_value=tensor_units):
+                assert route(6, 512, mx.float16) == route(12, 512, mx.float16) == "decode"
+                assert route(6, 8192, mx.float16) == route(512, 512, mx.float16) == "tiled"
+                assert route(12, 512, mx.bfloat16) == "decode"
+                assert route(6, 8192, mx.bfloat16) == ("tiled" if tensor_units else "decode")
 
     # 4. MTP 4,241-token Nano prefill runs in exactly 3 chunks [2048, 2048, 145] with exact 4,240 MTP history!
     chunk_lens: list[int] = []
@@ -2661,7 +2667,8 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
     assert res_g is not None
     toks_g, dists_g, h_last_g = res_g
     assert len(toks_g) == 3 and len(dists_g) == 3
-    assert int(mtp_cache[0].offset) == off_before + 3
+    # The history ends behind the primary: the next rollout writes over the drafts' rows.
+    assert int(mtp_cache[0].offset) == off_before + 1
     assert tuple(h_last_g.shape) == (1, 1, args_r.hidden_size)
     res_s = dp.rollout(
         h0,
@@ -2675,7 +2682,7 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
     assert res_s is not None
     toks_s, dists_s, _ = res_s
     assert len(toks_s) == 3 and all(d is not None for d in dists_s)
-    assert int(mtp_cache[0].offset) == off_before + 6
+    assert int(mtp_cache[0].offset) == off_before + 2
 
     # 7. All 5 tap_modes + MTPLX_NEMOCHONK_DFLASH_TAP_MODE resolution work cleanly!
     monkeypatch.delenv("MTPLX_NEMOCHONK_DFLASH_TAP_MODE", raising=False)
@@ -3023,7 +3030,7 @@ def test_r3_p1_shared_shortlist_and_opt_speed_q4_head_admission_boundaries(
                     rt_stub,
                     prompt_len=ctx_i - 128,
                     max_tokens=128,
-                    speculation_mode="auto",
+                    speculation_mode="block-drafter",
                     mode="mtp",
                     sampler=sampler,
                 )
@@ -3036,7 +3043,7 @@ def test_r3_p1_shared_shortlist_and_opt_speed_q4_head_admission_boundaries(
                     rt_stub,
                     prompt_len=ctx_i - 128,
                     max_tokens=128,
-                    speculation_mode="auto",
+                    speculation_mode="block-drafter",
                     mode="mtp",
                     sampler=sampler,
                 )
@@ -3045,15 +3052,16 @@ def test_r3_p1_shared_shortlist_and_opt_speed_q4_head_admission_boundaries(
                 assert dec_post.fallback_reason == "block_draft_memory_fallback_mtp"
 
     # Server plan_memory + bank_dynamic_ceiling deduct shared shortlist once.
+    # At 96 GB: on 128 GB the bank sits at its own cap with and without the shortlist.
     plan_no_sl = mp.plan_memory(
-        total_ram_bytes=128 * mp.GIB,
+        total_ram_bytes=96 * mp.GIB,
         model_weights_bytes=opt_quality_files,
         kv_bytes_per_token=5_280,
         fixed_cache_bytes=28_409_856,
         model_max_context=1_048_576,
     )
     plan_with_sl = mp.plan_memory(
-        total_ram_bytes=128 * mp.GIB,
+        total_ram_bytes=96 * mp.GIB,
         model_weights_bytes=opt_quality_files,
         coarse_draft_vocab_bytes=expected_shortlist_bytes,
         kv_bytes_per_token=5_280,

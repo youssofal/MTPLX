@@ -15,6 +15,7 @@ struct DecodeChart: View {
     @StateObject private var changes: BackendProjection<Shown>
     @EnvironmentObject private var themeStore: ThemeStore
     private static let maxRenderedPoints = 240
+    private static let chartHeight: CGFloat = 200
 
     /// Everything the chart reads from the store.
     private struct Shown: Equatable {
@@ -62,6 +63,7 @@ struct DecodeChart: View {
 
         VStack(alignment: .leading, spacing: 10) {
             header(summary: summary)
+                .lineLimit(1)
 
             if points.count >= 2 {
                 Chart {
@@ -123,7 +125,7 @@ struct DecodeChart: View {
                             .foregroundStyle(Brand.textHighlight.opacity(0.55))
                     }
                 }
-                .frame(height: 200)
+                .frame(height: Self.chartHeight)
                 .animation(motion ? .easeOut(duration: 0.30) : nil, value: points.count)
             } else {
                 emptyState(sampleCount: summary.sampleCount)
@@ -172,6 +174,6 @@ struct DecodeChart: View {
         )
             .font(.callout)
             .foregroundStyle(Brand.textHighlight.opacity(0.6))
-            .frame(maxWidth: .infinity, minHeight: 160, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: Self.chartHeight, alignment: .leading)
     }
 }

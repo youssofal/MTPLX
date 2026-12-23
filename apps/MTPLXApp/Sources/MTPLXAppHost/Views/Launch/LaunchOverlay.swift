@@ -103,8 +103,7 @@ struct LaunchOverlay: View, Equatable {
                 .frame(width: popoverWidth)
         }
         .frame(width: popoverWidth, alignment: .trailing)
-        .opacity(borderProgress)
-        .scaleEffect(borderProgress > 0 ? 1 : 0.94, anchor: .topTrailing)
+        .overlayReveal(borderProgress, anchor: .topTrailing)
     }
 
     @ViewBuilder
@@ -141,16 +140,7 @@ struct LaunchOverlay: View, Equatable {
         }
         .padding(.vertical, 6)
         .animation(motionEnabled ? .smooth(duration: 0.30) : nil, value: otherExpanded)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Brand.raisedSurface)
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .trim(from: 0, to: borderProgress)
-                    .stroke(Brand.separatorStrong, lineWidth: 0.75)
-            }
-            .shadow(color: Brand.shade.opacity(0.55), radius: 18, x: 0, y: 10)
-        )
+        .overlaySurface(cornerRadius: cornerRadius, borderProgress: borderProgress)
     }
 
     // MARK: - Header

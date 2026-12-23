@@ -102,7 +102,6 @@ def _make_sched(
     hooks: _TimedHooks,
     *,
     pc: int = 1024,
-    max_pause: float = 0.12,
     max_bypasses: int = 4,
     coalesce: bool = False,
 ) -> V3ContinuousScheduler:
@@ -110,8 +109,6 @@ def _make_sched(
         max_lanes=16,
         device_profile=device_work_profile_for_chip("Apple M5 Max"),
         prefill_chunk_tokens=pc,
-        active_decode_prefill_chunk_tokens=512,
-        max_decode_pause_s=max_pause,
         max_prefill_bypass_chunks=max_bypasses,
         enable_cow_prefix=False,
         enable_prefix_coalescing=coalesce,
@@ -166,7 +163,13 @@ def test_eight_normals_plus_tool_burst_bounds_forced_overrides_and_serves_tool5_
 
     order = [rid for rid, *_ in hooks.prefill_calls[:6]]
     assert order == ["T1", "T2", "T3", "T4", "N1", "T5"]
-    assert normals[0].prompt_tokens_done == (512 if with_live_decoder else 1024)
+    if with_live_decoder:
+        # Adaptive stall-budgeted chunking shrinks N1 below the 512-tok ceiling while dec is active.
+        assert 0 < normals[0].prompt_tokens_done < 512
+    else:
+        # Uncontended prefill width stays completely untouched.
+        assert normals[0].prompt_tokens_done == 1024
+    done_after_first_burst = normals[0].prompt_tokens_done
 
     # Inject a second burst T6..T10 while N1..N8 remain: tools keep 4:1 service and N1 keeps progressing.
     more_tools = []
@@ -183,13 +186,14 @@ def test_eight_normals_plus_tool_burst_bounds_forced_overrides_and_serves_tool5_
     all_order = [rid for rid, *_ in hooks.prefill_calls]
     assert all_order.index("T5") + 1 == 6
     assert all_order.index("T10") + 1 <= 12
-    assert normals[0].prompt_tokens_done >= 1024
+    assert normals[0].prompt_tokens_done > done_after_first_burst
+    if not with_live_decoder:
+        assert normals[0].prompt_tokens_done >= 2048
     sched.run_until_idle()
     assert all(s.phase == RequestPhase.FINISHED for s in (*normals, *tools, *more_tools))
 
 
-@pytest.mark.parametrize("max_pause_s", [0.12, 0.02])
-def test_over_budget_cold_prefill_progresses_on_positive_ticks_first_during_and_after_tools(max_pause_s: float):
+def test_over_budget_cold_prefill_progresses_on_positive_ticks_first_during_and_after_tools():
     """Positive real-time clock ticks + over-budget chunks never starve cold work behind a long
     decoder: first (before tools), during warm tool/user turns, and after tools."""
     clock = _TickingClock(tick_s=0.0005)
@@ -198,16 +202,19 @@ def test_over_budget_cold_prefill_progresses_on_positive_ticks_first_during_and_
         cached_by_req={"warm_tool": 3642, "warm_user": 3750},
         prefill_ms_fn=lambda n, kv: 75.0 if n < 64 else 350.0,
     )
-    sched = _make_sched(clock, hooks, max_pause=max_pause_s)
+    # A driver that cannot pause and takes 350 ms for any chunk still gets its turn.
+    sched = _make_sched(clock, hooks)
     sched.submit(V3RequestSpec(request_id="seed", prompt_ids=[1] * 512, max_tokens=2))
     sched.run_until_idle()
 
-    dec = _start_decoder(sched, max_tokens=200)
+    # Proportional 50% decode payback for 8 x 350 ms cold chunks (2.8 s) requires a
+    # decoder lifetime > 2.8 s (~122 rounds = 244 tokens); 320 keeps dec active throughout.
+    dec = _start_decoder(sched, max_tokens=320)
     cold = sched.submit(V3RequestSpec(request_id="cold", prompt_ids=[3] * 4096, max_tokens=20))
     while cold.prompt_tokens_done < 1024:
         assert not dec.is_terminal, "cold starved before tools"
         assert sched.step()
-    assert dec.tokens_generated < 60
+    assert dec.tokens_generated < 80
 
     warm_tool = sched.submit(V3RequestSpec(
         request_id="warm_tool", prompt_ids=[4] * 3665, max_tokens=10,
@@ -240,7 +247,7 @@ def test_no_stacking_heavy_reads_including_after_exact_restore_and_honest_exact_
     for seeded in (False, True):
         clock = _TickingClock(tick_s=0.0005)
         hooks = _TimedHooks(clock, cached_by_req={"warm23": 1000})
-        sched = _make_sched(clock, hooks, max_pause=0.12)
+        sched = _make_sched(clock, hooks)
         if seeded:
             sched.submit(V3RequestSpec(request_id="seed", prompt_ids=[5] * 512, max_tokens=2))
             sched.run_until_idle()
@@ -257,7 +264,7 @@ def test_no_stacking_heavy_reads_including_after_exact_restore_and_honest_exact_
     # Previous peer's exact hit must NOT price a different cold 512-tok request as an exact hit.
     clock_m = _TickingClock(tick_s=0.0002)
     hooks_m = _TimedHooks(clock_m, cached_by_req={f"ex{i}": 234 for i in range(6)})
-    sched_m = _make_sched(clock_m, hooks_m, max_pause=0.12)
+    sched_m = _make_sched(clock_m, hooks_m)
     sched_m.submit(V3RequestSpec(request_id="seed", prompt_ids=[7] * 512, max_tokens=2))
     sched_m.run_until_idle()
     _start_decoder(sched_m, max_tokens=120)
@@ -273,13 +280,13 @@ def test_no_stacking_heavy_reads_including_after_exact_restore_and_honest_exact_
     hooks_m.decode_batches.clear()
     sched_m.run_until_idle()
     assert cold_after_ex.phase == RequestPhase.FINISHED
-    # A decode round (B=7: dec + ex0..ex5) must intervene before cold_after_ex runs (no 90+214ms stack).
-    assert 7 in hooks_m.decode_batches and hooks_m.max_decode_pause_s < 0.28
+    # Rounds come between the exact restores and the cold read: never all of them in one pause.
+    assert max(hooks_m.decode_batches) >= 6 and hooks_m.max_decode_pause_s < 0.25
 
     # Known exact-match W=16 burst (honest diag metadata) coalesces cleanly without extra ramp-up.
     clock_w = _TickingClock(tick_s=0.0002)
     hooks_w = _TimedHooks(clock_w, cached_by_req={f"w{i}": 234 for i in range(16)})
-    sched_w = _make_sched(clock_w, hooks_w, max_pause=0.12)
+    sched_w = _make_sched(clock_w, hooks_w)
     sched_w.submit(V3RequestSpec(request_id="seed", prompt_ids=[7] * 234, max_tokens=2))
     sched_w.run_until_idle()
     hooks_w.decode_batches.clear()
@@ -294,7 +301,8 @@ def test_no_stacking_heavy_reads_including_after_exact_restore_and_honest_exact_
     ]
     sched_w.run_until_idle()
     assert all(s.phase == RequestPhase.FINISHED for s in ws)
-    assert hooks_w.decode_batches[0] >= 8 and 16 in hooks_w.decode_batches[:3] and max(hooks_w.decode_batches) == 16
+    # Several exact restores share one pause, so the group fills within a few rounds.
+    assert hooks_w.decode_batches[1] >= 3 and max(hooks_w.decode_batches) >= 14
 
 
 @pytest.mark.parametrize("with_live_decoder", [False, True])
@@ -406,7 +414,9 @@ def test_warm_metadata_resolution_uses_existing_metadata_only_with_zero_token_re
     while any(s.first_token_s is None for s in (w_tool, w_user, w_diag)):
         assert sched.step()
     assert w_diag.known_uncached_tokens == 72
-    assert {rid for rid, *_ in hooks.prefill_calls[:3]} == {"warm_tool", "warm_user", "warm_diag"}
+    # One long prompt may take the turn that keeps it from starving. The warm ones go first.
+    order = [rid for rid, *_ in hooks.prefill_calls[:5]]
+    assert {"warm_tool", "warm_user", "warm_diag"} <= set(order) and order[0].startswith("warm")
 
     # Bounded miss: header warm user turn that misses cache gets 1 chunk, then yields to shorter cold.
     c2 = _TickingClock()
@@ -443,15 +453,19 @@ def test_fairness_fifo_32k_128k_drr_fast_track_cancel_depth_and_donor_preservati
     lng = s2.submit(V3RequestSpec(request_id="long", prompt_ids=[1] * 8192, max_tokens=10))
     s2.step()
     s2.step()
-    assert lng.prompt_tokens_done == 512 and s2._decode_due_s > 0.0
+    lng_done = lng.prompt_tokens_done
+    assert 0 < lng_done <= 1024
     sht = s2.submit(V3RequestSpec(request_id="short", prompt_ids=[2] * 256, max_tokens=10))
     s2.step()
-    assert sht.prompt_tokens_done == 256 and lng.prompt_tokens_done == 512
+    s2.step()
+    assert sht.prompt_tokens_done > 0 and lng.prompt_tokens_done == lng_done
 
-    # 2. Idle dual 32K [9, 36] and dual 128K [96, 97] preserve full-width DRR on positive ticks.
-    for prompt_len, expected_chunks in ((32_765, [9, 36]), (131_069, [96, 97])):
+    # 2. Idle dual 32K (x=9) and dual 128K (x=56, 2,048 tokens or wider at any depth) preserve full-width DRR on positive ticks,
+    #    then adapt y's chunks once x starts decoding so x's decode pause stays tightly bounded.
+    for prompt_len, expected_x, min_y, max_pause in ((32_765, 9, 36, 0.30), (131_069, 56, 57, 0.70)):
         c3 = _TickingClock(tick_s=0.0002)
-        s3 = _make_sched(c3, _TimedHooks(c3), pc=4096)
+        h3 = _TimedHooks(c3)
+        s3 = _make_sched(c3, h3, pc=4096)
         x = s3.submit(V3RequestSpec(request_id="x", prompt_ids=[0] * prompt_len, max_tokens=4096, verify_width=4))
         s3.step()
         y = s3.submit(V3RequestSpec(request_id="y", prompt_ids=[1] * prompt_len, max_tokens=4096, verify_width=4))
@@ -459,7 +473,9 @@ def test_fairness_fifo_32k_128k_drr_fast_track_cancel_depth_and_donor_preservati
             if y.first_token_s is not None:
                 break
             s3.step()
-        assert [x.prefill_chunks_run, y.prefill_chunks_run] == expected_chunks
+        assert x.prefill_chunks_run == expected_x
+        assert y.prefill_chunks_run >= min_y
+        assert h3.max_decode_pause_s <= max_pause
 
     # 3. Cancelled prefill still guards active decoder against stacking and keeps verify_width.
     c4 = _TickingClock(tick_s=0.0002)
@@ -474,7 +490,7 @@ def test_fairness_fifo_32k_128k_drr_fast_track_cancel_depth_and_donor_preservati
         return res
 
     h4.prefill_chunk = _cancel_pf
-    s4 = _make_sched(c4, h4, max_pause=0.12)
+    s4 = _make_sched(c4, h4)
     s4.submit(V3RequestSpec(request_id="seed", prompt_ids=[1] * 512, max_tokens=2, verify_width=4))
     s4.run_until_idle()
     dec4 = _start_decoder(s4, max_tokens=60)

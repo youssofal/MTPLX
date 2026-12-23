@@ -35,6 +35,14 @@ from mtplx.kernels.qwen4_qproduct import (
 needs_metal = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal GPU")
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _native_engine_first():
+    """A server loads the native engine before its first kernel compiles; so does this file."""
+    from mtplx.engine import runtime
+
+    runtime.available()
+
+
 def _bit_equal(a: mx.array, b: mx.array) -> bool:
     if a.shape != b.shape or a.dtype != b.dtype:
         return False

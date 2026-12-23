@@ -127,6 +127,93 @@ def parse_memory_limit_bytes(raw: str | None) -> int | None:
 ENGINE_RAM_FRACTION = 0.75
 ENGINE_RAM_FLOOR_BYTES = 8 * GIB
 ENGINE_RAM_CAP_BYTES = 192 * GIB
+AUTO_ENGINE_MAX_BYTES = ENGINE_RAM_CAP_BYTES
+# Option B policy switch for raised iogpu.wired_limit_mb (>75% RAM) on
+# >=128 GiB desktops, activated after the loaded-desktop replay passed vs the
+# 90 GiB control. Untouched macOS wired limits still stay at 90/144/192 GiB.
+DEFAULT_ALLOW_RAISED_WIRED_UPLIFT: bool = True
+_MEMORY_LIMIT_MAX_TOKENS = frozenset({"max", "all"})
+_HIGH_MEMORY_BANK_THRESHOLD_BYTES = 96 * GIB
+_HIGH_MEMORY_BANK_MIN_ENTRIES = 64
+_DEFAULT_BANK_MIN_ENTRIES = 24
+
+
+def raised_wired_uplift_enabled(
+    allow_raised_wired_uplift: bool | None = None,
+) -> bool:
+    """Whether Option B raised-wired uplift (>75% wire on >=128 GiB) is active."""
+    if allow_raised_wired_uplift is not None:
+        return bool(allow_raised_wired_uplift)
+    raw = os.environ.get("MTPLX_ALLOW_RAISED_WIRED_UPLIFT")
+    if raw is not None:
+        norm = str(raw).strip().lower()
+        if norm in {"1", "true", "yes", "on"}:
+            return True
+        if norm in {"0", "false", "no", "off"}:
+            return False
+    return bool(DEFAULT_ALLOW_RAISED_WIRED_UPLIFT)
+
+
+def resolve_explicit_memory_limit(
+    raw: str | int | None,
+    *,
+    total_ram_bytes: int | None = None,
+    wired_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
+) -> tuple[int | None, bool]:
+    """Resolve an explicit ``--memory-limit`` / ``MTPLX_MEMORY_LIMIT_BYTES`` input.
+
+    Returns ``(explicit_limit_bytes, headless_max)`` without raising:
+    * ``None`` / empty / invalid -> ``(None, False)``
+    * ``"max"`` / ``"all"`` -> ``(max_engine_bytes(...) or None, True)``
+    * positive int or byte-size string -> ``(bytes, False)``
+    """
+    if raw is None:
+        return None, False
+    if isinstance(raw, bool):
+        return None, False
+    if isinstance(raw, int):
+        return (int(raw), False) if raw > 0 else (None, False)
+    text = str(raw).strip()
+    if not text:
+        return None, False
+    if text.lower() in _MEMORY_LIMIT_MAX_TOKENS:
+        if total_ram_bytes is not None and int(total_ram_bytes) > 0:
+            return (
+                max_engine_bytes(
+                    int(total_ram_bytes),
+                    wired_limit_bytes=wired_limit_bytes,
+                    allow_raised_wired_uplift=allow_raised_wired_uplift,
+                ),
+                True,
+            )
+        return None, True
+    parsed = parse_memory_limit_bytes(text)
+    if parsed is not None and parsed > 0:
+        return int(parsed), False
+    return None, False
+
+
+def recommended_session_bank_max_entries(
+    total_ram_bytes: int | None = None,
+    *,
+    max_lanes: int = 1,
+) -> int:
+    """Automatic SessionBank entry cap aligned with concurrent lane capacity.
+
+    High-memory seats (>=96 GiB) scale to at least ``max(64, 3 * max_lanes)``;
+    smaller seats scale to at least ``max(24, 3 * max_lanes)`` (never hard-capped
+    at 6 or 32 by launcher presets). Byte budgets remain the primary memory guard.
+    """
+    lanes = max(1, int(max_lanes))
+    total = (
+        detect_total_ram_bytes()
+        if total_ram_bytes is None
+        else int(total_ram_bytes)
+    )
+    if total is not None and total >= _HIGH_MEMORY_BANK_THRESHOLD_BYTES:
+        return max(_HIGH_MEMORY_BANK_MIN_ENTRIES, 3 * lanes)
+    return max(_DEFAULT_BANK_MIN_ENTRIES, 3 * lanes)
 # A desktop keeps other apps open beside the engine. On a 128 GB Mac with
 # 16 GB of other apps, the 75% rule (a 96 GiB limit) left too little outside
 # the engine for a compaction-size prefill: the guard kept the Mac alive by
@@ -224,6 +311,8 @@ KV_MODE_BYTE_FACTOR: dict[str, float] = {
     "lossless": 1.0,
     "rot_int8": COMPUTE_MODE_KV_FACTOR["smode_std"],
     "rot_k5v4": COMPUTE_MODE_KV_FACTOR["smode_extreme"],
+    # Symmetric INT8 QSA KV (D=256: 256 int8 + 4B fp32 scale vs 512B BF16 = 260/512).
+    "qsa_sym_int8": 260.0 / 512.0,
 }
 
 # Safe OS/driver headroom floors for physical admission:
@@ -235,7 +324,7 @@ OS_HEADROOM_FLOOR_32G_BYTES = 4 * GIB
 
 # Default page size for ordinary pre-reserved paged KV buffers (macOS 14-27 baseline).
 DEFAULT_KV_PAGE_SIZE_TOKENS = 256
-MAX_CONCURRENT_LANES = 16
+MAX_CONCURRENT_LANES = 64
 
 # Per-model_type explicit defaults for Qwen4 / Qwen4-MoE / Flash-Next.
 # HF ``save_pretrained`` omits fields equal to class defaults; pricing QSA without these defaults would omit both
@@ -420,7 +509,11 @@ def normalize_kv_mode(kv_mode: Any) -> str | None:
         "rot8": "rot_int8",
         "rot_k5v4": "rot_k5v4",
         "tiered_rot_k5v4": "rot_k5v4",
+        "tiered_rot_k4v4": "rot_k5v4",
         "k5v4": "rot_k5v4",
+        "qsa_sym_int8": "qsa_sym_int8",
+        "qsa_int8": "qsa_sym_int8",
+        "sym_int8": "qsa_sym_int8",
     }
     return aliases.get(raw)
 
@@ -450,6 +543,12 @@ def _runtime_kv_quant_disabled(obj: Any) -> bool:
     )
 
 
+def _env_smode_kv_quant_disabled() -> bool:
+    """True when MTPLX_SMODE_KV_QUANT explicitly disables S-Mode KV quantization."""
+    raw = str(os.environ.get("MTPLX_SMODE_KV_QUANT") or "").strip().lower()
+    return raw in {"0", "false", "no", "off", "disabled", "none"}
+
+
 def _resolve_effective_kv_mode(compute_mode: Any, kv_mode: Any = None) -> str:
     """Resolve the effective KV storage mode from ``compute_mode`` and optional ``kv_mode``."""
     if kv_mode is not None:
@@ -468,6 +567,8 @@ def _resolve_effective_kv_mode(compute_mode: Any, kv_mode: Any = None) -> str:
         explicit_kv = normalize_kv_mode(getattr(compute_mode, "kv_mode", None))
         if explicit_kv is not None:
             return explicit_kv
+    elif _env_smode_kv_quant_disabled():
+        return "lossless"
     mode = normalize_compute_mode(compute_mode)
     if mode == "smode_std":
         return "rot_int8"
@@ -496,6 +597,8 @@ def kv_byte_factor_for_mode(
         explicit_kv = normalize_kv_mode(compute_mode.get("kv_mode"))
     elif hasattr(compute_mode, "kv_mode"):
         explicit_kv = normalize_kv_mode(getattr(compute_mode, "kv_mode", None))
+    elif _env_smode_kv_quant_disabled():
+        explicit_kv = "lossless"
     else:
         explicit_kv = None
     mode = normalize_compute_mode(compute_mode)
@@ -969,6 +1072,144 @@ def _qsa_mtp_head_layers(config: dict, *, has_mtp: bool | None = None) -> int:
     return 1
 
 
+def qsa_sym_int8_kv_bytes_per_token_from_config(config: dict | None) -> int:
+    """Exact per-token sym-INT8 QSA trunk KV bytes (``2 * n_qsa * Hkv * (D + 4)``).
+
+    On Flash-Next (12 QSA layers, ``Hkv=2``, ``D=256``):
+    ``12 * 2 * 2 * (256 + 4) = 12,480 B/tok`` (vs ``24,576 B/tok`` BF16/FP16).
+    Returns 0 for non-QSA configs.
+    """
+    geo = _qsa_geometry(config)
+    if geo is None:
+        return 0
+    n_qsa, _idx_dim, _ratio, kv_heads, head_dim = geo
+    return int(n_qsa * 2 * kv_heads * (head_dim + 4))
+
+
+@dataclass(frozen=True)
+class QsaKvPhasePeaks:
+    """Phase-specific QSA KV byte peaks (never credit packed INT8 during dense phases).
+
+    Flash-Next S-Mode sym-INT8 @ 262,144 tokens (12 QSA layers, 1 BF16 MTP head):
+    - ``steady_decode_bytes`` / ``warm_restore_bytes`` / ``handback_bytes``:
+      ``(12,480 + 7,872) * 262,144 = 5,335,154,688 B = 4.969 GiB``
+    - ``cold_prefill_bytes``:
+      ``(24,576 + 7,872) * 262,144 = 8,506,048,512 B = 7.922 GiB``
+    - ``cold_prefill_conversion_peak_bytes`` (1-layer INT8 conversion overlap):
+      ``8,506,048,512 + 1,040 * 262,144 = 8,778,678,272 B = 8.176 GiB``
+    - ``dense_batch_bytes`` (concurrent ``lanes > 1``): ``lanes * 7.922 GiB``
+    - ``savings_vs_bf16_bytes``: ``3,170,893,824 B = 2.953 GiB``
+    """
+
+    context_tokens: int
+    lanes: int
+    sym_int8_active: bool
+    trunk_bf16_bytes_per_token: int
+    trunk_int8_bytes_per_token: int
+    aux_and_draft_bytes_per_token: int
+    steady_decode_bytes_per_token: int
+    cold_prefill_bytes_per_token: int
+    layer_conversion_overlap_bytes_per_token: int
+    steady_decode_bytes: int
+    warm_restore_bytes: int
+    handback_bytes: int
+    cold_prefill_bytes: int
+    cold_prefill_conversion_peak_bytes: int
+    dense_batch_bytes: int
+    savings_vs_bf16_bytes: int
+
+    def bytes_for_phase(self, phase: str) -> int:
+        key = str(phase or "steady_decode").strip().lower().replace("-", "_")
+        if key in {"steady_decode", "decode"}:
+            return self.steady_decode_bytes
+        if key == "warm_restore":
+            return self.warm_restore_bytes
+        if key == "handback":
+            return self.handback_bytes
+        if key == "cold_prefill":
+            return self.cold_prefill_bytes
+        if key in {"conversion", "cold_prefill_conversion"}:
+            return self.cold_prefill_conversion_peak_bytes
+        if key in {"dense_batch", "concurrent", "batched"}:
+            return self.dense_batch_bytes
+        raise ValueError(f"unknown QSA KV memory phase: {phase!r}")
+
+    def phase_admitted(self, phase: str, *, available_kv_bytes: int) -> bool:
+        return self.bytes_for_phase(phase) <= max(0, int(available_kv_bytes))
+
+
+def plan_qsa_kv_phase_peaks(
+    config: dict | None,
+    *,
+    context_tokens: int,
+    lanes: int = 1,
+    compute_mode: Any = "smode_std",
+    kv_mode: Any = "qsa_sym_int8",
+    has_mtp: bool | None = None,
+) -> QsaKvPhasePeaks:
+    """Compute honest phase-specific QSA KV byte peaks for ``config``."""
+    ctx = max(0, int(context_tokens))
+    n_lanes = max(1, int(lanes))
+    geo = _qsa_geometry(config)
+    if geo is None or not isinstance(config, dict):
+        return QsaKvPhasePeaks(
+            context_tokens=ctx,
+            lanes=n_lanes,
+            sym_int8_active=False,
+            trunk_bf16_bytes_per_token=0,
+            trunk_int8_bytes_per_token=0,
+            aux_and_draft_bytes_per_token=0,
+            steady_decode_bytes_per_token=0,
+            cold_prefill_bytes_per_token=0,
+            layer_conversion_overlap_bytes_per_token=0,
+            steady_decode_bytes=0,
+            warm_restore_bytes=0,
+            handback_bytes=0,
+            cold_prefill_bytes=0,
+            cold_prefill_conversion_peak_bytes=0,
+            dense_batch_bytes=0,
+            savings_vs_bf16_bytes=0,
+        )
+    n_qsa, _idx_dim, _ratio, kv_heads, head_dim = geo
+    mode = normalize_compute_mode(compute_mode)
+    resolved_kv = normalize_kv_mode(kv_mode) or "lossless"
+    sym_active = mode != "lossless" and resolved_kv == "qsa_sym_int8" and n_lanes == 1
+    trunk_bf16_pt = int(n_qsa * 2 * kv_heads * head_dim * 2)
+    trunk_int8_pt = int(n_qsa * 2 * kv_heads * (head_dim + 4))
+    aux_pt = qsa_aux_bytes_per_token_from_config(
+        config,
+        has_mtp=has_mtp,
+        compute_mode="lossless",
+        kv_mode="lossless",
+    )
+    steady_pt = (trunk_int8_pt if sym_active else trunk_bf16_pt) + aux_pt
+    cold_pt = trunk_bf16_pt + aux_pt
+    layer_conv_pt = int(2 * kv_heads * (head_dim + 4)) if sym_active else 0
+    steady_total = n_lanes * steady_pt * ctx
+    cold_total = n_lanes * cold_pt * ctx
+    conv_peak = cold_total + layer_conv_pt * ctx
+    dense_batch_total = n_lanes * cold_pt * ctx
+    savings = max(0, cold_total - steady_total)
+    return QsaKvPhasePeaks(
+        context_tokens=ctx,
+        lanes=n_lanes,
+        sym_int8_active=sym_active,
+        trunk_bf16_bytes_per_token=trunk_bf16_pt,
+        trunk_int8_bytes_per_token=trunk_int8_pt,
+        aux_and_draft_bytes_per_token=aux_pt,
+        steady_decode_bytes_per_token=steady_pt,
+        cold_prefill_bytes_per_token=cold_pt,
+        layer_conversion_overlap_bytes_per_token=layer_conv_pt,
+        steady_decode_bytes=steady_total,
+        warm_restore_bytes=steady_total,
+        handback_bytes=steady_total,
+        cold_prefill_bytes=cold_total,
+        cold_prefill_conversion_peak_bytes=conv_peak,
+        dense_batch_bytes=dense_batch_total,
+        savings_vs_bf16_bytes=savings,
+    )
+
+
 def qsa_aux_bytes_per_token_from_config(
     config: dict | None,
     *,
@@ -978,13 +1219,13 @@ def qsa_aux_bytes_per_token_from_config(
 ) -> int:
     """Per-token QSA bookkeeping the KV term does not cover (issue #393).
 
-    Per QSA layer in Lossless: raw indexer keys (idx_dim x bf16) + pooled block
-    keys (idx_dim x bf16 / ratio) + the fp32-transposed pooled mirror
-    (idx_dim x fp32 / ratio). In S-Mode (``smode_std`` / ``smode_extreme``),
-    the pooled-key mirror compresses to rotated INT8 + per-32 FP16 scale and
-    MTP-head KV scales with the S-Mode KV mode (``rot_int8`` / ``rot_k5v4``).
-    Charges MTP-head QSA/KV ONLY when an MTP head is active.
-    Zero for non-QSA families.
+    Per QSA layer in Lossless and sym-INT8 QSA S-Mode (``qsa_sym_int8``):
+    raw indexer keys (idx_dim x bf16) + pooled block keys (idx_dim x bf16 / ratio)
+    + fp32-transposed pooled mirror (idx_dim x fp32 / ratio), plus full-width
+    BF16 MTP draft-head KV (``draft_head_quant="bf16"``). On Flash-Next
+    (12 QSA + 1 MTP, ``idx_dim=128``, ``ratio=4``, ``Hkv=2``, ``D=256``):
+    ``13 * 448 + 2,048 = 7,872 B/tok``.
+    Charges MTP-head QSA/KV ONLY when an MTP head is active. Zero for non-QSA.
     """
     geo = _qsa_geometry(config)
     if geo is None or not isinstance(config, dict):
@@ -992,7 +1233,7 @@ def qsa_aux_bytes_per_token_from_config(
     n_qsa, idx_dim, ratio, kv_heads, head_dim = geo
     mode = normalize_compute_mode(compute_mode)
     resolved_kv = _resolve_effective_kv_mode(compute_mode, kv_mode=kv_mode)
-    if mode == "lossless" and resolved_kv == "lossless":
+    if resolved_kv in ("lossless", "qsa_sym_int8"):
         per_layer = idx_dim * 2 + (idx_dim * 2) // ratio + (idx_dim * 4) // ratio
         kv_factor = 1.0
     else:
@@ -2080,33 +2321,92 @@ def os_headroom_floor_bytes(
     return min(total, DESKTOP_HEADROOM_BYTES)
 
 
+def _resolve_planning_ram_and_wired(
+    total_ram_bytes: int,
+    *,
+    memory_budget_bytes: int | None = None,
+    wired_limit_bytes: int | None = None,
+) -> tuple[int, int | None, bool]:
+    """Return ``(planning_ram, effective_wired, budget_tighter)``.
+
+    Suppresses host ``iogpu.wired_limit_mb`` auto-detection when a tighter
+    ``memory_budget_bytes`` simulates a smaller Mac.
+    """
+    total = max(0, int(total_ram_bytes))
+    budget = (
+        int(memory_budget_bytes)
+        if (memory_budget_bytes is not None and int(memory_budget_bytes) > 0)
+        else None
+    )
+    if budget is not None and budget < total:
+        planning_ram = budget
+        budget_tighter = True
+    else:
+        planning_ram = total
+        budget_tighter = False
+    effective_wired = (
+        0 if (wired_limit_bytes is None and budget_tighter) else wired_limit_bytes
+    )
+    return planning_ram, effective_wired, budget_tighter
+
+
 def _effective_admission_os_floor_bytes(
     total_ram_bytes: int,
     *,
     resident_floor_bytes: int | None = None,
     wired_limit_bytes: int | None = None,
     headless_max: bool = False,
+    explicit_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
+    memory_budget_bytes: int | None = None,
 ) -> int:
-    """Minimum OS/driver headroom enforced by ``admission_envelope_bytes``.
+    """Minimum OS/driver headroom enforced identically by envelope and admission.
 
     Preserves ``os_headroom_floor_bytes`` everywhere (2/4/4 GiB on 8/16/32 GiB;
-    38 GiB desktop headroom on 128+ GiB by default). When a model declares an
-    explicit ``resident_floor_bytes`` above the 128+ GiB desktop default
-    (e.g. a 92+ GiB pack on a 128 GiB Mac), ``engine_envelope_bytes`` already
-    steps only to the 75% share (96 GiB, leaving 32 GiB OS headroom) or at most
-    ``total - system_reserve_bytes(total)`` (112 GiB, leaving 16 GiB OS reserve):
-    honor that contract instead of silently clamping back to 90 GiB.
+    38 GiB desktop headroom on 128+ GiB by default). On >=128 GiB Macs, relaxes
+    desktop headroom to ``system_reserve_bytes(planning_ram)`` (16 GiB) ONLY
+    when:
+    * ``headless_max=True`` (``--memory-limit max``),
+    * an explicit user limit exceeds the untouched desktop default (without a
+      tighter ``memory_budget_bytes`` cap),
+    * Option B raised-wired uplift actively lifts ``usable_engine_bytes`` above
+      the untouched desktop default, or
+    * a model declares ``resident_floor_bytes`` above the base envelope.
+
+    Small-Mac physical floors (<128 GiB) are NEVER relaxed.
     """
-    total = max(0, int(total_ram_bytes))
-    if (
-        not headless_max
-        and resident_floor_bytes is not None
-        and total >= DESKTOP_HEADROOM_MIN_RAM_BYTES
-        and int(resident_floor_bytes)
-        > usable_engine_bytes(total, wired_limit_bytes=wired_limit_bytes)
-    ):
-        return system_reserve_bytes(total)
-    return os_headroom_floor_bytes(total, headless_max=headless_max)
+    planning_ram, effective_wired, budget_tighter = _resolve_planning_ram_and_wired(
+        total_ram_bytes,
+        memory_budget_bytes=memory_budget_bytes,
+        wired_limit_bytes=wired_limit_bytes,
+    )
+    if planning_ram < DESKTOP_HEADROOM_MIN_RAM_BYTES:
+        return os_headroom_floor_bytes(planning_ram, headless_max=headless_max)
+    if headless_max:
+        return system_reserve_bytes(planning_ram)
+    untouched_default = min(
+        _ram_share_bytes(planning_ram),
+        planning_ram - DESKTOP_HEADROOM_BYTES,
+    )
+    explicit = (
+        int(explicit_limit_bytes)
+        if (explicit_limit_bytes is not None and int(explicit_limit_bytes) > 0)
+        else None
+    )
+    if explicit is not None and not budget_tighter:
+        if explicit > untouched_default:
+            return system_reserve_bytes(planning_ram)
+        return os_headroom_floor_bytes(planning_ram, headless_max=False)
+    base_usable = usable_engine_bytes(
+        planning_ram,
+        wired_limit_bytes=effective_wired,
+        allow_raised_wired_uplift=allow_raised_wired_uplift,
+    )
+    if base_usable > untouched_default:
+        return system_reserve_bytes(planning_ram)
+    if resident_floor_bytes is not None and int(resident_floor_bytes) > base_usable:
+        return system_reserve_bytes(planning_ram)
+    return os_headroom_floor_bytes(planning_ram, headless_max=False)
 
 
 def admission_envelope_bytes(
@@ -2115,25 +2415,58 @@ def admission_envelope_bytes(
     resident_floor_bytes: int | None = None,
     wired_limit_bytes: int | None = None,
     headless_max: bool = False,
+    explicit_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
+    memory_budget_bytes: int | None = None,
 ) -> int:
-    """Physical admission ceiling enforcing ``os_headroom_floor_bytes`` on every tier."""
-    total = max(0, int(total_ram_bytes))
-    if total == 0:
+    """Physical admission ceiling enforcing ``_effective_admission_os_floor_bytes`` on every tier."""
+    planning_ram, effective_wired, budget_tighter = _resolve_planning_ram_and_wired(
+        total_ram_bytes,
+        memory_budget_bytes=memory_budget_bytes,
+        wired_limit_bytes=wired_limit_bytes,
+    )
+    if planning_ram == 0:
         return 0
     floor_headroom = _effective_admission_os_floor_bytes(
-        total,
+        total_ram_bytes,
         resident_floor_bytes=resident_floor_bytes,
         wired_limit_bytes=wired_limit_bytes,
         headless_max=headless_max,
+        explicit_limit_bytes=explicit_limit_bytes,
+        allow_raised_wired_uplift=allow_raised_wired_uplift,
+        memory_budget_bytes=memory_budget_bytes,
     )
-    max_safe = max(0, total - floor_headroom)
+    max_safe = max(0, planning_ram - floor_headroom)
+    explicit = (
+        int(explicit_limit_bytes)
+        if (explicit_limit_bytes is not None and int(explicit_limit_bytes) > 0)
+        else None
+    )
     if headless_max:
-        raw = max_engine_bytes(total, wired_limit_bytes=wired_limit_bytes)
+        raw = max_engine_bytes(
+            planning_ram,
+            wired_limit_bytes=effective_wired,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
+        )
+        if explicit is not None:
+            raw = min(raw, explicit)
+    elif explicit is not None:
+        if budget_tighter:
+            envelope = engine_envelope_bytes(
+                planning_ram,
+                resident_floor_bytes=resident_floor_bytes,
+                wired_limit_bytes=effective_wired,
+                allow_raised_wired_uplift=allow_raised_wired_uplift,
+            )
+            raw = min(explicit, envelope)
+        else:
+            raw = explicit
     else:
         raw = engine_envelope_bytes(
-            total,
+            planning_ram,
             resident_floor_bytes=resident_floor_bytes,
-            wired_limit_bytes=wired_limit_bytes,
+            wired_limit_bytes=effective_wired,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
         )
     return min(raw, max_safe)
 
@@ -2342,7 +2675,10 @@ def _ram_share_bytes(total_ram_bytes: int) -> int:
 
 
 def usable_engine_bytes(
-    total_ram_bytes: int, *, wired_limit_bytes: int | None = None
+    total_ram_bytes: int,
+    *,
+    wired_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
 ) -> int:
     """The engine's default allocator envelope for a machine of this size.
 
@@ -2350,24 +2686,42 @@ def usable_engine_bytes(
     ``iogpu.wired_limit_mb`` above the 75% default (for example 28 GiB on a
     32 GiB Mac), honor it up to ``total - wired_limit_os_margin_bytes(total)``
     so the engine is not hard-capped at 75% while still keeping a safe OS margin.
-    Macs from 128 GiB up keep the G5 desktop headroom rule by default.
+    Macs from 128 GiB up keep the G5 desktop headroom rule by default (90 GiB
+    on 128 GiB, 144 GiB on 192 GiB, 192 GiB on 512 GiB). When Option B uplift
+    is active (``allow_raised_wired_uplift=True`` or replay-gated policy ON) and
+    ``iogpu.wired_limit_mb`` is raised above 75% of RAM on >=128 GiB, lift up to
+    ``min(wired_limit, total - system_reserve_bytes(total), AUTO_ENGINE_MAX_BYTES)``.
     """
     total = int(total_ram_bytes)
     usable = _ram_share_bytes(total)
     if total >= DESKTOP_HEADROOM_MIN_RAM_BYTES:
-        return min(usable, total - DESKTOP_HEADROOM_BYTES)
+        desktop_default = min(usable, total - DESKTOP_HEADROOM_BYTES)
+        if not raised_wired_uplift_enabled(allow_raised_wired_uplift):
+            return desktop_default
+        wired = _resolve_wired_limit_bytes(total, wired_limit_bytes)
+        threshold_75 = int(total * ENGINE_RAM_FRACTION)
+        if wired is not None and wired > threshold_75:
+            safe_cap = min(
+                max(0, total - system_reserve_bytes(total)),
+                AUTO_ENGINE_MAX_BYTES,
+            )
+            return max(desktop_default, min(wired, safe_cap))
+        return desktop_default
     wired = _resolve_wired_limit_bytes(total, wired_limit_bytes)
     if wired is not None and wired > usable:
         safe_cap = min(
             max(0, total - wired_limit_os_margin_bytes(total)),
-            ENGINE_RAM_CAP_BYTES,
+            AUTO_ENGINE_MAX_BYTES,
         )
         usable = max(usable, min(wired, safe_cap))
     return usable
 
 
 def max_engine_bytes(
-    total_ram_bytes: int, *, wired_limit_bytes: int | None = None
+    total_ram_bytes: int,
+    *,
+    wired_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
 ) -> int:
     """``--memory-limit max``: everything outside macOS's own reserve, and
     never less than the default (including any user-raised ``iogpu.wired_limit_mb``).
@@ -2382,7 +2736,11 @@ def max_engine_bytes(
     """
     total = int(total_ram_bytes)
     return max(
-        usable_engine_bytes(total, wired_limit_bytes=wired_limit_bytes),
+        usable_engine_bytes(
+            total,
+            wired_limit_bytes=wired_limit_bytes,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
+        ),
         total - system_reserve_bytes(total),
     )
 
@@ -2407,20 +2765,22 @@ def engine_envelope_bytes(
     *,
     resident_floor_bytes: int | None = None,
     wired_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
 ) -> int:
     """The allocator envelope for this machine AND this model.
 
     The 75% rule for every model whose weights sit under it (lifted up to a
     user-raised ``iogpu.wired_limit_mb`` with a safe OS margin on < 128 GiB
-    Macs). A family that declares a resident floor above that rule (Flash-Next
-    on a 96 GB Mac: 77.3 GiB of weights + margin against a 72 GiB envelope) is
-    admitted by the Metal caps on the ground that floor + system reserve fits
-    the machine. The same ground defines its envelope: everything outside the
-    system reserve. Before this rule the caps raised the limit to the bare
-    floor (80.3 GiB) while the planner kept budgeting 72 GiB, so the catalog
-    offered the pack, the planner printed MODEL DOES NOT FIT, and the fixed-M4
-    gate (0.97 of a limit that equals the weights) skipped the compiled verifier
-    on nearly every request.
+    Macs, and on >= 128 GiB Macs when Option B uplift is active). A family that
+    declares a resident floor above that rule (Flash-Next on a 96 GB Mac:
+    77.3 GiB of weights + margin against a 72 GiB envelope) is admitted by the
+    Metal caps on the ground that floor + system reserve fits the machine. The
+    same ground defines its envelope: everything outside the system reserve.
+    Before this rule the caps raised the limit to the bare floor (80.3 GiB)
+    while the planner kept budgeting 72 GiB, so the catalog offered the pack,
+    the planner printed MODEL DOES NOT FIT, and the fixed-M4 gate (0.97 of a
+    limit that equals the weights) skipped the compiled verifier on nearly
+    every request.
 
     Never below the floor; seats whose 75% envelope already covers the
     floor (128 GB and up for Flash-Next) are unchanged.
@@ -2433,7 +2793,11 @@ def engine_envelope_bytes(
     floor into 112 GiB).
     """
     total = int(total_ram_bytes)
-    base = usable_engine_bytes(total, wired_limit_bytes=wired_limit_bytes)
+    base = usable_engine_bytes(
+        total,
+        wired_limit_bytes=wired_limit_bytes,
+        allow_raised_wired_uplift=allow_raised_wired_uplift,
+    )
     floor = max(0, int(resident_floor_bytes or 0))
     if floor <= base:
         return base
@@ -2559,6 +2923,7 @@ class MemoryPlan:
     lanes: int = field(default=1, kw_only=True)
     coarse_draft_vocab_bytes: int = field(default=0, kw_only=True)
     block_drafter_bytes: int = field(default=0, kw_only=True)
+    ple_pinned_metadata_bytes: int = field(default=0, kw_only=True)
     block_drafter_ring_bytes_per_token: int = field(default=0, kw_only=True)
     block_drafter_ring_fixed_bytes: int = field(default=0, kw_only=True)
     block_drafter_tap_transient_bytes: int = field(default=0, kw_only=True)
@@ -2597,6 +2962,8 @@ class MemoryPlan:
                if self.coarse_draft_vocab_bytes else {}),
             **({"block_drafter_bytes": int(self.block_drafter_bytes)}
                if self.block_drafter_bytes else {}),
+            **({"ple_pinned_metadata_bytes": int(self.ple_pinned_metadata_bytes)}
+               if self.ple_pinned_metadata_bytes else {}),
             **({"block_drafter_ring_bytes_per_token": int(self.block_drafter_ring_bytes_per_token)}
                if self.block_drafter_ring_bytes_per_token else {}),
             **({"block_drafter_ring_fixed_bytes": int(self.block_drafter_ring_fixed_bytes)}
@@ -2655,15 +3022,19 @@ def plan_memory(
     turn_reserve_bytes: int = 0,
     tight_turn_reserve_bytes: int | None = None,
     wired_limit_bytes: int | None = None,
+    headless_max: bool = False,
+    explicit_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
     lanes: int = 1,
     coarse_draft_vocab_bytes: int = 0,
     block_drafter_bytes: int = 0,
+    ple_pinned_metadata_bytes: int = 0,
     block_drafter_ring_bytes_per_token: int = 0,
     block_drafter_ring_fixed_bytes: int = 0,
     block_drafter_tap_transient_bytes: int = 0,
     gdn_undo_snapshot_bytes: int = 0,
     include_mtp_history_in_fit: bool = False,
-    enforce_os_headroom_floor: bool = False,
+    enforce_os_headroom_floor: bool | None = None,
 ) -> MemoryPlan:
     """Solve the machine's memory geometry.
 
@@ -2726,11 +3097,19 @@ def plan_memory(
     quant = str(kv_quantization or "off").strip().lower() or "off"
     mode = normalize_compute_mode(compute_mode)
     resolved_kv_mode = _resolve_effective_kv_mode(compute_mode, kv_mode=kv_mode)
-    factor = kv_byte_factor_for_mode(compute_mode, kv_quantization=quant, kv_mode=kv_mode)
-    kv_effective = max(1, int(kv_per_token * factor))
     n_lanes = max(1, int(lanes))
+    if resolved_kv_mode == "qsa_sym_int8" and (mode == "lossless" or n_lanes > 1):
+        # Lossless and concurrent dense QSA batching never credit packed INT8 KV.
+        resolved_kv_mode = "lossless"
+        kv_effective = kv_per_token
+    else:
+        factor = kv_byte_factor_for_mode(
+            compute_mode, kv_quantization=quant, kv_mode=resolved_kv_mode if kv_mode is not None else None
+        )
+        kv_effective = max(1, int(kv_per_token * factor))
     coarse_vocab = max(0, int(coarse_draft_vocab_bytes))
     block_drafter = max(0, int(block_drafter_bytes))
+    ple_pinned_meta = max(0, int(ple_pinned_metadata_bytes))
     gdn_undo = max(0, int(gdn_undo_snapshot_bytes))
 
     total_ram = int(total_ram_bytes)
@@ -2749,41 +3128,94 @@ def plan_memory(
         )
         else wired_limit_bytes
     )
+    resolved_override = usable_bytes_override
+    resolved_explicit = bool(usable_bytes_explicit)
+    if explicit_limit_bytes is not None and int(explicit_limit_bytes) > 0:
+        if resolved_override is None or not resolved_explicit:
+            resolved_override = int(explicit_limit_bytes)
+            resolved_explicit = True
+    has_explicit_override = (
+        resolved_explicit
+        and resolved_override is not None
+        and int(resolved_override) > 0
+    )
     usable_source = "formula"
-    if usable_bytes_override is not None and int(usable_bytes_override) > 0:
+    if resolved_override is not None and int(resolved_override) > 0:
         # The override is the Metal limit the server actually configured,
         # computed from the REAL machine. Under a tighter --memory-budget
         # the formula on the planning RAM must still win, or a simulated
         # 48G seat would inherit the 128G box's 96G envelope. An operator's
         # explicit limit (MTPLX_MEMORY_LIMIT_BYTES) is the engine budget in
-        # both directions, bounded by the machine: issue #443's 96 GB seat
-        # runs a 69.2 GiB pack under an 80G limit that the 72G formula
-        # refused as "does not fit".
-        override = int(usable_bytes_override)
-        envelope = engine_envelope_bytes(
-            planning_ram,
-            resident_floor_bytes=resident_floor_bytes,
-            wired_limit_bytes=effective_wired,
+        # both directions, bounded by the machine and physical OS headroom
+        # floor: issue #443's 96 GB seat runs a 69.2 GiB pack under an 80G
+        # limit that the 72G formula refused as "does not fit".
+        override = int(resolved_override)
+        envelope = (
+            max_engine_bytes(
+                planning_ram,
+                wired_limit_bytes=effective_wired,
+                allow_raised_wired_uplift=allow_raised_wired_uplift,
+            )
+            if headless_max
+            else engine_envelope_bytes(
+                planning_ram,
+                resident_floor_bytes=resident_floor_bytes,
+                wired_limit_bytes=effective_wired,
+                allow_raised_wired_uplift=allow_raised_wired_uplift,
+            )
         )
-        if usable_bytes_explicit and planning_ram >= total_ram:
+        if resolved_explicit and planning_ram >= total_ram:
             usable = min(override, total_ram)
+            if headless_max:
+                usable = min(usable, envelope)
+            usable_source = "metal_limit"
         else:
             usable = min(override, envelope)
-        if usable == override and (usable_bytes_explicit or override < envelope):
-            usable_source = "metal_limit"
+            if headless_max or (
+                usable == override and (resolved_explicit or override < envelope)
+            ):
+                usable_source = "metal_limit"
+    elif headless_max:
+        usable = max_engine_bytes(
+            planning_ram,
+            wired_limit_bytes=effective_wired,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
+        )
+        usable_source = "metal_limit"
     else:
         usable = engine_envelope_bytes(
             planning_ram,
             resident_floor_bytes=resident_floor_bytes,
             wired_limit_bytes=effective_wired,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
         )
-    if enforce_os_headroom_floor:
-        os_floor = os_headroom_floor_bytes(planning_ram)
+    # Enforce the physical OS headroom floor automatically whenever an explicit
+    # limit or headless max is active so startup fit and final plans agree with
+    # admission_envelope_bytes / plan_unified_admission, while preserving legacy
+    # raw allocator semantics on default non-explicit calls unless requested.
+    apply_os_floor = (
+        bool(enforce_os_headroom_floor)
+        if enforce_os_headroom_floor is not None
+        else bool(has_explicit_override or headless_max)
+    )
+    if apply_os_floor:
+        explicit_for_floor = int(resolved_override) if has_explicit_override else None
+        os_floor = _effective_admission_os_floor_bytes(
+            total_ram,
+            resident_floor_bytes=resident_floor_bytes,
+            wired_limit_bytes=wired_limit_bytes,
+            headless_max=headless_max,
+            explicit_limit_bytes=explicit_for_floor,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
+            memory_budget_bytes=budget,
+        )
         usable = min(usable, max(0, planning_ram - os_floor))
     os_headroom = max(0, planning_ram - usable)
     if usable_source == "formula":
         base_usable = usable_engine_bytes(
-            planning_ram, wired_limit_bytes=effective_wired
+            planning_ram,
+            wired_limit_bytes=effective_wired,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
         )
         if usable > base_usable:
             usable_source = "resident_floor"
@@ -2812,7 +3244,7 @@ def plan_memory(
     per_slot_committed_pt = kv_effective + aux_pt + mtp_fit_pt + bd_ring_pt
     per_token = n_lanes * per_slot_committed_pt + transient_pt + kv_copy_pt
     fixed_cache = max(0, int(fixed_cache_bytes))
-    shared_resident = weights + coarse_vocab + block_drafter
+    shared_resident = weights + coarse_vocab + block_drafter + ple_pinned_meta
     per_slot_fixed_total = n_lanes * (fixed_cache + gdn_undo + bd_ring_fixed)
     kv_budget = (
         usable
@@ -3015,6 +3447,7 @@ def plan_memory(
         lanes=n_lanes,
         coarse_draft_vocab_bytes=coarse_vocab,
         block_drafter_bytes=block_drafter,
+        ple_pinned_metadata_bytes=ple_pinned_meta,
         block_drafter_ring_bytes_per_token=bd_ring_pt,
         block_drafter_ring_fixed_bytes=bd_ring_fixed,
         block_drafter_tap_transient_bytes=bd_tap_transient,
@@ -3101,6 +3534,7 @@ def bank_dynamic_ceiling(
         - plan.model_weights_bytes
         - int(getattr(plan, "coarse_draft_vocab_bytes", 0))
         - int(getattr(plan, "block_drafter_bytes", 0))
+        - int(getattr(plan, "ple_pinned_metadata_bytes", 0))
         - reserve
         - max(0, int(working_set_bytes))
     )
@@ -3197,6 +3631,7 @@ class ModelMemoryProfile:
     kv_bytes_per_token_override: int | None = None
     fixed_cache_bytes_override: int | None = None
     block_drafter_bytes: int = 0
+    ple_pinned_metadata_bytes: int = 0
     drafter_path: str | None = None
 
 
@@ -3217,6 +3652,8 @@ def _profile_to_config_and_meta(
         raw_mode = model_profile.compute_mode if compute_mode is None else compute_mode
         mode = normalize_compute_mode(raw_mode)
         raw_kv = model_profile.kv_mode if kv_mode is None else kv_mode
+        if raw_kv is None and mode != "lossless" and normalize_kv_mode(model_profile.kv_layout) == "qsa_sym_int8":
+            raw_kv = "qsa_sym_int8"
         kv_runtime_flag = _extract_kv_quant_runtime_enabled(raw_mode)
         kv_mode_explicit = raw_kv is not None and not _runtime_kv_quant_disabled(raw_kv)
         resolved_kv = _resolve_effective_kv_mode(
@@ -3248,6 +3685,9 @@ def _profile_to_config_and_meta(
             "kv_bytes_per_token_override": model_profile.kv_bytes_per_token_override,
             "fixed_cache_bytes_override": model_profile.fixed_cache_bytes_override,
             "block_drafter_bytes": max(0, int(model_profile.block_drafter_bytes)),
+            "ple_pinned_metadata_bytes": max(
+                0, int(model_profile.ple_pinned_metadata_bytes)
+            ),
             "drafter_path": model_profile.drafter_path,
         }
         return dict(model_profile.config), weights, meta
@@ -3281,6 +3721,8 @@ def _profile_to_config_and_meta(
                 if _runtime_kv_quant_disabled(profile_dict)
                 else profile_dict.get("kv_mode")
             )
+            if raw_kv is None and mode != "lossless" and normalize_kv_mode(profile_dict.get("kv_layout")) == "qsa_sym_int8":
+                raw_kv = "qsa_sym_int8"
         else:
             raw_kv = kv_mode
         kv_mode_explicit = raw_kv is not None and not _runtime_kv_quant_disabled(raw_kv)
@@ -3321,6 +3763,9 @@ def _profile_to_config_and_meta(
             "kv_bytes_per_token_override": profile_dict.get("kv_bytes_per_token_override"),
             "fixed_cache_bytes_override": profile_dict.get("fixed_cache_bytes_override"),
             "block_drafter_bytes": max(0, int(profile_dict.get("block_drafter_bytes") or 0)),
+            "ple_pinned_metadata_bytes": max(
+                0, int(profile_dict.get("ple_pinned_metadata_bytes") or 0)
+            ),
             "drafter_path": profile_dict.get("drafter_path"),
         }
         return profile_dict, weights, meta
@@ -3369,6 +3814,8 @@ def _profile_to_config_and_meta(
             else str(kv_layout_attr)
         )
         raw_kv = getattr(model_profile, "kv_mode", None) if kv_mode is None else kv_mode
+        if raw_kv is None and mode != "lossless" and normalize_kv_mode(kv_layout_str) == "qsa_sym_int8":
+            raw_kv = "qsa_sym_int8"
         kv_runtime_flag = _extract_kv_quant_runtime_enabled(raw_mode)
         kv_mode_explicit = raw_kv is not None and not _runtime_kv_quant_disabled(raw_kv)
         resolved_kv = _resolve_effective_kv_mode(
@@ -3401,6 +3848,9 @@ def _profile_to_config_and_meta(
             "kv_bytes_per_token_override": None,
             "fixed_cache_bytes_override": None,
             "block_drafter_bytes": max(0, int(getattr(model_profile, "block_drafter_bytes", 0) or 0)),
+            "ple_pinned_metadata_bytes": max(
+                0, int(getattr(model_profile, "ple_pinned_metadata_bytes", 0) or 0)
+            ),
             "drafter_path": getattr(model_profile, "drafter_path", None),
         }
         return cfg, weights, meta
@@ -3460,7 +3910,18 @@ class UnifiedAdmissionBudget:
     cow_tail_pages: int
     is_qsa: bool
     block_drafter_bytes: int = field(default=0, kw_only=True)
+    ple_pinned_metadata_bytes: int = field(default=0, kw_only=True)
     block_drafter_ring_bytes: int = field(default=0, kw_only=True)
+
+    @property
+    def fixed_commitments_bytes(self) -> int:
+        """One-time shared resident commitments charged once across all lanes."""
+        return (
+            self.resident_weights_bytes
+            + self.coarse_draft_vocab_bytes
+            + self.block_drafter_bytes
+            + self.ple_pinned_metadata_bytes
+        )
 
     @property
     def committed_aux_bytes(self) -> int:
@@ -3473,9 +3934,7 @@ class UnifiedAdmissionBudget:
     @property
     def total_projected_peak_bytes(self) -> int:
         return (
-            self.resident_weights_bytes
-            + self.coarse_draft_vocab_bytes
-            + self.block_drafter_bytes
+            self.fixed_commitments_bytes
             + self.block_drafter_ring_bytes
             + self.committed_kv_bytes
             + self.committed_aux_bytes
@@ -3535,6 +3994,8 @@ class UnifiedAdmissionBudget:
             "coarse_draft_vocab_bytes": self.coarse_draft_vocab_bytes,
             **({"block_drafter_bytes": self.block_drafter_bytes}
                if self.block_drafter_bytes else {}),
+            **({"ple_pinned_metadata_bytes": self.ple_pinned_metadata_bytes}
+               if self.ple_pinned_metadata_bytes else {}),
             **({"block_drafter_ring_bytes": self.block_drafter_ring_bytes}
                if self.block_drafter_ring_bytes else {}),
             "committed_kv_bytes": self.committed_kv_bytes,
@@ -3571,12 +4032,17 @@ def plan_unified_admission(
     wired_limit_bytes: int | None = None,
     resident_floor_bytes: int | None = None,
     headless_max: bool = False,
+    explicit_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
+    memory_budget_bytes: int | None = None,
     include_coarse_draft_vocab: bool | None = None,
     coarse_draft_vocab_bits: int | None = None,
     include_gdn_undo_snapshot: bool | None = None,
     fused_qsa_sparse_flash: bool | None = None,
     sparse_crossover_tokens: int | None = None,
     block_drafter_bytes: int | None = None,
+    ple_pinned_metadata_bytes: int | None = None,
+    phase: str = "steady_decode",
     drafter_path: str | os.PathLike[str] | None = None,
     drafter_spec: Any | None = None,
     include_block_drafter_ring: bool = True,
@@ -3589,6 +4055,11 @@ def plan_unified_admission(
         kv_mode=kv_mode,
     )
     total_ram = max(0, int(total_ram_bytes))
+    planning_ram, _effective_wired, _budget_tighter = _resolve_planning_ram_and_wired(
+        total_ram,
+        memory_budget_bytes=memory_budget_bytes,
+        wired_limit_bytes=wired_limit_bytes,
+    )
     n_lanes = max(1, int(lanes))
     ctx = max(0, int(context_len))
     mode = meta["compute_mode"]
@@ -3599,8 +4070,11 @@ def plan_unified_admission(
         resident_floor_bytes=resident_floor_bytes,
         wired_limit_bytes=wired_limit_bytes,
         headless_max=headless_max,
+        explicit_limit_bytes=explicit_limit_bytes,
+        allow_raised_wired_uplift=allow_raised_wired_uplift,
+        memory_budget_bytes=memory_budget_bytes,
     )
-    os_headroom = max(0, total_ram - usable)
+    os_headroom = max(0, planning_ram - usable)
 
     kv_raw = (
         int(meta["kv_bytes_per_token_override"])
@@ -3609,21 +4083,36 @@ def plan_unified_admission(
     )
     is_qsa = _qsa_geometry(config) is not None
     is_nemochonk = _is_nemochonk_config(config)
-    # QSA models disable runtime KV quantization (runtime allocates full
-    # BF16/FP16 KV rather than TieredRotKVCache), and Mistral 5 Nano already
-    # accounts for native FP8 DSA KV directly in kv_raw (5,280 B/tok).
-    # Charge honest kv_raw unless a caller explicitly overrides kv_mode.
+    phase_norm = str(phase or "steady_decode").strip().lower().replace("-", "_")
+    # QSA models disable runtime tiered rot8 KV quantization unless the
+    # caller explicitly activates sym-INT8 QSA KV in S-Mode solo lanes.
+    # Never credit packed INT8 bytes during Lossless, cold dense prefill,
+    # layer-wise conversion overlap, or dense concurrent batching (lanes > 1).
+    # Mistral 5 Nano already accounts for native FP8 DSA KV in kv_raw (5,280 B/tok).
     effective_kv_mode = resolved_kv_mode
-    if (
+    qsa_conversion_overlap_bytes = 0
+    if is_qsa and effective_kv_mode == "qsa_sym_int8":
+        if mode == "lossless" or n_lanes > 1 or phase_norm in {"cold_prefill", "dense_batch", "concurrent", "batched"}:
+            effective_kv_mode = "lossless"
+        elif phase_norm in {"conversion", "cold_prefill_conversion"}:
+            geo = _qsa_geometry(config)
+            if geo is not None:
+                _n_qsa, _idx_d, _rat, _kv_h, _hd = geo
+                qsa_conversion_overlap_bytes = int(2 * _kv_h * (_hd + 4) * ctx)
+            effective_kv_mode = "lossless"
+    elif (
         (is_qsa or is_nemochonk or meta.get("kv_quant_runtime_enabled") is False)
         and not meta.get("kv_mode_explicit", False)
         and meta.get("kv_quant_runtime_enabled") is not True
     ):
         effective_kv_mode = "lossless"
-    kv_effective = max(
-        1,
-        int(kv_raw * kv_byte_factor_for_mode(mode, kv_mode=effective_kv_mode)),
-    )
+    if is_qsa and effective_kv_mode == "qsa_sym_int8":
+        kv_effective = max(1, qsa_sym_int8_kv_bytes_per_token_from_config(config))
+    else:
+        kv_effective = max(
+            1,
+            int(kv_raw * kv_byte_factor_for_mode(mode, kv_mode=effective_kv_mode)),
+        )
     qsa_aux_pt = qsa_aux_bytes_per_token_from_config(
         config,
         has_mtp=meta["has_mtp"],
@@ -3733,14 +4222,17 @@ def plan_unified_admission(
         if sparse_crossover_tokens is None
         else sparse_crossover_tokens
     )
-    transient_peak = family_transient_peak_bytes(
-        config,
-        model_weights_bytes=weights,
-        context_tokens=ctx,
-        chunk_size=chunk_size,
-        lanes=n_lanes,
-        fused_qsa_sparse_flash=use_fused_qsa,
-        sparse_crossover_tokens=resolved_sparse_crossover,
+    transient_peak = (
+        family_transient_peak_bytes(
+            config,
+            model_weights_bytes=weights,
+            context_tokens=ctx,
+            chunk_size=chunk_size,
+            lanes=n_lanes,
+            fused_qsa_sparse_flash=use_fused_qsa,
+            sparse_crossover_tokens=resolved_sparse_crossover,
+        )
+        + qsa_conversion_overlap_bytes
     )
 
     total_kv = n_lanes * per_slot_kv
@@ -3752,6 +4244,14 @@ def plan_unified_admission(
 
     resolved_drafter_path = (
         drafter_path if drafter_path is not None else meta.get("drafter_path")
+    )
+    resolved_ple_pin_bytes = max(
+        0,
+        int(
+            meta.get("ple_pinned_metadata_bytes", 0)
+            if ple_pinned_metadata_bytes is None
+            else ple_pinned_metadata_bytes
+        ),
     )
     if block_drafter_bytes is not None:
         resolved_bd_bytes = max(0, int(block_drafter_bytes))
@@ -3802,6 +4302,7 @@ def plan_unified_admission(
         weights
         + coarse_vocab_bytes
         + resolved_bd_bytes
+        + resolved_ple_pin_bytes
         + total_bd_ring
         + total_kv
         + total_gdn
@@ -3816,6 +4317,9 @@ def plan_unified_admission(
         resident_floor_bytes=resident_floor_bytes,
         wired_limit_bytes=wired_limit_bytes,
         headless_max=headless_max,
+        explicit_limit_bytes=explicit_limit_bytes,
+        allow_raised_wired_uplift=allow_raised_wired_uplift,
+        memory_budget_bytes=memory_budget_bytes,
     )
     admitted = (
         weights > 0
@@ -3857,8 +4361,21 @@ def plan_unified_admission(
         cow_tail_pages=cow_pages,
         is_qsa=is_qsa,
         block_drafter_bytes=resolved_bd_bytes,
+        ple_pinned_metadata_bytes=resolved_ple_pin_bytes,
         block_drafter_ring_bytes=total_bd_ring,
     )
+
+
+def _ram_tier_max_lanes(ram_gb: float) -> int:
+    """Keep 8-32 GB Macs conservative while allowing 64-512 GB Macs up to 32..64 lanes."""
+    gb = float(ram_gb)
+    if gb <= 16.0:
+        return 8
+    if gb <= 32.0:
+        return 16
+    if gb <= 64.0:
+        return 32
+    return MAX_CONCURRENT_LANES
 
 
 def recommended_max_lanes(
@@ -3874,22 +4391,28 @@ def recommended_max_lanes(
     wired_limit_bytes: int | None = None,
     resident_floor_bytes: int | None = None,
     headless_max: bool = False,
+    explicit_limit_bytes: int | None = None,
+    allow_raised_wired_uplift: bool | None = None,
+    memory_budget_bytes: int | None = None,
     include_coarse_draft_vocab: bool | None = None,
     coarse_draft_vocab_bits: int | None = None,
     include_gdn_undo_snapshot: bool | None = None,
     fused_qsa_sparse_flash: bool | None = None,
     sparse_crossover_tokens: int | None = None,
+    block_drafter_bytes: int | None = None,
+    ple_pinned_metadata_bytes: int | None = None,
 ) -> int:
     """Planner-priced maximum concurrent lanes for Wave 2 batching (T8).
 
-    Charges immutable resident weights and coarse draft vocab ONCE, scales
-    per-slot KV + GDN + QSA + MTP history + GDN undo snapshot + COW tail across
-    lanes, enforces the OS/driver headroom floor, and returns the largest lane
-    count in ``[0, max_lanes_cap]`` whose projected peak fits ``usable_engine_bytes``.
+    Charges immutable resident weights, coarse draft vocab, active block
+    drafter, and pinned PLE metadata ONCE, scales per-slot KV + GDN + QSA +
+    MTP history + GDN undo snapshot + COW tail across lanes, enforces the
+    OS/driver headroom floor, and returns the largest lane count in
+    ``[0, max_lanes_cap]`` whose projected peak fits ``usable_engine_bytes``.
     Returns ``0`` when even a single lane does not fit.
     """
     total_ram = int(float(ram_gb) * GIB)
-    cap = max(1, min(MAX_CONCURRENT_LANES, int(max_lanes_cap)))
+    cap = max(1, min(MAX_CONCURRENT_LANES, int(max_lanes_cap), _ram_tier_max_lanes(float(ram_gb))))
     resolved_fused_qsa = fused_qsa_sparse_flash
     if (
         resolved_fused_qsa is None
@@ -3912,11 +4435,16 @@ def recommended_max_lanes(
             wired_limit_bytes=wired_limit_bytes,
             resident_floor_bytes=resident_floor_bytes,
             headless_max=headless_max,
+            explicit_limit_bytes=explicit_limit_bytes,
+            allow_raised_wired_uplift=allow_raised_wired_uplift,
+            memory_budget_bytes=memory_budget_bytes,
             include_coarse_draft_vocab=include_coarse_draft_vocab,
             coarse_draft_vocab_bits=coarse_draft_vocab_bits,
             include_gdn_undo_snapshot=include_gdn_undo_snapshot,
             fused_qsa_sparse_flash=resolved_fused_qsa,
             sparse_crossover_tokens=sparse_crossover_tokens,
+            block_drafter_bytes=block_drafter_bytes,
+            ple_pinned_metadata_bytes=ple_pinned_metadata_bytes,
         )
         if not budget.admitted:
             break

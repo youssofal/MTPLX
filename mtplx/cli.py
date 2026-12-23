@@ -212,6 +212,7 @@ ADVANCED_COMMANDS = {
         ("model architectures", "Architecture support matrix"),
         ("model qa-architectures", "Synthetic MTP architecture compatibility QA"),
         ("model publish-check", "Staging readiness check"),
+        ("optimize-ngram", "Build an optional interleaved SSD n-gram row cache"),
         ("profiles", "List MTPLX runtime profiles"),
         ("setup", "Prepare config and the model cache"),
         ("init", "Initialize MTPLX user config without importing MLX"),
@@ -891,17 +892,20 @@ def _add_fan_mode_args(
     max_help: str,
     concise: bool = False,
     max_full_help: str | None = None,
+    server: bool = False,
 ) -> None:
+    """``server`` commands run long work, so without a choice they get Smart, like the app."""
     group = parser.add_mutually_exclusive_group()
     fan_full_help = (
-        "Fan policy: default (macOS), smart (boost during decode), max, or overdrive."
+        "Fan policy: smart (silent for short answers, full speed for long work), "
+        "default (Apple's curve), or max." + (" Smart when not set." if server else "")
     )
     _add_concise_argument(
         group,
         "--fan-mode",
         choices=_CLI_FAN_MODE_CHOICES,
-        default="default",
-        help="Fan policy: default, smart, max, or overdrive." if concise else fan_full_help,
+        default=None if server else "default",
+        help="Fan policy: smart, default or max." if concise else fan_full_help,
         full_help=fan_full_help if concise else None,
     )
     _add_concise_argument(
@@ -1398,6 +1402,12 @@ def cmd_gc_public(args: argparse.Namespace) -> int:
     return handler(args)
 
 
+def cmd_optimize_ngram_public(args: argparse.Namespace) -> int:
+    from .commands.public import cmd_optimize_ngram_public as handler
+
+    return handler(args)
+
+
 def cmd_settings_public(args: argparse.Namespace) -> int:
     from .commands.public import cmd_settings_public as handler
 
@@ -1531,12 +1541,16 @@ def _normalize_s_mode_argv(raw_args: list[str]) -> list[str]:
         if token == "--":
             out.extend(raw_args[idx:])
             break
-        if token in ("--s-mode", "--shit-mode"):
+        if token in ("--s-mode", "--smode", "--shit-mode"):
             if idx + 1 < total and raw_args[idx + 1].strip().lower() in _S_MODE_VALUE_LITERALS:
                 out.append(f"--s-mode={raw_args[idx + 1]}")
                 idx += 2
                 continue
             out.append("--s-mode=smode_std")
+            idx += 1
+            continue
+        if token.startswith("--smode="):
+            out.append(f"--s-mode={token[len('--smode='):]}")
             idx += 1
             continue
         if token.startswith("--shit-mode="):
@@ -1568,6 +1582,7 @@ def _add_compute_mode_args(
         _add_advanced_argument(
             target,
             "--s-mode",
+            "--smode",
             "--shit-mode",
             dest="s_mode",
             nargs="?",
@@ -1581,6 +1596,7 @@ def _add_compute_mode_args(
         _add_concise_argument(
             target,
             "--s-mode",
+            "--smode",
             "--shit-mode",
             dest="s_mode",
             nargs="?",
@@ -1674,8 +1690,8 @@ def _build_cli_runtime_receipt_fields(
         resolved_spec_active = "mtp" if mode == ComputeMode.LOSSLESS else "auto"
         try:
             from pathlib import Path as _Path
+            from .drafter_choice import choose_drafter
             from .model_updates import _detect_optional_drafter_family, optional_drafter_status
-            from .nax_detect import auto_prefers_embedded_mtp, lossless_default_dflash2_eligible
 
             model_str = str(model or "").strip()
             model_path = _Path(model_str).expanduser() if model_str else _Path(".")
@@ -1683,18 +1699,13 @@ def _build_cli_runtime_receipt_fields(
                 model_path if model_path.is_dir() else _Path("."),
                 repo_id=model_str if "/" in model_str else None,
             )
-            if mode != ComputeMode.LOSSLESS:
-                if auto_prefers_embedded_mtp(fam):
-                    resolved_spec_active = "mtp"
-            elif fam in {"qwen4_moe", "inkling2_loop", "nemochonk"} and (
-                lossless_default_dflash2_eligible(fam)
+            choice = choose_drafter(fam, s_mode=mode != ComputeMode.LOSSLESS)
+            resolved_spec_active = "mtp"
+            if choice.uses_block and (
+                not model_path.is_dir()
+                or (optional_drafter_status(model_path) or {}).get("installed")
             ):
-                if model_path.is_dir():
-                    d_status = optional_drafter_status(model_path, check_hf_cache=True)
-                    if d_status and d_status.get("installed"):
-                        resolved_spec_active = "block-drafter"
-                else:
-                    resolved_spec_active = "block-drafter"
+                resolved_spec_active = "block-drafter"
         except Exception:
             pass
     smode_rt = default_smode_runtime(
@@ -3684,6 +3695,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_batching_args(start_server_group, advanced=True)
     _add_fan_mode_args(
         start_server_group,
+        server=True,
         max_help="Alias for --fan-mode max (Sustained Max).",
         concise=True,
         max_full_help="Alias for --fan-mode max (Sustained Max with sustained profile).",
@@ -4043,6 +4055,57 @@ def build_parser() -> argparse.ArgumentParser:
     )
     gc_p.set_defaults(func=cmd_gc_public)
 
+    optimize_ngram_p = sub.add_parser(
+        "optimize-ngram",
+        help="Build an optional bit-exact interleaved SSD cache for an n-gram table",
+        description=(
+            "Build an optional local interleaved n-gram row cache so SSD PLE "
+            "lookups read weights, scales, and biases in one IO span. "
+            "The original model pack stays untouched; caches stored in "
+            "MTPLX_NGRAM_CACHE_DIR or ~/.mtplx/ngram-cache are auto-discovered "
+            "by MTPLX (remove the cache file to revert)."
+        ),
+    )
+    optimize_ngram_p.add_argument(
+        "source",
+        metavar="MODEL_OR_NGRAM_PATH",
+        help="Path to a model directory or ngram-table.safetensors file.",
+    )
+    optimize_ngram_p.add_argument(
+        "--out",
+        "-o",
+        metavar="CACHE_DIR_OR_FILE",
+        default=None,
+        help=(
+            "External cache directory or .safetensors file path for the derived "
+            "interleaved cache (default: MTPLX_NGRAM_CACHE_DIR or "
+            "~/.mtplx/ngram-cache). Must be outside the model directory."
+        ),
+    )
+    optimize_ngram_p.add_argument(
+        "--chunk-rows",
+        type=_positive_int,
+        default=262144,
+        help="Rows processed per bounded-memory chunk (default: 262144).",
+    )
+    optimize_ngram_p.add_argument(
+        "--min-free-gib",
+        type=float,
+        default=60.0,
+        help="Minimum free disk space in GiB required on the output volume (default: 60).",
+    )
+    optimize_ngram_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate source, destination, and disk preflight without writing files.",
+    )
+    optimize_ngram_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON.",
+    )
+    optimize_ngram_p.set_defaults(func=cmd_optimize_ngram_public)
+
     settings_p = sub.add_parser(
         "settings",
         help="Read or change live MTPLX server settings",
@@ -4321,6 +4384,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_fan_mode_args(
         quickstart_server_p,
+        server=True,
         max_help=(
             "Compatibility alias for --fan-mode max for the server lifetime; "
             "combined with the sustained profile this is Sustained Max"
@@ -5819,6 +5883,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_batching_args(serve_server_group, advanced=True)
     _add_fan_mode_args(
         serve_server_group,
+        server=True,
         max_help="Alias for --fan-mode max for the server lifetime.",
         concise=True,
     )
@@ -7447,7 +7512,10 @@ def main(argv: list[str] | None = None) -> int:
     with _json_parse_errors_context(_has_json_flag_token(raw_args)):
         args = parser.parse_args(raw_args)
     from .config import apply_user_config
+    from .system_trust import use_system_trust_store
 
+    # Before any command opens a connection: a client keeps the certificates it started with.
+    use_system_trust_store()
     try:
         apply_user_config(args)
         return int(args.func(args))

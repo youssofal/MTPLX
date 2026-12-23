@@ -17,6 +17,7 @@ import pytest
 from mtplx.compile_state import compiled_step_body
 from mtplx.kernels import hc_verify_read
 from mtplx.models.qwen4_exp import GatedResidual
+from tests.metal_source import module_source
 
 pytestmark = pytest.mark.skipif(
     not mx.metal.is_available(), reason="the kernels are Metal kernels"
@@ -616,7 +617,7 @@ def test_the_projections_call_the_installed_library_template():
     assert source is not None, reason
     assert "struct GemvWide" in source and "static METAL_FUNC void run(" in source
     assert "gemv_wide_do_axpby" not in source  # the bias branch is fixed off
-    module_text = open(hc_verify_read.__file__).read()
+    module_text = module_source(hc_verify_read.__file__)
     assert "simd_shuffle_down" not in module_text
     assert "GemvWide<T, NV, KL_DOWN>::run(" in module_text
 
@@ -748,26 +749,24 @@ def test_the_rehearsal_architecture_is_what_mlx_reports_when_set():
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
-def test_probe_case_tests_real_full_width_parent_and_extend_declines_above_15(dtype):
-    """Item 4: _probe_case always compares against the real full-width stock parent
-    (never sliced GemvWide), and extend() declines widths > 15 where MLX runs Steel GEMM."""
-    assert hc_verify_read.MAX_ROWS == 16
-    assert hc_verify_read.EAGER_MAX_ROWS == 16
+def test_probe_case_tests_real_full_width_parent_and_extend_declines_above_64(dtype):
+    """_probe_case always compares against the real full-width stock parent
+    (never sliced GemvWide), accepts widths through 64 (GemvWide <=15, wide
+    tiled matmul 16..64), and extend() declines widths > 64."""
+    assert hc_verify_read.MAX_ROWS == 64
+    assert hc_verify_read.EAGER_MAX_ROWS == 64
+    assert hc_verify_read._COMPILED_WIDE_GEMV_MAX_ROWS == 64
+    assert hc_verify_read._GEMV_WIDE_MAX_ROWS == 15
 
     reader = _residual(dtype=dtype, seed=41)
     mixer = _residual(dtype=dtype, combine=False, seed=42)
 
-    # At rows <= 15, _probe_case passes bit-exact against real full-width stock parent.
-    assert hc_verify_read._probe_case(
-        reader, 15, True, 41, context=hc_verify_read.EAGER_VERIFY
-    ) is None
-
-    # At rows=32, MLX runs tiled Steel GEMM instead of GemvWide, so the honest full-width
-    # _probe_case detects the discrepancy rather than passing against a sliced parent.
-    mismatch = hc_verify_read._probe_case(
-        reader, 32, True, 41, context=hc_verify_read.EAGER_VERIFY
-    )
-    assert mismatch is not None and "differs from the stock chain" in mismatch
+    # At rows <= 15 (GemvWide) and rows in 16..64 (wide tiled matmul), _probe_case
+    # passes bit-exact against real full-width stock parent.
+    for width in (15, 16, 32, 64):
+        assert hc_verify_read._probe_case(
+            reader, width, True, 41, context=hc_verify_read.EAGER_VERIFY
+        ) is None
 
     from mtplx.nax_detect import gpu_architecture
 
@@ -778,7 +777,9 @@ def test_probe_case_tests_real_full_width_parent_and_extend_declines_above_15(dt
         )
         rep = hc_verify_read.install(fake_model, rows=(4,))
         assert rep["installed"] is True, rep
-        ext = hc_verify_read.extend(fake_model, (8, 12, 15, 16, 32), hc_verify_read.EAGER_VERIFY)
-        assert ext["added"] == [8, 12, 15], ext
-        assert set(ext["declined"]) == {16, 32}, ext
+        ext = hc_verify_read.extend(
+            fake_model, (8, 12, 15, 16, 32, 64, 65), hc_verify_read.EAGER_VERIFY
+        )
+        assert ext["added"] == [8, 12, 15, 16, 32, 64], ext
+        assert set(ext["declined"]) == {65}, ext
 

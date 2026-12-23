@@ -212,16 +212,8 @@ def test_nemochonk_packaging_registration(tmp_path: Path) -> None:
     for shader in NEMOCHONK_SHADERS:
         assert shader in cmake_txt, f"{shader} not registered in native/CMakeLists.txt"
 
-    # 3. setup.py BuildPyWithV3Shaders requires and stages all 4 nemochonk_*.metal shaders
-    setup_txt = (REPO_ROOT / "setup.py").read_text(encoding="utf-8")
-    for shader in NEMOCHONK_SHADERS:
-        assert shader in setup_txt, f"{shader} not in setup.py _REQUIRED_V3_SHADERS"
+    # 3. Every wheel carries them: tests/test_metal_files.py builds one and compares it with the tree.
 
-    # Simulate BuildPyWithV3Shaders staging into build_lib
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("_test_setup_mod", REPO_ROOT / "setup.py")
-    assert spec is not None and spec.loader is not None
     # Verify shader_path() resolution from all 4 wrappers
     for mod, expected in (
         (nc_gdp, "nemochonk_gdp.metal"),
@@ -1192,11 +1184,9 @@ def test_lm_head_f32_and_class_b_lossless_shortlist(dtype: mx.Dtype) -> None:
     logits_m9_simd = nc_lm.lm_head_f32(x9_cmp, w_cmp, use_mpp=False, force_tiled=True)
     mx.eval(logits_m1, logits_m9, logits_m9_mpp, logits_m9_simd)
     rc_lm = nc_lm.route_counters()
-    expect_auto_tiled = nax_detect.nax_available() or dtype == mx.float16
-    assert rc_lm["lm_head_f32_decode"] == (1 if expect_auto_tiled else 2)
-    assert (rc_lm["lm_head_f32_tiled_mpp"] + rc_lm["lm_head_f32_tiled_simd"]) == (
-        3 if expect_auto_tiled else 2
-    )
+    # 64 outputs are a single tile, so nine rows stay on the direct kernel unless told otherwise.
+    assert rc_lm["lm_head_f32_decode"] == 2
+    assert rc_lm["lm_head_f32_tiled_mpp"] + rc_lm["lm_head_f32_tiled_simd"] == 2
     assert float(logits_m1[0, 0]) == 1.0001220703125 and float(logits_m1[0, 1]) == 1.0
     assert float(mx.max(mx.abs(logits_m9 - logits_m1))) == 0.0
     assert np.all(np.argmax(np.array(logits_m9), axis=-1) == 0)

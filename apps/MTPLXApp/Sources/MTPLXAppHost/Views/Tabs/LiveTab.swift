@@ -214,7 +214,7 @@ private struct LiveHeroInputs: Equatable {
     }
 }
 
-private struct LiveHero: View {
+struct LiveHero: View {
     private let backend: MTPLXBackendStore
     let availableWidth: CGFloat
     @StateObject private var inputs: BackendProjection<LiveHeroInputs>
@@ -241,9 +241,13 @@ private struct LiveHero: View {
 
     @ViewBuilder
     private func heroSection(availableWidth: CGFloat) -> some View {
-        let hasRealRequest = backend.observedCompletionCount > 0
-        let decodeSummary = DecodeChartSummary(rolling: hasRealRequest ? backend.rolling : nil)
-        let stickyMax = decodeSummary.allTimeMax
+        let heroInfo = HeroDecodeCaption(
+            headlineDecode: backend.headlineDecode,
+            isLiveDecode: backend.headlineDecode.isLive && backend.inFlight.contains { $0.hasDecodeProgress },
+            hasRealRequest: backend.observedCompletionCount > 0,
+            rolling: backend.rolling
+        )
+        let stickyMax = heroInfo.allTimeMax ?? 0
         // The fastest decode seen picks the dial face, so the face fits
         // this Mac and holds still while the needle moves.
         let mode = currentMode(decodePeak: max(stickyMax, liveDecodePeak))
@@ -254,12 +258,7 @@ private struct LiveHero: View {
         VStack(spacing: 14) {
             GaugeView(
                 mode: mode,
-                // Pass the raw sticky max in the same units as the
-                // mode's axis. GaugeView maps it through the same log
-                // arcFraction it uses for the fill so the tick stays
-                // pinned to the right number, not a percent.
-                stickyMax: scaledStickyMax(stickyMax, mode: mode),
-                ceiling: 1.0,
+                stickyMax: stickyMax,
                 motionEnabled: motionEnabled,
                 borderTint: fanBoostVisible ? Brand.coolChrome : nil,
                 diameter: diameter,
@@ -272,7 +271,9 @@ private struct LiveHero: View {
                 }
             }
 
-            heroCaption(mode: mode)
+            if mode.showsTicks {
+                heroCaption(mode: mode, info: heroInfo)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 8)
@@ -294,66 +295,50 @@ private struct LiveHero: View {
         return MTPLXFanMode.normalized(backend.currentFanMode) == .max
     }
 
-    @ViewBuilder
-    private func heroCaption(mode: GaugeMode) -> some View {
-        if case .prefill = mode, let prefill = currentPrefill() {
-            VStack(spacing: 4) {
-                HStack(spacing: 6) {
-                    Image(systemName: cacheSymbol(for: prefill))
+    private func heroCaption(mode: GaugeMode, info: HeroDecodeCaption) -> some View {
+        VStack(spacing: 4) {
+            // The decode record keeps its own line across both dial modes.
+            HStack(spacing: 6) {
+                if let max = info.allTimeMax {
+                    Image(systemName: "bolt.fill")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(Brand.warning)
-                    Text(prefillTokenCaption(prefill))
+                    Text(tr("ALL-TIME MAX %@ TPS", Format.tps(max)))
                         .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                        .tracking(1)
-                        .foregroundStyle(Brand.textHighlight.opacity(0.75))
+                        .tracking(2)
+                        .chromeText()
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
                 }
-                // Why this prompt is read again, said while the wait happens.
-                if let reread = prefill.reread, reread.explainsAReread {
-                    RereadExplanationText(
-                        reread: reread,
-                        ssd: SSDLowDiskNotice.from(backend.health?.ssdSessionCache)
-                    )
-                    .multilineTextAlignment(.center)
-                }
             }
-        } else if case .tps = mode {
-            // Same warm-up gate as `currentMode()` - don't show the
-            // ALL-TIME MAX badge until a real user request has landed,
-            // or the first thing the user sees is a misleading "30.9 TPS
-            // max" from the model's warm-up snapshot.
-            let hasRealRequest = backend.observedCompletionCount > 0
-            let isLiveDecode = backend.headlineDecode.isLive
-                && backend.inFlight.contains { $0.hasDecodeProgress }
-            let heroInfo = HeroDecodeCaption(
-                headlineDecode: backend.headlineDecode,
-                isLiveDecode: isLiveDecode,
-                hasRealRequest: hasRealRequest,
-                rolling: backend.rolling
-            )
-            VStack(spacing: 6) {
-                if let statusSubtitle = heroInfo.statusSubtitle {
-                    Text(statusSubtitle)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .tracking(0.8)
-                        .foregroundStyle(Brand.textHighlight.opacity(0.68))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                }
-                if let max = heroInfo.allTimeMax {
-                    HStack(spacing: 6) {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(Brand.warning)
-                        Text(tr("ALL-TIME MAX %@ TPS", Format.tps(max)))
-                            .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                            .tracking(2)
-                            .chromeText()
+            .frame(height: 16)
+
+            if case .prefill = mode, let prefill = currentPrefill() {
+                ScrollView {
+                    VStack(spacing: 4) {
+                        PrefillTokenCaption(state: prefill)
+                        if let reread = prefill.reread, reread.explainsAReread {
+                            RereadExplanationText(
+                                reread: reread,
+                                ssd: SSDLowDiskNotice.from(backend.health?.ssdSessionCache)
+                            )
+                            .multilineTextAlignment(.center)
+                        }
                     }
+                    .frame(maxWidth: .infinity)
                 }
+                .scrollBounceBehavior(.basedOnSize)
+            } else if let statusSubtitle = info.statusSubtitle {
+                Text(statusSubtitle)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .tracking(0.8)
+                    .foregroundStyle(Brand.textHighlight.opacity(0.68))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
         }
+        // Reserve 64 points for progress, cache details and the reason for a reread.
+        .frame(height: 84, alignment: .top)
     }
 
     // MARK: - Mode computation
@@ -463,33 +448,6 @@ private struct LiveHero: View {
         return left
     }
 
-    private func prefillTokenCaption(_ state: PrefillState) -> String {
-        let done = state.tokensDone ?? 0
-        let total = state.tokensTotal
-        var parts = [tr("%@/%@ tok", Format.integer(done), Format.integer(total))]
-        if let cached = state.cachedTokens, cached > 0 {
-            parts.append(tr("cached %@", Format.integer(cached)))
-        }
-        if let newPrefill = state.newPrefillTokens {
-            parts.append(tr("new %@", Format.integer(newPrefill)))
-        }
-        if let restore = state.ssdRestoreS, restore > 0 {
-            parts.append(tr("SSD %@", Format.duration(restore)))
-        } else if let source = state.cacheSource, !source.isEmpty, source != "none" {
-            parts.append(source.uppercased())
-        }
-        if let eta = state.etaSeconds {
-            parts.append(tr("ETA %@", Format.duration(eta)))
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private func cacheSymbol(for state: PrefillState) -> String {
-        if state.ssdCacheHit == true { return "externaldrive.fill" }
-        if let source = state.cacheSource, source == "ram" { return "memorychip.fill" }
-        return "gauge.with.dots.needle.bottom.50percent"
-    }
-
     private func currentPrefillPayloadValues() -> [String: JSONValue]? {
         guard let status = backend.prefillStatus else { return nil }
         if let nested = status.object("prefill") {
@@ -540,17 +498,63 @@ private struct LiveHero: View {
         )
     }
 
-    /// Scale sticky max to 0...1 along the visible arc using the same
-    /// piecewise-linear tick mapping the fill needle uses. The sticky
-    /// tick is hidden in prefill mode because the sticky cap is a
-    /// decode-band concept.
-    private func scaledStickyMax(_ max: Double, mode: GaugeMode) -> Double {
-        if case .prefill = mode { return 0 }
-        return GaugeMode.arcFraction(value: max, tickStops: mode.tickStops)
-    }
-
     private var motionEnabled: Bool {
         !backend.configuration.performanceLock && !themeStore.reduceMotionPreference
+    }
+}
+
+/// A longer cache description must not change the size of the token counter.
+struct PrefillTokenCaption: View {
+    let state: PrefillState
+
+    var progressText: String {
+        let count = tr("%@/%@ tok", Format.integer(state.tokensDone ?? 0), Format.integer(state.tokensTotal))
+        guard let eta = state.etaSeconds else { return count }
+        return count + " · " + tr("ETA %@", L10n.prefillETA(eta))
+    }
+
+    private var cacheDetails: String {
+        var parts: [String] = []
+        if let cached = state.cachedTokens, cached > 0 {
+            parts.append(tr("cached %@", Format.integer(cached)))
+        }
+        if let newPrefill = state.newPrefillTokens {
+            parts.append(tr("new %@", Format.integer(newPrefill)))
+        }
+        if let restore = state.ssdRestoreS, restore > 0 {
+            parts.append(tr("SSD %@", Format.duration(restore)))
+        } else if let source = state.cacheSource, !source.isEmpty, source != "none" {
+            parts.append(source.uppercased())
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var cacheSymbol: String {
+        if state.ssdCacheHit == true { return "externaldrive.fill" }
+        if let source = state.cacheSource, source == "ram" { return "memorychip.fill" }
+        return "gauge.with.dots.needle.bottom.50percent"
+    }
+
+    var body: some View {
+        let details = cacheDetails
+        VStack(spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: cacheSymbol)
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Brand.warning)
+                Text(progressText)
+                    .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                    .tracking(1)
+                    .foregroundStyle(Brand.textHighlight.opacity(0.75))
+            }
+            if !details.isEmpty {
+                Text(details)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Brand.textHighlight.opacity(0.68))
+            }
+        }
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 

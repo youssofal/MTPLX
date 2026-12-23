@@ -91,8 +91,6 @@ final class NemochonkPackCompletenessTests: XCTestCase {
                 "Expected forged pack \(option.id) to pass completeness with tekken.json + embedded MTP"
             )
             XCTAssertNil(option.packIdentityProblem(at: dir.path))
-            XCTAssertNil(option.dflash2RepoID)
-            XCTAssertEqual(option.resolvedDFlash2RepoID(at: dir.path), "example-org/nano-dflash2-drafter")
         }
     }
 

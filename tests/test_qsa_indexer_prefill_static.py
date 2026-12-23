@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.metal_source import module_source
+
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "mtplx/kernels/qsa_indexer_prefill.py"
 COMPILE_BACKEND = ROOT / "mtplx/kernels/qsa_indexer_compile.py"
@@ -15,7 +17,7 @@ MPP_RUNTIME_GATE = ROOT / "tests/test_qsa_indexer_prefill_mpp_runtime.py"
 
 
 def _tree() -> ast.Module:
-    return ast.parse(BACKEND.read_text())
+    return ast.parse(module_source(BACKEND))
 
 
 def _function(name: str) -> ast.FunctionDef:
@@ -127,7 +129,7 @@ def _adaptive_threshold(keys: list[int], k: int) -> tuple[int, int, int, int]:
 
 
 def test_prefill_backend_is_separate_and_does_not_modify_integration_contract():
-    source = BACKEND.read_text()
+    source = module_source(BACKEND)
     assert "qwen4_exp" not in source
     assert "MTPLX_FUSED_QSA_INDEXER" not in source
     assert "mx.eval" not in source
@@ -199,7 +201,7 @@ def test_score_oracle_is_one_vectorized_mlx_matmul_without_head_dispatch_loop():
         isinstance(node, (ast.For, ast.While)) for node in ast.walk(function)
     )
 
-    source = ast.get_source_segment(BACKEND.read_text(), function)
+    source = ast.get_source_segment(module_source(BACKEND), function)
     assert source is not None
     assert "q_chunk.astype(mx.float32)" in source
     assert "mx.maximum(per_head, 0.0).sum(axis=2)" in source
@@ -299,7 +301,7 @@ def test_mpp_score_kernel_is_a_fused_16x32_tensorops_tile():
     assert "1.0e-12" not in source
 
     dispatch = ast.get_source_segment(
-        BACKEND.read_text(), _function("qsa_indexer_prefill_scores_mpp")
+        module_source(BACKEND), _function("qsa_indexer_prefill_scores_mpp")
     )
     assert dispatch is not None
     assert "output_shapes=[(rows, blocks)]" in dispatch
@@ -319,7 +321,7 @@ def test_mpp_score_kernel_honors_input_strides_and_tail_bounds():
     assert "reinterpret_cast<const device vec" not in source
     assert "if (block < blocks)" in source
     assert "if (query < rows && block < blocks)" in source
-    dispatch = BACKEND.read_text()
+    dispatch = module_source(BACKEND)
     assert "query_tiles = (rows + 15) // 16" in dispatch
     assert "key_tiles = (blocks + 31) // 32" in dispatch
     assert "q_dtype in (mx.float16, mx.bfloat16)" in dispatch
@@ -332,7 +334,7 @@ def test_mpp_support_does_not_probe_unavailable_python_stride_metadata():
         "qsa_indexer_prefill_prepared_scores_mpp_supported",
         "_mpp_score_signature_supported",
     ):
-        function = ast.get_source_segment(BACKEND.read_text(), _function(name))
+        function = ast.get_source_segment(module_source(BACKEND), _function(name))
         assert function is not None
         assert "getattr(" not in function
         assert '"strides"' not in function
@@ -386,7 +388,7 @@ def test_two_stage_chunk_loop_feeds_scores_to_dedicated_topk():
     assert "qsa_indexer_prefill_topk_metal" in calls
     assert any(isinstance(node, ast.For) for node in ast.walk(function))
 
-    source = ast.get_source_segment(BACKEND.read_text(), function)
+    source = ast.get_source_segment(module_source(BACKEND), function)
     assert source is not None
     assert 'score_producer: QSAPrefillScoreProducer = "mpp"' in source
     assert "if use_mpp_scores:" in source
@@ -395,7 +397,7 @@ def test_two_stage_chunk_loop_feeds_scores_to_dedicated_topk():
 
 
 def test_topk_kernel_preserves_mask_adjustment_and_strict_stable_key():
-    source = BACKEND.read_text()
+    source = module_source(BACKEND)
     assert "const uint valid_count = metal::min(logical, complete);" in source
     assert "scores[score_base + block] - float(block) * 1.0e-12f" in source
     assert "qsa_composite_key(adjusted, block)" in source
@@ -494,7 +496,7 @@ def test_candidate_resolution_switches_at_the_bounded_insertion_cutoff(
 
 
 def test_topk_is_one_threadgroup_per_row_and_supports_all_output_contracts():
-    source = BACKEND.read_text()
+    source = module_source(BACKEND)
     assert "const uint row = threadgroup_position_in_grid.x;" in source
     assert "grid=(rows * width, 1, 1)" in source
     assert "threadgroup=(width, 1, 1)" in source

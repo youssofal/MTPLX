@@ -1146,7 +1146,8 @@ def test_maybe_generate_block_draft_bailouts_lru_restore_mode_and_prompt_bank(
     )
     prompt = [2, 4, 6, 8]
 
-    # 1. Bailouts: explicit AR, --no-mtp, repetition_stop, loop_guard, thinking_guard.
+    # 1. Bailouts: explicit AR, --no-mtp, repetition_stop, loop_guard. A thinking
+    # guard is no bailout: the block lane carries it and keeps drafting.
     assert gen_mod._maybe_generate_block_draft(rt, prompt, mode="ar", **common) is None
 
     rt.mtp_enabled = False
@@ -1165,16 +1166,14 @@ def test_maybe_generate_block_draft_bailouts_lru_restore_mode_and_prompt_bank(
         )
         is None
     )
-    assert (
-        gen_mod._maybe_generate_block_draft(
-            rt,
-            prompt,
-            mode="mtp",
-            thinking_guard=ThinkingGuardConfig(enabled=True),
-            **common,
-        )
-        is None
+    guarded = gen_mod._maybe_generate_block_draft(
+        rt,
+        prompt,
+        mode="mtp",
+        thinking_guard=ThinkingGuardConfig(enabled=True),
+        **common,
     )
+    assert guarded is not None and guarded.stats.mode == "block-drafter"
 
     # 2. 16-entry OrderedDict LRU behavior.
     for i in range(20):

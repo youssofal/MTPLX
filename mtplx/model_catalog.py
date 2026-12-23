@@ -98,12 +98,6 @@ class CatalogModel:
     # (``memory_plan.nano_placement``; a test compares them).
     streamed_speed: tuple[tuple[int, int], ...] | None = None
     gpu_pinned_memory_gib: float | None = None
-    # Speculative drafter metadata (e.g. Mistral 5 Nano built-in d=3 MTP + optional DFlash2).
-    mtp_depth: int | None = None
-    drafter_modes: tuple[str, ...] = ()
-    default_drafter: str | None = None
-    dflash2_repo_id: str | None = None
-    dflash2_revision: str | None = None
 
     @property
     def supports_vision(self) -> bool:
@@ -989,11 +983,6 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         vision_required=True,
         expected_vision_tensors=_NEMOCHONK_VISION_TENSORS,
         expected_vision_dtypes=_VISION_BF16,
-        mtp_depth=3,
-        drafter_modes=("mtp", "dflash2"),
-        default_drafter="dflash2",
-        dflash2_repo_id=None,
-        dflash2_revision=None,
     ),
     CatalogModel(
         id="mistral5-nano-optimized-speed",
@@ -1016,11 +1005,6 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         vision_required=True,
         expected_vision_tensors=_NEMOCHONK_VISION_TENSORS,
         expected_vision_dtypes=_VISION_BF16,
-        mtp_depth=3,
-        drafter_modes=("mtp", "dflash2"),
-        default_drafter="dflash2",
-        dflash2_repo_id=None,
-        dflash2_revision=None,
     ),
     CatalogModel(
         id="mistral5-nano-optimized-quality",
@@ -1045,11 +1029,6 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         vision_required=True,
         expected_vision_tensors=_NEMOCHONK_VISION_TENSORS,
         expected_vision_dtypes=_VISION_BF16,
-        mtp_depth=3,
-        drafter_modes=("mtp", "dflash2"),
-        default_drafter="dflash2",
-        dflash2_repo_id=None,
-        dflash2_revision=None,
     ),
     CatalogModel(
         id="mistral5-nano-bare-speed-fp16",
@@ -1072,11 +1051,6 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         vision_required=True,
         expected_vision_tensors=_NEMOCHONK_VISION_TENSORS,
         expected_vision_dtypes=_VISION_F16,
-        mtp_depth=3,
-        drafter_modes=("mtp", "dflash2"),
-        default_drafter="mtp",
-        dflash2_repo_id=None,
-        dflash2_revision=None,
     ),
     CatalogModel(
         id="mistral5-nano-optimized-speed-fp16",
@@ -1099,11 +1073,6 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         vision_required=True,
         expected_vision_tensors=_NEMOCHONK_VISION_TENSORS,
         expected_vision_dtypes=_VISION_F16,
-        mtp_depth=3,
-        drafter_modes=("mtp", "dflash2"),
-        default_drafter="mtp",
-        dflash2_repo_id=None,
-        dflash2_revision=None,
     ),
     CatalogModel(
         id="mistral5-nano-optimized-quality-fp16",
@@ -1126,11 +1095,6 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         vision_required=True,
         expected_vision_tensors=_NEMOCHONK_VISION_TENSORS,
         expected_vision_dtypes=_VISION_F16,
-        mtp_depth=3,
-        drafter_modes=("mtp", "dflash2"),
-        default_drafter="mtp",
-        dflash2_repo_id=None,
-        dflash2_revision=None,
     ),
 )
 
@@ -1303,33 +1267,6 @@ def catalog_model_for_repo(repo_id: str) -> CatalogModel | None:
     for model in ALL_CATALOG_MODELS:
         if model.hf_model_id.casefold() == wanted:
             return model
-    return None
-
-
-def resolve_pack_dflash2_spec(
-    pack_dir: str | Path,
-    catalog_model: CatalogModel | None = None,
-) -> dict[str, str | None] | None:
-    """Resolve optional DFlash2 drafter metadata from ``mtplx-pack.json`` or catalog."""
-    stamp = _read_json_dict(Path(pack_dir) / "mtplx-pack.json")
-    if isinstance(stamp, dict):
-        dflash2 = stamp.get("dflash2")
-        if isinstance(dflash2, dict):
-            repo_id = str(dflash2.get("repo_id") or "").strip() or None
-            revision = str(dflash2.get("revision") or "").strip() or None
-            source_dir = str(dflash2.get("source_dir") or "").strip() or None
-            if repo_id or source_dir:
-                return {
-                    "repo_id": repo_id,
-                    "revision": revision,
-                    "source_dir": source_dir,
-                }
-    if catalog_model is not None and catalog_model.dflash2_repo_id:
-        return {
-            "repo_id": catalog_model.dflash2_repo_id,
-            "revision": catalog_model.dflash2_revision,
-            "source_dir": None,
-        }
     return None
 
 

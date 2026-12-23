@@ -121,8 +121,14 @@ def chunk_copy(array: mx.array, chunk_indices: list[int]) -> mx.array:
 
     flat = array.reshape(-1).view(mx.uint32)
     total = int(flat.size)
+    runs: list[tuple[int, int]] = []
+    for index in chunk_indices:
+        if runs and index == runs[-1][1]:
+            runs[-1] = (runs[-1][0], index + 1)
+        else:
+            runs.append((index, index + 1))
     parts = [
-        flat[index * _WORDS : min((index + 1) * _WORDS, total)] for index in chunk_indices
+        flat[start * _WORDS : min(stop * _WORDS, total)] for start, stop in runs
     ]
     joined = mx.concatenate(parts) if len(parts) > 1 else parts[0]
     # A new buffer, never a view of the bank: the bank changes afterwards.

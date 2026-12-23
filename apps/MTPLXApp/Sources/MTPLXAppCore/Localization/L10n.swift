@@ -22,6 +22,19 @@ import Foundation
 public enum L10n {
     public static let tableName = "Localizable"
 
+    /// Keep tenths on both the live countdown and the initial cache estimate.
+    package static func prefillETA(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0, seconds < Double(Int.max) else { return "--" }
+        if seconds < 60 {
+            return String(format: "%.1fs", locale: language.locale, seconds)
+        }
+        let total = Int(seconds)
+        if total < 3600 {
+            return tr("%dm %02ds", total / 60, total % 60)
+        }
+        return tr("%dh %02dm", total / 3600, (total % 3600) / 60)
+    }
+
     /// The language every `tr` call resolves against. `LanguageStore`
     /// keeps this in sync with the persisted preference.
     public static var language: AppLanguage {
