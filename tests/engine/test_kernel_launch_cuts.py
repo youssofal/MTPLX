@@ -916,14 +916,10 @@ def test_the_hyper_connection_read_adds_the_copy_widths_its_parent_covers():
         model = _hc_model()
         assert hc_verify_read.install(model, rows=(4,))["installed"]
         report = hc_verify_read.extend(model, (9, 13, 17, 25))
-        # The library's wide product is the parent up to 15 rows; 17 and 25 are a tiled GEMM.
-        assert report["added"] == [9, 13], report
-        assert set(report["declined"]) == {17, 25}
+        # The library's wide product is the parent up to 15 rows, its tiled GEMM from 16.
+        assert report["added"] == [9, 13, 17, 25] and not report["declined"], report
         reader = model.layers[0].attn_hyper_connection
-        for rows in (4, 9, 13):
-            assert hc_verify_read.serves(reader, mx.bfloat16, rows)
-        for rows in (5, 17, 25):
-            assert not hc_verify_read.serves(reader, mx.bfloat16, rows)
+        assert [r for r in (4, 5, 9, 13, 17, 25) if hc_verify_read.serves(reader, mx.bfloat16, r)] == [4, 9, 13, 17, 25]
     finally:
         hc_verify_read.reset_for_tests()
 

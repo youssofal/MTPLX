@@ -59401,7 +59401,7 @@ class _BackgroundWarmup:
         # As long as a chat gets before it opens on the next size.
         rows = int(step["rows"])
         with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1100)) as rehearsal:
-            generated = self._generate(prompt, max_tokens=None, vision_splice=splice)
+            generated = self._generate(prompt, max_tokens=None, picture=splice)
         step["rounds"] = (generated.get("stats") or {}).get("verify_calls")
         if rehearsal.context and not rehearsal.held:
             step["error"] = "this model's memory cannot be laid out for a longer chat"
@@ -59448,7 +59448,7 @@ class _BackgroundWarmup:
         )
         return self._generate(prompt_ids, max_tokens=ladder_max_tokens, seed=seed)
 
-    def _generate(self, prompt_ids: list[int], *, max_tokens: int | None, seed: int = 0, **more: Any) -> dict[str, Any]:
+    def _generate(self, prompt_ids: list[int], *, max_tokens: int | None, seed: int = 0, picture: Any = None) -> dict[str, Any]:
         return _run_generation(
             self.state,
             prompt_ids,
@@ -59460,7 +59460,7 @@ class _BackgroundWarmup:
             request_observability={"warmup": True, "warmup_background": True},
             cancel_event=_ForegroundYield(self.state),
             prefill_chunk_tokens=self._warmup_prefill_chunk_tokens(),
-            **more,
+            vision_splice=picture,
         )
 
     def _finish(self, abandoned: bool = False) -> None:

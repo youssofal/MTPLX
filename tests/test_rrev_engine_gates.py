@@ -112,6 +112,7 @@ class _WeakRuntime:
 
 def _make_bank_for_install(plan: gb.FixedM4CapacityPlan, entry: _StubQsaEntry) -> gb.CompiledVerifyBank:
     bank = gb.CompiledVerifyBank.__new__(gb.CompiledVerifyBank)
+    bank.qsa_kv_int8 = False
     bank.runtime = _WeakRuntime()
     bank.strict_no_fallback = True
     bank.parity = False
