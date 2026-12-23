@@ -47,9 +47,8 @@ KEEP = 0.98
 GROUP = 32
 STAGE = 4
 _PICKS_AT_ONCE = 8192
-# Rows of one step of a long prompt, and how many go through the experts together.
+# Rows of one step of a long prompt.
 STEP = 2048
-TOGETHER = 4 * STEP
 # Working memory of such a pass: what does not grow with it, and each row's share.
 _PASS_BYTES = 512 << 20
 _PASS_ROW_BYTES = 128 << 10
@@ -210,14 +209,17 @@ class ExpertStream:
     def prompt_rows(self) -> int:
         """How much of a long prompt the model is given at once, memory permitting; 0: the usual step.
 
-        Four steps together read a third of what they read one by one. An M1 or M2
-        needs its narrower steps late in a prompt, and its GPU takes longer than the
-        SSD in any case.
+        A pass reads every missing expert once, so more steps together read less. That
+        only helps while the SSD takes longer than the GPU: with tensor units, and most
+        when few experts are in memory. A pass cannot be stopped half way, so it is no
+        wider than that takes.
         """
 
-        from .attention_split import _gpu_generation
+        from . import nax_detect
 
-        return 0 if 0 < _gpu_generation() <= 14 else TOGETHER
+        if not nax_detect.nax_available():
+            return 0
+        return 2 * STEP if sum(self.slots) >= 200 * len(self.slots) else 4 * STEP
 
     @staticmethod
     def steps(rows: int) -> list[slice]:

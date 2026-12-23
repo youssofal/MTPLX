@@ -399,15 +399,16 @@ def test_a_pack_that_vanishes_is_an_error_not_a_wrong_answer(tmp_path):
 def test_a_long_prompt_reads_each_expert_once_for_several_steps(monkeypatch):
     from types import SimpleNamespace
 
-    from mtplx import attention_split, generation
+    from mtplx import generation, nax_detect
 
     monkeypatch.setattr(generation, "_prefill_chunk_env_is_pinned", lambda: False)
     stream = expert_stream.ExpertStream.__new__(expert_stream.ExpertStream)
     streamed = SimpleNamespace(model=SimpleNamespace(expert_stream=stream))
-    for gpu, widths in ((17, [8192, 4096]), (15, [8192, 4096]), (13, [])):
-        monkeypatch.setattr(attention_split, "_gpu_generation", lambda: gpu)
+    for tensor_units, slots, widths in ((True, 163, [8192, 4096]), (True, 263, [4096]), (False, 163, [])):
+        stream.slots = [slots] * 28
+        monkeypatch.setattr(nax_detect, "nax_available", lambda: tensor_units)
         assert generation.qwen4_wide_prefill_rungs(streamed, prompt_tokens=30_000) == widths
-    monkeypatch.setattr(attention_split, "_gpu_generation", lambda: 17)
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
     assert generation.qwen4_wide_prefill_rungs(streamed, prompt_tokens=2048) == []
     assert generation.qwen4_wide_prefill_rungs(streamed, prompt_tokens=3000) == [4096]
     for rows in (1, 2048, 2560, 2561, 8192, 8193, 8705):
