@@ -2255,6 +2255,67 @@ NB_MODULE(_engine, m) {
           "min_run"_a = 4,
           "encode_early"_a = false)
       .def(
+          "lead",
+          [](PyEngine& self,
+             PyProgram& program,
+             nb::list inputs,
+             int split,
+             int extra_refs,
+             int dispatch,
+             int barriers,
+             int min_run) {
+            // (reason, outputs): committed, and the next run follows it.
+            nb::tuple kept = nb::tuple(inputs);
+            std::vector<const mx::array*> arrays;
+            arrays.reserve(nb::len(kept));
+            for (nb::handle item : kept) {
+              arrays.push_back(as_array(item));
+            }
+            std::vector<mx::array> outputs;
+            std::string reason;
+            const bool shared = arrays.size() == program.program->inputs.size() &&
+                python_holders_exceed(program, kept, 2 + extra_refs);
+            RunOptions options;
+            options.split = split;
+            options.dispatch = dispatch;
+            options.barriers = barriers;
+            options.min_run = min_run;
+            {
+              nb::gil_scoped_release release;
+              if (shared) {
+                self.engine->count_refusal("state_shared");
+                reason = "state_shared";
+              } else {
+                reason = self.engine->lead(program.program, arrays, &outputs, options);
+              }
+            }
+            nb::list result;
+            if (reason.empty()) {
+              for (mx::array& out : outputs) {
+                result.append(nb::cast(std::move(out)));
+              }
+            }
+            return nb::make_tuple(reason, result);
+          },
+          "program"_a,
+          "inputs"_a,
+          "split"_a = 0,
+          "extra_refs"_a = 1,
+          "dispatch"_a = 0,
+          "barriers"_a = 0,
+          "min_run"_a = 4)
+      .def("finish_leads", [](PyEngine& self, size_t keep) {
+        nb::gil_scoped_release release;
+        return self.engine->finish_leads(keep);
+      }, "keep"_a = 0)
+      .def("lead_runs", [](PyEngine& self) {
+        nb::list runs;
+        for (const RunStats& stats : self.engine->take_lead_stats()) {
+          runs.append(stats_dict(stats, true));
+        }
+        return runs;
+      })
+      .def(
           "collect",
           [](PyEngine& self, uint64_t timeout_ms) {
             // The second half: (reason, outputs).  "pending" means the GPU

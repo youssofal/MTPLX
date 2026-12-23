@@ -119,7 +119,8 @@ set(MTPLX_V3_METAL_SHADERS
     "${MTPLX_V3_SHADER_DIR}/nemochonk_gdp.metal"
     "${MTPLX_V3_SHADER_DIR}/nemochonk_dsa.metal"
     "${MTPLX_V3_SHADER_DIR}/nemochonk_moe.metal"
-    "${MTPLX_V3_SHADER_DIR}/nemochonk_lm_head.metal")
+    "${MTPLX_V3_SHADER_DIR}/nemochonk_lm_head.metal"
+    "${MTPLX_V3_SHADER_DIR}/nemochonk_draft_vocab.metal")
 
 foreach(_shader IN LISTS MTPLX_V3_METAL_SHADERS)
   if(NOT EXISTS "${_shader}")

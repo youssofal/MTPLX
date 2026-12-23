@@ -5373,7 +5373,9 @@ class CompiledVerifyBank:
             kin=self._native_family(geometry),
         )
 
-    def _generic_native_begin(self, key, args, state_leaves: int, committed_count: int | None):
+    def _generic_native_begin(
+        self, key, args, state_leaves: int, committed_count: int | None, *, lead: bool = False
+    ):
         """The native executor's ticket for a generic compiled verify call, or
         None when its site does not take the call (which then runs exactly as
         before).
@@ -5447,6 +5449,7 @@ class CompiledVerifyBank:
                 self._spec or [], len(args) - state_leaves, _decode_length(args[0]),
                 first_output=2 + self._capture_leaf_count(),
             ),
+            lead=lead,
         )
 
     def _generic_native_site(self):
@@ -6937,8 +6940,12 @@ class CompiledVerifyBank:
         hidden_variant: str | None = None,
         extended_window: bool = False,
         committed_count: int | None = None,
+        lead: bool = False,
     ):
         """Compiled verify dispatch.
+
+        ``lead`` lets a live native program return before the GPU has run it,
+        for a replay that follows it there (``ReplaySite.begin``).
 
         ``extended_window`` (context-copy block rounds, 2026-08-26 v2) admits
         lengths above ``max_verify_len`` up to ``MTPLX_CCOPY_BANK_MAX_LEN``.
@@ -7243,7 +7250,7 @@ class CompiledVerifyBank:
             # (it then evaluates the inputs itself); None leaves the call
             # exactly as it was.
             t_args = time.perf_counter()
-            native = self._generic_native_begin(key, args, len(state_in), committed_count)
+            native = self._generic_native_begin(key, args, len(state_in), committed_count, lead=lead)
             if native is None and boundary in ("both", "pre"):
                 mx.async_eval(
                     *((compiled_aux,) if compiled_aux is not None else ()),
