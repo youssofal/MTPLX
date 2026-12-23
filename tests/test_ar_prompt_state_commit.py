@@ -239,7 +239,7 @@ _ADMISSION = openai._prefill_admission_shed
 # compute_mode and speculation_mode).
 MTP_CALL_ARGUMENTS = frozenset(
     {
-        "abort_check", "adaptive_policy", "capture_final_state",
+        "abort_check", "adaptive_policy", "block_drafter_lane_decision", "capture_final_state",
         "commit_prompt_state_keep_live_ref", "commit_prompt_state_to_bank",
         "compute_mode", "constraint", "draft_core", "draft_sampler",
         "first_token_logprobs_top_k", "loop_guard", "max_tokens",
