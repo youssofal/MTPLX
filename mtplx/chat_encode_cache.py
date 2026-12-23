@@ -119,10 +119,11 @@ class ChatSegmentEncodeMemo:
     count; least recently used entries go first.
 
     Env: MTPLX_CHAT_SEGMENT_MEMO=off disables; MTPLX_CHAT_SEGMENT_MEMO_TOKENS
-    overrides the token budget (default 1,048,576, about 4 MB of ids).
+    overrides the token budget (default 4,194,304, about 16 MB of ids: several
+    agents with long conversations, or one that fills a 1M window).
     """
 
-    DEFAULT_MAX_TOKENS = 1 << 20
+    DEFAULT_MAX_TOKENS = 1 << 22
     MAX_ENTRIES = 4096
 
     def __init__(self, max_tokens: int | None = None) -> None:

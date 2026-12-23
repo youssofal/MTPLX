@@ -30,12 +30,14 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import itertools
 import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from mtplx.chat_encode_cache import GLOBAL_CHAT_SEGMENT_MEMO
 from mtplx.reasoning_codecs import split_qwen4_reasoning_text
 from mtplx.reasoning_effort import (
     QWEN4_DEFAULT_EFFORT,
@@ -701,7 +703,37 @@ def _control_token_id_set(tokenizer: Any) -> set[int]:
     return ids
 
 
-def _plain_fast_backend(backend: Any) -> Any | None:
+class _PlainTokenizer:
+    """A ``tokenizers.Tokenizer`` with zero added tokens that remembers the
+    pieces it has encoded.
+
+    It never changes once built, so a piece's ids depend on its text alone.
+    Agent clients send the whole conversation every turn, and now only its new
+    pieces are tokenized. All of it, 120K tokens, took 100 ms before each first
+    token and as long again for the save after the answer.
+    """
+
+    _serial = itertools.count()
+    # A shorter piece is tokenized about as fast as it is looked up.
+    MEMO_MIN_CHARS = 64
+
+    def __init__(self, backend: Any) -> None:
+        self._backend = backend
+        self._key = f"qwen4-plain-{next(self._serial)}"
+
+    def encode(self, text: str) -> list[int]:
+        memo = GLOBAL_CHAT_SEGMENT_MEMO
+        if len(text) < self.MEMO_MIN_CHARS or not memo.enabled():
+            return self._backend.encode(text, add_special_tokens=False).ids
+        key = memo.make_key(tokenizer_key=self._key, text=text)
+        ids = memo.get(key)
+        if ids is None:
+            ids = self._backend.encode(text, add_special_tokens=False).ids
+            memo.put(key, ids)
+        return ids
+
+
+def _plain_fast_backend(backend: Any) -> _PlainTokenizer | None:
     """Return a cached clone of ``tokenizers.Tokenizer`` with zero added tokens.
 
     Stripping ``added_tokens`` and ``post_processor`` guarantees that literal
@@ -722,7 +754,7 @@ def _plain_fast_backend(backend: Any) -> Any | None:
             return None
         state["added_tokens"] = []
         state["post_processor"] = None
-        plain = Tokenizer.from_str(json.dumps(state))
+        plain = _PlainTokenizer(Tokenizer.from_str(json.dumps(state)))
         _PLAIN_BACKEND_CACHE[key] = (backend, plain)
         _PLAIN_BACKEND_CACHE.move_to_end(key)
         while len(_PLAIN_BACKEND_CACHE) > _PLAIN_BACKEND_CACHE_MAX:
@@ -732,11 +764,13 @@ def _plain_fast_backend(backend: Any) -> Any | None:
         return None
 
 
-def _encode_ordinary_piece(tokenizer: Any, text: str, plain_backend: Any | None) -> list[int]:
+def _encode_ordinary_piece(
+    tokenizer: Any, text: str, plain_backend: _PlainTokenizer | None
+) -> list[int]:
     if not text:
         return []
     if plain_backend is not None:
-        return [int(i) for i in plain_backend.encode(text, add_special_tokens=False).ids]
+        return plain_backend.encode(text)
 
     for target in (tokenizer, getattr(tokenizer, "_tokenizer", None)):
         if target is None:
@@ -769,7 +803,7 @@ def _encode_text_anti_injection(
     tokenizer: Any,
     text: str,
     *,
-    plain_backend: Any | None,
+    plain_backend: _PlainTokenizer | None,
     forbidden_control_ids: set[int],
 ) -> list[int]:
     """Encode untrusted text while guaranteeing zero control-token IDs appear."""
@@ -778,7 +812,7 @@ def _encode_text_anti_injection(
         return []
     if plain_backend is not None:
         ids = _encode_ordinary_piece(tokenizer, text, plain_backend)
-        if not forbidden_control_ids or not any(tid in forbidden_control_ids for tid in ids):
+        if forbidden_control_ids.isdisjoint(ids):
             return ids
 
     # Break around any literal control-token substring and split that literal
