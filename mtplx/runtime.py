@@ -1372,7 +1372,7 @@ def load(
     from . import kernel_prebuild
     from .engine.site import load_early as _load_native_engine_early
 
-    kernel_prebuild.before_load(path)
+    kernel_prebuild.begin(path)
     _load_native_engine_early()
     # M1 and M2 only: a check of several rows reads the weights once, not once per row.
     from .kernels.one_read_rows import install as _install_one_read_rows

@@ -16,6 +16,14 @@ does not host web search, tool search, MCP, code interpreter, or similar tools.
 
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__":
+    # Beside the imports below, which take seconds: a first start has hundreds of kernels to build.
+    from mtplx import kernel_prebuild
+
+    kernel_prebuild.begin(kernel_prebuild.model_of(sys.argv), say=lambda line: print(f"[4/6] {line}", flush=True))
+
 import argparse
 import base64
 import asyncio
@@ -37,7 +45,6 @@ import secrets
 import socket
 import subprocess
 import struct
-import sys
 import time
 import urllib.parse
 import uuid
@@ -59928,10 +59935,10 @@ def _prewarm_gqa_packed_pipelines() -> bool:
         return False
 
 
-#: Enough to prove what a first answer runs on, so that a message sent the moment the
-#: server is ready finds it (1.0 s for the 35B, 1.6 s for Nano on an M5 Max). The first start
-#: after an update builds its kernels too: it stops here and goes on while idle.
-START_REHEARSAL_S = 3.0
+#: The rehearsal before ready ends when every round a first answer can take is proved, so that a
+#: message sent at that moment finds them: 1.0 s for the 35B, 1.6 s for Nano on an M5 Max. This
+#: is its limit on a Mac several times slower; what is left then is proved while idle.
+START_REHEARSAL_S = 8.0
 
 
 def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
@@ -77050,10 +77057,8 @@ def main(argv: list[str] | None = None) -> None:
     from mtplx.errors import ModelTooLargeError
 
     # Before anything compiles a Metal kernel (see mtplx.runtime.load).
-    from mtplx import kernel_prebuild
     from mtplx.engine.site import load_early as _load_native_engine_early
 
-    kernel_prebuild.before_load(args.model, say=_startup_line)
     _load_native_engine_early()
     try:
         state = ServerState(args)
