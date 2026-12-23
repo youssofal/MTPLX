@@ -244,3 +244,26 @@ def test_the_tokenizer_loads_beside_the_weights(monkeypatch, tmp_path):
     assert ours() == "tokenizer" and where == [False]
     # A pack from elsewhere: a tokenizer that does not load is found before the weights are read.
     assert runtime._tokenizer_beside_the_weights(tmp_path, {"model_type": "laguna"})() == "tokenizer" and where == [False, True]
+
+
+def test_what_the_start_proved_is_not_rehearsed_again(monkeypatch):
+    contexts = []
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: 2048, (2048, 16384)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+
+    def generate(state, prompt_ids, **kwargs):
+        now = rehearsal.active()
+        contexts.append(now.context)
+        now.walk, now.held = SimpleNamespace(proved=True), now.context
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    status = {"first_size_proved": True}
+    warming = server._BackgroundWarmup(make_state(scheduler), status, [1])
+    warming.submit(0)
+    scheduler.drain()
+    assert contexts == [14_336] and status["background"]["state"] == "done"
+    warming.follow(500)  # and a short chat does not ask for it either
+    scheduler.drain()
+    assert contexts == [14_336]
