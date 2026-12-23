@@ -98,6 +98,7 @@ from . import compact_vocab_guard as _compact_vocab_guard
 from . import draft_shortlist as _draft_shortlist
 from . import draft_program as _draft_program
 from . import nemochonk_draft_program as _nc_draft_program
+from . import rehearsal as _rehearsal
 from . import qwen4_draft_device_chain as _qwen4_sampled_chain
 from . import qwen4_draft_program as _qwen4_draft_program
 from . import qwen4_mtp_advance as _qwen4_mtp_advance
@@ -14953,7 +14954,7 @@ def _emit_request_fallback_warning(
     nonzero = {
         str(k): int(v) for k, v in decline_counters.items() if int(v) > 0
     }
-    if not nonzero:
+    if not nonzero or _rehearsal.active() is not None:  # a rehearsal is there to meet them
         return
     ordered = ", ".join(
         f"{k}={v}" for k, v in sorted(nonzero.items(), key=lambda item: (-item[1], item[0]))
@@ -18640,7 +18641,9 @@ def _maybe_generate_block_draft(
         BLOCK_DRAFT_RING_MAX_PERSIST_ROWS,
         _checked_ring_span,
         extract_ring_snapshot_from_entry,
+        lay_out_rehearsal,
         pack_block_draft_ring_snapshot,
+        start_walk,
     )
 
     _thinking_guard_enabled = bool(
@@ -19627,6 +19630,12 @@ def _maybe_generate_block_draft(
     _bd_pf_custom_before = _snapshot_prefill_custom_kernels()
     _bd_nemochonk_declines_before = _snapshot_nemochonk_declines()
     _bd_host_dense_before = host_dense_distribution_fallback_count()
+    if (_rehearsing := _rehearsal.active()) is not None:
+        prompt_ids, restored_cache, restored_length = lay_out_rehearsal(
+            rt, _rehearsing, prompt_ids if vision_splice is not None else ()
+        )
+        effective_stops = frozenset()  # the walk ends the answer, no stop word and no guard does
+        _bd_boundary_kwargs = {"walk": start_walk(rt, drafter_rt, _rehearsing)}
     try:
         bd = generate_block_draft(
             rt,
@@ -19644,8 +19653,9 @@ def _maybe_generate_block_draft(
             restored_logits=restored_logits,
             restored_ring=restored_ring,
             abort_check=abort_check,
-            capture_final_state=want_final_state,
-            final_state_out=final_state_sink if want_final_state else None,
+            # A rehearsal ends as an answer does, with the step that puts the chat away.
+            capture_final_state=want_final_state or _rehearsing is not None,
+            final_state_out=final_state_sink if want_final_state or _rehearsing is not None else None,
             on_prompt_prefilled=_on_prompt_prefilled if want_prompt_prefill_hook else None,
             on_prompt_ring_ready=(
                 _on_prompt_ring_ready
@@ -25308,7 +25318,35 @@ def generate_mtpk(
     _v3_native_grammar_cb = _env_truthy("MTPLX_V3_NATIVE_GRAMMAR_CB")
     _v3_grammar_route_counts: Counter[str] = Counter()
     _pending_greedy_primary: tuple[Any, int] | None = None
+    _walk = _walk_width = _walk_mark = None
+    if (_rehearsing := _rehearsal.active()) is not None:
+        # An invented answer (mtplx/rehearsal.py): it proves the rounds people will need,
+        # drafted ones and copied ones, and nothing but the walk ends it.
+        _walk = _rehearsing.start(
+            [speculative_depth + 1],
+            range(2, compiled_verify_bank.max_verify_len + 1)
+            if ccopy_active and copy_bank_enabled and compiled_verify_bank is not None else (),
+        )
+        stop_token_ids, adaptive_policy, _v3_lookup_active = set(), None, False
+        # It ends as an answer does, with the step that puts the chat away.
+        capture_final_state = capture_final_state or not _rehearsing.context
+        _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context)
+        _rehearsal.stretch(mtp_history_cache or (), _rehearsing.held)
     while len(tokens) < max_tokens:
+        if _walk is not None:
+            _walk_now = (_draft_native_rounds, _round_coverage.native_rounds)
+            if _walk_width is not None:
+                _walk.saw(
+                    _walk_width,
+                    _walk_now[1] > _walk_mark[1]
+                    and (_walk_now[0] > _walk_mark[0] or _walk_width != speculative_depth + 1),
+                )
+            _walk_mark, _walk_width = _walk_now, _walk.next()
+            if _walk_width is None:
+                break
+            ccopy_suspend_until = 0
+            if _walk.opening:
+                flush_pending_mtp_advance(mtp_history_cache)
         if _lookup_slot is not None and _lookup_synced_len < len(tokens):
             _lookup_slot.append_committed(tokens[_lookup_synced_len:])
             _lookup_synced_len = len(tokens)
@@ -25721,7 +25759,11 @@ def generate_mtpk(
             # boundary — never from already-generated output (self-repetition).
             _cc_pos, _cc_ext = ccopy_index.find(_cc_hist, max_pos=len(prompt_ids))
             _cc_block: list[int] = []
-            if _cc_pos is not None and _cc_ext >= ccopy_min_ext:
+            if _walk is not None:
+                _cc_ext = 0
+                if _walk_width != speculative_depth + 1:
+                    _cc_block = _rehearsal.invented_tokens(_walk_width - 1)
+            elif _cc_pos is not None and _cc_ext >= ccopy_min_ext:
                 # Probation: full-size blocks only after the acceptance EMA
                 # proves this content pays (>=2 sampled rounds holding the
                 # 0.5 starting EMA or better). Misfired 16-24-token blocks
