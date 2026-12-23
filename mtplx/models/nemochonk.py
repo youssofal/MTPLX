@@ -1847,7 +1847,6 @@ class NemoChonkDSACache:
         self.kv_group_size = int(kv_group_size)
         self.step = max(16, int(step))
         self.dense_limit = int(dense_limit)
-        self.verify_limit: Optional[int] = None
         self._offset: int = 0
         self.idx_offset: int = 0
         self._offset_arr: Optional[mx.array] = None
@@ -1942,13 +1941,6 @@ class NemoChonkDSACache:
                 pass
         self._offset_arr = None
         self._tensor_offset_mode = False
-        # Do not carry verify padding into a later turn's cache growth.
-        if self.verify_limit is not None:
-            rows = max(self.verify_limit, self._offset, self.idx_offset)
-            self.kv_cache = self.kv_cache[:, :rows, :]
-            if self.idx_k_cache is not None:
-                self.idx_k_cache = self.idx_k_cache[:, :rows, :]
-            self.verify_limit = None
 
     @property
     def state_leaves(self) -> list[mx.array]:
@@ -2016,7 +2008,6 @@ class NemoChonkDSACache:
         meta_state: Any = None,
     ) -> None:
         """Rebind KV/indexer leaves, clear tensor-offset scratch, and restore offsets."""
-        self.verify_limit = None
         self._offset_arr = None
         self._tensor_offset_mode = False
         self._has_idx_leaf = False
