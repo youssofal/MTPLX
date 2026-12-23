@@ -46,10 +46,13 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
 from ..nax_verify import nax_available
 from .sdpa_2pass import unnormalized_partials_dtype
 from .sdpa_gqa_packed import _paged_reduce_kernel
 from .sdpa_nax_flash import _HEADER
+
+_METAL = metal_beside(__file__)
 
 nax_flash_dsplit_bail_counts: dict[str, int] = {}
 # Successful dispatches, so /health can show the route engaged (not only
@@ -66,24 +69,7 @@ _ON_VALUES = frozenset({"1", "on", "true", "yes"})
 
 _DSPLIT_HEADER = (
     _HEADER
-    + """
-#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310) && defined(__has_builtin)
-#if __has_builtin(__builtin_nontemporal_load)
-#define MTPLX_DSPLIT_HAS_NT 1
-#endif
-#endif
-
-template <typename E, bool NT>
-inline vec<E, 4> mtplx_dsplit_load_v4(const device E* p) {
-#if defined(MTPLX_DSPLIT_HAS_NT)
-  if constexpr (NT) {
-    const uint2 raw = __builtin_nontemporal_load(reinterpret_cast<const device uint2*>(p));
-    return as_type<vec<E, 4>>(raw);
-  }
-#endif
-  return reinterpret_cast<const device vec<E, 4>*>(p)[0];
-}
-"""
+    + _METAL["_DSPLIT_HEADER"]
 )
 
 
@@ -131,235 +117,7 @@ def _resolve_ndh(
 
 # Template params: InT, PartT, D, QL, GQA_F, TG_M (16-row blocks per threadgroup), NDH
 # (head-dim parts per 16-row block: 2 shipping, 4 opt-in).
-_SOURCE = r"""
-    constexpr int TK = 32;
-    constexpr int MROWS = 16;
-    constexpr int LIVE = GQA_F * QL;
-    constexpr int NSGM = TG_M;                   // 16-row blocks per threadgroup
-    // NDH head-dim parts (2: halves, shipping; 4: quarters, MTPLX_NAX_FLASH_DSPLIT4=1).
-    constexpr int DH = D / NDH;                  // dims per simdgroup
-    constexpr int NSGS = NSGM * NDH;
-    constexpr int DFRAGS = DH / 16;
-    constexpr int NGROUPS = DH / 32;
-    constexpr int SBUF = MROWS * TK;             // one partial S tile (floats)
-
-    const uint lid = thread_position_in_threadgroup.x;
-    const uint sg = lid >> 5;
-    const ushort lane = ushort(lid & 31);
-    const int dh = int(sg) % NDH;
-    const int mg = int(sg) / NDH;
-    const int kv_head = int(threadgroup_position_in_grid.x);
-    const int block_idx = int(threadgroup_position_in_grid.z);
-    const int n_blocks = int(blocks[0]);
-
-    const int n_kv = static_cast<int>(offset[0]);
-    const int tail_lo = n_kv - QL;
-    const int chunk = ((n_kv + n_blocks - 1) / n_blocks + TK - 1) / TK * TK;
-    const int kv_start = block_idx * chunk;
-    const int kv_end = metal::min(kv_start + chunk, n_kv);
-
-    const short2 sc = nax_get_coord(lane);
-    // Query-row tiling (wide verify): grid.y walks row groups of NSGM * 16 rows, so one
-    // KV pass per group; groups of the same KV chunk are adjacent in dispatch order.
-    const int m_base = int(threadgroup_position_in_grid.y) * (NSGM * MROWS) + mg * MROWS;
-    const int db = dh * DH;
-
-    threadgroup float tg_s[2 * NSGS * SBUF];
-
-    const device InT* k_head = keys + (size_t)kv_head * kcap * D;
-    const device InT* v_head = values + (size_t)kv_head * kcap * D;
-    const device InT* q_head = queries + (size_t)kv_head * LIVE * D;
-
-    constexpr auto desc_nt = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 16, false, true, true,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    constexpr auto desc_nn = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 16, false, false, true,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc_nt, metal::execution_simdgroup> mm_qk;
-    mpp::tensor_ops::matmul2d<desc_nn, metal::execution_simdgroup> mm_pv;
-
-    auto ct_qa = mm_qk.get_left_input_cooperative_tensor<InT, InT, float>();
-    auto ct_kb = mm_qk.get_right_input_cooperative_tensor<InT, InT, float>();
-    auto ct_s = mm_qk.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_qa)>, metal::remove_addrspace_t<decltype(ct_kb)>, float>();
-    auto ct_pa = mm_pv.get_left_input_cooperative_tensor<InT, InT, float>();
-    auto ct_vb = mm_pv.get_right_input_cooperative_tensor<InT, InT, float>();
-    auto ct_o = mm_pv.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_pa)>, metal::remove_addrspace_t<decltype(ct_vb)>, float>();
-
-    float row_m[2] = {-1e38f, -1e38f};
-    float row_l[2] = {0.0f, 0.0f};
-    float o_frag[NGROUPS][2][kElemsPerFrag];
-    for (int g = 0; g < NGROUPS; g++)
-      for (int h = 0; h < 2; h++)
-        for (int i = 0; i < kElemsPerFrag; i++) o_frag[g][h][i] = 0.0f;
-
-    const int my_slot = mg * NDH + dh;
-    int tile_par = 0;
-
-    for (int t0 = kv_start; t0 < kv_end; t0 += TK) {
-      const bool tile_full = (t0 + TK) <= kv_end;
-
-      // ── partial QK over this simdgroup's 128 dims ──
-      for (short i = 0; i < 2 * kElemsPerFrag; i++) ct_s[i] = 0.0f;
-      for (int kk = 0; kk < DFRAGS; kk++) {
-        for (short i = 0; i < 2; i++) {
-          const int mr = m_base + sc.y + i * kElemRowsJump;
-          vec<InT, 4> qq = vec<InT, 4>(InT(0));
-          if (mr < LIVE) {
-            qq = reinterpret_cast<const device vec<InT, 4>*>(
-                q_head + (size_t)mr * D + db + kk * 16 + sc.x)[0];
-          }
-          for (short j = 0; j < kElemCols; j++) ct_qa[i * kElemCols + j] = qq[j];
-        }
-        for (short hh = 0; hh < 2; hh++) {
-          for (short i = 0; i < 2; i++) {
-            const int kr = t0 + hh * 16 + sc.y + i * kElemRowsJump;
-            vec<InT, 4> kk4 = vec<InT, 4>(InT(0));
-            if (tile_full || kr < kv_end) {
-              kk4 = mtplx_dsplit_load_v4<InT, NT_KV>(
-                  k_head + (size_t)kr * D + db + kk * 16 + sc.x);
-            }
-            for (short j = 0; j < kElemCols; j++)
-              ct_kb[hh * kElemsPerFrag + i * kElemCols + j] = kk4[j];
-          }
-        }
-        mm_qk.run(ct_qa, ct_kb, ct_s);
-      }
-
-      // ── exchange the partial S with the partner half (one barrier per tile) ──
-      {
-        threadgroup float* mine = tg_s + (size_t)(tile_par * NSGS + my_slot) * SBUF;
-        for (short hh = 0; hh < 2; hh++)
-          for (short i = 0; i < 2; i++) {
-            const int idx = (sc.y + i * kElemRowsJump) * TK + hh * 16 + sc.x;
-            float4 v4;
-            v4.x = ct_s[hh * kElemsPerFrag + i * kElemCols + 0];
-            v4.y = ct_s[hh * kElemsPerFrag + i * kElemCols + 1];
-            v4.z = ct_s[hh * kElemsPerFrag + i * kElemCols + 2];
-            v4.w = ct_s[hh * kElemsPerFrag + i * kElemCols + 3];
-            reinterpret_cast<threadgroup float4*>(mine + idx)[0] = v4;
-          }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      float s_raw[2][kElemsPerFrag];
-      for (short hh = 0; hh < 2; hh++)
-        for (short e = 0; e < kElemsPerFrag; e++) s_raw[hh][e] = ct_s[hh * kElemsPerFrag + e];
-      for (int od = 0; od < NDH; od++) {
-        if (od == dh) continue;
-        const threadgroup float* other = tg_s + (size_t)(tile_par * NSGS + mg * NDH + od) * SBUF;
-        for (short hh = 0; hh < 2; hh++)
-          for (short i = 0; i < 2; i++) {
-            const int idx = (sc.y + i * kElemRowsJump) * TK + hh * 16 + sc.x;
-            const float4 v4 = reinterpret_cast<const threadgroup float4*>(other + idx)[0];
-            s_raw[hh][i * kElemCols + 0] += v4.x;
-            s_raw[hh][i * kElemCols + 1] += v4.y;
-            s_raw[hh][i * kElemCols + 2] += v4.z;
-            s_raw[hh][i * kElemCols + 3] += v4.w;
-          }
-      }
-      tile_par ^= 1;
-
-      // ── in-register masked online softmax (identical in both halves) ──
-      float s_p[2][kElemsPerFrag];
-      float tile_f[2];
-      {
-        float tmax[2] = {-1e38f, -1e38f};
-        for (short i = 0; i < 2; i++) {
-          const int m_local = m_base + sc.y + i * kElemRowsJump;
-          const int row_limit = tail_lo + (m_local % QL);
-          const bool live = m_local < LIVE;
-          for (short hh = 0; hh < 2; hh++) {
-            for (short j = 0; j < kElemCols; j++) {
-              const int gp = t0 + hh * 16 + sc.x + j;
-              const float raw = s_raw[hh][i * kElemCols + j];
-              const bool vis = live && gp < kv_end && gp <= row_limit;
-              const float s = vis ? raw * scale : -1e38f;
-              s_p[hh][i * kElemCols + j] = s;
-              tmax[i] = metal::max(tmax[i], s);
-            }
-          }
-        }
-        for (short i = 0; i < 2; i++) {
-          tmax[i] = metal::max(tmax[i], simd_shuffle_xor(tmax[i], ushort(1)));
-          tmax[i] = metal::max(tmax[i], simd_shuffle_xor(tmax[i], ushort(8)));
-          const float new_m = metal::max(row_m[i], tmax[i]);
-          tile_f[i] = metal::exp(row_m[i] - new_m);
-          float tsum = 0.0f;
-          for (short hh = 0; hh < 2; hh++) {
-            for (short j = 0; j < kElemCols; j++) {
-              const float s = s_p[hh][i * kElemCols + j];
-              const float p = (s > -1e37f) ? metal::exp(s - new_m) : 0.0f;
-              s_p[hh][i * kElemCols + j] = p;
-              tsum += p;
-            }
-          }
-          tsum += simd_shuffle_xor(tsum, ushort(1));
-          tsum += simd_shuffle_xor(tsum, ushort(8));
-          row_m[i] = new_m;
-          row_l[i] = row_l[i] * tile_f[i] + tsum;
-        }
-      }
-      for (short i = 0; i < 2; i++) {
-        const float f = tile_f[i];
-        for (int g = 0; g < NGROUPS; g++)
-          for (short hh = 0; hh < 2; hh++)
-            for (short j = 0; j < kElemCols; j++)
-              o_frag[g][hh][i * kElemCols + j] *= f;
-      }
-
-      // ── PV over this simdgroup's 128 output dims ──
-      for (int g = 0; g < NGROUPS; g++) {
-        for (short i = 0; i < kElemsPerFrag; i++) {
-          ct_o[i] = o_frag[g][0][i];
-          ct_o[kElemsPerFrag + i] = o_frag[g][1][i];
-        }
-        for (int kk = 0; kk < 2; kk++) {
-          for (short i = 0; i < 2; i++)
-            for (short j = 0; j < kElemCols; j++)
-              ct_pa[i * kElemCols + j] = InT(s_p[kk][i * kElemCols + j]);
-          for (short hh = 0; hh < 2; hh++) {
-            for (short i = 0; i < 2; i++) {
-              const int kr = t0 + kk * 16 + sc.y + i * kElemRowsJump;
-              vec<InT, 4> v4 = vec<InT, 4>(InT(0));
-              if (tile_full || kr < kv_end) {
-                v4 = mtplx_dsplit_load_v4<InT, NT_KV>(
-                    v_head + (size_t)kr * D + db + g * 32 + hh * 16 + sc.x);
-              }
-              for (short j = 0; j < kElemCols; j++)
-                ct_vb[hh * kElemsPerFrag + i * kElemCols + j] = v4[j];
-            }
-          }
-          mm_pv.run(ct_pa, ct_vb, ct_o);
-        }
-        for (short i = 0; i < kElemsPerFrag; i++) {
-          o_frag[g][0][i] = ct_o[i];
-          o_frag[g][1][i] = ct_o[kElemsPerFrag + i];
-        }
-      }
-    }
-
-    // ── store this half of the partial + (dh == 0) the row stats ──
-    for (short i = 0; i < 2; i++) {
-      const int m_local = m_base + sc.y + i * kElemRowsJump;
-      if (m_local >= LIVE) continue;
-      const int hq_row = kv_head * LIVE + m_local;
-      device PartT* prow = partials + ((size_t)hq_row * n_blocks + block_idx) * D + db;
-      for (int g = 0; g < NGROUPS; g++)
-        for (short hh = 0; hh < 2; hh++)
-          for (short j = 0; j < kElemCols; j++)
-            prow[g * 32 + hh * 16 + sc.x + j] = PartT(o_frag[g][hh][i * kElemCols + j]);
-    }
-    if (dh == 0 && (lane & 0x9) == 0) {
-      for (short i = 0; i < 2; i++) {
-        const int m_local = m_base + sc.y + i * kElemRowsJump;
-        if (m_local < LIVE) {
-          const int hq_row = kv_head * LIVE + m_local;
-          sums[hq_row * n_blocks + block_idx] = row_l[i];
-          maxs[hq_row * n_blocks + block_idx] = (row_l[i] > 0.0f) ? row_m[i] : -1e38f;
-        }
-      }
-    }
-"""
+_SOURCE = _METAL["_SOURCE"]
 
 
 @lru_cache(maxsize=4)

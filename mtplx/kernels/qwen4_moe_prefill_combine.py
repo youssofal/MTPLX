@@ -57,7 +57,10 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
 from ..kernel_selfcheck import lane_disabled
+
+_METAL = metal_beside(__file__)
 
 ENV = "MTPLX_QWEN4_MOE_PREFILL_COMBINE"
 LANE = "qwen4_moe_prefill_combine"
@@ -131,26 +134,7 @@ def _kernel(top_k: int, hidden: int, weighted: bool = True):
         constant constexpr int TY = {ty};
     """
     if weighted:
-        source = """
-            uint idx = thread_position_in_grid.x;
-            uint row = idx / uint(HIDDEN);
-            uint c = idx - row * uint(HIDDEN);
-
-            T totals[TY];
-            for (int y = 0; y < TY; ++y) {
-                totals[y] = T(0);
-            }
-            for (int r = 0; r < TOP_K; ++r) {
-                size_t src = (size_t)inv_order[(size_t)row * TOP_K + r];
-                T prod = y_sorted[src * (size_t)HIDDEN + c] * scores[(size_t)row * TOP_K + r];
-                totals[r % TY] = prod + totals[r % TY];
-            }
-            T total = totals[0];
-            for (int y = 1; y < TY; ++y) {
-                total = totals[y] + total;
-            }
-            out[idx] = total + shared[idx];
-        """
+        source = _METAL["_kernel.source"]
         return mx.fast.metal_kernel(
             name=f"mtplx_qwen4_moe_prefill_combine_k{top_k}_h{hidden}",
             input_names=["y_sorted", "inv_order", "scores", "shared"],
@@ -158,26 +142,7 @@ def _kernel(top_k: int, hidden: int, weighted: bool = True):
             header=header,
             source=source,
         )
-    source = """
-        uint idx = thread_position_in_grid.x;
-        uint row = idx / uint(HIDDEN);
-        uint c = idx - row * uint(HIDDEN);
-
-        T totals[TY];
-        for (int y = 0; y < TY; ++y) {
-            totals[y] = T(0);
-        }
-        for (int r = 0; r < TOP_K; ++r) {
-            size_t src = (size_t)inv_order[(size_t)row * TOP_K + r];
-            T val = y_sorted[src * (size_t)HIDDEN + c];
-            totals[r % TY] = val + totals[r % TY];
-        }
-        T total = totals[0];
-        for (int y = 1; y < TY; ++y) {
-            total = totals[y] + total;
-        }
-        out[idx] = total + shared[idx];
-    """
+    source = _METAL["_kernel.source.2"]
     return mx.fast.metal_kernel(
         name=f"mtplx_qwen4_moe_prefill_combine_preweighted_k{top_k}_h{hidden}",
         input_names=["y_sorted", "inv_order", "shared"],
