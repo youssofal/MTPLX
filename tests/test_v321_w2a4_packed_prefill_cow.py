@@ -2541,8 +2541,10 @@ def test_r2_p1_multilayer_paged_compaction_releases_each_old_layer_immediately()
             return q
 
         drv._active_cache = [_clone_layer(i) for i in range(10)]
+        # A layer shrinks in place, so what has to go is its old pages, not the layer.
         old_refs = [weakref.ref(e) for e in drv._active_cache]
-        assert len({id(r().k_pages) for r in old_refs}) == 10
+        old_pages = [weakref.ref(e.k_pages) for e in drv._active_cache]
+        assert len({id(r()) for r in old_pages}) == 10
 
         reclaim_total, transient_one = drv._reclaimable_paged_pool_bytes()
         compacted_one = pool.nbytes - pool.reclaimable_compact_nbytes
@@ -2588,7 +2590,7 @@ def test_r2_p1_multilayer_paged_compaction_releases_each_old_layer_immediately()
 
         def _record_trim() -> None:
             done = sum(e.pool_cap == 512 for e in drv._active_cache)
-            alive = sum(r() is not None for r in old_refs)
+            alive = sum(r() is not None for r in old_pages)
             trims.append((done, alive, _overlap_bytes()))
 
         with (
@@ -2605,7 +2607,7 @@ def test_r2_p1_multilayer_paged_compaction_releases_each_old_layer_immediately()
             assert done == step_i
             assert alive == 10 - step_i
             assert extra == -step_i * pool.reclaimable_compact_nbytes
-        assert sum(r() is not None for r in old_refs) == 0
+        assert sum(r() is not None for r in old_pages) == 0
         assert [e.pool_cap for e in drv._active_cache] == [512] * 10
     finally:
         for sl in slots:

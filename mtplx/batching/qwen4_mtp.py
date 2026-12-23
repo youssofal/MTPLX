@@ -722,6 +722,10 @@ class _Runner:
                     binding.draft_cap = _capacity(head)
             cap_key = binding.cap
 
+        if self._in_pieces(bucket_n, bucket_n * width):
+            # Such a step has a key of its own, so the faster one recorded after the check takes its place.
+            cap_key = cap_key, "in pieces"
+
         if is_ar:
             eos_id = int(getattr(self.lm.args, "eos_id", 0) or 0)
             _ensure_ar_padded_target(
@@ -937,7 +941,12 @@ class _Runner:
         return None, payload[:-4]
 
     def _maybe_extend_verify_widths(self, driver, batch_size: int, depth: int) -> None:
-        """Prove HC and grouped MoE widths (up to M=64) on trunk + draft head before tracing."""
+        """Prove a new round's hyper-connection widths, and the draft head's one expert layer at its own.
+
+        Not the trunk's expert layers: that check takes seconds, and a group is waiting. Up to 16 rows they
+        were checked at load. A wider size runs 16 rows at a time until the idle server has checked it
+        (``group_rehearsal``).
+        """
         trunk_rows = int(batch_size) * (1 + int(depth))
         draft_widths = (
             tuple(dict.fromkeys((int(batch_size), int(batch_size) * int(depth))))
@@ -951,19 +960,9 @@ class _Runner:
                 if w >= 2 and w != trunk_rows:
                     driver._maybe_extend_hc_verify_width(w)
         rt = getattr(getattr(driver, "state", None), "runtime", None)
-        trunk_target = rt if rt is not None else self.lm
-        if trunk_rows >= 1 or draft_widths:
-            from .. import runtime as _rt_mod
-        if trunk_rows >= 1:
-            try:
-                _rt_mod.extend_qwen4_moe_grouped_verify(trunk_target, (trunk_rows,))
-            except Exception as exc:
-                _LOG.warning(
-                    "Qwen4 MoE grouped verify trunk extend failed at M=%d: %s",
-                    trunk_rows,
-                    exc,
-                )
         if draft_widths:
+            from .. import runtime as _rt_mod
+
             try:
                 eff_mode = getattr(rt, "_mtplx_moe_grouped_down_mode", None)
                 eff_proofs = getattr(rt, "_mtplx_moe_grouped_proofs", None)
@@ -979,6 +978,19 @@ class _Runner:
                     draft_widths,
                     exc,
                 )
+
+    def _in_pieces(self, streams: int, rows: int) -> bool:
+        """Whether a shared round runs its experts 16 rows at a time, because nobody has checked its size yet."""
+
+        from ..kernels import moe_grouped_verify as grouped
+        from ..kernels import moe_wide
+
+        if streams < 2 or rows <= grouped.PIECE:
+            return False
+        return any(
+            not grouped.checked(block, rows) and not moe_wide.serves(block, rows) and grouped.serves_in_pieces(block, rows)
+            for block in (getattr(layer, "mlp", None) for layer in self.lm.model.layers)
+        )
 
     def _separate(
         self,
@@ -1009,6 +1021,8 @@ class _Runner:
         # MLX specializes the trace on actual input shapes. The wrapper does
         # not capture bank capacities. Metal still keys on the full geometry.
         trace_key = keys, depth, blocks, draft_blocks, copying, short, paged_spec
+        if self._in_pieces(len(keys), len(keys) * (1 + depth)):
+            trace_key += ("in pieces",)
         program = self.programs.get(trace_key)
         if program is None:
             t_compile = time.perf_counter_ns()

@@ -11068,9 +11068,11 @@ def _anthropic_prompt_too_long(exc: HTTPException) -> HTTPException | None:
     Claude Code answers HTTP 400 "prompt is too long" by compacting the
     conversation and carrying on by itself. The same refusal as a 507 it sends
     again unchanged, ten times over some minutes, and then stops with the error
-    (2.1.355). A refusal that ends when other work does stays a 507: there the
-    retry is right. A refusal inside an open stream needs nothing here, because
-    Claude Code asks again without streaming and that request lands here."""
+    (2.1.355). From "N tokens > LIMIT maximum" it also reads how much to leave
+    out, so that the compaction itself fits. A refusal that ends when other work
+    does stays a 507: there the retry is right. A refusal inside an open stream
+    needs nothing here, because Claude Code asks again without streaming and
+    that request lands here."""
 
     detail = exc.detail if isinstance(exc.detail, dict) else {}
     memory = detail.get("memory")
@@ -11081,17 +11083,31 @@ def _anthropic_prompt_too_long(exc: HTTPException) -> HTTPException | None:
         and memory.get("action") != "answer_room"
     ):
         return None
+    tokens = f"{int(memory.get('prompt_tokens') or 0)} tokens"
+    fits = memory.get("prompt_tokens_that_fit")
+    size = tokens if fits is None else f"{tokens} > {int(fits)} maximum"
     return HTTPException(
         status_code=400,
         detail={
             **detail,
             "message": (
-                f"prompt is too long: {int(memory.get('prompt_tokens') or 0)} tokens, "
-                "more than this Mac's memory can hold right now. "
-                f"{_http_exception_message(exc)}"
+                f"prompt is too long: {size}, more than this Mac's memory can hold "
+                f"right now. {_http_exception_message(exc)}"
             ),
             "code": "context_length_exceeded",
         },
+    )
+
+
+def _is_answer_memory_stop(error: Mapping[str, Any]) -> bool:
+    """Whether a stream's error says that memory ended an answer part-way."""
+
+    detail = error.get("detail")
+    memory = detail.get("memory") if isinstance(detail, Mapping) else None
+    return (
+        isinstance(memory, Mapping)
+        and memory.get("action") == "answer_memory_stop"
+        and int(memory.get("completion_tokens") or 0) > 0
     )
 
 
@@ -11241,6 +11257,14 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
                 return
             if "error" in payload:
                 error = payload.get("error") or {}
+                if opened_any_block and _is_answer_memory_stop(error):
+                    # On an error Claude Code (2.1.355) throws the text away and stops.
+                    # At a token limit it keeps the text and goes on from there by
+                    # itself; if that no longer fits, the admission asks it to compact.
+                    memory = error["detail"]["memory"]
+                    stop_reason = "max_tokens"
+                    usage = _anthropic_usage_from_openai_usage(memory)
+                    break
                 yield _anthropic_sse(
                     "error",
                     {
@@ -28007,6 +28031,16 @@ def _gib_text(value: Any) -> str:
         return "unknown"
 
 
+def _prompt_tokens_that_fit(state: Any, prompt_tokens: int, short_bytes: int) -> int | None:
+    """The longest prompt there is room for, when this one is ``short_bytes`` too big.
+    None when the server has no price for a token."""
+
+    per_token = int(_admission_geometry(state).live_bytes_per_token)
+    if per_token <= 0:
+        return None
+    return max(0, int(prompt_tokens) - -(-max(0, int(short_bytes)) // per_token))
+
+
 def _admission_holders_text(receipt: Mapping[str, Any]) -> str:
     holders = receipt.get("holders")
     if not isinstance(holders, Mapping):
@@ -28173,6 +28207,8 @@ def _prefill_admission_refusal(
         )
         if receipt.get(key) is not None
     }
+    if receipt.get("refusal_reason") == "projected_over_limit_after_reclamation":
+        memory["prompt_tokens_that_fit"] = _prompt_tokens_that_fit(state, prompt_tokens, over)
     released_receipt = receipt.get("idle_release")
     if isinstance(released_receipt, Mapping):
         memory["idle_release"] = {
@@ -30460,7 +30496,12 @@ def _answer_room(
     if cap >= min(requested, _ANSWER_ROOM_FLOOR_TOKENS):
         receipt["answer_token_cap"] = int(min(cap, requested))
         return receipt
+    short_rows = (
+        min(requested, _ANSWER_ROOM_FLOOR_TOKENS) + depth
+        - slack_rows - (room - transient) // live_w
+    )
     receipt["refused"] = True
+    receipt["prompt_tokens_that_fit"] = max(0, prompt_tokens - short_rows)
     return receipt
 
 
@@ -41084,29 +41125,21 @@ class _Qwen4BatchedExecutionDriver:
         except Exception:
             pass
 
-    def _maybe_extend_moe_verify_width(
-        self, rows: int, *, include_mtp: bool = False
-    ) -> None:
-        if rows < 1:
+    def _maybe_extend_draft_moe_width(self, rows: int) -> None:
+        """The draft head's one expert layer. The trunk's are the idle server's to check (``group_rehearsal``)."""
+        mtp_m = getattr(self.lm, "mtp", None)
+        if rows < 1 or mtp_m is None:
             return
         try:
             from mtplx import runtime as _rt_mod
 
             rt = getattr(self.state, "runtime", None)
-            if include_mtp:
-                mtp_m = getattr(self.lm, "mtp", None)
-                if mtp_m is not None:
-                    _rt_mod.extend_qwen4_moe_grouped_verify(
-                        mtp_m,
-                        (rows,),
-                        down_mode=getattr(rt, "_mtplx_moe_grouped_down_mode", None),
-                        proofs=getattr(rt, "_mtplx_moe_grouped_proofs", None),
-                    )
-            else:
-                _rt_mod.extend_qwen4_moe_grouped_verify(
-                    rt if rt is not None else self.lm,
-                    (rows,),
-                )
+            _rt_mod.extend_qwen4_moe_grouped_verify(
+                mtp_m,
+                (rows,),
+                down_mode=getattr(rt, "_mtplx_moe_grouped_down_mode", None),
+                proofs=getattr(rt, "_mtplx_moe_grouped_proofs", None),
+            )
         except Exception:
             pass
 
@@ -44946,7 +44979,7 @@ class _Qwen4BatchedExecutionDriver:
             )
         )
         self._maybe_extend_hc_verify_width(B)
-        self._maybe_extend_moe_verify_width(B, include_mtp=True)
+        self._maybe_extend_draft_moe_width(B)
         with attention_phase("decode"):
             for j in range(K):
                 tok_emb = self.lm.model.embed_tokens(cur_tok)
@@ -44968,7 +45001,6 @@ class _Qwen4BatchedExecutionDriver:
         verify_ids = mx.concatenate([base_tok_mx, draft_mat], axis=1)  # [B, 1 + K]
 
         self._maybe_extend_hc_verify_width(B * (1 + K))
-        self._maybe_extend_moe_verify_width(B * (1 + K))
         snaps = snapshot_qwen4_batch_states(self._active_cache)
         cap_tok = _VERIFY_CAPTURE.set(True)
         try:
@@ -45098,7 +45130,7 @@ class _Qwen4BatchedExecutionDriver:
         if max_acc > 0:
             hist_rows = B * max_acc
             self._maybe_extend_hc_verify_width(hist_rows)
-            self._maybe_extend_moe_verify_width(hist_rows, include_mtp=True)
+            self._maybe_extend_draft_moe_width(hist_rows)
             w_adv = widened_all[:, :max_acc, :]
             tok_adv = draft_mat[:, :max_acc]
             tok_emb_adv = self.lm.model.embed_tokens(tok_adv)
@@ -45372,7 +45404,6 @@ class _Qwen4BatchedExecutionDriver:
             self._active_mtp_cache = None
         if B >= 2:
             self._maybe_extend_hc_verify_width(B)
-            self._maybe_extend_moe_verify_width(B)
         with attention_phase("decode"):
             logits = self.model(x, cache=self._active_cache)  # [B, 1, V]
             widened = getattr(self.lm.model, "_last_widened", None)
@@ -56442,6 +56473,7 @@ def _v3_memory_stop_http_exception(
     memory_stop: Mapping[str, Any],
     *,
     request_id: str,
+    prompt_tokens: int,
     completion_tokens: int = 0,
 ) -> HTTPException:
     """Explicit 507 for a V3 slot stopped on ``qwen4_cache_growth_refused``.
@@ -56449,7 +56481,7 @@ def _v3_memory_stop_http_exception(
     Preserves surviving sibling slots (does NOT call ``_shed_after_allocation_failure``)
     and routes straight to HTTP 507 (pre-headers/non-stream) or an explicit SSE
     error frame (post-tokens) instead of falling through to ``finish_reason="length"``
-    or ``"stop"``.
+    or ``"stop"``. ``/v1/messages`` keeps the text and ends at ``max_tokens``.
     """
     stop_payload = dict(memory_stop)
     reason = str(stop_payload.get("reason") or "qwen4_cache_growth_refused")
@@ -56473,6 +56505,7 @@ def _v3_memory_stop_http_exception(
                 "action": "answer_memory_stop",
                 "phase": "decode",
                 "request_id": request_id,
+                "prompt_tokens": int(prompt_tokens),
                 **stop_payload,
             },
             "completion_tokens": tokens,
@@ -56487,7 +56520,9 @@ _GROUP_REFUSAL_RETRY = {
 }
 
 
-def _group_admission_refusal(refusal: Exception, prompt_tokens: int) -> HTTPException:
+def _group_admission_refusal(
+    state: Any, refusal: Exception, prompt_tokens: int
+) -> HTTPException:
     """The group scheduler's refusal, told like the single-stream admission's:
     what does not fit, and whether waiting helps."""
 
@@ -56510,6 +56545,7 @@ def _group_admission_refusal(refusal: Exception, prompt_tokens: int) -> HTTPExce
             "retry_when": when,
             "retry_can_succeed": when != "never_at_this_limit",
             "prompt_tokens": int(prompt_tokens),
+            "prompt_tokens_that_fit": _prompt_tokens_that_fit(state, prompt_tokens, need - room),
             "projected_bytes_after": need,
             "limit_bytes": room,
         }
@@ -56628,7 +56664,7 @@ def _run_v3_scheduler_generation_dispatched(
     try:
         fut = adapter.submit_request(spec)
     except (ZeroBudgetRefusalError, V3AdmissionRefusalError) as refusal_exc:
-        raise _group_admission_refusal(refusal_exc, len(prompt_ids)) from refusal_exc
+        raise _group_admission_refusal(state, refusal_exc, len(prompt_ids)) from refusal_exc
 
     def _release_cancelled_v3_slot() -> None:
         """Schedule owner-thread drain of cancelled/failed slot KV/MTP state (zero cross-thread MLX)."""
@@ -56757,7 +56793,7 @@ def _run_v3_scheduler_generation_dispatched(
         _release_cancelled_v3_slot()
         raise
     except (ZeroBudgetRefusalError, V3AdmissionRefusalError) as refusal_exc:
-        raise _group_admission_refusal(refusal_exc, len(prompt_ids)) from refusal_exc
+        raise _group_admission_refusal(state, refusal_exc, len(prompt_ids)) from refusal_exc
     except RuntimeError as rt_exc:
         if "cancelled" in str(rt_exc).lower():
             _release_cancelled_v3_slot()
@@ -56815,6 +56851,7 @@ def _run_v3_scheduler_generation_dispatched(
             state,
             memory_stop if isinstance(memory_stop, Mapping) else {"reason": str(memory_stop)},
             request_id=req_id,
+            prompt_tokens=len(prompt_ids),
             completion_tokens=stopped_tokens,
         )
     if "qwen4_mtp_receipt" in slot.metadata:

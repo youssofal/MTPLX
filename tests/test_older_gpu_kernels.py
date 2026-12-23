@@ -49,7 +49,9 @@ for dtype in (mx.float16, mx.bfloat16):
                               (8, 64, 768, 3072), (4, 64, 2816, 2048), (8, 32, 1280, 1024)):
         linear = layer(k, n, bits, group, dtype, bits * n)
         pack = dict(scales=linear.scales, biases=linear.biases, transpose=True, group_size=group, bits=bits)
-        for rows in (2, 3, 4, 5):
+        for rows in (2, 3, 4, 5, 9, 13):
+            if rows >= one._library_rows(k, n):
+                continue  # one matrix product in the library itself
             sharp = products.sharp_rows((linear.weight, linear.scales, linear.biases), Product(k, n, Packing(group, bits)), dtype, rows, n)
             for kind, x in (("random", (mx.random.normal((rows, k)) * 3).astype(dtype)), ("sharp", sharp)):
                 x = x[None]
@@ -74,17 +76,17 @@ text = products.every_row(forms[0], shapes[0], "A", ("w", "s", "b"), "x", "y", "
 out["fused"] = [forms is not None and all(f != products.WIDE for f in forms), "mtplx_one_read::product" in str(text)]
 out["report"] = one.report()
 
-# The hyper-connection read with 16-bit mixers (off before M3 until now): three launches, within half a 16-bit step of the
-# library's chain, and no farther than that chain from the same read in 32-bit.
+# The hyper-connection read with 16-bit mixers (off before M3 until now): three launches, every bit of the library's chain.
+# ``install`` proves its widths itself; the calls below are inputs it has not seen.
 from types import SimpleNamespace
 from mtplx.kernels import hc_read_older_gpus as older, hc_verify_read as hc
 from mtplx.models.qwen4_exp import GatedResidual
 
-def residual(seed, dtype, width, rank, combine=True, cast=None):
+def residual(seed, dtype, width, rank, combine=True):
     module = GatedResidual(SimpleNamespace(hc_count=4, hidden_size=width, hc_lowrank=rank, rms_norm_eps=1e-6), use_combine=combine)
     keys = mx.random.split(mx.random.key(seed), 4)
-    make = lambda shape, size, key: (size * mx.random.normal(shape, key=key)).astype(dtype).astype(cast or dtype)
-    module.hc_norm.weight = (1 + make((4 * width,), 0.1, keys[0]).astype(mx.float32)).astype(dtype).astype(cast or dtype)
+    make = lambda shape, size, key: (size * mx.random.normal(shape, key=key)).astype(dtype)
+    module.hc_norm.weight = (1 + make((4 * width,), 0.1, keys[0]).astype(mx.float32)).astype(dtype)
     module.input_mix_weight_down.weight = make((rank, 4 * width), 0.01, keys[1])
     module.input_mix_weight_up.weight = make((4 * width, rank), 0.06, keys[2])
     if combine:
@@ -96,21 +98,57 @@ out["read"] = {}
 reads = [(*shape, dtype) for shape in (("35B", 2048, 256), ("Flash-Next", 2560, 320)) for dtype in (mx.float16, mx.bfloat16)]
 for name, width, rank, dtype in reads:
     hc.reset_for_tests()
-    module, exact = residual(1, dtype, width, rank), residual(1, dtype, width, rank, cast=mx.float32)
+    module = residual(1, dtype, width, rank)
     model = SimpleNamespace(layers=[SimpleNamespace(attn_hyper_connection=module)], hyper_connection_mixer=residual(2, dtype, width, rank, False))
-    report = hc.install(model, rows=(2, 3, 4, 5, 6, 7, 8))
+    report = hc.install(model, rows=(2, 3, 4, 5, 6, 7, 8, 9, 13, 15))
     row = {"served": older.serves(4, width, rank) and report["installed"], "reason": report["disabled_reason"]}
-    for rows in (2, 4, 7):
+    for rows in (2, 4, 7, 13):
         x = (mx.random.normal((1, rows, 4 * width)) * 3).astype(dtype)
         hc._PROBING[0] = True  # the library's chain
-        stock, truth = mx.compile(module)(x)[0], exact(x.astype(mx.float32))[0]
-        mx.eval(stock, truth)
+        stock = mx.compile(module)(x)[0]
+        mx.eval(stock)
         hc._PROBING[0] = False
         mine = hc.read_rows(x[0], module.hc_norm.weight, module.input_mix_weight_down.weight, module.input_mix_weight_up.weight,
                             module.block_inject_weight.weight, None, None, hc=4, eps=1e-6, sigmoid=hc.sigmoid_table(dtype))[0]
-        far = lambda got: mx.sqrt(mx.mean(mx.square(got.astype(mx.float32).reshape(-1) - truth.reshape(-1)))).item()
-        row[str(rows)] = [far(mine), far(stock)]
+        row[str(rows)] = same(mine.reshape(-1), stock.reshape(-1))
     out["read"][f"{name} {dtype}"] = row
+
+# The same read where another order of adding shows in most values, not in two of 10,000: rows both products of the streams nearly
+# cancel on (each stream by itself, so its norm does not matter), then up weights that nearly cancel on the mix.
+import numpy as np
+
+def cancel(rows, weights):
+    x, w = (np.array(a.astype(mx.float32), dtype=np.float64) for a in (rows, weights))
+    return mx.array(x - np.linalg.solve(w @ w.T, w @ x.T).T @ w, dtype=mx.float32)
+
+def order_shows(x, w):  # the library's own product with the inner side turned round
+    return int(mx.sum(mx.matmul(x, w.T).view(mx.uint16) != mx.matmul(x[:, ::-1], w[:, ::-1].T).view(mx.uint16)).item())
+
+out["sharp_read"], rows = {}, 13
+for name, width, rank, dtype in reads:
+    module, draw = residual(3, dtype, width, rank), lambda size, *shape: size * mx.random.normal(shape)
+    down, up, inject, norm = module.input_mix_weight_down, module.input_mix_weight_up, module.block_inject_weight, module.hc_norm
+    norm.weight = mx.ones((4 * width,), dtype)
+    down.weight, inject.weight = draw(0.64, rank, 4 * width).astype(dtype), draw(640 if dtype == mx.float16 else 40, 4, 4 * width).astype(dtype)
+    one_each = mx.eye(rank)[(mx.arange(4 * width) + mx.arange(4 * width) // width) % rank]
+    up.weight = ((1024 if dtype == mx.float16 else 64) * one_each).astype(dtype)
+    both = mx.concatenate([down.weight, inject.weight])
+    x = mx.concatenate([cancel(draw(3, rows, width), both[:, s * width : (s + 1) * width]) for s in range(4)], axis=1).astype(dtype)
+    row = {"shows": [order_shows(norm(x), down.weight)]}
+    for part in ("down", "up"):
+        if part == "up":
+            x, down.weight = draw(3, rows, 4 * width).astype(dtype), draw(0.05, rank, 4 * width).astype(dtype)
+            mix = nn.silu(mx.matmul(norm(x), down.weight.T) / 4)
+            up.weight = cancel(draw(125 if dtype == mx.float16 else 8, 4 * width, rank), mix).astype(dtype)
+            row["shows"].append(order_shows(mix, up.weight))
+        mx.eval(x, module.parameters())
+        hc._PROBING[0] = True
+        want = mx.compile(module)(x[None])
+        mx.eval(want)
+        hc._PROBING[0] = False
+        got = hc.read_rows(x, norm.weight, down.weight, up.weight, inject.weight, None, None, hc=4, eps=1e-6, sigmoid=hc.sigmoid_table(dtype))
+        row[part] = [same(got[0].reshape(-1), want[0].reshape(-1)), same(got[2].reshape(-1), want[2].reshape(-1))]
+    out["sharp_read"][f"{name} {dtype}"] = row
 
 # Experts stored as 16-level codes: rotating each row once gives the bits of rotating it inside every read.
 from mtplx.kernels import rotated_rows as lut
@@ -153,8 +191,9 @@ for dtype in (mx.float16, mx.bfloat16):
             got.append(run())
         out["experts"][f"{dtype} rows {rows}"] = [same(a, b) and bool(mx.all(mx.isfinite(b)).item()) and bool(mx.any(b != 0).item()) for a, b in zip(*got)]
 
-# Packs with plain experts: from 3.0 to 3.2.1 the load check refused every check of 2 or more rows here, because the library
-# sums rows one at a time before M3 and the kernel does not. Optimized-Quality and Flash-Next then ran the slow chain.
+# Packs with plain experts: from 3.0 to 3.2.1 the load check refused every check of 2 or more rows here, because the fused
+# kernels add a router's and a shared expert's rows in the order of an M3, and an M1 runs those rows one by one. Optimized-Quality
+# and Flash-Next then ran the slow chain. The load check still asks for every bit.
 import sys
 sys.path.insert(0, "tests")
 from test_moe_grouped_verify import _synthetic_layer
@@ -180,13 +219,16 @@ def test_m1_checks_read_the_weights_once_with_the_library_bits():
     out = json.loads(run.stdout.split("RESULT", 1)[1])
     assert out["repeats"] and out["installed"] and out["one_row_untouched"]
     wrong = {name: checks for name, checks in out["bits"].items() if not all(checks)}
-    assert len(out["bits"]) == 128 and not wrong
+    assert len(out["bits"]) == 184 and not wrong
     assert all(out["fused"]) and not out["report"]["refused"] and out["classes"] == 24
     for name, row in out["read"].items():
         assert row.pop("served"), (name, row)
         row.pop("reason")
-        assert all(mine <= 1.02 * stock for mine, stock in row.values()), (name, row)
+        assert len(row) == 4 and all(row.values()), (name, row)
     assert len(out["read"]) == 4
+    for name, row in out["sharp_read"].items():
+        assert min(row["shows"]) >= 5 and all(row["down"] + row["up"]), (name, row)
+    assert len(out["sharp_read"]) == 4
     assert len(out["plain_experts"]) == 4 and not any(refused for refused, _why in out["plain_experts"].values()), out["plain_experts"]
     assert len(out["experts"]) == 8 and all(all(v) for v in out["experts"].values()), out["experts"]
 

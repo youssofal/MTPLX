@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Several rows over one read of the weights, on M1 and M2.
 
-A draft check multiplies two to eight rows by the same packed matrix.  From
-GPU generation 15 (M3) on, the library streams the rows over one decode of
-the weights.  On generations 13 and 14 it does not: it runs one product per
-row, and every row reads and decodes the whole matrix again.  A four-row
-check of a 35B then moves about four times the dense weights of one token,
-which is where an M1 or M2 lost its speed.
+A draft check multiplies several rows by the same packed matrix: two to eight,
+nine or thirteen while it copies, sixteen for four agents at once.  From GPU
+generation 15 (M3) on, the library streams the rows over one decode of the
+weights.  On generations 13 and 14 it does not: it runs one product per row, and
+every row reads and decodes the whole matrix again.  A four-row check of a 35B
+then moves about four times the dense weights of one token.
 
 Here the rows share one walk over the weights.  Each row keeps the one-row
 product's own arithmetic, lane for lane and in the same order of sums, so
@@ -54,8 +54,8 @@ CUT = "one_read_rows"
 _NAME = "mtplx_one_read_rows_"
 #: Rows that share one walk.  More rows run as walks of this many.
 CHUNK = 4
-#: The widest draft check served.
-MAX_ROWS = 8
+#: The widest draft check served.  Many products leave the library's row by row loop before that (``_library_rows``).
+MAX_ROWS = 16
 #: Output rows a 64-thread group owns, four per simdgroup, as in the library's one-row product.
 _BLOCK = 8
 _THREADS = 64

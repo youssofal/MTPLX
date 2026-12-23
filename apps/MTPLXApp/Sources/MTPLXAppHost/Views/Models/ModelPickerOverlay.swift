@@ -110,6 +110,14 @@ struct ModelPickerOverlay: View, Equatable {
     /// from under the pointer.
     @State private var holdsUpdateAnswer = false
     private var shownUpdates: [ModelUpdateInfo] { holdsUpdateAnswer ? [] : modelUpdates }
+    /// The rows on screen are a first list: what the last run found, not
+    /// yet checked (the launch after an install or an update).
+    @State private var showsFirstList = false
+    /// The checked list, when it landed on a menu open over a first list
+    /// and holds rows that list did not have. They would push the others
+    /// from under the pointer, so they wait here until the menu closes;
+    /// the rows on screen take their checked state where they are.
+    @State private var checkedRowsForNextOpen: [ModelPickerPreparedOption]?
     /// `mtplx hardware inspect` has answered for this app run.
     @State private var engineHardwareResolved = false
     @State private var hardwareTask: Task<Void, Never>?
@@ -175,6 +183,10 @@ struct ModelPickerOverlay: View, Equatable {
                 runEnterChoreography()
             } else {
                 runExitChoreography()
+                if let rows = checkedRowsForNextOpen {
+                    checkedRowsForNextOpen = nil
+                    preparedRows = rows
+                }
             }
         }
         .task(id: presented) {
@@ -1486,16 +1498,18 @@ struct ModelPickerOverlay: View, Equatable {
             await previous?.value
             guard !Task.isCancelled else { return }
             let downloader = backend.modelDownloader
-            if preparedRows.isEmpty, PackCheckMemo.canGuess {
+            if preparedRows.isEmpty,
+               let (rows, references) = await Self.pickerRows(signature, downloader: downloader, guessing: true)
+            {
                 // Nothing is listed yet (the first launch after an install
                 // or an update): draw what the last run found, at once.
                 // The checked list below takes its place row for row.
-                let (rows, references) = await Self.pickerRows(signature, downloader: downloader, guessing: true)
                 guard !Task.isCancelled else { return }
-                show(rows, references: references, signature: signature)
+                show(rows, references: references, signature: signature, firstList: true)
             }
-            let (rows, references) = await Self.pickerRows(signature, downloader: downloader, guessing: false)
-            guard !Task.isCancelled else { return }
+            guard let (rows, references) = await Self.pickerRows(signature, downloader: downloader, guessing: false),
+                  !Task.isCancelled
+            else { return }
             show(rows, references: references, signature: signature)
             for row in rows {
                 if let report = row.localIntegrityReport {
@@ -1510,8 +1524,18 @@ struct ModelPickerOverlay: View, Equatable {
     private func show(
         _ rows: [ModelPickerPreparedOption],
         references: [String: String],
-        signature: ModelPickerCatalogSignature
+        signature: ModelPickerCatalogSignature,
+        firstList: Bool = false
     ) {
+        var rows = rows
+        checkedRowsForNextOpen = nil
+        if presented, showsFirstList, !firstList,
+           let kept = Self.rowsKeptInPlace(preparedRows, checked: rows), kept != rows
+        {
+            checkedRowsForNextOpen = rows
+            rows = kept
+        }
+        showsFirstList = firstList
         // An unchanged list is not written again: nothing redraws.
         if preparedRows != rows { preparedRows = rows }
         if removalReferences != references { removalReferences = references }
@@ -1524,16 +1548,31 @@ struct ModelPickerOverlay: View, Equatable {
         }
     }
 
+    /// The rows on screen in their places, each as the check found it, or
+    /// nil when the check dropped one of them: then the list has to change.
+    nonisolated static func rowsKeptInPlace(
+        _ shown: [ModelPickerPreparedOption],
+        checked: [ModelPickerPreparedOption]
+    ) -> [ModelPickerPreparedOption]? {
+        let byID = Dictionary(checked.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let kept = shown.compactMap { byID[$0.id] }
+        return kept.count == shown.count ? kept : nil
+    }
+
     /// The list's rows, read off the main thread. Guessed: each pack as the
-    /// last run left it (see `PackCheckMemo.guessing`), nothing kept. Checked:
-    /// every pack verified, weight-file headers included, and remembered.
+    /// last run left it (see `PackCheckMemo.guessing`), nothing kept, and
+    /// nil on a Mac with nothing to guess from. Checked: every pack
+    /// verified, weight-file headers included, and remembered.
     private nonisolated static func pickerRows(
         _ signature: ModelPickerCatalogSignature,
         downloader: ModelDownloader,
         guessing: Bool
-    ) async -> ([ModelPickerPreparedOption], [String: String]) {
-        await Task.detached(priority: .userInitiated) {
-            PackCheckMemo.$guessing.withValue(guessing) {
+    ) async -> ([ModelPickerPreparedOption], [String: String])? {
+        await Task.detached(priority: .userInitiated) { () -> ([ModelPickerPreparedOption], [String: String])? in
+            // Asked here: the answer reads the old folder list and looks up
+            // each remembered pack on its drive, which may be asleep.
+            if guessing, !PackCheckMemo.canGuess { return nil }
+            return PackCheckMemo.$guessing.withValue(guessing) {
                 let rows = MTPLXModelOption.pickerCatalog(
                     customModels: signature.customModels,
                     currentModel: signature.currentModel,

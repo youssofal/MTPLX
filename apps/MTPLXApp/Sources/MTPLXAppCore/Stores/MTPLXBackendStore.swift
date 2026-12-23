@@ -3723,6 +3723,8 @@ public final class MTPLXBackendStore: ObservableObject {
     /// sampler on the chat lanes only.
     public func clearLiveMetricsState(target: LaunchTarget? = nil) {
         let carriedSettings = carryableLiveSettingsForCurrentModel(target: target)
+        // "The model runs, and macOS runs the fans" is about a running engine.
+        fanModeApplyNotice = nil
         health = nil
         capabilities = nil
         snapshot = nil
@@ -6718,7 +6720,9 @@ public final class MTPLXBackendStore: ObservableObject {
     }
 
     /// Install the fan helper (macOS asks for the password once), then
-    /// put the running engine on the saved Max.
+    /// put the running engine on the saved Max. The engine has already
+    /// failed to hold the fans, so nothing is asked first: a helper that
+    /// is on disk without its permission also reports itself available.
     public func setUpFanControl() async {
         guard !settingUpFanControl else { return }
         guard fanControlSetup != nil || Self.fanHardwareAllowed else { return }
@@ -6734,7 +6738,7 @@ public final class MTPLXBackendStore: ObservableObject {
                         environment: environment
                     )
                     return FanControlInstaller(processEnvironment: environment)
-                        .ensureReady(executable: executable, subprocess: SubprocessInterruptBox()) { _ in }
+                        .install(executable: executable, subprocess: SubprocessInterruptBox())
                 } catch {
                     let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                     return FanControlSetupResult(ok: false, exitCode: nil, message: message)

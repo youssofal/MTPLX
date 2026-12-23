@@ -148,6 +148,14 @@ class PagedPageOffsets(NamedTuple):
 StateWindow = (tuple[int, int | tuple[int, int], int | RowOffsets | PagedPageOffsets, int]
                | tuple[int, int | tuple[int, int], int | RowOffsets | PagedPageOffsets, int, int])
 
+
+class ReadPastItsRows(tuple):
+    """The window of a bank whose rows a step reads before it has written the last of them.
+
+    The check runs MLX after the replay, on the same banks. Here MLX would read what the replay left
+    where the replay read older rows, so the replay gets a copy of this bank instead.
+    """
+
 REPLAY_ENV = "MTPLX_NATIVE_ENGINE_REPLAY"  # "0": record, build and dump; never replay
 # "1": per-step GPU times, once per key, into the dump folder; "forms": that,
 # the parameter names of the pinned buffers, and every dispatch form timed
@@ -2819,7 +2827,8 @@ class ReplaySite:
         new program of the founder's 156K session off the engine
         (``verify_memory``, 4,264 rounds). The replay runs on the banks
         themselves. Each round writes its own rows of a bank before it reads
-        them, so the MLX path that follows computes the same result from the
+        them (a bank where it does not is ``ReadPastItsRows``, and copied), so
+        the MLX path that follows computes the same result from the
         bank as the replay left it; what must be shown is that the replay
         wrote nothing else, and that its rows are MLX's. So every bank is
         digested before and after the replay (``digest``: 64 bits per 32 KiB,
@@ -3011,6 +3020,8 @@ class ReplaySite:
             if state_output is not None and ir.output_alias.get(state_output) != index:
                 plan.relocated = True
                 self.counters["relocated_bank_checks"] += 1
+                continue
+            if isinstance(window, ReadPastItsRows):
                 continue
             spec = ir.inputs[index]
             array = inputs[index]

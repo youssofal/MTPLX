@@ -9252,7 +9252,17 @@ def qwen4_cache_arrays(entry: Any) -> list[mx.array]:
 def start_cache_copies(*caches: Optional[list[Any]]) -> None:
     """Send every pending copy of ``caches`` to the GPU in one go. The next round queues behind it; nobody waits here."""
 
-    mx.async_eval([a for cache in caches for entry in cache or () for a in qwen4_cache_arrays(entry)])
+    entries = [entry for cache in caches for entry in cache or ()]
+    # The recurrent banks these copies replace are freed all at once. MLX hands freed memory back to macOS
+    # while its free list is full, however old what lies in there, and the next change would wait for new
+    # memory. The oldest makes room instead.
+    freed = sum(a.nbytes for e in entries if isinstance(e, ArraysCache) for a in e.state if a is not None)
+    limit = mx.set_cache_limit(1 << 60)  # the only way to read it; no other thread may meet a low one
+    mx.set_cache_limit(max(0, limit - freed))
+    try:
+        mx.async_eval([a for entry in entries for a in qwen4_cache_arrays(entry)])
+    finally:
+        mx.set_cache_limit(limit)
 
 
 # New banks that may be in flight at once while the old ones are still there. A layer of long
@@ -16603,9 +16613,12 @@ class DecoderLayer(nn.Module):
             step = moe_wide.forward
         elif 1 <= rows <= 64 and moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
             step = moe_grouped_verify.forward
-            how["down_mode"] = getattr(self.mlp, "_mtplx_moe_grouped_down_mode", "auto")
+        elif streams > 1 and moe_grouped_verify.serves_in_pieces(self.mlp, rows, mixed.dtype):
+            step = moe_grouped_verify.in_pieces  # nobody has checked this size yet, and a group does not wait for it
         else:
             return None
+        if step is not moe_wide.forward:
+            how["down_mode"] = getattr(self.mlp, "_mtplx_moe_grouped_down_mode", "auto")
         if defer_combine:
             return hyper, (step(self.mlp, mixed, **how), inject)
         return step(self.mlp, mixed, hyper, inject, **how)

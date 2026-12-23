@@ -116,6 +116,20 @@ def _prove(stage: _Stage, states: tuple, slots: tuple, drafts: int, should_stop:
     return False
 
 
+def _check_experts(state: Any, rows: int, should_stop: Callable[[], bool]) -> bool:
+    """Put the expert step through its check at a size the load does not prove, a layer at a time. False: a request
+    came. It waits for one layer at most, and the next call goes on with the rest."""
+
+    from ..kernels.moe_grouped_verify import PIECE
+    from ..runtime import extend_qwen4_moe_grouped_verify
+
+    runtime = getattr(state, "runtime", None)
+    if runtime is None or rows <= PIECE:
+        return True
+    report = extend_qwen4_moe_grouped_verify(runtime, (rows,), should_stop=should_stop)
+    return not (report or {}).get("stopped")
+
+
 def steps(planner: Any, drafts: int) -> list[tuple[int, int, int, bool]]:
     """(chat, agents, drafts, all words) to prove: what a fresh group picks, the depths it may move to, wide groups,
     then the first picks once more with drafts from the whole vocabulary."""
@@ -138,8 +152,8 @@ def run(state: Any, should_stop: Callable[[], bool]) -> bool:
     runner = qwen4_mtp.runner_of(driver)
     if runner.disabled:
         return True
+    lanes = int(getattr(adapter, "max_lanes", 1) or 1)
     if runner.unproved is None:
-        lanes = int(getattr(adapter, "max_lanes", 1) or 1)
         window = int(getattr(state, "context_window", 0) or 0) or CHATS[-1]
         plan = steps(driver.mtp_planner, int(getattr(state.args, "depth", None) or 3))
         runner.unproved = [
@@ -151,9 +165,9 @@ def run(state: Any, should_stop: Callable[[], bool]) -> bool:
         presence_penalty=float(getattr(args, "default_presence_penalty", None) or 0.0),
         frequency_penalty=float(getattr(args, "default_frequency_penalty", None) or 0.0))
     while runner.unproved:
-        if should_stop():
-            return False
         chat, agents, drafts, all_words = runner.unproved[0]
+        if not _check_experts(state, agents * (1 + drafts), should_stop) or should_stop():
+            return False
         agent = agent or _agent(driver)
         with rehearsal.rehearsing(chat):
             proved = _prove(*_group(driver, agent, agents, chat, sampler, all_words), drafts, should_stop)
@@ -167,4 +181,6 @@ def run(state: Any, should_stop: Callable[[], bool]) -> bool:
     if agent is not None:
         del agent
         mx.clear_cache()  # the invented groups' memory: up to 32 agents, more than anybody here needs
-    return True
+    # A group too large to rehearse at least finds its size checked.
+    larger = [n for n in qwen4_mtp.AR_BATCH_BUCKETS if PLAIN[-1] < n <= qwen4_mtp.ar_batch_bucket(lanes)]
+    return all(_check_experts(state, n, should_stop) for n in larger)

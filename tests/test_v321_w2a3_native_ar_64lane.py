@@ -2456,7 +2456,7 @@ def test_draft_history_width_proof_compiled_and_eager(monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(rt_mod, "extend_qwen4_moe_grouped_verify", _fake_extend_moe)
 
-    # 1. Compiled runner: B=7, K=3 must prove trunk 28 AND draft widths (7, 21) for both HC & MoE.
+    # 1. Compiled runner: B=7, K=3 must prove trunk 28 for HC and draft widths (7, 21) for both HC & MoE.
     runner = object.__new__(_Runner)
     mtp_mod = SimpleNamespace(name="mtp_head")
     lm_mod = SimpleNamespace(name="lm_trunk", mtp=mtp_mod)
@@ -2470,20 +2470,20 @@ def test_draft_history_width_proof_compiled_and_eager(monkeypatch: pytest.Monkey
 
     runner._maybe_extend_verify_widths(fake_driver, 7, 3)
     assert hc_calls == [28, 7, 21]
-    assert moe_calls == [(fake_rt, (28,)), (mtp_mod, (7, 21))]
+    assert moe_calls == [(mtp_mod, (7, 21))]
 
     # B=6, K=3 -> trunk 24, draft (6, 18); B=7, K=2 -> trunk 21, draft (7, 14).
     hc_calls.clear()
     moe_calls.clear()
     runner._maybe_extend_verify_widths(fake_driver, 6, 3)
     assert hc_calls == [24, 6, 18]
-    assert moe_calls == [(fake_rt, (24,)), (mtp_mod, (6, 18))]
+    assert moe_calls == [(mtp_mod, (6, 18))]
 
     hc_calls.clear()
     moe_calls.clear()
     runner._maybe_extend_verify_widths(fake_driver, 7, 2)
     assert hc_calls == [21, 7, 14]
-    assert moe_calls == [(fake_rt, (21,)), (mtp_mod, (7, 14))]
+    assert moe_calls == [(mtp_mod, (7, 14))]
 
     # 2. Eager batched MTP draft repair path at B * max_acc calls BOTH HC and draft MoE extend!
     # Verify exact driver methods and source wiring at the fuse_and_run_history repair call.
@@ -2492,14 +2492,14 @@ def test_draft_history_width_proof_compiled_and_eager(monkeypatch: pytest.Monkey
     drv.state = SimpleNamespace(runtime=fake_rt)
     drv._hc_extended_widths = set()
     moe_calls.clear()
-    drv._maybe_extend_moe_verify_width(21, include_mtp=True)
+    drv._maybe_extend_draft_moe_width(21)
     assert moe_calls == [(mtp_mod, (21,))]
     src = (REPO_ROOT / "mtplx/server/openai.py").read_text(encoding="utf-8")
     idx = src.index("self.lm.mtp.fuse_and_run_history(w_adv, tok_emb_adv, self._active_mtp_cache)")
     window = src[idx - 500 : idx]
     assert "hist_rows = B * max_acc" in window
     assert "self._maybe_extend_hc_verify_width(hist_rows)" in window
-    assert "self._maybe_extend_moe_verify_width(hist_rows, include_mtp=True)" in window
+    assert "self._maybe_extend_draft_moe_width(hist_rows)" in window
 
 
 # ---------------------------------------------------------------------------

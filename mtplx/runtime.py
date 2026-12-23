@@ -500,12 +500,13 @@ def extend_qwen4_moe_grouped_verify(
     *,
     down_mode: str | None = None,
     proofs=None,
+    should_stop=None,
 ) -> dict[str, Any] | None:
     """Prove and append wider widths (up to ``MAX_ROWS=64``) on bound Qwen4 MoE layers.
 
-    Keeps boot-time proving fast at ``M=1..16`` while letting batched verify
-    callers prove ``17..64`` on demand via ``moe_grouped_verify.extend()``
-    before tracing, without re-proving already-bound widths.
+    Keeps boot-time proving fast at ``M=1..16``. The idle server proves ``17..64``
+    (``batching/group_rehearsal.py``), a layer at a time: ``should_stop`` is asked before
+    each, and the report says ``stopped`` when a request came first.
     """
 
     raw_coalesced = os.environ.get("MTPLX_QWEN4_MOE_COALESCED")
@@ -544,10 +545,7 @@ def extend_qwen4_moe_grouped_verify(
     missing = tuple(
         r
         for r in asked
-        if any(
-            r not in (getattr(layer.mlp, moe_grouped_verify._ATTR, None) or ())
-            for layer in bound_layers
-        )
+        if any(not moe_grouped_verify.checked(layer.mlp, r) for layer in bound_layers)
     )
     if not missing:
         return {
@@ -574,6 +572,8 @@ def extend_qwen4_moe_grouped_verify(
         ext_kwargs["down_mode"] = eff_mode
     if eff_proofs is not None:
         ext_kwargs["proofs"] = eff_proofs
+    if should_stop is not None:
+        ext_kwargs["should_stop"] = should_stop
     ext_report = moe_grouped_verify.extend(bound_layers, **ext_kwargs)
     existing = getattr(runtime_or_model, "qwen4_moe_coalesced_report", None)
     if isinstance(existing, dict):

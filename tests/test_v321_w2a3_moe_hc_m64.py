@@ -2002,8 +2002,8 @@ def test_decoder_layer_dispatches_moe_grouped_verify_m17_to_m64(monkeypatch, bit
     assert dispatched == expected
 
 
-def test_batch_mtp_extends_moe_grouped_verify_trunk_and_draft_before_trace(monkeypatch):
-    """_Runner proves grouped MoE on BOTH trunk and draft head alongside HC for AR 24..64 & wide MTP."""
+def test_batch_mtp_checks_the_draft_head_but_never_the_trunk_while_a_group_waits(monkeypatch):
+    """The trunk's 40 expert layers take seconds at a new width: the idle server checks those (group_rehearsal)."""
     from mtplx.batching.qwen4_mtp import _Runner
 
     bm = object.__new__(_Runner)
@@ -2029,18 +2029,13 @@ def test_batch_mtp_extends_moe_grouped_verify_trunk_and_draft_before_trace(monke
 
     monkeypatch.setattr(runtime_mod, "extend_qwen4_moe_grouped_verify", _stub_extend)
 
-    # 1. Bucketed AR widths (depth=0): trunk extends 24, 32, 48, 64; draft untouched.
+    # 1. Bucketed AR widths (depth=0): hyper-connections only; draft untouched.
     for bucket in (24, 32, 48, 64):
         bm._maybe_extend_verify_widths(driver, bucket, 0)
     assert hc_calls == [24, 32, 48, 64]
-    assert moe_calls == [
-        ("trunk", (24,), None, None),
-        ("trunk", (32,), None, None),
-        ("trunk", (48,), None, None),
-        ("trunk", (64,), None, None),
-    ]
+    assert moe_calls == []
 
-    # 2. Wide MTP (depth > 0): trunk extends B*(1+depth), draft extends both B and B*depth!
+    # 2. Wide MTP (depth > 0): the draft head's one layer extends both B and B*depth!
     hc_calls.clear()
     moe_calls.clear()
     bm._maybe_extend_verify_widths(driver, 8, 2)   # trunk=24, draft=(8, 16)
@@ -2048,10 +2043,7 @@ def test_batch_mtp_extends_moe_grouped_verify_trunk_and_draft_before_trace(monke
     bm._maybe_extend_verify_widths(driver, 16, 3)  # trunk=64, draft=(16, 48)
     assert hc_calls == [24, 8, 16, 32, 16, 64, 16, 48]
     assert moe_calls == [
-        ("trunk", (24,), None, None),
         ("draft", (8, 16), "hybrid", "fake-proofs"),
-        ("trunk", (32,), None, None),
         ("draft", (16,), "hybrid", "fake-proofs"),
-        ("trunk", (64,), None, None),
         ("draft", (16, 48), "hybrid", "fake-proofs"),
     ]

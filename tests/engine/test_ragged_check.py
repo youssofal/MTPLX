@@ -7,7 +7,7 @@ import pytest
 
 from mtplx.engine.digest import CHUNK_BYTES
 from mtplx.engine.ir import ArrayIR, ProgramIR
-from mtplx.engine.site import ReplaySite, RowOffsets
+from mtplx.engine.site import ReadPastItsRows, ReplaySite, RowOffsets
 
 
 def test_ragged_windows_cover_only_the_actual_rows_of_each_head():
@@ -44,4 +44,22 @@ def test_relocated_bank_stays_private_and_keeps_memory_admission():
         assert plan.banks[1].chunks == [0, 6, 7]
         charges = []
         assert site._replay_inputs(engine, entry, inputs, charges.append, keep=(1,)) is None
+        assert charges == [inputs[2].nbytes]
+
+
+def test_a_bank_read_past_its_rows_is_the_only_one_that_is_copied():
+    engine = SimpleNamespace(describe=True, mark_tail=True)
+    site = ReplaySite("batched.test", engine=engine)
+    with mx.stream(mx.cpu):
+        shape = (2, 256, 128)
+        inputs = [mx.array([7, 190]), mx.zeros(shape), mx.zeros(shape)]
+        a, b = (ArrayIR(i, 0, shape, "float32", flags=2) for i in (1, 2))
+        ir = ProgramIR("step", [], [], inputs=[ArrayIR(0, 0, (2,), "int32"), a, b],
+                       outputs=[a, b], output_alias={0: 1, 1: 2})
+        entry = SimpleNamespace(ir=ir, clobbered=(1, 2))
+        windows = [(1, 1, RowOffsets(0), 3, 0), ReadPastItsRows((2, 1, RowOffsets(0), 3, 1))]
+        plan = site._in_place_plan(engine, entry, inputs, windows)
+        assert set(plan.banks) == {1} and not plan.relocated
+        charges = []
+        assert site._replay_inputs(engine, entry, inputs, charges.append, keep=tuple(plan.banks)) is None
         assert charges == [inputs[2].nbytes]
