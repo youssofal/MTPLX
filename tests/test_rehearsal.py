@@ -257,59 +257,45 @@ def test_the_tokenizer_loads_beside_the_weights(monkeypatch, tmp_path):
     assert runtime._tokenizer_beside_the_weights(tmp_path, {"model_type": "laguna"})() == "tokenizer" and where == [False, True]
 
 
-def test_every_short_end_of_a_prompt_is_made_of_a_few_widths():
-    from mtplx.generation import SHORT_ENDS, split_short_end
-
-    widths = set()
-    for rows in range(1, 65):
-        pieces = split_short_end([(0, 4096), (4096, 4096 + rows)])
-        assert pieces[0] == (0, 4096) and pieces[-1][1] == 4096 + rows and len(pieces) <= 3
-        assert all(a[1] == b[0] for a, b in zip(pieces, pieces[1:]))
-        widths |= {end - start for start, end in pieces[1:]}
-    assert widths == set(SHORT_ENDS)
-    assert split_short_end([(0, 65)]) == [(0, 65)] and split_short_end([]) == []
-
-
-def test_the_drafter_lane_reads_a_short_end_in_pieces(monkeypatch):
-    from mtplx.block_draft import serve_loop
-
-    read = []
-
-    class Trunk:
-        args = SimpleNamespace(hidden_size=4, vocab_size=32, hc_count=1)
-        model = SimpleNamespace(embed_tokens=SimpleNamespace(weight=mx.zeros((32, 4))),
-                                layers=[SimpleNamespace(is_linear=False)] * 2)
-
-        def make_cache(self):
-            return []
-
-        def __call__(self, ids, *, cache=None, taps=None, emit_logits=True, logits_keep=1):
-            read.append((int(ids.shape[1]), emit_logits))
-            return mx.zeros((1, 1, 32)) if emit_logits else None
-
-    monkeypatch.setattr(serve_loop, "_resolve_prefill_chunk_size", lambda _n: 100)
-    before = mx.default_device()
-    mx.set_default_device(mx.cpu)
-    try:
-        for widened, want in ((True, [100, 24, 1]), (False, [100, 25])):
-            adapter = BlockDraftTargetAdapter(
-                SimpleNamespace(model=Trunk()), tap_layers=(), block_size=8, compiled_verify=False, native_verify=False)
-            adapter.is_widened = widened
-            read.clear()
-            adapter.prefill([i % 32 for i in range(125)], tail=0, reserve_tokens=8)
-            assert [rows for rows, _ in read] == want and [last for _, last in read] == [False] * (len(want) - 1) + [True]
-            assert adapter.prefill_chunks_total == len(want) and adapter.prefill_tokens_completed == 125
-    finally:
-        mx.set_default_device(before)
-
-
-def test_an_idle_rehearsal_reads_a_prompt_that_ends_in_every_width():
+def test_an_idle_rehearsal_reads_a_long_and_a_short_piece_of_prompt():
     from mtplx.block_draft.serve_loop import lay_out_rehearsal
-    from mtplx.generation import SHORT_ENDS
 
     with rehearsal.rehearsing(0) as idle:
-        assert len(lay_out_rehearsal(None, idle, ())[0]) == 256 + sum(SHORT_ENDS)
+        assert len(lay_out_rehearsal(None, idle, ())[0]) == 256 + 24
     with rehearsal.rehearsing(0, seconds=2.0) as before_ready:
         assert len(lay_out_rehearsal(None, before_ready, ())[0]) == 24
     with rehearsal.rehearsing(0) as picture:
         assert lay_out_rehearsal(None, picture, (7, 8, 9))[0][:3] == [7, 8, 9]
+
+
+def test_a_prompt_of_any_short_length_asks_for_the_same_kernels(monkeypatch):
+    """The 17 to 32 last rows of a prompt: one build of the two sparse attention kernels."""
+    from mtplx.kernels import qsa_rows_attend
+
+    asked = []
+
+    def kernel(**kw):
+        def call(output_shapes, output_dtypes, **_kw):
+            asked.append((kw["name"], kw["header"], kw["source"]))
+            return [mx.zeros(shape, dtype) for shape, dtype in zip(output_shapes, output_dtypes)]
+        return call
+
+    monkeypatch.setattr(qsa_rows_attend.mx.fast, "metal_kernel", kernel)
+    monkeypatch.setattr(qsa_rows_attend, "_library_source", lambda loop_barrier=True: "")
+    qsa_rows_attend._scores_kernel.cache_clear(), qsa_rows_attend._values_kernel.cache_clear()
+
+    def ask(rows):
+        asked.clear()
+        with mx.stream(mx.cpu):
+            idx = mx.zeros((rows, 2052), dtype=mx.int32)
+            bank = mx.zeros((1, 2, 4, 256))
+            qsa_rows_attend.scores(mx.zeros((1, 16, rows, 256)), bank, idx)
+            qsa_rows_attend.values(mx.zeros((1, 2, 8, rows, 2052)), bank, idx, heads=16, dtype=mx.float32)
+        return tuple(asked)
+
+    try:
+        assert ask(17) == ask(23) == ask(32)
+        assert all("uint ROWS = uint(" in source and "ROWS =" not in header for _, header, source in ask(24))
+        assert ask(4) != ask(8) and "ROWS = 8u" in ask(8)[0][1]  # a round keeps its own
+    finally:
+        qsa_rows_attend._scores_kernel.cache_clear(), qsa_rows_attend._values_kernel.cache_clear()

@@ -318,8 +318,8 @@ def _constants(heads: int, kv_heads: int, rows: int, selected: int, dim: int, sc
         f"constant constexpr uint HEADS = {heads}u;\n"
         f"constant constexpr uint KV_HEADS = {kv_heads}u;\n"
         f"constant constexpr uint REP = {heads // kv_heads}u;\n"
-        f"constant constexpr uint ROWS = {rows}u;\n"
-        f"constant constexpr int SELECTED = {selected};\n"
+        + (f"constant constexpr uint ROWS = {rows}u;\n" if rows else "")
+        + f"constant constexpr int SELECTED = {selected};\n"
         f"constant constexpr int DIM = {dim};\n"
         f"constant constexpr uint SCORE_HEADS = {score_heads}u;\n"
     )
@@ -593,6 +593,17 @@ def _library_source_paged(loop_barrier: bool = True) -> str:
     return source
 
 
+def _built_rows(rows: int) -> int:
+    """The row count a kernel is built for; 0 takes it from the input and serves every count.
+
+    Only the arithmetic of positions uses it. Rounds have up to 16 rows, few counts, met before
+    anyone waits. A prompt's last 17 to 32 rows come in any count, and building the two kernels
+    again for each held the first word by 0.4 s.
+    """
+
+    return rows if rows <= 16 else 0
+
+
 @lru_cache(maxsize=None)
 def _scores_kernel(heads: int, kv_heads: int, rows: int, selected: int, dim: int, score_heads: int):
     return mx.fast.metal_kernel(
@@ -600,7 +611,7 @@ def _scores_kernel(heads: int, kv_heads: int, rows: int, selected: int, dim: int
         input_names=["q", "keys", "token_idx"],
         output_names=["scores"],
         header=_library_source() + _constants(heads, kv_heads, rows, selected, dim, score_heads),
-        source=_SCORES_SOURCE,
+        source=("" if rows else "    const uint ROWS = uint(q_shape[2]);") + _SCORES_SOURCE,
         ensure_row_contiguous=True,
     )
 
@@ -618,7 +629,7 @@ def _values_kernel(heads: int, kv_heads: int, rows: int, selected: int, dim: int
         input_names=["probs", "values", "token_idx"],
         output_names=["out"],
         header=header,
-        source=_VALUES_SOURCE,
+        source=("" if rows else "    const uint ROWS = uint(token_idx_shape[0]);") + _VALUES_SOURCE,
         ensure_row_contiguous=True,
     )
 
@@ -739,7 +750,7 @@ def scores(
     selected = int(token_idx.shape[-1])
     rep = heads // kv_heads
     hpt = _score_heads_for_gqa(rep) if heads_per_thread is None else int(heads_per_thread)
-    (out,) = _scores_kernel(heads, kv_heads, rows, selected, dim, hpt)(
+    (out,) = _scores_kernel(heads, kv_heads, _built_rows(rows), selected, dim, hpt)(
         inputs=[q, keys, token_idx],
         template=[("T", q.dtype)],
         grid=((selected + 15) // 16 * 128, kv_heads * rows, rep // hpt),
@@ -766,7 +777,7 @@ def values(
     kv_heads, dim = int(bank.shape[1]), int(bank.shape[-1])
     rows, selected = (int(v) for v in token_idx.shape)
     per_group = 4 * columns * simdgroups
-    (out,) = _values_kernel(heads, kv_heads, rows, selected, dim, columns, simdgroups, loop_barrier)(
+    (out,) = _values_kernel(heads, kv_heads, _built_rows(rows), selected, dim, columns, simdgroups, loop_barrier)(
         inputs=[probs, bank, token_idx],
         template=[("T", dtype)],
         grid=(dim // per_group * 32 * simdgroups, heads * rows, 1),
