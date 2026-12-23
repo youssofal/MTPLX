@@ -34,7 +34,7 @@ from typing import Callable, Optional
 
 import mlx.core as mx
 
-from mtplx.kernels import library_source
+from mtplx.kernels import library_source, one_read_rows
 from mtplx.kernels.first_use import Incomplete, Mismatch
 from mtplx.kernels.expert_block.geometry import Product
 
@@ -78,11 +78,11 @@ def candidates(product: Product, rows: int) -> tuple[str, ...]:
         one.insert(0, FAST)
     forms = list(one)
     if templates is not None and templates.wide and product.packing.group % 8 == 0:
-        if rows > 1:
+        if rows > 1 and not one_read_rows.library_repeats_reads():
             forms.insert(0, WIDE)  # several rows: the library streams them over one decode of the weights
         else:
-            # One row: last.  Sharp rows showed a one-row product that is neither one-vector form (an
-            # 8-bit router of 1,280 inputs in groups of 32).
+            # One row (or several on an M1 or M2, which the library runs one by one): last.  Sharp rows showed a
+            # one-row product that is neither one-vector form (an 8-bit router of 1,280 inputs in groups of 32).
             forms.append(WIDE)
     known = _SETTLED.get((product, rows > 1))
     if known in forms:
@@ -217,6 +217,8 @@ def header(constants: dict[str, int], sized: dict[str, Product]) -> str:
     if templates is None:
         raise RuntimeError(why)
     lines = [templates.text, "constant int EB_UNBOUNDED = 1 << 30;"]
+    if one_read_rows.library_repeats_reads():
+        lines.append(one_read_rows.HEADER)
     for tag, product in sized.items():
         lines.append(f"constant int EB_{tag}_IN = {product.inputs};")
         lines.append(f"constant int EB_{tag}_OUT = {product.outputs};")
@@ -263,8 +265,24 @@ def every_row(
 
     if form == WIDE:
         return call(form, product, tag, pack, x, y, block, vecs=rows, bound="EB_ROWS")
+    if rows > 1 and one_read_rows.library_repeats_reads():
+        shared = _one_read(form, product, pack, x, y, block, rows)
+        if shared is not None:
+            return shared
     one = call(form, product, tag, pack, x, y, block, vector="v")
     return f"for (uint v = 0; v < {int(rows)}u; ++v) {{ {one} }}"
+
+
+def _one_read(form: str, product: Product, pack: tuple[str, str, str], x: str, y: str, block: str, rows: int):
+    """M1 and M2: the same one-row arithmetic for every row, over one read of the weights (``one_read_rows``)."""
+
+    bits, group = product.packing.bits, product.packing.group
+    lane = one_read_rows.lanes(bits, product.inputs, product.outputs)
+    if lane != (64 if form == FAST else 32) // bits or not all(
+        one_read_rows.serves(bits, group, product.inputs, product.outputs, dtype) for dtype in (mx.float16, mx.bfloat16)
+    ):
+        return None
+    return one_read_rows.walk(bits, group, product.inputs, product.outputs, lane, pack, x, y, block, rows)
 
 
 def named(kind: str, *text: str) -> str:
