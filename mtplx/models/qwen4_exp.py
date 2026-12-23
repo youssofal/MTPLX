@@ -7327,6 +7327,9 @@ class QSACache:
 
     @state.setter
     def state(self, v):
+        if isinstance(v, HeldQSACache):
+            v.lend_to(self)
+            return
         if len(v) == 6:
             from mtplx.kernels.qsa_kv_int8_cache import SymInt8KVBank
 
@@ -7793,15 +7796,25 @@ class HeldQSACache(QSACache):
 
     def __init__(self, pool: "PagedBatchedQSACache", slot_idx: int):
         super().__init__(compress_ratio=pool.ratio)
-        del self.raw_keys, self.pooled
         rows = int(pool.offsets[slot_idx])
-        self.kv = _HeldKV(self, rows)
         self.pooled_len = min(int(pool.pooled_lens[slot_idx]), rows // self.ratio)
-        self._pids = tuple(pool._slot_pages[slot_idx][: -(-rows // pool.page_size)])
+        self._hold(pool, pool._slot_pages[slot_idx][: -(-rows // pool.page_size)], rows)
+
+    def _hold(self, pool: "PagedBatchedQSACache", pids: Sequence[int], rows: int) -> None:
+        del self.raw_keys, self.pooled
+        self.kv, self._pids, self._pool = _HeldKV(self, rows), tuple(pids), pool
         for pid in self._pids:
             pool._page_refcounts[pid] += 1
-        self._pool = pool
         pool._held.add(self)
+
+    def lend_to(self, other: QSACache) -> None:
+        """``other`` starts from this chat, in the same pages. Its first write copies them, once and with
+        room for its whole prompt; this one stays as it is."""
+
+        other.__class__ = HeldQSACache
+        other._hold(self._pool, self._pids, int(self.kv.offset))
+        other.pooled_len, other.indexer_budget = self.pooled_len, self.indexer_budget
+        other._cow_prefix_pages = self._cow_prefix_pages
 
     def __getattr__(self, name: str) -> Any:
         if name not in ("raw_keys", "pooled") or "_pool" not in self.__dict__:
