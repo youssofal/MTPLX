@@ -2656,7 +2656,8 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
     assert res_g is not None
     toks_g, dists_g, h_last_g = res_g
     assert len(toks_g) == 3 and len(dists_g) == 3
-    assert int(mtp_cache[0].offset) == off_before + 3
+    # The history ends behind the primary: the next rollout writes over the drafts' rows.
+    assert int(mtp_cache[0].offset) == off_before + 1
     assert tuple(h_last_g.shape) == (1, 1, args_r.hidden_size)
     res_s = dp.rollout(
         h0,
@@ -2670,7 +2671,7 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
     assert res_s is not None
     toks_s, dists_s, _ = res_s
     assert len(toks_s) == 3 and all(d is not None for d in dists_s)
-    assert int(mtp_cache[0].offset) == off_before + 6
+    assert int(mtp_cache[0].offset) == off_before + 2
 
     # 7. All 5 tap_modes + MTPLX_NEMOCHONK_DFLASH_TAP_MODE resolution work cleanly!
     monkeypatch.delenv("MTPLX_NEMOCHONK_DFLASH_TAP_MODE", raising=False)

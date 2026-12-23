@@ -220,6 +220,12 @@ def test_expected_value_on_a_one_depth_family_resolves_to_static_depth_3():
     assert static["demoted"] is False and static["depth"] == 5
 
 
+def test_nano_keeps_a_fixed_depth_because_its_round_is_one_submission():
+    resolved = ll.resolve_depth_policy("nemochonk", requested_policy="expected_value", requested_depth=2)
+    assert resolved["policy"] == "none" and resolved["depth"] == 2 and resolved["demoted"]
+    assert "one GPU submission" in resolved["reason"] and "compiled verifier" not in resolved["reason"]
+
+
 def test_the_rule_lifts_by_itself_when_more_widths_are_compiled(monkeypatch):
     from dataclasses import replace
 

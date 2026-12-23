@@ -288,6 +288,11 @@ def resolve_depth_policy(
     at the head of every request in the founder's Pi session). The engine
     resolves the request to the static compiled depth and says so. The rule
     is a capability, so it lifts by itself when more widths are compiled.
+
+    A family that lists every depth up to the requested one (Nano: {1, 2, 3})
+    sends its drafts, their check and the acceptance to the GPU together. A
+    policy decides between two drafts, so it would have to split that round
+    and wait, which costs more than the best stopping rule returns.
     """
 
     policy = str(requested_policy or "none").strip().lower() or "none"
@@ -303,15 +308,16 @@ def resolve_depth_policy(
         }
     eligible = sorted(d for d in compiled if depth is None or d <= depth)
     static_depth = eligible[-1] if eligible else depth
+    why = (
+        "a round drafts, checks and accepts in one GPU submission"
+        if depth and compiled.issuperset(range(1, depth + 1))
+        else f"only draft depth {', '.join(str(d) for d in sorted(compiled))} has a compiled verifier"
+    )
     return {
         "policy": "none",
         "depth": static_depth,
         "demoted": True,
-        "reason": (
-            f"{ADAPTIVE_NO_EFFECT_REASON}: only draft depth "
-            f"{', '.join(str(d) for d in sorted(compiled))} has a compiled "
-            f"verifier, so the engine serves static depth {static_depth}"
-        ),
+        "reason": f"{ADAPTIVE_NO_EFFECT_REASON}: {why}, so the engine serves static depth {static_depth}",
         "compiled_verify_depths": sorted(compiled),
     }
 

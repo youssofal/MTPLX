@@ -1552,6 +1552,9 @@ class NemoChonkGDPCache:
         self.conv_state: Optional[mx.array] = None
         # Speculative rollback buffers (detached on commit/rollback).
         self.ssm_snapshots: Optional[mx.array] = None
+        # ``(snapshots, kept, state, conv_state)``: a rewind the round's own
+        # replay already made (``NemoChonkDraftProgram.accept``).
+        self.rewound: Optional[tuple[mx.array, int, mx.array, mx.array]] = None
         self.conv_history: Optional[mx.array] = None
         self.last_step_tokens: int = 0
 
@@ -1646,7 +1649,22 @@ class NemoChonkGDPCache:
         """Drop transient verify snapshots once tokens are accepted/rolled back."""
         self.ssm_snapshots = None
         self.conv_history = None
+        self.rewound = None
         self.last_step_tokens = 0
+
+    @property
+    def rewinds_natively(self) -> bool:
+        """The captured check can be rewound by ``gdp_rollback_o1``."""
+        hooks = get_nemochonk_kernels()
+        return (
+            self.ssm_snapshots is not None
+            and self.conv_history is not None
+            and hooks.gdp_rollback_o1 is not None
+            and _hooks_can_run_native(hooks)
+            and self.ssm_snapshots.dtype == mx.float32
+            and self.conv_history.dtype in (mx.bfloat16, mx.float16)
+            and self.conv_kernel_size > 1
+        )
 
     def rollback_to(
         self,
@@ -1666,15 +1684,11 @@ class NemoChonkGDPCache:
             )
         rejected = self.last_step_tokens - k
         state_len = self.conv_kernel_size - 1
-        hooks = get_nemochonk_kernels()
-        if (
-            hooks.gdp_rollback_o1 is not None
-            and _hooks_can_run_native(hooks)
-            and self.ssm_snapshots.dtype == mx.float32
-            and self.conv_history.dtype in (mx.bfloat16, mx.float16)
-            and state_len > 0
-        ):
-            s_out, conv_out = hooks.gdp_rollback_o1(
+        made, self.rewound = self.rewound, None
+        if made is not None and made[0] is self.ssm_snapshots and made[1] == k:
+            self.ssm_state, self.conv_state = made[2:]
+        elif self.rewinds_natively:
+            s_out, conv_out = get_nemochonk_kernels().gdp_rollback_o1(
                 self.ssm_snapshots,
                 k,
                 conv_history=self.conv_history,
