@@ -35,6 +35,8 @@ class LayerSlices:
         self._kinds: Sequence[Hashable] = ()
         self.first = self._end = 0  # layers [first, _end) are the run now executing
         self._started = self._last_s = self._given_s = 0.0
+        #: Told True when the forward pauses and False when it goes on. In between others run.
+        self.on_pause: Callable[[bool], None] = lambda paused: None
 
     def begin(self, rows: int, kinds: Sequence[Hashable]) -> None:
         """Start a forward of ``rows`` tokens through layers of these ``kinds``."""
@@ -62,9 +64,11 @@ class LayerSlices:
             drift = 0.5 + 0.5 * seconds / known
             for kind in set(kinds):
                 self._layer_s[kind] *= drift
+        self.on_pause(True)
 
     def reopen(self) -> None:
         """The writers had their round: plan the next run."""
+        self.on_pause(False)
         self._open(self._end)
 
     def _open(self, first: int) -> None:
