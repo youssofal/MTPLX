@@ -11099,6 +11099,18 @@ def _anthropic_prompt_too_long(exc: HTTPException) -> HTTPException | None:
     )
 
 
+def _is_answer_memory_stop(error: Mapping[str, Any]) -> bool:
+    """Whether a stream's error says that memory ended an answer part-way."""
+
+    detail = error.get("detail")
+    memory = detail.get("memory") if isinstance(detail, Mapping) else None
+    return (
+        isinstance(memory, Mapping)
+        and memory.get("action") == "answer_memory_stop"
+        and int(memory.get("completion_tokens") or 0) > 0
+    )
+
+
 # Claude Code (2.1.355) hangs up on a request that has sent nothing for 300 s
 # and sends it again, whatever API_TIMEOUT_MS says. A turn can wait that long
 # before its stream exists: for the save of the turn before it, behind another
@@ -11245,6 +11257,14 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
                 return
             if "error" in payload:
                 error = payload.get("error") or {}
+                if opened_any_block and _is_answer_memory_stop(error):
+                    # On an error Claude Code (2.1.355) throws the text away and stops.
+                    # At a token limit it keeps the text and goes on from there by
+                    # itself; if that no longer fits, the admission asks it to compact.
+                    memory = error["detail"]["memory"]
+                    stop_reason = "max_tokens"
+                    usage = _anthropic_usage_from_openai_usage(memory)
+                    break
                 yield _anthropic_sse(
                     "error",
                     {
@@ -56421,6 +56441,7 @@ def _v3_memory_stop_http_exception(
     memory_stop: Mapping[str, Any],
     *,
     request_id: str,
+    prompt_tokens: int,
     completion_tokens: int = 0,
 ) -> HTTPException:
     """Explicit 507 for a V3 slot stopped on ``qwen4_cache_growth_refused``.
@@ -56428,7 +56449,7 @@ def _v3_memory_stop_http_exception(
     Preserves surviving sibling slots (does NOT call ``_shed_after_allocation_failure``)
     and routes straight to HTTP 507 (pre-headers/non-stream) or an explicit SSE
     error frame (post-tokens) instead of falling through to ``finish_reason="length"``
-    or ``"stop"``.
+    or ``"stop"``. ``/v1/messages`` keeps the text and ends at ``max_tokens``.
     """
     stop_payload = dict(memory_stop)
     reason = str(stop_payload.get("reason") or "qwen4_cache_growth_refused")
@@ -56452,6 +56473,7 @@ def _v3_memory_stop_http_exception(
                 "action": "answer_memory_stop",
                 "phase": "decode",
                 "request_id": request_id,
+                "prompt_tokens": int(prompt_tokens),
                 **stop_payload,
             },
             "completion_tokens": tokens,
@@ -56797,6 +56819,7 @@ def _run_v3_scheduler_generation_dispatched(
             state,
             memory_stop if isinstance(memory_stop, Mapping) else {"reason": str(memory_stop)},
             request_id=req_id,
+            prompt_tokens=len(prompt_ids),
             completion_tokens=stopped_tokens,
         )
     if "qwen4_mtp_receipt" in slot.metadata:

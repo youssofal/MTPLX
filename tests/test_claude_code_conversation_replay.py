@@ -412,6 +412,43 @@ def test_a_long_file_is_not_written_in_silence(served, monkeypatch, opening):
     assert (written["name"], written["input"]["new_string"]) == ("Edit", file)
 
 
+@pytest.mark.parametrize(
+    ("said", "kept"),
+    [
+        ("Think.</think>The first shelf holds", ("text", "The first shelf holds")),
+        ("Think about the shel", ("thinking", "Think about the shel")),
+        ("", None),
+    ],
+)
+def test_an_answer_the_memory_ends_keeps_its_text(served, monkeypatch, said, kept):
+    """On an error Claude Code throws the text away and stops. At a token limit it goes on."""
+    client, *_ = served
+    answer = _make_stub_generation([], lambda *_: said)
+
+    def cut(state, prompt, **kwargs):
+        written = answer(state, prompt, **kwargs)["completion_tokens"] if said else 0
+        raise oa._v3_memory_stop_http_exception(
+            state,
+            {"reason": "qwen4_cache_growth_refused"},
+            request_id="r",
+            prompt_tokens=len(prompt),
+            completion_tokens=written,
+        )
+
+    monkeypatch.setattr(oa, "_run_generation", cut)
+    window = ClaudeCode(client)
+    window.say("Tell me about the shelves.")
+    events = _events(window, client)
+    if kept is None:  # nothing to keep: asking again is right
+        assert events[-1]["type"] == "error" and "ran out of memory" in events[-1]["error"]["message"]
+        return
+    assert [event["type"] for event in events[-3:]] == ["content_block_stop", "message_delta", "message_stop"]
+    assert events[-2]["delta"]["stop_reason"] == "max_tokens"
+    assert events[-2]["usage"]["input_tokens"] > 1_000 and events[-2]["usage"]["output_tokens"] > 0
+    field, text = kept
+    assert "".join(e["delta"].get(field, "") for e in events if e["type"] == "content_block_delta") == text
+
+
 def test_a_refusal_after_the_stream_opened_is_an_error_event(served, monkeypatch):
     client, _prompts, _sessions, replies = served
     replies += [DONE]
