@@ -19,8 +19,6 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -56,10 +54,6 @@ from mtplx.kernels import hc_verify_read, moe_grouped_verify, moe_staged_nax
 from mtplx.models.qwen4_exp import GatedResidual, PagedBatchedQSACache
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRATCH_ENGINE_SO = Path(
-    "/Users/youssof/Projects/MTPLX-release/mtplx/outputs/v32-plan-20261219/"
-    "scratch/w2a4-s2-build/cpython-314-darwin/out/_engine.cpython-314-darwin.so"
-)
 M1_MAX_THREADS = 704
 
 
@@ -113,38 +107,13 @@ def _compile_metal_offline(
         )
 
 
-@lru_cache(maxsize=1)
 def _load_w2a4_engine() -> Any:
-    """Return mtplx._engine if already bound to the 64-lane build, else load scratch .so."""
-    try:
-        from mtplx.engine import runtime as _eng_rt
+    """The engine this checkout runs, never a build kept from another campaign."""
+    from mtplx.engine import runtime as _eng_rt
 
-        mod = _eng_rt.native_module()
-        if getattr(mod, "BATCH_MTP_MAX_BATCH", 0) >= 64:
-            # Verify whether the loaded module already points to our scratch build or override.
-            loaded_file = Path(getattr(mod, "__file__", "")).resolve()
-            env_override = os.environ.get("W2A4_TEST_ENGINE_SO", "").strip()
-            target_so = Path(env_override).resolve() if env_override else SCRATCH_ENGINE_SO.resolve()
-            if not target_so.is_file() or loaded_file == target_so:
-                return mod
-    except Exception:
-        pass
-    candidates: list[Path] = []
-    for env_key in ("W2A4_TEST_ENGINE_SO", "W2A3_TEST_ENGINE_SO", "MTPLX_NATIVE_ENGINE_MODULE"):
-        val = os.environ.get(env_key, "").strip()
-        if val:
-            candidates.append(Path(val))
-    candidates.append(SCRATCH_ENGINE_SO)
-    for path in candidates:
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location("_engine_w2a4_test", str(path))
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            return mod
-    from mtplx import _engine
-
-    return _engine
+    mod = _eng_rt.native_module()
+    assert mod.BATCH_MTP_MAX_BATCH >= 64
+    return mod
 
 
 def _make_tiny_ple_ssd_table(
