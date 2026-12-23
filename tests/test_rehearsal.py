@@ -191,6 +191,22 @@ def test_a_chat_that_outgrows_the_prepared_sizes_gets_the_next_one(monkeypatch):
     assert [bank_rows(c) for c in contexts[3:]] == [49152]
 
 
+def test_a_chat_kept_on_the_ssd_finds_its_size_ready(monkeypatch):
+    """Right after a fresh chat, before the sizes a new coding session may open on."""
+
+    from mtplx.block_draft.serve_loop import bank_rows
+
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (bank_rows, (2048, 16384, 32768)))
+    state = make_state(FakeScheduler())
+    state.runtime.model_path = "the pack"
+    asked = []
+    state.session_bank_cold_tier = SimpleNamespace(
+        last_lengths=lambda *, model_path: asked.append(model_path) or [40_000, 900, 12_000])
+    steps = server._BackgroundWarmup(state, {}, [1]).steps
+    assert [s["rows"] for s in steps if s["kind"] == "rehearsal"] == [2048, 49152, 16384, 32768]
+    assert asked == ["the pack"]
+
+
 def test_a_lane_adds_its_own_rehearsal(monkeypatch):
     monkeypatch.setattr(rehearsal, "STEPS", [])
     rehearsal.add("later", 20, lambda state, stop: True)

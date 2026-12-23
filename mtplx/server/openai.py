@@ -59561,6 +59561,10 @@ class _BackgroundWarmup:
         self._rows_of: Callable[[int], int] | None = None
         if (rehearsed := _rehearsal_sizes(state)) is not None:
             self._rows_of, sizes = rehearsed
+            # After a fresh chat, the ones last used before this start: each opens on its own size.
+            kept = getattr(getattr(state, "session_bank_cold_tier", None), "last_lengths", None)
+            lengths = kept(model_path=str(state.runtime.model_path)) if kept is not None else ()
+            sizes = dict.fromkeys((sizes[0], *map(self._rows_of, lengths), *sizes[1:]))
             self.steps += _rehearsal_steps(state, sizes)
             if self.steps and _server_vision_spec(state) is not None:
                 # Its rounds run the same programs. What is new to it is the picture tower.

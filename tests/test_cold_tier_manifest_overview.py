@@ -99,3 +99,20 @@ def test_overview_fields_refresh_after_a_store_mutation(tmp_path):
         assert stats["never_restored_entries"] == 2
     finally:
         tier.close()
+
+
+def test_the_last_used_chats_tell_their_lengths(tmp_path):
+    tier = _tier(tmp_path)
+    try:
+        assert tier.last_lengths(model_path="model") == []
+        for i, (entry, session, used, tokens) in enumerate((
+            ("a1", "s-a", 1000.0, 900), ("a2", "s-a", 3000.0, 61_000), ("b1", "s-b", 2000.0, 12_000),
+            ("c1", None, 4000.0, 300), ("d1", "s-d", 500.0, 7_000),
+        )):
+            _insert(tier, entry, session_id=session, created_at_s=used, hits=0)
+            with tier._connect() as conn:
+                conn.execute("UPDATE entries SET prefix_len = ? WHERE entry_id = ?", (tokens, entry))
+        assert tier.last_lengths(model_path="model") == [300, 61_000, 12_000]
+        assert tier.last_lengths(model_path="another model") == []
+    finally:
+        tier.close()
