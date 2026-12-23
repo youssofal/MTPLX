@@ -1045,6 +1045,9 @@ def test_every_chunked_prefill_loop_is_either_wired_or_tripwired():
             # (and the boundary positions to record inside them) and forwards
             # nothing.  The loops that run its plan are checked below.
             "_prefill_boundary_plan",
+            # Names the checkpoints inside spans the loops above already
+            # chose; it forwards nothing either.
+            "_checkpoints_inside",
         }:
             continue
         if node.name == "_maybe_generate_block_draft":
