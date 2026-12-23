@@ -1,0 +1,163 @@
+"""A chat that left lives on in its group's page pool. Whoever needs its pages is asked for the memory first."""
+
+from __future__ import annotations
+
+import gc
+from types import SimpleNamespace
+
+import mlx.core as mx
+import pytest
+from test_qwen4_group_sampling_and_memory import (
+    TRUNK, _capacity, _in_rows, _own_bank, _rows_at_peak, _streams,
+)
+from test_w2_concurrency_scheduler import DeterministicV3Hooks
+
+from mtplx.batching.v3_scheduler import RequestPhase, V3ContinuousScheduler, V3RequestSpec, V3SchedulerConfig
+from mtplx.models import qwen4_exp as q4
+from mtplx.server import openai as server
+
+
+@pytest.fixture(autouse=True)
+def _on_the_cpu(monkeypatch):
+    before = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    monkeypatch.setattr(q4, "_REGROUP_IN_FLIGHT_BYTES", 0)  # a real layer is larger than the limit
+    yield
+    mx.set_default_device(before)
+
+
+def _pools(driver) -> list:
+    return [*driver._active_cache, *driver._active_mtp_cache]
+
+
+def _long_chat_left(long: int = 128_000):
+    """Two short agents write on. A long one has ended, and the store keeps its context and its draft history."""
+    driver, slots = _streams([long, 510, 510])
+    driver._sync_active_cohort((1, 2, 3))
+    for pool in _pools(driver):
+        pool.ensure_tail_pages_writable(4)
+    driver._retain_cohort((2, 3), park=True)
+    saved = [*driver._slot_single_caches.pop(1), *driver._slot_single_mtp_caches.pop(1)]
+    del driver._live_slots[1]
+    return driver, slots[1:], saved
+
+
+def _arrives(driver, sid: int, rows: int):
+    slot = SimpleNamespace(
+        slot_id=sid, prompt_ids=range(rows), prompt_len=rows, tokens_generated=0, total_context_tokens=rows,
+        max_tokens=500, verify_width=4, reserved_tokens=-(-(rows + 5) // 1024) * 1024, metadata={},
+    )
+    driver._live_slots[sid] = slot
+    driver._slot_single_caches[sid] = [_own_bank(rows) for _ in range(TRUNK)]
+    history = driver._slot_single_mtp_caches[sid] = [_own_bank(rows - 1)]
+    driver._set_slot_mtp_position_base(sid, history, 0)
+    return slot
+
+
+def _writes(driver, ids) -> bool:
+    for pool in _pools(driver):
+        pool.ensure_tail_pages_writable(4)
+    return driver._active_slot_ids == ids and all(pool.batch_size == len(ids) for pool in _pools(driver))
+
+
+def test_a_newcomer_leaves_a_long_saved_chat_where_it_is_and_takes_what_was_asked_for() -> None:
+    driver, writers, saved = _long_chat_left()
+    newcomer = _arrives(driver, 4, 4_096)
+    capacity = _capacity(driver, draft_base=driver.draft_base)
+    group = [*writers, newcomer]
+    before, asked = capacity.transition_peak(writers, group), capacity.saved_room(group)
+    joined = _rows_at_peak(driver, lambda: driver._sync_active_cohort((2, 3, 4)))
+    assert all(isinstance(layer, q4.HeldQSACache) for layer in saved)
+    assert [pool.pool_cap for pool in _pools(driver)] == [576] * (TRUNK + 1)  # one step, not 128,000 rows a layer
+    assert asked > 0 and joined <= _in_rows(capacity, before + asked) <= 1.02 * joined
+    assert _writes(driver, (2, 3, 4))
+
+
+def test_a_short_saved_chat_makes_room_and_costs_only_its_own_rows() -> None:
+    driver, writers, saved = _long_chat_left(9_000)
+    newcomer = _arrives(driver, 4, 6_000)
+    capacity = _capacity(driver, draft_base=driver.draft_base)
+    asked = capacity.saved_room([*writers, newcomer])
+    driver._sync_active_cohort((2, 3, 4))
+    assert [pool.pool_cap for pool in _pools(driver)] == [64] * (TRUNK + 1)
+    assert all(type(layer) is q4.QSACache for layer in saved)
+    assert sum(layer.nbytes for layer in saved) == asked * 37 * capacity.layers // capacity.bytes_per_row
+
+
+def test_a_tail_that_needs_a_page_is_asked_for_too() -> None:
+    driver, writers, saved = _long_chat_left()
+    capacity = _capacity(driver, draft_base=driver.draft_base)
+    assert capacity.saved_room(writers) == 0
+    for slot in writers:
+        slot.total_context_tokens += 1_024
+        slot.reserved_tokens += 1_024
+    asked = capacity.saved_room(writers)
+    step = (64 * (TRUNK + 1) + 512 - 64) * 256
+    assert asked == step * capacity.bytes_per_row // capacity.layers
+
+    def write_on():
+        for pool in _pools(driver):
+            pool.offsets = [o + 1_024 for o in pool.offsets]
+            pool.ensure_tail_pages_writable(4)
+
+    grown = _rows_at_peak(driver, write_on)
+    assert grown <= _in_rows(capacity, capacity.peak(writers) + asked)
+    assert all(isinstance(layer, q4.HeldQSACache) for layer in saved)
+
+
+def test_when_the_join_finds_no_memory_only_the_newcomer_ends(monkeypatch) -> None:
+    driver, _, saved = _long_chat_left()
+    _arrives(driver, 4, 4_096)
+    wait, calls = mx.eval, []
+
+    def fifth_fails(*arrays):
+        calls.append(1)
+        if len(calls) == 5:
+            raise RuntimeError("no memory")
+        wait(*arrays)
+
+    monkeypatch.setattr(mx, "eval", fifth_fails)
+    with pytest.raises(server._NoRoomToJoin, match="no memory") as full:
+        driver._sync_active_cohort((2, 3, 4))
+    monkeypatch.undo()
+    assert full.value.slot_ids == {4} and 4 in driver._slot_single_caches
+    driver.release_slot(4)
+    assert _writes(driver, (2, 3))
+    driver.release_slot(2)
+    driver.release_slot(3)
+    assert driver.held_pools() == (0, 0, 0, (), (), None)
+    saved.clear()  # the store drops the chat, the last one in those pools
+    gc.collect()
+    assert not driver._pools()
+
+
+def test_a_regroup_that_fails_leaves_no_draft_pool_behind(monkeypatch) -> None:
+    driver, _, saved = _long_chat_left()
+    _arrives(driver, 4, 300)
+
+    def fails(*_a, **_k):
+        raise RuntimeError("no memory")
+
+    monkeypatch.setattr(q4, "append_qwen4_slot_caches", fails)
+    with pytest.raises(RuntimeError, match="no memory"):
+        driver._sync_active_cohort((2, 3, 4))
+    monkeypatch.undo()
+    assert driver._active_mtp_cache is None and driver.held_pools().draft == 0
+    assert all(isinstance(layer, q4.HeldQSACache) for layer in saved)
+
+
+def test_the_scheduler_goes_on_with_the_others_when_one_finds_no_room() -> None:
+    class Full(DeterministicV3Hooks):
+        def decode_microbatch(self, microbatch, *, contexts):
+            if any(s.request_id == "c" for s in microbatch.slots):
+                raise server._NoRoomToJoin([s.slot_id for s in microbatch.slots if s.request_id == "c"], MemoryError("full"))
+            return super().decode_microbatch(microbatch, contexts=contexts)
+
+    config = V3SchedulerConfig(max_lanes=4, enable_prefix_coalescing=False, enable_cow_prefix=False)
+    sched = V3ContinuousScheduler(config=config, hooks=Full())
+    slots = {n: sched.submit(V3RequestSpec(request_id=n, prompt_ids=[7] * 9, max_tokens=16)) for n in "abc"}
+    for _ in range(200):
+        sched.step()
+    assert slots["c"].phase == RequestPhase.FAILED and isinstance(slots["c"].error, server._NoRoomToJoin)
+    assert [slots[n].phase for n in "ab"] == [RequestPhase.FINISHED] * 2
+    assert [slots[n].tokens_generated for n in "ab"] == [16, 16]

@@ -37749,6 +37749,14 @@ def _gpu_batched_speculative_verify(
     return out_n_acc, out_fin
 
 
+class _NoRoomToJoin(RuntimeError):
+    """Memory ran out for ``slot_ids``, which were about to join a group. Nobody's rows were touched, and the group writes on."""
+
+    def __init__(self, slot_ids: Sequence[int], cause: BaseException):
+        super().__init__(f"no memory left to join the group: {cause}")
+        self.slot_ids = frozenset(slot_ids)
+
+
 class _Qwen4BatchedExecutionDriver:
     """Live ``B = 1..16`` shared-weight prefill + ragged batched decode driver for Qwen4/Flash-Next.
 
@@ -38868,8 +38876,18 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.batching.admission import HeldPools
 
         (group, drafts, streams), (beside, _, plain) = self._groups()
-        pages = (max((int(getattr(e, "pool_cap", 0) or 0) for e in cache or ()), default=0) for cache in (group, beside, drafts))
-        return HeldPools(*pages, streams, plain)
+        banks = [[(at, e) for at, e in enumerate(cache or ()) if getattr(e, "is_paged", False)] for cache in (group, beside, drafts)]
+
+        def room(which: int, pages: int) -> tuple[int, bool]:
+            paused = self._slot_single_mtp_caches if which == 2 else self._slot_single_caches
+            for at, pool in banks[which][:1]:  # its layers are alike
+                return pool.room_price(pages, [row[at] for row in paused.values() if row])
+            return 0, False
+
+        return HeldPools(
+            *(max((pool.pool_cap for _, pool in bank), default=0) for bank in banks), streams, plain,
+            room if any(pool._held for bank in banks for _, pool in bank[:1]) else None,
+        )
 
     def draft_base(self, slot: Any) -> int:
         """Tokens at the start of ``slot``'s conversation that its draft head does not hold.
@@ -39009,8 +39027,14 @@ class _Qwen4BatchedExecutionDriver:
                     return res_toks * bpr
         return 0
 
-    def growth_fits(self, peak_bytes: int, slot: Any, *, checkpoint_bytes: int = 0) -> bool:
-        """Owner only, at admission and page boundaries. Never charge held KV twice."""
+    def growth_fits(
+        self, peak_bytes: int, slot: Any, *, checkpoint_bytes: int = 0, saved_room: Callable[[], int] = lambda: 0
+    ) -> bool:
+        """Owner only, at admission and page boundaries. Never charge held KV twice.
+
+        ``saved_room`` is what chats that left cost a group whose pools they live in. It is asked again whenever
+        the store dropped some, because the pages of those are free.
+        """
         state = self.state
         if getattr(state, "allow_swap", False):
             return True
@@ -39055,9 +39079,10 @@ class _Qwen4BatchedExecutionDriver:
             live, _ = _footprint_floor(
                 state, limit=limit, allocator_bytes=int(stats["active_memory_bytes"]) + cache
             )
+            growth = need + saved_room()
             return max(
-                live - cache + need - line,
-                _system_admission_shortfall_bytes(_read_system_memory(), growth_bytes=need, floor="abort"),
+                live - cache + growth - line,
+                _system_admission_shortfall_bytes(_read_system_memory(), growth_bytes=growth, floor="abort"),
             )
 
         try:
@@ -41536,7 +41561,12 @@ class _Qwen4BatchedExecutionDriver:
 
         group, ids = self._active_cache, self._active_slot_ids
         self._active_cache, self._active_slot_ids = None, ()
-        made = regroup_by_layer(change, group, *rows)
+        try:
+            made = regroup_by_layer(change, group, *rows)
+        except Exception:
+            drafts, self._active_mtp_cache = self._active_mtp_cache, None
+            self._resting_drafts = self._rest(drafts)
+            raise
         self._active_slot_ids = ids
         return made
 
@@ -41669,6 +41699,7 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.models.qwen4_exp import (
             HeldQSACache,
             append_qwen4_slot_caches,
+            make_room_for,
             merge_qwen4_caches,
             regroup_by_layer,
             start_cache_copies,
@@ -41736,6 +41767,20 @@ class _Qwen4BatchedExecutionDriver:
                 ahead, drafts_ahead = self._pool_pages_ahead()
                 prefers_ar = self._cohort_prefers_ar_locked(req_ids)
                 seats = ar_batch_bucket(len(req_ids)) if prefers_ar else 0
+                draft_on = (
+                    not prefers_ar
+                    and self._active_mtp_cache is not None
+                    and self._has_mtp()
+                    and all(self._slot_live_for_mtp(old_sid) for old_sid in old_ids)
+                    and all(draft_fits.values())
+                )
+                try:
+                    make_room_for(self._active_cache, [self._slot_single_caches[sid] for sid in joining], ahead)
+                    if draft_on:
+                        make_room_for(
+                            self._active_mtp_cache, [self._slot_single_mtp_caches[sid] for sid in joining], drafts_ahead)
+                except Exception as exc:
+                    raise _NoRoomToJoin(joining, exc) from exc
                 [self._active_cache] = self._regroup(
                     lambda group, *new: append_qwen4_slot_caches(
                         group, new, agents=len(old_ids), seats=seats, paged=True, pages_ahead=ahead, **limits),
@@ -41745,11 +41790,7 @@ class _Qwen4BatchedExecutionDriver:
                 if prefers_ar:
                     self._active_mtp_cache = None
                 elif self._active_mtp_cache is not None:
-                    if (
-                        self._has_mtp()
-                        and all(self._slot_live_for_mtp(old_sid) for old_sid in old_ids)
-                        and all(draft_fits.values())
-                    ):
+                    if draft_on:
                         head, self._active_mtp_cache = self._active_mtp_cache, None
                         [self._active_mtp_cache] = regroup_by_layer(
                             lambda group, *new: append_qwen4_slot_caches(
