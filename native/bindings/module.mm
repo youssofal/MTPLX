@@ -16,6 +16,7 @@
 #import "../engine/executor.h"
 #import "../engine/expert_stream.h"
 #include "../engine/history_rows.h"
+#include "../engine/side_by_side.h"
 #include "../engine/ple_ssd.h"
 #import "../engine/v3_metal_registry.h"
 #import "../engine/v3_round_builder.h"
@@ -1490,6 +1491,20 @@ NB_MODULE(_engine, m) {
       },
       "ops"_a = 0,
       "mb"_a = 0);
+  // Kernels unevaluated arrays will ask for, built on several threads (engine/side_by_side.mm).
+  m.def("build_side_by_side", &build_side_by_side, "outputs"_a, nb::call_guard<nb::gil_scoped_release>());
+  m.def("side_by_side_done", &side_by_side_done, "wait_s"_a = 0.0, nb::call_guard<nb::gil_scoped_release>());
+  m.def("side_by_side_count", [] {
+    const SideBySide count = side_by_side_count();
+    nb::dict out;
+    out["asked"] = count.asked;
+    out["built"] = count.built;
+    out["refused"] = count.refused;
+    out["met"] = count.met;
+    out["waiting"] = count.waiting;
+    out["new_to_mac"] = count.new_to_mac;
+    return out;
+  });
   // Fails with a TypeError when this module and mlx.core do not share types.
   m.def("abi_probe", [](const mx::array& a) { return (int64_t)a.size(); }, "a"_a);
   m.attr("BATCH_MTP_MAX_BATCH") = batch_mtp::kMaxBatch;

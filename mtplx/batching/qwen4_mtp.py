@@ -403,7 +403,12 @@ def _weights(lm):
     return arrays
 
 
+class _Named(Exception):
+    """The step was traced and its kernels handed to macOS. Nothing was computed."""
+
+
 class _Runner:
+    naming = False  # trace the next round for the kernels it needs, and compute nothing (``name``)
     short_head = None  # (projection, token ids) of the likely words, where the pack has them
     unproved = None  # steps the idle server still has to run once (``group_rehearsal``), None before it began
 
@@ -546,7 +551,7 @@ class _Runner:
         else:
             site_key = geometry if stage == "round" else geometry[:-1]
             family = laws, depth, bool(blocks), bool(draft_blocks), copying
-        if site.plan(site_key, family=family):
+        if not self.naming and site.plan(site_key, family=family):
             ticket = site.begin(
                 site_key, inputs, planned=True, kin=family, windows=windows, admit=room_for_check_copies,
                 live_run=_live_step if runtime.fast_step_enabled() else None,
@@ -565,6 +570,11 @@ class _Runner:
                 # has written only past its logical end. Never retry a failed
                 # native launch or an evaluation that may have mutated state.
                 raise _TraceDeclined(stage, geometry) from exc
+        if self.naming:
+            self.native.build_side_by_side(outputs)
+            if stage != "draft":
+                raise _Named
+            outputs = [mx.zeros(a.shape, a.dtype) for a in outputs]  # all the check's trace reads of a draft
         try:
             # State always starts after the four result arrays, except a draft
             # where its four QSA leaves follow the sampled supports.
@@ -576,6 +586,9 @@ class _Runner:
                 raise RuntimeError("Qwen4 MTP output layout mismatch")
             inputs.clear()
             if not replay:
+                if not self.naming and self.native.build_side_by_side(outputs):
+                    # A kernel nobody has built yet: all of the step's at once, not one after another.
+                    self.native.side_by_side_done(60.0)
                 mx.eval(*outputs)
         except Exception as exc:
             if ticket is not None:
@@ -1189,6 +1202,20 @@ def runner_of(driver):
     if getattr(driver, "_batch_mtp_runner", None) is None:
         driver._batch_mtp_runner = _Runner(driver.lm)
     return driver._batch_mtp_runner
+
+
+def name(driver, states, slots, depth) -> None:
+    """Hand the kernels of this round to macOS, which builds them beside whatever runs. Computes nothing and
+    uses up the given streams' state, so it is for invented ones (``group_rehearsal``)."""
+
+    runner = runner_of(driver)
+    runner.naming = True
+    try:
+        runner.run(driver, states, slots, depth)
+    except _Named:
+        pass
+    finally:
+        runner.naming = False
 
 
 def decode(driver, states, slots, depth):

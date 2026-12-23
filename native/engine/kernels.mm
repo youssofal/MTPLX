@@ -10,6 +10,7 @@
 // is the one Metal built; nothing about the kernel changes.
 
 #import "engine.h"
+#import "side_by_side.h"
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <IOKit/IOKitLib.h>
@@ -192,6 +193,10 @@ typedef id (*NewWithDescriptorFn)(
     MTLComputePipelineReflection* __autoreleasing*,
     NSError* __autoreleasing*) __attribute__((ns_returns_retained));
 
+typedef id (*NewLibraryFn)(id, SEL, NSString*, MTLCompileOptions*, NSError* __autoreleasing*)
+    __attribute__((ns_returns_retained));
+
+NewLibraryFn g_orig_library = nullptr;
 NewWithFunctionFn g_orig_with_function = nullptr;
 NewWithFunctionOptionsFn g_orig_with_function_options = nullptr;
 NewWithDescriptorFn g_orig_with_descriptor = nullptr;
@@ -385,6 +390,18 @@ __attribute__((ns_returns_retained)) id hook_with_descriptor(
   return pso;
 }
 
+__attribute__((ns_returns_retained)) id hook_library(
+    id device,
+    SEL sel,
+    NSString* text,
+    MTLCompileOptions* options,
+    NSError* __autoreleasing* error) {
+  const CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
+  id made = g_orig_library(device, sel, text, options, error);
+  note_library(text, options, CFAbsoluteTimeGetCurrent() - began);
+  return made;
+}
+
 IMP swap(Class cls, SEL sel, IMP replacement) {
   Method method = class_getInstanceMethod(cls, sel);
   if (method == nullptr) {
@@ -427,6 +444,11 @@ std::string install_device_hooks(id<MTLDevice> device) {
   swap(cls, with_function_options, (IMP)hook_with_function_options);
   swap(cls, with_descriptor, (IMP)hook_with_descriptor);
   swap(cls, with_function, (IMP)hook_with_function);
+  SEL library = @selector(newLibraryWithSource:options:error:);
+  if (Method method = class_getInstanceMethod(cls, library)) {
+    g_orig_library = (NewLibraryFn)method_getImplementation(method);
+    swap(cls, library, (IMP)hook_library);
+  }
   g_device_class = cls;
   return "";
 }
@@ -497,6 +519,17 @@ id<MTLComputePipelineState> create_unhooked_pipeline(
         device, @selector(newComputePipelineStateWithFunction:error:), fn, error);
   }
   return [device newComputePipelineStateWithFunction:fn error:error];
+}
+
+id<MTLLibrary> create_unhooked_library(
+    id<MTLDevice> device,
+    NSString* text,
+    MTLCompileOptions* options,
+    NSError* __autoreleasing* error) {
+  if (g_orig_library == nullptr || object_getClass(device) != g_device_class) {
+    return [device newLibraryWithSource:text options:options error:error];
+  }
+  return g_orig_library(device, @selector(newLibraryWithSource:options:error:), text, options, error);
 }
 
 bool persistent_pipeline_descriptor_supported() {

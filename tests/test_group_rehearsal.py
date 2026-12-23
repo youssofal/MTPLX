@@ -58,9 +58,55 @@ def fake_engine(monkeypatch):
             slots[0].metadata["qwen4_mtp_receipt"].update({"draft_replay" if drafts else "ar_replay": 1}, verify_replay=1)
         return ()
 
+    macos = SimpleNamespace(new_to_mac=0, busy=0)  # kernels it had to build at this start, looks until it is done
+
+    def done(wait_s):
+        macos.busy -= 1
+        return macos.busy < 0
+
+    native = SimpleNamespace(side_by_side_count=lambda: {"new_to_mac": macos.new_to_mac}, side_by_side_done=done, macos=macos)
     monkeypatch.setattr(qwen4_mtp, "decode", decode)
-    monkeypatch.setattr(qwen4_mtp._Runner, "__init__", lambda self, lm: self.__dict__.update(disabled=None, programs={}))
+    monkeypatch.setattr(qwen4_mtp._Runner, "__init__", lambda self, lm: self.__dict__.update(disabled=None, programs={}, native=native))
     return ran
+
+
+@pytest.fixture
+def named(monkeypatch):
+    """The steps traced for their kernels: (chat pages, agents, drafts)."""
+
+    steps = []
+
+    def name(stage, states, slots, drafts):
+        trunk = next(e for e in stage._active_cache if getattr(e, "is_paged", False))
+        steps.append((int(trunk.replay_page_table().shape[1]), trunk.max_offset, len(slots), drafts))
+
+    monkeypatch.setattr(qwen4_mtp, "name", name)
+    return steps
+
+
+def test_the_first_groups_kernels_are_named_before_a_versions_first_start_is_ready(fake_engine, named) -> None:
+    state, driver = _server(_build_mini_qwen4_lm())
+    macos = qwen4_mtp.runner_of(driver).native.macos
+    gr.name_first_steps(state)
+    assert named == []  # macOS has the kernels from an earlier start: this one is not made longer
+    macos.new_to_mac = 600
+    gr.name_first_steps(state)
+    first = {n: driver.mtp_planner.choose_depth(n, min(2, most_drafts(n)), min_depth=1, mode_key="sampled") for n in (1, 2, 3, 4)}
+    assert named == [(64, rows, n, first[n]) for rows in (16_172, 300) for n in (1, 2, 3, 4)]
+    assert fake_engine == []  # traced, not run
+
+
+def test_a_request_does_not_wait_while_macos_builds_a_steps_kernels(fake_engine, named) -> None:
+    state, driver = _server(_build_mini_qwen4_lm())
+    macos = qwen4_mtp.runner_of(driver).native.macos
+    macos.new_to_mac, macos.busy = 600, 100
+    asked = iter([False] * 6 + [True])
+    assert gr.run(state, lambda: next(asked)) is False
+    assert len(named) == 1 and macos.busy > 90 and fake_engine == []
+    macos.busy = 0
+    calls = iter([False] * 12 + [True] * 9)
+    assert gr.run(state, lambda: next(calls)) is False
+    assert fake_engine and named[1] == named[0]  # built meanwhile, so the rounds begin
 
 
 def test_the_idle_server_proves_every_step_and_goes_on_where_a_request_stopped_it(fake_engine) -> None:

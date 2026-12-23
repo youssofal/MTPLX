@@ -77,6 +77,12 @@ id<MTLComputePipelineState> create_unhooked_pipeline(
     id<MTLFunction> fn,
     NSError* __autoreleasing* error);
 
+id<MTLLibrary> create_unhooked_library(
+    id<MTLDevice> device,
+    NSString* text,
+    MTLCompileOptions* options,
+    NSError* __autoreleasing* error);
+
 // Runtime-gated macOS 27 MTLComputePipelineDescriptor.optimizeForPersistentKernel
 // capability hook (no deployment-target bump above macOS 14.0).
 bool supports_persistent_kernel_optimization();
