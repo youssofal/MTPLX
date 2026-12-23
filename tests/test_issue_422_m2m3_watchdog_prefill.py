@@ -163,6 +163,21 @@ def test_a_width_set_by_hand_stays_on_every_mac(_as_shipped, monkeypatch):
     assert _widths(gen._iter_prefill_chunk_spans(253_814)) == {0: 4096}
 
 
+@pytest.mark.parametrize("arch,cores,widest", [("applegpu_g15s", 40, 1024), ("applegpu_g14s", 38, 256)], ids=["m3-max", "m2-max"])
+def test_a_width_the_engine_names_itself_steps_down_too(_as_shipped, arch, cores, widest):
+    """A Mac that streams Mistral 5 Nano's experts reads 4,096 rows a step: the server's choice, not a person's."""
+    from mtplx import profiles
+
+    _as_shipped(arch, cores)
+    overrides: dict[str, str] = {}
+    profiles.apply_profile_env(profiles.DEFAULT_PROFILE_NAME)
+    for key in ("MTPLX_PREFILL_CHUNK_SIZE_DENSE", "MTPLX_PREFILL_CHUNK_SIZE_REPAGE"):
+        profiles.name_env(key, "4096", overrides)
+    assert set(overrides.values()) == {"4096"}
+    widths = _widths(gen._iter_prefill_chunk_spans(120_000))
+    assert widths[0] == 4096 and widths[max(widths)] == widest
+
+
 def test_a_chunk_the_memory_admission_narrowed_still_steps_down(_as_shipped):
     _as_shipped("applegpu_g14d", 76)
     with gen.prefill_chunk_size_override(1024):

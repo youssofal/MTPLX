@@ -81,6 +81,7 @@ from ..memory_plan import (
     plan_unified_admission,
     recommended_max_lanes,
 )
+from ..token_ids import as_token_tuple
 from .admission import (
     QWEN4_SOLO_GROWTH_ROWS,
     Qwen4BatchCapacity,
@@ -93,6 +94,7 @@ from .cow_prefix import (
     CowSlotView,
     compute_token_prefix_hash,
 )
+from .layer_slices import LayerCosts
 from .prefix_waiter import (
     MtplxPrefixWaiter,
     PrefixWaitKey,
@@ -117,12 +119,10 @@ DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS: int = 1024
 _WRITER_GAP_S: float = 0.075
 #: With many writers one round alone nears that pause. Reading still gets this much GPU time per
 #: second of writing, so a newcomer never waits for the others to finish.
-_READ_PER_ROUND: float = 0.75
-#: Widest chunk read beside writers. A short prompt that arrives waits for the chunk in flight.
+_READ_PER_ROUND: float = 0.6
+#: Widest chunk read beside writers.
 _READ_BESIDE_WRITERS_TOKENS: int = 2048
 _MIN_READ_TOKENS: int = 256
-#: A pause only falls between layers, and an attention layer costs this much more than the average one.
-_SLOW_LAYER: float = 1.6
 #: Prompt tokens per second and GPU cores it was seen on, until this Mac has read its first chunk.
 _READ_RATE_PRIOR: dict[ChipTier, tuple[float, float]] = {
     ChipTier.M5_NAX: (3200.0, 40.0),
@@ -503,6 +503,7 @@ class RoundContext:
     peer_prefill_yield: Callable[[float], None] | None = field(default=None, compare=False, repr=False)
     owner_work_pending: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
     read_budget_s: Callable[[], float] | None = field(default=None, compare=False, repr=False)
+    read_costs: LayerCosts | None = field(default=None, compare=False, repr=False)
     solo_reserved_rows: int | Callable[[], int] = 0
 
     def __post_init__(self) -> None:
@@ -685,6 +686,8 @@ class V3DecodeStepResult:
     stop_reason: StopReason = StopReason.NONE
     commit: DecisionCommit | None = None
     emitted_token_ids: tuple[int, ...] = ()
+    #: This stream's own failure, in a round that went well for the others.
+    error: BaseException | None = None
 
 
 @dataclass(frozen=True)
@@ -738,7 +741,7 @@ class _ReadInFlight:
     chosen_prio: int
     was_forced: bool
     writers: bool
-    busy_s: float = 0.0
+    paused: bool = False
 
 
 def _slot_is_multimodal(slot: "V3Slot") -> bool:
@@ -873,6 +876,8 @@ class V3Slot:
     admission_waits: int = 0
     prefill_deficit_tokens: int = 0
     known_uncached_tokens: int | None = None
+    #: What the driver could restore of this prompt when it was admitted.
+    saved_prefix_tokens: int = 0
     warm_followup_hint: bool = False
     prefill_chunks_run: int = 0
     decode_rounds_run: int = 0
@@ -2242,11 +2247,15 @@ class V3ContinuousScheduler:
         self._read_since_round_s = 0.0
         # Chunks paused between two layers. A short prompt may overtake a long one here.
         self._reads_in_flight: list[_ReadInFlight] = []
-        self._read_s_per_token = 0.0
         self._prefill_bypass_streak = 0
         self._next_prefill_slot: V3Slot | None = None
         self._cow_deferred_slot_ids: set[int] = set()
         self._shutdown = False
+        dev = config.device_profile
+        rate, cores = _READ_RATE_PRIOR.get(dev.chip_tier, _READ_RATE_PRIOR[ChipTier.UNKNOWN])
+        rate *= max(0.25, min(2.0, dev.gpu_cores / cores))
+        #: What a layer of a prompt chunk costs. Every reader learns into it and is cut by it.
+        self.read_costs = LayerCosts(1.0 / (rate * sum(self._prompt_layers())))
 
         # Multi-queue non-HOL state
         self._waiting: deque[V3Slot] = deque()
@@ -2338,7 +2347,7 @@ class V3ContinuousScheduler:
     ) -> V3Slot:
         """Enqueue a new request spec into the unified scheduler (thread-safe)."""
         now = self.clock()
-        prompt = tuple(int(t) for t in spec.prompt_ids)
+        prompt = as_token_tuple(spec.prompt_ids)
         ev = spec.cancel_event if spec.cancel_event is not None else threading.Event()
         mode = (
             parse_compute_mode(spec.compute_mode)
@@ -3685,13 +3694,8 @@ class V3ContinuousScheduler:
                     )
 
                     tentative_lease_attached = False
-                    if (
-                        self.config.enable_prefix_coalescing
-                        and slot.prefix_key is not None
-                        and not slot.is_prefix_leader
-                        and slot.cow_view is None
-                        and slot.prefix_matched_tokens == 0
-                    ):
+                    needs_start = self._needs_shared_start_locked(slot)
+                    if needs_start:
                         shared = slot.shared_prefix_tokens if self.config.enable_cow_prefix else 0
                         tail = slot.verify_width + 1 if live_growth else slot.max_tokens
                         private_bytes = (
@@ -3906,9 +3910,8 @@ class V3ContinuousScheduler:
                     # Step 3: Now that physical memory is confirmed, register as prefix LEADER
                     # if this slot carries an uncached coalescing prefix.
                     if (
-                        self.config.enable_prefix_coalescing
+                        needs_start
                         and slot.prefix_key is not None
-                        and not slot.is_prefix_leader
                         and slot.cow_view is None
                         and slot.prefix_matched_tokens == 0
                     ):
@@ -4076,38 +4079,46 @@ class V3ContinuousScheduler:
 
     # ------------------------------------------------ Reading beside writers
 
-    def read_budget_s(self) -> float:
-        """Seconds of reading left before the writers get a round. 0 when nobody writes."""
-        with self._lock:
-            group = self._last_decode_time_s if self._has_runnable_decode_locked() else None
-            solo = self._solo_round_s if self._has_external_decode_locked() else None
-            if group is None and solo is None:
-                return 0.0
-            round_s = (group or 0.0) + (solo or 0.0)
-            pause = max(_WRITER_GAP_S - round_s, _READ_PER_ROUND * round_s)
-            return max(0.001, pause - self._read_since_round_s)
+    def _prompt_layers(self) -> Sequence[float]:
+        """The layers a prompt chunk can pause after, each by its kind. One when the driver cannot pause."""
+        return getattr(self.hooks, "prompt_layers", None) or (1.0,)
 
-    def _read_s_per_token_locked(self) -> float:
-        """What one prompt token costs at the width in use: measured, or the chip's prior."""
-        if self._read_s_per_token > 0.0:
-            return self._read_s_per_token
-        dev = self.config.device_profile
-        rate, cores = _READ_RATE_PRIOR.get(dev.chip_tier, _READ_RATE_PRIOR[ChipTier.UNKNOWN])
-        return 1.0 / (rate * max(0.25, min(2.0, dev.gpu_cores / cores)))
+    def _pause_and_round_locked(self) -> tuple[float, float]:
+        """How long reading may hold up the writers, and how long their round takes. Zeros when nobody writes."""
+        round_s = 0.0
+        if self._has_runnable_decode_locked():
+            round_s += self._last_decode_time_s
+        elif not self._has_external_decode_locked():
+            return 0.0, 0.0
+        if self._has_external_decode_locked():
+            round_s += self._solo_round_s
+        return max(_WRITER_GAP_S - round_s, _READ_PER_ROUND * round_s), round_s
+
+    def read_budget_s(self, unread: int = 0) -> float:
+        """Seconds of reading left before somebody else has a turn. 0: nobody waits for one.
+
+        Writers get a round after every pause. When nobody writes, a solo prompt with ``unread``
+        tokens to go still pauses for a shorter one in the group, which then reads first.
+        """
+        with self._lock:
+            pause, _ = self._pause_and_round_locked()
+            if pause > 0.0:
+                return max(0.001, pause - self._read_since_round_s)
+            if unread and not self._deferred_peak_bytes:
+                if any(self._eff_rem_locked(slot) < unread for slot in self._readable_locked()):
+                    return _WRITER_GAP_S
+            return 0.0
 
     def _note_read_rate_locked(self, tokens: int, seconds: float) -> None:
-        # A narrow tail pays the fixed cost of a forward on few tokens. It says nothing about a chunk.
-        if tokens < _MIN_READ_TOKENS or seconds <= 0.0:
-            return
-        rate = seconds / tokens
-        known = self._read_s_per_token
-        self._read_s_per_token = rate if known <= 0.0 else 0.7 * known + 0.3 * rate
+        """A chunk was read without a pause. A narrow tail says little about the next one."""
+        if tokens >= _MIN_READ_TOKENS and seconds > 0.0:
+            self.read_costs.learn(tokens, self._prompt_layers(), seconds)
 
     def _read_width_locked(self, *, kv_len: int = 0, writers: bool) -> int:
         """Tokens of the next chunk.
 
         Beside writers the chunk pauses between layers, so only one layer of it has to fit the
-        budget, and the width that reads fastest stays affordable at any depth.
+        pause, and the width that reads fastest stays affordable at any depth.
         """
         full = self.config.prefill_chunk_tokens
         profile = self.config.device_profile
@@ -4115,13 +4126,14 @@ class V3ContinuousScheduler:
             alone = profile.prefill_chunk_tokens_for_context(0, kv_len=kv_len, requested_chunk_cap=full)
             # An M5 reads this width at any depth, so a long prompt never reads narrower for being alone.
             return max(alone, min(full, _READ_BESIDE_WRITERS_TOKENS)) if profile.chip_tier == ChipTier.M5_NAX else alone
-        layers = max(1, int(getattr(self.hooks, "prompt_layers", 1) or 1))
-        run_s = self.read_budget_s()
-        if layers > 1:
-            # Its later pauses are whole ones, and its slowest layer has to fit each of them.
-            run_s = (run_s + self._read_since_round_s) / _SLOW_LAYER
-        fit = int(run_s * layers / self._read_s_per_token_locked())
-        return max(min(_MIN_READ_TOKENS, full), min(full, _READ_BESIDE_WRITERS_TOKENS, fit // 64 * 64))
+        pause_s, round_s = self._pause_and_round_locked()
+        return self.read_costs.width(
+            self._prompt_layers(),
+            pause_s=pause_s,
+            round_s=round_s,
+            narrowest=min(_MIN_READ_TOKENS, full),
+            widest=min(_READ_BESIDE_WRITERS_TOKENS, full),
+        )
 
     def _plan_read_tokens_locked(self, slot: V3Slot, *, writers: bool) -> int:
         """Tokens of ``slot``'s next chunk, cut at the shared-prefix boundary and outside images."""
@@ -4224,13 +4236,17 @@ class V3ContinuousScheduler:
         if not self._round_due:
             self._read_since_round_s = 0.0
 
-    def _note_read_run_locked(self, slots: Sequence[V3Slot], dt: float) -> None:
-        """A stretch of reading is over. Once half the pause is used, the writers are owed a round."""
+    def _note_read_run_locked(self, slots: Sequence[V3Slot], dt: float, *, paused: bool) -> None:
+        """A stretch of reading is over: the writers are owed a round if it filled the pause.
+
+        A paused chunk did, because its next layer no longer fitted. A finished one did when it used
+        half of it. Otherwise the next chunk starts in the same pause.
+        """
         if not self._has_any_active_decoder_locked():
             return
         left = self.read_budget_s() - dt
         self._read_since_round_s += dt
-        if left < self._read_since_round_s:
+        if paused or left < self._read_since_round_s:
             self._round_due = self._writers_locked()
         self.stats.max_active_decode_prefill_chunk_s = max(self.stats.max_active_decode_prefill_chunk_s, dt)
         threshold = float(self.config.prefill_stall_overrun_threshold_s)
@@ -4244,9 +4260,27 @@ class V3ContinuousScheduler:
                     max(float(slot.metadata.get("v3_max_prefill_stall_s", 0.0) or 0.0), dt), 6
                 )
 
+    def _needs_shared_start_locked(self, slot: V3Slot) -> bool:
+        """Whether ``slot`` waits for the reader of the start it shares with others, or becomes that reader.
+
+        A prompt with that start saved does neither: it has nothing to gain, and it would wait
+        for all the other one has left to read.
+        """
+        if (
+            not self.config.enable_prefix_coalescing
+            or slot.prefix_key is None
+            or slot.is_prefix_leader
+            or slot.cow_view is not None
+            or slot.prefix_matched_tokens
+        ):
+            return False
+        ask = getattr(self.hooks, "saved_prefix_tokens", None)
+        slot.saved_prefix_tokens = int(ask(slot)) if callable(ask) else 0
+        return slot.saved_prefix_tokens < slot.shared_prefix_tokens
+
     def _resolve_prefill_hints_locked(self, slot: V3Slot) -> None:
         """Resolve once-at-admission uncached-tail and warm-followup hints from existing metadata."""
-        matched = int(slot.prompt_tokens_done)
+        matched = max(int(slot.prompt_tokens_done), min(slot.prompt_len, slot.saved_prefix_tokens))
         coalesced = slot.metadata.get("_coalesced_prefix_tokens")
         if isinstance(coalesced, int) and not isinstance(coalesced, bool) and coalesced > matched:
             matched = min(slot.prompt_len, coalesced)
@@ -4305,7 +4339,7 @@ class V3ContinuousScheduler:
                 candidates,
                 key=lambda s: ((self._eff_prio_locked(s) == top_prio) if mixed else False, s.submitted_s, s.slot_id),
             )
-        chunk = self._read_width_locked(writers=has_live_decode)
+        chunk = min(self.config.prefill_chunk_tokens, _READ_BESIDE_WRITERS_TOKENS)
         drr_threshold = 4 * max(1, int(self.config.prefill_drr_quantum_tokens))
 
         def _score(slot: V3Slot) -> tuple[bool, int, bool, int, tuple[int, int], float, int]:
@@ -4320,7 +4354,7 @@ class V3ContinuousScheduler:
                 else 0
             )
             eff_rem = self._eff_rem_locked(slot)
-            if self.qwen4_capacity is not None and chunk > 0:
+            if self.qwen4_capacity is not None:
                 # Prompts that differ by a few tokens cost the same. They keep their arrival order.
                 rem_key = (
                     (1, eff_rem // _MIN_READ_TOKENS)
@@ -4558,6 +4592,7 @@ class V3ContinuousScheduler:
                 page_size_tokens=self.config.page_size_tokens,
             ),
             read_budget_s=self.read_budget_s,
+            read_costs=self.read_costs,
         )
 
     def _next_read_locked(self) -> _ReadInFlight | None:
@@ -4625,11 +4660,14 @@ class V3ContinuousScheduler:
             results = {int(slot.slot_id): failed for slot in read.slots}
         ended = self.clock()
         dt = max(0.0, ended - started)
-        read.busy_s += dt
         if not all(res.ssd_prefetch_yield or res.cow_handoff_deferred for res in results.values()):
             with self._lock:
-                self._note_read_run_locked([s for s in read.slots if int(s.slot_id) in results], dt)
-        self._settle_read(read, results, ended)
+                self._note_read_run_locked(
+                    [s for s in read.slots if int(s.slot_id) in results],
+                    dt,
+                    paused=any(res.paused for res in results.values()),
+                )
+        self._settle_read(read, results, started, ended)
         return True
 
     def _forget_terminal_slot_locked(self, slot: V3Slot) -> None:
@@ -4639,7 +4677,7 @@ class V3ContinuousScheduler:
             self._pending_slot_releases.append(slot)
 
     def _settle_read(
-        self, read: _ReadInFlight, results: Mapping[int, V3PrefillStepResult], ended: float
+        self, read: _ReadInFlight, results: Mapping[int, V3PrefillStepResult], started: float, ended: float
     ) -> None:
         """Book what one stretch did for each prompt it touched.
 
@@ -4737,8 +4775,8 @@ class V3ContinuousScheduler:
                 self.stats.packed_prefill_batches += 1
                 self.stats.packed_prefill_slots += computed
                 self.stats.packed_prefill_tokens += total
-            if total and not outlier:
-                self._note_read_rate_locked(total, read.busy_s - waited_s)
+            if total and not outlier and not read.paused:
+                self._note_read_rate_locked(total, ended - started - waited_s)
             if settled_work or terminals:
                 self._cow_deferred_slot_ids.clear()
             if self._draining is None and advanced:
@@ -4751,6 +4789,7 @@ class V3ContinuousScheduler:
                 )
             read.slots = tuple(reading)
             if reading:
+                read.paused = True
                 self._reads_in_flight.append(read)
             if len(reading) < len(results):
                 self._sync_retained_extra_dense_cow_locked()
@@ -5377,6 +5416,12 @@ class V3ContinuousScheduler:
                                 phase=RequestPhase.CANCELLED,
                                 stop_reason=StopReason.CANCELLED,
                                 now=mb_end,
+                            )
+                            terminals.append(s)
+                        elif res.error is not None:
+                            s.error = _detach_exception_traceback(res.error)
+                            self._release_active_slot_locked(
+                                s, phase=RequestPhase.FAILED, stop_reason=StopReason.ERROR, now=mb_end
                             )
                             terminals.append(s)
                         else:

@@ -109,6 +109,10 @@ struct PyExpertBank {
   std::shared_ptr<ExpertBank> bank;
 };
 
+struct PyExpertLater {
+  std::shared_ptr<LaterValue> later;
+};
+
 alignas(64) uint8_t g_ple_empty_sentinel[64] = {};
 
 nb::dlpack::dtype ple_raw_dlpack_dtype(PleDtype dt) {
@@ -1522,23 +1526,34 @@ NB_MODULE(_engine, m) {
     }
     return out;
   };
+  nb::class_<PyExpertLater>(m, "ExpertLater")
+      .def("__init__", [](PyExpertLater* self) {
+        new (self) PyExpertLater{std::make_shared<LaterValue>()};
+      })
+      // Shaped like `like`; `set` gives it its value before it is evaluated.
+      .def("array", [](PyExpertLater& self, nb::handle like) {
+        return expert_later(self.later, as_array(like)->shape(), as_array(like)->dtype());
+      })
+      .def("set", [](PyExpertLater& self, nb::handle value) { self.later->value = *as_array(value); });
   nb::class_<PyExpertBank>(m, "ExpertBank")
       .def(
           "__init__",
           [arrays](PyExpertBank* self, int layers, int experts, std::vector<uint64_t> part_bytes,
              std::vector<std::string> files, std::vector<int32_t> file_of,
              std::vector<int64_t> offset_of, nb::list slots, int outputs, int channels,
-             bool uncached, float keep) {
+             bool uncached, float keep, int row_picks, int named) {
             ExpertBank::Spec spec{layers, experts, std::move(part_bytes), std::move(files),
                                   std::move(file_of), std::move(offset_of), outputs, channels,
-                                  uncached, keep};
+                                  uncached, keep, row_picks, named};
             new (self) PyExpertBank{ExpertBank::open(std::move(spec), arrays(slots))};
           },
           "layers"_a, "experts"_a, "part_bytes"_a, "files"_a, "file_of"_a, "offset_of"_a, "slots"_a,
-          "outputs"_a, "channels"_a, "uncached"_a, "keep"_a)
+          "outputs"_a, "channels"_a, "uncached"_a, "keep"_a,
+          "row_picks"_a, "named"_a)
       .def_prop_ro("mailbox", [](PyExpertBank& self) { return self.bank->mailbox(); })
-      .def("ask", [arrays](PyExpertBank& self, int layer, nb::handle jobs, nb::handle picks, nb::args after) {
-        return expert_ask(self.bank, layer, *as_array(jobs), *as_array(picks), arrays(after));
+      .def("ask", [](PyExpertBank& self, int layer, nb::handle jobs, nb::handle picks,
+                     nb::handle guess) {
+        return expert_ask(self.bank, layer, *as_array(jobs), *as_array(picks), *as_array(guess));
       })
       .def("take", [arrays](PyExpertBank& self, int layer, nb::handle asked, nb::args after) {
         return expert_take(self.bank, layer, *as_array(asked), arrays(after));
@@ -1550,8 +1565,19 @@ NB_MODULE(_engine, m) {
       })
       .def("note", [](PyExpertBank& self, int layer, std::vector<int32_t> experts,
                       std::vector<float> weight, int turns) {
-        self.bank->note(layer, experts, weight, turns);
+        nb::gil_scoped_release release;
+        return self.bank->note(layer, experts, weight, turns);
       })
+      .def("fetch", [](PyExpertBank& self, int layer, std::vector<int32_t> experts,
+                       std::vector<int32_t> to, bool staged) {
+        self.bank->fetch(layer, experts, to, staged);
+      })
+      .def("await_", [](PyExpertBank& self, int layer, std::vector<int32_t> experts) {
+        nb::gil_scoped_release release;
+        self.bank->await(layer, experts);
+      })
+      // Whether the GPU is through with an array that was sent to it.
+      .def("done", [](PyExpertBank&, nb::handle array) { return as_array(array)->is_available(); })
       .def("resident", [](PyExpertBank& self, int layer) { return self.bank->resident(layer); })
       .def("error", [](PyExpertBank& self) { return self.bank->error(); })
       .def("stats", [](PyExpertBank& self) {
@@ -1561,11 +1587,14 @@ NB_MODULE(_engine, m) {
         d["picks"] = s.picks;
         d["misses"] = s.misses;
         d["late_turns"] = s.late;
+        d["ordered_early"] = s.early;
+        d["ordered_early_right"] = s.early_right;
+        d["ordered_early_dropped"] = s.early_dropped;
         d["bytes_read"] = s.bytes;
         d["serve_s"] = s.serve_ns * 1e-9;
-        d["read_s"] = s.read_ns * 1e-9;
+        d["gpu_waited_s"] = s.waited_ns * 1e-9;
         d["prefill_misses"] = s.bulk_misses;
-        d["prefill_read_s"] = s.bulk_read_ns * 1e-9;
+        d["prefill_waited_s"] = s.bulk_waited_ns * 1e-9;
         return d;
       });
   m.def(

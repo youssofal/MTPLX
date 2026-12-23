@@ -147,7 +147,9 @@ def run(state: Any, should_stop: Callable[[], bool]) -> bool:
     args, agent = state.args, None
     sampler = SamplerConfig(  # what a request gets that names no sampler of its own
         temperature=float(args.temperature), top_p=float(args.top_p), top_k=int(args.top_k),
-        min_p=float(getattr(args, "min_p", None) or 0.0))
+        min_p=float(getattr(args, "min_p", None) or 0.0),
+        presence_penalty=float(getattr(args, "default_presence_penalty", None) or 0.0),
+        frequency_penalty=float(getattr(args, "default_frequency_penalty", None) or 0.0))
     while runner.unproved:
         if should_stop():
             return False

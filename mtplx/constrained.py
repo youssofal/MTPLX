@@ -779,6 +779,21 @@ class GrammarConstraint:
         self.masked_steps += 1
         return masked.reshape(row.shape)
 
+    def allowed(self, n_vocab: int) -> Any:
+        """The tokens legal next, one bit each (NumPy, ``uint32``). All of them once the grammar has ended."""
+        if self._matcher is None:
+            self._bind(n_vocab)
+        started = time.perf_counter()
+        bits = self._bitmask[0].view("uint32")
+        if self._matcher.is_stopped():
+            bits.fill(0xFFFFFFFF)
+        else:
+            _llg_mlx.fill_next_token_bitmask(self._matcher, self._bitmask)
+        self._check_matcher_error()
+        self.mask_time_s += time.perf_counter() - started
+        self.masked_steps += 1
+        return bits
+
     def mask_window_logits(self, logits: Any, window_tokens: list[int]) -> Any:
         """Return a copy of a speculative window's rows, each masked at its own
         grammar position.
@@ -865,6 +880,20 @@ class GrammarConstraint:
         if self._matcher is None or self._matcher.get_error():
             return False
         return bool(self._matcher.is_accepting() or self._matcher.is_stopped())
+
+
+def allowed_next(grammars: list[Any], n_vocab: int) -> Any | None:
+    """``[len(grammars), words]`` bits for a round of several streams, None for a stream without
+    a grammar. None when no stream has one."""
+    if not any(grammar is not None for grammar in grammars):
+        return None
+    import numpy as np
+
+    bits = np.full((len(grammars), (n_vocab + 31) // 32), 0xFFFFFFFF, dtype=np.uint32)
+    for row, grammar in zip(bits, grammars):
+        if grammar is not None:
+            row[:] = grammar.allowed(n_vocab)
+    return bits
 
 
 # --- caches ---------------------------------------------------------------

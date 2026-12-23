@@ -168,7 +168,8 @@ def _process_state_does_not_outlive_its_test():
       two-row step from its first round and counted one trace too many);
     * the process-wide prefill and S-Mode counters: a generation in one test left
       them filled, and a later test's ``/health`` read them in place of its
-      own session's steps.
+      own session's steps;
+    * the settings a start named itself (``profiles.start_env``).
 
     Declared before ``_hermetic_mtplx_state``, so it is set up before
     ``monkeypatch`` and torn down after it: by then the test's patches are
@@ -206,6 +207,9 @@ def _process_state_does_not_outlive_its_test():
     smode = sys.modules.get("mtplx.smode.profile")
     if smode is not None:
         smode.reset_smode_telemetry()
+    profiles = sys.modules.get("mtplx.profiles")
+    if profiles is not None:
+        profiles.start_env.clear()
 
 
 @pytest.fixture(autouse=True)

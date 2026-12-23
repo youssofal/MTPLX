@@ -2469,7 +2469,7 @@ def _load_nemochonk_runtime(
     )
     del raw_weights
     if slots:
-        stream = expert_stream.open_stream(shard_paths, slots)
+        stream = expert_stream.open_stream(shard_paths, slots, args.moe_num_experts_per_tok)
         sanitized.update(model.attach_expert_stream(stream))
     model.load_weights(list(sanitized.items()), strict=True)
     del sanitized
@@ -2523,7 +2523,7 @@ def _load_nemochonk_runtime(
         )
 
     resolved_contract = contract if contract is not None else MTPContract()
-    return MTPLXRuntime(
+    runtime = MTPLXRuntime(
         model,
         tokenizer(),
         path,
@@ -2533,6 +2533,9 @@ def _load_nemochonk_runtime(
         config=dict(config),
         compiled_verify_default=True,
     )
+    if slots:
+        runtime.prefill_working_bytes = stream.prompt_working_bytes
+    return runtime
 
 
 # model_type -> loader of MTPLX-owned (Model, ModelArgs) classes for
