@@ -12,7 +12,8 @@ with zero full-history BF16 KV expansion and zero global atomics:
   - :func:`dsa_indexer_q_quant` : Per-head UE8M0 FP8 Q quant + scaled head weights.
   - :func:`dsa_indexer_k_norm_quant` : Fused K LayerNorm + FP8 quant -> ``[T, 132]`` uint8.
   - :func:`dsa_kv_fp8_quant` : Fused K/V group-128 FP8 quant -> ``[T, 528]`` uint8.
-  - :func:`dsa_indexer_scores` : ``H=4 d=128`` FP8 Lightning indexer over the live rows only.
+  - :func:`dsa_indexer_scores` : ``H=4 d=128`` FP8 Lightning indexer over the live rows only, as matrix
+    products (tensor units on M5) for the many rows of a prefill.
   - :func:`dsa_topk_select` : Atomic-free exact radix ``topk=2048`` selection, split over every core on long rows.
   - :func:`dsa_indexer_select_topk` : Q-tiled streaming top-k selection (bounded workspace).
   - :func:`dsa_sparse_mqa_decode` : ``16:1 d=256`` NoPE sparse/dense MQA decode + lock-free split-KV.
@@ -57,7 +58,7 @@ KV_FP8_ROW_BYTES = 528
 IDX_FP8_ROW_BYTES = 132
 DSA_BYTES_PER_LAYER_PER_TOKEN = KV_FP8_ROW_BYTES + IDX_FP8_ROW_BYTES  # 660 B -> 5,280 B for 8L
 INDEXER_Q_TILE_DEFAULT = 512
-_SCORE_STRIPES = 4096  # kScoreStripes in nemochonk_dsa.metal
+_SCORE_TILE_ROWS = 32  # rows that share one unpacked copy of the keys: a prefill, never a round
 _TOPK_STRIPES = 256  # kTopkStripes in nemochonk_dsa.metal
 
 _PKG_V3_SHADER_DIR = Path(__file__).resolve().parents[1] / "native" / "kernels" / "v3"
@@ -78,6 +79,7 @@ _ROUTE_COUNTERS: dict[str, int] = {
     "dsa_indexer_k_norm_quant": 0,
     "dsa_kv_fp8_quant": 0,
     "dsa_indexer_scores": 0,
+    "dsa_indexer_scores_nax": 0,
     "dsa_topk_select": 0,
     "dsa_topk_select_multi_tg": 0,
     "dsa_sparse_mqa_decode": 0,
@@ -334,10 +336,31 @@ def _kernel_dsa_indexer_scores():
         output_names=["scores_out"],
         header=_load_dsa_header(True),
         source="""
-          nemochonk_dsa::DsaIndexerScoresDesc desc = {params[0], params[1], params[2], 0u};
+          nemochonk_dsa::DsaIndexerScoresDesc desc = {params[0], params[1], params[2], params[3]};
           nemochonk_dsa::dsa_indexer_scores_impl<ROWS>(
               q_fp8, weights_scaled, k_idx_cache, q_positions, scores_out, desc,
               threadgroup_position_in_grid.xy,
+              simdgroup_index_in_threadgroup,
+              thread_index_in_simdgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=2)
+def _kernel_dsa_indexer_scores_tile(force_simd: bool):
+    suffix = "simd" if force_simd else "mpp"
+    return mx.fast.metal_kernel(
+        name=f"nc_dsa_indexer_scores_tile_{suffix}",
+        input_names=["q_fp8", "weights_scaled", "k_idx_cache", "q_positions", "params"],
+        output_names=["scores_out"],
+        header=_load_dsa_header(force_simd),
+        source="""
+          threadgroup half4 keys[1024];
+          nemochonk_dsa::DsaIndexerScoresDesc desc = {params[0], params[1], params[2], params[3]};
+          nemochonk_dsa::dsa_indexer_scores_tile_impl(
+              keys, q_fp8, weights_scaled, k_idx_cache, q_positions, scores_out, desc,
+              threadgroup_position_in_grid.xy,
+              thread_index_in_threadgroup,
               simdgroup_index_in_threadgroup,
               thread_index_in_simdgroup);
         """,
@@ -726,23 +749,31 @@ def _causal_scores(
 ) -> mx.array:
     """Indexer scores ``[Q, kv_len]``. Entries past each query's own position are left unwritten."""
     Q = int(q_fp8.shape[0])
-    rows = Q if Q <= 6 else 4  # what one simdgroup holds in registers without spilling
-    min_keys = 8 if Q < 32 else 32  # few rows need many simdgroups, many rows need little setup
-    scores = _kernel_dsa_indexer_scores()(
+    tile = Q >= _SCORE_TILE_ROWS
+    nax = tile and nax_detect.nax_available()
+    if tile:
+        rows, groups, stripes, min_keys = _SCORE_TILE_ROWS, 256, 256, 512
+        kernel, template = _kernel_dsa_indexer_scores_tile(not nax), []
+    else:  # few rows need many stripes, one for each of a group's eight simdgroups
+        rows = Q if Q <= 6 else 4  # what one simdgroup holds in registers without spilling
+        groups, stripes, min_keys = 512, 4096, 8
+        kernel, template = _kernel_dsa_indexer_scores(), [("ROWS", rows)]
+    scores = kernel(
         inputs=[
             q_fp8,
             weights_scaled if weights_scaled.dtype == mx.float32 else weights_scaled.astype(mx.float32),
             k_idx_cache,
             q_positions.reshape(Q) if q_positions.dtype == mx.int32 else q_positions.reshape(Q).astype(mx.int32),
-            launch_params(Q, kv_len, min_keys),
+            launch_params(Q, kv_len, min_keys, stripes),
         ],
-        template=[("ROWS", rows)],
-        grid=(_SCORE_STRIPES * 32, -(-Q // rows), 1),
+        template=template,
+        grid=(groups * 256, -(-Q // rows), 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(Q, kv_len)],
         output_dtypes=[mx.float32],
     )[0]
-    _ROUTE_COUNTERS["dsa_indexer_scores"] += 1
+    route = "dsa_indexer_scores_nax" if nax else "dsa_indexer_scores"
+    _ROUTE_COUNTERS[route] += 1
     return scores
 
 
@@ -857,7 +888,7 @@ def dsa_indexer_select_topk(
     topk: int = 2048,
     q_tile: int = INDEXER_Q_TILE_DEFAULT,
 ) -> mx.array:
-    """Stream FP8 indexer scoring + exact top-k in Q-tiles of at most 32 MB of scores."""
+    """Stream FP8 indexer scoring + exact top-k in Q-tiles of about 32 MB of workspace."""
     if q_fp8.dtype != mx.uint8:
         raise TypeError(f"Expected uint8 q_fp8, got {q_fp8.dtype}")
     if q_fp8.ndim != 3 or int(q_fp8.shape[1]) != 4 or int(q_fp8.shape[2]) != 128:
@@ -882,9 +913,8 @@ def dsa_indexer_select_topk(
         idx = mx.arange(k_val, dtype=mx.int32).reshape(1, k_val)
         return mx.where(idx < valid_limit, idx, mx.array(-1, dtype=mx.int32))
 
-    # Bound score buffer <= ~32 MB: Q_chunk * eff_kv * 4 <= 32 MiB
-    max_q_for_mem = max(1, (8 * 1024 * 1024) // max(1, eff_kv))
-    chunk = min(int(q_tile), max_q_for_mem, Q)
+    # A tile holds its scores and, on long rows, a list as large: 4 bytes each per row and key.
+    chunk = min(int(q_tile), max(_SCORE_TILE_ROWS, (4 << 20) // eff_kv // _SCORE_TILE_ROWS * _SCORE_TILE_ROWS), Q)
     if chunk >= Q:
         scores = _causal_scores(q_fp8, weights_scaled, k_idx_cache, q_positions, eff_kv)
         return dsa_topk_select(scores, q_positions, topk=k_val, kv_len=eff_kv)
