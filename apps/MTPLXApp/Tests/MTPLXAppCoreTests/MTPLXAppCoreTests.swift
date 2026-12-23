@@ -7553,20 +7553,58 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(lean.keepingRows(of: nil), lean)
     }
 
-    /// Two snapshots of an idle engine differ only in the engine's clock.
-    /// That alone must not count as a change, or every view is woken once
-    /// a second for nothing.
+    /// Two snapshots of an idle engine differ only in the engine's clock:
+    /// its timestamp, its uptime and the lifetime block's copy of the
+    /// uptime. That alone must not count as a change, or every view is
+    /// woken once a second for nothing.
     func testSnapshotsThatDifferOnlyInTheEnginesClockAreTheSameSnapshot() throws {
         let first = try JSONDecoder().decode(DashboardSnapshot.self, from: Data(Self.snapshotJSON.utf8))
         var later = first
         later.ts += 1
         later.uptimeS += 1
+        later.lifetime.uptimeS += 1
         XCTAssertNotEqual(first, later)
         XCTAssertTrue(DashboardSnapshot.sameOffTheClock(first, later))
         later.activeRequests += 1
         XCTAssertFalse(DashboardSnapshot.sameOffTheClock(first, later))
         XCTAssertFalse(DashboardSnapshot.sameOffTheClock(first, nil))
         XCTAssertTrue(DashboardSnapshot.sameOffTheClock(nil, nil))
+    }
+
+    /// An idle engine as it really reports, after it has served a request:
+    /// all three clocks move in every snapshot and nothing else does. The
+    /// views are woken for the ages they draw from the clock, once in
+    /// fifteen seconds, and at once when something real changes.
+    @MainActor
+    func testAnIdleEnginesSnapshotsWakeTheViewsOnceInFifteenSeconds() throws {
+        var snapshot = try JSONDecoder().decode(DashboardSnapshot.self, from: Data(Self.snapshotJSON.utf8))
+        XCTAssertNotNil(snapshot.latest)
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-idle-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let store = MTPLXBackendStore(
+            configuration: MTPLXAppConfiguration(),
+            settingsStore: MTPLXSettingsStore(settingsURL: folder.appendingPathComponent("settings.json"))
+        )
+        store.setDaemonStateForTesting(.running)
+        func send() {
+            snapshot.ts += 1
+            snapshot.uptimeS += 1
+            snapshot.lifetime.uptimeS += 1
+            store.applyMetricsEventForTesting(.snapshot(snapshot))
+        }
+        for _ in 0..<3 { send() }
+        var wakes = 0
+        let observer = store.objectWillChange.sink { wakes += 1 }
+        defer { observer.cancel() }
+
+        for _ in 0..<60 { send() }
+        XCTAssertEqual(wakes, 4, "one snapshot a second for a minute")
+        XCTAssertEqual(store.snapshot?.ts, snapshot.ts, "the stored snapshot fell behind the engine's clock")
+
+        snapshot.lifetime.requestsTotal += 1
+        send()
+        XCTAssertEqual(wakes, 5, "a real change waited for the clock")
     }
 
     func testWaitingCountRequiresMatchingLiveQwen4Slots() throws {

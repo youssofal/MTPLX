@@ -2419,12 +2419,13 @@ public struct RetrievalStatus: Codable, Equatable, Sendable {
 }
 
 public struct DashboardSnapshot: Codable, Equatable, Sendable {
-    /// Equal in everything but the engine's own clock (`ts`, `uptimeS`),
-    /// which moves in every snapshot whether or not anything happened.
+    /// Equal in everything but the engine's own clock (`ts`, `uptimeS` and
+    /// the lifetime block's copy of it), which moves in every snapshot
+    /// whether or not anything happened.
     static func sameOffTheClock(_ one: DashboardSnapshot?, _ other: DashboardSnapshot?) -> Bool {
         guard var one, var other else { return one == nil && other == nil }
-        (one.ts, one.uptimeS) = (0, 0)
-        (other.ts, other.uptimeS) = (0, 0)
+        (one.ts, one.uptimeS, one.lifetime.uptimeS) = (0, 0, 0)
+        (other.ts, other.uptimeS, other.lifetime.uptimeS) = (0, 0, 0)
         return one == other
     }
 
