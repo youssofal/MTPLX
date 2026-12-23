@@ -2568,14 +2568,17 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
         patch.object(nemochonk_lm_head, "_kernel_lm_head_decode", side_effect=_stub_lm("decode")),
         patch.object(nemochonk_lm_head, "_kernel_lm_head_tiled", side_effect=_stub_lm("tiled")),
     ):
-        with patch.object(nax_detect, "nax_available", return_value=False):
-            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.bfloat16), mx.zeros((64, 64), mx.bfloat16))
-            # The 512 expert scores stay direct; only a vocabulary fills the 64-wide tiles.
-            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.float16), mx.zeros((512, 64), mx.float16))
-            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.float16), mx.zeros((8192, 64), mx.float16))
-        with patch.object(nax_detect, "nax_available", return_value=True):
-            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.bfloat16), mx.zeros((64, 64), mx.bfloat16))
-    assert lm_routes == ["decode", "decode", "tiled", "tiled"]
+        def route(rows, outputs, dtype):
+            nemochonk_lm_head.lm_head_f32(mx.zeros((rows, 64), dtype), mx.zeros((outputs, 64), dtype))
+            return lm_routes.pop()
+
+        # The 512 expert scores of a few rows are eight tiles: direct on every Mac. A vocabulary or a long prompt fills the GPU.
+        for tensor_units in (False, True):
+            with patch.object(nax_detect, "nax_available", return_value=tensor_units):
+                assert route(6, 512, mx.float16) == route(12, 512, mx.float16) == "decode"
+                assert route(6, 8192, mx.float16) == route(512, 512, mx.float16) == "tiled"
+                assert route(12, 512, mx.bfloat16) == "decode"
+                assert route(6, 8192, mx.bfloat16) == ("tiled" if tensor_units else "decode")
 
     # 4. MTP 4,241-token Nano prefill runs in exactly 3 chunks [2048, 2048, 145] with exact 4,240 MTP history!
     chunk_lens: list[int] = []
