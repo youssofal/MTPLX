@@ -186,7 +186,6 @@ def _make_slot_and_state(
         "pending_token_emitted": True,
         "committed_tokens": list(prompt_ids[:10]),
         "stop_token_ids": set(stop_ids or {0}),
-        "token_counts": {},
     }
     if pending_widened is not None:
         extra["pending_widened"] = pending_widened
@@ -1181,36 +1180,32 @@ def _prefill_mini_slot(
     return st, sl
 
 
-def test_r1_p0_1_presence_penalty_isolates_one_slot_and_runs_7_peers_native_ar(caplog) -> None:
-    """R1 P0 #1: B=8 with 1 presence-penalty slot isolates 1 slot, runs 7 peers in compiled AR, logs & counts decline."""
-    import logging
-
+def test_r1_p0_1_a_slot_at_its_stop_word_ends_and_7_peers_run_native_ar() -> None:
+    """R1 P0 #1: B=8 with 1 slot whose word was a stop ends that slot without a model pass and runs 7 peers in compiled AR."""
     driver, lm, runner, stub_sites = _build_live_cpu_driver_with_runner(
         seed=405, ar_cutoff_batch=6
     )
     states: list[Any] = []
     slots: list[Any] = []
     for sid in range(1, 9):
-        sampler = (
-            SamplerConfig(temperature=0.7, top_p=0.95, top_k=20, presence_penalty=0.2)
-            if sid == 8
-            else SamplerConfig(temperature=0.7, top_p=0.95, top_k=20)
-        )
+        sampler = SamplerConfig(temperature=0.7, top_p=0.95, top_k=20)
         st, sl = _prefill_mini_slot(driver, lm, sid, prompt_len=9, sampler=sampler, verify_width=4)
+        if sid == 8:
+            st.extra["stop_token_ids"] = {int(st.extra["pending_token"])}
         states.append(st)
         slots.append(sl)
 
     mb = SimpleNamespace(slots=tuple(slots))
-    with caplog.at_level(logging.WARNING, logger="mtplx.server.openai"):
-        for step in range(2):
-            res = driver.batched_decode_fn(tuple(states), mb, ())
-            assert len(res) == 8
-            for sl, r in zip(slots, res):
-                sl.tokens_generated += r.generated_tokens
-                sl.decode_rounds_run += 1
+    for step in range(2):
+        res = driver.batched_decode_fn(tuple(states), mb, ())
+        assert len(res) == 8
+        assert res[7].finished and res[7].stop_reason == StopReason.EOS and not res[7].emitted_token_ids
+        for sl, r in zip(slots, res):
+            sl.tokens_generated += r.generated_tokens
+            sl.decode_rounds_run += 1
 
-    # Exactly 1 isolated slot per step (NOT 0, NOT all 8!) and 7 peers on compiled native AR!
-    assert driver.isolated_ar_slot_steps == 2
+    # Nobody is stepped by Python, and the 7 peers run compiled native AR.
+    assert driver.isolated_ar_slot_steps == 0
     assert driver.ar_batched_steps == 2
     assert driver.mtp_batched_steps == 0
     assert any(k[1] == 0 for k in runner.programs), "7 eligible peers must compile & run depth=0 AR program"
@@ -1218,15 +1213,10 @@ def test_r1_p0_1_presence_penalty_isolates_one_slot_and_runs_7_peers_native_ar(c
         rcpt = slots[b].metadata.get("qwen4_mtp_receipt", {})
         assert rcpt.get("ar_rounds") == 2
         assert rcpt.get("ar_bucket_8") == 2
-        assert "decline.presence_penalty" not in rcpt
-    # Isolated penalty slot carries honest AR decline receipt (0 phantom drafts!) and site refusal.
-    pen_rcpt = slots[7].metadata.get("qwen4_mtp_receipt", {})
-    assert pen_rcpt.get("decline.presence_penalty") == 2
-    assert pen_rcpt.get("ar_rounds") == 2
-    assert request_stats(slots[7])["draft_total_rounds"] == 0
-    assert driver.decline_counters.get("presence_penalty") == 2
-    assert stub_sites["ar"].refused == ["presence_penalty", "presence_penalty"]
-    assert any("presence_penalty" in rec.message for rec in caplog.records)
+        assert not [key for key in rcpt if key.startswith("decline.") and "cpu_test" not in key]
+    # An answer that is over is no fallback: nothing counted, nothing refused.
+    assert "qwen4_mtp_receipt" not in slots[7].metadata
+    assert not driver.decline_counters and not stub_sites["ar"].refused
 
     # Subgroup depth-0 path: 6 MTP-eligible slots + 1 trunk-only vw=1 slot. When prefer_native_ar is
     # False (ar_cutoff=8) and the planner picks depth=0 for the 6-peer subgroup, both parts run the
@@ -1779,7 +1769,7 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     Proves:
       1. The six drafting streams already share one pool, so the 81,900-token request joins them
          for the price of its own pages, inside the budget, whatever the penalty slot does.
-      2. Even if an isolated penalty or runtime prefill-EOS slot splits 8 -> 7 before
+      2. Even if a runtime prefill-EOS slot splits 8 -> 7 before
          first merge, the driver's shared-COW dense-conversion guard keeps the 7 peers
          in PagedBatchedQSACache instead of allocating an unfunded 7 x 81,920 rectangle.
       3. With presence_penalty=0.0, all 8 requests still admit within 11.35 GiB,
@@ -2054,7 +2044,7 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     assert cap_pen._uses_paged_layout(list(sched_pen._active.values()))[0] is True
     assert cap_pen.peak(list(sched_pen._active.values())) <= cap_pen.budget_bytes
 
-    # Every sampler/grammar isolation trigger is recognised, and none of them moves the others out of the pool.
+    # No sampler, penalty or grammar isolates a slot, and none of them moves the others out of the pool.
     for bad_meta, bad_grammar in (
         ({"sampler": SamplerConfig(temperature=0.0, frequency_penalty=0.2)}, False),
         ({"sampler": SamplerConfig(temperature=0.0, repetition_penalty=1.1)}, False),
@@ -2075,7 +2065,7 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
             cow_view=None,
             metadata=bad_meta,
         )
-        assert qwen4_slot_native_ar_sampler_eligible(bad_slot) is False
+        assert qwen4_slot_native_ar_sampler_eligible(bad_slot) is True
         seven_elig = [
             sl for sl in sched_pen._active.values() if sl.request_id != "pen-9"
         ]
@@ -2091,11 +2081,11 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
             sched._wake_prefix_followers()
 
     # 2. Belt-and-suspenders in openai.py (_sync_active_cohort):
-    #    Even if 8 slots (6x768 + 1x81900 shared + 1x9 penalty=0.2, OR runtime prefill-EOS
-    #    on the 9-tok slot) reach _decode_cohort_locked unmerged, sampler isolation splits
+    #    Even if 8 slots (6x768 + 1x81900 shared + 1x9 with a runtime prefill-EOS)
+    #    reach _decode_cohort_locked unmerged, ending the finished one splits
     #    8 -> 7 (< cutoff 8) and the 7 sharing peers live in one pool, never in an unfunded
     #    7 x 81,920 trunk rectangle.
-    for split_mode in ("presence_penalty", "runtime_eos"):
+    for split_mode in ("runtime_eos",):
         sched_bs, dr_bs, cap_bs = _build_env()
         # Submit first 7 (6x768 shared + 1x9) and prefill, THEN submit 81,900 shared (exact R2 order).
         for i in range(6):
@@ -2110,18 +2100,15 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
 
         # Inject the isolation trigger before first merge!
         slot_9 = sched_bs._active["bs-9"]
-        if split_mode == "presence_penalty":
-            slot_9.metadata["sampler"] = s_pen_02
-            # The join is priced as the pool the other seven share, and it fits.
-            with sched_bs._lock:
-                _, join_paged, join_peak = sched_bs._qwen4_pre_merge_join_peak_locked(
-                    list(sched_bs._decode_ready)
-                )
-            assert join_paged is True
-            assert 0 < join_peak <= cap_bs.budget_bytes
-        else:
-            st_9 = sched_bs.hooks._slot_states[slot_9.slot_id]
-            st_9.extra["stop_token_ids"] = {int(st_9.extra["pending_token"])}
+        # The join is priced as the pool the others share, and it fits.
+        with sched_bs._lock:
+            _, join_paged, join_peak = sched_bs._qwen4_pre_merge_join_peak_locked(
+                list(sched_bs._decode_ready)
+            )
+        assert join_paged is True
+        assert 0 < join_peak <= cap_bs.budget_bytes
+        st_9 = sched_bs.hooks._slot_states[slot_9.slot_id]
+        st_9.extra["stop_token_ids"] = {int(st_9.extra["pending_token"])}
 
         # Execute the real driver decode cohort (with sampler isolation splitting 8 -> 7).
         ready_slots = tuple(sched_bs._decode_ready)

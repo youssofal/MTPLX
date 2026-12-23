@@ -12,11 +12,13 @@ import mlx.core as mx
 
 from .. import compact_vocab_guard, rehearsal
 from ..compile_state import compiled_dispatch_scope
+from ..constrained import allowed_next
 from ..context_copy import context_copy_batched_enabled, context_copy_enabled
 from ..engine import runtime, sites, sites_qwen4
 from ..engine.contracts import StopReason
 from ..engine.site import room_for_check_copies
 from ..models.qwen4_exp import BatchedQSACache, PagedBatchedQSACache
+from . import penalties
 from .qwen4_mtp_graph import RoundGraph
 from .qwen4_mtp_ir import reuse_draft_banks, reuse_recurrent_state, reuse_round_state
 from .v3_scheduler import V3DecodeStepResult
@@ -344,8 +346,8 @@ def _live_step(engine, program, inputs, extra_refs):
 
 
 def _draft_key(geometry):
-    keys, depth, _, draft_blocks, _, draft_cap, _, _, short = geometry
-    return keys, depth, draft_blocks, draft_cap, short
+    keys, depth, _, draft_blocks, _, draft_cap, _, (_, draws, _), short = geometry
+    return keys, depth, draft_blocks, draft_cap, draws, short
 
 
 def _short_head(lm):
@@ -747,7 +749,14 @@ class _Runner:
             bucket_n=bucket_n,
             pad_offset_stride=int(lead.ratio) if (is_ar and is_paged) else 0,
         )
+        vocab = int(self.lm.args.vocab_size)
+        draws = penalties.beside(draws, states, slots, vocab)
+        allowed = None
         if is_ar:
+            # A stream with a grammar writes plainly, so what it may write next is known by now.
+            allowed = allowed_next([st.extra.get("grammar") for st in states] + [None] * (bucket_n - n_real), vocab)
+            if allowed is not None:
+                paged_extra += (mx.array(allowed),)
             candidates = None
             mixed = False
             copying = False
@@ -785,6 +794,7 @@ class _Runner:
         )
         # Only verification reads the stop list. Different widths need
         # distinct live programs but share the same draft and trace wrapper.
+        # The draws are wider in a group with penalties (``penalties.beside``).
         geometry = (
             bucket_keys,
             depth,
@@ -793,7 +803,7 @@ class _Runner:
             cap_key,
             0 if is_ar else binding.draft_cap,
             copying,
-            meta.shape[1],
+            (meta.shape[1], draws.shape[2], allowed is not None),
             not is_ar and not copying and self._drafts_short(states, binding.keys),
         )
         if geometry in self.seen:
