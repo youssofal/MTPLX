@@ -1,65 +1,93 @@
-"""The serial MTP round flushes a pending deferred GDN commit before its snapshot.
+"""A carried GDN commit reaches the round's snapshot without a wait in every round.
 
-A compiled fixed-M4 round can defer its GDN commit. The next round's
-pre-verify snapshot must hold the true committed GDN state, because an eager
-short-window commit replays GDN from that snapshot. The block round and the
-lookup-copy path already flush before their snapshots. This test runs the
-serial ``generate_mtpk`` loop on the tiny stub runtime with the compiled
-verify bank on, marks a deferred commit as pending after each verify call,
-and records the order of ``flush_deferred_gdn`` and the snapshot calls.
+A compiled fixed-M4 round hands its GDN commit to the next verify. A
+full-width verify takes it along. A short or eager one settles it inside its
+own call, after the round took its pre-verify snapshot, and an eager commit
+later repairs a rejection from that snapshot. The settled state must therefore
+land in the snapshot too, and the loop must not settle early by itself: that
+is a GPU wait on every round for the sake of the last one.
 """
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import mlx.core as mx
 from test_graphbank_compiled_verify import _tiny_mtpk_runtime
 
 import mtplx.generation as generation
 import mtplx.graphbank as graphbank
+from mtplx.cache_state import snapshot_untrimmable_cache_lazy
+from mtplx.kernels import gdn_deferred_verify
 
 
-def test_serial_round_flushes_deferred_gdn_before_pre_verify_snapshot(monkeypatch):
+def _bank_with_carried_commit(monkeypatch):
+    settled = SimpleNamespace(conv_state=mx.full((1, 3, 4), 7.0), delta_state=mx.full((1, 2, 4), 9.0))
+    monkeypatch.setattr(gdn_deferred_verify, "flush_deferred_state", lambda *a, **k: settled)
+    entry = SimpleNamespace(cache=[mx.zeros((1, 3, 4)), mx.zeros((1, 2, 4))], _mtplx_verify_rows=None)
+    entry.state = entry.cache
+    bank = object.__new__(graphbank.CompiledVerifyBank)
+    bank._settling_snapshot = None
+    bank._fixed_m4_dispatch = {
+        "deferred_gdn": True,
+        "deferred_pending_keep": 2,
+        "deferred_gdn_specs": [(0, entry, SimpleNamespace(A_log=None, dt_bias=None))],
+        "deferred_prev_captures": [None],
+        "deferred_zero_captures": [None],
+    }
+    return bank, [entry], settled
+
+
+def test_a_commit_settled_inside_the_verify_lands_in_the_round_snapshot(monkeypatch):
+    bank, cache, settled = _bank_with_carried_commit(monkeypatch)
+    snapshot = snapshot_untrimmable_cache_lazy(cache)
+    with bank.settling_into(snapshot):
+        assert bank.flush_deferred_gdn(cache) is True
+    assert snapshot.states[0][0] is settled.conv_state
+    assert snapshot.states[0][1] is settled.delta_state
+
+
+def test_a_commit_settled_after_the_verify_leaves_the_snapshot_alone(monkeypatch):
+    bank, cache, _settled = _bank_with_carried_commit(monkeypatch)
+    snapshot = snapshot_untrimmable_cache_lazy(cache)
+    with bank.settling_into(snapshot):
+        pass
+    assert bank.flush_deferred_gdn(cache) is True
+    assert float(mx.abs(snapshot.states[0][0]).sum()) == 0.0
+
+
+def test_the_serial_loop_never_settles_early_and_commits_from_the_tracked_snapshot(monkeypatch):
     from mtplx.sampling import SamplerConfig
 
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "1")
     monkeypatch.delenv("MTPLX_SKIP_VERIFY_SNAPSHOT", raising=False)
-
-    state = {"pending": False}
-    calls: list[tuple[str, bool]] = []
-
+    calls: list[str] = []
+    tracked: list[object] = []
+    snapshots: list[object] = []
     real_forward = graphbank.CompiledVerifyBank.forward_ar_capture
 
-    def forward_then_defer(self, *args, **kwargs):
-        out = real_forward(self, *args, **kwargs)
-        # Model a compiled round that left its GDN commit deferred.
-        state["pending"] = True
-        return out
+    def forward(self, *args, **kwargs):
+        calls.append("verify")
+        tracked.append(self._settling_snapshot)
+        return real_forward(self, *args, **kwargs)
 
-    def flush_deferred_gdn(self, cache):
-        calls.append(("flush", state["pending"]))
-        had = state["pending"]
-        state["pending"] = False
-        return had
+    def flush(self, cache):
+        calls.append("flush")
+        return False
 
-    def recording_snapshot(name, real):
+    def recording(real):
         def snapshot(cache, *args, **kwargs):
-            calls.append((name, state["pending"]))
-            return real(cache, *args, **kwargs)
+            taken = real(cache, *args, **kwargs)
+            calls.append("snapshot")
+            snapshots.append(taken)
+            return taken
 
         return snapshot
 
-    monkeypatch.setattr(graphbank.CompiledVerifyBank, "forward_ar_capture", forward_then_defer)
-    monkeypatch.setattr(graphbank.CompiledVerifyBank, "flush_deferred_gdn", flush_deferred_gdn)
-    monkeypatch.setattr(
-        generation,
-        "snapshot_untrimmable_cache",
-        recording_snapshot("snapshot", generation.snapshot_untrimmable_cache),
-    )
-    monkeypatch.setattr(
-        generation,
-        "snapshot_untrimmable_cache_lazy",
-        recording_snapshot("snapshot_lazy", generation.snapshot_untrimmable_cache_lazy),
-    )
+    monkeypatch.setattr(graphbank.CompiledVerifyBank, "forward_ar_capture", forward)
+    monkeypatch.setattr(graphbank.CompiledVerifyBank, "flush_deferred_gdn", flush)
+    for name in ("snapshot_untrimmable_cache", "snapshot_untrimmable_cache_lazy"):
+        monkeypatch.setattr(generation, name, recording(getattr(generation, name)))
 
     rt, _model = _tiny_mtpk_runtime()
     out = generation.generate_mtpk(
@@ -74,15 +102,9 @@ def test_serial_round_flushes_deferred_gdn_before_pre_verify_snapshot(monkeypatc
     )
     mx.eval(mx.array(out.tokens))
 
-    assert out.stats.graphbank["compiled_verify"]["compiled_calls"] >= 2
-    snapshots = [(name, pending) for name, pending in calls if name.startswith("snapshot")]
-    # The first round has no earlier verify, later rounds follow one.
-    assert len(snapshots) >= 2, calls
-    # A deferred commit was pending when the loop came back to a snapshot.
-    assert any(name == "flush" and pending for name, pending in calls), calls
-    # No serial pre-verify snapshot may see a pending deferred GDN commit.
-    assert [pending for _name, pending in snapshots] == [False] * len(snapshots), calls
-    # And the flush that cleared it ran right before that snapshot.
-    for i, (name, _pending) in enumerate(calls):
-        if name.startswith("snapshot") and i > 0 and any(c[1] for c in calls[:i]):
-            assert calls[i - 1][0] == "flush", calls
+    assert calls.count("verify") >= 2
+    before_each_verify = [calls[i - 1] for i, name in enumerate(calls) if name == "verify"]
+    assert before_each_verify == ["snapshot"] * len(before_each_verify), calls
+    first, last = calls.index("verify"), len(calls) - calls[::-1].index("verify")
+    assert "flush" not in calls[first:last], calls
+    assert all(any(t is s for s in snapshots) for t in tracked)

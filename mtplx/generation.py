@@ -27506,23 +27506,28 @@ def generate_mtpk(
                 )
                 set_native_mlp_context(len(tokens))
                 _q4r_t0 = time.perf_counter()
-                _q4r_res = _q4r_prog.run_round(
-                    draft_hidden,
-                    int(next_token),
-                    mtp_cache,
-                    cache,
-                    compiled_verify_bank=compiled_verify_bank,
-                    committed_count=len(tokens) - 1,
-                    exact=(sampler.temperature <= 0),
-                    family_capture_commit_active=family_capture_commit_active,
-                    decode_trunk_scope_factory=lambda: _decode_trunk_scope(vision_splice),
-                    uniforms=_q4r_uniforms,
-                    committed=len(tokens),
-                    rope_delta=fixed_m4_rope_delta,
-                    advance_hidden=_q4r_adv_hid,
-                    advance_tokens=_q4r_adv_toks,
-                    hidden_window=_q4r_adv_win,
-                )
+                with (
+                    compiled_verify_bank.settling_into(_q4r_snap)
+                    if compiled_verify_bank is not None and _q4r_snap is not None
+                    else contextlib.nullcontext()
+                ):
+                    _q4r_res = _q4r_prog.run_round(
+                        draft_hidden,
+                        int(next_token),
+                        mtp_cache,
+                        cache,
+                        compiled_verify_bank=compiled_verify_bank,
+                        committed_count=len(tokens) - 1,
+                        exact=(sampler.temperature <= 0),
+                        family_capture_commit_active=family_capture_commit_active,
+                        decode_trunk_scope_factory=lambda: _decode_trunk_scope(vision_splice),
+                        uniforms=_q4r_uniforms,
+                        committed=len(tokens),
+                        rope_delta=fixed_m4_rope_delta,
+                        advance_hidden=_q4r_adv_hid,
+                        advance_tokens=_q4r_adv_toks,
+                        hidden_window=_q4r_adv_win,
+                    )
                 _q4r_dt = time.perf_counter() - _q4r_t0
                 if _q4r_res is None:
                     if _q4r_rng_ckpt is not None:
@@ -29415,12 +29420,6 @@ def generate_mtpk(
                 if _skip_verify_snapshot() and not family_capture_commit_active:
                     event["snapshot"] = "skipped_capture_commit_required"
                 else:
-                    # Flush any pending deferred GDN commit first, as the block
-                    # round does, so the snapshot holds the true committed GDN
-                    # state. Else an eager short-window commit replays GDN from a
-                    # snapshot that lacks the deferred rows.
-                    if compiled_verify_bank is not None:
-                        compiled_verify_bank.flush_deferred_gdn(cache)
                     started = time.perf_counter()
                     # The family capture lane only rebinds cache slots (never
                     # setitem-mutates), so zero-copy lazy views are COW-safe and
@@ -29549,6 +29548,9 @@ def generate_mtpk(
                 exact_verify(sampler.temperature <= 0),
                 row_stable_verify(sampler.temperature <= 0),
                 family_capture_scope,
+                compiled_verify_bank.settling_into(before_verify)
+                if compiled_verify_bank is not None and before_verify is not None
+                else contextlib.nullcontext(),
             ):
                 if verify_strategy in {"capture_commit", "graphbank_capture_commit"}:
                     if compiled_verify_bank is not None:

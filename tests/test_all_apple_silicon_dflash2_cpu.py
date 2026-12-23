@@ -119,6 +119,7 @@ def _make_fake_widened_causal_harness(
     block_size: int = 8,
 ):
     class _FakeWidenedAdapter:
+        is_nemochonk = False
         is_widened = True
         _can_compile_verify = False
         _deferred_gdn_enabled = False
@@ -200,7 +201,7 @@ def _make_fake_widened_causal_harness(
                 drafts_per_block=block_size - 1,
                 vocab_size=vocab,
                 context_window=None,
-                layers=[SimpleNamespace(causal=True)],
+                layers=[SimpleNamespace(causal=True, window=None)],
                 tap_layers=(1,),
                 target_layer_ids=(1,),
                 hidden_size=8,

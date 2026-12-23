@@ -18,7 +18,7 @@ import weakref
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache, partial
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Callable, Iterator, Literal, Sequence
 
 import mlx.core as mx
 
@@ -3819,6 +3819,7 @@ class CompiledVerifyBank:
         # Parity modes intentionally stay on the generic dispatcher because
         # they need its eager comparison paths.
         self._fixed_m4_dispatch: dict[str, Any] | None = None
+        self._settling_snapshot: Any | None = None
         # The native executor's verify site and this request's counter base
         # (bound by install_fixed_m4; see _native_begin).
         self._native_site: Any = None
@@ -4465,6 +4466,22 @@ class CompiledVerifyBank:
         dispatch["deferred_rounds"] = int(dispatch.get("deferred_rounds", 0)) + 1
         return True
 
+    @contextlib.contextmanager
+    def settling_into(self, snapshot: Any) -> Iterator[None]:
+        """Run a verify whose pre-verify ``snapshot`` may still owe a carried GDN commit.
+
+        A full-width window takes the last round's commit along with it. A
+        short or eager one settles it first, inside its own call, and later
+        repairs a rejection from ``snapshot``, which was taken before that.
+        ``flush_deferred_gdn`` writes the settled state there too, so no round
+        has to settle early (a GPU wait) just in case its window is short.
+        """
+        self._settling_snapshot = snapshot
+        try:
+            yield
+        finally:
+            self._settling_snapshot = None
+
     def flush_deferred_gdn(self, cache: Any) -> bool:
         """Materialize any pending deferred GDN commit into ``cache`` (bit-identical to stock)."""
         dispatch = self._fixed_m4_dispatch
@@ -4490,6 +4507,8 @@ class CompiledVerifyBank:
             )
             entry.cache[0] = flushed.conv_state
             entry.cache[1] = flushed.delta_state
+            if self._settling_snapshot is not None:
+                self._settling_snapshot.states[idx][:2] = flushed.conv_state, flushed.delta_state
             entry._mtplx_verify_rows = None
             to_eval.append(flushed.conv_state)
             to_eval.append(flushed.delta_state)
