@@ -953,7 +953,7 @@ def test_runtime_load_raw_and_forged_mtp_dflash2_and_route_accounting(tmp_path: 
     )
     lindend_snap.mkdir(parents=True)
     (lindend_snap / "config.json").write_text("{}", encoding="utf-8")
-    (lindend_snap / "model.safetensors").write_bytes(b"1" * 128)
+    (lindend_snap / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
     resolved_fallback = resolve_block_drafter_path(raw_dir, cache_roots=[fake_hf_cache])
     assert resolved_fallback is not None
     assert resolved_fallback.resolve() == lindend_snap.resolve()

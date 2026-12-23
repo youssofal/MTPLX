@@ -3624,18 +3624,6 @@ def _model_family_for_state(state: "ServerState") -> str:
         return "unknown"
 
 
-def _drafter_family_for_state(state: Any, runtime: Any) -> str | None:
-    """The served model's name in the drafter table."""
-    from mtplx.drafter_choice import drafter_rule
-
-    fam = _model_family_for_state(state)
-    if drafter_rule(fam) is not None or runtime is None:
-        return fam
-    from mtplx.generation import _drafter_family
-
-    return _drafter_family(runtime)
-
-
 def _drafter_choice_for_state(state: Any, runtime: Any) -> Any:
     """Which drafter this server uses. Start-up, warm-up and /health all read this answer."""
     from mtplx.generation import _drafter_choice
@@ -3644,7 +3632,6 @@ def _drafter_choice_for_state(state: Any, runtime: Any) -> Any:
         runtime,
         smode_active=_state_compute_mode_wire(state) != "lossless",
         speculation=str(getattr(getattr(state, "args", None), "speculation", None) or "auto"),
-        family=_drafter_family_for_state(state, runtime),
     )
 
 
@@ -35508,8 +35495,9 @@ def _resolve_block_drafter_runtime_fields(
         table_rows: tuple[int, ...] = ()
         if not explicit_env_override and not is_inkling_rt:
             from mtplx.drafter_choice import block_rows
+            from mtplx.generation import _drafter_family
 
-            table_rows = block_rows(_drafter_family_for_state(state, runtime))
+            table_rows = block_rows(_drafter_family(runtime))
         if len(table_rows) == 1 and block_size >= table_rows[0]:
             depth_candidates = list(table_rows)
         else:

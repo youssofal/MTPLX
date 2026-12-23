@@ -418,8 +418,11 @@ def test_drafter_registry_and_weights_checked_hf_cache_lookup(
     good_snap = hub / "models--RadixArk--Qwen4-35B-A3B-Dflash2" / "snapshots" / "complete"
     good_snap.mkdir(parents=True)
     (good_snap / "config.json").write_text("{}", encoding="utf-8")
-    (good_snap / "model.safetensors").write_bytes(b"real-weights")
+    (good_snap / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
     assert serve_loop.resolve_block_drafter_path(pack, cache_roots=[hub]) == good_snap.resolve()
+    # A file that cannot be read as weights is not picked.
+    (good_snap / "model.safetensors").write_bytes(b"cut short")
+    assert serve_loop.resolve_block_drafter_path(pack, cache_roots=[hub]) is None
 
 
 def test_offline_safe_auto_fetch_falls_back_to_mtp_without_crashing(
