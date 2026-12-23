@@ -116,49 +116,70 @@ def reuse_recurrent_state(ir: ProgramIR) -> None:
     """Have verification write its private post-state into the final output.
 
     The commit then writes only rows that need reconstruction. Never touch
-    the pre-state, a returned view, or storage reused by another launch.
+    the pre-state or a post-state that somebody else reads. Every state moved this way
+    gets an output buffer of its own: the library hands out memory as it falls free, so a
+    recording may have put one layer's result where another layer's state was before.
     """
     prefix = "custom_kernel_" + COMMIT_KERNEL + "__"
     commits = [(i, s) for i, s in enumerate(ir.steps)
                if s.kernel_name.startswith(prefix) and len(s.bindings) == 13]
-    if not commits:
-        return
     buffers = {b.id: b for b in ir.buffers}
-    views = Counter(a.buffer for a in ir.inputs + ir.outputs)
+    returned = {}
+    for o, array in enumerate(ir.outputs):
+        returned.setdefault(array.buffer, []).append(o)
     uses = _uses(ir, (s.bindings[j][1] for _, s in commits for j in (8, 10, 12)))
-    removed = set()
+    fresh = first = max(buffers, default=0) + 1
     for i, commit in commits:
         # The recorded commit ABI is pre, post, shape/flags, output.
         if any(commit.bindings[j][0] != j or commit.bindings[j][2] for j in (7, 8, 10, 12)):
             continue
         pre, post, meta, out = (buffers[commit.bindings[j][1]] for j in (7, 8, 10, 12))
-        if (pre.role != "input" or pre.clobbered or commit.bindings[7][3] != "r"
-                or post.role != "temp" or views[post.id] or len(uses[post.id]) != 2
-                or uses[post.id][-1] != (i, 8, 0, "r")
-                or out.role != "output" or views[out.id] != 1 or uses[out.id] != [(i, 12, 0, "w")]
+        life = [use for use in uses[post.id] if use[0] <= i]
+        later = uses[post.id][len(life):]
+        if (pre.role != "input" or commit.bindings[7][3] != "r"
+                or post.role not in ("temp", "output") or len(life) < 2 or life[-1] != (i, 8, 0, "r")
+                or (later and later[0][3] != "w") or (post.id in returned and not later)
+                or len(returned.get(out.id, ())) != 1 or uses[out.id][-1] != (i, 12, 0, "w")
                 or meta.role != "const" or uses[meta.id] != [(i, 10, 0, "r")]
                 or not meta.data or len(meta.data) < 36):
             continue
-        row, slot, offset, access = uses[post.id][0]
+        row, slot, offset, access = life[-2]
         writer = ir.steps[row]
         if (row >= i or offset or access != "w" or not (
                 (slot == 8 and writer.kernel_name.startswith("custom_kernel_gated_delta_step__"))
                 or (slot == 20 and writer.kernel_name.startswith("custom_kernel_mtplx_gdn_rows_fused_")))):
             continue
         batch, _, _, heads, dk, dv, _, _, flags = struct.unpack_from("<9I", meta.data)
-        before, result = ir.inputs[pre.index], ir.outputs[out.index]
+        o, = returned[out.id]
+        before, result = ir.inputs[pre.index], ir.outputs[o]
         if (flags != 15 or result.shape != (batch, heads, dv, dk)
                 or before.shape != result.shape or before.dtype != result.dtype
                 or result.offset or not result.flags & 2 or min(post.nbytes, out.nbytes) < result.nbytes):
             continue
-        # This temporary has exactly one producer and one consumer. The
-        # unused post slot gets a read-only binding, never an alias of the
+        # The unused post slot gets a read-only binding, never an alias of the
         # writable output. Keep the recorded ordering edge as well.
-        writer.bindings = [(j, out.id if b == post.id else b, off, rw)
-                           for j, b, off, rw in writer.bindings]
+        ir.buffers.append(BufferIR(fresh, "output", result.nbytes, o))
+        ir.outputs[o] = replace(result, buffer=fresh)
+        ir.output_alias.pop(o, None)
+        writer.bindings = [(j, fresh if j == slot else b, off, rw) for j, b, off, rw in writer.bindings]
         commit.bindings[8] = (8, pre.id, 0, "r")
+        commit.bindings[12] = (12, fresh, 0, "w")
         meta.data = meta.data[:32] + struct.pack("<I", flags | 16) + meta.data[36:]
         commit.barrier_before = True
-        removed.add(post.id)
-    if removed:
-        ir.buffers = [b for b in ir.buffers if b.id not in removed]
+        fresh += 1
+    if fresh > first:
+        _settle_roles(ir)
+
+
+def _settle_roles(ir: ProgramIR) -> None:
+    """After arrays have moved: buffers nobody uses go, and the others say what they still are."""
+    used, written = set(), set()
+    for step in ir.steps:
+        for _, buf, _, access in step.accesses():
+            (written if access == "w" else used).add(buf)
+    returned = {array.buffer for array in ir.outputs}
+    for buf in ir.buffers:
+        if buf.role == "output" and buf.id not in returned:
+            buf.role, buf.index = "temp", -1
+        buf.clobbered = buf.clobbered and buf.id in written
+    ir.buffers = [buf for buf in ir.buffers if buf.role != "temp" or buf.id in used | written]
