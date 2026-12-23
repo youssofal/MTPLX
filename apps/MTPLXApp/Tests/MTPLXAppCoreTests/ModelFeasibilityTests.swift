@@ -128,4 +128,27 @@ final class ModelFeasibilityTests: XCTestCase {
         // Unknown size (a Forge probe stub): no disk gate, as before.
         XCTAssertEqual(ModelFeasibility.requiredFreeDiskGiB(sizeBytes: 0), 0)
     }
+
+    /// Mistral 5 Nano: refused, streamed from the SSD at a stated share of its
+    /// speed, or whole, by the same Mac sizes the engine uses
+    /// (tests/test_expert_stream.py holds the pair together).
+    func testNanoStreamsWhereItDoesNotFit() throws {
+        for (id, smallest) in [("bare-speed", 36.0), ("optimized-speed", 36), ("optimized-quality", 48)] {
+            let nano = try XCTUnwrap(MTPLXModelOption.nemochonkCatalog.first { $0.id == "mistral5-nano-\(id)" })
+            for gib in [16.0, 24, 32, 36, 48, 64, 96, 128] {
+                let verdict = evaluator.evaluate(model: nano, chipTier: .modernApple, ramGiB: gib, diskFreeGiB: ampleDiskGiB)
+                if gib < smallest {
+                    XCTAssertEqual(verdict, .insufficientMemory(needsGiB: smallest), "\(id) \(gib)")
+                } else if gib < 96 {
+                    let percent = try XCTUnwrap(nano.streamedSpeed?[Int(gib)])
+                    XCTAssertEqual(verdict, .streamsFromSSD(speedPercent: percent), "\(id) \(gib)")
+                    let note = try XCTUnwrap(ModelFeasibility.note(for: verdict, model: nano))
+                    XCTAssertTrue(note.contains("\(percent)%") && note.contains("96 GB"), note)
+                } else {
+                    XCTAssertTrue(verdict == .recommended || verdict == .tightFit, "\(id) \(gib): \(verdict)")
+                }
+            }
+            XCTAssertTrue(try XCTUnwrap(ModelFeasibility.note(for: .insufficientMemory(needsGiB: smallest), model: nano)).contains(String(format: "%.0f GB", smallest)))
+        }
+    }
 }

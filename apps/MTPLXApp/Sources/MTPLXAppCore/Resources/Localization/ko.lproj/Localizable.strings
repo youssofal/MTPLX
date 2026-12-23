@@ -1999,6 +1999,8 @@
 "Reconnecting (retry %lld of %lld)…" = "다시 연결하는 중(재시도 %lld/%lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (자동 재시도 사용 횟수: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "이 Mac에서 실행되지만 긴 대화를 위한 여유가 거의 없습니다. %.0f GB 이상이면 여유롭습니다.";
+"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "모델 일부를 SSD에서 읽으며 이 Mac에서는 최고 속도의 약 %lld%%로 실행됩니다. %.0f GB이면 전부 메모리에 들어갑니다.";
+"Runs with part of the model on the SSD" = "모델 일부를 SSD에 두고 실행됩니다";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "로드에 %.0f GB, 여유롭게 실행하려면 %.0f GB의 메모리가 필요합니다.";
 "Faster drafter" = "더 빠른 드래프터";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "제공하는 모델에서 블록 전체를 드래프트하는 선택형 추가 기능입니다. 드래프터만 다운로드하며 모델 자체는 다시 다운로드하지 않습니다.";

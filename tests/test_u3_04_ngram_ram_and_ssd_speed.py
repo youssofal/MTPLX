@@ -95,10 +95,10 @@ def test_hot_cache_mb_default_scales_cleanly_by_host_ram(monkeypatch):
 
 
 def test_ple_io_pool_uses_targeted_notify_one_wakeups():
-    src = Path("native/engine/ple_ssd.mm").read_text()
-    assert "wake_count = std::min(job.helper_limit, threads_.size());" in src
-    assert "for (size_t i = 0; i < wake_count; ++i)" in src
-    assert "mmap_file_region_zero_copy(" in src
+    pool = Path("native/engine/io_pool.h").read_text()
+    assert "wake_count = std::min(job.helper_limit, threads_.size());" in pool
+    assert "for (size_t i = 0; i < wake_count; ++i)" in pool
+    assert "mmap_file_region_zero_copy(" in Path("native/engine/ple_ssd.mm").read_text()
 
 
 def test_ple_gpu_mmap_defaults_off_and_supports_opt_in(monkeypatch):

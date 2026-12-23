@@ -215,7 +215,7 @@ struct ModelPickStep: View {
             shouldShow = true
         } else {
             switch verdict {
-            case .recommended, .tightFit, .insufficientDisk:
+            case .recommended, .tightFit, .streamsFromSSD, .insufficientDisk:
                 shouldShow = true
             case .insufficientMemory:
                 shouldShow = false
@@ -413,7 +413,7 @@ struct ModelPickStep: View {
         if let note = ModelFeasibility.note(for: verdict, model: model) {
             Text(note)
                 .font(.caption2)
-                .foregroundStyle(verdict == .tightFit ? Brand.warning : Brand.danger)
+                .foregroundStyle(Self.isUsable(verdict) ? Brand.warning : Brand.danger)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -805,7 +805,7 @@ struct ModelPickStep: View {
 
     private nonisolated static func isUsable(_ verdict: ModelFeasibilityVerdict) -> Bool {
         switch verdict {
-        case .recommended, .tightFit: return true
+        case .recommended, .tightFit, .streamsFromSSD: return true
         case .insufficientMemory, .insufficientDisk: return false
         }
     }

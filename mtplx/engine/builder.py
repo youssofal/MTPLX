@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .ir import ArrayIR, BufferIR, ProgramIR, StepIR
+from .ir import EXPERT_ASK_KERNEL, ArrayIR, BufferIR, ProgramIR, StepIR
 
 # A buffer that is read before anything writes it, is not declared and is not
 # pinned travels with the program if it is no larger than this.
@@ -256,8 +256,12 @@ def build_ir(
                 )
             buf = BufferIR(new_id, "input", length, index=members[0], clobbered=is_written)
         elif pin_slot(ptr) >= 0:
-            if is_written:
-                position = written[trace_id]
+            position = next(
+                (p for p, step in enumerate(raw_steps) if step[1] != EXPERT_ASK_KERNEL
+                 and any(int(b) == trace_id and access != "r" for _slot, b, _offset, access in step[4])),
+                None,
+            ) if is_written else None
+            if position is not None:
                 raise Refused(
                     "pinned_written",
                     f"step {position} ({raw_steps[position][1]}) can write a pinned array",

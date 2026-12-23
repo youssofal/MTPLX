@@ -21,6 +21,9 @@ import Foundation
 //      Below it: insufficientMemory. Between it and 1.5x: tightFit.
 //      Above: recommended (modulo disk). The recommendation filter reads
 //      the same figure, so no offered card is ever a disabled card.
+//      A pack with `streamedMemoryGiB` runs on the Macs in that range with
+//      part of its experts on the SSD: streamsFromSSD. Below the range the
+//      engine refuses it before loading.
 //   2. Disk:    needed = bytes still to download + 5 GiB, the rule
 //      `mtplx pull` enforces (`hf_loader._require_download_disk_headroom`).
 //      The app downloads through `mtplx pull`, which writes each file as
@@ -43,6 +46,9 @@ public enum ModelFeasibilityVerdict: Equatable, Sendable {
     /// Will run but with little headroom for KV growth at long
     /// contexts; the model card shows an amber border + warning.
     case tightFit
+    /// Runs with part of the model on the SSD: the same answers, at about
+    /// this share of the speed it has with all of it in memory.
+    case streamsFromSSD(speedPercent: Int)
     /// Not enough unified memory to load the model safely. Card is
     /// disabled with the required RAM in the message.
     case insufficientMemory(needsGiB: Double)
@@ -76,7 +82,10 @@ public struct ModelFeasibility: Sendable {
     public static func memoryRequirementGiB(
         for model: MTPLXModelOption
     ) -> (minimum: Double, comfortable: Double) {
-        (model.effectiveResidentMemoryGiB, model.effectiveResidentMemoryGiB * memorySafetyFactor)
+        if let streamed = model.streamedMemoryGiB {
+            return (streamed.lowerBound, streamed.upperBound)
+        }
+        return (model.effectiveResidentMemoryGiB, model.effectiveResidentMemoryGiB * memorySafetyFactor)
     }
 
     /// The line under a model card for `verdict`, nil when the model simply
@@ -91,6 +100,8 @@ public struct ModelFeasibility: Sendable {
             return nil
         case .tightFit:
             return tr("Runs on this Mac with little room for long chats. %.0f GB or more is comfortable.", comfortableGiB)
+        case .streamsFromSSD(let percent):
+            return tr("Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it.", percent, comfortableGiB)
         case .insufficientMemory:
             return tr("Needs %.0f GB of memory to load and %.0f GB to run comfortably.", memory.minimum, comfortableGiB)
         case .insufficientDisk(let needs):
@@ -124,11 +135,13 @@ public struct ModelFeasibility: Sendable {
         }
 
         if ramGiB < memory.minimum {
-            return .insufficientMemory(needsGiB: memory.comfortable)
+            return .insufficientMemory(needsGiB: model.streamedMemoryGiB == nil ? memory.comfortable : memory.minimum)
         }
-        if ramGiB < memory.comfortable {
-            return .tightFit
+        if model.streamedMemoryGiB?.contains(ramGiB) == true,
+           let percent = model.streamedSpeed?.filter({ Double($0.key) <= ramGiB }).max(by: { $0.key < $1.key })?.value {
+            return .streamsFromSSD(speedPercent: percent)
         }
-        return .recommended
+        // The whole pack is in memory from here on.
+        return ramGiB < (model.ssdResidentMemoryGiB ?? model.peakMemoryGiB) * Self.memorySafetyFactor ? .tightFit : .recommended
     }
 }

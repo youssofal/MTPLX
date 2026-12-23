@@ -14,6 +14,7 @@
 #include "../engine/batch_mtp_copy.h"
 #import "../engine/dense_replay.h"
 #import "../engine/executor.h"
+#import "../engine/expert_stream.h"
 #include "../engine/history_rows.h"
 #include "../engine/ple_ssd.h"
 #import "../engine/v3_metal_registry.h"
@@ -102,6 +103,10 @@ struct PyPleAsyncHandle {
 
 struct PyPleSsdTable {
   std::shared_ptr<PleSsdTable> table;
+};
+
+struct PyExpertBank {
+  std::shared_ptr<ExpertBank> bank;
 };
 
 alignas(64) uint8_t g_ple_empty_sentinel[64] = {};
@@ -1506,6 +1511,57 @@ NB_MODULE(_engine, m) {
     return batch_mtp::gather(*table.table, ids, prev, mult, sizes, offsets, eos);
   });
   m.def("write_history_rows", &write_history_rows, "history"_a, "rows"_a, "offset"_a);
+  const auto arrays = [](nb::handle given) {
+    std::vector<mx::array> out;
+    for (nb::handle a : given) {
+      out.push_back(*as_array(a));
+    }
+    return out;
+  };
+  nb::class_<PyExpertBank>(m, "ExpertBank")
+      .def(
+          "__init__",
+          [arrays](PyExpertBank* self, int layers, int experts, std::vector<uint64_t> part_bytes,
+             std::vector<std::string> files, std::vector<int32_t> file_of,
+             std::vector<int64_t> offset_of, nb::list slots, bool uncached, float keep) {
+            ExpertBank::Spec spec{layers, experts, std::move(part_bytes), std::move(files),
+                                  std::move(file_of), std::move(offset_of), uncached, keep};
+            new (self) PyExpertBank{ExpertBank::open(std::move(spec), arrays(slots))};
+          },
+          "layers"_a, "experts"_a, "part_bytes"_a, "files"_a, "file_of"_a, "offset_of"_a, "slots"_a,
+          "uncached"_a, "keep"_a)
+      .def_prop_ro("mailbox", [](PyExpertBank& self) { return self.bank->mailbox(); })
+      .def("ask", [arrays](PyExpertBank& self, int layer, nb::handle ids, nb::args after) {
+        return expert_ask(self.bank, layer, *as_array(ids), arrays(after));
+      })
+      .def("take", [arrays](PyExpertBank& self, int layer, nb::handle asked, nb::args after) {
+        return expert_take(self.bank, layer, *as_array(asked), arrays(after));
+      })
+      .def("load", [](PyExpertBank& self, int layer, std::vector<int32_t> wanted,
+                      std::vector<float> weight, std::vector<int32_t> busy) {
+        nb::gil_scoped_release release;
+        return self.bank->load(layer, wanted, weight, busy);
+      })
+      .def("note", [](PyExpertBank& self, int layer, std::vector<int32_t> experts,
+                      std::vector<float> weight, int turns) {
+        self.bank->note(layer, experts, weight, turns);
+      })
+      .def("resident", [](PyExpertBank& self, int layer) { return self.bank->resident(layer); })
+      .def("error", [](PyExpertBank& self) { return self.bank->error(); })
+      .def("stats", [](PyExpertBank& self) {
+        const ExpertStats s = self.bank->stats();
+        nb::dict d;
+        d["turns"] = s.turns;
+        d["picks"] = s.picks;
+        d["misses"] = s.misses;
+        d["late_turns"] = s.late;
+        d["bytes_read"] = s.bytes;
+        d["serve_s"] = s.serve_ns * 1e-9;
+        d["read_s"] = s.read_ns * 1e-9;
+        d["prefill_misses"] = s.bulk_misses;
+        d["prefill_read_s"] = s.bulk_read_ns * 1e-9;
+        return d;
+      });
   m.def(
       "mmap_safetensors_buffer",
       [](const std::string& path, uint64_t byte_offset, uint64_t byte_len) -> nb::object {

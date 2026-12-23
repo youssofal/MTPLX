@@ -772,7 +772,7 @@ def moe_mxfp4_up_act(
         )
         n_tgs = (N + 15) // 16
         narrow = (
-            T in (1, 3) and (E, N, K, top_k) == (512, 4096, 768, 10)
+            T in (1, 3) and (N, K, top_k) == (4096, 768, 10)
             and nax_detect.nax_available()
         )
         out_u16 = _kernel_up_act_paired()(

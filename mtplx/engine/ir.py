@@ -30,6 +30,10 @@ IR_VERSION = 1
 
 ROLES = ("input", "output", "pinned", "const", "seed", "temp")
 
+# The one launch that writes a pinned buffer: it leaves a layer's expert picks
+# in the mailbox the SSD reader answers (native/engine/expert_stream.h).
+EXPERT_ASK_KERNEL = "custom_kernel_mtplx_expert_ask"
+
 # Access of one binding, as Metal's reflection reports it for the kernel.
 READ = "r"
 WRITE = "w"  # write-only and read-write are both "w": a "w" binding may also read
@@ -420,7 +424,10 @@ class ProgramIR:
                         f"step {position} ({step.kernel_name}): reads temporary "
                         f"{buffer_id} before anything wrote it"
                     )
-                if access == WRITE and buf.role in ("pinned", "const"):
+                if (
+                    access == WRITE and buf.role in ("pinned", "const")
+                    and not (buf.role == "pinned" and step.kernel_name == EXPERT_ASK_KERNEL)
+                ):
                     problems.append(f"step {position}: writes {buf.role} buffer {buffer_id}")
             for _index, buffer_id, _offset, access in step.bindings:
                 if access == WRITE:

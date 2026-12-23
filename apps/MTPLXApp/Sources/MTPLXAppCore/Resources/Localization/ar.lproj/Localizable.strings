@@ -1999,6 +1999,8 @@
 "Reconnecting (retry %lld of %lld)…" = "جارٍ إعادة الاتصال (إعادة المحاولة %lld من %lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (عدد إعادات المحاولة التلقائية المستخدمة: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "يعمل على هذا الـ Mac مع هامش قليل للمحادثات الطويلة. %.0f GB أو أكثر يمنح راحة.";
+"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "يعمل على هذا الـ Mac بنحو %lld%% من السرعة الكاملة، مع قراءة جزء من النموذج من قرص SSD. %.0f GB تتسع له بالكامل.";
+"Runs with part of the model on the SSD" = "يعمل مع إبقاء جزء من النموذج على قرص SSD";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "يحتاج إلى %.0f GB من الذاكرة للتحميل وإلى %.0f GB للعمل براحة.";
 "Faster drafter" = "مُصيغ أسرع";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "إضافة اختيارية تصوغ كتلاً كاملة في النماذج التي توفرها. يُنزَّل المُصيغ فقط؛ ولا يُعاد تنزيل النموذج نفسه.";

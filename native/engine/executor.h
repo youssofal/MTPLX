@@ -9,6 +9,7 @@
 #pragma once
 
 #import "engine.h"
+#import "expert_stream.h"
 
 #include <atomic>
 #include <functional>
@@ -163,6 +164,16 @@ struct RoundStepResult {
   uint32_t emitted = 0;
 };
 
+// Where a round leaves room for experts that are still on the SSD: a pass ends
+// after an `ask` launch and another begins at the matching `take`.
+struct ExpertGate {
+  uint32_t step = 0;
+  bool take = false;
+  int layer = 0;
+  int count = 0;
+  std::shared_ptr<ExpertBank> bank;
+};
+
 class Engine;
 
 class Program : public std::enable_shared_from_this<Program> {
@@ -223,6 +234,7 @@ class Program : public std::enable_shared_from_this<Program> {
   uint32_t barriers_named = 0;
   uint32_t barriers_whole = 0;
   std::vector<mx::array> pinned;  // keeps pinned arrays alive
+  std::vector<ExpertGate> gates;  // in step order; empty unless experts are streamed
   uint64_t pool_generation = 0;
   uint64_t temp_bytes = 0;
   uint64_t const_bytes = 0;
@@ -447,6 +459,9 @@ class Engine {
   // ("engine_stuck") until that command buffer has left the GPU, because its
   // buffers are still being written.
   static constexpr uint64_t kDefaultWaitFloorNs = 2'000'000'000ull;
+  // A round that reads experts: after a change of subject that can be 2 GB,
+  // and the pack may lie on a slow external drive.
+  static constexpr uint64_t kDiskWaitFloorNs = 20'000'000'000ull;
   static constexpr uint64_t kPatientStepWaitFloorNs = 30'000'000'000ull;
   void set_wait_floor_ms(uint64_t ms) {
     wait_floor_ns_ = ms * 1'000'000ull;
@@ -589,6 +604,7 @@ class Engine {
     uint64_t event_seq = 0;
     bool woke_by_event = false;
     bool active = false;
+    std::shared_ptr<ExpertBank> experts;  // the run waited for experts of this bank
   };
 
   // A committed replay whose outputs are already with the caller.  Its inputs

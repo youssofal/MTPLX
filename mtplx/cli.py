@@ -16,6 +16,7 @@ from pathlib import Path
 from .app_settings import OVERDRIVE_MODE_CHOICES
 from .batching.state import SchedulerMode
 from .constants import DEFAULT_RUNTIME_MODEL_DIR
+from .errors import MTPLXError
 from . import fan_mode as _fan_mode_mod
 from .fan_mode import FAN_MODE_CHOICES
 
@@ -7526,6 +7527,10 @@ def main(argv: list[str] | None = None) -> int:
         # cleanly, and exit with the conventional 128 + SIGINT code.
         print(file=sys.stderr)
         return 130
+    except MTPLXError as exc:
+        # Something the user can act on, not a crash.
+        print(f"error: {exc}", file=sys.stderr)
+        return int(exc.code)
 
 
 def main_tune(argv: list[str] | None = None) -> int:

@@ -2410,19 +2410,26 @@ def _load_nemochonk_runtime(
     proj_quant: str | None = None,
     proj_requant: str | None = None,
 ) -> MTPLXRuntime:
-    """Load raw official or forged Mistral 5 Nano checkpoints via ``mtplx.models.nemochonk``."""
+    """Load raw official or forged Mistral 5 Nano checkpoints via ``mtplx.models.nemochonk``.
+
+    A pack that does not fit in this Mac's memory keeps part of its experts on
+    the SSD (``mtplx.expert_stream``). One that cannot run at all is refused
+    here, before any weight is read.
+    """
     import gc
     import os as _os
 
     import mlx.core as mx
 
+    from . import expert_stream
     from .models.nemochonk import Model, ModelArgs, _is_vision_weight_key
 
+    shard_paths = _nemochonk_shard_paths(path)
+    slots = expert_stream.slots_for_this_mac(config, shard_paths)
     tokenizer = _load_tokenizer_resilient(path, config)
     args = ModelArgs.from_dict(config)
     model = Model(args)
 
-    shard_paths = _nemochonk_shard_paths(path)
     raw_weights: dict[str, mx.array] = {}
     saw_mtp_weights = False
     for shard_path in shard_paths:
@@ -2431,6 +2438,8 @@ def _load_nemochonk_runtime(
         shard_tensors = mx.load(str(shard_path))
         for key, tensor in shard_tensors.items():
             if _is_vision_weight_key(key):
+                continue
+            if slots and expert_stream.is_trunk_expert(key):
                 continue
             if key.startswith(("mtp_", "mtp.")):
                 saw_mtp_weights = True
@@ -2445,11 +2454,16 @@ def _load_nemochonk_runtime(
         drop_vision=True,
     )
     del raw_weights
+    if slots:
+        stream = expert_stream.open_stream(shard_paths, slots)
+        sanitized.update(model.attach_expert_stream(stream))
     model.load_weights(list(sanitized.items()), strict=True)
     del sanitized
     model.eval()
     mx.eval(model.parameters())
     gc.collect()
+    if slots:
+        stream.fill()
 
     proj_quant = proj_quant or _os.environ.get("MTPLX_PROJ_QUANT") or None
     proj_requant = proj_requant or _os.environ.get("MTPLX_PROJ_REQUANT") or None

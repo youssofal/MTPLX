@@ -1999,6 +1999,8 @@
 "Reconnecting (retry %lld of %lld)…" = "Menyambung ulang (percobaan ulang %lld dari %lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (percobaan ulang otomatis terpakai: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Berjalan di Mac ini dengan sedikit ruang untuk obrolan panjang. %.0f GB atau lebih terasa lega.";
+"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "Berjalan di Mac ini pada sekitar %lld%% dari kecepatan penuh, dengan membaca sebagian model dari SSD. %.0f GB memuat semuanya.";
+"Runs with part of the model on the SSD" = "Berjalan dengan sebagian model di SSD";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Membutuhkan %.0f GB memori untuk dimuat dan %.0f GB untuk berjalan dengan lega.";
 "Faster drafter" = "Drafter lebih cepat";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Add-on opsional yang membuat draf blok utuh pada model yang menyediakannya. Hanya mengunduh drafter; modelnya sendiri tidak diunduh lagi.";

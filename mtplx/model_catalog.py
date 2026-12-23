@@ -92,6 +92,11 @@ class CatalogModel:
     # Keeps `peak_memory_gib` synced with Swift while letting 36 GB Macs safely
     # stream from SSD (~24 GiB resident) and 64+ GB Macs pin on GPU (~36 GiB).
     ssd_resident_memory_gib: float | None = None
+    # A pack that can keep part of its experts on the SSD: (Mac memory in GB, about what
+    # percent of its full speed it reaches there), from the smallest Mac that runs it to the
+    # first that holds all of it. The engine decides the same way
+    # (``memory_plan.nano_placement``; a test compares them).
+    streamed_speed: tuple[tuple[int, int], ...] | None = None
     gpu_pinned_memory_gib: float | None = None
 
     @property
@@ -105,7 +110,9 @@ class CatalogModel:
 
     @property
     def effective_resident_memory_gib(self) -> float:
-        """Minimum resident memory footprint (SSD-streamed when sidecar-capable)."""
+        """The least memory the pack loads in (SSD-streamed where it can be)."""
+        if self.streamed_speed is not None:
+            return float(self.streamed_speed[0][0])
         if self.ssd_resident_memory_gib is not None:
             return float(self.ssd_resident_memory_gib)
         return float(self.peak_memory_gib)
@@ -965,6 +972,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed",
         size_bytes=56_500_000_000,
         peak_memory_gib=56.0,
+        streamed_speed=((36, 50), (48, 70), (64, 90), (96, 100)),
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-mistral5-nano-bare-speed",
@@ -986,6 +994,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed",
         size_bytes=59_300_000_000,
         peak_memory_gib=60.0,
+        streamed_speed=((36, 45), (48, 65), (64, 85), (96, 100)),
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-mistral5-nano-optimized-speed",
@@ -1007,6 +1016,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality",
         size_bytes=63_329_304_222,
         peak_memory_gib=66.0,
+        streamed_speed=((48, 55), (64, 80), (96, 100)),
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-mistral5-nano-optimized-quality",
@@ -1030,6 +1040,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed-FP16",
         size_bytes=56_500_000_000,
         peak_memory_gib=56.0,
+        streamed_speed=((36, 50), (48, 70), (64, 90), (96, 100)),
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
             "mtplx-mistral5-nano-bare-speed-fp16",
@@ -1051,6 +1062,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed-FP16",
         size_bytes=59_300_000_000,
         peak_memory_gib=60.0,
+        streamed_speed=((36, 45), (48, 65), (64, 85), (96, 100)),
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
             "mtplx-mistral5-nano-optimized-speed-fp16",
@@ -1072,6 +1084,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality-FP16",
         size_bytes=63_329_304_222,
         peak_memory_gib=66.0,
+        streamed_speed=((48, 55), (64, 80), (96, 100)),
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
             "mtplx-mistral5-nano-optimized-quality-fp16",
@@ -1643,12 +1656,13 @@ def default_catalog_model(
 class FeasibilityVerdict:
     """Single exhaustive verdict, mirroring ModelFeasibilityVerdict."""
 
-    verdict: str  # recommended | tight_fit | insufficient_memory | insufficient_disk
+    verdict: str  # recommended | tight_fit | streams_from_ssd | insufficient_memory | insufficient_disk
     needs_gib: float | None = None
+    speed_percent: int | None = None  # of full speed, for streams_from_ssd
 
     @property
     def ok(self) -> bool:
-        return self.verdict in {"recommended", "tight_fit"}
+        return self.verdict in {"recommended", "tight_fit", "streams_from_ssd"}
 
 
 def evaluate_feasibility(
@@ -1669,6 +1683,12 @@ def evaluate_feasibility(
             return FeasibilityVerdict("insufficient_disk", needs_gib=disk_required)
     if chip_tier == INTEL_TIER:
         return FeasibilityVerdict("insufficient_memory", needs_gib=safe_memory_floor)
+    if model.streamed_speed is not None:
+        reached = [percent for gib, percent in model.streamed_speed if ram_gib >= gib]
+        if not reached:
+            return FeasibilityVerdict("insufficient_memory", needs_gib=model.streamed_speed[0][0])
+        if reached[-1] < 100:
+            return FeasibilityVerdict("streams_from_ssd", speed_percent=reached[-1])
     if ram_gib < resident_gib:
         return FeasibilityVerdict("insufficient_memory", needs_gib=safe_memory_floor)
     if ram_gib < safe_memory_floor:

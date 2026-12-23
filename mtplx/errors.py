@@ -74,6 +74,13 @@ class MissingModelError(MTPLXError):
         )
 
 
+class ModelTooLargeError(MTPLXError):
+    """The model cannot run on this Mac. Raised before any weight is read."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code=EXIT_RESOURCE, kind="model_does_not_fit")
+
+
 class IntegrationError(MTPLXError):
     def __init__(self, message: str, *, fix: str | None = None, command: str | None = None) -> None:
         super().__init__(

@@ -3299,6 +3299,8 @@ class NemoChonkLatentMoE(nn.Module):
             args.moe_expert_hidden_dim * args.moe_num_shared_experts,
             clamp_scale=self.clamp_scale,
         )
+        # Set when the pack does not fit in memory: mtplx.expert_stream.LayerExperts.
+        self.stream: Any = None
 
     def _route(
         self, router_input: mx.array, *, paired: bool = False
@@ -3354,7 +3356,7 @@ class NemoChonkLatentMoE(nn.Module):
 
     def project_branches(
         self, ffn_input: mx.array, router_input: mx.array, down_proj_input: Optional[mx.array] = None,
-        *, rotated_down: Optional[mx.array] = None,
+        *, rotated_down: Optional[mx.array] = None, ahead: Any = None,
     ) -> tuple[mx.array, mx.array]:
         B, T, D = ffn_input.shape
         N = B * T
@@ -3371,6 +3373,18 @@ class NemoChonkLatentMoE(nn.Module):
         used_fused_norm = False
         up = self.routed_expert_up_proj
         rotate = False
+        if self.stream is not None:
+            if ahead is None:
+                ahead = self.stream.begin(self._route(r_flat, paired=True))
+            shared_out = self.shared_experts(ffn_input)
+            rotate = ahead.fused and self.latent_dim == 768 and _signed_h32(up)
+            routed_sum = self.stream.finish(
+                z, ahead, self.routed_expert_norm.weight, eps=float(self.routed_expert_norm.eps),
+                clamp_scale=self.clamp_scale, output_signs=up.hadamard_in_signs if rotate else None,
+                after=(shared_out,),
+            )
+            routed_out = _project_rotated(up, routed_sum) if rotate else up(routed_sum)
+            return routed_out.reshape(B, T, D), shared_out
         if (
             hooks.moe_mxfp4_latent_forward is not None
             and _hooks_can_run_native(hooks)
@@ -3584,6 +3598,15 @@ class NemoChonkBlock(nn.Module):
                 streams, self.input_layernorm
             )
 
+        # Streamed experts: route now, so the SSD reads run behind the attention.
+        ahead = None
+        if shortcut_in is not None and isinstance(self.mlp, NemoChonkLatentMoE) and self.mlp.stream is not None:
+            ahead = self.mlp.stream.begin(
+                self.mlp._route(shortcut_in.reshape(-1, shortcut_in.shape[-1]), paired=True)
+            )
+            if ahead.asked is not None:
+                attn_in = mx.depends(attn_in, ahead.asked)
+
         # Only the packed mixer and latent projection use the rotated copies.
         # Gates, sparse indexing, routing and taps still see the original bits.
         rotated_qkv = rotated_down = None
@@ -3624,9 +3647,9 @@ class NemoChonkBlock(nn.Module):
             )
             if isinstance(self.mlp, NemoChonkLatentMoE):
                 routed_in = shortcut_in if shortcut_in is not None else ffn_in
-                if next_shortcut is not None or rotated_down is not None:
+                if next_shortcut is not None or rotated_down is not None or ahead is not None:
                     ffn_out, shared_update = self.mlp.project_branches(
-                        ffn_in, routed_in, rotated_down=rotated_down
+                        ffn_in, routed_in, rotated_down=rotated_down, ahead=ahead
                     )
                 else:
                     ffn_out = self.mlp(ffn_in, routed_in)
@@ -5212,6 +5235,25 @@ class Model(nn.Module):
                 p for p in self._mxfp8_module_paths if not p.startswith("mtp.")
             }
         return out
+
+    def attach_expert_stream(self, stream: Any) -> dict[str, mx.array]:
+        """Give every routed layer its slots; returns the arrays under their weight names."""
+        named: dict[str, mx.array] = {}
+        for sublayer in stream.table.sublayers:
+            block = self.args.sublayer_to_block[sublayer]
+            mlp = self.model.layers[block].mlp
+            mlp.stream = stream.layer(sublayer)
+            for proj, weight, scales in (
+                ("w1", mlp.stream.w1, mlp.stream.w1_scales), ("w2", mlp.stream.w2, mlp.stream.w2_scales)
+            ):
+                linear = getattr(mlp, proj)
+                linear.num_experts, linear.weight, linear.scales = mlp.stream.slots, weight, scales
+                named[f"model.layers.{block}.mlp.{proj}.weight"] = weight
+                named[f"model.layers.{block}.mlp.{proj}.scales"] = scales
+        self.expert_stream = stream
+        # Pinned with the weights: recorded rounds bind it.
+        self.expert_mailbox = named["expert_mailbox"] = stream.bank.mailbox
+        return named
 
     def load_weights(self, file_or_weights, strict: bool = True):
         self.prepare_quantized_modules(file_or_weights, strict=strict)

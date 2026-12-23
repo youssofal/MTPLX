@@ -972,6 +972,22 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
     }
     exec.tg_len = (uint16_t)(program->tg.size() - exec.tg_pos);
     program->steps.push_back(exec);
+    const bool ask = kernel->name == kExpertAskKernel;
+    if (ask || kernel->name == kExpertTakeKernel) {
+      // The mailbox is the ask's output and the take's input.
+      ExpertGate gate{step_u32, !ask, 0, (int)step.grid[0], nullptr};
+      for (const auto& [slot, buffer, offset, can_write] : step.bindings) {
+        if (slot == (ask ? 1 : 0)) {
+          gate.bank = ExpertBank::of_mailbox((__bridge const void*)program->table[(size_t)buffer]);
+          gate.layer = ask ? ExpertBank::layer_of_ask(offset) : ExpertBank::layer_of_take(offset);
+        }
+      }
+      if (!gate.bank) {
+        *error = "expert_bank_unknown";
+        return nullptr;
+      }
+      program->gates.push_back(std::move(gate));
+    }
   }
   // The inline constants as one buffer.
   if (!program->bytes.empty()) {
@@ -1597,6 +1613,16 @@ void Engine::encode_passes(
         ++end;
       }
     }
+    const ExpertGate* ask = nullptr;
+    for (const ExpertGate& gate : program.gates) {
+      if (gate.take && gate.step == s) {
+        gate.bank->encode_wait(buffer, gate.layer);
+      } else if (gate.step >= s && gate.step < end) {
+        end = gate.take ? gate.step : gate.step + 1;
+        ask = gate.take ? nullptr : &gate;
+        break;
+      }
+    }
     id<MTLComputeCommandEncoder> encoder = [buffer
         computeCommandEncoderWithDispatchType:serial ? MTLDispatchTypeSerial
                                                      : MTLDispatchTypeConcurrent];
@@ -1617,6 +1643,9 @@ void Engine::encode_passes(
       *fence_index += 1;
     }
     [encoder endEncoding];
+    if (ask != nullptr) {
+      ask->bank->encode_ask(buffer, ask->layer, ask->count);
+    }
     stats->passes += 1;
     s = end;
   }
@@ -1923,6 +1952,7 @@ std::string Engine::commit_run(
   flight->retention = std::make_shared<FlightRetention>();
   flight->event_seq = 0;
   flight->woke_by_event = false;
+  flight->experts = program.gates.empty() ? nullptr : program.gates.front().bank;
   // Defer table/delta snapshots to abandon() so normal hot replays avoid two
   // per-round std::vector heap allocations and frees.
   dispatch_semaphore_t done = flight->done;
@@ -2270,6 +2300,12 @@ std::string Engine::flight_verdict(const Flight& flight, RunStats* stats) {
     @autoreleasepool {
       return std::string("failed:command_buffer: ") +
           (bad.error.localizedDescription.UTF8String ?: "unknown");
+    }
+  }
+  if (flight.experts) {
+    const std::string why = flight.experts->error();
+    if (!why.empty()) {
+      return "failed:experts: " + why;
     }
   }
   const double raw_start = flight.first.GPUStartTime;
@@ -2824,7 +2860,8 @@ bool Engine::commit_and_wait(id<MTLCommandBuffer> buffer, uint64_t bound_ns) {
 }
 
 uint64_t Engine::wait_bound(const Program& program) const {
-  return std::max(wait_floor_ns_, 50 * program.best_gpu_ns);
+  const uint64_t bound = std::max(wait_floor_ns_, 50 * program.best_gpu_ns);
+  return program.gates.empty() ? bound : std::max(bound, kDiskWaitFloorNs);
 }
 
 void Engine::abandon(
