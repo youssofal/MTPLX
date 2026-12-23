@@ -98,6 +98,7 @@ from . import compact_vocab_guard as _compact_vocab_guard
 from . import draft_shortlist as _draft_shortlist
 from . import draft_program as _draft_program
 from . import nemochonk_draft_program as _nc_draft_program
+from . import rehearsal as _rehearsal
 from . import qwen4_draft_device_chain as _qwen4_sampled_chain
 from . import qwen4_draft_program as _qwen4_draft_program
 from . import qwen4_mtp_advance as _qwen4_mtp_advance
@@ -18640,6 +18641,7 @@ def _maybe_generate_block_draft(
         BLOCK_DRAFT_RING_MAX_PERSIST_ROWS,
         _checked_ring_span,
         extract_ring_snapshot_from_entry,
+        lay_out_rehearsal,
         pack_block_draft_ring_snapshot,
     )
 
@@ -19627,6 +19629,11 @@ def _maybe_generate_block_draft(
     _bd_pf_custom_before = _snapshot_prefill_custom_kernels()
     _bd_nemochonk_declines_before = _snapshot_nemochonk_declines()
     _bd_host_dense_before = host_dense_distribution_fallback_count()
+    if (_rehearsing := _rehearsal.active()) is not None:
+        prompt_ids, restored_cache, restored_length = lay_out_rehearsal(rt, drafter_rt, _rehearsing)
+        # The walk ends the answer: no stop word, no guard and no length does.
+        effective_stops, max_tokens = frozenset(), 1 << 20
+        _bd_boundary_kwargs = {"walk": _rehearsing.walk}
     try:
         bd = generate_block_draft(
             rt,

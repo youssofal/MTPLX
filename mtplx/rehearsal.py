@@ -1,0 +1,160 @@
+"""Rehearsals: the round programs people are about to need, proved before they need them.
+
+The native engine learns a step from real calls: the first times a step runs at a size
+the library serves it, about twice as slowly, while the engine records and checks it
+(``engine/site.py``). A rehearsal makes those calls while nobody waits. It runs the
+serving loop itself on an invented chat laid out like one of ``context`` tokens, so the
+programs it leaves behind are the ones a chat of that length asks for.
+
+A rehearsal looks for a waiting request before every round, gives up at once when there
+is one, and goes on where it stopped when the server is idle again: what is proved stays
+proved. The server runs the steps in order (``server/openai.py``, ``_BackgroundWarmup``);
+a lane adds its own with ``add``.
+"""
+
+from __future__ import annotations
+
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any, Callable, Iterator, Sequence
+
+#: Rounds one pair of widths may take before the walk leaves it: two warm-up calls, two
+#: recordings, two checks and a spare for each of them that meets a held buffer.
+PAIR_ROUNDS = 10
+
+
+class Walk:
+    """Picks the widths of a rehearsal's rounds until each one an answer can take is proved.
+
+    What a round's draft step launches depends on the round before it, so the walk covers
+    each width as an answer's first round and after each other width. ``widths`` starts
+    with the one a fresh answer takes first; the walk proves what that answer needs, then
+    the widths a returning chat opens with. ``until`` (``time.perf_counter``) ends it early.
+    """
+
+    def __init__(self, widths: Sequence[int], until: float | None = None) -> None:
+        self.until = until
+        self.widths = tuple(dict.fromkeys(int(w) for w in widths))
+        first, *others = self.widths
+        pairs = [(None, first), *((a, b) for a in self.widths for b in self.widths), *((None, b) for b in others)]
+        self.left: dict[tuple[int | None, int], int] = dict.fromkeys(pairs, PAIR_ROUNDS)
+        self.unproved: list[tuple[int | None, int]] = []
+        self._last: int | None = None
+
+    @property
+    def opening(self) -> bool:
+        """The next round runs as the first of an answer: nothing drafted before it."""
+
+        return next(iter(self.left), (0, 0))[0] is None
+
+    def next(self) -> int | None:
+        """The width of the next round, or None when nothing is left to prove or time is up."""
+
+        if self.until is not None and time.perf_counter() > self.until:
+            return None
+        last = None if self.opening else self._last
+        here = [b for a, b in self.left if a == last]
+        if here:
+            return last if last in here else here[0]
+        return next((a for a, _b in self.left), None)
+
+    def saw(self, width: int, compiled: bool) -> None:
+        pair, self._last = (None if self.opening else self._last, int(width)), int(width)
+        if pair not in self.left:
+            return
+        self.left[pair] -= 1
+        if compiled:
+            del self.left[pair]
+        elif self.left[pair] <= 0:
+            del self.left[pair]
+            self.unproved.append(pair)
+
+    @property
+    def proved(self) -> bool:
+        return not self.left and not self.unproved
+
+
+@dataclass
+class Rehearsal:
+    """One rehearsal on its way through the serving loop."""
+
+    context: int = 0  # tokens of chat the memory is laid out for
+    seconds: float | None = None  # rounds stop after this long, whatever is left to prove
+    walk: Walk | None = None  # set by the lane that takes the answer: it knows the widths
+
+
+_ACTIVE: ContextVar[Rehearsal | None] = ContextVar("mtplx_rehearsal", default=None)
+
+
+def active() -> Rehearsal | None:
+    """The rehearsal this thread is running, None for everything a user asked for."""
+
+    return _ACTIVE.get()
+
+
+@contextmanager
+def rehearsing(context: int = 0, seconds: float | None = None) -> Iterator[Rehearsal]:
+    rehearsal = Rehearsal(int(context), seconds)
+    token = _ACTIVE.set(rehearsal)
+    try:
+        yield rehearsal
+    finally:
+        _ACTIVE.reset(token)
+
+
+@dataclass(frozen=True)
+class Step:
+    """A lane's own rehearsal. ``run(state, should_stop)`` returns True once all it wants is live."""
+
+    name: str
+    order: int
+    run: Callable[[Any, Callable[[], bool]], bool]
+
+
+STEPS: list[Step] = []
+
+
+def add(name: str, order: int, run: Callable[[Any, Callable[[], bool]], bool]) -> None:
+    STEPS[:] = sorted([s for s in STEPS if s.name != name] + [Step(name, order, run)], key=lambda s: s.order)
+
+
+def invented_tokens(count: int) -> list[int]:
+    """Token ids of a chat nobody wrote: ordinary ids in no order that repeats."""
+
+    return [1000 + (i * 7919 + (i * i) % 104729) % 20000 for i in range(int(count))]
+
+
+def stretch(cache: Sequence[Any], context: int) -> int:
+    """Lay ``cache``, filled by a few real tokens, out like a chat of ``context`` tokens.
+
+    The rows added repeat the rows there, so every value is one the model made. Returns
+    the tokens the cache now holds, 0 when a layer keeps its history in a form this does
+    not know (nothing is changed then).
+    """
+
+    import mlx.core as mx
+
+    from .models.qwen4_exp import QSACache
+
+    def rows(array: Any, axis: int, have: int, want: int) -> Any:
+        return mx.contiguous(mx.take(array, mx.arange(want, dtype=mx.int32) % have, axis=axis))
+
+    growing = [entry for entry in cache if hasattr(entry, "offset")]
+    if not growing or not all(
+        isinstance(entry, QSACache) and entry.kv.keys is not None and entry.raw_keys is not None
+        and entry.pooled is not None and entry.pooled_len > 0 and entry.kv_i8 is None
+        for entry in growing
+    ):
+        return 0
+    want = 0
+    for entry in growing:
+        have, ratio = int(entry.kv.offset), int(entry.ratio)
+        want = max(have, int(context)) // ratio * ratio
+        entry.kv.keys, entry.kv.values = (rows(a, 2, have, want) for a in (entry.kv.keys, entry.kv.values))
+        entry.raw_keys = rows(entry.raw_keys, 1, have, want)
+        entry.pooled = rows(entry.pooled, 1, int(entry.pooled_len), want // ratio)
+        entry.pooled_len, entry.pooled_f32_t, entry.kv.offset = want // ratio, None, want
+        mx.eval(entry.kv.keys, entry.kv.values, entry.raw_keys, entry.pooled)
+    return want

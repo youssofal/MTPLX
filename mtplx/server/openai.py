@@ -72,6 +72,7 @@ from fastapi.responses import (
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr
 
 from mtplx import progress_heartbeat
+from mtplx import rehearsal as _rehearsal
 from mtplx.a3b_mtp_batch import (
     A3B_MTP_BATCH_MAX_CONTEXT_TOKENS,
     A3BMTPBatchCapacityError,
@@ -58940,6 +58941,61 @@ def _run_sealed_warmup(
     return last_gen, sealed, native_cnt, attempts
 
 
+def _block_drafter_drafts(state: Any, runtime: Any) -> bool:
+    """Whether a lone answer on this server is drafted by the block drafter."""
+
+    bd_cache = getattr(runtime, "_mtplx_block_drafter_cache", None)
+    if isinstance(bd_cache, Mapping) and any(v is not None for v in bd_cache.values()):
+        return True
+    d2_status = getattr(runtime, "dflash2_status", None)
+    d2_off = isinstance(d2_status, Mapping) and d2_status.get("enabled") is False
+    if (
+        (isinstance(d2_status, Mapping) and d2_status.get("enabled") is True)
+        or (getattr(runtime, "dflash2", None) is not None and not d2_off)
+        or getattr(runtime, "block_drafter", None) is not None
+        or getattr(state, "block_drafter_active", False)
+    ):
+        return True
+    if not _drafter_choice_for_state(state, runtime).uses_block:
+        return False
+    from mtplx.block_draft.serve_loop import (
+        is_block_drafter_disabled_by_env,
+        resolve_block_drafter_path,
+    )
+
+    return (
+        not is_block_drafter_disabled_by_env()
+        and getattr(runtime, "block_drafter_refused", None) is None
+        and resolve_block_drafter_path(getattr(runtime, "model_path", None)) is not None
+    )
+
+
+#: Chat lengths the idle server rehearses, in the order people meet them: a fresh chat,
+#: then one inside each size the block drafter's bank grows through. A coding client opens
+#: with 10 to 30 thousand tokens, a chat creeps up from below.
+REHEARSAL_CONTEXTS = (0, 12_000, 24_000, 6_000, 3_000)
+
+
+def _rehearsal_contexts(state: Any) -> list[int]:
+    """The chat lengths worth rehearsing on this server: they fit its window and its memory."""
+
+    runtime = getattr(state, "runtime", None)
+    try:
+        if not _block_drafter_drafts(state, runtime):
+            return []
+    except Exception:
+        return []
+    from mtplx.memory_plan import dense_kv_bytes_per_token_from_config
+    from mtplx.system_memory import read_system_memory
+
+    window = int(getattr(state, "context_window", 0) or 0)
+    row = int(dense_kv_bytes_per_token_from_config(getattr(runtime, "config", None)) or 65536)
+    reading = read_system_memory()
+    # The chat, its bank and the drafts' leftovers, out of a quarter of what is free now.
+    room = int(getattr(reading, "available_bytes", 0) or 0) // 4 if reading is not None else 1 << 40
+    return [c for c in REHEARSAL_CONTEXTS if c + 64 <= window and 3 * c * row <= room]
+
+
 def _prewarm_qwen4_draft_for_state(
     state: Any,
     *,
@@ -58961,36 +59017,8 @@ def _prewarm_qwen4_draft_for_state(
     )
     if spec_flag in ("off", "block-drafter"):
         return {"ran": False, "reason": f"speculation_{spec_flag}"}
-    bd_cache = getattr(runtime, "_mtplx_block_drafter_cache", None)
-    bd_cache_loaded = isinstance(bd_cache, Mapping) and any(
-        v is not None for v in bd_cache.values()
-    )
-    d2_status = getattr(runtime, "dflash2_status", None)
-    d2_active = (
-        isinstance(d2_status, Mapping) and d2_status.get("enabled") is True
-    ) or (
-        getattr(runtime, "dflash2", None) is not None
-        and not (isinstance(d2_status, Mapping) and d2_status.get("enabled") is False)
-    )
-    if spec_flag == "auto" and (
-        getattr(runtime, "block_drafter", None) is not None
-        or bd_cache_loaded
-        or d2_active
-        or getattr(state, "block_drafter_active", False)
-    ):
+    if spec_flag == "auto" and _block_drafter_drafts(state, runtime):
         return {"ran": False, "reason": "block_drafter_active"}
-    if spec_flag == "auto" and _drafter_choice_for_state(state, runtime).uses_block:
-        from mtplx.block_draft.serve_loop import (
-            is_block_drafter_disabled_by_env,
-            resolve_block_drafter_path,
-        )
-
-        if (
-            not is_block_drafter_disabled_by_env()
-            and getattr(runtime, "block_drafter_refused", None) is None
-            and resolve_block_drafter_path(getattr(runtime, "model_path", None)) is not None
-        ):
-            return {"ran": False, "reason": "block_drafter_active"}
     raw_depth = getattr(args, "depth", None)
     depth = max(1, int(2 if raw_depth is None else raw_depth))
     raw_temp = getattr(args, "temperature", None)
@@ -59054,7 +59082,14 @@ class _BackgroundWarmup:
         self.prompt_ids = [int(token) for token in prompt_ids] or [0]
         # The packed verify pipelines are warmed before ready (_run_startup_warmup):
         # a compile here could not yield to the first request.
-        self.steps: list[dict[str, Any]] = []
+        self.steps: list[dict[str, Any]] = [
+            {"kind": "rehearsal", "context": ctx, "state": "pending", "elapsed_s": 0.0, "yields": 0}
+            for ctx in _rehearsal_contexts(state)
+        ]
+        self.steps += [
+            {"kind": "lane", "name": s.name, "state": "pending", "elapsed_s": 0.0, "yields": 0}
+            for s in _rehearsal.STEPS
+        ]
         for ctx in _warmup_ladder_contexts(state):
             self.steps.append(
                 {
@@ -59101,9 +59136,14 @@ class _BackgroundWarmup:
     # the model; the deferral is a timer, never model work, and does not
     # consume the resubmit budget.
     IDLE_GRACE_S = 90.0
+    #: A rehearsal is a second of work, done once, and stops within a round: a short pause
+    #: is enough, so that it is done before the next turn and not after an hour of them.
+    REHEARSAL_GRACE_S = 1.0
 
     @classmethod
-    def _idle_grace_s(cls) -> float:
+    def _idle_grace_s(cls, kind: str = "ladder") -> float:
+        if kind != "ladder":
+            return cls.REHEARSAL_GRACE_S
         raw = str(os.environ.get("MTPLX_WARMUP_IDLE_GRACE_S", "")).strip()
         if raw:
             try:
@@ -59180,7 +59220,7 @@ class _BackgroundWarmup:
         if index >= len(self.steps):
             self._finish()
             return
-        grace = self._idle_grace_s()
+        grace = self._idle_grace_s(str(self.steps[index].get("kind")))
         busy = self._foreground_busy()
         quiet = 0.0 if busy else self._foreground_quiet_for_s()
         if busy or quiet < grace:
@@ -59204,7 +59244,26 @@ class _BackgroundWarmup:
         self._publish()
         started = time.perf_counter()
         yielded = False
-        if index == 0 and not self._draft_prewarm_done:
+        if step["kind"] != "ladder":
+            try:
+                step["proved"] = self._rehearse(step)
+                step["state"] = "ok" if step["proved"] else "incomplete"
+            except _StreamCancelled:
+                yielded = True
+            except BaseException as exc:
+                step["state"] = "failed"
+                step["error"] = f"{type(exc).__name__}: {exc}"
+            step["elapsed_s"] = round(float(step["elapsed_s"]) + time.perf_counter() - started, 3)
+            if yielded or (step["kind"] == "lane" and step["state"] == "incomplete" and self._foreground_busy()):
+                # A request came. What was proved stays proved; the rest waits for the next pause.
+                step["state"], step["yields"] = "yielded", int(step["yields"]) + 1
+                self._publish()
+                self.submit(index)
+                return
+            self._publish()
+            self.submit(index + 1) if index + 1 < len(self.steps) else self._finish()
+            return
+        if not self._draft_prewarm_done:
             try:
                 dp_res = _prewarm_qwen4_draft_for_state(
                     self.state,
@@ -59273,6 +59332,18 @@ class _BackgroundWarmup:
             self.submit(index + 1)
         else:
             self._finish()
+
+    def _rehearse(self, step: dict[str, Any]) -> bool:
+        """Run one rehearsal on the model's thread. True when all it wanted is proved."""
+
+        stop = _ForegroundYield(self.state)
+        if step["kind"] == "lane":
+            lane = next(s for s in _rehearsal.STEPS if s.name == step["name"])
+            return bool(lane.run(self.state, stop.is_set))
+        with _rehearsal.rehearsing(int(step["context"])) as rehearsal:
+            generated = self._ladder_generation(16, max_tokens=16)
+        step["rounds"] = (generated.get("stats") or {}).get("verify_calls")
+        return rehearsal.walk is not None and rehearsal.walk.proved
 
     # Warming prefills must yield to real traffic quickly: the
     # foreground-yield abort only fires once per prefill chunk, and the
@@ -59435,6 +59506,10 @@ def _prewarm_gqa_packed_pipelines() -> bool:
         return False
 
 
+#: What the sixteen-token warm-up takes on an M5 Max; a start does not get longer.
+START_REHEARSAL_S = 0.6
+
+
 def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
     warmup_tokens = int(getattr(state.args, "warmup_tokens", 0) or 0)
     status: dict[str, Any] = {
@@ -59452,20 +59527,24 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
     warmup_heartbeat = _startup_heartbeat("warmup still running", interval_s=5.0)
     try:
         prompt_ids = _encode_prompt(state.runtime.tokenizer, "MTPLX warmup.")
-        generated = _submit_foreground_model_work(
-            state,
-            lambda: _run_generation(
-                state,
-                prompt_ids,
-                max_tokens=warmup_tokens,
-                temperature=state.args.temperature,
-                top_p=state.args.top_p,
-                top_k=state.args.top_k,
-                seed=0,
-                request_observability={"warmup": True},
-            ),
-            batch_key="startup.warmup",
-        ).result()
+        rehearse = bool(_rehearsal_contexts(state))
+
+        def warm() -> dict[str, Any]:
+            # The same second of work either way: with the block drafter it goes into the
+            # programs a first answer runs on, and the idle server proves the rest.
+            with _rehearsal.rehearsing(0, seconds=START_REHEARSAL_S) if rehearse else nullcontext():
+                return _run_generation(
+                    state,
+                    prompt_ids,
+                    max_tokens=warmup_tokens,
+                    temperature=state.args.temperature,
+                    top_p=state.args.top_p,
+                    top_k=state.args.top_k,
+                    seed=0,
+                    request_observability={"warmup": True},
+                )
+
+        generated = _submit_foreground_model_work(state, warm, batch_key="startup.warmup").result()
     except BaseException as exc:
         status.update(
             {
