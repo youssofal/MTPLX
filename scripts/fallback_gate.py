@@ -6,6 +6,7 @@ server's own request log. One uncompiled prompt step, draft round or check round
 the ready line, or one decline counter that moved, fails the run and is named.
 
   fallback_gate.py --model PACK [--start app|serve|start] [--only chat,tool] [--json OUT]
+      app: as the app starts it. serve: plain `mtplx serve`. start: as `mtplx start pi` does.
   fallback_gate.py --log ~/.mtplx/logs/request-log-8000.jsonl --since EPOCH
 
 The second form judges a server that already ran, for example the one the app started.
@@ -20,6 +21,7 @@ import http.client
 import json
 import os
 import re
+import shlex
 import signal
 import socket
 import struct
@@ -55,8 +57,11 @@ def argv_for(args: argparse.Namespace, model: str) -> list[str]:
     port = ["--port", str(args.port)]
     if args.start == "serve":
         return ["serve", "--model", model, *port, "--yes"]
-    if args.start == "start":
-        return ["start", "cli", "--model", model, *port, "--yes", "--prompt", "Say hello in one word."]
+    if args.start == "start":  # the server `mtplx start pi` would run, by its own word
+        plan = subprocess.run([args.python, "-m", "mtplx.cli", "start", "pi", "--dry-run", "--json", "--yes", "--model", model, *port],
+                              capture_output=True, text=True, cwd="/").stdout
+        command = json.loads(plan)["pi"]["server_command"]
+        return (shlex.split(command) if isinstance(command, str) else list(command))[1:]
     return ["serve", "--host", "127.0.0.1", *port, "--model", model, "--scheduler-mode", "serial",
             "--batching-preset", "latency", "--ssd-session-cache", "on", "--fan-mode", "default", "--yes",
             "--reasoning", "auto", "--preserve-thinking", "auto", "--no-stats-footer"]
@@ -86,13 +91,14 @@ def ledger(lines: int, start: int = 0) -> str:
 
 
 class Client:
-    def __init__(self, port: int, timeout: float) -> None:
+    def __init__(self, port: int, timeout: float, key: str | None = None) -> None:
         self.port, self.timeout, self.model = port, timeout, None
+        self.headers = {"Authorization": f"Bearer {key}"} if key else {}
 
     def get(self, path: str) -> dict:
         link = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         try:
-            link.request("GET", path)
+            link.request("GET", path, headers=self.headers)
             return json.loads(link.getresponse().read())
         finally:
             link.close()
@@ -106,7 +112,7 @@ class Client:
         text, calls, pieces, sent, finish = "", {}, [], time.time(), None
         try:
             link.request("POST", "/v1/chat/completions", json.dumps(body),
-                         {"Content-Type": "application/json", "X-Session-Id": session})
+                         {**self.headers, "Content-Type": "application/json", "X-Session-Id": session})
             reply = link.getresponse()
             if reply.status != 200:
                 raise SystemExit(f"the server answered {reply.status} to a {session} request: {reply.read(300)!r}")
@@ -289,7 +295,8 @@ def main() -> int:
     sink = args.server_log.open("w") if args.server_log else subprocess.DEVNULL
     began = time.time()
     server = subprocess.Popen(command, env=env, stdout=sink, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd="/", start_new_session=False)
-    client, steps, health = Client(args.port, args.timeout), [], {}
+    key = command[command.index("--api-key") + 1] if "--api-key" in command else None
+    client, steps, health = Client(args.port, args.timeout, key), [], {}
     try:
         while True:
             try:
