@@ -28,7 +28,7 @@ import math
 import struct
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import mlx.core as mx
 
@@ -851,8 +851,13 @@ def gdp_fused_step(
     l2_eps: float = 1e-6,
     lower_bound: Optional[float] = None,
     capture_rollback: bool = False,
-) -> dict[str, Optional[mx.array]]:
+    boundary_rows: tuple[int, ...] = (),
+) -> dict[str, Any]:
     """End-to-end 6-in-1 (or 4-in-1 + 2-in-1) fused GDP step consuming packed projections.
+
+    ``boundary_rows`` (ascending, inside the step) asks for the layer's state after that many
+    tokens: ``boundaries[row] = (state, conv_state)``. The recurrence runs token by token, so
+    stopping it there and going on is the same arithmetic; the rest of the step stays whole.
 
     Packed channel layout:
       - 6-in-1 (``packed_gates is None``): ``packed_proj`` has
@@ -890,6 +895,7 @@ def gdp_fused_step(
     B, T, _ = packed_proj.shape
     if (
         1 <= T <= 6
+        and not boundary_rows
         and (n_qk_heads, n_v_heads, qk_head_dim, v_head_dim, num_householder) == (24, 24, 128, 64, 3)
         and conv_weight.shape == (c_qkv, 4)
         and conv_state.shape == (B, 3, c_qkv)
@@ -959,17 +965,20 @@ def gdp_fused_step(
         beta_stride_t=gates_stride,
         beta_offset=beta_off,
     )
-    y_f32, s_out, snaps = gdp_householder_h3(
-        s_in,
-        q,
-        k,
-        v,
-        decay,
-        beta,
-        l2_norm_qk=True,
-        l2_eps=l2_eps,
-        capture_snapshots=capture_rollback,
-    )
+    parts, boundaries, s_out, snaps = [], {}, s_in, None
+    for start, end in zip((0, *boundary_rows), (*boundary_rows, T)):
+        rows = slice(None), slice(start, end)
+        y_part, s_out, snaps = gdp_householder_h3(
+            s_out,
+            *((a[rows] for a in (q, k, v, decay, beta)) if boundary_rows else (q, k, v, decay, beta)),
+            l2_norm_qk=True,
+            l2_eps=l2_eps,
+            capture_snapshots=capture_rollback,
+        )
+        parts.append(y_part)
+        if end < T:
+            boundaries[end] = (s_out, _conv_state_after(packed_proj, conv_state, end, c_qkv))
+    y_f32 = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
     out = gdp_gated_norm(
         y_f32,
         packed_proj,
@@ -985,7 +994,16 @@ def gdp_fused_step(
         "conv_state_out": conv_state_out,
         "state_snapshots": snaps,
         "conv_history": conv_hist,
+        "boundaries": boundaries,
     }
+
+
+def _conv_state_after(packed_proj: mx.array, conv_state: mx.array, rows: int, channels: int) -> mx.array:
+    """The convolution's memory after ``rows`` tokens of a step, copied out of it."""
+    keep = int(conv_state.shape[1])
+    if rows >= keep:
+        return mx.contiguous(packed_proj[:, rows - keep : rows, :channels])
+    return mx.concatenate([conv_state[:, rows:], packed_proj[:, :rows, :channels]], axis=1)
 
 
 def wide_residual_read_norm(

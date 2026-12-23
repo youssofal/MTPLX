@@ -2565,7 +2565,7 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
                 assert route(12, 512, mx.bfloat16) == "decode"
                 assert route(6, 8192, mx.bfloat16) == ("tiled" if tensor_units else "decode")
 
-    # 4. MTP 4,241-token Nano prefill runs in exactly 3 chunks [2048, 2048, 145] with exact 4,240 MTP history!
+    # 4. MTP 4,241-token Nano prefill runs in exactly 2 chunks [2048, 2193] with exact 4,240 MTP history!
     chunk_lens: list[int] = []
     hist_tokens_seen: list[int] = []
     emit_flags: list[bool] = []
@@ -2602,8 +2602,9 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
                 prefill_chunk_size=2048,
             )
         )
-    assert chunk_lens == [2048, 2048, 145]
-    assert emit_flags == [False, False, True]
+    # The 145 left over join the last step: a pass of their own would read nearly every expert again.
+    assert chunk_lens == [2048, 2193]
+    assert emit_flags == [False, True]
     assert hist_tokens_seen == prompt_4241[1:]
     assert tuple(logits_out.shape) == (1, 16)
     assert tuple(hidden_out.shape) == (1, 1, 1)
