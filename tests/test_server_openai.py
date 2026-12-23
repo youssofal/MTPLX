@@ -2351,6 +2351,7 @@ def _fake_state(*, api_key: str | None = None, rate_limit: int = 0):
         args=args,
         model_id="mtplx-test-model",
         lock=Lock(),
+        served_drafter=None,
         runtime=SimpleNamespace(
             model_path=Path("models/example"),
             mtp_enabled=True,

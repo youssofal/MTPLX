@@ -610,19 +610,11 @@ def test_smode_cold_vs_warm_request_level_bypass_accounting_parity(
         first_token_logprobs_top_k=None,
     )
 
+    # Penalties, a client's controls and the thinking guard no longer turn the block drafter off.
     cases: list[tuple[dict[str, Any], str]] = [
         ({"constraint": object()}, "block_draft_bypass_structured_output"),
         ({"first_token_logprobs_top_k": 5}, "block_draft_bypass_logprobs"),
-        (
-            {"sampler": SamplerConfig(temperature=1.0, top_p=0.95, top_k=20, min_p=0.1)},
-            "block_draft_bypass_client_controls",
-        ),
-        (
-            {"sampler": SamplerConfig(temperature=1.0, top_p=0.95, top_k=20, presence_penalty=0.5)},
-            "block_draft_bypass_penalties",
-        ),
         ({"repetition_stop": True}, "block_draft_bypass_repetition_stop"),
-        ({"thinking_guard": SimpleNamespace(enabled=True)}, "block_draft_bypass_thinking_guard"),
         ({"loop_guard": True}, "block_draft_bypass_loop_guard"),
     ]
     for overrides, expected_reason in cases:
