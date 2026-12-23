@@ -2304,9 +2304,11 @@ class EngineSessionManager:
                     import mlx.core as mx
 
                     active = int(mx.get_active_memory())
+                    # What bank_dynamic_ceiling takes off for the plan already.
                     resident_target = (
                         int(_plan.model_weights_bytes)
                         + int(getattr(_plan, "coarse_draft_vocab_bytes", 0) or 0)
+                        + int(getattr(_plan, "block_drafter_bytes", 0) or 0)
                     )
                     working = (
                         active
