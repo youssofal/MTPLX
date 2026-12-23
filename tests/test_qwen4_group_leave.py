@@ -165,6 +165,23 @@ def test_the_pool_moves_once_for_all_the_agents_that_were_let_in(driver, cost) -
     assert driver._active_cache[0].pool_cap == qwen4_paged_pool_cap(4 * 36 + 55 + 128) == 384
 
 
+def test_a_newcomer_takes_the_place_of_a_chat_that_left_instead_of_moving_the_pool(driver, cost) -> None:
+    for sid in (1, 2, 3, 4):
+        driver.arrive(sid, 4000)
+    driver._sync_active_cohort((1, 2, 3, 4))
+    driver._retain_cohort((1, 3, 4), park=True)
+    buffer, cap = driver._active_cache[0].k_pages.shape, driver._active_cache[0].pool_cap
+    driver.arrive(5, 4000)
+    cost.waits = 0
+    driver._sync_active_cohort((1, 3, 4, 5))
+    # One wait a layer for the chat that left, and nobody who writes is copied.
+    assert cap == 64 == driver._active_cache[0].pool_cap and driver._active_cache[0].k_pages.shape == buffer
+    assert cost.waits == 2 and type(driver._slot_single_caches[2][0]) is q4.QSACache
+    assert _same(driver._slot_single_caches[2][0], _bank(4000, 20))
+    for at, sid in enumerate((1, 3, 4, 5)):
+        assert _same(driver._active_cache[0].extract_slot(at), _bank(4000, 10 * sid))
+
+
 def test_one_ends_as_another_joins(driver, cost) -> None:
     for sid in (1, 2, 3):
         driver.arrive(sid, 600)
@@ -319,30 +336,40 @@ def test_every_layer_has_a_pool_of_one_size(driver) -> None:
     assert _same(first.extract_slot(1), _bank(1000, 20)) and _same(last.extract_slot(1), _bank(1000, 21))
 
 
-def test_shared_pages_stay_shared_while_a_chat_is_away(driver) -> None:
+def test_shared_pages_stay_shared_while_a_chat_is_away_and_when_it_comes_back(driver) -> None:
     for sid in (1, 2, 3):
         driver.arrive(sid, 1000)
-    shared = {}
     for layer in (0, 2):
         prefix = _bank(600, 500 + layer)
+        pages = q4.pack_qsa_cow_pages(prefix, checkpoint_id=9, prefix_tokens=512)
         for sid in (1, 2, 3):
             mine = driver._slot_single_caches[sid][layer]
-            for a, b in ((mine.kv.keys, prefix.kv.keys), (mine.kv.values, prefix.kv.values)):
-                a[:, :, :512] = b[:, :, :512]
+            mine.kv.keys[:, :, :512], mine.kv.values[:, :, :512] = prefix.kv.keys[:, :, :512], prefix.kv.values[:, :, :512]
             mine.raw_keys[:, :512], mine.pooled[:, :128] = prefix.raw_keys[:, :512], prefix.pooled[:, :128]
-        shared[layer] = q4.pack_qsa_cow_pages(prefix, checkpoint_id=9, prefix_tokens=512)
-        for sid in (1, 2, 3):
-            driver._slot_single_caches[sid][layer]._cow_prefix_pages = shared[layer]
-    whole = {sid: [a + 0 for a in _rows(driver._slot_single_caches[sid][0])] for sid in (1, 2, 3)}
+            mine._cow_prefix_pages = pages
+    whole = [a + 0 for a in _rows(driver._slot_single_caches[3][0])]
     driver._sync_active_cohort((1, 2, 3))
-    assert driver._active_cache[0].total_live_pages == 2 + 3 * 2
+    group = driver._active_cache[0]
+    assert group.total_live_pages == 2 + 3 * 2
     driver._retain_cohort((1,), park=True)
-    assert driver._active_cache[0].total_live_pages == 2 + 3 * 2
-    left = driver._slot_single_caches[3][0]
-    assert left._cow_prefix_pages == shared[0]
-    assert all(bool(mx.array_equal(a, b)) for a, b in zip(_rows(left), whole[3], strict=True))
-    left.trim(600)
-    assert len(left._cow_prefix_pages) == 1
+    group, saved = driver._active_cache[0], driver._slot_single_caches.pop(3)
+    assert group.total_live_pages == 2 + 3 * 2 and len(saved[0]._cow_prefix_pages) == 2
+
+    # Its next turn starts from the same pages, and shares the common ones again when it joins.
+    turn = [q4.QSACache(4), _recurrent(3), q4.QSACache(4)]
+    turn[0].state, turn[2].state = saved[0], saved[2]
+    assert turn[0].offset == 1000 and isinstance(turn[0], q4.HeldQSACache) and group.total_live_pages == 8
+    assert all(bool(mx.array_equal(a, b)) for a, b in zip(_rows(turn[0]), whole, strict=True))
+    assert type(turn[0]) is q4.QSACache and isinstance(saved[0], q4.HeldQSACache)
+    driver._slot_single_caches[3] = turn
+    del driver._slot_single_caches[2]
+    assert driver.retained_extra_dense_cow_rows() == 0 and driver._dense_cow_rows_for_cache(turn) == 0
+    driver._sync_active_cohort((1, 3))
+    group = driver._active_cache[0]
+    assert group._slot_pages[0][:2] == group._slot_pages[1][:2]
+    assert all(bool(mx.array_equal(a, b)) for a, b in zip(_rows(group.extract_slot(1)), whole, strict=True))
+    saved[0].trim(600)
+    assert len(saved[0]._cow_prefix_pages) == 1
 
 
 class _Bank:

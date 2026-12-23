@@ -37701,6 +37701,8 @@ class _Qwen4BatchedExecutionDriver:
     _SSD_PREFETCH_UNSET = object()
     _ssd_prefetch_timeout_s: float = 10.0
     ssd_prefetch_timeouts: int = 0
+    # The page pool of the last group, layer by layer, for as long as chats that left still live in it.
+    _resting_pools: tuple[Callable[[], Any], ...] = ()
 
     # The streams that write plainly while the others draft: (cache, draft bank, ids).
     _beside: tuple[Any, Any, tuple[int, ...]] = (None, None, ())
@@ -37730,8 +37732,6 @@ class _Qwen4BatchedExecutionDriver:
         self._active_slot_ids: tuple[int, ...] = ()
         self._active_cache: list[Any] | None = None
         self._active_mtp_cache: list[Any] | None = None
-        # The page pool of the last group, layer by layer, for as long as chats that left still live in it.
-        self._resting_pools: tuple[Callable[[], Any], ...] = ()
         self._cohort_epoch: int = 0
         self._hc_extended_widths: set[int] = set()
         self._warmed_mtp_shapes: set[tuple[int, str, int]] = set()
@@ -43720,6 +43720,8 @@ class _Qwen4BatchedExecutionDriver:
                 continue
             if bool(getattr(entry, "_cow_parked_tail_only", False)):
                 return 0
+            if getattr(entry, "_pool", None) is not None or getattr(entry, "_came_back", False):
+                return 0  # still in the pool, or a chat that came back and is priced with all its rows
             pages = getattr(entry, "_cow_prefix_pages", None)
             if pages:
                 pg = max(4, int(getattr(pages[0], "page_size", 256) or 256))
