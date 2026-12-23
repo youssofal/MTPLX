@@ -56,6 +56,7 @@ _V3_SHADER_DIR = (
 )
 _STANDALONE_MARKER = "// --- MTPLX_STANDALONE_ENTRY_POINTS ---"
 
+_CONV_TOKENS = 16  # kConvTokens of the shader
 _RECURRENCE_ROWS = 4  # kRecurrenceRows of the shader
 
 _ROUTE_COUNTERS: dict[str, int] = {
@@ -412,7 +413,7 @@ def _kernel_wide_write():
           desc.read_flags = 0u;
           nemochonk_gdp::wide_residual_write_impl(
               x_streams, update, extra_update, write_logit, retention_logit, x_out, desc,
-              uint2(thread_position_in_grid.x, thread_position_in_grid.y));
+              threadgroup_position_in_grid.x, thread_index_in_threadgroup);
         """,
     )
 
@@ -586,8 +587,8 @@ def gdp_conv_silu_split(
         raise ValueError(f"packed_qkv last dim {in_stride} < required C_qkv {c_qkv}")
     if conv_state.shape != (B, state_len, c_qkv):
         raise ValueError(f"conv_state must be {(B, state_len, c_qkv)}, got {conv_state.shape}")
-    if conv_weight.shape != (c_qkv, conv_k):
-        raise ValueError(f"conv_weight must be {(c_qkv, conv_k)}, got {conv_weight.shape}")
+    if conv_weight.shape != (c_qkv, 4) or any(dim % 4 for dim in (q_dim, k_dim, v_dim)):
+        raise ValueError(f"conv_weight must be {(c_qkv, 4)} over multiples of 4 channels, got {conv_weight.shape}")
 
     flags = 1 if capture_history else 0
     hist_shape = (B, T + state_len, c_qkv) if capture_history else (1,)
@@ -595,9 +596,6 @@ def gdp_conv_silu_split(
         [B, T, Hk, Hv, Dk, Dv, H, conv_k, in_stride, io_bf16, flags],
         dtype=mx.uint32,
     )
-    tg = 128
-    grid_x = ((c_qkv + tg - 1) // tg) * tg
-
     q_u16, k_u16, v_u16, st_u16, hist_u16 = _kernel_gdp_conv_split()(
         inputs=[
             _as_u16_contiguous(packed_qkv, dtype),
@@ -605,8 +603,8 @@ def gdp_conv_silu_split(
             _as_u16_contiguous(conv_weight, dtype),
             params,
         ],
-        grid=(grid_x, T, B),
-        threadgroup=(tg, 1, 1),
+        grid=(c_qkv // 4, (T + _CONV_TOKENS - 1) // _CONV_TOKENS, B),
+        threadgroup=(128, 1, 1),
         output_shapes=[
             (B, T, Hk, Dk),
             (B, T, Hk, H, Dk),
@@ -1119,8 +1117,8 @@ def wide_residual_write(
         else mx.zeros((1,), dtype=mx.uint16)
     )
     params = mx.array([N, S, H, _float_to_u32(max_forget), io_bf16, flags], dtype=mx.uint32)
-    tg = 64
-    grid_x = ((H + tg - 1) // tg) * tg
+    if H % 4 or S > 4:
+        raise ValueError(f"Expected at most 4 streams of a multiple of 4 channels, got {(S, H)}")
     out_u16 = _kernel_wide_write()(
         inputs=[
             _as_u16_contiguous(x_streams.reshape(N, S, H), dtype),
@@ -1130,8 +1128,8 @@ def wide_residual_write(
             _as_f32(retention_logit.reshape(S)),
             params,
         ],
-        grid=(grid_x, N, 1),
-        threadgroup=(tg, 1, 1),
+        grid=(N * 64, 1, 1),
+        threadgroup=(64, 1, 1),
         output_shapes=[(N, S, H)],
         output_dtypes=[mx.uint16],
     )[0]
