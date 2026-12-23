@@ -11,7 +11,7 @@ from mlx_lm.models.cache import ArraysCache
 from ..attention_context import attention_phase
 from ..block_draft.runtime import _quantized_linear_call
 from ..compile_state import compile_trace, compiled_step_body
-from ..engine.site import PagedPageOffsets, RowOffsets
+from ..engine.site import PagedPageOffsets, ReadPastItsRows, RowOffsets
 from ..fast_sampling import apply_grammar_bitmask_gpu
 from ..float32_operand import float32_operand
 from ..kernels import gdn_batched_commit as gdn_commit
@@ -1212,6 +1212,11 @@ class RoundGraph:
             if head is not None:
                 tail = extra_start + len(paged_qsa) * stride_p
                 pages(PagedPageOffsets((tail + 1, tail + 2)), *head)
+        if stage == "round":
+            # A third draft may open an index block. Its key is computed from raw rows that the repair
+            # writes later in the same step, and nobody reads it before the block is full.
+            raw = 4 + 2
+            windows = [ReadPastItsRows(w) if w[0] == raw else w for w in windows]
         return windows
 
     def compile(self, stage):

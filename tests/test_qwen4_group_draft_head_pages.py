@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from mtplx.batching.qwen4_mtp_graph import RoundGraph
+from mtplx.engine.site import ReadPastItsRows
 from mtplx.models import qwen4_exp as q4
 from tests.test_v321_w2a3_native_ar_64lane import _build_mini_qwen4_lm
 
@@ -81,6 +82,56 @@ def test_a_paged_head_drafts_what_a_rectangle_drafts(lengths, depth) -> None:
     for a, b in zip(banks, paged_banks):
         for x, y in zip(a, b):
             np.testing.assert_allclose(x, y, atol=1e-5)
+
+
+@pytest.mark.parametrize("paged", [False, True], ids=["rectangle", "pages"])
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_a_one_stage_round_can_be_checked_on_the_banks_it_wrote(paged, depth) -> None:
+    """The engine's first replay of a step writes the live banks, and MLX then computes the reference on them.
+    One bank must be the replay's own: a third draft may open an index block, whose key covers raw rows that
+    the repair writes at the end of the same step."""
+
+    lm = _build_mini_qwen4_lm(page_budget=16)
+    lm.set_dtype(mx.float32)
+    hidden = mx.random.normal((1, 1, lm.args.hidden_size * lm.args.hc_count), key=mx.random.key(1))
+    draws = mx.random.uniform(shape=(1, 3, depth + 1), key=mx.random.key(2))
+    wide = mx.random.normal((1, depth, hidden.shape[-1]), key=mx.random.key(9))
+    changed = []
+    for rows in (40, 41, 42, 43):  # every place in a block of four
+        head = q4.merge_qwen4_caches([[_single(rows, 20, mx.float32)]], paged=paged, page_size=PAGE)[0]
+        head.indexer_budget, pages = 16, ()
+        if paged:
+            tail = head.ensure_tail_pages_writable(depth + 1)
+            pages = head.replay_page_table(), *tail
+            table = int(pages[0].shape[1])
+            graph = RoundGraph(lm, depth, (None,), 0, table * head.bpp, paged_page_size=PAGE, paged_dense_cap=PAGE,
+                               draft_dense_cap=min(table * PAGE, 16 + PAGE))
+            banks = [head.k_pages, head.v_pages, head.raw_pages, head.pooled_pages]
+        else:
+            head._ensure_kv_capacity(64, head.keys, head.values)
+            head._ensure_raw_capacity(64, head.raw_keys)
+            head._ensure_pooled_capacity(16, head.raw_keys)
+            graph = RoundGraph(lm, depth, (None,), 0, int(head.pooled.shape[1]))
+            banks = [head.keys, head.values, head.raw_keys, head.pooled]
+        cursor = mx.array([[7, 0, rows, 0]], dtype=mx.int32)
+        # What earlier rounds left past the end of the history.
+        banks[2] = mx.where(banks[2] == 0, mx.random.normal(banks[2].shape, key=mx.random.key(3)), banks[2])
+        mx.eval(banks)
+
+        def run(leaves):
+            ids, *rest = graph.draft(cursor, hidden, draws, *(mx.array(np.array(a)) for a in leaves), *pages)
+            cache = graph._head_cache(tuple(rest[-4:]), cursor[:, 2] + 1, cursor[:, 2], pages)
+            graph._history(cache, wide, ids[:, 1:])
+            return [np.array(a) for a in (ids, *cache.leaves())]
+
+        first = run(banks)
+        left = [mx.array(a) for a in first[1:]]
+        same = [np.array_equal(a, b) for a, b in zip(first, run([*left[:2], banks[2], left[3]]))]
+        assert all(same), (rows, same)
+        changed.append([int((a != b).sum()) for a, b in zip(first, run(left))])
+    assert changed == [[0] * 5, [0] * 5, [0, 0, 0, 0, 32 if depth == 3 else 0], [0] * 5]
+    assert [w[0] for w in graph._windows("round") if isinstance(w, ReadPastItsRows)] == [6]
+    assert not any(isinstance(w, ReadPastItsRows) for w in graph._windows("draft") + graph._windows("verify"))
 
 
 @pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the engine replays on the GPU")
