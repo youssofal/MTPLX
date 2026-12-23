@@ -47,7 +47,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.base import BaseModelArgs
 
-from mtplx.kernels import nemochonk_trunk
+from mtplx.kernels import nemochonk_draft_vocab, nemochonk_trunk
 from mtplx.quant_hadamard import (
     HadamardRotatedQuantizedLinear,
     fwht32_pair,
@@ -3963,6 +3963,17 @@ class DraftShortlistLMHead(nn.Module):
             self._exact_aliases_shortlist = False
             self.vocab_size = int(wq.shape[0])
 
+        # One sign bit per weight picks the few rows of the table above that a
+        # draft step reads (kernels/nemochonk_draft_vocab.py).
+        self.sign_rows: Optional[mx.array] = None
+        self.sign_gains: Optional[mx.array] = None
+        if mx.default_device() == mx.gpu and nemochonk_draft_vocab.supported(
+            self.shortlist_weight, self.shortlist_scales, self.shortlist_biases, self.group_size, self.bits
+        ):
+            self.sign_rows, self.sign_gains = nemochonk_draft_vocab.build(
+                self.shortlist_weight, self.shortlist_scales, self.shortlist_biases
+            )
+
     def _rotate_input(self, hidden: mx.array) -> mx.array:
         if not self._rotated:
             return hidden
@@ -3993,15 +4004,27 @@ class DraftShortlistLMHead(nn.Module):
             and scale_dt in (mx.bfloat16, mx.float16)
             and 1 <= k <= 64
         ):
-            cand_ids, coarse_logits = hooks.lm_head_shortlist_q24(
-                x_q,
-                self.shortlist_weight,
-                self.shortlist_scales,
-                self.shortlist_biases,
-                bits=self.bits,
-                group_size=self.group_size,
-                top_r=k,
-            )
+            if self.sign_rows is not None and k == 64 and x_q.size == x_q.shape[-1]:
+                cand_ids, coarse_logits = (
+                    a.reshape(*x_q.shape[:-1], k)
+                    for a in nemochonk_draft_vocab.top64(
+                        x_q,
+                        nemochonk_draft_vocab.SignTable(self.sign_rows, self.sign_gains),
+                        self.shortlist_weight,
+                        self.shortlist_scales,
+                        self.shortlist_biases,
+                    )
+                )
+            else:
+                cand_ids, coarse_logits = hooks.lm_head_shortlist_q24(
+                    x_q,
+                    self.shortlist_weight,
+                    self.shortlist_scales,
+                    self.shortlist_biases,
+                    bits=self.bits,
+                    group_size=self.group_size,
+                    top_r=k,
+                )
             if self._exact_aliases_shortlist:
                 # Zero-copy 4-bit target head: shortlist stage already computed
                 # exact FP32 dot products against the exact target weights.
