@@ -33,6 +33,7 @@ Architecture contract (pinned to official 72-sublayer hybrid specification):
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import gc
 import importlib
 import logging
@@ -1523,6 +1524,23 @@ class WideResidualConnection(WideResidualReadout):
 # ---------------------------------------------------------------------------
 
 
+# A saved chat resumes at a position whose recurrent states were kept. Ending a prompt step there
+# costs a whole pass over the model for a few rows, so the wide step hands the states out instead:
+# rows of the current step at which every recurrent layer keeps its state on its cache.
+_BOUNDARY_ROWS: contextvars.ContextVar[tuple[int, ...]] = contextvars.ContextVar(
+    "nemochonk_boundary_rows", default=()
+)
+
+
+@contextlib.contextmanager
+def _capture_boundaries(rows: Sequence[int]) -> Iterator[None]:
+    token = _BOUNDARY_ROWS.set(tuple(sorted({int(row) for row in rows if int(row) > 0})))
+    try:
+        yield
+    finally:
+        _BOUNDARY_ROWS.reset(token)
+
+
 class NemoChonkGDPCache:
     """Recurrent + causal conv state for one GDP layer with O(1) rollback.
 
@@ -1560,6 +1578,8 @@ class NemoChonkGDPCache:
         self.rewound: Optional[tuple[mx.array, int, mx.array, mx.array]] = None
         self.conv_history: Optional[mx.array] = None
         self.last_step_tokens: int = 0
+        # ``{row: (state, conv_state)}`` inside the last prompt step (``boundary_capture_scope``).
+        self.boundaries: dict[int, tuple[mx.array, mx.array]] = {}
 
     def is_trimmable(self) -> bool:
         return self.ssm_snapshots is not None and self.conv_history is not None
@@ -1573,8 +1593,12 @@ class NemoChonkGDPCache:
         return (
             isinstance(state, (tuple, list)) and len(state) == 2
             and all(leaf is not None for leaf in state)
-            and isinstance(meta, (tuple, list)) and tuple(meta) == (self._META_VERSION, str(tokens))
+            and isinstance(meta, (tuple, list)) and tuple(meta) == self.meta_state_at(tokens)
         )
+
+    def meta_state_at(self, tokens: int) -> tuple[str, ...]:
+        """``meta_state`` of this layer after ``tokens`` tokens."""
+        return (self._META_VERSION, str(int(tokens)))
 
     @property
     def state_leaves(self) -> list[mx.array]:
@@ -1633,7 +1657,7 @@ class NemoChonkGDPCache:
 
     @property
     def meta_state(self) -> tuple[str, ...]:
-        return (self._META_VERSION, str(int(self.offset)))
+        return self.meta_state_at(self.offset)
 
     @meta_state.setter
     def meta_state(self, value: Any) -> None:
@@ -1929,8 +1953,12 @@ class NemoChonkDSACache:
         self._tensor_offset_mode = True
         self._offset_arr = mx.array(self._offset, dtype=mx.int32)
 
-    def demote_tensor_offset(self) -> None:
-        """Restore standard Python-integer offset mode for session-bank / eager handback."""
+    def demote_tensor_offset(self, *, compact: bool = False) -> None:
+        """Restore standard Python-integer offset mode for session-bank / eager handback.
+
+        ``compact`` copies the live rows out of the larger buffer. A saved chat holds a view
+        of them, a view holds every spare row too, and the session bank counts neither.
+        """
         if self._offset_arr is not None:
             try:
                 val = int(self._offset_arr.item())
@@ -1941,6 +1969,9 @@ class NemoChonkDSACache:
                 pass
         self._offset_arr = None
         self._tensor_offset_mode = False
+        if compact and 0 < self._offset < self.capacity:
+            self.state = [mx.asarray(leaf, copy=True) for leaf in self.state]
+            mx.eval(*self.state)
 
     @property
     def state_leaves(self) -> list[mx.array]:
@@ -2505,6 +2536,9 @@ class NemoChonkGDPAttention(nn.Module):
                 fused_kwargs["packed_gates"] = packed_gates
             if T <= 6 and _signed_h32(self.wo):
                 fused_kwargs["output_signs"] = self.wo.hadamard_in_signs
+            rows = tuple(r for r in _BOUNDARY_ROWS.get() if r < T) if cache is not None and B == 1 else ()
+            if rows:
+                fused_kwargs["boundary_rows"] = rows
             fused = hooks.gdp_fused_step(
                 packed_proj,
                 prev_conv_state,
@@ -2520,6 +2554,7 @@ class NemoChonkGDPAttention(nn.Module):
                 cache.ssm_state = fused["s_out"]
                 cache.conv_state = fused["conv_state_out"]
                 cache.offset += T
+                cache.boundaries = fused["boundaries"] if rows else {}
                 if capture_rollback:
                     cache.ssm_snapshots = fused["state_snapshots"]
                     cache.conv_history = fused["conv_history"]
@@ -4431,6 +4466,28 @@ class Model(nn.Module):
     @property
     def has_mtp(self) -> bool:
         return self.mtp is not None
+
+    @property
+    def boundary_capture_scope(self) -> Optional[Callable[..., Any]]:
+        """Records the recurrent states at row offsets of the next prompt step (native kernels only)."""
+        hooks = get_nemochonk_kernels()
+        native = hooks.gdp_fused_step is not None and _hooks_can_run_native(hooks)
+        return _capture_boundaries if native else None
+
+    def take_boundary_captures(self, cache: Sequence[Any]) -> dict[int, list[Any]]:
+        """``{row: [state leaves, or None for a layer that rewinds by trimming]}`` of the last step."""
+        recurrent = [entry for entry in cache if isinstance(entry, NemoChonkGDPCache)]
+        taken = [entry.boundaries for entry in recurrent]
+        for entry in recurrent:
+            entry.boundaries = {}
+        rows = sorted(set.intersection(*map(set, taken))) if taken else []
+        found = {}
+        for row in rows:
+            states = iter(taken)
+            found[row] = [
+                list(next(states)[row]) if isinstance(entry, NemoChonkGDPCache) else None for entry in cache
+            ]
+        return found
 
     def make_cache(self) -> list[NemoChonkGDPCache | NemoChonkDSACache]:
         caches: list[NemoChonkGDPCache | NemoChonkDSACache] = []

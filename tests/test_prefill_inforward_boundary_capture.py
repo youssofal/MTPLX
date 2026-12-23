@@ -625,8 +625,8 @@ def test_a_missed_capture_is_counted_and_named(tiny, monkeypatch):
 def test_a_partial_capture_never_becomes_a_boundary(tiny):
     cache = _TinyRuntime(tiny).make_cache()
     states = [None] * len(cache)  # no recurrent entry captured anything
-    assert generation._boundary_snapshot_from_capture(cache, states) is None
-    assert generation._boundary_snapshot_from_capture(cache, states[:-1]) is None
+    assert generation._boundary_snapshot_from_capture(cache, states, 5) is None
+    assert generation._boundary_snapshot_from_capture(cache, states[:-1], 5) is None
 
 
 # ---------------------------------------------------------------------------

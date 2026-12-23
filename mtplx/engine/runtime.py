@@ -302,6 +302,12 @@ def native_module() -> Any:
     return _NATIVE
 
 
+def donatable(array: Any) -> bool:
+    """Whether MLX itself would write into this array's buffer: no other array holds it."""
+
+    return bool(native_module().is_donatable(array))
+
+
 def module_version() -> str:
     _load()
     return str(getattr(_NATIVE, "__version__", "")) if _NATIVE is not None else ""
@@ -1091,6 +1097,7 @@ class Engine:
         )
         decline, lost = _failure(reason, program)
         if lost is not None:
+            self.leads.clear()
             raise lost
         if decline:
             return None, decline
@@ -1114,6 +1121,10 @@ class Engine:
         _, lost = _failure(reason, None)
         if lost is not None:
             self.leads.clear()
+            # The lost one is the first without a GPU time.
+            at = next((i for i, run in enumerate(runs) if not run["gpu_ns"]), len(runs))
+            if at < len(owners) and owners[at] is not None:
+                owners[at].lose_lead()
             raise lost
         seconds = 0.0
         for owner, run in zip(owners, runs):

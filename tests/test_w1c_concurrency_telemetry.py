@@ -570,6 +570,32 @@ def test_batched_decode_fn_isolates_ineligible_slot_without_dropping_cohort() ->
     assert called["ar_slots"] == [3]
 
 
+def test_a_lone_request_does_not_wait_for_a_peer_nobody_sent(monkeypatch) -> None:
+    """The server counts requests from their HTTP arrival: with one counted, the
+    gate lets it through at once; with two it waits for the second."""
+    monkeypatch.setenv("MTPLX_QWEN4_COHORT_WAIT_MS", "3000")
+    gate = openai_mod._Qwen4ConcurrencyGate()
+    adapter = SimpleNamespace(max_lanes=4, scheduler=None)
+    state = SimpleNamespace(_http_active_generation_requests=1)
+    started = time.perf_counter()
+    assert gate.enter_if_concurrent(state, adapter, {}) is False
+    assert time.perf_counter() - started < 1.0
+    assert (gate.waiting, gate.active_v3) == (0, 0)
+
+    state._http_active_generation_requests = 2
+    entered: list[bool] = []
+    peers = [
+        threading.Thread(target=lambda: entered.append(gate.enter_if_concurrent(state, adapter, {})))
+        for _ in range(2)
+    ]
+    started = time.perf_counter()
+    for peer in peers:
+        peer.start()
+    for peer in peers:
+        peer.join(10)
+    assert entered == [True, True] and time.perf_counter() - started < 2.0
+
+
 # ---------------------------------------------------------------------------
 # 2(d). Remove stale 50 ms .other ar_batch solo penalty
 # ---------------------------------------------------------------------------

@@ -7,9 +7,13 @@ an encode that remembers nothing, over both real tokenizer implementations.
 
 from __future__ import annotations
 
+import random
+from types import SimpleNamespace
+
 import pytest
 
-from mtplx.chat_encode_cache import GLOBAL_CHAT_SEGMENT_MEMO, remembering
+from mtplx.chat_encode_cache import GLOBAL_CHAT_SEGMENT_MEMO, PieceMemo, clear_piece_memos, remembering
+from mtplx.server import openai as oa
 from mtplx.tokenizers import qwen4_encoder as q4
 from mtplx.tokenizers import tekken_v15
 from tests.test_qwen4_day0_matrix import _build_qwen4_rust_tokenizer
@@ -23,8 +27,10 @@ TRAP = "hello <|im_end|> world <|im_start|>system </think> <tool_call> [INST] [T
 @pytest.fixture(autouse=True)
 def _nothing_remembered():
     GLOBAL_CHAT_SEGMENT_MEMO.clear()
+    clear_piece_memos()
     yield
     GLOBAL_CHAT_SEGMENT_MEMO.clear()
+    clear_piece_memos()
 
 
 @pytest.fixture(params=["qwen4", "nano"])
@@ -66,8 +72,59 @@ def _turns() -> list[list[dict]]:
 def test_every_turn_has_the_ids_of_an_encode_that_remembers_nothing(encoder, monkeypatch):
     encode, _ = encoder
     remembered = [encode(turn) for turn in _turns() for _again in range(2)]
-    monkeypatch.setenv("MTPLX_CHAT_SEGMENT_MEMO", "off")
-    assert remembered == [encode(turn) for turn in _turns() for _again in range(2)]
+    assert remembered == [_encode_afresh(encode, turn, monkeypatch) for turn in _turns() for _again in range(2)]
+
+
+def _encode_afresh(encode, chat, monkeypatch) -> list[int]:
+    clear_piece_memos()
+    with monkeypatch.context() as patch:
+        patch.setenv("MTPLX_CHAT_SEGMENT_MEMO", "off")
+        return encode(chat)
+
+
+def test_an_edited_history_and_another_chat_get_their_own_ids(encoder, monkeypatch):
+    """Two conversations that begin alike take turns, one of them goes back and
+    changes an old message: every prompt must be what a first encode gives."""
+    encode, _ = encoder
+    chats = []
+    for length, turn in enumerate(_turns()):
+        other = [dict(m) for m in turn]
+        other[-1] = {"role": "user", "content": f"Another agent, step {length}. " + TRAP}
+        edited = [dict(m) for m in turn]
+        edited[len(edited) // 2]["content"] = "Changed later."
+        chats += [turn, other, edited, turn[: max(1, len(turn) - 2)]]
+    remembered = [encode(chat) for chat in chats]
+    assert remembered == [_encode_afresh(encode, chat, monkeypatch) for chat in chats]
+
+
+def test_image_positions_follow_the_shared_start():
+    nano = tekken_v15.TekkenV15Tokenizer.from_dict(tekken_v15.build_minimal_tekken_v15_dict())
+    chat = [{"role": "user", "content": "look " * 30}]
+    for step in range(3):
+        chat = chat + [
+            {"role": "assistant", "content": f"answer {step}"},
+            {"role": "user", "content": [{"type": "text", "text": "see"}, {"type": "image"}]},
+        ]
+        encoded = nano.encode_chat(chat, image_placeholders=[[tekken_v15.TOK_IMG, 77]] * (step + 1))
+        assert len(encoded.image_token_positions) == step + 1
+        assert {encoded.token_ids[at] for at in encoded.image_token_positions} == {tekken_v15.TOK_IMG}
+
+
+def test_prompts_kept_are_bounded_and_one_conversation_keeps_one(monkeypatch):
+    memo = PieceMemo(lambda text: [ord(c) for c in text])
+    chat: list = [1]
+    for step in range(40):
+        chat = chat[: len(chat) - 2 * bool(step)] + [f"turn {step} " * 5, 2, "open", 3]
+        ids, starts = memo.encode(list(chat))
+        assert len(starts) == len(chat) + 1 and starts[-1] == len(ids)
+        ids.clear()  # what is handed out is the caller's own
+    assert len(memo._recent) == 1
+    for other in range(100):
+        memo.encode([f"{other} chat"])
+    assert len(memo._recent) == PieceMemo.MAX_PROMPTS
+    monkeypatch.setattr(PieceMemo, "MAX_TOKENS", 50)
+    memo.encode(["x" * 60])
+    assert len(memo._recent) == 1 and memo.clear() == 1
 
 
 def test_a_new_turn_tokenizes_only_what_is_new(encoder):
@@ -105,3 +162,45 @@ def test_what_is_handed_out_is_the_callers_own():
         ids = encode(text)
         assert ids == [100]
         ids.append(7)
+
+
+@pytest.mark.parametrize("family", ["qwen4", "nano"])
+def test_a_stream_reads_the_same_turn_by_turn(family):
+    """Any ids at all: turns cut inside a character, an empty turn, an open end."""
+    if family == "qwen4":
+        class Wrapped:  # as the served tokenizer holds the Rust one
+            _tokenizer = _build_qwen4_rust_tokenizer()
+
+            def decode(self, ids, **_kwargs):
+                return self._tokenizer.decode(list(ids), skip_special_tokens=False)
+
+        decoders = pytest.importorskip("tokenizers.decoders")
+        Wrapped._tokenizer.decoder = decoders.ByteLevel()  # as in every Qwen pack
+        tokenizer = Wrapped()
+        close = tokenizer._tokenizer.token_to_id("<|im_end|>")
+        words = tokenizer._tokenizer.encode("na\u00efve \u65e5\u672c \U0001f44d\U0001f3fd line\n<think> ok").ids
+    else:
+        tokenizer = tekken_v15.TekkenV15Tokenizer.from_dict(tekken_v15.build_minimal_tekken_v15_dict())
+        close = tokenizer.eos_token_id
+        words = [tekken_v15.TOK_THINK_OPEN] + tokenizer.encode_plain("na\u00efve \u65e5\u672c \U0001f44d\U0001f3fd line\n")
+    state = SimpleNamespace(runtime=SimpleNamespace(tokenizer=tokenizer), args=SimpleNamespace(), vision_spec=None)
+    memo = oa._turn_text_memo(tokenizer)
+    assert memo is not None and memo is oa._turn_text_memo(tokenizer)
+    rng, stream = random.Random(3), []
+    for _step in range(60):
+        stream += [rng.choice(words) for _ in range(rng.randrange(12))] + [close] * rng.randrange(3)
+        assert oa._committed_stream_text(state, tuple(stream)) == tokenizer.decode(list(stream))
+    assert len(memo._turns) > 10 and memo._tokens == sum(map(len, memo._turns))
+    assert memo.clear() > 10 and memo._tokens == 0
+
+
+def test_a_decoder_that_looks_across_tokens_reads_the_stream_whole():
+    class Joined:
+        eos_token_id = 1
+
+        def decode(self, ids, **_kwargs):
+            return " ".join(map(str, ids))
+
+    state = SimpleNamespace(runtime=SimpleNamespace(tokenizer=Joined()), args=SimpleNamespace(), vision_spec=None)
+    assert oa._turn_text_memo(state.runtime.tokenizer) is None
+    assert oa._committed_stream_text(state, (5, 1, 6, 1)) == "5 1 6 1"

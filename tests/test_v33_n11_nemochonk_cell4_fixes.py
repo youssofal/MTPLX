@@ -738,27 +738,13 @@ def test_metal_kernel_hooks_dispatch_and_routing_thresholds() -> None:
     assert nemochonk_moe._PAIRED_MAX_PICKS == 320
     assert "mxfp8_dynamic_act_round" in nemochonk_moe.route_counters()
     assert "clamped_relu2_metal" in nemochonk_moe.route_counters()
-    assert "moe_panel_tiles" in nemochonk_moe.route_counters()
 
-    # Verify compact active-tile upper bound holds across skewed and uniform prefill distributions.
+    # The tile list of a wide pass holds every tile it can need, however unevenly the experts are picked.
     rng = np.random.default_rng(99)
-    for E, T, top_k in ((512, 16, 10), (512, 64, 10), (512, 512, 10), (512, 2048, 10), (4, 100, 2)):
+    for E, T, top_k in ((512, 16, 10), (512, 64, 10), (512, 512, 10), (512, 2048, 10), (512, 8192, 10), (4, 100, 2)):
         P = T * top_k
-        max_tiles = max(1, min(P, E + (P // 32)))
-        # Uniform random routing
-        ids_u = rng.integers(0, E, size=P)
-        counts_u = np.bincount(ids_u, minlength=E)
-        true_u = int(np.sum((counts_u + 31) // 32))
-        assert true_u <= max_tiles
-        # Extreme single-expert hot routing
-        counts_hot = np.zeros(E, dtype=np.int64)
-        counts_hot[0] = P
-        true_hot = int(np.sum((counts_hot + 31) // 32))
-        assert true_hot <= max_tiles
-        # Prefill launch savings check vs old ceil(T/32) * E grid
-        if T >= 512 and E == 512:
-            old_tiles = ((T + 31) // 32) * E
-            assert max_tiles * 10 < old_tiles
+        for counts in (np.bincount(rng.integers(0, E, size=P), minlength=E), np.bincount([0], weights=[P], minlength=E)):
+            assert int(np.sum((counts + 63) // 64)) <= min(P, E + P // 64)
 
     # Verify LM head decode m_tile=16 and DSA split-KV decode Q<=16 in source.
     import inspect
@@ -1760,7 +1746,7 @@ def test_dsa_bitwise_e4m3_multitg_topk_mxfp8_act_round_and_gdp_prefill_routing(
             elif code == 0x00:
                 assert not np.signbit(val)
 
-    # 2. Verify multi-TG 11+11+10-bit exact radix topk algorithm (exact ties + causal pad)
+    # 2. Verify the k-th-largest-key contract (exact ties + causal pad) on a NumPy radix search
     #    and verify dsa_topk_select routing (multi-TG for Q<32, kv_len>4096; single-TG otherwise).
     rng = np.random.default_rng(8080)
 
@@ -1782,7 +1768,7 @@ def test_dsa_bitwise_e4m3_multitg_topk_mxfp8_act_round_and_gdp_prefill_routing(
         ords = _float_to_ord(scores)
         part_chunk = (kv_len + split_k - 1) // split_k
 
-        # 4-pass 8-bit atomic-free histogram reduction matching dsa_topk_part_hist + dsa_topk_reduce_pass.
+        # 4-pass 8-bit histogram search: the reference for the cut that dsa_topk_cut returns.
         prefix_val = np.uint32(0)
         prefix_mask = np.uint32(0)
         rem = topk
@@ -1837,20 +1823,23 @@ def test_dsa_bitwise_e4m3_multitg_topk_mxfp8_act_round_and_gdp_prefill_routing(
 
     with (
         patch.object(nemochonk_dsa, "_kernel_dsa_topk_select", side_effect=_stub_mk("single")),
-        patch.object(nemochonk_dsa, "_kernel_dsa_topk_part_hist", side_effect=_stub_mk("part_hist")),
-        patch.object(nemochonk_dsa, "_kernel_dsa_topk_reduce_pass", side_effect=_stub_mk("reduce")),
-        patch.object(nemochonk_dsa, "_kernel_dsa_topk_part_count", side_effect=_stub_mk("part_cnt")),
-        patch.object(nemochonk_dsa, "_kernel_dsa_topk_part_gather", side_effect=_stub_mk("part_gather")),
+        patch.object(nemochonk_dsa, "_kernel_dsa_topk_bracket", side_effect=_stub_mk("bracket")),
+        patch.object(nemochonk_dsa, "_kernel_dsa_topk_collect", side_effect=_stub_mk("collect")),
+        patch.object(nemochonk_dsa, "_kernel_dsa_topk_cut", side_effect=_stub_mk("cut")),
+        patch.object(nemochonk_dsa, "_kernel_dsa_topk_place", side_effect=_stub_mk("place")),
     ):
         nemochonk_dsa.reset_route_counters()
-        # Q=4, kv_len=32768 -> multi-TG!
-        nemochonk_dsa.dsa_topk_select(
-            mx.zeros((4, 32768), dtype=mx.float32),
-            mx.array([32764, 32765, 32766, 32767], dtype=mx.int32),
-            topk=2048,
-        )
-        assert nemochonk_dsa.route_counters()["dsa_topk_select_multi_tg"] == 1
-        assert "part_gather" in routed_topk
+        # Q=4 long rows -> multi-TG, with the same four launches at every length. The bank
+        # doubles its rows, so a cost step at some allocated size lands at half that context.
+        for calls, kv_len in enumerate((8192, 32768, 65536, 68352, 273408, 1048576), start=1):
+            routed_topk.clear()
+            nemochonk_dsa.dsa_topk_select(
+                mx.zeros((4, kv_len), dtype=mx.float32),
+                mx.arange(kv_len - 4, kv_len, dtype=mx.int32),
+                topk=2048,
+            )
+            assert nemochonk_dsa.route_counters()["dsa_topk_select_multi_tg"] == calls
+            assert routed_topk == ["bracket", "collect", "cut", "place"]
         # Q=4, kv_len=2048 -> single-TG!
         routed_topk.clear()
         nemochonk_dsa.dsa_topk_select(
@@ -1897,7 +1886,7 @@ def test_dsa_bitwise_e4m3_multitg_topk_mxfp8_act_round_and_gdp_prefill_routing(
     np.testing.assert_array_equal(np.asarray(x_bypass), np.asarray(x_probe))
     assert not np.array_equal(np.asarray(x_rounded), np.asarray(x_probe))
 
-    # 4. Verify gdp_householder_h3 routes T >= 32 prefill to chunked prefill kernel while leaving T <= 16 untouched.
+    # 4. Verify gdp_householder_h3 routes prompts (T >= 32) to the one-pass recurrence while leaving T <= 16 untouched.
     gdp_routes: list[str] = []
 
     def _stub_gdp(tag: str):
@@ -1913,7 +1902,8 @@ def test_dsa_bitwise_e4m3_multitg_topk_mxfp8_act_round_and_gdp_prefill_routing(
 
     with (
         patch.object(nemochonk_gdp, "_kernel_gdp_householder_h3", side_effect=_stub_gdp("decode")),
-        patch.object(nemochonk_gdp, "_kernel_gdp_householder_h3_prefill", side_effect=_stub_gdp("prefill")),
+        patch.object(nemochonk_gdp, "_kernel_gdp_token_keys", side_effect=_stub_gdp("keys")),
+        patch.object(nemochonk_gdp, "_kernel_gdp_recurrence", side_effect=_stub_gdp("prompt")),
     ):
         nemochonk_gdp.reset_route_counters()
         s0 = mx.zeros((1, 4, 16, 128), dtype=mx.float32)
@@ -1927,8 +1917,8 @@ def test_dsa_bitwise_e4m3_multitg_topk_mxfp8_act_round_and_gdp_prefill_routing(
                 mx.ones((1, T_step, 4, 3), dtype=mx.float32),
                 capture_snapshots=False,
             )
-        assert gdp_routes == ["decode", "decode", "decode", "prefill", "prefill"]
-        assert nemochonk_gdp.route_counters()["gdp_householder_h3_prefill"] == 2
+        assert gdp_routes == ["decode", "decode", "decode", "keys", "prompt", "keys", "prompt"]
+        assert nemochonk_gdp.route_counters()["gdp_recurrence"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -2489,8 +2479,8 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
         assert d_on != d_off, f"Profile digest failed to isolate MXFP8_ACT_ROUND in {mode_name}"
     monkeypatch.delenv("MTPLX_NEMOCHONK_MXFP8_ACT_ROUND", raising=False)
 
-    # 2. MoE GPU default routes T<=32 to the row kernels. Wider batches take the CSR panel with tensor
-    #    units and the row kernels, 32 rows at a time, without them (0 gather_qmm spill!).
+    # 2. MoE GPU default routes T<=32 to the row kernels. Wider batches are sorted by expert on every Mac
+    #    (0 gather_qmm spill!).
     routed_moe: list[str] = []
     with (
         patch.object(nemochonk_moe.mx, "default_device", return_value=mx.gpu),
@@ -2500,22 +2490,19 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
             "moe_build_paired_worklist",
             side_effect=lambda ids: (mx.zeros((1,), mx.int32),) * 4,
         ),
+        patch.object(nemochonk_moe, "moe_prompt_plan", side_effect=lambda ids, E: None),
         patch.object(
             nemochonk_moe,
-            "moe_build_csr_gpu",
-            side_effect=lambda ids, E: (mx.zeros((1,), mx.int32), mx.zeros((E + 1,), mx.int32)),
-        ),
-        patch.object(
-            nemochonk_moe,
-            "moe_build_panel_tiles",
-            side_effect=lambda *a, **kw: (mx.zeros((1,), mx.int32), mx.zeros((1,), mx.int32)),
+            "moe_prompt_experts",
+            side_effect=lambda z, *a, **kw: (
+                routed_moe.append("sorted") or mx.zeros((int(z.shape[0]) * 2, 32), dtype=z.dtype)
+            ),
         ),
         patch.object(
             nemochonk_moe,
             "moe_mxfp4_up_act",
             side_effect=lambda z, *a, **kw: (
-                routed_moe.append("panel" if kw.get("force_panel") else "paired")
-                or mx.zeros((int(z.shape[0]), 2, 32), dtype=z.dtype)
+                routed_moe.append("paired") or mx.zeros((int(z.shape[0]), 2, 32), dtype=z.dtype)
             ),
         ),
         patch.object(
@@ -2542,19 +2529,17 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
             mx.full((4, 2), 0.5, dtype=mx.float32),
             nw,
         )
-        for tensor_units in (True, False):
-            nemochonk_moe.moe_mxfp4_latent_forward(
-                mx.zeros((64, 32), dtype=mx.bfloat16),
-                w_dummy,
-                s_dummy,
-                w_dummy,
-                s_dummy,
-                mx.zeros((64, 2), dtype=mx.int32),
-                mx.full((64, 2), 0.5, dtype=mx.float32),
-                nw,
-                use_mpp=tensor_units,
-            )
-    assert routed_moe == ["paired", "panel", "paired", "paired"]
+        nemochonk_moe.moe_mxfp4_latent_forward(
+            mx.zeros((64, 32), dtype=mx.bfloat16),
+            w_dummy,
+            s_dummy,
+            w_dummy,
+            s_dummy,
+            mx.zeros((64, 2), dtype=mx.int32),
+            mx.full((64, 2), 0.5, dtype=mx.float32),
+            nw,
+        )
+    assert routed_moe == ["paired", "sorted"]
 
     # 3. LM-head auto-tiling keeps non-NAX BF16 on exact direct FP32 GEMV while tiling FP16 & NAX BF16.
     lm_routes: list[str] = []
@@ -2583,7 +2568,7 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
                 assert route(12, 512, mx.bfloat16) == "decode"
                 assert route(6, 8192, mx.bfloat16) == ("tiled" if tensor_units else "decode")
 
-    # 4. MTP 4,241-token Nano prefill runs in exactly 3 chunks [2048, 2048, 145] with exact 4,240 MTP history!
+    # 4. MTP 4,241-token Nano prefill runs in exactly 2 chunks [2048, 2193] with exact 4,240 MTP history!
     chunk_lens: list[int] = []
     hist_tokens_seen: list[int] = []
     emit_flags: list[bool] = []
@@ -2620,8 +2605,9 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
                 prefill_chunk_size=2048,
             )
         )
-    assert chunk_lens == [2048, 2048, 145]
-    assert emit_flags == [False, False, True]
+    # The 145 left over join the last step: a pass of their own would read nearly every expert again.
+    assert chunk_lens == [2048, 2193]
+    assert emit_flags == [False, True]
     assert hist_tokens_seen == prompt_4241[1:]
     assert tuple(logits_out.shape) == (1, 16)
     assert tuple(hidden_out.shape) == (1, 1, 1)

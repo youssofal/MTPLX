@@ -83,7 +83,7 @@ from mtplx.a3b_mtp_batch import (
 from mtplx.adaptive import AdaptiveDepthPolicy, ExpectedValueDepthPolicy
 from mtplx.attention_context import attention_phase
 from mtplx.cache_state import snapshot_cache
-from mtplx.token_ids import as_token_tuple
+from mtplx.token_ids import as_token_list, as_token_tuple
 from mtplx.one_copy import (
     anchor_nbytes as one_copy_anchor_nbytes,
     one_copy_runtime,
@@ -121,6 +121,7 @@ from mtplx.batching import BatchSchedulerConfig, SchedulerMode, SchedulerPreset
 from mtplx.chat_encode_cache import (
     GLOBAL_CHAT_ENCODE_CACHE,
     GLOBAL_CHAT_SEGMENT_MEMO,
+    TurnTextMemo,
     ChatEncodeCache,
     ChatSegmentEncodeMemo,
 )
@@ -9561,6 +9562,45 @@ def _decodable_ids(state: Any, token_ids: Sequence[int]) -> list[int]:
     return unkeyed_ids(token_ids, int(pad_id))
 
 
+_TURN_TEXT_MEMOS: "weakref.WeakKeyDictionary[Any, TurnTextMemo | None]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _turn_text_memo(tokenizer: Any) -> TurnTextMemo | None:
+    """The tokenizer's memo of decoded turns; None when it does not decode
+    byte by byte or has no single token that closes a turn."""
+
+    try:
+        return _TURN_TEXT_MEMOS[tokenizer]
+    except KeyError:
+        pass
+    except TypeError:
+        return None
+    close_id = None
+    tekken = tekken_v15_tokenizer(tokenizer)
+    rust = _chat_rust_tokenizer(tokenizer)
+    if tekken is not None:
+        close_id = tekken.eos_token_id
+    elif rust is not None and type(rust.decoder).__name__ == "ByteLevel":
+        close_id = rust.token_to_id(_COMMITTED_TURN_CLOSE)
+    memo = None if close_id is None else TurnTextMemo(close_id)
+    _TURN_TEXT_MEMOS[tokenizer] = memo
+    return memo
+
+
+def _committed_stream_text(state: Any, token_ids: Sequence[int]) -> str:
+    """The text of a committed stream; see ``_decodable_ids``."""
+
+    tokenizer = state.runtime.tokenizer
+
+    def decode(ids: Sequence[int]) -> str:
+        return tokenizer.decode(_decodable_ids(state, ids))
+
+    memo = _turn_text_memo(tokenizer)
+    return decode(token_ids) if memo is None else memo.text(token_ids, decode)
+
+
 def _vision_session_frontier_enabled() -> bool:
     """Image turns advance their session's committed stream (in the keyed
     view, see ``_session_frontier_ids``) only while both vision session
@@ -9589,7 +9629,7 @@ def _session_frontier_ids(token_ids: Sequence[int], splice: Any) -> list[int] | 
     session switch is off.
     """
 
-    ids = list(map(int, token_ids))
+    ids = as_token_list(token_ids)
     if splice is None:
         return ids
     if not _vision_session_frontier_enabled():
@@ -17364,6 +17404,28 @@ def _compact_threshold_chars(env_name: str, legacy_default: int) -> int | None:
     return None
 
 
+def _tool_results_may_be_compacted() -> bool:
+    """Whether any content compactor can run (see _compact_threshold_chars).
+
+    In the default posture none can: no tool result changes, so the
+    transcript pass does not have to parse every old call and result to find
+    out, on every request of a long chat.
+    """
+    mode = _agent_rewrites_mode()
+    return mode == "on" or (
+        mode == "default"
+        and any(
+            _env_int_optional(name) is not None
+            for name in (
+                "MTPLX_TOOL_RESULT_COMPACT_THRESHOLD_CHARS",
+                "MTPLX_ACTIVE_TOOL_RESULT_COMPACT_THRESHOLD_CHARS",
+                "MTPLX_ACTIVE_READ_COMPACT_THRESHOLD_CHARS",
+                "MTPLX_ACTIVE_READ_INSPECTION_COMPACT_THRESHOLD_CHARS",
+            )
+        )
+    )
+
+
 def _repeated_timeout_compaction_enabled() -> bool:
     return _agent_steering_enabled()
 
@@ -18778,6 +18840,8 @@ def _canonicalize_agent_transcript(
         )
     if tools_active:
         source_messages = canonical
+        steering = _agent_steering_enabled()
+        may_compact = _tool_results_may_be_compacted()
         # OpenCode can feed back very large grep/read results. Old raw outputs
         # punish every follow-up, while huge current full-file reads punish
         # multi-tool exploration loops before a final answer exists. Keep
@@ -18790,7 +18854,7 @@ def _canonicalize_agent_transcript(
             _last_user_text(source_messages)
         )
         tool_calls_by_id: dict[str, tuple[str, str, str]] = {}
-        for message in source_messages:
+        for message in source_messages if may_compact else ():
             if str(message.role).lower() != "assistant" or not message.tool_calls:
                 continue
             for tool_call in message.tool_calls:
@@ -18824,7 +18888,9 @@ def _canonicalize_agent_transcript(
         # and use fixed budgets; only the active zone (>= latest assistant
         # step) may use the per-request classification and count-scaled
         # budgets, because it re-prefills anyway.
-        segment_inspection = _segment_inspection_flags(source_messages)
+        segment_inspection = (
+            _segment_inspection_flags(source_messages) if may_compact else []
+        )
         canonical = []
         for index, message in enumerate(source_messages):
             role = str(message.role).lower()
@@ -18836,7 +18902,7 @@ def _canonicalize_agent_transcript(
                 if _message_declares_aborted_assistant_turn(message):
                     stats.skipped_aborted_assistant_messages += 1
                     continue
-                if _agent_steering_enabled() and _looks_like_orphan_chitchat_assistant_turn(
+                if steering and _looks_like_orphan_chitchat_assistant_turn(
                     source_messages, index
                 ):
                     stats.skipped_orphan_chitchat_assistant_messages += 1
@@ -18849,15 +18915,12 @@ def _canonicalize_agent_transcript(
                         # (#282); the managed-client strip flag (OpenCode)
                         # keeps its tuned lane behavior in every mode.
                         (
-                            (
-                                _agent_steering_enabled()
-                                and segment_inspection[index]
-                            )
+                            (steering and segment_inspection[index])
                             or strip_tool_call_preamble_text
                         )
                         if historical
                         else (
-                            (_agent_steering_enabled() and inspection_request)
+                            (steering and inspection_request)
                             or strip_tool_call_preamble_text
                         )
                     )
@@ -18866,7 +18929,7 @@ def _canonicalize_agent_transcript(
                     stats.stripped_tool_preamble_chars += len(content)
                     message = _copy_chat_message(message, content="")
                     content = ""
-                if not message.tool_calls and _agent_steering_enabled():
+                if not message.tool_calls and steering:
                     # Content-heuristic assistant drops are legacy rewrites
                     # (#282): a client-authored message is never discarded on
                     # a text sniff unless MTPLX_AGENT_REWRITES=on.
@@ -18883,7 +18946,7 @@ def _canonicalize_agent_transcript(
                         stats.skipped_stalled_agent_preamble_messages += 1
                         stats.skipped_stalled_agent_preamble_chars += len(content)
                         continue
-            if role == "tool":
+            if role == "tool" and may_compact:
                 text = _content_to_text(message.content)
                 tool_call_id = str(
                     message.tool_call_id
@@ -19535,8 +19598,8 @@ def _splice_committed_token_ids(
     from mtplx.token_prefix import common_run_len
     from mtplx.vision.splice import is_image_key
 
-    prompt = list(map(int, prompt_ids))
-    stream = list(map(int, committed))
+    prompt = as_token_list(prompt_ids)
+    stream = as_token_list(committed)
     receipt: dict[str, Any] = {"spans": 0, "tokens_in": 0, "tokens_out": 0}
     if not prompt or not stream:
         if include_stopped_reason:
@@ -19561,7 +19624,8 @@ def _splice_committed_token_ids(
             return None
         return text
 
-    out: list[int] = prompt[:common]
+    out = as_token_list(prompt)
+    del out[common:]
     p = common
     c = common
     spans = 0
@@ -20119,7 +20183,7 @@ def _maybe_canonicalize_committed_reasoning(
         session = sessions.peek(session_id)
     except Exception:
         return None
-    committed = tuple(getattr(session, "committed_token_ids", ()) or ()) if session is not None else ()
+    committed = as_token_tuple(getattr(session, "committed_token_ids", ()) or ())
     committed_source = "session"
     compare_ids: list[int] | None = None
     shared_others: list[tuple[int, ...]] = []
@@ -20317,9 +20381,7 @@ def _maybe_canonicalize_committed_reasoning(
         _record(request_observability)
         return spliced
     try:
-        committed_text = state.runtime.tokenizer.decode(
-            _decodable_ids(state, committed)
-        )
+        committed_text = _committed_stream_text(state, committed)
     except Exception:
         return None
     committed_turns = _committed_assistant_turns(
@@ -21554,8 +21616,14 @@ def _encode_messages(
         _extract_qwen4_model_type_from_obj(qwen4_model_type)
         or _extract_qwen4_model_type_from_obj(getattr(tokenizer, "qwen4_model_type", None))
     )
+    # The Qwen4 and Mistral encoders keep their last prompts themselves
+    # (PieceMemo): writing and hashing the whole request to look it up here
+    # costs more than they need for a prompt they have just seen.
+    encoder_remembers = (
+        resolved_qwen4_mt is not None or tekken_v15_tokenizer(tokenizer) is not None
+    )
     with _chat_encode_snapshot(tokenizer) as snapshot:
-        if not GLOBAL_CHAT_ENCODE_CACHE.enabled():
+        if encoder_remembers or not GLOBAL_CHAT_ENCODE_CACHE.enabled():
             return _encode_messages_uncached(
                 tokenizer,
                 messages,
@@ -21777,17 +21845,14 @@ def _encode_messages_uncached(
                         leading_sys += 1
                     else:
                         break
-                im_starts = [
-                    pos for pos, tid in enumerate(encoded_q4.token_ids) if tid == im_start_id
-                ]
-                boundary_idx = 1 + leading_sys
-                if boundary_idx < len(im_starts):
-                    template_observability["system_prefix_tokens"] = int(
-                        im_starts[boundary_idx]
-                    )
-            except Exception:
+                # The turn after them; the first turn starts the prompt.
+                boundary = -1
+                for _turn in range(2 + leading_sys):
+                    boundary = encoded_q4.token_ids.index(im_start_id, boundary + 1)
+                template_observability["system_prefix_tokens"] = boundary
+            except ValueError:
                 pass
-        return list(encoded_q4.token_ids)
+        return encoded_q4.token_ids
 
     tekken = tekken_v15_tokenizer(tokenizer)
     if tekken is not None:
@@ -23016,6 +23081,16 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     except Exception:
         pass
     try:
+        # M1 and M2: a class of product this GPU refused is read once per row in every check of this request.
+        from ..kernels.one_read_rows import report as _one_read_rows
+
+        if one_read := _one_read_rows():
+            record["one_read_rows"] = one_read
+            if refused := len(one_read["refused"]):
+                record["decline_counters"] = {**(record.get("decline_counters") or {}), "one_read_rows_refused": refused}
+    except Exception:
+        pass
+    try:
         # Prefill kernel routes: prefer the generation's exact per-request delta
         # when supplied so concurrent cancellations cannot steal another
         # request's GDN calls. For partial cancel/error rows lacking a delta,
@@ -23196,6 +23271,11 @@ def _append_request_log_line(record: dict[str, Any], path: str | None) -> None:
 
 
 def _json_safe(value: Any) -> Any:
+    kind = type(value)
+    if kind is str or kind is int or kind is bool or value is None:
+        # Nearly every value of a receipt, and it is walked three times
+        # before an answer's last frame.
+        return value
     if is_dataclass(value):
         return _json_safe(asdict(value))
     if isinstance(value, dict):
@@ -37068,9 +37148,10 @@ def _qwen4_model_and_lm_for_state(state: Any) -> tuple[Any | None, Any | None]:
 class _Qwen4ConcurrencyGate:
     """Zero-poll ``threading.Condition`` gate separating solo ``B=1`` from concurrent ``B>=2``.
 
-    * A lone request waits at most ``MTPLX_QWEN4_COHORT_WAIT_MS`` (default 8 ms)
-      and, if no peer arrives, returns ``False`` so it stays on the 100%
-      untouched single-stream fast path (``CompiledVerifyBank`` + ``ReplaySite``).
+    * A lone request returns ``False`` at once and stays on the 100% untouched
+      single-stream fast path (``CompiledVerifyBank`` + ``ReplaySite``). When
+      another request has reached the server but not this gate, it waits at most
+      ``MTPLX_QWEN4_COHORT_WAIT_MS`` (default 8 ms) for it.
     * When a 2nd..Nth request arrives (or joins mid-flight while a V3 batch is
       already active), ``notify_all()`` wakes waiting peers in <0.1 ms and routes
       the cohort into ``V3ServerSchedulerAdapter`` + ``Qwen4ConcurrentBatchCoordinator``.
@@ -37170,6 +37251,14 @@ class _Qwen4ConcurrencyGate:
                 self.active_v3 += 1
                 self._cond.notify_all()
                 return True
+            if (
+                getattr(state, "_http_active_generation_requests", None) is not None
+                and not _has_peer()
+            ):
+                # The server counts every request from its HTTP arrival, before
+                # its body is read: nobody is on the way, so a lone agent does
+                # not spend the cohort wait on every turn.
+                return False
             self.waiting += 1
             try:
                 if wait_s > 0.0:
@@ -46934,17 +47023,28 @@ def _session_keep_live_refs_for_request(
     )
 
 
+# Reading fewer tokens again costs no more than the copy.
+_SHORT_CHAT_PROMPT_TOKENS = 64
+
+
 def _commit_prompt_prefix_for_request(
     state: Any,
     *,
     prompt_ids: list[int],
     tools_active: bool,
     keyed_dense_vision: bool = False,
+    thinking_leaves_history: bool = False,
 ) -> bool:
     if tools_active:
         return True
     if not prompt_ids:
         return False
+    if thinking_leaves_history and len(prompt_ids) >= _SHORT_CHAT_PROMPT_TOKENS:
+        # The next turn is written without this answer's thinking, so it leaves
+        # the stored text where this prompt ends: only the prompt's own copy
+        # serves it. Under 512 tokens none was kept, and a short chat read
+        # itself from the first word again at every turn.
+        return True
     tier = getattr(state, "session_bank_cold_tier", None)
     if tier is not None and bool(getattr(tier, "enabled", False)):
         min_prefix_tokens = int(getattr(tier, "min_prefix_tokens", 512) or 512)
@@ -50612,9 +50712,7 @@ def _history_ids_for_postcommit(
         and _transcript_dropped_assistant_turns(postcommit_transcript_stats) == 0
     ):
         try:
-            committed_text = state.runtime.tokenizer.decode(
-                _decodable_ids(state, committed_stream_ids)
-            )
+            committed_text = _committed_stream_text(state, committed_stream_ids)
         except Exception:
             committed_text = ""
         if committed_text:
@@ -50632,8 +50730,8 @@ def _history_ids_for_postcommit(
             # turn it holds: backfill empty ordinals from it.
             if session_committed_ids:
                 try:
-                    session_text = state.runtime.tokenizer.decode(
-                        _decodable_ids(state, session_committed_ids)
+                    session_text = _committed_stream_text(
+                        state, session_committed_ids
                     )
                 except Exception:
                     session_text = ""
@@ -50690,9 +50788,7 @@ def _history_ids_for_postcommit(
         # from the committed stream; the template keeps or drops it exactly
         # as it will for the next prompt, and earlier turns keep their echo.
         try:
-            committed_text = state.runtime.tokenizer.decode(
-                [int(token) for token in committed_stream_ids]
-            )
+            committed_text = _committed_stream_text(state, committed_stream_ids)
         except Exception:
             committed_text = ""
         committed_turns = (
@@ -56385,6 +56481,42 @@ def _v3_memory_stop_http_exception(
     )
 
 
+_GROUP_REFUSAL_RETRY = {
+    "exceeds_total_budget": "never_at_this_limit",
+    "zero_admission_budget": "never_at_this_limit",
+    "live_memory_pressure": "after_other_apps_free_memory",
+}
+
+
+def _group_admission_refusal(refusal: Exception, prompt_tokens: int) -> HTTPException:
+    """The group scheduler's refusal, told like the single-stream admission's:
+    what does not fit, and whether waiting helps."""
+
+    detail: dict[str, Any] = {"error": "v3_scheduler_admission_refused", "message": str(refusal)}
+    reason = str(getattr(refusal, "reason", "") or "zero_admission_budget")
+    when = _GROUP_REFUSAL_RETRY.get(reason)
+    if when is not None:  # not a shutdown
+        told = getattr(refusal, "refusal", None)
+        numbers = getattr(refusal, "detail", None) or (told.to_dict() if told is not None else {})
+        need = int(numbers.get("required_bytes") or 0)
+        room = int(numbers.get("remaining_budget_bytes") or 0)
+        detail["code"] = "insufficient_memory"
+        detail["message"] = (
+            f"insufficient memory: this conversation ({prompt_tokens} tokens) needs "
+            f"{_gib_text(need)} beside the model, and there is room for {_gib_text(room)}. "
+            f"{_RETRY_SENTENCES[when]}"
+        )
+        detail["memory"] = {
+            "refusal_reason": reason,
+            "retry_when": when,
+            "retry_can_succeed": when != "never_at_this_limit",
+            "prompt_tokens": int(prompt_tokens),
+            "projected_bytes_after": need,
+            "limit_bytes": room,
+        }
+    return HTTPException(status_code=507, detail=detail)
+
+
 def _run_v3_scheduler_generation_dispatched(
     state: ServerState,
     prompt_ids: list[int],
@@ -56496,13 +56628,7 @@ def _run_v3_scheduler_generation_dispatched(
     try:
         fut = adapter.submit_request(spec)
     except (ZeroBudgetRefusalError, V3AdmissionRefusalError) as refusal_exc:
-        raise HTTPException(
-            status_code=507,
-            detail={
-                "error": "v3_scheduler_admission_refused",
-                "message": str(refusal_exc),
-            },
-        ) from refusal_exc
+        raise _group_admission_refusal(refusal_exc, len(prompt_ids)) from refusal_exc
 
     def _release_cancelled_v3_slot() -> None:
         """Schedule owner-thread drain of cancelled/failed slot KV/MTP state (zero cross-thread MLX)."""
@@ -56631,13 +56757,7 @@ def _run_v3_scheduler_generation_dispatched(
         _release_cancelled_v3_slot()
         raise
     except (ZeroBudgetRefusalError, V3AdmissionRefusalError) as refusal_exc:
-        raise HTTPException(
-            status_code=507,
-            detail={
-                "error": "v3_scheduler_admission_refused",
-                "message": str(refusal_exc),
-            },
-        ) from refusal_exc
+        raise _group_admission_refusal(refusal_exc, len(prompt_ids)) from refusal_exc
     except RuntimeError as rt_exc:
         if "cancelled" in str(rt_exc).lower():
             _release_cancelled_v3_slot()
@@ -59302,6 +59422,26 @@ def _prewarm_qwen4_draft_for_state(
     )
 
 
+def _idle_generation(
+    state: Any, prompt_ids: list[int], *, max_tokens: int | None, chunk: int, seed: int = 0, vision_splice: Any = None
+) -> dict[str, Any]:
+    """An answer nobody asked for: it ends when a request arrives and is stored nowhere."""
+
+    return _run_generation(
+        state,
+        prompt_ids,
+        max_tokens=max_tokens,
+        temperature=state.args.temperature,
+        top_p=state.args.top_p,
+        top_k=state.args.top_k,
+        seed=int(seed),
+        request_observability={"warmup": True, "warmup_background": True},
+        cancel_event=_ForegroundYield(state),
+        prefill_chunk_tokens=chunk,
+        vision_splice=vision_splice,
+    )
+
+
 class _BackgroundWarmup:
     """Silent post-ready warming plan executed on the idle model lane.
 
@@ -59338,6 +59478,8 @@ class _BackgroundWarmup:
             if self.steps and _server_vision_spec(state) is not None:
                 # Its rounds run the same programs. What is new to it is the picture tower.
                 self.steps.append({**self.steps[0], "kind": "picture"})
+            if self.steps and status_host.get("first_size_proved"):  # before the ready line
+                self.steps[0]["state"] = "ok"
         self.steps += [
             {"kind": "lane", "name": s.name, "state": "pending", "elapsed_s": 0.0, "yields": 0}
             for s in _rehearsal.STEPS
@@ -59469,6 +59611,8 @@ class _BackgroundWarmup:
             self._publish()
 
     def _run_step_inner(self, index: int) -> None:
+        while index < len(self.steps) and self.steps[index]["state"] == "ok":
+            index += 1
         if index >= len(self.steps):
             self._finish()
             return
@@ -59616,8 +59760,13 @@ class _BackgroundWarmup:
         # As long as a chat gets before it opens on the next size.
         rows = int(step["rows"])
         with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1100)) as rehearsal:
-            generated = self._generate(prompt, max_tokens=None, vision_splice=splice)
+            generated = _idle_generation(
+                self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice
+            )
         step["rounds"] = (generated.get("stats") or {}).get("verify_calls")
+        if rehearsal.context and not rehearsal.held:
+            step["error"] = "this model's memory cannot be laid out for a longer chat"
+            return False
         return rehearsal.walk is not None and rehearsal.walk.proved
 
     # Warming prefills must yield to real traffic quickly: the
@@ -59658,21 +59807,8 @@ class _BackgroundWarmup:
             if max_tokens is None
             else int(max_tokens)
         )
-        return self._generate(prompt_ids, max_tokens=ladder_max_tokens, seed=seed)
-
-    def _generate(self, prompt_ids: list[int], *, max_tokens: int | None, seed: int = 0, **more: Any) -> dict[str, Any]:
-        return _run_generation(
-            self.state,
-            prompt_ids,
-            max_tokens=max_tokens,
-            temperature=self.state.args.temperature,
-            top_p=self.state.args.top_p,
-            top_k=self.state.args.top_k,
-            seed=int(seed),
-            request_observability={"warmup": True, "warmup_background": True},
-            cancel_event=_ForegroundYield(self.state),
-            prefill_chunk_tokens=self._warmup_prefill_chunk_tokens(),
-            **more,
+        return _idle_generation(
+            self.state, prompt_ids, max_tokens=ladder_max_tokens, chunk=self._warmup_prefill_chunk_tokens(), seed=seed
         )
 
     def _finish(self, abandoned: bool = False) -> None:
@@ -59790,8 +59926,10 @@ def _prewarm_gqa_packed_pipelines() -> bool:
         return False
 
 
-#: What the sixteen-token warm-up takes on an M5 Max; a start does not get longer.
-START_REHEARSAL_S = 0.6
+#: Enough to prove what a first answer runs on, so that a message sent the moment the
+#: server is ready finds it (1.6 s on an M5 Max). The first start after an update builds its
+#: kernels too: it stops here and goes on while idle.
+START_REHEARSAL_S = 2.0
 
 
 def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
@@ -59814,10 +59952,10 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         rehearse = _rehearsal_sizes(state) is not None
 
         def warm() -> dict[str, Any]:
-            # The same second of work either way: with the block drafter it goes into the
-            # programs a first answer runs on, and the idle server proves the rest.
+            # With the block drafter and on Nano the work goes into the programs a first
+            # answer runs on; the idle server proves the rest.
             with _rehearsal.rehearsing(0, seconds=START_REHEARSAL_S) if rehearse else nullcontext() as guard:
-                return _run_generation(
+                made = _run_generation(
                     state,
                     prompt_ids,
                     max_tokens=None if rehearse else warmup_tokens,
@@ -59828,6 +59966,8 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                     request_observability={"warmup": True},
                     cancel_event=guard,
                 )
+            status["first_size_proved"] = bool(rehearse and guard.walk is not None and guard.walk.proved)
+            return made
 
         generated = _submit_foreground_model_work(state, warm, batch_key="startup.warmup").result()
     except BaseException as exc:
@@ -68976,6 +69116,8 @@ def create_app(state: ServerState) -> FastAPI:
                     and request_generation_mode == "mtp"
                     and getattr(vision_splice, "dense_mrope", None) is not None
                 ),
+                # Qwen4 writes its stored thinking back into the history.
+                thinking_leaves_history=bool(thinking_enabled) and not _is_qwen4_state(state),
             )
         )
         if session_source == "claude_code_auxiliary" and not read_only_force_answer_contract_active:
@@ -71138,14 +71280,14 @@ def create_app(state: ServerState) -> FastAPI:
                                         generated.get(_CANONICAL_PROMPT_IDS_KEY)
                                         or prompt_ids
                                     )
-                                    stream_committed_stream = [
-                                        int(token)
-                                        for token in stream_canonical_prompt_ids
-                                    ] + [
-                                        int(token)
-                                        for token in (generated.get("tokens") or [])
-                                    ]
                                     if bool(commit_state.get("retokenize_inline")):
+                                        stream_committed_stream = [
+                                            int(token)
+                                            for token in (
+                                                *stream_canonical_prompt_ids,
+                                                *(generated.get("tokens") or []),
+                                            )
+                                        ]
                                         postcommit = _submit_foreground_model_work(
                                             state,
                                             lambda: _store_retokenized_history_snapshot(

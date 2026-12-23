@@ -1953,8 +1953,11 @@ public final class DaemonSupervisor: @unchecked Sendable {
                         )
                     }
                 }
+                // `max_requested` false: the engine could not take the fans
+                // and went on without them. No ramp is coming to wait for.
                 if requireActualFanRamp,
-                   health.thermal?.actualRampVerified != true {
+                   health.thermal?.actualRampVerified != true,
+                   health.thermal?.maxRequested != false {
                     // A healthy daemon is never held hostage to a fan
                     // receipt. The full health budget exists for slow model
                     // loads; inheriting it here wedged model swaps for the

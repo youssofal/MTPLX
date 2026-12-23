@@ -658,7 +658,8 @@ class Engine {
 
   // Commits `buffer` and sleeps until it completes or `bound_ns` passes.
   bool commit_and_wait(id<MTLCommandBuffer> buffer, uint64_t bound_ns);
-  uint64_t wait_bound(const Program& program) const;
+  // `patient`: kPatientStepWaitFloorNs in place of an untouched default floor.
+  uint64_t wait_bound(const Program& program, bool patient = false) const;
   void abandon(
       id<MTLCommandBuffer> buffer,
       Program& program,

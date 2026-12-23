@@ -2136,7 +2136,8 @@ std::string Engine::lead(
   Lead next;
   RunStats& stats = next.flight.stats;
   if (failure.empty()) {
-    next.flight.bound = wait_bound(*program);
+    // Another program can hold the GPU for seconds: a round waits for it, it does not fail.
+    next.flight.bound = wait_bound(*program, true);
     stats.prepare_ns = now_ns() - wall_start;
     stats.grown = grown_now_;
     stats.grown_bytes = grown_now_bytes_;
@@ -2481,11 +2482,7 @@ std::string Engine::run(
   if (!failure.empty() && failure.rfind("failed:", 0) != 0) {
     return failure;  // nothing was touched
   }
-  const uint64_t base_bound = wait_bound(program);
-  const uint64_t bound =
-      (options.patient_default_floor && wait_floor_ns_ == kDefaultWaitFloorNs)
-          ? std::max(base_bound, kPatientStepWaitFloorNs)
-          : base_bound;
+  const uint64_t bound = wait_bound(program, options.patient_default_floor);
   id<MTLCommandBuffer> timed_out = nil;
   std::shared_ptr<FlightRetention> timed_out_retention;
   stats.prepare_ns = now_ns() - wall_start;
@@ -2875,8 +2872,10 @@ bool Engine::commit_and_wait(id<MTLCommandBuffer> buffer, uint64_t bound_ns) {
   return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)bound_ns)) == 0;
 }
 
-uint64_t Engine::wait_bound(const Program& program) const {
-  const uint64_t bound = std::max(wait_floor_ns_, 50 * program.best_gpu_ns);
+uint64_t Engine::wait_bound(const Program& program, bool patient) const {
+  const bool raised = patient && wait_floor_ns_ == kDefaultWaitFloorNs;
+  const uint64_t bound =
+      std::max(raised ? kPatientStepWaitFloorNs : wait_floor_ns_, 50 * program.best_gpu_ns);
   return program.gates.empty() ? bound : std::max(bound, kDiskWaitFloorNs);
 }
 

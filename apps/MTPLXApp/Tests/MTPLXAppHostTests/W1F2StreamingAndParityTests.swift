@@ -1366,11 +1366,8 @@ final class W1F2StreamingAndParityTests: XCTestCase {
             let expectedFlag = mode == .overdrive ? MTPLXFanMode.max.rawValue : mode.rawValue
             XCTAssertEqual(flag("--fan-mode", in: command.arguments), expectedFlag)
             XCTAssertFalse(command.arguments.contains("--overdrive"), mode.rawValue)
-            XCTAssertEqual(
-                command.arguments.contains("--require-max-fans"),
-                MTPLXCommandBuilder.fanModePinsMaxFans(mode),
-                mode.rawValue
-            )
+            // The app never asks the engine to refuse a start over fans.
+            XCTAssertFalse(command.arguments.contains("--require-max-fans"), mode.rawValue)
         }
     }
 }

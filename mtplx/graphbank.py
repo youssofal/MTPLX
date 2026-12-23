@@ -5458,6 +5458,7 @@ class CompiledVerifyBank:
                 first_output=2 + self._capture_leaf_count(),
             ),
             lead=lead,
+            own_copies=True,
         )
 
     def _generic_native_site(self):
@@ -7904,7 +7905,7 @@ class CompiledVerifyBank:
                 count += 1
             elif type(entry).__name__ == "NemoChonkDSACache":
                 if getattr(entry, "tensor_offset_active", False):
-                    entry.demote_tensor_offset()
+                    entry.demote_tensor_offset(compact=compact)
                     count += 1
             elif type(entry).__name__ == "NemoChonkGDPCache":
                 entry.commit_rollback_window()

@@ -45,6 +45,15 @@ def test_a_walk_proves_copied_rounds_and_the_draft_after_each():
     assert order[:8] == [(None, 3)] * 4 + [(3, 3)] * 4
 
 
+def test_a_walk_leaves_the_last_round_of_a_capped_answer_for_last():
+    """A width that is drafted is not walked as a copied one too: both ask for the same check."""
+    walk, order = _walk((3, 2), copied=range(2, 7))
+    assert walk.proved and walk.drafted == (3, 2)
+    copied = {*((3, w) for w in (4, 5, 6)), *((w, 3) for w in (4, 5, 6))}
+    assert set(order) == {(None, 3), (3, 3), *copied, (3, 2), (2, 3), (2, 2), (None, 2)}
+    assert max(map(order.index, copied)) < order.index((3, 2))
+
+
 def test_a_walk_gives_up_on_a_round_the_engine_refuses():
     walk, order = _walk((8, 4), compiled_after=99)
     assert not walk.proved and len(walk.unproved) == 6
@@ -54,6 +63,8 @@ def test_a_walk_gives_up_on_a_round_the_engine_refuses():
 def test_a_walk_ends_when_its_time_is_up():
     walk = rehearsal.Walk((8, 4), until=0.0)
     assert walk.next() is None and not walk.proved
+    with rehearsal.rehearsing(0, seconds=0.0) as before_ready:
+        assert before_ready.held == 0 and before_ready.start((8, 4)).next() is None
 
 
 def test_only_the_thread_that_rehearses_sees_the_rehearsal():
@@ -117,7 +128,7 @@ def test_the_idle_server_rehearses_first_and_right_after_a_turn(monkeypatch):
         now = rehearsal.active()
         ran.append(None if now is None else now.context)
         if now is not None:
-            now.walk = SimpleNamespace(proved=True)
+            now.walk, now.held = SimpleNamespace(proved=True), now.context
         return {"tok_s": 1.0, "stats": {}}
 
     monkeypatch.setattr(server, "_run_generation", generate)
@@ -166,7 +177,7 @@ def test_a_chat_that_outgrows_the_prepared_sizes_gets_the_next_one(monkeypatch):
 
     def generate(state, prompt_ids, **kwargs):
         contexts.append(rehearsal.active().context)
-        rehearsal.active().walk = SimpleNamespace(proved=True)
+        rehearsal.active().walk, rehearsal.active().held = SimpleNamespace(proved=True), rehearsal.active().context
         return {"stats": {}}
 
     monkeypatch.setattr(server, "_run_generation", generate)
@@ -218,3 +229,57 @@ def test_a_rehearsal_prints_no_fallback_warning(caplog):
     assert not caplog.records
     say()
     assert len(caplog.records) == 1
+
+
+def test_a_rehearsal_that_could_not_lay_out_the_chat_says_so(monkeypatch):
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: 2048, (2048, 16384)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+
+    def generate(state, prompt_ids, **kwargs):
+        rehearsal.active().walk = SimpleNamespace(proved=True)
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    status = {}
+    server._BackgroundWarmup(make_state(scheduler), status, [1]).submit(0)
+    scheduler.drain()
+    short, long = status["background"]["steps"]
+    assert short["state"] == "ok" and long["state"] == "incomplete" and long["error"]
+
+
+def test_the_tokenizer_loads_beside_the_weights(monkeypatch, tmp_path):
+    import threading
+
+    from mtplx import runtime
+
+    where = []
+    monkeypatch.setattr(runtime, "_load_tokenizer_resilient",
+                        lambda path, config: where.append(threading.current_thread() is threading.main_thread()) or "tokenizer")
+    ours = runtime._tokenizer_beside_the_weights(tmp_path, {"model_type": "qwen4_moe"})
+    assert ours() == "tokenizer" and where == [False]
+    # A pack from elsewhere: a tokenizer that does not load is found before the weights are read.
+    assert runtime._tokenizer_beside_the_weights(tmp_path, {"model_type": "laguna"})() == "tokenizer" and where == [False, True]
+
+
+def test_what_the_start_proved_is_not_rehearsed_again(monkeypatch):
+    contexts = []
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: 2048, (2048, 16384)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+
+    def generate(state, prompt_ids, **kwargs):
+        now = rehearsal.active()
+        contexts.append(now.context)
+        now.walk, now.held = SimpleNamespace(proved=True), now.context
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    status = {"first_size_proved": True}
+    warming = server._BackgroundWarmup(make_state(scheduler), status, [1])
+    warming.submit(0)
+    scheduler.drain()
+    assert contexts == [14_336] and status["background"]["state"] == "done"
+    warming.follow(500)  # and a short chat does not ask for it either
+    scheduler.drain()
+    assert contexts == [14_336]

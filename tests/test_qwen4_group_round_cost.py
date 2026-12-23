@@ -121,63 +121,98 @@ def test_a_leaving_stream_keeps_room_for_its_tool_result():
         assert mx.array_equal(keys, mx.concatenate([banks[0][0].kv.keys, tail], axis=2))
 
 
-def test_only_a_shared_round_takes_the_matrix_unit_tile(monkeypatch) -> None:
-    from mtplx.kernels import nax_q8_matmul
+def test_only_shared_rounds_multiply_with_the_packed_codes(monkeypatch) -> None:
+    from mtplx.kernels import nax_codes
 
-    monkeypatch.setattr(nax_q8_matmul, "smode_enabled", lambda: True)
-    monkeypatch.setattr(nax_q8_matmul, "serves", lambda *a, **k: True)
-    monkeypatch.setattr(nax_q8_matmul, "nax_q8_matmul", lambda *a, **k: "tile")
-    shape = (2048, 4096, 64, mx.bfloat16)
-    monkeypatch.setattr(qwen4_qproduct, "_GROUP_TILE", {(8, *shape), (16, *shape)})
+    dtype, seen = mx.bfloat16, []
+    monkeypatch.setattr(nax_codes, "product", lambda x, w, s, b: seen.append(x.shape) or mx.zeros((x.shape[0], w.shape[0]), dtype=dtype))
+    monkeypatch.setattr(nax_codes, "PROVEN", {dtype})
 
-    def tile(rows: int, bits: int = 8):
-        side = mx.zeros((4096, 32), dtype=mx.bfloat16)
-        return qwen4_qproduct._maybe_nax_tile(
-            mx.zeros((rows, 2048), dtype=mx.bfloat16), mx.zeros((4096, 512), dtype=mx.uint32), side, side,
-            rows=rows, k=2048, n=4096, bits=bits, group_size=64, mode="affine",
-        )
+    def product(streams: int, rows: int, bits: int = 8, k: int = 2048):
+        side = mx.zeros((4096, k // 64), dtype=dtype)
+        return qwen4_qproduct.group_product(
+            mx.zeros((streams, rows, k), dtype=dtype), mx.zeros((4096, k * bits // 32), dtype=mx.uint32), side, side, bits=bits, group_size=64)
 
-    assert [tile(rows) for rows in (4, 8, 16, 24)] == [None] * 4  # one lossless stream keeps its kernels
+    assert product(4, 4) is None  # one lossless stream keeps its kernels, whatever it checks
     with qwen4_qproduct.group_round():
-        assert [tile(rows) for rows in (4, 8, 16, 24)] == [None, "tile", "tile", None]
-        assert tile(12) is None  # a size the proof at load did not pass
-        assert tile(8, bits=4) is None
-    assert tile(8) is None
+        assert product(4, 4).shape == (4, 4, 4096) and product(2, 4).shape == (2, 4, 4096)
+        assert product(3, 1) is None and product(5, 4) is None  # row counts the check at load does not cover
+        assert product(2, 4, bits=4) is None and product(2, 4, k=2048 + 64) is None
+        monkeypatch.setattr(nax_codes, "PROVEN", set())
+        assert product(4, 4) is None  # the check did not pass on this Mac
+    assert seen == [(16, 2048), (8, 2048)]
 
 
-def _quantized(k: int, n: int) -> SimpleNamespace:
-    w, s, b = mx.quantize((mx.random.normal((n, k), key=mx.random.key(3)) * 0.02).astype(mx.bfloat16), group_size=64, bits=8)
-    return SimpleNamespace(_qproduct_k=k, _qproduct_n=n, weight=w, scales=s, biases=b, group_size=64, bits=8)
+def test_only_a_shared_round_attends_on_the_matrix_units(monkeypatch) -> None:
+    from mtplx.kernels import qsa_group_attend
+
+    dtype = mx.bfloat16
+    q, pages = mx.zeros((2, 16, 3, 256), dtype=dtype), mx.zeros((4, 2, 256, 256), dtype=dtype)
+    table, listed, seen = mx.zeros((2, 16), dtype=mx.int32), mx.zeros((2, 3, 2052), dtype=mx.int32), mx.ones((2, 3, 2052), dtype=mx.bool_)
+    monkeypatch.setattr(qsa_group_attend, "attention", lambda *a: "matrix units")
+    monkeypatch.setattr(qsa_rows_attend, "paged_batched_scores", lambda *a, **k: mx.zeros((2, 2, 8, 3, 2052)))
+    monkeypatch.setattr(qsa_rows_attend, "paged_batched_values", lambda *a, **k: "row by row")
+    monkeypatch.setattr(qsa_group_attend, "PROVEN", {dtype})
+    attend = lambda: qsa_rows_attend.paged_batched_attention(q, pages, pages, table, listed, seen, 0.0625)
+    assert attend() == "row by row"  # one lossless stream
+    with qwen4_qproduct.group_round():
+        assert attend() == "matrix units"
+        monkeypatch.setattr(qsa_group_attend, "PROVEN", set())
+        assert attend() == "row by row"  # the check did not pass on this Mac
 
 
-def test_a_size_that_is_wrong_or_cannot_run_keeps_its_kernels(monkeypatch) -> None:
-    from mtplx.kernels import nax_q8_matmul
+@pytest.mark.parametrize("products, attention, served", [
+    (lambda *_: 0.002, lambda _: 0.002, {"group_products", "group_attention"}),
+    (lambda rows, *_: 0.02 if rows == 12 else 0.002, lambda _: 0.002, {"group_attention"}),
+    (lambda rows, *_: float("nan") if rows == 15 else 0.002, lambda _: float("nan"), set()),
+    (lambda *_: 0.002, lambda _: 1 // 0, {"group_products"}),
+])
+def test_a_group_kernel_that_is_wrong_or_cannot_run_is_named_and_not_used(tmp_path, monkeypatch, products, attention, served) -> None:
+    from mtplx.kernels import launch_cuts, nax_codes, qsa_group_attend
+    from mtplx.kernels.first_use import ProofCache
 
-    monkeypatch.setattr(nax_q8_matmul, "smode_enabled", lambda: True)
-    monkeypatch.setattr(nax_q8_matmul, "serves", lambda *a, **k: True)
-    monkeypatch.setattr(qwen4_qproduct, "_GROUP_TILE", set())
-
-    def product(x, w, s, b, *, group_size):
-        if w.shape[0] == 8192:
-            raise RuntimeError("no such pipeline")
-        y = mx.quantized_matmul(x.astype(mx.float32), w, s.astype(mx.float32), b.astype(mx.float32), group_size=group_size, bits=8)
-        return y * (1.02 if x.shape[0] == 12 else 1.0)
-
-    monkeypatch.setattr(nax_q8_matmul, "nax_q8_matmul", product)
-    report = qwen4_qproduct.prove_group_tile([_quantized(2048, 4096), _quantized(2048, 8192)])
-    assert {key[0] for key in qwen4_qproduct._GROUP_TILE} == {6, 8, 9, 10, 14, 15, 16}
-    assert set(report["refused"]) == {"12 rows of 2048x4096", "2048x8192"}
+    for kernel, error in ((nax_codes, products), (qsa_group_attend, attention)):
+        monkeypatch.setattr(kernel, "available", lambda: True)
+        monkeypatch.setattr(kernel, "PROVEN", set())
+        monkeypatch.setattr(kernel, "error", error)
+    monkeypatch.setattr(launch_cuts, "_DECLINED", {})
+    proofs = ProofCache({"this": "Mac"}, tmp_path)
+    report = qwen4_qproduct.install_group_kernels(mx.bfloat16, proofs)
+    assert {cut for cut, verdict in report.items() if "refused" not in verdict} == served
+    assert {k.CUT for k in (nax_codes, qsa_group_attend) if k.PROVEN == {mx.bfloat16}} == served
+    assert set(launch_cuts._DECLINED) == {"group_products", "group_attention"} - served  # health names it
+    assert proofs.checks == 2
 
 
-def test_the_tile_is_close_to_the_exact_product_on_this_gpu(monkeypatch) -> None:
-    from mtplx.kernels import nax_q8_matmul
+def test_a_group_kernel_is_checked_once_and_not_at_every_start(tmp_path, monkeypatch) -> None:
+    from mtplx.kernels import nax_codes, qsa_group_attend
+    from mtplx.kernels.first_use import ProofCache
 
-    if mx.default_device() == mx.cpu or not nax_q8_matmul.smode_enabled():
+    checks = []
+    for kernel in (nax_codes, qsa_group_attend):
+        monkeypatch.setattr(kernel, "available", lambda: True)
+        monkeypatch.setattr(kernel, "check", lambda dtype: checks.append(dtype) or (0.002, None))
+    for _start in range(3):
+        for kernel in (nax_codes, qsa_group_attend):
+            monkeypatch.setattr(kernel, "PROVEN", set())
+        report = qwen4_qproduct.install_group_kernels(mx.bfloat16, ProofCache({"this": "Mac"}, tmp_path))
+        assert report == {"group_products": {"error": 0.002}, "group_attention": {"error": 0.002}}
+        assert nax_codes.PROVEN == qsa_group_attend.PROVEN == {mx.bfloat16}
+    assert len(checks) == 2
+
+
+def test_the_group_kernels_are_close_to_exact_arithmetic_on_this_gpu() -> None:
+    from mtplx.kernels import nax_codes, qsa_group_attend
+
+    if not nax_codes.available():
         pytest.skip("needs a GPU with matrix units")
-    monkeypatch.setattr(qwen4_qproduct, "_GROUP_TILE", set())
-    report = qwen4_qproduct.prove_group_tile([_quantized(2048, 4096), _quantized(4096, 2048)])
-    assert report["refused"] == {} and report["sizes"] == 2 * len(qwen4_qproduct.GROUP_TILE_ROWS)
-    assert 0.0 < report["worst_error"] < qwen4_qproduct.GROUP_TILE_MAX_ERROR
+    for dtype in (mx.bfloat16, mx.float16):
+        assert nax_codes.check(dtype)[1] is None and qsa_group_attend.check(dtype)[1] is None
+    w, s, b = mx.quantize((mx.random.normal((2048, 4096), key=mx.random.key(3)) * 0.02).astype(mx.bfloat16), group_size=64, bits=8)
+    x = mx.random.normal((12, 4096), key=mx.random.key(4)).astype(mx.bfloat16)
+    exact = x.astype(mx.float32) @ mx.dequantize(w, s.astype(mx.float32), b.astype(mx.float32), group_size=64, bits=8).T
+    got = nax_codes.product(x, w, s, b).astype(mx.float32)
+    assert float((mx.linalg.norm(got - exact) / mx.linalg.norm(exact)).item()) < nax_codes.MAX_ERROR
 
 
 def test_a_group_drafts_from_the_likely_words_and_names_them_in_the_whole_vocabulary(monkeypatch) -> None:

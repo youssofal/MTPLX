@@ -3406,6 +3406,9 @@ def prefill_forward_widths(
         1, int(rows(prompt_tokens) if callable(rows) else _prefill_chunk_size(prompt_tokens))
     )
     first = max(1, int(requested)) if requested else default
+    if _is_nemochonk_runtime(rt):
+        # Its own wide step gives way to the shared one where memory is short.
+        default = min(default, _DEFAULT_PREFILL_CHUNK_ROWS)
     return [first, default] if default < first else [first]
 
 
@@ -9541,11 +9544,20 @@ def _prefill_restored_prompt_suffix(
         # 112,861 restored ones ran into the time limit on an M2 Max).
         _eval_cache_roots(restored.cache)
     one_read = [(0, len(suffix))]
+    # Nano records the edge inside the one forward instead.
+    fused_hooks = (
+        _resolve_inforward_boundary_hooks(rt, vision_splice=vision_splice)
+        if _suffix_edges and _is_nemochonk_runtime(rt)
+        else None
+    )
     if (
         0 < len(suffix) <= _small_suffix_fused_max()
-        and not _suffix_edges
+        and (not _suffix_edges or fused_hooks is not None)
         and spans_within_gpu_timeout(one_read, cached_tokens) == one_read
     ):
+        fused_edges = (
+            _checkpoints_inside(one_read, len(suffix) - 1, _suffix_edges) if fused_hooks else ()
+        )
         fused_array = mx.array([suffix])
         fused_embeddings = _suffix_chunk_embeddings(fused_array)
         started = time.perf_counter()
@@ -9558,6 +9570,7 @@ def _prefill_restored_prompt_suffix(
                 rt, *_lookahead_plan([(0, len(suffix))])
             ),
             _trunk_prefill_phase(timed=True) as coverage,
+            _inforward_capture_scope(fused_hooks, fused_edges, 0, len(suffix)) as fused_rows,
         ):
             suffix_logits, suffix_hidden = _forward_ar_optional_hidden(
                 rt,
@@ -9568,12 +9581,24 @@ def _prefill_restored_prompt_suffix(
                 logits_keep=1 if final_logits_only else None,
                 input_embeddings=fused_embeddings,
             )
-        if suffix_hidden is None:
-            _eval(suffix_logits)
-        else:
-            _eval(suffix_logits, suffix_hidden)
+        fused_states = fused_hooks[1](restored.cache) if fused_rows else {}
+        _eval(
+            suffix_logits,
+            *(() if suffix_hidden is None else (suffix_hidden,)),
+            *_tree_mx_arrays(fused_states),
+        )
         chunk_elapsed = time.perf_counter() - started
         target_forward_time += chunk_elapsed
+        _bank_inforward_boundaries(
+            rt,
+            gdn_boundary_sink,
+            restored.cache,
+            fused_states,
+            fused_rows,
+            span_start=0,
+            position_base=cached_tokens,
+            hidden_chunk=suffix_hidden,
+        )
         # The same per-forward record the chunked loops keep (the n-gram
         # gather is a host stall inside this wall), so a warm turn's prefill
         # can be split into "the GPU was slow" and "the host was late".
@@ -9643,7 +9668,11 @@ def _prefill_restored_prompt_suffix(
             tail_interval=_gdn_boundary_tail_interval(),
             mandatory_edges=_suffix_edges,
         )
-        spans = spans_within_gpu_timeout(spans, cached_tokens)
+        if _inforward_hooks is not None and _is_nemochonk_runtime(rt):
+            spans = _whole_steps(spans, _prefill_chunk_size(), cached_tokens)
+            _inforward_edges = _checkpoints_inside(spans, len(body), _suffix_edges)
+        else:
+            spans = spans_within_gpu_timeout(spans, cached_tokens)
     # PLE n-gram prefill lookahead (MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD, off by
     # default), wired to the warm loop exactly as to the cold one: chunk k+1's
     # 32,768 sidecar rows are hashed and page-warmed on a worker thread while
@@ -11358,6 +11387,31 @@ def _prefill_boundary_plan(
     return plain, interior
 
 
+def _whole_steps(spans: list[tuple[int, int]], chunk: int, restored: int = 0) -> list[tuple[int, int]]:
+    """Nano's prompt steps: a rest under a quarter of a step joins the last one, because a forward
+    of its own would read nearly every expert again. A width somebody asked for is kept."""
+    if _explicit_prefill_chunk_cap() is None:
+        spans = _merge_small_remainder(spans, chunk // 4)
+    return spans_within_gpu_timeout(spans, restored)
+
+
+def _checkpoints_inside(
+    spans: list[tuple[int, int]], body_tokens: int, mandatory_edges: tuple[int, ...]
+) -> tuple[int, ...]:
+    """Where a read cut into 2,048-token forwards would leave checkpoints, less where one of ``spans`` ends.
+
+    Wider steps, and a last step that takes the final token along, then resume a saved chat at the
+    same positions as before.
+    """
+    ladder = _prefill_spans_with_tail_grid(
+        body_tokens,
+        tail_interval=_gdn_boundary_tail_interval(),
+        mandatory_edges=mandatory_edges,
+        chunk_size=min(_DEFAULT_PREFILL_CHUNK_ROWS, max(end - start for start, end in spans)),
+    )
+    return tuple(sorted({end for _start, end in ladder} - {end for _start, end in spans}))
+
+
 def _prefill_eval_recurrent_state_enabled() -> bool:
     """``MTPLX_PREFILL_EVAL_RECURRENT_STATE=0`` restores the old eval set."""
 
@@ -11398,14 +11452,14 @@ def _recurrent_state_leaves(cache: list[Any] | None) -> list[mx.array]:
 
 
 def _boundary_snapshot_from_capture(
-    cache: list[Any], states: list[Any]
+    cache: list[Any], states: list[Any], position: int
 ) -> CacheSnapshot | None:
     """A boundary snapshot laid out exactly like ``snapshot_untrimmable_cache``.
 
     ``states`` is one in-forward capture: a state list per recurrent entry,
     None for the entries that roll back by trimming.  None when the capture
     does not cover every recurrent entry, so a partial capture can never
-    become a boundary.
+    become a boundary. An entry that counts its tokens names ``position``.
     """
 
     from .cache_state import _clone_tree, _is_trimmable
@@ -11422,7 +11476,10 @@ def _boundary_snapshot_from_capture(
         if state is None:
             return None
         snapshot_states.append(list(state))
-        meta_states.append(_clone_tree(getattr(entry, "meta_state", None)))
+        meta_at = getattr(entry, "meta_state_at", None)
+        meta_states.append(
+            meta_at(position) if meta_at else _clone_tree(getattr(entry, "meta_state", None))
+        )
     return CacheSnapshot(states=tuple(snapshot_states), meta_states=tuple(meta_states))
 
 
@@ -11458,7 +11515,7 @@ def _record_inforward_gdn_boundary(
     leaf the ladder takes from the last row of a forward that ends there.
     """
 
-    snapshot = _boundary_snapshot_from_capture(cache, states)
+    snapshot = _boundary_snapshot_from_capture(cache, states, position)
     if snapshot is None:
         return False
     hidden_leaf = None
@@ -15951,17 +16008,15 @@ def _prefill_committed_mtp_history_streaming(
         if shape_boundaries
         else None
     )
-    # On Nano text prompts without in-forward/mandatory boundary cuts, avoid
-    # shattering 4K+ prompts into geometric tail fragments + a separate 1-token
-    # 512-expert final pass: stream fixed chunk-sized spans across all N prompt
-    # tokens (e.g. [2048, 2048, 145] for 4,241 tokens), emitting final logits on
-    # the last chunk with logits_keep=1 and feeding the exact N-1 shifted pairs
-    # into MTP history.
+    # Nano text prompts are read in whole steps over all N tokens: every forward
+    # reads nearly all 512 experts of a layer whatever its width, so a few rows in
+    # a step of their own cost a tenth of a full one. The final logits come with the
+    # last step, the exact N-1 shifted pairs feed the MTP history, and the positions
+    # a saved chat resumes from are recorded inside the steps.
     _nc_unified_prefill = bool(
         _is_nemochonk_runtime(rt)
         and vision_splice is None
-        and _inforward_hooks is None
-        and not _cold_edges
+        and (_inforward_hooks is not None or not _cold_edges)
     )
     if _nc_unified_prefill:
         _eff_chunk = max(
@@ -15972,11 +16027,14 @@ def _prefill_committed_mtp_history_streaming(
                 else _prefill_chunk_size(len(prompt_ids))
             ),
         )
-        mtp_streaming_spans = spans_within_gpu_timeout([
-            (s, min(len(prompt_ids), s + _eff_chunk))
-            for s in range(0, len(prompt_ids), _eff_chunk)
-        ])
-        _inforward_edges = ()
+        mtp_streaming_spans = _whole_steps(
+            _build_prefill_chunk_spans(len(prompt_ids), _eff_chunk), _eff_chunk
+        )
+        _inforward_edges = (
+            _checkpoints_inside(mtp_streaming_spans, len(body), _cold_edges)
+            if _inforward_hooks is not None and body
+            else ()
+        )
         body_array = mx.array([prompt_ids])
     else:
         mtp_streaming_spans, _inforward_edges = _prefill_boundary_plan(
@@ -18189,6 +18247,23 @@ def _nemochonk_mtp_on_device_accept(
     return acc_int, None, (tok_int if need_bonus else None), alpha_list
 
 
+def _meet_nemochonk_accepts(vocab: int, sampler: SamplerConfig, should_stop: Callable[[], bool] | None) -> None:
+    """Rehearse the acceptance of short copied and looked-up rounds.
+
+    MLX builds shaders for each number of tokens, with and without the draw behind the last
+    one, on their first use: up to 2.5 s in the middle of an answer the first time on a Mac.
+    """
+
+    certain = SparseDistribution(token_ids=np.zeros(1, dtype=np.int64), probs=np.ones(1), vocab_size=vocab)
+    for count, bonus in ((1, True), (2, True), (3, True), (1, False), (2, False), (3, False)):
+        if should_stop is not None and should_stop():
+            return
+        _nemochonk_mtp_on_device_accept(
+            mx.zeros((count + 1, vocab), dtype=mx.float32), [0] * count, [certain] * count, sampler,
+            [0.5] * count, [0.5] * (count + 1) if bonus else 0.5, need_bonus=bonus,
+        )
+
+
 def _is_nemochonk_runtime(rt: Any) -> bool:
     return _default_lossless_block_drafter_family_name(rt) == "nemochonk"
 
@@ -19671,8 +19746,9 @@ def _maybe_generate_block_draft(
             restored_logits=restored_logits,
             restored_ring=restored_ring,
             abort_check=abort_check,
-            capture_final_state=want_final_state,
-            final_state_out=final_state_sink if want_final_state else None,
+            # A rehearsal ends as an answer does, with the step that puts the chat away.
+            capture_final_state=want_final_state or _rehearsing is not None,
+            final_state_out=final_state_sink if want_final_state or _rehearsing is not None else None,
             on_prompt_prefilled=_on_prompt_prefilled if want_prompt_prefill_hook else None,
             on_prompt_ring_ready=(
                 _on_prompt_ring_ready
@@ -25042,7 +25118,9 @@ def generate_mtpk(
         proposal_source: str = "mtp",
         grammar_masked_native: bool = False,
         tree_commit_native: bool = False,
+        accept_declined: str = "",
     ) -> None:
+        """``accept_declined``: why the acceptance behind this check was not a replay, "" when it was."""
         if used_bank and compiled_verify_bank is not None:
             ns = getattr(compiled_verify_bank, "_native_site", None)
             is_native = bool(getattr(compiled_verify_bank, "_native_last", False))
@@ -25066,6 +25144,12 @@ def generate_mtpk(
                             delta_reason = f"native_site:{fb_k}"
                             break
                 _bank_fallback_seen[0] = {str(k): int(v) for k, v in cur_fb.items()}
+            if accept_declined:
+                why = f"native_site:accept:{accept_declined}"
+                if is_native:
+                    is_native, delta_reason = False, why
+                else:  # the check has a reason of its own
+                    _round_coverage.record_decline(why)
             if is_native:
                 _round_coverage.record_round(
                     native=True,
@@ -25322,15 +25406,21 @@ def generate_mtpk(
         == _nc_draft_program.NATIVE_SAMPLER
     )
     # The check can follow the drafts on the GPU when nothing on the host has
-    # to see them first.
+    # to see them first. A trace or the route tape does not: it is told behind the check.
     _nc_check_follows = (
         _nc_keep_device_rows
         and compiled_verify_bank is not None
         and verify_strategy in {"capture_commit", "graphbank_capture_commit"}
-        and not _need_draft_events
+        and not _policy_needs_step_events
         and not _lazy_bonus_verify_enabled()
-        and not trace.enabled
     )
+
+    def _nc_draft_events(drafts: Sequence[int], seconds: float) -> list[dict[str, Any]]:
+        return [
+            {"depth": depth, "token": int(token), "timing_s": {"draft": seconds / len(drafts)}, "mtp_corrector": None}
+            for depth, token in enumerate(drafts, 1)
+        ]
+
     _nc_next_u: list[float] | None = None  # the draws of drafts started a round early
     _v3_native_grammar_cb = _env_truthy("MTPLX_V3_NATIVE_GRAMMAR_CB")
     _v3_grammar_route_counts: Counter[str] = Counter()
@@ -25340,13 +25430,18 @@ def generate_mtpk(
         # An invented answer (mtplx/rehearsal.py): it proves the rounds people will need,
         # drafted ones and copied ones, and nothing but the walk ends it.
         _walk = _rehearsing.start(
-            [speculative_depth + 1],
+            # Fewer drafts than usual: the last round of an answer that reaches its limit.
+            range(speculative_depth + 1, 1, -1),
             range(2, compiled_verify_bank.max_verify_len + 1)
             if ccopy_active and copy_bank_enabled and compiled_verify_bank is not None else (),
         )
         stop_token_ids, adaptive_policy, _v3_lookup_active = set(), None, False
-        for _held in (cache, mtp_history_cache):
-            _rehearsal.stretch(_held or (), _rehearsing.context)
+        if _nemochonk_verify and _rehearsing.seconds is None:
+            _meet_nemochonk_accepts(int(logits.shape[-1]), sampler, abort_check)
+        # It ends as an answer does, with the step that puts the chat away.
+        capture_final_state = capture_final_state or not _rehearsing.context
+        _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context)
+        _rehearsal.stretch(mtp_history_cache or (), _rehearsing.held)
     while len(tokens) < max_tokens:
         if _walk is not None:
             _walk_now = (_draft_native_rounds, _round_coverage.native_rounds)
@@ -25354,7 +25449,7 @@ def generate_mtpk(
                 _walk.saw(
                     _walk_width,
                     _walk_now[1] > _walk_mark[1]
-                    and (_walk_now[0] > _walk_mark[0] or _walk_width != speculative_depth + 1),
+                    and (_walk_now[0] > _walk_mark[0] or _walk_width not in _walk.drafted),
                 )
             _walk_mark, _walk_width = _walk_now, _walk.next()
             if _walk_width is None:
@@ -25544,6 +25639,8 @@ def generate_mtpk(
                 if len(tokens) >= late_depth_switch_after
                 else late_depth_before
             )
+        if _walk is not None and _walk_width in _walk.drafted:
+            planned_depth = _walk_width - 1
         planned_depth = max(1, min(int(planned_depth), int(speculative_depth)))
         correction_cache_enabled = online_correction_cache or prompt_correction_cache
         event = _init_round_event(
@@ -25776,7 +25873,7 @@ def generate_mtpk(
             _cc_block: list[int] = []
             if _walk is not None:
                 _cc_ext = 0
-                if _walk_width != speculative_depth + 1:
+                if _walk_width not in _walk.drafted:
                     _cc_block = _rehearsal.invented_tokens(_walk_width - 1)
             elif _cc_pos is not None and _cc_ext >= ccopy_min_ext:
                 # Probation: full-size blocks only after the acceptance EMA
@@ -28993,6 +29090,7 @@ def generate_mtpk(
         )
         if _serial_draft_start < _serial_draft_end:
             _uniform_stream.sync()
+        _nc_accept_declined = ""
         _nc_rolled_out = False
         _nc_open = _nc_draws = _nc_accepted = None
         _nc_device_q = None
@@ -29052,7 +29150,6 @@ def generate_mtpk(
                 _nc_roll_toks, _nc_roll_dists, _nc_roll_h = _nc_roll_res
                 _nc_roll_elapsed = time.perf_counter() - _nc_roll_started
                 draft_time += _nc_roll_elapsed
-                _per_step_elapsed = _nc_roll_elapsed / max(1, len(_nc_roll_toks))
                 if isinstance(_nc_roll_dists, _nc_draft_program.DeviceProposals):
                     _nc_device_q = _nc_roll_dists
                 else:
@@ -29063,15 +29160,8 @@ def generate_mtpk(
                     draft_cache_keys.append(None)
                     drafted += 1
                     drafted_by_depth[_ri] += 1
-                    if _need_draft_events:
-                        event["drafts"].append(
-                            {
-                                "depth": _ri + 1,
-                                "token": int(_rtok),
-                                "timing_s": {"draft": _per_step_elapsed},
-                                "mtp_corrector": None,
-                            }
-                        )
+                if _need_draft_events:
+                    event["drafts"] = _nc_draft_events(_nc_roll_toks, _nc_roll_elapsed)
                 draft_hidden = _nc_roll_h
                 next_token = int(_nc_roll_toks[-1])
                 _serial_draft_steps = 1
@@ -29920,7 +30010,7 @@ def generate_mtpk(
             # round, unless the answer can end before they are checked.
             if cycle_depth == speculative_depth and max_tokens - len(tokens) > 2 * (cycle_depth + 1):
                 _nc_next_u = [_uniform_stream.draw() for _ in range(cycle_depth)]
-            _nc_accepted, _nc_lead_s = _nemochonk_draft_prog.accept(
+            _nc_accepted, _nc_lead_s, _nc_accept_declined = _nemochonk_draft_prog.accept(
                 _nemochonk_accept_round, verify_logits, verify_hidden, _nc_open, _nc_draws, cache,
                 committed=len(tokens), should_stop=abort_check,
                 ahead=_nc_next_u and partial(_nc_rollout, uniforms=_nc_next_u),
@@ -29935,6 +30025,8 @@ def generate_mtpk(
                 _nc_accepted = None
                 draft_probs.extend(_nc_open_q)
             next_token = draft_tokens[-1]
+            if _need_draft_events:
+                event["drafts"] = _nc_draft_events(draft_tokens, _nc_lead_s)
             if any(_is_stop(token, stop_token_ids) for token in draft_tokens):
                 bonus_distribution_row_needed = False
                 target_distribution_rows_needed = len(draft_tokens)
@@ -30174,6 +30266,7 @@ def generate_mtpk(
             used_bank=_mtp_used_bank,
             proposal_source="mtp",
             grammar_masked_native=_mtp_g_native,
+            accept_declined=_nc_accept_declined,
         )
         if trace.enabled:
             trace_accounting_started = time.perf_counter()
@@ -32941,10 +33034,12 @@ def reclaim_host_caches(runtime: Any | None = None) -> dict[str, int]:
         from .chat_encode_cache import (
             GLOBAL_CHAT_ENCODE_CACHE,
             GLOBAL_CHAT_SEGMENT_MEMO,
+            clear_piece_memos,
         )
 
         cleared["chat_encode_entries"] = int(GLOBAL_CHAT_ENCODE_CACHE.clear())
         cleared["chat_segment_entries"] = int(GLOBAL_CHAT_SEGMENT_MEMO.clear())
+        cleared["chat_prompt_entries"] = int(clear_piece_memos())
     except Exception:
         pass
     try:

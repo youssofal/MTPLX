@@ -8,6 +8,7 @@ module is not needed: ``site_fakes.FakeEngine`` replays by calling the function.
 from __future__ import annotations
 
 import json
+import sys
 
 import mlx.core as mx
 import pytest
@@ -263,6 +264,35 @@ def test_a_call_the_executor_declines_goes_to_mlx_and_is_counted_with_its_reason
     assert driver.site.report()["fallback"]["state_shared"] == 1
 
 
+def test_a_bank_somebody_still_holds_is_copied_and_the_step_runs_compiled(monkeypatch):
+    monkeypatch.setattr(site_module._runtime, "donatable", lambda array: True)
+    engine = FakeEngine(_fn, clobbered=(1,))
+    run = engine.try_run
+
+    def try_run(program, inputs, *, profile=False, extra_refs=1):
+        # As the module counts them: this list, the call's argument, the caller's places.
+        if sys.getrefcount(inputs[1]) > 2 + extra_refs:
+            return None, "state_shared"
+        return run(program, inputs, extra_refs=extra_refs)
+
+    engine.try_run = try_run
+    driver = _Driver(_site(engine))
+    for step in range(6):
+        driver.call("k", _inputs(step))
+    inputs = _inputs(6)
+    snapshot = inputs[1]  # a chat just put away
+    driver.call("k", inputs)  # a caller that keeps the bank it handed in: MLX serves
+    assert driver.kinds[-1] == "fallback" and "own_copies" not in driver.site.report()
+    begin = driver.site.begin
+    driver.site.begin = lambda *a, **k: begin(*a, **k, own_copies=True)
+    driver.call("k", inputs)
+    assert driver.kinds[-1] == "native"
+    assert engine.run_inputs[-1][1] is not snapshot
+    assert mx.array_equal(engine.run_inputs[-1][1], snapshot).item()
+    report = driver.site.report()
+    assert report["own_copies"] == 1 and report["fallback"]["state_shared"] == 1
+
+
 def test_a_failed_run_refuses_the_key_and_mlx_serves_the_call():
     engine = FakeEngine(_fn)
     driver = _Driver(_site(engine))
@@ -305,6 +335,33 @@ def test_a_lost_replay_that_wrote_its_inputs_ends_the_call_and_refuses_the_key()
     driver.call("k", _inputs(7))
     assert driver.kinds[-1] == "fallback"
     assert driver.site.report()["fallback"]["refused:replay_lost_timeout"] == 1
+
+
+def test_a_lost_lead_is_counted_on_the_site_that_started_it():
+    """Two replays follow each other on the GPU, the second never ends: the error names no site."""
+    from types import SimpleNamespace
+
+    from mtplx.engine.runtime import Engine, ReplayLost
+
+    served, lost = (_Driver(_site(FakeEngine(_fn, clobbered=(1,)))) for _ in range(2))
+    for driver in (served, lost):
+        for step in range(6):
+            driver.call("k", _inputs(step))
+        assert driver.kinds[-1] == "native"
+    before = [driver.site.report()["native"] for driver in (served, lost)]
+    run = dict.fromkeys(("encode_ns", "gpu_ns", "cpu_ns", "wall_ns", "wait_ns"), 1000)
+    for runs in ([run], [run, {**run, "gpu_ns": 0}]):  # it never ended, or it ended in an error
+        engine = SimpleNamespace(
+            leads=[(served.site, {}), (lost.site, {})],
+            _native=SimpleNamespace(
+                finish_leads=lambda keep: "failed:timeout: a lead did not complete", lead_runs=lambda runs=runs: runs),
+        )
+        with pytest.raises(ReplayLost):
+            Engine.finish_leads(engine)
+        assert engine.leads == []
+    assert [driver.site.report()["native"] for driver in (served, lost)] == [before[0], before[1] - 2]
+    assert lost.site.report()["fallback"]["replay_lost"] == 2
+    assert "replay_lost" not in served.site.report()["fallback"]
 
 
 def test_a_lost_replay_that_wrote_nothing_is_a_refused_key_and_mlx_serves():

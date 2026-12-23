@@ -1340,7 +1340,10 @@ def paged_batched_attention(
     """
 
     from mtplx.float32_operand import float32_operand
+    from mtplx.kernels import qsa_group_attend
 
+    if qsa_group_attend.serves(q, k_pages, token_idx):
+        return qsa_group_attend.attention(q, k_pages, v_pages, page_table, token_idx, token_ok, scale)
     heads = int(q.shape[1])
     pg = int(k_pages.shape[2]) if page_size is None else int(page_size)
     raw = paged_batched_scores(q, k_pages, page_table, token_idx, page_size=pg)

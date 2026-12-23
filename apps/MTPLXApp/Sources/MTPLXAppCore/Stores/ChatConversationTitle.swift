@@ -43,11 +43,13 @@ public enum ChatConversationTitle {
     }
 
     /// The title a conversation takes from its first message: the first
-    /// few words, or the placeholder when the text has no words.
+    /// few words, or the placeholder when the text has no words. The marks
+    /// a pasted heading, list or quote begins with are not words.
     public static func derived(from text: String) -> String {
         let words = text
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+            .drop(while: { $0.allSatisfy("#>*-`".contains) })
             .prefix(derivedWordLimit)
             .map { String($0) }
         let joined = words.joined(separator: " ")

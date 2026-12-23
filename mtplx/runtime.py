@@ -2029,20 +2029,21 @@ def load(
         _install_qwen4_moe_grouped_verify(runtime, proofs=lut4_proofs)
         from .kernels import moe_wide
 
-        runtime.qwen4_moe_wide_report = moe_wide.install(
-            _qwen4_moe_layers(runtime), lut4_proofs or ProofCache.for_pack(path)
-        )
+        proofs = lut4_proofs or ProofCache.for_pack(path)
+        moe_layers = _qwen4_moe_layers(runtime)
+        runtime.qwen4_moe_wide_report = moe_wide.install(moe_layers, proofs)
         logger.info("[qwen4-moe-wide] %s", runtime.qwen4_moe_wide_report)
-        from .kernels.qwen4_qproduct import install_qwen4_qproduct, qwen4_qproduct_enabled
+        from .kernels.qwen4_qproduct import install_group_kernels, install_qwen4_qproduct, qwen4_qproduct_enabled
 
         if qwen4_qproduct_enabled():
-            # The whole-model comparison that cleared the dense tile for groups ran on 4-bit experts.
-            four_bit = 8 in runtime.qwen4_moe_wide_report["from_rows"]
-            runtime.qwen4_qproduct_report = install_qwen4_qproduct(runtime.model, group_tile=four_bit)
+            runtime.qwen4_qproduct_report = install_qwen4_qproduct(runtime.model)
             logger.info("[qwen4-qproduct] %s", runtime.qwen4_qproduct_report)
-            refused = (runtime.qwen4_qproduct_report.get("group_tile") or {}).get("refused")
-            if refused:
-                logger.warning("[qwen4-qproduct] shared rounds keep the slower dense product at: %s", refused)
+            # The whole-model comparison that cleared these kernels ran on 4-bit experts.
+            if 8 in runtime.qwen4_moe_wide_report["from_rows"]:
+                runtime.qwen4_group_kernels_report = install_group_kernels(moe_layers[0].mlp.gate.scales.dtype, proofs)
+                for kernel, verdict in runtime.qwen4_group_kernels_report.items():
+                    if "refused" in verdict:
+                        logger.warning("[qwen4-group] rounds of several streams keep a slower kernel, %s: %s", kernel, verdict["refused"])
         # Decode steps on MLX's graph bind whole weight tensors, so MLX's
         # command-buffer size rule closes a buffer after nearly every launch;
         # prefill keeps the rule (mtplx/engine/buffer_limits.py).
@@ -2439,7 +2440,7 @@ def _load_nemochonk_runtime(
 
     shard_paths = _nemochonk_shard_paths(path)
     slots = expert_stream.slots_for_this_mac(config, shard_paths)
-    tokenizer = _load_tokenizer_resilient(path, config)
+    tokenizer = _tokenizer_beside_the_weights(path, config)
     args = ModelArgs.from_dict(config)
     model = Model(args)
 
@@ -2524,7 +2525,7 @@ def _load_nemochonk_runtime(
     resolved_contract = contract if contract is not None else MTPContract()
     return MTPLXRuntime(
         model,
-        tokenizer,
+        tokenizer(),
         path,
         mtp_enabled,
         resolved_contract,
@@ -2608,7 +2609,7 @@ def _load_base_model(
 
         from .models.laguna_config import laguna_module_quantization
 
-        tokenizer = _load_tokenizer_resilient(path, config)
+        tokenizer = _tokenizer_beside_the_weights(path, config)
         load_kwargs: dict[str, Any] = {
             "get_model_classes": lambda config: model_classes,
         }
@@ -2637,7 +2638,7 @@ def _load_base_model(
             path,
             ple_pin_decision=effective_ple_decision,
         )
-        return model, tokenizer
+        return model, tokenizer()
 
     from mlx_lm.utils import load as mlx_lm_load
 
@@ -2954,6 +2955,36 @@ def restore_qwen3_pretokenizer(
     except Exception as exc:  # noqa: BLE001 - a repair must never block a load
         logger.warning("[tokenizer] pre-tokenizer repair skipped: %s", exc)
         return None
+
+
+def _tokenizer_beside_the_weights(path: Path, config: dict[str, Any]) -> Callable[[], Any]:
+    """Load the tokenizer on its own thread while the weights come off the disk.
+
+    It takes about a second of one core and nothing of the GPU. What the first prompt
+    would otherwise wait for is built there too. Call the result for the tokenizer.
+    """
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not (_signature.is_qwen4(config) or _signature.is_nemochonk(config)):
+        # A pack from elsewhere may bring a tokenizer that does not load: say so before
+        # its weights are read.
+        tokenizer = _load_tokenizer_resilient(path, config)
+        return lambda: tokenizer
+
+    def load() -> Any:
+        tokenizer = _load_tokenizer_resilient(path, config)
+        if getattr(tokenizer, "qwen4_model_type", None):
+            from .tokenizers.qwen4_encoder import prepare_encoder
+
+            prepare_encoder(tokenizer)
+        return tokenizer
+
+    side = ThreadPoolExecutor(1, thread_name_prefix="mtplx-tokenizer")
+    try:
+        return side.submit(load).result
+    finally:
+        side.shutdown(wait=False)
 
 
 def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:

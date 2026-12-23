@@ -315,6 +315,31 @@ def test_a_conversation_the_mac_cannot_hold_asks_claude_code_to_compact(served, 
     assert error["message"].startswith("prompt is too long: 212345 tokens") is (status == 400)
 
 
+@pytest.mark.parametrize(
+    ("reason", "status"), [("exceeds_total_budget", 400), ("zero_admission_budget", 400), ("live_memory_pressure", 507)]
+)
+def test_a_chat_too_long_for_the_group_asks_claude_code_to_compact_too(served, monkeypatch, reason, status):
+    """While another agent writes, the group scheduler refuses instead of the admission."""
+    from mtplx.batching.v3_scheduler import V3AdmissionRefusalError
+
+    client, *_ = served
+    refusal = V3AdmissionRefusalError(reason, {"required_bytes": 9 << 30, "remaining_budget_bytes": 8 << 30})
+
+    def refuse(*_args, **_kwargs):
+        raise oa._group_admission_refusal(refusal, 212_345)
+
+    monkeypatch.setattr(oa, "_run_generation_dispatched", refuse)
+    window = ClaudeCode(client)
+    window.say("Go on.")
+    response = client.post(
+        "/v1/messages", headers=window.headers("main"), json=window.body(window.wire(), stream=False)
+    )
+    assert response.status_code == status
+    message = response.json()["error"]["message"]
+    assert "needs 9.0 GiB" in message and "{" not in message
+    assert message.startswith("prompt is too long: 212345 tokens") is (status == 400)
+
+
 def _held(monkeypatch, seconds: float) -> None:
     """The turn waits ``seconds`` for the save of the turn before it."""
     monkeypatch.setattr(oa, "ANTHROPIC_STREAM_OPENS_AFTER_S", 0.05)

@@ -250,7 +250,7 @@ struct ChatComposerView: View {
     private var engineStatusText: String? {
         switch daemonState.kind {
         case .starting, .warming:
-            return tr("Loading %@…", selectedModelName)
+            return tr("Loading %@…", MTPLXModelOption.displayName(for: selectedModel))
         case .stopping:
             return tr("Stopping MTPLX…")
         case .stopped:
@@ -260,15 +260,6 @@ struct ChatComposerView: View {
         case .running:
             return nil
         }
-    }
-
-    private var selectedModelName: String {
-        if let option = MTPLXModelOption.option(matching: selectedModel) {
-            return option.shortName
-        }
-        let expanded = NSString(string: selectedModel).expandingTildeInPath
-        let last = URL(fileURLWithPath: expanded).lastPathComponent
-        return last.isEmpty ? selectedModel : last
     }
 
     // MARK: - Actions

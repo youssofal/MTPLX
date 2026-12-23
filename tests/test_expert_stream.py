@@ -218,6 +218,16 @@ def test_a_pass_never_overwrites_the_experts_of_one_still_to_run(tmp_path):
         assert mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)), a.shape
 
 
+def leave_used_buffers(seed):
+    """MLX's pool as a busy server leaves it: small buffers, each a little too long, full of old bytes."""
+
+    mx.synchronize()
+    mx.clear_cache()
+    rng = np.random.default_rng(seed)
+    used = [mx.array(rng.integers(1, 256, size, dtype=np.uint8)) for size in range(14, 64, 4) for _ in range(8)]
+    mx.eval(used)
+
+
 @needs_engine
 @pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
 @pytest.mark.parametrize("rows", [1, 3])
@@ -252,7 +262,7 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
     for call in range(16):
         z = mx.random.normal((rows, 256)).astype(dtype)
         mx.eval(z)
-        mx.clear_cache()  # a small constant in a recycled larger buffer would look changed
+        leave_used_buffers(call)
         ticket = site.begin("round", [z])
         if ticket.native:
             got, native = ticket.outputs[0], native + 1
