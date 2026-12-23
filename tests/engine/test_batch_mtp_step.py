@@ -119,7 +119,7 @@ def test_copy_replay_decline_reuses_the_original_panel_and_proposals():
     # verification remains, with no draft, second lookup or second read.
     ids, panel, verifier = object(), object(), object()
     context = ("cursor", "hidden", "meta", "draws")
-    geometry = ((), 2, 0, 0, 2048, 2048, True, 3, False)
+    geometry = ((), 2, 0, 0, 2048, 2048, True, (3, 3, False), False)
     stages = {"ssd_gathers": 1}
     publish = ((), (), None, (), stages)
 
@@ -280,7 +280,7 @@ def test_separate_and_partial_decline_attribute_cold_phases_cleanly():
     panel, ids = object(), object()
     d0, d1, d2, d3 = object(), object(), object(), object()
     payload = [panel, ids, d0, d1, d2, d3]
-    geometry = ((), 1, 0, 0, 2048, 2048, False, 3, False)
+    geometry = ((), 1, 0, 0, 2048, 2048, False, (3, 2, False), False)
     stages = {"batch_4": 1, "depth_1": 1, "ssd_gathers": 1}
     slots = (SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
     publish = (slots, slots, None, (), stages)
