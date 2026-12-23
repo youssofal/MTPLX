@@ -151,6 +151,28 @@ class TestDecodeMemoryGuardRefusal:
         assert shed == [True]
         assert state.sessions.bank.puts == []
 
+    def test_a_completions_stream_that_fails_sends_its_held_text_and_the_error(self, monkeypatch):
+        """The held text used to raise a NameError here, so the client saw a dead stream."""
+        state = _make_state()
+        monkeypatch.setattr(srv, "_shed_after_allocation_failure", lambda _state: {})
+        monkeypatch.setattr(srv._IncrementalTokenDecoder, "finish", lambda _self: "!")
+
+        def failing(_rt, _prompt_ids, **kw):
+            kw["token_callback"]([ord("O"), ord("K")])
+            raise RuntimeError("the GPU went away")
+
+        monkeypatch.setattr(srv, "generate_mtpk", failing)
+        with TestClient(srv.create_app(state)) as client:
+            with client.stream(
+                "POST", "/v1/completions", json={"prompt": "hi", "max_tokens": 16, "stream": True}
+            ) as response:
+                body = response.read().decode()
+        payloads = [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: {")]
+        assert body.rstrip().endswith("data: [DONE]")
+        text = "".join(c.get("text") or "" for p in payloads for c in p.get("choices", []))
+        assert text == "OK!"
+        assert [p["error"]["message"] for p in payloads if "error" in p]
+
     def test_nonstream_decode_guard_trip_returns_http_507(self, monkeypatch):
         state = _make_state()
         shed: list[bool] = []

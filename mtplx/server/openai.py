@@ -74949,9 +74949,8 @@ def create_app(state: ServerState) -> FastAPI:
                             return
                         elif kind == "error":
                             if streamed_completion_tokens > 0:
-                                tail = decoder.finish()
-                                if tail:
-                                    yield completion_delta_chunk(tail)
+                                for chunk in emit_text(decoder.finish(), monitor=False):
+                                    yield chunk
                             stream_error_item = (
                                 item
                                 if isinstance(item, BaseException)
