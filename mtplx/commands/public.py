@@ -8072,10 +8072,11 @@ def _maybe_auto_fetch_optional_drafter(
     download_backend: str = "python",
     emit_stderr_note: bool = True,
 ) -> dict[str, Any] | None:
-    """Bring the block drafter with a freshly downloaded or forged pack, where it will be used.
+    """Fetch the block drafter before it is needed, on the Macs and in the modes that use it.
 
-    Never fails the download it belongs to. A pack already on disk without its drafter is the
-    running server's job (``mtplx/server/served_drafter.py``): it answers first and fetches then.
+    For a freshly downloaded or forged pack, and for the terminal chat, which loads the model
+    itself. Never fails what it belongs to. A server does not wait for this: it answers first and
+    fetches what is missing then (``mtplx/server/served_drafter.py``).
     """
     from mtplx.drafter_choice import choose_drafter
     from mtplx.server.served_drafter import downloads_allowed
@@ -8122,6 +8123,8 @@ def _maybe_auto_fetch_optional_drafter(
         return {**status, "attempted": False, "skipped_reason": "hub_unreachable"}
     if emit_stderr_note and progress_callback is None:
         drafter_label = str(status.get("repo_id") or "block drafter")
+        if status.get("approx_bytes"):
+            drafter_label += f", {status['approx_bytes'] / 1e9:.1f} GB"
         print(
             f"[mtplx] fetching block drafter ({drafter_label}, one time; skip with --no-drafter)...",
             file=sys.stderr,
@@ -20181,6 +20184,16 @@ def _quickstart_run_terminal_chat_body(
         entry="quickstart.terminal_chat",
         model=str(runtime_model),
     )
+
+    if generation_mode == GENERATION_MODE_MTP:
+        # No server runs here that could fetch a missing or damaged drafter while it answers.
+        _maybe_auto_fetch_optional_drafter(
+            runtime_model,
+            include_smode_only=_args_smode_active(args),
+            no_drafter=bool(getattr(args, "no_drafter", False)),
+            offline=bool(getattr(args, "offline", False)),
+            speculation=getattr(args, "speculation", None),
+        )
 
     started = time.perf_counter()
     quiet_progress = not sys.stdout.isatty()

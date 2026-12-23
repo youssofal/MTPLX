@@ -39,6 +39,11 @@ CONFIGS = {
     "qwen3_8": {"model_type": "qwen3_8", "num_hidden_layers": 64},
     "qwen4_exp": {"model_type": "qwen4_exp"},
     "qwen3_5": {"model_type": "qwen3_5"},
+    # Ternary Bonsai 27B calls itself Qwen 3.8, but that model's block drafter does not fit it.
+    "bonsai": {
+        "model_type": "prism_hadamard_qwen35",
+        "text_config": {"model_type": "qwen3_5_text", "num_hidden_layers": 64},
+    },
 }
 # family: (Default mode uses the block drafter from this many GB, S-Mode uses it, head drafts).
 EXPECTED = {
@@ -48,6 +53,7 @@ EXPECTED = {
     "qwen3_8": (None, True, 3),
     "qwen4_exp": (None, False, 3),
     "qwen3_5": (None, False, 3),
+    "bonsai": (None, False, 3),
 }
 
 
@@ -66,6 +72,8 @@ def make_pack(root: Path, family: str, drafter: str = "missing") -> Path:
     pack = root / f"{family}-{drafter}"
     pack.mkdir(parents=True)
     (pack / "config.json").write_text(json.dumps(CONFIGS[family]))
+    if family == "bonsai":
+        (pack / "mtplx_runtime.json").write_text('{"arch_id": "qwen3-next-mtp", "model_family": "qwen3_8"}')
     spec = model_updates._OPTIONAL_DRAFTER_REGISTRY.get(family)
     if spec is not None and drafter != "missing":
         folder = pack / spec.target_subdir
@@ -77,6 +85,10 @@ def make_pack(root: Path, family: str, drafter: str = "missing") -> Path:
             (folder / "model.safetensors.incomplete").write_bytes(b"x")
         elif drafter == "damaged":
             (folder / "model.safetensors").write_bytes(b"\xff" * 64)
+        elif drafter == "cut":
+            weights(folder / "model.safetensors")
+            with (folder / "model.safetensors").open("r+b") as file:
+                file.truncate(file.seek(0, 2) - 4)
     return pack
 
 
@@ -202,7 +214,12 @@ def test_nothing_else_decides() -> None:
 
 @pytest.mark.parametrize(
     ("drafter", "says"),
-    [("missing", "is not on this Mac yet"), ("half", "did not finish downloading"), ("damaged", "is damaged")],
+    [
+        ("missing", "is not on this Mac yet"),
+        ("half", "did not finish downloading"),
+        ("damaged", "is damaged"),
+        ("cut", "is damaged"),
+    ],
 )
 def test_a_drafter_that_cannot_run_is_said_once_and_fetched(drafter: str, says: str, monkeypatch, tmp_path) -> None:
     pack = make_pack(tmp_path, "qwen4_moe", drafter)
@@ -239,7 +256,7 @@ def test_no_download_without_a_connection_or_against_the_users_wish(monkeypatch,
 
 
 def test_a_file_that_would_not_load_is_not_tried_again_by_every_request(tmp_path) -> None:
-    pack = make_pack(tmp_path, "qwen4_moe", "damaged")
+    pack = make_pack(tmp_path, "qwen4_moe", "installed")
     runtime = SimpleNamespace(config=CONFIGS["qwen4_moe"], model_path=pack, mtp_enabled=True)
     ask = lambda: generation.resolve_block_drafter_request_lane(runtime, speculation_mode="block-drafter")
     assert ask().active is True
@@ -247,12 +264,55 @@ def test_a_file_that_would_not_load_is_not_tried_again_by_every_request(tmp_path
     assert (ask().active, ask().fallback_reason) == (False, "block_draft_load_failed")
 
 
-def test_a_request_without_its_drafter_says_so_in_both_modes(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("drafter", ["missing", "half", "damaged", "cut"])
+def test_a_request_without_a_usable_drafter_says_so_in_both_modes(drafter: str, monkeypatch, tmp_path) -> None:
     on(monkeypatch, True, 128)
-    runtime = SimpleNamespace(config=CONFIGS["qwen4_moe"], model_path=make_pack(tmp_path, "qwen4_moe"), mtp_enabled=True)
+    pack = make_pack(tmp_path, "qwen4_moe", drafter)
+    runtime = SimpleNamespace(config=CONFIGS["qwen4_moe"], model_path=pack, mtp_enabled=True)
     for s_mode in (False, True):
         lane = generation.resolve_block_drafter_request_lane(runtime, smode_active=s_mode)
         assert (lane.active, lane.fallback_reason) == (False, "block_draft_no_drafter")
+
+
+@pytest.mark.parametrize(
+    ("family", "drafter", "launch", "fetches"),
+    [
+        ("qwen4_moe", "missing", {}, True),
+        ("qwen4_moe", "cut", {}, True),
+        ("qwen4_moe", "installed", {}, False),
+        ("qwen4_moe", "missing", {"no_drafter": True}, False),
+        ("qwen4_moe", "missing", {"offline": True}, False),
+        ("qwen4_moe", "missing", {"speculation": "mtp"}, False),
+        ("qwen4_moe", "missing", {"generation_mode": "ar"}, False),
+        ("qwen3_8", "missing", {}, False),
+        ("qwen3_8", "missing", {"s_mode": "smode_std"}, True),
+    ],
+)
+def test_the_terminal_chat_has_its_drafter_before_it_loads(
+    family: str, drafter: str, launch: dict, fetches: bool, monkeypatch, tmp_path
+) -> None:
+    """``mtplx start cli`` loads the model itself, so no server fetches the file later."""
+    on(monkeypatch, True, 128)
+    pack = make_pack(tmp_path, family, drafter)
+    steps: list[str] = []
+
+    class Loaded(Exception):
+        pass
+
+    def load(*_args) -> None:
+        steps.append("load")
+        raise Loaded
+
+    monkeypatch.setattr("mtplx.hf_loader._query_repo_snapshot", lambda *a, **k: ("sha", {}))
+    monkeypatch.setattr(model_updates, "install_optional_drafter", lambda *a, **k: steps.append("fetch") or {})
+    monkeypatch.setattr(openai, "apply_memory_caps_preflight", lambda **_kw: None)
+    monkeypatch.setattr(public, "_apply_in_process_profile", lambda *_args: None)
+    monkeypatch.setattr(public, "_load_in_process", load)
+    args = SimpleNamespace(**{"profile": "stable", "generation_mode": "mtp", "load_mtp": True, "speculation": "auto", **launch})
+    with pytest.raises(Loaded), redirect_stderr(io.StringIO()) as said:
+        public._quickstart_run_terminal_chat_body(args, runtime_model=str(pack), inspection={})
+    assert steps == (["fetch", "load"] if fetches else ["load"])
+    assert ("fetching block drafter" in said.getvalue()) is fetches
 
 
 def test_a_request_that_ran_on_the_heads_always_says_why() -> None:

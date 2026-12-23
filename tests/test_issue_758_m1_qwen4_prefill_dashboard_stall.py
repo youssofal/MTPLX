@@ -57,6 +57,9 @@ from tests.test_dashboard_endpoints import (
     _fake_state,
 )
 
+#: The smallest file that reads as weights: a header without tensors.
+NO_TENSORS = (2).to_bytes(8, "little") + b"{}"
+
 
 def _mock_arch(monkeypatch: pytest.MonkeyPatch, arch: str, *, nax: bool) -> None:
     monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
@@ -899,7 +902,7 @@ def test_block_drafter_default_lane_active_and_near_prefix_one_copy_lease_retent
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir()
     (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    (drafter_dir / "model.safetensors").write_bytes(NO_TENSORS)
 
     rt = _make_bank_runtime(one_copy=True)
     rt.model_path = str(tmp_path)
@@ -1019,7 +1022,7 @@ def test_maybe_generate_block_draft_emits_single_completed_and_live_chunks(
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir()
     (drafter_dir / "config.json").write_text('{"block_size": 4}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    (drafter_dir / "model.safetensors").write_bytes(NO_TENSORS)
 
     rt, drafter_rt, _, _ = _make_fake_block_draft_env(monkeypatch, chunk_size=8)
     rt.model_path = str(tmp_path)
@@ -1063,7 +1066,7 @@ def test_store_retokenized_history_snapshot_passes_trunk_only_for_block_drafter(
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir()
     (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    (drafter_dir / "model.safetensors").write_bytes(NO_TENSORS)
 
     rt = _make_bank_runtime(one_copy=False)
     rt.model_path = str(tmp_path)
@@ -1147,7 +1150,7 @@ def test_p1_1_trunk_only_suffix_advance_clears_stale_committed_mtp_cache(
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir()
     (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    (drafter_dir / "model.safetensors").write_bytes(NO_TENSORS)
 
     rt = _make_bank_runtime(one_copy=False)
     rt.model_path = str(tmp_path)
@@ -1345,7 +1348,7 @@ def test_p1_2_block_draft_admission_credits_60k_trunk_lease_and_admits(
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir()
     (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    (drafter_dir / "model.safetensors").write_bytes(NO_TENSORS)
 
     rt = _make_bank_runtime(one_copy=True)
     rt.model_path = str(tmp_path)
@@ -1896,7 +1899,7 @@ def test_p1_6_postcommit_smode_enum_and_generation_mode_32gb_bare_speed(
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir()
     (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    (drafter_dir / "model.safetensors").write_bytes(NO_TENSORS)
 
     rt = _make_bank_runtime(one_copy=False)
     rt.model_path = str(tmp_path)
@@ -2111,7 +2114,7 @@ def _make_64gb_qwen4_admission_env(
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir(exist_ok=True)
     (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    (drafter_dir / "model.safetensors").write_bytes(NO_TENSORS)
 
     rt = _make_bank_runtime(one_copy=True)
     rt.model_path = str(tmp_path)

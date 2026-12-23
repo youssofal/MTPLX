@@ -18224,11 +18224,9 @@ def _drafter_family(rt: Any) -> str | None:
     return pack if pack == "qwen3_8" else None
 
 
-def _drafter_choice(
-    rt: Any, *, smode_active: bool, speculation: str = "auto", family: str | None = None
-) -> DrafterChoice:
+def _drafter_choice(rt: Any, *, smode_active: bool, speculation: str = "auto") -> DrafterChoice:
     """The table's answer for a loaded model (``drafter_choice.choose_drafter``)."""
-    family = family or _drafter_family(rt)
+    family = _drafter_family(rt)
     brings_block = False
     if smode_active and drafter_rule(family) is None:
         from .block_draft import resolve_block_drafter_path
