@@ -185,7 +185,8 @@ def test_one_long_agent_beside_seven_short_ones_is_charged_its_draft_bank() -> N
 WORKERS = (152_000, 70_000, 91_000, 111_000)
 
 
-def test_four_long_agents_are_charged_what_they_take_and_no_more() -> None:
+def test_four_long_agents_are_charged_what_they_take_and_no_more(monkeypatch) -> None:
+    monkeypatch.setattr(q4, "_REGROUP_IN_FLIGHT_BYTES", 0)  # a real layer of theirs is larger than the limit
     driver, slots = _streams(WORKERS)
     capacity = _capacity(driver, draft_base=driver.draft_base)
     ids = tuple(s.slot_id for s in slots)
@@ -310,6 +311,7 @@ def test_a_long_chat_that_ends_short_of_room_is_not_held_twice() -> None:
     assert driver._active_slot_ids == (2, 3)
     # Once it is read out or let go, the pool can shrink to the two that write.
     assert _same([_written(entry) for entry in chat], whole)
+    assert driver._reclaimable_paged_pool_bytes()[0] > sum(pool) / 2
     assert driver.compact_active_paged_pool() > sum(pool) / 2 and driver._active_cache[0].pool_cap == 64
 
 
