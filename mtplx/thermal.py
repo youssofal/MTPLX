@@ -2317,7 +2317,7 @@ def _clear_max_marker_unlocked() -> None:
 
 
 def _clear_max_marker(owner_token: str | None = None) -> None:
-    """Drop the lease: no exit hook and no sidecar resets the fans any more. With a token, only that owner's."""
+    """Drop the lease, so that no exit hook and no sidecar resets the fans. With a token, only that owner's."""
     with _max_marker_lock():
         try:
             if _max_marker_owned_by(MAX_MARKER_FILE, owner_token):
@@ -3332,20 +3332,44 @@ class SmartFanController:
             )
             return False
         try:
-            check_and_recover_stale_max()  # full speed left by a session that died is nobody's choice
+            # Full speed left by a session that died is nobody's choice. A live one looks after its own fans.
+            lease = check_and_recover_stale_max()
+            if lease.get("still_running") and lease.get("stale_pid") != os.getpid():
+                return False
         except Exception as exc:
             self._last_error = f"stale_recovery:{type(exc).__name__}: {exc}"
         return not self._somebody_else_holds_the_fans()
 
     def _somebody_else_holds_the_fans(self) -> bool:
-        """The fans run at a fixed speed, and not the one Smart ordered last."""
-        summary = fan_summary()
-        if not _ok_fans(summary) or _summary_indicates_auto(summary):
-            return False
+        """The fans hold a fixed speed, and not the one Smart ordered last.
+
+        While an order stands, two clear readings have to agree: letting go by mistake would leave
+        Smart's own speed roaring with nobody to end it.
+        """
         with self._lock:
             full, rpm = self._commanded_max, self._current_target_rpm
-        if (full and _summary_indicates_max(summary)) or (rpm and _verify_rpm_target(summary, rpm)):
+
+        def another_speed() -> bool:
+            summary = fan_summary()
+            fans = _ok_fans(summary)
+            if not fans or _summary_indicates_auto(summary):
+                return False
+            if not (full or rpm):
+                return True
+            if (full and _summary_indicates_max(summary)) or (rpm and _verify_rpm_target(summary, rpm)):
+                return False
+            return all(
+                fan.get("target_rpm") is not None
+                and str(fan.get("mode") or "").strip().lower() not in _AUTO_FAN_MODES
+                for fan in fans
+            )
+
+        if not another_speed():
             return False
+        if full or rpm:
+            time.sleep(0.5)
+            if not another_speed():
+                return False
         self._tell_once("[smart-fan] the fans hold a speed Smart did not set, leaving them alone")
         return True
 
@@ -3357,7 +3381,8 @@ class SmartFanController:
             cleanup, self._cleanup = self._cleanup, None
             self._forget_order_locked()
             self._cond.notify_all()
-        _clear_max_marker(getattr(cleanup, "owner_token", None))
+        if token := getattr(cleanup, "owner_token", None):
+            _clear_max_marker(token)
 
     def _forget_order_locked(self) -> None:
         self._requested_level = 0
