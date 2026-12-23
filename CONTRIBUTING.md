@@ -12,3 +12,9 @@ scripts/fresh_venv_smoke.sh
 ```
 
 Benchmarks must include hardware, model, quantization, sampler, token count, profile, fan mode, date, and commit. Do not use fan-controlled runs for product headline claims.
+
+## Metal kernels
+
+The kernels a Python module launches are in the `.metal` file beside it, such as `mtplx/verify_qmv.metal` for `mtplx/verify_qmv.py`. Shaders shared by the V3 engine are in `native/kernels/v3`.
+
+To change a kernel, edit the text between its `MARK` and `END` lines. It reaches the GPU compiler exactly as written, comments included. `python -m pytest tests/test_metal_files.py` checks every file.

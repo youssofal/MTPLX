@@ -27,6 +27,8 @@ if __name__ == "__main__" and "--gpu-parity" not in sys.argv:
 import numpy as np
 import pytest
 
+from tests.metal_source import module_source
+
 
 @pytest.fixture(scope="module", autouse=True)
 def _cpu_default_device():
@@ -869,7 +871,7 @@ def test_offline_metal_compile_qsa_nax_split_verify() -> None:
 def test_hygiene_no_em_dashes_or_metal_capture_lambdas() -> None:
     lambda_re = re.compile(r"\[\s*&")
     for rel in (*OWNED_KERNEL_FILES, "tests/test_uncap_m16_verify_kernels.py"):
-        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        text = module_source(REPO_ROOT / rel)
         assert "\u2014" not in text, f"Found U+2014 em dash in {rel}"
     for label, src in (
         ("hc_q4_l1", hc_verify_read_q4._FUSED_L1_Q4_SOURCE),

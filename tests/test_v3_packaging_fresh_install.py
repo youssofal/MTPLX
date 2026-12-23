@@ -133,27 +133,6 @@ def test_manifest_and_v3_tree_completeness():
         assert (REPO_ROOT / required_module).is_file(), f"Missing V3 module/file: {required_module}"
 
 
-def test_setup_py_stages_v3_shaders_into_wheel_layout(tmp_path: Path):
-    setup_text = (REPO_ROOT / "setup.py").read_text(encoding="utf-8")
-    assert "class BuildPyWithV3Shaders" in setup_text
-    assert '"build_py": BuildPyWithV3Shaders' in setup_text
-    assert 'build_lib / "mtplx" / "native" / "kernels" / "v3"' in setup_text
-    assert 'build_lib / "native" / "kernels" / "v3"' in setup_text
-
-    # Simulate staging directly into an isolated build_lib directory and confirm
-    # every shader is copied cleanly with zero private checkout paths.
-    shader_dir = REPO_ROOT / "native" / "kernels" / "v3"
-    for target_rel in (Path("mtplx/native/kernels/v3"), Path("native/kernels/v3")):
-        dst_dir = tmp_path / target_rel
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        for name in EXPECTED_V3_SHADERS:
-            src = shader_dir / name
-            data = src.read_text(encoding="utf-8")
-            assert PRIVATE_PATH_RE.search(data) is None, f"Private path in {src}"
-            (dst_dir / name).write_text(data, encoding="utf-8")
-        assert {p.name for p in dst_dir.iterdir()} == EXPECTED_V3_SHADERS
-
-
 def test_zero_hardcoded_local_paths_in_packaging_and_app_sources():
     targets = [
         REPO_ROOT / "pyproject.toml",

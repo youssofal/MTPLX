@@ -35,6 +35,8 @@ if __name__ == "__main__":
 
 import pytest
 
+from tests.metal_source import module_source
+
 
 @pytest.fixture(scope="module", autouse=True)
 def _cpu_default_device():
@@ -747,12 +749,10 @@ def test_indirect_grid_validation_and_unified_min_rows(
     assert "or 9)" not in inst_src
 
     # Hardware gate must use Apple10+ nax_detect, never MTLGPUFamilyMetal4.
-    mod_src = _MODULE_PATH.read_text(encoding="utf-8")
+    mod_src = module_source(_MODULE_PATH)
     assert "MTLGPUFamilyMetal4" not in mod_src or "never ``MTLGPUFamilyMetal4``" in mod_src
     assert "nax_detect.nax_available()" in mod_src
-    assert "MTLGPUFamilyMetal4" not in (_REPO_ROOT / "mtplx" / "kernels" / "moe_grouped_verify.py").read_text(
-        encoding="utf-8"
-    )
+    assert "MTLGPUFamilyMetal4" not in module_source(_REPO_ROOT / "mtplx" / "kernels" / "moe_grouped_verify.py")
 
     with pytest.raises(ValueError):
         _snax.gate_up_col_tiles(48)
@@ -1401,7 +1401,7 @@ def test_law4_and_msl_hygiene() -> None:
     forbidden = [base64.b64decode(t).decode("ascii") for t in forbidden_b64]
 
     for path in (_MODULE_PATH, _TEST_PATH):
-        text = path.read_text(encoding="utf-8")
+        text = module_source(path)
         assert "\u2014" not in text, f"em dash (U+2014) found in {path.name}"
         low = text.lower()
         for tok in forbidden:

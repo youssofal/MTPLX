@@ -42,6 +42,7 @@ from mtplx.attention_context import attention_phase
 from mtplx.kernels import gdn_chunked_wy_nax as wy
 from mtplx.kernels import gdn_recurrence_wide as wide
 from mtplx.kernels import prefill_moe_tiles as pmt
+from tests.metal_source import module_source
 
 ROOT = Path(__file__).resolve().parents[1]
 GIB = 1024**3
@@ -952,7 +953,7 @@ def test_ple_low_entropy_bypass_turns_8_of_10_ineligible_into_10_of_10_hits(
 
 
 def test_static_invariants_red_s_ple_and_clean_room() -> None:
-    wy_src = (ROOT / "mtplx" / "kernels" / "gdn_chunked_wy_nax.py").read_text("utf-8")
+    wy_src = module_source(ROOT / "mtplx" / "kernels" / "gdn_chunked_wy_nax.py")
     assert wy_src.count("threadgroup float red_s[8];") == 2
     assert "red_s[4 + sg] = r_lm;" in wy_src
     assert "red_s[sg] = u_lm;" in wy_src
@@ -979,7 +980,7 @@ def test_static_invariants_red_s_ple_and_clean_room() -> None:
     import re
 
     for rel in owned:
-        txt = (ROOT / rel).read_text("utf-8").lower()
+        txt = module_source(ROOT / rel).lower()
         for tok in banned:
             pat = rf"\b{re.escape(tok)}\b" if tok == ("u" + "zu") else re.escape(tok)
             assert re.search(pat, txt) is None, f"disallowed token {tok!r} in {rel}"

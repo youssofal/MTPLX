@@ -199,7 +199,10 @@ def compute_kernel_source_sha256(
     extra_texts: Sequence[str] = (),
     callables: Sequence[Callable[..., Any]] = (),
 ) -> str:
-    """Compute a deterministic SHA-256 over kernel source files and callables."""
+    """Compute a deterministic SHA-256 over kernel source files and callables.
+
+    A module stands for its ``.metal`` file too: that is where its kernels are written.
+    """
     hasher = hashlib.sha256()
     resolved_paths: list[Path] = []
     seen: set[str] = set()
@@ -213,6 +216,8 @@ def compute_kernel_source_sha256(
         if key not in seen:
             seen.add(key)
             resolved_paths.append(path)
+            if path.suffix == ".py" and path.with_suffix(".metal").is_file():
+                _add_path(path.with_suffix(".metal"))
 
     for path in source_paths:
         _add_path(path)

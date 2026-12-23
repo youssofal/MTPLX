@@ -212,16 +212,8 @@ def test_nemochonk_packaging_registration(tmp_path: Path) -> None:
     for shader in NEMOCHONK_SHADERS:
         assert shader in cmake_txt, f"{shader} not registered in native/CMakeLists.txt"
 
-    # 3. setup.py BuildPyWithV3Shaders requires and stages all 4 nemochonk_*.metal shaders
-    setup_txt = (REPO_ROOT / "setup.py").read_text(encoding="utf-8")
-    for shader in NEMOCHONK_SHADERS:
-        assert shader in setup_txt, f"{shader} not in setup.py _REQUIRED_V3_SHADERS"
+    # 3. Every wheel carries them: tests/test_metal_files.py builds one and compares it with the tree.
 
-    # Simulate BuildPyWithV3Shaders staging into build_lib
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("_test_setup_mod", REPO_ROOT / "setup.py")
-    assert spec is not None and spec.loader is not None
     # Verify shader_path() resolution from all 4 wrappers
     for mod, expected in (
         (nc_gdp, "nemochonk_gdp.metal"),

@@ -30,6 +30,7 @@ from mtplx.compile_state import compiled_step_body
 from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR, StepIR
 from mtplx.kernels import gdn_batched_commit, gdn_rows_fused, launch_cuts, qsa_pooled_row
 from mtplx.models import qwen4_exp as q4
+from tests.metal_source import module_source
 
 
 _GPU_ONLY = pytest.mark.skipif(
@@ -519,7 +520,7 @@ def test_gdn_rows_slot20_abi_and_reuse_recurrent_state_batched(batch: int, hv: i
     assert "bhv / (uint)HV" in gdn_rows_fused._SOURCE_STOCK_CONV
     assert "bhv % (uint)HV" in gdn_rows_fused._SOURCE_STOCK_CONV
     assert not hasattr(gdn_rows_fused, "_sigmoid_op")
-    assert "struct Sigmoid" not in Path(gdn_rows_fused.__file__).read_text(encoding="utf-8")
+    assert "struct Sigmoid" not in module_source(gdn_rows_fused.__file__)
 
     # Inline-SiLU stock-conv (12 inputs -> dstate_out at slot 20) engages reuse.
     ir20 = _make_reuse_ir(

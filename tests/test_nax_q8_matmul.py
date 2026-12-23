@@ -47,6 +47,7 @@ import pytest
 
 from mtplx import nax_detect
 from mtplx.kernels import nax_q8_matmul as q8
+from tests.metal_source import module_source
 
 _ROOT = Path(__file__).resolve().parents[1]
 _MODULE_REL = "mtplx/kernels/nax_q8_matmul.py"
@@ -679,7 +680,7 @@ def test_repo_m1_704_thread_ceiling_static_scanner() -> None:
     """Confirm nax_q8_matmul.py passes the repo-wide Apple7/M1 704-thread scanner."""
     from tests.test_metal_thread_ceiling_m1 import scan_python_source
 
-    src = _MODULE_PATH.read_text(encoding="utf-8")
+    src = module_source(_MODULE_PATH)
     unguarded = [site for site in scan_python_source(_MODULE_REL, src) if not site.guarded]
     assert not unguarded, f"Unguarded >704 thread sites found: {unguarded}"
 
@@ -1059,7 +1060,7 @@ def test_law4_hygiene_and_py_compile() -> None:
     banned = [bytes(tok).decode("ascii") for tok in encoded_tokens]
 
     for path in (_MODULE_PATH, _TEST_PATH):
-        text = path.read_text(encoding="utf-8")
+        text = module_source(path)
         assert "\u2014" not in text, f"Found disallowed em dash (U+2014) in {path.name}"
         low = text.lower()
         for word in banned:
@@ -1067,7 +1068,7 @@ def test_law4_hygiene_and_py_compile() -> None:
             assert re.search(pat, low) is None, f"Disallowed token in {path.name}"
         py_compile.compile(str(path), doraise=True)
 
-    mod_src = _MODULE_PATH.read_text(encoding="utf-8")
+    mod_src = module_source(_MODULE_PATH)
     assert "[&]" not in mod_src and "[=]" not in mod_src, "Disallowed C++ capture lambda"
 
 
