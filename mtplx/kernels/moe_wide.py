@@ -3,11 +3,17 @@
 One launch ranks the rows' experts and groups the picks by expert, whatever the number of rows up to 128.
 The products over the live experts are ``moe_staged_nax``'s. The shared expert, which every row takes,
 runs beside them instead of before them.
+
+Class C: those products round differently from the exact ones. The class's own bound against the exact kernels
+(0.002 nats, 98.5% the same first choice) is not met: over 830 prompt tokens 94.9% of the first choices agree.
+What is shown is that the products are no further from a 32-bit reference than the exact ones: mean divergence
+0.0244 nats against 0.0247 (4-bit experts, 16 agents, 8,192 tokens). 8-bit experts have no such score.
 """
 
 from __future__ import annotations
 
 import hashlib
+import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
@@ -29,6 +35,7 @@ _SOURCE = next(
 
 CUT = "moe_wide"
 MAX_ROWS = 128
+TIMED_EXPERTS = 256  # the step has only been timed against the present one on blocks of this size
 _ATTR = "_mtplx_moe_wide"
 _NAMES = {mx.bfloat16: "bfloat", mx.float16: "half", mx.float32: "float"}
 
@@ -107,9 +114,9 @@ def forward(block, x, hyper=None, inject=None):
     # The router alone holds up the experts. The shared expert runs beside them.
     if p.routed_h32:
         logits, shared_logits, rows = mg.route_logits_prerotate(
-            flat, triple(block.gate), triple(gate), experts.gu_hadamard_in_signs, packing=p, geom=geom)
+            flat, triple(block.gate), triple(gate), experts.gu_hadamard_in_signs, packing=p, geom=geom, any_rows=True)
     else:
-        logits, shared_logits = mg.route_logits(flat, triple(block.gate), triple(gate), packing=p, geom=geom)
+        logits, shared_logits = mg.route_logits(flat, triple(block.gate), triple(gate), packing=p, geom=geom, any_rows=True)
     shared_h = mg._shared_glu_epilogue(dense(flat, (shared.gu_weight, shared.gu_scales, shared.gu_biases)), mg.silu_table(dtype))
     shared_y = dense(shared_h, triple(shared.down_proj))
 
@@ -148,7 +155,7 @@ def _refusal(layer):
     if not staged.serves(MAX_ROWS, g.hidden, g.inter, g.top_k, routed_mode=p.routed_mode, routed_bits=p.routed_bits, routed_group=p.routed_group,
                          down_mode=p.eff_routed_down_mode, down_bits=p.eff_routed_down_bits, down_group=p.eff_routed_down_group, dtype=dtype):
         return f"no matrix products for {p} {g}"
-    if not p.has_shared or g.num_experts % 32 or g.num_experts > 512:
+    if not p.has_shared or g.num_experts % 32:
         return f"no grouping for {g}"
     return None
 
@@ -163,14 +170,16 @@ def _sample(block, m, h, dtype):
 
 def _first_rows(block):
     """4-bit experts cost more arithmetic than reading, and this step does less of it from 8 rows on. 8-bit ones
-    are held up by reading, which the exact step does as well below 16 rows."""
-    return 8 if mg.packing_of(block).routed_bits == 4 else 16
+    are held up by reading: they join where the present step leaves its exact kernels, at 17 rows. At 16 they gain
+    too, but a whole model with 8-bit experts has not been scored against the 32-bit reference there."""
+    return 8 if mg.packing_of(block).routed_bits == 4 else mg.LOSSLESS_STAGED_NAX_MIN_ROWS
 
 
 def _check(block):
-    """Whether the step equals the exact one here, at one or two rows an expert and at many."""
+    """Whether the step equals the exact one here, at one or two rows an expert and at many. These three widths
+    build every kernel of ours that any group will launch."""
     dtype, h = mg._stream_dtype_of(block), int(mg.geometry_of(block).hidden)
-    for m in (8, 40):
+    for m in (8, 12, 40):
         x = _sample(block, m, h, dtype)
         error = mg._lut4_outputs_close(mg.forward(block, x, context=launch_cuts.COMPILED, allow_staged_nax=False), forward(block, x), dtype)
         if error is not None:
@@ -180,31 +189,45 @@ def _check(block):
 
 def install(layers, proofs) -> dict:
     """Bind the step to every layer it is right for on this Mac. One check per kind of layer, at load: a new
-    group size then has nothing left to prove while the agents wait."""
+    group size then has nothing left to prove while the agents wait. A layer left out is named in ``/health``,
+    and on the console when this Mac and model should have had the step."""
     report = {"cut": CUT, "layers": len(layers), "from_rows": {}, "declined": {}}
-    if not (launch_cuts.on_gpu() and nax_detect.nax_available()):
-        report["declined"]["no matrix unit"] = len(layers)
+    if not (layers and launch_cuts.requested(CUT) and launch_cuts.on_gpu()):
         return report
+
+    def leave_out(reason, count=1):
+        report["declined"][reason] = report["declined"].get(reason, 0) + count
+
+    not_meant = ("no matrix unit" if not nax_detect.nax_available() else
+                 f"not timed above {TIMED_EXPERTS} experts" if layers[0].mlp.num_experts > TIMED_EXPERTS else None)
+    if not_meant:
+        leave_out(not_meant, len(layers))
+        launch_cuts.declined(CUT, not_meant, at_install=True)
+        return report
+
     shader = hashlib.sha256(_SOURCE.read_bytes()).hexdigest()[:16]  # a proof is for these kernels only
     kinds = {}
     for layer in layers:
         reason = _refusal(layer)
         if reason is not None:
-            report["declined"][reason] = report["declined"].get(reason, 0) + 1
+            leave_out(reason)
+            launch_cuts.declined(CUT, reason, at_install=True)
             continue
         block = layer.mlp
         key = [shader, *map(str, mg.packing_of(block)), *map(str, mg.geometry_of(block, layer=layer)), _NAMES[mg._stream_dtype_of(block)]]
         kinds.setdefault(tuple(key), []).append(block)
     for key, blocks in kinds.items():
-        right, reason = proofs.decide(CUT, list(key), lambda: _check(blocks[0]))
+        right, reason = proofs.verdict(CUT, list(key), lambda: _check(blocks[0]))
         first = _first_rows(blocks[0])
         for block in blocks:
             setattr(block, _ATTR, (first, mg._stream_dtype_of(block)) if right else None)
-        if not right:
-            report["declined"][str(reason)] = report["declined"].get(str(reason), 0) + len(blocks)
-            launch_cuts.declined(CUT, str(reason), at_install=True)
-        else:
+        if right:
             report["from_rows"][first] = report["from_rows"].get(first, 0) + len(blocks)
+        else:
+            leave_out(reason, len(blocks))
+    if report["declined"]:
+        print(f"[mtplx] WARNING: groups of agents keep the slower expert step on {sum(report['declined'].values())} of "
+              f"{len(layers)} layers: {'; '.join(report['declined'])}", file=sys.stderr, flush=True)
     return report
 
 

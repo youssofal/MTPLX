@@ -2038,8 +2038,8 @@ def load(
         if qwen4_qproduct_enabled():
             runtime.qwen4_qproduct_report = install_qwen4_qproduct(runtime.model)
             logger.info("[qwen4-qproduct] %s", runtime.qwen4_qproduct_report)
-            # The whole-model comparison that cleared these kernels ran on 4-bit experts.
-            if 8 in runtime.qwen4_moe_wide_report["from_rows"]:
+            # The whole-model comparison of these kernels ran on 4-bit experts.
+            if moe_layers and getattr(moe_layers[0].mlp.switch_mlp, "bits", None) == 4:
                 runtime.qwen4_group_kernels_report = install_group_kernels(moe_layers[0].mlp.gate.scales.dtype, proofs)
                 for kernel, verdict in runtime.qwen4_group_kernels_report.items():
                     if "refused" in verdict:

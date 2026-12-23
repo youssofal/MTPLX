@@ -16,6 +16,7 @@ import os
 import sys
 import sysconfig
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ LEGACY_SPIN_LEAD_ENV = "MTPLX_NATIVE_ENGINE_SPIN_US"
 DEFAULT_QWEN4_SPIN_LEAD_US = 500
 # Safe upper cap (matches native Engine::kMaxSpinLeadUs) so idle CPU/power is never wasted.
 MAX_SPIN_LEAD_US = 2_000
+MLX_BEAT_S = 1.0  # see Engine._beat
 # Test aid, off unless set: the module's start check reports a failure, as a broken build's
 # would, so a release gate can drive the fallback on an installed wheel without touching it.
 TEST_FAIL_START_ENV = "MTPLX_NATIVE_ENGINE_TEST_FAIL_START"
@@ -619,6 +621,7 @@ class Engine:
             self.split = max(0, int(raw_split)) if raw_split else DEFAULT_SPLIT
         except ValueError:
             self.split = DEFAULT_SPLIT
+        self._beat_at = time.monotonic() + MLX_BEAT_S
 
     def info(self) -> dict:
         info = dict(self._native.info())
@@ -841,6 +844,7 @@ class Engine:
             if lost is not None:
                 raise lost
             return None, decline
+        self._beat()
         self._maybe_lose(program)
         return outputs, ""
 
@@ -941,6 +945,7 @@ class Engine:
             if lost is not None:
                 raise lost
             return None, decline, None, None
+        self._beat()
         self._maybe_lose(program)
         return outputs, "", pkt_tuple, commit_tuple
 
@@ -955,7 +960,25 @@ class Engine:
             return (program.native, self._program_split(program), *self._form(program),
                     self.min_run, self.encode_early)
 
-        return run(bind(draft) if draft is not None else (), bind(verify), *inputs)
+        done = run(bind(draft) if draft is not None else (), bind(verify), *inputs)
+        self._beat()
+        return done
+
+    def _beat(self) -> None:
+        """Once a second, one tiny command on MLX's own queue while only this engine's queue works.
+
+        macOS takes a queue's residency set off the GPU after about 2.5 s without a command. The set on
+        MLX's queue holds the weights and every cache, so the next MLX command (an agent joins or leaves,
+        an answer is saved) first waited for all of it: 190 ms for 21 GiB on an M5 Max.
+        """
+
+        now = time.monotonic()
+        if now < self._beat_at:
+            return
+        self._beat_at = now + MLX_BEAT_S
+        import mlx.core as mx
+
+        mx.async_eval(mx.arange(8) + 1)
 
     def set_spin_lead_us(self, us: int) -> int:
         """Configure bounded spin-lead wait (microseconds) before replay completion."""
@@ -1077,6 +1100,7 @@ class Engine:
             if lost is not None:
                 raise lost
             return None, decline
+        self._beat()
         self._maybe_lose(program)
         return outputs, ""
 

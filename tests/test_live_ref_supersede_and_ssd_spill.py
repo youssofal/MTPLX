@@ -743,8 +743,8 @@ def test_live_ref_eviction_calls_mlx_clear_cache_above_threshold(monkeypatch):
     assert bank_zero.shrink_to_bytes(0) == 1
     assert calls == []
 
-    # >= 256 MiB with active MLX cache_memory > 0 -> called for shrink_to_bytes,
-    # _evict_if_needed, and _supersede_contained_prefixes.
+    # >= 256 MiB with active MLX cache_memory > 0 -> called for shrink_to_bytes
+    # and _evict_if_needed.
     cache_mem["bytes"] = 512 * MIB
     bank = SessionBank(
         max_entries=8, max_bytes=1 * GIB, per_session_max_bytes=64 * MIB
@@ -753,14 +753,17 @@ def test_live_ref_eviction_calls_mlx_clear_cache_above_threshold(monkeypatch):
     assert bank.shrink_to_bytes(0) == 1
     assert len(calls) == 1
 
-    # _supersede_contained_prefixes freeing >= 256 MiB live-ref lease:
+    # A newer state takes over from an older one, under the same tokens or in the
+    # same chat: the allocator keeps those rows for the next turn.
     _put_lease(bank, [10, 11, 12], session_id="anon-s1", nbytes=512 * MIB)
     _put_lease(bank, [10, 11, 12, 13], session_id="anon-s2", nbytes=512 * MIB)
-    assert len(calls) == 2
+    _put_lease(bank, [10, 11, 14, 15], session_id="anon-s2", nbytes=512 * MIB)
+    assert [e.token_ids for e in bank._entries.values()] == [(10, 11, 14, 15)]
+    assert len(calls) == 1
 
     # _evict_if_needed freeing >= 256 MiB live-ref lease:
     _put_lease(bank, [20, 21, 22], session_id="anon-b1", nbytes=768 * MIB)
-    assert len(calls) == 3
+    assert len(calls) == 2
 
 
 # --------------------------------------------------------------------------

@@ -93,8 +93,9 @@ def test_the_probe_reads_the_manifest_only(tmp_path, monkeypatch):
         before = cold.stats()
         probe = {"model_path": MODEL, "mtp_enabled": True}
         assert bank.cold_exact_prefix_len(PROMPT, **probe) == len(SPILLED)
-        # B's prompt shares only the opening: no whole prefix on SSD.
-        assert bank.cold_exact_prefix_len(tuple(NEIGHBOUR), **probe) == 0
+        # A prompt that shares only the opening: no whole prefix on SSD. (Not
+        # B's own: the writer may have saved B by now.)
+        assert bank.cold_exact_prefix_len((*SPILLED[:16], *range(200, 230)), **probe) == 0
         # Another identity never matches.
         assert bank.cold_exact_prefix_len(PROMPT, model_path="other", mtp_enabled=True) == 0
         assert calls == []

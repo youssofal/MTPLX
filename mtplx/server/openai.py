@@ -11166,6 +11166,35 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
             "content_block_stop", {"type": "content_block_stop", "index": index}
         )
 
+    def sign_of_life() -> list[str]:
+        """An event that says nothing, on the block that is open now."""
+        nonlocal active_thinking_index, next_block_index, opened_any_block
+        events: list[str] = []
+        if active_text_index is not None:
+            index, delta = active_text_index, {"type": "text_delta", "text": ""}
+        elif active_thinking_index is None and opened_tool_block:
+            index, delta = next_block_index - 1, {"type": "input_json_delta", "partial_json": ""}
+        else:
+            if active_thinking_index is None:
+                active_thinking_index = next_block_index
+                next_block_index += 1
+                opened_any_block = True
+                events.append(
+                    start_content_block(
+                        active_thinking_index,
+                        {"type": "thinking", "thinking": "", "signature": "mtplx-reasoning"},
+                    )
+                )
+            index, delta = active_thinking_index, {"type": "thinking_delta", "thinking": ""}
+        events.append(
+            _anthropic_sse(
+                "content_block_delta",
+                {"type": "content_block_delta", "index": index, "delta": delta},
+            )
+        )
+        return events
+
+    quiet_since = time.perf_counter()
     try:
         async for data in _iter_sse_data(body_iterator):
             if data.startswith(":"):
@@ -11185,27 +11214,8 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
                 # the model's own reasoning (which streams first on
                 # thinking-default models) continues seamlessly in the
                 # same block once prefill completes.
-                if active_thinking_index is None and active_text_index is None:
-                    active_thinking_index = next_block_index
-                    next_block_index += 1
-                    opened_any_block = True
-                    yield start_content_block(
-                        active_thinking_index,
-                        {
-                            "type": "thinking",
-                            "thinking": "",
-                            "signature": "mtplx-reasoning",
-                        },
-                    )
-                if active_thinking_index is not None:
-                    yield _anthropic_sse(
-                        "content_block_delta",
-                        {
-                            "type": "content_block_delta",
-                            "index": active_thinking_index,
-                            "delta": {"type": "thinking_delta", "thinking": ""},
-                        },
-                    )
+                for event in sign_of_life():
+                    yield event
                 continue
             if data == "[DONE]":
                 break
@@ -11241,12 +11251,23 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
                     },
                 )
                 return
+            if (
+                payload.get("mtplx_progress") is not None
+                and time.perf_counter() - quiet_since >= SSE_KEEPALIVE_DEFAULT_INTERVAL_S
+            ):
+                # A tool call is checked whole before it is sent. A long file
+                # written through one would be minutes of silence.
+                quiet_since = time.perf_counter()
+                for event in sign_of_life():
+                    yield event
             if payload.get("usage"):
                 usage = _anthropic_usage_from_openai_usage(payload.get("usage"))
             if payload.get("mtplx_stats") is not None:
                 mtplx_stats = payload.get("mtplx_stats")
             for choice in payload.get("choices") or []:
                 delta = choice.get("delta") or {}
+                if delta:
+                    quiet_since = time.perf_counter()
                 reasoning_text = str(delta.get("reasoning_content") or "")
                 if reasoning_text:
                     if active_text_index is not None:
@@ -59512,8 +59533,6 @@ class _BackgroundWarmup:
             if self.steps and _server_vision_spec(state) is not None:
                 # Its rounds run the same programs. What is new to it is the picture tower.
                 self.steps.append({**self.steps[0], "kind": "picture"})
-            if self.steps and status_host.get("first_size_proved"):  # before the ready line
-                self.steps[0]["state"] = "ok"
         self.steps += [
             {"kind": "lane", "name": s.name, "state": "pending", "elapsed_s": 0.0, "yields": 0}
             for s in _rehearsal.STEPS
@@ -59645,8 +59664,6 @@ class _BackgroundWarmup:
             self._publish()
 
     def _run_step_inner(self, index: int) -> None:
-        while index < len(self.steps) and self.steps[index]["state"] == "ok":
-            index += 1
         if index >= len(self.steps):
             self._finish()
             return
@@ -59784,16 +59801,19 @@ class _BackgroundWarmup:
         if step["kind"] == "lane":
             lane = next(s for s in _rehearsal.STEPS if s.name == step["name"])
             return bool(lane.run(self.state, stop.is_set))
-        prompt, splice = _rehearsal.invented_tokens(16), None
+        rows, splice = int(step["rows"]), None
+        # Nano reads this prompt itself, in pieces of up to 256: a short and a long one, and
+        # past 2,048 tokens in the other kind of attention. The 35B lays out its own.
+        prompt = _rehearsal.invented_tokens(300 if rows <= 2048 else 2048 + 300)
         if step["kind"] == "picture":
             spec = _server_vision_spec(self.state)
             picture = [spec.vision_start_token_id, spec.image_token_id, spec.vision_end_token_id]
             prompt, splice = _materialize_vision_splice(
-                self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:]]
+                self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:16]]
             )
-        # As long as a chat gets before it opens on the next size.
-        rows = int(step["rows"])
-        with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1100)) as rehearsal:
+        # As long as a chat gets before it opens on the next size: the rehearsal's own
+        # prompt (280 tokens) and 1,024 of answer still have to fit.
+        with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1400)) as rehearsal:
             generated = _idle_generation(
                 self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice
             )
@@ -59961,9 +59981,9 @@ def _prewarm_gqa_packed_pipelines() -> bool:
 
 
 #: Enough to prove what a first answer runs on, so that a message sent the moment the
-#: server is ready finds it (1.6 s on an M5 Max). The first start after an update builds its
-#: kernels too: it stops here and goes on while idle.
-START_REHEARSAL_S = 2.0
+#: server is ready finds it (1.0 s for the 35B, 1.6 s for Nano on an M5 Max). The first start
+#: after an update builds its kernels too: it stops here and goes on while idle.
+START_REHEARSAL_S = 3.0
 
 
 def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
@@ -59988,10 +60008,11 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         def warm() -> dict[str, Any]:
             # With the block drafter and on Nano the work goes into the programs a first
             # answer runs on; the idle server proves the rest.
+            # Nano reads this prompt itself: more than 32 rows use other kernels than fewer.
             with _rehearsal.rehearsing(0, seconds=START_REHEARSAL_S) if rehearse else nullcontext() as guard:
-                made = _run_generation(
+                return _run_generation(
                     state,
-                    prompt_ids,
+                    _rehearsal.invented_tokens(256 + 24) if rehearse else prompt_ids,
                     max_tokens=None if rehearse else warmup_tokens,
                     temperature=state.args.temperature,
                     top_p=state.args.top_p,
@@ -59999,9 +60020,8 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                     seed=0,
                     request_observability={"warmup": True},
                     cancel_event=guard,
+                    prefill_chunk_tokens=256 if rehearse else None,
                 )
-            status["first_size_proved"] = bool(rehearse and guard.walk is not None and guard.walk.proved)
-            return made
 
         generated = _submit_foreground_model_work(state, warm, batch_key="startup.warmup").result()
     except BaseException as exc:

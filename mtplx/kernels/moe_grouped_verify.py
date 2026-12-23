@@ -2187,12 +2187,17 @@ def _route_logits_kernel(
     dtype: Any,
     prerotate_h32: bool = False,
     has_h32_signs: bool = False,
+    any_rows: bool = False,
 ):
     """Compute ``logits [M, E]`` (and optional ``shared_logits [M]``) in 1 launch.
 
     Uses 1 simdgroup (32 threads) per TG so all GPU cores stay saturated even at
     ``E = 256``, zero ``float[8]`` dequant arrays, exact ``qmv_fast``/``qmv`` at
     ``M = 1`` and exact ``qmv_wide`` at ``M >= 2``.
+
+    ``any_rows`` reads the row count from ``x`` instead of carrying it in the name, for
+    the same bits: one kernel for up to 8 rows, one for up to 12 and one for more, so a
+    group that grows has nothing to compile.
     """
 
     r, h, e = int(rows), int(hidden), int(num_experts)
@@ -2320,7 +2325,7 @@ def _route_logits_kernel(
     # M >= 2: exact qmv_wide_impl, 1 SG (32 threads) per TG for full GPU core occupancy.
     # For M > 16, tile M on grid.y with rpy=16 (vl=4, RV=4) matching M=16 registers while
     # halving weight L2 traffic and dequant work vs rpy=8.
-    rpy = 16 if r > 16 else r
+    rpy = next((n for n in (8, 12) if any_rows and r <= n), 16) if any_rows or r > 16 else r
     y_tiles = (r + rpy - 1) // rpy
     vl = _vec_lanes_for_rows(rpy)
     rv = (rpy + vl - 1) // vl
@@ -2355,6 +2360,9 @@ def _route_logits_kernel(
         load_s_any = load_s_router
         load_b_any = load_b_router
 
+    # A lane past the last row of an ``any_rows`` tile reads the last row again and writes nothing:
+    # with the count known only at run time, a test here would run at every step of the loop.
+    v_row, v_test = ("min(r0 + v_lane * RV + j, RROWS - 1u)", "") if any_rows else ("r0 + v_lane * RV + j", "if (v < RROWS) ")
     if (not has_shared_gate) or (rtb, rtg) == (sgb, sgg):
         loop_body = f"""
         for (uint g = k_lane; g < {r_ng}u; g += 8u) {{
@@ -2366,8 +2374,8 @@ def _route_logits_kernel(
                 {r_load}
                 #pragma clang loop unroll(full)
                 for (uint j = 0u; j < RV; ++j) {{
-                    const uint v = r0 + v_lane * RV + j;
-                    if (v < RROWS) {{
+                    const uint v = {v_row};
+                    {v_test}{{
                         const device bfloat* xc = x + (size_t)v * RK + k0;
                         {r_dot}
                     }}
@@ -2386,8 +2394,8 @@ def _route_logits_kernel(
                     {sg_load}
                     #pragma clang loop unroll(full)
                     for (uint j = 0u; j < RV; ++j) {{
-                        const uint v = r0 + v_lane * RV + j;
-                        if (v < RROWS) {{
+                        const uint v = {v_row};
+                        {v_test}{{
                             const device bfloat* xc = x + (size_t)v * RK + k0;
                             {sg_dot}
                         }}
@@ -2404,8 +2412,8 @@ def _route_logits_kernel(
                     {r_load}
                     #pragma clang loop unroll(full)
                     for (uint j = 0u; j < RV; ++j) {{
-                        const uint v = r0 + v_lane * RV + j;
-                        if (v < RROWS) {{
+                        const uint v = {v_row};
+                        {v_test}{{
                             const device bfloat* xc = x + (size_t)v * RK + k0;
                             {r_dot}
                         }}
@@ -2435,14 +2443,16 @@ def _route_logits_kernel(
     h32_active = bool(prerotate_h32)
     h32_signs_active = bool(h32_active and has_h32_signs)
     h32_blocks_per_row = h // 32
-    h32_extra_blocks = (r * h32_blocks_per_row) if h32_active else 0
+    h32_extra_blocks = ((rpy if any_rows else r) * h32_blocks_per_row) if h32_active else 0
     if h32_active:
         h32_sign_stmt = "hv *= float(h32_signs[hcol]);" if h32_signs_active else ""
-        h32_y_guard = "if (threadgroup_position_in_grid.y > 0u) return;\n        " if y_tiles > 1 else ""
+        h32_y_guard = "if (threadgroup_position_in_grid.y > 0u) return;\n        " if y_tiles > 1 and not any_rows else ""
+        # With any_rows each tile rotates its own rows, so the launch is as wide for every group.
+        h32_row = f"r0 + hb / {h32_blocks_per_row}u;\n        if (hrow >= RROWS) return" if any_rows else f"hb / {h32_blocks_per_row}u"
         h32_branch = f"""
     if (blk >= {total_blocks}u) {{
         {h32_y_guard}const uint hb = blk - {total_blocks}u;
-        const uint hrow = hb / {h32_blocks_per_row}u;
+        const uint hrow = {h32_row};
         const uint hblk = hb % {h32_blocks_per_row}u;
         const uint hcol = hblk * 32u + slid;
         const size_t hoff = (size_t)hrow * {h}u + hcol;
@@ -2455,9 +2465,10 @@ def _route_logits_kernel(
     else:
         h32_branch = ""
 
-    r0_expr = f"threadgroup_position_in_grid.y * {rpy}u" if y_tiles > 1 else "0u"
+    r0_expr = f"threadgroup_position_in_grid.y * {rpy}u" if any_rows or y_tiles > 1 else "0u"
+    rows_decl = "const uint RROWS = uint(x_shape[0]);" if any_rows else f"constexpr uint RROWS = {r}u;"
     source = f"""
-    constexpr uint RROWS = {r}u;
+    {rows_decl}
     constexpr uint RK = {h}u;
     constexpr uint RNEXP = {e}u;
     constexpr uint RNTOT = {ntot}u;
@@ -2512,7 +2523,7 @@ def _route_logits_kernel(
     h32_tag = f"_h32{'sg' if h32_signs_active else ''}" if h32_active else ""
     hdr = (_COMMON_HEADER + _FWHT32_INLINE_HDR) if h32_active else _COMMON_HEADER
     kernel = mx.fast.metal_kernel(
-        name=f"mtplx_moe_grouped_rlog_r{r}_h{h}_e{e}_rb{rtb}g{rtg}_{tag}{h32_tag}" + kernel_suffix(dtype),
+        name=f"mtplx_moe_grouped_rlog_{f'any{rpy}' if any_rows else f'r{r}'}_h{h}_e{e}_rb{rtb}g{rtg}_{tag}{h32_tag}" + kernel_suffix(dtype),
         input_names=input_names,
         output_names=output_names,
         header=specialize(hdr, dtype),
@@ -2523,12 +2534,12 @@ def _route_logits_kernel(
 
 
 @lru_cache(maxsize=64)
-def _shared_glu_epilogue_kernel(rows: int, shared_inter: int, dtype: Any):
-    """Pure-elementwise SwiGLU epilogue for wide (M > 16) shared gate+up QMM output."""
-    m, si = int(rows), int(shared_inter)
+def _shared_glu_epilogue_kernel(shared_inter: int, dtype: Any):
+    """Pure-elementwise SwiGLU epilogue for the shared gate+up QMM output of any number of rows."""
+    si = int(shared_inter)
     source = f"""
     const uint idx = thread_position_in_grid.x;
-    const uint total = {m * si}u;
+    const uint total = uint(gu_raw_shape[0]) * {si}u;
     if (idx >= total) return;
     const uint r = idx / {si}u;
     const uint c = idx - r * {si}u;
@@ -2539,7 +2550,7 @@ def _shared_glu_epilogue_kernel(rows: int, shared_inter: int, dtype: Any):
     shared_h[idx] = bfloat(silu * float(uv));
     """
     return mx.fast.metal_kernel(
-        name=f"mtplx_moe_grouped_sglu_epi_m{m}_si{si}" + kernel_suffix(dtype),
+        name=f"mtplx_moe_grouped_sglu_epi_si{si}" + kernel_suffix(dtype),
         input_names=["gu_raw", "silu_table"],
         output_names=["shared_h"],
         header=specialize(_COMMON_HEADER, dtype),
@@ -2554,7 +2565,7 @@ def _shared_glu_epilogue(gu_raw: mx.array, silu_tbl: mx.array) -> mx.array:
     dtype = gu_raw.dtype
     threads = 256
     grid_x = ((rows * si + threads - 1) // threads) * threads
-    kern = _shared_glu_epilogue_kernel(rows, si, dtype)
+    kern = _shared_glu_epilogue_kernel(si, dtype)
     (out,) = kern(
         inputs=[gu_raw, silu_tbl],
         grid=(grid_x, 1, 1),
@@ -2573,13 +2584,14 @@ def route_logits(
     packing: GroupedMoePacking,
     geom: GroupedMoeGeometry,
     allow_wide_fused: bool = True,
+    any_rows: bool = False,
 ) -> tuple[mx.array, Optional[mx.array]]:
-    """Compute ``(logits [M, E], shared_logits [M] | None)`` in one launch (M <= 64 on GPU)."""
+    """Compute ``(logits [M, E], shared_logits [M] | None)`` in one launch (M <= 64 on GPU, any M with ``any_rows``)."""
 
     rows = int(x.shape[0])
     dtype = x.dtype
     has_sg = gate is not None
-    use_qmm_wide = rows > 16 and (
+    use_qmm_wide = not any_rows and rows > 16 and (
         not allow_wide_fused
         or rows > MAX_ROWS
         or mx.default_device() != mx.gpu
@@ -2616,6 +2628,7 @@ def route_logits(
         packing.eff_shared_gate_bits,
         packing.eff_shared_gate_group,
         dtype,
+        any_rows=any_rows,
     )
     if has_sg:
         logits, shared_logits = kernel(
@@ -2645,13 +2658,15 @@ def route_logits_prerotate(
     packing: GroupedMoePacking,
     geom: GroupedMoeGeometry,
     allow_wide_fused: bool = True,
+    any_rows: bool = False,
 ) -> tuple[mx.array, Optional[mx.array], mx.array]:
     """Compute ``(logits, shared_logits | None, x_rot_fp16)`` in a single Metal launch."""
 
     rows = int(x.shape[0])
     dtype = x.dtype
     use_unfused = rows == 1 or (
-        rows > 16
+        not any_rows
+        and rows > 16
         and (
             not allow_wide_fused
             or rows > MAX_ROWS
@@ -2678,6 +2693,7 @@ def route_logits_prerotate(
         dtype,
         prerotate_h32=True,
         has_h32_signs=has_signs,
+        any_rows=any_rows,
     )
     inputs: list[mx.array] = [x, *router]
     out_shapes = [(rows, geom.num_experts)]

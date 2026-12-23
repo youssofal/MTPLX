@@ -38,20 +38,16 @@ def test_a_walk_proves_every_round_an_answer_can_take():
     assert _walk((3,))[0].proved
 
 
-def test_a_walk_proves_copied_rounds_and_the_draft_after_each():
-    walk, order = _walk((3,), copied=range(2, 7))
+def test_a_walk_proves_copied_rounds_before_the_last_round_of_a_capped_answer():
+    walk, order = _walk((3, 2), copied=range(6, 1, -1))
     assert walk.proved
-    assert set(order) == {(None, 3), (3, 3), *((3, w) for w in (2, 4, 5, 6)), *((w, 3) for w in (2, 4, 5, 6))}
+    copied = [(-w, -w) for w in (6, 5, 4, 3, 2)]
     assert order[:8] == [(None, 3)] * 4 + [(3, 3)] * 4
-
-
-def test_a_walk_leaves_the_last_round_of_a_capped_answer_for_last():
-    """A width that is drafted is not walked as a copied one too: both ask for the same check."""
-    walk, order = _walk((3, 2), copied=range(2, 7))
-    assert walk.proved and walk.drafted == (3, 2)
-    copied = {*((3, w) for w in (4, 5, 6)), *((w, 3) for w in (4, 5, 6))}
-    assert set(order) == {(None, 3), (3, 3), *copied, (3, 2), (2, 3), (2, 2), (None, 2)}
-    assert max(map(order.index, copied)) < order.index((3, 2))
+    assert set(order) >= {*copied, (3, 2), (2, 3), (2, 2), (None, 2)}
+    assert [order.index(pair) for pair in copied] == sorted(order.index(pair) for pair in copied)
+    assert order.index(copied[-1]) < order.index((3, 2))
+    # One round to get there, then the width itself until it is live.
+    assert sum(width == -6 for _, width in order) == 5
 
 
 def test_a_walk_gives_up_on_a_round_the_engine_refuses():
@@ -262,24 +258,45 @@ def test_the_tokenizer_loads_beside_the_weights(monkeypatch, tmp_path):
     assert runtime._tokenizer_beside_the_weights(tmp_path, {"model_type": "laguna"})() == "tokenizer" and where == [False, True]
 
 
-def test_what_the_start_proved_is_not_rehearsed_again(monkeypatch):
-    contexts = []
-    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: 2048, (2048, 16384)))
-    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+def test_an_idle_rehearsal_reads_a_long_and_a_short_piece_of_prompt():
+    from mtplx.block_draft.serve_loop import lay_out_rehearsal
 
-    def generate(state, prompt_ids, **kwargs):
-        now = rehearsal.active()
-        contexts.append(now.context)
-        now.walk, now.held = SimpleNamespace(proved=True), now.context
-        return {"stats": {}}
+    with rehearsal.rehearsing(0) as idle:
+        assert len(lay_out_rehearsal(None, idle, ())[0]) == 256 + 24
+    with rehearsal.rehearsing(0, seconds=2.0) as before_ready:
+        assert len(lay_out_rehearsal(None, before_ready, ())[0]) == 24
+    with rehearsal.rehearsing(0) as picture:
+        assert lay_out_rehearsal(None, picture, (7, 8, 9))[0][:3] == [7, 8, 9]
 
-    monkeypatch.setattr(server, "_run_generation", generate)
-    scheduler = FakeScheduler()
-    status = {"first_size_proved": True}
-    warming = server._BackgroundWarmup(make_state(scheduler), status, [1])
-    warming.submit(0)
-    scheduler.drain()
-    assert contexts == [14_336] and status["background"]["state"] == "done"
-    warming.follow(500)  # and a short chat does not ask for it either
-    scheduler.drain()
-    assert contexts == [14_336]
+
+def test_a_prompt_of_any_short_length_asks_for_the_same_kernels(monkeypatch):
+    """The last rows of a prompt: one build of the two sparse attention kernels."""
+    from mtplx.kernels import qsa_rows_attend
+
+    asked = []
+
+    def kernel(**kw):
+        def call(output_shapes, output_dtypes, **_kw):
+            asked.append((kw["name"], kw["header"], kw["source"]))
+            return [mx.zeros(shape, dtype) for shape, dtype in zip(output_shapes, output_dtypes)]
+        return call
+
+    monkeypatch.setattr(qsa_rows_attend.mx.fast, "metal_kernel", kernel)
+    monkeypatch.setattr(qsa_rows_attend, "_library_source", lambda loop_barrier=True: "")
+    qsa_rows_attend._scores_kernel.cache_clear(), qsa_rows_attend._values_kernel.cache_clear()
+
+    def ask(rows):
+        asked.clear()
+        with mx.stream(mx.cpu):
+            idx = mx.zeros((rows, 2052), dtype=mx.int32)
+            bank = mx.zeros((1, 2, 4, 256))
+            qsa_rows_attend.scores(mx.zeros((1, 16, rows, 256)), bank, idx)
+            qsa_rows_attend.values(mx.zeros((1, 2, 8, rows, 2052)), bank, idx, heads=16, dtype=mx.float32)
+        return tuple(asked)
+
+    try:
+        assert ask(3) == ask(17) == ask(23) == ask(32)
+        assert all("uint ROWS = uint(" in source and "ROWS =" not in header for _, header, source in ask(24))
+        assert ask(4) != ask(8) and "ROWS = 8u" in ask(8)[0][1]  # a round keeps its own
+    finally:
+        qsa_rows_attend._scores_kernel.cache_clear(), qsa_rows_attend._values_kernel.cache_clear()

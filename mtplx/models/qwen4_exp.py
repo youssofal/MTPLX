@@ -16518,8 +16518,8 @@ class DecoderLayer(nn.Module):
     def _grouped_experts(self, mixed, hyper, inject, defer_combine: bool, *, streams: int):
         """The expert block for a group of rows on its own kernels, or None where they do not serve.
 
-        The matrix unit's step (its rounding is inside our bound) is for rounds of several streams. One
-        stream keeps the kernels it had, prompt pieces included.
+        The matrix unit's step rounds differently from the exact one, so only rounds of several streams take
+        it. One stream keeps the kernels it had, prompt pieces included.
         """
         from mtplx.kernels import moe_grouped_verify, moe_wide
 
@@ -16591,7 +16591,8 @@ class DecoderLayer(nn.Module):
         mixed, hyper, inject = self.mlp_hyper_connection(
             hyper, pending=(block_out, inject)
         )
-        served = self._grouped_experts(mixed, hyper, inject, defer_combine, streams=len(spans))
+        # A packed pass only reads prompts, and each of them keeps the kernels it has when it is read alone.
+        served = self._grouped_experts(mixed, hyper, inject, defer_combine, streams=1)
         if served is not None:
             return served
         block_out = self.mlp(mixed)
