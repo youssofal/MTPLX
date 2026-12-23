@@ -52,11 +52,12 @@ struct ExpertStats {
   uint64_t picks = 0;  // distinct experts asked for
   uint64_t misses = 0;  // of those, read from the SSD
   uint64_t bytes = 0;
-  uint64_t late = 0;  // turns whose answer left after reading at least one expert
+  uint64_t late = 0;  // turns whose answer had to wait for the SSD
   uint64_t serve_ns = 0;  // from the router's signal to the answer
-  uint64_t read_ns = 0;
-  uint64_t guessed = 0;  // experts read early for the next layer
-  uint64_t guessed_right = 0;  // of those, picked by it
+  uint64_t waited_ns = 0;  // about how long the GPU stood still for those answers
+  uint64_t early = 0;  // experts ordered ahead of their layer's turn
+  uint64_t early_right = 0;  // of those, picked by it
+  uint64_t early_dropped = 0;  // of the others, taken off the list unread
   uint64_t bulk_misses = 0;  // experts read by load()
   uint64_t bulk_read_ns = 0;
 };
@@ -139,9 +140,10 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
     double unit = 1.0;
     std::vector<uint32_t> held;  // by expert: the turn that needs it in place
     std::vector<uint32_t> likely;  // by expert: the turn it was named ahead for
-    std::vector<int32_t> early;  // read ahead for the coming turn
+    std::vector<int32_t> early;  // ordered ahead for the coming turn
     uint32_t turn = 0;
     uint64_t last_ticket = 0;
+    double usual_ns = 0;  // from its signal to the next layer's when nothing waits
   };
   struct Ticket {
     uint64_t value = 0;
@@ -152,14 +154,33 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
     int expert = 0;
     int slot = 0;
   };
+  // A part of one expert for one reader.
+  struct Piece {
+    int layer = 0;
+    int expert = 0;
+    int slot = 0;
+    int of = 0;  // pieces this expert was cut into
+    int fd = -1;
+    uint64_t file_at = 0;
+    uint64_t at = 0;  // in the expert's own bytes, parts one after another
+    uint64_t bytes = 0;
+  };
 
   ExpertBank(Spec spec, std::vector<mx::array> slots);
   void run();
-  void serve(const Ticket& ticket);
-  void read_ahead(const Ticket& ticket);
+  bool serve(const Ticket& ticket);
+  void order_ahead(const Ticket& ticket);
   void next_turn(Layer& layer, int turns);
-  int evict(Layer& layer, uint32_t turn);
-  void read(const Layer& layer, int layer_index, const std::vector<Miss>& misses);
+  int evict(int index, uint32_t turn);
+  bool place(int index, std::vector<Miss>& misses, uint32_t turn);
+  void order(int index, const std::vector<Miss>& misses, bool early);
+  void settle(int index);
+  bool arrive(int index, const std::vector<int32_t>& experts);
+  void read_pieces();
+  void read_piece(const Piece& piece);
+  std::atomic<int32_t>& left(int index, int expert) {
+    return left_[(size_t)index * (size_t)spec_.experts + (size_t)expert];
+  }
   uint64_t cut(uint64_t limit) const;
   void store(size_t part, const uint8_t* from, uint8_t* to, uint64_t bytes) const;
   void fail(const std::string& why);
@@ -183,6 +204,16 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
   std::atomic<bool> stop_{false};
   std::thread service_;
   std::vector<Miss> misses_;  // scratch of the service thread
+  std::vector<int32_t> wanted_;
+
+  // The readers' list: what the GPU waits for, then what it will likely want.
+  std::mutex pieces_mutex_;
+  std::condition_variable pieces_cv_;
+  std::condition_variable arrived_cv_;
+  std::deque<Piece> urgent_;
+  std::deque<Piece> early_;
+  std::unique_ptr<std::atomic<int32_t>[]> left_;  // by layer and expert: pieces not yet in its slot
+  std::vector<std::thread> readers_;
 
   mutable std::mutex stats_mutex_;
   ExpertStats stats_;

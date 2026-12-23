@@ -268,7 +268,7 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
     assert native >= 8, site.report()
     stats = stream.bank.stats()
     assert stats["misses"] > 0 and stream.bank.error() == ""
-    assert stats["read_ahead"] >= stats["read_ahead_right"] > 0  # the second layer's, named by its router early
+    assert stats["ordered_early"] >= stats["ordered_early_right"] > 0  # the second layer's, named by its router early
 
 
 @needs_engine

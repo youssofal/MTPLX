@@ -173,15 +173,18 @@ class ExpertStream:
 
     def report(self) -> dict[str, Any]:
         stats = dict(self.bank.stats())
-        turns = stats["turns"] / max(1, len(self.table.sublayers))
+        rounds = stats["turns"] / max(1, len(self.table.sublayers))
+        per_round = lambda value: round(value / rounds, 3) if rounds else None
         return {
             "slots_per_layer": round(sum(self.slots) / len(self.slots)),
             "slots_fewest_most": [min(self.slots), max(self.slots)],
             "experts_per_layer": self.table.experts,
             "resident_gb": round(self.slot_bytes / 2**30, 2),
-            "hit_rate": round(1 - stats["misses"] / stats["picks"], 4) if stats["picks"] else None,
-            "reads_per_round": round(stats["misses"] / turns, 2) if turns else None,
-            "read_ms_per_round": round(1000 * stats["read_s"] / turns, 3) if turns else None,
+            "found_in_memory": round(1 - (stats["misses"] + stats["ordered_early_right"]) / stats["picks"], 4) if stats["picks"] else None,
+            "read_when_asked_per_round": per_round(stats["misses"]),
+            "read_ahead_per_round": per_round(stats["ordered_early"] - stats["ordered_early_dropped"]),
+            "read_ahead_and_used_per_round": per_round(stats["ordered_early_right"]),
+            "gpu_waited_ms_per_round": per_round(1000 * stats["gpu_waited_s"]),
             **{key: round(value, 3) if isinstance(value, float) else value for key, value in stats.items()},
         }
 

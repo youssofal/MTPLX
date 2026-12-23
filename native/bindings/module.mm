@@ -1518,11 +1518,12 @@ NB_MODULE(_engine, m) {
         d["picks"] = s.picks;
         d["misses"] = s.misses;
         d["late_turns"] = s.late;
-        d["read_ahead"] = s.guessed;
-        d["read_ahead_right"] = s.guessed_right;
+        d["ordered_early"] = s.early;
+        d["ordered_early_right"] = s.early_right;
+        d["ordered_early_dropped"] = s.early_dropped;
         d["bytes_read"] = s.bytes;
         d["serve_s"] = s.serve_ns * 1e-9;
-        d["read_s"] = s.read_ns * 1e-9;
+        d["gpu_waited_s"] = s.waited_ns * 1e-9;
         d["prefill_misses"] = s.bulk_misses;
         d["prefill_read_s"] = s.bulk_read_ns * 1e-9;
         return d;
