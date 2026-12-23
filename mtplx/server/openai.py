@@ -121,6 +121,7 @@ from mtplx.batching import BatchSchedulerConfig, SchedulerMode, SchedulerPreset
 from mtplx.chat_encode_cache import (
     GLOBAL_CHAT_ENCODE_CACHE,
     GLOBAL_CHAT_SEGMENT_MEMO,
+    TurnTextMemo,
     ChatEncodeCache,
     ChatSegmentEncodeMemo,
 )
@@ -9559,6 +9560,45 @@ def _decodable_ids(state: Any, token_ids: Sequence[int]) -> list[int]:
     if pad_id is None:
         return [int(token) for token in token_ids if not is_image_key(token)]
     return unkeyed_ids(token_ids, int(pad_id))
+
+
+_TURN_TEXT_MEMOS: "weakref.WeakKeyDictionary[Any, TurnTextMemo | None]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _turn_text_memo(tokenizer: Any) -> TurnTextMemo | None:
+    """The tokenizer's memo of decoded turns; None when it does not decode
+    byte by byte or has no single token that closes a turn."""
+
+    try:
+        return _TURN_TEXT_MEMOS[tokenizer]
+    except KeyError:
+        pass
+    except TypeError:
+        return None
+    close_id = None
+    tekken = tekken_v15_tokenizer(tokenizer)
+    rust = _chat_rust_tokenizer(tokenizer)
+    if tekken is not None:
+        close_id = tekken.eos_token_id
+    elif rust is not None and type(rust.decoder).__name__ == "ByteLevel":
+        close_id = rust.token_to_id(_COMMITTED_TURN_CLOSE)
+    memo = None if close_id is None else TurnTextMemo(close_id)
+    _TURN_TEXT_MEMOS[tokenizer] = memo
+    return memo
+
+
+def _committed_stream_text(state: Any, token_ids: Sequence[int]) -> str:
+    """The text of a committed stream; see ``_decodable_ids``."""
+
+    tokenizer = state.runtime.tokenizer
+
+    def decode(ids: Sequence[int]) -> str:
+        return tokenizer.decode(_decodable_ids(state, ids))
+
+    memo = _turn_text_memo(tokenizer)
+    return decode(token_ids) if memo is None else memo.text(token_ids, decode)
 
 
 def _vision_session_frontier_enabled() -> bool:
@@ -20317,9 +20357,7 @@ def _maybe_canonicalize_committed_reasoning(
         _record(request_observability)
         return spliced
     try:
-        committed_text = state.runtime.tokenizer.decode(
-            _decodable_ids(state, committed)
-        )
+        committed_text = _committed_stream_text(state, committed)
     except Exception:
         return None
     committed_turns = _committed_assistant_turns(
@@ -21554,8 +21592,14 @@ def _encode_messages(
         _extract_qwen4_model_type_from_obj(qwen4_model_type)
         or _extract_qwen4_model_type_from_obj(getattr(tokenizer, "qwen4_model_type", None))
     )
+    # The Qwen4 and Mistral encoders keep their last prompts themselves
+    # (PieceMemo): writing and hashing the whole request to look it up here
+    # costs more than they need for a prompt they have just seen.
+    encoder_remembers = (
+        resolved_qwen4_mt is not None or tekken_v15_tokenizer(tokenizer) is not None
+    )
     with _chat_encode_snapshot(tokenizer) as snapshot:
-        if not GLOBAL_CHAT_ENCODE_CACHE.enabled():
+        if encoder_remembers or not GLOBAL_CHAT_ENCODE_CACHE.enabled():
             return _encode_messages_uncached(
                 tokenizer,
                 messages,
@@ -21777,17 +21821,14 @@ def _encode_messages_uncached(
                         leading_sys += 1
                     else:
                         break
-                im_starts = [
-                    pos for pos, tid in enumerate(encoded_q4.token_ids) if tid == im_start_id
-                ]
-                boundary_idx = 1 + leading_sys
-                if boundary_idx < len(im_starts):
-                    template_observability["system_prefix_tokens"] = int(
-                        im_starts[boundary_idx]
-                    )
-            except Exception:
+                # The turn after them; the first turn starts the prompt.
+                boundary = -1
+                for _turn in range(2 + leading_sys):
+                    boundary = encoded_q4.token_ids.index(im_start_id, boundary + 1)
+                template_observability["system_prefix_tokens"] = boundary
+            except ValueError:
                 pass
-        return list(encoded_q4.token_ids)
+        return encoded_q4.token_ids
 
     tekken = tekken_v15_tokenizer(tokenizer)
     if tekken is not None:
@@ -50403,9 +50444,7 @@ def _history_ids_for_postcommit(
         and _transcript_dropped_assistant_turns(postcommit_transcript_stats) == 0
     ):
         try:
-            committed_text = state.runtime.tokenizer.decode(
-                _decodable_ids(state, committed_stream_ids)
-            )
+            committed_text = _committed_stream_text(state, committed_stream_ids)
         except Exception:
             committed_text = ""
         if committed_text:
@@ -50423,8 +50462,8 @@ def _history_ids_for_postcommit(
             # turn it holds: backfill empty ordinals from it.
             if session_committed_ids:
                 try:
-                    session_text = state.runtime.tokenizer.decode(
-                        _decodable_ids(state, session_committed_ids)
+                    session_text = _committed_stream_text(
+                        state, session_committed_ids
                     )
                 except Exception:
                     session_text = ""
@@ -50481,9 +50520,7 @@ def _history_ids_for_postcommit(
         # from the committed stream; the template keeps or drops it exactly
         # as it will for the next prompt, and earlier turns keep their echo.
         try:
-            committed_text = state.runtime.tokenizer.decode(
-                [int(token) for token in committed_stream_ids]
-            )
+            committed_text = _committed_stream_text(state, committed_stream_ids)
         except Exception:
             committed_text = ""
         committed_turns = (

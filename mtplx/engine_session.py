@@ -1274,6 +1274,15 @@ class EngineSession:
     def prefix_len(self) -> int:
         return len(self.committed_token_ids)
 
+    def committed_hash(self) -> str:
+        """Short hash of the committed stream, read off the boundary its
+        commit recorded instead of hashing the whole stream again."""
+        tokens = self.committed_token_ids
+        newest = self.boundaries[-1] if self.boundaries else None
+        if newest is not None and newest.token_len == len(tokens):
+            return newest.token_hash
+        return token_hash_short(tokens)
+
     def touch(self) -> None:
         self.last_access_s = time.time()
 
@@ -2524,6 +2533,8 @@ class EngineSessionManager:
         if conversation_id:
             return str(conversation_id), "conversation_id"
         if prompt_ids:
+            # Converted once here: every scan below reads the same tuple.
+            prompt_ids = as_token_tuple(prompt_ids)
             best = self.longest_prefix_session(prompt_ids)
             if best is not None:
                 record(self._prefix_diagnostic(
@@ -2534,16 +2545,11 @@ class EngineSessionManager:
                 return best.session_id, "longest_prefix"
             pending, matched = self.pending_near_prefix_session(prompt_ids)
             if pending is not None:
-                diagnostic = self._prefix_diagnostic(prompt_ids)
+                diagnostic = self._prefix_diagnostic(
+                    prompt_ids, selected=pending, matched=matched
+                )
                 diagnostic.update(
                     {
-                        "best_session_id": pending.session_id,
-                        "best_prefix_len": len(pending.committed_token_ids),
-                        "matched_prefix_len": int(matched),
-                        "divergence_at_token": int(matched),
-                        "best_token_hash": token_hash_short(
-                            pending.committed_token_ids
-                        ),
                         "reason": "pending_postcommit_near_prefix_match",
                         "near_prefix_gap": len(pending.committed_token_ids)
                         - int(matched),
@@ -2574,16 +2580,11 @@ class EngineSessionManager:
             ):
                 best = None
             if best is not None:
-                diagnostic = self._prefix_diagnostic(prompt_ids)
+                diagnostic = self._prefix_diagnostic(
+                    prompt_ids, selected=best, matched=matched
+                )
                 diagnostic.update(
                     {
-                        "best_session_id": best.session_id,
-                        "best_prefix_len": len(best.committed_token_ids),
-                        "matched_prefix_len": int(matched),
-                        "divergence_at_token": int(matched),
-                        "best_token_hash": token_hash_short(
-                            best.committed_token_ids
-                        ),
                         "reason": "common_prefix_reuse",
                         "reuse_rule": (
                             "fraction"
@@ -3292,10 +3293,16 @@ class EngineSessionManager:
         token_ids: list[int] | tuple[int, ...],
         *,
         selected: EngineSession | None = None,
+        matched: int | None = None,
         exact: bool = False,
     ) -> dict[str, Any]:
         tokens = as_token_tuple(token_ids)
-        session, matched = (selected, len(selected.committed_token_ids)) if selected is not None else self.nearest_prefix_session(tokens)
+        if selected is None:
+            session, matched = self.nearest_prefix_session(tokens)
+        else:
+            session = selected
+            if matched is None:
+                matched = len(session.committed_token_ids)
         if session is None:
             return {
                 "prompt_len": len(tokens),
@@ -3320,8 +3327,7 @@ class EngineSessionManager:
             "nearest_boundary_tokens": int(boundary),
             "new_prefill_tokens": max(0, len(tokens) - int(boundary)),
             "divergence_at_token": divergence_at,
-            "best_token_hash": token_hash_short(session.committed_token_ids),
-            "prompt_token_hash": token_hash_short(tokens),
+            "best_token_hash": session.committed_hash(),
             "reason": "exact_prefix_match" if exact else "prefix_divergence_at_token",
         }
 
