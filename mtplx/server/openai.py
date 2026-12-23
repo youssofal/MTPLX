@@ -44478,7 +44478,9 @@ class _Qwen4BatchedExecutionDriver:
                 and not memory_stop
                 and (bank is not None if commit_ok else capture_final_state)
             )
-            self._leave_beside_locked((sid,), park=publish)
+            if sid in self._beside[2]:
+                with self._beside_locked():
+                    publish = self._end_row_locked(sid, slot_ref, save=publish)
             if publish:
                 self._read_draft_gap_locked(sid)  # saved with the whole history
             if self._active_cache is not None and sid in self._active_slot_ids:

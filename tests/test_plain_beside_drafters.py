@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
+from mtplx.models import qwen4_exp
 from mtplx.models.qwen4_exp import extract_qwen4_slot_cache
 from mtplx.sampling import SamplerConfig
 from tests.test_v321_w2a3_native_ar_64lane import (
@@ -177,6 +178,30 @@ def test_a_finished_plain_stream_is_saved_whole() -> None:
     assert group.driver._beside == (None, None, ())
     group.rounds(1)
     assert group.carried == [False, True, True, True]
+
+
+def test_a_plain_stream_that_cannot_be_saved_costs_the_other_plain_one_nothing(monkeypatch) -> None:
+    group = _Group()
+    group.join(1)
+    group.join(PLAIN, plain=True)
+    group.join(PLAIN + 1, plain=True, prompt_len=14)
+    group.rounds(2)
+    state, slot = group.streams.pop(PLAIN)
+    slot.stop_reason = slot.error = None
+    state.extra.update(slot_ref=slot, capture_final_state=True, commit_final_state=False)
+    copy, tries = qwen4_exp._pages_to_rows, iter([True])
+
+    def out_of_memory_once(*args):
+        if next(tries, False):
+            raise RuntimeError("[malloc] Unable to allocate")
+        return copy(*args)
+
+    monkeypatch.setattr(qwen4_exp, "_pages_to_rows", out_of_memory_once)
+    group.driver.free_slot_state_fn(state)
+    assert slot.metadata["session_save_skipped"]
+    group.rounds(2)
+    assert group.said[PLAIN + 1] == _alone(PLAIN + 1, 4, plain=True, prompt_len=14)
+    assert group.python_passes == 0
 
 
 @pytest.mark.parametrize(
