@@ -38769,9 +38769,8 @@ class _Qwen4BatchedExecutionDriver:
         The scheduler prices groups with it from any thread, so it takes no lock.
         """
         sid = int(slot.slot_id)
-        if sid in self._slot_single_mtp_caches or (
-            self._active_mtp_cache is not None and sid in self._active_slot_ids
-        ):
+        _, bank, ids = self._main_group()
+        if sid in self._slot_single_mtp_caches or (bank is not None and sid in ids):
             return self._slot_mtp_position_bases.get(sid, 0)
         if slot.tokens_generated:
             # It writes without a draft history. A new one starts where it stands.
@@ -45430,7 +45429,9 @@ class _Qwen4BatchedExecutionDriver:
                 and not memory_stop
                 and (bank is not None if commit_ok else capture_final_state)
             )
-            self._leave_beside_locked((sid,), park=publish)
+            if sid in self._beside[2]:
+                with self._beside_locked():
+                    publish = self._end_row_locked(sid, slot_ref, save=publish)
             if publish:
                 self._read_draft_gap_locked(sid)  # saved with the whole history
             if self._active_cache is not None and sid in self._active_slot_ids:

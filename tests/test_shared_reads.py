@@ -82,7 +82,7 @@ class Machine:
             release_slot_fn=self.driver.release_slot,
         )
         self.sched.qwen4_capacity = Qwen4PagedCapacity(
-            bytes_per_row=2048, fixed_bytes=4096, budget_bytes=64 << 30, context_rows=8192, has_mtp=False
+            bytes_per_row=2048, fixed_bytes=4096, budget_bytes=64 << 30, context_rows=8192
         )
         state.v3_scheduler = SimpleNamespace(scheduler=self.sched)
         self.sent: dict[str, list[float]] = {}
