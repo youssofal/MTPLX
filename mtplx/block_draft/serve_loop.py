@@ -12114,7 +12114,10 @@ def lay_out_rehearsal(
     """The invented chat of a rehearsal that starts with ``opening`` (a picture's rows stay
     in place there): its tokens, its cache and how many tokens that holds."""
 
-    prompt = [*opening, *invented_tokens(24)]
+    # Two pieces while idle: the kernels for a long piece are not those for a short one. Not
+    # before the ready line: the first start after an update builds the kernels of each.
+    ending = 24 if opening or rehearsal.seconds is not None else 256 + 24
+    prompt = [*opening, *invented_tokens(ending)]
     if rehearsal.context <= len(prompt):
         return prompt, None, 0
     model = _text_model_of(rt)
@@ -12123,4 +12126,4 @@ def lay_out_rehearsal(
     held = rehearsal.held = stretch(cache, rehearsal.context)
     if not held:
         return prompt, None, 0
-    return [*opening, *invented_tokens(held + 16 - len(opening))], cache, held
+    return [*opening, *invented_tokens(held + ending - len(opening))], cache, held

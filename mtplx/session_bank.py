@@ -2049,15 +2049,10 @@ def _lease_view_snapshot(
         return None
     if anchor is not False and not _snapshot_structurally_valid(anchor[1], cache):
         return None
-    # A chat that still lives in a group's page pool lends its pages; the others give views.
-    lent = {i: layer for i, layer in enumerate(cache) if hasattr(type(layer), "lend_to")}
     try:
-        snapshot = snapshot_cache_lazy_hybrid([None if i in lent else layer for i, layer in enumerate(cache)])
+        snapshot = _views_or_loans(cache)
     except RuntimeError:
         return None
-    if lent:
-        states = tuple(lent.get(i, state) for i, state in enumerate(snapshot.states))
-        snapshot = CacheSnapshot(states=states, meta_states=snapshot.meta_states)
     if anchor is not False:
         states = tuple(
             anchored if anchored is not None else state
@@ -2070,10 +2065,21 @@ def _lease_view_snapshot(
         snapshot = CacheSnapshot(states=states, meta_states=meta)
     mtp_ref = getattr(entry, "mtp_history_cache_ref", None) if include_mtp else None
     try:
-        mtp_snapshot = snapshot_cache_lazy_hybrid(mtp_ref) if mtp_ref is not None else None
+        mtp_snapshot = _views_or_loans(mtp_ref) if mtp_ref is not None else None
     except RuntimeError:
         return None
     return snapshot, mtp_snapshot
+
+
+def _views_or_loans(cache: list[Any]) -> CacheSnapshot:
+    """A chat that still lives in a group's page pools lends its pages; the others give views."""
+
+    lent = {i: layer for i, layer in enumerate(cache) if hasattr(type(layer), "lend_to")}
+    snapshot = snapshot_cache_lazy_hybrid([None if i in lent else layer for i, layer in enumerate(cache)])
+    if not lent:
+        return snapshot
+    states = tuple(lent.get(i, state) for i, state in enumerate(snapshot.states))
+    return CacheSnapshot(states=states, meta_states=snapshot.meta_states)
 
 
 def _session_snapshot_matches_prefix(runtime, snapshot, tokens: int) -> bool:

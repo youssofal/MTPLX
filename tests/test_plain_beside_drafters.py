@@ -180,27 +180,31 @@ def test_a_finished_plain_stream_is_saved_whole() -> None:
     assert group.carried == [False, True, True, True]
 
 
-def test_a_plain_stream_that_cannot_be_saved_costs_the_other_plain_one_nothing(monkeypatch) -> None:
+def test_a_plain_stream_that_cannot_be_saved_costs_the_other_plain_ones_nothing(monkeypatch) -> None:
     group = _Group()
-    group.join(1)
-    group.join(PLAIN, plain=True)
-    group.join(PLAIN + 1, plain=True, prompt_len=14)
+    for sid in (1, 2, 3):
+        group.join(sid)
+    for sid in (PLAIN, PLAIN + 1, PLAIN + 2):
+        group.join(sid, plain=True, prompt_len=14)
     group.rounds(2)
+    assert group.driver._beside[2] == (PLAIN, PLAIN + 1, PLAIN + 2)
     state, slot = group.streams.pop(PLAIN)
     slot.stop_reason = slot.error = None
     state.extra.update(slot_ref=slot, capture_final_state=True, commit_final_state=False)
-    copy, tries = qwen4_exp._pages_to_rows, iter([True])
+    leave, tries = qwen4_exp.extract_qwen4_slot_cache, iter([True])
 
-    def out_of_memory_once(*args):
+    def out_of_memory_once(*args, **kwargs):
         if next(tries, False):
             raise RuntimeError("[malloc] Unable to allocate")
-        return copy(*args)
+        return leave(*args, **kwargs)
 
-    monkeypatch.setattr(qwen4_exp, "_pages_to_rows", out_of_memory_once)
+    monkeypatch.setattr(qwen4_exp, "extract_qwen4_slot_cache", out_of_memory_once)
     group.driver.free_slot_state_fn(state)
     assert slot.metadata["session_save_skipped"]
     group.rounds(2)
-    assert group.said[PLAIN + 1] == _alone(PLAIN + 1, 4, plain=True, prompt_len=14)
+    assert group.driver._beside[2] == (PLAIN + 1, PLAIN + 2)
+    for sid in (PLAIN + 1, PLAIN + 2):
+        assert group.said[sid] == _alone(sid, 4, plain=True, prompt_len=14)
     assert group.python_passes == 0
 
 
@@ -298,14 +302,16 @@ def test_a_cancel_during_a_plain_step_still_sees_the_drafting_groups_pool() -> N
     drafter = group.streams[1][1]
 
     def asked():
-        return driver.active_paged_pool_cap(), driver._main_group()[2], driver.draft_base(drafter)
+        return driver.held_pools(), driver.draft_base(drafter)
 
     outside, seen = asked(), []
     run = group.runner.run
     # A request thread asks without the driver's lock, whatever step the driver is in.
     group.runner.run = lambda *args: seen.append(asked()) or run(*args)
     group.rounds(1)
-    assert outside[0] > 0 and outside[1] == (1, 2, 3) and seen == [outside] * 2
+    pools, _ = outside
+    assert pools.group > 0 and pools.draft > 0 and pools.streams == (1, 2, 3) and pools.plain == (PLAIN,)
+    assert seen == [outside] * 2
 
 
 def test_the_memory_check_counts_the_plain_streams_rows() -> None:

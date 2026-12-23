@@ -19,6 +19,7 @@ from mtplx import nax_detect
 from mtplx.kernels import launch_cuts
 from mtplx.kernels import moe_grouped_verify as mg
 from mtplx.kernels import moe_staged_nax as staged
+from mtplx.kernels import qwen4_qproduct as qproduct
 from mtplx.kernels.first_use import Mismatch
 
 _HERE = Path(__file__).resolve()
@@ -97,7 +98,11 @@ def forward(block, x, hyper=None, inject=None):
     flat = rows = x.reshape(m, geom.hidden)
     shared, gate, experts = block.shared_expert, block.shared_expert_gate, block.switch_mlp
     triple = lambda w: (w.weight, w.scales, w.biases)
-    dense = lambda x, w: mx.quantized_matmul(x, *w, transpose=True, group_size=p.shared_group, bits=p.shared_bits)
+    packed = dict(group_size=p.shared_group, bits=p.shared_bits)
+
+    def dense(x, w):
+        y = qproduct.group_product(x, *w, **packed)
+        return mx.quantized_matmul(x, *w, transpose=True, **packed) if y is None else y
 
     # The router alone holds up the experts. The shared expert runs beside them.
     if p.routed_h32:
@@ -177,8 +182,12 @@ def install(layers, proofs) -> dict:
     """Bind the step to every layer it is right for on this Mac. One check per kind of layer, at load: a new
     group size then has nothing left to prove while the agents wait."""
     report = {"cut": CUT, "layers": len(layers), "from_rows": {}, "declined": {}}
+    if not launch_cuts.requested(CUT):
+        report["declined"]["switched off"] = len(layers)
+        return report
     if not (launch_cuts.on_gpu() and nax_detect.nax_available()):
         report["declined"]["no matrix unit"] = len(layers)
+        launch_cuts.model_verdict(CUT, "no matrix unit on this GPU")
         return report
     shader = hashlib.sha256(_SOURCE.read_bytes()).hexdigest()[:16]  # a proof is for these kernels only
     kinds = {}
@@ -191,13 +200,12 @@ def install(layers, proofs) -> dict:
         key = [shader, *map(str, mg.packing_of(block)), *map(str, mg.geometry_of(block, layer=layer)), _NAMES[mg._stream_dtype_of(block)]]
         kinds.setdefault(tuple(key), []).append(block)
     for key, blocks in kinds.items():
-        right, reason = proofs.decide(CUT, list(key), lambda: _check(blocks[0]))
+        right, reason = proofs.verdict(CUT, list(key), lambda: _check(blocks[0]))
         first = _first_rows(blocks[0])
         for block in blocks:
             setattr(block, _ATTR, (first, mg._stream_dtype_of(block)) if right else None)
         if not right:
             report["declined"][str(reason)] = report["declined"].get(str(reason), 0) + len(blocks)
-            launch_cuts.declined(CUT, str(reason), at_install=True)
         else:
             report["from_rows"][first] = report["from_rows"].get(first, 0) + len(blocks)
     return report

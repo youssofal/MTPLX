@@ -16,6 +16,7 @@
 //   3. nemochonk_dsa_indexer_k_norm_write : Fused K LayerNorm + FP8 quant -> 132 B/tok cache.
 //   4. nemochonk_dsa_kv_fp8_write         : Fused K/V group-128 FP8 quant -> 528 B/tok cache.
 //   5. nemochonk_dsa_indexer_scores       : H=4 d=128 FP8 indexer over the live rows only.
+//      dsa_indexer_scores_tile_impl       : The same as matrix products (tensor units on M5), for a prefill.
 //   6. nemochonk_dsa_topk_select          : Single-launch 100% atomic-free exact radix top-k.
 //      nemochonk_dsa_topk_{bracket,collect,cut,place} : The same rows split over every core.
 //   7. nemochonk_dsa_sparse_mqa_decode    : 16:1 d=256 NoPE sparse/dense MQA reading native
@@ -318,8 +319,8 @@ struct DsaKvWriteDesc {
 struct DsaIndexerScoresDesc {
   uint32_t Q;
   uint32_t kv_len;
-  uint32_t min_keys;  // fewest keys worth a simdgroup's setup
-  uint32_t _pad0;
+  uint32_t min_keys;  // fewest keys worth a stripe's setup
+  uint32_t stripes;   // parts the live keys are split into
 };
 
 struct DsaTopkDesc {
@@ -732,10 +733,8 @@ inline void dsa_kv_fp8_write_impl(
 // Each simdgroup holds ROWS queries in registers and walks its own stripe of the live
 // keys. Rows the bank holds in reserve are never visited, however far it has doubled,
 // and scores past a query's own position stay unwritten: the top-k never reads them.
-// Grid: kScoreStripes / 8 x ceil(Q / ROWS) x 1, TG: 256 threads (8 simdgroups).
+// Grid: stripes / 8 x ceil(Q / ROWS) x 1, TG: 256 threads (8 simdgroups).
 // ---------------------------------------------------------------------------
-constant constexpr uint32_t kScoreStripes = 4096u;
-
 template <uint32_t ROWS, typename PtrW, typename PtrQPos>
 inline void dsa_indexer_scores_impl(
     const device uint8_t* q_fp8,
@@ -756,7 +755,7 @@ inline void dsa_indexer_scores_impl(
     valid[r] = (q_pos < 0) ? 0u : min(desc.kv_len, uint32_t(q_pos) + 1u);
     live = max(live, valid[r]);
   }
-  const uint32_t len = max(desc.min_keys, (live + kScoreStripes - 1u) / kScoreStripes);
+  const uint32_t len = max(desc.min_keys, (live + desc.stripes - 1u) / desc.stripes);
   const uint32_t begin = (tgid.x * 8u + sg) * len;
   const uint32_t end = min(live, begin + len);
   if (begin >= end) {
@@ -791,6 +790,178 @@ inline void dsa_indexer_scores_impl(
       }
       if (lane == 0u && k < valid[r]) {
         scores_out[uint64_t(q_base + r) * uint64_t(desc.kv_len) + uint64_t(k)] = total_score * k_scale;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Impl 5b: The Same Scores as Matrix Products, for the Many Rows of a Prefill
+// Eight simdgroups with four queries each unpack 32 keys at a time from their stripe of
+// the live keys, once for all of them. Each multiplies its queries, as 16 head rows, with
+// these keys: on the tensor units where the Mac has them, else with 8 x 8 matrix
+// instructions. Either way no lane has to sum over the others. Sums in FP32 like Impl 5;
+// only the order of the additions differs.
+// Grid: stripes x ceil(Q / 32) x 1, TG: 256 threads (8 simdgroups).
+// ---------------------------------------------------------------------------
+template <typename PtrW, typename PtrQPos>
+inline void dsa_indexer_scores_tile_impl(
+    threadgroup half4* keys,  // [32 keys x 32]
+    const device uint8_t* q_fp8,
+    PtrW weights_scaled,
+    const device uint8_t* k_idx_cache,
+    PtrQPos q_positions,
+    device float* scores_out,
+    thread const DsaIndexerScoresDesc& desc,
+    uint2 tgid,
+    uint lid,
+    uint sg,
+    uint lane) {
+  const uint32_t row = tgid.y * 32u + lane;
+  const int32_t q_pos = (row < desc.Q) ? int32_t(q_positions[row]) : -1;
+  const uint32_t live = min(desc.kv_len, uint32_t(simd_max(q_pos) + 1));
+  const uint32_t len = max(desc.min_keys, (live + 32u * desc.stripes - 1u) / (32u * desc.stripes) * 32u);
+  const uint32_t begin = tgid.x * len;
+  const uint32_t end = min(live, begin + len);
+  if (begin >= end) {
+    return;
+  }
+
+  // The head rows run h0:q0..q3, h1:q0..q3, h2.., h3... Both kinds of product keep rows y
+  // and y + 8 in one lane, and the same columns of the two other heads in lane ^ 16.
+  const bool upper = (lane & 16u) != 0u;
+  const uint32_t y = (upper ? 4u : 0u) | ((lane >> 1) & 3u);
+  const uint32_t x = ((lane >> 2) & 2u) | (lane & 1u);
+  const uint32_t query = tgid.y * 32u + sg * 4u + (y & 3u);
+  const uint64_t q_head = uint64_t(min(query, desc.Q - 1u)) * kIdxNumHeads;
+  float w[kIdxNumHeads];
+  #pragma unroll
+  for (uint32_t h = 0u; h < kIdxNumHeads; ++h) {
+    w[h] = weights_scaled[q_head + h];
+  }
+#if MTPLX_HAS_METAL4_MPP
+  // 16 x 32 x 16 products: a lane owns columns 4x to 4x + 3 of every 16.
+  constexpr auto shape = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 16, /*transpose_left=*/false, /*transpose_right=*/true, /*relaxed_precision=*/false,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<shape, execution_simdgroup> mm;
+  auto left = mm.template get_left_input_cooperative_tensor<half, half, float>();
+  auto right = mm.template get_right_input_cooperative_tensor<half, half, float>();
+  auto dots = mm.template get_destination_cooperative_tensor<
+      remove_addrspace_t<decltype(left)>, remove_addrspace_t<decltype(right)>, float>();
+  half4 q_reg[8][2];
+  #pragma unroll
+  for (uint32_t f = 0u; f < 8u; ++f) {
+    const uint64_t word = (q_head + (y >> 2)) * 32u + f * 4u + x;
+    q_reg[f][0] = fp8x4_to_half4(nc_load_u32_aligned(q_fp8, word * 4u));
+    q_reg[f][1] = fp8x4_to_half4(nc_load_u32_aligned(q_fp8, (word + 64u) * 4u));
+  }
+#else
+  // 8 x 8 x 8 products: a lane owns columns 2x and 2x + 1 of every 8.
+  simdgroup_half8x8 q_reg[16][2];
+  #pragma unroll
+  for (uint32_t f = 0u; f < 16u; ++f) {
+    #pragma unroll
+    for (uint32_t part = 0u; part < 2u; ++part) {
+      const uint64_t at = (q_head + (y >> 2) + part * 2u) * kIdxHeadDim + f * 8u + x * 2u;
+      reinterpret_cast<thread half2&>(q_reg[f][part].thread_elements()) =
+          half2(fp8_e4m3_to_half(q_fp8[at]), fp8_e4m3_to_half(q_fp8[at + 1u]));
+    }
+  }
+#endif
+
+  const uint32_t last = desc.kv_len - 1u;
+  for (uint32_t k0 = begin; k0 < end; k0 += 32u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint32_t word = lid; word < 1024u; word += 256u) {
+      keys[word] = fp8x4_to_half4(nc_load_u32_aligned(
+          k_idx_cache, uint64_t(min(k0 + (word >> 5), last)) * kIdxFp8RowBytes + (word & 31u) * 4u));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // This lane's four columns of keys 0 to 15 and of keys 16 to 31, for heads h and h + 2.
+    float4 lo[2];
+    float4 hi[2];
+    uint4 col;
+#if MTPLX_HAS_METAL4_MPP
+    #pragma unroll
+    for (ushort i = 0u; i < 16u; ++i) {
+      dots[i] = 0.0f;
+    }
+    #pragma unroll
+    for (uint32_t f = 0u; f < 8u; ++f) {
+      #pragma unroll
+      for (ushort part = 0u; part < 4u; ++part) {
+        const half4 k = keys[(y + part * 8u) * 32u + f * 4u + x];
+        #pragma unroll
+        for (ushort c = 0u; c < 4u; ++c) {
+          right[part * 4u + c] = k[c];
+          if (part < 2u) {
+            left[part * 4u + c] = q_reg[f][part][c];
+          }
+        }
+      }
+      mm.run(left, right, dots);
+    }
+    #pragma unroll
+    for (ushort part = 0u; part < 2u; ++part) {
+      const ushort at = part * 4u;
+      lo[part] = float4(dots[at], dots[at + 1u], dots[at + 2u], dots[at + 3u]);
+      hi[part] = float4(dots[at + 8u], dots[at + 9u], dots[at + 10u], dots[at + 11u]);
+    }
+    col = x * 4u + uint4(0u, 1u, 2u, 3u);
+#else
+    const threadgroup half* key_dims = reinterpret_cast<const threadgroup half*>(keys);
+    simdgroup_float8x8 dots[2][4];
+    #pragma unroll
+    for (uint32_t b = 0u; b < 8u; ++b) {
+      dots[b >> 2][b & 3u] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    #pragma unroll
+    for (uint32_t f = 0u; f < 16u; ++f) {
+      #pragma unroll
+      for (uint32_t b = 0u; b < 4u; ++b) {
+        const uint32_t at = (b * 8u + x * 2u) * kIdxHeadDim + f * 8u + y;
+        simdgroup_half8x8 k;  // dims down, keys across
+        reinterpret_cast<thread half2&>(k.thread_elements()) = half2(key_dims[at], key_dims[at + kIdxHeadDim]);
+        simdgroup_multiply_accumulate(dots[0][b], q_reg[f][0], k, dots[0][b]);
+        simdgroup_multiply_accumulate(dots[1][b], q_reg[f][1], k, dots[1][b]);
+      }
+    }
+    #pragma unroll
+    for (uint32_t part = 0u; part < 2u; ++part) {
+      float2 mine[4];
+      #pragma unroll
+      for (uint32_t b = 0u; b < 4u; ++b) {
+        mine[b] = reinterpret_cast<thread float2&>(dots[part][b].thread_elements());
+      }
+      lo[part] = float4(mine[0], mine[1]);
+      hi[part] = float4(mine[2], mine[3]);
+    }
+    col = x * 2u + uint4(0u, 1u, 8u, 9u);
+#endif
+
+    // The lower lanes finish keys 0 to 15, the upper lanes keys 16 to 31.
+    float4 own[2];
+    float4 other[2];
+    #pragma unroll
+    for (uint32_t part = 0u; part < 2u; ++part) {
+      own[part] = max(upper ? hi[part] : lo[part], 0.0f);
+      other[part] = max(simd_shuffle_xor(upper ? lo[part] : hi[part], ushort(16)), 0.0f);
+    }
+    float4 total = w[0] * (upper ? other[0] : own[0]);
+    total = fma(float4(w[1]), upper ? own[0] : other[0], total);
+    total = fma(float4(w[2]), upper ? other[1] : own[1], total);
+    total = fma(float4(w[3]), upper ? own[1] : other[1], total);
+    if (query < desc.Q) {
+      const uint4 key = k0 + (upper ? 16u : 0u) + col;
+      #pragma unroll
+      for (uint32_t c = 0u; c < 4u; ++c) {
+        if (key[c] <= last) {
+          scores_out[uint64_t(query) * desc.kv_len + key[c]] = total[c] * as_type<float>(nc_load_u32_aligned(
+              k_idx_cache, uint64_t(key[c]) * kIdxFp8RowBytes + kIdxHeadDim));
+        }
       }
     }
   }

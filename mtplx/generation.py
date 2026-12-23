@@ -18271,14 +18271,14 @@ def _nemochonk_mtp_on_device_accept(
 
 
 def _meet_nemochonk_accepts(vocab: int, sampler: SamplerConfig, should_stop: Callable[[], bool] | None) -> None:
-    """Rehearse the acceptance of short copied and looked-up rounds.
+    """Rehearse the acceptance of copied and looked-up rounds of one to five tokens.
 
-    MLX builds shaders for each number of tokens, with and without the draw behind the last
-    one, on their first use: up to 2.5 s in the middle of an answer the first time on a Mac.
+    Each number of tokens has a graph of its own, with and without the draw behind the last
+    one. The first use of one held an answer for 0.14, 0.5 and 2.5 s.
     """
 
     certain = SparseDistribution(token_ids=np.zeros(1, dtype=np.int64), probs=np.ones(1), vocab_size=vocab)
-    for count, bonus in ((1, True), (2, True), (3, True), (1, False), (2, False), (3, False)):
+    for bonus, count in ((bonus, count) for bonus in (True, False) for count in (5, 1, 2, 3, 4)):
         if should_stop is not None and should_stop():
             return
         _nemochonk_mtp_on_device_accept(

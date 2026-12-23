@@ -7842,11 +7842,11 @@ class HeldQSACache(QSACache):
         self.kv.keys = self.kv.values = self.raw_keys = self.pooled = None
         return pids
 
-    def bring_home(self) -> None:
+    def bring_home(self, *, room: bool = True) -> None:
         """Copy the rows out of the pool. Settled at once: a pending read would make the group's next write copy the pool."""
 
         pool, home = self._pool, QSACache(compress_ratio=self.ratio)
-        pool._copy_rows_out(home, self._pids, int(self.kv.offset), self.pooled_len)
+        pool._copy_rows_out(home, self._pids, int(self.kv.offset), self.pooled_len, room=room)
         mx.eval(qwen4_cache_arrays(home))
         pool._given_back.append(self._let_go())
         self.kv.keys, self.kv.values, self.raw_keys, self.pooled = home.kv.keys, home.kv.values, home.raw_keys, home.pooled
@@ -8885,11 +8885,11 @@ class PagedBatchedQSACache(BatchedQSACache):
             out._cow_prefix_pages = cow_pages
         return out
 
-    def _copy_rows_out(self, out: QSACache, pids: Sequence[int], off: int, nb: int) -> None:
-        """Give ``out`` rows of its own: the ones ``pids`` hold, and room for the next turn behind them."""
+    def _copy_rows_out(self, out: QSACache, pids: Sequence[int], off: int, nb: int, *, room: bool = True) -> None:
+        """Give ``out`` rows of its own: the ones ``pids`` hold, and ``room`` for the next turn behind them."""
 
         # What the rows past the offset hold is never read.
-        rows = max(bank_rows(off), qsa_rows_target_value())
+        rows = max(bank_rows(off), qsa_rows_target_value()) if room else off
         room = max(0, min(-(-rows // self.page_size) - len(pids), self._pool_cap))
         pids = [*pids, *range(room)]
         if self.k_pages is not None and self.v_pages is not None:

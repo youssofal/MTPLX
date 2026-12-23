@@ -386,6 +386,26 @@ def test_a_first_token_that_fails_does_not_end_the_agents_read_with_it(machine, 
     assert other.phase == RequestPhase.FINISHED and other.emitted_tokens == alone(prompt(6, 250))
 
 
+def test_a_checkpoint_that_fails_ends_only_its_own_agent(machine, alone, monkeypatch):
+    m = machine()
+    capture = m.driver._capture_v3_gdn_checkpoint
+
+    def no_room(slot, *a, **kw):
+        if slot.request_id == "broken":
+            raise MemoryError("no room for the checkpoint")
+        return capture(slot, *a, **kw)
+
+    monkeypatch.setattr(m.driver, "_capture_v3_gdn_checkpoint", no_room)
+    # One stops where its system prompt ends, worth a checkpoint; the other gets its first word from the same forward.
+    monkeypatch.setattr(m.driver, "_system_end", lambda _state, slot: 160 if slot.request_id == "broken" else 0)
+    broken, other = m.ask("broken", prompt(5, 300)), m.ask("other", prompt(6, 250))
+    m.finish(broken, other)
+    assert m.forwards == [160 + 250]
+    assert broken.phase == RequestPhase.FAILED and isinstance(broken.error, MemoryError)
+    assert other.phase == RequestPhase.FINISHED and other.emitted_tokens == alone(prompt(6, 250))
+    assert not m.held()
+
+
 def test_a_shared_forward_that_fails_spares_the_agent_that_was_not_in_it(machine, model, monkeypatch):
     m = machine()
     packed = type(model).forward_packed_prefill
