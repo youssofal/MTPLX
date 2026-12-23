@@ -9,6 +9,7 @@ import numpy as np
 from mlx_lm.models.cache import ArraysCache
 
 from ..attention_context import attention_phase
+from ..block_draft.runtime import _quantized_linear_call
 from ..compile_state import compile_trace, compiled_step_body
 from ..engine.site import PagedPageOffsets, RowOffsets
 from ..float32_operand import float32_operand
@@ -918,10 +919,12 @@ class RoundGraph:
         *,
         paged_page_size=None,
         paged_dense_cap=None,
+        short_head=None,
     ):
         from ..server.openai import _qwen4_sampler_key
 
         self.lm = lm
+        self.short_head = short_head  # (projection, token ids) of the likely words, or None: drafts read the whole head
         self.depth = depth
         self.samplers = samplers
         self.blocks = target_blocks
@@ -1017,13 +1020,19 @@ class RoundGraph:
             for i in range(self.depth):
                 embed = self.lm.model.embed_tokens(ids[-1][:, None])
                 hidden = self.lm.mtp.fuse_and_run(hidden, embed, [cache])
-                logits = self.lm._head_logits(self.lm.mtp.hyper_connection_mixer(hidden))[:, 0, :]
+                mixed = self.lm.mtp.hyper_connection_mixer(hidden)
+                if self.short_head is None:
+                    logits, words = self.lm._head_logits(mixed), None
+                else:
+                    head, words = self.short_head
+                    logits = _quantized_linear_call(head, mixed)
                 token, _, distributions = _gpu_batched_sample_tokens(
-                    logits, self.samplers, draws[:, 0, i], return_dists=True,
+                    logits[:, 0, :], self.samplers, draws[:, 0, i], return_dists=True,
                 )
-                ids.append(token)
+                ids.append(token if words is None else words[token])
                 for key, _ in self.groups:
-                    supports.extend(distributions[key][2:])
+                    near, *mass = distributions[key][2:]
+                    supports.extend((near if words is None else words[near], *mass))
         return mx.stack(ids, axis=1), *supports, *cache.leaves()
 
     def _history(self, cache, hidden, ids):

@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 import pytest
 
 from mtplx.engine.site import ReplaySite
@@ -182,3 +183,48 @@ def test_the_tile_is_close_to_the_exact_product_on_this_gpu(monkeypatch) -> None
     report = qwen4_qproduct.prove_group_tile([_quantized(2048, 4096), _quantized(4096, 2048)])
     assert report["refused"] == {} and report["sizes"] == 2 * len(qwen4_qproduct.GROUP_TILE_ROWS)
     assert 0.0 < report["worst_error"] < qwen4_qproduct.GROUP_TILE_MAX_ERROR
+
+
+def test_a_group_drafts_from_the_likely_words_and_names_them_in_the_whole_vocabulary(monkeypatch) -> None:
+    from mlx import nn
+
+    from mtplx.batching import qwen4_mtp_graph as graphs
+    from mtplx.sampling import SamplerConfig
+
+    mx.random.seed(3)
+    whole, words = nn.QuantizedLinear(64, 512, bias=False, bits=4), mx.array(np.random.default_rng(0).permutation(512)[:128].astype(np.int32))
+    short = nn.QuantizedLinear(64, 128, bias=False, bits=4)
+    short.weight, short.scales, short.biases = whole.weight[words], whole.scales[words], whole.biases[words]
+    monkeypatch.setattr(graphs, "_GraphCache", lambda banks, *_: SimpleNamespace(leaves=lambda: banks))
+    lm = SimpleNamespace(
+        args=SimpleNamespace(vocab_size=512),
+        model=SimpleNamespace(args=SimpleNamespace(indexer_compress_ratio=4), embed_tokens=lambda ids: mx.random.normal((ids.shape[0], 1, 64), key=mx.random.key(9))),
+        mtp=SimpleNamespace(fuse_and_run=lambda hidden, embed, _cache: hidden + embed, hyper_connection_mixer=lambda h: h), _head_logits=whole)
+    law = [SamplerConfig(temperature=1.0, top_k=20, top_p=0.95), SamplerConfig(temperature=0.0), SamplerConfig(temperature=1.0, top_k=20, top_p=0.95)]
+    hidden, draws = mx.random.normal((3, 1, 64), key=mx.random.key(1)), mx.random.uniform(shape=(3, 3, 3), key=mx.random.key(2))
+    graph = graphs.RoundGraph(lm, 2, law, 0, 0, short_head=(short, words))
+    ids, near, mass, *_ = graph.draft(mx.zeros((3, 4), dtype=mx.int32), hidden, draws)
+    table = set(np.array(words).tolist())
+    assert ids.shape == (3, 3) and set(np.array(ids[:, 1:]).ravel().tolist()) <= table
+    assert set(np.array(near).ravel().tolist()) <= table and np.allclose(np.array(mass.sum(axis=-1)), 1.0, atol=1e-5)
+    # The greedy stream takes the best of the likely words, scored by the whole head's own rows.
+    scores = np.array(whole(hidden + lm.model.embed_tokens(mx.zeros((3, 1), dtype=mx.int32)))[1, 0])
+    assert int(ids[1, 1]) == max(table, key=lambda t: scores[t])
+
+
+def test_a_stream_in_another_script_takes_its_group_back_to_every_word(monkeypatch) -> None:
+    from mtplx.batching.qwen4_mtp import _Runner
+
+    head = SimpleNamespace(_host_ids=np.arange(100), _vocab_rows=1000, _ranked_digest="first hundred")
+    runner = _Runner.__new__(_Runner)
+    runner.lm, runner.short_head = SimpleNamespace(_mtplx_frspec_draft_head=head), ("projection", "ids")
+    streams = [SimpleNamespace(extra={"committed_tokens": [t % 100 for t in range(80)]}) for _ in range(2)]
+    sampled, greedy, open_ended = (False, 1.0, 20, 0.95, 0.0), (True, 0.0, 0, 1.0, 0.0), (False, 1.0, 0, 1.0, 0.0)
+    assert runner._drafts_short(streams, (sampled, greedy))
+    assert not runner._drafts_short(streams, (sampled, open_ended))  # its law needs every word
+    streams[1].extra["committed_tokens"] += [500] * 8
+    assert not runner._drafts_short(streams, (sampled, greedy))
+    streams[1].extra["committed_tokens"] += [5] * 64
+    assert runner._drafts_short(streams, (sampled, greedy))
+    runner.short_head = None
+    assert not runner._drafts_short(streams, (sampled, greedy))

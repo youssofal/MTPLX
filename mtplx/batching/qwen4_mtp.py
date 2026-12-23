@@ -10,6 +10,7 @@ from collections import OrderedDict
 
 import mlx.core as mx
 
+from .. import compact_vocab_guard
 from ..compile_state import compiled_dispatch_scope
 from ..context_copy import context_copy_batched_enabled, context_copy_enabled
 from ..engine import runtime, sites, sites_qwen4
@@ -336,8 +337,15 @@ def _live_step(engine, program, inputs, extra_refs):
 
 
 def _draft_key(geometry):
-    keys, depth, _, draft_blocks, _, draft_cap, _, _ = geometry
-    return keys, depth, draft_blocks, draft_cap
+    keys, depth, _, draft_blocks, _, draft_cap, _, _, short = geometry
+    return keys, depth, draft_blocks, draft_cap, short
+
+
+def _short_head(lm):
+    """(projection, token ids) of the likely words, the table one stream drafts from too, or None."""
+
+    head, ids = getattr(getattr(lm, "_mtplx_frspec_draft_head", None), "head", None), getattr(lm, "_mtplx_frspec_ids", None)
+    return (head, ids) if head is not None and ids is not None and int(head.weight.shape[0]) == int(ids.shape[0]) else None
 
 
 def _blocks(entry, end):
@@ -411,6 +419,7 @@ class _Runner:
         self.sites = {}
         self.disabled = None
         self.aux = None
+        self.short_head = None
         mtp = getattr(lm, "mtp", None)
         self.has_mtp_head = mtp is not None and len(getattr(mtp, "layers", ())) == 1
         lm_args = getattr(lm, "args", None)
@@ -446,6 +455,27 @@ class _Runner:
             # tracing the first graph, including its history-only verifier.
             if self.has_mtp_head:
                 mx.eval(sites.module_weights(lm.mtp))
+                self.short_head = _short_head(lm)
+
+    def _drafts_short(self, states, keys) -> bool:
+        """Whether this group drafts from the likely words only. Any proposal is exact, so this is about speed alone:
+        a stream whose text keeps leaving the table (other scripts) takes its group back to the whole vocabulary."""
+
+        if self.short_head is None or not all(key[0] or 0 < key[2] <= 256 for key in keys):
+            return False
+        whole = False
+        for st in states:
+            guard = st.extra.get("draft_vocabulary")
+            told = st.extra.get("committed_tokens")
+            if guard is None:
+                guard = st.extra["draft_vocabulary"] = compact_vocab_guard.for_head(self.lm._mtplx_frspec_draft_head)
+                if guard is not None and told:
+                    guard.seed(told)
+                    guard.seen = len(told)
+            elif told:
+                guard.observe(told)
+            whole = whole or (guard is not None and guard.full)
+        return not whole
 
     def _site(self, stage):
         if stage not in self.sites:
@@ -508,15 +538,15 @@ class _Runner:
             self.native.batch_mtp_feed(inputs, target)
         if extra_inputs:
             inputs.extend(extra_inputs)
-        keys, depth, blocks, draft_blocks, _, _, copying, _ = geometry
+        keys, depth, blocks, draft_blocks, _, _, copying, _, short = geometry
         # A stream that joins or ends changes the rows, not the step. Once one
         # size has run live the next is recorded on its first round.
         laws = frozenset(keys)
         if stage == "draft":
             site_key = _draft_key(geometry)
-            family = laws, depth, bool(draft_blocks)
+            family = laws, depth, bool(draft_blocks), short
         else:
-            site_key = geometry
+            site_key = geometry if stage == "round" else geometry[:-1]
             family = laws, depth, bool(blocks), bool(draft_blocks), copying
         if site.plan(site_key, family=family):
             ticket = site.begin(
@@ -730,6 +760,7 @@ class _Runner:
             0 if is_ar else binding.draft_cap,
             copying,
             meta.shape[1],
+            not is_ar and not copying and self._drafts_short(states, binding.keys),
         )
         if geometry in self.seen:
             return self._decline(slots, "graph_trace", depth=depth)
@@ -823,7 +854,7 @@ class _Runner:
         copying = copy_ids is not None
         first = None if (copying or is_ar) else self._site("draft").live_step(_draft_key(geometry))
         last_stage = "ar_ssd" if is_ar else ("copy_verify" if copying else "verify")
-        last = self._site(last_stage).live_step(geometry)
+        last = self._site(last_stage).live_step(geometry[:-1])
         if last is None or (not copying and not is_ar and (first is None or first.engine is not last.engine)):
             return None, None
         step_args = [
@@ -934,7 +965,7 @@ class _Runner:
         active_mask=0,
         paged_spec=None,
     ):
-        keys, depth, blocks, draft_blocks, _, _, copying, _ = geometry
+        keys, depth, blocks, draft_blocks, _, _, copying, _, short = geometry
         cursor, hidden, meta, draws = context
         states, slots, _, _, stages = publish
         n = max(1, len(slots))
@@ -945,11 +976,7 @@ class _Runner:
 
         # MLX specializes the trace on actual input shapes. The wrapper does
         # not capture bank capacities. Metal still keys on the full geometry.
-        trace_key = (
-            (keys, depth, blocks, draft_blocks, copying)
-            if paged_spec is None
-            else (keys, depth, blocks, draft_blocks, copying, paged_spec)
-        )
+        trace_key = keys, depth, blocks, draft_blocks, copying, short, paged_spec
         program = self.programs.get(trace_key)
         if program is None:
             t_compile = time.perf_counter_ns()
@@ -962,6 +989,7 @@ class _Runner:
                 draft_blocks,
                 paged_page_size=paged_spec[0] if paged_spec is not None else None,
                 paged_dense_cap=paged_spec[1] if paged_spec is not None else None,
+                short_head=self.short_head if short else None,
             )
             if is_ar:
                 program = None, graph.compile("ar_ssd" if self.aux else "ar")
