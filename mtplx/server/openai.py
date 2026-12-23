@@ -70843,14 +70843,14 @@ def create_app(state: ServerState) -> FastAPI:
                                         generated.get(_CANONICAL_PROMPT_IDS_KEY)
                                         or prompt_ids
                                     )
-                                    stream_committed_stream = [
-                                        int(token)
-                                        for token in stream_canonical_prompt_ids
-                                    ] + [
-                                        int(token)
-                                        for token in (generated.get("tokens") or [])
-                                    ]
                                     if bool(commit_state.get("retokenize_inline")):
+                                        stream_committed_stream = [
+                                            int(token)
+                                            for token in (
+                                                *stream_canonical_prompt_ids,
+                                                *(generated.get("tokens") or []),
+                                            )
+                                        ]
                                         postcommit = _submit_foreground_model_work(
                                             state,
                                             lambda: _store_retokenized_history_snapshot(
