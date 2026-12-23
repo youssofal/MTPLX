@@ -32,6 +32,7 @@ import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.admission import Qwen4BatchCapacity, Qwen4PagedCapacity
 from mtplx.batching.cow_prefix import CowPrefixStore, CowSlotView, PrefixIdentityKey
 from mtplx.batching.mtp_group_planner import cohort_size_bucket
@@ -538,6 +539,9 @@ class _MiniQwen4CowModel:
         rec[1] = mx.zeros((1, 4, 8, 8), dtype=mx.float32)
         return [QSACache(compress_ratio=4), rec]
 
+    def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+        return read_in_one_go(self, x, cache, input_embeddings)
+
     def __call__(self, x: mx.array, cache: list[Any], input_embeddings: Any = None) -> mx.array:
         qsa = cache[0]
         rec = cache[1]
@@ -590,7 +594,6 @@ def test_cow_shared_prefix_600_unmaterialized_suffix_tokens_and_isolation() -> N
     cfg = V3SchedulerConfig(
         max_lanes=8,
         prefill_chunk_tokens=300,  # forces 2 chunks across the 600-token suffix!
-        active_decode_prefill_chunk_tokens=300,
         total_kv_budget_bytes=32 * GIB,
         enable_cow_prefix=True,
         enable_prefix_coalescing=True,
@@ -804,7 +807,7 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
     # Compare rectangular vs paged capacity on 24 Ivan-style streams:
     # 32,768-token shared system/repo prefix (128 full pages) + 512-token private suffix per lane.
     rect_cap = Qwen4BatchCapacity(
-        cap.bytes_per_row, cap.fixed_bytes, cap.budget_bytes, cap.context_rows, _guard
+        cap.bytes_per_row, cap.fixed_bytes, cap.budget_bytes, cap.context_rows, _guard, cap.layers
     )
     store = CowPrefixStore(max_bytes=4 * GIB)
     ident = PrefixIdentityKey(
@@ -842,15 +845,16 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
 
     paged_peak = cap.peak(slots_24)
     rect_peak = rect_cap.peak(slots_24)
-    # Honest paged peak: 2x bucketed pool cap (qwen4_paged_pool_cap(128 shared + 96 private) = 256)
+    # Honest paged peak: bucketed pool cap (qwen4_paged_pool_cap(128 shared + 96 private) = 256)
+    # + the one of its 11 layers that exists twice while it grows (24)
     # + 128 CowPrefixStore pages + 128 single active prefill-handoff buffer
     # + 24 * fixed_bytes (GDN/PLE recurrent state charged PER LANE!).
     from mtplx.batching.admission import qwen4_paged_pool_cap
 
     expected_pool_cap = qwen4_paged_pool_cap(128 + 24 * 4)
-    expected_paged_peak = (2 * expected_pool_cap + 128 + 128) * 256 * cap.bytes_per_row + 24 * cap.fixed_bytes
+    expected_paged_peak = (expected_pool_cap + 24 + 128 + 128) * 256 * cap.bytes_per_row + 24 * cap.fixed_bytes
     assert paged_peak == expected_paged_peak
-    assert paged_peak < rect_peak / 4, f"Expected >4x COW peak savings, got paged={paged_peak} rect={rect_peak}"
+    assert paged_peak < rect_peak / 3, f"Expected >3x COW peak savings, got paged={paged_peak} rect={rect_peak}"
     assert paged_peak <= cap.budget_bytes, (
         f"24 Ivan 32K streams ({paged_peak / GIB:.2f} GiB) must fit inside 128 GB KV budget ({cap.budget_bytes / GIB:.2f} GiB)"
     )
@@ -1087,7 +1091,6 @@ def _make_mini_driver_env(
     cfg = V3SchedulerConfig(
         max_lanes=8,
         prefill_chunk_tokens=300,
-        active_decode_prefill_chunk_tokens=300,
         total_kv_budget_bytes=total_kv_budget_bytes,
         enable_cow_prefix=True,
         enable_prefix_coalescing=True,
@@ -1609,6 +1612,9 @@ def test_r2_p0_1_staggered_ar_join_and_cancel_shrink_layout_pricing_parity() -> 
         def make_cache(self) -> list[Any]:
             return [QSACache(4)]
 
+        def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+            return read_in_one_go(self, x, cache, input_embeddings)
+
         def __call__(self, x: mx.array, cache: list[Any]) -> mx.array:
             q = cache[0]
             if isinstance(q, BatchedQSACache):
@@ -1809,6 +1815,9 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
         def make_cache(self) -> list[Any]:
             return [QSACache(4)]
 
+        def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+            return read_in_one_go(self, x, cache, input_embeddings)
+
         def __call__(self, x: mx.array, cache: list[Any]) -> mx.array:
             q = cache[0]
             if isinstance(q, BatchedQSACache):
@@ -1829,10 +1838,12 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
             return mx.broadcast_to(mx.array([0.0, 0.0, 1.0, 0.0]), (*x.shape, 4))
 
     def _setup(
-        *, allow_fn: Any = None, budget_override: int | None = None
+        *, allow_fn: Any = None, budget_override: int | None = None, chunk: int | None = None
     ) -> tuple[V3ContinuousScheduler, _Qwen4BatchedExecutionDriver, Qwen4PagedCapacity, list[tuple[int, str]]]:
         guard_calls: list[tuple[int, str]] = []
         run_scfg = scfg if budget_override is None else dc_replace(scfg, total_kv_budget_bytes=budget_override)
+        if chunk is not None:
+            run_scfg = dc_replace(run_scfg, prefill_chunk_tokens=chunk)
 
         def _fits(peak: int, slot: Any) -> bool:
             guard_calls.append((int(peak), str(slot.request_id)))
@@ -1840,7 +1851,8 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
                 return False
             return peak <= run_scfg.total_kv_budget_bytes
 
-        cap = Qwen4BatchCapacity.from_plan(run_scfg, cfg, 1_048_576, growth_guard=_fits)
+        # The budgets below are set for a group that holds all its layers twice while it changes.
+        cap = dc_replace(Qwen4BatchCapacity.from_plan(run_scfg, cfg, 1_048_576, growth_guard=_fits), layers=1)
         assert isinstance(cap, Qwen4PagedCapacity)
         tiny = _TinyARModel()
         st = SimpleNamespace(
@@ -1981,7 +1993,7 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
     #    token) changes nothing for the 23 streams already writing: still one pool, still priced as one,
     #    and the longest of them grows past its next boundary inside the budget.
     for exit_mode in ("cancel", "one_token"):
-        s3, dr3, cap3, _ = _setup()
+        s3, dr3, cap3, _ = _setup(chunk=1024)
         for j in range(23):
             _submit(s3, j, 38_720 if j == 0 else 4096, j == 0)
             _advance(s3, dr3, j + 1)

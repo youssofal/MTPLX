@@ -205,6 +205,7 @@ class Qwen4BatchCapacity:
     budget_bytes: int
     context_rows: int
     growth_guard: Callable[[int, Any], bool] | None = None
+    layers: int = 1  # a group grows and changes one layer at a time, so only one exists twice
 
     @classmethod
     def from_plan(
@@ -240,12 +241,13 @@ class Qwen4BatchCapacity:
                 config.total_kv_budget_bytes,
                 ctx_rows,
                 growth_guard,
+                layers,
                 page_size_tokens=page_sz,
                 has_mtp=has_mtp_layers,
                 ar_cutoff_batch=int(ar_cutoff_batch) if ar_cutoff_batch is not None else None,
             )
         return cls(rate, config.fixed_slot_bytes, config.total_kv_budget_bytes,
-                   ctx_rows, growth_guard)
+                   ctx_rows, growth_guard, layers)
 
     def _effective_batch_lanes(self, slots: list[Any]) -> int:
         """Physical batch lanes including compiled AR bucket padding when depth=0 can run."""
@@ -271,17 +273,19 @@ class Qwen4BatchCapacity:
         return max(held, min(rows, self.context_rows))
 
     def detach_peak(self, slots: list[Any], merged: list[Any]) -> int:
-        """The old rectangle survives until every private gather is evaluated."""
+        """The old rectangle leaves layer by layer as its rows become private."""
         merged_lanes = self._effective_batch_lanes(merged)
         old = merged_lanes * max((s.reserved_tokens for s in merged), default=0)
+        own = sum(s.reserved_tokens for s in merged)
+        private = sum(s.reserved_tokens for s in slots) - own
         fixed_lanes = max(len(slots), merged_lanes)
-        return (old + sum(s.reserved_tokens for s in slots)) * self.bytes_per_row + fixed_lanes * self.fixed_bytes
+        return (old + private + -(-own // self.layers)) * self.bytes_per_row + fixed_lanes * self.fixed_bytes
 
     def peak(
         self, slots: list[Any], *, serial: bool = False, serial_rows: int = 0,
         draining: Any = None,
     ) -> int:
-        """Price both old and replacement buffers at committed boundaries."""
+        """Price the group's rows, plus the one layer that exists twice while it changes."""
         if not slots:
             return 0
         rows = [s.reserved_tokens for s in slots]
@@ -294,7 +298,7 @@ class Qwen4BatchCapacity:
             lanes = self._effective_batch_lanes(slots)
             longest = max(rows)
             live = lanes * longest
-            replacement = 2 * live
+            replacement = live + -(-live // self.layers)
             fixed_lanes = lanes
             # The server checks real headroom at every growth boundary.
             # Without that guard pre-fund a complete answer for any owner.
@@ -698,10 +702,12 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
             ) * pg
             fixed_lanes = len(slots)
         else:
-            # Old + replacement paged pool (exact 64-page quantum incl. AR scratch) +
-            # CowPrefixStore immutable pages + one active prefill/handoff buffer.
+            # The paged pool (exact 64-page quantum incl. AR scratch), the one layer of it
+            # that exists twice while it grows, the CowPrefixStore's immutable pages and
+            # one active prefill/handoff buffer.
             replacement = (
-                2 * pool_cap_pages
+                pool_cap_pages
+                + -(-pool_cap_pages // self.layers)
                 + store_pages
                 + prefill_handoff_pages
             ) * pg

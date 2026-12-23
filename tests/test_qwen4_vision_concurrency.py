@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx.attention_context import vision_rope, vision_rope_state
 from mtplx.batching.v3_scheduler import (
     Qwen4SlotExecutionState, V3ContinuousScheduler, V3RequestSpec, V3SchedulerConfig,
@@ -67,6 +68,9 @@ def test_interleaved_vision_prefill_uses_private_rows_in_trunk_and_shifted_histo
             assert vision_rope_state() is None
             cache[0].values.extend(embeddings[0, :, 0].tolist())
             cache[0].offset += embeddings.shape[1]
+
+        def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+            return read_in_one_go(self, x, cache, input_embeddings)
 
         def __call__(self, x, *, cache, input_embeddings=None):
             emb = self.model.embed_tokens(x) if input_embeddings is None else input_embeddings

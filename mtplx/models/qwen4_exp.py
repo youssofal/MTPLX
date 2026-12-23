@@ -49,7 +49,7 @@ import weakref
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 import mlx.core as mx
 
@@ -70,6 +70,7 @@ from mlx_lm.models.qwen3_next import (
 from mtplx import moe_sorted_gather, nax_detect
 from mtplx.backends import fences as _fences
 from mtplx.attention_context import current_attention_phase
+from mtplx.batching.layer_slices import LayerSlices, current_slices, run_to_end
 from mtplx.compile_state import compiled_step_body, in_compiled_step_body
 from mtplx.kernels import hc_verify_read
 from mtplx.kernels.launch_cuts import traced_body as _launch_cuts_traced_body
@@ -7464,6 +7465,8 @@ class BatchedQSACache:
             new_v[:, :, :cur, :] = self.values
         self.keys = new_k
         self.values = new_v
+        if cur > 0:
+            mx.eval(new_k, new_v)  # the old copy goes before the next layer grows
 
     def _ensure_raw_capacity(self, needed: int, raw: mx.array) -> None:
         cur = 0 if self.raw_keys is None else int(self.raw_keys.shape[1])
@@ -7475,6 +7478,8 @@ class BatchedQSACache:
         if self.raw_keys is not None and cur > 0:
             grown[:, :cur, :] = self.raw_keys
         self.raw_keys = grown
+        if cur > 0:
+            mx.eval(grown)
 
     def _ensure_pooled_capacity(self, needed_blocks: int, blocks: mx.array) -> None:
         cur = 0 if self.pooled is None else int(self.pooled.shape[1])
@@ -8093,7 +8098,6 @@ class PagedBatchedQSACache(BatchedQSACache):
             target_cap = max(self._pool_cap, needed_pool)
         if target_cap > self._pool_cap:
             self._grow_pool(target_cap, exact=True)
-            self.settle()
 
         w0: list[int] = []
         w1: list[int] = []
@@ -8167,12 +8171,8 @@ class PagedBatchedQSACache(BatchedQSACache):
                 grown[:cur] = self.pooled_pages
             self.pooled_pages = grown
         self._pool_cap = new_cap
-
-    def settle(self) -> None:
-        """Run this layer's pending copies now. Settled one after another, the layers of a
-        pool that grows are held twice one at a time instead of all at once."""
-
-        mx.eval([a for a in (self.k_pages, self.v_pages, self.raw_pages, self.pooled_pages) if a is not None])
+        if cur > 0:
+            mx.eval(qwen4_cache_arrays(self))  # the old copy goes before the next layer grows
 
     def _ensure_buffer_shapes(
         self,
@@ -8946,6 +8946,37 @@ class PagedBatchedQSACache(BatchedQSACache):
                 peak = max(peak, accum_out + out_b)
             accum_out += out_b
         return peak
+
+
+def qwen4_cache_arrays(entry: Any) -> list[mx.array]:
+    """Every array one layer of a request's or a group's cache holds."""
+    if getattr(entry, "is_paged", False):
+        arrays = (entry.k_pages, entry.v_pages, entry.raw_pages, entry.pooled_pages)
+    elif hasattr(entry, "kv") or getattr(entry, "is_batched_qsa", False):
+        packed = getattr(entry, "kv_i8", None)
+        kv = getattr(entry, "kv", entry)
+        rows = (kv.keys, kv.values) if packed is None else packed.leaves()
+        arrays = (*rows, entry.raw_keys, entry.pooled)
+    else:
+        arrays = getattr(entry, "state", ())
+    return [a for a in arrays if a is not None]
+
+
+def regroup_by_layer(change: Callable[..., list[Any]], *sources: list[Any]) -> list[list[Any]]:
+    """Rebuild caches one layer at a time and empty ``sources`` on the way.
+
+    ``change`` gets one layer of every source, each as a list of one entry, and returns
+    that layer of every new cache. Its buffers are real before the ones they replace are
+    let go, so requests that join, leave or split a group never hold more than one layer twice.
+    """
+    layers = []
+    for i in range(len(sources[0])):
+        made = change(*([source[i]] for source in sources))
+        mx.eval([a for entry in made for a in qwen4_cache_arrays(entry)])
+        for source in sources:
+            source[i] = None
+        layers.append(made)
+    return [list(cache) for cache in zip(*layers)]
 
 
 def _merge_arrays_caches(caches: Sequence[ArraysCache]) -> ArraysCache:
@@ -16547,10 +16578,24 @@ class Qwen4ExpTextModel(nn.Module):
         return take_boundary_captures(cache)
 
     def __call__(self, inputs, cache=None, input_embeddings=None, taps=None):
+        return run_to_end(self.forward_steps(inputs, cache, input_embeddings, taps))
+
+    def forward_steps(self, inputs, cache=None, input_embeddings=None, taps=None):
+        """The forward as a generator. It yields only where ``LayerSlices`` pauses a prompt read."""
+
         if qwen4_opdiet_enabled("rope"):
             with _rope_table_scope():
-                return self._forward(inputs, cache, input_embeddings, taps)
-        return self._forward(inputs, cache, input_embeddings, taps)
+                return (yield from self._forward(inputs, cache, input_embeddings, taps))
+        return (yield from self._forward(inputs, cache, input_embeddings, taps))
+
+    def _prompt_slices(self, rows: int) -> LayerSlices | None:
+        """The pauses asked of this forward, or None: only prompt reads pause."""
+
+        slices = current_slices()
+        if slices is None or current_attention_phase() != "prefill" or in_compiled_step_body():
+            return None
+        slices.begin(rows, [layer.is_linear for layer in self.layers])
+        return slices
 
     def _maybe_extend_hc_batched_verify(self, dtype: Any, total_rows: int) -> None:
         if (
@@ -16657,6 +16702,7 @@ class Qwen4ExpTextModel(nn.Module):
                 )
                 last = len(self.layers) - 1
                 total_rows = int(h.shape[0]) * int(h.shape[1])
+                slices = self._prompt_slices(total_rows)
                 defer_active = (
                     _deferred_combine_enabled()
                     and _is_gpu_metal_context()
@@ -16694,7 +16740,8 @@ class Qwen4ExpTextModel(nn.Module):
                         and getattr(next_layer, "ple", None) is not None
                     )
                     capture_needed = taps is not None and index in taps
-                    midloop_flush = bool(
+                    pause = slices is not None and slices.ends_at(index)
+                    midloop_flush = pause or bool(
                         midloop and index < last and (index + 1) % midloop == 0
                     )
                     layer_is_base = _layer_supports_deferred_combine(layer)
@@ -16770,7 +16817,12 @@ class Qwen4ExpTextModel(nn.Module):
                         )
                         if not next_can_reuse:
                             taps[index] = h
-                    if midloop_flush:
+                    if pause:
+                        mx.eval(h, *_midloop_state_arrays(cache[slices.first : index + 1]))
+                        slices.close()
+                        yield
+                        slices.reopen()
+                    elif midloop_flush:
                         flush_fn = mx.eval if midloop_sync else mx.async_eval
                         flush_fn(
                             h, *_midloop_state_arrays(cache[index + 1 - midloop : index + 1])
@@ -16799,11 +16851,14 @@ class Qwen4ExpTextModel(nn.Module):
         spans: Sequence[tuple[int, int] | PackedPrefillSpan],
         caches: Sequence[Sequence[Any]],
     ) -> mx.array:
-        """Concatenated multi-request prefill returning pre-mixer widened stream ``[1, T_total, hc*H]``."""
+        """Concatenated multi-request prefill returning pre-mixer widened stream ``[1, T_total, hc*H]``.
+
+        A generator, like ``forward_steps``.
+        """
         if qwen4_opdiet_enabled("rope"):
             with _rope_table_scope():
-                return self._forward_packed_prefill(token_ids_1d, spans, caches)
-        return self._forward_packed_prefill(token_ids_1d, spans, caches)
+                return (yield from self._forward_packed_prefill(token_ids_1d, spans, caches))
+        return (yield from self._forward_packed_prefill(token_ids_1d, spans, caches))
 
     def _forward_packed_prefill(
         self,
@@ -16846,6 +16901,7 @@ class Qwen4ExpTextModel(nn.Module):
             midloop and _prefill_midloop_sync_required(kv_offset=max_kv_offset)
         )
         last = n_layers - 1
+        slices = self._prompt_slices(t_total)
         defer_active = (
             _deferred_combine_enabled()
             and _is_gpu_metal_context()
@@ -16866,7 +16922,10 @@ class Qwen4ExpTextModel(nn.Module):
             next_has_ple = (
                 next_layer is not None and getattr(next_layer, "ple", None) is not None
             )
-            midloop_flush = bool(midloop and index < last and (index + 1) % midloop == 0)
+            pause = slices is not None and slices.ends_at(index)
+            midloop_flush = pause or bool(
+                midloop and index < last and (index + 1) % midloop == 0
+            )
             layer_is_base = _layer_supports_deferred_combine(layer)
             can_defer = (
                 defer_active
@@ -16890,11 +16949,17 @@ class Qwen4ExpTextModel(nn.Module):
             else:
                 h, pending = out_l, None
             if midloop_flush:
-                flush_fn = mx.eval if midloop_sync else mx.async_eval
+                first = slices.first if pause else index + 1 - midloop
                 state_arrs: list[Any] = []
                 for c in caches:
-                    state_arrs.extend(_midloop_state_arrays(c[index + 1 - midloop : index + 1]))
-                flush_fn(h, *state_arrs)
+                    state_arrs.extend(_midloop_state_arrays(c[first : index + 1]))
+                if pause:
+                    mx.eval(h, *state_arrs)
+                    slices.close()
+                    yield
+                    slices.reopen()
+                else:
+                    (mx.eval if midloop_sync else mx.async_eval)(h, *state_arrs)
         if pending is not None:
             h = _hyper_residual_write(h, *pending)
             pending = None
@@ -17737,6 +17802,18 @@ class TextModel(nn.Module):
         # away 128 times per 262K cold prefill — the #393 audit receipt).
         # taps: see Qwen4ExpTextModel._forward.
         out = self.model(inputs, cache, input_embeddings, taps=taps)
+        return self._head(out, return_hidden, emit_logits, logits_keep)
+
+    def read_steps(self, inputs, cache, *, input_embeddings=None, emit_logits: bool = True):
+        """Read one prompt chunk, pausing where ``LayerSlices`` says.
+
+        Generator form of ``__call__``. Returns the last row's logits, or None for a chunk
+        that only fills the cache.
+        """
+        out = yield from self.model.forward_steps(inputs, cache, input_embeddings)
+        return self._head(out, False, emit_logits, 1)
+
+    def _head(self, out, return_hidden: bool, emit_logits: bool, logits_keep: int):
         if not emit_logits:
             return (None, self.model._last_widened) if return_hidden else None
         if logits_keep:
@@ -17765,7 +17842,7 @@ class TextModel(nn.Module):
     ):
         """Packed multi-request prefill computing LM-head logits ONLY on final-chunk spans.
 
-        Returns ``logits_by_span`` (list of ``[1, 1, V]`` or ``None`` for non-final spans),
+        A generator: it pauses where ``LayerSlices`` says and returns ``logits_by_span`` (list of ``[1, 1, V]`` or ``None`` for non-final spans),
         or ``(logits_by_span, widened_by_span)`` when ``return_hidden=True``.
         """
         span_pairs: list[tuple[int, int]] = []
@@ -17780,7 +17857,7 @@ class TextModel(nn.Module):
         if is_final is not None and len(is_final) != len(span_pairs):
             raise ValueError(f"is_final length {len(is_final)} != spans length {len(span_pairs)}")
 
-        widened = self.model.forward_packed_prefill(token_ids_1d, spans, caches)
+        widened = yield from self.model.forward_packed_prefill(token_ids_1d, spans, caches)
         final_slots = [idx for idx, fin in enumerate(final_flags) if fin]
         logits_by_span: list[Optional[mx.array]] = [None] * len(span_pairs)
         if final_slots:
@@ -18125,6 +18202,11 @@ class Model(nn.Module):
             hidden_variant=hidden_variant,
             emit_logits=emit_logits,
             logits_keep=logits_keep,
+        )
+
+    def read_steps(self, inputs, cache, *, input_embeddings=None, emit_logits: bool = True):
+        return self.language_model.read_steps(
+            inputs, cache, input_embeddings=input_embeddings, emit_logits=emit_logits
         )
 
     @property

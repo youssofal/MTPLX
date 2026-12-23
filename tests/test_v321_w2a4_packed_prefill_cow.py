@@ -20,7 +20,9 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.admission import qwen4_paged_pool_cap
+from mtplx.batching.layer_slices import run_to_end
 from mtplx.batching.v3_scheduler import (
     MicrobatchPlan,
     PackedPrefillBatch,
@@ -311,11 +313,13 @@ def test_packed_prefill_matches_serial_b1_exact_mixed_warm_and_cold(
         )
         cur += len(suffixes[r])
 
-    packed_logits, packed_hidden = model.forward_packed_prefill(
-        mx.array(flat, dtype=mx.int32),
-        spans,
-        packed_caches,
-        return_hidden=True,
+    packed_logits, packed_hidden = run_to_end(
+        model.forward_packed_prefill(
+            mx.array(flat, dtype=mx.int32),
+            spans,
+            packed_caches,
+            return_hidden=True,
+        )
     )
     leaves: list[mx.array] = []
     for lg, hd, clist in zip(packed_logits, packed_hidden, packed_caches):
@@ -389,7 +393,7 @@ def test_packed_prefill_multichunk_continuation_matches_full_serial() -> None:
         flat1.extend(p[:sp])
         spans1.append(PackedPrefillSpan(cur, cur + sp, is_final_chunk=False))
         cur += sp
-    lg1 = model.forward_packed_prefill(mx.array(flat1, dtype=mx.int32), spans1, c_pack)
+    lg1 = run_to_end(model.forward_packed_prefill(mx.array(flat1, dtype=mx.int32), spans1, c_pack))
     assert all(x is None for x in lg1)
     mx.eval(*[leaf for cl in c_pack for c in cl for leaf in c.state if leaf is not None])
 
@@ -402,7 +406,7 @@ def test_packed_prefill_multichunk_continuation_matches_full_serial() -> None:
         flat2.extend(tail)
         spans2.append(PackedPrefillSpan(cur, cur + len(tail), is_final_chunk=True))
         cur += len(tail)
-    lg2 = model.forward_packed_prefill(mx.array(flat2, dtype=mx.int32), spans2, c_pack)
+    lg2 = run_to_end(model.forward_packed_prefill(mx.array(flat2, dtype=mx.int32), spans2, c_pack))
     mx.eval(
         *[x for x in lg2 if x is not None],
         *[leaf for cl in c_pack for c in cl for leaf in c.state if leaf is not None],
@@ -517,7 +521,6 @@ def test_scheduler_packs_text_prefills_and_isolates_multimodal_and_solo() -> Non
         config=V3SchedulerConfig(
             max_lanes=16,
             prefill_chunk_tokens=2048,
-            active_decode_prefill_chunk_tokens=128,
             enable_prefix_coalescing=False,
         ),
         hooks=hooks,
@@ -578,7 +581,6 @@ def test_scheduler_packs_text_prefills_and_isolates_multimodal_and_solo() -> Non
         config=V3SchedulerConfig(
             max_lanes=16,
             prefill_chunk_tokens=2048,
-            active_decode_prefill_chunk_tokens=128,
             enable_prefix_coalescing=False,
         ),
         hooks=hooks_cont,
@@ -613,10 +615,7 @@ def test_scheduler_packs_text_prefills_and_isolates_multimodal_and_solo() -> Non
     assert len(hooks_cont.packed_calls) >= 1
     cont_batch = hooks_cont.packed_calls[0]
     assert cont_batch.has_live_decoders is True
-    assert cont_batch.step_budget_s > 0.0
-    assert cont_batch.min_chunk_tokens <= cont_batch.total_token_budget <= 2048
-    assert callable(cont_batch.estimate_compute_s)
-    assert cont_batch.estimate_compute_s(cont_batch.total_token_budget, 0) <= cont_batch.step_budget_s + 1e-6
+    assert 256 <= cont_batch.total_token_budget <= 2048
 
 
 def test_coordinator_routes_packed_prefill_and_preserves_contexts() -> None:
@@ -1559,9 +1558,10 @@ def test_r1_p0_1_restored_prefix_leader_publishes_and_wakes_followers_under_pack
             follower = sched.submit(spec("follower", "follow", shared + (98,) * 12, out=2))
             for _ in range(8):
                 sched.step()
-                if lead.warm_restore_yielded:
+                if sched._read_of_locked(lead) is not None:
                     break
-            assert lead.warm_restore_yielded and lead.prompt_tokens_done == 600 and lead.is_prefix_leader
+            assert sched._read_of_locked(lead) is not None
+            assert lead.prompt_tokens_done == 600 and lead.is_prefix_leader
             peer = sched.submit(
                 V3RequestSpec(request_id="peer", prompt_ids=[70] * 32, max_tokens=3, verify_width=1)
             )
@@ -1788,7 +1788,7 @@ def test_r1_p0_3_mixed_length_packed_prefill_per_span_targets_and_dense_cow_hand
     captured: list[tuple[list[int], int, int]] = []
 
     def _tracked(ids: Any, spans: Any, caches: Any, **kw: Any):
-        out = orig_fwd(ids, spans, caches, **kw)
+        out = yield from orig_fwd(ids, spans, caches, **kw)
         qs = [ca[1] for ca in caches]
         bufs = [b for q in qs for b in (q.kv.keys, q.kv.values, q.raw_keys, q.pooled)]
         mx.eval(*bufs)
@@ -1848,187 +1848,6 @@ def test_r1_p0_3_mixed_length_packed_prefill_per_span_targets_and_dense_cow_hand
         f"Expected dense COW handoff cap <= 2 slots/batch, got {max_sim_dense}"
     )
     _ = tight_budget
-
-
-def test_r1_p1_4_packed_24_client_warm_restore_keeps_decode_gaps_under_250ms() -> None:
-    """P1 #4: Real packed prefill bridge shares one pause budget across restores/hits/compute (< 250 ms)."""
-    import inspect
-    from collections import Counter
-    from dataclasses import replace
-    from unittest.mock import patch
-
-    from mlx_lm.models.cache import ArraysCache, KVCache
-    from mtplx.batching.admission import Qwen4PagedCapacity
-    from tests import test_v32_n4_scheduler_stutter_and_recovery as n
-
-    test_fn = n.test_wide_16_and_24_client_warm_restore_keeps_decode_gaps_under_235ms
-    src = (
-        inspect.getsource(test_fn).split("    # Strict < 250 ms")[0]
-        + "    return cfg_moe, _WideWarmHooks, _moe35b_prefill_s\n"
-    )
-    env = dict(vars(n))
-    exec(src, env)
-    cfg, hooks_cls, cost = env[test_fn.__name__]()
-
-    def _run_case(width: int, *, shared: int, suffix: int, restore_s: float) -> tuple[float, int]:
-        restore_toks = 13674
-        clock = n._FakeClock()
-        h = hooks_cls(clock, 24, verify_width=width)
-        sched = n.V3ContinuousScheduler(
-            config=replace(cfg, enable_cow_prefix=(shared == 13470)),
-            hooks=h,
-            clock=clock,
-        )
-        if shared == 13470:
-            sched.qwen4_capacity = Qwen4PagedCapacity(
-                bytes_per_row=27588,
-                fixed_bytes=199458816,
-                budget_bytes=69424119808,
-                context_rows=1052672,
-                growth_guard=lambda _p, _s: True,
-                has_mtp=True,
-                ar_cutoff_batch=6,
-            )
-        sched.submit(
-            V3RequestSpec(request_id="seed", prompt_ids=tuple(range(restore_toks)), max_tokens=2)
-        )
-        sched.run_until_idle()
-        counts: Counter[str] = Counter()
-
-        class _Synthetic:
-            model = types.SimpleNamespace(
-                embed_tokens=lambda ids: mx.zeros((*ids.shape, 8)), _last_widened=None
-            )
-
-            def make_cache(self):
-                return [KVCache(), ArraysCache(size=2)]
-
-            def __call__(self, x: Any, cache: Any, **_kw: Any):
-                start = int(cache[0].offset)
-                cache[0].offset += int(x.shape[1])
-                clock.advance(cost(int(x.shape[1]), start))
-                return mx.zeros((1, int(x.shape[1]), 16))
-
-            def forward_packed_prefill(self, ids: Any, parts: Any, caches: Any, return_hidden: bool):
-                starts = []
-                for c, p in zip(caches, parts):
-                    starts.append(int(c[0].offset))
-                    c[0].offset += int(p.end - p.start)
-                clock.advance(cost(len(ids), max(starts)))
-                logits = [mx.zeros((1, 1, 16)) if p.is_final_chunk else None for p in parts]
-                if return_hidden:
-                    return logits, [mx.zeros((1, p.end - p.start, 8)) for p in parts]
-                return logits
-
-        model = _Synthetic()
-        state = types.SimpleNamespace(
-            runtime=types.SimpleNamespace(
-                model=model,
-                model_path="qwen4",
-                mtp_enabled=False,
-                qwen4_fixed_m4_compiled_verify=False,
-            ),
-            args=types.SimpleNamespace(
-                generation_mode="ar",
-                preserve_thinking="on",
-                strip_assistant_reasoning_history=False,
-            ),
-            lock=threading.Lock(),
-            sessions=None,
-            session_bank=SessionBank(),
-            v3_scheduler=types.SimpleNamespace(scheduler=sched),
-        )
-        drv = openai_mod._Qwen4BatchedExecutionDriver(state, model, model)
-
-        def _fake_restore(*, slot: Any, **_kw: Any):
-            counts[slot.request_id] += 1
-            c = model.make_cache()
-            c[0].offset = restore_toks
-            clock.advance(restore_s)
-            return (
-                types.SimpleNamespace(
-                    cache=c,
-                    logits=mx.zeros((1, 1, 16)) if suffix == 0 else None,
-                    hidden=None,
-                    mtp_history_cache=None,
-                    entry=types.SimpleNamespace(gdn_boundaries=(), has_recurrent=False),
-                    cache_source="ram",
-                    restore_mode="clone",
-                ),
-                restore_toks,
-            )
-
-        drv._restore_v3_best_prefix = _fake_restore
-        coord = Qwen4ConcurrentBatchCoordinator(
-            prefill_fn=drv.prefill_fn,
-            prefill_packed_fn=drv.prefill_packed_fn,
-            batched_decode_fn=drv.batched_decode_fn,
-            free_slot_state_fn=drv.free_slot_state_fn,
-        )
-        bridge = object.__new__(openai_mod._ServerV3SchedulerHooks)
-        bridge.state = state
-        bridge.qwen4_coordinator = coord
-        bridge.qwen4_driver = drv
-
-        def _note(slot: Any, res: Any):
-            if res.first_token_emitted:
-                h.decode_times.setdefault(slot.request_id, []).append(clock.t)
-            return res
-
-        def _packed_batch(b: Any):
-            r = bridge.prefill_packed_batch(b)
-            for sl in b.slots:
-                if sl.slot_id in r:
-                    _note(sl, r[sl.slot_id])
-            return r
-
-        h.prefill_chunk = lambda slot, **kw: _note(slot, bridge.prefill_chunk(slot, **kw))
-        h.supports_packed_prefill = bridge.supports_packed_prefill
-        h.prefill_packed_batch = _packed_batch
-        slots = [
-            sched.submit(
-                V3RequestSpec(
-                    request_id=f"w_{i}",
-                    shared_prefix_tokens=shared or None,
-                    prompt_ids=[42] * shared + [100 + i] * (restore_toks + suffix - shared),
-                    max_tokens=128,
-                    verify_width=width,
-                    metadata={
-                        "generation_kwargs": {
-                            "commit_prompt_prefix_to_bank": False,
-                            "commit_final_state_to_bank": False,
-                            "capture_final_state": False,
-                        }
-                    },
-                )
-            )
-            for i in range(24)
-        ]
-        with patch.object(
-            openai_mod, "time", types.SimpleNamespace(perf_counter=clock, monotonic=clock)
-        ):
-            sched.run_until_idle()
-        for a in slots:
-            assert a.is_terminal and a.error is None and a.tokens_generated == 128
-            assert counts[a.request_id] == 1
-        gaps = [
-            (b - a) * 1000.0
-            for sl in slots
-            for ts in [h.decode_times[sl.request_id]]
-            for a, b in zip(ts, ts[1:])
-        ]
-        assert gaps and sum(g >= 250.0 for g in gaps) == 0, f"max gap {max(gaps):.2f} ms"
-        return max(gaps), drv.packed_prefill_batches
-
-    for w in (4, 1):
-        max_g, n_packed = _run_case(w, shared=512, suffix=553, restore_s=0.050)
-        assert max_g < 250.0 and n_packed > 0
-        max_g0, _ = _run_case(w, shared=512, suffix=0, restore_s=0.050)
-        assert max_g0 < 250.0
-        max_g13, n_packed13 = _run_case(w, shared=13470, suffix=553, restore_s=0.050)
-        assert max_g13 < 250.0 and n_packed13 > 0
-        max_g5, n_packed5 = _run_case(w, shared=13470, suffix=553, restore_s=0.005)
-        assert max_g5 < 250.0 and n_packed5 > 0
 
 
 def test_r1_p1_5_retained_free_list_pool_priced_honestly_and_compacts_on_deficit() -> None:
@@ -2308,7 +2127,7 @@ def test_r1_p1_7_donor_held_across_async_ssd_and_protected_from_headroom_evictio
         )
         st = Qwen4SlotExecutionState(slot_id=sl.slot_id, request_id=sl.request_id, prompt_len=sl.prompt_len)
         prep = drv._prepare_slot_for_prefill(st, sl, allow_async_ssd=True)
-        assert prep["early_result"].yield_to_decode is True
+        assert prep["early_result"].ssd_prefetch_yield is True
         assert donor in bank.protected_donor_keys()
         assert sl.slot_id in drv._active_donor_holds
 

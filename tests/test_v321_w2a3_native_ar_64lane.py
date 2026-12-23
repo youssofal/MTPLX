@@ -23,6 +23,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx import memory_plan as mp
 from mtplx.batching.mtp_group_planner import (
     GROUP_CHECK_ROWS,
@@ -1667,10 +1668,12 @@ def test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar() ->
     p35_compact.ensure_tail_pages_writable(1, bucket_pool=True, pad_batch=48)
     assert p35_compact._pool_cap == 2176  # 1 scratch page fits inside 2176 with ZERO extra growth!
 
-    # Project physical overlapping pools (under explicit compaction) + store + handoff + 48 padded AR linear lanes!
+    # Pools change one layer at a time: the old pool, one layer of the compacted one, store, handoff
+    # and 48 padded AR linear lanes!
+    one_layer = -(-p35_compact._pool_cap // cap.layers)
     assert qwen4_ar_bucket_lanes(36) == 48 and qwen4_ar_bucket_lanes(35) == 48
     physical_shrink_peak = (
-        (p36._pool_cap + p35_compact._pool_cap + 2 + 2) * 256 * cap.bytes_per_row
+        (p36._pool_cap + one_layer + 2 + 2) * 256 * cap.bytes_per_row
         + 48 * cap.fixed_bytes
     )
     res_36 = cap.peak(slots_36)
@@ -1685,13 +1688,13 @@ def test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar() ->
         f"Bounded 36->35 AR must stay within 128 GB budget ({cap.budget_bytes / mp.GIB:.2f} GiB)"
     )
     # Explicitly verify 48 padded lanes are charged (strictly > 35 real lanes).
-    assert res_35 == (2 * 2176 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
+    assert res_35 == (2176 + one_layer + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
     # Production O(1) drop retains p35._pool_cap == 2240; scheduler retained-pool pricing
     # carries the physical pool capacity into peak and transition pricing.
     adapter.scheduler.qwen4_capacity = cap
     adapter.scheduler.hooks = SimpleNamespace(active_paged_pool_cap=lambda: p35.pool_cap)
     retained_res_35 = adapter.scheduler._qwen4_peak_locked(slots_35)
-    assert retained_res_35 == (2240 + 2176 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
+    assert retained_res_35 == (2240 + one_layer + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
     assert retained_res_35 >= (2240 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
 
     # Contiguous Qwen4BatchCapacity also prices 48 padded AR lanes for 35 AR slots!
@@ -1908,6 +1911,9 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
 
         def make_mtp_cache(self) -> list[Any]:
             return [QSACache(4)]
+
+        def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+            return read_in_one_go(self, x, cache, input_embeddings)
 
         def __call__(self, x: mx.array, cache: list[Any]) -> mx.array:
             q = cache[0]
@@ -2580,7 +2586,6 @@ def test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge()
     cfg = V3SchedulerConfig(
         max_lanes=16,
         prefill_chunk_tokens=300,
-        active_decode_prefill_chunk_tokens=300,
         total_kv_budget_bytes=64 << 30,
         kv_bytes_per_token=2048,
         enable_prefix_coalescing=True,
@@ -2666,10 +2671,10 @@ def test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge()
     assert cow_store.stats()["active_leases"] == 0
 
 
-def test_growth_fits_tier2_sheds_decoding_sessions_under_high_b_deficit(
+def test_growth_fits_sheds_decoding_sessions_under_high_b_deficit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When idle bank entries cannot cover a decode growth deficit, Tier 2 sheds already-decoding V3 entries."""
+    """The saved states of turns that are already writing make room for a decode growth deficit."""
     from mtplx.batching.state import RequestPhase
     from mtplx.server.openai import _Qwen4BatchedExecutionDriver
 
@@ -2784,7 +2789,7 @@ def test_growth_fits_tier2_sheds_decoding_sessions_under_high_b_deficit(
     bank = _Bank()
     state.session_bank = bank
     monkeypatch.setattr(openai_mod, "_in_flight_session_ids", lambda _s: {"dec-a", "dec-b", "pf-c"})
-    # Initial deficit > 0 (active=95_000 vs line~85_000), after Tier 2 shrink drops to 50_000.
+    # Initial deficit > 0 (active=95_000 vs line~85_000), after the shrink drops to 50_000.
     active_seq = iter([95_000, 95_000, 50_000])
     monkeypatch.setattr(
         openai_mod,
@@ -2796,12 +2801,10 @@ def test_growth_fits_tier2_sheds_decoding_sessions_under_high_b_deficit(
     monkeypatch.setattr(openai_mod, "_release_allocator_pool", lambda: None)
 
     assert drv.growth_fits(10_000, dec_a) is True
-    # Tier 1 saw all 3 busy (0 reclaimable); Tier 2 dropped dec-a & dec-b while keeping pf-c & pf-c's donor!
-    assert len(price_log) == 2
-    assert price_log[0]["keep"] == {"dec-a", "dec-b", "pf-c"}
-    assert price_log[1]["keep"] == {"pf-c"}
-    assert (7, 8, 9) in price_log[1]["protect_keys"]
+    # dec-a & dec-b are writing, so their used-up states may go; pf-c still reads, so it and its donor stay.
+    assert len(price_log) == 1
+    assert price_log[0]["keep"] == {"pf-c"}
+    assert (7, 8, 9) in price_log[0]["protect_keys"]
     assert len(shrink_log) == 1
-    assert shrink_log[0]["reason"] == "qwen4_batch_growth_decode_shed"
     assert shrink_log[0]["keep"] == {"pf-c"}
     assert (7, 8, 9) in shrink_log[0]["protect_keys"]

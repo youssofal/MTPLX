@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.v3_scheduler import (
     Qwen4SlotExecutionState, V3ContinuousScheduler, V3RequestSpec, V3SchedulerConfig,
 )
@@ -36,6 +37,9 @@ class _Rows:
         assert hidden.shape == embeddings.shape
         kv = cache[0].kv
         kv.update_and_fetch(hidden[:, None], embeddings[:, None])
+
+    def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+        return read_in_one_go(self, x, cache, input_embeddings)
 
     def __call__(self, x, cache, input_embeddings=None):
         self.calls.append(x.shape[1])

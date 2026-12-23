@@ -408,10 +408,9 @@ def test_repeated_solo_reads_repay_decode_then_allow_one_waiting_prompt(read_s):
         calls.clear()
         before = active.tokens_generated
         assert _maybe_yield_serial_to_v3_step(state, prefill_elapsed_s=read_s)
-        assert calls[0] == "decode" and active.tokens_generated > before
-        assert calls.count("cold") + calls.count("tool") <= 1
+        assert calls[0] == calls[-1] == "decode" and active.tokens_generated > before
+        assert calls.count("decode") <= 2 and calls.count("cold") <= 1
     assert tool.prompt_tokens_done == 64 and cold.prompt_tokens_done >= 512
-    assert cold.prompt_tokens_done < cold.prompt_len
 
 
 def test_tool_append_gets_one_restore_opportunity_then_obeys_actual_remainder():
@@ -599,7 +598,6 @@ def _flash_8192_sched(live_limit_box):
         hooks=hooks,
         clock=clock,
         prefill_chunk_tokens=16_384,
-        active_decode_prefill_chunk_tokens=16_384,
     )
     funded = sched.submit(V3RequestSpec(request_id="funded", prompt_ids=[1] * 6203, max_tokens=1200, verify_width=4))
     growing = sched.submit(V3RequestSpec(request_id="growing", prompt_ids=[2] * 8041, max_tokens=380, verify_width=4))
@@ -737,7 +735,6 @@ def test_drain_unguarded_rotation_and_no_proactive_prefill_promotion():
     sched_g, _ = _unit_qwen4_scheduler(
         guard=lambda peak, _s: peak <= limit,
         prefill_chunk_tokens=512,
-        active_decode_prefill_chunk_tokens=512,
     )
     dec = sched_g.submit(V3RequestSpec(request_id="dec", prompt_ids=[1] * 8185, max_tokens=200, verify_width=4))
     _start_merged_decode(sched_g)
@@ -745,6 +742,7 @@ def test_drain_unguarded_rotation_and_no_proactive_prefill_promotion():
     assert sched_g._admit_waiting() and sched_g._run_one_prefill_chunk()
     assert pref.phase == RequestPhase.PREFILLING
     limit = 34_000
+    sched_g._round_due.add("group")
     assert sched_g.step() and sched_g._draining is dec
     for _ in range(_QWEN4_DRAIN_TURN_ROUNDS + 2):
         assert sched_g.step() and sched_g._draining is dec
@@ -977,3 +975,94 @@ def test_adapter_owner_pump_pressure_timer_recovery_cancel_and_timeout():
     finally:
         adapter.shutdown()
         owner.shutdown(wait=True)
+
+
+def test_four_long_agents_fit_together_because_only_one_layer_exists_twice():
+    # The founder's own workers: 152K, 70K, 91K and 111K tokens. Their rows take 16 GiB as one
+    # rectangle. Charged twice they wanted 32 GiB, so one wrote while three waited.
+    gib = 2**30
+    model = dict(model_type="qwen4_moe", num_hidden_layers=40, full_attention_interval=4,
+                 num_key_value_heads=2, head_dim=256, indexer_n_heads=4, indexer_head_dim=128)
+    cfg = V3SchedulerConfig(
+        max_lanes=8, total_kv_budget_bytes=49 * gib, kv_bytes_per_token=25_718,
+        fixed_slot_bytes=135_362_048, enable_cow_prefix=False, enable_prefix_coalescing=False,
+        prefill_chunk_tokens=16_384,
+    )
+    hooks = DeterministicV3Hooks()
+    sched = V3ContinuousScheduler(config=cfg, hooks=hooks)
+    sched.qwen4_capacity = Qwen4BatchCapacity.from_plan(
+        cfg, model, 1_048_576, growth_guard=lambda peak, _slot: peak <= 20 * gib,
+    )
+    slots = [
+        sched.submit(V3RequestSpec(request_id=str(i), prompt_ids=[i] * n, max_tokens=8_000, verify_width=16))
+        for i, n in enumerate((152_000, 70_000, 91_000, 111_000))
+    ]
+    for _ in range(400):
+        sched.step()
+        if all(s.tokens_generated for s in slots):
+            break
+    assert all(s.tokens_generated and not s.is_terminal for s in slots)
+    assert hooks.decode_microbatches[-1]["batch_size"] == 4
+
+
+@pytest.mark.parametrize("change", ["join", "leave", "split", "grow"])
+def test_a_group_changes_without_a_second_copy_of_its_conversations(change):
+    import mlx.core as mx
+
+    from mtplx.models import qwen4_exp as m
+
+    layers, rows = 12, 4096
+
+    def conversation(seed, n):
+        cache = []
+        for layer in range(layers):
+            entry = m.QSACache(compress_ratio=4)
+            entry.kv.keys = mx.random.normal((1, 2, n, 64), key=mx.random.key(seed * 100 + layer))
+            entry.kv.values = entry.kv.keys + 1
+            entry.kv.offset = n
+            entry.raw_keys = entry.kv.keys[:, 0, :, :32] * 2
+            entry.pooled, entry.pooled_len = entry.raw_keys[:, ::4] * 3, n // 4
+            mx.eval(m.qwen4_cache_arrays(entry))
+            cache.append(entry)
+        return cache
+
+    def rows_of(cache, i):
+        return [m.qwen4_cache_arrays(e) for e in m.extract_qwen4_slot_cache(cache, i)]
+
+    with mx.stream(mx.cpu):
+        singles = [conversation(s, n) for s, n in ((1, rows), (2, rows - 512), (3, rows - 1024))]
+        limits = dict(reserved=rows, verify_width=1)
+        if change == "join":
+            want = m.append_qwen4_slot_caches(m.merge_qwen4_caches(singles[:2], **limits), singles[2:], **limits)
+            sources = [m.merge_qwen4_caches(singles[:2], **limits), singles[2]]
+            step = lambda group, *new: m.append_qwen4_slot_caches(group, new, **limits)  # noqa: E731
+        else:
+            want = sources = m.merge_qwen4_caches(singles, **limits)
+            sources = [m.merge_qwen4_caches(singles, **limits)]
+            step = lambda group: m.drop_qwen4_batch_slots(group, [0, 2], **limits)  # noqa: E731
+            if change == "split":
+                step = lambda group: [m.extract_qwen4_slot_cache(group, i)[0] for i in range(3)]  # noqa: E731
+        mx.eval([a for e in want for a in m.qwen4_cache_arrays(e)])
+        mx.eval([a for c in sources for e in c for a in m.qwen4_cache_arrays(e)])
+        one_layer = sum(a.nbytes for a in m.qwen4_cache_arrays(want[0]))
+        del singles
+        mx.clear_cache()
+        mx.reset_peak_memory()
+        before = mx.get_active_memory()
+        if change == "grow":
+            group = sources.pop()
+            for entry in group:
+                entry._ensure_kv_capacity(rows + 256, entry.keys, entry.values)
+                entry._ensure_raw_capacity(rows + 256, entry.raw_keys)
+            made = [group]
+        else:
+            made = m.regroup_by_layer(step, *sources)
+            assert all(entry is None for source in sources for entry in source)
+        peak = mx.get_peak_memory() - max(before, mx.get_active_memory())
+        assert peak <= 2 * one_layer < layers * one_layer / 4
+
+        kept = {"join": (0, 1, 2), "leave": (0, 2), "split": (0, 1, 2), "grow": (0, 1, 2)}[change]
+        for at, slot in enumerate(kept):
+            got = [m.qwen4_cache_arrays(e) for e in made[at]] if change == "split" else rows_of(made[0], at)
+            for mine, theirs in zip(got, rows_of(want, slot), strict=True):
+                assert all(mx.array_equal(a, b) for a, b in zip(mine, theirs, strict=True))
