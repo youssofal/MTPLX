@@ -24,15 +24,17 @@ from .. import rehearsal
 from ..attention_context import attention_phase
 from ..sampling import SamplerConfig
 from . import qwen4_mtp
-from .mtp_group_planner import most_drafts
+from .mtp_group_planner import PLAIN_FROM_STREAMS, most_drafts
 
 _LOG = logging.getLogger(__name__)
 
 NAME, ORDER = "several agents", 20
 #: Tokens of the longest chat a step serves, in the order people meet them: up to 2,048 the whole
 #: chat is read, then the page table doubles (``qwen4_exp._bucket_max_pages``).
-CHATS = (16_384, 2_048, 32_768)
+CHATS = (16_384, 2_048, 32_768, 65_536)
 AGENTS = (2, 4, 3, 5, 6, 8, 7)
+#: Groups too wide to draft write plainly, padded to these sizes.
+PLAIN = tuple(n for n in qwen4_mtp.AR_BATCH_BUCKETS if PLAIN_FROM_STREAMS <= n <= 32)
 #: Rounds a step may take to be proved: two recordings, a check, and spares for a held buffer.
 ROUNDS = 8
 _PROMPT = 300  # one full page to name again, and a tail to write in
@@ -104,18 +106,18 @@ def _prove(stage: _Stage, states: tuple, slots: tuple, drafts: int, should_stop:
         receipt = slots[0].metadata["qwen4_mtp_receipt"] = {}
         if qwen4_mtp.decode(stage, states, slots, drafts) is None:
             return False
-        if receipt.get("draft_replay") and receipt.get("verify_replay"):
+        if receipt.get("verify_replay") and (receipt.get("draft_replay") or not drafts):
             return True
     return False
 
 
 def steps(planner: Any, drafts: int) -> list[tuple[int, int, int]]:
-    """(chat, agents, drafts) to prove: what a fresh group picks, then the depths it may move to."""
+    """(chat, agents, drafts) to prove: what a fresh group picks, the depths it may move to, then wide groups."""
 
     most = {n: min(drafts, most_drafts(n)) for n in AGENTS}
     first = {n: planner.choose_depth(n, most[n], min_depth=1, mode_key="sampled") for n in AGENTS}
     plan = [(chat, n, d) for chat in CHATS for n in AGENTS for d in range(1, most[n] + 1)]
-    return sorted(plan, key=lambda s: (s[2] != first[s[1]], s[1] > 4))
+    return sorted(plan, key=lambda s: (s[2] != first[s[1]], s[1] > 4)) + [(CHATS[0], n, 0) for n in PLAIN]
 
 
 def run(state: Any, should_stop: Callable[[], bool]) -> bool:

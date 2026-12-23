@@ -13,7 +13,7 @@ from mtplx.batching.mtp_group_planner import MtpGroupPlanner, most_drafts
 from tests.test_v321_w2a3_native_ar_64lane import _build_mini_qwen4_lm
 
 
-def _server(lm, *, lanes: int = 8, drafts: int = 2):
+def _server(lm, *, lanes: int = 32, drafts: int = 2):
     from mtplx.server.openai import _Qwen4BatchedExecutionDriver
 
     args = SimpleNamespace(temperature=1.0, top_p=0.95, top_k=20, depth=drafts, min_p=None)
@@ -26,6 +26,8 @@ def _server(lm, *, lanes: int = 8, drafts: int = 2):
 def test_a_fresh_groups_first_choice_comes_before_the_depths_it_may_move_to() -> None:
     planner = MtpGroupPlanner()
     plan = gr.steps(planner, 2)
+    plan, plain = plan[:-len(gr.PLAIN)], plan[-len(gr.PLAIN):]
+    assert plain == [(16_384, n, 0) for n in (12, 16, 24, 32)]
     assert len(plan) == len(set(plan)) == len(gr.CHATS) * sum(min(2, most_drafts(n)) for n in gr.AGENTS)
     assert all(n * (1 + d) <= 16 for _, n, d in plan)
     first = {n: planner.choose_depth(n, min(2, most_drafts(n)), min_depth=1, mode_key="sampled") for n in gr.AGENTS}
@@ -48,7 +50,7 @@ def fake_engine(monkeypatch):
         key = int(trunk.replay_page_table().shape[1]), trunk.max_offset, len(slots), drafts
         ran.append(key)
         if ran.count(key) >= 3:
-            slots[0].metadata["qwen4_mtp_receipt"].update(draft_replay=1, verify_replay=1)
+            slots[0].metadata["qwen4_mtp_receipt"].update({"draft_replay" if drafts else "ar_replay": 1}, verify_replay=1)
         return ()
 
     monkeypatch.setattr(qwen4_mtp, "decode", decode)
@@ -67,7 +69,7 @@ def test_the_idle_server_proves_every_step_and_goes_on_where_a_request_stopped_i
     assert gr.run(state, lambda: False) is True  # nothing is run twice
     assert len(set(fake_engine)) == len(gr.steps(driver.mtp_planner, 2))
     # The chats end just inside the size they stand for, and the driver's own group was never touched.
-    assert {(pages, rows) for pages, rows, _, _ in fake_engine} == {(64, 16_172), (64, 300), (128, 32_556)}
+    assert {(pages, rows) for pages, rows, _, _ in fake_engine} == {(64, 16_172), (64, 300), (128, 32_556), (256, 65_324)}
     assert driver._active_cache is None and not driver._live_slots
 
 
@@ -96,6 +98,7 @@ def test_a_long_chat_is_laid_out_without_its_memory() -> None:
 def test_a_real_group_finds_its_steps_ready(monkeypatch) -> None:
     monkeypatch.setattr(gr, "CHATS", (16_384,))
     monkeypatch.setattr(gr, "AGENTS", (2,))
+    monkeypatch.setattr(gr, "PLAIN", (4,))
     state, driver = _server(_build_mini_qwen4_lm())
     runner = qwen4_mtp.runner_of(driver)
     if runner.disabled:
