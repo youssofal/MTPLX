@@ -1513,12 +1513,6 @@ def test_r1_p1_3_pre_partition_ar_width_24_and_64_and_paged_empty_draft_reserve(
     w_small = drv_small.resolve_decode_widths(small_slots)
     assert all(v == 4 for v in w_small.values())
 
-    # Storage alignment: MTP-capable slots at B=24 (>= ar_cutoff) MUST NOT force contiguous storage!
-    for sid in range(1, 25):
-        drv_small._live_slots[sid] = _make_slot_and_state(sid, verify_width=4)[1]
-    assert drv_small._cohort_wants_contiguous_for_mtp(tuple(range(1, 25))) is False
-    assert drv_small._cohort_wants_contiguous_for_mtp((1, 2, 3, 4)) is True
-
     # Paged empty draft reservation: _reserve with a PagedBatchedQSACache template MUST succeed
     # without AttributeError and allocate exact draft batch_size (NOT POOL_CAP)!
     lm = _build_mini_qwen4_lm(seed=409, page_budget=16)
@@ -1780,15 +1774,14 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     """R2 P1: 6x768 shared + 1x9 penalty=0.2 + 1x81900 shared on 48 GB Bare-Speed (11.35 GiB, cutoff=8).
 
     Proves:
-      1. Admission and pre-merge join pricing count ONLY sampler-eligible slots toward
-         ar_cutoff_batch, so the 1 penalty slot cannot push 7 -> 8 to unlock a paged
-         discount; the 81,900-token request is held instead of admitted over budget.
+      1. The six drafting streams already share one pool, so the 81,900-token request joins them
+         for the price of its own pages, inside the budget, whatever the penalty slot does.
       2. Even if an isolated penalty or runtime prefill-EOS slot splits 8 -> 7 before
          first merge, the driver's shared-COW dense-conversion guard keeps the 7 peers
          in PagedBatchedQSACache instead of allocating an unfunded 7 x 81,920 rectangle.
       3. With presence_penalty=0.0, all 8 requests still admit within 11.35 GiB,
          resolve to width 1, and execute together in ONE PagedBatchedQSACache.
-      4. All-eligible B=4 speculative MTP cohorts still merge into contiguous buffers.
+      4. All-eligible B=4 speculative MTP cohorts share one pool too, beside a small draft bank.
     """
     from mtplx.batching.admission import (
         Qwen4BatchCapacity,
@@ -2045,37 +2038,15 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     )
     for _ in range(10):
         sched_pen.step()
-    assert long_slot.request_id not in sched_pen._active, (
-        "81,900-token request must NOT be admitted via a paged AR discount unlocked by a penalty slot"
-    )
-    assert long_slot in sched_pen._waiting
+    assert long_slot.request_id in sched_pen._active
     assert sched_pen._reserved_bytes <= cap_pen.budget_bytes
-    assert dr_pen._active_cache is None or dr_pen._active_cache[0].batch_size <= 7
+    assert isinstance(dr_pen._active_cache[0], PagedBatchedQSACache)
 
-    # Verify admission + pre-merge join pricing directly on the 8-slot cohort.
-    probe_long = SimpleNamespace(
-        slot_id=99,
-        prompt_len=81_900,
-        max_tokens=32,
-        tokens_generated=0,
-        verify_width=4,
-        reserved_tokens=cap_pen.reserve_rows(81_900 + 4 + 1),
-        is_terminal=False,
-        has_grammar=False,
-        cohort_key=next(iter(sched_pen._active.values())).cohort_key,
-        cow_view=next(
-            sl.cow_view
-            for sl in sched_pen._active.values()
-            if sl.cow_view is not None and sl.cow_view.lease is not None
-        ),
-        metadata={"sampler": s_pen_base},
-        decode_rounds_run=0,
-    )
-    all_8_pen = [*sched_pen._active.values(), probe_long]
-    assert cap_pen._uses_paged_layout(all_8_pen)[0] is False
-    assert cap_pen.peak(all_8_pen) > cap_pen.budget_bytes
+    # The price it was admitted at covers all eight.
+    assert cap_pen._uses_paged_layout(list(sched_pen._active.values()))[0] is True
+    assert cap_pen.peak(list(sched_pen._active.values())) <= cap_pen.budget_bytes
 
-    # Every other sampler/grammar isolation trigger must likewise be excluded from ar_cutoff_batch.
+    # Every sampler/grammar isolation trigger is recognised, and none of them moves the others out of the pool.
     for bad_meta, bad_grammar in (
         ({"sampler": SamplerConfig(temperature=0.0, frequency_penalty=0.2)}, False),
         ({"sampler": SamplerConfig(temperature=0.0, repetition_penalty=1.1)}, False),
@@ -2092,15 +2063,15 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
             reserved_tokens=cap_pen.reserve_rows(14),
             is_terminal=False,
             has_grammar=bad_grammar,
-            cohort_key=probe_long.cohort_key,
+            cohort_key=long_slot.cohort_key,
             cow_view=None,
             metadata=bad_meta,
         )
         assert qwen4_slot_native_ar_sampler_eligible(bad_slot) is False
         seven_elig = [
             sl for sl in sched_pen._active.values() if sl.request_id != "pen-9"
-        ] + [probe_long]
-        assert cap_pen._uses_paged_layout([*seven_elig, bad_slot])[0] is False
+        ]
+        assert cap_pen._uses_paged_layout([*seven_elig, bad_slot])[0] is True
 
     def _prefill_all_unmerged(sched: V3ContinuousScheduler, target_n: int) -> None:
         for _ in range(200):
@@ -2114,8 +2085,8 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     # 2. Belt-and-suspenders in openai.py (_sync_active_cohort):
     #    Even if 8 slots (6x768 + 1x81900 shared + 1x9 penalty=0.2, OR runtime prefill-EOS
     #    on the 9-tok slot) reach _decode_cohort_locked unmerged, sampler isolation splits
-    #    8 -> 7 (< cutoff 8) and the driver MUST keep the 7 sharing peers paged instead of
-    #    allocating an unfunded 7 x 81,920 contiguous trunk or draft rectangle!
+    #    8 -> 7 (< cutoff 8) and the 7 sharing peers live in one pool, never in an unfunded
+    #    7 x 81,920 trunk rectangle.
     for split_mode in ("presence_penalty", "runtime_eos"):
         sched_bs, dr_bs, cap_bs = _build_env()
         # Submit first 7 (6x768 shared + 1x9) and prefill, THEN submit 81,900 shared (exact R2 order).
@@ -2162,9 +2133,8 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
         # 2 shared + 6*1 private (768=2*256+256) + 318 private (81900=2*256+318*256) = 326 live pages -> 384 cap
         # vs 7 * 320 = 2,240 dense pages (12.65 GiB)!
         assert qsa_bs._pool_cap <= qwen4_paged_pool_cap(2 + 6 * 2 + 319)
-        assert dr_bs._active_mtp_cache is None, (
-            f"[{split_mode}] Must not allocate an unfunded 7 x 81,920 contiguous draft rectangle"
-        )
+        # The draft head is one layer. Its bank stays contiguous beside the pool.
+        assert len(dr_bs._active_mtp_cache) == 1 and type(dr_bs._active_mtp_cache[0]) is BatchedQSACache
 
     # 3. Penalty=0.0 fast path: all 8 admit within 11.35 GiB, resolve to W=1, and stay paged!
     sched_ok, dr_ok, cap_ok = _build_env()
@@ -2189,7 +2159,7 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     assert qsa_ok.shared_page_count == 2
     assert dr_ok._active_mtp_cache is None
 
-    # 4. Small all-eligible speculative MTP cohort (B=4, width=4, sharing 512) stays contiguous untouched!
+    # 4. A small drafting cohort (B=4, width=4, sharing 512) lives in one pool as well.
     sched_m4, dr_m4, cap_m4 = _build_env()
     for i in range(4):
         _submit_req(sched_m4, f"m4-{i}", 768, shared=True, sampler=s_pen_base)
@@ -2199,7 +2169,8 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     assert sched_m4.can_convert_qwen4_to_contiguous(four_ids, from_paged=False) is True
     dr_m4._sync_active_cohort(four_ids)
     assert dr_m4._active_cache is not None
-    assert type(dr_m4._active_cache[0]) is BatchedQSACache
+    assert isinstance(dr_m4._active_cache[0], PagedBatchedQSACache)
+    assert dr_m4._active_cache[0].shared_page_count == 2
     assert dr_m4._active_mtp_cache is not None
     assert type(dr_m4._active_mtp_cache[0]) is BatchedQSACache
 
@@ -2675,7 +2646,7 @@ def test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge()
     t2_slots = []
     for i in range(4):
         p2 = t1_prompts[i] + tuple((i * 53 + j * 5 + 29) % 300 + 1 for j in range(100))
-        t2_slots.append(sched.submit(_spec(f"t2-{i}", f"agent-{i}", p2, out=8)))
+        t2_slots.append(sched.submit(_spec(f"t2-{i}", f"agent-{i}", p2, out=24)))
 
     # Step until all 4 Turn-2 slots are admitted, prefilled, and merged into decode!
     saw_paged_shared = False

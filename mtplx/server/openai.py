@@ -40209,23 +40209,6 @@ class _Qwen4BatchedExecutionDriver:
                         widths[int(s.slot_id)] = 1
         return widths
 
-    def _cohort_wants_contiguous_for_mtp(self, ids: Sequence[int]) -> bool:
-        """True when native MTP replay requires contiguous BatchedQSACache for ``ids``."""
-        if not ids or not self._has_mtp():
-            return False
-        if self._cohort_prefers_ar_locked(ids):
-            return False
-        if self._active_mtp_cache is not None:
-            return True
-        for sid in ids:
-            live_slot = self._live_slots.get(int(sid))
-            if live_slot is not None and self._has_mtp(live_slot):
-                if int(getattr(live_slot, "verify_width", 1) or 1) > 1:
-                    return True
-            if int(sid) in self._slot_single_mtp_caches:
-                return True
-        return False
-
     def _planner_model_id(self) -> str:
         state = getattr(self, "state", None)
         mid = getattr(state, "model_id", None)
@@ -40487,13 +40470,12 @@ class _Qwen4BatchedExecutionDriver:
             and any(getattr(e, "is_paged", False) for e in self._active_cache)
         )
 
-    def _cohort_marked_paged(self, ids: Sequence[int]) -> bool:
-        for sid in ids:
-            live_slot = self._live_slots.get(int(sid))
-            meta = getattr(live_slot, "metadata", None) if live_slot is not None else None
-            if isinstance(meta, Mapping) and bool(meta.get("_qwen4_paged_cohort")):
-                return True
-        return False
+    def _settle_active_pages(self) -> None:
+        """Finish a join layer by layer. The old bank is already released, so each pool is
+        written in place, or held twice for one layer while it grows."""
+        for entry in self._active_cache or ():
+            if getattr(entry, "is_paged", False):
+                entry.settle()
 
     def _scheduler_obj(self) -> Any | None:
         return getattr(getattr(self.state, "v3_scheduler", None), "scheduler", None)
@@ -40510,86 +40492,6 @@ class _Qwen4BatchedExecutionDriver:
                 meta = getattr(sl, "metadata", None) if sl is not None else None
                 if isinstance(meta, dict):
                     meta["_qwen4_paged_cohort"] = True
-
-    def _can_convert_active_to_contiguous(
-        self, ids: Sequence[int], *, from_paged: bool = True
-    ) -> bool:
-        """Guard paged->contiguous or shared-COW->contiguous conversion before allocating rectangular KV buffers."""
-        if len(ids) < 2:
-            return True
-        sched = self._scheduler_obj()
-        guard_fn = getattr(sched, "can_convert_qwen4_to_contiguous", None)
-        if callable(guard_fn):
-            try:
-                return bool(guard_fn(ids, from_paged=from_paged))
-            except TypeError:
-                return bool(guard_fn(ids))
-        return True
-
-    def _cohort_has_shared_cow_pages_locked(self, ids: Sequence[int]) -> bool:
-        """True when >= 2 slots in ``ids`` share at least one full immutable COW prefix page."""
-        if len(ids) < 2:
-            return False
-        seen_keys: set[tuple[int, int]] = set()
-        active_pos = (
-            {int(sid): idx for idx, sid in enumerate(self._active_slot_ids)}
-            if self._active_cache is not None and self._active_slot_ids
-            else {}
-        )
-        for raw_sid in ids:
-            sid = int(raw_sid)
-            slot_keys: set[tuple[int, int]] = set()
-            single = self._slot_single_caches.get(sid)
-            if single is not None:
-                for entry in single:
-                    pages = getattr(entry, "_cow_prefix_pages", None)
-                    if pages:
-                        slot_keys.update(
-                            p.key for p in pages if getattr(p, "key", None) is not None
-                        )
-                        break
-            elif sid in active_pos and self._active_cache is not None:
-                idx = active_pos[sid]
-                for entry in self._active_cache:
-                    valid_fn = getattr(entry, "_valid_slot_cow_pages", None)
-                    if callable(valid_fn):
-                        pages = valid_fn(idx)
-                        if pages:
-                            slot_keys.update(
-                                p.key for p in pages if getattr(p, "key", None) is not None
-                            )
-                        break
-            if not slot_keys:
-                live_slot = self._live_slots.get(sid)
-                if live_slot is not None and not bool(getattr(live_slot, "is_terminal", False)):
-                    meta = getattr(live_slot, "metadata", None)
-                    ckpt = None
-                    private_pages: Mapping[int, Any] | None = None
-                    if isinstance(meta, Mapping):
-                        pub = meta.get("_published_cow_checkpoint")
-                        pub_lease = meta.get("_published_cow_lease")
-                        if pub is not None and (
-                            pub_lease is None or not getattr(pub_lease, "released", True)
-                        ):
-                            ckpt = pub
-                    if ckpt is None:
-                        cow_view = getattr(live_slot, "cow_view", None)
-                        lease = getattr(cow_view, "lease", None) if cow_view is not None else None
-                        if lease is not None and not getattr(lease, "released", True):
-                            ckpt = lease.checkpoint
-                            private_pages = getattr(cow_view, "_private_pages", None) or {}
-                    if ckpt is not None:
-                        cid = int(ckpt.checkpoint_id)
-                        pg = max(4, int(getattr(ckpt, "page_size_tokens", 256) or 256))
-                        for sp in ckpt.pages:
-                            if int(sp.token_count) == pg and (
-                                not private_pages or int(sp.page_index) not in private_pages
-                            ):
-                                slot_keys.add((cid, int(sp.physical_page_id)))
-            if slot_keys & seen_keys:
-                return True
-            seen_keys.update(slot_keys)
-        return False
 
     def _retain_cohort(self, ids: tuple[int, ...], *, park: bool = False) -> None:
         """Detach paused rows and settle the replacement before crediting memory."""
@@ -40614,17 +40516,9 @@ class _Qwen4BatchedExecutionDriver:
         if ids:
             keep = [old_ids.index(sid) for sid in ids]
             limits = self._cohort_limits(ids)
-            was_paged = self._active_cache_is_paged()
-            allow_paged = len(ids) >= 2 and not self._cohort_wants_contiguous_for_mtp(ids)
-            if not allow_paged and len(ids) >= 2 and was_paged:
-                if not self._can_convert_active_to_contiguous(ids):
-                    allow_paged = True
-                    self._active_mtp_cache = None
-            self._active_cache = drop_qwen4_batch_slots(
-                self._active_cache, keep, paged=None if allow_paged else False, **limits
-            )
+            self._active_cache = drop_qwen4_batch_slots(self._active_cache, keep, **limits)
             if self._active_mtp_cache is not None:
-                if self._active_cache_is_paged() and self._cohort_prefers_ar_locked(ids):
+                if self._cohort_prefers_ar_locked(ids):
                     self._active_mtp_cache = None
                 else:
                     self._active_mtp_cache = drop_qwen4_batch_slots(
@@ -40718,7 +40612,6 @@ class _Qwen4BatchedExecutionDriver:
     def _sync_active_cohort(self, req_ids: tuple[int, ...]) -> None:
         from mtplx.models.qwen4_exp import (
             append_qwen4_slot_caches,
-            drop_qwen4_batch_slots,
             extract_qwen4_slot_cache,
             merge_qwen4_caches,
         )
@@ -40729,22 +40622,6 @@ class _Qwen4BatchedExecutionDriver:
                 and not self._cohort_prefers_ar_locked(req_ids)
                 and self._cohort_has_mtp(req_ids)
             ):
-                if self._active_cache_is_paged():
-                    if self._can_convert_active_to_contiguous(req_ids, from_paged=True):
-                        self._active_cache = drop_qwen4_batch_slots(
-                            self._active_cache,
-                            list(range(len(req_ids))),
-                            paged=False,
-                            **self._cohort_limits(req_ids),
-                        )
-                        self._sync_scheduler_layout_state(req_ids, is_paged=False)
-                    elif any(
-                        (self._cache_offset(self._slot_single_mtp_caches.get(sid)) or 0) > 0
-                        for sid in req_ids
-                    ):
-                        # Dense conversion refused: never merge large prefilled draft
-                        # banks into an unfunded contiguous rectangle.
-                        return
                 mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
                 self._active_mtp_cache = merge_qwen4_caches(
                     mtp_caches, paged=False, **self._cohort_limits(req_ids)
@@ -40752,28 +40629,9 @@ class _Qwen4BatchedExecutionDriver:
             return
 
         limits = self._cohort_limits(req_ids)
-        allow_paged_req = len(req_ids) >= 2 and not self._cohort_wants_contiguous_for_mtp(req_ids)
-        cohort_is_paged = len(req_ids) >= 2 and (
-            self._active_cache_is_paged() or self._cohort_marked_paged(req_ids)
-        )
-        has_shared_cow_pages = (
-            len(req_ids) >= 2
-            and not allow_paged_req
-            and not cohort_is_paged
-            and self._cohort_has_shared_cow_pages_locked(req_ids)
-        )
-        forced_paged = False
-        if not allow_paged_req and (cohort_is_paged or has_shared_cow_pages):
-            if not self._can_convert_active_to_contiguous(
-                req_ids, from_paged=cohort_is_paged
-            ):
-                allow_paged_req = True
-                forced_paged = True
-        paged_arg = (
-            False
-            if not allow_paged_req
-            else (True if (cohort_is_paged or forced_paged) else None)
-        )
+        # Two or more streams share one page pool, plain or drafting: each pays for its own
+        # length, and one that joins or leaves copies nobody else's context.
+        paged = len(req_ids) >= 2
         if not self._active_slot_ids and req_ids:
             self._cohort_epoch += 1
 
@@ -40787,7 +40645,6 @@ class _Qwen4BatchedExecutionDriver:
                 if (
                     self._active_mtp_cache is None
                     and not self._cohort_prefers_ar_locked(req_ids)
-                    and not (self._active_cache_is_paged() and forced_paged)
                 ):
                     if self._cohort_has_mtp(req_ids):
                         mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
@@ -40806,7 +40663,7 @@ class _Qwen4BatchedExecutionDriver:
             ):
                 joining = req_ids[len(old_ids) :]
                 self._unpad_ar_active_cache_locked()
-                if allow_paged_req and not self._active_cache_is_paged():
+                if not self._active_cache_is_paged():
                     self._attach_cow_pages_to_active_batch(old_ids)
                 for sid in joining:
                     self._attach_leader_published_cow_pages(sid)
@@ -40814,14 +40671,13 @@ class _Qwen4BatchedExecutionDriver:
                 self._active_cache = append_qwen4_slot_caches(
                     self._active_cache,
                     new_caches,
-                    paged=paged_arg,
+                    paged=paged,
                     **limits,
                 )
-                now_paged = self._active_cache_is_paged()
+                self._settle_active_pages()
                 prefers_ar = self._cohort_prefers_ar_locked(req_ids)
-                if now_paged:
-                    self._sync_scheduler_layout_state(req_ids, is_paged=True)
-                if now_paged and (prefers_ar or forced_paged):
+                self._sync_scheduler_layout_state(req_ids, is_paged=True)
+                if prefers_ar:
                     self._active_mtp_cache = None
                 elif self._active_mtp_cache is not None:
                     if (
@@ -40859,15 +40715,13 @@ class _Qwen4BatchedExecutionDriver:
                                 self._slot_single_mtp_caches.pop(sid, None)
                                 self._slot_mtp_position_bases.pop(sid, None)
                         self._active_mtp_cache = None
-                elif not prefers_ar and self._cohort_has_mtp(req_ids):
+                elif self._cohort_has_mtp(req_ids):
                     mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
                     self._active_mtp_cache = merge_qwen4_caches(
                         mtp_caches, paged=False, **limits
                     )
                 else:
                     self._prune_unaligned_private_mtp(req_ids)
-                if not now_paged and not allow_paged_req:
-                    self._sync_scheduler_layout_state(req_ids, is_paged=False)
                 self._active_slot_ids = req_ids
                 return
 
@@ -40877,27 +40731,19 @@ class _Qwen4BatchedExecutionDriver:
         for sid in req_ids:
             self._attach_leader_published_cow_pages(sid)
         caches = [self._slot_single_caches.pop(sid) for sid in req_ids]
-        self._active_cache = merge_qwen4_caches(
-            caches, paged=paged_arg, **limits
-        )
-        now_paged = self._active_cache_is_paged()
-        prefers_ar = self._cohort_prefers_ar_locked(req_ids)
-        if now_paged:
+        self._active_cache = merge_qwen4_caches(caches, paged=paged, **limits)
+        del caches
+        if paged:
+            self._settle_active_pages()
             self._sync_scheduler_layout_state(req_ids, is_paged=True)
-        if now_paged and (prefers_ar or forced_paged):
-            self._active_mtp_cache = None
-        elif not prefers_ar and self._cohort_has_mtp(req_ids):
+        if not self._cohort_prefers_ar_locked(req_ids) and self._cohort_has_mtp(req_ids):
             mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
             self._active_mtp_cache = merge_qwen4_caches(
                 mtp_caches, paged=False, **limits
             )
-            if not now_paged:
-                self._sync_scheduler_layout_state(req_ids, is_paged=False)
         else:
             self._prune_unaligned_private_mtp(req_ids)
             self._active_mtp_cache = None
-            if not now_paged and not allow_paged_req:
-                self._sync_scheduler_layout_state(req_ids, is_paged=False)
         self._active_slot_ids = req_ids
 
     @staticmethod

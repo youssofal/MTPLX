@@ -8093,6 +8093,7 @@ class PagedBatchedQSACache(BatchedQSACache):
             target_cap = max(self._pool_cap, needed_pool)
         if target_cap > self._pool_cap:
             self._grow_pool(target_cap, exact=True)
+            self.settle()
 
         w0: list[int] = []
         w1: list[int] = []
@@ -8166,6 +8167,12 @@ class PagedBatchedQSACache(BatchedQSACache):
                 grown[:cur] = self.pooled_pages
             self.pooled_pages = grown
         self._pool_cap = new_cap
+
+    def settle(self) -> None:
+        """Run this layer's pending copies now. Settled one after another, the layers of a
+        pool that grows are held twice one at a time instead of all at once."""
+
+        mx.eval([a for a in (self.k_pages, self.v_pages, self.raw_pages, self.pooled_pages) if a is not None])
 
     def _ensure_buffer_shapes(
         self,
