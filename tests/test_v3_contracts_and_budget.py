@@ -84,6 +84,7 @@ from mtplx.engine.verdict_table import (
 )
 from mtplx.memory_plan import (
     GIB,
+    MAX_CONCURRENT_LANES,
     ModelMemoryProfile,
     admission_envelope_bytes,
     coarse_draft_vocab_bytes_from_config,
@@ -693,7 +694,8 @@ def test_os_headroom_floor_on_8gb_and_16gb_macs() -> None:
     for ram_gb in (32, 64, 128):
         total = ram_gb * GIB
         floor = os_headroom_floor_bytes(total)
-        env = admission_envelope_bytes(total)
+        # 0: not the GPU memory limit the Mac that runs this test was raised to.
+        env = admission_envelope_bytes(total, wired_limit_bytes=0)
         assert floor >= 4 * GIB
         assert env <= total - floor
 
@@ -861,11 +863,11 @@ def test_compute_mode_kv_pricing_lossless_vs_smode() -> None:
         # 32 GB Mac: 35B MoE at 16K fits >= 1 lane
         (32, "moe-35b-q4", 20.0, _moe_35b_config, 16384, 1, 8),
         # 64 GB Mac: Flash-Next at 32K scales multi-lane
-        (64, "flash-next-q4", 22.0, _flash_next_config, 32768, 2, 16),
+        (64, "flash-next-q4", 22.0, _flash_next_config, 32768, 2, MAX_CONCURRENT_LANES),
         # 64 GB Mac: Qwen4 Dense (omitted defaults) at 16K fits multi-lane
-        (64, "qwen4-dense-q4", 18.0, _qwen4_dense_omitted_defaults_config, 16384, 2, 16),
+        (64, "qwen4-dense-q4", 18.0, _qwen4_dense_omitted_defaults_config, 16384, 2, MAX_CONCURRENT_LANES),
         # 128 GB Mac: Qwen4 MoE (omitted defaults) at 32K scales up cleanly
-        (128, "qwen4-moe-q4", 44.0, _qwen4_moe_omitted_defaults_config, 32768, 4, 16),
+        (128, "qwen4-moe-q4", 44.0, _qwen4_moe_omitted_defaults_config, 32768, 4, MAX_CONCURRENT_LANES),
     ],
 )
 def test_recommended_max_lanes_full_hardware_and_model_matrix(
@@ -893,7 +895,7 @@ def test_recommended_max_lanes_full_hardware_and_model_matrix(
             lanes=lanes,
         )
         assert admitted.admitted is True
-        if lanes < 16:
+        if lanes < MAX_CONCURRENT_LANES:
             overflow = plan_unified_admission(
                 total_ram_bytes=ram_gb * GIB,
                 model_profile=profile,
