@@ -30798,18 +30798,27 @@ def _admission_growth(
     }
 
 
-def _postcommit_publishes_trunk_only(state: Any) -> bool:
-    """Whether idle retokenized-history postcommit publishes trunk-only entries
-    (no committed MTP history) on ``state``."""
+def _postcommit_publishes_trunk_only(
+    state: Any, newest_saved: Any | None = None, *, mode: str | None = None
+) -> bool:
+    """Whether the idle save of a chat leaves out the history of the model's draft heads.
+
+    The block drafter does not read it. A chat whose last turn ran on the model's own heads
+    all the same (past the block drafter's memory limit, a structured answer, rounds shared
+    with other agents) needs it again on the next one: its newest saved state carries the
+    history, and the save extends both.
+    """
     runtime = getattr(state, "runtime", None)
     if runtime is None:
         return False
     try:
         from mtplx.generation import block_drafter_default_lane_active
+        from mtplx.session_bank import _entry_has_committed_mtp_history
 
         args = getattr(state, "args", None)
         mode = str(
-            getattr(args, "generation_mode", None)
+            mode
+            or getattr(args, "generation_mode", None)
             or getattr(args, "mode", None)
             or "mtp"
         ).strip().lower()
@@ -30820,7 +30829,7 @@ def _postcommit_publishes_trunk_only(state: Any) -> bool:
                 mode=mode,
                 smode_active=_state_smode_active(state),
             )
-        )
+        ) and not _entry_has_committed_mtp_history(newest_saved)
     except Exception:
         return False
 
@@ -30866,8 +30875,9 @@ def _live_session_prefix_tokens(
         if restore_identity is not None
         else False
     )
-    pending_postcommit_trunk_only = (
-        committed_required and _postcommit_publishes_trunk_only(state)
+    newest_saved_fn = getattr(bank, "longest_prefix", None) if committed_required else None
+    pending_postcommit_trunk_only = committed_required and _postcommit_publishes_trunk_only(
+        state, newest_saved_fn(prompt_ids) if callable(newest_saved_fn) else None
     )
     coverage_kwargs: dict[str, Any] = {}
     if callable(coverage_fn) and restore_identity is not None:
@@ -49820,6 +49830,7 @@ def _store_retokenized_history_snapshot(
         )
     best_prefix_len = 0
     best_prefix_nbytes = 0
+    best_prefix = None
     try:
         best_prefix = state.sessions.bank.longest_prefix(history_bank_ids)
         if best_prefix is not None:
@@ -49978,18 +49989,10 @@ def _store_retokenized_history_snapshot(
     # stays consistent with what the next AR turn looks up. MTP runtimes keep
     # the committed policy unchanged. The lookups and the prefill store derive
     # the same answer from _bank_history_policy (#465).
-    from mtplx.generation import block_drafter_default_lane_active
-
-    _state_args = getattr(state, "args", None)
     _postcommit_mode = _effective_generation_mode(state, generation_mode)
     history_mtp_policy = _lane_bank_history_policy(state, _postcommit_mode)
-    _postcommit_spec = getattr(_state_args, "speculation", None)
-    _postcommit_smode = _state_smode_active(state)
-    _postcommit_trunk_only = block_drafter_default_lane_active(
-        state.runtime,
-        speculation_mode=_postcommit_spec,
-        mode=_postcommit_mode,
-        smode_active=_postcommit_smode,
+    _postcommit_trunk_only = _postcommit_publishes_trunk_only(
+        state, best_prefix, mode=_postcommit_mode
     )
     _restore_extra_kwargs: dict[str, Any] = {}
     if _postcommit_trunk_only and _callable_accepts_keyword(
