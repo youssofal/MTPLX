@@ -12,7 +12,6 @@ with a single source of truth (zero duplicated shader math, zero Python hot loop
   - :func:`gdp_householder_h3`: single-decay + H=3 strictly ordered Householder
     updates ``S <- S + beta * (v - S k) k^T``, scaled ``q`` read strictly after
     update 3, and optional per-token snapshot capture.
-  - :func:`gdp_prefill_token_step`: register-resident token-step GDP prefill.
   - :func:`gdp_rollback_o1`: single-launch O(1) rollback of both FP32 state ``S``
     and contiguous ``conv_state`` across batched lanes.
   - :func:`gdp_gated_norm`: Mamba2 output SiLU gate THEN grouped RMSNorm.
@@ -39,7 +38,6 @@ __all__ = [
     "gdp_gated_norm",
     "gdp_gates",
     "gdp_householder_h3",
-    "gdp_prefill_token_step",
     "gdp_rollback_o1",
     "reset_route_counters",
     "route_counters",
@@ -58,12 +56,13 @@ _V3_SHADER_DIR = (
 )
 _STANDALONE_MARKER = "// --- MTPLX_STANDALONE_ENTRY_POINTS ---"
 
+_RECURRENCE_ROWS = 4  # kRecurrenceRows of the shader
+
 _ROUTE_COUNTERS: dict[str, int] = {
     "gdp_gates": 0,
     "gdp_conv_silu_split": 0,
     "gdp_householder_h3": 0,
-    "gdp_householder_h3_prefill": 0,
-    "gdp_prefill_token_step": 0,
+    "gdp_recurrence": 0,
     "gdp_rollback_o1": 0,
     "gdp_gated_norm": 0,
     "gdp_fused_step": 0,
@@ -220,32 +219,32 @@ def _kernel_gdp_householder_h3():
 
 
 @lru_cache(maxsize=1)
-def _kernel_gdp_householder_h3_prefill():
+def _kernel_gdp_token_keys():
     return mx.fast.metal_kernel(
-        name="nc_gdp_householder_h3_prefill",
-        input_names=["s_in", "q_buf", "k_buf", "v_buf", "decay_buf", "beta_buf", "params"],
-        output_names=["y_out", "s_out"],
+        name="nc_gdp_token_keys",
+        input_names=["q", "k", "decay", "beta", "eps_scale"],
+        output_names=["keys"],
         header=_load_gdp_header(),
         source="""
-          nemochonk_gdp::GdpStepDesc desc;
-          desc.B = params[0];
-          desc.T = params[1];
-          desc.Hv = params[2];
-          desc.Hk = params[3];
-          desc.Dv = params[4];
-          desc.Dk = params[5];
-          desc.H = params[6];
-          desc.flags = params[7];
-          desc.l2_eps_bits = params[8];
-          desc.q_scale_bits = params[9];
-          desc.io_is_bf16 = params[10];
-          desc._pad0 = 0u;
-          nemochonk_gdp::gdp_householder_h3_prefill_impl(
-              s_in, q_buf, k_buf, v_buf, decay_buf, beta_buf,
-              y_out, s_out, desc,
-              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
-              simdgroup_index_in_threadgroup,
-              thread_index_in_simdgroup);
+          nemochonk_gdp::gdp_token_keys_impl<BF>(
+              q, k, decay, beta, reinterpret_cast<device nemochonk_gdp::GdpTokenKeys*>(keys),
+              eps_scale[0], eps_scale[1], threadgroup_position_in_grid.x, thread_index_in_simdgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_gdp_recurrence():
+    return mx.fast.metal_kernel(
+        name="nc_gdp_recurrence",
+        input_names=["s_in", "q", "k", "v", "keys"],
+        output_names=["y", "s_out"],
+        header=_load_gdp_header(),
+        source="""
+          nemochonk_gdp::gdp_recurrence_impl<BF, DV>(
+              s_in, q, k, v, reinterpret_cast<const device nemochonk_gdp::GdpTokenKeys*>(keys), y, s_out,
+              v_shape[2], v_shape[1], threadgroup_position_in_grid.xy,
+              simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         """,
     )
 
@@ -686,24 +685,30 @@ def gdp_householder_h3(
     )
     snap_shape = (B, T + 1, Hv, Dv, Dk) if capture_snapshots else (1,)
     dv_tiles = (Dv + 3) // 4
-    if T >= 32 and not capture_snapshots and Dk == 128 and H <= 3:
-        y_out, s_out = _kernel_gdp_householder_h3_prefill()(
-            inputs=[
-                _as_f32(s_in),
-                _as_u16_contiguous(q, dtype),
-                _as_u16_contiguous(k, dtype),
-                _as_u16_contiguous(v, dtype),
-                _as_f32(decay),
-                _as_f32(beta),
-                params,
-            ],
-            grid=(B * Hv * 128, dv_tiles, 1),
+    if (
+        T >= 32 and not capture_snapshots and l2_norm_qk
+        and (Dk, H) == (128, 3) and Hk == Hv and Dv % _RECURRENCE_ROWS == 0
+    ):
+        bits = ("BF", bool(io_bf16))
+        qb, kb, vb = (_as_u16_contiguous(a, dtype) for a in (q, k, v))
+        keys = _kernel_gdp_token_keys()(
+            inputs=[qb, kb, _as_f32(decay), _as_f32(beta), mx.array([l2_eps, scale_val], dtype=mx.float32)],
+            grid=(B * T * Hv * 32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(B * T * Hv, 16)],
+            output_dtypes=[mx.float32],
+            template=[bits],
+        )[0]
+        y_out, s_out = _kernel_gdp_recurrence()(
+            inputs=[_as_f32(s_in), qb, kb, vb, keys],
+            grid=(B * Hv * 128, (Dv + 4 * _RECURRENCE_ROWS - 1) // (4 * _RECURRENCE_ROWS), 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk)],
             output_dtypes=[mx.float32, mx.float32],
+            template=[bits, ("DV", Dv)],
         )
         _ROUTE_COUNTERS["gdp_householder_h3"] += 1
-        _ROUTE_COUNTERS["gdp_householder_h3_prefill"] += 1
+        _ROUTE_COUNTERS["gdp_recurrence"] += 1
         return y_out, s_out, None
     y_out, s_out, snaps = _kernel_gdp_householder_h3()(
         inputs=[
@@ -722,35 +727,6 @@ def gdp_householder_h3(
     )
     _ROUTE_COUNTERS["gdp_householder_h3"] += 1
     return y_out, s_out, (snaps if capture_snapshots else None)
-
-
-def gdp_prefill_token_step(
-    s_in: mx.array,
-    q: mx.array,
-    k: mx.array,
-    v: mx.array,
-    decay: mx.array,
-    beta: mx.array,
-    *,
-    l2_norm_qk: bool = True,
-    l2_eps: float = 1e-6,
-    q_scale: Optional[float] = None,
-) -> tuple[mx.array, mx.array]:
-    """Register-resident token-step GDP H=3 prefill kernel (zero intermediate state DRAM)."""
-    y_out, s_out, _ = gdp_householder_h3(
-        s_in,
-        q,
-        k,
-        v,
-        decay,
-        beta,
-        l2_norm_qk=l2_norm_qk,
-        l2_eps=l2_eps,
-        q_scale=q_scale,
-        capture_snapshots=False,
-    )
-    _ROUTE_COUNTERS["gdp_prefill_token_step"] += 1
-    return y_out, s_out
 
 
 def gdp_rollback_o1(
