@@ -287,7 +287,7 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
         return z
 
     site = ReplaySite("test.experts")
-    site.pin_from(lambda: [*stream.arrays, stream.bank.mailbox, *gates, norm])
+    site.pin_from(lambda: [*stream.arrays, stream.bank.mailbox, stream.nobody, *gates, norm])
     native = 0
     for call in range(16):
         z = mx.random.normal((rows, 256)).astype(dtype)

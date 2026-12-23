@@ -3361,6 +3361,11 @@ class NemoChonkLatentMoE(nn.Module):
         topk_weights = (topk_scores / denom) * self.routed_scale
         return topk_ids, topk_weights
 
+    def route_from(self, streams: mx.array) -> tuple:
+        """The experts this layer would pick if ``streams`` were the state it reads."""
+        read = self.shortcut_wide_residual.read_normed(streams, self.shortcut_norm)
+        return self._route(read.reshape(-1, read.shape[-1]), paired=True)
+
     def __call__(
         self,
         ffn_input: mx.array,
@@ -3618,7 +3623,7 @@ class NemoChonkBlock(nn.Module):
         ahead = None
         if shortcut_in is not None and isinstance(self.mlp, NemoChonkLatentMoE) and self.mlp.stream is not None:
             router_in = shortcut_in.reshape(-1, shortcut_in.shape[-1])
-            ahead = self.mlp.stream.begin(self.mlp._route(router_in, paired=True), router_in)
+            ahead = self.mlp.stream.begin(self.mlp._route(router_in, paired=True), streams)
             if ahead.asked is not None:
                 attn_in = mx.depends(attn_in, ahead.asked)
 
@@ -5345,10 +5350,12 @@ class Model(nn.Module):
                 named[f"model.layers.{block}.mlp.{proj}.scales"] = scales
         blocks = [self.model.layers[self.args.sublayer_to_block[s]].mlp for s in stream.table.sublayers]
         for moe, after in zip(blocks, blocks[1:]):
-            moe.stream.next, moe.stream.guess_next = after.stream, after._route
+            if after.has_shortcut:
+                moe.stream.next, moe.stream.guess_next = after.stream, after.route_from
         self.expert_stream = self.model.expert_stream = stream
         # Pinned with the weights: recorded rounds bind it.
         self.expert_mailbox = named["expert_mailbox"] = stream.bank.mailbox
+        self.expert_nobody = named["expert_nobody"] = stream.nobody
         return named
 
     def load_weights(self, file_or_weights, strict: bool = True):

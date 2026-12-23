@@ -182,13 +182,16 @@ class ExpertStream:
             for count in (*self.slots, GROUP * STAGE) for shape, (_proj, leaf) in zip(shapes, PARTS)
         ]
         self.stage = tuple(self.arrays[-len(PARTS) :])
+        # What a layer that names no experts ahead says. One array for all, so a recorded round
+        # meets it as an input and not as a constant of its own.
+        self.nobody = mx.full((_MAX_PICKS,), -1, mx.int32)
         # Outputs of the last pass that went through the stage: until the GPU has them, it reads there.
         self.on_stage: tuple[mx.array, ...] = ()
         # Rows of the next prompt step after which the recurrent state is kept, and the states by
         # row and block (filled by ``NemoChonkModel._read_steps_together``).
         self.keep_at: tuple[int, ...] = ()
         self.kept: dict[int, dict[int, Any]] = {}
-        mx.eval(self.arrays)
+        mx.eval(self.arrays, self.nobody)
         self.bank = native.ExpertBank(
             len(table.sublayers), table.experts, table.part_bytes, table.files,
             table.file_of.ravel().tolist(), table.offset_of.ravel().tolist(),
@@ -279,7 +282,7 @@ class LayerExperts:
     def __init__(self, stream: ExpertStream, index: int) -> None:
         self.stream, self.index, self.slots = stream, index, stream.slots[index]
         self.next: Optional["LayerExperts"] = None
-        # The router of the next routed layer, asked early for a guess (set by the model).
+        # How the next routed layer would route from a given state (set by the model).
         self.guess_next: Optional[Any] = None
         # The last pass's outputs: until the GPU has them, it reads this layer's slots.
         self.last: tuple[mx.array, ...] = ()
@@ -287,9 +290,9 @@ class LayerExperts:
         self.waiting: Optional[list[tuple]] = None
         self.own = tuple(stream.arrays[4 * index : 4 * index + 4])
 
-    def begin(self, route: tuple, router_input: Optional[mx.array] = None) -> Ahead:
-        """``router_input``: what ``route`` was made from. The next layer's router names
-        most of its own experts from it, so their reads start a layer early."""
+    def begin(self, route: tuple, streams: Optional[mx.array] = None) -> Ahead:
+        """``streams``: the state in front of this layer. The next routed layer names most
+        of its own experts from it, so their reads start a layer early."""
 
         if self.index == 0 and (why := self.stream.bank.error()):
             raise RuntimeError(why)
@@ -301,10 +304,10 @@ class LayerExperts:
         if rows * top_k <= min(_MAX_PICKS, self.slots):
             worklist = route[2] if fused else _moe.moe_build_paired_worklist(ids)
             picks, after = ids.reshape(-1), self.last
-            if router_input is None or self.next is None:
-                guess = mx.full(picks.shape, -1, mx.int32)
+            if streams is None or self.next is None:
+                guess = self.stream.nobody[: picks.shape[0]]
             else:
-                guess = self.guess_next(router_input)[0].reshape(-1)
+                guess = self.guess_next(streams)[0].reshape(-1)
                 after += self.next.last  # the guess may overwrite that layer's slots
             asked = self.stream.bank.ask(self.index, worklist[0], picks, guess, *after)
             return Ahead(ids, weights, worklist, asked, None, fused)
