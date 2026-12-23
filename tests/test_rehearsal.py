@@ -13,6 +13,11 @@ from mtplx.block_draft.serve_loop import BlockDraftTargetAdapter
 from test_background_warmup import FakeScheduler, make_state
 
 
+@pytest.fixture(autouse=True)
+def _no_lane_steps_from_other_tests(monkeypatch):
+    monkeypatch.setattr(rehearsal, "STEPS", [])
+
+
 def _walk(widths, compiled_after=4, **kw):
     """Run a walk against a stand-in engine that proves a step on its n-th call."""
     walk, calls, order = rehearsal.Walk(widths, **kw), {}, []

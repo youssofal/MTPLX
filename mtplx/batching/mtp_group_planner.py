@@ -330,6 +330,12 @@ class DepthStats:
         }
 
 
+def most_drafts(streams: int) -> int:
+    """Drafts each stream may carry so that the group's check stays inside ``GROUP_CHECK_ROWS``."""
+
+    return min(SUPPORTED_DEPTHS[-1], max(1, GROUP_CHECK_ROWS // int(streams) - 1))
+
+
 def expected_round(depth: int, streams: int, keep: float = 1.0) -> tuple[float, float]:
     """Tokens a stream and milliseconds of a round with ``depth`` drafts each; ``keep`` scales how often one is kept."""
 
@@ -651,6 +657,7 @@ class MtpGroupPlanner:
 __all__ = [
     "DepthStats",
     "GROUP_CHECK_ROWS",
+    "most_drafts",
     "MAX_POOLED_TRIALS",
     "MtpGroupPlanner",
     "PARK_MAX_STEPS",

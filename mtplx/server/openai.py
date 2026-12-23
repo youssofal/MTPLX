@@ -44506,7 +44506,7 @@ class _Qwen4BatchedExecutionDriver:
         slots: Sequence[Any],
         max_k: int,
     ) -> int:
-        from mtplx.batching.mtp_group_planner import GROUP_CHECK_ROWS
+        from mtplx.batching.mtp_group_planner import most_drafts
 
         if max_k <= 0:
             return 0
@@ -44516,7 +44516,7 @@ class _Qwen4BatchedExecutionDriver:
         # Drafts that fit the group's rows: three each up to four streams, one each up to
         # eight, then plain rounds. A plain round also costs every stream its draft history,
         # so below that nothing is written plainly to find out.
-        max_k = min(max_k, max(1, GROUP_CHECK_ROWS // batch_size - 1))
+        max_k = min(max_k, most_drafts(batch_size))
         plain_from = self.mtp_planner.ar_cutoff_batch
         allow_native_ar = (
             plain_from is not None
@@ -45538,6 +45538,7 @@ def _build_qwen4_concurrent_coordinator(
     if model is None or lm is None:
         return None, None
     try:
+        from mtplx.batching import group_rehearsal
         from mtplx.batching.v3_scheduler import Qwen4ConcurrentBatchCoordinator
 
         driver = _Qwen4BatchedExecutionDriver(state, model, lm)
@@ -45547,6 +45548,8 @@ def _build_qwen4_concurrent_coordinator(
             batched_decode_fn=driver.batched_decode_fn,
             free_slot_state_fn=driver.free_slot_state_fn,
         )
+        # The idle server proves a group's steps before there is a group.
+        _rehearsal.add(group_rehearsal.NAME, group_rehearsal.ORDER, group_rehearsal.run)
         return coord, driver
     except Exception:
         return None, None

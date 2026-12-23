@@ -8153,6 +8153,17 @@ class PagedBatchedQSACache(BatchedQSACache):
         )
         return self.page_table_array(min_pages=min_p, pad_batch=pad_batch, pad_pids=pad_pids)
 
+    def repeat_first_page(self, times: int) -> None:
+        """Make every slot ``times`` pages longer by naming its first page again: the page table
+        and the offsets of a long chat without its memory (``batching/group_rehearsal.py``)."""
+
+        for slot, pages in enumerate(self._slot_pages):
+            pages[:0] = pages[:1] * times
+            self._page_refcounts[pages[0]] += times
+            self.offsets[slot] += times * self.page_size
+            self.pooled_lens[slot] = self.offsets[slot] // self.ratio
+        self._invalidate_page_table()
+
     def _grow_pool(self, needed_pages: int, *, exact: bool = False) -> None:
         need = max(1, int(needed_pages))
         if need <= self._pool_cap:

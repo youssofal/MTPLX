@@ -10,7 +10,7 @@ from collections import OrderedDict
 
 import mlx.core as mx
 
-from .. import compact_vocab_guard
+from .. import compact_vocab_guard, rehearsal
 from ..compile_state import compiled_dispatch_scope
 from ..context_copy import context_copy_batched_enabled, context_copy_enabled
 from ..engine import runtime, sites, sites_qwen4
@@ -413,6 +413,7 @@ def _weights(lm):
 
 class _Runner:
     short_head = None  # (projection, token ids) of the likely words, where the pack has them
+    unproved = None  # steps the idle server still has to run once (``group_rehearsal``), None before it began
 
     def __init__(self, lm):
         self.lm = lm
@@ -589,7 +590,7 @@ class _Runner:
         if not replay:
             reason = ticket.reason if ticket else site.last_decline
             stages[f"decline.{stage}.{reason}"] = 1
-            if (stage, reason) not in self.seen:
+            if (stage, reason) not in self.seen and rehearsal.active() is None:
                 self.seen.add((stage, reason))
                 _LOG.warning("Qwen4 MTP batch %s used compiled MLX B=%d reason=%s",
                              stage, len(geometry[0]), reason)
@@ -1165,10 +1166,16 @@ class _Cohort:
         return any(lead.offsets[i] // lead.ratio == n // lead.ratio for i, n in self.image_tail)
 
 
+def runner_of(driver):
+    """The driver's round programs, made on first use."""
+
+    if getattr(driver, "_batch_mtp_runner", None) is None:
+        driver._batch_mtp_runner = _Runner(driver.lm)
+    return driver._batch_mtp_runner
+
+
 def decode(driver, states, slots, depth):
-    runner = getattr(driver, "_batch_mtp_runner", None)
-    if runner is None:
-        runner = driver._batch_mtp_runner = _Runner(driver.lm)
+    runner = runner_of(driver)
     try:
         return runner.run(driver, states, slots, depth)
     except _TraceDeclined as exc:
