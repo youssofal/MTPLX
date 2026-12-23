@@ -375,21 +375,19 @@ struct DsaTopkTgStorage {
 static_assert(sizeof(DsaTopkTgStorage) <= kMoePanelMaxTgBytes,
               "DsaTopkTgStorage exceeded 18 KiB ceiling");
 
-// Threadgroup storage for the long-row top-k: 256 staged keys, and one histogram column
-// per thread for the cut-off (17.3 KiB <= 18 KiB).
+// Threadgroup storage for the long-row top-k (at most 17.3 KiB <= 18 KiB).
 struct DsaTopkBracketTgStorage {
   alignas(16) uint32_t staged[256u];  // 1,024 B
-  uint2 part[8u];                     //    64 B (one per simdgroup)
+  uint4 part[8u];                     //   128 B (one per simdgroup)
 };
 
 struct DsaTopkCutTgStorage {
-  alignas(16) uint32_t staged[256u];  //  1,024 B
-  uint16_t hist[32u * 256u];          // 16,384 B
-  uint32_t bins[32u];                 //    128 B
-  uint2 part[8u];                     //     64 B
-  uint4 pick;                         //     16 B
+  alignas(16) uint16_t hist[32u * 256u];  // 16,384 B: a column per thread. Later `staged` and `ahead`.
+  uint32_t first[257u];                   //  1,028 B: place of each stripe's first key in the row's list
+  uint32_t bins[32u];                     //    128 B
+  uint4 part[8u];                         //    128 B
+  uint4 pick;                             //     16 B
 };
-
 static_assert(sizeof(DsaTopkCutTgStorage) <= kMoePanelMaxTgBytes,
               "DsaTopkCutTgStorage exceeded 18 KiB ceiling");
 
@@ -961,11 +959,11 @@ inline void dsa_topk_select_impl(
 //
 //   bracket : one group per row ranks 256 evenly spread scores and picks a key
 //             range [lo, hi] that should hold the k-th largest key.
-//   collect : one simdgroup per stripe (1/256 of the row) counts the keys above
-//             the range and lists the keys inside it. First read of the row.
+//   collect : one simdgroup per stripe (1/256 of the row) lists the keys inside the
+//             range and counts those above it and those equal to lo. First read.
 //   cut     : one group per row narrows the lists to the exact k-th largest key and
 //             turns the per-stripe counts into output slots.
-//   place   : one simdgroup per stripe writes its winners. Second read of the row.
+//   place   : one simdgroup per stripe writes its winners. Second read.
 //
 // Same result as Impl 6: keys above the cut in ascending index order, then the
 // lowest indices that tie with it. A range that misses the cut only costs time:
@@ -984,17 +982,51 @@ inline uint32_t dsa_topk_valid_len(PtrQPos q_positions, uint32_t kv_len, uint32_
   return (q_pos < 0) ? 0u : min(kv_len, uint32_t(q_pos) + 1u);
 }
 
-// Four keys of a stripe: from its list, or from the row itself when the range missed the cut.
-inline uint4 dsa_topk_keys4(
-    const device float* scores, const device uint32_t* listed, uint64_t first, uint32_t j,
-    uint32_t n, bool from_row) {
-  if (!from_row) {
-    return *reinterpret_cast<const device uint4*>(listed + first + j);
+// The keys `cut` works on, seen as one list: those `collect` listed, stripe after stripe, or
+// the whole row when the sampled range missed the cut.
+struct DsaTopkList {
+  const device float* scores;     // the row
+  const device uint32_t* listed;  // the row's first stripe
+  uint32_t stride;                // keys kept free per stripe in `listed`
+  bool from_row;
+};
+
+// A walk over places [at, end) of that list. Place p of the current stripe is listed[p + bias].
+struct DsaTopkWalk {
+  uint32_t at;
+  uint32_t end;
+  uint32_t edge;  // where the walk leaves the current stripe
+  uint32_t bias;  // wraps on purpose
+};
+
+// Reads up to four keys and moves on. The mask says which of them count.
+inline bool4 dsa_topk_read4(
+    thread const DsaTopkList& list, threadgroup const uint32_t* first, thread DsaTopkWalk& walk,
+    thread uint4& key) {
+  const uint4 lanes = uint4(0u, 1u, 2u, 3u);
+  const uint32_t at = walk.at;
+  if (list.from_row) {
+    const uint4 idx = min(at + lanes, walk.end - 1u);
+    key = uint4(
+        float_to_ord(list.scores[idx.x]), float_to_ord(list.scores[idx.y]),
+        float_to_ord(list.scores[idx.z]), float_to_ord(list.scores[idx.w]));
+    walk.at = at + 4u;
+    return lanes < walk.end - at;
   }
-  const uint4 at = min(j + uint4(0u, 1u, 2u, 3u), n - 1u);
-  return uint4(
-      float_to_ord(scores[first + at.x]), float_to_ord(scores[first + at.y]),
-      float_to_ord(scores[first + at.z]), float_to_ord(scores[first + at.w]));
+  if (at >= walk.edge) {
+    uint32_t stripe = 0u;  // the last stripe that starts at or before `at`
+    for (uint32_t step = 128u; step != 0u; step >>= 1) {
+      stripe += (first[stripe + step] <= at) ? step : 0u;
+    }
+    walk.edge = min(walk.end, first[stripe + 1u]);
+    walk.bias = stripe * list.stride - first[stripe];
+  }
+  const uint32_t from = at + walk.bias;
+  const uint32_t skip = from & 3u;
+  const uint32_t take = min(walk.edge - at, 4u - skip);
+  key = *reinterpret_cast<const device uint4*>(list.listed + (from - skip));
+  walk.at = at + take;
+  return (lanes >= skip) & (lanes < skip + take);
 }
 
 inline uint32_t dsa_lane_mask(bool flag) {
@@ -1020,31 +1052,30 @@ inline uint32_t dsa_keys_above(threadgroup const uint32_t* keys, uint32_t count,
 }
 
 // Both group steps begin with a barrier: `part` may still have readers from the last one.
-inline uint2 dsa_group_min(threadgroup uint2* part, uint2 value, uint sg, uint lane) {
-  const uint2 low = simd_min(value);
+inline uint2 dsa_group_min(threadgroup uint4* part, uint2 value, uint sg, uint lane) {
+  uint2 all = simd_min(value);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (lane == 0u) {
-    part[sg] = low;
+    part[sg].xy = all;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint2 all = part[0];
-  for (uint32_t s = 1u; s < 8u; ++s) {
-    all = min(all, part[s]);
+  for (uint32_t s = 0u; s < 8u; ++s) {
+    all = min(all, part[s].xy);
   }
   return all;
 }
 
-// Sum over the threads before this one; `total` is the sum over all 256.
-inline uint2 dsa_group_prefix(threadgroup uint2* part, uint2 value, thread uint2& total, uint sg, uint lane) {
-  uint2 before = simd_prefix_exclusive_sum(value);
+// Sums over the threads before this one; `total` holds the sums over all 256.
+inline uint4 dsa_group_prefix(threadgroup uint4* part, uint4 value, thread uint4& total, uint sg, uint lane) {
+  uint4 before = simd_prefix_exclusive_sum(value);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (lane == 31u) {
     part[sg] = before + value;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  total = uint2(0u);
+  total = uint4(0u);
   for (uint32_t s = 0u; s < 8u; ++s) {
-    before += (s < sg) ? part[s] : uint2(0u);
+    before += (s < sg) ? part[s] : uint4(0u);
     total += part[s];
   }
   return before;
@@ -1094,7 +1125,7 @@ inline void dsa_topk_collect_impl(
     const device float* scores,
     PtrQPos q_positions,
     const device uint32_t* bracket,
-    device uint32_t* tally,   // [Q, stripes, 3]: keys above the range, keys listed, largest listed
+    device uint32_t* tally,   // [Q, stripes, 4]: keys above the range, listed, equal to lo; largest listed key
     device uint32_t* listed,  // [Q, stripes, stripe_len(kv_len)]
     thread const DsaTopkDesc& desc,
     uint2 tgid,
@@ -1115,24 +1146,27 @@ inline void dsa_topk_collect_impl(
   const uint32_t before = (1u << lane) - 1u;
   uint32_t above = 0u;
   uint32_t kept = 0u;
-  uint32_t top = lo;
+  uint32_t ties = 0u;
+  uint32_t top = 0u;
   for (uint32_t j = begin; j < end; j += 32u) {
     const bool live = j + lane < end;
     const uint32_t key = live ? float_to_ord(scores[row + j + lane]) : 0u;
-    const bool inside = live && key >= lo && key - lo <= width;
+    const bool inside = live && key > lo && key - lo <= width;
     const uint32_t mask = dsa_lane_mask(inside);
     if (inside) {
       listed[list + kept + popcount(mask & before)] = key;
       top = max(top, key);
     }
     kept += popcount(mask);
-    above += popcount(dsa_lane_mask(live && key >= lo && key - lo > width));
+    ties += popcount(dsa_lane_mask(live && key == lo));
+    above += popcount(dsa_lane_mask(live && key > lo && key - lo > width));
   }
   top = simd_max(top);
   if (lane == 0u) {
-    tally[slot * 3u] = above;
-    tally[slot * 3u + 1u] = kept;
-    tally[slot * 3u + 2u] = top;
+    tally[slot * 4u] = above;
+    tally[slot * 4u + 1u] = kept;
+    tally[slot * 4u + 2u] = ties;
+    tally[slot * 4u + 3u] = top;
   }
 }
 
@@ -1155,43 +1189,69 @@ inline void dsa_topk_cut_impl(
   if (qi >= desc.Q || len <= desc.topk) {
     return;
   }
-  // Thread `lid` owns stripe `lid`: `above` keys over the range and a list of `n` inside it.
-  const uint64_t slot = uint64_t(qi) * kTopkStripes + lid;
-  uint32_t above = tally[slot * 3u];
-  uint32_t n = tally[slot * 3u + 1u];
-  uint2 all;
-  dsa_group_prefix(tg.part, uint2(above, n), all, sg, lane);
+  const uint64_t slot = uint64_t(qi) * kTopkStripes;
+  uint4 mine = uint4(tally[(slot + lid) * 4u], tally[(slot + lid) * 4u + 1u], tally[(slot + lid) * 4u + 2u], 0u);
+  uint4 all;
+  uint4 before = dsa_group_prefix(tg.part, mine, all, sg, lane);
+  uint32_t lo = bracket[qi * 2u];
+  if (all.x + all.y < desc.topk && desc.topk <= all.x + all.y + all.z) {
+    // The cut is lo itself. Scores of exactly zero can tie by the thousand.
+    slots[(slot + lid) * 2u] = before.x + before.y;
+    slots[(slot + lid) * 2u + 1u] = all.x + all.y + before.z;
+    if (lid == 0u) {
+      cuts[qi] = lo;
+    }
+    return;
+  }
+  const uint32_t stripe_len = dsa_topk_stripe_len(len);
+  DsaTopkList list = {
+      scores + uint64_t(qi) * uint64_t(desc.score_stride),
+      listed + slot * dsa_topk_stripe_len(desc.kv_len), dsa_topk_stripe_len(desc.kv_len),
+      all.x >= desc.topk || all.x + all.y < desc.topk};
+  uint32_t top = tally[(slot + lid) * 4u + 3u];
+  lo += 1u;
+  if (list.from_row) {
+    before = uint4(0u, min(len, lid * stripe_len), 0u, 0u);
+    mine = uint4(0u, min(len, (lid + 1u) * stripe_len) - before.y, 0u, 0u);
+    all = uint4(0u, len, 0u, 0u);
+    lo = 0u;
+    top = 0xFFFFFFFFu;
+  }
+  tg.first[lid] = before.y;
+  if (lid == 0u) {
+    tg.first[kTopkStripes] = all.y;
+  }
   // End the range at its largest key. The top end is often open, and 32 parts of
   // everything up to infinity would hold every key in one of them.
-  uint32_t lo = bracket[qi * 2u];
-  uint32_t width = ~dsa_group_min(tg.part, uint2(~tally[slot * 3u + 2u]), sg, lane).x - lo;
+  const uint2 most = ~dsa_group_min(tg.part, ~uint2(top, mine.y), sg, lane);
+  uint32_t width = most.x - lo;
+
+  // Thread `lid` works on the list of stripe `lid`. When the high scores sit in one passage,
+  // a few stripes hold most of the keys, and every thread takes an equal share instead.
+  const uint32_t share = (all.y + 255u) >> 8;
+  const bool own = most.y <= 2u * share + 16u;
+  const uint32_t begin = own ? before.y : min(all.y, lid * share);
+  const uint32_t end = own ? before.y + mine.y : min(all.y, begin + share);
+  const DsaTopkWalk assigned = {begin, end, own ? end : 0u, lid * list.stride - before.y};
   uint32_t rank = desc.topk - all.x;  // the cut is the rank-th largest key in the range
   uint32_t left = all.y;
-  uint64_t first = slot * dsa_topk_stripe_len(desc.kv_len);
-  const bool missed = all.x >= desc.topk || all.x + all.y < desc.topk;
-  if (missed) {
-    const uint32_t stripe_len = dsa_topk_stripe_len(len);
-    const uint32_t begin = min(len, lid * stripe_len);
-    first = uint64_t(qi) * uint64_t(desc.score_stride) + begin;
-    n = min(len, begin + stripe_len) - begin;
-    above = 0u;
-    lo = 0u;
-    width = 0xFFFFFFFFu;
-    rank = desc.topk;
-    left = len;
-  }
+  uint32_t kept = end - begin;
+  uint4 key;
 
   // Split the range 32 ways and keep the part with the cut, until its keys fit on chip.
-  uint32_t kept = n;
   while (width != 0u && left > 256u) {
     const uint32_t shift = uint32_t(max(0, 27 - int32_t(clz(width))));
     for (uint32_t b = 0u; b < 32u; ++b) {
       tg.hist[b * 256u + lid] = 0u;
     }
-    for (uint32_t j = 0u; j < n; j += 4u) {
-      const uint4 key = dsa_topk_keys4(scores, listed, first, j, n, missed);
-      const bool4 in = (key >= lo) & (key - lo <= width) & (j + uint4(0u, 1u, 2u, 3u) < n);
+    uint4 least = uint4(0xFFFFFFFFu);  // smallest keys in the range, and largest ones inverted
+    uint4 largest = uint4(0xFFFFFFFFu);
+    for (DsaTopkWalk walk = assigned; walk.at < end;) {
+      const bool4 live = dsa_topk_read4(list, tg.first, walk, key);
+      const bool4 in = live & (key >= lo) & (key - lo <= width);
       const uint4 column = ((key - lo) >> shift) * 256u + lid;
+      least = min(least, select(uint4(0xFFFFFFFFu), key, in));
+      largest = min(largest, select(uint4(0xFFFFFFFFu), ~key, in));
       #pragma unroll
       for (uint32_t c = 0u; c < 4u; ++c) {
         if (in[c]) {
@@ -1207,8 +1267,14 @@ inline void dsa_topk_cut_impl(
       total += uint4(col[0], col[256], col[512], col[768]);
     }
     total = simd_sum(total);
+    uint2 ends = simd_min(min(
+        min(uint2(least.x, largest.x), uint2(least.y, largest.y)),
+        min(uint2(least.z, largest.z), uint2(least.w, largest.w))));
     if (lane < 4u) {
       tg.bins[sg * 4u + lane] = total[lane];
+    }
+    if (lane == 0u) {
+      tg.part[sg].xy = ends;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
@@ -1218,52 +1284,69 @@ inline void dsa_topk_cut_impl(
         tg.pick = uint4(31u - lane, rank - higher, count, 0u);
       }
     }
+    #pragma unroll
+    for (uint32_t s = 0u; s < 8u; ++s) {
+      ends = min(ends, tg.part[s].xy);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // The new range is that part, cut down to the keys seen: ties end the search at once.
     const uint32_t step = tg.pick.x << shift;
+    const uint32_t high = min(lo + step + min(width - step, (1u << shift) - 1u), ~ends.y);
+    lo = max(lo + step, ends.x);
+    width = high - lo;
     rank = tg.pick.y;
     left = tg.pick.z;
     kept = tg.hist[tg.pick.x * 256u + lid];
-    lo += step;
-    width = min(width - step, (1u << shift) - 1u);
   }
 
   // Bring those keys on chip and rank each by counting. A range of one key needs no ranking.
-  uint2 unused;
-  const uint32_t mine = dsa_group_prefix(tg.part, uint2(kept, 0u), unused, sg, lane).x;
-  tg.staged[lid] = 0u;
+  threadgroup uint32_t* staged = reinterpret_cast<threadgroup uint32_t*>(tg.hist);
+  threadgroup uint2* ahead = reinterpret_cast<threadgroup uint2*>(tg.hist) + 128u;
+  uint4 total;
+  const uint32_t mark = dsa_group_prefix(tg.part, uint4(kept, 0u, 0u, 0u), total, sg, lane).x;
+  staged[lid] = 0u;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint32_t at = mine;
-  for (uint32_t j = 0u; j < n; j += 4u) {
-    const uint4 key = dsa_topk_keys4(scores, listed, first, j, n, missed);
-    const bool4 live = j + uint4(0u, 1u, 2u, 3u) < n;
-    const bool4 over = live & (key >= lo) & (key - lo > width);
-    const bool4 in = live & (key >= lo) & (key - lo <= width);
-    above += dsa_count4(over);
+  uint2 won = uint2(0u, kept);  // of this share: keys above the cut, keys that tie with it
+  uint32_t next = mark;
+  for (DsaTopkWalk walk = assigned; walk.at < end;) {
+    const bool4 live = dsa_topk_read4(list, tg.first, walk, key);
+    const bool4 above_lo = live & (key >= lo);
+    won.x += dsa_count4(above_lo & (key - lo > width));
     #pragma unroll
     for (uint32_t c = 0u; c < 4u; ++c) {
-      if (in[c] && width != 0u) {
-        tg.staged[at] = key[c];
-        ++at;
+      if (above_lo[c] && key[c] - lo <= width && width != 0u) {
+        staged[next] = key[c];
+        ++next;
       }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint32_t cut = lo;
-  uint32_t ties = kept;
   if (width != 0u) {
-    const uint32_t key = tg.staged[lid];
-    const bool wins = lid < left && dsa_keys_above(tg.staged, left, key) < rank;
-    cut = dsa_group_min(tg.part, uint2(wins ? key : 0xFFFFFFFFu), sg, lane).x;
-    ties = 0u;
-    for (uint32_t i = mine; i < mine + kept; ++i) {
-      const uint32_t own = tg.staged[i];
-      above += (own > cut) ? 1u : 0u;
-      ties += (own == cut) ? 1u : 0u;
+    const uint32_t candidate = staged[lid];
+    const bool wins = lid < left && dsa_keys_above(staged, left, candidate) < rank;
+    cut = dsa_group_min(tg.part, uint2(wins ? candidate : 0xFFFFFFFFu), sg, lane).x;
+    won.y = 0u;
+    for (uint32_t i = mark; i < mark + kept; ++i) {
+      won += uint2(staged[i] > cut, staged[i] == cut);
     }
   }
-  const uint2 before = dsa_group_prefix(tg.part, uint2(above, ties), all, sg, lane);
-  slots[slot * 2u] = before.x;
-  slots[slot * 2u + 1u] = all.x + before.y;
+
+  won = dsa_group_prefix(tg.part, uint4(won, 0u, 0u), total, sg, lane).xy;
+  if (!own) {
+    // Stripe `lid` starts inside some thread's share: add what that share holds before it.
+    ahead[lid] = won;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint32_t stop = tg.first[lid];
+    const uint32_t owner = min(stop / share, 255u);
+    won = ahead[owner];
+    for (DsaTopkWalk walk = {owner * share, stop, 0u, 0u}; walk.at < stop;) {
+      const bool4 live = dsa_topk_read4(list, tg.first, walk, key);
+      won += uint2(dsa_count4(live & (key > cut)), dsa_count4(live & (key == cut)));
+    }
+  }
+  slots[(slot + lid) * 2u] = before.x + won.x;
+  slots[(slot + lid) * 2u + 1u] = all.x + total.x + won.y;
   if (lid == 0u) {
     cuts[qi] = cut;
   }

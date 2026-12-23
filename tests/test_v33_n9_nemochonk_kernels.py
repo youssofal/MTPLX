@@ -850,6 +850,13 @@ def _topk_score_shapes(rng: np.random.Generator, q: int, n: int) -> Iterator[tup
     odd[:, rng.choice(n, 700)] = np.nan
     odd[:, rng.choice(n, 50)] = np.inf
     yield "nan and inf", odd
+    passage = base * 0.01  # high scores side by side: a few stripes hold most of the list
+    passage[:, n // 3 : n // 3 + 2500] += 5
+    yield "one hot passage", passage
+    yield "a hot passage of ties", np.round(passage)
+    recent = base.copy()
+    recent[:, -3000:] += 4
+    yield "the last part matters most", recent
     yield "rising", np.tile(np.arange(n, dtype=np.float32), (q, 1))
     yield "falling", np.tile(np.arange(n, 0, -1, dtype=np.float32), (q, 1))
     yield "any bits", rng.integers(0, 2**32, (q, n), dtype=np.uint64).astype(np.uint32).view(np.float32).copy()

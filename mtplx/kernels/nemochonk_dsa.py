@@ -781,7 +781,7 @@ def dsa_topk_select(
     )[0]
     tally, listed = _kernel_dsa_topk_collect()(
         inputs=[scores_f32, q_pos_i32, bracket, params],
-        output_shapes=[(Q, _TOPK_STRIPES, 3), (Q, _TOPK_STRIPES, stripe_len)],
+        output_shapes=[(Q, _TOPK_STRIPES, 4), (Q, _TOPK_STRIPES, stripe_len)],
         output_dtypes=[mx.uint32, mx.uint32],
         **stripes,
     )
