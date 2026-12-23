@@ -42781,13 +42781,12 @@ class _Qwen4BatchedExecutionDriver:
             grammar = slot_state.extra["grammar"] = grammar.build(
                 self.state.runtime.tokenizer, prompt_ids=[int(t) for t in slot.prompt_ids]
             )
-        tok0 = int(self._sample_from_row(logits_row, slot, slot_state))
-        if grammar is not None:
-            grammar.advance(tok0)
-        slot_state.extra["pending_token"] = tok0
-        slot_state.extra["pending_token_emitted"] = True
+        # Before the first draw: what follows this list is what the penalties count as written.
         slot_state.extra["committed_tokens"] = [int(t) for t in slot.prompt_ids]
         slot_state.extra["slot_ref"] = slot
+        tok0 = int(self._sample_from_row(logits_row, slot, slot_state))
+        slot_state.extra["pending_token"] = tok0
+        slot_state.extra["pending_token_emitted"] = True
 
         if widened_last is not None:
             pw = mx.contiguous(widened_last.reshape(1, 1, -1))
@@ -42832,6 +42831,10 @@ class _Qwen4BatchedExecutionDriver:
                 else:
                     finished = False
                     stop_reason = StopReason.NONE
+        if grammar is not None:
+            finished, stop_reason = self._after_grammar(
+                slot_state, slot, (tok0,) if first_emitted else (), finished, stop_reason
+            )
 
         extra_leaves: list[Any] = []
         if pw is not None:
@@ -45471,23 +45474,30 @@ class _Qwen4BatchedExecutionDriver:
             results: list[Any] = [None] * len(order)
             for i, result in zip(order, done, strict=True):
                 slot = microbatch.slots[i]
-                results[i] = (
-                    self._after_grammar(slot_states[i], slot, result) if getattr(slot, "has_grammar", False) else result
-                )
+                if getattr(slot, "has_grammar", False):
+                    finished, stop_reason = self._after_grammar(
+                        slot_states[i], slot, result.emitted_token_ids, result.finished, result.stop_reason
+                    )
+                    if finished:
+                        result = replace(result, finished=True, stop_reason=stop_reason)
+                results[i] = result
             return results
 
     @staticmethod
-    def _after_grammar(st: Any, slot: Any, result: Any) -> Any:
-        """Tell a stream's grammar what it wrote. An answer whose grammar has nothing left to say ends here."""
+    def _after_grammar(
+        st: Any, slot: Any, said: Sequence[int], finished: bool, stop_reason: Any
+    ) -> tuple[bool, Any]:
+        """Tell a stream's grammar what it wrote, its first word or a round's.
+        An answer whose grammar has nothing left to say ends here, whole, also on the last word it may write."""
         from mtplx.engine.contracts import StopReason
 
         grammar = st.extra["grammar"]
-        grammar.advance_many(list(result.emitted_token_ids))
-        if grammar.stopped and not result.finished:
-            result = replace(result, finished=True, stop_reason=StopReason.EOS)
-        if result.finished:
+        grammar.advance_many(list(said))
+        if grammar.stopped and stop_reason != StopReason.CANCELLED:
+            finished, stop_reason = True, StopReason.EOS
+        if finished:
             slot.metadata["constraint_completed"] = grammar.completed
-        return result
+        return finished, stop_reason
 
     def free_slot_state_fn(self, slot_state: Any) -> None:
         import mlx.core as mx
