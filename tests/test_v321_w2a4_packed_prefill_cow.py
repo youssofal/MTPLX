@@ -21,7 +21,7 @@ import mlx.nn as nn
 import pytest
 
 from tests.prompt_doubles import read_in_one_go
-from mtplx.batching.admission import qwen4_paged_pool_cap
+from mtplx.batching.admission import HeldPools, qwen4_paged_pool_cap
 from mtplx.batching.layer_slices import run_to_end
 from mtplx.batching.v3_scheduler import (
     MicrobatchPlan,
@@ -1879,8 +1879,7 @@ def test_r1_p1_5_retained_free_list_pool_priced_honestly_and_compacts_on_deficit
             metadata={},
             reserved_tokens=cap.reserve_rows(16302),
         )
-        ad.scheduler.qwen4_capacity = cap
-        ad.scheduler.hooks = types.SimpleNamespace(active_paged_pool_cap=lambda: pool8.pool_cap)
+        ad.scheduler.qwen4_capacity = replace(cap, held_pools=lambda: HeldPools(pool8.pool_cap))
         real_trans_peak = ad.scheduler._qwen4_transition_peak_locked(
             slots[:8], slots[:8] + [new_slot]
         )

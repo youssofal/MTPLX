@@ -2029,20 +2029,21 @@ def load(
         _install_qwen4_moe_grouped_verify(runtime, proofs=lut4_proofs)
         from .kernels import moe_wide
 
-        runtime.qwen4_moe_wide_report = moe_wide.install(
-            _qwen4_moe_layers(runtime), lut4_proofs or ProofCache.for_pack(path)
-        )
+        proofs = lut4_proofs or ProofCache.for_pack(path)
+        moe_layers = _qwen4_moe_layers(runtime)
+        runtime.qwen4_moe_wide_report = moe_wide.install(moe_layers, proofs)
         logger.info("[qwen4-moe-wide] %s", runtime.qwen4_moe_wide_report)
-        from .kernels.qwen4_qproduct import install_qwen4_qproduct, qwen4_qproduct_enabled
+        from .kernels.qwen4_qproduct import install_group_kernels, install_qwen4_qproduct, qwen4_qproduct_enabled
 
         if qwen4_qproduct_enabled():
-            # The whole-model comparison that cleared the dense tile for groups ran on 4-bit experts.
-            four_bit = 8 in runtime.qwen4_moe_wide_report["from_rows"]
-            runtime.qwen4_qproduct_report = install_qwen4_qproduct(runtime.model, group_tile=four_bit)
+            runtime.qwen4_qproduct_report = install_qwen4_qproduct(runtime.model)
             logger.info("[qwen4-qproduct] %s", runtime.qwen4_qproduct_report)
-            refused = (runtime.qwen4_qproduct_report.get("group_tile") or {}).get("refused")
-            if refused:
-                logger.warning("[qwen4-qproduct] shared rounds keep the slower dense product at: %s", refused)
+            # The whole-model comparison that cleared these kernels ran on 4-bit experts.
+            if 8 in runtime.qwen4_moe_wide_report["from_rows"]:
+                runtime.qwen4_group_kernels_report = install_group_kernels(moe_layers[0].mlp.gate.scales.dtype, proofs)
+                for kernel, verdict in runtime.qwen4_group_kernels_report.items():
+                    if "refused" in verdict:
+                        logger.warning("[qwen4-group] rounds of several streams keep a slower kernel, %s: %s", kernel, verdict["refused"])
         # Decode steps on MLX's graph bind whole weight tensors, so MLX's
         # command-buffer size rule closes a buffer after nearly every launch;
         # prefill keeps the rule (mtplx/engine/buffer_limits.py).

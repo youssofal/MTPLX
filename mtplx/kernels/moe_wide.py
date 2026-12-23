@@ -19,6 +19,7 @@ from mtplx import nax_detect
 from mtplx.kernels import launch_cuts
 from mtplx.kernels import moe_grouped_verify as mg
 from mtplx.kernels import moe_staged_nax as staged
+from mtplx.kernels import qwen4_qproduct as qproduct
 from mtplx.kernels.first_use import Mismatch
 
 _HERE = Path(__file__).resolve()
@@ -97,7 +98,11 @@ def forward(block, x, hyper=None, inject=None):
     flat = rows = x.reshape(m, geom.hidden)
     shared, gate, experts = block.shared_expert, block.shared_expert_gate, block.switch_mlp
     triple = lambda w: (w.weight, w.scales, w.biases)
-    dense = lambda x, w: mx.quantized_matmul(x, *w, transpose=True, group_size=p.shared_group, bits=p.shared_bits)
+    packed = dict(group_size=p.shared_group, bits=p.shared_bits)
+
+    def dense(x, w):
+        y = qproduct.group_product(x, *w, **packed)
+        return mx.quantized_matmul(x, *w, transpose=True, **packed) if y is None else y
 
     # The router alone holds up the experts. The shared expert runs beside them.
     if p.routed_h32:

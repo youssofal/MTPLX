@@ -38845,16 +38845,13 @@ class _Qwen4BatchedExecutionDriver:
         except Exception:
             pass
 
-    def active_paged_pool_cap(self) -> int:
-        """Actual physical backing page count of the active PagedBatchedQSACache, or 0."""
-        cache = self._main_group()[0]
-        if not cache:
-            return 0
-        cap = 0
-        for entry in cache:
-            if entry is not None and hasattr(entry, "reclaimable_compact_nbytes"):
-                cap = max(cap, int(getattr(entry, "pool_cap", 0) or 0))
-        return cap
+    def held_pools(self) -> Any:
+        """The page pools as they are, for the price of a group. Asked from any thread, so it takes no lock."""
+        from mtplx.batching.admission import HeldPools
+
+        (group, drafts, streams), (beside, _, plain) = self._groups()
+        pages = (max((int(getattr(e, "pool_cap", 0) or 0) for e in cache or ()), default=0) for cache in (group, beside, drafts))
+        return HeldPools(*pages, streams, plain)
 
     def draft_base(self, slot: Any) -> int:
         """Tokens at the start of ``slot``'s conversation that its draft head does not hold.
@@ -38862,7 +38859,7 @@ class _Qwen4BatchedExecutionDriver:
         The scheduler prices groups with it from any thread, so it takes no lock.
         """
         sid = int(slot.slot_id)
-        _, bank, ids = self._main_group()
+        _, bank, ids = self._groups()[0]
         if sid in self._slot_single_mtp_caches or (bank is not None and sid in ids):
             return self._slot_mtp_position_bases.get(sid, 0)
         if slot.tokens_generated:
@@ -38876,12 +38873,9 @@ class _Qwen4BatchedExecutionDriver:
         for pool in [ref() for ref in (*self._resting_pools, *self._resting_drafts)]:
             if pool is not None:
                 pool.retire()  # chats that lived in it may have been let go: a pool that is mostly empty goes too
-        cache = self._active_cache
-        if not cache:
-            return 0, 0
         reclaim_total = 0
         max_layer_transient = 0
-        for entry in cache:
+        for entry in (entry for bank in self._pool_banks() for entry in bank):
             if entry is None or not hasattr(entry, "reclaimable_compact_nbytes"):
                 continue
             if callable(take_back := getattr(entry, "_take_back_pages", None)):
@@ -38896,15 +38890,22 @@ class _Qwen4BatchedExecutionDriver:
                 max_layer_transient = max(max_layer_transient, transient_sz)
         return reclaim_total, max_layer_transient
 
-    def compact_active_paged_pool(self) -> int:
-        """Give the free pages of the group's pool back, layer by layer. Returns the bytes freed."""
-        return sum(self._compact_pool_layer(idx) for idx in range(len(self._active_cache or ())))
+    def _pool_banks(self) -> tuple[list[Any], ...]:
+        """The caches whose layers may be page pools: context and draft history of the group, and of the one beside it."""
+        return tuple(bank for bank in (self._active_cache, self._active_mtp_cache, *self._beside[:2]) if bank)
 
-    def _compact_pool_layer(self, idx: int) -> int:
-        """Replace one layer of the group's pool by a copy without free pages."""
+    def compact_active_paged_pool(self) -> int:
+        """Give the free pages of every pool back, layer by layer. Returns the bytes freed."""
+        return sum(self._compact_pool_layer(bank, idx) for bank in self._pool_banks() for idx in range(len(bank)))
+
+    @staticmethod
+    def _compact_pool_layer(bank: list[Any], idx: int) -> int:
+        """Replace one layer of a pool by a copy without free pages."""
         import mlx.core as mx
 
-        entry = self._active_cache[idx]
+        entry = bank[idx]
+        if hasattr(entry, "_take_back_pages"):
+            entry._take_back_pages()
         if int(getattr(entry, "reclaimable_free_pages", 0) or 0) <= 0:
             return 0
         before_bytes = int(entry.nbytes)
@@ -38913,7 +38914,7 @@ class _Qwen4BatchedExecutionDriver:
             buf = getattr(compacted, attr, None)
             if buf is not None:
                 mx.eval(buf)
-        self._active_cache[idx] = compacted
+        bank[idx] = compacted
         del entry  # the old layer goes before the next one is copied
         _release_allocator_pool()
         return max(0, before_bytes - int(compacted.nbytes))
@@ -41470,11 +41471,11 @@ class _Qwen4BatchedExecutionDriver:
         pays for what it wrote, not for the longest of them."""
         from mtplx.models.qwen4_exp import merge_qwen4_caches, regroup_by_layer
 
-        rows = [self._slot_single_mtp_caches.pop(sid) for sid in ids]
+        rows, paged = [self._slot_single_mtp_caches.pop(sid) for sid in ids], self._active_cache_is_paged()
         pools, self._resting_drafts = self._wake(self._resting_drafts, rows[0]), ()
+        room = dict(limits, pages_ahead=self._pool_pages_ahead()[1]) if paged else limits
         [head] = regroup_by_layer(
-            lambda pool, *rows: merge_qwen4_caches(rows, paged=self._active_cache_is_paged(), pools=pool, **limits),
-            pools, *rows,
+            lambda pool, *rows: merge_qwen4_caches(rows, paged=paged, pools=pool, **room), pools, *rows,
         )
         return head
 
@@ -41551,6 +41552,18 @@ class _Qwen4BatchedExecutionDriver:
         self._slot_single_caches.update(rows)
         self._slot_single_mtp_caches.update(draft_rows)
         self._active_cache, self._active_mtp_cache, self._active_slot_ids = kept, kept_drafts, ids
+        if park and self._memory_is_short():
+            # One stream writes on alone, on what a group that splits up is priced at: the others take
+            # their rows out, a layer at a time, and the pools shrink to what stays.
+            for left, stays in ((group, kept), (drafts, kept_drafts)):
+                for idx in range(len(left or ())):
+                    pool = stays[idx] if stays else left[idx]
+                    left[idx] = None  # it holds the same buffers
+                    for chat in list(getattr(pool, "_held", ())):
+                        chat.bring_home(room=False)
+                    del pool
+                    if stays:
+                        self._compact_pool_layer(stays, idx)
         if not ids:
             self._resting_pools, self._resting_drafts = self._rest(group), self._rest(drafts)
         elif not park or self._active_cache_is_paged():
@@ -41599,11 +41612,11 @@ class _Qwen4BatchedExecutionDriver:
             swap()
             self._cohort_epoch = epoch
 
-    def _main_group(self) -> tuple[Any, Any, tuple[int, ...]]:
-        """The group a request thread asks about without the lock, also while a plain step has the driver."""
-        return self._beside if self._on_beside else (
-            self._active_cache, self._active_mtp_cache, self._active_slot_ids
-        )
+    def _groups(self) -> tuple[tuple[Any, Any, tuple[int, ...]], tuple[Any, Any, tuple[int, ...]]]:
+        """The drafting group and the one beside it, also while a plain step has the driver. A request thread
+        asks without the lock."""
+        bound = self._active_cache, self._active_mtp_cache, self._active_slot_ids
+        return (self._beside, bound) if self._on_beside else (bound, self._beside)
 
     def _leave_beside_locked(self, ids: Sequence[int], *, park: bool = True) -> bool:
         """Take ``ids`` out of the group beside this one. ``park`` keeps their rows as private caches."""
@@ -41687,11 +41700,24 @@ class _Qwen4BatchedExecutionDriver:
             for idx, sid in enumerate(ids)
         )
 
-    def _pool_pages_ahead(self) -> int:
-        """Pages admission has set aside for everybody admitted, those that still read their prompts included."""
-        price = getattr(getattr(self._scheduler_obj(), "qwen4_capacity", None), "_paged_pool_cap", None)
-        slots = list(self._live_slots.values())
-        return int(price(slots)) if callable(price) and len(slots) >= 2 else 0
+    def _memory_is_short(self) -> bool:
+        """The scheduler lets one stream write at a time because the group has no room to grow."""
+        return getattr(self._scheduler_obj(), "_draining", None) is not None
+
+    def _pool_pages_ahead(self) -> tuple[int, int]:
+        """Pages everybody admitted will need in this group's pool and in its draft head's, those that still
+        read their prompts included. None when that would take memory nobody has set aside."""
+        from mtplx.models.qwen4_exp import _POOL_AHEAD_PAGES
+
+        sched, slots = self._scheduler_obj(), list(self._live_slots.values())
+        capacity = getattr(sched, "qwen4_capacity", None)
+        if len(slots) < 2 or not hasattr(capacity, "pool_needs"):
+            return 0, 0
+        free = sched.remaining_budget_bytes()
+        if free is not None and free < _POOL_AHEAD_PAGES * capacity.pool_page_bytes:
+            return 0, 0
+        group, beside, drafts = capacity.pool_needs(slots)
+        return (beside, 0) if self._on_beside else (group, drafts)
 
     def _sync_active_cohort(self, req_ids: tuple[int, ...]) -> None:
         from mtplx.models.qwen4_exp import (
@@ -41702,7 +41728,7 @@ class _Qwen4BatchedExecutionDriver:
             start_cache_copies,
         )
 
-        self._leave_beside_locked(req_ids)
+        self._leave_beside_locked(self._beside[2] if self._memory_is_short() else req_ids)
         if self._active_cache is not None and self._active_slot_ids == req_ids:
             if (
                 self._active_mtp_cache is None
@@ -41756,7 +41782,7 @@ class _Qwen4BatchedExecutionDriver:
                     sid: self._private_mtp_aligned_for_slot(sid, trunk_cache=self._slot_single_caches[sid])
                     for sid in joining
                 }
-                ahead = self._pool_pages_ahead()
+                ahead, drafts_ahead = self._pool_pages_ahead()
                 [self._active_cache] = self._regroup(
                     lambda group, *new: append_qwen4_slot_caches(group, new, paged=True, pages_ahead=ahead, **limits),
                     *(self._slot_single_caches.pop(sid) for sid in joining),
@@ -41774,7 +41800,7 @@ class _Qwen4BatchedExecutionDriver:
                         head, self._active_mtp_cache = self._active_mtp_cache, None
                         [self._active_mtp_cache] = regroup_by_layer(
                             lambda group, *new: append_qwen4_slot_caches(
-                                group, new, paged=True, pages_ahead=ahead, **limits),
+                                group, new, paged=True, pages_ahead=drafts_ahead, **limits),
                             head, *(self._slot_single_mtp_caches.pop(sid) for sid in joining),
                         )
                     else:
@@ -41796,7 +41822,7 @@ class _Qwen4BatchedExecutionDriver:
             self._attach_leader_published_cow_pages(sid)
         singles = [self._slot_single_caches.pop(sid) for sid in req_ids]
         pools, self._resting_pools = self._wake(self._resting_pools, singles[0]), ()
-        room = dict(limits, pages_ahead=self._pool_pages_ahead()) if paged else limits
+        room = dict(limits, pages_ahead=self._pool_pages_ahead()[0]) if paged else limits
         [self._active_cache] = regroup_by_layer(
             lambda pool, *rows: merge_qwen4_caches(rows, paged=paged, pools=pool, **room), pools, *singles,
         )
@@ -44225,17 +44251,17 @@ class _Qwen4BatchedExecutionDriver:
                     non_compute_elapsed_s=item["restore_s"],
                 )
                 continue
-            if item["is_final"] and logits_i is not None:
-                if mtp_cache is not None:
-                    final_mtp_off = self._cache_offset(mtp_cache)
-                    if final_mtp_off is not None:
-                        final_base = self._slot_mtp_position_bases.get(sid)
-                        if final_base is None:
-                            final_base = max(
-                                0, max(0, int(slot.prompt_len) - 1) - int(final_mtp_off)
-                            )
-                        self._set_slot_mtp_position_base(sid, mtp_cache, final_base)
-                try:
+            try:
+                if item["is_final"] and logits_i is not None:
+                    if mtp_cache is not None:
+                        final_mtp_off = self._cache_offset(mtp_cache)
+                        if final_mtp_off is not None:
+                            final_base = self._slot_mtp_position_bases.get(sid)
+                            if final_base is None:
+                                final_base = max(
+                                    0, max(0, int(slot.prompt_len) - 1) - int(final_mtp_off)
+                                )
+                            self._set_slot_mtp_position_base(sid, mtp_cache, final_base)
                     results[sid] = self._emit_prefill_first_token(
                         slot=slot,
                         slot_state=slot_state,
@@ -44249,10 +44275,7 @@ class _Qwen4BatchedExecutionDriver:
                         compute_start_s=compute_start_s,
                         non_compute_elapsed_s=item["restore_s"],
                     )
-                except Exception as exc:
-                    # The shared part is over. This prompt's sampler, client or save is its own.
-                    results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, error=exc)
-            else:
+                    continue
                 mid_bank = slot_state.extra.get("session_bank")
                 mid_extra_eval: list[Any] = []
                 end = item["end"]
@@ -44287,6 +44310,9 @@ class _Qwen4BatchedExecutionDriver:
                     compute_elapsed_s=max(0.0, time.perf_counter() - compute_start_s),
                     non_compute_elapsed_s=item["restore_s"],
                 )
+            except Exception as exc:
+                # The shared part is over. This prompt's sampler, checkpoint, client or save is its own.
+                results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, error=exc)
         return results
 
     @staticmethod
@@ -45873,7 +45899,7 @@ class _ServerV3SchedulerHooks:
 
     @property
     def merged_slot_ids(self) -> tuple[int, ...]:
-        return self.qwen4_driver._main_group()[2] if self.qwen4_driver is not None else ()
+        return self.qwen4_driver._groups()[0][2] if self.qwen4_driver is not None else ()
 
     def resolve_decode_widths(self, cohort: Sequence[Any]) -> dict[int, int] | None:
         if self.qwen4_driver is not None:
@@ -45909,11 +45935,6 @@ class _ServerV3SchedulerHooks:
             if callable(fn):
                 return bool(fn(slot))
         return False
-
-    def active_paged_pool_cap(self) -> int:
-        if self.qwen4_driver is not None:
-            return int(self.qwen4_driver.active_paged_pool_cap())
-        return 0
 
     def dense_cow_handoff_fits(self, slot: Any) -> bool:
         if self.qwen4_driver is not None:
@@ -46454,6 +46475,7 @@ def _init_v3_scheduler_adapter(
                     None,
                 ),
                 draft_base=resolved_hooks.qwen4_driver.draft_base,
+                held_pools=resolved_hooks.qwen4_driver.held_pools,
             )
         return adapter
     except Exception as exc:
