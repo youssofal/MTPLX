@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import gc
+from dataclasses import replace
 from types import SimpleNamespace
 
 import mlx.core as mx
 import pytest
 from test_qwen4_group_sampling_and_memory import (
-    TRUNK, _capacity, _in_rows, _own_bank, _rows_at_peak, _streams,
+    ROW_BYTES, TRUNK, _capacity, _in_rows, _own_bank, _rows_at_peak, _streams,
 )
 from test_w2_concurrency_scheduler import DeterministicV3Hooks
 
@@ -103,6 +104,61 @@ def test_a_tail_that_needs_a_page_is_asked_for_too() -> None:
     grown = _rows_at_peak(driver, write_on)
     assert grown <= _in_rows(capacity, capacity.peak(writers) + asked)
     assert all(isinstance(layer, q4.HeldQSACache) for layer in saved)
+
+
+@pytest.fixture
+def asks(monkeypatch):
+    """The real scheduler asks the real memory check for a newcomer, on a Mac with ``room`` bytes left."""
+
+    def ask(driver, writers, newcomer, room, bank=None):
+        capacity = replace(_capacity(driver, draft_base=driver.draft_base), bytes_per_row=ROW_BYTES * (TRUNK + 1))
+        config = V3SchedulerConfig(max_lanes=8, enable_prefix_coalescing=False, enable_cow_prefix=False)
+        sched = V3ContinuousScheduler(config=config, hooks=DeterministicV3Hooks())
+        sched.qwen4_capacity = replace(capacity, growth_guard=driver.growth_fits)
+        group = [*writers, newcomer]
+        peak = capacity.transition_peak(writers, group)
+        held = sum(pool.nbytes for pool in _pools(driver))
+        used = 10 * peak
+        driver.state = SimpleNamespace(allow_swap=False, session_bank=bank, metal_memory_caps={
+            "memory_limit_bytes": int((used + peak - held + room) / server._PREFILL_ADMISSION_PRESSURE_FRACTION) + 1})
+        monkeypatch.setattr(driver, "_resolve_session_bank", lambda _slot: bank)
+        monkeypatch.setattr(server, "_mlx_memory_stats_live", lambda: {
+            "ok": True, "active_memory_bytes": used, "cache_memory_bytes": 0})
+        monkeypatch.setattr(server, "phys_footprint_bytes", lambda: 0)
+        monkeypatch.setattr(server, "_read_system_memory", lambda: None)
+        monkeypatch.setattr(server, "_release_allocator_pool", lambda: None)
+        return sched._qwen4_growth_fits(group, peak, newcomer), capacity.saved_room(group)
+
+    return ask
+
+
+def test_a_newcomer_waits_when_the_pages_of_a_saved_chat_cannot_be_paid_for(asks) -> None:
+    driver, writers, saved = _long_chat_left()
+    newcomer = _arrives(driver, 4, 4_096)
+    del driver._slot_single_caches[4], driver._slot_single_mtp_caches[4]  # it has not read its prompt yet
+    step = (64 * (TRUNK + 1) + 512 - 64) * 256 * ROW_BYTES  # one step more in every layer, one old layer meanwhile
+    assert asks(driver, writers, newcomer, step) == (True, step)
+    assert asks(driver, writers, newcomer, step - 1_000) == (False, step)
+    assert all(isinstance(layer, q4.HeldQSACache) for layer in saved) and _writes(driver, (2, 3))
+
+
+def test_a_saved_chat_the_store_can_drop_pays_for_the_newcomer(asks) -> None:
+    driver, writers, saved = _long_chat_left()
+    newcomer = _arrives(driver, 4, 4_096)
+    del driver._slot_single_caches[4], driver._slot_single_mtp_caches[4]
+    dropped = []
+
+    class Store:
+        total_nbytes = sum(layer.nbytes for layer in saved)
+
+        def shrink_for_admission(self, target, **_):
+            dropped.append(target)
+            saved.clear()
+            gc.collect()
+            self.total_nbytes = 0
+
+    assert asks(driver, writers, newcomer, 0, Store()) == (True, 0)
+    assert len(dropped) == 1 and _writes(driver, (2, 3))
 
 
 def test_when_the_join_finds_no_memory_only_the_newcomer_ends(monkeypatch) -> None:

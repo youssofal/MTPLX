@@ -8169,15 +8169,16 @@ class PagedBatchedQSACache(BatchedQSACache):
         """The chats that left and have to take rows of their own for ``pages`` to be free, the longest gone first.
         None when there is room, or when the pool would grow by fewer pages than they take along."""
 
-        free, step = self.free_pages, _bucket_pool_cap(self._pool_used - len(self._free_pages) + pages) - self._pool_cap
-        moving, copied, refs = [], 0, Counter()
+        free = self.free_pages
         if free >= pages:
-            return moving
+            return []
+        step = _bucket_pool_cap(self._pool_used - len(self._free_pages) + pages) - self._pool_cap
+        moving, refs = [], Counter()
         for chat in sorted((c for c in list(self._held) if not any(c is s for s in staying)), key=lambda c: c._since):
+            if len(chat._pids) > step:
+                continue
+            step -= len(chat._pids)
             moving.append(chat)
-            copied += len(chat._pids)
-            if copied > step:
-                break
             refs.update(chat._pids)
             free += sum(refs[pid] == self._page_refcounts[pid] for pid in set(chat._pids))
             if free >= pages:
