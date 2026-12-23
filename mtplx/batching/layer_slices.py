@@ -14,35 +14,97 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-from collections.abc import Callable, Generator, Hashable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 import time
 from typing import Any
+
+
+#: A forward reads nearly all expert weights once, however few tokens it carries. That costs as much
+#: as reading this many tokens more, so every token of a narrow chunk costs more.
+WEIGHTS_AS_TOKENS = 256
+#: How far a stretch may pass the pause it was cut for: a layer's cost moves by a few percent.
+_SLACK = 1.05
+
+
+class LayerCosts:
+    """What the layers of a prompt chunk cost on this Mac, learned from the chunks it reads.
+
+    A layer goes by its kind: a number that says what it probably costs beside the others. All
+    layers of one kind are learned together.
+    """
+
+    def __init__(self, s_per_token: float) -> None:
+        """``s_per_token``: a first guess for a layer of kind 1."""
+        self._guess_s = s_per_token
+        self._known_s: dict[float, float] = {}
+
+    def _s_per_token(self, kinds: Sequence[float]) -> list[float]:
+        return [self._known_s.get(kind, self._guess_s * kind) for kind in kinds]
+
+    def learn(self, rows: int, kinds: Sequence[float], seconds: float) -> None:
+        """These layers together took ``seconds`` for ``rows`` tokens."""
+        off = seconds / ((rows + WEIGHTS_AS_TOKENS) * sum(self._s_per_token(kinds)))
+        if not self._known_s:
+            self._guess_s *= off  # The guess was for another Mac, or for a cooler one.
+            off = 1.0
+        for kind in set(kinds):
+            self._known_s[kind] = self._known_s.get(kind, self._guess_s * kind) * (0.5 + 0.5 * off)
+
+    def stretch_end(self, rows: int, kinds: Sequence[float], first: int, pause_s: float) -> int:
+        """Where a chunk that goes on at layer ``first`` pauses next: when the pause is full, after a layer at least."""
+        end = first + 1
+        if self._known_s:  # Until one was timed, one layer at a time.
+            cost = self._s_per_token(kinds)
+            room = _SLACK * pause_s / (rows + WEIGHTS_AS_TOKENS) - cost[first]
+            while end < len(cost) and cost[end] <= room:
+                room -= cost[end]
+                end += 1
+        return end
+
+    def width(
+        self, kinds: Sequence[float], *, pause_s: float, round_s: float, narrowest: int, widest: int
+    ) -> int:
+        """Tokens of the chunk that reads fastest while the writers have a round after every stretch."""
+        cost = self._s_per_token(kinds)
+
+        def tokens_per_s(rows: int) -> float:
+            read = rows + WEIGHTS_AS_TOKENS
+            room = _SLACK * pause_s / read
+            if max(cost) > room:
+                return -rows  # One of its layers alone is longer than the pause. Then narrower is better.
+            stretches, spent = 1, 0.0
+            for layer in cost:
+                spent += layer
+                if spent > room:
+                    stretches, spent = stretches + 1, layer
+            return rows / (read * sum(cost) + stretches * round_s)
+
+        return max(range(narrowest, widest + 1, 64), key=tokens_per_s)
 
 
 class LayerSlices:
     """Decides after which layers a prompt forward pauses.
 
-    ``budget_s`` is asked before every run of layers, because writers come and go while a
-    chunk is in flight: the seconds the next run may take, or 0 when nobody is writing.
-    ``turn`` hands the pause to the writers when the reader cannot leave its own forward.
+    ``budget_s`` is asked before every stretch of layers, because writers come and go while a
+    chunk is in flight: the seconds the next stretch may take, or 0 to read on without a pause.
+    ``turn`` hands the pause to the others when the reader cannot leave its own forward.
     """
 
-    def __init__(self, budget_s: Callable[[], float], *, turn: Callable[[float], None] | None = None) -> None:
+    def __init__(
+        self, budget_s: Callable[[], float], costs: LayerCosts, *, turn: Callable[[float], None] | None = None
+    ) -> None:
         self._budget_s = budget_s
+        self._costs = costs
         self._turn = turn
-        self._layer_s: dict[Hashable, float] = {}
         self._rows = 0
-        self._kinds: Sequence[Hashable] = ()
-        self.first = self._end = 0  # layers [first, _end) are the run now executing
+        self._kinds: Sequence[float] = ()
+        self.first = self._end = 0  # layers [first, _end) are the stretch now executing
         self._started = self._last_s = self._given_s = 0.0
         #: Told True when the forward pauses and False when it goes on. In between others run.
         self.on_pause: Callable[[bool], None] = lambda paused: None
 
-    def begin(self, rows: int, kinds: Sequence[Hashable]) -> None:
+    def begin(self, rows: int, kinds: Sequence[float]) -> None:
         """Start a forward of ``rows`` tokens through layers of these ``kinds``."""
-        if rows > self._rows > 0:
-            wider = rows / self._rows
-            self._layer_s = {kind: cost * wider for kind, cost in self._layer_s.items()}
         self._rows = rows
         self._kinds = kinds
         self._open(0)
@@ -51,23 +113,15 @@ class LayerSlices:
         """Whether the forward pauses after layer ``index``. Never after the last one."""
         return index + 1 == self._end < len(self._kinds)
 
-    def close(self) -> None:
-        """The run is evaluated: learn what its layers cost."""
-        seconds = self._last_s = time.perf_counter() - self._started
-        kinds = self._kinds[self.first : self._end]
-        known = sum(self._layer_s.get(kind, 0.0) for kind in kinds)
-        new = [kind for kind in kinds if kind not in self._layer_s]
-        if new:
-            each = max(seconds / len(kinds), (seconds - known) / len(new))
-            self._layer_s.update(dict.fromkeys(new, each))
-        elif known > 0.0:
-            drift = 0.5 + 0.5 * seconds / known
-            for kind in set(kinds):
-                self._layer_s[kind] *= drift
-        self.on_pause(True)
+    def pause(self) -> Iterator[None]:
+        """The stretch is evaluated. Others run until the reader goes on with the next one."""
+        from ..attention_context import prefill_paused
 
-    def reopen(self) -> None:
-        """The writers had their round: plan the next run."""
+        self._last_s = time.perf_counter() - self._started
+        self._costs.learn(self._rows, self._kinds[self.first : self._end], self._last_s)
+        self.on_pause(True)
+        with prefill_paused():
+            yield
         self.on_pause(False)
         self._open(self._end)
 
@@ -75,13 +129,7 @@ class LayerSlices:
         budget = self._budget_s()
         self.first, self._end = first, len(self._kinds)
         if budget > 0.0:
-            spent = 0.0
-            for index in range(first, len(self._kinds)):
-                # A layer whose cost is not known yet runs alone.
-                spent += self._layer_s.get(self._kinds[index], budget)
-                if index > first and spent > budget:
-                    self._end = index
-                    break
+            self._end = self._costs.stretch_end(self._rows, self._kinds, first, budget)
         self._started = time.perf_counter()
 
     def give_turn(self) -> None:
@@ -91,7 +139,7 @@ class LayerSlices:
             self._given_s += time.perf_counter() - started
 
     def take_given_s(self) -> float:
-        """Seconds the writers had since the last call. They are not reading time."""
+        """Seconds the others had since the last call. They are not reading time."""
         given, self._given_s = self._given_s, 0.0
         return given
 
@@ -154,4 +202,4 @@ class PausedRead:
     __del__ = close
 
 
-__all__ = ["LayerSlices", "PausedRead", "current_slices", "run_to_end", "sliced_by"]
+__all__ = ["LayerCosts", "LayerSlices", "PausedRead", "current_slices", "run_to_end", "sliced_by"]
