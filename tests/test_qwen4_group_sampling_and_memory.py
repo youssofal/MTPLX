@@ -185,7 +185,8 @@ def test_one_long_agent_beside_seven_short_ones_pays_for_its_draft_history_once(
 WORKERS = (152_000, 70_000, 91_000, 111_000)
 
 
-def test_four_long_agents_are_charged_what_they_take_and_no_more() -> None:
+def test_four_long_agents_are_charged_what_they_take_and_no_more(monkeypatch) -> None:
+    monkeypatch.setattr(q4, "_REGROUP_IN_FLIGHT_BYTES", 0)  # a real layer of theirs is larger than the limit
     driver, slots = _streams(WORKERS)
     capacity = _capacity(driver, draft_base=driver.draft_base)
     ids = tuple(s.slot_id for s in slots)
@@ -283,11 +284,13 @@ def test_a_save_that_fails_costs_only_the_saved_chat(monkeypatch, lengths, roomy
         return copy(*args)
 
     monkeypatch.setattr(q4, "_pages_to_rows", runs_out_of_memory)
-    assert not _end(driver, slots[0])
+    [chat] = _end(driver, slots[0])  # saved where it is, so nothing is copied yet
+    assert next(copies) == 0 and "session_save_skipped" not in slots[0].metadata
+    with pytest.raises(RuntimeError, match="Unable to allocate"):
+        [_written(entry) for entry in chat]
     monkeypatch.undo()
     driver._sync_active_cohort(staying)  # the next round of the others
     assert all(_same(_rows_of(driver, sid), rows) for sid, rows in zip(staying, before, strict=True))
-    assert slots[0].metadata["session_save_skipped"]
 
 
 def test_a_long_chat_that_ends_short_of_room_is_not_held_twice() -> None:
@@ -302,9 +305,12 @@ def test_a_long_chat_that_ends_short_of_room_is_not_held_twice() -> None:
     peak = ROW_BYTES * _rows_at_peak(driver, lambda: saved.extend(_end(driver, slots[0])))
     assert peak - held < 2 * pool[0] < sum(pool) / 4
     [chat] = saved
-    assert chat[0].offset == 190_000 and _same([_written(entry) for entry in chat], whole)
+    assert chat[0].offset == 190_000 and [entry.nbytes for entry in driver._active_cache] == pool
     assert driver._active_slot_ids == (2, 3)
-    assert driver._active_cache[0].pool_cap == 64
+    # Once it is read out or let go, the pool can shrink to the two that write.
+    assert _same([_written(entry) for entry in chat], whole)
+    assert driver._reclaimable_paged_pool_bytes()[0] > sum(pool) / 2
+    assert driver.compact_active_paged_pool() > sum(pool) / 2 and driver._active_cache[0].pool_cap == 64
 
 
 def test_a_long_chat_that_ends_with_room_to_spare_moves_nobody() -> None:
