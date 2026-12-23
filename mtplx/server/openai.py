@@ -45550,7 +45550,8 @@ class _Qwen4BatchedExecutionDriver:
                     finished, stop_reason = self._after_grammar(
                         slot_states[i], slot, result.emitted_token_ids, result.finished, result.stop_reason
                     )
-                    result = replace(result, finished=finished, stop_reason=stop_reason)
+                    if finished:
+                        result = replace(result, finished=True, stop_reason=stop_reason)
                 results[i] = result
             return results
 
