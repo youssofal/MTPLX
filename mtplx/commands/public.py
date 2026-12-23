@@ -45,6 +45,7 @@ from mtplx.benchmarks.validators.basic import (
     validate_python_syntax,
 )
 from mtplx.constants import DEFAULT_RUNTIME_MODEL_DIR
+from mtplx.daemon_client import DEFAULT_STOP_GRACE_S
 from mtplx.decode_timing import decode_timing, finite_number, token_span_rate
 from mtplx.default_models import (
     DefaultModelUnavailable,
@@ -14844,7 +14845,7 @@ def _run_server_child_with_app_parent_watchdog(
     cwd: Path,
     app_parent_pid: int | None,
     poll_seconds: float = 1.0,
-    shutdown_grace_s: float = 5.0,
+    shutdown_grace_s: float = DEFAULT_STOP_GRACE_S,
 ) -> int:
     """Run the real server under the serve wrapper.
 
@@ -14875,7 +14876,15 @@ def _run_server_child_with_app_parent_watchdog(
             _safe_serve_watchdog_log(
                 f"[mtplx] serve wrapper received signal {signum}; stopping child daemon.",
             )
-            _terminate_server_child(proc, grace_s=shutdown_grace_s)
+            # Not in here: this handler interrupts proc.wait() below, which holds
+            # the lock every other wait on the child needs. A wait in here never
+            # saw the child exit and always lasted the whole grace time.
+            threading.Thread(
+                target=_terminate_server_child,
+                args=(proc,),
+                kwargs={"grace_s": shutdown_grace_s},
+                daemon=True,
+            ).start()
 
     if app_parent_pid is not None:
 

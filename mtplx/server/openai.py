@@ -33954,6 +33954,12 @@ async def _idle_persistence_pump_loop(
             raise
 
 
+# How long a stopping server waits for open streams before it closes them.
+# With the flush below this is what whoever stops a server has to wait for:
+# daemon_client.DEFAULT_STOP_GRACE_S, and the app's own stop.
+SHUTDOWN_STREAMS_CLOSE_S = 5
+
+
 def _shutdown_flush_timeout_s() -> float:
     """Bounded best-effort window for the shutdown cold-write flush.
 
@@ -77333,7 +77339,7 @@ def main(argv: list[str] | None = None) -> None:
         port=args.port,
         log_level="warning",
         access_log=False,
-        timeout_graceful_shutdown=5,
+        timeout_graceful_shutdown=SHUTDOWN_STREAMS_CLOSE_S,
     )
 
 

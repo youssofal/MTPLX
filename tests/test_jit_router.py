@@ -1930,12 +1930,19 @@ def test_jit_router_401_emits_mtplx_server_and_www_authenticate_headers(supervis
         server.server_close()
 
 
-def test_jit_child_stop_grace_is_coordinated_below_cli_stop_deadline():
+def test_jit_child_stop_grace_is_coordinated_below_cli_stop_deadline(monkeypatch):
     """JIT router SIGTERM grace + SIGKILL reap wait must finish cleanly under
-    `mtplx stop`'s 10s default shutdown grace so the router never dies while
-    its worker process group is still alive holding wired model weights."""
-    assert jit_router.CHILD_STOP_GRACE_S <= 8.0
-    assert jit_router.CHILD_STOP_GRACE_S + jit_router._CHILD_SIGKILL_WAIT_S < 10.0
+    `mtplx stop`'s wait for a router, so the router never dies while its worker
+    process group is still alive holding wired model weights. The grace itself
+    must be long enough for a model that is switched out to save its chats."""
+    from mtplx import daemon_client
+    from mtplx.server import openai
+
+    monkeypatch.delenv("MTPLX_SHUTDOWN_SSD_FLUSH_S", raising=False)
+    reaped_after = jit_router.CHILD_STOP_GRACE_S + jit_router._CHILD_SIGKILL_WAIT_S
+    assert reaped_after < daemon_client.JIT_ROUTER_STOP_GRACE_S
+    assert reaped_after < daemon_client.DEFAULT_STOP_GRACE_S
+    assert jit_router.CHILD_STOP_GRACE_S > openai._shutdown_flush_timeout_s()
 
 
 def test_jit_health_exposes_loading_state_and_model_while_worker_starts(monkeypatch):
