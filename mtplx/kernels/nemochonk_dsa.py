@@ -30,6 +30,7 @@ from typing import Optional
 import mlx.core as mx
 
 from mtplx import nax_detect
+from mtplx.kernels.launch_params import launch_params
 
 __all__ = [
     "DSA_BYTES_PER_LAYER_PER_TOKEN",
@@ -593,7 +594,7 @@ def dsa_layernorm(
     N = 1
     for dim in lead_shape:
         N *= int(dim)
-    params = mx.array([N, D, _float_to_u32(eps), io_bf16], dtype=mx.uint32)
+    params = launch_params(N, D, _float_to_u32(eps), io_bf16)
     out_u16 = _kernel_dsa_layernorm()(
         inputs=[
             _as_u16_contiguous(x.reshape(N, D), dtype),
@@ -623,9 +624,8 @@ def dsa_indexer_q_quant(
     if n_heads != 4 or head_dim != 128:
         raise ValueError(f"Expected indexer q [T, 4, 128], got {q.shape}")
     weights_scale = (float(head_dim) ** -0.5) * (float(n_heads) ** -0.5)
-    params = mx.array(
-        [T, n_heads, head_dim, _float_to_u32(weights_scale), _float_to_u32(amax_floor), io_bf16],
-        dtype=mx.uint32,
+    params = launch_params(
+        T, n_heads, head_dim, _float_to_u32(weights_scale), _float_to_u32(amax_floor), io_bf16,
     )
     q_fp8, w_out = _kernel_dsa_indexer_q_quant()(
         inputs=[
@@ -656,10 +656,7 @@ def dsa_indexer_k_norm_quant(
     T, head_dim = int(k.shape[0]), int(k.shape[1])
     if head_dim != 128:
         raise ValueError(f"Expected indexer k [T, 128], got {k.shape}")
-    params = mx.array(
-        [T, head_dim, _float_to_u32(eps), _float_to_u32(amax_floor), io_bf16],
-        dtype=mx.uint32,
-    )
+    params = launch_params(T, head_dim, _float_to_u32(eps), _float_to_u32(amax_floor), io_bf16)
     num_tgs = (T + 3) // 4
     rows = _kernel_dsa_indexer_k_norm_write()(
         inputs=[
@@ -689,7 +686,7 @@ def dsa_kv_fp8_quant(
     T, head_dim = int(k.shape[0]), int(k.shape[1])
     if head_dim != 256 or v.shape != (T, 256):
         raise ValueError(f"Expected k, v [T, 256], got {k.shape} and {v.shape}")
-    params = mx.array([T, head_dim, _float_to_u32(amax_floor), io_bf16], dtype=mx.uint32)
+    params = launch_params(T, head_dim, _float_to_u32(amax_floor), io_bf16)
     rows = _kernel_dsa_kv_fp8_write()(
         inputs=[
             _as_u16_contiguous(k, dtype),
@@ -712,7 +709,7 @@ def dsa_prepare_qkv(
     T = int(qkv.shape[1])
     if qkv.shape != (1, T, 4608) or offset.shape != () or offset.dtype != mx.int32:
         raise ValueError("Expected packed [1, T, 4608] QKV and a scalar int32 offset")
-    params = mx.array([T, _float_to_u32(amax_floor), _io_is_bf16(qkv.dtype)], dtype=mx.uint32)
+    params = launch_params(T, _float_to_u32(amax_floor), _io_is_bf16(qkv.dtype))
     q, rows, positions, next_offset = _kernel_dsa_prepare_qkv()(
         inputs=[qkv.view(mx.uint16), offset, params],
         grid=(9 * 128, T, 1),
@@ -737,7 +734,7 @@ def _causal_scores(
             weights_scaled if weights_scaled.dtype == mx.float32 else weights_scaled.astype(mx.float32),
             k_idx_cache,
             q_positions.reshape(Q) if q_positions.dtype == mx.int32 else q_positions.reshape(Q).astype(mx.int32),
-            mx.array([Q, kv_len, min_keys], dtype=mx.uint32),
+            launch_params(Q, kv_len, min_keys),
         ],
         template=[("ROWS", rows)],
         grid=(_SCORE_STRIPES * 32, -(-Q // rows), 1),
@@ -805,7 +802,7 @@ def dsa_topk_select(
         if q_positions.dtype == mx.int32
         else q_positions.reshape(Q).astype(mx.int32)
     )
-    params = mx.array([Q, eff_kv, k_val, score_stride], dtype=mx.uint32)
+    params = launch_params(Q, eff_kv, k_val, score_stride)
     _ROUTE_COUNTERS["dsa_topk_select"] += 1
     if split is None:
         # One group per row leaves most cores idle when rows are few, and reads each
@@ -972,20 +969,9 @@ def dsa_sparse_mqa_decode(
         if use_topk
         else mx.zeros((1,), dtype=mx.int32)
     )
-    params = mx.array(
-        [
-            Q,
-            Hq,
-            D,
-            eff_kv,
-            topk,
-            1 if use_topk else 0,
-            1 if kv_is_fp8 else 0,
-            sp,
-            _float_to_u32(sm_scale),
-            io_bf16,
-        ],
-        dtype=mx.uint32,
+    params = launch_params(
+        Q, Hq, D, eff_kv, topk, 1 if use_topk else 0, 1 if kv_is_fp8 else 0, sp, _float_to_u32(sm_scale),
+        io_bf16,
     )
     out_direct_shape = (Q, Hq, D) if sp == 1 else (1,)
     p_out_shape = (Q, sp, Hq, D) if sp > 1 else (1,)
@@ -1009,7 +995,7 @@ def dsa_sparse_mqa_decode(
         _ROUTE_COUNTERS["dsa_sparse_mqa_decode"] += 1
         return out_direct_u16.view(dtype)
 
-    red_params = mx.array([Q, Hq, D, sp, io_bf16], dtype=mx.uint32)
+    red_params = launch_params(Q, Hq, D, sp, io_bf16)
     out_u16 = _kernel_dsa_mqa_split_reduce()(
         inputs=[partial_out, partial_lse, red_params],
         grid=(Q * 128, (Hq + 3) // 4, 1),
@@ -1028,7 +1014,7 @@ def _shared_attend(
     Q, missing = int(q.shape[0]), -int(q.shape[0]) % 32
     rows = (kv_len + 127) // 128 * 128
     words = rows // 32
-    size = mx.array([kv_len, words, 0 if picks is None else int(picks.shape[1])], dtype=mx.uint32)
+    size = launch_params(kv_len, words, 0 if picks is None else int(picks.shape[1]))
     kv = _kernel_dsa_unpack_rows()(
         inputs=[kv_cache, size], grid=(rows * 32, 1, 1), threadgroup=(32, 1, 1),
         output_shapes=[(rows, 512)], output_dtypes=[mx.uint16],
@@ -1107,19 +1093,8 @@ def dsa_sparse_mqa_prefill(
         else mx.zeros((1,), dtype=mx.int32)
     )
     force_simd = not want_mpp
-    params = mx.array(
-        [
-            Q,
-            Hq,
-            D,
-            eff_kv,
-            topk,
-            1 if use_topk else 0,
-            1 if kv_is_fp8 else 0,
-            _float_to_u32(sm_scale),
-            io_bf16,
-        ],
-        dtype=mx.uint32,
+    params = launch_params(
+        Q, Hq, D, eff_kv, topk, 1 if use_topk else 0, 1 if kv_is_fp8 else 0, _float_to_u32(sm_scale), io_bf16,
     )
     out_u16 = _kernel_dsa_mqa_prefill(force_simd)(
         inputs=[
