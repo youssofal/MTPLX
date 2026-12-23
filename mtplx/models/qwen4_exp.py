@@ -9124,6 +9124,17 @@ def qwen4_cache_arrays(entry: Any) -> list[mx.array]:
     return [a for a in arrays if a is not None]
 
 
+def level_pools(cache: Sequence[Any]) -> None:
+    """Give every layer's page pool the size of the largest. The compiled round is recorded for one size, and a
+    chat that leaves the pool layer by layer can make one layer grow before the others."""
+
+    pools = [entry for entry in cache if isinstance(entry, PagedBatchedQSACache)]
+    cap = max((pool.pool_cap for pool in pools), default=0)
+    for pool in pools:
+        if pool.pool_cap < cap:
+            pool._grow_pool(cap, exact=True)
+
+
 def start_cache_copies(*caches: Optional[list[Any]]) -> None:
     """Send every pending copy of ``caches`` to the GPU in one go. The next round queues behind it; nobody waits here."""
 

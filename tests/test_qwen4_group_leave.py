@@ -249,9 +249,10 @@ def test_a_cancelled_or_forgotten_chat_frees_its_pages_at_once(driver) -> None:
 
 
 def test_a_leave_that_fails_leaves_everybody_where_they_were(driver, monkeypatch) -> None:
-    for sid in (1, 2, 3):
+    for sid in (1, 2, 3, 4):
         driver.arrive(sid, 1000)
-    driver._sync_active_cohort((1, 2, 3))
+    driver._sync_active_cohort((1, 2, 3, 4))
+    driver._retain_cohort((1, 2, 3), park=True)
     group = driver._active_cache
 
     def fail(*_a, **_k):
@@ -262,10 +263,12 @@ def test_a_leave_that_fails_leaves_everybody_where_they_were(driver, monkeypatch
         driver._retain_cohort((1, 3), park=True)
     monkeypatch.undo()
     assert driver._active_cache is group and driver._active_slot_ids == (1, 2, 3)
+    gone = driver._slot_single_caches[4][0]
+    assert gone._pool is group[0]  # and not the group that never came to be
     group[0]._take_back_pages()
-    assert group[0]._page_refcounts[: 12] == [1] * 12
+    assert group[0]._page_refcounts[:16] == [1] * 16
     driver._retain_cohort((1, 3), park=True)
-    assert _same(driver._slot_single_caches[2][0], _bank(1000, 20))
+    assert _same(driver._slot_single_caches[2][0], _bank(1000, 20)) and _same(gone, _bank(1000, 40))
 
 
 def test_a_pool_that_grows_or_shrinks_takes_departed_chats_along(driver) -> None:
@@ -283,6 +286,37 @@ def test_a_pool_that_grows_or_shrinks_takes_departed_chats_along(driver) -> None
     smaller._grow_pool(256, exact=True)
     copied = copy.copy(held)  # a second owner may not free the pages twice
     assert _same(copied, _bank(3000, 20)) and _same(smaller.extract_slot(0), _bank(6000, 30))
+
+
+def test_chats_that_are_let_go_make_the_pool_smaller(driver) -> None:
+    for sid, rows in ((1, 1000), (2, 20_000), (3, 30_000)):
+        driver.arrive(sid, rows)
+    driver._sync_active_cohort((1, 2, 3))
+    driver._retain_cohort((1, 3), park=True)
+    assert driver.active_paged_pool_cap() == 256 and driver._reclaimable_paged_pool_bytes()[0] == 0
+    before = sum(e.nbytes for e in driver._active_cache if getattr(e, "is_paged", False))
+    del driver._slot_single_caches[2]
+    assert driver._reclaimable_paged_pool_bytes()[0] > before // 4
+    assert driver.compact_active_paged_pool() > before // 4 and driver.active_paged_pool_cap() == 128
+    # Everybody gone: the pool stays as long as the chats in it fill it, and goes when they do not.
+    driver._retain_cohort((), park=True)
+    kept = driver._slot_single_caches[1][0]
+    assert isinstance(kept, q4.HeldQSACache) and driver._resting_pools[0]() is kept._pool
+    del driver._slot_single_caches[3]
+    driver._reclaimable_paged_pool_bytes()
+    assert type(kept) is q4.QSACache and driver._resting_pools[0]() is None and _same(kept, _bank(1000, 10))
+
+
+def test_every_layer_has_a_pool_of_one_size(driver) -> None:
+    for sid in (1, 2):
+        driver.arrive(sid, 1000)
+    driver._sync_active_cohort((1, 2))
+    first, _, last = driver._active_cache
+    last._grow_pool(64, exact=True)
+    assert first.pool_cap == 8
+    q4.level_pools(driver._active_cache)
+    assert first.pool_cap == last.pool_cap == 64 == first.k_pages.shape[0]
+    assert _same(first.extract_slot(1), _bank(1000, 20)) and _same(last.extract_slot(1), _bank(1000, 21))
 
 
 def test_shared_pages_stay_shared_while_a_chat_is_away(driver) -> None:

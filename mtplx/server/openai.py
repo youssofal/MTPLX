@@ -38755,6 +38755,9 @@ class _Qwen4BatchedExecutionDriver:
 
     def _reclaimable_paged_pool_bytes(self) -> tuple[int, int]:
         """Return ``(total_reclaimable_bytes, max_single_layer_transient_bytes)``."""
+        for pool in [ref() for ref in self._resting_pools]:
+            if pool is not None:
+                pool.retire()  # chats that lived in it may have been let go: a pool that is mostly empty goes too
         cache = self._active_cache
         if not cache:
             return 0, 0
@@ -38763,6 +38766,8 @@ class _Qwen4BatchedExecutionDriver:
         for entry in cache:
             if entry is None or not hasattr(entry, "reclaimable_compact_nbytes"):
                 continue
+            if callable(take_back := getattr(entry, "_take_back_pages", None)):
+                take_back()
             rec = int(getattr(entry, "reclaimable_compact_nbytes", 0) or 0)
             if rec > 0:
                 reclaim_total += rec
@@ -38904,7 +38909,9 @@ class _Qwen4BatchedExecutionDriver:
             if deficit > 0:
                 _release_allocator_pool()
                 deficit = shortfall()
-            if deficit > 0:
+
+            def _pool_gave_room() -> None:
+                nonlocal held, need, deficit
                 reclaimable_pool, max_layer_compact = self._reclaimable_paged_pool_bytes()
                 if (
                     reclaimable_pool > 0
@@ -38925,6 +38932,9 @@ class _Qwen4BatchedExecutionDriver:
                             + self._pending_shared_first_write_bytes()
                         )
                         deficit = shortfall()
+
+            if deficit > 0:
+                _pool_gave_room()
             if deficit > 0:
                 bank = self._resolve_session_bank(slot)
                 if callable(getattr(bank, "shrink_for_admission", None)) and bank.total_nbytes >= deficit:
@@ -39010,6 +39020,8 @@ class _Qwen4BatchedExecutionDriver:
                         bank.shrink_for_admission(held_before - deficit, **shrink_kw)
                         _release_allocator_pool()
                         deficit = shortfall()
+                        if deficit > 0:
+                            _pool_gave_room()  # some of what went lived in the group's pool
                         return int(bank.total_nbytes) < held_before
 
                     # Shared buffers make the bank's byte count an upper bound on
@@ -41355,17 +41367,23 @@ class _Qwen4BatchedExecutionDriver:
         keep = [old_ids.index(sid) for sid in ids]
         limits = self._cohort_limits(ids) if ids else {}
         # The group stays installed until everybody's rows are safe: a failure here leaves it as it was.
-        rows = {sid: extract_qwen4_slot_cache(group, idx, parked=True) for idx, sid in leaving}
-        draft_rows = {
-            sid: extract_qwen4_slot_cache(drafts, idx) for idx, sid in leaving
-        } if drafts is not None else {}
-        kept = drop_qwen4_batch_slots(group, keep, **limits) if ids else None
-        kept_drafts = (
-            drop_qwen4_batch_slots(drafts, keep, paged=False, **limits)
-            if ids and drafts is not None and not self._cohort_prefers_ar_locked(ids)
-            else None
-        )
-        start_cache_copies(kept, kept_drafts, *rows.values(), *draft_rows.values())
+        try:
+            rows = {sid: extract_qwen4_slot_cache(group, idx, parked=True) for idx, sid in leaving}
+            draft_rows = {
+                sid: extract_qwen4_slot_cache(drafts, idx) for idx, sid in leaving
+            } if drafts is not None else {}
+            kept = drop_qwen4_batch_slots(group, keep, **limits) if ids else None
+            kept_drafts = (
+                drop_qwen4_batch_slots(drafts, keep, paged=False, **limits)
+                if ids and drafts is not None and not self._cohort_prefers_ar_locked(ids)
+                else None
+            )
+            start_cache_copies(kept, kept_drafts, *rows.values(), *draft_rows.values())
+        except Exception:
+            for entry in group or ():
+                if getattr(entry, "is_paged", False):
+                    entry._take_over_held(entry)
+            raise
         for sid, draft in draft_rows.items():
             self._tag_mtp_position_base(draft, self._slot_mtp_position_bases.get(sid, 0))
         self._slot_single_caches.update(rows)
@@ -41474,6 +41492,7 @@ class _Qwen4BatchedExecutionDriver:
     def _sync_active_cohort(self, req_ids: tuple[int, ...]) -> None:
         from mtplx.models.qwen4_exp import (
             HeldQSACache,
+            QSACache,
             append_qwen4_slot_caches,
             extract_qwen4_slot_cache,
             merge_qwen4_caches,
@@ -41597,7 +41616,11 @@ class _Qwen4BatchedExecutionDriver:
         for sid in req_ids:
             self._attach_leader_published_cow_pages(sid)
         singles = [self._slot_single_caches.pop(sid) for sid in req_ids]
-        pools = [pool() for pool in self._resting_pools] if self._resting_pools else [None] * len(singles[0])
+        pools = [pool() for pool in self._resting_pools]
+        if len({pool.pool_cap for pool in pools if pool is not None}) != 1 or any(
+            pool is None and isinstance(entry, QSACache) for pool, entry in zip(pools, singles[0], strict=True)
+        ):
+            pools = [None] * len(singles[0])  # not whole any more: every layer starts afresh
         self._resting_pools = ()
         room = dict(limits, pages_ahead=self._pool_pages_ahead()) if paged else limits
         [self._active_cache] = regroup_by_layer(

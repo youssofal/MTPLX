@@ -16,7 +16,7 @@ from ..context_copy import context_copy_batched_enabled, context_copy_enabled
 from ..engine import runtime, sites, sites_qwen4
 from ..engine.contracts import StopReason
 from ..engine.site import room_for_check_copies
-from ..models.qwen4_exp import BatchedQSACache, PagedBatchedQSACache
+from ..models.qwen4_exp import BatchedQSACache, PagedBatchedQSACache, level_pools
 from .qwen4_mtp_graph import RoundGraph
 from .qwen4_mtp_ir import reuse_draft_banks, reuse_recurrent_state
 from .v3_scheduler import V3DecodeStepResult
@@ -672,6 +672,7 @@ class _Runner:
                 else:
                     extra_list.extend((pt, wp[0], wp[1]))
             paged_extra = tuple(extra_list)
+            level_pools(target)
             pool_cap = int(lead._pool_cap)
             max_pages = int(paged_extra[0].shape[1]) if paged_extra else 1
             dense_cap = min(
