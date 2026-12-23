@@ -255,6 +255,7 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
     for call in range(16):
         z = mx.random.normal((rows, 256)).astype(dtype)
         mx.eval(z)
+        mx.clear_cache()  # a small constant in a recycled larger buffer would look changed
         ticket = site.begin("round", [z])
         if ticket.native:
             got, native = ticket.outputs[0], native + 1
