@@ -344,6 +344,10 @@ class TreeCodec:
                     raise TypeError(f"unsupported dict key in SessionBank snapshot: {type(key)!r}")
                 items.append([self.encode(key), self.encode(item)])
             return {"kind": "dict", "items": items}
+        if callable(copied := getattr(type(value), "state_for_writing", None)):
+            # One layer of a chat that lives in its group's pages: copied for this write alone, so that the chat
+            # is never in memory twice.
+            return self.encode(copied(value))
         raise TypeError(f"unsupported SessionBank snapshot leaf: {type(value)!r}")
 
     def _encode_tensor(self, value: Any) -> dict[str, Any]:

@@ -37798,6 +37798,10 @@ class _Qwen4BatchedExecutionDriver:
     # them, and those of its draft histories.
     _resting_pools: tuple[Callable[[], Any], ...] = ()
     _resting_drafts: tuple[Callable[[], Any], ...] = ()
+    #: Pages nobody uses wait this long for the next agent before they go back to the Mac.
+    SPARE_PAGES_WAIT_S = 2.0
+    _spare_since: float | None = None
+    _pages_asked: bool = False  # the store dropped chats because memory is short
 
     # The streams that write plainly while the others draft: (cache, draft bank, ids).
     _beside: tuple[Any, Any, tuple[int, ...]] = (None, None, ())
@@ -37813,6 +37817,8 @@ class _Qwen4BatchedExecutionDriver:
         self.lm = lm
         self._materialize_module_constants(model)
         self._lock = threading.RLock()
+        if (store := getattr(getattr(state, "sessions", None), "bank", None)) is not None:
+            store.page_pools = self
         self._live_slots: dict[int, Any] = {}
         self._pending_retries: dict[int, _Qwen4BatchedExecutionDriver._RetryCost] = {}
         self._queued_final_checkpoints: dict[int, _Qwen4BatchedExecutionDriver._RetryCost] = {}
@@ -38870,16 +38876,11 @@ class _Qwen4BatchedExecutionDriver:
 
     def _reclaimable_paged_pool_bytes(self) -> tuple[int, int]:
         """Return ``(total_reclaimable_bytes, max_single_layer_transient_bytes)``."""
-        for pool in [ref() for ref in (*self._resting_pools, *self._resting_drafts)]:
-            if pool is not None:
-                pool.retire()  # chats that lived in it may have been let go: a pool that is mostly empty goes too
         reclaim_total = 0
         max_layer_transient = 0
         for entry in (entry for bank in self._pool_banks() for entry in bank):
             if entry is None or not hasattr(entry, "reclaimable_compact_nbytes"):
                 continue
-            if callable(take_back := getattr(entry, "_take_back_pages", None)):
-                take_back()
             rec = int(getattr(entry, "reclaimable_compact_nbytes", 0) or 0)
             if rec > 0:
                 reclaim_total += rec
@@ -38891,33 +38892,70 @@ class _Qwen4BatchedExecutionDriver:
         return reclaim_total, max_layer_transient
 
     def _pool_banks(self) -> tuple[list[Any], ...]:
-        """The caches whose layers may be page pools: context and draft history of the group, and of the one beside it."""
-        return tuple(bank for bank in (self._active_cache, self._active_mtp_cache, *self._beside[:2]) if bank)
+        """The caches whose layers may be page pools: context and draft history of the group and of the one beside
+        it, and the pools that only chats that left still live in."""
+        resting = ([pool for ref in refs if (pool := ref()) is not None] for refs in (self._resting_pools, self._resting_drafts))
+        return tuple(bank for bank in (self._active_cache, self._active_mtp_cache, *self._beside[:2], *resting) if bank)
+
+    def _pools(self) -> list[Any]:
+        return [entry for bank in self._pool_banks() for entry in list(bank) if getattr(entry, "is_paged", False)]
 
     def compact_active_paged_pool(self) -> int:
         """Give the free pages of every pool back, layer by layer. Returns the bytes freed."""
-        return sum(self._compact_pool_layer(bank, idx) for bank in self._pool_banks() for idx in range(len(bank)))
+        freed = 0
+        for pool in self._pools():
+            if gone := pool.shrink():
+                freed += gone
+                _release_allocator_pool()  # the old layer goes before the next one is copied
+        return freed
 
-    @staticmethod
-    def _compact_pool_layer(bank: list[Any], idx: int) -> int:
-        """Replace one layer of a pool by a copy without free pages."""
+    def spare_page_bytes(self) -> int:
+        """What the pools hold for nobody and will give back. Asked from any thread, so it takes no lock."""
+        return sum(pool.spare_nbytes(tight=self._pages_asked) for pool in self._pools())
+
+    def ask_pages_back(self) -> None:
+        """The store dropped a chat because memory is short, and it may have lived in a pool."""
+        self._pages_asked = True
+
+    def give_pages_back(self) -> None:
+        """What was asked for goes back now, or a first part of it now and the rest between the next rounds."""
+        self._pages_asked = True
+        scheduler = getattr(self.state, "model_scheduler", None)
+        if scheduler is None or scheduler.is_owner_thread():
+            self._trim_pools()
+        elif self.spare_page_bytes():
+            scheduler.submit_foreground(self._trim_pools, batch_key="qwen4.spare_pages")
+
+    def _trim_pools(self, *, idle: bool = False) -> None:
+        """Pages nobody uses go back to the Mac: at once when memory is short, else when nobody has come for them.
+        While others write that happens in parts, between their rounds, so that they never wait for all of it."""
         import mlx.core as mx
+        from mtplx.models.qwen4_exp import _REGROUP_IN_FLIGHT_BYTES
 
-        entry = bank[idx]
-        if hasattr(entry, "_take_back_pages"):
-            entry._take_back_pages()
-        if int(getattr(entry, "reclaimable_free_pages", 0) or 0) <= 0:
-            return 0
-        before_bytes = int(entry.nbytes)
-        compacted = entry.compact()
-        for attr in ("k_pages", "v_pages", "raw_pages", "pooled_pages"):
-            buf = getattr(compacted, attr, None)
-            if buf is not None:
-                mx.eval(buf)
-        bank[idx] = compacted
-        del entry  # the old layer goes before the next one is copied
-        _release_allocator_pool()
-        return max(0, before_bytes - int(compacted.nbytes))
+        if not self._lock.acquire(blocking=False):
+            return  # the next round does it
+        try:
+            asked, writing = self._pages_asked, len(self._active_slot_ids) + len(self._beside[2])
+            spare = [pool for pool in self._pools() if pool.spare_pages(tight=asked)]
+            if not asked:
+                # Somebody who still reads his prompt will want pages, and a pool that is half in use is no waste.
+                spare = [p for p in spare if 2 * p.compacted_pool_cap <= p.pool_cap and len(self._live_slots) <= writing]
+            now = time.monotonic()
+            self._spare_since = (self._spare_since or now) if spare else None
+            if spare and not (asked or idle or now - self._spare_since >= self.SPARE_PAGES_WAIT_S):
+                return
+            moved = 0
+            for pool in spare:
+                if writing and moved >= _REGROUP_IN_FLIGHT_BYTES:
+                    return
+                pool.shrink(tight=asked)
+                if asked:
+                    # The old layer goes before the next one is copied. Nobody who writes waits for the Mac to count it.
+                    mx.clear_cache() if writing else _release_allocator_pool()
+                moved += int(pool.nbytes)
+            self._pages_asked = False
+        finally:
+            self._lock.release()
 
     def _newcomer_private_prefill_floor_bytes(self, slot: Any) -> int:
         """Private KV/index allocation a newcomer must fund before merging into a paged pool."""
@@ -40855,8 +40893,10 @@ class _Qwen4BatchedExecutionDriver:
         if runtime is None or not callable(getattr(bank, "put", None)):
             return None
         try:
+            from mtplx.models.qwen4_exp import bring_chats_home
             from mtplx.session_bank import snapshot_cache
 
+            bring_chats_home(cache, mtp_cache, room=False)  # a snapshot is made of rows
             toks = [int(t) for t in token_ids]
             verified_mtp = (
                 mtp_cache
@@ -41481,7 +41521,8 @@ class _Qwen4BatchedExecutionDriver:
 
     @staticmethod
     def _rest(group: Sequence[Any] | None) -> tuple[Callable[[], Any], ...]:
-        """Nobody writes in ``group`` any more. The chats that left keep its pools alive, not the driver."""
+        """Nobody writes in ``group`` any more. The chats that left keep its pools alive, not the driver, and stay
+        in them until they are read or memory is needed."""
         pools = [entry if getattr(entry, "is_paged", False) else None for entry in group or ()]
         for pool in filter(None, pools):
             pool.retire()
@@ -41561,9 +41602,8 @@ class _Qwen4BatchedExecutionDriver:
                     left[idx] = None  # it holds the same buffers
                     for chat in list(getattr(pool, "_held", ())):
                         chat.bring_home(room=False)
-                    del pool
-                    if stays:
-                        self._compact_pool_layer(stays, idx)
+                    if stays and getattr(pool, "is_paged", False) and pool.shrink():
+                        _release_allocator_pool()
         if not ids:
             self._resting_pools, self._resting_drafts = self._rest(group), self._rest(drafts)
         elif not park or self._active_cache_is_paged():
@@ -43775,6 +43815,13 @@ class _Qwen4BatchedExecutionDriver:
                 "first_prefill": first_prefill,
             }
 
+        # What is read next is written behind the rows. A chat that still lives in its group's pages gets rows of
+        # its own first, all layers in one go: one by one the read would wait for each.
+        from mtplx.models.qwen4_exp import bank_rows, bring_chats_home, qsa_rows_target
+
+        with qsa_rows_target(bank_rows(slot.prompt_len)):
+            bring_chats_home(cache, mtp_cache)
+
         if "_mtp_window_start_tok" not in slot_state.extra:
             _win_start_tok = (
                 max(1, int(slot.prompt_len) - _win_tokens)
@@ -45508,6 +45555,7 @@ class _Qwen4BatchedExecutionDriver:
 
         del contexts
         with self._lock:
+            self._trim_pools()
             # Whoever writes keeps its place in the group and new ones follow, in whatever order
             # the scheduler names them: then a join moves nobody else's rows.
             place = {sid: at for at, sid in enumerate(self._active_slot_ids)}
@@ -45528,6 +45576,7 @@ class _Qwen4BatchedExecutionDriver:
         import mlx.core as mx
         from mtplx.attention_context import attention_phase
         from mtplx.engine.contracts import StopReason
+        from mtplx.models.qwen4_exp import bring_chats_home
 
         sid = int(slot_state.slot_id)
         read = slot_state.extra.pop("read_in_flight", None)
@@ -45609,6 +45658,7 @@ class _Qwen4BatchedExecutionDriver:
                 ):
                     missing_tail = target_tokens[len(committed_tokens) :]
                     try:
+                        bring_chats_home(slot_cache, slot_mtp_cache)
                         if slot_mtp_cache is not None and not self._mtp_cache_aligned_with_trunk(
                             slot_cache,
                             slot_mtp_cache,
@@ -47580,8 +47630,13 @@ def _return_mlx_pool_when_owner_idle(state: Any) -> dict[str, Any]:
     A B B A: 16K 1,533/1,550 against 1,700/1,617 tok/s, 64K 1,403/1,384
     against 1,549/1,545). Between bursts of work nothing reuses it, so it is
     returned here: after a request, and after the postcommits and SSD
-    encodes that follow it. MTPLX_CLEAR_CACHE_AFTER_REQUEST=off keeps it."""
+    encodes that follow it. MTPLX_CLEAR_CACHE_AFTER_REQUEST=off keeps it.
 
+    Pages that nobody uses in the page pools of the last group go first."""
+
+    hooks = getattr(getattr(getattr(state, "v3_scheduler", None), "scheduler", None), "hooks", None)
+    if (driver := getattr(hooks, "qwen4_driver", None)) is not None:
+        driver._trim_pools(idle=True)
     temps = _release_engine_idle_temporaries(state)
     pool = _mlx_allocator_public_stats().get("cache_memory_bytes")
     if pool == 0 and temps == 0:

@@ -1862,6 +1862,12 @@ def _lazy_rewind_trimmable_layer(layer: Any, target_offset: int) -> tuple[bool, 
         return False, None, None
     if hasattr(layer, "max_size") or callable(getattr(layer, "restore_floor_tokens", None)):
         return False, None, None
+    if hasattr(type(layer), "lend"):
+        if layer.offset < target_offset:
+            return False, None, None
+        loan = layer.lend()
+        loan.trim(layer.offset - target_offset)
+        return True, loan, None
     current_offset: int | None = None
     if raw_offset is not None:
         if not isinstance(raw_offset, (int, np.integer)):
@@ -2069,6 +2075,15 @@ def _lease_view_snapshot(
     except RuntimeError:
         return None
     return snapshot, mtp_snapshot
+
+
+def _held_for_writing(cache: list[Any]) -> CacheSnapshot:
+    """``cache`` for the SSD writer. A chat that lives in a group's pages stays there, on a hold of its own, and
+    the writer copies it out one layer at a time (``TreeCodec.encode``)."""
+
+    snapshot = _views_or_loans(cache)
+    states = tuple(state.lend() if hasattr(type(state), "lend") else state for state in snapshot.states)
+    return CacheSnapshot(states=states, meta_states=snapshot.meta_states)
 
 
 def _views_or_loans(cache: list[Any]) -> CacheSnapshot:
@@ -3152,6 +3167,8 @@ class SessionBank:
         # "guard that turns on". None (tests, CLI without a plan) keeps
         # max_bytes as the only bound, byte-identical to legacy behavior.
         self.dynamic_ceiling_fn: Callable[[], int] | None = None
+        # The group driver, whose page pools chats that ended beside others still live in.
+        self.page_pools: Any = None
         self.last_dynamic_ceiling_bytes: int | None = None
         self.dynamic_ceiling_errors: int = 0
         self.file_cache_headroom_bytes: int = 0
@@ -3780,7 +3797,24 @@ class SessionBank:
             self.dynamic_ceiling_errors += 1
             return limit
         self.last_dynamic_ceiling_bytes = ceiling
-        return max(1, min(limit, ceiling))
+        return max(1, min(limit, ceiling + self._leaving_nbytes()))
+
+    def _leaving_nbytes(self) -> int:
+        """Memory of dropped chats that is still in use, but not for long: pages their group's pool gives back
+        between two rounds, and what waits for its write to the SSD. The ceiling takes it for somebody's working
+        memory, and without this every chat would go when one is enough."""
+
+        with self._persistence_pending_lock:
+            waiting = [*(ref() for ref in self._persistence_pending.values()), *self._persistence_active_refs.values()]
+        writes = {id(view): int(view.nbytes) for view in waiting if view is not None and view.evicted_lease is not None}
+        return sum(writes.values()) + (0 if self.page_pools is None else self.page_pools.spare_page_bytes())
+
+    def _give_pages_back(self) -> None:
+        """Chats went because memory is short. What one of them had in its group's page pool goes back to the
+        Mac only when that pool shrinks."""
+
+        if self.page_pools is not None:
+            self.page_pools.give_pages_back()
 
     def touch_sessions(self, session_ids: Any) -> None:
         """Re-stamp the active pin for in-flight sessions.
@@ -8426,11 +8460,11 @@ class SessionBank:
             mtp_advance = 0
 
         if advance == 0 and mtp_advance == 0:
-            snapshot = snapshot_cache_lazy_hybrid(cache)
+            snapshot = _held_for_writing(cache)
             if mtp_mode == "existing":
                 mtp_snapshot = entry.mtp_history_snapshot
             elif mtp_mode == "live":
-                mtp_snapshot = snapshot_cache_lazy_hybrid(entry.mtp_history_cache_ref)
+                mtp_snapshot = _held_for_writing(entry.mtp_history_cache_ref)
             else:
                 mtp_snapshot = None
             if hydrate_boundaries is not None:
@@ -8441,7 +8475,7 @@ class SessionBank:
             hydrate_boundaries()
 
         if advance == 0:
-            snapshot = snapshot_cache_lazy_hybrid(cache)
+            snapshot = _held_for_writing(cache)
         else:
             target_offset = getattr(entry, "lease_kv_offset", None)
             if target_offset is None or int(target_offset) < 0:
@@ -8486,7 +8520,7 @@ class SessionBank:
         elif mtp_mode == "none":
             mtp_snapshot = None
         elif mtp_advance == 0:
-            mtp_snapshot = snapshot_cache_lazy_hybrid(entry.mtp_history_cache_ref)
+            mtp_snapshot = _held_for_writing(entry.mtp_history_cache_ref)
         else:
             mtp_cache = entry.mtp_history_cache_ref
             mtp_target = getattr(entry, "lease_mtp_offset", None)
@@ -10241,6 +10275,7 @@ class SessionBank:
         finally:
             if not rescheduled:
                 view.release_evicted_payload()
+                self._give_pages_back()
         if stored:
             view.cold_encode_completed_at = time.monotonic()
             stored = self.entry_is_durable(view)
@@ -10399,7 +10434,11 @@ class SessionBank:
                 if victim.live_ref_only and victim.cache_ref is not None:
                     freed_live_ref_bytes += int(victim.held_nbytes)
                 self._evict_entry(victim, reason=reason)
+                if self.page_pools is not None:
+                    self.page_pools.ask_pages_back()  # they count as gone from here on
         finally:
+            if freed_live_ref_bytes:
+                self._give_pages_back()
             _clear_mlx_cache_after_lease_eviction(freed_live_ref_bytes)
 
     def shrink_to_bytes(
@@ -10526,6 +10565,8 @@ class SessionBank:
                 freed_live_ref_bytes += victim_live_ref_bytes
                 evicted += 1
         finally:
+            if evicted:
+                self._give_pages_back()
             _clear_mlx_cache_after_lease_eviction(freed_live_ref_bytes)
         if cancel_failure is not None:
             cancel_failure.receipt = evicted
@@ -11423,6 +11464,8 @@ class SessionBank:
             longest = max(longest, len(entry.token_ids))
             self._evict_entry(entry, reason=reason, cancel_queued_persistence=True)
             released += 1
+        if released:
+            self._give_pages_back()
         return {
             "entries": released,
             "held_bytes": held,
@@ -11760,6 +11803,7 @@ class SessionBank:
             deferred_entry, keep_logits = deferred
             if self._entries.get(deferred_entry.token_ids) is not deferred_entry:
                 deferred_entry.release_evicted_payload(keep_logits=keep_logits)
+                self._give_pages_back()
 
     def _cancel_queued_persistence(self, released: set[int]) -> tuple[int, set[str]]:
         """Cancel the pending persistence jobs filed for released entries.
@@ -11927,6 +11971,8 @@ class SessionBank:
         )
         for row in let_go:
             self._release_evicted_entry_payload(row["entry"])
+        if let_go:
+            self._give_pages_back()
         if chosen:
             self.eviction_log.append(
                 {
@@ -12216,6 +12262,8 @@ class SessionBank:
             for queued_entry in group_queued:
                 if id(queued_entry) in released_ids and id(queued_entry) not in still_held:
                     self._release_evicted_entry_payload(queued_entry)
+        if released_ids:
+            self._give_pages_back()
         redispatched = 0
         if cancelled_keys and self.cold_enqueue_dispatch is not None:
             # A kept entry whose own job was coalesced away by the released
@@ -12377,6 +12425,8 @@ class SessionBank:
             return evicted
 
         def _done(non_terminal: int, terminal: int) -> tuple[int, int]:
+            if non_terminal or terminal:
+                self._give_pages_back()
             if cancel_failures:
                 cancel_failures[0].receipt = (non_terminal, terminal)
                 raise cancel_failures[0]
