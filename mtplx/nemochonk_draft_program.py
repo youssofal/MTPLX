@@ -1185,6 +1185,7 @@ class NemoChonkDraftProgram:
                     kin=family,
                     should_stop=should_stop,
                     lead=lead,
+                    own_copies=True,
                 )
 
         if ticket is not None and ticket.native:
