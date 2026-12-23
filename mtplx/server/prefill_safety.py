@@ -408,7 +408,9 @@ def settle_wide_prefill_chunk(
     if not granted:
         from mtplx.demotions import note
 
-        note("qwen4_wide_prefill_chunk_refused", _WIDE_CHUNK_ADMISSION_REFUSED_REASON)
+        streamed = getattr(getattr(runtime, "model", None), "expert_stream", None)
+        lane = "expert_stream_wide_step_refused" if streamed else "qwen4_wide_prefill_chunk_refused"
+        note(lane, _WIDE_CHUNK_ADMISSION_REFUSED_REASON)
         return None
     return int(width)
 

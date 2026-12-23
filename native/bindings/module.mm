@@ -109,6 +109,10 @@ struct PyExpertBank {
   std::shared_ptr<ExpertBank> bank;
 };
 
+struct PyExpertLater {
+  std::shared_ptr<LaterValue> later;
+};
+
 alignas(64) uint8_t g_ple_empty_sentinel[64] = {};
 
 nb::dlpack::dtype ple_raw_dlpack_dtype(PleDtype dt) {
@@ -1518,6 +1522,15 @@ NB_MODULE(_engine, m) {
     }
     return out;
   };
+  nb::class_<PyExpertLater>(m, "ExpertLater")
+      .def("__init__", [](PyExpertLater* self) {
+        new (self) PyExpertLater{std::make_shared<LaterValue>()};
+      })
+      // Shaped like `like`; `set` gives it its value before it is evaluated.
+      .def("array", [](PyExpertLater& self, nb::handle like) {
+        return expert_later(self.later, as_array(like)->shape(), as_array(like)->dtype());
+      })
+      .def("set", [](PyExpertLater& self, nb::handle value) { self.later->value = *as_array(value); });
   nb::class_<PyExpertBank>(m, "ExpertBank")
       .def(
           "__init__",

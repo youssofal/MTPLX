@@ -33,6 +33,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -252,5 +253,13 @@ mx::array expert_take(
     int layer,
     const mx::array& asked,
     const std::vector<mx::array>& after);
+
+// An array whose value comes later: the steps of a long prompt go through a
+// layer's experts together, so each step's graph is built before its experts
+// have run. `value` is set before anything that needs the array is evaluated.
+struct LaterValue {
+  std::optional<mx::array> value;
+};
+mx::array expert_later(const std::shared_ptr<LaterValue>& later, mx::Shape shape, mx::Dtype dtype);
 
 }  // namespace mtplx_engine

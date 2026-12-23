@@ -16,6 +16,11 @@ Prompts touch nearly every expert, so a wide pass goes through a layer's experts
 in groups. The reads start as soon as the picks are known and run behind the
 layer's attention and the experts already in memory. Experts the text keeps using
 move into the layer's slots, the others pass through a small stage.
+
+A long prompt is read in steps, and each step would read its missing experts anew.
+So several steps go through the model side by side (``together``): each layer does
+its attention step by step, as the resident model does, and then its experts once
+for all of them.
 """
 
 from __future__ import annotations
@@ -42,6 +47,12 @@ KEEP = 0.98
 GROUP = 32
 STAGE = 4
 _PICKS_AT_ONCE = 8192
+# Rows of one step of a long prompt, and how many go through the experts together.
+STEP = 2048
+TOGETHER = 4 * STEP
+# Working memory of such a pass: what does not grow with it, and each row's share.
+_PASS_BYTES = 512 << 20
+_PASS_ROW_BYTES = 128 << 10
 _MAX_PICKS = 320  # one turn of the native service
 _EXPERT = re.compile(r"^layers\.(\d+)\.experts\.(\d+)\.(w1|w2)\.(weight|weight_scale)$")
 # How often one round of ordinary text uses each expert, [layer, expert]. All tiers
@@ -193,6 +204,31 @@ class ExpertStream:
                 group = chosen[start : start + GROUP]
                 self.bank.load(layer, group.tolist(), row[group].tolist(), [])
 
+    def prompt_rows(self) -> int:
+        """How much of a long prompt the model is given at once, memory permitting; 0: the usual step.
+
+        Four steps together read a third of what they read one by one. An M1 or M2
+        needs its narrower steps late in a prompt, and its GPU takes longer than the
+        SSD in any case.
+        """
+
+        from .attention_split import _gpu_generation
+
+        return 0 if 0 < _gpu_generation() <= 14 else TOGETHER
+
+    @staticmethod
+    def steps(rows: int) -> list[slice]:
+        """The steps ``rows`` of a prompt are read in; a short rest joins the last, as everywhere."""
+
+        starts = list(range(0, max(1, rows - STEP // 4), STEP))
+        return [slice(start, end) for start, end in zip(starts, (*starts[1:], rows))]
+
+    @staticmethod
+    def prompt_working_bytes(rows: int, **_plan: Any) -> int:
+        """Memory ``rows`` of a prompt need beyond weights and conversation."""
+
+        return _PASS_BYTES + rows * _PASS_ROW_BYTES
+
     def layer(self, sublayer: int) -> "LayerExperts":
         return LayerExperts(self, self.table.sublayers.index(sublayer))
 
@@ -224,6 +260,8 @@ class LayerExperts:
         self.guess_next: Optional[Any] = None
         # The last pass's outputs: until the GPU has them, it reads this layer's slots.
         self.last: tuple[mx.array, ...] = ()
+        # Steps of a prompt that wait to go through the experts together; None: each on its own.
+        self.waiting: Optional[list[tuple]] = None
         self.own = tuple(stream.arrays[4 * index : 4 * index + 4])
 
     def begin(self, route: tuple, router_input: Optional[mx.array] = None) -> Ahead:
@@ -235,6 +273,8 @@ class LayerExperts:
         ids, weights = route[0], route[1]
         rows, top_k = ids.shape
         fused = len(route) == 3
+        if self.waiting is not None:
+            return Ahead(ids, weights, None, None, None, fused)
         if rows * top_k <= min(_MAX_PICKS, self.slots):
             worklist = route[2] if fused else _moe.moe_build_paired_worklist(ids)
             picks, after = ids.reshape(-1), self.last
@@ -264,6 +304,10 @@ class LayerExperts:
             )
             self.last = (out,)
             return out
+        if self.waiting is not None:
+            later = _engine.native_module().ExpertLater()
+            self.waiting.append((z, ahead, after, later, norm, eps, output_signs, settings))
+            return later.array(z)
         mx.async_eval(z, *after)
         mx.eval(self.last)
         self.last = ()
@@ -271,6 +315,27 @@ class LayerExperts:
             return self._split_rows(z, ahead, norm, eps, output_signs, settings)
         picks = self._wide(z, ahead, settings)
         return _moe.moe_weighted_sum_rmsnorm(picks, ahead.weights, norm, eps=eps, output_signs=output_signs)
+
+    def together(self) -> None:
+        """Take the waiting steps through the experts, and give each its part of the result."""
+
+        steps, self.waiting = self.waiting or [], None
+        if not steps:
+            return
+        ids = mx.concatenate([step[1].ids for step in steps])
+        order = mx.argsort(ids.reshape(-1).astype(mx.uint32)).astype(mx.uint32)
+        mx.async_eval(ids, order)  # the reads need no more than this
+        z = mx.concatenate([step[0] for step in steps])
+        mx.async_eval(z, *(array for step in steps for array in step[2]))
+        mx.eval(self.last)
+        self.last = ()
+        picks, start = self._wide(z, Ahead(ids, None, None, None, order, False), steps[0][-1]), 0
+        for z, ahead, _after, later, norm, eps, output_signs, _settings in steps:
+            end = start + z.shape[0]
+            later.set(out := _moe.moe_weighted_sum_rmsnorm(
+                picks[start:end], ahead.weights, norm, eps=eps, output_signs=output_signs))
+            mx.async_eval(out)
+            start = end
 
     def _paired(self, z, slots, weights, worklist, norm, eps, output_signs, settings) -> mx.array:
         """``slots``: of every pick. ``worklist``: with slots for its expert numbers."""

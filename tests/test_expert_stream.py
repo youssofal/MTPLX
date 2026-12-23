@@ -308,6 +308,55 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
 
 
 @needs_engine
+@pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_a_long_prompt_read_side_by_side_leaves_the_resident_models_bits(tmp_path, monkeypatch, dtype):
+    """Steps that share one trip through the experts against the whole model reading them one by one."""
+
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    from mtplx.models.nemochonk import Model, ModelArgs
+
+    monkeypatch.setattr(expert_stream, "STEP", 48)
+    pattern = "M-M*EMEM*EM-"
+    routed = [at for at, kind in enumerate(pattern) if kind == "E"]
+    args = ModelArgs(
+        vocab_size=192, hidden_size=64, intermediate_size=128, hybrid_layer_pattern=pattern,
+        gdp_n_qk_heads=2, gdp_n_v_heads=4, gdp_qk_head_dim=16, gdp_v_head_dim=16, gdp_num_householder=3,
+        num_attention_heads=4, num_key_value_heads=1, head_dim=32, dsa_index_n_heads=2, dsa_index_head_dim=32, dsa_topk=4,
+        moe_num_experts=64, moe_num_experts_per_tok=4, moe_latent_dim=32, moe_expert_hidden_dim=64,
+        moe_experts_format="mxfp4", mtp_num_layers=0,
+    )
+    shards, models = _pack(tmp_path, layers=routed), []
+    for streamed in (False, True):
+        mx.random.seed(7)
+        model = Model(args)
+        model.update(tree_unflatten([
+            (name, (value + mx.random.normal(value.shape) * 0.08).astype(dtype if value.dtype == mx.bfloat16 else value.dtype))
+            for name, value in tree_flatten(model.parameters()) if mx.issubdtype(value.dtype, mx.floating)
+        ]))
+        if streamed:
+            stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [20, 24, 30], uncached=False)
+            model.attach_expert_stream(stream)
+        else:
+            for sublayer in routed:
+                mlp = model.model.layers[args.sublayer_to_block[sublayer]].mlp
+                mlp.w1.weight, mlp.w1.scales, mlp.w2.weight, mlp.w2.scales = _resident(shards, sublayer, 64)
+        mx.eval(model.parameters())
+        models.append((model, model.make_cache()))
+    tokens = mx.random.randint(0, 192, (1, 200))
+    (whole, one), (split, other) = models
+    want = mx.concatenate([whole.model(tokens[:, step], cache=one) for step in expert_stream.ExpertStream.steps(200)], axis=1)
+    got = split.model(tokens, cache=other)
+    assert mx.array_equal(want.view(mx.uint16), got.view(mx.uint16))
+    for _ in range(3):  # the conversation goes on from the same state
+        more = mx.random.randint(0, 192, (1, 3))
+        want, got = whole.model(more, cache=one), split.model(more, cache=other)
+        assert mx.array_equal(want.view(mx.uint16), got.view(mx.uint16))
+    assert stream.bank.error() == ""
+
+
+@needs_engine
 def test_a_pack_that_vanishes_is_an_error_not_a_wrong_answer(tmp_path):
     shards = _pack(tmp_path)
     table = expert_stream.read_table(shards)
@@ -318,6 +367,26 @@ def test_a_pack_that_vanishes_is_an_error_not_a_wrong_answer(tmp_path):
     assert "could not be read" in stream.bank.error()
     with pytest.raises(RuntimeError, match="could not be read"):
         stream.layer(3).begin((mx.zeros((1, 4), mx.int32), mx.zeros((1, 4))))
+
+
+def test_a_long_prompt_reads_each_expert_once_for_several_steps(monkeypatch):
+    from types import SimpleNamespace
+
+    from mtplx import attention_split, generation
+
+    monkeypatch.setattr(generation, "_prefill_chunk_env_is_pinned", lambda: False)
+    stream = expert_stream.ExpertStream.__new__(expert_stream.ExpertStream)
+    streamed = SimpleNamespace(model=SimpleNamespace(expert_stream=stream))
+    for gpu, widths in ((17, [8192, 4096]), (15, [8192, 4096]), (13, [])):
+        monkeypatch.setattr(attention_split, "_gpu_generation", lambda: gpu)
+        assert generation.qwen4_wide_prefill_rungs(streamed, prompt_tokens=30_000) == widths
+    monkeypatch.setattr(attention_split, "_gpu_generation", lambda: 17)
+    assert generation.qwen4_wide_prefill_rungs(streamed, prompt_tokens=2048) == []
+    assert generation.qwen4_wide_prefill_rungs(streamed, prompt_tokens=3000) == [4096]
+    for rows in (1, 2048, 2560, 2561, 8192, 8193, 8705):
+        steps = stream.steps(rows)
+        assert [step.start for step in steps[1:]] == [step.stop for step in steps[:-1]]
+        assert steps[0].start == 0 and steps[-1].stop == rows and max(s.stop - s.start for s in steps) <= 2560
 
 
 def test_a_mac_too_small_is_refused_before_any_weight_is_read(tmp_path, monkeypatch):

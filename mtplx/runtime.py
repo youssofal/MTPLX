@@ -2509,7 +2509,7 @@ def _load_nemochonk_runtime(
         )
 
     resolved_contract = contract if contract is not None else MTPContract()
-    return MTPLXRuntime(
+    runtime = MTPLXRuntime(
         model,
         tokenizer,
         path,
@@ -2519,6 +2519,9 @@ def _load_nemochonk_runtime(
         config=dict(config),
         compiled_verify_default=True,
     )
+    if slots:
+        runtime.prefill_working_bytes = stream.prompt_working_bytes
+    return runtime
 
 
 # model_type -> loader of MTPLX-owned (Model, ModelArgs) classes for

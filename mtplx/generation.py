@@ -1537,6 +1537,16 @@ def _wide_prefill_rungs(wide: int) -> list[int]:
     return rungs
 
 
+def _wide_prefill_width(rt: Any) -> int:
+    """The widest chunk this model wants for a long prompt, 0 for the profile's own.
+
+    A model whose experts are read from the SSD (``mtplx.expert_stream``) names
+    its own, the others take ``MTPLX_QWEN4_PREFILL_WIDE_CHUNK``."""
+
+    stream = getattr(getattr(rt, "model", None), "expert_stream", None)
+    return stream.prompt_rows() if stream else _env_int("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", 0)
+
+
 def qwen4_wide_prefill_rungs(rt: Any, *, prompt_tokens: int) -> list[int]:
     """The wide prefill widths this prompt may run, widest first, before any
     memory is read; empty when the lane is off, the chunk knobs are pinned,
@@ -1550,7 +1560,7 @@ def qwen4_wide_prefill_rungs(rt: Any, *, prompt_tokens: int) -> list[int]:
     no admission priced.
     """
 
-    wide = _env_int("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", 0)
+    wide = _wide_prefill_width(rt)
     if wide <= 2048 or _prefill_chunk_env_is_pinned():
         return []
     prompt_tokens = max(0, int(prompt_tokens))
@@ -1590,7 +1600,7 @@ def qwen4_wide_prefill_chunk_tokens(
     rungs = qwen4_wide_prefill_rungs(rt, prompt_tokens=prompt_tokens)
     if not rungs:
         return None
-    wide = _env_int("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", 0)
+    wide = _wide_prefill_width(rt)
     prompt_tokens = max(0, int(prompt_tokens))
     limit = _metal_memory_limit_bytes(rt)
     if limit <= 0:

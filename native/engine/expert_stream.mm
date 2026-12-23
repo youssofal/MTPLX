@@ -188,7 +188,38 @@ class ExpertTake final : public mx::UnaryPrimitive {
   int layer_;
 };
 
+class ExpertLater final : public mx::Primitive {
+ public:
+  ExpertLater(mx::Stream stream, std::shared_ptr<LaterValue> later)
+      : Primitive(stream), later_(std::move(later)) {}
+  const char* name() const override {
+    return "ExpertLater";
+  }
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>& outputs) override {
+    share(outputs[0]);
+  }
+  void eval_gpu(const std::vector<mx::array>&, std::vector<mx::array>& outputs) override {
+    share(outputs[0]);
+  }
+
+ private:
+  void share(mx::array& out) {
+    if (!later_->value || later_->value->shape() != out.shape() ||
+        later_->value->dtype() != out.dtype() || later_->value->status() == mx::array::Status::unscheduled) {
+      throw std::runtime_error("A prompt step was evaluated before its experts had run");
+    }
+    out.copy_shared_buffer(*later_->value);
+    later_->value.reset();
+  }
+  std::shared_ptr<LaterValue> later_;
+};
+
 }  // namespace
+
+mx::array expert_later(const std::shared_ptr<LaterValue>& later, mx::Shape shape, mx::Dtype dtype) {
+  auto stream = mx::default_stream(mx::default_device());
+  return mx::array(std::move(shape), dtype, std::make_shared<ExpertLater>(stream, later), {});
+}
 
 mx::array expert_ask(
     const std::shared_ptr<ExpertBank>& bank,

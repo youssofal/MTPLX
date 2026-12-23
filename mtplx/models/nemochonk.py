@@ -4321,6 +4321,45 @@ class NemoChonkModel(nn.Module):
         self.layers = [NemoChonkBlock(args, spec) for spec in args.block_specs]
         self.wide_residual_readout = WideResidualReadout(args.num_residual_streams)
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        # Set when the pack does not fit in memory: mtplx.expert_stream.ExpertStream.
+        self.expert_stream: Any = None
+
+    def _read_steps_together(
+        self, streams: mx.array, caches: list[Any], steps: list[slice],
+        taps: Optional[MutableMapping[int, Any]], tap_mode: str,
+    ) -> mx.array:
+        """Several steps of a long prompt side by side, for a model that reads experts from the SSD.
+
+        Every layer does its attention one step after another, exactly as when the steps
+        run on their own, and then takes all of them through its experts at once: each
+        expert is read once, not once a step.
+        """
+
+        states: list[tuple] = [(streams[:, step], None, None) for step in steps]
+        for idx, (layer, cache) in enumerate(zip(self.layers, caches)):
+            following = self.layers[idx + 1] if idx + 1 < len(self.layers) else None
+            experts = getattr(layer.mlp, "stream", None)
+            if experts is not None:
+                experts.waiting = []
+            for n, (streams, topk, attn_in) in enumerate(states):
+                streams, topk, (attn_in, _) = layer._forward_core(
+                    streams,
+                    cache=cache,
+                    shared_topk_indices=topk if layer.spec.mixer_type == "dsa" else None,
+                    precomputed_attn_in=attn_in,
+                    next_readout=following.attention_wide_residual if following else self.wide_residual_readout,
+                    next_norm=following.input_layernorm if following else self.norm,
+                )
+                states[n] = (streams, topk, attn_in)
+            if experts is not None:
+                experts.together()
+            if taps is not None and idx in taps:
+                if tap_mode in ("block_readout", "readout_norm", "next_attn_hc"):
+                    taps[idx] = mx.concatenate([state[2] for state in states], axis=1)
+                else:
+                    whole = mx.concatenate([state[0] for state in states], axis=1)
+                    taps[idx] = self._block_tap_readout(idx, whole, tap_mode)
+        return mx.concatenate([state[2] for state in states], axis=1)
 
     def _block_tap_readout(
         self,
@@ -4364,6 +4403,10 @@ class NemoChonkModel(nn.Module):
         layer_caches: list[Any] = (
             list(cache) if cache is not None else [None] * len(self.layers)
         )
+        if self.expert_stream is not None and cache is not None:
+            steps = self.expert_stream.steps(streams.shape[1])
+            if len(steps) > 1:
+                return self._read_steps_together(streams, layer_caches, steps, taps, tap_mode)
         last_dsa_topk: Optional[mx.array] = None
         tap_set = (
             {int(k) for k in taps.keys() if isinstance(k, int)}
@@ -5281,7 +5324,7 @@ class Model(nn.Module):
         blocks = [self.model.layers[self.args.sublayer_to_block[s]].mlp for s in stream.table.sublayers]
         for moe, after in zip(blocks, blocks[1:]):
             moe.stream.next, moe.stream.guess_next = after.stream, after._route
-        self.expert_stream = stream
+        self.expert_stream = self.model.expert_stream = stream
         # Pinned with the weights: recorded rounds bind it.
         self.expert_mailbox = named["expert_mailbox"] = stream.bank.mailbox
         return named
