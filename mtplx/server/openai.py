@@ -37228,8 +37228,6 @@ class _Qwen4ConcurrencyGate:
         if (
             bool(obs.get("warmup"))
             or bool(kwargs.get("background_request"))
-            or kwargs.get("constraint_spec") is not None
-            or kwargs.get("client_controls")
             or kwargs.get("first_token_logprobs_top_k") is not None
             or kwargs.get("thinking_guard") is not None
             or _request_has_active_thinking_budget(state, obs)
@@ -37268,7 +37266,9 @@ class _Qwen4ConcurrencyGate:
             # only HTTP/dashboard counts exceed 1 (e.g. an overlapping CPU-fast-path
             # title call or a background aux call entering enter_background()), wait
             # up to wait_s so transient aux calls finish without demoting DFlash2.
-            if self.waiting > 0 or _has_confirmed_peer():
+            # A logit bias, a repetition penalty or min_p enters alone too: the shared rounds
+            # apply them compiled and draft, the solo lane writes plainly, stepped by Python.
+            if kwargs.get("client_controls") or self.waiting > 0 or _has_confirmed_peer():
                 self.active_v3 += 1
                 self._cond.notify_all()
                 return True
@@ -40923,55 +40923,16 @@ class _Qwen4BatchedExecutionDriver:
         except Exception:
             return None
 
-    @staticmethod
-    def _is_pure_greedy(slot: Any) -> bool:
-        if bool(getattr(slot, "has_grammar", False)) or slot.metadata.get("grammar") is not None:
-            return False
-        sampler = slot.metadata.get("sampler")
-        if sampler is None:
-            return True
-        temp = float(getattr(sampler, "temperature", 0.0) or 0.0)
-        pres = float(getattr(sampler, "presence_penalty", 0.0) or 0.0)
-        freq = float(getattr(sampler, "frequency_penalty", 0.0) or 0.0)
-        rep = float(getattr(sampler, "repetition_penalty", 1.0) or 1.0)
-        bias = getattr(sampler, "logit_bias", ()) or ()
-        return temp <= 0.0 and pres == 0.0 and freq == 0.0 and rep == 1.0 and not bias
+    @classmethod
+    def _is_pure_greedy(cls, slot: Any) -> bool:
+        """True when the slot takes the best word, after its penalties if it has any."""
+        return cls._is_gpu_batched_sampleable(slot) and _qwen4_sampler_key(slot.metadata.get("sampler"))[0]
 
     @staticmethod
     def _is_gpu_batched_sampleable(slot: Any) -> bool:
-        """True when slot sampling runs cleanly on GPU (greedy or temp/top_p/top_k/min_p)."""
+        """True when the slot can draft: whatever its sampler, but what a grammar allows depends on the word before."""
 
-        if bool(getattr(slot, "has_grammar", False)) or slot.metadata.get("grammar") is not None:
-            return False
-        sampler = slot.metadata.get("sampler")
-        if sampler is None:
-            return True
-        pres = float(getattr(sampler, "presence_penalty", 0.0) or 0.0)
-        freq = float(getattr(sampler, "frequency_penalty", 0.0) or 0.0)
-        rep = float(getattr(sampler, "repetition_penalty", 1.0) or 1.0)
-        bias = getattr(sampler, "logit_bias", ()) or ()
-        return pres == 0.0 and freq == 0.0 and rep == 1.0 and not bias
-
-    @staticmethod
-    def _has_additive_penalties_only(slot: Any) -> bool:
-        if bool(getattr(slot, "has_grammar", False)) or slot.metadata.get("grammar") is not None:
-            return False
-        sampler = slot.metadata.get("sampler")
-        if sampler is None:
-            return False
-        rep = float(getattr(sampler, "repetition_penalty", 1.0) or 1.0)
-        bias = getattr(sampler, "logit_bias", ()) or ()
-        return rep == 1.0 and not bias
-
-    @staticmethod
-    def _slot_rng(slot: Any, slot_state: Any) -> Any:
-        import numpy as np
-
-        rng = slot_state.extra.get("rng")
-        if rng is None:
-            rng = np.random.default_rng(int(getattr(getattr(slot, "rng", None), "seed", 0) or 0))
-            slot_state.extra["rng"] = rng
-        return rng
+        return not getattr(slot, "has_grammar", False)
 
     def _draw_slot_uniforms(
         self,
@@ -41003,103 +40964,46 @@ class _Qwen4BatchedExecutionDriver:
                     )
         return mx.array(rows, dtype=mx.float32)
 
-    def _sample_from_row(self, logits_1d: Any, slot: Any, slot_state: Any) -> int:
+    @staticmethod
+    def _under_penalties(logits: Any, ids: Any, slots: Sequence[Any], slot_states: Sequence[Any]) -> Any:
+        """``logits [B, W, V]`` as the compiled step chooses by them. Row ``j`` follows ``ids[b][: j + 1]``."""
         import mlx.core as mx
-        import numpy as np
+        from mtplx.batching.penalties import penalise, tables
 
-        sampler = slot.metadata.get("sampler")
-        if self._is_pure_greedy(slot) or sampler is None:
-            tok = mx.argmax(logits_1d, axis=-1)
-            mx.eval(tok)
-            return int(tok.item())
-        if self._is_gpu_batched_sampleable(slot):
-            u = self._draw_slot_uniforms((slot,), (slot_state,), count=1)
-            tok_mx, _, _ = _gpu_batched_sample_tokens(logits_1d[None, :], (sampler,), u)
-            mx.eval(tok_mx)
-            return int(tok_mx[0].item())
-        if self._has_additive_penalties_only(slot):
-            from mtplx.fast_sampling import apply_penalties_mlx
+        more = tables(slot_states, slots, int(logits.shape[-1]))
+        return logits if more is None else penalise(logits, mx.array(ids, dtype=mx.int32), mx.array(more))
 
-            counts = slot_state.extra.setdefault("token_counts", {})
-            pen_logits = apply_penalties_mlx(
-                logits_1d.astype(mx.float32),
-                counts,
-                float(getattr(sampler, "presence_penalty", 0.0) or 0.0),
-                float(getattr(sampler, "frequency_penalty", 0.0) or 0.0),
-            )
-            u = self._draw_slot_uniforms((slot,), (slot_state,), count=1)
-            tok_mx, _, _ = _gpu_batched_sample_tokens(pen_logits[None, :], (sampler,), u)
-            mx.eval(tok_mx)
-            return int(tok_mx[0].item())
-        from mtplx.sampling import distribution_from_logits, sample_from_distribution
-
-        rng = self._slot_rng(slot, slot_state)
-        counts = slot_state.extra.setdefault("token_counts", {})
-        logits_np = np.asarray(logits_1d.astype(mx.float32))
-        dist = distribution_from_logits(logits_np, sampler, token_counts=counts)
-        return int(sample_from_distribution(dist, rng))
+    def _sample_from_row(self, logits_1d: Any, slot: Any, slot_state: Any, last: int | None = None) -> int:
+        """The word after ``last``, the token this row was read from. None: the prompt has just ended."""
+        return self._sample_batch_gpu(logits_1d.reshape(1, -1), (slot,), (slot_state,), (last,))[0]
 
     def _sample_batch_gpu(
         self,
         logits_2d: Any,
         slots: Sequence[Any],
         slot_states: Sequence[Any],
+        last: Sequence[int | None],
     ) -> list[int]:
         import mlx.core as mx
+        from mtplx.constrained import allowed_next
+        from mtplx.fast_sampling import apply_grammar_bitmask_gpu
 
-        B = len(slots)
-        if all(self._is_pure_greedy(slot) for slot in slots):
-            next_ids_mx = mx.argmax(logits_2d, axis=-1)
-            mx.eval(next_ids_mx)
-            return [int(t) for t in next_ids_mx.tolist()]
+        vocab = int(logits_2d.shape[-1])
+        ids = [[vocab if tok is None else int(tok)] for tok in last]  # past the vocabulary: no token
+        scores = self._under_penalties(logits_2d[:, None, :], ids, slots, slot_states)[:, 0, :]
+        allowed = allowed_next([st.extra.get("grammar") for st in slot_states], vocab)
+        if allowed is not None:
+            scores = apply_grammar_bitmask_gpu(scores, mx.array(allowed))
+        samplers = [slot.metadata.get("sampler") for slot in slots]
+        u = self._draw_slot_uniforms(slots, slot_states, count=1)
+        tok_mx, _, _ = _gpu_batched_sample_tokens(scores, samplers, u)
+        bad = mx.logical_or(mx.any(mx.isnan(scores), axis=-1), mx.isinf(mx.max(scores, axis=-1)))
+        mx.eval(tok_mx, bad)
+        if any(bad.tolist()):
+            from mtplx.sampling import NonFiniteLogitsError
 
-        if all(self._is_gpu_batched_sampleable(slot) for slot in slots):
-            samplers = [slot.metadata.get("sampler") for slot in slots]
-            u = self._draw_slot_uniforms(slots, slot_states, count=1)
-            tok_mx, _, _ = _gpu_batched_sample_tokens(logits_2d, samplers, u)
-            bad = mx.logical_or(
-                mx.any(mx.isnan(logits_2d), axis=-1),
-                mx.isinf(mx.max(logits_2d, axis=-1)),
-            )
-            mx.eval(tok_mx, bad)
-            bad_list = bad.tolist()
-            if any(bad_list):
-                from mtplx.sampling import NonFiniteLogitsError
-
-                raise NonFiniteLogitsError(
-                    "non-finite logits in batched GPU decode",
-                    vocab_size=int(logits_2d.shape[-1]),
-                )
-            return [int(t) for t in tok_mx.tolist()]
-
-        if all(self._has_additive_penalties_only(slot) for slot in slots):
-            from mtplx.fast_sampling import apply_penalties_mlx
-
-            rows_pen = []
-            for b, (st, slot) in enumerate(zip(slot_states, slots)):
-                sampler = slot.metadata.get("sampler")
-                row = logits_2d[b].astype(mx.float32)
-                if sampler is not None:
-                    counts = st.extra.setdefault("token_counts", {})
-                    row = apply_penalties_mlx(
-                        row,
-                        counts,
-                        float(getattr(sampler, "presence_penalty", 0.0) or 0.0),
-                        float(getattr(sampler, "frequency_penalty", 0.0) or 0.0),
-                    )
-                rows_pen.append(row)
-            pen_mat = mx.stack(rows_pen, axis=0)
-            samplers = [slot.metadata.get("sampler") for slot in slots]
-            u = self._draw_slot_uniforms(slots, slot_states, count=1)
-            tok_mx, _, _ = _gpu_batched_sample_tokens(pen_mat, samplers, u)
-            mx.eval(tok_mx)
-            return [int(t) for t in tok_mx.tolist()]
-
-        mx.eval(logits_2d)
-        return [
-            self._sample_from_row(logits_2d[b], slot, st)
-            for b, (st, slot) in enumerate(zip(slot_states, slots))
-        ]
+            raise NonFiniteLogitsError("non-finite logits in batched GPU decode", vocab_size=vocab)
+        return [int(t) for t in tok_mx.tolist()]
 
     def _maybe_extend_hc_verify_width(self, rows: int) -> None:
         if rows < 2 or rows in self._hc_extended_widths:
@@ -41291,20 +41195,6 @@ class _Qwen4BatchedExecutionDriver:
 
     def _native_ar_ineligible_reason_locked(self, st: Any, slot: Any) -> str | None:
         """Return the exact reason ``slot`` cannot run native compiled AR, or ``None``."""
-        if not self._is_gpu_batched_sampleable(slot):
-            if bool(getattr(slot, "has_grammar", False)) or slot.metadata.get("grammar") is not None:
-                return "grammar"
-            sampler = slot.metadata.get("sampler")
-            if sampler is not None:
-                if float(getattr(sampler, "presence_penalty", 0.0) or 0.0) != 0.0:
-                    return "presence_penalty"
-                if float(getattr(sampler, "frequency_penalty", 0.0) or 0.0) != 0.0:
-                    return "frequency_penalty"
-                if float(getattr(sampler, "repetition_penalty", 1.0) or 1.0) != 1.0:
-                    return "repetition_penalty"
-                if getattr(sampler, "logit_bias", ()) or ():
-                    return "logit_bias"
-            return "sampler_ineligible"
         remaining = int(slot.max_tokens) - int(slot.tokens_generated)
         if remaining < 1:
             return "no_remaining_budget"
@@ -42840,7 +42730,14 @@ class _Qwen4BatchedExecutionDriver:
         vision = slot_state.extra.get("vision")
         if vision is not None:
             vision.finish(slot)
+        grammar = (slot.metadata.get("generation_kwargs") or {}).get("constraint_spec")
+        if grammar is not None:
+            grammar = slot_state.extra["grammar"] = grammar.build(
+                self.state.runtime.tokenizer, prompt_ids=[int(t) for t in slot.prompt_ids]
+            )
         tok0 = int(self._sample_from_row(logits_row, slot, slot_state))
+        if grammar is not None:
+            grammar.advance(tok0)
         slot_state.extra["pending_token"] = tok0
         slot_state.extra["pending_token_emitted"] = True
         slot_state.extra["committed_tokens"] = [int(t) for t in slot.prompt_ids]
@@ -42864,9 +42761,6 @@ class _Qwen4BatchedExecutionDriver:
             slot.tokens_generated += 1
             slot_state.emitted_tokens.append(tok0)
             slot.metadata.setdefault("token_times", []).append(now)
-            counts = slot_state.extra.get("token_counts")
-            if isinstance(counts, dict):
-                counts[tok0] = counts.get(tok0, 0) + 1
             tok_cb = slot.metadata.get("token_callback")
             cancelled_in_cb = False
             if callable(tok_cb):
@@ -44865,7 +44759,7 @@ class _Qwen4BatchedExecutionDriver:
                     self.lm.mtp.fuse_and_run_history(prev_widened, tok_emb_1, slot_mtp)
                 else:
                     self._slot_single_mtp_caches.pop(sid, None)
-        nxt = int(self._sample_from_row(logits[0, 0, :], slot, st))
+        nxt = self._sample_from_row(logits[0, 0, :], slot, st, prev_tok)
         committed = st.extra.get("committed_tokens")
         if isinstance(committed, list):
             committed.append(prev_tok)
@@ -44891,10 +44785,6 @@ class _Qwen4BatchedExecutionDriver:
                 self._seed_mtp_after_exact_restore(st, slot)
             else:
                 st.extra.pop("seed_mtp_at", None)
-        if emitted:
-            counts = st.extra.get("token_counts")
-            if isinstance(counts, dict):
-                counts[emitted[0]] = counts.get(emitted[0], 0) + 1
         st.extra["pending_token"] = nxt
         st.extra["pending_token_emitted"] = True
         if widened is not None:
@@ -44994,8 +44884,9 @@ class _Qwen4BatchedExecutionDriver:
         finally:
             _VERIFY_CAPTURE.reset(cap_tok)
 
+        scores = self._under_penalties(logits, verify_ids, microbatch.slots, slot_states)
         if all_greedy:
-            target_preds = mx.argmax(logits, axis=-1).astype(mx.int32)  # [B, 1 + K]
+            target_preds = mx.argmax(scores, axis=-1).astype(mx.int32)  # [B, 1 + K]
             matches = (target_preds[:, :K] == draft_mat).astype(mx.int32)
             n_acc_mx = mx.sum(mx.cumprod(matches, axis=-1), axis=-1).astype(mx.int32)
             row_idx = mx.arange(B, dtype=mx.int32)
@@ -45010,7 +44901,7 @@ class _Qwen4BatchedExecutionDriver:
                 microbatch.slots, slot_states, count=1 + K, channel=2
             )
             n_acc_mx, final_tok_mx = _gpu_batched_speculative_verify(
-                logits,
+                scores,
                 draft_mat,
                 draft_step_dists,
                 samplers,
@@ -45077,11 +44968,6 @@ class _Qwen4BatchedExecutionDriver:
                 committed.append(base_tokens[b])
                 for j in range(eff_n_acc):
                     committed.append(int(draft_lists[b][j]))
-
-            counts = st.extra.get("token_counts")
-            if isinstance(counts, dict):
-                for tok in emitted:
-                    counts[tok] = counts.get(tok, 0) + 1
 
             st.extra["pending_token"] = bonus_tok
             st.extra["pending_token_emitted"] = already_emitted
@@ -45157,9 +45043,9 @@ class _Qwen4BatchedExecutionDriver:
 
         req_ids = tuple(int(st.slot_id) for st in slot_states)
 
-        # Isolate sampler/grammar-ineligible slots (e.g. presence/frequency penalty)
-        # BEFORE checking AR cutoffs or merging so one ineligible request NEVER demotes
-        # its eligible peers onto eager Python.
+        # Slots with nothing left to write (a pending stop word, no budget) end BEFORE
+        # checking AR cutoffs or merging, so that one never holds up its peers. No
+        # sampler, penalty or grammar takes a slot out of the group.
         ineligible_reasons: dict[int, str] = {}
         ar_eligible_idx: list[int] = []
         ar_ineligible_idx: list[int] = []
@@ -45220,7 +45106,7 @@ class _Qwen4BatchedExecutionDriver:
         )
         prefer_native_ar = (wants_ar_by_size and all_native_ar_eligible) or self._on_beside
 
-        # Partition mixed cohorts BEFORE merging so 1 trunk-only / penalty / vw<2
+        # Partition mixed cohorts BEFORE merging so 1 trunk-only / grammar / vw<2
         # slot cannot drop an entire MTP-eligible majority cohort to S=1 AR.
         if self._has_mtp() and len(slot_states) >= 2 and not prefer_native_ar:
             mtp_idx: list[int] = []
@@ -45442,7 +45328,7 @@ class _Qwen4BatchedExecutionDriver:
                         self._slot_single_mtp_caches.pop(sid_b, None)
 
         next_tokens = self._sample_batch_gpu(
-            logits[:, 0, :], microbatch.slots, slot_states
+            logits[:, 0, :], microbatch.slots, slot_states, prev_tokens
         )
 
         results: list[V3DecodeStepResult] = []
@@ -45469,10 +45355,6 @@ class _Qwen4BatchedExecutionDriver:
             else:
                 done_now, stop_reason, emitted = slot_done_now[b]
 
-            if emitted:
-                counts = st.extra.get("token_counts")
-                if isinstance(counts, dict):
-                    counts[emitted[0]] = counts.get(emitted[0], 0) + 1
             st.extra["pending_token"] = nxt
             st.extra["pending_token_emitted"] = True
             if widened is not None:
@@ -45534,8 +45416,24 @@ class _Qwen4BatchedExecutionDriver:
             )
             results: list[Any] = [None] * len(order)
             for i, result in zip(order, done, strict=True):
-                results[i] = result
+                slot = microbatch.slots[i]
+                results[i] = (
+                    self._after_grammar(slot_states[i], slot, result) if getattr(slot, "has_grammar", False) else result
+                )
             return results
+
+    @staticmethod
+    def _after_grammar(st: Any, slot: Any, result: Any) -> Any:
+        """Tell a stream's grammar what it wrote. An answer whose grammar has nothing left to say ends here."""
+        from mtplx.engine.contracts import StopReason
+
+        grammar = st.extra["grammar"]
+        grammar.advance_many(list(result.emitted_token_ids))
+        if grammar.stopped and not result.finished:
+            result = replace(result, finished=True, stop_reason=StopReason.EOS)
+        if result.finished:
+            slot.metadata["constraint_completed"] = grammar.completed
+        return result
 
     def free_slot_state_fn(self, slot_state: Any) -> None:
         import mlx.core as mx
@@ -56569,7 +56467,8 @@ def _run_v3_scheduler_generation_dispatched(
         if (effective_mode != "ar" and resolved_depth is not None and requested_depth > 0)
         else requested_depth
     )
-    verify_width = 1 if effective_mode == "ar" else max(1, int(effective_depth) + 1)
+    has_grammar = kwargs.get("constraint_spec") is not None  # writes plainly: a mask is known one word ahead
+    verify_width = 1 if effective_mode == "ar" or has_grammar else max(1, int(effective_depth) + 1)
     generation_seed, _seed_explicit = _resolve_seed(state, kwargs.get("seed"))
     cancel_event = kwargs.get("cancel_event")
     session_id = kwargs.get("session_id")
@@ -56600,7 +56499,7 @@ def _run_v3_scheduler_generation_dispatched(
         priority=_v3_request_priority_for_kwargs(kwargs),
         seed=int(generation_seed),
         sampled=float(sampler.temperature) > 0.0,
-        has_grammar=kwargs.get("constraint_spec") is not None,
+        has_grammar=has_grammar,
         has_image_history=kwargs.get("vision_splice") is not None,
         media_fingerprints=_v3_media_fingerprints_for_request(
             kwargs, request_observability, text_only_prefix=text_only_prefix
@@ -56795,6 +56694,8 @@ def _run_v3_scheduler_generation_dispatched(
         "v3_capacity_drain": bool(slot.metadata.get("v3_capacity_drain")),
         "v3_capacity_waits": int(slot.metadata.get("v3_capacity_waits", 0)),
     }
+    if "constraint_completed" in slot.metadata:
+        v3_slot_stats["constraint_completed"] = slot.metadata["constraint_completed"]
     if memory_stop := slot.metadata.get("memory_stop"):
         emitted_so_far = [int(t) for t in (getattr(slot, "emitted_tokens", None) or ())]
         stopped_tokens = max(
