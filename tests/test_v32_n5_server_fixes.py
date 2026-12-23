@@ -1812,7 +1812,7 @@ def test_reasoning_repair_cancel_or_failure_preserves_prior_valid_lease(
 
 def test_reasoning_repair_exact_retry_preserves_cold_first_token_parity_fastapi(monkeypatch):
     """P0 regression test: two-pass 600-token repair must NEVER corrupt exact retry logits."""
-    from concurrent.futures import Future
+    from concurrent.futures import Future, ThreadPoolExecutor
 
     with mx.stream(mx.cpu):
         model = _TinyHybridModel()
@@ -1885,6 +1885,9 @@ def test_reasoning_repair_exact_retry_preserves_cold_first_token_parity_fastapi(
             """Synchronous V3 adapter exercising real prefill_fn + free_slot_state_fn."""
 
             def __init__(self) -> None:
+                # As in the product, one thread owns the engine's arrays. The server's pool may
+                # bring each request on another thread, and MLX streams belong to their thread.
+                self._owner = ThreadPoolExecutor(1)
                 self.model_scheduler = None
                 self.config = SimpleNamespace(
                     min_coalesce_prefix_tokens=256,
@@ -1897,6 +1900,9 @@ def test_reasoning_repair_exact_retry_preserves_cold_first_token_parity_fastapi(
                 )
 
             def submit_request(self, spec: V3RequestSpec) -> Future:
+                return self._owner.submit(self._answer, spec).result()
+
+            def _answer(self, spec: V3RequestSpec) -> Future:
                 with mx.stream(mx.cpu):
                     sid = next_sid[0]
                     next_sid[0] += 1
