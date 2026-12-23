@@ -128,6 +128,9 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
       int layer, const std::vector<int32_t>& experts, const std::vector<int32_t>& to, bool staged);
   // Blocks until they have arrived.
   void await(int layer, const std::vector<int32_t>& experts);
+  // While on, a turn is answered with experts that are in memory, whichever it picked:
+  // the text is invented and must not push out what people need.
+  void rehearse(bool on);
 
   ExpertStats stats() const;
   // Empty, or why an expert could not be read. Sticky: answers are wrong from then on.
@@ -160,6 +163,7 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
     uint64_t value = 0;
     int layer = 0;
     int count = 0;
+    bool rehearsed = false;
   };
   struct Miss {
     int expert = 0;
@@ -181,6 +185,7 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
   ExpertBank(Spec spec, std::vector<mx::array> slots);
   void run();
   bool serve(const Ticket& ticket);
+  void answer(const Ticket& ticket);
   void order_ahead(const Ticket& ticket);
   void next_turn(Layer& layer, int turns);
   int evict(int index, uint32_t turn);
@@ -214,6 +219,7 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
   std::condition_variable queue_cv_;
   std::deque<Ticket> queue_;
   uint64_t next_value_ = 0;
+  bool rehearsing_ = false;
   std::atomic<bool> stop_{false};
   std::thread service_;
   std::vector<Miss> misses_;  // scratch of the service thread

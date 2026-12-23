@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import struct
 import time
+import weakref
 import zlib
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -108,13 +109,27 @@ def active() -> Rehearsal | None:
     return _ACTIVE.get()
 
 
+_SPARED: weakref.WeakSet[Any] = weakref.WeakSet()
+
+
+def spare(holder: Any) -> None:
+    """``holder.rehearse(True)`` is called when a rehearsal begins and ``(False)`` when it ends:
+    it holds something an invented chat must not change."""
+
+    _SPARED.add(holder)
+
+
 @contextmanager
 def rehearsing(context: int = 0, seconds: float | None = None) -> Iterator[Rehearsal]:
     rehearsal = Rehearsal(int(context), seconds=seconds)
-    token = _ACTIVE.set(rehearsal)
+    spared, token = list(_SPARED), _ACTIVE.set(rehearsal)
     try:
+        for holder in spared:
+            holder.rehearse(True)
         yield rehearsal
     finally:
+        for holder in spared:
+            holder.rehearse(False)
         _ACTIVE.reset(token)
 
 

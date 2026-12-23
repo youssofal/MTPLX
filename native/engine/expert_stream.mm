@@ -380,7 +380,7 @@ void ExpertBank::encode_ask(id<MTLCommandBuffer> buffer, int layer, int count) {
     std::lock_guard lock(queue_mutex_);
     value = ++next_value_;
     layers_[(size_t)layer].last_ticket = value;
-    queue_.push_back(Ticket{value, layer, count});
+    queue_.push_back(Ticket{value, layer, count, rehearsing_});
   }
   queue_cv_.notify_one();
   [buffer encodeSignalEvent:asked_ value:value];
@@ -503,6 +503,10 @@ bool ExpertBank::place(int index, std::vector<Miss>& misses, uint32_t turn) {
 bool ExpertBank::serve(const Ticket& ticket) {
   const uint64_t start = now_ns();
   std::lock_guard lock(state_mutex_);
+  if (ticket.rehearsed) {
+    answer(ticket);
+    return false;
+  }
   Layer& layer = layers_[(size_t)ticket.layer];
   const int32_t* jobs = box_ + (size_t)ticket.layer * kBoxInts;
   next_turn(layer, 1);
@@ -529,13 +533,7 @@ bool ExpertBank::serve(const Ticket& ticket) {
   order(ticket.layer, misses_, false);
   order_ahead(ticket);
   const bool waited = arrive(ticket.layer, wanted_);
-  for (const int32_t* ids : {jobs, jobs + kMaxPicks}) {
-    int32_t* slots = const_cast<int32_t*>(ids) + 2 * kMaxPicks;
-    for (int i = 0; i < ticket.count; ++i) {
-      slots[i] = ids[i] < 0 || ids[i] >= spec_.experts ? -1 : layer.slot_of[(size_t)ids[i]];
-    }
-  }
-  std::atomic_thread_fence(std::memory_order_seq_cst);
+  answer(ticket);
   std::lock_guard stats_lock(stats_mutex_);
   stats_.turns += 1;
   stats_.picks += wanted_.size();
@@ -543,6 +541,32 @@ bool ExpertBank::serve(const Ticket& ticket) {
   stats_.late += waited;
   stats_.serve_ns += now_ns() - start;
   return waited;
+}
+
+// Writes the slot of every job and of every pick into the mailbox.
+void ExpertBank::answer(const Ticket& ticket) {
+  const Layer& layer = layers_[(size_t)ticket.layer];
+  int32_t* ids = box_ + (size_t)ticket.layer * kBoxInts;
+  int32_t* slots = ids + 2 * kMaxPicks;
+  for (int i : {0, kMaxPicks}) {
+    for (int end = i + ticket.count; i < end; ++i) {
+      const int expert = ids[i];
+      const int slot = expert < 0 || expert >= spec_.experts ? -1 : layer.slot_of[(size_t)expert];
+      slots[i] = slot < 0 && expert >= 0 && ticket.rehearsed ? expert % layer.slots : slot;
+    }
+  }
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+void ExpertBank::rehearse(bool on) {
+  if (on) {  // its first and second run of a round must meet the same slots
+    std::lock_guard lock(state_mutex_);
+    for (int l = 0; l < spec_.layers; ++l) {
+      arrive(l, layers_[(size_t)l].early);
+    }
+  }
+  std::lock_guard lock(queue_mutex_);
+  rehearsing_ = on;
 }
 
 // Orders the experts the next layer will most likely pick, behind everything

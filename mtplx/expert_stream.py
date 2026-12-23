@@ -39,6 +39,7 @@ import numpy as np
 from .compile_state import in_compiled_step_body
 from .engine import runtime as _engine
 from .kernels import nemochonk_moe as _moe
+from .rehearsal import spare
 
 PARTS = (("w1", "weight"), ("w1", "weight_scale"), ("w2", "weight"), ("w2", "weight_scale"))
 # How much of an expert's use count survives a round. Best of six on recorded
@@ -193,6 +194,8 @@ class ExpertStream:
         # What the layers of the last pass gave out. Not a compiled round's: MLX traces that once
         # and runs it often, and the round after it cannot start before the host has read it.
         self.running: list[mx.array] = []
+        self.rehearsing = False
+        spare(self)
         mx.eval(self.arrays, self.nobody)
         self.bank = native.ExpertBank(
             len(table.sublayers), table.experts, table.part_bytes, table.files,
@@ -213,6 +216,13 @@ class ExpertStream:
             for start in range(0, len(chosen), GROUP):
                 group = chosen[start : start + GROUP]
                 self.bank.load(layer, group.tolist(), row[group].tolist(), [])
+
+    def rehearse(self, on: bool) -> None:
+        """A rehearsal proves programs on invented text. While one runs, any expert in memory will
+        do: reading that text's own would push out the ones people need, and take seconds."""
+
+        self.rehearsing = on
+        self.bank.rehearse(on)
 
     def settle(self) -> None:
         """Before a pass: the GPU is through with the last one's slots and mail."""
@@ -303,8 +313,7 @@ class LayerExperts:
                 guess = self.guess_next(streams)[0].reshape(-1)
             asked = self.stream.bank.ask(self.index, worklist[0], picks, guess)
             return Ahead(ids, weights, worklist, asked, None, fused)
-        order = mx.argsort(ids.reshape(-1).astype(mx.uint32)).astype(mx.uint32)
-        mx.async_eval(ids, order)
+        ids, order = self._sorted(ids)
         return Ahead(ids, weights, None, None, order, fused)
 
     def finish(
@@ -351,9 +360,7 @@ class LayerExperts:
     def _together(self, steps: list[tuple]) -> None:
         """Take steps through the experts, and give each its part of the result."""
 
-        ids = mx.concatenate([step[1].ids for step in steps])
-        order = mx.argsort(ids.reshape(-1).astype(mx.uint32)).astype(mx.uint32)
-        mx.async_eval(ids, order)  # the reads need no more than this
+        ids, order = self._sorted(mx.concatenate([step[1].ids for step in steps]))
         fronts = [(step[0], *step[2]) for step in steps]
         picks, start = self._wide(fronts, Ahead(ids, None, None, None, order, False), steps[0][-1]), 0
         for z, ahead, _after, later, norm, eps, output_signs, _settings in steps:
@@ -362,6 +369,16 @@ class LayerExperts:
                 picks[start:end], ahead.weights, norm, eps=eps, output_signs=output_signs))
             mx.async_eval(out)
             start = end
+
+    def _sorted(self, ids: mx.array) -> tuple[mx.array, mx.array]:
+        """A wide pass's picks and their order by expert: the reads need no more than this."""
+
+        if self.stream.rehearsing:
+            here = np.flatnonzero(np.array(self.stream.bank.resident(self.index)) >= 0)
+            ids = mx.array(here[np.array(ids) % len(here)], dtype=ids.dtype)
+        order = mx.argsort(ids.reshape(-1).astype(mx.uint32)).astype(mx.uint32)
+        mx.async_eval(ids, order)
+        return ids, order
 
     def _paired(self, z, slots, weights, worklist, norm, eps, output_signs, settings) -> mx.array:
         """``slots``: of every pick. ``worklist``: with slots for its expert numbers."""
@@ -384,7 +401,8 @@ class LayerExperts:
             if out:
                 mx.eval(out[-1])
             slot_of = np.full(self.stream.table.experts + 1, -1, np.int32)
-            slot_of[distinct] = self.stream.bank.load(self.index, distinct.tolist(), [1.0] * len(distinct), [])
+            used = [] if self.stream.rehearsing else [1.0] * len(distinct)
+            slot_of[distinct] = self.stream.bank.load(self.index, distinct.tolist(), used, [])
             out.append(self._paired(
                 z[start : start + step], mx.array(slot_of[np.array(ids)]), ahead.weights[start : start + step],
                 (mx.array(slot_of[wanted]), *rest), norm, eps, output_signs, settings,
@@ -413,7 +431,8 @@ class LayerExperts:
         average = np.minimum(3 * counts / rows, 1) * (1 - KEEP**turns) / (1 - KEEP)
         recent = np.bincount(by_expert, 0.67 * KEEP ** ((rows - 1 - order // top_k) / 2), len(counts))
         experts = np.flatnonzero(counts)
-        score = np.array(bank.note(self.index, experts.tolist(), ((average + recent) / 2)[experts].tolist(), turns))
+        used = (experts.tolist(), ((average + recent) / 2)[experts].tolist(), turns)
+        score = np.array(bank.note(self.index, *(([], [], 0) if stream.rehearsing else used)))
         slot_of = np.array(bank.resident(self.index))
 
         here, picked, stay = slot_of >= 0, counts > 0, np.zeros(len(counts), bool)

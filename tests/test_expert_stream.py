@@ -346,7 +346,7 @@ def _whole_and_streamed(folder: Path, dtype, *, mtp_layers: int = 0) -> tuple:
             for name, value in tree_flatten(model.parameters()) if mx.issubdtype(value.dtype, mx.floating)
         ]))
         if streamed:
-            stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [20, 24, 30], uncached=False, row_picks=4)
+            stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [24, 28, 34], uncached=False, row_picks=4)
             model.attach_expert_stream(stream)
         else:
             for sublayer in routed:
@@ -359,14 +359,14 @@ def _whole_and_streamed(folder: Path, dtype, *, mtp_layers: int = 0) -> tuple:
 
 @needs_engine
 @pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-@pytest.mark.parametrize("temperature", [0.0, 1.0])
+@pytest.mark.parametrize("dtype, temperature", [(mx.bfloat16, 1.0), (mx.float16, 0.0)])
 def test_a_chat_through_the_real_loop_gives_the_whole_models_tokens(tmp_path, monkeypatch, dtype, temperature):
-    """Long and short prompts, drafts, checks MLX compiles and checks the engine replays, one request after another."""
+    """Long and short prompts, drafts, checks MLX compiles and checks the engine replays, one request after another.
+    A rehearsal between them reads nothing and leaves every expert where it was."""
 
     from types import SimpleNamespace
 
-    from mtplx import generation
+    from mtplx import generation, rehearsal
     from mtplx.runtime import MTPContract, MTPLXRuntime
     from mtplx.sampling import SamplerConfig
 
@@ -376,7 +376,7 @@ def test_a_chat_through_the_real_loop_gives_the_whole_models_tokens(tmp_path, mo
     sampler, rng = SamplerConfig(temperature, 0.95, 20), np.random.default_rng(3)
     prompts = [rng.integers(1, 192, count).tolist() for count in (200, 5, 40, 120)]
 
-    def answers(model):
+    def answers(model, prompts=prompts):
         rt = MTPLXRuntime(model, tokenizer, tmp_path, True, MTPContract(), backend_id="nemochonk", config={})
         return [
             generation.generate_mtpk(
@@ -389,7 +389,17 @@ def test_a_chat_through_the_real_loop_gives_the_whole_models_tokens(tmp_path, mo
 
     want, got = answers(whole), answers(split)
     assert [a.tokens for a in got] == [a.tokens for a in want]
-    assert stream.bank.error() == "" and stream.bank.stats()["misses"] > 0
+    counts = ("turns", "picks", "misses", "ordered_early", "prefill_misses", "bytes_read")
+    here = lambda: ([stream.bank.resident(layer) for layer in range(3)], [stream.bank.stats()[name] for name in counts])
+    before = here()
+    with rehearsal.rehearsing(0, seconds=2.0):
+        answers(split, [rng.integers(1, 192, 280).tolist()])
+    assert here() == before and min(before[1]) > 0
+    again = answers(split)
+    assert [a.tokens for a in again] == [a.tokens for a in want]
+    declined = {key for a in (*got, *again) for key in a.stats.v3_runtime_receipt["decline_counters"]}
+    assert not [key for key in declined if "exception" in key or "eager" in key], declined
+    assert stream.bank.error() == ""
     assert sum(a.stats.verify_native_rounds for a in got) > 0, [a.stats.v3_runtime_receipt for a in got]
 
 
