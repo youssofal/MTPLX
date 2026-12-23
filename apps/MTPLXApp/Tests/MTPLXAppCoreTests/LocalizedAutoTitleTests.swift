@@ -71,6 +71,13 @@ final class LocalizedAutoTitleTests: XCTestCase {
         XCTAssertTrue(ChatConversation(title: ChatConversationTitle.placeholder).titleIsPlaceholder)
     }
 
+    func testDerivedTitleLeavesOutTheMarksAPastedDocumentBeginsWith() {
+        XCTAssertEqual(ChatConversationTitle.derived(from: "# Changelog\n\nAll notable changes are here"), "Changelog All notable changes are")
+        XCTAssertEqual(ChatConversationTitle.derived(from: "> - quoted list"), "quoted list")
+        XCTAssertEqual(ChatConversationTitle.derived(from: "#swift and 3 - 2"), "#swift and 3 - 2")
+        XCTAssertTrue(ChatConversationTitle.isPlaceholder(ChatConversationTitle.derived(from: "---")))
+    }
+
     // MARK: Titling under a non-English language
 
     @MainActor
