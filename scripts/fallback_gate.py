@@ -82,7 +82,7 @@ def picture() -> str:
 
 
 def ledger(lines: int, start: int = 0) -> str:
-    """Plain, never repeating text: about 24 tokens a line on the packs we ship."""
+    """Plain, never repeating text: about 35 tokens a line on the packs we ship."""
     names = ("Ada", "Bruno", "Chen", "Dara", "Elif", "Farid", "Gita", "Hugo", "Ines", "Jonas")
     goods = ("copper wire", "roof tiles", "seed potatoes", "printer paper", "olive oil", "bicycle chains", "tea")
     return "\n".join(
