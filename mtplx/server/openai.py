@@ -11069,6 +11069,46 @@ async def _iter_sse_data(body_iterator: Any):
             yield "\n".join(data_lines)
 
 
+# The admission's verdicts (``_admission_retry_verdict``) that waiting does not change.
+_ONLY_A_SHORTER_PROMPT_FITS = frozenset(
+    {"never_at_this_limit", "not_without_a_shorter_prompt"}
+)
+
+
+def _anthropic_prompt_too_long(exc: HTTPException) -> HTTPException | None:
+    """A memory refusal that only a shorter prompt can cure, in the words Claude
+    Code acts on, or None when the refusal should go out as it is.
+
+    Claude Code answers HTTP 400 "prompt is too long" by compacting the
+    conversation and carrying on by itself. The same refusal as a 507 it sends
+    again unchanged, ten times over some minutes, and then stops with the error
+    (2.1.355). A refusal that ends when other work does stays a 507: there the
+    retry is right. A refusal inside an open stream needs nothing here, because
+    Claude Code asks again without streaming and that request lands here."""
+
+    detail = exc.detail if isinstance(exc.detail, dict) else {}
+    memory = detail.get("memory")
+    if exc.status_code != 507 or not isinstance(memory, Mapping):
+        return None
+    if (
+        memory.get("retry_when") not in _ONLY_A_SHORTER_PROMPT_FITS
+        and memory.get("action") != "answer_room"
+    ):
+        return None
+    return HTTPException(
+        status_code=400,
+        detail={
+            **detail,
+            "message": (
+                f"prompt is too long: {int(memory.get('prompt_tokens') or 0)} tokens, "
+                "more than this Mac's memory can hold right now. "
+                f"{_http_exception_message(exc)}"
+            ),
+            "code": "context_length_exceeded",
+        },
+    )
+
+
 async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
     message_id = "msg_" + uuid.uuid4().hex
     next_block_index = 0
@@ -74286,7 +74326,13 @@ def create_app(state: ServerState) -> FastAPI:
             defer_tools=_served_template_lists_tools_as_json_lines(state),
         )
         chat_request.stream = bool(request.stream)
-        response = await chat_completions(raw_request, chat_request)
+        try:
+            response = await chat_completions(raw_request, chat_request)
+        except HTTPException as exc:
+            too_long = _anthropic_prompt_too_long(exc)
+            if too_long is None:
+                raise
+            raise too_long from exc
         passthrough_headers = _reply_headers(
             response.headers.get(PRIORITY_WARNING_HEADER)
             if isinstance(response, (JSONResponse, StreamingResponse))
