@@ -308,7 +308,7 @@ def _install_qwen4_moe_grouped_verify(
         "off",
     }:
         return None
-    from .kernels import moe_grouped_verify
+    from .kernels import moe_grouped_verify, rotated_rows
 
     text_m = getattr(runtime.model, "language_model", runtime.model)
     moe_layers_m = _qwen4_moe_layers(runtime)
@@ -375,6 +375,7 @@ def _install_qwen4_moe_grouped_verify(
                     ext_report
                 )
         else:
+            rotated_rows.race([layer.mlp for layer in moe_layers_m], target_rows, proofs)  # M1 and M2 only
             coalesced_report = moe_grouped_verify.install(
                 moe_layers_m,
                 rows=target_rows,

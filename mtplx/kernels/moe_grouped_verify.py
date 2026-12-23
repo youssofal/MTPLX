@@ -80,7 +80,7 @@ import mlx.nn as nn
 
 from mtplx import nax_detect
 from mtplx.engine import builder as _engine_builder
-from mtplx.kernels import launch_cuts
+from mtplx.kernels import launch_cuts, rotated_rows
 from mtplx.kernels import moe_persistent_m27 as _m27
 from mtplx.kernels import qwen4_m4_stage3 as _stage3_k
 from mtplx.kernels.qwen4_stream_dtype import (
@@ -5664,7 +5664,7 @@ def _grouped_routed_glu_kernel(
     name = f"mtplx_moe_grouped_glu_{tag}_m{m}_h{h}_i{ni}_k{tk}_b{b}g{gs}{mode_tag}{sh_tag}{sp_tag}{st_tag}{ig_tag}" + kernel_suffix(dtype)
     if ig:
         _engine_builder.register_indirect_grid(name, grid_slot, (128, 1, 1))
-    kernel = mx.fast.metal_kernel(
+    kernel = (rotated_rows.kernel if use_h32 and rotated_rows.serves(m) else mx.fast.metal_kernel)(
         name=name,
         input_names=input_names,
         output_names=output_names,
@@ -6388,7 +6388,7 @@ def _folded_route_glu_shared_kernel(
     mode_tag = f"_lm4{'_h32' if use_h32 else ''}{'_sg' if use_signs else ''}{_scale_tag(eff_sd, dtype)}" if is_lut4 else ""
     sp_tag = "_sp" if sp else ""
     st_tag = "_st" if sh else ""
-    kernel = mx.fast.metal_kernel(
+    kernel = (rotated_rows.kernel if use_h32 and rotated_rows.serves(m) else mx.fast.metal_kernel)(
         name=f"mtplx_moe_folded_rglu_{tag}_m{m}_h{h}_i{ni}_e{e}_k{tk}_n{int(norm_topk)}_b{rb}g{rg}{mode_tag}{sh_tag}{sp_tag}{st_tag}" + kernel_suffix(dtype),
         input_names=input_names,
         output_names=output_names,
@@ -7052,7 +7052,7 @@ def _fused_routed_down_shared_kernel(
     mode_tag = f"_lm4{'_h32' if use_h32 else ''}{'_sg' if use_signs else ''}{_scale_tag(eff_sd, dtype)}" if is_lut4 else ""
     st_tag = "_st" if bool(stream_hint) else ""
     sg_tag = f"_rsg{eff_sgs}" if eff_sgs != (5 if tk == 10 else min(tk, 4)) else ""
-    kernel = mx.fast.metal_kernel(
+    kernel = (rotated_rows.kernel if use_h32 and rotated_rows.serves(m) else mx.fast.metal_kernel)(
         name=f"mtplx_moe_fused_down_{tag}_{m_tag}_h{h}_i{ni}_k{tk}_b{rb}g{rg}{mode_tag}{sh_tag}{st_tag}{sg_tag}" + kernel_suffix(dtype),
         input_names=input_names,
         output_names=["output"],
