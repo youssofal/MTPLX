@@ -5458,6 +5458,7 @@ class CompiledVerifyBank:
                 first_output=2 + self._capture_leaf_count(),
             ),
             lead=lead,
+            own_copies=True,
         )
 
     def _generic_native_site(self):
