@@ -1837,6 +1837,8 @@ public final class MTPLXBackendStore: ObservableObject {
             supersededLaunchID = activeLaunchID
             daemonState = .starting
             startupPhase = .launching
+            // The run before this one is over, and so is its red banner.
+            if case .failed = connectionState { connectionState = .idle }
             activeLaunchID = launchID
             let startupHealth: HealthPayload?
             if let attach = pendingAttach, attach.port == configuration.port {

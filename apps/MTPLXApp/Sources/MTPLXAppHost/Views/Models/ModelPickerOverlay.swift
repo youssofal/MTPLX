@@ -260,36 +260,46 @@ struct ModelPickerOverlay: View, Equatable {
                 // One family needs no heading.
                 let showsHeaders = sections.count > 1
                 let flatItems = ModelPickerListItem.flatten(sections, includeHeaders: showsHeaders)
-                ScrollView(.vertical, showsIndicators: rows.count > 4) {
-                    // Only the rows on screen are built: about five of
-                    // thirty. One flat list, each item a single view.
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(flatItems) { item in
-                            switch item {
-                            case .header(let group):
-                                ModelFamilyHeader(
-                                    title: group.title,
-                                    visible: true,
-                                    motionEnabled: motionEnabled
-                                )
-                                .frame(width: popoverWidth, alignment: .leading)
-                            case .row(let entry, let showDivider):
-                                VStack(alignment: .leading, spacing: 0) {
-                                    modelRow(entry.row, visible: true)
-                                    if showDivider {
-                                        sectionDivider(precedesRow: entry.index + 2)
+                // Opens at the model in use, which can be the last of thirty
+                // rows, and stays where the user scrolls it from there on.
+                ScrollViewReader { list in
+                    let openAtModelInUse = {
+                        if let row = ModelPickerListItem.inUse(flatItems) { list.scrollTo(row, anchor: .center) }
+                    }
+                    ScrollView(.vertical, showsIndicators: rows.count > 4) {
+                        // Only the rows on screen are built: about five of
+                        // thirty. One flat list, each item a single view.
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(flatItems) { item in
+                                switch item {
+                                case .header(let group):
+                                    ModelFamilyHeader(
+                                        title: group.title,
+                                        visible: true,
+                                        motionEnabled: motionEnabled
+                                    )
+                                    .frame(width: popoverWidth, alignment: .leading)
+                                case .row(let entry, let showDivider):
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        modelRow(entry.row, visible: true)
+                                        if showDivider {
+                                            sectionDivider(precedesRow: entry.index + 2)
+                                        }
                                     }
                                 }
                             }
                         }
+                        .frame(width: popoverWidth, alignment: .leading)
                     }
-                    .frame(width: popoverWidth, alignment: .leading)
+                    .frame(height: modelListHeight(
+                        rows: rows.count,
+                        headers: showsHeaders ? sections.count : 0,
+                        drafterLines: rows.filter { drafterState(for: $0) != nil }.count
+                    ))
+                    .onAppear(perform: openAtModelInUse)
+                    // The first open can come before the rows do.
+                    .onChange(of: rows.isEmpty) { openAtModelInUse() }
                 }
-                .frame(height: modelListHeight(
-                    rows: rows.count,
-                    headers: showsHeaders ? sections.count : 0,
-                    drafterLines: rows.filter { drafterState(for: $0) != nil }.count
-                ))
                 if !layout.hidden.isEmpty {
                     // The list's footer: a slim band between two hairlines.
                     sectionDivider(precedesRow: rows.count + 1)
@@ -1769,7 +1779,7 @@ struct ModelPickerSection: Identifiable, Equatable {
 /// Flat single-pass list items for `ScrollView > VStack > ForEach`, avoiding
 /// nested `ForEach` sibling tuples that can leave rows blank inside AppKit's
 /// scroll clip view on macOS 27.
-private enum ModelPickerListItem: Identifiable {
+enum ModelPickerListItem: Identifiable {
     case header(ModelPickerFamilyGroup)
     case row(ModelPickerSection.Entry, showDivider: Bool)
 
@@ -1780,6 +1790,13 @@ private enum ModelPickerListItem: Identifiable {
         case .row(let entry, _):
             return "row.\(entry.id)"
         }
+    }
+
+    /// The row of the model in use, where the list opens.
+    static func inUse(_ items: [ModelPickerListItem]) -> String? {
+        items.first { item in
+            if case .row(let entry, _) = item { entry.row.selected } else { false }
+        }?.id
     }
 
     static func flatten(
