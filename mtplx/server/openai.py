@@ -36817,7 +36817,7 @@ class _Qwen4BatchedExecutionDriver:
     ssd_prefetch_timeouts: int = 0
 
     def __init__(self, state: Any, model: Any, lm: Any) -> None:
-        from mtplx.batching.mtp_group_planner import MtpGroupPlanner
+        from mtplx.batching.mtp_group_planner import MtpGroupPlanner, PLAIN_FROM_STREAMS
 
         self.state = state
         self.model = model
@@ -36841,7 +36841,7 @@ class _Qwen4BatchedExecutionDriver:
         self._warmed_mtp_shapes: set[tuple[int, str, int]] = set()
         self.mtp_planner = MtpGroupPlanner(
             model_id=self._planner_model_id(),
-            ar_cutoff_batch=self._default_ar_cutoff_batch(),
+            ar_cutoff_batch=PLAIN_FROM_STREAMS,
         )
         self.ar_batched_steps: int = 0
         self.mtp_batched_steps: int = 0
@@ -40218,37 +40218,6 @@ class _Qwen4BatchedExecutionDriver:
         args = getattr(lm, "args", None)
         mt = getattr(args, "model_type", None)
         return str(mt) if mt else "qwen4"
-
-    def _default_ar_cutoff_batch(self) -> int:
-        """Default native AR batch cutoff: ``B >= 8`` (Q4 experts) or ``B >= 6`` (Q8/higher)."""
-        lm = getattr(self, "lm", None)
-        inner = getattr(lm, "model", None)
-        layers = getattr(inner, "layers", None) or ()
-        for layer in layers:
-            mlp = getattr(layer, "mlp", None)
-            sw = getattr(mlp, "switch_mlp", None)
-            if sw is not None:
-                for proj_name in ("gate_proj", "down_proj", "up_proj"):
-                    proj = getattr(sw, proj_name, None)
-                    bits = getattr(proj, "bits", None)
-                    if isinstance(bits, int) and bits > 0:
-                        return 8 if bits <= 4 else 6
-        qcfg = getattr(getattr(lm, "args", None), "quantization", None)
-        if not isinstance(qcfg, Mapping):
-            rt = getattr(getattr(self, "state", None), "runtime", None)
-            mcfg = getattr(rt, "model_config", None)
-            if isinstance(mcfg, Mapping):
-                qcfg = mcfg.get("quantization")
-        if isinstance(qcfg, Mapping):
-            for key, val in qcfg.items():
-                if "switch_mlp" in str(key) and isinstance(val, Mapping):
-                    bits = val.get("bits")
-                    if isinstance(bits, int) and bits > 0:
-                        return 8 if bits <= 4 else 6
-            top_bits = qcfg.get("bits")
-            if isinstance(top_bits, int) and top_bits > 0:
-                return 8 if top_bits <= 4 else 6
-        return 6
 
     def _unpad_ar_active_cache_locked(self) -> None:
         if not self._active_cache:
@@ -43897,17 +43866,22 @@ class _Qwen4BatchedExecutionDriver:
         slots: Sequence[Any],
         max_k: int,
     ) -> int:
+        from mtplx.batching.mtp_group_planner import GROUP_CHECK_ROWS
+
         if max_k <= 0:
             return 0
         all_greedy = all(self._is_pure_greedy(slot) for slot in slots)
         mode_key = "greedy" if all_greedy else "sampled"
         batch_size = len(slot_states)
-        # Keep B=1..4 speculative MTP/DFlash2 completely untouched (min_depth=1).
-        # At B >= 5, lift min_depth to 0 when native compiled bucketed AR is eligible
-        # so ParkMemory and the Q8/Q4 AR cutoff can switch cleanly to depth=0 W=1.
         skip_probe = 0.45 if (all_greedy and batch_size <= 4) else None
+        # Drafts that fit the group's rows: three each up to four streams, one each up to
+        # eight, then plain rounds. A plain round also costs every stream its draft history,
+        # so below that nothing is written plainly to find out.
+        max_k = min(max_k, max(1, GROUP_CHECK_ROWS // batch_size - 1))
+        plain_from = self.mtp_planner.ar_cutoff_batch
         allow_native_ar = (
-            batch_size >= 5
+            plain_from is not None
+            and batch_size >= plain_from
             and self._can_run_native_batched_ar_locked(slot_states, slots)
         )
         return self.mtp_planner.choose_depth(
