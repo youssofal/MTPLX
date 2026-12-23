@@ -9,6 +9,8 @@ Flash-Next (``qwen4_exp``), Qwen 4 MoE (``qwen4_moe``), and Qwen 4 Dense
 35B-A3B, whose default lane verifies on the generic compiled bank with its
 replay site (``mtplx/engine/sites_qwen35.py``). Dense Qwen 3.5 trunks use the
 same verifier with a separate site for their programs and request counters.
+Mistral 5 Nano uses its own draft and verification replay sites in
+``nemochonk_draft_program.py`` and ``graphbank.py``.
 
 ``status()`` asks the same functions the engine asks before it serves
 (``runtime.mode()``, ``runtime.available()``): MLX and the compiled module
@@ -30,6 +32,7 @@ SERVED_BACKENDS: dict[str, str] = {
     # sites_qwen35.MODEL_TYPE (not imported here: this module loads no MLX).
     "qwen3_5_moe": "Qwen 3.6 35B-A3B",
     "qwen3_5": "Dense Qwen hybrid",
+    "nemochonk": "Mistral 5 Nano",
 }
 
 

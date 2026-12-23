@@ -375,6 +375,82 @@ def test_daemon_parser_live_settings_and_mistral_think_split(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "family,tensor_units,smode,spec,expected",
+    [
+        ("nemochonk", True, True, "auto", "mtp"),
+        ("nemochonk", True, False, "auto", "mtp"),
+        ("nemochonk", False, True, "auto", "block-drafter"),
+        ("nemochonk", True, True, "block-drafter", "block-drafter"),
+        ("nemochonk", False, True, "mtp", "mtp"),
+        ("nemochonk", True, True, "off", "off"),
+        ("qwen4_moe", True, True, "auto", "block-drafter"),
+    ],
+)
+def test_nano_auto_drafter_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    family: str, tensor_units: bool, smode: bool, spec: str, expected: str,
+) -> None:
+    from mtplx import generation, nax_detect
+    from mtplx.server import openai as server
+
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: tensor_units)
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
+    config = {"model_type": family}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    sidecar = tmp_path / "block_drafter"
+    sidecar.mkdir()
+    (sidecar / "config.json").write_text("{}")
+    (sidecar / "model.safetensors").write_bytes(b"fixture")
+    rt = SimpleNamespace(config=config, model_path=tmp_path, mtp_enabled=True)
+    mode = "ar" if spec == "off" else "mtp"
+    args = SimpleNamespace(model=str(tmp_path), speculation=spec, generation_mode=mode)
+    compute = "smode_std" if smode else "lossless"
+    state = SimpleNamespace(args=args, runtime=rt, compute_mode=compute)
+    block = expected == "block-drafter"
+    sampler = generation.SamplerConfig(
+        temperature=1.0, top_p=1.0, top_k=0, min_p=0.005 if family == "nemochonk" else 0.0
+    )
+    decision = generation.resolve_block_drafter_request_lane(
+        rt, speculation_mode=spec, mode=mode, smode_active=smode, sampler=sampler
+    )
+    assert decision.requested_speculation_mode == spec
+    assert decision.active is block
+    assert decision.executed_speculation_mode == ("ar" if spec == "off" else expected)
+    assert decision.fallback_reason is None
+    assert server._postcommit_publishes_trunk_only(state) is block
+
+    # A cached sidecar alone must not change the configured lane in the HUD.
+    rt._mtplx_block_drafter_cache = {sidecar: object()}
+    status = server._build_smode_runtime_payload(state, resolved_mode=compute)
+    assert status["speculation_active"] == expected
+
+
+def test_nano_smode_auto_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mtplx import cli, hf_loader, model_updates, nax_detect
+    from mtplx.commands import public
+
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
+    (tmp_path / "config.json").write_text('{"model_type":"nemochonk"}')
+    args = cli.build_parser().parse_args(["serve", "--model", str(tmp_path), "--s-mode"])
+    assert args.speculation == "auto"
+    receipt = cli._build_cli_runtime_receipt_fields(
+        compute_mode=args.s_mode, model=args.model, speculation=args.speculation,
+    )
+    assert receipt["smode_runtime"]["speculation_active"] == "mtp"
+
+    # No optional download for Auto when Nano's embedded drafter wins.
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("MTPLX_OFFLINE", raising=False)
+    missing = {"available": True, "family": "nemochonk", "installed": False}
+    monkeypatch.setattr(model_updates, "optional_drafter_status", lambda *a, **kw: missing)
+    monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda *a, **kw: pytest.fail("hub query"))
+    result = public._maybe_auto_fetch_optional_drafter(
+        tmp_path, include_smode_only=public._args_smode_active(args), speculation=args.speculation,
+    )
+    assert result is not None and result["attempted"] is False
+
+
 def test_min_p_inheritance_explicit_zero_and_zero_ar_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

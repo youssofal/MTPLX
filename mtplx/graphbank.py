@@ -1916,12 +1916,14 @@ def promote_kv_cache_offsets(
             if entry.tensor_offset_active:
                 cur_off = int(entry._offset_arr.item())
                 needed = cur_off + int(reserve_tokens)
-                if needed > entry.capacity:
+                limit = entry.verify_limit or entry.capacity
+                if needed > limit:
                     entry._offset = cur_off
                     if entry.idx_k_cache is not None:
                         entry.idx_offset = cur_off
-                    target_cap = max(needed, entry.capacity * 2, entry.step)
+                    target_cap = max(needed, limit * 2, entry.step)
                     entry.ensure_capacity(target_cap)
+                    entry.verify_limit = None
                     entry._offset_arr = mx.array(cur_off, dtype=mx.int32)
             else:
                 cur_off = int(entry.offset)
@@ -1931,7 +1933,17 @@ def promote_kv_cache_offsets(
                     else int(reserve_tokens)
                 )
                 needed = max(cur_off + grant, entry.capacity, entry.step)
-                entry.promote_tensor_offset(needed)
+                # Reuse the warm verify shape across short prompts. Dense DSA
+                # chooses splits by rows // 64, then partitions only live rows.
+                # Pad within that class and keep the original growth boundary.
+                rows = needed
+                if (
+                    initial_reserve_tokens is not None
+                    and entry.capacity < needed < entry.dense_limit
+                ):
+                    rows = min((needed // 64 + 1) * 64 - 1, entry.dense_limit)
+                entry.promote_tensor_offset(rows)
+                entry.verify_limit = needed if rows > needed else None
                 promoted += 1
             continue
         if isinstance(entry, TensorOffsetKVCache):
@@ -7008,6 +7020,15 @@ class CompiledVerifyBank:
         self._exception_failures = 0
         t_unpack = time.perf_counter()
         self.stats["compiled_calls"] += 1
+        if (native is None or not native.native) and getattr(self.runtime, "backend_id", None) == "nemochonk":
+            # Only compiled MLX calls reach this branch. Eager retries have
+            # already returned via _fallback. Record dimensions, never inputs.
+            reason = native.reason if native is not None else getattr(self._native_site, "last_decline", None)
+            rows = next((cache[i].capacity for i, kind, _ in self._spec or ()
+                         if kind == VERIFY_SPEC_KIND_NEMOCHONK_DSA), None)
+            misses = self.stats.setdefault("nemochonk_compiled_misses", {})
+            label = f"m{length}:rows{rows}:{reason or 'not_offered'}"
+            misses[label] = misses.get(label, 0) + 1
         from .kernels import launch_cuts
         if launch_cuts.counts_hybrid(self.runtime):
             layouts = (self._program_hosts.get(key) or {}).get("cut_routes", {})

@@ -98,6 +98,54 @@ final class ModelPackIntegrityTests: XCTestCase {
         return (shard1URL, shard2URL)
     }
 
+    func testLinkedMistralSnapshotKeepsItsRepoAndChecksConsolidatedWeights() throws {
+        let root = temporaryDirectory()
+        let models = root.appendingPathComponent("models")
+        let hub = root.appendingPathComponent("hub")
+        let name = "NemoChonk-Nano-95B-A7B-Preview"
+        let raw = hub.appendingPathComponent("models--mistralai--\(name)/snapshots/abc123def")
+        let fm = FileManager.default
+        try fm.createDirectory(at: models, withIntermediateDirectories: true)
+        try fm.createDirectory(at: raw, withIntermediateDirectories: true)
+        let link = models.appendingPathComponent("Youssofal--NemoChonk-Nano-95B-A7B-MTPLX-Optimized-Quality")
+        try fm.createSymbolicLink(at: link, withDestinationURL: raw)
+        let params = raw.appendingPathComponent("params.json")
+        try Data(#"{"gdp":{},"dsa":{},"hybrid_layer_pattern":"M-*"}"#.utf8).write(to: params)
+        try Data("{}".utf8).write(to: raw.appendingPathComponent("tekken.json"))
+        let index = "consolidated.safetensors.index.json"
+        let shard = raw.appendingPathComponent("consolidated-00001-of-00001.safetensors")
+        try JSONSerialization.data(withJSONObject: ["weight_map": ["w": shard.lastPathComponent]])
+            .write(to: raw.appendingPathComponent(index))
+        try makeSafetensorsData(tensors: [("w", "BF16", [1], 2)]).write(to: shard)
+
+        let library = ModelLibrary(
+            primaryDirectory: models.path, additionalDirectories: [hub.path], includeHuggingFaceCache: false
+        )
+        let path = ModelLibrary.canonicalURL(for: raw.path).path
+        let repo = "mistralai/\(name)"
+        XCTAssertEqual(library.discoverCompleteModels(), [.init(path: path, reference: repo, displayName: name)])
+        XCTAssertEqual(ModelLibrary.listedPackName(atFolder: link.path), name)
+        var selected = try XCTUnwrap(MTPLXModelOption.localFolderModel(path: path))
+        XCTAssertEqual(selected.displayName, name)
+        selected.displayName = raw.lastPathComponent
+        let rows = MTPLXModelOption.pickerCatalog(customModels: [selected], currentModel: path, modelLibrary: library)
+        XCTAssertEqual(rows.filter { $0.matches(path) }.map(\.displayName), [name])
+        let report = MTPLXModelOption.verifyPackIntegrity(at: path, expectedRepoID: repo)
+        XCTAssertTrue(report.isValid, "\(report.issues)")
+        XCTAssertEqual(report.checkedWeightShards, 1)
+        let branded = MTPLXModelOption.verifyPackIntegrity(
+            at: path, expectedRepoID: "Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality"
+        )
+        XCTAssertTrue(branded.issues.contains { $0.kind == .identityMismatch })
+
+        try makeSafetensorsData(tensors: [("other", "BF16", [1], 2)]).write(to: shard)
+        let broken = MTPLXModelOption.verifyPackIntegrity(at: path)
+        XCTAssertTrue(broken.issues.contains { $0.kind == .corruptSafetensors })
+        XCTAssertEqual(Set(broken.repairableRelativeFiles), [shard.lastPathComponent, index])
+        try fm.removeItem(at: shard)
+        XCTAssertEqual(selected.localBrokenInstallReport(in: library)?.repairableRelativeFiles, [shard.lastPathComponent])
+    }
+
     func testHealthyShardedPackPassesIntegrityVerification() throws {
         let pack = temporaryDirectory().appendingPathComponent("Example--Healthy", isDirectory: true)
         _ = try makeHealthyShardedPack(at: pack, includeDrafter: true)

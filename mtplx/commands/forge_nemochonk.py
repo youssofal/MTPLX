@@ -6,7 +6,7 @@ forge RAM strictly below 4 GB and enforcing Law 1 (276-tensor Pixtral vision)
 and disk-space safety (>= 60 GiB free floor):
 
 - ``optimized-quality`` (63.29 GB BF16, plus FP16 M1-M2 sibling):
-  Zero-copy symlink of exact unchanged publisher shards (47.92 GB base MXFP4
+  Copy-on-write clone of unchanged publisher shards on APFS (47.92 GB base MXFP4
   experts + 1.88 GB built-in d=3 MTP + 3.34 GB 276-tensor BF16 Pixtral vision
   + 10.15 GB BF16/FP32 text trunk), plus optional DFlash2 sidecar linkage.
 - ``optimized-speed`` (~59.3 GB BF16 / FP16 sibling):
@@ -42,6 +42,7 @@ from pathlib import Path
 import re
 import shutil
 import struct
+import sys
 from tempfile import TemporaryDirectory
 import time
 from typing import Any, Literal
@@ -821,12 +822,13 @@ def _estimate_disk_requirements(
 ) -> tuple[int, int, int, int]:
     """Compute ``(staged_physical_output, peak_spool, metadata, required_total)`` bytes.
 
-    Zero-copy symlinked ``optimized-quality`` BF16 excludes symlinked weight
-    shards from physical output and spool. Physical writes simulate the exact
+    APFS-cloned ``optimized-quality`` BF16 excludes shared weight blocks from
+    physical output and spool. A regular copy gets a separate space check.
+    Physical writes simulate the exact
     per-shard spool flush boundary (``SHARD_TARGET_BYTES``) so peak temp space
     matches runtime execution.
     """
-    is_zero_copy_symlink = recipe == "optimized-quality" and precision == "bf16"
+    clone_shards = recipe == "optimized-quality" and precision == "bf16"
     sidecar_bytes = 0
     for name in _NON_WEIGHT_SIDECAR_NAMES:
         candidate = source_dir / name
@@ -846,13 +848,13 @@ def _estimate_disk_requirements(
             break
     emitted_tensors = sum(1 for act in actions if act.action != "drop_consumed_qscale")
     header_overhead = (
-        0 if is_zero_copy_symlink else emitted_tensors * _PER_TENSOR_HEADER_OVERHEAD_BYTES
+        0 if clone_shards else emitted_tensors * _PER_TENSOR_HEADER_OVERHEAD_BYTES
     )
     metadata_bytes = sidecar_bytes + max(index_bytes, header_overhead) + _METADATA_SAFETY_MARGIN_BYTES
 
     staged_physical_output_bytes = 0
     peak_spool_bytes = 0
-    if not is_zero_copy_symlink:
+    if not clone_shards:
         cur_shard_bytes = 0
         cur_shard_spool = 0
         for act in actions:
@@ -1201,12 +1203,18 @@ def _write_safetensors_shard(
             tmp.unlink()
 
 
-def _link_or_copy(src: Path, dst: Path, *, prefer_symlink: bool = True) -> None:
+def _stage_reference_shard(src: Path, dst: Path, *, min_free_bytes: int) -> None:
+    """Keep indexed files inside the pack, even when the source is an HF blob link."""
+    src = src.resolve(strict=True)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if prefer_symlink:
-        os.symlink(src.resolve(), dst)
-    else:
-        shutil.copy2(src, dst)
+    if sys.platform == "darwin":
+        import ctypes
+
+        # clonefile never silently falls back to a full copy on another volume.
+        if ctypes.CDLL(None).clonefile(os.fsencode(src), os.fsencode(dst), 0) == 0:
+            return
+    check_disk_space_floor(dst.parent, min_free_bytes=min_free_bytes + src.stat().st_size)
+    shutil.copy2(src, dst)
 
 
 def _build_normalized_config(
@@ -1387,11 +1395,11 @@ def forge_nemochonk_pack(
             else None
         )
 
-        # Optimized-Quality BF16: zero-copy symlink of exact unchanged publisher shards.
+        # Optimized-Quality BF16 keeps the exact publisher bytes.
         if plan.recipe == "optimized-quality" and plan.precision == "bf16":
             shards = sorted(set(weight_map.values()))
             for shard in shards:
-                _link_or_copy(src / shard, staged / shard, prefer_symlink=True)
+                _stage_reference_shard(src / shard, staged / shard, min_free_bytes=min_free_disk_bytes)
             out_weight_map = dict(weight_map)
             for idx_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
                 if (src / idx_name).is_file():

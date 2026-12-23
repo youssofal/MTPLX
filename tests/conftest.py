@@ -98,6 +98,9 @@ _SUITE_VARIABLES = frozenset(
         # These select the executable under test and the directory that owns
         # its proof artifacts. Neither asks a kernel to serve.
         "MTPLX_NATIVE_ENGINE_MODULE",
+        # The safety kit already holds the process-wide GPU lock. Clearing
+        # its ownership marker deadlocks re-entrant Metal test fixtures.
+        "MTPLX_GPU_LOCK_HELD",
         "MTPLX_KERNEL_PROOF_DIR",
         "MTPLX_RUN_LONG_CONTEXT_QA",
         "MTPLX_RUN_COMPACT_LAW",

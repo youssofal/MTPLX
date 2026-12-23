@@ -1004,6 +1004,11 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return nil
     }
 
+    static func expectedCatalogPack(for repoID: String) -> MTPLXModelOption? {
+        officialCatalog.first { $0.nameMatches(repoID) }
+            ?? nemochonkCatalog.first { normalized($0.hfModelID) == normalized(repoID) }
+    }
+
     /// Verify that `directory` contains a fully-downloaded MTPLX
     /// model. The contract mirrors the daemon's
     /// `REQUIRED_MTPLX_MODEL_FILES` check plus trunk-shard, MTP sidecar,
@@ -1033,15 +1038,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             sourceMarker: sourceMarker
         )
 
-        let expectedOfficial: MTPLXModelOption?
-        if let effectiveRepoID {
-            expectedOfficial = Self.officialCatalog.first { $0.nameMatches(effectiveRepoID) }
-                ?? Self.nemochonkCatalog.first {
-                    Self.normalized($0.hfModelID) == Self.normalized(effectiveRepoID)
-                }
-        } else {
-            expectedOfficial = nil
-        }
+        let expectedOfficial = effectiveRepoID.flatMap(Self.expectedCatalogPack(for:))
 
         if let expectedOfficial, expectedOfficial.packIdentityProblem(at: directory) != nil {
             return false
@@ -1469,23 +1466,19 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             && (obj["hybrid_layer_pattern"] is String || obj["residual"] is [String: Any])
     }
 
+    static func checkpointConfigName(at url: URL) -> String {
+        if !Self.pathEntryExists(at: url.appendingPathComponent("config.json")),
+           Self.pathEntryExists(at: url.appendingPathComponent("consolidated.safetensors.index.json")) {
+            return "params.json"
+        }
+        return "config.json"
+    }
+
     static func hasValidCheckpointConfig(at url: URL) -> Bool {
-        let configURL = url.appendingPathComponent("config.json")
-        if Self.isNonEmptyRegularFile(at: configURL),
-           Self.readJSONObject(at: configURL.path) != nil
-        {
-            return true
-        }
-        let paramsURL = url.appendingPathComponent("params.json")
-        let consolidatedIndexURL = url.appendingPathComponent("consolidated.safetensors.index.json")
-        if Self.isNonEmptyRegularFile(at: paramsURL),
-           Self.isNonEmptyRegularFile(at: consolidatedIndexURL),
-           let params = Self.readJSONObject(at: paramsURL.path),
-           Self.isValidMistralParamsConfig(params)
-        {
-            return true
-        }
-        return false
+        let name = Self.checkpointConfigName(at: url)
+        guard let config = Self.validJSONObject(at: url.appendingPathComponent(name)) else { return false }
+        return name == "config.json" || (Self.isValidMistralParamsConfig(config)
+            && Self.isNonEmptyRegularFile(at: url.appendingPathComponent("consolidated.safetensors.index.json")))
     }
 
     static func indexContainsEmbeddedMTP(at url: URL) -> Bool {
@@ -3035,12 +3028,14 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             localCandidates: [
                 "~/.mtplx/models/Youssofal--Mistral-5-Nano-MTPLX-Bare-Speed",
                 "~/.mtplx/models/Mistral-5-Nano-MTPLX-Bare-Speed",
+                "~/.mtplx/models/Youssofal--NemoChonk-Nano-95B-A7B-MTPLX-Bare-Speed",
             ],
             aliases: [
                 "mtplx-mistral5-nano-bare-speed",
                 "Mistral 5 Nano Bare Speed",
                 "Mistral-5-Nano-MTPLX-Bare-Speed",
                 "nemochonk-nano-bare-speed",
+                "Youssofal/NemoChonk-Nano-95B-A7B-MTPLX-Bare-Speed",
             ],
             sizeBytes: 56_500_000_000,
             peakMemoryGiB: 56.0,
@@ -3060,12 +3055,14 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             localCandidates: [
                 "~/.mtplx/models/Youssofal--Mistral-5-Nano-MTPLX-Optimized-Speed",
                 "~/.mtplx/models/Mistral-5-Nano-MTPLX-Optimized-Speed",
+                "~/.mtplx/models/Youssofal--NemoChonk-Nano-95B-A7B-MTPLX-Optimized-Speed",
             ],
             aliases: [
                 "mtplx-mistral5-nano-optimized-speed",
                 "Mistral 5 Nano Optimized Speed",
                 "Mistral-5-Nano-MTPLX-Optimized-Speed",
                 "nemochonk-nano-optimized-speed",
+                "Youssofal/NemoChonk-Nano-95B-A7B-MTPLX-Optimized-Speed",
             ],
             sizeBytes: 59_300_000_000,
             peakMemoryGiB: 60.0,
@@ -3085,6 +3082,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             localCandidates: [
                 "~/.mtplx/models/Youssofal--Mistral-5-Nano-MTPLX-Optimized-Quality",
                 "~/.mtplx/models/Mistral-5-Nano-MTPLX-Optimized-Quality",
+                "~/.mtplx/models/Youssofal--NemoChonk-Nano-95B-A7B-MTPLX-Optimized-Quality",
             ],
             aliases: [
                 "mtplx-mistral5-nano-optimized-quality",
@@ -3092,6 +3090,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Mistral 5 Nano",
                 "Mistral-5-Nano-MTPLX-Optimized-Quality",
                 "nemochonk-nano-optimized-quality",
+                "Youssofal/NemoChonk-Nano-95B-A7B-MTPLX-Optimized-Quality",
                 "NemoChonk-Nano-95B-A7B-Preview",
             ],
             sizeBytes: 63_329_304_222,
@@ -3198,7 +3197,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         in library: ModelLibrary = .default
     ) -> MTPLXModelOption? {
         let target = ModelLibrary.canonicalURL(for: folder).path
-        return officialCatalog.first { option in
+        return allCatalogModels.first { option in
             let named = option.hfModelID.replacingOccurrences(of: "/", with: "--")
             let locations = library.directories.map { $0.appendingPathComponent(named, isDirectory: true).path }
                 + option.localCandidates
@@ -3236,13 +3235,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         // each other by name, so two builds keep two rows; only the same
         // install found under two library roots (same folder name, same
         // declared name) shares one row, first root first.
-        var listedInstalls: [String: Int] = [:]
+        // A catalog alias can point at an unstamped snapshot the user also chose by path.
+        var listedInstalls: [String: [Int]] = [:]
         for (index, row) in rows.enumerated() {
             for candidate in row.localCandidates {
                 let path = ModelLibrary.canonicalURL(for: expand(candidate)).path
-                if listedInstalls[path] == nil {
-                    listedInstalls[path] = index
-                }
+                listedInstalls[path, default: []].append(index)
             }
         }
         var discoveredRows: [String: Int] = [:]
@@ -3251,14 +3249,20 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         // (as not connected) while its drive is unplugged.
         ModelFolderIndex.record(library: modelLibrary, discovered: discovered)
         for local in discovered {
-            let listedIndex = listedInstalls[local.path].flatMap { index in
-                rows[index].packIdentityProblem(at: local.path) == nil ? index : nil
+            let listedIndex = listedInstalls[local.path]?.first {
+                rows[$0].packIdentityProblem(at: local.path) == nil
             }
             if let index = listedIndex ?? rows.indices.first(where: {
                 !rows[$0].id.hasPrefix("local:")
                     && rows[$0].matches(local.reference)
                     && rows[$0].packIdentityProblem(at: local.path) == nil
             }) {
+                // Older saved local rows used the snapshot revision as their default label.
+                if rows[index].isLocalFolder, rows[index].displayName == (local.path as NSString).lastPathComponent,
+                   Self.hfCacheRepoID(fromPath: local.path) != nil {
+                    rows[index].displayName = local.displayName
+                    rows[index].shortName = local.displayName
+                }
                 rows[index].localCandidates = insertLibraryPath(
                     local.path,
                     to: rows[index].localCandidates,
@@ -3266,7 +3270,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 )
                 continue
             }
-            if var official = officialCatalog.first(where: {
+            if var official = allCatalogModels.first(where: {
                 $0.matches(local.reference) && $0.packIdentityProblem(at: local.path) == nil
             }) {
                 official.localCandidates = insertLibraryPath(
@@ -3344,7 +3348,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             }
         }
         if includeInstalledOverrides {
-            for option in officialCatalog where option.isInstalled {
+            for option in allCatalogModels where option.isInstalled {
                 if option.recommendedFor.isEmpty,
                    currentModel.map({ !option.matches($0) }) ?? true {
                     continue
@@ -3353,7 +3357,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             }
         }
         if let currentModel {
-            for option in officialCatalog where option.matches(currentModel) {
+            for option in allCatalogModels where option.matches(currentModel) {
                 appendUnique(option, to: &rows)
             }
         }
@@ -3658,7 +3662,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if folder != typed {
             aliases.append(folder)
         }
-        let displayName = ModelLibrary.packDisplayName(in: URL(fileURLWithPath: folder)) ?? name
+        let displayName = ModelLibrary.packDisplayName(in: URL(fileURLWithPath: folder))
+            ?? Self.hfCacheRepoID(fromPath: folder)?.split(separator: "/").last.map(String.init)
+            ?? name
         return MTPLXModelOption(
             id: "local-\(safeID)",
             displayName: displayName,
@@ -3786,6 +3792,10 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if let custom = customModels.first(where: { $0.matches(model) }),
            !custom.isLocalFolder
         {
+            // Earlier builds saved a Nano install as a custom repo named after its folder.
+            if let pack = nemochonkCatalog.first(where: { $0.matches(custom.hfModelID) && $0.matches(model) }) {
+                return pack.displayName
+            }
             return custom.displayName
         }
         return displayName(for: model)

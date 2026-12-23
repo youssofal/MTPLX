@@ -34,6 +34,7 @@ def test_served_backends_includes_qwen4_moe_and_qwen4(monkeypatch: pytest.Monkey
         "qwen4",
         "qwen3_5_moe",
         "qwen3_5",
+        "nemochonk",
     ]
     assert list(coverage.SERVED_BACKENDS) == expected
     assert "qwen4_moe" in coverage.SERVED_BACKENDS

@@ -3681,6 +3681,7 @@ class _DecodeTrace:
         mtp_cache_policy: str,
         trace_label: str | None,
         trace_metadata: dict[str, Any] | None,
+        dispatch_before: Mapping[str, Any] | None = None,
     ) -> None:
         trace_path = os.environ.get("MTPLX_DECODE_TRACE_JSONL")
         self.enabled = bool(trace_path)
@@ -3703,6 +3704,7 @@ class _DecodeTrace:
         self.started_s = time.perf_counter()
         self.last_emit_s = self.started_s
         self.live_sink = _LIVE_DECODE_SINK
+        self.dispatch_before = dispatch_before
         self._last_live_s = 0.0
         self.bucket_index = 0
         self.last_totals: dict[str, Any] = {
@@ -3794,12 +3796,29 @@ class _DecodeTrace:
             return [(float(item) - float(prev)) for item, prev in zip(value, previous)]
         return value - previous
 
+    def _live_dispatch_counts(self) -> dict[str, int]:
+        """Read host replay counters against the same baseline as the receipt."""
+        if not self.dispatch_before:
+            return {}
+        try:
+            from .engine import sites
+
+            delta = sites.delta_dispatch_totals(self.dispatch_before)
+            return {
+                key: delta[key]
+                for key in ("native_program_launches", "native_command_buffers")
+                if delta.get(key)
+            }
+        except Exception:
+            # Missing dispatch telemetry must not disarm the live sink.
+            return {}
+
     def maybe_emit(
         self,
         *,
         force: bool,
         final: bool,
-        totals: dict[str, Any],
+        totals: dict[str, Any] | Callable[[], dict[str, Any]],
         cache: Any,
         mtp_cache: Any,
         mtp_history_materialize_every: int,
@@ -3811,9 +3830,22 @@ class _DecodeTrace:
             if force or final or now_live - self._last_live_s >= 1.0:
                 self._last_live_s = now_live
                 try:
+                    # Copy the depth arrays only when a consumer is due.
+                    if callable(totals):
+                        totals = totals()
                     sink(
                         {
+                            "engine_sample_ts": time.time(),
                             "generated_tokens": totals.get("generated_tokens"),
+                            **self._live_dispatch_counts(),
+                            **{
+                                key: totals[key]
+                                for key in (
+                                    "lookup_rounds", "lookup_accepted_tokens",
+                                    "draft_native_rounds", "verify_native_rounds",
+                                )
+                                if key in totals
+                            },
                             "accepted_by_depth": list(
                                 totals.get("accepted_by_depth") or []
                             ),
@@ -3852,6 +3884,8 @@ class _DecodeTrace:
         now = time.perf_counter()
         if not force and now - self.last_emit_s < self.interval_s:
             return
+        if callable(totals):
+            totals = totals()
         elapsed_s = max(0.0, now - self.last_emit_s)
         generated_delta = int(self._delta(totals, "generated_tokens"))
         drafted_by_depth_delta = [
@@ -15715,6 +15749,18 @@ def _default_lossless_block_drafter_family(rt: Any) -> bool:
     return _default_lossless_block_drafter_family_name(rt) is not None
 
 
+def _block_drafter_requested(rt: Any, spec: str, *, smode_active: bool) -> bool:
+    if spec != "auto":
+        return spec == "block-drafter"
+
+    from .nax_detect import auto_prefers_embedded_mtp, lossless_default_dflash2_eligible
+
+    family = _default_lossless_block_drafter_family_name(rt)
+    if smode_active:
+        return not auto_prefers_embedded_mtp(family)
+    return family is not None and lossless_default_dflash2_eligible(family)
+
+
 def block_drafter_default_lane_active(
     rt: Any,
     *,
@@ -15734,17 +15780,8 @@ def block_drafter_default_lane_active(
     if getattr(rt, "backend_id", None) in {"inkling2_loop", "gemma4_assistant"}:
         return False
     resolved_spec = _resolve_speculation_mode(rt, speculation_mode)
-    if resolved_spec in ("off", "mtp"):
+    if not _block_drafter_requested(rt, resolved_spec, smode_active=smode_active):
         return False
-    if resolved_spec == "auto" and not smode_active:
-        from .nax_detect import lossless_default_dflash2_eligible
-
-        bd_family = _default_lossless_block_drafter_family_name(rt)
-        if not (
-            bd_family is not None
-            and lossless_default_dflash2_eligible(bd_family)
-        ):
-            return False
     try:
         from .block_draft import resolve_block_drafter_path
         from .block_draft.serve_loop import is_block_drafter_disabled_by_env
@@ -15810,28 +15847,12 @@ def resolve_block_drafter_request_lane(
             requested_speculation_mode=resolved_spec,
             executed_speculation_mode=fallback_mode,
         )
-    if resolved_spec in ("off", "mtp"):
+    if not _block_drafter_requested(rt, resolved_spec, smode_active=smode_active):
         return BlockDrafterLaneDecision(
             active=False,
             requested_speculation_mode=resolved_spec,
             executed_speculation_mode=fallback_mode,
         )
-
-    lossless_auto_bd = False
-    if resolved_spec == "auto" and not smode_active:
-        from .nax_detect import lossless_default_dflash2_eligible
-
-        bd_family = _default_lossless_block_drafter_family_name(rt)
-        if not (
-            bd_family is not None
-            and lossless_default_dflash2_eligible(bd_family)
-        ):
-            return BlockDrafterLaneDecision(
-                active=False,
-                requested_speculation_mode=resolved_spec,
-                executed_speculation_mode=fallback_mode,
-            )
-        lossless_auto_bd = True
 
     explicit_bd = resolved_spec == "block-drafter"
     _bd_cache = getattr(rt, "_mtplx_block_drafter_cache", None)
@@ -15839,11 +15860,7 @@ def resolve_block_drafter_request_lane(
         isinstance(_bd_cache, Mapping)
         and any(v is not None for v in _bd_cache.values())
     )
-    auto_bd_loaded = (
-        resolved_spec == "auto"
-        and (smode_active or lossless_auto_bd)
-        and _has_loaded_bd
-    )
+    auto_bd_loaded = resolved_spec == "auto" and _has_loaded_bd
 
     def _bypass(
         reason: str,
@@ -17686,6 +17703,7 @@ def generate_ar(
         mtp_cache_policy="none",
         trace_label=trace_label,
         trace_metadata={**(trace_metadata or {}), "generation_mode": "ar"},
+        dispatch_before=_ar_dispatch_before,
     )
 
     def trace_totals() -> dict[str, Any]:
@@ -17746,7 +17764,7 @@ def generate_ar(
         trace.maybe_emit(
             force=force,
             final=final,
-            totals=trace_totals(),
+            totals=trace_totals,
             cache=cache,
             mtp_cache=None,
             mtp_history_materialize_every=0,
@@ -20624,6 +20642,7 @@ def generate_mtpk(
         mtp_cache_policy=mtp_cache_policy,
         trace_label=trace_label,
         trace_metadata=trace_extra_metadata,
+        dispatch_before=_mtp_dispatch_before,
     )
     trace_current_mtp_cache = mtp_history_cache
 
@@ -21257,6 +21276,10 @@ def generate_mtpk(
     def trace_totals() -> dict[str, Any]:
         return {
             "generated_tokens": len(tokens),
+            "lookup_rounds": _lc_rounds,
+            "lookup_accepted_tokens": _lc_accepted,
+            "draft_native_rounds": _draft_native_rounds,
+            "verify_native_rounds": _round_coverage.native_rounds,
             "accepted_drafts": accepted,
             "rejected_drafts": rejected,
             "drafted_tokens": drafted,
@@ -21343,7 +21366,7 @@ def generate_mtpk(
         trace.maybe_emit(
             force=force,
             final=final,
-            totals=trace_totals(),
+            totals=trace_totals,
             cache=cache,
             mtp_cache=trace_current_mtp_cache,
             mtp_history_materialize_every=mtp_history_materialize_every,
@@ -23157,6 +23180,7 @@ def generate_mtpk(
                     ccopy_disabled_reason = "no_per_position_commit"
                     event["context_copy"] = {"disabled": "no_per_position_commit"}
                     emit_round(event)
+                    emit_trace()
                     continue
                 _cc_round_pos = len(tokens)
                 _cc_acc = _cc_block[:_cc_nacc]
@@ -23243,6 +23267,7 @@ def generate_mtpk(
                 )
                 emit_round(event)
                 emit_new_tokens()
+                emit_trace()
                 if _cc_finished:
                     break
                 if _thermal_pacing_fn is not None:
@@ -23502,6 +23527,7 @@ def generate_mtpk(
                     ccopy_disabled_reason = "no_per_position_commit"
                     event["context_copy"] = {"disabled": "no_per_position_commit"}
                     emit_round(event)
+                    emit_trace()
                     continue
                 _cb_round_pos = len(tokens)
                 _cb_acc = _cb_block[:_cb_nacc]
@@ -23576,6 +23602,7 @@ def generate_mtpk(
                 )
                 emit_round(event)
                 emit_new_tokens()
+                emit_trace()
                 if _cb_finished:
                     break
                 if _thermal_pacing_fn is not None:
@@ -24109,6 +24136,7 @@ def generate_mtpk(
                         _lc_disabled_reason = "no_per_position_commit"
                         event["v3_lookup_chain"] = {"disabled": "no_per_position_commit"}
                         emit_round(event)
+                        emit_trace()
                         continue
                     tokens.extend(_lc_acc)
                     _lc_finished = _lc_stop_idx is not None
@@ -24185,6 +24213,7 @@ def generate_mtpk(
                     hidden = _lc_hidden[:, _lc_m - 1 : _lc_m, :]
                     emit_round(event)
                     emit_new_tokens()
+                    emit_trace()
                     if _lc_finished:
                         break
                     if _thermal_pacing_fn is not None:

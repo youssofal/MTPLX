@@ -1257,6 +1257,7 @@ def nemochonk_smode_levers(
     (0 B savings, negative Net Value). Instead, Nano's S-Mode unlocks:
     - dense-trunk Q4 / NVFP4 verify packs (GDP + DSA + shared + dense + latent),
     - Q8 ``output.weight`` overlay (262K vocab head),
+    - full-vocabulary Q4 verify on the rotated Bare-Speed head, without repacking,
     - M5 NAX dense W4A8 prefill (when ``TENSOR_UNIT_GPU`` is present).
     GDP Householder recurrent state remains FP32 (never compressed to BF16).
     """
@@ -1266,6 +1267,7 @@ def nemochonk_smode_levers(
             "qsa_kv_int8": False,
             "dense_trunk_verify_packs": None,
             "q8_output_weight": False,
+            "verify_affine_head": False,
             "nax_dense_w4a8_prefill": False,
             "gdp_state_dtype": "float32",
         }
@@ -1292,6 +1294,10 @@ def nemochonk_smode_levers(
         "qsa_kv_int8": False,
         "dense_trunk_verify_packs": dense_packs,
         "q8_output_weight": q8_output,
+        "verify_affine_head": (
+            TENSOR_UNIT_GPU in have and q8_output
+            and not _env_explicit_off(source, "MTPLX_NAX_VERIFY_QMM")
+        ),
         "nax_dense_w4a8_prefill": nax_w4a8,
         "gdp_state_dtype": "float32",
     }

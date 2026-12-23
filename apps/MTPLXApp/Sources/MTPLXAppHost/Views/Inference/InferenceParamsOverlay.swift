@@ -73,8 +73,7 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
     let hasOptionalDrafter: Bool
     /// Daemon-reported S-Mode support flag when running.
     let healthSModeSupported: Bool?
-    /// False only with no engine up (stopped or crashed): a restart-required
-    /// choice then has nothing to restart and applies as it is picked.
+    /// A stopped, stopping or crashed engine needs no restart to apply a pick.
     let engineUp: Bool
     let cooling: CoolingTierReadout
     /// Set while the block drafter owns drafting, in Default mode or S-Mode.
@@ -97,7 +96,7 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
         hasOptionalDrafter = backend.configuredModelHasOptionalDrafter
         healthSModeSupported = backend.health?.effectiveSModeRuntime?.smodeSupported
         let state = backend.daemonState.kind
-        engineUp = state != .stopped && state != .crashed
+        engineUp = backend.daemonState.modelControlsRequireRestart
         cooling = CoolingTierReadout(backend: backend)
         blockDrafter = state == .running || state == .warming
             ? BlockDrafterReadout(health: backend.health, settings: backend.settings, latest: backend.latest)
@@ -174,6 +173,7 @@ struct InferenceParamsOverlay: View, Equatable {
     // Compute mode draft - restart required (daemon `--s-mode`). Staged by
     // the dial and committed through the Apply bar.
     @State private var computeMode: MTPLXComputeMode = .lossless
+    @State private var confirmModeChange = false
     /// Highlight the quiet inline notice after the user taps S-Mode on an
     /// unsupported model.
     @State private var sModeUnavailableTapped: Bool = false
@@ -188,7 +188,6 @@ struct InferenceParamsOverlay: View, Equatable {
     @State private var coolingTier: MTPLXFanMode = .smart
     @State private var coolingPending = false
     @State private var coolingSpinnerVisible = false
-    @State private var suppressSelfSeed = false
 
     // Prefill draft - live-mutable per request. Commits on slider
     // release (live settings + persisted config) like temperature, so
@@ -265,17 +264,24 @@ struct InferenceParamsOverlay: View, Equatable {
                     try? await backend.refreshLiveSettingsFromDaemon(persist: true)
                 }
             } else {
+                if computeModeDirty, !applying, backend.daemonState.modelControlsRequireRestart {
+                    confirmModeChange = true
+                }
                 sModeUnavailableTapped = false
                 runExitChoreography()
             }
         }
+        .alert(applyBarMessage, isPresented: $confirmModeChange) {
+            Button(tr("Apply + Restart")) { applyPendingChanges() }
+            Button(tr("Revert"), role: .cancel) { computeMode = configuredComputeMode }
+        }
         .onChange(of: snapshot.settings) { _, _ in
-            guard presented, !applying, !suppressSelfSeed else { return }
-            seedDraftsFromCurrentState()
+            guard presented, !applying else { return }
+            seedDraftsFromCurrentState(keepingMode: computeModeDirty)
         }
         .onChange(of: snapshot.startupControls) { _, _ in
-            guard presented, !applying, !suppressSelfSeed else { return }
-            seedDraftsFromCurrentState()
+            guard presented, !applying else { return }
+            seedDraftsFromCurrentState(keepingMode: computeModeDirty)
         }
         .onChange(of: snapshot.cooling) { _, cooling in
             if !coolingPending { coolingTier = cooling.tier }
@@ -283,7 +289,12 @@ struct InferenceParamsOverlay: View, Equatable {
         .onChange(of: snapshot.engineUp) { _, up in
             // A session-only adaptive pick lived on the engine that just
             // went away.
-            if !up { adaptiveSessionChoice = nil }
+            if !up {
+                adaptiveSessionChoice = nil
+                if presented, !applying, computeModeDirty {
+                    settingsDrafts.saveComputeModeIfStopped(computeMode, backend: backend)
+                }
+            }
         }
         .task(id: coolingPending) {
             guard coolingPending, snapshot.engineUp else {
@@ -479,7 +490,7 @@ struct InferenceParamsOverlay: View, Equatable {
             engineUp: snapshot.engineUp,
             computeMode: computeMode,
             sModeSupported: sModeSupported,
-            supportsBlockDrafter: supportsBlockDrafter,
+            supportsBlockDrafter: expectsBlockDrafterWhenStopped,
             displayName: modelControls?.displayName ?? fallbackDisplayName
         )
     }
@@ -531,7 +542,7 @@ struct InferenceParamsOverlay: View, Equatable {
                         guard !applying else { return }
                         guard supported || !next.isSMode else { return }
                         computeMode = next
-                        if !snapshot.engineUp { applyPendingChanges() }
+                        settingsDrafts.saveComputeModeIfStopped(next, backend: backend)
                     }
                 ),
                 identifier: Self.computeModeIdentifier,
@@ -636,12 +647,18 @@ struct InferenceParamsOverlay: View, Equatable {
         )
     }
 
-    private var supportsBlockDrafter: Bool {
+    private var expectsBlockDrafterWhenStopped: Bool {
         let family = Self.effectiveSModeFamily(
             reportedFamily: selectedModelFamily,
             configuredFamily: configuredModelFamily,
             liveModelRef: modelControls?.modelRef
         )
+        // Nano Auto depends on the Mac. Wait for the engine to report its choice.
+        switch snapshot.configuration.effectiveSpeculationMode {
+        case .mtp, .off: return false
+        case .auto where family == "nemochonk": return false
+        default: break
+        }
         return MTPLXComputeMode.isBlockDrafterSupported(
             forFamily: family,
             hasLocalDrafter: snapshot.hasLocalDrafter,
@@ -996,6 +1013,7 @@ struct InferenceParamsOverlay: View, Equatable {
     static func fallbackDisplayName(forFamily family: String) -> String {
         switch family {
         case "gemma4": return tr("Gemma assistant MTP")
+        case "nemochonk": return "Mistral 5 Nano"
         case "inkling2": return tr("Inkling 2 Mini")
         case "step": return tr("Step experimental MTP")
         case "qwen3_5", "qwen3_6", "qwen3_8", "qwen4", "qwen4_moe", "qwen4_exp":
@@ -1016,6 +1034,14 @@ struct InferenceParamsOverlay: View, Equatable {
                 topP: 0.95,
                 topK: 64,
                 familyDefaultReason: tr("Gemma sampler defaults")
+            )
+        case "nemochonk":
+            // Min-p stays engine-owned. Match the launch sampler before the server connects.
+            return SamplingDefaults(
+                temperature: 1.0,
+                topP: 1.0,
+                topK: 0,
+                familyDefaultReason: tr("Native MTP sampler")
             )
         case "inkling2":
             return SamplingDefaults(
@@ -1150,10 +1176,10 @@ struct InferenceParamsOverlay: View, Equatable {
                 defaultMode: "auto",
                 historyPolicy: "preserve_when_enabled"
             )
-        case "inkling2":
+        case "inkling2", "nemochonk":
             return ReasoningPolicy(
                 supported: true,
-                parser: "qwen3",
+                parser: family == "nemochonk" ? "mistral_think" : "qwen3",
                 defaultMode: "auto",
                 historyPolicy: "preserve_when_enabled",
                 effortLevels: ["low", "medium", "high", "xhigh"],
@@ -1890,12 +1916,6 @@ struct InferenceParamsOverlay: View, Equatable {
 
     private func applyPendingChanges() {
         guard restartChoicesDirty else { return }
-        let restartsRunningEngine = snapshot.engineUp
-        if restartsRunningEngine {
-            applying = true
-        } else {
-            suppressSelfSeed = true
-        }
         var config = backend.configuration
         let pickedMode = computeMode
         let commitMode = computeModeDirty && sModeSupported
@@ -1907,30 +1927,26 @@ struct InferenceParamsOverlay: View, Equatable {
             config.contextWindowModelFamily = selectedModelFamily
         }
         let drafts = settingsDrafts
-        // Both bake into the daemon's launch arguments, so applying them
-        // restarts a running engine. Stopped-daemon saves persist cleanly
-        // without dimming the dial or popping the apply bar.
-        Task {
-            var success = false
+        // A queued context save could put an earlier mode back after a dial tap.
+        guard backend.daemonState.modelControlsRequireRestart else {
             do {
-                try await backend.applyConfiguration(config, restartIfRunning: restartsRunningEngine)
-                success = true
+                try backend.saveSettings(config)
+                if commitMode { drafts.commitImmediateComputeMode(pickedMode) }
+                contextWindowDirty = false
+            } catch {
+                drafts.lastSaveError = tr("Apply failed: %@", String(describing: error))
+            }
+            return
+        }
+        applying = true
+        Task { @MainActor in
+            defer { applying = false }
+            do {
+                try await backend.applyConfiguration(config, restartIfRunning: true)
+                if commitMode { drafts.commitImmediateComputeMode(pickedMode) }
+                contextWindowDirty = false
             } catch {
                 // Keep the dirty state visible so the user can retry.
-            }
-            await MainActor.run {
-                if success {
-                    // Settings shows the mode without a false unsaved edit.
-                    if commitMode {
-                        drafts.commitImmediateComputeMode(pickedMode)
-                    }
-                    contextWindowDirty = false
-                }
-                if restartsRunningEngine {
-                    applying = false
-                } else {
-                    suppressSelfSeed = false
-                }
             }
         }
     }
@@ -1956,7 +1972,7 @@ struct InferenceParamsOverlay: View, Equatable {
         )
     }
 
-    private func seedDraftsFromCurrentState() {
+    private func seedDraftsFromCurrentState(keepingMode: Bool = false) {
         // Seed drafts from current state when the popover opens. Top K
         // is clamped into the slider's 0…200 visible range so a
         // historical value of e.g. 500 (set when the slider used the
@@ -1986,7 +2002,7 @@ struct InferenceParamsOverlay: View, Equatable {
         // The override in force: the saved one in Advanced mode, otherwise
         // one picked for this engine's session. Neither is Auto.
         adaptiveChoice = snapshot.configuration.effectiveAdaptiveDepth ?? adaptiveSessionChoice
-        computeMode = configuredComputeMode
+        if !keepingMode { computeMode = configuredComputeMode }
         sModeUnavailableTapped = false
         reasoningMode = normalizedReasoningMode(
             settings?.reasoning

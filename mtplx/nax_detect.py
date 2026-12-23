@@ -156,6 +156,14 @@ def lossless_default_dflash2_min_ram_bytes(family: str | None = None) -> int:
     return LOSSLESS_DFLASH2_MIN_RAM_BY_FAMILY.get(norm, LOSSLESS_DFLASH2_MIN_RAM_BYTES)
 
 
+def auto_prefers_embedded_mtp(family: str | None) -> bool:
+    """Nano uses its own drafts on tensor-unit Macs in both Lossless and S-Mode."""
+    return (
+        family in {"nemochonk", "nemochonk_text", "nemochonk_mtp", "mistral_large5"}
+        and nax_available()
+    )
+
+
 def lossless_default_dflash2_eligible(
     family: str | None = None,
     *,
@@ -178,7 +186,7 @@ def lossless_default_dflash2_eligible(
         if norm not in LOSSLESS_DFLASH2_FAMILIES:
             return False
         # Keep the sidecar available for explicit block drafting.
-        if norm in {"nemochonk", "nemochonk_text", "nemochonk_mtp", "mistral_large5"} and nax_available():
+        if auto_prefers_embedded_mtp(norm):
             return False
     min_ram = lossless_default_dflash2_min_ram_bytes(family)
     from mtplx.memory_plan import effective_planning_ram_bytes

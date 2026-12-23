@@ -736,7 +736,7 @@ def test_end_to_end_synthetic_3_tier_and_fp16_forge(tmp_path: Path) -> None:
     (dflash / "config.json").write_text(json.dumps({"model_type": "dflash2"}), encoding="utf-8")
     _write_safetensors(dflash / "model.safetensors", {"draft.weight": ("BF16", [4, 4], b"\x00" * 32)})
 
-    # 1) Optimized-Quality BF16: zero-copy symlinks + DFlash2 sidecar + 276 BF16 vision
+    # 1) Optimized-Quality BF16: unchanged weights + DFlash2 sidecar + 276 BF16 vision
     out_oq = tmp_path / "out-opt-quality"
     res_oq = fn.forge_nemochonk_pack(
         src,
@@ -752,7 +752,12 @@ def test_end_to_end_synthetic_3_tier_and_fp16_forge(tmp_path: Path) -> None:
     )
     assert res_oq["status"] == "forged"
     assert res_oq["vision_audit"]["total_tensors"] == 276
-    assert (out_oq / "consolidated-00001.safetensors").is_symlink()
+    from mtplx.hf_loader import inspect_required_pack_files
+
+    shard = out_oq / "consolidated-00001.safetensors"
+    assert not shard.is_symlink()
+    assert shard.read_bytes() == (src / shard.name).read_bytes()
+    assert inspect_required_pack_files(out_oq)["ok"]
     assert (out_oq / "block_drafter").is_symlink()
     manifest_oq = json.loads((out_oq / "mtplx-pack.json").read_text(encoding="utf-8"))
     assert manifest_oq["sampler"] == {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005}

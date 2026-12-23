@@ -7316,14 +7316,19 @@ def _maybe_auto_fetch_optional_drafter(
     explicit_bd = spec_norm in {"block-drafter", "block", "dflash2"}
     if not status.get("default_in_lossless") and not include_smode_only and not explicit_bd:
         return status
-    if not include_smode_only and not explicit_bd:
+    if not explicit_bd and (not include_smode_only or status.get("family") == "nemochonk"):
         try:
-            from mtplx.nax_detect import lossless_default_dflash2_eligible
+            from mtplx.nax_detect import auto_prefers_embedded_mtp, lossless_default_dflash2_eligible
 
             family = status.get("family") or _detect_optional_drafter_family(
                 root, repo_id=repo_id
             )
-            if not lossless_default_dflash2_eligible(family):
+            eligible = (
+                not auto_prefers_embedded_mtp(family)
+                if include_smode_only
+                else lossless_default_dflash2_eligible(family)
+            )
+            if not eligible:
                 return {
                     **status,
                     "attempted": False,

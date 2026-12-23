@@ -180,7 +180,7 @@ The macOS app's inference panel includes **Use MTPLX settings for connected apps
 It is on by default for app-launched daemons:
 
 - **On:** MTPLX's live reasoning and sampling settings govern its configured Pi,
-  OpenCode, Hermes and Open WebUI connections. Pi mirrors the effective reasoning
+  OpenCode, Hermes, Claude Code, Codex and Open WebUI connections. Pi mirrors the effective reasoning
   level in its footer, at startup, before a new turn and while idle.
 - **Off:** those clients' explicit request settings take precedence. Server values
   remain defaults for fields the client omits. Pi restores the reasoning choice

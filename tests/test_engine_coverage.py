@@ -25,6 +25,7 @@ def test_the_engine_serves_its_backends_only_where_it_loads(monkeypatch):
             "qwen4",
             "qwen3_5_moe",
             "qwen3_5",
+            "nemochonk",
         ],
         "reason": "",
         "module_version": "1.2",

@@ -260,6 +260,7 @@ from mtplx.tool_calling import (
 )
 from mtplx.server.dashboard_state import DashboardState, InFlightHandle
 from mtplx.server.flight_recorder import FlightRecorder, resolve_flight_recorder
+from mtplx.version import __version__ as _mtplx_version
 from mtplx.server.stream_rate import PhaseRateMeter, decode_phase_for_fields
 from mtplx import thermal_pressure as _thermal_pressure
 from mtplx import overdrive as _overdrive
@@ -5337,6 +5338,10 @@ def _install_mtp_lane_on_owner(state, installer, settings, *, native):
 
 
 class ServerState:
+    @staticmethod
+    def flight_energy_sample() -> dict[str, Any]:
+        return _request_energy_sample()
+
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         _coerce_family_verify_strategy(args)
@@ -5777,6 +5782,7 @@ class ServerState:
                             _nc_levers.get("dense_trunk_verify_packs") or "none"
                         ),
                         output_weight_q8=bool(_nc_levers.get("q8_output_weight", False)),
+                        verify_affine_head=_nc_levers["verify_affine_head"],
                     )
                     self.nemochonk_smode_hooks = self.model_scheduler.submit_foreground(
                         _nc_text.install_smode_hooks,
@@ -5838,7 +5844,9 @@ class ServerState:
             elif _spec_flag == "auto":
                 _bd_family = _default_lossless_block_drafter_family_name(self, self.runtime)
                 if self.compute_mode.wire_name != "lossless":
-                    _want_eager_bd = True
+                    from mtplx.nax_detect import auto_prefers_embedded_mtp
+
+                    _want_eager_bd = not auto_prefers_embedded_mtp(_bd_family)
                 elif _bd_family is not None:
                     try:
                         from mtplx.nax_detect import lossless_default_dflash2_eligible
@@ -21698,6 +21706,18 @@ _REQUEST_LOG_MAX_BYTES = 64 * 1024 * 1024
 _REQUEST_LOG_KEEP_GENERATIONS = 4
 
 
+def _runtime_wheel_id() -> str | None:
+    """The app records its installed wheel digest even for same-version builds."""
+    try:
+        stamp = (Path(sys.prefix) / "bundled-wheel.sha256").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    return stamp if re.fullmatch(r"[0-9a-f]{64}", stamp) else None
+
+
+_RUNTIME_WHEEL_ID = _runtime_wheel_id()
+
+
 def _request_log_path(state: "ServerState") -> str | None:
     raw = getattr(state.args, "request_log_jsonl", None) or os.environ.get(
         "MTPLX_REQUEST_LOG_JSONL"
@@ -22048,21 +22068,13 @@ _MAX_ACTIVE_TELEMETRY_BASELINES = 256
 
 
 def _capture_request_telemetry_baseline(
-    state: Any,
-    request_id: str | None,
-    *,
-    energy_source: Any = None,
-    energy_start_j: float | None = None,
-) -> None:
-    """Record per-request start energy & native stage totals for cancel flush."""
+    state: Any, request_id: str | None
+) -> dict[str, Any]:
+    """Use the same start sample for normal completion and cancel flush."""
+    start = _request_energy_sample()
     rid = str(request_id or "").strip()
     if not rid:
-        return
-    if energy_source is None and energy_start_j is None:
-        try:
-            energy_source, energy_start_j = detect_energy_telemetry()
-        except Exception:
-            energy_source, energy_start_j = None, None
+        return start
     stage_start: dict[str, Any] | None = None
     try:
         native_health = _native_engine_health(state)
@@ -22076,10 +22088,10 @@ def _capture_request_telemetry_baseline(
             if oldest is not None:
                 _ACTIVE_REQUEST_TELEMETRY_BASELINES.pop(oldest, None)
         _ACTIVE_REQUEST_TELEMETRY_BASELINES[rid] = {
-            "energy_source": energy_source,
-            "energy_start_j": energy_start_j,
+            "energy_start": start,
             "stage_start": stage_start,
         }
+    return start
 
 
 def _pop_request_telemetry_baseline(request_id: str | None) -> dict[str, Any] | None:
@@ -22283,6 +22295,9 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     """
     if _STREAM_ROWS.would_drop(record):
         return False
+    record["mtplx_version"] = _mtplx_version
+    if _RUNTIME_WHEEL_ID:
+        record["runtime_wheel_sha256"] = _RUNTIME_WHEEL_ID
     try:
         # Route observability (2026-08-26): the packed-SDPA route declines
         # silently unless its TRACE env is set — the 147.4k decode cliff hid
@@ -22412,6 +22427,9 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     _stamp_splice_telemetry(record)
     _record_session_native_totals(state, record)
     _pop_request_telemetry_baseline(record.get("request_id"))
+    if "energy_scope" not in record:
+        # Partial cancellations and errors have no generation envelope.
+        _stamp_request_energy(record)
     # The speed and quality dial this row was served at (mtplx/precision.py).
     for key, value in (getattr(state, "precision_fields", None) or {}).items():
         record.setdefault(key, value)
@@ -23057,7 +23075,7 @@ def _connected_app_controls_allowed(
     # here but retains ordinary API behavior on standalone servers in auto mode.
     hint = _request_client_hint_from_request(headers, metadata)
     if not hint or hint.replace("-", "_") not in {
-        "pi", "opencode", "hermes", "openwebui", "deepseek_harness",
+        "pi", "opencode", "hermes", "openwebui", "deepseek_harness", "claude_code", "codex",
     }:
         return None
     policy = _managed_client_controls(state)
@@ -24218,6 +24236,7 @@ def _metrics_envelope(
             "lossless",
             bool((getattr(state, "precision_fields", None) or {}).get("lossless", True)),
         )
+    _stamp_request_energy(envelope)
     return envelope
 
 
@@ -33419,6 +33438,9 @@ def _compute_server_profile_digest(
                     payload["nemochonk_output_weight_q8"] = bool(
                         _nc_levers.get("q8_output_weight", False)
                     )
+                    if _nc_levers["verify_affine_head"]:
+                        # Saved prefixes can carry the logits at the boundary.
+                        payload["nemochonk_verify_head"] = "affine-v1"
             except Exception as exc:
                 _note_cache_identity_error("profile_digest.nemochonk_smode", exc)
     encoded = json.dumps(
@@ -33494,15 +33516,14 @@ _IOREPORT_UNIT_SCALES = {"nJ": 1e-9, "uJ": 1e-6, "mJ": 1e-3, "J": 1.0}
 
 
 class _IOReportEnergySampler:
-    """User-space Apple Silicon ``libIOReport.dylib`` Energy Model sampler (no sudo).
+    """Track cumulative IOReport energy with one unprivileged subscription.
 
-    Maintains one persistent subscription and tracks cumulative Joules across
-    non-overlapping top-level energy channels (``CPU Energy``, ``GPU Energy``,
-    ``ANE0``, ``DRAM0``). Never sleeps and releases all CoreFoundation objects.
+    Prefer a verified whole-chip counter. Energy Model reports the sum of
+    non-overlapping CPU, GPU, ANE and DRAM channels on other systems.
     """
 
     def __init__(self) -> None:
-        self._lock = Lock()
+        self._lock = threading.RLock()
         self._initialized = False
         self._available = False
         self._cf: Any = None
@@ -33511,8 +33532,11 @@ class _IOReportEnergySampler:
         self._sub_channels: Any = None
         self._channels_key: Any = None
         self._prev_sample: Any = None
+        self._clpc_driver = 0
+        self.energy_basis = "energy_model"
         self._cumulative_joules: float = 0.0
         self._cumulative_gpu_joules: float = 0.0
+        self._cumulative_cpu_joules: float = 0.0
 
     def _cf_str(self, text: str) -> Any:
         return self._cf.CFStringCreateWithCString(None, text.encode("utf-8"), 0x08000100)
@@ -33557,6 +33581,7 @@ class _IOReportEnergySampler:
             ]
             cf.CFStringGetCString.restype = ctypes.c_bool
             cf.CFRelease.argtypes = [ctypes.c_void_p]
+            cf.CFRelease.restype = None
             cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             cf.CFDictionaryGetValue.restype = ctypes.c_void_p
             cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
@@ -33604,39 +33629,85 @@ class _IOReportEnergySampler:
 
             self._cf = cf
             self._ior = ior
+            self._channels_key = self._cf_str("IOReportChannels")
+            if not self._channels_key:
+                return False
+            try:
+                from mtplx.server.chip_energy import clpc_channels
+
+                driver, channels = clpc_channels(self)
+                if channels and self._subscribe_locked(channels, driver):
+                    return True
+            except Exception:
+                # The optional driver and its IOReport symbols vary across systems.
+                pass
+
             grp = self._cf_str("Energy Model")
             if not grp:
                 return False
-            ch = None
             try:
-                ch = ior.IOReportCopyChannelsInGroup(grp, None, 0, 0, 0)
-                if not ch:
-                    return False
-                sub_ch = ctypes.c_void_p()
-                sub = ior.IOReportCreateSubscription(None, ch, ctypes.byref(sub_ch), 0, None)
-                if not sub or not sub_ch.value:
-                    if sub:
-                        cf.CFRelease(sub)
-                    if sub_ch.value:
-                        cf.CFRelease(sub_ch.value)
-                    return False
-                first_sample = ior.IOReportCreateSamples(sub, sub_ch.value, None)
-                if not first_sample:
-                    cf.CFRelease(sub)
-                    cf.CFRelease(sub_ch.value)
-                    return False
-                self._sub = sub
-                self._sub_channels = sub_ch.value
-                self._channels_key = self._cf_str("IOReportChannels")
-                self._prev_sample = first_sample
-                self._available = True
+                channels = ior.IOReportCopyChannelsInGroup(grp, None, 0, 0, 0)
             finally:
-                if ch:
-                    cf.CFRelease(ch)
                 cf.CFRelease(grp)
+            if channels:
+                self._subscribe_locked(channels)
         except Exception:
             self._available = False
+        finally:
+            if not self._available and self._channels_key:
+                self._cf.CFRelease(self._channels_key)
+                self._channels_key = None
         return self._available
+
+    def _subscribe_locked(self, channels: Any, driver: int = 0) -> bool:
+        """Consume the channel dictionary. Commit one basis for the sampler lifetime."""
+        import ctypes
+
+        sub_ch = ctypes.c_void_p()
+        sub = first = None
+        try:
+            sub = self._ior.IOReportCreateSubscription(
+                None, channels, ctypes.byref(sub_ch), 0, None
+            )
+            if not sub or not sub_ch.value:
+                return False
+            first = self._ior.IOReportCreateSamples(sub, sub_ch.value, None)
+            if not first or (driver and not self._read_channels(first, driver)):
+                return False
+            self._sub, self._sub_channels, self._prev_sample = sub, sub_ch.value, first
+            self._clpc_driver = driver
+            self.energy_basis = "clpc_package" if driver else "energy_model"
+            self._available = True
+            return True
+        finally:
+            self._cf.CFRelease(channels)
+            if not self._available:
+                for ref in (first, sub, sub_ch.value):
+                    if ref:
+                        self._cf.CFRelease(ref)
+
+    def _read_channels(self, sample: Any, driver: int) -> dict[str, float]:
+        arr = self._cf.CFDictionaryGetValue(sample, self._channels_key)
+        if not arr:
+            return {}
+        if driver:
+            from mtplx.server.chip_energy import clpc_joules
+
+            return clpc_joules(self._cf, self._ior, arr, driver)
+        channels: dict[str, float] = {}
+        for idx in range(int(self._cf.CFArrayGetCount(arr))):
+            elem = self._cf.CFArrayGetValueAtIndex(arr, idx)
+            name = self._py_str(self._ior.IOReportChannelGetChannelName(elem))
+            if name not in _IOREPORT_ENERGY_CHANNELS:
+                continue
+            unit = self._py_str(self._ior.IOReportChannelGetUnitLabel(elem)).strip()
+            scale = _IOREPORT_UNIT_SCALES.get(unit)
+            if scale is None:
+                continue
+            raw = int(self._ior.IOReportSimpleGetIntegerValue(elem, 0))
+            if raw >= 0:
+                channels[name] = channels.get(name, 0.0) + raw * scale
+        return channels
 
     def sample_cumulative_breakdown(self) -> tuple[bool, float | None, float | None]:
         """Return ``(available, cumulative_gpu_joules, cumulative_package_joules)``."""
@@ -33644,64 +33715,37 @@ class _IOReportEnergySampler:
             if not self._init_locked():
                 return False, None, None
             if not self._sub or not self._sub_channels or not self._prev_sample:
-                return (
-                    True,
-                    round(self._cumulative_gpu_joules, 6),
-                    round(self._cumulative_joules, 6),
-                )
+                return False, None, None
+            now_sample = delta = None
             try:
                 now_sample = self._ior.IOReportCreateSamples(
                     self._sub, self._sub_channels, None
                 )
                 if not now_sample:
-                    return (
-                        True,
-                        round(self._cumulative_gpu_joules, 6),
-                        round(self._cumulative_joules, 6),
-                    )
+                    return False, None, None
                 delta = self._ior.IOReportCreateSamplesDelta(
                     self._prev_sample, now_sample, None
                 )
-                self._cf.CFRelease(self._prev_sample)
-                self._prev_sample = now_sample
-                if delta:
-                    try:
-                        arr = self._cf.CFDictionaryGetValue(delta, self._channels_key)
-                        if arr:
-                            count = int(self._cf.CFArrayGetCount(arr))
-                            delta_j = 0.0
-                            delta_gpu_j = 0.0
-                            for idx in range(count):
-                                elem = self._cf.CFArrayGetValueAtIndex(arr, idx)
-                                name = self._py_str(
-                                    self._ior.IOReportChannelGetChannelName(elem)
-                                )
-                                if name not in _IOREPORT_ENERGY_CHANNELS:
-                                    continue
-                                unit = self._py_str(
-                                    self._ior.IOReportChannelGetUnitLabel(elem)
-                                ).strip()
-                                scale = _IOREPORT_UNIT_SCALES.get(unit)
-                                if scale is None:
-                                    continue
-                                raw_val = int(
-                                    self._ior.IOReportSimpleGetIntegerValue(elem, 0)
-                                )
-                                if raw_val > 0:
-                                    channel_j = raw_val * scale
-                                    delta_j += channel_j
-                                    if name == "GPU Energy":
-                                        delta_gpu_j += channel_j
-                            self._cumulative_joules += max(0.0, delta_j)
-                            self._cumulative_gpu_joules += max(0.0, delta_gpu_j)
-                    finally:
-                        self._cf.CFRelease(delta)
-            except Exception:
-                return (
-                    True,
-                    round(self._cumulative_gpu_joules, 6),
-                    round(self._cumulative_joules, 6),
+                if not delta:
+                    return False, None, None
+                channels = self._read_channels(delta, self._clpc_driver)
+                if not channels:
+                    return False, None, None
+                self._cumulative_joules += (
+                    channels["Package Energy"] if self._clpc_driver else sum(channels.values())
                 )
+                self._cumulative_gpu_joules += channels.get("GPU Energy", 0.0)
+                self._cumulative_cpu_joules += channels.get("CPU Energy", 0.0)
+                # Only advance after a valid sample. A missed read must neither
+                # look like a fresh endpoint nor drop energy for other readers.
+                self._prev_sample, now_sample = now_sample, self._prev_sample
+            except Exception:
+                return False, None, None
+            finally:
+                if delta:
+                    self._cf.CFRelease(delta)
+                if now_sample:
+                    self._cf.CFRelease(now_sample)
             return (
                 True,
                 round(self._cumulative_gpu_joules, 6),
@@ -33752,7 +33796,8 @@ class _IOReportLivePowerReader:
             return (self._last_gpu_w, self._last_pkg_w)
         ok, gpu_j, pkg_j = self._sampler.sample_cumulative_breakdown()
         if not ok or gpu_j is None or pkg_j is None:
-            return (self._last_gpu_w, self._last_pkg_w)
+            self._prev_ts = self._last_gpu_w = self._last_pkg_w = None
+            return None, None
         if self._prev_ts is None or self._prev_gpu_j is None or self._prev_pkg_j is None:
             self._prev_ts = now
             self._prev_gpu_j = float(gpu_j)
@@ -33761,8 +33806,10 @@ class _IOReportLivePowerReader:
         dt = now - self._prev_ts
         if dt < self._min_window_s:
             return (self._last_gpu_w, self._last_pkg_w)
-        self._last_gpu_w = round(max(0.0, (float(gpu_j) - self._prev_gpu_j) / dt), 2)
-        self._last_pkg_w = round(max(0.0, (float(pkg_j) - self._prev_pkg_j) / dt), 2)
+        gpu_delta = float(gpu_j) - self._prev_gpu_j
+        pkg_delta = float(pkg_j) - self._prev_pkg_j
+        self._last_gpu_w = round(gpu_delta / dt, 2) if gpu_delta >= 0 else None
+        self._last_pkg_w = round(pkg_delta / dt, 2) if pkg_delta > gpu_delta + 1e-6 else None
         self._prev_ts = now
         self._prev_gpu_j = float(gpu_j)
         self._prev_pkg_j = float(pkg_j)
@@ -33796,6 +33843,71 @@ def detect_energy_telemetry() -> tuple[Any, float | None]:
     if not available:
         return EnergySource.UNAVAILABLE, None
     return EnergySource.IOREPORT, joules
+
+
+def _request_energy_sample() -> dict[str, Any]:
+    # Hold across the existing probe so a concurrent power read cannot move
+    # either component past the package sample. One IOReport read per endpoint.
+    sampler = _IOREPORT_ENERGY_SAMPLER
+    try:
+        with sampler._lock:
+            source, package = detect_energy_telemetry()
+            if source and package is not None and math.isfinite(package) and package >= 0:
+                return {
+                    "energy_source": source.wire_name,
+                    "energy_basis": sampler.energy_basis,
+                    "energy_joules": package,
+                    "gpu_energy_joules": round(sampler._cumulative_gpu_joules, 6),
+                    "cpu_energy_joules": round(sampler._cumulative_cpu_joules, 6),
+                }
+    except Exception:
+        pass
+    return {}
+
+
+def _request_energy_delta(start: dict[str, Any] | None) -> dict[str, Any]:
+    """Device energy during this interval includes concurrent work."""
+    if not start:
+        return {}
+    end = _request_energy_sample()
+    if end.get("energy_source") != start["energy_source"]:
+        return {}
+    measured = {}
+    for key in ("energy_joules", "gpu_energy_joules", "cpu_energy_joules"):
+        delta = round(end[key] - start[key], 6)
+        if math.isfinite(delta) and delta > 0:
+            measured[key] = delta
+    if "energy_joules" not in measured:
+        return {}
+    basis = start["energy_basis"]
+    if "cpu_energy_joules" not in measured and "gpu_energy_joules" in measured:
+        # The named CPU and DRAM counters can stay frozen even though the
+        # GPU advances. Never describe that sum as whole-chip energy.
+        measured.pop("energy_joules")
+        basis = "gpu_only"
+    return {"energy_source": start["energy_source"], "energy_basis": basis, **measured}
+
+
+def _stamp_request_energy(row: dict[str, Any]) -> None:
+    """Use the actual completion count, including a partial stream on cancel."""
+    tokens = row.get("completion_tokens")
+    has_tokens = type(tokens) is int and tokens > 0
+    fields = {}
+    for prefix in ("", "gpu_", "cpu_"):
+        key = prefix + "energy_joules"
+        joules = row.get(key)
+        if type(joules) in (int, float) and math.isfinite(joules) and joules > 0:
+            fields[key] = joules
+            fields[prefix + "joules_per_token"] = joules / tokens if has_tokens else None
+    if fields:
+        fields["energy_scope"] = "device_interval"
+        row.update(fields)
+        if isinstance(row.get("runtime_receipt"), dict):
+            if "energy_basis" in row:
+                fields["energy_basis"] = row["energy_basis"]
+            if "energy_source" in row:
+                fields["energy_source"] = row["energy_source"]
+            row["runtime_receipt"].update(fields)
 
 
 def _pipelines_created_while_serving_count() -> int:
@@ -33864,6 +33976,7 @@ _CANONICAL_SERVED_BACKENDS: tuple[str, ...] = (
     "qwen4",
     "qwen3_5_moe",
     "qwen3_5",
+    "nemochonk",
 )
 
 
@@ -34548,6 +34661,11 @@ def _build_smode_runtime_payload(
         if dflash2_status.get("install_command"):
             bd_install_command = str(dflash2_status["install_command"])
     _bd_family_for_status = _default_lossless_block_drafter_family_name(state, runtime)
+    if spec_flag == "auto" and _bd_family_for_status == "nemochonk":
+        from mtplx.nax_detect import auto_prefers_embedded_mtp
+
+        if auto_prefers_embedded_mtp(_bd_family_for_status):
+            spec_flag = "mtp"
     if (
         not bd_loaded
         and spec_flag == "auto"
@@ -34698,6 +34816,9 @@ def _build_smode_runtime_payload(
         )
         if recipe_id:
             payload["family_recipe_id"] = str(recipe_id)
+        hooks = getattr(state, "nemochonk_smode_hooks", None)
+        if hooks is not None:
+            payload["nemochonk_installed"] = dict(hooks)
     return payload
 
 
@@ -35186,14 +35307,23 @@ def build_runtime_receipt(
         reason = str(status.get("native_engine_reason") or "engine_inactive")
         declines = {reason[:23]: max(1, total_rounds - native_rounds)}
 
-    energy_source, energy_joules = detect_energy_telemetry()
-    if (
-        energy_source != EnergySource.UNAVAILABLE
-        and isinstance(stats, dict)
-        and isinstance(stats.get("energy_joules"), (int, float))
-        and math.isfinite(float(stats["energy_joules"]))
-    ):
-        energy_joules = round(float(stats["energy_joules"]), 6)
+    if stats is None:
+        energy_source, energy_joules = detect_energy_telemetry()
+    else:
+        # Only /health can report cumulative energy. Request stats must carry
+        # an interval of their own, even when the sampler is available now.
+        energy_source = next(
+            (source for source in EnergySource if source.wire_name == stats.get("energy_source")),
+            EnergySource.UNAVAILABLE,
+        )
+        energy_joules = stats.get("energy_joules")
+        if (
+            not energy_source
+            or type(energy_joules) not in (int, float)
+            or not math.isfinite(energy_joules)
+            or energy_joules <= 0
+        ):
+            energy_joules = None
 
     actual_peak = int((stats or {}).get("peak_memory_bytes") or 0)
     admitted_bytes = 0
@@ -35472,6 +35602,7 @@ def _request_runtime_receipt_fields(
         ),
         "energy_source": payload["energy_source"],
         "energy_joules": payload["energy_joules"],
+        **{k: stats[k] for k in ("gpu_energy_joules", "cpu_energy_joules", "energy_basis") if k in stats},
     }
 
 
@@ -41497,18 +41628,7 @@ def _partial_stream_engine_fields(
 
     baseline = _pop_request_telemetry_baseline(response_id)
     if baseline is not None:
-        start_src = baseline.get("energy_source")
-        start_j = baseline.get("energy_start_j")
-        if start_j is not None:
-            try:
-                end_src, end_j = detect_energy_telemetry()
-                if end_j is not None and end_src == start_src:
-                    fields["energy_source"] = getattr(end_src, "value", str(end_src))
-                    fields["energy_joules"] = round(
-                        max(0.0, float(end_j) - float(start_j)), 6
-                    )
-            except Exception:
-                pass
+        fields.update(_request_energy_delta(baseline["energy_start"]))
         stage_start = baseline.get("stage_start")
         if (
             isinstance(stage_start, Mapping)
@@ -45267,6 +45387,15 @@ def _record_synthesized_completion_if_unrecorded(
         or stats.get("elapsed_s")
         or max(0.0, time.perf_counter() - stream_started_s)
     )
+    # Stop sequences and early tool calls can bypass the generation envelope.
+    # Keep the response, including its late bridge merge, in step with the log.
+    baseline = _pop_request_telemetry_baseline(response_id)
+    if baseline and "energy_scope" not in stats:
+        stats.update(_request_energy_delta(baseline["energy_start"]))
+        stats["completion_tokens"] = completion_tokens
+        _stamp_request_energy(stats)
+        if isinstance(generated.get("stats"), dict):
+            generated["stats"].update(stats)
     envelope: dict[str, Any] = {}
     if request_observability:
         envelope.update(request_observability)
@@ -49142,13 +49271,7 @@ def _run_v3_scheduler_generation_dispatched(
         request_observability.get("request_received_monotonic_s")
         or time.perf_counter()
     )
-    energy_start_source, energy_start_j = detect_energy_telemetry()
-    _capture_request_telemetry_baseline(
-        state,
-        req_id,
-        energy_source=energy_start_source,
-        energy_start_j=energy_start_j,
-    )
+    energy_start = _capture_request_telemetry_baseline(state, req_id)
 
     shared_prefix = _v3_shared_prefix_tokens_for_request(adapter, prompt_ids, request_observability)
     splice = kwargs.get("vision_splice")
@@ -49400,14 +49523,7 @@ def _run_v3_scheduler_generation_dispatched(
         return monolithic_generated
 
     elapsed_s = max(0.0, time.perf_counter() - started)
-    energy_end_source, energy_end_j = detect_energy_telemetry()
-    energy_delta_j: float | None = None
-    if (
-        energy_start_j is not None
-        and energy_end_j is not None
-        and energy_end_source == energy_start_source
-    ):
-        energy_delta_j = max(0.0, float(energy_end_j) - float(energy_start_j))
+    energy = _request_energy_delta(energy_start)
 
     emitted_tokens = [int(t) for t in (getattr(slot, "emitted_tokens", None) or ())]
     token_times = [float(t) for t in (slot.metadata.get("token_times") or ())]
@@ -49484,8 +49600,7 @@ def _run_v3_scheduler_generation_dispatched(
         raw_stats["drafted_tokens"] = drafted
         raw_stats["rejected_drafts"] = drafted - raw_stats["accepted_drafts"]
         raw_stats["executed_speculation_mode"] = "mtp" if drafted else "off"
-    if energy_delta_j is not None:
-        raw_stats["energy_joules"] = energy_delta_j
+    raw_stats.update(energy)
     stats = _repair_streamed_generation_stats(
         raw_stats,
         completion_tokens=completion_tokens,
@@ -50706,7 +50821,7 @@ def _run_generation_steps(
                 owner_work_pending=getattr(_adapter, "owner_work_pending", None),
                 solo_reserved_rows=_solo_rows if _capacity is not None else 0,
             )
-            _energy_start_source, _energy_start_j = detect_energy_telemetry()
+            energy_start = _capture_request_telemetry_baseline(state, _rt_rid)
             _dispatch_start_snap: dict[str, Any] | None = None
             if not stream_mode:
                 try:
@@ -50715,12 +50830,6 @@ def _run_generation_steps(
                     _dispatch_start_snap = _engine_sites.dispatch_totals()
                 except Exception:  # noqa: BLE001
                     _dispatch_start_snap = None
-            _capture_request_telemetry_baseline(
-                state,
-                _rt_rid,
-                energy_source=_energy_start_source,
-                energy_start_j=_energy_start_j,
-            )
             with (
                 round_context_scope(_gen_round_ctx),
                 (_temporary_env(request_env) if not stream_mode else nullcontext()),
@@ -50982,7 +51091,7 @@ def _run_generation_steps(
                     _spec_val = getattr(out.stats, _spec_attr, None)
                 if _spec_val is not None:
                     stats[_spec_attr] = _spec_val
-        _energy_end_source, _energy_end_j = detect_energy_telemetry()
+        stats.update(_request_energy_delta(energy_start))
         if (
             _dispatch_start_snap is not None
             and int(stats.get("native_program_launches") or 0) <= 0
@@ -51008,15 +51117,6 @@ def _run_generation_steps(
                         stats["native_site_dispatches"] = dict(_disp_delta["per_site"])
             except Exception:  # noqa: BLE001
                 pass
-        if (
-            _energy_start_j is not None
-            and _energy_end_j is not None
-            and _energy_end_source == _energy_start_source
-            and stats.get("energy_joules") is None
-        ):
-            stats["energy_joules"] = max(
-                0.0, float(_energy_end_j) - float(_energy_start_j)
-            )
         if prefill_system_guard.shed is not None and request_observability is not None:
             # The per-chunk check gave memory back and the request went on.
             request_observability["prefill_shed_before_abort"] = dict(
@@ -57107,6 +57207,7 @@ def create_app(state: ServerState) -> FastAPI:
                     postcommit_executor.shutdown(wait=False, cancel_futures=True)
                 if generation_executor is not None:
                     generation_executor.shutdown(wait=False, cancel_futures=True)
+            await asyncio.to_thread(_flight(state).close)
 
     app = FastAPI(title="MTPLX OpenAI-compatible server", lifespan=lifespan)
     app.state.mtplx = state

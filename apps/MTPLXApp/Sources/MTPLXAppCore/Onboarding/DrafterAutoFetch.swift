@@ -14,8 +14,7 @@ import Foundation
 //   - Default mode with speculation on Auto, on any Apple Silicon Mac that
 //     meets the model family's memory floor (36 GB for Qwen 4 35B-A3B, 32 GB
 //     for Inkling 2 Mini), for the packs Default mode drafts with it on.
-//   - S-Mode switched on, or the block drafter picked by name, for any pack
-//     that publishes one, on any Mac.
+//   - S-Mode where it uses the block drafter, or the block drafter picked by name.
 // Native MTP and Off never fetch: the user chose not to draft with it.
 //
 // It always fails open. Offline, an error, a Stop: the launch goes on and
@@ -25,6 +24,8 @@ public enum DrafterAutoFetch {
     public enum Skip: String, Equatable, Sendable {
         /// Speculation is Native MTP or Off.
         case speculationPinned
+        /// Auto uses the model's own MTP head on this Mac.
+        case nativeMTPDefault
         /// The model's family publishes no block drafter.
         case noDrafterForModel
         /// The drafter serves S-Mode only and this launch is Default mode.
@@ -64,6 +65,8 @@ public enum DrafterAutoFetch {
             return 36 << 30
         case "inkling2", "inkling2_loop", "inkling":
             return 32 << 30
+        case "nemochonk":
+            return 48 << 30
         default:
             return defaultModeMinimumMemoryBytes
         }
@@ -80,6 +83,7 @@ public enum DrafterAutoFetch {
         {
         case Qwen4Family.moe, "qwen4_moe_text": return ("block_drafter", true)
         case "inkling2", "inkling2_loop", "inkling": return ("drafter", true)
+        case "nemochonk": return ("block_drafter", true)
         case "qwen3_8": return ("block_drafter", false)
         default: return nil
         }
@@ -101,6 +105,12 @@ public enum DrafterAutoFetch {
         guard speculation != .mtp, speculation != .off else { return .skip(.speculationPinned) }
 
         let family = MTPLXModelOption.modelFamily(for: configuration.model)
+        // Nano Auto uses embedded MTP in both modes on tensor-unit Macs.
+        // This only avoids an unused download. The engine selects the lane.
+        if #available(macOS 26.2, *), family == "nemochonk", speculation == .auto,
+           let chipGeneration, chipGeneration >= 5 {
+            return .skip(.nativeMTPDefault)
+        }
         let table = published(forFamily: family)
         if let checkRow, !checkRow.available { return .skip(.noDrafterForModel) }
         guard table != nil || checkRow != nil else { return .skip(.noDrafterForModel) }

@@ -285,6 +285,21 @@ SMODE_FAMILY_RECIPES: dict[str, SModeFamilyRecipe] = {
             "KV engages above 64K (or RAM pressure)."
         ),
     ),
+    "nemochonk": SModeFamilyRecipe(
+        recipe_id="nemochonk",
+        attention_class="gdp_dsa",
+        primary_speculation=SPECULATION_NATIVE_MTP,
+        fallback_speculation=SPECULATION_DFLASH2,
+        kv_quant_runtime_enabled=False,
+        kv_quant_runtime_policy="off_native_fp8",
+        kv_compiled_verify_min_context=DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT,
+        q4_verify_packs_enabled=False,
+        qsa_index_rot8_enabled=False,
+        moe_prefill_w4a8_enabled=False,
+        small_batch_dense_w4a8_enabled=False,
+        gdn_dv_compress_enabled=False,
+        rationale="Nano owns its projection packs, FP8 sparse KV and FP32 recurrent state.",
+    ),
     "generic_dense": SModeFamilyRecipe(
         recipe_id="generic_dense",
         attention_class=MODEL_FAMILY_DENSE_FULL_KV,
@@ -323,6 +338,11 @@ def resolve_smode_family_recipe(
     """Resolve the explicit per-family S-Mode recipe for ``model_type``."""
     mt = _normalize_family_token(model_type)
     mn = _normalize_family_token(model_name)
+    if mt in {
+        "nemochonk", "nemochonk_text", "nemochonk_nano",
+        "mistral_large5", "mistral_large5_text", "mistral5",
+    }:
+        return SMODE_FAMILY_RECIPES["nemochonk"]
     is_moe = (
         ("moe" in mt)
         or ("moe" in mn)
@@ -956,10 +976,16 @@ def build_smode_profile(
         else KV_CROSSOVER_TOKENS_BY_CHIP.get(resolved_tier, 1024)
     )
 
-    if mode == ComputeMode.LOSSLESS:
+    # Nano applies projection hooks in the model loader. Generic rotated KV
+    # and GDN compression do not describe its cache, even in S-Mode.
+    nano = recipe.recipe_id == "nemochonk"
+    if mode == ComputeMode.LOSSLESS or nano:
+        primary, secondary = recipe.primary_speculation, recipe.fallback_speculation
+        if nano and resolved_tier != ChipTier.M5_NAX:
+            primary, secondary = secondary, primary
         return SModeProfile(
-            compute_mode=ComputeMode.LOSSLESS,
-            model_family=family,
+            compute_mode=mode,
+            model_family=recipe.attention_class if nano else family,
             model_type=str(model_type),
             chip_tier=resolved_tier,
             is_dual_die=resolved_dual,
@@ -984,10 +1010,13 @@ def build_smode_profile(
             relaxed_spec_kl_receipt_required=False,
             vision_precision=vision_prec,
             family_recipe_id=recipe.recipe_id,
-            speculation_strategy=recipe.primary_speculation,
-            fallback_speculation_strategy=recipe.fallback_speculation,
+            speculation_strategy=primary,
+            fallback_speculation_strategy=secondary,
             kv_quant_runtime_enabled=False,
-            kv_quant_runtime_policy=KV_RUNTIME_POLICY_OFF_LOSSLESS,
+            kv_quant_runtime_policy=(
+                KV_RUNTIME_POLICY_OFF_LOSSLESS if mode == ComputeMode.LOSSLESS
+                else recipe.kv_quant_runtime_policy
+            ),
             kv_compiled_verify_min_context=recipe.kv_compiled_verify_min_context,
             q4_verify_packs_enabled=False,
         )

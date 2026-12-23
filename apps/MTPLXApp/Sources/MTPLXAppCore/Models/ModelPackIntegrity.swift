@@ -410,9 +410,7 @@ extension MTPLXModelOption {
             sourceMarker: sourceMarker
         )
 
-        let expectedOfficial: MTPLXModelOption? = effectiveRepoID.flatMap { repoID in
-            Self.officialCatalog.first { $0.nameMatches(repoID) }
-        }
+        let expectedOfficial = effectiveRepoID.flatMap(Self.expectedCatalogPack(for:))
 
         if let expectedOfficial, let problem = expectedOfficial.packIdentityProblem(at: expanded) {
             issues.append(
@@ -491,15 +489,15 @@ extension MTPLXModelOption {
         }
 
         // 4. Core config, runtime contract, and tokenizer files.
-        let configURL = url.appendingPathComponent("config.json")
-        if let size = Self.regularFileSize(at: configURL) {
-            if size <= 0 {
-                issues.append(ModelPackIntegrityIssue(kind: .emptyFile, file: "config.json", detail: "file is 0 bytes"))
-            } else if Self.readJSONObject(at: configURL.path) == nil {
-                issues.append(ModelPackIntegrityIssue(kind: .corruptJSON, file: "config.json", detail: "not valid JSON"))
+        if !Self.hasValidCheckpointConfig(at: url) {
+            let name = Self.checkpointConfigName(at: url)
+            if let size = Self.regularFileSize(at: url.appendingPathComponent(name)) {
+                issues.append(size == 0
+                    ? ModelPackIntegrityIssue(kind: .emptyFile, file: name, detail: "file is 0 bytes")
+                    : ModelPackIntegrityIssue(kind: .corruptJSON, file: name, detail: "invalid checkpoint config"))
+            } else {
+                issues.append(ModelPackIntegrityIssue(kind: .missingFile, file: name, detail: "required config is missing"))
             }
-        } else {
-            issues.append(ModelPackIntegrityIssue(kind: .missingFile, file: "config.json", detail: "required config is missing"))
         }
 
         let sourceMarkerFiles = Set(Self.sourceMarkerFileList(from: sourceMarker))
@@ -632,7 +630,10 @@ extension MTPLXModelOption {
         var safetensorsToCheck = Set<String>()
         var expectedTensorsByShard: [String: [String]] = [:]
 
-        let safetensorsIndexURL = url.appendingPathComponent("model.safetensors.index.json")
+        let indexName = ["model.safetensors.index.json", "consolidated.safetensors.index.json"]
+            .first { fm.fileExists(atPath: url.appendingPathComponent($0).path) }
+            ?? "model.safetensors.index.json"
+        let safetensorsIndexURL = url.appendingPathComponent(indexName)
         let binIndexURL = url.appendingPathComponent("pytorch_model.bin.index.json")
         if fm.fileExists(atPath: safetensorsIndexURL.path) {
             if let parsed = Self.readJSONObject(at: safetensorsIndexURL.path),
@@ -646,7 +647,7 @@ extension MTPLXModelOption {
                     expectedTensorsByShard[shardName, default: []].append(tensorKey)
                 }
                 if expectedTensorsByShard.isEmpty {
-                    issues.append(ModelPackIntegrityIssue(kind: .corruptJSON, file: "model.safetensors.index.json", detail: "weight_map has no valid shard entries"))
+                    issues.append(ModelPackIntegrityIssue(kind: .corruptJSON, file: indexName, detail: "weight_map has no valid shard entries"))
                 } else {
                     for shardName in expectedTensorsByShard.keys.sorted() {
                         let shardURL = url.appendingPathComponent(shardName)
@@ -655,7 +656,7 @@ extension MTPLXModelOption {
                                 ? !sourceMarkerFiles.contains(shardName)
                                 : Self.hasCompleteOnDiskShardLayoutMismatching(shardName, at: url)
                             let indexRepairable = sourceMarkerFiles.isEmpty
-                                || sourceMarkerFiles.contains("model.safetensors.index.json")
+                                || sourceMarkerFiles.contains(indexName)
                             issues.append(
                                 ModelPackIntegrityIssue(
                                     kind: .missingFile,
@@ -665,7 +666,7 @@ extension MTPLXModelOption {
                                         : "shard listed in index is missing",
                                     isRemoteRepairable: !shardUnpublished,
                                     additionalRepairFiles: (shardUnpublished && indexRepairable)
-                                        ? ["model.safetensors.index.json"]
+                                        ? [indexName]
                                         : []
                                 )
                             )
@@ -681,14 +682,14 @@ extension MTPLXModelOption {
                     }
                 }
             } else {
-                issues.append(ModelPackIntegrityIssue(kind: .corruptJSON, file: "model.safetensors.index.json", detail: "unreadable or empty weight_map"))
+                issues.append(ModelPackIntegrityIssue(kind: .corruptJSON, file: indexName, detail: "unreadable or empty weight_map"))
             }
         } else if fm.fileExists(atPath: binIndexURL.path) {
             if !Self.hasCompleteIndexedWeights(at: url, indexName: "pytorch_model.bin.index.json") {
                 issues.append(ModelPackIntegrityIssue(kind: .missingFile, file: "pytorch_model.bin.index.json", detail: "one or more indexed weight shards are missing"))
             }
         } else if Self.containsShardNamedWeightFile(at: url) {
-            issues.append(ModelPackIntegrityIssue(kind: .missingFile, file: "model.safetensors.index.json", detail: "sharded weights found without index file"))
+            issues.append(ModelPackIntegrityIssue(kind: .missingFile, file: indexName, detail: "sharded weights found without index file"))
         } else {
             let singleURL = url.appendingPathComponent("model.safetensors")
             if let size = Self.regularFileSize(at: singleURL) {
@@ -747,7 +748,7 @@ extension MTPLXModelOption {
                             file: relPath,
                             detail: failure.detail,
                             additionalRepairFiles: failure.isIndexCoverageMismatch
-                                ? ["model.safetensors.index.json"]
+                                ? [indexName]
                                 : []
                         )
                     )
@@ -1091,6 +1092,8 @@ extension MTPLXModelOption {
         let fm = FileManager.default
         let markerFiles = [
             "config.json",
+            "params.json",
+            "consolidated.safetensors.index.json",
             "model.safetensors",
             "model.safetensors.index.json",
             "pytorch_model.bin.index.json",

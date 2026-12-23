@@ -489,6 +489,7 @@ class NemoChonkSModeConfig:
     output_weight_q8: bool = False
     output_weight_group_size: int = 64
     mtp_fp8_kv: bool = False
+    verify_affine_head: bool = False
 
 
 @dataclass
@@ -1820,6 +1821,7 @@ class NemoChonkDSACache:
         fp8_indexer: bool = True,
         kv_group_size: int = 128,
         step: int = 256,
+        dense_limit: int = 0,
     ):
         self.head_dim = int(head_dim)
         self.index_head_dim = int(index_head_dim)
@@ -1827,6 +1829,8 @@ class NemoChonkDSACache:
         self.fp8_indexer = bool(fp8_indexer)
         self.kv_group_size = int(kv_group_size)
         self.step = max(16, int(step))
+        self.dense_limit = int(dense_limit)
+        self.verify_limit: Optional[int] = None
         self._offset: int = 0
         self.idx_offset: int = 0
         self._offset_arr: Optional[mx.array] = None
@@ -1921,6 +1925,13 @@ class NemoChonkDSACache:
                 pass
         self._offset_arr = None
         self._tensor_offset_mode = False
+        # Do not carry verify padding into a later turn's cache growth.
+        if self.verify_limit is not None:
+            rows = max(self.verify_limit, self._offset, self.idx_offset)
+            self.kv_cache = self.kv_cache[:, :rows, :]
+            if self.idx_k_cache is not None:
+                self.idx_k_cache = self.idx_k_cache[:, :rows, :]
+            self.verify_limit = None
 
     @property
     def state_leaves(self) -> list[mx.array]:
@@ -1988,6 +1999,7 @@ class NemoChonkDSACache:
         meta_state: Any = None,
     ) -> None:
         """Rebind KV/indexer leaves, clear tensor-offset scratch, and restore offsets."""
+        self.verify_limit = None
         self._offset_arr = None
         self._tensor_offset_mode = False
         self._has_idx_leaf = False
@@ -4104,11 +4116,30 @@ def _gather_exact_lm_head_rows(
     return lm_head.weight[token_ids].astype(mx.float32)
 
 
+def _smode_verify_head(head: nn.Module, x: mx.array) -> Optional[mx.array]:
+    """Reuse the narrow affine reduction for the full rotated Bare-Speed head."""
+    from mtplx.attention_context import current_attention_phase, exact_verify_required
+
+    if (
+        current_attention_phase() != "decode_verify" or exact_verify_required()
+        or x.shape[:2] not in nemochonk_trunk.VERIFY_SHAPES
+        or type(head) is not HadamardRotatedQuantizedLinear or not _signed_h32(head)
+        or head.bits != 4 or head.weight.shape[0] != 262144
+        or not nemochonk_trunk.supported(
+            x, head.weight, head.scales, head.get("biases"), head.group_size, head.bits, head.mode
+        )
+    ):
+        return None
+    rotated = fwht_block(x, 32, head.hadamard_in_signs)
+    return nemochonk_trunk.project(rotated, head.weight, head.scales, head.biases, head.bits)[0]
+
+
 def _compute_lm_head_logits(
     lm_head: nn.Module,
     h: mx.array,
     *,
     unemb_logits_in_fp32: bool,
+    smode_verify: bool = False,
 ) -> mx.array:
     """Compute logits accumulating directly in FP32 with 0 B full FP32 weight copy."""
     hooks = get_nemochonk_kernels()
@@ -4146,6 +4177,10 @@ def _compute_lm_head_logits(
             scales = _module_tensor(lm_head, "scales")
             if isinstance(scales, mx.array) and scales.dtype in (mx.bfloat16, mx.float16):
                 h_in = h if h.dtype == scales.dtype else h.astype(scales.dtype)
+                if smode_verify:
+                    logits = _smode_verify_head(lm_head, h_in)
+                    if logits is not None:
+                        return logits.astype(mx.float32)
                 return lm_head(h_in).astype(mx.float32)
             if isinstance(lm_head, NemoChonkMXFP8Linear) and h.dtype in (mx.bfloat16, mx.float16):
                 return lm_head(h).astype(mx.float32)
@@ -4352,6 +4387,7 @@ class Model(nn.Module):
                         fp8_kv_cache=a_dsa.fp8_kv_cache,
                         fp8_indexer=a_dsa.fp8_indexer,
                         kv_group_size=a_dsa.kv_group_size,
+                        dense_limit=a_dsa.topk,
                     )
                 )
         return caches
@@ -4402,6 +4438,7 @@ class Model(nn.Module):
                 self.lm_head,
                 source,
                 unemb_logits_in_fp32=self.args.unemb_logits_in_fp32,
+                smode_verify=capture_rollback and self._smode_config.verify_affine_head,
             )
         if not return_hidden:
             return logits
@@ -4735,6 +4772,8 @@ class Model(nn.Module):
                 mtp_layer.self_attn.fp8_kv_cache = True
             stats["mtp_fp8_kv"] = len(self.mtp.layers)
 
+        stats["output_weight_bits"] = int(getattr(self.lm_head, "bits", 16))
+        stats["verify_affine_head_enabled"] = int(cfg.verify_affine_head)
         self.pack_fused_projections(eval_and_alias=True)
         # Materialize all newly quantized weights/scales/biases immediately on the
         # caller's stream so zero lazy cross-thread stream nodes can leak into worker evals.

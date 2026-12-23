@@ -482,6 +482,39 @@ final class ModelControlsLaunchTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testStoppedNanoDialSavesOnlyTheModeBeforePlay() throws {
+        let fake = try makeExecutable()
+        let builder = builder(fake)
+        let file = MTPLXSettingsStore(
+            settingsURL: fake.deletingLastPathComponent().appendingPathComponent("settings.json"),
+            modelFolderSharing: .off
+        )
+        var config = MTPLXAppConfiguration(
+            executablePath: fake.path, model: "Youssofal--NemoChonk-Nano-95B-A7B-MTPLX-Bare-Speed"
+        )
+        config.liveSettingsModelFamily = "nemochonk"
+        config.reasoningEffort = "xhigh"
+        let backend = MTPLXBackendStore(configuration: config, settingsStore: file)
+        let drafts = SettingsDraftStore(configuration: config)
+        drafts.draft.port = 8123
+        XCTAssertFalse(DaemonState.stopping.modelControlsRequireRestart)
+        XCTAssertTrue(DaemonState.running.modelControlsRequireRestart)
+        for mode in [MTPLXComputeMode.smodeStandard, .lossless] {
+            XCTAssertTrue(drafts.saveComputeModeIfStopped(mode, backend: backend))
+            XCTAssertEqual(try file.load().computeMode, mode.rawValue)
+            XCTAssertEqual(backend.configuration.port, config.port)
+            XCTAssertEqual(drafts.draft.port, 8123)
+            XCTAssertEqual(drafts.mergedForSave(against: backend.configuration).computeMode, mode.rawValue)
+            for target in LaunchTarget.allCases {
+                let args = try builder.buildServeCommand(configuration: backend.configuration, target: target).arguments
+                XCTAssertEqual(args.contains("--s-mode"), mode.isSMode, target.rawValue)
+                XCTAssertFalse(args.contains("--speculation"), target.rawValue)
+                XCTAssertEqual(value("--reasoning-effort", in: args), "xhigh", target.rawValue)
+            }
+        }
+    }
+
     // MARK: Sampler
 
     func testNanoLeavesModelDefaultsToTheEngineOnEveryTarget() throws {

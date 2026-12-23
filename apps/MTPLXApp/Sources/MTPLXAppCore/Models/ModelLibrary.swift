@@ -283,7 +283,10 @@ public struct ModelLibrary: Equatable, Sendable {
                 else { continue }
                 let runtimePath = canonical.appendingPathComponent("mtplx_runtime.json").path
                 let metadata = MTPLXRuntimeMetadata.read(at: runtimePath)
-                let reference = modelReference(metadata: metadata, directoryName: canonical.lastPathComponent)
+                // A direct child may link into the Hub. Its resolved basename is a revision.
+                let reference = explicitModelReference(metadata: metadata)
+                    ?? MTPLXModelOption.hfCacheRepoID(fromPath: canonical.path)
+                    ?? canonical.lastPathComponent.replacingOccurrences(of: "--", with: "/")
                 result.append(LocalModel(
                     path: canonical.path,
                     reference: reference,
@@ -310,7 +313,8 @@ public struct ModelLibrary: Equatable, Sendable {
         let declared = [metadata?.publicModelID, metadata?.rawJSON["served_model_id"] as? String]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
-        let reference = declared ?? directory.lastPathComponent.replacingOccurrences(of: "--", with: "/")
+        let reference = declared ?? MTPLXModelOption.hfCacheRepoID(fromPath: folder)
+            ?? directory.lastPathComponent.replacingOccurrences(of: "--", with: "/")
         if let official = MTPLXModelOption.option(matching: reference),
            official.packIdentityProblem(at: folder) == nil {
             return official.displayName
@@ -368,15 +372,5 @@ public struct ModelLibrary: Equatable, Sendable {
         return candidates.compactMap({ $0 })
             .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
             .first(where: { !$0.isEmpty })
-    }
-
-    private func modelReference(
-        metadata: MTPLXRuntimeMetadata?,
-        directoryName: String
-    ) -> String {
-        if let value = explicitModelReference(metadata: metadata) {
-            return value
-        }
-        return directoryName.replacingOccurrences(of: "--", with: "/")
     }
 }

@@ -131,6 +131,21 @@ final class DrafterAutoFetchTests: XCTestCase {
 
     // MARK: (a) Default mode on an eligible Mac
 
+    func testNanoAutoSkipsTheUnusedDownloadButHonorsExplicitBlocks() throws {
+        guard #available(macOS 26.2, *) else { return }
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pack = try makePack("Youssofal--NemoChonk-Nano-95B-A7B-MTPLX-Bare-Speed", in: root)
+        let row = OptionalDrafterInfo(available: true, installed: false, defaultInLossless: true)
+        for mode in MTPLXComputeMode.allCases {
+            let config = configuration(pack, computeMode: mode)
+            XCTAssertEqual(decision(config, generation: 5, gib: 128, row: row), .skip(.nativeMTPDefault))
+        }
+        let pinned = configuration(pack, computeMode: .smodeStandard, speculation: .blockDrafter)
+        XCTAssertEqual(decision(pinned, generation: 5, gib: 128),
+                       .fetch(pack: pack, drafterFolder: pack.appendingPathComponent("block_drafter", isDirectory: true)))
+    }
+
     func testDefaultModeOnAllAppleSiliconMacsFetchesTheMissingDrafter() async throws {
         // The upgrader this exists for: a 2.13.3 pack on disk, any Apple
         // Silicon Mac meeting the family's memory floor (36 GB for Qwen 4,

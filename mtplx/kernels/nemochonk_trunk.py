@@ -1,6 +1,6 @@
 # Copyright 2026 MTPLX Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Three- and four-row affine projections for the Nano attention and feed-forward blocks."""
+"""Three- and four-row affine projections for Nano blocks and target verification."""
 
 from functools import cache
 
@@ -125,7 +125,7 @@ def supported(x, w, scales, biases, group_size, bits, mode):
         and w.ndim == 2 and w.dtype == mx.uint32
         and (x.shape[-1], w.shape[0]) in (
             (3072, 18432), (3072, 4608), (3072, 4096), (3072, 12288),
-            (1536, 3072), (4096, 3072), (12288, 3072),
+            (1536, 3072), (4096, 3072), (12288, 3072), (3072, 262144),
         )
         and w.shape[1] == x.shape[-1] * bits // 32
         and biases is not None and scales.shape == biases.shape == (w.shape[0], x.shape[-1] // 64)

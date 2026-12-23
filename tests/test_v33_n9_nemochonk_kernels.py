@@ -1507,3 +1507,44 @@ def test_verify_ffn_matches_rotated_split_projections(dtype: mx.Dtype, bits: int
         mx.eval(result, expected)
         assert nc_moe.route_counters()["clamped_relu2_h32"] == before + 1
         assert mx.array_equal(result.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+def test_nano_smode_compiled_verify_keeps_rotated_bare_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the target call with the shipping H32 Q4 head and no model load."""
+    from types import SimpleNamespace
+    from mtplx.attention_context import attention_phase, row_stable_verify
+    from mtplx.kernels import nemochonk_trunk
+    from mtplx.models import nemochonk as nc
+
+    rng = np.random.default_rng(381)
+    dtype = mx.bfloat16 if nax_detect.nax_available() else mx.float16
+    w, s, b = mx.quantize(_rng_mx(rng, (64, 3072), dtype), group_size=64, bits=4)
+    q = SimpleNamespace(weight=mx.tile(w, (4096, 1)), scales=mx.tile(s, (4096, 1)),
+                        biases=mx.tile(b, (4096, 1)), bits=4, mode="affine", group_size=64)
+    signs = mx.where(mx.arange(3072) % 3 == 0, -1, 1).astype(mx.int8)
+    head = nc.HadamardRotatedQuantizedLinear(q, signs=signs)
+    mx.eval(head.parameters())
+    model = SimpleNamespace(model=lambda x, **kw: x, lm_head=head,
+                            args=SimpleNamespace(unemb_logits_in_fp32=True),
+                            _smode_config=nc.NemoChonkSModeConfig(verify_affine_head=True))
+    x = _rng_mx(rng, (1, 3, 3072), dtype)
+    seen = []
+    project = nemochonk_trunk.project
+
+    def record(*args, **kw):
+        seen.append(args[1].shape)
+        return project(*args, **kw)
+
+    monkeypatch.setattr(nemochonk_trunk, "project", record)
+    with attention_phase("decode_verify"):
+        assert nc._smode_verify_head(head, mx.zeros((1, 5, 3072), dtype)) is None
+        with row_stable_verify(True):
+            assert nc._smode_verify_head(head, x) is None
+        expected = head(x).astype(mx.float32)
+        verify = mx.compile(lambda h: nc.Model.__call__(model, h, capture_rollback=True))
+        actual = verify(x)
+        assert mx.array_equal(actual, expected).item()
+        if nax_detect.nax_available() and nemochonk_trunk._tested_gpu():
+            assert seen == [(262144, 384)]
+    with attention_phase("prefill"):
+        assert nc._smode_verify_head(head, x) is None
