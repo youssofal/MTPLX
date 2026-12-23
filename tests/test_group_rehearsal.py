@@ -137,6 +137,16 @@ def test_a_request_never_waits_for_more_than_one_layer_of_a_size_check(fake_engi
     assert gr.run(state, lambda: False) is True and len(ran) == 160
 
 
+def test_a_request_during_the_last_layer_does_not_wait_for_the_invented_group(fake_engine, size_checks, monkeypatch) -> None:
+    runtime, _, ran = size_checks
+    monkeypatch.setattr(gr, "AGENTS", ())
+    monkeypatch.setattr(gr, "PLAIN", (24,))
+    monkeypatch.setattr(gr, "_agent", lambda driver: pytest.fail("somebody was waiting"))
+    state, _ = _server(_build_mini_qwen4_lm())
+    state.runtime = runtime
+    assert gr.run(state, lambda: len(ran) == 40) is False
+
+
 def test_a_group_whose_size_is_not_checked_yet_takes_another_step(size_checks) -> None:
     from mtplx.kernels import moe_grouped_verify
     from mtplx.runtime import extend_qwen4_moe_grouped_verify
