@@ -230,3 +230,17 @@ def test_a_rehearsal_that_could_not_lay_out_the_chat_says_so(monkeypatch):
     scheduler.drain()
     short, long = status["background"]["steps"]
     assert short["state"] == "ok" and long["state"] == "incomplete" and long["error"]
+
+
+def test_the_tokenizer_loads_beside_the_weights(monkeypatch, tmp_path):
+    import threading
+
+    from mtplx import runtime
+
+    where = []
+    monkeypatch.setattr(runtime, "_load_tokenizer_resilient",
+                        lambda path, config: where.append(threading.current_thread() is threading.main_thread()) or "tokenizer")
+    ours = runtime._tokenizer_beside_the_weights(tmp_path, {"model_type": "qwen4_moe"})
+    assert ours() == "tokenizer" and where == [False]
+    # A pack from elsewhere: a tokenizer that does not load is found before the weights are read.
+    assert runtime._tokenizer_beside_the_weights(tmp_path, {"model_type": "laguna"})() == "tokenizer" and where == [False, True]

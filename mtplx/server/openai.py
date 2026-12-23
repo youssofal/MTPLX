@@ -59578,8 +59578,10 @@ def _prewarm_gqa_packed_pipelines() -> bool:
         return False
 
 
-#: What the sixteen-token warm-up takes on an M5 Max; a start does not get longer.
-START_REHEARSAL_S = 0.6
+#: Enough to prove what a first answer runs on, so that a message sent the moment the
+#: server is ready finds it (1.6 s on an M5 Max). The first start after an update builds its
+#: kernels too: it stops here and goes on while idle.
+START_REHEARSAL_S = 2.0
 
 
 def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
@@ -59602,8 +59604,8 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         rehearse = _rehearsal_sizes(state) is not None
 
         def warm() -> dict[str, Any]:
-            # The same second of work either way: with the block drafter it goes into the
-            # programs a first answer runs on, and the idle server proves the rest.
+            # With the block drafter and on Nano the work goes into the programs a first
+            # answer runs on; the idle server proves the rest.
             with _rehearsal.rehearsing(0, seconds=START_REHEARSAL_S) if rehearse else nullcontext() as guard:
                 return _run_generation(
                     state,
