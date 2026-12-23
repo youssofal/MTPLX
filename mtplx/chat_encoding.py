@@ -311,6 +311,19 @@ def qwen4_tokenizer_model_type(tokenizer: Any) -> str | None:
     return None
 
 
+def tekken_v15_tokenizer(tokenizer: Any) -> Any | None:
+    """Return the underlying Tekken v15 tokenizer when ``tokenizer`` (or its wrapper) is one."""
+    for candidate in (tokenizer, getattr(tokenizer, "_tokenizer", None)):
+        if candidate is None:
+            continue
+        if callable(getattr(candidate, "encode_chat", None)) and (
+            type(candidate).__name__ == "TekkenV15Tokenizer"
+            or str(getattr(candidate, "version", "")).strip().lower() == "v15"
+        ):
+            return candidate
+    return None
+
+
 def encode_chat_messages(
     tokenizer: Any,
     messages: list[dict[str, Any]],
@@ -337,6 +350,16 @@ def encode_chat_messages(
             add_generation_prompt=add_generation_prompt,
             family=qwen4_mt,
             strict_effort=False,
+        )
+        return list(encoded.token_ids)
+    tekken = tekken_v15_tokenizer(tokenizer)
+    if tekken is not None:
+        encoded = tekken.encode_chat(
+            messages,
+            tools=tools,
+            reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
+            add_generation_prompt=add_generation_prompt,
         )
         return list(encoded.token_ids)
     thinking = bool(enable_thinking)

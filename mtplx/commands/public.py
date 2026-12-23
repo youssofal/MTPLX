@@ -1817,7 +1817,7 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
     mtplx_config = getattr(args, "mtplx_config", None)
     config_pinned = {
         key
-        for key in ("temperature", "top_p", "top_k")
+        for key in ("temperature", "top_p", "top_k", "min_p")
         if isinstance(mtplx_config, dict)
         and mtplx_config.get(key) is not None
         and getattr(args, key, None) is not None
@@ -1866,6 +1866,15 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
         injected.add("top-k")
     current_depth = getattr(args, "depth", None)
     if (
+        "min-p" not in cli_flags
+        and "default-min-p" not in cli_flags
+        and "min_p" not in config_pinned
+        and getattr(args, "min_p", None) is None
+        and sampler.get("min_p") is not None
+    ):
+        args.min_p = float(sampler["min_p"])
+        injected.add("min-p")
+    if (
         "depth" not in cli_flags
         and draft_semantics.request_field == "depth"
         and (
@@ -1877,6 +1886,11 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
         )
     ):
         args.depth = draft_semantics.default
+        if descriptor.backend_id == "nemochonk":
+            from mtplx.nax_detect import nax_available
+
+            if nax_available():
+                args.depth = 2
     # Injected-default provenance (same contract as
     # _apply_qwen36_35b_optimized_speed_defaults): the family draft values
     # below must reach the daemon as the launch draft sampler even when the
@@ -8122,14 +8136,19 @@ def _maybe_auto_fetch_optional_drafter(
     explicit_bd = spec_norm in {"block-drafter", "block", "dflash2"}
     if not status.get("default_in_lossless") and not include_smode_only and not explicit_bd:
         return status
-    if not include_smode_only and not explicit_bd:
+    if not explicit_bd and (not include_smode_only or status.get("family") == "nemochonk"):
         try:
-            from mtplx.nax_detect import lossless_default_dflash2_eligible
+            from mtplx.nax_detect import auto_prefers_embedded_mtp, lossless_default_dflash2_eligible
 
             family = status.get("family") or _detect_optional_drafter_family(
                 root, repo_id=repo_id
             )
-            if not lossless_default_dflash2_eligible(family):
+            eligible = (
+                not auto_prefers_embedded_mtp(family)
+                if include_smode_only
+                else lossless_default_dflash2_eligible(family)
+            )
+            if not eligible:
                 return {
                     **status,
                     "attempted": False,
@@ -14504,6 +14523,8 @@ def _cmd_serve_public_impl(args: Any) -> int:
         cmd.extend(["--top-p", str(args.top_p)])
     if getattr(args, "top_k", None) is not None:
         cmd.extend(["--top-k", str(args.top_k)])
+    if getattr(args, "min_p", None) is not None:
+        cmd.extend(["--min-p", str(args.min_p)])
     if getattr(args, "default_presence_penalty", None):
         cmd.extend(["--default-presence-penalty", str(args.default_presence_penalty)])
     if getattr(args, "default_frequency_penalty", None):
@@ -17355,6 +17376,7 @@ def _server_sampler_command_suffix(args: Any, *, include_draft: bool) -> str:
         ("temperature", "--default-temperature"),
         ("top_p", "--default-top-p"),
         ("top_k", "--top-k"),
+        ("min_p", "--min-p"),
     ):
         value = getattr(args, attr, None)
         if value is not None:
@@ -18738,6 +18760,7 @@ def _with_server_policy_args(
         ("retrieval_trust_remote_code", False),
         ("api_key_file", None),
         ("api_key_source", "none"),
+        ("min_p", None),
         ("default_presence_penalty", 0.0),
         ("default_frequency_penalty", 0.0),
         ("paged_kv_quantization", "off"),

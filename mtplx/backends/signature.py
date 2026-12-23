@@ -30,12 +30,18 @@ QWEN4 = "qwen4_exp"
 QWEN3_5 = "qwen3_5"
 #: The same trunk with routed experts (mlx-lm ``qwen3_5_moe``).
 QWEN3_5_MOE = "qwen3_5_moe"
+#: Mistral 5 Nano hybrid trunk (GDP H=3 + DSA FP8 MQA + 3-stream wide residual + Latent MoE).
+NEMOCHONK = "nemochonk"
 
 HYPER_CONNECTIONS = "hyper_connections"
 RECURRENT_LAYERS = "recurrent_layers"
 SELECTED_ROW_ATTENTION = "selected_row_attention"
 NGRAM_ROWS = "ngram_rows"
 ROUTED_EXPERTS = "routed_experts"
+GDP_LAYERS = "gdp_layers"
+DSA_ATTENTION = "dsa_attention"
+WIDE_RESIDUAL = "wide_residual"
+LATENT_MOE = "latent_moe"
 
 _RECURRENT_KEYS = (
     "linear_num_value_heads",
@@ -166,12 +172,72 @@ _SCHEMAS[QWEN3_5_MOE] = _Schema(
     read=_SCHEMAS[QWEN3_5].read,
     implemented=_SCHEMAS[QWEN3_5].implemented,
 )
+_SCHEMAS[NEMOCHONK] = _Schema(
+    names=frozenset(
+        {
+            "nemochonk",
+            "nemochonk_text",
+            "mistral_large5",
+            "mistral_large5_text",
+        }
+    ),
+    read=_SHARED_READ_KEYS
+    | {
+        "dim",
+        "n_layers",
+        "hidden_dim",
+        "n_heads",
+        "n_kv_heads",
+        "norm_eps",
+        "tied_embeddings",
+        "nope",
+        "dsa",
+        "moe",
+        "mtp",
+        "mtp_num_hidden_layers",
+        "hybrid_layer_pattern",
+        "layer_naming_convention",
+        "ffn_type",
+        "squared_relu_tanh_clamp_scale",
+        "unemb_logits_in_fp32",
+        "gdp",
+        "residual",
+        "quantization",
+        "converted",
+        "vision_encoder",
+        "vision_config",
+        "hadamard",
+        "mtplx_nemochonk_precision",
+        "mtplx_nemochonk_rotation",
+        "mtplx_precision_variant",
+        # Optional null/disabled Mistral params.json trunk fields
+        "ragged_attention",
+        "softmax_tanh_gating",
+        "llama_4_scaling",
+        "q_lora_rank",
+        "qk_rope_head_dim",
+        "qk_nope_head_dim",
+        "kv_lora_rank",
+        "v_head_dim",
+        "ssmax_scaling",
+        "lerope",
+        "yarn",
+        "kv_sharing",
+    },
+    implemented={
+        "ffn_type": ("squared_relu", None),
+        "nope": ("nope", None),
+        "unemb_logits_in_fp32": (True, None),
+        "layer_naming_convention": ("megatron", None),
+    },
+)
 
 #: Blocks a family has whether or not its config spells their sizes out.
 _IMPLIED_BLOCKS: dict[str, frozenset[str]] = {
     QWEN4: frozenset({RECURRENT_LAYERS, HYPER_CONNECTIONS}),
     QWEN3_5: frozenset({RECURRENT_LAYERS}),
     QWEN3_5_MOE: frozenset({RECURRENT_LAYERS, ROUTED_EXPERTS}),
+    NEMOCHONK: frozenset({GDP_LAYERS, DSA_ATTENTION, WIDE_RESIDUAL, LATENT_MOE, ROUTED_EXPERTS}),
 }
 
 #: Sizes a hyper-connection trunk cannot be built without.  The model class
@@ -195,6 +261,25 @@ _SIZES_A_BLOCK_STATES = {
 _MTP_READ_KEYS = frozenset({"num_hidden_layers", "layer_types"})
 _MTP_INERT_KEYS = frozenset({"hybrid", "rope_theta"})
 _MTP_IMPLEMENTED = {"mtp_use_hidden_state_from_layer": (None,)}
+
+_NEMOCHONK_MTP_READ_KEYS = frozenset(
+    {
+        "n_layers",
+        "depth",
+        "ragged_attention",
+        "target_activation_layers",
+        "norm_strategy",
+        "dspark",
+        "is_moe",
+        "nope",
+        "shortcut_moe",
+        "dsa",
+    }
+)
+_NEMOCHONK_MTP_IMPLEMENTED = {
+    "norm_strategy": ("megatron", None),
+    "nope": ("nope", None),
+}
 
 
 @dataclass(frozen=True)
@@ -277,6 +362,12 @@ def is_qwen4(config: Mapping[str, Any] | None) -> bool:
     return family(config) == QWEN4
 
 
+def is_nemochonk(config: Mapping[str, Any] | None) -> bool:
+    """Whether ``config`` loads as the Mistral 5 Nano (NemoChonk) hybrid trunk."""
+
+    return family(config) == NEMOCHONK
+
+
 def explicit_blocks(text: Mapping[str, Any]) -> dict[str, Any]:
     """Resolve a hyper-connection text config with explicit per-variant defaults.
 
@@ -314,7 +405,7 @@ def renamed_plain_trunk(config: Mapping[str, Any] | None) -> str | None:
     """
 
     signature = read(config)
-    if signature is None or signature.named or signature.unread or signature.family == QWEN4:
+    if signature is None or signature.named or signature.unread or signature.family in {QWEN4, NEMOCHONK}:
         return None
     return signature.family
 
@@ -357,10 +448,36 @@ def read_keys(family: str) -> frozenset[str]:
 
 def _named_family(config: Mapping[str, Any] | None) -> str | None:
     names = model_types(config)
-    return next((family for family, schema in _SCHEMAS.items() if names & schema.names), None)
+    found = next((family for family, schema in _SCHEMAS.items() if names & schema.names), None)
+    if found is not None:
+        return found
+    raw_archs = (config or {}).get("architectures")
+    if isinstance(raw_archs, (list, tuple)):
+        arch_text = " ".join(str(item).lower().replace("-", "_") for item in raw_archs)
+        if any(
+            token in arch_text
+            for token in ("nemochonk", "mistrallarge5", "mistral_large5")
+        ):
+            return NEMOCHONK
+    return None
 
 
 def _family_of_blocks(text: Mapping[str, Any]) -> str | None:
+    gdp = text.get("gdp")
+    dsa = text.get("dsa")
+    residual = text.get("residual")
+    wide_res = residual.get("wide_residual") if isinstance(residual, Mapping) else None
+    moe = text.get("moe")
+    if (
+        isinstance(gdp, Mapping)
+        and isinstance(dsa, Mapping)
+        and (
+            isinstance(text.get("hybrid_layer_pattern"), str)
+            or isinstance(wide_res, Mapping)
+            or (isinstance(moe, Mapping) and _positive(moe.get("expert_latent_dim")))
+        )
+    ):
+        return NEMOCHONK
     if not all(_positive(text.get(key)) for key in _RECURRENT_KEYS):
         return None
     if _positive(text.get("hc_count")) and _positive(text.get("hc_lowrank")):
@@ -371,7 +488,9 @@ def _family_of_blocks(text: Mapping[str, Any]) -> str | None:
 
 
 def _blocks(text: Mapping[str, Any]) -> frozenset[str]:
-    present = {RECURRENT_LAYERS}
+    present: set[str] = set()
+    if all(_positive(text.get(key)) for key in _RECURRENT_KEYS) or _positive(text.get("hc_count")):
+        present.add(RECURRENT_LAYERS)
     if _positive(text.get("hc_count")):
         present.add(HYPER_CONNECTIONS)
     if _positive(text.get("num_experts")):
@@ -380,6 +499,18 @@ def _blocks(text: Mapping[str, Any]) -> frozenset[str]:
         present.add(SELECTED_ROW_ATTENTION)
     if text.get("ple_layer_ids"):
         present.add(NGRAM_ROWS)
+    if isinstance(text.get("gdp"), Mapping):
+        present.add(GDP_LAYERS)
+    if isinstance(text.get("dsa"), Mapping):
+        present.add(DSA_ATTENTION)
+    residual = text.get("residual")
+    if isinstance(residual, Mapping) and isinstance(residual.get("wide_residual"), Mapping):
+        present.add(WIDE_RESIDUAL)
+    moe = text.get("moe")
+    if isinstance(moe, Mapping) and _positive(moe.get("num_experts")):
+        present.add(ROUTED_EXPERTS)
+        if _positive(moe.get("expert_latent_dim")):
+            present.add(LATENT_MOE)
     return frozenset(present)
 
 
@@ -419,6 +550,11 @@ def _unread(text: Mapping[str, Any], family: str, *, named: bool = False) -> lis
     if family == QWEN4:
         if not named:
             problems += _unstated_sizes(text)
+    elif family == NEMOCHONK:
+        head = text.get("mtp")
+        if isinstance(head, Mapping):
+            problems += _nemochonk_head_problems(head)
+        return problems
     else:
         problems += _layer_pattern_problems(text)
     head = text.get("mtp")
@@ -475,8 +611,19 @@ def _head_problems(head: Mapping[str, Any]) -> list[str]:
     return problems
 
 
+def _nemochonk_head_problems(head: Mapping[str, Any]) -> list[str]:
+    known = _NEMOCHONK_MTP_READ_KEYS | _MTP_INERT_KEYS | frozenset(_NEMOCHONK_MTP_IMPLEMENTED)
+    problems = [f"key 'mtp.{key}' is not read by any model class" for key in sorted(set(head) - known)]
+    problems += _unimplemented(head, _NEMOCHONK_MTP_IMPLEMENTED, prefix="mtp.")
+    return problems
+
+
 __all__ = [
+    "DSA_ATTENTION",
+    "GDP_LAYERS",
     "HYPER_CONNECTIONS",
+    "LATENT_MOE",
+    "NEMOCHONK",
     "NGRAM_ROWS",
     "QWEN3_5",
     "QWEN3_5_MOE",
@@ -486,8 +633,10 @@ __all__ = [
     "SELECTED_ROW_ATTENTION",
     "Signature",
     "UPSTREAM_NAMES_KEY",
+    "WIDE_RESIDUAL",
     "explicit_blocks",
     "family",
+    "is_nemochonk",
     "is_qwen4",
     "model_types",
     "read",

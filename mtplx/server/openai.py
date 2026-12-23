@@ -96,6 +96,7 @@ from mtplx.mtp_batch_numerics import (
     normalize_mtp_batch_numerics,
 )
 from mtplx.backends.descriptors import (
+    NEMOCHONK_SAMPLER_DEFAULTS,
     BackendDescriptor,
     ReasoningCodec,
     assistant_target_distribution_choices,
@@ -122,7 +123,11 @@ from mtplx.chat_encode_cache import (
     ChatEncodeCache,
     ChatSegmentEncodeMemo,
 )
-from mtplx.chat_encoding import encode_chat_messages, is_gemma4_tokenizer
+from mtplx.chat_encoding import (
+    encode_chat_messages,
+    is_gemma4_tokenizer,
+    tekken_v15_tokenizer,
+)
 from mtplx.token_prefix import common_prefix_len
 from mtplx.server.stream_recovery import (
     _ATTEMPT_PROMPT_IDS_KEY,
@@ -168,7 +173,11 @@ from mtplx.reasoning_effort import (
     normalize_reasoning_effort as _normalize_reasoning_effort,
 )
 from mtplx.retrieval import RetrievalError, RetrievalTrustError
-from mtplx.sampling import NonFiniteLogitsError, SamplerConfig
+from mtplx.sampling import (
+    NonFiniteLogitsError,
+    SamplerConfig,
+    client_controls as _sampler_client_controls,
+)
 from mtplx.server.request_policy import (
     BackgroundBusyBypass,
     resolve_request_policy,
@@ -229,6 +238,7 @@ def _normalize_server_fan_mode(value: Any, *, default: str = FAN_MODE_DEFAULT) -
         return FAN_MODE_OVERDRIVE
     return normalize_fan_mode(value, default=default)
 from mtplx.reasoning_codecs import (
+    MISTRAL_REASONING_PARSERS,
     QWEN_STYLE_REASONING_BLOCK_RE,
     QWEN_STYLE_REASONING_CLOSE_RE,
     QWEN_STYLE_REASONING_CONTROL_RE,
@@ -242,9 +252,16 @@ from mtplx.reasoning_codecs import (
     strip_qwen_style_reasoning_from_content,
     stream_splitter_for_parser,
 )
+from mtplx.tool_calling import (
+    MISTRAL_ARGS,
+    MISTRAL_CALL_ID,
+    MISTRAL_TOOL_CALLS,
+    parse_mistral_tool_calls,
+)
 from mtplx.server.dashboard_state import DashboardState, InFlightHandle
 from mtplx.server.flight_recorder import FlightRecorder, resolve_flight_recorder
 from mtplx.decode_timing import decode_rate, decode_timing, initial_batch_size, token_span_rate
+from mtplx.version import __version__ as _mtplx_version
 from mtplx.server.stream_rate import PhaseRateMeter, decode_phase_for_fields
 from mtplx import thermal_pressure as _thermal_pressure
 from mtplx import overdrive as _overdrive
@@ -275,6 +292,7 @@ from mtplx.server.omlx_bridge import (
 from mtplx.server.omlx_bridge.tool_calling import (
     PYTHONIC_TOOL_CALL_END,
     PYTHONIC_TOOL_CALL_START,
+    ToolCallExtraction,
     decode_escaped_tool_text as _decode_escaped_tool_text,
     order_tool_arguments_for_client_display as _order_tool_arguments_for_client_display,
     tool_arguments_exact as _tool_arguments_exact,
@@ -3605,18 +3623,29 @@ def _model_family_for_state(state: "ServerState") -> str:
         return "unknown"
 
 
-def _is_default_lossless_block_drafter_state(state: Any, runtime: Any) -> bool:
-    """True when ``state``/``runtime`` is the allowlisted Qwen4-35B-A3B MoE family."""
-    if _model_family_for_state(state) == "qwen4_moe":
-        return True
+def _default_lossless_block_drafter_family_name(state: Any, runtime: Any) -> str | None:
+    """Return the allowlisted lossless DFlash2 family name for ``state``/``runtime``, else None."""
+    fam = _model_family_for_state(state)
+    if fam in {"qwen4_moe", "nemochonk"}:
+        return fam
     if runtime is None:
-        return False
+        return None
     try:
-        from mtplx.generation import _default_lossless_block_drafter_family
+        from mtplx.generation import _default_lossless_block_drafter_family_name as _rt_family
 
-        return bool(_default_lossless_block_drafter_family(runtime))
+        return _rt_family(runtime)
     except Exception:
-        return False
+        try:
+            from mtplx.generation import _default_lossless_block_drafter_family
+
+            return "qwen4_moe" if _default_lossless_block_drafter_family(runtime) else None
+        except Exception:
+            return None
+
+
+def _is_default_lossless_block_drafter_state(state: Any, runtime: Any) -> bool:
+    """True when ``state``/``runtime`` is an allowlisted lossless DFlash2 MoE family."""
+    return _default_lossless_block_drafter_family_name(state, runtime) is not None
 
 
 def _reasoning_codec_for_state(state: "ServerState") -> "ReasoningCodec":
@@ -5824,6 +5853,10 @@ def _install_mtp_lane_on_owner(state, installer, settings, *, native):
 
 
 class ServerState:
+    @staticmethod
+    def flight_energy_sample() -> dict[str, Any]:
+        return _request_energy_sample()
+
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         _coerce_family_verify_strategy(args)
@@ -6268,6 +6301,45 @@ class ServerState:
             ),
         )
         self.v3_scheduler_hook = _load_optional_v3_scheduler_hook()
+        self.nemochonk_smode_hooks: dict[str, int] | None = None
+        if (
+            self.compute_mode.wire_name != "lossless"
+            and self.runtime is not None
+            and getattr(self.runtime, "backend_id", None) == "nemochonk"
+        ):
+            _nc_model = getattr(self.runtime, "model", None)
+            _nc_text = getattr(_nc_model, "language_model", _nc_model)
+            if callable(getattr(_nc_text, "install_smode_hooks", None)):
+                from mtplx.backends.family_settings import (
+                    TENSOR_UNIT_GPU as _NC_TENSOR_UNIT_GPU,
+                    nemochonk_smode_levers as _nc_smode_levers,
+                )
+                from mtplx.models.nemochonk import NemoChonkSModeConfig
+
+                _nc_caps = (_NC_TENSOR_UNIT_GPU,) if _qwen4_tensor_unit_gpu() else ()
+                _nc_levers = _nc_smode_levers(
+                    compute_mode=self.compute_mode,
+                    capabilities=_nc_caps,
+                )
+                if _nc_levers.get("enabled"):
+                    _nc_cfg = NemoChonkSModeConfig(
+                        dense_trunk_quant=str(
+                            _nc_levers.get("dense_trunk_verify_packs") or "none"
+                        ),
+                        output_weight_q8=bool(_nc_levers.get("q8_output_weight", False)),
+                        verify_affine_head=_nc_levers["verify_affine_head"],
+                    )
+                    self.nemochonk_smode_hooks = self.model_scheduler.submit_foreground(
+                        _nc_text.install_smode_hooks,
+                        _nc_cfg,
+                        batch_key="startup.nemochonk_smode_hooks",
+                    ).result()
+                    _startup_line(
+                        "[5/6] Mistral 5 Nano S-Mode hooks active: "
+                        f"dense={_nc_cfg.dense_trunk_quant} "
+                        f"({self.nemochonk_smode_hooks.get('dense_trunk_quantized', 0)} layers), "
+                        f"output_q8={bool(self.nemochonk_smode_hooks.get('output_weight_q8', 0))}"
+                    )
         self.block_drafter_active = False
         self.block_drafter_path: str | None = None
         self.block_drafter_loaded_bytes: int = 0
@@ -6315,14 +6387,17 @@ class ServerState:
             if _spec_flag == "block-drafter":
                 _want_eager_bd = True
             elif _spec_flag == "auto":
+                _bd_family = _default_lossless_block_drafter_family_name(self, self.runtime)
                 if self.compute_mode.wire_name != "lossless":
-                    _want_eager_bd = True
-                elif _is_default_lossless_block_drafter_state(self, self.runtime):
+                    from mtplx.nax_detect import auto_prefers_embedded_mtp
+
+                    _want_eager_bd = not auto_prefers_embedded_mtp(_bd_family)
+                elif _bd_family is not None:
                     try:
                         from mtplx.nax_detect import lossless_default_dflash2_eligible
 
                         _want_eager_bd = lossless_default_dflash2_eligible(
-                            "qwen4_moe",
+                            _bd_family,
                             memory_budget_bytes=self.memory_budget_bytes,
                         )
                     except Exception:
@@ -6600,12 +6675,17 @@ class ServerState:
         _plan_model_path = getattr(self.runtime, "model_path", None)
         _plan_model_config: dict[str, Any] | None = None
         if _plan_model_path is not None:
-            try:
-                _plan_model_config = json.loads(
-                    (Path(_plan_model_path) / "config.json").read_text()
-                )
-            except (OSError, ValueError):
-                _plan_model_config = None
+            for _cfg_name in ("config.json", "params.json"):
+                _cfg_file = Path(_plan_model_path) / _cfg_name
+                if not _cfg_file.is_file():
+                    continue
+                try:
+                    _loaded_cfg = json.loads(_cfg_file.read_text(encoding="utf-8"))
+                    if isinstance(_loaded_cfg, dict):
+                        _plan_model_config = _loaded_cfg
+                        break
+                except (OSError, ValueError):
+                    continue
         _plan_contract = (
             load_runtime_contract(_plan_model_path)[0]
             if _plan_model_path is not None
@@ -6725,14 +6805,25 @@ class ServerState:
         _plan_ple_pinned_bytes = _ple_pinned_metadata_bytes(self)
         if _callable_accepts_keyword(_plan_memory, "ple_pinned_metadata_bytes"):
             _plan_inputs["ple_pinned_metadata_bytes"] = int(_plan_ple_pinned_bytes)
+        self.block_drafter_ring_bytes_per_token = 0
+        self.block_drafter_ring_fixed_bytes = 0
+        self.block_drafter_tap_transient_bytes = 0
         _plan_bd_active = bool(
             getattr(self, "block_drafter_active", False)
             or getattr(self.runtime, "dflash2", None) is not None
             or getattr(self.runtime, "block_drafter", None) is not None
         )
+        _plan_bd_path = getattr(self, "block_drafter_path", None)
         if _plan_bd_active:
+            from mtplx.generation import (
+                _prefill_chunk_size as _plan_prefill_chunk_size,
+            )
             from mtplx.memory_plan import (
+                block_drafter_has_unbounded_layers as _plan_bd_has_unbounded,
                 block_drafter_memory_bytes as _plan_block_drafter_bytes,
+                block_drafter_prefill_transient_bytes as _plan_bd_tap_transient,
+                block_drafter_ring_linear_terms as _plan_bd_ring_linear,
+                block_drafter_weights_bytes as _plan_bd_weights_bytes,
             )
 
             _plan_bd_loaded = (
@@ -6741,12 +6832,63 @@ class ServerState:
                 or int(getattr(self.runtime, "block_drafter_bytes", 0) or 0)
                 or None
             )
-            _plan_inputs["block_drafter_bytes"] = _plan_block_drafter_bytes(
-                _plan_model_config,
-                drafter_path=getattr(self, "block_drafter_path", None),
-                loaded_weights_bytes=_plan_bd_loaded,
-                active=True,
+            if _plan_bd_has_unbounded(_plan_model_config, drafter_path=_plan_bd_path):
+                _bd_ring_pt, _bd_ring_fixed = _plan_bd_ring_linear(
+                    _plan_model_config, drafter_path=_plan_bd_path
+                )
+                _bd_chunk_tokens = (
+                    int(args.prefill_chunk_tokens)
+                    if getattr(args, "prefill_chunk_tokens", None)
+                    else _plan_prefill_chunk_size(int(self.model_context_window_max))
+                )
+                _bd_tap_bytes = _plan_bd_tap_transient(
+                    _plan_model_config,
+                    chunk_size=_bd_chunk_tokens,
+                    drafter_path=_plan_bd_path,
+                )
+                _plan_inputs["block_drafter_bytes"] = _plan_bd_weights_bytes(
+                    _plan_model_config,
+                    drafter_path=_plan_bd_path,
+                    loaded_weights_bytes=_plan_bd_loaded,
+                    active=True,
+                    mtp_enabled=bool(getattr(self.runtime, "mtp_enabled", False)),
+                    model=getattr(self.runtime, "model", None),
+                )
+                _plan_inputs["block_drafter_ring_bytes_per_token"] = _bd_ring_pt
+                _plan_inputs["block_drafter_ring_fixed_bytes"] = _bd_ring_fixed
+                _plan_inputs["block_drafter_tap_transient_bytes"] = _bd_tap_bytes
+                self.block_drafter_ring_bytes_per_token = int(_bd_ring_pt)
+                self.block_drafter_ring_fixed_bytes = int(_bd_ring_fixed)
+                self.block_drafter_tap_transient_bytes = int(_bd_tap_bytes)
+            else:
+                _plan_inputs["block_drafter_bytes"] = _plan_block_drafter_bytes(
+                    _plan_model_config,
+                    drafter_path=_plan_bd_path,
+                    loaded_weights_bytes=_plan_bd_loaded,
+                    active=True,
+                    mtp_enabled=bool(getattr(self.runtime, "mtp_enabled", False)),
+                    model=getattr(self.runtime, "model", None),
+                )
+        if getattr(self.runtime, "backend_id", None) == "nemochonk":
+            from mtplx.memory_plan import (
+                gdn_state_bytes_from_config as _plan_gdp_state_from_config,
+                resolve_nemochonk_draft_head_layout as _plan_nano_head_layout,
             )
+
+            _nano_plan_cfg = _plan_model_config or getattr(self.runtime, "config", None)
+            _plan_inputs["fixed_cache_bytes"] = int(
+                _plan_gdp_state_from_config(_nano_plan_cfg)
+            )
+            _plan_inputs["kv_quantization"] = "off"
+            _nano_head = _plan_nano_head_layout(
+                _nano_plan_cfg,
+                model=getattr(self.runtime, "model", None),
+                mtp_enabled=bool(getattr(self.runtime, "mtp_enabled", False)),
+            )
+            if _nano_head.shared_shortlist_bytes > 0:
+                _plan_inputs["coarse_draft_vocab_bytes"] = int(
+                    _nano_head.shared_shortlist_bytes
+                )
         if getattr(self.runtime, "backend_id", None) == "inkling2_loop":
             # Its block drafter keeps one growing KV. Each sliding visit keeps its own ring.
             draft = self.runtime.draft_footprint
@@ -6778,6 +6920,40 @@ class ServerState:
             if _ar_transients is not None:
                 _plan_inputs["runtime_transients_bytes"] = _ar_transients
         _fit_plan = _plan_memory(**_plan_inputs)
+        self.block_drafter_max_fit_tokens = None
+        _mtp_fallback_plan_inputs: dict[str, Any] | None = None
+        if (
+            _plan_bd_active
+            and _plan_inputs.get("block_drafter_ring_bytes_per_token", 0) > 0
+            and str(getattr(args, "speculation", "auto") or "auto").strip().lower() == "auto"
+            and bool(getattr(self.runtime, "mtp_enabled", False))
+            and _fit_plan.available
+            and int(_fit_plan.context_window_fit) < int(self.model_context_window_max)
+        ):
+            # Keep already-loaded drafter weights in the resident bill; drop
+            # only the per-request growing ring and tap transient when embedded
+            # MTP handles prompts beyond the DFlash2 fit ceiling.
+            _mtp_fit_inputs = dict(_plan_inputs)
+            _mtp_fit_inputs["block_drafter_ring_bytes_per_token"] = 0
+            _mtp_fit_inputs["block_drafter_ring_fixed_bytes"] = 0
+            _mtp_fit_inputs["block_drafter_tap_transient_bytes"] = 0
+            _mtp_fit_plan = _plan_memory(**_mtp_fit_inputs)
+            if _mtp_fit_plan.available and int(_mtp_fit_plan.context_window_fit) > int(
+                _fit_plan.context_window_fit
+            ):
+                _bd_cap = int(_fit_plan.context_window_fit)
+                self.block_drafter_max_fit_tokens = _bd_cap
+                try:
+                    setattr(self.runtime, "_block_drafter_max_fit_tokens", _bd_cap)
+                except Exception:
+                    pass
+                _fit_plan = _mtp_fit_plan
+                _mtp_fallback_plan_inputs = _mtp_fit_inputs
+                _startup_line(
+                    "[5/6] Memory plan: optional block drafter fits up to "
+                    f"{_bd_cap} tokens; longer prompts up to "
+                    f"{_mtp_fit_plan.context_window_fit} tokens fall back to embedded MTP"
+                )
         _machine_fit = _machine_fit_for_default_window(_fit_plan)
         if _fit_plan.available and not _fit_plan.model_fits and not self.allow_swap:
             _startup_line(
@@ -6812,13 +6988,22 @@ class ServerState:
             _dense_decode_max_context as _dense_decode_ceiling,
         )
 
-        _plan_inputs["requested_context"] = (
+        _final_plan_inputs = (
+            dict(_mtp_fallback_plan_inputs)
+            if (
+                _mtp_fallback_plan_inputs is not None
+                and self.block_drafter_max_fit_tokens is not None
+                and int(self.context_window) > int(self.block_drafter_max_fit_tokens)
+            )
+            else dict(_plan_inputs)
+        )
+        _final_plan_inputs["requested_context"] = (
             int(self.context_window)
             if requested_context_window > 0 or self.allow_swap
             else None
         )
-        _plan_inputs["dense_decode_ceiling"] = int(_dense_decode_ceiling())
-        self.memory_plan = _plan_memory(**_plan_inputs)
+        _final_plan_inputs["dense_decode_ceiling"] = int(_dense_decode_ceiling())
+        self.memory_plan = _plan_memory(**_final_plan_inputs)
         if self.memory_plan.available:
             _startup_line(
                 f"[5/6] Memory plan: {_describe_memory_plan(self.memory_plan)}"
@@ -8796,12 +8981,18 @@ def _resolve_context_window(tokenizer: Any, model_path: str) -> int:
     if isinstance(tokenizer_max, int):
         candidates.append(tokenizer_max)
 
-    config_path = Path(model_path) / "config.json"
-    if config_path.exists():
-        try:
-            config = json.loads(config_path.read_text())
-        except Exception:
-            config = {}
+    config = {}
+    for cfg_name in ("config.json", "params.json"):
+        config_path = Path(model_path) / cfg_name
+        if config_path.exists():
+            try:
+                loaded = json.loads(config_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    config = loaded
+                    break
+            except Exception:
+                config = {}
+    if config:
         for section in (config, config.get("text_config", {})):
             if not isinstance(section, dict):
                 continue
@@ -9025,6 +9216,38 @@ def _gemma4_extract_and_flatten(
     return flattened, images
 
 
+def _pixtral_extract_images(
+    messages: Sequence[Any],
+) -> tuple[list[Any], list[bytes]]:
+    """Collect image payloads in prompt order without flattening Tekken v15 multimodal parts."""
+    ordered = list(messages)
+    images: list[bytes] = []
+    for msg in ordered:
+        content = (
+            msg.get("content")
+            if isinstance(msg, Mapping)
+            else getattr(msg, "content", None)
+        )
+        if not isinstance(content, (list, tuple)):
+            continue
+        for item in content:
+            if not isinstance(item, Mapping):
+                continue
+            item_type = str(item.get("type") or "").strip().lower()
+            if (
+                item_type in {"image", "image_url", "input_image"}
+                or "image_url" in item
+                or "image" in item
+            ):
+                raw_url = item.get("image_url") if "image_url" in item else item.get("image")
+                url = raw_url.get("url") if isinstance(raw_url, Mapping) else raw_url
+                if isinstance(url, (bytes, bytearray)):
+                    images.append(bytes(url))
+                elif isinstance(url, str) and url:
+                    images.append(_image_bytes_from_url(url))
+    return ordered, images
+
+
 def _prepare_chat_image_parts(state, messages):
     backend_id = getattr(getattr(state, "runtime", None), "backend_id", None)
     if backend_id == "inkling2_loop":
@@ -9035,6 +9258,12 @@ def _prepare_chat_image_parts(state, messages):
     if _is_qwen4_state(state):
         return _qwen4_extract_images_ordered(messages)
     spec = _server_vision_spec(state)
+    if (
+        backend_id == "nemochonk"
+        or getattr(spec, "model_type", "") == "pixtral"
+        or tekken_v15_tokenizer(getattr(getattr(state, "runtime", None), "tokenizer", None)) is not None
+    ):
+        return _pixtral_extract_images(messages)
     if backend_id == "gemma4_assistant" or getattr(spec, "model_type", "") == "gemma4":
         return _gemma4_extract_and_flatten(state, messages)
     return _vision_extract_and_flatten(messages)
@@ -9101,6 +9330,49 @@ def _vision_extract_and_flatten(
     return flattened, images
 
 
+def _expand_pixtral_image_placeholders(
+    prompt_ids: Sequence[int],
+    *,
+    image_pad_id: int,
+    image_end_id: int | None,
+    placeholder_sequences: Sequence[Sequence[int]],
+) -> list[int]:
+    """Expand each Pixtral image slot into its full ``[IMG, ..., IMG_BREAK, ..., IMG_END]`` sequence."""
+    ids = [int(tok) for tok in prompt_ids]
+    expanded: list[int] = []
+    image_index = 0
+    i = 0
+    n = len(ids)
+    while i < n:
+        tok = ids[i]
+        if tok == image_pad_id:
+            if image_index >= len(placeholder_sequences):
+                raise ValueError("prompt contains more image placeholders than images")
+            seq = [int(t) for t in placeholder_sequences[image_index]]
+            expanded.extend(seq)
+            image_index += 1
+            # Tekken v15 emits [IMG, IMG_END] before grid sizing; consume the
+            # trailing IMG_END when the Pixtral sequence already closes with it.
+            if (
+                image_end_id is not None
+                and seq
+                and seq[-1] == image_end_id
+                and i + 1 < n
+                and ids[i + 1] == image_end_id
+            ):
+                i += 2
+                continue
+        else:
+            expanded.append(tok)
+        i += 1
+    if image_index != len(placeholder_sequences):
+        raise ValueError(
+            "chat template dropped image placeholders: "
+            f"expected {len(placeholder_sequences)}, found {image_index}"
+        )
+    return expanded
+
+
 def _expand_image_pads(
     prompt_ids: list[int], *, image_pad_id: int, pad_counts: list[int]
 ) -> list[int]:
@@ -9161,6 +9433,7 @@ def _expanded_position(
 _VISION_EMBED_CACHE: (
     "OrderedDict[tuple[str, int], tuple[Any, int, tuple[int, int, int]]]"
 ) = OrderedDict()
+_PIXTRAL_PLACEHOLDER_CACHE: dict[tuple[str, int], tuple[int, ...]] = {}
 _VISION_EMBED_CACHE_MAX_ROWS = 32768
 # The cache is read on the request path and on the model-owner thread's
 # generation-final commit; mutations of the OrderedDict are serialized here.
@@ -9194,6 +9467,7 @@ def _vision_embed_cache_evict_locked(pinned: frozenset[tuple[str, int]]) -> None
         if key in pinned:
             continue
         evicted = _VISION_EMBED_CACHE.pop(key)
+        _PIXTRAL_PLACEHOLDER_CACHE.pop(key, None)
         cached_rows -= evicted[1]
 
 
@@ -9202,6 +9476,7 @@ def _clear_vision_embed_cache() -> int:
     with _VISION_EMBED_CACHE_LOCK:
         count = len(_VISION_EMBED_CACHE)
         _VISION_EMBED_CACHE.clear()
+        _PIXTRAL_PLACEHOLDER_CACHE.clear()
         return count
 
 
@@ -9303,14 +9578,24 @@ def _image_prompt_view(splice: Any) -> Callable[[Sequence[int]], list[int] | Non
 
     pad_id = int(splice.image_pad_token_id)
     pad_counts = [int(count) for count in splice.pad_counts]
+    placeholder_tokens = getattr(splice, "image_placeholder_tokens", None)
+    image_end_id = getattr(splice, "image_end_token_id", None)
 
     def keyed(text_ids: Sequence[int]) -> list[int] | None:
         try:
-            expanded = _expand_image_pads(
-                list(map(int, text_ids)),
-                image_pad_id=pad_id,
-                pad_counts=pad_counts,
-            )
+            if placeholder_tokens is not None:
+                expanded = _expand_pixtral_image_placeholders(
+                    list(map(int, text_ids)),
+                    image_pad_id=pad_id,
+                    image_end_id=image_end_id,
+                    placeholder_sequences=placeholder_tokens,
+                )
+            else:
+                expanded = _expand_image_pads(
+                    list(map(int, text_ids)),
+                    image_pad_id=pad_id,
+                    pad_counts=pad_counts,
+                )
         except ValueError:
             return None
         return vision_bank_key_ids(expanded, splice)
@@ -9566,12 +9851,14 @@ def _vision_rows_for_image(
     if getattr(runtime, "backend_id", None) == "inkling2_loop":
         image = decode_image(raw, preserve_alpha=True)
         return publish(*runtime.vision_tower.encode(image, preprocessor_config))
-    image = decode_image(raw)
+    pixtral = getattr(spec, "model_type", "") == "pixtral"
     gemma = getattr(spec, "model_type", "") == "gemma4"
-    if not gemma:
-        pixel_values, grids = preprocess_images([image], preprocessor_config)
-        pad_count = image_pad_token_count(grids[0], merge_size=int(preprocessor_config.get("merge_size", 2)))
-        grid = tuple(int(x) for x in grids[0])
+    if not pixtral:
+        image = decode_image(raw)
+        if not gemma:
+            pixel_values, grids = preprocess_images([image], preprocessor_config)
+            pad_count = image_pad_token_count(grids[0], merge_size=int(preprocessor_config.get("merge_size", 2)))
+            grid = tuple(int(x) for x in grids[0])
     # MLX builds the forward lazily. Keep one owner from first load through
     # eval and publication, including when different images both miss.
     queued = time.perf_counter()
@@ -9580,6 +9867,13 @@ def _vision_rows_for_image(
         if (hit := cached()) is not None:
             return hit
         tower = load_vision_tower(str(model_dir))
+        if pixtral:
+            rows, placeholder_tokens, grid_hw = tower.encode_image(raw)
+            gh, gw = int(grid_hw[0]), int(grid_hw[1])
+            placeholder_tuple = tuple(int(tok) for tok in placeholder_tokens)
+            with _VISION_EMBED_CACHE_LOCK:
+                _PIXTRAL_PLACEHOLDER_CACHE[cache_key] = placeholder_tuple
+            return publish(rows, int(rows.shape[0]), (1, gh, gw), wait_s=wait_s)
         if gemma:
             return publish(*tower.encode_image(image, preprocessor_config), wait_s=wait_s)
         rows, _deepstack = tower(pixel_values, grids)
@@ -9636,12 +9930,15 @@ def _materialize_vision_splice(
     if spec is None:
         raise ValueError("model has no vision tower")
     model_dir = _Path(str(getattr(spec, "model_dir", None) or state.args.model))
+    is_pixtral = getattr(spec, "model_type", "") == "pixtral"
     if getattr(spec, "model_type", "") == "inkling2_loop":
         preprocessor_config = _json.loads((model_dir / "processor_config.json").read_text())["image_processor"]
     elif getattr(spec, "model_type", "") == "gemma4":
         from mtplx.vision.gemma4_vision_tower import load_gemma4_image_processor_config
 
         preprocessor_config = load_gemma4_image_processor_config(model_dir)
+    elif is_pixtral:
+        preprocessor_config = {}
     else:
         preprocessor_config = _json.loads((model_dir / "preprocessor_config.json").read_text(encoding="utf-8"))
     digests: list[int] = [_image_content_digest(raw) for raw in images]
@@ -9664,11 +9961,53 @@ def _materialize_vision_splice(
         row_blocks.append(rows)
         pad_counts.append(pad_count)
         grids.append(grid)
-    expanded_ids = _expand_image_pads(
-        prompt_ids,
-        image_pad_id=int(spec.image_token_id),
-        pad_counts=pad_counts,
-    )
+    placeholder_sequences: tuple[tuple[int, ...], ...] | None = None
+    image_end_token_id: int | None = None
+    if is_pixtral:
+        from mtplx.vision.pixtral import (
+            PixtralVisionConfig,
+            pixtral_image_placeholder_tokens,
+        )
+
+        fallback_cfg = PixtralVisionConfig(
+            spatial_merge_size=int(spec.spatial_merge_size),
+            image_token_id=int(spec.image_token_id),
+            image_break_token_id=int(spec.vision_start_token_id),
+            image_end_token_id=int(spec.vision_end_token_id),
+        )
+        seq_list: list[tuple[int, ...]] = []
+        with _VISION_EMBED_CACHE_LOCK:
+            cached_seqs = [
+                _PIXTRAL_PLACEHOLDER_CACHE.get((str(model_dir), int(digest)))
+                for digest in digests
+            ]
+        for cached_seq, grid in zip(cached_seqs, grids):
+            if cached_seq is not None:
+                seq_list.append(cached_seq)
+            else:
+                seq_list.append(
+                    tuple(
+                        pixtral_image_placeholder_tokens(
+                            int(grid[1]),
+                            int(grid[2]),
+                            fallback_cfg,
+                        )
+                    )
+                )
+        placeholder_sequences = tuple(seq_list)
+        image_end_token_id = int(spec.vision_end_token_id)
+        expanded_ids = _expand_pixtral_image_placeholders(
+            prompt_ids,
+            image_pad_id=int(spec.image_token_id),
+            image_end_id=image_end_token_id,
+            placeholder_sequences=placeholder_sequences,
+        )
+    else:
+        expanded_ids = _expand_image_pads(
+            prompt_ids,
+            image_pad_id=int(spec.image_token_id),
+            pad_counts=pad_counts,
+        )
     import mlx.core as _mx
 
     embeddings = (
@@ -9690,6 +10029,8 @@ def _materialize_vision_splice(
         mrope_table=mrope_table,
         mrope_delta=mrope_delta,
         dense_mrope=dense_mrope,
+        image_placeholder_tokens=placeholder_sequences,
+        image_end_token_id=image_end_token_id,
     )
 
 
@@ -11782,11 +12123,17 @@ def _tool_fed_retry_is_parsed_call(
         thinking_enabled=thinking_enabled,
         prefilled_open=prefilled_open,
     )
-    extraction = omlx_extract_tool_calls_with_thinking(
-        reasoning_text, content_text, state.runtime.tokenizer, tool_specs
+    extraction = _extract_tool_calls_with_thinking(
+        reasoning_text,
+        content_text,
+        state.runtime.tokenizer,
+        tool_specs,
+        state=state,
     )
     if not extraction.tool_calls:
         return False
+    if _is_mistral_tool_codec(state.runtime.tokenizer, state=state):
+        return extraction.status == "parsed"
     return _tool_fed_call_markup_is_complete(
         reasoning_text, content_text, call_count=len(extraction.tool_calls)
     )
@@ -14457,7 +14804,42 @@ def _iter_generated_tool_call_envelopes(
     return envelopes
 
 
-def _tool_like_marker_present(text: str, marker_pairs: list[tuple[str, str]]) -> bool:
+def _is_mistral_tool_codec(
+    tokenizer: Any | None = None,
+    *,
+    state: ServerState | None = None,
+) -> bool:
+    """True only for Tekken v15 / Mistral 5 tool codecs (isolates Qwen/Gemma/Inkling)."""
+    if state is not None:
+        args = getattr(state, "args", None)
+        if str(getattr(args, "reasoning_parser", "") or "").strip().lower() == "mistral_think":
+            return True
+        rt = getattr(state, "runtime", None)
+        if str(getattr(rt, "backend_id", "") or "").strip().lower() == "nemochonk":
+            return True
+        if tokenizer is None and rt is not None:
+            tokenizer = getattr(rt, "tokenizer", None)
+    if tokenizer is None:
+        return False
+    cls = type(tokenizer)
+    if cls.__name__ == "TekkenV15Tokenizer" or cls.__module__.endswith("tekken_v15"):
+        return True
+    if str(getattr(tokenizer, "tool_call_start", "") or "") == MISTRAL_TOOL_CALLS:
+        return True
+    inner = getattr(tokenizer, "_tokenizer", None)
+    if inner is not None and inner is not tokenizer:
+        return _is_mistral_tool_codec(inner)
+    return False
+
+
+def _tool_like_marker_present(
+    text: str,
+    marker_pairs: list[tuple[str, str]],
+    *,
+    allow_mistral: bool = False,
+) -> bool:
+    if allow_mistral and MISTRAL_TOOL_CALLS in text:
+        return True
     lowered = text.lower()
     if "<tool_call" in lowered or "</tool_call>" in lowered:
         return True
@@ -14525,6 +14907,167 @@ def _repair_unclosed_tool_call_payload(
     return payload
 
 
+def _normalize_mistral_parsed_tool_calls(
+    raw_calls: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Validate and schema-normalize Mistral 5 parsed tool calls to OpenAI format."""
+    calls: list[dict[str, Any]] = []
+    for index, raw_call in enumerate(raw_calls):
+        fn = raw_call.get("function") if isinstance(raw_call, Mapping) else None
+        if not isinstance(fn, Mapping):
+            raise _tool_protocol_error(f"mistral tool_call[{index}] has no function")
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            raise _tool_protocol_error(f"mistral tool_call[{index}] has empty name")
+        canonical_name = _canonical_tool_name_for_model_output(name, tools)
+        arguments_value = _json_object_value(
+            fn.get("arguments"),
+            context=f"tool_call[{index}]",
+        )
+        if canonical_name is None:
+            canonical_name = name
+        else:
+            arguments_value = _normalize_tool_arguments_for_schema(
+                tool_name=canonical_name,
+                arguments=arguments_value,
+                tools=tools,
+            )
+            _validate_tool_arguments_for_schema(
+                tool_name=canonical_name,
+                arguments=arguments_value,
+                tools=tools,
+                context=f"tool_call[{index}]",
+            )
+        call_id = str(raw_call.get("id") or "").strip() or f"call_{uuid.uuid4().hex[:24]}"
+        calls.append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": canonical_name,
+                    "arguments": json.dumps(
+                        arguments_value,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                },
+            }
+        )
+    return calls
+
+
+def _extract_mistral_tool_calls_from_text(
+    text: str,
+    tools: list[dict[str, Any]] | None,
+) -> ToolCallExtraction:
+    """Single schema-validating Mistral ``[TOOL_CALLS]`` extractor for batch, stream, and retries."""
+    raw = str(text or "")
+    tool_list = list(tools or [])
+    if not tool_list or MISTRAL_TOOL_CALLS not in raw:
+        return ToolCallExtraction(
+            cleaned_text=raw,
+            tool_calls=None,
+            cleaned_thinking="",
+            parser_source="none",
+            status="no_tool",
+            raw_tool_markup_suppressed=False,
+        )
+    parsed = parse_mistral_tool_calls(raw)
+    if parsed.status == "malformed":
+        return ToolCallExtraction(
+            cleaned_text=parsed.content,
+            tool_calls=None,
+            cleaned_thinking="",
+            parser_source="mistral",
+            status="malformed_as_content",
+            malformed_reason=parsed.malformed_reason or "malformed Mistral tool_call block",
+            raw_tool_markup_suppressed=True,
+        )
+    if parsed.status == "parsed" and parsed.tool_calls:
+        try:
+            normalized = _normalize_mistral_parsed_tool_calls(
+                parsed.tool_calls,
+                tools=tool_list,
+            )
+        except HTTPException as exc:
+            return ToolCallExtraction(
+                cleaned_text=parsed.content,
+                tool_calls=None,
+                cleaned_thinking="",
+                parser_source="mistral",
+                status="malformed_as_content",
+                malformed_reason=_tool_protocol_reason(exc),
+                raw_tool_markup_suppressed=True,
+            )
+        return ToolCallExtraction(
+            cleaned_text=parsed.content,
+            tool_calls=normalized,
+            cleaned_thinking="",
+            parser_source="mistral",
+            status="parsed",
+            raw_tool_markup_suppressed=True,
+        )
+    return ToolCallExtraction(
+        cleaned_text=raw,
+        tool_calls=None,
+        cleaned_thinking="",
+        parser_source="none",
+        status="no_tool",
+        raw_tool_markup_suppressed=False,
+    )
+
+
+def _extract_tool_calls_with_thinking(
+    thinking_content: str,
+    regular_content: str,
+    tokenizer: Any | None,
+    tools: list[dict[str, Any]] | None = None,
+    *,
+    state: ServerState | None = None,
+) -> ToolCallExtraction:
+    """Route Tekken/Mistral outputs through schema-validating Mistral extraction; preserve others."""
+    if _is_mistral_tool_codec(tokenizer, state=state):
+        result = _extract_mistral_tool_calls_from_text(regular_content, tools)
+        calls = result.tool_calls
+        status = result.status
+        source = result.parser_source
+        malformed = result.malformed_reason
+        cleaned_text = result.cleaned_text
+        raw_suppressed = result.raw_tool_markup_suppressed
+        cleaned_thinking = str(thinking_content or "")
+        if not calls and thinking_content and MISTRAL_TOOL_CALLS in thinking_content:
+            thinking_result = _extract_mistral_tool_calls_from_text(thinking_content, tools)
+            if thinking_result.tool_calls and not regular_content.strip():
+                calls = thinking_result.tool_calls
+                source = thinking_result.parser_source
+                status = thinking_result.status
+                cleaned_thinking = thinking_result.cleaned_text
+                raw_suppressed = True
+            elif thinking_result.status == "malformed_as_content" and status == "no_tool":
+                status = thinking_result.status
+                malformed = thinking_result.malformed_reason
+                source = thinking_result.parser_source
+                cleaned_thinking = thinking_result.cleaned_text
+                raw_suppressed = True
+        return ToolCallExtraction(
+            cleaned_text=cleaned_text,
+            tool_calls=calls,
+            cleaned_thinking=cleaned_thinking,
+            parser_source=source,
+            status=status,
+            malformed_reason=malformed,
+            raw_tool_markup_suppressed=raw_suppressed,
+        )
+    return omlx_extract_tool_calls_with_thinking(
+        thinking_content,
+        regular_content,
+        tokenizer,
+        tools,
+    )
+
+
 def _parse_generated_tool_calls(
     text: str,
     *,
@@ -14533,8 +15076,18 @@ def _parse_generated_tool_calls(
 ) -> list[dict[str, Any]] | None:
     if not tools:
         return None
+    allow_mistral = _is_mistral_tool_codec(tokenizer)
+    if allow_mistral and MISTRAL_TOOL_CALLS in text:
+        extraction = _extract_mistral_tool_calls_from_text(text, tools)
+        if extraction.status == "malformed_as_content":
+            raise _tool_protocol_error(
+                extraction.malformed_reason or "malformed Mistral tool_call block"
+            )
+        if extraction.status == "parsed" and extraction.tool_calls:
+            return extraction.tool_calls
+        return None
     marker_pairs = _tool_marker_pairs_from_tokenizer(tokenizer)
-    if not _tool_like_marker_present(text, marker_pairs):
+    if not _tool_like_marker_present(text, marker_pairs, allow_mistral=allow_mistral):
         return None
     envelopes = _iter_generated_tool_call_envelopes(
         text,
@@ -14555,7 +15108,7 @@ def _parse_generated_tool_calls(
         cursor = end
     residue_parts.append(text[cursor:])
     residue = "".join(residue_parts)
-    if _tool_like_marker_present(residue, marker_pairs):
+    if _tool_like_marker_present(residue, marker_pairs, allow_mistral=allow_mistral):
         raise _tool_protocol_error("nested or unmatched <tool_call> block")
     calls: list[dict[str, Any]] = []
     for index, (_start, _end, block, parsed) in enumerate(envelopes):
@@ -14981,6 +15534,143 @@ class _PythonicToolCallStreamParser(_SuffixedNativeToolCallStreamParser):
             return None
         end += len(PYTHONIC_TOOL_CALL_END)
         return stripped[:end], stripped[end:]
+
+
+class _MistralToolCallStreamParser(_ToolCallStreamParser):
+    """Buffer and translate Mistral 5 Tekken v15 ``[TOOL_CALLS]name[ARGS]{...}`` calls."""
+
+    dialect = "mistral_v15"
+    _JSON_DECODER = json.JSONDecoder()
+
+    def __init__(
+        self,
+        *,
+        tools: list[dict[str, Any]],
+        tokenizer: Any | None,
+        argument_chunk_chars: int,
+        first_index: int = 0,
+    ) -> None:
+        self._tools = tools
+        self._tokenizer = tokenizer
+        self._argument_chunk_chars = max(1, int(argument_chunk_chars))
+        self._first_index = max(0, int(first_index))
+        self._raw = ""
+        self._done = False
+        self._tool_calls: list[dict[str, Any]] | None = None
+        self._fallback_reason: str | None = None
+        self._remaining_text = ""
+
+    @property
+    def tool_calls(self) -> list[dict[str, Any]] | None:
+        return self._tool_calls
+
+    @property
+    def fallback_reason(self) -> str | None:
+        return self._fallback_reason
+
+    @property
+    def raw_text(self) -> str:
+        return self._raw
+
+    @property
+    def started(self) -> bool:
+        return self._raw.lstrip().startswith(MISTRAL_TOOL_CALLS)
+
+    @property
+    def remaining_text(self) -> str:
+        return self._remaining_text
+
+    def _complete_first_call_span(self, *, final: bool) -> tuple[str, str] | None:
+        stripped = self._raw.lstrip()
+        if not stripped.startswith(MISTRAL_TOOL_CALLS):
+            if final:
+                self._fallback_reason = "invalid Mistral tool call opener"
+            return None
+        if final:
+            return stripped, ""
+        # Emit an earlier call mid-stream only once a subsequent [TOOL_CALLS]
+        # begins strictly AFTER a valid JSON payload closes (so literal
+        # [TOOL_CALLS] inside JSON arguments or trailing [CALL_ID] never split).
+        n = len(stripped)
+        pos = len(MISTRAL_TOOL_CALLS)
+        while pos < n and stripped[pos] in " \t\r\n":
+            pos += 1
+        if pos >= n:
+            return None
+        if stripped[pos] == "[":
+            try:
+                _arr, end = self._JSON_DECODER.raw_decode(stripped, pos)
+            except ValueError:
+                return None
+        else:
+            args_idx = stripped.find(MISTRAL_ARGS, pos)
+            if args_idx < 0:
+                return None
+            jpos = args_idx + len(MISTRAL_ARGS)
+            while jpos < n and stripped[jpos] in " \t\r\n":
+                jpos += 1
+            if jpos >= n:
+                return None
+            try:
+                _obj, end = self._JSON_DECODER.raw_decode(stripped, jpos)
+            except ValueError:
+                return None
+            while end < n and stripped[end] in " \t\r\n":
+                end += 1
+            if stripped.startswith(MISTRAL_CALL_ID, end):
+                next_tc = stripped.find(MISTRAL_TOOL_CALLS, end + len(MISTRAL_CALL_ID))
+                if next_tc < 0:
+                    return None
+                return stripped[:next_tc], stripped[next_tc:]
+        while end < n and stripped[end] in " \t\r\n":
+            end += 1
+        if stripped.startswith(MISTRAL_TOOL_CALLS, end):
+            return stripped[:end], stripped[end:]
+        return None
+
+    def _finish_complete(self, complete: str, remaining: str) -> list[dict[str, Any]]:
+        parsed = parse_mistral_tool_calls(complete)
+        if parsed.status != "parsed" or not parsed.tool_calls:
+            self._fallback_reason = (
+                parsed.malformed_reason or "unrecognized Mistral tool call"
+            )
+            return []
+        try:
+            normalized_calls = _normalize_mistral_parsed_tool_calls(
+                parsed.tool_calls,
+                tools=self._tools,
+            )
+        except HTTPException as exc:
+            self._fallback_reason = _tool_protocol_reason(exc)
+            return []
+        self._tool_calls = normalized_calls
+        self._remaining_text = remaining
+        self._done = True
+        return list(
+            _stream_tool_call_deltas(
+                normalized_calls,
+                argument_chunk_chars=self._argument_chunk_chars,
+                first_index=self._first_index,
+            )
+        )
+
+    def feed(self, text: str) -> list[dict[str, Any]]:
+        if self._done or self._fallback_reason:
+            self._raw += text
+            return []
+        self._raw += text
+        span = self._complete_first_call_span(final=False)
+        if span is None:
+            return []
+        return self._finish_complete(*span)
+
+    def finish(self) -> list[dict[str, Any]]:
+        if self._done or self._fallback_reason:
+            return []
+        span = self._complete_first_call_span(final=True)
+        if span is None:
+            return []
+        return self._finish_complete(*span)
 
 
 class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
@@ -15423,10 +16113,16 @@ class _ToolAwareContentStreamTranslator:
         repair_unclosed_complete: bool = True,
         suppress_tool_call_preamble: bool = False,
         allow_inter_call_prose: bool = False,
+        mistral_tool_codec: bool | None = None,
     ) -> None:
         self._tools = tools
         self._argument_chunk_chars = max(1, int(argument_chunk_chars))
         self._tokenizer = tokenizer
+        self._mistral_tool_codec = (
+            _is_mistral_tool_codec(tokenizer)
+            if mistral_tool_codec is None
+            else bool(mistral_tool_codec)
+        )
         self._repair_unclosed_complete = bool(repair_unclosed_complete)
         self._suppress_tool_call_preamble = bool(suppress_tool_call_preamble)
         self._allow_inter_call_prose = bool(allow_inter_call_prose)
@@ -15645,6 +16341,10 @@ class _ToolAwareContentStreamTranslator:
         idx = lowered.find(self._START_MARKER)
         if idx >= 0:
             candidates.append(idx)
+        if self._mistral_tool_codec:
+            mistral_idx = text.find(MISTRAL_TOOL_CALLS)
+            if mistral_idx >= 0:
+                candidates.append(mistral_idx)
         ns_match = _NAMESPACED_TOOL_CALL_START_RE.search(text)
         if ns_match:
             candidates.append(ns_match.start())
@@ -15699,6 +16399,8 @@ class _ToolAwareContentStreamTranslator:
         lowered = text.lower()
         if self._START_MARKER.startswith(lowered):
             return True
+        if self._mistral_tool_codec and MISTRAL_TOOL_CALLS.startswith(text):
+            return True
         if any(prefix.lower().startswith(lowered) for prefix in _BRACKET_TOOL_PREFIXES):
             return True
         if self._could_be_partial_namespaced_open(text):
@@ -15739,6 +16441,8 @@ class _ToolAwareContentStreamTranslator:
         marker spanning multiple stream chunks, so the marker can complete
         on a later chunk instead of being emitted as content prematurely."""
         keep = self._partial_prefix_len(text, self._START_MARKER)
+        if self._mistral_tool_codec:
+            keep = max(keep, self._partial_prefix_len(text, MISTRAL_TOOL_CALLS))
         for start_marker, _end_marker in self._marker_pairs:
             keep = max(keep, self._partial_prefix_len(text, start_marker))
         for prefix in _BRACKET_TOOL_PREFIXES:
@@ -15811,6 +16515,13 @@ class _ToolAwareContentStreamTranslator:
         self._non_xml_close_scan_from = 0
         stripped = pending.lstrip()
         lowered = stripped.lower()
+        if self._mistral_tool_codec and stripped.startswith(MISTRAL_TOOL_CALLS):
+            return _MistralToolCallStreamParser(
+                tools=self._tools,
+                tokenizer=self._tokenizer,
+                argument_chunk_chars=self._argument_chunk_chars,
+                first_index=len(self.tool_calls or []),
+            )
         if stripped.startswith(PYTHONIC_TOOL_CALL_START):
             return _PythonicToolCallStreamParser(
                 tools=self._tools,
@@ -15881,8 +16592,11 @@ class _ToolAwareContentStreamTranslator:
                 self._mode = "done"
                 return deltas
             if not final and not (
-                isinstance(self._tool_parser, _QwenXMLToolCallStreamParser)
-                and self._tool_parser.started
+                isinstance(self._tool_parser, _MistralToolCallStreamParser)
+                or (
+                    isinstance(self._tool_parser, _QwenXMLToolCallStreamParser)
+                    and self._tool_parser.started
+                )
             ):
                 raw_text = self._tool_parser.raw_text
                 close_match = self._CLOSE_MARKER_SEARCH_RE.search(
@@ -21062,6 +21776,38 @@ def _encode_messages_uncached(
                 pass
         return list(encoded_q4.token_ids)
 
+    tekken = tekken_v15_tokenizer(tokenizer)
+    if tekken is not None:
+        tekken_messages: list[dict[str, Any]] = []
+        for message in messages:
+            tk_item = _qwen4_message_to_encoder_dict(
+                message,
+                strip_assistant_reasoning_history=strip_assistant_reasoning_history,
+                allow_committed_reasoning=allow_committed_reasoning,
+            )
+            if tk_item is not None:
+                tekken_messages.append(tk_item)
+        if not tekken_messages:
+            tekken_messages = [{"role": "user", "content": ""}]
+        effective_tekken_tools = (
+            tools
+            if tools
+            and _normalize_tool_prompt_mode(tool_prompt_mode)
+            in {_TOOL_PROMPT_MODE_NATIVE, _TOOL_PROMPT_MODE_HYBRID}
+            else None
+        )
+        if template_observability is not None:
+            template_observability["backend_chat_encoding"] = "tekken_v15"
+        return encode_chat_messages(
+            tokenizer,
+            tekken_messages,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            add_generation_prompt=add_generation_prompt,
+            preserve_thinking=not strip_assistant_reasoning_history,
+            tools=effective_tekken_tools,
+        )
+
     # Scoped mode keeps reasoning_content on the normalized messages and
     # passes preserve_thinking=False so the template's own rolling checkpoint
     # governs: think blocks survive inside the active agent round (after the
@@ -21631,6 +22377,18 @@ _REQUEST_LOG_MAX_BYTES = 64 * 1024 * 1024
 _REQUEST_LOG_KEEP_GENERATIONS = 4
 
 
+def _runtime_wheel_id() -> str | None:
+    """The app records its installed wheel digest even for same-version builds."""
+    try:
+        stamp = (Path(sys.prefix) / "bundled-wheel.sha256").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    return stamp if re.fullmatch(r"[0-9a-f]{64}", stamp) else None
+
+
+_RUNTIME_WHEEL_ID = _runtime_wheel_id()
+
+
 def _request_log_path(state: "ServerState") -> str | None:
     raw = getattr(state.args, "request_log_jsonl", None) or os.environ.get(
         "MTPLX_REQUEST_LOG_JSONL"
@@ -21983,21 +22741,13 @@ _MAX_ACTIVE_TELEMETRY_BASELINES = 256
 
 
 def _capture_request_telemetry_baseline(
-    state: Any,
-    request_id: str | None,
-    *,
-    energy_source: Any = None,
-    energy_start_j: float | None = None,
-) -> None:
-    """Record per-request start energy & native stage totals for cancel flush."""
+    state: Any, request_id: str | None
+) -> dict[str, Any]:
+    """Use the same start sample for normal completion and cancel flush."""
+    start = _request_energy_sample()
     rid = str(request_id or "").strip()
     if not rid:
-        return
-    if energy_source is None and energy_start_j is None:
-        try:
-            energy_source, energy_start_j = detect_energy_telemetry()
-        except Exception:
-            energy_source, energy_start_j = None, None
+        return start
     stage_start: dict[str, Any] | None = None
     try:
         native_health = _native_engine_health(state)
@@ -22011,10 +22761,10 @@ def _capture_request_telemetry_baseline(
             if oldest is not None:
                 _ACTIVE_REQUEST_TELEMETRY_BASELINES.pop(oldest, None)
         _ACTIVE_REQUEST_TELEMETRY_BASELINES[rid] = {
-            "energy_source": energy_source,
-            "energy_start_j": energy_start_j,
+            "energy_start": start,
             "stage_start": stage_start,
         }
+    return start
 
 
 def _pop_request_telemetry_baseline(request_id: str | None) -> dict[str, Any] | None:
@@ -22222,6 +22972,9 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     """
     if _STREAM_ROWS.would_drop(record):
         return False
+    record["mtplx_version"] = _mtplx_version
+    if _RUNTIME_WHEEL_ID:
+        record["runtime_wheel_sha256"] = _RUNTIME_WHEEL_ID
     try:
         # Route observability (2026-08-26): the packed-SDPA route declines
         # silently unless its TRACE env is set — the 147.4k decode cliff hid
@@ -22351,6 +23104,9 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     _stamp_splice_telemetry(record)
     _record_session_native_totals(state, record)
     _pop_request_telemetry_baseline(record.get("request_id"))
+    if "energy_scope" not in record:
+        # Partial cancellations and errors have no generation envelope.
+        _stamp_request_energy(record)
     # The speed and quality dial this row was served at (mtplx/precision.py).
     for key, value in (getattr(state, "precision_fields", None) or {}).items():
         record.setdefault(key, value)
@@ -22996,7 +23752,7 @@ def _connected_app_controls_allowed(
     # here but retains ordinary API behavior on standalone servers in auto mode.
     hint = _request_client_hint_from_request(headers, metadata)
     if not hint or hint.replace("-", "_") not in {
-        "pi", "opencode", "hermes", "openwebui", "deepseek_harness",
+        "pi", "opencode", "hermes", "openwebui", "deepseek_harness", "claude_code", "codex",
     }:
         return None
     policy = _managed_client_controls(state)
@@ -23820,6 +24576,15 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _lookup_chain_counts(stats: Mapping[str, Any]) -> dict[str, Any]:
+    # The short lookup chain bypasses the draft head independently of context copy.
+    chain = stats.get("v3_lookup_chain")
+    if not isinstance(chain, Mapping) or not chain.get("rounds"):
+        return {}
+    fields = ("rounds", "drafted_tokens", "accepted_tokens", "prompt_hits", "self_hits")
+    return {"v3_lookup_chain": {key: chain[key] for key in fields if key in chain}}
+
+
 def _metrics_envelope(
     *,
     stats: dict[str, Any],
@@ -23935,6 +24700,7 @@ def _metrics_envelope(
         "context_copy_active": bool(stats.get("context_copy_active") or False),
         "context_copy_probes": int(stats.get("context_copy_probes") or 0),
         "context_copy_rounds": int(stats.get("context_copy_rounds") or 0),
+        **_lookup_chain_counts(stats),
         "context_copy_drafted_tokens": int(
             stats.get("context_copy_drafted_tokens") or 0
         ),
@@ -24117,6 +24883,7 @@ def _metrics_envelope(
             "lossless",
             bool((getattr(state, "precision_fields", None) or {}).get("lossless", True)),
         )
+    _stamp_request_energy(envelope)
     return envelope
 
 
@@ -25645,10 +26412,19 @@ def _coerce_setting(name: str, value: Any) -> Any:
         return bool(value)
     if name == "reasoning_parser":
         text = str(value)
-        if text not in {"qwen3", "qwen4", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"}:
+        if text not in {
+            "qwen3",
+            "qwen4",
+            "step3p5",
+            "gemma4",
+            "poolside_v1",
+            "lfm2",
+            "mistral_think",
+            "none",
+        }:
             raise ValueError(
                 "reasoning_parser must be 'qwen3', 'qwen4', 'step3p5', 'gemma4', "
-                "'poolside_v1', 'lfm2', or 'none'"
+                "'poolside_v1', 'lfm2', 'mistral_think', or 'none'"
             )
         return text
     if name == "managed_client_controls":
@@ -28285,6 +29061,7 @@ def _prefill_chunk_reserve_bytes(
     prompt_tokens: int,
     chunk_tokens: int | None,
     priced: Mapping[str, Any] | None = None,
+    include_block_draft_ring: bool = True,
 ) -> int:
     """What the per-chunk check reserves for each forward of this request.
 
@@ -28306,7 +29083,11 @@ def _prefill_chunk_reserve_bytes(
             new_tokens=prompt_tokens,
             width=width,
             prompt_tokens=prompt_tokens,
-            geometry=_admission_geometry(state, prefill_width=width),
+            geometry=_admission_geometry(
+                state,
+                prefill_width=width,
+                include_block_draft_ring=include_block_draft_ring,
+            ),
             explicit_cap=(chunk_tokens is not None),
         )["chunk_bytes"]
     )
@@ -28318,6 +29099,7 @@ def _prefill_after_forward_plan(
     prompt_tokens: int,
     chunk_tokens: int | None,
     priced: Mapping[str, Any] | None = None,
+    include_block_draft_ring: bool = True,
 ) -> dict[str, Any]:
     """What the per-chunk check reserves once the prefill's forwards are
     done, and, for a backend that runs its own prefill as one forward, the
@@ -28349,7 +29131,9 @@ def _prefill_after_forward_plan(
     else:
         from mtplx.generation import prefill_cache_layout
 
-        geometry = _admission_geometry(state)
+        geometry = _admission_geometry(
+            state, include_block_draft_ring=include_block_draft_ring
+        )
         rows = prompt_tokens * int(geometry.live_bytes_per_token)
         restore = 0
         after = rows
@@ -28905,7 +29689,12 @@ def _prefill_windows_supports_ring_pricing(fn: Any) -> bool:
     return bool(accepts_ring_bytes or accepts_leased)
 
 
-def _admission_geometry(state: Any, prefill_width: int | None = None) -> _AdmissionGeometry:
+def _admission_geometry(
+    state: Any,
+    prefill_width: int | None = None,
+    *,
+    include_block_draft_ring: bool = True,
+) -> _AdmissionGeometry:
     """The request's per-token and fixed costs from the memory plan and the
     backend's own answers, for a prefill at ``prefill_width`` rows a forward
     (the backend's default when None): a backend whose caches keep a window
@@ -28919,13 +29708,30 @@ def _admission_geometry(state: Any, prefill_width: int | None = None) -> _Admiss
     )
     if plan is None:
         return _AdmissionGeometry(0, 0, 0, flat, 0)
+    plan_bd_tap = int(getattr(plan, "block_drafter_tap_transient_bytes", 0) or 0)
+    if include_block_draft_ring:
+        bd_ring_pt = int(getattr(plan, "block_drafter_ring_bytes_per_token", 0) or 0) or int(
+            getattr(state, "block_drafter_ring_bytes_per_token", 0) or 0
+        )
+        bd_ring_fixed = int(getattr(plan, "block_drafter_ring_fixed_bytes", 0) or 0) or int(
+            getattr(state, "block_drafter_ring_fixed_bytes", 0) or 0
+        )
+        if plan_bd_tap <= 0:
+            flat += int(getattr(state, "block_drafter_tap_transient_bytes", 0) or 0)
+    else:
+        bd_ring_pt = 0
+        bd_ring_fixed = 0
+        if plan_bd_tap > 0:
+            flat = max(0, flat - plan_bd_tap)
     kv_paged = int(getattr(plan, "kv_bytes_per_token_effective", 0) or 0)
     kv_live = max(kv_paged, int(getattr(plan, "kv_bytes_per_token", 0) or 0))
     # The QSA streams and the MTP head's KV (Flash-Next), or the MTP head's
     # committed history (the 27B, the 4B: 4,096 B a token), which the plan's
     # aux term leaves out.
-    aux = int(getattr(plan, "aux_bytes_per_token", 0) or 0) + int(
-        getattr(plan, "mtp_history_bytes_per_token", 0) or 0
+    aux = (
+        int(getattr(plan, "aux_bytes_per_token", 0) or 0)
+        + int(getattr(plan, "mtp_history_bytes_per_token", 0) or 0)
+        + bd_ring_pt
     )
     # A backend that builds its own caches says what they keep once decode
     # runs (Gemma 4: the full-attention layers per token, the sliding
@@ -28940,12 +29746,12 @@ def _admission_geometry(state: Any, prefill_width: int | None = None) -> _Admiss
         # live_bytes_per_token keeps dense BF16 (kv_live + aux = 7.922 GiB) so
         # cold dense prefill peak is never underpriced.
         resident = kv_paged + aux
-    fixed = 0
+    fixed = bd_ring_fixed
     if callable(window_fn):
-        fixed = int(window_fn() if prefill_width is None else window_fn(prefill_width))
+        fixed += int(window_fn() if prefill_width is None else window_fn(prefill_width))
     prefill_fn = getattr(runtime, "prefill_kv_bytes_per_token", None)
     prefill_row = prefill_fn() if callable(prefill_fn) else None
-    prefill_fixed = 0
+    prefill_fixed = bd_ring_fixed
     prefill_windows = None
     if prefill_row is not None:
         kv_live = int(prefill_row)
@@ -28985,7 +29791,10 @@ def _admission_geometry(state: Any, prefill_width: int | None = None) -> _Admiss
         ),
         flat_transient_bytes=flat,
         attention_kv_copy_bytes_per_token=int(getattr(plan, "attention_kv_copy_bytes_per_token", 0) or 0),
-        weights_bytes=int(getattr(plan, "model_weights_bytes", 0) or 0),
+        weights_bytes=(
+            int(getattr(plan, "model_weights_bytes", 0) or 0)
+            + int(getattr(plan, "coarse_draft_vocab_bytes", 0) or 0)
+        ),
         resident_bytes_per_token=resident,
         resident_fixed_bytes=fixed,
         prefill_fixed_bytes=prefill_fixed,
@@ -29436,6 +30245,7 @@ def _answer_room(
     session_bank: Any | None,
     session_id: str | None,
     growth: Mapping[str, Any] | None,
+    include_block_draft_ring: bool = True,
 ) -> dict[str, Any] | None:
     """Room for the whole answer, checked before the prefill.
 
@@ -29462,7 +30272,11 @@ def _answer_room(
         return None
     caps = getattr(state, "metal_memory_caps", None)
     limit = int(caps.get("memory_limit_bytes") or 0) if isinstance(caps, dict) else 0
-    live_w = int(_admission_geometry(state).live_bytes_per_token)
+    live_w = int(
+        _admission_geometry(
+            state, include_block_draft_ring=include_block_draft_ring
+        ).live_bytes_per_token
+    )
     if limit <= 0 or live_w <= 0:
         return None
     from mtplx.generation import (
@@ -30459,6 +31273,7 @@ def _prefill_admission_shed(
     pricing: dict[str, Any] | None = None,
     prompt_scoring: bool = False,
     wide_prefill_rungs: Sequence[int] = (),
+    include_block_draft_ring: bool = True,
 ) -> dict[str, Any] | None:
     """Price a request before its prefill; give back idle memory, or refuse.
 
@@ -30551,6 +31366,7 @@ def _prefill_admission_shed(
             pricing=pricing,
             prompt_scoring=prompt_scoring,
             wide_prefill_rungs=wide_prefill_rungs,
+            include_block_draft_ring=include_block_draft_ring,
         )
         _note_guard_health(state, where="prefill_admission", error=None)
         return receipt
@@ -30649,6 +31465,7 @@ def _run_prefill_admission(
     pricing: dict[str, Any] | None = None,
     prompt_scoring: bool = False,
     wide_prefill_rungs: Sequence[int] = (),
+    include_block_draft_ring: bool = True,
 ) -> dict[str, Any] | None:
     from mtplx.generation import (
         _store_on_prefill_env_enabled,
@@ -30746,7 +31563,9 @@ def _run_prefill_admission(
     now = measure()
     if now["active"] <= 0:
         return None
-    geometry = _admission_geometry(state)
+    geometry = _admission_geometry(
+        state, include_block_draft_ring=include_block_draft_ring
+    )
     threshold = int(limit * _PREFILL_ADMISSION_PRESSURE_FRACTION)
     runtime = getattr(state, "runtime", None)
     layout = prefill_cache_layout(runtime, prompt_tokens)
@@ -30828,7 +31647,11 @@ def _run_prefill_admission(
     def geometry_at(width: int | None) -> _AdmissionGeometry:
         # The backend's windows follow the chunk each candidate width runs.
         if width not in geometries:
-            geometries[width] = _admission_geometry(state, prefill_width=width)
+            geometries[width] = _admission_geometry(
+                state,
+                prefill_width=width,
+                include_block_draft_ring=include_block_draft_ring,
+            )
         return geometries[width]
 
     def growth(
@@ -33526,7 +34349,7 @@ def _compute_server_profile_digest(
     attention_quant: str | None = None,
 ) -> str:
     """Deterministic SHA-256 profile digest binding model + immutable compute mode."""
-    from mtplx.engine.contracts import ABI_VERSION, BANK_SCHEMA_VERSION, parse_compute_mode
+    from mtplx.engine.contracts import ABI_VERSION, BANK_SCHEMA_VERSION, ComputeMode, parse_compute_mode
 
     mode = parse_compute_mode(compute_mode)
     raw_attn = str(attention_quant).strip().lower().replace("_", "-") if attention_quant is not None else ""
@@ -33579,6 +34402,36 @@ def _compute_server_profile_digest(
         payload["q8_nax_matmul"] = "v1"
     if _moe_staged_nax_smode_identity_active(mode):
         payload["moe_staged_nax"] = "v1"
+    if str(backend_id or "").strip().lower() == "nemochonk":
+        try:
+            from mtplx.models.nemochonk import nemochonk_mxfp8_act_round_enabled
+
+            payload["nemochonk_mxfp8_act_round"] = bool(
+                nemochonk_mxfp8_act_round_enabled()
+            )
+        except Exception as exc:
+            _note_cache_identity_error("profile_digest.nemochonk_mxfp8_act_round", exc)
+        if mode != ComputeMode.LOSSLESS:
+            try:
+                from mtplx.backends.family_settings import (
+                    TENSOR_UNIT_GPU as _NC_TENSOR_UNIT_GPU,
+                    nemochonk_smode_levers as _nc_smode_levers,
+                )
+
+                _nc_caps = (_NC_TENSOR_UNIT_GPU,) if _qwen4_tensor_unit_gpu() else ()
+                _nc_levers = _nc_smode_levers(compute_mode=mode, capabilities=_nc_caps)
+                if _nc_levers.get("enabled"):
+                    payload["nemochonk_dense_trunk_quant"] = str(
+                        _nc_levers.get("dense_trunk_verify_packs") or "none"
+                    )
+                    payload["nemochonk_output_weight_q8"] = bool(
+                        _nc_levers.get("q8_output_weight", False)
+                    )
+                    if _nc_levers["verify_affine_head"]:
+                        # Saved prefixes can carry the logits at the boundary.
+                        payload["nemochonk_verify_head"] = "affine-v1"
+            except Exception as exc:
+                _note_cache_identity_error("profile_digest.nemochonk_smode", exc)
     encoded = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")
@@ -33652,15 +34505,14 @@ _IOREPORT_UNIT_SCALES = {"nJ": 1e-9, "uJ": 1e-6, "mJ": 1e-3, "J": 1.0}
 
 
 class _IOReportEnergySampler:
-    """User-space Apple Silicon ``libIOReport.dylib`` Energy Model sampler (no sudo).
+    """Track cumulative IOReport energy with one unprivileged subscription.
 
-    Maintains one persistent subscription and tracks cumulative Joules across
-    non-overlapping top-level energy channels (``CPU Energy``, ``GPU Energy``,
-    ``ANE0``, ``DRAM0``). Never sleeps and releases all CoreFoundation objects.
+    Prefer a verified whole-chip counter. Energy Model reports the sum of
+    non-overlapping CPU, GPU, ANE and DRAM channels on other systems.
     """
 
     def __init__(self) -> None:
-        self._lock = Lock()
+        self._lock = threading.RLock()
         self._initialized = False
         self._available = False
         self._cf: Any = None
@@ -33669,8 +34521,11 @@ class _IOReportEnergySampler:
         self._sub_channels: Any = None
         self._channels_key: Any = None
         self._prev_sample: Any = None
+        self._clpc_driver = 0
+        self.energy_basis = "energy_model"
         self._cumulative_joules: float = 0.0
         self._cumulative_gpu_joules: float = 0.0
+        self._cumulative_cpu_joules: float = 0.0
 
     def _cf_str(self, text: str) -> Any:
         return self._cf.CFStringCreateWithCString(None, text.encode("utf-8"), 0x08000100)
@@ -33715,6 +34570,7 @@ class _IOReportEnergySampler:
             ]
             cf.CFStringGetCString.restype = ctypes.c_bool
             cf.CFRelease.argtypes = [ctypes.c_void_p]
+            cf.CFRelease.restype = None
             cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             cf.CFDictionaryGetValue.restype = ctypes.c_void_p
             cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
@@ -33762,39 +34618,85 @@ class _IOReportEnergySampler:
 
             self._cf = cf
             self._ior = ior
+            self._channels_key = self._cf_str("IOReportChannels")
+            if not self._channels_key:
+                return False
+            try:
+                from mtplx.server.chip_energy import clpc_channels
+
+                driver, channels = clpc_channels(self)
+                if channels and self._subscribe_locked(channels, driver):
+                    return True
+            except Exception:
+                # The optional driver and its IOReport symbols vary across systems.
+                pass
+
             grp = self._cf_str("Energy Model")
             if not grp:
                 return False
-            ch = None
             try:
-                ch = ior.IOReportCopyChannelsInGroup(grp, None, 0, 0, 0)
-                if not ch:
-                    return False
-                sub_ch = ctypes.c_void_p()
-                sub = ior.IOReportCreateSubscription(None, ch, ctypes.byref(sub_ch), 0, None)
-                if not sub or not sub_ch.value:
-                    if sub:
-                        cf.CFRelease(sub)
-                    if sub_ch.value:
-                        cf.CFRelease(sub_ch.value)
-                    return False
-                first_sample = ior.IOReportCreateSamples(sub, sub_ch.value, None)
-                if not first_sample:
-                    cf.CFRelease(sub)
-                    cf.CFRelease(sub_ch.value)
-                    return False
-                self._sub = sub
-                self._sub_channels = sub_ch.value
-                self._channels_key = self._cf_str("IOReportChannels")
-                self._prev_sample = first_sample
-                self._available = True
+                channels = ior.IOReportCopyChannelsInGroup(grp, None, 0, 0, 0)
             finally:
-                if ch:
-                    cf.CFRelease(ch)
                 cf.CFRelease(grp)
+            if channels:
+                self._subscribe_locked(channels)
         except Exception:
             self._available = False
+        finally:
+            if not self._available and self._channels_key:
+                self._cf.CFRelease(self._channels_key)
+                self._channels_key = None
         return self._available
+
+    def _subscribe_locked(self, channels: Any, driver: int = 0) -> bool:
+        """Consume the channel dictionary. Commit one basis for the sampler lifetime."""
+        import ctypes
+
+        sub_ch = ctypes.c_void_p()
+        sub = first = None
+        try:
+            sub = self._ior.IOReportCreateSubscription(
+                None, channels, ctypes.byref(sub_ch), 0, None
+            )
+            if not sub or not sub_ch.value:
+                return False
+            first = self._ior.IOReportCreateSamples(sub, sub_ch.value, None)
+            if not first or (driver and not self._read_channels(first, driver)):
+                return False
+            self._sub, self._sub_channels, self._prev_sample = sub, sub_ch.value, first
+            self._clpc_driver = driver
+            self.energy_basis = "clpc_package" if driver else "energy_model"
+            self._available = True
+            return True
+        finally:
+            self._cf.CFRelease(channels)
+            if not self._available:
+                for ref in (first, sub, sub_ch.value):
+                    if ref:
+                        self._cf.CFRelease(ref)
+
+    def _read_channels(self, sample: Any, driver: int) -> dict[str, float]:
+        arr = self._cf.CFDictionaryGetValue(sample, self._channels_key)
+        if not arr:
+            return {}
+        if driver:
+            from mtplx.server.chip_energy import clpc_joules
+
+            return clpc_joules(self._cf, self._ior, arr, driver)
+        channels: dict[str, float] = {}
+        for idx in range(int(self._cf.CFArrayGetCount(arr))):
+            elem = self._cf.CFArrayGetValueAtIndex(arr, idx)
+            name = self._py_str(self._ior.IOReportChannelGetChannelName(elem))
+            if name not in _IOREPORT_ENERGY_CHANNELS:
+                continue
+            unit = self._py_str(self._ior.IOReportChannelGetUnitLabel(elem)).strip()
+            scale = _IOREPORT_UNIT_SCALES.get(unit)
+            if scale is None:
+                continue
+            raw = int(self._ior.IOReportSimpleGetIntegerValue(elem, 0))
+            if raw >= 0:
+                channels[name] = channels.get(name, 0.0) + raw * scale
+        return channels
 
     def sample_cumulative_breakdown(self) -> tuple[bool, float | None, float | None]:
         """Return ``(available, cumulative_gpu_joules, cumulative_package_joules)``."""
@@ -33802,64 +34704,37 @@ class _IOReportEnergySampler:
             if not self._init_locked():
                 return False, None, None
             if not self._sub or not self._sub_channels or not self._prev_sample:
-                return (
-                    True,
-                    round(self._cumulative_gpu_joules, 6),
-                    round(self._cumulative_joules, 6),
-                )
+                return False, None, None
+            now_sample = delta = None
             try:
                 now_sample = self._ior.IOReportCreateSamples(
                     self._sub, self._sub_channels, None
                 )
                 if not now_sample:
-                    return (
-                        True,
-                        round(self._cumulative_gpu_joules, 6),
-                        round(self._cumulative_joules, 6),
-                    )
+                    return False, None, None
                 delta = self._ior.IOReportCreateSamplesDelta(
                     self._prev_sample, now_sample, None
                 )
-                self._cf.CFRelease(self._prev_sample)
-                self._prev_sample = now_sample
-                if delta:
-                    try:
-                        arr = self._cf.CFDictionaryGetValue(delta, self._channels_key)
-                        if arr:
-                            count = int(self._cf.CFArrayGetCount(arr))
-                            delta_j = 0.0
-                            delta_gpu_j = 0.0
-                            for idx in range(count):
-                                elem = self._cf.CFArrayGetValueAtIndex(arr, idx)
-                                name = self._py_str(
-                                    self._ior.IOReportChannelGetChannelName(elem)
-                                )
-                                if name not in _IOREPORT_ENERGY_CHANNELS:
-                                    continue
-                                unit = self._py_str(
-                                    self._ior.IOReportChannelGetUnitLabel(elem)
-                                ).strip()
-                                scale = _IOREPORT_UNIT_SCALES.get(unit)
-                                if scale is None:
-                                    continue
-                                raw_val = int(
-                                    self._ior.IOReportSimpleGetIntegerValue(elem, 0)
-                                )
-                                if raw_val > 0:
-                                    channel_j = raw_val * scale
-                                    delta_j += channel_j
-                                    if name == "GPU Energy":
-                                        delta_gpu_j += channel_j
-                            self._cumulative_joules += max(0.0, delta_j)
-                            self._cumulative_gpu_joules += max(0.0, delta_gpu_j)
-                    finally:
-                        self._cf.CFRelease(delta)
-            except Exception:
-                return (
-                    True,
-                    round(self._cumulative_gpu_joules, 6),
-                    round(self._cumulative_joules, 6),
+                if not delta:
+                    return False, None, None
+                channels = self._read_channels(delta, self._clpc_driver)
+                if not channels:
+                    return False, None, None
+                self._cumulative_joules += (
+                    channels["Package Energy"] if self._clpc_driver else sum(channels.values())
                 )
+                self._cumulative_gpu_joules += channels.get("GPU Energy", 0.0)
+                self._cumulative_cpu_joules += channels.get("CPU Energy", 0.0)
+                # Only advance after a valid sample. A missed read must neither
+                # look like a fresh endpoint nor drop energy for other readers.
+                self._prev_sample, now_sample = now_sample, self._prev_sample
+            except Exception:
+                return False, None, None
+            finally:
+                if delta:
+                    self._cf.CFRelease(delta)
+                if now_sample:
+                    self._cf.CFRelease(now_sample)
             return (
                 True,
                 round(self._cumulative_gpu_joules, 6),
@@ -33910,7 +34785,8 @@ class _IOReportLivePowerReader:
             return (self._last_gpu_w, self._last_pkg_w)
         ok, gpu_j, pkg_j = self._sampler.sample_cumulative_breakdown()
         if not ok or gpu_j is None or pkg_j is None:
-            return (self._last_gpu_w, self._last_pkg_w)
+            self._prev_ts = self._last_gpu_w = self._last_pkg_w = None
+            return None, None
         if self._prev_ts is None or self._prev_gpu_j is None or self._prev_pkg_j is None:
             self._prev_ts = now
             self._prev_gpu_j = float(gpu_j)
@@ -33919,8 +34795,10 @@ class _IOReportLivePowerReader:
         dt = now - self._prev_ts
         if dt < self._min_window_s:
             return (self._last_gpu_w, self._last_pkg_w)
-        self._last_gpu_w = round(max(0.0, (float(gpu_j) - self._prev_gpu_j) / dt), 2)
-        self._last_pkg_w = round(max(0.0, (float(pkg_j) - self._prev_pkg_j) / dt), 2)
+        gpu_delta = float(gpu_j) - self._prev_gpu_j
+        pkg_delta = float(pkg_j) - self._prev_pkg_j
+        self._last_gpu_w = round(gpu_delta / dt, 2) if gpu_delta >= 0 else None
+        self._last_pkg_w = round(pkg_delta / dt, 2) if pkg_delta > gpu_delta + 1e-6 else None
         self._prev_ts = now
         self._prev_gpu_j = float(gpu_j)
         self._prev_pkg_j = float(pkg_j)
@@ -33954,6 +34832,71 @@ def detect_energy_telemetry() -> tuple[Any, float | None]:
     if not available:
         return EnergySource.UNAVAILABLE, None
     return EnergySource.IOREPORT, joules
+
+
+def _request_energy_sample() -> dict[str, Any]:
+    # Hold across the existing probe so a concurrent power read cannot move
+    # either component past the package sample. One IOReport read per endpoint.
+    sampler = _IOREPORT_ENERGY_SAMPLER
+    try:
+        with sampler._lock:
+            source, package = detect_energy_telemetry()
+            if source and package is not None and math.isfinite(package) and package >= 0:
+                return {
+                    "energy_source": source.wire_name,
+                    "energy_basis": sampler.energy_basis,
+                    "energy_joules": package,
+                    "gpu_energy_joules": round(sampler._cumulative_gpu_joules, 6),
+                    "cpu_energy_joules": round(sampler._cumulative_cpu_joules, 6),
+                }
+    except Exception:
+        pass
+    return {}
+
+
+def _request_energy_delta(start: dict[str, Any] | None) -> dict[str, Any]:
+    """Device energy during this interval includes concurrent work."""
+    if not start:
+        return {}
+    end = _request_energy_sample()
+    if end.get("energy_source") != start["energy_source"]:
+        return {}
+    measured = {}
+    for key in ("energy_joules", "gpu_energy_joules", "cpu_energy_joules"):
+        delta = round(end[key] - start[key], 6)
+        if math.isfinite(delta) and delta > 0:
+            measured[key] = delta
+    if "energy_joules" not in measured:
+        return {}
+    basis = start["energy_basis"]
+    if "cpu_energy_joules" not in measured and "gpu_energy_joules" in measured:
+        # The named CPU and DRAM counters can stay frozen even though the
+        # GPU advances. Never describe that sum as whole-chip energy.
+        measured.pop("energy_joules")
+        basis = "gpu_only"
+    return {"energy_source": start["energy_source"], "energy_basis": basis, **measured}
+
+
+def _stamp_request_energy(row: dict[str, Any]) -> None:
+    """Use the actual completion count, including a partial stream on cancel."""
+    tokens = row.get("completion_tokens")
+    has_tokens = type(tokens) is int and tokens > 0
+    fields = {}
+    for prefix in ("", "gpu_", "cpu_"):
+        key = prefix + "energy_joules"
+        joules = row.get(key)
+        if type(joules) in (int, float) and math.isfinite(joules) and joules > 0:
+            fields[key] = joules
+            fields[prefix + "joules_per_token"] = joules / tokens if has_tokens else None
+    if fields:
+        fields["energy_scope"] = "device_interval"
+        row.update(fields)
+        if isinstance(row.get("runtime_receipt"), dict):
+            if "energy_basis" in row:
+                fields["energy_basis"] = row["energy_basis"]
+            if "energy_source" in row:
+                fields["energy_source"] = row["energy_source"]
+            row["runtime_receipt"].update(fields)
 
 
 def _pipelines_created_while_serving_count() -> int:
@@ -34022,6 +34965,7 @@ _CANONICAL_SERVED_BACKENDS: tuple[str, ...] = (
     "qwen4",
     "qwen3_5_moe",
     "qwen3_5",
+    "nemochonk",
 )
 
 
@@ -34752,6 +35696,12 @@ def _build_smode_runtime_payload(
         bd_unavailable_reason = str(dflash2_status["reason"])
         if dflash2_status.get("install_command"):
             bd_install_command = str(dflash2_status["install_command"])
+    _bd_family_for_status = _default_lossless_block_drafter_family_name(state, runtime)
+    if spec_flag == "auto" and _bd_family_for_status == "nemochonk":
+        from mtplx.nax_detect import auto_prefers_embedded_mtp
+
+        if auto_prefers_embedded_mtp(_bd_family_for_status):
+            spec_flag = "mtp"
     if (
         not bd_loaded
         and spec_flag == "auto"
@@ -34760,7 +35710,7 @@ def _build_smode_runtime_payload(
         and mtp_enabled
         and gen_mode != "ar"
         and not dflash2_declined_load
-        and _is_default_lossless_block_drafter_state(state, runtime)
+        and _bd_family_for_status is not None
     ):
         try:
             from mtplx.block_draft.serve_loop import (
@@ -34772,7 +35722,7 @@ def _build_smode_runtime_payload(
             if (
                 not is_block_drafter_disabled_by_env()
                 and lossless_default_dflash2_eligible(
-                    "qwen4_moe",
+                    _bd_family_for_status,
                     memory_budget_bytes=getattr(state, "memory_budget_bytes", None),
                 )
             ):
@@ -34903,6 +35853,9 @@ def _build_smode_runtime_payload(
         )
         if recipe_id:
             payload["family_recipe_id"] = str(recipe_id)
+        hooks = getattr(state, "nemochonk_smode_hooks", None)
+        if hooks is not None:
+            payload["nemochonk_installed"] = dict(hooks)
     return payload
 
 
@@ -35071,10 +36024,21 @@ def _compute_stage_native_metrics(
                 else:
                     verify_native += n_cnt
                     verify_total += s_total
-        # Trunk chunks are recorded outside replay sites. Do not lose their
-        # declines here or recount the decode sites already summed above.
-        process_declines = native_health.get("decline_counters") or {}
-        _add_decline("qwen4_prefill_incomplete", process_declines.get("qwen4_prefill_incomplete"))
+        # Trunk chunks and family declines are recorded outside replay sites.
+        # Do not lose them here or recount the decode sites already summed above.
+        process_prefill_declines = native_health.get("prefill_decline_counters")
+        if isinstance(process_prefill_declines, Mapping):
+            for _pf_reason, _pf_cnt in process_prefill_declines.items():
+                _add_decline(_pf_reason, _pf_cnt)
+        else:
+            process_declines = native_health.get("decline_counters") or {}
+            _add_decline("qwen4_prefill_incomplete", process_declines.get("qwen4_prefill_incomplete"))
+            for _pf_reason, _pf_cnt in process_declines.items():
+                if (
+                    str(_pf_reason).startswith("nemochonk_")
+                    or str(_pf_reason) == "host_dense_sampling_fallback"
+                ):
+                    _add_decline(_pf_reason, _pf_cnt)
         if prefill_total == 0:
             raw_nh_pf_total = native_health.get("prefill_total_steps")
             raw_nh_pf_native = native_health.get("prefill_native_steps")
@@ -35380,14 +36344,23 @@ def build_runtime_receipt(
         reason = str(status.get("native_engine_reason") or "engine_inactive")
         declines = {reason[:23]: max(1, total_rounds - native_rounds)}
 
-    energy_source, energy_joules = detect_energy_telemetry()
-    if (
-        energy_source != EnergySource.UNAVAILABLE
-        and isinstance(stats, dict)
-        and isinstance(stats.get("energy_joules"), (int, float))
-        and math.isfinite(float(stats["energy_joules"]))
-    ):
-        energy_joules = round(float(stats["energy_joules"]), 6)
+    if stats is None:
+        energy_source, energy_joules = detect_energy_telemetry()
+    else:
+        # Only /health can report cumulative energy. Request stats must carry
+        # an interval of their own, even when the sampler is available now.
+        energy_source = next(
+            (source for source in EnergySource if source.wire_name == stats.get("energy_source")),
+            EnergySource.UNAVAILABLE,
+        )
+        energy_joules = stats.get("energy_joules")
+        if (
+            not energy_source
+            or type(energy_joules) not in (int, float)
+            or not math.isfinite(energy_joules)
+            or energy_joules <= 0
+        ):
+            energy_joules = None
 
     actual_peak = int((stats or {}).get("peak_memory_bytes") or 0)
     admitted_bytes = 0
@@ -35672,6 +36645,7 @@ def _request_runtime_receipt_fields(
         ),
         "energy_source": payload["energy_source"],
         "energy_joules": payload["energy_joules"],
+        **{k: stats[k] for k in ("gpu_energy_joules", "cpu_energy_joules", "energy_basis") if k in stats},
     }
 
 
@@ -45560,6 +46534,7 @@ def _init_v3_scheduler_adapter(
     from mtplx.memory_plan import (
         GIB,
         ModelMemoryProfile,
+        block_drafter_has_unbounded_layers,
         detect_total_ram_bytes,
         plan_unified_admission,
         recommended_max_lanes,
@@ -45635,8 +46610,27 @@ def _init_v3_scheduler_adapter(
                 explicit_cap = arg_max
 
         _plan_for_profile = getattr(state, "memory_plan", None)
-        _profile_bd_bytes = int(
-            getattr(_plan_for_profile, "block_drafter_bytes", 0) or 0
+        _bd_path_for_profile = getattr(state, "block_drafter_path", None)
+        _bd_live_loaded = (
+            int(getattr(state, "block_drafter_loaded_bytes", 0) or 0)
+            or int(
+                getattr(getattr(state, "runtime", None), "block_drafter_bytes", 0) or 0
+            )
+        )
+        if block_drafter_has_unbounded_layers(cfg, drafter_path=_bd_path_for_profile):
+            _profile_bd_bytes = (
+                _bd_live_loaded
+                or int(getattr(_plan_for_profile, "block_drafter_bytes", 0) or 0)
+            )
+        else:
+            _profile_bd_bytes = int(
+                getattr(_plan_for_profile, "block_drafter_bytes", 0) or 0
+            )
+        _plan_coarse_bytes = int(
+            getattr(_plan_for_profile, "coarse_draft_vocab_bytes", 0) or 0
+        )
+        _is_nano_profile = (
+            getattr(getattr(state, "runtime", None), "backend_id", None) == "nemochonk"
         )
         resolved_ple_pinned = (
             max(0, int(ple_pinned_metadata_bytes))
@@ -45650,7 +46644,14 @@ def _init_v3_scheduler_adapter(
             kv_layout=kv_layout.wire_name,
             profile_digest=profile_digest,
             has_mtp=bool(getattr(getattr(state, "runtime", None), "mtp_enabled", False)),
+            has_coarse_draft_vocab=bool(_plan_coarse_bytes > 0),
+            coarse_draft_vocab_bits=(4 if (_is_nano_profile and _plan_coarse_bytes > 0) else 3),
             block_drafter_bytes=_profile_bd_bytes,
+            drafter_path=(
+                str(_bd_path_for_profile)
+                if _bd_path_for_profile and _profile_bd_bytes > 0
+                else None
+            ),
         )
         if _callable_accepts_keyword(ModelMemoryProfile, "ple_pinned_metadata_bytes"):
             profile_kwargs["ple_pinned_metadata_bytes"] = int(resolved_ple_pinned)
@@ -47554,6 +48555,7 @@ def _memory_stop_message(memory_stop: Mapping[str, Any]) -> str:
 def _public_mtplx_stats(generated: dict[str, Any]) -> dict[str, Any]:
     stats = generated.get("stats") or {}
     public = {key: stats[key] for key in PUBLIC_MTPLX_STATS_KEYS if key in stats}
+    public.update(_lookup_chain_counts(stats))
     if stats.get("repetition_stop_triggered"):
         # Exactness law: a repetition-guard stop must be distinguishable
         # from a natural "stop" in every eval arm. Stamped only when it
@@ -47888,18 +48890,7 @@ def _partial_stream_engine_fields(
 
     baseline = _pop_request_telemetry_baseline(response_id)
     if baseline is not None:
-        start_src = baseline.get("energy_source")
-        start_j = baseline.get("energy_start_j")
-        if start_j is not None:
-            try:
-                end_src, end_j = detect_energy_telemetry()
-                if end_j is not None and end_src == start_src:
-                    fields["energy_source"] = getattr(end_src, "value", str(end_src))
-                    fields["energy_joules"] = round(
-                        max(0.0, float(end_j) - float(start_j)), 6
-                    )
-            except Exception:
-                pass
+        fields.update(_request_energy_delta(baseline["energy_start"]))
         stage_start = baseline.get("stage_start")
         if (
             isinstance(stage_start, Mapping)
@@ -51808,6 +52799,15 @@ def _record_synthesized_completion_if_unrecorded(
         or stats.get("elapsed_s")
         or max(0.0, time.perf_counter() - stream_started_s)
     )
+    # Stop sequences and early tool calls can bypass the generation envelope.
+    # Keep the response, including its late bridge merge, in step with the log.
+    baseline = _pop_request_telemetry_baseline(response_id)
+    if baseline and "energy_scope" not in stats:
+        stats.update(_request_energy_delta(baseline["energy_start"]))
+        stats["completion_tokens"] = completion_tokens
+        _stamp_request_energy(stats)
+        if isinstance(generated.get("stats"), dict):
+            generated["stats"].update(stats)
     envelope: dict[str, Any] = {}
     if request_observability:
         envelope.update(request_observability)
@@ -52842,6 +53842,11 @@ def _generation_params(
         if frequency_penalty is None
         else float(frequency_penalty)
     )
+    resolved_controls = dict(client_controls or {})
+    if "min_p" not in resolved_controls:
+        server_min_p = getattr(state.args, "min_p", None)
+        if server_min_p is not None and float(server_min_p) > 0.0:
+            resolved_controls["min_p"] = float(server_min_p)
     sampler = SamplerConfig(
         temperature=sampler_temperature,
         top_p=sampler_top_p,
@@ -52849,7 +53854,7 @@ def _generation_params(
         presence_penalty=sampler_presence_penalty,
         frequency_penalty=sampler_frequency_penalty,
         # logit_bias / min_p / repetition_penalty, validated by the request policy.
-        **dict(client_controls or {}),
+        **resolved_controls,
     )
     return (
         decode_lease_tokens,
@@ -55829,13 +56834,7 @@ def _run_v3_scheduler_generation_dispatched(
         request_observability.get("request_received_monotonic_s")
         or time.perf_counter()
     )
-    energy_start_source, energy_start_j = detect_energy_telemetry()
-    _capture_request_telemetry_baseline(
-        state,
-        req_id,
-        energy_source=energy_start_source,
-        energy_start_j=energy_start_j,
-    )
+    energy_start = _capture_request_telemetry_baseline(state, req_id)
 
     shared_prefix = _v3_shared_prefix_tokens_for_request(adapter, prompt_ids, request_observability)
     splice = kwargs.get("vision_splice")
@@ -56098,14 +57097,7 @@ def _run_v3_scheduler_generation_dispatched(
         return monolithic_generated
 
     elapsed_s = max(0.0, time.perf_counter() - started)
-    energy_end_source, energy_end_j = detect_energy_telemetry()
-    energy_delta_j: float | None = None
-    if (
-        energy_start_j is not None
-        and energy_end_j is not None
-        and energy_end_source == energy_start_source
-    ):
-        energy_delta_j = max(0.0, float(energy_end_j) - float(energy_start_j))
+    energy = _request_energy_delta(energy_start)
 
     emitted_tokens = [int(t) for t in (getattr(slot, "emitted_tokens", None) or ())]
     token_times = [float(t) for t in (slot.metadata.get("token_times") or ())]
@@ -56187,8 +57179,7 @@ def _run_v3_scheduler_generation_dispatched(
         raw_stats["drafted_tokens"] = drafted
         raw_stats["rejected_drafts"] = drafted - raw_stats["accepted_drafts"]
         raw_stats["executed_speculation_mode"] = "mtp" if drafted else "off"
-    if energy_delta_j is not None:
-        raw_stats["energy_joules"] = energy_delta_j
+    raw_stats.update(energy)
     stats = _repair_streamed_generation_stats(
         raw_stats,
         completion_tokens=completion_tokens,
@@ -56281,6 +57272,15 @@ def _enter_v3_scheduler_adapter(
     return False, None
 
 
+def _controls_need_plain_decoding(runtime: Any, controls: Mapping[str, Any] | None) -> bool:
+    """Whether a client control was sent that this family's drafting loop does not apply."""
+    if not controls or getattr(runtime, "backend_id", None) == "inkling2_loop":
+        return False
+    from mtplx.generation import unsupported_draft_client_controls
+
+    return bool(unsupported_draft_client_controls(runtime, SamplerConfig(**dict(controls))))
+
+
 def _run_generation_dispatched(
     state: ServerState,
     prompt_ids: list[int],
@@ -56308,16 +57308,15 @@ def _run_generation_dispatched(
         finally:
             if qwen4_gate is not None:
                 qwen4_gate.leave_v3()
-    if (
-        effective_mode != "ar"
-        and kwargs.get("client_controls")
-        and getattr(getattr(state, "runtime", None), "backend_id", None) != "inkling2_loop"
+    if effective_mode != "ar" and _controls_need_plain_decoding(
+        getattr(state, "runtime", None), kwargs.get("client_controls")
     ):
         # logit_bias / min_p / repetition_penalty: the MTP loop of generate_mtpk
         # never reads them, and the block drafter declines them and falls back
         # to that loop. SamplerConfig (sampling.py) requires such a request to
         # go to a path that applies them: generate_ar (ClientControlledDraw).
-        # Inkling applies them in its own MTP loop, so it keeps MTP.
+        # Inkling applies them in its own MTP loop, so it keeps MTP, and
+        # Mistral 5 Nano drafts and verifies under min_p itself.
         effective_mode = "ar"
         kwargs["generation_mode"] = "ar"
         request_observability_for_lane["mtp_disabled_reason"] = "client_controls"
@@ -56407,7 +57406,9 @@ def _run_generation_dispatched(
         request_observability_for_lane["ar_batch_bypass_reason"] = (
             "constrained_decoding"
         )
-    elif kwargs.get("client_controls"):
+    elif kwargs.get("client_controls") and _sampler_client_controls(
+        SamplerConfig(**dict(kwargs.get("client_controls") or {}))
+    ):
         # logit_bias / min_p / repetition_penalty are applied by the serial
         # lanes' draws; the batched AR pump's per-job samplers do not apply them.
         use_ar_batch = False
@@ -56761,7 +57762,8 @@ def _resolve_draft_sampler_for_request(
     visible per request instead of silent.
     """
 
-    inkling = getattr(getattr(state, "runtime", None), "backend_id", None) == "inkling2_loop"
+    backend_id = getattr(getattr(state, "runtime", None), "backend_id", None)
+    inkling = backend_id == "inkling2_loop"
     pinned = bool(getattr(state, "draft_sampler_pinned", False))
     if request_draft_sampler is not None:
         resolved = request_draft_sampler
@@ -56774,7 +57776,15 @@ def _resolve_draft_sampler_for_request(
         source = policy = "inkling_argmax"
     else:
         base = getattr(state, "draft_sampler", None)
-        if base is None:
+        # Nano's launcher carries only temperature, top-p and top-k. Restore
+        # the native min-p so small tails cannot force host normalization.
+        if base is None or (
+            backend_id == "nemochonk"
+            and not pinned
+            and not getattr(state, "draft_temperature_curve", None)
+            and target_sampler == SamplerConfig(**NEMOCHONK_SAMPLER_DEFAULTS.to_dict())
+            and base == replace(target_sampler, min_p=0.0)
+        ):
             resolved = target_sampler
             source = "target_mirror"
             policy = "target_mirror"
@@ -57194,10 +58204,12 @@ def _run_generation_steps(
                 )
             admission_pricing: dict[str, Any] = {}
             answer_room: dict[str, Any] | None = None
-            from mtplx.generation import block_drafter_request_lane_active
+            from mtplx.generation import resolve_block_drafter_request_lane
 
-            _admission_block_draft_active = block_drafter_request_lane_active(
+            _block_draft_lane_decision = resolve_block_drafter_request_lane(
                 state.runtime,
+                prompt_len=len(prompt_ids),
+                max_tokens=response_max,
                 speculation_mode=getattr(state.args, "speculation", None),
                 mode=effective_mode,
                 smode_active=_state_smode_active(state),
@@ -57208,7 +58220,12 @@ def _run_generation_steps(
                 loop_guard=_loop_guard_enabled(),
                 thinking_guard=thinking_guard_config,
                 stream_mode=stream_mode,
+                block_drafter_max_fit_tokens=getattr(
+                    state, "block_drafter_max_fit_tokens", None
+                ),
+                prefill_chunk_tokens=prefill_chunk_tokens,
             )
+            _admission_block_draft_active = _block_draft_lane_decision.active
             admission_restore_identity = {
                 "model_path": (
                     str(getattr(state.runtime, "model_path", "") or "") or None
@@ -57238,6 +58255,7 @@ def _run_generation_steps(
                 restore_identity=admission_restore_identity,
                 pricing=admission_pricing,
                 wide_prefill_rungs=wide_prefill_rungs,
+                include_block_draft_ring=_admission_block_draft_active,
             )
             if admission_shed is not None and request_observability is not None:
                 request_observability["prefill_admission_shed"] = admission_shed
@@ -57302,6 +58320,7 @@ def _run_generation_steps(
                 session_bank=session_bank,
                 session_id=session_id,
                 growth=admission_pricing.get("growth"),
+                include_block_draft_ring=_admission_block_draft_active,
             )
             if answer_room is not None:
                 if request_observability is not None:
@@ -57336,6 +58355,7 @@ def _run_generation_steps(
                 state, prompt_tokens=len(prompt_ids), chunk_tokens=prefill_chunk_tokens,
                 priced=admission_pricing.get("growth"),
                 own_session_shed=_own_session_shed,
+                include_block_draft_ring=_admission_block_draft_active,
             )
 
             def _prefill_abort_check() -> bool:
@@ -57517,7 +58537,7 @@ def _run_generation_steps(
                 owner_work_pending=getattr(_adapter, "owner_work_pending", None),
                 solo_reserved_rows=_solo_rows if _capacity is not None else 0,
             )
-            _energy_start_source, _energy_start_j = detect_energy_telemetry()
+            energy_start = _capture_request_telemetry_baseline(state, _rt_rid)
             _dispatch_start_snap: dict[str, Any] | None = None
             if not stream_mode:
                 try:
@@ -57526,12 +58546,6 @@ def _run_generation_steps(
                     _dispatch_start_snap = _engine_sites.dispatch_totals()
                 except Exception:  # noqa: BLE001
                     _dispatch_start_snap = None
-            _capture_request_telemetry_baseline(
-                state,
-                _rt_rid,
-                energy_source=_energy_start_source,
-                energy_start_j=_energy_start_j,
-            )
             with (
                 round_context_scope(_gen_round_ctx),
                 (_temporary_env(request_env) if not stream_mode else nullcontext()),
@@ -57609,6 +58623,7 @@ def _run_generation_steps(
                             and session_id is not None
                             and not prompt_publish_skipped
                         ),
+                        block_drafter_lane_decision=_block_draft_lane_decision,
                     )
                 else:
                     adaptive_policy = _make_adaptive_policy(
@@ -57696,6 +58711,7 @@ def _run_generation_steps(
                         store_prefix_snapshot=effective_store_prefix_snapshot,
                         compute_mode=getattr(state, "compute_mode", None),
                         speculation_mode=getattr(state.args, "speculation", None),
+                        block_drafter_lane_decision=_block_draft_lane_decision,
                     )
                     if (
                         attempt == 0
@@ -57847,7 +58863,7 @@ def _run_generation_steps(
                     _spec_val = getattr(out.stats, _spec_attr, None)
                 if _spec_val is not None:
                     stats[_spec_attr] = _spec_val
-        _energy_end_source, _energy_end_j = detect_energy_telemetry()
+        stats.update(_request_energy_delta(energy_start))
         if (
             _dispatch_start_snap is not None
             and int(stats.get("native_program_launches") or 0) <= 0
@@ -57873,15 +58889,6 @@ def _run_generation_steps(
                         stats["native_site_dispatches"] = dict(_disp_delta["per_site"])
             except Exception:  # noqa: BLE001
                 pass
-        if (
-            _energy_start_j is not None
-            and _energy_end_j is not None
-            and _energy_end_source == _energy_start_source
-            and stats.get("energy_joules") is None
-        ):
-            stats["energy_joules"] = max(
-                0.0, float(_energy_end_j) - float(_energy_start_j)
-            )
         if prefill_system_guard.shed is not None and request_observability is not None:
             # The per-chunk check gave memory back and the request went on.
             request_observability["prefill_shed_before_abort"] = dict(
@@ -57957,6 +58964,14 @@ def _run_generation_steps(
                     setattr(final_state, "banked_to_session_bank", True)
                 except Exception:
                     pass
+            else:
+                from mtplx.generation import _release_unbounded_block_draft_rings
+
+                _bank_tuple = tuple(bank_token_ids)
+                _release_unbounded_block_draft_rings(
+                    state.runtime,
+                    token_keys=((len(_bank_tuple), hash(_bank_tuple)),),
+                )
             # The state that wrote the answer, banked under what it wrote: the
             # postcommit reads this to know the next turn needs no re-read.
             stats["session_final_state_banked_tokens"] = (
@@ -58551,7 +59566,8 @@ def _prewarm_qwen4_draft_for_state(
         or getattr(state, "block_drafter_active", False)
     ):
         return {"ran": False, "reason": "block_drafter_active"}
-    if spec_flag == "auto" and _is_default_lossless_block_drafter_state(state, runtime):
+    _warmup_bd_family = _default_lossless_block_drafter_family_name(state, runtime)
+    if spec_flag == "auto" and _warmup_bd_family is not None:
         try:
             from mtplx.block_draft.serve_loop import (
                 is_block_drafter_disabled_by_env,
@@ -58562,7 +59578,7 @@ def _prewarm_qwen4_draft_for_state(
             if (
                 not is_block_drafter_disabled_by_env()
                 and lossless_default_dflash2_eligible(
-                    "qwen4_moe",
+                    _warmup_bd_family,
                     memory_budget_bytes=getattr(state, "memory_budget_bytes", None),
                 )
                 and resolve_block_drafter_path(getattr(runtime, "model_path", None)) is not None
@@ -59427,11 +60443,13 @@ def _tool_extraction_text_parts(
     prefilled_open: bool = False,
 ) -> tuple[str, str]:
     parser = _reasoning_parser_for_state(state)
-    if parser == "gemma4":
+    if parser == "gemma4" or parser in MISTRAL_REASONING_PARSERS:
         return _split_backend_reasoning_for_state(
             state,
             text,
             thinking_enabled=thinking_enabled,
+            prefilled_open=prefilled_open,
+            allow_tool_implicit_close=True,
         )
     if parser == "qwen4" or _is_qwen4_state(state):
         if not thinking_enabled:
@@ -60756,7 +61774,7 @@ def _stream_splitter_for_state(
     tool_names: Iterable[str] | None = None,
 ) -> Any:
     parser = _reasoning_parser_for_state(state)
-    if parser == "gemma4":
+    if parser == "gemma4" or parser in MISTRAL_REASONING_PARSERS:
         return stream_splitter_for_parser(parser, thinking_enabled=thinking_enabled)
     return _ThinkingContentStreamSplitter(
         thinking_enabled=thinking_enabled,
@@ -60780,6 +61798,7 @@ def _generated_text_attempts_tool_call(
     start_inside_thinking: bool,
     tool_names: Iterable[str] | None,
     allow_midline_tool_call_exit: bool = False,
+    allow_mistral: bool = False,
 ) -> bool:
     """True when generated text holds tool markup where a call can begin.
 
@@ -60789,6 +61808,8 @@ def _generated_text_attempts_tool_call(
     attempt at a call, well formed or not, and belongs to the tool-parse
     fallbacks.
     """
+    if allow_mistral and MISTRAL_TOOL_CALLS in text:
+        return True
     probe = _ThinkingContentStreamSplitter(
         thinking_enabled=thinking_enabled,
         recover_unclosed_reasoning_as_content=False,
@@ -60808,7 +61829,11 @@ def _generated_text_attempts_tool_call(
 
 
 def _unclosed_reasoning_recovery_allowed(
-    *, finish_reason: str, tools_active: bool, generated_text: str
+    *,
+    finish_reason: str,
+    tools_active: bool,
+    generated_text: str,
+    allow_mistral: bool = False,
 ) -> bool:
     """Gate for surfacing an unclosed reasoning block as visible content.
 
@@ -60822,6 +61847,8 @@ def _unclosed_reasoning_recovery_allowed(
         return False
     if not tools_active:
         return True
+    if allow_mistral and MISTRAL_TOOL_CALLS in generated_text:
+        return False
     lowered = generated_text.lower()
     return not any(
         marker in lowered
@@ -62115,11 +63142,13 @@ def _nonstream_chat_message_parts(
     # inside hidden reasoning and only emit the closing tag. If a thinking tag
     # is present anywhere in the final text, route it like the streaming path:
     # reasoning_content is reasoning, message.content is the visible answer.
-    if parser_enabled and parser == "gemma4":
+    if parser_enabled and (parser == "gemma4" or parser in MISTRAL_REASONING_PARSERS):
         reasoning_text, display_text = _split_backend_reasoning_for_state(
             state,
             raw_text,
             thinking_enabled=thinking_enabled,
+            prefilled_open=starts_in_think if parser in MISTRAL_REASONING_PARSERS else False,
+            allow_tool_implicit_close=allow_tool_implicit_close,
         )
         stats = generated.setdefault("stats", {})
         stats["reasoning_tokens"] = _count_text_tokens(
@@ -64982,6 +66011,7 @@ def create_app(state: ServerState) -> FastAPI:
                     postcommit_executor.shutdown(wait=False, cancel_futures=True)
                 if generation_executor is not None:
                     generation_executor.shutdown(wait=False, cancel_futures=True)
+            await asyncio.to_thread(_flight(state).close)
 
     app = FastAPI(title="MTPLX OpenAI-compatible server", lifespan=lifespan)
     app.state.mtplx = state
@@ -68469,6 +69499,7 @@ def create_app(state: ServerState) -> FastAPI:
                     allow_midline_tool_call_exit=bool(
                         parser_name == "qwen4" or _is_qwen4_state(state)
                     ),
+                    allow_mistral=_is_mistral_tool_codec(state=state),
                 ):
                     return generated
                 raw_reasoning_text, raw_content_text = _tool_extraction_text_parts(
@@ -68477,11 +69508,12 @@ def create_app(state: ServerState) -> FastAPI:
                     thinking_enabled=thinking_enabled,
                     prefilled_open=_prompt_opens_thinking(state, attempt_prompt_ids),
                 )
-                extraction = omlx_extract_tool_calls_with_thinking(
+                extraction = _extract_tool_calls_with_thinking(
                     raw_reasoning_text,
                     raw_content_text,
                     state.runtime.tokenizer,
                     tool_specs,
+                    state=state,
                 )
                 if extraction.tool_calls:
                     return generated
@@ -68639,11 +69671,12 @@ def create_app(state: ServerState) -> FastAPI:
                     thinking_enabled=thinking_enabled,
                     prefilled_open=_prompt_opens_thinking(state, repair_prompt_ids),
                 )
-                retry_extraction = omlx_extract_tool_calls_with_thinking(
+                retry_extraction = _extract_tool_calls_with_thinking(
                     retry_reasoning,
                     retry_content,
                     state.runtime.tokenizer,
                     tool_specs,
+                    state=state,
                 )
                 retry_has_tools = bool(retry_extraction.tool_calls)
                 retry_visible_text = _clean_generated_assistant_text(
@@ -69426,6 +70459,9 @@ def create_app(state: ServerState) -> FastAPI:
                         ),
                         suppress_tool_call_preamble=suppress_stream_tool_preamble,
                         allow_inter_call_prose=parallel_tool_calls_explicit,
+                        mistral_tool_codec=_is_mistral_tool_codec(
+                            state.runtime.tokenizer, state=state
+                        ),
                     )
                     # Forced final-answer turns stream sanitized visible text
                     # through the buffered marker path; the tool-call
@@ -71573,6 +72609,7 @@ def create_app(state: ServerState) -> FastAPI:
                                         generated_text=str(
                                             generated.get("text") or ""
                                         ),
+                                        allow_mistral=_is_mistral_tool_codec(state=state),
                                     )
                                 )
                                 for field, text in _finish_stream_splitter(
@@ -71625,11 +72662,12 @@ def create_app(state: ServerState) -> FastAPI:
                                 )
                             )
                             extraction = (
-                                omlx_extract_tool_calls_with_thinking(
+                                _extract_tool_calls_with_thinking(
                                     raw_reasoning_text,
                                     raw_content_text,
                                     state.runtime.tokenizer,
                                     tool_specs,
+                                    state=state,
                                 )
                                 # Forced final-answer turns already streamed
                                 # sanitized visible text through the buffered
@@ -72864,11 +73902,12 @@ def create_app(state: ServerState) -> FastAPI:
                     generated.get(_ATTEMPT_PROMPT_IDS_KEY) or prompt_ids,
                 ),
             )
-            extraction = omlx_extract_tool_calls_with_thinking(
+            extraction = _extract_tool_calls_with_thinking(
                 raw_reasoning_text,
                 raw_content_text,
                 state.runtime.tokenizer,
                 tool_specs,
+                state=state,
             )
             tool_calls = extraction.tool_calls
             if (
@@ -73001,6 +74040,7 @@ def create_app(state: ServerState) -> FastAPI:
                             finish_reason=str(generated.get("finish_reason") or ""),
                             tools_active=tools_active,
                             generated_text=str(generated.get("text") or ""),
+                            allow_mistral=_is_mistral_tool_codec(state=state),
                         )
                     ),
                     suppress_stats_footer=request.suppress_stats_footer,
@@ -73314,6 +74354,37 @@ def create_app(state: ServerState) -> FastAPI:
             for raw in images:
                 _, pool, h, w = gemma4_patch_layout(decode_image(raw), processor, vision)
                 pad_counts.append((h // pool) * (w // pool))
+        elif model_type == "pixtral" or backend_id == "nemochonk":
+            from mtplx.vision.pixtral import (
+                PixtralVisionConfig,
+                compute_pixtral_image_grid,
+                pixtral_image_placeholder_tokens,
+            )
+
+            cfg_data: dict[str, Any] = {}
+            for cfg_name in ("config.json", "params.json"):
+                cfg_path = model_dir / cfg_name
+                if cfg_path.is_file():
+                    cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    break
+            p_cfg = PixtralVisionConfig.from_model_config(cfg_data)
+            placeholder_sequences: list[list[int]] = []
+            for raw in images:
+                image = decode_image(raw, preserve_alpha=True)
+                _, _, gh, gw = compute_pixtral_image_grid(
+                    image.height,
+                    image.width,
+                    p_cfg,
+                )
+                placeholder_sequences.append(
+                    pixtral_image_placeholder_tokens(gh, gw, p_cfg)
+                )
+            return _expand_pixtral_image_placeholders(
+                prompt_ids,
+                image_pad_id=int(spec.image_token_id),
+                image_end_id=int(spec.vision_end_token_id),
+                placeholder_sequences=placeholder_sequences,
+            )
         else:
             preprocessor_config = json.loads(
                 (model_dir / "preprocessor_config.json").read_text(encoding="utf-8")
@@ -74576,7 +75647,10 @@ def _model_declared_sampler_defaults(
         from mtplx.hf_loader import resolve_model_path
 
         path = resolve_model_path(ref)
-        config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+        cfg_file = path / "config.json"
+        if not cfg_file.is_file():
+            cfg_file = path / "params.json"
+        config = json.loads(cfg_file.read_text(encoding="utf-8"))
         mt = str(config.get("model_type", "")).lower()
         if mt == "hy_v3":
             gen = json.loads(
@@ -74594,7 +75668,9 @@ def _model_declared_sampler_defaults(
             return out or None
         from mtplx.backends import signature as _signature
 
-        if _signature.is_qwen4(config):
+        if _signature.is_nemochonk(config):
+            inspection = {"model_type": "nemochonk"}
+        elif _signature.is_qwen4(config):
             from mtplx.backends import qwen4_defaults as _q4d
 
             inspection = {"model_type": _q4d.qwen4_variant(config) or "qwen4_exp"}
@@ -74633,15 +75709,37 @@ def _model_declared_sampler_defaults(
     return sampler_defaults_for_model(ref, inspection, descriptor).to_dict()
 
 
+def _model_ref_is_nemochonk(model_ref: str | None) -> bool:
+    if not model_ref:
+        return False
+    from mtplx.backends import signature as _signature
+
+    candidate = Path(str(model_ref)).expanduser()
+    if candidate.is_dir():
+        for name in ("config.json", "params.json"):
+            cfg_path = candidate / name
+            if not cfg_path.is_file():
+                continue
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and _signature.is_nemochonk(data):
+                return True
+    lowered = str(model_ref).strip().lower()
+    return any(tok in lowered for tok in ("nemochonk", "mistral-5-nano", "mistral_5_nano", "mistral5-nano"))
+
+
 def _apply_backend_server_defaults(
     args: argparse.Namespace,
     *,
     explicit_flags: set[str],
 ) -> None:
-    if not _server_flag_present(
-        explicit_flags, "backend-id"
-    ) and _model_ref_is_gemma4_pair(getattr(args, "model", None)):
-        args.backend_id = GEMMA4_BACKEND
+    if not _server_flag_present(explicit_flags, "backend-id"):
+        if _model_ref_is_gemma4_pair(getattr(args, "model", None)):
+            args.backend_id = GEMMA4_BACKEND
+        elif _model_ref_is_nemochonk(getattr(args, "model", None)):
+            args.backend_id = "nemochonk"
 
     sync_backend_arg_aliases(args)
     backend = descriptor_for_backend_id(getattr(args, "backend_id", None))
@@ -74658,6 +75756,12 @@ def _apply_backend_server_defaults(
             args.top_p = applied["top_p"] = declared["top_p"]
         if "top_k" in declared and not _server_flag_present(explicit_flags, "top-k"):
             args.top_k = applied["top_k"] = declared["top_k"]
+        if (
+            "min_p" in declared
+            and declared["min_p"] is not None
+            and not _server_flag_present(explicit_flags, "min-p", "default-min-p")
+        ):
+            args.min_p = applied["min_p"] = float(declared["min_p"])
         # `mtplx serve` passes the whole trio as flags, so its daemons log
         # nothing here; a line means this module chose the value itself.
         if applied:
@@ -75353,6 +76457,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument(
+        "--min-p",
+        "--default-min-p",
+        dest="min_p",
+        type=float,
+        default=None,
+        help="Server-default min_p probability cutoff (default: model family policy).",
+    )
+    parser.add_argument(
         "--default-presence-penalty",
         dest="default_presence_penalty",
         type=float,
@@ -75475,7 +76587,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--reasoning-parser",
-        choices=["qwen3", "qwen4", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"],
+        choices=["qwen3", "qwen4", "step3p5", "gemma4", "poolside_v1", "lfm2", "mistral_think", "none"],
         default="qwen3",
         help="Parser for streamed reasoning tags. Use 'none' to stream all text as content.",
     )

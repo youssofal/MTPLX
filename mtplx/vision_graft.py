@@ -117,6 +117,38 @@ _GEMMA4_CLIP_BOUND_SUFFIXES = (
 )
 
 _VALID_VISION_FLOAT_DTYPES = frozenset({"BF16", "F16", "F32"})
+_NEMOCHONK_VALID_VISION_DTYPES = frozenset({"BF16", "F16"})
+
+NEMOCHONK_VISION_TENSOR_COUNT = 276
+NEMOCHONK_VISION_PREFIXES = (
+    "vision_encoder.",
+    "vision_tower.",
+    "model.vision_tower.",
+)
+_NEMOCHONK_ADAPTER_KEY_PREFIXES = (
+    "patch_merger.",
+    "pre_mm_projector_norm.",
+    "vision_language_adapter.",
+)
+_NEMOCHONK_REQUIRED_VISION_CONFIG_KEYS = (
+    "hidden_size",
+    "intermediate_size",
+    "num_hidden_layers",
+    "num_attention_heads",
+    "patch_size",
+    "spatial_merge_size",
+)
+_NEMOCHONK_VISION_LAYER_TENSOR_SUFFIXES = (
+    "attention.wq.weight",
+    "attention.wk.weight",
+    "attention.wv.weight",
+    "attention.wo.weight",
+    "attention_norm.weight",
+    "feed_forward.w1.weight",
+    "feed_forward.w2.weight",
+    "feed_forward.w3.weight",
+    "ffn_norm.weight",
+)
 
 _DTYPE_BITS = {
     "BOOL": 8,
@@ -570,6 +602,365 @@ def is_gemma4_vision_config(config: dict[str, Any]) -> bool:
         if str(vision_config.get("model_type") or "").strip().lower() == "gemma4_vision":
             return True
     return False
+
+
+def _nemochonk_vision_section(config: dict[str, Any]) -> dict[str, Any] | None:
+    for key in ("vision_config", "vision_encoder"):
+        section = config.get(key)
+        if isinstance(section, dict):
+            return section
+    return None
+
+
+def is_nemochonk_vision_config(config: dict[str, Any]) -> bool:
+    """Return True when ``config`` describes a Mistral 5 Nano (Pixtral) checkpoint."""
+    if not isinstance(config, dict):
+        return False
+    model_type = str(config.get("model_type") or "").strip().lower().replace("-", "_")
+    if model_type in {
+        "nemochonk",
+        "nemochonk_text",
+        "mistral_large5",
+        "mistral_large5_text",
+    }:
+        return True
+    text_cfg = config.get("text_config")
+    if isinstance(text_cfg, dict):
+        tmt = str(text_cfg.get("model_type") or "").strip().lower().replace("-", "_")
+        if tmt in {
+            "nemochonk",
+            "nemochonk_text",
+            "mistral_large5",
+            "mistral_large5_text",
+        }:
+            return True
+    vision_cfg = _nemochonk_vision_section(config)
+    if isinstance(vision_cfg, dict):
+        vmt = str(vision_cfg.get("model_type") or "").strip().lower().replace("-", "_")
+        if vmt in {"pixtral", "pixtral_vision", "nemochonk_vision"}:
+            return True
+        if isinstance(config.get("vision_encoder"), dict) and (
+            isinstance(config.get("gdp"), dict)
+            or isinstance(config.get("dsa"), dict)
+            or isinstance(config.get("hybrid_layer_pattern"), str)
+        ):
+            return True
+    return False
+
+
+def _resolve_nemochonk_vision_prefixes(
+    weight_map: dict[str, Any],
+) -> tuple[str, str] | None:
+    """Return ``(vision_prefix, adapter_prefix)`` for a Pixtral Nano weight map, or None."""
+    vision_prefix: str | None = None
+    for candidate in NEMOCHONK_VISION_PREFIXES:
+        if any(
+            str(k) == f"{candidate}patch_conv.weight"
+            or str(k).startswith(f"{candidate}transformer.layers.")
+            for k in weight_map
+        ):
+            vision_prefix = candidate
+            break
+    if vision_prefix is None:
+        return None
+    if f"{vision_prefix}patch_merger.merging_layer.weight" in weight_map:
+        adapter_prefix = vision_prefix
+    else:
+        adapter_prefix = ""
+    return vision_prefix, adapter_prefix
+
+
+def _nemochonk_vision_num_layers(vcfg: dict[str, Any]) -> Any:
+    val = vcfg.get("num_hidden_layers")
+    return vcfg.get("n_layers") if val is None else val
+
+
+def _nemochonk_vision_num_heads(vcfg: dict[str, Any]) -> Any:
+    val = vcfg.get("num_attention_heads")
+    return vcfg.get("n_heads") if val is None else val
+
+
+def expected_nemochonk_vision_keys(
+    config: dict[str, Any],
+    *,
+    vision_prefix: str = "vision_encoder.",
+    adapter_prefix: str = "",
+) -> set[str]:
+    """Return the exact set of Pixtral vision keys expected for Mistral 5 Nano.
+
+    Official ``mistralai/NemoChonk-Nano-95B-A7B-Preview`` (30 layers):
+    - ``patch_conv.weight``, ``ln_pre.weight`` (2)
+    - ``patch_merger.merging_layer.weight``, ``pre_mm_projector_norm.weight``,
+      ``vision_language_adapter.{w_in,w_out}.weight`` (4)
+    - 9 tensors per transformer layer across ``num_hidden_layers`` / ``n_layers`` (30 -> 270)
+    Total at default 30 layers: ``276`` tensors.
+    """
+    vcfg = _nemochonk_vision_section(config)
+    if not isinstance(vcfg, dict):
+        raise VisionGraftError(
+            "Mistral 5 Nano config has no vision_config or vision_encoder dictionary"
+        )
+    raw_layers = _nemochonk_vision_num_layers(vcfg)
+    if raw_layers is None:
+        raw_layers = 30
+    if not isinstance(raw_layers, int) or isinstance(raw_layers, bool) or raw_layers <= 0:
+        raise VisionGraftError(
+            f"Mistral 5 Nano vision config has invalid num_hidden_layers: {raw_layers!r}"
+        )
+
+    expected: set[str] = {
+        f"{vision_prefix}patch_conv.weight",
+        f"{vision_prefix}ln_pre.weight",
+        f"{adapter_prefix}patch_merger.merging_layer.weight",
+        f"{adapter_prefix}pre_mm_projector_norm.weight",
+        f"{adapter_prefix}vision_language_adapter.w_in.weight",
+        f"{adapter_prefix}vision_language_adapter.w_out.weight",
+    }
+    for layer_idx in range(raw_layers):
+        base = f"{vision_prefix}transformer.layers.{layer_idx}."
+        for suffix in _NEMOCHONK_VISION_LAYER_TENSOR_SUFFIXES:
+            expected.add(f"{base}{suffix}")
+    return expected
+
+
+def _load_nemochonk_config(target_dir: Path) -> dict[str, Any]:
+    config: dict[str, Any] = {}
+    params_path = target_dir / "params.json"
+    config_path = target_dir / "config.json"
+    if params_path.is_file():
+        loaded = _load_json(params_path)
+        if isinstance(loaded, dict):
+            config.update(loaded)
+    if config_path.is_file():
+        loaded = _load_json(config_path)
+        if isinstance(loaded, dict):
+            config.update(loaded)
+    if not config:
+        raise VisionGraftError(f"{target_dir} is missing config.json and params.json")
+    return config
+
+
+def _load_nemochonk_weight_map(target_dir: Path) -> dict[str, str]:
+    for index_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        index_path = target_dir / index_name
+        if index_path.is_file():
+            index = _load_json(index_path)
+            weight_map = index.get("weight_map") if isinstance(index, dict) else None
+            if not isinstance(weight_map, dict):
+                raise VisionGraftError(f"{target_dir} {index_name} has no valid weight_map")
+            return {str(k): str(v) for k, v in weight_map.items()}
+    for single_name in ("model.safetensors", "consolidated.safetensors"):
+        single_path = target_dir / single_name
+        if single_path.is_file():
+            _, header = _read_safetensors_header(single_path)
+            return {
+                str(k): single_name
+                for k in header
+                if k != "__metadata__"
+            }
+    raise VisionGraftError(
+        f"{target_dir} is missing model.safetensors.index.json / consolidated.safetensors.index.json"
+    )
+
+
+def validate_nemochonk_vision_artifact(
+    destination: Path | str,
+    *,
+    expected_dtype: str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed pure-CPU Law 1 validation of Mistral 5 Nano's 276-tensor Pixtral tower.
+
+    Accepts both official Mistral layouts (``params.json`` +
+    ``consolidated.safetensors.index.json``) and forged MTPLX pack layouts
+    (``config.json`` + ``model.safetensors.index.json``, with either native
+    ``vision_encoder.*`` or normalized ``vision_tower.*`` keys). Reads only JSON
+    metadata and safetensors headers; never allocates GPU/MLX buffers.
+    """
+    target_dir = _resolve_pair_target_dir(Path(destination))
+    config = _load_nemochonk_config(target_dir)
+    if not is_nemochonk_vision_config(config):
+        raise VisionGraftError(f"{target_dir} is not a Mistral 5 Nano vision config")
+
+    vcfg = _nemochonk_vision_section(config)
+    if not isinstance(vcfg, dict):
+        raise VisionGraftError(
+            f"{target_dir} has no vision_config or vision_encoder in config"
+        )
+    missing_cfg = [
+        k
+        for k in ("hidden_size", "intermediate_size", "patch_size", "num_channels")
+        if vcfg.get(k) is None
+    ]
+    if _nemochonk_vision_num_layers(vcfg) is None:
+        missing_cfg.append("num_hidden_layers")
+    if _nemochonk_vision_num_heads(vcfg) is None:
+        missing_cfg.append("num_attention_heads")
+    if missing_cfg:
+        raise VisionGraftError(
+            f"{target_dir} Pixtral vision config is missing required keys: {', '.join(missing_cfg)}"
+        )
+
+    vision_hidden = _scalar_int(vcfg.get("hidden_size"), 2048)
+    intermediate_size = _scalar_int(vcfg.get("intermediate_size"), 6144)
+    patch_size = _scalar_int(vcfg.get("patch_size"), 14)
+    num_channels = _scalar_int(vcfg.get("num_channels"), 3)
+    spatial_merge_size = _scalar_int(vcfg.get("spatial_merge_size"), 2)
+    merged_dim = vision_hidden * (spatial_merge_size**2)
+
+    text_cfg = config.get("text_config")
+    text_hidden: int | None = None
+    if isinstance(text_cfg, dict) and isinstance(text_cfg.get("hidden_size"), int):
+        text_hidden = int(text_cfg["hidden_size"])
+    elif isinstance(config.get("hidden_size"), int):
+        text_hidden = int(config["hidden_size"])
+    elif isinstance(config.get("dim"), int):
+        text_hidden = int(config["dim"])
+
+    weight_map = _load_nemochonk_weight_map(target_dir)
+    prefixes = _resolve_nemochonk_vision_prefixes(weight_map)
+    if prefixes is None:
+        raise VisionGraftError(
+            f"{target_dir} index has no Pixtral vision_encoder.* or vision_tower.* tensors"
+        )
+    vision_prefix, adapter_prefix = prefixes
+
+    expected_keys = expected_nemochonk_vision_keys(
+        config,
+        vision_prefix=vision_prefix,
+        adapter_prefix=adapter_prefix,
+    )
+    missing_keys = sorted(k for k in expected_keys if k not in weight_map)
+    if missing_keys:
+        sample = ", ".join(missing_keys[:5])
+        raise VisionGraftError(
+            f"Law 1 violation: {target_dir} is missing {len(missing_keys)} of "
+            f"{len(expected_keys)} expected Pixtral vision tensors (e.g. {sample})"
+        )
+
+    shards_to_keys: dict[str, list[str]] = {}
+    for key in sorted(expected_keys):
+        shards_to_keys.setdefault(str(weight_map[key]), []).append(key)
+
+    pt_patch_shape = [vision_hidden, num_channels, patch_size, patch_size]
+    mlx_patch_shape = [vision_hidden, patch_size, patch_size, num_channels]
+    expected_shapes: dict[str, list[int]] = {
+        f"{vision_prefix}ln_pre.weight": [vision_hidden],
+        f"{adapter_prefix}patch_merger.merging_layer.weight": [vision_hidden, merged_dim],
+        f"{adapter_prefix}pre_mm_projector_norm.weight": [vision_hidden],
+    }
+    if text_hidden is not None:
+        expected_shapes[f"{adapter_prefix}vision_language_adapter.w_in.weight"] = [
+            text_hidden,
+            vision_hidden,
+        ]
+        expected_shapes[f"{adapter_prefix}vision_language_adapter.w_out.weight"] = [
+            text_hidden,
+            text_hidden,
+        ]
+
+    dtypes_seen: dict[str, int] = {}
+    for shard_name, keys in shards_to_keys.items():
+        shard_path = target_dir / shard_name
+        if not shard_path.is_file():
+            raise VisionGraftError(
+                f"{target_dir} is missing Pixtral vision shard {shard_name}"
+            )
+        header_size, header = _read_safetensors_header(shard_path)
+        shard_size = shard_path.stat().st_size
+        for key in keys:
+            info = header.get(key)
+            if not isinstance(info, dict):
+                raise VisionGraftError(
+                    f"Pixtral vision tensor {key} missing from shard {shard_name}"
+                )
+            offsets = info.get("data_offsets")
+            if (
+                not isinstance(offsets, list)
+                or len(offsets) != 2
+                or not all(isinstance(v, int) for v in offsets)
+                or offsets[0] < 0
+                or offsets[1] < offsets[0]
+                or 8 + header_size + offsets[1] > shard_size
+            ):
+                raise VisionGraftError(
+                    f"Pixtral vision tensor {key} has invalid offsets in {shard_name}"
+                )
+            dtype = info.get("dtype")
+            shape = info.get("shape")
+            if not isinstance(dtype, str) or not isinstance(shape, list):
+                raise VisionGraftError(
+                    f"Pixtral vision tensor {key} has invalid header metadata in {shard_name}"
+                )
+            if dtype not in _NEMOCHONK_VALID_VISION_DTYPES:
+                raise VisionGraftError(
+                    f"Law 1 violation: Pixtral vision tensor {key} has invalid dtype "
+                    f"{dtype!r} (expected one of {sorted(_NEMOCHONK_VALID_VISION_DTYPES)})"
+                )
+            if expected_dtype is not None and dtype != expected_dtype:
+                raise VisionGraftError(
+                    f"Law 1 violation: Pixtral vision tensor {key} has dtype {dtype!r}, "
+                    f"expected {expected_dtype!r}"
+                )
+            dtypes_seen[dtype] = dtypes_seen.get(dtype, 0) + 1
+
+            if key == f"{vision_prefix}patch_conv.weight":
+                if shape not in (pt_patch_shape, mlx_patch_shape):
+                    raise VisionGraftError(
+                        f"Pixtral vision tensor {key} has shape {shape}, "
+                        f"expected {pt_patch_shape} or {mlx_patch_shape}"
+                    )
+                continue
+
+            want_shape = expected_shapes.get(key)
+            if want_shape is not None and shape != want_shape:
+                raise VisionGraftError(
+                    f"Pixtral vision tensor {key} has shape {shape}, expected {want_shape}"
+                )
+            if key.endswith(
+                (
+                    ".attention.wq.weight",
+                    ".attention.wk.weight",
+                    ".attention.wv.weight",
+                    ".attention.wo.weight",
+                )
+            ) and shape != [vision_hidden, vision_hidden]:
+                raise VisionGraftError(
+                    f"Pixtral vision tensor {key} has shape {shape}, "
+                    f"expected {[vision_hidden, vision_hidden]}"
+                )
+            if key.endswith((".attention_norm.weight", ".ffn_norm.weight")) and shape != [
+                vision_hidden
+            ]:
+                raise VisionGraftError(
+                    f"Pixtral vision tensor {key} has shape {shape}, expected {[vision_hidden]}"
+                )
+            if key.endswith(
+                (".feed_forward.w1.weight", ".feed_forward.w3.weight")
+            ) and shape != [intermediate_size, vision_hidden]:
+                raise VisionGraftError(
+                    f"Pixtral vision tensor {key} has shape {shape}, "
+                    f"expected {[intermediate_size, vision_hidden]}"
+                )
+            if key.endswith(".feed_forward.w2.weight") and shape != [
+                vision_hidden,
+                intermediate_size,
+            ]:
+                raise VisionGraftError(
+                    f"Pixtral vision tensor {key} has shape {shape}, "
+                    f"expected {[vision_hidden, intermediate_size]}"
+                )
+
+    return {
+        "ok": True,
+        "family": "nemochonk",
+        "target_dir": str(target_dir),
+        "vision_prefix": vision_prefix,
+        "adapter_prefix": adapter_prefix,
+        "text_hidden_size": text_hidden,
+        "total_tensors": len(expected_keys),
+        "dtypes": dtypes_seen,
+        "shards": sorted(shards_to_keys),
+    }
 
 
 def _resolve_pair_target_dir(destination: Path) -> Path:
@@ -1084,11 +1475,14 @@ def graft_vision_tower(
     if (
         resolve_vision_prefix(dest_weight_map) is not None
         or _resolve_gemma4_prefixes(dest_weight_map) is not None
+        or _resolve_nemochonk_vision_prefixes(dest_weight_map) is not None
     ):
         report["status"] = "already-present"
         return report
 
     source_index_path = source / "model.safetensors.index.json"
+    if not source_index_path.is_file():
+        source_index_path = source / "consolidated.safetensors.index.json"
     if not source_index_path.is_file():
         report["status"] = "no-vision-in-source"
         return report
@@ -1099,19 +1493,35 @@ def graft_vision_tower(
         return report
 
     source_config_path = source / "config.json"
-    source_config = (
-        _load_json(source_config_path) if source_config_path.is_file() else {}
-    )
+    source_params_path = source / "params.json"
+    source_config: Any = {}
+    if source_params_path.is_file():
+        loaded_params = _load_json(source_params_path)
+        if isinstance(loaded_params, dict):
+            source_config.update(loaded_params)
+    if source_config_path.is_file():
+        loaded_cfg = _load_json(source_config_path)
+        if isinstance(loaded_cfg, dict):
+            source_config.update(loaded_cfg)
+        else:
+            source_config = loaded_cfg
     gemma4_source = isinstance(source_config, dict) and is_gemma4_vision_config(
         source_config
     )
+    nemochonk_source = (
+        not gemma4_source
+        and isinstance(source_config, dict)
+        and is_nemochonk_vision_config(source_config)
+    )
     qwen4_source = (
         not gemma4_source
+        and not nemochonk_source
         and isinstance(source_config, dict)
         and is_qwen4_vision_config(source_config)
     )
 
     embed_prefix: str | None = None
+    nemochonk_adapter_prefix: str = ""
     if gemma4_source:
         gemma4_prefixes = _resolve_gemma4_prefixes(source_weight_map)
         if gemma4_prefixes is None:
@@ -1123,6 +1533,12 @@ def graft_vision_tower(
                 f"{source} carries Gemma 4 {prefix}* tensors but is missing "
                 "embed_vision.embedding_projection.weight; refusing an incomplete graft"
             )
+    elif nemochonk_source:
+        nemo_prefixes = _resolve_nemochonk_vision_prefixes(source_weight_map)
+        if nemo_prefixes is None:
+            report["status"] = "no-vision-in-source"
+            return report
+        prefix, nemochonk_adapter_prefix = nemo_prefixes
     else:
         prefix = resolve_vision_prefix(source_weight_map)
         if prefix is None:
@@ -1131,7 +1547,11 @@ def graft_vision_tower(
 
     if not isinstance(source_config, dict):
         raise VisionGraftError(f"{source} has invalid config.json")
-    source_vision_config = source_config.get("vision_config")
+    source_vision_config = (
+        _nemochonk_vision_section(source_config)
+        if nemochonk_source
+        else source_config.get("vision_config")
+    )
     if not isinstance(source_vision_config, dict):
         raise VisionGraftError(
             f"{source} carries vision tensors but no vision_config; refusing an "
@@ -1153,6 +1573,37 @@ def graft_vision_tower(
             skip_clip_bounds=not use_clipped,
             skip_rotary_emb=True,
         )
+    elif nemochonk_source:
+        expected_nemo_keys = expected_nemochonk_vision_keys(
+            source_config,
+            vision_prefix=prefix,
+            adapter_prefix=nemochonk_adapter_prefix,
+        )
+        missing_source = sorted(k for k in expected_nemo_keys if k not in source_weight_map)
+        if missing_source:
+            raise VisionGraftError(
+                f"Law 1 violation: {source} is missing {len(missing_source)} of "
+                f"{len(expected_nemo_keys)} Pixtral vision tensors (e.g. {missing_source[0]})"
+            )
+        nemo_prefixes_tuple = (
+            (prefix,)
+            if nemochonk_adapter_prefix == prefix
+            else (prefix, *_NEMOCHONK_ADAPTER_KEY_PREFIXES)
+        )
+        tensors = _collect_vision_tensors(source, source_weight_map, nemo_prefixes_tuple)
+        # Keep strictly the expected Pixtral keys in their exact names.
+        tensors = [
+            (src_k, src_k, shard, info)
+            for src_k, _out_k, shard, info in tensors
+            if src_k in expected_nemo_keys
+        ]
+        for source_key, _, shard_name, info in tensors:
+            dtype = info.get("dtype")
+            if dtype not in _NEMOCHONK_VALID_VISION_DTYPES:
+                raise VisionGraftError(
+                    f"Law 1 violation: refusing to graft invalid Pixtral vision tensor "
+                    f"{source_key} (dtype={dtype!r} in {shard_name})"
+                )
     else:
         if not (source / "preprocessor_config.json").is_file():
             raise VisionGraftError(
@@ -1240,7 +1691,7 @@ def graft_vision_tower(
     report["sidecars"] = _copy_vision_sidecars(
         source,
         destination,
-        synthesize_processor_fallback=not gemma4_source,
+        synthesize_processor_fallback=not (gemma4_source or nemochonk_source),
     )
 
     grafted_index = _load_json(dest_index_path)
@@ -1259,6 +1710,16 @@ def graft_vision_tower(
         report["verified"] = {
             "spec": False,
             "gemma4_artifact": True,
+            "strict_load": bool(verify_load),
+            "total_tensors": validation["total_tensors"],
+            "dtypes": validation["dtypes"],
+        }
+    elif nemochonk_source:
+        validation = validate_nemochonk_vision_artifact(destination)
+        report["family"] = "nemochonk"
+        report["verified"] = {
+            "spec": False,
+            "nemochonk_artifact": True,
             "strict_load": bool(verify_load),
             "total_tensors": validation["total_tensors"],
             "dtypes": validation["dtypes"],

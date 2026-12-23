@@ -89,6 +89,20 @@ def test_full_kv_families_categorize_kv_quant_above_64k_across_all_chips(
         assert prof.small_batch_dense_w4a8_enabled is expect_dense_w4a8
 
 
+@pytest.mark.parametrize("model_type", ["nemochonk", "mistral_large5_text"])
+def test_nano_keeps_its_native_cache_in_smode(model_type: str) -> None:
+    ctx = create_smode_runtime(
+        ComputeMode.SMODE_STANDARD, model_type=model_type,
+        chip_tier=ChipTier.M5_NAX, is_dual_die=False, has_mtp=True,
+    )
+    assert ctx is not None
+    assert ctx["family_recipe_id"] == "nemochonk"
+    assert ctx["speculation_strategy"] == SPECULATION_NATIVE_MTP
+    assert ctx["kv_quant_runtime_enabled"] is False
+    assert ctx["profile"].gdn_state_bits == 0
+    assert ctx["profile"].kv_mode == "lossless"
+
+
 def test_lossless_mode_keeps_all_smode_runtime_flags_off() -> None:
     for recipe_id in SMODE_FAMILY_RECIPES:
         prof = build_smode_profile(

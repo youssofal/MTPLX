@@ -127,6 +127,7 @@ _TOKENIZER_FILENAMES = (
     "spiece.model",
     "sentencepiece.bpe.model",
     "vocab.json",
+    "tekken.json",
 )
 
 
@@ -1277,11 +1278,36 @@ def _complete_indexed_weights(path: Path, index_name: str) -> bool:
 _SHARD_FILENAME_RE = re.compile(r"-\d+-of-\d+", re.IGNORECASE)
 
 
+_WEIGHT_INDEX_FILENAMES = (
+    "model.safetensors.index.json",
+    "consolidated.safetensors.index.json",
+    "pytorch_model.bin.index.json",
+)
+
+
+def _has_valid_mistral_params_layout(path: Path) -> bool:
+    """Validated publisher Mistral 5 Nano layout (params.json + consolidated index)."""
+    params_path = path / "params.json"
+    index_path = path / "consolidated.safetensors.index.json"
+    if not (_is_nonzero_file(params_path) and _is_nonzero_file(index_path)):
+        return False
+    params = _read_json_dict(params_path)
+    return bool(
+        isinstance(params, dict)
+        and isinstance(params.get("gdp"), dict)
+        and isinstance(params.get("dsa"), dict)
+        and (
+            isinstance(params.get("hybrid_layer_pattern"), str)
+            or isinstance(params.get("residual"), dict)
+        )
+    )
+
+
 def _indexed_weight_files(path: Path) -> set[str] | None:
     """Relative names of the files the weight index needs, or None when the
     checkpoint has no index."""
 
-    for index_name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+    for index_name in _WEIGHT_INDEX_FILENAMES:
         index = path / index_name
         if not index.is_file():
             continue
@@ -1350,16 +1376,24 @@ def _is_mtp_sidecar_filename(
 
 
 def _index_contains_embedded_mtp(path: Path) -> bool:
-    index = path / "model.safetensors.index.json"
-    data = _read_json_dict(index) if index.is_file() else None
-    weight_map = data.get("weight_map") if isinstance(data, dict) else None
-    if not isinstance(weight_map, dict):
-        return False
-    return any(
-        isinstance(key, str)
-        and key.startswith(("mtp.", "language_model.mtp.", "model.mtp_layers."))
-        for key in weight_map
-    )
+    for index_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        index = path / index_name
+        data = _read_json_dict(index) if index.is_file() else None
+        weight_map = data.get("weight_map") if isinstance(data, dict) else None
+        if not isinstance(weight_map, dict):
+            continue
+        if any(
+            isinstance(key, str)
+            and key.startswith(("mtp.", "language_model.mtp.", "model.mtp_layers."))
+            for key in weight_map
+        ):
+            return True
+        if "mtp_linear.weight" in weight_map and any(
+            isinstance(key, str) and key.startswith("mtp_layers.0.")
+            for key in weight_map
+        ):
+            return True
+    return False
 
 
 def _pack_declares_mtp_sidecar(path: Path) -> bool:
@@ -1657,12 +1691,15 @@ def inspect_required_pack_files(
             _record_issue(rel, "empty", expected, actual)
 
     if not (path / "mtplx_pair.json").is_file():
-        _check_file("config.json", require_nonzero=True)
+        if not (path / "config.json").is_file() and _has_valid_mistral_params_layout(path):
+            _check_file("params.json", require_nonzero=True)
+        else:
+            _check_file("config.json", require_nonzero=True)
 
         indexed = _indexed_weight_files(path)
         if indexed is not None:
             if not indexed:
-                for index_name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+                for index_name in _WEIGHT_INDEX_FILENAMES:
                     if (path / index_name).is_file():
                         _record_issue(index_name, "wrong_size", _expected_size(index_name), None)
             else:
@@ -1746,11 +1783,10 @@ def cached_model_is_complete(path: Path) -> bool:
     # marker. Require both halves to be complete (QA-112).
     if (path / "mtplx_pair.json").is_file():
         return _pair_bundle_is_complete(path)
-    if not _is_nonzero_file(path / "config.json"):
+    if not (_is_nonzero_file(path / "config.json") or _has_valid_mistral_params_layout(path)):
         return False
-    index_names = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
-    if any((path / name).is_file() for name in index_names):
-        trunk_ok = any(_complete_indexed_weights(path, name) for name in index_names)
+    if any((path / name).is_file() for name in _WEIGHT_INDEX_FILENAMES):
+        trunk_ok = any(_complete_indexed_weights(path, name) for name in _WEIGHT_INDEX_FILENAMES)
     else:
         trunk_ok = _complete_unindexed_weights(path)
     if not trunk_ok:

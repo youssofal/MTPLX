@@ -74,7 +74,7 @@ def test_explicit_app_policy_is_scoped_and_reversible(monkeypatch):
     # App launch policy must not leak into normal API traffic or native chat.
     monkeypatch.setenv("MTPLX_MANAGED_CLIENT_CONTROLS", "app")
     state = SimpleNamespace(args=SimpleNamespace())
-    connected = ("pi", "opencode", "hermes", "openwebui", "deepseek_harness")
+    connected = ("pi", "opencode", "hermes", "openwebui", "deepseek_harness", "claude-code", "codex")
     for hint in connected:
         headers = {"x-mtplx-client": hint}
         assert not _client_controls_allowed(headers, {}, state=state)

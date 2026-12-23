@@ -672,7 +672,9 @@ private struct SettingsTabContent: View {
                         get: { computeMode },
                         set: { next in
                             guard supported || !next.isSMode else { return }
-                            drafts.draft.computeMode = next.rawValue
+                            if !drafts.saveComputeModeIfStopped(next, backend: backend) {
+                                drafts.draft.computeMode = next.rawValue
+                            }
                         }
                     ),
                     identifier: ModelControlIdentifier.computeMode,
@@ -796,7 +798,8 @@ private struct SettingsTabContent: View {
                 item: .fasterDrafter,
                 caption: FasterDrafterSettingsWording.caption(
                     state,
-                    servesDefaultMode: check.optionalDrafter?.defaultInLossless ?? false
+                    servesDefaultMode: check.optionalDrafter?.defaultInLossless ?? false,
+                    nanoSelection: settingsModelFamily == "nemochonk" ? draftConfig.effectiveSpeculationMode : nil
                 ),
                 layout: Self.fasterDrafterLayout(state)
             ) {

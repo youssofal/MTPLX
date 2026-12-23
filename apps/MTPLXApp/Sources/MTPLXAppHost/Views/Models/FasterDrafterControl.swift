@@ -245,7 +245,24 @@ struct ModelRowDrafterLine: View {
 /// Default mode drafts with this drafter where the Mac qualifies; without it
 /// the drafter serves S-Mode alone.
 enum FasterDrafterSettingsWording {
-    static func caption(_ state: FasterDrafterState, servesDefaultMode: Bool = false) -> String {
+    static func caption(
+        _ state: FasterDrafterState,
+        servesDefaultMode: Bool = false,
+        nanoSelection: MTPLXSpeculationMode? = nil
+    ) -> String {
+        // The installed Nano sidecar can be idle in either compute mode.
+        // Describe the selection here. Live reports the running drafter.
+        if let nanoSelection {
+            let selection = tr("Speculation") + " · " + nanoSelection.title
+            switch state {
+            case .installed:
+                return selection
+            case .available(let size):
+                return selection + "\n" + FasterDrafterState.reassurance(size: size)
+            default:
+                break
+            }
+        }
         switch state {
         case .available(let size):
             if servesDefaultMode {

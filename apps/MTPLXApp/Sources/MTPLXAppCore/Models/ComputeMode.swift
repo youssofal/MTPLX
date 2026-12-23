@@ -80,7 +80,7 @@ public enum MTPLXComputeMode: String, CaseIterable, Codable, Sendable {
 
 public extension MTPLXComputeMode {
     /// True when the model family ships a bundled or optional block drafter
-    /// (`qwen4_moe`, `inkling2`; Default mode drafts with it too), or when
+    /// (`qwen4_moe`, `inkling2`, `nemochonk`), or when
     /// the pack carries a local drafter on disk or advertises an optional
     /// drafter download.
     static func isBlockDrafterSupported(
@@ -96,10 +96,11 @@ public extension MTPLXComputeMode {
         return normalized == Qwen4Family.moe
             || normalized == "inkling2"
             || normalized == "inkling2_loop"
+            || normalized == "nemochonk"
     }
 
     /// True when the model supports S-Mode: either a block-drafter family
-    /// (`qwen4_moe`, `inkling2`, or a pack with a local/optional drafter) or
+    /// (including Nano, which can use its own MTP head in S-Mode) or
     /// Flash-Next (`qwen4_exp`), which runs native S-Mode kernels directly
     /// without a block drafter.
     static func isSModeSupported(

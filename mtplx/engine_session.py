@@ -440,7 +440,10 @@ def per_session_play_ceiling_bytes(memory_plan: Any | None) -> int | None:
         from mtplx.memory_plan import RUNTIME_TRANSIENTS_BYTES
 
         usable = int(getattr(memory_plan, "usable_bytes", 0) or 0)
-        weights = int(getattr(memory_plan, "model_weights_bytes", 0) or 0)
+        weights = (
+            int(getattr(memory_plan, "model_weights_bytes", 0) or 0)
+            + int(getattr(memory_plan, "coarse_draft_vocab_bytes", 0) or 0)
+        )
         # A tight-machine plan carries its measured margin here; every
         # other plan carries the constant, so nothing else moves.
         transients = int(
@@ -2301,9 +2304,13 @@ class EngineSessionManager:
                     import mlx.core as mx
 
                     active = int(mx.get_active_memory())
+                    resident_target = (
+                        int(_plan.model_weights_bytes)
+                        + int(getattr(_plan, "coarse_draft_vocab_bytes", 0) or 0)
+                    )
                     working = (
                         active
-                        - int(_plan.model_weights_bytes)
+                        - resident_target
                         - int(_bank.total_nbytes)
                     )
                     # Observed spike (peak high-water over current active)
@@ -2316,8 +2323,7 @@ class EngineSessionManager:
                     reserve = transient_reserve_bytes(
                         int(mx.get_peak_memory()),
                         active,
-                        play_bytes=int(_plan.usable_bytes)
-                        - int(_plan.model_weights_bytes),
+                        play_bytes=int(_plan.usable_bytes) - resident_target,
                     )
                     return bank_dynamic_ceiling(
                         _plan, max(0, working), transient_bytes=reserve

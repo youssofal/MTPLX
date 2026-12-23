@@ -1,4 +1,4 @@
-"""Self-contained vision support for Qwen3-VL, Inkling, and Gemma 4 checkpoints."""
+"""Self-contained vision support for Qwen3-VL, Inkling, Gemma 4, and Pixtral checkpoints."""
 
 from __future__ import annotations
 
@@ -19,6 +19,18 @@ from mtplx.vision.gemma4_vision_tower import (
     resolve_gemma4_model_dir,
     resolve_gemma4_vision_prefixes,
 )
+from mtplx.vision.pixtral import (
+    PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID,
+    PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID,
+    PIXTRAL_DEFAULT_IMAGE_TOKEN_ID,
+    PixtralVisionConfig,
+    PixtralVisionTower,
+    has_pixtral_vision_weights,
+    load_pixtral_weight_map,
+    pixtral_image_placeholder_tokens,
+    preprocess_pixtral_image,
+    resolve_pixtral_vision_keys,
+)
 from mtplx.vision.qwen3_vl_tower import (
     Qwen3VLVisionConfig,
     Qwen3VLVisionTower,
@@ -29,15 +41,25 @@ from mtplx.vision.qwen3_vl_tower import (
 __all__ = [
     "Gemma4VisionConfig",
     "Gemma4VisionTower",
+    "PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID",
+    "PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID",
+    "PIXTRAL_DEFAULT_IMAGE_TOKEN_ID",
+    "PixtralVisionConfig",
+    "PixtralVisionTower",
     "Qwen3VLVisionConfig",
     "Qwen3VLVisionTower",
     "VisionSpec",
     "checkpoint_weight_map",
+    "has_pixtral_vision_weights",
     "load_gemma4_image_processor_config",
+    "load_pixtral_weight_map",
     "load_vision_tower",
+    "pixtral_image_placeholder_tokens",
     "preprocess_gemma4_image",
+    "preprocess_pixtral_image",
     "resolve_gemma4_model_dir",
     "resolve_gemma4_vision_prefixes",
+    "resolve_pixtral_vision_keys",
     "resolve_vision_prefix",
     "vision_spec_for_model_dir",
 ]
@@ -100,14 +122,43 @@ def vision_spec_for_model_dir(path: str | Path) -> VisionSpec | None:
 
     config = _read_json(model_dir / "config.json")
     if config is None:
+        config = _read_json(model_dir / "params.json")
+    if config is None:
         return None
     vision_config = config.get("vision_config")
     if not isinstance(vision_config, dict):
+        vision_config = config.get("vision_encoder")
+    if not isinstance(vision_config, dict):
         return None
 
+    model_type_lower = str(config.get("model_type") or "").strip().lower()
+    vis_type_lower = str(vision_config.get("model_type") or "").strip().lower()
+    is_pixtral = (
+        model_type_lower in ("nemochonk", "nemochonk_nano", "mistral_large5", "mistral5", "pixtral")
+        or vis_type_lower == "pixtral"
+        or ("vision_encoder" in config and str(vision_config.get("mm_projector_id") or "") == "patch_merge")
+    )
+    if is_pixtral:
+        p_weight_map = load_pixtral_weight_map(model_dir)
+        if p_weight_map is None or not has_pixtral_vision_weights(p_weight_map):
+            return None
+        p_cfg = PixtralVisionConfig.from_model_config(config)
+        return VisionSpec(
+            model_dir=str(model_dir),
+            image_token_id=int(p_cfg.image_token_id),
+            video_token_id=-1,
+            vision_start_token_id=int(p_cfg.image_break_token_id),
+            vision_end_token_id=int(p_cfg.image_end_token_id),
+            spatial_merge_size=int(p_cfg.spatial_merge_size),
+            patch_size=int(p_cfg.patch_size),
+            temporal_patch_size=1,
+            out_hidden_size=int(p_cfg.text_hidden_size),
+            model_type="pixtral",
+        )
+
     is_gemma4 = (
-        str(config.get("model_type") or "").strip().lower() == "gemma4"
-        or str(vision_config.get("model_type") or "").strip().lower() == "gemma4_vision"
+        model_type_lower == "gemma4"
+        or vis_type_lower == "gemma4_vision"
     )
     weight_map = checkpoint_weight_map(model_dir)
     if weight_map is None:
@@ -206,10 +257,12 @@ def vision_spec_for_model_dir(path: str | Path) -> VisionSpec | None:
     )
 
 
-_TOWER_CACHE: dict[str, Qwen3VLVisionTower | Gemma4VisionTower] = {}
+_TOWER_CACHE: dict[str, Qwen3VLVisionTower | Gemma4VisionTower | PixtralVisionTower] = {}
 
 
-def load_vision_tower(path: str | Path) -> Qwen3VLVisionTower | Gemma4VisionTower:
+def load_vision_tower(
+    path: str | Path,
+) -> Qwen3VLVisionTower | Gemma4VisionTower | PixtralVisionTower:
     resolved_dir = resolve_gemma4_model_dir(path)
     key = str(resolved_dir.resolve())
     tower = _TOWER_CACHE.get(key)
@@ -217,6 +270,8 @@ def load_vision_tower(path: str | Path) -> Qwen3VLVisionTower | Gemma4VisionTowe
         spec = vision_spec_for_model_dir(resolved_dir)
         if spec is not None and spec.model_type == "gemma4":
             tower = Gemma4VisionTower.from_model_dir(key)
+        elif spec is not None and spec.model_type == "pixtral":
+            tower = PixtralVisionTower.from_model_dir(key)
         else:
             tower = Qwen3VLVisionTower.from_model_dir(key)
         _TOWER_CACHE[key] = tower

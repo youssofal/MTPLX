@@ -16527,7 +16527,7 @@ def test_fast_path_env_status_treats_runtime_overrides_as_the_expectation(monkey
     assert resolved["MTPLX_LAZY_VERIFY_LOGITS"]["expected"] == openai.FAST_PATH_ENV["MTPLX_LAZY_VERIFY_LOGITS"]
 
 
-@pytest.mark.parametrize("hint", ["pi", "opencode", None])
+@pytest.mark.parametrize("hint", ["pi", "opencode", "claude-code", "codex", None])
 def test_live_app_ownership_applies_to_actual_request_policy(monkeypatch, hint):
     from mtplx.backends.descriptors import QWEN3_8_REASONING_CODEC
 

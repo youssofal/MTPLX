@@ -61,8 +61,11 @@ _QWEN35_4B_VISION_TENSORS = 297
 _QWEN3_VL_VISION_TENSORS = 333
 _GEMMA4_VISION_TENSORS = 356
 _INKLING2_VISION_TENSORS = 422
+_NEMOCHONK_VISION_TENSORS = 276
 _VISION_BF16 = frozenset({"BF16"})
 _VISION_F16 = frozenset({"F16"})
+
+_NEMOCHONK_SOURCE = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 
 
 @dataclass(frozen=True)
@@ -90,6 +93,17 @@ class CatalogModel:
     # stream from SSD (~24 GiB resident) and 64+ GB Macs pin on GPU (~36 GiB).
     ssd_resident_memory_gib: float | None = None
     gpu_pinned_memory_gib: float | None = None
+    # Speculative drafter metadata (e.g. Mistral 5 Nano built-in d=3 MTP + optional DFlash2).
+    mtp_depth: int | None = None
+    drafter_modes: tuple[str, ...] = ()
+    default_drafter: str | None = None
+    dflash2_repo_id: str | None = None
+    dflash2_revision: str | None = None
+
+    @property
+    def supports_vision(self) -> bool:
+        """Law 1 vision capability flag for this catalog pack."""
+        return bool(self.vision_required)
 
     @property
     def download_gib(self) -> float:
@@ -940,6 +954,175 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
     ),
 )
 
+# Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, v3.3.0 parallel track):
+# 3-tier x 2-dtype portfolio (Bare-Speed / Optimized-Speed / Optimized-Quality x BF16 / FP16)
+# carrying all 276 Pixtral vision tensors (Law 1), intact 49.63 GB MXFP4 routed+MTP experts,
+# online-H32_in dense trunk packs (Bare-Speed / Opt-Speed), built-in d=3 MTP, and optional
+# DFlash2 drafter metadata. Kept beside OFFICIAL_CATALOG until v3.3.0 packs publish to HF.
+# Mirrors MTPLXModelOption.nemochonkCatalog byte-for-byte.
+NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
+    CatalogModel(
+        id="mistral5-nano-bare-speed",
+        display_name="Mistral 5 Nano Bare Speed",
+        detail=(
+            "Fastest Mistral 5 Nano: online Hadamard 4-bit trunk, intact MXFP4 experts, "
+            "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting."
+        ),
+        hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed",
+        size_bytes=56_500_000_000,
+        peak_memory_gib=56.0,
+        recommended_tiers=frozenset({MODERN_TIER}),
+        aliases=(
+            "mtplx-mistral5-nano-bare-speed",
+            "Mistral 5 Nano Bare Speed",
+            "Mistral-5-Nano-MTPLX-Bare-Speed",
+            "nemochonk-nano-bare-speed",
+        ),
+        vision_required=True,
+        expected_vision_tensors=_NEMOCHONK_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
+        mtp_depth=3,
+        drafter_modes=("mtp", "dflash2"),
+        default_drafter="dflash2",
+        dflash2_repo_id=None,
+        dflash2_revision=None,
+    ),
+    CatalogModel(
+        id="mistral5-nano-optimized-speed",
+        display_name="Mistral 5 Nano Optimized Speed",
+        detail=(
+            "Balanced Mistral 5 Nano: online Hadamard 8-bit trunk, intact MXFP4 experts, "
+            "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting."
+        ),
+        hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed",
+        size_bytes=59_300_000_000,
+        peak_memory_gib=60.0,
+        recommended_tiers=frozenset({MODERN_TIER}),
+        aliases=(
+            "mtplx-mistral5-nano-optimized-speed",
+            "Mistral 5 Nano Optimized Speed",
+            "Mistral-5-Nano-MTPLX-Optimized-Speed",
+            "nemochonk-nano-optimized-speed",
+        ),
+        vision_required=True,
+        expected_vision_tensors=_NEMOCHONK_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
+        mtp_depth=3,
+        drafter_modes=("mtp", "dflash2"),
+        default_drafter="dflash2",
+        dflash2_repo_id=None,
+        dflash2_revision=None,
+    ),
+    CatalogModel(
+        id="mistral5-nano-optimized-quality",
+        display_name="Mistral 5 Nano Optimized Quality",
+        detail=(
+            "Reference Mistral 5 Nano: unchanged MXFP4 experts and BF16 trunk, "
+            "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting."
+        ),
+        hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality",
+        size_bytes=63_329_304_222,
+        peak_memory_gib=66.0,
+        recommended_tiers=frozenset({MODERN_TIER}),
+        aliases=(
+            "mtplx-mistral5-nano-optimized-quality",
+            "Mistral 5 Nano Optimized Quality",
+            "Mistral 5 Nano",
+            "Mistral-5-Nano-MTPLX-Optimized-Quality",
+            "nemochonk-nano-optimized-quality",
+            "NemoChonk-Nano-95B-A7B-Preview",
+        ),
+        vision_required=True,
+        expected_vision_tensors=_NEMOCHONK_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
+        mtp_depth=3,
+        drafter_modes=("mtp", "dflash2"),
+        default_drafter="dflash2",
+        dflash2_repo_id=None,
+        dflash2_revision=None,
+    ),
+    CatalogModel(
+        id="mistral5-nano-bare-speed-fp16",
+        display_name="Mistral 5 Nano Bare Speed FP16",
+        detail=(
+            "Fastest Mistral 5 Nano: online Hadamard 4-bit trunk, intact MXFP4 experts, "
+            "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting. FP16 build for M1 and M2 Macs."
+        ),
+        hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed-FP16",
+        size_bytes=56_500_000_000,
+        peak_memory_gib=56.0,
+        recommended_tiers=frozenset({LEGACY_TIER}),
+        aliases=(
+            "mtplx-mistral5-nano-bare-speed-fp16",
+            "Mistral 5 Nano Bare Speed FP16",
+            "Mistral-5-Nano-MTPLX-Bare-Speed-FP16",
+            "nemochonk-nano-bare-speed-fp16",
+        ),
+        vision_required=True,
+        expected_vision_tensors=_NEMOCHONK_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
+        mtp_depth=3,
+        drafter_modes=("mtp", "dflash2"),
+        default_drafter="mtp",
+        dflash2_repo_id=None,
+        dflash2_revision=None,
+    ),
+    CatalogModel(
+        id="mistral5-nano-optimized-speed-fp16",
+        display_name="Mistral 5 Nano Optimized Speed FP16",
+        detail=(
+            "Balanced Mistral 5 Nano: online Hadamard 8-bit trunk, intact MXFP4 experts, "
+            "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting. FP16 build for M1 and M2 Macs."
+        ),
+        hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed-FP16",
+        size_bytes=59_300_000_000,
+        peak_memory_gib=60.0,
+        recommended_tiers=frozenset({LEGACY_TIER}),
+        aliases=(
+            "mtplx-mistral5-nano-optimized-speed-fp16",
+            "Mistral 5 Nano Optimized Speed FP16",
+            "Mistral-5-Nano-MTPLX-Optimized-Speed-FP16",
+            "nemochonk-nano-optimized-speed-fp16",
+        ),
+        vision_required=True,
+        expected_vision_tensors=_NEMOCHONK_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
+        mtp_depth=3,
+        drafter_modes=("mtp", "dflash2"),
+        default_drafter="mtp",
+        dflash2_repo_id=None,
+        dflash2_revision=None,
+    ),
+    CatalogModel(
+        id="mistral5-nano-optimized-quality-fp16",
+        display_name="Mistral 5 Nano Optimized Quality FP16",
+        detail=(
+            "Reference Mistral 5 Nano: unchanged MXFP4 experts and FP16 trunk, "
+            "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting. FP16 build for M1 and M2 Macs."
+        ),
+        hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality-FP16",
+        size_bytes=63_329_304_222,
+        peak_memory_gib=66.0,
+        recommended_tiers=frozenset({LEGACY_TIER}),
+        aliases=(
+            "mtplx-mistral5-nano-optimized-quality-fp16",
+            "Mistral 5 Nano Optimized Quality FP16",
+            "Mistral-5-Nano-MTPLX-Optimized-Quality-FP16",
+            "nemochonk-nano-optimized-quality-fp16",
+        ),
+        vision_required=True,
+        expected_vision_tensors=_NEMOCHONK_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
+        mtp_depth=3,
+        drafter_modes=("mtp", "dflash2"),
+        default_drafter="mtp",
+        dflash2_repo_id=None,
+        dflash2_revision=None,
+    ),
+)
+
+ALL_CATALOG_MODELS: tuple[CatalogModel, ...] = OFFICIAL_CATALOG + NEMOCHONK_CATALOG
+
 # Mirrors `modernTopRecommendationIDs` in MTPLXModelOption.swift: the
 # fallback matrix when hardware is unknown.
 _MODERN_TOP_RECOMMENDATION_IDS = (
@@ -1018,6 +1201,15 @@ PACK_IDENTITIES: dict[str, PackIdentity] = {
     "inkling2-mini-optimized-quality-fp16": PackIdentity(_INKLING_SOURCE, "quality", "fp16"),
 }
 
+NEMOCHONK_PACK_IDENTITIES: dict[str, PackIdentity] = {
+    "mistral5-nano-bare-speed": PackIdentity(_NEMOCHONK_SOURCE, "bare-speed"),
+    "mistral5-nano-optimized-speed": PackIdentity(_NEMOCHONK_SOURCE, "optimized-speed"),
+    "mistral5-nano-optimized-quality": PackIdentity(_NEMOCHONK_SOURCE, "optimized-quality"),
+    "mistral5-nano-bare-speed-fp16": PackIdentity(_NEMOCHONK_SOURCE, "bare-speed", "fp16"),
+    "mistral5-nano-optimized-speed-fp16": PackIdentity(_NEMOCHONK_SOURCE, "optimized-speed", "fp16"),
+    "mistral5-nano-optimized-quality-fp16": PackIdentity(_NEMOCHONK_SOURCE, "optimized-quality", "fp16"),
+}
+
 
 def _qwen35_4b_speed_v2_identity_problem(path: Path, pack: CatalogModel) -> str | None:
     """Exclude non-6-bit local builds (e.g. the 5-bit experiment at the same basename)."""
@@ -1072,7 +1264,7 @@ def pack_identity_problem(path: str | Path, pack: CatalogModel) -> str | None:
 
     if pack.id in _QWEN35_4B_SPEED_V2_IDS:
         return _qwen35_4b_speed_v2_identity_problem(Path(path), pack)
-    expected = PACK_IDENTITIES.get(pack.id)
+    expected = PACK_IDENTITIES.get(pack.id) or NEMOCHONK_PACK_IDENTITIES.get(pack.id)
     if expected is None:
         return None
     try:
@@ -1095,9 +1287,36 @@ def pack_identity_problem(path: str | Path, pack: CatalogModel) -> str | None:
 
 def catalog_model_for_repo(repo_id: str) -> CatalogModel | None:
     wanted = repo_id.strip().casefold()
-    for model in OFFICIAL_CATALOG:
+    for model in ALL_CATALOG_MODELS:
         if model.hf_model_id.casefold() == wanted:
             return model
+    return None
+
+
+def resolve_pack_dflash2_spec(
+    pack_dir: str | Path,
+    catalog_model: CatalogModel | None = None,
+) -> dict[str, str | None] | None:
+    """Resolve optional DFlash2 drafter metadata from ``mtplx-pack.json`` or catalog."""
+    stamp = _read_json_dict(Path(pack_dir) / "mtplx-pack.json")
+    if isinstance(stamp, dict):
+        dflash2 = stamp.get("dflash2")
+        if isinstance(dflash2, dict):
+            repo_id = str(dflash2.get("repo_id") or "").strip() or None
+            revision = str(dflash2.get("revision") or "").strip() or None
+            source_dir = str(dflash2.get("source_dir") or "").strip() or None
+            if repo_id or source_dir:
+                return {
+                    "repo_id": repo_id,
+                    "revision": revision,
+                    "source_dir": source_dir,
+                }
+    if catalog_model is not None and catalog_model.dflash2_repo_id:
+        return {
+            "repo_id": catalog_model.dflash2_repo_id,
+            "revision": catalog_model.dflash2_revision,
+            "source_dir": None,
+        }
     return None
 
 
@@ -1152,7 +1371,7 @@ def recommended_ngram_table_mode(
 
 
 def catalog_model_with_id(model_id: str) -> CatalogModel | None:
-    for model in OFFICIAL_CATALOG:
+    for model in ALL_CATALOG_MODELS:
         if model.id == model_id:
             return model
     return None
@@ -1234,7 +1453,7 @@ def catalog_model_matching(ref: str | Path | None) -> CatalogModel | None:
         cache_repo_id = _hf_cache_repo_id(text)
         if cache_repo_id is not None:
             norm_cache_repo = _normalized(cache_repo_id)
-            for model in OFFICIAL_CATALOG:
+            for model in ALL_CATALOG_MODELS:
                 if norm_cache_repo == _normalized(model.hf_model_id):
                     if folder.is_dir() and pack_identity_problem(folder, model):
                         continue
@@ -1242,7 +1461,7 @@ def catalog_model_matching(ref: str | Path | None) -> CatalogModel | None:
             return None
     normalized = _normalized(text)
     basename = _normalized(Path(text).name)
-    for model in OFFICIAL_CATALOG:
+    for model in ALL_CATALOG_MODELS:
         candidates = {
             _normalized(model.id),
             _normalized(model.display_name),
@@ -1659,7 +1878,7 @@ def scan_installed_models(
         if model.catalog is not None:
             catalog_index = next(
                 index
-                for index, entry in enumerate(OFFICIAL_CATALOG)
+                for index, entry in enumerate(ALL_CATALOG_MODELS)
                 if entry.id == model.catalog.id
             )
             return (0, catalog_index, model.root_index, model.name.lower())

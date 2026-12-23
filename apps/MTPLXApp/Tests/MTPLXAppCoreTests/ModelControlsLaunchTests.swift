@@ -482,7 +482,70 @@ final class ModelControlsLaunchTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testStoppedNanoDialSavesOnlyTheModeBeforePlay() throws {
+        let fake = try makeExecutable()
+        let builder = builder(fake)
+        let file = MTPLXSettingsStore(
+            settingsURL: fake.deletingLastPathComponent().appendingPathComponent("settings.json"),
+            modelFolderSharing: .off
+        )
+        var config = MTPLXAppConfiguration(
+            executablePath: fake.path, model: "Youssofal--NemoChonk-Nano-95B-A7B-MTPLX-Bare-Speed"
+        )
+        config.liveSettingsModelFamily = "nemochonk"
+        config.reasoningEffort = "xhigh"
+        let backend = MTPLXBackendStore(configuration: config, settingsStore: file)
+        let drafts = SettingsDraftStore(configuration: config)
+        drafts.draft.port = 8123
+        XCTAssertFalse(DaemonState.stopping.modelControlsRequireRestart)
+        XCTAssertTrue(DaemonState.running.modelControlsRequireRestart)
+        for mode in [MTPLXComputeMode.smodeStandard, .lossless] {
+            XCTAssertTrue(drafts.saveComputeModeIfStopped(mode, backend: backend))
+            XCTAssertEqual(try file.load().computeMode, mode.rawValue)
+            XCTAssertEqual(backend.configuration.port, config.port)
+            XCTAssertEqual(drafts.draft.port, 8123)
+            XCTAssertEqual(drafts.mergedForSave(against: backend.configuration).computeMode, mode.rawValue)
+            for target in LaunchTarget.allCases {
+                let args = try builder.buildServeCommand(configuration: backend.configuration, target: target).arguments
+                XCTAssertEqual(args.contains("--s-mode"), mode.isSMode, target.rawValue)
+                XCTAssertFalse(args.contains("--speculation"), target.rawValue)
+                XCTAssertEqual(value("--reasoning-effort", in: args), "xhigh", target.rawValue)
+            }
+        }
+    }
+
     // MARK: Sampler
+
+    func testNanoLeavesModelDefaultsToTheEngineOnEveryTarget() throws {
+        let fake = try makeExecutable()
+        let builder = builder(fake)
+        var config = MTPLXAppConfiguration(
+            executablePath: fake.path, model: "Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed"
+        )
+        for target in LaunchTarget.allCases {
+            let command = try builder.buildServeCommand(configuration: config, target: target)
+            let args = command.arguments
+            for flag in ["--unsafe-force-unverified", "--tool-prompt-mode", "--chat-template-profile", "--reasoning-parser",
+                         "--temperature", "--top-p", "--top-k", "--min-p", "--draft-temperature",
+                         "--draft-top-p", "--draft-top-k", "--depth", "--speculation"] {
+                XCTAssertFalse(args.contains(flag), "\(flag) for \(target.rawValue)")
+            }
+            XCTAssertNil(command.environment["MTPLX_TOOL_PROMPT_MODE"], target.rawValue)
+            XCTAssertNil(command.environment["MTPLX_CHAT_TEMPLATE_PROFILE"], target.rawValue)
+            XCTAssertEqual(value("--scheduler-mode", in: args), target == .other ? "ar_batch" : "serial", target.rawValue)
+            XCTAssertEqual(value("--ssd-session-cache", in: args), target == .benchmark ? "off" : "on", target.rawValue)
+            let adaptive = target == .pi || target == .hermes
+            XCTAssertEqual(value("--adaptive-policy", in: args), adaptive ? "expected_value" : nil, target.rawValue)
+        }
+
+        config.setModelControlsMode(.advanced)
+        config.draftDepth = 1
+        config.selectSpeculation(.blockDrafter)
+        let pinned = try builder.buildServeCommand(configuration: config, target: .openCode, hasOptionalDrafter: true)
+        XCTAssertEqual(value("--depth", in: pinned.arguments), "1")
+        XCTAssertEqual(value("--speculation", in: pinned.arguments), "block-drafter")
+    }
 
     /// Qwen 4 and Qwen 3.8 sample at 1.0 / 0.95 / 20 from every harness.
     /// The value is either sent as exactly that or left to the engine,

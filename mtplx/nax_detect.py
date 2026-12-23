@@ -132,6 +132,10 @@ LOSSLESS_DFLASH2_MIN_RAM_BY_FAMILY: dict[str, int] = {
     "inkling2_loop": 32 * 1024**3,
     "inkling2": 32 * 1024**3,
     "inkling": 32 * 1024**3,
+    "nemochonk": 48 * 1024**3,
+    "nemochonk_text": 48 * 1024**3,
+    "nemochonk_mtp": 48 * 1024**3,
+    "mistral_large5": 48 * 1024**3,
 }
 LOSSLESS_DFLASH2_FAMILIES = frozenset(LOSSLESS_DFLASH2_MIN_RAM_BY_FAMILY)
 
@@ -152,6 +156,14 @@ def lossless_default_dflash2_min_ram_bytes(family: str | None = None) -> int:
     return LOSSLESS_DFLASH2_MIN_RAM_BY_FAMILY.get(norm, LOSSLESS_DFLASH2_MIN_RAM_BYTES)
 
 
+def auto_prefers_embedded_mtp(family: str | None) -> bool:
+    """Nano uses its own drafts on tensor-unit Macs in both Lossless and S-Mode."""
+    return (
+        family in {"nemochonk", "nemochonk_text", "nemochonk_mtp", "mistral_large5"}
+        and nax_available()
+    )
+
+
 def lossless_default_dflash2_eligible(
     family: str | None = None,
     *,
@@ -166,11 +178,15 @@ def lossless_default_dflash2_eligible(
       Adaptive (4, 8) on M5+),
     - ``inkling2_loop`` / ``inkling2`` / ``inkling``: >= 32 GiB (adaptive tree
       budget capped at hw_cap=8 on M1-M4 and 16 on M5+),
+    - Nano: >= 48 GiB on M1-M4. Tensor-unit Macs default to embedded MTP.
     - fallback when ``family`` is ``None``: >= 36 GiB.
     """
     if family is not None:
         norm = str(family).strip().lower().replace("-", "_")
         if norm not in LOSSLESS_DFLASH2_FAMILIES:
+            return False
+        # Keep the sidecar available for explicit block drafting.
+        if auto_prefers_embedded_mtp(norm):
             return False
     min_ram = lossless_default_dflash2_min_ram_bytes(family)
     from mtplx.memory_plan import effective_planning_ram_bytes

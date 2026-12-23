@@ -157,6 +157,68 @@ def test_attention_only_partial_restore_keeps_the_exact_trim(gap):
     assert cache[0].offset == P - 1  # seed-forward slot: the caller re-runs token P-1
 
 
+def test_nano_repeated_image_restores_gdp_checkpoint_without_speculative_rollback():
+    from mtplx.models.nemochonk import NemoChonkGDPCache
+    from mtplx.vision.splice import VisionSplice, vision_bank_key_ids
+
+    def trunk(n=0):
+        gdp = NemoChonkGDPCache(
+            num_v_heads=1, v_head_dim=1, qk_head_dim=1, conv_dim=3, conv_kernel_size=4,
+        )
+        gdp.offset = n
+        gdp.state = [mx.array([float(n)]), mx.array([-float(n)])]
+        return [_FakeKV(n), gdp]  # Attention first to expose a partial trim.
+
+    image = VisionSplice(7, None, image_digests=(123,), pad_counts=(316,))
+    prompt = vision_bank_key_ids([1] + [7] * 316 + [2], image)
+    tokens = prompt + [3] * 360
+    n, end = len(prompt), len(tokens)
+    rt = _runtime(True)
+    rt.make_cache = trunk
+    bank = SessionBank()
+    live, draft = trunk(end), [_FakeKV(end - 1)]
+    entry = bank.put(
+        runtime=rt, token_ids=tokens, cache=live, logits=mx.zeros((1, 4)), hidden=None,
+        keep_live_ref=True, mtp_history_cache_ref=draft, mtp_history_snapshot=snapshot_cache(draft),
+        gdn_boundaries=[(n, snapshot_untrimmable_cache(trunk(n + 1)), None)],
+    )
+    assert entry.cache_ref is live and not live[1].is_trimmable()
+    # A checkpoint with the wrong cursor must leave every layer and lease intact.
+    assert bank.restore_entry_prefix_cache(rt, entry, n, mode="reference") is None
+    assert bank.last_miss_reason == "no_snapshot_coverage"
+    assert entry.cache_ref is live and live[0].offset == live[1].offset == end
+    assert entry.mtp_history_cache_ref is draft and draft[0].offset == end - 1
+
+    entry.gdn_boundaries = [(n, snapshot_untrimmable_cache(trunk(n)), None)]
+    for mode in ("clone", "reference"):
+        cache, mtp, storage, point, _ = bank.restore_entry_prefix_cache(rt, entry, n, mode=mode)
+        assert storage == ("clone" if mode == "clone" else "reference_lease")
+        assert point == cache[0].offset == cache[1].offset == n
+        assert [float(x[0]) for x in cache[1].state] == [n, -n]
+        assert mtp[0].offset == n - 1
+        if mode == "clone":
+            assert entry.cache_ref is live and live[0].offset == live[1].offset == end
+            assert entry.mtp_history_cache_ref is draft and draft[0].offset == end - 1
+    # The full snapshot remains available for an exact retry after the lease moved.
+    exact = bank.restore(rt, tokens)
+    assert exact.cache[0].offset == exact.cache[1].offset == end
+    assert exact.mtp_history_cache[0].offset == end - 1
+
+
+def test_short_draft_snapshot_does_not_consume_shared_trunk():
+    rt, bank = _runtime(False), SessionBank()
+    live = [_FakeKV(40)]
+    owner, borrower = [
+        bank.put(
+            runtime=rt, token_ids=[token] * 40, cache=live, logits=None, hidden=None,
+            keep_live_ref=True, mtp_history_snapshot=snapshot_cache([_FakeKV(3)]),
+        )
+        for token in (1, 2)
+    ]
+    assert bank.restore_entry_prefix_cache(rt, borrower, 32, mode="reference") is None
+    assert owner.cache_ref is borrower.cache_ref is live and live[0].offset == 40
+
+
 def test_tensor_offset_kv_cache_materialized_offset_trims_and_unmaterialized_fails_closed():
     """Materialized TensorOffsetKVCache carries an mx.array scalar offset; lease
     trim validation and trimming must support it while keeping unmaterialized /

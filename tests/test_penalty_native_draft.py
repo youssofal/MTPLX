@@ -359,7 +359,7 @@ def _make_stub_block_drafter(draft_logits_row: tuple[float, ...], *, block_size:
             vocab_size=len(draft_logits_row),
             tap_layers=(0,),
             context_window=16,
-            layers=(SimpleNamespace(causal=True),),
+            layers=(SimpleNamespace(causal=True, window=None),),
             head=ProposalHead.INDEPENDENT,
         )
         quantization_info = None
@@ -397,6 +397,7 @@ def _make_stub_block_drafter(draft_logits_row: tuple[float, ...], *, block_size:
             )
 
     class _StubAdapter:
+        is_nemochonk = False
         is_widened = False
         _can_compile_verify = False
         _deferred_gdn_enabled = False
@@ -468,7 +469,8 @@ def _make_stub_block_drafter(draft_logits_row: tuple[float, ...], *, block_size:
 
 
 def test_block_drafter_request_lane_active_admits_penalties(monkeypatch) -> None:
-    monkeypatch.setattr(gen, "block_drafter_default_lane_active", lambda *a, **k: True)
+    monkeypatch.setattr(gen, "_block_drafter_requested", lambda *a, **k: True)
+    monkeypatch.setattr("mtplx.block_draft.resolve_block_drafter_path", lambda *a, **k: "/fake")
     rt = SimpleNamespace(tokenizer=None)
     assert (
         gen.block_drafter_request_lane_active(
@@ -595,7 +597,7 @@ def test_dflash2_top_k_zero_penalized_support_parity_bf16_and_fp16(monkeypatch) 
     must widen raw BF16/FP16 logits to FP32/FP64 before subtracting penalties
     and any steering overlay, matching serial AR and MTP support bit-for-bit."""
     from mtplx import block_draft
-    from mtplx.sampling import SparseDistribution
+    from mtplx.sampling import SparseDistribution, distribution_from_logits
     from mtplx.server.openai import _generation_params
     from tests.test_penalty_request_wiring import _params_state
     from tests.tiny_mtpk import tiny_mtpk_runtime
@@ -620,7 +622,7 @@ def test_dflash2_top_k_zero_penalized_support_parity_bf16_and_fp16(monkeypatch) 
                 frequency_penalty=fp,
             )
             assert cfg.top_k == 0 and (cfg.presence_penalty, cfg.frequency_penalty) == (pp, fp)
-            serial_dist = gen._distribution_from_mlx_logits(row, cfg, token_counts={0: 1})
+            serial_dist = gen._distribution_from_mlx_logits(row, cfg, token_counts={0: 1}).to_dense()
             assert abs(float(serial_dist[0]) - expected_p0) <= 1e-8
 
             # Verify both 2D and 3D logits in _accept_verify_step_penalized match serial P(0) and support.
@@ -662,9 +664,16 @@ def test_dflash2_top_k_zero_penalized_support_parity_bf16_and_fp16(monkeypatch) 
 
             # Steered draw (with and without penalty_overlay) must match serial dense distribution exactly.
             for overlay in (None, {2: 1.0e4}):
-                want_steered = gen._distribution_from_mlx_logits(
+                want_steered = distribution_from_logits(
+                    np.asarray(row.astype(mx.float32), dtype=np.float64),
+                    cfg,
+                    token_counts={0: 1},
+                    penalty_overlay=overlay,
+                )
+                serial_steered = gen._distribution_from_mlx_logits(
                     row, cfg, token_counts={0: 1}, penalty_overlay=overlay
                 )
+                assert np.allclose(serial_steered.to_dense(), want_steered, atol=1e-12, rtol=0.0)
                 got_steered = bd_serve._dense_dist_from_raw_row(
                     row, cfg, token_counts={0: 1}, penalty_overlay=overlay
                 )

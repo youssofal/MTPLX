@@ -166,6 +166,42 @@ def _simd_fwht32_snippet(var: str) -> str:
     return "\n        ".join(lines)
 
 
+@lru_cache(maxsize=1)
+def _fwht32_pair_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_fwht32_pair",
+        input_names=["a", "sa", "b", "sb"],
+        output_names=["ya", "yb"],
+        source=f"""
+            const uint col = thread_position_in_grid.x;
+            const size_t i = size_t(thread_position_in_grid.y) * WIDTH + col;
+            const bool second = thread_position_in_grid.z != 0;
+            const uint lane = thread_index_in_simdgroup;
+            const float sign = float((second ? sb : sa)[col]);
+            float v = float((second ? b : a)[i]) * sign;
+            {_simd_fwht32_snippet("v")}
+            (second ? yb : ya)[i] = T(v * 0.17677669529663687f * sign);
+        """,
+    )
+
+
+def fwht32_pair(a: mx.array, sa: mx.array, b: mx.array, sb: mx.array) -> tuple[mx.array, mx.array]:
+    """Two independent signed H32 transforms in one grid, with no stack or split copies."""
+    width = a.shape[-1] if a.shape else 0
+    if (
+        a.shape != b.shape or a.dtype != b.dtype or not a.size or not width or width % 32
+        or sa.shape != (width,) or sb.shape != (width,) or sa.dtype != sb.dtype
+        or not _can_use_metal_fwht(a, sa)
+    ):
+        raise ValueError("Expected matching Metal H32 panels and one sign per column")
+    ya, yb = _fwht32_pair_kernel()(
+        inputs=[a, sa, b, sb], template=[("T", a.dtype), ("WIDTH", width)],
+        grid=(width, a.size // width, 2), threadgroup=(min(256, width), 1, 1),
+        output_shapes=[a.shape, b.shape], output_dtypes=[a.dtype, b.dtype],
+    )
+    return ya, yb
+
+
 @lru_cache(maxsize=None)
 def _fwht_metal_kernel(
     block_size: int,
@@ -213,20 +249,25 @@ def _fwht_metal_kernel(
         store_lines.append(f"out[base + {off}ul] = T({expr});")
 
     source = f"""
-        uint block_id = thread_position_in_grid.x >> 5;
-        uint total_blocks = meta[0];
+        const uint dim = uint(x_shape[x_ndim - 1]);
+        const uint blocks_per_row = dim / {block_size}u;
+        size_t total_elems = 1ul;
+        for (int _d = 0; _d < x_ndim; ++_d) {{
+            total_elems *= size_t(x_shape[_d]);
+        }}
+        const uint total_blocks = uint(total_elems / size_t({block_size}));
+        const uint block_id = thread_position_in_grid.x >> 5;
         if (block_id >= total_blocks) {{
             return;
         }}
-        uint blocks_per_row = meta[1];
-        uint lane = thread_index_in_simdgroup;
-        size_t base = size_t(block_id) * size_t({block_size}) + size_t(lane);
+        const uint lane = thread_index_in_simdgroup;
+        const size_t base = size_t(block_id) * size_t({block_size}) + size_t(lane);
         {chr(10).join("        " + line for line in load_lines)}
         {chr(10).join("        " + line for line in butterfly_lines)}
         {chr(10).join("        " + line for line in store_lines)}
     """
 
-    input_names = ["x", "signs", "meta"] if has_signs else ["x", "meta"]
+    input_names = ["x", "signs"] if has_signs else ["x"]
     name = (
         f"mtplx_fwht_b{block_size}_s{int(has_signs)}"
         f"_pre{int(apply_pre)}_post{int(apply_post)}"
@@ -344,10 +385,8 @@ def fwht_block(
     tg = fwht_threadgroup_size(total_blocks)
     raw_threads = total_blocks * 32
     grid_x = ((raw_threads + tg - 1) // tg) * tg
-    meta = mx.array([total_blocks, blocks_per_row], dtype=mx.uint32)
 
-    flat_x = x.reshape(num_rows, dim)
-    inputs: list[Any] = [flat_x, signs, meta] if has_signs else [flat_x, meta]
+    inputs: list[Any] = [x, signs] if has_signs else [x]
     template: list[tuple[str, Any]] = [("T", x.dtype)]
     if has_signs:
         template.append(("S", signs.dtype))
@@ -357,10 +396,10 @@ def fwht_block(
         template=template,
         grid=(grid_x, 1, 1),
         threadgroup=(tg, 1, 1),
-        output_shapes=[flat_x.shape],
+        output_shapes=[orig_shape],
         output_dtypes=[x.dtype],
     )
-    return out.reshape(orig_shape)
+    return out
 
 
 def rotate_diagonal_imatrix(imatrix: mx.array, block_size: int) -> mx.array:
@@ -1424,6 +1463,7 @@ __all__ = [
     "SUPPORTED_QUANT_BITS",
     "SUPPORTED_SIGN_MODES",
     "affine_wls_quantize",
+    "fwht32_pair",
     "fwht_block",
     "fwht_block_mlx",
     "fwht_threadgroup_size",

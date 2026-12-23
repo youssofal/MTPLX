@@ -30,7 +30,7 @@ struct AcceptanceSection: View {
         let settingsGenerationMode: String?
         let smoothedMetrics: SmoothedMetrics
         let drafterLane: DrafterLaneReadout?
-        let blockDrafterSupported: Bool
+        let blockDrafterActive: Bool
         let hasInFlight: Bool
     }
 
@@ -38,13 +38,6 @@ struct AcceptanceSection: View {
     init(backend: MTPLXBackendStore) {
         self.backend = backend
         _changes = StateObject(wrappedValue: BackendProjection(backend: backend) { backend in
-            let activeModel = MTPLXModelOption.activeModelReference(
-                configured: backend.configuration.model,
-                liveModel: backend.health?.model,
-                liveModelPath: backend.health?.modelPath
-            )
-            let activeFamily = MTPLXModelOption.modelFamily(for: activeModel)
-            let matchesConfigured = MTPLXModelOption.modelsMatch(activeModel, backend.configuration.model)
             return Shown(
                 performanceLock: backend.configuration.performanceLock,
                 daemonState: backend.daemonState,
@@ -64,12 +57,8 @@ struct AcceptanceSection: View {
                     now: Date().timeIntervalSince1970,
                     maxAge: backend.snapshotFreshnessMaxAge
                 ),
-                blockDrafterSupported: MTPLXComputeMode.isBlockDrafterSupported(
-                    forFamily: activeFamily,
-                    hasLocalDrafter: matchesConfigured
-                        ? backend.configuredModelHasLocalDrafter
-                        : MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: activeModel),
-                    hasOptionalDrafter: matchesConfigured && backend.configuredModelHasOptionalDrafter
+                blockDrafterActive: BlockDrafterReadout.blockDrafterIsDrafting(
+                    health: backend.health, settings: backend.settings, latest: nil
                 ),
                 hasInFlight: !backend.inFlight.isEmpty
             )
@@ -132,8 +121,7 @@ struct AcceptanceSection: View {
                 }
             } else {
                 let hint = Self.emptyStateText(
-                    blockDrafter: changes.value.drafterLane?.isBlockDrafter == true
-                        || (changes.value.drafterLane == nil && Brand.isSModeActive && changes.value.blockDrafterSupported),
+                    blockDrafter: changes.value.drafterLane?.isBlockDrafter ?? changes.value.blockDrafterActive,
                     arMode: isARMode,
                     awaitingFirstResponse: backend.observedCompletionCount == 0
                 )
@@ -270,8 +258,7 @@ struct AcceptanceSection: View {
     /// The line shown in place of the bars, or nil for none. The two
     /// "after your first response" lines stand only until that response:
     /// past it they would sit beside the live mean P and contradict it.
-    /// S-Mode names the block drafter as soon as it is selected, before
-    /// the engine has reported one.
+    /// S-Mode can run native MTP. Only name a reported block drafter.
     static func emptyStateText(
         blockDrafter: Bool,
         arMode: Bool,

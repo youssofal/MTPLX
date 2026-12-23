@@ -739,6 +739,8 @@ public final class ChatViewModel: ObservableObject {
         )
         objectWillChange.send()
         turnStreams[conversation.id] = stream
+        // A cancelled turn has no final receipt. Never resurface the prior turn's rate.
+        heldDecodeReadings[conversation.id] = nil
         syncLiveDecodeObservable()
         uiPerfProbe.turnStarted()
         lastError = nil
@@ -1202,8 +1204,7 @@ public final class ChatViewModel: ObservableObject {
     }
 
     private func updateChatDecodeReading(of stream: ChatTurnStream, from frame: ChatProgressFrame) {
-        recordDecodeWindowSample(into: stream, from: frame)
-        guard let value = liveDecodeValue(of: stream, from: frame) else { return }
+        guard let value = Self.liveDecodeValue(of: stream, from: frame) else { return }
         let now = Date()
         guard stream.decodeReading == .absent
             || now.timeIntervalSince(stream.lastLiveDecodeUpdateAt) >= Self.liveDecodeUpdateInterval
@@ -1262,7 +1263,7 @@ public final class ChatViewModel: ObservableObject {
     // 0.5 s display latch in ChatHeaderView still smooths the strobe.
     private static let decodeWindowSpanS = 5.0
 
-    private func recordDecodeWindowSample(into stream: ChatTurnStream, from frame: ChatProgressFrame) {
+    private static func recordDecodeWindowSample(into stream: ChatTurnStream, from frame: ChatProgressFrame) {
         guard let tokens = frame.completionTokens.map(Double.init)
             ?? frame.raw.values["completion_tokens"]?.doubleValue,
             tokens > 0
@@ -1280,7 +1281,14 @@ public final class ChatViewModel: ObservableObject {
         }
     }
 
-    private func liveDecodeValue(of stream: ChatTurnStream, from frame: ChatProgressFrame) -> Double? {
+    static func liveDecodeValue(of stream: ChatTurnStream, from frame: ChatProgressFrame) -> Double? {
+        // Use the same producer timestamps as the dashboard. Only older engines
+        // need a window based on when the main actor received each progress frame.
+        let values = frame.raw.values
+        if values["decode_phase"] != nil || values["phase_tok_s"] != nil {
+            return MTPLXBackendStore.headlineDecodeTPS(values: values, live: true)
+        }
+        recordDecodeWindowSample(into: stream, from: frame)
         if let first = stream.decodeWindowSamples.first,
            let last = stream.decodeWindowSamples.last,
            last.t - first.t >= 1.2,

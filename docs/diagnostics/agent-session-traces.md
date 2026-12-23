@@ -2,6 +2,24 @@
 
 Use the engine's request receipts, flight recorder and the actual client history together. A successful request is not proof that a coding task finished correctly: run the generated artifact and exercise follow-up edits.
 
+## Find a slowdown in a normal chat
+
+The app, `mtplx start` and `mtplx serve` record local performance history by default. Use the server port shown in the app.
+
+```sh
+mtplx trace history --port 8000 --limit 10
+mtplx trace history --port 8000 --model nano --json
+mtplx trace request REQUEST_ID --port 8000
+```
+
+Start with the slow interval inside the request. Compare tokens per verification round with time per round. If the verifier gets slower while acceptance holds, check GPU frequency, active residency, power and thermal pressure at those same times. If rounds stay fast, look at the fraction of proposals accepted and how often the engine reused earlier text. A reusable sequence can produce more tokens per round than ordinary drafting. A request's final clock reading cannot explain a dip several minutes earlier.
+
+For comparisons across builds, match the model and pack, mode, sampler, input length, cache state, concurrent work and output phase. Use the recorded runtime wheel identifier for local app builds. Joules per generated token uses energy measured during the request, including prompt processing. Device counters include overlapping work. Do not add the energies of concurrent requests. A missing measurement means unknown.
+
+Match the energy basis too. `clpc_package` measures the chip directly on supported hardware. `energy_model` uses the available energy counters. `gpu_only` has no package value. Treat `legacy_unverified` readings as historical data with unknown coverage. Estimates inside slowdown windows use sampled power. Use the request's start and end counters for the whole turn.
+
+The per-port request and flight JSONL files keep a rolling window. A separate compressed performance index lives beside the flight file, for example `~/.mtplx/metrics/flight-8000.jsonl.sqlite3`. It keeps timing and hardware samples past JSONL rotation. It does not store chat text. Hardware samples are shared by active requests, collected in the background about once a second, and depend on the sensors available on the Mac. Check the sample age before treating two values as separate readings. Disabling the flight recorder also disables new history writes. Existing history stays on disk.
+
 ## Capture an isolated run
 
 Give each baseline and candidate its own runtime, port and SSD-cache directory. Keep model files and native sampler settings identical. Record the commit, imported package path, model revision, memory limits and hardware. Verify thermal conditions before performance measurements; run one model at a time and wait for its memory to drain before switching versions.

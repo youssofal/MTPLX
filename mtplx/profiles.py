@@ -660,6 +660,9 @@ MODEL_RUNTIME_ENV_OVERRIDE_KEYS = frozenset(
         "MTPLX_SMODE_MOE_A8_MIN_ROWS",
         "MTPLX_SMODE_HC_VERIFY_Q4",
         "MTPLX_SMODE_Q4_VERIFY_PACKS",
+        "MTPLX_NEMOCHONK_SMODE_DENSE_PACKS",
+        "MTPLX_NEMOCHONK_SMODE_Q8_OUTPUT",
+        "MTPLX_NEMOCHONK_DRAFT_SHORTLIST",
         "MTPLX_SMODE_KV_QUANT",
         "MTPLX_SMODE_KV_TAIL_TOKENS",
         "MTPLX_SMODE_KV_CROSSOVER",
@@ -726,7 +729,10 @@ def runtime_env_overrides_from_contract(contract: Mapping[str, Any] | None) -> d
     # Pack contracts may never forge explicit CLI speculation opt-in or lossy S-Mode envs.
     normalized.pop("MTPLX_SPECULATION_MODE_EXPLICIT", None)
     for _key in list(normalized):
-        if _key.startswith("MTPLX_SMODE_") or _key in ("MTPLX_NAX_VERIFY_INT8", "MTPLX_QSA_KV_INT8"):
+        if (
+            _key.startswith(("MTPLX_SMODE_", "MTPLX_NEMOCHONK_SMODE_"))
+            or _key in ("MTPLX_NAX_VERIFY_INT8", "MTPLX_QSA_KV_INT8")
+        ):
             normalized.pop(_key, None)
     return normalized
 

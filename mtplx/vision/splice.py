@@ -47,6 +47,11 @@ class VisionSplice:
     # before. It also picks the bank key scheme below, so it is decided once,
     # where the splice is built, and never changed afterwards.
     dense_mrope: Any | None = None
+    # Explicit per-image placeholder token sequences (e.g. Pixtral's
+    # [IMG, ..., IMG_BREAK, ..., IMG_END] layout where non-pad break/end
+    # tokens stay on the text embedding table while only IMG positions splice).
+    image_placeholder_tokens: tuple[tuple[int, ...], ...] | None = None
+    image_end_token_id: int | None = None
 
     @property
     def total_rows(self) -> int:

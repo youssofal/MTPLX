@@ -151,8 +151,8 @@ _RING_GQA_SRC = r"""
     }
 
     if (sg == 0u) {
-        const uint b_limit0 = (CAUSAL != 0) ? (q_row0 + 1u) : uint(BLOCK_SIZE);
-        const uint b_limit1 = has_r1 ? ((CAUSAL != 0) ? (q_row1 + 1u) : uint(BLOCK_SIZE)) : 0u;
+        const uint b_limit0 = (CAUSAL != 0) ? (q_row0 + 1u) : uint(BLOCK_KV_ROWS);
+        const uint b_limit1 = has_r1 ? ((CAUSAL != 0) ? (q_row1 + 1u) : uint(BLOCK_KV_ROWS)) : 0u;
         const uint b_max = max(b_limit0, b_limit1);
         for (uint b = 0u; b < b_max; ++b) {
             const uint b_base = (b * uint(NUM_KV_HEADS) + kv_head) * uint(HEAD_DIM);
@@ -326,11 +326,18 @@ _QKV_SPLIT_NORM_ROPE_SRC = r"""
             const float w1 = is_q ? float(q_norm_w[p_idx + HALF_D]) : float(k_norm_w[p_idx + HALF_D]);
             const float n0 = float(T(x0[i] * inv_rms * w0));
             const float n1 = float(T(x1[i] * inv_rms * w1));
-            const float theta = position * metal::exp(float(p_idx) * neg_log_base);
-            float c_val;
-            const float s_val = metal::sincos(theta, c_val);
-            const T r0 = T(n0 * c_val - n1 * s_val);
-            const T r1 = T(n1 * c_val + n0 * s_val);
+            T r0;
+            T r1;
+            if (USE_ROPE != 0) {
+                const float theta = position * metal::exp(float(p_idx) * neg_log_base);
+                float c_val;
+                const float s_val = metal::sincos(theta, c_val);
+                r0 = T(n0 * c_val - n1 * s_val);
+                r1 = T(n1 * c_val + n0 * s_val);
+            } else {
+                r0 = T(n0);
+                r1 = T(n1);
+            }
             if (is_q) {
                 q_out[out_base + p_idx] = r0;
                 q_out[out_base + p_idx + HALF_D] = r1;
@@ -441,11 +448,16 @@ _KV_SPLIT_NORM_ROPE_SRC = r"""
         if (p_idx < HALF_D) {
             const float n0 = float(T(x0[i] * inv_rms * float(k_norm_w[p_idx])));
             const float n1 = float(T(x1[i] * inv_rms * float(k_norm_w[p_idx + HALF_D])));
-            const float theta = position * metal::exp(float(p_idx) * neg_log_base);
-            float c_val;
-            const float s_val = metal::sincos(theta, c_val);
-            k_out[out_base + p_idx] = T(n0 * c_val - n1 * s_val);
-            k_out[out_base + p_idx + HALF_D] = T(n1 * c_val + n0 * s_val);
+            if (USE_ROPE != 0) {
+                const float theta = position * metal::exp(float(p_idx) * neg_log_base);
+                float c_val;
+                const float s_val = metal::sincos(theta, c_val);
+                k_out[out_base + p_idx] = T(n0 * c_val - n1 * s_val);
+                k_out[out_base + p_idx + HALF_D] = T(n1 * c_val + n0 * s_val);
+            } else {
+                k_out[out_base + p_idx] = T(n0);
+                k_out[out_base + p_idx + HALF_D] = T(n1);
+            }
         }
     }
 """
@@ -566,6 +578,32 @@ _SAMPLED_CHAIN_WALK_SRC = r"""
                     const float inv_k = 1.0f / kept_sum;
                     for (int i = 0; i < WIDTH; ++i) {
                         s_p[i] *= inv_k;
+                    }
+                }
+            }
+            if (HAS_MIN_P != 0) {
+                const float min_p = sampler_params[3];
+                if (min_p > 0.0f) {
+                    float max_p = 0.0f;
+                    for (int i = 0; i < WIDTH; ++i) {
+                        if (s_p[i] > max_p) {
+                            max_p = s_p[i];
+                        }
+                    }
+                    const float thresh = min_p * max_p;
+                    float kept_sum = 0.0f;
+                    for (int i = 0; i < WIDTH; ++i) {
+                        if (s_p[i] >= thresh) {
+                            kept_sum += s_p[i];
+                        } else {
+                            s_p[i] = 0.0f;
+                        }
+                    }
+                    if (kept_sum > 0.0f && metal::isfinite(kept_sum)) {
+                        const float inv_k = 1.0f / kept_sum;
+                        for (int i = 0; i < WIDTH; ++i) {
+                            s_p[i] *= inv_k;
+                        }
                     }
                 }
             }
@@ -755,7 +793,7 @@ _RING_GQA_SHARED4_SRC = r"""
     }
 
     if (sg == 0u) {
-        const uint b_limit = (CAUSAL != 0) ? (q_row + 1u) : uint(BLOCK_SIZE);
+        const uint b_limit = (CAUSAL != 0) ? (q_row + 1u) : uint(BLOCK_KV_ROWS);
         for (uint b = 0u; b < b_limit; ++b) {
             const uint bb = (b * uint(NUM_KV_HEADS) + kv_head) * HEAD_DIM + d0;
             const float4 kf = float4(as_type<vec<T, 4>>(*(const device uint2*)(block_k + bb)));
@@ -1337,7 +1375,7 @@ def _build_ring_gqa_split_source(scale_log2_lit: str, *, bm: int, split_out: boo
         if (w_min > tile_win_start) tile_win_start = w_min;
     }}
     const uint32_t n_ring = (r_end > tile_win_start) ? uint32_t(r_end - tile_win_start) : 0u;
-    const uint32_t total_keys = n_ring + uint32_t(BLOCK_SIZE);
+    const uint32_t total_keys = n_ring + uint32_t(BLOCK_KV_ROWS);
     const uint32_t total_tiles = (total_keys + 31u) >> 5u;
 
     const uint32_t tile_lo = (split_idx * total_tiles) / uint32_t(NSPLIT);
@@ -1506,7 +1544,7 @@ def _build_ring_gqa_split_source(scale_log2_lit: str, *, bm: int, split_out: boo
             tile_win_max_off = (max_wc > tile_win_start) ? uint32_t(max_wc - tile_win_start) : 0u;
         }}
     }}
-    const uint32_t my_c_hi = n_ring + ((CAUSAL != 0) ? (my_q_row + 1u) : uint32_t(BLOCK_SIZE));
+    const uint32_t my_c_hi = n_ring + ((CAUSAL != 0) ? (my_q_row + 1u) : uint32_t(BLOCK_KV_ROWS));
 
     float my_m = {_RING_GQA_NEG_FLT_MAX_LIT};
     float my_l = 0.0f;
@@ -1724,7 +1762,7 @@ def _build_ring_gqa_split_source(scale_log2_lit: str, *, bm: int, split_out: boo
                     win_off[g] = (wc > tile_win_start) ? uint32_t(wc - tile_win_start) : 0u;
                 }}
             }}
-            c_hi[g] = n_ring + ((CAUSAL != 0) ? (qr + 1u) : uint32_t(BLOCK_SIZE));
+            c_hi[g] = n_ring + ((CAUSAL != 0) ? (qr + 1u) : uint32_t(BLOCK_KV_ROWS));
         }} else {{
             qv[g] = float4(0.0f);
         }}
@@ -2023,6 +2061,7 @@ def ring_gqa_offline_kernel_specs(
                                 ("int", "NUM_KV_HEADS"),
                                 ("int", "GQA_RATIO"),
                                 ("int", "BLOCK_SIZE"),
+                                ("int", "BLOCK_KV_ROWS"),
                                 ("int", "RING_CAP"),
                                 ("int", "WINDOW"),
                                 ("int", "CAUSAL"),
@@ -2033,6 +2072,7 @@ def ring_gqa_offline_kernel_specs(
                                 str(num_heads),
                                 str(num_kv_heads),
                                 str(gqa),
+                                str(m),
                                 str(m),
                                 str(ring_cap),
                                 str(win),
@@ -2072,6 +2112,7 @@ def ring_gqa_offline_kernel_specs(
                                         ("int", "NUM_KV_HEADS"),
                                         ("int", "GQA_RATIO"),
                                         ("int", "BLOCK_SIZE"),
+                                        ("int", "BLOCK_KV_ROWS"),
                                         ("int", "RING_CAP"),
                                         ("int", "WINDOW"),
                                         ("int", "CAUSAL"),
@@ -2082,6 +2123,7 @@ def ring_gqa_offline_kernel_specs(
                                         str(num_heads),
                                         str(num_kv_heads),
                                         str(gqa),
+                                        str(m),
                                         str(m),
                                         "16",  # also exercises RING_CAP < 32 wrap path
                                         str(win),
@@ -2183,7 +2225,7 @@ def _ring_gqa_split_dispatch(
     n_splits = choose_ring_gqa_splits(
         ring_cap,
         window if window > 0 else None,
-        block_size,
+        int(block_k.shape[1]),
         num_kv_heads,
         row_tiles,
     )
@@ -2195,6 +2237,7 @@ def _ring_gqa_split_dispatch(
         ("NUM_KV_HEADS", num_kv_heads),
         ("GQA_RATIO", gqa_ratio),
         ("BLOCK_SIZE", block_size),
+        ("BLOCK_KV_ROWS", int(block_k.shape[1])),
         ("RING_CAP", ring_cap),
         ("WINDOW", window),
         ("CAUSAL", 1 if causal else 0),
@@ -2256,9 +2299,12 @@ def ring_gqa_attention(
     causal: bool,
     scale: float | None = None,
 ) -> mx.array:
-    """FlashAttention over circular ``(ring_k, ring_v)`` + ``(block_k, block_v)``."""
+    """Attend a prefix of block queries to the ring and the full block K/V."""
 
     block_size = int(q.shape[1])
+    block_kv_rows = int(block_k.shape[1])
+    if block_size > block_kv_rows or block_kv_rows != int(block_v.shape[1]):
+        raise ValueError("block queries must be a prefix of matching key and value rows")
     num_heads = int(q.shape[2])
     head_dim = int(q.shape[3])
     num_kv_heads = int(ring_k.shape[1])
@@ -2319,6 +2365,7 @@ def ring_gqa_attention(
                 ("NUM_KV_HEADS", num_kv_heads),
                 ("GQA_RATIO", gqa_ratio),
                 ("BLOCK_SIZE", block_size),
+                ("BLOCK_KV_ROWS", block_kv_rows),
                 ("RING_CAP", ring_cap),
                 ("WINDOW", 0 if window is None else int(window)),
                 ("CAUSAL", 1 if causal else 0),
@@ -2339,6 +2386,7 @@ def ring_gqa_attention(
             ("GQA_RATIO", gqa_ratio),
             ("HEAD_DIM", head_dim),
             ("BLOCK_SIZE", block_size),
+            ("BLOCK_KV_ROWS", block_kv_rows),
             ("RING_CAP", ring_cap),
             ("WINDOW", 0 if window is None else int(window)),
             ("CAUSAL", 1 if causal else 0),
@@ -2361,8 +2409,9 @@ def qkv_split_norm_rope(
     head_dim: int,
     rms_eps: float,
     rope_base: float,
+    use_rope: bool = True,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Split fused ``qkv [1, R, (HQ+2*HKV)*D]`` with Q/K RMSNorm + NeoX RoPE."""
+    """Split fused ``qkv [1, R, (HQ+2*HKV)*D]`` with Q/K RMSNorm + optional NeoX RoPE."""
 
     block_size = int(qkv.shape[1])
     dtype = qkv.dtype
@@ -2380,6 +2429,7 @@ def qkv_split_norm_rope(
             ("NUM_KV_HEADS", int(num_kv_heads)),
             ("HEAD_DIM", int(head_dim)),
             ("BLOCK_SIZE", block_size),
+            ("USE_ROPE", 1 if use_rope else 0),
         ],
         grid=(total_heads * 32, block_size, 1),
         threadgroup=(32, 1, 1),
@@ -2447,8 +2497,9 @@ def kv_split_norm_rope(
     head_dim: int,
     rms_eps: float,
     rope_base: float,
+    use_rope: bool = True,
 ) -> tuple[mx.array, mx.array]:
-    """Split fused ``kv [1, R, 2*HKV*D]`` into ring-ordered ``(k, v)`` with K RMSNorm + RoPE."""
+    """Split fused ``kv [1, R, 2*HKV*D]`` into ring-ordered ``(k, v)`` with K RMSNorm + optional RoPE."""
 
     rows = int(kv.shape[1])
     dtype = kv.dtype
@@ -2463,6 +2514,7 @@ def kv_split_norm_rope(
             ("NUM_KV_HEADS", int(num_kv_heads)),
             ("HEAD_DIM", int(head_dim)),
             ("ROWS", rows),
+            ("USE_ROPE", 1 if use_rope else 0),
         ],
         grid=(2 * int(num_kv_heads) * 32, rows, 1),
         threadgroup=(32, 1, 1),
@@ -2473,6 +2525,119 @@ def kv_split_norm_rope(
         output_dtypes=[dtype, dtype],
     )
     return k_out, v_out
+
+
+def _greedy_chain_walk_mlx(
+    anchor_id: mx.array,
+    candidate_ids: mx.array,
+    table: mx.array,
+) -> mx.array:
+    """Pure-MLX greedy transition chain walk (CPU/non-Metal fallback, trace-safe)."""
+
+    drafts = int(candidate_ids.shape[0])
+    sender = mx.array(0, dtype=mx.int32)
+    picked: list[mx.array] = []
+    for r in range(drafts):
+        row_logits = table[r, 0] if r == 0 else table[r][sender]
+        pick = mx.argmax(row_logits, axis=-1).astype(mx.int32)
+        picked.append(candidate_ids[r][pick])
+        sender = pick
+    drafts_arr = mx.stack(picked, axis=0)
+    return mx.concatenate(
+        [anchor_id.reshape(1, 1), drafts_arr[None, :]], axis=1
+    ).astype(mx.int32)
+
+
+def _sampled_chain_walk_mlx(
+    anchor_id: mx.array,
+    candidate_ids: mx.array,
+    table: mx.array,
+    uniforms: mx.array,
+    sampler_params: mx.array,
+    *,
+    independent: bool = False,
+) -> tuple[mx.array, mx.array]:
+    """Pure-MLX sampled transition chain walk matching Metal & Python ``draft_chain``."""
+
+    drafts = int(candidate_ids.shape[0])
+    width = int(candidate_ids.shape[1])
+    inv_temp = sampler_params[0]
+    top_p = sampler_params[1]
+    do_nucleus = (sampler_params[2] > 0.5) & (top_p > 0.0) & (top_p < 1.0)
+    has_min_p = int(sampler_params.shape[0]) >= 4
+    min_p = sampler_params[3] if has_min_p else mx.array(0.0, dtype=mx.float32)
+
+    idx_arange = mx.arange(width, dtype=mx.int32)
+    zero_f32 = mx.array(0.0, dtype=mx.float32)
+    eps_f32 = mx.array(1e-30, dtype=mx.float32)
+    neg_big = mx.array(-1e38, dtype=mx.float32)
+    width_i32 = mx.array(width, dtype=mx.int32)
+    zero_i32 = mx.array(0, dtype=mx.int32)
+    uniform_fallback = mx.full((width,), 1.0 / float(width), dtype=mx.float32)
+
+    sender = zero_i32
+    picked: list[mx.array] = []
+    q_rows: list[mx.array] = []
+    for r in range(drafts):
+        row_logits = table[r, 0] if (independent or r == 0) else table[r][sender]
+        finite_mask = mx.isfinite(row_logits)
+        safe_logits = mx.where(finite_mask, row_logits, neg_big)
+        max_l = mx.max(safe_logits)
+        exps = mx.where(
+            finite_mask & (safe_logits > -1e37),
+            mx.exp((safe_logits - max_l) * inv_temp),
+            zero_f32,
+        )
+        exps = mx.where(mx.isfinite(exps), exps, zero_f32)
+        sum_e = mx.sum(exps)
+        bad_sum = (~(sum_e > 0.0)) | (~mx.isfinite(sum_e))
+        probs = mx.where(bad_sum, uniform_fallback, exps / mx.maximum(sum_e, eps_f32))
+
+        order = mx.argsort(-probs)
+        sorted_p = probs[order]
+        cum_before = mx.cumsum(sorted_p) - sorted_p
+        keep_sorted = (idx_arange == 0) | (cum_before < top_p)
+        kept_sorted = mx.where(keep_sorted, sorted_p, zero_f32)
+        kept_sum = mx.sum(kept_sorted)
+        norm_sorted = mx.where(
+            (kept_sum > 0.0) & mx.isfinite(kept_sum),
+            kept_sorted / mx.maximum(kept_sum, eps_f32),
+            sorted_p,
+        )
+        inv_order = mx.argsort(order)
+        nuc_probs = norm_sorted[inv_order]
+        probs = mx.where(do_nucleus, nuc_probs, probs)
+
+        if has_min_p:
+            do_min_p = min_p > 0.0
+            thresh = min_p * mx.max(probs)
+            mp_kept = mx.where(probs >= thresh, probs, zero_f32)
+            mp_sum = mx.sum(mp_kept)
+            mp_probs = mx.where(
+                (mp_sum > 0.0) & mx.isfinite(mp_sum),
+                mp_kept / mx.maximum(mp_sum, eps_f32),
+                probs,
+            )
+            probs = mx.where(do_min_p, mp_probs, probs)
+
+        u = uniforms[r]
+        nz = probs > 0.0
+        cdf = mx.cumsum(probs)
+        hit = nz & (cdf > u)
+        first_hit = mx.min(mx.where(hit, idx_arange, width_i32))
+        last_nz = mx.max(mx.where(nz, idx_arange, zero_i32))
+        pick = mx.where(first_hit < width_i32, first_hit, last_nz).astype(mx.int32)
+
+        picked.append(candidate_ids[r][pick])
+        q_rows.append(probs)
+        sender = pick
+
+    drafts_arr = mx.stack(picked, axis=0)
+    block_ids = mx.concatenate(
+        [anchor_id.reshape(1, 1), drafts_arr[None, :]], axis=1
+    ).astype(mx.int32)
+    q_probs = mx.stack(q_rows, axis=0).astype(mx.float32)
+    return block_ids, q_probs
 
 
 def greedy_chain_walk(
@@ -2487,6 +2652,8 @@ def greedy_chain_walk(
     a_in = anchor_id.astype(mx.int32) if anchor_id.dtype != mx.int32 else anchor_id
     c_in = candidate_ids.astype(mx.int32) if candidate_ids.dtype != mx.int32 else candidate_ids
     t_in = table.astype(mx.float32) if table.dtype != mx.float32 else table
+    if not (mx.metal.is_available() and mx.default_device() == mx.gpu):
+        return _greedy_chain_walk_mlx(a_in, c_in, t_in)
     return _greedy_chain_walk_kernel()(
         inputs=[a_in, c_in, t_in],
         template=[("DRAFTS", drafts), ("WIDTH", width)],
@@ -2506,10 +2673,11 @@ def sampled_chain_walk(
     *,
     independent: bool = False,
 ) -> tuple[mx.array, mx.array]:
-    """Single-launch 32-thread sampled transition chain walk for 1-CB fused sampled rounds.
+    """Single-launch 32-thread sampled transition chain walk for on-device rounds.
 
     Returns ``(block_ids [1, D+1] int32, q_probs [D, W] float32)`` matching Python
-    ``draft_chain`` semantics for ``WIDTH <= 64``.
+    ``draft_chain`` semantics for ``WIDTH <= 64`` (including optional 4th-element
+    ``min_p`` filtering). Falls back to trace-safe pure MLX on CPU.
     """
 
     drafts = int(candidate_ids.shape[0])
@@ -2521,12 +2689,18 @@ def sampled_chain_walk(
     t_in = table.astype(mx.float32) if table.dtype != mx.float32 else table
     u_in = uniforms.astype(mx.float32) if uniforms.dtype != mx.float32 else uniforms
     p_in = sampler_params.astype(mx.float32) if sampler_params.dtype != mx.float32 else sampler_params
+    if not (mx.metal.is_available() and mx.default_device() == mx.gpu):
+        return _sampled_chain_walk_mlx(
+            a_in, c_in, t_in, u_in, p_in, independent=independent
+        )
+    has_min_p = 1 if int(p_in.shape[0]) >= 4 else 0
     block_ids, q_probs = _sampled_chain_walk_kernel()(
         inputs=[a_in, c_in, t_in, u_in, p_in],
         template=[
             ("DRAFTS", drafts),
             ("WIDTH", width),
             ("INDEPENDENT", 1 if independent else 0),
+            ("HAS_MIN_P", has_min_p),
         ],
         grid=(32, 1, 1),
         threadgroup=(32, 1, 1),

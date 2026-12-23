@@ -244,6 +244,22 @@ def test_consecutive_requests_mirror_target_without_pinning(monkeypatch):
         assert "target_mirror" in stats["draft_sampler_policy_source"]
 
 
+def test_nano_default_draft_inherits_native_min_p_unless_pinned(monkeypatch):
+    monkeypatch.delenv("MTPLX_DRAFT_TEMPERATURE_SCALE", raising=False)
+    launch = SamplerConfig(temperature=1.0, top_p=1.0, top_k=0)
+    target = SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
+    state = SimpleNamespace(runtime=SimpleNamespace(backend_id="nemochonk"), draft_sampler=launch)
+
+    def resolve():
+        return openai._resolve_draft_sampler_for_request(
+            state, request_draft_sampler=None, target_temperature=1.0, target_sampler=target
+        )
+
+    assert resolve() == target
+    state.draft_sampler_pinned = True
+    assert resolve() == launch
+
+
 def test_consecutive_requests_launch_draft_desync_sequence(monkeypatch):
     """Launch draft sampler present: 1.0 -> 0.6 -> 0 (greedy coupled) -> 1.0
     with telemetry equal to the engine object each time."""
@@ -321,6 +337,17 @@ def test_ar_response_has_no_draft_sampler_telemetry(monkeypatch):
     assert draft_keys == [], f"AR response leaked draft telemetry: {draft_keys}"
     assert stats["draft_time_s"] == 0.0
     assert stats["generation_mode"] == "ar"
+
+
+def test_lookup_rounds_are_separate_from_context_copy_in_response_and_log(monkeypatch):
+    client, state = _truth_client(monkeypatch, draft_sampler=None, captured=[])
+    output = _fake_generation_output()
+    counts = dict(rounds=1, drafted_tokens=2, accepted_tokens=1, prompt_hits=1, self_hits=0)
+    output.stats.v3_lookup_chain = {**counts, "memory_bytes": 256}
+    monkeypatch.setattr(openai, "generate_mtpk", lambda *_a, **_kw: output)
+    for stats in (_chat(client, {})["mtplx_stats"], state.last_metrics[-1]):
+        assert stats["v3_lookup_chain"] == counts
+        assert stats["context_copy_rounds"] == 0
 
 
 def test_mtp_response_keeps_draft_sampler_telemetry(monkeypatch):

@@ -4,8 +4,8 @@ Joins three local data sources into one timeline so a slow or misbehaving run
 can be diagnosed in seconds instead of ad-hoc scripts:
 
   1. Serve request receipts   ~/.mtplx/logs/request-log-<port>.jsonl
-  2. Flight-recorder events   ~/.mtplx/metrics/flight-<port>-<day>.jsonl
-     (per-second samples: ev "s"; lifecycle: "begin"/"prefill"/"end"/"pc")
+  2. Flight-recorder events   ~/.mtplx/metrics/flight-<port>.jsonl and its .sqlite3 history
+     (per-second samples: ev "s"/"mem", lifecycle: "begin"/"prefill"/"end"/"pc")
   3. OpenCode's database      ~/.local/share/opencode/opencode.db
 
 Receipts carry the OpenCode session id (ses_...) via the session-headers
@@ -19,6 +19,7 @@ import argparse
 import datetime as _dt
 import json
 import math
+import mmap
 import os
 import re
 import sqlite3
@@ -496,14 +497,42 @@ def _load_receipts(port: int, since_s: float | None = None, *, path: str | None 
     return records
 
 
-def _load_rotated(path: Path) -> list[dict]:
+def _log_parts(path: Path) -> list[Path]:
     generations = []
     for candidate in path.parent.glob(path.name + ".*"):
         suffix = candidate.name.rsplit(".", 1)[-1]
         if suffix.isdigit():
             generations.append((int(suffix), candidate))
-    return [row for _, part in sorted(generations, reverse=True)
-            for row in _load_jsonl(part)] + _load_jsonl(path)
+    return [path, *(part for _, part in sorted(generations))]
+
+
+def _load_rotated(path: Path) -> list[dict]:
+    return [row for part in reversed(_log_parts(path)) for row in _load_jsonl(part)]
+
+
+def _recent_rows(path: Path, needle: str = "") -> Iterable[dict]:
+    """Read JSONL backwards, skipping unrelated lines before decoding large receipts."""
+    key = needle.encode()
+    for part in _log_parts(path):
+        try:
+            with part.open("rb") as src, mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                end = len(data)
+                while end > 0:
+                    hit = data.rfind(key, 0, end) if key else end - 1
+                    if hit < 0:
+                        break
+                    start = data.rfind(b"\n", 0, hit) + 1
+                    stop = data.find(b"\n", hit, end)
+                    line = data[start:stop if stop >= 0 else end]
+                    end = start - 1
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict):
+                        yield row
+        except (OSError, ValueError):  # Missing or empty rotation.
+            continue
 
 
 def _port_from_log_filename(path: str | Path | None) -> int | None:
@@ -532,7 +561,12 @@ def _source_port(args: argparse.Namespace) -> int | None:
         if inferred_flight is not None:
             return inferred_flight
         return 0
-    return _detect_port(port)
+    port = _detect_port(port)
+    if port is None and getattr(args, "trace_action", None) in ("history", "request"):
+        for db in sorted(METRICS_DIR.glob("flight-*.jsonl.sqlite3"), key=lambda p: p.stat().st_mtime, reverse=True):
+            if inferred := _port_from_log_filename(db.stem):
+                return inferred
+    return port
 
 
 def _resolve_opencode_db(args: argparse.Namespace) -> tuple[Path, bool]:
@@ -1768,11 +1802,105 @@ def _cmd_session(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# subcommand: history
+
+
+_NATIVE_FIELDS = (
+    "prefill_native_pct", "draft_native_pct", "verify_native_pct", "native_round_pct",
+    "prefill_native_steps", "prefill_total_steps", "draft_native_rounds", "draft_total_rounds",
+    "verify_native_rounds", "verify_total_rounds", "native_rounds", "total_rounds",
+)
+
+
+def _history_row(receipt: dict) -> dict:
+    """Project only comparison metrics, even when reading pre-index request logs."""
+    row = {k: receipt.get(k) for k in (
+        "request_id", "served_model_id", "compute_mode", "generation_mode", "dtype",
+        "energy_source", "energy_scope", "energy_basis", "thermal_pressure_prefill_max", "thermal_pressure_max",
+        "thermal_pressure", "mtplx_version", "native_engine_version", "runtime_wheel_sha256",
+        "resolved_reasoning_effort", "finish_reason", "executed_speculation_mode",
+    )}
+    for k in (
+        "logged_at_s", "prompt_tokens", "cached_tokens", "completion_tokens", "context_len", "ttft_s",
+        "prefill_tok_s", "decode_tok_s", "request_tok_s", "request_elapsed_s", "decode_elapsed_s",
+        "energy_joules", "gpu_energy_joules", "cpu_energy_joules", "gpu_joules_per_token", "cpu_joules_per_token",
+        "native_program_launches", "native_command_buffers", "actual_peak_bytes", "peak_memory_bytes",
+        "reasoning_tokens", "first_answer_s", "effective_temperature", "effective_top_p",
+        "effective_top_k", "effective_min_p", "mtp_depth", "accepted_drafts", "drafted_tokens",
+        "verify_calls", "verify_time_s", "draft_time_s", *_NATIVE_FIELDS,
+    ):
+        value = receipt.get(k)
+        row[k] = value if _is_finite_number(value) else None
+    if row["total_rounds"] is None:
+        row["total_rounds"] = row["verify_total_rounds"]
+    if row["total_rounds"] == 0:
+        row["native_round_pct"] = None
+    energy, tokens = row["energy_joules"], row["completion_tokens"]
+    measured = row["energy_source"] in ("ioreport", "powermetrics", 1, 2)
+    if not row["energy_basis"] and energy is not None:
+        row["energy_basis"] = "gpu_only" if energy == row["gpu_energy_joules"] else "legacy_unverified"
+    if not measured or energy is None or energy <= 0 or row["energy_basis"] == "gpu_only":
+        row["energy_joules"] = None
+    row["joules_per_token"] = (
+        energy / tokens if row["energy_joules"] is not None and tokens is not None and tokens > 0 else None
+    )
+    for source, dest, denominator in (
+        ("native_program_launches", "native_launches_per_token", tokens),
+        ("native_command_buffers", "native_command_buffers_per_token", tokens),
+        ("completion_tokens", "tokens_per_round", row["total_rounds"]),
+        ("verify_time_s", "verify_seconds_per_round", row["verify_calls"]),
+    ):
+        row[dest] = row[source] / denominator if denominator and denominator > 0 and row[source] is not None else None
+    return row
+
+
+def _cmd_history(args: argparse.Namespace) -> int:
+    from ..server.flight_history import load_history
+
+    port = _source_port(args)
+    if port is None:
+        print("no request history found", file=sys.stderr)
+        return 1
+    path = METRICS_DIR / f"flight-{port}.jsonl"
+    limit, model = getattr(args, "limit", 20), getattr(args, "model", None)
+    rows = [_history_row(r) for r in load_history(str(path), limit=limit, model=model)]
+    if not rows and not Path(f"{path}.sqlite3").exists():
+        # Older servers wrote only JSONL. Stop at the requested number of matches.
+        for receipt in _recent_rows(LOGS_DIR / f"request-log-{port}.jsonl"):
+            if receipt.get("warmup") or not receipt.get("request_id"):
+                continue
+            if model and model.casefold() not in str(receipt.get("served_model_id") or "").casefold():
+                continue
+            rows.append(_history_row(receipt))
+            if len(rows) >= limit:
+                break
+    if args.json:
+        print(json.dumps({"port": port, "requests": rows}, indent=2))
+        return 0
+    print(f"{len(rows)} requests on port {port} (newest first)")
+    for row in rows:
+        stages = "/".join(_fmt_secs(row[k]) for k in _NATIVE_FIELDS[:3])
+        energy = row["joules_per_token"]
+        cost = f"{energy:.4f}" if energy is not None else "-"
+        basis = row.get("energy_basis") or "unavailable"
+        mode = " ".join(str(row[k]) for k in ("dtype", "compute_mode", "generation_mode") if row[k])
+        print(
+            f"{_fmt_clock(row['logged_at_s'])}  {row['request_id']}  {row['served_model_id'] or '-'}  {mode or '-'}\n"
+            f"  {_fmt_secs(row['decode_tok_s'])} tok/s  {cost} J/tok ({basis})  {_fmt_tok(row['context_len'])} context"
+            f"  {_fmt_tok(row['completion_tokens'])} output  {_fmt_tok(row['total_rounds'])} rounds"
+            f"  native % (prefill/draft/verify) {stages}"
+        )
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # subcommand: request
 
 
 _RECEIPT_GROUPS: list[tuple[str, list[str]]] = [
-    ("identity", ["request_id", "session_id", "logged_at_s", "generation_mode", "warmup"]),
+    ("identity", ["request_id", "session_id", "logged_at_s", "served_model_id", "compute_mode", "generation_mode", "warmup"]),
+    ("energy", ["energy_source", "energy_scope", "energy_basis", "energy_joules", "joules_per_token", "gpu_joules_per_token", "cpu_joules_per_token"]),
+    ("native", list(_NATIVE_FIELDS)),
     ("tokens", ["prompt_tokens", "cached_tokens", "new_prefill_tokens", "completion_tokens",
                 "context_len", "remaining_context_tokens", "bonus_tokens", "correction_tokens"]),
     ("speed", ["ttft_s", "prefill_tok_s", "prefill_wall_tok_s", "prefill_compute_tok_s",
@@ -1812,34 +1940,86 @@ _RECEIPT_GROUPS: list[tuple[str, list[str]]] = [
 ]
 
 
+def _request_receipt(
+    port: int, query: str, request_log: str | None, flight_path: Path,
+) -> tuple[dict | None, int | None]:
+    from ..server.flight_history import load_history
+
+    # Numeric selectors still match the newest ID substring first, then the
+    # zero-based index across rotations. Never replace an explicit receipt log.
+    if query.isdigit():
+        rows = _load_receipts(port, path=request_log)
+        for i in reversed(range(len(rows))):
+            if query in str(rows[i].get("request_id") or ""):
+                return rows[i], i
+        index = int(query)
+        if index < len(rows):
+            return rows[index], index
+    else:
+        path = Path(request_log).expanduser() if request_log else LOGS_DIR / f"request-log-{port}.jsonl"
+        needle = "" if query == "latest" else query
+        for row in _recent_rows(path, needle):
+            if not needle or needle in str(row.get("request_id") or ""):
+                return row, None
+    if not request_log:
+        archived = load_history(str(flight_path), request=query, limit=1)
+        if archived:
+            return archived[0], None
+    return None, None
+
+
+def _request_events(path: Path, rid: str, *, indexed: bool) -> list[dict]:
+    from ..server.flight_history import load_events
+
+    events = load_events(str(path), rid) if indexed else []
+    if not events:
+        events = list(_recent_rows(path, rid))
+        events.reverse()
+    scoped = []
+    for event in events:
+        if event.get("ev") == "mem":
+            active = event.get("active") or []
+            member = next((r for r in active if isinstance(r, dict) and r.get("rid") == rid), None)
+            if member is None:
+                continue
+            # Preserve overlap for energy attribution without exposing other active requests.
+            own = {k: v for k, v in member.items() if k in ("rid", "phase", "route") or _is_finite_number(v)}
+            sample = {k: v for k, v in event.items() if _is_finite_number(v) or k in ("ev", "thermal", "energy_basis")}
+            scoped.append({**sample, "active": [own], "active_count": sample.get("active_count", len(active))})
+        elif event.get("rid") == rid:
+            scoped.append(event)
+    return scoped
+
+
 def _cmd_request(args: argparse.Namespace) -> int:
+    from .trace_dips import analyze_dips, format_dips
+
     port = _source_port(args)
     if port is None:
         print("no request logs found under ~/.mtplx/logs", file=sys.stderr)
         return 1
-    receipts = _load_receipts(port, path=getattr(args, "request_log", None))
-    if not receipts:
-        print(f"no receipts for port {port}", file=sys.stderr)
-        return 1
-    receipt = None
-    req_arg = getattr(args, "request", None)
-    if not req_arg or req_arg == "latest":
-        receipt = receipts[-1]
-    else:
-        for candidate in reversed(receipts):
-            if candidate.get("request_id") and req_arg in str(candidate["request_id"]):
-                receipt = candidate
-                break
-        if receipt is None and str(req_arg).isdigit():
-            idx = int(req_arg)
-            if 0 <= idx < len(receipts):
-                receipt = receipts[idx]
+    req_arg = str(getattr(args, "request", None) or "latest")
+    request_log, flight_log = getattr(args, "request_log", None), getattr(args, "flight_log", None)
+    path = Path(flight_log).expanduser() if flight_log else METRICS_DIR / f"flight-{port}.jsonl"
+    receipt, index = _request_receipt(port, req_arg, request_log, path)
     if receipt is None:
         print(f"request {req_arg!r} not found in receipts for port {port}", file=sys.stderr)
         return 1
 
+    # Old receipts can carry interval joules without the normalized metric.
+    if receipt.get("energy_joules") is not None:
+        energy = _history_row(receipt)
+        receipt.update({k: energy[k] for k in ("energy_basis", "joules_per_token")})
+
+    # Older or content-enabled logs can carry literal previews. Keep normal digest fields intact.
+    for key in ("request_last_user_preview", "text_preview", "stop_sequence_matched", "matched_stop",
+                "prompt", "messages", "completion", "text", "api_key", "authorization"):
+        if key in receipt and not re.fullmatch(r"sha256:[a-f0-9]{16}", str(receipt[key])):
+            receipt.pop(key)
     rid = receipt.get("request_id")
-    flight = _flight_by_rid(_load_flight(port, path=getattr(args, "flight_log", None))).get(rid, []) if rid else []
+    events = _request_events(path, rid, indexed=not (request_log or flight_log)) if rid else []
+    dips = analyze_dips(receipt, events)
+    flight = [e for e in events if e.get("ev") != "mem"]
     samples = [e for e in flight if e.get("ev") == "s"]
     prio_tel = _extract_priority_telemetry(receipt)
     system_log_path = getattr(args, "system_log", None)
@@ -1875,6 +2055,8 @@ def _cmd_request(args: argparse.Namespace) -> int:
         payload: dict[str, Any] = {
             "receipt": receipt,
             "flight": flight,
+            "hardware": [e for e in events if e.get("ev") == "mem"],
+            "dips": dips,
             "economics": mtp_economics(receipt, getattr(args, "ar_tok_s", None)),
             "intervals": sample_intervals(flight),
         }
@@ -1885,9 +2067,9 @@ def _cmd_request(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
-    index = receipts.index(receipt)
+    label = f" #{index}" if index is not None else ""
     print(
-        f"request #{index} on port {port}  rid={rid or '-'}  at {_fmt_clock(receipt.get('logged_at_s'))}"
+        f"request{label} on port {port}  rid={rid or '-'}  at {_fmt_clock(receipt.get('logged_at_s'))}"
     )
     shown: set[str] = set()
     for title, keys in _RECEIPT_GROUPS:
@@ -1938,7 +2120,8 @@ def _cmd_request(args: argparse.Namespace) -> int:
         if rc and rc[-1]:
             print(f"    reasoning chars {_fmt_tok(rc[-1])} / content chars {_fmt_tok(int(samples[-1].get('cc') or 0))}")
     else:
-        print("\n  (no flight samples for this request — recorder not active or pre-recorder data)")
+        print("\n  (no flight samples for this request)")
+    print(format_dips(dips))
     return 0
 
 
@@ -2282,6 +2465,7 @@ def _cmd_live(args: argparse.Namespace) -> int:
 def cmd_trace(args: argparse.Namespace) -> int:
     action = getattr(args, "trace_action", None)
     handlers = {
+        "history": _cmd_history,
         "sessions": _cmd_sessions,
         "session": _cmd_session,
         "request": _cmd_request,

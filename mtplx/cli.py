@@ -1682,12 +1682,12 @@ def _build_cli_runtime_receipt_fields(
     ngram_norm = normalize_ngram_table_mode(ngram_table)
     kv_norm = str(paged_kv_quantization or "off")
     resolved_spec_active = spec_norm
-    if spec_norm == "auto" and mode == ComputeMode.LOSSLESS:
-        resolved_spec_active = "mtp"
+    if spec_norm == "auto":
+        resolved_spec_active = "mtp" if mode == ComputeMode.LOSSLESS else "auto"
         try:
             from pathlib import Path as _Path
             from .model_updates import _detect_optional_drafter_family, optional_drafter_status
-            from .nax_detect import lossless_default_dflash2_eligible
+            from .nax_detect import auto_prefers_embedded_mtp, lossless_default_dflash2_eligible
 
             model_str = str(model or "").strip()
             model_path = _Path(model_str).expanduser() if model_str else _Path(".")
@@ -1695,7 +1695,12 @@ def _build_cli_runtime_receipt_fields(
                 model_path if model_path.is_dir() else _Path("."),
                 repo_id=model_str if "/" in model_str else None,
             )
-            if fam in {"qwen4_moe", "inkling2_loop"} and lossless_default_dflash2_eligible(fam):
+            if mode != ComputeMode.LOSSLESS:
+                if auto_prefers_embedded_mtp(fam):
+                    resolved_spec_active = "mtp"
+            elif fam in {"qwen4_moe", "inkling2_loop", "nemochonk"} and (
+                lossless_default_dflash2_eligible(fam)
+            ):
                 if model_path.is_dir():
                     d_status = optional_drafter_status(model_path, check_hf_cache=True)
                     if d_status and d_status.get("installed"):
@@ -1703,7 +1708,7 @@ def _build_cli_runtime_receipt_fields(
                 else:
                     resolved_spec_active = "block-drafter"
         except Exception:
-            resolved_spec_active = "mtp"
+            pass
     smode_rt = default_smode_runtime(
         mode,
         speculation_active=resolved_spec_active,
@@ -3766,6 +3771,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_advanced_argument(
         start_sampling_group,
+        "--default-min-p",
+        "--min-p",
+        dest="min_p",
+        type=float,
+        default=None,
+        advanced_help="Default min-p probability cutoff (default: model family policy).",
+    )
+    _add_advanced_argument(
+        start_sampling_group,
         "--default-presence-penalty",
         dest="default_presence_penalty",
         type=float,
@@ -3827,7 +3841,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_advanced_argument(
         start_sampling_group,
         "--reasoning-parser",
-        choices=["qwen3", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"],
+        choices=["qwen3", "qwen4", "step3p5", "gemma4", "poolside_v1", "lfm2", "mistral_think", "none"],
         default="qwen3",
         advanced_help="Parser for streamed reasoning tags (default: qwen3).",
     )
@@ -4329,6 +4343,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--default-top-k", "--top-k", dest="top_k", type=int, default=20
     )
     quickstart_server_p.add_argument(
+        "--default-min-p", "--min-p", dest="min_p", type=float, default=None
+    )
+    quickstart_server_p.add_argument(
         "--default-presence-penalty",
         dest="default_presence_penalty",
         type=float,
@@ -4347,7 +4364,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_reasoning_effort_arg(quickstart_server_p)
     quickstart_server_p.add_argument(
         "--reasoning-parser",
-        choices=["qwen3", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"],
+        choices=["qwen3", "qwen4", "step3p5", "gemma4", "poolside_v1", "lfm2", "mistral_think", "none"],
         default="qwen3",
     )
     _add_preserve_thinking_arg(quickstart_server_p)
@@ -4959,6 +4976,15 @@ def build_parser() -> argparse.ArgumentParser:
         "session", nargs="?", default="latest", help="ses_... id, substring, or 'latest'"
     )
     trace_session_p.set_defaults(func=cmd_trace_public)
+
+    trace_history_p = trace_sub.add_parser(
+        "history", help="Compare recent requests, decode speed and energy per token"
+    )
+    trace_history_p.add_argument("--port", type=_positive_int, help="serve port (default: newest request log)")
+    trace_history_p.add_argument("--limit", type=_positive_int, default=20, help="maximum requests (default: 20)")
+    trace_history_p.add_argument("--model", help="case-insensitive substring of the served model ID")
+    trace_history_p.add_argument("--json", action="store_true", help="machine-readable output")
+    trace_history_p.set_defaults(func=cmd_trace_public)
 
     trace_request_p = trace_sub.add_parser(
         "request", help="Deep-dive one request receipt + per-second flight curve"
@@ -5970,6 +5996,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_advanced_argument(
         serve_sampling_group,
+        "--default-min-p",
+        "--min-p",
+        dest="min_p",
+        type=float,
+        default=None,
+        advanced_help="Default min-p probability cutoff (default: model family policy).",
+    )
+    _add_advanced_argument(
+        serve_sampling_group,
         "--default-presence-penalty",
         dest="default_presence_penalty",
         type=float,
@@ -6007,7 +6042,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_advanced_argument(
         serve_sampling_group,
         "--reasoning-parser",
-        choices=["qwen3", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"],
+        choices=["qwen3", "qwen4", "step3p5", "gemma4", "poolside_v1", "lfm2", "mistral_think", "none"],
         default="qwen3",
         advanced_help="Parser for streamed reasoning tags (default: qwen3).",
     )

@@ -1,5 +1,15 @@
 import Foundation
 
+public extension DaemonState {
+    /// Once Stop begins, edits belong to the next launch.
+    var modelControlsRequireRestart: Bool {
+        switch self {
+        case .stopped, .stopping, .crashed: return false
+        case .starting, .warming, .running, .degraded: return true
+        }
+    }
+}
+
 /// The Settings tab's editing session: the working copy of the persisted
 /// configuration, the configuration it was last synced to, and the state
 /// of a save in flight.
@@ -72,6 +82,22 @@ public final class SettingsDraftStore: ObservableObject {
             nextSynced.pinFansAtMaxOnStart = pinned
             lastSynced = nextSynced
         }
+    }
+
+    /// Both dials must update the launch configuration before Play can run.
+    /// Save only this field, leaving unrelated Settings edits in the draft.
+    @discardableResult
+    public func saveComputeModeIfStopped(_ mode: MTPLXComputeMode, backend: MTPLXBackendStore) -> Bool {
+        guard !backend.daemonState.modelControlsRequireRestart else { return false }
+        var next = backend.configuration
+        next.computeMode = mode.rawValue
+        do {
+            try backend.saveSettings(next)
+            commitImmediateComputeMode(mode)
+        } catch {
+            lastSaveError = tr("Apply failed: %@", String(describing: error))
+        }
+        return true
     }
 
     /// Commit a compute mode applied outside the Settings page (the Live
@@ -155,6 +181,7 @@ public final class SettingsDraftStore: ObservableObject {
                 result[keyPath: field] = persisted[keyPath: field]
             }
         }
+        adopt(\.computeMode)
         adopt(\.modelControlsMode)
         adopt(\.generationMode)
         adopt(\.loadMTP)

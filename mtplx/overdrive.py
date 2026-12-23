@@ -1103,11 +1103,10 @@ class IOReportGPUSampler:
                 # keep the earlier baseline so the next read accumulates real ticks.
                 self._cf.CFRelease(now_sample)
                 return (None, None)
-            if cltm_res:
-                pct, label = _compute_gpu_cltm_clamp(cltm_res, table)
-                if pct is not None:
-                    self.last_cltm_clamped_pct = pct
-                    self.last_cltm_pstate = label
+            # Keep this delta distinct from the governor's last-known health values.
+            self.last_cltm_clamped_pct, self.last_cltm_pstate = _compute_gpu_cltm_clamp(
+                cltm_res, table
+            )
             self._cf.CFRelease(self._prev_sample)
             self._prev_sample = now_sample
             return (freq_mhz, active_ratio)
@@ -2973,19 +2972,7 @@ class OverdriveGovernor:
                 allow_subprocess=(self.mode != OVERDRIVE_MODE_OFF),
             )
         )
-        if telemetry_reader is not None:
-            self._telemetry_reader = telemetry_reader
-        elif self._platform == "darwin":
-            if self.mode == OVERDRIVE_MODE_OFF:
-                # Default "off" mode uses unprivileged AppleSMC/IOHID ctypes reads
-                # only so /health never spawns synchronous thermalforge subprocesses.
-                self._telemetry_reader = lambda: read_thermal_telemetry(
-                    allow_subprocess=False
-                )
-            else:
-                self._telemetry_reader = read_thermal_telemetry
-        else:
-            self._telemetry_reader = self._unavailable_telemetry
+        self._telemetry_reader = telemetry_reader
         self._gpu_sampler: IOReportGPUSampler | None = None
         if freq_reader is not None:
             self._freq_reader: Callable[[], int | None] = freq_reader
@@ -3027,6 +3014,9 @@ class OverdriveGovernor:
         self._gpu_cltm_pstate: str | None = None
         self._thermal_pressure: str = self._safe_read_thermal_pressure()
         self._last_telemetry_at: float | None = self._clock()
+        self._flight_poll: tuple[float, dict[str, float | int]] | None = None
+        self._flight_sampler: IOReportGPUSampler | None = None
+        self._flight_last_at: float | None = None
 
         self.chassis_class = (
             chassis_class
@@ -3094,9 +3084,16 @@ class OverdriveGovernor:
         else:
             LOGGER.info("%s", message)
 
-    def _safe_read_telemetry(self) -> ThermalTelemetry:
+    def _safe_read_telemetry(self, *, allow_subprocess: bool = True) -> ThermalTelemetry:
         try:
-            reading = self._telemetry_reader()
+            if self._telemetry_reader is not None:
+                reading = self._telemetry_reader()
+            elif self._platform == "darwin":
+                reading = read_thermal_telemetry(
+                    allow_subprocess=allow_subprocess and self.mode != OVERDRIVE_MODE_OFF
+                )
+            else:
+                return self._unavailable_telemetry()
             if isinstance(reading, ThermalTelemetry):
                 return reading
         except Exception as exc:
@@ -3182,7 +3179,7 @@ class OverdriveGovernor:
                 return float(val)
         return None
 
-    def _refresh_cltm_locked(self) -> None:
+    def _read_cltm(self, sampler: IOReportGPUSampler | None) -> tuple[float | None, str | None]:
         if self._cltm_reader is not None:
             try:
                 raw_pct, raw_label = self._cltm_reader()
@@ -3191,19 +3188,14 @@ class OverdriveGovernor:
                     and not isinstance(raw_pct, bool)
                     and math.isfinite(float(raw_pct))
                 ):
-                    self._gpu_cltm_clamped_pct = round(
-                        max(0.0, min(100.0, float(raw_pct))), 1
+                    return round(max(0.0, min(100.0, float(raw_pct))), 1), (
+                        str(raw_label) if raw_label else None
                     )
-                    self._gpu_cltm_pstate = str(raw_label) if raw_label else None
             except Exception:
                 pass
-            return
-        sampler = self._gpu_sampler
-        if sampler is not None:
-            pct, label = sampler.sample_cltm_since_last()
-            if pct is not None:
-                self._gpu_cltm_clamped_pct = pct
-                self._gpu_cltm_pstate = label
+        elif sampler is not None:
+            return sampler.sample_cltm_since_last()
+        return None, None
 
     def _restore_power_mode_locked(self, *, guard_pause: bool) -> bool:
         """Restore pmset and mark ``powermode_paused_by_guard`` iff MTPLX mutated it."""
@@ -4025,6 +4017,10 @@ class OverdriveGovernor:
             self._started = False
             if self._gpu_sampler is not None:
                 self._gpu_sampler.close()
+            if self._flight_sampler is not None:
+                self._flight_sampler.close()
+                self._flight_last_at = None
+            self._flight_poll = None
 
     def _poll_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -4075,8 +4071,15 @@ class OverdriveGovernor:
         freq = self._freq_reader()
         if freq is not None:
             self._gpu_freq_mhz = int(freq)
-        self._refresh_cltm_locked()
+        clamp, label = self._read_cltm(self._gpu_sampler)
+        if clamp is not None:
+            self._gpu_cltm_clamped_pct, self._gpu_cltm_pstate = clamp, label
         self._last_telemetry_at = self._clock()
+        if self.mode != OVERDRIVE_MODE_OFF and self.supported:
+            # Publish one complete poll. Health intentionally holds some last-good values.
+            self._flight_poll = self._last_telemetry_at, self._flight_fields(
+                telemetry, freq, self._gpu_active_ratio, clamp, power_w, pkg_w
+            )
 
     def _update_ema_locked(self, raw_temp_c: float) -> float:
         if self._temp_ema_c is None:
@@ -4396,6 +4399,70 @@ class OverdriveGovernor:
                 guard_state=next_state,
             )
             return self._guard_state
+
+    @staticmethod
+    def _flight_fields(
+        telemetry: ThermalTelemetry, freq: int | None, ratio: float | None,
+        clamp: float | None, gpu_w: float | None, package_w: float | None,
+    ) -> dict[str, float | int]:
+        active_pct = None
+        if freq is not None and type(ratio) in (float, int) and 0 <= ratio <= 1:
+            active_pct = round(ratio * 100, 1)
+        hotspot = telemetry.soc_hotspot_temp_c
+        values = {
+            "gpu_freq_mhz": freq,
+            "gpu_active_residency_pct": active_pct,
+            "gpu_cltm_clamped_pct": clamp if freq is not None else None,
+            "gpu_power_w": gpu_w,
+            "package_w": package_w,
+            "gpu_temp_avg_c": telemetry.gpu_temp_avg_c,
+            "soc_hotspot_temp_c": hotspot if hotspot is not None else telemetry.tcmb_c,
+            "fan_rpm": telemetry.fan_rpm,
+        }
+        return {k: v for k, v in values.items() if type(v) in (float, int) and math.isfinite(v)}
+
+    def flight_telemetry_snapshot(self) -> dict[str, float | int]:
+        """Read once per active writer tick without running controls or polling /health."""
+        if self.mode != OVERDRIVE_MODE_OFF and self.supported:
+            poll = self._flight_poll
+            if poll is None:
+                return {}
+            sampled_at, fields = poll
+            age = self._clock() - sampled_at
+            if not 0 <= age <= 2 * self._poll_interval_s:
+                return {}
+            return {**fields, "telemetry_age_s": round(age, 3)} if fields else {}
+
+        if not self._lock.acquire(blocking=False):
+            return {}
+        try:
+            if self._stop_event.is_set():
+                return {}
+            telemetry = self._safe_read_telemetry(allow_subprocess=False)
+            gpu_w = self._safe_read_gpu_power_w(telemetry)
+            package_w = self._safe_read_package_power_w(telemetry)
+            freq = ratio = clamp = None
+            try:
+                if self._gpu_sampler is None:
+                    freq = self._freq_reader()
+                    clamp, _ = self._read_cltm(None)
+                else:
+                    # A separate IOReport baseline leaves request and health deltas intact.
+                    if self._flight_sampler is None:
+                        self._flight_sampler = IOReportGPUSampler(pstates=self.pstates)
+                    now = self._clock()
+                    last, self._flight_last_at = self._flight_last_at, now
+                    freq, ratio = self._flight_sampler.sample_since_last(pstates=self.pstates)
+                    clamp, _ = self._read_cltm(self._flight_sampler)
+                    # Discard intervals spanning idle time between operations.
+                    if last is None or now - last > PASSIVE_TELEMETRY_TTL_S:
+                        freq = ratio = clamp = gpu_w = package_w = None
+            except Exception:
+                pass
+            fields = self._flight_fields(telemetry, freq, ratio, clamp, gpu_w, package_w)
+            return {**fields, "telemetry_age_s": 0.0} if fields else {}
+        finally:
+            self._lock.release()
 
     def cached_telemetry_snapshot(self) -> dict[str, Any]:
         """Cached thermal/clock snapshot for per-request logs (zero subprocesses).

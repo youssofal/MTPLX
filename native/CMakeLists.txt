@@ -107,6 +107,36 @@ if(MTPLX_ENGINE_ASAN)
   target_link_options(_engine PRIVATE -fsanitize=address)
 endif()
 
+set(MTPLX_V3_SHADER_DIR "${CMAKE_CURRENT_LIST_DIR}/kernels/v3")
+set(MTPLX_V3_METAL_SHADERS
+    "${MTPLX_V3_SHADER_DIR}/mtplx_v3_common.h"
+    "${MTPLX_V3_SHADER_DIR}/mtplx_gdn_tree_step.metal"
+    "${MTPLX_V3_SHADER_DIR}/mtplx_hc_decode_fused.metal"
+    "${MTPLX_V3_SHADER_DIR}/mtplx_moe_affine_panel.metal"
+    "${MTPLX_V3_SHADER_DIR}/mtplx_smode_gdn_dv.metal"
+    "${MTPLX_V3_SHADER_DIR}/mtplx_smode_kv_rot.metal"
+    "${MTPLX_V3_SHADER_DIR}/mtplx_smode_w4a8_prefill.metal"
+    "${MTPLX_V3_SHADER_DIR}/nemochonk_gdp.metal"
+    "${MTPLX_V3_SHADER_DIR}/nemochonk_dsa.metal"
+    "${MTPLX_V3_SHADER_DIR}/nemochonk_moe.metal"
+    "${MTPLX_V3_SHADER_DIR}/nemochonk_lm_head.metal")
+
+foreach(_shader IN LISTS MTPLX_V3_METAL_SHADERS)
+  if(NOT EXISTS "${_shader}")
+    message(FATAL_ERROR "Missing required MTPLX V3 Metal shader: ${_shader}")
+  endif()
+endforeach()
+
+# Stage all V3 pure-Metal shaders alongside the built native module so wheels,
+# editable installs, and macOS .app bundles always resolve them cleanly.
+add_custom_command(
+  TARGET _engine
+  POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:_engine>/kernels/v3"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${MTPLX_V3_METAL_SHADERS}
+          "$<TARGET_FILE_DIR:_engine>/kernels/v3"
+  COMMENT "Staging MTPLX V3 Metal shaders (including nemochonk_*.metal)")
+
 # The module finds libmlx where the mlx wheel puts it, next to the installed
 # package (site-packages/mtplx/_engine*.so -> site-packages/mlx/lib).  No
 # absolute path into the build environment is left in the module: loaded from

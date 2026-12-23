@@ -10,6 +10,18 @@ import XCTest
 /// server now sends `phase_tok_s`; the finished request is still held at its
 /// receipt's cumulative `decode_tok_s`.
 final class PhaseRateGaugeTests: XCTestCase {
+    @MainActor
+    func testChatUsesTheProducerRateDuringReasoning() {
+        let stream = ChatTurnStream(conversation: ChatConversation(), phase: .thinking)
+        var frame = ChatProgressFrame(completionTokens: 200, decodeTokS: 100)
+        frame.raw.values = ["decode_phase": .string("reasoning"), "phase_tok_s": .null]
+        XCTAssertNil(ChatViewModel.liveDecodeValue(of: stream, from: frame))
+        frame.raw.values["phase_tok_s"] = .number(47)
+        XCTAssertEqual(ChatViewModel.liveDecodeValue(of: stream, from: frame), 47)
+        frame.raw.values = [:]
+        XCTAssertEqual(ChatViewModel.liveDecodeValue(of: stream, from: frame), 100)
+    }
+
     func testLiveFramePrefersThePhaseRateOverTheCumulativeRate() {
         let frame: [String: JSONValue] = [
             "decode_tok_s": .number(40.0),

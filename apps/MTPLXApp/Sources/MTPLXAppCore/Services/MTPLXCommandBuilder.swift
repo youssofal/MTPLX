@@ -1487,6 +1487,7 @@ private enum ModelLaunchFamily {
     case step
     case hy3
     case inkling2
+    case nemochonk
     case laguna
     case genericAROrCustom
     case qwenDefault
@@ -1504,6 +1505,9 @@ private enum ModelLaunchFamily {
             || family == "inkling2"
         {
             return .inkling2
+        }
+        if family == "nemochonk" {
+            return .nemochonk
         }
         if normalized.contains("laguna") || family == "laguna" {
             return .laguna
@@ -1786,6 +1790,11 @@ private struct TargetPreset {
             return applyingHy3Defaults()
         case .inkling2:
             return applyingInklingDefaults()
+        case .nemochonk:
+            var preset = applyingEngineOwnedDefaults()
+            // Drop OpenCode's depth 3 so the engine can pick Nano's depth for this Mac.
+            preset.depth = nil
+            return preset
         case .laguna:
             return applyingLagunaDefaults()
         case .genericAROrCustom:

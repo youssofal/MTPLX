@@ -21,6 +21,17 @@ from mtplx.chat_encoding import (
 QWEN_THINK_OPEN = "<think>"
 QWEN_THINK_CLOSE = "</think>"
 QWEN4_TOOL_CALL_OPEN = "<tool_call>"
+MISTRAL_THINK_OPEN = "[THINK]"
+MISTRAL_THINK_CLOSE = "[/THINK]"
+MISTRAL_TOOL_CALLS_MARKER = "[TOOL_CALLS]"
+MISTRAL_REASONING_PARSERS = {
+    "mistral_think",
+    "mistral",
+    "mistral5",
+    "nemochonk",
+    "tekken",
+    "tekken_v15",
+}
 QWEN_STYLE_REASONING_PARSERS = {"qwen3", "qwen4", "step3p5", "poolside_v1"}
 QWEN_STYLE_REASONING_TAG_NAMES = (
     "think",
@@ -359,6 +370,119 @@ def normalize_qwen_thinking_tags(text: str, *, thinking_enabled: bool) -> str:
     return _format_qwen_reasoning_history(parts)
 
 
+def _strip_mistral_reasoning_control_markup(text: str) -> str:
+    return (
+        str(text or "")
+        .replace(MISTRAL_THINK_OPEN, "")
+        .replace(MISTRAL_THINK_CLOSE, "")
+    )
+
+
+def _strip_mistral_reasoning_from_content(text: str) -> str:
+    raw = str(text or "")
+    cleaned = re.sub(
+        re.escape(MISTRAL_THINK_OPEN) + r".*?" + re.escape(MISTRAL_THINK_CLOSE),
+        "",
+        raw,
+        flags=re.DOTALL,
+    )
+    last_close = cleaned.rfind(MISTRAL_THINK_CLOSE)
+    if last_close >= 0:
+        after = cleaned[last_close + len(MISTRAL_THINK_CLOSE) :]
+        if after.strip():
+            cleaned = after
+    return _strip_mistral_reasoning_control_markup(cleaned).strip()
+
+
+def split_mistral_reasoning_text(
+    text: str,
+    *,
+    thinking_enabled: bool,
+    prefilled_open: bool = False,
+    allow_tool_implicit_close: bool = True,
+) -> ReasoningTextParts:
+    """Split Mistral 5 / Tekken v15 ``[THINK]...[/THINK]`` reasoning from visible content.
+
+    Once ``[TOOL_CALLS]`` starts outside an active thought block (or implicitly
+    closes one), everything from ``[TOOL_CALLS]`` onward is preserved verbatim
+    in ``content`` so literal ``[THINK]...[/THINK]`` strings inside tool JSON
+    arguments are never stripped or misclassified.
+    """
+    raw = str(text or "")
+
+    reasoning_parts: list[str] = []
+    content_parts: list[str] = []
+    pos = 0
+    inside_thinking = bool(prefilled_open)
+    if not inside_thinking:
+        first_close = raw.find(MISTRAL_THINK_CLOSE)
+        first_open = raw.find(MISTRAL_THINK_OPEN)
+        first_tool = raw.find(MISTRAL_TOOL_CALLS_MARKER)
+        if (
+            first_close >= 0
+            and (first_open < 0 or first_close < first_open)
+            and (first_tool < 0 or first_close < first_tool)
+        ):
+            inside_thinking = True
+
+    while pos < len(raw):
+        if inside_thinking:
+            close_idx = raw.find(MISTRAL_THINK_CLOSE, pos)
+            tool_idx = (
+                raw.find(MISTRAL_TOOL_CALLS_MARKER, pos)
+                if allow_tool_implicit_close
+                else -1
+            )
+            if close_idx >= 0 and (tool_idx < 0 or close_idx <= tool_idx):
+                if thinking_enabled:
+                    seg = _strip_mistral_reasoning_control_markup(raw[pos:close_idx])
+                    if seg:
+                        reasoning_parts.append(seg)
+                pos = close_idx + len(MISTRAL_THINK_CLOSE)
+                inside_thinking = False
+                continue
+            if tool_idx >= 0:
+                if thinking_enabled:
+                    seg = _strip_mistral_reasoning_control_markup(raw[pos:tool_idx])
+                    if seg:
+                        reasoning_parts.append(seg)
+                # Preserve [TOOL_CALLS] and everything after it verbatim.
+                content_parts.append(raw[tool_idx:])
+                break
+            if thinking_enabled:
+                seg = _strip_mistral_reasoning_control_markup(raw[pos:])
+                if seg:
+                    reasoning_parts.append(seg)
+            break
+
+        open_idx = raw.find(MISTRAL_THINK_OPEN, pos)
+        tool_idx = raw.find(MISTRAL_TOOL_CALLS_MARKER, pos)
+        if tool_idx >= 0 and (open_idx < 0 or tool_idx < open_idx):
+            # Tool calls begin before any further [THINK]: preserve tool section verbatim!
+            prefix = _strip_mistral_reasoning_control_markup(raw[pos:tool_idx])
+            if prefix:
+                content_parts.append(prefix)
+            content_parts.append(raw[tool_idx:])
+            break
+        if open_idx < 0:
+            seg = _strip_mistral_reasoning_control_markup(raw[pos:])
+            if seg:
+                content_parts.append(seg)
+            break
+        seg = _strip_mistral_reasoning_control_markup(raw[pos:open_idx])
+        if seg:
+            content_parts.append(seg)
+        pos = open_idx + len(MISTRAL_THINK_OPEN)
+        inside_thinking = True
+
+    reasoning_out = (
+        "\n".join(part.strip() for part in reasoning_parts if part.strip()).strip()
+        if thinking_enabled
+        else ""
+    )
+    return ReasoningTextParts(reasoning_out, "".join(content_parts).strip())
+
+
 def normalize_reasoning_tags(
     text: str,
     *,
@@ -370,6 +494,11 @@ def normalize_reasoning_tags(
     parser_id = str(parser or "none").lower()
     if parser_id == "gemma4":
         parts = split_gemma4_reasoning_text(text, thinking_enabled=thinking_enabled)
+        if not thinking_enabled:
+            return parts.content
+        return _format_qwen_reasoning_history(parts)
+    if parser_id in MISTRAL_REASONING_PARSERS:
+        parts = split_mistral_reasoning_text(text, thinking_enabled=thinking_enabled)
         if not thinking_enabled:
             return parts.content
         return _format_qwen_reasoning_history(parts)
@@ -409,6 +538,13 @@ def split_reasoning_text(
     parser_id = str(parser or "none").lower()
     if parser_id == "gemma4":
         return split_gemma4_reasoning_text(text, thinking_enabled=thinking_enabled)
+    if parser_id in MISTRAL_REASONING_PARSERS:
+        return split_mistral_reasoning_text(
+            text,
+            thinking_enabled=thinking_enabled,
+            prefilled_open=prefilled_open,
+            allow_tool_implicit_close=allow_tool_implicit_close,
+        )
     if parser_id == "qwen4":
         return split_qwen4_reasoning_text(
             text,
@@ -824,6 +960,115 @@ class Gemma4ThinkingContentStreamSplitter(ReasoningContentStreamSplitter):
         )
 
 
+class MistralThinkingContentStreamSplitter(ReasoningContentStreamSplitter):
+    """Incremental stream splitter for Mistral 5 ``[THINK]...[/THINK]`` delimiters.
+
+    Tekken v15 generation prompts do not prefill ``[THINK]`` by default, so the
+    splitter starts in visible content unless ``prefilled_open=True`` is passed,
+    and closes an active thought span on either ``[/THINK]`` (consumed) or
+    ``[TOOL_CALLS]`` (kept in the content/tool channel).
+    """
+
+    def __init__(
+        self,
+        *,
+        thinking_enabled: bool,
+        prefilled_open: bool = False,
+    ) -> None:
+        super().__init__(thinking_enabled=thinking_enabled)
+        self._inside_thinking = bool(prefilled_open)
+        self._in_tool_calls = False
+        self._pending = ""
+
+    def _feed(self, text: str) -> list[tuple[str, str]]:
+        if not text:
+            return []
+        if self._in_tool_calls:
+            return [("content", text)]
+        self._pending += text
+        return self._drain(final=False)
+
+    def _finish(self) -> list[tuple[str, str]]:
+        chunks = self._drain(final=True)
+        self._inside_thinking = False
+        return chunks
+
+    def _drain(self, *, final: bool) -> list[tuple[str, str]]:
+        chunks: list[tuple[str, str]] = []
+        keep = max(
+            len(MISTRAL_THINK_OPEN),
+            len(MISTRAL_THINK_CLOSE),
+            len(MISTRAL_TOOL_CALLS_MARKER),
+        ) - 1
+        while self._pending:
+            if self._in_tool_calls:
+                chunks.append(("content", self._pending))
+                self._pending = ""
+                break
+
+            if self._inside_thinking:
+                close_idx = self._pending.find(MISTRAL_THINK_CLOSE)
+                tool_idx = self._pending.find(MISTRAL_TOOL_CALLS_MARKER)
+                if close_idx >= 0 and (tool_idx < 0 or close_idx <= tool_idx):
+                    seg = _strip_mistral_reasoning_control_markup(self._pending[:close_idx])
+                    if self._thinking_enabled and seg:
+                        chunks.append(("reasoning_content", seg))
+                    self._pending = self._pending[close_idx + len(MISTRAL_THINK_CLOSE) :]
+                    self._inside_thinking = False
+                    continue
+                if tool_idx >= 0:
+                    seg = _strip_mistral_reasoning_control_markup(self._pending[:tool_idx])
+                    if self._thinking_enabled and seg:
+                        chunks.append(("reasoning_content", seg))
+                    tail = self._pending[tool_idx:]
+                    self._pending = ""
+                    self._inside_thinking = False
+                    self._in_tool_calls = True
+                    if tail:
+                        chunks.append(("content", tail))
+                    break
+                emit_len = (
+                    len(self._pending) if final else max(0, len(self._pending) - keep)
+                )
+                if emit_len <= 0:
+                    break
+                seg = _strip_mistral_reasoning_control_markup(self._pending[:emit_len])
+                if self._thinking_enabled and seg:
+                    chunks.append(("reasoning_content", seg))
+                self._pending = self._pending[emit_len:]
+                break
+
+            open_idx = self._pending.find(MISTRAL_THINK_OPEN)
+            tool_idx = self._pending.find(MISTRAL_TOOL_CALLS_MARKER)
+            if tool_idx >= 0 and (open_idx < 0 or tool_idx < open_idx):
+                prefix = _strip_mistral_reasoning_control_markup(self._pending[:tool_idx])
+                tail = self._pending[tool_idx:]
+                self._pending = ""
+                self._in_tool_calls = True
+                combined = prefix + tail
+                if combined:
+                    chunks.append(("content", combined))
+                break
+            if open_idx < 0:
+                emit_len = (
+                    len(self._pending) if final else max(0, len(self._pending) - keep)
+                )
+                if emit_len <= 0:
+                    break
+                seg = _strip_mistral_reasoning_control_markup(self._pending[:emit_len])
+                if seg:
+                    chunks.append(("content", seg))
+                self._pending = self._pending[emit_len:]
+                break
+            seg = _strip_mistral_reasoning_control_markup(self._pending[:open_idx])
+            if seg:
+                chunks.append(("content", seg))
+            self._pending = self._pending[open_idx + len(MISTRAL_THINK_OPEN) :]
+            self._inside_thinking = True
+            self._reentry_count += 1
+        return chunks
+
+
 class ThinkingContentStreamNormalizer(QwenThinkingContentStreamSplitter):
     """Compatibility wrapper returning only text chunks."""
 
@@ -856,6 +1101,10 @@ def stream_splitter_for_parser(
     parser_id = str(parser or "none").lower()
     if parser_id == "gemma4":
         return Gemma4ThinkingContentStreamSplitter(
+            thinking_enabled=thinking_enabled,
+        )
+    if parser_id in MISTRAL_REASONING_PARSERS:
+        return MistralThinkingContentStreamSplitter(
             thinking_enabled=thinking_enabled,
         )
     if parser_id == "qwen4":

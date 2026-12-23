@@ -715,7 +715,10 @@ class MTPLXRuntime:
     model_path: Path
     mtp_enabled: bool
     contract: MTPContract
+    backend_id: str | None = field(default=None, kw_only=True)
+    config: dict[str, Any] | None = field(default=None, kw_only=True)
     dense_verify_default: bool = field(default=False, kw_only=True)
+    compiled_verify_default: bool = field(default=False, kw_only=True)
     dense_round_default: bool = field(default=False, kw_only=True)
     kernel_proofs: Any = field(default=None, kw_only=True, repr=False)
     routed_moe_lane: bool = field(default=False, kw_only=True)
@@ -742,6 +745,10 @@ class MTPLXRuntime:
     diagnostic_counters: dict[str, int] = field(default_factory=dict)
     _forward_ar_supports_emit_logits: bool | None = field(default=None, init=False, repr=False)
     _forward_ar_supports_logits_keep: bool | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.backend_id == "nemochonk":
+            self.compiled_verify_default = True
 
     def _count(self, key: str, amount: int = 1) -> None:
         self.diagnostic_counters[key] = int(self.diagnostic_counters.get(key, 0)) + int(amount)
@@ -801,7 +808,9 @@ class MTPLXRuntime:
         if not self.mtp_enabled and return_hidden:
             raise RuntimeError("return_hidden requires an MTP-patched runtime")
         if input_embeddings is not None and not self.mtp_enabled:
-            raise RuntimeError("vision splice requires the MTP-patched runtime")
+            call_params, _ = _keywords(self.model.__call__)
+            if "input_embeddings" not in call_params:
+                raise RuntimeError("vision splice requires the MTP-patched runtime")
         kwargs = {}
         if hidden_variant is not None:
             kwargs["hidden_variant"] = hidden_variant
@@ -922,6 +931,26 @@ class MTPLXRuntime:
     ):
         text_model = getattr(self.model, "language_model", self.model)
         inner = getattr(text_model, "model", None)
+        call_params, _ = _keywords(self.model.__call__)
+        if "capture_rollback" in call_params:
+            # Families with self-contained O(1) recurrent rollback buffers
+            # (e.g. Mistral 5 Nano GDP + DSA) capture rollback state directly
+            # on their cache entries and unwind via entry.trim(n).
+            self._count("forward_ar_capture_native_rollback_calls")
+            if return_hidden:
+                logits, hidden = self.model(
+                    input_ids,
+                    cache=cache,
+                    return_hidden=True,
+                    capture_rollback=True,
+                )
+                return logits, hidden, {}
+            logits = self.model(
+                input_ids,
+                cache=cache,
+                capture_rollback=True,
+            )
+            return logits, {}
         if not (hasattr(inner, "fa_idx") and hasattr(inner, "ssm_idx")):
             # Uniform full-attention model (e.g. hy_v3): every layer is plain
             # causal attention, so there is no GDN/recurrent state to capture
@@ -1386,6 +1415,20 @@ def load(
         if any((mtp_adapter, merge_mtp_adapter, proj_quant, proj_requant)):
             raise ValueError("Inkling uses its published target and DSpark precision")
         return InklingRuntime(path, mtp=mtp, contract=contract)
+    if _signature.is_nemochonk(config):
+        if any((mtp_adapter, merge_mtp_adapter)):
+            raise ValueError(
+                "Mistral 5 Nano uses its embedded d=3 MTP head or DFlash2 drafter; "
+                "external MTP adapters are not supported"
+            )
+        return _load_nemochonk_runtime(
+            path,
+            config,
+            mtp=mtp,
+            contract=contract,
+            proj_quant=proj_quant,
+            proj_requant=proj_requant,
+        )
     from .a3b_whole_moe import validate_a3b_whole_moe_load_options
 
     validate_a3b_whole_moe_load_options(
@@ -2318,6 +2361,137 @@ def _prism_hadamard_qwen35_model_classes() -> tuple[type, type]:
     return Model, ModelArgs
 
 
+def _nemochonk_model_classes() -> tuple[type, type]:
+    from .models.nemochonk import Model, ModelArgs
+
+    return Model, ModelArgs
+
+
+def _nemochonk_shard_paths(path: Path) -> list[Path]:
+    for index_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        index_path = path / index_name
+        if index_path.is_file():
+            data = json.loads(index_path.read_text(encoding="utf-8"))
+            weight_map = data.get("weight_map") if isinstance(data, dict) else None
+            if isinstance(weight_map, dict) and weight_map:
+                shards = sorted({str(shard) for shard in weight_map.values()})
+                return [path / shard for shard in shards]
+    shards = [
+        candidate
+        for candidate in sorted(path.glob("*.safetensors"))
+        if candidate.is_file() and candidate.name != "ngram-table.safetensors"
+    ]
+    if not shards:
+        raise FileNotFoundError(f"No safetensors shards found under {path}")
+    return shards
+
+
+def _load_nemochonk_runtime(
+    path: Path,
+    config: dict[str, Any],
+    *,
+    mtp: bool = True,
+    contract: MTPContract | None = None,
+    proj_quant: str | None = None,
+    proj_requant: str | None = None,
+) -> MTPLXRuntime:
+    """Load raw official or forged Mistral 5 Nano checkpoints via ``mtplx.models.nemochonk``."""
+    import gc
+    import os as _os
+
+    import mlx.core as mx
+
+    from .models.nemochonk import Model, ModelArgs, _is_vision_weight_key
+
+    tokenizer = _load_tokenizer_resilient(path, config)
+    args = ModelArgs.from_dict(config)
+    model = Model(args)
+
+    shard_paths = _nemochonk_shard_paths(path)
+    raw_weights: dict[str, mx.array] = {}
+    saw_mtp_weights = False
+    for shard_path in shard_paths:
+        if not shard_path.is_file():
+            raise FileNotFoundError(f"Missing Mistral 5 Nano weight shard: {shard_path}")
+        shard_tensors = mx.load(str(shard_path))
+        for key, tensor in shard_tensors.items():
+            if _is_vision_weight_key(key):
+                continue
+            if key.startswith(("mtp_", "mtp.")):
+                saw_mtp_weights = True
+                if not mtp:
+                    continue
+            raw_weights[key] = tensor
+        del shard_tensors
+
+    sanitized = model.sanitize(
+        raw_weights,
+        skip_mtp=not mtp,
+        drop_vision=True,
+    )
+    del raw_weights
+    model.load_weights(list(sanitized.items()), strict=True)
+    del sanitized
+    model.eval()
+    mx.eval(model.parameters())
+    gc.collect()
+
+    proj_quant = proj_quant or _os.environ.get("MTPLX_PROJ_QUANT") or None
+    proj_requant = proj_requant or _os.environ.get("MTPLX_PROJ_REQUANT") or None
+    if proj_quant or proj_requant:
+        from .proj_quant import quantize_projections, requantize_projections
+
+        if proj_quant:
+            quantize_projections(model, proj_quant)
+        if proj_requant:
+            requantize_projections(model, proj_requant)
+
+    mtp_enabled = bool(mtp and model.has_mtp and model.mtp is not None)
+    if mtp and saw_mtp_weights and not mtp_enabled:
+        raise RuntimeError(
+            f"Mistral 5 Nano MTP weights present under {path} failed to bind onto model.mtp"
+        )
+    if mtp_enabled and not validate_mtp_support(model):
+        raise RuntimeError(
+            f"Mistral 5 Nano model under {path} failed MTP contract validation"
+        )
+    # Install Class-B lossless 4-bit draft-only shortlist head (+ exact top-64 rerank)
+    # on large-vocab (262K) Nano checkpoints across Opt-Quality (dense), Opt-Speed
+    # (8-bit H32 rotated), and Bare-Speed (4-bit H32 zero-copy alias) so MTP draft
+    # steps avoid full 262K FP32 projection + argpartition every round.
+    from .memory_plan import resolve_nemochonk_draft_head_layout
+
+    shortlist_layout = resolve_nemochonk_draft_head_layout(
+        config,
+        model=model,
+        mtp_enabled=mtp_enabled,
+        pre_install=True,
+    )
+    if shortlist_layout.shared_shortlist_active:
+        shortlist = model.install_draft_shortlist_head(
+            bits=shortlist_layout.shared_shortlist_bits,
+            group_size=shortlist_layout.shared_shortlist_group_size,
+            shortlist_k=64,
+        )
+        mx.eval(
+            shortlist.shortlist_weight,
+            shortlist.shortlist_scales,
+            shortlist.shortlist_biases,
+        )
+
+    resolved_contract = contract if contract is not None else MTPContract()
+    return MTPLXRuntime(
+        model,
+        tokenizer,
+        path,
+        mtp_enabled,
+        resolved_contract,
+        backend_id="nemochonk",
+        config=dict(config),
+        compiled_verify_default=True,
+    )
+
+
 # model_type -> loader of MTPLX-owned (Model, ModelArgs) classes for
 # architectures the pinned mlx-lm does not implement. A new in-tree
 # architecture (e.g. the Qwen3.8-Flash-Next backend) registers its loader
@@ -2326,6 +2500,11 @@ def _prism_hadamard_qwen35_model_classes() -> tuple[type, type]:
 # geometry-gated special case below because its match is not model_type-keyed.
 _INTREE_MODEL_CLASS_LOADERS: dict[str, Callable[[], tuple[type, type]]] = {
     "deepseek_v4": _deepseek_v4_model_classes,
+    "nemochonk": _nemochonk_model_classes,
+    "nemochonk_text": _nemochonk_model_classes,
+    "nemochonk_mtp": _nemochonk_model_classes,
+    "mistral_large5": _nemochonk_model_classes,
+    "mistral_large5_text": _nemochonk_model_classes,
     "qwen4": _qwen4_exp_model_classes,
     "qwen4_text": _qwen4_exp_model_classes,
     "qwen4_moe": _qwen4_exp_model_classes,
@@ -2350,6 +2529,8 @@ def _model_classes_for_config(config: dict[str, Any]) -> tuple[type, type] | Non
     )
     if loader is not None:
         return loader()
+    if _signature.is_nemochonk(config):
+        return _nemochonk_model_classes()
     if _signature.is_qwen4(config):
         # A hyper-connection trunk under a model_type this table has not
         # seen: its config's contents say which class builds it.
@@ -2739,6 +2920,14 @@ def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:
         assert_ignore_merges_preserved,
         resolve_tokenizer_json_path,
     )
+
+    if (model_path / "tekken.json").is_file() and (
+        _signature.is_nemochonk(config)
+        or resolve_tokenizer_json_path(model_path) is None
+    ):
+        from .tokenizers.tekken_v15 import TekkenV15Tokenizer
+
+        return TekkenV15Tokenizer.from_file(model_path)
 
     tcfg_path = model_path / "tokenizer_config.json"
     skip_auto_tokenizer = False

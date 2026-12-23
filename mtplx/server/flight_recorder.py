@@ -35,6 +35,8 @@ mutations and snapshots share one lock, mirroring InFlightRegistry.
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import queue
 import threading
@@ -46,6 +48,9 @@ from typing import Any, Callable
 
 from mtplx import thermal_pressure
 from mtplx.decode_timing import decode_rate, token_span_rate
+from mtplx.server.flight_history import FlightHistory
+
+_LOG = logging.getLogger(__name__)
 
 _FLIGHT_LOG_MAX_BYTES = 64 * 1024 * 1024
 _FLIGHT_LOG_KEEP_GENERATIONS = 4
@@ -54,6 +59,12 @@ _TAIL_CHARS = 400
 _SAMPLE_INTERVAL_S = 1.0
 _TPS_WINDOW = 48
 _LIVE_FIELDS = (
+    ("generated_tokens", "counter_gen"), ("engine_sample_ts", "engine_sample_ts"),
+    ("lookup_rounds", "lookup_rounds"), ("lookup_accepted_tokens", "lookup_accepted_tokens"),
+    ("native_program_launches", "native_program_launches"),
+    ("native_command_buffers", "native_command_buffers"),
+    ("draft_native_rounds", "draft_native_rounds"),
+    ("verify_native_rounds", "verify_native_rounds"),
     ("accepted_by_depth", "acc"), ("drafted_by_depth", "drf"),
     ("verify_calls", "vc"), ("verify_time_s", "vt"), ("draft_time_s", "dt"),
     ("verify_forward_time_s", "vft"), ("verify_logits_eval_time_s", "vlt"),
@@ -82,7 +93,12 @@ _MEM_INT_KEYS = frozenset(
     "bank_bytes bank_lease_bytes bank_entries bank_lease_entries "
     "v3_active v3_prefill v3_decode v3_waiting v3_postcommit v3_reserved_bytes".split()
 )
-_MEM_ENUM_KEYS = frozenset("engine_path compute_mode gen_mode scheduler_mode kv_layout".split())
+_MEM_ENUM_KEYS = frozenset("engine_path compute_mode gen_mode scheduler_mode kv_layout energy_basis".split())
+_HARDWARE_KEYS = frozenset(
+    "gpu_freq_mhz gpu_active_residency_pct gpu_power_w package_w gpu_cltm_clamped_pct "
+    "gpu_temp_avg_c soc_hotspot_temp_c fan_rpm telemetry_age_s "
+    "gpu_total_j cpu_total_j package_total_j".split()
+)
 
 
 def _safe_label(value: Any) -> str | None:
@@ -92,8 +108,26 @@ def _safe_label(value: Any) -> str | None:
     return text if text and len(text) <= 48 and text.isprintable() and not any(c in text for c in "/\\: ") else None
 
 
+def _finite_number(value: Any) -> bool:
+    return type(value) is int or (isinstance(value, float) and math.isfinite(value))
+
+
 def _as_int(value: Any) -> int | None:
-    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    return int(value) if _finite_number(value) else None
+
+
+def _add_live_fields(sample: dict[str, Any], payload: dict[str, Any]) -> None:
+    # The engine counters can lag stream progress. Keep their own token count and timestamp.
+    for src, dst in _LIVE_FIELDS:
+        value = payload.get(src)
+        if dst in ("acc", "drf"):
+            if isinstance(value, (list, tuple)) and all(type(n) is int for n in value):
+                sample[dst] = value
+        elif dst == "route":
+            if label := _safe_label(value):
+                sample[dst] = label
+        elif _finite_number(value):
+            sample[dst] = round(value, 3) if isinstance(value, float) else value
 
 
 def _put_ints(out: dict[str, Any], obj: Any, mapping: tuple[tuple[str, str], ...]) -> None:
@@ -103,7 +137,7 @@ def _put_ints(out: dict[str, Any], obj: Any, mapping: tuple[tuple[str, str], ...
 
 
 def _sample_memory(state: Any = None) -> dict[str, Any]:
-    """Cheap, non-blocking process/MLX/system/bank/V3 scalar memory read."""
+    """Non-blocking memory and cached hardware readings on the writer thread."""
     out: dict[str, Any] = {}
     with suppress(Exception):
         from mtplx import os_memory
@@ -122,6 +156,16 @@ def _sample_memory(state: Any = None) -> dict[str, Any]:
             _put_ints(out, sm, (("sys_available_bytes", "available_bytes"), ("sys_free_bytes", "free_bytes"), ("sys_compressor_bytes", "compressor_bytes"), ("sys_swap_used_bytes", "swap_used_bytes"), ("sys_wired_bytes", "wired_bytes")))
     if state is None:
         return out
+    with suppress(Exception):
+        snapshot = state.overdrive.flight_telemetry_snapshot()
+        for key in _HARDWARE_KEYS:
+            if _finite_number(value := snapshot.get(key)):
+                out[key] = value
+    with suppress(Exception):
+        energy = state.flight_energy_sample()
+        if energy:
+            out.update(energy_basis=energy["energy_basis"], cpu_total_j=energy["cpu_energy_joules"],
+                       gpu_total_j=energy["gpu_energy_joules"], package_total_j=energy["energy_joules"])
     if (bank := getattr(getattr(state, "sessions", None), "bank", None)) is not None:
         with suppress(Exception):
             if isinstance(raw := getattr(bank, "_entries", None), dict):
@@ -248,12 +292,15 @@ class FlightRecorder:
         self._memory_sampler = memory_sampler if self.enabled else None
         self._memory_interval_s = max(0.01, float(memory_interval_s))
         self._last_memory_s: float | None = None
+        self._energy_baseline: dict[str, Any] | None = None
         self._records: dict[str, FlightRecord] = {}
         self._recent: deque[dict[str, Any]] = deque(maxlen=10)
         self._lock = threading.Lock()
         self._queue: "queue.SimpleQueue[tuple[str, Any] | None]" = queue.SimpleQueue()
         self._writer: threading.Thread | None = None
         self._lines_written = 0
+        self._history = FlightHistory(path) if path else None
+        self._write_errors = {"history": 0, "flight": 0}
 
     # -- writer thread ------------------------------------------------------
 
@@ -291,9 +338,32 @@ class FlightRecorder:
             for k, v in sampled.items():
                 if k in _MEM_INT_KEYS and (iv := _as_int(v)) is not None:
                     event[k] = iv
+                elif k in _HARDWARE_KEYS and _finite_number(v):
+                    event[k] = v
                 elif k in _MEM_ENUM_KEYS and (lbl := _safe_label(v)):
                     event[k] = lbl
+        self._add_interval_power(event)
         return event
+
+    def _add_interval_power(self, event: dict[str, Any]) -> None:
+        """Use aligned device totals, independent of the rate of dashboard refreshes."""
+        prev = self._energy_baseline
+        self._energy_baseline = event if "energy_basis" in event else None
+        if self._energy_baseline is None:
+            return
+        event.pop("gpu_power_w", None)
+        event.pop("package_w", None)
+        if prev is None or prev["energy_basis"] != event["energy_basis"]:
+            return
+        dt = event["ts"] - prev["ts"]
+        if not 0 < dt <= 2.5:
+            return
+        for section, label in (("cpu", "cpu_power_w"), ("gpu", "gpu_power_w"), ("package", "package_w")):
+            key = section + "_total_j"
+            if key in prev and key in event and event[key] > prev[key]:
+                event[label] = round((event[key] - prev[key]) / dt, 3)
+        if "cpu_power_w" not in event:
+            event.pop("package_w", None)
 
     def _ensure_writer(self) -> None:
         if self._writer is not None and self._writer.is_alive():
@@ -307,6 +377,18 @@ class FlightRecorder:
             self._writer.start()
 
     def _writer_loop(self) -> None:
+        try:
+            self._drain()
+        finally:
+            if self._history is not None:
+                self._history.close()
+
+    def _write_failed(self, destination: str, exc: Exception) -> None:
+        self._write_errors[destination] += 1
+        if self._write_errors[destination] == 1:
+            _LOG.warning("Could not write %s telemetry (%s)", destination, type(exc).__name__)
+
+    def _drain(self) -> None:
         while True:
             wait_s = None if (self._memory_sampler is None or not self._records) else (0.0 if self._last_memory_s is None else max(0.0, self._memory_interval_s - (time.monotonic() - self._last_memory_s)))
             batch: list[tuple[str, Any]] = []
@@ -325,7 +407,7 @@ class FlightRecorder:
                         break
                     batch.append(nxt)
             lines: list[dict[str, Any]] = []
-            with suppress(Exception):
+            try:
                 for kind, payload in batch:
                     if kind == "line":
                         lines.append(payload)
@@ -342,6 +424,8 @@ class FlightRecorder:
                     lines.append(mem)
                 if lines:
                     self._append_lines(lines)
+            except Exception as exc:
+                self._write_failed("flight", exc)
             if stop:
                 return
 
@@ -349,6 +433,16 @@ class FlightRecorder:
         path = self.path
         if not path or not events:
             return
+        # Keep the index independent of JSONL rotation. The writer alone
+        # gets the receipt, and only selected metrics may reach the index.
+        try:
+            if self._history is not None:
+                self._history.append(events)
+        except Exception as exc:
+            self._write_failed("history", exc)
+        finally:
+            for event in events:
+                event.pop("_receipt", None)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         try:
             if os.path.getsize(path) >= _FLIGHT_LOG_MAX_BYTES:
@@ -484,12 +578,7 @@ class FlightRecorder:
             }
             depth = record.live_depth
             if depth:
-                for src, dst in _LIVE_FIELDS:
-                    value = depth.get(src)
-                    if value is not None:
-                        sample[dst] = (
-                            round(value, 3) if isinstance(value, float) else value
-                        )
+                _add_live_fields(sample, depth)
             self._emit(sample)
 
     def live_depth_snapshot(self, request_id: str) -> dict[str, Any]:
@@ -523,7 +612,7 @@ class FlightRecorder:
                 return
             record.last_sample_s = now
             record.samples += 1
-            generated = int(payload.get("generated_tokens") or 0)
+            generated = _as_int(payload.get("generated_tokens")) or 0
             sample: dict[str, Any] = {
                 "ev": "s",
                 "ts": time.time(),
@@ -540,10 +629,7 @@ class FlightRecorder:
                 # stall. trace derives its curve from gen deltas regardless.
                 sample["tps"] = round(record.tps_window(), 2)
                 sample["tps_avg"] = round(record.tps_avg(now), 2)
-            for src, dst in _LIVE_FIELDS:
-                value = payload.get(src)
-                if value is not None:
-                    sample[dst] = round(value, 3) if isinstance(value, float) else value
+            _add_live_fields(sample, payload)
             self._emit(sample)
 
         return publish
@@ -620,6 +706,10 @@ class FlightRecorder:
             "cached_tokens",
             "new_prefill_tokens",
             "decode_tok_s",
+            "energy_joules",
+            "joules_per_token",
+            "gpu_joules_per_token",
+            "cpu_joules_per_token",
             "ttft_s",
             # Thermal pressure at completion and the worst level during the
             # request (mtplx.thermal_pressure; cached, never an OS call).
@@ -646,7 +736,7 @@ class FlightRecorder:
             event["text_path"] = dest
             self._ensure_writer()
             self._queue.put(("text", (dest, text)))
-        self._emit(event)
+        self._emit({**event, "_receipt": receipt})
         with self._lock:
             self._recent.appendleft(
                 {k: event[k] for k in event if k not in ("ev",)}
@@ -700,6 +790,7 @@ class FlightRecorder:
             "file": self.path,
             "text_mode": self.text_mode,
             "lines_written": self._lines_written,
+            "write_errors": self._write_errors.copy(),
             "active": active,
             "recent": recent,
         }

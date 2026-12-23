@@ -743,11 +743,148 @@ QWEN4_MOE_SETTINGS: dict[str, ModelTunedSetting] = _block(
 )
 
 
+_EV_PRIORS_NEMOCHONK: dict[str, Any] = {
+    "accept_priors": (0.85, 0.65, 0.45),
+    "baseline_tok_s": 85.0,
+    "draft_cost_ms": 2.2,
+    "verify_extra_cost_ms": 1.2,
+    "margin": 0.08,
+    "min_extra_accept": 0.15,
+    "warmup_cycles": 4,
+    "explore_every": 32,
+    "base_depth": 3,
+    "min_depth": 1,
+}
+_COPY_LANE_NEMOCHONK = dict(_COPY_LANE_27B)
+
+# --- Mistral 5 Nano (nemochonk) ---------------------------------------------
+#
+# 32 GDP H=3 linear-attention layers + 8 DSA FP8 sparse MQA layers (16:1 d=256
+# NoPE, FP8 KV + FP8 H=4 d=128 indexer = 5,280 B/tok trunk) + 28 Shortcut
+# Latent MoE layers (512 MXFP4 experts) + 4 dense FFNs + 1L d=3 MTP.
+NEMOCHONK_SETTINGS: dict[str, ModelTunedSetting] = _block(
+    ModelTunedSetting(
+        key="prefill_chunk_tokens",
+        value=2048,
+        source=INHERITED,
+        receipt=(
+            "Mistral 5 Nano (nemochonk): starts from the shared 2,048 prefill "
+            "chunk width until dedicated release-weight chunk sweeps run"
+        ),
+        env=("MTPLX_PREFILL_CHUNK_SIZE_DENSE", "MTPLX_PREFILL_CHUNK_SIZE_REPAGE"),
+        engine_default=2048,
+    ),
+    ModelTunedSetting(
+        key="prefill_wide_chunk_tokens",
+        value=None,
+        source=INHERITED,
+        receipt=(
+            "Mistral 5 Nano (nemochonk): no wide-chunk sweep recorded yet; "
+            "keeps 2,048 base chunk plan until measured on release weights"
+        ),
+    ),
+    ModelTunedSetting(
+        key="qsa_prefill_compile_rows",
+        value=None,
+        source=DERIVED,
+        receipt="not applicable: Mistral 5 Nano uses 8 DSA FP8 sparse MQA layers, not QSA",
+    ),
+    ModelTunedSetting(
+        key="qsa_prefill_wide_min_context",
+        value=None,
+        source=DERIVED,
+        receipt="not applicable: Mistral 5 Nano uses 8 DSA FP8 sparse MQA layers, not QSA",
+    ),
+    ModelTunedSetting(
+        key="qsa_prefill_score_mb",
+        value=None,
+        source=DERIVED,
+        receipt="not applicable: Mistral 5 Nano uses 8 DSA FP8 sparse MQA layers, not QSA",
+    ),
+    ModelTunedSetting(
+        key="prefill_cleanup_every",
+        value="auto",
+        source=INHERITED,
+        receipt=(
+            "Mistral 5 Nano (nemochonk): inherits auto chunk-cache cleanup "
+            "cadence (every 4 chunks dense, 2 repage) pending release sweep"
+        ),
+        env=("MTPLX_PREFILL_CHUNK_CACHE_CLEANUP_EVERY",),
+        engine_default="auto",
+    ),
+    ModelTunedSetting(
+        key="decode_clear_every",
+        value=1024,
+        source=INHERITED,
+        receipt="Mistral 5 Nano (nemochonk): inherits 1,024-token long-context cache clear cadence",
+        env=("MTPLX_CLEAR_CACHE_EVERY_LONG_CONTEXT",),
+        engine_default=1024,
+    ),
+    ModelTunedSetting(
+        key="decode_clear_context_threshold",
+        value=16384,
+        source=INHERITED,
+        receipt="Mistral 5 Nano (nemochonk): engages long-context decode clear from 16,384 live tokens",
+        env=("MTPLX_CLEAR_CACHE_EVERY_CONTEXT_THRESHOLD",),
+        engine_default=16384,
+    ),
+    ModelTunedSetting(
+        key="kv_bytes_per_token",
+        value=DERIVED,
+        source=DERIVED,
+        receipt=(
+            "8 DSA layers x (1 KV head x 256 x K+V x FP8 + 4x128 FP8 indexer + "
+            "block scales) = 5,280 B/tok trunk (derived from params.json/config.json)"
+        ),
+    ),
+    ModelTunedSetting(
+        key="prewarm_geometry",
+        value=DERIVED,
+        source=DERIVED,
+        receipt="1 KV head, 16 query heads, head dim 256 on 8 DSA layers from params.json/config.json",
+    ),
+    ModelTunedSetting(
+        key="depth_policy_priors",
+        value=_EV_PRIORS_NEMOCHONK,
+        source=FAMILY_OWN,
+        receipt=(
+            "Mistral 5 Nano (nemochonk): built-in d=3 MTP economics (~6.7B active "
+            "params, 2.2 ms sequential draft step, base depth 3)"
+        ),
+    ),
+    ModelTunedSetting(
+        key="copy_lane",
+        value=_COPY_LANE_NEMOCHONK,
+        source=INHERITED,
+        receipt="Mistral 5 Nano (nemochonk): inherits conservative 6-gram context-copy lane parameters pending calibration",
+        env_by_field=_COPY_LANE_ENV,
+        engine_default=_COPY_LANE_27B,
+    ),
+    ModelTunedSetting(
+        key="first_verify_reserve_tokens",
+        value=1024,
+        source=INHERITED,
+        receipt="Mistral 5 Nano (nemochonk): inherits 1,024-token initial verify reserve pending calibration",
+        env=("MTPLX_COMPILED_VERIFY_GROWTH_RESERVE",),
+        engine_default=1024,
+    ),
+    ModelTunedSetting(
+        key="compiled_verify_depths",
+        value=frozenset({1, 2, 3}),
+        source=FAMILY_OWN,
+        receipt=(
+            "Mistral 5 Nano (nemochonk): native d=1..3 MTP verify depths "
+            "(DFlash2 block drafting overrides when active)"
+        ),
+    ),
+)
+
 FAMILY_SETTINGS: dict[str, dict[str, ModelTunedSetting]] = {
     "qwen4": QWEN4_SETTINGS,
     "qwen4_moe": QWEN4_MOE_SETTINGS,
     "qwen4_exp": QWEN4_EXP_SETTINGS,
     "qwen3_8": QWEN3_8_SETTINGS,
+    "nemochonk": NEMOCHONK_SETTINGS,
 }
 
 
@@ -1094,6 +1231,8 @@ ENV_SMODE_MOE_A8_PREFILL: str = "MTPLX_SMODE_MOE_A8_PREFILL"
 ENV_SMODE_QSA_ROT8: str = "MTPLX_SMODE_QSA_ROT8"
 ENV_SMODE_KV_QUANT: str = "MTPLX_SMODE_KV_QUANT"
 ENV_SMODE_HC_VERIFY_Q4: str = "MTPLX_SMODE_HC_VERIFY_Q4"
+ENV_NEMOCHONK_SMODE_DENSE_PACKS: str = "MTPLX_NEMOCHONK_SMODE_DENSE_PACKS"
+ENV_NEMOCHONK_SMODE_Q8_OUTPUT: str = "MTPLX_NEMOCHONK_SMODE_Q8_OUTPUT"
 
 _SMODE_FALSY = frozenset({"0", "false", "no", "off", "disabled", "none"})
 _SMODE_LOSSLESS_MODES = frozenset({"", "lossless", "none", "0", "off", "false"})
@@ -1101,6 +1240,8 @@ _FLASH_NEXT_FAMILIES = frozenset({"qwen4_exp", "qwen4_exp_text"})
 _QWEN4_FAMILIES = frozenset(
     {"qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"}
 )
+_NEMOCHONK_FAMILIES = frozenset({"nemochonk", "nemochonk_text", "mistral_large5", "mistral_large5_text"})
+_NEMOCHONK_DENSE_PACK_MODES = frozenset({"q4", "nvfp4"})
 _MOE_A8_FAMILIES = frozenset(
     {"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen3_5_moe"}
 )
@@ -1110,6 +1251,65 @@ _DENSE_BATCHED_QSA_ROUTES = frozenset(
     {"batch", "batched", "batched_qsa", "dense_batch", "concurrent", "multi_lane"}
 )
 _FIXED_M4_SOLO_ROUTES = frozenset({"fixed_m4_solo", "fixed_m4"})
+
+
+def nemochonk_smode_levers(
+    *,
+    compute_mode: Any | None = "smode_std",
+    capabilities: Iterable[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Resolve Mistral 5 Nano's own opt-in S-Mode levers (strictly OFF in Lossless).
+
+    Unlike Qwen4, Nano's 8 DSA trunk layers ALREADY store KV and indexer keys
+    in native FP8 (5,280 B/tok trunk), so ``qsa_kv_int8`` is always skipped
+    (0 B savings, negative Net Value). Instead, Nano's S-Mode unlocks:
+    - dense-trunk Q4 / NVFP4 verify packs (GDP + DSA + shared + dense + latent),
+    - Q8 ``output.weight`` overlay (262K vocab head),
+    - full-vocabulary Q4 verify on the rotated Bare-Speed head, without repacking,
+    - M5 NAX dense W4A8 prefill (when ``TENSOR_UNIT_GPU`` is present).
+    GDP Householder recurrent state remains FP32 (never compressed to BF16).
+    """
+    if not _is_smode(compute_mode):
+        return {
+            "enabled": False,
+            "qsa_kv_int8": False,
+            "dense_trunk_verify_packs": None,
+            "q8_output_weight": False,
+            "verify_affine_head": False,
+            "nax_dense_w4a8_prefill": False,
+            "gdp_state_dtype": "float32",
+        }
+    source = os.environ if env is None else env
+    have = frozenset(str(item) for item in capabilities)
+
+    raw_dense = str(source.get(ENV_NEMOCHONK_SMODE_DENSE_PACKS) or "").strip().lower()
+    if raw_dense in _SMODE_FALSY:
+        dense_packs: str | None = None
+    elif raw_dense in _NEMOCHONK_DENSE_PACK_MODES:
+        dense_packs = raw_dense
+    elif raw_dense in {"1", "true", "yes", "on", ""}:
+        dense_packs = "nvfp4"
+    else:
+        dense_packs = "nvfp4"
+
+    q8_output = not _env_explicit_off(source, ENV_NEMOCHONK_SMODE_Q8_OUTPUT)
+    nax_w4a8 = (
+        TENSOR_UNIT_GPU in have
+        and smode_dense_w4a8_enabled(compute_mode=compute_mode, env=source)
+    )
+    return {
+        "enabled": True,
+        "qsa_kv_int8": False,
+        "dense_trunk_verify_packs": dense_packs,
+        "q8_output_weight": q8_output,
+        "verify_affine_head": (
+            TENSOR_UNIT_GPU in have and q8_output
+            and not _env_explicit_off(source, "MTPLX_NAX_VERIFY_QMM")
+        ),
+        "nax_dense_w4a8_prefill": nax_w4a8,
+        "gdp_state_dtype": "float32",
+    }
 
 
 def smode_kv_quant_explicit_off(
@@ -1262,6 +1462,33 @@ def smode_env_stamp(
     have = frozenset(str(item) for item in capabilities)
     fam = str(family or "")
     stamp: dict[str, str] = {}
+
+    # Mistral 5 Nano (nemochonk) owns its own opt-in S-Mode levers:
+    # - Skip qsa_kv_int8 / qsa_rot8 (8 DSA trunk layers are already native FP8).
+    # - Enable dense-trunk Q4/NVFP4 verify packs + Q8 output.weight + M5 NAX W4A8 prefill.
+    # - Keep Lossless 100% default (early-return {} above when not S-Mode).
+    if fam.strip().lower() in _NEMOCHONK_FAMILIES:
+        levers = nemochonk_smode_levers(
+            compute_mode=compute_mode,
+            capabilities=have,
+            env=source,
+        )
+        if levers["dense_trunk_verify_packs"] is not None:
+            stamp[ENV_NEMOCHONK_SMODE_DENSE_PACKS] = str(levers["dense_trunk_verify_packs"])
+        else:
+            stamp[ENV_NEMOCHONK_SMODE_DENSE_PACKS] = "0"
+        stamp[ENV_NEMOCHONK_SMODE_Q8_OUTPUT] = "1" if levers["q8_output_weight"] else "0"
+        if levers["nax_dense_w4a8_prefill"]:
+            stamp[ENV_SMODE_DENSE_W4A8] = "1"
+            stamp["MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX"] = "1"
+            if not str(source.get("MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN") or "").strip():
+                stamp["MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN"] = "2048"
+        if TENSOR_UNIT_GPU in have:
+            if not str(source.get("MTPLX_NAX_VERIFY_MIN_ROWS") or "").strip():
+                stamp["MTPLX_NAX_VERIFY_MIN_ROWS"] = "2"
+            if not str(source.get("MTPLX_NAX_VERIFY_MAX_ROWS") or "").strip():
+                stamp["MTPLX_NAX_VERIFY_MAX_ROWS"] = "16"
+        return stamp
 
     attn_q = _normalize_attention_quant(
         attention_quant if attention_quant is not None else source.get("MTPLX_ATTENTION_QUANT")
