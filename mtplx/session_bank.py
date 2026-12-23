@@ -3953,11 +3953,24 @@ class SessionBank:
         return sum(writes.values()) + (0 if self.page_pools is None else self.page_pools.spare_page_bytes())
 
     def _give_pages_back(self) -> None:
-        """Chats went because memory is short. What one of them had in its group's page pool goes back to the
-        Mac only when that pool shrinks."""
+        """Memory is short, and chats went for it. What one of them had in its group's page pool goes back to the
+        Mac only when that pool shrinks. Never for a chat that went for another reason: the group would move its
+        pages at every turn, and again when the next agent comes."""
 
         if self.page_pools is not None:
             self.page_pools.give_pages_back()
+
+    def _written_and_gone(self, entry: SessionBankEntry, *, keep_logits: bool = False) -> None:
+        """The write of a chat that left the store is over. Most were only replaced by their next turn; the pages
+        go back at once if the engine is over its plan with everything counted, and else in their own time."""
+
+        entry.release_evicted_payload(keep_logits=keep_logits)
+        try:
+            short = self.dynamic_ceiling_fn is not None and self.total_nbytes > int(self.dynamic_ceiling_fn())
+        except Exception:
+            short = False  # ``effective_max_bytes`` counts the failure
+        if short:
+            self._give_pages_back()
 
     def touch_sessions(self, session_ids: Any) -> None:
         """Re-stamp the active pin for in-flight sessions.
@@ -10593,8 +10606,7 @@ class SessionBank:
             error = f"{type(exc).__name__}: {exc}"
         finally:
             if not rescheduled:
-                view.release_evicted_payload()
-                self._give_pages_back()
+                self._written_and_gone(view)
         if stored:
             view.cold_encode_completed_at = time.monotonic()
             stored = self.entry_is_durable(view)
@@ -10619,7 +10631,7 @@ class SessionBank:
         return stored
 
     def _evict_if_needed(self, *, protected_tokens: tuple[int, ...] | None = None) -> None:
-        freed_live_ref_bytes = 0
+        freed_live_ref_bytes, memory_short = 0, False
 
         def _write_out_live_ref_before_evict(
             target_entry: SessionBankEntry, evict_reason: str
@@ -10649,7 +10661,14 @@ class SessionBank:
                 candidates = list(self._entries.values())
                 if len(self._entries) > self.max_entries:
                     reason = CacheMissReason.EVICTED.value
-                elif self.total_nbytes > self.effective_max_bytes():
+                elif self.total_nbytes > (limit := self.effective_max_bytes()):
+                    if limit < int(self.max_bytes) and self.page_pools is not None:
+                        # The Mac's memory sets the limit. Pages the groups can spare go before any chat does, and
+                        # those of a chat that goes count as gone from here on.
+                        self.page_pools.ask_pages_back()
+                        if not memory_short:
+                            memory_short = True
+                            continue
                     reason = CacheMissReason.EVICTED.value
                 elif session_over_budget:
                     reason = CacheMissReason.EVICTED.value
@@ -10753,10 +10772,8 @@ class SessionBank:
                 if victim.live_ref_only and victim.cache_ref is not None:
                     freed_live_ref_bytes += int(victim.held_nbytes)
                 self._evict_entry(victim, reason=reason)
-                if self.page_pools is not None:
-                    self.page_pools.ask_pages_back()  # they count as gone from here on
         finally:
-            if freed_live_ref_bytes:
+            if memory_short:
                 self._give_pages_back()
             _clear_mlx_cache_after_lease_eviction(freed_live_ref_bytes)
 
@@ -12121,8 +12138,7 @@ class SessionBank:
         if deferred is not None:
             deferred_entry, keep_logits = deferred
             if self._entries.get(deferred_entry.token_ids) is not deferred_entry:
-                deferred_entry.release_evicted_payload(keep_logits=keep_logits)
-                self._give_pages_back()
+                self._written_and_gone(deferred_entry, keep_logits=keep_logits)
 
     def _cancel_queued_persistence(self, released: set[int]) -> tuple[int, set[str]]:
         """Cancel the pending persistence jobs filed for released entries.

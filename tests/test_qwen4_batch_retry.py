@@ -266,10 +266,10 @@ def test_partial_trunk_restore_keeps_shifted_draft_without_unusable_retry():
         assert "prompt_boundary_logits" not in state.extra
 
 
-@pytest.mark.parametrize("ssd", [False, True])
-def test_one_saved_chat_goes_when_one_is_enough(ssd, monkeypatch, tmp_path):
-    """The store trims itself by what the engine holds beside it. A chat that lives in the group's pages gives them
-    back only when the pool shrinks, and until then the ceiling saw the others as too many as well."""
+@contextmanager
+def _three_saved_beside_a_writer(monkeypatch, tmp_path, ssd):
+    """Four agents wrote together. Three have ended and are saved in the group's pages, and the first writes on.
+    ``jobs`` are the SSD writes, which wait for a quiet moment."""
 
     monkeypatch.setattr(server, "_commit_prompt_prefix_for_request", lambda *_a, **_k: False)
     with _stream() as (driver, bank, prefill, _ids, _):
@@ -293,6 +293,37 @@ def test_one_saved_chat_goes_when_one_is_enough(ssd, monkeypatch, tmp_path):
                 policy_fingerprint="policy", prompt_vision_splice=None,
             )["stored"]
         del slot, st
+        yield driver, bank, prefill, prompts, jobs
+
+
+@pytest.mark.parametrize("ssd", [False, True])
+def test_a_chat_that_goes_on_a_roomy_mac_moves_nobodys_pages(ssd, monkeypatch, tmp_path):
+    """Only a lack of memory asks the group for its pages at once. A store that is full by number drops a chat at
+    every turn, and the write of a chat to the SSD often ends when its next turn has replaced it."""
+
+    with _three_saved_beside_a_writer(monkeypatch, tmp_path, ssd) as (driver, bank, _prefill, _prompts, jobs):
+        pool, bank.dynamic_ceiling_fn = driver._active_cache[0], lambda: 1 << 40
+        pages, bank.max_entries = pool.pool_cap, 2
+        bank._evict_if_needed()
+        assert sorted(e.session_id for e in bank._entries.values()) == ["chat3", "chat4"]
+        for job in jobs:
+            job()
+        driver._trim_pools()
+        assert pool.pool_cap == pages and not driver._pages_asked
+        # Then memory does get short, by less than the pages that chat left behind: they go, and nobody else does.
+        gc.collect()
+        plan = mx.get_active_memory() - pool.spare_nbytes(tight=True) // 2
+        bank.dynamic_ceiling_fn = lambda: bank.total_nbytes + plan - mx.get_active_memory()
+        bank._evict_if_needed()
+        assert len(bank._entries) == 2 and pool.pool_cap < pages and mx.get_active_memory() <= plan
+
+
+@pytest.mark.parametrize("ssd", [False, True])
+def test_one_saved_chat_goes_when_one_is_enough(ssd, monkeypatch, tmp_path):
+    """The store trims itself by what the engine holds beside it. A chat that lives in the group's pages gives them
+    back only when the pool shrinks, and until then the ceiling saw the others as too many as well."""
+
+    with _three_saved_beside_a_writer(monkeypatch, tmp_path, ssd) as (driver, bank, prefill, prompts, jobs):
         entries = {e.session_id: e for e in bank._entries.values()}
         assert len(entries) == 3 and all(isinstance(e.cache_ref[0], HeldQSACache) for e in entries.values())
         want = {s: [a + 0 for a in entries[f"chat{s}"].cache_ref[0].lend().state_for_writing()[:2]] for s in (2, 3, 4)}
