@@ -7,9 +7,13 @@ an encode that remembers nothing, over both real tokenizer implementations.
 
 from __future__ import annotations
 
+import random
+from types import SimpleNamespace
+
 import pytest
 
 from mtplx.chat_encode_cache import GLOBAL_CHAT_SEGMENT_MEMO, PieceMemo, clear_piece_memos, remembering
+from mtplx.server import openai as oa
 from mtplx.tokenizers import qwen4_encoder as q4
 from mtplx.tokenizers import tekken_v15
 from tests.test_qwen4_day0_matrix import _build_qwen4_rust_tokenizer
@@ -158,3 +162,45 @@ def test_what_is_handed_out_is_the_callers_own():
         ids = encode(text)
         assert ids == [100]
         ids.append(7)
+
+
+@pytest.mark.parametrize("family", ["qwen4", "nano"])
+def test_a_stream_reads_the_same_turn_by_turn(family):
+    """Any ids at all: turns cut inside a character, an empty turn, an open end."""
+    if family == "qwen4":
+        class Wrapped:  # as the served tokenizer holds the Rust one
+            _tokenizer = _build_qwen4_rust_tokenizer()
+
+            def decode(self, ids, **_kwargs):
+                return self._tokenizer.decode(list(ids), skip_special_tokens=False)
+
+        decoders = pytest.importorskip("tokenizers.decoders")
+        Wrapped._tokenizer.decoder = decoders.ByteLevel()  # as in every Qwen pack
+        tokenizer = Wrapped()
+        close = tokenizer._tokenizer.token_to_id("<|im_end|>")
+        words = tokenizer._tokenizer.encode("na\u00efve \u65e5\u672c \U0001f44d\U0001f3fd line\n<think> ok").ids
+    else:
+        tokenizer = tekken_v15.TekkenV15Tokenizer.from_dict(tekken_v15.build_minimal_tekken_v15_dict())
+        close = tokenizer.eos_token_id
+        words = [tekken_v15.TOK_THINK_OPEN] + tokenizer.encode_plain("na\u00efve \u65e5\u672c \U0001f44d\U0001f3fd line\n")
+    state = SimpleNamespace(runtime=SimpleNamespace(tokenizer=tokenizer), args=SimpleNamespace(), vision_spec=None)
+    memo = oa._turn_text_memo(tokenizer)
+    assert memo is not None and memo is oa._turn_text_memo(tokenizer)
+    rng, stream = random.Random(3), []
+    for _step in range(60):
+        stream += [rng.choice(words) for _ in range(rng.randrange(12))] + [close] * rng.randrange(3)
+        assert oa._committed_stream_text(state, tuple(stream)) == tokenizer.decode(list(stream))
+    assert len(memo._turns) > 10 and memo._tokens == sum(map(len, memo._turns))
+    assert memo.clear() > 10 and memo._tokens == 0
+
+
+def test_a_decoder_that_looks_across_tokens_reads_the_stream_whole():
+    class Joined:
+        eos_token_id = 1
+
+        def decode(self, ids, **_kwargs):
+            return " ".join(map(str, ids))
+
+    state = SimpleNamespace(runtime=SimpleNamespace(tokenizer=Joined()), args=SimpleNamespace(), vision_spec=None)
+    assert oa._turn_text_memo(state.runtime.tokenizer) is None
+    assert oa._committed_stream_text(state, (5, 1, 6, 1)) == "5 1 6 1"

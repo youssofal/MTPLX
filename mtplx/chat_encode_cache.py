@@ -328,7 +328,65 @@ class PieceMemo:
             return cleared
 
 
-_PIECE_MEMOS: "weakref.WeakSet[PieceMemo]" = weakref.WeakSet()
+class TurnTextMemo:
+    """The text of a conversation's ids, every finished turn decoded once.
+
+    A session's committed ids grow at their end, and all of their text is
+    read before a turn's first token and again twice after its answer: 18 ms
+    a time at 120K tokens. Where decoding joins each token's own bytes (byte
+    level BPE), the text after a turn's closing token does not depend on what
+    stands before it, so a conversation's text is its turns' texts one after
+    another. The ids themselves are the key, so nothing can be mistaken.
+    """
+
+    MAX_TOKENS = 1 << 20
+
+    def __init__(self, close_id: int) -> None:
+        self._close_id = int(close_id)
+        self._lock = threading.Lock()
+        self._turns: OrderedDict[tuple[int, ...], str] = OrderedDict()
+        self._tokens = 0
+        _PIECE_MEMOS.add(self)
+
+    def text(self, ids: list[int] | tuple[int, ...], decode: Callable[[Any], str]) -> str:
+        parts: list[str] = []
+        start = 0
+        while True:
+            try:
+                end = ids.index(self._close_id, start) + 1
+            except ValueError:
+                break
+            parts.append(self._turn(tuple(ids[start:end]), decode))
+            start = end
+        if start < len(ids):
+            parts.append(decode(ids[start:]))
+        return "".join(parts)
+
+    def _turn(self, turn: tuple[int, ...], decode: Callable[[Any], str]) -> str:
+        with self._lock:
+            text = self._turns.get(turn)
+            if text is not None:
+                self._turns.move_to_end(turn)
+                return text
+        text = decode(turn)
+        with self._lock:
+            if turn not in self._turns:
+                self._tokens += len(turn)
+            self._turns[turn] = text
+            while self._tokens > self.MAX_TOKENS and len(self._turns) > 1:
+                dropped, _ = self._turns.popitem(last=False)
+                self._tokens -= len(dropped)
+        return text
+
+    def clear(self) -> int:
+        with self._lock:
+            cleared = len(self._turns)
+            self._turns.clear()
+            self._tokens = 0
+            return cleared
+
+
+_PIECE_MEMOS: "weakref.WeakSet[PieceMemo | TurnTextMemo]" = weakref.WeakSet()
 
 
 def clear_piece_memos() -> int:
