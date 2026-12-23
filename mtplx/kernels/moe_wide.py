@@ -4,8 +4,10 @@ One launch ranks the rows' experts and groups the picks by expert, whatever the 
 The products over the live experts are ``moe_staged_nax``'s. The shared expert, which every row takes,
 runs beside them instead of before them.
 
-Class C: those products round differently from the exact ones. Against a 32-bit reference both are equally
-close (4-bit experts, 16 agents, 8,192 tokens: mean divergence 0.0244 nats, exact step 0.0247).
+Class C: those products round differently from the exact ones. The class's own bound against the exact kernels
+(0.002 nats, 98.5% the same first choice) is not met: over 830 prompt tokens 94.9% of the first choices agree.
+What is shown is that the products are no further from a 32-bit reference than the exact ones: mean divergence
+0.0244 nats against 0.0247 (4-bit experts, 16 agents, 8,192 tokens). 8-bit experts have no such score.
 """
 
 from __future__ import annotations
@@ -107,9 +109,9 @@ def forward(block, x, hyper=None, inject=None):
     # The router alone holds up the experts. The shared expert runs beside them.
     if p.routed_h32:
         logits, shared_logits, rows = mg.route_logits_prerotate(
-            flat, triple(block.gate), triple(gate), experts.gu_hadamard_in_signs, packing=p, geom=geom)
+            flat, triple(block.gate), triple(gate), experts.gu_hadamard_in_signs, packing=p, geom=geom, any_rows=True)
     else:
-        logits, shared_logits = mg.route_logits(flat, triple(block.gate), triple(gate), packing=p, geom=geom)
+        logits, shared_logits = mg.route_logits(flat, triple(block.gate), triple(gate), packing=p, geom=geom, any_rows=True)
     shared_h = mg._shared_glu_epilogue(dense(flat, (shared.gu_weight, shared.gu_scales, shared.gu_biases)), mg.silu_table(dtype))
     shared_y = dense(shared_h, triple(shared.down_proj))
 
@@ -169,9 +171,10 @@ def _first_rows(block):
 
 
 def _check(block):
-    """Whether the step equals the exact one here, at one or two rows an expert and at many."""
+    """Whether the step equals the exact one here, at one or two rows an expert and at many. These three widths
+    build every kernel of ours that any group will launch."""
     dtype, h = mg._stream_dtype_of(block), int(mg.geometry_of(block).hidden)
-    for m in (8, 40):
+    for m in (8, 12, 40):
         x = _sample(block, m, h, dtype)
         error = mg._lut4_outputs_close(mg.forward(block, x, context=launch_cuts.COMPILED, allow_staged_nax=False), forward(block, x), dtype)
         if error is not None:
