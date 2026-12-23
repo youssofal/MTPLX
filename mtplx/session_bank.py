@@ -10153,6 +10153,9 @@ class SessionBank:
             size = entry.prefix_len
             if entry is head or size >= head.prefix_len or entry.rows is head.rows:
                 continue
+            # A prompt being answered keeps its buffers: its next step writes into them.
+            if not entry.at_rest:
+                continue
             # Two states on one buffer are prefixes of one history, so the
             # longer one's comparison answers for the shorter.
             if id(entry.rows) not in same_history:
