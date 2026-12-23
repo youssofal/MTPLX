@@ -212,6 +212,7 @@ def judge(row: dict) -> dict:
         have = number(row.get(total))
         out[part] = [int(have - number(row.get(native))), int(have)]
     out["reasons"] = {k: int(v) for k, v in (row.get("decline_counters") or {}).items() if number(v)}
+    out["unreported"] = [] if row.get("prefill_total_steps") is not None else ["prompt"]  # a stopped answer's row
     out["ok"] = not out["reasons"] and not any(out[p][0] for p in ("prompt", "draft", "check", "plain"))
     return out
 
@@ -247,7 +248,7 @@ def report(rows: list[dict], steps: list[dict]) -> tuple[list[dict], int]:
                       "pressure": row.get("thermal_pressure"), **verdict})
     print(f"{'step':22}{'prompt':>8}{'reused':>8}{'out':>6}{'tok/s':>7}{'gap ms':>8}   uncompiled of all: prompt, draft, check, plain")
     for r in table:
-        parts = "  ".join(f"{r[p][0]}/{r[p][1]}" for p in ("prompt", "draft", "check", "plain"))
+        parts = "  ".join("?" if p in r["unreported"] else f"{r[p][0]}/{r[p][1]}" for p in ("prompt", "draft", "check", "plain"))
         print(f"{r['step']:22}{r['prompt_tokens'] or 0:>8}{r['reused'] or 0:>8}{r['out'] or 0:>6}{r['tok_s']:>7}{r['gap_ms'] or 0:>8}   {parts}"
               + ("" if r["ok"] else "   " + ", ".join(f"{k}={v}" for k, v in sorted(r["reasons"].items()))))
     return table, bad
