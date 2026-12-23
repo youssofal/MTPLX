@@ -41,6 +41,48 @@ final class ModelPickerOverlayTests: XCTestCase {
         XCTAssertFalse(row.canRemoveFromPicker)
     }
 
+    /// The first list after an install or an update: a model whose folder
+    /// is there, and which the last run did not know, is neither called
+    /// installed nor offered as a download. It says "Checking" until the
+    /// checked list, which reads the pack, says which it is.
+    func testAFirstListCallsAFolderNobodyHasVerifiedChecking() throws {
+        let directory = temporaryDirectory().appendingPathComponent("not-yet-verified", isDirectory: true)
+        try makeCompleteModelFolder(at: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let option = MTPLXModelOption(
+            id: "custom-unverified",
+            displayName: "Unverified Custom",
+            shortName: "Unverified Custom",
+            detail: "Test model",
+            hfModelID: "Foo/Unverified",
+            localCandidates: [directory.path]
+        )
+        let absent = MTPLXModelOption(
+            id: "custom-absent",
+            displayName: "Absent Custom",
+            shortName: "Absent Custom",
+            detail: "Test model",
+            hfModelID: "Foo/Absent",
+            localCandidates: [directory.path + "-absent"]
+        )
+        func row(_ option: MTPLXModelOption, guessing: Bool) -> ModelPickerPreparedOption {
+            PackCheckMemo.$guessing.withValue(guessing) {
+                ModelPickerPreparedOption(option: option, currentModel: "Other/Model", customModels: [option])
+            }
+        }
+
+        let first = row(option, guessing: true)
+        XCTAssertFalse(first.isInstalled)
+        XCTAssertTrue(first.checking)
+        XCTAssertNil(first.localIntegrityReport)
+        XCTAssertFalse(row(absent, guessing: true).checking, "no folder: a download, as ever")
+
+        let checked = row(option, guessing: false)
+        XCTAssertTrue(checked.isInstalled)
+        XCTAssertFalse(checked.checking)
+        XCTAssertNotEqual(first, checked, "the checked row takes the guessed row's place")
+    }
+
     func testOfficialModelCannotBeRemoved() throws {
         let option = try XCTUnwrap(MTPLXModelOption.officialCatalog.first)
         let row = ModelPickerPreparedOption(
