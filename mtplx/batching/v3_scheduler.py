@@ -121,6 +121,8 @@ _READ_PER_ROUND: float = 0.75
 #: Widest chunk read beside writers. A short prompt that arrives waits for the chunk in flight.
 _READ_BESIDE_WRITERS_TOKENS: int = 2048
 _MIN_READ_TOKENS: int = 256
+#: A pause only falls between layers, and an attention layer costs this much more than the average one.
+_SLOW_LAYER: float = 1.6
 #: Prompt tokens per second and GPU cores it was seen on, until this Mac has read its first chunk.
 _READ_RATE_PRIOR: dict[ChipTier, tuple[float, float]] = {
     ChipTier.M5_NAX: (3200.0, 40.0),
@@ -4148,12 +4150,16 @@ class V3ContinuousScheduler:
         budget, and the width that reads fastest stays affordable at any depth.
         """
         full = self.config.prefill_chunk_tokens
+        profile = self.config.device_profile
         if not writers:
-            return self.config.device_profile.prefill_chunk_tokens_for_context(
-                0, kv_len=kv_len, requested_chunk_cap=full
-            )
+            alone = profile.prefill_chunk_tokens_for_context(0, kv_len=kv_len, requested_chunk_cap=full)
+            # An M5 reads this width at any depth, so a long prompt never reads narrower for being alone.
+            return max(alone, min(full, _READ_BESIDE_WRITERS_TOKENS)) if profile.chip_tier == ChipTier.M5_NAX else alone
         layers = max(1, int(getattr(self.hooks, "prompt_layers", 1) or 1))
-        fit = int(self.read_budget_s() * layers / self._read_s_per_token_locked())
+        run_s = self.read_budget_s()
+        if layers > 1:
+            run_s += self._read_since_round_s  # its later pauses are whole ones
+        fit = int(run_s * layers / (_SLOW_LAYER * self._read_s_per_token_locked()))
         return max(min(_MIN_READ_TOKENS, full), min(full, _READ_BESIDE_WRITERS_TOKENS, fit // 64 * 64))
 
     def _plan_read_tokens_locked(self, slot: V3Slot, *, writers: bool) -> int:

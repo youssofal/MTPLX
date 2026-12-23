@@ -460,9 +460,9 @@ def test_fairness_fifo_32k_128k_drr_fast_track_cancel_depth_and_donor_preservati
     s2.step()
     assert sht.prompt_tokens_done > 0 and lng.prompt_tokens_done == lng_done
 
-    # 2. Idle dual 32K (x=9) and dual 128K (x=96) preserve full-width DRR on positive ticks,
+    # 2. Idle dual 32K (x=9) and dual 128K (x=56, 2,048 tokens or wider at any depth) preserve full-width DRR on positive ticks,
     #    then adapt y's chunks once x starts decoding so x's decode pause stays tightly bounded.
-    for prompt_len, expected_x, min_y, max_pause in ((32_765, 9, 36, 0.30), (131_069, 96, 97, 0.70)):
+    for prompt_len, expected_x, min_y, max_pause in ((32_765, 9, 36, 0.30), (131_069, 56, 57, 0.70)):
         c3 = _TickingClock(tick_s=0.0002)
         h3 = _TimedHooks(c3)
         s3 = _make_sched(c3, h3, pc=4096)
