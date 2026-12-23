@@ -7932,8 +7932,11 @@ def _stable_pool_cap(needed: int, *, native_bucketed: bool = False) -> int:
     return cap
 
 
-def _bucket_max_pages(needed: int, *, min_bucket: int = 16) -> int:
-    """Geometrically bucket paged page_table width (16, 32, 64, 128, ...)."""
+def _bucket_max_pages(needed: int, *, min_bucket: int = 64) -> int:
+    """Width of a group's page table: 64 pages (16K tokens), then 128, 256 and so on.
+
+    Every width is another compiled round. Scoring 64 pages of blocks costs a
+    short group nothing it could notice."""
     n = max(1, int(needed))
     cap = max(1, int(min_bucket))
     while cap < n:
@@ -8150,6 +8153,17 @@ class PagedBatchedQSACache(BatchedQSACache):
         )
         return self.page_table_array(min_pages=min_p, pad_batch=pad_batch, pad_pids=pad_pids)
 
+    def repeat_first_page(self, times: int) -> None:
+        """Make every slot ``times`` pages longer by naming its first page again: the page table
+        and the offsets of a long chat without its memory (``batching/group_rehearsal.py``)."""
+
+        for slot, pages in enumerate(self._slot_pages):
+            pages[:0] = pages[:1] * times
+            self._page_refcounts[pages[0]] += times
+            self.offsets[slot] += times * self.page_size
+            self.pooled_lens[slot] = self.offsets[slot] // self.ratio
+        self._invalidate_page_table()
+
     def _grow_pool(self, needed_pages: int, *, exact: bool = False) -> None:
         need = max(1, int(needed_pages))
         if need <= self._pool_cap:
@@ -8251,6 +8265,14 @@ class PagedBatchedQSACache(BatchedQSACache):
                 del self._shared_key_to_pid[old_key]
                 self._shared_key_to_page.pop(old_key, None)
             self._free_pages.append(pid)
+
+    def release_slot(self, slot_idx: int) -> None:
+        """Give a slot's pages back once its rows are copied out. It stays in the batch, empty."""
+        for pid in self._slot_pages[slot_idx]:
+            self._release_page_ref(pid)
+        self._slot_pages[slot_idx] = []
+        self.offsets[slot_idx] = self.pooled_lens[slot_idx] = 0
+        self._invalidate_page_table()
 
     def _copy_page_contents(self, src_pid: int, dst_pid: int) -> None:
         if self.k_pages is not None:
@@ -8899,6 +8921,11 @@ class PagedBatchedQSACache(BatchedQSACache):
             if buf is not None:
                 total += buf.nbytes
         return total
+
+    def slot_bank_nbytes(self, slot_idx: int) -> int:
+        """Bytes of the bank ``extract_slot`` gives a slot."""
+        pages = bank_rows(self.offsets[slot_idx]) // self.page_size
+        return int(self.nbytes) * pages // max(1, int(self._pool_cap))
 
     @property
     def live_nbytes(self) -> int:
@@ -16245,34 +16272,35 @@ class DecoderLayer(nn.Module):
         mixed, hyper, inject = self.mlp_hyper_connection(
             hyper, pending=(block_out, inject)
         )
-        if getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
-            rows = int(mixed.size // mixed.shape[-1])
-            if 1 <= rows <= 64:
-                from mtplx.kernels import moe_grouped_verify
-
-                if moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
-                    down_mode = getattr(
-                        self.mlp, "_mtplx_moe_grouped_down_mode", "auto"
-                    )
-                    if defer_combine:
-                        block_out = moe_grouped_verify.forward(
-                            self.mlp,
-                            mixed,
-                            down_mode=down_mode,
-                        )
-                        return hyper, (block_out, inject)
-                    return moe_grouped_verify.forward(
-                        self.mlp,
-                        mixed,
-                        hyper,
-                        inject,
-                        down_mode=down_mode,
-                    )
+        served = self._grouped_experts(mixed, hyper, inject, defer_combine, streams=mixed.shape[0])
+        if served is not None:
+            return served
         block_out = self.mlp(mixed)
         if defer_combine:
             return hyper, (block_out, inject)
         hidden = _hyper_residual_write(hyper, block_out, inject)
         return hidden
+
+    def _grouped_experts(self, mixed, hyper, inject, defer_combine: bool, *, streams: int):
+        """The expert block for a group of rows on its own kernels, or None where they do not serve.
+
+        One stream keeps the bit-exact step up to 16 rows. The matrix unit's rounding (inside our bound)
+        starts there for several streams, and above 16 rows for everyone.
+        """
+        from mtplx.kernels import moe_grouped_verify, moe_wide
+
+        rows = int(mixed.size // mixed.shape[-1])
+        how = {}
+        if (streams > 1 or rows > 16) and moe_wide.serves(self.mlp, rows, mixed.dtype):
+            step = moe_wide.forward
+        elif 1 <= rows <= 64 and moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
+            step = moe_grouped_verify.forward
+            how["down_mode"] = getattr(self.mlp, "_mtplx_moe_grouped_down_mode", "auto")
+        else:
+            return None
+        if defer_combine:
+            return hyper, (step(self.mlp, mixed, **how), inject)
+        return step(self.mlp, mixed, hyper, inject, **how)
 
     def replay_state(self, hidden, *, input_ids, ssm_mask, cache) -> None:
         """The statements of ``__call__`` that write ``cache``, and none after them.
@@ -16329,29 +16357,9 @@ class DecoderLayer(nn.Module):
         mixed, hyper, inject = self.mlp_hyper_connection(
             hyper, pending=(block_out, inject)
         )
-        if getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
-            rows = int(mixed.size // mixed.shape[-1])
-            if 1 <= rows <= 64:
-                from mtplx.kernels import moe_grouped_verify
-
-                if moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
-                    down_mode = getattr(
-                        self.mlp, "_mtplx_moe_grouped_down_mode", "auto"
-                    )
-                    if defer_combine:
-                        block_out = moe_grouped_verify.forward(
-                            self.mlp,
-                            mixed,
-                            down_mode=down_mode,
-                        )
-                        return hyper, (block_out, inject)
-                    return moe_grouped_verify.forward(
-                        self.mlp,
-                        mixed,
-                        hyper,
-                        inject,
-                        down_mode=down_mode,
-                    )
+        served = self._grouped_experts(mixed, hyper, inject, defer_combine, streams=len(spans))
+        if served is not None:
+            return served
         block_out = self.mlp(mixed)
         if defer_combine:
             return hyper, (block_out, inject)

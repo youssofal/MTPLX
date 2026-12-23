@@ -203,6 +203,9 @@ class ProgramIR:
     # output index -> index of the input whose data it shares (written in place
     # or passed through).  The output is returned as an array over that data.
     output_alias: dict[int, int] = field(default_factory=dict)
+    # Inputs that are banks of pages reached by page number and come back whole:
+    # a replay takes them at any length on axis 0.
+    page_inputs: tuple[int, ...] = ()
     version: int = IR_VERSION
 
     # ----------------------------------------------------------------- lookup
@@ -358,6 +361,7 @@ class ProgramIR:
             "inputs": [arr.to_obj() for arr in self.inputs],
             "outputs": [arr.to_obj() for arr in self.outputs],
             "output_alias": {str(k): v for k, v in sorted(self.output_alias.items())},
+            **({"page_inputs": list(self.page_inputs)} if self.page_inputs else {}),
         }
 
     def to_json(self, *, indent: int | None = None) -> str:
@@ -372,6 +376,7 @@ class ProgramIR:
             inputs=[ArrayIR.from_obj(a) for a in obj.get("inputs", [])],
             outputs=[ArrayIR.from_obj(a) for a in obj.get("outputs", [])],
             output_alias={int(k): int(v) for k, v in obj.get("output_alias", {}).items()},
+            page_inputs=tuple(int(i) for i in obj.get("page_inputs", ())),
             version=int(obj.get("version", IR_VERSION)),
         )
 

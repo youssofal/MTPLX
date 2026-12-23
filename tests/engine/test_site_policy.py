@@ -1401,6 +1401,51 @@ def test_a_recording_with_a_copy_the_live_step_does_not_make_is_recorded_again()
     assert [step.kernel_name for step in newest.ir.steps] == steady
 
 
+def test_a_new_row_count_is_recorded_once_unless_it_carries_a_copy():
+    """A group's step at another row count: the library splits its products
+    into other launches, so only the copies are compared with the live one."""
+
+    engine = FakeEngine(_fn)
+    four = ["affine_qmv_wide_nv_4", _GDN]
+    six = ["affine_qmv_wide_nv_3", "affine_qmv_wide_nv_3", _GDN]
+    engine.kernels_by_build = [four, four, six, [_COPY, *six], six]
+    lane = _Lane(_site(engine, family_spans_rows=True))
+    for step in range(4):
+        lane.call(("step", 4), _inputs(step), family="step", kin="step")
+    assert lane.kinds == ["record", "record", "verify", "native"]
+    for step in range(4, 7):
+        lane.call(("step", 6), _inputs(step), family="step", kin="step")
+    assert lane.kinds[4:] == ["record", "verify", "native"]
+    # A bank something still held at the join: one copy more, recorded again.
+    for step in range(7, 11):
+        lane.call(("step", 7), _inputs(step), family="step", kin="step")
+    assert lane.kinds[7:] == ["record", "record", "verify", "native"]
+    newest = list(lane.site._entries.values())[-1]
+    assert [step.kernel_name for step in newest.ir.steps] == six
+
+
+def test_a_call_that_makes_constants_while_it_traces_is_not_the_recording():
+    """The first call of a step traces it and makes small operands on the way. That call's program
+    would hold a snapshot of them; from the next call on they are pinned."""
+
+    engine, operands, calls = FakeEngine(_fn), ["divisor"], []
+
+    def traced(xs):
+        calls.append(1)
+        if len(calls) == 2:  # inside the first recorded call (the first is the lane's own reference)
+            operands.append("amplitude")
+        return _fn(xs)
+
+    site = _site(engine, family_spans_rows=True)
+    site.pin_before_each_recording(lambda: list(operands))
+    lane = _Lane(site)
+    lane.fn = traced
+    for step in range(5):
+        lane.call(("step", 4), _inputs(step), family="step", kin="step")
+    assert lane.kinds == ["record", "record", "record", "verify", "native"]
+    assert engine.pinned[-2:] == ["divisor", "amplitude"]
+
+
 def test_a_program_its_kin_vouches_for_is_still_checked_bit_for_bit():
     """What a live program of the step settles is that a recording is the
     steady one. Whether it computes the right bits is the checked call's, and

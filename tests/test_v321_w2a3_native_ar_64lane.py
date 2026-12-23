@@ -670,6 +670,7 @@ def test_park_memory_ar_cutoff_and_stale_refresh() -> None:
         drv._slot_single_caches = {}
         drv._slot_single_mtp_caches = {}
         drv._slot_mtp_position_bases = {}
+        drv._draft_gaps = {}
         drv._cohort_epoch = 1
         drv._warmed_mtp_shapes = set()
         drv.mtp_planner = MtpGroupPlanner(
@@ -692,13 +693,14 @@ def test_park_memory_ar_cutoff_and_stale_refresh() -> None:
         ]
         return tuple(p[0] for p in pairs), tuple(p[1] for p in pairs)
 
-    # B = 1..4 keeps speculative MTP (min_depth=1 -> depth=3 initially) on both Q8 and Q4.
+    # B = 1..4 keeps speculative MTP on both Q8 and Q4.
     for b in (1, 2, 4):
         sts, sls = _mk_batch(b)
         assert drv_q8._choose_mtp_depth_locked(sts, sls, 3) >= 1
         assert drv_q4._choose_mtp_depth_locked(sts, sls, 3) >= 1
 
-    for streams, depth in ((4, 3), (5, 2), (6, 1), (8, 1), (9, 0), (64, 0)):
+    # The first choice follows the prices in mtp_group_planner: two streams draft three each, four draft two.
+    for streams, depth in ((2, 3), (4, 2), (5, 2), (6, 1), (8, 1), (9, 0), (64, 0)):
         sts, sls = _mk_batch(streams)
         assert drv_q8._choose_mtp_depth_locked(sts, sls, 3) == depth
         assert drv_q4._choose_mtp_depth_locked(sts, sls, 3) == depth
@@ -811,7 +813,7 @@ def test_paged_cow_ensure_tail_writable_graph_cache_and_runner_acceptance() -> N
     assert isinstance(w0_init, mx.array) and w0_init.shape == (4,)
     assert p_batch._pool_cap == 64
     pt_init = p_batch.replay_page_table(bucket_pages=True)
-    assert pt_init.shape == (4, 16)
+    assert pt_init.shape == (4, 64)
     pinned_shape = p_batch.k_pages.shape
 
     # Compiled step helpers over _GraphCache vs _PagedGraphCache.
@@ -863,7 +865,7 @@ def test_paged_cow_ensure_tail_writable_graph_cache_and_runner_acceptance() -> N
         assert p_batch._pool_cap == 64
         assert p_batch.k_pages.shape == pinned_shape
         assert id(p_batch.k_pages) == pre_k_id
-        assert pt.shape == (4, 16)
+        assert pt.shape == pt_init.shape
 
         x_step = (mx.random.normal((4, w, args.hidden_size)) * 0.1).astype(mx.bfloat16)
         offsets_mx = mx.array(p_batch.offsets, dtype=mx.int32)
@@ -1226,9 +1228,9 @@ def test_r1_p0_1_presence_penalty_isolates_one_slot_and_runs_7_peers_native_ar(c
     assert stub_sites["ar"].refused == ["presence_penalty", "presence_penalty"]
     assert any("presence_penalty" in rec.message for rec in caplog.records)
 
-    # Subgroup depth-0 path (openai.py:41391): 6 MTP-eligible slots + 1 trunk-only vw=1 slot
-    # when prefer_native_ar is False (ar_cutoff=8) and planner picks depth=0 for the 6-peer subgroup
-    # runs all 6 peers on compiled native AR (NOT 6 eager single-slot calls)!
+    # Subgroup depth-0 path: 6 MTP-eligible slots + 1 trunk-only vw=1 slot. When prefer_native_ar is
+    # False (ar_cutoff=8) and the planner picks depth=0 for the 6-peer subgroup, both parts run the
+    # compiled plain step, each on rows of its own.
     drv2, lm2, runner2, _ = _build_live_cpu_driver_with_runner(seed=406, ar_cutoff_batch=8)
     sts7, sls7 = [], []
     for sid in range(1, 8):
@@ -1247,8 +1249,8 @@ def test_r1_p0_1_presence_penalty_isolates_one_slot_and_runs_7_peers_native_ar(c
     drv2._choose_mtp_depth_locked = lambda sts, sls, mk: 0 if len(sts) == 6 else orig_choose(sts, sls, mk)  # type: ignore[method-assign]
     res7 = drv2.batched_decode_fn(tuple(sts7), SimpleNamespace(slots=tuple(sls7)), ())
     assert len(res7) == 7
-    assert drv2.isolated_ar_slot_steps == 1, "Only the 1 trunk-only slot should run isolated AR"
-    assert drv2.ar_batched_steps == 1, "6-peer depth-0 subgroup must run compiled native AR"
+    assert drv2.isolated_ar_slot_steps == 0, "No slot may run an uncompiled private step"
+    assert drv2.ar_batched_steps == 2, "The 6 peers and the trunk-only slot each run compiled native AR"
     assert any(k[1] == 0 for k in runner2.programs)
 
 
@@ -1669,12 +1671,15 @@ def test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar() ->
     p35_compact.ensure_tail_pages_writable(1, bucket_pool=True, pad_batch=48)
     assert p35_compact._pool_cap == 2176  # 1 scratch page fits inside 2176 with ZERO extra growth!
 
-    # Pools change one layer at a time: the old pool, one layer of the compacted one, store, handoff
-    # and 48 padded AR linear lanes!
-    one_layer = -(-p35_compact._pool_cap // cap.layers)
+    # Pools change one layer at a time: the ten layers of the old pool, one of the compacted one,
+    # store, handoff and 48 padded AR linear lanes! These streams write plainly: no draft bank.
+    one_layer = cap.pool_page_bytes // (cap.layers - cap.draft_layers)
+    assert (cap.layers, cap.draft_layers) == (11, 1)
     assert qwen4_ar_bucket_lanes(36) == 48 and qwen4_ar_bucket_lanes(35) == 48
     physical_shrink_peak = (
-        (p36._pool_cap + one_layer + 2 + 2) * 256 * cap.bytes_per_row
+        p36._pool_cap * cap.pool_page_bytes
+        + p35_compact._pool_cap * one_layer
+        + (2 + 2) * 256 * cap.bytes_per_row
         + 48 * cap.fixed_bytes
     )
     res_36 = cap.peak(slots_36)
@@ -1689,14 +1694,13 @@ def test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar() ->
         f"Bounded 36->35 AR must stay within 128 GB budget ({cap.budget_bytes / mp.GIB:.2f} GiB)"
     )
     # Explicitly verify 48 padded lanes are charged (strictly > 35 real lanes).
-    assert res_35 == (2176 + one_layer + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
+    assert res_35 == (2176 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
     # Production O(1) drop retains p35._pool_cap == 2240; scheduler retained-pool pricing
     # carries the physical pool capacity into peak and transition pricing.
     adapter.scheduler.qwen4_capacity = cap
     adapter.scheduler.hooks = SimpleNamespace(active_paged_pool_cap=lambda: p35.pool_cap)
     retained_res_35 = adapter.scheduler._qwen4_peak_locked(slots_35)
-    assert retained_res_35 == (2240 + one_layer + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
-    assert retained_res_35 >= (2240 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
+    assert retained_res_35 == res_35 + (2240 - 2176) * cap.pool_page_bytes
 
     # Contiguous Qwen4BatchCapacity also prices 48 padded AR lanes for 35 AR slots!
     rect_cap = Qwen4BatchCapacity(cap.bytes_per_row, cap.fixed_bytes, cap.budget_bytes, cap.context_rows, lambda _p, _s: True)
@@ -2133,8 +2137,8 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
         # 2 shared + 6*1 private (768=2*256+256) + 318 private (81900=2*256+318*256) = 326 live pages -> 384 cap
         # vs 7 * 320 = 2,240 dense pages (12.65 GiB)!
         assert qsa_bs._pool_cap <= qwen4_paged_pool_cap(2 + 6 * 2 + 319)
-        # The draft head is one layer. Its bank stays contiguous beside the pool.
-        assert len(dr_bs._active_mtp_cache) == 1 and type(dr_bs._active_mtp_cache[0]) is BatchedQSACache
+        # The draft head is one layer, in a pool of its own beside the trunk's.
+        assert len(dr_bs._active_mtp_cache) == 1 and isinstance(dr_bs._active_mtp_cache[0], PagedBatchedQSACache)
 
     # 3. Penalty=0.0 fast path: all 8 admit within 11.35 GiB, resolve to W=1, and stay paged!
     sched_ok, dr_ok, cap_ok = _build_env()
@@ -2171,7 +2175,7 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     assert isinstance(dr_m4._active_cache[0], PagedBatchedQSACache)
     assert dr_m4._active_cache[0].shared_page_count == 2
     assert dr_m4._active_mtp_cache is not None
-    assert type(dr_m4._active_mtp_cache[0]) is BatchedQSACache
+    assert isinstance(dr_m4._active_mtp_cache[0], PagedBatchedQSACache)
 
     # 5. R3 P1 cancel race & active drain owner MUST refuse multi-slot dense conversion!
     for cancel_target in ("long", "short"):
@@ -2559,7 +2563,6 @@ def test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge()
         context_rows=8192,
         growth_guard=None,
         page_size_tokens=256,
-        has_mtp=False,
         ar_cutoff_batch=6,
     )
     cfg = V3SchedulerConfig(
