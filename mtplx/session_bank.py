@@ -978,7 +978,11 @@ def _is_anon_session_id(session_id: str | None) -> bool:
 
 
 def _clear_mlx_cache_after_lease_eviction(released_bytes: int) -> bool:
-    """Return freed Metal buffers to macOS after evicting >= 256 MiB of live-ref leases.
+    """Return freed Metal buffers to macOS after evicting >= 256 MiB of live-ref leases for memory.
+
+    Not when a chat's newer state takes over from its older one: the allocator hands those rows
+    to the next turn, within its own limit. Given back, 3.5 GB had to be allocated again while
+    four agents waited.
 
     Skips when Metal is unavailable or the MLX allocator holds no cached
     buffers (e.g. CPU-only or mock-KV unit tests) so tests remain fast and
@@ -3733,7 +3737,6 @@ class SessionBank:
                 if self._entries.get(entry.token_ids) is entry:
                     should_retire = False
                     keep_logits = False
-                    freed = 0
                     if requires_cover:
                         if not self._entry_is_usable_donor(entry):
                             should_retire = True
@@ -3744,12 +3747,6 @@ class SessionBank:
                             if cover is not None:
                                 keep_logits = self._transfer_superseded_state(cover, entry)
                                 should_retire = True
-                                if (
-                                    entry.live_ref_only
-                                    and entry.cache_ref is not None
-                                    and entry.cache_ref is not cover.cache_ref
-                                ):
-                                    freed = int(entry.held_nbytes)
                     elif reason != "session_entry_retention":
                         if (
                             preferred_target is not None
@@ -3778,15 +3775,6 @@ class SessionBank:
                                 keep_logits = True
                             if entry.session_id == preferred_target.session_id:
                                 self._inherit_entry_hits(preferred_target, entry)
-                        if (
-                            entry.live_ref_only
-                            and entry.cache_ref is not None
-                            and (
-                                preferred_target is None
-                                or entry.cache_ref is not preferred_target.cache_ref
-                            )
-                        ):
-                            freed = int(entry.held_nbytes)
                         should_retire = True
                     if should_retire:
                         if is_routine:
@@ -3795,7 +3783,6 @@ class SessionBank:
                             self._evict_entry(
                                 entry, reason=reason, keep_logits=keep_logits
                             )
-                        _clear_mlx_cache_after_lease_eviction(freed)
                 if enforce_retention and self._entries.get(entry.token_ids) is entry:
                     self._enforce_session_entry_retention(
                         entry.session_id, protected_tokens=()
@@ -9872,7 +9859,6 @@ class SessionBank:
             and entry.session_id == session_id
         ]
         newest_is_resident = self._entries.get(newest.token_ids) is newest
-        freed_live_ref_bytes = 0
         for entry in stale:
             is_consumed_or_same_cache = (
                 entry.cache_ref is None or entry.cache_ref is newest.cache_ref
@@ -9936,14 +9922,9 @@ class SessionBank:
                 extends_entry and cover_target is not None
             )
             if is_routine_handoff:
-                if entry.cache_ref is not None and entry.cache_ref is not newest.cache_ref:
-                    freed_live_ref_bytes += int(entry.held_nbytes)
                 self._retire_superseded_lease(entry, keep_logits=keep_logits)
             else:
-                if entry.cache_ref is not None:
-                    freed_live_ref_bytes += int(entry.held_nbytes)
                 self._evict_entry(entry, reason="superseded_session_lease")
-        _clear_mlx_cache_after_lease_eviction(freed_live_ref_bytes)
 
     def _retire_superseded_lease(
         self, entry: SessionBankEntry, *, keep_logits: bool = False
@@ -10019,7 +10000,6 @@ class SessionBank:
             )
             and _entry_identity(entry) == _entry_identity(container)
         ]
-        freed_live_ref_bytes = 0
         for entry in victims:
             # Never blindly exempt anon-* or same-session leases from restore
             # coverage: verify equivalent coverage (recurrent boundaries,
@@ -10037,18 +10017,11 @@ class SessionBank:
                 )
                 continue
             keep_logits = self._transfer_superseded_state(container, entry)
-            if (
-                entry.live_ref_only
-                and entry.cache_ref is not None
-                and entry.cache_ref is not container.cache_ref
-            ):
-                freed_live_ref_bytes += int(entry.held_nbytes)
             self._evict_entry(
                 entry,
                 reason="superseded_by_longer_prefix",
                 keep_logits=keep_logits,
             )
-        _clear_mlx_cache_after_lease_eviction(freed_live_ref_bytes)
 
     def _insert_entry(
         self, entry: SessionBankEntry, *, supersede: bool = True
@@ -10231,7 +10204,6 @@ class SessionBank:
         cap = self.per_session_max_entries
         if not session_id or cap <= 0:
             return
-        freed_live_ref_bytes = 0
         for is_live_ref in (False, True):
             entries = [
                 entry
@@ -10288,14 +10260,11 @@ class SessionBank:
                     ):
                         keep_logits = self._transfer_superseded_state(survivor, entry)
                         break
-                if entry.live_ref_only and entry.cache_ref is not None:
-                    freed_live_ref_bytes += int(entry.held_nbytes)
                 self._evict_entry(
                     entry,
                     reason="session_entry_retention",
                     keep_logits=keep_logits,
                 )
-        _clear_mlx_cache_after_lease_eviction(freed_live_ref_bytes)
 
     def _shed_boundaries_to_fit(
         self,
