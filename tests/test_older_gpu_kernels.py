@@ -7,6 +7,7 @@ the library then picks its own generation-13 kernels, one product per row.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -28,7 +29,7 @@ import mlx.nn as nn
 from mtplx.kernels import one_read_rows as one
 from mtplx.kernels import parallel_projections
 from mtplx.kernels.expert_block import products
-from mtplx.kernels.expert_block.geometry import dense_product
+from mtplx.kernels.expert_block.geometry import Packing, Product, dense_product
 
 library = mx.quantized_matmul
 out = {"repeats": one.library_repeats_reads(), "installed": one.install() and one.install(), "bits": {}}
@@ -41,19 +42,27 @@ def layer(k, n, bits, group, dtype, seed):
     mx.eval(linear.parameters())  # a compiled call would work unevaluated weights out again, fused and rounded otherwise
     return linear
 
+# Random rows, and sharp rows, which show another order of sums where random ones do not. The last shape is a Flash-Next
+# router, whose one-row product took a form of its own on newer GPUs.
 for dtype in (mx.float16, mx.bfloat16):
-    for bits, group, k, n in ((8, 64, 2048, 768), (4, 64, 2048, 1024), (4, 32, 1024, 512), (8, 64, 1024, 33), (4, 64, 512, 20)):
+    for bits, group, k, n in ((8, 64, 2048, 768), (4, 64, 2048, 1024), (4, 32, 1024, 512), (8, 64, 1024, 33), (4, 64, 512, 20),
+                              (8, 64, 768, 3072), (4, 64, 2816, 2048), (8, 32, 1280, 1024)):
         linear = layer(k, n, bits, group, dtype, bits * n)
         pack = dict(scales=linear.scales, biases=linear.biases, transpose=True, group_size=group, bits=bits)
         for rows in (2, 3, 4, 5):
-            x = (mx.random.normal((1, rows, k)) * 3).astype(dtype)
-            before = one.report()["products"]
-            got, traced = linear(x), mx.compile(linear)(x)
-            served = one.report()["products"] - before
-            want = mx.concatenate([library(x[:, r : r + 1], linear.weight, **pack) for r in range(rows)], axis=1)
-            stock = library(x, linear.weight, **pack)
-            out["bits"][f"{dtype} b{bits}g{group} {k}x{n} rows {rows}"] = [
-                same(got, want), same(traced, want), same(stock, want), served == 2]
+            sharp = products.sharp_rows((linear.weight, linear.scales, linear.biases), Product(k, n, Packing(group, bits)), dtype, rows, n)
+            for kind, x in (("random", (mx.random.normal((rows, k)) * 3).astype(dtype)), ("sharp", sharp)):
+                x = x[None]
+                before = one.report()["products"]
+                got, traced = linear(x), mx.compile(linear)(x)
+                served = one.report()["products"] - before
+                want = mx.concatenate([library(x[:, r : r + 1], linear.weight, **pack) for r in range(rows)], axis=1)
+                stock = library(x, linear.weight, **pack)
+                out["bits"][f"{dtype} b{bits}g{group} {k}x{n} rows {rows} {kind}"] = [
+                    same(got, want), same(traced, want), same(stock, want), served == 2]
+
+out["classes"] = sum(one.proven(bits, group, fast, dtype) for bits in (4, 8) for group in (32, 64, 128) for fast in (True, False)
+                     for dtype in (mx.float16, mx.bfloat16))
 
 out["one_row_untouched"] = (lambda b: (layer(1024, 64, 4, 64, mx.float16, 1)(mx.ones((1, 1, 1024), mx.float16)), one.report()["products"] == b)[1])(one.report()["products"])
 
@@ -68,30 +77,31 @@ out["report"] = one.report()
 # The hyper-connection read with 16-bit mixers (off before M3 until now): three launches, within half a 16-bit step of the
 # library's chain, and no farther than that chain from the same read in 32-bit.
 from types import SimpleNamespace
-from mtplx.kernels import hc_verify_read as hc
+from mtplx.kernels import hc_read_older_gpus as older, hc_verify_read as hc
 from mtplx.models.qwen4_exp import GatedResidual
 
-def residual(seed, dtype, combine=True, cast=None):
-    module = GatedResidual(SimpleNamespace(hc_count=4, hidden_size=2048, hc_lowrank=256, rms_norm_eps=1e-6), use_combine=combine)
+def residual(seed, dtype, width, rank, combine=True, cast=None):
+    module = GatedResidual(SimpleNamespace(hc_count=4, hidden_size=width, hc_lowrank=rank, rms_norm_eps=1e-6), use_combine=combine)
     keys = mx.random.split(mx.random.key(seed), 4)
     make = lambda shape, size, key: (size * mx.random.normal(shape, key=key)).astype(dtype).astype(cast or dtype)
-    module.hc_norm.weight = (1 + make((8192,), 0.1, keys[0]).astype(mx.float32)).astype(dtype).astype(cast or dtype)
-    module.input_mix_weight_down.weight = make((256, 8192), 0.01, keys[1])
-    module.input_mix_weight_up.weight = make((8192, 256), 0.06, keys[2])
+    module.hc_norm.weight = (1 + make((4 * width,), 0.1, keys[0]).astype(mx.float32)).astype(dtype).astype(cast or dtype)
+    module.input_mix_weight_down.weight = make((rank, 4 * width), 0.01, keys[1])
+    module.input_mix_weight_up.weight = make((4 * width, rank), 0.06, keys[2])
     if combine:
-        module.block_inject_weight.weight = make((4, 8192), 0.01, keys[3])
+        module.block_inject_weight.weight = make((4, 4 * width), 0.01, keys[3])
     mx.eval(module.parameters())
     return module
 
 out["read"] = {}
-for dtype in (mx.float16, mx.bfloat16):
+reads = [(*shape, dtype) for shape in (("35B", 2048, 256), ("Flash-Next", 2560, 320)) for dtype in (mx.float16, mx.bfloat16)]
+for name, width, rank, dtype in reads:
     hc.reset_for_tests()
-    model = SimpleNamespace(layers=[SimpleNamespace(attn_hyper_connection=residual(1, dtype))], hyper_connection_mixer=residual(2, dtype, False))
+    module, exact = residual(1, dtype, width, rank), residual(1, dtype, width, rank, cast=mx.float32)
+    model = SimpleNamespace(layers=[SimpleNamespace(attn_hyper_connection=module)], hyper_connection_mixer=residual(2, dtype, width, rank, False))
     report = hc.install(model, rows=(2, 3, 4, 5, 6, 7, 8))
-    row = {"installed": report["installed"], "reason": report["disabled_reason"]}
-    module, exact = residual(1, dtype), residual(1, dtype, cast=mx.float32)
+    row = {"served": older.serves(4, width, rank) and report["installed"], "reason": report["disabled_reason"]}
     for rows in (2, 4, 7):
-        x = (mx.random.normal((1, rows, 8192)) * 3).astype(dtype)
+        x = (mx.random.normal((1, rows, 4 * width)) * 3).astype(dtype)
         hc._PROBING[0] = True  # the library's chain
         stock, truth = mx.compile(module)(x)[0], exact(x.astype(mx.float32))[0]
         mx.eval(stock, truth)
@@ -100,8 +110,7 @@ for dtype in (mx.float16, mx.bfloat16):
                             module.block_inject_weight.weight, None, None, hc=4, eps=1e-6, sigmoid=hc.sigmoid_table(dtype))[0]
         far = lambda got: mx.sqrt(mx.mean(mx.square(got.astype(mx.float32).reshape(-1) - truth.reshape(-1)))).item()
         row[str(rows)] = [far(mine), far(stock)]
-    out["read"][str(dtype)] = row
-out["ultra"] = hc.device_route("applegpu_g13d")[0]
+    out["read"][f"{name} {dtype}"] = row
 
 # Experts stored as 16-level codes: rotating each row once gives the bits of rotating it inside every read.
 from mtplx.kernels import rotated_rows as lut
@@ -155,7 +164,7 @@ lut.serves, out["plain_experts"] = (lambda rows: False), {}
 flash = dict(hidden=2560, num_experts=128, top_k=10, inter=640, shared_inter=640)
 for name, packing, shape in (("quality", moe.OPTIMIZED_QUALITY, {"num_experts": 128}), ("speed", moe.OPTIMIZED_SPEED, {"num_experts": 128}),
                              ("flash next speed", moe.OPTIMIZED_SPEED, flash), ("flash next bare", moe.BARE_SPEED, flash)):
-    layer, widths = _synthetic_layer(packing, 3, dtype=mx.float16, **shape), (1, 2, 3, 4, 5, 8)
+    layer, widths = _synthetic_layer(packing, 3, dtype=mx.float16, **shape), (1, 2, 3, 4, 5, 8, 12, 16)
     report = moe.install([layer], rows=widths)
     out["plain_experts"][name] = [[rows for rows in widths if not moe.serves(layer.mlp, rows, mx.float16)], str(report.get("partial_rows_declined") or report["declined"])[:300]]
 print("RESULT" + json.dumps(out))
@@ -171,13 +180,13 @@ def test_m1_checks_read_the_weights_once_with_the_library_bits():
     out = json.loads(run.stdout.split("RESULT", 1)[1])
     assert out["repeats"] and out["installed"] and out["one_row_untouched"]
     wrong = {name: checks for name, checks in out["bits"].items() if not all(checks)}
-    assert len(out["bits"]) == 40 and not wrong
-    assert all(out["fused"]) and not out["report"]["refused"]
-    for dtype, row in out["read"].items():
-        assert row.pop("installed"), (dtype, row)
+    assert len(out["bits"]) == 128 and not wrong
+    assert all(out["fused"]) and not out["report"]["refused"] and out["classes"] == 24
+    for name, row in out["read"].items():
+        assert row.pop("served"), (name, row)
         row.pop("reason")
-        assert all(mine <= 1.02 * stock for mine, stock in row.values()), (dtype, row)
-    assert len(out["read"]) == 2 and out["ultra"] is False
+        assert all(mine <= 1.02 * stock for mine, stock in row.values()), (name, row)
+    assert len(out["read"]) == 4
     assert len(out["plain_experts"]) == 4 and not any(refused for refused, _why in out["plain_experts"].values()), out["plain_experts"]
     assert len(out["experts"]) == 8 and all(all(v) for v in out["experts"].values()), out["experts"]
 
@@ -219,6 +228,49 @@ def test_an_m1_or_m2_keeps_the_faster_expert_read(monkeypatch):
         monkeypatch.setattr(one_read_rows, "library_repeats_reads", lambda: True)
         rotated_rows.race([object()], (1, 2, 3, 4, 8), Clock())
     assert [rotated_rows.serves(rows) for rows in (1, 2, 3, 4, 8)] == [False, False, False, True, True]
+
+
+def test_a_refused_product_shows_in_health_and_in_every_request_row(monkeypatch, tmp_path):
+    from mtplx.kernels import launch_cuts
+    from mtplx.server import openai
+    from tests.test_request_log_privacy import _logged_record, _state_with_log
+
+    state = _state_with_log(tmp_path)
+    if one_read_rows.CUT not in launch_cuts.CUTS:  # an M3 or newer lists nothing
+        assert one_read_rows.report() == {} and one_read_rows.CUT not in openai._health_launch_cuts_payload()
+        monkeypatch.setitem(launch_cuts.CUTS, one_read_rows.CUT, ("A", "one read"))
+    monkeypatch.setattr(launch_cuts, "_VERDICT", {})
+    monkeypatch.setattr(launch_cuts, "_DECLINED", {})
+    monkeypatch.setattr(one_read_rows, "_PROVEN", {})
+    monkeypatch.setattr(one_read_rows, "_differs", lambda bits, *_: "sharp rows give other bits than the library" if bits == 8 else None)
+    assert not one_read_rows.serves(8, 64, 2048, 768, mx.float16) and one_read_rows.serves(4, 64, 2048, 768, mx.float16)
+
+    why = "8-bit g64 float16: sharp rows give other bits than the library"
+    assert openai._health_launch_cuts_payload()[one_read_rows.CUT]["declined"] == {why: 1}
+    openai._record_request_metrics(state, {"request_id": "one", "decline_counters": {"other": 2}})
+    row = _logged_record(state)
+    assert row["one_read_rows"]["refused"] == [why] and row["one_read_rows"]["proven"] == 1
+    assert row["decline_counters"] == {"other": 2, "one_read_rows_refused": 1}
+
+
+def test_the_owners_check_stops_where_both_ways_are_the_same_run(monkeypatch):
+    monkeypatch.delenv("MLX_METAL_GPU_ARCH", raising=False)
+    spec = importlib.util.spec_from_file_location("older_mac_check", ROOT / "scripts/older_mac_check.py")
+    check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check)
+    assert "M1 and M2" in check.not_here({"chip": "Apple M4 Max", "mtplx": "MTPLX 3.2.0"})
+    assert "3.2 or newer" in check.not_here({"chip": "Apple M2", "mtplx": "MTPLX 3.1.0"})
+    assert check.not_here({"chip": "Apple M1 Ultra", "mtplx": "MTPLX 3.2.0"}) is None
+    monkeypatch.setenv("MLX_METAL_GPU_ARCH", "applegpu_g13s")
+    assert check.not_here({"chip": "Apple M5 Max", "mtplx": "MTPLX 3.2.0"}) is None
+
+    said = f"""[mtplx] launch cut one_read_rows off, stock path serves: 8-bit g64 float16: no library at {Path.home()}/x
+[one-read-rows] refused, so a check reads these weights once per row: 8-bit g64 float16: other bits
+[mtplx] hyper-connection verify read off: MTPLX_OLDER_GPU_KERNELS=0; the stock chain serves
+"""
+    lines = check.kernels(said)
+    assert len(lines) == 3 and str(Path.home()) not in "".join(lines)
+    assert any("KERNELS=0" in line for line in lines) and any("other bits" in line for line in lines)
 
 
 def test_every_launch_fits_a_real_m1():

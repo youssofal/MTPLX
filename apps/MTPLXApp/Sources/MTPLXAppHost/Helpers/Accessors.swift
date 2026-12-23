@@ -343,12 +343,6 @@ extension PrefillState {
 
 // MARK: - SessionRow + InFlightRequest helpers
 
-extension SessionRow {
-    var ageSeconds: Double {
-        max(0, Date().timeIntervalSince1970 - lastAccessS)
-    }
-}
-
 extension InFlightRequest {
     var shortId: String { Format.shortId(requestId) }
 

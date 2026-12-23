@@ -1180,7 +1180,11 @@ std::string Engine::can_run_locked(
     if (array.dtype().val() != spec.dtype.val()) {
       return "input_dtype";
     }
-    if (array.shape() != spec.shape) {
+    const auto& shape = array.shape();
+    const bool same = spec.pages
+        ? shape.size() == spec.shape.size() && std::equal(shape.begin() + 1, shape.end(), spec.shape.begin() + 1)
+        : shape == spec.shape;
+    if (!same) {
       return "input_shape";
     }
     // The stride of a dimension of extent 1 is never used to address an
@@ -1222,9 +1226,12 @@ std::string Engine::can_run_locked(
       // What a run needs of it is the recorded length, or less once a run
       // has shown the program leaves the room past the array alone
       // (Program::required, relax_input).
+      // A page bank is an output of its own, never working memory, and every
+      // page number in it comes from the caller that owns the bank.
+      const bool pages = program.inputs[(size_t)members[0]].pages && shift == 0;
       const int64_t recorded = (int64_t)program.required[(size_t)b];
       const int64_t length = (int64_t)metal_buffer(first.buffer()).length;
-      if (shift < 0 || recorded + shift > length) {
+      if (!pages && (shift < 0 || recorded + shift > length)) {
         // A buffer of the recorded length can be made for it: the run copies
         // the array there and writes into the copy, which nobody else holds
         // (so neither test below applies to it).  A state leaf lands in a
@@ -2129,7 +2136,8 @@ std::string Engine::lead(
   Lead next;
   RunStats& stats = next.flight.stats;
   if (failure.empty()) {
-    next.flight.bound = wait_bound(*program);
+    // Another program can hold the GPU for seconds: a round waits for it, it does not fail.
+    next.flight.bound = wait_bound(*program, true);
     stats.prepare_ns = now_ns() - wall_start;
     stats.grown = grown_now_;
     stats.grown_bytes = grown_now_bytes_;
@@ -2343,6 +2351,15 @@ std::string Engine::build_outputs(Program& program, std::vector<mx::array>* outp
     }
     for (size_t j = 0; j < program.outputs.size(); ++j) {
       const ArraySpec& spec = program.outputs[j];
+      if (spec.alias_input >= 0 && program.inputs[(size_t)spec.alias_input].pages) {
+        // The whole bank, at the length it has now.
+        const mx::array& bank = held_[(size_t)spec.alias_input];
+        mx::array out(bank.shape(), bank.dtype(), nullptr, {});
+        out.copy_shared_buffer(bank);
+        out.set_status(mx::array::Status::available);
+        outputs->push_back(std::move(out));
+        continue;
+      }
       mx::array out(spec.shape, spec.dtype, nullptr, {});
       const int64_t itemsize = (int64_t)out.itemsize();
       if (spec.alias_input >= 0) {
@@ -2465,11 +2482,7 @@ std::string Engine::run(
   if (!failure.empty() && failure.rfind("failed:", 0) != 0) {
     return failure;  // nothing was touched
   }
-  const uint64_t base_bound = wait_bound(program);
-  const uint64_t bound =
-      (options.patient_default_floor && wait_floor_ns_ == kDefaultWaitFloorNs)
-          ? std::max(base_bound, kPatientStepWaitFloorNs)
-          : base_bound;
+  const uint64_t bound = wait_bound(program, options.patient_default_floor);
   id<MTLCommandBuffer> timed_out = nil;
   std::shared_ptr<FlightRetention> timed_out_retention;
   stats.prepare_ns = now_ns() - wall_start;
@@ -2859,8 +2872,10 @@ bool Engine::commit_and_wait(id<MTLCommandBuffer> buffer, uint64_t bound_ns) {
   return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)bound_ns)) == 0;
 }
 
-uint64_t Engine::wait_bound(const Program& program) const {
-  const uint64_t bound = std::max(wait_floor_ns_, 50 * program.best_gpu_ns);
+uint64_t Engine::wait_bound(const Program& program, bool patient) const {
+  const bool raised = patient && wait_floor_ns_ == kDefaultWaitFloorNs;
+  const uint64_t bound =
+      std::max(raised ? kPatientStepWaitFloorNs : wait_floor_ns_, 50 * program.best_gpu_ns);
   return program.gates.empty() ? bound : std::max(bound, kDiskWaitFloorNs);
 }
 

@@ -27,6 +27,7 @@ from typing import Optional
 import mlx.core as mx
 
 from mtplx import nax_detect
+from mtplx.kernels.launch_params import launch_params
 
 __all__ = [
     "apply_native_sampling_probs",
@@ -295,7 +296,7 @@ def lm_head_f32(
         _ROUTE_COUNTERS["lm_head_f32_router_mpp"] += 1
         return logits.reshape(*lead_shape, V)
 
-    params = mx.array([M, V, K, io_bf16], dtype=mx.uint32)
+    params = launch_params(M, V, K, io_bf16)
     x_u16 = _as_u16_contiguous(x.reshape(M, K), dtype)
     w_u16 = _as_u16_contiguous(weight, dtype)
     # Tile only when hardware MMA matches the input dtype without FP16 staging loss
@@ -413,10 +414,7 @@ def lm_head_shortlist_q24(
         )
     num_tiles = (V + _SHORTLIST_V_TILE - 1) // _SHORTLIST_V_TILE
 
-    tile_params = mx.array(
-        [M, V, K, int(bits), int(group_size), R, num_tiles, io_bf16],
-        dtype=mx.uint32,
-    )
+    tile_params = launch_params(M, V, K, int(bits), int(group_size), R, num_tiles, io_bf16)
     tile_vals, tile_ids = _kernel_shortlist_tile()(
         inputs=[
             _as_u16_contiguous(x.reshape(M, K), dtype),
@@ -468,7 +466,7 @@ def lm_head_exact_rerank(
         M *= int(dim)
     if M == 0 or R == 0:
         return mx.zeros((*lead_shape, R), dtype=mx.float32)
-    params = mx.array([M, V, K, R, io_bf16], dtype=mx.uint32)
+    params = launch_params(M, V, K, R, io_bf16)
     r_tgs = (R + 3) // 4
     exact_logits = _kernel_exact_rerank()(
         inputs=[

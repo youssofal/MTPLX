@@ -105,13 +105,13 @@ DEFAULT_MIN_ROWS = 5
 DEFAULT_FUSED_DOWN_MAX_ROWS = 8
 #: Hard upper row and pair limits for single-launch ``moe_staged_nax_down_fused``
 #: (keeps ``TgDownFusedNax <= 18 KiB`` and ``uint8_t work_order`` within 256).
-#: Widths ``M = 9..64`` use indirect ``moe_staged_nax_down(..., accumulate="grouped_buf")``.
+#: Wider groups use indirect ``moe_staged_nax_down(..., accumulate="grouped_buf")``.
 DOWN_FUSED_MAX_ROWS = 16
 DOWN_FUSED_MAX_PAIRS = 256
-MAX_ROWS = 64
+MAX_ROWS = 128
 MIN_TOP_K = 1
 MAX_TOP_K = 16
-MAX_PAIRS = 640
+MAX_PAIRS = 1280
 
 #: Number of uint32 words in ``MtplxMoeIndirectGrid`` (2 x 3 = 24 bytes).
 INDIRECT_GRID_U32 = 6
@@ -1363,7 +1363,7 @@ def _gather_x_grouped_kernel(pairs: int, hidden: int, top_k: int, x_dtype: Any):
 def _gather_x_grouped(x_rot: mx.array, pair_indices: mx.array, top_k: int) -> mx.array:
     pairs = int(pair_indices.shape[0])
     hidden = int(x_rot.shape[1])
-    kern = _gather_x_grouped_kernel(pairs, hidden, int(top_k), x_rot.dtype)
+    kern = _gather_x_grouped_kernel(MAX_PAIRS, hidden, int(top_k), x_rot.dtype)  # one for every width
     (out,) = kern(
         inputs=[x_rot, pair_indices],
         grid=(pairs * MOE_THREADS, 1, 1),
@@ -2035,8 +2035,12 @@ def moe_staged_nax_gate_up_glu(
     out_dtype: Optional[Any] = None,
     stream_hint: Optional[bool] = None,
     indirect_grid: Optional[mx.array] = None,
+    gathered: Optional[bool] = None,
 ) -> mx.array:
     """Zero-gather CSR grouped ``gate + up + SwiGLU`` returning contiguous ``[P, inter]``.
+
+    ``gathered`` copies every pick's row into the experts' order first. One kernel then serves
+    every width and no tile holds another expert's rows. Default: above 16 rows.
 
     Supports zero-copy ``[:1]`` one-expert views on ``gu_w``, ``gu_scales``,
     and ``gu_biases`` (64-bit expert offsets with no axis-0 clamping) and
@@ -2134,8 +2138,9 @@ def moe_staged_nax_gate_up_glu(
     use_st = _m27.stream_weight_hint_enabled() if stream_hint is None else bool(stream_hint)
     has_signs = bool(out_h32 and out_h32_signs is not None)
     use_indirect = ig_view is not None
+    gathered = rows > 16 if gathered is None else bool(gathered)
     kern = _gate_up_glu_kernel(
-        rows,
+        MAX_ROWS if gathered else rows,
         hidden,
         ni,
         tk,
@@ -2151,7 +2156,7 @@ def moe_staged_nax_gate_up_glu(
         use_st,
         use_indirect,
     )
-    x_in = _gather_x_grouped(x_rot, pair_indices, tk) if rows > 16 else x_rot
+    x_in = _gather_x_grouped(x_rot, pair_indices, tk) if gathered else x_rot
     inputs: list[mx.array] = [x_in, gu_w, gu_scales]
     if not is_lut4:
         assert gu_biases is not None

@@ -339,7 +339,8 @@ extension MTPLXModelOption {
         var broken: ModelPackIntegrityReport?
         let intact = PackCheckMemo.answer(
             "intact|\(expectedRepoID ?? "")",
-            directory: Self.expand(directory)
+            directory: Self.expand(directory),
+            guess: { true }
         ) {
             let report = verifyPackIntegrity(at: directory, expectedRepoID: expectedRepoID)
             if !report.isValid { broken = report }

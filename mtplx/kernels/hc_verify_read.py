@@ -94,7 +94,7 @@ _COMPILED_WIDE_GEMV_MAX_ROWS = 64
 #: step and in the eager verify forward (``_verify_inject``), the standalone
 #: sigmoid (precise ``exp``) in the eager one-row decode forward.  Each
 #: context is proved on its own and keeps its own list of widths.
-from mtplx.kernels import hc_read_older_gpus  # noqa: E402
+from mtplx.kernels import hc_read_older_gpus, one_read_rows  # noqa: E402
 from mtplx.kernels.launch_cuts import (  # noqa: E402 - beside the constants they extend
     COMPILED,
     CONTEXTS,
@@ -1562,14 +1562,16 @@ def switched_on() -> bool:
 
 
 def device_route(architecture: Optional[str]) -> tuple[bool, str]:
-    """Does MLX serve these projections with its wide gemv on this GPU?
+    """Does this GPU get the read, and if not, why?
 
     MLX reads the generation from the last three characters of its
     architecture string (``MLX_METAL_GPU_ARCH`` overrides it, which is what
     the M1-M4 rehearsal switch uses), and takes the wide gemv from generation
-    15. Of the Ultra-class GPUs (``d``), generation 17 (the M5 Ultra) has
-    measured this read; an earlier Ultra keeps the stock chain until it is
-    measured.
+    15; an M1 or M2 runs the products of ``hc_read_older_gpus``. Of the
+    Ultra-class GPUs (``d``), generation 17 (the M5 Ultra) has measured this
+    read; an earlier Ultra keeps the stock chain until it is measured. The
+    owner of an M1 or M2 Ultra can ask for it (``scripts/older_mac_check.py``
+    does).
     """
 
     if not isinstance(architecture, str):
@@ -1578,13 +1580,10 @@ def device_route(architecture: Optional[str]) -> tuple[bool, str]:
     if match is None:
         return False, f"unparsed GPU architecture {architecture!r}"
     generation, klass = int(match.group(1)), match.group(2)
-    if generation < 15:
-        # M1 and M2 run the products of hc_read_older_gpus, held to half a 16-bit step of the stock chain.
-        # A two-die M1 or M2 Ultra has not been measured: its owner can ask for them (scripts/older_mac_check.py does).
-        asked = os.environ.get("MTPLX_OLDER_GPU_KERNELS", "").strip().lower() == "ultra"
-        ok = (klass in {"g", "s"} or (klass == "d" and asked)) and hc_read_older_gpus.serves(4, 2048, 256)
-        return ok, "" if ok else f"{architecture}: a two-die GPU nobody has measured, or the older-Mac kernels are off"
-    if klass == "d" and generation < 17:
+    asked = os.environ.get(one_read_rows.SWITCH, "").strip().lower() if generation < 15 else ""
+    if asked == "0":
+        return False, f"{one_read_rows.SWITCH}=0"
+    if klass == "d" and generation < 17 and asked != "ultra":
         # The M3 Ultra produced intermittent wrong tokens (#455). A single
         # boot-time comparison cannot qualify the dual-die read.
         return False, (
@@ -2297,7 +2296,7 @@ def install(
     )
     print(
         f"[mtplx] hyper-connection verify read on: rows={widths}, dtype={dtype}, "
-        f"{cases} probe cases {'within half a 16-bit step of' if hc_read_older_gpus.serves(4, 2048, 256) else 'bit-equal to'} "
+        f"{cases} probe cases {'within half a 16-bit step of' if hc_read_older_gpus.serves(*geometry) else 'bit-equal to'} "
         "the compiled stock chain",
         flush=True,
     )

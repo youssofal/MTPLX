@@ -149,6 +149,26 @@ inline void nc_store16(device uint16_t* ptr, uint64_t idx, float val, bool is_bf
   }
 }
 
+// Four neighbouring numbers in one read or write, with the bits of four single ones.
+inline ushort4 nc_raw4(const device uint16_t* ptr, uint i) {
+  return ushort4(*reinterpret_cast<const device packed_ushort4*>(ptr + i));
+}
+inline ushort4 nc_raw4(constant uint16_t* ptr, uint i) {
+  return ushort4(*reinterpret_cast<constant packed_ushort4*>(ptr + i));
+}
+inline float4 nc_decode4(ushort4 raw, bool is_bf16) {
+  return is_bf16 ? as_type<float4>(uint4(raw) << 16) : float4(as_type<half4>(raw));
+}
+inline void nc_write4(device uint16_t* ptr, uint i, ushort4 raw) {
+  *reinterpret_cast<device packed_ushort4*>(ptr + i) = packed_ushort4(raw);
+}
+inline ushort4 nc_encode4(float4 val, bool is_bf16) {
+  if (!is_bf16) return as_type<ushort4>(half4(val));
+  const uint4 bits = as_type<uint4>(val);
+  const uint4 rounded = (bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16;
+  return ushort4(select(rounded, (bits >> 16) | 0x40u, (bits & 0x7FFFFFFFu) > 0x7F800000u));
+}
+
 inline float nc_round_io(float val, bool is_bf16) {
   if (is_bf16) {
     return bf16_bits_to_f32(f32_to_bf16_bits(val));
@@ -218,9 +238,12 @@ inline void gdp_gates_impl(
 }
 
 // ---------------------------------------------------------------------------
-// Impl 2: Fused Causal Conv1d + SiLU + Q/K/V Split + Contiguous History/State
-// Grid: ceil(C_qkv / 128) x T x B, TG: 128 threads.
+// Impl 2: Fused Causal Conv1d (4 taps) + SiLU + Q/K/V Split + Contiguous History/State
+// A thread takes four channels through 16 tokens, so it reads their weights and each token once.
+// Grid: C_qkv / 4 x ceil(T / 16) x B, TG: 128 threads.
 // ---------------------------------------------------------------------------
+constant constexpr uint32_t kConvTokens = 16u;
+
 template <typename PtrIn, typename PtrSt, typename PtrW>
 inline void gdp_conv_silu_split_impl(
     PtrIn packed_in,
@@ -233,85 +256,48 @@ inline void gdp_conv_silu_split_impl(
     device uint16_t* conv_history,
     thread const GdpConvSplitDesc& desc,
     uint3 gid) {
-  const uint32_t q_dim = desc.Hk * desc.Dk;
-  const uint32_t k_dim = desc.Hk * desc.H * desc.Dk;
-  const uint32_t v_dim = desc.Hv * desc.H * desc.Dv;
-  const uint32_t C = q_dim + k_dim + v_dim;
-  const uint32_t c = gid.x;
-  const uint32_t t = gid.y;
-  const uint32_t b = gid.z;
-  if (c >= C || t >= desc.T || b >= desc.B || desc.conv_k == 0u) {
-    return;
+  const uint q_dim = desc.Hk * desc.Dk, k_dim = q_dim * desc.H, v_dim = desc.Hv * desc.H * desc.Dv;
+  const uint C = q_dim + k_dim + v_dim, c = gid.x * 4u, first = gid.y * kConvTokens, T = desc.T;
+  if (c >= C || first >= T || gid.z >= desc.B) return;
+  const bool bf16 = desc.io_is_bf16 != 0u, write_hist = (desc.flags & 1u) != 0u;
+  const uint in_base = gid.z * T * desc.in_stride_t + c, state_base = gid.z * 3u * C + c;
+  const uint hist_base = gid.z * (T + 3u) * C + c;
+  // Where these channels go: queries, keys or values.
+  device uint16_t* out = c < q_dim ? q_out : c < q_dim + k_dim ? k_out : v_out;
+  const uint width = c < q_dim ? q_dim : c < q_dim + k_dim ? k_dim : v_dim;
+  const uint out_base = gid.z * T * width + c - (c < q_dim ? 0u : c < q_dim + k_dim ? q_dim : q_dim + k_dim);
+
+  float4x4 rows;   // four taps of each channel, turned to four channels of each tap
+  #pragma unroll
+  for (uint i = 0; i < 4u; ++i) rows[i] = nc_decode4(nc_raw4(conv_weight, (c + i) * 4u), bf16);
+  const float4x4 w = transpose(rows);
+
+  // The raw input at position p of the step; the three before it come from the memory.
+  ushort4 tap[4];
+  #pragma unroll
+  for (uint i = 0; i < 3u; ++i)
+    tap[i + 1u] = first + i >= 3u ? nc_raw4(packed_in, in_base + (first + i - 3u) * desc.in_stride_t)
+                                  : nc_raw4(conv_state_in, state_base + (first + i) * C);
+  if (write_hist && first == 0u) {
+    #pragma unroll
+    for (uint i = 0; i < 3u; ++i) nc_write4(conv_history, hist_base + i * C, tap[i + 1u]);
   }
-
-  const bool is_bf16 = (desc.io_is_bf16 != 0u);
-  const bool write_hist = (desc.flags & 1u) != 0u;
-  const uint32_t state_len = desc.conv_k - 1u;
-  const uint64_t state_batch_off = uint64_t(b) * uint64_t(state_len) * uint64_t(C);
-  const uint64_t in_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.in_stride_t);
-  const uint64_t w_base = uint64_t(c) * uint64_t(desc.conv_k);
-
-  // Copy initial conv_state prefix into conv_history once (t == 0) if capturing rollback history.
-  if (write_hist && t == 0u) {
-    const uint64_t hist_batch_off = uint64_t(b) * uint64_t(desc.T + state_len) * uint64_t(C);
-    for (uint32_t j = 0u; j < state_len; ++j) {
-      conv_history[hist_batch_off + uint64_t(j) * uint64_t(C) + uint64_t(c)] =
-          conv_state_in[state_batch_off + uint64_t(j) * uint64_t(C) + uint64_t(c)];
-    }
+  const uint end = min(first + kConvTokens, T);
+  #pragma clang loop unroll(disable)
+  for (uint t = first; t < end; ++t) {
+    tap[0] = tap[1];
+    tap[1] = tap[2];
+    tap[2] = tap[3];
+    tap[3] = nc_raw4(packed_in, in_base + t * desc.in_stride_t);
+    if (write_hist) nc_write4(conv_history, hist_base + (3u + t) * C, tap[3]);
+    float4 acc = 0.0f;
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) acc = fma(nc_decode4(tap[j], bf16), w[j], acc);
+    nc_write4(out, out_base + t * width, nc_encode4(acc * (1.0f / (1.0f + exp(-acc))), bf16));
   }
-
-  // Record raw current input into conv_history and final contiguous conv_state_out.
-  const uint16_t raw_curr =
-      packed_in[in_batch_off + uint64_t(t) * uint64_t(desc.in_stride_t) + uint64_t(c)];
-  if (write_hist) {
-    const uint64_t hist_batch_off = uint64_t(b) * uint64_t(desc.T + state_len) * uint64_t(C);
-    conv_history[hist_batch_off + uint64_t(state_len + t) * uint64_t(C) + uint64_t(c)] = raw_curr;
-  }
-
-  // Write final contiguous conv_state_out when t == desc.T - 1 (covers T < state_len cleanly).
-  if (t + 1u == desc.T) {
-    for (uint32_t j = 0u; j < state_len; ++j) {
-      // Slot j of new state corresponds to position (T - state_len + j) relative to start of chunk.
-      const int32_t src_pos = int32_t(desc.T) - int32_t(state_len) + int32_t(j);
-      uint16_t val_bits = 0u;
-      if (src_pos < 0) {
-        const uint32_t old_slot = uint32_t(int32_t(state_len) + src_pos);
-        val_bits = conv_state_in[state_batch_off + uint64_t(old_slot) * uint64_t(C) + uint64_t(c)];
-      } else {
-        val_bits = packed_in[in_batch_off + uint64_t(src_pos) * uint64_t(desc.in_stride_t) +
-                             uint64_t(c)];
-      }
-      conv_state_out[state_batch_off + uint64_t(j) * uint64_t(C) + uint64_t(c)] = val_bits;
-    }
-  }
-
-  // Causal depthwise conv1d: tap j in [0..conv_k-1], tap (conv_k-1) is current token t.
-  float acc = 0.0f;
-  for (uint32_t j = 0u; j < desc.conv_k; ++j) {
-    const int32_t pos = int32_t(t) - int32_t(state_len) + int32_t(j);
-    float x_tap = 0.0f;
-    if (pos < 0) {
-      const uint32_t old_slot = uint32_t(int32_t(state_len) + pos);
-      x_tap = nc_load16(conv_state_in,
-                        state_batch_off + uint64_t(old_slot) * uint64_t(C) + uint64_t(c),
-                        is_bf16);
-    } else {
-      x_tap = nc_load16(packed_in,
-                        in_batch_off + uint64_t(pos) * uint64_t(desc.in_stride_t) + uint64_t(c),
-                        is_bf16);
-    }
-    const float w_tap = nc_load16(conv_weight, w_base + uint64_t(j), is_bf16);
-    acc = fma(x_tap, w_tap, acc);
-  }
-  const float y = nc_silu(acc);
-
-  const uint64_t bt = uint64_t(b) * uint64_t(desc.T) + uint64_t(t);
-  if (c < q_dim) {
-    nc_store16(q_out, bt * uint64_t(q_dim) + uint64_t(c), y, is_bf16);
-  } else if (c < q_dim + k_dim) {
-    nc_store16(k_out, bt * uint64_t(k_dim) + uint64_t(c - q_dim), y, is_bf16);
-  } else {
-    nc_store16(v_out, bt * uint64_t(v_dim) + uint64_t(c - q_dim - k_dim), y, is_bf16);
+  if (end == T) {
+    #pragma unroll
+    for (uint i = 0; i < 3u; ++i) nc_write4(conv_state_out, state_base + i * C, tap[i + 1u]);
   }
 }
 
@@ -542,30 +528,6 @@ inline void gdp_token_keys_impl(
   out[unit].beta = float4(beta[unit * 3u], beta[unit * 3u + 1u], beta[unit * 3u + 2u], 0.f);
 }
 
-// What one token brings to `Rows` state rows, the lane's part of it.
-template <bool BF, uint Rows>
-struct NcToken {
-  float4 k0, k1, k2, qv, unit, cross, read, beta;
-  float3 value[Rows];
-
-  inline void load(const device ushort* key, const device ushort* query, const device ushort* values,
-                   const device GdpTokenKeys& keys, uint Dv, uint lane) {
-    k0 = nc_load4<BF>(key, lane);
-    k1 = nc_load4<BF>(key + 128u, lane);
-    k2 = nc_load4<BF>(key + 256u, lane);
-    qv = nc_load4<BF>(query, lane);
-    unit = keys.unit;
-    cross = keys.cross;
-    read = keys.read;
-    beta = keys.beta;
-    #pragma unroll
-    for (uint r = 0; r < Rows; ++r)
-      value[r] = float3(nc_load16(values, r, BF), nc_load16(values, Dv + r, BF), nc_load16(values, 2u * Dv + r, BF));
-  }
-};
-
-// Every token waits for the state of the one before, and its own numbers come from memory: they are
-// asked for one token ahead, so the wait for them passes while the token before is worked out.
 // Grid: B x heads by ceil(Dv / (4 kRecurrenceRows)), 128 threads.
 template <bool BF, uint Dv>
 inline void gdp_recurrence_impl(
@@ -580,24 +542,25 @@ inline void gdp_recurrence_impl(
   float4 s[Rows];
   #pragma unroll
   for (uint r = 0; r < Rows; ++r) s[r] = from[r * 32u + lane];
-  NcToken<BF, Rows> now, next;
-  next.load(k + first * 384u, q + first * 128u, v + first * (3u * Dv) + row, keys[first], Dv, lane);
   #pragma clang loop unroll(disable)
   for (uint t = 0; t < tokens; ++t) {
-    now = next;
-    const uint unit = first + t * heads, ahead = first + min(t + 1u, tokens - 1u) * heads;
-    next.load(k + ahead * 384u, q + ahead * 128u, v + ahead * (3u * Dv) + row, keys[ahead], Dv, lane);
-    const float4 one = now.unit, cross = now.cross, read = now.read;
-    const float3 gain = one.xyz * now.beta.xyz;
+    const uint unit = first + t * heads;
+    const device ushort* key = k + unit * 384u;
+    const device ushort* value = v + unit * (3u * Dv) + row;
+    const float4 k0 = nc_load4<BF>(key, lane), k1 = nc_load4<BF>(key + 128u, lane), k2 = nc_load4<BF>(key + 256u, lane);
+    const float4 qv = nc_load4<BF>(q + unit * 128u, lane);
+    const float4 one = keys[unit].unit, cross = keys[unit].cross, read = keys[unit].read;
+    const float3 gain = one.xyz * keys[unit].beta.xyz;
     const float a = cross.w;
     #pragma unroll
     for (uint r = 0; r < Rows; ++r) {
-      const float4 p = a * simd_sum(float4(dot(s[r], now.k0), dot(s[r], now.k1), dot(s[r], now.k2), dot(s[r], now.qv)));
-      const float w0 = gain.x * (now.value[r].x - one.x * p.x);
-      const float w1 = gain.y * (now.value[r].y - one.y * fma(w0, cross.x, p.y));
-      const float w2 = gain.z * (now.value[r].z - one.z * fma(w1, cross.z, fma(w0, cross.y, p.z)));
+      const float4 p = a * simd_sum(float4(dot(s[r], k0), dot(s[r], k1), dot(s[r], k2), dot(s[r], qv)));
+      const float v0 = nc_load16(value, r, BF), v1 = nc_load16(value, Dv + r, BF), v2 = nc_load16(value, 2u * Dv + r, BF);
+      const float w0 = gain.x * (v0 - one.x * p.x);
+      const float w1 = gain.y * (v1 - one.y * fma(w0, cross.x, p.y));
+      const float w2 = gain.z * (v2 - one.z * fma(w1, cross.z, fma(w0, cross.y, p.z)));
       if (lane == 0u) y[unit * Dv + row + r] = one.w * fma(w2, read.z, fma(w1, read.y, fma(w0, read.x, p.w)));
-      s[r] = fma(w2, now.k2, fma(w1, now.k1, fma(w0, now.k0, a * s[r])));
+      s[r] = fma(w2, k2, fma(w1, k1, fma(w0, k0, a * s[r])));
     }
   }
   device float4* to = reinterpret_cast<device float4*>(s_out) + (tgid.x * Dv + row) * 32u;
@@ -1193,7 +1156,7 @@ inline void wide_residual_read2_norm_impl(
 //   write[s]     = 2 * sigmoid(write_logit[s])
 //   retention[s] = 1 - max_forget * sigmoid(-retention_logit[s])
 //   out[n, s, d] = retention[s] * in[n, s, d] + write[s] * (update[n, d] + extra[n, d])
-// Grid: ceil(H / 64) x N x 1, TG: 64 threads (48 TGs/row at H=3072 -> saturates M5 Max at N=1!).
+// Grid: N rows, 64 threads: a thread takes every 64th four channels.
 // ---------------------------------------------------------------------------
 template <typename PtrX, typename PtrU, typename PtrE, typename PtrWL, typename PtrRL>
 inline void wide_residual_write_impl(
@@ -1204,41 +1167,35 @@ inline void wide_residual_write_impl(
     PtrRL retention_logit,
     device uint16_t* x_out,
     thread const WideResidualWriteDesc& desc,
-    uint2 gid) {
-  const uint32_t d = gid.x;
-  const uint32_t row = gid.y;
-  if (d >= desc.H || row >= desc.N || desc.S == 0u) {
-    return;
-  }
-  const bool is_bf16 = (desc.io_is_bf16 != 0u);
-  const bool has_extra = (desc.flags & 1u) != 0u;
-  const bool round_w = (desc.flags & 2u) != 0u;
+    uint row,
+    uint lid) {
+  const uint S = min(desc.S, 4u), H = desc.H;
+  if (row >= desc.N) return;
+  const bool bf16 = desc.io_is_bf16 != 0u, has_extra = (desc.flags & 1u) != 0u, round_w = (desc.flags & 2u) != 0u;
   const float max_forget = as_type<float>(desc.max_forget_bits);
-
-  const uint64_t u_idx = uint64_t(row) * uint64_t(desc.H) + uint64_t(d);
-  float u_val = nc_load16(update, u_idx, is_bf16);
-  if (has_extra) {
-    u_val += nc_load16(extra_update, u_idx, is_bf16);
-  }
-  const uint64_t row_stream_base = uint64_t(row) * uint64_t(desc.S) * uint64_t(desc.H);
-  for (uint32_t s = 0u; s < desc.S; ++s) {
-    float w = 2.0f * nc_sigmoid(float(write_logit[s]));
-    float r = 1.0f - max_forget * nc_sigmoid(-float(retention_logit[s]));
+  float w[4], r[4];
+  #pragma unroll
+  for (uint s = 0u; s < 4u; ++s) {
+    if (s >= S) continue;
+    w[s] = 2.0f * nc_sigmoid(float(write_logit[s]));
+    r[s] = 1.0f - max_forget * nc_sigmoid(-float(retention_logit[s]));
     if (round_w) {
-      w = nc_round_io(w, is_bf16);
-      r = nc_round_io(r, is_bf16);
+      w[s] = nc_round_io(w[s], bf16);
+      r[s] = nc_round_io(r[s], bf16);
     }
-    const uint64_t idx = row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d);
-    const float xv = nc_load16(x_streams, idx, is_bf16);
-    nc_store16(x_out, idx, fma(w, u_val, r * xv), is_bf16);
+  }
+  for (uint d = lid * 4u; d < H; d += 256u) {
+    float4 u = nc_decode4(nc_raw4(update, row * H + d), bf16);
+    if (has_extra) u += nc_decode4(nc_raw4(extra_update, row * H + d), bf16);
+    #pragma unroll
+    for (uint s = 0u; s < 4u; ++s) {
+      if (s >= S) continue;
+      const uint at = (row * desc.S + s) * H + d;
+      nc_write4(x_out, at, nc_encode4(fma(float4(w[s]), u, r[s] * nc_decode4(nc_raw4(x_streams, at), bf16)), bf16));
+    }
   }
 }
 
-// ---------------------------------------------------------------------------
-// Impl 7b: Fused Wide Residual Write + Next Sublayer Read + RMSNorm (1 Pass!)
-// Eliminates re-reading the 3 streams from DRAM between consecutive sublayers.
-// Grid: N x 1 x 1, TG: 256 threads.
-// ---------------------------------------------------------------------------
 template <typename PtrX, typename PtrU, typename PtrE,
           typename PtrWL, typename PtrRL, typename PtrNextL, typename PtrNW>
 inline void wide_residual_write_read_norm_impl(
@@ -1659,10 +1616,11 @@ kernel void nemochonk_wide_residual_write(
     const device float* retention_logit [[buffer(4)]],
     device uint16_t* x_out [[buffer(5)]],
     constant nemochonk_gdp::WideResidualWriteDesc& desc [[buffer(6)]],
-    uint2 gid [[thread_position_in_grid]]) {
+    uint row [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]]) {
   nemochonk_gdp::WideResidualWriteDesc d = desc;
   nemochonk_gdp::wide_residual_write_impl(
-      x_streams, update, extra_update, write_logit, retention_logit, x_out, d, gid);
+      x_streams, update, extra_update, write_logit, retention_logit, x_out, d, row, lid);
 }
 
 kernel void nemochonk_wide_residual_write_read_norm(

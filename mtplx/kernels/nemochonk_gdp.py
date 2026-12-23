@@ -32,6 +32,8 @@ from typing import Any, Optional
 
 import mlx.core as mx
 
+from mtplx.kernels.launch_params import launch_params
+
 __all__ = [
     "gdp_conv_silu_split",
     "gdp_fused_step",
@@ -56,6 +58,7 @@ _V3_SHADER_DIR = (
 )
 _STANDALONE_MARKER = "// --- MTPLX_STANDALONE_ENTRY_POINTS ---"
 
+_CONV_TOKENS = 16  # kConvTokens of the shader
 _RECURRENCE_ROWS = 4  # kRecurrenceRows of the shader
 
 _ROUTE_COUNTERS: dict[str, int] = {
@@ -412,7 +415,7 @@ def _kernel_wide_write():
           desc.read_flags = 0u;
           nemochonk_gdp::wide_residual_write_impl(
               x_streams, update, extra_update, write_logit, retention_logit, x_out, desc,
-              uint2(thread_position_in_grid.x, thread_position_in_grid.y));
+              threadgroup_position_in_grid.x, thread_index_in_threadgroup);
         """,
     )
 
@@ -522,9 +525,8 @@ def gdp_gates(
 
     has_lb = 1 if lower_bound is not None else 0
     lb_bits = _float_to_u32(float(lower_bound)) if lower_bound is not None else 0
-    params = mx.array(
-        [B, T, Hv, H, has_lb, lb_bits, io_bf16, d_stride, int(decay_offset), b_stride, int(beta_offset)],
-        dtype=mx.uint32,
+    params = launch_params(
+        B, T, Hv, H, has_lb, lb_bits, io_bf16, d_stride, int(decay_offset), b_stride, int(beta_offset),
     )
     total = B * T * Hv
     tg = 128
@@ -586,18 +588,12 @@ def gdp_conv_silu_split(
         raise ValueError(f"packed_qkv last dim {in_stride} < required C_qkv {c_qkv}")
     if conv_state.shape != (B, state_len, c_qkv):
         raise ValueError(f"conv_state must be {(B, state_len, c_qkv)}, got {conv_state.shape}")
-    if conv_weight.shape != (c_qkv, conv_k):
-        raise ValueError(f"conv_weight must be {(c_qkv, conv_k)}, got {conv_weight.shape}")
+    if conv_weight.shape != (c_qkv, 4) or any(dim % 4 for dim in (q_dim, k_dim, v_dim)):
+        raise ValueError(f"conv_weight must be {(c_qkv, 4)} over multiples of 4 channels, got {conv_weight.shape}")
 
     flags = 1 if capture_history else 0
     hist_shape = (B, T + state_len, c_qkv) if capture_history else (1,)
-    params = mx.array(
-        [B, T, Hk, Hv, Dk, Dv, H, conv_k, in_stride, io_bf16, flags],
-        dtype=mx.uint32,
-    )
-    tg = 128
-    grid_x = ((c_qkv + tg - 1) // tg) * tg
-
+    params = launch_params(B, T, Hk, Hv, Dk, Dv, H, conv_k, in_stride, io_bf16, flags)
     q_u16, k_u16, v_u16, st_u16, hist_u16 = _kernel_gdp_conv_split()(
         inputs=[
             _as_u16_contiguous(packed_qkv, dtype),
@@ -605,8 +601,8 @@ def gdp_conv_silu_split(
             _as_u16_contiguous(conv_weight, dtype),
             params,
         ],
-        grid=(grid_x, T, B),
-        threadgroup=(tg, 1, 1),
+        grid=(c_qkv // 4, (T + _CONV_TOKENS - 1) // _CONV_TOKENS, B),
+        threadgroup=(128, 1, 1),
         output_shapes=[
             (B, T, Hk, Dk),
             (B, T, Hk, H, Dk),
@@ -667,21 +663,8 @@ def gdp_householder_h3(
 
     scale_val = (1.0 / math.sqrt(float(Dk))) if q_scale is None else float(q_scale)
     flags = (1 if l2_norm_qk else 0) | 2 | (4 if capture_snapshots else 0)
-    params = mx.array(
-        [
-            B,
-            T,
-            Hv,
-            Hk,
-            Dv,
-            Dk,
-            H,
-            flags,
-            _float_to_u32(l2_eps),
-            _float_to_u32(scale_val),
-            io_bf16,
-        ],
-        dtype=mx.uint32,
+    params = launch_params(
+        B, T, Hv, Hk, Dv, Dk, H, flags, _float_to_u32(l2_eps), _float_to_u32(scale_val), io_bf16,
     )
     snap_shape = (B, T + 1, Hv, Dv, Dk) if capture_snapshots else (1,)
     dv_tiles = (Dv + 3) // 4
@@ -692,7 +675,7 @@ def gdp_householder_h3(
         bits = ("BF", bool(io_bf16))
         qb, kb, vb = (_as_u16_contiguous(a, dtype) for a in (q, k, v))
         keys = _kernel_gdp_token_keys()(
-            inputs=[qb, kb, _as_f32(decay), _as_f32(beta), mx.array([l2_eps, scale_val], dtype=mx.float32)],
+            inputs=[qb, kb, _as_f32(decay), _as_f32(beta), launch_params(l2_eps, scale_val, dtype=mx.float32)],
             grid=(B * T * Hv * 32, 1, 1),
             threadgroup=(32, 1, 1),
             output_shapes=[(B * T * Hv, 16)],
@@ -766,10 +749,7 @@ def gdp_rollback_o1(
         conv_vec4 = 0
         conv_out_shape = (1,)
 
-    params = mx.array(
-        [B, T_snap, s_elem_count, int(conv_state_len), c_qkv, has_conv],
-        dtype=mx.uint32,
-    )
+    params = launch_params(B, T_snap, s_elem_count, int(conv_state_len), c_qkv, has_conv)
     tg = 128
     total_work = s_vec4 + conv_vec4
     grid_x = ((total_work + tg - 1) // tg) * tg
@@ -809,10 +789,7 @@ def gdp_gated_norm(
     io_bf16 = _io_is_bf16(dtype)
     B, T, Hv, Dv = (int(x) for x in y.shape)
     g_stride = (Hv * Dv) if gate_stride_t is None else int(gate_stride_t)
-    params = mx.array(
-        [B, T, Hv, Dv, _float_to_u32(eps), io_bf16, g_stride, int(gate_offset)],
-        dtype=mx.uint32,
-    )
+    params = launch_params(B, T, Hv, Dv, _float_to_u32(eps), io_bf16, g_stride, int(gate_offset))
     total_groups = B * T * Hv
     num_tgs = (total_groups + 3) // 4
     out_u16 = _kernel_gdp_gated_norm()(
@@ -905,13 +882,9 @@ def gdp_fused_step(
         dtype = packed_proj.dtype
         proj = _as_u16_contiguous(packed_proj, dtype)
         gates = proj if packed_gates is None else _as_u16_contiguous(gates_src, gates_src.dtype)
-        params = mx.array(
-            [
-                T, c_total, gates_stride, decay_off, _float_to_u32(eps), _float_to_u32(l2_eps),
-                int(lower_bound is not None), _float_to_u32(lower_bound or 0.0),
-                _io_is_bf16(gates_src.dtype),
-            ],
-            dtype=mx.uint32,
+        params = launch_params(
+            T, c_total, gates_stride, decay_off, _float_to_u32(eps), _float_to_u32(l2_eps),
+            int(lower_bound is not None), _float_to_u32(lower_bound or 0.0), _io_is_bf16(gates_src.dtype),
         )
         if output_signs is not None and (output_signs.shape != (out_dim,) or output_signs.dtype != mx.int8):
             raise ValueError("Expected one int8 sign per GDP output channel")
@@ -1035,7 +1008,7 @@ def wide_residual_read_norm(
         if apply_norm
         else mx.zeros((1,), dtype=mx.uint16)
     )
-    params = mx.array([N, S, H, _float_to_u32(eps), io_bf16, flags], dtype=mx.uint32)
+    params = launch_params(N, S, H, _float_to_u32(eps), io_bf16, flags)
     out_u16 = _kernel_wide_read_norm()(
         inputs=[
             _as_u16_contiguous(x_streams.reshape(N, S, H), dtype),
@@ -1071,7 +1044,7 @@ def wide_residual_read2_norm(
     for dim in lead_shape:
         N *= int(dim)
     flags = 1 | (2 if round_factors else 0)
-    params = mx.array([N, S, H, _float_to_u32(eps), io_bf16, flags], dtype=mx.uint32)
+    params = launch_params(N, S, H, _float_to_u32(eps), io_bf16, flags)
     out_a, out_b = _kernel_wide_read2_norm()(
         inputs=[
             _as_u16_contiguous(x_streams.reshape(N, S, H), dtype),
@@ -1118,9 +1091,9 @@ def wide_residual_write(
         if has_extra
         else mx.zeros((1,), dtype=mx.uint16)
     )
-    params = mx.array([N, S, H, _float_to_u32(max_forget), io_bf16, flags], dtype=mx.uint32)
-    tg = 64
-    grid_x = ((H + tg - 1) // tg) * tg
+    params = launch_params(N, S, H, _float_to_u32(max_forget), io_bf16, flags)
+    if H % 4 or S > 4:
+        raise ValueError(f"Expected at most 4 streams of a multiple of 4 channels, got {(S, H)}")
     out_u16 = _kernel_wide_write()(
         inputs=[
             _as_u16_contiguous(x_streams.reshape(N, S, H), dtype),
@@ -1130,8 +1103,8 @@ def wide_residual_write(
             _as_f32(retention_logit.reshape(S)),
             params,
         ],
-        grid=(grid_x, N, 1),
-        threadgroup=(tg, 1, 1),
+        grid=(N * 64, 1, 1),
+        threadgroup=(64, 1, 1),
         output_shapes=[(N, S, H)],
         output_dtypes=[mx.uint16],
     )[0]
@@ -1174,7 +1147,7 @@ def wide_residual_write_read_norm(
             _as_u16_contiguous(x_streams, dtype), _as_u16_contiguous(update.reshape(N, H), dtype),
             _as_f32(write_logit.reshape(S)), _as_f32(retention_logit.reshape(S)),
             _as_f32(next_read_logit.reshape(S)), _as_u16_contiguous(next_norm_weight.reshape(H), dtype),
-            mx.array([_float_to_u32(max_forget), _float_to_u32(eps), H], dtype=mx.uint32),
+            launch_params(_float_to_u32(max_forget), _float_to_u32(eps), H),
         ]
         shapes = [x_streams.shape, (*lead_shape, H)]
         if shortcut is not None:
@@ -1212,19 +1185,7 @@ def wide_residual_write_read_norm(
         if apply_norm
         else mx.zeros((1,), dtype=mx.uint16)
     )
-    params = mx.array(
-        [
-            N,
-            S,
-            H,
-            _float_to_u32(max_forget),
-            io_bf16,
-            flags,
-            _float_to_u32(eps),
-            read_flags,
-        ],
-        dtype=mx.uint32,
-    )
+    params = launch_params(N, S, H, _float_to_u32(max_forget), io_bf16, flags, _float_to_u32(eps), read_flags)
     x_out_u16, next_u16 = _kernel_wide_write_read_norm()(
         inputs=[
             _as_u16_contiguous(x_streams.reshape(N, S, H), dtype),

@@ -225,7 +225,13 @@ def open_for(rt: Any) -> Guard | None:
     full = getattr(text, "_mtplx_frspec_saved_head", None)
     if compact is None or full is None or getattr(text, "_mtplx_draft_lm_head", None) is not compact:
         return None
-    mask = _in_table(compact)
+    return for_head(compact)
+
+
+def for_head(compact: Any) -> Guard | None:
+    """A guard over ``compact``'s table, or None: switched off, or no such table."""
+
+    mask = _in_table(compact) if enabled() else None
     if mask is None:
         return None
     return Guard(
@@ -249,4 +255,4 @@ def reset_for_tests() -> None:
     _ACTIVE.set(None)
 
 
-__all__ = ["ENV", "Guard", "clear", "enabled", "full_head", "open_for", "totals"]
+__all__ = ["ENV", "Guard", "clear", "enabled", "for_head", "full_head", "open_for", "totals"]

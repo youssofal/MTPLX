@@ -45,6 +45,7 @@ struct ArraySpec {
   uint64_t data_size = 0;  // in elements, as MLX keeps it
   uint8_t flags = 0;  // 1 contiguous, 2 row contiguous, 4 column contiguous
   int alias_input = -1;  // outputs: the input whose data this one shares
+  bool pages = false;  // inputs: a bank reached by page number, of any length on axis 0
 };
 
 struct StepSpec {
@@ -657,7 +658,8 @@ class Engine {
 
   // Commits `buffer` and sleeps until it completes or `bound_ns` passes.
   bool commit_and_wait(id<MTLCommandBuffer> buffer, uint64_t bound_ns);
-  uint64_t wait_bound(const Program& program) const;
+  // `patient`: kPatientStepWaitFloorNs in place of an untouched default floor.
+  uint64_t wait_bound(const Program& program, bool patient = false) const;
   void abandon(
       id<MTLCommandBuffer> buffer,
       Program& program,

@@ -195,8 +195,11 @@ inline bool same_view(const mx::array& a, const mx::array& b) {
 template <class Executor, class Tape, class Bridge>
 Step replay(Executor& engine, Tape& draft, Tape& verify, RunOptions first, RunOptions last,
             const Inputs& inputs, const mx::array& meta, const Inputs& target, Bridge&& bridge,
-            const Inputs& extra = {}) {
-  if (inputs.size() != 7 || draft.inputs.size() != inputs.size() || draft.outputs.size() < 5 ||
+            const Inputs& extra = {}, size_t draft_extra = 0) {
+  // The last `draft_extra` of `extra` say where the draft head's pages are:
+  // both launches read them.
+  if (inputs.size() != 7 || draft_extra > extra.size() ||
+      draft.inputs.size() != inputs.size() + draft_extra || draft.outputs.size() < 5 ||
       verify.inputs.size() != 4 + draft.outputs.size() + target.size() + extra.size() ||
       verify.outputs.size() != 8 + target.size())
     throw std::invalid_argument("MTP split program layout mismatch");
@@ -204,7 +207,9 @@ Step replay(Executor& engine, Tape& draft, Tape& verify, RunOptions first, RunOp
   first.patient_default_floor = last.patient_default_floor = true;
   std::vector<mx::array> proposed;
   proposed.reserve(draft.outputs.size());
-  step.reason = engine.run(draft, inputs, &proposed, first);
+  Inputs head = inputs;
+  head.insert(head.end(), extra.end() - draft_extra, extra.end());
+  step.reason = engine.run(draft, head, &proposed, first);
   if (!step.reason.empty()) return step;
   step.drafted = true;
   step.draft = engine.last();

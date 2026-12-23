@@ -1023,9 +1023,21 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         at directory: String,
         expectedRepoID: String? = nil
     ) -> Bool {
-        PackCheckMemo.answer("complete|\(expectedRepoID ?? "")", directory: directory) {
+        PackCheckMemo.answer(
+            "complete|\(expectedRepoID ?? "")",
+            directory: directory,
+            guess: { looksInstalled(at: directory) }
+        ) {
             checkCompleteInstall(at: directory, expectedRepoID: expectedRepoID)
         }
+    }
+
+    /// The guess a first list is drawn from: a checkpoint's config is
+    /// there and no transfer was left unfinished. Three file lookups.
+    private static func looksInstalled(at directory: String) -> Bool {
+        let fm = FileManager.default
+        return !fm.fileExists(atPath: directory + "/.mtplx-transfer.json")
+            && (fm.fileExists(atPath: directory + "/config.json") || fm.fileExists(atPath: directory + "/params.json"))
     }
 
     private static func checkCompleteInstall(
@@ -3240,7 +3252,10 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let discovered = modelLibrary.discoverCompleteModels()
         // Remember what each readable folder holds, so its packs stay listed
         // (as not connected) while its drive is unplugged.
-        ModelFolderIndex.record(library: modelLibrary, discovered: discovered)
+        // A guessed list records nothing: the checked one that follows does.
+        if !PackCheckMemo.guessing {
+            ModelFolderIndex.record(library: modelLibrary, discovered: discovered)
+        }
         for local in discovered {
             let installed = catalogPack(local.path)
             let listedIndex = listedInstalls[local.path]?.first {

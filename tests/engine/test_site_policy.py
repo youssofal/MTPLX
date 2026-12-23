@@ -8,6 +8,7 @@ module is not needed: ``site_fakes.FakeEngine`` replays by calling the function.
 from __future__ import annotations
 
 import json
+import sys
 
 import mlx.core as mx
 import pytest
@@ -263,6 +264,35 @@ def test_a_call_the_executor_declines_goes_to_mlx_and_is_counted_with_its_reason
     assert driver.site.report()["fallback"]["state_shared"] == 1
 
 
+def test_a_bank_somebody_still_holds_is_copied_and_the_step_runs_compiled(monkeypatch):
+    monkeypatch.setattr(site_module._runtime, "donatable", lambda array: True)
+    engine = FakeEngine(_fn, clobbered=(1,))
+    run = engine.try_run
+
+    def try_run(program, inputs, *, profile=False, extra_refs=1):
+        # As the module counts them: this list, the call's argument, the caller's places.
+        if sys.getrefcount(inputs[1]) > 2 + extra_refs:
+            return None, "state_shared"
+        return run(program, inputs, extra_refs=extra_refs)
+
+    engine.try_run = try_run
+    driver = _Driver(_site(engine))
+    for step in range(6):
+        driver.call("k", _inputs(step))
+    inputs = _inputs(6)
+    snapshot = inputs[1]  # a chat just put away
+    driver.call("k", inputs)  # a caller that keeps the bank it handed in: MLX serves
+    assert driver.kinds[-1] == "fallback" and "own_copies" not in driver.site.report()
+    begin = driver.site.begin
+    driver.site.begin = lambda *a, **k: begin(*a, **k, own_copies=True)
+    driver.call("k", inputs)
+    assert driver.kinds[-1] == "native"
+    assert engine.run_inputs[-1][1] is not snapshot
+    assert mx.array_equal(engine.run_inputs[-1][1], snapshot).item()
+    report = driver.site.report()
+    assert report["own_copies"] == 1 and report["fallback"]["state_shared"] == 1
+
+
 def test_a_failed_run_refuses_the_key_and_mlx_serves_the_call():
     engine = FakeEngine(_fn)
     driver = _Driver(_site(engine))
@@ -305,6 +335,33 @@ def test_a_lost_replay_that_wrote_its_inputs_ends_the_call_and_refuses_the_key()
     driver.call("k", _inputs(7))
     assert driver.kinds[-1] == "fallback"
     assert driver.site.report()["fallback"]["refused:replay_lost_timeout"] == 1
+
+
+def test_a_lost_lead_is_counted_on_the_site_that_started_it():
+    """Two replays follow each other on the GPU, the second never ends: the error names no site."""
+    from types import SimpleNamespace
+
+    from mtplx.engine.runtime import Engine, ReplayLost
+
+    served, lost = (_Driver(_site(FakeEngine(_fn, clobbered=(1,)))) for _ in range(2))
+    for driver in (served, lost):
+        for step in range(6):
+            driver.call("k", _inputs(step))
+        assert driver.kinds[-1] == "native"
+    before = [driver.site.report()["native"] for driver in (served, lost)]
+    run = dict.fromkeys(("encode_ns", "gpu_ns", "cpu_ns", "wall_ns", "wait_ns"), 1000)
+    for runs in ([run], [run, {**run, "gpu_ns": 0}]):  # it never ended, or it ended in an error
+        engine = SimpleNamespace(
+            leads=[(served.site, {}), (lost.site, {})],
+            _native=SimpleNamespace(
+                finish_leads=lambda keep: "failed:timeout: a lead did not complete", lead_runs=lambda runs=runs: runs),
+        )
+        with pytest.raises(ReplayLost):
+            Engine.finish_leads(engine)
+        assert engine.leads == []
+    assert [driver.site.report()["native"] for driver in (served, lost)] == [before[0], before[1] - 2]
+    assert lost.site.report()["fallback"]["replay_lost"] == 2
+    assert "replay_lost" not in served.site.report()["fallback"]
 
 
 def test_a_lost_replay_that_wrote_nothing_is_a_refused_key_and_mlx_serves():
@@ -1342,6 +1399,51 @@ def test_a_recording_with_a_copy_the_live_step_does_not_make_is_recorded_again()
     assert report["programs_refused"] == {} and report["programs_live"] == 2
     newest = list(lane.site._entries.values())[-1]
     assert [step.kernel_name for step in newest.ir.steps] == steady
+
+
+def test_a_new_row_count_is_recorded_once_unless_it_carries_a_copy():
+    """A group's step at another row count: the library splits its products
+    into other launches, so only the copies are compared with the live one."""
+
+    engine = FakeEngine(_fn)
+    four = ["affine_qmv_wide_nv_4", _GDN]
+    six = ["affine_qmv_wide_nv_3", "affine_qmv_wide_nv_3", _GDN]
+    engine.kernels_by_build = [four, four, six, [_COPY, *six], six]
+    lane = _Lane(_site(engine, family_spans_rows=True))
+    for step in range(4):
+        lane.call(("step", 4), _inputs(step), family="step", kin="step")
+    assert lane.kinds == ["record", "record", "verify", "native"]
+    for step in range(4, 7):
+        lane.call(("step", 6), _inputs(step), family="step", kin="step")
+    assert lane.kinds[4:] == ["record", "verify", "native"]
+    # A bank something still held at the join: one copy more, recorded again.
+    for step in range(7, 11):
+        lane.call(("step", 7), _inputs(step), family="step", kin="step")
+    assert lane.kinds[7:] == ["record", "record", "verify", "native"]
+    newest = list(lane.site._entries.values())[-1]
+    assert [step.kernel_name for step in newest.ir.steps] == six
+
+
+def test_a_call_that_makes_constants_while_it_traces_is_not_the_recording():
+    """The first call of a step traces it and makes small operands on the way. That call's program
+    would hold a snapshot of them; from the next call on they are pinned."""
+
+    engine, operands, calls = FakeEngine(_fn), ["divisor"], []
+
+    def traced(xs):
+        calls.append(1)
+        if len(calls) == 2:  # inside the first recorded call (the first is the lane's own reference)
+            operands.append("amplitude")
+        return _fn(xs)
+
+    site = _site(engine, family_spans_rows=True)
+    site.pin_before_each_recording(lambda: list(operands))
+    lane = _Lane(site)
+    lane.fn = traced
+    for step in range(5):
+        lane.call(("step", 4), _inputs(step), family="step", kin="step")
+    assert lane.kinds == ["record", "record", "record", "verify", "native"]
+    assert engine.pinned[-2:] == ["divisor", "amplitude"]
 
 
 def test_a_program_its_kin_vouches_for_is_still_checked_bit_for_bit():

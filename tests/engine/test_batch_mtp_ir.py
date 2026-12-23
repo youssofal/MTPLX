@@ -7,7 +7,7 @@ import mlx.core as mx
 import pytest
 from site_fakes import FakeEngine
 
-from mtplx.batching.qwen4_mtp_ir import reuse_draft_banks, reuse_recurrent_state
+from mtplx.batching.qwen4_mtp_ir import reuse_draft_banks, reuse_recurrent_state, reuse_round_state
 from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR, StepIR
 from mtplx.engine.site import ReplaySite
 from mtplx.kernels.gdn_batched_commit import COMMIT_KERNEL
@@ -50,6 +50,74 @@ def test_draft_reuses_only_the_last_snapshot(supports, dtype):
     assert ir.steps[2].bindings == [(0, 0, 0, "r")]
 
 
+def test_three_drafts_write_one_bank_with_or_without_page_inputs():
+    """MLX copies the bank before the second and the third row; both copies go."""
+
+    bank = ArrayIR(0, 0, (2, 1, 8, 4), "bfloat16", (32, 32, 4, 1), 128, 64, 3)
+    empty = replace(bank, buffer=-1)
+    scatter = "scatterbfloat16uint32_none_1_updc_true_nwork1_int"
+
+    def copy(a, b):
+        return _step("vn_copybfloat16bfloat16", (0, a, 0, "r"), (1, b, 0, "w"), inline=[(2, (64).to_bytes(4, "little"))])
+
+    def recorded(page_inputs, lengths=(128, 160, 144)):  # a free buffer may be a little too long
+        return ProgramIR(
+            "draft", [BufferIR(0, "input", lengths[0], 3, True), BufferIR(1, "temp", lengths[1]),
+                      BufferIR(2, "output", lengths[2], 7)],
+            [_step(scatter, (2, 0, 0, "w")), _step("attend", (0, 0, 0, "r")),
+             copy(0, 1), _step(scatter, (2, 1, 0, "w")), _step("attend", (0, 1, 0, "r")),
+             copy(1, 2), _step(scatter, (2, 2, 0, "w")), _step("attend", (0, 2, 0, "r"))],
+            [empty] * 3 + [bank] + [empty] * (3 + page_inputs),
+            [empty] * 7 + [replace(bank, buffer=2)] + [empty] * 3,
+        )
+
+    for page_inputs, lengths in ((0, (128, 160, 144)), (3, (160, 128, 128))):
+        ir = recorded(page_inputs, lengths)
+        reuse_draft_banks(ir)
+        assert ir.check() == [] and ir.output_alias == {7: 3} and [b.id for b in ir.buffers] == [0]
+        assert [s.kernel_name[:7] for s in ir.steps] == ["scatter", "attend"] * 3
+        assert all(b == 0 for s in ir.steps for _, b, _, _ in s.bindings)
+        assert [s.barrier_before for s in ir.steps] == [False, False, True, False, True, False]
+        reuse_draft_banks(ir)  # a second pass finds nothing left to do
+        assert len(ir.steps) == 6
+
+    # In a round that also checks, the repair writes the last bank once more, without a copy.
+    # A small bank is copied one element a thread.
+    ir = recorded(3)
+    for step in (ir.steps[2], ir.steps[5]):
+        step.kernel_name, step.dispatch, step.inline = "v_copybfloat16bfloat16", ("threads", (64, 1, 1), (32, 1, 1)), []
+    ir.steps.append(_step(scatter, (2, 2, 0, "w")))
+    ir.inputs, ir.outputs = [empty] * 4 + [bank] + [empty] * 6, [empty] * 4 + [replace(bank, buffer=2)] + [empty] * 6
+    ir.buffer(0).index, ir.buffer(2).index = 4, 4
+    reuse_round_state(ir)
+    assert ir.check() == [] and ir.output_alias == {4: 4} and len(ir.steps) == 7
+
+    # The library gave a copy memory that held something else until then: that use keeps its buffer.
+    ir = recorded(3)
+    ir.steps[:0] = [_step("gather", (1, 2, 0, "w")), _step("gemv", (0, 2, 0, "r"))]
+    reuse_draft_banks(ir)
+    assert ir.check() == [] and ir.output_alias == {7: 3} and len(ir.steps) == 8
+    assert [(b.id, b.role, b.index) for b in ir.buffers] == [(0, "input", 3), (2, "temp", -1)]
+    assert [s.bindings[0][1] for s in ir.steps] == [2, 2] + [0] * 6
+
+    # And the old banks' memory may go to other arrays once they are copied: those get buffers of their own.
+    ir = recorded(3)
+    ir.steps += [_step("gemv", (3, 0, 0, "w")), _step("gemv", (3, 1, 0, "w")), _step("add", (0, 0, 0, "r"), (1, 1, 0, "r"))]
+    reuse_draft_banks(ir)
+    assert ir.check() == [] and ir.output_alias == {7: 3} and len(ir.steps) == 9
+    assert [b.role for b in ir.buffers] == ["input", "temp", "temp"]
+    one, two = (b.id for b in ir.buffers[1:])
+    assert {b for s in ir.steps[:6] for _, b, _, _ in s.bindings} == {0}
+    assert sorted(b for s in ir.steps[6:8] for _, b, _, _ in s.bindings) == sorted(b for _, b, _, _ in ir.steps[8].bindings) == [one, two]
+
+    # Somebody still reads the bank as the second row left it: that copy stays, the first one goes.
+    ir = recorded(3)
+    ir.steps.append(_step("gather", (0, 1, 0, "r")))
+    reuse_draft_banks(ir)
+    assert ir.check() == [] and not ir.output_alias
+    assert [s.kernel_name[:7] for s in ir.steps] == ["scatter", "attend", "scatter", "attend", "vn_copy", "scatter", "attend", "gather"]
+
+
 def _recurrent_ir():
     state = ArrayIR(0, 0, (2, 1, 1, 32), "float32", (32, 32, 32, 1), 256, 64, 3)
     meta = pack("<9I", 2, 3, 1, 1, 32, 1, 65, 3, 15) + b"padding"
@@ -67,6 +135,7 @@ def _recurrent_ir():
 
 def test_recurrent_commit_reuses_only_unobserved_private_post_state():
     ir = _recurrent_ir()
+    ir.buffer(1).nbytes, ir.buffer(4).nbytes = 288, 272  # free buffers a little too long
     producer, commit = ir.steps
     meta = ir.buffer(2).data
     # A snapshot reader, a reused constant or an overlapping destination

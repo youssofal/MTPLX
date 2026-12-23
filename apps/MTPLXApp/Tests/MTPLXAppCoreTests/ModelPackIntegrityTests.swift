@@ -196,6 +196,83 @@ final class ModelPackIntegrityTests: XCTestCase {
         XCTAssertNotNil(broken())
     }
 
+    /// The first list after an install or an update is drawn from a look at
+    /// the folders: no pack is read for it and nothing it says is kept. The
+    /// checked list behind it, and Start, still get the real answer.
+    func testAGuessedListReadsNoPackAndIsNeverRemembered() throws {
+        let repo = "Example/Test-Model"
+        let pack = temporaryDirectory().appendingPathComponent("Example--Guessed", isDirectory: true)
+        let (_, shard2) = try makeHealthyShardedPack(at: pack)
+        // A weight file cut short: the pack would not load.
+        let handle = try FileHandle(forWritingTo: shard2)
+        try handle.truncate(atOffset: 8)
+        try handle.close()
+
+        PackCheckMemo.$guessing.withValue(true) {
+            XCTAssertTrue(MTPLXModelOption.hasCompleteInstall(at: pack.path, expectedRepoID: repo))
+            XCTAssertNil(MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo))
+        }
+        XCTAssertNotNil(
+            MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo),
+            "the guess was not remembered: the first real look finds the damage"
+        )
+        PackCheckMemo.$guessing.withValue(true) {
+            XCTAssertNotNil(
+                MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo),
+                "once checked, the answer leads and no guess replaces it"
+            )
+        }
+
+        // A transfer left unfinished is not even guessed as installed.
+        let half = temporaryDirectory().appendingPathComponent("Example--Half", isDirectory: true)
+        _ = try makeHealthyShardedPack(at: half)
+        try Data("{}".utf8).write(to: half.appendingPathComponent(".mtplx-transfer.json"))
+        PackCheckMemo.$guessing.withValue(true) {
+            XCTAssertFalse(MTPLXModelOption.hasCompleteInstall(at: half.path, expectedRepoID: repo))
+        }
+    }
+
+    /// What another build of the app remembered is good for the first list
+    /// and for nothing else: this build verifies every pack once itself.
+    func testAnotherBuildsAnswersAreGuessesUntilThisBuildHasChecked() throws {
+        let saved = temporaryDirectory().appendingPathComponent("pack-checks.json")
+        let folder = temporaryDirectory()
+        try Data("x".utf8).write(to: folder.appendingPathComponent("file"))
+        let fingerprint = try XCTUnwrap(PackCheckMemo.fingerprint(of: folder.path))
+        let earlier: [String: Any] = [
+            "build": "an earlier build",
+            "entries": [folder.path: ["fingerprint": fingerprint, "answers": ["test": false]]],
+        ]
+        try JSONSerialization.data(withJSONObject: earlier).write(to: saved)
+        PackCheckMemo.reset()
+        PackCheckMemo.location = saved
+        defer {
+            PackCheckMemo.location = nil
+            PackCheckMemo.reset()
+        }
+        var computed = 0
+        func ask(guessing: Bool) -> Bool {
+            PackCheckMemo.$guessing.withValue(guessing) {
+                PackCheckMemo.answer("test", directory: folder.path, guess: { true }) {
+                    computed += 1
+                    return true
+                }
+            }
+        }
+        XCTAssertFalse(ask(guessing: true), "the earlier build's answer about the same files")
+        XCTAssertEqual(computed, 0)
+        XCTAssertTrue(ask(guessing: false), "this build checks for itself")
+        XCTAssertEqual(computed, 1)
+        XCTAssertTrue(ask(guessing: true), "and its own answer leads from then on")
+
+        // The files changed since the earlier build looked: its answer is void.
+        PackCheckMemo.reset()
+        PackCheckMemo.location = saved
+        try Data("xy".utf8).write(to: folder.appendingPathComponent("file"))
+        XCTAssertTrue(ask(guessing: true), "the look at the folder, not a stale answer")
+        XCTAssertEqual(computed, 1)
+    }
+
     /// A file that cannot be opened for a moment (a drive that drops out, a
     /// wrong permission) comes back without having changed. The NO it
     /// caused must not outlive it, now or after a relaunch.

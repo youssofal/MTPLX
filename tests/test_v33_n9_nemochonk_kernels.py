@@ -817,6 +817,101 @@ def test_dsa_layernorm_fp8_cache_indexer_and_exact_topk(dtype: mx.Dtype) -> None
     assert np.array_equal(np.array(tied_idx)[0], np.arange(2048, dtype=np.int32))
 
 
+def _topk_reference(scores: np.ndarray, q_pos: np.ndarray, kv_len: int, k: int) -> np.ndarray:
+    """Keys above the k-th largest in index order, then the lowest indices that tie with it."""
+    out = np.full((scores.shape[0], k), -1, dtype=np.int32)
+    for r, pos in enumerate(q_pos):
+        n = max(0, min(kv_len, int(pos) + 1))
+        if n <= k:
+            out[r, :n] = np.arange(n)
+            continue
+        bits = scores[r, :n].view(np.uint32)
+        key = np.where(np.isnan(scores[r, :n]), 0, np.where(bits >> 31, ~bits, bits ^ 0x80000000)).astype(np.uint32)
+        cut = np.partition(key, n - k)[n - k]
+        above, ties = np.flatnonzero(key > cut), np.flatnonzero(key == cut)
+        out[r] = np.concatenate([above, ties[: k - above.size]])
+    return out
+
+
+def _topk_score_shapes(rng: np.random.Generator, q: int, n: int) -> Iterator[tuple[str, np.ndarray]]:
+    base = rng.standard_normal((q, n)).astype(np.float32)
+    yield "random", base
+    yield "many ties", np.round(base * 2) / 2
+    yield "two values", np.where(base > 0, 1.0, -1.0).astype(np.float32)
+    yield "all equal", np.full((q, n), 0.75, dtype=np.float32)
+    yield "zeros of both signs", np.where(base > 0, 0.0, -0.0).astype(np.float32)
+    yield "mostly zero", np.where(base > 1.9, base, 0.0).astype(np.float32)
+    blocks = base.copy()
+    blocks[:, n // 5 : n // 2] = -np.inf
+    blocks[:, -(n // 7) :] = -np.inf
+    yield "blocks of -inf", blocks
+    few = np.full((q, n), -np.inf, dtype=np.float32)
+    few[:, rng.choice(n, 900, replace=False)] = 1.5
+    yield "fewer finite scores than k", few
+    odd = base.copy()
+    odd[:, rng.choice(n, 700)] = np.nan
+    odd[:, rng.choice(n, 50)] = np.inf
+    yield "nan and inf", odd
+    passage = base * 0.01  # high scores side by side: a few stripes hold most of the list
+    passage[:, n // 3 : n // 3 + 2500] += 5
+    yield "one hot passage", passage
+    yield "a hot passage of ties", np.round(passage)
+    recent = base.copy()
+    recent[:, -3000:] += 4
+    yield "the last part matters most", recent
+    yield "rising", np.tile(np.arange(n, dtype=np.float32), (q, 1))
+    yield "falling", np.tile(np.arange(n, 0, -1, dtype=np.float32), (q, 1))
+    yield "any bits", rng.integers(0, 2**32, (q, n), dtype=np.uint64).astype(np.uint32).view(np.float32).copy()
+    # The scores dsa_topk_bracket looks at say the opposite of the rest of the row,
+    # so its range misses the cut and dsa_topk_cut has to search the row itself.
+    span = np.arange(257, dtype=np.int64) * n >> 8
+    seen = span[:-1] + ((np.arange(256) * 40503) & 0xFFFF) % np.diff(span)
+    low, high = np.abs(base) + 10, -np.abs(base)
+    low[:, seen], high[:, seen] = -5, 9
+    yield "sample sees only losers", low
+    yield "sample sees only winners", high
+
+
+@pytest.mark.parametrize("kv_len", [2049, 4097, 4272, 8193, 17088, 34176, 65536, 65537, 68352, 136704])
+def test_dsa_topk_split_route_returns_the_same_rows_in_the_same_order(kv_len: int) -> None:
+    rng = np.random.default_rng(kv_len)
+    stride = kv_len + 7  # a bank with room behind the live rows
+    for case, q in enumerate((1, 3, 4, 6) if kv_len <= 34176 else (3,)):
+        for name, scores in _topk_score_shapes(rng, q, stride):
+            q_pos = np.arange(kv_len - q, kv_len)
+            if case % 2:  # a query with no row, short rows, and one past the bank
+                q_pos = np.array([-1, 2047, 2048, kv_len + 3, kv_len // 2, 5])[:q]
+            want = _topk_reference(scores, q_pos, kv_len, 2048)
+            sc, pos = mx.array(scores), mx.array(q_pos.astype(np.int32))
+            for split in (True, False):
+                got = nc_dsa.dsa_topk_select(sc, pos, topk=2048, kv_len=kv_len, split=split)
+                assert np.array_equal(np.array(got), want), (name, q, split)
+
+
+def test_dsa_select_ignores_reserve_rows_and_neighbour_queries() -> None:
+    """A bank doubles its rows as it fills. Neither the spare rows nor the width may change a pick."""
+    rng = np.random.default_rng(34176)
+    live, q = 9000, 9
+    q_fp8 = mx.array(rng.integers(0, 0x70, (q, 4, 128), dtype=np.uint8))
+    weights = mx.array(rng.standard_normal((q, 4)).astype(np.float32))
+    rows = rng.integers(0, 0x70, (live, 132), dtype=np.uint8) | (rng.integers(0, 2, (live, 132), dtype=np.uint8) << 7)
+    rows[:, 128:] = np.frombuffer(np.float32(0.25).tobytes(), dtype=np.uint8)
+    bank = np.full((4 * live, 132), 0xFF, dtype=np.uint8)  # NaN keys with NaN scales behind the live rows
+    bank[:live] = rows
+    pos = np.arange(live - q, live, dtype=np.int32)
+    want = nc_dsa.dsa_indexer_select_topk(q_fp8, weights, mx.array(rows), mx.array(pos), topk=2048)
+    want = np.array(want)
+    assert np.all((want >= 0) & (want <= pos[:, None]))
+    for width in (1, 3, 4, 6, 9):
+        got = nc_dsa.dsa_indexer_select_topk(
+            q_fp8[:width], weights[:width], mx.array(bank), mx.array(pos[:width]), topk=2048
+        )
+        assert np.array_equal(np.array(got), want[:width]), width
+    scores = np.array(nc_dsa.dsa_indexer_scores(q_fp8, weights, mx.array(bank), mx.array(pos)))
+    seen = np.arange(4 * live)[None, :] <= pos[:, None]
+    assert np.all(np.isfinite(scores[seen])) and np.all(np.isneginf(scores[~seen]))
+
+
 def test_dsa_padded_score_stride_kv_bounds_and_cache_guards() -> None:
     """Verify padded score row stride, short-context clamp, oversize kv_len, and format guards."""
     # 1. Padded 2-row score matrix [2, 2050] with logical kv_len = 2049, topk = 2048:

@@ -2106,3 +2106,6 @@
 "Model failed to start: %@" = "मॉडल शुरू नहीं हो सका: %@";
 "MTPLX couldn't load this model. Open Logs for details or pick another model." = "MTPLX इस मॉडल को लोड नहीं कर सका। विवरण के लिए लॉग खोलें या कोई अन्य मॉडल चुनें।";
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "केवल-स्थानीय फ़ाइल (%@) पर मॉडल अखंडता सत्यापन विफल रहा। स्थानीय फ़ाइल को मैन्युअल रूप से सुधारें या हटाएँ, या मॉडल पैक को फिर से डाउनलोड करें।";
+"Fans are not on Max" = "फ़ैन Max पर नहीं हैं";
+"Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "Max सहेजा गया है, लेकिन MTPLX अभी फ़ैन को रोककर नहीं रख सकता: इसका फ़ैन हेल्पर मौजूद नहीं है या उसकी अनुमति चली गई है। मॉडल चल रहा है, और फ़ैन macOS चला रहा है।";
+"Set up fan control" = "फ़ैन नियंत्रण सेट करें";

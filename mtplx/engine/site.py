@@ -408,6 +408,28 @@ def _bits(array: mx.array) -> mx.array:
     return array
 
 
+def _take_own_copies(entry: "_Entry", inputs: list, extra_refs: int) -> bool:
+    """Copy the banks a live step writes into that somebody else still holds.
+
+    A chat just put away or the snapshot of a prompt holds a chat's banks for a moment. The
+    library copies such a bank before it writes; so does this, and the step runs compiled.
+    False when nobody else holds one: the refusal had another cause.
+    """
+
+    donatable = _runtime.donatable
+    # Known holders: ``inputs``, the name here, the call's argument and the caller's places.
+    held = [
+        i for i in entry.clobbered
+        if sys.getrefcount(inputs[i]) > 2 + extra_refs or not donatable(inputs[i])
+    ]
+    if held:
+        copies = [private_copy(inputs[i]) for i in held]
+        mx.eval(*copies)
+        for i, own in zip(held, copies):
+            inputs[i] = own
+    return bool(held)
+
+
 def private_copy(array: mx.array) -> mx.array:
     """The same bytes in a buffer nothing else holds.
 
@@ -1736,7 +1758,7 @@ class _Entry:
         "calls", "state", "program", "ir", "signature", "refused", "detail",
         "native_runs", "clobbered", "profiled", "digest", "check_blocked", "rechecks",
         "owned_bytes", "rests", "rest_until", "kin", "family", "cut_dispatches",
-        "custom_launches", "forward_routes", "checks_left", "raw_launches",
+        "custom_launches", "forward_routes", "checks_left", "raw_launches", "pages",
     )
 
     def __init__(self, digest: str) -> None:
@@ -1748,6 +1770,7 @@ class _Entry:
         self.ir: ProgramIR | None = None
         self.signature = ""
         self.raw_launches: tuple[bytes, bytes] | None = None
+        self.pages: tuple[int, ...] = ()  # inputs that are page banks (``PagedPageOffsets``)
         self.refused = ""
         self.detail = ""
         self.native_runs = 0
@@ -1838,7 +1861,7 @@ class Ticket:
 
     __slots__ = ("site", "entry", "kind", "native", "outputs", "reason",
                  "_replayed", "_described", "_started", "_key", "_sample", "_returned",
-                 "_pristine", "_in_place", "_record_roots")
+                 "_pristine", "_in_place", "_record_roots", "_constants")
 
     def __init__(self, site: "ReplaySite", entry: _Entry | None, kind: str, reason: str) -> None:
         self.site = site
@@ -1850,6 +1873,7 @@ class Ticket:
         self._replayed: list | None = None
         self._described: list | None = None
         self._record_roots: tuple = ()
+        self._constants = 0  # operands pinned when this recording began
         self._started = 0.0
         self._key: Any = None
         self._sample: tuple | None = None
@@ -1948,10 +1972,15 @@ class ReplaySite:
         transform_recording: Callable[[ProgramIR], None] | None = None,
         program_limit: int | None = None,
         program_bytes: int | None = None,
-        family_warm_calls: int = _FAMILY_WARM_CALLS,
+        family_spans_rows: bool = False,
     ) -> None:
         self.name = str(name)
-        self._family_warm_calls = max(0, int(family_warm_calls))
+        # A family (``plan``) is one step at several bank capacities or, with
+        # ``family_spans_rows``, one group's step at several row counts. Streams
+        # join and end every few seconds, so such a site records every new step
+        # from its first call, and judges it steady by its copies alone
+        # (``_launched_canonical``).
+        self._family_spans_rows = bool(family_spans_rows)
         self._program_limit_override = (
             max(1, int(program_limit)) if program_limit is not None else None
         )
@@ -2035,6 +2064,8 @@ class ReplaySite:
             # Recording pairs that differed only by MLX's copies, settled on the shorter.
             "copies_settled": 0,
             "copies_settled_rechecked": 0,
+            # Compiled calls that first copied a bank somebody else still held.
+            "own_copies": 0,
             "timed": 0,
             "check_timed": 0,
             "record_s": 0.0,
@@ -2260,7 +2291,8 @@ class ReplaySite:
         ):
             report["check_timing_ms"] = timing
         for name in ("stability_checked", "stability_not_comparable", "steady_by_kin",
-                     "programs_rerecorded", "rechecks", "rests", "copies_settled", "copies_settled_rechecked"):
+                     "programs_rerecorded", "rechecks", "rests", "copies_settled", "copies_settled_rechecked",
+                     "own_copies"):
             value = delta(name)
             if value:
                 report[name] = value
@@ -2369,10 +2401,11 @@ class ReplaySite:
 
         ``family`` is the caller's name for the geometries that are one step
         at different bank capacities (None: no family). Once one of them has
-        served a live program, a new one waits the site's ``family_warm_calls``
-        (``_FAMILY_WARM_CALLS``) instead of the warm calls, and its caller's ``quiet`` ends sooner
+        served a live program, a new one waits ``_FAMILY_WARM_CALLS`` calls
+        instead of the warm calls, and its caller's ``quiet`` ends sooner
         (``quiet_start``); the rest of its life (two recordings, the seal, the
-        first-use bit check) is the same.
+        first-use bit check) is the same. With ``family_spans_rows`` there are
+        no warm calls at all.
         """
 
         def decline(reason: str) -> bool:
@@ -2410,9 +2443,9 @@ class ReplaySite:
         if any(entry.state == "live" for entry in steady):
             self._note_live_family(family)
             return True
-        warm = self._warm_calls()
+        warm = 0 if self._family_spans_rows else self._warm_calls()
         if family is not None and family in self._live_families:
-            warm = min(warm, self._family_warm_calls)
+            warm = min(warm, _FAMILY_WARM_CALLS)
         if family is not None and known.calls >= warm and family not in self._warmed_families:
             # From its last warm call on: the caller works out ``quiet`` before
             # it asks, so the call after the warm calls already sees the
@@ -2489,6 +2522,7 @@ class ReplaySite:
         live_run: Callable | None = None,
         root_nonbanks: bool = False,
         lead: bool = False,
+        own_copies: bool = False,
     ) -> Ticket:
         """Decide which path serves this call.
 
@@ -2540,6 +2574,10 @@ class ReplaySite:
         outputs can be handed to the next replay, which follows it on the GPU
         (``runtime.Engine.lead``).
 
+        ``own_copies`` says the caller takes every bank back from the outputs: a live step
+        refused because somebody else holds a bank then copies it and runs compiled
+        (``_take_own_copies``), where MLX would copy it and run slowly.
+
         Raises ``runtime.ReplayLost`` when a live replay was committed, writes
         into its inputs and gave no outputs: those inputs are of unknown
         content, so no path can serve this call and the caller's request ends
@@ -2572,7 +2610,8 @@ class ReplaySite:
             leads = getattr(engine, "leads", None)
             mx.eval(*([a for a in inputs if not any(id(a) in made for _, made in leads)] if leads else inputs))
             geometry = key
-            key = (key, self._layout_key(engine, inputs))
+            pages = tuple(sorted({int(w[0]) for w in windows or () if isinstance(w[2], PagedPageOffsets)}))
+            key = (key, self._layout_key(engine, inputs, pages))
             inputs_s = time.perf_counter() - before_inputs
         except Exception as exc:  # noqa: BLE001 - the MLX path raises it again, in its own words
             self._count("input_error")
@@ -2590,6 +2629,7 @@ class ReplaySite:
             counters["keys_created"] += 1
             entry = _Entry(key_digest(key))
             entry.kin = geometry if kin is None else kin
+            entry.pages = pages
             if known is not None and known.family is not None:
                 entry.family = known.family
             self._entries[key] = entry
@@ -2676,7 +2716,7 @@ class ReplaySite:
             self._count(MIXED)
             return Ticket(self, entry, "fallback", MIXED)
         return self._begin_native(
-            engine, entry, inputs, extra_refs, started, entered, inputs_s, should_stop, live_run, lead
+            engine, entry, inputs, extra_refs, started, entered, inputs_s, should_stop, live_run, lead, own_copies
         )
 
     @staticmethod
@@ -2694,11 +2734,15 @@ class ReplaySite:
         return False
 
     @staticmethod
-    def _layout_key(engine: Any, inputs: list) -> Any:
+    def _layout_key(engine: Any, inputs: list, pages: tuple[int, ...] = ()) -> Any:
+        """The layout a recording depends on. A bank reached by page number
+        (``pages``) counts without its number of pages: a pool that grows
+        keeps its programs."""
+
         native = getattr(engine, "layout_key", None)
         if native is not None:
-            return (len(inputs), native(inputs))
-        return tuple((tuple(a.shape), str(a.dtype)) for a in inputs)
+            return (len(inputs), native(inputs, pages) if pages else native(inputs))
+        return tuple((tuple(a.shape)[int(i in pages):], str(a.dtype)) for i, a in enumerate(inputs))
 
     # ---------------------------------------------------------------- recording
 
@@ -2729,11 +2773,14 @@ class ReplaySite:
         if pending:
             self._say("pin", f"{len(pending)} arrays not evaluated yet were not pinned", limit=1)
 
-    def _pin_grown(self, engine: Any) -> None:
-        for source in self._pin_live:
-            arrays = [a for a in source() if a is not None]
-            if arrays:
-                engine.pin(arrays)
+    def _live_operands(self) -> list:
+        return [a for source in self._pin_live for a in source() if a is not None]
+
+    def _pin_grown(self, engine: Any) -> int:
+        arrays = self._live_operands()
+        if arrays:
+            engine.pin(arrays)
+        return len(arrays)
 
     def _begin_record(self, engine: Any, key: Any, entry: _Entry, inputs: list) -> Ticket:
         ticket = Ticket(self, entry, "record", RECORDING)
@@ -2741,7 +2788,7 @@ class ReplaySite:
         ticket._started = time.perf_counter()
         try:
             self._ensure_pinned(engine)
-            self._pin_grown(engine)
+            ticket._constants = self._pin_grown(engine)
             self._settle(engine, inputs)
             ticket._described = engine.describe(inputs)
             engine.record_begin(label=f"{self.name}:{entry.digest}", inputs=ticket._described)
@@ -3136,6 +3183,8 @@ class ReplaySite:
         by_id = {buf.id: buf for buf in ir.buffers}
         out: dict[int, int] = {}
         for index in entry.clobbered:
+            if index in ir.page_inputs:
+                continue  # any length will do
             arr = ir.inputs[index]
             buf = by_id.get(arr.buffer)
             if buf is not None:
@@ -3210,7 +3259,7 @@ class ReplaySite:
     def _begin_native(
         self, engine: Any, entry: _Entry, inputs: list, extra_refs: int, started: float,
         entered: float, inputs_s: float, should_stop: Callable[[], bool] | None = None,
-        live_run: Callable | None = None, lead: bool = False,
+        live_run: Callable | None = None, lead: bool = False, own_copies: bool = False,
     ) -> Ticket:
         # The watched wait (agent A's executor, module 0.6.0; an older module
         # or a stand-in runs ``try_run``): a slow replay is waited for in
@@ -3219,19 +3268,26 @@ class ReplaySite:
         run = getattr(engine, "run_patient", None)
         runs, last = 1, None
         try:
-            if live_run is not None:
-                outputs, illegal, runs, last = live_run(engine, entry.program, inputs, extra_refs)
-            elif lead:
-                # Its times are known when the replay behind it has finished.
-                outputs, illegal = engine.lead(entry.program, inputs, extra_refs=extra_refs, owner=self)
-                last = {}
-            elif run is not None:
-                outputs, illegal = run(
-                    entry.program, inputs, extra_refs=extra_refs,
-                    slice_ms=2000, limit_ms=30_000, should_stop=should_stop,
-                )
-            else:
-                outputs, illegal = engine.try_run(entry.program, inputs, extra_refs=extra_refs)
+            for attempt in (0, 1):
+                if live_run is not None:
+                    outputs, illegal, runs, last = live_run(engine, entry.program, inputs, extra_refs)
+                elif lead:
+                    # Its times are known when the replay behind it has finished.
+                    outputs, illegal = engine.lead(entry.program, inputs, extra_refs=extra_refs, owner=self)
+                    last = {}
+                elif run is not None:
+                    outputs, illegal = run(
+                        entry.program, inputs, extra_refs=extra_refs,
+                        slice_ms=2000, limit_ms=30_000, should_stop=should_stop,
+                    )
+                else:
+                    outputs, illegal = engine.try_run(entry.program, inputs, extra_refs=extra_refs)
+                if (
+                    illegal != "state_shared" or attempt or not own_copies
+                    or not _take_own_copies(entry, inputs, extra_refs)
+                ):
+                    break
+                self.counters["own_copies"] += 1
         except _runtime.ReplayLost as exc:
             # Committed, no outputs. The key is refused for the life of the process.
             self._refuse(entry, f"replay_lost_{exc.code}", repr(exc))
@@ -3298,6 +3354,12 @@ class ReplaySite:
         gpu, encode = int(stats["gpu_ns"]), int(stats["encode_ns"])
         self._samples.append((wall, gpu, encode, max(0, wall - gpu - encode), 0, 0, 0, 0, wall))
         self.counters["timed"] += 1
+
+    def lose_lead(self) -> None:
+        """A lead of this site gave nothing. It was counted as served when it started."""
+
+        self.counters["native"] -= 1
+        self._count("replay_lost")
 
     def _count_native(self, entry: _Entry, runs: int, last: dict | None) -> None:
         counters = self.counters
@@ -3421,6 +3483,10 @@ class ReplaySite:
         elapsed = time.perf_counter() - ticket._started
         if ticket.kind == "record":
             self.counters["record_s"] += elapsed
+            if len(self._live_operands()) != ticket._constants and replay_allowed():
+                # The call traced the step and made constants on the way. Taken now, the program would
+                # hold a snapshot of them; from the next call on they are pinned like the weights.
+                return
             self._take_recording(engine, ticket, entry, ir)
             return
         self.counters["verify_s"] += elapsed
@@ -3707,6 +3773,35 @@ class ReplaySite:
         first recording as it is: the dump is what that run is for.
         """
 
+        if ir is not None and entry.pages and replay_allowed():
+            if self._transform_recording is not None and not self._pages_in_place(ir, entry.pages):
+                # A step that writes a bank several times copies it in between. The site's own
+                # pass takes such copies out (it runs again, for nothing, when the program is sealed).
+                try:
+                    self._transform_recording(ir)
+                except Exception as exc:  # noqa: BLE001
+                    self._refuse(entry, "record_transform", repr(exc))
+                    return
+            if self._pages_in_place(ir, entry.pages):
+                ir.page_inputs = entry.pages
+                if entry.state == "candidate" and [ir.inputs[i].shape for i in entry.pages] != [
+                    entry.ir.inputs[i].shape for i in entry.pages
+                ]:
+                    # The pool grew between the two recordings: this one is
+                    # the first at its length.
+                    entry.state = "warming"
+            elif entry.state != "candidate":
+                # Something still held a bank, so this call copied it whole.
+                # The program must take the bank as it is, at any length.
+                self.counters["rechecks"] += 1
+                entry.rechecks += 1
+                if entry.rechecks > _RECHECKS:
+                    entry.rechecks = 0
+                    entry.rest_until = entry.calls + _REST_CALLS
+                    self.counters["rests"] += 1
+                self._say("pages", f"recording of {entry.digest} copied a page bank that something "
+                                   f"still held; the next call is recorded again", limit=4)
+                return
         if entry.state == "candidate" and replay_allowed():
             if ir is None:
                 self._refuse(entry, "build_error", "no program")
@@ -3731,14 +3826,24 @@ class ReplaySite:
             self._seal(engine, ticket._key, entry)
 
     @staticmethod
+    def _pages_in_place(ir: ProgramIR, pages: tuple[int, ...]) -> bool:
+        """Every page bank is written where it is and comes back whole."""
+
+        whole = {
+            source
+            for out, source in ir.output_alias.items()
+            if (ir.outputs[out].shape, ir.outputs[out].offset) == (ir.inputs[source].shape, ir.inputs[source].offset)
+        }
+        return whole.issuperset(pages)
+
+    @staticmethod
     def _launched(ir: ProgramIR) -> bytes:
         """What a program launches, in order: a digest of its kernels' names."""
 
         names = "\n".join(step.kernel_name or "" for step in ir.steps)
         return hashlib.blake2b(names.encode("utf-8"), digest_size=16).digest()
 
-    @staticmethod
-    def _launched_canonical(ir: ProgramIR) -> bytes:
+    def _launched_canonical(self, ir: ProgramIR) -> bytes:
         """Canonical kernel-sequence digest for cross-capacity kin matching.
 
         Preserves total launch count, exact order, and every library kernel name
@@ -3746,12 +3851,21 @@ class ReplaySite:
         ``custom_kernel_*`` names whose template suffixes or long-context variants
         vary across KV bank capacities (e.g. ``attend_partials`` vs
         ``attend_partials_c``, ``draft_attend`` vs ``draft_attend_long``).
+
+        Another row count splits the library's products into other launches
+        (``affine_qmv_wide`` by four and five rows), so across rows only the
+        copies are compared: a bank something still held is one more of them.
         """
 
-        names = "\n".join(
-            "custom_kernel" if (step.kernel_name or "").startswith("custom_kernel_") else (step.kernel_name or "")
-            for step in ir.steps
-        )
+        if self._family_spans_rows:
+            names = "\n".join(
+                f"{name} {count}" for name, count in ir.kernel_counts().items() if _COPY_KERNEL.match(name or "")
+            )
+        else:
+            names = "\n".join(
+                "custom_kernel" if (step.kernel_name or "").startswith("custom_kernel_") else (step.kernel_name or "")
+                for step in ir.steps
+            )
         return hashlib.blake2b(names.encode("utf-8"), digest_size=16).digest()
 
     def _steady_elsewhere(self, entry: _Entry, ir: ProgramIR) -> bool:

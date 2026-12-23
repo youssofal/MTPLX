@@ -35,7 +35,7 @@ import pytest
 from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.admission import Qwen4BatchCapacity, Qwen4PagedCapacity
 from mtplx.batching.cow_prefix import CowPrefixStore, CowSlotView, PrefixIdentityKey
-from mtplx.batching.mtp_group_planner import cohort_size_bucket
+from mtplx.batching.mtp_group_planner import PLAIN_FROM_STREAMS, cohort_size_bucket
 from mtplx.batching.state import RequestPriority
 from mtplx.batching.v3_scheduler import (
     MAX_MICROBATCH_ROWS,
@@ -68,6 +68,7 @@ from mtplx.memory_plan import (
 from mtplx.models.qwen4_exp import (
     Attention,
     BatchedQSACache,
+    HeldQSACache,
     PagedBatchedQSACache,
     QSACache,
     TextArgs,
@@ -800,7 +801,9 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
         enable_cow_prefix=True,
     )
     assert adapter.config.enable_cow_prefix is True
-    cap = Qwen4BatchCapacity.from_plan(adapter.config, profile, 32_768, growth_guard=_guard)
+    cap = Qwen4BatchCapacity.from_plan(
+        adapter.config, profile, 32_768, growth_guard=_guard, ar_cutoff_batch=PLAIN_FROM_STREAMS
+    )
     assert isinstance(cap, Qwen4PagedCapacity), "enable_cow_prefix=True must construct Qwen4PagedCapacity, never None"
     assert cap.growth_guard is _guard
 
@@ -845,14 +848,15 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
 
     paged_peak = cap.peak(slots_24)
     rect_peak = rect_cap.peak(slots_24)
-    # Honest paged peak: bucketed pool cap (qwen4_paged_pool_cap(128 shared + 96 private) = 256)
-    # + the one of its 11 layers that exists twice while it grows (24)
+    # Honest paged peak: bucketed pool cap (qwen4_paged_pool_cap(128 shared + 96 private) = 256),
+    # its ten layers and the one of them that exists twice while it grows: eleven, as many as a
+    # stream with a draft head is priced for. A group this wide writes plainly, without one.
     # + 128 CowPrefixStore pages + 128 single active prefill-handoff buffer
     # + 24 * fixed_bytes (GDN/PLE recurrent state charged PER LANE!).
     from mtplx.batching.admission import qwen4_paged_pool_cap
 
     expected_pool_cap = qwen4_paged_pool_cap(128 + 24 * 4)
-    expected_paged_peak = (expected_pool_cap + 24 + 128 + 128) * 256 * cap.bytes_per_row + 24 * cap.fixed_bytes
+    expected_paged_peak = (expected_pool_cap + 128 + 128) * 256 * cap.bytes_per_row + 24 * cap.fixed_bytes
     assert paged_peak == expected_paged_peak
     assert paged_peak < rect_peak / 3, f"Expected >3x COW peak savings, got paged={paged_peak} rect={rect_peak}"
     assert paged_peak <= cap.budget_bytes, (
@@ -1244,7 +1248,8 @@ def test_r1_p0_1_rectangular_pricing_parked_page_switch_and_cold_fallback_guard(
     assert dr2._active_cache[0]._pool_used == 128 and dr2._active_cache[0]._pool_cap == 128
     parked = [layer[0] for layer in dr2._slot_single_caches.values()]
     assert len(parked) == 16
-    assert sum(int(z.kv.keys.shape[2]) for z in parked) == 0, "Parked paged lanes must keep 0 dense prefix rows!"
+    # They stay where they are, and the next eight write in the same pool.
+    assert all(isinstance(z, HeldQSACache) and z._pool is dr2._active_cache[0] for z in parked)
     assert len({id(p) for z in parked for p in (z._cow_prefix_pages or ())}) == 128
 
     # 3. Failed COW attachment rechecks growth_guard before falling back to cold prefill!
@@ -1347,9 +1352,9 @@ def test_r1_p0_3_native_mtp_zero_paged_decline_and_128k_draft_window() -> None:
     for cohort_ids in ((1, 2), (1, 2, 3), (1, 3), (1,)):
         dr_m._sync_active_cohort(cohort_ids)
         held = dr_m._active_cache[0]
-        assert type(held) is (PagedBatchedQSACache if len(cohort_ids) > 1 else BatchedQSACache)
+        assert type(held) is PagedBatchedQSACache  # the last one keeps its pages
         assert len(cohort_ids) == 1 or held.shared_page_count == 2
-        assert dr_m._active_mtp_cache is not None and type(dr_m._active_mtp_cache[0]) is BatchedQSACache
+        assert dr_m._active_mtp_cache is not None and type(dr_m._active_mtp_cache[0]) is type(held)
 
     # 2. 128K draft window (offset=8192 + base=122879 == 131071) publishes 32 draft pages and restores.
     def _tiny_qsa(length: int) -> QSACache:
@@ -1740,11 +1745,11 @@ def test_r2_p0_1_staggered_ar_join_and_cancel_shrink_layout_pricing_parity() -> 
     assert cap._uses_paged_layout(list(s2._active.values()))[0] is True
     assert s2._reserved_bytes <= reserved_23 <= cap.budget_bytes
 
-    # Cancel down to 1 solo survivor (131K): cleanly collapses back to contiguous BatchedQSACache.
+    # Cancel down to 1 solo survivor (131K): it writes on in its pages and is priced as one stream.
     for k in range(9, 30):
         assert s2.cancel(str(k))
     _advance(s2, dr2, 1)
-    assert not dr2._active_cache[0].is_paged and type(dr2._active_cache[0]) is BatchedQSACache
+    assert type(dr2._active_cache[0]) is PagedBatchedQSACache and dr2._active_cache[0].total_live_pages < 520
     assert cap._uses_paged_layout(list(s2._active.values()))[0] is False
     assert s2._reserved_bytes <= cap.budget_bytes
 
@@ -1760,7 +1765,8 @@ def test_r2_p0_1_staggered_ar_join_and_cancel_shrink_layout_pricing_parity() -> 
     shared_512 = tuple((i * 11 + 5) % 400 + 1 for i in range(512))
     for j in range(8):
         prompt = shared_512 + tuple(((j + 3) * 19 + k) % 400 + 1 for k in range(88))
-        sl = s3.submit(_driver_spec(f"stag-bf16-{j}", prompt, sfx=512, out=16))
+        # Long answers: on a busy Mac the first ones must still be writing when the eighth has read.
+        sl = s3.submit(_driver_spec(f"stag-bf16-{j}", prompt, sfx=512, out=400))
         _advance(s3, dr3, j + 1)
         assert sl.prefix_restored_tokens == (512 if j else 0)
         if j >= 1:

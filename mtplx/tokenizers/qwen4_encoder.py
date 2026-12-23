@@ -34,9 +34,9 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
-from mtplx.chat_encode_cache import remembering
+from mtplx.chat_encode_cache import PieceMemo, remembering
 from mtplx.reasoning_codecs import split_qwen4_reasoning_text
 from mtplx.reasoning_effort import (
     QWEN4_DEFAULT_EFFORT,
@@ -87,11 +87,12 @@ _TOKENIZER_JSON_RELPATHS: tuple[tuple[str, ...], ...] = (
 # Bounded LRU cache of added-token-free Rust tokenizers keyed by id(backend)
 # with identity verification (PyO3 ``tokenizers.Tokenizer`` is not weakrefable).
 _PLAIN_BACKEND_CACHE_MAX = 8
-_PLAIN_BACKEND_CACHE: "collections.OrderedDict[int, tuple[Any, Any]]" = collections.OrderedDict()
+_PLAIN_BACKEND_CACHE: "collections.OrderedDict[int, tuple[Any, Any, dict[frozenset[int], PieceMemo]]]" = (
+    collections.OrderedDict()
+)
 
 
-@dataclass(frozen=True)
-class Qwen4Segment:
+class Qwen4Segment(NamedTuple):
     """One typed piece of a rendered Qwen4 prompt before tokenization."""
 
     kind: str  # "control" | "text" | "media"
@@ -105,8 +106,8 @@ class Qwen4EncodedPrompt:
     """Result of clean-room segment-wise Qwen4 encoding."""
 
     token_ids: list[int]
-    assistant_mask: list[int]
     segments: tuple[Qwen4Segment, ...]
+    segment_starts: tuple[int, ...]
     media_items: tuple[dict[str, Any], ...]
     ordered_messages: tuple[dict[str, Any], ...]
     effort: str
@@ -115,6 +116,18 @@ class Qwen4EncodedPrompt:
     effort_note: str | None = None
     prefix_anchor_key: str = ""
     template_kwargs: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def assistant_mask(self) -> list[int]:
+        """1 for each token the assistant wrote (media placeholders never are)."""
+
+        mask: list[int] = []
+        for seg, start, end in zip(
+            self.segments, self.segment_starts, self.segment_starts[1:]
+        ):
+            wrote = seg.is_assistant and seg.kind != "media"
+            mask += [int(wrote)] * (end - start)
+        return mask
 
     @property
     def rendered_text(self) -> str:
@@ -733,7 +746,7 @@ def _plain_fast_backend(backend: Any) -> Callable[[str], list[int]] | None:
         state["post_processor"] = None
         clone = Tokenizer.from_str(json.dumps(state))
         plain = remembering(lambda text: clone.encode(text, add_special_tokens=False).ids)
-        _PLAIN_BACKEND_CACHE[key] = (backend, plain)
+        _PLAIN_BACKEND_CACHE[key] = (backend, plain, {})
         _PLAIN_BACKEND_CACHE.move_to_end(key)
         while len(_PLAIN_BACKEND_CACHE) > _PLAIN_BACKEND_CACHE_MAX:
             _PLAIN_BACKEND_CACHE.popitem(last=False)
@@ -819,6 +832,44 @@ def _encode_text_anti_injection(
     return out
 
 
+def _encode_segments(
+    tokenizer: Any, segments: Sequence[Qwen4Segment]
+) -> tuple[list[int], list[int]]:
+    """The ids of the segments, and where each segment's ids start."""
+
+    backend = _fast_tokenizer_backend(tokenizer)
+    plain_backend = _plain_fast_backend(backend) if backend is not None else None
+    forbidden = frozenset(_control_token_id_set(tokenizer))
+
+    def encode(text: str) -> list[int]:
+        return _encode_text_anti_injection(
+            tokenizer,
+            text,
+            plain_backend=plain_backend,
+            forbidden_control_ids=forbidden,
+        )
+
+    if plain_backend is None:
+        # A tokenizer nothing vouches for: it may change, so nothing is kept.
+        memo = PieceMemo(encode)
+    else:
+        memos = _PLAIN_BACKEND_CACHE[id(backend)][2]
+        memo = memos.get(forbidden)
+        if memo is None:
+            memo = memos.setdefault(forbidden, PieceMemo(encode))
+    control: dict[str, int] = {}
+    pieces: list[int | str] = []
+    for seg in segments:
+        if seg.kind == "text":
+            pieces.append(seg.text)
+            continue
+        tid = control.get(seg.text)
+        if tid is None:
+            tid = control[seg.text] = _resolve_control_token_id(tokenizer, seg.text)
+        pieces.append(tid)
+    return memo.encode(pieces)
+
+
 # ---------------------------------------------------------------------------
 # Public encoder entry point
 # ---------------------------------------------------------------------------
@@ -869,27 +920,7 @@ def encode_qwen4_chat(
         continue_final_message=continue_final_message,
     )
 
-    backend = _fast_tokenizer_backend(tokenizer)
-    plain_backend = _plain_fast_backend(backend) if backend is not None else None
-    forbidden_control_ids = _control_token_id_set(tokenizer)
-
-    token_ids: list[int] = []
-    assistant_mask: list[int] = []
-    for seg in segments:
-        if seg.kind in {"control", "media"}:
-            tid = _resolve_control_token_id(tokenizer, seg.text)
-            token_ids.append(tid)
-            assistant_mask.append(1 if (seg.kind == "control" and seg.is_assistant) else 0)
-        else:
-            ids = _encode_text_anti_injection(
-                tokenizer,
-                seg.text,
-                plain_backend=plain_backend,
-                forbidden_control_ids=forbidden_control_ids,
-            )
-            token_ids.extend(ids)
-            mask_val = 1 if seg.is_assistant else 0
-            assistant_mask.extend([mask_val] * len(ids))
+    token_ids, segment_starts = _encode_segments(tokenizer, segments)
 
     # Build deterministic effort-aware prefix-anchor key over the system preamble.
     tool_digest = hashlib.sha256(
@@ -903,8 +934,8 @@ def encode_qwen4_chat(
 
     return Qwen4EncodedPrompt(
         token_ids=token_ids,
-        assistant_mask=assistant_mask,
         segments=tuple(segments),
+        segment_starts=tuple(segment_starts),
         media_items=tuple(media_items),
         ordered_messages=tuple(ordered_messages),
         effort=resolved_effort.effort,

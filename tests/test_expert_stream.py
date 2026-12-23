@@ -256,6 +256,16 @@ def test_a_pass_never_overwrites_the_experts_of_one_still_to_run(tmp_path):
         assert mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)), a.shape
 
 
+def leave_used_buffers(seed):
+    """MLX's pool as a busy server leaves it: small buffers, each a little too long, full of old bytes."""
+
+    mx.synchronize()
+    mx.clear_cache()
+    rng = np.random.default_rng(seed)
+    used = [mx.array(rng.integers(1, 256, size, dtype=np.uint8)) for size in range(14, 64, 4) for _ in range(8)]
+    mx.eval(used)
+
+
 @needs_engine
 @pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
 @pytest.mark.parametrize("rows", [1, 3])
@@ -293,7 +303,7 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
     for call in range(16):
         z = mx.random.normal((rows, 256)).astype(dtype)
         mx.eval(z)
-        mx.clear_cache()  # a small constant in a recycled larger buffer would look changed
+        leave_used_buffers(call)
         ticket = site.begin("round", [z])
         if ticket.native:
             got, native = ticket.outputs[0], native + 1
@@ -401,16 +411,23 @@ def test_a_long_prompt_reads_each_expert_once_for_several_steps(monkeypatch):
 
     from mtplx import generation, nax_detect
 
-    monkeypatch.setattr(generation, "_prefill_chunk_env_is_pinned", lambda: False)
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "auto")
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE_DENSE", "4096")  # the family's own width on tensor units
     stream = expert_stream.ExpertStream.__new__(expert_stream.ExpertStream)
     streamed = SimpleNamespace(model=SimpleNamespace(expert_stream=stream))
-    for tensor_units, slots, widths in ((True, 163, [8192, 4096]), (True, 263, [4096]), (False, 163, [])):
+    for tensor_units, slots, widths in ((True, 263, []), (False, 163, []), (True, 163, [8192, 4096])):
         stream.slots = [slots] * 28
         monkeypatch.setattr(nax_detect, "nax_available", lambda: tensor_units)
         assert generation.qwen4_wide_prefill_rungs(streamed, prompt_tokens=30_000) == widths
-    monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
     assert generation.qwen4_wide_prefill_rungs(streamed, prompt_tokens=2048) == []
     assert generation.qwen4_wide_prefill_rungs(streamed, prompt_tokens=3000) == [4096]
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "1024")  # an operator's word
+    assert generation.qwen4_wide_prefill_rungs(streamed, prompt_tokens=30_000) == []
+    # A short rest joins the last pass although the width was granted to this request.
+    with generation.prefill_chunk_size_override(8192):
+        spans = generation._build_prefill_chunk_spans(8378, 8192)
+        assert generation._whole_steps(spans, 8192) == [(0, 8192), (8192, 8378)]
+        assert generation._whole_steps(spans, 8192, streamed=True) == [(0, 8378)]
     for rows in (1, 2048, 2560, 2561, 8192, 8193, 8705):
         steps = stream.steps(rows)
         assert [step.start for step in steps[1:]] == [step.stop for step in steps[:-1]]

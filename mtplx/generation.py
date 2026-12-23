@@ -144,6 +144,7 @@ from .graphbank import (
     stamp_rope_delta,
     verify_max_width,
 )
+from .batching.layer_slices import current_slices
 from .native_mlp import set_native_mlp_context
 from .prefill_rungs import draft_history_scope
 from .one_copy import (
@@ -1541,11 +1542,17 @@ def _wide_prefill_rungs(wide: int) -> list[int]:
 def _wide_prefill_width(rt: Any) -> int:
     """The widest chunk this model wants for a long prompt, 0 for the profile's own.
 
-    A model whose experts are read from the SSD (``mtplx.expert_stream``) names
-    its own, the others take ``MTPLX_QWEN4_PREFILL_WIDE_CHUNK``."""
+    ``MTPLX_QWEN4_PREFILL_WIDE_CHUNK``, unless an operator pinned the chunk. A model
+    whose experts are read from the SSD (``mtplx.expert_stream``) names its own; its
+    family's layout widths are then no pin, only a number in the single knob is."""
 
     stream = getattr(getattr(rt, "model", None), "expert_stream", None)
-    return stream.prompt_rows() if stream else _env_int("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", 0)
+    if stream is not None:
+        knob = (os.environ.get("MTPLX_PREFILL_CHUNK_SIZE") or "auto").strip().lower()
+        return stream.prompt_rows() if knob == "auto" else 0
+    if _prefill_chunk_env_is_pinned():
+        return 0
+    return _env_int("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", 0)
 
 
 def qwen4_wide_prefill_rungs(rt: Any, *, prompt_tokens: int) -> list[int]:
@@ -1562,7 +1569,7 @@ def qwen4_wide_prefill_rungs(rt: Any, *, prompt_tokens: int) -> list[int]:
     """
 
     wide = _wide_prefill_width(rt)
-    if wide <= 2048 or _prefill_chunk_env_is_pinned():
+    if wide <= 2048:
         return []
     prompt_tokens = max(0, int(prompt_tokens))
     if prompt_tokens <= 2048:
@@ -3415,6 +3422,9 @@ def prefill_forward_widths(
         1, int(rows(prompt_tokens) if callable(rows) else _prefill_chunk_size(prompt_tokens))
     )
     first = max(1, int(requested)) if requested else default
+    if _is_nemochonk_runtime(rt):
+        # Its own wide step gives way to the shared one where memory is short.
+        default = min(default, _DEFAULT_PREFILL_CHUNK_ROWS)
     return [first, default] if default < first else [first]
 
 
@@ -7092,6 +7102,9 @@ class GenerationFinalState:
     # ONLY on the terminal-stop path (zero full-history copy on ordinary turns).
     captured_content_token_ids: tuple[int, ...] | None = None
     captured_physical_offset: int | None = None
+    # Tokens at the end of the answer that ``final_trunk_cache`` has not read yet: an agent that
+    # hit its limit beside others leaves without another pass of the model.
+    unread_tail_tokens: int = 0
     terminal_stop_token_id: int | None = None
     pre_stop_state: PreStopBoundaryState | None = None
     vision_pad_count: int = 0
@@ -9671,9 +9684,14 @@ def _prefill_restored_prompt_suffix(
             tail_interval=_gdn_boundary_tail_interval(),
             mandatory_edges=_suffix_edges,
         )
-        spans = spans_within_gpu_timeout(spans, cached_tokens)
         if _inforward_hooks is not None and _is_nemochonk_runtime(rt):
+            spans = _whole_steps(
+                spans, _prefill_chunk_size(), cached_tokens,
+                streamed=getattr(rt.model, "expert_stream", None) is not None,
+            )
             _inforward_edges = _checkpoints_inside(spans, len(body), _suffix_edges)
+        else:
+            spans = spans_within_gpu_timeout(spans, cached_tokens)
     # PLE n-gram prefill lookahead (MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD, off by
     # default), wired to the warm loop exactly as to the cold one: chunk k+1's
     # 32,768 sidecar rows are hashed and page-warmed on a worker thread while
@@ -11386,6 +11404,17 @@ def _prefill_boundary_plan(
         sorted(int(end) for _start, end in ladder if int(end) not in plain_ends)
     )
     return plain, interior
+
+
+def _whole_steps(
+    spans: list[tuple[int, int]], chunk: int, restored: int = 0, *, streamed: bool = False
+) -> list[tuple[int, int]]:
+    """Nano's prompt steps: a rest under a quarter of a step joins the last one, because a forward
+    of its own would read nearly every expert again. A width somebody asked for is kept, except
+    where the experts come from the SSD: there the width is the model's own (``ExpertStream``)."""
+    if streamed or _explicit_prefill_chunk_cap() is None:
+        spans = _merge_small_remainder(spans, chunk // 4)
+    return spans_within_gpu_timeout(spans, restored)
 
 
 def _checkpoints_inside(
@@ -14430,7 +14459,7 @@ def _prefill_kernel_counts() -> tuple[dict[str, int], dict[str, int], dict[str, 
         if not isinstance(raw, Mapping):
             continue
         if name == "gdn_recurrence_wide":
-            wide = raw
+            wide = {key: int(raw.get(key) or 0) for key in _GDN_WIDE_COUNTER_KEYS}
         calls[name] = sum(int(raw.get(key) or 0) for key in call_keys)
         fallbacks[name] = sum(int(raw.get(key) or 0) for key in fb_keys)
 
@@ -14476,6 +14505,7 @@ class _PrefillCoverage:
 
     A hit establishes kernel engagement only, never a replay of the full graph.
     The same forward can engage several kernels. Never sum their chunk counts.
+    The counters are the whole process's, so they stop while a prompt forward is paused.
     """
 
     def __init__(self) -> None:
@@ -14489,24 +14519,37 @@ class _PrefillCoverage:
 
     @contextmanager
     def forward(self) -> Iterator[None]:
-        before, failed, wide_before = _prefill_kernel_counts()
+        calls, fallbacks, wide = own = ({}, {}, {})
+        before = _prefill_kernel_counts()
+
+        def count(paused: bool) -> None:
+            """Add what this forward ran before a pause. What others run during it is not added."""
+            nonlocal before
+            now = _prefill_kernel_counts()
+            if paused:
+                for total, old, new in zip(own, before, now):
+                    for name, value in new.items():
+                        total[name] = total.get(name, 0) + max(0, value - old.get(name, 0))
+            before = now
+
+        if slices := current_slices():
+            slices.on_pause = count
         yield
-        calls, fallbacks, wide = _prefill_kernel_counts()
+        count(True)
         hits = self.routes["custom_kernel_chunks"]
         declines = self.routes["custom_kernel_fallbacks"]
         used = missed = False
-        for name, value in calls.items():
-            if value > before.get(name, 0):
+        for name, delta in calls.items():
+            if delta:
                 hits[name] = hits.get(name, 0) + 1
                 used = True
-        for name, value in fallbacks.items():
-            delta = value - failed.get(name, 0)
-            if delta > 0:
+        for name, delta in fallbacks.items():
+            if delta:
                 declines[name] = declines.get(name, 0) + delta
                 missed = True
         gdn = self.routes["gdn_wide_recurrence"]
         for key in gdn:
-            gdn[key] += max(0, wide.get(key, 0) - wide_before.get(key, 0))
+            gdn[key] += wide.get(key, 0)
         self.total_steps += 1
         self.last_native = used and not missed
         self.native_steps += int(self.last_native)
@@ -16006,11 +16049,10 @@ def _prefill_committed_mtp_history_streaming(
                 else _prefill_chunk_size(len(prompt_ids))
             ),
         )
-        spans = _build_prefill_chunk_spans(len(prompt_ids), _eff_chunk)
-        if getattr(rt.model, "expert_stream", None) is not None:
-            # Read from the SSD, a short rest needs nearly as many experts as a full chunk.
-            spans = _merge_small_remainder(spans, _eff_chunk // 4)
-        mtp_streaming_spans = spans_within_gpu_timeout(spans)
+        mtp_streaming_spans = _whole_steps(
+            _build_prefill_chunk_spans(len(prompt_ids), _eff_chunk), _eff_chunk,
+            streamed=getattr(rt.model, "expert_stream", None) is not None,
+        )
         _inforward_edges = (
             _checkpoints_inside(mtp_streaming_spans, len(body), _cold_edges)
             if _inforward_hooks is not None and body
@@ -18226,6 +18268,23 @@ def _nemochonk_mtp_on_device_accept(
     if acc_int < drafts:
         return acc_int, tok_int, None, alpha_list
     return acc_int, None, (tok_int if need_bonus else None), alpha_list
+
+
+def _meet_nemochonk_accepts(vocab: int, sampler: SamplerConfig, should_stop: Callable[[], bool] | None) -> None:
+    """Rehearse the acceptance of short copied and looked-up rounds.
+
+    MLX builds shaders for each number of tokens, with and without the draw behind the last
+    one, on their first use: up to 2.5 s in the middle of an answer the first time on a Mac.
+    """
+
+    certain = SparseDistribution(token_ids=np.zeros(1, dtype=np.int64), probs=np.ones(1), vocab_size=vocab)
+    for count, bonus in ((1, True), (2, True), (3, True), (1, False), (2, False), (3, False)):
+        if should_stop is not None and should_stop():
+            return
+        _nemochonk_mtp_on_device_accept(
+            mx.zeros((count + 1, vocab), dtype=mx.float32), [0] * count, [certain] * count, sampler,
+            [0.5] * count, [0.5] * (count + 1) if bonus else 0.5, need_bonus=bonus,
+        )
 
 
 def _is_nemochonk_runtime(rt: Any) -> bool:
@@ -25082,7 +25141,9 @@ def generate_mtpk(
         proposal_source: str = "mtp",
         grammar_masked_native: bool = False,
         tree_commit_native: bool = False,
+        accept_declined: str = "",
     ) -> None:
+        """``accept_declined``: why the acceptance behind this check was not a replay, "" when it was."""
         if used_bank and compiled_verify_bank is not None:
             ns = getattr(compiled_verify_bank, "_native_site", None)
             is_native = bool(getattr(compiled_verify_bank, "_native_last", False))
@@ -25106,6 +25167,12 @@ def generate_mtpk(
                             delta_reason = f"native_site:{fb_k}"
                             break
                 _bank_fallback_seen[0] = {str(k): int(v) for k, v in cur_fb.items()}
+            if accept_declined:
+                why = f"native_site:accept:{accept_declined}"
+                if is_native:
+                    is_native, delta_reason = False, why
+                else:  # the check has a reason of its own
+                    _round_coverage.record_decline(why)
             if is_native:
                 _round_coverage.record_round(
                     native=True,
@@ -25362,15 +25429,21 @@ def generate_mtpk(
         == _nc_draft_program.NATIVE_SAMPLER
     )
     # The check can follow the drafts on the GPU when nothing on the host has
-    # to see them first.
+    # to see them first. A trace or the route tape does not: it is told behind the check.
     _nc_check_follows = (
         _nc_keep_device_rows
         and compiled_verify_bank is not None
         and verify_strategy in {"capture_commit", "graphbank_capture_commit"}
-        and not _need_draft_events
+        and not _policy_needs_step_events
         and not _lazy_bonus_verify_enabled()
-        and not trace.enabled
     )
+
+    def _nc_draft_events(drafts: Sequence[int], seconds: float) -> list[dict[str, Any]]:
+        return [
+            {"depth": depth, "token": int(token), "timing_s": {"draft": seconds / len(drafts)}, "mtp_corrector": None}
+            for depth, token in enumerate(drafts, 1)
+        ]
+
     _nc_next_u: list[float] | None = None  # the draws of drafts started a round early
     _v3_native_grammar_cb = _env_truthy("MTPLX_V3_NATIVE_GRAMMAR_CB")
     _v3_grammar_route_counts: Counter[str] = Counter()
@@ -25380,11 +25453,14 @@ def generate_mtpk(
         # An invented answer (mtplx/rehearsal.py): it proves the rounds people will need,
         # drafted ones and copied ones, and nothing but the walk ends it.
         _walk = _rehearsing.start(
-            [speculative_depth + 1],
+            # Fewer drafts than usual: the last round of an answer that reaches its limit.
+            range(speculative_depth + 1, 1, -1),
             range(2, compiled_verify_bank.max_verify_len + 1)
             if ccopy_active and copy_bank_enabled and compiled_verify_bank is not None else (),
         )
         stop_token_ids, adaptive_policy, _v3_lookup_active = set(), None, False
+        if _nemochonk_verify and _rehearsing.seconds is None:
+            _meet_nemochonk_accepts(int(logits.shape[-1]), sampler, abort_check)
         # It ends as an answer does, with the step that puts the chat away.
         capture_final_state = capture_final_state or not _rehearsing.context
         _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context)
@@ -25396,7 +25472,7 @@ def generate_mtpk(
                 _walk.saw(
                     _walk_width,
                     _walk_now[1] > _walk_mark[1]
-                    and (_walk_now[0] > _walk_mark[0] or _walk_width != speculative_depth + 1),
+                    and (_walk_now[0] > _walk_mark[0] or _walk_width not in _walk.drafted),
                 )
             _walk_mark, _walk_width = _walk_now, _walk.next()
             if _walk_width is None:
@@ -25586,6 +25662,8 @@ def generate_mtpk(
                 if len(tokens) >= late_depth_switch_after
                 else late_depth_before
             )
+        if _walk is not None and _walk_width in _walk.drafted:
+            planned_depth = _walk_width - 1
         planned_depth = max(1, min(int(planned_depth), int(speculative_depth)))
         correction_cache_enabled = online_correction_cache or prompt_correction_cache
         event = _init_round_event(
@@ -25818,7 +25896,7 @@ def generate_mtpk(
             _cc_block: list[int] = []
             if _walk is not None:
                 _cc_ext = 0
-                if _walk_width != speculative_depth + 1:
+                if _walk_width not in _walk.drafted:
                     _cc_block = _rehearsal.invented_tokens(_walk_width - 1)
             elif _cc_pos is not None and _cc_ext >= ccopy_min_ext:
                 # Probation: full-size blocks only after the acceptance EMA
@@ -29035,6 +29113,7 @@ def generate_mtpk(
         )
         if _serial_draft_start < _serial_draft_end:
             _uniform_stream.sync()
+        _nc_accept_declined = ""
         _nc_rolled_out = False
         _nc_open = _nc_draws = _nc_accepted = None
         _nc_device_q = None
@@ -29094,7 +29173,6 @@ def generate_mtpk(
                 _nc_roll_toks, _nc_roll_dists, _nc_roll_h = _nc_roll_res
                 _nc_roll_elapsed = time.perf_counter() - _nc_roll_started
                 draft_time += _nc_roll_elapsed
-                _per_step_elapsed = _nc_roll_elapsed / max(1, len(_nc_roll_toks))
                 if isinstance(_nc_roll_dists, _nc_draft_program.DeviceProposals):
                     _nc_device_q = _nc_roll_dists
                 else:
@@ -29105,15 +29183,8 @@ def generate_mtpk(
                     draft_cache_keys.append(None)
                     drafted += 1
                     drafted_by_depth[_ri] += 1
-                    if _need_draft_events:
-                        event["drafts"].append(
-                            {
-                                "depth": _ri + 1,
-                                "token": int(_rtok),
-                                "timing_s": {"draft": _per_step_elapsed},
-                                "mtp_corrector": None,
-                            }
-                        )
+                if _need_draft_events:
+                    event["drafts"] = _nc_draft_events(_nc_roll_toks, _nc_roll_elapsed)
                 draft_hidden = _nc_roll_h
                 next_token = int(_nc_roll_toks[-1])
                 _serial_draft_steps = 1
@@ -29962,7 +30033,7 @@ def generate_mtpk(
             # round, unless the answer can end before they are checked.
             if cycle_depth == speculative_depth and max_tokens - len(tokens) > 2 * (cycle_depth + 1):
                 _nc_next_u = [_uniform_stream.draw() for _ in range(cycle_depth)]
-            _nc_accepted, _nc_lead_s = _nemochonk_draft_prog.accept(
+            _nc_accepted, _nc_lead_s, _nc_accept_declined = _nemochonk_draft_prog.accept(
                 _nemochonk_accept_round, verify_logits, verify_hidden, _nc_open, _nc_draws, cache,
                 committed=len(tokens), should_stop=abort_check,
                 ahead=_nc_next_u and partial(_nc_rollout, uniforms=_nc_next_u),
@@ -29977,6 +30048,8 @@ def generate_mtpk(
                 _nc_accepted = None
                 draft_probs.extend(_nc_open_q)
             next_token = draft_tokens[-1]
+            if _need_draft_events:
+                event["drafts"] = _nc_draft_events(draft_tokens, _nc_lead_s)
             if any(_is_stop(token, stop_token_ids) for token in draft_tokens):
                 bonus_distribution_row_needed = False
                 target_distribution_rows_needed = len(draft_tokens)
@@ -30216,6 +30289,7 @@ def generate_mtpk(
             used_bank=_mtp_used_bank,
             proposal_source="mtp",
             grammar_masked_native=_mtp_g_native,
+            accept_declined=_nc_accept_declined,
         )
         if trace.enabled:
             trace_accounting_started = time.perf_counter()
@@ -32983,10 +33057,12 @@ def reclaim_host_caches(runtime: Any | None = None) -> dict[str, int]:
         from .chat_encode_cache import (
             GLOBAL_CHAT_ENCODE_CACHE,
             GLOBAL_CHAT_SEGMENT_MEMO,
+            clear_piece_memos,
         )
 
         cleared["chat_encode_entries"] = int(GLOBAL_CHAT_ENCODE_CACHE.clear())
         cleared["chat_segment_entries"] = int(GLOBAL_CHAT_SEGMENT_MEMO.clear())
+        cleared["chat_prompt_entries"] = int(clear_piece_memos())
     except Exception:
         pass
     try:

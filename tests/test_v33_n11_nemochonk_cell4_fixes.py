@@ -1746,7 +1746,7 @@ def test_dsa_bitwise_e4m3_multitg_topk_mxfp8_act_round_and_gdp_prefill_routing(
             elif code == 0x00:
                 assert not np.signbit(val)
 
-    # 2. Verify multi-TG 11+11+10-bit exact radix topk algorithm (exact ties + causal pad)
+    # 2. Verify the k-th-largest-key contract (exact ties + causal pad) on a NumPy radix search
     #    and verify dsa_topk_select routing (multi-TG for Q<32, kv_len>4096; single-TG otherwise).
     rng = np.random.default_rng(8080)
 
@@ -1768,7 +1768,7 @@ def test_dsa_bitwise_e4m3_multitg_topk_mxfp8_act_round_and_gdp_prefill_routing(
         ords = _float_to_ord(scores)
         part_chunk = (kv_len + split_k - 1) // split_k
 
-        # 4-pass 8-bit atomic-free histogram reduction matching dsa_topk_part_hist + dsa_topk_reduce_pass.
+        # 4-pass 8-bit histogram search: the reference for the cut that dsa_topk_cut returns.
         prefix_val = np.uint32(0)
         prefix_mask = np.uint32(0)
         rem = topk
@@ -1823,20 +1823,23 @@ def test_dsa_bitwise_e4m3_multitg_topk_mxfp8_act_round_and_gdp_prefill_routing(
 
     with (
         patch.object(nemochonk_dsa, "_kernel_dsa_topk_select", side_effect=_stub_mk("single")),
-        patch.object(nemochonk_dsa, "_kernel_dsa_topk_part_hist", side_effect=_stub_mk("part_hist")),
-        patch.object(nemochonk_dsa, "_kernel_dsa_topk_reduce_pass", side_effect=_stub_mk("reduce")),
-        patch.object(nemochonk_dsa, "_kernel_dsa_topk_part_count", side_effect=_stub_mk("part_cnt")),
-        patch.object(nemochonk_dsa, "_kernel_dsa_topk_part_gather", side_effect=_stub_mk("part_gather")),
+        patch.object(nemochonk_dsa, "_kernel_dsa_topk_bracket", side_effect=_stub_mk("bracket")),
+        patch.object(nemochonk_dsa, "_kernel_dsa_topk_collect", side_effect=_stub_mk("collect")),
+        patch.object(nemochonk_dsa, "_kernel_dsa_topk_cut", side_effect=_stub_mk("cut")),
+        patch.object(nemochonk_dsa, "_kernel_dsa_topk_place", side_effect=_stub_mk("place")),
     ):
         nemochonk_dsa.reset_route_counters()
-        # Q=4, kv_len=32768 -> multi-TG!
-        nemochonk_dsa.dsa_topk_select(
-            mx.zeros((4, 32768), dtype=mx.float32),
-            mx.array([32764, 32765, 32766, 32767], dtype=mx.int32),
-            topk=2048,
-        )
-        assert nemochonk_dsa.route_counters()["dsa_topk_select_multi_tg"] == 1
-        assert "part_gather" in routed_topk
+        # Q=4 long rows -> multi-TG, with the same four launches at every length. The bank
+        # doubles its rows, so a cost step at some allocated size lands at half that context.
+        for calls, kv_len in enumerate((8192, 32768, 65536, 68352, 273408, 1048576), start=1):
+            routed_topk.clear()
+            nemochonk_dsa.dsa_topk_select(
+                mx.zeros((4, kv_len), dtype=mx.float32),
+                mx.arange(kv_len - 4, kv_len, dtype=mx.int32),
+                topk=2048,
+            )
+            assert nemochonk_dsa.route_counters()["dsa_topk_select_multi_tg"] == calls
+            assert routed_topk == ["bracket", "collect", "cut", "place"]
         # Q=4, kv_len=2048 -> single-TG!
         routed_topk.clear()
         nemochonk_dsa.dsa_topk_select(

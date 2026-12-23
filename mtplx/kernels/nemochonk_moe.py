@@ -30,6 +30,7 @@ from typing import NamedTuple, Optional
 import mlx.core as mx
 
 from mtplx import moe_sorted_gather, nax_detect
+from mtplx.kernels.launch_params import launch_params
 
 __all__ = [
     "clamped_relu2_metal",
@@ -476,16 +477,8 @@ def moe_router_topk(
         if router_logits.dtype == mx.float32
         else router_logits.astype(mx.float32).reshape(T, E)
     )
-    params = mx.array(
-        [
-            T,
-            E,
-            k_val,
-            1 if has_bias else 0,
-            1 if bias_space == "logit" else 0,
-            _float_to_u32(routed_scale),
-        ],
-        dtype=mx.uint32,
+    params = launch_params(
+        T, E, k_val, 1 if has_bias else 0, 1 if bias_space == "logit" else 0, _float_to_u32(routed_scale),
     )
     if paired and E == 512 and k_val == 10 and 2 <= T <= 6:
         p = T * k_val
@@ -519,7 +512,7 @@ def moe_build_paired_worklist(
         raise ValueError(
             f"Paired worklist supports T * top_k <= {_PAIRED_MAX_PICKS}, got {max_items}"
         )
-    params = mx.array([T, top_k, max_items], dtype=mx.uint32)
+    params = launch_params(T, top_k, max_items)
     # Metal consumes both the model's uint32 ids and the standalone router's int32 ids.
     ids = topk_ids.reshape(max_items)
     if ids.dtype not in (mx.int32, mx.uint32):
@@ -542,7 +535,7 @@ def moe_sort_picks(topk_ids: mx.array, num_experts: int) -> tuple[mx.array, mx.a
     sorted_picks = mx.argsort(flat).astype(mx.uint32)
     sorted_experts = mx.take(flat, sorted_picks)
     E = int(num_experts)
-    params = mx.array([E, P], dtype=mx.uint32)
+    params = launch_params(E, P)
     threads = E + 1
     tg = 128
     grid_x = ((threads + tg - 1) // tg) * tg
@@ -621,7 +614,7 @@ def moe_prompt_tiles(offsets: mx.array, num_experts: int, picks: int) -> mx.arra
     capacity = min(picks, num_experts + picks // height)
     _ROUTE_COUNTERS["moe_prompt_tiles"] += 1
     return _kernel_prompt_tiles()(
-        inputs=[offsets, mx.array([num_experts, height, capacity], dtype=mx.uint32)],
+        inputs=[offsets, launch_params(num_experts, height, capacity)],
         grid=(1, 1, 1),
         threadgroup=(1, 1, 1),
         output_shapes=[(capacity, 3)],
@@ -838,7 +831,7 @@ def moe_weighted_sum_rmsnorm(
     dtype = y_picks.dtype
     io_bf16 = _io_is_bf16(dtype)
     T, top_k, D = (int(v) for v in y_picks.shape)
-    params = mx.array([T, top_k, D, _float_to_u32(eps), io_bf16], dtype=mx.uint32)
+    params = launch_params(T, top_k, D, _float_to_u32(eps), io_bf16)
     rw_buf = (
         router_weights.reshape(T, top_k)
         if router_weights.dtype == mx.float32
@@ -1099,7 +1092,7 @@ def mxfp8_dynamic_act_round(
     if total_elems == 0:
         return x
     num_groups = total_elems // gs
-    params = mx.array([num_groups, gs, io_bf16], dtype=mx.uint32)
+    params = launch_params(num_groups, gs, io_bf16)
     num_tgs = (num_groups + 3) // 4
     out_u16 = _kernel_mxfp8_act_round()(
         inputs=[_as_u16_contiguous(x.reshape(total_elems), dtype), params],
@@ -1126,15 +1119,7 @@ def clamped_relu2_metal(
         return x
     scale = float(clamp_scale)
     flags = (1 if round_clamped_io else 0) | (2 if io_bf16 else 0)
-    params = mx.array(
-        [
-            total_elems,
-            _float_to_u32(scale),
-            _float_to_u32(1.0 / scale),
-            flags,
-        ],
-        dtype=mx.uint32,
-    )
+    params = launch_params(total_elems, _float_to_u32(scale), _float_to_u32(1.0 / scale), flags)
     tg = 256
     grid_x = ((total_elems + tg - 1) // tg) * tg
     out_u16 = _kernel_clamped_relu2()(

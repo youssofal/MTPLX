@@ -1113,7 +1113,76 @@ def _configure_wrapper_plans(
     object.__setattr__(inst, "_qproduct_kern", _kernel() if plans else None)
 
 
-def _maybe_smode_nax_q8(
+_GROUP_ROUND: ContextVar[bool] = ContextVar("mtplx_qproduct_group_round", default=False)
+
+
+@contextmanager
+def group_round():
+    """The forward inside is one round of several streams."""
+
+    token = _GROUP_ROUND.set(True)
+    try:
+        yield
+    finally:
+        _GROUP_ROUND.reset(token)
+
+
+#: Rows a round shared by up to eight drafting streams can have, and the plain buckets among them.
+GROUP_TILE_ROWS = (6, 8, 9, 10, 12, 14, 15, 16)
+#: Largest distance to the library's 32-bit product. Rounding the result to 16 bits alone is 0.1 to 0.2%.
+GROUP_TILE_MAX_ERROR = 0.01
+_GROUP_TILE: set[tuple[Any, ...]] = set()
+
+
+def prove_group_tile(modules: list[Any]) -> dict[str, Any]:
+    """Find the sizes a shared round may send to the tile, on the model's own weights.
+
+    Runs once, at load: every size is compared with the library's product in 32
+    bits, and its pipeline exists before an agent could wait for it. A size
+    that is too far off, or raises, keeps the kernels it has.
+    """
+
+    from mtplx.kernels import nax_q8_matmul as _nq8
+
+    report: dict[str, Any] = {"sizes": 0, "worst_error": 0.0, "refused": {}}
+    seen: set[tuple[Any, ...]] = set()
+    for mod in modules if _nq8.smode_enabled() else ():
+        k, n, w, s, b = mod._qproduct_k, mod._qproduct_n, mod.weight, mod.scales, getattr(mod, "biases", None)
+        shape = (k, n, mod.group_size, s.dtype)
+        rows = [
+            m
+            for m in GROUP_TILE_ROWS
+            if b is not None and _nq8.wins_smode_fence(m, k, n, bits=mod.bits, group_size=mod.group_size, dtype=s.dtype)
+        ]
+        if not rows or shape in seen:
+            continue
+        seen.add(shape)
+        x = mx.random.normal((max(rows), k), key=mx.random.key(k + n)).astype(s.dtype)
+        try:
+            exact = mx.quantized_matmul(
+                x.astype(mx.float32), w, s.astype(mx.float32), b.astype(mx.float32),
+                transpose=True, group_size=mod.group_size, bits=mod.bits,
+            )
+            errors = [
+                mx.linalg.norm(_nq8.nax_q8_matmul(x[:m], w, s, b, group_size=mod.group_size).astype(mx.float32) - exact[:m])
+                / mx.linalg.norm(exact[:m])
+                for m in rows
+            ]
+            mx.eval(errors)
+        except Exception as exc:  # noqa: BLE001 - a kernel that cannot run here is refused, never the load
+            report["refused"][f"{k}x{n}"] = f"{type(exc).__name__}: {exc}"
+            continue
+        for m, error in zip(rows, (e.item() for e in errors)):
+            if error <= GROUP_TILE_MAX_ERROR:  # False for NaN
+                _GROUP_TILE.add((m, *shape))
+                report["sizes"] += 1
+                report["worst_error"] = max(report["worst_error"], error)
+            else:
+                report["refused"][f"{m} rows of {k}x{n}"] = f"error {error:.4f}"
+    return report
+
+
+def _maybe_nax_tile(
     x: mx.array,
     weight: mx.array,
     scales: mx.array,
@@ -1126,7 +1195,15 @@ def _maybe_smode_nax_q8(
     group_size: int,
     mode: str,
 ) -> mx.array | None:
-    """Dispatch Class-C M5+ NAX 8-bit matmul strictly inside S-Mode verify scope."""
+    """The 8-bit product on the GPU's matrix units, or None where the kernels below it serve.
+
+    S-Mode checks take it, and rounds that several streams share at the sizes
+    ``prove_group_tile`` passed. The rows kernel does its sums in the shader
+    cores, the larger part of its time from about six rows on. Against a 32-bit
+    run of the whole model both are equally far off (mean KL 0.0250 and 0.0247
+    over 8,192 tokens, 16 streams, Bare-Speed). One lossless stream keeps the
+    rows kernel, bit for bit.
+    """
     if (
         bits != 8
         or rows < 2
@@ -1139,7 +1216,8 @@ def _maybe_smode_nax_q8(
         return None
     from mtplx.kernels.nax_verify_qmm import smode_nax_verify_active
 
-    if not smode_nax_verify_active():
+    grouped = _GROUP_ROUND.get() and (rows, k, n, group_size, x.dtype) in _GROUP_TILE
+    if not (grouped or smode_nax_verify_active()):
         return None
     from mtplx.kernels import nax_q8_matmul as _nq8
 
@@ -1217,7 +1295,7 @@ class QProductQuantizedLinear(nn.QuantizedLinear):
             for dim in shape[:-1]:
                 rows *= dim
 
-        nax_out = _maybe_smode_nax_q8(
+        nax_out = _maybe_nax_tile(
             x,
             self["weight"],
             self["scales"],
@@ -1340,7 +1418,7 @@ class QProductFusedProjection(nn.Module):
             for dim in shape[:-1]:
                 rows *= dim
 
-        nax_out = _maybe_smode_nax_q8(
+        nax_out = _maybe_nax_tile(
             x,
             self.weight,
             self.scales,
@@ -1518,6 +1596,7 @@ def install_qwen4_qproduct(
     include_input_projs: bool = True,
     verify: bool = True,
     nax_gpu: bool | None = None,
+    group_tile: bool = True,
 ) -> dict[str, Any]:
     """Install row-stable multi-row affine qproduct wrappers on eligible Qwen4 projections.
 
@@ -1529,7 +1608,8 @@ def install_qwen4_qproduct(
     ``linear_attn.out_proj``, and (when ``include_input_projs=True``) ``in_proj_fused`` /
     ``qkv_fused`` / ``q_proj`` / ``k_proj`` / ``v_proj``. When ``fenced=True`` (the
     default), modules whose static shape never beats stock ``mx.quantized_matmul`` on
-    this GPU are left completely untouched.
+    this GPU are left completely untouched. ``group_tile`` lets the rounds several
+    streams share use the matrix units (``prove_group_tile``).
     """
     is_enabled = qwen4_qproduct_enabled(enabled)
     nax = _is_nax_gpu(nax_gpu)
@@ -1554,6 +1634,7 @@ def install_qwen4_qproduct(
         return report
 
     seen_ids: set[int] = set()
+    wrappers: list[Any] = []
     targets = _iter_candidate_targets(model, include_input_projs=include_input_projs)
     for parent, attr, path in targets:
         mod = getattr(parent, attr, None)
@@ -1567,6 +1648,7 @@ def install_qwen4_qproduct(
             _configure_wrapper_plans(mod, fenced=fenced, nax_gpu=nax_gpu)
             report["already_installed"] += 1
             report["wrapped_paths"].append(path)
+            wrappers.append(mod)
             continue
 
         ok, reason = _module_static_check(mod, fenced=fenced, nax_gpu=nax_gpu, verify=verify)
@@ -1583,6 +1665,7 @@ def install_qwen4_qproduct(
         setattr(parent, attr, wrapped)
         report["installed"] += 1
         report["wrapped_paths"].append(path)
+        wrappers.append(wrapped)
 
     # If TextModel._mtp_draft_head_logits was directly bound to a standalone QuantizedLinear
     # (not already wrapped via lm_head or frspec_draft_head), wrap and rebind it too.
@@ -1617,6 +1700,8 @@ def install_qwen4_qproduct(
             else:
                 report["skipped"][reason] = report["skipped"].get(reason, 0) + 1
 
+    if nax and group_tile:
+        report["group_tile"] = prove_group_tile(wrappers)
     return report
 
 

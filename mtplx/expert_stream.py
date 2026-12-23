@@ -47,7 +47,8 @@ KEEP = 0.98
 GROUP = 32
 STAGE = 4
 _PICKS_AT_ONCE = 8192
-# Rows of one step of a long prompt.
+# Rows of one step of a long prompt. The whole model takes twice as many on tensor units,
+# for the sake of its experts; here those are shared by the steps anyway.
 STEP = 2048
 # Working memory of such a pass: what does not grow with it, and each row's share.
 _PASS_BYTES = 512 << 20
@@ -207,19 +208,18 @@ class ExpertStream:
                 self.bank.load(layer, group.tolist(), row[group].tolist(), [])
 
     def prompt_rows(self) -> int:
-        """How much of a long prompt the model is given at once, memory permitting; 0: the usual step.
+        """How much of a long prompt the model is given at once, memory permitting; 0: the usual chunk.
 
-        A pass reads every missing expert once, so more steps together read less. That
-        only helps while the SSD takes longer than the GPU: with tensor units, and most
-        when few experts are in memory. A pass cannot be stopped half way, so it is no
-        wider than that takes.
+        A pass reads every missing expert once, so a wider one reads less. That only
+        helps while the SSD takes longer than the GPU: with tensor units and few
+        experts in memory. A pass cannot be stopped half way, so it is no wider than
+        that takes.
         """
 
         from . import nax_detect
 
-        if not nax_detect.nax_available():
-            return 0
-        return 2 * STEP if sum(self.slots) >= 200 * len(self.slots) else 4 * STEP
+        few = sum(self.slots) < 200 * len(self.slots)
+        return 4 * STEP if few and nax_detect.nax_available() else 0
 
     @staticmethod
     def steps(rows: int) -> list[slice]:

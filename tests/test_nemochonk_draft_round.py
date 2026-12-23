@@ -78,10 +78,14 @@ def test_a_rollout_that_adds_the_kept_rows_matches_one_after_an_append(on_cpu, k
 class _LiveSite:
     """A replay site whose program is live from the first call: it runs the function itself."""
 
-    def __init__(self, engine):
+    def __init__(self, engine, recorded=0):
         self._engine, self.counters, self.fn = engine, {"calls": 0, "native": 0, "native_calls": 0, "fallback": {}}, None
+        self.recorded = recorded  # the calls it leaves to the library first
 
     def begin(self, key, inputs, **_kw):
+        if self.recorded > self.counters["fallback"].get("recording", 0):
+            self.counters["fallback"]["recording"] = self.counters["fallback"].get("recording", 0) + 1
+            return SimpleNamespace(native=False, outputs=None, finish=lambda outputs: mx.eval(*outputs))
         for name in ("calls", "native", "native_calls"):
             self.counters[name] += 1
         return SimpleNamespace(native=True, outputs=list(self.fn(*inputs)), finish=lambda outputs: mx.eval(*outputs))
@@ -91,9 +95,11 @@ class _LiveSite:
     snapshot = report = lambda self, **kw: {}
 
 
-@pytest.mark.parametrize("seed, tokens, stop", [(5, 60, ()), (6, 300, (9,)), (7, 1100, ())])
-def test_drafts_started_ahead_give_the_same_answer(on_cpu, monkeypatch, seed, tokens, stop):
-    """Same tokens and the same caches left behind, over a stop token and a draft cache that has to grow."""
+@pytest.mark.parametrize("seed, tokens, stop, traced", [(5, 60, (), True), (6, 300, (9,), False), (7, 1100, (), False)])
+def test_drafts_started_ahead_give_the_same_answer(on_cpu, monkeypatch, seed, tokens, stop, traced):
+    """Same tokens and the same caches left behind, over a stop token and a draft cache that has to grow.
+
+    A traced answer drafts ahead as well, and its events hold every round's drafts."""
     from mtplx import generation, nemochonk_draft_program as ndp
     from mtplx.models.nemochonk import NemoChonkDSACache, nemochonk_reference_mode
     from mtplx.runtime import MTPContract, MTPLXRuntime
@@ -111,7 +117,7 @@ def test_drafts_started_ahead_give_the_same_answer(on_cpu, monkeypatch, seed, to
             program = NemoChonkDraftProgram(rt, native=False)
             if live:
                 engine = SimpleNamespace(leads=[], finish_leads=lambda through=None: 0.0)
-                program._native_enabled, program._site, accept = True, _LiveSite(engine), _LiveSite(engine)
+                program._native_enabled, program._site, accept = True, _LiveSite(engine), _LiveSite(engine, recorded=2)
                 accept.fn = generation._nemochonk_accept_round
                 build, claim = program._get_rollout_program, program.claim
 
@@ -126,11 +132,13 @@ def test_drafts_started_ahead_give_the_same_answer(on_cpu, monkeypatch, seed, to
 
                 program._get_rollout_program, program.claim = built, noted
                 monkeypatch.setattr(ndp, "accept_site", lambda _rt: accept)
+            else:  # every draft is on the host before its check
+                rollout = program.rollout
+                program.rollout = lambda *a, **kw: rollout(*a, **{**kw, "lead": False})
             return program
 
         monkeypatch.setattr(ndp, "for_request", for_request)
-        # The server drops the per-round events; keeping them needs every draft on the host first.
-        monkeypatch.setenv("MTPLX_DROP_EVENTS", str(int(live)))
+        monkeypatch.setenv("MTPLX_DROP_EVENTS", str(int(not traced)))
         with nemochonk_reference_mode():
             return generation.generate_mtpk(
                 rt, [3, 9, 1, 5], max_tokens=tokens, sampler=SAMPLER, draft_sampler=SAMPLER, speculative_depth=2,
@@ -149,10 +157,17 @@ def test_drafts_started_ahead_give_the_same_answer(on_cpu, monkeypatch, seed, to
     for a, b in zip(kept_rows(plain.final_state), kept_rows(live.final_state), strict=True):
         np.testing.assert_array_equal(a, b)
     # Nearly every round took over drafts the round before had started.
-    assert {0, 1, 2} <= set(claimed) and claimed.count(None) <= 5
+    assert {0, 1, 2} <= set(claimed) and claimed.count(None) <= 7
+    # The two acceptances the library ran are named, and no early drafts follow them.
+    assert live.stats.v3_runtime_receipt["decline_counters"]["native_site:accept:recording"] == 2
+    if traced:
+        drafts = [[(d["depth"], d["token"], d.get("accepted")) for d in e["drafts"]] for e in live.stats.events]
+        assert drafts == [[(d["depth"], d["token"], d.get("accepted")) for d in e["drafts"]] for e in plain.stats.events]
+        assert sum(map(len, drafts)) == sum(live.stats.drafted_by_depth) > 0
 
 
-gpu = pytest.mark.skipif(not mx.metal.is_available(), reason="needs a GPU")
+# A custom kernel runs on the GPU in a run pinned to the processor too, and several of these hold it for seconds.
+gpu = pytest.mark.skipif(not mx.metal.is_available() or mx.default_device() != mx.gpu, reason="needs a GPU")
 
 
 @gpu
@@ -241,6 +256,51 @@ def test_a_chain_of_leads_runs_on_without_the_host_and_reuses_its_programs():
 
 
 @gpu
+def test_a_lead_waits_for_a_gpu_that_is_busy_for_seconds():
+    """Another program can hold the GPU for longer than the engine's plain limit of 2 s."""
+    import time
+
+    from mtplx.engine import runtime
+    from mtplx.engine.selftest import record
+
+    if not runtime.available():
+        pytest.skip(runtime.unavailable())
+    engine = runtime.engine()
+    spin = mx.fast.metal_kernel(
+        name="lead_patience_spin", input_names=["x", "count"], output_names=["y"],
+        source="""
+            uint i = thread_position_in_grid.x; float acc = x[i];
+            for (uint k = 0, n = uint(count[0]); k < n; ++k) acc = acc * 1.0000001f + 1e-7f * float(k & 7u);
+            y[i] = acc;""",
+    )
+
+    def busy(x, count):
+        return list(spin(inputs=[x, count], grid=(x.size, 1, 1), threadgroup=(64, 1, 1), output_shapes=[x.shape], output_dtypes=[mx.float32]))
+
+    def inputs(count):
+        made = [mx.random.normal((4096,), key=mx.random.key(3)), mx.array([count], dtype=mx.float32)]
+        mx.eval(*made)
+        return made
+
+    def seconds(count):
+        started = time.perf_counter()
+        mx.eval(*busy(*inputs(count)))
+        return time.perf_counter() - started
+
+    program, *_ = record(engine, busy, lambda _seed: inputs(64.0), name="patience")
+    count = 2e6
+    while seconds(count) < 0.1 and count < 1e9:
+        count *= 4
+    count = min(4e9, count * 2.6 / min(seconds(count), seconds(count)))
+    engine.run_patient(program, inputs(64.0))  # its best time is now far below a second, as a round's is
+    started = time.perf_counter()
+    _, reason = engine.lead(program, inputs(count))
+    assert reason == ""
+    engine.finish_leads()
+    assert time.perf_counter() - started > 2.0
+
+
+@gpu
 def test_acceptance_rewinds_the_recurrent_layers_to_the_rows_it_kept():
     from mtplx.generation import _nemochonk_accept_round
     from mtplx.kernels.nemochonk_gdp import gdp_rollback_o1
@@ -260,10 +320,11 @@ def test_acceptance_rewinds_the_recurrent_layers_to_the_rows_it_kept():
         cache.last_step_tokens = cache.offset = 3
         want = gdp_rollback_o1(cache.ssm_snapshots, wanted + 1, conv_history=cache.conv_history, conv_state_len=3)
         drafted = OpenRollout(None, DeviceProposals(mx.array(tokens, dtype=mx.int32), ids, probs), None, None, "")
-        out, _ = program.accept(
+        out, _, declined = program.accept(
             _nemochonk_accept_round, logits, None, drafted, [0.5, 0.5, 0.5], [None, cache], committed=100,
         )
         assert len(out) == 5 and int(out[0]) == wanted and int(out[1]) == targets[wanted]
+        assert declined == "compiled"
         state = cache.rewound[2]
         cache.trim(2 - wanted)
         if wanted < 2:

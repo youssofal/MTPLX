@@ -9,12 +9,14 @@ import numpy as np
 from mlx_lm.models.cache import ArraysCache
 
 from ..attention_context import attention_phase
+from ..block_draft.runtime import _quantized_linear_call
 from ..compile_state import compile_trace, compiled_step_body
 from ..engine.site import PagedPageOffsets, RowOffsets
 from ..float32_operand import float32_operand
 from ..kernels import gdn_batched_commit as gdn_commit
 from ..kernels import qsa_pooled_row
 from ..kernels.launch_cuts import traced_body
+from ..kernels.qwen4_qproduct import group_round
 from ..models import qwen4_exp as q4
 
 _PAGED_SCATTER_MAX_TG = 256
@@ -483,14 +485,27 @@ class _PagedGraphCache(q4.BatchedQSACache):
         self._shared_next_offsets = shared_next_offsets
         self._writes_done = 0
         self._cached_scatter = None
+        self._window = None
 
-    def bind_paged_inputs(self, page_table, write_pid_0, write_pid_1=None):
+    def bind_paged_inputs(self, page_table, write_pid_0, write_pid_1=None, window=None):
+        """``window``: the first row the two pages were picked for, when this cache writes
+        that window in several steps or starts past its first row (the draft head)."""
+
         self.page_table = page_table
         self.write_pid_0 = write_pid_0
         self.write_pid_1 = write_pid_1
         self._cached_scatter = None
+        self._window = None if window is None else (window // self.page_size, write_pid_0, write_pid_1)
+        self._turn_page()
         if self.compiled_kv_cap is None:
             self.compiled_kv_cap = int(page_table.shape[1]) * self.page_size
+
+    def _turn_page(self):
+        """Name the page of the next row first: a step may start on the window's second page."""
+
+        if self._window is not None:
+            page, first, second = self._window
+            self.write_pid_0 = mx.where(self.compiled_offsets // self.page_size == page, first, second)
 
     def page_table_array(self):
         return self.page_table
@@ -593,6 +608,10 @@ class _PagedGraphCache(q4.BatchedQSACache):
 
     def write_raw_batched(self, raw):
         width = int(raw.shape[1])
+        if self._writes_done:
+            # A draft's next row: the last one's block key reads this bank first. Left to the end,
+            # it would keep the bank of that row alive, and the whole bank would be copied.
+            raw = mx.depends(raw, [self.pooled_pages])
         if self._can_use_flat_scatter():
             raw_idx, _, _ = self._scatter_indices(width)
             d_idx = int(self.raw_pages.shape[-1])
@@ -735,6 +754,7 @@ class _PagedGraphCache(q4.BatchedQSACache):
             self.compiled_offsets = self.compiled_offsets + width
         self._writes_done += 1
         self._cached_scatter = None
+        self._turn_page()
         return self.k_pages, self.v_pages
 
     def materialize_dense_kv(self, t_max):
@@ -917,10 +937,13 @@ class RoundGraph:
         *,
         paged_page_size=None,
         paged_dense_cap=None,
+        short_head=None,
+        draft_dense_cap=None,
     ):
         from ..server.openai import _qwen4_sampler_key
 
         self.lm = lm
+        self.short_head = short_head  # (projection, token ids) of the likely words, or None: drafts read the whole head
         self.depth = depth
         self.samplers = samplers
         self.blocks = target_blocks
@@ -928,6 +951,8 @@ class RoundGraph:
         self.ratio = lm.model.args.indexer_compress_ratio
         self.paged_page_size = int(paged_page_size) if paged_page_size is not None else None
         self.paged_dense_cap = int(paged_dense_cap) if paged_dense_cap is not None else None
+        # Set when the draft head's context is on pages too (None: one rectangle).
+        self.draft_dense_cap = int(draft_dense_cap) if draft_dense_cap is not None else None
         # Split graphs hand only the sampled support, never full draft logits,
         # through the SSD boundary. The target reuses the server's exact laws.
         self.keys = tuple(_qwen4_sampler_key(s) for s in samplers)
@@ -1007,22 +1032,40 @@ class RoundGraph:
                 out.extend(cache.leaves())
         return tuple(out)
 
+    def _head_cache(self, leaves, offsets, window, pages, arange=None):
+        """The draft head's context: ``offsets`` is the next row, ``window`` the round's first."""
+
+        if self.draft_dense_cap is None:
+            return _GraphCache(leaves, offsets, None, self.draft_blocks, self.ratio, arange=arange)
+        cache = _PagedGraphCache(
+            leaves, offsets, None, self.draft_blocks, self.ratio,
+            page_size=self.paged_page_size, dense_cap=self.draft_dense_cap, arange=arange,
+        )
+        cache.bind_paged_inputs(*pages, window=window)
+        return cache
+
     def draft(self, cursor, hidden, draws, *banks):
         from ..server.openai import _gpu_batched_sample_tokens
 
-        cache = _GraphCache(banks, cursor[:, 2], None, self.draft_blocks, self.ratio)
+        cache = self._head_cache(banks[:4], cursor[:, 2], cursor[:, 2], banks[4:])
         ids, supports = [cursor[:, 0]], []
         with attention_phase("decode"):
             for i in range(self.depth):
                 embed = self.lm.model.embed_tokens(ids[-1][:, None])
                 hidden = self.lm.mtp.fuse_and_run(hidden, embed, [cache])
-                logits = self.lm._head_logits(self.lm.mtp.hyper_connection_mixer(hidden))[:, 0, :]
+                mixed = self.lm.mtp.hyper_connection_mixer(hidden)
+                if self.short_head is None:
+                    logits, words = self.lm._head_logits(mixed), None
+                else:
+                    head, words = self.short_head
+                    logits = _quantized_linear_call(head, mixed)
                 token, _, distributions = _gpu_batched_sample_tokens(
-                    logits, self.samplers, draws[:, 0, i], return_dists=True,
+                    logits[:, 0, :], self.samplers, draws[:, 0, i], return_dists=True,
                 )
-                ids.append(token)
+                ids.append(token if words is None else words[token])
                 for key, _ in self.groups:
-                    supports.extend(distributions[key][2:])
+                    near, *mass = distributions[key][2:]
+                    supports.extend((near if words is None else words[near], *mass))
         return mx.stack(ids, axis=1), *supports, *cache.leaves()
 
     def _history(self, cache, hidden, ids):
@@ -1063,11 +1106,12 @@ class RoundGraph:
                 for key, n in self.groups:
                     step[key] = ("sparse" if n == 2 else "dense", None, *(next(flat) for _ in range(n)))
                 proposals.append(step)
-        draft = _GraphCache(tuple(next(flat) for _ in range(4)), cursor[:, 2] + int(prior is None),
-                            None, self.draft_blocks, self.ratio)
+        head = tuple(next(flat) for _ in range(4))
+        arange = lru_cache(None)(mx.arange)
         target, before = self._unpack_target(
-            flat, cursor, draft.arange, include_before=True, write_pid_count=2
+            flat, cursor, arange, include_before=True, write_pid_count=2
         )
+        draft = self._head_cache(head, cursor[:, 2] + int(prior is None), cursor[:, 2], tuple(flat), arange)
         with attention_phase("decode_verify"), q4.verify_capture_scope(), q4.compiled_verify_ple_scope(aux):
             try:
                 logits, wide = self.lm(ids, cache=target, return_hidden=True)
@@ -1112,14 +1156,25 @@ class RoundGraph:
                 windows.append((src + i, axis, start, rows, dst + i))
             windows.append((src + 3, 1, pooled, pool_rows, dst + 3))
 
+        def pages(pids, src, dst):
+            for i in range(4):
+                windows.append((src + i, 0, pids, 1, dst + i))
+
         # Draft writes at d, d+1, ... and the repair writes at d+1 in
         # one pass. A skipped draft instead repairs from d, anchor included.
+        head = None
         if stage == "draft":
-            bank(2, 0, self.depth, self.depth)
+            if self.draft_dense_cap is None:
+                bank(2, 0, self.depth, self.depth)
+            else:
+                pages(PagedPageOffsets((src + 5, src + 6)), src, dst)
             return windows
         if stage not in ("ar", "ar_ssd"):
             shift = int(stage == "verify")
-            bank(2, shift, self.depth + 1 - shift, max(2, self.depth) if stage == "round" else 1)
+            if self.draft_dense_cap is None:
+                bank(2, shift, self.depth + 1 - shift, max(2, self.depth) if stage == "round" else 1)
+            else:
+                head = src, dst
             src += 4
             dst += 4
         paged_qsa: list[tuple[int, int]] = []
@@ -1143,13 +1198,16 @@ class RoundGraph:
                 for i in range(3):
                     windows.append((q_src + i, 0, kv_pids, 1, q_dst + i))
                 windows.append((q_src + 3, 0, pool_pids, 1, q_dst + 3))
+            if head is not None:
+                tail = extra_start + len(paged_qsa) * stride_p
+                pages(PagedPageOffsets((tail + 1, tail + 2)), *head)
         return windows
 
     def compile(self, stage):
         # The SSD variant splits at the existing n-gram gather. A resident
         # table needs no CPU lookup and runs draft through commit in one graph.
         def trace(cursor, x, draws, *args):
-            with compile_trace(), compiled_step_body(), traced_body():
+            with compile_trace(), compiled_step_body(), traced_body(), group_round():
                 if stage == "ar":
                     return self.ar(cursor, x, draws, *args)
                 if stage == "ar_ssd":
@@ -1162,7 +1220,8 @@ class RoundGraph:
                     return self.verify(cursor, x, draws, args[0], *args[2:], prior=args[1])
                 if stage == "copy_ssd":
                     return self.verify(cursor, x, draws, args[0], *args[3:], prior=args[1], aux=args[2])
-                proposals = self.draft(cursor, args[0], draws, *args[1:5])
+                pages = args[-3:] if self.draft_dense_cap is not None else ()
+                proposals = self.draft(cursor, args[0], draws, *args[1:5], *pages)
                 return self.verify(cursor, x, draws, *proposals, *args[5:])
 
         return mx.compile(trace), self._windows(stage)
