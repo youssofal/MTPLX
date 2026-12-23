@@ -1583,7 +1583,7 @@ def test_lm_head_auto_tiled_routing_and_two_phase_shortlist_merge_exactness() ->
 # ---------------------------------------------------------------------------
 
 
-def test_dflash2_bf16_drafter_kept_compact_m6_default_and_q4_draft_head_reuse(
+def test_dflash2_bf16_drafter_kept_four_row_default_and_q4_draft_head_reuse(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from mtplx import nax_detect
@@ -1660,12 +1660,12 @@ def test_dflash2_bf16_drafter_kept_compact_m6_default_and_q4_draft_head_reuse(
     assert int(q4_built.weight.shape[0]) == 65536
     assert big_lm.weight.dtype == mx.bfloat16  # target lm_head untouched!
 
-    # 5. Nano verify width defaults to M=6 on M5 NAX, M=4 on non-NAX, and honors explicit M=16 override!
+    # 5. Nano's block drafter checks four rows on every Mac, and honors an explicit M=16 override.
     monkeypatch.delenv("MTPLX_BLOCK_DRAFT_WIDTH", raising=False)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH", raising=False)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES", raising=False)
     monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
-    res_m6 = sl.generate_block_draft(
+    res_m5 = sl.generate_block_draft(
         rt,
         [1, 2, 3, 4],
         drafter_rt=drafter_rt,
@@ -1674,9 +1674,9 @@ def test_dflash2_bf16_drafter_kept_compact_m6_default_and_q4_draft_head_reuse(
         compiled_verify=False,
         native_verify=False,
     )
-    assert res_m6.quant_bits is None
-    assert res_m6.extra["depth_candidates"] == [6]
-    assert res_m6.extra["active_block_width"] == 6
+    assert res_m5.quant_bits is None
+    assert res_m5.extra["depth_candidates"] == [4]
+    assert res_m5.extra["active_block_width"] == 4
 
     # Non-NAX (M1-M4) stays compact M=4.
     monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
@@ -3018,7 +3018,7 @@ def test_r3_p1_shared_shortlist_and_opt_speed_q4_head_admission_boundaries(
                     rt_stub,
                     prompt_len=ctx_i - 128,
                     max_tokens=128,
-                    speculation_mode="auto",
+                    speculation_mode="block-drafter",
                     mode="mtp",
                     sampler=sampler,
                 )
@@ -3031,7 +3031,7 @@ def test_r3_p1_shared_shortlist_and_opt_speed_q4_head_admission_boundaries(
                     rt_stub,
                     prompt_len=ctx_i - 128,
                     max_tokens=128,
-                    speculation_mode="auto",
+                    speculation_mode="block-drafter",
                     mode="mtp",
                     sampler=sampler,
                 )

@@ -26,7 +26,6 @@ from mtplx.model_catalog import (
     catalog_model_matching,
     catalog_model_with_id,
     pack_identity_problem,
-    resolve_pack_dflash2_spec,
 )
 
 OFFICIAL_NANO_SNAPSHOT = Path(
@@ -212,7 +211,7 @@ def test_nemochonk_descriptor_policies_and_lookup() -> None:
     )
     # DSA attention KV is natively FP8; INT8 KV quant is intentionally unsupported.
     assert desc.kv_quant_policy.supported is False
-    assert desc.draft_semantics.default == 3
+    assert desc.draft_semantics.default == 2
     assert desc.draft_semantics.maximum == 3
     assert desc.context_window_policy.maximum == 1_048_576
     assert set(desc.reasoning_codec.effort_levels).issubset(REASONING_EFFORT_LEVELS)
@@ -658,12 +657,6 @@ def test_nemochonk_catalog_tiers_and_lookup(tmp_path: Path) -> None:
         assert m.supports_vision is True
         assert m.vision_required is True
         assert m.expected_vision_tensors == 276
-        assert m.mtp_depth == 3
-        assert m.drafter_modes == ("mtp", "dflash2")
-        expected_drafter = "mtp" if m.id.endswith("-fp16") else "dflash2"
-        assert m.default_drafter == expected_drafter
-        # External drafter repo is resolved from pack manifest / CLI, never hardcoded in catalog source.
-        assert m.dflash2_repo_id is None
         assert catalog_model_with_id(m.id) is m
         assert catalog_model_for_repo(m.hf_model_id) is m
         assert catalog_model_matching(m.hf_model_id) is m
@@ -708,11 +701,6 @@ def test_nemochonk_catalog_tiers_and_lookup(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert pack_identity_problem(pack_dir, oq_pack) is None
-    assert resolve_pack_dflash2_spec(pack_dir, oq_pack) == {
-        "repo_id": "example-org/nano-dflash2-drafter",
-        "revision": "58774b4a72a1",
-        "source_dir": None,
-    }
     # Wrong tier manifest inside an Opt-Quality directory must be caught.
     (pack_dir / "mtplx-pack.json").write_text(
         json.dumps(
@@ -750,15 +738,11 @@ def test_nemochonk_catalog_matches_swift_byte_for_byte() -> None:
     sizes = [int(s.replace("_", "")) for s in re.findall(r"sizeBytes:\s*([0-9_]+)", block)]
     peaks = [float(p) for p in re.findall(r"peakMemoryGiB:\s*([0-9.]+)", block)]
     vision_flags = re.findall(r"supportsVision:\s*(true|false)", block)
-    mtp_depths = [int(d) for d in re.findall(r"mtpDepth:\s*(\d+)", block)]
-    dflash_repos = re.findall(r'dflash2RepoID:\s*(nil|"[^"]+")', block)
 
     assert ids == [m.id for m in NEMOCHONK_CATALOG]
     assert repos == [m.hf_model_id for m in NEMOCHONK_CATALOG]
     assert sizes == [m.size_bytes for m in NEMOCHONK_CATALOG]
     assert peaks == [m.peak_memory_gib for m in NEMOCHONK_CATALOG]
     assert vision_flags == ["true"] * len(NEMOCHONK_CATALOG)
-    assert mtp_depths == [3] * len(NEMOCHONK_CATALOG)
-    assert dflash_repos == ["nil"] * len(NEMOCHONK_CATALOG)
     # Branded Optimized-Quality pack must not claim raw un-stamped publisher directory.
     assert "mistralai--NemoChonk-Nano-95B-A7B-Preview" not in block

@@ -715,7 +715,19 @@ def _make_local_pack(root: Path, name: str, config: dict[str, Any]) -> Path:
     return pack
 
 
-def test_option_a_start_existing_qwen4_and_inkling_default_m5_48gb_and_hw_gates(
+def _drafter_with_pack(pack: Path, args: Any) -> dict[str, Any] | None:
+    """What a fresh download does for the drafter, with this launch's flags."""
+    return public._maybe_auto_fetch_optional_drafter(
+        pack,
+        include_smode_only=public._args_smode_active(args),
+        no_drafter=bool(getattr(args, "no_drafter", False)),
+        offline=bool(getattr(args, "offline", False)),
+        speculation=args.speculation,
+        emit_stderr_note=False,
+    )
+
+
+def test_a_new_pack_brings_its_drafter_where_the_table_uses_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     qwen4_forged = _make_local_pack(
@@ -760,12 +772,9 @@ def test_option_a_start_existing_qwen4_and_inkling_default_m5_48gb_and_hw_gates(
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
 
     for pack in (qwen4_forged, inkling_existing):
-        monkeypatch.setattr(public, "_resolve_runtime_model_path", lambda _m, p=pack, **_k: (str(p), None))
         args = cli.build_parser().parse_args(["start", "--model", str(pack)])
-        rt, res = public._invoke_quickstart_resolve_model(str(pack), args=args, cache_dir=None, download=False)
-        assert rt == str(pack)
-        assert res["downloaded"] is False
-        assert res["optional_drafter"]["installed"] is True
+        res = _drafter_with_pack(pack, args)
+        assert res["installed"] is True
 
     assert install_calls == [str(qwen4_forged), str(inkling_existing)]
 
@@ -774,37 +783,30 @@ def test_option_a_start_existing_qwen4_and_inkling_default_m5_48gb_and_hw_gates(
     install_calls.clear()
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "32G")
     monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
-    monkeypatch.setattr(public, "_resolve_runtime_model_path", lambda _m, **_k: (str(qwen4_forged), None))
     args_q4 = cli.build_parser().parse_args(["start", "--model", str(qwen4_forged)])
-    rt, res = public._invoke_quickstart_resolve_model(str(qwen4_forged), args=args_q4, cache_dir=None, download=False)
-    assert rt == str(qwen4_forged)
-    assert "optional_drafter" not in res
+    res = _drafter_with_pack(qwen4_forged, args_q4)
+    assert not (res or {}).get("installed")
     assert install_calls == []
 
-    monkeypatch.setattr(public, "_resolve_runtime_model_path", lambda _m, **_k: (str(inkling_existing), None))
     args_ink = cli.build_parser().parse_args(["start", "--model", str(inkling_existing)])
-    rt, res = public._invoke_quickstart_resolve_model(str(inkling_existing), args=args_ink, cache_dir=None, download=False)
-    assert rt == str(inkling_existing)
-    assert res["optional_drafter"]["installed"] is True
+    res = _drafter_with_pack(inkling_existing, args_ink)
+    assert res["installed"] is True
     assert install_calls == [str(inkling_existing)]
 
     install_calls.clear()
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "24G")
-    rt, res = public._invoke_quickstart_resolve_model(str(inkling_existing), args=args_ink, cache_dir=None, download=False)
-    assert rt == str(inkling_existing)
-    assert "optional_drafter" not in res
+    res = _drafter_with_pack(inkling_existing, args_ink)
+    assert not (res or {}).get("installed")
     assert install_calls == []
 
     # 3. M1-M4 (nax_available=False) at 36 GB fetches Lossless auto-fetch for Qwen4-35B.
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
-    monkeypatch.setattr(public, "_resolve_runtime_model_path", lambda _m, **_k: (str(qwen4_forged), None))
-    rt, res = public._invoke_quickstart_resolve_model(str(qwen4_forged), args=args_q4, cache_dir=None, download=False)
-    assert rt == str(qwen4_forged)
-    assert res["optional_drafter"]["installed"] is True
+    res = _drafter_with_pack(qwen4_forged, args_q4)
+    assert res["installed"] is True
     assert install_calls == [str(qwen4_forged)]
 
 
-def test_option_a_start_existing_27b_smode_and_offline_fail_open(
+def test_a_new_27b_pack_brings_its_drafter_in_s_mode_only_and_fails_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pack_27b = _make_local_pack(
@@ -817,7 +819,6 @@ def test_option_a_start_existing_27b_smode_and_offline_fail_open(
     monkeypatch.delenv("MTPLX_AUTO_FETCH_DRAFTER", raising=False)
     monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
-    monkeypatch.setattr(public, "_resolve_runtime_model_path", lambda _m, **_k: (str(pack_27b), None))
     monkeypatch.setattr(
         model_updates,
         "optional_drafter_status",
@@ -844,27 +845,25 @@ def test_option_a_start_existing_27b_smode_and_offline_fail_open(
 
     # 1. Default Lossless on 27B does NOT auto-fetch.
     args_ll = parser.parse_args(cli._normalize_s_mode_argv(["start", "--model", str(pack_27b)]))
-    rt, res = public._invoke_quickstart_resolve_model(str(pack_27b), args=args_ll, cache_dir=None, download=False)
-    assert rt == str(pack_27b)
+    res = _drafter_with_pack(pack_27b, args_ll)
     assert install_calls == []
 
     # 2. Explicit --s-mode fetches 27B drafter seamlessly!
     args_smode = parser.parse_args(cli._normalize_s_mode_argv(["start", "--s-mode", "--model", str(pack_27b)]))
-    rt, res = public._invoke_quickstart_resolve_model(str(pack_27b), args=args_smode, cache_dir=None, download=False)
-    assert rt == str(pack_27b)
-    assert res["optional_drafter"]["installed"] is True
+    res = _drafter_with_pack(pack_27b, args_smode)
+    assert res["installed"] is True
     assert len(install_calls) == 1
 
     # 3. Explicit --shit-mode alias also fetches 27B drafter!
     args_shit = parser.parse_args(cli._normalize_s_mode_argv(["start", "--shit-mode", "--model", str(pack_27b)]))
-    rt, res = public._invoke_quickstart_resolve_model(str(pack_27b), args=args_shit, cache_dir=None, download=False)
-    assert res["optional_drafter"]["installed"] is True
+    res = _drafter_with_pack(pack_27b, args_shit)
+    assert res["installed"] is True
     assert len(install_calls) == 2
 
     # 4. Explicit --speculation block-drafter fetches even without --s-mode!
     args_bd = parser.parse_args(["start", "--speculation", "block-drafter", "--model", str(pack_27b)])
-    rt, res = public._invoke_quickstart_resolve_model(str(pack_27b), args=args_bd, cache_dir=None, download=False)
-    assert res["optional_drafter"]["installed"] is True
+    res = _drafter_with_pack(pack_27b, args_bd)
+    assert res["installed"] is True
     assert len(install_calls) == 3
 
     # 5. Skipped when --speculation mtp, --no-drafter, or --offline is passed!
@@ -874,9 +873,8 @@ def test_option_a_start_existing_27b_smode_and_offline_fail_open(
         ["start", "--s-mode", "--offline", "--model", str(pack_27b)],
     ):
         parsed = parser.parse_args(cli._normalize_s_mode_argv(argv))
-        rt, res = public._invoke_quickstart_resolve_model(str(pack_27b), args=parsed, cache_dir=None, download=False)
-        assert rt == str(pack_27b)
-        assert "optional_drafter" not in res
+        res = _drafter_with_pack(pack_27b, parsed)
+        assert not (res or {}).get("installed")
     assert len(install_calls) == 3
 
     # 6. Unreachable hub skips immediately without entering the 8-retry download ladder!
@@ -887,10 +885,9 @@ def test_option_a_start_existing_27b_smode_and_offline_fail_open(
         "install_optional_drafter",
         lambda target, **_k: install_should_not_run.append(target),
     )
-    rt, res = public._invoke_quickstart_resolve_model(str(pack_27b), args=args_smode, cache_dir=None, download=False)
-    assert rt == str(pack_27b)
+    res = _drafter_with_pack(pack_27b, args_smode)
     assert install_should_not_run == []
-    assert "optional_drafter" not in res
+    assert not (res or {}).get("installed")
     direct_res = public._maybe_auto_fetch_optional_drafter(
         pack_27b, include_smode_only=True, emit_stderr_note=False
     )
@@ -906,11 +903,10 @@ def test_option_a_start_existing_27b_smode_and_offline_fail_open(
         "install_optional_drafter",
         lambda *_a, **_k: (_ for _ in ()).throw(OSError("offline: DNS failed")),
     )
-    rt, res = public._invoke_quickstart_resolve_model(str(pack_27b), args=args_smode, cache_dir=None, download=False)
-    assert rt == str(pack_27b)
-    assert res["optional_drafter"]["attempted"] is True
-    assert res["optional_drafter"]["installed"] is False
-    assert res["optional_drafter"]["fallback"] == "mtp"
+    res = _drafter_with_pack(pack_27b, args_smode)
+    assert res["attempted"] is True
+    assert res["installed"] is False
+    assert res["fallback"] == "mtp"
 
 
 def test_option_a_forge_qwen4_auto_fetch_respects_flags_and_offline_fail_open(
@@ -983,7 +979,7 @@ def test_option_a_forge_qwen4_auto_fetch_respects_flags_and_offline_fail_open(
     assert fail_open["fallback"] == "mtp"
 
 
-def test_option_a_serve_local_pack_forwards_smode_and_flags_and_skips_dry_run(
+def test_serve_and_start_never_wait_for_a_drafter_download(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pack_27b = _make_local_pack(
@@ -1008,25 +1004,17 @@ def test_option_a_serve_local_pack_forwards_smode_and_flags_and_skips_dry_run(
 
     parser = cli.build_parser()
 
-    # Dry-run must NOT call auto-fetch.
-    args_dry = parser.parse_args(cli._normalize_s_mode_argv(["serve", "--model", str(pack_27b), "--s-mode", "--dry-run"]))
-    assert public.cmd_serve_public(args_dry) == 7
+    # Neither may wait for a download: the server answers first and fetches what is missing itself.
+    for argv in (
+        ["serve", "--model", str(pack_27b), "--s-mode", "--dry-run"],
+        ["serve", "--model", str(pack_27b), "--s-mode"],
+        ["serve", "--model", str(pack_27b)],
+    ):
+        args = parser.parse_args(cli._normalize_s_mode_argv(argv))
+        assert public.cmd_serve_public(args) == 7
+    started = public._invoke_quickstart_resolve_model(
+        str(pack_27b), args=args, cache_dir=None, download=False
+    )
+    assert started[0] == str(pack_27b)
     assert captured == []
-
-    # Live serve --s-mode forwards include_smode_only=True.
-    args_smode = parser.parse_args(cli._normalize_s_mode_argv(["serve", "--model", str(pack_27b), "--s-mode"]))
-    assert public.cmd_serve_public(args_smode) == 7
-    assert len(captured) == 1
-    assert captured[0]["pack"] == str(pack_27b)
-    assert captured[0]["include_smode_only"] is True
-    assert captured[0]["offline"] is False
-    assert captured[0]["no_drafter"] is False
-
-    # Live serve --offline --no-drafter forwards both flags.
-    args_off = parser.parse_args(["serve", "--model", str(pack_27b), "--offline", "--no-drafter"])
-    assert public.cmd_serve_public(args_off) == 7
-    assert len(captured) == 2
-    assert captured[1]["include_smode_only"] is False
-    assert captured[1]["offline"] is True
-    assert captured[1]["no_drafter"] is True
 

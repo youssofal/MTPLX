@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from mtplx.drafter_choice import choose_drafter
 from mtplx.hf_loader import (
     SOURCE_MARKER_FILE,
     TRANSFER_MARKER_FILE,
@@ -96,7 +97,6 @@ class OptionalDrafterSpec:
     target_subdir: str  # "drafter" | "block_drafter"
     approx_bytes: int | None = None
     revision: str | None = None
-    default_in_lossless: bool = False
     fallback_repo_ids: tuple[str, ...] = ()
 
 
@@ -108,7 +108,6 @@ _OPTIONAL_DRAFTER_REGISTRY: dict[str, OptionalDrafterSpec] = {
         target_subdir="drafter",
         approx_bytes=989_975_616,
         revision="4f9088ea66c21f2b99ed657d1941c306b03e84d2",
-        default_in_lossless=True,
     ),
     "qwen4_moe": OptionalDrafterSpec(
         family="qwen4_moe",
@@ -117,7 +116,6 @@ _OPTIONAL_DRAFTER_REGISTRY: dict[str, OptionalDrafterSpec] = {
         target_subdir="block_drafter",
         approx_bytes=790_333_844,
         revision="162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
-        default_in_lossless=True,
     ),
     "qwen3_8": OptionalDrafterSpec(
         family="qwen3_8",
@@ -126,7 +124,6 @@ _OPTIONAL_DRAFTER_REGISTRY: dict[str, OptionalDrafterSpec] = {
         target_subdir="block_drafter",
         approx_bytes=3_849_113_004,
         revision="015e795645c74b1a0eeef3b570031fb62e769bc5",
-        default_in_lossless=False,
     ),
     "nemochonk": OptionalDrafterSpec(
         family="nemochonk",
@@ -135,7 +132,6 @@ _OPTIONAL_DRAFTER_REGISTRY: dict[str, OptionalDrafterSpec] = {
         target_subdir="block_drafter",
         approx_bytes=1_843_000_000,
         revision="58774b4a72a121a0ed1dfdb33de1504649b11a3f",
-        default_in_lossless=True,
         fallback_repo_ids=("lindend/NemoChonk-Nano-95B-A7B-DFlash2-A4g64",),
     ),
 }
@@ -227,7 +223,7 @@ def _detect_optional_drafter_family(
             return "inkling2_loop"
         if "qwen4-35b-a3b" in lower or "qwen4_35b_a3b" in lower:
             return "qwen4_moe"
-        if "nemochonk" in lower:
+        if "nemochonk" in lower or "mistral-5-nano" in lower:
             return "nemochonk"
 
     # Never pair the Qwen3.8-27B drafter with Bonsai / prism-hadamard or Qwen 3.5/3.6 27B packs.
@@ -406,12 +402,9 @@ def optional_drafter_status(
         "repo_id": drafter_repo,
         "target_subdir": target_subdir,
         "approx_bytes": approx_bytes,
-        "default_in_lossless": bool(
-            override.get(
-                "default_in_lossless",
-                base_spec.default_in_lossless if base_spec else False,
-            )
-        ),
+        # The table's answer for this Mac: does an untouched launch draft with it?
+        "default_in_lossless": choose_drafter(family).uses_block,
+        "default_in_s_mode": choose_drafter(family, s_mode=True).uses_block,
         "install_command": f"mtplx models --install-drafter {quoted_target}",
         "target_path": str(subdir_path),
         "config_only": config_only,

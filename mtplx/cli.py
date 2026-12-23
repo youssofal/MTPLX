@@ -1686,8 +1686,8 @@ def _build_cli_runtime_receipt_fields(
         resolved_spec_active = "mtp" if mode == ComputeMode.LOSSLESS else "auto"
         try:
             from pathlib import Path as _Path
+            from .drafter_choice import choose_drafter
             from .model_updates import _detect_optional_drafter_family, optional_drafter_status
-            from .nax_detect import auto_prefers_embedded_mtp, lossless_default_dflash2_eligible
 
             model_str = str(model or "").strip()
             model_path = _Path(model_str).expanduser() if model_str else _Path(".")
@@ -1695,18 +1695,13 @@ def _build_cli_runtime_receipt_fields(
                 model_path if model_path.is_dir() else _Path("."),
                 repo_id=model_str if "/" in model_str else None,
             )
-            if mode != ComputeMode.LOSSLESS:
-                if auto_prefers_embedded_mtp(fam):
-                    resolved_spec_active = "mtp"
-            elif fam in {"qwen4_moe", "inkling2_loop", "nemochonk"} and (
-                lossless_default_dflash2_eligible(fam)
+            choice = choose_drafter(fam, s_mode=mode != ComputeMode.LOSSLESS)
+            resolved_spec_active = "mtp"
+            if choice.uses_block and (
+                not model_path.is_dir()
+                or (optional_drafter_status(model_path) or {}).get("installed")
             ):
-                if model_path.is_dir():
-                    d_status = optional_drafter_status(model_path, check_hf_cache=True)
-                    if d_status and d_status.get("installed"):
-                        resolved_spec_active = "block-drafter"
-                else:
-                    resolved_spec_active = "block-drafter"
+                resolved_spec_active = "block-drafter"
         except Exception:
             pass
     smode_rt = default_smode_runtime(

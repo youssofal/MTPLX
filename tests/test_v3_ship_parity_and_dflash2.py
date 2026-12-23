@@ -17,11 +17,13 @@ from mtplx import cli, default_models, generation as gen, memory_plan, model_upd
 from mtplx.backends import descriptors, family_settings
 from mtplx.block_draft import serve_loop
 from mtplx.commands import public as public_cmd
+from mtplx.drafter_choice import choose_drafter
 from mtplx.engine import cohort_qwen35, sites, sites_qwen35
 from mtplx.engine.contracts import ComputeMode
 from mtplx.kernels import moe_persistent_m27 as m27
 from mtplx.sampling import SamplerConfig
 from mtplx.server import openai as openai_mod
+from mtplx.server.served_drafter import ServedDrafter
 from mtplx.smode import profile as smode_profile
 
 
@@ -398,9 +400,7 @@ def test_drafter_registry_and_weights_checked_hf_cache_lookup(
     monkeypatch.delenv(serve_loop.BLOCK_DRAFTER_ENV, raising=False)
     reg = model_updates._OPTIONAL_DRAFTER_REGISTRY
     assert reg["qwen4_moe"].repo_id == "RadixArk/Qwen4-35B-A3B-Dflash2"
-    assert reg["qwen4_moe"].default_in_lossless is True
     assert reg["qwen3_8"].repo_id == "incoai/Qwen3.8-27B-DFlash2"
-    assert reg["qwen3_8"].default_in_lossless is False
 
     hub = tmp_path / "hub"
     # Config-only snapshot (no safetensors) MUST be rejected.
@@ -743,7 +743,7 @@ def test_b3_drafter_memory_exclusion_resident_pricing_planner_replay_and_gating(
     monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "32G")
     res_32 = public_cmd._maybe_auto_fetch_optional_drafter(q4_pack, emit_stderr_note=False)
-    assert res_32 is not None and res_32.get("skipped_reason") == "hardware_ineligible"
+    assert res_32 is not None and res_32["attempted"] is False and "36 GB" in res_32["skipped_reason"]
     assert install_calls == []
     # M1-M4 (nax_available=False) at 36 GB -> fetches
     monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
@@ -946,7 +946,7 @@ def test_p2_qwen38_heuristic_health_hint_simd_tag_and_verify_declines(
     assert serve_loop._registered_block_drafter_repos("qwen4_moe") == ("RadixArk/Qwen4-35B-A3B-Dflash2",)
     assert serve_loop._registered_block_drafter_repos("qwen3_8") == ("incoai/Qwen3.8-27B-DFlash2",)
 
-    # 3. /health smode_runtime reports missing drafter reason + install command on eligible Apple Silicon >=36 GB.
+    # 3. /health names the drafter that should run, the one that does, and how to get it.
     q4_pack = tmp_path / "Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed"
     q4_pack.mkdir()
     (q4_pack / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
@@ -963,8 +963,13 @@ def test_p2_qwen38_heuristic_health_hint_simd_tag_and_verify_declines(
     )
     smode_rt = openai_mod._build_smode_runtime_payload(state_missing, resolved_mode=ComputeMode.LOSSLESS)
     assert smode_rt["speculation_active"] == "mtp"
-    assert smode_rt["block_drafter_unavailable_reason"] == "drafter_not_installed"
-    assert "mtplx models --install-drafter" in smode_rt["block_drafter_install_command"]
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    served = ServedDrafter(choose_drafter("qwen4_moe"), q4_pack)
+    served.look()
+    report = served.report(smode_rt["speculation_active"])
+    assert (report["wanted"], report["using"]) == ("block-drafter", "mtp")
+    assert "mtplx models --install-drafter" in report["note"]
 
     # 4. S-Mode M1-M4 pipeline names end in _simd (mocking mx.fast.metal_kernel, ZERO Metal compilation).
     import mlx.core as mx

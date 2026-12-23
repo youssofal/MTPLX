@@ -186,11 +186,6 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     private var catalogDenseShape: [Int]?
     /// Law 1 catalog vision capability tag (mirrors CatalogModel.supports_vision).
     public var supportsVision: Bool
-    /// Speculative drafter metadata (mirrors CatalogModel.{mtp_depth,drafter_modes,default_drafter,dflash2_repo_id}).
-    public var mtpDepth: Int?
-    public var drafterModes: [String]
-    public var defaultDrafter: String?
-    public var dflash2RepoID: String?
     public init(
         id: String,
         displayName: String,
@@ -205,11 +200,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         recommendedFor: [ChipTier] = [],
         arOnly: Bool = false,
         catalogDenseShape: [Int]? = nil,
-        supportsVision: Bool = false,
-        mtpDepth: Int? = nil,
-        drafterModes: [String] = [],
-        defaultDrafter: String? = nil,
-        dflash2RepoID: String? = nil
+        supportsVision: Bool = false
     ) {
         self.id = id
         self.displayName = displayName
@@ -226,10 +217,6 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         self.arOnly = arOnly
         self.catalogDenseShape = catalogDenseShape
         self.supportsVision = supportsVision
-        self.mtpDepth = mtpDepth
-        self.drafterModes = drafterModes
-        self.defaultDrafter = defaultDrafter
-        self.dflash2RepoID = dflash2RepoID
     }
 
     public init(
@@ -246,11 +233,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         recommendedFor: [ChipTier] = [],
         arOnly: Bool = false,
         catalogDenseShape: [Int]? = nil,
-        supportsVision: Bool = false,
-        mtpDepth: Int? = nil,
-        drafterModes: [String] = [],
-        defaultDrafter: String? = nil,
-        dflash2RepoID: String? = nil
+        supportsVision: Bool = false
     ) {
         self.init(
             id: id,
@@ -266,11 +249,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             recommendedFor: recommendedFor,
             arOnly: arOnly,
             catalogDenseShape: catalogDenseShape,
-            supportsVision: supportsVision,
-            mtpDepth: mtpDepth,
-            drafterModes: drafterModes,
-            defaultDrafter: defaultDrafter,
-            dflash2RepoID: dflash2RepoID
+            supportsVision: supportsVision
         )
         detailLocalizationKey = localizedDetailKey
     }
@@ -314,10 +293,6 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         case arOnly
         case catalogDenseShape
         case supportsVision
-        case mtpDepth
-        case drafterModes
-        case defaultDrafter
-        case dflash2RepoID
     }
 
     public init(from decoder: Decoder) throws {
@@ -340,10 +315,6 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         catalogDenseShape = try container.decodeIfPresent([Int].self, forKey: .catalogDenseShape)
             ?? Self.officialCatalog.first(where: { $0.id == decodedID })?.catalogDenseShape
         supportsVision = try container.decodeIfPresent(Bool.self, forKey: .supportsVision) ?? false
-        mtpDepth = try container.decodeIfPresent(Int.self, forKey: .mtpDepth)
-        drafterModes = try container.decodeIfPresent([String].self, forKey: .drafterModes) ?? []
-        defaultDrafter = try container.decodeIfPresent(String.self, forKey: .defaultDrafter)
-        dflash2RepoID = try container.decodeIfPresent(String.self, forKey: .dflash2RepoID)
     }
 
     /// Custom rows created before `detailLocalizationKey` shipped persisted
@@ -3000,22 +2971,6 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         ),
     ]
 
-    /// Resolve an optional external DFlash2 drafter repository ID from the
-    /// local pack manifest (`mtplx-pack.json`) first, falling back to the
-    /// catalog entry's configured repo ID when present.
-    public func resolvedDFlash2RepoID(at directory: String) -> String? {
-        let stampURL = URL(fileURLWithPath: Self.expand(directory), isDirectory: true)
-            .appendingPathComponent("mtplx-pack.json")
-        if let stamp = Self.readJSONObject(at: stampURL.path),
-           let dflash2 = stamp["dflash2"] as? [String: Any],
-           let repo = Self.stringValue(dflash2["repo_id"])?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !repo.isEmpty
-        {
-            return repo
-        }
-        return dflash2RepoID
-    }
-
     /// Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, v3.3.0 parallel track):
     /// 3-tier x 2-dtype portfolio mirroring `NEMOCHONK_CATALOG` in `mtplx/model_catalog.py`.
     public static let nemochonkCatalog: [MTPLXModelOption] = [
@@ -3040,11 +2995,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             sizeBytes: 56_500_000_000,
             peakMemoryGiB: 56.0,
             recommendedFor: [.modernApple],
-            supportsVision: true,
-            mtpDepth: 3,
-            drafterModes: ["mtp", "dflash2"],
-            defaultDrafter: "dflash2",
-            dflash2RepoID: nil
+            supportsVision: true
         ),
         MTPLXModelOption(
             id: "mistral5-nano-optimized-speed",
@@ -3067,11 +3018,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             sizeBytes: 59_300_000_000,
             peakMemoryGiB: 60.0,
             recommendedFor: [.modernApple],
-            supportsVision: true,
-            mtpDepth: 3,
-            drafterModes: ["mtp", "dflash2"],
-            defaultDrafter: "dflash2",
-            dflash2RepoID: nil
+            supportsVision: true
         ),
         MTPLXModelOption(
             id: "mistral5-nano-optimized-quality",
@@ -3096,11 +3043,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             sizeBytes: 63_329_304_222,
             peakMemoryGiB: 66.0,
             recommendedFor: [.modernApple],
-            supportsVision: true,
-            mtpDepth: 3,
-            drafterModes: ["mtp", "dflash2"],
-            defaultDrafter: "dflash2",
-            dflash2RepoID: nil
+            supportsVision: true
         ),
         MTPLXModelOption(
             id: "mistral5-nano-bare-speed-fp16",
@@ -3121,11 +3064,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             sizeBytes: 56_500_000_000,
             peakMemoryGiB: 56.0,
             recommendedFor: [.legacyApple],
-            supportsVision: true,
-            mtpDepth: 3,
-            drafterModes: ["mtp", "dflash2"],
-            defaultDrafter: "mtp",
-            dflash2RepoID: nil
+            supportsVision: true
         ),
         MTPLXModelOption(
             id: "mistral5-nano-optimized-speed-fp16",
@@ -3146,11 +3085,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             sizeBytes: 59_300_000_000,
             peakMemoryGiB: 60.0,
             recommendedFor: [.legacyApple],
-            supportsVision: true,
-            mtpDepth: 3,
-            drafterModes: ["mtp", "dflash2"],
-            defaultDrafter: "mtp",
-            dflash2RepoID: nil
+            supportsVision: true
         ),
         MTPLXModelOption(
             id: "mistral5-nano-optimized-quality-fp16",
@@ -3171,11 +3106,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             sizeBytes: 63_329_304_222,
             peakMemoryGiB: 66.0,
             recommendedFor: [.legacyApple],
-            supportsVision: true,
-            mtpDepth: 3,
-            drafterModes: ["mtp", "dflash2"],
-            defaultDrafter: "mtp",
-            dflash2RepoID: nil
+            supportsVision: true
         ),
     ]
 

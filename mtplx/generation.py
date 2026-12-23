@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Literal
@@ -67,6 +68,7 @@ from .demotions import mark as _demotion_mark, note as _note_demotion, since as 
 from .deepseek_v4_adaptive_width import (
     validate_installed_deepseek_v4_adaptive_width_policy,
 )
+from .drafter_choice import DrafterChoice, choose_drafter, drafter_rule
 from .errors import is_allocation_failure
 from .progress_heartbeat import tick as _owner_progress_tick
 from .cache_state import (
@@ -13591,6 +13593,7 @@ class ClientControlledDraw:
         self._bias: tuple[mx.array, mx.array] | None = None
         self._vocab: int | None = None
         self._early: list[int] = []  # tokens observed before the first row fixed the vocabulary
+        self._caught_up = 0
 
     def _prepare(self, vocab: int) -> None:
         self._vocab = vocab
@@ -13677,6 +13680,12 @@ class ClientControlledDraw:
                                  mx.logical_not(mx.isfinite(out)))
             out = mx.where(keep, out, -mx.inf)
         return out
+
+    def catch_up(self, answer: Sequence[int]) -> None:
+        """Observe the answer so far. Only the tokens since the last call cost anything."""
+        for token in answer[self._caught_up :]:
+            self.observe(int(token))
+        self._caught_up = len(answer)
 
     def observe(self, token: int) -> None:
         if self._vocab is None:
@@ -18181,12 +18190,10 @@ def _is_nemochonk_runtime(rt: Any) -> bool:
 
 
 def unsupported_draft_client_controls(rt: Any, sampler: Any) -> tuple[str, ...]:
-    """Return client sampling controls that force bypass out of block-draft verify.
+    """The client's sampling controls that the loop of the model's own draft heads does not apply.
 
-    Mistral 5 Nano natively supports ``min_p`` (default 0.005 and explicit
-    overrides) inside its DFlash2/MTP verifier; unrelated controls
-    (``logit_bias``, ``repetition_penalty``) and other families keep existing
-    restrictions unchanged.
+    The block drafter's check applies them all. Without it such a request is decoded plainly.
+    Mistral 5 Nano's own loop applies ``min_p``.
     """
     controls = client_controls(sampler)
     if not controls:
@@ -18201,16 +18208,46 @@ def _default_lossless_block_drafter_family(rt: Any) -> bool:
     return _default_lossless_block_drafter_family_name(rt) is not None
 
 
+@lru_cache(maxsize=16)
+def _pack_drafter_family(model_path: str) -> str | None:
+    from .model_updates import _detect_optional_drafter_family
+
+    return _detect_optional_drafter_family(Path(model_path)) if model_path else None
+
+
+def _drafter_family(rt: Any) -> str | None:
+    """A loaded model's name in the drafter table, or None for a model it does not list."""
+    for name in (_default_lossless_block_drafter_family_name(rt), getattr(rt, "backend_id", None)):
+        if drafter_rule(name) is not None:
+            return name
+    # Qwen 3.8 27B shares its model type with other packs; only its folder says which it is.
+    pack = _pack_drafter_family(str(getattr(rt, "model_path", None) or ""))
+    return pack if pack == "qwen3_8" else None
+
+
+def _drafter_choice(
+    rt: Any, *, smode_active: bool, speculation: str = "auto", family: str | None = None
+) -> DrafterChoice:
+    """The table's answer for a loaded model (``drafter_choice.choose_drafter``)."""
+    family = family or _drafter_family(rt)
+    brings_block = False
+    if smode_active and drafter_rule(family) is None:
+        from .block_draft import resolve_block_drafter_path
+
+        brings_block = (
+            getattr(rt, "block_drafter", None) is not None
+            or any((getattr(rt, "_mtplx_block_drafter_cache", None) or {}).values())
+            or resolve_block_drafter_path(getattr(rt, "model_path", None)) is not None
+        )
+    return choose_drafter(
+        family, speculation=speculation, s_mode=smode_active, pack_brings_block=brings_block
+    )
+
+
 def _block_drafter_requested(rt: Any, spec: str, *, smode_active: bool) -> bool:
     if spec != "auto":
         return spec == "block-drafter"
-
-    from .nax_detect import auto_prefers_embedded_mtp, lossless_default_dflash2_eligible
-
-    family = _default_lossless_block_drafter_family_name(rt)
-    if smode_active:
-        return not auto_prefers_embedded_mtp(family)
-    return family is not None and lossless_default_dflash2_eligible(family)
+    return _drafter_choice(rt, smode_active=smode_active).uses_block
 
 
 def block_drafter_default_lane_active(
@@ -18336,6 +18373,14 @@ def resolve_block_drafter_request_lane(
             fallback_reason=counter_key,
         )
 
+    def missing(reason: str) -> BlockDrafterLaneDecision:
+        return BlockDrafterLaneDecision(
+            active=False,
+            requested_speculation_mode=resolved_spec,
+            executed_speculation_mode=fallback_mode,
+            fallback_reason=reason,
+        )
+
     if mode == "ar":
         return _bypass("ar_mode", include_auto_loaded=False)
     if not getattr(rt, "mtp_enabled", True):
@@ -18344,8 +18389,6 @@ def resolve_block_drafter_request_lane(
         return _bypass("structured_output")
     if first_token_logprobs_top_k is not None:
         return _bypass("logprobs")
-    if sampler is not None and unsupported_draft_client_controls(rt, sampler):
-        return _bypass("client_controls")
     if bool(repetition_stop):
         return _bypass("repetition_stop")
     if loop_guard_config_from_env(
@@ -18375,23 +18418,16 @@ def resolve_block_drafter_request_lane(
         )
     drafter_path = resolve_block_drafter_path(getattr(rt, "model_path", None))
     if drafter_path is None:
-        return _bypass(
-            "no_drafter",
-            include_auto_loaded=False,
-            include_smode=True,
-            key="block_draft_no_drafter" if smode_active else None,
-        )
+        return missing("block_draft_no_drafter")
+    if str(drafter_path) == getattr(rt, "block_drafter_refused", None):
+        return missing("block_draft_load_failed")
 
     # Optional DFlash2 with unbounded full-attention layers (e.g. Mistral 5
     # Nano) can exceed tight 96/128 GB engine budgets at long context where the
     # embedded MTP head still fits cleanly. Resolve the fallback once here so
     # prefill admission prices only resident drafter weights + MTP history and
     # generation keeps the explicit block_draft_memory_fallback_mtp reason.
-    if (
-        prompt_len is not None
-        and resolved_spec == "auto"
-        and getattr(rt, "mtp_enabled", False)
-    ):
+    if prompt_len is not None and getattr(rt, "mtp_enabled", False):
         _req_ctx = max(0, int(prompt_len)) + max(0, int(max_tokens))
         _bd_fallback_reason: str | None = None
         _bd_max_fit = (
@@ -21024,21 +21060,21 @@ def _stamp_inkling_speculation_output(
     )
     ink_bypass: str | None = None
     dflash2_status = getattr(rt, "dflash2_status", None)
+    if not isinstance(dflash2_status, Mapping):
+        dflash2_status = {}
+    # "trigger" is there when this launch wanted the block drafter and could not load it.
     ink_expect_block = resolved_spec == "block-drafter" or (
         resolved_spec == "auto"
-        and getattr(rt, "dflash2", None) is not None
         and (
-            resolved_compute != _V3ComputeMode.LOSSLESS
-            or (
-                isinstance(dflash2_status, Mapping)
-                and dflash2_status.get("enabled") is True
-            )
+            bool(dflash2_status.get("trigger"))
+            if getattr(rt, "dflash2", None) is None
+            else resolved_compute != _V3ComputeMode.LOSSLESS or dflash2_status.get("enabled") is True
         )
     )
     if ink_expect_block and not ink_used_block:
         ink_controls = client_controls(sampler)
         if getattr(rt, "dflash2", None) is None:
-            ink_bypass = "block_draft_bypass_no_drafter"
+            ink_bypass = "block_draft_no_drafter"
         elif constraint is not None:
             ink_bypass = "block_draft_bypass_structured_output"
         elif _has_sampler_penalties(sampler):
@@ -22032,6 +22068,39 @@ def generate_mtpk(
     if _block_draft_mtp_out is not None:
         _attach_dispatch_totals_to_output(_block_draft_mtp_out, _mtp_dispatch_before)
         return _block_draft_mtp_out
+    if unsupported_draft_client_controls(rt, sampler):
+        # The loop below would ignore these controls. Plain decoding applies them.
+        return generate_ar(
+            rt,
+            prompt_ids,
+            max_tokens=max_tokens,
+            sampler=sampler,
+            seed=seed,
+            stop_token_ids=stop_token_ids,
+            token_callback=token_callback,
+            trace_label=trace_label,
+            trace_metadata=trace_metadata,
+            prefill_callback=prefill_callback,
+            repetition_stop=repetition_stop,
+            loop_guard=loop_guard,
+            thinking_guard=thinking_guard,
+            constraint=constraint,
+            session_bank=session_bank,
+            session_id=session_id,
+            session_restore_mode=session_restore_mode,
+            session_template_hash=session_template_hash,
+            session_draft_head_identity=session_draft_head_identity,
+            session_policy_fingerprint=session_policy_fingerprint,
+            capture_final_state=capture_final_state,
+            abort_check=abort_check,
+            first_token_logprobs_top_k=first_token_logprobs_top_k,
+            store_prefix_snapshot=store_prefix_snapshot,
+            commit_prompt_state_to_bank=commit_prompt_state_to_bank,
+            vision_splice=vision_splice,
+            compute_mode=compute_mode,
+            speculation_mode=speculation_mode,
+            live_handover=live_handover,
+        )
     # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
     # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
     # the shortlist. They are remapped to full-vocab ids at the single draft

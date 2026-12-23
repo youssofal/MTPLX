@@ -1097,7 +1097,7 @@ def test_corrupt_optional_drafter_reports_not_installed_and_repairs_without_touc
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     monkeypatch.delenv("MTPLX_OFFLINE", raising=False)
     monkeypatch.delenv("MTPLX_AUTO_FETCH_DRAFTER", raising=False)
-    monkeypatch.setattr("mtplx.nax_detect.lossless_default_dflash2_eligible", lambda _f: True)
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 128 << 30)
     fetched2 = _install_fake_drafter_hub(
         monkeypatch, {"config.json": valid_cfg, "model.safetensors": valid_wt}
     )
