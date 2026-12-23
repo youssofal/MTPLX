@@ -10,7 +10,7 @@ could even run.
 This cache memoizes the FINAL token ids keyed on every input that affects
 encoding. It is content-keyed (full messages/tools payload hashed), so two
 requests that differ anywhere — including inside image payloads — never
-share an entry. Hits return a copy; entries are immutable tuples.
+share an entry. Hits return a copy.
 
 Env: MTPLX_CHAT_ENCODE_CACHE=off disables; MTPLX_CHAT_ENCODE_CACHE_ENTRIES
 overrides capacity (default 128).
@@ -19,12 +19,13 @@ overrides capacity (default 128).
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import threading
 from array import array
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Callable
 
 
 def _env_flag_on(name: str, default: str = "on") -> bool:
@@ -223,3 +224,32 @@ def _env_int(name: str, default: int) -> int:
 
 
 GLOBAL_CHAT_SEGMENT_MEMO = ChatSegmentEncodeMemo()
+
+# A shorter piece is tokenized about as fast as it is looked up.
+_REMEMBERED_MIN_CHARS = 64
+_remembering_serial = itertools.count()
+
+
+def remembering(encode: Callable[[str], list[int]]) -> Callable[[str], list[int]]:
+    """``encode``, remembering the ids of the pieces it has encoded.
+
+    For a tokenizer that never changes once built: its ids depend on the text
+    alone. Agent clients send the whole conversation every turn, and with this
+    only its new pieces are tokenized. All of it, 120K tokens, took 100 ms and
+    more before each first token and again for the save after the answer.
+    """
+
+    tokenizer_key = f"remembering-{next(_remembering_serial)}"
+    memo = GLOBAL_CHAT_SEGMENT_MEMO
+
+    def encode_piece(text: str) -> list[int]:
+        if len(text) < _REMEMBERED_MIN_CHARS or not memo.enabled():
+            return encode(text)
+        key = memo.make_key(tokenizer_key=tokenizer_key, text=text)
+        ids = memo.get(key)
+        if ids is None:
+            ids = encode(text)
+            memo.put(key, ids)
+        return ids
+
+    return encode_piece
