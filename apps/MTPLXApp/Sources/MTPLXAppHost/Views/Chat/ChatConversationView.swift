@@ -534,7 +534,7 @@ struct ChatConversationEmptyStateView: View {
         startupPhase: DaemonStartupPhase,
         selectedModel: String
     ) -> ChatStartupStatusView.State? {
-        let modelName = displayModelName(for: selectedModel)
+        let modelName = MTPLXModelOption.displayName(for: selectedModel)
         switch daemonState {
         case .starting, .warming:
             return ChatStartupStatusView.State(
@@ -624,15 +624,6 @@ struct ChatConversationEmptyStateView: View {
         case .idle:
             return tr("Preparing the local engine.")
         }
-    }
-
-    private static func displayModelName(for selectedModel: String) -> String {
-        if let option = MTPLXModelOption.option(matching: selectedModel) {
-            return option.shortName
-        }
-        let expanded = NSString(string: selectedModel).expandingTildeInPath
-        let last = URL(fileURLWithPath: expanded).lastPathComponent
-        return last.isEmpty ? selectedModel : last
     }
 }
 
