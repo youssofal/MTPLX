@@ -175,7 +175,7 @@ def session(client: Client, args: argparse.Namespace, picked: tuple[str, ...], s
         turn = ask("picture", "picture", talk, 300)
         talk += [{"role": "assistant", "content": turn["text"]}, user("Which colour do you get if you mix it with yellow?")]
         ask("picture-second-turn", "picture", talk, 200)
-    for step, lines in (("long-8k", 330), ("long-30k", 1240)):
+    for step, lines in (("long-8k", 227), ("long-30k", 850)):
         if step in picked:
             ask(step, step, [user(ledger(lines, lines * 10) + "\n\nWho sold the most crates in the first ten lines? Think briefly.")], 256)
     if "copy" in picked:

@@ -4597,16 +4597,21 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         promoted_reserve = max(
             block_size * 4, min(int(reserve_tokens), _QSA_CAPACITY_BUCKET)
         )
-        if is_widened and ctx + block_size * 4 <= _QSA_CAPACITY_BUCKET:
+        if is_widened and ctx + block_size <= 2 * _QSA_CAPACITY_BUCKET:
             # Keep every short/medium request (<2048 tokens, including unlimited
             # max_tokens=None coding/reasoning turns) inside the fast 2048-row
             # dense QSA bank on token 1 instead of overflowing to 4096 on entry.
             # When the generation grows past 2048, _ensure_verify_capacity doubles
-            # cleanly (2048 -> 4096 -> 8192 -> 16384 -> 32768 -> ...).
-            if smode_session is not None:
-                promoted_reserve = _QSA_CAPACITY_BUCKET - ctx
+            # cleanly (2048 -> 4096 -> 8192 -> 16384 -> 32768 -> ...). The same at
+            # 4096, where M1 to M4 switch to row-gathered attention: a bank of one
+            # size then always comes with one kind of attention.
+            bank = _QSA_CAPACITY_BUCKET
+            if ctx + block_size > bank:
+                bank *= 2
+            if smode_session is not None and bank == _QSA_CAPACITY_BUCKET:
+                promoted_reserve = bank - ctx
             else:
-                promoted_reserve = min(promoted_reserve, _QSA_CAPACITY_BUCKET - ctx)
+                promoted_reserve = min(promoted_reserve, bank - ctx)
         qsa_plan = None
         if is_widened and rt is not None:
             try:
@@ -4643,7 +4648,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     # time it doubles, not one every 2,048 tokens.
                     qsa_plan.reserve_tokens = bank_rows(
                         ctx,
-                        max(block_size * 4, min(int(qsa_plan.reserve_tokens), promoted_reserve)),
+                        max(block_size, min(int(qsa_plan.reserve_tokens), promoted_reserve)),
                         step=min_dense,
                         window=getattr(self, "_context_window", None),
                     ) - ctx
@@ -5082,8 +5087,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     getattr(entry, "rows_gather_enabled", False)
                     and not getattr(entry, "fixed_rows_gather", False)
                     and callable(getattr(entry, "activate_rows_gather", None))
-                    and needed >= int(getattr(entry, "rows_gather_min_context", 0) or 0)
+                    and needed > int(getattr(entry, "rows_gather_min_context", 0) or 0)
                 ):
+                    # Past the threshold, not on it: the bank grows on the same token,
+                    # so no bank meets both kinds of attention.
                     if entry.activate_rows_gather(needed):
                         grew = True
                 eff_cap = min(
@@ -5096,7 +5103,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 ):
                     rg_min = int(getattr(entry, "rows_gather_min_context", 0) or 0)
                     if rg_min > 0:
-                        eff_cap = min(eff_cap, max(0, rg_min - 1))
+                        eff_cap = min(eff_cap, rg_min)
                 min_safe_cap = min(min_safe_cap, eff_cap)
             elif kind == "full_attn":
                 if entry.keys is not None and needed > int(entry.keys.shape[2]):
