@@ -378,6 +378,23 @@ def test_a_chat_is_written_to_the_ssd_from_its_pages_one_layer_at_a_time(driver)
     assert group.total_live_pages == 12
 
 
+def test_a_chat_that_waits_for_its_write_is_written_though_the_group_took_the_pages(driver) -> None:
+    from mtplx import session_bank
+    from mtplx.cache_bank.codec import TreeCodec
+
+    for sid in (1, 2):
+        driver.arrive(sid, 3000)
+    driver._sync_active_cohort((1, 2))
+    driver._retain_cohort((1,), park=True)
+    view = session_bank._held_for_writing(driver._slot_single_caches.pop(2))
+    pool = driver._active_cache[0]
+    pool._make_room(pool.free_pages + 1)
+    assert type(view.states[0]) is q4.QSACache
+    ours, plain = TreeCodec(block_size=256), TreeCodec(block_size=256)
+    want = session_bank.snapshot_cache_lazy_hybrid(_context(3000, 2))
+    assert ours.encode(view.states) == plain.encode(want.states) and dict(ours.tensors) == dict(plain.tensors)
+
+
 def test_a_cancelled_or_forgotten_chat_frees_its_pages_at_once(driver) -> None:
     for sid in (1, 2, 3):
         driver.arrive(sid, 1000)

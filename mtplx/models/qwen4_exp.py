@@ -7326,6 +7326,12 @@ class QSACache:
             )
         return (*self.kv.state, raw, pooled)
 
+    def state_for_writing(self) -> tuple:
+        """The state for the SSD writer. A chat that waited for its write in a group's pages may have had to
+        leave them, and is an ordinary cache by then."""
+
+        return self.state
+
     @state.setter
     def state(self, v):
         if isinstance(v, HeldQSACache):
