@@ -1186,6 +1186,7 @@ def test_mtp_deferred_gdn_flushed_before_pre_stop_capture_marker_exact(
         def __init__(self, call_log: list[str]) -> None:
             self.call_log = call_log
             self.pending_keep = 0
+            self._settling_snapshot = None
             self._deferred_last = False
             self.stats = {"traces": 0, "compiled_calls": 0, "fallback_calls": 0}
             self.is_fixed_m4 = False
@@ -1217,11 +1218,21 @@ def test_mtp_deferred_gdn_flushed_before_pre_stop_capture_marker_exact(
             self.call_log.append(f"defer:{self.pending_keep}")
             return True
 
+        @contextlib.contextmanager
+        def settling_into(self, snapshot):
+            self._settling_snapshot = snapshot
+            try:
+                yield
+            finally:
+                self._settling_snapshot = None
+
         def flush_deferred_gdn(self, cache) -> bool:
             if self.pending_keep <= 0:
                 return False
             self.call_log.append(f"flush:{self.pending_keep}")
             cache[1].advance(self.pending_keep)
+            if self._settling_snapshot is not None:
+                self._settling_snapshot.states[1][:] = cache[1].state
             self.pending_keep = 0
             self._deferred_last = False
             return True

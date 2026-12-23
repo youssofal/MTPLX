@@ -125,7 +125,7 @@ class _StubDrafterRuntime:
         ring.held = ring.end - ring.start
         self.observe_calls.append((int(position), n_rows, bool(sync)))
 
-    def propose(self, ring, anchor: int, *, candidates=None, quiet: bool = False, block_size_override=None):
+    def propose(self, ring, anchor: int, *, candidates=None, quiet: bool = False, block_size_override=None, output_drafts=None):
         width = int(block_size_override or self.spec.block_size)
         n_drafts = max(1, width - 1)
         self.propose_compiled += 1
@@ -477,6 +477,8 @@ def test_abort_check_skips_demote_final_cache_after_eos(monkeypatch) -> None:
     demote_calls = 0
 
     class _AdapterWithDemote:
+        is_nemochonk = False
+
         def __init__(self, *args, **kwargs) -> None:
             self.length = 4
             self.hidden_size = spec.hidden_size
@@ -917,6 +919,8 @@ def test_thermal_pacing_runs_at_round_tail_after_token_emission_and_aborts(monke
     events: list[tuple[str, Any]] = []
 
     class _SimpleAdapter:
+        is_nemochonk = False
+
         def __init__(self, *args, **kwargs) -> None:
             self.length = 4
             self.hidden_size = spec.hidden_size
