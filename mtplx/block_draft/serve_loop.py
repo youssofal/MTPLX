@@ -62,6 +62,7 @@ from ..graphbank import (
     promote_kv_cache_offsets,
 )
 from .. import progress_heartbeat
+from ..rehearsal import Rehearsal, Walk, invented_tokens, stretch
 from ..rope_origin import as_rope_delta, stamp_rope_delta
 from ..sampling import (
     NonFiniteLogitsError,
@@ -4596,16 +4597,21 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         promoted_reserve = max(
             block_size * 4, min(int(reserve_tokens), _QSA_CAPACITY_BUCKET)
         )
-        if is_widened and ctx + block_size * 4 <= _QSA_CAPACITY_BUCKET:
+        if is_widened and ctx + block_size <= 2 * _QSA_CAPACITY_BUCKET:
             # Keep every short/medium request (<2048 tokens, including unlimited
             # max_tokens=None coding/reasoning turns) inside the fast 2048-row
             # dense QSA bank on token 1 instead of overflowing to 4096 on entry.
             # When the generation grows past 2048, _ensure_verify_capacity doubles
-            # cleanly (2048 -> 4096 -> 8192 -> 16384 -> 32768 -> ...).
-            if smode_session is not None:
-                promoted_reserve = _QSA_CAPACITY_BUCKET - ctx
+            # cleanly (2048 -> 4096 -> 8192 -> 16384 -> 32768 -> ...). The same at
+            # 4096, where M1 to M4 switch to row-gathered attention: a bank of one
+            # size then always comes with one kind of attention.
+            bank = _QSA_CAPACITY_BUCKET
+            if ctx + block_size > bank:
+                bank *= 2
+            if smode_session is not None and bank == _QSA_CAPACITY_BUCKET:
+                promoted_reserve = bank - ctx
             else:
-                promoted_reserve = min(promoted_reserve, _QSA_CAPACITY_BUCKET - ctx)
+                promoted_reserve = min(promoted_reserve, bank - ctx)
         qsa_plan = None
         if is_widened and rt is not None:
             try:
@@ -4637,13 +4643,15 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     min_dense = min(_QSA_CAPACITY_BUCKET, int(qsa_plan.indexer_budget))
                     if int(qsa_plan.dense_bucket) < min_dense:
                         qsa_plan.dense_bucket = min_dense
-                    if ctx + block_size * 4 <= min_dense:
-                        if smode_session is not None:
-                            qsa_plan.reserve_tokens = min_dense - ctx
-                        else:
-                            qsa_plan.reserve_tokens = min(
-                                int(qsa_plan.reserve_tokens), min_dense - ctx
-                            )
+                    # The bank opens on the sizes it grows through. A round program is
+                    # recorded for one size, so a chat then meets one new program each
+                    # time it doubles, not one every 2,048 tokens.
+                    qsa_plan.reserve_tokens = bank_rows(
+                        ctx,
+                        max(block_size, min(int(qsa_plan.reserve_tokens), promoted_reserve)),
+                        step=min_dense,
+                        window=getattr(self, "_context_window", None),
+                    ) - ctx
             except Exception:
                 qsa_plan = None
         return promoted_reserve, qsa_plan
@@ -5079,8 +5087,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     getattr(entry, "rows_gather_enabled", False)
                     and not getattr(entry, "fixed_rows_gather", False)
                     and callable(getattr(entry, "activate_rows_gather", None))
-                    and needed >= int(getattr(entry, "rows_gather_min_context", 0) or 0)
+                    and needed > int(getattr(entry, "rows_gather_min_context", 0) or 0)
                 ):
+                    # Past the threshold, not on it: the bank grows on the same token,
+                    # so no bank meets both kinds of attention.
                     if entry.activate_rows_gather(needed):
                         grew = True
                 eff_cap = min(
@@ -5093,7 +5103,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 ):
                     rg_min = int(getattr(entry, "rows_gather_min_context", 0) or 0)
                     if rg_min > 0:
-                        eff_cap = min(eff_cap, max(0, rg_min - 1))
+                        eff_cap = min(eff_cap, rg_min)
                 min_safe_cap = min(min_safe_cap, eff_cap)
             elif kind == "full_attn":
                 if entry.keys is not None and needed > int(entry.keys.shape[2]):
@@ -9099,8 +9109,13 @@ def generate_block_draft(
     ssd_cache_hit: bool = False,
     ssd_cached_tokens: int = 0,
     ssd_restore_s: float = 0.0,
+    walk: Any | None = None,
 ) -> BlockDraftGenerationResult:
-    """Generate tokens using a compiled/native block drafter serving lane."""
+    """Generate tokens using a compiled/native block drafter serving lane.
+
+    ``walk`` (``mtplx/rehearsal.py``) makes this a rehearsal: it picks the width of every
+    round and ends the answer when its programs are proved. Nothing is learned from it.
+    """
 
     started_all = time.perf_counter()
     spec = drafter_rt.spec
@@ -9901,7 +9916,7 @@ def generate_block_draft(
     ema_width_sel: AcceptanceEmaWidthSelector | None = None
     if dynamic_width_on and causal_drafter and causal_depth_controller_enabled():
         shared_stats = get_shared_depth_stats(
-            rt,
+            rt if walk is None else walk,
             mode_tag="smode" if smode_session is not None else "lossless",
             block_size=int(spec.block_size),
             greedy=draft_sampler.greedy,
@@ -10336,6 +10351,10 @@ def generate_block_draft(
                         ):
                             verify_width = block_size
                             m8_seal_attempts += 1
+                    if walk is not None:
+                        verify_width, is_depth_probe = walk.next(), False
+                        if verify_width is None:
+                            break
                     propose_width = (
                         verify_width
                         if explicit_draft_width is not None
@@ -10590,6 +10609,8 @@ def generate_block_draft(
                     dt_rd = time.perf_counter() - t_rd
                     verify_s += dt_rd
                     fused_round_s += dt_rd
+                    if walk is not None:
+                        walk.saw(verify_width, _route == "native")
                     progress_heartbeat.tick()
 
                     keep = accepted + 1
@@ -10759,6 +10780,7 @@ def generate_block_draft(
                     and adapter.is_widened
                     and adapter._can_compile_verify
                     and exactness != "smode_extreme"
+                    and walk is None
                 ):
                     prompt_copy, copy_disabled = _linear_prompt_copy(
                         rt, adapter, int(resolved_cand_width or 0), 8 in early_depth_candidates
@@ -10874,6 +10896,16 @@ def generate_block_draft(
                                     current_width=prev_verify_width,
                                     hysteresis=0.04,
                                 )
+                        if walk is not None:
+                            opening = walk.opening
+                            verify_width, is_depth_probe = walk.next(), False
+                            if verify_width is None:
+                                break
+                            if opening and pending_obs is not None:
+                                _flush_pending_commit()
+                                p_taps, p_pos, p_keep = pending_obs
+                                pending_obs = None
+                                drafter_rt.observe(ring, p_taps[:p_keep], position=p_pos, sync=False)
                         prev_verify_width = verify_width
                         if explicit_draft_width is not None:
                             propose_width = verify_width if causal_drafter else int(spec.block_size)
@@ -10909,6 +10941,7 @@ def generate_block_draft(
                         )
 
                         t0 = time.perf_counter()
+                        proposes_native = drafter_rt.propose_native if walk is not None else 0
                         want_anchor_prefetch = bool(adapter._has_ssd_ple)
                         anchor_prefetched = False
                         _cur_anchor = anchor
@@ -11529,6 +11562,11 @@ def generate_block_draft(
                                 )
                         dt_ver = time.perf_counter() - t1
                         verify_s += dt_ver
+                        if walk is not None:
+                            walk.saw(
+                                verify_width,
+                                step.route == "native" and drafter_rt.propose_native > proposes_native,
+                            )
 
                         keep = outcome.accepted + 1
                         produced = [*active_drafts[: outcome.accepted], int(outcome.next_token)]
@@ -12040,3 +12078,49 @@ __all__ = [
     "resolve_block_drafter_path",
     "restore_block_draft_ring_snapshot",
 ]
+
+
+def bank_rows(
+    context: int, reserve: int = 1024, *, step: int = _QSA_CAPACITY_BUCKET, window: int | None = None
+) -> int:
+    """Rows of the attention bank a chat of ``context`` tokens opens on."""
+
+    return BlockDraftTargetAdapter._next_power_of_two_bucket(
+        int(context) + int(reserve), 0, base_step=step, context_window=window
+    )
+
+
+def start_walk(rt: Any, drafter_rt: FastBlockDrafterRuntime, rehearsal: Rehearsal) -> Walk:
+    """Give a rehearsal its walk: the widths ``generate_block_draft`` takes for this model
+    on this Mac, the widest first, as a fresh answer does."""
+
+    block_size = int(drafter_rt.spec.block_size)
+    chosen = resolve_explicit_draft_width(block_size, warn=False)
+    if chosen is not None:
+        widths: Sequence[int] = (chosen,)
+    else:
+        from ..drafter_choice import block_rows
+        from ..generation import _drafter_family
+
+        rows = block_rows(_drafter_family(rt))
+        one = len(rows) == 1 and block_size >= rows[0] and not adaptive_width_enabled()
+        widths = rows if one else sorted(default_depth_candidates(block_size), reverse=True)
+    return rehearsal.start(widths)
+
+
+def lay_out_rehearsal(
+    rt: Any, rehearsal: Rehearsal, opening: Sequence[int]
+) -> tuple[list[int], list[Any] | None, int]:
+    """The invented chat of a rehearsal that starts with ``opening`` (a picture's rows stay
+    in place there): its tokens, its cache and how many tokens that holds."""
+
+    prompt = [*opening, *invented_tokens(24)]
+    if rehearsal.context <= len(prompt):
+        return prompt, None, 0
+    model = _text_model_of(rt)
+    cache = _make_prefill_cache(rt, model, rehearsal.context)
+    mx.eval(model(mx.array([invented_tokens(24)]), cache=cache))
+    held = stretch(cache, rehearsal.context)
+    if not held:
+        return prompt, None, 0
+    return [*opening, *invented_tokens(held + 16 - len(opening))], cache, held
