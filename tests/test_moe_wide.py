@@ -149,13 +149,14 @@ def test_a_recorded_round_launches_only_the_live_experts_and_gives_the_same_bits
     from mtplx.engine.runtime import engine
 
     block = tiny_block("lut4_lm", "lut4_lm", mx.bfloat16)
-    first, second = (moe_wide._sample(block, 2 * rows, 128, mx.bfloat16)[:, half] for half in (slice(0, rows), slice(rows, None)))
+    first, second = (mx.contiguous(moe_wide._sample(block, 2 * rows, 128, mx.bfloat16)[:, half]) for half in (slice(0, rows), slice(rows, None)))
     hyper, inject = normal((1, rows, 4 * 128), rows, mx.bfloat16), normal((1, rows, 4), rows + 1, mx.bfloat16)
     step = lambda x: [moe_wide.forward(block, x, hyper, inject)]
     mg._prime_routed_views(block)
     held = [*arrays_of(block), mg.silu_table(mx.bfloat16), mg.gate_table(mx.bfloat16), hyper, inject]
-    mx.eval(held)
+    (want,) = step(second)
+    mx.eval(held, first, second, want)
     engine().pin(held)
-    program, _ = engine().record_function(step, [mx.contiguous(first)], name=f"wide{rows}")
-    (replayed,) = engine().run(program, [mx.contiguous(second)])  # other rows, so other experts and another launch size
-    assert mx.array_equal(replayed, step(second)[0])
+    program, _ = engine().record_function(step, [first], name=f"wide{rows}")
+    (replayed,) = engine().run(program, [second])  # other rows, so other experts and another launch size
+    assert mx.array_equal(replayed, want)
