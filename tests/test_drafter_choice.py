@@ -275,3 +275,59 @@ def test_a_request_that_ran_on_the_heads_always_says_why() -> None:
     # Nothing to explain: the block drafter ran, or the heads were the choice.
     assert of(executed_speculation_mode="block-drafter") == ("block-drafter", None)
     assert ran({"executed_speculation_mode": "mtp"}, configured="mtp", mtp_enabled=True) == ("mtp", None)
+
+
+def test_the_server_starts_on_the_heads_and_switches_when_the_file_arrives(monkeypatch, tmp_path) -> None:
+    """The whole path but the weights: start, /health, download, switch, and a file that will not load."""
+    from concurrent.futures import Future
+
+    from fastapi.testclient import TestClient
+
+    from mtplx.server.openai import ServerState, create_app
+    from tests.test_server_openai import _fake_state
+
+    on(monkeypatch, True, 128)
+    pack = make_pack(tmp_path, "qwen4_moe")
+    state = _fake_state()
+    state.runtime.config, state.runtime.model_path = CONFIGS["qwen4_moe"], str(pack)
+    state.args.speculation = "auto"
+    state.served_drafter = served_drafter.ServedDrafter(choose_drafter("qwen4_moe"), pack)
+    loads = []
+
+    def submit(fn, *args, **_kw):
+        future: Future = Future()
+        try:
+            future.set_result(fn(*args))
+        except Exception as exc:
+            future.set_exception(exc)
+        return future
+
+    def load(_runtime, path):
+        loads.append(path)
+        if len(loads) == 1:
+            raise ValueError("bad header")
+        return SimpleNamespace(resident_bytes=7)
+
+    state.model_scheduler = SimpleNamespace(submit_foreground=submit)
+    monkeypatch.setattr(serve_loop, "load_or_cached_block_drafter", load)
+    client = TestClient(create_app(state))
+    health = lambda: client.get("/health").json()["drafter"]
+
+    # No file: the model's own heads answer, and /health says why.
+    ServerState.load_block_drafter(state)
+    assert not loads and (health()["wanted"], health()["using"]) == (BLOCK, HEADS)
+    assert "is not on this Mac yet" in health()["note"]
+
+    # A file arrives that will not load: said, and no request tries it again.
+    good = make_pack(tmp_path / "good", "qwen4_moe", "installed")
+    (good / "block_drafter").rename(pack / "block_drafter")
+    ServerState.load_block_drafter(state)
+    assert "could not be loaded (ValueError: bad header)" in health()["note"] and health()["using"] == HEADS
+    lane = lambda: generation.resolve_block_drafter_request_lane(state.runtime, speculation_mode="auto")
+    assert (lane().active, lane().fallback_reason) == (False, "block_draft_load_failed")
+
+    # The repaired file: the next answer uses it, and there is nothing left to say.
+    state.served_drafter.problem = None
+    ServerState.load_block_drafter(state)
+    assert len(loads) == 2 and state.block_drafter_loaded_bytes == 7
+    assert (health()["using"], health()["note"]) == (BLOCK, None) and lane().active
