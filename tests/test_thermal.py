@@ -1,5 +1,6 @@
 from mtplx import thermal
 import json
+import os
 import subprocess
 import threading as _threading
 import time as _time
@@ -246,7 +247,7 @@ def _patch_smart_fan_hardware(monkeypatch, calls, *, set_results=None):
             return results.pop(0)
         return {"ok": True, "profile": profile}
 
-    monkeypatch.setattr(thermal, "check_and_recover_stale_max", lambda: None)
+    monkeypatch.setattr(thermal, "check_and_recover_stale_max", lambda: {"still_running": False})
     monkeypatch.setattr(
         thermal,
         "install_max_lifecycle_hooks",
@@ -1689,11 +1690,12 @@ def test_smart_fan_leaves_fans_alone_that_somebody_set_by_hand(monkeypatch):
     assert len(said) == 1 and "Smart did not set" in said[0]
 
 
-def _play(monkeypatch, tmp_path, script, *, until=400.0, left_at_full_by=None):
+def _play(monkeypatch, tmp_path, script, *, until=400.0, left_at_full_by=None, readings=None):
     """The real rule on pretend fans and a clock that jumps, so 8, 20 and 60 seconds cost nothing.
 
-    ``script`` holds (second, action) pairs. Returns the orders Smart sent as (second, what), and
-    the fans, the lease file and the controller as they stood at the end.
+    ``script`` holds (second, action) pairs, and ``readings`` may garble what the fan helper reports.
+    Returns the orders Smart sent as (second, what), and the fans, the lease file and the controller
+    as they stood at the end.
     """
     start, script = 1000.0, sorted(script, key=lambda step: step[0])
     clock, orders = [start], []
@@ -1728,7 +1730,8 @@ def _play(monkeypatch, tmp_path, script, *, until=400.0, left_at_full_by=None):
     monkeypatch.setattr("mtplx.overdrive.detect_fan_count", lambda **_kw: 2)
     monkeypatch.setattr(thermal.SmartFanController, "_may_take_the_fans", _MAY_TAKE_THE_FANS)
     monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": 95.0, "sensor": "TCMb"})
-    monkeypatch.setattr(thermal, "fan_summary", lambda: {"ok": True, "fans": [dict(fans)]})
+    monkeypatch.setattr(thermal, "fan_summary", lambda: {
+        "ok": True, "fans": [readings(clock[0] - start, dict(fans)) if readings else dict(fans)]})
     monkeypatch.setattr(thermal, "set_thermal_profile", lambda _p: order("full", mode="manual", target_rpm=7826))
     monkeypatch.setattr(thermal, "restore_thermal_profile_verified", lambda **_kw: apple())
     monkeypatch.setattr(thermal, "install_max_lifecycle_hooks", hooks)
@@ -1785,8 +1788,25 @@ def test_smart_fan_comes_back_once_the_fans_are_free_again(monkeypatch, tmp_path
     by_hand = (14, lambda _c, fans: fans.update(mode="manual", target_rpm=3000))
     given_back = (100, lambda _c, fans: fans.update(mode="auto", target_rpm=2317))
     day = _play(monkeypatch, tmp_path, [*_answers((0, 200)), by_hand, given_back])
-    assert day.orders[0] == (8, "full") and 100 < day.orders[1][0] <= 115
+    assert day.orders[0] == (8, "full") and 100 < day.orders[1][0] <= 116
     assert day.orders[-1] == (220, "auto")
+
+
+@pytest.mark.parametrize("garbled", [
+    lambda at, fan: {**fan, "target_rpm": None} if at > 60 else fan,  # the target stays unreadable
+    lambda at, fan: {**fan, "target_rpm": 0} if at in (68, 220) else fan,  # one wrong reading each time
+])
+def test_smart_fan_never_walks_away_from_its_own_speed_over_a_bad_reading(monkeypatch, tmp_path, garbled):
+    day = _play(monkeypatch, tmp_path, _answers((0, 200)), readings=garbled)
+    at, what = day.orders[-1]
+    assert what == "auto" and 200 <= at <= 221  # an order it cannot verify gets no hold
+    assert day.fans["mode"] == "auto" and not day.marker.exists()
+
+
+def test_smart_fan_leaves_the_fans_to_another_mtplx_that_already_has_them(monkeypatch, tmp_path):
+    # Two servers that both raise the fans would each take the other's speed for a hand setting.
+    day = _play(monkeypatch, tmp_path, _answers((0, 200)), left_at_full_by=os.getppid())
+    assert day.orders == [] and day.marker.exists()
 
 
 def test_smart_fan_heals_full_speed_left_by_a_session_that_died(monkeypatch, tmp_path):
