@@ -10,6 +10,7 @@ import mlx.core as mx
 import pytest
 
 from tests.prompt_doubles import read_in_one_go
+from mtplx.cache_bank.cold_tier import SessionBankColdTier
 from mtplx.batching.v3_scheduler import (
     Qwen4SlotExecutionState, V3ContinuousScheduler, V3RequestSpec, V3SchedulerConfig,
 )
@@ -92,6 +93,9 @@ def _stream(*, image=False, budget=None):
             slot.slot_id = sid
             st = Qwen4SlotExecutionState(sid, str(sid), len(prompt))
             step = driver.prefill_fn(st, slot, len(prompt), None)
+            while step.ssd_prefetch_yield:
+                assert driver.wait_ssd_prefetch(20.0)
+                step = driver.prefill_fn(st, slot, len(prompt), None)
             assert step.done_prefill and step.first_token_emitted
             return slot, st
 
@@ -263,7 +267,7 @@ def test_partial_trunk_restore_keeps_shifted_draft_without_unusable_retry():
 
 
 @pytest.mark.parametrize("ssd", [False, True])
-def test_one_saved_chat_goes_when_one_is_enough(ssd, monkeypatch):
+def test_one_saved_chat_goes_when_one_is_enough(ssd, monkeypatch, tmp_path):
     """The store trims itself by what the engine holds beside it. A chat that lives in the group's pages gives them
     back only when the pool shrinks, and until then the ceiling saw the others as too many as well."""
 
@@ -277,8 +281,7 @@ def test_one_saved_chat_goes_when_one_is_enough(ssd, monkeypatch):
         driver._sync_active_cohort(tuple(prompts))
         jobs = []
         if ssd:
-            bank.cold_tier = SimpleNamespace(
-                enabled=True, min_prefix_tokens=512, SUPPORTS_SPILL_DEADLINE=True, spill_entry=lambda *_a, **_k: True)
+            bank.cold_tier = SessionBankColdTier(base_dir=tmp_path, mode="on", min_prefix_tokens=512, block_size=256)
             bank.cold_enqueue_dispatch = lambda job: (jobs.append(job), Future())[1]
         for s in (2, 3, 4):
             slot, st = slots.pop(s)
@@ -313,7 +316,7 @@ def test_one_saved_chat_goes_when_one_is_enough(ssd, monkeypatch):
             assert mx.get_active_memory() <= full * 1.01
             assert all(mx.array_equal(a, b) for a, b in zip(view.cache_snapshot.states[0].state_for_writing(), want[2]))
             del view
-            jobs[-1]()
+            assert jobs[-1]() is True
             gc.collect()
         assert mx.get_active_memory() < full - 0.8 * one  # all but the two pages the writer goes on in
         for s in (3, 4):
@@ -321,3 +324,9 @@ def test_one_saved_chat_goes_when_one_is_enough(ssd, monkeypatch):
             assert isinstance(kept, HeldQSACache)
             assert all(mx.array_equal(a, b) for a, b in zip(kept.state_for_writing(), want[s]))
         assert driver._active_cache[0].extract_slot(0).offset == 4000
+        if ssd:
+            # And it comes back from there as it was.
+            back, _st = prefill(9, [*prompts[2], 7, 8], owner="chat2")
+            assert back.prefix_restored_tokens == 4000 and back.metadata["session_cache_source"].startswith("ssd")
+            keys, values, *_ = driver._slot_single_caches[9][0].state
+            assert mx.array_equal(keys[:, :, :4000], want[2][0]) and mx.array_equal(values[:, :, :4000], want[2][1])

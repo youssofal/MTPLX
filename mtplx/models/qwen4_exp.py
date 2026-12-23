@@ -9107,10 +9107,9 @@ class PagedBatchedQSACache(BatchedQSACache):
     def total_live_pages(self) -> int:
         """Pages somebody still has. Any thread may ask, so chats it dropped count as gone already."""
 
-        counts = self._page_refcounts
-        live = len(counts) - counts.count(0) - len(self._scratch_pids)
+        live = self._pool_used - len(self._free_pages) - len(self._scratch_pids)
         if self._given_back:
-            back = Counter(pid for pids in list(self._given_back) for pid in pids)
+            counts, back = self._page_refcounts, Counter(pid for pids in list(self._given_back) for pid in pids)
             live -= sum(pid < len(counts) and counts[pid] == n for pid, n in back.items())
         return live
 
