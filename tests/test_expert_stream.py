@@ -299,3 +299,14 @@ def test_start_and_serve_refuse_before_the_download(monkeypatch):
         _require_memory_to_run("Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality")
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "8G")
     _require_memory_to_run("Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed")  # not this rule's to refuse
+
+
+def test_a_refusal_is_one_line_in_the_terminal_not_a_traceback(monkeypatch, capsys):
+    from mtplx import cli, config
+
+    def refuse(_args):
+        raise ModelTooLargeError("This model needs a Mac with 36 GB of memory or more.")
+
+    monkeypatch.setattr(config, "apply_user_config", refuse)
+    assert cli.main(["models"]) == 6
+    assert capsys.readouterr().err.strip().endswith("error: This model needs a Mac with 36 GB of memory or more.")

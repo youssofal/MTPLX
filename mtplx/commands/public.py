@@ -14371,8 +14371,12 @@ def _apply_in_process_profile(
 def _load_in_process(
     args: Any, runtime_model: str, on_load: Callable[[Any], None] | None
 ) -> Any:
+    from mtplx.engine_session import nano_placement_of
     from mtplx.runtime import load
 
+    placement = nano_placement_of(runtime_model)
+    if placement is not None and placement.mode == "stream":
+        print(placement.describe(), file=sys.stderr)
     rt = load(runtime_model, mtp=getattr(args, "load_mtp", True) is not False, defer_draft_lm_head=True)
     if on_load is not None:
         on_load(rt)
