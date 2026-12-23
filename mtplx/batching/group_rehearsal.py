@@ -165,10 +165,8 @@ def run(state: Any, should_stop: Callable[[], bool]) -> bool:
         presence_penalty=float(getattr(args, "default_presence_penalty", None) or 0.0),
         frequency_penalty=float(getattr(args, "default_frequency_penalty", None) or 0.0))
     while runner.unproved:
-        if should_stop():
-            return False
         chat, agents, drafts, all_words = runner.unproved[0]
-        if not _check_experts(state, agents * (1 + drafts), should_stop):
+        if not _check_experts(state, agents * (1 + drafts), should_stop) or should_stop():
             return False
         agent = agent or _agent(driver)
         with rehearsal.rehearsing(chat):
