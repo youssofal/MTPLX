@@ -2932,6 +2932,8 @@ def _first_rows(longer: Any, shorter: Any, long_rows: int, short_rows: int) -> A
         if len(longer) != 4 or int(longer[0].shape[2]) != long_rows or shorter.offset != short_rows:
             return None
         keys, values, raw, pooled = longer
+        if raw is None:  # no indexer rows to lend
+            return None
         blocks = int(shorter.pooled_len)
         return (
             keys[:, :, :short_rows],
