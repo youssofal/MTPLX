@@ -706,7 +706,7 @@ def test_near_prefix_block_draft_never_downgrades_longer_exact_hit(monkeypatch) 
 
 def test_block_draft_serve_loop_keeps_ring_and_inter_round_taps_in_ring_dtype() -> None:
     src_gen = inspect.getsource(bd_serve.generate_block_draft)
-    assert "ring.ensure_dtype(drafter_rt._default_ring_dtype())" in src_gen
+    assert "prepared.ensure_dtype(drafter_rt._default_ring_dtype())" in src_gen
     assert "dtype=None," in src_gen
     assert "tap_dtype = ring.dtype" in src_gen
 

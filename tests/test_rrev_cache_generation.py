@@ -1645,8 +1645,10 @@ def test_r3_p1_cancelled_block_prefill_reports_completed_chunks_and_tokens(
             context_window=2048,
             head=SimpleNamespace(value="pairwise"),
             vocab_size=32,
+            layers=(),
         ),
         quantization_info={"bits": 4},
+        _compiled_enabled=False,
     )
     fake_rt = SimpleNamespace(
         model=SimpleNamespace(),

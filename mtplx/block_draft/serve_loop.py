@@ -455,7 +455,7 @@ def _get_or_build_q4_draft_lm_head(
             setattr(rt, _DRAFT_LM_HEAD_Q4_ATTR, head_q4)
         return head_q4
     # Reuse Nano's already-resident 4-bit DraftShortlistLMHead zero-copy (dense OR
-    # H32-rotated!) so DFlash2 propose scores against 403 MB with exact top-R
+    # H32-rotated!) so the block drafter scores against 403 MB with exact top-R
     # reranking instead of full output.weight while target verify stays 100% exact.
     shortlist = getattr(text_model, "_draft_shortlist_head", None)
     if (
@@ -11021,7 +11021,7 @@ def generate_block_draft(
                             propose_width = depth_ctrl.propose_width_for(verify_width)
                         else:
                             propose_width = verify_width if causal_drafter else int(spec.block_size)
-                        # On non-causal drafters (e.g. Nano DFlash2, block_size=16) with
+                        # On non-causal drafters (e.g. Nano's, block_size=16) with
                         # verify_width < propose_width, run full 16-row attention for exact
                         # bidirectional context, then slice BEFORE lm_head so we project only
                         # the draft rows actually verified (15 -> 5 rows at M=6 = 3x faster).
