@@ -1950,6 +1950,8 @@ def _v3_row_softmax_kernel():
 
         const float rmax = s_buf[0];
         const uint rbad = s_bad[0];
+        // Slot 0 takes a sum next: no thread may still be about to read the maximum there.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (rbad != 0u || !isfinite(rmax)) {
             for (uint j = tid; j < vocab; j += 256u) {
                 probs[base + j] = 0.0f;
@@ -2036,6 +2038,8 @@ def _v3_row_min_p_renorm_kernel():
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         const float pmax = s_buf[0];
+        // Slot 0 takes a sum next: no thread may still be about to read the maximum there.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         const float thresh = min_p * pmax;
 
         float lsum = 0.0f;
