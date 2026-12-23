@@ -65,6 +65,7 @@ from mtplx.models.qwen4_exp import (
 )
 from mtplx.sampling import SamplerConfig
 from mtplx.server import openai as openai_mod
+from tests.metal_source import module_source
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -402,7 +403,7 @@ def test_native_engine_uint64_bitmask_roundtrip(batch_size: int) -> None:
 def test_packet_kernel_oob_guard_and_exact_rows(n: int, width: int) -> None:
     """Verify _packet_kernel guards b >= N and produces exact active/inactive packet rows."""
     # Verify Metal kernel source carries explicit bounds guard and inactive lane branch.
-    src_text = (REPO_ROOT / "mtplx/batching/qwen4_mtp_graph.py").read_text(encoding="utf-8")
+    src_text = module_source(REPO_ROOT / "mtplx/batching/qwen4_mtp_graph.py")
     assert "if (b >= N) return;" in src_text
     assert '("N", n)' in src_text
     assert "if (budget <= 0)" in src_text

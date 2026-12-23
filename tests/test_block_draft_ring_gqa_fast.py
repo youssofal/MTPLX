@@ -31,6 +31,8 @@ from typing import Any
 
 import mlx.core as mx
 
+from tests.metal_source import module_source
+
 _CLI_GPU_MODE = __name__ == "__main__" and any(
     flag in sys.argv[1:] for flag in ("--gpu-parity", "--gpu-bench")
 )
@@ -753,7 +755,7 @@ def test_law4_hygiene_no_rivals_em_dash_or_capture_lambdas() -> None:
     forbidden = [bytes(tok).decode("ascii") for tok in encoded_tokens]
 
     for path in (_KERNEL_PATH, _TEST_PATH):
-        text = path.read_text(encoding="utf-8")
+        text = module_source(path)
         assert "\u2014" not in text, f"Forbidden em dash (U+2014) found in {path.name}"
         lower = text.lower()
         for word in forbidden:

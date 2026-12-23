@@ -48,7 +48,7 @@ def test_a_missing_file_and_a_missing_piece_say_which(tmp_path):
 @pytest.mark.parametrize("late", ["k.py", "k.metal"])
 def test_a_module_and_a_metal_file_from_different_builds_are_refused(tmp_path, monkeypatch, late):
     module = _pair(tmp_path, "k", "// MARK: - a\nx\n// END a\n")
-    monkeypatch.setattr(metal_files, "_PACKAGE", tmp_path.resolve())
+    monkeypatch.setattr(metal_files, "_PACKAGE", tmp_path)
     metal_files.write_stamp(tmp_path)
     metal_files._read_stamp.cache_clear()
     try:

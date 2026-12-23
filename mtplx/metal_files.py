@@ -25,8 +25,8 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
-_PIECE = re.compile(r"^// MARK: - (\S+)\n(.*?)\n// END \1$", re.M | re.S)
-_PACKAGE = Path(__file__).resolve().parent
+_MARK = re.compile(r"^// MARK: - (\S+)\n", re.M)
+_PACKAGE = Path(__file__).parent
 _STAMP = "metal_files.json"
 
 
@@ -34,8 +34,13 @@ class MetalFile(dict):
     """The pieces of one ``.metal`` file, by name."""
 
     def __init__(self, path: Path):
-        super().__init__(_PIECE.findall(path.read_text("utf-8")))
         self.path = path
+        text, at = path.read_text("utf-8") + "\n", 0
+        while mark := _MARK.search(text, at):
+            end = text.find(f"\n// END {mark[1]}\n", mark.end() - 1)
+            if end >= 0:
+                self[mark[1]] = text[mark.end():end]
+            at = max(mark.end(), end)
 
     def __missing__(self, name: str) -> str:
         raise KeyError(f"{self.path} has no piece marked {name!r}")
@@ -43,7 +48,7 @@ class MetalFile(dict):
 
 def metal_beside(module_file: str) -> MetalFile:
     """Open the ``.metal`` file beside ``module_file``, once it is known to be the one that module was built with."""
-    module = Path(module_file).resolve()
+    module = Path(module_file)
     path = module.with_suffix(".metal")
     if not path.is_file():
         raise RuntimeError(f"{path} is missing, so {module.name} has no kernels. Reinstall MTPLX.")
