@@ -300,3 +300,21 @@ def test_a_prompt_of_any_short_length_asks_for_the_same_kernels(monkeypatch):
         assert ask(4) != ask(8) and "ROWS = 8u" in ask(8)[0][1]  # a round keeps its own
     finally:
         qsa_rows_attend._scores_kernel.cache_clear(), qsa_rows_attend._values_kernel.cache_clear()
+
+
+def test_a_prompt_step_without_tensor_units_counts_what_ran(monkeypatch):
+    """On M1 to M4 the prompt runs the kernels every Mac has. Each request was marked a fallback there."""
+
+    from mtplx import generation
+    from mtplx.kernels import gdn_prefill_prework as prework
+
+    monkeypatch.setattr(prework, "_kernel", lambda: lambda **call: [mx.zeros(s) for s in call["output_shapes"]])
+    coverage = generation._PrefillCoverage()
+    with mx.stream(mx.cpu), coverage.forward():
+        pass
+    assert (coverage.native_steps, coverage.total_steps) == (0, 1)
+    with mx.stream(mx.cpu), coverage.forward():
+        prework.gdn_prefill_prework(
+            mx.zeros((1, 32, 8192), mx.bfloat16), mx.zeros((1, 3, 8192), mx.bfloat16), mx.zeros((8192, 4), mx.bfloat16), 1.0)
+    assert (coverage.native_steps, coverage.total_steps) == (1, 2)
+    assert coverage.routes["custom_kernel_chunks"]["gdn_prefill_prework"] == 1
