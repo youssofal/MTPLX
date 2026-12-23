@@ -16,6 +16,7 @@ import pytest
 from mtplx.batching import layer_slices
 from mtplx.batching.admission import Qwen4PagedCapacity
 from mtplx.batching.layer_slices import LayerSlices
+from mtplx.batching.state import RequestPhase
 from mtplx.batching.v3_scheduler import (
     Qwen4ConcurrentBatchCoordinator,
     V3ContinuousScheduler,
@@ -200,7 +201,116 @@ def alone(machine, model):
     return answer
 
 
+# ---------------------------------------------------------------- A ready agent writes
+
+
+def test_a_cached_agent_keeps_writing_while_another_prompt_is_read(machine):
+    m = machine(width=2048, restore_s=0.050)
+    m.writer()
+    m.save("cached", prompt(2, 300))
+    arrived = m.now
+    cached, cold = m.ask("cached", prompt(2, 300), out=12), m.ask("cold", prompt(3, 1500))
+    m.finish(cached, cold)
+    assert m.forwards[-1] == 1500
+    assert m.sent["cached"][0] - arrived == pytest.approx(0.050)
+    assert cached.first_token_s == m.sent["cached"][0]
+    assert max(gaps(m.sent["cached"])) <= 0.110  # one pause and one round
+    assert max(gaps(m.sent["writer"])) <= 0.110
+
+
+def test_cached_agents_that_return_together_do_not_wait_for_each_other(machine):
+    m = machine(restore_s=0.050)
+    for i in range(6):
+        m.save(f"a{i}", prompt(10 + i, 200))
+    slots = [m.ask(f"a{i}", prompt(10 + i, 200)) for i in range(6)]
+    m.finish(*slots)
+    assert not m.forwards[1:]
+    assert max(max(gaps(m.sent[f"a{i}"])) for i in range(6)) <= 0.110
+
+
+def test_a_row_of_restores_does_not_add_up_to_one_long_pause(machine):
+    m = machine(restore_s=0.018, round_s=0.100)
+    m.writer()
+    for i in range(12):
+        m.save(f"a{i}", prompt(20 + i, 80))
+    slots = [m.ask(f"a{i}", prompt(20 + i, 80) + prompt(60 + i, 20), out=2) for i in range(12)]
+    m.finish(*slots)
+    assert all(slot.prefix_restored_tokens == 80 for slot in slots)
+    assert m.sched.stats.prefix_restored_tokens == 12 * 80
+    assert max(gaps(m.sent["writer"])) <= 0.200  # the round itself takes half of it
+
+
+def test_agents_that_wait_for_the_disk_do_not_hold_up_the_ready_ones(machine):
+    m = machine(restore_s=0.005)
+    m.writer()
+    names = ["ready0", "ready1", "disk0", "disk1", "disk2", "disk3", "disk4"]
+    for i, name in enumerate(names):
+        m.save(name, prompt(20 + i, 80))
+    arrived, restore, lookups = m.now, m.driver._restore_v3_best_prefix, []
+
+    def lookup(**kw):
+        slot = kw["slot"]
+        if slot.request_id.startswith("ready"):
+            return restore(**kw)
+        lookups.append(slot.request_id)
+        m.now += 0.004
+        slot.metadata.update(_ssd_prefetch_pending=True, _ssd_prefetch_deadline_s=time.monotonic() + 1000)
+        return m.driver._SSD_PREFETCH_PENDING, 0
+
+    m.driver._restore_v3_best_prefix = lookup
+    slots = [m.ask(name, prompt(20 + i, 80) + prompt(60 + i, 100)) for i, name in enumerate(names)]
+    m.finish(*slots[:2])
+    assert m.sent["ready0"][0] - arrived <= 0.300
+    assert sorted(lookups) == names[2:]  # once each, not again in every plan
+
+
+def test_a_slow_mac_gets_to_read_what_it_has_restored(machine):
+    m = machine(restore_s=0.005)
+    m.writer()
+    prepare = m.driver._prepare_slot_for_prefill
+
+    def slowly(*a, **kw):
+        m.now += 0.003  # also for an agent that was restored before
+        return prepare(*a, **kw)
+
+    m.driver._prepare_slot_for_prefill = slowly
+    for i in range(8):
+        m.save(f"a{i}", prompt(20 + i, 80))
+    m.finish(*[m.ask(f"a{i}", prompt(20 + i, 80) + prompt(60 + i, 20), out=2) for i in range(8)])
+
+
 # ------------------------------------------------------------- A cancelled agent stays away
+
+
+def test_an_agent_cancelled_after_its_restore_never_comes_back(machine, alone):
+    m = machine()
+    m.writer()
+    m.save("gone", prompt(2, 400))
+    gone, other = m.ask("gone", prompt(2, 400) + prompt(5, 600)), m.ask("other", prompt(3, 1100))
+    m.run(lambda: gone.prefix_restored_tokens)
+    m.sched.cancel("gone")
+    m.forwards.clear()
+    m.finish(other)
+    assert sum(m.forwards) == 1100
+    m.sched.cancel("writer")
+    m.sched.step()
+    assert not m.held() and not m.sched._reserved_bytes
+    assert other.emitted_tokens == alone(prompt(3, 1100))
+
+
+def test_an_agent_cancelled_inside_a_shared_forward_changes_nothing_for_the_others(machine, alone):
+    m = machine()
+    m.writer()
+    gone, other = m.ask("gone", prompt(5, 200)), m.ask("other", prompt(6, 250))
+    m.run(lambda: m.sched._reads_in_flight)
+    assert m.forwards[-1] == 450
+    m.sched.cancel("gone")
+    m.sched.step()
+    assert gone.slot_id not in m.held() - {s.slot_id for s in m.sched._reads_in_flight[0].slots}
+    m.finish(other)
+    assert not m.held() - {m.sched.get_slot("writer").slot_id}
+    assert gone.emitted_tokens == []
+    assert other.emitted_tokens == alone(prompt(6, 250))
 
 
 @pytest.mark.parametrize("inside_a_layer", [False, True])
@@ -235,3 +345,58 @@ def test_a_read_nobody_waits_for_any_more_ends_on_the_owner(machine, model, monk
         m.sched.step()
     assert ended == [threading.get_ident()]
     assert not m.held() - {m.sched.get_slot("writer").slot_id}
+
+
+# ------------------------------------------------------------------ A failure is private
+
+
+@pytest.mark.parametrize("fails", ["restore", "read"])
+def test_a_failed_read_ends_only_its_own_agent(machine, alone, model, monkeypatch, fails):
+    m = machine()
+    broken, other = m.ask("broken", prompt(5, 600)), m.ask("other", prompt(6, 700))
+    target = (m.driver, "_prepare_slot_for_prefill") if fails == "restore" else (type(model), "read_steps")
+    works, calls = getattr(*target), []
+
+    def first_call_fails(*a, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise MemoryError("no room for this one")
+        return works(*a, **kw)
+
+    monkeypatch.setattr(*target, first_call_fails)
+    m.finish(broken, other)
+    assert broken.phase == RequestPhase.FAILED and isinstance(broken.error, MemoryError)
+    assert broken.error.__traceback__ is None  # it would keep the caches alive
+    assert other.phase == RequestPhase.FINISHED and other.error is None
+    assert not m.held()
+    monkeypatch.setattr(*target, works)
+    assert other.emitted_tokens == alone(prompt(6, 700))
+
+
+def test_a_first_token_that_fails_does_not_end_the_agents_read_with_it(machine, alone):
+    def broken_handler(_tokens):
+        raise ValueError("this client cannot take a token")
+
+    m = machine()
+    broken, other = m.ask("broken", prompt(5, 200), on_token=broken_handler), m.ask("other", prompt(6, 250))
+    m.finish(broken, other)
+    assert m.forwards == [450]
+    assert broken.phase == RequestPhase.FAILED and isinstance(broken.error, ValueError)
+    assert other.phase == RequestPhase.FINISHED and other.emitted_tokens == alone(prompt(6, 250))
+
+
+def test_a_shared_forward_that_fails_spares_the_agent_that_was_not_in_it(machine, model, monkeypatch):
+    m = machine()
+    packed = type(model).forward_packed_prefill
+
+    def fails_half_way(*a, **kw):
+        yield next(packed(*a, **kw))
+        raise RuntimeError("the shared forward broke")
+
+    m.writer()
+    monkeypatch.setattr(type(model), "forward_packed_prefill", fails_half_way)
+    inside = [m.ask("a", prompt(5, 240)), m.ask("b", prompt(6, 280))]
+    outside = m.ask("outside", prompt(7, 600))
+    m.finish(*inside, outside)
+    assert [slot.phase for slot in inside] == [RequestPhase.FAILED] * 2
+    assert outside.phase == RequestPhase.FINISHED and len(outside.emitted_tokens) == 4
