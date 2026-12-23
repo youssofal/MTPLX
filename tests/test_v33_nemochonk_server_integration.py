@@ -985,6 +985,27 @@ def test_runtime_load_raw_and_forged_mtp_dflash2_and_route_accounting(tmp_path: 
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("mode", ["lossless", "smode_std", "smode_extreme"])
+@pytest.mark.parametrize("family", ["nemochonk", "nemochonk_text", "mistral_large5"])
+def test_the_plan_counts_nanos_cache_at_its_real_size_in_every_mode(family: str, mode: str) -> None:
+    # The cache is 8-bit already. S-Mode's discount for other families turned its
+    # 5,280 bytes a token into 2,904, so a 96 GB Mac promised chats it cannot hold.
+    from mtplx.memory_plan import GIB, plan_memory
+    from mtplx.server import openai as server
+
+    layout = server._default_kv_layout_for_compute_mode(mode, family=family)
+    plan = plan_memory(
+        total_ram_bytes=96 * GIB,
+        model_weights_bytes=60 * GIB,
+        model_max_context=1_048_576,
+        kv_bytes_per_token=5_280,
+        kv_quantization="off",
+        compute_mode=mode,
+        kv_mode=server._kv_mode_for_memory_plan(mode, layout),
+    )
+    assert plan.kv_bytes_per_token_effective == 5_280
+
+
 def test_memory_plan_exact_nemochonk_geometry_and_128gb_fit() -> None:
     from mtplx.memory_plan import (
         GIB,

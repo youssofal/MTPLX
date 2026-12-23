@@ -36711,6 +36711,7 @@ def _default_kv_layout_for_compute_mode(
         from mtplx import nax_detect
         from mtplx.backends.family_settings import (
             TENSOR_UNIT_GPU,
+            _NEMOCHONK_FAMILIES,
             _QWEN4_FAMILIES,
             smode_kv_quant_explicit_off,
             smode_qsa_kv_int8_enabled,
@@ -36730,7 +36731,8 @@ def _default_kv_layout_for_compute_mode(
             ):
                 return KvLayout.QSA_SYM_INT8
             return KvLayout.TOKEN_MAJOR
-        if "inkling" in fam:
+        # Nano's cache is 8-bit in every mode; S-Mode does not shrink it again.
+        if "inkling" in fam or fam in _NEMOCHONK_FAMILIES:
             return KvLayout.TOKEN_MAJOR
     except Exception:
         pass

@@ -2915,48 +2915,6 @@ def _watchdog_prefill_enabled() -> bool:
     return True
 
 
-def _watchdog_restored_suffix_limits(cached_tokens: int) -> tuple[int | None, int | None]:
-    """Return ``(fused_max_cap, chunk_width_cap)`` for restored-prefix suffix prefill on M1-M3 (#422).
-
-    On M4/M5+ (or when disabled via ``MTPLX_PREFILL_SDPA_WATCHDOG_SPLIT=0``),
-    returns ``(None, None)`` so the shipping fast path is untouched.
-    """
-    if not _watchdog_prefill_enabled():
-        return (None, None)
-    gen = _prefill_watchdog_gpu_gen()
-    cached = max(0, int(cached_tokens))
-    if 0 < gen <= 14:
-        if cached >= 98304:
-            return (32, 128)
-        if cached >= 65536:
-            return (32, 256)
-        if cached >= 32768:
-            return (64, 512)
-        return (None, None)
-    if gen == 15:
-        if cached >= 98304:
-            return (64, 512)
-        if cached >= 65536:
-            return (128, 1024)
-        return (None, None)
-    return (None, None)
-
-
-def _subdivide_prefill_spans(
-    spans: list[tuple[int, int]], max_width: int
-) -> list[tuple[int, int]]:
-    limit = max(1, int(max_width))
-    out: list[tuple[int, int]] = []
-    for start, end in spans:
-        pos = int(start)
-        stop = int(end)
-        while pos < stop:
-            nxt = min(stop, pos + limit)
-            out.append((pos, nxt))
-            pos = nxt
-    return out
-
-
 #: The prompt chunks that passed on a 76-core M2 Ultra (#422): from this
 #: position on, at most this many rows per forward.
 _M2_ULTRA_PREFILL_STEPS = ((65_536, 1024), (98_304, 512), (196_608, 256), (393_216, 128))
@@ -2981,8 +2939,8 @@ def _gpu_timeout_prefill_steps() -> tuple[tuple[int, int], ...]:
     return tuple((first * cores // 76, rows) for first, rows in _M2_ULTRA_PREFILL_STEPS)
 
 
-def spans_within_gpu_timeout(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """``spans`` (positions in the prompt) cut to what an M1 to M3 finishes in time.
+def spans_within_gpu_timeout(spans: list[tuple[int, int]], restored: int = 0) -> list[tuple[int, int]]:
+    """``spans`` (positions after ``restored`` tokens) cut to what an M1 to M3 finishes in time.
 
     A width pinned at launch, or a request's own wider one, is somebody's
     decision and stays. The narrower one the memory admission picks is not.
@@ -2995,13 +2953,13 @@ def spans_within_gpu_timeout(spans: list[tuple[int, int]]) -> list[tuple[int, in
     cut: list[tuple[int, int]] = []
     for start, end in spans:
         while start < end:
-            rows = min((rows for first, rows in steps if start >= first), default=end - start)
+            rows = min((rows for first, rows in steps if restored + start >= first), default=end - start)
             cut.append((start, min(end, start + rows)))
             start = cut[-1][1]
     if len(cut) > len(spans):
         logging.getLogger(__name__).info(
             "[mtplx] prompt read in chunks down to %d rows: this GPU's time limit",
-            min(rows for first, rows in steps if spans[-1][1] > first),
+            min(rows for first, rows in steps if restored + spans[-1][1] > first),
         )
     return cut
 
@@ -9572,18 +9530,17 @@ def _prefill_restored_prompt_suffix(
         cached_tokens=int(cached_tokens),
         length=max(0, len(suffix) - 1),
     )
-    watchdog_fused_cap, watchdog_chunk_cap = _watchdog_restored_suffix_limits(
-        int(cached_tokens)
-    )
-    if watchdog_fused_cap is not None and restored.cache:
-        # Settle lazy COW/slice copies on the restored prefix in their own Metal
-        # command buffer before running multi-layer suffix attention on M1-M3
-        # so the combined graph cannot trip macOS's interactive GPU watchdog (#422).
+    if restored.cache and any(cached_tokens >= first for first, _rows in _gpu_timeout_prefill_steps()):
+        # The copies a restore left lazy run in a GPU command of their own on
+        # M1 to M3, not in the suffix's first one (#422: 417 new tokens after
+        # 112,861 restored ones ran into the time limit on an M2 Max).
         _eval_cache_roots(restored.cache)
-    fused_max = _small_suffix_fused_max()
-    if watchdog_fused_cap is not None:
-        fused_max = min(fused_max, watchdog_fused_cap)
-    if 0 < len(suffix) <= fused_max and not _suffix_edges:
+    one_read = [(0, len(suffix))]
+    if (
+        0 < len(suffix) <= _small_suffix_fused_max()
+        and not _suffix_edges
+        and spans_within_gpu_timeout(one_read, cached_tokens) == one_read
+    ):
         fused_array = mx.array([suffix])
         fused_embeddings = _suffix_chunk_embeddings(fused_array)
         started = time.perf_counter()
@@ -9681,8 +9638,7 @@ def _prefill_restored_prompt_suffix(
             tail_interval=_gdn_boundary_tail_interval(),
             mandatory_edges=_suffix_edges,
         )
-        if watchdog_chunk_cap is not None and spans:
-            spans = _subdivide_prefill_spans(spans, watchdog_chunk_cap)
+        spans = spans_within_gpu_timeout(spans, cached_tokens)
     # PLE n-gram prefill lookahead (MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD, off by
     # default), wired to the warm loop exactly as to the cold one: chunk k+1's
     # 32,768 sidecar rows are hashed and page-warmed on a worker thread while

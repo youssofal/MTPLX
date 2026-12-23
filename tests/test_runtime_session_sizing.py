@@ -11,6 +11,8 @@ users to read a starved warm cache as "the cache broke".
 
 from __future__ import annotations
 
+import pytest
+
 from mtplx import engine_session
 from mtplx.engine_session import model_weights_bytes
 
@@ -111,3 +113,36 @@ def test_budget_line_distinguishes_legacy_fallback_from_explicit(
     out = capsys.readouterr().out
     assert "explicit" in out
     del manager
+
+
+@pytest.mark.parametrize("bounded_ring", [0, 64 * 1024**2], ids=["weights-only", "with-ring-allowance"])
+def test_the_live_cache_budget_counts_a_loaded_drafter_once(monkeypatch, bounded_ring):
+    # It was taken off twice, as a planned cost and as live memory, so chats left
+    # memory early: about 1.8 GB on Mistral 5 Nano, 0.9 GB on Qwen4-35B.
+    import mlx.core as mx
+
+    from mtplx.memory_plan import GIB, plan_memory
+
+    for name in ("MTPLX_SESSION_BANK_MAX_BYTES", "MTPLX_SESSION_BANK_PER_SESSION_BYTES"):
+        monkeypatch.delenv(name, raising=False)
+    weights, shortlist, drafter = 58 * GIB, 400 * 1024**2, 1_843_440_128
+    plan = plan_memory(
+        total_ram_bytes=96 * GIB,
+        model_weights_bytes=weights,
+        model_max_context=262_144,
+        kv_bytes_per_token=5_280,
+        coarse_draft_vocab_bytes=shortlist,
+        block_drafter_bytes=drafter + bounded_ring,
+    )
+    bank = engine_session.EngineSessionManager(model_weights_bytes=weights, memory_plan=plan).bank
+    loaded = weights + shortlist + drafter
+
+    def ceiling(live_chat: int) -> int:
+        monkeypatch.setattr(mx, "get_active_memory", lambda: loaded + live_chat)
+        monkeypatch.setattr(mx, "get_peak_memory", lambda: loaded + live_chat)
+        return bank.dynamic_ceiling_fn()
+
+    assert ceiling(0) == plan.bank_idle_max_bytes
+    # A live chat still pushes saved ones out, byte for byte once the ring's allowance is used.
+    assert ceiling(5 * GIB) - ceiling(6 * GIB) == 1 * GIB
+    assert ceiling(5 * GIB) == plan.usable_bytes - loaded - 5 * GIB - plan.runtime_transients_bytes
