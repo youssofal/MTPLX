@@ -80,7 +80,7 @@ import mlx.nn as nn
 
 from mtplx import nax_detect
 from mtplx.engine import builder as _engine_builder
-from mtplx.kernels import launch_cuts, rotated_rows
+from mtplx.kernels import launch_cuts, one_read_rows, rotated_rows
 from mtplx.kernels import moe_persistent_m27 as _m27
 from mtplx.kernels import qwen4_m4_stage3 as _stage3_k
 from mtplx.kernels.qwen4_stream_dtype import (
@@ -9474,6 +9474,8 @@ def install(
                         elif launch_cuts.bits_equal(want, got):
                             if m > 16:
                                 wide_fused_route_rows.add(m)
+                        elif m <= 16 and one_read_rows.library_repeats_reads() and _lut4_outputs_close(want, got, dtype) is None:
+                            pass  # An M1's library sums these rows one at a time, this kernel as every library does from M3 on.
                         else:
                             wide_fused_err = "bit mismatch"
 
