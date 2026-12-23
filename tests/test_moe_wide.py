@@ -53,11 +53,13 @@ def test_it_is_checked_once_for_each_kind_of_layer_and_never_again_for_a_width(m
     monkeypatch.setattr(mg, "_stream_dtype_of", lambda block: mx.bfloat16)
     monkeypatch.setattr(mg, "packing_of", lambda block: Packing(block.bits))
     checked = []
-    proofs = SimpleNamespace(decide=lambda cut, key, prove: checked.append(key) or ((True, None) if "8" not in key else (None, "wrong")))
+    proofs = SimpleNamespace(verdict=lambda cut, key, prove: checked.append(key) or ((True, None) if "8" not in key else (None, "wrong")))
     report = moe_wide.install(layers, proofs)
     assert len(checked) == 2 and report["from_rows"] == {8: 3} and report["declined"] == {"wrong": 2}
     assert [moe_wide.serves(layer.mlp, 8) for layer in layers] == [True, True, False, True, False]
     assert moe_wide._first_rows(layers[2].mlp) == 16
+    monkeypatch.setenv(launch_cuts.ENV, "a,-moe_wide")
+    assert moe_wide.install(layers, proofs)["declined"] == {"switched off": 5} and len(checked) == 2
 
 
 @pytest.mark.parametrize("streams, rows, wide", [(1, 16, False), (1, 17, False), (2, 8, True), (16, 16, True)])
