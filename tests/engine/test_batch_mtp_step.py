@@ -136,7 +136,7 @@ def test_copy_replay_decline_reuses_the_original_panel_and_proposals():
     assert done is None and resume == [panel]
     assert stages == {"ssd_gathers": 1, "ssd_copy_verify.input_shape": 1}
 
-    runner.programs = OrderedDict({((), 2, 0, 0, True, False, None, False): (None, verifier)})
+    runner.programs = OrderedDict({((), 2, 0, 0, True, False, None): (None, verifier)})
     runner.native = SimpleNamespace(batch_mtp_publish=Mock())
     runner._execute = Mock(return_value=(None,) * 4)
     runner._separate(None, geometry, context, [], [], (), ids, (), publish, resume)
@@ -308,7 +308,7 @@ def test_separate_and_partial_decline_attribute_cold_phases_cleanly():
     assert "ssd_draft_ns" not in stages and "ssd_pair_ns" not in stages
 
     # 2. _separate runs cold verify (verify_replay=0) -> populates sep_verify_ns, sep_cold_ns, cold_share_ns.
-    runner.programs = OrderedDict({((), 1, 0, 0, False, False, None, False): (draft_prog, verify_prog)})
+    runner.programs = OrderedDict({((), 1, 0, 0, False, False, None): (draft_prog, verify_prog)})
 
     def fake_exec(stage, _geom, _prog, _in, _d, _t, st):
         st["verify_replay"] = 0
