@@ -988,7 +988,7 @@ class _Runner:
         if streams < 2 or rows <= grouped.PIECE:
             return False
         return any(
-            grouped.serves_in_pieces(block, rows) and not grouped.checked(block, rows) and not moe_wide.serves(block, rows)
+            not grouped.checked(block, rows) and not moe_wide.serves(block, rows) and grouped.serves_in_pieces(block, rows)
             for block in (getattr(layer, "mlp", None) for layer in self.lm.model.layers)
         )
 
@@ -1020,8 +1020,9 @@ class _Runner:
 
         # MLX specializes the trace on actual input shapes. The wrapper does
         # not capture bank capacities. Metal still keys on the full geometry.
-        in_pieces = self._in_pieces(len(keys), len(keys) * (1 + depth))
-        trace_key = keys, depth, blocks, draft_blocks, copying, short, paged_spec, in_pieces
+        trace_key = keys, depth, blocks, draft_blocks, copying, short, paged_spec
+        if self._in_pieces(len(keys), len(keys) * (1 + depth)):
+            trace_key += ("in pieces",)
         program = self.programs.get(trace_key)
         if program is None:
             t_compile = time.perf_counter_ns()
