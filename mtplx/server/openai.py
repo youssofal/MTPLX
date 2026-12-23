@@ -46777,17 +46777,28 @@ def _session_keep_live_refs_for_request(
     )
 
 
+# Reading fewer tokens again costs no more than the copy.
+_SHORT_CHAT_PROMPT_TOKENS = 64
+
+
 def _commit_prompt_prefix_for_request(
     state: Any,
     *,
     prompt_ids: list[int],
     tools_active: bool,
     keyed_dense_vision: bool = False,
+    thinking_leaves_history: bool = False,
 ) -> bool:
     if tools_active:
         return True
     if not prompt_ids:
         return False
+    if thinking_leaves_history and len(prompt_ids) >= _SHORT_CHAT_PROMPT_TOKENS:
+        # The next turn is written without this answer's thinking, so it leaves
+        # the stored text where this prompt ends: only the prompt's own copy
+        # serves it. Under 512 tokens none was kept, and a short chat read
+        # itself from the first word again at every turn.
+        return True
     tier = getattr(state, "session_bank_cold_tier", None)
     if tier is not None and bool(getattr(tier, "enabled", False)):
         min_prefix_tokens = int(getattr(tier, "min_prefix_tokens", 512) or 512)
@@ -68852,6 +68863,8 @@ def create_app(state: ServerState) -> FastAPI:
                     and request_generation_mode == "mtp"
                     and getattr(vision_splice, "dense_mrope", None) is not None
                 ),
+                # Qwen4 writes its stored thinking back into the history.
+                thinking_leaves_history=bool(thinking_enabled) and not _is_qwen4_state(state),
             )
         )
         if session_source == "claude_code_auxiliary" and not read_only_force_answer_contract_active:
