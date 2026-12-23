@@ -341,10 +341,9 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
 
     Two or more streams that run together keep their rows in ``PagedBatchedQSACache``: each pays
     for the pages of its own length, pages they share are paid once, and the pool changes one
-    layer at a time. The draft head's layer is not in the pool. It is one rectangle, as long for
-    every drafting stream as the longest draft history. On top come the immutable pages of
-    ``CowPrefixStore``, one prefill handoff buffer and each lane's fixed recurrent state. A lone
-    stream keeps a bank of its own.
+    layer at a time. The draft head's layer has a pool of its own, for the draft history of each
+    drafting stream. On top come the immutable pages of ``CowPrefixStore``, one prefill handoff
+    buffer and each lane's fixed recurrent state. A lone stream keeps a bank of its own.
     """
 
     page_size_tokens: int = 256
@@ -454,7 +453,7 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
         return self.bytes_per_row * (self.layers - self.draft_layers) * pg // self.layers
 
     def _draft_rows(self, slots: list[Any]) -> int:
-        """Rows the draft head holds for a group: the bank it shares, and those of streams that run apart."""
+        """Rows the draft head holds for a group: the pool it shares, and those of streams that run apart."""
         merging, _, apart = self._partition_ar_sampler_slots(slots)
 
         def drafts(some: list[Any]) -> list[int]:
@@ -466,7 +465,8 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
         shared = drafts(merging)
         if self.ar_cutoff_batch is not None and len(merging) >= self.ar_cutoff_batch:
             shared = []
-        bank = len(shared) * qwen4_capacity_rows(max(shared, default=0))
+        pg = max(4, int(self.page_size_tokens))
+        bank = qwen4_paged_pool_cap(sum(-(-rows // pg) for rows in shared)) * pg if shared else 0
         return self.draft_layers * (bank + sum(drafts(apart)))
 
     def slot_reserved_bytes(self, slot: Any) -> int:
@@ -545,9 +545,9 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
             replacement = completion = live + store_pages * pg + -(-drain_rows // self.layers)
             fixed_lanes = len(slots)
         else:
-            # The paged pool (exact 64-page quantum incl. AR scratch) and the draft bank, a second
-            # copy of the one being replaced (a layer of the pool, or the draft bank), the
-            # CowPrefixStore's immutable pages and one active prefill/handoff buffer.
+            # The paged pool (exact 64-page quantum incl. AR scratch) and the draft head's, a second
+            # copy of the layer being replaced, the CowPrefixStore's immutable pages and one active
+            # prefill/handoff buffer.
             pool, draft = pool_cap_pages * pg, self._draft_rows(slots)
             held = (self.layers - self.draft_layers) * pool + draft  # in rows of one layer
             live = -(-held // self.layers)

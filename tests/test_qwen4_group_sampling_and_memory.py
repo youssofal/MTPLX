@@ -12,7 +12,7 @@ from test_v321_w2a3_native_ar_64lane import _build_live_cpu_driver_with_runner, 
 from test_w2_concurrency_scheduler import DeterministicV3Hooks
 
 from mtplx.batching import qwen4_mtp
-from mtplx.batching.admission import Qwen4BatchCapacity, qwen4_batch_rows
+from mtplx.batching.admission import Qwen4BatchCapacity
 from mtplx.batching.v3_scheduler import RequestPhase, V3ContinuousScheduler, V3RequestSpec, V3SchedulerConfig
 from mtplx.engine.contracts import StopReason
 from mtplx.models import qwen4_exp as q4
@@ -154,30 +154,30 @@ def _in_rows(capacity, price: int) -> float:
     return price * capacity.layers / capacity.bytes_per_row
 
 
-def _write_past_the_longest_draft_bucket(driver, slots) -> None:
-    """Every stream writes on until the draft bank has to grow, as the runner grows it."""
-    bank = driver._active_mtp_cache[0]
-    step = bank.keys.shape[2] - max(bank.offsets) + 1
+def _write_until_the_pools_grow(driver, slots) -> None:
+    """Every stream writes on until both pools have to grow, as the runner grows them."""
+    pools = (*driver._active_cache, *driver._active_mtp_cache)
+    step = max(p.page_size * (1 + (p.pool_cap - p._pool_used) // len(slots)) for p in pools)
     for slot in slots:
         slot.total_context_tokens += step
         slot.reserved_tokens = max(slot.reserved_tokens, -(-(slot.total_context_tokens + 4) // 1024) * 1024)
-    for entry in driver._active_cache:
-        entry.offsets = [o + step for o in entry.offsets]
-        entry.ensure_tail_pages_writable(4)
-    bank.offsets = [o + step for o in bank.offsets]
-    indexer = SimpleNamespace(ratio=4, block_topk=512, _extend_pooled_batched=lambda *_: None)
-    rows = qwen4_batch_rows(bank.max_offset + 4, max(s.reserved_tokens for s in slots))
-    qwen4_mtp._reserve(driver._active_mtp_cache, [SimpleNamespace(self_attn=SimpleNamespace(indexer=indexer))], rows)
+    caps = [p.pool_cap for p in pools]
+    for pool in pools:
+        for _ in range(-(-step // pool.page_size)):
+            pool.offsets = [o + pool.page_size for o in pool.offsets]
+            pool.ensure_tail_pages_writable(4)
+    assert all(p.pool_cap > cap for p, cap in zip(pools, caps))
 
 
-def test_one_long_agent_beside_seven_short_ones_is_charged_its_draft_bank() -> None:
-    # The draft head gives each of the eight as many rows as the long one needs: 983,040 rows
-    # for 126,370 tokens. Priced like pages they looked eight times smaller.
+def test_one_long_agent_beside_seven_short_ones_pays_for_its_draft_history_once() -> None:
+    # As one rectangle the draft head held 983,040 rows for 126,370 tokens: the length of the
+    # long agent for each of the eight. In a pool each of them holds what it wrote.
     driver, slots = _streams([122_800] + [510] * 7)
     capacity = _capacity(driver)
     joined = _rows_at_peak(driver, lambda: driver._sync_active_cohort(tuple(s.slot_id for s in slots)))
     assert joined <= _in_rows(capacity, capacity.peak(slots))
-    grown = _rows_at_peak(driver, lambda: _write_past_the_longest_draft_bucket(driver, slots))
+    assert driver._active_mtp_cache[0].pool_cap * 256 <= capacity._draft_rows(slots) <= 1.1 * 126_370
+    grown = _rows_at_peak(driver, lambda: _write_until_the_pools_grow(driver, slots))
     assert grown <= _in_rows(capacity, capacity.peak(slots)) <= 1.05 * grown
 
 
@@ -191,13 +191,11 @@ def test_four_long_agents_are_charged_what_they_take_and_no_more() -> None:
     ids = tuple(s.slot_id for s in slots)
     joined = _rows_at_peak(driver, lambda: driver._sync_active_cohort(ids))
     assert joined <= _in_rows(capacity, capacity.peak(slots))
-    # A chat past 128K keeps 8,192 tokens of draft history, so the bank is as long as the 111K one's.
-    bank = driver._active_mtp_cache[0]
-    assert bank.keys.shape[:3:2] == (4, 114_688)
-    assert capacity._draft_rows(slots) == 4 * 114_688
-    grown = _rows_at_peak(driver, lambda: _write_past_the_longest_draft_bucket(driver, slots))
+    # A chat past 128K keeps 8,192 tokens of draft history, the others all of theirs.
+    held = driver._active_mtp_cache[0].pool_cap * 256
+    assert held <= capacity._draft_rows(slots) <= 1.1 * (8_192 + 70_000 + 91_000 + 111_000)
+    grown = _rows_at_peak(driver, lambda: _write_until_the_pools_grow(driver, slots))
     assert grown <= _in_rows(capacity, capacity.peak(slots)) <= 1.05 * grown
-    del bank
     # Breaking the group up copies its rows once, one layer at a time.
     apart = _rows_at_peak(driver, lambda: driver._retain_cohort(ids[-1:], park=True))
     assert apart <= 1.05 * _in_rows(capacity, capacity.detach_peak(slots, slots)) <= 1.1 * apart
@@ -215,7 +213,7 @@ def test_a_group_out_of_room_takes_turns_instead_of_losing_an_answer() -> None:
     )
     slots = [
         sched.submit(V3RequestSpec(request_id=str(i), prompt_ids=[i] * n, max_tokens=4_000, verify_width=4))
-        for i, n in enumerate(WORKERS)
+        for i, n in enumerate((WORKERS[0] + 1_024, *WORKERS[1:]))  # their pages leave the pool a rest
     ]
     while not all(s.phase == RequestPhase.DECODE_READY for s in slots):
         sched.step()
