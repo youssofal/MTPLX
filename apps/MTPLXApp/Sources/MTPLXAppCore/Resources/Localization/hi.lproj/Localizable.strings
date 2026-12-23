@@ -1999,6 +1999,8 @@
 "Reconnecting (retry %lld of %lld)…" = "फिर से कनेक्ट हो रहा है (पुनः प्रयास %lld / %lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (स्वचालित पुनः प्रयास उपयोग हुए: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "इस Mac पर चलता है, पर लंबी चैट के लिए जगह कम रहती है। %.0f GB या अधिक आरामदायक है।";
+"Runs on this Mac by reading part of the model from the SSD, so answers come more slowly. %.0f GB holds all of it." = "यह इस Mac पर मॉडल का एक हिस्सा SSD से पढ़कर चलता है, इसलिए जवाब धीमे आते हैं। %.0f GB में पूरा मॉडल आ जाता है।";
+"Runs with part of the model on the SSD" = "मॉडल का एक हिस्सा SSD पर रखकर चलता है";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "लोड होने के लिए %.0f GB और आराम से चलने के लिए %.0f GB मेमोरी चाहिए।";
 "Faster drafter" = "तेज़ ड्राफ़्टर";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "एक वैकल्पिक ऐड-ऑन जो इसे देने वाले मॉडलों पर पूरे ब्लॉक ड्राफ़्ट करता है। केवल ड्राफ़्टर डाउनलोड होता है; मॉडल दोबारा डाउनलोड नहीं होता।";

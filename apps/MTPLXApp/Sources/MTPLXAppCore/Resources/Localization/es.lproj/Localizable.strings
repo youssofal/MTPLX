@@ -1999,6 +1999,8 @@
 "Reconnecting (retry %lld of %lld)…" = "Reconectando (reintento %lld de %lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (reintentos automáticos usados: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Funciona en este Mac con poco margen para chats largos. Con %.0f GB o más va holgado.";
+"Runs on this Mac by reading part of the model from the SSD, so answers come more slowly. %.0f GB holds all of it." = "Funciona en este Mac leyendo parte del modelo desde el SSD, así que las respuestas llegan más despacio. Con %.0f GB cabe entero.";
+"Runs with part of the model on the SSD" = "Funciona con parte del modelo en el SSD";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Necesita %.0f GB de memoria para cargarse y %.0f GB para funcionar con holgura.";
 "Faster drafter" = "Borrador más rápido";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Un complemento opcional que adelanta bloques enteros en los modelos que lo ofrecen. Solo descarga el borrador; el modelo no se vuelve a descargar.";

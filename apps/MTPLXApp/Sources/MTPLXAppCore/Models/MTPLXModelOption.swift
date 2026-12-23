@@ -174,6 +174,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// while `peakMemoryGiB` stays the figure the pack's card states.
     /// Mirrors CatalogModel.ssd_resident_memory_gib.
     public var ssdResidentMemoryGiB: Double?
+    /// Macs that run the pack with part of its experts on the SSD, by memory
+    /// in GB: from the smallest that can up to the first that holds all of it.
+    /// nil when the pack has no streamed form. The engine decides the same way
+    /// (`nano_placement` in mtplx/memory_plan.py). Mirrors
+    /// CatalogModel.streamed_ram_gib.
+    public var streamedMemoryGiB: Range<Double>?
     /// Which Mac tiers the model is recommended for. Drives the green
     /// "Recommended for your Mac" badge on the model-pick step. M1/M2
     /// Speed → FP16 routing happens in `ModelPickStep`, not here.
@@ -202,6 +208,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         sizeBytes: Int64 = 0,
         peakMemoryGiB: Double = 0,
         ssdResidentMemoryGiB: Double? = nil,
+        streamedMemoryGiB: Range<Double>? = nil,
         recommendedFor: [ChipTier] = [],
         arOnly: Bool = false,
         catalogDenseShape: [Int]? = nil,
@@ -222,6 +229,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         self.sizeBytes = sizeBytes
         self.peakMemoryGiB = peakMemoryGiB
         self.ssdResidentMemoryGiB = ssdResidentMemoryGiB
+        self.streamedMemoryGiB = streamedMemoryGiB
         self.recommendedFor = recommendedFor
         self.arOnly = arOnly
         self.catalogDenseShape = catalogDenseShape
@@ -243,6 +251,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         sizeBytes: Int64 = 0,
         peakMemoryGiB: Double = 0,
         ssdResidentMemoryGiB: Double? = nil,
+        streamedMemoryGiB: Range<Double>? = nil,
         recommendedFor: [ChipTier] = [],
         arOnly: Bool = false,
         catalogDenseShape: [Int]? = nil,
@@ -263,6 +272,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             sizeBytes: sizeBytes,
             peakMemoryGiB: peakMemoryGiB,
             ssdResidentMemoryGiB: ssdResidentMemoryGiB,
+            streamedMemoryGiB: streamedMemoryGiB,
             recommendedFor: recommendedFor,
             arOnly: arOnly,
             catalogDenseShape: catalogDenseShape,
@@ -283,12 +293,13 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         isOnDisconnectedDrive = true
     }
 
-    /// The least unified memory the pack loads in: its SSD-streamed peak when
-    /// it has one, else its peak. The recommendation filter and the model
+    /// The least unified memory the pack loads in: the smallest Mac that runs
+    /// it with experts on the SSD, else its peak with the n-gram table on the
+    /// SSD, else its peak. The recommendation filter and the model
     /// card's fit both read this one figure, so a card that is offered is a
     /// card that loads. Mirrors CatalogModel.effective_resident_memory_gib.
     public var effectiveResidentMemoryGiB: Double {
-        ssdResidentMemoryGiB ?? peakMemoryGiB
+        streamedMemoryGiB?.lowerBound ?? ssdResidentMemoryGiB ?? peakMemoryGiB
     }
 
     /// Resolves only app-authored catalog text. Arbitrary details supplied by
@@ -310,6 +321,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         case sizeBytes
         case peakMemoryGiB
         case ssdResidentMemoryGiB
+        case streamedMemoryGiB
         case recommendedFor
         case arOnly
         case catalogDenseShape
@@ -334,6 +346,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         sizeBytes = try container.decodeIfPresent(Int64.self, forKey: .sizeBytes) ?? 0
         peakMemoryGiB = try container.decodeIfPresent(Double.self, forKey: .peakMemoryGiB) ?? 0
         ssdResidentMemoryGiB = try container.decodeIfPresent(Double.self, forKey: .ssdResidentMemoryGiB)
+        streamedMemoryGiB = try container.decodeIfPresent(Range<Double>.self, forKey: .streamedMemoryGiB)
         recommendedFor = try container.decodeIfPresent([ChipTier].self, forKey: .recommendedFor) ?? []
         arOnly = try container.decodeIfPresent(Bool.self, forKey: .arOnly) ?? false
         let decodedID = id
@@ -3039,6 +3052,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 56_500_000_000,
             peakMemoryGiB: 56.0,
+            streamedMemoryGiB: 36..<96,
             recommendedFor: [.modernApple],
             supportsVision: true,
             mtpDepth: 3,
@@ -3066,6 +3080,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 59_300_000_000,
             peakMemoryGiB: 60.0,
+            streamedMemoryGiB: 36..<96,
             recommendedFor: [.modernApple],
             supportsVision: true,
             mtpDepth: 3,
@@ -3095,6 +3110,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 63_329_304_222,
             peakMemoryGiB: 66.0,
+            streamedMemoryGiB: 48..<96,
             recommendedFor: [.modernApple],
             supportsVision: true,
             mtpDepth: 3,
@@ -3120,6 +3136,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 56_500_000_000,
             peakMemoryGiB: 56.0,
+            streamedMemoryGiB: 36..<96,
             recommendedFor: [.legacyApple],
             supportsVision: true,
             mtpDepth: 3,
@@ -3145,6 +3162,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 59_300_000_000,
             peakMemoryGiB: 60.0,
+            streamedMemoryGiB: 36..<96,
             recommendedFor: [.legacyApple],
             supportsVision: true,
             mtpDepth: 3,
@@ -3170,6 +3188,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 63_329_304_222,
             peakMemoryGiB: 66.0,
+            streamedMemoryGiB: 48..<96,
             recommendedFor: [.legacyApple],
             supportsVision: true,
             mtpDepth: 3,
