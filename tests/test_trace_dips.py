@@ -14,7 +14,7 @@ class TraceDips(TestCase):
                                drf=[drafts], acc=[drafts], lookup_rounds=2 * t, draft_native_rounds=drafts,
                                verify_native_rounds=rounds, native_program_launches=3 * rounds))
             events.append(dict(ev="mem", ts=t + 1, active=[{"rid": "a"}], active_count=1 if t < 20 else 2,
-                               package_w=20, gpu_freq_mhz=900, thermal="moderate"))
+                               package_w=20, cpu_power_w=3, own_cpu_w=.6, gpu_freq_mhz=900, thermal="moderate"))
             events.append(dict(ev="mem", ts=t + 1, active=[{"rid": "b"}], package_w=99, gpu_freq_mhz=10))
         result = analyze_dips({"request_id": "a", "joules_per_token": 99}, events)
         w, = result["windows"]
@@ -26,7 +26,10 @@ class TraceDips(TestCase):
         self.assertEqual((a["gpu_freq_mhz"], a["package_joules_per_token"]), (900, .5))
         self.assertTrue(b["shared"])
         self.assertNotIn("package_joules_per_token", b)
-        self.assertIn("Verification took longer", format_dips(result))
+        text = format_dips(result)
+        self.assertIn("Verification took longer", text)
+        self.assertIn("3.0 CPU W  0.6 MTPLX server W", text)
+        self.assertIn("not all other programs", text)
 
     def test_sparse_legacy_counters_and_phase_boundary(self):
         events = []
