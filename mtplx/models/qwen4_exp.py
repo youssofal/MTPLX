@@ -38,6 +38,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import inspect
+import itertools
 import json
 import math
 import os
@@ -7769,6 +7770,9 @@ class BatchedQSACache:
         return total
 
 
+_HELD_SINCE = itertools.count()
+
+
 class _HeldKV(QSAKVCache):
     """The length of a held chat. Asking for its keys or values brings the rows home."""
 
@@ -7805,6 +7809,7 @@ class HeldQSACache(QSACache):
         self.kv, self._pids, self._pool = _HeldKV(self, rows), tuple(pids), pool
         for pid in self._pids:
             pool._page_refcounts[pid] += 1
+        self._since = next(_HELD_SINCE)
         pool._held.add(self)
 
     def lend_to(self, other: QSACache) -> None:
@@ -8123,6 +8128,25 @@ class PagedBatchedQSACache(BatchedQSACache):
             for pid in self._given_back.popleft():
                 self._release_page_ref(pid)
 
+    def _make_room(self, pages: int, joining: Sequence[Any] = ()) -> None:
+        """Free ``pages`` without moving the pool, if chats that left can free them: they get rows of their
+        own, the longest gone first. That copies one chat, and a larger pool copies everybody."""
+
+        self._take_back_pages()
+        gone = sorted((c for c in list(self._held) if not any(c is j for j in joining)), key=lambda c: c._since)
+        refs: dict[int, int] = {}
+        for chat in gone:
+            for pid in chat._pids:
+                refs[pid] = refs.get(pid, 0) + 1
+        free = len(self._free_pages) + self._pool_cap - self._pool_used
+        if free >= pages or free + sum(self._page_refcounts[pid] == n for pid, n in refs.items()) < pages:
+            return
+        for chat in gone:
+            chat.bring_home()
+            self._take_back_pages()
+            if len(self._free_pages) + self._pool_cap - self._pool_used >= pages:
+                return
+
     def retire(self) -> None:
         """Nobody writes here any more. The pool stays the home of the chats that left it while they fill
         most of it, and the next group that one of them joins gets it back."""
@@ -8248,6 +8272,8 @@ class PagedBatchedQSACache(BatchedQSACache):
                 if self._page_immutable[pid1] or self._page_refcounts[pid1] > 1:
                     new_pages += 1
 
+        if new_pages > len(self._free_pages) + self._pool_cap - self._pool_used:
+            self._make_room(new_pages)
         extra_beyond_free = max(0, new_pages - len(self._free_pages))
         needed_pool = max(1, self._pool_used + extra_beyond_free)
         if bucket_pool:
@@ -8760,6 +8786,10 @@ class PagedBatchedQSACache(BatchedQSACache):
                     break
             total_s = (off_s + pg - 1) // pg if off_s > 0 else 1
             needed_pages += max(0, total_s - n_shared)
+        if needed_pages > out._pool_cap and out._held:
+            live = out._pool_used - len(out._free_pages)
+            out._make_room(needed_pages - live, caches)
+            needed_pages += out._pool_used - len(out._free_pages) - live
         if needed_pages > out._pool_cap and previous == 0 and existing is not None and not any(c in out._held for c in caches):
             # No room in a pool that only departed chats live in: moving it would cost more than a new one.
             existing._take_over_held(out)

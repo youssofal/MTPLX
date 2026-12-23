@@ -165,6 +165,23 @@ def test_the_pool_moves_once_for_all_the_agents_that_were_let_in(driver, cost) -
     assert driver._active_cache[0].pool_cap == qwen4_paged_pool_cap(4 * 36 + 55 + 128) == 384
 
 
+def test_a_newcomer_takes_the_place_of_a_chat_that_left_instead_of_moving_the_pool(driver, cost) -> None:
+    for sid in (1, 2, 3, 4):
+        driver.arrive(sid, 4000)
+    driver._sync_active_cohort((1, 2, 3, 4))
+    driver._retain_cohort((1, 3, 4), park=True)
+    buffer, cap = driver._active_cache[0].k_pages.shape, driver._active_cache[0].pool_cap
+    driver.arrive(5, 4000)
+    cost.waits = 0
+    driver._sync_active_cohort((1, 3, 4, 5))
+    # One wait a layer for the chat that left, and nobody who writes is copied.
+    assert cap == 64 == driver._active_cache[0].pool_cap and driver._active_cache[0].k_pages.shape == buffer
+    assert cost.waits == 2 and type(driver._slot_single_caches[2][0]) is q4.QSACache
+    assert _same(driver._slot_single_caches[2][0], _bank(4000, 20))
+    for at, sid in enumerate((1, 3, 4, 5)):
+        assert _same(driver._active_cache[0].extract_slot(at), _bank(4000, 10 * sid))
+
+
 def test_one_ends_as_another_joins(driver, cost) -> None:
     for sid in (1, 2, 3):
         driver.arrive(sid, 600)
