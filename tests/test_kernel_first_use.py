@@ -140,6 +140,9 @@ def test_identity_tracks_content_versions_and_gpu_overrides(tmp_path, monkeypatc
     monkeypatch.setenv("MLX_METAL_GPU_ARCH", "test-architecture")
     assert ProofCache.for_pack(pack).identity != prior
     monkeypatch.delenv("MLX_METAL_GPU_ARCH")
+    monkeypatch.setenv("MTPLX_OLDER_GPU_KERNELS", "0")  # a race against kernels that are now off
+    assert ProofCache.for_pack(pack).identity != prior
+    monkeypatch.delenv("MTPLX_OLDER_GPU_KERNELS")
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "0" if prior["rehearsal"] else "1")
     assert ProofCache.for_pack(pack).identity != prior
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1" if prior["rehearsal"] else "0")

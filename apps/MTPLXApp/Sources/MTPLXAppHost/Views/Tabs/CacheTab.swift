@@ -241,7 +241,7 @@ struct CacheTab: View {
                 .labelStyle(.titleAndIcon)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Text(Format.relative(from: session.ageSeconds))
+            AgeLabel(since: session.lastAccessS)
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .frame(width: 64, alignment: .trailing)

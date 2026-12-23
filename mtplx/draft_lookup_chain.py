@@ -26,6 +26,8 @@ import os
 import threading
 from typing import Any, Sequence
 
+import numpy as np
+
 #: Fixed 4-gram order for O(1) rolling hash lookups.
 NGRAM_ORDER: int = 4
 
@@ -203,6 +205,47 @@ class _BoundedHashTable:
         return entries * 128 + total_positions * 36
 
 
+class _PromptGrams:
+    """The prompt's 4-grams sorted by hash: built in one pass, read by binary search.
+
+    It gives the places the table above would after the same tokens, and also the
+    old ones that table drops once a long prompt has filled it.
+    """
+
+    __slots__ = ("max_positions", "_keys", "_ends")
+
+    evictions = 0
+
+    def __init__(self, tokens: Sequence[int], max_positions: int) -> None:
+        self.max_positions = max(1, int(max_positions))
+        t, u = np.array(tokens, dtype=np.uint64), np.uint64
+        if len(t) < NGRAM_ORDER:
+            t = t[:0]
+            self._keys = self._ends = t
+            return
+        x0, x1 = t[:-3] * u(_PRIME0), t[1:-2] * u(_PRIME1)
+        x2, x3 = t[2:-1] * u(_PRIME2), t[3:] * u(_PRIME3)
+        # ``rolling_hash_4gram`` over all of them at once.
+        h = x0 ^ (x1 << u(13) | x1 >> u(51)) ^ (x2 << u(29) | x2 >> u(35)) ^ (x3 << u(47) | x3 >> u(17))
+        h ^= h >> u(33)
+        h *= u(_ROLL_BASE)
+        h ^= h >> u(29)
+        order = np.argsort(h, kind="stable")
+        self._keys, self._ends = h[order], (order + NGRAM_ORDER).astype(np.int32)
+
+    def __len__(self) -> int:
+        return int(np.count_nonzero(self._keys[1:] != self._keys[:-1])) + bool(len(self._keys))
+
+    def get(self, key: int) -> list[int] | None:
+        """The newest places that end in this 4-gram, oldest first."""
+        last = int(np.searchsorted(self._keys, np.uint64(key), side="right"))
+        first = max(last - self.max_positions, int(np.searchsorted(self._keys[:last], np.uint64(key))))
+        return self._ends[first:last].tolist() or None
+
+    def memory_bytes_estimate(self) -> int:
+        return int(self._keys.nbytes + self._ends.nbytes)
+
+
 class LookupChainSlot:
     """Per-session isolated 4-gram prompt & self-copy lookup chain.
 
@@ -232,7 +275,7 @@ class LookupChainSlot:
 
         self._prompt_tokens: list[int] = []
         self._gen_tokens: list[int] = []
-        self._prompt_table = _BoundedHashTable(max_entries, max_positions_per_key)
+        self._prompt_table = _PromptGrams((), max_positions_per_key)
         self._self_table = _BoundedHashTable(max_entries, max_positions_per_key)
         # Journal of (end_pos, hash_key) for generated tokens (end_pos > prompt_len).
         self._self_journal: list[tuple[int, int]] = []
@@ -271,24 +314,18 @@ class LookupChainSlot:
     def reset(self) -> None:
         self._prompt_tokens.clear()
         self._gen_tokens.clear()
-        self._prompt_table.clear()
+        self._prompt_table = _PromptGrams((), self._prompt_table.max_positions)
         self._self_table.clear()
         self._self_journal.clear()
         self._window.reset()
 
     def seed_prompt(self, prompt_ids: Sequence[int]) -> int:
-        """Index prompt tokens once in O(len(prompt_ids)) with bounded memory."""
+        """Index the prompt once, before the first token."""
         self.reset()
         self._prompt_tokens = [int(t) for t in prompt_ids]
-        p_len = len(self._prompt_tokens)
-        win = self._window
-        table = self._prompt_table
-        for idx, tok in enumerate(self._prompt_tokens):
-            key = win.push(tok)
-            if key is not None:
-                # Continuation starts immediately after index `idx`, i.e. at `idx + 1`.
-                table.add(key, idx + 1)
-        return p_len
+        self._prompt_table = _PromptGrams(self._prompt_tokens, self._prompt_table.max_positions)
+        self._window.sync_tail(self.token_at, len(self._prompt_tokens))
+        return len(self._prompt_tokens)
 
     def append_committed(self, tokens: Sequence[int] | int) -> int:
         """Append committed generated token(s) and index newly formed 4-grams in O(k)."""

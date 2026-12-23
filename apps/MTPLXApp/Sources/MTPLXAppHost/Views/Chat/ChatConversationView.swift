@@ -1217,6 +1217,7 @@ struct ChatStartupStatusView: View {
     }
 
     let state: State
+    @EnvironmentObject private var router: AppRouter
 
     var body: some View {
         VStack(spacing: 12) {
@@ -1241,6 +1242,12 @@ struct ChatStartupStatusView: View {
                 .multilineTextAlignment(.center)
                 .textSelection(.enabled)
                 .frame(maxWidth: 420)
+            if state.isFailure {
+                // The sentence above is the short of it; the engine's own
+                // words are one press away.
+                Button(tr("Open Logs…")) { router.presentLogs() }
+                    .controlSize(.small)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .center)
         .padding(.vertical, 40)

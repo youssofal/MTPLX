@@ -315,6 +315,31 @@ def test_a_conversation_the_mac_cannot_hold_asks_claude_code_to_compact(served, 
     assert error["message"].startswith("prompt is too long: 212345 tokens") is (status == 400)
 
 
+@pytest.mark.parametrize(
+    ("reason", "status"), [("exceeds_total_budget", 400), ("zero_admission_budget", 400), ("live_memory_pressure", 507)]
+)
+def test_a_chat_too_long_for_the_group_asks_claude_code_to_compact_too(served, monkeypatch, reason, status):
+    """While another agent writes, the group scheduler refuses instead of the admission."""
+    from mtplx.batching.v3_scheduler import V3AdmissionRefusalError
+
+    client, *_ = served
+    refusal = V3AdmissionRefusalError(reason, {"required_bytes": 9 << 30, "remaining_budget_bytes": 8 << 30})
+
+    def refuse(*_args, **_kwargs):
+        raise oa._group_admission_refusal(refusal, 212_345)
+
+    monkeypatch.setattr(oa, "_run_generation_dispatched", refuse)
+    window = ClaudeCode(client)
+    window.say("Go on.")
+    response = client.post(
+        "/v1/messages", headers=window.headers("main"), json=window.body(window.wire(), stream=False)
+    )
+    assert response.status_code == status
+    message = response.json()["error"]["message"]
+    assert "needs 9.0 GiB" in message and "{" not in message
+    assert message.startswith("prompt is too long: 212345 tokens") is (status == 400)
+
+
 def _held(monkeypatch, seconds: float) -> None:
     """The turn waits ``seconds`` for the save of the turn before it."""
     monkeypatch.setattr(oa, "ANTHROPIC_STREAM_OPENS_AFTER_S", 0.05)
@@ -343,6 +368,34 @@ def test_a_turn_held_behind_other_work_opens_its_stream(served, monkeypatch):
     # Ticks Claude Code counts as life, then the answer as if nothing had happened.
     assert thinking[:3] == ["", "", ""] and "".join(thinking) == "All green."
     assert [block["type"] for block in window.turn()] == ["thinking", "text"]
+
+
+@pytest.mark.parametrize("opening", ["Write it.</think>I write the file.", "Write it.</think>", "</think>"])
+def test_a_long_file_is_not_written_in_silence(served, monkeypatch, opening):
+    """A tool call goes out once it is complete and checked. Claude Code must
+    hear something before that, or it hangs up and asks for the file again."""
+    client, *_ = served
+    file = "total = total + 1\n" * 120
+    calls = _call("Bash", command="ls", description="Look") + _call("Edit", file_path="/p/a.py", old_string="a", new_string=file)
+    answer = _make_stub_generation([], lambda *_: opening + calls)
+
+    def slowly(state, prompt, *, token_callback, **kwargs):
+        def in_pieces(ids):
+            for at in range(0, len(ids), 24):
+                token_callback(ids[at : at + 24])
+                time.sleep(0.01)
+
+        return answer(state, prompt, token_callback=in_pieces, **kwargs)
+
+    monkeypatch.setattr(oa, "_run_generation", slowly)
+    monkeypatch.setattr(oa, "SSE_KEEPALIVE_DEFAULT_INTERVAL_S", 0.05)
+    window = ClaudeCode(client)
+    window.say("Write the file.")
+    deltas = [event["delta"] for event in _events(window, client) if event["type"] == "content_block_delta"]
+    ticks = [delta for delta in deltas if not (delta.get("text") or delta.get("thinking") or delta.get("partial_json"))]
+    assert len(ticks) >= 3, deltas[:5]
+    written = window.turn()[-1]
+    assert (written["name"], written["input"]["new_string"]) == ("Edit", file)
 
 
 def test_a_refusal_after_the_stream_opened_is_an_error_event(served, monkeypatch):

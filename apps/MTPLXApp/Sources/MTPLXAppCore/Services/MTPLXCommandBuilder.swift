@@ -403,9 +403,12 @@ public struct MTPLXCommandBuilder: Sendable {
         if configuration.enableThermalPolling {
             arguments.append("--enable-thermal-poll")
         }
-        // A saved Max (or legacy Overdrive) on a Mac without fans starts as Default:
-        // with `--require-max-fans` the serve wrapper would refuse to load
-        // the model over a fan ramp that can never be verified.
+        // A saved Max (or legacy Overdrive) on a Mac without fans starts as Default.
+        // The app never sends `--require-max-fans`: with the fan helper
+        // missing or out of permission the engine would refuse to load the
+        // model. Without the flag it loads, leaves the fans to macOS and
+        // reports Default, which the store says in plain words
+        // (`fanModeApplyNotice`). The flag stays for people who type it.
         let resolvedFanMode = (MTPLXFanMode.namesRetiredOverdriveTier(configuration.fanMode)
             || configuration.overdriveMode.isEnabled)
             ? MTPLXFanMode.max
@@ -413,9 +416,6 @@ public struct MTPLXCommandBuilder: Sendable {
         let fanMode = resolvedFanMode
             .launchable(fanless: MTPLXFanHardware.isFanless(environment: self.environment))
         arguments.append(contentsOf: ["--fan-mode", fanMode.rawValue])
-        if Self.fanModePinsMaxFans(fanMode) {
-            arguments.append("--require-max-fans")
-        }
         if let launchID, !launchID.isEmpty {
             arguments.append(contentsOf: ["--app-launch-id", launchID])
         }
@@ -989,9 +989,9 @@ extension MTPLXCommandBuilder {
         }
     }
 
-    /// Whether a fan mode holds the fans at verified max: the launch then
-    /// requires the ramp (`--require-max-fans`) and Stop has fans to hand
-    /// back. One predicate for the launch argv and the store's fan state.
+    /// Whether a fan mode holds the fans at verified max: the start then
+    /// waits for the ramp and Stop has fans to hand back. One predicate
+    /// for the launch and the store's fan state.
     static func fanModePinsMaxFans(_ mode: MTPLXFanMode) -> Bool {
         mode == .max || mode == .overdrive
     }

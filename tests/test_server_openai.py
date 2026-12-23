@@ -1885,6 +1885,22 @@ def test_long_prompt_commits_prompt_prefix_when_ssd_cache_is_enabled():
     )
 
 
+@pytest.mark.parametrize("cold_tier", [None, SimpleNamespace(enabled=True, min_prefix_tokens=512)])
+def test_a_short_chat_keeps_its_prompt_when_the_thinking_leaves_the_history(cold_tier):
+    """Mistral 5 Nano in the app: the second and third turn of a chat, 290 and
+    550 tokens long, found nothing to resume from and read themselves again."""
+
+    keeps = lambda tokens, leaves: openai._commit_prompt_prefix_for_request(
+        SimpleNamespace(session_bank_cold_tier=cold_tier),
+        prompt_ids=list(range(tokens)),
+        tools_active=False,
+        thinking_leaves_history=leaves,
+    )
+    assert keeps(290, True)
+    assert not keeps(290, False), "a turn that goes on from the whole answer needs no copy"
+    assert not keeps(32, True), "32 tokens are read again faster than they are copied"
+
+
 def test_one_copy_plain_chat_commits_its_prompt_without_the_ssd_cache(monkeypatch):
     """#291 with --ssd-session-cache off: a client that sends the answer back
     without its reasoning diverges where the assistant turn starts, so the

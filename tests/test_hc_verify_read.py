@@ -697,8 +697,9 @@ def test_quantized_mixers_keep_the_stock_chain():
 @pytest.mark.parametrize(
     "architecture, served",
     [
-        ("applegpu_g13g", False),  # M1: tiled GEMM parent
-        ("applegpu_g14s", False),  # M2 Max: tiled GEMM parent
+        ("applegpu_g13g", True),  # M1: the products of hc_read_older_gpus
+        ("applegpu_g14s", True),  # M2 Max
+        ("applegpu_g13d", False),  # M1 Ultra: not measured
         ("applegpu_g15s", True),  # M3 Max
         ("applegpu_g16s", True),  # M4 Max, and the M1-M4 rehearsal string
         ("applegpu_g17s", True),  # M5 Max
@@ -710,18 +711,26 @@ def test_quantized_mixers_keep_the_stock_chain():
         ("mystery", False),
     ],
 )
-def test_the_device_route_follows_the_library_wide_gemv(architecture, served):
+def test_which_gpus_get_the_read(architecture, served, monkeypatch):
+    monkeypatch.delenv("MTPLX_OLDER_GPU_KERNELS", raising=False)
     assert hc_verify_read.device_route(architecture)[0] is served
 
 
-@pytest.mark.parametrize("architecture", ["applegpu_g13g", "applegpu_g14s", "applegpu_g13d",
-                                           "applegpu_g14d", "applegpu_g15d", "applegpu_g16d"])
-def test_explicit_read_keeps_unqualified_compiler_and_dual_die_fences(architecture, monkeypatch):
+@pytest.mark.parametrize("architecture", ["applegpu_g13d", "applegpu_g14d", "applegpu_g15d", "applegpu_g16d"])
+def test_explicit_read_keeps_the_dual_die_fences(architecture, monkeypatch):
     monkeypatch.setenv(hc_verify_read.ENV, "1")
+    monkeypatch.delenv("MTPLX_OLDER_GPU_KERNELS", raising=False)
     assert not hc_verify_read.device_route(architecture)[0]
 
 
-@pytest.mark.parametrize("architecture", ["applegpu_g15d", "applegpu_g18p", "applegpu_g14s", "mystery", None])
+@pytest.mark.parametrize("switch, served", [("0", "g17s"), ("1", "g13s g14g g17s"), ("ultra", "g13d g13s g14d g14g g17s")])
+def test_the_owners_switch_moves_m1_and_m2_only(switch, served, monkeypatch):
+    monkeypatch.setenv("MTPLX_OLDER_GPU_KERNELS", switch)
+    gpus = ("g13d", "g13s", "g14d", "g14g", "g15d", "g17s")
+    assert " ".join(gpu for gpu in gpus if hc_verify_read.device_route(f"applegpu_{gpu}")[0]) == served
+
+
+@pytest.mark.parametrize("architecture", ["applegpu_g15d", "applegpu_g18p", "applegpu_g14d", "mystery", None])
 def test_a_refused_route_leaves_the_suffix_to_install(architecture):
     # install() prints every reason with "; the stock chain serves" appended.
     ok, why = hc_verify_read.device_route(architecture)

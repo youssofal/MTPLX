@@ -48,3 +48,18 @@ def test_a_long_answer_grows_by_whole_steps_and_keeps_its_rows():
     chat.demote_tensor_offset()
     assert chat.capacity == 4 * STEP and chat.offset == chat.idx_offset == 3 * STEP + 5
     assert all(mx.all(a[:, :22, :] == 1).item() for a in chat.state)
+
+
+@pytest.mark.parametrize("tokens", [300, 2100, STEP + 7])
+def test_a_saved_chat_holds_its_own_rows_and_no_spare_ones(tokens):
+    chat = _promote(tokens)
+    before = [mx.array(a[:, :tokens, :]) for a in chat.state_leaves[:2]]
+    mx.eval(before)
+    chat.demote_tensor_offset(compact=True)
+    saved = [a[...] for a in chat.state]  # how the session bank keeps a chat
+    assert (chat.offset, chat.idx_offset, chat.capacity) == (tokens, tokens, tokens)
+    assert all(mx.array_equal(a, b).item() for a, b in zip(saved, before))
+    del before, chat
+    held = mx.get_active_memory()
+    del saved
+    assert held - mx.get_active_memory() < tokens * (528 + 132) + 65536

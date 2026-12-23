@@ -1953,8 +1953,12 @@ class NemoChonkDSACache:
         self._tensor_offset_mode = True
         self._offset_arr = mx.array(self._offset, dtype=mx.int32)
 
-    def demote_tensor_offset(self) -> None:
-        """Restore standard Python-integer offset mode for session-bank / eager handback."""
+    def demote_tensor_offset(self, *, compact: bool = False) -> None:
+        """Restore standard Python-integer offset mode for session-bank / eager handback.
+
+        ``compact`` copies the live rows out of the larger buffer. A saved chat holds a view
+        of them, a view holds every spare row too, and the session bank counts neither.
+        """
         if self._offset_arr is not None:
             try:
                 val = int(self._offset_arr.item())
@@ -1965,6 +1969,9 @@ class NemoChonkDSACache:
                 pass
         self._offset_arr = None
         self._tensor_offset_mode = False
+        if compact and 0 < self._offset < self.capacity:
+            self.state = [mx.asarray(leaf, copy=True) for leaf in self.state]
+            mx.eval(*self.state)
 
     @property
     def state_leaves(self) -> list[mx.array]:

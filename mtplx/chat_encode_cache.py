@@ -23,9 +23,13 @@ import itertools
 import json
 import os
 import threading
+import weakref
 from array import array
 from collections import OrderedDict
 from typing import Any, Callable
+
+from mtplx.token_ids import TokenList
+from mtplx.token_prefix import common_prefix_len
 
 
 def _env_flag_on(name: str, default: str = "on") -> bool:
@@ -140,7 +144,7 @@ class ChatSegmentEncodeMemo:
     """
 
     DEFAULT_MAX_TOKENS = 1 << 22
-    MAX_ENTRIES = 4096
+    MAX_ENTRIES = 1 << 16
 
     def __init__(self, max_tokens: int | None = None) -> None:
         if max_tokens is None:
@@ -253,3 +257,138 @@ def remembering(encode: Callable[[str], list[int]]) -> Callable[[str], list[int]
         return ids
 
     return encode_piece
+
+
+class PieceMemo:
+    """Token ids of prompts written as pieces, with the start they share copied.
+
+    A chat encoder writes its prompt as a list of pieces: the id of a control
+    token, or a text that is tokenized on its own. The prompt's ids are its
+    pieces' ids one after another, so the leading pieces a prompt shares with
+    a recent one give the same ids, and one slice copies them. Agent clients
+    send the whole conversation every turn and only its end is new: at 120K
+    tokens this takes the encode from 12 ms to under 2. The pieces themselves
+    are compared, so a conversation can never receive another's ids.
+
+    ``encode`` must depend on the text alone: a tokenizer that never changes
+    once built.
+    """
+
+    # Of all the prompts kept: four conversations of 200K tokens, each with
+    # the client's rendering and the one put back on the model's own tokens.
+    MAX_TOKENS = 1 << 21
+    MAX_PROMPTS = 16
+    # The end of a prompt that its next turn rewrites: the open answer.
+    _OPEN_END = 8
+
+    def __init__(self, encode: Callable[[str], list[int]]) -> None:
+        self._encode = encode
+        self._lock = threading.Lock()
+        # (pieces, ids, where each piece's ids start), oldest first.
+        self._recent: list[tuple[list[int | str], list[int], list[int]]] = []
+        _PIECE_MEMOS.add(self)
+
+    def encode(self, pieces: list[int | str]) -> tuple[list[int], list[int]]:
+        """The ids, and for every piece where its ids start (one more: the end)."""
+
+        with self._lock:
+            recent = list(self._recent)
+        shared, source = 0, None
+        for entry in reversed(recent):
+            run = common_prefix_len(entry[0], pieces)
+            if run > shared:
+                shared, source = run, entry
+        if source is None:
+            ids, starts = [], [0]
+        else:
+            starts = source[2][: shared + 1]
+            ids = source[1][: starts[-1]]
+        for piece in pieces[shared:]:
+            if isinstance(piece, str):
+                ids += self._encode(piece)
+            else:
+                ids.append(piece)
+            starts.append(len(ids))
+        entry = (pieces, ids, starts)
+        with self._lock:
+            if source is not None and shared >= len(source[0]) - self._OPEN_END:
+                # The same conversation, one turn on.
+                self._recent = [kept for kept in self._recent if kept is not source]
+            self._recent.append(entry)
+            while len(self._recent) > self.MAX_PROMPTS or (
+                len(self._recent) > 1
+                and sum(len(kept[1]) for kept in self._recent) > self.MAX_TOKENS
+            ):
+                self._recent.pop(0)
+        return TokenList(ids), starts
+
+    def clear(self) -> int:
+        with self._lock:
+            cleared = len(self._recent)
+            self._recent = []
+            return cleared
+
+
+class TurnTextMemo:
+    """The text of a conversation's ids, every finished turn decoded once.
+
+    A session's committed ids grow at their end, and all of their text is
+    read before a turn's first token and again twice after its answer: 18 ms
+    a time at 120K tokens. Where decoding joins each token's own bytes (byte
+    level BPE), the text after a turn's closing token does not depend on what
+    stands before it, so a conversation's text is its turns' texts one after
+    another. The ids themselves are the key, so nothing can be mistaken.
+    """
+
+    MAX_TOKENS = 1 << 20
+
+    def __init__(self, close_id: int) -> None:
+        self._close_id = int(close_id)
+        self._lock = threading.Lock()
+        self._turns: OrderedDict[tuple[int, ...], str] = OrderedDict()
+        self._tokens = 0
+        _PIECE_MEMOS.add(self)
+
+    def text(self, ids: list[int] | tuple[int, ...], decode: Callable[[Any], str]) -> str:
+        parts: list[str] = []
+        start = 0
+        while True:
+            try:
+                end = ids.index(self._close_id, start) + 1
+            except ValueError:
+                break
+            parts.append(self._turn(tuple(ids[start:end]), decode))
+            start = end
+        if start < len(ids):
+            parts.append(decode(ids[start:]))
+        return "".join(parts)
+
+    def _turn(self, turn: tuple[int, ...], decode: Callable[[Any], str]) -> str:
+        with self._lock:
+            text = self._turns.get(turn)
+            if text is not None:
+                self._turns.move_to_end(turn)
+                return text
+        text = decode(turn)
+        with self._lock:
+            if turn not in self._turns:
+                self._tokens += len(turn)
+            self._turns[turn] = text
+            while self._tokens > self.MAX_TOKENS and len(self._turns) > 1:
+                dropped, _ = self._turns.popitem(last=False)
+                self._tokens -= len(dropped)
+        return text
+
+    def clear(self) -> int:
+        with self._lock:
+            cleared = len(self._turns)
+            self._turns.clear()
+            self._tokens = 0
+            return cleared
+
+
+_PIECE_MEMOS: "weakref.WeakSet[PieceMemo | TurnTextMemo]" = weakref.WeakSet()
+
+
+def clear_piece_memos() -> int:
+    return sum(memo.clear() for memo in list(_PIECE_MEMOS))

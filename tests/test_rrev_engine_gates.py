@@ -319,7 +319,11 @@ def test_step_round_preserves_patient_deadline_and_cancellation() -> None:
     mm = (REPO_ROOT / "native" / "engine" / "executor.mm").read_text(encoding="utf-8")
     assert "kPatientStepWaitFloorNs = 30'000'000'000ull" in hdr
     assert "step_options.patient_default_floor = true;" in mm
-    assert "options.patient_default_floor && wait_floor_ns_ == kDefaultWaitFloorNs" in mm
+    # One rule: a watched run and a run the next one follows wait for a busy GPU equally long
+    # (tests/test_nemochonk_draft_round.py holds the GPU for more than two seconds).
+    assert "patient && wait_floor_ns_ == kDefaultWaitFloorNs" in mm
+    assert "const uint64_t bound = wait_bound(program, options.patient_default_floor);" in mm
+    assert "next.flight.bound = wait_bound(*program, true);" in mm
 
     probs_f32 = np.array([0.75, 0.25], dtype=np.float32)
     pkt_arr = np.array(

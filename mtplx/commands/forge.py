@@ -4059,6 +4059,7 @@ def _is_benign_family_verify_decline(key: str) -> bool:
         "dflash2_verify_",
         "block_draft_propose_",
         "block_draft_verify_",
+        "accept:",
     ):
         if normalized.startswith(prefix):
             normalized = normalized[len(prefix) :]

@@ -64,6 +64,7 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
     let dashboardContextWindow: Int?
     let currentFanMode: String?
     let fanModeApplyNotice: String?
+    let settingUpFanControl: Bool
     /// The mode in force: the engine's while it runs, the saved one
     /// otherwise. The app's accent follows it.
     let activeComputeMode: MTPLXComputeMode
@@ -91,6 +92,7 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
         dashboardContextWindow = backend.snapshot?.contextWindow
         currentFanMode = backend.currentFanMode
         fanModeApplyNotice = backend.fanModeApplyNotice
+        settingUpFanControl = backend.settingUpFanControl
         activeComputeMode = backend.activeComputeMode
         hasLocalDrafter = backend.configuredModelHasLocalDrafter
         hasOptionalDrafter = backend.configuredModelHasOptionalDrafter
@@ -157,14 +159,13 @@ struct InferenceParamsOverlay: View, Equatable {
     @State private var rowsVisibleCount: Int = 0
     /// The sections below the first screenful (reasoning, fans, depth,
     /// prefill, context window) are built once the reveal has come to
-    /// rest, or the moment a scroll begins if that comes first. The click
-    /// then waits only for what it can show; building all nine sections
-    /// first was most of the delay before the menu appeared.
+    /// rest. The click then waits only for what it can show; building all
+    /// nine sections first was most of the delay before the menu appeared.
+    /// Until they arrive the list ends at the last section it has. Nothing
+    /// stands in for them, so a scroll cannot land on an empty place, and
+    /// nothing is built while a scroll is under way: rebuilding the list
+    /// under a wheel event made it drop that scroll.
     @State private var lowerSectionsBuilt = false
-    @State private var scrollWatch: Any?
-    /// The lower sections' height when last built. It holds their place
-    /// until they arrive, so the scroll bar does not change length.
-    @State private var lowerSectionsHeight: CGFloat = 0
 
     // Sampling drafts - live-mutable, applied immediately on slider
     // release.
@@ -282,9 +283,6 @@ struct InferenceParamsOverlay: View, Equatable {
                 lowerSectionsBuilt = false
                 runExitChoreography()
             }
-        }
-        .onChange(of: presented && !lowerSectionsBuilt) { _, waiting in
-            watchForScroll(waiting)
         }
         .alert(applyBarMessage, isPresented: $confirmModeChange) {
             Button(tr("Apply + Restart")) { applyPendingChanges() }
@@ -409,23 +407,16 @@ struct InferenceParamsOverlay: View, Equatable {
                     sectionDivider(precedesRow: 2)
                     samplingSection
                     if lowerSectionsBuilt {
-                        VStack(alignment: .leading, spacing: 0) {
-                            sectionDivider(precedesRow: 3)
-                            reasoningSection
-                            sectionDivider(precedesRow: 4)
-                            fanModeSection
-                            sectionDivider(precedesRow: 5)
-                            depthSection
-                            sectionDivider(precedesRow: 6)
-                            prefillSection
-                            sectionDivider(precedesRow: 7)
-                            contextWindowSection
-                        }
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                            lowerSectionsHeight = height
-                        }
-                    } else {
-                        Color.clear.frame(height: lowerSectionsHeight)
+                        sectionDivider(precedesRow: 3)
+                        reasoningSection
+                        sectionDivider(precedesRow: 4)
+                        fanModeSection
+                        sectionDivider(precedesRow: 5)
+                        depthSection
+                        sectionDivider(precedesRow: 6)
+                        prefillSection
+                        sectionDivider(precedesRow: 7)
+                        contextWindowSection
                     }
                 }
                 .padding(.bottom, 6)
@@ -885,12 +876,15 @@ struct InferenceParamsOverlay: View, Equatable {
                     .foregroundStyle(Brand.typeTertiary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            // Saved but not applied live: say so instead of reading as verified.
+            // Max saved, fans not held: say so, with the way to get them back.
             if let notice = snapshot.fanModeApplyNotice {
                 Text(notice)
                     .font(.caption2)
                     .foregroundStyle(Brand.warning)
                     .fixedSize(horizontal: false, vertical: true)
+                FanControlSetupButton(running: snapshot.settingUpFanControl) {
+                    Task { await backend.setUpFanControl() }
+                }
             }
         }
     }
@@ -1990,19 +1984,6 @@ struct InferenceParamsOverlay: View, Equatable {
                 if presented { lowerSectionsBuilt = true }
             }
         )
-    }
-
-    /// While the lower sections are still to come, a scroll that begins
-    /// builds them before it moves the list, so it never lands on their
-    /// empty place. The momentum of an earlier flick is not a new scroll.
-    private func watchForScroll(_ waiting: Bool) {
-        if let scrollWatch { NSEvent.removeMonitor(scrollWatch) }
-        scrollWatch = waiting ? NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
-            if event.phase == .began || (event.phase.isEmpty && event.momentumPhase.isEmpty) {
-                lowerSectionsBuilt = true
-            }
-            return event
-        } : nil
     }
 
     private func seedDraftsFromCurrentState(keepingMode: Bool = false) {
