@@ -484,6 +484,8 @@ HOMES = (
     "mtplx.kernels.gdn_deferred_verify",
     "mtplx.kernels.moe_grouped_verify",
     "mtplx.kernels.moe_wide",
+    "mtplx.kernels.nax_codes",
+    "mtplx.kernels.qsa_group_attend",
     "mtplx.kernels.kv_int8_nax_attend",
 )
 
