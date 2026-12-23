@@ -166,7 +166,8 @@ def test_drafts_started_ahead_give_the_same_answer(on_cpu, monkeypatch, seed, to
         assert sum(map(len, drafts)) == sum(live.stats.drafted_by_depth) > 0
 
 
-gpu = pytest.mark.skipif(not mx.metal.is_available(), reason="needs a GPU")
+# A custom kernel runs on the GPU in a run pinned to the processor too, and several of these hold it for seconds.
+gpu = pytest.mark.skipif(not mx.metal.is_available() or mx.default_device() != mx.gpu, reason="needs a GPU")
 
 
 @gpu
