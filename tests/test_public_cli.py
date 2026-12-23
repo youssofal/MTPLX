@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import os
@@ -163,6 +164,18 @@ def test_app_parent_watchdog_stops_child_when_parent_is_gone():
     assert time.monotonic() - started < 5
 
 
+def test_whoever_stops_a_server_lets_it_save_its_chats_first(monkeypatch):
+    """Killed earlier, a server loses the chats it has not written to the SSD yet."""
+    from mtplx import daemon_client
+    from mtplx.server import openai
+
+    monkeypatch.delenv("MTPLX_SHUTDOWN_SSD_FLUSH_S", raising=False)
+    longest_clean_exit = openai.SHUTDOWN_STREAMS_CLOSE_S + openai._shutdown_flush_timeout_s()
+    wrapper = inspect.signature(public._run_server_child_with_app_parent_watchdog)
+    assert daemon_client.DEFAULT_STOP_GRACE_S > longest_clean_exit
+    assert wrapper.parameters["shutdown_grace_s"].default > longest_clean_exit
+
+
 def test_serve_wrapper_signal_stops_child_daemon(tmp_path):
     pid_file = tmp_path / "child.pid"
     term_file = tmp_path / "child.terminated"
@@ -193,7 +206,7 @@ def test_serve_wrapper_signal_stops_child_daemon(tmp_path):
         "    cwd=Path.cwd(),\n"
         "    app_parent_pid=None,\n"
         "    poll_seconds=0.05,\n"
-        "    shutdown_grace_s=1.0,\n"
+        "    shutdown_grace_s=300.0,\n"
         ")\n"
         "sys.exit(code)\n",
         encoding="utf-8",
@@ -213,8 +226,9 @@ def test_serve_wrapper_signal_stops_child_daemon(tmp_path):
             time.sleep(0.05)
         assert child_pid is not None
 
+        # The child leaves at once, and so does the wrapper: it does not sit out its grace time.
         os.kill(wrapper.pid, signal.SIGTERM)
-        wrapper.wait(timeout=5)
+        wrapper.wait(timeout=30)
 
         deadline = time.monotonic() + 5
         while public._pid_is_alive(child_pid) and time.monotonic() < deadline:
