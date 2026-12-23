@@ -46,9 +46,11 @@ kernel repeats MLX 0.32.2's own arithmetic in the same order:
 The read therefore engages only where that is its parent: inside a compiled
 step body (the fused elementwise lowering), at 2 to 8 rows, in bfloat16 or
 float16, with unquantized mixers, on a single-die GPU of generation 15 or
-newer or an M5 Ultra (where MLX serves these projections with its wide gemv;
-M1 and M2 run a tiled GEMM and keep the stock chain). An M3 Ultra keeps the
-stock chain until it is measured. ``install`` proves every width it enables on this GPU against the
+newer or an M5 Ultra (where MLX serves these projections with its wide gemv).
+A single-die M1 or M2, where MLX runs a tiled GEMM, takes the products of
+``hc_read_older_gpus`` instead, held to half a 16-bit step rather than to the
+bit. The two-die M1 to M3 Ultras keep the stock chain until they are
+measured. ``install`` proves every width it enables on this GPU against the
 compiled stock chain with the model's own weights before the first verify
 trace; a difference, a build failure or a refused thread count turns the read
 off for the process with a printed reason, and the stock chain serves.
@@ -92,6 +94,7 @@ _COMPILED_WIDE_GEMV_MAX_ROWS = 64
 #: step and in the eager verify forward (``_verify_inject``), the standalone
 #: sigmoid (precise ``exp``) in the eager one-row decode forward.  Each
 #: context is proved on its own and keeps its own list of widths.
+from mtplx.kernels import hc_read_older_gpus  # noqa: E402
 from mtplx.kernels.launch_cuts import (  # noqa: E402 - beside the constants they extend
     COMPILED,
     CONTEXTS,
@@ -1521,6 +1524,10 @@ def read_rows(
         )
         return mixed, written, inject_out
 
+    if hc_read_older_gpus.serves(hc, width, lowrank):
+        mixed, inject_out = hc_read_older_gpus.products(normed, w_down, w_up, w_inject, sigmoid)
+        return mixed, written, inject_out
+
     from mtplx.kernels import launch_cuts
 
     split = bool(down_split_parts(hc, width, lowrank, rows)) and launch_cuts.serves("hc_down_split")
@@ -1572,10 +1579,9 @@ def device_route(architecture: Optional[str]) -> tuple[bool, str]:
         return False, f"unparsed GPU architecture {architecture!r}"
     generation, klass = int(match.group(1)), match.group(2)
     if generation < 15:
-        return False, (
-            f"{architecture}: MLX serves 2-15 row projections with a tiled "
-            "GEMM before GPU generation 15, so the stock chain is the parent"
-        )
+        # M1 and M2 run the products of hc_read_older_gpus, held to half a 16-bit step of the stock chain.
+        ok = klass in {"g", "s"} and hc_read_older_gpus.serves(4, 2048, 256)
+        return ok, "" if ok else f"{architecture}: a two-die GPU nobody has measured, or the older-Mac kernels are off"
     if klass == "d" and generation < 17:
         # The M3 Ultra produced intermittent wrong tokens (#455). A single
         # boot-time comparison cannot qualify the dual-die read.
@@ -1917,6 +1923,9 @@ def _probe_case(
         pairs.append(("inject", ref_inject.reshape(rows, hc), inject))
         if pending:
             pairs.append(("written stream", ref_written.reshape(rows, hcd), written))
+    if 2 <= rows < 16 and hc_read_older_gpus.serves(hc, width, lowrank):
+        off = [(name, hc_read_older_gpus.disagreement(want, got)) for name, want, got in pairs]
+        return next((f"{name} at {rows} rows: {why}" for name, why in off if why), None)
     checks = [mx.array_equal(_bits(want), _bits(got)) for _name, want, got in pairs]
     mx.eval(*checks)
     for (name, _want, _got), same in zip(pairs, checks):
@@ -2286,7 +2295,8 @@ def install(
     )
     print(
         f"[mtplx] hyper-connection verify read on: rows={widths}, dtype={dtype}, "
-        f"{cases} probe cases bit-equal to the compiled stock chain",
+        f"{cases} probe cases {'within half a 16-bit step of' if hc_read_older_gpus.serves(4, 2048, 256) else 'bit-equal to'} "
+        "the compiled stock chain",
         flush=True,
     )
     report.update(engagement())
