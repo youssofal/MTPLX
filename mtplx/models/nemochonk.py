@@ -792,16 +792,20 @@ def _project_rotated(layer: HadamardRotatedQuantizedLinear, x: mx.array) -> mx.a
     )
 
 
-def _trunk_linear(layer: nn.Module, x: mx.array, *, rotated: bool = False) -> mx.array:
-    if (
-        not _NEMOCHONK_REFERENCE_MODE and x.shape[:2] in nemochonk_trunk.VERIFY_SHAPES
-        and type(layer) is HadamardRotatedQuantizedLinear and _signed_h32(layer)
+def _one_read(layer: nn.Module, x: mx.array) -> bool:
+    """Whether ``layer`` multiplies ``x`` with one read of its weights, whatever the number of rows."""
+    return (
+        not _NEMOCHONK_REFERENCE_MODE and type(layer) is HadamardRotatedQuantizedLinear and _signed_h32(layer)
         and nemochonk_trunk.supported(
             x, layer.weight, layer.scales, layer.get("biases"), layer.group_size, layer.bits, layer.mode
         )
-    ):
+    )
+
+
+def _trunk_linear(layer: nn.Module, x: Any, *, rotated: bool = False) -> mx.array:
+    if isinstance(x, nemochonk_trunk.Bytes) or _one_read(layer, x):
         if not rotated:
-            x = fwht_block(x, 32, layer.hadamard_in_signs)
+            x = nemochonk_trunk.rotate(x, layer.hadamard_in_signs, layer.bits)
         return nemochonk_trunk.project(x, layer.weight, layer.scales, layer.biases, layer.bits)[0]
     return _project_rotated(layer, x) if rotated else layer(x)
 
@@ -1290,28 +1294,19 @@ def _run_packed_linear(
 
 
 def _trunk_packed(
-    x: mx.array, spec: tuple[Any, ...], gates: Optional[tuple[Any, ...]] = None,
-    *, rotated: Optional[mx.array] = None,
+    x: mx.array, spec: tuple[Any, ...], gates: Optional[tuple[Any, ...]] = None, *, rotated: Any = None,
 ) -> tuple[mx.array, Optional[mx.array]]:
-    if (
-        not _NEMOCHONK_REFERENCE_MODE and x.shape[:2] in nemochonk_trunk.VERIFY_SHAPES
-        and spec[0] == "h32_qlinear"
-    ):
+    if not _NEMOCHONK_REFERENCE_MODE and spec[0] == "h32_qlinear":
         _, w, s, b, signs, gs, bits, mode, block, sign_mode, use_metal = spec
         if (
             use_metal and block == 32 and sign_mode == "sandwich"
             and nemochonk_trunk.supported(x, w, s, b, gs, bits, mode)
         ):
             if rotated is None:
-                rotated = fwht_block(x, block, signs)
-            if (
-                gates is not None and gates[0] == "linear" and gates[1].dtype == x.dtype
-                and gates[1].shape == (96, 3072) and x.shape[-1] == 3072 and w.shape[0] == 18432
-            ):
-                out, gate = nemochonk_trunk.project(rotated, w, s, b, bits, gates=(x, gates[1]))
-                return out, gate
-            out = nemochonk_trunk.project(rotated, w, s, b, bits)[0]
-            return out, _run_packed_linear(x, gates) if gates is not None else None
+                rotated = nemochonk_trunk.rotate(x, signs, bits)
+            if gates is None or gates[0] == "linear":
+                return nemochonk_trunk.project(rotated, w, s, b, bits, gates=gates and (x, gates[1]))
+            return nemochonk_trunk.project(rotated, w, s, b, bits)[0], _run_packed_linear(x, gates)
     return _run_packed_linear(x, spec, rotated=rotated), _run_packed_linear(x, gates) if gates is not None else None
 
 
@@ -2466,7 +2461,7 @@ class NemoChonkGDPAttention(nn.Module):
         cache: Optional[NemoChonkGDPCache] = None,
         *,
         capture_rollback: bool = False,
-        rotated_qkv: Optional[mx.array] = None,
+        rotated_qkv: Any = None,
     ) -> mx.array:
         B, T, _ = x.shape
         plan = self._get_packed_plan(eval_and_alias=False)
@@ -2475,7 +2470,7 @@ class NemoChonkGDPAttention(nn.Module):
         state_len = self.conv_kernel_size - 1
 
         if plan_kind == "6in1":
-            packed_proj = _run_packed_linear(x, plan[1], rotated=rotated_qkv)
+            packed_proj, _ = _trunk_packed(x, plan[1], rotated=rotated_qkv)
             packed_gates: Optional[mx.array] = None
             proj_dtype = packed_proj.dtype
         elif plan_kind == "4plus2":
@@ -2534,7 +2529,7 @@ class NemoChonkGDPAttention(nn.Module):
             }
             if packed_gates is not None:
                 fused_kwargs["packed_gates"] = packed_gates
-            if T <= 6 and _signed_h32(self.wo):
+            if _signed_h32(self.wo):
                 fused_kwargs["output_signs"] = self.wo.hadamard_in_signs
             rows = tuple(r for r in _BOUNDARY_ROWS.get() if r < T) if cache is not None and B == 1 else ()
             if rows:
@@ -2960,7 +2955,7 @@ class NemoChonkDSAAttention(nn.Module):
         cache: Optional[NemoChonkDSACache] = None,
         *,
         shared_topk_indices: Optional[mx.array] = None,
-        rotated_qkv: Optional[mx.array] = None,
+        rotated_qkv: Any = None,
     ) -> tuple[mx.array, Optional[mx.array]]:
         B, T, _ = x.shape
         offset: int | mx.array = (
@@ -3141,6 +3136,9 @@ class NemoChonkDenseFFN(nn.Module):
         h = _trunk_linear(self.w1, x)
         down = self.w2
         if self.clamp_scale == 16.0 and _signed_h32(down):
+            if _one_read(down, h) and nemochonk_trunk.in_bytes(h.dtype, down.bits):
+                squared, = nemochonk_trunk.turn((h, down.hadamard_in_signs, down.bits), square=True)
+                return _trunk_linear(down, squared, rotated=True)
             hooks = get_nemochonk_kernels()
             if (
                 hooks.clamped_relu2_h32 is not None
@@ -3398,7 +3396,7 @@ class NemoChonkLatentMoE(nn.Module):
 
     def project_branches(
         self, ffn_input: mx.array, router_input: mx.array, down_proj_input: Optional[mx.array] = None,
-        *, rotated_down: Optional[mx.array] = None, ahead: Any = None,
+        *, rotated_down: Any = None, ahead: Any = None,
     ) -> tuple[mx.array, mx.array]:
         B, T, D = ffn_input.shape
         N = B * T
@@ -3406,10 +3404,9 @@ class NemoChonkLatentMoE(nn.Module):
 
         r_flat = router_input.reshape(N, D)
         down = self.routed_expert_down_proj
-        z = (
-            down(dp_in.reshape(N, D)) if rotated_down is None
-            else _project_rotated(down, rotated_down.reshape(N, D))
-        )
+        z = _trunk_linear(
+            down, dp_in if rotated_down is None else rotated_down, rotated=rotated_down is not None
+        ).reshape(N, -1)
 
         hooks = get_nemochonk_kernels()
         used_fused_norm = False
@@ -3425,8 +3422,7 @@ class NemoChonkLatentMoE(nn.Module):
                 clamp_scale=self.clamp_scale, output_signs=up.hadamard_in_signs if rotate else None,
                 after=(shared_out,),
             )
-            routed_out = _project_rotated(up, routed_sum) if rotate else up(routed_sum)
-            return routed_out.reshape(B, T, D), shared_out
+            return _trunk_linear(up, routed_sum.reshape(B, T, -1), rotated=rotate), shared_out
         if (
             hooks.moe_mxfp4_latent_forward is not None
             and _hooks_can_run_native(hooks)
@@ -3516,7 +3512,7 @@ class NemoChonkLatentMoE(nn.Module):
         # (skipped when N9 moe_mxfp4_latent_forward already applied it).
         if self.routed_expert_norm is not None and not used_fused_norm:
             routed_sum = self.routed_expert_norm(routed_sum)
-        routed_out = (_project_rotated(up, routed_sum) if rotate else up(routed_sum)).reshape(B, T, D)
+        routed_out = _trunk_linear(up, routed_sum.reshape(B, T, -1), rotated=rotate)
 
         # Shared expert reads post-attention normalized ffn_input separately.
         shared_out = self.shared_experts(ffn_input)
@@ -3655,17 +3651,17 @@ class NemoChonkBlock(nn.Module):
         if (
             shortcut_in is not None and isinstance(self.mlp, NemoChonkLatentMoE)
             and attn_in.shape == shortcut_in.shape and attn_in.dtype == shortcut_in.dtype
-            and attn_in.shape[-1] == 3072 and 0 < attn_in.size <= 6 * 3072
+            and attn_in.shape[-1] == 3072 and 0 < attn_in.size <= nemochonk_trunk.BYTE_ROWS * 3072
             and attn_in.dtype in (mx.bfloat16, mx.float16)
             and self.self_attn._pack_box.plan is not None
             and self.self_attn._pack_box.plan[0] != "unpacked"
             and _signed_h32(self.self_attn.wq) and _signed_h32(self.mlp.routed_expert_down_proj)
             and not _NEMOCHONK_REFERENCE_MODE and _gpu_metal_active()
         ):
-            rotated_qkv, rotated_down = fwht32_pair(
-                attn_in, self.self_attn.wq.hadamard_in_signs,
-                shortcut_in, self.mlp.routed_expert_down_proj.hadamard_in_signs,
-            )
+            first, second = self.self_attn.wq, self.mlp.routed_expert_down_proj
+            pair = (attn_in, first.hadamard_in_signs, first.bits), (shortcut_in, second.hadamard_in_signs, second.bits)
+            one_read = _one_read(first, attn_in) and _one_read(second, shortcut_in)
+            rotated_qkv, rotated_down = nemochonk_trunk.rotate_pair(*pair) if one_read else fwht32_pair(*pair[0][:2], *pair[1][:2])
 
         out_topk: Optional[mx.array] = shared_topk_indices
         if isinstance(self.self_attn, NemoChonkGDPAttention):
@@ -4219,30 +4215,11 @@ def _gather_exact_lm_head_rows(
     return lm_head.weight[token_ids].astype(mx.float32)
 
 
-def _smode_verify_head(head: nn.Module, x: mx.array) -> Optional[mx.array]:
-    """Reuse the narrow affine reduction for the full rotated Bare-Speed head."""
-    from mtplx.attention_context import current_attention_phase, exact_verify_required
-
-    if (
-        current_attention_phase() != "decode_verify" or exact_verify_required()
-        or x.shape[:2] not in nemochonk_trunk.VERIFY_SHAPES
-        or type(head) is not HadamardRotatedQuantizedLinear or not _signed_h32(head)
-        or head.bits != 4 or head.weight.shape[0] != 262144
-        or not nemochonk_trunk.supported(
-            x, head.weight, head.scales, head.get("biases"), head.group_size, head.bits, head.mode
-        )
-    ):
-        return None
-    rotated = fwht_block(x, 32, head.hadamard_in_signs)
-    return nemochonk_trunk.project(rotated, head.weight, head.scales, head.biases, head.bits)[0]
-
-
 def _compute_lm_head_logits(
     lm_head: nn.Module,
     h: mx.array,
     *,
     unemb_logits_in_fp32: bool,
-    smode_verify: bool = False,
 ) -> mx.array:
     """Compute logits accumulating directly in FP32 with 0 B full FP32 weight copy."""
     hooks = get_nemochonk_kernels()
@@ -4280,11 +4257,7 @@ def _compute_lm_head_logits(
             scales = _module_tensor(lm_head, "scales")
             if isinstance(scales, mx.array) and scales.dtype in (mx.bfloat16, mx.float16):
                 h_in = h if h.dtype == scales.dtype else h.astype(scales.dtype)
-                if smode_verify:
-                    logits = _smode_verify_head(lm_head, h_in)
-                    if logits is not None:
-                        return logits.astype(mx.float32)
-                return lm_head(h_in).astype(mx.float32)
+                return _trunk_linear(lm_head, h_in).astype(mx.float32)
             if isinstance(lm_head, NemoChonkMXFP8Linear) and h.dtype in (mx.bfloat16, mx.float16):
                 return lm_head(h).astype(mx.float32)
         return lm_head(h.astype(mx.float32)).astype(mx.float32)
@@ -4563,7 +4536,6 @@ class Model(nn.Module):
                 self.lm_head,
                 source,
                 unemb_logits_in_fp32=self.args.unemb_logits_in_fp32,
-                smode_verify=capture_rollback and self._smode_config.verify_affine_head,
             )
         if not return_hidden:
             return logits
@@ -4928,7 +4900,20 @@ class Model(nn.Module):
                 if isinstance(mtp_layer.self_attn, NemoChonkDSAAttention):
                     if mtp_layer.self_attn.pack_fused_projections(eval_and_alias=eval_and_alias):
                         dsa_3in1 += 1
+        self._prove_trunk_kernels()
         return {"gdp_6in1": gdp_6in1, "gdp_4plus2": gdp_4plus2, "dsa_3in1": dsa_3in1}
+
+    def _prove_trunk_kernels(self) -> None:
+        if _NEMOCHONK_REFERENCE_MODE or not _gpu_metal_active():
+            return
+        formats = {
+            (layer.scales.dtype, layer.bits) for _, layer in self.named_modules()
+            if type(layer) is HadamardRotatedQuantizedLinear and _signed_h32(layer)
+            and layer.mode == "affine" and layer.group_size == 64
+        }
+        for dtype, bits in sorted(formats, key=str):
+            if nemochonk_trunk.prove(dtype, bits):
+                _record_native_decline("nemochonk_trunk", "One-pass verify multiplies failed their load check")
 
     # -- Online H32_in Rotation & Quantized Pack Preparation ----------------
 
