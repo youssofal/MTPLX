@@ -37821,6 +37821,8 @@ class _Qwen4BatchedExecutionDriver:
     _on_beside: bool = False
     #: Tokens a stream may write plainly before its draft head reads them in one pass.
     DRAFT_GAP_TOKENS = 64
+    #: A stream alone starts on pages up to this length: the first page table's, 0.4 GB on the 35B.
+    SHORT_CHAT_TOKENS = 16_384
 
     def __init__(self, state: Any, model: Any, lm: Any) -> None:
         from mtplx.batching.mtp_group_planner import MtpGroupPlanner, PLAIN_FROM_STREAMS
@@ -41459,6 +41461,7 @@ class _Qwen4BatchedExecutionDriver:
         """Keep ``ids`` writing. The others leave at no cost to them: with ``park`` their contexts and draft
         histories stay in the page pools, held by reference, and the recurrent state goes to the GPU in
         one batch that nobody waits for."""
+        from mtplx.batching.qwen4_mtp import ar_batch_bucket
         from mtplx.models.qwen4_exp import drop_qwen4_batch_slots, extract_qwen4_slot_cache, start_cache_copies
 
         group, drafts, old_ids = self._active_cache, self._active_mtp_cache, self._active_slot_ids
@@ -41476,10 +41479,12 @@ class _Qwen4BatchedExecutionDriver:
             draft_rows = {
                 sid: extract_qwen4_slot_cache(drafts, idx, parked=True) for idx, sid in leaving
             } if drafts is not None else {}
-            kept = drop_qwen4_batch_slots(group, keep, **limits) if ids else None
+            plain = bool(ids) and self._cohort_prefers_ar_locked(ids)
+            seats = ar_batch_bucket(len(ids)) if plain and self._active_cache_is_paged() else 0
+            kept = drop_qwen4_batch_slots(group, keep, seats=seats, **limits) if ids else None
             kept_drafts = (
                 drop_qwen4_batch_slots(drafts, keep, **limits)
-                if ids and drafts is not None and not self._cohort_prefers_ar_locked(ids)
+                if ids and drafts is not None and not plain
                 else None
             )
             start_cache_copies(kept, kept_drafts, *rows.values(), *draft_rows.values())
@@ -41660,6 +41665,7 @@ class _Qwen4BatchedExecutionDriver:
         return (beside, 0) if self._on_beside else (group, drafts)
 
     def _sync_active_cohort(self, req_ids: tuple[int, ...]) -> None:
+        from mtplx.batching.qwen4_mtp import ar_batch_bucket
         from mtplx.models.qwen4_exp import (
             HeldQSACache,
             append_qwen4_slot_caches,
@@ -41680,10 +41686,15 @@ class _Qwen4BatchedExecutionDriver:
 
         limits = self._cohort_limits(req_ids)
         # Two or more streams share one page pool, plain or drafting: each pays for its own
-        # length, and one that joins or leaves copies nobody else's context. A stream whose
-        # context is in a pool already goes on there alone.
-        paged = len(req_ids) >= 2 or any(
-            isinstance(entry, HeldQSACache) for sid in req_ids for entry in self._slot_single_caches.get(sid, ())
+        # length, and one that joins or leaves copies nobody else's context. A stream alone goes on in
+        # the pool its context is in, and starts in one while others read their prompts or could still
+        # arrive in the same burst: those rounds are proved while the server is idle
+        # (``group_rehearsal``). Only a long chat with nobody around is not worth the copy.
+        rows = [self._slot_single_caches.get(sid) or () for sid in req_ids]
+        paged = (
+            max(len(req_ids), len(self._live_slots)) >= 2
+            or any(isinstance(entry, HeldQSACache) for row in rows for entry in row)
+            or any(0 < (self._cache_offset(row) or 0) <= self.SHORT_CHAT_TOKENS for row in rows)
         )
         if not self._active_slot_ids and req_ids:
             self._cohort_epoch += 1
@@ -41713,8 +41724,8 @@ class _Qwen4BatchedExecutionDriver:
                 and all(sid in self._slot_single_caches for sid in req_ids[len(old_ids) :])
             ):
                 joining = req_ids[len(old_ids) :]
-                self._unpad_ar_active_cache_locked()
                 if not self._active_cache_is_paged():
+                    self._unpad_ar_active_cache_locked()
                     self._attach_cow_pages_to_active_batch(old_ids)
                 for sid in joining:
                     self._attach_leader_published_cow_pages(sid)
@@ -41723,11 +41734,13 @@ class _Qwen4BatchedExecutionDriver:
                     for sid in joining
                 }
                 ahead, drafts_ahead = self._pool_pages_ahead()
+                prefers_ar = self._cohort_prefers_ar_locked(req_ids)
+                seats = ar_batch_bucket(len(req_ids)) if prefers_ar else 0
                 [self._active_cache] = self._regroup(
-                    lambda group, *new: append_qwen4_slot_caches(group, new, paged=True, pages_ahead=ahead, **limits),
+                    lambda group, *new: append_qwen4_slot_caches(
+                        group, new, agents=len(old_ids), seats=seats, paged=True, pages_ahead=ahead, **limits),
                     *(self._slot_single_caches.pop(sid) for sid in joining),
                 )
-                prefers_ar = self._cohort_prefers_ar_locked(req_ids)
                 self._sync_scheduler_layout_state(req_ids, is_paged=self._active_cache_is_paged())
                 if prefers_ar:
                     self._active_mtp_cache = None

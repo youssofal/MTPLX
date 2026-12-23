@@ -174,17 +174,10 @@ def test_live_join_pause_and_departure_use_admitted_rows_and_private_storage(mon
             driver._slot_single_mtp_caches[i] = [cache(n - 1)]
             driver._sync_active_cohort(tuple(range(1, i + 1)))
             target, recurrent = driver._active_cache
-            if i == 1:  # one stream keeps a bank of its own, with room to grow
-                assert target.keys.shape[2] == target.raw_keys.shape[1] == target.pooled.shape[1] * 4 == 2048
-            else:  # from two on, one pool of everybody's own length: 1 + 16 pages, then 32 more
-                assert target.slot_num_pages == [1, 16, 32][:i]
-                assert target.k_pages.shape[0] == (32, 64)[i - 2]
-            head = driver._active_mtp_cache[0]
-            if i == 1:
-                assert head.keys.shape[2] == 2048
-            else:  # the draft head's bank follows the same rule, one row behind
-                assert head.slot_num_pages == [1, 16, 32][:i]
-                assert head.k_pages.shape[0] == (32, 64)[i - 2]
+            # One pool of everybody's own length: 1 page, 16 more, then 32. The draft head's is one row behind.
+            for pool in (target, driver._active_mtp_cache[0]):
+                assert pool.slot_num_pages == [1, 16, 32][:i]
+                assert pool.k_pages.shape[0] == (8, 64, 64)[i - 1]
         # The last one writing keeps its pages; the paused ones keep theirs, and lose nothing when read.
         driver._sync_active_cohort((2,))
         assert driver._active_cache[0].k_pages is target.k_pages and driver._active_cache[0].slot_num_pages == [16]

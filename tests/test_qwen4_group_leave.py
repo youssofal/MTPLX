@@ -7,8 +7,10 @@ import gc
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 import pytest
 
+from mtplx.batching.qwen4_mtp import _ensure_ar_padded_target, unpad_ar_target_cache
 from mtplx.batching.v3_scheduler import Qwen4SlotExecutionState
 from mtplx.models import qwen4_exp as q4
 from mtplx.server import openai as server
@@ -190,6 +192,26 @@ def test_a_newcomer_takes_the_place_of_a_chat_that_left_instead_of_moving_the_po
     assert _same(driver._slot_single_caches[2][0], _bank(4000, 20))
     for at, sid in enumerate((1, 3, 4, 5)):
         assert _same(driver._active_cache[0].extract_slot(at), _bank(4000, 10 * sid))
+
+
+def test_the_first_of_several_starts_where_the_others_will_join_it(driver, cost) -> None:
+    driver.arrive(1, driver.SHORT_CHAT_TOKENS + 256)
+    driver._sync_active_cohort((1,))
+    assert not driver._active_cache_is_paged()  # long, and nobody else is here: its rows stay as they are
+    driver._retain_cohort((), park=False)
+    del driver._live_slots[1]
+    driver.arrive(2, 1000)
+    driver._sync_active_cohort((2,))  # the other one is on its way
+    driver.arrive(3, 1000)
+    group, drafts = driver._active_cache[0], driver._active_mtp_cache[0]
+    assert group.is_paged and drafts.is_paged
+    pages = [list(p) for p in group._slot_pages]
+    cost.waits = 0
+    driver._sync_active_cohort((2, 3))
+    assert driver._active_cache[0]._slot_pages[:1] == pages and cost.waits == 0
+    for at, sid in enumerate((2, 3)):
+        assert _same(driver._active_cache[0].extract_slot(at), _bank(1000, 10 * sid))
+        assert _same(driver._active_mtp_cache[0].extract_slot(at), _bank(999, 100 + sid))
 
 
 def test_one_ends_as_another_joins(driver, cost) -> None:
@@ -519,3 +541,54 @@ def test_an_answer_that_ends_beside_others_is_saved_without_a_pass_of_the_model(
     assert final.captured_physical_offset == 1000 == len(final.captured_content_token_ids)
     assert isinstance(final.final_trunk_cache[0], q4.HeldQSACache) and final.final_committed_mtp_cache is not None
     assert _same(final.final_trunk_cache[2], _bank(1000, 21))
+
+
+def test_joins_and_leaves_of_a_wide_group_take_no_new_memory(driver) -> None:
+    """Nine or more agents write plainly, in steps of 12, 16, 24 and 32 rows. A recurrent bank of any other
+    size is memory the group has never had, 2 MB a layer and agent, and the GPU waits until it is cleared."""
+
+    def bank() -> mx.array:
+        mx.eval(driver._active_cache[1][0])
+        return driver._active_cache[1][0]
+
+    def address() -> int:
+        return np.frombuffer(memoryview(bank()), np.float32).ctypes.data
+
+    def agents(*ids: int) -> tuple[int, ...]:
+        for sid in ids:
+            if sid not in driver._live_slots:
+                driver.arrive(sid, 300 + sid)
+                driver._live_slots[sid].verify_width = 1
+        return ids
+
+    layers = [SimpleNamespace(is_linear=i == 1) for i in range(LAYERS)]
+    ids = agents(*range(1, 10))
+    driver._sync_active_cohort(ids)
+    _ensure_ar_padded_target(driver._active_cache, layers, 9, 12, is_paged=True)
+    was = address()
+
+    ids = agents(*ids, 10, 11)  # two take spare rows
+    driver._sync_active_cohort(ids)
+    assert bank().shape[0] == 12 and address() == was
+    assert bank()[:11, 0].tolist() == list(ids)
+
+    ids = tuple(sid for sid in ids if sid not in (4, 11))  # two leave
+    driver._sync_active_cohort(ids)
+    assert bank().shape[0] == 12 and bank()[:9, 0].tolist() == list(ids)
+    assert driver._slot_single_caches[4][1][0].tolist() == _recurrent(4)[0].tolist()
+
+    ids = agents(*ids, 12, 13, 14, 15)  # the next size, built once
+    driver._sync_active_cohort(ids)
+    assert bank().shape[0] == 16 and bank()[:13, 0].tolist() == list(ids)
+    for at, sid in enumerate(ids):
+        assert _same(driver._active_cache[0].extract_slot(at), _bank(300 + sid, 10 * sid))
+
+    # Whoever needs one row for each agent gets that.
+    assert unpad_ar_target_cache(driver._active_cache, 13) and bank()[:, 0].tolist() == list(ids)
+    assert not unpad_ar_target_cache(driver._active_cache, 13)
+
+    # Eight draft again, and a drafting group has no spare rows.
+    for sid in ids:
+        driver._live_slots[sid].verify_width = 4
+    driver._sync_active_cohort(ids[:8])
+    assert bank()[:, 0].tolist() == list(ids[:8])
