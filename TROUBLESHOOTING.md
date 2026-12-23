@@ -73,6 +73,6 @@ If no supported thermal tool is detected, install ThermalForge or TG Pro and ens
 
 That is intentional, not a leak. Smart keeps the speed for 20 seconds after the last answer, and until macOS reports that the Mac has cooled, at most three minutes. The gaps of an agent session then drain the heat, and your next turn starts at full speed. Then Apple's automatic curve takes over again.
 
-While a model works, Smart stays silent for the first 8 seconds, so a short answer makes no noise. After that the fans rise with the chip's temperature and never slow down before the work ends. If macOS already reports heat, they go to full at once. Fans that you or another tool set by hand are left alone.
+While a model works, Smart stays silent for the first 8 seconds, so a short answer makes no noise. After that the fans rise with the chip's temperature and never slow down before the work ends. If macOS already reports heat, they go to full at once. If you set a speed in a fan tool, before or during an answer, Smart leaves it alone. Choose Default if you never want MTPLX to touch the fans.
 
 `GET /health` shows what the fan controller last did: `smart_fan_target_verified`, `smart_fan_actual_ramp_verified`, `smart_fan_ramp_latency_s` and `smart_fan_last_error`. If the error mentions sudo, run `mtplx max --grant-sudo` once.

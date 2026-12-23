@@ -12730,6 +12730,19 @@ def _call_onboarding_flow(fn: Callable[..., Any], *, explicit_port: bool, **kwar
     return fn(**kwargs)
 
 
+def _apply_onboarding_fans(args: Any, choice: Mapping[str, Any]) -> None:
+    """The fan side of a setup answer. It overrides a --max left in a config or a shell alias."""
+    from mtplx.ui.onboarding import PROFILE_AUTO
+
+    args.max = bool(choice.get("max"))
+    if args.max:
+        args.fan_mode = FAN_MODE_MAX
+    elif choice.get("profile") == PROFILE_AUTO:
+        args.fan_mode = getattr(args, "fan_mode", None) or FAN_MODE_SMART
+    else:  # setup offers these modes with the words "normal fan controller"
+        args.fan_mode = "default"
+
+
 def _serve_should_onboard(args: Any) -> bool:
     """Return whether bare interactive ``mtplx serve`` should run setup."""
 
@@ -13738,8 +13751,7 @@ def _cmd_serve_public_impl(args: Any) -> int:
             # per-model default-profile resolution never overrides it.
             args._cli_flags = set(getattr(args, "_cli_flags", set()) or set())
             args._cli_flags.add("profile")
-        args.max = bool(choice.get("max"))
-        args.fan_mode = FAN_MODE_MAX if args.max else "default"
+        _apply_onboarding_fans(args, choice)
         args.open_browser = bool(choice.get("open_browser"))
         args._onboarded = True
     depth_lines: list[str] = []
@@ -16379,16 +16391,7 @@ def _quickstart_generate(
         else int(raw_seed) + turn_index
     )
     generation_mode = _generation_mode_from_args(args)
-    fan_mode = _fan_mode_from_args(args)
-    smart_fans = None
-    smart_request_id = None
     try:
-        if fan_mode == FAN_MODE_SMART:
-            from mtplx.thermal import SmartFanController
-
-            smart_fans = SmartFanController(log=_quickstart_line)
-            smart_request_id = f"terminal-{turn_index}-{int(time.time() * 1000)}"
-            smart_fans.begin_request(smart_request_id)
         if generation_mode == GENERATION_MODE_AR:
             out = generate_ar(
                 rt,
@@ -16415,8 +16418,6 @@ def _quickstart_generate(
                 token_callback=record_tokens,
             )
     finally:
-        if smart_fans is not None and smart_request_id is not None:
-            smart_fans.end_request(smart_request_id, wait_for_restore=False)
         if terminal_streamer is not None:
             terminal_streamer.finish()
     stats = {
@@ -20111,19 +20112,33 @@ def _quickstart_run_terminal_chat(
             _quickstart_line()
             args.max = False
             max_session = None
+    smart_fans: Any | None = None
+    if fan_mode == FAN_MODE_SMART:
+        from mtplx.thermal import SmartFanController
+
+        # One for the whole chat, because it has to know its own order from one answer to the
+        # next. No log: its lines would land in the middle of an answer.
+        smart_fans = SmartFanController()
     try:
         return _quickstart_run_terminal_chat_body(
             args,
             runtime_model=runtime_model,
             inspection=inspection,
+            smart_fans=smart_fans,
         )
     finally:
         if max_session is not None:
             max_session.stop()
+        if smart_fans is not None:
+            smart_fans.restore_now()
 
 
 def _quickstart_run_terminal_chat_body(
-    args: Any, *, runtime_model: str, inspection: dict[str, Any]
+    args: Any,
+    *,
+    runtime_model: str,
+    inspection: dict[str, Any],
+    smart_fans: Any | None = None,
 ) -> int:
     _apply_model_default_profile(
         args, _public_model_id_for_args(args, str(runtime_model))
@@ -20265,19 +20280,25 @@ def _quickstart_run_terminal_chat_body(
             if response_label == "MTPLX"
             else response_label
         )
-        payload = _quickstart_generate(
-            rt=rt,
-            inspection=inspection,
-            profile=profile,
-            args=args,
-            prompt=prompt,
-            history=history,
-            turn_index=turn_index,
-            max_tokens=max_tokens,
-            include_history=include_history,
-            stream_label=turn_label,
-            draft_sampler=draft_sampler,
-        )
+        if smart_fans is not None:
+            smart_fans.begin_request(str(turn_index))
+        try:
+            payload = _quickstart_generate(
+                rt=rt,
+                inspection=inspection,
+                profile=profile,
+                args=args,
+                prompt=prompt,
+                history=history,
+                turn_index=turn_index,
+                max_tokens=max_tokens,
+                include_history=include_history,
+                stream_label=turn_label,
+                draft_sampler=draft_sampler,
+            )
+        finally:
+            if smart_fans is not None:
+                smart_fans.end_request(str(turn_index))
         last_payload = payload
         text = str(payload["text"])
         if not payload.get("streamed"):
@@ -20648,15 +20669,7 @@ def _cmd_quickstart_public_impl(args: Any) -> int:
             # per-model default-profile resolution never overrides it.
             args._cli_flags = set(getattr(args, "_cli_flags", set()) or set())
             args._cli_flags.add("profile")
-        if choice.get("max"):
-            args.max = True
-            args.fan_mode = FAN_MODE_MAX
-        else:
-            # If onboarding declined a fan-backed mode (e.g. ThermalForge
-            # install was refused or failed), make sure --max from a stale
-            # config or shell alias does not silently re-enable it.
-            args.max = False
-            args.fan_mode = "default"
+        _apply_onboarding_fans(args, choice)
         chosen_target = choice.get("target")
         if chosen_target:
             raw_target = chosen_target

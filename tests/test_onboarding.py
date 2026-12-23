@@ -1082,6 +1082,23 @@ def test_start_invokes_onboarding_when_no_explicit_flags(tmp_path, monkeypatch):
     assert invocations[0]["port"] == 8000
     assert args._onboarded is True
     assert args.model == "mtplx/onboarded"
+    assert args.fan_mode == "default"
+
+
+@pytest.mark.parametrize("answer, typed, fans", [
+    ({"profile": "auto", "max": False}, None, "smart"),
+    ({"profile": "auto", "max": False}, "default", "default"),  # start --fresh --fan-mode default
+    ({"profile": "sustained", "max": False}, None, "default"),  # offered as "normal fan controller"
+    ({"profile": "sustained", "max": True}, None, "max"),
+])
+def test_setup_gives_smart_fans_only_to_auto(answer, typed, fans):
+    from types import SimpleNamespace
+
+    from mtplx.commands.public import _apply_onboarding_fans, fan_mode_from_args
+
+    args = SimpleNamespace(max=True, fan_mode=typed)  # --max left in a shell alias
+    _apply_onboarding_fans(args, answer)
+    assert fan_mode_from_args(args) == fans
 
 
 def test_start_skips_onboarding_with_explicit_flags(tmp_path, monkeypatch):

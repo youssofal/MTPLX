@@ -1,4 +1,5 @@
 from mtplx import thermal
+import json
 import subprocess
 import threading as _threading
 import time as _time
@@ -1685,7 +1686,118 @@ def test_smart_fan_leaves_fans_alone_that_somebody_set_by_hand(monkeypatch):
     _time.sleep(0.1)
     controller.end_request("long", wait_for_restore=True)
     assert calls == []
-    assert len(said) == 1 and "set by hand" in said[0]
+    assert len(said) == 1 and "Smart did not set" in said[0]
+
+
+def _play(monkeypatch, tmp_path, script, *, until=400.0, left_at_full_by=None):
+    """The real rule on pretend fans and a clock that jumps, so 8, 20 and 60 seconds cost nothing.
+
+    ``script`` holds (second, action) pairs. Returns the orders Smart sent as (second, what), and
+    the fans, the lease file and the controller as they stood at the end.
+    """
+    start, script = 1000.0, sorted(script, key=lambda step: step[0])
+    clock, orders = [start], []
+    fans = {"mode": "auto", "target_rpm": 2317, "actual_rpm": 2317, "raw": {"min_rpm": 2317, "max_rpm": 7826}}
+    marker = tmp_path / "max-active.json"
+
+    def order(what, **state):
+        orders.append((clock[0] - start, what))
+        fans.update(state)
+        return {"ok": True}
+
+    def apple():
+        return order("auto", mode="auto", target_rpm=2317)
+
+    def hooks():
+        token = thermal._write_max_marker()
+
+        def cleanup():
+            thermal._clear_max_marker(token)
+            return apple()
+
+        cleanup.owner_token = token
+        return cleanup
+
+    if left_at_full_by is not None:
+        fans.update(mode="manual", target_rpm=7826)
+        marker.write_text(json.dumps({"pid": left_at_full_by, "owner_token": "old"}))
+    monkeypatch.setattr(thermal, "MAX_MARKER_FILE", marker)
+    monkeypatch.setattr(thermal, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], time=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
+    monkeypatch.setattr(thermal, "detect_thermal_control", lambda: _FAKE_THERMALFORGE_DETECTION)
+    monkeypatch.setattr("mtplx.overdrive.detect_fan_count", lambda **_kw: 2)
+    monkeypatch.setattr(thermal.SmartFanController, "_may_take_the_fans", _MAY_TAKE_THE_FANS)
+    monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": 95.0, "sensor": "TCMb"})
+    monkeypatch.setattr(thermal, "fan_summary", lambda: {"ok": True, "fans": [dict(fans)]})
+    monkeypatch.setattr(thermal, "set_thermal_profile", lambda _p: order("full", mode="manual", target_rpm=7826))
+    monkeypatch.setattr(thermal, "restore_thermal_profile_verified", lambda **_kw: apple())
+    monkeypatch.setattr(thermal, "install_max_lifecycle_hooks", hooks)
+    controller = thermal.SmartFanController(desktop=False)
+
+    class Jump(_threading.Condition):
+        def wait(self, timeout=None):
+            if script and (timeout is None or script[0][0] + start <= clock[0] + timeout):
+                clock[0] = max(clock[0], script[0][0] + start)
+                script.pop(0)[1](controller, fans)
+            elif timeout is None or clock[0] + timeout > start + until:
+                controller._shutdown = True
+            else:
+                clock[0] += timeout
+
+    controller._cond = Jump(controller._lock)
+    controller._ensure_worker_locked = lambda: None
+    controller._worker_loop()
+    return SimpleNamespace(orders=orders, fans=fans, marker=marker, controller=controller)
+
+
+def _answers(*spans):
+    return [
+        step
+        for name, (begin, end) in enumerate(spans)
+        for step in (
+            (begin, lambda c, _f, name=name: c.begin_request(str(name))),
+            (end, lambda c, _f, name=name: c.end_request(str(name))),
+        )
+    ]
+
+
+def test_smart_fan_is_silent_for_every_short_answer_of_a_chat(monkeypatch, tmp_path):
+    # Five answers of 4 s with 12 s to read each one.
+    chat = _answers(*((16.0 * n, 16.0 * n + 4) for n in range(5)))
+    assert _play(monkeypatch, tmp_path, chat).orders == []
+    # Twelve agent steps of 4 s, 1 s apart, are one minute of work.
+    agent = _answers(*((5.0 * n, 5.0 * n + 4) for n in range(12)))
+    assert _play(monkeypatch, tmp_path, agent, until=100).orders == [(8, "full"), (79, "auto")]
+
+
+@pytest.mark.parametrize("second", [14, 205])
+def test_smart_fan_lets_go_when_somebody_sets_a_speed_after_it(monkeypatch, tmp_path, second):
+    """During the answer or in the hold after it: no new order, no restore, and no lease left that would restore."""
+    by_hand = (second, lambda _c, fans: fans.update(mode="manual", target_rpm=3000))
+    day = _play(monkeypatch, tmp_path, [*_answers((0, 200)), by_hand])
+    assert day.fans["target_rpm"] == 3000
+    assert max(at for at, _what in day.orders) < second
+    assert not day.marker.exists() and day.controller._cleanup is None
+    assert day.controller.status()["active"] is False
+
+
+def test_smart_fan_comes_back_once_the_fans_are_free_again(monkeypatch, tmp_path):
+    by_hand = (14, lambda _c, fans: fans.update(mode="manual", target_rpm=3000))
+    given_back = (100, lambda _c, fans: fans.update(mode="auto", target_rpm=2317))
+    day = _play(monkeypatch, tmp_path, [*_answers((0, 200)), by_hand, given_back])
+    assert day.orders[0] == (8, "full") and 100 < day.orders[1][0] <= 115
+    assert day.orders[-1] == (220, "auto")
+
+
+def test_smart_fan_heals_full_speed_left_by_a_session_that_died(monkeypatch, tmp_path):
+    day = _play(monkeypatch, tmp_path, _answers((0, 30)), left_at_full_by=99_999_999)
+    assert day.orders == [(8, "auto"), (8, "full"), (50, "auto")]
+
+
+def test_smart_fan_delay_counts_from_the_order_not_from_an_earlier_answer(monkeypatch, tmp_path):
+    day = _play(monkeypatch, tmp_path, _answers((0, 4), (300, 350)), until=340)
+    assert day.orders == [(308, "full")]
+    assert day.controller.status()["ramp_latency_s"] < 1
 
 
 def test_smart_fan_says_nothing_on_a_mac_without_fans(monkeypatch):
@@ -2078,7 +2190,7 @@ def test_smart_fan_end_request_during_in_flight_set_fan_rpm_restores_auto(monkey
     once set_fan_rpm finishes (distinct from detach(), which leaves fans untouched)."""
     calls: list[object] = []
     _patch_smart_fan_hardware(monkeypatch, calls)
-    fan_mode = ["auto"]
+    fan_mode, ordered = ["auto"], [1200]
 
     def track_profile(profile):
         calls.append(profile)
@@ -2099,7 +2211,7 @@ def test_smart_fan_end_request_during_in_flight_set_fan_rpm_restores_auto(monkey
             "fans": [
                 {
                     "mode": fan_mode[0],
-                    "target_rpm": 5000 if fan_mode[0] == "max" else 1200,
+                    "target_rpm": {"max": 5000, "manual": ordered[0]}.get(fan_mode[0], 1200),
                     "actual_rpm": 1200,
                     "max_capacity_rpm": 5000,
                     "raw": {"min_rpm": 1000},
@@ -2118,7 +2230,7 @@ def test_smart_fan_end_request_during_in_flight_set_fan_rpm_restores_auto(monkey
     def slow_set_fan_rpm(rpm):
         entered.set()
         assert release.wait(timeout=5.0)
-        fan_mode[0] = "manual"
+        fan_mode[0], ordered[0] = "manual", rpm
         calls.append(("rpm", rpm))
         return {"ok": True, "rpm": rpm}
 
