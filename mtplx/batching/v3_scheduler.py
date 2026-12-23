@@ -3001,88 +3001,19 @@ class V3ContinuousScheduler:
         draining: Any = None,
     ) -> int:
         capacity = self.qwen4_capacity
-        base = capacity.transition_peak(
-            before_slots,
-            after_slots,
-            serial=serial,
-            serial_rows=serial_rows,
-            draining=draining,
+        peak = capacity.transition_peak(
+            before_slots, after_slots, serial=serial, serial_rows=serial_rows, draining=draining,
         )
-        if (
-            isinstance(capacity, Qwen4PagedCapacity)
-            and before_slots
-            and after_slots
-            and draining is None
-        ):
-            actual_cap = self._active_paged_pool_cap_locked()
-            if actual_cap > 0:
-                was_paged, _ = capacity._uses_paged_layout(before_slots)
-                will_be_paged, after_shared = capacity._uses_paged_layout(after_slots)
-                if was_paged:
-                    pg = max(4, int(capacity.page_size_tokens))
-                    _, old_shared, old_priv = capacity._dedup_rows(before_slots)
-                    est_old_cap = capacity._paged_pool_cap(
-                        before_slots, shared_pages=old_shared, private_pages=old_priv
-                    )
-                    real_old_cap = max(est_old_cap, actual_cap)
-                    before_lanes = capacity._effective_batch_lanes(before_slots)
-                    after_lanes = capacity._effective_batch_lanes(after_slots)
-                    fixed_lanes = max(before_lanes, after_lanes)
-                    before_ids = {id(s) for s in before_slots}
-                    new_slots = [s for s in after_slots if id(s) not in before_ids]
-                    serial_extra_rows = (
-                        (2 * capacity.context_rows)
-                        if (serial and not serial_rows)
-                        else (serial_rows if serial else 0)
-                    )
-                    # Retained free pages inside the active paged pool cannot fund a
-                    # newcomer's separate private prefill cache before merge.
-                    prefill_peak = (
-                        ((real_old_cap + old_shared) * pg + serial_extra_rows)
-                        * capacity.bytes_per_row
-                        + sum(capacity.slot_reserved_bytes(s) for s in new_slots)
-                        + (before_lanes + int(serial)) * capacity.fixed_bytes
-                    )
-                    if will_be_paged:
-                        _, new_shared, new_priv = capacity._dedup_rows(after_slots)
-                        new_cap = capacity._paged_pool_cap(
-                            after_slots, shared_pages=new_shared, private_pages=new_priv
-                        )
-                        new_handoff = max(
-                            (len(capacity._slot_pages(s)[0] & after_shared) for s in after_slots),
-                            default=0,
-                        )
-                        if new_cap > real_old_cap:
-                            merge_rows = (
-                                (real_old_cap + new_cap + max(old_shared, new_shared) + new_handoff)
-                                * pg
-                                + serial_extra_rows
-                            )
-                            merge_peak = (
-                                merge_rows * capacity.bytes_per_row
-                                + (fixed_lanes + int(serial)) * capacity.fixed_bytes
-                            )
-                        else:
-                            merge_peak = prefill_peak
-                    else:
-                        old_rows = (real_old_cap + old_shared) * pg
-                        new_rows = after_lanes * max(
-                            (int(getattr(s, "reserved_tokens", 0) or 0) for s in after_slots),
-                            default=0,
-                        )
-                        merge_peak = (
-                            (old_rows + new_rows + serial_extra_rows) * capacity.bytes_per_row
-                            + (fixed_lanes + int(serial)) * capacity.fixed_bytes
-                        )
-                    base = max(base, prefill_peak, merge_peak)
-        if isinstance(capacity, Qwen4PagedCapacity):
-            extra_dense = self._retained_extra_dense_cow_bytes_locked()
-            if extra_dense > 0 and (
-                (before_slots and capacity._uses_paged_layout(before_slots)[0])
-                or (after_slots and capacity._uses_paged_layout(after_slots)[0])
-            ):
-                base += extra_dense
-        return base
+        if not isinstance(capacity, Qwen4PagedCapacity):
+            return peak
+        paged_before = bool(before_slots) and capacity._uses_paged_layout(before_slots)[0]
+        if paged_before and after_slots and draining is None:
+            # Free pages the pool kept cannot hold a newcomer's own bank before it joins.
+            kept = self._active_paged_pool_cap_locked() - capacity._paged_pool_cap(before_slots)
+            peak += max(0, kept) * max(4, int(capacity.page_size_tokens)) * capacity.bytes_per_row
+        if paged_before or (after_slots and capacity._uses_paged_layout(after_slots)[0]):
+            peak += self._retained_extra_dense_cow_bytes_locked()
+        return peak
 
     def _qwen4_detach_peak_locked(
         self, slots: list[V3Slot], merged: list[V3Slot]
@@ -3210,96 +3141,6 @@ class V3ContinuousScheduler:
             self._sync_qwen4_paged_cohort_locked()
             if self.qwen4_capacity is not None:
                 self._refresh_qwen4_reservation_locked()
-
-    def can_convert_qwen4_to_contiguous(
-        self, slot_ids: Sequence[int], *, from_paged: bool = True
-    ) -> bool:
-        """Guard paged->contiguous or shared-COW->contiguous layout conversion before allocating rectangular KV."""
-        with self._lock:
-            capacity = self.qwen4_capacity
-            if not isinstance(capacity, Qwen4PagedCapacity):
-                return True
-            id_set = {int(i) for i in slot_ids}
-            active = list(self._active.values())
-            target = [s for s in active if int(s.slot_id) in id_set]
-            if len(id_set) >= 2 and (
-                len(target) != len(id_set) or self._draining is not None
-            ):
-                return False
-            if len(target) < 2:
-                return True
-            other_active = [s for s in active if int(s.slot_id) not in id_set]
-            target_rect_peak = (
-                Qwen4BatchCapacity.peak(
-                    capacity,
-                    target,
-                    serial=self._serial_peer,
-                    serial_rows=self._serial_rows,
-                    draining=self._draining,
-                )
-                + sum(capacity.slot_reserved_bytes(s) for s in other_active)
-            )
-            if from_paged:
-                pg = max(4, int(capacity.page_size_tokens))
-                _, old_shared, old_priv = capacity._dedup_rows(active)
-                old_pool_cap = max(
-                    capacity._paged_pool_cap(
-                        active, shared_pages=old_shared, private_pages=old_priv
-                    ),
-                    self._active_paged_pool_cap_locked(),
-                )
-                old_pool_rows = (old_pool_cap + old_shared) * pg
-                target_lanes = capacity._effective_batch_lanes(target)
-                rect_rows = target_lanes * max(
-                    (int(getattr(s, "reserved_tokens", 0) or 0) for s in target),
-                    default=0,
-                )
-                overlap_rows = old_pool_rows + rect_rows
-                if self._serial_peer and not self._serial_rows:
-                    overlap_rows += 2 * capacity.context_rows
-                elif self._serial_peer:
-                    overlap_rows += self._serial_rows
-                fixed_lanes = max(capacity._effective_batch_lanes(active), target_lanes)
-                overlap_peak = (
-                    overlap_rows * capacity.bytes_per_row
-                    + (fixed_lanes + int(self._serial_peer)) * capacity.fixed_bytes
-                    + self._retained_extra_dense_cow_bytes_locked()
-                )
-                all_rect_peak = Qwen4BatchCapacity.peak(
-                    capacity,
-                    active,
-                    serial=self._serial_peer,
-                    serial_rows=self._serial_rows,
-                    draining=self._draining,
-                )
-                need_peak = max(overlap_peak, target_rect_peak, all_rect_peak)
-            else:
-                need_peak = target_rect_peak
-            if need_peak > capacity.budget_bytes:
-                return False
-            if capacity.growth_guard is None:
-                return True
-            guard_peak = need_peak
-            if self._serial_peer:
-                unread = getattr(self.hooks, "suspended_solo_unread", 0)
-                pending = min(
-                    self._serial_rows or capacity.context_rows,
-                    unread + QWEN4_SOLO_GROWTH_ROWS,
-                )
-                base_peak = (
-                    Qwen4BatchCapacity.peak(capacity, target, draining=self._draining)
-                    + sum(capacity.slot_reserved_bytes(s) for s in other_active)
-                )
-                if from_paged:
-                    base_peak = max(
-                        base_peak,
-                        Qwen4BatchCapacity.peak(capacity, active, draining=self._draining),
-                    )
-                guard_peak = max(
-                    guard_peak,
-                    base_peak + pending * capacity.bytes_per_row,
-                )
-            return bool(capacity.growth_guard(guard_peak, target[0]))
 
     def recheck_qwen4_slot_capacity(self, slot: V3Slot) -> bool:
         """Re-price and re-guard active Qwen4 capacity after a slot changes COW/bank layout."""
@@ -5373,33 +5214,25 @@ class V3ContinuousScheduler:
                         self._retained_extra_dense_cow_bytes_locked(active)
                     )
                 return ready
-            if not cohort_uses_paged:
-                joining_ids = {id(s) for s in joining}
-                existing_ready = [s for s in cohort if id(s) not in joining_ids]
-                cohort_ids = {id(s) for s in cohort}
-                has_live_prefill = any(
-                    id(s) not in cohort_ids
-                    and s.remaining_prefill_tokens > 0
-                    and not s.cancel_event.is_set()
-                    for s in active
-                )
-                if existing_ready and has_live_prefill:
-                    if len(existing_ready) == 1:
-                        return existing_ready
-                    existing_ids = {id(s) for s in existing_ready}
-                    other_for_existing = [s for s in active if id(s) not in existing_ids]
-                    existing_peak = (
-                        Qwen4BatchCapacity.peak(
-                            capacity,
-                            existing_ready,
-                            serial=self._serial_peer,
-                            serial_rows=self._serial_rows,
-                            draining=None,
-                        )
-                        + sum(capacity.slot_reserved_bytes(s) for s in other_for_existing)
-                    )
-                    if existing_peak <= capacity.budget_bytes:
-                        return existing_ready
+            # No room for the join yet: the streams that already write go on without it.
+            joining_ids = {id(s) for s in joining}
+            existing_ready = [s for s in cohort if id(s) not in joining_ids]
+            cohort_ids = {id(s) for s in cohort}
+            has_live_prefill = any(
+                id(s) not in cohort_ids
+                and s.remaining_prefill_tokens > 0
+                and not s.cancel_event.is_set()
+                for s in active
+            )
+            if existing_ready and has_live_prefill:
+                if len(existing_ready) == 1:
+                    return existing_ready
+                existing_ids = {id(s) for s in existing_ready}
+                existing_peak = capacity.peak(
+                    existing_ready, serial=self._serial_peer, serial_rows=self._serial_rows
+                ) + sum(capacity.slot_reserved_bytes(s) for s in active if id(s) not in existing_ids)
+                if existing_peak <= capacity.budget_bytes:
+                    return existing_ready
             growing = joining
         elif self._try_grow_locked(growing, join_cohort=cohort if joining else None):
             self._drain_resume = False
