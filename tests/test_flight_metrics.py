@@ -126,3 +126,22 @@ def test_device_watts_use_independent_aligned_samples_and_reject_idle_gaps():
     assert (m["package_w"], m["gpu_power_w"], m["cpu_power_w"]) == (40, 30, 4)
     assert "package_w" not in sample(3.5, 270, 155, 56)
     assert "package_w" not in sample(12, 900, 455, 180)
+
+
+def test_each_second_says_how_much_of_the_cpu_power_is_our_own():
+    from mtplx.server.chip_energy import own_cpu_joules
+
+    rec = flight.FlightRecorder(None)
+    first, second, no_reading = (
+        dict(ts=ts, energy_basis="clpc_package", cpu_total_j=cpu, **own)
+        for ts, cpu, own in ((1, 50, {"own_cpu_total_j": 7.0}), (2, 59, {"own_cpu_total_j": 7.5}), (3, 62, {}))
+    )
+    for sample in (first, second, no_reading):
+        rec._add_interval_power(sample)
+    assert (second["cpu_power_w"], second["own_cpu_w"]) == (9, 0.5)
+    assert no_reading["cpu_power_w"] == 3 and "own_cpu_w" not in no_reading
+    if sys.platform == "darwin":
+        before = own_cpu_joules()
+        sum(range(3_000_000))
+        # A virtual Mac may count no energy at all.
+        assert 0 <= before <= own_cpu_joules() < before + 100

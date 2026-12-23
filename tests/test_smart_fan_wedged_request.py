@@ -41,7 +41,7 @@ def _controller(monkeypatch, state, calls):
     monkeypatch.setenv("MTPLX_SMART_FAN_STALE_LEASE_S", "0.2")
     return thermal.SmartFanController(
         restore_delay_s=0,
-        sensorless_delay_s=0,
+        quiet_start_s=0,
         activity_probe=lambda: openai_mod.ServerState._smart_fan_activity_probe(state),
     )
 
@@ -142,6 +142,7 @@ def test_a_parked_cool_request_reconciles_lease_without_touching_hardware(monkey
     monkeypatch.setenv("MTPLX_SMART_FAN_STALE_LEASE_S", "0.15")
     controller = thermal.SmartFanController(
         restore_delay_s=0,
+        quiet_start_s=0,
         activity_probe=lambda: openai_mod.ServerState._smart_fan_activity_probe(state),
     )
     try:
@@ -159,19 +160,18 @@ def test_a_parked_cool_request_reconciles_lease_without_touching_hardware(monkey
         controller._shutdown = True
 
 
-def test_a_parked_hot_request_ramps_and_restores_with_default_sensorless_delay(monkeypatch):
-    """With a hot die sensor (>=90C) and default sensorless_delay_s, a wedged
-    request ramps immediately and restores Apple auto once the stale-lease
-    reconciler fires."""
+def test_a_parked_hot_request_ramps_and_restores(monkeypatch):
+    """On a hot chip (>=90C) a wedged request ramps and restores Apple auto
+    once the stale-lease reconciler fires."""
     calls: list[str] = []
     state = _RegisteredRequest(deadline_s=0.15)
     _patch_smart_fan_hardware(monkeypatch, calls)
     monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": 95.0, "sensor": "TCMb"})
     monkeypatch.setattr(thermal.SmartFanController, "_ACTIVITY_POLL_INTERVAL_S", 0.02)
     monkeypatch.setenv("MTPLX_SMART_FAN_STALE_LEASE_S", "0.15")
-    monkeypatch.setenv("MTPLX_SMART_FAN_SOAK_RELEASE_C", "0")
     controller = thermal.SmartFanController(
         restore_delay_s=0,
+        quiet_start_s=0,
         desktop=False,
         activity_probe=lambda: openai_mod.ServerState._smart_fan_activity_probe(state),
     )

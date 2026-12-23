@@ -891,17 +891,20 @@ def _add_fan_mode_args(
     max_help: str,
     concise: bool = False,
     max_full_help: str | None = None,
+    server: bool = False,
 ) -> None:
+    """``server`` commands run long work, so without a choice they get Smart, like the app."""
     group = parser.add_mutually_exclusive_group()
     fan_full_help = (
-        "Fan policy: default (macOS), smart (boost during decode), max, or overdrive."
+        "Fan policy: smart (silent for short answers, full speed for long work), "
+        "default (Apple's curve), or max." + (" Smart when not set." if server else "")
     )
     _add_concise_argument(
         group,
         "--fan-mode",
         choices=_CLI_FAN_MODE_CHOICES,
-        default="default",
-        help="Fan policy: default, smart, max, or overdrive." if concise else fan_full_help,
+        default=None if server else "default",
+        help="Fan policy: smart, default or max." if concise else fan_full_help,
         full_help=fan_full_help if concise else None,
     )
     _add_concise_argument(
@@ -3691,6 +3694,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_batching_args(start_server_group, advanced=True)
     _add_fan_mode_args(
         start_server_group,
+        server=True,
         max_help="Alias for --fan-mode max (Sustained Max).",
         concise=True,
         max_full_help="Alias for --fan-mode max (Sustained Max with sustained profile).",
@@ -4379,6 +4383,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_fan_mode_args(
         quickstart_server_p,
+        server=True,
         max_help=(
             "Compatibility alias for --fan-mode max for the server lifetime; "
             "combined with the sustained profile this is Sustained Max"
@@ -5877,6 +5882,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_batching_args(serve_server_group, advanced=True)
     _add_fan_mode_args(
         serve_server_group,
+        server=True,
         max_help="Alias for --fan-mode max for the server lifetime.",
         concise=True,
     )

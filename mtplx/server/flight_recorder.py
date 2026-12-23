@@ -49,6 +49,7 @@ from typing import Any, Callable
 from mtplx import thermal_pressure
 from mtplx.decode_timing import decode_rate, token_span_rate
 from mtplx.server.flight_history import FlightHistory
+from mtplx.server.chip_energy import own_cpu_joules
 
 _LOG = logging.getLogger(__name__)
 
@@ -97,7 +98,7 @@ _MEM_ENUM_KEYS = frozenset("engine_path compute_mode gen_mode scheduler_mode kv_
 _HARDWARE_KEYS = frozenset(
     "gpu_freq_mhz gpu_active_residency_pct gpu_power_w package_w gpu_cltm_clamped_pct "
     "gpu_temp_avg_c soc_hotspot_temp_c fan_rpm telemetry_age_s "
-    "gpu_total_j cpu_total_j package_total_j".split()
+    "gpu_total_j cpu_total_j package_total_j own_cpu_total_j".split()
 )
 
 
@@ -165,7 +166,8 @@ def _sample_memory(state: Any = None) -> dict[str, Any]:
         energy = state.flight_energy_sample()
         if energy:
             out.update(energy_basis=energy["energy_basis"], cpu_total_j=energy["cpu_energy_joules"],
-                       gpu_total_j=energy["gpu_energy_joules"], package_total_j=energy["energy_joules"])
+                       gpu_total_j=energy["gpu_energy_joules"], package_total_j=energy["energy_joules"],
+                       own_cpu_total_j=own_cpu_joules())
     if (bank := getattr(getattr(state, "sessions", None), "bank", None)) is not None:
         with suppress(Exception):
             if isinstance(raw := getattr(bank, "_entries", None), dict):
@@ -358,7 +360,8 @@ class FlightRecorder:
         dt = event["ts"] - prev["ts"]
         if not 0 < dt <= 2.5:
             return
-        for section, label in (("cpu", "cpu_power_w"), ("gpu", "gpu_power_w"), ("package", "package_w")):
+        # own_cpu_w is this process's part of cpu_power_w: the rest is other programs.
+        for section, label in (("cpu", "cpu_power_w"), ("own_cpu", "own_cpu_w"), ("gpu", "gpu_power_w"), ("package", "package_w")):
             key = section + "_total_j"
             if key in prev and key in event and event[key] > prev[key]:
                 event[label] = round((event[key] - prev[key]) / dt, 3)

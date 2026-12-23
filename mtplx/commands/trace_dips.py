@@ -10,7 +10,7 @@ from statistics import fmean, median
 
 _HARDWARE = {
     "gpu_freq_mhz": "GPU MHz", "gpu_active_residency_pct": "busy %",
-    "gpu_power_w": "GPU W", "cpu_power_w": "CPU W", "package_w": "package W",
+    "gpu_power_w": "GPU W", "cpu_power_w": "CPU W", "own_cpu_w": "of it MTPLX W", "package_w": "package W",
     "gpu_cltm_clamped_pct": "clamped %", "gpu_temp_avg_c": "GPU °C",
     "soc_hotspot_temp_c": "hotspot °C", "fan_rpm": "fan RPM", "telemetry_age_s": "age s",
 }

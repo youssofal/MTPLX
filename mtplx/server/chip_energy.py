@@ -1,6 +1,7 @@
 """IOReport scalar energy counters verified for the macOS 27 T6050 driver."""
 
 import ctypes as ct
+import os
 import platform
 import plistlib
 
@@ -15,6 +16,13 @@ _SCALAR_POWER = 0x100020001  # One simple integer, power category, one element.
 def _bind(fn, result, *args):
     fn.restype, fn.argtypes = result, args
     return fn
+
+
+def own_cpu_joules() -> float | None:
+    """CPU energy this process has used, by the kernel's own account."""
+    usage = (ct.c_uint64 * 64)()  # struct rusage_info_v6 has 58 words, ri_energy_nj is word 42
+    failed = ct.CDLL(None).proc_pid_rusage(os.getpid(), 6, usage)
+    return None if failed else usage[42] * 1e-9
 
 
 def _driver_id(sampler) -> int:

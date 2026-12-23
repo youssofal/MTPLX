@@ -22,7 +22,7 @@ _NUMBERS = frozenset("""
     sys_wired_bytes bank_bytes bank_lease_bytes bank_entries bank_lease_entries v3_active
     v3_prefill v3_decode v3_waiting v3_postcommit v3_reserved_bytes
     gpu_freq_mhz gpu_active_residency_pct gpu_power_w cpu_power_w package_w gpu_cltm_clamped_pct
-    gpu_total_j cpu_total_j package_total_j
+    gpu_total_j cpu_total_j package_total_j own_cpu_total_j own_cpu_w
     gpu_temp_avg_c soc_hotspot_temp_c fan_rpm telemetry_age_s powermode battery_pct
     logged_at_s completed_at_s request_received_monotonic_s request_elapsed_s decode_elapsed_s
     request_cancelled request_vision_images active_priority prefill_preemptions prefill_preemption_wait_s

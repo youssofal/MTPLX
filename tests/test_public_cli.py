@@ -16,6 +16,7 @@ import pytest
 
 from mtplx.cli import build_parser, main
 from mtplx.commands import public
+from mtplx.fan_mode import fan_mode_from_args
 from mtplx.profiles import (
     DEFAULT_HF_MODEL_ID,
     DEFAULT_PUBLIC_MODEL_ID,
@@ -6386,7 +6387,9 @@ def test_chat_and_serve_default_to_sustained_mode():
     assert serve_app_args.app_launch_id == "native-123"
     assert serve_args.reasoning is None
     assert serve_args.stock_ar is False
-    assert serve_args.fan_mode == "default"
+    # Nobody chose a fan setting, so a server runs Smart, like the app.
+    assert serve_args.fan_mode is None and fan_mode_from_args(serve_args) == "smart"
+    assert fan_mode_from_args(run_args) == fan_mode_from_args(chat_args) == "default"
     assert serve_max_args.max is True
     assert serve_smart_args.max is False
     assert serve_smart_args.fan_mode == "smart"
