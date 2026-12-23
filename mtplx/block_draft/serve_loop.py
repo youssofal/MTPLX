@@ -62,7 +62,7 @@ from ..graphbank import (
     promote_kv_cache_offsets,
 )
 from .. import progress_heartbeat
-from ..rehearsal import Rehearsal, Walk, invented_tokens, stretch
+from ..rehearsal import Rehearsal, Walk, active as rehearsing_now, invented_tokens, stretch
 from ..rope_origin import as_rope_delta, stamp_rope_delta
 from ..sampling import (
     NonFiniteLogitsError,
@@ -4063,12 +4063,20 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             progress_heartbeat.tick()
         else:
             chunk_size = _resolve_prefill_chunk_size(total)
-            from ..generation import spans_within_gpu_timeout
+            from ..generation import SHORT_ENDS, spans_within_gpu_timeout, split_short_end
 
             spans = spans_within_gpu_timeout([
                 (start, min(total, start + chunk_size))
                 for start in range(start_pos, total, chunk_size)
             ])
+            _checkpoint_ends = frozenset(int(e) for _, e in spans)
+            if getattr(self, "is_widened", False) and not self._has_ssd_ple and self.vision_splice is None:
+                spans = split_short_end(spans)
+                if rehearsing_now() is not None and total - start_pos == sum(SHORT_ENDS):
+                    spans, end = [], start_pos
+                    for rows in SHORT_ENDS:  # lay_out_rehearsal: one piece of every width
+                        spans.append((end, end + rows))
+                        end += rows
             lookahead_ctx: Any = contextlib.nullcontext()
             if self._has_ssd_ple and spans:
                 try:
@@ -4170,7 +4178,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     )
                     suffix_total = max(0, int(total) - int(start_pos))
                     _natural_span_ends = frozenset(int(e) for _, e in spans)
-                    _boundary_capture_ends = _natural_span_ends | frozenset(
+                    _boundary_capture_ends = _checkpoint_ends | frozenset(
                         int(e) for e in gdn_boundary_edges
                     )
                     _tokens_since_clear = 0
@@ -12114,7 +12122,12 @@ def lay_out_rehearsal(
     """The invented chat of a rehearsal that starts with ``opening`` (a picture's rows stay
     in place there): its tokens, its cache and how many tokens that holds."""
 
-    prompt = [*opening, *invented_tokens(24)]
+    from ..generation import SHORT_ENDS
+
+    # Idle, the prompt has a piece of every width a prompt can end in. Not before the ready
+    # line: the first start after an update builds the kernels of each.
+    ending = 24 if opening or rehearsal.seconds is not None else sum(SHORT_ENDS)
+    prompt = [*opening, *invented_tokens(ending)]
     if rehearsal.context <= len(prompt):
         return prompt, None, 0
     model = _text_model_of(rt)
@@ -12123,4 +12136,4 @@ def lay_out_rehearsal(
     held = rehearsal.held = stretch(cache, rehearsal.context)
     if not held:
         return prompt, None, 0
-    return [*opening, *invented_tokens(held + 16 - len(opening))], cache, held
+    return [*opening, *invented_tokens(held + ending - len(opening))], cache, held

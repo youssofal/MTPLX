@@ -59143,8 +59143,6 @@ class _BackgroundWarmup:
             if self.steps and _server_vision_spec(state) is not None:
                 # Its rounds run the same programs. What is new to it is the picture tower.
                 self.steps.append({**self.steps[0], "kind": "picture"})
-            if self.steps and status_host.get("first_size_proved"):  # before the ready line
-                self.steps[0]["state"] = "ok"
         self.steps += [
             {"kind": "lane", "name": s.name, "state": "pending", "elapsed_s": 0.0, "yields": 0}
             for s in _rehearsal.STEPS
@@ -59276,8 +59274,6 @@ class _BackgroundWarmup:
             self._publish()
 
     def _run_step_inner(self, index: int) -> None:
-        while index < len(self.steps) and self.steps[index]["state"] == "ok":
-            index += 1
         if index >= len(self.steps):
             self._finish()
             return
@@ -59422,9 +59418,10 @@ class _BackgroundWarmup:
             prompt, splice = _materialize_vision_splice(
                 self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:]]
             )
-        # As long as a chat gets before it opens on the next size.
+        # As long as a chat gets before it opens on the next size: the rehearsal's own
+        # prompt (generation.SHORT_ENDS) and 1,024 tokens of answer still have to fit.
         rows = int(step["rows"])
-        with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1100)) as rehearsal:
+        with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1400)) as rehearsal:
             generated = _idle_generation(
                 self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice
             )
@@ -59620,7 +59617,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
             # With the block drafter and on Nano the work goes into the programs a first
             # answer runs on; the idle server proves the rest.
             with _rehearsal.rehearsing(0, seconds=START_REHEARSAL_S) if rehearse else nullcontext() as guard:
-                made = _run_generation(
+                return _run_generation(
                     state,
                     prompt_ids,
                     max_tokens=None if rehearse else warmup_tokens,
@@ -59631,8 +59628,6 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                     request_observability={"warmup": True},
                     cancel_event=guard,
                 )
-            status["first_size_proved"] = bool(rehearse and guard.walk is not None and guard.walk.proved)
-            return made
 
         generated = _submit_foreground_model_work(state, warm, batch_key="startup.warmup").result()
     except BaseException as exc:
