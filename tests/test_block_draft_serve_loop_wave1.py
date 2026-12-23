@@ -767,12 +767,19 @@ def test_tail_2048_prefill_tap_capture_even_with_capture_skip_zero(
 # ---------------------------------------------------------------------------
 
 
+def _tiny_weights(*names: str) -> bytes:
+    head = json.dumps(
+        {n: {"dtype": "U8", "shape": [1], "data_offsets": [i, i + 1]} for i, n in enumerate(names)}
+    ).encode()
+    return len(head).to_bytes(8, "little") + head + bytes(len(names))
+
+
 def test_is_complete_drafter_dir_validates_index_json_and_symlinks(tmp_path: Path) -> None:
     d_ok = tmp_path / "ok_sharded"
     d_ok.mkdir()
     (d_ok / "config.json").write_text("{}", encoding="utf-8")
-    (d_ok / "model-00001-of-00002.safetensors").write_bytes(b"a")
-    (d_ok / "model-00002-of-00002.safetensors").write_bytes(b"b")
+    (d_ok / "model-00001-of-00002.safetensors").write_bytes(_tiny_weights("w1"))
+    (d_ok / "model-00002-of-00002.safetensors").write_bytes(_tiny_weights("w2"))
     idx_payload = {
         "weight_map": {
             "w1": "model-00001-of-00002.safetensors",
@@ -790,7 +797,7 @@ def test_is_complete_drafter_dir_validates_index_json_and_symlinks(tmp_path: Pat
     blobs = tmp_path / "blobs"
     blobs.mkdir()
     blob = blobs / "sha_blob"
-    blob.write_bytes(b"blob")
+    blob.write_bytes(_tiny_weights("w2"))
     (d_ok / "model-00002-of-00002.safetensors").symlink_to(blob)
     assert sl._is_complete_drafter_dir(d_ok) is True
 
@@ -803,14 +810,14 @@ def test_is_complete_drafter_dir_validates_index_json_and_symlinks(tmp_path: Pat
     d_trav.mkdir()
     (d_trav / "config.json").write_text("{}", encoding="utf-8")
     outside = tmp_path / "outside.safetensors"
-    outside.write_bytes(b"x")
+    outside.write_bytes(_tiny_weights("w"))
     (d_trav / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"w": "../outside.safetensors"}}), encoding="utf-8"
     )
     assert sl._is_complete_drafter_dir(d_trav) is False
 
     # Corrupt index JSON or empty weight_map fails closed.
-    (d_trav / "model.safetensors").write_bytes(b"y")
+    (d_trav / "model.safetensors").write_bytes(_tiny_weights("w"))
     (d_trav / "model.safetensors.index.json").write_text("{bad json", encoding="utf-8")
     assert sl._is_complete_drafter_dir(d_trav) is False
     (d_trav / "model.safetensors.index.json").write_text(
@@ -818,9 +825,11 @@ def test_is_complete_drafter_dir_validates_index_json_and_symlinks(tmp_path: Pat
     )
     assert sl._is_complete_drafter_dir(d_trav) is False
 
-    # Single-shard directory without index.json passes.
+    # Single-shard directory without index.json passes, unless its file was cut short.
     (d_trav / "model.safetensors.index.json").unlink()
     assert sl._is_complete_drafter_dir(d_trav) is True
+    (d_trav / "model.safetensors").write_bytes(_tiny_weights("w")[:-1])
+    assert sl._is_complete_drafter_dir(d_trav) is False
 
 
 # ---------------------------------------------------------------------------

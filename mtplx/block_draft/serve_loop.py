@@ -921,40 +921,11 @@ def is_block_drafter_disabled_by_env(env_override: str | None = None) -> bool:
 
 
 def _is_complete_drafter_dir(path: Path) -> bool:
-    """Return True iff ``path`` has ``config.json`` and every required non-zero safetensors shard."""
+    """True when ``path`` holds a drafter that can be loaded: fully downloaded, no file cut short."""
 
-    try:
-        if not path.is_dir() or not (path / "config.json").is_file():
-            return False
-        shards = list(path.glob("*.safetensors"))
-        if any((not entry.is_file() or entry.stat().st_size <= 0) for entry in shards):
-            return False
-        index_path = path / "model.safetensors.index.json"
-        if index_path.exists() or index_path.is_symlink():
-            if not index_path.is_file():
-                return False
-            data = json.loads(index_path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                return False
-            weight_map = data.get("weight_map")
-            if not isinstance(weight_map, dict) or not weight_map:
-                return False
-            indexed_shards: set[str] = set()
-            for raw_name in weight_map.values():
-                if not isinstance(raw_name, str) or not raw_name.strip():
-                    return False
-                indexed_shards.add(raw_name)
-            for shard_name in indexed_shards:
-                rel = Path(shard_name)
-                if rel.is_absolute() or ".." in rel.parts:
-                    return False
-                shard_path = path / rel
-                if not shard_path.is_file() or shard_path.stat().st_size <= 0:
-                    return False
-            return True
-        return bool(shards)
-    except (OSError, ValueError, TypeError):
-        return False
+    from ..hf_loader import _optional_drafter_dir_is_valid
+
+    return _optional_drafter_dir_is_valid(path)
 
 
 def block_drafter_dir_has_weights(path: str | Path) -> bool:
