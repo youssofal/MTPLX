@@ -85,6 +85,8 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
     int channels = 0;
     bool uncached = false;  // read around the page cache
     float keep = 0.9f;  // how much of an expert's score survives one turn
+    int row_picks = 1;  // experts a row picks, best first
+    int named = 1;  // how many of those are worth reading when a layer is only guessed
   };
 
   // `slots[layer * parts + part]` is an evaluated array whose first axis is the

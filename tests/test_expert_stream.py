@@ -273,7 +273,7 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
     """Two layers, each asking while other work runs, recorded once and replayed on new picks."""
 
     shards, dtype = _pack(tmp_path, **KERNEL_SIZE), mx.bfloat16
-    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [16, 21], uncached=False)
+    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [16, 21], uncached=False, row_picks=4)
     whole = [_resident(shards, layer, 64) for layer in (3, 6)]
     mx.random.seed(5)
     gates = [mx.random.normal((256, 64)) for _ in range(2)]

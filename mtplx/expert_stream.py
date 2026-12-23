@@ -42,6 +42,8 @@ PARTS = (("w1", "weight"), ("w1", "weight_scale"), ("w2", "weight"), ("w2", "wei
 # How much of an expert's use count survives a round. Best of six on recorded
 # coding and prose answers at every slot count from 25% to 80%.
 KEEP = 0.98
+# How many of a row's picks are read early when a layer is only guessed, best first.
+NAMED = 6
 # Experts of one read of a wide prompt pass, how many such reads the stage holds, and
 # the most picks the GPU gets at once (8 KB of scratch each).
 GROUP = 32
@@ -161,7 +163,7 @@ def _cut(names: np.ndarray, counts: np.ndarray, pieces: int) -> deque[np.ndarray
 class ExpertStream:
     """The streamed experts of one loaded model."""
 
-    def __init__(self, table: ExpertTable, slots: Sequence[int], *, uncached: bool) -> None:
+    def __init__(self, table: ExpertTable, slots: Sequence[int], *, uncached: bool, row_picks: int = 10) -> None:
         native = _engine.native_module()
         self.table, self.slots = table, [int(count) for count in slots]
         # The reader stores an expert as ``moe_gpu_layout`` does at load, or in the
@@ -190,7 +192,7 @@ class ExpertStream:
         self.bank = native.ExpertBank(
             len(table.sublayers), table.experts, table.part_bytes, table.files,
             table.file_of.ravel().tolist(), table.offset_of.ravel().tolist(),
-            self.arrays, *layout, uncached, KEEP,
+            self.arrays, *layout, uncached, KEEP, row_picks, min(NAMED, row_picks),
         )
 
     @property
@@ -492,9 +494,9 @@ def slots_for_this_mac(config: dict, shards: list[Path]) -> Optional[int]:
     return placement.slots
 
 
-def open_stream(shards: list[Path], slots: int) -> ExpertStream:
+def open_stream(shards: list[Path], slots: int, row_picks: int) -> ExpertStream:
     from .memory_plan import GIB, effective_planning_ram_bytes
 
     # A Mac this small has no room for a second copy of the experts in the page cache.
     uncached = (effective_planning_ram_bytes() or 0) <= 48 * GIB
-    return ExpertStream(read_table(shards), share_slots(slots), uncached=uncached)
+    return ExpertStream(read_table(shards), share_slots(slots), uncached=uncached, row_picks=row_picks)

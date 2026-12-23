@@ -270,7 +270,8 @@ ExpertBank::ExpertBank(Spec spec, std::vector<mx::array> slots)
       mailbox_(mx::full({spec_.layers, 5, kMaxPicks}, -1, mx::int32)) {
   const size_t parts = spec_.part_bytes.size();
   const size_t entries = (size_t)spec_.layers * (size_t)spec_.experts * parts;
-  if (parts == 0 || spec_.layers < 1 || arrays_.size() != ((size_t)spec_.layers + 1) * parts ||
+  if (parts == 0 || spec_.layers < 1 || spec_.row_picks < 1 || spec_.named > spec_.row_picks ||
+      arrays_.size() != ((size_t)spec_.layers + 1) * parts ||
       spec_.file_of.size() != entries || spec_.offset_of.size() != entries) {
     throw std::invalid_argument("The expert table does not match the slots");
   }
@@ -564,14 +565,17 @@ void ExpertBank::order_ahead(const Ticket& ticket) {
   const int32_t* guess = box_ + (size_t)ticket.layer * kBoxInts + 4 * kMaxPicks;
   const uint32_t turn = layer.turn + 1;
   misses_.clear();
-  for (int i = 0; i < ticket.count; ++i) {
-    const int expert = guess[i];
-    if (expert < 0 || expert >= spec_.experts || layer.likely[(size_t)expert] == turn) {
-      continue;
-    }
-    layer.likely[(size_t)expert] = turn;
-    if (layer.slot_of[(size_t)expert] < 0) {
-      misses_.push_back(Miss{expert, -1});
+  // Every row's best first: the further down a row's list, the likelier the guess is wrong.
+  for (int rank = 0; rank < spec_.named; ++rank) {
+    for (int i = rank; i < ticket.count; i += spec_.row_picks) {
+      const int expert = guess[i];
+      if (expert < 0 || expert >= spec_.experts || layer.likely[(size_t)expert] == turn) {
+        continue;
+      }
+      layer.likely[(size_t)expert] = turn;
+      if (layer.slot_of[(size_t)expert] < 0) {
+        misses_.push_back(Miss{expert, -1});
+      }
     }
   }
   if (misses_.empty()) {
