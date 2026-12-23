@@ -250,9 +250,10 @@ public final class MTPLXBackendStore: ObservableObject {
     /// Stored on every snapshot, so its clock is always current. Announced
     /// only when something besides the engine's timestamp and uptime
     /// changed: those two differ in every snapshot, and an idle engine
-    /// would otherwise wake every view once a second for nothing. The ages
-    /// on the Activity and Cache pages ("2 min ago") are drawn from the
-    /// clock, so an idle engine still announces itself every 15 seconds.
+    /// would otherwise wake every view once a second for nothing. An idle
+    /// engine still announces itself every 15 seconds, for anything drawn
+    /// from the snapshot's clock; the "12s ago" labels keep their own time
+    /// (`AgeLabel`).
     public private(set) var snapshot: DashboardSnapshot? {
         willSet {
             let now = newValue?.ts ?? 0
