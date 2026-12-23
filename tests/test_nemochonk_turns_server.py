@@ -12,7 +12,7 @@ from mtplx import generation
 from mtplx.model_scheduler import ModelWorkScheduler
 from mtplx.server import openai
 from mtplx.server.inkling_streams import StreamHub
-from tests.test_inkling_streams_server import concurrently, request, token_for, wait_for
+from tests.test_inkling_streams_server import _install, _install_state, concurrently, request, token_for, wait_for
 from tests.test_server_openai import _fake_streaming_session_state
 
 
@@ -129,3 +129,13 @@ def test_a_request_of_higher_priority_gets_the_lock_during_a_read(nano):
     finally:
         generation._prefill_boundary = read
     assert seen == [2] and not state.lock.locked()
+
+
+@pytest.mark.parametrize("plan, says", [("big", "up to 16 write in turns"), ("small", "up to 2 write in turns")])
+def test_the_server_says_how_many_chats_write(monkeypatch, plan, says):
+    state, lines = _install_state(plan=plan, backend="nemochonk"), []
+    for name, value in dict(kv_bytes_per_token_effective=40_000, aux_bytes_per_token=0, mtp_history_bytes_per_token=5_000,
+                            fixed_cache_bytes=24 << 20).items():
+        setattr(state.memory_plan, name, value)
+    hub, off = _install(state, monkeypatch, lines)
+    assert off is None and hub.lane == "nano_turns" and says in lines[-1], lines
