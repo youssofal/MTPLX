@@ -9141,8 +9141,9 @@ def start_cache_copies(*caches: Optional[list[Any]]) -> None:
     mx.async_eval([a for cache in caches for entry in cache or () for a in qwen4_cache_arrays(entry)])
 
 
-# New banks that may be in flight at once while the old ones are still there.
-_REGROUP_IN_FLIGHT_BYTES = 256 << 20
+# New banks that may be in flight at once while the old ones are still there. A layer of long
+# conversations is larger, so those are still moved one layer at a time.
+_REGROUP_IN_FLIGHT_BYTES = 128 << 20
 
 
 def regroup_by_layer(change: Callable[..., list[Any]], *sources: list[Any]) -> list[list[Any]]:
