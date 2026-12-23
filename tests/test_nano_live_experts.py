@@ -141,21 +141,8 @@ def test_live_channels_give_the_row_kernels_bits(experts, dtype: mx.Dtype, rows:
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_prompts_read_both_layouts_alike(experts, dtype: mx.Dtype, tensor_units: bool) -> None:
-    weight, scales = experts
-    rng = np.random.default_rng(40)
-    h = _activations(rng, 400, dtype)
-    ids = mx.array(rng.integers(0, E, (40, 10)).astype(np.int32))
-    by_row = nc_moe.moe_mxfp4_down(h, weight, scales, ids)
-    cols = nc_moe.moe_mxfp4_down(
-        h, nc_moe.moe_gpu_layout(weight, down=True), nc_moe.moe_gpu_layout(scales, down=True), ids
-    )
-    assert np.array_equal(_bits(by_row), _bits(cols))
-
-
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("rows", [1, 2, 3, 4, 7, 32, 40])
-def test_first_multiply_reads_both_encodings_alike(dtype: mx.Dtype, rows: int, tensor_units: bool) -> None:
+def test_first_multiply_reads_both_encodings_alike(dtype: mx.Dtype, rows: int) -> None:
     mx.random.seed(rows)
     weight, scales = mx.quantize(
         (mx.random.normal((4, K, N)) * 0.08).astype(mx.bfloat16), group_size=32, bits=4, mode="mxfp4"
@@ -168,52 +155,81 @@ def test_first_multiply_reads_both_encodings_alike(dtype: mx.Dtype, rows: int, t
     assert 0.3 < float((pack == 0).astype(mx.float32).mean()) < 0.7
 
 
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_without_tensor_units_a_prompt_has_the_bits_of_its_rows_one_by_one(experts, dtype: mx.Dtype, monkeypatch) -> None:
-    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
-    down, down_scales = (nc_moe.moe_gpu_layout(a, down=True) for a in experts)
+@pytest.fixture(scope="module")
+def first_experts() -> tuple[mx.array, mx.array]:
     mx.random.seed(70)
-    up, up_scales = mx.quantize(
+    weight, scales = mx.quantize(
         (mx.random.normal((E, K, N)) * 0.08).astype(mx.bfloat16), group_size=32, bits=4, mode="mxfp4"
     )
-    up = nc_moe.moe_gpu_layout(up, down=False)
-    z = (mx.random.normal((70, N)) * 0.8).astype(dtype)
-    ids = mx.random.randint(0, E, (70, 10)).astype(mx.int32)
-    picks = mx.softmax(mx.random.normal((70, 10)), axis=-1)
+    mx.eval(weight, scales)
+    return weight, scales
+
+
+def _uneven(rows: int, picks: int) -> mx.array:
+    """Expert 0 takes most rows, expert 4 has one, expert 5 none: full, short and missing tiles."""
+    rng = np.random.default_rng(rows)
+    ids = rng.choice([0, 0, 0, 0, 1, 2, 3], (rows, picks)).astype(np.int32)
+    ids[rows // 2, 0] = 4
+    return mx.array(ids)
+
+
+def _both_layouts(first_experts, experts):
+    rows = (*first_experts, *experts)
+    up, up_scales, down, down_scales = rows
+    return rows, (
+        nc_moe.moe_gpu_layout(up, down=False), up_scales,
+        nc_moe.moe_gpu_layout(down, down=True), nc_moe.moe_gpu_layout(down_scales, down=True),
+    )
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_without_tensor_units_a_prompt_has_the_bits_of_its_rows_one_by_one(
+    first_experts, experts, dtype: mx.Dtype, monkeypatch
+) -> None:
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
+    z = (mx.random.normal((130, N), key=mx.random.key(1)) * 0.8).astype(dtype)
+    ids, picks = _uneven(130, 10), mx.softmax(mx.random.normal((130, 10), key=mx.random.key(2)), axis=-1)
     norm = mx.ones((N,), dtype=dtype)
     signs = mx.where(mx.arange(N) % 5 == 0, -1, 1).astype(mx.int8)
+    for layout in _both_layouts(first_experts, experts):
+        def run(rows: slice) -> mx.array:
+            return nc_moe.moe_mxfp4_latent_forward(z[rows], *layout, ids[rows], picks[rows], norm, output_signs=signs)
 
-    def run(rows: slice) -> mx.array:
-        return nc_moe.moe_mxfp4_latent_forward(
-            z[rows], up, up_scales, down, down_scales, ids[rows], picks[rows], norm, output_signs=signs
-        )
-
-    nc_moe.reset_route_counters()
-    prompt = run(slice(0, 70))
-    counters = nc_moe.route_counters()
-    assert counters["moe_down_live"] == 3 and counters["moe_panel_mpp"] == 0
-    assert np.array_equal(_bits(prompt), _bits(mx.concatenate([run(slice(r, r + 1)) for r in range(70)])))
+        assert np.array_equal(_bits(run(slice(0, 130))), _bits(mx.concatenate([run(slice(r, r + 1)) for r in range(130)])))
 
 
-def test_without_tensor_units_a_streamed_prompt_takes_the_same_kernels(experts, monkeypatch) -> None:
-    """The cache for smaller Macs hands over one pick a row, in rows, and asks for the panel."""
-    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
-    weight, scales = experts
-    rng = np.random.default_rng(12)
-    h = _activations(rng, 700, mx.bfloat16)
-    slots = mx.array(rng.integers(0, E, (700, 1)).astype(np.int32))
-    wide = nc_moe.moe_mxfp4_down(h, weight, scales, slots, force_panel=True)
-    narrow = mx.concatenate([nc_moe.moe_mxfp4_down(h[a:a + 28], weight, scales, slots[a:a + 28]) for a in range(0, 700, 28)])
-    assert wide.shape == (700, 1, N) and np.array_equal(_bits(wide), _bits(narrow))
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("rows", [40, 700])
+def test_a_wide_pass_is_as_exact_as_decode(first_experts, experts, dtype: mx.Dtype, rows: int, tensor_units: bool) -> None:
+    """Against 64-bit arithmetic, every tile height and both ways of storing the experts."""
+    z = (mx.random.normal((rows, N), key=mx.random.key(rows)) * 0.8).astype(dtype)
+    ids = _uneven(rows, 2)
+    plan = nc_moe.moe_prompt_plan(ids, E)
+    raw, stored = _both_layouts(first_experts, experts)
+    wide, same = nc_moe.moe_prompt_experts(z, *raw, plan), nc_moe.moe_prompt_experts(z, *stored, plan)
+    assert np.array_equal(_bits(wide), _bits(same))
+    alone = mx.concatenate([
+        nc_moe.moe_mxfp4_down(nc_moe.moe_mxfp4_up_act(z[a:a + 32], *raw[:2], ids[a:a + 32]), *raw[2:], ids[a:a + 32])
+        for a in range(0, rows, 32)
+    ]).reshape(-1, N)
 
-    mx.random.seed(12)
-    up, up_scales = mx.quantize(
-        (mx.random.normal((E, K, N)) * 0.08).astype(mx.bfloat16), group_size=32, bits=4, mode="mxfp4"
-    )
-    z = (mx.random.normal((700, N)) * 0.8).astype(mx.bfloat16)
-    wide = nc_moe.moe_mxfp4_up_act(z, up, up_scales, slots, force_panel=True)
-    narrow = mx.concatenate([nc_moe.moe_mxfp4_up_act(z[a:a + 28], up, up_scales, slots[a:a + 28]) for a in range(0, 700, 28)])
-    assert np.array_equal(_bits(wide), _bits(narrow))
+    def exact(weight, scales):
+        codes = (np.array(weight)[..., None] >> (4 * np.arange(8, dtype=np.uint32)) & 15).reshape(*weight.shape[:2], -1)
+        return np.where(codes & 8, -1.0, 1.0) * E2M1[codes & 7] * np.repeat(np.exp2(np.array(scales) - 127.0), 32, axis=-1)
+
+    first, second = exact(*raw[:2]), exact(*raw[2:])
+    flat, x = np.array(ids).reshape(-1), np.repeat(np.array(z.astype(mx.float32), dtype=np.float64), 2, axis=0)
+    truth = np.zeros((rows * 2, N))
+    for e in range(E):
+        at = flat == e
+        hidden = np.maximum(16 * np.tanh(x[at] @ first[e].T / 16), 0)
+        hidden = np.array(mx.array(hidden.astype(np.float32)).astype(dtype).astype(mx.float32), dtype=np.float64) ** 2
+        truth[at] = np.array(mx.array(hidden.astype(np.float32)).astype(dtype).astype(mx.float32), dtype=np.float64) @ second[e].T
+
+    def off(got):
+        return np.sqrt(((np.array(got.astype(mx.float32), dtype=np.float64) - truth) ** 2).mean() / (truth**2).mean())
+
+    assert off(wide) < 1.05 * off(alone) < 0.004
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
@@ -243,5 +259,6 @@ def test_loaded_experts_are_stored_for_the_kernels_and_answer_the_same(dtype: mx
     for rows, v in x.items():
         assert np.array_equal(_bits(moe(v, v)), _bits(before[rows])), rows
     counters = nc_moe.route_counters()
-    # 48 rows: both panels with tensor units, else two steps of the row kernels.
-    assert (counters["moe_down_live"], counters["moe_panel_mpp"]) == ((2, 2) if tensor_units else (4, 0))
+    # 48 rows are sorted: two matrix panels with tensor units, else the prompt rows and the live channels.
+    wanted = (2, 2, 0) if tensor_units else (3, 0, 1)
+    assert tuple(counters[k] for k in ("moe_down_live", "moe_prompt_panel", "moe_prompt_rows")) == wanted

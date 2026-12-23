@@ -410,15 +410,17 @@ def test_gdp_householder_h3_order_rollback_prefill_and_fused_step(dtype: mx.Dtyp
         assert float(mx.max(mx.abs(s_rb[b] - snaps_m[b, acc]))) == 0.0
         assert float(mx.max(mx.abs(conv_rb[b].astype(mx.float32) - conv_hist[b, acc : acc + 3].astype(mx.float32)))) == 0.0
 
-    # 3. Token-step prefill kernel (T = 32)
-    T_pre = 32
-    q_p = _rng_mx(rng, (1, T_pre, 8, 128), dtype, scale=0.5)
-    k_p = _rng_mx(rng, (1, T_pre, 8, 3, 128), dtype, scale=0.5)
-    v_p = _rng_mx(rng, (1, T_pre, 8, 3, 64), dtype, scale=0.5)
-    dec_p = mx.array(rng.uniform(0.8, 0.99, size=(1, T_pre, 8)).astype(np.float32))
-    bet_p = mx.array(rng.uniform(0.05, 0.9, size=(1, T_pre, 8, 3)).astype(np.float32))
-    s_p0 = _rng_mx(rng, (1, 8, 64, 128), mx.float32, scale=0.1)
-    y_pre_m, s_pre_m = nc_gdp.gdp_prefill_token_step(s_p0, q_p, k_p, v_p, dec_p, bet_p)
+    # 3. The prompt kernel, one pass over a state row per token (T >= 32), two prompts at once
+    T_pre = 40
+    q_p = _rng_mx(rng, (2, T_pre, 8, 128), dtype, scale=0.5)
+    k_p = _rng_mx(rng, (2, T_pre, 8, 3, 128), dtype, scale=0.5)
+    v_p = _rng_mx(rng, (2, T_pre, 8, 3, 64), dtype, scale=0.5)
+    dec_p = mx.array(rng.uniform(0.8, 0.99, size=(2, T_pre, 8)).astype(np.float32))
+    bet_p = mx.array(rng.uniform(0.05, 0.9, size=(2, T_pre, 8, 3)).astype(np.float32))
+    s_p0 = _rng_mx(rng, (2, 8, 64, 128), mx.float32, scale=0.1)
+    nc_gdp.reset_route_counters()
+    y_pre_m, s_pre_m, _ = nc_gdp.gdp_householder_h3(s_p0, q_p, k_p, v_p, dec_p, bet_p)
+    assert nc_gdp.route_counters()["gdp_recurrence"] == 1
     y_pre_r, s_pre_r, _ = _ref_gdp_householder_h3(s_p0, q_p, k_p, v_p, dec_p, bet_p)
     mx.eval(y_pre_m, s_pre_m, y_pre_r, s_pre_r)
     assert float(mx.max(mx.abs(y_pre_m - y_pre_r))) < 2e-4
@@ -1069,9 +1071,6 @@ def test_moe_router_and_mxfp4_latent_all_paths(dtype: mx.Dtype) -> None:
     up_paired = nc_moe.moe_mxfp4_up_act(x_zero, w1_zero_u8, w1_zero_sc, ids_zero, apply_act=False)
     assert float(mx.max(mx.abs(up_paired.astype(mx.float32)))) == 0.0
     tensor_units = nax_detect.nax_hardware_available()
-    if tensor_units:
-        up_mpp = nc_moe.moe_mxfp4_up_act(x_zero, w1_zero_u8, w1_zero_sc, ids_zero, apply_act=False, force_panel=True)
-        assert float(mx.max(mx.abs(up_mpp.astype(mx.float32)))) == 0.0
 
     # 2. Exact MXFP4 768 -> 4096 -> 768 Latent MoE parity across:
     #    - Paired-expert dedup (M=1..4)
@@ -1125,9 +1124,9 @@ def test_moe_router_and_mxfp4_latent_all_paths(dtype: mx.Dtype) -> None:
         tol_panel = 8e-2 if dtype == mx.bfloat16 else 2e-2
         assert np.max(np.abs(np.array(out_paired.astype(mx.float32)) - ref_np)) < tol_paired
         if tensor_units:
-            # Path B: M5 NAX MPP panel (using uint32 MLX layout zero-copy)
+            # Path B: the sorted prompt pass on tensor units (using uint32 MLX layout zero-copy)
             out_mpp = nc_moe.moe_mxfp4_latent_forward(
-                z, w1_q_u32, w1_s, w2_q_u32, w2_s, t_ids, t_wts, norm_w, use_mpp=True, force_panel=True
+                z, w1_q_u32, w1_s, w2_q_u32, w2_s, t_ids, t_wts, norm_w, wide=True
             )
             assert np.max(np.abs(np.array(out_mpp.astype(mx.float32)) - ref_np)) < tol_panel
 

@@ -17,8 +17,8 @@
 //                                           activation leaves about 85% of them at zero.
 //   5. nemochonk_moe_weighted_sum_rmsnorm : Fused router-weighted aggregation + post-aggregation
 //                                           learned latent RMSNorm (768).
-//   6. nemochonk_moe_mxfp4_panel          : CSR-bucketed panel for prompt widths on tensor units
-//                                           (Metal 4.0, half x half -> float), rows or columns.
+//   6. nemochonk_moe_prompt_panel         : Prompt widths on tensor units (Metal 4.0): one read of an
+//                                           expert serves up to 64 rows. Both projections.
 //   7. nemochonk_moe_csr_offsets          : Atomic-free GPU CSR offsets for sorted expert picks.
 //
 // Portability: compiles cleanly under -std=macos-metal2.3, metal3.1, and metal4.0
@@ -33,9 +33,7 @@ namespace nemochonk_moe {
 
 constant constexpr uint32_t kMaxPairRows = 4u;
 constant constexpr uint32_t kMaxWorklistPicks = 320u;
-constant constexpr uint32_t kPanelBM = 32u;
-constant constexpr uint32_t kPanelBN = 64u;
-constant constexpr uint32_t kPanelBK = 32u;   // Exactly 1 MXFP4 scale group!
+constant constexpr uint32_t kPanelRows = 64u;  // rows a tensor unit tile serves from one read of an expert
 constant constexpr uint32_t kNormThreads = 256u;
 constant constexpr uint32_t kNormNumSGs = 8u;
 
@@ -58,25 +56,6 @@ inline void nc_store16(device uint16_t* ptr, uint64_t idx, float val, bool is_bf
 
 inline float nc_round_io(float val, bool is_bf16) {
   return is_bf16 ? bf16_bits_to_f32(f32_to_bf16_bits(val)) : float(half(val));
-}
-
-// Power-of-two dynamic rescaling into half without non-power-of-two division rounding.
-inline void nc_pow2_scale_pair(float amax, thread float& scale, thread float& inv_scale) {
-  if (amax == 0.0f) {
-    scale = 0.0f;
-    inv_scale = 0.0f;
-    return;
-  }
-  if (!is_finite_f32(amax)) {
-    scale = 1.0f;
-    inv_scale = 1.0f;
-    return;
-  }
-  const uint32_t bits = as_type<uint32_t>(amax);
-  const int32_t exp_unbiased = int32_t((bits >> 23) & 0xFFu) - 127;
-  const int32_t e = (exp_unbiased < -126) ? -126 : ((exp_unbiased > 126) ? 126 : exp_unbiased);
-  scale = as_type<float>(uint32_t(e + 127) << 23);
-  inv_scale = as_type<float>(uint32_t(127 - e) << 23);
 }
 
 inline float e8m0_to_f32(uint8_t e) {
@@ -105,12 +84,6 @@ inline uint4 nc_e2m1_bits(uint word) {
   }
   const uint4 pair = uint4(word) >> uint4(0, 4, 8, 12);
   return ((pair << 9) & m) | ((pair << 12) & s);
-}
-
-template <bool Coded>
-inline half4 nc_e2m1_half4(ushort halfword) {
-  const uint4 bits = nc_e2m1_bits<Coded>(uint(halfword));
-  return as_type<half4>(ushort4(bits)) * half(kE2M1Unit);
 }
 
 inline uint nc_e2m1_code(uint word) {
@@ -204,19 +177,6 @@ struct MoeSumNormDesc {
   uint32_t _pad0;
 };
 
-struct MoePanelDesc {
-  uint32_t num_rows;             // T
-  uint32_t num_experts;          // E
-  uint32_t top_k;                // arbitrary runtime top_k
-  uint32_t K;                    // multiple of 32
-  uint32_t N;
-  uint32_t flags;                // bit 0: clamped_relu2; bit 1: x_per_pick; bit 3: round_clamped_io
-  uint32_t clamp_scale_bits;
-  uint32_t inv_clamp_scale_bits;
-  uint32_t io_is_bf16;
-  uint32_t max_tiles;            // compact active tile worklist capacity
-};
-
 struct Mxfp8ActRoundDesc {
   uint32_t num_groups;           // total_elems / group_size
   uint32_t group_size;           // multiple of 32 (32 for OCP MXFP8)
@@ -246,17 +206,6 @@ struct MoeWorklistTgStorage {
   int32_t ids[kMaxWorklistPicks];
   uint32_t leaders[kMaxWorklistPicks / 32u];
 };
-
-// Threadgroup storage for MXFP4 grouped panel (M5 NAX MPP & M1-M4 Portable SIMD).
-struct MoeMxfp4PanelTgStorage {
-  half x[kPanelBM * kPanelBK];        // 2,048 B (row-normalized X tile)
-  half w[kPanelBN * kPanelBK];        // 4,096 B (exact E2M1 nibbles in [-6, 6])
-  float x_scale[kPanelBM];            //   128 B
-  float w_scale[kPanelBN];            //   256 B
-};                                    // Total = 6,528 B (6.375 KiB <= 18 KiB)
-
-static_assert(sizeof(MoeMxfp4PanelTgStorage) <= kMoePanelMaxTgBytes,
-              "MoeMxfp4PanelTgStorage exceeded 18 KiB ceiling");
 
 // ---------------------------------------------------------------------------
 // Impl 1: NORMALIZED_SIGMOID Router + Score-Space Load-Balancing Bias Top-K
@@ -626,6 +575,89 @@ inline void moe_mxfp4_rows_impl(
 }
 
 // ---------------------------------------------------------------------------
+// A wide pass is sorted by expert and cut into tiles, so each expert's weights are read once for
+// many rows and only live tiles launch.
+// tiles: expert, first sorted row, rows. Unused entries hold expert -1. One thread.
+template <typename PtrOff>
+inline void moe_prompt_tiles_impl(PtrOff offsets, device int* tiles, uint experts, uint height, uint capacity) {
+  uint to = 0u;
+  for (uint e = 0u; e < experts; ++e) {
+    for (uint at = offsets[e]; at < offsets[e + 1u] && to < capacity; at += height, ++to) {
+      tiles[to * 3u] = int(e);
+      tiles[to * 3u + 1u] = int(at);
+      tiles[to * 3u + 2u] = int(min(height, offsets[e + 1u] - at));
+    }
+  }
+  for (; to < capacity; ++to) tiles[to * 3u] = -1;
+}
+
+// ---------------------------------------------------------------------------
+// Impl 3b: The row layout at prompt widths, every Mac. The rows arrive sorted by expert and
+// widened to FP32, so a job is up to 16 neighbouring rows of one expert and its weights are
+// decoded once for all of them. The sums run in the order of Impl 3: a prompt row has the bits
+// of the same row decoded alone.
+// ---------------------------------------------------------------------------
+template <uint Quads, bool BF, bool Coded, uint K, bool Act, typename PtrSc>
+inline void nc_prompt_output(
+    const device float4* x, const device uint4* w, PtrSc scales, uint row, uint first, uint rows,
+    device ushort* out, uint N, uint n, uint lane, float clamp_scale, bool round_clamped) {
+  float4 acc[Quads];
+  #pragma unroll
+  for (uint q = 0; q < Quads; ++q) acc[q] = 0.0f;
+  #pragma clang loop unroll(disable)
+  for (uint g = lane; g < K / 32u; g += 8u) {
+    const uint4 group = w[row + g];
+    const float scale = e8m0_to_f32(scales[row + g]) * kE2M1Unit;
+    float4 sum[Quads];
+    #pragma unroll
+    for (uint q = 0; q < Quads; ++q) sum[q] = 0.0f;
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) {
+      const uint4 bits = nc_e2m1_bits<Coded>(group[j]);
+      const float4 a = float4(as_type<half4>(bits.xy)), b = float4(as_type<half4>(bits.zw));
+      const float4 lo = float4(a.xz, b.xz), hi = float4(a.yw, b.yw);
+      #pragma unroll
+      for (uint q = 0; q < Quads; ++q) {
+        #pragma unroll
+        for (uint r = 0; r < 4u; ++r) {
+          const device float4* from = x + (first + q * 4u + r) * (K / 4u) + g * 8u + j * 2u;
+          sum[q][r] += dot(from[0], lo) + dot(from[1], hi);
+        }
+      }
+    }
+    #pragma unroll
+    for (uint q = 0; q < Quads; ++q) acc[q] = fma(float4(scale), sum[q], acc[q]);
+  }
+  #pragma unroll
+  for (uint q = 0; q < Quads; ++q) {
+    #pragma unroll
+    for (uint r = 0; r < 4u; ++r) {
+      float value = nc_subwarp8_sum(acc[q][r]);
+      if (lane != 0u || q * 4u + r >= rows) continue;
+      if (Act) value = clamped_relu2(value, clamp_scale, 1.0f / clamp_scale, round_clamped, BF);
+      nc_store16(out, ulong(first + q * 4u + r) * N + n, value, BF);
+    }
+  }
+}
+
+// Grid: N / 16 x tiles, 128 threads.
+template <bool BF, bool Coded, uint K, uint N, bool Act, typename PtrX, typename PtrW, typename PtrSc>
+inline void moe_prompt_rows_impl(
+    PtrX x_in, PtrW weights, PtrSc scales, const device int* tiles, device ushort* out,
+    float clamp_scale, bool round_clamped, uint2 tgid, uint sg, uint simd_lane) {
+  const int expert = tiles[tgid.y * 3u];
+  const uint lane = simd_lane & 7u, n = tgid.x * 16u + sg * 4u + (simd_lane >> 3);
+  if (expert < 0 || n >= N) return;
+  const uint first = uint(tiles[tgid.y * 3u + 1u]), rows = uint(tiles[tgid.y * 3u + 2u]);
+  const uint row = (uint(expert) * N + n) * (K / 32u);
+  const device float4* x = reinterpret_cast<const device float4*>(x_in);
+  const device uint4* w = reinterpret_cast<const device uint4*>(weights);
+  if (rows > 8u) return nc_prompt_output<4, BF, Coded, K, Act>(x, w, scales, row, first, rows, out, N, n, lane, clamp_scale, round_clamped);
+  if (rows > 4u) return nc_prompt_output<2, BF, Coded, K, Act>(x, w, scales, row, first, rows, out, N, n, lane, clamp_scale, round_clamped);
+  nc_prompt_output<1, BF, Coded, K, Act>(x, w, scales, row, first, rows, out, N, n, lane, clamp_scale, round_clamped);
+}
+
+// ---------------------------------------------------------------------------
 // Impl 4: Column layout. mxDown reads only the channels its input uses.
 //
 // The activation clips negatives, so about 85% of the 4,096 inputs of W2 are exactly
@@ -706,12 +738,13 @@ struct NcColumnSum {
 };
 
 // Grid: N / 256 x picks, 256 threads. SIMD group c sums partial c, lane l its outputs 8 l + i.
+// `to` is the pick this input's outputs go to.
 template <bool BF, typename PtrH, typename PtrW, typename PtrS, typename PtrIds>
 inline void moe_mxfp4_down_columns_impl(
     threadgroup float* part,             // 8 partials of 256 outputs
     threadgroup uint* lists,             // 128 channels for each SIMD group
     PtrH h, PtrW w_cols, PtrS s_cols, PtrIds experts, device uint16_t* y_out,
-    uint K, uint N, uint2 tgid, uint lid, uint sg, uint lane) {
+    uint K, uint N, uint to, uint2 tgid, uint lid, uint sg, uint lane) {
   const uint pick = tgid.y, slice = tgid.x, groups = K / 32u;
   const int expert = int(experts[pick]);
   if (expert < 0) return;
@@ -773,7 +806,7 @@ inline void moe_mxfp4_down_columns_impl(
   const float4 even = float4(part[lid], part[lid + 512u], part[lid + 256u], part[lid + 768u]);
   const float4 odd = float4(part[lid + 1024u], part[lid + 1536u], part[lid + 1280u], part[lid + 1792u]);
   const float4 v = even + odd;           // c + (c + 4), in the order 0 2 1 3
-  nc_store16(y_out, pick * N + slice * 256u + lid, (v.x + v.y) + (v.z + v.w), BF);
+  nc_store16(y_out, to * N + slice * 256u + lid, (v.x + v.y) + (v.z + v.w), BF);
 }
 
 // Load time: the pack's rows -> the layouts above, 8 rows x 8 weights at a time.
@@ -910,257 +943,109 @@ inline void moe_weighted_sum_rmsnorm_impl(
 }
 
 // ---------------------------------------------------------------------------
-// Impl 6a: Compact Active-Tile Worklist for CSR Panel (zero empty expert TGs!)
-// Scans expert_offsets[0..E] once and emits only non-empty (expert_id, m_start)
-// 32-row tiles (at most min(P, E + P / 32) tiles instead of ceil(T/32) * E!).
-// Grid: 1 x 1 x 1, TG: 64 threads.
-// ---------------------------------------------------------------------------
-template <typename PtrOff>
-inline void moe_build_panel_tiles_impl(
-    PtrOff expert_offsets,
-    device int32_t* tile_expert_id,
-    device uint32_t* tile_m_start,
-    uint32_t E,
-    uint32_t max_tiles,
-    uint lid) {
-  if (lid != 0u) {
-    return;
-  }
-  uint32_t out_t = 0u;
-  for (uint32_t e = 0u; e < E; ++e) {
-    const uint32_t beg = expert_offsets[e];
-    const uint32_t end = expert_offsets[e + 1u];
-    if (end <= beg) {
-      continue;
-    }
-    const uint32_t cnt = end - beg;
-    for (uint32_t m0 = 0u; m0 < cnt && out_t < max_tiles; m0 += kPanelBM) {
-      tile_expert_id[out_t] = int32_t(e);
-      tile_m_start[out_t] = m0;
-      out_t += 1u;
-    }
-  }
-  for (uint32_t t = out_t; t < max_tiles; ++t) {
-    tile_expert_id[t] = -1;
-    tile_m_start[t] = 0u;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Impl 6b: Compact-Tile Grouped MXFP4 Panel for tensor units. Without them the row and
-// column kernels take prompts too, 32 rows at a time: they are faster there.
-//   - BM = 32, BN = 64, BK = 32 (= 1 exact MXFP4 scale group!)
-//   - Compact active-tile worklist eliminates ~95% empty prefill TGs.
-//   - MPP prefetches two contiguous packed words per lane for the next group.
-//   - E2M1 weights are exact half-integers in [-6, 6] (zero loss in half!).
-//   - X tiles are row-normalized per 32-elem K-slice so half MMA preserves full FP32 range.
-//   - E8M0 scale * x_tile_scale applied in FP32 outside inner matmul!
-// Grid: ceil(N / 64) x max_tiles x 1, TG: 128 threads (4 SGs).
+// Impl 6: Prompt widths on tensor units.
+//
+// The rows arrive sorted by expert, so an expert's inputs are one block of memory the matrix
+// unit reads by itself. A tile is one expert and up to 64 of its rows.
+// One SIMD group owns 32 outputs of a tile. It unpacks 32 weights of each output once, with
+// their shared exponent already in: E2M1 times a power of two is exact in bfloat. The matrix
+// unit then adds up the products in FP32 for all rows of the tile. SIMD groups share nothing,
+// so none ever waits for another.
+// Grid: ceil(N / 128) x tiles, 128 threads.
 // ---------------------------------------------------------------------------
 #if MTPLX_HAS_METAL4_MPP
-struct MoePanelSlice {
-  uint4 x;
-  uint2 w;
-  uchar exponent;
-};
-
-// Words and exponent bytes between two scale groups: 4 and 1 in the row layout,
-// 32 channel lines and 256 in the column layout.
-template <bool Columns, typename X, typename W, typename S>
-inline MoePanelSlice nc_panel_slice(X x, W w, S scales, uint g) {
-  MoePanelSlice slice = {};
-  // Sliced inputs need not have vector alignment. Null rows are tile padding.
-  if (x) __builtin_memcpy(&slice.x, x + g * kPanelBK, sizeof(slice.x));
-  if (w) __builtin_memcpy(&slice.w, w + g * (Columns ? 1024u : 4u), sizeof(slice.w));
-  if (scales) slice.exponent = scales[g * (Columns ? 256u : 1u)];
-  return slice;
+// Eight weights of a word times their scales, in order.
+template <bool Coded>
+inline void nc_unpack_word(threadgroup bfloat4* dst, uint word, float4 lo_scale, float4 hi_scale) {
+  const uint4 bits = nc_e2m1_bits<Coded>(word);
+  const half4 a = as_type<half4>(bits.xy), b = as_type<half4>(bits.zw);
+  dst[0] = bfloat4(float4(half4(a.xz, b.xz)) * lo_scale);
+  dst[1] = bfloat4(float4(half4(a.yw, b.yw)) * hi_scale);
 }
 
-template <bool Coded = false, bool Columns = false, typename PtrX, typename PtrW32, typename PtrSc,
-          typename PtrPicks, typename PtrOff, typename PtrTEid, typename PtrTM>
-inline void moe_mxfp4_panel_impl(
-    threadgroup MoeMxfp4PanelTgStorage& tg,
-    PtrX x_in,
-    PtrW32 w_packed_u32,
-    PtrSc w_scales,
-    PtrPicks sorted_picks,
-    PtrOff expert_offsets,
-    PtrTEid tile_expert_id,
-    PtrTM tile_m_start,
-    device uint16_t* out,
-    thread const MoePanelDesc& desc,
-    uint2 tgid,
-    uint lid,
-    uint sg,
-    uint lane) {
-  const uint32_t tile_idx = tgid.y;
-  if (tile_idx >= desc.max_tiles || desc.top_k == 0u || desc.K == 0u) {
-    return;
-  }
-  const int32_t raw_eid = tile_expert_id[tile_idx];
-  if (raw_eid < 0 || uint32_t(raw_eid) >= desc.num_experts) {
-    return;
-  }
-  const uint32_t expert_id = uint32_t(raw_eid);
-  const uint32_t exp_begin = expert_offsets[expert_id];
-  const uint32_t exp_end = expert_offsets[expert_id + 1u];
-  const uint32_t exp_count = (exp_end > exp_begin) ? (exp_end - exp_begin) : 0u;
-  const uint32_t m_tile_start = tile_m_start[tile_idx];
-  if (m_tile_start >= exp_count) {
-    return;
-  }
-  const uint32_t n_tile_start = tgid.x * kPanelBN;
-  if (n_tile_start >= desc.N) {
-    return;
-  }
+inline float nc_unit_scale(uchar exponent) { return e8m0_to_f32(exponent) * kE2M1Unit; }
 
-  const bool is_bf16 = (desc.io_is_bf16 != 0u);
-  const bool do_act = (desc.flags & 1u) != 0u;
-  const bool x_per_pick = (desc.flags & 2u) != 0u;
-  const bool round_clamped = (desc.flags & 8u) != 0u;
-  const float clamp_scale = as_type<float>(desc.clamp_scale_bits);
-  const float inv_clamp_scale = as_type<float>(desc.inv_clamp_scale_bits);
+template <uint K, uint N, bool Coded, bool Columns, bool Act, bool ByPick, typename X, typename PtrW, typename PtrSc>
+inline void moe_prompt_panel_impl(
+    threadgroup bfloat* staged, threadgroup float* scales, const device X* x, PtrW weights, PtrSc exponents,
+    const device int* tiles, const device uint* picks, device ushort* out, float clamp_scale, bool round_clamped,
+    uint2 tgid, uint sg, uint lane) {
+  constexpr bool BF = metal::is_same_v<X, bfloat>;
+  const int expert = tiles[tgid.y * 3u];
+  const uint n0 = tgid.x * 128u + sg * 32u, n = n0 + lane;
+  if (expert < 0 || n0 >= N) return;
+  const uint first = uint(tiles[tgid.y * 3u + 1u]), rows = uint(tiles[tgid.y * 3u + 2u]);
+  const device uint4* w = reinterpret_cast<const device uint4*>(weights);
+  threadgroup bfloat* block = staged + sg * 1024u;
+  threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(block + lane * 32u);
+  threadgroup float* scale = scales + sg * 32u;
+  threadgroup float4* scale4 = reinterpret_cast<threadgroup float4*>(scale);
+  // Rows: a lane unpacks its own output. Columns: a lane unpacks one input channel for all 32.
+  const uint row = (uint(expert) * N + n) * (K / 32u);
+  const uint slice = uint(expert) * (N / 256u) + n0 / 256u, col = n0 % 256u;
 
-  const uint32_t m_valid = min(kPanelBM, exp_count - m_tile_start);
-  const uint32_t n_valid = min(kPanelBN, desc.N - n_tile_start);
-  const uint32_t words_k = desc.K >> 3;  // K / 8 uint32 words per row
-  const uint32_t num_groups = desc.K >> 5;
-  const uint32_t total_picks = desc.num_rows * desc.top_k;
+  typedef tensor<device X, dextents<int, 2>, tensor_inline> rows_t;
+  typedef tensor<threadgroup bfloat, extents<int, 32, 32>, tensor_inline> block_t;
+  rows_t a(const_cast<device X*>(x), dextents<int, 2>(int(K), int(first + kPanelRows)));
+  block_t b(block, extents<int, 32, 32>());
+  constexpr auto shape = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 32, /*transpose_left=*/false, /*transpose_right=*/!Columns, /*relaxed_precision=*/false,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<shape, execution_simdgroup> multiply;
+  typedef decltype(a.template slice<32, 16>(0, 0)) left_t;
+  // Sixteen rows each.
+  auto y0 = multiply.template get_destination_cooperative_tensor<left_t, block_t, float>();
+  auto y1 = multiply.template get_destination_cooperative_tensor<left_t, block_t, float>();
+  auto y2 = multiply.template get_destination_cooperative_tensor<left_t, block_t, float>();
+  auto y3 = multiply.template get_destination_cooperative_tensor<left_t, block_t, float>();
+  #pragma clang loop unroll(full)
+  for (ushort i = 0; i < y0.get_capacity(); ++i) { y0[i] = 0.f; y1[i] = 0.f; y2[i] = 0.f; y3[i] = 0.f; }
 
-  const uint64_t w_expert_base =
-      uint64_t(expert_id) * uint64_t(desc.N) * uint64_t(words_k);
-  const uint64_t sc_expert_base =
-      uint64_t(expert_id) * uint64_t(desc.N) * uint64_t(num_groups);
-  // Column layout: this tile is 64 of the 256 outputs of one line.
-  const uint64_t slice = uint64_t(expert_id) * (desc.N >> 8) + (n_tile_start >> 8);
-  const uint64_t w_line = slice * desc.K * 32u + ((n_tile_start & 255u) >> 3);
-  const uint64_t sc_line = slice * num_groups * 256u + (n_tile_start & 255u);
-
-  const uint32_t sg_m = sg >> 1;  // 0 or 1 -> rows [sg_m*16, sg_m*16 + 16)
-  const uint32_t sg_n = sg & 1u;  // 0 or 1 -> cols [sg_n*32, sg_n*32 + 32)
-
-  // Four adjacent lanes stage one 32-channel row. Its input address is
-  // invariant across all K groups, even when the expert tile is partial.
-  const uint x_m = sg * 8u + (lane >> 2);
-  const uint x_col = (lane & 3u) * 8u;
-  const uint x_pick = x_m < m_valid ? sorted_picks[exp_begin + m_tile_start + x_m] : total_picks;
-  const uint x_row = x_per_pick ? x_pick : x_pick / desc.top_k;
-  const uint64_t x_base = uint64_t(x_row) * desc.K + x_col;
-
-  // Rows: two lanes share one weight row, the first also supplies its exponent.
-  // Columns: four lanes share one channel, 16 outputs each, and the staged tile is
-  // one 32 x 32 block per SIMD-group half with the channel outermost.
-  const uint w_n = lid >> 1;
-  const uint w_half = lid & 1u;
-  const uint64_t w_row = n_tile_start + w_n;
-  const uint w_dst = Columns ? ((lid >> 1) & 1u) * 1024u + (lid >> 2) * 32u + (lid & 1u) * 16u : lid * 16u;
-  const bool sc_mine = Columns ? lid < n_valid : (w_n < n_valid && !w_half);
-  const uint sc_dst = Columns ? lid : w_n;
-  const auto x_src = x_pick < total_picks ? x_in + x_base : nullptr;
-  const auto w_src = Columns
-      ? w_packed_u32 + w_line + (lid >> 2) * 32u + (lid & 3u) * 2u
-      : w_n < n_valid ? w_packed_u32 + w_expert_base + w_row * words_k + w_half * 2u : nullptr;
-  const auto sc_src = !sc_mine ? nullptr
-      : Columns ? w_scales + sc_line + lid : w_scales + sc_expert_base + w_row * num_groups;
-  auto next = nc_panel_slice<Columns>(x_src, w_src, sc_src, 0u);
-
-  constexpr auto matmul_desc = mpp::tensor_ops::matmul2d_descriptor(
-      16, 32, 32,
-      /*transpose_left=*/false,
-      /*transpose_right=*/!Columns,
-      /*relaxed_precision=*/false,
-      mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
-  mpp::tensor_ops::matmul2d<matmul_desc, execution_simdgroup> mm;
-
-  auto tA_sg = tensor<threadgroup half, extents<int, 32, 16>, tensor_inline>(
-      &tg.x[sg_m * 16u * kPanelBK], extents<int, 32, 16>());
-  auto tB_sg = tensor<threadgroup half, extents<int, 32, 32>, tensor_inline>(
-      &tg.w[sg_n * 32u * kPanelBK], extents<int, 32, 32>());
-
-  auto ct_tile = mm.template get_destination_cooperative_tensor<decltype(tA_sg), decltype(tB_sg), float>();
-  auto ct_acc = mm.template get_destination_cooperative_tensor<decltype(tA_sg), decltype(tB_sg), float>();
-  #pragma unroll
-  for (uint16_t i = 0u; i < ct_acc.get_capacity(); ++i) {
-    if (ct_acc.is_valid_element(i)) {
-      ct_acc[i] = 0.0f;
-    }
-  }
-
-  for (uint32_t k0 = 0u; k0 < desc.K; k0 += kPanelBK) {
-    const uint32_t g = k0 >> 5;
-
-    // 1. Load & power-of-two rescale X tile [32, 32] into half (zero mantissa rounding!).
-    // Keep only packed inputs live across the product. Defer exponent
-    // conversion until use so none of the next reads are on this stage's path.
-    const auto slice = next;
-    if (g + 1u < num_groups) next = nc_panel_slice<Columns>(x_src, w_src, sc_src, g + 1u);
-    const uint4 raw = slice.x;
-    float4 lo, hi;
-    float x_scale = 1.0f, inv_x = 1.0f;
-    if (is_bf16) {
-      NcLoadX8<true>::decode(raw, lo, hi);
-      const float4 a = max(fabs(lo), fabs(hi));
-      float peak = max(max(a.x, a.y), max(a.z, a.w));
-      peak = max(peak, simd_shuffle_xor(peak, 1u));
-      peak = max(peak, simd_shuffle_xor(peak, 2u));
-      nc_pow2_scale_pair(peak, x_scale, inv_x);
-    } else {
-      NcLoadX8<false>::decode(raw, lo, hi);
-    }
-    threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&tg.x[x_m * kPanelBK + x_col]);
-    dst[0] = half4(lo * inv_x);
-    dst[1] = half4(hi * inv_x);
-    if (x_col == 0u) {
-      tg.x_scale[x_m] = x_scale;
-    }
-
-    // 2. Each lane writes 16 consecutive E2M1 values into the same tile.
-    threadgroup half4* wd = reinterpret_cast<threadgroup half4*>(&tg.w[w_dst]);
-    const ushort4 packed = as_type<ushort4>(slice.w);
-    wd[0] = nc_e2m1_half4<Coded>(packed.x);
-    wd[1] = nc_e2m1_half4<Coded>(packed.y);
-    wd[2] = nc_e2m1_half4<Coded>(packed.z);
-    wd[3] = nc_e2m1_half4<Coded>(packed.w);
-    if (Columns ? lid < kPanelBN : !w_half) {
-      tg.w_scale[sc_dst] = sc_mine ? e8m0_to_f32(slice.exponent) : 0.0f;
-    }
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // 3. Hardware MMA tile + exact FP32 E8M0 * x_scale accumulation.
-    // A padded SIMD group still stages data and participates in both barriers.
-    if (sg_m * 16u < m_valid && sg_n * 32u < n_valid) {
-      mm.run(tA_sg, tB_sg, ct_tile);
+  #pragma clang loop unroll(disable)
+  for (uint g = 0u; g < K / 32u; ++g) {
+    if (Columns) {
+      scale[lane] = nc_unit_scale(exponents[(slice * (K / 32u) + g) * 256u + col + lane]);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const uint4 words = w[(slice * K + g * 32u + lane) * 8u + col / 32u];
       #pragma unroll
-      for (uint16_t i = 0u; i < ct_acc.get_capacity(); ++i) {
-        if (ct_acc.is_valid_element(i)) {
-          const auto coord = ct_acc.get_multidimensional_index(i);
-          const uint32_t local_n = sg_n * 32u + uint32_t(coord[0]);
-          const uint32_t local_m = sg_m * 16u + uint32_t(coord[1]);
-          const float tile_scale = tg.x_scale[local_m] * tg.w_scale[local_n];
-          ct_acc[i] = fma(tile_scale, ct_tile[i], ct_acc[i]);
-        }
-      }
+      for (uint j = 0; j < 4u; ++j) nc_unpack_word<Coded>(dst + 2u * j, words[j], scale4[2u * j], scale4[2u * j + 1u]);
+    } else {
+      const uint4 words = n < N ? w[row + g] : uint4(0u);
+      const float4 one = n < N ? nc_unit_scale(exponents[row + g]) : 0.f;
+      #pragma unroll
+      for (uint j = 0; j < 4u; ++j) nc_unpack_word<Coded>(dst + 2u * j, words[j], one, one);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    left_t a0 = a.template slice<32, 16>(int(g * 32u), int(first));
+    multiply.run(a0, b, y0);
+    if (rows > 16u) {
+      left_t a1 = a.template slice<32, 16>(int(g * 32u), int(first + 16u));
+      multiply.run(a1, b, y1);
+    }
+    if (rows > 32u) {
+      left_t a2 = a.template slice<32, 16>(int(g * 32u), int(first + 32u));
+      multiply.run(a2, b, y2);
+    }
+    if (rows > 48u) {
+      left_t a3 = a.template slice<32, 16>(int(g * 32u), int(first + 48u));
+      multiply.run(a3, b, y3);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  // Epilogue: optional tanh-clamped ReLU^2 -> store.
-  #pragma unroll
-  for (uint16_t i = 0u; i < ct_acc.get_capacity(); ++i) {
-    if (ct_acc.is_valid_element(i)) {
-      const auto coord = ct_acc.get_multidimensional_index(i);
-      const uint32_t local_n = sg_n * 32u + uint32_t(coord[0]);
-      const uint32_t local_m = sg_m * 16u + uint32_t(coord[1]);
-      if (local_m < m_valid && local_n < n_valid) {
-        const uint32_t pick = sorted_picks[exp_begin + m_tile_start + local_m];
-        const uint32_t gn = n_tile_start + local_n;
-        float val = ct_acc[i];
-        if (do_act) {
-          val = clamped_relu2(val, clamp_scale, inv_clamp_scale, round_clamped, is_bf16);
-        }
-        nc_store16(out, uint64_t(pick) * uint64_t(desc.N) + uint64_t(gn), val, is_bf16);
-      }
+  #pragma clang loop unroll(full)
+  for (ushort i = 0; i < y0.get_capacity(); ++i) {
+    if (!y0.is_valid_element(i)) continue;
+    const auto at = y0.get_multidimensional_index(i);
+    const uint to = n0 + uint(at[0]);
+    float4 values = float4(y0[i], y1[i], y2[i], y3[i]);
+    #pragma unroll
+    for (uint part = 0; part < 4u; ++part) {
+      const uint m = part * 16u + uint(at[1]);
+      if (m >= rows || to >= N) continue;
+      float value = values[part];
+      if (Act) value = clamped_relu2(value, clamp_scale, 1.0f / clamp_scale, round_clamped, BF);
+      nc_store16(out, ulong(ByPick ? picks[first + m] : first + m) * N + to, value, BF);
     }
   }
 }
@@ -1376,7 +1261,7 @@ kernel void nemochonk_moe_mxfp4_down_columns(
   threadgroup float part[8 * 256];
   threadgroup uint lists[8 * 128];
   nemochonk_moe::moe_mxfp4_down_columns_impl<BF>(
-      part, lists, h_in, w_cols, s_cols, experts, y_out, K, N, tgid, lid, sg, lane);
+      part, lists, h_in, w_cols, s_cols, experts, y_out, K, N, tgid.y, tgid, lid, sg, lane);
 }
 
 #define NC_MOE_ROWS(name, BF, K, N, Act) \
@@ -1424,38 +1309,62 @@ kernel void nemochonk_moe_weighted_sum_rmsnorm(
       tg_sg_sum, y_picks, router_weights, norm_weight, out, d, tgid_x, lid, sg, lane);
 }
 
-kernel void nemochonk_moe_build_panel_tiles(
-    const device uint32_t* expert_offsets [[buffer(0)]],
-    device int32_t* tile_expert_id [[buffer(1)]],
-    device uint32_t* tile_m_start [[buffer(2)]],
-    constant uint2& em [[buffer(3)]],
-    uint lid [[thread_index_in_threadgroup]]) {
-  nemochonk_moe::moe_build_panel_tiles_impl(
-      expert_offsets, tile_expert_id, tile_m_start, em.x, em.y, lid);
+kernel void nemochonk_moe_prompt_tiles(
+    const device uint* offsets [[buffer(0)]],
+    device int* tiles [[buffer(1)]],
+    constant uint3& size [[buffer(2)]]) {
+  nemochonk_moe::moe_prompt_tiles_impl(offsets, tiles, size.x, size.y, size.z);
 }
 
-#if MTPLX_HAS_METAL4_MPP
-kernel void nemochonk_moe_mxfp4_panel(
-    const device uint16_t* x_in [[buffer(0)]],
-    const device uint32_t* w_packed_u32 [[buffer(1)]],
-    const device uint8_t* w_scales [[buffer(2)]],
-    const device uint32_t* sorted_picks [[buffer(3)]],
-    const device uint32_t* expert_offsets [[buffer(4)]],
-    const device int32_t* tile_expert_id [[buffer(5)]],
-    const device uint32_t* tile_m_start [[buffer(6)]],
-    device uint16_t* out [[buffer(7)]],
-    constant nemochonk_moe::MoePanelDesc& desc [[buffer(8)]],
+template <bool BF, uint K, uint N>
+kernel void nemochonk_moe_prompt_rows(
+    const device float* x [[buffer(0)]],
+    const device uint* weights [[buffer(1)]],
+    const device uchar* scales [[buffer(2)]],
+    const device int* tiles [[buffer(3)]],
+    device ushort* out [[buffer(4)]],
+    constant float& clamp_scale [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup nemochonk_moe::MoeMxfp4PanelTgStorage tg;
-  nemochonk_moe::MoePanelDesc d = desc;
-  nemochonk_moe::moe_mxfp4_panel_impl(
-      tg, x_in, w_packed_u32, w_scales, sorted_picks, expert_offsets,
-      tile_expert_id, tile_m_start,
-      out, d, tgid, lid, sg, lane);
+  nemochonk_moe::moe_prompt_rows_impl<BF, true, K, N, true>(
+      x, weights, scales, tiles, out, clamp_scale, true, tgid, sg, lane);
 }
+#define NC_PROMPT_ROWS(name, BF) \
+  template [[host_name(name)]] kernel void nemochonk_moe_prompt_rows<BF, 768, 4096>( \
+      const device float*, const device uint*, const device uchar*, const device int*, device ushort*, \
+      constant float&, uint2, uint, uint);
+NC_PROMPT_ROWS("nemochonk_moe_prompt_rows_bf16", true)
+NC_PROMPT_ROWS("nemochonk_moe_prompt_rows_fp16", false)
+#undef NC_PROMPT_ROWS
+
+#if MTPLX_HAS_METAL4_MPP
+template <typename X, uint K, uint N, bool Columns, bool Act>
+kernel void nemochonk_moe_prompt_panel(
+    const device X* x [[buffer(0)]],
+    const device uint* weights [[buffer(1)]],
+    const device uchar* exponents [[buffer(2)]],
+    const device int* tiles [[buffer(3)]],
+    const device uint* picks [[buffer(4)]],
+    device ushort* out [[buffer(5)]],
+    constant float& clamp_scale [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup bfloat staged[4 * 1024];
+  threadgroup float scales[4 * 32];
+  nemochonk_moe::moe_prompt_panel_impl<K, N, true, Columns, Act, !Act>(
+      staged, scales, x, weights, exponents, tiles, picks, out, clamp_scale, true, tgid, sg, lane);
+}
+#define NC_PANEL(name, X, K, N, Columns, Act) \
+  template [[host_name(name)]] kernel void nemochonk_moe_prompt_panel<X, K, N, Columns, Act>( \
+      const device X*, const device uint*, const device uchar*, const device int*, const device uint*, \
+      device ushort*, constant float&, uint2, uint, uint);
+NC_PANEL("nemochonk_moe_prompt_up_bf16", bfloat, 768, 4096, false, true)
+NC_PANEL("nemochonk_moe_prompt_up_fp16", half, 768, 4096, false, true)
+NC_PANEL("nemochonk_moe_prompt_down_bf16", bfloat, 4096, 768, true, false)
+NC_PANEL("nemochonk_moe_prompt_down_fp16", half, 4096, 768, true, false)
+#undef NC_PANEL
 #endif
 
 kernel void nemochonk_moe_csr_offsets(
