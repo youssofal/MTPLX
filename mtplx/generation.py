@@ -2966,25 +2966,6 @@ def spans_within_gpu_timeout(spans: list[tuple[int, int]], restored: int = 0) ->
     return cut
 
 
-#: Rows of the last piece of a prompt that ``split_short_end`` can leave.
-SHORT_ENDS = (*range(64, 8, -8), *range(8, 0, -1))
-
-
-def split_short_end(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """``spans`` with a last one of 9 to 64 rows read as a multiple of 8 and the rest.
-
-    The 35B's kernels for up to 64 rows are built for their number of rows, and Metal
-    builds them on first use: 0.3 to 0.4 s before the first word, again for every tool
-    result with a length of its own. ``SHORT_ENDS`` makes every length out of 15 widths,
-    and the idle server has met them (``block_draft.serve_loop.lay_out_rehearsal``).
-    """
-
-    if not spans or not 8 < spans[-1][1] - spans[-1][0] <= 64 or not (rest := (spans[-1][1] - spans[-1][0]) % 8):
-        return spans
-    start, end = spans[-1]
-    return [*spans[:-1], (start, end - rest), (end - rest, end)]
-
-
 def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
     """RAM-aware default prefill chunk width when ``MTPLX_PREFILL_CHUNK_SIZE`` is unset.
 
@@ -18267,14 +18248,14 @@ def _nemochonk_mtp_on_device_accept(
 
 
 def _meet_nemochonk_accepts(vocab: int, sampler: SamplerConfig, should_stop: Callable[[], bool] | None) -> None:
-    """Rehearse the acceptance of short copied and looked-up rounds.
+    """Rehearse the acceptance of copied and looked-up rounds of one to five tokens.
 
-    MLX builds shaders for each number of tokens, with and without the draw behind the last
-    one, on their first use: up to 2.5 s in the middle of an answer the first time on a Mac.
+    Each number of tokens has a graph of its own, with and without the draw behind the last
+    one. The first use of one held an answer for 0.14, 0.5 and 2.5 s.
     """
 
     certain = SparseDistribution(token_ids=np.zeros(1, dtype=np.int64), probs=np.ones(1), vocab_size=vocab)
-    for count, bonus in ((1, True), (2, True), (3, True), (1, False), (2, False), (3, False)):
+    for bonus, count in ((bonus, count) for bonus in (True, False) for count in (5, 1, 2, 3, 4)):
         if should_stop is not None and should_stop():
             return
         _nemochonk_mtp_on_device_accept(
