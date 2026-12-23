@@ -76,7 +76,7 @@ class Machine:
         self.coordinator.prompt_layers = (1.0,) * 40  # so that a chunk is as wide as on the real model
         self.coordinator.saved_prefix_tokens = self.driver.saved_prefix_tokens
         self.sched = V3ContinuousScheduler(
-            config=V3SchedulerConfig(max_lanes=32, prefill_chunk_tokens=width, enable_cow_prefix=False),
+            config=V3SchedulerConfig(max_lanes=32, prefill_chunk_tokens=width),
             hooks=self.coordinator,
             clock=lambda: self.now,
             release_slot_fn=self.driver.release_slot,
