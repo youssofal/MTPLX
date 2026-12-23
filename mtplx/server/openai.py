@@ -22987,7 +22987,7 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
         return False
     warming = getattr(state, "background_warmup", None)
     if warming is not None and not record.get("warmup"):
-        warming.follow(int(record.get("context_len") or 0), bool(record.get("qwen4_media_count")))
+        warming.follow(int(record.get("context_len") or 0))
     record["mtplx_version"] = _mtplx_version
     if _RUNTIME_WHEEL_ID:
         record["runtime_wheel_sha256"] = _RUNTIME_WHEEL_ID
@@ -58824,8 +58824,16 @@ def _warmup_ladder_contexts(state: Any) -> list[int]:
     return sorted(contexts)
 
 
+def _request_waiting(state: Any) -> bool:
+    """A request is in the server: from its arrival, before its prompt or picture is read."""
+
+    if int(getattr(state, "_http_active_generation_requests", 0) or 0) > 0:
+        return True
+    return _foreground_model_work_pending(state)
+
+
 class _ForegroundYield:
-    """Duck-typed cancel event that trips when foreground work is queued.
+    """Duck-typed cancel event that trips when a request has arrived.
 
     ``_run_generation`` only calls ``.is_set()`` on its ``cancel_event``,
     so this shim plugs warming generations into the existing
@@ -58842,7 +58850,7 @@ class _ForegroundYield:
         if self._rehearsal is not None and self._rehearsal.is_set():
             return True
         try:
-            return _foreground_model_work_pending(self._state)
+            return _request_waiting(self._state)
         except BaseException:
             return False
 
@@ -59003,7 +59011,7 @@ def _rehearsal_sizes(state: Any) -> tuple[Callable[[int], int], tuple[int, ...]]
     return None
 
 
-def _rehearsal_steps(state: Any, sizes: Sequence[int], *, picture: bool = False) -> list[dict[str, Any]]:
+def _rehearsal_steps(state: Any, sizes: Sequence[int]) -> list[dict[str, Any]]:
     """One rehearsal inside each of ``sizes`` that fits this server's window and memory."""
 
     from mtplx.memory_plan import dense_kv_bytes_per_token_from_config
@@ -59015,7 +59023,7 @@ def _rehearsal_steps(state: Any, sizes: Sequence[int], *, picture: bool = False)
     # The chat, its bank and the drafts' leftovers, out of a quarter of what is free now.
     room = int(getattr(reading, "available_bytes", 0) or 0) // 4 if reading is not None else 1 << 40
     return [
-        {"kind": "picture" if picture else "rehearsal", "rows": int(rows), "state": "pending", "elapsed_s": 0.0, "yields": 0}
+        {"kind": "rehearsal", "rows": int(rows), "state": "pending", "elapsed_s": 0.0, "yields": 0}
         for rows in sizes
         if (window <= 0 or rows <= window) and 3 * rows * row <= room
     ]
@@ -59112,8 +59120,9 @@ class _BackgroundWarmup:
         if (rehearsed := _rehearsal_sizes(state)) is not None:
             self._rows_of, sizes = rehearsed
             self.steps += _rehearsal_steps(state, sizes)
-            if _server_vision_spec(state) is not None:
-                self.steps += _rehearsal_steps(state, sizes, picture=True)
+            if self.steps and _server_vision_spec(state) is not None:
+                # Its rounds run the same programs. What is new to it is the picture tower.
+                self.steps.append({**self.steps[0], "kind": "picture"})
         self.steps += [
             {"kind": "lane", "name": s.name, "state": "pending", "elapsed_s": 0.0, "yields": 0}
             for s in _rehearsal.STEPS
@@ -59164,9 +59173,9 @@ class _BackgroundWarmup:
     # the model; the deferral is a timer, never model work, and does not
     # consume the resubmit budget.
     IDLE_GRACE_S = 90.0
-    #: A rehearsal is a second of work, done once, and stops within a round: a short pause
-    #: is enough, so that it is done before the next turn and not after an hour of them.
-    REHEARSAL_GRACE_S = 1.0
+    #: A rehearsal is a second of work, done once, and stops within a round. It waits out
+    #: the pauses in which a coding agent runs its tools, not those in which a person reads.
+    REHEARSAL_GRACE_S = 3.0
 
     @classmethod
     def _idle_grace_s(cls, kind: str = "ladder") -> float:
@@ -59198,7 +59207,7 @@ class _BackgroundWarmup:
         except BaseException:
             pass
         try:
-            return bool(_foreground_model_work_pending(state))
+            return bool(_request_waiting(state))
         except BaseException:
             return False
 
@@ -59361,15 +59370,15 @@ class _BackgroundWarmup:
         else:
             self._finish()
 
-    def follow(self, tokens: int, picture: bool) -> None:
+    def follow(self, tokens: int) -> None:
         """A chat has reached ``tokens``: prove the sizes it is in and grows into next."""
 
         if self._rows_of is None:
             return
         here = self._rows_of(int(tokens))
-        known = {step["rows"] for step in self.steps if step["kind"] == ("picture" if picture else "rehearsal")}
+        known = {step["rows"] for step in self.steps if step["kind"] == "rehearsal"}
         sizes = [rows for rows in (here, self._rows_of(here)) if rows not in known]
-        ahead = _rehearsal_steps(self.state, sizes, picture=picture) if sizes else []
+        ahead = _rehearsal_steps(self.state, sizes) if sizes else []
         self.steps += ahead
         if ahead and self.state_label in ("done", "abandoned_busy"):
             self.state_label = "running"
@@ -59720,9 +59729,9 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
             extended["elapsed_s"] = round(time.perf_counter() - extended_started, 3)
             status["extended"] = extended
         status["elapsed_s"] = time.perf_counter() - started
-    tok_s = status.get("tok_s")
-    tok_s_text = "unknown tok/s" if tok_s is None else f"{float(tok_s):.2f} tok/s"
-    _startup_line(f"[6/6] Warmup complete in {status['elapsed_s']:.1f}s ({tok_s_text})")
+    tok_s = None if rehearse else status.get("tok_s")  # a rehearsal's rounds are no speed
+    speed = "" if tok_s is None else f" ({float(tok_s):.2f} tok/s)"
+    _startup_line(f"[6/6] Warmup complete in {status['elapsed_s']:.1f}s{speed}")
     return status
 
 

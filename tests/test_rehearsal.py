@@ -126,7 +126,7 @@ def test_the_idle_server_rehearses_first_and_right_after_a_turn(monkeypatch):
     assert ran[:2] == [0, 14_336] and None in ran
     assert [s["state"] for s in status["background"]["steps"][:2]] == ["ok", "ok"]
     # A second after a turn a rehearsal may run; the prompt ladder waits its minute and a half.
-    assert warming._idle_grace_s("rehearsal") <= 1.0 < warming._idle_grace_s("ladder")
+    assert warming._idle_grace_s("rehearsal") <= 5.0 < warming._idle_grace_s("ladder")
 
 
 def test_a_rehearsal_that_met_a_request_goes_on_later(monkeypatch):
@@ -170,11 +170,11 @@ def test_a_chat_that_outgrows_the_prepared_sizes_gets_the_next_one(monkeypatch):
     warming.submit(0)
     scheduler.drain()
     assert len(contexts) == 3
-    warming.follow(12_000, picture=False)  # inside a proved size, and so is the one after it
+    warming.follow(12_000)  # inside a proved size, and so is the one after it
     scheduler.drain()
     assert len(contexts) == 3
-    warming.follow(30_000, picture=False)
-    warming.follow(31_000, picture=False)
+    warming.follow(30_000)
+    warming.follow(31_000)
     scheduler.drain()
     assert [bank_rows(c) for c in contexts[3:]] == [49152]
 
@@ -192,3 +192,24 @@ def test_a_lane_adds_its_own_rehearsal(monkeypatch):
     server._BackgroundWarmup(make_state(scheduler), status, [1]).submit(0)
     scheduler.drain()
     assert [(s["name"], s["state"]) for s in status["background"]["steps"]] == [("sooner", "ok"), ("later", "ok")]
+
+
+def test_a_request_stops_a_rehearsal_from_the_moment_it_arrives():
+    state = make_state(FakeScheduler())
+    warming = server._BackgroundWarmup(state, {}, [1])
+    stop = server._ForegroundYield(state)
+    assert not stop.is_set() and not warming._foreground_busy()
+    state._http_active_generation_requests = 1  # its picture is still being read, no work queued yet
+    assert stop.is_set() and warming._foreground_busy()
+
+
+def test_a_rehearsal_prints_no_fallback_warning(caplog):
+    from mtplx import generation
+
+    say = lambda: generation._emit_request_fallback_warning(
+        {"warming": 2}, draft_native_pct=0.0, verify_native_pct=0.0, native_round_pct=0.0, lane="block_draft")
+    with rehearsal.rehearsing():
+        say()
+    assert not caplog.records
+    say()
+    assert len(caplog.records) == 1

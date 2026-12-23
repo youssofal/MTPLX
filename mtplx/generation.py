@@ -14954,7 +14954,7 @@ def _emit_request_fallback_warning(
     nonzero = {
         str(k): int(v) for k, v in decline_counters.items() if int(v) > 0
     }
-    if not nonzero:
+    if not nonzero or _rehearsal.active() is not None:  # a rehearsal is there to meet them
         return
     ordered = ", ".join(
         f"{k}={v}" for k, v in sorted(nonzero.items(), key=lambda item: (-item[1], item[0]))
