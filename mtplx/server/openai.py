@@ -43794,7 +43794,7 @@ class _Qwen4BatchedExecutionDriver:
 
     @staticmethod
     def _restore_held_writers(context: Any, seconds: float) -> bool:
-        """Whether a restore used up the pause the writers allow, so they get a round before the read."""
+        """Whether restoring for ``seconds`` used up the writers' pause, so they get a round before the read."""
         budget_s = getattr(context, "read_budget_s", None)
         budget = float(budget_s()) if callable(budget_s) else 0.0
         return budget > 0.0 and seconds > 0.25 * budget
@@ -43803,23 +43803,48 @@ class _Qwen4BatchedExecutionDriver:
         self,
         entries: tuple[tuple[Any, Any, Any], ...],
         batch: Any,
-    ) -> dict[int, Any] | None:
+    ) -> dict[int, Any]:
         """Read several short prompts in one forward, sharing one pass over the expert weights.
 
-        Returns each slot's result, or None while the forward is paused for the writers.
+        Returns what this stretch did for each prompt it touched. Those marked ``paused`` share the
+        forward now in flight, and the next call goes on with them alone.
         """
-        room = max(1, int(batch.total_token_budget))
-        return self._resume_read(batch.in_flight, lambda: self._read_packed(entries, room))
-
-    def _read_packed(self, entries: tuple[tuple[Any, Any, Any], ...], room: int) -> Any:
-        import mlx.core as mx
-        from mtplx.attention_context import attention_phase
-        from mtplx.batching.layer_slices import sliced_by
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
-        from mtplx.models.qwen4_exp import PackedPrefillSpan
 
         results: dict[int, Any] = {}
-        compute_items: list[dict[str, Any]] = []
+        rows = batch.in_flight.get("rows")
+        if rows is None:
+            results, rows = self._restore_packed(entries, max(1, int(batch.total_token_budget)))
+            batch.in_flight["rows"] = rows
+
+        def everyone(**outcome: Any) -> dict[int, Any]:
+            share = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, **outcome)
+            return {row["sid"]: share for row in rows}
+
+        if rows:
+            try:
+                read = self._resume_read(batch.in_flight, lambda: self._read_packed(rows))
+                results.update(read or everyone(paused=True))
+            except Exception as exc:
+                # Their caches may be half written, so they end together. Nobody else was in this forward.
+                results.update(everyone(error=exc))
+        return results
+
+    def _restore_packed(
+        self, entries: tuple[tuple[Any, Any, Any], ...], room: int
+    ) -> tuple[dict[int, Any], list[dict[str, Any]]]:
+        """Restore what the prompts have saved and pick the rows of their shared forward.
+
+        It never pauses, so no plan outlives a prompt that is cancelled meanwhile. It ends without rows
+        when a prompt has nothing left to read, because that one can write now, and when the restores
+        have used up the writers' pause. What is restored by then waits with its slot for the next plan.
+        Either way somebody got further, so the forward always comes.
+        """
+        from mtplx.batching.v3_scheduler import V3PrefillStepResult
+
+        results: dict[int, Any] = {}
+        rows: list[dict[str, Any]] = []
+        restoring_s = 0.0
         for slot_state, slot, context in entries:
             if room <= 0:
                 break
@@ -43829,53 +43854,55 @@ class _Qwen4BatchedExecutionDriver:
                 continue
             sid = int(slot.slot_id)
             restore_start_s = time.perf_counter()
-            prep = self._prepare_slot_for_prefill(slot_state, slot, allow_async_ssd=True)
+            try:
+                prep = self._prepare_slot_for_prefill(slot_state, slot, allow_async_ssd=True)
+            except Exception as exc:
+                results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, error=exc)
+                return results, []
             restore_s = max(0.0, time.perf_counter() - restore_start_s)
-            if self._restore_held_writers(context, restore_s):
-                yield
-            early_res = prep["early_result"]
-            if early_res is not None:
-                if not early_res.ssd_prefetch_yield and float(early_res.non_compute_elapsed_s or 0.0) <= 0.0:
-                    early_res = replace(early_res, non_compute_elapsed_s=restore_s)
-                results[sid] = early_res
-                continue
-            if prep["vision"] is not None:
-                # An image prompt reads alone: its positions are not the packed forward's.
-                if not compute_items:
-                    results[sid] = yield from self._read_chunk(slot_state, slot, room, context)
-                    return results
-                continue
+            if prep["first_prefill"]:
+                restoring_s += restore_s
+            result = prep["early_result"]
+            if result is None:
+                start = int(slot.prompt_tokens_done)
+                end = min(int(slot.prompt_len), start + room)
+                sys_end = self._system_end(slot_state, slot)
+                if start < sys_end < end:
+                    end = sys_end
+                result = V3PrefillStepResult(tokens_consumed=0, done_prefill=end <= start)
+                rows.append(
+                    {
+                        "sid": sid,
+                        "slot_state": slot_state,
+                        "slot": slot,
+                        "context": context,
+                        "cache": prep["cache"],
+                        "mtp_cache": prep["mtp_cache"],
+                        "pf": prep["pf"],
+                        "coverage": prep["coverage"],
+                        "start": start,
+                        "end": end,
+                        "sys_end": sys_end,
+                        "chunk": [int(t) for t in slot.prompt_ids[start:end]],
+                        "is_final": end >= int(slot.prompt_len),
+                        "restore_s": restore_s,
+                    }
+                )
+                room -= end - start
+            results[sid] = result
+            if result.advanced or self._restore_held_writers(context, restoring_s):
+                return results, []
+        return results, rows
 
-            start = int(slot.prompt_tokens_done)
-            end = min(int(slot.prompt_len), start + room)
-            sys_end = self._system_end(slot_state, slot)
-            if start < sys_end < end:
-                end = sys_end
-            if end <= start:
-                results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=True)
-                continue
-            compute_items.append(
-                {
-                    "sid": sid,
-                    "slot_state": slot_state,
-                    "slot": slot,
-                    "context": context,
-                    "cache": prep["cache"],
-                    "mtp_cache": prep["mtp_cache"],
-                    "pf": prep["pf"],
-                    "coverage": prep["coverage"],
-                    "start": start,
-                    "end": end,
-                    "sys_end": sys_end,
-                    "chunk": [int(t) for t in slot.prompt_ids[start:end]],
-                    "is_final": end >= int(slot.prompt_len),
-                    "restore_s": restore_s,
-                }
-            )
-            room -= end - start
+    def _read_packed(self, compute_items: list[dict[str, Any]]) -> Any:
+        """One forward for the next tokens of these prompts. A single one is read like a lone prompt."""
+        import mlx.core as mx
+        from mtplx.attention_context import attention_phase
+        from mtplx.batching.layer_slices import sliced_by
+        from mtplx.batching.v3_scheduler import V3PrefillStepResult
+        from mtplx.models.qwen4_exp import PackedPrefillSpan
 
-        if not compute_items:
-            return results
+        results: dict[int, Any] = {}
         if len(compute_items) == 1:
             item = compute_items[0]
             res = yield from self._read_chunk(
@@ -43923,7 +43950,7 @@ class _Qwen4BatchedExecutionDriver:
         batch_coverage = _PrefillCoverage()
         slices = self._layer_slices(compute_items[0]["slot_state"].extra, compute_items[0]["context"])
         with attention_phase("prefill"):
-            with batch_coverage.forward(), sliced_by(slices):
+            with sliced_by(slices), batch_coverage.forward():
                 logits_by_span = yield from self.model.forward_packed_prefill(
                     token_ids_1d,
                     spans,
@@ -44043,19 +44070,23 @@ class _Qwen4BatchedExecutionDriver:
                                 0, max(0, int(slot.prompt_len) - 1) - int(final_mtp_off)
                             )
                         self._set_slot_mtp_position_base(sid, mtp_cache, final_base)
-                results[sid] = self._emit_prefill_first_token(
-                    slot=slot,
-                    slot_state=slot_state,
-                    logits_row=logits_i[0, -1, :],
-                    logits_last=logits_i[:, -1:, :],
-                    widened_last=widened_i[:, -1:, :] if widened_i is not None else None,
-                    cache=cache,
-                    mtp_cache=mtp_cache,
-                    tokens_consumed=len(item["chunk"]),
-                    commit_prompt_boundary=not bool(slot_state.extra.get("_restored_exact")),
-                    compute_start_s=compute_start_s,
-                    non_compute_elapsed_s=item["restore_s"],
-                )
+                try:
+                    results[sid] = self._emit_prefill_first_token(
+                        slot=slot,
+                        slot_state=slot_state,
+                        logits_row=logits_i[0, -1, :],
+                        logits_last=logits_i[:, -1:, :],
+                        widened_last=widened_i[:, -1:, :] if widened_i is not None else None,
+                        cache=cache,
+                        mtp_cache=mtp_cache,
+                        tokens_consumed=len(item["chunk"]),
+                        commit_prompt_boundary=not bool(slot_state.extra.get("_restored_exact")),
+                        compute_start_s=compute_start_s,
+                        non_compute_elapsed_s=item["restore_s"],
+                    )
+                except Exception as exc:
+                    # The shared part is over. This prompt's sampler, client or save is its own.
+                    results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, error=exc)
             else:
                 mid_bank = slot_state.extra.get("session_bank")
                 mid_extra_eval: list[Any] = []
@@ -44214,8 +44245,8 @@ class _Qwen4BatchedExecutionDriver:
             with (
                 rows_scope,
                 (vision.scope() if vision is not None else nullcontext()),
-                coverage.forward(),
                 sliced_by(self._layer_slices(slot_state.extra, context)),
+                coverage.forward(),
             ):
                 # Only a chunk that somebody samples or banks from needs the vocabulary head.
                 logits = yield from self.model.read_steps(
@@ -45730,7 +45761,7 @@ class _ServerV3SchedulerHooks:
                 return max(0, int(fn() or 0))
         return 0
 
-    def prefill_packed_batch(self, batch: Any) -> dict[int, Any] | None:
+    def prefill_packed_batch(self, batch: Any) -> dict[int, Any]:
         if self.qwen4_coordinator is None:
             s0 = batch.slots[0]
             c0 = batch.contexts[0]
@@ -45739,16 +45770,13 @@ class _ServerV3SchedulerHooks:
                     s0, token_budget=int(batch.total_token_budget), context=c0
                 )
             }
-        chunk_start_s = time.perf_counter()
-        for slot in batch.slots:
-            slot.metadata.setdefault("_v3_chunk_started_s", chunk_start_s)
+        started_s = batch.in_flight.setdefault("started_s", time.perf_counter())
         results = self.qwen4_coordinator.prefill_packed_batch(batch)
-        if results is None:
-            return None
         for slot in batch.slots:
-            started_s = slot.metadata.pop("_v3_chunk_started_s", chunk_start_s)
             res = results.get(int(slot.slot_id))
-            if res is not None:
+            # A prompt that was only restored reports with its first chunk. Its cached tokens over
+            # a few milliseconds would look like a reading speed.
+            if res is not None and (res.advanced or res.ssd_prefetch_yield):
                 self._report_read(slot, res, started_s)
         return results
 
