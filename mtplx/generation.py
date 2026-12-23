@@ -144,6 +144,7 @@ from .graphbank import (
     stamp_rope_delta,
     verify_max_width,
 )
+from .batching.layer_slices import current_slices
 from .native_mlp import set_native_mlp_context
 from .prefill_rungs import draft_history_scope
 from .one_copy import (
@@ -7085,6 +7086,9 @@ class GenerationFinalState:
     # ONLY on the terminal-stop path (zero full-history copy on ordinary turns).
     captured_content_token_ids: tuple[int, ...] | None = None
     captured_physical_offset: int | None = None
+    # Tokens at the end of the answer that ``final_trunk_cache`` has not read yet: an agent that
+    # hit its limit beside others leaves without another pass of the model.
+    unread_tail_tokens: int = 0
     terminal_stop_token_id: int | None = None
     pre_stop_state: PreStopBoundaryState | None = None
     vision_pad_count: int = 0
@@ -14433,7 +14437,7 @@ def _prefill_kernel_counts() -> tuple[dict[str, int], dict[str, int], dict[str, 
         if not isinstance(raw, Mapping):
             continue
         if name == "gdn_recurrence_wide":
-            wide = raw
+            wide = {key: int(raw.get(key) or 0) for key in _GDN_WIDE_COUNTER_KEYS}
         calls[name] = sum(int(raw.get(key) or 0) for key in call_keys)
         fallbacks[name] = sum(int(raw.get(key) or 0) for key in fb_keys)
 
@@ -14479,6 +14483,7 @@ class _PrefillCoverage:
 
     A hit establishes kernel engagement only, never a replay of the full graph.
     The same forward can engage several kernels. Never sum their chunk counts.
+    The counters are the whole process's, so they stop while a prompt forward is paused.
     """
 
     def __init__(self) -> None:
@@ -14492,24 +14497,37 @@ class _PrefillCoverage:
 
     @contextmanager
     def forward(self) -> Iterator[None]:
-        before, failed, wide_before = _prefill_kernel_counts()
+        calls, fallbacks, wide = own = ({}, {}, {})
+        before = _prefill_kernel_counts()
+
+        def count(paused: bool) -> None:
+            """Add what this forward ran before a pause. What others run during it is not added."""
+            nonlocal before
+            now = _prefill_kernel_counts()
+            if paused:
+                for total, old, new in zip(own, before, now):
+                    for name, value in new.items():
+                        total[name] = total.get(name, 0) + max(0, value - old.get(name, 0))
+            before = now
+
+        if slices := current_slices():
+            slices.on_pause = count
         yield
-        calls, fallbacks, wide = _prefill_kernel_counts()
+        count(True)
         hits = self.routes["custom_kernel_chunks"]
         declines = self.routes["custom_kernel_fallbacks"]
         used = missed = False
-        for name, value in calls.items():
-            if value > before.get(name, 0):
+        for name, delta in calls.items():
+            if delta:
                 hits[name] = hits.get(name, 0) + 1
                 used = True
-        for name, value in fallbacks.items():
-            delta = value - failed.get(name, 0)
-            if delta > 0:
+        for name, delta in fallbacks.items():
+            if delta:
                 declines[name] = declines.get(name, 0) + delta
                 missed = True
         gdn = self.routes["gdn_wide_recurrence"]
         for key in gdn:
-            gdn[key] += max(0, wide.get(key, 0) - wide_before.get(key, 0))
+            gdn[key] += wide.get(key, 0)
         self.total_steps += 1
         self.last_native = used and not missed
         self.native_steps += int(self.last_native)
@@ -25397,6 +25415,7 @@ def generate_mtpk(
         _walk = _rehearsing.start(
             # Fewer drafts than usual: the last round of an answer that reaches its limit.
             range(speculative_depth + 1, 1, -1),
+            # The widest first: nearly every looked-up or copied round takes it.
             range(compiled_verify_bank.max_verify_len, 1, -1)
             if ccopy_active and copy_bank_enabled and compiled_verify_bank is not None else (),
         )

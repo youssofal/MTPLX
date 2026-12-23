@@ -165,9 +165,9 @@ def test_moe_rows_ensure_tables_ready_caches_and_resets(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("rows,expect_grouped", [(1, True), (4, True), (16, True), (17, False)])
+@pytest.mark.parametrize("rows,expect_grouped", [(1, True), (4, True), (16, True), (64, True), (65, False)])
 @pytest.mark.parametrize("defer_combine", [False, True])
-def test_qwen4_decoder_layer_routes_m1_through_m16_to_moe_grouped_verify(
+def test_qwen4_decoder_layer_routes_one_to_64_rows_to_moe_grouped_verify(
     monkeypatch: pytest.MonkeyPatch,
     rows: int,
     expect_grouped: bool,

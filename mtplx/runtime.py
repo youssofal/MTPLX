@@ -516,7 +516,7 @@ def extend_qwen4_moe_grouped_verify(
         "off",
     }:
         return None
-    from .kernels import moe_grouped_verify
+    from .kernels import moe_grouped_verify, moe_wide
 
     moe_layers_m = _qwen4_moe_layers(runtime_or_model)
     if not moe_layers_m:
@@ -527,6 +527,8 @@ def extend_qwen4_moe_grouped_verify(
                 int(r)
                 for r in rows
                 if moe_grouped_verify.MIN_ROWS <= int(r) <= moe_grouped_verify.MAX_ROWS
+                # One wide kernel serves all its widths: a new group size has nothing to prove.
+                and not all(moe_wide.serves(layer.mlp, int(r)) for layer in moe_layers_m)
             }
         )
     )
@@ -2025,11 +2027,23 @@ def load(
         ):
             lut4_proofs = ProofCache.for_pack(path)
         _install_qwen4_moe_grouped_verify(runtime, proofs=lut4_proofs)
-        from .kernels.qwen4_qproduct import install_qwen4_qproduct, qwen4_qproduct_enabled
+        from .kernels import moe_wide
+
+        proofs = lut4_proofs or ProofCache.for_pack(path)
+        moe_layers = _qwen4_moe_layers(runtime)
+        runtime.qwen4_moe_wide_report = moe_wide.install(moe_layers, proofs)
+        logger.info("[qwen4-moe-wide] %s", runtime.qwen4_moe_wide_report)
+        from .kernels.qwen4_qproduct import install_group_kernels, install_qwen4_qproduct, qwen4_qproduct_enabled
 
         if qwen4_qproduct_enabled():
             runtime.qwen4_qproduct_report = install_qwen4_qproduct(runtime.model)
             logger.info("[qwen4-qproduct] %s", runtime.qwen4_qproduct_report)
+            # The whole-model comparison of these kernels ran on 4-bit experts.
+            if moe_layers and getattr(moe_layers[0].mlp.switch_mlp, "bits", None) == 4:
+                runtime.qwen4_group_kernels_report = install_group_kernels(moe_layers[0].mlp.gate.scales.dtype, proofs)
+                for kernel, verdict in runtime.qwen4_group_kernels_report.items():
+                    if "refused" in verdict:
+                        logger.warning("[qwen4-group] rounds of several streams keep a slower kernel, %s: %s", kernel, verdict["refused"])
         # Decode steps on MLX's graph bind whole weight tensors, so MLX's
         # command-buffer size rule closes a buffer after nearly every launch;
         # prefill keeps the rule (mtplx/engine/buffer_limits.py).

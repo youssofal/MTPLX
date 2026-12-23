@@ -119,7 +119,7 @@ def test_copy_replay_decline_reuses_the_original_panel_and_proposals():
     # verification remains, with no draft, second lookup or second read.
     ids, panel, verifier = object(), object(), object()
     context = ("cursor", "hidden", "meta", "draws")
-    geometry = ((), 2, 0, 0, 2048, 2048, True, 3)
+    geometry = ((), 2, 0, 0, 2048, 2048, True, 3, False)
     stages = {"ssd_gathers": 1}
     publish = ((), (), None, (), stages)
 
@@ -130,13 +130,13 @@ def test_copy_replay_decline_reuses_the_original_panel_and_proposals():
     runner = _Runner.__new__(_Runner)
     runner.aux = (0, SimpleNamespace(_verify_revision_on_gather=False), None, ())
     engine = SimpleNamespace(batch_mtp_step=decline)
-    ticket = LiveStep(None, geometry, SimpleNamespace(program=verifier), engine)
+    ticket = LiveStep(None, geometry[:-1], SimpleNamespace(program=verifier), engine)
     runner.sites = {"copy_verify": SimpleNamespace(live_step=lambda key: ticket)}
     done, resume = runner._ssd_step(geometry, context, [], [], (), publish, ids)
     assert done is None and resume == [panel]
     assert stages == {"ssd_gathers": 1, "ssd_copy_verify.input_shape": 1}
 
-    runner.programs = OrderedDict({((), 2, 0, 0, True): (None, verifier)})
+    runner.programs = OrderedDict({((), 2, 0, 0, True, False, None): (None, verifier)})
     runner.native = SimpleNamespace(batch_mtp_publish=Mock())
     runner._execute = Mock(return_value=(None,) * 4)
     runner._separate(None, geometry, context, [], [], (), ids, (), publish, resume)
@@ -280,7 +280,7 @@ def test_separate_and_partial_decline_attribute_cold_phases_cleanly():
     panel, ids = object(), object()
     d0, d1, d2, d3 = object(), object(), object(), object()
     payload = [panel, ids, d0, d1, d2, d3]
-    geometry = ((), 1, 0, 0, 2048, 2048, False, 3)
+    geometry = ((), 1, 0, 0, 2048, 2048, False, 3, False)
     stages = {"batch_4": 1, "depth_1": 1, "ssd_gathers": 1}
     slots = (SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
     publish = (slots, slots, None, (), stages)
@@ -308,7 +308,7 @@ def test_separate_and_partial_decline_attribute_cold_phases_cleanly():
     assert "ssd_draft_ns" not in stages and "ssd_pair_ns" not in stages
 
     # 2. _separate runs cold verify (verify_replay=0) -> populates sep_verify_ns, sep_cold_ns, cold_share_ns.
-    runner.programs = OrderedDict({((), 1, 0, 0, False): (draft_prog, verify_prog)})
+    runner.programs = OrderedDict({((), 1, 0, 0, False, False, None): (draft_prog, verify_prog)})
 
     def fake_exec(stage, _geom, _prog, _in, _d, _t, st):
         st["verify_replay"] = 0

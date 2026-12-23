@@ -13,7 +13,7 @@ from mtplx.batching.v3_scheduler import (
 )
 from mtplx.checkpoint_anchors import record_nbytes
 from mtplx.engine_session import EngineSessionManager
-from mtplx.models.qwen4_exp import ArraysCache, QSACache
+from mtplx.models.qwen4_exp import ArraysCache, HeldQSACache, QSACache
 from mtplx.server import openai as server
 from mtplx.session_bank import SessionBank, _live_cache_nbytes
 from test_qwen4_vision_concurrency import _images
@@ -150,6 +150,47 @@ def test_short_stream_repeat_restores_prompt_and_preserves_answer(image, budget)
             assert new.prefix_restored_tokens == len(ids) and model.calls[-1] == 2
         changed, _ = prefill(6, ids, _images(ids, (43,))) if image else prefill(6, ids, policy="other")
         assert changed.prefix_restored_tokens == 0 and model.calls[-1] == len(ids)
+
+
+def test_a_chat_that_ends_beside_another_is_saved_by_reference_and_goes_on_exactly(monkeypatch):
+    with _stream() as (driver, bank, prefill, ids, _):
+        state, model = driver.state, driver.model
+        (chat, st), _peer = prefill(1, ids), prefill(2, ids + [5], owner="peer")
+        driver._sync_active_cohort((1, 2))
+        read = list(model.calls)
+        driver.free_slot_state_fn(st)
+        stored = server._store_generation_final_history_snapshot(
+            state, session_id="owner", prompt_ids=ids, messages=[], assistant_content="answer",
+            generated={"tokens": chat.emitted_tokens, "_final_state": chat.metadata.pop("_final_state")},
+            thinking_enabled=False, policy_fingerprint="policy", prompt_vision_splice=None,
+        )
+        # Nothing was read or copied: the entry holds the chat's page in the pool the other one writes in.
+        entry = bank.longest_prefix(ids + chat.emitted_tokens)
+        assert stored["stored"] and entry.prefix_len == len(ids) and model.calls == read
+        assert isinstance(entry.cache_ref[0], HeldQSACache) and entry.cache_ref[0]._pool is driver._active_cache[0]
+        assert driver._active_cache[0].total_live_pages == 2 and entry.held_nbytes >= entry.cache_ref[0].nbytes > 0
+        state.sessions.get_or_create("owner").commit(prompt_ids=ids, generated_ids=chat.emitted_tokens, finish_reason="stop")
+
+        # The next turn starts from that page and the draft history's, copies each once, and reads the
+        # answer's last token with its own text.
+        copies, real = [], HeldQSACache.bring_home
+        monkeypatch.setattr(HeldQSACache, "bring_home", lambda self: (copies.append(self), real(self))[1])
+        more = ids + chat.emitted_tokens + [6, 7]
+        follow, _ = prefill(3, more)
+        assert copies == [driver._slot_single_caches[3][0], *driver._slot_single_mtp_caches[3]]
+        assert all(isinstance(kept, HeldQSACache) for kept in (entry.cache_ref[0], *entry.mtp_history_cache_ref))
+        assert follow.prefix_restored_tokens == len(ids) and model.calls == [*read, 3]
+        warm, cold = driver._slot_single_caches[3], model.make_cache()
+        model(mx.array([more], dtype=mx.int32), cache=cold)
+        assert warm[0].offset == cold[0].offset == len(more)
+        for a, b in zip((*warm[0].kv.state, *warm[1].state), (*cold[0].kv.state, *cold[1].state), strict=True):
+            assert mx.array_equal(a, b)
+        driver._sync_active_cohort((2, 3))
+        assert driver._active_cache[0].total_live_pages == 3
+        bank.clear()
+        del entry
+        driver._active_cache[0].ensure_tail_pages_writable(4)
+        assert driver._active_cache[0].total_live_pages == 2 and not driver._active_cache[0]._held
 
 
 @pytest.mark.parametrize("limit", ["scheduler", "bank", "allocator"])

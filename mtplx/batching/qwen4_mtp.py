@@ -10,6 +10,7 @@ from collections import OrderedDict
 
 import mlx.core as mx
 
+from .. import compact_vocab_guard, rehearsal
 from ..compile_state import compiled_dispatch_scope
 from ..context_copy import context_copy_batched_enabled, context_copy_enabled
 from ..engine import runtime, sites, sites_qwen4
@@ -17,7 +18,7 @@ from ..engine.contracts import StopReason
 from ..engine.site import room_for_check_copies
 from ..models.qwen4_exp import BatchedQSACache, PagedBatchedQSACache
 from .qwen4_mtp_graph import RoundGraph
-from .qwen4_mtp_ir import reuse_draft_banks, reuse_recurrent_state
+from .qwen4_mtp_ir import reuse_draft_banks, reuse_recurrent_state, reuse_round_state
 from .v3_scheduler import V3DecodeStepResult
 
 _LOG = logging.getLogger(__name__)
@@ -328,6 +329,13 @@ def _reserve(cache, layers, end, *, template=None):
     return True
 
 
+def forget_carried(cache):
+    """An uncompiled round moves these rows: the next compiled one starts from the streams' own state."""
+    for entry in cache or ():
+        if (binding := getattr(entry, "_batch_mtp", None)) is not None:
+            binding.carried = None
+
+
 def _live_step(engine, program, inputs, extra_refs):
     # ReplaySite owns all checks, timing, and failure accounting. Its live
     # callback can submit and collect in one crossing at the same deadline.
@@ -336,8 +344,15 @@ def _live_step(engine, program, inputs, extra_refs):
 
 
 def _draft_key(geometry):
-    keys, depth, _, draft_blocks, _, draft_cap, _, _ = geometry
-    return keys, depth, draft_blocks, draft_cap
+    keys, depth, _, draft_blocks, _, draft_cap, _, _, short = geometry
+    return keys, depth, draft_blocks, draft_cap, short
+
+
+def _short_head(lm):
+    """(projection, token ids) of the likely words, the table one stream drafts from too, or None."""
+
+    head, ids = getattr(getattr(lm, "_mtplx_frspec_draft_head", None), "head", None), getattr(lm, "_mtplx_frspec_ids", None)
+    return (head, ids) if head is not None and ids is not None and int(head.weight.shape[0]) == int(ids.shape[0]) else None
 
 
 def _blocks(entry, end):
@@ -404,6 +419,9 @@ def _weights(lm):
 
 
 class _Runner:
+    short_head = None  # (projection, token ids) of the likely words, where the pack has them
+    unproved = None  # steps the idle server still has to run once (``group_rehearsal``), None before it began
+
     def __init__(self, lm):
         self.lm = lm
         self.seen = set()
@@ -446,6 +464,31 @@ class _Runner:
             # tracing the first graph, including its history-only verifier.
             if self.has_mtp_head:
                 mx.eval(sites.module_weights(lm.mtp))
+                self.short_head = _short_head(lm)
+
+    def _drafts_short(self, states, keys) -> bool:
+        """Whether this group drafts from the likely words only. Any proposal is exact, so this is about speed alone:
+        a stream whose text keeps leaving the table (other scripts) takes its group back to the whole vocabulary.
+
+        That costs everybody a full read of the word table for each draft, an eighth of the round's energy, so the rare
+        words of ordinary code (up to a fifth of a window) are not worth it."""
+
+        if self.short_head is None or not all(key[0] or 0 < key[2] <= 256 for key in keys):
+            return False
+        whole = False
+        for st in states:
+            guard = st.extra.get("draft_vocabulary")
+            told = st.extra.get("committed_tokens")
+            if guard is None:
+                guard = st.extra["draft_vocabulary"] = compact_vocab_guard.for_head(
+                    self.lm._mtplx_frspec_draft_head, enter=0.35, exit=0.15)
+                if guard is not None and told:
+                    guard.seed(told)
+                    guard.seen = len(told)
+            elif told:
+                guard.observe(told)
+            whole = whole or (guard is not None and guard.full)
+        return not whole
 
     def _site(self, stage):
         if stage not in self.sites:
@@ -456,14 +499,14 @@ class _Runner:
             transform = (
                 None
                 if stage in ("ar", "ar_ssd")
-                else (reuse_draft_banks if stage == "draft" else reuse_recurrent_state)
+                else {"draft": reuse_draft_banks, "round": reuse_round_state}.get(stage, reuse_recurrent_state)
             )
             site = self.sites[stage] = sites.site_for(
                 self.lm, attribute, "qwen4.batch." + stage,
                 weights=_weights, pin_operands=True, settle_copies=True,
                 split=_resolve_round_split(),
                 transform_recording=transform,
-                family_warm_calls=0,
+                family_spans_rows=True,
             )
             # A one-row survivor lazily builds the draft head's hyper-connection
             # packs after the multi-row site's initial pin. Both tapes must see
@@ -508,15 +551,15 @@ class _Runner:
             self.native.batch_mtp_feed(inputs, target)
         if extra_inputs:
             inputs.extend(extra_inputs)
-        keys, depth, blocks, draft_blocks, _, _, copying, _ = geometry
+        keys, depth, blocks, draft_blocks, _, _, copying, _, short = geometry
         # A stream that joins or ends changes the rows, not the step. Once one
         # size has run live the next is recorded on its first round.
         laws = frozenset(keys)
         if stage == "draft":
             site_key = _draft_key(geometry)
-            family = laws, depth, bool(draft_blocks)
+            family = laws, depth, bool(draft_blocks), short
         else:
-            site_key = geometry
+            site_key = geometry if stage == "round" else geometry[:-1]
             family = laws, depth, bool(blocks), bool(draft_blocks), copying
         if site.plan(site_key, family=family):
             ticket = site.begin(
@@ -558,7 +601,7 @@ class _Runner:
         if not replay:
             reason = ticket.reason if ticket else site.last_decline
             stages[f"decline.{stage}.{reason}"] = 1
-            if (stage, reason) not in self.seen:
+            if (stage, reason) not in self.seen and rehearsal.active() is None:
                 self.seen.add((stage, reason))
                 _LOG.warning("Qwen4 MTP batch %s used compiled MLX B=%d reason=%s",
                              stage, len(geometry[0]), reason)
@@ -584,11 +627,12 @@ class _Runner:
             return self._decline(slots, "unbound_cache", depth=depth)
         lead = target[self.lm.model.fa_idx]
         head = None if is_ar else draft[0]
-        if head is not None and getattr(head, "is_paged", False):
-            return self._decline(slots, "paged_draft_unsupported", depth=depth)
+        head_paged = head is not None and getattr(head, "is_paged", False)
         is_paged, paged_err = _paged_target_support(target, self.lm.model.layers)
         if paged_err is not None:
             return self._decline(slots, paged_err, depth=depth)
+        if head_paged and not is_paged:
+            return self._decline(slots, "paged_draft_unsupported", depth=depth)
         n_real = len(slots)
         width = 1 + int(depth)
         bucket_n = ar_batch_bucket(n_real) if is_ar else n_real
@@ -603,8 +647,7 @@ class _Runner:
         carried = (
             binding.carried
             if (
-                driver.ar_batched_steps == binding.ar_step
-                and binding.carried_bucket == bucket_n
+                binding.carried_bucket == bucket_n
                 and binding.carried_real == n_real
                 and binding.carried_depth == int(depth)
             )
@@ -641,15 +684,31 @@ class _Runner:
                 else:
                     extra_list.extend((pt, wp[0], wp[1]))
             paged_extra = tuple(extra_list)
-            pool_cap = int(lead._pool_cap)
             max_pages = int(paged_extra[0].shape[1]) if paged_extra else 1
             dense_cap = min(
                 max_pages * int(lead.page_size),
                 int(lead.indexer_budget or 2048) + int(lead.page_size),
             )
-            paged_spec = (int(lead.page_size), dense_cap)
-            cap_key = ("paged", int(lead.page_size), pool_cap, max_pages)
-            if not is_ar and d_end > binding.draft_cap:
+            head_cap = None
+            if head_paged:
+                # The draft and the repair after the check write rows d to d + depth.
+                idx = self.lm.mtp.layers[0].self_attn.indexer
+                head.indexer_budget = idx.ratio * idx.block_topk
+                if any(p != o // idx.ratio for o, p in zip(head.offsets, head.pooled_lens)):
+                    idx._extend_pooled_batched(head, head.offsets)
+                wp = head.ensure_tail_pages_writable(width, bucket_pool=True)
+                # The history ends a row before the chat, or starts late. One table width for both keeps
+                # a group on one step there; past 64K tokens the history is a window with its own width.
+                pt = head.page_table_array(min_pages=max_pages if max_pages <= 256 else 64)
+                draft_pages = int(pt.shape[1])
+                paged_extra += (pt, *wp)
+                head_cap = min(draft_pages * int(head.page_size), int(head.indexer_budget) + int(head.page_size))
+                binding.draft_cap = "paged", draft_pages
+            paged_spec = (int(lead.page_size), dense_cap, head_cap)
+            # Not how many pages the pool holds: a row is reached by its page
+            # number, and a pool that grows keeps its programs.
+            cap_key = ("paged", int(lead.page_size), max_pages)
+            if not is_ar and not head_paged and d_end > binding.draft_cap:
                 from .admission import qwen4_batch_rows
 
                 reserved = max(getattr(s, "reserved_tokens", 0) for s in slots)
@@ -703,6 +762,10 @@ class _Runner:
             )
             mixed = isinstance(candidates, tuple)
             copying = candidates is not None and not mixed
+            if copying and n_real > 1 and self.aux is not None and binding.sparse_rows is not None:
+                # Every agent copies in the same round too rarely for a step of its own, which the
+                # others would wait for: the copied words take the place of the drafts.
+                candidates, mixed, copying = (active_mask, candidates), True, False
 
         if is_paged:
             max_pages_b = int(paged_extra[0].shape[1]) if paged_extra else 1
@@ -713,7 +776,12 @@ class _Runner:
             )
         else:
             blocks = _blocks(lead, end)
-        draft_blocks = 0 if is_ar else _blocks(head, d_end)
+        if is_ar:
+            draft_blocks = 0
+        elif head_paged:  # scored whenever the chat is, so that both cross 2,048 tokens in the same round
+            draft_blocks = draft_pages * int(head.bpp) if blocks else 0
+        else:
+            draft_blocks = _blocks(head, d_end)
         bucket_keys = (
             binding.keys + (binding.keys[0],) * (bucket_n - n_real)
             if (is_ar and bucket_n > n_real)
@@ -730,6 +798,7 @@ class _Runner:
             0 if is_ar else binding.draft_cap,
             copying,
             meta.shape[1],
+            not is_ar and not copying and self._drafts_short(states, binding.keys),
         )
         if geometry in self.seen:
             return self._decline(slots, "graph_trace", depth=depth)
@@ -778,7 +847,6 @@ class _Runner:
         binding.carried_bucket = bucket_n
         binding.carried_real = n_real
         binding.carried_depth = int(depth)
-        binding.ar_step = driver.ar_batched_steps
         # Price sustained native rounds only. Recording, bit checks and
         # prompt substitutions otherwise poison the prior for later cohorts.
         if is_ar:
@@ -823,7 +891,7 @@ class _Runner:
         copying = copy_ids is not None
         first = None if (copying or is_ar) else self._site("draft").live_step(_draft_key(geometry))
         last_stage = "ar_ssd" if is_ar else ("copy_verify" if copying else "verify")
-        last = self._site(last_stage).live_step(geometry)
+        last = self._site(last_stage).live_step(geometry[:-1])
         if last is None or (not copying and not is_ar and (first is None or first.engine is not last.engine)):
             return None, None
         step_args = [
@@ -934,7 +1002,7 @@ class _Runner:
         active_mask=0,
         paged_spec=None,
     ):
-        keys, depth, blocks, draft_blocks, _, _, copying, _ = geometry
+        keys, depth, blocks, draft_blocks, _, _, copying, _, short = geometry
         cursor, hidden, meta, draws = context
         states, slots, _, _, stages = publish
         n = max(1, len(slots))
@@ -945,11 +1013,7 @@ class _Runner:
 
         # MLX specializes the trace on actual input shapes. The wrapper does
         # not capture bank capacities. Metal still keys on the full geometry.
-        trace_key = (
-            (keys, depth, blocks, draft_blocks, copying)
-            if paged_spec is None
-            else (keys, depth, blocks, draft_blocks, copying, paged_spec)
-        )
+        trace_key = keys, depth, blocks, draft_blocks, copying, short, paged_spec
         program = self.programs.get(trace_key)
         if program is None:
             t_compile = time.perf_counter_ns()
@@ -962,6 +1026,8 @@ class _Runner:
                 draft_blocks,
                 paged_page_size=paged_spec[0] if paged_spec is not None else None,
                 paged_dense_cap=paged_spec[1] if paged_spec is not None else None,
+                short_head=self.short_head if short else None,
+                draft_dense_cap=paged_spec[2] if paged_spec is not None else None,
             )
             if is_ar:
                 program = None, graph.compile("ar_ssd" if self.aux else "ar")
@@ -1015,6 +1081,7 @@ class _Runner:
             t_draft = time.perf_counter_ns()
             proposed = self._execute(
                 "draft", geometry, first, [cursor, hidden, draws], draft, None, stages,
+                extra_inputs=extra_inputs[-3:] if getattr(draft[0], "is_paged", False) else (),
             )
             draft_ns = time.perf_counter_ns() - t_draft
             stages["sep_draft_ns"] = stages.get("sep_draft_ns", 0) + draft_ns
@@ -1098,7 +1165,6 @@ class _Cohort:
             if s.metadata.get("vision_tail_block_in_image")
         )
         self.cap = self.draft_cap = 0
-        self.ar_step = -1
         self.carried = None
         self.carried_bucket = 0
         self.carried_real = 0
@@ -1108,10 +1174,16 @@ class _Cohort:
         return any(lead.offsets[i] // lead.ratio == n // lead.ratio for i, n in self.image_tail)
 
 
+def runner_of(driver):
+    """The driver's round programs, made on first use."""
+
+    if getattr(driver, "_batch_mtp_runner", None) is None:
+        driver._batch_mtp_runner = _Runner(driver.lm)
+    return driver._batch_mtp_runner
+
+
 def decode(driver, states, slots, depth):
-    runner = getattr(driver, "_batch_mtp_runner", None)
-    if runner is None:
-        runner = driver._batch_mtp_runner = _Runner(driver.lm)
+    runner = runner_of(driver)
     try:
         return runner.run(driver, states, slots, depth)
     except _TraceDeclined as exc:

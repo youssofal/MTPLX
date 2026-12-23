@@ -38,6 +38,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import inspect
+import itertools
 import json
 import math
 import os
@@ -46,6 +47,7 @@ import struct
 import sys
 import time
 import weakref
+from collections import deque
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -7326,6 +7328,9 @@ class QSACache:
 
     @state.setter
     def state(self, v):
+        if isinstance(v, HeldQSACache):
+            v.lend_to(self)
+            return
         if len(v) == 6:
             from mtplx.kernels.qsa_kv_int8_cache import SymInt8KVBank
 
@@ -7682,6 +7687,13 @@ class BatchedQSACache:
             out._mtplx_vision_rope = self._vision_rows[idx]
         off = self.offsets[idx]
         nb = min(self.pooled_lens[idx], off // self.ratio)
+        if self.batch_size == 1 and off > 0:
+            out.kv.keys, out.kv.values, out.kv.offset = self.keys, self.values, off
+            out.raw_keys = self.raw_keys
+            out.pooled, out.pooled_len = (self.pooled, nb) if nb > 0 else (None, 0)
+            out.indexer_budget = self.indexer_budget
+            out._cow_prefix_pages = self._valid_slot_cow_pages(idx) or None
+            return out
         # Even contiguous slices may keep the complete cohort alive.
         row = mx.array([idx], dtype=mx.int32)
         if self.keys is not None and off > 0:
@@ -7756,6 +7768,110 @@ class BatchedQSACache:
             if buf is not None:
                 total += buf.nbytes
         return total
+
+
+_HELD_SINCE = itertools.count()
+
+
+class _HeldKV(QSAKVCache):
+    """The length of a held chat. Asking for its keys or values brings the rows home."""
+
+    def __init__(self, chat: "HeldQSACache", rows: int):
+        super().__init__()
+        del self.keys, self.values
+        self.offset, self._chat = int(rows), weakref.ref(chat)
+
+    def __getattr__(self, name: str) -> Any:
+        chat = self.__dict__["_chat"]() if name in ("keys", "values") and "_chat" in self.__dict__ else None
+        if chat is None:
+            raise AttributeError(name)
+        chat.bring_home()
+        return self.__dict__[name]
+
+
+class HeldQSACache(QSACache):
+    """One layer of a chat that left its group, with its rows still in the group's page pool.
+
+    Leaving copies nothing and nobody waits: the pool writes around the pages held here. The first
+    reader of the rows (the chat's next turn, the SSD store) gets them copied out, and from then on
+    this is an ordinary ``QSACache``. Joining the same pool again hands the pages back uncopied, and
+    dropping the chat frees them.
+    """
+
+    def __init__(self, pool: "PagedBatchedQSACache", slot_idx: int):
+        super().__init__(compress_ratio=pool.ratio)
+        rows = int(pool.offsets[slot_idx])
+        self.pooled_len = min(int(pool.pooled_lens[slot_idx]), rows // self.ratio)
+        self._hold(pool, pool._slot_pages[slot_idx][: -(-rows // pool.page_size)], rows)
+
+    def _hold(self, pool: "PagedBatchedQSACache", pids: Sequence[int], rows: int) -> None:
+        del self.raw_keys, self.pooled
+        self.kv, self._pids, self._pool = _HeldKV(self, rows), tuple(pids), pool
+        for pid in self._pids:
+            pool._page_refcounts[pid] += 1
+        self._since = next(_HELD_SINCE)
+        pool._held.add(self)
+
+    def lend_to(self, other: QSACache) -> None:
+        """``other`` starts from this chat, in the same pages. Its first write copies them, once and with
+        room for its whole prompt; this one stays as it is."""
+
+        other.__class__ = HeldQSACache
+        other._hold(self._pool, self._pids, int(self.kv.offset))
+        other.pooled_len, other.indexer_budget = self.pooled_len, self.indexer_budget
+        other._cow_prefix_pages = self._cow_prefix_pages  # so it shares them again when it joins
+        other._came_back = True
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in ("raw_keys", "pooled") or "_pool" not in self.__dict__:
+            raise AttributeError(name)
+        self.bring_home()
+        return self.__dict__[name]
+
+    def __del__(self) -> None:
+        if (pool := self.__dict__.get("_pool")) is not None:
+            pool._given_back.append(self._pids)
+
+    def _let_go(self) -> tuple[int, ...]:
+        """From here on an ordinary, empty cache. The caller owns the pages."""
+
+        pids = self._pids
+        self._pool._held.discard(self)
+        del self._pool, self._pids, self.kv._chat
+        self.__class__, self.kv.__class__ = QSACache, QSAKVCache
+        self.kv.keys = self.kv.values = self.raw_keys = self.pooled = None
+        return pids
+
+    def bring_home(self, *, room: bool = True) -> None:
+        """Copy the rows out of the pool. Settled at once: a pending read would make the group's next write copy the pool."""
+
+        pool, home = self._pool, QSACache(compress_ratio=self.ratio)
+        pool._copy_rows_out(home, self._pids, int(self.kv.offset), self.pooled_len, room=room)
+        mx.eval(qwen4_cache_arrays(home))
+        pool._given_back.append(self._let_go())
+        self.kv.keys, self.kv.values, self.raw_keys, self.pooled = home.kv.keys, home.kv.values, home.raw_keys, home.pooled
+        if pool._retired:
+            pool.retire()
+
+    def hand_over(self) -> list[int]:
+        """The pages themselves, for the group that owns this pool."""
+
+        return list(self._let_go())
+
+    def __reduce_ex__(self, protocol: Any) -> Any:
+        self.bring_home()  # two copies may not both give the pages back
+        return self.__reduce_ex__(protocol)
+
+    def trim(self, n: int) -> int:
+        n = self.kv.trim(n)
+        self.pooled_len = min(self.pooled_len, int(self.kv.offset) // self.ratio)
+        if self._cow_prefix_pages:
+            self._cow_prefix_pages = self._cow_prefix_pages[: self.kv.offset // self._cow_prefix_pages[0].page_size] or None
+        return n
+
+    @property
+    def nbytes(self) -> int:
+        return self._pool.nbytes * len(self._pids) // max(1, self._pool.pool_cap)
 
 
 @dataclass(frozen=True)
@@ -7932,8 +8048,16 @@ def _stable_pool_cap(needed: int, *, native_bucketed: bool = False) -> int:
     return cap
 
 
-def _bucket_max_pages(needed: int, *, min_bucket: int = 16) -> int:
-    """Geometrically bucket paged page_table width (16, 32, 64, 128, ...)."""
+# Agents that still read hold their rows themselves until they join, so a pool gets at most this many
+# pages early (about 0.8 GB on the 35B).
+_POOL_AHEAD_PAGES = 128
+
+
+def _bucket_max_pages(needed: int, *, min_bucket: int = 64) -> int:
+    """Width of a group's page table: 64 pages (16K tokens), then 128, 256 and so on.
+
+    Every width is another compiled round. Scoring 64 pages of blocks costs a
+    short group nothing it could notice."""
     n = max(1, int(needed))
     cap = max(1, int(min_bucket))
     while cap < n:
@@ -7985,10 +8109,61 @@ class PagedBatchedQSACache(BatchedQSACache):
         self._page_table_bucket_cache: dict[tuple[int, int, tuple[int, ...]], mx.array] = {}
         self._scratch_pids: list[int] = []
         self._native_bucketed: bool = False
+        self._held: weakref.WeakSet[HeldQSACache] = weakref.WeakSet()  # chats that left and still have rows here
+        self._given_back: deque[tuple[int, ...]] = deque()  # their pages, once they are done with them
+        self._retired: bool = False
 
     @property
     def pool_cap(self) -> int:
         return int(self._pool_cap)
+
+    def _take_over_held(self, old: "PagedBatchedQSACache") -> None:
+        """This group now owns the pool, so the chats that left ``old`` read their rows here."""
+
+        self._held, self._given_back = old._held, old._given_back
+        for chat in list(self._held):
+            chat._pool = self
+        self._take_back_pages()
+
+    def _take_back_pages(self) -> None:
+        # A chat can be dropped on any thread; only the group's own thread touches the page counts.
+        while self._given_back:
+            for pid in self._given_back.popleft():
+                self._release_page_ref(pid)
+
+    def _make_room(self, pages: int, joining: Sequence[Any] = ()) -> None:
+        """Free ``pages`` without moving the pool, if chats that left can free them: they get rows of their
+        own, the longest gone first. That copies one chat, and a larger pool copies everybody."""
+
+        self._take_back_pages()
+        gone = sorted((c for c in list(self._held) if not any(c is j for j in joining)), key=lambda c: c._since)
+        refs: dict[int, int] = {}
+        for chat in gone:
+            for pid in chat._pids:
+                refs[pid] = refs.get(pid, 0) + 1
+        free = len(self._free_pages) + self._pool_cap - self._pool_used
+        if free >= pages or free + sum(self._page_refcounts[pid] == n for pid, n in refs.items()) < pages:
+            return
+        for chat in gone:
+            chat.bring_home()
+            self._take_back_pages()
+            if len(self._free_pages) + self._pool_cap - self._pool_used >= pages:
+                return
+
+    def retire(self) -> None:
+        """Nobody writes here any more. The pool stays the home of the chats that left it while they fill
+        most of it, and the next group that one of them joins gets it back."""
+
+        self._take_back_pages()
+        for pids in self._slot_pages:
+            for pid in pids:
+                self._release_page_ref(pid)
+        self.batch_size, self.offsets, self.pooled_lens, self._slot_pages, self._vision_rows = 0, [], [], [], None
+        held = list(self._held)
+        self._retired = 4 * self.nbytes <= 5 * sum(chat.nbytes for chat in held)
+        if not self._retired:
+            for chat in held:
+                chat.bring_home()
 
     @property
     def slot_offsets(self) -> list[int]:
@@ -8075,6 +8250,7 @@ class PagedBatchedQSACache(BatchedQSACache):
         pg = self.page_size
         if w > pg:
             raise ValueError(f"ensure_tail_pages_writable width {w} exceeds page_size {pg}")
+        self._take_back_pages()
         target_b = max(self.batch_size, int(pad_batch)) if pad_batch is not None else self.batch_size
         n_pad = target_b - self.batch_size
         needed_scratch = (n_pad + self.bpp - 1) // self.bpp if n_pad > 0 else 0
@@ -8099,6 +8275,8 @@ class PagedBatchedQSACache(BatchedQSACache):
                 if self._page_immutable[pid1] or self._page_refcounts[pid1] > 1:
                     new_pages += 1
 
+        if new_pages > len(self._free_pages) + self._pool_cap - self._pool_used:
+            self._make_room(new_pages)
         extra_beyond_free = max(0, new_pages - len(self._free_pages))
         needed_pool = max(1, self._pool_used + extra_beyond_free)
         if bucket_pool:
@@ -8149,6 +8327,17 @@ class PagedBatchedQSACache(BatchedQSACache):
             else None
         )
         return self.page_table_array(min_pages=min_p, pad_batch=pad_batch, pad_pids=pad_pids)
+
+    def repeat_first_page(self, times: int) -> None:
+        """Make every slot ``times`` pages longer by naming its first page again: the page table
+        and the offsets of a long chat without its memory (``batching/group_rehearsal.py``)."""
+
+        for slot, pages in enumerate(self._slot_pages):
+            pages[:0] = pages[:1] * times
+            self._page_refcounts[pages[0]] += times
+            self.offsets[slot] += times * self.page_size
+            self.pooled_lens[slot] = self.offsets[slot] // self.ratio
+        self._invalidate_page_table()
 
     def _grow_pool(self, needed_pages: int, *, exact: bool = False) -> None:
         need = max(1, int(needed_pages))
@@ -8411,6 +8600,10 @@ class PagedBatchedQSACache(BatchedQSACache):
         self.offsets[slot_idx] = off
         self.pooled_lens[slot_idx] = nb
         self.indexer_budget = max(self.indexer_budget, int(getattr(src, "indexer_budget", 0)))
+        if src in self._held:
+            self._slot_pages[slot_idx] = src.hand_over()
+            self._invalidate_page_table()
+            return
 
         shared_raw = getattr(src, "_cow_prefix_pages", None) or ()
         n_shared = 0
@@ -8514,8 +8707,13 @@ class PagedBatchedQSACache(BatchedQSACache):
         page_size: int = 256,
         reserved: int = 0,
         verify_width: int = 1,
+        pages_ahead: int = 0,
     ) -> "PagedBatchedQSACache":
-        """Build or extend a ``PagedBatchedQSACache`` with shared COW prefix deduplication."""
+        """Build or extend a ``PagedBatchedQSACache`` with shared COW prefix deduplication.
+
+        A pool that has to grow takes ``pages_ahead`` at once, the size everybody admitted will need, so
+        that it is not moved again for each of them. ``_POOL_AHEAD_PAGES`` bounds how early that is.
+        """
 
         if not caches:
             raise ValueError("PagedBatchedQSACache.from_single_caches requires at least one QSACache")
@@ -8553,6 +8751,7 @@ class PagedBatchedQSACache(BatchedQSACache):
                 out._slot_pages[:previous] = [list(p) for p in existing._slot_pages]
                 out._scratch_pids = list(existing._scratch_pids)
                 out._native_bucketed = bool(existing._native_bucketed)
+                out._take_over_held(existing)
                 seen_shared.update(out._shared_key_to_pid.keys())
                 needed_pages = out._pool_used - len(out._free_pages)
             else:
@@ -8580,6 +8779,8 @@ class PagedBatchedQSACache(BatchedQSACache):
 
         bpp = out.bpp
         for src in caches:
+            if src in out._held:
+                continue
             off_s = int(src.offset)
             nb_s = min(int(src.pooled_len), off_s // ratio)
             shared_raw = getattr(src, "_cow_prefix_pages", None) or ()
@@ -8599,12 +8800,21 @@ class PagedBatchedQSACache(BatchedQSACache):
                     break
             total_s = (off_s + pg - 1) // pg if off_s > 0 else 1
             needed_pages += max(0, total_s - n_shared)
+        if needed_pages > out._pool_cap and out._held:
+            live = out._pool_used - len(out._free_pages)
+            out._make_room(needed_pages - live, caches)
+            needed_pages += out._pool_used - len(out._free_pages) - live
+        if needed_pages > out._pool_cap and previous == 0 and existing is not None and not any(c in out._held for c in caches):
+            # No room in a pool that only departed chats live in: moving it would cost more than a new one.
+            existing._take_over_held(out)
+            return cls.from_single_caches(caches, page_size=pg, pages_ahead=pages_ahead)
         if needed_pages > out._pool_cap:
             use_native_bucket = bool(
                 out._native_bucketed
                 or (existing is not None and isinstance(existing, PagedBatchedQSACache))
             )
-            target_cap = _stable_pool_cap(needed_pages, native_bucketed=use_native_bucket)
+            ahead = min(int(pages_ahead), needed_pages + _POOL_AHEAD_PAGES)
+            target_cap = _stable_pool_cap(max(needed_pages, ahead), native_bucketed=use_native_bucket)
             if target_cap >= 64:
                 out._native_bucketed = True
             out._grow_pool(target_cap, exact=True)
@@ -8623,10 +8833,10 @@ class PagedBatchedQSACache(BatchedQSACache):
         idx = int(slot_idx)
         if not (0 <= idx < self.batch_size):
             raise IndexError(f"slot_idx {idx} out of range [0, {self.batch_size})")
-        out = QSACache(compress_ratio=self.ratio)
+        off = self.offsets[idx]
+        out = HeldQSACache(self, idx) if parked and off > 0 else QSACache(compress_ratio=self.ratio)
         if self._vision_rows is not None:
             out._mtplx_vision_rope = self._vision_rows[idx]
-        off = self.offsets[idx]
         nb = min(self.pooled_lens[idx], off // self.ratio)
         pids = self._slot_pages[idx]
         pg = self.page_size
@@ -8650,6 +8860,8 @@ class PagedBatchedQSACache(BatchedQSACache):
                     existing_page = self._shared_key_to_page.get(key)
                     if existing_page is not None:
                         cow_pages.append(existing_page)
+                    elif parked:
+                        break  # a page read here would tie up the whole pool
                     else:
                         pg_obj = PagedQSAPage(
                             key=key,
@@ -8665,61 +8877,31 @@ class PagedBatchedQSACache(BatchedQSACache):
                 else:
                     break
             out._cow_prefix_pages = tuple(cow_pages) if cow_pages else None
-            if parked and cow_pages:
-                # Keep parked microbatch slots genuinely page-backed: zero dense
-                # copies of immutable shared prefix rows; extract private tail only.
-                n_shared = len(cow_pages)
-                priv_pids = used_pids[n_shared:]
-                tail_toks = max(0, off - n_shared * pg)
-                tail_blks = max(0, nb - n_shared * bpp)
-                if self.k_pages is not None and self.v_pages is not None:
-                    if tail_toks > 0 and priv_pids:
-                        out.kv.keys = _pages_to_rows(self.k_pages, priv_pids)[None, :, :tail_toks, :]
-                        out.kv.values = _pages_to_rows(self.v_pages, priv_pids)[None, :, :tail_toks, :]
-                    else:
-                        hkv = int(self.k_pages.shape[1])
-                        kd = int(self.k_pages.shape[3])
-                        vd = int(self.v_pages.shape[3])
-                        out.kv.keys = mx.zeros((1, hkv, 0, kd), dtype=self.k_pages.dtype)
-                        out.kv.values = mx.zeros((1, hkv, 0, vd), dtype=self.v_pages.dtype)
-                    out.kv.offset = off
-                if self.raw_pages is not None:
-                    if tail_toks > 0 and priv_pids:
-                        out.raw_keys = _pages_to_rows(self.raw_pages, priv_pids)[None, :tail_toks, :]
-                    else:
-                        d_idx = int(self.raw_pages.shape[2])
-                        out.raw_keys = mx.zeros((1, 0, d_idx), dtype=self.raw_pages.dtype)
-                if self.pooled_pages is not None:
-                    if tail_blks > 0 and priv_pids:
-                        n_priv_blk_pg = (tail_blks + bpp - 1) // bpp
-                        out.pooled = _pages_to_rows(self.pooled_pages, priv_pids[:n_priv_blk_pg])[
-                            None, :tail_blks, :
-                        ]
-                    else:
-                        d_idx = int(self.pooled_pages.shape[2])
-                        out.pooled = mx.zeros((1, 0, d_idx), dtype=self.pooled_pages.dtype)
-                    out.pooled_len = nb
-                    out.pooled_f32_t = None
-                out._cow_parked_tail_only = True
-            else:
-                # The rows past the offset are room for the next turn. What they hold is never read.
-                room = min(bank_rows(off) // pg - len(used_pids), self._pool_cap)
-                used_pids = [*used_pids, *range(room)]
-                if self.k_pages is not None and self.v_pages is not None:
-                    out.kv.keys = _pages_to_rows(self.k_pages, used_pids)[None]
-                    out.kv.values = _pages_to_rows(self.v_pages, used_pids)[None]
-                    out.kv.offset = off
-                if self.raw_pages is not None:
-                    out.raw_keys = _pages_to_rows(self.raw_pages, used_pids)[None]
-                if nb > 0 and self.pooled_pages is not None:
-                    out.pooled = _pages_to_rows(self.pooled_pages, used_pids)[None]
-                    out.pooled_len = nb
-                    out.pooled_f32_t = None
+            if not parked:
+                self._copy_rows_out(out, used_pids, off, nb)
         out.indexer_budget = self.indexer_budget
         cow_pages = self._valid_slot_cow_pages(idx)
         if cow_pages:
             out._cow_prefix_pages = cow_pages
         return out
+
+    def _copy_rows_out(self, out: QSACache, pids: Sequence[int], off: int, nb: int, *, room: bool = True) -> None:
+        """Give ``out`` rows of its own: the ones ``pids`` hold, and ``room`` for the next turn behind them."""
+
+        # What the rows past the offset hold is never read.
+        rows = max(bank_rows(off), qsa_rows_target_value()) if room else off
+        room = max(0, min(-(-rows // self.page_size) - len(pids), self._pool_cap))
+        pids = [*pids, *range(room)]
+        if self.k_pages is not None and self.v_pages is not None:
+            out.kv.keys = _pages_to_rows(self.k_pages, pids)[None]
+            out.kv.values = _pages_to_rows(self.v_pages, pids)[None]
+            out.kv.offset = off
+        if self.raw_pages is not None:
+            out.raw_keys = _pages_to_rows(self.raw_pages, pids)[None]
+        if nb > 0 and self.pooled_pages is not None:
+            out.pooled = _pages_to_rows(self.pooled_pages, pids)[None]
+            out.pooled_len = nb
+            out.pooled_f32_t = None
 
     def _compact_slots(
         self,
@@ -8748,6 +8930,13 @@ class PagedBatchedQSACache(BatchedQSACache):
                     ordered_old.append(old_pid)
                 mapped.append(new_pid)
             new_slot_pages.append(mapped)
+        self._take_back_pages()
+        held = list(self._held)
+        for chat in held:
+            for old_pid in chat._pids:
+                if old_pid not in old_to_new:
+                    old_to_new[old_pid] = len(ordered_old)
+                    ordered_old.append(old_pid)
 
         if ordered_old:
             idx_arr = mx.array(ordered_old, dtype=mx.int32)
@@ -8778,9 +8967,12 @@ class PagedBatchedQSACache(BatchedQSACache):
                     saved_pg = self._shared_key_to_page.get(skey)
                     if saved_pg is not None:
                         out._shared_key_to_page[skey] = saved_pg
-            for mapped in new_slot_pages:
+            for chat in held:
+                chat._pids = tuple(old_to_new[pid] for pid in chat._pids)
+            for mapped in (*new_slot_pages, *(chat._pids for chat in held)):
                 for new_pid in mapped:
                     out._page_refcounts[new_pid] += 1
+            out._take_over_held(self)
         out._slot_pages = new_slot_pages
         out._invalidate_page_table()
         return out
@@ -8836,6 +9028,7 @@ class PagedBatchedQSACache(BatchedQSACache):
         out._shared_key_to_page = dict(self._shared_key_to_page)
         out._scratch_pids = list(self._scratch_pids)
         out._slot_pages = [list(self._slot_pages[i]) for i in keep]
+        out._take_over_held(self)
 
         keep_counts: dict[int, int] = {}
         for i in keep:
@@ -8962,6 +9155,8 @@ class PagedBatchedQSACache(BatchedQSACache):
 
 def qwen4_cache_arrays(entry: Any) -> list[mx.array]:
     """Every array one layer of a request's or a group's cache holds."""
+    if isinstance(entry, HeldQSACache):
+        return []
     if getattr(entry, "is_paged", False):
         arrays = (entry.k_pages, entry.v_pages, entry.raw_pages, entry.pooled_pages)
     elif hasattr(entry, "kv") or getattr(entry, "is_batched_qsa", False):
@@ -8974,26 +9169,40 @@ def qwen4_cache_arrays(entry: Any) -> list[mx.array]:
     return [a for a in arrays if a is not None]
 
 
+def start_cache_copies(*caches: Optional[list[Any]]) -> None:
+    """Send every pending copy of ``caches`` to the GPU in one go. The next round queues behind it; nobody waits here."""
+
+    mx.async_eval([a for cache in caches for entry in cache or () for a in qwen4_cache_arrays(entry)])
+
+
+# New banks that may be in flight at once while the old ones are still there. A layer of long
+# conversations is larger, so those are still moved one layer at a time.
+_REGROUP_IN_FLIGHT_BYTES = 128 << 20
+
+
 def regroup_by_layer(change: Callable[..., list[Any]], *sources: list[Any]) -> list[list[Any]]:
     """Rebuild caches one layer at a time and empty ``sources`` on the way.
 
     ``change`` gets one layer of every source, each as a list of one entry, and returns
     that layer of every new cache. The source is let go before its layer is computed, so pages
-    that stay are written in place, and requests that join, leave or split a group never hold
-    more than one layer twice.
+    that stay are written in place, and rows that join them are copied while the next round is
+    prepared. Only banks that are new wait for the GPU, once ``_REGROUP_IN_FLIGHT_BYTES`` of them
+    are held next to the old ones.
     """
-    layers, pending = [], []
+    layers, in_flight = [], 0
     for i in range(len(sources[0])):
+        stays = getattr(sources[0][i], "_pool_cap", None)
         made = change(*([source[i]] for source in sources))
         for source in sources:
             source[i] = None
         layers.append(made)
-        pending += [a for entry in made for a in qwen4_cache_arrays(entry)]
-        # Recurrent layers hold a fixed few megabytes, so they go along with the next attention layer.
-        if not all(entry is None or isinstance(entry, ArraysCache) for entry in made):
-            mx.eval(pending)
-            pending = []
-    mx.eval(pending)
+        arrays = [a for entry in made for a in qwen4_cache_arrays(entry)]
+        mx.async_eval(arrays)
+        if stays is None or any(getattr(entry, "_pool_cap", stays) != stays for entry in made):
+            in_flight += sum(a.nbytes for a in arrays)
+        if in_flight > _REGROUP_IN_FLIGHT_BYTES:
+            mx.eval(arrays)
+            in_flight = 0
     return [list(cache) for cache in zip(*layers)]
 
 
@@ -9061,9 +9270,13 @@ def merge_qwen4_caches(
     *,
     paged: Optional[bool] = None,
     page_size: int = 256,
+    pools: Optional[list[Any]] = None,
     **limits: int,
 ) -> list[Any]:
-    """Merge ``B`` per-slot Qwen4 model/MTP cache lists into one batched cache list."""
+    """Merge ``B`` per-slot Qwen4 model/MTP cache lists into one batched cache list.
+
+    ``pools`` names, layer by layer, a page pool that nobody writes in but departed chats still live in.
+    """
 
     if not caches_per_slot:
         raise ValueError("merge_qwen4_caches requires at least one slot cache")
@@ -9076,7 +9289,7 @@ def merge_qwen4_caches(
             if _should_use_paged_qsa(layer_entries, paged=paged):
                 merged.append(
                     PagedBatchedQSACache.from_single_caches(
-                        layer_entries, page_size=page_size, **limits
+                        layer_entries, existing=pools[layer_idx] if pools else None, page_size=page_size, **limits
                     )
                 )
             else:
@@ -9123,11 +9336,9 @@ def drop_qwen4_batch_slots(
     out: list[Any] = []
     for entry in batched_cache:
         if isinstance(entry, PagedBatchedQSACache):
-            # Keep an already-paged multi-lane cohort paged across cancellations
-            # and shrinks (len(keep) >= 2) unless contiguous layout was explicitly
-            # requested (paged=False); collapse back to contiguous only for solo B=1.
-            stay_paged = paged is True or (paged is None and len(keep) >= 2)
-            if stay_paged:
+            # The last one of a group keeps its pages too: rows of its own would be a copy of
+            # its whole context, and the next agent to join would have to copy them back.
+            if paged is not False:
                 out.append(entry.drop_slots(keep, **limits))
             else:
                 out.append(
@@ -16245,34 +16456,35 @@ class DecoderLayer(nn.Module):
         mixed, hyper, inject = self.mlp_hyper_connection(
             hyper, pending=(block_out, inject)
         )
-        if getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
-            rows = int(mixed.size // mixed.shape[-1])
-            if 1 <= rows <= 64:
-                from mtplx.kernels import moe_grouped_verify
-
-                if moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
-                    down_mode = getattr(
-                        self.mlp, "_mtplx_moe_grouped_down_mode", "auto"
-                    )
-                    if defer_combine:
-                        block_out = moe_grouped_verify.forward(
-                            self.mlp,
-                            mixed,
-                            down_mode=down_mode,
-                        )
-                        return hyper, (block_out, inject)
-                    return moe_grouped_verify.forward(
-                        self.mlp,
-                        mixed,
-                        hyper,
-                        inject,
-                        down_mode=down_mode,
-                    )
+        served = self._grouped_experts(mixed, hyper, inject, defer_combine, streams=mixed.shape[0])
+        if served is not None:
+            return served
         block_out = self.mlp(mixed)
         if defer_combine:
             return hyper, (block_out, inject)
         hidden = _hyper_residual_write(hyper, block_out, inject)
         return hidden
+
+    def _grouped_experts(self, mixed, hyper, inject, defer_combine: bool, *, streams: int):
+        """The expert block for a group of rows on its own kernels, or None where they do not serve.
+
+        The matrix unit's step rounds differently from the exact one, so only rounds of several streams take
+        it. One stream keeps the kernels it had, prompt pieces included.
+        """
+        from mtplx.kernels import moe_grouped_verify, moe_wide
+
+        rows = int(mixed.size // mixed.shape[-1])
+        how = {}
+        if streams > 1 and moe_wide.serves(self.mlp, rows, mixed.dtype):
+            step = moe_wide.forward
+        elif 1 <= rows <= 64 and moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
+            step = moe_grouped_verify.forward
+            how["down_mode"] = getattr(self.mlp, "_mtplx_moe_grouped_down_mode", "auto")
+        else:
+            return None
+        if defer_combine:
+            return hyper, (step(self.mlp, mixed, **how), inject)
+        return step(self.mlp, mixed, hyper, inject, **how)
 
     def replay_state(self, hidden, *, input_ids, ssm_mask, cache) -> None:
         """The statements of ``__call__`` that write ``cache``, and none after them.
@@ -16329,29 +16541,10 @@ class DecoderLayer(nn.Module):
         mixed, hyper, inject = self.mlp_hyper_connection(
             hyper, pending=(block_out, inject)
         )
-        if getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
-            rows = int(mixed.size // mixed.shape[-1])
-            if 1 <= rows <= 64:
-                from mtplx.kernels import moe_grouped_verify
-
-                if moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
-                    down_mode = getattr(
-                        self.mlp, "_mtplx_moe_grouped_down_mode", "auto"
-                    )
-                    if defer_combine:
-                        block_out = moe_grouped_verify.forward(
-                            self.mlp,
-                            mixed,
-                            down_mode=down_mode,
-                        )
-                        return hyper, (block_out, inject)
-                    return moe_grouped_verify.forward(
-                        self.mlp,
-                        mixed,
-                        hyper,
-                        inject,
-                        down_mode=down_mode,
-                    )
+        # A packed pass only reads prompts, and each of them keeps the kernels it has when it is read alone.
+        served = self._grouped_experts(mixed, hyper, inject, defer_combine, streams=1)
+        if served is not None:
+            return served
         block_out = self.mlp(mixed)
         if defer_combine:
             return hyper, (block_out, inject)

@@ -1,0 +1,168 @@
+# Copyright 2026 MTPLX Contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Rounds of several agents, proved before the second agent arrives.
+
+A shared round is a compiled step of its own for each number of agents, each number of
+drafts and each doubling of the longest chat. The first group on a fresh server used to
+pay for those steps while everybody waited. Here the idle server runs the same rounds
+with invented agents (``mtplx/rehearsal.py``), so a real group finds its steps ready.
+
+The agents share one short invented prompt. A long chat is laid out by naming the same
+page of it again and again, so a rehearsal holds one small page pool, whatever length it
+stands for, and touches nothing of the live group.
+"""
+
+from __future__ import annotations
+
+import logging
+from types import SimpleNamespace
+from typing import Any, Callable
+
+import mlx.core as mx
+
+from .. import rehearsal
+from ..attention_context import attention_phase
+from ..sampling import SamplerConfig
+from . import qwen4_mtp
+from .mtp_group_planner import PLAIN_FROM_STREAMS, most_drafts
+
+_LOG = logging.getLogger(__name__)
+
+NAME, ORDER = "several agents", 20
+#: Tokens of the longest chat a step serves, in the order people meet them: up to 2,048 the whole
+#: chat is read, then the page table doubles (``qwen4_exp._bucket_max_pages``).
+CHATS = (16_384, 2_048, 32_768, 65_536)
+#: One agent is the last of a group: it goes on in the group's pages.
+AGENTS = (2, 4, 1, 3, 5, 6, 8, 7)
+#: Groups too wide to draft write plainly, padded to these sizes.
+PLAIN = tuple(n for n in qwen4_mtp.AR_BATCH_BUCKETS if PLAIN_FROM_STREAMS <= n <= 32)
+#: Rounds a step may take to be proved: two recordings, a check, and spares for a held buffer.
+ROUNDS = 8
+_PROMPT = 300  # one full page to name again, and a tail to write in
+
+
+class _Stage:
+    """Stands in for the server's group driver: its steps, an invented group, nothing learned from it."""
+
+    ar_batched_steps = mtp_batched_steps = 0
+
+    def __init__(self, driver: Any, cache: list[Any], head: list[Any]) -> None:
+        self.lm, self.state = driver.lm, driver.state
+        self._active_cache, self._active_mtp_cache = cache, head
+        self._batch_mtp_runner = qwen4_mtp.runner_of(driver)
+        self._maybe_extend_hc_verify_width = driver._maybe_extend_hc_verify_width
+
+    def _observe_mtp_planner_locked(self, *_: Any, **__: Any) -> None:
+        pass
+
+
+def _agent(driver: Any) -> tuple[list[Any], list[Any], mx.array]:
+    """One invented agent as its prompt leaves it: context, draft history and last hidden state."""
+
+    from ..models.qwen4_exp import qwen4_cache_arrays
+
+    lm = driver.lm
+    ids = mx.array([rehearsal.invented_tokens(_PROMPT)], dtype=mx.int32) % int(lm.args.vocab_size)
+    cache, head = driver.model.make_cache(), driver.model.make_mtp_cache()
+    with attention_phase("prefill"):
+        _, wide = lm(ids, cache=cache, return_hidden=True, emit_logits=False)
+        lm.mtp.fuse_and_run_history(wide[:, :-1], lm.model.embed_tokens(ids[:, 1:]), head)
+    last = mx.contiguous(wide[:, -1:])
+    mx.eval(last, [qwen4_cache_arrays(entry) for entry in (*cache, *head)])
+    return cache, head, last
+
+
+def _group(
+    driver: Any, agent: tuple, agents: int, chat: int, sampler: SamplerConfig, all_words: bool = False,
+) -> tuple[_Stage, tuple, tuple]:
+    """``agents`` copies of the invented agent in one page pool, their chats just inside ``chat`` tokens.
+    ``all_words``: they write in a script that takes the group's drafts back to the whole vocabulary."""
+
+    from ..models.qwen4_exp import merge_qwen4_caches
+
+    *caches, wide = agent
+    trunk, head = (merge_qwen4_caches([one] * agents, paged=True) for one in caches)
+    for entry in (*trunk, *head):
+        if getattr(entry, "is_paged", False) and chat > 2_048:
+            entry.repeat_first_page(chat // entry.page_size - 2)
+    stops = driver._resolve_stop_ids(SimpleNamespace(metadata={}))
+    token = rehearsal.invented_tokens(_PROMPT + 1)[-1] % int(driver.lm.args.vocab_size)
+    slots = tuple(
+        SimpleNamespace(
+            slot_id=i, prompt_ids=(), metadata={"sampler": sampler}, rng=SimpleNamespace(seed=i), rope_delta=0,
+            tokens_generated=1, max_tokens=1 << 20, decode_rounds_run=1, cancel_event=None, reserved_tokens=chat)
+        for i in range(agents)
+    )
+    states = tuple(
+        SimpleNamespace(slot_id=i, extra=dict(
+            pending_token=token, pending_token_emitted=True, pending_widened=wide, stop_token_ids=stops,
+            draft_vocabulary=SimpleNamespace(full=all_words)))
+        for i in range(agents)
+    )
+    return _Stage(driver, trunk, head), states, slots
+
+
+def _prove(stage: _Stage, states: tuple, slots: tuple, drafts: int, should_stop: Callable[[], bool]) -> bool | None:
+    """Run rounds with ``drafts`` drafts an agent until one is served compiled. None: a request came."""
+
+    for _ in range(ROUNDS):
+        if should_stop():
+            return None
+        receipt = slots[0].metadata["qwen4_mtp_receipt"] = {}
+        if qwen4_mtp.decode(stage, states, slots, drafts) is None:
+            return False
+        if receipt.get("verify_replay") and (receipt.get("draft_replay") or not drafts):
+            return True
+    return False
+
+
+def steps(planner: Any, drafts: int) -> list[tuple[int, int, int, bool]]:
+    """(chat, agents, drafts, all words) to prove: what a fresh group picks, the depths it may move to, wide groups,
+    then the first picks once more with drafts from the whole vocabulary."""
+
+    most = {n: min(drafts, most_drafts(n)) for n in AGENTS}
+    first = {n: planner.choose_depth(n, most[n], min_depth=1, mode_key="sampled") for n in AGENTS}
+    # Alone, an agent also writes without a draft: the last word its limit allows.
+    plan = [(chat, n, d, False) for chat in CHATS for n in AGENTS for d in range(min(1, n - 1), most[n] + 1)]
+    plan.sort(key=lambda s: (s[2] != first[s[1]], s[1] > 4))
+    return plan + [(CHATS[0], n, 0, False) for n in PLAIN] + [(CHATS[0], n, first[n], True) for n in AGENTS]
+
+
+def run(state: Any, should_stop: Callable[[], bool]) -> bool:
+    """The server's idle step. True once every step is proved, or when there is nothing to prove here."""
+
+    adapter = getattr(state, "v3_scheduler", None)
+    driver = getattr(getattr(getattr(adapter, "scheduler", None), "hooks", None), "qwen4_driver", None)
+    if driver is None or not driver._has_mtp():
+        return True
+    runner = qwen4_mtp.runner_of(driver)
+    if runner.disabled:
+        return True
+    if runner.unproved is None:
+        lanes = int(getattr(adapter, "max_lanes", 1) or 1)
+        window = int(getattr(state, "context_window", 0) or 0) or CHATS[-1]
+        plan = steps(driver.mtp_planner, int(getattr(state.args, "depth", None) or 3))
+        runner.unproved = [
+            s for s in plan if s[1] <= lanes and s[0] <= window and (runner.short_head is not None or not s[3])]
+    args, agent = state.args, None
+    sampler = SamplerConfig(  # what a request gets that names no sampler of its own
+        temperature=float(args.temperature), top_p=float(args.top_p), top_k=int(args.top_k),
+        min_p=float(getattr(args, "min_p", None) or 0.0))
+    while runner.unproved:
+        if should_stop():
+            return False
+        chat, agents, drafts, all_words = runner.unproved[0]
+        agent = agent or _agent(driver)
+        with rehearsal.rehearsing(chat):
+            proved = _prove(*_group(driver, agent, agents, chat, sampler, all_words), drafts, should_stop)
+        if proved is None:
+            return False
+        runner.unproved.pop(0)
+        runner.programs.clear()  # the engine has the step: the graph it was recorded from is only weight
+        if not proved:
+            _LOG.warning("Rounds of %d agents with %d drafts each, chats up to %d tokens: not proved ahead",
+                         agents, drafts, chat)
+    if agent is not None:
+        del agent
+        mx.clear_cache()  # the invented groups' memory: up to 32 agents, more than anybody here needs
+    return True

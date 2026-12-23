@@ -667,6 +667,13 @@ class V3PrefillStepResult:
     cow_handoff_deferred: bool = False
     #: The chunk is still in flight: it paused between two layers for the writers.
     paused: bool = False
+    #: This prompt's own read failed. The others in the batch have their own results.
+    error: BaseException | None = None
+
+    @property
+    def advanced(self) -> bool:
+        """Tokens were read or none are left. False for a prompt that was only restored, or waits."""
+        return bool(self.tokens_consumed or self.done_prefill or self.finished)
 
 
 @dataclass(frozen=True)
@@ -701,13 +708,16 @@ class MicrobatchPlan:
 
 @dataclass(frozen=True)
 class PackedPrefillBatch:
-    """One packed multi-request text-only prefill batch sharing 1x MoE weight reads."""
+    """One packed multi-request text-only prefill batch sharing 1x MoE weight reads.
+
+    The driver takes what fits, in this order, and answers with a result for each prompt it touched.
+    """
 
     slots: tuple["V3Slot", ...]
     contexts: tuple[RoundContext, ...]
     total_token_budget: int
     has_live_decoders: bool = False
-    #: Where the driver keeps the forward while it is paused between two layers.
+    #: What the driver keeps between the stretches of this read, such as its paused forward.
     in_flight: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
     @property
@@ -719,6 +729,7 @@ class PackedPrefillBatch:
 class _ReadInFlight:
     """One planned prompt chunk, for one slot or a packed batch, until it is settled."""
 
+    #: Who may read in it. Once its forward has begun, only the prompts in that forward.
     slots: tuple["V3Slot", ...]
     contexts: tuple[RoundContext, ...]
     batch: PackedPrefillBatch | None
@@ -2938,15 +2949,6 @@ class V3ContinuousScheduler:
             self._notify_terminals(terminals)
         return woke
 
-    def _active_paged_pool_cap_locked(self) -> int:
-        fn = getattr(self.hooks, "active_paged_pool_cap", None)
-        if callable(fn):
-            try:
-                return max(0, int(fn() or 0))
-            except Exception:
-                return 0
-        return 0
-
     def _retained_extra_dense_cow_bytes_locked(
         self, slots: Sequence[V3Slot] | None = None
     ) -> int:
@@ -2975,24 +2977,9 @@ class V3ContinuousScheduler:
             self._refresh_qwen4_reservation_locked()
 
     def _qwen4_peak_locked(self, slots: list[V3Slot]) -> int:
-        capacity = self.qwen4_capacity
-        base = capacity.peak(
+        return self.qwen4_capacity.peak(
             slots, serial=self._serial_peer, serial_rows=self._serial_rows, draining=self._draining,
-        )
-        if isinstance(capacity, Qwen4PagedCapacity) and slots:
-            is_paged, _ = capacity._uses_paged_layout(slots)
-            if is_paged:
-                actual_cap = self._active_paged_pool_cap_locked()
-                if actual_cap > 0:
-                    _, shared_pages, private_pages = capacity._dedup_rows(slots)
-                    est_cap = capacity._paged_pool_cap(
-                        slots, shared_pages=shared_pages, private_pages=private_pages
-                    )
-                    if actual_cap > est_cap:
-                        pg = max(4, int(capacity.page_size_tokens))
-                        base += (actual_cap - est_cap) * pg * capacity.bytes_per_row
-                base += self._retained_extra_dense_cow_bytes_locked()
-        return base
+        ) + self._retained_extra_dense_cow_bytes_locked(slots)
 
     def _qwen4_transition_peak_locked(
         self,
@@ -3003,42 +2990,14 @@ class V3ContinuousScheduler:
         serial_rows: int = 0,
         draining: Any = None,
     ) -> int:
-        capacity = self.qwen4_capacity
-        peak = capacity.transition_peak(
+        return self.qwen4_capacity.transition_peak(
             before_slots, after_slots, serial=serial, serial_rows=serial_rows, draining=draining,
-        )
-        if not isinstance(capacity, Qwen4PagedCapacity):
-            return peak
-        paged_before = bool(before_slots) and capacity._uses_paged_layout(before_slots)[0]
-        if paged_before and after_slots and draining is None:
-            # Free pages the pool kept cannot hold a newcomer's own bank before it joins.
-            kept = self._active_paged_pool_cap_locked() - capacity._paged_pool_cap(before_slots)
-            peak += max(0, kept) * max(4, int(capacity.page_size_tokens)) * capacity.bytes_per_row
-        if paged_before or (after_slots and capacity._uses_paged_layout(after_slots)[0]):
-            peak += self._retained_extra_dense_cow_bytes_locked()
-        return peak
+        ) + max(self._retained_extra_dense_cow_bytes_locked(slots) for slots in (before_slots, after_slots))
 
     def _qwen4_detach_peak_locked(
         self, slots: list[V3Slot], merged: list[V3Slot]
     ) -> int:
-        capacity = self.qwen4_capacity
-        base = capacity.detach_peak(slots, merged)
-        if isinstance(capacity, Qwen4PagedCapacity) and merged:
-            is_paged, _ = capacity._uses_paged_layout(merged)
-            merged_is_paged = any(
-                isinstance(getattr(s, "metadata", None), dict)
-                and bool(s.metadata.get("_qwen4_paged_cohort"))
-                for s in merged
-            )
-            if is_paged and merged_is_paged:
-                actual_cap = self._active_paged_pool_cap_locked()
-                if actual_cap > 0:
-                    est_cap = capacity._paged_pool_cap(merged)
-                    if actual_cap > est_cap:
-                        pg = max(4, int(capacity.page_size_tokens))
-                        base += (actual_cap - est_cap) * pg * capacity.bytes_per_row
-                base += self._retained_extra_dense_cow_bytes_locked()
-        return base
+        return self.qwen4_capacity.detach_peak(slots, merged) + self._retained_extra_dense_cow_bytes_locked(merged)
 
     def _qwen4_growth_fits(self, slots: list[V3Slot], peak: int, slot: V3Slot) -> bool:
         capacity = self.qwen4_capacity
@@ -4517,6 +4476,8 @@ class V3ContinuousScheduler:
             return False
         if self._read_of_locked(slot) is not None:
             return False
+        if self._slot_is_ssd_pending_locked(slot, time.monotonic()):
+            return False  # Looking it up again would only use up the pause the others read in.
         if not self._slot_dense_cow_handoff_fits_locked(slot):
             return False
         # A leader that others wait for reads alone up to the shared boundary and publishes there.
@@ -4650,8 +4611,6 @@ class V3ContinuousScheduler:
                 # Nothing to read, or a cancellation raced the sweep: the next step settles it.
                 return any(s.cancel_event.is_set() for s in self._prefill)
         started = self.clock()
-        error: BaseException | None = None
-        results: Mapping[int, V3PrefillStepResult] | None = None
         try:
             if read.batch is not None:
                 with batch_round_context_scope(read.contexts):
@@ -4660,54 +4619,18 @@ class V3ContinuousScheduler:
                 slot, context = read.slots[0], read.contexts[0]
                 with round_context_scope(context):
                     res = self.hooks.prefill_chunk(slot, token_budget=read.tokens, context=context)
-                results = None if res.paused else {int(slot.slot_id): res}
+                results = {int(slot.slot_id): res}
         except BaseException as exc:
-            error = _detach_exception_traceback(exc)
+            failed = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, error=exc)
+            results = {int(slot.slot_id): failed for slot in read.slots}
         ended = self.clock()
         dt = max(0.0, ended - started)
         read.busy_s += dt
-        with self._lock:
-            waited_only = results is not None and all(
-                r.ssd_prefetch_yield or r.cow_handoff_deferred for r in results.values()
-            )
-            if not waited_only:
-                self._note_read_run_locked(read.slots, dt)
-            if results is None and error is None:
-                self._reads_in_flight.append(read)
-                return True
-        if error is not None:
-            self._fail_read(read, error, ended)
-        else:
-            self._settle_read(read, results, ended)
+        if not all(res.ssd_prefetch_yield or res.cow_handoff_deferred for res in results.values()):
+            with self._lock:
+                self._note_read_run_locked([s for s in read.slots if int(s.slot_id) in results], dt)
+        self._settle_read(read, results, ended)
         return True
-
-    def _fail_read(self, read: _ReadInFlight, error: BaseException, now: float) -> None:
-        cancelled_leaders: list[PrefixWaitTicket] = []
-        failed_leaders: list[PrefixWaitTicket] = []
-        terminals: list[V3Slot] = []
-        with self._lock:
-            for slot in read.slots:
-                if slot.is_terminal:
-                    self._forget_terminal_slot_locked(slot)
-                    continue
-                cancelled = slot.cancel_event.is_set()
-                if slot.is_prefix_leader and not slot.prefix_published and slot.prefix_ticket is not None:
-                    (cancelled_leaders if cancelled else failed_leaders).append(slot.prefix_ticket)
-                if not cancelled:
-                    slot.error = error
-                self._release_active_slot_locked(
-                    slot,
-                    phase=RequestPhase.CANCELLED if cancelled else RequestPhase.FAILED,
-                    stop_reason=StopReason.CANCELLED if cancelled else StopReason.ERROR,
-                    now=now,
-                )
-                terminals.append(slot)
-        for ticket in cancelled_leaders:
-            self.prefix_waiter.cancel_leader(ticket, reason="leader_cancelled")
-        for ticket in failed_leaders:
-            self.prefix_waiter.fail_leader(ticket, error, promote_next=True)
-        if terminals:
-            self._notify_terminals(terminals)
 
     def _forget_terminal_slot_locked(self, slot: V3Slot) -> None:
         """A slot that ended while the driver was still working on it. Never put it back."""
@@ -4718,21 +4641,30 @@ class V3ContinuousScheduler:
     def _settle_read(
         self, read: _ReadInFlight, results: Mapping[int, V3PrefillStepResult], ended: float
     ) -> None:
-        """Book a finished chunk on every slot it touched."""
+        """Book what one stretch did for each prompt it touched.
+
+        A prompt without a result was not reached: it stays queued and is planned again. One that
+        is still in the forward keeps the read alive.
+        """
         cancelled_leaders: list[PrefixWaitTicket] = []
+        failed_leaders: list[tuple[PrefixWaitTicket, BaseException]] = []
         published: list[tuple[V3Slot, PrefixWaitTicket, Sequence[Any], Mapping[str, Any] | None, int]] = []
         terminals: list[V3Slot] = []
-        settled_work = False
+        settled_work = advanced = False
         with self._lock:
             total = computed = 0
             waited_s = 0.0
             outlier = False
+            chosen, reading = read.slots[0], []
             for slot in read.slots:
                 res = results.get(int(slot.slot_id))
                 if res is None:
                     continue
+                if res.paused:
+                    reading.append(slot)
+                    continue
+                error = _detach_exception_traceback(res.error)
                 consumed = max(0, int(res.tokens_consumed))
-                deferred = bool(res.cow_handoff_deferred or res.ssd_prefetch_yield)
                 if res.cow_handoff_deferred:
                     self._cow_deferred_slot_ids.add(int(slot.slot_id))
                 outlier = outlier or res.is_compile_or_io_outlier
@@ -4744,7 +4676,8 @@ class V3ContinuousScheduler:
                 if consumed or restored or res.done_prefill or res.first_token_emitted or res.finished:
                     settled_work = True
                 slot.prompt_tokens_done = min(slot.prompt_len, slot.prompt_tokens_done + consumed)
-                if not deferred:
+                if res.advanced:
+                    advanced = True
                     slot.prefill_chunks_run += 1
                     self.stats.prefill_chunks += 1
                 if consumed:
@@ -4760,9 +4693,10 @@ class V3ContinuousScheduler:
                 if slot.is_terminal:
                     self._forget_terminal_slot_locked(slot)
                     continue
+                leads = slot.is_prefix_leader and not slot.prefix_published and slot.prefix_ticket is not None
                 if slot.cancel_event.is_set() or res.stop_reason == StopReason.CANCELLED:
                     slot.cancel_event.set()
-                    if slot.is_prefix_leader and not slot.prefix_published and slot.prefix_ticket is not None:
+                    if leads:
                         cancelled_leaders.append(slot.prefix_ticket)
                     self._release_active_slot_locked(
                         slot,
@@ -4772,13 +4706,16 @@ class V3ContinuousScheduler:
                     )
                     terminals.append(slot)
                     continue
-                if (
-                    not deferred
-                    and slot.is_prefix_leader
-                    and not slot.prefix_published
-                    and slot.prefix_ticket is not None
-                    and slot.prompt_tokens_done >= slot.shared_prefix_tokens
-                ):
+                if error is not None:
+                    slot.error = error
+                    if leads:
+                        failed_leaders.append((slot.prefix_ticket, error))
+                    self._release_active_slot_locked(
+                        slot, phase=RequestPhase.FAILED, stop_reason=StopReason.ERROR, now=ended
+                    )
+                    terminals.append(slot)
+                    continue
+                if res.advanced and leads and slot.prompt_tokens_done >= slot.shared_prefix_tokens:
                     slot.prefix_published = True
                     epoch = self._visibility_epoch
                     self._visibility_epoch += 1
@@ -4804,20 +4741,26 @@ class V3ContinuousScheduler:
                 self._note_read_rate_locked(total, read.busy_s - waited_s)
             if settled_work or terminals:
                 self._cow_deferred_slot_ids.clear()
-            if self._draining is None and settled_work:
+            if self._draining is None and advanced:
                 self._update_prefill_fairness_locked(
-                    read.slots[0],
+                    chosen,
                     chosen_prio=read.chosen_prio,
                     was_forced=read.was_forced,
                     consumed=total,
                     had_live_decoders=read.writers,
                 )
-            self._sync_retained_extra_dense_cow_locked()
+            read.slots = tuple(reading)
+            if reading:
+                self._reads_in_flight.append(read)
+            if len(reading) < len(results):
+                self._sync_retained_extra_dense_cow_locked()
 
         if settled_work:
             progress_heartbeat.tick()
         for ticket in cancelled_leaders:
             self.prefix_waiter.cancel_leader(ticket, reason="leader_cancelled")
+        for ticket, error in failed_leaders:
+            self.prefix_waiter.fail_leader(ticket, error, promote_next=True)
         for slot, ticket, payloads, aux, epoch in published:
             checkpoint = self.prefix_waiter.complete_leader(
                 ticket,
@@ -4989,36 +4932,12 @@ class V3ContinuousScheduler:
             joining = [s for s in cohort if s.decode_rounds_run == 0]
         if not joining:
             return [], False, 0
-        merging_cohort, _, isolated_cohort = capacity._partition_ar_sampler_slots(cohort)
-        cohort_uses_paged, _ = capacity._uses_paged_layout(cohort)
-        if not cohort_uses_paged:
-            cohort_id_set = {id(s) for s in cohort}
-            other_active = [s for s in active if id(s) not in cohort_id_set]
-            if isolated_cohort and len(merging_cohort) >= 2:
-                join_peak = (
-                    Qwen4BatchCapacity.peak(
-                        capacity,
-                        merging_cohort,
-                        serial=self._serial_peer,
-                        serial_rows=self._serial_rows,
-                        draining=None,
-                    )
-                    + sum(
-                        capacity.slot_reserved_bytes(s)
-                        for s in (*isolated_cohort, *other_active)
-                    )
-                )
-            else:
-                join_peak = (
-                    Qwen4BatchCapacity.peak(
-                        capacity,
-                        cohort,
-                        serial=self._serial_peer,
-                        serial_rows=self._serial_rows,
-                        draining=None,
-                    )
-                    + sum(capacity.slot_reserved_bytes(s) for s in other_active)
-                )
+        if not capacity._uses_paged_layout(cohort)[0]:
+            # At most one of them can share a round: nobody merges.
+            cohort_ids = {id(s) for s in cohort}
+            join_peak = Qwen4BatchCapacity.peak(
+                capacity, cohort, serial=self._serial_peer, serial_rows=self._serial_rows,
+            ) + sum(capacity.slot_reserved_bytes(s) for s in active if id(s) not in cohort_ids)
             return joining, False, join_peak
         merged = self._qwen4_merged_slots_locked(active)
         join_peak = (
@@ -5582,9 +5501,6 @@ class V3ContinuousScheduler:
         self._drain_last_turn.pop(slot.slot_id, None)
         if self._next_prefill_slot is slot:
             self._next_prefill_slot = None
-        read = self._read_of_locked(slot)
-        if read is not None and all(s is slot or s.is_terminal for s in read.slots):
-            self._reads_in_flight.remove(read)
         self._cow_deferred_slot_ids.clear()
         if isinstance(slot.metadata, dict):
             slot.metadata.pop("_qwen4_paged_cohort", None)
@@ -5669,6 +5585,9 @@ class V3ContinuousScheduler:
         with self._lock:
             if not self._pending_slot_releases:
                 return False
+            # Dropping a paused chunk closes its forward, so it happens here and not where a
+            # client's thread cancels the last prompt in it.
+            self._reads_in_flight = [r for r in self._reads_in_flight if not all(s.is_terminal for s in r.slots)]
             pending: list[V3Slot] = []
             for slot in self._pending_slot_releases:
                 if not slot.slot_release_dispatched:
@@ -6423,13 +6342,6 @@ class Qwen4ConcurrentBatchCoordinator:
             return bool(fn(slot))
         return False
 
-    def active_paged_pool_cap(self) -> int:
-        owner = getattr(self._prefill_fn, "__self__", None)
-        fn = getattr(owner, "active_paged_pool_cap", None)
-        if callable(fn):
-            return max(0, int(fn() or 0))
-        return 0
-
     def dense_cow_handoff_fits(self, slot: V3Slot) -> bool:
         owner = getattr(self._prefill_fn, "__self__", None)
         fn = getattr(owner, "dense_cow_handoff_fits", None)
@@ -6447,8 +6359,8 @@ class Qwen4ConcurrentBatchCoordinator:
     def prefill_packed_batch(
         self,
         batch: PackedPrefillBatch,
-    ) -> dict[int, V3PrefillStepResult] | None:
-        """Every slot's result, or None while the packed forward is paused for the writers."""
+    ) -> dict[int, V3PrefillStepResult]:
+        """What this stretch did for each prompt it touched."""
         if self._prefill_packed_fn is None:
             s0 = batch.slots[0]
             c0 = batch.contexts[0]
@@ -6457,25 +6369,28 @@ class Qwen4ConcurrentBatchCoordinator:
                     s0, token_budget=batch.total_token_budget, context=c0
                 )
             }
-        entries: list[tuple[Qwen4SlotExecutionState, V3Slot, RoundContext]] = []
-        for slot, ctx in zip(batch.slots, batch.contexts):
-            st = self._get_or_alloc_state(slot)
-            if slot.prompt_tokens_done > st.prompt_tokens_done:
-                st.prompt_tokens_done = slot.prompt_tokens_done
-                st.kv_len = max(st.kv_len, slot.prompt_tokens_done)
-                st.pos_start = max(st.pos_start, slot.prompt_tokens_done)
-            entries.append((st, slot, ctx))
+        entries = batch.in_flight.get("entries")
+        if entries is None:
+            # Once per read. A prompt that is cancelled while the read is paused has given its
+            # state back, and must not get a new one that nobody would release.
+            entries = batch.in_flight["entries"] = []
+            for slot, ctx in zip(batch.slots, batch.contexts):
+                st = self._get_or_alloc_state(slot)
+                if slot.prompt_tokens_done > st.prompt_tokens_done:
+                    st.prompt_tokens_done = slot.prompt_tokens_done
+                    st.kv_len = max(st.kv_len, slot.prompt_tokens_done)
+                    st.pos_start = max(st.pos_start, slot.prompt_tokens_done)
+                entries.append((st, slot, ctx))
 
         results = self._prefill_packed_fn(tuple(entries), batch)
-        if results is None:
-            return None
         n_computed = 0
         with self._lock:
-            self.prefill_calls += 1
-            self.packed_prefill_calls += 1
+            if any(res.advanced for res in results.values()):
+                self.prefill_calls += 1
+                self.packed_prefill_calls += 1
             for st, slot, _ctx in entries:
                 res = results.get(int(slot.slot_id))
-                if res is None:
+                if res is None or res.paused:
                     continue
                 if slot.prompt_tokens_done > st.prompt_tokens_done:
                     st.prompt_tokens_done = slot.prompt_tokens_done

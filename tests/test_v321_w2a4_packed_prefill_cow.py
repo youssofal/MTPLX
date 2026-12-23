@@ -21,7 +21,7 @@ import mlx.nn as nn
 import pytest
 
 from tests.prompt_doubles import read_in_one_go
-from mtplx.batching.admission import qwen4_paged_pool_cap
+from mtplx.batching.admission import HeldPools, qwen4_paged_pool_cap
 from mtplx.batching.layer_slices import run_to_end
 from mtplx.batching.v3_scheduler import (
     MicrobatchPlan,
@@ -1879,8 +1879,7 @@ def test_r1_p1_5_retained_free_list_pool_priced_honestly_and_compacts_on_deficit
             metadata={},
             reserved_tokens=cap.reserve_rows(16302),
         )
-        ad.scheduler.qwen4_capacity = cap
-        ad.scheduler.hooks = types.SimpleNamespace(active_paged_pool_cap=lambda: pool8.pool_cap)
+        ad.scheduler.qwen4_capacity = replace(cap, held_pools=lambda: HeldPools(pool8.pool_cap))
         real_trans_peak = ad.scheduler._qwen4_transition_peak_locked(
             slots[:8], slots[:8] + [new_slot]
         )
@@ -2220,13 +2219,26 @@ def test_r1_p1_9_serial_continuation_preserves_packed_prefill_fallback_receipt()
     one = sched.submit(spec("one", "one", shared + (72,) * 16, out=3))
     two = sched.submit(spec("two", "two", shared + (66,) * 384, out=3))
 
-    def _counts(calls: int, miss: int):
-        return ({"gdn_wide": calls}, {"gdn_wide": miss}, {})
+    ran = {"calls": 0, "missed": 0}
 
-    with patch.object(
-        gen,
-        "_prefill_kernel_counts",
-        side_effect=[_counts(0, 0), _counts(1, 1), _counts(1, 1), _counts(2, 1)],
+    def _forward(name: str, missed: int):
+        real = getattr(drv.model, name)
+
+        def run(*a: Any, **kw: Any) -> Any:
+            ran["calls"] += 1
+            ran["missed"] += missed
+            return real(*a, **kw)
+
+        return patch.object(drv.model, name, run)
+
+    with (
+        _forward("forward_packed_prefill", missed=1),
+        _forward("read_steps", missed=0),
+        patch.object(
+            gen,
+            "_prefill_kernel_counts",
+            lambda: ({"gdn_wide": ran["calls"]}, {"gdn_wide": ran["missed"]}, {}),
+        ),
     ):
         sched.step()
         f1: dict[str, Any] = {}

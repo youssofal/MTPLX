@@ -688,7 +688,7 @@ def test_w2a5_r1_yielded_dense_cow_handoff_respects_tight_budget_and_advances() 
             for entry in c:
                 if entry is None:
                     continue
-                if bool(getattr(entry, "_cow_parked_tail_only", False)):
+                if getattr(entry, "_cow_parked_tail_only", False) or hasattr(entry, "_pool") or hasattr(entry, "_came_back"):
                     break
                 pages = getattr(entry, "_cow_prefix_pages", None)
                 if pages:
@@ -706,7 +706,7 @@ def test_w2a5_r1_yielded_dense_cow_handoff_respects_tight_budget_and_advances() 
         assert sched.step()
         step1_dense = _retained_dense_rows()
         assert len(step1_dense) <= 1, f"Yielded restore retained unfunded dense copies: {step1_dense}"
-        assert len(sched._reads_in_flight) == 1
+        assert [s.prefix_restored_tokens > 0 for s in slots].count(True) == 1
 
         # Continue stepping until all 8 waiters finish: funded dense copy MUST advance
         # without stalling and total retained extra dense copies must stay funded at every step.
@@ -1072,7 +1072,7 @@ def test_w2a5_r2_single_slot_image_followup_respects_dense_cow_handoff_budget() 
             for entry in c:
                 if entry is None:
                     continue
-                if bool(getattr(entry, "_cow_parked_tail_only", False)):
+                if getattr(entry, "_cow_parked_tail_only", False) or hasattr(entry, "_pool") or hasattr(entry, "_came_back"):
                     break
                 pages = getattr(entry, "_cow_prefix_pages", None)
                 if pages:
@@ -1199,7 +1199,7 @@ def test_w2a5_r2_single_slot_image_followup_respects_dense_cow_handoff_budget() 
             # blocked image row MUST defer cleanly without allocating a second dense copy.
             assert sched.step()
             assert len(_retained_dense_rows(drv)) == 1
-            assert sched._read_of_locked(slots[0]) is not None
+            assert slots[0].prefix_restored_tokens > 0
             img_slot = slots[1]
             assert bridge.dense_cow_handoff_fits(img_slot) is False
             direct_res = drv.prefill_fn(
@@ -1497,7 +1497,7 @@ def test_w2a5_r3_staggered_admission_accounts_for_retained_extra_dense_cow_copie
             for entry in c:
                 if entry is None:
                     continue
-                if bool(getattr(entry, "_cow_parked_tail_only", False)):
+                if getattr(entry, "_cow_parked_tail_only", False) or hasattr(entry, "_pool") or hasattr(entry, "_came_back"):
                     break
                 pages = getattr(entry, "_cow_prefix_pages", None)
                 if pages:

@@ -1113,7 +1113,66 @@ def _configure_wrapper_plans(
     object.__setattr__(inst, "_qproduct_kern", _kernel() if plans else None)
 
 
-def _maybe_smode_nax_q8(
+_GROUP_ROUND: ContextVar[bool] = ContextVar("mtplx_qproduct_group_round", default=False)
+
+
+@contextmanager
+def group_round():
+    """The forward inside is one round of several streams."""
+
+    token = _GROUP_ROUND.set(True)
+    try:
+        yield
+    finally:
+        _GROUP_ROUND.reset(token)
+
+
+def in_group_round() -> bool:
+    return _GROUP_ROUND.get()
+
+
+def install_group_kernels(dtype: Any, proofs: Any) -> dict[str, dict[str, Any]]:
+    """Let the rounds several streams share use the matrix units for dense products and attention.
+
+    They round differently from the kernels they replace, so each serves only when
+    ``launch_cuts`` has its name (``+group_products``, ``+group_attention``). Each is
+    checked once for this build, pack and Mac (``ProofCache``). One that is refused is
+    named in the health report, and those rounds keep the slower kernel.
+    """
+
+    from mtplx.kernels import launch_cuts, nax_codes, qsa_group_attend
+
+    report: dict[str, dict[str, Any]] = {}
+    for kernel in (nax_codes, qsa_group_attend):
+        if not (launch_cuts.requested(kernel.CUT) and kernel.available()):
+            continue
+        error, refused = proofs.verdict(kernel.CUT, [str(dtype)], lambda: kernel.check(dtype))
+        if refused is None:
+            kernel.PROVEN.add(dtype)
+            report[kernel.CUT] = {"error": error}
+        else:
+            report[kernel.CUT] = {"refused": refused}
+    return report
+
+
+def group_product(
+    x: mx.array, weight: mx.array, scales: mx.array, biases: mx.array | None, *, bits: int, group_size: int, mode: str = "affine"
+) -> mx.array | None:
+    """The product on the matrix units when it belongs to a round several streams share, else None."""
+
+    from mtplx.kernels import nax_codes
+
+    k = int(x.shape[-1])
+    rows = int(x.size) // k
+    if (
+        not in_group_round() or biases is None or scales.dtype != x.dtype
+        or not nax_codes.serves(rows, k, int(weight.shape[0]), x.dtype, bits=bits, group_size=group_size, mode=mode)
+    ):
+        return None
+    return nax_codes.product(mx.contiguous(x).reshape(rows, k), weight, scales, biases).reshape(*x.shape[:-1], -1)
+
+
+def _maybe_nax_tile(
     x: mx.array,
     weight: mx.array,
     scales: mx.array,
@@ -1126,7 +1185,14 @@ def _maybe_smode_nax_q8(
     group_size: int,
     mode: str,
 ) -> mx.array | None:
-    """Dispatch Class-C M5+ NAX 8-bit matmul strictly inside S-Mode verify scope."""
+    """The 8-bit product on the GPU's matrix units, or None where the kernels below it serve.
+
+    Rounds that several streams share take ``nax_codes``, S-Mode checks the
+    unpacking tile. One lossless stream keeps the rows kernel, bit for bit.
+    """
+    grouped = group_product(x, weight, scales, biases, bits=bits, group_size=group_size, mode=mode)
+    if grouped is not None:
+        return grouped
     if (
         bits != 8
         or rows < 2
@@ -1217,7 +1283,7 @@ class QProductQuantizedLinear(nn.QuantizedLinear):
             for dim in shape[:-1]:
                 rows *= dim
 
-        nax_out = _maybe_smode_nax_q8(
+        nax_out = _maybe_nax_tile(
             x,
             self["weight"],
             self["scales"],
@@ -1340,7 +1406,7 @@ class QProductFusedProjection(nn.Module):
             for dim in shape[:-1]:
                 rows *= dim
 
-        nax_out = _maybe_smode_nax_q8(
+        nax_out = _maybe_nax_tile(
             x,
             self.weight,
             self.scales,

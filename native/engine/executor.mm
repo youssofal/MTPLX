@@ -1180,7 +1180,11 @@ std::string Engine::can_run_locked(
     if (array.dtype().val() != spec.dtype.val()) {
       return "input_dtype";
     }
-    if (array.shape() != spec.shape) {
+    const auto& shape = array.shape();
+    const bool same = spec.pages
+        ? shape.size() == spec.shape.size() && std::equal(shape.begin() + 1, shape.end(), spec.shape.begin() + 1)
+        : shape == spec.shape;
+    if (!same) {
       return "input_shape";
     }
     // The stride of a dimension of extent 1 is never used to address an
@@ -1222,9 +1226,12 @@ std::string Engine::can_run_locked(
       // What a run needs of it is the recorded length, or less once a run
       // has shown the program leaves the room past the array alone
       // (Program::required, relax_input).
+      // A page bank is an output of its own, never working memory, and every
+      // page number in it comes from the caller that owns the bank.
+      const bool pages = program.inputs[(size_t)members[0]].pages && shift == 0;
       const int64_t recorded = (int64_t)program.required[(size_t)b];
       const int64_t length = (int64_t)metal_buffer(first.buffer()).length;
-      if (shift < 0 || recorded + shift > length) {
+      if (!pages && (shift < 0 || recorded + shift > length)) {
         // A buffer of the recorded length can be made for it: the run copies
         // the array there and writes into the copy, which nobody else holds
         // (so neither test below applies to it).  A state leaf lands in a
@@ -2344,6 +2351,15 @@ std::string Engine::build_outputs(Program& program, std::vector<mx::array>* outp
     }
     for (size_t j = 0; j < program.outputs.size(); ++j) {
       const ArraySpec& spec = program.outputs[j];
+      if (spec.alias_input >= 0 && program.inputs[(size_t)spec.alias_input].pages) {
+        // The whole bank, at the length it has now.
+        const mx::array& bank = held_[(size_t)spec.alias_input];
+        mx::array out(bank.shape(), bank.dtype(), nullptr, {});
+        out.copy_shared_buffer(bank);
+        out.set_status(mx::array::Status::available);
+        outputs->push_back(std::move(out));
+        continue;
+      }
       mx::array out(spec.shape, spec.dtype, nullptr, {});
       const int64_t itemsize = (int64_t)out.itemsize();
       if (spec.alias_input >= 0) {

@@ -541,10 +541,12 @@ def test_192g_raised_wired_180g_preserves_full_176g_budget_and_8_slot_growth(
 
     # 5. Real V3 scheduler adapter on M2 Ultra with stubbed growth guard gets 176 GiB
     #    and accepts 8 slots x 172,032 reserved rows (46.8 GiB <= ~97.36 GiB budget).
+    from mtplx.batching.admission import HeldPools
+
     monkeypatch.setattr(srv, "_qwen4_model_and_lm_for_state", lambda _s: (object(), object()))
     m2_ultra = v3_mod.device_work_profile_for_chip("m2_ultra")
     stub_hooks = SimpleNamespace(
-        qwen4_driver=SimpleNamespace(growth_fits=lambda _peak, _slot: True),
+        qwen4_driver=SimpleNamespace(growth_fits=lambda _peak, _slot: True, draft_base=lambda _slot: 0, held_pools=HeldPools),
         qwen4_coordinator=None,
     )
     adapter = srv._init_v3_scheduler_adapter(
