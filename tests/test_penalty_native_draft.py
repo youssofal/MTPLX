@@ -578,7 +578,7 @@ def test_dflash2_fused_round_3d_logits_penalized_accept() -> None:
         frequency_penalty=0.0,
     )
     assert out_g.accepted == 0 and out_g.next_token == 2
-    # Sampled top_k=0 path (dense distribution_from_logits) runs cleanly without error.
+    # Sampled top_k=0 path runs cleanly without error.
     out_s = bd_serve._accept_verify_step_penalized(
         [2, 3, 0],
         q_rows,
@@ -674,10 +674,6 @@ def test_dflash2_top_k_zero_penalized_support_parity_bf16_and_fp16(monkeypatch) 
                     row, cfg, token_counts={0: 1}, penalty_overlay=overlay
                 )
                 assert np.allclose(serial_steered.to_dense(), want_steered, atol=1e-12, rtol=0.0)
-                got_steered = bd_serve._dense_dist_from_raw_row(
-                    row, cfg, token_counts={0: 1}, penalty_overlay=overlay
-                )
-                assert np.allclose(got_steered, want_steered, atol=0.0, rtol=0.0)
                 steered_seen = {
                     bd_serve._sample_single_row(
                         row,
@@ -724,3 +720,35 @@ def test_dflash2_top_k_zero_penalized_support_parity_bf16_and_fp16(monkeypatch) 
                         rt, [3], speculation_mode="block-drafter", **spec, **kw
                     )
                 assert ar.tokens == mtp.tokens == block.tokens == [0, 0]
+
+
+@pytest.mark.parametrize("top_k", [0, 20])
+def test_a_penalized_check_reads_no_full_row_on_the_cpu(monkeypatch, top_k: int) -> None:
+    # Nano's vocabulary and sampler, one word already said, two right drafts: the
+    # check and its bonus word used to copy three full rows into NumPy, and no
+    # fallback counter showed it.
+    from mtplx import sampling
+    from mtplx.sampling import SparseDistribution
+
+    def no_full_rows(logits, *args, **kwargs):
+        raise AssertionError(f"a row of {len(logits)} scores was sampled on the CPU")
+
+    monkeypatch.setattr(sampling, "softmax", no_full_rows)
+    monkeypatch.setattr(gen, "dense_distribution_from_logits", no_full_rows)
+    vocab = 262_144
+    row = mx.full((vocab,), -12.0, dtype=mx.bfloat16)
+    row[0], row[1] = 0.0, -3.0
+    before = gen.host_dense_distribution_fallback_count()
+    out = bd_serve._accept_verify_step_penalized(
+        [0, 0],
+        [SparseDistribution.one_hot(0, vocab)] * 2,
+        mx.stack([row] * 3),
+        Sampler(temperature=1.0, top_p=1.0, top_k=top_k, min_p=0.005),
+        np.random.default_rng(7),
+        committed_tokens=[0],
+        presence_penalty=0.1,
+        frequency_penalty=0.0,
+    )
+    want = 1.0 / (1.0 + np.exp(-3.0 + 0.1))
+    np.testing.assert_allclose(out.accept_probabilities, [want] * len(out.accept_probabilities), rtol=1e-6)
+    assert gen.host_dense_distribution_fallback_count() == before
