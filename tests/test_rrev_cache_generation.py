@@ -900,8 +900,9 @@ def test_p1_block_draft_bypass_records_reason_executed_mode_and_warns(
         ({"constraint": object()}, "block_draft_bypass_structured_output", "mtp"),
         ({"first_token_logprobs_top_k": 5}, "block_draft_bypass_logprobs", "mtp"),
         (
+            # The block drafter's check applies a client's controls: they turn nothing off.
             {"sampler": SamplerConfig(temperature=1.0, top_p=0.95, top_k=20, repetition_penalty=1.1)},
-            "block_draft_bypass_client_controls",
+            "block_draft_no_drafter",
             "mtp",
         ),
         ({"repetition_stop": True}, "block_draft_bypass_repetition_stop", "mtp"),
@@ -1407,7 +1408,7 @@ def test_r3_p1_block_draft_bypasses_penalties_and_detects_cached_drafter(
             is None
         )
         assert bypass == {
-            "reason": "block_draft_bypass_no_drafter",
+            "reason": "block_draft_no_drafter",
             "requested_speculation_mode": "block-drafter",
             "executed_speculation_mode": "mtp",
         }

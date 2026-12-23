@@ -57159,10 +57159,13 @@ def _enter_v3_scheduler_adapter(
     return False, None
 
 
-def _controls_need_plain_decoding(runtime: Any, controls: Mapping[str, Any] | None) -> bool:
-    """Whether a client control was sent that this family's drafting loop does not apply."""
+def _controls_need_plain_decoding(state: Any, controls: Mapping[str, Any] | None) -> bool:
+    """Whether a client control was sent that nothing which drafts on this server applies."""
+    runtime = getattr(state, "runtime", None)
     if not controls or getattr(runtime, "backend_id", None) == "inkling2_loop":
         return False
+    if getattr(state, "block_drafter_active", False):
+        return False  # its check applies them all, and an answer it declines is decoded plainly
     from mtplx.generation import unsupported_draft_client_controls
 
     return bool(unsupported_draft_client_controls(runtime, SamplerConfig(**dict(controls))))
@@ -57195,15 +57198,12 @@ def _run_generation_dispatched(
         finally:
             if qwen4_gate is not None:
                 qwen4_gate.leave_v3()
-    if effective_mode != "ar" and _controls_need_plain_decoding(
-        getattr(state, "runtime", None), kwargs.get("client_controls")
-    ):
+    if effective_mode != "ar" and _controls_need_plain_decoding(state, kwargs.get("client_controls")):
         # logit_bias / min_p / repetition_penalty: the MTP loop of generate_mtpk
-        # never reads them, and the block drafter declines them and falls back
-        # to that loop. SamplerConfig (sampling.py) requires such a request to
-        # go to a path that applies them: generate_ar (ClientControlledDraw).
-        # Inkling applies them in its own MTP loop, so it keeps MTP, and
-        # Mistral 5 Nano drafts and verifies under min_p itself.
+        # never reads them. SamplerConfig (sampling.py) requires such a request
+        # to go to a path that applies them: generate_ar (ClientControlledDraw).
+        # The block drafter's check applies them, Inkling applies them in its own
+        # MTP loop, and Mistral 5 Nano drafts and verifies under min_p itself.
         effective_mode = "ar"
         kwargs["generation_mode"] = "ar"
         request_observability_for_lane["mtp_disabled_reason"] = "client_controls"

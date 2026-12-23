@@ -13592,6 +13592,7 @@ class ClientControlledDraw:
         self._bias: tuple[mx.array, mx.array] | None = None
         self._vocab: int | None = None
         self._early: list[int] = []  # tokens observed before the first row fixed the vocabulary
+        self._caught_up = 0
 
     def _prepare(self, vocab: int) -> None:
         self._vocab = vocab
@@ -13678,6 +13679,12 @@ class ClientControlledDraw:
                                  mx.logical_not(mx.isfinite(out)))
             out = mx.where(keep, out, -mx.inf)
         return out
+
+    def catch_up(self, answer: Sequence[int]) -> None:
+        """Observe the answer so far. Only the tokens since the last call cost anything."""
+        for token in answer[self._caught_up :]:
+            self.observe(int(token))
+        self._caught_up = len(answer)
 
     def observe(self, token: int) -> None:
         if self._vocab is None:
@@ -18182,12 +18189,10 @@ def _is_nemochonk_runtime(rt: Any) -> bool:
 
 
 def unsupported_draft_client_controls(rt: Any, sampler: Any) -> tuple[str, ...]:
-    """Return client sampling controls that force bypass out of block-draft verify.
+    """The client's sampling controls that the loop of the model's own draft heads does not apply.
 
-    Mistral 5 Nano natively supports ``min_p`` (default 0.005 and explicit
-    overrides) inside its DFlash2/MTP verifier; unrelated controls
-    (``logit_bias``, ``repetition_penalty``) and other families keep existing
-    restrictions unchanged.
+    The block drafter's check applies them all. Without it such a request is decoded plainly.
+    Mistral 5 Nano's own loop applies ``min_p``.
     """
     controls = client_controls(sampler)
     if not controls:
@@ -18383,8 +18388,6 @@ def resolve_block_drafter_request_lane(
         return _bypass("structured_output")
     if first_token_logprobs_top_k is not None:
         return _bypass("logprobs")
-    if sampler is not None and unsupported_draft_client_controls(rt, sampler):
-        return _bypass("client_controls")
     if bool(repetition_stop):
         return _bypass("repetition_stop")
     if loop_guard_config_from_env(
@@ -22064,6 +22067,39 @@ def generate_mtpk(
     if _block_draft_mtp_out is not None:
         _attach_dispatch_totals_to_output(_block_draft_mtp_out, _mtp_dispatch_before)
         return _block_draft_mtp_out
+    if unsupported_draft_client_controls(rt, sampler):
+        # The loop below would ignore these controls. Plain decoding applies them.
+        return generate_ar(
+            rt,
+            prompt_ids,
+            max_tokens=max_tokens,
+            sampler=sampler,
+            seed=seed,
+            stop_token_ids=stop_token_ids,
+            token_callback=token_callback,
+            trace_label=trace_label,
+            trace_metadata=trace_metadata,
+            prefill_callback=prefill_callback,
+            repetition_stop=repetition_stop,
+            loop_guard=loop_guard,
+            thinking_guard=thinking_guard,
+            constraint=constraint,
+            session_bank=session_bank,
+            session_id=session_id,
+            session_restore_mode=session_restore_mode,
+            session_template_hash=session_template_hash,
+            session_draft_head_identity=session_draft_head_identity,
+            session_policy_fingerprint=session_policy_fingerprint,
+            capture_final_state=capture_final_state,
+            abort_check=abort_check,
+            first_token_logprobs_top_k=first_token_logprobs_top_k,
+            store_prefix_snapshot=store_prefix_snapshot,
+            commit_prompt_state_to_bank=commit_prompt_state_to_bank,
+            vision_splice=vision_splice,
+            compute_mode=compute_mode,
+            speculation_mode=speculation_mode,
+            live_handover=live_handover,
+        )
     # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
     # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
     # the shortlist. They are remapped to full-vocab ids at the single draft

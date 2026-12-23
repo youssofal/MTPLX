@@ -557,24 +557,23 @@ def test_min_p_inheritance_explicit_zero_and_zero_ar_fallback(
         sampler=SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.02),
     ) is True
 
-    # Unrelated controls on Nano (logit_bias, repetition_penalty) still bypass
+    # Its check applies logit_bias and repetition_penalty too, for every family.
     assert generation.block_drafter_request_lane_active(
         nano_rt,
         speculation_mode="block-drafter",
         sampler=SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005, repetition_penalty=1.1),
-    ) is False
+    ) is True
     assert generation.block_drafter_request_lane_active(
         nano_rt,
         speculation_mode="block-drafter",
         sampler=SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, logit_bias=((1, -1.0),)),
-    ) is False
+    ) is True
 
-    # Non-Nano family (qwen4_moe) keeps existing min_p bypass restriction
     assert generation.block_drafter_request_lane_active(
         qwen_rt,
         speculation_mode="block-drafter",
         sampler=SamplerConfig(temperature=1.0, top_p=1.0, top_k=20, min_p=0.005),
-    ) is False
+    ) is True
 
     # Verify _maybe_generate_block_draft does NOT emit block_draft_bypass_client_controls for Nano min_p
     bypass_info: dict[str, str] = {}
