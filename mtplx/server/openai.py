@@ -44035,6 +44035,9 @@ class _Qwen4BatchedExecutionDriver:
             if prep["first_prefill"]:
                 restoring_s += restore_s
             result = prep["early_result"]
+            if result is None and rows and int(slot.prompt_len) - int(slot.prompt_tokens_done) > room:
+                # Less was saved than the plan thought. It would only hold up the others.
+                result = V3PrefillStepResult(tokens_consumed=0, done_prefill=False)
             if result is None:
                 start = int(slot.prompt_tokens_done)
                 end = min(int(slot.prompt_len), start + room)
@@ -58251,7 +58254,9 @@ def _run_generation_steps(
                     family=_model_family_for_state(state),
                 ),
                 cancel_event=cancel_event,
-                peer_prefill_limit=getattr(_scheduler, "peer_prefill_limit", None),
+                peer_prefill_limit=(
+                    (lambda: _scheduler.peer_prefill_limit(_unread())) if _scheduler is not None else None
+                ),
                 peer_prefill_yield=_yield_after_read if _adapter and not stream_mode else None,
                 owner_work_pending=getattr(_adapter, "owner_work_pending", None),
                 solo_reserved_rows=_solo_rows if _capacity is not None else 0,

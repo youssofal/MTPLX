@@ -661,7 +661,7 @@ def test_w2a5_r1_yielded_dense_cow_handoff_respects_tight_budget_and_advances() 
     )
     sched._ewma_prefill_fixed_s = 0.050
     sched._ewma_prefill_s_per_tok = 0.00018
-    sched._last_decode_time_s = 0.105
+    sched._group_round_s = 0.105
 
     slots = [
         sched.submit(spec(f"t{i}", f"s{i}", shared + (20 + i,) * 550, out=2))
@@ -1115,7 +1115,7 @@ def test_w2a5_r2_single_slot_image_followup_respects_dense_cow_handoff_budget() 
         )
         sched._ewma_prefill_fixed_s = 0.050
         sched._ewma_prefill_s_per_tok = 0.00018
-        sched._last_decode_time_s = 0.105
+        sched._group_round_s = 0.105
 
         coord = sched.hooks
         bridge = object.__new__(openai_mod._ServerV3SchedulerHooks)
@@ -1598,7 +1598,7 @@ def test_w2a5_r3_staggered_admission_accounts_for_retained_extra_dense_cow_copie
         )
         sched._ewma_prefill_fixed_s = 0.050
         sched._ewma_prefill_s_per_tok = 0.00018
-        sched._last_decode_time_s = 0.105
+        sched._group_round_s = 0.105
 
         coord = sched.hooks
         bridge = object.__new__(openai_mod._ServerV3SchedulerHooks)
