@@ -546,9 +546,10 @@ def test_batched_decode_fn_isolates_ineligible_slot_without_dropping_cohort() ->
 
     called: dict[str, Any] = {}
 
-    def _fake_single_ar(st: Any, slot: Any) -> V3DecodeStepResult:
-        called.setdefault("ar_slots", []).append(int(slot.slot_id))
-        return V3DecodeStepResult(slot_id=int(slot.slot_id), generated_tokens=1, emitted_token_ids=(99,))
+    def _fake_plain(states: Any, mb: Any) -> list[V3DecodeStepResult]:
+        assert drv._on_beside  # a group of its own, the drafting rows stay where they are
+        called["ar_slots"] = [int(s.slot_id) for s in mb.slots]
+        return [V3DecodeStepResult(slot_id=int(s.slot_id), generated_tokens=1, emitted_token_ids=(99,)) for s in mb.slots]
 
     def _fake_mtp(states: Any, mb: Any, k: int) -> list[V3DecodeStepResult]:
         called["mtp_slots"] = [int(s.slot_id) for s in mb.slots]
@@ -558,7 +559,8 @@ def test_batched_decode_fn_isolates_ineligible_slot_without_dropping_cohort() ->
             for s in mb.slots
         ]
 
-    drv._decode_single_ar_slot_locked = _fake_single_ar  # type: ignore[method-assign]
+    drv._can_run_native_batched_ar_locked = lambda *_: True  # type: ignore[method-assign]
+    drv._decode_batched_ar_native = _fake_plain  # type: ignore[method-assign]
     drv._decode_batched_mtp = _fake_mtp  # type: ignore[method-assign]
 
     def _mk(sid: int, *, vw: int = 4) -> tuple[Any, Any]:
