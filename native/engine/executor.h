@@ -9,6 +9,7 @@
 #pragma once
 
 #import "engine.h"
+#import "expert_stream.h"
 
 #include <atomic>
 #include <functional>
@@ -163,6 +164,16 @@ struct RoundStepResult {
   uint32_t emitted = 0;
 };
 
+// Where a round leaves room for experts that are still on the SSD: a pass ends
+// after an `ask` launch and another begins at the matching `take`.
+struct ExpertGate {
+  uint32_t step = 0;
+  bool take = false;
+  int layer = 0;
+  int count = 0;
+  std::shared_ptr<ExpertBank> bank;
+};
+
 class Engine;
 
 class Program : public std::enable_shared_from_this<Program> {
@@ -223,6 +234,7 @@ class Program : public std::enable_shared_from_this<Program> {
   uint32_t barriers_named = 0;
   uint32_t barriers_whole = 0;
   std::vector<mx::array> pinned;  // keeps pinned arrays alive
+  std::vector<ExpertGate> gates;  // in step order; empty unless experts are streamed
   uint64_t pool_generation = 0;
   uint64_t temp_bytes = 0;
   uint64_t const_bytes = 0;
@@ -572,6 +584,7 @@ class Engine {
     uint64_t event_seq = 0;
     bool woke_by_event = false;
     bool active = false;
+    std::shared_ptr<ExpertBank> experts;  // the run waited for experts of this bank
   };
 
   // The parts of a run.  bind_run: the legality check and the buffer table

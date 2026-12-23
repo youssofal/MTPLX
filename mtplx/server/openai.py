@@ -5464,6 +5464,20 @@ class ServerState:
                     resident_floor_label = "Qwen3.8-Flash-Next"
             except OSError:
                 minimum_resident_bytes = None
+        else:
+            from mtplx.engine_session import nano_placement_of
+            from mtplx.errors import ModelTooLargeError
+
+            nano = nano_placement_of(getattr(args, "model", None))
+            if nano is not None and nano.mode == "refuse":
+                raise ModelTooLargeError(nano.describe())
+            if nano is not None:
+                # The default wired cap (60% of RAM) is below what this family
+                # keeps in memory on a 96 GB Mac and on every smaller one that
+                # streams: macOS would take back experts the GPU is about to read.
+                ram_bytes, _ = _detect_total_ram_bytes_for_metal_caps()
+                minimum_resident_bytes = nano.resident_bytes + _resident_floor_margin_bytes(ram_bytes)
+                resident_floor_label = "Mistral 5 Nano"
         self.metal_memory_caps = _apply_metal_memory_caps(
             minimum_resident_bytes=minimum_resident_bytes,
         )
@@ -5585,6 +5599,11 @@ class ServerState:
             "      This is the long step; MTPLX is mapping the model into MLX."
         )
         _startup_line("      Model load in progress (this may take a minute).")
+        from mtplx.engine_session import nano_placement_of
+
+        _placement = nano_placement_of(args.model)
+        if _placement is not None and _placement.mode == "stream":
+            _startup_line("[5/6] " + _placement.describe())
         load_heartbeat = _startup_heartbeat("Model still loading")
         try:
             self.runtime = self.model_scheduler.submit_foreground(
@@ -5635,6 +5654,15 @@ class ServerState:
             for key, value in (("MTPLX_BATCH_TARGET_ARRAYS", "1"), ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0")):
                 if previous_profile_env.get(key, os.environ.get(key)) is None and key not in self.runtime_env_overrides:
                     os.environ[key] = self.runtime_env_overrides[key] = value
+            self.profile_env_status = profile_env_status(self.profile.name, runtime_env_overrides=self.runtime_env_overrides)
+            self.fast_path_env_status = _fast_path_env_status(runtime_env_overrides=self.runtime_env_overrides)
+        if (getattr(getattr(self.runtime, "model", None), "expert_stream", None) is not None
+                and not args.diagnostic_env_ablation):
+            # One prompt pass reads nearly every expert the Mac left on the SSD,
+            # however few tokens it carries, so a streamed model takes wider ones.
+            for key in ("MTPLX_PREFILL_CHUNK_SIZE_DENSE", "MTPLX_PREFILL_CHUNK_SIZE_REPAGE"):
+                if previous_profile_env.get(key) is None and key not in self.runtime_env_overrides:
+                    os.environ[key] = self.runtime_env_overrides[key] = "4096"
             self.profile_env_status = profile_env_status(self.profile.name, runtime_env_overrides=self.runtime_env_overrides)
             self.fast_path_env_status = _fast_path_env_status(runtime_env_overrides=self.runtime_env_overrides)
         self.backend_descriptor = descriptor_from_runtime(self.runtime, args)
@@ -57737,6 +57765,8 @@ def create_app(state: ServerState) -> FastAPI:
                 "metal_memory_caps",
                 {"applied": False, "reason": "unavailable"},
             ),
+            # Experts read from the SSD as they are picked (None: all in memory).
+            "expert_stream": _expert_stream_report(state),
             "memory_plan": (
                 state.memory_plan.to_dict()
                 if getattr(state, "memory_plan", None) is not None
@@ -67845,6 +67875,11 @@ def _startup_api_key_line(args: Any) -> str:
     return "API key: leave blank for localhost"
 
 
+def _expert_stream_report(state: Any) -> dict[str, Any] | None:
+    stream = getattr(getattr(getattr(state, "runtime", None), "model", None), "expert_stream", None)
+    return stream.report() if stream is not None else None
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     validate_server_security_args(args)
@@ -67855,6 +67890,8 @@ def main(argv: list[str] | None = None) -> None:
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
     _start_aime_parent_watchdog_from_env()
+    from mtplx.errors import ModelTooLargeError
+
     # Before anything compiles a Metal kernel (see mtplx.runtime.load).
     from mtplx.engine.site import load_early as _load_native_engine_early
 
@@ -67868,6 +67905,9 @@ def main(argv: list[str] | None = None) -> None:
         msg = " ".join(str(exc).split())
         print(f"error: {msg}", file=sys.stderr)
         raise SystemExit(int(getattr(exc, "exit_code", 2) or 2)) from None
+    except ModelTooLargeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(exc.code) from None
     app = create_app(state)
     import uvicorn
 

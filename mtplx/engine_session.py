@@ -235,6 +235,34 @@ def _is_optional_drafter_path(root: Path, shard: Path) -> bool:
     )
 
 
+def _pack_bytes(model_path: Any) -> int:
+    """Bytes of the shards ``model_weights_bytes`` counts, as they lie on disk."""
+
+    root = Path(str(model_path))
+    total = 0
+    if not root.is_dir():
+        return 0
+    for shard in root.rglob("*.safetensors"):
+        if _is_ngram_table_filename(shard.name) or _is_optional_drafter_path(root, shard):
+            continue
+        try:
+            total += shard.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def nano_placement_of(model_path: Any) -> Any:
+    """``memory_plan.NanoPlacement`` of a Mistral 5 Nano pack on this Mac, else None."""
+
+    from mtplx.memory_plan import nano_placement_for_pack
+
+    try:
+        return nano_placement_for_pack(model_path, _pack_bytes(model_path))
+    except Exception:
+        return None
+
+
 def model_weights_bytes(model_path: Any) -> int | None:
     """Total bytes of the model's safetensors shards (weights actually wired
     into memory), following symlink wrappers. None when unknown.
@@ -248,21 +276,13 @@ def model_weights_bytes(model_path: Any) -> int | None:
     The Flash-Next n-gram sidecar (~30 GiB, single or sharded) is excluded by
     name: it streams from SSD unless ``post_weight_load`` pins it in GPU RAM
     (which the server adds back explicitly via ``_gpu_ple_resident_bytes``).
+    So are the experts a small Mac leaves on the SSD (``nano_placement_of``).
     Optional ``block_drafter/`` and ``drafter/`` subdirectories are also
     excluded here and priced separately by ``block_drafter_memory_bytes`` ONLY
     when the drafter is actually active."""
     try:
-        root = Path(str(model_path))
-        if not root.is_dir():
-            return None
-        total = 0
-        for shard in root.rglob("*.safetensors"):
-            if _is_ngram_table_filename(shard.name) or _is_optional_drafter_path(root, shard):
-                continue
-            try:
-                total += shard.stat().st_size
-            except OSError:
-                continue
+        placement = nano_placement_of(model_path)
+        total = _pack_bytes(model_path) if placement is None else placement.resident_bytes
         return total if total > 0 else None
     except Exception:
         return None

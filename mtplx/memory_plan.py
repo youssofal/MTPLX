@@ -30,6 +30,7 @@ numbers must be computable in tests without a model or a GPU.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from collections.abc import Mapping
@@ -672,6 +673,123 @@ def _nemochonk_geometry(config: dict | None) -> dict[str, int | bool] | None:
         "mtp_fp8_idx": mtp_fp8_idx,
         "mtp_idx_dim": mtp_idx_dim,
     }
+
+
+# -- Mistral 5 Nano on Macs that cannot hold its experts ----------------------
+
+# Fewest experts a layer may keep in memory, of 512. With a quarter of them one
+# round already waits for about 85 reads.
+NANO_MIN_SLOTS = 128
+# Room for the conversation comes before slots: this many tokens per GiB of
+# engine budget (about 200K on a 64 GB Mac, 110K on a 36 GB Mac).
+NANO_STREAM_TOKENS_PER_GIB = 4096
+_MAC_MEMORY_GIB = (16, 18, 24, 32, 36, 48, 64, 96, 128)
+
+
+@dataclass(frozen=True)
+class NanoPlacement:
+    """Where a Mistral 5 Nano pack's experts live on this Mac.
+
+    The one answer to "does it fit" for the loader, the server's plan, the model
+    router and the pickers: ``memory`` (all of it), ``stream`` (``slots`` of each
+    layer's ``experts`` stay in memory and the rest is read from the SSD as it is
+    picked, ``mtplx.expert_stream``) or ``refuse``.
+    """
+
+    mode: str
+    slots: int
+    experts: int
+    pack_bytes: int
+    resident_bytes: int
+    smallest_mac_gib: int
+
+    @property
+    def streamed_bytes(self) -> int:
+        return self.pack_bytes - self.resident_bytes
+
+    def describe(self) -> str:
+        if self.mode == "refuse":
+            return (
+                f"This model needs a Mac with {self.smallest_mac_gib} GB of memory or more, "
+                "so it was not loaded. Pick a smaller model."
+            )
+        if self.mode == "stream":
+            return (
+                f"This model is larger than this Mac's memory. {self.slots} of {self.experts} experts "
+                "per layer stay in memory and the rest are read from the SSD as they are needed: "
+                "the same answers, more slowly"
+            )
+        return "The whole model fits in memory"
+
+
+def nano_placement(
+    config: dict | None,
+    pack_bytes: int | None,
+    *,
+    total_ram_bytes: int | None = None,
+    memory_budget_bytes: int | None = None,
+) -> NanoPlacement | None:
+    """Decide it from the pack's config and size; None for every other model."""
+
+    if not _is_nemochonk_config(config) or not pack_bytes:
+        return None
+    assert isinstance(config, dict)
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    moe = text.get("moe") if isinstance(text.get("moe"), dict) else {}
+    layers = str(text.get("hybrid_layer_pattern") or "").count("E")
+    experts = int(moe.get("num_experts") or 512)
+    # Two 4-bit matrices, one 8-bit scale for every 32 weights.
+    matrix = int(moe.get("expert_hidden_dim") or 4096) * int(moe.get("expert_latent_dim") or 768)
+    per_slot = layers * 2 * (matrix // 2 + matrix // 32)
+
+    ram = effective_planning_ram_bytes(
+        total_ram_bytes=total_ram_bytes, memory_budget_bytes=memory_budget_bytes
+    )
+    limit = parse_memory_limit_bytes(os.environ.get("MTPLX_MEMORY_LIMIT_BYTES"))
+    per_token = (dense_kv_bytes_per_token_from_config(config) or DEFAULT_DENSE_KV_BYTES_PER_TOKEN) + (
+        mtp_history_bytes_per_token_from_config(config) or 0
+    )
+    fixed = int(gdn_state_bytes_from_config(config) or 0)
+    shortlist = int(resolve_nemochonk_draft_head_layout(config, mtp_enabled=True).shared_shortlist_bytes or 0)
+    plan = plan_memory(
+        total_ram_bytes=ram, model_weights_bytes=pack_bytes, kv_bytes_per_token=per_token,
+        fixed_cache_bytes=fixed, coarse_draft_vocab_bytes=shortlist,
+        usable_bytes_override=limit, usable_bytes_explicit=limit is not None,
+    )
+    whole = NanoPlacement("memory", experts, experts, pack_bytes, pack_bytes, 0)
+    if not plan.available or plan.model_fits or per_slot <= 0:
+        return whole
+    rest = pack_bytes - experts * per_slot
+
+    def slots_in(usable: int) -> int:
+        context = usable // GIB * NANO_STREAM_TOKENS_PER_GIB * per_token
+        room = usable - rest - shortlist - fixed - context - RUNTIME_TRANSIENTS_BYTES - BANK_FLOOR_BYTES
+        return min(experts, max(0, room // per_slot))
+
+    def budget_of(ram_bytes: int) -> int:
+        usable = usable_engine_bytes(ram_bytes, wired_limit_bytes=0)
+        # Below 36 GB macOS lets the GPU hold two thirds of memory, not three quarters.
+        return min(usable, ram_bytes * 2 // 3) if ram_bytes < 36 * GIB else usable
+
+    smallest = next(
+        (size for size in _MAC_MEMORY_GIB if slots_in(budget_of(size * GIB)) >= NANO_MIN_SLOTS),
+        _MAC_MEMORY_GIB[-1],
+    )
+    usable = plan.usable_bytes
+    slots = slots_in(usable if limit is not None or plan.usable_source == "wired_limit" else min(usable, budget_of(ram)))
+    if slots < NANO_MIN_SLOTS:
+        return NanoPlacement("refuse", 0, experts, pack_bytes, pack_bytes, smallest)
+    return NanoPlacement("stream", slots, experts, pack_bytes, rest + slots * per_slot, smallest)
+
+
+def nano_placement_for_pack(path: Any, pack_bytes: int | None) -> NanoPlacement | None:
+    """``nano_placement`` for a pack folder (its ``config.json`` is read)."""
+
+    try:
+        config = json.loads((Path(str(path)).expanduser() / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return nano_placement(config, pack_bytes)
 
 
 def _nemochonk_dsa_layer_bytes_per_token(
