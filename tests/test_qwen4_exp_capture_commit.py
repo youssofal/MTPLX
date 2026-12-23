@@ -744,7 +744,8 @@ def test_fixed_m4_capacity_grows_without_leaving_the_installed_lane(
     monkeypatch.setattr(graphbank, "_compiled_verify_bits_gate_ok", lambda _rt: True)
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY_GROWTH_RESERVE", "4")
     monkeypatch.setenv("MTPLX_QSA_GATHER", "1")
-    monkeypatch.setenv("MTPLX_QSA_GATHER_MIN_CONTEXT", "18")
+    # Rows gather starts with the first window that begins at this length.
+    monkeypatch.setenv("MTPLX_QSA_GATHER_MIN_CONTEXT", str(PREFILL + KEEP))
 
     cache = tm.make_cache()
     prefill = _ids(PREFILL, seed=40)
