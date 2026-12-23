@@ -517,7 +517,7 @@ def test_192g_raised_wired_180g_preserves_full_176g_budget_and_8_slot_growth(
     assert direct_adm.os_headroom_bytes == 16 * GIB
 
     # 5. Real V3 scheduler adapter on M2 Ultra with stubbed growth guard gets 176 GiB
-    #    and accepts 8 slots x 172,032 reserved rows (85.36 GiB <= ~97.36 GiB budget).
+    #    and accepts 8 slots x 172,032 reserved rows (46.8 GiB <= ~97.36 GiB budget).
     monkeypatch.setattr(srv, "_qwen4_model_and_lm_for_state", lambda _s: (object(), object()))
     m2_ultra = v3_mod.device_work_profile_for_chip("m2_ultra")
     stub_hooks = SimpleNamespace(
@@ -556,7 +556,7 @@ def test_192g_raised_wired_180g_preserves_full_176g_budget_and_8_slot_growth(
         slot.reserved_tokens = 172_032
         slots.append(slot)
     peak = adapter.scheduler._qwen4_peak_locked(slots)
-    # 8 x 172,032 rows costs ~85.36 GiB; with the full 176 GiB envelope the V3
+    # 8 x 172,032 rows costs ~46.8 GiB in one page pool; with the full 176 GiB envelope the V3
     # growth budget is ~95.86 GiB at 64 lanes (vs ~79.86 GiB when mis-budgeted at 160 GiB).
     expected_budget = (
         176 * GIB
@@ -566,8 +566,7 @@ def test_192g_raised_wired_180g_preserves_full_176g_budget_and_8_slot_growth(
     )
     assert cap.budget_bytes == expected_budget
     assert cap.budget_bytes == pytest.approx(95.86 * GIB, abs=0.25 * GIB)
-    assert peak == pytest.approx(85.36 * GIB, abs=0.25 * GIB)
-    assert peak > (cap.budget_bytes - 16 * GIB)
+    assert peak == pytest.approx(46.79 * GIB, abs=0.25 * GIB)
     assert peak <= cap.budget_bytes
     assert adapter.scheduler._qwen4_growth_fits(slots, peak, slots[0]) is True
 

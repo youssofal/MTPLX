@@ -526,6 +526,10 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
                 + store_pages
                 + prefill_handoff_pages
             ) * pg
+            if self.has_mtp:
+                # The draft head's one layer is still a rectangle, as long as the longest stream.
+                own = [int(s.reserved_tokens) for s in slots]
+                replacement += -(-(len(own) * max(own) - sum(own)) // self.layers)
             fixed_lanes = self._effective_batch_lanes(slots)
             if self.growth_guard:
                 completion = 0
