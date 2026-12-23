@@ -4,7 +4,7 @@
 // Experts that do not fit in memory.
 //
 // Every routed layer keeps a fixed number of slots in GPU-visible memory. A
-// slot holds one expert exactly as the pack stores it, so an expert kernel
+// slot holds one expert in the order the expert kernels read it, so a kernel
 // that is handed slot numbers instead of expert numbers computes the same
 // bits as the fully resident model.
 //
@@ -59,8 +59,11 @@ struct ExpertStats {
 
 class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
  public:
-  // Most ids one turn can carry: 32 rows of 10 picks.
+  // Most picks one turn can carry: 32 rows of 10.
   static constexpr int kMaxPicks = 320;
+  // A layer's part of the mailbox: experts by job, experts by pick (written by
+  // the GPU), then the slots of both (written by the service).
+  static constexpr int kBoxInts = 4 * kMaxPicks;
 
   struct Spec {
     int layers = 0;
@@ -69,6 +72,10 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
     std::vector<std::string> files;
     std::vector<int32_t> file_of;  // [layer][expert][part]
     std::vector<int64_t> offset_of;  // same order
+    // Outputs and input channels of an expert's second matrix when the slots
+    // are to hold the kernels' layout (expert_layout.h); 0 for the pack's own.
+    int outputs = 0;
+    int channels = 0;
     bool uncached = false;  // read around the page cache
     float keep = 0.9f;  // how much of an expert's score survives one turn
   };
@@ -78,7 +85,7 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
   static std::shared_ptr<ExpertBank> open(Spec spec, std::vector<mx::array> slots);
   ~ExpertBank();
 
-  // int32 [layers, 2, kMaxPicks]: the picks the GPU writes, the slots it reads.
+  // int32 [layers, 4, kMaxPicks], see kBoxInts.
   const mx::array& mailbox() const {
     return mailbox_;
   }
@@ -145,11 +152,14 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
   void next_turn(Layer& layer, int turns);
   int evict(Layer& layer);
   void read(const Layer& layer, int layer_index, const std::vector<Miss>& misses);
+  uint64_t cut(uint64_t limit) const;
+  void store(size_t part, const uint8_t* from, uint8_t* to, uint64_t bytes) const;
   void fail(const std::string& why);
 
   Spec spec_;
   std::vector<mx::array> arrays_;  // keeps the slots alive
   std::vector<uint64_t> part_at_;  // where each part starts in an expert's bytes
+  std::vector<uint64_t> unit_;  // a part can only be rearranged in whole units
   std::vector<int> fds_;
   std::vector<Layer> layers_;
   mx::array mailbox_;
@@ -174,16 +184,17 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
 
 // The two graph operations around a layer's experts.
 //
-// `expert_ask` copies `ids` (int32 or uint32, -1 for unused places) into the
-// mailbox and raises the event; its result only carries the ordering. The GPU
-// is through with everything in `after` by then: the answer may overwrite the
-// slots it read.
-// `expert_take` waits for the answer and returns the slot of every id. Anything
-// in `after` is encoded before the wait.
+// `expert_ask` copies the experts to load, `jobs` (each once, -1 for unused
+// places) and `picks` (by row and rank, as many places), into the mailbox and
+// raises the event; its result only carries the ordering. The GPU is through
+// with everything in `after` by then: the answer may overwrite the slots it read.
+// `expert_take` waits for the answer and returns [2, places]: the slot of every
+// job and of every pick. Anything in `after` is encoded before the wait.
 mx::array expert_ask(
     const std::shared_ptr<ExpertBank>& bank,
     int layer,
-    const mx::array& ids,
+    const mx::array& jobs,
+    const mx::array& picks,
     const std::vector<mx::array>& after);
 mx::array expert_take(
     const std::shared_ptr<ExpertBank>& bank,
