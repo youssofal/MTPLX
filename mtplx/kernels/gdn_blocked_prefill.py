@@ -1,7 +1,9 @@
 """Blocked-sequential Gated DeltaNet prefill kernel.
 
-Implements the exact mlx-lm sequential recurrence restructured for Apple-GPU
-memory traffic:
+Ported from omlx (jundot/omlx, omlx/custom_kernels/qwen35_prefill/gdn.py,
+kernel S / ``gated_delta_blocked_seq``, v0.5.4rc1, Apache-2.0). The algorithm
+is the exact mlx-lm sequential recurrence, restructured for Apple-GPU memory
+traffic:
 
 - The stock mlx-lm ``gated_delta_kernel`` launches ``grid=(32, Dv, B*Hv)``
   threadgroups that each re-read the same k/q rows from device memory once
