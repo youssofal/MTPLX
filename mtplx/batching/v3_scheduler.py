@@ -619,10 +619,8 @@ def owner_prefill_spans(
             result.append((start, end))
         return result
 
-    limit_self = getattr(limit, "__self__", None)
-    depth_aware_limit = isinstance(limit_self, (V3ContinuousScheduler, V3ServerSchedulerAdapter))
     for index, (start, _) in enumerate(plan):
-        requested = limit(kv_len=start) if depth_aware_limit else limit()
+        requested = limit()
         if requested != width:
             width = requested
             if lookahead is None:
@@ -4286,10 +4284,14 @@ class V3ContinuousScheduler:
 
     def _resolve_prefill_hints_locked(self, slot: V3Slot) -> None:
         """Resolve once-at-admission uncached-tail and warm-followup hints from existing metadata."""
-        matched = max(int(slot.prompt_tokens_done), min(slot.prompt_len, slot.saved_prefix_tokens))
-        coalesced = slot.metadata.get("_coalesced_prefix_tokens")
-        if isinstance(coalesced, int) and not isinstance(coalesced, bool) and coalesced > matched:
-            matched = min(slot.prompt_len, coalesced)
+        # Its own saved chat, or the shared start that another reader has just left for it.
+        matched = max(
+            int(slot.prompt_tokens_done),
+            slot.saved_prefix_tokens,
+            int(slot.metadata.get("_coalesced_prefix_tokens") or 0),
+            int(slot.metadata.get("_cow_pending_prefix_tokens") or 0),
+        )
+        matched = min(slot.prompt_len, matched)
         obs = slot.metadata.get("request_observability")
         obs_map = obs if isinstance(obs, Mapping) else None
         bank_bypass = bool(obs_map.get("request_session_bank_bypass")) if obs_map is not None else False

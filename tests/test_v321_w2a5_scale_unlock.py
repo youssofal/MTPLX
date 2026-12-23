@@ -659,8 +659,6 @@ def test_w2a5_r1_yielded_dense_cow_handoff_respects_tight_budget_and_advances() 
         sched.config,
         prefill_chunk_tokens=2048,
     )
-    sched._ewma_prefill_fixed_s = 0.050
-    sched._ewma_prefill_s_per_tok = 0.00018
     sched._group_round_s = 0.105
 
     slots = [
@@ -1113,8 +1111,6 @@ def test_w2a5_r2_single_slot_image_followup_respects_dense_cow_handoff_budget() 
             sched.config,
             prefill_chunk_tokens=2048,
         )
-        sched._ewma_prefill_fixed_s = 0.050
-        sched._ewma_prefill_s_per_tok = 0.00018
         sched._group_round_s = 0.105
 
         coord = sched.hooks
@@ -1485,9 +1481,16 @@ def test_w2a5_r2_cold_tier_retained_data_version_preserves_sqlite_locks_and_visi
             assert ct._manifest_observer_conn is None
 
 
-def test_w2a5_r3_staggered_admission_accounts_for_retained_extra_dense_cow_copies() -> None:
+def test_w2a5_r3_staggered_admission_accounts_for_retained_extra_dense_cow_copies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """R3 P0: split 4+4 and 8+1 staggered arrivals charge retained extra dense COW copies once."""
+    from mtplx.batching import v3_scheduler
+    from mtplx.batching.layer_slices import LayerCosts
     from mtplx.vision.splice import VisionSplice
+
+    # Each has 558 tokens left. The copies are charged the same however many share a forward.
+    monkeypatch.setattr(v3_scheduler, "_SHARED_READ_TOKENS", 2048)
     from tests.test_v321_w2a4_packed_prefill_cow import _build_r1_cow_scheduler_fixture
     from tests.test_v32_n4_scheduler_stutter_and_recovery import _FakeClock
 
@@ -1596,8 +1599,7 @@ def test_w2a5_r3_staggered_admission_accounts_for_retained_extra_dense_cow_copie
             sched.config,
             prefill_chunk_tokens=2048,
         )
-        sched._ewma_prefill_fixed_s = 0.050
-        sched._ewma_prefill_s_per_tok = 0.00018
+        sched.read_costs = LayerCosts(1e-5)  # two of them fit the pause of a round that takes 105 ms
         sched._group_round_s = 0.105
 
         coord = sched.hooks
