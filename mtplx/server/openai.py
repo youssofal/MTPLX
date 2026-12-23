@@ -37811,9 +37811,8 @@ class _Qwen4BatchedExecutionDriver:
         The scheduler prices groups with it from any thread, so it takes no lock.
         """
         sid = int(slot.slot_id)
-        if sid in self._slot_single_mtp_caches or (
-            self._active_mtp_cache is not None and sid in self._active_slot_ids
-        ):
+        _, bank, ids = self._main_group()
+        if sid in self._slot_single_mtp_caches or (bank is not None and sid in ids):
             return self._slot_mtp_position_bases.get(sid, 0)
         if slot.tokens_generated:
             # It writes without a draft history. A new one starts where it stands.

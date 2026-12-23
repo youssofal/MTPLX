@@ -295,13 +295,17 @@ def test_a_cancel_during_a_plain_step_still_sees_the_drafting_groups_pool() -> N
     group.join(PLAIN, plain=True)
     group.rounds(1)
     driver = group.driver
-    pool = driver.active_paged_pool_cap()
-    seen = []
+    drafter = group.streams[1][1]
+
+    def asked():
+        return driver.active_paged_pool_cap(), driver._main_group()[2], driver.draft_base(drafter)
+
+    outside, seen = asked(), []
     run = group.runner.run
     # A request thread asks without the driver's lock, whatever step the driver is in.
-    group.runner.run = lambda *args: seen.append((driver.active_paged_pool_cap(), driver._main_group()[2])) or run(*args)
+    group.runner.run = lambda *args: seen.append(asked()) or run(*args)
     group.rounds(1)
-    assert pool > 0 and seen == [(pool, (1, 2, 3))] * 2
+    assert outside[0] > 0 and outside[1] == (1, 2, 3) and seen == [outside] * 2
 
 
 def test_the_memory_check_counts_the_plain_streams_rows() -> None:
