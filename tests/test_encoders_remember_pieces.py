@@ -115,7 +115,7 @@ def test_prompts_kept_are_bounded_and_one_conversation_keeps_one(monkeypatch):
     chat: list = [1]
     for step in range(40):
         chat = chat[: len(chat) - 2 * bool(step)] + [f"turn {step} " * 5, 2, "open", 3]
-        ids, starts = memo.encode(list(chat))
+        ids, starts, _reuse = memo.encode(list(chat))
         assert len(starts) == len(chat) + 1 and starts[-1] == len(ids)
         ids.clear()  # what is handed out is the caller's own
     assert len(memo._recent) == 1
@@ -136,6 +136,29 @@ def test_a_new_turn_tokenizes_only_what_is_new(encoder):
     second = tokenized[0] - first
     # The new messages and the few characters around every message.
     assert new <= second < new + 1_500 and second < first / 3
+
+
+@pytest.mark.parametrize("family", ["qwen4", "nano"])
+def test_the_request_log_says_how_much_of_a_prompt_was_reused(family):
+    if family == "qwen4":
+        tokenizer, model_type = _build_qwen4_rust_tokenizer(), "qwen4_moe"
+    else:
+        tokenizer, model_type = tekken_v15.TekkenV15Tokenizer.from_dict(tekken_v15.build_minimal_tekken_v15_dict()), None
+
+    def reused(chat) -> tuple[int, int]:
+        log: dict = {}
+        ids = oa._encode_messages(tokenizer, chat, enable_thinking=True, tools=TOOLS,
+                                  template_observability=log, qwen4_model_type=model_type)
+        assert (log["chat_segment_memo"]["hits"] > 0) == (log["chat_segment_memo"]["reused_tokens"] > 0)
+        return log["chat_segment_memo"]["reused_tokens"], len(ids)
+
+    *_, before, last = _turns()
+    assert reused(before)[0] == 0
+    kept, size = reused(last)
+    assert size > kept > size * 2 / 3
+    assert reused(last) == (size, size)
+    clear_piece_memos()  # as when the server gives its memory back
+    assert reused(last) == (0, size)
 
 
 def test_control_words_in_a_file_stay_text_the_second_time_too():

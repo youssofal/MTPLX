@@ -116,6 +116,8 @@ class Qwen4EncodedPrompt:
     effort_note: str | None = None
     prefix_anchor_key: str = ""
     template_kwargs: dict[str, Any] = field(default_factory=dict)
+    # What PieceMemo copied of this prompt and what it tokenized.
+    reuse: dict[str, int] = field(default_factory=dict)
 
     @property
     def assistant_mask(self) -> list[int]:
@@ -834,8 +836,8 @@ def _encode_text_anti_injection(
 
 def _encode_segments(
     tokenizer: Any, segments: Sequence[Qwen4Segment]
-) -> tuple[list[int], list[int]]:
-    """The ids of the segments, and where each segment's ids start."""
+) -> tuple[list[int], list[int], dict[str, int]]:
+    """The ids of the segments, where each segment's ids start, and what was copied."""
 
     backend = _fast_tokenizer_backend(tokenizer)
     plain_backend = _plain_fast_backend(backend) if backend is not None else None
@@ -920,7 +922,7 @@ def encode_qwen4_chat(
         continue_final_message=continue_final_message,
     )
 
-    token_ids, segment_starts = _encode_segments(tokenizer, segments)
+    token_ids, segment_starts, reuse = _encode_segments(tokenizer, segments)
 
     # Build deterministic effort-aware prefix-anchor key over the system preamble.
     tool_digest = hashlib.sha256(
@@ -944,6 +946,7 @@ def encode_qwen4_chat(
         effort_note=resolved_effort.note,
         prefix_anchor_key=prefix_anchor_key,
         template_kwargs=dict(resolved_effort.template_kwargs),
+        reuse=reuse,
     )
 
 
