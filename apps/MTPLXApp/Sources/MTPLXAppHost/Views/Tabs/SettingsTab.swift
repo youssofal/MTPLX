@@ -21,6 +21,9 @@ private struct SettingsBackendSnapshot: Equatable {
     let daemonRunning: Bool
     /// The cooling tier the control shows.
     let cooling: CoolingTierReadout
+    /// Max is saved and the running engine does not hold the fans.
+    let fanNotice: String?
+    let settingUpFanControl: Bool
     /// Set while the block drafter owns drafting, in Default mode or
     /// S-Mode, so the MTP depth rows say they do not apply.
     let blockDrafter: BlockDrafterReadout?
@@ -76,6 +79,8 @@ private struct SettingsBackendSnapshot: Equatable {
             : nil
         daemonRunning = backend.daemonState.kind == .running || backend.daemonState.kind == .warming
         cooling = CoolingTierReadout(backend: backend)
+        fanNotice = backend.fanModeApplyNotice
+        settingUpFanControl = backend.settingUpFanControl
         blockDrafter = daemonRunning
             ? BlockDrafterReadout(health: backend.health, settings: backend.settings)
             : nil
@@ -1561,6 +1566,19 @@ private struct SettingsTabContent: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            // Max saved, fans not held: say so, with the way to get them back.
+            if let notice = projection.snapshot.fanNotice {
+                SettingsInfoRow(item: .fanMode) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(notice)
+                            .foregroundStyle(Brand.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                        FanControlSetupButton(running: projection.snapshot.settingUpFanControl) {
+                            Task { await backend.setUpFanControl() }
+                        }
+                    }
+                }
+            }
             SettingsToggleRow(item: .thermalPolling, isOn: $drafts.draft.enableThermalPolling)
             SettingsCoolingFanStatusRow(
                 backend: backend,
@@ -2487,8 +2505,8 @@ private struct SettingsTabContent: View {
         Task { @MainActor in
             do {
                 try await CoolingTierCommit.apply(mode, backend: backend, drafts: drafts)
-                // Saved but not applied live: say so instead of reading as verified.
-                drafts.lastSaveError = backend.fanModeApplyNotice
+                // Max saved but not held is said under the control, with its button.
+                drafts.lastSaveError = nil
             } catch {
                 drafts.lastSaveError = tr("Apply failed: %@", String(describing: error))
             }

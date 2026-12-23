@@ -81,6 +81,27 @@ final class ModelPickerOverlayTests: XCTestCase {
         XCTAssertTrue(checked.isInstalled)
         XCTAssertFalse(checked.checking)
         XCTAssertNotEqual(first, checked, "the checked row takes the guessed row's place")
+
+        // The check lands on a menu that is open over the first list: the
+        // rows on screen keep their places and take their checked state.
+        // A row the first list did not have waits for the menu to close.
+        let later = MTPLXModelOption(
+            id: "custom-later",
+            displayName: "Later Custom",
+            shortName: "Later Custom",
+            detail: "Test model",
+            hfModelID: "Foo/Later",
+            localCandidates: [directory.path]
+        )
+        let shown = [row(absent, guessing: true), first]
+        let checkedList = [row(later, guessing: false), checked, row(absent, guessing: false)]
+        let kept = try XCTUnwrap(ModelPickerOverlay.rowsKeptInPlace(shown, checked: checkedList))
+        XCTAssertEqual(kept.map(\.id), ["custom-absent", "custom-unverified"])
+        XCTAssertEqual(kept.last, checked)
+        XCTAssertNil(
+            ModelPickerOverlay.rowsKeptInPlace(shown, checked: [checked]),
+            "a row the check dropped cannot stay: the list changes"
+        )
     }
 
     func testOfficialModelCannotBeRemoved() throws {

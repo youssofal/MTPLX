@@ -58,8 +58,6 @@ private struct LiveTabScaffold: Equatable {
     let clientHandoffNotice: ClientHandoffNotice?
     let portFallbackNotice: String?
     let outsideServerNotice: String?
-    let fanModeApplyNotice: String?
-    let settingUpFanControl: Bool
     let attachedToOutsideServer: Bool
     let memoryPressureLevel: Int
     let memoryGuardRecentShed: Bool
@@ -78,8 +76,6 @@ private struct LiveTabScaffold: Equatable {
         clientHandoffNotice = backend.clientHandoffNotice
         portFallbackNotice = backend.portFallbackNotice
         outsideServerNotice = backend.outsideServerNotice
-        fanModeApplyNotice = backend.fanModeApplyNotice
-        settingUpFanControl = backend.settingUpFanControl
         attachedToOutsideServer = backend.attachedToOutsideServer
         memoryPressureLevel = backend.memoryPressureLevel
         memoryGuardRecentShed = backend.memoryGuardRecentShed
@@ -126,19 +122,6 @@ private struct LiveTabContent: View {
 
                     if let portNotice = state.portFallbackNotice {
                         PortFallbackBanner(message: portNotice)
-                    }
-
-                    if let fanNotice = state.fanModeApplyNotice {
-                        PortFallbackBanner(
-                            title: tr("Fans are not on Max"),
-                            message: fanNotice,
-                            symbol: "fan",
-                            action: {
-                                FanControlSetupButton(running: state.settingUpFanControl) {
-                                    Task { await backend.setUpFanControl() }
-                                }
-                            }
-                        )
                     }
 
                     if let outsideNotice = state.outsideServerNotice {
@@ -578,13 +561,11 @@ struct PrefillTokenCaption: View {
 /// Where the engine the Live tab shows listens, when that is not simply the
 /// configured port: a port fallback, or an MTPLX server started outside the
 /// app that the app uses instead of loading the model again.
-private struct PortFallbackBanner<Action: View>: View {
+private struct PortFallbackBanner: View {
     var title: String = tr("Port changed")
     let message: String
     var symbol: String = "rectangle.connected.to.line.below"
     var tint: Color = Color.mtplxWarning
-    /// The one button that helps, under the sentence. Most notices have none.
-    @ViewBuilder var action: () -> Action
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -600,7 +581,6 @@ private struct PortFallbackBanner<Action: View>: View {
                     .font(.caption)
                     .foregroundStyle(Brand.typeSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-                action()
             }
             Spacer(minLength: 0)
         }
@@ -613,17 +593,6 @@ private struct PortFallbackBanner<Action: View>: View {
                         .strokeBorder(tint.opacity(0.28), lineWidth: Brand.hairline)
                 }
         }
-    }
-}
-
-extension PortFallbackBanner where Action == EmptyView {
-    init(
-        title: String = tr("Port changed"),
-        message: String,
-        symbol: String = "rectangle.connected.to.line.below",
-        tint: Color = Color.mtplxWarning
-    ) {
-        self.init(title: title, message: message, symbol: symbol, tint: tint) { EmptyView() }
     }
 }
 

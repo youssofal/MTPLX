@@ -2106,6 +2106,5 @@
 "Model failed to start: %@" = "Échec du démarrage du modèle : %@";
 "MTPLX couldn't load this model. Open Logs for details or pick another model." = "MTPLX n'a pas pu charger ce modèle. Ouvrez les journaux pour plus de détails ou choisissez un autre modèle.";
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "La vérification d'intégrité du modèle a échoué sur un fichier uniquement local (%@). Corrigez ou supprimez le fichier local manuellement, ou retéléchargez le pack du modèle.";
-"Fans are not on Max" = "Les ventilateurs ne sont pas sur Max";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "Max est enregistré, mais MTPLX ne peut pas tenir les ventilateurs pour l'instant : son assistant de ventilation est absent ou a perdu son autorisation. Le modèle fonctionne et macOS gère les ventilateurs.";
 "Set up fan control" = "Configurer le contrôle des ventilateurs";

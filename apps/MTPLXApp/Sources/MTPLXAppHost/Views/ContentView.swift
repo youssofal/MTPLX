@@ -34,6 +34,9 @@ private struct ContentViewBackendSnapshot: Equatable {
     let settingsRecoveryNotice: SettingsRecoveryNotice?
     let configurationChangeFailure: String?
     let startupFailureMessage: String?
+    /// Max is saved and the running engine does not hold the fans.
+    let fanNotice: String?
+    let settingUpFanControl: Bool
 
     @MainActor
     init(backend: MTPLXBackendStore, configuredModelFamily: String) {
@@ -66,6 +69,8 @@ private struct ContentViewBackendSnapshot: Equatable {
         settingsRecoveryNotice = backend.settingsRecoveryNotice
         configurationChangeFailure = backend.configurationChangeFailure
         startupFailureMessage = backend.visibleStartupFailureMessage
+        fanNotice = backend.fanModeApplyNotice
+        settingUpFanControl = backend.settingUpFanControl
     }
 }
 
@@ -270,6 +275,12 @@ struct ContentView: View {
                     if let failure = snapshot.configurationChangeFailure {
                         ConfigurationChangeFailureBanner(reason: failure) {
                             backend.dismissConfigurationChangeFailure()
+                        }
+                        .layoutPriority(2)
+                    }
+                    if let notice = snapshot.fanNotice {
+                        FanNoticeBanner(message: notice, settingUp: snapshot.settingUpFanControl) {
+                            Task { await backend.setUpFanControl() }
                         }
                         .layoutPriority(2)
                     }
@@ -491,6 +502,57 @@ private struct DashboardBackdropSurface: View {
     }
 }
 
+// MARK: - Window notices
+
+private extension View {
+    /// The band every top-of-window notice sits on.
+    func windowNoticeSurface(_ tint: Color) -> some View {
+        padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(tint.opacity(0.14))
+            .overlay(
+                Rectangle()
+                    .fill(tint.opacity(0.35))
+                    .frame(height: 0.5),
+                alignment: .bottom
+            )
+    }
+}
+
+/// Above every page, the chat included, once per start: Max is saved and
+/// the running engine does not hold the fans. One button puts the fan
+/// helper back. Dismiss puts the notice away until the next start; the
+/// fan setting keeps saying it for as long as it is true.
+private struct FanNoticeBanner: View {
+    let message: String
+    let settingUp: Bool
+    let onSetUp: () -> Void
+    @State private var dismissed = false
+
+    var body: some View {
+        if !dismissed {
+            HStack(spacing: 10) {
+                Image(systemName: "fan")
+                    .font(.callout)
+                    .foregroundStyle(Brand.warning)
+                Text(message)
+                    .font(.system(.callout, design: .monospaced))
+                    .foregroundStyle(Brand.textHighlight)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .help(message)
+                Spacer(minLength: 8)
+                FanControlSetupButton(running: settingUp, action: onSetUp)
+                    .buttonStyle(.bordered)
+                Button(tr("Dismiss")) { dismissed = true }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+            }
+            .windowNoticeSurface(Brand.warning)
+        }
+    }
+}
+
 // MARK: - SettingsRecoveryBanner
 
 /// One-line, dismissable top-of-window notice: `settings.json` could not be
@@ -522,15 +584,7 @@ private struct SettingsRecoveryBanner: View {
                 .buttonStyle(.borderless)
                 .controlSize(.small)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Brand.warning.opacity(0.14))
-        .overlay(
-            Rectangle()
-                .fill(Brand.warning.opacity(0.35))
-                .frame(height: 0.5),
-            alignment: .bottom
-        )
+        .windowNoticeSurface(Brand.warning)
     }
 
     private var message: String {
@@ -573,15 +627,7 @@ private struct ConfigurationChangeFailureBanner: View {
                 .buttonStyle(.borderless)
                 .controlSize(.small)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Brand.warning.opacity(0.14))
-        .overlay(
-            Rectangle()
-                .fill(Brand.warning.opacity(0.35))
-                .frame(height: 0.5),
-            alignment: .bottom
-        )
+        .windowNoticeSurface(Brand.warning)
     }
 
     private var message: String {
@@ -616,15 +662,7 @@ private struct StartupFailureBanner: View {
                 .buttonStyle(.borderless)
                 .controlSize(.small)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Brand.danger.opacity(0.14))
-        .overlay(
-            Rectangle()
-                .fill(Brand.danger.opacity(0.35))
-                .frame(height: 0.5),
-            alignment: .bottom
-        )
+        .windowNoticeSurface(Brand.danger)
     }
 
     private var message: String {
