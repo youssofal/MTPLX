@@ -2316,10 +2316,12 @@ def _clear_max_marker_unlocked() -> None:
         MAX_MARKER_FILE.unlink()
 
 
-def _clear_max_marker() -> None:
+def _clear_max_marker(owner_token: str | None = None) -> None:
+    """Drop the lease: no exit hook and no sidecar resets the fans any more. With a token, only that owner's."""
     with _max_marker_lock():
         try:
-            _clear_max_marker_unlocked()
+            if _max_marker_owned_by(MAX_MARKER_FILE, owner_token):
+                _clear_max_marker_unlocked()
         except Exception:
             pass
 
@@ -3174,7 +3176,8 @@ def _macos_limits_the_chip() -> bool:
 class SmartFanController:
     """Fans that follow the work: silent for a short answer, full speed for a long one.
 
-    - The first ``quiet_start_s`` of work make no sound, so a one-line answer never does.
+    - The first ``quiet_start_s`` of work make no sound, so a one-line answer never does. Steps of
+      an agent that follow each other within ``_SAME_WORK_GAP_S`` count as one piece of work.
     - After that the chip's temperature raises the fans in three steps, and nothing lowers
       them while work lasts. macOS starves a hot chip, the starved chip cools, and fans that
       follow it down keep it starved.
@@ -3182,7 +3185,8 @@ class SmartFanController:
     - After the last answer the speed stays for ``restore_delay_s`` and until macOS says
       Nominal, at most ``_HOLD_MAX_S``, so the next turn starts on a cool chip. Then Apple's
       curve returns.
-    - Fans that somebody else set by hand are left alone, during the work and after it.
+    - A fixed speed that Smart did not order is somebody's choice. Smart looks before every order
+      and before the restore, lets go, and leaves that speed alone, also after the work.
 
     Contracts preserved:
     - #127: ``detach()`` drains in-flight hardware writes and fences stale
@@ -3203,6 +3207,7 @@ class SmartFanController:
     _DESKTOP_STEPS = ((75.0, 0.45), (85.0, 0.70), (92.0, 1.0))
     _STEP_RETRY_BACKOFF_S = (5.0, 15.0, 30.0, 60.0)
     _RESTORE_RETRY_BACKOFF_S = (5.0, 15.0, 30.0, 60.0)
+    _SAME_WORK_GAP_S = 5.0
     _HOLD_MAX_S = 180.0
     _NOT_OURS_RECHECK_S = 15.0
 
@@ -3326,11 +3331,46 @@ class SmartFanController:
                 "`mtplx max --install` adds one."
             )
             return False
+        try:
+            check_and_recover_stale_max()  # full speed left by a session that died is nobody's choice
+        except Exception as exc:
+            self._last_error = f"stale_recovery:{type(exc).__name__}: {exc}"
+        return not self._somebody_else_holds_the_fans()
+
+    def _somebody_else_holds_the_fans(self) -> bool:
+        """The fans run at a fixed speed, and not the one Smart ordered last."""
         summary = fan_summary()
-        if _ok_fans(summary) and not _summary_indicates_auto(summary):
-            self._tell_once("[smart-fan] the fans are already set by hand, leaving them alone")
+        if not _ok_fans(summary) or _summary_indicates_auto(summary):
             return False
+        with self._lock:
+            full, rpm = self._commanded_max, self._current_target_rpm
+        if (full and _summary_indicates_max(summary)) or (rpm and _verify_rpm_target(summary, rpm)):
+            return False
+        self._tell_once("[smart-fan] the fans hold a speed Smart did not set, leaving them alone")
         return True
+
+    def _let_go(self, detach_epoch: int) -> None:
+        """Somebody changed the fans: forget Smart's order and every restore that hangs on it."""
+        with self._cond:
+            if self._is_detached_locked(detach_epoch):
+                return
+            cleanup, self._cleanup = self._cleanup, None
+            self._forget_order_locked()
+            self._cond.notify_all()
+        _clear_max_marker(getattr(cleanup, "owner_token", None))
+
+    def _forget_order_locked(self) -> None:
+        self._requested_level = 0
+        self._current_level = 0
+        self._current_target_rpm = None
+        self._active_started_at = None
+        self._next_temp_probe_at = None
+        self._commanded_max = False
+        self._target_verified = False
+        self._actual_ramp_verified = False
+        self._clear_step_failure_locked()
+        self._ramp_requested_at = None
+        self._actual_poll_deadline = None
 
     def _tell_once(self, line: str) -> None:
         if line not in self._told:
@@ -3359,23 +3399,12 @@ class SmartFanController:
                 return False
             if self._cleanup is not None:
                 return True
-        try:
-            check_and_recover_stale_max()
-        except Exception as exc:
-            with self._lock:
-                if expected_detach_epoch is None or not self._is_detached_locked(expected_detach_epoch):
-                    self._last_error = f"stale_recovery:{type(exc).__name__}: {exc}"
+        hooks = install_max_lifecycle_hooks()
         with self._lock:
             if expected_detach_epoch is not None and self._is_detached_locked(expected_detach_epoch):
                 return False
-            needs_hooks = self._cleanup is None
-        if needs_hooks:
-            hooks = install_max_lifecycle_hooks()
-            with self._lock:
-                if expected_detach_epoch is not None and self._is_detached_locked(expected_detach_epoch):
-                    return False
-                if self._cleanup is None:
-                    self._cleanup = hooks
+            if self._cleanup is None:
+                self._cleanup = hooks
         return True
 
     # -- public lease API (non-blocking) ---------------------------------
@@ -3390,8 +3419,8 @@ class SmartFanController:
             self._generation += 1
             now = time.monotonic()
             if was_idle:
-                # Turns closer together than the hold are one stretch of work.
-                if self._idle_since is None or now - self._idle_since > self.restore_delay_s:
+                # A longer pause is a person reading, and the next answer starts silent again.
+                if self._idle_since is None or now - self._idle_since > self._SAME_WORK_GAP_S:
                     self._active_started_at = now
                 self._requested_level = 0
                 self._clear_step_failure_locked()
@@ -3399,8 +3428,6 @@ class SmartFanController:
             self._engine_idle_since = None
             self._next_temp_probe_at = 0.0
             self._release_now = False
-            if not self._commanded_max and self._ramp_requested_at is None:
-                self._ramp_requested_at = now
             self._ensure_worker_locked()
             self._cond.notify_all()
             return self._status_locked()
@@ -3469,30 +3496,13 @@ class SmartFanController:
             self._active_requests.clear()
             self._generation += 1
             self._detach_epoch += 1
-            self._requested_level = 0
-            self._current_level = 0
-            self._current_target_rpm = None
-            self._active_started_at = None
-            self._next_temp_probe_at = None
-            self._commanded_max = False
-            self._target_verified = False
-            self._actual_ramp_verified = False
-            self._clear_step_failure_locked()
-            self._ramp_requested_at = None
-            self._actual_poll_deadline = None
+            self._forget_order_locked()
             self._next_actual_probe_at = None
             self._idle_since = None
             self._restore_unverified = False
             self._restore_retry_at = None
             self._restore_failures = 0
             self._engine_idle_since = None
-            self._soak_bypass = False
-            self._soak_probe_failed = False
-            self._soak_holding = False
-            self._soak_last_temp_c = None
-            self._soak_last_sensor = None
-            self._soak_next_probe_at = None
-            self._soak_release_reason = None
             # Retain _hw_dirty and _cleanup until drain actually completes;
             # pause new worker actions while draining so a completing op is not
             # immediately followed by a new restore before we observe depth == 0.
@@ -3699,8 +3709,6 @@ class SmartFanController:
                         self._wait_capped_by_activity_probe_locked(None, now)
             if action == "step_active":
                 self._do_step_active(expected_detach_epoch=action_epoch)
-            elif action == "ramp":
-                self._do_ramp(expected_detach_epoch=action_epoch)
             elif action == "restore":
                 self._do_restore(expected_detach_epoch=action_epoch)
             elif action == "probe_actual":
@@ -3747,7 +3755,7 @@ class SmartFanController:
             now = time.monotonic()
             self._active_started_at = self._active_started_at or now
             quiet_left_s = self._active_started_at + self._quiet_start_s - now
-            ours = current_level > 0 or self._hw_dirty or self._restore_unverified
+            unsure = self._hw_dirty or self._restore_unverified
             repeat = current_level > 0 and now - self._commanded_at >= MAX_SESSION_REASSERT_INTERVAL_S
         limited = _macos_limits_the_chip()
         temp_c = sensor = None
@@ -3765,9 +3773,12 @@ class SmartFanController:
             desired_level = (
                 3 if limited or temp_c is None else self._desired_level_for_temp(temp_c, current_level)
             )
-        if desired_level > 0 and not ours and not self._may_take_the_fans():
-            desired_level, wait_s = 0, self._NOT_OURS_RECHECK_S
         target_level = 3 if (desired_level > 0 and intermediate_unsupported) else desired_level
+        if (repeat or target_level != current_level) and not unsure and not self._may_take_the_fans():
+            if current_level > 0:
+                self._let_go(detach_epoch)
+            desired_level = target_level = current_level = 0
+            repeat, wait_s = False, self._NOT_OURS_RECHECK_S
         now = time.monotonic()
         with self._lock:
             if self._is_stale_generation_locked(generation) or self._is_detached_locked(detach_epoch):
@@ -3999,7 +4010,7 @@ class SmartFanController:
             )
             if self._is_stale_generation_locked(generation) or self._is_detached_locked(detach_epoch):
                 return
-            requested_at = self._ramp_requested_at or time.monotonic()
+            requested_at = self._ramp_requested_at = time.monotonic()
             self._enter_hw_op_locked()
         try:
             with _hw_fence(lambda: self._is_detached(detach_epoch)):
@@ -4197,6 +4208,13 @@ class SmartFanController:
                 or self._restore_unverified
             ):
                 return
+            order_stands = self._current_level > 0 and not (self._hw_dirty or self._restore_unverified)
+        if order_stands and self._somebody_else_holds_the_fans():
+            self._let_go(detach_epoch)
+            return
+        with self._lock:
+            if self._active_requests or self._is_detached_locked(detach_epoch):
+                return
             cleanup = self._cleanup
             self._cleanup = None
             self._enter_hw_op_locked()
@@ -4221,19 +4239,9 @@ class SmartFanController:
                     return
                 self._last_result = result
                 self._last_transition_at = time.time()
+                self._forget_order_locked()
+                self._hw_dirty = False
                 if result.get("ok"):
-                    self._requested_level = 0
-                    self._current_level = 0
-                    self._current_target_rpm = None
-                    self._active_started_at = None
-                    self._next_temp_probe_at = None
-                    self._commanded_max = False
-                    self._target_verified = False
-                    self._actual_ramp_verified = False
-                    self._hw_dirty = False
-                    self._clear_step_failure_locked()
-                    self._ramp_requested_at = None
-                    self._actual_poll_deadline = None
                     self._last_error = None
                     if self._restore_unverified:
                         self._emit(
@@ -4247,17 +4255,6 @@ class SmartFanController:
                     self._last_error = str(
                         result.get("message") or result.get("error") or "restore failed"
                     )
-                    self._requested_level = 0
-                    self._current_level = 0
-                    self._current_target_rpm = None
-                    self._active_started_at = None
-                    self._next_temp_probe_at = None
-                    self._commanded_max = False
-                    self._target_verified = False
-                    self._actual_ramp_verified = False
-                    self._hw_dirty = False
-                    self._ramp_requested_at = None
-                    self._actual_poll_deadline = None
                     self._restore_unverified = True
                     self._restore_failures += 1
                     backoff = self._RESTORE_RETRY_BACKOFF_S[
