@@ -1260,7 +1260,7 @@ public final class MTPLXBackendStore: ObservableObject {
             await supervisor.logs.append("restart skipped: \(message)", stream: .system)
             return
         }
-        if promptForModelDownloadIfNeeded(
+        if await promptForModelDownloadIfNeeded(
             configuration: next,
             target: target,
             launchAction: .restart
@@ -1708,7 +1708,7 @@ public final class MTPLXBackendStore: ObservableObject {
             await supervisor.logs.append("launch blocked: \(message)", stream: .system)
             return
         }
-        if promptForModelDownloadIfNeeded(
+        if await promptForModelDownloadIfNeeded(
             configuration: configuration,
             target: target,
             launchAction: .start
@@ -5327,22 +5327,54 @@ public final class MTPLXBackendStore: ObservableObject {
         )
     }
 
+    /// What Start needs to know about the selected model's files, found
+    /// off the main thread: the window keeps drawing while folders are read.
+    private enum SelectedModelFiles: Sendable {
+        /// Complete at the selected path, or nothing the app can download.
+        case ready
+        /// A complete copy in one of the model folders.
+        case installed(at: String)
+        case missing(MTPLXModelOption)
+    }
+
+    private nonisolated static func selectedModelFiles(
+        for configuration: MTPLXAppConfiguration
+    ) async -> SelectedModelFiles {
+        await Task.detached(priority: .userInitiated) {
+            // The usual Start: a complete pack at the selected path. That
+            // one folder is all it reads; the catalog of every installed
+            // pack is built only when it is not there.
+            let selectedPath = NSString(string: configuration.model).expandingTildeInPath
+            if FileManager.default.fileExists(atPath: selectedPath),
+               MTPLXModelOption.hasCompleteInstall(at: selectedPath)
+            {
+                return .ready
+            }
+            let library = configuration.modelLibrary
+            let option = MTPLXModelOption.pickerCatalog(
+                customModels: configuration.customModels,
+                currentModel: configuration.model,
+                modelLibrary: library
+            ).first(where: { $0.matches(configuration.model) })
+                ?? MTPLXModelOption.customHuggingFaceModel(repoID: configuration.model)
+            guard let option else { return .ready }
+            if let installedPath = option.installedLocalPath(in: library) {
+                return .installed(at: installedPath)
+            }
+            return .missing(option)
+        }.value
+    }
+
     private func promptForModelDownloadIfNeeded(
         configuration: MTPLXAppConfiguration,
         target: LaunchTarget?,
         launchAction: PendingModelDownloadLaunchAction
-    ) -> Bool {
-        guard let option = downloadableModelOption(for: configuration.model) else {
+    ) async -> Bool {
+        let option: MTPLXModelOption
+        switch await Self.selectedModelFiles(for: configuration) {
+        case .ready:
             return false
-        }
-        let selectedPath = NSString(string: configuration.model).expandingTildeInPath
-        if FileManager.default.fileExists(atPath: selectedPath),
-           MTPLXModelOption.hasCompleteInstall(at: selectedPath)
-        {
-            return false
-        }
-        let library = configuration.modelLibrary
-        if let installedPath = option.installedLocalPath(in: library) {
+        case .installed(let installedPath):
             var next = configuration
             if next.model != installedPath {
                 next.model = installedPath
