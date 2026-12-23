@@ -15181,6 +15181,25 @@ def _invoke_quickstart_resolve_model(
     return _quickstart_resolve_model(model, **kwargs)
 
 
+def _require_memory_to_run(repo_id: str) -> None:
+    """Refuse a pack this Mac cannot run before its download starts."""
+
+    from mtplx.errors import ModelTooLargeError
+    from mtplx.memory_plan import effective_planning_ram_bytes
+    from mtplx.model_catalog import catalog_model_matching
+
+    pack = catalog_model_matching(repo_id)
+    ram = effective_planning_ram_bytes()
+    if pack is None or pack.streamed_speed is None or not ram:
+        return
+    smallest = pack.streamed_speed[0][0]
+    if ram < smallest * 1024**3:
+        raise ModelTooLargeError(
+            f"This model needs a Mac with {smallest} GB of memory or more, "
+            "so it was not downloaded. Pick a smaller model."
+        )
+
+
 def _quickstart_resolve_model(
     model: str,
     *,
@@ -15228,6 +15247,7 @@ def _quickstart_resolve_model(
             "error": resolve_error,
         }
     download_ref = _quickstart_download_ref(model)
+    _require_memory_to_run(download_ref)
     try:
         inspection = inspect_model(download_ref).to_dict()
     except Exception as exc:

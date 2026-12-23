@@ -684,6 +684,9 @@ NANO_MIN_SLOTS = 128
 # engine budget (about 200K on a 64 GB Mac, 110K on a 36 GB Mac).
 NANO_STREAM_TOKENS_PER_GIB = 4096
 _MAC_MEMORY_GIB = (16, 18, 24, 32, 36, 48, 64, 96, 128)
+# (experts per layer in memory, of 512; percent of the speed with all of them there).
+# From recorded picks, between a fast chip with a 7 GB/s SSD and a slower one with 5 GB/s.
+_NANO_SPEED = ((128, 45), (164, 50), (187, 55), (230, 65), (264, 70), (321, 80), (364, 85), (399, 90), (512, 100))
 
 
 @dataclass(frozen=True)
@@ -707,6 +710,15 @@ class NanoPlacement:
     def streamed_bytes(self) -> int:
         return self.pack_bytes - self.resident_bytes
 
+    @property
+    def speed_percent(self) -> int:
+        """About how fast it answers, of the speed with every expert in memory."""
+
+        for (few, slow), (many, fast) in zip(_NANO_SPEED, _NANO_SPEED[1:]):
+            if self.slots <= many:
+                return 5 * round((slow + (fast - slow) * (self.slots - few) / (many - few)) / 5)
+        return 100
+
     def describe(self) -> str:
         if self.mode == "refuse":
             return (
@@ -717,7 +729,7 @@ class NanoPlacement:
             return (
                 f"This model is larger than this Mac's memory. {self.slots} of {self.experts} experts "
                 "per layer stay in memory and the rest are read from the SSD as they are needed: "
-                "the same answers, more slowly"
+                f"the same answers, at about {self.speed_percent}% of full speed"
             )
         return "The whole model fits in memory"
 

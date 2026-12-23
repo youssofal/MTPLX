@@ -1999,7 +1999,7 @@
 "Reconnecting (retry %lld of %lld)…" = "正在重新连接（第 %lld 次重试，共 %lld 次）…";
 "%@ (automatic retries used: %lld)" = "%@（已用自动重试次数：%lld）";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "可在这台 Mac 上运行，但长对话的余量很小。%.0f GB 或更多会比较宽裕。";
-"Runs on this Mac by reading part of the model from the SSD, so answers come more slowly. %.0f GB holds all of it." = "可在这台 Mac 上运行：部分模型从 SSD 读取，因此回答会慢一些。%.0f GB 内存可容纳整个模型。";
+"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "可在这台 Mac 上以全速的约 %lld%% 运行，部分模型从 SSD 读取。%.0f GB 内存可容纳整个模型。";
 "Runs with part of the model on the SSD" = "运行时部分模型留在 SSD 上";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "加载需要 %.0f GB 内存，宽裕运行需要 %.0f GB。";
 "Faster drafter" = "更快的起草器";

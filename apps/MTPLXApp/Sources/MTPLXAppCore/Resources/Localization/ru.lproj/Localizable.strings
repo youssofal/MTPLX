@@ -1999,7 +1999,7 @@
 "Reconnecting (retry %lld of %lld)…" = "Переподключение (попытка %lld из %lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (автоматических повторов использовано: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Работает на этом Mac, но запаса для длинных диалогов мало. Комфортно от %.0f ГБ.";
-"Runs on this Mac by reading part of the model from the SSD, so answers come more slowly. %.0f GB holds all of it." = "Работает на этом Mac, читая часть модели с SSD, поэтому ответы приходят медленнее. %.0f ГБ вмещают её целиком.";
+"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "Работает на этом Mac примерно на %lld%% полной скорости, читая часть модели с SSD. %.0f ГБ вмещают её целиком.";
 "Runs with part of the model on the SSD" = "Работает, оставляя часть модели на SSD";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Для загрузки нужно %.0f ГБ памяти, для комфортной работы %.0f ГБ.";
 "Faster drafter" = "Ускоренный драфтер";

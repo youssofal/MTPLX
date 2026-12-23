@@ -46,8 +46,9 @@ public enum ModelFeasibilityVerdict: Equatable, Sendable {
     /// Will run but with little headroom for KV growth at long
     /// contexts; the model card shows an amber border + warning.
     case tightFit
-    /// Runs with part of the model on the SSD: the same answers, more slowly.
-    case streamsFromSSD
+    /// Runs with part of the model on the SSD: the same answers, at about
+    /// this share of the speed it has with all of it in memory.
+    case streamsFromSSD(speedPercent: Int)
     /// Not enough unified memory to load the model safely. Card is
     /// disabled with the required RAM in the message.
     case insufficientMemory(needsGiB: Double)
@@ -99,8 +100,8 @@ public struct ModelFeasibility: Sendable {
             return nil
         case .tightFit:
             return tr("Runs on this Mac with little room for long chats. %.0f GB or more is comfortable.", comfortableGiB)
-        case .streamsFromSSD:
-            return tr("Runs on this Mac by reading part of the model from the SSD, so answers come more slowly. %.0f GB holds all of it.", comfortableGiB)
+        case .streamsFromSSD(let percent):
+            return tr("Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it.", percent, comfortableGiB)
         case .insufficientMemory:
             return tr("Needs %.0f GB of memory to load and %.0f GB to run comfortably.", memory.minimum, comfortableGiB)
         case .insufficientDisk(let needs):
@@ -136,8 +137,9 @@ public struct ModelFeasibility: Sendable {
         if ramGiB < memory.minimum {
             return .insufficientMemory(needsGiB: model.streamedMemoryGiB == nil ? memory.comfortable : memory.minimum)
         }
-        if model.streamedMemoryGiB?.contains(ramGiB) == true {
-            return .streamsFromSSD
+        if model.streamedMemoryGiB?.contains(ramGiB) == true,
+           let percent = model.streamedSpeed?.filter({ Double($0.key) <= ramGiB }).max(by: { $0.key < $1.key })?.value {
+            return .streamsFromSSD(speedPercent: percent)
         }
         // The whole pack is in memory from here on.
         return ramGiB < (model.ssdResidentMemoryGiB ?? model.peakMemoryGiB) * Self.memorySafetyFactor ? .tightFit : .recommended

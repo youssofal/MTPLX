@@ -45,19 +45,22 @@ def test_the_catalog_and_the_engine_agree_on_every_mac(tier):
     rows = [m for m in NEMOCHONK_CATALOG if m.id.startswith(f"mistral5-nano-{tier}")]
     assert len(rows) == 2
     for gib in MACS:
-        mode = nano_placement(CONFIG, PACKS[tier], total_ram_bytes=gib * GIB).mode
+        placement = nano_placement(CONFIG, PACKS[tier], total_ram_bytes=gib * GIB)
         for row in rows:
             verdict = evaluate_feasibility(row, chip_tier="modern", ram_gib=gib)
             said = {"insufficient_memory": "refuse", "streams_from_ssd": "stream"}.get(verdict.verdict, "memory")
-            assert said == mode, (row.id, gib, verdict)
+            assert said == placement.mode, (row.id, gib, verdict)
+            if said == "stream":
+                assert verdict.speed_percent == placement.speed_percent, (row.id, gib)
+                assert f"about {verdict.speed_percent}% of full speed" in placement.describe()
 
 
-def test_the_app_states_the_same_sizes():
+def test_the_app_states_the_same_sizes_and_speeds():
     swift = (Path(__file__).parents[1] / "apps/MTPLXApp/Sources/MTPLXAppCore/Models/MTPLXModelOption.swift").read_text()
     for row in NEMOCHONK_CATALOG:
         block = swift[swift.index(f'id: "{row.id}",') :]
-        low, high = re.search(r"streamedMemoryGiB: (\d+)\.\.<(\d+)", block).groups()
-        assert (int(low), int(high)) == row.streamed_ram_gib, row.id
+        stated = re.search(r"streamedSpeed: \[([^\]]+)\]", block)[1]
+        assert tuple(tuple(map(int, pair.split(":"))) for pair in stated.split(",")) == row.streamed_speed, row.id
 
 
 def test_a_mac_that_holds_the_pack_is_left_alone():
@@ -151,6 +154,24 @@ def test_streamed_experts_give_the_resident_bits(tmp_path, rows, dtype):
 
 @needs_engine
 @pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
+def test_a_pass_never_overwrites_the_experts_of_one_still_to_run(tmp_path):
+    """Passes built one after another and evaluated last to first."""
+
+    shards, dtype = _pack(tmp_path), mx.bfloat16
+    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), 16, uncached=False)
+    whole, layer, norm = _resident(shards, 3, 64), stream.layer(3), mx.ones((32,), dtype=dtype)
+    want, got = [], []
+    for rows in (3, 3, 1, 200, 3, 2, 33, 3, 3):
+        z = mx.random.normal((rows, 32)).astype(dtype)
+        ids, weights = moe.moe_router_topk(mx.random.normal((rows, 64)), top_k=4)
+        want.append(moe.moe_mxfp4_latent_forward(z, *whole, ids, weights, norm))
+        got.append(layer.finish(z, layer.begin((ids, weights)), norm, eps=1e-5, clamp_scale=16.0, output_signs=None, after=()))
+    for a, b in reversed(list(zip(want, got))):
+        assert mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)), a.shape
+
+
+@needs_engine
+@pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
 @pytest.mark.parametrize("rows", [1, 3])
 def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
     """Two layers, each asking while other work runs, recorded once and replayed on new picks."""
@@ -219,3 +240,14 @@ def test_a_mac_too_small_is_refused_before_any_weight_is_read(tmp_path, monkeypa
         expert_stream.slots_for_this_mac(CONFIG, [shard])
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "48G")
     assert 128 <= expert_stream.slots_for_this_mac(CONFIG, [shard]) < 512
+
+
+def test_start_and_serve_refuse_before_the_download(monkeypatch):
+    from mtplx.commands.public import _require_memory_to_run
+
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
+    _require_memory_to_run("Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed")
+    with pytest.raises(ModelTooLargeError, match="48 GB of memory or more, so it was not downloaded"):
+        _require_memory_to_run("Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality")
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "8G")
+    _require_memory_to_run("Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed")  # not this rule's to refuse

@@ -1999,7 +1999,7 @@
 "Reconnecting (retry %lld of %lld)…" = "Yeniden bağlanılıyor (yeniden deneme %lld / %lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (kullanılan otomatik yeniden deneme: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Bu Mac'te çalışır ama uzun sohbetler için az yer kalır. %.0f GB veya üzeri rahattır.";
-"Runs on this Mac by reading part of the model from the SSD, so answers come more slowly. %.0f GB holds all of it." = "Modelin bir kısmını SSD'den okuyarak bu Mac'te çalışır, bu yüzden yanıtlar daha yavaş gelir. %.0f GB tamamını sığdırır.";
+"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "Bu Mac'te tam hızın yaklaşık %%%lld kadarıyla çalışır, modelin bir kısmını SSD'den okur. %.0f GB tamamını sığdırır.";
 "Runs with part of the model on the SSD" = "Modelin bir kısmı SSD'deyken çalışır";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Yüklenmek için %.0f GB, rahat çalışmak için %.0f GB bellek gerekir.";
 "Faster drafter" = "Daha hızlı taslakçı";

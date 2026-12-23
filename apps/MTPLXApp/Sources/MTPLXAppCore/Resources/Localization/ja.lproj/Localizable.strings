@@ -1999,7 +1999,7 @@
 "Reconnecting (retry %lld of %lld)…" = "再接続中（再試行 %lld/%lld）…";
 "%@ (automatic retries used: %lld)" = "%@（自動再試行の使用回数: %lld）";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "このMacで動作しますが、長いチャットには余裕がほとんどありません。%.0f GB以上あると快適です。";
-"Runs on this Mac by reading part of the model from the SSD, so answers come more slowly. %.0f GB holds all of it." = "モデルの一部をSSDから読み込みながらこのMacで動作するため、回答は遅くなります。%.0f GBあればすべてメモリに収まります。";
+"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "モデルの一部をSSDから読み込みながら、このMacでは本来の約%lld%%の速度で動作します。%.0f GBあればすべてメモリに収まります。";
 "Runs with part of the model on the SSD" = "モデルの一部をSSDに置いて動作します";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "読み込みに%.0f GB、快適に動かすには%.0f GBのメモリが必要です。";
 "Faster drafter" = "高速ドラフター";

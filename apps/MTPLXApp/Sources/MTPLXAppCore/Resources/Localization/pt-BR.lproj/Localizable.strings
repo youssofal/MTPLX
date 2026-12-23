@@ -1999,7 +1999,7 @@
 "Reconnecting (retry %lld of %lld)…" = "Reconectando (tentativa %lld de %lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (novas tentativas automáticas usadas: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Roda neste Mac com pouca folga para conversas longas. Com %.0f GB ou mais fica confortável.";
-"Runs on this Mac by reading part of the model from the SSD, so answers come more slowly. %.0f GB holds all of it." = "Roda neste Mac lendo parte do modelo do SSD, então as respostas chegam mais devagar. Com %.0f GB ele cabe inteiro.";
+"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "Roda neste Mac a cerca de %lld%% da velocidade total, lendo parte do modelo do SSD. Com %.0f GB ele cabe inteiro.";
 "Runs with part of the model on the SSD" = "Roda com parte do modelo no SSD";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Requer %.0f GB de memória para carregar e %.0f GB para rodar com folga.";
 "Faster drafter" = "Rascunhador mais rápido";
