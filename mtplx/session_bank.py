@@ -2560,6 +2560,14 @@ def _entry_pinned_priority(
     return (is_preamble, False)
 
 
+@dataclass(eq=False)
+class HistoryRows:
+    """The buffers the attention rows of a chat live in, shared by every state
+    of that chat the bank holds (``SessionBank._hold_rows_once``)."""
+
+    nbytes: int
+
+
 @dataclass
 class SessionBankEntry:
     token_ids: tuple[int, ...]
@@ -2590,6 +2598,18 @@ class SessionBankEntry:
     # ``held_nbytes`` adds them up; every budget and guard reads that.
     lease_pinned_nbytes: int = 0
     lease_aux_nbytes: int = 0
+    # Attention rows only grow at the end, so the older states of a chat read
+    # theirs from the buffers of its longest one (``_hold_rows_once``).
+    # ``attention_layers`` are the cache layers that hold such rows, ``rows``
+    # the buffers, ``rows_nbytes`` what this state alone would need of them.
+    # ``at_rest`` marks a lease nobody writes into before a restore takes it.
+    # ``shared_nbytes`` is the part of this entry's size that a newer state of
+    # the chat holds too and is charged for (``_charge_shared_once``).
+    attention_layers: tuple[int, ...] = ()
+    rows: HistoryRows | None = None
+    rows_nbytes: int = 0
+    at_rest: bool = False
+    shared_nbytes: int = 0
     # One-copy leases (mtplx/one_copy.py): the attention offset of the leased
     # trunk cache and the draft history's offset when the lease was taken.
     # The cache may run past them afterwards (a prompt lease while its answer
@@ -2719,16 +2739,19 @@ class SessionBankEntry:
         live cache it pins until a restore takes the reference, and what it
         owns outright after that. The refused snapshot's size is the floor for
         a live lease whose cache objects cannot report their allocation.
+        What several states of one chat hold together counts once.
         """
 
         if not self.live_ref_only:
-            return int(self.nbytes)
-        if self.cache_ref is None:
-            return int(self.lease_aux_nbytes)
-        return max(
-            int(self.lease_pinned_nbytes) + int(self.lease_aux_nbytes),
-            int(self.oversized_nbytes),
-        )
+            held = int(self.nbytes)
+        elif self.cache_ref is None:
+            held = int(self.lease_aux_nbytes)
+        else:
+            held = max(
+                int(self.lease_pinned_nbytes) + int(self.lease_aux_nbytes),
+                int(self.oversized_nbytes),
+            )
+        return max(0, held - int(self.shared_nbytes))
 
     def release_live_refs(self) -> None:
         """Drop the references to the live caches (eviction, clear).
@@ -2821,6 +2844,95 @@ class SessionBankEntry:
             ):
                 best = (boundary, snapshot, hidden)
         return best
+
+
+# What must agree for one entry's state to stand in for another's.
+_entry_identity = operator.attrgetter(
+    "model_path",
+    "mtp_enabled",
+    "hidden_variant",
+    "template_hash",
+    "policy_fingerprint",
+    "trunk_fingerprint",
+    "bank_schema_version",
+    "execution_profile_digest",
+    "kv_layout",
+    "compute_mode",
+    "mtp_history_policy",
+    "draft_head_identity",
+)
+
+
+def _attention_layers(cache: Sequence[Any] | None) -> tuple[int, ...]:
+    return tuple(
+        index
+        for index, layer in enumerate(cache or ())
+        if layer is not None and _is_trimmable(layer)
+    )
+
+
+def _attention_states(entry: SessionBankEntry) -> tuple[list[Any], list[Any]]:
+    """The states of an entry's attention layers and of its draft history."""
+
+    if entry.live_ref_only:
+        trunk = [entry.cache_ref[index].state for index in entry.attention_layers]
+        if entry.mtp_history_cache_ref is not None:
+            return trunk, [layer.state for layer in entry.mtp_history_cache_ref]
+    else:
+        trunk = [entry.cache_snapshot.states[index] for index in entry.attention_layers]
+    draft = entry.mtp_history_snapshot
+    return trunk, list(getattr(draft, "states", None) or ())
+
+
+def _first_rows(longer: Any, shorter: Any, long_rows: int, short_rows: int) -> Any | None:
+    """``shorter`` as views of the first rows of ``longer``, or None.
+
+    Both are the state of the same attention layer. The first leaf must hold
+    one row per token from the start of the chat, so a sliding window never
+    qualifies, and nothing but the row count may differ.
+    """
+
+    if type(longer) is not type(shorter) or not isinstance(shorter, (tuple, list)):
+        return None
+    if not shorter or len(longer) != len(shorter):
+        return None
+    views: list[Any] = []
+    for position, (source, leaf) in enumerate(zip(longer, shorter)):
+        if leaf is None and position > 0:
+            views.append(None)
+            continue
+        if not isinstance(leaf, mx.array) or not isinstance(source, mx.array):
+            return None
+        if source.ndim != leaf.ndim or source.dtype != leaf.dtype:
+            return None
+        grown = [
+            axis for axis in range(leaf.ndim) if source.shape[axis] != leaf.shape[axis]
+        ]
+        if len(grown) > 1 or (position == 0 and not grown):
+            return None
+        if not grown:
+            views.append(source[...])
+            continue
+        axis = grown[0]
+        rows = int(leaf.shape[axis])
+        if int(source.shape[axis]) < rows:
+            return None
+        if position == 0 and (int(source.shape[axis]), rows) != (long_rows, short_rows):
+            return None
+        views.append(source[(slice(None),) * axis + (slice(0, rows),)])
+    return type(shorter)(views)
+
+
+def _point_layers_at(layers: Sequence[Any], states: Sequence[Any]) -> None:
+    """Give live cache layers other buffers with the same rows."""
+
+    for layer, state in zip(layers, states):
+        positions = getattr(layer, "position_ids", None)
+        table_end = getattr(layer, "_vision_table_end", 0)
+        layer.state = state
+        if positions is not None:
+            # A picture's positions are not part of the state.
+            layer.position_ids, layer._vision_table_end = positions, table_end
 
 
 def _empty_cache_snapshot(cache: list[Any] | None) -> CacheSnapshot:
@@ -3946,6 +4058,7 @@ class SessionBank:
         lease_mtp_offset: int | None = None,
         resumed_at: int | None = None,
         boundary_logits: tuple[int, Any] | None = None,
+        at_rest: bool = False,
     ) -> SessionBankEntry | None:
         raw_policy_fp = policy_fingerprint
         resolved_write_layout = self._effective_write_kv_layout(
@@ -3990,6 +4103,8 @@ class SessionBank:
         # lease_kv_offset / lease_mtp_offset: where the entry's own tokens end
         # in a leased cache that already ran past them (return_lease); by
         # default, where the cache is now.
+        # at_rest: nobody writes into ``cache`` before a restore takes it (a
+        # finished answer of the group lane, whose next turn copies).
         # resumed_at: where the prefill behind this entry resumed a stored
         # conversation. A checkpoint there is kept ahead of the grid: it is
         # where the next turn resumes when this one's message is replaced.
@@ -4013,6 +4128,7 @@ class SessionBank:
         cache_has_recurrent = any(not _is_trimmable(entry) for entry in (cache or []))
         cache_restore_floor = _cache_restore_floor(cache)
         cache_window_nbytes = _cache_window_nbytes(cache)
+        attention_layers = _attention_layers(cache)
         normalized_boundaries = sorted(
             (
                 (int(r[0]), r[1], r[2] if len(r) > 2 else None)
@@ -4445,6 +4561,11 @@ class SessionBank:
                 or (not cache_has_recurrent and p <= len(tokens))
             }
             lease_rotatable -= lease_pinned
+            lease_rows_nbytes = (
+                _live_cache_nbytes([cache[index] for index in attention_layers])
+                + _live_cache_nbytes(mtp_history_cache_ref)
+                + _tree_nbytes(kept_mtp_history)
+            )
             entry = SessionBankEntry(
                 token_ids=tokens,
                 token_hash=token_prefix_hash(tokens),
@@ -4502,6 +4623,10 @@ class SessionBank:
                 lease_mtp_offset=recorded_mtp_offset,
                 lease_kv_offset_is_tensor=recorded_kv_is_tensor,
                 lease_mtp_offset_is_tensor=recorded_mtp_is_tensor,
+                attention_layers=attention_layers,
+                rows=HistoryRows(lease_rows_nbytes),
+                rows_nbytes=lease_rows_nbytes,
+                at_rest=bool(at_rest),
             )
             # Record the fallback before any evictions caused by this insertion.
             if reason != "one_copy_lease":
@@ -4735,6 +4860,9 @@ class SessionBank:
             or (not cache_has_recurrent and p <= len(tokens))
         }
         final_rotatable -= final_pinned
+        rows_nbytes = _tree_nbytes(mtp_history_snapshot) + _tree_nbytes(
+            [snapshot.states[index] for index in attention_layers]
+        )
         entry = SessionBankEntry(
             token_ids=tokens,
             token_hash=token_prefix_hash(tokens),
@@ -4779,6 +4907,10 @@ class SessionBank:
             gdn_boundary_loader=(
                 inherited_loader if not normalized_boundaries else None
             ),
+            attention_layers=attention_layers,
+            rows=HistoryRows(rows_nbytes),
+            rows_nbytes=rows_nbytes,
+            at_rest=True,
         )
         if timing_out is not None:
             timing_out["entry_build_s"] = time.perf_counter() - trunk_snapshot_done
@@ -9216,6 +9348,58 @@ class SessionBank:
                 continue
             if other.cache_ref is cache:
                 other.release_live_refs()
+        # The taker writes its next rows into these buffers in place, and a
+        # second reader would turn that write into a copy of the whole chat.
+        # The older states leave their recurrent state and logits with the
+        # taken one, which hands them to the prefill as its checkpoints.
+        readers = [
+            other
+            for other in list(self._entries.values())
+            if other is not keep and other.rows is not None and other.rows is keep.rows
+        ]
+        if keep.live_ref_only and all(
+            other.prefix_len < keep.prefix_len
+            and not self._is_donor_held(other.token_ids)
+            for other in readers
+        ):
+            for other in readers:
+                self._leave_checkpoint(other, keep)
+                keep_logits = self._transfer_superseded_state(keep, other)
+                self._evict_entry(
+                    other, reason="rows_taken_by_next_turn", keep_logits=keep_logits
+                )
+        self._charge_shared_once(keep.session_id)
+
+    @staticmethod
+    def _leave_checkpoint(entry: SessionBankEntry, keep: SessionBankEntry) -> None:
+        """Give ``keep`` the recurrent state at the end of an older state of its chat."""
+
+        position = entry.prefix_len
+        if not entry.has_recurrent or any(
+            int(record[0]) == position for record in keep.gdn_boundaries
+        ):
+            return
+        if entry.live_ref_only:
+            if entry.cache_ref is None:
+                return
+            snapshot = snapshot_untrimmable_cache(entry.cache_ref)
+        else:
+            attention = set(entry.attention_layers)
+            snapshot = CacheSnapshot(
+                states=tuple(
+                    None if index in attention else state
+                    for index, state in enumerate(entry.cache_snapshot.states)
+                ),
+                meta_states=tuple(
+                    None if index in attention else state
+                    for index, state in enumerate(entry.cache_snapshot.meta_states)
+                ),
+            )
+        record = (position, snapshot, entry.hidden)
+        keep.gdn_boundaries = sorted(
+            [*keep.gdn_boundaries, record], key=lambda item: int(item[0])
+        )
+        keep.lease_aux_nbytes += _snapshot_nbytes(snapshot) + _tree_nbytes(entry.hidden)
 
     def return_lease(
         self,
@@ -9356,20 +9540,7 @@ class SessionBank:
             or container.token_ids[: victim.prefix_len] != victim.token_ids
         ):
             return False
-        if (
-            victim.model_path != container.model_path
-            or bool(victim.mtp_enabled) != bool(container.mtp_enabled)
-            or victim.template_hash != container.template_hash
-            or victim.policy_fingerprint != container.policy_fingerprint
-            or victim.trunk_fingerprint != container.trunk_fingerprint
-            or victim.bank_schema_version != container.bank_schema_version
-            or victim.execution_profile_digest != container.execution_profile_digest
-            or victim.kv_layout != container.kv_layout
-            or victim.compute_mode != container.compute_mode
-            or victim.mtp_history_policy != container.mtp_history_policy
-            or victim.draft_head_identity != container.draft_head_identity
-            or victim.hidden_variant != container.hidden_variant
-        ):
+        if _entry_identity(victim) != _entry_identity(container):
             return False
         if int(getattr(container, "restore_floor_tokens", 0) or 0) > victim.prefix_len:
             return False
@@ -9737,6 +9908,8 @@ class SessionBank:
         if not self._release_evicted_entry_payload(entry, keep_logits=keep_logits):
             if not self._persistence_active_for(entry):
                 entry.release_live_refs()
+        entry.shared_nbytes = 0
+        self._charge_shared_once(entry.session_id)
         self.lease_handoffs += 1
 
     def _supersede_contained_prefixes(self, tokens: tuple[int, ...]) -> None:
@@ -9792,17 +9965,7 @@ class SessionBank:
                 if container.live_ref_only
                 else (entry.live_ref_only or entry.cache_ref is None)
             )
-            and entry.model_path == container.model_path
-            and entry.template_hash == container.template_hash
-            and entry.policy_fingerprint == container.policy_fingerprint
-            and entry.trunk_fingerprint == container.trunk_fingerprint
-            and entry.bank_schema_version == container.bank_schema_version
-            and entry.execution_profile_digest == container.execution_profile_digest
-            and entry.kv_layout == container.kv_layout
-            and entry.compute_mode == container.compute_mode
-            and entry.mtp_history_policy == container.mtp_history_policy
-            and entry.draft_head_identity == container.draft_head_identity
-            and entry.hidden_variant == container.hidden_variant
+            and _entry_identity(entry) == _entry_identity(container)
         ]
         freed_live_ref_bytes = 0
         for entry in victims:
@@ -9859,7 +10022,147 @@ class SessionBank:
         self._enforce_session_entry_retention(
             entry.session_id, protected_tokens=tokens
         )
+        self._hold_rows_once(entry)
+        self._charge_shared_once(entry.session_id)
         self._evict_if_needed(protected_tokens=tokens)
+
+    def _hold_rows_once(self, newest: SessionBankEntry) -> None:
+        """Let every state of ``newest``'s chat read its rows from one buffer.
+
+        With several agents each turn left two states behind, the prompt's
+        snapshot and the answer's lease, each with buffers of its own, and the
+        three newest of either kind stay: one 23,487-token chat was held six
+        times (23 December 2026). The states differ in what is small, the
+        recurrent state, logits and hidden; the rows of a shorter one are the
+        first rows of a longer one. They become views of the longest state's
+        buffers here and the old buffers go. Every entry keeps its key and its
+        checkpoints and serves the restores it served before.
+
+        A lease that is still being written, or that its chat will write into
+        in place, is never read by others this way: MLX and the compiled steps
+        copy a buffer that somebody else holds before they write.
+        """
+
+        session_id = newest.session_id
+        if not session_id or self._entries.get(newest.token_ids) is not newest:
+            return
+        chat = sorted(
+            (
+                entry
+                for entry in list(self._entries.values())
+                if entry.session_id == session_id
+                and entry.attention_layers == newest.attention_layers
+                and entry.rows is not None
+                and (not entry.live_ref_only or entry.cache_ref is not None)
+                and entry.cache_snapshot_prefix_len is None
+                and _entry_identity(entry) == _entry_identity(newest)
+            ),
+            key=lambda entry: entry.prefix_len,
+            reverse=True,
+        )
+        width = newest.prefix_len
+        head = next(
+            (
+                entry
+                for entry in chat
+                if entry.at_rest and entry.token_ids[:width] == newest.token_ids
+            ),
+            None,
+        )
+        if head is None or not head.attention_layers:
+            return
+        head_rows, head_draft = _attention_states(head)
+        same_history = {id(head.rows)}
+        for entry in chat:
+            size = entry.prefix_len
+            if entry is head or size >= head.prefix_len or entry.rows is head.rows:
+                continue
+            # Two states on one buffer are prefixes of one history, so the
+            # longer one's comparison answers for the shorter.
+            if id(entry.rows) not in same_history:
+                if head.token_ids[:size] != entry.token_ids:
+                    continue
+                same_history.add(id(entry.rows))
+            if entry.live_ref_only and (
+                _kv_lease_advance_strict(entry) != 0
+                or _mtp_lease_advance_strict(entry) != 0
+                or any(
+                    getattr(entry.cache_ref[index], "_spec_stack", None)
+                    for index in entry.attention_layers
+                )
+            ):
+                continue
+            own_rows, own_draft = _attention_states(entry)
+            rows = [
+                _first_rows(longer, shorter, head.prefix_len, size)
+                for longer, shorter in zip(head_rows, own_rows)
+            ]
+            if any(state is None for state in rows):
+                continue
+            draft = [
+                _first_rows(longer, shorter, head.prefix_len - 1, size - 1)
+                for longer, shorter in zip(head_draft, own_draft)
+            ]
+            if len(draft) != len(own_draft) or any(state is None for state in draft):
+                draft = []  # a draft history that restarted keeps its own rows
+            self._read_rows_from(entry, head, rows, draft)
+
+    @staticmethod
+    def _read_rows_from(
+        entry: SessionBankEntry,
+        head: SessionBankEntry,
+        rows: list[Any],
+        draft: list[Any],
+    ) -> None:
+        shared_nbytes = _tree_nbytes(rows) + _tree_nbytes(draft)
+        if draft and entry.live_ref_only and entry.mtp_history_cache_ref is not None:
+            _point_layers_at(entry.mtp_history_cache_ref, draft)
+        elif draft:
+            entry.mtp_history_snapshot = replace(
+                entry.mtp_history_snapshot, states=tuple(draft)
+            )
+        if entry.live_ref_only:
+            _point_layers_at(
+                [entry.cache_ref[index] for index in entry.attention_layers], rows
+            )
+            entry.lease_pinned_nbytes = _live_cache_nbytes(
+                entry.cache_ref
+            ) + _live_cache_nbytes(entry.mtp_history_cache_ref)
+        else:
+            states = list(entry.cache_snapshot.states)
+            for index, state in zip(entry.attention_layers, rows):
+                states[index] = state
+            entry.cache_snapshot = replace(entry.cache_snapshot, states=tuple(states))
+            # A live reference beside the snapshot is the old buffers.
+            entry.release_live_refs()
+        entry.rows, entry.rows_nbytes = head.rows, shared_nbytes
+
+    def _charge_shared_once(self, session_id: str | None) -> None:
+        """Charge what the states of one chat hold together to the newest of
+        them: its buffers of attention rows and the recurrent checkpoints a
+        turn inherits from the one before."""
+
+        if not session_id:
+            return
+        charged: set[int] = set()
+        for entry in reversed(list(self._entries.values())):
+            if entry.session_id != session_id:
+                continue
+            shared = 0
+            if entry.rows is not None and (
+                not entry.live_ref_only or entry.cache_ref is not None
+            ):
+                if id(entry.rows) in charged:
+                    shared += int(entry.rows_nbytes)
+                else:
+                    charged.add(id(entry.rows))
+                    shared -= max(0, int(entry.rows.nbytes) - int(entry.rows_nbytes))
+            for record in entry.gdn_boundaries or ():
+                if id(record[1]) in charged:
+                    shared += _snapshot_nbytes(record[1])
+                else:
+                    charged.add(id(record[1]))
+            entry.shared_nbytes = shared
 
     def _enforce_session_entry_retention(
         self, session_id: str | None, *, protected_tokens: tuple[int, ...]
@@ -12480,6 +12783,8 @@ class SessionBank:
                 cancel_error = exc
         if cancel_error is None:
             self._release_evicted_entry_payload(entry, keep_logits=keep_logits)
+        entry.shared_nbytes = 0
+        self._charge_shared_once(entry.session_id)
         record = {
             "reason": reason,
             "session_id": entry.session_id,

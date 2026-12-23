@@ -51789,10 +51789,13 @@ def _store_generation_final_history_snapshot(
             draft_head_identity=state.draft_head_identity,
             policy_fingerprint=policy_fingerprint,
             snapshot_epoch=len(token_ids),
+            # A group row's cache is extracted for this commit alone: nobody writes into it.
+            at_rest=getattr(final_state, "captured_physical_offset", None) is not None,
             **bank_values,
             **bank_metadata,
         )
         for _opt_kw in (
+            "at_rest",
             "boundary_logits",
             "boundary_aux_state",
             "pinned_boundaries",
