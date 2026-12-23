@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -278,6 +280,13 @@ def test_side_requests_and_helpers_leave_the_conversation_alone(served, labels):
     assert _new_tokens(prompts[0], prompts[-1]) < 500
 
 
+def _too_long(message: str) -> tuple[int, int] | None:
+    """What Claude Code 2.1.355 reads from a refusal: the size, and how much would fit.
+    It leaves out the difference and compacts the rest."""
+    found = re.search(r"^prompt is too long\W{0,3}(\d+)\s*tokens?\s*>\s*(\d+)", message)
+    return (int(found[1]), int(found[2])) if found else None
+
+
 def _refusal(**memory) -> HTTPException:
     return HTTPException(
         status_code=507,
@@ -292,6 +301,7 @@ def _refusal(**memory) -> HTTPException:
         ({"retry_when": "not_without_a_shorter_prompt", "prompt_tokens": 212_345}, 400),
         ({"retry_when": "never_at_this_limit", "prompt_tokens": 212_345}, 400),
         ({"action": "answer_room", "prompt_tokens": 212_345}, 400),
+        ({"retry_when": "never_at_this_limit", "prompt_tokens": 212_345, "prompt_tokens_that_fit": None}, 400),
         ({"retry_when": "after_in_flight_requests_finish", "prompt_tokens": 212_345}, 507),
         ({"retry_when": "after_other_apps_free_memory", "prompt_tokens": 212_345}, 507),
     ],
@@ -300,7 +310,7 @@ def test_a_conversation_the_mac_cannot_hold_asks_claude_code_to_compact(served, 
     client, *_ = served
 
     def refuse(*_args, **_kwargs):
-        raise _refusal(**memory)
+        raise _refusal(**{"prompt_tokens_that_fit": 180_000, **memory})
 
     monkeypatch.setattr(oa, "_reject_memory_short_before_stream", refuse)
     window = ClaudeCode(client)
@@ -313,6 +323,8 @@ def test_a_conversation_the_mac_cannot_hold_asks_claude_code_to_compact(served, 
     assert "insufficient memory: 3.1 GiB over." in error["message"]
     # The words Claude Code answers by compacting and carrying on.
     assert error["message"].startswith("prompt is too long: 212345 tokens") is (status == 400)
+    if status == 400 and "prompt_tokens_that_fit" not in memory:
+        assert _too_long(error["message"]) == (212_345, 180_000)
 
 
 @pytest.mark.parametrize(
@@ -325,8 +337,10 @@ def test_a_chat_too_long_for_the_group_asks_claude_code_to_compact_too(served, m
     client, *_ = served
     refusal = V3AdmissionRefusalError(reason, {"required_bytes": 9 << 30, "remaining_budget_bytes": 8 << 30})
 
-    def refuse(*_args, **_kwargs):
-        raise oa._group_admission_refusal(refusal, 212_345)
+    def refuse(state, *_args, **_kwargs):
+        # 32 KiB a token: one GiB too much is 32,768 tokens too many.
+        state.memory_plan = SimpleNamespace(kv_bytes_per_token=32 << 10)
+        raise oa._group_admission_refusal(state, refusal, 212_345)
 
     monkeypatch.setattr(oa, "_run_generation_dispatched", refuse)
     window = ClaudeCode(client)
@@ -337,7 +351,7 @@ def test_a_chat_too_long_for_the_group_asks_claude_code_to_compact_too(served, m
     assert response.status_code == status
     message = response.json()["error"]["message"]
     assert "needs 9.0 GiB" in message and "{" not in message
-    assert message.startswith("prompt is too long: 212345 tokens") is (status == 400)
+    assert _too_long(message) == ((212_345, 212_345 - 32_768) if status == 400 else None)
 
 
 def _held(monkeypatch, seconds: float) -> None:

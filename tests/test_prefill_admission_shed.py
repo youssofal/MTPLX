@@ -859,6 +859,16 @@ class TestRefusalPastTheLimit:
         assert receipt["refusal_reason"] == "projected_over_limit_after_reclamation"
         assert receipt["projected_bytes_after"] > LIMIT
 
+    def test_the_length_it_names_is_let_in_and_a_longer_one_is_not(self, monkeypatch):
+        # Claude Code cuts a conversation down to this length before it compacts it.
+        active = LIMIT + GIB - 60_000 * self._per_token() - self._transients()
+        _pin_live_stats(monkeypatch, active=active, cache=0)
+        receipt = _shed(_state(), list(range(60_000)), _Bank([]), "pi")
+        fits = srv._prefill_admission_refusal(_state(), receipt).detail["memory"]["prompt_tokens_that_fit"]
+        assert 0 < fits < 60_000
+        assert not _shed(_state(), list(range(fits)), _Bank([]), "pi").get("refused")
+        assert _shed(_state(), list(range(fits + 1_000)), _Bank([]), "pi")["refused"]
+
     def test_admits_between_the_warning_line_and_the_limit(self, monkeypatch):
         miss = 40_000
         # Crosses the 0.97 WARNING line by 0.5 GiB but stays 2.4 GiB under the limit.
