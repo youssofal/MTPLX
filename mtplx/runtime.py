@@ -2036,7 +2036,9 @@ def load(
         from .kernels.qwen4_qproduct import install_qwen4_qproduct, qwen4_qproduct_enabled
 
         if qwen4_qproduct_enabled():
-            runtime.qwen4_qproduct_report = install_qwen4_qproduct(runtime.model)
+            # The whole-model comparison that cleared the dense tile for groups ran on 4-bit experts.
+            four_bit = 8 in runtime.qwen4_moe_wide_report["from_rows"]
+            runtime.qwen4_qproduct_report = install_qwen4_qproduct(runtime.model, group_tile=four_bit)
             logger.info("[qwen4-qproduct] %s", runtime.qwen4_qproduct_report)
             refused = (runtime.qwen4_qproduct_report.get("group_tile") or {}).get("refused")
             if refused:

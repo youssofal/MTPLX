@@ -1596,6 +1596,7 @@ def install_qwen4_qproduct(
     include_input_projs: bool = True,
     verify: bool = True,
     nax_gpu: bool | None = None,
+    group_tile: bool = True,
 ) -> dict[str, Any]:
     """Install row-stable multi-row affine qproduct wrappers on eligible Qwen4 projections.
 
@@ -1607,7 +1608,8 @@ def install_qwen4_qproduct(
     ``linear_attn.out_proj``, and (when ``include_input_projs=True``) ``in_proj_fused`` /
     ``qkv_fused`` / ``q_proj`` / ``k_proj`` / ``v_proj``. When ``fenced=True`` (the
     default), modules whose static shape never beats stock ``mx.quantized_matmul`` on
-    this GPU are left completely untouched.
+    this GPU are left completely untouched. ``group_tile`` lets the rounds several
+    streams share use the matrix units (``prove_group_tile``).
     """
     is_enabled = qwen4_qproduct_enabled(enabled)
     nax = _is_nax_gpu(nax_gpu)
@@ -1698,7 +1700,7 @@ def install_qwen4_qproduct(
             else:
                 report["skipped"][reason] = report["skipped"].get(reason, 0) + 1
 
-    if nax:
+    if nax and group_tile:
         report["group_tile"] = prove_group_tile(wrappers)
     return report
 
