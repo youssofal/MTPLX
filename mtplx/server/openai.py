@@ -38514,6 +38514,37 @@ class _Qwen4BatchedExecutionDriver:
 
         return bool(_near_prefix_restore_enabled() and block_prefix_restore_enabled())
 
+    def _ram_restore_plan(
+        self, bank: Any, slot: Any, keys: Sequence[int], *, near_prefix: bool
+    ) -> dict[str, Any] | None:
+        """What a restore of ``keys`` for ``slot`` would take from RAM. None: this bank cannot say."""
+        plan_fn = getattr(bank, "restore_plan", None)
+        if not callable(plan_fn):
+            return None
+        asked = {"near_prefix": near_prefix, "require_mtp_history": False, **self._session_bank_identity(slot)}
+        rt = getattr(self.state, "runtime", None)
+        if rt is not None:
+            asked["model_path"] = str(getattr(rt, "model_path", "") or "")
+            asked["mtp_enabled"] = bool(getattr(rt, "mtp_enabled", True))
+            asked["runtime"] = rt
+        try:
+            return plan_fn(keys, **{k: v for k, v in asked.items() if _callable_accepts_keyword(plan_fn, k)}) or {}
+        except Exception:
+            return {}
+
+    def saved_prefix_tokens(self, slot: Any) -> int:
+        """Tokens of the prompt a restore would find in RAM right now."""
+        from mtplx.batching.v3_scheduler import _slot_cache_bypassed
+
+        if _slot_cache_bypassed(slot.metadata):
+            return 0
+        keys = self._v3_slot_prompt_bank_keys(slot)
+        plan = self._ram_restore_plan(
+            self._resolve_session_bank(slot), slot, keys, near_prefix=self._v3_near_prefix_restore_allowed()
+        )
+        saved = int((plan or {}).get("reuse_tokens") or 0)
+        return 0 if self._v3_boundary_inside_image(keys, saved) else saved
+
     def _resolve_slot_validated_donor_keys(
         self, bank: Any, slot: Any, *, slot_state: Any = None
     ) -> set[tuple[int, ...]]:
@@ -38528,24 +38559,8 @@ class _Qwen4BatchedExecutionDriver:
         identity = self._session_bank_identity(slot)
         sid_str = identity.get("session_id")
         near_allowed = self._v3_near_prefix_restore_allowed()
-        plan_fn = getattr(bank, "restore_plan", None)
-        if callable(plan_fn):
-            plan_kw: dict[str, Any] = {
-                "near_prefix": near_allowed,
-                "require_mtp_history": False,
-                **identity,
-            }
-            if rt is not None:
-                plan_kw["model_path"] = str(getattr(rt, "model_path", "") or "")
-                plan_kw["mtp_enabled"] = bool(getattr(rt, "mtp_enabled", True))
-                plan_kw["runtime"] = rt
-            filtered_kw = {
-                k: v for k, v in plan_kw.items() if _callable_accepts_keyword(plan_fn, k)
-            }
-            try:
-                plan = plan_fn(keys, **filtered_kw) or {}
-            except Exception:
-                plan = {}
+        plan = self._ram_restore_plan(bank, slot, keys, near_prefix=near_allowed)
+        if plan is not None:
             for k in plan.get("keys") or ():
                 donor_keys.add(tuple(int(t) for t in k))
             source = plan.get("source")
@@ -38575,28 +38590,8 @@ class _Qwen4BatchedExecutionDriver:
                 accepted = getattr(session, "committed_token_ids", ()) or ()
                 if len(accepted) > n and tuple(int(t) for t in accepted[:n]) == tuple(keys):
                     accepted_tuple = tuple(int(t) for t in accepted)
-                    if callable(plan_fn):
-                        retry_kw: dict[str, Any] = {
-                            "near_prefix": False,
-                            "require_mtp_history": False,
-                            **identity,
-                        }
-                        if rt is not None:
-                            retry_kw["model_path"] = str(getattr(rt, "model_path", "") or "")
-                            retry_kw["mtp_enabled"] = bool(getattr(rt, "mtp_enabled", True))
-                            retry_kw["runtime"] = rt
-                        filtered_retry = {
-                            k: v
-                            for k, v in retry_kw.items()
-                            if _callable_accepts_keyword(plan_fn, k)
-                        }
-                        try:
-                            retry_src = (plan_fn(accepted_tuple, **filtered_retry) or {}).get("source")
-                        except Exception:
-                            retry_src = None
-                        if retry_src is not None and tuple(getattr(retry_src, "token_ids", ()) or ()) == accepted_tuple:
-                            donor_keys.add(accepted_tuple)
-                    else:
+                    retry = self._ram_restore_plan(bank, slot, accepted_tuple, near_prefix=False)
+                    if retry is None or tuple(getattr(retry.get("source"), "token_ids", ()) or ()) == accepted_tuple:
                         donor_keys.add(accepted_tuple)
         # AR exact boundary retry donor.
         find_ar = getattr(bank, "exact_boundary_ram_candidate", None)
@@ -45909,6 +45904,9 @@ class _ServerV3SchedulerHooks:
             if callable(fn):
                 return bool(fn(slot))
         return False
+
+    def saved_prefix_tokens(self, slot: Any) -> int:
+        return self.qwen4_driver.saved_prefix_tokens(slot) if self.qwen4_driver is not None else 0
 
     def dense_cow_handoff_fits(self, slot: Any) -> bool:
         if self.qwen4_driver is not None:

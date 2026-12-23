@@ -873,6 +873,8 @@ class V3Slot:
     admission_waits: int = 0
     prefill_deficit_tokens: int = 0
     known_uncached_tokens: int | None = None
+    #: What the driver could restore of this prompt when it was admitted.
+    saved_prefix_tokens: int = 0
     warm_followup_hint: bool = False
     prefill_chunks_run: int = 0
     decode_rounds_run: int = 0
@@ -3689,13 +3691,8 @@ class V3ContinuousScheduler:
                     )
 
                     tentative_lease_attached = False
-                    if (
-                        self.config.enable_prefix_coalescing
-                        and slot.prefix_key is not None
-                        and not slot.is_prefix_leader
-                        and slot.cow_view is None
-                        and slot.prefix_matched_tokens == 0
-                    ):
+                    needs_start = self._needs_shared_start_locked(slot)
+                    if needs_start:
                         shared = slot.shared_prefix_tokens if self.config.enable_cow_prefix else 0
                         tail = slot.verify_width + 1 if live_growth else slot.max_tokens
                         private_bytes = (
@@ -3910,9 +3907,8 @@ class V3ContinuousScheduler:
                     # Step 3: Now that physical memory is confirmed, register as prefix LEADER
                     # if this slot carries an uncached coalescing prefix.
                     if (
-                        self.config.enable_prefix_coalescing
+                        needs_start
                         and slot.prefix_key is not None
-                        and not slot.is_prefix_leader
                         and slot.cow_view is None
                         and slot.prefix_matched_tokens == 0
                     ):
@@ -4261,9 +4257,27 @@ class V3ContinuousScheduler:
                     max(float(slot.metadata.get("v3_max_prefill_stall_s", 0.0) or 0.0), dt), 6
                 )
 
+    def _needs_shared_start_locked(self, slot: V3Slot) -> bool:
+        """Whether ``slot`` waits for the reader of the start it shares with others, or becomes that reader.
+
+        A prompt with that start saved does neither: it has nothing to gain, and it would wait
+        for all the other one has left to read.
+        """
+        if (
+            not self.config.enable_prefix_coalescing
+            or slot.prefix_key is None
+            or slot.is_prefix_leader
+            or slot.cow_view is not None
+            or slot.prefix_matched_tokens
+        ):
+            return False
+        ask = getattr(self.hooks, "saved_prefix_tokens", None)
+        slot.saved_prefix_tokens = int(ask(slot)) if callable(ask) else 0
+        return slot.saved_prefix_tokens < slot.shared_prefix_tokens
+
     def _resolve_prefill_hints_locked(self, slot: V3Slot) -> None:
         """Resolve once-at-admission uncached-tail and warm-followup hints from existing metadata."""
-        matched = int(slot.prompt_tokens_done)
+        matched = max(int(slot.prompt_tokens_done), min(slot.prompt_len, slot.saved_prefix_tokens))
         coalesced = slot.metadata.get("_coalesced_prefix_tokens")
         if isinstance(coalesced, int) and not isinstance(coalesced, bool) and coalesced > matched:
             matched = min(slot.prompt_len, coalesced)
