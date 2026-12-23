@@ -203,8 +203,6 @@ enum SmallJSONMemo {
     private static let mostFiles = 512
     private static let lock = NSLock()
     nonisolated(unsafe) private static var entries: [String: Entry] = [:]
-    /// What another build of the app remembered: good for a guess only.
-    nonisolated(unsafe) private static var earlier: [String: Entry] = [:]
 
     static func object(at path: String, read: (String) -> [String: Any]?) -> [String: Any]? {
         var info = stat()
