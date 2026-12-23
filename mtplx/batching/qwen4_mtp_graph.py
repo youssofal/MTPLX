@@ -15,6 +15,7 @@ from ..float32_operand import float32_operand
 from ..kernels import gdn_batched_commit as gdn_commit
 from ..kernels import qsa_pooled_row
 from ..kernels.launch_cuts import traced_body
+from ..kernels.qwen4_qproduct import group_round
 from ..models import qwen4_exp as q4
 
 _PAGED_SCATTER_MAX_TG = 256
@@ -1149,7 +1150,7 @@ class RoundGraph:
         # The SSD variant splits at the existing n-gram gather. A resident
         # table needs no CPU lookup and runs draft through commit in one graph.
         def trace(cursor, x, draws, *args):
-            with compile_trace(), compiled_step_body(), traced_body():
+            with compile_trace(), compiled_step_body(), traced_body(), group_round():
                 if stage == "ar":
                     return self.ar(cursor, x, draws, *args)
                 if stage == "ar_ssd":

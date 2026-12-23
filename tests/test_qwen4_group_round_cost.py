@@ -1,4 +1,4 @@
-"""What a group round may cost: warm-up on a changed group size, page lookups per token, and copies per join."""
+"""What a group round may cost: warm-up on a changed group size, page lookups per token, copies per join, and the dense tile."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import mlx.core as mx
 import pytest
 
 from mtplx.engine.site import ReplaySite
-from mtplx.kernels import qsa_rows_attend
+from mtplx.kernels import qsa_rows_attend, qwen4_qproduct
 from mtplx.models import qwen4_exp as q4
 
 
@@ -94,3 +94,62 @@ def test_a_long_context_is_a_few_copies_not_one_per_page(monkeypatch) -> None:
     monkeypatch.setattr(mx.array, "__setitem__", lambda a, at, new: (written.append(at), real(a, at, new))[1])
     q4.PagedBatchedQSACache.from_single_caches([_stream(16 * 40 + 3, 1), _stream(16 * 50, 2)], page_size=16)
     assert len(written) <= 4 * (2 + 1)  # four banks, whole pages and a tail
+
+
+def test_only_a_shared_round_takes_the_matrix_unit_tile(monkeypatch) -> None:
+    from mtplx.kernels import nax_q8_matmul
+
+    monkeypatch.setattr(nax_q8_matmul, "smode_enabled", lambda: True)
+    monkeypatch.setattr(nax_q8_matmul, "serves", lambda *a, **k: True)
+    monkeypatch.setattr(nax_q8_matmul, "nax_q8_matmul", lambda *a, **k: "tile")
+    shape = (2048, 4096, 64, mx.bfloat16)
+    monkeypatch.setattr(qwen4_qproduct, "_GROUP_TILE", {(8, *shape), (16, *shape)})
+
+    def tile(rows: int, bits: int = 8):
+        side = mx.zeros((4096, 32), dtype=mx.bfloat16)
+        return qwen4_qproduct._maybe_nax_tile(
+            mx.zeros((rows, 2048), dtype=mx.bfloat16), mx.zeros((4096, 512), dtype=mx.uint32), side, side,
+            rows=rows, k=2048, n=4096, bits=bits, group_size=64, mode="affine",
+        )
+
+    assert [tile(rows) for rows in (4, 8, 16, 24)] == [None] * 4  # one lossless stream keeps its kernels
+    with qwen4_qproduct.group_round():
+        assert [tile(rows) for rows in (4, 8, 16, 24)] == [None, "tile", "tile", None]
+        assert tile(12) is None  # a size the proof at load did not pass
+        assert tile(8, bits=4) is None
+    assert tile(8) is None
+
+
+def _quantized(k: int, n: int) -> SimpleNamespace:
+    w, s, b = mx.quantize((mx.random.normal((n, k), key=mx.random.key(3)) * 0.02).astype(mx.bfloat16), group_size=64, bits=8)
+    return SimpleNamespace(_qproduct_k=k, _qproduct_n=n, weight=w, scales=s, biases=b, group_size=64, bits=8)
+
+
+def test_a_size_that_is_wrong_or_cannot_run_keeps_its_kernels(monkeypatch) -> None:
+    from mtplx.kernels import nax_q8_matmul
+
+    monkeypatch.setattr(nax_q8_matmul, "smode_enabled", lambda: True)
+    monkeypatch.setattr(nax_q8_matmul, "serves", lambda *a, **k: True)
+    monkeypatch.setattr(qwen4_qproduct, "_GROUP_TILE", set())
+
+    def product(x, w, s, b, *, group_size):
+        if w.shape[0] == 8192:
+            raise RuntimeError("no such pipeline")
+        y = mx.quantized_matmul(x.astype(mx.float32), w, s.astype(mx.float32), b.astype(mx.float32), group_size=group_size, bits=8)
+        return y * (1.02 if x.shape[0] == 12 else 1.0)
+
+    monkeypatch.setattr(nax_q8_matmul, "nax_q8_matmul", product)
+    report = qwen4_qproduct.prove_group_tile([_quantized(2048, 4096), _quantized(2048, 8192)])
+    assert {key[0] for key in qwen4_qproduct._GROUP_TILE} == {6, 8, 9, 10, 14, 15, 16}
+    assert set(report["refused"]) == {"12 rows of 2048x4096", "2048x8192"}
+
+
+def test_the_tile_is_close_to_the_exact_product_on_this_gpu(monkeypatch) -> None:
+    from mtplx.kernels import nax_q8_matmul
+
+    if mx.default_device() == mx.cpu or not nax_q8_matmul.smode_enabled():
+        pytest.skip("needs a GPU with matrix units")
+    monkeypatch.setattr(qwen4_qproduct, "_GROUP_TILE", set())
+    report = qwen4_qproduct.prove_group_tile([_quantized(2048, 4096), _quantized(4096, 2048)])
+    assert report["refused"] == {} and report["sizes"] == 2 * len(qwen4_qproduct.GROUP_TILE_ROWS)
+    assert 0.0 < report["worst_error"] < qwen4_qproduct.GROUP_TILE_MAX_ERROR
