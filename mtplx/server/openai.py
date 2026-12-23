@@ -191,6 +191,7 @@ from mtplx.profiles import (
     PROFILE_CHOICES,
     apply_profile_env,
     get_profile,
+    name_env,
     profile_env_status,
     resolve_long_context_mtp_depth,
 )
@@ -6186,7 +6187,7 @@ class ServerState:
             # the default, while explicit operator and checkpoint settings win.
             for key, value in (("MTPLX_BATCH_TARGET_ARRAYS", "1"), ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0")):
                 if previous_profile_env.get(key, os.environ.get(key)) is None and key not in self.runtime_env_overrides:
-                    os.environ[key] = self.runtime_env_overrides[key] = value
+                    name_env(key, value, self.runtime_env_overrides)
             self.profile_env_status = profile_env_status(self.profile.name, runtime_env_overrides=self.runtime_env_overrides)
             self.fast_path_env_status = _fast_path_env_status(runtime_env_overrides=self.runtime_env_overrides)
         if (getattr(getattr(self.runtime, "model", None), "expert_stream", None) is not None
@@ -6195,7 +6196,7 @@ class ServerState:
             # however few tokens it carries, so a streamed model takes wider ones.
             for key in ("MTPLX_PREFILL_CHUNK_SIZE_DENSE", "MTPLX_PREFILL_CHUNK_SIZE_REPAGE"):
                 if previous_profile_env.get(key) is None and key not in self.runtime_env_overrides:
-                    os.environ[key] = self.runtime_env_overrides[key] = "4096"
+                    name_env(key, "4096", self.runtime_env_overrides)
             self.profile_env_status = profile_env_status(self.profile.name, runtime_env_overrides=self.runtime_env_overrides)
             self.fast_path_env_status = _fast_path_env_status(runtime_env_overrides=self.runtime_env_overrides)
         self.backend_descriptor = descriptor_from_runtime(self.runtime, args)
