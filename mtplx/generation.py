@@ -2942,6 +2942,55 @@ def _subdivide_prefill_spans(
     return out
 
 
+#: The prompt chunks that passed on a 76-core M2 Ultra (#422): from this
+#: position on, at most this many rows per forward.
+_M2_ULTRA_PREFILL_STEPS = ((65_536, 1024), (98_304, 512), (196_608, 256), (393_216, 128))
+
+
+def _gpu_timeout_prefill_steps() -> tuple[tuple[int, int], ...]:
+    """``(first position, rows)`` steps for this Mac's GPU, or () from M4 on.
+
+    macOS kills a GPU command that runs too long, and a chunk takes longer the
+    more of the prompt it looks back on. An M1 or M2 with fewer cores than the
+    Ultra needs proportionally longer, so it steps down proportionally
+    earlier. Below 24 cores a Mac only holds models with cheaper attention.
+    """
+    gen = _prefill_watchdog_gpu_gen() if _watchdog_prefill_enabled() else 0
+    if gen == 15:
+        return ((65_536, 2048), (98_304, 1024))
+    if not 0 < gen <= 14:
+        return ()
+    from .kernels.nax_q8_matmul import gpu_core_count
+
+    cores = min(76, max(24, int(gpu_core_count() or 76)))
+    return tuple((first * cores // 76, rows) for first, rows in _M2_ULTRA_PREFILL_STEPS)
+
+
+def spans_within_gpu_timeout(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """``spans`` (positions in the prompt) cut to what an M1 to M3 finishes in time.
+
+    A width pinned at launch, or a request's own wider one, is somebody's
+    decision and stays. The narrower one the memory admission picks is not.
+    """
+    steps = _gpu_timeout_prefill_steps()
+    override = _PREFILL_CHUNK_SIZE_OVERRIDE.get()
+    chosen = _prefill_chunk_env_is_pinned() if override is None else override > _DEFAULT_PREFILL_CHUNK_ROWS
+    if not steps or chosen:
+        return spans
+    cut: list[tuple[int, int]] = []
+    for start, end in spans:
+        while start < end:
+            rows = min((rows for first, rows in steps if start >= first), default=end - start)
+            cut.append((start, min(end, start + rows)))
+            start = cut[-1][1]
+    if len(cut) > len(spans):
+        logging.getLogger(__name__).info(
+            "[mtplx] prompt read in chunks down to %d rows: this GPU's time limit",
+            min(rows for first, rows in steps if spans[-1][1] > first),
+        )
+    return cut
+
+
 def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
     """RAM-aware default prefill chunk width when ``MTPLX_PREFILL_CHUNK_SIZE`` is unset.
 
@@ -2949,9 +2998,8 @@ def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
     and estimated KV (capped at 12 GiB, strict 4 GiB OOM floor) and no tight
     ``--memory-budget`` use 4,096 rows to halve MoE weight passes on long prompts;
     <= 36 GiB Macs strictly keep 2,048 rows to protect KV headroom and avoid swap.
-    On M1/M2 (and M3 at >= 64K context), caps auto-widening and steps chunk
-    widths down at long contexts so individual Metal command buffers stay below
-    macOS's interactive GPU watchdog timeout (#422).
+    M1 and M2 never widen past 2,048 rows; ``spans_within_gpu_timeout`` cuts
+    long prompts further on M1 to M3 (#422).
     """
     ctx = context_tokens
     if ctx is None:
@@ -2959,10 +3007,6 @@ def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
     ctx_int = max(0, int(ctx or 0))
     gen = _prefill_watchdog_gpu_gen() if _watchdog_prefill_enabled() else 0
     if 0 < gen <= 14:
-        if ctx_int >= 98304:
-            return 512
-        if ctx_int >= 65536:
-            return 1024
         return _DEFAULT_PREFILL_CHUNK_ROWS
     effective_ram = _effective_prefill_ram_bytes()
     if effective_ram is None or effective_ram < _WIDE_AUTO_PREFILL_MIN_RAM_BYTES:
@@ -3014,11 +3058,6 @@ def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
                     chunk_rows = _DUAL_DIE_AUTO_PREFILL_CHUNK_ROWS
     else:
         chunk_rows = _WIDE_AUTO_PREFILL_CHUNK_ROWS
-    if gen == 15:
-        if ctx_int >= 98304:
-            chunk_rows = min(chunk_rows, 1024)
-        elif ctx_int >= 65536:
-            chunk_rows = min(chunk_rows, _DEFAULT_PREFILL_CHUNK_ROWS)
     return chunk_rows
 
 
@@ -3297,13 +3336,15 @@ def _iter_prefill_chunk_spans(
         _prefill_chunk_size() if chunk_size is None else max(1, int(chunk_size))
     )
     return _split_spans_at(
-        _merge_small_remainder(
-            _build_prefill_chunk_spans(
-                token_count,
-                resolved_chunk_size,
-                max_chunk_size=max_chunk_size,
-            ),
-            _prefill_min_chunk_rows(),
+        spans_within_gpu_timeout(
+            _merge_small_remainder(
+                _build_prefill_chunk_spans(
+                    token_count,
+                    resolved_chunk_size,
+                    max_chunk_size=max_chunk_size,
+                ),
+                _prefill_min_chunk_rows(),
+            )
         ),
         mandatory_edges,
     )

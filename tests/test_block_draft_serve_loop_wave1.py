@@ -738,7 +738,8 @@ def test_tail_2048_prefill_tap_capture_even_with_capture_skip_zero(
     assert pf_info["tap_rows_captured"] == 2048
     # Only final 4 chunks (4096..6144) enabled taps.
     assert [c[2] for c in seen_chunks] == [False] * 8 + [True] * 4
-    assert dr.observed_calls == [(4096, 2048)]
+    # The drafter reads the tail chunk by chunk: each row once, in order.
+    assert dr.observed_calls == [(4096 + 512 * i, 512) for i in range(4)]
 
     # Verify exact row values match tail [4096..6144).
     adapter = sl.BlockDraftTargetAdapter(

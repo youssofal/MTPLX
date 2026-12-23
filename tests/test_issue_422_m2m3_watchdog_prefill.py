@@ -106,7 +106,72 @@ def test_watchdog_split_sdpa_matches_stock_and_syncs_each_slice(
     assert max_diff <= 1e-2
 
 
-def test_auto_default_prefill_chunk_caps_m1_m2_and_m3_only(monkeypatch):
+def _widths(spans):
+    """``{first position: rows}`` at each change of width, and the plan is whole."""
+    assert spans[0][0] == 0 and all(a[1] == b[0] for a, b in zip(spans, spans[1:]))
+    out, last = {}, None
+    for start, end in spans[:-1]:
+        if end - start != last:
+            out[start] = last = end - start
+    return out
+
+
+@pytest.fixture
+def _as_shipped(monkeypatch):
+    """The environment every launch sets: the default profile, a chosen GPU, its core count."""
+    from mtplx.kernels import nax_q8_matmul
+    from mtplx.profiles import DEFAULT_PROFILE_NAME, get_profile
+
+    for key, value in get_profile(DEFAULT_PROFILE_NAME).env_dict().items():
+        monkeypatch.setenv(key, str(value))
+
+    def pick(arch, cores):
+        monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: arch)
+        monkeypatch.setattr(nax_q8_matmul, "gpu_core_count", lambda: cores)
+
+    return pick
+
+
+@pytest.mark.parametrize(
+    "arch,cores,expected",
+    [
+        ("applegpu_g14d", 76, {0: 2048, 65536: 1024, 98304: 512, 196608: 256}),
+        ("applegpu_g14s", 38, {0: 2048, 32768: 1024, 49152: 512, 98304: 256, 196608: 128}),
+        ("applegpu_g13s", 8, {0: 2048, 22528: 1024, 31744: 512, 62464: 256, 124416: 128}),
+        ("applegpu_g15s", 40, {0: 2048, 98304: 1024}),
+        ("applegpu_g16s", 40, {0: 2048}),
+        ("applegpu_g17s", 40, {0: 2048}),
+    ],
+    ids=["m2-ultra", "m2-max", "m1", "m3-max", "m4-max", "m5-max"],
+)
+def test_the_default_launch_steps_long_prompts_down_on_m1_to_m3(_as_shipped, arch, cores, expected):
+    _as_shipped(arch, cores)
+    assert _widths(gen._iter_prefill_chunk_spans(253_814)) == expected
+
+
+def test_the_block_drafter_reads_a_restored_prompt_with_the_same_steps(_as_shipped):
+    _as_shipped("applegpu_g14d", 76)
+    spans = gen.spans_within_gpu_timeout([(s, s + 2048) for s in range(96_256, 102_400, 2048)])
+    assert spans[:3] == [(96_256, 97_280), (97_280, 98_304), (98_304, 98_816)]
+    assert spans[-1][1] == 102_400
+
+
+def test_a_width_set_by_hand_stays_on_every_mac(_as_shipped, monkeypatch):
+    _as_shipped("applegpu_g14s", 38)
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE_DENSE", "4096")
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE_REPAGE", "4096")
+    assert _widths(gen._iter_prefill_chunk_spans(253_814)) == {0: 4096}
+
+
+def test_a_chunk_the_memory_admission_narrowed_still_steps_down(_as_shipped):
+    _as_shipped("applegpu_g14d", 76)
+    with gen.prefill_chunk_size_override(1024):
+        assert _widths(gen._iter_prefill_chunk_spans(253_814)) == {0: 1024, 98304: 512, 196608: 256}
+    with gen.prefill_chunk_size_override(4096):
+        assert _widths(gen._iter_prefill_chunk_spans(253_814)) == {0: 4096}
+
+
+def test_m1_and_m2_never_widen_past_the_default_chunk(monkeypatch):
     import mtplx.memory_plan as memory_plan
 
     monkeypatch.setattr(memory_plan, "detect_total_ram_bytes", lambda: 96 * 1024**3)
@@ -115,17 +180,9 @@ def test_auto_default_prefill_chunk_caps_m1_m2_and_m3_only(monkeypatch):
 
     monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g14s")
     assert gen._auto_default_prefill_chunk_size(4096) == 2048
-    assert gen._auto_default_prefill_chunk_size(65536) == 1024
-    assert gen._auto_default_prefill_chunk_size(104000) == 512
-
-    monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g15s")
-    assert gen._auto_default_prefill_chunk_size(4096) == 4096
-    assert gen._auto_default_prefill_chunk_size(65536) == 2048
-    assert gen._auto_default_prefill_chunk_size(112800) == 1024
-
-    monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g17s")
-    assert gen._auto_default_prefill_chunk_size(4096) == 4096
-    assert gen._auto_default_prefill_chunk_size(112800) == 4096
+    for newer in ("applegpu_g15s", "applegpu_g17s"):
+        monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: newer)
+        assert gen._auto_default_prefill_chunk_size(4096) == 4096
 
 
 def test_watchdog_restored_suffix_limits_and_span_subdivision(monkeypatch):

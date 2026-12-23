@@ -4092,10 +4092,12 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             progress_heartbeat.tick()
         else:
             chunk_size = _resolve_prefill_chunk_size(total)
-            spans = [
+            from ..generation import spans_within_gpu_timeout
+
+            spans = spans_within_gpu_timeout([
                 (start, min(total, start + chunk_size))
                 for start in range(start_pos, total, chunk_size)
-            ]
+            ])
             lookahead_ctx: Any = contextlib.nullcontext()
             if self._has_ssd_ple and spans:
                 try:
