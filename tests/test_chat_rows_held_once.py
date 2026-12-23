@@ -89,8 +89,9 @@ class Agents:
         self.ident = dict(hidden_variant="post_norm", mtp_history_policy="committed")
         self.checkpoints: list = []
 
-    def put(self, tokens, *, lease: bool, prompt_len=None, session="chat", **kw):
-        cache, draft = [_attention(tokens), _recurrent(tokens)], [_attention(tokens[:-1])]
+    def put(self, tokens, *, lease: bool, prompt_len=None, session="chat", rows=None, **kw):
+        trunk, history = rows or (_attention(tokens), _attention(tokens[:-1]))
+        cache, draft = [trunk, _recurrent(tokens)], [history]
         history = {"mtp_history_cache_ref": draft} if lease else {"mtp_history_snapshot": snapshot_cache(draft)}
         if prompt_len is None:
             self.checkpoints.append((len(tokens), snapshot_untrimmable_cache(cache), mx.ones((1, 1, 4))))

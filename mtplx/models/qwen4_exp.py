@@ -51,7 +51,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Union
 
 import mlx.core as mx
 
@@ -7337,6 +7337,8 @@ class QSACache:
         if isinstance(v, HeldQSACache):
             v.lend_to(self)
             return
+        if isinstance(v, QSACache):  # it was saved in a group's pages and has had to leave them since
+            v = tuple(None if leaf is None else leaf[...] for leaf in v.state)
         if len(v) == 6:
             from mtplx.kernels.qsa_kv_int8_cache import SymInt8KVBank
 
@@ -7886,6 +7888,10 @@ class HeldQSACache(QSACache):
         self.pooled_len = min(self.pooled_len, int(self.kv.offset) // self.ratio)
         if self._cow_prefix_pages:
             self._cow_prefix_pages = self._cow_prefix_pages[: self.kv.offset // self._cow_prefix_pages[0].page_size] or None
+        pages = max(1, -(-int(self.kv.offset) // self._pool.page_size))
+        if behind := self._pids[pages:]:
+            self._pids = self._pids[:pages]
+            self._pool._given_back.append(behind)
         return n
 
     @property
@@ -7903,12 +7909,31 @@ def bring_chats_home(*caches: Optional[Sequence[Any]], room: bool = True) -> Non
     held = [layer for cache in caches for layer in cache or () if isinstance(layer, HeldQSACache)]
     if not held:
         return
-    homes = [layer.copy_out(room=room) for layer in held]
-    mx.eval([a for home in homes for a in qwen4_cache_arrays(home)])
-    for layer, home in zip(held, homes):
+    longest = _longest_states(held)
+    homes = {layer: layer.copy_out(room=room) for layer in dict.fromkeys(longest.values())}
+    mx.eval([a for home in homes.values() for a in qwen4_cache_arrays(home)])
+    views: list[mx.array] = []
+    for layer in held:
+        home = homes[longest[layer]]
+        rows = (home.kv.keys, home.kv.values, home.raw_keys, home.pooled)
+        if longest[layer] is not layer:
+            rows = tuple(None if leaf is None else leaf[...] for leaf in rows)
+            views += [leaf for leaf in rows if leaf is not None]
         layer._pool._given_back.append(layer._let_go())
-        layer.kv.keys, layer.kv.values = home.kv.keys, home.kv.values
-        layer.raw_keys, layer.pooled = home.raw_keys, home.pooled
+        layer.kv.keys, layer.kv.values, layer.raw_keys, layer.pooled = rows
+    if views:
+        mx.eval(views)  # they take no memory, and whoever reads them may be on another thread
+
+
+def _longest_states(held: Iterable[HeldQSACache]) -> dict[HeldQSACache, HeldQSACache]:
+    """Whose rows each of ``held`` can read. The saved states of one chat hold the same first pages, so the
+    longest of them has the rows of all."""
+
+    longest: dict[HeldQSACache, HeldQSACache] = {}
+    for state in sorted(held, key=lambda state: -int(state.kv.offset)):
+        longest[state] = next(
+            (c for c in longest.values() if c._pool is state._pool and c._pids[: len(state._pids)] == state._pids), state)
+    return longest
 
 
 @dataclass(frozen=True)
@@ -8180,12 +8205,16 @@ class PagedBatchedQSACache(BatchedQSACache):
             return []
         step = _bucket_pool_cap(self._pool_used - len(self._free_pages) + pages) - self._pool_cap
         moving, refs = [], Counter()
-        for chat in sorted((c for c in list(self._held) if not any(c is s for s in staying)), key=lambda c: c._since):
+        chats: dict[HeldQSACache, list[HeldQSACache]] = {}  # the saved states of a chat, under its longest one
+        for state, chat in _longest_states(c for c in list(self._held) if not any(c is s for s in staying)).items():
+            chats.setdefault(chat, []).append(state)
+        for chat, states in sorted(chats.items(), key=lambda item: min(state._since for state in item[1])):
             if len(chat._pids) > step:
                 continue
             step -= len(chat._pids)
-            moving.append(chat)
-            refs.update(chat._pids)
+            moving += states
+            for state in states:
+                refs.update(state._pids)
             free += sum(refs[pid] == self._page_refcounts[pid] for pid in set(chat._pids))
             if free >= pages:
                 return moving
@@ -8211,7 +8240,7 @@ class PagedBatchedQSACache(BatchedQSACache):
         if more <= self.free_pages:
             return 0, False
         if moving := self._in_the_way(more, live):
-            return sum(len(c._pids) for c in moving), False
+            return sum(len(c._pids) for c in set(_longest_states(moving).values())), False
         return _bucket_pool_cap(pages + saved) - self._pool_cap, True
 
     def retire(self) -> None:

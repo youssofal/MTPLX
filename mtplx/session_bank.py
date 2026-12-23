@@ -1170,7 +1170,16 @@ def _tree_nbytes(value: Any) -> int:
         return sum(_tree_nbytes(item) for item in value)
     if isinstance(value, dict):
         return sum(_tree_nbytes(item) for item in value.values())
+    if _is_saved_layer(value):
+        return int(value.nbytes)
     return 0
+
+
+def _is_saved_layer(state: Any) -> bool:
+    """Whether a saved state is a cache layer: rows in the page pool of the group its chat left, or rows that were
+    there and had to leave."""
+
+    return hasattr(type(state), "state_for_writing")
 
 
 def _snapshot_nbytes(snapshot: CacheSnapshot) -> int:
@@ -1439,6 +1448,20 @@ def _recurrent_boundary_record(entry: Any, matched: int) -> tuple[Any, ...] | No
     return best
 
 
+def _saved_rows(state: Any) -> int | None:
+    """Rows of a saved attention state, or None when it does not say."""
+
+    if _is_saved_layer(state):
+        return int(state.offset)
+    if not isinstance(state, (tuple, list)) or len(state) < 2:
+        return None
+    keys = state[0]
+    if isinstance(keys, (tuple, list)) and keys:
+        keys = keys[0]
+    shape = getattr(keys, "shape", None)
+    return int(shape[2]) if shape is not None and len(shape) == 4 else None
+
+
 def _entry_mtp_rows(entry: Any) -> int | None:
     """Concrete retained MTP draft-history row count on ``entry``, or None if opaque."""
 
@@ -1463,18 +1486,13 @@ def _entry_mtp_rows(entry: Any) -> int | None:
         return max(0, int(current) - int(advance))
     mtp_snap = getattr(entry, "mtp_history_snapshot", None)
     if mtp_snap is not None:
-        found: int | None = None
-        for layer_state in getattr(mtp_snap, "states", ()) or ():
-            if isinstance(layer_state, (tuple, list)) and len(layer_state) >= 2:
-                k = layer_state[0]
-                if isinstance(k, (tuple, list)) and len(k) > 0:
-                    k = k[0]
-                shape = getattr(k, "shape", None)
-                if shape is not None and len(shape) == 4:
-                    rows = int(shape[2])
-                    found = rows if found is None else min(found, rows)
-        if found is not None:
-            return found
+        held = [
+            rows
+            for state in getattr(mtp_snap, "states", ()) or ()
+            if (rows := _saved_rows(state)) is not None
+        ]
+        if held:
+            return min(held)
         recorded = getattr(entry, "mtp_history_snapshot_prefix_len", None)
         if recorded is not None:
             return max(0, int(recorded))
@@ -1495,14 +1513,10 @@ def _mtp_history_rewindable_to(entry: Any, restore_point: int) -> bool:
         return _cache_ref_trimmable_by(mtp_ref, mtp_rewind + int(mtp_trim))
     mtp_snap = getattr(entry, "mtp_history_snapshot", None)
     if mtp_snap is not None and int(mtp_trim) > 0:
-        for layer_state in getattr(mtp_snap, "states", ()) or ():
-            if isinstance(layer_state, (tuple, list)) and len(layer_state) >= 2:
-                k = layer_state[0]
-                if isinstance(k, (tuple, list)) and len(k) > 0:
-                    k = k[0]
-                shape = getattr(k, "shape", None)
-                if shape is not None and len(shape) == 4 and int(shape[2]) < int(mtp_trim):
-                    return False
+        for state in getattr(mtp_snap, "states", ()) or ():
+            rows = _saved_rows(state)
+            if rows is not None and rows < int(mtp_trim):
+                return False
     return True
 
 
@@ -2951,16 +2965,16 @@ def _attention_states(entry: SessionBankEntry) -> tuple[list[Any], list[Any]]:
     or for a layer in a group's pages the layer itself."""
 
     def held(layers: Iterable[Any]) -> list[Any]:
-        return [layer if _in_a_groups_pages(layer) else layer.state for layer in layers]
+        return [
+            layer if _in_a_groups_pages(layer) else getattr(layer, "state", layer)
+            for layer in layers
+        ]
 
-    if entry.live_ref_only:
-        trunk = held(entry.cache_ref[index] for index in entry.attention_layers)
-        if entry.mtp_history_cache_ref is not None:
-            return trunk, held(entry.mtp_history_cache_ref)
-    else:
-        trunk = [entry.cache_snapshot.states[index] for index in entry.attention_layers]
-    draft = entry.mtp_history_snapshot
-    return trunk, list(getattr(draft, "states", None) or ())
+    layers = entry.cache_ref if entry.live_ref_only else entry.cache_snapshot.states
+    draft = entry.mtp_history_cache_ref if entry.live_ref_only else None
+    if draft is None:
+        draft = getattr(entry.mtp_history_snapshot, "states", None)
+    return held(layers[index] for index in entry.attention_layers), held(draft or ())
 
 
 def _first_rows(longer: Any, shorter: Any, long_rows: int, short_rows: int) -> Any | None:
@@ -2968,9 +2982,22 @@ def _first_rows(longer: Any, shorter: Any, long_rows: int, short_rows: int) -> A
 
     Both are held by the same attention layer. The first leaf must hold one
     row per token from the start of the chat, so a sliding window never
-    qualifies, and nothing but the row count may differ.
+    qualifies, and nothing but the row count may differ. Rows in a group's
+    pages are lent instead: a hold on the first of those pages.
     """
 
+    if _in_a_groups_pages(longer):
+        if longer.offset != long_rows or _saved_rows(shorter) != short_rows:
+            return None
+        if _in_a_groups_pages(shorter):
+            blocks = int(shorter.pooled_len)
+        elif len(shorter) == 4 and shorter[2] is not None:
+            blocks = 0 if shorter[3] is None else int(shorter[3].shape[1])
+        else:
+            return None
+        loan = longer.lend()
+        loan.trim(long_rows - short_rows)
+        return loan if loan.pooled_len >= blocks else None
     if _in_a_groups_pages(shorter):
         if len(longer) != 4 or int(longer[0].shape[2]) != long_rows or shorter.offset != short_rows:
             return None
@@ -3024,12 +3051,15 @@ def _point_layers_at(
         layer = layers[index]
         positions = getattr(layer, "position_ids", None)
         table_end = getattr(layer, "_vision_table_end", 0)
-        if _in_a_groups_pages(layer):
-            # An ordinary layer takes its place, and its pages go back.
-            from .models.qwen4_exp import QSACache
+        if _in_a_groups_pages(state):
+            layer = layers[index] = state
+        else:
+            if _in_a_groups_pages(layer):
+                # An ordinary layer takes its place, and its pages go back.
+                from .models.qwen4_exp import QSACache
 
-            layer = layers[index] = QSACache(layer.ratio)
-        layer.state = state
+                layer = layers[index] = QSACache(layer.ratio)
+            layer.state = state
         if positions is not None:
             # A picture's positions are not part of the state.
             layer.position_ids, layer._vision_table_end = positions, table_end
@@ -9466,12 +9496,13 @@ class SessionBank:
         # The taker writes its next rows into these buffers in place, and a
         # second reader would turn that write into a copy of the whole chat.
         # The older states leave their recurrent state and logits with the
-        # taken one, which hands them to the prefill as its checkpoints.
+        # taken one, which hands them to the prefill as its checkpoints. In a
+        # group's pages they stay: the taker's rows are copied out of there.
         readers = [
             other
             for other in list(self._entries.values())
             if other is not keep and other.rows is not None and other.rows is keep.rows
-        ]
+        ] if not any(map(_in_a_groups_pages, cache)) else []
         if keep.live_ref_only and all(
             other.prefix_len < keep.prefix_len
             and not self._is_donor_held(other.token_ids)
@@ -10133,8 +10164,10 @@ class SessionBank:
         times (23 December 2026). The states differ in what is small, the
         recurrent state, logits and hidden; the rows of a shorter one are the
         first rows of a longer one. They become views of the longest state's
-        buffers here and the old buffers go. Every entry keeps its key and its
-        checkpoints and serves the restores it served before.
+        buffers here and the old buffers go. An answer that ends beside other
+        agents leaves its rows in the group's pages; the older states of its
+        chat then hold the first of those pages. Every entry keeps its key and
+        its checkpoints and serves the restores it served before.
 
         A prompt's lease is never read by others this way: its answer is
         written into the same buffers, and MLX and the compiled steps copy a
@@ -10163,9 +10196,7 @@ class SessionBank:
             (
                 entry
                 for entry in chat
-                if entry.at_rest
-                and entry.token_ids[:width] == newest.token_ids
-                and not any(map(_in_a_groups_pages, entry.cache_ref or ()))
+                if entry.at_rest and entry.token_ids[:width] == newest.token_ids
             ),
             None,
         )
@@ -10222,7 +10253,15 @@ class SessionBank:
     ) -> None:
         # Views are made here and read later, by a restore or by the SSD writer. Either may run
         # on another thread, and a stream belongs to the thread that made it.
-        mx.eval([leaf for state in (*rows, *draft) for leaf in state if leaf is not None])
+        mx.eval(
+            [
+                leaf
+                for state in (*rows, *draft)
+                if not _in_a_groups_pages(state)
+                for leaf in state
+                if leaf is not None
+            ]
+        )
         shared_nbytes = _tree_nbytes(rows) + _tree_nbytes(draft)
         if draft and entry.live_ref_only and entry.mtp_history_cache_ref is not None:
             _point_layers_at(entry.mtp_history_cache_ref, range(len(draft)), draft)
@@ -10242,6 +10281,8 @@ class SessionBank:
             entry.cache_snapshot = replace(entry.cache_snapshot, states=tuple(states))
             # A live reference beside the snapshot is the old buffers.
             entry.release_live_refs()
+            # Pages are counted whole, and ``nbytes`` counts the rows alone.
+            shared_nbytes = min(shared_nbytes, entry.rows_nbytes)
         entry.rows, entry.rows_nbytes = head.rows, shared_nbytes
 
     def _charge_shared_once(self, session_id: str | None) -> None:
