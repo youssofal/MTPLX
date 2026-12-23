@@ -35,8 +35,14 @@ class HotSidecar(FakeSidecar):
     def __init__(self, tmp_path, rows=50_000, hot_cap_rows=1000):
         super().__init__(tmp_path, rows, hot_cap_rows=hot_cap_rows)
         self._hot = OrderedDict()
-        self.hot_hits = 0
-        self.hot_misses = 0
+
+    @property
+    def hot_hits(self):
+        return getattr(self, "_py_hot_hits", 0)
+
+    @property
+    def hot_misses(self):
+        return getattr(self, "_py_hot_misses", 0)
 
     _rows_matrices = _bind_method("_SidecarGather", "_rows_matrices")
     _warm = _bind_method("_SidecarGather", "_warm")
@@ -252,8 +258,10 @@ def test_the_loop_hands_each_depth_over_and_reads_depth_by_depth():
     # Depth d is awaited alone, so depth d+1 keeps running under the host read.
     assert "_eval(*_sc_supports[_sc_depth], _sc_predicted[_sc_depth])" in body
     # The window prefix is warmed with the verify call's own ledger arguments.
-    assert body.count("completion_tokens=tokens,") == 2
-    assert body.count("committed_count=len(tokens) - 1,") == 2
+    handed_over = body.count(" _sc_prefetch(\n")
+    assert handed_over >= 2
+    assert body.count("completion_tokens=tokens,") == handed_over
+    assert body.count("committed_count=len(tokens) - 1,") == handed_over
     verify = GENERATION_TEXT[GENERATION_TEXT.index("compiled_verify_bank.forward_fixed_m4(") :][:400]
     assert "completion_tokens=tokens," in verify
     assert "committed_count=len(tokens) - 1," in verify

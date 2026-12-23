@@ -264,7 +264,8 @@ def test_oversized_projection_lands_live_ref_lease_and_advances_frontier(
     assert outcome["live_ref_lease"] is True
     assert outcome["estimated_nbytes"] > outcome["budget"]
     assert bank.last_put_skipped_oversized_snapshot is True
-    assert bank.eviction_log[-1]["fallback"] == "live_reference_lease"
+    # Logged before the evictions this insertion causes, so not always last.
+    assert "live_reference_lease" in [e.get("fallback") for e in bank.eviction_log]
     lease = bank.longest_prefix(HISTORY)
     assert lease is not None and lease.live_ref_only is True
     assert lease.prefix_len == len(HISTORY) > frozen_boundary

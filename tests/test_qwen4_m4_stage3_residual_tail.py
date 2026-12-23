@@ -495,6 +495,7 @@ def test_routed_residual_route_is_physical_m4_only(monkeypatch) -> None:
     layer = stage3_module._M4RoutedDownResidualTailDecoderLayer.__new__(
         stage3_module._M4RoutedDownResidualTailDecoderLayer
     )
+    layer.mlp = object()  # no grouped read installed on it
     monkeypatch.setattr(
         stage3_module,
         "_m4_routed_down_residual_tail_layer_forward",
