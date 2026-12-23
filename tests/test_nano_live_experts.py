@@ -14,6 +14,7 @@ import pytest
 
 import mlx.core as mx
 
+from mtplx import nax_detect
 from mtplx.kernels import nemochonk_moe as nc_moe
 from test_v33_n8_nemochonk_model import _init_random_model, _tiny_args
 from test_v33_n9_nemochonk_kernels import _gpu_model_lock
@@ -31,6 +32,14 @@ def _one_gpu_owner():
         mx.set_default_device(mx.gpu)
         yield
         mx.set_default_device(previous)
+
+
+@pytest.fixture(params=[False, True], ids=["no_tensor_units", "tensor_units"])
+def tensor_units(request, monkeypatch) -> bool:
+    if request.param and not nax_detect.nax_hardware_available():
+        pytest.skip("this Mac has no tensor units")
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: request.param)
+    return request.param
 
 
 @pytest.fixture(scope="module")
@@ -132,22 +141,20 @@ def test_live_channels_give_the_row_kernels_bits(experts, dtype: mx.Dtype, rows:
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-@pytest.mark.parametrize("tensor_units", [False, True])
-def test_prompt_panel_reads_both_layouts_alike(experts, dtype: mx.Dtype, tensor_units: bool) -> None:
+def test_prompts_read_both_layouts_alike(experts, dtype: mx.Dtype, tensor_units: bool) -> None:
     weight, scales = experts
     rng = np.random.default_rng(40)
     h = _activations(rng, 400, dtype)
     ids = mx.array(rng.integers(0, E, (40, 10)).astype(np.int32))
-    by_row = nc_moe.moe_mxfp4_down(h, weight, scales, ids, use_mpp=tensor_units)
+    by_row = nc_moe.moe_mxfp4_down(h, weight, scales, ids)
     cols = nc_moe.moe_mxfp4_down(
-        h, nc_moe.moe_gpu_layout(weight, down=True), nc_moe.moe_gpu_layout(scales, down=True), ids, use_mpp=tensor_units
+        h, nc_moe.moe_gpu_layout(weight, down=True), nc_moe.moe_gpu_layout(scales, down=True), ids
     )
     assert np.array_equal(_bits(by_row), _bits(cols))
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("rows", [1, 2, 3, 4, 7, 32, 40])
-@pytest.mark.parametrize("tensor_units", [False, True])
 def test_first_multiply_reads_both_encodings_alike(dtype: mx.Dtype, rows: int, tensor_units: bool) -> None:
     mx.random.seed(rows)
     weight, scales = mx.quantize(
@@ -155,16 +162,62 @@ def test_first_multiply_reads_both_encodings_alike(dtype: mx.Dtype, rows: int, t
     )
     x = (mx.random.normal((rows, N)) * 0.8).astype(dtype)
     ids = mx.random.randint(0, 4, (rows, 10)).astype(mx.int32)
-    pack = nc_moe.moe_mxfp4_up_act(x, weight, scales, ids, use_mpp=tensor_units)
-    gpu = nc_moe.moe_mxfp4_up_act(
-        x, nc_moe.moe_gpu_layout(weight, down=False), scales, ids, use_mpp=tensor_units
-    )
+    pack = nc_moe.moe_mxfp4_up_act(x, weight, scales, ids)
+    gpu = nc_moe.moe_mxfp4_up_act(x, nc_moe.moe_gpu_layout(weight, down=False), scales, ids)
     assert np.array_equal(_bits(pack), _bits(gpu))
     assert 0.3 < float((pack == 0).astype(mx.float32).mean()) < 0.7
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_loaded_experts_are_stored_for_the_kernels_and_answer_the_same(dtype: mx.Dtype) -> None:
+def test_without_tensor_units_a_prompt_has_the_bits_of_its_rows_one_by_one(experts, dtype: mx.Dtype, monkeypatch) -> None:
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
+    down, down_scales = (nc_moe.moe_gpu_layout(a, down=True) for a in experts)
+    mx.random.seed(70)
+    up, up_scales = mx.quantize(
+        (mx.random.normal((E, K, N)) * 0.08).astype(mx.bfloat16), group_size=32, bits=4, mode="mxfp4"
+    )
+    up = nc_moe.moe_gpu_layout(up, down=False)
+    z = (mx.random.normal((70, N)) * 0.8).astype(dtype)
+    ids = mx.random.randint(0, E, (70, 10)).astype(mx.int32)
+    picks = mx.softmax(mx.random.normal((70, 10)), axis=-1)
+    norm = mx.ones((N,), dtype=dtype)
+    signs = mx.where(mx.arange(N) % 5 == 0, -1, 1).astype(mx.int8)
+
+    def run(rows: slice) -> mx.array:
+        return nc_moe.moe_mxfp4_latent_forward(
+            z[rows], up, up_scales, down, down_scales, ids[rows], picks[rows], norm, output_signs=signs
+        )
+
+    nc_moe.reset_route_counters()
+    prompt = run(slice(0, 70))
+    counters = nc_moe.route_counters()
+    assert counters["moe_down_live"] == 3 and counters["moe_panel_mpp"] == 0
+    assert np.array_equal(_bits(prompt), _bits(mx.concatenate([run(slice(r, r + 1)) for r in range(70)])))
+
+
+def test_without_tensor_units_a_streamed_prompt_takes_the_same_kernels(experts, monkeypatch) -> None:
+    """The cache for smaller Macs hands over one pick a row, in rows, and asks for the panel."""
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
+    weight, scales = experts
+    rng = np.random.default_rng(12)
+    h = _activations(rng, 700, mx.bfloat16)
+    slots = mx.array(rng.integers(0, E, (700, 1)).astype(np.int32))
+    wide = nc_moe.moe_mxfp4_down(h, weight, scales, slots, force_panel=True)
+    narrow = mx.concatenate([nc_moe.moe_mxfp4_down(h[a:a + 28], weight, scales, slots[a:a + 28]) for a in range(0, 700, 28)])
+    assert wide.shape == (700, 1, N) and np.array_equal(_bits(wide), _bits(narrow))
+
+    mx.random.seed(12)
+    up, up_scales = mx.quantize(
+        (mx.random.normal((E, K, N)) * 0.08).astype(mx.bfloat16), group_size=32, bits=4, mode="mxfp4"
+    )
+    z = (mx.random.normal((700, N)) * 0.8).astype(mx.bfloat16)
+    wide = nc_moe.moe_mxfp4_up_act(z, up, up_scales, slots, force_panel=True)
+    narrow = mx.concatenate([nc_moe.moe_mxfp4_up_act(z[a:a + 28], up, up_scales, slots[a:a + 28]) for a in range(0, 700, 28)])
+    assert np.array_equal(_bits(wide), _bits(narrow))
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_loaded_experts_are_stored_for_the_kernels_and_answer_the_same(dtype: mx.Dtype, tensor_units: bool) -> None:
     args = _tiny_args(
         hybrid_layer_pattern="M-*E", moe_num_experts=4, moe_num_experts_per_tok=2,
         moe_latent_dim=256, moe_expert_hidden_dim=1024,
@@ -190,4 +243,5 @@ def test_loaded_experts_are_stored_for_the_kernels_and_answer_the_same(dtype: mx
     for rows, v in x.items():
         assert np.array_equal(_bits(moe(v, v)), _bits(before[rows])), rows
     counters = nc_moe.route_counters()
-    assert counters["moe_down_live"] == 2 and counters["moe_panel_mpp"] + counters["moe_panel_simd"] == 2
+    # 48 rows: both panels with tensor units, else two steps of the row kernels.
+    assert (counters["moe_down_live"], counters["moe_panel_mpp"]) == ((2, 2) if tensor_units else (4, 0))

@@ -1075,21 +1075,15 @@ def test_moe_router_and_mxfp4_latent_all_paths(dtype: mx.Dtype) -> None:
     w1_zero_sc = mx.full((2, 64, 24), 124, dtype=mx.uint8)  # 2^(124 - 127) = 1/8
     ids_zero = mx.zeros((1, 1), dtype=mx.int32)
     up_paired = nc_moe.moe_mxfp4_up_act(x_zero, w1_zero_u8, w1_zero_sc, ids_zero, apply_act=False)
-    up_mpp = nc_moe.moe_mxfp4_up_act(
-        x_zero, w1_zero_u8, w1_zero_sc, ids_zero, apply_act=False, force_panel=True, use_mpp=True
-    )
-    up_simd = nc_moe.moe_mxfp4_up_act(
-        x_zero, w1_zero_u8, w1_zero_sc, ids_zero, apply_act=False, force_panel=True, use_mpp=False
-    )
-    mx.eval(up_paired, up_mpp, up_simd)
     assert float(mx.max(mx.abs(up_paired.astype(mx.float32)))) == 0.0
-    assert float(mx.max(mx.abs(up_mpp.astype(mx.float32)))) == 0.0
-    assert float(mx.max(mx.abs(up_simd.astype(mx.float32)))) == 0.0
+    tensor_units = nax_detect.nax_hardware_available()
+    if tensor_units:
+        up_mpp = nc_moe.moe_mxfp4_up_act(x_zero, w1_zero_u8, w1_zero_sc, ids_zero, apply_act=False, force_panel=True)
+        assert float(mx.max(mx.abs(up_mpp.astype(mx.float32)))) == 0.0
 
     # 2. Exact MXFP4 768 -> 4096 -> 768 Latent MoE parity across:
     #    - Paired-expert dedup (M=1..4)
-    #    - M5 NAX MPP panel (M=1, 4, 16)
-    #    - M1-M4 Portable SIMD panel (M=1, 4, 16)
+    #    - M5 NAX MPP panel (M=1, 2, 4), where there are tensor units
     # Use E=16 synthetic expert bank at EXACT Nano inner dims 768 -> 4096 -> 768 (top_k=10)
     # so paired-expert dedup gets heavy multi-row overlap across M=4 verify rows!
     E, D_lat, D_mid = 16, 768, 4096
@@ -1132,22 +1126,18 @@ def test_moe_router_and_mxfp4_latent_all_paths(dtype: mx.Dtype) -> None:
             )
             expected = fwht_block(out_paired, 32, signs)
             assert mx.array_equal(rotated.view(mx.uint16), expected.view(mx.uint16)).item()
-        # Path B: M5 NAX MPP panel (using uint32 MLX layout zero-copy)
-        out_mpp = nc_moe.moe_mxfp4_latent_forward(
-            z, w1_q_u32, w1_s, w2_q_u32, w2_s, t_ids, t_wts, norm_w, use_mpp=True, force_panel=True
-        )
-        # Path C: M1-M4 Portable SIMD panel
-        out_simd = nc_moe.moe_mxfp4_latent_forward(
-            z, w1_q_u8, w1_s, w2_q_u8, w2_s, t_ids, t_wts, norm_w, use_mpp=False, force_panel=True
-        )
-        mx.eval(ref, out_paired, out_mpp, out_simd)
+        mx.eval(ref, out_paired)
 
         ref_np = np.array(ref.astype(mx.float32))
         tol_paired = 6e-2 if dtype == mx.bfloat16 else 1.5e-2
         tol_panel = 8e-2 if dtype == mx.bfloat16 else 2e-2
         assert np.max(np.abs(np.array(out_paired.astype(mx.float32)) - ref_np)) < tol_paired
-        assert np.max(np.abs(np.array(out_mpp.astype(mx.float32)) - ref_np)) < tol_panel
-        assert np.max(np.abs(np.array(out_simd.astype(mx.float32)) - ref_np)) < tol_panel
+        if tensor_units:
+            # Path B: M5 NAX MPP panel (using uint32 MLX layout zero-copy)
+            out_mpp = nc_moe.moe_mxfp4_latent_forward(
+                z, w1_q_u32, w1_s, w2_q_u32, w2_s, t_ids, t_wts, norm_w, use_mpp=True, force_panel=True
+            )
+            assert np.max(np.abs(np.array(out_mpp.astype(mx.float32)) - ref_np)) < tol_panel
 
 
 # ===========================================================================
