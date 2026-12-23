@@ -2705,10 +2705,10 @@ def test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge()
     assert cow_store.stats()["active_leases"] == 0
 
 
-def test_growth_fits_tier2_sheds_decoding_sessions_under_high_b_deficit(
+def test_growth_fits_sheds_decoding_sessions_under_high_b_deficit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When idle bank entries cannot cover a decode growth deficit, Tier 2 sheds already-decoding V3 entries."""
+    """The saved states of turns that are already writing make room for a decode growth deficit."""
     from mtplx.batching.state import RequestPhase
     from mtplx.server.openai import _Qwen4BatchedExecutionDriver
 
@@ -2823,7 +2823,7 @@ def test_growth_fits_tier2_sheds_decoding_sessions_under_high_b_deficit(
     bank = _Bank()
     state.session_bank = bank
     monkeypatch.setattr(openai_mod, "_in_flight_session_ids", lambda _s: {"dec-a", "dec-b", "pf-c"})
-    # Initial deficit > 0 (active=95_000 vs line~85_000), after Tier 2 shrink drops to 50_000.
+    # Initial deficit > 0 (active=95_000 vs line~85_000), after the shrink drops to 50_000.
     active_seq = iter([95_000, 95_000, 50_000])
     monkeypatch.setattr(
         openai_mod,
@@ -2835,12 +2835,10 @@ def test_growth_fits_tier2_sheds_decoding_sessions_under_high_b_deficit(
     monkeypatch.setattr(openai_mod, "_release_allocator_pool", lambda: None)
 
     assert drv.growth_fits(10_000, dec_a) is True
-    # Tier 1 saw all 3 busy (0 reclaimable); Tier 2 dropped dec-a & dec-b while keeping pf-c & pf-c's donor!
-    assert len(price_log) == 2
-    assert price_log[0]["keep"] == {"dec-a", "dec-b", "pf-c"}
-    assert price_log[1]["keep"] == {"pf-c"}
-    assert (7, 8, 9) in price_log[1]["protect_keys"]
+    # dec-a & dec-b are writing, so their used-up states may go; pf-c still reads, so it and its donor stay.
+    assert len(price_log) == 1
+    assert price_log[0]["keep"] == {"pf-c"}
+    assert (7, 8, 9) in price_log[0]["protect_keys"]
     assert len(shrink_log) == 1
-    assert shrink_log[0]["reason"] == "qwen4_batch_growth_decode_shed"
     assert shrink_log[0]["keep"] == {"pf-c"}
     assert (7, 8, 9) in shrink_log[0]["protect_keys"]

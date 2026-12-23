@@ -31875,6 +31875,12 @@ def _run_prefill_admission(
                                 reason="prefill_admission_chain",
                                 protect_keys=set(restore["keys"]) | kept_keys,
                                 protect_session_ids=in_flight_ids,
+                                # Step 6 writes these out before they go.
+                                **(
+                                    {"spare_unsaved": True}
+                                    if _callable_accepts_keyword(chain_fn, "spare_unsaved")
+                                    else {}
+                                ),
                             )
                         except QueuedPersistenceCancelError as exc:
                             chain_evicted, terminal_evicted = exc.receipt or (0, 0)
@@ -37971,21 +37977,29 @@ class _Qwen4BatchedExecutionDriver:
                         if scheduler is not None
                         else set()
                     )
-                    busy = (_in_flight_session_ids(state) - other_waiting) | (
-                        {candidate_sid} if candidate_sid else set()
+                    # A turn that is already writing has read what it restored and
+                    # saves a new state when it ends, so its old one competes like
+                    # an idle chat's. With running turns fenced off, the first to
+                    # go was the chat that had just ended: an agent whose next
+                    # turn is a second away, and not on the SSD yet. The bank
+                    # gives up what the SSD holds first, then the least recently
+                    # used.
+                    writing = self._v3_decoding_only_session_ids(scheduler, slot)
+                    keep_sids = (
+                        (_in_flight_session_ids(state) - other_waiting)
+                        | ({candidate_sid} if candidate_sid else set())
+                    ) - writing
+                    still_reads = slot if candidate_sid not in writing else None
+                    donor_keys = self._collect_outstanding_donor_keys(bank, still_reads)
+                    protect_toks = (
+                        self._v3_slot_prompt_bank_keys(slot) if still_reads is not None else None
                     )
-                    protected_donor_keys = self._collect_outstanding_donor_keys(bank, slot)
-                    candidate_protect_tokens = self._v3_slot_prompt_bank_keys(slot)
                     price = getattr(bank, "reclaimable_nbytes", None)
 
-                    def _try_bank_shrink(
-                        keep_sids: set[str],
-                        donor_keys: set[tuple[int, ...]],
-                        protect_toks: Any,
-                        shrink_reason: str,
-                    ) -> bool:
+                    def _bank_gave_room() -> bool:
                         nonlocal deficit
-                        if bank.total_nbytes < deficit:
+                        held_before = int(bank.total_nbytes)
+                        if held_before < deficit:
                             return False
                         can_reclaim = True
                         if callable(price):
@@ -38031,56 +38045,19 @@ class _Qwen4BatchedExecutionDriver:
                         shrink_kw: dict[str, Any] = {
                             "protect_tokens": protect_toks,
                             "protect_session_ids": keep_sids,
-                            "reason": shrink_reason,
+                            "reason": "qwen4_batch_growth",
                         }
                         if _callable_accepts_keyword(bank.shrink_for_admission, "protect_keys"):
                             shrink_kw["protect_keys"] = donor_keys
-                        bank.shrink_for_admission(
-                            bank.total_nbytes - deficit,
-                            **shrink_kw,
-                        )
+                        bank.shrink_for_admission(held_before - deficit, **shrink_kw)
                         _release_allocator_pool()
                         deficit = shortfall()
-                        return True
+                        return int(bank.total_nbytes) < held_before
 
-                    _try_bank_shrink(
-                        busy,
-                        protected_donor_keys,
-                        candidate_protect_tokens,
-                        "qwen4_batch_growth",
-                    )
-                    if deficit > 0 and scheduler is not None and bank.total_nbytes >= deficit:
-                        # Emergency Tier 2: when idle bank entries cannot cover a real
-                        # growth deficit (would otherwise 507 live streams), allow
-                        # shedding already-restored V3 decoding sessions' obsolete RAM
-                        # snapshots while still protecting all waiting/prefill donors.
-                        decoding_only = self._v3_decoding_only_session_ids(scheduler, slot)
-                        emergency_busy = busy - decoding_only
-                        if emergency_busy != busy:
-                            c_phase = str(
-                                getattr(getattr(slot, "phase", None), "name", "") or ""
-                            ).upper()
-                            c_done = int(getattr(slot, "prompt_tokens_done", 0) or 0)
-                            c_len = int(getattr(slot, "prompt_len", 0) or 0)
-                            cand_already_decoding = (
-                                c_phase in ("DECODE_READY", "DECODING")
-                                and c_len > 0
-                                and c_done >= c_len
-                            )
-                            t2_donors = (
-                                self._collect_outstanding_donor_keys(bank, None)
-                                if cand_already_decoding
-                                else protected_donor_keys
-                            )
-                            t2_protect_toks = (
-                                None if cand_already_decoding else candidate_protect_tokens
-                            )
-                            _try_bank_shrink(
-                                emergency_busy,
-                                t2_donors,
-                                t2_protect_toks,
-                                "qwen4_batch_growth_decode_shed",
-                            )
+                    # Shared buffers make the bank's byte count an upper bound on
+                    # what a pass frees: go on while the Mac is still short.
+                    while deficit > 0 and _bank_gave_room():
+                        pass
         except Exception as exc:
             _note_guard_health(state, where="qwen4_batch_growth", error=exc)
             LOGGER.warning("Qwen4 cache growth check failed: %s", exc)

@@ -381,6 +381,50 @@ class TestTheAdmission:
         assert receipt["projected_bytes_after"] <= 96 * GIB
 
 
+    def test_a_conversation_kept_as_a_live_lease_is_written_out_too(self, cold, monkeypatch):
+        """The same moment for a conversation the bank holds as its live cache
+        only, as every lossless one-copy conversation is. The chain walk runs
+        before the release that writes conversations out, and it used to take
+        the lease and cancel its queued write: nothing was on disk."""
+
+        lane = _Lane()
+        bank = _bank(
+            cold, lane, max_entries=64, max_bytes=60 * GIB, per_session_max_bytes=GIB
+        )
+        manager = EngineSessionManager(bank=bank, idle_ttl_s=3600)
+        lease = bank.put(
+            runtime=_Runtime(),
+            token_ids=list(CONV),
+            cache=[_KV()],
+            logits=mx.array([[0.5, 1.5]], dtype=mx.float16),
+            hidden=mx.array([[[2.0, 3.0]]], dtype=mx.float16),
+            session_id="anon-conv",
+            keep_live_ref=True,
+            nbytes_override=2 * len(CONV) * FN_ROW,
+        )
+        assert lease is not None and lease.live_ref_only
+        assert "ssd_cold:anon-conv" in lane.pending
+        incoming = manager.get_or_create("anon-compaction")
+        assert incoming.try_begin_generation()
+        machine = _Machine(bank, base_gib=88.6, cache_gib=0.5, host_gib=6.0, lane=lane)
+        _install(monkeypatch, machine)
+        try:
+            receipt = srv._prefill_admission_shed(
+                _flash_next_state(manager),
+                prompt_ids=COMPACTION,
+                session_bank=bank,
+                session_id="anon-compaction",
+            )
+        finally:
+            incoming.end_generation()
+        assert receipt is not None and receipt.get("refused") is not True
+        assert receipt["terminal_entries_evicted"] == 0
+        assert not bank.has_session_entries("anon-conv")
+        assert cold.is_published(lease)
+        assert receipt["idle_release"]["written_out_entries"] == 1
+        assert lane.pending == {}
+
+
 def _starved(at_s: float, compressor_gib: float):
     """A Mac losing to compression: free pages under the abort floor while
     the compressor grows fast (the guard's death signature)."""

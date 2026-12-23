@@ -12269,6 +12269,7 @@ class SessionBank:
         protect_keys: Any = None,
         protected_donor_keys: Any = None,
         protect_session_ids: Any = None,
+        spare_unsaved: bool = False,
     ) -> tuple[int, int]:
         """Escalating eviction for the admission shed (#447).
 
@@ -12295,6 +12296,9 @@ class SessionBank:
         restore plan (validated with the request's identity) and
         ``protect_session_ids`` spares every session that is generating or
         being released: the walk took their snapshots too.
+        ``spare_unsaved`` leaves a conversation whose own SSD write is still
+        queued to the caller's next step, which writes it out before letting
+        it go (``release_sessions``); dropped here it would be read again.
         Returns ``(non_terminal_evicted, terminal_evicted)``.
         """
         target = max(0, int(target_bytes))
@@ -12356,6 +12360,8 @@ class SessionBank:
             if entry.session_id and entry.session_id in busy_sessions:
                 return False
             if self._persistence_active_for(entry):
+                return False
+            if spare_unsaved and self._awaits_queued_write(entry):
                 return False
             return _evictable(entry) or entry.live_ref_only
 
