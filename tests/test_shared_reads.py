@@ -137,16 +137,17 @@ class Machine:
             session_id=name, hidden_variant="post_norm", mtp_history_policy="cycle",
         )
 
-    def ask(self, name, ids, out=4, on_token=None, shared=None):
+    def ask(self, name, ids, out=4, on_token=None, shared=None, sampler=None, grammar=None):
         self.sent[name] = []
         return self.sched.submit(
             V3RequestSpec(
                 request_id=name, prompt_ids=tuple(ids), max_tokens=out, verify_width=1, shared_prefix_tokens=shared,
+                has_grammar=grammar is not None,
                 metadata={
-                    "session_id": name,
+                    "session_id": name, "sampler": sampler,
                     "token_callback": on_token or (lambda tokens: self.sent[name].append(self.now)),
                     "generation_kwargs": {
-                        "session_bank": self.bank, "session_id": name, "generation_mode": "ar",
+                        "session_bank": self.bank, "session_id": name, "generation_mode": "ar", "constraint_spec": grammar,
                         "commit_prompt_prefix_to_bank": False, "commit_final_state_to_bank": False,
                     },
                 },
