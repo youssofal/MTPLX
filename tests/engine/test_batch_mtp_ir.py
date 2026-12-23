@@ -100,6 +100,16 @@ def test_three_drafts_write_one_bank_with_or_without_page_inputs():
     assert [(b.id, b.role, b.index) for b in ir.buffers] == [(0, "input", 3), (2, "temp", -1)]
     assert [s.bindings[0][1] for s in ir.steps] == [2, 2] + [0] * 6
 
+    # And the old banks' memory may go to other arrays once they are copied: those get buffers of their own.
+    ir = recorded(3)
+    ir.steps += [_step("gemv", (3, 0, 0, "w")), _step("gemv", (3, 1, 0, "w")), _step("add", (0, 0, 0, "r"), (1, 1, 0, "r"))]
+    reuse_draft_banks(ir)
+    assert ir.check() == [] and ir.output_alias == {7: 3} and len(ir.steps) == 9
+    assert [b.role for b in ir.buffers] == ["input", "temp", "temp"]
+    one, two = (b.id for b in ir.buffers[1:])
+    assert {b for s in ir.steps[:6] for _, b, _, _ in s.bindings} == {0}
+    assert sorted(b for s in ir.steps[6:8] for _, b, _, _ in s.bindings) == sorted(b for _, b, _, _ in ir.steps[8].bindings) == [one, two]
+
     # Somebody still reads the bank as the second row left it: that copy stays, the first one goes.
     ir = recorded(3)
     ir.steps.append(_step("gather", (0, 1, 0, "r")))

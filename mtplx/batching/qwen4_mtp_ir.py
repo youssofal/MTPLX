@@ -4,7 +4,7 @@ import struct
 from collections import Counter
 from dataclasses import replace
 
-from ..engine.ir import ProgramIR
+from ..engine.ir import BufferIR, ProgramIR
 from ..kernels.gdn_batched_commit import COMMIT_KERNEL
 
 
@@ -46,9 +46,13 @@ def _write_in_place(ir: ProgramIR, banks) -> None:
 
 
 def _drop_bank_copy(ir: ProgramIR, i: int, o: int) -> bool:
+    """Take the first copy of input bank ``i`` out, and let the rows after it write into the input.
+
+    The library's memory comes from a pool: a buffer may be a little longer than its array, may have
+    held another array before the copy, and the old bank's may hold another one after it.
+    """
     src, dst = ir.inputs[i], ir.outputs[o]
     a = src.buffer
-    # A recorded length may be more than the array's: the library hands out a free buffer a little too long.
     views = Counter(array.buffer for array in ir.inputs + ir.outputs)
     buffers = {b.id: b for b in ir.buffers}
     if (a < 0 or views[a] != 1 or i in ir.output_alias.values() or o in ir.output_alias
@@ -57,17 +61,19 @@ def _drop_bank_copy(ir: ProgramIR, i: int, o: int) -> bool:
             or dst != replace(src, buffer=dst.buffer) or buffers[a].nbytes < src.nbytes
             or not 0 < src.data_size < 2**32):
         return False
-    old = _uses(ir, [a])[a]
-    if not old:
-        return False
-    pos = old[-1][0]
-    copy = ir.steps[pos]
     # The library's two forms of a whole copy, by size: one element a thread, or four and the count.
     pairs = "copy" + src.dtype * 2
-    each, count = {
-        "v_" + pairs: (1, []), "vn_" + pairs: (4, [(2, src.data_size.to_bytes(4, "little"))]),
-    }.get(copy.kernel_name, (0, None))
-    if (not each or len(copy.bindings) != 2 or copy.inline != count
+    forms = {"v_" + pairs: (1, []), "vn_" + pairs: (4, [(2, src.data_size.to_bytes(4, "little"))])}
+    old = _uses(ir, [a])[a]
+    pos = next((i for i, *use in old if use == [0, 0, "r"] and ir.steps[i].kernel_name in forms), None)
+    if pos is None:
+        return False
+    copy = ir.steps[pos]
+    each, count = forms[copy.kernel_name]
+    later = [use for use in old if use[0] > pos]  # another array writes first, a reader needs the old bank
+    if later and later[0][3] != "w":
+        return False
+    if (len(copy.bindings) != 2 or copy.inline != count
             or copy.dispatch[:2] != ("threads", (src.data_size // each, 1, 1))
             or copy.indirect_grid is not None or copy.mark):
         return False
@@ -79,7 +85,6 @@ def _drop_bank_copy(ir: ProgramIR, i: int, o: int) -> bool:
         return False
     # Require the exact copy-then-scatter pattern. Carry the ordering
     # edge onto the scatter, including in recorded-barrier mode.
-    # Until the copy its memory may have served some other array of the same step.
     new = _uses(ir, [b])[b]
     earlier = sum(use[0] < pos for use in new)
     new = new[earlier:]
@@ -93,8 +98,14 @@ def _drop_bank_copy(ir: ProgramIR, i: int, o: int) -> bool:
         buffers[b].role, buffers[b].index = "temp", -1
     else:
         ir.buffers = [buf for buf in ir.buffers if buf.id != b]
+    now = {b: a}
+    if later:
+        now[a] = max(buffers) + 1
+        ir.buffers.append(BufferIR(now[a], "temp", buffers[a].nbytes))
     for step in ir.steps[pos:]:
-        step.bindings = [(slot, a if buf == b else buf, off, rw) for slot, buf, off, rw in step.bindings]
+        step.bindings = [(slot, now.get(buf, buf), off, rw) for slot, buf, off, rw in step.bindings]
+        if step.indirect_grid and step.indirect_grid[0] in now:
+            step.indirect_grid = now[step.indirect_grid[0]], step.indirect_grid[1]
     if last:
         ir.outputs[o] = replace(dst, buffer=a)
         ir.output_alias[o] = i
