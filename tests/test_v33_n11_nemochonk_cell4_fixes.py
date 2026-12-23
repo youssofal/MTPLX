@@ -2567,10 +2567,12 @@ def test_r2_p1_mxfp8_digest_and_cell4c_speed_bottlenecks(monkeypatch) -> None:
     ):
         with patch.object(nax_detect, "nax_available", return_value=False):
             nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.bfloat16), mx.zeros((64, 64), mx.bfloat16))
-            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.float16), mx.zeros((64, 64), mx.float16))
+            # The 512 expert scores stay direct; only a vocabulary fills the 64-wide tiles.
+            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.float16), mx.zeros((512, 64), mx.float16))
+            nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.float16), mx.zeros((8192, 64), mx.float16))
         with patch.object(nax_detect, "nax_available", return_value=True):
             nemochonk_lm_head.lm_head_f32(mx.zeros((6, 64), mx.bfloat16), mx.zeros((64, 64), mx.bfloat16))
-    assert lm_routes == ["decode", "tiled", "tiled"]
+    assert lm_routes == ["decode", "decode", "tiled", "tiled"]
 
     # 4. MTP 4,241-token Nano prefill runs in exactly 3 chunks [2048, 2048, 145] with exact 4,240 MTP history!
     chunk_lens: list[int] = []

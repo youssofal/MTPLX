@@ -301,8 +301,10 @@ def lm_head_f32(
     # Auto-tile M >= 2 only when hardware MMA matches input dtype natively without
     # FP16 staging loss (M5 NAX MPP supports native BF16 & FP16; M1-M4 SIMD MMA
     # supports native FP16). Non-NAX BF16 stays on direct FP32 GEMV (< 2e-4 exact).
+    # The SIMD tiles are 64 outputs wide: the 512 expert scores would fill eight
+    # threadgroups and leave most GPU cores idle, so small heads stay direct too.
     use_tiled = (
-        ((M >= 2) and (want_mpp or io_bf16 == 0))
+        ((M >= 2) and (want_mpp or (io_bf16 == 0 and V >= 8192)))
         if force_tiled is None
         else bool(force_tiled)
     )
