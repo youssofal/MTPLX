@@ -84,7 +84,8 @@ class Walk:
 class Rehearsal:
     """One rehearsal on its way through the serving loop."""
 
-    context: int = 0  # tokens of chat the memory is laid out for
+    context: int = 0  # tokens of chat the memory is to be laid out for
+    held: int = 0  # tokens it was laid out for: 0 on a lane that keeps it in another form
     seconds: float | None = None  # rounds stop after this long, whatever is left to prove
     walk: Walk | None = None  # started by the lane that takes the answer: it knows the widths
     begun: float = field(default_factory=time.perf_counter)

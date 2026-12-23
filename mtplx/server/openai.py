@@ -59403,6 +59403,9 @@ class _BackgroundWarmup:
         with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1100)) as rehearsal:
             generated = self._generate(prompt, max_tokens=None, vision_splice=splice)
         step["rounds"] = (generated.get("stats") or {}).get("verify_calls")
+        if rehearsal.context and not rehearsal.held:
+            step["error"] = "this model's memory cannot be laid out for a longer chat"
+            return False
         return rehearsal.walk is not None and rehearsal.walk.proved
 
     # Warming prefills must yield to real traffic quickly: the

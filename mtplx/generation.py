@@ -25327,8 +25327,8 @@ def generate_mtpk(
             if ccopy_active and copy_bank_enabled and compiled_verify_bank is not None else (),
         )
         stop_token_ids, adaptive_policy, _v3_lookup_active = set(), None, False
-        for _held in (cache, mtp_history_cache):
-            _rehearsal.stretch(_held or (), _rehearsing.context)
+        _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context)
+        _rehearsal.stretch(mtp_history_cache or (), _rehearsing.held)
     while len(tokens) < max_tokens:
         if _walk is not None:
             _walk_now = (_draft_native_rounds, _round_coverage.native_rounds)

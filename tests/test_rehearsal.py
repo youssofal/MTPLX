@@ -112,7 +112,7 @@ def test_the_idle_server_rehearses_first_and_right_after_a_turn(monkeypatch):
         now = rehearsal.active()
         ran.append(None if now is None else now.context)
         if now is not None:
-            now.walk = SimpleNamespace(proved=True)
+            now.walk, now.held = SimpleNamespace(proved=True), now.context
         return {"tok_s": 1.0, "stats": {}}
 
     monkeypatch.setattr(server, "_run_generation", generate)
@@ -161,7 +161,7 @@ def test_a_chat_that_outgrows_the_prepared_sizes_gets_the_next_one(monkeypatch):
 
     def generate(state, prompt_ids, **kwargs):
         contexts.append(rehearsal.active().context)
-        rehearsal.active().walk = SimpleNamespace(proved=True)
+        rehearsal.active().walk, rehearsal.active().held = SimpleNamespace(proved=True), rehearsal.active().context
         return {"stats": {}}
 
     monkeypatch.setattr(server, "_run_generation", generate)
@@ -213,3 +213,20 @@ def test_a_rehearsal_prints_no_fallback_warning(caplog):
     assert not caplog.records
     say()
     assert len(caplog.records) == 1
+
+
+def test_a_rehearsal_that_could_not_lay_out_the_chat_says_so(monkeypatch):
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: 2048, (2048, 16384)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+
+    def generate(state, prompt_ids, **kwargs):
+        rehearsal.active().walk = SimpleNamespace(proved=True)
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    status = {}
+    server._BackgroundWarmup(make_state(scheduler), status, [1]).submit(0)
+    scheduler.drain()
+    short, long = status["background"]["steps"]
+    assert short["state"] == "ok" and long["state"] == "incomplete" and long["error"]

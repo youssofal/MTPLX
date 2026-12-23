@@ -12120,7 +12120,7 @@ def lay_out_rehearsal(
     model = _text_model_of(rt)
     cache = _make_prefill_cache(rt, model, rehearsal.context)
     mx.eval(model(mx.array([invented_tokens(24)]), cache=cache))
-    held = stretch(cache, rehearsal.context)
+    held = rehearsal.held = stretch(cache, rehearsal.context)
     if not held:
         return prompt, None, 0
     return [*opening, *invented_tokens(held + 16 - len(opening))], cache, held
