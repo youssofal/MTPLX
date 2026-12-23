@@ -30,6 +30,7 @@ from .backends.registry import (
     ModelCompatibilityError,
     engine_version_blocker,
 )
+from .metal_files import broken_install
 from .mtp_adapters import (
     install_saved_mtp_lora_adapter,
     merge_installed_mtp_lora_adapters,
@@ -1346,6 +1347,9 @@ def load(
     that step to their existing startup stage.
     """
     path = Path(model_path)
+    # Before anything can take a slower path because a kernel module does not import.
+    if problem := broken_install():
+        raise ModelCompatibilityError(problem)
     resolved_ple_decision = _apply_preload_ple_pin_policy(
         path,
         ple_pin_decision=ple_pin_decision,
