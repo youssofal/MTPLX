@@ -11109,6 +11109,34 @@ def _anthropic_prompt_too_long(exc: HTTPException) -> HTTPException | None:
     )
 
 
+# Claude Code (2.1.355) hangs up on a request that has sent nothing for 300 s
+# and sends it again, whatever API_TIMEOUT_MS says. A turn can wait that long
+# before its stream exists: for the save of the turn before it, behind another
+# agent's long prompt. Past this wait the stream opens and ticks. Refusals come
+# much sooner and keep their status code.
+ANTHROPIC_STREAM_OPENS_AFTER_S = 30.0
+
+
+async def _openai_sse_once_ready(pending: "asyncio.Task[Any]"):
+    """The stream of a chat request that is still being prepared: keep-alives
+    until it is ready, then its own events, or its refusal as an error event."""
+
+    try:
+        while not pending.done():
+            yield SSE_KEEPALIVE_COMMENT
+            await asyncio.wait({pending}, timeout=SSE_KEEPALIVE_DEFAULT_INTERVAL_S)
+        try:
+            response = pending.result()
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+            yield f"data: {json.dumps({'error': detail}, default=str)}\n\n"
+            return
+        async for chunk in response.body_iterator:
+            yield chunk
+    finally:
+        pending.cancel()
+
+
 async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
     message_id = "msg_" + uuid.uuid4().hex
     next_block_index = 0
@@ -74326,8 +74354,22 @@ def create_app(state: ServerState) -> FastAPI:
             defer_tools=_served_template_lists_tools_as_json_lines(state),
         )
         chat_request.stream = bool(request.stream)
+        pending = asyncio.ensure_future(chat_completions(raw_request, chat_request))
         try:
-            response = await chat_completions(raw_request, chat_request)
+            if request.stream:
+                await asyncio.wait({pending}, timeout=ANTHROPIC_STREAM_OPENS_AFTER_S)
+                if not pending.done():
+                    return StreamingResponse(
+                        _anthropic_stream_from_openai_sse(
+                            _openai_sse_once_ready(pending), model=state.model_id
+                        ),
+                        media_type="text/event-stream",
+                        headers=_reply_headers(None),
+                    )
+            response = await pending
+        except asyncio.CancelledError:
+            pending.cancel()
+            raise
         except HTTPException as exc:
             too_long = _anthropic_prompt_too_long(exc)
             if too_long is None:

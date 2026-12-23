@@ -14,8 +14,10 @@ before it read and wrote, so the server reads only what is new.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -311,3 +313,62 @@ def test_a_conversation_the_mac_cannot_hold_asks_claude_code_to_compact(served, 
     assert "insufficient memory: 3.1 GiB over." in error["message"]
     # The words Claude Code answers by compacting and carrying on.
     assert error["message"].startswith("prompt is too long: 212345 tokens") is (status == 400)
+
+
+def _held(monkeypatch, seconds: float) -> None:
+    """The turn waits ``seconds`` for the save of the turn before it."""
+    monkeypatch.setattr(oa, "ANTHROPIC_STREAM_OPENS_AFTER_S", 0.05)
+    monkeypatch.setattr(oa, "SSE_KEEPALIVE_DEFAULT_INTERVAL_S", 0.05)
+    monkeypatch.setattr(oa, "_resolve_pending_postcommit", lambda *_args: time.sleep(seconds))
+
+
+def _events(window: ClaudeCode, client: TestClient) -> list[dict]:
+    response = client.post("/v1/messages", headers=window.headers("main"), json=window.body(window.wire()))
+    assert response.status_code == 200
+    return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+
+
+def test_a_turn_held_behind_other_work_opens_its_stream(served, monkeypatch):
+    """Claude Code hangs up after 300 silent seconds and sends the turn again."""
+    client, _prompts, _sessions, replies = served
+    replies += [DONE, DONE, DONE]
+    window = ClaudeCode(client)
+    window.say("Fix the failing tests.")
+    window.turn()
+    _held(monkeypatch, 0.5)
+    window.say("Go on.")
+    events = _events(window, client)
+    assert events[0]["type"] == "message_start"
+    thinking = [e["delta"]["thinking"] for e in events if e.get("delta", {}).get("type") == "thinking_delta"]
+    # Ticks Claude Code counts as life, then the answer as if nothing had happened.
+    assert thinking[:3] == ["", "", ""] and "".join(thinking) == "All green."
+    assert [block["type"] for block in window.turn()] == ["thinking", "text"]
+
+
+def test_a_refusal_after_the_stream_opened_is_an_error_event(served, monkeypatch):
+    client, _prompts, _sessions, replies = served
+    replies += [DONE]
+    window = ClaudeCode(client)
+    window.say("Fix the failing tests.")
+    window.turn()
+    _held(monkeypatch, 0.3)
+
+    def refuse(*_args, **_kwargs):
+        raise _refusal(retry_when="after_in_flight_requests_finish")
+
+    monkeypatch.setattr(oa, "_reject_memory_short_before_stream", refuse)
+    window.say("Go on.")
+    last = _events(window, client)[-1]
+    assert (last["type"], last["error"]["message"]) == ("error", "insufficient memory: 3.1 GiB over.")
+
+
+def test_a_client_that_leaves_while_held_takes_its_request_along():
+    async def leave() -> bool:
+        pending = asyncio.ensure_future(asyncio.sleep(60))
+        stream = oa._openai_sse_once_ready(pending)
+        assert await anext(stream) == oa.SSE_KEEPALIVE_COMMENT
+        await stream.aclose()
+        await asyncio.wait({pending}, timeout=1)
+        return pending.cancelled()
+
+    assert asyncio.run(leave())
