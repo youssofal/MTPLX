@@ -26,12 +26,16 @@ def _server(lm, *, lanes: int = 32, drafts: int = 2):
 def test_a_fresh_groups_first_choice_comes_before_the_depths_it_may_move_to() -> None:
     planner = MtpGroupPlanner()
     plan = gr.steps(planner, 2)
+    last = [s[:3] for s in plan if s[3]]
+    assert [s[3] for s in plan] == sorted(s[3] for s in plan)
+    plan = [s[:3] for s in plan if not s[3]]
     plan, plain = plan[:-len(gr.PLAIN)], plan[-len(gr.PLAIN):]
     assert plain == [(16_384, n, 0) for n in (12, 16, 24, 32)]
     assert len(plan) == len(set(plan)) == len(gr.CHATS) * (1 + sum(min(2, most_drafts(n)) for n in gr.AGENTS))
     assert all(d or n == 1 for _, n, d in plan)
     assert all(n * (1 + d) <= 16 for _, n, d in plan)
     first = {n: planner.choose_depth(n, min(2, most_drafts(n)), min_depth=1, mode_key="sampled") for n in gr.AGENTS}
+    assert last == [(16_384, n, first[n]) for n in gr.AGENTS]  # the same picks, drafting from every word
     picks = [d == first[n] for _, n, d in plan]
     assert picks == sorted(picks, reverse=True)
     assert [n for _, n, _ in plan[:3]] == [2, 4, 1]
@@ -61,14 +65,14 @@ def fake_engine(monkeypatch):
 
 def test_the_idle_server_proves_every_step_and_goes_on_where_a_request_stopped_it(fake_engine) -> None:
     state, driver = _server(_build_mini_qwen4_lm())
+    count = sum(not all_words for *_, all_words in gr.steps(driver.mtp_planner, 2))  # this model has no short word list
     calls = iter([False] * 5 + [True])  # a request arrives during the second step
     assert gr.run(state, lambda: next(calls)) is False
-    done = len(gr.steps(driver.mtp_planner, 2)) - len(driver._batch_mtp_runner.unproved)
-    assert done == 1
+    assert count - len(driver._batch_mtp_runner.unproved) == 1
     assert gr.run(state, lambda: False) is True
     assert driver._batch_mtp_runner.unproved == []
     assert gr.run(state, lambda: False) is True  # nothing is run twice
-    assert len(set(fake_engine)) == len(gr.steps(driver.mtp_planner, 2))
+    assert len(set(fake_engine)) == count
     # The chats end just inside the size they stand for, and the driver's own group was never touched.
     assert {(pages, rows) for pages, rows, _, _ in fake_engine} == {(64, 16_172), (64, 300), (128, 32_556), (256, 65_324)}
     assert driver._active_cache is None and not driver._live_slots
@@ -80,6 +84,18 @@ def test_only_groups_that_fit_this_server_are_rehearsed(fake_engine) -> None:
     assert gr.run(state, lambda: False) is True
     assert {n for *_, n, _ in fake_engine} == {1, 2, 3} and {d for *_, d in fake_engine} == {0, 1}
     assert {pages for pages, *_ in fake_engine} == {64}
+
+
+def test_a_group_in_another_script_is_rehearsed_with_every_word(fake_engine, monkeypatch) -> None:
+    drafted = []
+    decode = qwen4_mtp.decode
+    monkeypatch.setattr(qwen4_mtp, "decode", lambda stage, states, *a: drafted.append({s.extra["draft_vocabulary"].full for s in states}) or decode(stage, states, *a))
+    monkeypatch.setattr(qwen4_mtp._Runner, "short_head", ("projection", "words"))
+    monkeypatch.setattr(gr, "CHATS", (16_384,))
+    state, driver = _server(_build_mini_qwen4_lm(), lanes=4)
+    assert gr.run(state, lambda: False) is True
+    # Drafts from the likely words first, then 2, 4, 1 and 3 agents once more from the whole vocabulary.
+    assert drafted[0] == {False} and drafted[-4:] == [{True}] * 4 and drafted == sorted(drafted, key=lambda full: full == {True})
 
 
 def test_a_long_chat_is_laid_out_without_its_memory() -> None:
