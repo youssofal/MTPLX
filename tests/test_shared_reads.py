@@ -432,6 +432,26 @@ def test_a_first_token_that_fails_does_not_end_the_agents_read_with_it(machine, 
     assert other.phase == RequestPhase.FINISHED and other.emitted_tokens == alone(prompt(6, 250))
 
 
+def test_a_token_an_agent_cannot_take_does_not_end_the_others_in_its_round(machine, alone):
+    taken = []
+
+    def takes_one(tokens):
+        if taken:
+            raise ValueError("this client cannot take a second token")
+        taken.append(tokens)
+
+    m = machine()
+    m.sched.hooks = hooks = object.__new__(server._ServerV3SchedulerHooks)
+    hooks.state, hooks.qwen4_driver, hooks.qwen4_coordinator = m.driver.state, m.driver, m.coordinator
+    broken, other = m.ask("broken", prompt(5, 200), on_token=takes_one), m.ask("other", prompt(6, 250))
+    m.finish(broken, other)
+    assert len(taken) == 1
+    assert broken.phase == RequestPhase.FAILED and isinstance(broken.error, ValueError)
+    assert broken.error.__traceback__ is None
+    assert other.phase == RequestPhase.FINISHED and other.emitted_tokens == alone(prompt(6, 250))
+    assert not m.held()
+
+
 def test_a_checkpoint_that_fails_ends_only_its_own_agent(machine, alone, monkeypatch):
     m = machine()
     capture = m.driver._capture_v3_gdn_checkpoint

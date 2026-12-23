@@ -46087,6 +46087,10 @@ class _ServerV3SchedulerHooks:
                             if res_idx is not None and 0 <= res_idx < len(out_results):
                                 out_results[res_idx] = cancelled_res
                             continue
+                        except Exception as exc:
+                            # This agent cannot take its tokens. The round was good for the others.
+                            out_results[res_idx] = replace(res, finished=True, error=exc)
+                            continue
                 if slot.cow_view is not None:
                     slot.metadata["v3_cow_copies"] = int(
                         getattr(slot.cow_view, "cow_copies_performed", 0) or 0

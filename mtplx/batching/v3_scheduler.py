@@ -686,6 +686,8 @@ class V3DecodeStepResult:
     stop_reason: StopReason = StopReason.NONE
     commit: DecisionCommit | None = None
     emitted_token_ids: tuple[int, ...] = ()
+    #: This stream's own failure, in a round that went well for the others.
+    error: BaseException | None = None
 
 
 @dataclass(frozen=True)
@@ -5414,6 +5416,12 @@ class V3ContinuousScheduler:
                                 phase=RequestPhase.CANCELLED,
                                 stop_reason=StopReason.CANCELLED,
                                 now=mb_end,
+                            )
+                            terminals.append(s)
+                        elif res.error is not None:
+                            s.error = _detach_exception_traceback(res.error)
+                            self._release_active_slot_locked(
+                                s, phase=RequestPhase.FAILED, stop_reason=StopReason.ERROR, now=mb_end
                             )
                             terminals.append(s)
                         else:
