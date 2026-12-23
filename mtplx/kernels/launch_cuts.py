@@ -109,7 +109,6 @@ DEFAULT_ON = frozenset(
         "moe_prefill_combine",
         "moe_one_row",
         "moe_shared",
-        "moe_wide",
         "one_read_rows",
         "recurrent_projections",
         "qsa_block_topk",
@@ -136,9 +135,6 @@ ADMITTED_BEYOND_A = {
     # Founder, 20 Nov 2026: "the long context attention". The portable form
     # checks the target's bits and races its actual verify width on this Mac.
     "packed_verify_attention": "C",
-    # Rounds of several agents only. Over 8,192 tokens at 16 rows its products are as close to 32-bit
-    # arithmetic as the ones they replace (mean KL 0.0244 against 0.0247).
-    "moe_wide": "C",
 }
 
 
@@ -488,6 +484,8 @@ HOMES = (
     "mtplx.kernels.gdn_deferred_verify",
     "mtplx.kernels.moe_grouped_verify",
     "mtplx.kernels.moe_wide",
+    "mtplx.kernels.nax_codes",
+    "mtplx.kernels.qsa_group_attend",
     "mtplx.kernels.kv_int8_nax_attend",
 )
 

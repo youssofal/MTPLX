@@ -768,6 +768,7 @@ struct ModelPickerOverlay: View, Equatable {
             displayName: row.displayName,
             detail: row.option.localizedDetail,
             isInstalled: row.isInstalled,
+            checking: row.checking,
             isOnDisconnectedDrive: row.option.isOnDisconnectedDrive,
             needsRepair: check?.isRepairNeeded == true || row.needsLocalRepair,
             repairDetail: row.localIntegrityReport?.summary,
@@ -1485,9 +1486,9 @@ struct ModelPickerOverlay: View, Equatable {
             await previous?.value
             guard !Task.isCancelled else { return }
             let downloader = backend.modelDownloader
-            if preparedRows.isEmpty {
-                // Nothing was ever listed (the first launch after an install
-                // or an update): draw the folders as they look, at once.
+            if preparedRows.isEmpty, PackCheckMemo.canGuess {
+                // Nothing is listed yet (the first launch after an install
+                // or an update): draw what the last run found, at once.
                 // The checked list below takes its place row for row.
                 let (rows, references) = await Self.pickerRows(signature, downloader: downloader, guessing: true)
                 guard !Task.isCancelled else { return }
@@ -1523,8 +1524,8 @@ struct ModelPickerOverlay: View, Equatable {
         }
     }
 
-    /// The list's rows, read off the main thread. Guessed: each pack as its
-    /// folder looks (see `PackCheckMemo.guessing`), nothing kept. Checked:
+    /// The list's rows, read off the main thread. Guessed: each pack as the
+    /// last run left it (see `PackCheckMemo.guessing`), nothing kept. Checked:
     /// every pack verified, weight-file headers included, and remembered.
     private nonisolated static func pickerRows(
         _ signature: ModelPickerCatalogSignature,
@@ -1635,6 +1636,10 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
     /// optional drafter). Surfaces `Needs repair` even offline.
     let localIntegrityReport: ModelPackIntegrityReport?
     var needsLocalRepair: Bool { localIntegrityReport != nil }
+    /// A first list after an install or an update: the model's folder is
+    /// there and the last run did not know it, so nobody has said yet
+    /// whether the pack in it is whole. The checked list says.
+    let checking: Bool
     /// The section the row is listed under.
     let familyGroup: ModelPickerFamilyGroup
     /// What the V3 badge asks of the pack's config, read with the row.
@@ -1690,6 +1695,7 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
         self.id = option.id
         self.displayName = option.displayName
         self.isInstalled = effectiveInstalledPath != nil
+        self.checking = PackCheckMemo.guessing && effectiveInstalledPath == nil && option.hasFolder(in: modelLibrary)
         self.installedPath = effectiveInstalledPath
         self.localIntegrityReport = brokenReport
         self.resolvedReference = effectiveInstalledPath ?? option.hfModelID
@@ -1932,6 +1938,8 @@ struct ModelRowView: View {
     let displayName: String
     let detail: String
     let isInstalled: Bool
+    /// The folder is there and its pack has not been verified yet.
+    var checking = false
     var isOnDisconnectedDrive = false
     /// The engine found a required file missing or the wrong size. The
     /// chip says so; the strip at the top of the menu repairs it.
@@ -2101,8 +2109,10 @@ struct ModelRowView: View {
     private var statusBadge: some View {
         // A pack with files to repair is neither "Installed" nor a plain
         // "HF" download: it is on disk and needs a few files back.
-        let tint = isInstalled && !needsRepair ? Brand.accentChrome : Brand.warning
-        let label = needsRepair
+        let tint = checking ? Brand.typeSecondary : (isInstalled && !needsRepair ? Brand.accentChrome : Brand.warning)
+        let label = checking
+            ? tr("Checking")
+            : needsRepair
             ? tr("Needs repair")
             : (isInstalled ? tr("Installed") : (isOnDisconnectedDrive ? tr("Not connected") : tr("HF")))
         Text(label)

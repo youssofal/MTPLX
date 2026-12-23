@@ -459,12 +459,15 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
         pg = max(4, int(self.page_size_tokens))
         return self.bytes_per_row * (self.layers - self.draft_layers) * pg // self.layers
 
-    def _drafts(self, slots: list[Any]) -> list[int]:
-        """Tokens of draft history each of ``slots`` holds, or will."""
-        return [
+    def _drafts(self, slots: list[Any]) -> tuple[list[int], list[int]]:
+        """Tokens of draft history each of ``slots`` holds or will: those that can share the draft head's
+        pool, and those that wait with their streams, because a group too wide to draft has no such pool."""
+        rows = sorted((
             max(0, int(getattr(s, "reserved_tokens", 0) or 0) - (self.draft_base(s) if self.draft_base else 0))
             for s in slots if int(getattr(s, "verify_width", 1) or 1) > 1
-        ]
+        ), reverse=True)
+        most = self.ar_cutoff_batch - 1 if self.ar_cutoff_batch and len(slots) >= self.ar_cutoff_batch else len(rows)
+        return rows[:most], rows[most:]
 
     def pool_needs(self, slots: list[Any]) -> tuple[int, int, int]:
         """Pages ``slots`` need: in the pool the group writes in, in the one beside it, and in the draft head's.
@@ -481,7 +484,7 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
         if not there and (together or 2 * len(plain) > len(merging)):
             plain = set()
         pg = max(4, int(self.page_size_tokens))
-        drafts = sum(-(-rows // pg) for rows in self._drafts(merging))
+        drafts = sum(-(-rows // pg) for rows in self._drafts(merging)[0])
         return (
             self._paged_pool_cap([s for s in merging if id(s) not in plain]),
             self._paged_pool_cap([s for s in merging if id(s) in plain]),
@@ -500,9 +503,9 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
         pg = max(4, int(self.page_size_tokens))
         needs = self.pool_needs(slots)
         group, beside, draft = (max(two) * pg for two in zip(self.held_pools(), needs))
-        apart = self._partition_ar_sampler_slots(slots)[2]
+        merging, _, apart = self._partition_ar_sampler_slots(slots)
         rows = group + beside + self._own_rows(apart)
-        draft += sum(self._drafts(apart))
+        draft += sum(self._drafts(merging)[1]) + sum(map(sum, self._drafts(apart)))
         return (self.layers - self.draft_layers) * rows + self.draft_layers * draft, max(needs) * pg
 
     def slot_reserved_bytes(self, slot: Any) -> int:

@@ -11166,6 +11166,35 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
             "content_block_stop", {"type": "content_block_stop", "index": index}
         )
 
+    def sign_of_life() -> list[str]:
+        """An event that says nothing, on the block that is open now."""
+        nonlocal active_thinking_index, next_block_index, opened_any_block
+        events: list[str] = []
+        if active_text_index is not None:
+            index, delta = active_text_index, {"type": "text_delta", "text": ""}
+        elif active_thinking_index is None and opened_tool_block:
+            index, delta = next_block_index - 1, {"type": "input_json_delta", "partial_json": ""}
+        else:
+            if active_thinking_index is None:
+                active_thinking_index = next_block_index
+                next_block_index += 1
+                opened_any_block = True
+                events.append(
+                    start_content_block(
+                        active_thinking_index,
+                        {"type": "thinking", "thinking": "", "signature": "mtplx-reasoning"},
+                    )
+                )
+            index, delta = active_thinking_index, {"type": "thinking_delta", "thinking": ""}
+        events.append(
+            _anthropic_sse(
+                "content_block_delta",
+                {"type": "content_block_delta", "index": index, "delta": delta},
+            )
+        )
+        return events
+
+    quiet_since = time.perf_counter()
     try:
         async for data in _iter_sse_data(body_iterator):
             if data.startswith(":"):
@@ -11185,27 +11214,8 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
                 # the model's own reasoning (which streams first on
                 # thinking-default models) continues seamlessly in the
                 # same block once prefill completes.
-                if active_thinking_index is None and active_text_index is None:
-                    active_thinking_index = next_block_index
-                    next_block_index += 1
-                    opened_any_block = True
-                    yield start_content_block(
-                        active_thinking_index,
-                        {
-                            "type": "thinking",
-                            "thinking": "",
-                            "signature": "mtplx-reasoning",
-                        },
-                    )
-                if active_thinking_index is not None:
-                    yield _anthropic_sse(
-                        "content_block_delta",
-                        {
-                            "type": "content_block_delta",
-                            "index": active_thinking_index,
-                            "delta": {"type": "thinking_delta", "thinking": ""},
-                        },
-                    )
+                for event in sign_of_life():
+                    yield event
                 continue
             if data == "[DONE]":
                 break
@@ -11241,12 +11251,23 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
                     },
                 )
                 return
+            if (
+                payload.get("mtplx_progress") is not None
+                and time.perf_counter() - quiet_since >= SSE_KEEPALIVE_DEFAULT_INTERVAL_S
+            ):
+                # A tool call is checked whole before it is sent. A long file
+                # written through one would be minutes of silence.
+                quiet_since = time.perf_counter()
+                for event in sign_of_life():
+                    yield event
             if payload.get("usage"):
                 usage = _anthropic_usage_from_openai_usage(payload.get("usage"))
             if payload.get("mtplx_stats") is not None:
                 mtplx_stats = payload.get("mtplx_stats")
             for choice in payload.get("choices") or []:
                 delta = choice.get("delta") or {}
+                if delta:
+                    quiet_since = time.perf_counter()
                 reasoning_text = str(delta.get("reasoning_content") or "")
                 if reasoning_text:
                     if active_text_index is not None:
@@ -44650,10 +44671,14 @@ class _Qwen4BatchedExecutionDriver:
         slot: Any,
         *,
         require_active_mtp: bool = False,
-        allow_final_token: bool = True,
         allow_stale_refresh: bool = False,
     ) -> int:
-        """Return max per-slot speculative depth ``0..3`` (``0`` if ineligible for batched MTP)."""
+        """Return max per-slot speculative depth ``0..3`` (``0`` if ineligible for batched MTP).
+
+        An agent near its token limit drafts as deep as before. The check keeps no more tokens
+        than the agent may still write (``qwen4_mtp_graph._decide``), and fewer drafts would be
+        another compiled step, recorded for one round while the whole group stands still.
+        """
         if not self._has_mtp():
             return 0
         sid = int(st.slot_id)
@@ -44682,17 +44707,9 @@ class _Qwen4BatchedExecutionDriver:
         stop_ids = st.extra.get("stop_token_ids") or set()
         if int(st.extra["pending_token"]) in stop_ids:
             return 0
-        remaining = int(slot.max_tokens) - int(slot.tokens_generated)
-        if remaining < 1:
+        if int(slot.max_tokens) - int(slot.tokens_generated) < 1:
             return 0
-        if remaining == 1:
-            # A slot on its final token whose prior pending_token was already emitted
-            # can safely ride a merged MTP step without demoting the entire cohort:
-            # _decode_batched_mtp verifies pos-0 exactly and clamps emitted to 1 token.
-            if allow_final_token and bool(st.extra.get("pending_token_emitted", True)):
-                return min(3, vw - 1)
-            return 0
-        return max(0, min(3, vw - 1, remaining - 1))
+        return min(3, vw - 1)
 
     def _max_eligible_mtp_depth(
         self,
@@ -44711,28 +44728,12 @@ class _Qwen4BatchedExecutionDriver:
         B = len(slot_states)
         if B <= 0 or B > 64:
             return 0
-        max_draft_k = 3
-        any_multi_remaining = False
-        for st, slot in zip(slot_states, microbatch.slots):
-            slot_k = self._slot_mtp_eligible_depth_locked(
-                st,
-                slot,
-                require_active_mtp=True,
-                allow_final_token=(B > 1),
-                allow_stale_refresh=allow_stale_refresh,
+        return min(
+            self._slot_mtp_eligible_depth_locked(
+                st, slot, require_active_mtp=True, allow_stale_refresh=allow_stale_refresh
             )
-            if slot_k <= 0:
-                return 0
-            remaining = int(slot.max_tokens) - int(slot.tokens_generated)
-            if remaining >= 2:
-                any_multi_remaining = True
-                max_draft_k = min(max_draft_k, slot_k)
-            else:
-                # Final-token slot clamps only by its verify_width, not to 0.
-                max_draft_k = min(max_draft_k, slot_k)
-        if not any_multi_remaining:
-            return 0
-        return max(0, max_draft_k)
+            for st, slot in zip(slot_states, microbatch.slots)
+        )
 
     def _choose_mtp_depth_locked(
         self,
@@ -45238,7 +45239,6 @@ class _Qwen4BatchedExecutionDriver:
                         st_s,
                         slot_s,
                         require_active_mtp=False,
-                        allow_final_token=True,
                         allow_stale_refresh=True,
                     )
                     > 0
@@ -59926,9 +59926,9 @@ def _prewarm_gqa_packed_pipelines() -> bool:
 
 
 #: Enough to prove what a first answer runs on, so that a message sent the moment the
-#: server is ready finds it (1.6 s on an M5 Max). The first start after an update builds its
-#: kernels too: it stops here and goes on while idle.
-START_REHEARSAL_S = 2.0
+#: server is ready finds it (1.0 s for the 35B, 1.6 s for Nano on an M5 Max). The first start
+#: after an update builds its kernels too: it stops here and goes on while idle.
+START_REHEARSAL_S = 3.0
 
 
 def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
@@ -59953,10 +59953,11 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         def warm() -> dict[str, Any]:
             # With the block drafter and on Nano the work goes into the programs a first
             # answer runs on; the idle server proves the rest.
+            # Nano reads this prompt itself: more than 32 rows use other kernels than fewer.
             with _rehearsal.rehearsing(0, seconds=START_REHEARSAL_S) if rehearse else nullcontext() as guard:
                 return _run_generation(
                     state,
-                    prompt_ids,
+                    _rehearsal.invented_tokens(256 + 24) if rehearse else prompt_ids,
                     max_tokens=None if rehearse else warmup_tokens,
                     temperature=state.args.temperature,
                     top_p=state.args.top_p,
@@ -59964,6 +59965,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                     seed=0,
                     request_observability={"warmup": True},
                     cancel_event=guard,
+                    prefill_chunk_tokens=256 if rehearse else None,
                 )
 
         generated = _submit_foreground_model_work(state, warm, batch_key="startup.warmup").result()

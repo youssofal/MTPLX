@@ -1134,22 +1134,23 @@ def in_group_round() -> bool:
 def install_group_kernels(dtype: Any, proofs: Any) -> dict[str, dict[str, Any]]:
     """Let the rounds several streams share use the matrix units for dense products and attention.
 
-    Each kernel is checked once for this build, pack and Mac (``ProofCache``). One that
-    is refused is named in the health report, and those rounds keep the slower kernel.
+    They round differently from the kernels they replace, so each serves only when
+    ``launch_cuts`` has its name (``+group_products``, ``+group_attention``). Each is
+    checked once for this build, pack and Mac (``ProofCache``). One that is refused is
+    named in the health report, and those rounds keep the slower kernel.
     """
 
     from mtplx.kernels import launch_cuts, nax_codes, qsa_group_attend
 
     report: dict[str, dict[str, Any]] = {}
     for kernel in (nax_codes, qsa_group_attend):
-        if not kernel.available():
+        if not (launch_cuts.requested(kernel.CUT) and kernel.available()):
             continue
-        error, refused = proofs.decide(kernel.CUT, [str(dtype)], lambda: kernel.check(dtype))
+        error, refused = proofs.verdict(kernel.CUT, [str(dtype)], lambda: kernel.check(dtype))
         if refused is None:
             kernel.PROVEN.add(dtype)
             report[kernel.CUT] = {"error": error}
         else:
-            launch_cuts.declined(kernel.CUT, refused, at_install=True)
             report[kernel.CUT] = {"refused": refused}
     return report
 
