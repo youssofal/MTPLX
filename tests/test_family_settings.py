@@ -125,6 +125,33 @@ def test_every_family_can_start_on_every_mac(family, capabilities):
         assert started.items() >= stamp.items()
 
 
+def test_the_start_knows_every_setting_the_server_may_name():
+    """Some are named only after the model has loaded: a Mac that streams Nano's experts widens its prompt steps then."""
+
+    import ast
+    import inspect
+    import textwrap
+
+    from mtplx.profiles import MODEL_RUNTIME_ENV_OVERRIDE_KEYS
+    from mtplx.server import openai
+
+    named: set[str] = set()
+    for part in (openai._server_runtime_env_overrides, openai.ServerState.__init__):
+        for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(part)))):
+            if isinstance(node, ast.Assign):
+                keys = [t.slice for t in node.targets if isinstance(t, ast.Subscript) and "overrides" in ast.unparse(t.value)]
+            elif isinstance(node, ast.For) and "overrides" in ast.unparse(node.body):
+                keys = [node.iter]
+            elif isinstance(node, ast.Call) and "overrides." in ast.unparse(node.func):
+                keys = node.args[:1]
+            else:
+                continue
+            texts = [n.value for key in keys for n in ast.walk(key) if isinstance(n, ast.Constant)]
+            named |= {text for text in texts if isinstance(text, str) and text.startswith("MTPLX_")}
+    assert {"MTPLX_PREFILL_CHUNK_SIZE_DENSE", "MTPLX_COMPILED_VERIFY"} <= named
+    assert named <= MODEL_RUNTIME_ENV_OVERRIDE_KEYS
+
+
 def test_one_number_edit_moves_the_chunk_and_its_compiled_width_together(monkeypatch):
     from dataclasses import replace
 

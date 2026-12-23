@@ -181,7 +181,8 @@ def test_nemochonk_static_invariants_and_law4_cleanroom() -> None:
             code = _strip_cpp_comments(raw)
             plain_chars = re.findall(r"(?<!signed\s)(?<!unsigned\s)\bchar\b", code)
             assert not plain_chars, f"Plain `char` found in {path.name}"
-            assert "atomic_" not in code, f"Global atomic found in {path.name}"
+            shared = [line for line in code.splitlines() if "atomic_" in line and "device" in line.split("atomic_")[0]]
+            assert not shared, f"Atomic in memory all threads share found in {path.name}: {shared}"
             assert "pick >> 3" not in code, f"Hardcoded top_k=8 shift found in {path.name}"
         elif path.suffix == ".py" and path.parent.name == "kernels":
             # Verify all threadgroup launches stay <= 256 threads (strictly <= M1 704 limit).

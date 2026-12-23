@@ -360,11 +360,13 @@ def test_lookup_chain_multi_slot_isolation_and_bounded_memory() -> None:
     prop_a = pool.propose("req-A")
     assert prop_a is not None and prop_a.tokens == (14, 15, 16, 17, 18, 19)
 
-    # Bounded eviction test: stream 200 distinct tokens into slot C with max_entries=32
+    # The prompt's index keeps all its 197 places, in 12 bytes each. What an answer adds stays bounded.
     pool.open_slot("req-C", list(range(1000, 1200)))
+    prompt = pool.get_slot("req-C")._prompt_table
+    assert (len(prompt), prompt.memory_bytes_estimate()) == (197, 197 * 12)
+    pool.append_committed("req-C", list(range(2000, 2200)))
     st_c = pool.get_slot("req-C").stats()
-    assert st_c["prompt_index_entries"] <= 32
-    assert st_c["evictions"] > 100
+    assert st_c["self_index_entries"] <= 32 and st_c["evictions"] > 100
     assert pool.total_memory_bytes() > 0
 
     pool.release_slot("req-A")
