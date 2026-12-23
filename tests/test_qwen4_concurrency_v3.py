@@ -1540,10 +1540,12 @@ def test_gpu_mixed_ar_tick_keeps_mtp_ready_slot_aligned_with_trunk() -> None:
         contexts=(),
     )
 
-    # Trunk advanced to offset 5 across the merged cohort; slot 10's private
-    # MTP cache MUST advance to offset 4!
+    # Trunk advanced to offset 5 across the merged cohort; slot 10 keeps its private
+    # MTP cache. A compiled plain round notes the token it has not read yet, and the head
+    # reads it before slot 10 drafts or is saved: it MUST then stand at offset 4!
     assert driver._active_slot_ids == (10, 11, 12)
     assert driver._cache_offset(driver._active_cache) == 5
+    driver._read_draft_gap_locked(10)
     mtp_after = driver._slot_single_mtp_caches.get(10)
     assert mtp_after is not None
     assert driver._cache_offset(mtp_after) == 4
@@ -1643,7 +1645,10 @@ def test_gpu_partitioned_mixed_cohort_keeps_active_mtp_aligned_with_trunk() -> N
     assert driver._mtp_cache_aligned_with_trunk(
         driver._active_cache, driver._active_mtp_cache, committed_len=committed_len
     )
-    assert driver._cache_offset(driver._slot_single_caches[21]) == 5
+    # The other stream took its plain step on rows of its own, beside the drafting group.
+    assert driver._beside[2] == (21,)
+    assert driver._cache_offset(driver._beside[0]) == 5
+    assert driver.isolated_ar_slot_steps == 0
     assert 21 not in driver._slot_single_mtp_caches
 
     driver.release_slot(20)
