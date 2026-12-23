@@ -766,6 +766,8 @@ def install(model: Any, *, dtype=None) -> dict:
         ("float32", twin, mx.float32, _geometry(twin, mx.float32)),
         (str(dtype).split(".")[-1], indexer, dtype, geometry),
     )
+    # In the order they are likely: the search ends at the first that matches, and every
+    # other one would cost a first start sixteen more kernels.
     candidates = [(s, r) for s in SUMS for r in ROTATIONS]
     differing: dict[tuple[int, int], int] = {}
     stage_case_counts: list[int] = []
@@ -811,6 +813,7 @@ def install(model: Any, *, dtype=None) -> dict:
                 differing[spelling] = wrong
             if wrong == 0:
                 matching.append(spelling)
+                break
         if not matching:
             _STATE.update(spelling=None, geometry=None)
             return _off(
@@ -823,11 +826,11 @@ def install(model: Any, *, dtype=None) -> dict:
     _STATE.update(installed=True, spelling=chosen, geometry=geometry, disabled_reason=None)
     report["float32_differing_values"] = {f"{s}/{r}": n for (s, r), n in differing.items()}
     others = [n for spelling, n in differing.items() if spelling != chosen]
+    refused = f"; {len(others)} spellings before it differ on {min(others)} to {max(others)} float32 values" if others else ""
     n_f32, n_bank = stage_case_counts[0], stage_case_counts[1]
     print(
         f"[mtplx] QSA pooled-key row on: {n_f32} float32 and {n_bank} {stages[1][0]} probe cases bit-equal to the "
-        f"compiled stock update (sum {SUMS[chosen[0]]}, rotation {ROTATIONS[chosen[1]]}; the other spellings "
-        f"differ on {min(others) if others else 0} to {max(others) if others else 0} float32 values)",
+        f"compiled stock update (sum {SUMS[chosen[0]]}, rotation {ROTATIONS[chosen[1]]}{refused})",
         flush=True,
     )
     _install_batched(stages, chosen)

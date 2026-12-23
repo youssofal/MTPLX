@@ -135,10 +135,13 @@ def test_install_proves_the_row(indexer):
     assert report["traces"] == 0  # the probe's own traces are not engagements
 
 
-def test_the_float32_stage_tells_the_spellings_apart(indexer):
+def test_the_float32_stage_tells_the_spellings_apart(indexer, monkeypatch):
     # At bfloat16 the final cast hides most one-ulp float32 differences, so
     # every spelling could pass a bfloat16-only probe. The float32 twin must
     # see the chosen spelling exact and at least one other spelling wrong.
+    # The search ends at the first match, so here the likely one comes last.
+    monkeypatch.setattr(row, "SUMS", dict(reversed(row.SUMS.items())))
+    monkeypatch.setattr(row, "ROTATIONS", dict(reversed(row.ROTATIONS.items())))
     report = row.install(_model(indexer))
     assert report["installed"], report
     counts = report["float32_differing_values"]
