@@ -89,7 +89,7 @@ class ServedDrafter:
         if not self._status.get("available"):
             return f"{text}."
         text = f"{text} and are slower."
-        then = "The next answer after that uses it." if self.swaps_live else "The next start uses it."
+        then = "Answers switch to it by themselves." if self.swaps_live else "Restart MTPLX once it is here."
         if self.download == "running":
             size = f" ({self.total_bytes / 1e9:.1f} GB)" if self.total_bytes else ""
             return f"{text} It is downloading now{size}. {then}"
