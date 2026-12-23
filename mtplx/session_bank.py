@@ -2871,6 +2871,18 @@ def _attention_layers(cache: Sequence[Any] | None) -> tuple[int, ...]:
     )
 
 
+def _begins_with(longer: SessionBankEntry, shorter: SessionBankEntry) -> bool:
+    """Whether ``longer``'s tokens begin with ``shorter``'s. States that read
+    their rows from one buffer are lengths of one history, which saves
+    comparing them (a millisecond or more at 150,000 tokens)."""
+
+    size = shorter.prefix_len
+    return longer.prefix_len >= size and (
+        (longer.rows is not None and longer.rows is shorter.rows)
+        or longer.token_ids[:size] == shorter.token_ids
+    )
+
+
 def _in_a_groups_pages(layer: Any) -> bool:
     """Whether a layer's rows still live in the page pool of the group its chat
     left. Asking such a layer for its state copies them out."""
@@ -9567,10 +9579,7 @@ class SessionBank:
             return True
         if not self._entry_is_usable_donor(container):
             return False
-        if (
-            container.prefix_len < victim.prefix_len
-            or container.token_ids[: victim.prefix_len] != victim.token_ids
-        ):
+        if not _begins_with(container, victim):
             return False
         if _entry_identity(victim) != _entry_identity(container):
             return False
@@ -9859,7 +9868,7 @@ class SessionBank:
             )
             extends_entry = (
                 newest.prefix_len > entry.prefix_len
-                and newest.token_ids[: entry.prefix_len] == entry.token_ids
+                and _begins_with(newest, entry)
             )
             # Active borrower hold: preserve the selected donor state until the
             # borrower releases, then re-evaluate coverage and transfer state
@@ -9901,7 +9910,7 @@ class SessionBank:
                 and newest.boundary_logits is None
                 and entry.cache_ref is newest.cache_ref
                 and entry.logits is not None
-                and newest.token_ids[: entry.prefix_len] == entry.token_ids
+                and _begins_with(newest, entry)
                 and any(int(r[0]) == entry.prefix_len for r in newest.gdn_boundaries)
             ):
                 newest.boundary_logits = (entry.prefix_len, entry.logits)
@@ -9982,7 +9991,7 @@ class SessionBank:
             for key, entry in self._entries.items()
             if key != tokens
             and entry.prefix_len < len(tokens)
-            and tokens[: entry.prefix_len] == entry.token_ids
+            and _begins_with(container, entry)
             and (
                 (
                     entry.live_ref_only
@@ -10048,14 +10057,14 @@ class SessionBank:
             return
         self._seed_entry_hits_on_insert(tokens, entry)
         self._entries[tokens] = entry
+        self._hold_rows_once(entry)
+        self._charge_shared_once(entry.session_id)
         self._release_stale_session_leases(entry)
         if supersede:
             self._supersede_contained_prefixes(tokens)
         self._enforce_session_entry_retention(
             entry.session_id, protected_tokens=tokens
         )
-        self._hold_rows_once(entry)
-        self._charge_shared_once(entry.session_id)
         self._evict_if_needed(protected_tokens=tokens)
 
     def _hold_rows_once(self, newest: SessionBankEntry) -> None:
