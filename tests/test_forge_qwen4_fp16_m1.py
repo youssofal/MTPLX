@@ -32,6 +32,7 @@ def test_cpu_forge_body_env_overrides_and_external_volume_detection(
     local_dir = tmp_path / "local_source"
     local_dir.mkdir()
     external_dir = Path("/Volumes/MockExternalForgeDrive/Qwen4-Source")
+    monkeypatch.setattr("mtplx.attention_split._gpu_generation", lambda: 13)
 
     # Auto mode (unset or "auto"): internal path stays default, /Volumes/* uses CPU.
     monkeypatch.delenv("MTPLX_FORGE_CPU_BODY", raising=False)
@@ -53,6 +54,13 @@ def test_cpu_forge_body_env_overrides_and_external_volume_detection(
         monkeypatch.setenv("MTPLX_FORGE_CPU_BODY", val)
         assert lane._use_cpu_forge_body(local_dir) is False
         assert lane._use_cpu_forge_body(external_dir) is False
+
+    # From M4 on the GPU converts from an external drive as well.
+    monkeypatch.setenv("MTPLX_FORGE_CPU_BODY", "auto")
+    for generation, uses_cpu in ((14, True), (15, True), (16, False), (17, False)):
+        monkeypatch.setattr("mtplx.attention_split._gpu_generation", lambda: generation)
+        assert lane._use_cpu_forge_body(external_dir) is uses_cpu
+    monkeypatch.setattr("mtplx.attention_split._gpu_generation", lambda: 13)
 
     # Root "/" and "/Volumes" itself are never treated as external volumes.
     monkeypatch.delenv("MTPLX_FORGE_CPU_BODY", raising=False)

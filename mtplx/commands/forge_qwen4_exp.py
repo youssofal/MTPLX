@@ -210,7 +210,11 @@ def _cpu_forge_body_reason(source: Path | str) -> str | None:
         return f"MTPLX_FORGE_CPU_BODY={raw}"
     if raw in ("0", "false", "no", "off"):
         return None
-    if _is_external_volume(source):
+    # M1 to M3 only: the GPU waits on the drive inside its command there, and
+    # macOS ends a command that runs too long. Newer Macs keep the GPU.
+    from mtplx.attention_split import _gpu_generation
+
+    if 0 < _gpu_generation() <= 15 and _is_external_volume(source):
         resolved = os.path.realpath(os.fspath(source))
         return f"external volume source ({resolved})"
     return None
@@ -1090,6 +1094,12 @@ def run_lane(
     """Body + n-gram sidecar + MTP sidecar. Vision, validation, verify and
     stamping are the caller's ordinary steps."""
     params = recipe_params(recipe)
+    if params["body_bits"] not in (4, 8):
+        _log(
+            f"WARNING: a {params['body_bits']}-bit body drafts slowly. The compiled "
+            "verifier is proven on 4-bit and 8-bit weights only, so this pack will "
+            "check its drafts with the slower eager one."
+        )
     resolved_dtype = resolve_body_dtype(recipe)
     resolved_mode = resolve_body_mode(
         recipe, body_bits=params["body_bits"], body_group=params["body_group"]
