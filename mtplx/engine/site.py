@@ -1943,8 +1943,10 @@ class ReplaySite:
         transform_recording: Callable[[ProgramIR], None] | None = None,
         program_limit: int | None = None,
         program_bytes: int | None = None,
+        family_warm_calls: int = _FAMILY_WARM_CALLS,
     ) -> None:
         self.name = str(name)
+        self._family_warm_calls = max(0, int(family_warm_calls))
         self._program_limit_override = (
             max(1, int(program_limit)) if program_limit is not None else None
         )
@@ -2357,8 +2359,8 @@ class ReplaySite:
 
         ``family`` is the caller's name for the geometries that are one step
         at different bank capacities (None: no family). Once one of them has
-        served a live program, a new one waits ``_FAMILY_WARM_CALLS`` calls
-        instead of the warm calls, and its caller's ``quiet`` ends sooner
+        served a live program, a new one waits the site's ``family_warm_calls``
+        (``_FAMILY_WARM_CALLS``) instead of the warm calls, and its caller's ``quiet`` ends sooner
         (``quiet_start``); the rest of its life (two recordings, the seal, the
         first-use bit check) is the same.
         """
@@ -2400,7 +2402,7 @@ class ReplaySite:
             return True
         warm = self._warm_calls()
         if family is not None and family in self._live_families:
-            warm = min(warm, _FAMILY_WARM_CALLS)
+            warm = min(warm, self._family_warm_calls)
         if family is not None and known.calls >= warm and family not in self._warmed_families:
             # From its last warm call on: the caller works out ``quiet`` before
             # it asks, so the call after the warm calls already sees the

@@ -859,8 +859,7 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
         f"24 Ivan 32K streams ({paged_peak / GIB:.2f} GiB) must fit inside 128 GB KV budget ({cap.budget_bytes / GIB:.2f} GiB)"
     )
 
-    # Distinct / unshared or speculative (verify_width > 1) cohorts MUST use
-    # honest rectangular pricing matching BatchedQSACache 1:1.
+    # Drafting streams share the same pool, and streams of very different lengths pay for their own.
     spec_slots_24 = [
         _make_test_slot(
             slot_id=200 + i,
@@ -873,8 +872,8 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
         )
         for i in range(24)
     ]
-    assert cap._uses_paged_layout(spec_slots_24)[0] is False
-    assert cap.peak(spec_slots_24) == rect_cap.peak(spec_slots_24)
+    assert cap._uses_paged_layout(spec_slots_24)[0] is True
+    assert cap.peak(spec_slots_24) == paged_peak
 
     distinct_hetero = [
         _make_test_slot(
@@ -887,8 +886,9 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
         )
         for i in range(24)
     ]
-    assert cap._uses_paged_layout(distinct_hetero)[0] is False
-    assert cap.peak(distinct_hetero) == rect_cap.peak(distinct_hetero)
+    assert cap._uses_paged_layout(distinct_hetero) == (True, set())
+    own_rows = sum(s.reserved_tokens for s in distinct_hetero)
+    assert own_rows * cap.bytes_per_row < cap.peak(distinct_hetero) < rect_cap.peak(distinct_hetero) / 4
 
     # Partial boundary page (600 tokens = 2 full + 1 partial 88-tok page) MUST be priced as private per lane!
     ident_partial = PrefixIdentityKey(
@@ -1173,7 +1173,7 @@ def test_r1_p0_1_rectangular_pricing_parked_page_switch_and_cold_fallback_guard(
     cap = Qwen4BatchCapacity.from_plan(scfg, cfg, 1_048_576, growth_guard=_fits)
     assert isinstance(cap, Qwen4PagedCapacity)
 
-    # 1. Heterogeneous distinct prompts (24 lanes, 131K + 23x4K, w=2) must NOT over-admit!
+    # 1. Heterogeneous distinct prompts (24 lanes, 131K + 23x4K, w=2) all fit: each pays for its own length.
     class _StubHooks:
         def prefill_chunk(self, slot: V3Slot, *, token_budget: int, context: Any) -> V3PrefillStepResult:
             return V3PrefillStepResult(min(slot.remaining_prefill_tokens, token_budget), True)
@@ -1199,7 +1199,7 @@ def test_r1_p0_1_rectangular_pricing_parked_page_switch_and_cold_fallback_guard(
         )
     sched.step()
     admitted = list(sched._active.values())
-    assert len(admitted) < 24, "Heterogeneous 131K + 23x4K rectangular cohort must NOT admit all 24 lanes"
+    assert len(admitted) == 24
     dr = _Qwen4BatchedExecutionDriver(SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
     for sl in admitted:
         q = QSACache(compress_ratio=4)
@@ -1210,8 +1210,8 @@ def test_r1_p0_1_rectangular_pricing_parked_page_switch_and_cold_fallback_guard(
         dr._live_slots[sl.slot_id] = sl
     dr._sync_active_cohort(tuple(sl.slot_id for sl in admitted))
     obj = dr._active_cache[0]
-    assert type(obj) is BatchedQSACache
-    proj_kv = obj.keys.shape[0] * obj.keys.shape[2] * m.dense_kv_bytes_per_token_from_config(cfg)
+    assert isinstance(obj, PagedBatchedQSACache) and obj.shared_page_count == 0
+    proj_kv = obj.k_pages.shape[0] * obj.page_size * m.dense_kv_bytes_per_token_from_config(cfg)
     assert proj_kv <= calls[-1] <= scfg.total_kv_budget_bytes
 
     # 2. Paged 16+8 cohort switch parks 16 lanes with 0 dense prefix rows and exact pool_cap!
@@ -1298,20 +1298,21 @@ def test_r1_p0_3_native_mtp_zero_paged_decline_and_128k_draft_window() -> None:
     """P0 #3: unrelated & speculative cohorts stay contiguous; 128K draft window publishes & validates."""
     from mtplx.batching.v3_scheduler import Qwen4SlotExecutionState
 
-    # 1. Two unrelated prompts stay contiguous BatchedQSACache (never paged refcount-1).
+    # 1. Two unrelated prompts share one pool and no page: each holds its own length.
     sched, dr, _ = _make_mini_driver_env()
     ids = tuple((i * 7 + 3) % 400 + 1 for i in range(600))
-    sched.submit(_driver_spec("u1", ids, out=10))
-    sched.submit(_driver_spec("u2", tuple(reversed(ids)), out=10))
-    for _ in range(30):
+    sched.submit(_driver_spec("u1", ids, out=64))
+    sched.submit(_driver_spec("u2", tuple(reversed(ids)), out=64))
+    for _ in range(60):
         sched.step()
         if len(dr._active_slot_ids) == 2:
             break
     assert len(dr._active_slot_ids) == 2
-    assert type(dr._active_cache[0]) is BatchedQSACache
-    assert getattr(dr._active_cache[0], "is_paged", False) is False
+    assert isinstance(dr._active_cache[0], PagedBatchedQSACache)
+    assert dr._active_cache[0].shared_page_count == 0
 
-    # 1b. Speculative MTP cohorts sharing COW pages MUST stay contiguous on merge, join, and shrink!
+    # 1b. Drafting groups live in pages too on merge, join and shrink. The one-layer draft bank stays
+    #     contiguous, and a survivor goes back to a bank of its own.
     from mtplx.server import openai as server
 
     mini_mtp = _MiniQwen4CowModel(_tiny_qsa_args(budget=256), dtype=mx.bfloat16)
@@ -1345,8 +1346,9 @@ def test_r1_p0_3_native_mtp_zero_paged_decline_and_128k_draft_window() -> None:
         dr_m._slot_single_mtp_caches[sid] = [mm]
     for cohort_ids in ((1, 2), (1, 2, 3), (1, 3), (1,)):
         dr_m._sync_active_cohort(cohort_ids)
-        assert type(dr_m._active_cache[0]) is BatchedQSACache
-        assert getattr(dr_m._active_cache[0], "is_paged", False) is False
+        held = dr_m._active_cache[0]
+        assert type(held) is (PagedBatchedQSACache if len(cohort_ids) > 1 else BatchedQSACache)
+        assert len(cohort_ids) == 1 or held.shared_page_count == 2
         assert dr_m._active_mtp_cache is not None and type(dr_m._active_mtp_cache[0]) is BatchedQSACache
 
     # 2. 128K draft window (offset=8192 + base=122879 == 131071) publishes 32 draft pages and restores.
@@ -1738,9 +1740,6 @@ def test_r2_p0_1_staggered_ar_join_and_cancel_shrink_layout_pricing_parity() -> 
     assert cap._uses_paged_layout(list(s2._active.values()))[0] is True
     assert s2._reserved_bytes <= reserved_23 <= cap.budget_bytes
 
-    # Guard prevents unfunded paged -> contiguous conversion on the 22-lane ragged cohort.
-    assert s2.can_convert_qwen4_to_contiguous(dr2._active_slot_ids) is False
-
     # Cancel down to 1 solo survivor (131K): cleanly collapses back to contiguous BatchedQSACache.
     for k in range(9, 30):
         assert s2.cancel(str(k))
@@ -1749,11 +1748,11 @@ def test_r2_p0_1_staggered_ar_join_and_cancel_shrink_layout_pricing_parity() -> 
     assert cap._uses_paged_layout(list(s2._active.values()))[0] is False
     assert s2._reserved_bytes <= cap.budget_bytes
 
-    # Subsequent unrelated follower on that solo survivor prices rectangularly and stays contiguous.
+    # A follower that shares nothing with that survivor joins it in a pool of both lengths.
     _submit(s2, 99, 4096, False)
     _advance(s2, dr2, 2)
-    assert not dr2._active_cache[0].is_paged and type(dr2._active_cache[0]) is BatchedQSACache
-    assert cap._uses_paged_layout(list(s2._active.values()))[0] is False
+    assert dr2._active_cache[0].is_paged and dr2._active_cache[0].shared_page_count == 0
+    assert cap._uses_paged_layout(list(s2._active.values()))[0] is True
     assert s2._reserved_bytes <= cap.budget_bytes
 
     # 3. Staggered join on the real miniature BF16 QSA attention fixture (8 x 600 tokens, 512 shared).
@@ -1915,10 +1914,7 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
     # 1. R4 burst (8,192 and 131,072 sharing follower variants):
     #    131K leader in decode + sharing follower prefilling (not paged_committed) +
     #    22 unrelated 512-token requests submitted together.
-    for follower_len, max_pre_merge_active in (
-        (8192, 8),
-        (131_072, 7),
-    ):
+    for follower_len in (8192, 131_072):
         s, dr, cap, _ = _setup()
         _submit(s, 0, 131_072, True)
         _advance(s, dr, 1)
@@ -1931,9 +1927,6 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
         for j in range(2, 24):
             _submit(s, j, 512, False)
         s.step()
-        # Unrelated admission MUST halt within budget while paged layout is uncommitted.
-        assert len(s._active) <= max_pre_merge_active
-        assert len(s._waiting) >= 24 - max_pre_merge_active
         assert s._reserved_bytes <= cap.budget_bytes
 
         max_rect_kv = 0
@@ -1973,7 +1966,6 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
     for j in range(2, 24):
         _submit(s_sym, j, 512, False)
     s_sym.step()
-    assert len(s_sym._active) <= 8 and len(s_sym._waiting) >= 16
     max_rect_sym = 0
     max_res_sym = s_sym._reserved_bytes
     for _ in range(2500):
@@ -1987,29 +1979,17 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
     assert max_rect_sym <= cap_sym.budget_bytes and max_res_sym <= cap_sym.budget_bytes
     assert len(dr_sym._active_slot_ids) == 24 and dr_sym._active_cache[0].is_paged
 
-    # 3. R3 prefill-cancel and 1-token completion variants (23 x 38,912 live rectangle, padded to AR bucket 24).
-    #    Place budget strictly between 2,048-tok (3,072 rows) and 4,096-tok (5,120 rows)
-    #    headroom above the bucketed 23-slot rectangle, well below the 39,936 growth step.
-    from mtplx.batching.admission import qwen4_ar_bucket_lanes
-
-    r3_lanes_23 = qwen4_ar_bucket_lanes(23)
-    r3_rect_23 = 2 * r3_lanes_23 * 38_912 * cap_sym.bytes_per_row + r3_lanes_23 * cap_sym.fixed_bytes
-    r3_budget = r3_rect_23 + cap_sym.fixed_bytes + 4096 * cap_sym.bytes_per_row
+    # 3. A follower that shares the group's prefix and leaves before it joins (cancelled, or done after one
+    #    token) changes nothing for the 23 streams already writing: still one pool, still priced as one,
+    #    and the longest of them grows past its next boundary inside the budget.
     for exit_mode in ("cancel", "one_token"):
-        s3, dr3, cap3, _ = _setup(budget_override=r3_budget, chunk=1024)
+        s3, dr3, cap3, _ = _setup(chunk=1024)
         for j in range(23):
             _submit(s3, j, 38_720 if j == 0 else 4096, j == 0)
             _advance(s3, dr3, j + 1)
-        assert not dr3._active_cache[0].is_paged
+        assert dr3._active_cache[0].is_paged
         assert s3._reserved_bytes <= cap3.budget_bytes
-        # Exact 4,096-token sharing follower queues before restore.
-        f_exact = _submit(s3, 23, 4096, True)
-        s3.step()
-        assert len(s3._active) == 23 and len(s3._waiting) == 1 and f_exact.prefix_restored_tokens == 0
-        assert s3.cancel("23")
-        s3.step()
 
-        # 2,048-token follower fits alongside live rectangle, restores 512, then exits pre-merge.
         f_exit = _submit(s3, 24, 2048, True, max_tokens=1 if exit_mode == "one_token" else 4096)
         for _ in range(10):
             s3.step()
@@ -2027,17 +2007,15 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
                     break
             assert f_exit.is_terminal and f_exit.tokens_generated == 1
 
-        assert len(s3._active) == 23 and not dr3._active_cache[0].is_paged
-        assert sum(bool(x.metadata.get("_qwen4_paged_cohort")) for x in s3._active.values()) == 0
+        assert len(s3._active) == 23 and dr3._active_cache[0].is_paged
+        assert all(x.metadata.get("_qwen4_paged_cohort") for x in s3._active.values())
         assert s3._reserved_bytes <= cap3.budget_bytes
-        # Crossing the next growth boundary (38,912 -> 39,936, ~50.109 GiB) must drain cleanly.
         for _ in range(250):
             s3.step()
-            z = dr3._active_cache[0]
-            if s3._draining is not None or z.is_paged or z.max_offset > 38_912:
+            assert s3._reserved_bytes <= cap3.budget_bytes
+            if dr3._active_cache[0].max_offset > 38_912:
                 break
-        assert s3._draining is not None and not dr3._active_cache[0].is_paged
-        assert s3._reserved_bytes <= cap3.budget_bytes
+        assert dr3._active_cache[0].max_offset > 38_912 and s3._draining is None
 
     # 4. Belt-and-suspenders _reserve_decode_locked guard against unbudgeted pre-merge rectangular join.
     allow_live = {"ok": True}

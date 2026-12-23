@@ -174,14 +174,18 @@ def test_live_join_pause_and_departure_use_admitted_rows_and_private_storage(mon
             driver._slot_single_mtp_caches[i] = [cache(n - 1)]
             driver._sync_active_cohort(tuple(range(1, i + 1)))
             target, recurrent = driver._active_cache
-            expected = (2048, 8192, 12288)[i - 1]
-            assert target.keys.shape[2] == target.raw_keys.shape[1] == target.pooled.shape[1] * 4 == expected
+            if i == 1:  # one stream keeps a bank of its own, with room to grow
+                assert target.keys.shape[2] == target.raw_keys.shape[1] == target.pooled.shape[1] * 4 == 2048
+            else:  # from two on, one pool of everybody's own length: 1 + 16 pages, then 32 more
+                assert target.slot_num_pages == [1, 16, 32][:i]
+                assert target.k_pages.shape[0] == (32, 64)[i - 2]
             assert driver._active_mtp_cache[0].keys.shape[2] == (2048, 4096, 12288)[i - 1]
         driver._sync_active_cohort((2,))
         assert driver._active_cache[0].keys.shape[2] == 8192
+        assert driver._active_cache[0].keys[0, 0, :4093, 0].tolist() == list(range(4093))
         paused, saved = driver._slot_single_caches[3]
-        assert paused.kv.keys.shape[2] == 8192 and saved[0][0, 0].item() == 3
-        for a, b in ((paused.kv.keys, target.keys), (saved[0], recurrent[0])):
+        assert paused.kv.keys[0, 0, :, 0].tolist() == list(range(8192)) and saved[0][0, 0].item() == 3
+        for a, b in ((paused.kv.keys, target.k_pages), (saved[0], recurrent[0])):
             assert not np.shares_memory(np.asarray(a), np.asarray(b))
         driver._sync_active_cohort((1, 2, 3))
         driver.release_slot(3)
