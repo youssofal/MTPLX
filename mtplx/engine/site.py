@@ -2139,6 +2139,9 @@ class ReplaySite:
 
         With ``since`` (a ``snapshot()`` taken at the start of a request) the
         counts are that request's; without it they are the process totals.
+        Only a request's report has the timing percentiles: they sort thousands
+        of samples, and the totals are read by every /health poll and at the
+        start of every request.
         """
 
         now = self.counters
@@ -2210,11 +2213,13 @@ class ReplaySite:
             for name in ("encode_ns", "gpu_ns", "cpu_ns"):
                 report[f"{name[:-3]}_ms_per_run"] = round(delta(name) / native / 1e6, 4)
             report["native_wall_ms_per_run"] = round(delta("native_wall_s") / native * 1e3, 4)
-            timing = self._timing(self._samples, delta("timed"), _NATIVE_COLUMNS)
-            if timing:
+            if since is not None and (
+                timing := self._timing(self._samples, delta("timed"), _NATIVE_COLUMNS)
+            ):
                 report["timing_ms"] = timing
-        timing = self._timing(self._check_samples, delta("check_timed"), _CHECK_COLUMNS)
-        if timing:
+        if since is not None and (
+            timing := self._timing(self._check_samples, delta("check_timed"), _CHECK_COLUMNS)
+        ):
             report["check_timing_ms"] = timing
         for name in ("stability_checked", "stability_not_comparable", "steady_by_kin",
                      "programs_rerecorded", "rechecks", "rests", "copies_settled", "copies_settled_rechecked"):

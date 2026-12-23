@@ -75,4 +75,4 @@ That is intentional, not a leak. Smart keeps the speed for 20 seconds after the 
 
 While a model works, Smart stays silent for the first 8 seconds, so a short answer makes no noise. After that the fans rise with the chip's temperature and never slow down before the work ends. If macOS already reports heat, they go to full at once. Fans that you or another tool set by hand are left alone.
 
-`GET /health` shows what the fan controller last did, under `thermal.smart`: `target_verified`, `actual_ramp_verified`, `ramp_latency_s` and `last_error`. If the error mentions sudo, run `mtplx max --grant-sudo` once.
+`GET /health` shows what the fan controller last did: `smart_fan_target_verified`, `smart_fan_actual_ramp_verified`, `smart_fan_ramp_latency_s` and `smart_fan_last_error`. If the error mentions sudo, run `mtplx max --grant-sudo` once.
