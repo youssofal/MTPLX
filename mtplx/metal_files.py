@@ -21,11 +21,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
-from functools import lru_cache
 from pathlib import Path
 
+_LOG = logging.getLogger(__name__)
 _MARK = re.compile(r"^// MARK: - (\S+)\n", re.M)
+_OPENS = re.compile(r"^_METAL = metal_beside\(__file__\)$", re.M)
 _PACKAGE = Path(__file__).parent
 _STAMP = "metal_files.json"
 
@@ -47,14 +49,18 @@ class MetalFile(dict):
 
 
 def metal_beside(module_file: str) -> MetalFile:
-    """Open the ``.metal`` file beside ``module_file``, once it is known to be the one that module was built with."""
-    module = Path(module_file)
-    path = module.with_suffix(".metal")
+    """Open the ``.metal`` file beside ``module_file``."""
+    path = Path(module_file).with_suffix(".metal")
     if not path.is_file():
-        raise RuntimeError(f"{path} is missing, so {module.name} has no kernels. Reinstall MTPLX.")
-    if (stamp := _read_stamp()) and stamp.get(module.relative_to(_PACKAGE).as_posix()) != _pair_digest(module):
-        raise RuntimeError(f"{module} and {path.name} come from different MTPLX builds. Reinstall MTPLX.")
+        problem = f"{path} is missing, so {Path(module_file).name} has no kernels. Reinstall MTPLX."
+        _LOG.error(problem)  # many callers take a slower path when a kernel module does not import
+        raise RuntimeError(problem)
     return MetalFile(path)
+
+
+def kernel_modules(package: Path) -> list[Path]:
+    """Every module under ``package`` that keeps its kernels in the ``.metal`` file beside it."""
+    return [path for path in sorted(package.rglob("*.py")) if _OPENS.search(path.read_text("utf-8"))]
 
 
 def _pair_digest(module: Path) -> str:
@@ -62,14 +68,26 @@ def _pair_digest(module: Path) -> str:
 
 
 def write_stamp(package: Path) -> None:
-    """Record every module and ``.metal`` pair of a built ``package``. setup.py calls this for each wheel."""
-    modules = [path.with_suffix(".py") for path in sorted(package.rglob("*.metal")) if path.with_suffix(".py").is_file()]
-    stamp = {module.relative_to(package).as_posix(): _pair_digest(module) for module in modules}
+    """Record each kernel module of a built ``package`` with its ``.metal`` file. A missing file stops the build."""
+    stamp = {module.relative_to(package).as_posix(): _pair_digest(module) for module in kernel_modules(package)}
     (package / _STAMP).write_text(json.dumps(stamp, indent=1) + "\n", "utf-8")
 
 
-@lru_cache(maxsize=1)
-def _read_stamp() -> dict[str, str]:
-    """The stamp of an installed copy. A source checkout has none: git keeps its pairs together."""
-    path = _PACKAGE / _STAMP
-    return json.loads(path.read_text("utf-8")) if path.is_file() else {}
+def broken_install() -> str | None:
+    """The refusal line when an installed copy lost a ``.metal`` file or mixes two builds.
+
+    Asked once per model load, from the files as they are now: an update under a running server is no fault.
+    """
+    stamp = _PACKAGE / _STAMP
+    if not stamp.is_file():
+        return None  # a source checkout: git keeps its pairs together
+    for name, digest in json.loads(stamp.read_text("utf-8")).items():
+        module = _PACKAGE / name
+        try:
+            if _pair_digest(module) == digest:
+                continue
+            problem = f"{module} and {module.stem}.metal come from different MTPLX builds."
+        except FileNotFoundError as exc:
+            problem = f"{exc.filename} is missing."
+        return f"{problem} Reinstall MTPLX."
+    return None

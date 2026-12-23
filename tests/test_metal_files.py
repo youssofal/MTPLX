@@ -19,12 +19,15 @@ from mtplx.engine.selfcheck_cache import compute_kernel_source_sha256
 from mtplx.metal_files import metal_beside
 
 ROOT = Path(__file__).resolve().parents[1]
-PAIRS = [path for path in sorted((ROOT / "mtplx").rglob("*.metal")) if path.with_suffix(".py").is_file()]
+PACKAGE = ROOT / "mtplx"
+# From both sides: a module whose .metal file was lost, and a .metal file no module opens.
+MODULES = sorted({*metal_files.kernel_modules(PACKAGE),
+                  *(path.with_suffix(".py") for path in PACKAGE.rglob("*.metal") if path.with_suffix(".py").is_file())})
 
 
-def _pair(folder: Path, name: str, text: str, code: str = "") -> Path:
+def _pair(folder: Path, name: str, text: str) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / f"{name}.py").write_text(code or "from mtplx.metal_files import metal_beside\n")
+    (folder / f"{name}.py").write_text("from mtplx.metal_files import metal_beside\n\n_METAL = metal_beside(__file__)\n")
     (folder / f"{name}.metal").write_text(text)
     return folder / f"{name}.py"
 
@@ -36,39 +39,62 @@ def test_a_piece_is_exactly_the_text_between_its_markers(tmp_path):
     assert metal_beside(str(module)) == {"k.source": first, "_HEADER": second}
 
 
-def test_a_missing_file_and_a_missing_piece_say_which(tmp_path):
+def test_a_missing_file_and_a_missing_piece_say_which(tmp_path, caplog):
     module = _pair(tmp_path, "k", "// MARK: - a\nx\n// END a\n\n// MARK: - b\nnever closed\n")
     with pytest.raises(KeyError, match=r"k\.metal has no piece marked 'b'"):
         metal_beside(str(module))["b"]
     module.with_suffix(".metal").unlink()
     with pytest.raises(RuntimeError, match=r"k\.metal is missing.*Reinstall MTPLX"):
         metal_beside(str(module))
+    assert "k.metal is missing" in caplog.text  # a caller that swallows the error still leaves a trace
 
 
-@pytest.mark.parametrize("late", ["k.py", "k.metal"])
-def test_a_module_and_a_metal_file_from_different_builds_are_refused(tmp_path, monkeypatch, late):
+@pytest.fixture
+def installed(tmp_path, monkeypatch):
+    """An installed copy with one kernel module."""
     module = _pair(tmp_path, "k", "// MARK: - a\nx\n// END a\n")
-    monkeypatch.setattr(metal_files, "_PACKAGE", tmp_path)
     metal_files.write_stamp(tmp_path)
-    metal_files._read_stamp.cache_clear()
-    try:
-        assert metal_beside(str(module))["a"] == "x"
-        (tmp_path / late).write_text((tmp_path / late).read_text() + "\n")
-        with pytest.raises(RuntimeError, match="come from different MTPLX builds"):
-            metal_beside(str(module))
-    finally:
-        metal_files._read_stamp.cache_clear()
+    monkeypatch.setattr(metal_files, "_PACKAGE", tmp_path)
+    return module
 
 
-@pytest.mark.parametrize("path", PAIRS, ids=lambda path: path.stem)
-def test_each_metal_file_carries_its_licences_and_exactly_what_its_module_asks_for(path):
-    text, module = path.read_text("utf-8"), path.with_suffix(".py").read_text("utf-8")
+@pytest.mark.parametrize("change, complaint", [
+    (lambda k: k.with_suffix(".metal").unlink(), r"k\.metal is missing\. Reinstall MTPLX"),
+    (lambda k: k.with_suffix(".metal").write_text("// old\n"), r"k\.metal come from different MTPLX builds\. Reinstall"),
+    (lambda k: k.write_text("# old\n"), r"k\.metal come from different MTPLX builds\. Reinstall"),
+], ids=["lost", "other-shader", "other-module"])
+def test_no_model_loads_from_a_copy_with_a_lost_or_mixed_metal_file(installed, change, complaint):
+    from mtplx.runtime import ModelCompatibilityError, load
+
+    assert metal_files.broken_install() is None
+    change(installed)
+    with pytest.raises(ModelCompatibilityError, match=complaint):
+        load(installed.parent / "a-model")
+
+
+def test_an_update_under_a_running_server_is_no_fault(installed):
+    assert metal_files.broken_install() is None
+    _pair(installed.parent, "k", "// MARK: - a\nfaster\n// END a\n")
+    metal_files.write_stamp(installed.parent)
+    assert metal_beside(str(installed)) == {"a": "faster"}
+    assert metal_files.broken_install() is None
+
+
+def test_a_build_stops_when_a_module_has_lost_its_metal_file(tmp_path):
+    _pair(tmp_path, "k", "").with_suffix(".metal").unlink()
+    with pytest.raises(FileNotFoundError, match=r"k\.metal"):
+        metal_files.write_stamp(tmp_path)
+
+
+@pytest.mark.parametrize("module", MODULES, ids=lambda path: path.stem)
+def test_each_metal_file_carries_its_licences_and_exactly_what_its_module_asks_for(module):
+    text, source = module.with_suffix(".metal").read_text("utf-8"), module.read_text("utf-8")
     assert text.startswith("// Copyright 2026 MTPLX Contributors\n// SPDX-License-Identifier: Apache-2.0\n")
-    assert set(re.findall(r"Copyright .*", module)) <= set(re.findall(r"Copyright .*", text))
+    assert set(re.findall(r"Copyright .*", source)) <= set(re.findall(r"Copyright .*", text))
     marked = re.findall(r"^// MARK: - (\S+)$", text, re.M)
-    asked = [node.slice.value for node in ast.walk(ast.parse(module))
+    asked = [node.slice.value for node in ast.walk(ast.parse(source))
              if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "_METAL"]
-    assert sorted(marked) == sorted(metal_beside(str(path))) == sorted(set(asked))
+    assert sorted(marked) == sorted(metal_beside(str(module))) == sorted(set(asked))
 
 
 def test_editing_a_metal_file_makes_the_load_time_check_run_again(tmp_path):
@@ -112,7 +138,7 @@ def test_a_built_wheel_ships_every_metal_file_once_and_stamped(tmp_path):
     assert "Metal files match" in subprocess.run([*check, str(wheel)], check=True, capture_output=True, text=True).stdout
     with zipfile.ZipFile(wheel) as archive:
         assert set(json.loads(archive.read("mtplx/metal_files.json"))) == {
-            path.with_suffix(".py").relative_to(ROOT / "mtplx").as_posix() for path in PAIRS}
+            path.relative_to(PACKAGE).as_posix() for path in MODULES}
 
     shared = "native/kernels/v3/mtplx_v3_common.h"
     for change, complaint in (({f"mtplx/{shared}": None}, "missing"), ({f"mtplx/{shared}": b"// old\n"}, "different"),

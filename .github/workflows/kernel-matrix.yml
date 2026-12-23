@@ -24,6 +24,7 @@ on:
     branches: [main]
     paths:
       - "mtplx/kernels/**"
+      - "mtplx/*.metal"
       - "mtplx/nax_verify.py"
       - "mtplx/verify_kernels.py"
       - "mtplx/kernel_selfcheck.py"
