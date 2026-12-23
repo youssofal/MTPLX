@@ -211,3 +211,24 @@ def test_split_policy_change_invalidates(monkeypatch):
     assert split == [2, 3, 4, 3, 5, 1]
     assert whole == [6, 1]
     assert cache.stats()["hits"] == 0
+
+
+def test_long_conversations_are_kept_compactly_and_bounded_in_tokens(monkeypatch):
+    """Two entries a turn of a 200K-token chat used to hold 1 GB of Python integers."""
+    from array import array
+
+    monkeypatch.setattr(ChatEncodeCache, "MAX_TOKENS", 1_000)
+    cache = ChatEncodeCache()
+    for turn in range(10):
+        cache.put(f"turn-{turn}", list(range(300)) + [turn], {"turn": turn})
+    assert cache.stats()["entries"] == 3 and cache._stored_tokens == 903
+    assert cache.get("turn-9") == (list(range(300)) + [9], {"turn": 9})
+    assert cache.get("turn-6") is None
+    assert all(isinstance(ids, array) for ids, _ in cache._entries.values())
+    # Writing a key again counts it once; one conversation over the bound still stays.
+    cache.put("turn-9", [1, 2, 3], {})
+    assert cache._stored_tokens == 605
+    cache.put("whole window", list(range(5_000)), {})
+    assert cache.stats()["entries"] == 1 and len(cache.get("whole window")[0]) == 5_000
+    assert cache.clear() == 1 and cache._stored_tokens == 0
+

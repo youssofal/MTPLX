@@ -37,6 +37,10 @@ def _env_flag_on(name: str, default: str = "on") -> bool:
 
 
 class ChatEncodeCache:
+    # Ids are kept as int32 arrays, 4 bytes a token, and bounded in all: as
+    # tuples of Python integers, 64 turns of a 200K-token conversation held 1 GB.
+    MAX_TOKENS = 1 << 22
+
     def __init__(self, max_entries: int | None = None) -> None:
         if max_entries is None:
             try:
@@ -45,7 +49,8 @@ class ChatEncodeCache:
                 max_entries = 128
         self.max_entries = max(1, max_entries)
         self._lock = threading.Lock()
-        self._entries: OrderedDict[str, tuple[tuple[int, ...], dict[str, Any]]] = OrderedDict()
+        self._entries: OrderedDict[str, tuple[array, dict[str, Any]]] = OrderedDict()
+        self._stored_tokens = 0
         self.hits = 0
         self.misses = 0
 
@@ -75,20 +80,30 @@ class ChatEncodeCache:
             self._entries.move_to_end(key)
             self.hits += 1
             ids, observability = entry
-        return list(ids), dict(observability)
+        return ids.tolist(), dict(observability)
 
     def put(self, key: str, ids: list[int], observability: dict[str, Any]) -> None:
-        entry = (tuple(ids), dict(observability))
+        try:
+            entry = (array("i", ids), dict(observability))
+        except OverflowError:
+            return
         with self._lock:
+            previous = self._entries.pop(key, None)
+            if previous is not None:
+                self._stored_tokens -= len(previous[0])
             self._entries[key] = entry
-            self._entries.move_to_end(key)
-            while len(self._entries) > self.max_entries:
-                self._entries.popitem(last=False)
+            self._stored_tokens += len(entry[0])
+            while len(self._entries) > self.max_entries or (
+                self._stored_tokens > self.MAX_TOKENS and len(self._entries) > 1
+            ):
+                _, (dropped, _) = self._entries.popitem(last=False)
+                self._stored_tokens -= len(dropped)
 
     def clear(self) -> int:
         with self._lock:
             cleared = len(self._entries)
             self._entries.clear()
+            self._stored_tokens = 0
             return cleared
 
     def stats(self) -> dict[str, int]:
