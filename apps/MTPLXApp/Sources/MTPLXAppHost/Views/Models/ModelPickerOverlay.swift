@@ -147,7 +147,7 @@ struct ModelPickerOverlay: View, Equatable {
             if detectedHardware == nil {
                 detectedHardware = HardwareInspector.detectLocalHardware()
             }
-            preparePickerRows(priority: .utility)
+            preparePickerRows()
         }
         .onDisappear {
             prepareRowsTask?.cancel()
@@ -157,7 +157,7 @@ struct ModelPickerOverlay: View, Equatable {
         }
         .onChange(of: catalogSignature) { _, _ in
             // Open or closed: the next open shows the new selection at once.
-            preparePickerRows(priority: presented ? .userInitiated : .utility)
+            preparePickerRows()
         }
         .onChange(of: modelPackUpdatingRepoID) { previous, current in
             guard presented, previous != nil, current == nil else { return }
@@ -1454,7 +1454,7 @@ struct ModelPickerOverlay: View, Equatable {
         )
     }
 
-    private func preparePickerRows(force: Bool = false, priority: TaskPriority = .userInitiated) {
+    private func preparePickerRows(force: Bool = false) {
         let signature = catalogSignature
         if !force, preparingSignature == signature { return }
         preparingSignature = signature
@@ -1468,7 +1468,7 @@ struct ModelPickerOverlay: View, Equatable {
             await previous?.value
             guard !Task.isCancelled else { return }
             let downloader = backend.modelDownloader
-            let (rows, references) = await Task.detached(priority: priority) {
+            let (rows, references) = await Task.detached(priority: .userInitiated) {
                 let rows = MTPLXModelOption.pickerCatalog(
                     customModels: signature.customModels,
                     currentModel: signature.currentModel,

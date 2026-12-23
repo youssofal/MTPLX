@@ -14,22 +14,27 @@ enum OverlayChoreography {
     /// header and rows in one transaction (`Motion.overlayEnter`). One
     /// state change means the popover's body runs once for the reveal
     /// instead of once per staggered beat. Pass the bindings to the three
-    /// overlay @State fields.
+    /// overlay @State fields. `settled` runs once the reveal has come to
+    /// rest (at once when motion is off): the place for work that must not
+    /// take frames from it.
     static func runEnter(
         motionEnabled: Bool,
         rowCount: Int,
         borderProgress: Binding<CGFloat>,
         headerVisible: Binding<Bool>,
-        rowsVisibleCount: Binding<Int>
+        rowsVisibleCount: Binding<Int>,
+        settled: (() -> Void)? = nil
     ) {
         borderProgress.wrappedValue = 0
         headerVisible.wrappedValue = false
         rowsVisibleCount.wrappedValue = 0
 
-        withAnimation(motionEnabled ? Motion.overlayEnter : nil) {
+        withAnimation(motionEnabled ? Motion.overlayEnter : nil, completionCriteria: .removed) {
             borderProgress.wrappedValue = 1
             headerVisible.wrappedValue = true
             rowsVisibleCount.wrappedValue = rowCount
+        } completion: {
+            settled?()
         }
     }
 

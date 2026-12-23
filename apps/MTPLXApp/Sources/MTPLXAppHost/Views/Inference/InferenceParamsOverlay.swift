@@ -155,6 +155,14 @@ struct InferenceParamsOverlay: View, Equatable {
     @State private var borderProgress: CGFloat = 0
     @State private var headerVisible: Bool = false
     @State private var rowsVisibleCount: Int = 0
+    /// The sections below the first screenful (reasoning, fans, depth,
+    /// prefill, context window) are built once the reveal has come to
+    /// rest. The click then waits only for what it can show; building all
+    /// nine sections first was most of the delay before the menu appeared.
+    @State private var lowerSectionsBuilt = false
+    /// The lower sections' height when last built. It holds their place
+    /// until they arrive, so the scroll bar does not change length.
+    @State private var lowerSectionsHeight: CGFloat = 0
 
     // Sampling drafts - live-mutable, applied immediately on slider
     // release.
@@ -210,6 +218,7 @@ struct InferenceParamsOverlay: View, Equatable {
         let borderProgress: CGFloat
         let headerVisible: Bool
         let rowsVisibleCount: Int
+        let lowerSectionsBuilt: Bool
         let temperature: Double
         let topP: Double
         let topK: Int
@@ -268,6 +277,7 @@ struct InferenceParamsOverlay: View, Equatable {
                     confirmModeChange = true
                 }
                 sModeUnavailableTapped = false
+                lowerSectionsBuilt = false
                 runExitChoreography()
             }
         }
@@ -317,6 +327,7 @@ struct InferenceParamsOverlay: View, Equatable {
             borderProgress: borderProgress,
             headerVisible: headerVisible,
             rowsVisibleCount: rowsVisibleCount,
+            lowerSectionsBuilt: lowerSectionsBuilt,
             temperature: temperature,
             topP: topP,
             topK: topK,
@@ -392,16 +403,25 @@ struct InferenceParamsOverlay: View, Equatable {
                     performanceModeRow
                     sectionDivider(precedesRow: 2)
                     samplingSection
-                    sectionDivider(precedesRow: 3)
-                    reasoningSection
-                    sectionDivider(precedesRow: 4)
-                    fanModeSection
-                    sectionDivider(precedesRow: 5)
-                    depthSection
-                    sectionDivider(precedesRow: 6)
-                    prefillSection
-                    sectionDivider(precedesRow: 7)
-                    contextWindowSection
+                    if lowerSectionsBuilt {
+                        VStack(alignment: .leading, spacing: 0) {
+                            sectionDivider(precedesRow: 3)
+                            reasoningSection
+                            sectionDivider(precedesRow: 4)
+                            fanModeSection
+                            sectionDivider(precedesRow: 5)
+                            depthSection
+                            sectionDivider(precedesRow: 6)
+                            prefillSection
+                            sectionDivider(precedesRow: 7)
+                            contextWindowSection
+                        }
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                            lowerSectionsHeight = height
+                        }
+                    } else {
+                        Color.clear.frame(height: lowerSectionsHeight)
+                    }
                 }
                 .padding(.bottom, 6)
             }
@@ -1958,7 +1978,12 @@ struct InferenceParamsOverlay: View, Equatable {
             rowCount: 8,
             borderProgress: $borderProgress,
             headerVisible: $headerVisible,
-            rowsVisibleCount: $rowsVisibleCount
+            rowsVisibleCount: $rowsVisibleCount,
+            settled: {
+                // The reveal has come to rest: build what is below the
+                // fold now, where it cannot take a frame from it.
+                if presented { lowerSectionsBuilt = true }
+            }
         )
     }
 
