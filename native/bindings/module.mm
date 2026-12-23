@@ -1576,6 +1576,10 @@ NB_MODULE(_engine, m) {
         nb::gil_scoped_release release;
         self.bank->await(layer, experts);
       })
+      .def("rehearse", [](PyExpertBank& self, bool on) {
+        nb::gil_scoped_release release;
+        self.bank->rehearse(on);
+      })
       // Whether the GPU is through with an array that was sent to it.
       .def("done", [](PyExpertBank&, nb::handle array) { return as_array(array)->is_available(); })
       .def("resident", [](PyExpertBank& self, int layer) { return self.bank->resident(layer); })
