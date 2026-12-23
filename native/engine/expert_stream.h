@@ -58,8 +58,8 @@ struct ExpertStats {
   uint64_t early = 0;  // experts ordered ahead of their layer's turn
   uint64_t early_right = 0;  // of those, picked by it
   uint64_t early_dropped = 0;  // of the others, taken off the list unread
-  uint64_t bulk_misses = 0;  // experts read by load()
-  uint64_t bulk_read_ns = 0;
+  uint64_t bulk_misses = 0;  // experts read by load() and fetch()
+  uint64_t bulk_waited_ns = 0;  // how long their caller stood still for them
 };
 
 class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
@@ -87,7 +87,8 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
   };
 
   // `slots[layer * parts + part]` is an evaluated array whose first axis is the
-  // layer's slot count.
+  // layer's slot count. The last `parts` arrays are the stage: places every layer
+  // shares, for experts a prompt needs once.
   static std::shared_ptr<ExpertBank> open(Spec spec, std::vector<mx::array> slots);
   ~ExpertBank();
 
@@ -114,9 +115,16 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
       const std::vector<int32_t>& busy);
   // Slot of every expert of a layer, -1 when it is on the SSD.
   std::vector<int32_t> resident(int layer);
-  // Ages a layer's scores by `turns` rounds and adds what those rounds used.
-  void note(
+  // Ages a layer's scores by `turns` rounds, adds what those rounds used and
+  // returns the score of every expert. Nothing is being read into the layer then.
+  std::vector<double> note(
       int layer, const std::vector<int32_t>& experts, const std::vector<float>& weight, int turns);
+  // Starts reading experts of a layer into its own slots `to`, or into those
+  // places of the stage, and returns at once. The GPU is through with what is there.
+  void fetch(
+      int layer, const std::vector<int32_t>& experts, const std::vector<int32_t>& to, bool staged);
+  // Blocks until they have arrived.
+  void await(int layer, const std::vector<int32_t>& experts);
 
   ExpertStats stats() const;
   // Empty, or why an expert could not be read. Sticky: answers are wrong from then on.
@@ -158,6 +166,7 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
   struct Piece {
     int layer = 0;
     int expert = 0;
+    int into = 0;  // the layer whose slots take it, or the stage
     int slot = 0;
     int of = 0;  // pieces this expert was cut into
     int fd = -1;
@@ -173,7 +182,8 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
   void next_turn(Layer& layer, int turns);
   int evict(int index, uint32_t turn);
   bool place(int index, std::vector<Miss>& misses, uint32_t turn);
-  void order(int index, const std::vector<Miss>& misses, bool early);
+  void order(int index, const std::vector<Miss>& misses, bool early, bool staged = false);
+  void turns_first();
   void settle(int index);
   bool arrive(int index, const std::vector<int32_t>& experts);
   void read_pieces();
@@ -190,7 +200,7 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
   std::vector<uint64_t> part_at_;  // where each part starts in an expert's bytes
   std::vector<uint64_t> unit_;  // a part can only be rearranged in whole units
   std::vector<int> fds_;
-  std::vector<Layer> layers_;
+  std::vector<Layer> layers_;  // the last one is the stage
   mx::array mailbox_;
   int32_t* box_ = nullptr;
   id<MTLSharedEvent> asked_ = nil;

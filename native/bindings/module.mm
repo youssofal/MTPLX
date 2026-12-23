@@ -1507,8 +1507,19 @@ NB_MODULE(_engine, m) {
       })
       .def("note", [](PyExpertBank& self, int layer, std::vector<int32_t> experts,
                       std::vector<float> weight, int turns) {
-        self.bank->note(layer, experts, weight, turns);
+        nb::gil_scoped_release release;
+        return self.bank->note(layer, experts, weight, turns);
       })
+      .def("fetch", [](PyExpertBank& self, int layer, std::vector<int32_t> experts,
+                       std::vector<int32_t> to, bool staged) {
+        self.bank->fetch(layer, experts, to, staged);
+      })
+      .def("await_", [](PyExpertBank& self, int layer, std::vector<int32_t> experts) {
+        nb::gil_scoped_release release;
+        self.bank->await(layer, experts);
+      })
+      // Whether the GPU is through with an array that was sent to it.
+      .def("done", [](PyExpertBank&, nb::handle array) { return as_array(array)->is_available(); })
       .def("resident", [](PyExpertBank& self, int layer) { return self.bank->resident(layer); })
       .def("error", [](PyExpertBank& self) { return self.bank->error(); })
       .def("stats", [](PyExpertBank& self) {
@@ -1525,7 +1536,7 @@ NB_MODULE(_engine, m) {
         d["serve_s"] = s.serve_ns * 1e-9;
         d["gpu_waited_s"] = s.waited_ns * 1e-9;
         d["prefill_misses"] = s.bulk_misses;
-        d["prefill_read_s"] = s.bulk_read_ns * 1e-9;
+        d["prefill_waited_s"] = s.bulk_waited_ns * 1e-9;
         return d;
       });
   m.def(

@@ -177,6 +177,42 @@ def test_loaded_slots_hold_the_packs_experts_and_busy_ones_stay(tmp_path, size):
 
 
 @needs_engine
+@pytest.mark.parametrize("slots", [12, 24, 60])
+def test_every_pick_of_a_prompt_meets_its_own_expert(tmp_path, monkeypatch, slots):
+    """Reads, reused places and the order of the output, with the multiplies replaced by a look at the expert."""
+
+    monkeypatch.setattr(expert_stream, "GROUP", 5)
+    monkeypatch.setattr(expert_stream, "STAGE", 2)
+    monkeypatch.setattr(expert_stream, "_PICKS_AT_ONCE", 300)
+    shards = _pack(tmp_path)
+    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [slots, 40], uncached=False)
+    layer, mark, rng = stream.layer(3), np.array(_resident(shards, 3, 64)[0])[:, 0, 0], np.random.default_rng(slots)
+
+    def look(z, places, offsets, arrays, settings):
+        assert int(offsets[-1]) == len(places) and offsets.shape[0] == arrays[0].shape[0] + 1
+        slow = (mx.random.uniform(shape=(300, 300)) @ mx.random.uniform(shape=(300, 300))).sum() * 0
+        return mx.stack([arrays[0][places[:, 0], 0, 0] + slow.astype(mx.uint32), z[:, 0].astype(mx.uint32)], axis=1)
+
+    monkeypatch.setattr(layer, "_group", look)
+    with mx.stream(mx.cpu):
+        for rows in (33, 400, 700, 40, 1500, 64):
+            ids = np.argsort(-(rng.gumbel(size=(rows, 64)) + 3 * rng.normal(size=64)), axis=1)[:, :4]
+            order = np.argsort(ids.reshape(-1), kind="stable").astype(np.uint32)
+            z = mx.broadcast_to(mx.arange(rows)[:, None], (rows, 8)).astype(mx.float32)
+            ahead = expert_stream.Ahead(mx.array(ids.astype(np.int32)), None, None, None, mx.array(order), False)
+            got = np.array(layer._wide(z, ahead, {}))
+            np.testing.assert_array_equal(got[..., 0], mark[ids])
+            np.testing.assert_array_equal(got[..., 1], np.arange(rows)[:, None].repeat(4, 1))
+            # What stays in memory is what the text used most.
+            held = np.array(stream.bank.resident(0)) >= 0
+            counts = np.bincount(ids.reshape(-1), minlength=64)
+            assert held.sum() == min(slots, held.sum() + (~held & (counts > 0)).sum())
+            if rows >= 700:
+                assert counts[held].min() + 0.1 * rows >= counts[~held].max()
+    assert stream.bank.error() == ""
+
+
+@needs_engine
 @pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("size", [{}, KERNEL_SIZE], ids=["pack order", "kernel layout"])

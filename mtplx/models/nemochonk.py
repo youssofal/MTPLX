@@ -5235,9 +5235,8 @@ class Model(nn.Module):
             block = self.args.sublayer_to_block[sublayer]
             mlp = self.model.layers[block].mlp
             mlp.stream = stream.layer(sublayer)
-            for proj, weight, scales in (
-                ("w1", mlp.stream.w1, mlp.stream.w1_scales), ("w2", mlp.stream.w2, mlp.stream.w2_scales)
-            ):
+            w1, w1_scales, w2, w2_scales = mlp.stream.own
+            for proj, weight, scales in (("w1", w1, w1_scales), ("w2", w2, w2_scales)):
                 linear = getattr(mlp, proj)
                 linear.num_experts, linear.weight, linear.scales = mlp.stream.slots, weight, scales
                 named[f"model.layers.{block}.mlp.{proj}.weight"] = weight

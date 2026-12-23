@@ -13,8 +13,9 @@ behind the attention, and the native service (``native/engine/expert_stream.mm``
 answers inside the round's one command buffer. No Python runs per round.
 
 Prompts touch nearly every expert, so a wide pass goes through a layer's experts
-in groups: first those already in memory, then the missing ones, each group read
-while the GPU works on the one before.
+in groups. The reads start as soon as the picks are known and run behind the
+layer's attention and the experts already in memory. Experts the text keeps using
+move into the layer's slots, the others pass through a small stage.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from __future__ import annotations
 import json
 import re
 import struct
+from collections import deque
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, Sequence
 
@@ -35,8 +37,11 @@ PARTS = (("w1", "weight"), ("w1", "weight_scale"), ("w2", "weight"), ("w2", "wei
 # How much of an expert's use count survives a round. Best of six on recorded
 # coding and prose answers at every slot count from 25% to 80%.
 KEEP = 0.98
-# Experts read per step of a wide prompt pass.
-GROUP = 48
+# Experts of one read of a wide prompt pass, how many such reads the stage holds, and
+# the most picks the GPU gets at once (8 KB of scratch each).
+GROUP = 32
+STAGE = 4
+_PICKS_AT_ONCE = 8192
 _MAX_PICKS = 320  # one turn of the native service
 _EXPERT = re.compile(r"^layers\.(\d+)\.experts\.(\d+)\.(w1|w2)\.(weight|weight_scale)$")
 # How often one round of ordinary text uses each expert, [layer, expert]. All tiers
@@ -125,6 +130,23 @@ class Ahead(NamedTuple):
     fused: bool  # the router made the worklist itself (the rotated output path keys on this)
 
 
+class _Read(NamedTuple):
+    """Experts of a wide pass that come from the SSD together."""
+
+    names: np.ndarray
+    places: np.ndarray
+    arrays: tuple  # the layer's own or the stage
+    after: Optional[int]  # the read whose output frees the places, 0: the experts that leave
+
+
+def _cut(names: np.ndarray, counts: np.ndarray, pieces: int) -> deque[np.ndarray]:
+    """Split experts into pieces of about as many picks."""
+
+    total = np.cumsum(counts[names])
+    ends = np.searchsorted(total, np.arange(1, pieces) * (total[-1] if len(total) else 0) / pieces)
+    return deque(piece for piece in np.split(names, ends) if len(piece))
+
+
 class ExpertStream:
     """The streamed experts of one loaded model."""
 
@@ -145,8 +167,11 @@ class ExpertStream:
                       for (rows, last), (_proj, leaf) in zip(table.part_shapes, PARTS)]
         self.arrays = [
             mx.zeros((count, *shape), dtype=mx.uint32 if leaf == "weight" else mx.uint8)
-            for count in self.slots for shape, (_proj, leaf) in zip(shapes, PARTS)
+            for count in (*self.slots, GROUP * STAGE) for shape, (_proj, leaf) in zip(shapes, PARTS)
         ]
+        self.stage = tuple(self.arrays[-len(PARTS) :])
+        # Outputs of the last pass that went through the stage: until the GPU has them, it reads there.
+        self.on_stage: tuple[mx.array, ...] = ()
         mx.eval(self.arrays)
         self.bank = native.ExpertBank(
             len(table.sublayers), table.experts, table.part_bytes, table.files,
@@ -199,7 +224,7 @@ class LayerExperts:
         self.guess_next: Optional[Any] = None
         # The last pass's outputs: until the GPU has them, it reads this layer's slots.
         self.last: tuple[mx.array, ...] = ()
-        self.w1, self.w1_scales, self.w2, self.w2_scales = stream.arrays[4 * index : 4 * index + 4]
+        self.own = tuple(stream.arrays[4 * index : 4 * index + 4])
 
     def begin(self, route: tuple, router_input: Optional[mx.array] = None) -> Ahead:
         """``router_input``: what ``route`` was made from. The next layer's router names
@@ -251,7 +276,7 @@ class LayerExperts:
         """``slots``: of every pick. ``worklist``: with slots for its expert numbers."""
 
         return _moe.moe_mxfp4_latent_forward(
-            z, self.w1, self.w1_scales, self.w2, self.w2_scales, slots, weights, norm,
+            z, *self.own, slots, weights, norm,
             worklist=worklist, output_signs=output_signs, eps=eps, **settings,
         )
 
@@ -283,53 +308,95 @@ class LayerExperts:
         kernel's order, so every 32-row tile is the tile the resident model runs.
         """
 
-        bank, rows, top_k = self.stream.bank, *ahead.ids.shape
-        flat, order = np.array(ahead.ids).reshape(-1), np.array(ahead.order)
-        experts, starts, counts = np.unique(flat[order], return_index=True, return_counts=True)
-        # What decoding these rows three at a time would have left as scores.
+        stream, bank, rows, top_k = self.stream, self.stream.bank, *ahead.ids.shape
+        order = np.array(ahead.order)
+        by_expert = np.array(ahead.ids).reshape(-1)[order]
+        mx.eval(stream.on_stage)
+        counts = np.bincount(by_expert, minlength=stream.table.experts)
+        first = np.cumsum(counts) - counts
         turns = rows // 2
-        used = np.minimum(3.0 * counts / rows, 1.0) * (1 - KEEP**turns) / (1 - KEEP)
-        bank.note(self.index, experts.tolist(), used.tolist(), turns)
-        here = np.array(bank.resident(self.index))[experts] >= 0
-        by_use = np.argsort(-counts, kind="stable")
-        inside, missing = by_use[here[by_use]], by_use[~here[by_use]]
-        size = min(GROUP, self.slots // 3)
-        # The least used of those in memory go first: their slots take the first reads.
-        keep = max(0, len(inside) - size)
-        groups = [inside[keep:], inside[:keep]] if len(missing) else [inside]
-        groups += [missing[i : i + size] for i in range(0, len(missing), size)]
-        parts, picked, before = [], [], []
-        for group in (g for g in groups if len(g)):
-            if len(parts) >= 2:
-                mx.eval(parts[-2])  # its slots may be overwritten now; the last group's may not
-            names = experts[group].tolist()
-            slots = np.array(bank.load(self.index, names, [], before), dtype=np.int64)
-            before = names
-            by_slot = np.argsort(slots)
-            group, slots = group[by_slot], slots[by_slot]
-            sizes = counts[group]
-            picks = np.concatenate([order[starts[g] : starts[g] + counts[g]] for g in group])
-            offsets = np.zeros(self.slots + 1, np.uint32)
-            offsets[slots + 1] = sizes
+        # The scores decoding these rows three at a time would have left: half the
+        # step's average, half its recent rows. Halves the reads of the first rounds.
+        average = np.minimum(3 * counts / rows, 1) * (1 - KEEP**turns) / (1 - KEEP)
+        recent = np.bincount(by_expert, 0.67 * KEEP ** ((rows - 1 - order // top_k) / 2), len(counts))
+        experts = np.flatnonzero(counts)
+        score = np.array(bank.note(self.index, experts.tolist(), ((average + recent) / 2)[experts].tolist(), turns))
+        slot_of = np.array(bank.resident(self.index))
+
+        here, picked, stay = slot_of >= 0, counts > 0, np.zeros(len(counts), bool)
+        best = np.argsort(np.where(here | picked, -score, np.inf), kind="stable")
+        stay[best[: self.slots]] = True
+        new, visiting = (best[(picked & ~here & which)[best]] for which in (stay, ~stay))
+        leaving, staying = (np.flatnonzero(picked & here & which) for which in (~stay, stay))
+        # A slot is free now, or once the GPU has run the experts that leave.
+        free = np.setdiff1d(np.arange(self.slots), slot_of[here & (stay | picked)])
+        reads: deque[_Read] = deque()
+        for i in range(0, min(len(new), len(free)), GROUP):
+            names = new[: len(free)][i : i + GROUP]
+            reads.append(_Read(names, free[i : i + len(names)], self.own, None))
+        before = len(reads) + 1
+        for i in range(0, len(visiting), GROUP):
+            names, turn = visiting[i : i + GROUP], i // GROUP
+            places = np.arange(len(names)) + turn % STAGE * GROUP
+            reads.append(_Read(names, places, stream.stage, before + turn - STAGE if turn >= STAGE else None))
+        for i in range(len(free), len(new), GROUP):
+            names = new[i : i + GROUP]
+            reads.append(_Read(names, slot_of[leaving][i - len(free) :][: len(names)], self.own, 0))
+
+        parts: list[mx.array] = []
+        ran: list[np.ndarray] = []
+
+        def run(names: np.ndarray, places: np.ndarray, arrays: tuple) -> mx.array:
+            if len(parts) >= 3:
+                mx.eval(parts[-3])  # bounds the scratch
+            names, places = names[np.argsort(places)], np.sort(places)
+            picks = np.concatenate([order[first[e] : first[e] + counts[e]] for e in names])
+            offsets = np.zeros(arrays[0].shape[0] + 1, np.uint32)
+            offsets[places + 1] = counts[names]
             parts.append(self._group(
                 z[mx.array((picks // top_k).astype(np.uint32))],
-                mx.array(np.repeat(slots, sizes).astype(np.int32))[:, None],
-                mx.array(np.cumsum(offsets, dtype=np.uint32)), settings,
+                mx.array(np.repeat(places, counts[names]).astype(np.int32))[:, None],
+                mx.array(np.cumsum(offsets, dtype=np.uint32)), arrays, settings,
             ))
             mx.async_eval(parts[-1])
-            picked.append(picks)
-        mx.eval(parts[-1])
+            ran.append(picks)
+            return parts[-1]
+
+        # What the GPU makes of the experts that leave, then of every read.
+        outputs = [run(leaving, slot_of[leaving], self.own) if len(leaving) else None]
+        # The experts in memory keep the GPU busy between the ones that are read.
+        pieces = _cut(staying, counts, max(len(reads) + 1, int(counts[staying].sum()) // _PICKS_AT_ONCE + 1))
+        ordered: deque[_Read] = deque()
+        while pieces or reads or ordered:
+            if pieces:
+                names = pieces.popleft()
+                run(names, slot_of[names], self.own)
+            while reads:
+                after = reads[0].after
+                if after is not None and (after >= len(outputs) or not bank.done(outputs[after])):
+                    if ordered:
+                        break
+                    mx.eval(outputs[after])
+                read = reads.popleft()
+                bank.fetch(self.index, read.names.tolist(), read.places.tolist(), read.arrays is stream.stage)
+                ordered.append(read)
+            if ordered:
+                read = ordered.popleft()
+                bank.await_(self.index, read.names.tolist())
+                outputs.append(run(read.names, read.places, read.arrays))
+        self.last = stream.on_stage = tuple(parts)
         back = np.empty(rows * top_k, np.uint32)
-        back[np.concatenate(picked)] = np.arange(rows * top_k, dtype=np.uint32)
+        back[np.concatenate(ran)] = np.arange(rows * top_k, dtype=np.uint32)
         return mx.concatenate(parts)[mx.array(back)].reshape(rows, top_k, -1)
 
-    def _group(self, z: mx.array, slots: mx.array, offsets: mx.array, settings: dict) -> mx.array:
+    def _group(self, z: mx.array, slots: mx.array, offsets: mx.array, arrays: tuple, settings: dict) -> mx.array:
         rows = slots.shape[0]
         csr = (mx.arange(rows, dtype=mx.uint32), offsets)
-        tiles = _moe.moe_build_panel_tiles(offsets, self.slots, rows)
+        tiles = _moe.moe_build_panel_tiles(offsets, offsets.shape[0] - 1, rows)
         same = {"force_panel": True, "csr": csr, "panel_tiles": tiles}
-        hidden = _moe.moe_mxfp4_up_act(z, self.w1, self.w1_scales, slots, **settings, **same)
-        return _moe.moe_mxfp4_down(hidden, self.w2, self.w2_scales, slots, **same)[:, 0]
+        w1, w1_scales, w2, w2_scales = arrays
+        hidden = _moe.moe_mxfp4_up_act(z, w1, w1_scales, slots, **settings, **same)
+        return _moe.moe_mxfp4_down(hidden, w2, w2_scales, slots, **same)[:, 0]
 
 
 def slots_for_this_mac(config: dict, shards: list[Path]) -> Optional[int]:
