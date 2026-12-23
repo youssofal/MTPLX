@@ -15,8 +15,9 @@
 //   2. nemochonk_dsa_indexer_q_quant      : Per-head UE8M0 FP8 Q quant + scaled head weights.
 //   3. nemochonk_dsa_indexer_k_norm_write : Fused K LayerNorm + FP8 quant -> 132 B/tok cache.
 //   4. nemochonk_dsa_kv_fp8_write         : Fused K/V group-128 FP8 quant -> 528 B/tok cache.
-//   5. nemochonk_dsa_indexer_scores       : Tiled H=4 d=128 FP8 indexer with early causal skip.
+//   5. nemochonk_dsa_indexer_scores       : H=4 d=128 FP8 indexer over the live rows only.
 //   6. nemochonk_dsa_topk_select          : Single-launch 100% atomic-free exact radix top-k.
+//      nemochonk_dsa_topk_{bracket,collect,cut,place} : The same rows split over every core.
 //   7. nemochonk_dsa_sparse_mqa_decode    : 16:1 d=256 NoPE sparse/dense MQA reading native
 //                                           528 B/tok FP8 KV (or BF16/FP16 for MTP) + split-KV.
 //   8. nemochonk_dsa_mqa_split_reduce     : Lock-free FP32 LSE split-KV merge.
@@ -42,7 +43,6 @@ constant constexpr uint32_t kMqaNumQHeads = 16u;
 constant constexpr uint32_t kLnThreads = 256u;
 constant constexpr uint32_t kLnNumSGs = 8u;
 constant constexpr uint32_t kLnRegSlots = 32u;
-constant constexpr uint32_t kIdxQTile = 8u;
 constant constexpr uint32_t kPrefillBK = 16u;
 constant constexpr uint32_t kPrefillLD = 264u;   // 256 + 8 half pad (bank-conflict free)
 constant constexpr uint32_t kPrefillLDS = 18u;   // 16 + 2 pad
@@ -315,9 +315,7 @@ struct DsaKvWriteDesc {
 struct DsaIndexerScoresDesc {
   uint32_t Q;
   uint32_t kv_len;
-  uint32_t n_heads;
-  uint32_t head_dim;
-  uint32_t k_block;
+  uint32_t min_keys;  // fewest keys worth a simdgroup's setup
   uint32_t _pad0;
 };
 
@@ -326,17 +324,6 @@ struct DsaTopkDesc {
   uint32_t kv_len;
   uint32_t topk;
   uint32_t score_stride;
-};
-
-struct DsaTopkPartDesc {
-  uint32_t Q;
-  uint32_t kv_len;
-  uint32_t topk;
-  uint32_t score_stride;
-  uint32_t split_k;
-  uint32_t shift;
-  uint32_t num_bins;
-  uint32_t is_first_pass;
 };
 
 struct DsaMqaDecodeDesc {
@@ -388,43 +375,23 @@ struct DsaTopkTgStorage {
 static_assert(sizeof(DsaTopkTgStorage) <= kMoePanelMaxTgBytes,
               "DsaTopkTgStorage exceeded 18 KiB ceiling");
 
-// Threadgroup storage for multi-TG atomic-free 8-bit parallel histogram (16.0 KiB <= 18 KiB).
-// Transposed [256 bins][32 lanes] -> ZERO SRAM bank conflicts, ZERO atomics, 1-SG lockstep!
-struct DsaTopkPartHistTgStorage {
-  uint16_t hist[256u * 32u];  // 16,384 B (holds up to 65,535/lane = 2M elems/TG)
+// Threadgroup storage for the long-row top-k: 256 staged keys, and one histogram column
+// per thread for the cut-off (17.3 KiB <= 18 KiB).
+struct DsaTopkBracketTgStorage {
+  alignas(16) uint32_t staged[256u];  // 1,024 B
+  uint2 part[8u];                     //    64 B (one per simdgroup)
 };
 
-static_assert(sizeof(DsaTopkPartHistTgStorage) <= kMoePanelMaxTgBytes,
-              "DsaTopkPartHistTgStorage exceeded 18 KiB ceiling");
-
-// Threadgroup storage for multi-TG 8-bit bin reduction (1.02 KiB <= 18 KiB).
-struct DsaTopkReduceTgStorage {
-  uint32_t bins[256u];        // 1,024 B
-  uint32_t scalar[4u];        //    16 B
+struct DsaTopkCutTgStorage {
+  alignas(16) uint32_t staged[256u];  //  1,024 B
+  uint16_t hist[32u * 256u];          // 16,384 B
+  uint32_t bins[32u];                 //    128 B
+  uint2 part[8u];                     //     64 B
+  uint4 pick;                         //     16 B
 };
 
-static_assert(sizeof(DsaTopkReduceTgStorage) <= kMoePanelMaxTgBytes,
-              "DsaTopkReduceTgStorage exceeded 18 KiB ceiling");
-
-// Threadgroup storage for multi-TG partition count & gather (160 B <= 18 KiB).
-struct DsaTopkPartGatherTgStorage {
-  uint32_t gt_cnt[16u];       //    64 B
-  uint32_t eq_cnt[16u];       //    64 B
-  uint32_t scalar[8u];        //    32 B
-};
-
-static_assert(sizeof(DsaTopkPartGatherTgStorage) <= kMoePanelMaxTgBytes,
-              "DsaTopkPartGatherTgStorage exceeded 18 KiB ceiling");
-
-// Threadgroup storage for unpacked half FP8 indexer Q-tile reuse (8.16 KiB <= 18 KiB).
-struct DsaIndexerTgStorage {
-  half q_tile[kIdxQTile * kIdxNumHeads * kIdxHeadDim];     // 8,192 B (unpacked once as half4!)
-  float w_tile[kIdxQTile * kIdxNumHeads];                  //   128 B
-  int32_t q_pos[kIdxQTile];                                //    32 B
-};                                                         // Total = 8,352 B (8.16 KiB <= 18 KiB)
-
-static_assert(sizeof(DsaIndexerTgStorage) <= kMoePanelMaxTgBytes,
-              "DsaIndexerTgStorage exceeded 18 KiB ceiling");
+static_assert(sizeof(DsaTopkCutTgStorage) <= kMoePanelMaxTgBytes,
+              "DsaTopkCutTgStorage exceeded 18 KiB ceiling");
 
 // Threadgroup storage for 16:1 d=256 MQA decode BK=4 KV tile (8 KiB <= 18 KiB).
 struct alignas(16) DsaMqaDecodeTgStorage {
@@ -759,107 +726,70 @@ inline void dsa_kv_fp8_write_impl(
 }
 
 // ---------------------------------------------------------------------------
-// Impl 5: Tiled H=4 d=128 FP8 Lightning Indexer Scores with Early Causal Skip
+// Impl 5: Causal H=4 d=128 FP8 Lightning Indexer Scores
 // score(q, k) = k_scale[k] * sum_{h=0..3} w[q, h] * max(0, dot(q_fp8[q, h], k_fp8[k]))
-// Grid: ceil(kv_len / k_block) x ceil(Q / 8) x 1, TG: 128 threads (4 SGs).
+// Each simdgroup holds ROWS queries in registers and walks its own stripe of the live
+// keys. Rows the bank holds in reserve are never visited, however far it has doubled,
+// and scores past a query's own position stay unwritten: the top-k never reads them.
+// Grid: kScoreStripes / 8 x ceil(Q / ROWS) x 1, TG: 256 threads (8 simdgroups).
 // ---------------------------------------------------------------------------
-template <typename PtrQ, typename PtrW, typename PtrK, typename PtrQPos>
+constant constexpr uint32_t kScoreStripes = 4096u;
+
+template <uint32_t ROWS, typename PtrW, typename PtrQPos>
 inline void dsa_indexer_scores_impl(
-    threadgroup DsaIndexerTgStorage& tg,
-    PtrQ q_fp8,
+    const device uint8_t* q_fp8,
     PtrW weights_scaled,
-    PtrK k_idx_cache,
+    const device uint8_t* k_idx_cache,
     PtrQPos q_positions,
     device float* scores_out,
     thread const DsaIndexerScoresDesc& desc,
     uint2 tgid,
-    uint lid,
     uint sg,
     uint lane) {
-  const uint32_t q_base = tgid.y * kIdxQTile;
-  const uint32_t k_base = tgid.x * desc.k_block;
-  if (q_base >= desc.Q || k_base >= desc.kv_len) {
-    return;
+  const uint32_t q_base = tgid.y * ROWS;
+  uint32_t valid[ROWS];
+  uint32_t live = 0u;
+  #pragma unroll
+  for (uint32_t r = 0u; r < ROWS; ++r) {
+    const int32_t q_pos = (q_base + r < desc.Q) ? int32_t(q_positions[q_base + r]) : -1;
+    valid[r] = (q_pos < 0) ? 0u : min(desc.kv_len, uint32_t(q_pos) + 1u);
+    live = max(live, valid[r]);
   }
-  const uint32_t q_valid = min(kIdxQTile, desc.Q - q_base);
-  const uint32_t k_valid = min(desc.k_block, desc.kv_len - k_base);
-
-  // Stage q_positions and check tile-level early causal skip.
-  if (lid < q_valid) {
-    tg.q_pos[lid] = q_positions[q_base + lid];
-  } else if (lid < kIdxQTile) {
-    tg.q_pos[lid] = -1;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  int32_t max_q_pos = -1;
-  for (uint32_t qi = 0u; qi < q_valid; ++qi) {
-    max_q_pos = max(max_q_pos, tg.q_pos[qi]);
-  }
-
-  // Early causal tile-skip: entire K block lies strictly after all queries in this Q tile.
-  if (int32_t(k_base) > max_q_pos) {
-    for (uint32_t qi = 0u; qi < q_valid; ++qi) {
-      const uint64_t row_off = uint64_t(q_base + qi) * uint64_t(desc.kv_len) + uint64_t(k_base);
-      for (uint32_t kk = lid; kk < k_valid; kk += 128u) {
-        scores_out[row_off + uint64_t(kk)] = -INFINITY;
-      }
-    }
+  const uint32_t len = max(desc.min_keys, (live + kScoreStripes - 1u) / kScoreStripes);
+  const uint32_t begin = (tgid.x * 8u + sg) * len;
+  const uint32_t end = min(live, begin + len);
+  if (begin >= end) {
     return;
   }
 
-  // Stage & unpack q_fp8 [q_valid, 4, 128] ONCE as half4 into TG SRAM (32-bit coalesced loads).
-  const uint32_t q_words = (q_valid * kIdxNumHeads * kIdxHeadDim) >> 2;
-  const uint64_t q_byte_base = uint64_t(q_base) * uint64_t(kIdxNumHeads * kIdxHeadDim);
-  threadgroup half4* q_h4_base = reinterpret_cast<threadgroup half4*>(&tg.q_tile[0]);
-  for (uint32_t w = lid; w < q_words; w += 128u) {
-    const uint32_t packed = nc_load_u32_aligned(q_fp8, q_byte_base + uint64_t(w) * 4u);
-    q_h4_base[w] = fp8x4_to_half4(packed);
-  }
-  if (lid < q_valid * kIdxNumHeads) {
-    tg.w_tile[lid] = weights_scaled[uint64_t(q_base) * uint64_t(kIdxNumHeads) + uint64_t(lid)];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // Each of the 4 simdgroups streams keys k_base + sg, k_base + sg + 4, ...
-  // Each lane loads 4 contiguous FP8 bytes in ONE coalesced 128B cache-line read,
-  // unpacks directly via bitwise fp8x4_to_half4 (0 LUT reads), and computes float4 dots!
-  for (uint32_t kk = sg; kk < k_valid; kk += 4u) {
-    const uint32_t k_idx = k_base + kk;
-    if (int32_t(k_idx) > max_q_pos) {
-      if (lane == 0u) {
-        for (uint32_t qi = 0u; qi < q_valid; ++qi) {
-          scores_out[uint64_t(q_base + qi) * uint64_t(desc.kv_len) + uint64_t(k_idx)] = -INFINITY;
-        }
-      }
-      continue;
+  // Every FP8 value is exact as half. FP32 registers would spill at six queries.
+  half4 q_reg[ROWS][kIdxNumHeads];
+  float w_reg[ROWS][kIdxNumHeads];
+  #pragma unroll
+  for (uint32_t r = 0u; r < ROWS; ++r) {
+    const uint32_t q = min(q_base + r, desc.Q - 1u);
+    #pragma unroll
+    for (uint32_t h = 0u; h < kIdxNumHeads; ++h) {
+      const uint32_t head = q * kIdxNumHeads + h;
+      q_reg[r][h] = fp8x4_to_half4(nc_load_u32_aligned(q_fp8, head * kIdxHeadDim + lane * 4u));
+      w_reg[r][h] = weights_scaled[head];
     }
-
-    const uint64_t row_byte = uint64_t(k_idx) * uint64_t(kIdxFp8RowBytes);
-    const uint32_t k_word = nc_load_u32_aligned(k_idx_cache, row_byte + uint64_t(lane) * 4u);
-    const float4 kf = float4(fp8x4_to_half4(k_word));
+  }
+  for (uint32_t k = begin; k < end; ++k) {
+    const uint64_t row_byte = uint64_t(k) * uint64_t(kIdxFp8RowBytes);
+    const float4 kf = float4(fp8x4_to_half4(nc_load_u32_aligned(k_idx_cache, row_byte + lane * 4u)));
     const float k_scale =
         as_type<float>(nc_load_u32_aligned(k_idx_cache, row_byte + uint64_t(kIdxHeadDim)));
-
-    for (uint32_t qi = 0u; qi < q_valid; ++qi) {
-      if (int32_t(k_idx) > tg.q_pos[qi]) {
-        if (lane == 0u) {
-          scores_out[uint64_t(q_base + qi) * uint64_t(desc.kv_len) + uint64_t(k_idx)] = -INFINITY;
-        }
-        continue;
-      }
+    #pragma unroll
+    for (uint32_t r = 0u; r < ROWS; ++r) {
       float total_score = 0.0f;
       #pragma unroll
       for (uint32_t h = 0u; h < kIdxNumHeads; ++h) {
-        const uint32_t q_h4_off = (qi * kIdxNumHeads + h) * 32u;
-        const float dot_lane = dot(float4(q_h4_base[q_h4_off + lane]), kf);
-        const float d = simd_sum(dot_lane);
-        const float relu_dot = (d > 0.0f) ? d : 0.0f;
-        total_score = fma(tg.w_tile[qi * kIdxNumHeads + h], relu_dot, total_score);
+        const float d = simd_sum(dot(float4(q_reg[r][h]), kf));
+        total_score = fma(w_reg[r][h], (d > 0.0f) ? d : 0.0f, total_score);
       }
-      if (lane == 0u) {
-        scores_out[uint64_t(q_base + qi) * uint64_t(desc.kv_len) + uint64_t(k_idx)] =
-            total_score * k_scale;
+      if (lane == 0u && k < valid[r]) {
+        scores_out[uint64_t(q_base + r) * uint64_t(desc.kv_len) + uint64_t(k)] = total_score * k_scale;
       }
     }
   }
@@ -868,8 +798,8 @@ inline void dsa_indexer_scores_impl(
 // ---------------------------------------------------------------------------
 // Impl 6: Single-Launch 100% Atomic-Free Coalesced Exact Radix Top-K Selection
 // Grid: Q x 1 x 1, TG: 256 threads (8 simdgroups, <= 704 M1 safe).
-// Keep matching keys on chip as the radix narrows. Larger rows can split the
-// stable gather across threadgroups using only the final threshold.
+// Keep matching keys on chip as the radix narrows. Serves short rows, and the many
+// rows of a prefill until they grow long. Impl 6b spreads one row over every core.
 // ---------------------------------------------------------------------------
 template <typename PtrScore, typename PtrQPos>
 inline void dsa_topk_select_impl(
@@ -881,8 +811,7 @@ inline void dsa_topk_select_impl(
     uint tgid_x,
     uint lid,
     uint sg,
-    uint lane,
-    bool threshold_only = false) {
+    uint lane) {
   const uint32_t qi = tgid_x;
   if (qi >= desc.Q || desc.topk == 0u) {
     return;
@@ -894,13 +823,6 @@ inline void dsa_topk_select_impl(
 
   // Fast dense path: all valid causal tokens fit within topk.
   if (valid_len <= desc.topk) {
-    if (threshold_only) {
-      // The split gather handles dense rows and padding directly.
-      if (lid < 4u) {
-        topk_indices[qi * 4u + lid] = 0;
-      }
-      return;
-    }
     for (uint32_t j = lid; j < desc.topk; j += 256u) {
       topk_indices[out_base + uint64_t(j)] = (j < valid_len) ? int32_t(j) : -1;
     }
@@ -974,12 +896,6 @@ inline void dsa_topk_select_impl(
   }
 
   const uint32_t thresh = prefix_val;
-  if (threshold_only) {
-    if (lid < 4u) {
-      topk_indices[qi * 4u + lid] = as_type<int32_t>(uint4(thresh, prefix_mask, remaining, 0u)[lid]);
-    }
-    return;
-  }
 
   // Deterministic gather in ascending index order across 256 threads (ZERO global atomics).
   const uint32_t chunk = (valid_len + 255u) >> 8;
@@ -1041,297 +957,359 @@ inline void dsa_topk_select_impl(
 }
 
 // ---------------------------------------------------------------------------
-// Impl 6b: Multi-TG 100% Atomic-Free Parallel 8-Bit Radix Top-K (32K-1M context!)
-// Fans each query across split_k <= 32 TGs (up to 128 TGs at Q=4 -> saturates
-// all 40 M5 Max cores!). Each part_hist TG runs 1 lockstep 32-lane simdgroup
-// over transposed [256 bins][32 lanes] uint16_t SRAM (0 bank conflicts, 0 atomics).
+// Impl 6b: Exact Top-K Over a Long Row on Every Core, Two Reads per Score
+//
+//   bracket : one group per row ranks 256 evenly spread scores and picks a key
+//             range [lo, hi] that should hold the k-th largest key.
+//   collect : one simdgroup per stripe (1/256 of the row) counts the keys above
+//             the range and lists the keys inside it. First read of the row.
+//   cut     : one group per row narrows the lists to the exact k-th largest key and
+//             turns the per-stripe counts into output slots.
+//   place   : one simdgroup per stripe writes its winners. Second read of the row.
+//
+// Same result as Impl 6: keys above the cut in ascending index order, then the
+// lowest indices that tie with it. A range that misses the cut only costs time:
+// `cut` then narrows the row itself instead of the lists.
 // ---------------------------------------------------------------------------
-template <typename PtrScore, typename PtrQPos, typename PtrState>
-inline void dsa_topk_part_hist_impl(
-    threadgroup DsaTopkPartHistTgStorage& tg,
-    PtrScore scores,
-    PtrQPos q_positions,
-    PtrState state_in,
-    device uint32_t* part_hist,
-    thread const DsaTopkPartDesc& desc,
-    uint2 tgid,
-    uint lid) {
-  const uint32_t s = tgid.x;
-  const uint32_t qi = tgid.y;
-  if (s >= desc.split_k || qi >= desc.Q || desc.num_bins != 256u || lid >= 32u) {
-    return;
-  }
-  const uint32_t lane = lid;
-  for (uint32_t b = 0u; b < 256u; ++b) {
-    tg.hist[b * 32u + lane] = 0u;
-  }
+constant constexpr uint32_t kTopkStripes = 256u;
 
-  const int32_t q_pos = q_positions[qi];
-  const uint32_t valid_len =
-      (q_pos < 0) ? 0u : min(desc.kv_len, uint32_t(q_pos) + 1u);
-  if (valid_len > desc.topk) {
-    const uint32_t part_chunk = (valid_len + desc.split_k - 1u) / desc.split_k;
-    const uint32_t p_start = s * part_chunk;
-    const uint32_t p_end = min(valid_len, p_start + part_chunk);
-    const uint32_t row_stride =
-        (desc.score_stride >= desc.kv_len) ? desc.score_stride : desc.kv_len;
-    const uint64_t row_off = uint64_t(qi) * uint64_t(row_stride);
-    const uint32_t prefix_val = (desc.is_first_pass != 0u) ? 0u : state_in[qi * 4u + 0u];
-    const uint32_t prefix_mask = (desc.is_first_pass != 0u) ? 0u : state_in[qi * 4u + 1u];
-
-    for (uint32_t j = p_start + lane; j < p_end; j += 32u) {
-      const uint32_t ord = float_to_ord(scores[row_off + uint64_t(j)]);
-      if (desc.is_first_pass != 0u || (ord & prefix_mask) == prefix_val) {
-        const uint32_t bin = (ord >> desc.shift) & 0xFFu;
-        tg.hist[bin * 32u + lane] += 1u;
-      }
-    }
-  }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-
-  const uint64_t dst =
-      (uint64_t(qi) * uint64_t(desc.split_k) + uint64_t(s)) * 256u;
-  for (uint32_t b = lane; b < 256u; b += 32u) {
-    uint32_t sum_b = 0u;
-    const uint32_t row_b = b * 32u;
-    #pragma unroll
-    for (uint32_t l = 0u; l < 32u; ++l) {
-      sum_b += uint32_t(tg.hist[row_b + l]);
-    }
-    part_hist[dst + uint64_t(b)] = sum_b;
-  }
+// Keys per stripe: whole simdgroup rows, so every load stays coalesced.
+inline uint32_t dsa_topk_stripe_len(uint32_t len) {
+  return ((len + 32u * kTopkStripes - 1u) / (32u * kTopkStripes)) * 32u;
 }
 
-template <typename PtrHist, typename PtrState>
-inline void dsa_topk_reduce_pass_impl(
-    threadgroup DsaTopkReduceTgStorage& tg,
-    PtrHist part_hist,
-    PtrState state_in,
-    device uint32_t* state_out,
-    thread const DsaTopkPartDesc& desc,
-    uint tgid_x,
-    uint lid) {
-  const uint32_t qi = tgid_x;
-  if (qi >= desc.Q || desc.num_bins == 0u) {
-    return;
+template <typename PtrQPos>
+inline uint32_t dsa_topk_valid_len(PtrQPos q_positions, uint32_t kv_len, uint32_t qi) {
+  const int32_t q_pos = q_positions[qi];
+  return (q_pos < 0) ? 0u : min(kv_len, uint32_t(q_pos) + 1u);
+}
+
+// Four keys of a stripe: from its list, or from the row itself when the range missed the cut.
+inline uint4 dsa_topk_keys4(
+    const device float* scores, const device uint32_t* listed, uint64_t first, uint32_t j,
+    uint32_t n, bool from_row) {
+  if (!from_row) {
+    return *reinterpret_cast<const device uint4*>(listed + first + j);
   }
-  const uint64_t q_base = uint64_t(qi) * uint64_t(desc.split_k) * uint64_t(desc.num_bins);
-  for (uint32_t b = lid; b < desc.num_bins; b += 256u) {
-    uint32_t sum_b = 0u;
-    for (uint32_t s = 0u; s < desc.split_k; ++s) {
-      sum_b += part_hist[q_base + uint64_t(s) * uint64_t(desc.num_bins) + uint64_t(b)];
-    }
-    tg.bins[b] = sum_b;
+  const uint4 at = min(j + uint4(0u, 1u, 2u, 3u), n - 1u);
+  return uint4(
+      float_to_ord(scores[first + at.x]), float_to_ord(scores[first + at.y]),
+      float_to_ord(scores[first + at.z]), float_to_ord(scores[first + at.w]));
+}
+
+inline uint32_t dsa_lane_mask(bool flag) {
+  return uint32_t(static_cast<simd_vote::vote_t>(simd_ballot(flag)));
+}
+
+// These groups spend their time waiting for loads, so keys move four at a time.
+inline uint32_t dsa_count4(bool4 flag) {
+  const uint4 one = uint4(flag);
+  return one.x + one.y + one.z + one.w;
+}
+
+// The value at rank r among staged keys (0 = largest) is the smallest key with at
+// most r larger ones. Counts them 16 at a time; unused places hold 0.
+inline uint32_t dsa_keys_above(threadgroup const uint32_t* keys, uint32_t count, uint32_t key) {
+  const threadgroup uint4* staged = reinterpret_cast<const threadgroup uint4*>(keys);
+  uint32_t larger = 0u;
+  for (uint32_t i = 0u; i < (count + 15u) >> 4; ++i) {
+    larger += dsa_count4(staged[i * 4u] > key) + dsa_count4(staged[i * 4u + 1u] > key) +
+              dsa_count4(staged[i * 4u + 2u] > key) + dsa_count4(staged[i * 4u + 3u] > key);
   }
+  return larger;
+}
+
+// Both group steps begin with a barrier: `part` may still have readers from the last one.
+inline uint2 dsa_group_min(threadgroup uint2* part, uint2 value, uint sg, uint lane) {
+  const uint2 low = simd_min(value);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (lid == 0u) {
-    const uint32_t prefix_val = (desc.is_first_pass != 0u) ? 0u : state_in[qi * 4u + 0u];
-    const uint32_t prefix_mask = (desc.is_first_pass != 0u) ? 0u : state_in[qi * 4u + 1u];
-    uint32_t rem = (desc.is_first_pass != 0u) ? desc.topk : state_in[qi * 4u + 2u];
-    uint32_t chosen = 0u;
-    for (int32_t b = int32_t(desc.num_bins) - 1; b >= 0; --b) {
-      const uint32_t cnt = tg.bins[uint32_t(b)];
-      if (cnt >= rem) {
-        chosen = uint32_t(b);
-        break;
-      }
-      rem -= cnt;
-    }
-    const uint32_t bin_mask = desc.num_bins - 1u;
-    state_out[qi * 4u + 0u] = prefix_val | (chosen << desc.shift);
-    state_out[qi * 4u + 1u] = prefix_mask | (bin_mask << desc.shift);
-    state_out[qi * 4u + 2u] = rem;
-    state_out[qi * 4u + 3u] = 0u;
-  }
-}
-
-template <typename PtrScore, typename PtrQPos, typename PtrState>
-inline void dsa_topk_part_count_impl(
-    threadgroup DsaTopkPartGatherTgStorage& tg,
-    PtrScore scores,
-    PtrQPos q_positions,
-    PtrState state_in,
-    device uint32_t* part_gt,
-    device uint32_t* part_eq,
-    thread const DsaTopkPartDesc& desc,
-    uint2 tgid,
-    uint lid,
-    uint sg,
-    uint lane) {
-  const uint32_t s = tgid.x;
-  const uint32_t qi = tgid.y;
-  if (s >= desc.split_k || qi >= desc.Q) {
-    return;
-  }
-  const int32_t q_pos = q_positions[qi];
-  const uint32_t valid_len =
-      (q_pos < 0) ? 0u : min(desc.kv_len, uint32_t(q_pos) + 1u);
-  const uint64_t out_idx = uint64_t(qi) * uint64_t(desc.split_k) + uint64_t(s);
-  if (valid_len <= desc.topk) {
-    if (lid == 0u) {
-      part_gt[out_idx] = 0u;
-      part_eq[out_idx] = 0u;
-    }
-    return;
-  }
-
-  const uint32_t part_chunk = (valid_len + desc.split_k - 1u) / desc.split_k;
-  const uint32_t p_start = s * part_chunk;
-  const uint32_t p_end = min(valid_len, p_start + part_chunk);
-  const uint32_t row_stride =
-      (desc.score_stride >= desc.kv_len) ? desc.score_stride : desc.kv_len;
-  const uint64_t row_off = uint64_t(qi) * uint64_t(row_stride);
-  const uint32_t thresh = state_in[qi * 4u + 0u];
-
-  uint32_t c_gt = 0u;
-  uint32_t c_eq = 0u;
-  for (uint32_t j = p_start + lid; j < p_end; j += 256u) {
-    const uint32_t ord = float_to_ord(scores[row_off + uint64_t(j)]);
-    if (ord > thresh) {
-      c_gt += 1u;
-    } else if (ord == thresh) {
-      c_eq += 1u;
-    }
-  }
-  const uint32_t sg_gt = simd_sum(c_gt);
-  const uint32_t sg_eq = simd_sum(c_eq);
   if (lane == 0u) {
-    tg.gt_cnt[sg] = sg_gt;
-    tg.eq_cnt[sg] = sg_eq;
+    part[sg] = low;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lid == 0u) {
-    uint32_t tot_gt = 0u;
-    uint32_t tot_eq = 0u;
-    for (uint32_t i = 0u; i < 8u; ++i) {
-      tot_gt += tg.gt_cnt[i];
-      tot_eq += tg.eq_cnt[i];
-    }
-    part_gt[out_idx] = tot_gt;
-    part_eq[out_idx] = tot_eq;
+  uint2 all = part[0];
+  for (uint32_t s = 1u; s < 8u; ++s) {
+    all = min(all, part[s]);
   }
+  return all;
 }
 
-template <typename PtrScore, typename PtrQPos, typename PtrState, typename PtrCnt>
-inline void dsa_topk_part_gather_impl(
-    threadgroup DsaTopkPartGatherTgStorage& tg,
-    PtrScore scores,
+// Sum over the threads before this one; `total` is the sum over all 256.
+inline uint2 dsa_group_prefix(threadgroup uint2* part, uint2 value, thread uint2& total, uint sg, uint lane) {
+  uint2 before = simd_prefix_exclusive_sum(value);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 31u) {
+    part[sg] = before + value;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  total = uint2(0u);
+  for (uint32_t s = 0u; s < 8u; ++s) {
+    before += (s < sg) ? part[s] : uint2(0u);
+    total += part[s];
+  }
+  return before;
+}
+
+template <typename PtrQPos>
+inline void dsa_topk_bracket_impl(
+    threadgroup DsaTopkBracketTgStorage& tg,
+    const device float* scores,
     PtrQPos q_positions,
-    PtrState state_in,
-    PtrCnt part_gt,
-    PtrCnt part_eq,
-    device int32_t* topk_indices,
-    thread const DsaTopkPartDesc& desc,
-    uint2 tgid,
+    device uint32_t* bracket,
+    thread const DsaTopkDesc& desc,
+    uint qi,
     uint lid,
     uint sg,
     uint lane) {
-  const uint32_t s = tgid.x;
-  const uint32_t qi = tgid.y;
-  if (s >= desc.split_k || qi >= desc.Q || desc.topk == 0u) {
+  const uint32_t len = dsa_topk_valid_len(q_positions, desc.kv_len, qi);
+  if (qi >= desc.Q || len <= desc.topk) {
     return;
   }
-  const int32_t q_pos = q_positions[qi];
-  const uint32_t valid_len =
-      (q_pos < 0) ? 0u : min(desc.kv_len, uint32_t(q_pos) + 1u);
-  const uint64_t out_base = uint64_t(qi) * uint64_t(desc.topk);
-
-  if (valid_len <= desc.topk) {
-    if (s == 0u) {
-      for (uint32_t j = lid; j < desc.topk; j += 256u) {
-        topk_indices[out_base + uint64_t(j)] = (j < valid_len) ? int32_t(j) : -1;
-      }
-    }
-    return;
-  }
-
-  // Compute global partition write offsets and total_gt in 1 simd prefix sum (split_k <= 32).
-  if (sg == 0u) {
-    const uint64_t q_off = uint64_t(qi) * uint64_t(desc.split_k);
-    const uint32_t pg = (lane < desc.split_k) ? part_gt[q_off + uint64_t(lane)] : 0u;
-    const uint32_t pe = (lane < desc.split_k) ? part_eq[q_off + uint64_t(lane)] : 0u;
-    const uint32_t excl_g = simd_prefix_exclusive_sum(pg);
-    const uint32_t excl_e = simd_prefix_exclusive_sum(pe);
-    const uint32_t tot_g = simd_sum(pg);
-    if (lane == s) {
-      tg.scalar[0] = excl_g;
-      tg.scalar[1] = excl_e;
-      tg.scalar[2] = tot_g;
-    }
-  }
+  // One score from each of 256 equal spans. The offset inside a span varies, so a
+  // text that repeats with the span's period cannot hide its high scores.
+  const uint32_t first = uint32_t((uint64_t(lid) * len) >> 8);
+  const uint32_t span = uint32_t((uint64_t(lid + 1u) * len) >> 8) - first;
+  const uint32_t pick = first + ((lid * 40503u) & 0xFFFFu) % max(span, 1u);
+  const uint32_t key = float_to_ord(scores[uint64_t(qi) * uint64_t(desc.score_stride) + pick]);
+  tg.staged[lid] = key;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint32_t base_gt = tg.scalar[0];
-  const uint32_t base_eq = tg.scalar[1];
-  const uint32_t total_gt = tg.scalar[2];
-  const uint32_t eq_quota = (desc.topk > total_gt) ? (desc.topk - total_gt) : 0u;
-
-  const uint32_t part_chunk = (valid_len + desc.split_k - 1u) / desc.split_k;
-  const uint32_t p_start = s * part_chunk;
-  const uint32_t p_end = min(valid_len, p_start + part_chunk);
-  if (p_start >= p_end) {
-    return;
-  }
-
-  const uint32_t p_len = p_end - p_start;
-  const uint32_t t_chunk = (p_len + 255u) >> 8;
-  const uint32_t j_start = p_start + lid * t_chunk;
-  const uint32_t j_end = min(p_end, j_start + t_chunk);
-  const uint32_t row_stride =
-      (desc.score_stride >= desc.kv_len) ? desc.score_stride : desc.kv_len;
-  const uint64_t row_off = uint64_t(qi) * uint64_t(row_stride);
-  const uint32_t thresh = state_in[qi * 4u + 0u];
-
-  uint32_t c_gt = 0u;
-  uint32_t c_eq = 0u;
-  for (uint32_t j = j_start; j < j_end; ++j) {
-    const uint32_t ord = float_to_ord(scores[row_off + uint64_t(j)]);
-    if (ord > thresh) {
-      c_gt += 1u;
-    } else if (ord == thresh) {
-      c_eq += 1u;
-    }
-  }
-
-  const uint32_t sg_excl_gt = simd_prefix_exclusive_sum(c_gt);
-  const uint32_t sg_excl_eq = simd_prefix_exclusive_sum(c_eq);
-  if (lane == 31u) {
-    tg.gt_cnt[sg] = sg_excl_gt + c_gt;
-    tg.eq_cnt[sg] = sg_excl_eq + c_eq;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
+  const float share = float(desc.topk) / float(len);
+  const float rank = 256.0f * share;
+  const float slack = 3.5f * sqrt(rank * (1.0f - share)) + 2.0f;
+  const float larger = float(dsa_keys_above(tg.staged, 256u, key));
+  const uint2 ends = dsa_group_min(
+      tg.part,
+      uint2(larger <= rank + slack ? key : 0xFFFFFFFFu, larger <= rank - slack ? key : 0xFFFFFFFFu),
+      sg, lane);
   if (lid == 0u) {
-    uint32_t run_gt = 0u;
-    uint32_t run_eq = 0u;
-    for (uint32_t i = 0u; i < 8u; ++i) {
-      const uint32_t g = tg.gt_cnt[i];
-      const uint32_t e = tg.eq_cnt[i];
-      tg.gt_cnt[8u + i] = run_gt;
-      tg.eq_cnt[8u + i] = run_eq;
-      run_gt += g;
-      run_eq += e;
+    // Fewer samples than the rank asks for: that end of the range stays open.
+    bracket[qi * 2u] = (rank + slack >= 256.0f) ? 0u : ends.x;
+    bracket[qi * 2u + 1u] = ends.y;
+  }
+}
+
+template <typename PtrQPos>
+inline void dsa_topk_collect_impl(
+    const device float* scores,
+    PtrQPos q_positions,
+    const device uint32_t* bracket,
+    device uint32_t* tally,   // [Q, stripes, 3]: keys above the range, keys listed, largest listed
+    device uint32_t* listed,  // [Q, stripes, stripe_len(kv_len)]
+    thread const DsaTopkDesc& desc,
+    uint2 tgid,
+    uint lane) {
+  const uint32_t stripe = tgid.x;
+  const uint32_t qi = tgid.y;
+  const uint32_t len = dsa_topk_valid_len(q_positions, desc.kv_len, qi);
+  if (len <= desc.topk) {
+    return;
+  }
+  const uint32_t lo = bracket[qi * 2u];
+  const uint32_t width = bracket[qi * 2u + 1u] - lo;
+  const uint64_t row = uint64_t(qi) * uint64_t(desc.score_stride);
+  const uint64_t slot = uint64_t(qi) * kTopkStripes + stripe;
+  const uint64_t list = slot * dsa_topk_stripe_len(desc.kv_len);
+  const uint32_t begin = stripe * dsa_topk_stripe_len(len);
+  const uint32_t end = min(len, begin + dsa_topk_stripe_len(len));
+  const uint32_t before = (1u << lane) - 1u;
+  uint32_t above = 0u;
+  uint32_t kept = 0u;
+  uint32_t top = lo;
+  for (uint32_t j = begin; j < end; j += 32u) {
+    const bool live = j + lane < end;
+    const uint32_t key = live ? float_to_ord(scores[row + j + lane]) : 0u;
+    const bool inside = live && key >= lo && key - lo <= width;
+    const uint32_t mask = dsa_lane_mask(inside);
+    if (inside) {
+      listed[list + kept + popcount(mask & before)] = key;
+      top = max(top, key);
+    }
+    kept += popcount(mask);
+    above += popcount(dsa_lane_mask(live && key >= lo && key - lo > width));
+  }
+  top = simd_max(top);
+  if (lane == 0u) {
+    tally[slot * 3u] = above;
+    tally[slot * 3u + 1u] = kept;
+    tally[slot * 3u + 2u] = top;
+  }
+}
+
+template <typename PtrQPos>
+inline void dsa_topk_cut_impl(
+    threadgroup DsaTopkCutTgStorage& tg,
+    const device float* scores,
+    PtrQPos q_positions,
+    const device uint32_t* bracket,
+    const device uint32_t* tally,
+    const device uint32_t* listed,
+    device uint32_t* cuts,   // [Q]: the k-th largest key
+    device uint32_t* slots,  // [Q, stripes, 2]: first output slot above the cut, and of the ties
+    thread const DsaTopkDesc& desc,
+    uint qi,
+    uint lid,
+    uint sg,
+    uint lane) {
+  const uint32_t len = dsa_topk_valid_len(q_positions, desc.kv_len, qi);
+  if (qi >= desc.Q || len <= desc.topk) {
+    return;
+  }
+  // Thread `lid` owns stripe `lid`: `above` keys over the range and a list of `n` inside it.
+  const uint64_t slot = uint64_t(qi) * kTopkStripes + lid;
+  uint32_t above = tally[slot * 3u];
+  uint32_t n = tally[slot * 3u + 1u];
+  uint2 all;
+  dsa_group_prefix(tg.part, uint2(above, n), all, sg, lane);
+  // End the range at its largest key. The top end is often open, and 32 parts of
+  // everything up to infinity would hold every key in one of them.
+  uint32_t lo = bracket[qi * 2u];
+  uint32_t width = ~dsa_group_min(tg.part, uint2(~tally[slot * 3u + 2u]), sg, lane).x - lo;
+  uint32_t rank = desc.topk - all.x;  // the cut is the rank-th largest key in the range
+  uint32_t left = all.y;
+  uint64_t first = slot * dsa_topk_stripe_len(desc.kv_len);
+  const bool missed = all.x >= desc.topk || all.x + all.y < desc.topk;
+  if (missed) {
+    const uint32_t stripe_len = dsa_topk_stripe_len(len);
+    const uint32_t begin = min(len, lid * stripe_len);
+    first = uint64_t(qi) * uint64_t(desc.score_stride) + begin;
+    n = min(len, begin + stripe_len) - begin;
+    above = 0u;
+    lo = 0u;
+    width = 0xFFFFFFFFu;
+    rank = desc.topk;
+    left = len;
+  }
+
+  // Split the range 32 ways and keep the part with the cut, until its keys fit on chip.
+  uint32_t kept = n;
+  while (width != 0u && left > 256u) {
+    const uint32_t shift = uint32_t(max(0, 27 - int32_t(clz(width))));
+    for (uint32_t b = 0u; b < 32u; ++b) {
+      tg.hist[b * 256u + lid] = 0u;
+    }
+    for (uint32_t j = 0u; j < n; j += 4u) {
+      const uint4 key = dsa_topk_keys4(scores, listed, first, j, n, missed);
+      const bool4 in = (key >= lo) & (key - lo <= width) & (j + uint4(0u, 1u, 2u, 3u) < n);
+      const uint4 column = ((key - lo) >> shift) * 256u + lid;
+      #pragma unroll
+      for (uint32_t c = 0u; c < 4u; ++c) {
+        if (in[c]) {
+          tg.hist[column[c]] += 1u;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint4 total = uint4(0u);  // four parts per simdgroup
+    #pragma unroll
+    for (uint32_t c = lane; c < 256u; c += 32u) {
+      const threadgroup uint16_t* col = &tg.hist[sg * 1024u + c];
+      total += uint4(col[0], col[256], col[512], col[768]);
+    }
+    total = simd_sum(total);
+    if (lane < 4u) {
+      tg.bins[sg * 4u + lane] = total[lane];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      const uint32_t count = tg.bins[31u - lane];
+      const uint32_t higher = simd_prefix_exclusive_sum(count);
+      if (higher < rank && rank <= higher + count) {
+        tg.pick = uint4(31u - lane, rank - higher, count, 0u);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint32_t step = tg.pick.x << shift;
+    rank = tg.pick.y;
+    left = tg.pick.z;
+    kept = tg.hist[tg.pick.x * 256u + lid];
+    lo += step;
+    width = min(width - step, (1u << shift) - 1u);
+  }
+
+  // Bring those keys on chip and rank each by counting. A range of one key needs no ranking.
+  uint2 unused;
+  const uint32_t mine = dsa_group_prefix(tg.part, uint2(kept, 0u), unused, sg, lane).x;
+  tg.staged[lid] = 0u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint32_t at = mine;
+  for (uint32_t j = 0u; j < n; j += 4u) {
+    const uint4 key = dsa_topk_keys4(scores, listed, first, j, n, missed);
+    const bool4 live = j + uint4(0u, 1u, 2u, 3u) < n;
+    const bool4 over = live & (key >= lo) & (key - lo > width);
+    const bool4 in = live & (key >= lo) & (key - lo <= width);
+    above += dsa_count4(over);
+    #pragma unroll
+    for (uint32_t c = 0u; c < 4u; ++c) {
+      if (in[c] && width != 0u) {
+        tg.staged[at] = key[c];
+        ++at;
+      }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  uint32_t pos_gt = base_gt + tg.gt_cnt[8u + sg] + sg_excl_gt;
-  uint32_t pos_eq = base_eq + tg.eq_cnt[8u + sg] + sg_excl_eq;
-
-  for (uint32_t j = j_start; j < j_end; ++j) {
-    const uint32_t ord = float_to_ord(scores[row_off + uint64_t(j)]);
-    if (ord > thresh) {
-      if (pos_gt < desc.topk) {
-        topk_indices[out_base + uint64_t(pos_gt)] = int32_t(j);
-        pos_gt += 1u;
-      }
-    } else if (ord == thresh) {
-      if (pos_eq < eq_quota) {
-        topk_indices[out_base + uint64_t(total_gt + pos_eq)] = int32_t(j);
-        pos_eq += 1u;
-      }
+  uint32_t cut = lo;
+  uint32_t ties = kept;
+  if (width != 0u) {
+    const uint32_t key = tg.staged[lid];
+    const bool wins = lid < left && dsa_keys_above(tg.staged, left, key) < rank;
+    cut = dsa_group_min(tg.part, uint2(wins ? key : 0xFFFFFFFFu), sg, lane).x;
+    ties = 0u;
+    for (uint32_t i = mine; i < mine + kept; ++i) {
+      const uint32_t own = tg.staged[i];
+      above += (own > cut) ? 1u : 0u;
+      ties += (own == cut) ? 1u : 0u;
     }
+  }
+  const uint2 before = dsa_group_prefix(tg.part, uint2(above, ties), all, sg, lane);
+  slots[slot * 2u] = before.x;
+  slots[slot * 2u + 1u] = all.x + before.y;
+  if (lid == 0u) {
+    cuts[qi] = cut;
+  }
+}
+
+template <typename PtrQPos, typename PtrCut>
+inline void dsa_topk_place_impl(
+    const device float* scores,
+    PtrQPos q_positions,
+    PtrCut cuts,
+    const device uint32_t* slots,
+    device int32_t* topk_indices,
+    thread const DsaTopkDesc& desc,
+    uint2 tgid,
+    uint lane) {
+  const uint32_t stripe = tgid.x;
+  const uint32_t qi = tgid.y;
+  const uint32_t len = dsa_topk_valid_len(q_positions, desc.kv_len, qi);
+  const uint64_t out = uint64_t(qi) * uint64_t(desc.topk);
+  if (len <= desc.topk) {
+    for (uint32_t j = stripe * 32u + lane; j < desc.topk; j += 32u * kTopkStripes) {
+      topk_indices[out + j] = (j < len) ? int32_t(j) : -1;
+    }
+    return;
+  }
+  const uint64_t row = uint64_t(qi) * uint64_t(desc.score_stride);
+  const uint64_t slot = uint64_t(qi) * kTopkStripes + stripe;
+  const uint32_t cut = cuts[qi];
+  const uint32_t begin = stripe * dsa_topk_stripe_len(len);
+  const uint32_t end = min(len, begin + dsa_topk_stripe_len(len));
+  const uint32_t before = (1u << lane) - 1u;
+  uint32_t gt = slots[slot * 2u];
+  uint32_t eq = slots[slot * 2u + 1u];
+  for (uint32_t j = begin; j < end; j += 32u) {
+    const bool live = j + lane < end;
+    const uint32_t key = live ? float_to_ord(scores[row + j + lane]) : 0u;
+    const bool is_gt = live && key > cut;
+    const bool is_eq = live && key == cut;
+    const uint32_t gt_mask = dsa_lane_mask(is_gt);
+    const uint32_t eq_mask = dsa_lane_mask(is_eq);
+    const uint32_t at = is_gt ? gt + popcount(gt_mask & before) : eq + popcount(eq_mask & before);
+    if ((is_gt || is_eq) && at < desc.topk) {
+      topk_indices[out + at] = int32_t(j + lane);
+    }
+    gt += popcount(gt_mask);
+    eq += popcount(eq_mask);
   }
 }
 
@@ -2154,13 +2132,11 @@ kernel void nemochonk_dsa_indexer_scores(
     device float* scores_out [[buffer(4)]],
     constant nemochonk_dsa::DsaIndexerScoresDesc& desc [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup nemochonk_dsa::DsaIndexerTgStorage tg;
   nemochonk_dsa::DsaIndexerScoresDesc d = desc;
-  nemochonk_dsa::dsa_indexer_scores_impl(
-      tg, q_fp8, weights_scaled, k_idx_cache, q_positions, scores_out, d, tgid, lid, sg, lane);
+  nemochonk_dsa::dsa_indexer_scores_impl<4u>(
+      q_fp8, weights_scaled, k_idx_cache, q_positions, scores_out, d, tgid, sg, lane);
 }
 
 kernel void nemochonk_dsa_topk_select(
@@ -2178,67 +2154,66 @@ kernel void nemochonk_dsa_topk_select(
       tg, scores, q_positions, topk_indices, d, tgid_x, lid, sg, lane);
 }
 
-kernel void nemochonk_dsa_topk_part_hist(
+kernel void nemochonk_dsa_topk_bracket(
     const device float* scores [[buffer(0)]],
     const device int32_t* q_positions [[buffer(1)]],
-    const device uint32_t* state_in [[buffer(2)]],
-    device uint32_t* part_hist [[buffer(3)]],
-    constant nemochonk_dsa::DsaTopkPartDesc& desc [[buffer(4)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_index_in_threadgroup]]) {
-  threadgroup nemochonk_dsa::DsaTopkPartHistTgStorage tg;
-  nemochonk_dsa::DsaTopkPartDesc d = desc;
-  nemochonk_dsa::dsa_topk_part_hist_impl(
-      tg, scores, q_positions, state_in, part_hist, d, tgid, lid);
-}
-
-kernel void nemochonk_dsa_topk_reduce_pass(
-    const device uint32_t* part_hist [[buffer(0)]],
-    const device uint32_t* state_in [[buffer(1)]],
-    device uint32_t* state_out [[buffer(2)]],
-    constant nemochonk_dsa::DsaTopkPartDesc& desc [[buffer(3)]],
+    device uint32_t* bracket [[buffer(2)]],
+    constant nemochonk_dsa::DsaTopkDesc& desc [[buffer(3)]],
     uint tgid_x [[threadgroup_position_in_grid]],
-    uint lid [[thread_index_in_threadgroup]]) {
-  threadgroup nemochonk_dsa::DsaTopkReduceTgStorage tg;
-  nemochonk_dsa::DsaTopkPartDesc d = desc;
-  nemochonk_dsa::dsa_topk_reduce_pass_impl(
-      tg, part_hist, state_in, state_out, d, tgid_x, lid);
-}
-
-kernel void nemochonk_dsa_topk_part_count(
-    const device float* scores [[buffer(0)]],
-    const device int32_t* q_positions [[buffer(1)]],
-    const device uint32_t* state_in [[buffer(2)]],
-    device uint32_t* part_gt [[buffer(3)]],
-    device uint32_t* part_eq [[buffer(4)]],
-    constant nemochonk_dsa::DsaTopkPartDesc& desc [[buffer(5)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup nemochonk_dsa::DsaTopkPartGatherTgStorage tg;
-  nemochonk_dsa::DsaTopkPartDesc d = desc;
-  nemochonk_dsa::dsa_topk_part_count_impl(
-      tg, scores, q_positions, state_in, part_gt, part_eq, d, tgid, lid, sg, lane);
+  threadgroup nemochonk_dsa::DsaTopkBracketTgStorage tg;
+  nemochonk_dsa::DsaTopkDesc d = desc;
+  nemochonk_dsa::dsa_topk_bracket_impl(
+      tg, scores, q_positions, bracket, d, tgid_x, lid, sg, lane);
 }
 
-kernel void nemochonk_dsa_topk_part_gather(
+kernel void nemochonk_dsa_topk_collect(
     const device float* scores [[buffer(0)]],
     const device int32_t* q_positions [[buffer(1)]],
-    const device uint32_t* state_in [[buffer(2)]],
-    const device uint32_t* part_gt [[buffer(3)]],
-    const device uint32_t* part_eq [[buffer(4)]],
-    device int32_t* topk_indices [[buffer(5)]],
-    constant nemochonk_dsa::DsaTopkPartDesc& desc [[buffer(6)]],
+    const device uint32_t* bracket [[buffer(2)]],
+    device uint32_t* tally [[buffer(3)]],
+    device uint32_t* listed [[buffer(4)]],
+    constant nemochonk_dsa::DsaTopkDesc& desc [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  nemochonk_dsa::DsaTopkDesc d = desc;
+  nemochonk_dsa::dsa_topk_collect_impl(
+      scores, q_positions, bracket, tally, listed, d, tgid, lane);
+}
+
+kernel void nemochonk_dsa_topk_cut(
+    const device float* scores [[buffer(0)]],
+    const device int32_t* q_positions [[buffer(1)]],
+    const device uint32_t* bracket [[buffer(2)]],
+    const device uint32_t* tally [[buffer(3)]],
+    const device uint32_t* listed [[buffer(4)]],
+    device uint32_t* cuts [[buffer(5)]],
+    device uint32_t* slots [[buffer(6)]],
+    constant nemochonk_dsa::DsaTopkDesc& desc [[buffer(7)]],
+    uint tgid_x [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup nemochonk_dsa::DsaTopkPartGatherTgStorage tg;
-  nemochonk_dsa::DsaTopkPartDesc d = desc;
-  nemochonk_dsa::dsa_topk_part_gather_impl(
-      tg, scores, q_positions, state_in, part_gt, part_eq, topk_indices,
-      d, tgid, lid, sg, lane);
+  threadgroup nemochonk_dsa::DsaTopkCutTgStorage tg;
+  nemochonk_dsa::DsaTopkDesc d = desc;
+  nemochonk_dsa::dsa_topk_cut_impl(
+      tg, scores, q_positions, bracket, tally, listed, cuts, slots, d, tgid_x, lid, sg, lane);
+}
+
+kernel void nemochonk_dsa_topk_place(
+    const device float* scores [[buffer(0)]],
+    const device int32_t* q_positions [[buffer(1)]],
+    const device uint32_t* cuts [[buffer(2)]],
+    const device uint32_t* slots [[buffer(3)]],
+    device int32_t* topk_indices [[buffer(4)]],
+    constant nemochonk_dsa::DsaTopkDesc& desc [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  nemochonk_dsa::DsaTopkDesc d = desc;
+  nemochonk_dsa::dsa_topk_place_impl(
+      scores, q_positions, cuts, slots, topk_indices, d, tgid, lane);
 }
 
 kernel void nemochonk_dsa_sparse_mqa_decode(
