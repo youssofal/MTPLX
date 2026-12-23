@@ -193,13 +193,14 @@ def test_a_newcomer_takes_the_place_of_a_chat_that_left_instead_of_moving_the_po
 
 
 def test_the_first_of_several_starts_where_the_others_will_join_it(driver, cost) -> None:
-    driver.arrive(1, 1000)
+    driver.arrive(1, driver.SHORT_CHAT_TOKENS + 256)
     driver._sync_active_cohort((1,))
-    assert not driver._active_cache_is_paged()  # nobody else is here: its rows stay as they are
+    assert not driver._active_cache_is_paged()  # long, and nobody else is here: its rows stay as they are
     driver._retain_cohort((), park=False)
-    for sid in (2, 3):
-        driver.arrive(sid, 1000)
-    driver._sync_active_cohort((2,))  # the other one still reads its prompt
+    del driver._live_slots[1]
+    driver.arrive(2, 1000)
+    driver._sync_active_cohort((2,))  # the other one is on its way
+    driver.arrive(3, 1000)
     group, drafts = driver._active_cache[0], driver._active_mtp_cache[0]
     assert group.is_paged and drafts.is_paged
     pages = [list(p) for p in group._slot_pages]

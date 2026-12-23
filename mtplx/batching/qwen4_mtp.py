@@ -693,6 +693,8 @@ class _Runner:
             if head_paged:
                 # The draft and the repair after the check write rows d to d + depth.
                 idx = self.lm.mtp.layers[0].self_attn.indexer
+                if head.k_pages is None:  # everybody starts the draft history over, as after plain rounds
+                    head.open_like(lead)
                 head.indexer_budget = idx.ratio * idx.block_topk
                 if any(p != o // idx.ratio for o, p in zip(head.offsets, head.pooled_lens)):
                     idx._extend_pooled_batched(head, head.offsets)
@@ -762,9 +764,9 @@ class _Runner:
             )
             mixed = isinstance(candidates, tuple)
             copying = candidates is not None and not mixed
-            if copying and n_real > 1 and self.aux is not None and binding.sparse_rows is not None:
-                # Every agent copies in the same round too rarely for a step of its own, which the
-                # others would wait for: the copied words take the place of the drafts.
+            if copying and self.aux is not None and binding.sparse_rows is not None:
+                # A round in which every agent copies is too rare for a step of its own, which
+                # somebody would wait for: the copied words take the place of the drafts.
                 candidates, mixed, copying = (active_mask, candidates), True, False
 
         if is_paged:

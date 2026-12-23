@@ -37804,6 +37804,8 @@ class _Qwen4BatchedExecutionDriver:
     _on_beside: bool = False
     #: Tokens a stream may write plainly before its draft head reads them in one pass.
     DRAFT_GAP_TOKENS = 64
+    #: A stream alone starts on pages up to this length: the first page table's, 0.4 GB on the 35B.
+    SHORT_CHAT_TOKENS = 16_384
 
     def __init__(self, state: Any, model: Any, lm: Any) -> None:
         from mtplx.batching.mtp_group_planner import MtpGroupPlanner, PLAIN_FROM_STREAMS
@@ -41740,11 +41742,15 @@ class _Qwen4BatchedExecutionDriver:
 
         limits = self._cohort_limits(req_ids)
         # Two or more streams share one page pool, plain or drafting: each pays for its own
-        # length, and one that joins or leaves copies nobody else's context. The first of several
-        # starts there while the others still read, and a stream whose context is in a pool already
-        # goes on there alone: their rounds are proved while the server is idle (``group_rehearsal``).
-        paged = len(req_ids) >= 2 or len(self._live_slots) >= 2 or any(
-            isinstance(entry, HeldQSACache) for sid in req_ids for entry in self._slot_single_caches.get(sid, ())
+        # length, and one that joins or leaves copies nobody else's context. A stream alone goes on in
+        # the pool its context is in, and starts in one while others read their prompts or could still
+        # arrive in the same burst: those rounds are proved while the server is idle
+        # (``group_rehearsal``). Only a long chat with nobody around is not worth the copy.
+        rows = [self._slot_single_caches.get(sid) or () for sid in req_ids]
+        paged = (
+            max(len(req_ids), len(self._live_slots)) >= 2
+            or any(isinstance(entry, HeldQSACache) for row in rows for entry in row)
+            or any(0 < (self._cache_offset(row) or 0) <= self.SHORT_CHAT_TOKENS for row in rows)
         )
         if not self._active_slot_ids and req_ids:
             self._cohort_epoch += 1
