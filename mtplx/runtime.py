@@ -1369,8 +1369,10 @@ def load(
     # moment MLX compiles it, so its module has to be in the process before
     # the first kernel of this load is built. Never raises; with
     # MTPLX_NATIVE_ENGINE=0 nothing is loaded.
+    from . import kernel_prebuild
     from .engine.site import load_early as _load_native_engine_early
 
+    kernel_prebuild.before_load(path)
     _load_native_engine_early()
     # M1 and M2 only: a check of several rows reads the weights once, not once per row.
     from .kernels.one_read_rows import install as _install_one_read_rows

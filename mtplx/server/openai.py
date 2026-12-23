@@ -77050,8 +77050,10 @@ def main(argv: list[str] | None = None) -> None:
     from mtplx.errors import ModelTooLargeError
 
     # Before anything compiles a Metal kernel (see mtplx.runtime.load).
+    from mtplx import kernel_prebuild
     from mtplx.engine.site import load_early as _load_native_engine_early
 
+    kernel_prebuild.before_load(args.model, say=_startup_line)
     _load_native_engine_early()
     try:
         state = ServerState(args)
