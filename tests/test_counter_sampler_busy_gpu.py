@@ -37,15 +37,24 @@ if __name__ == "__main__":
 from mtplx import fast_sampling as fs
 from mtplx.sampling import SamplerConfig
 
+CONFIGS = {
+    "all controls": SamplerConfig(
+        temperature=0.9, top_p=0.95, top_k=32, min_p=0.02, repetition_penalty=1.18,
+        presence_penalty=0.35, frequency_penalty=0.25, logit_bias=((5, 1.25), (17, -2.0)),
+    ),
+    "top-k 20, top-p 0.95": SamplerConfig(temperature=1.0, top_p=0.95, top_k=20),
+    "temperature only": SamplerConfig(temperature=1.0, top_p=1.0, top_k=0),
+}
+
 BARRIER = "threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 # The two kernels, the line after which slot 0 is free to be written again, and their factories.
 KERNELS = {
     "softmax": ("const uint rbad = s_bad[0];\n", "const float rmax = s_buf[0];", "_v3_row_softmax_kernel"),
     "min-p": ("const float pmax = s_buf[0];\n", "const float pmax = s_buf[0];", "_v3_row_min_p_renorm_kernel"),
 }
-# Everyone but the first 32 threads waits here before reading slot 0.
+# The threads named here wait before they read slot 0.
 LATE = """
-        if (tid >= 32u) {
+        if (LATE_THREADS) {
             for (uint k = 0u; k < 4000u; ++k) {
                 atomic_fetch_add_explicit(&s_wait, k ^ tid, memory_order_relaxed);
             }
@@ -53,8 +62,8 @@ LATE = """
 """
 
 
-def _kernel(which: str, *, barrier: bool, late: bool) -> Any:
-    """The shipped kernel text, with or without its barrier and with or without late threads."""
+def _kernel(which: str, *, barrier: bool, late: str = "") -> Any:
+    """The shipped kernel text, with or without its barrier; ``late`` says in Metal which threads run late."""
     after, read, factory = KERNELS[which]
     made: dict[str, Any] = {}
     real = mx.fast.metal_kernel
@@ -69,8 +78,10 @@ def _kernel(which: str, *, barrier: bool, late: bool) -> Any:
     if not barrier:
         made["source"] = head + after + rest
     if late:
-        made["source"] = "        threadgroup atomic_uint s_wait;\n" + made["source"].replace(read, LATE + "        " + read)
-    made["name"] += ("" if barrier else "_no_barrier") + ("_late" if late else "")
+        wait = LATE.replace("LATE_THREADS", late)
+        made["source"] = "        threadgroup atomic_uint s_wait;\n" + made["source"].replace(read, wait + "        " + read)
+        made["name"] += "_late"
+    made["name"] += "" if barrier else "_no_barrier"
     return real(**made)
 
 
@@ -98,33 +109,64 @@ def _late_rows_wrong(which: str, *, barrier: bool, rows: int = 64, vocab: int = 
     right = np.exp((logits - logits.max(-1, keepdims=True)).astype(np.float64) / 0.9)
     right /= right.sum(-1, keepdims=True)
     if which == "softmax":
-        got = np.array(_softmax(_kernel(which, barrier=barrier, late=True), mx.array(logits), 1.0 / 0.9))
+        got = np.array(_softmax(_kernel(which, barrier=barrier, late="tid >= 32u"), mx.array(logits), 1.0 / 0.9))
     else:
-        got = np.array(_min_p(_kernel(which, barrier=barrier, late=True), mx.array(right.astype(np.float32)), 0.05))
+        got = np.array(_min_p(_kernel(which, barrier=barrier, late="tid >= 32u"), mx.array(right.astype(np.float32)), 0.05))
         right = np.where(right >= 0.05 * right.max(-1, keepdims=True), right, 0.0)
         right /= right.sum(-1, keepdims=True)
     return int((np.abs(got - right).max(-1) > 1e-5).sum())
 
 
+def _reported_draw(kernel: Any) -> int:
+    """The draw that went wrong on 23 December 2026, with this softmax kernel. The right token is 3; it gave 48."""
+    row = np.random.default_rng(2026).normal(size=(193,)).astype(np.float32) * 2.0
+    row[[11, 73]] = 4.25
+    mask = np.arange(193) % 3 == 0
+    mask[[5, 11, 17, 73]] = True
+    shipped = fs._v3_row_softmax_kernel
+    fs._v3_row_softmax_kernel = lambda: kernel  # type: ignore[assignment]
+    try:
+        return int(fs.sample_from_logits_counter_gpu(
+            mx.array(row[None]), CONFIGS["all controls"], seeds=7777777, positions=142, draws=3,
+            grammar_bitmask=fs.pack_grammar_bitmask(mask[None]), seen_token_ids=[[5, 11, 17, 73, 100]],
+            completion_token_counts=[{5: 2, 11: 1, 73: 3}],
+        ).item())
+    finally:
+        fs._v3_row_softmax_kernel = shipped  # type: ignore[assignment]
+
+
+def _reported_draws() -> dict[str, dict[str, int]]:
+    """That draw with one group of 32 threads late at a time (192 is the last column, so group 6 is the last)."""
+    return {
+        name: {f"group {g} late": _reported_draw(_kernel("softmax", barrier=barrier, late=f"(tid >> 5u) == {g}u"))
+               for g in range(1, 7)}
+        for name, barrier in (("without barrier", False), ("with barrier", True))
+    }
+
+
+def _needs_gpu() -> None:
+    if not mx.metal.is_available() or not fs._on_metal_gpu():
+        pytest.skip("needs a Metal GPU")
+
+
+@pytest.mark.gpu
+def test_the_reported_wrong_token_needs_one_late_group():
+    _needs_gpu()
+    late = "(tid >> 5u) == 3u"
+    assert _reported_draw(_kernel("softmax", barrier=False, late=late)) == 48
+    assert _reported_draw(_kernel("softmax", barrier=True, late=late)) == 3
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("which", KERNELS)
 def test_late_threads_read_the_maximum(which: str):
-    if not mx.metal.is_available() or not fs._on_metal_gpu():
-        pytest.skip("needs a Metal GPU")
+    _needs_gpu()
     assert _late_rows_wrong(which, barrier=False) > 0, "the late threads were not late: this test proves nothing"
     assert _late_rows_wrong(which, barrier=True) == 0
 
 
 # ------------------------------------------------------------------ the stress run
 
-CONFIGS = {
-    "all controls": SamplerConfig(
-        temperature=0.9, top_p=0.95, top_k=32, min_p=0.02, repetition_penalty=1.18,
-        presence_penalty=0.35, frequency_penalty=0.25, logit_bias=((5, 1.25), (17, -2.0)),
-    ),
-    "top-k 20, top-p 0.95": SamplerConfig(temperature=1.0, top_p=0.95, top_k=20),
-    "temperature only": SamplerConfig(temperature=1.0, top_p=1.0, top_k=0),
-}
 # Batch, width, vocabulary: the shapes of test_gpu_sampler_batch_and_round_shape_invariance, which drew
 # one wrong token on a busy GPU, their neighbours, many rows at once, and a real vocabulary.
 SHAPES = [
@@ -304,7 +346,7 @@ def stress(seconds: float, out: Path | None = None, without_barrier: bool = Fals
     shipped = fs._v3_row_softmax_kernel, fs._v3_row_min_p_renorm_kernel
     arms: dict[str, tuple[Callable[[], Any], ...]] = {"with barrier": shipped}
     if without_barrier:
-        old = [_kernel(which, barrier=False, late=False) for which in KERNELS]
+        old = [_kernel(which, barrier=False) for which in KERNELS]
         same_bits = _same_bits(cases, old[0])
         arms = {"without barrier": tuple((lambda k=k: k) for k in old), "with barrier": shipped}
     report: dict[str, Any] = {
@@ -313,6 +355,7 @@ def stress(seconds: float, out: Path | None = None, without_barrier: bool = Fals
             f"{which}, {'with' if barrier else 'without'} barrier": _late_rows_wrong(which, barrier=barrier)
             for which in KERNELS for barrier in (False, True)
         },
+        "the reported draw, one group late": _reported_draws(),
         "phases": [],
     }
 
