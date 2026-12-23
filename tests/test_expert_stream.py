@@ -108,23 +108,61 @@ def _pack(folder: Path, *, layers=(3, 6), experts=64, latent=32, hidden=64, seed
 
 
 def _resident(shards: list[Path], layer: int, experts: int) -> list[mx.array]:
+    """A layer's experts as a model that holds them all stores them."""
+
     raw = mx.load(str(shards[0]))
     out = []
     for proj, leaf in expert_stream.PARTS:
         stacked = mx.stack([raw[f"layers.{layer}.experts.{e}.{proj}.{leaf}"] for e in range(experts)])
-        out.append(stacked.view(mx.uint32) if leaf == "weight" else stacked)
+        stacked = stacked.view(mx.uint32) if leaf == "weight" else stacked
+        out.append(moe.moe_gpu_layout(stacked, down=proj == "w2"))
     mx.eval(out)
     return out
+
+
+def _codes(words: np.ndarray) -> np.ndarray:
+    """``nc_e2m1_code`` of native/kernels/v3/nemochonk_moe.metal."""
+
+    moves = ((0x00070007, 9), (0x00080008, 12), (0x00700070, 2), (0x00800080, 5),
+             (0x07000700, -5), (0x08000800, 3), (0x70007000, -12), (0x80008000, -2))
+    out = np.zeros_like(words)
+    for mask, by in moves:
+        kept = words & np.uint32(mask)
+        out |= kept << np.uint32(by) if by > 0 else kept >> np.uint32(-by)
+    return out
+
+
+def _stored(shards: list[Path], layer: int, experts: int) -> list[np.ndarray]:
+    """The same worked out on the CPU, value by value, for experts that have a kernel layout."""
+
+    raw = mx.load(str(shards[0]))
+    out = []
+    for proj, leaf in expert_stream.PARTS:
+        rows = np.stack([np.array(raw[f"layers.{layer}.experts.{e}.{proj}.{leaf}"]) for e in range(experts)])
+        E, N, last = rows.shape
+        if proj == "w1":
+            out.append(_codes(rows.view(np.uint32)).reshape(E, N, last // 16, 4) if leaf == "weight" else rows)
+        elif leaf == "weight":
+            values = np.stack([rows & 15, rows >> 4], axis=-1).reshape(E, N // 256, 256, 2 * last).swapaxes(2, 3)
+            lines = values[..., 0::2] | values[..., 1::2] << 4
+            out.append(_codes(np.ascontiguousarray(lines).view(np.uint32)))
+        else:
+            out.append(rows.reshape(E, N // 256, 256, last).swapaxes(2, 3))
+    return out
+
+
+KERNEL_SIZE = {"latent": 256, "hidden": 1024}  # the smallest expert the kernels have a layout for
 
 
 needs_engine = pytest.mark.skipif(not engine_runtime.available(), reason="the native engine is not built")
 
 
 @needs_engine
-def test_loaded_slots_hold_the_packs_bytes_and_busy_experts_stay(tmp_path):
-    shards = _pack(tmp_path)
+@pytest.mark.parametrize("size", [{}, KERNEL_SIZE], ids=["pack order", "kernel layout"])
+def test_loaded_slots_hold_the_packs_experts_and_busy_ones_stay(tmp_path, size):
+    shards = _pack(tmp_path, **size)
     stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [20, 24], uncached=False)
-    whole = _resident(shards, 6, 64)
+    whole = _stored(shards, 6, 64) if size else _resident(shards, 6, 64)
     rng = np.random.default_rng(1)
     for _ in range(30):
         wanted, busy = np.split(rng.permutation(64)[:20], [12])
@@ -141,18 +179,19 @@ def test_loaded_slots_hold_the_packs_bytes_and_busy_experts_stay(tmp_path):
 @needs_engine
 @pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("size", [{}, KERNEL_SIZE], ids=["pack order", "kernel layout"])
 @pytest.mark.parametrize("rows", [1, 2, 3, 6, 9, 32, 33, 200])
-def test_streamed_experts_give_the_resident_bits(tmp_path, rows, dtype):
+def test_streamed_experts_give_the_resident_bits(tmp_path, rows, size, dtype):
     """Decode turns, a short pass that overflows the slots, and wide passes in groups."""
 
-    shards, top_k, slots = _pack(tmp_path), 4, 24
+    shards, top_k, slots, latent = _pack(tmp_path, **size), 4, 24, size.get("latent", 32)
     stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [slots, 40], uncached=True)
     whole = _resident(shards, 3, 64)
     layer = stream.layer(3)
     mx.random.seed(rows)
-    norm = mx.ones((32,), dtype=dtype)
+    norm = mx.ones((latent,), dtype=dtype)
     for _ in range(4):
-        z = mx.random.normal((rows, 32)).astype(dtype)
+        z = mx.random.normal((rows, latent)).astype(dtype)
         ids, weights = moe.moe_router_topk(mx.random.normal((rows, 64)), top_k=top_k)
         want = moe.moe_mxfp4_latent_forward(z, *whole, ids, weights, norm)
         got = layer.finish(z, layer.begin((ids, weights)), norm, eps=1e-5, clamp_scale=16.0, output_signs=None, after=())
@@ -185,12 +224,12 @@ def test_a_pass_never_overwrites_the_experts_of_one_still_to_run(tmp_path):
 def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
     """Two layers, each asking while other work runs, recorded once and replayed on new picks."""
 
-    shards, dtype = _pack(tmp_path), mx.bfloat16
+    shards, dtype = _pack(tmp_path, **KERNEL_SIZE), mx.bfloat16
     stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [16, 21], uncached=False)
     whole = [_resident(shards, layer, 64) for layer in (3, 6)]
     mx.random.seed(5)
-    gates = [mx.random.normal((32, 64)) for _ in range(2)]
-    norm = mx.ones((32,), dtype=dtype)
+    gates = [mx.random.normal((256, 64)) for _ in range(2)]
+    norm = mx.ones((256,), dtype=dtype)
     mx.eval(gates, norm)
 
     def round_(z, streamed):
@@ -211,7 +250,7 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
     site.pin_from(lambda: [*stream.arrays, stream.bank.mailbox, *gates, norm])
     native = 0
     for call in range(16):
-        z = mx.random.normal((rows, 32)).astype(dtype)
+        z = mx.random.normal((rows, 256)).astype(dtype)
         mx.eval(z)
         ticket = site.begin("round", [z])
         if ticket.native:

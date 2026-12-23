@@ -131,19 +131,27 @@ class ExpertStream:
     def __init__(self, table: ExpertTable, slots: Sequence[int], *, uncached: bool) -> None:
         native = _engine.native_module()
         self.table, self.slots = table, [int(count) for count in slots]
-        self.arrays = []
-        for count in self.slots:
-            for bytes_, shape, (_proj, leaf) in zip(table.part_bytes, table.part_shapes, PARTS):
-                wide = leaf == "weight"
-                self.arrays.append(mx.zeros(
-                    (count, shape[0], shape[1] // 4 if wide else shape[1]),
-                    dtype=mx.uint32 if wide else mx.uint8,
-                ))
+        # The reader stores an expert as ``moe_gpu_layout`` does at load, or in the
+        # pack's own order when the kernels have no layout for its size.
+        inner, outer = (int(v) for v in (table.part_shapes[2][0], table.part_shapes[0][0]))
+        if outer % 1024 == 0 and inner % 256 == 0:
+            layout = (inner, outer)
+            shapes = [
+                (outer, inner // 32, 4), (outer, inner // 32), (inner // 256, outer, 32), (inner // 256, outer // 32, 256),
+            ]
+        else:
+            layout = (0, 0)
+            shapes = [(rows, last // 4 if leaf == "weight" else last)
+                      for (rows, last), (_proj, leaf) in zip(table.part_shapes, PARTS)]
+        self.arrays = [
+            mx.zeros((count, *shape), dtype=mx.uint32 if leaf == "weight" else mx.uint8)
+            for count in self.slots for shape, (_proj, leaf) in zip(shapes, PARTS)
+        ]
         mx.eval(self.arrays)
         self.bank = native.ExpertBank(
             len(table.sublayers), table.experts, table.part_bytes, table.files,
             table.file_of.ravel().tolist(), table.offset_of.ravel().tolist(),
-            self.arrays, uncached, KEEP,
+            self.arrays, *layout, uncached, KEEP,
         )
 
     @property
@@ -195,7 +203,7 @@ class LayerExperts:
         fused = len(route) == 3
         if rows * top_k <= min(_MAX_PICKS, self.slots):
             worklist = route[2] if fused else _moe.moe_build_paired_worklist(ids)
-            asked = self.stream.bank.ask(self.index, worklist[0], *self.last)
+            asked = self.stream.bank.ask(self.index, worklist[0], ids.reshape(-1), *self.last)
             return Ahead(ids, weights, worklist, asked, None, fused)
         order = mx.argsort(ids.reshape(-1).astype(mx.uint32)).astype(mx.uint32)
         mx.async_eval(ids, order)
@@ -210,7 +218,10 @@ class LayerExperts:
         settings = {"clamp_scale": clamp_scale, "round_clamped_io": True}
         if ahead.asked is not None:
             slots = self.stream.bank.take(self.index, ahead.asked, z, *after)
-            out = self._paired(z, ahead.ids, ahead.weights, (slots, *ahead.worklist[1:]), norm, eps, output_signs, settings)
+            out = self._paired(
+                z, slots[1].reshape(ahead.ids.shape), ahead.weights, (slots[0], *ahead.worklist[1:]),
+                norm, eps, output_signs, settings,
+            )
             self.last = (out,)
             return out
         mx.async_eval(z, *after)
@@ -221,9 +232,11 @@ class LayerExperts:
         picks = self._wide(z, ahead, settings)
         return _moe.moe_weighted_sum_rmsnorm(picks, ahead.weights, norm, eps=eps, output_signs=output_signs)
 
-    def _paired(self, z, ids, weights, worklist, norm, eps, output_signs, settings) -> mx.array:
+    def _paired(self, z, slots, weights, worklist, norm, eps, output_signs, settings) -> mx.array:
+        """``slots``: of every pick. ``worklist``: with slots for its expert numbers."""
+
         return _moe.moe_mxfp4_latent_forward(
-            z, self.w1, self.w1_scales, self.w2, self.w2_scales, ids, weights, norm,
+            z, self.w1, self.w1_scales, self.w2, self.w2_scales, slots, weights, norm,
             worklist=worklist, output_signs=output_signs, eps=eps, **settings,
         )
 
@@ -242,7 +255,7 @@ class LayerExperts:
             slot_of = np.full(self.stream.table.experts + 1, -1, np.int32)
             slot_of[distinct] = self.stream.bank.load(self.index, distinct.tolist(), [1.0] * len(distinct), [])
             out.append(self._paired(
-                z[start : start + step], ids, ahead.weights[start : start + step],
+                z[start : start + step], mx.array(slot_of[np.array(ids)]), ahead.weights[start : start + step],
                 (mx.array(slot_of[wanted]), *rest), norm, eps, output_signs, settings,
             ))
         mx.eval(out[-1])
