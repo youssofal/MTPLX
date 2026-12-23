@@ -59591,9 +59591,9 @@ def _prewarm_gqa_packed_pipelines() -> bool:
 
 
 #: Enough to prove what a first answer runs on, so that a message sent the moment the
-#: server is ready finds it (1.6 s on an M5 Max). The first start after an update builds its
-#: kernels too: it stops here and goes on while idle.
-START_REHEARSAL_S = 2.0
+#: server is ready finds it (1.0 s for the 35B, 1.7 s for Nano on an M5 Max). The first start
+#: after an update builds its kernels too: it stops here and goes on while idle.
+START_REHEARSAL_S = 3.0
 
 
 def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
@@ -59618,10 +59618,11 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         def warm() -> dict[str, Any]:
             # With the block drafter and on Nano the work goes into the programs a first
             # answer runs on; the idle server proves the rest.
+            # Nano reads this prompt itself: more than 32 rows use other kernels than fewer.
             with _rehearsal.rehearsing(0, seconds=START_REHEARSAL_S) if rehearse else nullcontext() as guard:
                 return _run_generation(
                     state,
-                    prompt_ids,
+                    _rehearsal.invented_tokens(256 + 24) if rehearse else prompt_ids,
                     max_tokens=None if rehearse else warmup_tokens,
                     temperature=state.args.temperature,
                     top_p=state.args.top_p,
@@ -59629,6 +59630,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                     seed=0,
                     request_observability={"warmup": True},
                     cancel_event=guard,
+                    prefill_chunk_tokens=256 if rehearse else None,
                 )
 
         generated = _submit_foreground_model_work(state, warm, batch_key="startup.warmup").result()
