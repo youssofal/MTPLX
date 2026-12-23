@@ -40,6 +40,15 @@ def test_a_walk_proves_copied_rounds_and_the_draft_after_each():
     assert order[:8] == [(None, 3)] * 4 + [(3, 3)] * 4
 
 
+def test_a_walk_leaves_the_last_round_of_a_capped_answer_for_last():
+    """A width that is drafted is not walked as a copied one too: both ask for the same check."""
+    walk, order = _walk((3, 2), copied=range(2, 7))
+    assert walk.proved and walk.drafted == (3, 2)
+    copied = {*((3, w) for w in (4, 5, 6)), *((w, 3) for w in (4, 5, 6))}
+    assert set(order) == {(None, 3), (3, 3), *copied, (3, 2), (2, 3), (2, 2), (None, 2)}
+    assert max(map(order.index, copied)) < order.index((3, 2))
+
+
 def test_a_walk_gives_up_on_a_round_the_engine_refuses():
     walk, order = _walk((8, 4), compiled_after=99)
     assert not walk.proved and len(walk.unproved) == 6
@@ -49,6 +58,8 @@ def test_a_walk_gives_up_on_a_round_the_engine_refuses():
 def test_a_walk_ends_when_its_time_is_up():
     walk = rehearsal.Walk((8, 4), until=0.0)
     assert walk.next() is None and not walk.proved
+    with rehearsal.rehearsing(0, seconds=0.0) as before_ready:
+        assert before_ready.held == 0 and before_ready.start((8, 4)).next() is None
 
 
 def test_only_the_thread_that_rehearses_sees_the_rehearsal():

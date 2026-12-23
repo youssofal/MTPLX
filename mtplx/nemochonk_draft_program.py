@@ -1186,6 +1186,7 @@ class NemoChonkDraftProgram:
                     kin=family,
                     should_stop=should_stop,
                     lead=lead,
+                    own_copies=True,
                 )
 
         declined = "" if ticket is not None and ticket.native else _reason_counted(site, before)
