@@ -470,7 +470,10 @@ class _Runner:
 
     def _drafts_short(self, states, keys) -> bool:
         """Whether this group drafts from the likely words only. Any proposal is exact, so this is about speed alone:
-        a stream whose text keeps leaving the table (other scripts) takes its group back to the whole vocabulary."""
+        a stream whose text keeps leaving the table (other scripts) takes its group back to the whole vocabulary.
+
+        That costs everybody a full read of the word table for each draft, an eighth of the round's energy, so the rare
+        words of ordinary code (up to a fifth of a window) are not worth it."""
 
         if self.short_head is None or not all(key[0] or 0 < key[2] <= 256 for key in keys):
             return False
@@ -479,7 +482,8 @@ class _Runner:
             guard = st.extra.get("draft_vocabulary")
             told = st.extra.get("committed_tokens")
             if guard is None:
-                guard = st.extra["draft_vocabulary"] = compact_vocab_guard.for_head(self.lm._mtplx_frspec_draft_head)
+                guard = st.extra["draft_vocabulary"] = compact_vocab_guard.for_head(
+                    self.lm._mtplx_frspec_draft_head, enter=0.35, exit=0.15)
                 if guard is not None and told:
                     guard.seed(told)
                     guard.seen = len(told)

@@ -44544,10 +44544,14 @@ class _Qwen4BatchedExecutionDriver:
         slot: Any,
         *,
         require_active_mtp: bool = False,
-        allow_final_token: bool = True,
         allow_stale_refresh: bool = False,
     ) -> int:
-        """Return max per-slot speculative depth ``0..3`` (``0`` if ineligible for batched MTP)."""
+        """Return max per-slot speculative depth ``0..3`` (``0`` if ineligible for batched MTP).
+
+        An agent near its token limit drafts as deep as before. The check keeps no more tokens
+        than the agent may still write (``qwen4_mtp_graph._decide``), and fewer drafts would be
+        another compiled step, recorded for one round while the whole group stands still.
+        """
         if not self._has_mtp():
             return 0
         sid = int(st.slot_id)
@@ -44576,17 +44580,9 @@ class _Qwen4BatchedExecutionDriver:
         stop_ids = st.extra.get("stop_token_ids") or set()
         if int(st.extra["pending_token"]) in stop_ids:
             return 0
-        remaining = int(slot.max_tokens) - int(slot.tokens_generated)
-        if remaining < 1:
+        if int(slot.max_tokens) - int(slot.tokens_generated) < 1:
             return 0
-        if remaining == 1:
-            # A slot on its final token whose prior pending_token was already emitted
-            # can safely ride a merged MTP step without demoting the entire cohort:
-            # _decode_batched_mtp verifies pos-0 exactly and clamps emitted to 1 token.
-            if allow_final_token and bool(st.extra.get("pending_token_emitted", True)):
-                return min(3, vw - 1)
-            return 0
-        return max(0, min(3, vw - 1, remaining - 1))
+        return min(3, vw - 1)
 
     def _max_eligible_mtp_depth(
         self,
@@ -44605,28 +44601,12 @@ class _Qwen4BatchedExecutionDriver:
         B = len(slot_states)
         if B <= 0 or B > 64:
             return 0
-        max_draft_k = 3
-        any_multi_remaining = False
-        for st, slot in zip(slot_states, microbatch.slots):
-            slot_k = self._slot_mtp_eligible_depth_locked(
-                st,
-                slot,
-                require_active_mtp=True,
-                allow_final_token=(B > 1),
-                allow_stale_refresh=allow_stale_refresh,
+        return min(
+            self._slot_mtp_eligible_depth_locked(
+                st, slot, require_active_mtp=True, allow_stale_refresh=allow_stale_refresh
             )
-            if slot_k <= 0:
-                return 0
-            remaining = int(slot.max_tokens) - int(slot.tokens_generated)
-            if remaining >= 2:
-                any_multi_remaining = True
-                max_draft_k = min(max_draft_k, slot_k)
-            else:
-                # Final-token slot clamps only by its verify_width, not to 0.
-                max_draft_k = min(max_draft_k, slot_k)
-        if not any_multi_remaining:
-            return 0
-        return max(0, max_draft_k)
+            for st, slot in zip(slot_states, microbatch.slots)
+        )
 
     def _choose_mtp_depth_locked(
         self,
@@ -45124,7 +45104,6 @@ class _Qwen4BatchedExecutionDriver:
                         st_s,
                         slot_s,
                         require_active_mtp=False,
-                        allow_final_token=True,
                         allow_stale_refresh=True,
                     )
                     > 0

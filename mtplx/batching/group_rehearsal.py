@@ -72,8 +72,11 @@ def _agent(driver: Any) -> tuple[list[Any], list[Any], mx.array]:
     return cache, head, last
 
 
-def _group(driver: Any, agent: tuple, agents: int, chat: int, sampler: SamplerConfig) -> tuple[_Stage, tuple, tuple]:
-    """``agents`` copies of the invented agent in one page pool, their chats just inside ``chat`` tokens."""
+def _group(
+    driver: Any, agent: tuple, agents: int, chat: int, sampler: SamplerConfig, all_words: bool = False,
+) -> tuple[_Stage, tuple, tuple]:
+    """``agents`` copies of the invented agent in one page pool, their chats just inside ``chat`` tokens.
+    ``all_words``: they write in a script that takes the group's drafts back to the whole vocabulary."""
 
     from ..models.qwen4_exp import merge_qwen4_caches
 
@@ -92,7 +95,8 @@ def _group(driver: Any, agent: tuple, agents: int, chat: int, sampler: SamplerCo
     )
     states = tuple(
         SimpleNamespace(slot_id=i, extra=dict(
-            pending_token=token, pending_token_emitted=True, pending_widened=wide, stop_token_ids=stops))
+            pending_token=token, pending_token_emitted=True, pending_widened=wide, stop_token_ids=stops,
+            draft_vocabulary=SimpleNamespace(full=all_words)))
         for i in range(agents)
     )
     return _Stage(driver, trunk, head), states, slots
@@ -112,14 +116,16 @@ def _prove(stage: _Stage, states: tuple, slots: tuple, drafts: int, should_stop:
     return False
 
 
-def steps(planner: Any, drafts: int) -> list[tuple[int, int, int]]:
-    """(chat, agents, drafts) to prove: what a fresh group picks, the depths it may move to, then wide groups."""
+def steps(planner: Any, drafts: int) -> list[tuple[int, int, int, bool]]:
+    """(chat, agents, drafts, all words) to prove: what a fresh group picks, the depths it may move to, wide groups,
+    then the first picks once more with drafts from the whole vocabulary."""
 
     most = {n: min(drafts, most_drafts(n)) for n in AGENTS}
     first = {n: planner.choose_depth(n, most[n], min_depth=1, mode_key="sampled") for n in AGENTS}
     # Alone, an agent also writes without a draft: the last word its limit allows.
-    plan = [(chat, n, d) for chat in CHATS for n in AGENTS for d in range(min(1, n - 1), most[n] + 1)]
-    return sorted(plan, key=lambda s: (s[2] != first[s[1]], s[1] > 4)) + [(CHATS[0], n, 0) for n in PLAIN]
+    plan = [(chat, n, d, False) for chat in CHATS for n in AGENTS for d in range(min(1, n - 1), most[n] + 1)]
+    plan.sort(key=lambda s: (s[2] != first[s[1]], s[1] > 4))
+    return plan + [(CHATS[0], n, 0, False) for n in PLAIN] + [(CHATS[0], n, first[n], True) for n in AGENTS]
 
 
 def run(state: Any, should_stop: Callable[[], bool]) -> bool:
@@ -136,7 +142,8 @@ def run(state: Any, should_stop: Callable[[], bool]) -> bool:
         lanes = int(getattr(adapter, "max_lanes", 1) or 1)
         window = int(getattr(state, "context_window", 0) or 0) or CHATS[-1]
         plan = steps(driver.mtp_planner, int(getattr(state.args, "depth", None) or 3))
-        runner.unproved = [s for s in plan if s[1] <= lanes and s[0] <= window]
+        runner.unproved = [
+            s for s in plan if s[1] <= lanes and s[0] <= window and (runner.short_head is not None or not s[3])]
     args, agent = state.args, None
     sampler = SamplerConfig(  # what a request gets that names no sampler of its own
         temperature=float(args.temperature), top_p=float(args.top_p), top_k=int(args.top_k),
@@ -146,14 +153,18 @@ def run(state: Any, should_stop: Callable[[], bool]) -> bool:
     while runner.unproved:
         if should_stop():
             return False
-        chat, agents, drafts = runner.unproved[0]
+        chat, agents, drafts, all_words = runner.unproved[0]
         agent = agent or _agent(driver)
         with rehearsal.rehearsing(chat):
-            proved = _prove(*_group(driver, agent, agents, chat, sampler), drafts, should_stop)
+            proved = _prove(*_group(driver, agent, agents, chat, sampler, all_words), drafts, should_stop)
         if proved is None:
             return False
         runner.unproved.pop(0)
+        runner.programs.clear()  # the engine has the step: the graph it was recorded from is only weight
         if not proved:
             _LOG.warning("Rounds of %d agents with %d drafts each, chats up to %d tokens: not proved ahead",
                          agents, drafts, chat)
+    if agent is not None:
+        del agent
+        mx.clear_cache()  # the invented groups' memory: up to 32 agents, more than anybody here needs
     return True
