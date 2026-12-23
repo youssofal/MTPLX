@@ -29,8 +29,9 @@ import json
 import re
 import struct
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, NamedTuple, Optional, Sequence
+from typing import Any, Iterator, NamedTuple, Optional, Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -183,6 +184,10 @@ class ExpertStream:
         self.stage = tuple(self.arrays[-len(PARTS) :])
         # Outputs of the last pass that went through the stage: until the GPU has them, it reads there.
         self.on_stage: tuple[mx.array, ...] = ()
+        # Rows of the next prompt step after which the recurrent state is kept, and the states by
+        # row and block (filled by ``NemoChonkModel._read_steps_together``).
+        self.keep_at: tuple[int, ...] = ()
+        self.kept: dict[int, dict[int, Any]] = {}
         mx.eval(self.arrays)
         self.bank = native.ExpertBank(
             len(table.sublayers), table.experts, table.part_bytes, table.files,
@@ -217,11 +222,29 @@ class ExpertStream:
         return 0 if 0 < _gpu_generation() <= 14 else TOGETHER
 
     @staticmethod
-    def steps(rows: int) -> list[slice]:
-        """The steps ``rows`` of a prompt are read in; a short rest joins the last, as everywhere."""
+    def steps(rows: int, cuts: Sequence[int] = ()) -> list[slice]:
+        """The steps ``rows`` of a prompt are read in. One ends at every row of ``cuts``,
+        and a short rest joins the step before it, as everywhere."""
 
-        starts = list(range(0, max(1, rows - STEP // 4), STEP))
-        return [slice(start, end) for start, end in zip(starts, (*starts[1:], rows))]
+        out = []
+        for begin, end in zip((0, *cuts), (*cuts, rows)):
+            starts = range(begin, max(begin + 1, end - STEP // 4), STEP)
+            out += [slice(start, stop) for start, stop in zip(starts, (*starts[1:], end))]
+        return out
+
+    @contextmanager
+    def keep_boundaries(self, rows: Sequence[int]) -> Iterator[None]:
+        self.keep_at, self.kept = tuple(sorted(rows)), {}
+        try:
+            yield
+        finally:
+            self.keep_at = ()
+
+    def take_boundaries(self, cache: Sequence[Any]) -> dict[int, list[Any]]:
+        """What the last prompt step kept: the states of every recurrent cache by row, None for the others."""
+
+        kept, self.kept = self.kept, {}
+        return {row: [states.get(block) for block in range(len(cache))] for row, states in kept.items()}
 
     @staticmethod
     def prompt_working_bytes(rows: int, **_plan: Any) -> int:

@@ -4310,6 +4310,14 @@ def resolve_nemochonk_dflash_tap_mode(explicit: str | None = None) -> str:
     return "block_readout"
 
 
+class _StateAt(list):
+    """A recurrent cache's leaves at a row inside a forward, and the cursor that goes with them."""
+
+    def __init__(self, cache: NemoChonkGDPCache) -> None:
+        super().__init__(cache.state)
+        self.meta_state = cache.meta_state
+
+
 class NemoChonkModel(nn.Module):
     """40-block wide-residual hybrid GDP/DSA/Latent-MoE decoder trunk."""
 
@@ -4335,6 +4343,7 @@ class NemoChonkModel(nn.Module):
         expert is read once, not once a step.
         """
 
+        stream = self.expert_stream
         states: list[tuple] = [(streams[:, step], None, None) for step in steps]
         for idx, (layer, cache) in enumerate(zip(self.layers, caches)):
             following = self.layers[idx + 1] if idx + 1 < len(self.layers) else None
@@ -4351,6 +4360,8 @@ class NemoChonkModel(nn.Module):
                     next_norm=following.input_layernorm if following else self.norm,
                 )
                 states[n] = (streams, topk, attn_in)
+                if steps[n].stop in stream.keep_at and isinstance(cache, NemoChonkGDPCache):
+                    stream.kept.setdefault(steps[n].stop, {})[idx] = _StateAt(cache)
             if experts is not None:
                 experts.together()
             if taps is not None and idx in taps:
@@ -4404,7 +4415,7 @@ class NemoChonkModel(nn.Module):
             list(cache) if cache is not None else [None] * len(self.layers)
         )
         if self.expert_stream is not None and cache is not None:
-            steps = self.expert_stream.steps(streams.shape[1])
+            steps = self.expert_stream.steps(streams.shape[1], self.expert_stream.keep_at)
             if len(steps) > 1:
                 return self._read_steps_together(streams, layer_caches, steps, taps, tap_mode)
         last_dsa_topk: Optional[mx.array] = None
@@ -5307,6 +5318,17 @@ class Model(nn.Module):
                 p for p in self._mxfp8_module_paths if not p.startswith("mtp.")
             }
         return out
+
+    # Checkpoints inside a prompt step (``generation._resolve_inforward_boundary_hooks``). Only a
+    # model that reads experts from the SSD has them: ending a step at every checkpoint would
+    # read its experts again.
+    @property
+    def boundary_capture_scope(self) -> Any:
+        return getattr(self.model.expert_stream, "keep_boundaries", None)
+
+    @property
+    def take_boundary_captures(self) -> Any:
+        return getattr(self.model.expert_stream, "take_boundaries", None)
 
     def attach_expert_stream(self, stream: Any) -> dict[str, mx.array]:
         """Give every routed layer its slots; returns the arrays under their weight names."""

@@ -11427,7 +11427,9 @@ def _boundary_snapshot_from_capture(
         if state is None:
             return None
         snapshot_states.append(list(state))
-        meta_states.append(_clone_tree(getattr(entry, "meta_state", None)))
+        # A state that knows its own position brings it along; the entry is past it by now.
+        meta = getattr(state, "meta_state", None) or getattr(entry, "meta_state", None)
+        meta_states.append(_clone_tree(meta))
     return CacheSnapshot(states=tuple(snapshot_states), meta_states=tuple(meta_states))
 
 
@@ -15949,10 +15951,7 @@ def _prefill_committed_mtp_history_streaming(
     # the last chunk with logits_keep=1 and feeding the exact N-1 shifted pairs
     # into MTP history.
     _nc_unified_prefill = bool(
-        _is_nemochonk_runtime(rt)
-        and vision_splice is None
-        and _inforward_hooks is None
-        and not _cold_edges
+        _is_nemochonk_runtime(rt) and vision_splice is None and not _cold_edges
     )
     if _nc_unified_prefill:
         _eff_chunk = max(
@@ -15963,10 +15962,14 @@ def _prefill_committed_mtp_history_streaming(
                 else _prefill_chunk_size(len(prompt_ids))
             ),
         )
-        mtp_streaming_spans = spans_within_gpu_timeout([
+        mtp_streaming_spans = [
             (s, min(len(prompt_ids), s + _eff_chunk))
             for s in range(0, len(prompt_ids), _eff_chunk)
-        ])
+        ]
+        if getattr(rt.model, "expert_stream", None) is not None:
+            # Read from the SSD, a short rest needs nearly as many experts as a full chunk.
+            mtp_streaming_spans = _merge_small_remainder(mtp_streaming_spans, _eff_chunk // 4)
+        mtp_streaming_spans = spans_within_gpu_timeout(mtp_streaming_spans)
         _inforward_edges = ()
         body_array = mx.array([prompt_ids])
     else:
