@@ -346,7 +346,8 @@ extension MTPLXModelOption {
             return report.isValid
         }
         if intact { return nil }
-        return broken ?? verifyPackIntegrity(at: directory, expectedRepoID: expectedRepoID)
+        let report = broken ?? verifyPackIntegrity(at: directory, expectedRepoID: expectedRepoID)
+        return report.isValid ? nil : report
     }
 
     /// Verifies that a local model folder is complete and structurally intact.

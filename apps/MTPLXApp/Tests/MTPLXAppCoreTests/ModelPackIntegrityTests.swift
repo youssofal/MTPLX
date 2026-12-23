@@ -196,6 +196,62 @@ final class ModelPackIntegrityTests: XCTestCase {
         XCTAssertNotNil(broken())
     }
 
+    /// A file that cannot be opened for a moment (a drive that drops out, a
+    /// wrong permission) comes back without having changed. The NO it
+    /// caused must not outlive it, now or after a relaunch.
+    func testAPackThatCouldNotBeReadForAMomentIsNotRememberedAsDamaged() throws {
+        let repo = "Example/Test-Model"
+        let saved = temporaryDirectory().appendingPathComponent("pack-checks.json")
+        PackCheckMemo.location = saved
+        defer { PackCheckMemo.location = nil }
+        for unreadable in ["config.json", "a weight file"] {
+            let pack = temporaryDirectory().appendingPathComponent("Example--Unreadable", isDirectory: true)
+            let (_, shard2) = try makeHealthyShardedPack(at: pack)
+            let file = unreadable == "config.json" ? pack.appendingPathComponent(unreadable) : shard2
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+            XCTAssertNotNil(MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo), unreadable)
+            _ = MTPLXModelOption.hasCompleteInstall(at: pack.path, expectedRepoID: repo)
+            PackCheckMemo.save()
+            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+
+            for relaunched in [false, true] {
+                if relaunched {
+                    PackCheckMemo.reset()
+                    PackCheckMemo.location = saved
+                }
+                XCTAssertTrue(
+                    MTPLXModelOption.hasCompleteInstall(at: pack.path, expectedRepoID: repo),
+                    "\(unreadable), relaunched: \(relaunched)"
+                )
+                XCTAssertNil(
+                    MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo),
+                    "\(unreadable), relaunched: \(relaunched)"
+                )
+            }
+        }
+    }
+
+    /// A NO that was kept is still never shown for a pack that verifies
+    /// clean: here a weight file is damaged and put right with the same
+    /// size and modified time, which the fingerprint cannot see.
+    func testAKeptNoIsNotShownForAPackThatVerifiesClean() throws {
+        let repo = "Example/Test-Model"
+        let pack = temporaryDirectory().appendingPathComponent("Example--Restored", isDirectory: true)
+        let (_, shard2) = try makeHealthyShardedPack(at: pack)
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+        func write(_ data: Data) throws {
+            try data.write(to: shard2)
+            try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: shard2.path)
+        }
+        let healthy = try Data(contentsOf: shard2)
+        var damaged = healthy
+        damaged.replaceSubrange(0..<8, with: Data(repeating: 0xFF, count: 8))
+        try write(damaged)
+        XCTAssertNotNil(MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo))
+        try write(healthy)
+        XCTAssertNil(MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo))
+    }
+
     func testAPackCheckRunsOncePerStateOfTheFolderAndSurvivesARelaunch() throws {
         let folder = temporaryDirectory().appendingPathComponent("memo", isDirectory: true)
         let inner = folder.appendingPathComponent("drafter", isDirectory: true)

@@ -11,7 +11,7 @@ import Foundation
 // folders), links followed. A file that is added, removed, grown, truncated
 // or rewritten changes the fingerprint and the check runs again in full.
 //
-// Clean answers are saved beside the settings file, stamped with the app
+// Answers are saved beside the settings file, stamped with the app
 // build, so the first look after a launch costs a directory listing per
 // pack instead of a full verification. A new build verifies everything once.
 
@@ -33,7 +33,7 @@ public enum PackCheckMemo {
 
     private static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
 
-    /// Where clean answers are saved. Setting it loads what was saved by
+    /// Where answers are saved. Setting it loads what was saved by
     /// this build; nil (tests, a scratch settings file) keeps them in memory.
     public static var location: URL? {
         get { lock.withLock { storedLocation } }
@@ -51,7 +51,9 @@ public enum PackCheckMemo {
 
     /// The remembered answer to `question` about the folder, or `compute()`
     /// when the folder's files changed since it was given. A folder that
-    /// cannot be listed is never remembered.
+    /// cannot be listed is never remembered, nor is a NO from one with a
+    /// file that cannot be opened: a drive hiccuped or a permission is
+    /// wrong, and both are put right without changing a file.
     public static func answer(
         _ question: String,
         directory: String,
@@ -64,6 +66,7 @@ public enum PackCheckMemo {
         }
         if let remembered { return remembered }
         let answer = compute()
+        guard answer || everyFileOpens(in: directory, descend: true) else { return false }
         lock.withLock {
             if entries[directory]?.fingerprint != fingerprint {
                 entries[directory] = Entry(fingerprint: fingerprint, answers: [:])
@@ -90,6 +93,20 @@ public enum PackCheckMemo {
         lock.withLock {
             entries = [:]
             changed = false
+        }
+    }
+
+    private static func everyFileOpens(in directory: String, descend: Bool) -> Bool {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory) else { return false }
+        return names.allSatisfy { name in
+            let path = directory + "/" + name
+            var info = stat()
+            guard stat(path, &info) == 0 else { return true } // a dangling link: its return changes the fingerprint
+            if info.st_mode & S_IFMT == S_IFDIR { return !descend || everyFileOpens(in: path, descend: false) }
+            let file = open(path, O_RDONLY | O_NONBLOCK)
+            guard file >= 0 else { return false }
+            close(file)
+            return true
         }
     }
 
@@ -152,7 +169,7 @@ enum SmallJSONMemo {
         let size: Int64
         let modifiedSeconds: Int
         let modifiedNanoseconds: Int
-        let object: [String: Any]?
+        let object: [String: Any]
     }
 
     private static let largestKeptBytes: Int64 = 512 * 1024
@@ -172,7 +189,7 @@ enum SmallJSONMemo {
         {
             return kept.object
         }
-        let object = read(path)
+        guard let object = read(path) else { return nil }
         lock.withLock {
             if entries.count >= mostFiles { entries.removeAll(keepingCapacity: true) }
             entries[path] = Entry(

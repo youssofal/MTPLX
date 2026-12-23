@@ -250,14 +250,19 @@ public final class MTPLXBackendStore: ObservableObject {
     /// Stored on every snapshot, so its clock is always current. Announced
     /// only when something besides the engine's timestamp and uptime
     /// changed: those two differ in every snapshot, and an idle engine
-    /// would otherwise wake every view once a second for nothing.
+    /// would otherwise wake every view once a second for nothing. The ages
+    /// on the Activity and Cache pages ("2 min ago") are drawn from the
+    /// clock, so an idle engine still announces itself every 15 seconds.
     public private(set) var snapshot: DashboardSnapshot? {
         willSet {
-            if !DashboardSnapshot.sameOffTheClock(snapshot, newValue) {
+            let now = newValue?.ts ?? 0
+            if now - announcedSnapshotTs >= 15 || !DashboardSnapshot.sameOffTheClock(snapshot, newValue) {
+                announcedSnapshotTs = now
                 objectWillChange.send()
             }
         }
     }
+    private var announcedSnapshotTs: Double = 0
     @LiveTelemetryField public private(set) var latest: MetricsLatest?
     /// Most recent valid completed user turn (non-warmup, non-cancelled, non-error).
     @Published public private(set) var lastCompleted: MetricsLatest?
@@ -5384,11 +5389,11 @@ public final class MTPLXBackendStore: ObservableObject {
         case .ready:
             return false
         case .installed(let installedPath):
-            var next = configuration
-            if next.model != installedPath {
-                next.model = installedPath
-                self.configuration = next
-                try? persistConfiguration(next)
+            // Settings may have changed while the files were read: move the
+            // model alone, and only if it is still the one that was asked.
+            if configuration.model != installedPath, self.configuration.model == configuration.model {
+                self.configuration.model = installedPath
+                try? persistConfiguration(self.configuration)
             }
             return false
         case .missing(let missing):
@@ -7210,7 +7215,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 let merged = Self.mergeLatestValues(existing: latest?.values ?? [:],
                                                     incoming: incoming.values)
                 let mergedLatest = MetricsLatest(values: merged)
-                latest = mergedLatest
+                if latest != mergedLatest { latest = mergedLatest }
                 updateSmoothedMetrics(mergedLatest)
                 if snapshot.inFlight.isEmpty {
                     noteSnapshotCompletionEvidence(mergedLatest)
