@@ -1530,7 +1530,10 @@ def test_r1_p1_3_pre_partition_ar_width_24_and_64_and_paged_empty_draft_reserve(
 
 def test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar() -> None:
     """R1 P1 #4: 36 -> 35 slots @ 16,300 tok bounded pool cap + padded 48-lane AR pricing stays <= budget."""
+    from dataclasses import replace
+
     from mtplx.batching.admission import (
+        HeldPools,
         Qwen4BatchCapacity,
         Qwen4PagedCapacity,
         qwen4_ar_bucket_lanes,
@@ -1697,8 +1700,7 @@ def test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar() ->
     assert res_35 == (2176 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
     # Production O(1) drop retains p35._pool_cap == 2240; scheduler retained-pool pricing
     # carries the physical pool capacity into peak and transition pricing.
-    adapter.scheduler.qwen4_capacity = cap
-    adapter.scheduler.hooks = SimpleNamespace(active_paged_pool_cap=lambda: p35.pool_cap)
+    adapter.scheduler.qwen4_capacity = replace(cap, held_pools=lambda: HeldPools(p35.pool_cap))
     retained_res_35 = adapter.scheduler._qwen4_peak_locked(slots_35)
     assert retained_res_35 == res_35 + (2240 - 2176) * cap.pool_page_bytes
 

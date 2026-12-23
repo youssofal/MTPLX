@@ -2949,15 +2949,6 @@ class V3ContinuousScheduler:
             self._notify_terminals(terminals)
         return woke
 
-    def _active_paged_pool_cap_locked(self) -> int:
-        fn = getattr(self.hooks, "active_paged_pool_cap", None)
-        if callable(fn):
-            try:
-                return max(0, int(fn() or 0))
-            except Exception:
-                return 0
-        return 0
-
     def _retained_extra_dense_cow_bytes_locked(
         self, slots: Sequence[V3Slot] | None = None
     ) -> int:
@@ -2986,23 +2977,9 @@ class V3ContinuousScheduler:
             self._refresh_qwen4_reservation_locked()
 
     def _qwen4_peak_locked(self, slots: list[V3Slot]) -> int:
-        capacity = self.qwen4_capacity
-        base = capacity.peak(
+        return self.qwen4_capacity.peak(
             slots, serial=self._serial_peer, serial_rows=self._serial_rows, draining=self._draining,
-        )
-        if isinstance(capacity, Qwen4PagedCapacity) and slots:
-            is_paged, _ = capacity._uses_paged_layout(slots)
-            if is_paged:
-                actual_cap = self._active_paged_pool_cap_locked()
-                if actual_cap > 0:
-                    _, shared_pages, private_pages = capacity._dedup_rows(slots)
-                    est_cap = capacity._paged_pool_cap(
-                        slots, shared_pages=shared_pages, private_pages=private_pages
-                    )
-                    if actual_cap > est_cap:
-                        base += (actual_cap - est_cap) * capacity.pool_page_bytes
-                base += self._retained_extra_dense_cow_bytes_locked()
-        return base
+        ) + self._retained_extra_dense_cow_bytes_locked(slots)
 
     def _qwen4_transition_peak_locked(
         self,
@@ -3013,41 +2990,14 @@ class V3ContinuousScheduler:
         serial_rows: int = 0,
         draining: Any = None,
     ) -> int:
-        capacity = self.qwen4_capacity
-        peak = capacity.transition_peak(
+        return self.qwen4_capacity.transition_peak(
             before_slots, after_slots, serial=serial, serial_rows=serial_rows, draining=draining,
-        )
-        if not isinstance(capacity, Qwen4PagedCapacity):
-            return peak
-        paged_before = bool(before_slots) and capacity._uses_paged_layout(before_slots)[0]
-        if paged_before and after_slots and draining is None:
-            # Free pages the pool kept cannot hold a newcomer's own bank before it joins.
-            kept = self._active_paged_pool_cap_locked() - capacity._paged_pool_cap(before_slots)
-            peak += max(0, kept) * capacity.pool_page_bytes
-        if paged_before or (after_slots and capacity._uses_paged_layout(after_slots)[0]):
-            peak += self._retained_extra_dense_cow_bytes_locked()
-        return peak
+        ) + max(self._retained_extra_dense_cow_bytes_locked(slots) for slots in (before_slots, after_slots))
 
     def _qwen4_detach_peak_locked(
         self, slots: list[V3Slot], merged: list[V3Slot]
     ) -> int:
-        capacity = self.qwen4_capacity
-        base = capacity.detach_peak(slots, merged)
-        if isinstance(capacity, Qwen4PagedCapacity) and merged:
-            is_paged, _ = capacity._uses_paged_layout(merged)
-            merged_is_paged = any(
-                isinstance(getattr(s, "metadata", None), dict)
-                and bool(s.metadata.get("_qwen4_paged_cohort"))
-                for s in merged
-            )
-            if is_paged and merged_is_paged:
-                actual_cap = self._active_paged_pool_cap_locked()
-                if actual_cap > 0:
-                    est_cap = capacity._paged_pool_cap(merged)
-                    if actual_cap > est_cap:
-                        base += (actual_cap - est_cap) * capacity.pool_page_bytes
-                base += self._retained_extra_dense_cow_bytes_locked()
-        return base
+        return self.qwen4_capacity.detach_peak(slots, merged) + self._retained_extra_dense_cow_bytes_locked(merged)
 
     def _qwen4_growth_fits(self, slots: list[V3Slot], peak: int, slot: V3Slot) -> bool:
         capacity = self.qwen4_capacity
@@ -6391,13 +6341,6 @@ class Qwen4ConcurrentBatchCoordinator:
         if callable(fn):
             return bool(fn(slot))
         return False
-
-    def active_paged_pool_cap(self) -> int:
-        owner = getattr(self._prefill_fn, "__self__", None)
-        fn = getattr(owner, "active_paged_pool_cap", None)
-        if callable(fn):
-            return max(0, int(fn() or 0))
-        return 0
 
     def dense_cow_handoff_fits(self, slot: V3Slot) -> bool:
         owner = getattr(self._prefill_fn, "__self__", None)

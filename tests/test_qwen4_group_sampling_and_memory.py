@@ -144,6 +144,7 @@ def _capacity(driver, **more) -> Qwen4BatchCapacity:
     config = SimpleNamespace(
         total_kv_budget_bytes=2**40, kv_bytes_per_token=0, fixed_slot_bytes=0, enable_cow_prefix=True, page_size_tokens=256,
     )
+    more.setdefault("held_pools", driver.held_pools)
     return Qwen4BatchCapacity.from_plan(
         config, MODEL, 1_048_576, growth_guard=lambda *_: True,
         ar_cutoff_batch=driver.mtp_planner.ar_cutoff_batch, **more,
@@ -176,7 +177,7 @@ def test_one_long_agent_beside_seven_short_ones_pays_for_its_draft_history_once(
     capacity = _capacity(driver)
     joined = _rows_at_peak(driver, lambda: driver._sync_active_cohort(tuple(s.slot_id for s in slots)))
     assert joined <= _in_rows(capacity, capacity.peak(slots))
-    assert driver._active_mtp_cache[0].pool_cap * 256 <= capacity._draft_rows(slots) <= 1.1 * 126_370
+    assert driver._active_mtp_cache[0].pool_cap * 256 <= capacity.pool_needs(slots)[2] * 256 <= 1.1 * 126_370
     grown = _rows_at_peak(driver, lambda: _write_until_the_pools_grow(driver, slots))
     assert grown <= _in_rows(capacity, capacity.peak(slots)) <= 1.05 * grown
 
@@ -194,12 +195,20 @@ def test_four_long_agents_are_charged_what_they_take_and_no_more(monkeypatch) ->
     assert joined <= _in_rows(capacity, capacity.peak(slots))
     # A chat past 128K keeps 8,192 tokens of draft history, the others all of theirs.
     held = driver._active_mtp_cache[0].pool_cap * 256
-    assert held <= capacity._draft_rows(slots) <= 1.1 * (8_192 + 70_000 + 91_000 + 111_000)
+    assert held <= capacity.pool_needs(slots)[2] * 256 <= 1.1 * (8_192 + 70_000 + 91_000 + 111_000)
     grown = _rows_at_peak(driver, lambda: _write_until_the_pools_grow(driver, slots))
     assert grown <= _in_rows(capacity, capacity.peak(slots)) <= 1.05 * grown
-    # Breaking the group up copies its rows once, one layer at a time.
-    apart = _rows_at_peak(driver, lambda: driver._retain_cohort(ids[-1:], park=True))
-    assert apart <= 1.05 * _in_rows(capacity, capacity.detach_peak(slots, slots)) <= 1.1 * apart
+    # When memory is short one of them goes on alone. The others take their rows out of the pools, once and
+    # one layer at a time, and what is left is what a stream that writes alone is charged for.
+    detach, alone = (_in_rows(capacity, price) for price in (
+        capacity.detach_peak(slots, slots), capacity.peak(slots, draining=slots[-1])))
+    monkeypatch.setattr(driver, "_memory_is_short", lambda: True)
+    apart = _rows_at_peak(driver, lambda: driver._sync_active_cohort(ids[-1:]))
+    assert apart <= 1.05 * detach <= 1.1 * apart
+    assert driver.held_pools().group == -(-slots[-1].total_context_tokens // 256 // 64) * 64
+    rows = sum(e.nbytes for bank in (driver._active_cache, driver._active_mtp_cache, *driver._slot_single_caches.values(),
+                                     *driver._slot_single_mtp_caches.values()) for e in bank) / ROW_BYTES
+    assert rows <= alone
 
 
 def test_a_group_out_of_room_takes_turns_instead_of_losing_an_answer() -> None:

@@ -146,8 +146,13 @@ def test_an_agent_that_joins_waits_for_nobody_and_moves_nobody(driver, cost) -> 
 def test_the_pool_moves_once_for_all_the_agents_that_were_let_in(driver, cost) -> None:
     from mtplx.batching.admission import qwen4_paged_pool_cap
 
-    price = SimpleNamespace(_paged_pool_cap=lambda slots: qwen4_paged_pool_cap(sum(-(-s.reserved_tokens // 256) for s in slots)))
-    driver.state = SimpleNamespace(v3_scheduler=SimpleNamespace(scheduler=SimpleNamespace(qwen4_capacity=price)))
+    free = [None]
+    price = SimpleNamespace(
+        pool_needs=lambda slots: (qwen4_paged_pool_cap(sum(-(-s.reserved_tokens // 256) for s in slots)), 0, 192),
+        pool_page_bytes=1,
+    )
+    driver.state = SimpleNamespace(v3_scheduler=SimpleNamespace(
+        scheduler=SimpleNamespace(qwen4_capacity=price, remaining_budget_bytes=lambda: free[0])))
     for sid in (1, 2, 3, 4):
         driver.arrive(sid, 9000)
     sizes = []
@@ -163,6 +168,11 @@ def test_the_pool_moves_once_for_all_the_agents_that_were_let_in(driver, cost) -
     driver.arrive(6, 200_000)
     driver._sync_active_cohort((1, 2, 3, 4, 5))
     assert driver._active_cache[0].pool_cap == qwen4_paged_pool_cap(4 * 36 + 55 + 128) == 384
+    # And not at all early once nobody has set that memory aside.
+    free[0] = 127
+    driver.arrive(7, 50_000)
+    driver._sync_active_cohort((1, 2, 3, 4, 5, 7))
+    assert driver._active_cache[0].pool_cap == qwen4_paged_pool_cap(4 * 36 + 55 + 196) == 448
 
 
 def test_a_newcomer_takes_the_place_of_a_chat_that_left_instead_of_moving_the_pool(driver, cost) -> None:
@@ -174,9 +184,9 @@ def test_a_newcomer_takes_the_place_of_a_chat_that_left_instead_of_moving_the_po
     driver.arrive(5, 4000)
     cost.waits = 0
     driver._sync_active_cohort((1, 3, 4, 5))
-    # One wait a layer for the chat that left, and nobody who writes is copied.
+    # One wait a layer (and one for the draft history) for the chat that left, and nobody who writes is copied.
     assert cap == 64 == driver._active_cache[0].pool_cap and driver._active_cache[0].k_pages.shape == buffer
-    assert cost.waits == 2 and type(driver._slot_single_caches[2][0]) is q4.QSACache
+    assert cost.waits == 3 and type(driver._slot_single_caches[2][0]) is q4.QSACache
     assert _same(driver._slot_single_caches[2][0], _bank(4000, 20))
     for at, sid in enumerate((1, 3, 4, 5)):
         assert _same(driver._active_cache[0].extract_slot(at), _bank(4000, 10 * sid))
@@ -310,11 +320,11 @@ def test_chats_that_are_let_go_make_the_pool_smaller(driver) -> None:
         driver.arrive(sid, rows)
     driver._sync_active_cohort((1, 2, 3))
     driver._retain_cohort((1, 3), park=True)
-    assert driver.active_paged_pool_cap() == 256 and driver._reclaimable_paged_pool_bytes()[0] == 0
+    assert driver.held_pools().group == 256 and driver._reclaimable_paged_pool_bytes()[0] == 0
     before = sum(e.nbytes for e in driver._active_cache if getattr(e, "is_paged", False))
     del driver._slot_single_caches[2]
     assert driver._reclaimable_paged_pool_bytes()[0] > before // 4
-    assert driver.compact_active_paged_pool() > before // 4 and driver.active_paged_pool_cap() == 128
+    assert driver.compact_active_paged_pool() > before // 4 and driver.held_pools().group == 128
     # Everybody gone: the pool stays as long as the chats in it fill it, and goes when they do not.
     driver._retain_cohort((), park=True)
     kept = driver._slot_single_caches[1][0]
@@ -322,18 +332,6 @@ def test_chats_that_are_let_go_make_the_pool_smaller(driver) -> None:
     del driver._slot_single_caches[3]
     driver._reclaimable_paged_pool_bytes()
     assert type(kept) is q4.QSACache and driver._resting_pools[0]() is None and _same(kept, _bank(1000, 10))
-
-
-def test_every_layer_has_a_pool_of_one_size(driver) -> None:
-    for sid in (1, 2):
-        driver.arrive(sid, 1000)
-    driver._sync_active_cohort((1, 2))
-    first, _, last = driver._active_cache
-    last._grow_pool(64, exact=True)
-    assert first.pool_cap == 8
-    q4.level_pools(driver._active_cache)
-    assert first.pool_cap == last.pool_cap == 64 == first.k_pages.shape[0]
-    assert _same(first.extract_slot(1), _bank(1000, 20)) and _same(last.extract_slot(1), _bank(1000, 21))
 
 
 def test_shared_pages_stay_shared_while_a_chat_is_away_and_when_it_comes_back(driver) -> None:

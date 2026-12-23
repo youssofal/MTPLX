@@ -171,12 +171,14 @@ def test_a_chat_that_ends_beside_another_is_saved_by_reference_and_goes_on_exact
         assert driver._active_cache[0].total_live_pages == 2 and entry.held_nbytes >= entry.cache_ref[0].nbytes > 0
         state.sessions.get_or_create("owner").commit(prompt_ids=ids, generated_ids=chat.emitted_tokens, finish_reason="stop")
 
-        # The next turn starts from that page, copies it once, and reads the answer's last token with its own text.
+        # The next turn starts from that page and the draft history's, copies each once, and reads the
+        # answer's last token with its own text.
         copies, real = [], HeldQSACache.bring_home
         monkeypatch.setattr(HeldQSACache, "bring_home", lambda self: (copies.append(self), real(self))[1])
         more = ids + chat.emitted_tokens + [6, 7]
         follow, _ = prefill(3, more)
-        assert copies == driver._slot_single_caches[3][:1] and isinstance(entry.cache_ref[0], HeldQSACache)
+        assert copies == [driver._slot_single_caches[3][0], *driver._slot_single_mtp_caches[3]]
+        assert all(isinstance(kept, HeldQSACache) for kept in (entry.cache_ref[0], *entry.mtp_history_cache_ref))
         assert follow.prefix_restored_tokens == len(ids) and model.calls == [*read, 3]
         warm, cold = driver._slot_single_caches[3], model.make_cache()
         model(mx.array([more], dtype=mx.int32), cache=cold)
