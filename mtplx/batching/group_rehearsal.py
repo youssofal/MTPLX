@@ -32,7 +32,8 @@ NAME, ORDER = "several agents", 20
 #: Tokens of the longest chat a step serves, in the order people meet them: up to 2,048 the whole
 #: chat is read, then the page table doubles (``qwen4_exp._bucket_max_pages``).
 CHATS = (16_384, 2_048, 32_768, 65_536)
-AGENTS = (2, 4, 3, 5, 6, 8, 7)
+#: One agent is the last of a group: it goes on in the group's pages.
+AGENTS = (2, 4, 1, 3, 5, 6, 8, 7)
 #: Groups too wide to draft write plainly, padded to these sizes.
 PLAIN = tuple(n for n in qwen4_mtp.AR_BATCH_BUCKETS if PLAIN_FROM_STREAMS <= n <= 32)
 #: Rounds a step may take to be proved: two recordings, a check, and spares for a held buffer.
@@ -116,7 +117,8 @@ def steps(planner: Any, drafts: int) -> list[tuple[int, int, int]]:
 
     most = {n: min(drafts, most_drafts(n)) for n in AGENTS}
     first = {n: planner.choose_depth(n, most[n], min_depth=1, mode_key="sampled") for n in AGENTS}
-    plan = [(chat, n, d) for chat in CHATS for n in AGENTS for d in range(1, most[n] + 1)]
+    # Alone, an agent also writes without a draft: the last word its limit allows.
+    plan = [(chat, n, d) for chat in CHATS for n in AGENTS for d in range(min(1, n - 1), most[n] + 1)]
     return sorted(plan, key=lambda s: (s[2] != first[s[1]], s[1] > 4)) + [(CHATS[0], n, 0) for n in PLAIN]
 
 
