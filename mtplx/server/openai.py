@@ -59591,7 +59591,7 @@ def _prewarm_gqa_packed_pipelines() -> bool:
 
 
 #: Enough to prove what a first answer runs on, so that a message sent the moment the
-#: server is ready finds it (1.0 s for the 35B, 1.7 s for Nano on an M5 Max). The first start
+#: server is ready finds it (1.0 s for the 35B, 1.6 s for Nano on an M5 Max). The first start
 #: after an update builds its kernels too: it stops here and goes on while idle.
 START_REHEARSAL_S = 3.0
 
