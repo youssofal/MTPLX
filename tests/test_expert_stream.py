@@ -200,7 +200,8 @@ def test_every_pick_of_a_prompt_meets_its_own_expert(tmp_path, monkeypatch, slot
             order = np.argsort(ids.reshape(-1), kind="stable").astype(np.uint32)
             z = mx.broadcast_to(mx.arange(rows)[:, None], (rows, 8)).astype(mx.float32)
             ahead = expert_stream.Ahead(mx.array(ids.astype(np.int32)), None, None, None, mx.array(order), False)
-            got = np.array(layer._wide(z, ahead, {}))
+            halves = [(z[: rows // 2],), (z[rows // 2 :], z * 1)] if rows > 100 else [(z,)]
+            got = np.array(layer._wide(halves, ahead, {}))
             np.testing.assert_array_equal(got[..., 0], mark[ids])
             np.testing.assert_array_equal(got[..., 1], np.arange(rows)[:, None].repeat(4, 1))
             # What stays in memory is what the text used most.
@@ -301,7 +302,7 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
         mx.eval(got)
         want = round_(z, False)
         assert mx.array_equal(want.view(mx.uint16), got.view(mx.uint16)), (call, ticket.native)
-    assert native >= 8, site.report()
+    assert native >= 8, json.dumps(site.report(), default=str)
     stats = stream.bank.stats()
     assert stats["misses"] > 0 and stream.bank.error() == ""
     assert stats["ordered_early"] >= stats["ordered_early_right"] > 0  # the second layer's, named by its router early
@@ -334,8 +335,9 @@ def test_a_long_prompt_read_side_by_side_leaves_the_resident_models_bits(tmp_pat
     for streamed in (False, True):
         mx.random.seed(7)
         model = Model(args)
+        in_fp32 = ("_logit", "A_log", "dt_bias", "router_biases")
         model.update(tree_unflatten([
-            (name, (value + mx.random.normal(value.shape) * 0.08).astype(dtype if value.dtype == mx.bfloat16 else value.dtype))
+            (name, (value + mx.random.normal(value.shape) * 0.08).astype(mx.float32 if name.endswith(in_fp32) else dtype))
             for name, value in tree_flatten(model.parameters()) if mx.issubdtype(value.dtype, mx.floating)
         ]))
         if streamed:

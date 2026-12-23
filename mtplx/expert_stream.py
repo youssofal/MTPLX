@@ -331,12 +331,12 @@ class LayerExperts:
             later = _engine.native_module().ExpertLater()
             self.waiting.append((z, ahead, after, later, norm, eps, output_signs, settings))
             return later.array(z)
-        mx.async_eval(z, *after)
-        mx.eval(self.last)
-        self.last = ()
         if ahead.ids.shape[0] <= 32:
+            mx.async_eval(z, *after)
+            mx.eval(self.last)
+            self.last = ()
             return self._split_rows(z, ahead, norm, eps, output_signs, settings)
-        picks = self._wide(z, ahead, settings)
+        picks = self._wide([(z, *after)], ahead, settings)
         return _moe.moe_weighted_sum_rmsnorm(picks, ahead.weights, norm, eps=eps, output_signs=output_signs)
 
     def together(self) -> None:
@@ -348,11 +348,8 @@ class LayerExperts:
         ids = mx.concatenate([step[1].ids for step in steps])
         order = mx.argsort(ids.reshape(-1).astype(mx.uint32)).astype(mx.uint32)
         mx.async_eval(ids, order)  # the reads need no more than this
-        z = mx.concatenate([step[0] for step in steps])
-        mx.async_eval(z, *(array for step in steps for array in step[2]))
-        mx.eval(self.last)
-        self.last = ()
-        picks, start = self._wide(z, Ahead(ids, None, None, None, order, False), steps[0][-1]), 0
+        fronts = [(step[0], *step[2]) for step in steps]
+        picks, start = self._wide(fronts, Ahead(ids, None, None, None, order, False), steps[0][-1]), 0
         for z, ahead, _after, later, norm, eps, output_signs, _settings in steps:
             end = start + z.shape[0]
             later.set(out := _moe.moe_weighted_sum_rmsnorm(
@@ -389,17 +386,19 @@ class LayerExperts:
         mx.eval(out[-1])
         return mx.concatenate(out)
 
-    def _wide(self, z: mx.array, ahead: Ahead, settings: dict) -> mx.array:
+    def _wide(self, fronts: list[tuple[mx.array, ...]], ahead: Ahead, settings: dict) -> mx.array:
         """Every pick's output ``[rows, top_k, 768]``, one group of experts at a time.
 
+        ``fronts``: what each step computes ahead of its experts, their input first.
         A group keeps each of its experts' whole pick list in the resident
         kernel's order, so every 32-row tile is the tile the resident model runs.
         """
 
         stream, bank, rows, top_k = self.stream, self.stream.bank, *ahead.ids.shape
+        mx.async_eval(*fronts[0])
+        mx.eval(self.last, stream.on_stage)
         order = np.array(ahead.order)
         by_expert = np.array(ahead.ids).reshape(-1)[order]
-        mx.eval(stream.on_stage)
         counts = np.bincount(by_expert, minlength=stream.table.experts)
         first = np.cumsum(counts) - counts
         turns = rows // 2
@@ -433,6 +432,19 @@ class LayerExperts:
 
         parts: list[mx.array] = []
         ran: list[np.ndarray] = []
+        outputs: list[Optional[mx.array]] = []  # of the experts that leave, then of every read
+        ordered: deque[_Read] = deque()
+
+        def start_reads(wait: bool = False) -> None:
+            while reads:
+                after = reads[0].after
+                if after is not None and (after >= len(outputs) or not bank.done(outputs[after])):
+                    if ordered or not wait:
+                        return
+                    mx.eval(outputs[after])
+                read = reads.popleft()
+                bank.fetch(self.index, read.names.tolist(), read.places.tolist(), read.arrays is stream.stage)
+                ordered.append(read)
 
         def run(names: np.ndarray, places: np.ndarray, arrays: tuple) -> mx.array:
             if len(parts) >= 3:
@@ -450,24 +462,19 @@ class LayerExperts:
             ran.append(picks)
             return parts[-1]
 
-        # What the GPU makes of the experts that leave, then of every read.
-        outputs = [run(leaving, slot_of[leaving], self.own) if len(leaving) else None]
         # The experts in memory keep the GPU busy between the ones that are read.
         pieces = _cut(staying, counts, max(len(reads) + 1, int(counts[staying].sum()) // _PICKS_AT_ONCE + 1))
-        ordered: deque[_Read] = deque()
+        start_reads()
+        for front, following in zip(fronts, fronts[1:]):
+            mx.async_eval(*following)
+            mx.eval(front)  # no more than two steps' working memory
+        z = mx.concatenate([front[0] for front in fronts])
+        outputs.append(run(leaving, slot_of[leaving], self.own) if len(leaving) else None)
         while pieces or reads or ordered:
             if pieces:
                 names = pieces.popleft()
                 run(names, slot_of[names], self.own)
-            while reads:
-                after = reads[0].after
-                if after is not None and (after >= len(outputs) or not bank.done(outputs[after])):
-                    if ordered:
-                        break
-                    mx.eval(outputs[after])
-                read = reads.popleft()
-                bank.fetch(self.index, read.names.tolist(), read.places.tolist(), read.arrays is stream.stage)
-                ordered.append(read)
+            start_reads(wait=True)
             if ordered:
                 read = ordered.popleft()
                 bank.await_(self.index, read.names.tolist())
