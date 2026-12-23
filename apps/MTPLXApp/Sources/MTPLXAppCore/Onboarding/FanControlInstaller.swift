@@ -497,7 +497,9 @@ struct FanControlInstaller: Sendable {
         return FanControlSetupResult(ok: true, exitCode: 0, message: tr("Fan control ready"))
     }
 
-    private func install(
+    /// `mtplx max --install`: puts the helper and its permission back,
+    /// whichever of the two is gone.
+    func install(
         executable: URL,
         subprocess: SubprocessInterruptBox
     ) -> FanControlSetupResult {

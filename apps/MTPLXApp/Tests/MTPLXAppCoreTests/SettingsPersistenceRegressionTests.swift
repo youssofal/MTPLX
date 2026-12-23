@@ -232,6 +232,48 @@ final class SettingsPersistenceRegressionTests: XCTestCase {
         await supervisor.stop(graceSeconds: 0)
     }
 
+    /// "The model runs, and macOS runs the fans" is about a running engine.
+    func testStopTakesTheFanNoticeAway() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sleeper = try makeExecutable(named: "sleep-daemon", in: root, script: "#!/bin/sh\nsleep 30\n")
+        let supervisor = DaemonSupervisor()
+        defer { Task { await supervisor.stop(graceSeconds: 0) } }
+        _ = try await supervisor.start(
+            command: DaemonCommand(executableURL: sleeper, arguments: []),
+            healthBaseURL: URL(string: "http://127.0.0.1:9")!,
+            probeHealth: false
+        )
+        let backend = MTPLXBackendStore(
+            configuration: MTPLXAppConfiguration(
+                model: "inkling2-mini-optimized-speed",
+                port: 19_918,
+                fanMode: "smart"
+            ),
+            settingsStore: MTPLXSettingsStore(settingsURL: root.appendingPathComponent("settings.json")),
+            supervisor: supervisor,
+            localFanRestorer: { true },
+            localFanAutoVerifier: { true },
+            fanModeSetter: { _, _, _, _ in FanModeResponse(verified: false, currentMode: "default") }
+        )
+        let snap = supervisor.supervisionSnapshot()
+        backend.applySupervisorSnapshot(
+            DaemonSupervisionSnapshot(
+                revision: snap.revision,
+                state: .running,
+                restartStatus: .runningAfterRestart(attempt: 1),
+                restartCount: 0,
+                lifecycleEpoch: snap.lifecycleEpoch,
+                recoveryGeneration: 0
+            )
+        )
+        try await backend.setFanMode(MTPLXFanMode.max.rawValue)
+        XCTAssertNotNil(backend.fanModeApplyNotice)
+
+        await backend.stopDaemon()
+        XCTAssertNil(backend.fanModeApplyNotice)
+    }
+
     func testSetFanModeFailureDoesNotRevertConcurrentSettingsEdits() async throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
