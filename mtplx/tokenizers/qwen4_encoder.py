@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from mtplx.chat_encode_cache import remembering
 from mtplx.reasoning_codecs import split_qwen4_reasoning_text
 from mtplx.reasoning_effort import (
     QWEN4_DEFAULT_EFFORT,
@@ -701,8 +702,8 @@ def _control_token_id_set(tokenizer: Any) -> set[int]:
     return ids
 
 
-def _plain_fast_backend(backend: Any) -> Any | None:
-    """Return a cached clone of ``tokenizers.Tokenizer`` with zero added tokens.
+def _plain_fast_backend(backend: Any) -> Callable[[str], list[int]] | None:
+    """The encode of a cached clone of ``tokenizers.Tokenizer`` with zero added tokens.
 
     Stripping ``added_tokens`` and ``post_processor`` guarantees that literal
     control tokens in untrusted text (whether registered ``special=True`` or
@@ -722,7 +723,8 @@ def _plain_fast_backend(backend: Any) -> Any | None:
             return None
         state["added_tokens"] = []
         state["post_processor"] = None
-        plain = Tokenizer.from_str(json.dumps(state))
+        clone = Tokenizer.from_str(json.dumps(state))
+        plain = remembering(lambda text: clone.encode(text, add_special_tokens=False).ids)
         _PLAIN_BACKEND_CACHE[key] = (backend, plain)
         _PLAIN_BACKEND_CACHE.move_to_end(key)
         while len(_PLAIN_BACKEND_CACHE) > _PLAIN_BACKEND_CACHE_MAX:
@@ -732,11 +734,13 @@ def _plain_fast_backend(backend: Any) -> Any | None:
         return None
 
 
-def _encode_ordinary_piece(tokenizer: Any, text: str, plain_backend: Any | None) -> list[int]:
+def _encode_ordinary_piece(
+    tokenizer: Any, text: str, plain_backend: Callable[[str], list[int]] | None
+) -> list[int]:
     if not text:
         return []
     if plain_backend is not None:
-        return [int(i) for i in plain_backend.encode(text, add_special_tokens=False).ids]
+        return plain_backend(text)
 
     for target in (tokenizer, getattr(tokenizer, "_tokenizer", None)):
         if target is None:
@@ -769,7 +773,7 @@ def _encode_text_anti_injection(
     tokenizer: Any,
     text: str,
     *,
-    plain_backend: Any | None,
+    plain_backend: Callable[[str], list[int]] | None,
     forbidden_control_ids: set[int],
 ) -> list[int]:
     """Encode untrusted text while guaranteeing zero control-token IDs appear."""
@@ -778,7 +782,7 @@ def _encode_text_anti_injection(
         return []
     if plain_backend is not None:
         ids = _encode_ordinary_piece(tokenizer, text, plain_backend)
-        if not forbidden_control_ids or not any(tid in forbidden_control_ids for tid in ids):
+        if forbidden_control_ids.isdisjoint(ids):
             return ids
 
     # Break around any literal control-token substring and split that literal
