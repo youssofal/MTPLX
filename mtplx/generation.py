@@ -2940,6 +2940,23 @@ def _subdivide_prefill_spans(
     return out
 
 
+def _older_gpu_prefill_rows(context_tokens: int) -> int:
+    """Rows per pass that keep one GPU command on an M1 or M2 inside macOS's interactive limit (#422).
+
+    The steps are what a 76-core M2 Ultra passed on the 35B: 512 rows at 207K of context but not at 254K, where
+    256 did. A command's time grows with rows times context over cores, so a GPU with fewer cores takes half
+    (30 to 59 cores) or a quarter (under 30) of the rows once the steps apply.
+    """
+    rows = next((rows for floor, rows in ((196608, 256), (98304, 512), (65536, 1024)) if context_tokens >= floor), 0)
+    if not rows:
+        return _DEFAULT_PREFILL_CHUNK_ROWS
+    from .kernels.nax_q8_matmul import gpu_core_count
+
+    cores = int(gpu_core_count() or 0)
+    share = 1 if cores >= 60 else 2 if cores >= 30 else 4
+    return max(128, rows // share)
+
+
 def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
     """RAM-aware default prefill chunk width when ``MTPLX_PREFILL_CHUNK_SIZE`` is unset.
 
@@ -2957,15 +2974,7 @@ def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
     ctx_int = max(0, int(ctx or 0))
     gen = _prefill_watchdog_gpu_gen() if _watchdog_prefill_enabled() else 0
     if 0 < gen <= 14:
-        if ctx_int >= 196608:
-            # 512 still trips the M2 watchdog near the full window (#422);
-            # 256 passed reliably at 180K and 262K on M2 Ultra.
-            return 256
-        if ctx_int >= 98304:
-            return 512
-        if ctx_int >= 65536:
-            return 1024
-        return _DEFAULT_PREFILL_CHUNK_ROWS
+        return _older_gpu_prefill_rows(ctx_int)
     effective_ram = _effective_prefill_ram_bytes()
     if effective_ram is None or effective_ram < _WIDE_AUTO_PREFILL_MIN_RAM_BYTES:
         return _DEFAULT_PREFILL_CHUNK_ROWS
@@ -3144,8 +3153,10 @@ def _prefill_chunk_size(context_tokens: int | None = None) -> int:
         else:
             width = max(1, _env_int("MTPLX_PREFILL_CHUNK_SIZE_REPAGE", _DEFAULT_PREFILL_CHUNK_ROWS))
         # The layout widths are a plan, not a hardware ceiling: the sustained
-        # stamp (2,048) used to bypass the watchdog step-down below entirely.
-        return min(width, _auto_default_prefill_chunk_size(context_tokens))
+        # stamp (2,048) used to bypass the step-down an M1, M2 or M3 needs. Newer GPUs have none.
+        if _watchdog_prefill_enabled() and 0 < _prefill_watchdog_gpu_gen() <= 15:
+            width = min(width, _auto_default_prefill_chunk_size(context_tokens))
+        return width
     try:
         return max(1, int(raw))
     except ValueError:
